@@ -32,6 +32,26 @@ async function git(cwd: string, args: readonly string[]): Promise<string> {
   return stdout;
 }
 
+/** `git` for steps whose own exit status is the evidence, so a failure is returned not thrown. */
+async function runGitFor(
+  cwd: string,
+  args: readonly string[],
+): Promise<{ ok: boolean; stdout: string; stderr: string }> {
+  const { promise, resolve } = deferred<{ ok: boolean; stdout: string; stderr: string }>();
+  execFile("git", ["-C", cwd, ...args], (error, stdout, stderr) =>
+    resolve({ ok: error === null, stdout, stderr }),
+  );
+  return promise;
+}
+
+function deferred<T>(): { promise: Promise<T>; resolve: (value: T) => void } {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((settle) => {
+    resolve = settle;
+  });
+  return { promise, resolve };
+}
+
 /** A real repository with one commit; `ignore` is the `.gitignore` body ("" covers nothing). */
 async function newRepo(options: { ignore?: string; files?: Record<string, string> } = {}): Promise<string> {
   const repo = await mkdtemp(join(tmpdir(), "mstar-land-"));
@@ -448,7 +468,9 @@ describe("landCell", () => {
     const handle = result.value;
     const path = handle.worktree.path;
 
-    // The directory disappears while its registration lives: removal cannot verify ownership.
+    // Unlocked first, because git cannot resolve a worktree path that is already gone; the
+    // directory then disappears while its registration lives, so removal cannot verify ownership.
+    expect((await runGitFor(repo, ["worktree", "unlock", path])).ok).toBe(true);
     await rm(path, { recursive: true, force: true });
 
     const blocked = await handle.destroy();
@@ -458,10 +480,8 @@ describe("landCell", () => {
     expect(listLeases(db, cell.id)).toHaveLength(2);
     expect(listMounts(db, repo)).toHaveLength(1);
 
-    // Clearing the stale registration is the recovery path: the retry then completes. A locked
-    // registration must be unlocked first, because `prune` skips locked worktrees.
-    await git(repo, ["worktree", "unlock", path]);
-    await git(repo, ["worktree", "prune"]);
+    // Clearing the stale registration is the recovery path: the retry then completes.
+    expect((await runGitFor(repo, ["worktree", "prune", "--expire", "now"])).ok).toBe(true);
     expect((await handle.destroy()).ok).toBe(true);
     expect(listLeases(db, cell.id)).toEqual([]);
     expect(listMounts(db, repo)).toEqual([]);
