@@ -1,6 +1,5 @@
 import { execFile } from "node:child_process";
-import { existsSync } from "node:fs";
-import { rm } from "node:fs/promises";
+import { existsSync, realpathSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import { err, ok, type CellId, type FactoryId, type Result } from "../domain/index.js";
 
@@ -47,25 +46,107 @@ export interface CreateWorktreeInput {
   readonly baseRef: string;
 }
 
-interface Owned {
-  readonly path: boolean;
-  readonly branch: boolean;
+interface Registration {
+  readonly path: string;
+  readonly lockReason: string | null;
+}
+
+function normalizePath(value: string): string {
+  try {
+    return realpathSync(value);
+  } catch {
+    return resolve(value);
+  }
+}
+
+function parseRegistrations(porcelain: string): readonly Registration[] {
+  return porcelain
+    .split("\n\n")
+    .flatMap((block) => {
+      const lines = block.split("\n");
+      const path = lines.find((line) => line.startsWith("worktree "))?.slice("worktree ".length);
+      if (path === undefined) return [];
+      const lock = lines.find((line) => line === "locked" || line.startsWith("locked "));
+      return [{ path, lockReason: lock === undefined ? null : lock.slice("locked ".length) || null }];
+    });
+}
+
+/** `check-ignore` style: a repository that cannot be listed is unverifiable, never "absent". */
+async function registrationAt(repo: string, path: string): Promise<Result<Registration | undefined>> {
+  const listed = await runGit(repo, ["worktree", "list", "--porcelain"]);
+  if (!listed.ok) {
+    return err("LANDING_FAILED", "worktree list failed", {
+      reason: "worktree_list_failed",
+      exitCode: listed.code,
+      stderr: listed.stderr.trim(),
+    });
+  }
+  const target = normalizePath(path);
+  const match = parseRegistrations(listed.stdout).find(
+    (entry) => normalizePath(entry.path) === target,
+  );
+  return ok(match);
 }
 
 /**
- * Best effort: the worktree is locked, so removal needs the lock released and a double force.
- * Each part is undone only when this call created it, so a live cell is never touched.
+ * Removes the worktree only when its lock reason proves this cell owns it, then the branch.
+ * No repository-wide prune: another registration is never this call's to drop.
  */
-async function disposeWorktree(repo: string, path: string, branch: string, owned: Owned): Promise<void> {
-  if (owned.path) {
+async function removeOwned(
+  repo: string,
+  path: string,
+  branch: string,
+  reason: string,
+): Promise<Result<void>> {
+  const found = await registrationAt(repo, path);
+  if (!found.ok) return found;
+  if (found.value !== undefined) {
+    if (found.value.lockReason !== reason) {
+      return err("LANDING_FAILED", "worktree path is locked by another owner", {
+        reason: "worktree_not_owned",
+        path,
+        lockReason: found.value.lockReason,
+      });
+    }
     await runGit(repo, ["worktree", "unlock", path]);
     const removed = await runGit(repo, ["worktree", "remove", "--force", "--force", path]);
     if (!removed.ok) {
-      await rm(path, { recursive: true, force: true });
-      await runGit(repo, ["worktree", "prune"]);
+      return err("LANDING_FAILED", "worktree removal failed", {
+        reason: "worktree_remove_failed",
+        path,
+        exitCode: removed.code,
+        stderr: removed.stderr.trim(),
+      });
     }
   }
-  if (owned.branch) await runGit(repo, ["branch", "-D", branch]);
+
+  const branches = await runGit(repo, ["branch", "--list", branch]);
+  if (!branches.ok) {
+    return err("LANDING_FAILED", "branch list failed", {
+      reason: "branch_list_failed",
+      exitCode: branches.code,
+      stderr: branches.stderr.trim(),
+    });
+  }
+  if (branches.stdout.trim() !== "") {
+    const deleted = await runGit(repo, ["branch", "-D", branch]);
+    if (!deleted.ok) {
+      return err("LANDING_FAILED", "branch removal failed", {
+        reason: "branch_remove_failed",
+        branch,
+        exitCode: deleted.code,
+        stderr: deleted.stderr.trim(),
+      });
+    }
+  }
+
+  if (existsSync(path)) {
+    return err("LANDING_FAILED", "worktree directory survived removal", {
+      reason: "worktree_survived",
+      path,
+    });
+  }
+  return ok(undefined);
 }
 
 /**
@@ -80,12 +161,6 @@ export async function createWorktree(
   const branch = branchFor(input.factoryId, input.cellId);
   const reason = `mstar-factory:${input.factoryId}/${input.cellId}`;
 
-  // Only what this call created may be rolled back; a live cell already owns these.
-  const owned: Owned = {
-    path: !existsSync(path),
-    branch: !(await runGit(repo, ["rev-parse", "--verify", `refs/heads/${branch}`])).ok,
-  };
-
   const added = await runGit(repo, [
     "worktree",
     "add",
@@ -98,7 +173,17 @@ export async function createWorktree(
     input.baseRef,
   ]);
   if (!added.ok) {
-    await disposeWorktree(repo, path, branch, owned);
+    // git refuses an existing path or branch before creating anything: that refusal names
+    // another owner, and rolling back there would delete a live cell.
+    if (/already exists|already registered/i.test(added.stderr)) {
+      return err("LANDING_FAILED", "the cell worktree or branch already exists", {
+        reason: "worktree_exists",
+        exitCode: added.code,
+        stderr: added.stderr.trim(),
+      });
+    }
+    // git failed from a cause of this call's own: drop only what carries this cell's lock.
+    await removeOwned(repo, path, branch, reason);
     return err("LANDING_FAILED", "worktree creation failed", {
       reason: "worktree_create_failed",
       exitCode: added.code,
@@ -109,16 +194,8 @@ export async function createWorktree(
   return ok({
     path,
     branch,
-    async remove(): Promise<Result<void>> {
-      await disposeWorktree(repo, path, branch, { path: true, branch: true });
-      if (existsSync(path)) {
-        return err("LANDING_FAILED", "worktree directory survived removal", { path });
-      }
-      const listed = await runGit(repo, ["branch", "--list", branch]);
-      if (listed.ok && listed.stdout.trim() !== "") {
-        return err("LANDING_FAILED", "worktree branch survived removal", { branch });
-      }
-      return ok(undefined);
+    remove(): Promise<Result<void>> {
+      return removeOwned(repo, path, branch, reason);
     },
   });
 }

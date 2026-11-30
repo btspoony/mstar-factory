@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { existsSync, realpathSync } from "node:fs";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
@@ -92,6 +92,59 @@ describe("createWorktree", () => {
     );
   });
 
+  it("lets only one of two concurrent calls own the cell", async () => {
+    const repo = await newRepo();
+    const input = { repo, ...ids("factory-1", "cell-race"), baseRef: "HEAD" };
+
+    const [first, second] = await Promise.all([createWorktree(input), createWorktree(input)]);
+    const results = [first, second];
+    expect(results.filter((result) => result.ok)).toHaveLength(1);
+
+    const loser = results.find((result) => !result.ok);
+    expect(loser?.ok).toBe(false);
+    if (loser === undefined || loser.ok) return;
+    expect(loser.error.code).toBe("LANDING_FAILED");
+    expect(loser.error.details.reason).toBe("worktree_exists");
+
+    const winner = results.find((result) => result.ok);
+    if (winner === undefined || !winner.ok) return;
+    const path = worktreePathFor(repo, input.factoryId, input.cellId);
+    expect(winner.value.path).toBe(path);
+    expect(existsSync(path)).toBe(true);
+    const list = await git(repo, ["worktree", "list", "--porcelain"]);
+    expect(list).toContain(`worktree ${realpathSync(path)}\n`);
+    expect(list).toContain("locked mstar-factory:factory-1/cell-race");
+    expect((await git(path, ["rev-parse", "--abbrev-ref", "HEAD"])).trim()).toBe(winner.value.branch);
+  });
+
+  it("never removes a worktree another owner locked under this path", async () => {
+    const repo = await newRepo();
+    const { factoryId: fid, cellId: cid } = ids("factory-1", "cell-1");
+    const path = worktreePathFor(repo, fid, cid);
+    // A live worktree at the same path but locked by a different cell.
+    await git(repo, [
+      "worktree",
+      "add",
+      "--lock",
+      "--reason",
+      "mstar-factory:factory-9/cell-9",
+      "-b",
+      "factory/factory-9/cell-9",
+      path,
+      "HEAD",
+    ]);
+
+    const created = await createWorktree({ repo, factoryId: fid, cellId: cid, baseRef: "HEAD" });
+    expect(created.ok).toBe(false);
+    if (created.ok) return;
+    expect(created.error.details.reason).toBe("worktree_exists");
+    expect(existsSync(path)).toBe(true);
+    expect((await git(path, ["rev-parse", "--abbrev-ref", "HEAD"])).trim()).toBe(
+      "factory/factory-9/cell-9",
+    );
+    expect(await git(repo, ["branch", "--list", "factory/factory-9/cell-9"])).not.toBe("");
+  });
+
   it("leaves no directory, registration or branch when the base ref is missing", async () => {
     const repo = await newRepo();
     const { factoryId: fid, cellId: cid } = ids("factory-1", "cell-x");
@@ -105,6 +158,29 @@ describe("createWorktree", () => {
     expect(existsSync(path)).toBe(false);
     expect(await git(repo, ["branch", "--list", branchFor(fid, cid)])).toBe("");
     expect(await git(repo, ["worktree", "list", "--porcelain"])).not.toContain(path);
+  });
+});
+
+describe("WorktreeHandle.remove", () => {
+  it("reports failure instead of success when removal cannot be verified", async () => {
+    const repo = await newRepo();
+    const created = await createWorktree({
+      repo,
+      ...ids("factory-1", "cell-1"),
+      baseRef: "HEAD",
+    });
+    expect(created.ok).toBe(true);
+    if (!created.ok) return;
+
+    // Without a repository git cannot list or remove anything: the check is unverifiable.
+    await rename(join(repo, ".git"), join(repo, ".git-moved"));
+    const removed = await created.value.remove();
+    await rename(join(repo, ".git-moved"), join(repo, ".git"));
+
+    expect(removed.ok).toBe(false);
+    if (removed.ok) return;
+    expect(removed.error.code).toBe("LANDING_FAILED");
+    expect(removed.error.details.reason).toBe("worktree_list_failed");
   });
 });
 
