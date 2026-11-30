@@ -116,8 +116,9 @@ function sameIdentity(actual: PathIdentity, expected: PathIdentity): boolean {
 }
 
 /**
- * Removes the worktree only when both its lock reason and, when the handle carries one, the
- * directory identity prove this call owns it; then the branch.
+ * Removes the worktree only when its lock reason and the directory identity captured at creation
+ * both prove this call owns it; then the branch. An ownership fact that cannot be read is a
+ * refusal, never an assumption: the lock reason alone is a cell name that repeats.
  * No repository-wide prune: another registration is never this call's to drop.
  */
 async function removeOwned(
@@ -125,10 +126,24 @@ async function removeOwned(
   path: string,
   branch: string,
   reason: string,
-  identity?: PathIdentity,
+  identity: PathIdentity | undefined,
 ): Promise<Result<void>> {
+  if (identity === undefined) {
+    return err("LANDING_FAILED", "the worktree has no recorded identity to verify", {
+      reason: "worktree_not_owned",
+      path,
+      detail: "identity_missing",
+    });
+  }
   const present = pathIdentity(path);
-  if (identity !== undefined && present !== undefined && !sameIdentity(present, identity)) {
+  if (present === undefined) {
+    return err("LANDING_FAILED", "the worktree identity cannot be read", {
+      reason: "worktree_not_owned",
+      path,
+      detail: "identity_unverifiable",
+    });
+  }
+  if (!sameIdentity(present, identity)) {
     return err("LANDING_FAILED", "the worktree at this path was replaced by another", {
       reason: "worktree_not_owned",
       path,
@@ -211,33 +226,20 @@ export async function createWorktree(
     input.baseRef,
   ]);
   if (!added.ok) {
-    // git refuses an existing path or branch before creating anything: that refusal names
-    // another owner, and rolling back there would delete a live cell.
-    if (/already exists|already registered/i.test(added.stderr)) {
-      return err("LANDING_FAILED", "the cell worktree or branch already exists", {
-        reason: "worktree_exists",
-        exitCode: added.code,
-        stderr: added.stderr.trim(),
-        residualPath: existsSync(path) ? path : null,
-        residualCleanup: existsSync(path) ? "required" : "none",
-      });
-    }
-    // Another call may hold this cell with the same lock reason and `git worktree add` reports
-    // its own partial creations the same way, so a failed add is never grounds to delete.
-    // Whatever it left behind is surfaced instead of swallowed.
-    const registered = await registrationAt(repo, path);
-    if (!registered.ok) return registered;
-    const leftover =
-      registered.value !== undefined || existsSync(path) ? path : null;
+    // A failed add proves nothing: another call may hold this cell, and git reports its own
+    // partial creations the same way. Nothing is deleted, marked or named as residual here.
     return err("LANDING_FAILED", "worktree creation failed", {
-      reason: "worktree_create_failed",
+      reason: /already exists|already registered/i.test(added.stderr)
+        ? "worktree_exists"
+        : "worktree_create_failed",
+      path,
       exitCode: added.code,
       stderr: added.stderr.trim(),
-      residualPath: leftover,
-      residualCleanup: leftover === null ? "none" : "required",
     });
   }
 
+  // Captured now, so a later remove() can prove the directory is still this one. A handle
+  // without it refuses to remove rather than fall back to the repeating cell name.
   const identity = pathIdentity(path);
   return ok({
     path,

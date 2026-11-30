@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { existsSync, realpathSync } from "node:fs";
-import { mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
@@ -105,8 +105,9 @@ describe("createWorktree", () => {
     if (loser === undefined || loser.ok) return;
     expect(loser.error.code).toBe("LANDING_FAILED");
     expect(loser.error.details.reason).toBe("worktree_exists");
-    // The loser leaves the winner's directory in place and says so rather than claiming cleanup.
-    expect(loser.error.details.residualCleanup).toBe("required");
+    // The loser never names or marks a resource it cannot prove it created.
+    expect(loser.error.details.residualPath).toBeUndefined();
+    expect(loser.error.details.residualCleanup).toBeUndefined();
 
     const winner = results.find((result) => result.ok);
     if (winner === undefined || !winner.ok) return;
@@ -190,6 +191,36 @@ describe("createWorktree", () => {
     expect(existsSync(path)).toBe(false);
     expect(await git(repo, ["branch", "--list", branchFor(fid, cid)])).toBe("");
     expect(await git(repo, ["worktree", "list", "--porcelain"])).not.toContain(path);
+  });
+});
+
+describe("WorktreeHandle.remove ownership", () => {
+  it("refuses when the worktree identity cannot be read", async () => {
+    const repo = await newRepo();
+    const input = { repo, ...ids("factory-1", "cell-1"), baseRef: "HEAD" };
+    const created = await createWorktree(input);
+    expect(created.ok).toBe(true);
+    if (!created.ok) return;
+
+    // An unreadable parent makes statSync of the worktree itself fail: unverifiable, not owned.
+    const parent = worktreeRootFor(repo, input.factoryId);
+    await chmod(parent, 0o000);
+    const refused = await created.value.remove();
+    await chmod(parent, 0o755);
+
+    expect(refused.ok).toBe(false);
+    if (refused.ok) return;
+    expect(refused.error.code).toBe("LANDING_FAILED");
+    expect(refused.error.details.reason).toBe("worktree_not_owned");
+    expect(refused.error.details.detail).toBe("identity_unverifiable");
+
+    const path = worktreePathFor(repo, input.factoryId, input.cellId);
+    expect(existsSync(path)).toBe(true);
+    expect(await git(repo, ["branch", "--list", created.value.branch])).not.toBe("");
+    expect(await git(repo, ["worktree", "list", "--porcelain"])).toContain(
+      "locked mstar-factory:factory-1/cell-1",
+    );
+    expect((await created.value.remove()).ok).toBe(true);
   });
 });
 
