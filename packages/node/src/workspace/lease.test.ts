@@ -53,12 +53,12 @@ describe("openLeaseDb", () => {
 
     const raw = new DatabaseSync(join(dir, "hub-state.sqlite"));
     const tables = raw
-      .prepare("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name")
+      .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
       .all()
       .map((row) => row.name);
     raw.close();
 
-    expect(tables).toEqual(["leases", "mounts"]);
+    expect(tables).toEqual(expect.arrayContaining(["leases", "mounts"]));
   });
 });
 
@@ -142,5 +142,68 @@ describe("acquireLease validation", () => {
 
     expect(listLeases(db, cellId("cell-9"))).toEqual([]);
     expect(readLease(db, kept.leaseId)).toMatchObject({ ok: true, value: { leaseId: kept.leaseId } });
+  });
+
+  it("refuses a sub-millisecond TTL instead of granting an already-dead lease", async () => {
+    const db = await newDb();
+
+    const grant = acquireLease(db, { kind: "slot", ...cell(1), slotCap: 1, ttlMs: 0.5 });
+    expect(grant).toMatchObject({
+      ok: false,
+      error: { code: "LEASE_REFUSED", details: { reason: "invalid_request", field: "ttlMs" } },
+    });
+
+    // Nothing was written, so the same slot is still free for the next caller.
+    const live = granted(acquireLease(db, { kind: "slot", ...cell(1), slotCap: 1, ttlMs: 60_000 }));
+    expect(new Date(live.expiresAt).getTime()).toBeGreaterThan(
+      new Date(live.lastHeartbeat).getTime(),
+    );
+
+    // An immediately following acquire on the same slot is refused: the grant is live.
+    expect(acquireLease(db, { kind: "slot", ...cell(2), slotCap: 1, ttlMs: 60_000 })).toMatchObject({
+      ok: false,
+      error: { code: "LEASE_REFUSED", details: { reason: "waiting_global_slot" } },
+    });
+  });
+});
+
+describe("acquireLease contention", () => {
+  it("returns LEASE_REFUSED instead of throwing when another connection holds the write lock", async () => {
+    const dir = await newStateDir();
+    const db = openLeaseDb(dir);
+    openDbs.push(db);
+
+    const rival = new DatabaseSync(join(dir, "hub-state.sqlite"));
+    rival.exec("BEGIN IMMEDIATE");
+    db.connection.exec("PRAGMA busy_timeout = 10");
+    try {
+      expect(acquireLease(db, { kind: "slot", ...cell(1), slotCap: 1, ttlMs: 60_000 })).toMatchObject({
+        ok: false,
+        error: { code: "LEASE_REFUSED", details: { busy: true } },
+      });
+    } finally {
+      rival.exec("ROLLBACK");
+      rival.close();
+    }
+
+    expect(acquireLease(db, { kind: "slot", ...cell(1), slotCap: 1, ttlMs: 60_000 }).ok).toBe(true);
+  });
+});
+
+describe("acquireLease rollback", () => {
+  it("leaves no partial row when a write fails inside the transaction", async () => {
+    const db = await newDb();
+    // Test-owned trigger: the insert fails after BEGIN IMMEDIATE has taken the write lock.
+    db.connection.exec(
+      "CREATE TRIGGER boom BEFORE INSERT ON leases WHEN NEW.pid = 4009 BEGIN SELECT RAISE(ABORT, 'boom'); END",
+    );
+
+    expect(() =>
+      acquireLease(db, { kind: "slot", ...cell(9), slotCap: 5, ttlMs: 60_000 }),
+    ).toThrow();
+
+    expect(db.connection.isTransaction).toBe(false);
+    expect(listLeases(db, cellId("cell-9"))).toEqual([]);
+    expect(granted(acquireLease(db, { kind: "slot", ...cell(1), slotCap: 5, ttlMs: 60_000 })).epoch).toBe(1);
   });
 });

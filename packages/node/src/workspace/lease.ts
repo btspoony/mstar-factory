@@ -100,12 +100,25 @@ const MAX_PORT = 65_535;
 /** Any instant in the past marks a row released; live rows always have a future deadline. */
 const RELEASED_AT = "1970-01-01T00:00:00.000Z";
 
+const BUSY_TIMEOUT_MS = 5_000;
+
+const SQLITE_BUSY = 5;
+const SQLITE_LOCKED = 6;
+
+/** A contender waits rather than throwing: `SQLITE_BUSY`/`SQLITE_LOCKED` become a refusal. */
+function isBusy(cause: unknown): boolean {
+  if (typeof cause !== "object" || cause === null || !("errcode" in cause)) return false;
+  const errcode = cause.errcode;
+  return typeof errcode === "number" && (errcode === SQLITE_BUSY || errcode === SQLITE_LOCKED);
+}
+
 /** Creates `<stateDir>/hub-state.sqlite` (and both tables) when absent. */
 export function openLeaseDb(stateDir: string): LeaseDb {
   mkdirSync(stateDir, { recursive: true });
   const path = join(stateDir, "hub-state.sqlite");
   const connection = new DatabaseSync(path);
   connection.exec("PRAGMA journal_mode = WAL");
+  connection.exec(`PRAGMA busy_timeout = ${BUSY_TIMEOUT_MS}`);
   connection.exec(SCHEMA);
   return { path, connection, close: () => connection.close() };
 }
@@ -127,7 +140,9 @@ function toRecord(row: LeaseRow): LeaseRecord {
 
 /** Returns the offending field, or `undefined` when the request is usable. */
 function invalidField(req: AcquireLeaseRequest): string | undefined {
-  if (!Number.isFinite(req.ttlMs) || req.ttlMs <= 0) return "ttlMs";
+  // ISO-8601 has millisecond precision: a fractional TTL can round down to the grant
+  // instant, making a "successful" lease already expired. Only whole milliseconds qualify.
+  if (!Number.isInteger(req.ttlMs) || req.ttlMs < 1) return "ttlMs";
   if (req.kind === "slot") {
     return Number.isInteger(req.slotCap) && req.slotCap >= 0 ? undefined : "slotCap";
   }
@@ -152,7 +167,18 @@ export function acquireLease(db: LeaseDb, req: AcquireLeaseRequest): Result<Leas
 
   // One IMMEDIATE transaction: liveness check, epoch read and INSERT commit together,
   // so two acquires for the last slot cannot both succeed and a throw leaves no row.
-  db.connection.exec("BEGIN IMMEDIATE");
+  try {
+    db.connection.exec("BEGIN IMMEDIATE");
+  } catch (cause) {
+    if (isBusy(cause)) {
+      return err("LEASE_REFUSED", "lease store is busy", {
+        reason: req.kind === "slot" ? "waiting_global_slot" : "waiting_port_slice",
+        busy: true,
+      });
+    }
+    throw cause;
+  }
+
   try {
     const liveRow = (
       req.kind === "slot"
