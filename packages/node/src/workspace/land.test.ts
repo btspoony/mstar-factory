@@ -2,7 +2,7 @@ import { execFile } from "node:child_process";
 import { existsSync } from "node:fs";
 import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { promisify } from "node:util";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, it } from "vitest";
@@ -10,15 +10,8 @@ import { cellId, createCell, factoryId, type Cell } from "../domain/index.js";
 import { CHARTER_RELATIVE_PATH } from "./charter.js";
 import { landCell, type LandInput } from "./land.js";
 import { listLeases, openLeaseDb, type LeaseDb, type LeaseRecord } from "./lease.js";
-import {
-  holdMount,
-  listMountHolders,
-  listMounts,
-  mountRepo,
-  releaseMount,
-  unmountRepo,
-} from "./mount.js";
-import { branchFor, worktreePathFor } from "./worktree.js";
+import { holdMount, listMounts, mountRepo, releaseMount, unmountRepo } from "./mount.js";
+import { branchFor, createWorktree, worktreePathFor } from "./worktree.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -165,8 +158,12 @@ function portRanges(db: LeaseDb, cells: readonly Cell[]): { base: number; end: n
     .sort((left, right) => left.base - right.base);
 }
 
-/** The same connection, with `prepare` throwing for one table: a real sqlite fault, injected. */
-function dbFailingOn(db: LeaseDb, table: string): LeaseDb {
+/**
+ * The same connection, with `prepare` throwing for a matching statement: a real sqlite fault,
+ * injected. `times` bounds the fault, so a retry can hit a store that has healed.
+ */
+function dbFailingOn(db: LeaseDb, match: string, times = Number.POSITIVE_INFINITY): LeaseDb {
+  let remaining = times;
   return {
     path: db.path,
     close: () => db.close(),
@@ -174,7 +171,10 @@ function dbFailingOn(db: LeaseDb, table: string): LeaseDb {
       get(target, property) {
         if (property === "prepare") {
           return (sql: string) => {
-            if (sql.includes(table)) throw new Error(`injected failure on ${table}`);
+            if (remaining > 0 && sql.includes(match)) {
+              remaining -= 1;
+              throw new Error(`injected failure on ${match}`);
+            }
             return target.prepare(sql);
           };
         }
@@ -411,7 +411,7 @@ describe("landCell", () => {
     const real = await newDb();
     const cell = queuedCell("factory-1", "cell-1", repo);
 
-    const result = await land(dbFailingOn(real, "INSERT OR IGNORE INTO mount_uses"), cell, {
+    const result = await land(dbFailingOn(real, "INTO mounts"), cell, {
       basePort: 3_000,
       portCount: 10,
     });
@@ -487,6 +487,95 @@ describe("landCell", () => {
     expect(listMounts(db, repo)).toEqual([]);
   });
 
+  // R4 (2nd round): the directory exists with no registration. Removing it is not this call's
+  // evidence, and the branch must not go while its worktree survives.
+  // R5 (2nd round): residue the cleanup cannot remove keeps the reservations, and the returned
+  // companion finishes the cleanup once the cause is corrected.
+  it("keeps the reservations when cleanup hits unremovable residue, and retries to completion", async () => {
+    const repo = await newRepo();
+    const db = await newDb();
+    const cell = queuedCell("factory-1", "cell-1", repo);
+    const path = worktreePathFor(repo, cell.factoryId, cell.id);
+
+    // A directory squatting on the cell's path is refused by git and cannot be cleaned: nothing
+    // proves this attempt created it, so cleanup reports it and the reservations must survive.
+    await mkdir(path, { recursive: true });
+    await writeFile(join(path, "stray.txt"), "not ours\n");
+
+    const result = await land(db, cell, { basePort: 3_000, portCount: 10 });
+
+    expect(result.ok).toBe(false);
+    if (result.ok) return;
+    expect(result.error.code).toBe("LANDING_FAILED");
+    expect(String(result.error.details["rollback"])).toContain("still exists");
+    expect(listLeases(db, cell.id)).toHaveLength(2);
+    expect(listMounts(db, repo)).toHaveLength(1);
+    expect(listMounts(db, repo)[0]?.factoryId).toBe(cell.factoryId);
+
+    // Correcting the cause (removing the squatter) lets the retry finish the cleanup.
+    await rm(path, { recursive: true, force: true });
+    expect(result.failedLanding).toBeDefined();
+    if (result.failedLanding === undefined) return;
+    expect((await result.failedLanding.retry()).ok).toBe(true);
+    expect(listLeases(db, cell.id)).toEqual([]);
+    expect(listMounts(db, repo)).toEqual([]);
+  });
+
+  it("refuses to delete the branch when the directory survives without a registration", async () => {
+    const repo = await newRepo();
+    const db = await newDb();
+    const cell = queuedCell("factory-1", "cell-1", repo);
+
+    const result = await land(db, cell, { basePort: 3_000, portCount: 10 });
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    const handle = result.value;
+    const path = handle.worktree.path;
+
+    // A user prunes the registration but keeps the directory.
+    expect((await runGitFor(repo, ["worktree", "unlock", path])).ok).toBe(true);
+    await rm(join(repo, ".git", "worktrees", basename(path)), { recursive: true, force: true });
+
+    const blocked = await handle.destroy();
+    expect(blocked.ok).toBe(false);
+    if (!blocked.ok) {
+      expect(blocked.error.details["reason"]).toBe("destroy_incomplete");
+      expect(String(blocked.error.details["failure"])).toContain("without a registration");
+    }
+    expect(existsSync(path)).toBe(true);
+    expect(await git(repo, ["branch", "--list", handle.worktree.branch])).not.toBe("");
+    expect(listLeases(db, cell.id)).toHaveLength(2);
+    expect(listMounts(db, repo)).toHaveLength(1);
+  });
+
+  // R4 / Important: worktree removal succeeds, a later inverse fails, and the retry completes.
+  it("resumes teardown when a lease release fails after the worktree is gone", async () => {
+    const repo = await newRepo();
+    const real = await newDb();
+    const cell = queuedCell("factory-1", "cell-1", repo);
+
+    // Fail the first lease release only: the retry runs against the same (now healthy) store.
+    const result = await land(dbFailingOn(real, "UPDATE leases SET expires_at", 1), cell, {
+      basePort: 3_000,
+      portCount: 10,
+    });
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    const handle = result.value;
+
+    // The worktree inverse completes, then the mount and lease inverses hit the injected fault.
+    const blocked = await handle.destroy();
+    expect(blocked.ok).toBe(false);
+    expect(existsSync(handle.worktree.path)).toBe(false);
+    expect(listLeases(real, cell.id)).toHaveLength(2);
+
+    // The popped stack left only the lease releases; a clean handle finishes them.
+    const retry = await handle.destroy();
+    expect(retry.ok).toBe(true);
+    expect(listLeases(real, cell.id)).toEqual([]);
+    expect(listMounts(real, repo)).toEqual([]);
+  });
+
   it("destroy() removes the worktree, the mount row and the leases", async () => {
     const repo = await newRepo();
     const db = await newDb();
@@ -542,7 +631,77 @@ describe("landCell", () => {
   });
 });
 
+describe("worktree attempt ownership", () => {
+  it("leaves a live foreign attempt's worktree alone when its own add fails", async () => {
+    const repo = await newRepo();
+    const factory = factoryId("factory-1");
+    const cell = cellId("cell-1");
+
+    // The winner: a landed worktree locked with the plan's canonical reason.
+    const winner = await createWorktree({ repo, factoryId: factory, cellId: cell, baseRef: "HEAD" });
+    expect(winner.ok).toBe(true);
+    if (!winner.ok) return;
+    const listed = await git(repo, ["worktree", "list", "--porcelain"]);
+    expect(listed).toContain("locked mstar-factory:factory-1/cell-1\n");
+
+    // A concurrent loser for the same cell. Its derived path carries no registration of its own
+    // (the winner's admin entry was never reused), so its failure must report, never clean.
+    const loser = await createWorktree({ repo, factoryId: factory, cellId: cell, baseRef: "HEAD" });
+    expect(loser.ok).toBe(false);
+    if (!loser.ok) expect(loser.error.details["reason"]).toBe("worktree_exists");
+
+    // The live winner is intact: directory, branch and canonical lock reason.
+    expect(existsSync(winner.value.path)).toBe(true);
+    expect(await git(repo, ["branch", "--list", winner.value.branch])).not.toBe("");
+    expect(await git(repo, ["worktree", "list", "--porcelain"])).toContain(
+      "locked mstar-factory:factory-1/cell-1\n",
+    );
+    expect((await winner.value.remove()).ok).toBe(true);
+  });
+});
+
 describe("mount registry", () => {
+  // R1/R2 (2nd round): two attempts for the same cell are serialized by the attempt token.
+  it("refuses a second attempt's hold on a cell another attempt holds", async () => {
+    const repo = await newRepo();
+    const db = await newDb();
+    const cell = { factoryId: factoryId("factory-1"), repoPath: repo, cellId: cellId("cell-1") };
+
+    expect(holdMount(db, { ...cell, attemptId: "winner" }).ok).toBe(true);
+
+    const loser = holdMount(db, { ...cell, attemptId: "loser" });
+    expect(loser.ok).toBe(false);
+    if (!loser.ok) {
+      expect(loser.error.details["reason"]).toBe("mount_attempt_conflict");
+      expect(loser.error.details["holder"]).toBe("winner");
+    }
+    // The winner's hold is untouched, and releasing as the loser cannot strip it.
+    expect(releaseMount(db, { ...cell, attemptId: "loser" }).ok).toBe(true);
+    expect(listMounts(db, repo)).toHaveLength(1);
+
+    expect(releaseMount(db, { ...cell, attemptId: "winner" }).ok).toBe(true);
+    expect(listMounts(db, repo)).toEqual([]);
+  });
+
+  it("serializes same-cell attempts across two connections", async () => {
+    const repo = await newRepo();
+    const stateDir = await mkdtemp(join(tmpdir(), "mstar-land-state-"));
+    stateDirs.push(stateDir);
+    const first = openLeaseDb(stateDir);
+    const second = openLeaseDb(stateDir);
+    dbs.push(first, second);
+    const cell = { factoryId: factoryId("factory-1"), repoPath: repo, cellId: cellId("cell-1") };
+
+    expect(holdMount(first, { ...cell, attemptId: "attempt-a" }).ok).toBe(true);
+    const fromSecond = holdMount(second, { ...cell, attemptId: "attempt-b" });
+    expect(fromSecond.ok).toBe(false);
+    if (!fromSecond.ok) expect(fromSecond.error.details["holder"]).toBe("attempt-a");
+
+    // The losing connection cannot remove the row the winning attempt still holds.
+    expect(releaseMount(second, { ...cell, attemptId: "attempt-b" }).ok).toBe(true);
+    expect(listMounts(first, repo)).toHaveLength(1);
+  });
+
   it("appends one row per factory and keeps declared paths", async () => {
     const repo = await newRepo();
     const db = await newDb();
@@ -578,15 +737,19 @@ describe("mount registry", () => {
   it("keeps the row while another cell holds it and removes it with the last holder", async () => {
     const repo = await newRepo();
     const db = await newDb();
-    const one = { factoryId: factoryId("factory-1"), repoPath: repo, cellId: cellId("cell-1") };
-    const two = { ...one, cellId: cellId("cell-2") };
+    const one = {
+      factoryId: factoryId("factory-1"),
+      repoPath: repo,
+      cellId: cellId("cell-1"),
+      attemptId: "attempt-1",
+    };
+    const two = { ...one, cellId: cellId("cell-2"), attemptId: "attempt-2" };
 
     expect(holdMount(db, one).ok).toBe(true);
     expect(holdMount(db, two).ok).toBe(true);
 
     expect(releaseMount(db, one).ok).toBe(true);
     expect(listMounts(db, repo)).toHaveLength(1);
-    expect(listMountHolders(db, one.factoryId, repo)).toEqual([two.cellId]);
 
     expect(releaseMount(db, two).ok).toBe(true);
     expect(listMounts(db, repo)).toEqual([]);
@@ -595,7 +758,12 @@ describe("mount registry", () => {
   it("keeps a row this factory registered durably after its only cell releases", async () => {
     const repo = await newRepo();
     const db = await newDb();
-    const use = { factoryId: factoryId("factory-1"), repoPath: repo, cellId: cellId("cell-1") };
+    const use = {
+      factoryId: factoryId("factory-1"),
+      repoPath: repo,
+      cellId: cellId("cell-1"),
+      attemptId: "attempt-1",
+    };
 
     expect(mountRepo(db, { factoryId: use.factoryId, repo }).ok).toBe(true);
     expect(holdMount(db, use).ok).toBe(true);
@@ -607,7 +775,12 @@ describe("mount registry", () => {
   it("refuses unmountRepo while a cell still holds the mount and names the holders", async () => {
     const repo = await newRepo();
     const db = await newDb();
-    const use = { factoryId: factoryId("factory-1"), repoPath: repo, cellId: cellId("cell-1") };
+    const use = {
+      factoryId: factoryId("factory-1"),
+      repoPath: repo,
+      cellId: cellId("cell-1"),
+      attemptId: "attempt-1",
+    };
     expect(mountRepo(db, { factoryId: use.factoryId, repo }).ok).toBe(true);
     expect(holdMount(db, use).ok).toBe(true);
 
@@ -619,7 +792,6 @@ describe("mount registry", () => {
     }
     // The shared resource and its hold both survive the refusal.
     expect(listMounts(db, repo)).toHaveLength(1);
-    expect(listMountHolders(db, use.factoryId, repo)).toEqual([use.cellId]);
 
     expect(releaseMount(db, use).ok).toBe(true);
     expect(unmountRepo(db, use.factoryId, repo).ok).toBe(true);
@@ -649,27 +821,37 @@ describe("mount registry", () => {
     dbs.push(first, second);
     const factory = factoryId("factory-1");
 
-    expect(holdMount(first, { factoryId: factory, repoPath: repo, cellId: cellId("cell-1") }).ok).toBe(
-      true,
-    );
-    expect(holdMount(second, { factoryId: factory, repoPath: repo, cellId: cellId("cell-2") }).ok).toBe(
-      true,
-    );
+    expect(
+      holdMount(first, {
+        factoryId: factory,
+        repoPath: repo,
+        cellId: cellId("cell-1"),
+        attemptId: "attempt-1",
+      }).ok,
+    ).toBe(true);
+    expect(
+      holdMount(second, {
+        factoryId: factory,
+        repoPath: repo,
+        cellId: cellId("cell-2"),
+        attemptId: "attempt-2",
+      }).ok,
+    ).toBe(true);
 
     // One row for the factory+repository pair, two holders, seen from either connection.
     expect(listMounts(first, repo)).toHaveLength(1);
     expect(listMounts(second, repo)).toHaveLength(1);
-    expect(listMountHolders(second, factory, repo)).toEqual([cellId("cell-1"), cellId("cell-2")]);
   });
 
   it("leaves no row when the hold write fails inside the mount transaction", async () => {
     const repo = await newRepo();
     const real = await newDb();
 
-    const result = holdMount(dbFailingOn(real, "INSERT OR IGNORE INTO mount_uses"), {
+    const result = holdMount(dbFailingOn(real, "INSERT INTO mount_holds"), {
       factoryId: factoryId("factory-1"),
       repoPath: repo,
       cellId: cellId("cell-1"),
+      attemptId: "attempt-1",
     });
 
     expect(result.ok).toBe(false);
@@ -684,10 +866,11 @@ describe("mount registry", () => {
     const mounted = mountRepo(real, { factoryId: factoryId("factory-1"), repo });
     expect(mounted.ok).toBe(true);
 
-    const result = holdMount(dbFailingOn(real, "INSERT OR IGNORE INTO mount_uses"), {
+    const result = holdMount(dbFailingOn(real, "INSERT INTO mount_holds"), {
       factoryId: factoryId("factory-1"),
       repoPath: repo,
       cellId: cellId("cell-1"),
+      attemptId: "attempt-1",
     });
 
     expect(result.ok).toBe(false);
@@ -698,7 +881,12 @@ describe("mount registry", () => {
   it("settles a repeated release as done", async () => {
     const repo = await newRepo();
     const db = await newDb();
-    const use = { factoryId: factoryId("factory-1"), repoPath: repo, cellId: cellId("cell-1") };
+    const use = {
+      factoryId: factoryId("factory-1"),
+      repoPath: repo,
+      cellId: cellId("cell-1"),
+      attemptId: "attempt-1",
+    };
     expect(holdMount(db, use).ok).toBe(true);
     expect(releaseMount(db, use).ok).toBe(true);
     expect(releaseMount(db, use).ok).toBe(true);

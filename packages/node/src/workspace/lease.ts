@@ -93,13 +93,18 @@ CREATE TABLE IF NOT EXISTS mounts (
 -- One row per (factory, repository), so two writers cannot both append the same mount.
 CREATE UNIQUE INDEX IF NOT EXISTS mounts_unique_factory_repo ON mounts (factory_id, repo_path);
 
--- A-24 lifetime: which cells currently hold a mount, and whether a factory registered it durably.
-CREATE TABLE IF NOT EXISTS mount_uses (
+-- A-24 lifetime: which landing attempt holds a cell's mount, and whether a factory registered it
+-- durably. The attempt id is the ownership token: only the attempt that wrote a hold may release
+-- it, so a losing concurrent attempt for the same cell cannot strip the winner's hold.
+CREATE TABLE IF NOT EXISTS mount_holds (
   factory_id TEXT NOT NULL,
   repo_path  TEXT NOT NULL,
   cell_id    TEXT NOT NULL,
+  attempt_id TEXT NOT NULL,
   PRIMARY KEY (factory_id, repo_path, cell_id)
 );
+-- Superseded by mount_holds (holds are transient teardown state, meaningless across an upgrade).
+DROP TABLE IF EXISTS mount_uses;
 CREATE TABLE IF NOT EXISTS mount_claims (
   factory_id TEXT NOT NULL,
   repo_path  TEXT NOT NULL,

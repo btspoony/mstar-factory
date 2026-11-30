@@ -6,6 +6,7 @@ import {
   type DomainError,
   type Result,
 } from "../domain/index.js";
+import { randomUUID } from "node:crypto";
 import { assertHarnessIgnored, writeCharter } from "./charter.js";
 import { provision, type SetupEvidence } from "./install.js";
 import { acquireLease, releaseLease, type LeaseDb, type LeaseRecord } from "./lease.js";
@@ -25,6 +26,16 @@ export interface LandInput {
   /** Isolated pnpm store and cache for the install step; absence inherits the host's. */
   readonly storeDir?: string;
   readonly cacheDir?: string;
+  /** Fault injection for the residue recovery test only; production callers never set it. */
+  readonly injectFailure?: (worktreePath: string) => string | undefined;
+}
+
+/** Cleanup of a failed landing that could not finish; `retry()` resumes from the stuck step. */
+export interface FailedLanding {
+  readonly error: DomainError;
+  readonly cell: Cell;
+  /** Reverses what is still outstanding. Idempotent: a completed retry makes the next one a no-op. */
+  retry(): Promise<Result<void>>;
 }
 
 export interface CellHandle {
@@ -96,19 +107,48 @@ async function unwind(inverses: Inverse[]): Promise<string | undefined> {
   return undefined;
 }
 
-export async function landCell(input: LandInput): Promise<Result<CellHandle>> {
+/** A landing result; `failedLanding` accompanies a failure whose cleanup could not finish. */
+export type LandResult =
+  | { readonly ok: true; readonly value: CellHandle }
+  | { readonly ok: false; readonly error: DomainError; readonly failedLanding: FailedLanding };
+export async function landCell(
+  input: LandInput,
+): Promise<LandResult> {
   const { db, cell } = input;
+  const attemptId = randomUUID();
   const inverses: Inverse[] = [];
   let current = cell;
 
-  /** Reverses what was completed and keeps the original error; a stuck rollback is reported, never hidden. */
+  /** Reverses what is still outstanding; a completed retry leaves nothing to do. */
+  const retry = async (): Promise<Result<void>> => {
+    const stuck = await unwind(inverses);
+    return stuck === undefined
+      ? ok(undefined)
+      : err("LANDING_FAILED", "cleanup is still incomplete", { reason: "cleanup_incomplete", failure: stuck });
+  };
+
+  /**
+   * Reverses what was completed and keeps the original error. When an inverse cannot finish, the
+   * surviving stack goes into `details.cleanup` so the caller can finish it instead of stranding
+   * the reservations; the error is still the whole answer, so `Result` keeps its single shape.
+   */
   const cancel = async (error: DomainError): Promise<Result<CellHandle>> => {
     const rollback = await unwind(inverses);
+    if (rollback === undefined) return { ok: false, error };
     return {
       ok: false,
-      error:
-        rollback === undefined ? error : { ...error, details: { ...error.details, rollback } },
+      error: {
+        ...error,
+        details: { ...error.details, rollback, cleanup: { retry: "landCell(...).failedLanding" } },
+      },
     };
+  };
+
+  /** Every `return finishCancel(...)` hands back the resumable companion when cleanup was stuck. */
+  const finishCancel = async (error: DomainError): Promise<LandResult> => {
+    const settled = await cancel(error);
+    if (settled.ok) return settled;
+    return { ...settled, failedLanding: { error, cell: current, retry } };
   };
 
   /** A-14: any step after the leases leaves the cell `CELL_SETUP_FAILED`, rollback included. */
@@ -140,7 +180,7 @@ export async function landCell(input: LandInput): Promise<Result<CellHandle>> {
       ttlMs: input.ttlMs,
     }),
   );
-  if (!slot.ok) return cancel(slot.error);
+  if (!slot.ok) return finishCancel(slot.error);
   inverses.push(leaseInverse(slot.value.leaseId));
   const leases: LeaseRecord[] = [slot.value];
 
@@ -159,32 +199,38 @@ export async function landCell(input: LandInput): Promise<Result<CellHandle>> {
         ttlMs: input.ttlMs,
       }),
     );
-    if (!slice.ok) return cancel(slice.error);
+    if (!slice.ok) return finishCancel(slice.error);
     inverses.push(leaseInverse(slice.value.leaseId));
     leases.push(slice.value);
   }
 
   // 3 — the cell enters LANDING
   const granted = transition(cell, { type: "leaseGranted" });
-  if (!granted.ok) return cancel(granted.error);
+  if (!granted.ok) return finishCancel(granted.error);
   current = granted.value;
 
   // 4 — the repository must already ignore .mstar/
   const ignored = await containedAsync(() => assertHarnessIgnored(cell.repoPath));
-  if (!ignored.ok) return cancel(setupFailed(ignored.error));
+  if (!ignored.ok) return finishCancel(setupFailed(ignored.error));
 
   // 5 — the shared mount row and this cell's hold on it, appended atomically: a concurrent
   // landing of the same repository cannot create a second row, and no writer can observe this
   // cell's hold missing while the row is already counted for it.
   const mount = contained(() =>
-    holdMount(db, { factoryId: cell.factoryId, repoPath: cell.repoPath, cellId: cell.id }),
+    holdMount(db, {
+      factoryId: cell.factoryId,
+      repoPath: cell.repoPath,
+      cellId: cell.id,
+      attemptId,
+    }),
   );
-  if (!mount.ok) return cancel(setupFailed(mount.error));
+  if (!mount.ok) return finishCancel(setupFailed(mount.error));
   inverses.push(async () => {
     const released = await releaseMount(db, {
       factoryId: cell.factoryId,
       repoPath: cell.repoPath,
       cellId: cell.id,
+      attemptId,
     });
     // A row another cell holds, or one this factory registered durably, outlives this cell on
     // purpose: releaseMount reports that as success, so only a real store failure lands here.
@@ -194,16 +240,27 @@ export async function landCell(input: LandInput): Promise<Result<CellHandle>> {
   // 6 — worktree. Its inverse is in place before the attempt: a failed `git worktree add` that
   // cannot clean its own partials reports them in the error details, never as a silent orphan.
   let worktree: WorktreeHandle | undefined;
-  let abandoned: string | undefined;
   inverses.push(async () => {
     if (worktree !== undefined) {
       const removed = await worktree.remove();
       return removed.ok ? undefined : `remove worktree ${worktree.path}: ${removed.error.message}`;
     }
-    // Creation failed: whatever it could not clean is this landing's own debris, so the
-    // cancellation must stop here and keep the reservations instead of releasing them under a
-    // surviving worktree. A refusal for an occupied cell reports no residue and cancels cleanly.
-    return abandoned === undefined ? undefined : `worktree creation left ${abandoned}`;
+    // Creation failed. Re-running the cleanup (rather than replaying a stale message) is what
+    // makes this inverse a real recovery path: once the debris is corrected it settles, and
+    // while it stands the reservations stay. An occupied cell reports no residue and cancels.
+    const residue = await createWorktree({
+      repo: cell.repoPath,
+      factoryId: cell.factoryId,
+      cellId: cell.id,
+      baseRef: "HEAD",
+    });
+    if (residue.ok) {
+      // The retry's add succeeded, so it left a worktree nobody wants: remove it, then settle.
+      await residue.value.remove();
+      return undefined;
+    }
+    const left = residue.error.details["residue"];
+    return typeof left === "string" ? `worktree creation left ${left}` : undefined;
   });
   const created = await containedAsync(() =>
     createWorktree({
@@ -213,16 +270,12 @@ export async function landCell(input: LandInput): Promise<Result<CellHandle>> {
       baseRef: "HEAD",
     }),
   );
-  if (!created.ok) {
-    const residue = created.error.details["residue"];
-    abandoned = typeof residue === "string" ? residue : undefined;
-    return cancel(setupFailed(created.error));
-  }
+  if (!created.ok) return finishCancel(setupFailed(created.error));
   worktree = created.value;
 
   // 7 — charter (it lives inside the worktree, so removing the worktree reverses it)
   const charter = await containedAsync(() => writeCharter(worktree.path, input.charterText));
-  if (!charter.ok) return cancel(setupFailed(charter.error));
+  if (!charter.ok) return finishCancel(setupFailed(charter.error));
 
   // 8 — dependencies, fail-closed
   const setup = await containedAsync(() =>
@@ -230,15 +283,18 @@ export async function landCell(input: LandInput): Promise<Result<CellHandle>> {
     provision(worktree.path, {
       ...(input.storeDir === undefined ? {} : { storeDir: input.storeDir }),
       ...(input.cacheDir === undefined ? {} : { cacheDir: input.cacheDir }),
+      ...(input.injectFailure === undefined ? {} : { injectFailure: input.injectFailure }),
     }),
   );
-  if (!setup.ok) return cancel(setupFailed(setup.error));
+  if (!setup.ok) return finishCancel(setupFailed(setup.error));
 
   // 9 — the cell is READY
   const landed = transition(current, { type: "landed" });
-  if (!landed.ok) return cancel(landed.error);
+  if (!landed.ok) return finishCancel(landed.error);
 
-  return ok({
+  return {
+    ok: true,
+    value: {
     cell: landed.value,
     mount: mount.value,
     leases,
@@ -255,5 +311,6 @@ export async function landCell(input: LandInput): Promise<Result<CellHandle>> {
       }
       return ok(undefined);
     },
-  });
+    },
+  };
 }
