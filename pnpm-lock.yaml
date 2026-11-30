@@ -185,7 +185,11 @@ importers:
         specifier: ^3.2.0
         version: 3.2.7(@types/node@24.19.4)
 
-  packages/hub: {}
+  packages/hub:
+    dependencies:
+      '@mstar-factory/node':
+        specifier: workspace:*
+        version: link:../node
 
   packages/node:
     devDependencies:
