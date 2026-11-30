@@ -2,7 +2,7 @@ import { execFile } from "node:child_process";
 import { lstatSync, realpathSync, statSync } from "node:fs";
 import { rm } from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
-import { err, ok, type CellId, type FactoryId, type Result } from "../domain/index.js";
+import { err, ok, validSegment, type CellId, type FactoryId, type Result } from "../domain/index.js";
 
 interface GitRun {
   readonly ok: boolean;
@@ -20,14 +20,56 @@ function runGit(cwd: string, args: readonly string[]): Promise<GitRun> {
   });
 }
 
-/** A-24: `<parent-of-repo>/<repo-basename>.worktrees/factory/<factoryId>`. */
-export function worktreeRootFor(repo: string, factoryId: FactoryId): string {
+/**
+ * The one anchor every A-24 path is proven against. It is derived from `repo` alone, so an id can
+ * never move the root it is validated against — that was the flaw in proving "inside the root"
+ * with a root built from the id under test.
+ */
+export function factoryAnchorFor(repo: string): string {
   const absolute = resolve(repo);
-  return join(`${dirname(absolute)}/${basename(absolute)}.worktrees`, "factory", factoryId);
+  return resolve(`${dirname(absolute)}/${basename(absolute)}.worktrees`, "factory");
 }
 
+/**
+ * Resolves a cell's A-24 path and proves it is exactly `<anchor>/<fid>/<cid>`. Both ids are
+ * validated as single segments here, so a constructor-bypassing id cannot reach `git` or `rm`.
+ */
+function ownedPath(
+  repo: string,
+  factoryId: FactoryId,
+  cellId: CellId,
+): Result<{ readonly path: string; readonly branch: string }> {
+  let factory: string;
+  let cell: string;
+  try {
+    factory = validSegment(factoryId, "factoryId");
+    cell = validSegment(cellId, "cellId");
+  } catch (cause) {
+    return err("LANDING_FAILED", "the cell path segments are not usable", {
+      reason: "id_invalid",
+      cause: String(cause),
+    });
+  }
+  const anchor = factoryAnchorFor(repo);
+  const path = resolve(anchor, factory, cell);
+  if (dirname(path) !== resolve(anchor, factory) || dirname(dirname(path)) !== anchor) {
+    return err("LANDING_FAILED", "the cell path is not exactly inside its factory", {
+      reason: "residue_outside_factory_root",
+      path,
+      root: anchor,
+    });
+  }
+  return ok({ path, branch: `factory/${factory}/${cell}` });
+}
+
+/** A-24: `<parent-of-repo>/<repo-basename>.worktrees/factory/<factoryId>/<cellId>`. */
 export function worktreePathFor(repo: string, factoryId: FactoryId, cellId: CellId): string {
-  return join(worktreeRootFor(repo, factoryId), cellId);
+  return join(factoryAnchorFor(repo), factoryId, cellId);
+}
+
+/** A-24: `<parent-of-repo>/<repo-basename>.worktrees/factory/<factoryId>`. */
+export function worktreeRootFor(repo: string, factoryId: FactoryId): string {
+  return join(factoryAnchorFor(repo), factoryId);
 }
 
 export function branchFor(factoryId: FactoryId, cellId: CellId): string {
@@ -37,6 +79,8 @@ export function branchFor(factoryId: FactoryId, cellId: CellId): string {
 export interface WorktreeHandle {
   readonly path: string;
   readonly branch: string;
+  /** The directory identity captured at creation; ownership evidence for cleanup callers. */
+  readonly identity: PathIdentity;
   remove(): Promise<Result<void>>;
 }
 
@@ -101,7 +145,7 @@ async function registrationAt(repo: string, path: string): Promise<Result<Regist
  * The directory itself, not the cell name: the lock reason repeats for a re-created cell, so a
  * retained handle needs something only the original directory carries.
  */
-interface PathIdentity {
+export interface PathIdentity {
   readonly dev: number;
   readonly ino: number;
   readonly birthtimeMs: number;
@@ -329,20 +373,18 @@ export async function cleanWorktreeResidue(input: {
   readonly repo: string;
   readonly factoryId: FactoryId;
   readonly cellId: CellId;
+  /**
+   * The directory identity the caller captured. When given, the target must still be that
+   * directory: a later re-land of the same cell is a different directory and is refused.
+   */
+  readonly expect?: PathIdentity;
 }): Promise<Result<void>> {
   const { repo } = input;
-  const path = worktreePathFor(repo, input.factoryId, input.cellId);
-  const branch = branchFor(input.factoryId, input.cellId);
-  // Defense in depth: ids are validated at construction, but a recursive delete re-proves the
-  // target is this cell's own directory before touching anything.
-  const root = `${resolve(worktreeRootFor(repo, input.factoryId))}/`;
-  if (!`${resolve(path)}/`.startsWith(root) || resolve(path) === resolve(root)) {
-    return err("LANDING_FAILED", "cleanup target is outside the factory root", {
-      reason: "residue_outside_factory_root",
-      path,
-      root,
-    });
-  }
+  // Prove the target against the repo-derived anchor before touching anything: ids are validated
+  // at construction, but a recursive delete re-proves the exact path it is about to remove.
+  const owned = ownedPath(repo, input.factoryId, input.cellId);
+  if (!owned.ok) return owned;
+  const { path, branch } = owned.value;
   const residue = await residueAt(repo, input.factoryId, input.cellId);
   if (residue === undefined) return ok(undefined);
 
@@ -363,6 +405,14 @@ export async function cleanWorktreeResidue(input: {
   if (state.kind === "unverifiable") {
     return err("LANDING_FAILED", "operator cleanup cannot inspect the directory", {
       reason: "residue_unverifiable",
+      path,
+    });
+  }
+  // Bound to the resource: a directory that is not the one the caller captured is someone
+  // else's (a re-landed cell), never this callback's to remove.
+  if (input.expect !== undefined && state.kind === "present" && !sameIdentity(state.identity, input.expect)) {
+    return err("LANDING_FAILED", "the residue is not the one this attempt left", {
+      reason: "residue_not_owned",
       path,
     });
   }
@@ -396,8 +446,11 @@ export async function createWorktree(
   input: CreateWorktreeInput,
 ): Promise<Result<WorktreeHandle>> {
   const { repo } = input;
-  const path = worktreePathFor(repo, input.factoryId, input.cellId);
-  const branch = branchFor(input.factoryId, input.cellId);
+  // The same anchored proof runs before git: an id that could not address a cell never reaches
+  // `git worktree add`, so no registration or branch is created outside the factory.
+  const owned = ownedPath(repo, input.factoryId, input.cellId);
+  if (!owned.ok) return owned;
+  const { path, branch } = owned.value;
   const reason = lockReasonFor(input.factoryId, input.cellId);
 
   // The branch is reused across attempts (teardown never deletes it), so an existing one is
@@ -454,6 +507,7 @@ export async function createWorktree(
   return ok({
     path,
     branch,
+    identity,
     remove(): Promise<Result<void>> {
       return removeOwned(repo, path, branch, identity);
     },

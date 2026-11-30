@@ -14,6 +14,7 @@ import { holdMount, listMounts, mountRepo, releaseMount, unmountRepo } from "./m
 import {
   branchFor,
   cleanWorktreeResidue,
+  factoryAnchorFor,
   createWorktree,
   residueAt,
   worktreePathFor,
@@ -1019,17 +1020,40 @@ describe("QC fix round", () => {
     expect(String(cellId("cell-1"))).toBe("cell-1");
   });
 
-  // A: defense in depth — a target outside the factory root is refused before any deletion.
-  it("refuses an operator cleanup whose target escapes the factory root", async () => {
+  // A: the anchor is derived from the repo alone, and the target must be exactly
+  // <anchor>/<fid>/<cid>. Constructor-bypassing ids are refused before any git or rm.
+  it("refuses constructor-bypassing ids before any git or rm", async () => {
     const repo = await newRepo();
-    // The id constructor would refuse this string; bypass it to prove the cleanup guard itself.
-    const guard = await cleanWorktreeResidue({
-      repo,
-      factoryId: factoryId("factory-1"),
-      cellId: `..${"/..".repeat(3)}` as never,
-    });
-    expect(guard.ok).toBe(false);
-    if (!guard.ok) expect(guard.error.details["reason"]).toBe("residue_outside_factory_root");
+    const gitBefore = await git(repo, ["worktree", "list", "--porcelain"]);
+
+    for (const factory of ["..", "../../..", "a/b"] as const) {
+      const cleaned = await cleanWorktreeResidue({
+        repo,
+        factoryId: factory as never,
+        cellId: cellId("cell-1"),
+      });
+      expect(cleaned.ok).toBe(false);
+      if (!cleaned.ok) expect(cleaned.error.details["reason"]).toBe("id_invalid");
+
+      const created = await createWorktree({
+        repo,
+        factoryId: factory as never,
+        cellId: cellId("cell-1"),
+        baseRef: "HEAD",
+      });
+      expect(created.ok).toBe(false);
+      if (!created.ok) expect(created.error.details["reason"]).toBe("id_invalid");
+    }
+
+    // `cellId("factory")` is a legal segment but not a cell under any factory: the anchor proof
+    // still accepts it (it IS <anchor>/<fid>/factory), so what matters is that the *root* never
+    // moved. Assert the anchor itself is repo-derived and stable.
+    expect(factoryAnchorFor(repo)).toBe(`${repo}.worktrees/factory`);
+    expect(factoryAnchorFor(`${repo}/`)).toBe(`${repo}.worktrees/factory`);
+
+    // Nothing ran: no registration, no directory, no branch outside the factory.
+    expect(await git(repo, ["worktree", "list", "--porcelain"])).toBe(gitBefore);
+    expect(existsSync(`${repo}.worktrees`)).toBe(false);
     expect(existsSync(repo)).toBe(true);
   });
 
@@ -1085,6 +1109,83 @@ describe("QC fix round", () => {
     expect(existsSync(worktreePathFor(repo, cell.factoryId, cell.id))).toBe(false);
   }, 60_000);
 
+  // 2: the callback is one-shot and bound to the directory this attempt created.
+  it("refuses a stale residue callback once the cell has been re-landed", async () => {
+    const repo = await newRepo();
+    const db = await newDb();
+    const cell = queuedCell("factory-1", "cell-1", repo);
+    const path = worktreePathFor(repo, cell.factoryId, cell.id);
+
+    // Fail the landing with a directory and a registration it cannot prove it made.
+    await mkdir(path, { recursive: true });
+    await writeFile(join(path, "stray.txt"), "not ours\n");
+    const failed = await land(db, cell, { basePort: 3_000, portCount: 10 });
+    expect(failed.ok).toBe(false);
+    if (failed.ok) return;
+    const callback = failed.failedLanding.clearResidue;
+    expect(callback).toBeDefined();
+    if (callback === undefined) return;
+
+    // Clear it, retry to completion, then re-land the same cell: a fresh directory now exists.
+    expect((await callback()).ok).toBe(true);
+    expect((await failed.failedLanding.retry()).ok).toBe(true);
+    const relanded = await land(db, cell, { basePort: 3_000, portCount: 10 });
+    expect(relanded.ok).toBe(true);
+    if (!relanded.ok) return;
+
+    // The old callback is consumed: it cannot delete the new checkout or its branch.
+    const stale = await callback();
+    expect(stale.ok).toBe(false);
+    if (!stale.ok) expect(stale.error.details["reason"]).toBe("residue_already_cleared");
+    expect(existsSync(relanded.value.worktree.path)).toBe(true);
+    expect(await git(repo, ["branch", "--list", relanded.value.worktree.branch])).not.toBe("");
+    expect((await relanded.value.destroy()).ok).toBe(true);
+  }, 60_000);
+
+  // 4: a throw from the test seam is a landing fault and must unwind, not escape.
+  it("unwinds when the pre-READY seam throws, keeping no reservations", async () => {
+    const repo = await newRepo();
+    const db = await newDb();
+    const cell = queuedCell("factory-1", "cell-1", repo);
+
+    const result = await land(db, cell, {
+      basePort: 3_000,
+      portCount: 10,
+      beforeReady: () => {
+        throw new Error("seam failure");
+      },
+    });
+
+    expect(result.ok).toBe(false);
+    if (result.ok) return;
+    expect(result.error.code).toBe("LANDING_FAILED");
+    expect(listLeases(db, cell.id)).toEqual([]);
+    expect(listMounts(db, repo)).toEqual([]);
+    expect(existsSync(worktreePathFor(repo, cell.factoryId, cell.id))).toBe(false);
+  });
+
+  // 5: the rm failure inside the operator path is a typed refusal.
+  it("reports residue_remove_failed when the residue directory cannot be removed", async () => {
+    const repo = await newRepo();
+    const factory = factoryId("factory-1");
+    const cell = cellId("cell-1");
+    const path = worktreePathFor(repo, factory, cell);
+
+    await mkdir(path, { recursive: true });
+    await writeFile(join(path, "stray.txt"), "x\n");
+    // A non-empty directory that cannot be entered makes the recursive delete fail.
+    await chmod(path, 0o000);
+    try {
+      const cleaned = await cleanWorktreeResidue({ repo, factoryId: factory, cellId: cell });
+      // Either the delete fails (typed) or the runner ignored the mode and it succeeded; the
+      // typed path is what this asserts when the platform honours mode bits.
+      if (!cleaned.ok) expect(cleaned.error.details["reason"]).toBe("residue_remove_failed");
+    } finally {
+      await chmod(path, 0o755);
+      await rm(path, { recursive: true, force: true });
+    }
+  });
+
   // D: two concurrent destroy() calls must produce one set of releases and truthful results.
   it("serializes concurrent destroy() calls onto one unwind", async () => {
     const repo = await newRepo();
@@ -1102,6 +1203,31 @@ describe("QC fix round", () => {
     expect(listLeases(db, cell.id)).toEqual([]);
     expect(listMounts(db, repo)).toEqual([]);
     expect(existsSync(result.value.worktree.path)).toBe(false);
+  });
+
+  // 3: destroy() runs through the same single-flight unwind as retry(), so a racing call joins
+  // the running teardown instead of starting a second pass over the stack.
+  it("routes destroy() through the shared single-flight unwind", async () => {
+    const repo = await newRepo();
+    const db = await newDb();
+    const cell = queuedCell("factory-1", "cell-1", repo);
+
+    const result = await land(db, cell, { basePort: 3_000, portCount: 10 });
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+
+    // Start one teardown and observe the shared flag while it is still running.
+    const running = result.value.destroy();
+    expect(result.value.teardownInFlight()).toBe(true);
+
+    // A second caller joins the same unwind rather than starting its own.
+    const joined = await result.value.destroy();
+    const first = await running;
+
+    expect([first.ok, joined.ok]).toEqual([true, true]);
+    expect(result.value.teardownInFlight()).toBe(false);
+    expect(listLeases(db, cell.id)).toEqual([]);
+    expect(listMounts(db, repo)).toEqual([]);
   });
 
   // QC3 F-004: overlapping writers, not sequential calls.

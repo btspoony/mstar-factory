@@ -300,6 +300,39 @@ export function releaseLease(db: LeaseDb, leaseId: string): Result<void> {
   return ok(undefined);
 }
 
+/**
+ * A-23: whether the cell still holds every one of its reservations, judged in a single read
+ * transaction so a slot and a port slice cannot be found live one after the other.
+ */
+export function leasesHeldBy(
+  db: LeaseDb,
+  cellIdValue: CellId,
+  leases: readonly LeaseRecord[],
+): Result<boolean> {
+  try {
+    db.connection.exec("BEGIN");
+  } catch (cause) {
+    return err("LANDING_FAILED", "lease store is busy", { reason: "lease_store_busy", cause: String(cause) });
+  }
+  try {
+    const now = new Date().toISOString();
+    for (const lease of leases) {
+      const row = db.connection
+        .prepare("SELECT cell_id, epoch FROM leases WHERE lease_id = ? AND expires_at > ?")
+        .get(lease.leaseId, now) as unknown as { readonly cell_id: string; readonly epoch: number } | undefined;
+      if (row === undefined || row.cell_id !== cellIdValue || row.epoch !== lease.epoch) {
+        db.connection.exec("COMMIT");
+        return ok(false);
+      }
+    }
+    db.connection.exec("COMMIT");
+    return ok(true);
+  } catch (cause) {
+    if (db.connection.isTransaction) db.connection.exec("ROLLBACK");
+    return err("LANDING_FAILED", "lease store read failed", { reason: "lease_store_busy", cause: String(cause) });
+  }
+}
+
 export function readLease(db: LeaseDb, leaseId: string): Result<LeaseRecord | undefined> {
   const row = db.connection
     .prepare(`SELECT ${COLUMNS} FROM leases WHERE lease_id = ? AND expires_at > ?`)

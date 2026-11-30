@@ -6,7 +6,7 @@ export type CellId = string & { readonly __brand: "CellId" };
  * could move that segment — a separator, `..`, a NUL — is refused at construction rather than
  * being discovered by a recursive delete later.
  */
-function validSegment(value: unknown, field: string): string {
+export function validSegment(value: unknown, field: string): string {
   if (typeof value !== "string") throw new Error(`${field} must be a string`);
   if (value === "") throw new Error(`${field} must not be empty`);
   if (value === "." || value === "..") throw new Error(`${field} must not be a relative path segment`);

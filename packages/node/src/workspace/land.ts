@@ -11,7 +11,7 @@ import { assertHarnessIgnored, writeCharter } from "./charter.js";
 import { provision, type SetupEvidence } from "./install.js";
 import {
   acquireLease,
-  readLease,
+  leasesHeldBy,
   releaseLease,
   type LeaseDb,
   type LeaseRecord,
@@ -21,6 +21,7 @@ import {
   cleanWorktreeResidue,
   createWorktree,
   residueAt,
+  type PathIdentity,
   type WorktreeHandle,
 } from "./worktree.js";
 
@@ -51,6 +52,8 @@ export interface CellHandle {
   readonly worktree: WorktreeHandle;
   readonly charterPath: string;
   readonly setup: SetupEvidence;
+  /** Whether a teardown is running right now; two concurrent callers must see one unwinding. */
+  teardownInFlight(): boolean;
   /**
    * Reverse of the landing sequence, reservations last: the worktree and the mount hold always
    * go before the slot and port slice, so a worktree that survives keeps them for a retry.
@@ -170,6 +173,10 @@ export async function landCell(
 
   /** Whether this attempt reached the worktree step, i.e. may own debris at the cell path. */
   let reachedWorktree = false;
+  /** The directory this attempt created, captured once the add succeeded. */
+  let createdIdentity: PathIdentity | undefined;
+  /** The operator callback is one-shot: a settled failure must not delete a later re-land. */
+  let residueCleared = false;
 
   /**
    * Reverses what was completed and keeps the original error. When an inverse cannot finish, the
@@ -188,6 +195,9 @@ export async function landCell(
     };
   };
 
+  /** Test observability: whether a teardown is currently running on this landing. */
+  const teardownInFlight = (): boolean => inFlight !== undefined;
+
   /** Every `return finishCancel(...)` hands back the resumable companion when cleanup was stuck. */
   const finishCancel = async (error: DomainError): Promise<LandResult> => {
     const settled = await cancel(error);
@@ -204,12 +214,20 @@ export async function landCell(
         ...(reachedWorktree === false
           ? {}
           : {
-              clearResidue: () =>
-                cleanWorktreeResidue({
+              clearResidue: async () => {
+                if (residueCleared) {
+                  return err("LANDING_FAILED", "residue cleanup already ran for this attempt", {
+                    reason: "residue_already_cleared",
+                  });
+                }
+                residueCleared = true;
+                return cleanWorktreeResidue({
                   repo: cell.repoPath,
                   factoryId: cell.factoryId,
                   cellId: cell.id,
-                }),
+                  ...(createdIdentity === undefined ? {} : { expect: createdIdentity }),
+                });
+              },
             }),
       },
     };
@@ -331,6 +349,7 @@ export async function landCell(
     return finishCancel(setupFailed(created.error));
   }
   worktree = created.value;
+  createdIdentity = created.value.identity;
 
   // 7 — the destination checkout must ignore .mstar/ before the charter lands in it. A reused
   // cell branch can carry a different .gitignore from the source checkout that was checked before.
@@ -350,27 +369,28 @@ export async function landCell(
   );
   if (!setup.ok) return finishCancel(setupFailed(setup.error));
 
-  input.beforeReady?.();
+  // Test seam: a throw here is a landing fault like any other and must unwind, not escape.
+  const seam = contained(() => {
+    input.beforeReady?.();
+    return ok(undefined);
+  });
+  if (!seam.ok) return finishCancel(setupFailed(seam.error));
 
-  // 9 — the cell is READY, but only while the reservations that admit it are still live and are
-  // still this cell's. Setup can outlast the TTL, and another attempt may then hold the capacity.
-  for (const lease of leases) {
-    const live = contained(() => readLease(db, lease.leaseId));
-    if (!live.ok) return finishCancel(setupFailed(live.error));
-    const record = live.value;
-    if (record === undefined || record.cellId !== cell.id || record.epoch !== lease.epoch) {
-      const expired: DomainError = {
-        code: "LANDING_FAILED",
-        message: "the reservation expired before the cell was ready",
-        details: {
-          reason: "lease_expired_before_ready",
-          kind: lease.kind,
-          leaseId: lease.leaseId,
-          epoch: lease.epoch,
-        },
-      };
-      return finishCancel(setupFailed(expired));
-    }
+  // 9 — the cell is READY, but only while *both* reservations that admit it are live and are
+  // still this cell's, proven in one transaction so one cannot lapse between the two reads.
+  const reservations = contained(() => leasesHeldBy(db, cell.id, leases));
+  if (!reservations.ok) return finishCancel(setupFailed(reservations.error));
+  if (!reservations.value) {
+    const expired: DomainError = {
+      code: "LANDING_FAILED",
+      message: "the reservation expired before the cell was ready",
+      details: {
+        reason: "lease_expired_before_ready",
+        kind: "slot+port_slice",
+        epochs: leases.map((lease) => lease.epoch),
+      },
+    };
+    return finishCancel(setupFailed(expired));
   }
   const landed = transition(current, { type: "landed" });
   if (!landed.ok) return finishCancel(landed.error);
@@ -384,8 +404,9 @@ export async function landCell(
     worktree,
     charterPath: charter.value,
     setup: setup.value,
+    teardownInFlight,
     destroy: async () => {
-      const failure = await unwind(inverses);
+      const failure = await drain();
       if (failure !== undefined) {
         return err("LANDING_FAILED", "cell teardown incomplete; its reservations are kept", {
           reason: "destroy_incomplete",
