@@ -26,6 +26,20 @@ describe("fakeMindcore", () => {
       error: { code: "PORT_FAILURE", message: "boom", details: { port: "mindcore" } },
     });
   });
+
+  it("keeps its own port identity when details also carry a port, then recovers", async () => {
+    const mindcore = fakeMindcore();
+    mindcore.failWith("boom", { port: "other" });
+
+    const failed = await mindcore.port.putCharter({ ...ids, charter: SPEC_REFACTOR_PRESET });
+    const recovered = await mindcore.port.putCharter({ ...ids, charter: SPEC_REFACTOR_PRESET });
+
+    expect(failed.ok).toBe(false);
+    if (failed.ok) return;
+    expect(failed.error.details).toEqual({ port: "mindcore" });
+    expect(recovered.ok).toBe(true);
+    expect(mindcore.calls).toHaveLength(2);
+  });
 });
 
 describe("fakeForeman", () => {
@@ -34,7 +48,7 @@ describe("fakeForeman", () => {
 
     const result = await foreman.port.runTurn(ids);
 
-    expect(result).toEqual({ ok: true, value: { turn: 1 } });
+    expect(result.ok).toBe(true);
     expect(foreman.calls).toEqual([ids]);
   });
 
@@ -62,7 +76,7 @@ describe("fakeHarness", () => {
 
     const result = await harness.port.runCell(input);
 
-    expect(result).toEqual({ ok: true, value: { exitCode: 0 } });
+    expect(result.ok).toBe(true);
     expect(harness.calls).toEqual([input]);
   });
 

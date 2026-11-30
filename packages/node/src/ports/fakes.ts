@@ -31,7 +31,7 @@ function failureRecorder(name: string): {
       if (failure === undefined) return ok(value);
       const { message, details } = failure;
       failure = undefined;
-      return err("PORT_FAILURE", message, { port: name, ...details });
+      return err("PORT_FAILURE", message, { ...details, port: name });
     },
   };
 }
