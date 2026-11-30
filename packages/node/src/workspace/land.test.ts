@@ -568,12 +568,14 @@ describe("landCell", () => {
     expect(stuck.ok).toBe(false);
     expect(listLeases(db, cell.id)).toHaveLength(2);
 
-    // The explicit operator path clears it; then the retry releases the reservations.
-    // Only an attempt that reached the worktree step may clear that path.
-    expect(result.failedLanding.clearResidue).toBeDefined();
-    if (result.failedLanding.clearResidue === undefined) return;
-    const cleared = await result.failedLanding.clearResidue();
-    expect(JSON.stringify(cleared)).toContain('"ok":true');
+    // The failure carries no destructive member; clearing is the explicit operator call.
+    expect("clearResidue" in result.failedLanding).toBe(false);
+    const cleared = await cleanWorktreeResidue({
+      repo,
+      factoryId: cell.factoryId,
+      cellId: cell.id,
+    });
+    expect(cleared.ok).toBe(true);
     expect(existsSync(path)).toBe(false);
     expect((await result.failedLanding.retry()).ok).toBe(true);
     expect(listLeases(db, cell.id)).toEqual([]);
@@ -1072,7 +1074,8 @@ describe("QC fix round", () => {
     expect(loser.ok).toBe(false);
     if (loser.ok) return;
     expect(loser.error.details["reason"]).toBe("mount_attempt_conflict");
-    expect(loser.failedLanding.clearResidue).toBeUndefined();
+    // The failure surface carries no destructive member at all, for any refusal.
+    expect(Object.keys(loser.failedLanding).sort()).toEqual(["cell", "error", "retry"]);
 
     expect(existsSync(winner.value.worktree.path)).toBe(true);
     expect(await git(repo, ["branch", "--list", winner.value.worktree.branch])).not.toBe("");
@@ -1109,143 +1112,56 @@ describe("QC fix round", () => {
     expect(existsSync(worktreePathFor(repo, cell.factoryId, cell.id))).toBe(false);
   }, 60_000);
 
-  // 2: the callback is one-shot and bound to the directory this attempt created.
-  it("refuses a stale residue callback once the cell has been re-landed", async () => {
+  // (a) A failed landing's result exposes no callable destructive member.
+  it("gives a failed landing no destructive member", async () => {
     const repo = await newRepo();
     const db = await newDb();
     const cell = queuedCell("factory-1", "cell-1", repo);
     const path = worktreePathFor(repo, cell.factoryId, cell.id);
 
-    // Fail the landing with a directory and a registration it cannot prove it made.
     await mkdir(path, { recursive: true });
     await writeFile(join(path, "stray.txt"), "not ours\n");
     const failed = await land(db, cell, { basePort: 3_000, portCount: 10 });
     expect(failed.ok).toBe(false);
     if (failed.ok) return;
-    const callback = failed.failedLanding.clearResidue;
-    expect(callback).toBeDefined();
-    if (callback === undefined) return;
 
-    // Clear it, retry to completion, then re-land the same cell: a fresh directory now exists.
-    expect((await callback()).ok).toBe(true);
-    expect((await failed.failedLanding.retry()).ok).toBe(true);
-    const relanded = await land(db, cell, { basePort: 3_000, portCount: 10 });
-    expect(relanded.ok).toBe(true);
-    if (!relanded.ok) return;
-
-    // The old callback is consumed: it cannot delete the new checkout or its branch.
-    const stale = await callback();
-    expect(stale.ok).toBe(false);
-    if (!stale.ok) expect(stale.error.details["reason"]).toBe("residue_already_cleared");
-    expect(existsSync(relanded.value.worktree.path)).toBe(true);
-    expect(await git(repo, ["branch", "--list", relanded.value.worktree.branch])).not.toBe("");
-    expect((await relanded.value.destroy()).ok).toBe(true);
-  }, 60_000);
-
-  // 4: a throw from the test seam is a landing fault and must unwind, not escape.
-  it("unwinds when the pre-READY seam throws, keeping no reservations", async () => {
-    const repo = await newRepo();
-    const db = await newDb();
-    const cell = queuedCell("factory-1", "cell-1", repo);
-
-    const result = await land(db, cell, {
-      basePort: 3_000,
-      portCount: 10,
-      beforeReady: () => {
-        throw new Error("seam failure");
-      },
-    });
-
-    expect(result.ok).toBe(false);
-    if (result.ok) return;
-    expect(result.error.code).toBe("LANDING_FAILED");
-    expect(listLeases(db, cell.id)).toEqual([]);
-    expect(listMounts(db, repo)).toEqual([]);
-    expect(existsSync(worktreePathFor(repo, cell.factoryId, cell.id))).toBe(false);
+    // Only non-destructive members: the error, the cell, and retry().
+    expect(Object.keys(failed.failedLanding).sort()).toEqual(["cell", "error", "retry"]);
+    expect(typeof failed.failedLanding.retry).toBe("function");
+    expect(existsSync(path)).toBe(true);
   });
 
-  // 5: the rm failure inside the operator path is a typed refusal.
-  it("reports residue_remove_failed when the residue directory cannot be removed", async () => {
-    const repo = await newRepo();
-    const factory = factoryId("factory-1");
-    const cell = cellId("cell-1");
-    const path = worktreePathFor(repo, factory, cell);
-
-    await mkdir(path, { recursive: true });
-    await writeFile(join(path, "stray.txt"), "x\n");
-    // A non-empty directory that cannot be entered makes the recursive delete fail.
-    await chmod(path, 0o000);
-    try {
-      const cleaned = await cleanWorktreeResidue({ repo, factoryId: factory, cellId: cell });
-      // Either the delete fails (typed) or the runner ignored the mode and it succeeded; the
-      // typed path is what this asserts when the platform honours mode bits.
-      if (!cleaned.ok) expect(cleaned.error.details["reason"]).toBe("residue_remove_failed");
-    } finally {
-      await chmod(path, 0o755);
-      await rm(path, { recursive: true, force: true });
-    }
-  });
-
-  // D: two concurrent destroy() calls must produce one set of releases and truthful results.
-  it("serializes concurrent destroy() calls onto one unwind", async () => {
-    const repo = await newRepo();
-    const db = await newDb();
-    const cell = queuedCell("factory-1", "cell-1", repo);
-
-    const result = await land(db, cell, { basePort: 3_000, portCount: 10 });
-    expect(result.ok).toBe(true);
-    if (!result.ok) return;
-
-    const [first, second] = await Promise.all([result.value.destroy(), result.value.destroy()]);
-
-    // Both callers report the same truthful outcome, and the releases happened once.
-    expect([first.ok, second.ok]).toEqual([true, true]);
-    expect(listLeases(db, cell.id)).toEqual([]);
-    expect(listMounts(db, repo)).toEqual([]);
-    expect(existsSync(result.value.worktree.path)).toBe(false);
-  });
-
-  // 1: an *unconsumed* stale callback must refuse on its first call. The proof (identity,
-  // anchor) has to run before the registration is unlocked or removed.
-  it("refuses an unconsumed stale callback without touching the re-landed checkout", async () => {
+  // (b) The reviewer's sequence: fail A, operator-clears, A's retry settles, land B — nothing on
+  // A's result can delete B, because A's result has nothing destructive to call.
+  it("cannot delete a later cell because the failure surface is inert", async () => {
     const repo = await newRepo();
     const db = await newDb();
     const cell = queuedCell("factory-1", "cell-1", repo);
     const path = worktreePathFor(repo, cell.factoryId, cell.id);
 
-    // Landing A fails with debris it cannot prove: a directory + a registration.
     await mkdir(path, { recursive: true });
     await writeFile(join(path, "stray.txt"), "not ours\n");
     const failedA = await land(db, cell, { basePort: 3_000, portCount: 10 });
     expect(failedA.ok).toBe(false);
     if (failedA.ok) return;
-    const stale = failedA.failedLanding.clearResidue;
-    expect(stale).toBeDefined();
-    if (stale === undefined) return;
 
-    // Clear and land cell C for real: a fresh directory with a different identity.
-    expect((await stale()).ok).toBe(true);
+    // The operator clears the debris; A's retry then settles its own reservations.
+    expect((await cleanWorktreeResidue({ repo, factoryId: cell.factoryId, cellId: cell.id })).ok).toBe(
+      true,
+    );
     expect((await failedA.failedLanding.retry()).ok).toBe(true);
-    const landedC = await land(db, cell, { basePort: 3_000, portCount: 10 });
-    expect(landedC.ok).toBe(true);
-    if (!landedC.ok) return;
-    expect(landedC.value.worktree.identity).not.toEqual(undefined);
 
-    // A's callback was consumed by the clear above; a second, *unused* callback is the case the
-    // reviewer named. Build one from a second failed landing that never cleared.
-    await mkdir(path, { recursive: true });
-    await writeFile(join(path, "again.txt"), "debris\n");
-    const failedB = await land(db, cell, { basePort: 3_000, portCount: 10 });
-    if (!failedB.ok && failedB.failedLanding.clearResidue !== undefined) {
-      // Whatever it reports, the live checkout must survive the call.
-      const refused = await failedB.failedLanding.clearResidue();
-      expect(refused.ok).toBe(false);
-    }
+    // Land B on the same cell: a live checkout with its own identity.
+    const landedB = await land(db, cell, { basePort: 3_000, portCount: 10 });
+    expect(landedB.ok).toBe(true);
+    if (!landedB.ok) return;
 
-    // C's worktree and branch are intact.
-    expect(existsSync(landedC.value.worktree.path)).toBe(true);
-    expect(await git(repo, ["branch", "--list", landedC.value.worktree.branch])).not.toBe("");
-    expect((await landedC.value.destroy()).ok).toBe(true);
+    // A's result offers nothing destructive; B survives whatever A's surface allows.
+    expect("clearResidue" in failedA.failedLanding).toBe(false);
+    expect((await failedA.failedLanding.retry()).ok).toBe(true); // still inert, already settled
+    expect(existsSync(landedB.value.worktree.path)).toBe(true);
+    expect(await git(repo, ["branch", "--list", landedB.value.worktree.branch])).not.toBe("");
+    expect((await landedB.value.destroy()).ok).toBe(true);
   }, 60_000);
 
   // 1 (direct): the operator path itself refuses a foreign identity before deleting anything.

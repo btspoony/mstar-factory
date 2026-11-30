@@ -17,13 +17,7 @@ import {
   type LeaseRecord,
 } from "./lease.js";
 import { holdMount, releaseMount, type MountRow } from "./mount.js";
-import {
-  cleanWorktreeResidue,
-  createWorktree,
-  residueAt,
-  type PathIdentity,
-  type WorktreeHandle,
-} from "./worktree.js";
+import { createWorktree, residueAt, type WorktreeHandle } from "./worktree.js";
 
 export interface LandInput {
   readonly db: LeaseDb;
@@ -116,17 +110,15 @@ async function unwind(inverses: Inverse[]): Promise<string | undefined> {
   return undefined;
 }
 
-/** Cleanup of a failed landing that could not finish; `retry()` resumes from the stuck step. */
+/**
+ * What a failed landing reports. It carries no destructive member by construction: clearing debris
+ * is the explicit operator function `cleanWorktreeResidue`, which nothing hands to a failure
+ * result — a failure can never be a handle on a later cell's checkout.
+ */
 export interface FailedLanding {
   readonly error: DomainError;
   readonly cell: Cell;
-  /**
-   * Clears debris this process cannot prove it created, at the cell's own A-24 path. Explicit and
-   * destructive, and absent unless this attempt reached the worktree step — a failure before that
-   * never owned the path and must not be able to delete a live cell's checkout.
-   */
-  clearResidue?: () => Promise<Result<void>>;
-  /** Reverses what is still outstanding. Refuses while the debris stands. */
+  /** Reverses only steps whose ownership still matches. Refuses under debris; never deletes. */
   retry(): Promise<Result<void>>;
 }
 
@@ -171,12 +163,6 @@ export async function landCell(
       : err("LANDING_FAILED", "cleanup is still incomplete", { reason: "cleanup_incomplete", failure: stuck });
   };
 
-  /** Whether this attempt reached the worktree step, i.e. may own debris at the cell path. */
-  let reachedWorktree = false;
-  /** The directory this attempt created, captured once the add succeeded. */
-  let createdIdentity: PathIdentity | undefined;
-  /** The operator callback is one-shot: a settled failure must not delete a later re-land. */
-  let residueCleared = false;
 
   /**
    * Reverses what was completed and keeps the original error. When an inverse cannot finish, the
@@ -204,32 +190,8 @@ export async function landCell(
     if (settled.ok) return settled;
     return {
       ...settled,
-      failedLanding: {
-        error,
-        cell: current,
-        retry,
-        // Only an attempt that reached the worktree step may clear that path: an attempt refused
-        // earlier (a same-cell mount conflict, a refused lease) never owned anything there, and
-        // its callback would delete the live winner's checkout. Omitted, not undefined.
-        ...(reachedWorktree === false
-          ? {}
-          : {
-              clearResidue: async () => {
-                if (residueCleared) {
-                  return err("LANDING_FAILED", "residue cleanup already ran for this attempt", {
-                    reason: "residue_already_cleared",
-                  });
-                }
-                residueCleared = true;
-                return cleanWorktreeResidue({
-                  repo: cell.repoPath,
-                  factoryId: cell.factoryId,
-                  cellId: cell.id,
-                  ...(createdIdentity === undefined ? {} : { expect: createdIdentity }),
-                });
-              },
-            }),
-      },
+      // No destructive member: the failure reports, and cleanup is an explicit operator call.
+      failedLanding: { error, cell: current, retry },
     };
   };
 
@@ -318,7 +280,6 @@ export async function landCell(
   // 6 — worktree. Only the handle this call receives can reverse this step, so the inverse is
   // registered before the attempt but acts on a handle that a failed add never produced.
   let worktree: WorktreeHandle | undefined;
-  reachedWorktree = true;
   inverses.push(async () => {
     if (worktree === undefined) {
       // The add failed: whatever it left behind is unprovable debris. It was reported as residue
@@ -349,7 +310,6 @@ export async function landCell(
     return finishCancel(setupFailed(created.error));
   }
   worktree = created.value;
-  createdIdentity = created.value.identity;
 
   // 7 — the destination checkout must ignore .mstar/ before the charter lands in it. A reused
   // cell branch can carry a different .gitignore from the source checkout that was checked before.
