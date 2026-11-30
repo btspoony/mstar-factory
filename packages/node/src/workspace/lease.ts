@@ -90,6 +90,21 @@ CREATE TABLE IF NOT EXISTS mounts (
   worktree_root  TEXT NOT NULL,
   declared_paths TEXT NOT NULL
 );
+-- One row per (factory, repository), so two writers cannot both append the same mount.
+CREATE UNIQUE INDEX IF NOT EXISTS mounts_unique_factory_repo ON mounts (factory_id, repo_path);
+
+-- A-24 lifetime: which cells currently hold a mount, and whether a factory registered it durably.
+CREATE TABLE IF NOT EXISTS mount_uses (
+  factory_id TEXT NOT NULL,
+  repo_path  TEXT NOT NULL,
+  cell_id    TEXT NOT NULL,
+  PRIMARY KEY (factory_id, repo_path, cell_id)
+);
+CREATE TABLE IF NOT EXISTS mount_claims (
+  factory_id TEXT NOT NULL,
+  repo_path  TEXT NOT NULL,
+  PRIMARY KEY (factory_id, repo_path)
+);
 `;
 
 const COLUMNS =

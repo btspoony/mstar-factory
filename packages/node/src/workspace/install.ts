@@ -9,9 +9,10 @@ export interface SetupEvidence {
   readonly exitCode: number | null;
 }
 
-/** A pnpm store that is not the host's makes `--offline` hermetic to the caller. */
+/** An isolated pnpm store and cache make `--offline` hermetic to the caller. */
 export interface ProvisionOptions {
   readonly storeDir?: string;
+  readonly cacheDir?: string;
 }
 
 /** `Promise.withResolvers` is es2024; the package targets es2023. */
@@ -21,6 +22,20 @@ function deferred<T>(): { promise: Promise<T>; resolve: (value: T) => void } {
     resolve = settle;
   });
   return { promise, resolve };
+}
+
+/**
+ * `--offline` resolves through the pnpm store *and* its metadata cache, so a caller isolating
+ * either one has to isolate both or the install reads the host's.
+ */
+function installEnv(options: ProvisionOptions): NodeJS.ProcessEnv {
+  const env = { ...process.env };
+  if (options.storeDir !== undefined) env["pnpm_config_store_dir"] = options.storeDir;
+  if (options.cacheDir !== undefined) {
+    env["pnpm_config_cache_dir"] = options.cacheDir;
+    env["npm_config_cache"] = options.cacheDir;
+  }
+  return env;
 }
 
 /** A-14: the cell's agent stage is only entered after this returns `ok`; a failure is never absorbed. */
@@ -38,7 +53,7 @@ export function provision(
     {
       cwd: worktreePath,
       maxBuffer: 16 * 1024 * 1024,
-      env: options.storeDir === undefined ? process.env : { ...process.env, pnpm_config_store_dir: options.storeDir },
+      env: installEnv(options),
     },
     (error, _stdout, stderr) => {
       const exitCode = error === null ? 0 : typeof error.code === "number" ? error.code : null;

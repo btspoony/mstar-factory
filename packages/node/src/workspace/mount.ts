@@ -3,7 +3,7 @@ import { err, ok, type CellId, type FactoryId, type Result } from "../domain/ind
 import type { LeaseDb } from "./lease.js";
 import { worktreeRootFor } from "./worktree.js";
 
-/** A-24: one row per mount; a repository is shared, so there is no exclusivity column. */
+/** A-24: one row per factory+repository; a repository is shared, so there is no exclusivity column. */
 export interface MountRow {
   readonly factoryId: FactoryId;
   readonly repoPath: string;
@@ -11,7 +11,7 @@ export interface MountRow {
   readonly declaredPaths: readonly string[];
 }
 
-/** One cell holding a mount: a mount row is shared, so it only goes away with its last user. */
+/** One cell holding a mount. */
 export interface MountUse {
   readonly factoryId: FactoryId;
   readonly repoPath: string;
@@ -31,16 +31,6 @@ interface UseDbRow {
 
 const COLUMNS = "factory_id, repo_path, worktree_root, declared_paths";
 
-/** Schema addition (A-24 lifetime): which cells still hold a mount row. */
-const MOUNT_USES = `
-CREATE TABLE IF NOT EXISTS mount_uses (
-  factory_id TEXT NOT NULL,
-  repo_path  TEXT NOT NULL,
-  cell_id    TEXT NOT NULL,
-  PRIMARY KEY (factory_id, repo_path, cell_id)
-);
-`;
-
 function toRow(row: MountDbRow): MountRow {
   return {
     factoryId: row.factory_id as FactoryId,
@@ -51,14 +41,25 @@ function toRow(row: MountDbRow): MountRow {
 }
 
 /**
- * `node:sqlite` throws where every other workspace module returns `err` (a held write lock, a
- * constraint). A mount is the one step whose failure must feed the caller's rollback, so its
- * statements are contained here instead of escaping `landCell`.
+ * Every mount mutation is one `BEGIN IMMEDIATE` … `COMMIT` block: the row lookup, the row write
+ * and the hold/claim write commit together, so no writer observes or leaves a half-applied state
+ * (`mount_uses` and `mount_claims` are created by the carrier schema in `lease.ts`).
  */
-function guarded<T>(operation: () => T): Result<T> {
+function transaction<T>(db: LeaseDb, body: () => Result<T>): Result<T> {
   try {
-    return ok(operation());
+    db.connection.exec("BEGIN IMMEDIATE");
   } catch (cause) {
+    return err("LANDING_FAILED", "mount registry write failed", {
+      reason: "mount_store_failed",
+      cause: String(cause),
+    });
+  }
+  try {
+    const outcome = body();
+    db.connection.exec(outcome.ok ? "COMMIT" : "ROLLBACK");
+    return outcome;
+  } catch (cause) {
+    if (db.connection.isTransaction) db.connection.exec("ROLLBACK");
     return err("LANDING_FAILED", "mount registry write failed", {
       reason: "mount_store_failed",
       cause: String(cause),
@@ -66,17 +67,17 @@ function guarded<T>(operation: () => T): Result<T> {
   }
 }
 
-function ensureUses(db: LeaseDb): Result<void> {
-  return guarded(() => {
-    db.connection.exec(MOUNT_USES);
-  });
-}
-
-function findMount(db: LeaseDb, factoryId: FactoryId, repoPath: string): MountRow | undefined {
+function readMount(db: LeaseDb, factoryId: FactoryId, repoPath: string): MountRow | undefined {
   const row = db.connection
-    .prepare(`SELECT ${COLUMNS} FROM mounts WHERE factory_id = ? AND repo_path = ? ORDER BY rowid`)
+    .prepare(`SELECT ${COLUMNS} FROM mounts WHERE factory_id = ? AND repo_path = ?`)
     .get(factoryId, repoPath) as unknown as MountDbRow | undefined;
   return row === undefined ? undefined : toRow(row);
+}
+
+function writeMount(db: LeaseDb, row: MountRow): void {
+  db.connection
+    .prepare(`INSERT OR IGNORE INTO mounts (${COLUMNS}) VALUES (?, ?, ?, ?)`)
+    .run(row.factoryId, row.repoPath, row.worktreeRoot, JSON.stringify(row.declaredPaths));
 }
 
 function holders(db: LeaseDb, factoryId: FactoryId, repoPath: string): readonly string[] {
@@ -86,101 +87,117 @@ function holders(db: LeaseDb, factoryId: FactoryId, repoPath: string): readonly 
   return rows.map((row) => row.cell_id);
 }
 
-/** A-24: always appends; the same factory mounting the same repository is already mounted. */
+function claimed(db: LeaseDb, factoryId: FactoryId, repoPath: string): boolean {
+  const row = db.connection
+    .prepare("SELECT 1 AS found FROM mount_claims WHERE factory_id = ? AND repo_path = ?")
+    .get(factoryId, repoPath);
+  return row !== undefined;
+}
+
+/** The row as this factory registers it; `declaredPaths` is only read back from an existing row. */
+function rowFor(
+  repoPath: string,
+  factoryId: FactoryId,
+  declaredPaths: readonly string[],
+): MountRow {
+  return {
+    factoryId,
+    repoPath,
+    worktreeRoot: worktreeRootFor(repoPath, factoryId),
+    declaredPaths,
+  };
+}
+
+/**
+ * A-24 operator path: registers the repository durably for this factory. Idempotent — a repeat
+ * call returns the existing row — and the registration is a *claim*, so no cell's teardown can
+ * remove it; only an explicit `unmountRepo` does.
+ */
 export function mountRepo(
   db: LeaseDb,
   input: { factoryId: FactoryId; repo: string; declaredPaths?: readonly string[] },
 ): Result<MountRow> {
   const repoPath = resolve(input.repo);
-  const schema = ensureUses(db);
-  if (!schema.ok) return schema;
-
-  const existing = guarded(() => findMount(db, input.factoryId, repoPath));
-  if (!existing.ok) return existing;
-  if (existing.value !== undefined) return ok(existing.value);
-
-  const row: MountRow = {
-    factoryId: input.factoryId,
-    repoPath,
-    worktreeRoot: worktreeRootFor(repoPath, input.factoryId),
-    declaredPaths: input.declaredPaths ?? [],
-  };
-  const inserted = guarded(() => {
+  return transaction(db, () => {
+    const existing = readMount(db, input.factoryId, repoPath);
+    const row = existing ?? rowFor(repoPath, input.factoryId, input.declaredPaths ?? []);
+    writeMount(db, row);
     db.connection
-      .prepare(`INSERT INTO mounts (${COLUMNS}) VALUES (?, ?, ?, ?)`)
-      .run(row.factoryId, row.repoPath, row.worktreeRoot, JSON.stringify(row.declaredPaths));
+      .prepare("INSERT OR IGNORE INTO mount_claims (factory_id, repo_path) VALUES (?, ?)")
+      .run(input.factoryId, repoPath);
+    return ok(row);
   });
-  return inserted.ok ? ok(row) : inserted;
 }
 
 /**
- * Records that `cellId` holds this factory's mount. A repeat call for the same cell is the same
- * hold: one cell landing twice must not need two releases.
+ * The landing path: claims nothing. Atomically appends the row when absent and records this
+ * cell's hold, so a concurrent landing of the same repository cannot create a second row or a
+ * hold on a row that has just been removed.
  */
-export function useMount(db: LeaseDb, use: MountUse): Result<void> {
+export function holdMount(db: LeaseDb, use: MountUse): Result<MountRow> {
   const repoPath = resolve(use.repoPath);
-  const recorded = guarded(() => {
+  return transaction(db, () => {
+    const row = readMount(db, use.factoryId, repoPath) ?? rowFor(repoPath, use.factoryId, []);
+    writeMount(db, row);
     db.connection
       .prepare("INSERT OR IGNORE INTO mount_uses (factory_id, repo_path, cell_id) VALUES (?, ?, ?)")
       .run(use.factoryId, repoPath, use.cellId);
+    return ok(row);
   });
-  return recorded.ok ? ok(undefined) : recorded;
 }
 
 /**
- * Releases one cell's hold and removes the row with its last user. Refuses while other cells
- * still hold it, so a teardown can never pull the row out from under a live cell; repeating a
- * release that already happened is `NOT_FOUND`, since the row is gone.
+ * Releases one cell's hold. Succeeds even when the row stays behind: it is removed only once
+ * nothing else needs it — no other holder and no operator claim. So a failed landing never
+ * unmounts someone else's mount, and repeating the release settles as done.
  */
 export function releaseMount(db: LeaseDb, use: MountUse): Result<void> {
   const repoPath = resolve(use.repoPath);
-  const existing = guarded(() => findMount(db, use.factoryId, repoPath));
-  if (!existing.ok) return existing;
-  if (existing.value === undefined) {
-    return err("NOT_FOUND", "mount not found", { factoryId: use.factoryId, repoPath });
-  }
-
-  const remaining = guarded(() => {
+  return transaction(db, () => {
     db.connection
       .prepare("DELETE FROM mount_uses WHERE factory_id = ? AND repo_path = ? AND cell_id = ?")
       .run(use.factoryId, repoPath, use.cellId);
-    return holders(db, use.factoryId, repoPath);
-  });
-  if (!remaining.ok) return remaining;
-  if (remaining.value.length > 0) {
-    // The holder ids are the recovery path: the row outlives this cell on purpose.
-    return err("LANDING_FAILED", "mount is still held by other cells", {
-      reason: "mount_in_use",
-      factoryId: use.factoryId,
-      repoPath,
-      holders: remaining.value,
-    });
-  }
 
-  return guarded(() => {
+    // Another holder or an operator claim keeps the row: that is the intended end state here.
+    if (holders(db, use.factoryId, repoPath).length > 0) return ok(undefined);
+    if (claimed(db, use.factoryId, repoPath)) return ok(undefined);
+
     db.connection
       .prepare("DELETE FROM mounts WHERE factory_id = ? AND repo_path = ?")
       .run(use.factoryId, repoPath);
+    return ok(undefined);
   });
 }
 
-/** Removes this factory's row and every hold on it, whatever cells still hold it. */
+/**
+ * Removes this factory's registration. Refuses while any cell still holds the mount, so the
+ * shared resource cannot be pulled from under a live cell; the refusal names the holders. A
+ * caller that really must drop a held mount has to park those cells first and release their
+ * holds — there is no bypass flag, because a silent bypass is what this refusal exists to stop.
+ */
 export function unmountRepo(db: LeaseDb, factoryId: FactoryId, repo: string): Result<void> {
   const repoPath = resolve(repo);
-  const existing = guarded(() => findMount(db, factoryId, repoPath));
-  if (!existing.ok) return existing;
-  if (existing.value === undefined) {
-    return err("NOT_FOUND", "mount not found", { factoryId, repoPath });
-  }
-  const cleared = guarded(() => {
+  return transaction(db, () => {
+    if (readMount(db, factoryId, repoPath) === undefined) {
+      return err("NOT_FOUND", "mount not found", { factoryId, repoPath });
+    }
+    const remaining = holders(db, factoryId, repoPath);
+    if (remaining.length > 0) {
+      return err("LANDING_FAILED", "mount is still held by live cells", {
+        reason: "mount_in_use",
+        factoryId,
+        repoPath,
+        holders: remaining,
+      });
+    }
+    db.connection
+      .prepare("DELETE FROM mount_claims WHERE factory_id = ? AND repo_path = ?")
+      .run(factoryId, repoPath);
     db.connection
       .prepare("DELETE FROM mounts WHERE factory_id = ? AND repo_path = ?")
       .run(factoryId, repoPath);
-    db.connection
-      .prepare("DELETE FROM mount_uses WHERE factory_id = ? AND repo_path = ?")
-      .run(factoryId, repoPath);
+    return ok(undefined);
   });
-  return cleared.ok ? ok(undefined) : cleared;
 }
 
 export function listMounts(db: LeaseDb, repo: string): readonly MountRow[] {
@@ -189,4 +206,9 @@ export function listMounts(db: LeaseDb, repo: string): readonly MountRow[] {
     .prepare(`SELECT ${COLUMNS} FROM mounts WHERE repo_path = ? ORDER BY rowid`)
     .all(repoPath) as unknown as MountDbRow[];
   return rows.map(toRow);
+}
+
+/** Cells that still hold one factory's mount of one repository. */
+export function listMountHolders(db: LeaseDb, factoryId: FactoryId, repo: string): readonly CellId[] {
+  return holders(db, factoryId, resolve(repo)).map((id) => id as CellId);
 }

@@ -10,7 +10,14 @@ import { cellId, createCell, factoryId, type Cell } from "../domain/index.js";
 import { CHARTER_RELATIVE_PATH } from "./charter.js";
 import { landCell, type LandInput } from "./land.js";
 import { listLeases, openLeaseDb, type LeaseDb, type LeaseRecord } from "./lease.js";
-import { listMounts, mountRepo, releaseMount, unmountRepo, useMount } from "./mount.js";
+import {
+  holdMount,
+  listMountHolders,
+  listMounts,
+  mountRepo,
+  releaseMount,
+  unmountRepo,
+} from "./mount.js";
 import { branchFor, worktreePathFor } from "./worktree.js";
 
 const execFileAsync = promisify(execFile);
@@ -49,14 +56,29 @@ async function newDb(): Promise<LeaseDb> {
   return db;
 }
 
-async function emptyStore(): Promise<string> {
-  const dir = await mkdtemp(join(tmpdir(), "mstar-land-store-"));
-  stores.push(dir);
-  return dir;
+/** An isolated pnpm store+cache pair, so an offline install cannot read the host's. */
+async function isolatedPnpm(): Promise<{ storeDir: string; cacheDir: string }> {
+  const root = await mkdtemp(join(tmpdir(), "mstar-land-pnpm-"));
+  stores.push(root);
+  const storeDir = join(root, "store");
+  const cacheDir = join(root, "cache");
+  await mkdir(storeDir, { recursive: true });
+  await mkdir(cacheDir, { recursive: true });
+  return { storeDir, cacheDir };
 }
 
-/** A lockfile naming a package no offline store can hold, so `pnpm install` must fail. */
-const LOCKFILE_WITH_ABSENT_PACKAGE = `lockfileVersion: '9.0'
+/** A manifest and lockfile naming a package no offline store can hold, so install must fail. */
+const ABSENT_PACKAGE_FILES = {
+  "package.json": `${JSON.stringify(
+    {
+      name: "mstar-offline-probe",
+      version: "0.0.0",
+      dependencies: { "mstar-offline-absent-probe": "9.9.9" },
+    },
+    null,
+    2,
+  )}\n`,
+  "pnpm-lock.yaml": `lockfileVersion: '9.0'
 
 settings:
   autoInstallPeers: true
@@ -78,7 +100,8 @@ packages:
 snapshots:
 
   mstar-offline-absent-probe@9.9.9: {}
-`;
+`,
+};
 
 afterEach(async () => {
   for (const db of dbs.splice(0)) db.close();
@@ -128,14 +151,15 @@ function dbFailingOn(db: LeaseDb, table: string): LeaseDb {
     path: db.path,
     close: () => db.close(),
     connection: new Proxy(db.connection, {
-      get(target, property, receiver) {
+      get(target, property) {
         if (property === "prepare") {
           return (sql: string) => {
             if (sql.includes(table)) throw new Error(`injected failure on ${table}`);
             return target.prepare(sql);
           };
         }
-        const value = Reflect.get(target, property, receiver);
+        // Accessors such as `isTransaction` reject a proxy receiver, so read them on the target.
+        const value = Reflect.get(target, property, target);
         return typeof value === "function" ? value.bind(target) : value;
       },
     }),
@@ -301,22 +325,20 @@ describe("landCell", () => {
   // Critical 5: an empty private store makes "the package is missing" the fixture, not the host.
   // pnpm startup dominates this case; the default 5s budget is not sized for a package manager.
   it("ends the cell as CELL_SETUP_FAILED when the offline install fails", async () => {
-    const repo = await newRepo({
-      files: { "pnpm-lock.yaml": LOCKFILE_WITH_ABSENT_PACKAGE },
-    });
+    const repo = await newRepo({ files: ABSENT_PACKAGE_FILES });
     const db = await newDb();
     const cell = queuedCell("factory-1", "cell-1", repo);
+    const isolated = await isolatedPnpm();
 
-    const result = await land(db, cell, {
-      basePort: 3_000,
-      portCount: 10,
-      storeDir: await emptyStore(),
-    });
+    const result = await land(db, cell, { basePort: 3_000, portCount: 10, ...isolated });
 
     expect(result.ok).toBe(false);
     if (result.ok) return;
     expect(result.error.code).toBe("LANDING_FAILED");
     expect(result.error.details["reason"]).toBe("setup_failed");
+    // The cause is the missing offline dependency, not an arbitrary pnpm error.
+    expect(String(result.error.details["stderr"])).toContain("ERR_PNPM_NO_OFFLINE_META");
+    expect(String(result.error.details["stderr"])).toContain("mstar-offline-absent-probe");
     const exitCode = result.error.details["exitCode"];
     expect(typeof exitCode).toBe("number");
     expect(exitCode).not.toBe(0);
@@ -348,21 +370,15 @@ describe("landCell", () => {
     expect(existsSync(worktreePathFor(repo, cell.factoryId, cell.id))).toBe(false);
   });
 
-  it("keeps an earlier cell's mount hold when a later landing of the same factory fails", async () => {
-    const repo = await newRepo({ files: { "pnpm-lock.yaml": LOCKFILE_WITH_ABSENT_PACKAGE } });
+  // C1: a row this factory registered itself is a claim, not one cell's debris. A later failed
+  // landing must leave it alone even though no other cell holds it.
+  it("keeps an independently pre-existing mount when a later landing of the same factory fails", async () => {
+    const repo = await newRepo({ files: ABSENT_PACKAGE_FILES });
     const db = await newDb();
-    const earlier = queuedCell("factory-1", "cell-1", repo);
-    const mounted = mountRepo(db, { factoryId: earlier.factoryId, repo });
-    const held = useMount(db, {
-      factoryId: earlier.factoryId,
-      repoPath: repo,
-      cellId: earlier.id,
-    });
-    expect(mounted.ok && held.ok).toBe(true);
+    const mounted = mountRepo(db, { factoryId: factoryId("factory-1"), repo });
+    expect(mounted.ok).toBe(true);
 
-    const result = await land(db, queuedCell("factory-1", "cell-2", repo), {
-      storeDir: await emptyStore(),
-    });
+    const result = await land(db, queuedCell("factory-1", "cell-1", repo), await isolatedPnpm());
 
     expect(result.ok).toBe(false);
     expect(listMounts(db, repo)).toHaveLength(1);
@@ -375,7 +391,7 @@ describe("landCell", () => {
     const real = await newDb();
     const cell = queuedCell("factory-1", "cell-1", repo);
 
-    const result = await land(dbFailingOn(real, "FROM mounts"), cell, {
+    const result = await land(dbFailingOn(real, "INSERT OR IGNORE INTO mount_uses"), cell, {
       basePort: 3_000,
       portCount: 10,
     });
@@ -432,22 +448,21 @@ describe("landCell", () => {
     const handle = result.value;
     const path = handle.worktree.path;
 
-    // Another owner's lock reason: the handle refuses to remove a worktree it cannot prove is its own.
-    await git(repo, ["worktree", "unlock", path]);
-    await git(repo, ["worktree", "lock", "--reason", "someone-else", path]);
+    // The directory disappears while its registration lives: removal cannot verify ownership.
+    await rm(path, { recursive: true, force: true });
 
     const blocked = await handle.destroy();
     expect(blocked.ok).toBe(false);
     if (!blocked.ok) expect(blocked.error.details["reason"]).toBe("destroy_incomplete");
-    expect(existsSync(path)).toBe(true);
+    // The reservations outlive the worktree they were taken for.
     expect(listLeases(db, cell.id)).toHaveLength(2);
     expect(listMounts(db, repo)).toHaveLength(1);
 
-    // Retry once the ownership evidence is back: nothing was lost, so teardown completes.
+    // Clearing the stale registration is the recovery path: the retry then completes. A locked
+    // registration must be unlocked first, because `prune` skips locked worktrees.
     await git(repo, ["worktree", "unlock", path]);
-    await git(repo, ["worktree", "lock", "--reason", "mstar-factory:factory-1/cell-1", path]);
+    await git(repo, ["worktree", "prune"]);
     expect((await handle.destroy()).ok).toBe(true);
-    expect(existsSync(path)).toBe(false);
     expect(listLeases(db, cell.id)).toEqual([]);
     expect(listMounts(db, repo)).toEqual([]);
   });
@@ -540,34 +555,62 @@ describe("mount registry", () => {
     expect(listMounts(db, repo)).toHaveLength(1);
   });
 
-  it("removes the row only with its last holder and refuses while another cell holds it", async () => {
+  it("keeps the row while another cell holds it and removes it with the last holder", async () => {
     const repo = await newRepo();
     const db = await newDb();
     const one = { factoryId: factoryId("factory-1"), repoPath: repo, cellId: cellId("cell-1") };
     const two = { ...one, cellId: cellId("cell-2") };
 
-    expect(mountRepo(db, { factoryId: one.factoryId, repo }).ok).toBe(true);
-    expect(useMount(db, one).ok).toBe(true);
-    expect(useMount(db, two).ok).toBe(true);
+    expect(holdMount(db, one).ok).toBe(true);
+    expect(holdMount(db, two).ok).toBe(true);
 
-    const firstRelease = releaseMount(db, one);
-    expect(firstRelease.ok).toBe(false);
-    if (!firstRelease.ok) {
-      expect(firstRelease.error.details["reason"]).toBe("mount_in_use");
-      expect(firstRelease.error.details["holders"]).toEqual([two.cellId]);
-    }
+    expect(releaseMount(db, one).ok).toBe(true);
     expect(listMounts(db, repo)).toHaveLength(1);
+    expect(listMountHolders(db, one.factoryId, repo)).toEqual([two.cellId]);
 
     expect(releaseMount(db, two).ok).toBe(true);
     expect(listMounts(db, repo)).toEqual([]);
   });
 
-  it("unmountRepo removes only this factory's row, whatever cells hold it", async () => {
+  it("keeps a row this factory registered durably after its only cell releases", async () => {
+    const repo = await newRepo();
+    const db = await newDb();
+    const use = { factoryId: factoryId("factory-1"), repoPath: repo, cellId: cellId("cell-1") };
+
+    expect(mountRepo(db, { factoryId: use.factoryId, repo }).ok).toBe(true);
+    expect(holdMount(db, use).ok).toBe(true);
+    expect(releaseMount(db, use).ok).toBe(true);
+
+    expect(listMounts(db, repo)).toHaveLength(1);
+  });
+
+  it("refuses unmountRepo while a cell still holds the mount and names the holders", async () => {
+    const repo = await newRepo();
+    const db = await newDb();
+    const use = { factoryId: factoryId("factory-1"), repoPath: repo, cellId: cellId("cell-1") };
+    expect(mountRepo(db, { factoryId: use.factoryId, repo }).ok).toBe(true);
+    expect(holdMount(db, use).ok).toBe(true);
+
+    const refused = unmountRepo(db, use.factoryId, repo);
+    expect(refused.ok).toBe(false);
+    if (!refused.ok) {
+      expect(refused.error.details["reason"]).toBe("mount_in_use");
+      expect(refused.error.details["holders"]).toEqual([use.cellId]);
+    }
+    // The shared resource and its hold both survive the refusal.
+    expect(listMounts(db, repo)).toHaveLength(1);
+    expect(listMountHolders(db, use.factoryId, repo)).toEqual([use.cellId]);
+
+    expect(releaseMount(db, use).ok).toBe(true);
+    expect(unmountRepo(db, use.factoryId, repo).ok).toBe(true);
+    expect(listMounts(db, repo)).toEqual([]);
+  });
+
+  it("removes only this factory's registration and refuses an absent one", async () => {
     const repo = await newRepo();
     const db = await newDb();
     mountRepo(db, { factoryId: factoryId("factory-1"), repo });
     mountRepo(db, { factoryId: factoryId("factory-2"), repo });
-    useMount(db, { factoryId: factoryId("factory-1"), repoPath: repo, cellId: cellId("cell-1") });
 
     expect(unmountRepo(db, factoryId("factory-1"), repo).ok).toBe(true);
     expect(listMounts(db, repo).map((mount) => mount.factoryId)).toEqual(["factory-2"]);
@@ -577,16 +620,68 @@ describe("mount registry", () => {
     if (!missing.ok) expect(missing.error.code).toBe("NOT_FOUND");
   });
 
-  it("releases a mount twice through a row that already went away", async () => {
+  it("keeps one row and both holders when two connections hold the same mount", async () => {
+    const repo = await newRepo();
+    const stateDir = await mkdtemp(join(tmpdir(), "mstar-land-state-"));
+    stateDirs.push(stateDir);
+    const first = openLeaseDb(stateDir);
+    const second = openLeaseDb(stateDir);
+    dbs.push(first, second);
+    const factory = factoryId("factory-1");
+
+    expect(holdMount(first, { factoryId: factory, repoPath: repo, cellId: cellId("cell-1") }).ok).toBe(
+      true,
+    );
+    expect(holdMount(second, { factoryId: factory, repoPath: repo, cellId: cellId("cell-2") }).ok).toBe(
+      true,
+    );
+
+    // One row for the factory+repository pair, two holders, seen from either connection.
+    expect(listMounts(first, repo)).toHaveLength(1);
+    expect(listMounts(second, repo)).toHaveLength(1);
+    expect(listMountHolders(second, factory, repo)).toEqual([cellId("cell-1"), cellId("cell-2")]);
+  });
+
+  it("leaves no row when the hold write fails inside the mount transaction", async () => {
+    const repo = await newRepo();
+    const real = await newDb();
+
+    const result = holdMount(dbFailingOn(real, "INSERT OR IGNORE INTO mount_uses"), {
+      factoryId: factoryId("factory-1"),
+      repoPath: repo,
+      cellId: cellId("cell-1"),
+    });
+
+    expect(result.ok).toBe(false);
+    if (!result.ok) expect(result.error.details["reason"]).toBe("mount_store_failed");
+    // The row insert and the hold write commit together, so the row is not left behind.
+    expect(listMounts(real, repo)).toEqual([]);
+  });
+
+  it("keeps a pre-existing row when this landing's hold write fails", async () => {
+    const repo = await newRepo();
+    const real = await newDb();
+    const mounted = mountRepo(real, { factoryId: factoryId("factory-1"), repo });
+    expect(mounted.ok).toBe(true);
+
+    const result = holdMount(dbFailingOn(real, "INSERT OR IGNORE INTO mount_uses"), {
+      factoryId: factoryId("factory-1"),
+      repoPath: repo,
+      cellId: cellId("cell-1"),
+    });
+
+    expect(result.ok).toBe(false);
+    expect(listMounts(real, repo)).toHaveLength(1);
+    if (mounted.ok) expect(listMounts(real, repo)[0]).toEqual(mounted.value);
+  });
+
+  it("settles a repeated release as done", async () => {
     const repo = await newRepo();
     const db = await newDb();
     const use = { factoryId: factoryId("factory-1"), repoPath: repo, cellId: cellId("cell-1") };
-    mountRepo(db, { factoryId: use.factoryId, repo });
-    useMount(db, use);
+    expect(holdMount(db, use).ok).toBe(true);
     expect(releaseMount(db, use).ok).toBe(true);
-
-    const again = releaseMount(db, use);
-    expect(again.ok).toBe(false);
-    if (!again.ok) expect(again.error.code).toBe("NOT_FOUND");
+    expect(releaseMount(db, use).ok).toBe(true);
+    expect(listMounts(db, repo)).toEqual([]);
   });
 });
