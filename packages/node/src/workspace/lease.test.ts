@@ -1,0 +1,146 @@
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { afterEach, describe, expect, it } from "vitest";
+import { cellId, factoryId, type CellId, type FactoryId } from "../domain/index.js";
+import {
+  acquireLease,
+  listLeases,
+  openLeaseDb,
+  readLease,
+  releaseLease,
+  type LeaseDb,
+  type LeaseRecord,
+} from "./lease.js";
+
+const dirs: string[] = [];
+const openDbs: LeaseDb[] = [];
+
+async function newStateDir(): Promise<string> {
+  const dir = await mkdtemp(join(tmpdir(), "mstar-lease-"));
+  dirs.push(dir);
+  return dir;
+}
+
+async function newDb(): Promise<LeaseDb> {
+  const db = openLeaseDb(await newStateDir());
+  openDbs.push(db);
+  return db;
+}
+
+afterEach(async () => {
+  for (const db of openDbs.splice(0)) db.close();
+  await Promise.all(dirs.splice(0).map((dir) => rm(dir, { recursive: true, force: true })));
+});
+
+const cell = (n: number): { factoryId: FactoryId; cellId: CellId; pid: number } => ({
+  factoryId: factoryId("factory-1"),
+  cellId: cellId(`cell-${n}`),
+  pid: 4000 + n,
+});
+
+const granted = (result: { ok: true; value: LeaseRecord } | { ok: false }): LeaseRecord => {
+  if (!result.ok) throw new Error("expected a granted lease");
+  return result.value;
+};
+
+describe("openLeaseDb", () => {
+  it("creates hub-state.sqlite with the leases and mounts tables", async () => {
+    const dir = await newStateDir();
+    const db = openLeaseDb(dir);
+    openDbs.push(db);
+
+    const raw = new DatabaseSync(join(dir, "hub-state.sqlite"));
+    const tables = raw
+      .prepare("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name")
+      .all()
+      .map((row) => row.name);
+    raw.close();
+
+    expect(tables).toEqual(["leases", "mounts"]);
+  });
+});
+
+describe("acquireLease slots", () => {
+  it("grants the first slot and refuses a second at slotCap 1", async () => {
+    const db = await newDb();
+    const first = acquireLease(db, { kind: "slot", ...cell(1), slotCap: 1, ttlMs: 60_000 });
+    expect(first.ok).toBe(true);
+
+    const second = acquireLease(db, { kind: "slot", ...cell(2), slotCap: 1, ttlMs: 60_000 });
+    expect(second).toMatchObject({
+      ok: false,
+      error: { code: "LEASE_REFUSED", details: { reason: "waiting_global_slot" } },
+    });
+  });
+
+  it("frees the slot on release and grants the next with a strictly higher epoch", async () => {
+    const db = await newDb();
+    const first = granted(acquireLease(db, { kind: "slot", ...cell(1), slotCap: 1, ttlMs: 60_000 }));
+
+    expect(releaseLease(db, first.leaseId).ok).toBe(true);
+    expect(readLease(db, first.leaseId)).toEqual({ ok: true, value: undefined });
+
+    const second = granted(acquireLease(db, { kind: "slot", ...cell(2), slotCap: 1, ttlMs: 60_000 }));
+    expect(second.epoch).toBeGreaterThan(first.epoch);
+  });
+});
+
+describe("acquireLease port slices", () => {
+  it("refuses an overlapping slice and grants disjoint ranges", async () => {
+    const db = await newDb();
+    granted(
+      acquireLease(db, {
+        kind: "port_slice",
+        ...cell(1),
+        basePort: 4100,
+        portCount: 10,
+        ttlMs: 60_000,
+      }),
+    );
+
+    const overlap = acquireLease(db, {
+      kind: "port_slice",
+      ...cell(2),
+      basePort: 4105,
+      portCount: 10,
+      ttlMs: 60_000,
+    });
+    expect(overlap).toMatchObject({
+      ok: false,
+      error: { code: "LEASE_REFUSED", details: { reason: "waiting_port_slice" } },
+    });
+
+    const disjoint = granted(
+      acquireLease(db, {
+        kind: "port_slice",
+        ...cell(3),
+        basePort: 4110,
+        portCount: 10,
+        ttlMs: 60_000,
+      }),
+    );
+    expect(disjoint.basePort).toBe(4110);
+    expect(disjoint.portCount).toBe(10);
+  });
+});
+
+describe("acquireLease validation", () => {
+  it("refuses a NaN basePort and leaves the table unchanged", async () => {
+    const db = await newDb();
+    const kept = granted(acquireLease(db, { kind: "slot", ...cell(1), slotCap: 5, ttlMs: 60_000 }));
+
+    const refused = acquireLease(db, {
+      kind: "port_slice",
+      ...cell(9),
+      basePort: Number.NaN,
+      portCount: 2,
+      ttlMs: 60_000,
+    });
+    expect(refused.ok).toBe(false);
+
+    expect(listLeases(db, cellId("cell-9"))).toEqual([]);
+    expect(readLease(db, kept.leaseId)).toMatchObject({ ok: true, value: { leaseId: kept.leaseId } });
+  });
+});
