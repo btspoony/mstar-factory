@@ -37,6 +37,21 @@ describe("bus", () => {
     expect(second).toEqual([factory]);
   });
 
+  it("keeps emit order when a subscriber emits while handling an event", () => {
+    const bus = createBus();
+    const first = aFactory();
+    const second = aFactory();
+    const recorded: Factory[] = [];
+    bus.on("factory.created", (event) => {
+      if (event.factory === first) bus.emit({ type: "factory.created", factory: second });
+    });
+    bus.on("factory.created", (event) => recorded.push(event.factory));
+
+    bus.emit({ type: "factory.created", factory: first });
+
+    expect(recorded).toEqual([first, second]);
+  });
+
   it("does not reach subscribers of another type", () => {
     const bus = createBus();
     const cells: Cell[] = [];
