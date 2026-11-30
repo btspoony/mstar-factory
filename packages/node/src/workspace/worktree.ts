@@ -49,6 +49,7 @@ export interface CreateWorktreeInput {
 interface Registration {
   readonly path: string;
   readonly lockReason: string | null;
+  readonly branch: string | null;
 }
 
 function normalizePath(value: string): string {
@@ -67,7 +68,14 @@ function parseRegistrations(porcelain: string): readonly Registration[] {
       const path = lines.find((line) => line.startsWith("worktree "))?.slice("worktree ".length);
       if (path === undefined) return [];
       const lock = lines.find((line) => line === "locked" || line.startsWith("locked "));
-      return [{ path, lockReason: lock === undefined ? null : lock.slice("locked ".length) || null }];
+      const ref = lines.find((line) => line.startsWith("branch "))?.slice("branch ".length);
+      return [
+        {
+          path,
+          lockReason: lock === undefined ? null : lock.slice("locked ".length) || null,
+          branch: ref === undefined ? null : (ref.split("/").slice(2).join("/") || null),
+        },
+      ];
     });
 }
 
@@ -203,6 +211,48 @@ async function removeOwned(
 }
 
 /**
+ * A failed `git worktree add` is not proof nothing was created: a checkout that dies after the
+ * branch or after the registration leaves one behind. Only this call's own leftovers are
+ * removed — its derived path, derived branch and own lock reason. Whatever cannot be removed
+ * is named in the failure details instead of being reported as success.
+ */
+async function removePartial(
+  repo: string,
+  path: string,
+  branch: string,
+  reason: string,
+): Promise<string | undefined> {
+  const residue: string[] = [];
+
+  const listed = await runGit(repo, ["worktree", "list", "--porcelain"]);
+  if (!listed.ok) return `worktree list failed after a failed add: ${listed.stderr.trim()}`;
+  const target = normalizePath(path);
+  const registration = parseRegistrations(listed.stdout).find(
+    (entry) => normalizePath(entry.path) === target,
+  );
+  if (registration !== undefined) {
+    if (registration.lockReason !== reason || registration.branch !== branch) {
+      residue.push(`${path} is registered to another owner`);
+    } else {
+      await runGit(repo, ["worktree", "unlock", path]);
+      const removed = await runGit(repo, ["worktree", "remove", "--force", "--force", path]);
+      if (!removed.ok) residue.push(`${path} could not be removed: ${removed.stderr.trim()}`);
+    }
+  }
+  // An unregistered directory is never deleted here: it may predate this call, and git's own
+  // removal above is the only ownership proof available.
+  if (existsSync(path)) residue.push(`${path} still exists`);
+
+  const branches = await runGit(repo, ["branch", "--list", branch]);
+  if (branches.ok && branches.stdout.trim() !== "") {
+    const deleted = await runGit(repo, ["branch", "-D", branch]);
+    if (!deleted.ok) residue.push(`branch ${branch} could not be removed: ${deleted.stderr.trim()}`);
+  }
+
+  return residue.length === 0 ? undefined : residue.join("; ");
+}
+
+/**
  * A-24: the branch is derived, never taken from input, and the worktree is locked so a
  * stray `git worktree prune` cannot reclaim a live cell.
  */
@@ -226,15 +276,17 @@ export async function createWorktree(
     input.baseRef,
   ]);
   if (!added.ok) {
-    // A failed add proves nothing: another call may hold this cell, and git reports its own
-    // partial creations the same way. Nothing is deleted, marked or named as residual here.
+    // Git refused because the resource is occupied: this call created nothing, and what is
+    // there belongs to another invocation (a live cell and a crashed one are indistinguishable
+    // by lock reason, which is derived from the cell). Cleaning it would destroy the winner.
+    const occupied = /already exists|already registered/i.test(added.stderr);
+    const residue = occupied ? undefined : await removePartial(repo, path, branch, reason);
     return err("LANDING_FAILED", "worktree creation failed", {
-      reason: /already exists|already registered/i.test(added.stderr)
-        ? "worktree_exists"
-        : "worktree_create_failed",
+      reason: occupied ? "worktree_exists" : "worktree_create_failed",
       path,
       exitCode: added.code,
       stderr: added.stderr.trim(),
+      ...(residue === undefined ? {} : { residue }),
     });
   }
 

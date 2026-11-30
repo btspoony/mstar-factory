@@ -9,7 +9,7 @@ import {
 import { assertHarnessIgnored, writeCharter } from "./charter.js";
 import { provision, type SetupEvidence } from "./install.js";
 import { acquireLease, releaseLease, type LeaseDb, type LeaseRecord } from "./lease.js";
-import { listMounts, mountRepo, unmountRepo, type MountRow } from "./mount.js";
+import { mountRepo, releaseMount, useMount, type MountRow } from "./mount.js";
 import { createWorktree, type WorktreeHandle } from "./worktree.js";
 
 export interface LandInput {
@@ -22,6 +22,8 @@ export interface LandInput {
   /** Omit to land without a port-slice lease. */
   readonly basePort?: number;
   readonly portCount?: number;
+  /** Overrides the pnpm store for the install step; its absence inherits the host's. */
+  readonly storeDir?: string;
 }
 
 export interface CellHandle {
@@ -31,21 +33,38 @@ export interface CellHandle {
   readonly worktree: WorktreeHandle;
   readonly charterPath: string;
   readonly setup: SetupEvidence;
-  /** Reverse of the landing sequence: worktree, mount row, leases. */
+  /**
+   * Reverse of the landing sequence, reservations last: the worktree and the mount hold always
+   * go before the slot and port slice, so a worktree that survives keeps them for a retry.
+   */
   destroy(): Promise<Result<void>>;
 }
 
-/** An inverse step settles to a failure description, or `undefined` when it reversed its step. */
-type Undo = () => Promise<string | undefined>;
+/** One inverse step: `undefined` reversed it, a string names what it could not undo. */
+type Inverse = () => Promise<string | undefined>;
 
-/** Every completed step is reversed, newest first; one failing inverse never stops the rest. */
-async function unwind(undo: readonly Undo[]): Promise<string | undefined> {
-  const failures: string[] = [];
-  for (const step of [...undo].reverse()) {
-    const failure = await step();
-    if (failure !== undefined) failures.push(failure);
+/** A synchronous step that throws is the same refusal every other step returns. */
+function contained<T>(step: () => Result<T>): Result<T> {
+  try {
+    return step();
+  } catch (cause) {
+    return err("LANDING_FAILED", "landing step threw", {
+      reason: "step_threw",
+      cause: String(cause),
+    });
   }
-  return failures.length === 0 ? undefined : failures.join("; ");
+}
+
+/** The async half of `contained`: a rejected step never escapes the undo stack. */
+async function containedAsync<T>(step: () => Promise<Result<T>>): Promise<Result<T>> {
+  try {
+    return await step();
+  } catch (cause) {
+    return err("LANDING_FAILED", "landing step threw", {
+      reason: "step_threw",
+      cause: String(cause),
+    });
+  }
 }
 
 /** The cell keeps the cause's reason, and the exit code when the cause carried one. */
@@ -55,14 +74,31 @@ function failureReasonOf(cause: DomainError): string {
   return typeof exitCode === "number" ? `${reason} (exit ${exitCode})` : reason;
 }
 
+/**
+ * Reverse order. The first step that cannot be reversed ends the unwind: releasing a slot or a
+ * port while its worktree survives would let another cell take that reservation.
+ */
+async function unwind(inverses: readonly Inverse[]): Promise<string | undefined> {
+  for (const inverse of [...inverses].reverse()) {
+    let failure: string | undefined;
+    try {
+      failure = await inverse();
+    } catch (cause) {
+      failure = String(cause);
+    }
+    if (failure !== undefined) return failure;
+  }
+  return undefined;
+}
+
 export async function landCell(input: LandInput): Promise<Result<CellHandle>> {
   const { db, cell } = input;
-  const undo: Undo[] = [];
+  const inverses: Inverse[] = [];
   let current = cell;
 
-  /** Reverses every completed step and keeps the original error; a rollback failure is added, never hidden. */
+  /** Reverses what was completed and keeps the original error; a stuck rollback is reported, never hidden. */
   const cancel = async (error: DomainError): Promise<Result<CellHandle>> => {
-    const rollback = await unwind(undo);
+    const rollback = await unwind(inverses);
     return {
       ok: false,
       error:
@@ -80,8 +116,8 @@ export async function landCell(input: LandInput): Promise<Result<CellHandle>> {
     };
   };
 
-  const release = (leaseId: string): Undo => async () => {
-    const released = releaseLease(db, leaseId);
+  const leaseInverse = (leaseId: string): Inverse => async () => {
+    const released = contained(() => releaseLease(db, leaseId));
     // NOT_FOUND means the lease is already gone, which is what the rollback wanted.
     return released.ok || released.error.code === "NOT_FOUND"
       ? undefined
@@ -89,32 +125,37 @@ export async function landCell(input: LandInput): Promise<Result<CellHandle>> {
   };
 
   // 1 — slot
-  const slot = acquireLease(db, {
-    kind: "slot",
-    factoryId: cell.factoryId,
-    cellId: cell.id,
-    pid: process.pid,
-    slotCap: input.slotCap,
-    ttlMs: input.ttlMs,
-  });
-  if (!slot.ok) return cancel(slot.error);
-  undo.push(release(slot.value.leaseId));
-  const leases: LeaseRecord[] = [slot.value];
-
-  // 2 — port slice
-  if (input.basePort !== undefined) {
-    // A basePort without a portCount is not a slice; the lease layer is the one that refuses it.
-    const slice = acquireLease(db, {
-      kind: "port_slice",
+  const slot = contained(() =>
+    acquireLease(db, {
+      kind: "slot",
       factoryId: cell.factoryId,
       cellId: cell.id,
       pid: process.pid,
-      basePort: input.basePort,
-      portCount: input.portCount ?? 0,
+      slotCap: input.slotCap,
       ttlMs: input.ttlMs,
-    });
+    }),
+  );
+  if (!slot.ok) return cancel(slot.error);
+  inverses.push(leaseInverse(slot.value.leaseId));
+  const leases: LeaseRecord[] = [slot.value];
+
+  // 2 — port slice
+  const { basePort } = input;
+  if (basePort !== undefined) {
+    // A basePort without a portCount is not a slice; the lease layer is the one that refuses it.
+    const slice = contained(() =>
+      acquireLease(db, {
+        kind: "port_slice",
+        factoryId: cell.factoryId,
+        cellId: cell.id,
+        pid: process.pid,
+        basePort,
+        portCount: input.portCount ?? 0,
+        ttlMs: input.ttlMs,
+      }),
+    );
     if (!slice.ok) return cancel(slice.error);
-    undo.push(release(slice.value.leaseId));
+    inverses.push(leaseInverse(slice.value.leaseId));
     leases.push(slice.value);
   }
 
@@ -124,44 +165,59 @@ export async function landCell(input: LandInput): Promise<Result<CellHandle>> {
   current = granted.value;
 
   // 4 — the repository must already ignore .mstar/
-  const ignored = await assertHarnessIgnored(cell.repoPath);
+  const ignored = await containedAsync(() => assertHarnessIgnored(cell.repoPath));
   if (!ignored.ok) return cancel(setupFailed(ignored.error));
 
-  // 5 — mount row. A row this factory already had belongs to an earlier landing, so only a
-  // row appended here is ours to reverse.
-  const alreadyMounted = listMounts(db, cell.repoPath).some(
-    (row) => row.factoryId === cell.factoryId,
-  );
-  const mount = mountRepo(db, { factoryId: cell.factoryId, repo: cell.repoPath });
+  // 5 — the shared mount row, then this cell's hold on it. The hold is released last among
+  // these two and only when it is the last user, so another cell's landing keeps its row.
+  const mount = contained(() => mountRepo(db, { factoryId: cell.factoryId, repo: cell.repoPath }));
   if (!mount.ok) return cancel(setupFailed(mount.error));
-  if (!alreadyMounted) {
-    undo.push(async () => {
-      const removed = unmountRepo(db, cell.factoryId, cell.repoPath);
-      return removed.ok || removed.error.code === "NOT_FOUND"
-        ? undefined
-        : `unmount ${cell.repoPath}: ${removed.error.message}`;
+  inverses.push(async () => {
+    const released = await releaseMount(db, {
+      factoryId: cell.factoryId,
+      repoPath: cell.repoPath,
+      cellId: cell.id,
     });
-  }
+    // A row another cell still holds, or one already gone, is not a failed rollback.
+    const kept =
+      !released.ok &&
+      (released.error.code === "NOT_FOUND" || released.error.details["reason"] === "mount_in_use");
+    if (released.ok || kept) return undefined;
+    return `release mount ${cell.repoPath}: ${released.error.message}`;
+  });
+  const held = contained(() =>
+    useMount(db, { factoryId: cell.factoryId, repoPath: cell.repoPath, cellId: cell.id }),
+  );
+  if (!held.ok) return cancel(setupFailed(held.error));
 
-  // 6 — worktree
-  const worktree = await createWorktree({
-    repo: cell.repoPath,
-    factoryId: cell.factoryId,
-    cellId: cell.id,
-    baseRef: "HEAD",
+  // 6 — worktree. Its inverse is in place before the attempt: a failed `git worktree add` that
+  // cannot clean its own partials reports them in the error details, never as a silent orphan.
+  let worktree: WorktreeHandle | undefined;
+  inverses.push(async () => {
+    if (worktree === undefined) return undefined;
+    const removed = await worktree.remove();
+    return removed.ok ? undefined : `remove worktree ${worktree.path}: ${removed.error.message}`;
   });
-  if (!worktree.ok) return cancel(setupFailed(worktree.error));
-  undo.push(async () => {
-    const removed = await worktree.value.remove();
-    return removed.ok ? undefined : `remove worktree ${worktree.value.path}: ${removed.error.message}`;
-  });
+  const created = await containedAsync(() =>
+    createWorktree({
+      repo: cell.repoPath,
+      factoryId: cell.factoryId,
+      cellId: cell.id,
+      baseRef: "HEAD",
+    }),
+  );
+  if (!created.ok) return cancel(setupFailed(created.error));
+  worktree = created.value;
 
   // 7 — charter (it lives inside the worktree, so removing the worktree reverses it)
-  const charter = await writeCharter(worktree.value.path, input.charterText);
+  const charter = await containedAsync(() => writeCharter(worktree.path, input.charterText));
   if (!charter.ok) return cancel(setupFailed(charter.error));
 
   // 8 — dependencies, fail-closed
-  const setup = await provision(worktree.value.path);
+  const setup = await containedAsync(() =>
+    // exactOptionalPropertyTypes: an absent storeDir must not be passed as undefined.
+    provision(worktree.path, input.storeDir === undefined ? {} : { storeDir: input.storeDir }),
+  );
   if (!setup.ok) return cancel(setupFailed(setup.error));
 
   // 9 — the cell is READY
@@ -172,17 +228,20 @@ export async function landCell(input: LandInput): Promise<Result<CellHandle>> {
     cell: landed.value,
     mount: mount.value,
     leases,
-    worktree: worktree.value,
+    worktree,
     charterPath: charter.value,
     setup: setup.value,
     destroy: async () => {
-      const failure = await unwind(undo);
-      return failure === undefined
-        ? ok(undefined)
-        : err("LANDING_FAILED", "cell teardown incomplete", {
-            reason: "destroy_incomplete",
-            failures: failure,
-          });
+      const failure = await unwind(inverses);
+      if (failure !== undefined) {
+        return err("LANDING_FAILED", "cell teardown incomplete; its reservations are kept", {
+          reason: "destroy_incomplete",
+          failure,
+        });
+      }
+      // Everything is reversed, so a repeated destroy has nothing left to do.
+      inverses.length = 0;
+      return ok(undefined);
     },
   });
 }

@@ -1,21 +1,23 @@
 import { execFile } from "node:child_process";
 import { existsSync } from "node:fs";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
+import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, it } from "vitest";
 import { cellId, createCell, factoryId, type Cell } from "../domain/index.js";
 import { CHARTER_RELATIVE_PATH } from "./charter.js";
 import { landCell, type LandInput } from "./land.js";
 import { listLeases, openLeaseDb, type LeaseDb, type LeaseRecord } from "./lease.js";
-import { listMounts, mountRepo, unmountRepo } from "./mount.js";
-import { worktreePathFor } from "./worktree.js";
+import { listMounts, mountRepo, releaseMount, unmountRepo, useMount } from "./mount.js";
+import { branchFor, worktreePathFor } from "./worktree.js";
 
 const execFileAsync = promisify(execFile);
 
 const repos: string[] = [];
 const stateDirs: string[] = [];
+const stores: string[] = [];
 const dbs: LeaseDb[] = [];
 
 async function git(cwd: string, args: readonly string[]): Promise<string> {
@@ -47,9 +49,42 @@ async function newDb(): Promise<LeaseDb> {
   return db;
 }
 
+async function emptyStore(): Promise<string> {
+  const dir = await mkdtemp(join(tmpdir(), "mstar-land-store-"));
+  stores.push(dir);
+  return dir;
+}
+
+/** A lockfile naming a package no offline store can hold, so `pnpm install` must fail. */
+const LOCKFILE_WITH_ABSENT_PACKAGE = `lockfileVersion: '9.0'
+
+settings:
+  autoInstallPeers: true
+  excludeLinksFromLockfile: false
+
+importers:
+
+  .:
+    dependencies:
+      mstar-offline-absent-probe:
+        specifier: 9.9.9
+        version: 9.9.9
+
+packages:
+
+  mstar-offline-absent-probe@9.9.9:
+    resolution: {integrity: sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==}
+
+snapshots:
+
+  mstar-offline-absent-probe@9.9.9: {}
+`;
+
 afterEach(async () => {
   for (const db of dbs.splice(0)) db.close();
-  await Promise.all(stateDirs.splice(0).map((dir) => rm(dir, { recursive: true, force: true })));
+  await Promise.all(
+    [...stateDirs.splice(0), ...stores.splice(0)].map((dir) => rm(dir, { recursive: true, force: true })),
+  );
   await Promise.all(
     repos.splice(0).flatMap((repo) => [
       rm(repo, { recursive: true, force: true }),
@@ -87,6 +122,26 @@ function portRanges(db: LeaseDb, cells: readonly Cell[]): { base: number; end: n
     .sort((left, right) => left.base - right.base);
 }
 
+/** The same connection, with `prepare` throwing for one table: a real sqlite fault, injected. */
+function dbFailingOn(db: LeaseDb, table: string): LeaseDb {
+  return {
+    path: db.path,
+    close: () => db.close(),
+    connection: new Proxy(db.connection, {
+      get(target, property, receiver) {
+        if (property === "prepare") {
+          return (sql: string) => {
+            if (sql.includes(table)) throw new Error(`injected failure on ${table}`);
+            return target.prepare(sql);
+          };
+        }
+        const value = Reflect.get(target, property, receiver);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    }),
+  };
+}
+
 describe("landCell", () => {
   it("lands two cells started in the same tick on disjoint port slices without colliding", async () => {
     const repo = await newRepo();
@@ -94,9 +149,10 @@ describe("landCell", () => {
     const a = queuedCell("factory-1", "cell-a", repo);
     const b = queuedCell("factory-1", "cell-b", repo);
 
-    const landedA = land(db, a, { basePort: 3_000, portCount: 10 });
-    const landedB = land(db, b, { basePort: 4_000, portCount: 10 });
-    const [resultA, resultB] = await Promise.all([landedA, landedB]);
+    const [resultA, resultB] = await Promise.all([
+      land(db, a, { basePort: 3_000, portCount: 10 }),
+      land(db, b, { basePort: 4_000, portCount: 10 }),
+    ]);
 
     expect(resultA.ok).toBe(true);
     expect(resultB.ok).toBe(true);
@@ -117,7 +173,7 @@ describe("landCell", () => {
     expect(sliceOf(resultA.value.leases)).toBe(3_000);
     expect(sliceOf(resultB.value.leases)).toBe(4_000);
 
-    // Each cell got its own A-24 worktree and charter, and both rows are shared mounts.
+    // Each cell got its own A-24 worktree and charter, and both share the one mount row.
     for (const [cell, handle] of [
       [a, resultA.value],
       [b, resultB.value],
@@ -136,9 +192,10 @@ describe("landCell", () => {
     const a = queuedCell("factory-1", "cell-a", repo);
     const b = queuedCell("factory-2", "cell-b", repo);
 
-    const landedA = land(db, a, { basePort: 3_000, portCount: 10 });
-    const landedB = land(db, b, { basePort: 3_000, portCount: 10 });
-    const [resultA, resultB] = await Promise.all([landedA, landedB]);
+    const [resultA, resultB] = await Promise.all([
+      land(db, a, { basePort: 3_000, portCount: 10 }),
+      land(db, b, { basePort: 3_000, portCount: 10 }),
+    ]);
 
     expect(resultA.ok).toBe(true);
     expect(resultB.ok).toBe(false);
@@ -149,9 +206,6 @@ describe("landCell", () => {
 
     expect(listLeases(db, b.id)).toEqual([]);
     expect(existsSync(worktreePathFor(repo, b.factoryId, b.id))).toBe(false);
-    expect(existsSync(join(worktreePathFor(repo, b.factoryId, b.id), CHARTER_RELATIVE_PATH))).toBe(
-      false,
-    );
     expect(listMounts(db, repo).map((mount) => mount.factoryId)).toEqual(["factory-1"]);
   });
 
@@ -179,6 +233,51 @@ describe("landCell", () => {
     ]);
   });
 
+  // Critical 1: the row is shared, so its first user's teardown must not take it from the second.
+  it("keeps the shared mount row when the first of two cells on one factory is destroyed", async () => {
+    const repo = await newRepo();
+    const db = await newDb();
+    const a = queuedCell("factory-1", "cell-a", repo);
+    const b = queuedCell("factory-1", "cell-b", repo);
+
+    const [resultA, resultB] = await Promise.all([
+      land(db, a, { basePort: 3_000, portCount: 10 }),
+      land(db, b, { basePort: 4_000, portCount: 10 }),
+    ]);
+    expect(resultA.ok && resultB.ok).toBe(true);
+    if (!resultA.ok || !resultB.ok) return;
+
+    expect((await resultA.value.destroy()).ok).toBe(true);
+    // A's leases and worktree are gone, but B still holds the row they share.
+    expect(listLeases(db, a.id)).toEqual([]);
+    expect(existsSync(resultA.value.worktree.path)).toBe(false);
+    expect(listMounts(db, repo)).toHaveLength(1);
+    expect(existsSync(resultB.value.worktree.path)).toBe(true);
+
+    expect((await resultB.value.destroy()).ok).toBe(true);
+    expect(listMounts(db, repo)).toEqual([]);
+  });
+
+  it("keeps the shared mount row when the last-landed cell of one factory is destroyed first", async () => {
+    const repo = await newRepo();
+    const db = await newDb();
+    const a = queuedCell("factory-1", "cell-a", repo);
+    const b = queuedCell("factory-1", "cell-b", repo);
+
+    const [resultA, resultB] = await Promise.all([
+      land(db, a, { basePort: 3_000, portCount: 10 }),
+      land(db, b, { basePort: 4_000, portCount: 10 }),
+    ]);
+    expect(resultA.ok && resultB.ok).toBe(true);
+    if (!resultA.ok || !resultB.ok) return;
+
+    expect((await resultB.value.destroy()).ok).toBe(true);
+    expect(listMounts(db, repo)).toHaveLength(1);
+
+    expect((await resultA.value.destroy()).ok).toBe(true);
+    expect(listMounts(db, repo)).toEqual([]);
+  });
+
   it("refuses a repository that does not ignore .mstar/ and leaves nothing behind", async () => {
     const repo = await newRepo({ ignore: "node_modules/\n" });
     const db = await newDb();
@@ -199,48 +298,20 @@ describe("landCell", () => {
     expect(existsSync(worktreePathFor(repo, cell.factoryId, cell.id))).toBe(false);
   });
 
-  // pnpm startup dominates this case; the default 5s budget is not sized for a package-manager run.
+  // Critical 5: an empty private store makes "the package is missing" the fixture, not the host.
+  // pnpm startup dominates this case; the default 5s budget is not sized for a package manager.
   it("ends the cell as CELL_SETUP_FAILED when the offline install fails", async () => {
     const repo = await newRepo({
-      files: {
-        "package.json": `${JSON.stringify(
-          {
-            name: "mstar-offline-probe",
-            version: "0.0.0",
-            dependencies: { "mstar-offline-absent-probe": "9.9.9" },
-          },
-          null,
-          2,
-        )}\n`,
-        "pnpm-lock.yaml": `lockfileVersion: '9.0'
-
-settings:
-  autoInstallPeers: true
-  excludeLinksFromLockfile: false
-
-importers:
-
-  .:
-    dependencies:
-      mstar-offline-absent-probe:
-        specifier: 9.9.9
-        version: 9.9.9
-
-packages:
-
-  mstar-offline-absent-probe@9.9.9:
-    resolution: {integrity: sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==}
-
-snapshots:
-
-  mstar-offline-absent-probe@9.9.9: {}
-`,
-      },
+      files: { "pnpm-lock.yaml": LOCKFILE_WITH_ABSENT_PACKAGE },
     });
     const db = await newDb();
     const cell = queuedCell("factory-1", "cell-1", repo);
 
-    const result = await land(db, cell, { basePort: 3_000, portCount: 10 });
+    const result = await land(db, cell, {
+      basePort: 3_000,
+      portCount: 10,
+      storeDir: await emptyStore(),
+    });
 
     expect(result.ok).toBe(false);
     if (result.ok) return;
@@ -255,9 +326,11 @@ snapshots:
     expect(failed.failureReason).toContain("setup_failed");
     expect(failed.failureReason).toContain(String(exitCode));
 
+    // Fail-closed means nothing of the failed cell survives.
     expect(listLeases(db, cell.id)).toEqual([]);
     expect(listMounts(db, repo)).toEqual([]);
     expect(existsSync(worktreePathFor(repo, cell.factoryId, cell.id))).toBe(false);
+    expect(await git(repo, ["branch", "--list", branchFor(cell.factoryId, cell.id)])).toBe("");
     expect(await git(repo, ["worktree", "list", "--porcelain"])).not.toContain(".worktrees");
   }, 60_000);
 
@@ -275,45 +348,109 @@ snapshots:
     expect(existsSync(worktreePathFor(repo, cell.factoryId, cell.id))).toBe(false);
   });
 
-  it("keeps an earlier mount row when a later landing of the same factory fails", async () => {
-    const repo = await newRepo({
-      files: {
-        "pnpm-lock.yaml": `lockfileVersion: '9.0'
-
-settings:
-  autoInstallPeers: true
-  excludeLinksFromLockfile: false
-
-importers:
-
-  .:
-    dependencies:
-      mstar-offline-absent-probe:
-        specifier: 9.9.9
-        version: 9.9.9
-
-packages:
-
-  mstar-offline-absent-probe@9.9.9:
-    resolution: {integrity: sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==}
-
-snapshots:
-
-  mstar-offline-absent-probe@9.9.9: {}
-`,
-      },
-    });
+  it("keeps an earlier cell's mount hold when a later landing of the same factory fails", async () => {
+    const repo = await newRepo({ files: { "pnpm-lock.yaml": LOCKFILE_WITH_ABSENT_PACKAGE } });
     const db = await newDb();
-    // The row a first landing of this factory already appended.
-    const earlier = mountRepo(db, { factoryId: factoryId("factory-1"), repo });
-    expect(earlier.ok).toBe(true);
+    const earlier = queuedCell("factory-1", "cell-1", repo);
+    const mounted = mountRepo(db, { factoryId: earlier.factoryId, repo });
+    const held = useMount(db, {
+      factoryId: earlier.factoryId,
+      repoPath: repo,
+      cellId: earlier.id,
+    });
+    expect(mounted.ok && held.ok).toBe(true);
 
-    const result = await land(db, queuedCell("factory-1", "cell-2", repo), {});
+    const result = await land(db, queuedCell("factory-1", "cell-2", repo), {
+      storeDir: await emptyStore(),
+    });
 
     expect(result.ok).toBe(false);
     expect(listMounts(db, repo)).toHaveLength(1);
-    if (earlier.ok) expect(listMounts(db, repo)[0]).toEqual(earlier.value);
+    if (mounted.ok) expect(listMounts(db, repo)[0]).toEqual(mounted.value);
   }, 60_000);
+
+  // Critical 3: a sqlite write that throws still feeds the same rollback as a refusal.
+  it("rolls back every completed step when the mount registry throws", async () => {
+    const repo = await newRepo();
+    const real = await newDb();
+    const cell = queuedCell("factory-1", "cell-1", repo);
+
+    const result = await land(dbFailingOn(real, "FROM mounts"), cell, {
+      basePort: 3_000,
+      portCount: 10,
+    });
+
+    expect(result.ok).toBe(false);
+    if (result.ok) return;
+    expect(result.error.code).toBe("LANDING_FAILED");
+    expect(result.error.details["reason"]).toBe("mount_store_failed");
+    expect(listLeases(real, cell.id)).toEqual([]);
+    expect(existsSync(worktreePathFor(repo, cell.factoryId, cell.id))).toBe(false);
+  });
+
+  // Critical 2: a failed `git worktree add` that already made a branch leaves nothing behind.
+  it("removes the branch a failed worktree creation left behind", async () => {
+    const repo = await newRepo();
+    const db = await newDb();
+    const cell = queuedCell("factory-1", "cell-1", repo);
+
+    // git creates the branch before it makes the leading directories: the add fails afterwards.
+    const parent = join(`${repo}.worktrees`, "factory");
+    await mkdir(parent, { recursive: true });
+    await chmod(parent, 0o500);
+    try {
+      const result = await land(db, cell, { basePort: 3_000, portCount: 10 });
+
+      expect(result.ok).toBe(false);
+      if (result.ok) return;
+      expect(result.error.code).toBe("LANDING_FAILED");
+      // The cause's reason is kept; the cell is the failed one, with that same reason.
+      expect(result.error.details["reason"]).toBe("worktree_create_failed");
+      const failed = result.error.details["cell"] as Cell;
+      expect(failed.state).toBe("CELL_SETUP_FAILED");
+      expect(failed.failureReason).toBe("worktree_create_failed (exit 128)");
+      expect(result.error.details["stderr"]).toContain("Permission denied");
+      expect(await git(repo, ["branch", "--list", branchFor(cell.factoryId, cell.id)])).toBe("");
+      expect(await git(repo, ["worktree", "list", "--porcelain"])).not.toContain(".worktrees");
+      expect(existsSync(worktreePathFor(repo, cell.factoryId, cell.id))).toBe(false);
+      expect(listLeases(db, cell.id)).toEqual([]);
+      expect(listMounts(db, repo)).toEqual([]);
+    } finally {
+      await chmod(parent, 0o700);
+    }
+  });
+
+  // Critical 4: reservations live as long as the worktree they were taken for.
+  it("keeps the leases and mount row when the worktree cannot be removed, and retries", async () => {
+    const repo = await newRepo();
+    const db = await newDb();
+    const cell = queuedCell("factory-1", "cell-1", repo);
+
+    const result = await land(db, cell, { basePort: 3_000, portCount: 10 });
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    const handle = result.value;
+    const path = handle.worktree.path;
+
+    // Another owner's lock reason: the handle refuses to remove a worktree it cannot prove is its own.
+    await git(repo, ["worktree", "unlock", path]);
+    await git(repo, ["worktree", "lock", "--reason", "someone-else", path]);
+
+    const blocked = await handle.destroy();
+    expect(blocked.ok).toBe(false);
+    if (!blocked.ok) expect(blocked.error.details["reason"]).toBe("destroy_incomplete");
+    expect(existsSync(path)).toBe(true);
+    expect(listLeases(db, cell.id)).toHaveLength(2);
+    expect(listMounts(db, repo)).toHaveLength(1);
+
+    // Retry once the ownership evidence is back: nothing was lost, so teardown completes.
+    await git(repo, ["worktree", "unlock", path]);
+    await git(repo, ["worktree", "lock", "--reason", "mstar-factory:factory-1/cell-1", path]);
+    expect((await handle.destroy()).ok).toBe(true);
+    expect(existsSync(path)).toBe(false);
+    expect(listLeases(db, cell.id)).toEqual([]);
+    expect(listMounts(db, repo)).toEqual([]);
+  });
 
   it("destroy() removes the worktree, the mount row and the leases", async () => {
     const repo = await newRepo();
@@ -336,19 +473,37 @@ snapshots:
     expect(listLeases(db, cell.id)).toEqual([]);
   });
 
-  it("destroy() reports a lease that another writer already released, without hiding it", async () => {
+  // Important 6: the lease really is released by another connection before teardown.
+  it("completes teardown after another connection released one of its leases", async () => {
     const repo = await newRepo();
     const db = await newDb();
     const cell = queuedCell("factory-1", "cell-1", repo);
 
-    const result = await land(db, cell, {});
+    const result = await land(db, cell, { basePort: 3_000, portCount: 10 });
     expect(result.ok).toBe(true);
     if (!result.ok) return;
+    const handle = result.value;
 
-    // NOT_FOUND means the resource is already gone, so teardown treats it as done.
-    const destroyed = await result.value.destroy();
+    const portLease = handle.leases.find((lease) => lease.kind === "port_slice");
+    expect(portLease).toBeDefined();
+    if (portLease === undefined) return;
+
+    // A second connection over the same file: the release happens outside this handle's stack.
+    const other = new DatabaseSync(db.path);
+    try {
+      const { changes } = other
+        .prepare("UPDATE leases SET expires_at = ? WHERE lease_id = ?")
+        .run("1970-01-01T00:00:00.000Z", portLease.leaseId);
+      expect(Number(changes)).toBe(1);
+    } finally {
+      other.close();
+    }
+    expect(listLeases(db, cell.id).map((lease) => lease.kind)).toEqual(["slot"]);
+
+    const destroyed = await handle.destroy();
     expect(destroyed.ok).toBe(true);
     expect(listLeases(db, cell.id)).toEqual([]);
+    expect(listMounts(db, repo)).toEqual([]);
   });
 });
 
@@ -385,11 +540,34 @@ describe("mount registry", () => {
     expect(listMounts(db, repo)).toHaveLength(1);
   });
 
-  it("unmountRepo removes only its own row and refuses an absent mount", async () => {
+  it("removes the row only with its last holder and refuses while another cell holds it", async () => {
+    const repo = await newRepo();
+    const db = await newDb();
+    const one = { factoryId: factoryId("factory-1"), repoPath: repo, cellId: cellId("cell-1") };
+    const two = { ...one, cellId: cellId("cell-2") };
+
+    expect(mountRepo(db, { factoryId: one.factoryId, repo }).ok).toBe(true);
+    expect(useMount(db, one).ok).toBe(true);
+    expect(useMount(db, two).ok).toBe(true);
+
+    const firstRelease = releaseMount(db, one);
+    expect(firstRelease.ok).toBe(false);
+    if (!firstRelease.ok) {
+      expect(firstRelease.error.details["reason"]).toBe("mount_in_use");
+      expect(firstRelease.error.details["holders"]).toEqual([two.cellId]);
+    }
+    expect(listMounts(db, repo)).toHaveLength(1);
+
+    expect(releaseMount(db, two).ok).toBe(true);
+    expect(listMounts(db, repo)).toEqual([]);
+  });
+
+  it("unmountRepo removes only this factory's row, whatever cells hold it", async () => {
     const repo = await newRepo();
     const db = await newDb();
     mountRepo(db, { factoryId: factoryId("factory-1"), repo });
     mountRepo(db, { factoryId: factoryId("factory-2"), repo });
+    useMount(db, { factoryId: factoryId("factory-1"), repoPath: repo, cellId: cellId("cell-1") });
 
     expect(unmountRepo(db, factoryId("factory-1"), repo).ok).toBe(true);
     expect(listMounts(db, repo).map((mount) => mount.factoryId)).toEqual(["factory-2"]);
@@ -397,5 +575,18 @@ describe("mount registry", () => {
     const missing = unmountRepo(db, factoryId("factory-1"), repo);
     expect(missing.ok).toBe(false);
     if (!missing.ok) expect(missing.error.code).toBe("NOT_FOUND");
+  });
+
+  it("releases a mount twice through a row that already went away", async () => {
+    const repo = await newRepo();
+    const db = await newDb();
+    const use = { factoryId: factoryId("factory-1"), repoPath: repo, cellId: cellId("cell-1") };
+    mountRepo(db, { factoryId: use.factoryId, repo });
+    useMount(db, use);
+    expect(releaseMount(db, use).ok).toBe(true);
+
+    const again = releaseMount(db, use);
+    expect(again.ok).toBe(false);
+    if (!again.ok) expect(again.error.code).toBe("NOT_FOUND");
   });
 });
