@@ -10,9 +10,29 @@ import { createStore } from "./store.js";
 
 const dirs: string[] = [];
 const servers: ServerHandle[] = [];
+const dbs: LeaseDb[] = [];
+/** Signal handlers a test installed; removed in `afterEach` so none survives into the next test. */
+const signalCleanups: (() => void)[] = [];
+
+/** Takes over SIGINT/SIGTERM for one test and restores the previous listener set on cleanup. */
+function ownSignals(): () => void {
+  const signals = ["SIGINT", "SIGTERM"] as const;
+  const before = signals.map((signal) => process.listeners(signal));
+  const cleanup = (): void => {
+    signals.forEach((signal, index) => {
+      for (const listener of process.listeners(signal)) {
+        if (!before[index]?.includes(listener)) process.removeListener(signal, listener);
+      }
+    });
+  };
+  signalCleanups.push(cleanup);
+  return cleanup;
+}
 
 afterEach(async () => {
+  for (const cleanup of signalCleanups.splice(0)) cleanup();
   for (const server of servers.splice(0)) await server.close().catch(() => undefined);
+  for (const db of dbs.splice(0)) if (db.connection.isOpen) db.close();
   await Promise.all(dirs.splice(0).map((dir) => rm(dir, { recursive: true, force: true })));
 });
 
@@ -35,28 +55,36 @@ function fakeDb(): Pick<LeaseDb, "close"> & { closed: () => boolean } {
   };
 }
 
+async function openDb(): Promise<LeaseDb> {
+  const state = await mkdtemp(join(tmpdir(), "mstar-dev-state-"));
+  dirs.push(state);
+  const db = openLeaseDb(state);
+  dbs.push(db);
+  return db;
+}
+
+/** A live server whose deps use `db`; registered so `afterEach` closes it even after a failure. */
+async function openServer(db: LeaseDb): Promise<ServerHandle> {
+  const server = await startServer({
+    port: 0,
+    deps: { store: createStore(), bus: createBus(), db, slotCap: 1, ttlMs: 60_000 },
+  });
+  servers.push(server);
+  return server;
+}
+
 describe("hub dev shutdown", () => {
   it("closes the listener and the lease handle when nothing is pending", async () => {
-    const state = await mkdtemp(join(tmpdir(), "mstar-dev-state-"));
-    dirs.push(state);
-    const server = await startServer({
-      port: 0,
-      deps: {
-        store: createStore(),
-        bus: createBus(),
-        db: openLeaseDb(state),
-        slotCap: 1,
-        ttlMs: 60_000,
-      },
-    });
-    const db = fakeDb();
+    const db = await openDb();
+    const server = await openServer(db);
 
     expect(await stop(server, db)).toBe(true);
-    expect(db.closed()).toBe(true);
+    expect(db.connection.isOpen).toBe(false);
     await expect(fetch(`http://127.0.0.1:${server.port}/health`)).rejects.toThrow();
   });
 
   it("reports a refusal and lets the same signal retry until it closes", async () => {
+    ownSignals();
     const db = fakeDb();
     let refuse = true;
     const server: ServerHandle = {
@@ -81,7 +109,6 @@ describe("hub dev shutdown", () => {
 
   it("does not run two shutdowns at once", async () => {
     const db = fakeDb();
-    // `Promise.withResolvers` is es2024; the workspace targets es2023.
     const gate = deferred<void>();
     const server: ServerHandle = { port: 0, close: () => gate.promise };
 
@@ -92,6 +119,7 @@ describe("hub dev shutdown", () => {
   });
 
   it("retries on a second signal after a refused shutdown", async () => {
+    const cleanup = ownSignals();
     const db = fakeDb();
     let closeCalls = 0;
     const server: ServerHandle = {
@@ -102,23 +130,19 @@ describe("hub dev shutdown", () => {
       },
     };
     const exit = vi.fn();
-    const owned = ["SIGINT", "SIGTERM"] as const;
-    const before = owned.map((signal) => process.listeners(signal));
+    const before = ["SIGINT", "SIGTERM"].map((signal) => process.listenerCount(signal));
 
-    try {
-      installShutdown(server, db, exit);
-      // `once` removes the handler after the refusal, so the second signal would do nothing.
-      process.emit("SIGTERM", "SIGTERM");
-      process.emit("SIGTERM", "SIGTERM");
-      await vi.waitFor(() => expect(closeCalls).toBe(2));
-      expect(exit).not.toHaveBeenCalled();
-    } finally {
-      // Remove only the handlers this test installed; vitest keeps its own.
-      owned.forEach((signal, index) => {
-        for (const listener of process.listeners(signal)) {
-          if (!before[index]?.includes(listener)) process.removeListener(signal, listener);
-        }
-      });
-    }
+    installShutdown(server, db, exit);
+    // `once` removes the handler after the refusal, so the second signal would do nothing.
+    process.emit("SIGTERM", "SIGTERM");
+    process.emit("SIGTERM", "SIGTERM");
+    await vi.waitFor(() => expect(closeCalls).toBe(2));
+    expect(exit).not.toHaveBeenCalled();
+    // Two handlers are installed while the Hub runs.
+    expect(process.listenerCount("SIGTERM")).toBe(before[1]! + 1);
+
+    cleanup();
+    // Observable restoration: the handlers `installShutdown` added are gone again.
+    expect(["SIGINT", "SIGTERM"].map((signal) => process.listenerCount(signal))).toEqual(before);
   });
 });
