@@ -11,7 +11,7 @@
     "@mstar-factory/node": "workspace:*"
   },
   "scripts": {
-    "dev": "vite-node src/dev.ts",
+    "dev": "vite-node --script src/dev.ts",
     "typecheck": "tsc --noEmit",
     "test": "vitest run --passWithNoTests"
   },

@@ -1,6 +1,7 @@
 #!/usr/bin/env node
+import { realpathSync } from "node:fs";
 import { readFile } from "node:fs/promises";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath } from "node:url";
 
 const DEFAULT_PORT = 4270;
 
@@ -11,13 +12,11 @@ const USAGE = [
   "       hub --help",
 ].join("\n");
 
-/** Every flag takes a value; membership is the only thing the parser needs from it. */
-const FLAGS: Readonly<Record<string, true>> = {
-  "--charter": true,
-  "--port": true,
-  "--repo": true,
-  "--base-port": true,
-  "--port-count": true,
+/** The flags each subcommand accepts; a known flag on the wrong command is a usage error. */
+const COMMAND_FLAGS: Readonly<Record<string, readonly string[]>> = {
+  "factory create": ["--charter", "--port"],
+  "cell create": ["--repo", "--charter", "--base-port", "--port-count", "--port"],
+  status: ["--port"],
 };
 
 export type Output = (text: string) => void;
@@ -27,7 +26,7 @@ interface Parsed {
   readonly flags: ReadonlyMap<string, string>;
 }
 
-/** `--flag value` only: an unknown flag, a missing value or a value that looks like a flag refuses. */
+/** Every `--name value` pair is taken as a flag; which ones a command accepts is checked later. */
 function parse(argv: readonly string[]): Parsed | undefined {
   const positionals: string[] = [];
   const flags = new Map<string, string>();
@@ -39,7 +38,7 @@ function parse(argv: readonly string[]): Parsed | undefined {
       continue;
     }
     const value = argv[index + 1];
-    if (FLAGS[arg] !== true || value === undefined || value.startsWith("--")) return undefined;
+    if (value === undefined || value.startsWith("--")) return undefined;
     flags.set(arg, value);
     index += 1;
   }
@@ -71,9 +70,19 @@ function emit(out: Output, body: unknown): number {
   return typeof body === "object" && body !== null && "error" in body ? 1 : 0;
 }
 
-function usage(out: Output): number {
-  out(`${USAGE}\n`);
+function usage(out: Output, message?: string): number {
+  out(`${message === undefined ? "" : `${message}\n`}${USAGE}\n`);
   return 2;
+}
+
+/** A flag the selected subcommand does not list is refused, never ignored; `undefined` = none. */
+function foreignFlag(parsed: Parsed, command: string): string | undefined {
+  const allowed = COMMAND_FLAGS[command];
+  if (allowed === undefined) return undefined;
+  for (const name of parsed.flags.keys()) {
+    if (!allowed.includes(name)) return name;
+  }
+  return undefined;
 }
 
 async function request(
@@ -142,9 +151,13 @@ export async function cli(
   const [command, sub, target, extra] = parsed.positionals;
   if (extra !== undefined) return usage(out);
 
-  if (command === "status" && sub === undefined) return request(out, port, "GET", "/status");
+  const name = command === undefined ? "" : sub === undefined ? command : `${command} ${sub}`;
+  const foreign = foreignFlag(parsed, name);
+  if (foreign !== undefined) return usage(out, `${foreign} is not a flag of \`hub ${name}\``);
 
-  if (command === "factory" && sub === "create" && target !== undefined) {
+  if (name === "status" && target === undefined) return request(out, port, "GET", "/status");
+
+  if (name === "factory create" && target !== undefined) {
     const charterPath = flag(parsed, "--charter");
     return request(out, port, "POST", "/factories", {
       name: target,
@@ -152,7 +165,7 @@ export async function cli(
     });
   }
 
-  if (command === "cell" && sub === "create" && target !== undefined) {
+  if (name === "cell create" && target !== undefined) {
     const repo = flag(parsed, "--repo");
     const charter = flag(parsed, "--charter");
     const slice = sliceOf(parsed);
@@ -177,6 +190,22 @@ export async function cli(
   return usage(out);
 }
 
-if (process.argv[1] !== undefined && import.meta.url === pathToFileURL(process.argv[1]).href) {
+/**
+ * Whether `moduleUrl` (the caller's own `import.meta.url`) is the invoked entry. Node resolves the
+ * entry module to its real path while `argv[1]` keeps the invoked path, so a symlinked `hub` bin
+ * must be compared after `realpathSync` on both sides.
+ */
+export function isEntryPoint(moduleUrl: string): boolean {
+  const invoked = process.argv[1];
+  if (invoked === undefined) return false;
+  const self = fileURLToPath(moduleUrl);
+  try {
+    return realpathSync(invoked) === realpathSync(self);
+  } catch {
+    return invoked === self;
+  }
+}
+
+if (isEntryPoint(import.meta.url)) {
   process.exitCode = await cli(process.argv.slice(2));
 }

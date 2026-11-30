@@ -1,7 +1,8 @@
 import { execFile } from "node:child_process";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { openLeaseDb, type LeaseDb } from "@mstar-factory/node/src/workspace/lease.js";
@@ -161,6 +162,37 @@ describe("hub cli", () => {
     });
     expect(printed).toBe(2);
     expect(raw).toContain("usage: hub factory create");
+  });
+
+  it("runs when invoked through a symlinked bin path", async () => {
+    // A symlinked bin is the real install shape: Node resolves the module to its real path while
+    // argv[1] keeps the link, so a naive import.meta.url comparison runs nothing and exits 0.
+    const dir = await mkdtemp(join(tmpdir(), "mstar-cli-bin-"));
+    files.push(dir);
+    const link = join(dir, "hub");
+    await symlink(fileURLToPath(new URL("./cli.ts", import.meta.url)), link);
+
+    const { stdout } = await execFileAsync(process.execPath, [link, "--help"]);
+
+    expect(stdout).toContain("usage: hub factory create");
+  });
+
+  it("rejects a flag that belongs to another command instead of ignoring it", async () => {
+    const port = await startHub();
+    const fetchSpy = vi.spyOn(globalThis, "fetch");
+    let raw = "";
+
+    const result = await cli(
+      ["factory", "create", "acme", "--repo", "/tmp", "--port", String(port)],
+      (text) => {
+        raw += text;
+      },
+    );
+
+    expect(result).toBe(2);
+    expect(raw).toContain("--repo is not a flag of `hub factory create`");
+    expect(fetchSpy).not.toHaveBeenCalled();
+    fetchSpy.mockRestore();
   });
 
   it("exits 1 with the domain error when the landing is refused", async () => {

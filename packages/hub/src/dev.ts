@@ -1,43 +1,88 @@
 import { join } from "node:path";
-import { openLeaseDb } from "@mstar-factory/node/src/workspace/lease.js";
+import { openLeaseDb, type LeaseDb } from "@mstar-factory/node/src/workspace/lease.js";
 import { createBus } from "./bus.js";
+import { isEntryPoint } from "./cli.js";
 import { startServer, type ServerHandle } from "./server.js";
 import { createStore } from "./store.js";
 
 const PORT = 4270;
 
-/** `MSTAR_HUB_STATE_DIR` moves the lease DB; the default is gitignored with `.mstar/`. */
-const stateDir = process.env.MSTAR_HUB_STATE_DIR ?? join(process.cwd(), ".mstar", "hub");
-const db = openLeaseDb(stateDir);
+/** One shutdown per server at a time; the guard is per handle, so a retry is always meaningful. */
+const inFlight = new WeakSet<object>();
 
-let server: ServerHandle;
-try {
-  server = await startServer({
-    port: PORT,
-    deps: { store: createStore(), bus: createBus(), db, slotCap: 4, ttlMs: 60_000 },
-  });
-} catch (cause) {
-  // A-25: an occupied port is a named startup error, never a silent move to another port.
-  db.close();
-  console.error(`hub: ${cause instanceof Error ? cause.message : String(cause)}`);
-  process.exit(1);
-}
-
-console.log(`hub: listening on http://127.0.0.1:${server.port} (state ${db.path})`);
-
-/** Stopping deletes no on-disk cell: it closes the listener and the lease handle, never a cell. */
-const stop = async (): Promise<void> => {
+/**
+ * Stops the Hub. `server.close()` refuses while a pending landing is retained, and the Hub keeps
+ * serving so that landing stays retryable; `false` says nothing was closed and another attempt
+ * (including a later signal) is meaningful.
+ */
+export async function stop(
+  server: Pick<ServerHandle, "close">,
+  db: Pick<LeaseDb, "close">,
+): Promise<boolean> {
+  if (inFlight.has(server)) return false;
+  inFlight.add(server);
   try {
     await server.close();
   } catch (cause) {
-    // Something still holds a landing handle; the Hub stays serving so it stays retryable.
-    console.error(`hub: ${cause instanceof Error ? cause.message : String(cause)}`);
-    process.exitCode = 1;
-    return;
+    console.error(
+      `hub: shutdown refused, still serving: ${cause instanceof Error ? cause.message : String(cause)}`,
+    );
+    return false;
+  } finally {
+    inFlight.delete(server);
   }
+  // Stopping deletes no on-disk cell: the listener and the lease handle close, nothing else.
   db.close();
-  process.exit(0);
-};
+  return true;
+}
 
-process.once("SIGINT", () => void stop());
-process.once("SIGTERM", () => void stop());
+/** Attempts one shutdown and exits 0 when it closed; `false` leaves the Hub serving. */
+export type Attempt = () => Promise<boolean>;
+
+/**
+ * `process.on` (not `once`) and a retryable `stop`: a refusal keeps the Hub serving for its
+ * pending landing, so a later signal must still be able to close it. Signals are queued, so a
+ * second Ctrl-C during a refused attempt retries once that attempt settles instead of vanishing.
+ */
+export function installShutdown(
+  server: Pick<ServerHandle, "close">,
+  db: Pick<LeaseDb, "close">,
+  exit: (code: number) => void = (code) => process.exit(code),
+): Attempt {
+  const attempt: Attempt = async () => {
+    const closed = await stop(server, db);
+    if (closed) exit(0);
+    return closed;
+  };
+  let queue: Promise<unknown> = Promise.resolve();
+  const onSignal = (): void => {
+    queue = queue.then(() => attempt());
+  };
+  process.on("SIGINT", onSignal);
+  process.on("SIGTERM", onSignal);
+  return attempt;
+}
+
+async function main(): Promise<void> {
+  /** `MSTAR_HUB_STATE_DIR` moves the lease DB; the default is gitignored with `.mstar/`. */
+  const stateDir = process.env.MSTAR_HUB_STATE_DIR ?? join(process.cwd(), ".mstar", "hub");
+  const db = openLeaseDb(stateDir);
+
+  let server: ServerHandle;
+  try {
+    server = await startServer({
+      port: PORT,
+      deps: { store: createStore(), bus: createBus(), db, slotCap: 4, ttlMs: 60_000 },
+    });
+  } catch (cause) {
+    // A-25: an occupied port is a named startup error, never a silent move to another port.
+    db.close();
+    console.error(`hub: ${cause instanceof Error ? cause.message : String(cause)}`);
+    process.exit(1);
+  }
+
+  console.log(`hub: listening on http://127.0.0.1:${server.port} (state ${db.path})`);
+  installShutdown(server, db);
+}
+
+if (isEntryPoint(import.meta.url)) await main();
