@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import { realpathSync } from "node:fs";
 import { mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -58,6 +59,17 @@ async function startHub(): Promise<number> {
   });
   started.push(server);
   return server.port;
+}
+
+/** Runs `body` with the process cwd moved, then restores it: the CLI resolves --repo against it. */
+async function withCwd<T>(dir: string, body: () => Promise<T>): Promise<T> {
+  const before = process.cwd();
+  process.chdir(dir);
+  try {
+    return await body();
+  } finally {
+    process.chdir(before);
+  }
 }
 
 /** Runs the CLI and returns its exit code with everything it printed as one JSON value. */
@@ -146,22 +158,26 @@ describe("hub cli", () => {
   it("prints the usage line and sends nothing when --charter is missing", async () => {
     const port = await startHub();
     const fetchSpy = vi.spyOn(globalThis, "fetch");
-
-    const refused = await cli(
-      ["cell", "create", "f1", "--repo", "/tmp", "--port", String(port)],
-      () => undefined,
-    );
-
-    expect(refused).toBe(2);
-    expect(fetchSpy).not.toHaveBeenCalled();
-    fetchSpy.mockRestore();
-
     let raw = "";
-    const printed = await cli(["cell", "create", "f1", "--repo", "/tmp"], (text) => {
-      raw += text;
-    });
-    expect(printed).toBe(2);
-    expect(raw).toContain("usage: hub factory create");
+
+    try {
+      const refused = await cli(
+        ["cell", "create", "f1", "--repo", "/tmp", "--port", String(port)],
+        () => undefined,
+      );
+
+      expect(refused).toBe(2);
+      expect(fetchSpy).not.toHaveBeenCalled();
+
+      const printed = await cli(["cell", "create", "f1", "--repo", "/tmp"], (text) => {
+        raw += text;
+      });
+      expect(printed).toBe(2);
+      expect(raw).toContain("usage: hub factory create");
+    } finally {
+      // Restored even when an assertion above fails, so no later case inherits the spy.
+      fetchSpy.mockRestore();
+    }
   });
 
   it("runs when invoked through a symlinked bin path", async () => {
@@ -182,17 +198,50 @@ describe("hub cli", () => {
     const fetchSpy = vi.spyOn(globalThis, "fetch");
     let raw = "";
 
-    const result = await cli(
-      ["factory", "create", "acme", "--repo", "/tmp", "--port", String(port)],
-      (text) => {
-        raw += text;
-      },
+    try {
+      const result = await cli(
+        ["factory", "create", "acme", "--repo", "/tmp", "--port", String(port)],
+        (text) => {
+          raw += text;
+        },
+      );
+
+      expect(result).toBe(2);
+      expect(raw).toContain("--repo is not a flag of `hub factory create`");
+      expect(fetchSpy).not.toHaveBeenCalled();
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
+
+  it("resolves a relative --repo in the caller's directory before sending", async () => {
+    const port = await startHub();
+    const repo = await newRepo();
+    const charter = await newFile("charter.md", "# charter\n");
+    const factory = await run(["factory", "create", "acme", "--port", String(port)]);
+    const factoryId = record(factory.body)["id"] as string;
+
+    // The caller's cwd is not the Hub's: a relative `--repo` must leave as an absolute path, or
+    // the Hub would resolve it against *its own* checkout and land in the wrong repository.
+    const created = await withCwd(repo, () =>
+      run([
+        "cell",
+        "create",
+        factoryId,
+        "--repo",
+        ".",
+        "--charter",
+        charter,
+        "--port",
+        String(port),
+      ]),
     );
 
-    expect(result).toBe(2);
-    expect(raw).toContain("--repo is not a flag of `hub factory create`");
-    expect(fetchSpy).not.toHaveBeenCalled();
-    fetchSpy.mockRestore();
+    expect(created.code).toBe(0);
+    const cell = record(created.body);
+    // `/var` is a symlink to `/private/var` on macOS; both sides are compared real.
+    expect(realpathSync(String(cell["repoPath"]))).toBe(realpathSync(repo));
+    expect(cell["state"]).toBe("READY");
   });
 
   it("exits 1 with the domain error when the landing is refused", async () => {

@@ -89,6 +89,7 @@ describe("hub dev shutdown", () => {
     let refuse = true;
     const server: ServerHandle = {
       port: 0,
+      address: "127.0.0.1",
       close: () =>
         refuse ? Promise.reject(new Error("HUB_PENDING_LANDINGS: f1/c1")) : Promise.resolve(),
     };
@@ -110,7 +111,7 @@ describe("hub dev shutdown", () => {
   it("does not run two shutdowns at once", async () => {
     const db = fakeDb();
     const gate = deferred<void>();
-    const server: ServerHandle = { port: 0, close: () => gate.promise };
+    const server: ServerHandle = { port: 0, address: "127.0.0.1", close: () => gate.promise };
 
     const first = stop(server, db);
     expect(await stop(server, db)).toBe(false);
@@ -124,6 +125,7 @@ describe("hub dev shutdown", () => {
     let closeCalls = 0;
     const server: ServerHandle = {
       port: 0,
+      address: "127.0.0.1",
       close: () => {
         closeCalls += 1;
         return Promise.reject(new Error("HUB_PENDING_LANDINGS: f1/c1"));

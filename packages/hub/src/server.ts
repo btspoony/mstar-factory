@@ -1,5 +1,6 @@
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
+import { isAbsolute } from "node:path";
 import {
   createCell,
   createFactory,
@@ -35,6 +36,8 @@ export interface HubDeps {
 
 export interface ServerHandle {
   readonly port: number;
+  /** The address the listener actually bound (`127.0.0.1` by construction). */
+  readonly address: string;
   close(): Promise<void>;
 }
 
@@ -59,9 +62,15 @@ const OWN_STATUS = { shutdown: 503, internal: 500 } as const;
 interface PendingLanding {
   readonly factoryId: string;
   readonly cellId: string;
-  readonly residue: string;
+  /** The step the latest rollback attempt stopped on; a retry advances it. */
+  residue: string;
   readonly cell: Cell;
   retry(): Promise<Result<void>>;
+}
+
+/** The rollback step a failure names, in the same words the landing's own failure used. */
+function residueOf(error: DomainError): string {
+  return String(error.details["failure"] ?? error.details["rollback"] ?? "cleanup incomplete");
 }
 
 function pendingKey(factoryIdValue: string, cellIdValue: string): string {
@@ -85,13 +94,32 @@ function reject(res: ServerResponse, status: number, code: string, message: stri
   json(res, status, { error: { code, message, details: {} } });
 }
 
+/** A charter travels inline; anything past this is a mistake, not a document. */
+const MAX_BODY_BYTES = 1024 * 1024;
+
 /** The body is JSON or it is refused; an object is the only shape a route reads. */
 function readJson(request: IncomingMessage): Promise<Result<Record<string, unknown>>> {
   return new Promise((settle) => {
     const chunks: Buffer[] = [];
-    request.on("data", (chunk: Buffer) => chunks.push(chunk));
+    let size = 0;
+    request.on("data", (chunk: Buffer) => {
+      size += chunk.length;
+      if (size > MAX_BODY_BYTES) {
+        // Cap before parsing: an unbounded buffer is an OOM kill, which also strands pending
+        // handles. The rest of the body is discarded so the refusal itself can still be written.
+        chunks.length = 0;
+        settle(err("CHARTER_INVALID", "the request body is too large", { limit: MAX_BODY_BYTES }));
+        request.resume();
+        return;
+      }
+      chunks.push(chunk);
+    });
     request.on("error", (cause) =>
       settle(err("CHARTER_INVALID", "the request body could not be read", { cause: String(cause) })),
+    );
+    // Aborted, timed out, or destroyed past the cap: settle, so a stalled client never pins close().
+    request.on("close", () =>
+      settle(err("CHARTER_INVALID", "the request body was not received", {})),
     );
     request.on("end", () => {
       let body: unknown;
@@ -101,8 +129,9 @@ function readJson(request: IncomingMessage): Promise<Result<Record<string, unkno
         settle(err("CHARTER_INVALID", "the request body is not JSON", {}));
         return;
       }
-      if (typeof body === "object" && body !== null) settle(ok(body as Record<string, unknown>));
-      else settle(err("CHARTER_INVALID", "the request body must be an object", {}));
+      if (typeof body === "object" && body !== null && !Array.isArray(body)) {
+        settle(ok(body as Record<string, unknown>));
+      } else settle(err("CHARTER_INVALID", "the request body must be an object", {}));
     });
   });
 }
@@ -134,6 +163,11 @@ function portInput(body: Record<string, unknown>): PortInput {
     return { kind: "invalid", field: "basePort" };
   }
   if (typeof portCount !== "number" || !Number.isInteger(portCount)) {
+    return { kind: "invalid", field: "portCount" };
+  }
+  // Integers that cannot name a port slice are refused here, not later as a lease refusal (400).
+  if (basePort < 1 || basePort > MAX_PORT) return { kind: "invalid", field: "basePort" };
+  if (portCount < 1 || basePort + portCount - 1 > MAX_PORT) {
     return { kind: "invalid", field: "portCount" };
   }
   return { kind: "explicit", basePort, portCount };
@@ -193,7 +227,7 @@ function toLanding(result: LandResult): Landing {
     pending: {
       factoryId: cell.factoryId,
       cellId: cell.id,
-      residue: String(result.error.details["rollback"] ?? "cleanup incomplete"),
+      residue: residueOf(result.error),
       cell,
       retry,
     },
@@ -329,7 +363,8 @@ async function handle(
 
     const retried = await entry.retry();
     if (!retried.ok) {
-      // The handle stays: a retry that failed is still retryable, and its error is the answer.
+      // The handle stays and the residue follows the retry: it may now be stuck on a later step.
+      entry.residue = residueOf(retried.error);
       json(res, STATUS[retried.error.code], {
         error: retried.error,
         resolved: false,
@@ -348,6 +383,14 @@ async function handle(
 
     const repo = stringField(body.value, "repo");
     if (!repo.ok) return fail(res, repo.error);
+    // The caller's working directory does not cross the wire; only its resolved path does.
+    if (!isAbsolute(repo.value)) {
+      return fail(res, {
+        code: "CHARTER_INVALID",
+        message: "repo must be an absolute path",
+        details: { field: "repo" },
+      });
+    }
     const charterText = stringField(body.value, "charterText");
     if (!charterText.ok) return fail(res, charterText.error);
 
@@ -396,24 +439,48 @@ async function handle(
 
 /**
  * Rejects with `Error("HUB_PORT_OCCUPIED")` when the port is taken; never retries another port.
- * `close()` rejects with `Error("HUB_PENDING_LANDINGS: <keys>")` while a retained recovery handle
+ *
+ * `close()` refuses with `Error("HUB_PENDING_LANDINGS: <keys>")` while a retained recovery handle
  * stands — shutting down would strand the reservations that handle exists to release — and keeps
  * serving so `POST …/retry` can still finish them.
+ *
+ * A successful `close()` waits for every accepted request's *response* to finish writing, not just
+ * for its handler: a handler resolves at `res.end()`, which may still sit in Node's send buffer.
  */
 export function startServer(input: { port: number; deps: HubDeps }): Promise<ServerHandle> {
   const { deps } = input;
   const pending = new Map<string, PendingLanding>();
   const inflight = new Set<Promise<void>>();
+  /** Responses still writing; a `finish`/`close` on one retires it. */
+  const writing = new Set<ServerResponse>();
+  let idle: (() => void) | undefined;
   let closing = false;
 
+  const track = (res: ServerResponse): void => {
+    writing.add(res);
+    const done = (): void => {
+      writing.delete(res);
+      if (writing.size === 0) idle?.();
+    };
+    res.once("finish", done);
+    res.once("close", done);
+  };
+
+  /** Resolves once every accepted response has flushed or its peer is gone. */
+  const drained = (): Promise<void> =>
+    writing.size === 0 ? Promise.resolve() : new Promise<void>((settle) => (idle = settle));
+
   const server = createServer((req, res) => {
+    track(res);
     if (closing) {
       reject(res, OWN_STATUS.shutdown, "SHUTTING_DOWN", "the hub is shutting down");
       return;
     }
     const work = handle(deps, pending, req, res).catch((cause: unknown) => {
-      // No DomainError code describes a bug in this process; it is not a mapped refusal.
-      if (!res.headersSent) reject(res, OWN_STATUS.internal, "INTERNAL", String(cause));
+      // No DomainError code describes a bug in this process; it is not a mapped refusal, and its
+      // text may carry internals, so it stays on stderr.
+      console.error(cause);
+      if (!res.headersSent) reject(res, OWN_STATUS.internal, "INTERNAL", "internal error");
       else res.destroy();
     });
     inflight.add(work);
@@ -424,10 +491,14 @@ export function startServer(input: { port: number; deps: HubDeps }): Promise<Ser
     server.once("error", (cause: NodeJS.ErrnoException) => {
       rejectStart(cause.code === "EADDRINUSE" ? new Error("HUB_PORT_OCCUPIED") : cause);
     });
+    // A client that sends headers then stalls would otherwise pin the drain for Node's 300 s
+    // default; this caps it while still fitting a large local charter.
+    server.requestTimeout = 3_000;
     server.listen(input.port, "127.0.0.1", () => {
-      const { port } = server.address() as AddressInfo;
+      const { port, address } = server.address() as AddressInfo;
       settle({
         port,
+        address,
         close: async () => {
           // Checked first for a fast, informative refusal, and again after the drain: an accepted
           // landing can fail while closing and register a handle no earlier check could see.
@@ -439,15 +510,18 @@ export function startServer(input: { port: number; deps: HubDeps }): Promise<Ser
             // Accepted requests finish — including any landing they are still running — so their
             // outcome, pending entries included, is settled before shutdown is judged.
             await Promise.all(inflight);
+            // Then their responses: `res.end()` only queues bytes, and destroying the socket here
+            // would truncate a result the caller has already committed to.
+            await drained();
             if (pending.size > 0) {
               // Nothing is closed yet: stay serving so `POST …/retry` can still finish the cleanup.
               closing = false;
               refuse();
             }
-            // Nothing new can start and nothing is in flight: drain idle sockets and the listener.
+            // Every accepted response has finished. Only *idle* sockets are reset (pooled keep-alive
+            // ones), never a socket part-way through writing a response we just waited for.
             const closed = new Promise<void>((resolve) => server.close(() => resolve()));
             server.closeIdleConnections();
-            server.closeAllConnections();
             await closed;
           } catch (cause) {
             // A refusal or a failed drain leaves the hub as it was, still reachable.

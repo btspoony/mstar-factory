@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import { realpathSync } from "node:fs";
 import { readFile } from "node:fs/promises";
+import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const DEFAULT_PORT = 4270;
@@ -181,7 +182,8 @@ export async function cli(
     }
 
     return request(out, port, "POST", `/factories/${encodeURIComponent(target)}/cells`, {
-      repo,
+      // Resolved here: the Hub's cwd is not the caller's, so `--repo .` must leave concrete.
+      repo: resolve(repo),
       charterText,
       ...(slice === undefined ? {} : slice),
     });
