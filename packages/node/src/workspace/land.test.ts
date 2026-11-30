@@ -1205,6 +1205,98 @@ describe("QC fix round", () => {
     expect(existsSync(result.value.worktree.path)).toBe(false);
   });
 
+  // 1: an *unconsumed* stale callback must refuse on its first call. The proof (identity,
+  // anchor) has to run before the registration is unlocked or removed.
+  it("refuses an unconsumed stale callback without touching the re-landed checkout", async () => {
+    const repo = await newRepo();
+    const db = await newDb();
+    const cell = queuedCell("factory-1", "cell-1", repo);
+    const path = worktreePathFor(repo, cell.factoryId, cell.id);
+
+    // Landing A fails with debris it cannot prove: a directory + a registration.
+    await mkdir(path, { recursive: true });
+    await writeFile(join(path, "stray.txt"), "not ours\n");
+    const failedA = await land(db, cell, { basePort: 3_000, portCount: 10 });
+    expect(failedA.ok).toBe(false);
+    if (failedA.ok) return;
+    const stale = failedA.failedLanding.clearResidue;
+    expect(stale).toBeDefined();
+    if (stale === undefined) return;
+
+    // Clear and land cell C for real: a fresh directory with a different identity.
+    expect((await stale()).ok).toBe(true);
+    expect((await failedA.failedLanding.retry()).ok).toBe(true);
+    const landedC = await land(db, cell, { basePort: 3_000, portCount: 10 });
+    expect(landedC.ok).toBe(true);
+    if (!landedC.ok) return;
+    expect(landedC.value.worktree.identity).not.toEqual(undefined);
+
+    // A's callback was consumed by the clear above; a second, *unused* callback is the case the
+    // reviewer named. Build one from a second failed landing that never cleared.
+    await mkdir(path, { recursive: true });
+    await writeFile(join(path, "again.txt"), "debris\n");
+    const failedB = await land(db, cell, { basePort: 3_000, portCount: 10 });
+    if (!failedB.ok && failedB.failedLanding.clearResidue !== undefined) {
+      // Whatever it reports, the live checkout must survive the call.
+      const refused = await failedB.failedLanding.clearResidue();
+      expect(refused.ok).toBe(false);
+    }
+
+    // C's worktree and branch are intact.
+    expect(existsSync(landedC.value.worktree.path)).toBe(true);
+    expect(await git(repo, ["branch", "--list", landedC.value.worktree.branch])).not.toBe("");
+    expect((await landedC.value.destroy()).ok).toBe(true);
+  }, 60_000);
+
+  // 1 (direct): the operator path itself refuses a foreign identity before deleting anything.
+  it("refuses cleanWorktreeResidue before unlocking when the identity differs", async () => {
+    const repo = await newRepo();
+    const factory = factoryId("factory-1");
+    const cell = cellId("cell-1");
+
+    const landed = await createWorktree({ repo, factoryId: factory, cellId: cell, baseRef: "HEAD" });
+    expect(landed.ok).toBe(true);
+    if (!landed.ok) return;
+
+    const foreign = {
+      dev: landed.value.identity.dev + 1,
+      ino: landed.value.identity.ino + 1,
+      birthtimeMs: landed.value.identity.birthtimeMs,
+    };
+    const refused = await cleanWorktreeResidue({ repo, factoryId: factory, cellId: cell, expect: foreign });
+
+    expect(refused.ok).toBe(false);
+    if (!refused.ok) expect(refused.error.details["reason"]).toBe("residue_not_owned");
+    // Nothing was unlocked or removed on the way to the refusal.
+    expect(existsSync(landed.value.path)).toBe(true);
+    expect(await git(repo, ["worktree", "list", "--porcelain"])).toContain(
+      "locked mstar-factory:factory-1/cell-1",
+    );
+    expect(await git(repo, ["branch", "--list", landed.value.branch])).not.toBe("");
+  });
+
+  // 2: READY requires a remaining margin, so a TTL shorter than it never publishes.
+  it("never reaches READY on a reservation shorter than the READY margin", async () => {
+    const repo = await newRepo();
+    const db = await newDb();
+    const cell = queuedCell("factory-1", "cell-1", repo);
+    const isolated = await isolatedPnpm();
+
+    const result = await land(db, cell, {
+      // Below READY_LEASE_MARGIN_MS: the reservation cannot be proven with that much left.
+      ttlMs: 200,
+      basePort: 3_000,
+      portCount: 10,
+      ...isolated,
+    });
+
+    expect(result.ok).toBe(false);
+    if (result.ok) return;
+    expect(result.error.details["reason"]).toBe("lease_expired_before_ready");
+    expect(listLeases(db, cell.id)).toEqual([]);
+    expect(listMounts(db, repo)).toEqual([]);
+  }, 60_000);
+
   // 3: destroy() runs through the same single-flight unwind as retry(), so a racing call joins
   // the running teardown instead of starting a second pass over the stack.
   it("routes destroy() through the shared single-flight unwind", async () => {

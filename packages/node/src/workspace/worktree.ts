@@ -388,10 +388,48 @@ export async function cleanWorktreeResidue(input: {
   const residue = await residueAt(repo, input.factoryId, input.cellId);
   if (residue === undefined) return ok(undefined);
 
+  // Every ownership proof comes before the first destructive step. Deleting the registration and
+  // only then comparing identity is how a stale callback consumed a later, valid READY worktree.
+  const state = pathState(path);
+  if (state.kind === "unverifiable") {
+    return err("LANDING_FAILED", "operator cleanup cannot inspect the directory", {
+      reason: "residue_unverifiable",
+      path,
+    });
+  }
+  if (input.expect !== undefined && state.kind === "present" && !sameIdentity(state.identity, input.expect)) {
+    // A directory that is not the one this attempt captured is someone else's (a re-landed
+    // cell); nothing has been touched yet, so refusing here leaves it intact.
+    return err("LANDING_FAILED", "the residue is not the one this attempt left", {
+      reason: "residue_not_owned",
+      path,
+    });
+  }
+
   const registration = await registrationAt(repo, path);
   if (!registration.ok) return registration;
   if (registration.value !== undefined) {
+    if (registration.value.branch !== branch) {
+      return err("LANDING_FAILED", "the residue is registered to another branch", {
+        reason: "residue_not_owned",
+        path,
+        branch: registration.value.branch,
+      });
+    }
+    // Unlock, verify the path still matches what the caller proved, then remove. A registration
+    // that changes hands in between is left alone rather than force-removed.
     await runGit(repo, ["worktree", "unlock", path]);
+    const afterUnlock = pathState(path);
+    if (
+      input.expect !== undefined &&
+      afterUnlock.kind === "present" &&
+      !sameIdentity(afterUnlock.identity, input.expect)
+    ) {
+      return err("LANDING_FAILED", "the residue changed while it was unlocked", {
+        reason: "residue_not_owned",
+        path,
+      });
+    }
     const removed = await runGit(repo, ["worktree", "remove", "--force", "--force", path]);
     if (!removed.ok) {
       return err("LANDING_FAILED", "operator cleanup could not remove the registration", {
@@ -400,21 +438,6 @@ export async function cleanWorktreeResidue(input: {
         stderr: removed.stderr.trim(),
       });
     }
-  }
-  const state = pathState(path);
-  if (state.kind === "unverifiable") {
-    return err("LANDING_FAILED", "operator cleanup cannot inspect the directory", {
-      reason: "residue_unverifiable",
-      path,
-    });
-  }
-  // Bound to the resource: a directory that is not the one the caller captured is someone
-  // else's (a re-landed cell), never this callback's to remove.
-  if (input.expect !== undefined && state.kind === "present" && !sameIdentity(state.identity, input.expect)) {
-    return err("LANDING_FAILED", "the residue is not the one this attempt left", {
-      reason: "residue_not_owned",
-      path,
-    });
   }
   if (state.kind === "present") {
     try {

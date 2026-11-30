@@ -301,13 +301,28 @@ export function releaseLease(db: LeaseDb, leaseId: string): Result<void> {
 }
 
 /**
- * A-23: whether the cell still holds every one of its reservations, judged in a single read
- * transaction so a slot and a port slice cannot be found live one after the other.
+ * How much of a reservation must remain for READY to be published. A lease that merely has
+ * `expires_at > now` can cross its deadline between the read and the commit; requiring a margin
+ * keeps a cell from becoming READY on capacity that is about to be free.
+ */
+export const READY_LEASE_MARGIN_MS = 1_000;
+
+/** `expires_at - now >= margin`; the admission test, expressed on the record's own deadline. */
+function remainsAtLeast(expiresAt: string, nowMs: number, marginMs: number): boolean {
+  return Date.parse(expiresAt) - nowMs >= marginMs;
+}
+
+/**
+ * A-23: whether the cell still holds every one of its reservations with the READY margin, judged
+ * in a single read transaction so a slot and a port slice cannot be found live one after the
+ * other. The clock is re-read after COMMIT: the window between the read and the commit must not
+ * be able to publish READY on a reservation that lapsed while it was being proven.
  */
 export function leasesHeldBy(
   db: LeaseDb,
   cellIdValue: CellId,
   leases: readonly LeaseRecord[],
+  marginMs: number = READY_LEASE_MARGIN_MS,
 ): Result<boolean> {
   try {
     db.connection.exec("BEGIN");
@@ -315,17 +330,31 @@ export function leasesHeldBy(
     return err("LANDING_FAILED", "lease store is busy", { reason: "lease_store_busy", cause: String(cause) });
   }
   try {
-    const now = new Date().toISOString();
     for (const lease of leases) {
+      // Read the deadline, not a precomputed boolean: the margin is judged against the same
+      // instant for every row, and re-judged after the commit below.
       const row = db.connection
-        .prepare("SELECT cell_id, epoch FROM leases WHERE lease_id = ? AND expires_at > ?")
-        .get(lease.leaseId, now) as unknown as { readonly cell_id: string; readonly epoch: number } | undefined;
-      if (row === undefined || row.cell_id !== cellIdValue || row.epoch !== lease.epoch) {
+        .prepare("SELECT cell_id, epoch, expires_at FROM leases WHERE lease_id = ?")
+        .get(lease.leaseId) as unknown as
+        | { readonly cell_id: string; readonly epoch: number; readonly expires_at: string }
+        | undefined;
+      const nowMs = Date.now();
+      if (
+        row === undefined ||
+        row.cell_id !== cellIdValue ||
+        row.epoch !== lease.epoch ||
+        !remainsAtLeast(row.expires_at, nowMs, marginMs)
+      ) {
         db.connection.exec("COMMIT");
         return ok(false);
       }
     }
     db.connection.exec("COMMIT");
+    // The commit itself takes time: re-assert the margin against the post-commit clock, so a
+    // reservation cannot expire inside the proving window and still admit the cell.
+    for (const lease of leases) {
+      if (Date.parse(lease.expiresAt) - Date.now() < marginMs) return ok(false);
+    }
     return ok(true);
   } catch (cause) {
     if (db.connection.isTransaction) db.connection.exec("ROLLBACK");
