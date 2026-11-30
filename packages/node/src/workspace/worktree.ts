@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { existsSync, realpathSync } from "node:fs";
+import { existsSync, realpathSync, statSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import { err, ok, type CellId, type FactoryId, type Result } from "../domain/index.js";
 
@@ -89,7 +89,35 @@ async function registrationAt(repo: string, path: string): Promise<Result<Regist
 }
 
 /**
- * Removes the worktree only when its lock reason proves this cell owns it, then the branch.
+ * The directory itself, not the cell name: the lock reason repeats for a re-created cell, so a
+ * retained handle needs something only the original directory carries.
+ */
+interface PathIdentity {
+  readonly dev: number;
+  readonly ino: number;
+  readonly birthtimeMs: number;
+}
+
+function pathIdentity(path: string): PathIdentity | undefined {
+  try {
+    const found = statSync(path);
+    return { dev: found.dev, ino: found.ino, birthtimeMs: found.birthtimeMs };
+  } catch {
+    return undefined;
+  }
+}
+
+function sameIdentity(actual: PathIdentity, expected: PathIdentity): boolean {
+  return (
+    actual.dev === expected.dev &&
+    actual.ino === expected.ino &&
+    actual.birthtimeMs === expected.birthtimeMs
+  );
+}
+
+/**
+ * Removes the worktree only when both its lock reason and, when the handle carries one, the
+ * directory identity prove this call owns it; then the branch.
  * No repository-wide prune: another registration is never this call's to drop.
  */
 async function removeOwned(
@@ -97,7 +125,17 @@ async function removeOwned(
   path: string,
   branch: string,
   reason: string,
+  identity?: PathIdentity,
 ): Promise<Result<void>> {
+  const present = pathIdentity(path);
+  if (identity !== undefined && present !== undefined && !sameIdentity(present, identity)) {
+    return err("LANDING_FAILED", "the worktree at this path was replaced by another", {
+      reason: "worktree_not_owned",
+      path,
+      detail: "identity_mismatch",
+    });
+  }
+
   const found = await registrationAt(repo, path);
   if (!found.ok) return found;
   if (found.value !== undefined) {
@@ -180,22 +218,32 @@ export async function createWorktree(
         reason: "worktree_exists",
         exitCode: added.code,
         stderr: added.stderr.trim(),
+        residualPath: existsSync(path) ? path : null,
+        residualCleanup: existsSync(path) ? "required" : "none",
       });
     }
-    // git failed from a cause of this call's own: drop only what carries this cell's lock.
-    await removeOwned(repo, path, branch, reason);
+    // Another call may hold this cell with the same lock reason and `git worktree add` reports
+    // its own partial creations the same way, so a failed add is never grounds to delete.
+    // Whatever it left behind is surfaced instead of swallowed.
+    const registered = await registrationAt(repo, path);
+    if (!registered.ok) return registered;
+    const leftover =
+      registered.value !== undefined || existsSync(path) ? path : null;
     return err("LANDING_FAILED", "worktree creation failed", {
       reason: "worktree_create_failed",
       exitCode: added.code,
       stderr: added.stderr.trim(),
+      residualPath: leftover,
+      residualCleanup: leftover === null ? "none" : "required",
     });
   }
 
+  const identity = pathIdentity(path);
   return ok({
     path,
     branch,
     remove(): Promise<Result<void>> {
-      return removeOwned(repo, path, branch, reason);
+      return removeOwned(repo, path, branch, reason, identity);
     },
   });
 }

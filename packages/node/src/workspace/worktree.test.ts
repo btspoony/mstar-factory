@@ -105,6 +105,8 @@ describe("createWorktree", () => {
     if (loser === undefined || loser.ok) return;
     expect(loser.error.code).toBe("LANDING_FAILED");
     expect(loser.error.details.reason).toBe("worktree_exists");
+    // The loser leaves the winner's directory in place and says so rather than claiming cleanup.
+    expect(loser.error.details.residualCleanup).toBe("required");
 
     const winner = results.find((result) => result.ok);
     if (winner === undefined || !winner.ok) return;
@@ -143,6 +145,36 @@ describe("createWorktree", () => {
       "factory/factory-9/cell-9",
     );
     expect(await git(repo, ["branch", "--list", "factory/factory-9/cell-9"])).not.toBe("");
+  });
+
+  it("refuses a stale handle whose worktree was re-created for the same cell", async () => {
+    const repo = await newRepo();
+    const input = { repo, ...ids("factory-1", "cell-1"), baseRef: "HEAD" };
+
+    const first = await createWorktree(input);
+    expect(first.ok).toBe(true);
+    if (!first.ok) return;
+    expect((await first.value.remove()).ok).toBe(true);
+
+    const second = await createWorktree(input);
+    expect(second.ok).toBe(true);
+    if (!second.ok) return;
+
+    const stale = await first.value.remove();
+    expect(stale.ok).toBe(false);
+    if (stale.ok) return;
+    expect(stale.error.code).toBe("LANDING_FAILED");
+    expect(stale.error.details.reason).toBe("worktree_not_owned");
+
+    const path = worktreePathFor(repo, input.factoryId, input.cellId);
+    expect(existsSync(path)).toBe(true);
+    expect(await git(repo, ["branch", "--list", second.value.branch])).not.toBe("");
+    const list = await git(repo, ["worktree", "list", "--porcelain"]);
+    expect(list).toContain(`worktree ${realpathSync(path)}\n`);
+    expect(list).toContain("locked mstar-factory:factory-1/cell-1");
+
+    expect((await second.value.remove()).ok).toBe(true);
+    expect(existsSync(path)).toBe(false);
   });
 
   it("leaves no directory, registration or branch when the base ref is missing", async () => {
