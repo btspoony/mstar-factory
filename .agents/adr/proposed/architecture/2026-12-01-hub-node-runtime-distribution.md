@@ -13,7 +13,11 @@ The PRD also assigns the Hub "managing the globally installed CLI hosts and the 
 
 **Runtime.** Node 24 hosts both the Hub and every factory node. Bun stays the toolchain only (`bun build --target node`), the pattern `@mstar-harness/cli` already declares (`engines.node >=24.18.0`). The Mindcore TypeScript binding (`proposed/architecture/2026-12-01-factory-mindcore-delivery-form.md`) loads in the node process; the Hub never loads it.
 
+That Node is the application's own: the installer bundles a pinned Node as a Tauri sidecar and the Hub runs on it; the application does not depend on a system Node and never probes for one (`proposed/architecture/2026-12-01-app-distribution-and-update.md`).
+
 **Supervision.** The Hub is one resident process, kept alive by launchd `KeepAlive` on macOS and systemd `Restart=on-failure` on Linux. Restart backoff is exponential and bounded; a bound breach raises `ESCALATE_ALARM` instead of another restart, and launchd's "respawning too fast" abandonment surfaces through the same alarm rather than as silence. The Hub records each factory's desired state (`running` / `sleeping`) and observed state as two separate fields.
+
+The launchd plist and the systemd unit are installed and upgraded by the application — on first install and on every update, before the new Hub is started — never by the user (`proposed/architecture/2026-12-01-app-distribution-and-update.md`).
 
 **Hub ↔ node channel.** `child_process` IPC (the `ipc` stdio of `fork` / `spawn`) is the primary channel. Each node additionally listens on a fixed-path Unix domain socket (`~/.mstar-factories/factories/<id>/node.sock`; a named pipe on Windows) that exists only so a restarted Hub can reconnect — `proposed/architecture/2026-12-01-node-lifecycle-without-hub.md`. A stale socket file is unlinked before bind.
 

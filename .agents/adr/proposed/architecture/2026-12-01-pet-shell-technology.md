@@ -20,6 +20,7 @@ Tauri 2: a Rust shell, a TypeScript front-end and the system webview. The pet an
 - **Hotkey and click-through.** The `global-shortcut` plugin registers the hotkey; no global event tap is used, so no Accessibility permission is asked. Click-through is whole-window only (`setIgnoreCursorEvents`); the design avoids large transparent regions — a compact window, with any expanded state in a separate window.
 - **Independence from herdr-app.** The pet is its own process. The only herdr-app touch is the CLI call for "one-click takeover", `herdr-app do agent.focus --terminal <t>`; no QuickJS mod, no shared process.
 - **Hub access.** The Hub token (`proposed/architecture/2026-12-01-local-gateway-topology.md`) is read on the Rust side and attached there; the webview never holds it.
+- **Node runtime.** The Node runtime the Hub and dsh need is bundled with the application as a Tauri sidecar; the shell never looks for a Node on the user's machine (`proposed/architecture/2026-12-01-app-distribution-and-update.md`).
 
 ## Alternatives considered
 
@@ -41,3 +42,5 @@ Tauri 2: a Rust shell, a TypeScript front-end and the system webview. The pet an
 - **Wayland always-on-top and hotkey are unverified.**
 - **`macOSPrivateApi` is a private API.** A future Tauri or macOS release may break it. Mitigation: the compact opaque fallback is the recorded answer, not a redesign.
 - **The `Herdr.app` 432 MiB figure is PM-unverified**; the Electron and AppKit numbers are local measurements, not vendor figures.
+- **An extra Node runtime travels with the installer.** The sidecar satisfies dsh's engines window (`^24.22.3 || >=26.13.1`) and must be signed with the app; its cost and ceiling are recorded in `proposed/architecture/2026-12-01-app-distribution-and-update.md`.
+- **Development workflow.** The Rust build output of this shell is not kept inside a checkout; the constraints every worktree must follow are in `proposed/process/2026-12-01-desktop-shell-dev-workflow.md`.
