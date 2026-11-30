@@ -238,6 +238,17 @@ export function acquireLease(db: LeaseDb, req: AcquireLeaseRequest): Result<Leas
       );
     db.connection.exec("COMMIT");
 
+    // COMMIT can outlast a tiny TTL, so the contract is checked at the moment of return:
+    // a row that is no longer live is expired in place and refused, never returned as success.
+    const committedAt = Date.now();
+    if (Date.parse(expiresAt) <= committedAt) {
+      db.connection.prepare("UPDATE leases SET expires_at = ? WHERE lease_id = ?").run(RELEASED_AT, leaseId);
+      return err("LEASE_REFUSED", "lease expired before it could be returned", {
+        reason: "invalid_request",
+        field: "ttlMs",
+      });
+    }
+
     return ok({
       leaseId,
       kind: req.kind,

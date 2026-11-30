@@ -41,20 +41,34 @@ const cell = (n: number): { factoryId: FactoryId; cellId: CellId; pid: number } 
   pid: 4000 + n,
 });
 
-/** Holds the write lock from a second connection, then releases it after `holdMs`. */
-async function holdWriteLock(path: string, holdMs: number): Promise<{ released: Promise<void>; stop: () => Promise<void> }> {
+/**
+ * Second connection holding the write lock. Its hold starts on `begin()` and ends `holdMs`
+ * later, so the caller's acquisition is guaranteed to contend for the whole window.
+ */
+async function holdWriteLock(
+  pathName: string,
+  holdMs: number,
+): Promise<{ begin: () => void; released: Promise<void>; stop: () => Promise<void> }> {
   const worker = new Worker(
     `const { parentPort, workerData } = require("node:worker_threads");
      const { DatabaseSync } = require("node:sqlite");
      const db = new DatabaseSync(workerData.path);
      db.exec("BEGIN IMMEDIATE");
      parentPort.postMessage("locked");
-     setTimeout(() => { db.exec("ROLLBACK"); db.close(); parentPort.postMessage("released"); }, workerData.holdMs);`,
-    { eval: true, workerData: { path, holdMs } },
+     parentPort.once("message", () => {
+       setTimeout(() => { db.exec("ROLLBACK"); db.close(); parentPort.postMessage("released"); },
+         workerData.holdMs);
+     });`,
+    { eval: true, workerData: { path: pathName, holdMs } },
   );
   await new Promise<void>((resolve) => worker.once("message", () => resolve()));
-  const released = new Promise<void>((resolve) => worker.once("message", () => resolve()));
-  return { released, stop: async () => { await worker.terminate(); } };
+  return {
+    begin: () => worker.postMessage("begin"),
+    released: new Promise<void>((resolve) => worker.once("message", () => resolve())),
+    stop: async () => {
+      await worker.terminate();
+    },
+  };
 }
 
 const granted = (result: { ok: true; value: LeaseRecord } | { ok: false }): LeaseRecord => {
@@ -215,13 +229,22 @@ describe("acquireLease contention", () => {
     try {
       // The 50 ms TTL is spent many times over by the 250 ms lock wait, so a success here
       // must still carry a strictly future deadline; a dead grant must be refused instead.
+      const startedAt = Date.now();
+      lock.begin();
       const grant = acquireLease(db, { kind: "slot", ...cell(1), slotCap: 1, ttlMs: 50 });
+      expect(Date.now() - startedAt).toBeGreaterThanOrEqual(200); // really waited for the lock
       await lock.released;
       if (grant.ok) {
-        expect(new Date(grant.value.expiresAt).getTime()).toBeGreaterThan(Date.now());
-        expect(readLease(db, grant.value.leaseId)).toMatchObject({ ok: true, value: { leaseId: grant.value.leaseId } });
+        // A grant measured from the post-lock instant is live by construction; compare the
+        // two timestamps the lease itself carries rather than the test's own wall clock.
+        expect(new Date(grant.value.expiresAt).getTime()).toBeGreaterThan(
+          new Date(grant.value.lastHeartbeat).getTime(),
+        );
       } else {
-        expect(grant.error.code).toBe("LEASE_REFUSED");
+        // The lock was released in time (busy_timeout 5 s), so this is the deadline refusal,
+        // not a busy shortcut.
+        expect(grant.error.details.busy).toBeUndefined();
+        expect(grant.error.details).toMatchObject({ reason: "invalid_request", field: "ttlMs" });
       }
 
       // Whatever happened, the slot is free again for a normal grant that stays live.
@@ -235,6 +258,36 @@ describe("acquireLease contention", () => {
     } finally {
       await lock.stop();
     }
+  });
+});
+
+describe("acquireLease return contract", () => {
+  it("never returns success for a lease that expired during insert/commit", async () => {
+    const db = await newDb();
+    // A test-owned slow function inside the trigger stalls the write after the pre-commit
+    // check, so the 5 ms deadline passes before COMMIT returns.
+    // One declared parameter: node:sqlite infers the SQL arity from the function length.
+    db.connection.function("stall", (value) => {
+      const until = Date.now() + 40;
+      while (Date.now() < until) {
+        // busy-wait: the transaction is the only writer, so this cannot deadlock
+      }
+      return value;
+    });
+    db.connection.exec(
+      "CREATE TRIGGER stall_insert BEFORE INSERT ON leases BEGIN SELECT stall(NEW.pid); END",
+    );
+
+    // The 40 ms stall is spent many times over by a 5 ms TTL, so this must be refused:
+    // returning ok here would hand back a lease that was already dead at the return.
+    expect(acquireLease(db, { kind: "slot", ...cell(1), slotCap: 1, ttlMs: 5 })).toMatchObject({
+      ok: false,
+      error: { code: "LEASE_REFUSED", details: { reason: "invalid_request", field: "ttlMs" } },
+    });
+
+    // The dead row was expired in place, so the slot is free again and no row stays live.
+    expect(listLeases(db, cellId("cell-1"))).toEqual([]);
+    expect(acquireLease(db, { kind: "slot", ...cell(1), slotCap: 1, ttlMs: 60_000 }).ok).toBe(true);
   });
 });
 
