@@ -1,7 +1,6 @@
 import { execFile } from "node:child_process";
-import { randomUUID } from "node:crypto";
 import { existsSync, realpathSync, statSync } from "node:fs";
-import { mkdir, rm, writeFile } from "node:fs/promises";
+import { rm } from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
 import { err, ok, type CellId, type FactoryId, type Result } from "../domain/index.js";
 
@@ -147,9 +146,7 @@ async function removeOwned(
   repo: string,
   path: string,
   branch: string,
-  reason: string,
   identity: PathIdentity | undefined,
-  attempt: Attempt,
 ): Promise<Result<void>> {
   // Ownership is decided before anything is deleted, in this order: the recorded identity, the
   // path's current state, then the registration. An unreadable fact is a refusal, never "absent".
@@ -187,7 +184,7 @@ async function removeOwned(
         detail: "registration_without_directory",
       });
     }
-    return finishOwned(repo, branch, attempt);
+    return deleteBranch(repo, branch);
   }
 
   const found = await registrationAt(repo, path);
@@ -229,19 +226,7 @@ async function removeOwned(
   }
 
   // Only reached after the directory is provably gone, so the branch has no user left.
-  return finishOwned(repo, branch, attempt);
-}
-
-/** Last step of an owned removal: the branch, then this attempt's record. */
-async function finishOwned(
-  repo: string,
-  branch: string,
-  attempt: Attempt,
-): Promise<Result<void>> {
-  const deleted = await deleteBranch(repo, branch);
-  if (!deleted.ok) return deleted;
-  await rm(await attemptRecordFor(repo, attempt.path), { force: true });
-  return ok(undefined);
+  return deleteBranch(repo, branch);
 }
 
 
@@ -268,81 +253,76 @@ async function deleteBranch(repo: string, branch: string): Promise<Result<void>>
   return ok(undefined);
 }
 
-/** A-24: the canonical lock reason. Attempt identity lives in the attempt record, never here. */
+/** A-24: the plan's canonical lock reason. It is not ownership evidence, only a lock label. */
 export function lockReasonFor(factoryId: FactoryId, cellId: CellId): string {
   return `mstar-factory:${factoryId}/${cellId}`;
 }
 
+/** True when `branch` exists in the repository; used only to describe debris, never to delete. */
+async function branchExists(repo: string, branch: string): Promise<boolean> {
+  const listed = await runGit(repo, ["branch", "--list", branch]);
+  return listed.ok && listed.stdout.trim() !== "";
+}
+
 /**
- * Attempt identity for one `createWorktree` call. It is written as a sidecar inside the worktree's
- * git admin directory (`<common-git-dir>/worktrees/<name>/mstar-attempt`), the only place a
- * *failed* add can leave evidence: the cell's path may belong to another attempt, and the lock
- * reason is the same string for every attempt on the cell.
+ * What is left at a cell's A-24 path that this process cannot prove it created: a registration, a
+ * directory, or the derived branch. Reporting only — nothing here is deleted.
  */
-interface Attempt {
-  readonly id: string;
-  readonly path: string;
+export async function residueAt(
+  repo: string,
+  factoryId: FactoryId,
+  cellId: CellId,
+): Promise<string | undefined> {
+  const path = worktreePathFor(repo, factoryId, cellId);
+  const found: string[] = [];
+  const registration = await registrationAt(repo, path);
+  if (!registration.ok) return `worktree list failed: ${registration.error.message}`;
+  if (registration.value !== undefined) found.push(`a registration at ${path}`);
+  if (existsSync(path)) found.push(`a directory at ${path}`);
+  if (await branchExists(repo, branchFor(factoryId, cellId))) {
+    found.push(`the branch ${branchFor(factoryId, cellId)}`);
+  }
+  return found.length === 0 ? undefined : found.join(", ");
+}
+
+/**
+ * Operator path: clears everything at one cell's A-24 path — registration, directory and derived
+ * branch. It is explicit and destructive by design, and it is the only way to clear debris that a
+ * failed add left behind, because the process cannot prove it created any of it. Never called from
+ * the normal landing/teardown flow.
+ */
+export async function cleanWorktreeResidue(input: {
+  readonly repo: string;
   readonly factoryId: FactoryId;
   readonly cellId: CellId;
-}
+}): Promise<Result<void>> {
+  const { repo } = input;
+  const path = worktreePathFor(repo, input.factoryId, input.cellId);
+  const branch = branchFor(input.factoryId, input.cellId);
+  const residue = await residueAt(repo, input.factoryId, input.cellId);
+  if (residue === undefined) return ok(undefined);
 
-async function attemptRecordFor(cwd: string, path: string): Promise<string> {
-  const common = await runGit(cwd, ["rev-parse", "--path-format=absolute", "--git-common-dir"]);
-  const root = common.ok ? common.stdout.trim() : join(path, ".git");
-  return join(root, "worktrees", basename(path), "mstar-attempt");
-}
-
-/**
- * True when this call's attempt record is still on disk under the path's admin directory, i.e.
- * the registration and directory at `path` are this attempt's own. A missing record proves nothing
- * is left, so it is never an ownership claim.
- */
-async function holdsAttempt(repo: string, attempt: Attempt): Promise<boolean> {
-  return existsSync(await attemptRecordFor(repo, attempt.path));
-}
-
-/**
- * A failed `git worktree add` is not proof nothing was created: a checkout that dies after the
- * branch leaves one behind. Cleanup touches a registration only when **this** attempt's record is
- * still in its admin directory — a foreign attempt, live or not, is left alone and reported. The
- * branch goes only once no directory is left at the path, so a survivor never loses its branch.
- */
-async function removeAbandoned(
-  repo: string,
-  path: string,
-  branch: string,
-  attempt: Attempt,
-): Promise<string | undefined> {
-  const residue: string[] = [];
-  const owned = await holdsAttempt(repo, attempt);
-
-  const listed = await runGit(repo, ["worktree", "list", "--porcelain"]);
-  if (!listed.ok) return `worktree list failed after a failed add: ${listed.stderr.trim()}`;
-  const target = normalizePath(path);
-  const registration = parseRegistrations(listed.stdout).find(
-    (entry) => normalizePath(entry.path) === target,
-  );
-  if (registration !== undefined) {
-    if (!owned) {
-      residue.push(`${path} is registered to another attempt and was left alone`);
-    } else if (registration.lockReason !== lockReasonFor(attempt.factoryId, attempt.cellId)) {
-      residue.push(`${path} carries an unexpected lock reason`);
-    } else {
-      await runGit(repo, ["worktree", "unlock", path]);
-      const removed = await runGit(repo, ["worktree", "remove", "--force", "--force", path]);
-      if (!removed.ok) residue.push(`${path} could not be removed: ${removed.stderr.trim()}`);
+  const registration = await registrationAt(repo, path);
+  if (!registration.ok) return registration;
+  if (registration.value !== undefined) {
+    await runGit(repo, ["worktree", "unlock", path]);
+    const removed = await runGit(repo, ["worktree", "remove", "--force", "--force", path]);
+    if (!removed.ok) {
+      return err("LANDING_FAILED", "operator cleanup could not remove the registration", {
+        reason: "worktree_remove_failed",
+        path,
+        stderr: removed.stderr.trim(),
+      });
     }
   }
-  // An unregistered directory is never deleted: nothing proves this call made it.
+  if (existsSync(path)) await rm(path, { recursive: true, force: true });
   if (existsSync(path)) {
-    residue.push(`${path} still exists`);
-    // A surviving directory keeps its branch, whoever ends up owning it.
-    return residue.join("; ");
+    return err("LANDING_FAILED", "operator cleanup could not remove the directory", {
+      reason: "worktree_survived",
+      path,
+    });
   }
-
-  const deleted = await deleteBranch(repo, branch);
-  if (!deleted.ok) residue.push(`branch ${branch} could not be removed: ${deleted.error.message}`);
-  return residue.length === 0 ? undefined : residue.join("; ");
+  return deleteBranch(repo, branch);
 }
 
 /**
@@ -356,12 +336,6 @@ export async function createWorktree(
   const path = worktreePathFor(repo, input.factoryId, input.cellId);
   const branch = branchFor(input.factoryId, input.cellId);
   const reason = lockReasonFor(input.factoryId, input.cellId);
-  const attempt: Attempt = {
-    id: randomUUID(),
-    path,
-    factoryId: input.factoryId,
-    cellId: input.cellId,
-  };
 
   const added = await runGit(repo, [
     "worktree",
@@ -375,15 +349,14 @@ export async function createWorktree(
     input.baseRef,
   ]);
   if (!added.ok) {
-    // An occupied cell means this call created nothing and cleans nothing: either git names an
-    // existing registration, or the path is already registered for this cell (the concurrent
-    // winner). A path that is merely blocked by a foreign directory is different — git made the
-    // branch before failing — so cleanup runs and reports the debris it cannot remove.
+    // Nothing is deleted here: this process cannot prove it created whatever a failed add left.
+    // An existing registration is another invocation's; anything else is reported as residue so
+    // the caller keeps its reservations and an operator decides what to clear.
     const registered = await registrationAt(repo, path);
     const occupied =
       /already registered/i.test(added.stderr) ||
       (registered.ok && registered.value !== undefined);
-    const residue = occupied ? undefined : await removeAbandoned(repo, path, branch, attempt);
+    const residue = occupied ? undefined : await residueAt(repo, input.factoryId, input.cellId);
     return err("LANDING_FAILED", "worktree creation failed", {
       reason: occupied ? "worktree_exists" : "worktree_create_failed",
       path,
@@ -393,29 +366,15 @@ export async function createWorktree(
     });
   }
 
-  // Written after the add so cleanup can prove the attempt owns what it finds; git creates the
-  // admin directory as part of `worktree add`, so this is the only write a failed add cannot do.
-  const record = await attemptRecordFor(repo, path);
-  try {
-    await mkdir(dirname(record), { recursive: true });
-    await writeFile(record, `${attempt.id}\n`, "utf8");
-  } catch (cause) {
-    return err("LANDING_FAILED", "attempt record could not be written", {
-      reason: "attempt_record_failed",
-      path,
-      cause: String(cause),
-    });
-  }
-
-  // Captured now, so a later remove() can prove the directory is still this one. A handle
-  // without it refuses to remove rather than fall back to the repeating cell name.
+  // Ownership lives in this closure only: the directory identity captured at creation. It is
+  // never re-derived from disk, a lock reason or another invocation's registration.
   const atCreation = pathState(path);
   const identity = atCreation.kind === "present" ? atCreation.identity : undefined;
   return ok({
     path,
     branch,
     remove(): Promise<Result<void>> {
-      return removeOwned(repo, path, branch, reason, identity, attempt);
+      return removeOwned(repo, path, branch, identity);
     },
   });
 }

@@ -11,7 +11,12 @@ import { assertHarnessIgnored, writeCharter } from "./charter.js";
 import { provision, type SetupEvidence } from "./install.js";
 import { acquireLease, releaseLease, type LeaseDb, type LeaseRecord } from "./lease.js";
 import { holdMount, releaseMount, type MountRow } from "./mount.js";
-import { createWorktree, type WorktreeHandle } from "./worktree.js";
+import {
+  cleanWorktreeResidue,
+  createWorktree,
+  residueAt,
+  type WorktreeHandle,
+} from "./worktree.js";
 
 export interface LandInput {
   readonly db: LeaseDb;
@@ -26,16 +31,6 @@ export interface LandInput {
   /** Isolated pnpm store and cache for the install step; absence inherits the host's. */
   readonly storeDir?: string;
   readonly cacheDir?: string;
-  /** Fault injection for the residue recovery test only; production callers never set it. */
-  readonly injectFailure?: (worktreePath: string) => string | undefined;
-}
-
-/** Cleanup of a failed landing that could not finish; `retry()` resumes from the stuck step. */
-export interface FailedLanding {
-  readonly error: DomainError;
-  readonly cell: Cell;
-  /** Reverses what is still outstanding. Idempotent: a completed retry makes the next one a no-op. */
-  retry(): Promise<Result<void>>;
 }
 
 export interface CellHandle {
@@ -107,6 +102,20 @@ async function unwind(inverses: Inverse[]): Promise<string | undefined> {
   return undefined;
 }
 
+/** Cleanup of a failed landing that could not finish; `retry()` resumes from the stuck step. */
+export interface FailedLanding {
+  readonly error: DomainError;
+  readonly cell: Cell;
+  /**
+   * Clears debris this process cannot prove it created, at the cell's own A-24 path. Explicit and
+   * destructive: the landing only calls it when the caller does. Reports how many resources went
+   * away, so a caller can decide to retry.
+   */
+  clearResidue(): Promise<Result<void>>;
+  /** Reverses what is still outstanding. Refuses while the debris stands. */
+  retry(): Promise<Result<void>>;
+}
+
 /** A landing result; `failedLanding` accompanies a failure whose cleanup could not finish. */
 export type LandResult =
   | { readonly ok: true; readonly value: CellHandle }
@@ -148,7 +157,20 @@ export async function landCell(
   const finishCancel = async (error: DomainError): Promise<LandResult> => {
     const settled = await cancel(error);
     if (settled.ok) return settled;
-    return { ...settled, failedLanding: { error, cell: current, retry } };
+    return {
+      ...settled,
+      failedLanding: {
+        error,
+        cell: current,
+        retry,
+        clearResidue: () =>
+          cleanWorktreeResidue({
+            repo: cell.repoPath,
+            factoryId: cell.factoryId,
+            cellId: cell.id,
+          }),
+      },
+    };
   };
 
   /** A-14: any step after the leases leaves the cell `CELL_SETUP_FAILED`, rollback included. */
@@ -237,30 +259,17 @@ export async function landCell(
     return released.ok ? undefined : `release mount ${cell.repoPath}: ${released.error.message}`;
   });
 
-  // 6 — worktree. Its inverse is in place before the attempt: a failed `git worktree add` that
-  // cannot clean its own partials reports them in the error details, never as a silent orphan.
+  // 6 — worktree. Only the handle this call receives can reverse this step, so the inverse is
+  // registered before the attempt but acts on a handle that a failed add never produced.
   let worktree: WorktreeHandle | undefined;
   inverses.push(async () => {
-    if (worktree !== undefined) {
-      const removed = await worktree.remove();
-      return removed.ok ? undefined : `remove worktree ${worktree.path}: ${removed.error.message}`;
-    }
-    // Creation failed. Re-running the cleanup (rather than replaying a stale message) is what
-    // makes this inverse a real recovery path: once the debris is corrected it settles, and
-    // while it stands the reservations stay. An occupied cell reports no residue and cancels.
-    const residue = await createWorktree({
-      repo: cell.repoPath,
-      factoryId: cell.factoryId,
-      cellId: cell.id,
-      baseRef: "HEAD",
-    });
-    if (residue.ok) {
-      // The retry's add succeeded, so it left a worktree nobody wants: remove it, then settle.
-      await residue.value.remove();
+    if (worktree === undefined) {
+      // The add failed: whatever it left behind is unprovable debris. It was reported as residue
+      // when it happened, and nothing here may delete it — so this inverse is already complete.
       return undefined;
     }
-    const left = residue.error.details["residue"];
-    return typeof left === "string" ? `worktree creation left ${left}` : undefined;
+    const removed = await worktree.remove();
+    return removed.ok ? undefined : `remove worktree ${worktree.path}: ${removed.error.message}`;
   });
   const created = await containedAsync(() =>
     createWorktree({
@@ -270,7 +279,18 @@ export async function landCell(
       baseRef: "HEAD",
     }),
   );
-  if (!created.ok) return finishCancel(setupFailed(created.error));
+  if (!created.ok) {
+    // Unprovable debris: the cell fails, and the cancellation must stop before the lease and mount
+    // inverses so the reservations outlive whatever a failed add left. `failedLanding.retry()` will
+    // refuse while the residue stands and complete once an operator has cleared it.
+    // Re-checked on every retry: this inverse settles only once nothing unprovable is left, so a
+    // retry refuses while the debris stands and completes after the operator has cleared it.
+    inverses.push(async () => {
+      const left = await residueAt(cell.repoPath, cell.factoryId, cell.id);
+      return left === undefined ? undefined : `unprovable residue: ${left}`;
+    });
+    return finishCancel(setupFailed(created.error));
+  }
   worktree = created.value;
 
   // 7 — charter (it lives inside the worktree, so removing the worktree reverses it)
@@ -283,7 +303,6 @@ export async function landCell(
     provision(worktree.path, {
       ...(input.storeDir === undefined ? {} : { storeDir: input.storeDir }),
       ...(input.cacheDir === undefined ? {} : { cacheDir: input.cacheDir }),
-      ...(input.injectFailure === undefined ? {} : { injectFailure: input.injectFailure }),
     }),
   );
   if (!setup.ok) return finishCancel(setupFailed(setup.error));

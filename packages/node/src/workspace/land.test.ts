@@ -424,8 +424,9 @@ describe("landCell", () => {
     expect(existsSync(worktreePathFor(repo, cell.factoryId, cell.id))).toBe(false);
   });
 
-  // Critical 2: a failed `git worktree add` that already made a branch leaves nothing behind.
-  it("removes the branch a failed worktree creation left behind", async () => {
+  // Ruling: a failed add that left a branch reports it and deletes nothing — this process cannot
+  // prove it created that branch — so the reservations stay until an operator clears the debris.
+  it("reports the branch a failed worktree creation left, without deleting it", async () => {
     const repo = await newRepo();
     const db = await newDb();
     const cell = queuedCell("factory-1", "cell-1", repo);
@@ -446,11 +447,14 @@ describe("landCell", () => {
       expect(failed.state).toBe("CELL_SETUP_FAILED");
       expect(failed.failureReason).toBe("worktree_create_failed (exit 128)");
       expect(result.error.details["stderr"]).toContain("Permission denied");
-      expect(await git(repo, ["branch", "--list", branchFor(cell.factoryId, cell.id)])).toBe("");
-      expect(await git(repo, ["worktree", "list", "--porcelain"])).not.toContain(".worktrees");
-      expect(existsSync(worktreePathFor(repo, cell.factoryId, cell.id))).toBe(false);
-      expect(listLeases(db, cell.id)).toEqual([]);
-      expect(listMounts(db, repo)).toEqual([]);
+
+      // Debris is named, never removed; the reservations outlive it.
+      const residue = String(result.error.details["residue"]);
+      expect(residue).toContain(branchFor(cell.factoryId, cell.id));
+      expect(await git(repo, ["branch", "--list", branchFor(cell.factoryId, cell.id)])).not.toBe("");
+      expect(listLeases(db, cell.id)).toHaveLength(2);
+      expect(listMounts(db, repo)).toHaveLength(1);
+      expect(result.failedLanding).toBeDefined();
     } finally {
       await chmod(parent, 0o700);
     }
@@ -489,16 +493,15 @@ describe("landCell", () => {
 
   // R4 (2nd round): the directory exists with no registration. Removing it is not this call's
   // evidence, and the branch must not go while its worktree survives.
-  // R5 (2nd round): residue the cleanup cannot remove keeps the reservations, and the returned
-  // companion finishes the cleanup once the cause is corrected.
-  it("keeps the reservations when cleanup hits unremovable residue, and retries to completion", async () => {
+  // Ruling: an unprovable residue is reported and the reservations stay; the operator path is
+  // what clears it, after which the retry completes.
+  it("reports an unprovable residue, keeps the reservations, and completes after the operator clears it", async () => {
     const repo = await newRepo();
     const db = await newDb();
     const cell = queuedCell("factory-1", "cell-1", repo);
     const path = worktreePathFor(repo, cell.factoryId, cell.id);
 
-    // A directory squatting on the cell's path is refused by git and cannot be cleaned: nothing
-    // proves this attempt created it, so cleanup reports it and the reservations must survive.
+    // A directory squatting on the cell's path: nothing proves this process created it.
     await mkdir(path, { recursive: true });
     await writeFile(join(path, "stray.txt"), "not ours\n");
 
@@ -507,15 +510,23 @@ describe("landCell", () => {
     expect(result.ok).toBe(false);
     if (result.ok) return;
     expect(result.error.code).toBe("LANDING_FAILED");
-    expect(String(result.error.details["rollback"])).toContain("still exists");
+    // Reported, not deleted, and the reservations survive the debris.
+    expect(String(result.error.details["rollback"])).toContain("unprovable residue");
+    expect(existsSync(path)).toBe(true);
     expect(listLeases(db, cell.id)).toHaveLength(2);
     expect(listMounts(db, repo)).toHaveLength(1);
-    expect(listMounts(db, repo)[0]?.factoryId).toBe(cell.factoryId);
 
-    // Correcting the cause (removing the squatter) lets the retry finish the cleanup.
-    await rm(path, { recursive: true, force: true });
     expect(result.failedLanding).toBeDefined();
     if (result.failedLanding === undefined) return;
+    // Retry refuses while the debris stands, so nothing is released under it.
+    const stuck = await result.failedLanding.retry();
+    expect(stuck.ok).toBe(false);
+    expect(listLeases(db, cell.id)).toHaveLength(2);
+
+    // The explicit operator path clears it; then the retry releases the reservations.
+    const cleared = await result.failedLanding.clearResidue();
+    expect(JSON.stringify(cleared)).toContain('"ok":true');
+    expect(existsSync(path)).toBe(false);
     expect((await result.failedLanding.retry()).ok).toBe(true);
     expect(listLeases(db, cell.id)).toEqual([]);
     expect(listMounts(db, repo)).toEqual([]);
@@ -631,32 +642,49 @@ describe("landCell", () => {
   });
 });
 
-describe("worktree attempt ownership", () => {
-  it("leaves a live foreign attempt's worktree alone when its own add fails", async () => {
+describe("worktree ownership", () => {
+  it("leaves a live foreign worktree alone and reports it as residue", async () => {
     const repo = await newRepo();
     const factory = factoryId("factory-1");
     const cell = cellId("cell-1");
 
-    // The winner: a landed worktree locked with the plan's canonical reason.
     const winner = await createWorktree({ repo, factoryId: factory, cellId: cell, baseRef: "HEAD" });
     expect(winner.ok).toBe(true);
     if (!winner.ok) return;
-    const listed = await git(repo, ["worktree", "list", "--porcelain"]);
-    expect(listed).toContain("locked mstar-factory:factory-1/cell-1\n");
 
-    // A concurrent loser for the same cell. Its derived path carries no registration of its own
-    // (the winner's admin entry was never reused), so its failure must report, never clean.
+    // A second call for the same cell: nothing is deleted or cleaned on its behalf.
     const loser = await createWorktree({ repo, factoryId: factory, cellId: cell, baseRef: "HEAD" });
     expect(loser.ok).toBe(false);
-    if (!loser.ok) expect(loser.error.details["reason"]).toBe("worktree_exists");
+    if (!loser.ok) {
+      expect(loser.error.details["reason"]).toBe("worktree_exists");
+      expect(loser.error.details["residue"]).toBeUndefined();
+    }
 
-    // The live winner is intact: directory, branch and canonical lock reason.
     expect(existsSync(winner.value.path)).toBe(true);
     expect(await git(repo, ["branch", "--list", winner.value.branch])).not.toBe("");
     expect(await git(repo, ["worktree", "list", "--porcelain"])).toContain(
       "locked mstar-factory:factory-1/cell-1\n",
     );
     expect((await winner.value.remove()).ok).toBe(true);
+  });
+
+  it("reports a pre-existing branch and directory as residue without deleting either", async () => {
+    const repo = await newRepo();
+    const factory = factoryId("factory-1");
+    const cell = cellId("cell-1");
+    const path = worktreePathFor(repo, factory, cell);
+
+    // Neither resource belongs to this process: a branch git did not create for it, and a
+    // directory squatting on the cell path.
+    await mkdir(path, { recursive: true });
+    await writeFile(join(path, "stray.txt"), "not ours\n");
+
+    const created = await createWorktree({ repo, factoryId: factory, cellId: cell, baseRef: "HEAD" });
+    expect(created.ok).toBe(false);
+    if (!created.ok) expect(typeof created.error.details["residue"]).toBe("string");
+
+    expect(existsSync(path)).toBe(true);
+    expect(await git(repo, ["branch", "--list", branchFor(factory, cell)])).not.toBe("");
   });
 });
 

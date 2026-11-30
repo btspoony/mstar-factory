@@ -13,11 +13,6 @@ export interface SetupEvidence {
 export interface ProvisionOptions {
   readonly storeDir?: string;
   readonly cacheDir?: string;
-  /**
-   * Fault injection for the residue recovery test only: when it returns a message, the install
-   * reports that failure without running pnpm. Nothing in production sets it.
-   */
-  readonly injectFailure?: (worktreePath: string) => string | undefined;
 }
 
 /** `Promise.withResolvers` is es2024; the package targets es2023. */
@@ -50,16 +45,6 @@ export function provision(
 ): Promise<Result<SetupEvidence>> {
   if (!existsSync(join(worktreePath, "pnpm-lock.yaml"))) {
     return Promise.resolve(ok({ ran: false, exitCode: null }));
-  }
-  const injected = options.injectFailure?.(worktreePath);
-  if (injected !== undefined) {
-    return Promise.resolve(
-      err("LANDING_FAILED", "dependency installation failed", {
-        reason: "setup_failed",
-        exitCode: null,
-        stderr: injected,
-      }),
-    );
   }
   const { promise, resolve: settle } = deferred<Result<SetupEvidence>>();
   execFile(
