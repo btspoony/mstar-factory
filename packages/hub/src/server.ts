@@ -12,7 +12,12 @@ import {
   type Factory,
   type Result,
 } from "@mstar-factory/node";
-import { landCell, type LandInput, type LandResult } from "@mstar-factory/node/src/workspace/land.js";
+import {
+  landCell,
+  type FailedLanding,
+  type LandInput,
+  type LandResult,
+} from "@mstar-factory/node/src/workspace/land.js";
 import type { LeaseDb } from "@mstar-factory/node/src/workspace/lease.js";
 import type { Bus } from "./bus.js";
 import type { Store } from "./store.js";
@@ -33,7 +38,7 @@ export interface ServerHandle {
   close(): Promise<void>;
 }
 
-/** The plan's error → status map; every route answers through it. */
+/** The plan's error → status map; every error response goes through it. */
 const STATUS: Readonly<Record<DomainErrorCode, number>> = {
   NOT_FOUND: 404,
   CHARTER_INVALID: 400,
@@ -46,6 +51,22 @@ const STATUS: Readonly<Record<DomainErrorCode, number>> = {
 };
 
 const MAX_PORT = 65_535;
+
+/** Refusals this process raises itself (shutdown, a bug). No domain rule produced them. */
+const OWN_STATUS = { shutdown: 503, internal: 500 } as const;
+
+/** A landing whose rollback could not finish, and the domain's handle that can still finish it. */
+interface PendingLanding {
+  readonly factoryId: string;
+  readonly cellId: string;
+  readonly residue: string;
+  readonly cell: Cell;
+  retry(): Promise<Result<void>>;
+}
+
+function pendingKey(factoryIdValue: string, cellIdValue: string): string {
+  return `${factoryIdValue}/${cellIdValue}`;
+}
 
 function json(res: ServerResponse, status: number, body: unknown): void {
   const payload = JSON.stringify(body);
@@ -60,18 +81,8 @@ function fail(res: ServerResponse, error: DomainError): void {
   json(res, STATUS[error.code], { error });
 }
 
-/**
- * A refusal this process raises itself. These carry no `DomainErrorCode` because no domain rule
- * produced them (malformed request, shutdown, a bug), so the map above does not apply.
- */
-function reject(
-  res: ServerResponse,
-  status: number,
-  code: string,
-  message: string,
-  details: Record<string, unknown> = {},
-): void {
-  json(res, status, { error: { code, message, details } });
+function reject(res: ServerResponse, status: number, code: string, message: string): void {
+  json(res, status, { error: { code, message, details: {} } });
 }
 
 /** The body is JSON or it is refused; an object is the only shape a route reads. */
@@ -118,7 +129,7 @@ function portInput(body: Record<string, unknown>): PortInput {
   const basePort: unknown = body["basePort"];
   const portCount: unknown = body["portCount"];
   if (basePort === undefined && portCount === undefined) return { kind: "absent" };
-  // `NaN` and `Infinity` are numbers; only an integer can name a port.
+  // `NaN` and `Infinity` are numbers; only an integer can name a port. The value is not echoed.
   if (typeof basePort !== "number" || !Number.isInteger(basePort)) {
     return { kind: "invalid", field: "basePort" };
   }
@@ -130,44 +141,12 @@ function portInput(body: Record<string, unknown>): PortInput {
 
 type Landing =
   | { readonly ok: true; readonly cell: Cell }
-  | { readonly ok: false; readonly error: DomainError; readonly incomplete?: string };
-
-/**
- * `landCell` keeps a `failedLanding` handle only for its caller; the Hub drops it, so the refusal
- * must say whether rollback finished. `details.cleanup` is set exactly when it did not, and
- * `details.rollback` names what could not be undone.
- */
-function toLanding(result: LandResult): Landing {
-  if (result.ok) return { ok: true, cell: result.value.cell };
-  const rollback = result.error.details["rollback"];
-  const incomplete =
-    result.error.details["cleanup"] !== undefined && typeof rollback === "string" ? rollback : undefined;
-  return incomplete === undefined
-    ? { ok: false, error: result.error }
-    : { ok: false, error: result.error, incomplete };
-}
-
-/**
- * `portPool` is a hint, not a reservation: every candidate is still leased, and the first one the
- * lease store grants wins. A slice refusal unwinds before the worktree, so the next candidate costs
- * only a slot lease round-trip. Any other refusal — and any slice refusal whose rollback could not
- * finish — is the cell's answer: another slice would strand the first one's reservations.
- */
-async function landOnFreeSlice(input: LandInput, pool: HubDeps["portPool"]): Promise<Landing> {
-  if (input.basePort !== undefined || pool === undefined) return toLanding(await landCell(input));
-  for (let start = pool.base; start + pool.sliceSize - 1 <= MAX_PORT; start += pool.sliceSize) {
-    const landed = toLanding(await landCell({ ...input, basePort: start, portCount: pool.sliceSize }));
-    if (landed.ok) return landed;
-    const sliceTaken =
-      landed.error.code === "LEASE_REFUSED" &&
-      landed.error.details["reason"] === "waiting_port_slice";
-    if (!sliceTaken || landed.incomplete !== undefined) return landed;
-  }
-  return {
-    ok: false,
-    error: { code: "LEASE_REFUSED", message: "no free port slice in the pool", details: { reason: "waiting_port_slice" } },
-  };
-}
+  | {
+      readonly ok: false;
+      readonly error: DomainError;
+      /** Present exactly when the domain still holds a handle that can finish the rollback. */
+      readonly pending?: PendingLanding;
+    };
 
 function isCell(value: unknown): value is Cell {
   return (
@@ -177,6 +156,70 @@ function isCell(value: unknown): value is Cell {
     "factoryId" in value &&
     "repoPath" in value
   );
+}
+
+function isFailedLanding(value: unknown): value is FailedLanding {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    "cell" in value &&
+    "retry" in value &&
+    typeof value.retry === "function" &&
+    isCell(value.cell)
+  );
+}
+
+/**
+ * The handle exists whenever a landing fails, but only a failed unwind leaves work behind: the
+ * domain marks that with `details.cleanup` and names the stuck step in `details.rollback`.
+ */
+function incompleteHandleOf(result: Extract<LandResult, { ok: false }>): FailedLanding | undefined {
+  if (result.error.details["cleanup"] === undefined) return undefined;
+  const raw: unknown = result;
+  if (typeof raw !== "object" || raw === null || !("failedLanding" in raw)) return undefined;
+  const handle: unknown = raw.failedLanding;
+  return isFailedLanding(handle) ? handle : undefined;
+}
+
+/** `landCell` keeps its `failedLanding.retry` handle for the caller only; the Hub is that caller. */
+function toLanding(result: LandResult): Landing {
+  if (result.ok) return { ok: true, cell: result.value.cell };
+  const handle = incompleteHandleOf(result);
+  if (handle === undefined) return { ok: false, error: result.error };
+  const { cell, retry } = handle;
+  return {
+    ok: false,
+    error: result.error,
+    pending: {
+      factoryId: cell.factoryId,
+      cellId: cell.id,
+      residue: String(result.error.details["rollback"] ?? "cleanup incomplete"),
+      cell,
+      retry,
+    },
+  };
+}
+
+/**
+ * `portPool` is a hint, not a reservation: every candidate is still leased, and the first one the
+ * lease store grants wins. A slice refusal unwinds before the worktree, so the next candidate costs
+ * only a slot lease round-trip. Any other refusal — and any slice refusal that left a pending
+ * rollback — is the cell's answer: another slice would strand the first one's reservations.
+ */
+async function landOnFreeSlice(input: LandInput, pool: HubDeps["portPool"]): Promise<Landing> {
+  if (input.basePort !== undefined || pool === undefined) return toLanding(await landCell(input));
+  for (let start = pool.base; start + pool.sliceSize - 1 <= MAX_PORT; start += pool.sliceSize) {
+    const landed = toLanding(await landCell({ ...input, basePort: start, portCount: pool.sliceSize }));
+    if (landed.ok) return landed;
+    const sliceTaken =
+      landed.error.code === "LEASE_REFUSED" &&
+      landed.error.details["reason"] === "waiting_port_slice";
+    if (!sliceTaken || landed.pending !== undefined) return landed;
+  }
+  return {
+    ok: false,
+    error: { code: "LEASE_REFUSED", message: "no free port slice in the pool", details: { reason: "waiting_port_slice" } },
+  };
 }
 
 /** A segment that cannot name a factory has no entry; `factoryId` would throw, so it is refused here. */
@@ -189,25 +232,44 @@ function findFactory(store: Store, raw: string): Factory | undefined {
 }
 
 /**
- * A refused landing answers with the cell's state and, when rollback could not finish, with
- * `landing: { retryable, residue }`. The domain's own `details.cleanup.retry` hint names an
- * in-process handle the Hub drops, so it is not passed on — this is the reachable fact instead.
+ * A refused landing answers with the cell's state. When the domain still holds a recovery handle,
+ * the entry is registered and the body says `landing: { retryable: true, residue }` — the same
+ * fact `GET /status` reports and `POST …/retry` acts on. Without a handle nothing is claimed.
  */
-function failLanding(res: ServerResponse, landed: Extract<Landing, { ok: false }>, fallback: Cell): void {
+function failLanding(
+  res: ServerResponse,
+  landed: Extract<Landing, { ok: false }>,
+  fallback: Cell,
+  pending: Map<string, PendingLanding>,
+): void {
+  const recovery = landed.pending;
   const detail: unknown = landed.error.details["cell"];
   const details: Record<string, unknown> = {
     ...landed.error.details,
-    cell: isCell(detail) ? detail : fallback,
+    // A slot refusal never reached a state transition, so it reports the cell this route made.
+    cell: recovery?.cell ?? (isCell(detail) ? detail : fallback),
   };
+  // The domain's own `cleanup.retry` hint names an in-process handle, not a wire operation.
   delete details["cleanup"];
-  const incomplete = landed.incomplete;
+
+  if (recovery === undefined) {
+    json(res, STATUS[landed.error.code], { error: { ...landed.error, details } });
+    return;
+  }
+
+  pending.set(pendingKey(recovery.factoryId, recovery.cellId), recovery);
   json(res, STATUS[landed.error.code], {
     error: { ...landed.error, details },
-    ...(incomplete === undefined ? {} : { landing: { retryable: true, residue: incomplete } }),
+    landing: { retryable: true, residue: recovery.residue },
   });
 }
 
-async function handle(deps: HubDeps, req: IncomingMessage, res: ServerResponse): Promise<void> {
+async function handle(
+  deps: HubDeps,
+  pending: Map<string, PendingLanding>,
+  req: IncomingMessage,
+  res: ServerResponse,
+): Promise<void> {
   const { pathname } = new URL(req.url ?? "/", "http://127.0.0.1");
   const segments = pathname.split("/").filter((segment) => segment !== "");
   const method = req.method ?? "GET";
@@ -218,7 +280,15 @@ async function handle(deps: HubDeps, req: IncomingMessage, res: ServerResponse):
   }
 
   if (method === "GET" && pathname === "/status") {
-    json(res, 200, { factories: deps.store.listFactories(), cells: deps.store.listCells() });
+    json(res, 200, {
+      factories: deps.store.listFactories(),
+      cells: deps.store.listCells(),
+      pending: [...pending.values()].map((entry) => ({
+        factoryId: entry.factoryId,
+        cellId: entry.cellId,
+        residue: entry.residue,
+      })),
+    });
     return;
   }
 
@@ -242,6 +312,35 @@ async function handle(deps: HubDeps, req: IncomingMessage, res: ServerResponse):
     return;
   }
 
+  // POST /factories/:factoryId/cells/:cellId/retry — finish a rollback the landing could not.
+  if (
+    method === "POST" &&
+    segments.length === 5 &&
+    segments[0] === "factories" &&
+    segments[2] === "cells" &&
+    segments[4] === "retry"
+  ) {
+    const key = pendingKey(segments[1] as string, segments[3] as string);
+    const entry = pending.get(key);
+    if (entry === undefined) {
+      return fail(res, { code: "NOT_FOUND", message: "no pending landing", details: { key } });
+    }
+
+    const retried = await entry.retry();
+    if (!retried.ok) {
+      // The handle stays: a retry that failed is still retryable, and its error is the answer.
+      json(res, STATUS[retried.error.code], {
+        error: retried.error,
+        resolved: false,
+        landing: { retryable: true, residue: entry.residue },
+      });
+      return;
+    }
+    pending.delete(key);
+    json(res, 200, { resolved: true });
+    return;
+  }
+
   if (method === "POST" && segments.length === 3 && segments[0] === "factories" && segments[2] === "cells") {
     const body = await readJson(req);
     if (!body.ok) return fail(res, body.error);
@@ -253,8 +352,11 @@ async function handle(deps: HubDeps, req: IncomingMessage, res: ServerResponse):
 
     const ports = portInput(body.value);
     if (ports.kind === "invalid") {
-      return reject(res, 400, "INVALID_INPUT", `${ports.field} must be an integer port`, {
-        field: ports.field,
+      // The settled request-validation error: `CHARTER_INVALID` is the mapped 400.
+      return fail(res, {
+        code: "CHARTER_INVALID",
+        message: `${ports.field} must be an integer port`,
+        details: { field: ports.field },
       });
     }
 
@@ -280,7 +382,7 @@ async function handle(deps: HubDeps, req: IncomingMessage, res: ServerResponse):
       deps.portPool,
     );
 
-    if (!landed.ok) return failLanding(res, landed, created.value);
+    if (!landed.ok) return failLanding(res, landed, created.value, pending);
 
     deps.store.putCell(landed.cell);
     deps.bus.emit({ type: "cell.created", cell: landed.cell });
@@ -291,22 +393,26 @@ async function handle(deps: HubDeps, req: IncomingMessage, res: ServerResponse):
   fail(res, { code: "NOT_FOUND", message: "no route matched", details: { path: pathname, method } });
 }
 
-/** Rejects with `Error("HUB_PORT_OCCUPIED")` when the port is taken; never retries another port. */
+/**
+ * Rejects with `Error("HUB_PORT_OCCUPIED")` when the port is taken; never retries another port.
+ * `close()` rejects with `Error("HUB_PENDING_LANDINGS: <keys>")` while a retained recovery handle
+ * stands — shutting down would strand the reservations that handle exists to release — and keeps
+ * serving so `POST …/retry` can still finish them.
+ */
 export function startServer(input: { port: number; deps: HubDeps }): Promise<ServerHandle> {
   const { deps } = input;
+  const pending = new Map<string, PendingLanding>();
   const inflight = new Set<Promise<void>>();
   let closing = false;
 
   const server = createServer((req, res) => {
-    // Past this point a request may still be pipelined onto an open connection; it must not
-    // start work the drain below would miss.
     if (closing) {
-      reject(res, 503, "SHUTTING_DOWN", "the hub is shutting down", {});
+      reject(res, OWN_STATUS.shutdown, "SHUTTING_DOWN", "the hub is shutting down");
       return;
     }
-    const work = handle(deps, req, res).catch((cause: unknown) => {
+    const work = handle(deps, pending, req, res).catch((cause: unknown) => {
       // No DomainError code describes a bug in this process; it is not a mapped refusal.
-      if (!res.headersSent) reject(res, 500, "INTERNAL", String(cause), {});
+      if (!res.headersSent) reject(res, OWN_STATUS.internal, "INTERNAL", String(cause));
       else res.destroy();
     });
     inflight.add(work);
@@ -322,6 +428,9 @@ export function startServer(input: { port: number; deps: HubDeps }): Promise<Ser
       settle({
         port,
         close: async () => {
+          if (pending.size > 0) {
+            throw new Error(`HUB_PENDING_LANDINGS: ${[...pending.keys()].join(", ")}`);
+          }
           closing = true;
           // Stop accepting, and drop keep-alive sockets that hold no request: nothing new starts.
           const closed = new Promise<void>((resolve) => server.close(() => resolve()));

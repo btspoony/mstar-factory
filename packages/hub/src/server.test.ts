@@ -18,7 +18,8 @@ const execFileAsync = promisify(execFile);
 const repos: string[] = [];
 const stateDirs: string[] = [];
 const dbs: LeaseDb[] = [];
-const servers: ServerHandle[] = [];
+const healers: (() => void)[] = [];
+const started: Hub[] = [];
 
 async function git(cwd: string, args: readonly string[]): Promise<string> {
   const { stdout } = await execFileAsync("git", ["-C", cwd, ...args]);
@@ -49,7 +50,25 @@ async function newDb(): Promise<LeaseDb> {
 }
 
 afterEach(async () => {
-  for (const server of servers.splice(0)) await server.close();
+  // A server holding a pending landing refuses to close, by design. Heal the injected fault and
+  // run the recovery route — exactly what an operator does — before closing.
+  for (const heal of healers.splice(0).reverse()) heal();
+  for (const hub of started.splice(0)) {
+    try {
+      const status = await send(hub.base, "GET", "/status");
+      const pending = record(status.body)["pending"];
+      for (const entry of Array.isArray(pending) ? pending.map(record) : []) {
+        const factoryId = entry["factoryId"];
+        const cellId = entry["cellId"];
+        if (typeof factoryId === "string" && typeof cellId === "string") {
+          await send(hub.base, "POST", `/factories/${factoryId}/cells/${cellId}/retry`);
+        }
+      }
+    } catch {
+      // Already closed by the test; nothing is serving to recover.
+    }
+    await hub.server.close();
+  }
   for (const db of dbs.splice(0)) db.close();
   await Promise.all(stateDirs.splice(0).map((dir) => rm(dir, { recursive: true, force: true })));
   await Promise.all(
@@ -76,8 +95,9 @@ async function startHub(port = 0, db?: LeaseDb): Promise<Hub> {
     portPool: { base: 51_000, sliceSize: 10 },
   };
   const server = await startServer({ port, deps });
-  servers.push(server);
-  return { server, base: `http://127.0.0.1:${server.port}`, deps };
+  const hub: Hub = { server, base: `http://127.0.0.1:${server.port}`, deps };
+  started.push(hub);
+  return hub;
 }
 
 async function send(
@@ -142,9 +162,16 @@ async function createCell(
  * The same connection, with `prepare` throwing for a matching statement: a real sqlite fault,
  * injected. `times` bounds the fault, so one landing's rollback fails and the next one works.
  */
-function dbFailingOn(db: LeaseDb, match: string, times = Number.POSITIVE_INFINITY): LeaseDb {
+function dbFailingOn(
+  db: LeaseDb,
+  match: string,
+  times = Number.POSITIVE_INFINITY,
+): { db: LeaseDb; heal: () => void } {
   let remaining = times;
-  return {
+  const heal = (): void => {
+    remaining = 0;
+  };
+  const failing: LeaseDb = {
     path: db.path,
     close: () => db.close(),
     connection: new Proxy(db.connection, {
@@ -164,6 +191,8 @@ function dbFailingOn(db: LeaseDb, match: string, times = Number.POSITIVE_INFINIT
       },
     }),
   };
+  healers.push(heal);
+  return { db: failing, heal };
 }
 
 /**
@@ -212,7 +241,7 @@ describe("hub server", () => {
 
     const status = await send(base, "GET", "/status");
     expect(status.status).toBe(200);
-    expect(status.body).toEqual({ factories: [factory], cells: [] });
+    expect(status.body).toEqual({ factories: [factory], cells: [], pending: [] });
   });
 
   it("lands a cell on a real worktree and lists it in /status", async () => {
@@ -229,7 +258,7 @@ describe("hub server", () => {
     expect(existsSync(worktreePathFor(repo, factory.id, cell.id))).toBe(true);
 
     const status = await send(base, "GET", "/status");
-    expect(status.body).toEqual({ factories: [factory], cells: [cell] });
+    expect(status.body).toEqual({ factories: [factory], cells: [cell], pending: [] });
   });
 
   it("takes the first free pool slice and skips one already leased", async () => {
@@ -302,10 +331,11 @@ describe("hub server", () => {
     expect(aCellBody(error.details["cell"]).state).toBe("QUEUED");
   });
 
-  it("tells the caller when a failed landing could not finish its rollback", async () => {
-    // The lease release fails, so the refusal's unwind stops with the slot still held.
-    const db = dbFailingOn(await newDb(), "UPDATE leases SET expires_at");
-    const { base, deps } = await startHub(0, db);
+  it("reports an incomplete rollback as a pending landing in /status, then retries it", async () => {
+    // One failing release: the unwind stops with both reservations still live, and the retry that
+    // follows finds a healed store, so the retained handle really finishes the cleanup.
+    const db = await newDb();
+    const { base, deps } = await startHub(0, dbFailingOn(db, "UPDATE leases SET expires_at", 1).db);
     const repo = await newRepo("node_modules/\n");
     const factory = await createFactory(base);
 
@@ -315,13 +345,71 @@ describe("hub server", () => {
     const body = record(refused.body);
     const error = anErrorBody(refused.body);
     expect(error.code).toBe("LANDING_FAILED");
-    // The domain's own cleanup hint names an in-process handle the Hub drops.
+    // The domain's own cleanup hint names an in-process handle, not a wire operation.
     expect(error.details["cleanup"]).toBeUndefined();
     expect(record(body["landing"])["retryable"]).toBe(true);
-    expect(String(record(body["landing"])["residue"])).toContain("release");
-    // The reservations are really still live: that is what the caller must clear.
     const cell = aCellBody(error.details["cell"]);
     expect(listLeases(deps.db, cell.id).map((lease) => lease.kind)).toEqual(["slot", "port_slice"]);
+
+    // The pending list is the recovery path the response points at.
+    const status = await send(base, "GET", "/status");
+    const pending = record(status.body)["pending"];
+    expect(pending).toEqual([{ factoryId: factory.id, cellId: cell.id, residue: expect.stringContaining("release") }]);
+
+    const retried = await send(base, "POST", `/factories/${factory.id}/cells/${cell.id}/retry`);
+    expect(retried.status).toBe(200);
+    expect(retried.body).toEqual({ resolved: true });
+    // The reservations the handle existed to release are actually gone, and the entry is consumed.
+    expect(listLeases(deps.db, cell.id)).toEqual([]);
+    expect(record((await send(base, "GET", "/status")).body)["pending"]).toEqual([]);
+  });
+
+  it("keeps the pending entry when a retry still cannot finish, and the retry answers truthfully", async () => {
+    const db = await newDb();
+    const { base, deps } = await startHub(0, dbFailingOn(db, "UPDATE leases SET expires_at").db);
+    const repo = await newRepo("node_modules/\n");
+    const factory = await createFactory(base);
+
+    const refused = await createCell(base, factory.id, { repo, charterText: "# charter\n" });
+    const cell = aCellBody(anErrorBody(refused.body).details["cell"]);
+
+    const retried = await send(base, "POST", `/factories/${factory.id}/cells/${cell.id}/retry`);
+
+    expect(retried.status).toBe(409);
+    const body = record(retried.body);
+    expect(body["resolved"]).toBe(false);
+    expect(anErrorBody(retried.body).code).toBe("LANDING_FAILED");
+    expect(record(body["landing"])["retryable"]).toBe(true);
+    // Still stranded, still reachable: the entry did not disappear on a failed retry.
+    expect(listLeases(deps.db, cell.id).map((lease) => lease.kind)).toEqual(["slot", "port_slice"]);
+    expect(record((await send(base, "GET", "/status")).body)["pending"]).toHaveLength(1);
+  });
+
+  it("answers 404 when a retry names no pending landing", async () => {
+    const { base, deps } = await startHub();
+
+    const retried = await send(base, "POST", "/factories/f1/cells/c1/retry");
+
+    expect(retried.status).toBe(404);
+    expect(anErrorBody(retried.body).code).toBe("NOT_FOUND");
+    expect(record((await send(base, "GET", "/status")).body)["pending"]).toEqual([]);
+    expect(deps.store.listCells()).toEqual([]);
+  });
+
+  it("refuses to close while a pending landing would be stranded", async () => {
+    const db = await newDb();
+    const { server, base } = await startHub(0, dbFailingOn(db, "UPDATE leases SET expires_at").db);
+    const repo = await newRepo("node_modules/\n");
+    const factory = await createFactory(base);
+
+    const refused = await createCell(base, factory.id, { repo, charterText: "# charter\n" });
+    const cell = aCellBody(anErrorBody(refused.body).details["cell"]);
+
+    await expect(server.close()).rejects.toThrow(`HUB_PENDING_LANDINGS: ${factory.id}/${cell.id}`);
+
+    // The refusal keeps the hub serving, so the recovery route is still reachable.
+    expect((await send(base, "GET", "/health")).status).toBe(200);
+    expect(record((await send(base, "GET", "/status")).body)["pending"]).toHaveLength(1);
   });
 
   it("never advances to the next pool slice when a rollback was incomplete", async () => {
@@ -339,7 +427,7 @@ describe("hub server", () => {
     });
     expect(held.ok).toBe(true);
 
-    const { base, deps } = await startHub(0, dbFailingOn(db, "UPDATE leases SET expires_at", 1));
+    const { base, deps } = await startHub(0, dbFailingOn(db, "UPDATE leases SET expires_at", 1).db);
     const repo = await newRepo();
     const factory = await createFactory(base);
 
@@ -351,12 +439,14 @@ describe("hub server", () => {
     expect(record(record(refused.body)["landing"])["retryable"]).toBe(true);
     const cell = aCellBody(anErrorBody(refused.body).details["cell"]);
     expect(cell.state).toBe("QUEUED");
+    // The stuck rollback is registered, so a caller can finish it instead of waiting for expiry.
+    expect(record((await send(base, "GET", "/status")).body)["pending"]).toHaveLength(1);
     // No later slice was taken for a cell whose first attempt could not unwind.
     expect(sliceOf(deps.db, cell)).toBeUndefined();
     expect(existsSync(worktreePathFor(repo, factory.id, cell.id))).toBe(false);
   });
 
-  it("rejects a present but invalid port slice with 400 INVALID_INPUT", async () => {
+  it("rejects a present but invalid port slice with 400 CHARTER_INVALID", async () => {
     const { base, deps } = await startHub();
     const repo = await newRepo();
     const factory = await createFactory(base);
@@ -372,7 +462,10 @@ describe("hub server", () => {
     for (const body of cases) {
       const refused = await createCell(base, factory.id, body);
       expect(refused.status).toBe(400);
-      expect(anErrorBody(refused.body).code).toBe("INVALID_INPUT");
+      const error = anErrorBody(refused.body);
+      expect(error.code).toBe("CHARTER_INVALID");
+      // The malformed value is never echoed back.
+      expect(JSON.stringify(error)).not.toContain("5100");
     }
 
     // Nothing was leased or stored for any of them.
