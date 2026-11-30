@@ -17,6 +17,7 @@ interface Failure {
 
 function failureRecorder(name: string): {
   calls: unknown[];
+  record(snapshot: Record<string, unknown>): void;
   failWith(message: string, details?: Record<string, unknown>): void;
   take<V>(value: V): Result<V>;
 } {
@@ -24,6 +25,10 @@ function failureRecorder(name: string): {
   let failure: Failure | undefined;
   return {
     calls,
+    /** Stores the call's values, so a reused input object cannot rewrite an earlier entry. */
+    record(snapshot) {
+      calls.push({ ...snapshot });
+    },
     failWith(message, details) {
       failure = { message, details: details ?? {} };
     },
@@ -41,7 +46,11 @@ export function fakeMindcore(): FakePort<MindcorePort> {
   return {
     port: {
       putCharter(input) {
-        recorder.calls.push(input);
+        recorder.record({
+          factoryId: input.factoryId,
+          cellId: input.cellId,
+          charter: { ...input.charter },
+        });
         return Promise.resolve(recorder.take(undefined));
       },
     },
@@ -58,7 +67,7 @@ export function fakeForeman(): FakePort<ForemanPort> {
   return {
     port: {
       runTurn(input) {
-        recorder.calls.push(input);
+        recorder.record({ factoryId: input.factoryId, cellId: input.cellId });
         turn += 1;
         return Promise.resolve(recorder.take({ turn }));
       },
@@ -75,7 +84,12 @@ export function fakeHarness(): FakePort<HarnessPort> {
   return {
     port: {
       runCell(input) {
-        recorder.calls.push(input);
+        recorder.record({
+          factoryId: input.factoryId,
+          cellId: input.cellId,
+          worktree: input.worktree,
+          charterPath: input.charterPath,
+        });
         return Promise.resolve(recorder.take({ exitCode: 0 }));
       },
     },

@@ -40,6 +40,16 @@ describe("fakeMindcore", () => {
     expect(recovered.ok).toBe(true);
     expect(mindcore.calls).toHaveLength(2);
   });
+
+  it("records the charter values handed over, not a live reference", async () => {
+    const mindcore = fakeMindcore();
+    const charter = { ...SPEC_REFACTOR_PRESET };
+
+    await mindcore.port.putCharter({ ...ids, charter });
+    charter.verifyProfile = "fast";
+
+    expect(mindcore.calls).toEqual([{ ...ids, charter: SPEC_REFACTOR_PRESET }]);
+  });
 });
 
 describe("fakeForeman", () => {
@@ -78,6 +88,21 @@ describe("fakeHarness", () => {
 
     expect(result.ok).toBe(true);
     expect(harness.calls).toEqual([input]);
+  });
+
+  it("keeps each recorded call as it was when reused input is mutated", async () => {
+    const harness = fakeHarness();
+    const input = { ...ids, worktree: "/tmp/wt", charterPath: "/tmp/wt/CHARTER.md" };
+
+    await harness.port.runCell(input);
+    input.worktree = "/tmp/other";
+    input.cellId = cellId("c2");
+    await harness.port.runCell(input);
+
+    expect(harness.calls).toEqual([
+      { ...ids, worktree: "/tmp/wt", charterPath: "/tmp/wt/CHARTER.md" },
+      { ...ids, cellId: cellId("c2"), worktree: "/tmp/other", charterPath: "/tmp/wt/CHARTER.md" },
+    ]);
   });
 
   it("resolves PORT_FAILURE after failWith", async () => {
