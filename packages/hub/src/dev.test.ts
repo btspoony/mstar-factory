@@ -146,6 +146,34 @@ describe("hub dev shutdown", () => {
     }
   });
 
+  it("exits non-zero when the forced stop does not report success", async () => {
+    const cleanup = ownSignals();
+    const db = fakeDb();
+    let calls = 0;
+    const server: ServerHandle = {
+      port: 0,
+      address: "127.0.0.1",
+      close: (force = false) => {
+        calls += 1;
+        // Graceful attempts refused; the forced attempt also fails to report success.
+        return force ? Promise.reject(new Error("drain failed")) : Promise.reject(new Error("HUB_PENDING_LANDINGS: f1/c1"));
+      },
+    };
+    const exit = vi.fn();
+
+    try {
+      installShutdown(server, db, exit);
+      for (let index = 0; index < 3; index += 1) process.emit("SIGTERM", "SIGTERM");
+      await vi.waitFor(() => expect(exit).toHaveBeenCalledWith(1));
+      expect(calls).toBe(3);
+      // A failed forced stop must not claim a clean exit.
+      expect(exit).not.toHaveBeenCalledWith(0);
+      expect(db.closed()).toBe(false);
+    } finally {
+      cleanup();
+    }
+  });
+
   it("retries on a second signal after a refused shutdown", async () => {
     const cleanup = ownSignals();
     const db = fakeDb();

@@ -67,8 +67,14 @@ export function installShutdown(
       // Repeated refusals end the Hub forcibly: the retained handle cannot be recovered here.
       // The DB still closes through `stop`, so the exit leaves no handle to the OS.
       if (refused >= 2) {
-        await stop(server, db, true);
-        exit(0);
+        // Only a stop that reports success may exit 0; a refused force is a failed shutdown.
+        const forcedClosed = await stop(server, db, true);
+        if (forcedClosed) {
+          exit(0);
+        } else {
+          console.error("hub: forced shutdown did not complete");
+          exit(1);
+        }
         return;
       }
       const closed = await stop(server, db);

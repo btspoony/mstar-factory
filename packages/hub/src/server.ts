@@ -591,10 +591,27 @@ export function startServer(input: { port: number; deps: HubDeps }): Promise<Ser
           }
           // Every response that could finish has finished. A reset here is only for the peer the
           // bound above gave up on and for a forced stop; idle keep-alive sockets close normally.
-          const closed = new Promise<void>((resolve) => server.close(() => resolve()));
-          if (forced || !flushed) server.closeAllConnections();
+          // Arm the force signal before the listener starts closing: a force that arrives while
+          // the socket drain is parked must reset the remaining connections, not wait behind them.
+          let stopListener = (): void => server.closeAllConnections();
+          const forcedNow = stop.then(() => {
+            stopListener();
+            return "forced" as const;
+          });
+          const closed = new Promise<void>((resolve) =>
+            server.close(() => {
+              resolve();
+            }),
+          );
+          if (forced || !flushed) stopListener();
           else server.closeIdleConnections();
-          await closed;
+          const outcome = await Promise.race([closed.then(() => "closed" as const), forcedNow]);
+          // A force that lands during the wait still has to break the listener's last sockets.
+          if (outcome === "forced") {
+            stopListener();
+            await closed;
+          }
+          stopListener = () => undefined;
         } catch (cause) {
           // A refusal or a failed drain leaves the hub as it was, still reachable.
           closing = false;

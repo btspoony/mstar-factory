@@ -687,6 +687,32 @@ describe("hub server", () => {
     await vi.waitFor(() => expect(deps.store.listCells()).toHaveLength(1));
   });
 
+  it("settles a forced close while the listener close is still parked", async () => {
+    // An accepted request whose body never arrives keeps its socket active, so `server.close()`
+    // waits on it. Without the force race the final listener stage would inherit that wait.
+    const { server } = await startHub();
+    const socket = new Socket();
+    socket.on("data", () => undefined);
+
+    try {
+      await new Promise<void>((settle) => socket.connect(server.port, "127.0.0.1", settle));
+      socket.write(
+        "POST /factories HTTP/1.1\r\nhost: 127.0.0.1\r\nconnection: keep-alive\r\n" +
+          "content-type: application/json\r\ncontent-length: 100\r\n\r\n{",
+      );
+      // One turn for the server to accept it; the request stays open, so the listener cannot drain.
+      await new Promise((settle) => setTimeout(settle, 20));
+
+      const graceful = server.close().catch(() => undefined);
+      await new Promise((settle) => setTimeout(settle, 20));
+      // The force must reach the listener wait, not merely join it.
+      await expect(server.close(true)).resolves.toBeUndefined();
+      await graceful;
+    } finally {
+      socket.destroy();
+    }
+  });
+
   it("bounds the wait for a peer that stops reading", async () => {
     // A tiny drain bound keeps the test fast; the shipped default is 5 s.
     const { server, deps } = await startHub(0, undefined, { closeDrainTimeoutMs: 50 });
