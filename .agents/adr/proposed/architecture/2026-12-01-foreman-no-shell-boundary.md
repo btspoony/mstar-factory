@@ -1,0 +1,45 @@
+# ADR: Enforcing "the foreman never merges main" with three layers
+
+Status: proposed — awaiting Phase 0 confirmation that a single-row `disabled: true` closes each `sdk-app` tool row on the pinned dsh version
+Depends on: proposed/architecture/2026-12-01-foreman-tool-carrier.md
+Date: 2026-12-01
+
+## Problem
+
+`git merge` is a command, not a tool. In dsh, as long as `tool-bash` is mounted the model can run it, and the default sandbox policy is `workspace-write`, which allows writing `.git`. The PRD's L3 persona says the foreman's tool set physically lacks `edit_file` and `git merge main`; `edit_file` is not a dsh tool at all (the real file-writing set is `write`, `edit`, `apply_patch`), and "lacks `git merge main`" names a command rather than a mountable unit. The property survives; the mechanism has to be factory-built.
+
+Without a decision the boundary is a sentence in a prompt, and it cannot be retrofitted after Phase 0: every later feature would assume the foreman has a shell.
+
+The embedding decision added a second reason this needs three layers instead of one. The foreman has two profiles (`proposed/architecture/2026-12-01-foreman-dsh-embedding-channel.md`) and they do not share a tool baseline: the `headless` bundle adds no tool rows to base, while the `sdk-app` bundle adds eighteen, including `tool-plugin-manager` (explicitly re-enabled; can install plugins, i.e. rewrite its own boundary), `tool-cordis` (reads runtime API), `tool-schedule` (self wake-ups), `tool-ask-user` and `mcp-manager`. On the SDK side the `workspace-write` root is also movable from inside a session (`session/working-directory/set`), which headless cannot do.
+
+## Proposal
+
+L3 is three verifiable layers; no single layer is trusted alone.
+
+1. **Tool absence.** The foreman profiles mount no shell and no file writer: no `tool-bash`, `tool-pwsh`, `tool-fs`, `tool-fs-search`, `tool-subagent*`, `tool-workflow`, `tool-terminal`, `tool-cordis`. Every local action goes through the ten controlled tools (`proposed/architecture/2026-12-01-foreman-tool-carrier.md`); none of them is git. On the `sdk` side every `sdk-app` addition is closed row by row (`tool-plugin-manager`, `tool-cordis`, `tool-schedule`, `tool-document`, `tool-ask-user`, `mcp-manager`, and the rest).
+2. **Sandbox boundary.** `workspaceRoot` is the factory directory; the evidence directory never appears in `additionalWritableRoots`, and the headless channel is never launched with `--add-dir` on it. On the `sdk` channel the factory never calls `setWorkingDirectory` — a discipline, since the protocol allows it.
+3. **External gate.** Merge and push are performed only by the deterministic gate process after `READY_TO_SHIP`, never by a model-driven session. A foreman asked to "merge main" answers with `escalate_to_human`.
+
+The assertion runs **once per profile**: `--dump-config` of `foreman-headless` and of `foreman-sdk` are each compared against their own snapshot at start (`proposed/process/2026-12-01-dsh-version-pin-and-composition-assert.md`). Asserting one profile does not cover the other.
+
+## Alternatives considered
+
+- **`bash` behind a factory-written `git` wrapper that refuses merge/push/fetch**, with the workspace root narrowed. Keeps local read-only probing, but relies on the wrapper being complete and on `eval` not escaping it. Rejected: the boundary becomes a program that must be proven, instead of a row that can be asserted absent.
+- **`bash` plus git hooks (`pre-merge-commit`, `pre-receive`) plus an approval `ask`.** Hooks are per-clone and bypassable; the weakest option. Rejected.
+- **A read-only `repo_probe` controlled tool** for local file inspection beyond the Notepad. Not adopted: the foreman orchestrates, the in-cell agent reads code. If a confirmed need appears, it becomes a read-only controlled tool, never a shell.
+- **Single assertion on the `headless` profile only.** Cheaper, but leaves the SDK channel's eighteen extra rows unchecked, which is where the self-modifying rows live. Rejected.
+
+## Acceptance criteria
+
+- `--dump-config` of **both** foreman profiles shows none of the L3 tool rows, and the `sdk` profile shows every `sdk-app` addition closed; both are asserted at start and the pinned-version test passes on each.
+- A foreman turn asked to "merge main" in either channel answers with an `escalate_to_human` call, and `git reflog refs/heads/main` in every mounted repository is unchanged across the turn.
+- The evidence directory is outside every writable root in both profiles' sandbox policy lines; neither profile nor any launch carries `--add-dir` on it.
+- No factory code path calls `setWorkingDirectory` on the foreman SDK session (static check over the factory source).
+- No `merge`/`push` intent is ever written to `factory_intent_log` by a foreman turn; merge intents carry the gate process's identity only.
+- Discipline carrier: layers 1 and 2 are asserted mechanisms; layer 3 and the `setWorkingDirectory` abstention are factory disciplines, carried by the gate process being the only holder of push credentials and by the static check above.
+
+## Risks
+
+- No shell means the foreman cannot read the repository directly; it depends on what the tools and the Notepad expose. Accepted by design.
+- A single upstream row rename turns "physically absent" back into "physically present" with no factory-side change. Borne by the per-profile start assertion.
+- A late tool arriving on the SDK channel could re-open the surface; borne by the readiness gate in the tool carrier decision, which refuses a turn rather than running with a partial surface.
