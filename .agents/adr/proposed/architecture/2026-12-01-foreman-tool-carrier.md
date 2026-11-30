@@ -1,0 +1,50 @@
+# ADR: Carrier for the ten controlled foreman tools
+
+Status: proposed — awaiting Phase 0 measurement of the factory MCP server handshake cost and of first-turn tool visibility under a delayed server
+Depends on: proposed/architecture/2026-12-01-foreman-dsh-embedding-channel.md
+Date: 2026-12-01
+
+## Problem
+
+The PRD lists ten foreman tools (`notepad_update` … `order_mark_ready_to_ship`) with names and semantics but no carrier. The carrier decides the blast radius of every dsh upgrade and whether "a tool is executing" is observable from the factory process. The embedding decision (`proposed/architecture/2026-12-01-foreman-dsh-embedding-channel.md`) made this harder in one specific way: the same ten tools must be reachable from both dsh channels, `sdk` and `headless`, and from `deterministic`, and their readiness behaviour differs.
+
+- `mcp-client` rows are identical in both dsh channels (one row per server, `stdio` or Streamable HTTP, tools named `mcp__<serverName>__<tool>`), so one MCP server serves both.
+- Readiness is not identical. `headless` awaits the loader before reading its task, so a server that connects during composition contributes its tools to the first turn. `sdk` waits only `startupWaitMs` (5000 ms in the shipped `sdk-app` bundle) during `initialize` and then succeeds anyway, admitting late servers "when they connect" (`@deepseek-ai/dsh-sdk-server` README). The first turn of an SDK session can therefore run without the factory's tools.
+- `deterministic` has no tool surface at all: the model returns JSON and nothing can call a tool on its behalf.
+
+Without a decision, L3 — "the foreman acts only through ten controlled tools" — depends on dsh internals that move on an rc line, and a foreman that cannot see `notepad_update` on its first SDK turn improvises. Deterministic state ("the tool ran") must come from a message the factory process receives, not from the model's narration.
+
+## Proposal
+
+Carry the ten tools in one factory-owned MCP server over `stdio`, mounted by one `mcp-client` row in both foreman profiles, and make readiness an explicit gate rather than a hope.
+
+- Both foreman profiles mount the same `mcp-client` row with `serverName: factory`, `failOnStartupError: true` and an explicit `startupTimeoutMs`.
+- **Tools arrive on time or the turn does not start.** Late tools are not allowed on any channel. The `sdk` profile raises `sdk-jsonrpc-server.startupWaitMs` above the server's `startupTimeoutMs`, so `initialize` cannot succeed before the factory's tools are discoverable; `health()` asserts tool readiness, not process liveness, before the channel enters the routing table.
+- Every tool call is a message the factory process receives, so the intent log (`factory_intent_log`) is written by the server before any side effect, in every channel.
+- `deterministic` exposes the same ten operations as in-process functions from the same module: the factory translates the model's JSON decision into a function call. Each action's side effects exist exactly once.
+
+Approval policy is `never` on both dsh profiles, which removes the open question of whether dsh's approval chain covers MCP tools identically to native ones.
+
+## Alternatives considered
+
+- **cordis plugin (`@mstar-factory/dsh-foreman`), in-process.** Zero IPC, but it binds to dsh's plugin API on an rc line, so every upgrade forces a re-review, and it does not exist for the `deterministic` channel. Rejected.
+- **Hybrid: read-only tools via plugin, action tools via MCP.** Two carriers to maintain for no confirmed requirement. Rejected.
+- **Separate tool implementations for `deterministic`.** Simplest to write, but then the same action has two side-effect paths and the fallback's behaviour can drift from the primary's. Rejected; one module, two callers.
+- **Accept "answer first, tools later" on `sdk`.** Keeps the first SDK turn fast when the server is slow, but every foreman turn may produce an action, and an answer produced without tools may be wrong. Rejected: a bounded readiness wait is cheaper than a wrong first turn.
+
+## Acceptance criteria
+
+- A foreman turn in either dsh channel sees exactly `mcp__factory__*` and nothing else; `--dump-config` of both profiles shows the closed rows (`proposed/architecture/2026-12-01-foreman-no-shell-boundary.md`).
+- In the `sdk` channel, a factory MCP server delayed beyond `startupWaitMs` delays the first accepted turn instead of producing a tool-less one (Phase 0 test: server connects after 6 s; first turn's tool table is inspected).
+- An MCP server that fails to start blocks the channel (`failOnStartupError`) and raises `ESCALATE_ALARM`; no turn runs without the tool surface.
+- The ten tool implementations exist once; the MCP server and the `deterministic` adapter call the same functions.
+- An action tool writes its intent to `factory_intent_log` before any side effect in every channel, and "the tool ran" is read from the server's own record, never from the model's text.
+- A dsh upgrade within the pinned version that changes no tool row requires no change to the MCP server.
+- Discipline carrier: the intent-log-before-side-effect ordering is a factory discipline, not a dsh guarantee; its acceptance test is the ordering assertion in the shared module.
+
+## Risks
+
+- `failOnStartupError: true` turns a slow factory MCP server into a boot failure. Intended: a tool-less foreman is worse than an alarm. The startup budget must exceed the factory's own cold path.
+- One MCP handshake per `headless` turn, and per `sdk` turn when degradation routes single-turn wakes there; unmeasured (Phase 0 must-test).
+- MCP tools register "as if native"; whether the approval chain covers them identically is unverified. Moot under `never`, which is one more reason to pin it.
+- `--patch` replaces a targeted row's whole `config` rather than merging, so a patch that touches the `mcp-client` row must carry its full config.
