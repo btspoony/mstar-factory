@@ -11,7 +11,14 @@ import { CHARTER_RELATIVE_PATH } from "./charter.js";
 import { landCell, type LandInput } from "./land.js";
 import { listLeases, openLeaseDb, type LeaseDb, type LeaseRecord } from "./lease.js";
 import { holdMount, listMounts, mountRepo, releaseMount, unmountRepo } from "./mount.js";
-import { branchFor, createWorktree, worktreePathFor } from "./worktree.js";
+import {
+  branchFor,
+  cleanWorktreeResidue,
+  createWorktree,
+  residueAt,
+  worktreePathFor,
+  worktreeRootFor,
+} from "./worktree.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -372,7 +379,8 @@ describe("landCell", () => {
     expect(listLeases(db, cell.id)).toEqual([]);
     expect(listMounts(db, repo)).toEqual([]);
     expect(existsSync(worktreePathFor(repo, cell.factoryId, cell.id))).toBe(false);
-    expect(await git(repo, ["branch", "--list", branchFor(cell.factoryId, cell.id)])).toBe("");
+    // Ruling: remove() deletes only the directory; the branch survives teardown.
+    expect(await git(repo, ["branch", "--list", branchFor(cell.factoryId, cell.id)])).not.toBe("");
     expect(await git(repo, ["worktree", "list", "--porcelain"])).not.toContain(".worktrees");
   }, 60_000);
 
@@ -460,8 +468,9 @@ describe("landCell", () => {
     }
   });
 
-  // Critical 4: reservations live as long as the worktree they were taken for.
-  it("keeps the leases and mount row when the worktree cannot be removed, and retries", async () => {
+  // Critical 4: reservations live as long as the worktree they were taken for. An unreadable
+  // directory is "present and unverifiable", so removal refuses and nothing is released.
+  it("keeps the leases and mount row when the worktree cannot be inspected, and retries", async () => {
     const repo = await newRepo();
     const db = await newDb();
     const cell = queuedCell("factory-1", "cell-1", repo);
@@ -472,23 +481,25 @@ describe("landCell", () => {
     const handle = result.value;
     const path = handle.worktree.path;
 
-    // Unlocked first, because git cannot resolve a worktree path that is already gone; the
-    // directory then disappears while its registration lives, so removal cannot verify ownership.
-    expect((await runGitFor(repo, ["worktree", "unlock", path])).ok).toBe(true);
-    await rm(path, { recursive: true, force: true });
-
+    // An unreadable parent makes stat(2) fail with EACCES: unverifiable, never "absent".
+    const parent = worktreeRootFor(repo, cell.factoryId);
+    await chmod(parent, 0o000);
     const blocked = await handle.destroy();
+    await chmod(parent, 0o755);
+
     expect(blocked.ok).toBe(false);
     if (!blocked.ok) expect(blocked.error.details["reason"]).toBe("destroy_incomplete");
     // The reservations outlive the worktree they were taken for.
     expect(listLeases(db, cell.id)).toHaveLength(2);
     expect(listMounts(db, repo)).toHaveLength(1);
+    expect(existsSync(path)).toBe(true);
 
-    // Clearing the stale registration is the recovery path: the retry then completes.
-    expect((await runGitFor(repo, ["worktree", "prune", "--expire", "now"])).ok).toBe(true);
+    // Once the directory is readable again the retry completes; the branch is left behind.
     expect((await handle.destroy()).ok).toBe(true);
+    expect(existsSync(path)).toBe(false);
     expect(listLeases(db, cell.id)).toEqual([]);
     expect(listMounts(db, repo)).toEqual([]);
+    expect(await git(repo, ["branch", "--list", handle.worktree.branch])).not.toBe("");
   });
 
   // R4 (2nd round): the directory exists with no registration. Removing it is not this call's
@@ -603,7 +614,8 @@ describe("landCell", () => {
 
     expect(destroyed.ok).toBe(true);
     expect(existsSync(handle.worktree.path)).toBe(false);
-    expect(await git(repo, ["branch", "--list", handle.worktree.branch])).toBe("");
+    // Ruling: teardown keeps the branch; only the operator path deletes it.
+    expect(await git(repo, ["branch", "--list", handle.worktree.branch])).not.toBe("");
     expect(listMounts(db, repo)).toEqual([]);
     expect(listLeases(db, cell.id)).toEqual([]);
   });
@@ -668,14 +680,47 @@ describe("worktree ownership", () => {
     expect((await winner.value.remove()).ok).toBe(true);
   });
 
+  // Ruling 2: an inspection that fails is "present and unverifiable", never "absent".
+  it("reports residue_unverifiable for a cell directory it cannot inspect", async () => {
+    const repo = await newRepo();
+    const factory = factoryId("factory-1");
+    const cell = cellId("cell-1");
+    const path = worktreePathFor(repo, factory, cell);
+
+    await mkdir(path, { recursive: true });
+    const parent = worktreeRootFor(repo, factory);
+    await chmod(parent, 0o000);
+    try {
+      const residue = await residueAt(repo, factory, cell);
+      expect(residue).toContain("residue_unverifiable");
+      // Refused, not silently absent: nothing may treat this as "nothing left".
+      const created = await createWorktree({ repo, factoryId: factory, cellId: cell, baseRef: "HEAD" });
+      expect(created.ok).toBe(false);
+    } finally {
+      await chmod(parent, 0o755);
+    }
+    expect(existsSync(path)).toBe(true);
+  });
+
+  it("reports residue_unverifiable when registrations or branches cannot be listed", async () => {
+    const factory = factoryId("factory-1");
+    const cell = cellId("cell-1");
+
+    // Not a repository: `git worktree list` and `git branch --list` both fail. A failed
+    // inspection must never read as "nothing left".
+    const residue = await residueAt(join(tmpdir(), "mstar-not-a-repo"), factory, cell);
+    expect(residue).toContain("residue_unverifiable");
+  });
+
   it("reports a pre-existing branch and directory as residue without deleting either", async () => {
     const repo = await newRepo();
     const factory = factoryId("factory-1");
     const cell = cellId("cell-1");
     const path = worktreePathFor(repo, factory, cell);
 
-    // Neither resource belongs to this process: a branch git did not create for it, and a
-    // directory squatting on the cell path.
+    // Neither resource belongs to this process: a real pre-existing branch on the cell's derived
+    // name, and a directory squatting on the cell path.
+    await git(repo, ["branch", branchFor(factory, cell), "HEAD"]);
     await mkdir(path, { recursive: true });
     await writeFile(join(path, "stray.txt"), "not ours\n");
 
@@ -685,6 +730,10 @@ describe("worktree ownership", () => {
 
     expect(existsSync(path)).toBe(true);
     expect(await git(repo, ["branch", "--list", branchFor(factory, cell)])).not.toBe("");
+    // The operator path is the only thing that may delete it, and only once the cell is cleared.
+    expect((await cleanWorktreeResidue({ repo, factoryId: factory, cellId: cell })).ok).toBe(true);
+    expect(existsSync(path)).toBe(false);
+    expect(await git(repo, ["branch", "--list", branchFor(factory, cell)])).toBe("");
   });
 });
 

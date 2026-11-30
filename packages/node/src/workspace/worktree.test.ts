@@ -72,7 +72,8 @@ describe("createWorktree", () => {
     const removed = await created.value.remove();
     expect(removed.ok).toBe(true);
     expect(existsSync(path)).toBe(false);
-    expect(await git(repo, ["branch", "--list", "factory/factory-1/cell-1"])).toBe("");
+    // The branch survives teardown: it is reused across attempts, so no handle may delete it.
+    expect(await git(repo, ["branch", "--list", "factory/factory-1/cell-1"])).not.toBe("");
   });
 
   it("refuses a second worktree for a landed cell and leaves the first intact", async () => {

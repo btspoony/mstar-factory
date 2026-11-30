@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { existsSync, realpathSync, statSync } from "node:fs";
+import { realpathSync, statSync } from "node:fs";
 import { rm } from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
 import { err, ok, type CellId, type FactoryId, type Result } from "../domain/index.js";
@@ -121,7 +121,8 @@ function pathState(path: string): PathState {
       identity: { dev: found.dev, ino: found.ino, birthtimeMs: found.birthtimeMs },
     };
   } catch (cause) {
-    // ENOENT is the worktree being gone; EACCES and friends mean this call cannot tell.
+    // Only ENOENT proves the directory is gone. EACCES, EPERM, EIO, EBUSY and anything else mean
+    // this process cannot inspect it, which is "present and unverifiable", never "absent".
     const code = (cause as { code?: unknown }).code;
     return code === "ENOENT" ? { kind: "absent" } : { kind: "unverifiable" };
   }
@@ -136,11 +137,11 @@ function sameIdentity(actual: PathIdentity, expected: PathIdentity): boolean {
 }
 
 /**
- * Removes the worktree only when the directory identity captured at creation still matches and
- * the registration still points at this branch; then the branch. The lock reason alone is not
- * proof — it repeats for every attempt on the same cell. An ownership fact that cannot be read is
- * a refusal, never an assumption. No repository-wide prune: another registration is never this
- * call's to drop.
+ * Removes the directory only, and only when the identity captured at creation still matches and
+ * the registration still points at this branch. The branch is never touched: `factory/<fid>/<cid>`
+ * is reused across attempts, so no handle can prove the branch it sees is the one it created.
+ * Branch removal belongs to `cleanWorktreeResidue`. An ownership fact that cannot be read is a
+ * refusal, never an assumption; no repository-wide prune.
  */
 async function removeOwned(
   repo: string,
@@ -184,7 +185,8 @@ async function removeOwned(
         detail: "registration_without_directory",
       });
     }
-    return deleteBranch(repo, branch);
+    // Nothing left to remove, and the branch is not this call's evidence to delete.
+    return ok(undefined);
   }
 
   const found = await registrationAt(repo, path);
@@ -225,8 +227,8 @@ async function removeOwned(
     }
   }
 
-  // Only reached after the directory is provably gone, so the branch has no user left.
-  return deleteBranch(repo, branch);
+  // The directory is provably gone. The branch stays: see this function's contract.
+  return ok(undefined);
 }
 
 
@@ -258,10 +260,13 @@ export function lockReasonFor(factoryId: FactoryId, cellId: CellId): string {
   return `mstar-factory:${factoryId}/${cellId}`;
 }
 
-/** True when `branch` exists in the repository; used only to describe debris, never to delete. */
-async function branchExists(repo: string, branch: string): Promise<boolean> {
+/** `absent` and `unverifiable` are different facts: a failed listing proves nothing. */
+type BranchState = "present" | "absent" | "unverifiable";
+
+async function branchState(repo: string, branch: string): Promise<BranchState> {
   const listed = await runGit(repo, ["branch", "--list", branch]);
-  return listed.ok && listed.stdout.trim() !== "";
+  if (!listed.ok) return "unverifiable";
+  return listed.stdout.trim() === "" ? "absent" : "present";
 }
 
 /**
@@ -274,22 +279,32 @@ export async function residueAt(
   cellId: CellId,
 ): Promise<string | undefined> {
   const path = worktreePathFor(repo, factoryId, cellId);
+  const branch = branchFor(factoryId, cellId);
   const found: string[] = [];
+
   const registration = await registrationAt(repo, path);
-  if (!registration.ok) return `worktree list failed: ${registration.error.message}`;
+  if (!registration.ok) return `residue_unverifiable: ${registration.error.message}`;
   if (registration.value !== undefined) found.push(`a registration at ${path}`);
-  if (existsSync(path)) found.push(`a directory at ${path}`);
-  if (await branchExists(repo, branchFor(factoryId, cellId))) {
-    found.push(`the branch ${branchFor(factoryId, cellId)}`);
-  }
+
+  // An inspection that fails is residue, not absence: treating it as absent would let a teardown
+  // release reservations under a directory nobody could read.
+  const state = pathState(path);
+  if (state.kind === "unverifiable") return `residue_unverifiable: ${path} cannot be inspected`;
+  if (state.kind === "present") found.push(`a directory at ${path}`);
+
+  const branches = await branchState(repo, branch);
+  if (branches === "unverifiable") return `residue_unverifiable: branch ${branch} cannot be listed`;
+  if (branches === "present") found.push(`the branch ${branch}`);
+
   return found.length === 0 ? undefined : found.join(", ");
 }
 
 /**
  * Operator path: clears everything at one cell's A-24 path — registration, directory and derived
  * branch. It is explicit and destructive by design, and it is the only way to clear debris that a
- * failed add left behind, because the process cannot prove it created any of it. Never called from
- * the normal landing/teardown flow.
+ * failed add left behind, because the process cannot prove it created any of it. It is also the
+ * only thing that deletes a branch, and only once the cell's directory is provably absent. Never
+ * called from the normal landing/teardown flow.
  */
 export async function cleanWorktreeResidue(input: {
   readonly repo: string;
@@ -315,13 +330,21 @@ export async function cleanWorktreeResidue(input: {
       });
     }
   }
-  if (existsSync(path)) await rm(path, { recursive: true, force: true });
-  if (existsSync(path)) {
+  const state = pathState(path);
+  if (state.kind === "unverifiable") {
+    return err("LANDING_FAILED", "operator cleanup cannot inspect the directory", {
+      reason: "residue_unverifiable",
+      path,
+    });
+  }
+  if (state.kind === "present") await rm(path, { recursive: true, force: true });
+  if (pathState(path).kind !== "absent") {
     return err("LANDING_FAILED", "operator cleanup could not remove the directory", {
       reason: "worktree_survived",
       path,
     });
   }
+  // A branch is only deletable here: explicitly asked for this cell, and its directory is gone.
   return deleteBranch(repo, branch);
 }
 
@@ -337,16 +360,24 @@ export async function createWorktree(
   const branch = branchFor(input.factoryId, input.cellId);
   const reason = lockReasonFor(input.factoryId, input.cellId);
 
+  // The branch is reused across attempts (teardown never deletes it), so an existing one is
+  // checked out rather than re-created. `-b` is only for a cell that never had a branch.
+  const existing = await branchState(repo, branch);
+  if (existing === "unverifiable") {
+    return err("LANDING_FAILED", "the cell's branch cannot be listed", {
+      reason: "branch_list_failed",
+      branch,
+    });
+  }
   const added = await runGit(repo, [
     "worktree",
     "add",
     "--lock",
     "--reason",
     reason,
-    "-b",
-    branch,
+    ...(existing === "present" ? [] : ["-b", branch]),
     path,
-    input.baseRef,
+    existing === "present" ? branch : input.baseRef,
   ]);
   if (!added.ok) {
     // Nothing is deleted here: this process cannot prove it created whatever a failed add left.
