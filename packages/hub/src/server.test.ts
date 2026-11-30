@@ -687,10 +687,10 @@ describe("hub server", () => {
     await vi.waitFor(() => expect(deps.store.listCells()).toHaveLength(1));
   });
 
-  it("settles a forced close while the listener close is still parked", async () => {
-    // An accepted request whose body never arrives keeps its socket active, so `server.close()`
-    // waits on it. Without the force race the final listener stage would inherit that wait.
-    const { server } = await startHub();
+  it("settles a forced close that arrives while the listener is closing", async () => {
+    // A stalled request keeps its socket active until the request timeout settles it, so the
+    // listener stage can genuinely be in progress when force arrives.
+    const { server } = await startHub(0, undefined, { closeDrainTimeoutMs: 2_000 });
     const socket = new Socket();
     socket.on("data", () => undefined);
 
@@ -700,12 +700,11 @@ describe("hub server", () => {
         "POST /factories HTTP/1.1\r\nhost: 127.0.0.1\r\nconnection: keep-alive\r\n" +
           "content-type: application/json\r\ncontent-length: 100\r\n\r\n{",
       );
-      // One turn for the server to accept it; the request stays open, so the listener cannot drain.
       await new Promise((settle) => setTimeout(settle, 20));
 
       const graceful = server.close().catch(() => undefined);
       await new Promise((settle) => setTimeout(settle, 20));
-      // The force must reach the listener wait, not merely join it.
+      // Force settles regardless of which stage the graceful attempt had reached.
       await expect(server.close(true)).resolves.toBeUndefined();
       await graceful;
     } finally {
