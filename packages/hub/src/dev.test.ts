@@ -122,15 +122,13 @@ describe("hub dev shutdown", () => {
   it("force-closes after repeated refusals so a stuck landing cannot block exit", async () => {
     const cleanup = ownSignals();
     const db = fakeDb();
-    const closes: (boolean | undefined)[] = [];
+    const closes: boolean[] = [];
     const server: ServerHandle = {
       port: 0,
       address: "127.0.0.1",
-      close: (force) => {
+      close: (force = false) => {
         closes.push(force);
-        return force === true
-          ? Promise.resolve()
-          : Promise.reject(new Error("HUB_PENDING_LANDINGS: f1/c1"));
+        return force ? Promise.resolve() : Promise.reject(new Error("HUB_PENDING_LANDINGS: f1/c1"));
       },
     };
     const exit = vi.fn();
@@ -139,8 +137,10 @@ describe("hub dev shutdown", () => {
       installShutdown(server, db, exit);
       for (let index = 0; index < 3; index += 1) process.emit("SIGTERM", "SIGTERM");
       await vi.waitFor(() => expect(exit).toHaveBeenCalledWith(0));
-      // Two refusals, then the forced close: the operator always has a way to stop the Hub.
-      expect(closes).toEqual([undefined, undefined, true]);
+      // Two refusals, then the forced close: the operator always has a way to stop the Hub, and
+      // the lease handle still closes through `stop`.
+      expect(closes).toEqual([false, false, true]);
+      expect(db.closed()).toBe(true);
     } finally {
       cleanup();
     }

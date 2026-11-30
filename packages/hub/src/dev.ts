@@ -14,15 +14,19 @@ const inFlight = new WeakSet<object>();
  * Stops the Hub. `server.close()` refuses while a pending landing is retained, and the Hub keeps
  * serving so that landing stays retryable; `false` says nothing was closed and another attempt
  * (including a later signal) is meaningful.
+ *
+ * `force` ends the Hub regardless: the lease handle is closed here either way, so the plan's
+ * "no `db.close()` on a forced exit" applies to the process, not to this function.
  */
 export async function stop(
   server: Pick<ServerHandle, "close">,
   db: Pick<LeaseDb, "close">,
+  force = false,
 ): Promise<boolean> {
   if (inFlight.has(server)) return false;
   inFlight.add(server);
   try {
-    await server.close();
+    await server.close(force);
   } catch (cause) {
     console.error(
       `hub: shutdown refused, still serving: ${cause instanceof Error ? cause.message : String(cause)}`,
@@ -61,8 +65,9 @@ export function installShutdown(
   const onSignal = (): void => {
     queue = queue.then(async () => {
       // Repeated refusals end the Hub forcibly: the retained handle cannot be recovered here.
+      // The DB still closes through `stop`, so the exit leaves no handle to the OS.
       if (refused >= 2) {
-        await server.close(true);
+        await stop(server, db, true);
         exit(0);
         return;
       }

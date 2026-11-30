@@ -474,6 +474,10 @@ export function startServer(input: { port: number; deps: HubDeps }): Promise<Ser
   /** One shared drain signal: every caller awaits the same promise, so none can lose its wake-up. */
   let drainWaiter: { promise: Promise<void>; resolve: () => void } | undefined;
   let attempt: Promise<void> | undefined;
+  /** Set by a `close(true)` that arrives during a graceful attempt; the attempt then abandons it. */
+  let forced = false;
+  /** Resolves as soon as `forced` is set, so a waiting step stops waiting. */
+  let escalate: (() => void) | undefined;
   let closing = false;
 
   const track = (res: ServerResponse): void => {
@@ -502,8 +506,11 @@ export function startServer(input: { port: number; deps: HubDeps }): Promise<Ser
     return drainWaiter.promise;
   };
 
-  /** The drain, bounded: a peer that never reads cannot pin shutdown forever. */
-  const drainedOrTimeout = async (timeoutMs: number): Promise<boolean> => {
+  /** The drain, bounded, and abandoned the moment the attempt is escalated to force. */
+  const drainedOrTimeout = async (
+    timeoutMs: number,
+    stop: Promise<"forced">,
+  ): Promise<boolean> => {
     const pending = drained();
     let timer: NodeJS.Timeout | undefined;
     const timed = new Promise<"timeout">((resolve) => {
@@ -511,7 +518,8 @@ export function startServer(input: { port: number; deps: HubDeps }): Promise<Ser
       timer.unref();
     });
     try {
-      return (await Promise.race([pending.then(() => "drained" as const), timed])) === "drained";
+      const outcome = await Promise.race([pending.then(() => "drained" as const), timed, stop]);
+      return outcome === "drained";
     } finally {
       if (timer !== undefined) clearTimeout(timer);
     }
@@ -546,7 +554,13 @@ export function startServer(input: { port: number; deps: HubDeps }): Promise<Ser
     server.headersTimeout = 5_000;
     server.listen(input.port, "127.0.0.1", () => {
       const { port, address } = server.address() as AddressInfo;
-      const shutdown = async (force: boolean): Promise<void> => {
+      /** One shutdown, graceful or forced; a later `close(true)` upgrades a graceful one in place. */
+      const shutdown = async (): Promise<void> => {
+        // Resolved by a later `close(true)`: every wait below abandons itself when it settles.
+        const stop = new Promise<"forced">((resolve) => {
+          escalate = () => resolve("forced");
+          if (forced) resolve("forced");
+        });
         // Checked first for a fast, informative refusal, and again after the drain: an accepted
         // landing can fail while closing and register a handle no earlier check could see.
         const refuse = (): never => {
@@ -554,46 +568,56 @@ export function startServer(input: { port: number; deps: HubDeps }): Promise<Ser
         };
         closing = true;
         try {
-          if (!force) {
+          if (!forced) {
             // Accepted requests finish — including any landing they are still running — so their
-            // outcome, pending entries included, is settled before shutdown is judged.
-            await Promise.all(inflight);
+            // outcome, pending entries included, is settled before shutdown is judged. A force
+            // that arrives meanwhile abandons this wait: it exists to stop, not to wait.
+            await Promise.race([Promise.all(inflight), stop]);
+          }
+          let flushed = false;
+          if (!forced) {
             // Then their responses: `res.end()` only queues bytes, and destroying the socket here
             // would truncate a result the caller has already committed to. The bound is the
             // truncation rule: a peer silent this long has already lost the response.
-            const flushed = await drainedOrTimeout(
+            flushed = await drainedOrTimeout(
               deps.closeDrainTimeoutMs ?? CLOSE_DRAIN_TIMEOUT_MS,
+              stop,
             );
-            if (pending.size > 0) {
-              // Nothing is closed yet: stay serving so `POST …/retry` can still finish the cleanup.
-              closing = false;
-              refuse();
-            }
-            // Every response that could finish has finished. A reset here is only for the peer the
-            // bound above gave up on; idle keep-alive sockets are released by `server.close()`.
-            const closed = new Promise<void>((resolve) => server.close(() => resolve()));
-            if (!flushed) server.closeAllConnections();
-            else server.closeIdleConnections();
-            await closed;
-            return;
           }
+          if (!forced && pending.size > 0) {
+            // Nothing is closed yet: stay serving so `POST …/retry` can still finish the cleanup.
+            closing = false;
+            refuse();
+          }
+          // Every response that could finish has finished. A reset here is only for the peer the
+          // bound above gave up on and for a forced stop; idle keep-alive sockets close normally.
           const closed = new Promise<void>((resolve) => server.close(() => resolve()));
-          server.closeAllConnections();
+          if (forced || !flushed) server.closeAllConnections();
+          else server.closeIdleConnections();
           await closed;
         } catch (cause) {
           // A refusal or a failed drain leaves the hub as it was, still reachable.
           closing = false;
           throw cause;
+        } finally {
+          escalate = undefined;
         }
       };
 
       const close = (force = false): Promise<void> => {
+        if (force) {
+          // Whatever is running, or whatever starts next, is now a forced stop.
+          forced = true;
+          escalate?.();
+        }
         // One attempt shared by every caller: an overlapping call must settle with the same outcome
-        // instead of racing for the drain's wake-up.
+        // instead of racing for the drain's wake-up. A later graceful call simply awaits a forced
+        // attempt — the stronger request wins.
         if (attempt === undefined) {
-          attempt = shutdown(force).catch((cause: unknown) => {
+          attempt = shutdown().catch((cause: unknown) => {
             // A refusal is retryable: drop the attempt so the next call starts a fresh one.
             attempt = undefined;
+            forced = false;
             throw cause;
           });
         }

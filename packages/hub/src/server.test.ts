@@ -6,7 +6,7 @@ import { Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { cellId, factoryId, type Cell, type Factory } from "@mstar-factory/node";
 import { acquireLease, listLeases, openLeaseDb, type LeaseDb } from "@mstar-factory/node/src/workspace/lease.js";
 import { worktreePathFor } from "@mstar-factory/node/src/workspace/worktree.js";
@@ -23,6 +23,10 @@ const dbs: LeaseDb[] = [];
 const openedDbs = new WeakSet<LeaseDb>();
 const healers: (() => void)[] = [];
 const started: Hub[] = [];
+/** Barriers a test holds; released in teardown even when its assertions fail. */
+const barriers: (() => void)[] = [];
+/** Work the fixture started and must see settle before it closes dependencies. */
+const work: Promise<unknown>[] = [];
 
 async function git(cwd: string, args: readonly string[]): Promise<string> {
   const { stdout } = await execFileAsync("git", ["-C", cwd, ...args]);
@@ -58,6 +62,8 @@ afterEach(async () => {
   // force-close each server (which skips the pending-landing refusal and resets sockets), then
   // close its DB and remove its directories. One failure never skips the rest.
   for (const heal of healers.splice(0).reverse()) heal();
+  // Release test-owned barriers first: a parked landing must never leave the fixture wedged.
+  for (const release of barriers.splice(0)) release();
   const failures: unknown[] = [];
   for (const hub of started.splice(0)) {
     try {
@@ -66,6 +72,9 @@ afterEach(async () => {
       failures.push(cause);
     }
   }
+  // Forced close resets sockets but does not join a running landing; wait for it before the DB.
+  const startedWork = await Promise.allSettled(work.splice(0));
+  for (const outcome of startedWork) if (outcome.status === "rejected") failures.push(outcome.reason);
   for (const db of dbs.splice(0)) {
     // Identity check: teardown only ever closes a handle this fixture opened, never a wrapper.
     if (!openedDbs.has(db) || !db.connection.isOpen) continue;
@@ -101,12 +110,16 @@ function barrier(): { beforeLand: () => Promise<void>; release: () => void; ente
   const entered = new Promise<void>((resolve) => {
     enter = resolve;
   });
+  barriers.push(release);
   return {
     beforeLand: () => {
       enter();
       return held;
     },
-    release,
+    release: () => {
+      release();
+      barriers.splice(barriers.indexOf(release), 1);
+    },
     entered,
   };
 }
@@ -466,6 +479,7 @@ describe("hub server", () => {
 
     // No await: the landing is parked at the barrier when close() starts, so it cannot finish first.
     const request = createCell(base, factory.id, { repo, charterText: "# charter\n" });
+    work.push(request);
     await gate.entered;
     const closing = server.close();
     gate.release();
@@ -594,6 +608,7 @@ describe("hub server", () => {
     const factory = await createFactory(base);
 
     const pending = createCell(base, factory.id, { repo, charterText: "# charter\n" });
+    work.push(pending);
     // The landing is parked at the barrier, so nothing about it can finish behind our back.
     await gate.entered;
 
@@ -634,6 +649,42 @@ describe("hub server", () => {
 
     await expect(Promise.all([first, second])).resolves.toEqual([undefined, undefined]);
     expect((await pending).status).toBe(201);
+  });
+
+  it("upgrades a blocked graceful close when a caller forces it", async () => {
+    const gate = barrier();
+    const { server, base, deps } = await startHub(0, undefined, { beforeLand: gate.beforeLand });
+    const repo = await newRepo();
+    const factory = await createFactory(base);
+
+    // A forced stop resets this request's socket, so its response may never arrive; teardown only
+    // needs it to finish, not to succeed.
+    const request = createCell(base, factory.id, { repo, charterText: "# charter\n" }).catch(
+      () => undefined,
+    );
+    work.push(request);
+    await gate.entered;
+
+    // A starts a graceful close that is provably blocked on the parked landing.
+    let gracefulSettled = false;
+    const graceful = server.close().then(() => {
+      gracefulSettled = true;
+    });
+    await Promise.resolve();
+    expect(gracefulSettled).toBe(false);
+
+    // B forces. It must not join the blocked attempt passively: the drain is abandoned and the
+    // stop completes while the landing is still exactly where the test parked it.
+    await server.close(true);
+    expect(gracefulSettled).toBe(true);
+    await graceful;
+
+    // The parked landing was not silently dropped: releasing it lets the work finish, and its
+    // outcome is still applied to the store (a destroyed socket does not cancel the mutation).
+    gate.release();
+    await request;
+    // The parked landing was not cancelled: it ran to completion and its result is in the store.
+    await vi.waitFor(() => expect(deps.store.listCells()).toHaveLength(1));
   });
 
   it("bounds the wait for a peer that stops reading", async () => {
