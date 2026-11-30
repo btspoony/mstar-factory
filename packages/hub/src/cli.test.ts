@@ -1,0 +1,190 @@
+import { execFile } from "node:child_process";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { promisify } from "node:util";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { openLeaseDb, type LeaseDb } from "@mstar-factory/node/src/workspace/lease.js";
+import { createBus } from "./bus.js";
+import { cli } from "./cli.js";
+import { startServer, type ServerHandle } from "./server.js";
+import { createStore } from "./store.js";
+
+const execFileAsync = promisify(execFile);
+
+const repos: string[] = [];
+const stateDirs: string[] = [];
+const dbs: LeaseDb[] = [];
+const started: ServerHandle[] = [];
+const files: string[] = [];
+
+async function git(cwd: string, args: readonly string[]): Promise<void> {
+  await execFileAsync("git", ["-C", cwd, ...args]);
+}
+
+/** A real repository with one commit and `ignore` as its `.gitignore` body. */
+async function newRepo(ignore = ".mstar/\n"): Promise<string> {
+  const repo = await mkdtemp(join(tmpdir(), "mstar-cli-repo-"));
+  repos.push(repo);
+  await git(repo, ["init", "-q", "-b", "main"]);
+  await git(repo, ["config", "user.email", "test@example.com"]);
+  await git(repo, ["config", "user.name", "Test"]);
+  await git(repo, ["config", "core.excludesFile", join(tmpdir(), "mstar-cli-no-excludes")]);
+  await git(repo, ["config", "core.hooksPath", join(repo, ".git", "no-hooks")]);
+  await writeFile(join(repo, ".gitignore"), ignore);
+  await git(repo, ["add", "-A"]);
+  await git(repo, ["commit", "-q", "-m", "init"]);
+  return repo;
+}
+
+async function newFile(name: string, content: string): Promise<string> {
+  const dir = await mkdtemp(join(tmpdir(), "mstar-cli-file-"));
+  files.push(dir);
+  const path = join(dir, name);
+  await writeFile(path, content);
+  return path;
+}
+
+/** A hub on an ephemeral port, wired the way `dev.ts` wires it. */
+async function startHub(): Promise<number> {
+  const stateDir = await mkdtemp(join(tmpdir(), "mstar-cli-state-"));
+  stateDirs.push(stateDir);
+  const db = openLeaseDb(stateDir);
+  dbs.push(db);
+  const server = await startServer({
+    port: 0,
+    deps: { store: createStore(), bus: createBus(), db, slotCap: 3, ttlMs: 60_000 },
+  });
+  started.push(server);
+  return server.port;
+}
+
+/** Runs the CLI and returns its exit code with everything it printed as one JSON value. */
+async function run(argv: readonly string[]): Promise<{ code: number; body: unknown; raw: string }> {
+  let raw = "";
+  const code = await cli(argv, (text) => {
+    raw += text;
+  });
+  return { code, raw, body: JSON.parse(raw) };
+}
+
+afterEach(async () => {
+  for (const server of started.splice(0)) await server.close();
+  for (const db of dbs.splice(0)) db.close();
+  await Promise.all(stateDirs.splice(0).map((dir) => rm(dir, { recursive: true, force: true })));
+  await Promise.all(files.splice(0).map((dir) => rm(dir, { recursive: true, force: true })));
+  await Promise.all(
+    repos.splice(0).flatMap((repo) => [
+      rm(repo, { recursive: true, force: true }),
+      rm(`${repo}.worktrees`, { recursive: true, force: true }),
+    ]),
+  );
+});
+
+// The bodies come from our own server; each reader checks the field it then reads.
+function record(value: unknown): Record<string, unknown> {
+  if (typeof value !== "object" || value === null) throw new Error("body is not an object");
+  return value as Record<string, unknown>;
+}
+
+function errorCodeOf(body: unknown): string {
+  const error = record(record(body)["error"]);
+  if (typeof error["code"] !== "string") throw new Error("body is not a domain error");
+  return error["code"];
+}
+
+describe("hub cli", () => {
+  it("creates a factory and prints it as one JSON object", async () => {
+    const port = await startHub();
+
+    const factory = await run(["factory", "create", "acme", "--port", String(port)]);
+    expect(factory.code).toBe(0);
+    const body = record(factory.body);
+    expect(body["name"]).toBe("acme");
+    expect(typeof body["id"]).toBe("string");
+
+    const status = await run(["status", "--port", String(port)]);
+    expect(status.code).toBe(0);
+    const listed = record(status.body);
+    expect(listed["factories"]).toEqual([factory.body]);
+    expect(listed["cells"]).toEqual([]);
+    expect(listed["pending"]).toEqual([]);
+  });
+
+  it("creates a cell from a charter file and prints the READY cell", async () => {
+    const port = await startHub();
+    const repo = await newRepo();
+    const charter = await newFile("charter.md", "# charter\n");
+
+    const factory = await run(["factory", "create", "acme", "--port", String(port)]);
+    const factoryId = record(factory.body)["id"] as string;
+
+    const cell = await run([
+      "cell",
+      "create",
+      factoryId,
+      "--repo",
+      repo,
+      "--charter",
+      charter,
+      "--port",
+      String(port),
+    ]);
+
+    expect(cell.code).toBe(0);
+    const body = record(cell.body);
+    expect(body["state"]).toBe("READY");
+    expect(body["factoryId"]).toBe(factoryId);
+
+    const status = await run(["status", "--port", String(port)]);
+    const listed = record(status.body);
+    expect(listed["factories"]).toEqual([factory.body]);
+    expect(listed["cells"]).toEqual([cell.body]);
+  });
+
+  it("prints the usage line and sends nothing when --charter is missing", async () => {
+    const port = await startHub();
+    const fetchSpy = vi.spyOn(globalThis, "fetch");
+
+    const refused = await cli(
+      ["cell", "create", "f1", "--repo", "/tmp", "--port", String(port)],
+      () => undefined,
+    );
+
+    expect(refused).toBe(2);
+    expect(fetchSpy).not.toHaveBeenCalled();
+    fetchSpy.mockRestore();
+
+    let raw = "";
+    const printed = await cli(["cell", "create", "f1", "--repo", "/tmp"], (text) => {
+      raw += text;
+    });
+    expect(printed).toBe(2);
+    expect(raw).toContain("usage: hub factory create");
+  });
+
+  it("exits 1 with the domain error when the landing is refused", async () => {
+    const port = await startHub();
+    // A repo that does not ignore .mstar/ cannot receive a charter, so the landing is refused.
+    const repo = await newRepo("");
+    const charter = await newFile("charter.md", "# charter\n");
+
+    const factory = await run(["factory", "create", "acme", "--port", String(port)]);
+    const factoryId = record(factory.body)["id"] as string;
+
+    const refused = await run([
+      "cell",
+      "create",
+      factoryId,
+      "--repo",
+      repo,
+      "--charter",
+      charter,
+      "--port",
+      String(port),
+    ]);
+
+    expect(refused.code).toBe(1);
+    expect(errorCodeOf(refused.body)).toBe("LANDING_FAILED");
+  });
+});
