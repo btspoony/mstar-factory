@@ -4,8 +4,18 @@
   "private": true,
   "type": "module",
   "main": "src/index.ts",
+  "bin": {
+    "hub": "src/cli.ts"
+  },
+  "dependencies": {
+    "@mstar-factory/node": "workspace:*"
+  },
   "scripts": {
+    "dev": "vite-node --script src/dev.ts",
     "typecheck": "tsc --noEmit",
     "test": "vitest run --passWithNoTests"
+  },
+  "devDependencies": {
+    "vite-node": "3.2.4"
   }
 }

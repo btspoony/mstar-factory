@@ -5,6 +5,7 @@
     "node": ">=24.22.3"
   },
   "scripts": {
+    "dev": "pnpm --filter @mstar-factory/hub dev",
     "typecheck": "pnpm -r typecheck",
     "test": "pnpm -r test",
     "lint": "oxlint packages apps"
