@@ -1,0 +1,31 @@
+export type DomainErrorCode =
+  | "INVALID_TRANSITION"
+  | "TAKEOVER_GUARD"
+  | "SLEEP_PRECONDITION"
+  | "CHARTER_INVALID"
+  | "LEASE_REFUSED"
+  | "LANDING_FAILED"
+  | "PORT_FAILURE"
+  | "NOT_FOUND";
+
+export interface DomainError {
+  readonly code: DomainErrorCode;
+  readonly message: string;
+  readonly details: Readonly<Record<string, unknown>>;
+}
+
+export type Result<T, E = DomainError> =
+  | { readonly ok: true; readonly value: T }
+  | { readonly ok: false; readonly error: E };
+
+export function ok<T>(value: T): Result<T> {
+  return { ok: true, value };
+}
+
+export function err(
+  code: DomainErrorCode,
+  message: string,
+  details: Record<string, unknown> = {},
+): Result<never> {
+  return { ok: false, error: { code, message, details } };
+}
