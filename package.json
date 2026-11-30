@@ -7,9 +7,10 @@
   "scripts": {
     "typecheck": "pnpm -r typecheck",
     "test": "pnpm -r test",
-    "lint": "pnpm -r lint"
+    "lint": "oxlint packages apps"
   },
   "devDependencies": {
+    "oxlint": "^1.95.0",
     "typescript": "^5.9.0",
     "vitest": "^3.2.0"
   }
