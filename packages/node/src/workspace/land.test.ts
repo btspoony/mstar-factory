@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { existsSync } from "node:fs";
-import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { promisify } from "node:util";
@@ -382,6 +382,36 @@ describe("landCell", () => {
     // Ruling: remove() deletes only the directory; the branch survives teardown.
     expect(await git(repo, ["branch", "--list", branchFor(cell.factoryId, cell.id)])).not.toBe("");
     expect(await git(repo, ["worktree", "list", "--porcelain"])).not.toContain(".worktrees");
+  }, 60_000);
+
+  // A-14 fail-closed: a lockfile that cannot be inspected must refuse the landing, never skip
+  // the install and reach READY. A committed symlink loop is a real, checkout-surviving ELOOP.
+  it("refuses the landing when the lockfile cannot be inspected, keeping its reservations", async () => {
+    const repo = await newRepo({ files: { "pnpm-lock.yaml": "lockfileVersion: '9.0'\n" } });
+    // Replace the lockfile with a self-referential symlink and commit it, so the worktree checks
+    // out an ELOOP at that path rather than a readable file.
+    await rm(join(repo, "pnpm-lock.yaml"));
+    await symlink("pnpm-lock.yaml", join(repo, "pnpm-lock.yaml"));
+    await git(repo, ["add", "-A"]);
+    await git(repo, ["commit", "-qm", "loop"]);
+
+    const db = await newDb();
+    const cell = queuedCell("factory-1", "cell-1", repo);
+
+    const result = await land(db, cell, { basePort: 3_000, portCount: 10 });
+
+    expect(result.ok).toBe(false);
+    if (result.ok) return;
+    expect(result.error.code).toBe("LANDING_FAILED");
+    expect(result.error.details["reason"]).toBe("install_unverifiable");
+    const failed = result.error.details["cell"] as Cell;
+    expect(failed.state).toBe("CELL_SETUP_FAILED");
+    expect(failed.failureReason).toBe("install_unverifiable");
+
+    // No reservation outlives the refusal, and nothing of the failed cell is left behind.
+    expect(listLeases(db, cell.id)).toEqual([]);
+    expect(listMounts(db, repo)).toEqual([]);
+    expect(existsSync(worktreePathFor(repo, cell.factoryId, cell.id))).toBe(false);
   }, 60_000);
 
   it("refuses a cell that is not QUEUED and releases the lease it took", async () => {

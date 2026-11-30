@@ -108,12 +108,12 @@ interface PathIdentity {
 }
 
 /** `absent` and `unverifiable` are different facts: only the first may be treated as gone. */
-type PathState =
+export type PathState =
   | { readonly kind: "present"; readonly identity: PathIdentity }
   | { readonly kind: "absent" }
   | { readonly kind: "unverifiable" };
 
-function pathState(path: string): PathState {
+export function pathState(path: string): PathState {
   try {
     const found = statSync(path);
     return {

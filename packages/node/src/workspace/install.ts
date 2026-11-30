@@ -1,7 +1,7 @@
 import { execFile } from "node:child_process";
-import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { err, ok, type Result } from "../domain/index.js";
+import { pathState } from "./worktree.js";
 
 /** A-14: what the per-worktree install actually did; `ran: false` means no lockfile was present. */
 export interface SetupEvidence {
@@ -38,13 +38,33 @@ function installEnv(options: ProvisionOptions): NodeJS.ProcessEnv {
   return env;
 }
 
+/**
+ * A-14: whether a lockfile must be installed. `absent` legitimately skips the install; `unverified`
+ * (`EACCES`, `ELOOP`, …) must refuse the landing — skipping it would enter the agent stage with
+ * dependencies nobody installed.
+ */
+export type LockfileState = "present" | "absent" | "unverified";
+
+export function lockfileState(worktreePath: string): LockfileState {
+  const state = pathState(join(worktreePath, "pnpm-lock.yaml"));
+  if (state.kind === "absent") return "absent";
+  return state.kind === "present" ? "present" : "unverified";
+}
+
 /** A-14: the cell's agent stage is only entered after this returns `ok`; a failure is never absorbed. */
 export function provision(
   worktreePath: string,
   options: ProvisionOptions = {},
 ): Promise<Result<SetupEvidence>> {
-  if (!existsSync(join(worktreePath, "pnpm-lock.yaml"))) {
-    return Promise.resolve(ok({ ran: false, exitCode: null }));
+  const lockfile = lockfileState(worktreePath);
+  if (lockfile === "absent") return Promise.resolve(ok({ ran: false, exitCode: null }));
+  if (lockfile === "unverified") {
+    return Promise.resolve(
+      err("LANDING_FAILED", "the lockfile cannot be inspected", {
+        reason: "install_unverifiable",
+        worktreePath,
+      }),
+    );
   }
   const { promise, resolve: settle } = deferred<Result<SetupEvidence>>();
   execFile(
