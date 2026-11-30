@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { SPEC_REFACTOR_PRESET, parsePipeline, validateCharter } from "./charter.js";
+import { SPEC_REFACTOR_PRESET, createCharter, parsePipeline, validateCharter } from "./charter.js";
 
 describe("parsePipeline", () => {
   it("accepts each pipeline value", () => {
@@ -23,6 +23,58 @@ describe("parsePipeline", () => {
     expect(parsed.ok).toBe(false);
     if (parsed.ok) return;
     expect(parsed.error.code).toBe("CHARTER_INVALID");
+  });
+
+  it("never echoes the rejected input into the error", () => {
+    const secret = "ghp_doNotEchoThisTokenValue";
+    const parsed = parsePipeline(secret);
+
+    expect(parsed.ok).toBe(false);
+    if (parsed.ok) return;
+    expect(parsed.error.message).not.toContain(secret);
+    expect(JSON.stringify(parsed.error.details)).not.toContain(secret);
+  });
+});
+
+describe("createCharter", () => {
+  it("defaults the omitted switches to false", () => {
+    const created = createCharter({ pipeline: "standard-feature", verifyProfile: "full" });
+
+    expect(created).toEqual({
+      ok: true,
+      value: {
+        pipeline: "standard-feature",
+        requirePrototype: false,
+        verifyProfile: "full",
+        mindcoreReview: false,
+      },
+    });
+  });
+
+  it("keeps the switches it was given", () => {
+    const created = createCharter({
+      pipeline: "compete-and-pick",
+      requirePrototype: true,
+      verifyProfile: "fast",
+      mindcoreReview: true,
+    });
+
+    expect(created.ok).toBe(true);
+    if (!created.ok) return;
+    expect(created.value.requirePrototype).toBe(true);
+    expect(created.value.mindcoreReview).toBe(true);
+  });
+
+  it("refuses quick-fix with a required prototype", () => {
+    const created = createCharter({
+      pipeline: "quick-fix",
+      requirePrototype: true,
+      verifyProfile: "fast",
+    });
+
+    expect(created.ok).toBe(false);
+    if (created.ok) return;
+    expect(created.error.code).toBe("CHARTER_INVALID");
   });
 });
 

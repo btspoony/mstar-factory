@@ -21,9 +21,27 @@ const PIPELINES: readonly Pipeline[] = ["quick-fix", "standard-feature", "compet
 export function parsePipeline(value: string): Result<Pipeline> {
   const pipeline = PIPELINES.find((candidate) => candidate === value);
   if (pipeline === undefined) {
-    return err("CHARTER_INVALID", `unknown pipeline: ${value}`, { pipeline: value });
+    // The rejected value may be a mistyped secret; neither message nor details echo it.
+    return err("CHARTER_INVALID", "unknown pipeline", { field: "pipeline" });
   }
   return ok(pipeline);
+}
+
+export interface CharterInput {
+  readonly pipeline: Pipeline;
+  readonly verifyProfile: "fast" | "full";
+  readonly requirePrototype?: boolean;
+  readonly mindcoreReview?: boolean;
+}
+
+/** The only way to build a Charter from caller input: omitted switches take their `false` default. */
+export function createCharter(input: CharterInput): Result<Charter> {
+  return validateCharter({
+    pipeline: input.pipeline,
+    requirePrototype: input.requirePrototype ?? false,
+    verifyProfile: input.verifyProfile,
+    mindcoreReview: input.mindcoreReview ?? false,
+  });
 }
 
 export function validateCharter(charter: Charter): Result<Charter> {
