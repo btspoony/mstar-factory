@@ -2,6 +2,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { Worker } from "node:worker_threads";
 import { afterEach, describe, expect, it } from "vitest";
 import { cellId, factoryId, type CellId, type FactoryId } from "../domain/index.js";
 import {
@@ -39,6 +40,22 @@ const cell = (n: number): { factoryId: FactoryId; cellId: CellId; pid: number } 
   cellId: cellId(`cell-${n}`),
   pid: 4000 + n,
 });
+
+/** Holds the write lock from a second connection, then releases it after `holdMs`. */
+async function holdWriteLock(path: string, holdMs: number): Promise<{ released: Promise<void>; stop: () => Promise<void> }> {
+  const worker = new Worker(
+    `const { parentPort, workerData } = require("node:worker_threads");
+     const { DatabaseSync } = require("node:sqlite");
+     const db = new DatabaseSync(workerData.path);
+     db.exec("BEGIN IMMEDIATE");
+     parentPort.postMessage("locked");
+     setTimeout(() => { db.exec("ROLLBACK"); db.close(); parentPort.postMessage("released"); }, workerData.holdMs);`,
+    { eval: true, workerData: { path, holdMs } },
+  );
+  await new Promise<void>((resolve) => worker.once("message", () => resolve()));
+  const released = new Promise<void>((resolve) => worker.once("message", () => resolve()));
+  return { released, stop: async () => { await worker.terminate(); } };
+}
 
 const granted = (result: { ok: true; value: LeaseRecord } | { ok: false }): LeaseRecord => {
   if (!result.ok) throw new Error("expected a granted lease");
@@ -187,6 +204,37 @@ describe("acquireLease contention", () => {
     }
 
     expect(acquireLease(db, { kind: "slot", ...cell(1), slotCap: 1, ttlMs: 60_000 }).ok).toBe(true);
+  });
+
+  it("never grants a lease whose deadline already passed while waiting for the lock", async () => {
+    const dir = await newStateDir();
+    const db = openLeaseDb(dir);
+    openDbs.push(db);
+    const lock = await holdWriteLock(join(dir, "hub-state.sqlite"), 250);
+
+    try {
+      // The 50 ms TTL is spent many times over by the 250 ms lock wait, so a success here
+      // must still carry a strictly future deadline; a dead grant must be refused instead.
+      const grant = acquireLease(db, { kind: "slot", ...cell(1), slotCap: 1, ttlMs: 50 });
+      await lock.released;
+      if (grant.ok) {
+        expect(new Date(grant.value.expiresAt).getTime()).toBeGreaterThan(Date.now());
+        expect(readLease(db, grant.value.leaseId)).toMatchObject({ ok: true, value: { leaseId: grant.value.leaseId } });
+      } else {
+        expect(grant.error.code).toBe("LEASE_REFUSED");
+      }
+
+      // Whatever happened, the slot is free again for a normal grant that stays live.
+      if (grant.ok) releaseLease(db, grant.value.leaseId);
+      const live = granted(acquireLease(db, { kind: "slot", ...cell(2), slotCap: 1, ttlMs: 60_000 }));
+      expect(new Date(live.expiresAt).getTime()).toBeGreaterThan(Date.now());
+      expect(acquireLease(db, { kind: "slot", ...cell(3), slotCap: 1, ttlMs: 60_000 })).toMatchObject({
+        ok: false,
+        error: { code: "LEASE_REFUSED", details: { reason: "waiting_global_slot" } },
+      });
+    } finally {
+      await lock.stop();
+    }
   });
 });
 

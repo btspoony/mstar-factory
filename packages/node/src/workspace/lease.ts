@@ -160,9 +160,6 @@ export function acquireLease(db: LeaseDb, req: AcquireLeaseRequest): Result<Leas
     return err("LEASE_REFUSED", `invalid ${field}`, { reason: "invalid_request", field });
   }
 
-  const now = new Date();
-  const lastHeartbeat = now.toISOString();
-  const expiresAt = new Date(now.getTime() + req.ttlMs).toISOString();
   const leaseId = randomUUID();
 
   // One IMMEDIATE transaction: liveness check, epoch read and INSERT commit together,
@@ -180,6 +177,12 @@ export function acquireLease(db: LeaseDb, req: AcquireLeaseRequest): Result<Leas
   }
 
   try {
+    // The TTL clock starts at the grant, not at the call: a lease that waited for the
+    // write lock must still have its whole deadline ahead of it.
+    const grantedAt = Date.now();
+    const lastHeartbeat = new Date(grantedAt).toISOString();
+    const expiresAt = new Date(grantedAt + req.ttlMs).toISOString();
+
     const liveRow = (
       req.kind === "slot"
         ? db.connection
@@ -208,6 +211,16 @@ export function acquireLease(db: LeaseDb, req: AcquireLeaseRequest): Result<Leas
       .prepare("SELECT COALESCE(MAX(epoch), 0) + 1 AS next FROM leases")
       .get() as unknown as NextEpochRow;
     const epoch = epochRow.next;
+
+    // A lease that is not strictly future at commit time is dead on arrival: refuse it
+    // rather than hand back a success another caller can immediately take.
+    if (grantedAt + req.ttlMs <= Date.now()) {
+      db.connection.exec("ROLLBACK");
+      return err("LEASE_REFUSED", "lease expired before it could be granted", {
+        reason: "invalid_request",
+        field: "ttlMs",
+      });
+    }
 
     db.connection
       .prepare(`INSERT INTO leases (${COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
