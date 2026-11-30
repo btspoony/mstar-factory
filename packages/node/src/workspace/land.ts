@@ -9,7 +9,13 @@ import {
 import { randomUUID } from "node:crypto";
 import { assertHarnessIgnored, writeCharter } from "./charter.js";
 import { provision, type SetupEvidence } from "./install.js";
-import { acquireLease, releaseLease, type LeaseDb, type LeaseRecord } from "./lease.js";
+import {
+  acquireLease,
+  readLease,
+  releaseLease,
+  type LeaseDb,
+  type LeaseRecord,
+} from "./lease.js";
 import { holdMount, releaseMount, type MountRow } from "./mount.js";
 import {
   cleanWorktreeResidue,
@@ -28,6 +34,11 @@ export interface LandInput {
   /** Omit to land without a port-slice lease. */
   readonly basePort?: number;
   readonly portCount?: number;
+  /**
+   * Test seam for the reservation race: runs after the leases are taken and before the READY
+   * transition, so a fixture can expire them the way a slow setup does. Never set in production.
+   */
+  readonly beforeReady?: () => void;
   /** Isolated pnpm store and cache for the install step; absence inherits the host's. */
   readonly storeDir?: string;
   readonly cacheDir?: string;
@@ -108,10 +119,10 @@ export interface FailedLanding {
   readonly cell: Cell;
   /**
    * Clears debris this process cannot prove it created, at the cell's own A-24 path. Explicit and
-   * destructive: the landing only calls it when the caller does. Reports how many resources went
-   * away, so a caller can decide to retry.
+   * destructive, and absent unless this attempt reached the worktree step — a failure before that
+   * never owned the path and must not be able to delete a live cell's checkout.
    */
-  clearResidue(): Promise<Result<void>>;
+  clearResidue?: () => Promise<Result<void>>;
   /** Reverses what is still outstanding. Refuses while the debris stands. */
   retry(): Promise<Result<void>>;
 }
@@ -128,13 +139,37 @@ export async function landCell(
   const inverses: Inverse[] = [];
   let current = cell;
 
+  /**
+   * One unwind at a time. Two concurrent `destroy()`/`retry()` calls would otherwise each run
+   * the top inverse and each pop, retiring an entry whose success was never observed.
+   */
+  let inFlight: Promise<string | undefined> | undefined;
+  let settled = false;
+  const drain = (): Promise<string | undefined> => {
+    // A landing already fully reversed has nothing to retry: a repeat call must report that
+    // truthfully instead of running an empty unwind (or re-running a half-finished one).
+    if (settled) return Promise.resolve(undefined);
+    if (inFlight === undefined) {
+      inFlight = unwind(inverses).then((failure) => {
+        if (failure === undefined) settled = true;
+        return failure;
+      }).finally(() => {
+        inFlight = undefined;
+      });
+    }
+    return inFlight;
+  };
+
   /** Reverses what is still outstanding; a completed retry leaves nothing to do. */
   const retry = async (): Promise<Result<void>> => {
-    const stuck = await unwind(inverses);
+    const stuck = await drain();
     return stuck === undefined
       ? ok(undefined)
       : err("LANDING_FAILED", "cleanup is still incomplete", { reason: "cleanup_incomplete", failure: stuck });
   };
+
+  /** Whether this attempt reached the worktree step, i.e. may own debris at the cell path. */
+  let reachedWorktree = false;
 
   /**
    * Reverses what was completed and keeps the original error. When an inverse cannot finish, the
@@ -142,7 +177,7 @@ export async function landCell(
    * the reservations; the error is still the whole answer, so `Result` keeps its single shape.
    */
   const cancel = async (error: DomainError): Promise<Result<CellHandle>> => {
-    const rollback = await unwind(inverses);
+    const rollback = await drain();
     if (rollback === undefined) return { ok: false, error };
     return {
       ok: false,
@@ -163,12 +198,19 @@ export async function landCell(
         error,
         cell: current,
         retry,
-        clearResidue: () =>
-          cleanWorktreeResidue({
-            repo: cell.repoPath,
-            factoryId: cell.factoryId,
-            cellId: cell.id,
-          }),
+        // Only an attempt that reached the worktree step may clear that path: an attempt refused
+        // earlier (a same-cell mount conflict, a refused lease) never owned anything there, and
+        // its callback would delete the live winner's checkout. Omitted, not undefined.
+        ...(reachedWorktree === false
+          ? {}
+          : {
+              clearResidue: () =>
+                cleanWorktreeResidue({
+                  repo: cell.repoPath,
+                  factoryId: cell.factoryId,
+                  cellId: cell.id,
+                }),
+            }),
       },
     };
   };
@@ -231,10 +273,6 @@ export async function landCell(
   if (!granted.ok) return finishCancel(granted.error);
   current = granted.value;
 
-  // 4 — the repository must already ignore .mstar/
-  const ignored = await containedAsync(() => assertHarnessIgnored(cell.repoPath));
-  if (!ignored.ok) return finishCancel(setupFailed(ignored.error));
-
   // 5 — the shared mount row and this cell's hold on it, appended atomically: a concurrent
   // landing of the same repository cannot create a second row, and no writer can observe this
   // cell's hold missing while the row is already counted for it.
@@ -262,6 +300,7 @@ export async function landCell(
   // 6 — worktree. Only the handle this call receives can reverse this step, so the inverse is
   // registered before the attempt but acts on a handle that a failed add never produced.
   let worktree: WorktreeHandle | undefined;
+  reachedWorktree = true;
   inverses.push(async () => {
     if (worktree === undefined) {
       // The add failed: whatever it left behind is unprovable debris. It was reported as residue
@@ -293,7 +332,11 @@ export async function landCell(
   }
   worktree = created.value;
 
-  // 7 — charter (it lives inside the worktree, so removing the worktree reverses it)
+  // 7 — the destination checkout must ignore .mstar/ before the charter lands in it. A reused
+  // cell branch can carry a different .gitignore from the source checkout that was checked before.
+  const ignored = await containedAsync(() => assertHarnessIgnored(worktree.path));
+  if (!ignored.ok) return finishCancel(setupFailed(ignored.error));
+
   const charter = await containedAsync(() => writeCharter(worktree.path, input.charterText));
   if (!charter.ok) return finishCancel(setupFailed(charter.error));
 
@@ -307,7 +350,28 @@ export async function landCell(
   );
   if (!setup.ok) return finishCancel(setupFailed(setup.error));
 
-  // 9 — the cell is READY
+  input.beforeReady?.();
+
+  // 9 — the cell is READY, but only while the reservations that admit it are still live and are
+  // still this cell's. Setup can outlast the TTL, and another attempt may then hold the capacity.
+  for (const lease of leases) {
+    const live = contained(() => readLease(db, lease.leaseId));
+    if (!live.ok) return finishCancel(setupFailed(live.error));
+    const record = live.value;
+    if (record === undefined || record.cellId !== cell.id || record.epoch !== lease.epoch) {
+      const expired: DomainError = {
+        code: "LANDING_FAILED",
+        message: "the reservation expired before the cell was ready",
+        details: {
+          reason: "lease_expired_before_ready",
+          kind: lease.kind,
+          leaseId: lease.leaseId,
+          epoch: lease.epoch,
+        },
+      };
+      return finishCancel(setupFailed(expired));
+    }
+  }
   const landed = transition(current, { type: "landed" });
   if (!landed.ok) return finishCancel(landed.error);
 

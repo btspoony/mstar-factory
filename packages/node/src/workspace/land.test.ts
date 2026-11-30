@@ -59,6 +59,9 @@ async function newRepo(options: { ignore?: string; files?: Record<string, string
   await git(repo, ["init", "-q", "-b", "main"]);
   await git(repo, ["config", "user.email", "test@example.com"]);
   await git(repo, ["config", "user.name", "Test"]);
+  // Host-global excludes, hooks and signing must not decide a fixture's outcome.
+  await git(repo, ["config", "core.excludesFile", join(tmpdir(), "mstar-no-excludes")]);
+  await git(repo, ["config", "core.hooksPath", join(repo, ".git", "no-hooks")]);
   await writeFile(join(repo, ".gitignore"), options.ignore ?? ".mstar/\n");
   for (const [name, content] of Object.entries(options.files ?? {})) {
     await writeFile(join(repo, name), content);
@@ -462,40 +465,35 @@ describe("landCell", () => {
     expect(existsSync(worktreePathFor(repo, cell.factoryId, cell.id))).toBe(false);
   });
 
-  // Ruling: a failed add that left a branch reports it and deletes nothing — this process cannot
-  // prove it created that branch — so the reservations stay until an operator clears the debris.
-  it("reports the branch a failed worktree creation left, without deleting it", async () => {
+  // Ruling: a failed add that left debris reports it and deletes nothing — this process cannot
+  // prove it created any of it — so the reservations stay until an operator clears it. The
+  // blocker is a foreign directory, which needs no mode bits and no privileged runner.
+  it("reports a failed worktree creation's debris without deleting it", async () => {
     const repo = await newRepo();
     const db = await newDb();
     const cell = queuedCell("factory-1", "cell-1", repo);
+    const path = worktreePathFor(repo, cell.factoryId, cell.id);
 
-    // git creates the branch before it makes the leading directories: the add fails afterwards.
-    const parent = join(`${repo}.worktrees`, "factory");
-    await mkdir(parent, { recursive: true });
-    await chmod(parent, 0o500);
-    try {
-      const result = await land(db, cell, { basePort: 3_000, portCount: 10 });
+    await mkdir(path, { recursive: true });
+    await writeFile(join(path, "not-ours.txt"), "foreign\n");
 
-      expect(result.ok).toBe(false);
-      if (result.ok) return;
-      expect(result.error.code).toBe("LANDING_FAILED");
-      // The cause's reason is kept; the cell is the failed one, with that same reason.
-      expect(result.error.details["reason"]).toBe("worktree_create_failed");
-      const failed = result.error.details["cell"] as Cell;
-      expect(failed.state).toBe("CELL_SETUP_FAILED");
-      expect(failed.failureReason).toBe("worktree_create_failed (exit 128)");
-      expect(result.error.details["stderr"]).toContain("Permission denied");
+    const result = await land(db, cell, { basePort: 3_000, portCount: 10 });
 
-      // Debris is named, never removed; the reservations outlive it.
-      const residue = String(result.error.details["residue"]);
-      expect(residue).toContain(branchFor(cell.factoryId, cell.id));
-      expect(await git(repo, ["branch", "--list", branchFor(cell.factoryId, cell.id)])).not.toBe("");
-      expect(listLeases(db, cell.id)).toHaveLength(2);
-      expect(listMounts(db, repo)).toHaveLength(1);
-      expect(result.failedLanding).toBeDefined();
-    } finally {
-      await chmod(parent, 0o700);
-    }
+    expect(result.ok).toBe(false);
+    if (result.ok) return;
+    expect(result.error.code).toBe("LANDING_FAILED");
+    expect(result.error.details["reason"]).toBe("worktree_create_failed");
+    const failed = result.error.details["cell"] as Cell;
+    expect(failed.state).toBe("CELL_SETUP_FAILED");
+    // git refused the occupied path; the domain refusal is asserted, not git's wording.
+    expect(String(result.error.details["residue"])).toContain(path);
+
+    // Debris is named, never removed; the reservations outlive it.
+    expect(existsSync(path)).toBe(true);
+    expect(existsSync(join(path, "not-ours.txt"))).toBe(true);
+    expect(listLeases(db, cell.id)).toHaveLength(2);
+    expect(listMounts(db, repo)).toHaveLength(1);
+    expect(result.failedLanding).toBeDefined();
   });
 
   // Critical 4: reservations live as long as the worktree they were taken for. An unreadable
@@ -513,9 +511,14 @@ describe("landCell", () => {
 
     // An unreadable parent makes stat(2) fail with EACCES: unverifiable, never "absent".
     const parent = worktreeRootFor(repo, cell.factoryId);
-    await chmod(parent, 0o000);
-    const blocked = await handle.destroy();
-    await chmod(parent, 0o755);
+    const blocked = await (async () => {
+      await chmod(parent, 0o000);
+      try {
+        return await handle.destroy();
+      } finally {
+        await chmod(parent, 0o755);
+      }
+    })();
 
     expect(blocked.ok).toBe(false);
     if (!blocked.ok) expect(blocked.error.details["reason"]).toBe("destroy_incomplete");
@@ -565,6 +568,9 @@ describe("landCell", () => {
     expect(listLeases(db, cell.id)).toHaveLength(2);
 
     // The explicit operator path clears it; then the retry releases the reservations.
+    // Only an attempt that reached the worktree step may clear that path.
+    expect(result.failedLanding.clearResidue).toBeDefined();
+    if (result.failedLanding.clearResidue === undefined) return;
     const cleared = await result.failedLanding.clearResidue();
     expect(JSON.stringify(cleared)).toContain('"ok":true');
     expect(existsSync(path)).toBe(false);
@@ -999,4 +1005,184 @@ describe("mount registry", () => {
     expect(releaseMount(db, use).ok).toBe(true);
     expect(listMounts(db, repo)).toEqual([]);
   });
+});
+
+describe("QC fix round", () => {
+  // A: ids become path segments, so a traversal-bearing id is refused at construction.
+  it("refuses ids that could move the A-24 path segment", () => {
+    for (const bad of ["", ".", "..", "../..", "a/b", "a\\b", "a\0b", "../../etc"]) {
+      expect(() => cellId(bad)).toThrow();
+      expect(() => factoryId(bad)).toThrow();
+    }
+    expect(() => factoryId(42 as unknown as string)).toThrow();
+    expect(() => cellId(null as unknown as string)).toThrow();
+    expect(String(cellId("cell-1"))).toBe("cell-1");
+  });
+
+  // A: defense in depth — a target outside the factory root is refused before any deletion.
+  it("refuses an operator cleanup whose target escapes the factory root", async () => {
+    const repo = await newRepo();
+    // The id constructor would refuse this string; bypass it to prove the cleanup guard itself.
+    const guard = await cleanWorktreeResidue({
+      repo,
+      factoryId: factoryId("factory-1"),
+      cellId: `..${"/..".repeat(3)}` as never,
+    });
+    expect(guard.ok).toBe(false);
+    if (!guard.ok) expect(guard.error.details["reason"]).toBe("residue_outside_factory_root");
+    expect(existsSync(repo)).toBe(true);
+  });
+
+  // B: an attempt refused at the same-cell mount guard gets no destructive callback, and the
+  // winner's checkout, branch and mount survive any use of that failure.
+  it("gives no destructive authority to an attempt refused at the mount guard", async () => {
+    const repo = await newRepo();
+    const db = await newDb();
+    const cell = queuedCell("factory-1", "cell-1", repo);
+
+    const winner = await land(db, cell, {});
+    expect(winner.ok).toBe(true);
+    if (!winner.ok) return;
+
+    const loser = await land(db, cell, {});
+    expect(loser.ok).toBe(false);
+    if (loser.ok) return;
+    expect(loser.error.details["reason"]).toBe("mount_attempt_conflict");
+    expect(loser.failedLanding.clearResidue).toBeUndefined();
+
+    expect(existsSync(winner.value.worktree.path)).toBe(true);
+    expect(await git(repo, ["branch", "--list", winner.value.worktree.branch])).not.toBe("");
+    expect(listMounts(db, repo)).toHaveLength(1);
+    expect((await winner.value.destroy()).ok).toBe(true);
+  });
+
+  // C: a cell cannot reach READY while the reservations that admit it have expired. The lease is
+  // expired out from under the landing by a second connection — the same state a slow install
+  // produces, with no timing dependence.
+  it("never reaches READY once its reservation is gone", async () => {
+    const repo = await newRepo();
+    const db = await newDb();
+    const cell = queuedCell("factory-1", "cell-1", repo);
+
+    const result = await land(db, cell, {
+      basePort: 3_000,
+      portCount: 10,
+      beforeReady: () => {
+        const rival = new DatabaseSync(db.path);
+        try {
+          rival.exec("UPDATE leases SET expires_at = '1970-01-01T00:00:00.000Z'");
+        } finally {
+          rival.close();
+        }
+      },
+    });
+
+    expect(result.ok).toBe(false);
+    if (result.ok) return;
+    expect(result.error.details["reason"]).toBe("lease_expired_before_ready");
+    expect(listLeases(db, cell.id)).toEqual([]);
+    expect(listMounts(db, repo)).toEqual([]);
+    expect(existsSync(worktreePathFor(repo, cell.factoryId, cell.id))).toBe(false);
+  }, 60_000);
+
+  // D: two concurrent destroy() calls must produce one set of releases and truthful results.
+  it("serializes concurrent destroy() calls onto one unwind", async () => {
+    const repo = await newRepo();
+    const db = await newDb();
+    const cell = queuedCell("factory-1", "cell-1", repo);
+
+    const result = await land(db, cell, { basePort: 3_000, portCount: 10 });
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+
+    const [first, second] = await Promise.all([result.value.destroy(), result.value.destroy()]);
+
+    // Both callers report the same truthful outcome, and the releases happened once.
+    expect([first.ok, second.ok]).toEqual([true, true]);
+    expect(listLeases(db, cell.id)).toEqual([]);
+    expect(listMounts(db, repo)).toEqual([]);
+    expect(existsSync(result.value.worktree.path)).toBe(false);
+  });
+
+  // QC3 F-004: overlapping writers, not sequential calls.
+  it("contends a rival writer at the mount transaction boundary", async () => {
+    const repo = await newRepo();
+    const stateDir = await mkdtemp(join(tmpdir(), "mstar-race-"));
+    stateDirs.push(stateDir);
+    const db = openLeaseDb(stateDir);
+    const rival = new DatabaseSync(db.path);
+    dbs.push(db);
+    dbs.push({ path: db.path, close: () => rival.close(), connection: rival as never });
+
+    rival.exec("PRAGMA busy_timeout = 10");
+    rival.exec("BEGIN IMMEDIATE");
+    // The writer under test must not wait the carrier's full 5 s before refusing.
+    db.connection.exec("PRAGMA busy_timeout = 10");
+    try {
+      const blocked = holdMount(db, {
+        factoryId: factoryId("factory-1"),
+        repoPath: repo,
+        cellId: cellId("cell-1"),
+        attemptId: "attempt-1",
+      });
+      expect(blocked.ok).toBe(false);
+      if (!blocked.ok) expect(blocked.error.details["reason"]).toBe("mount_store_failed");
+    } finally {
+      rival.exec("ROLLBACK");
+    }
+
+    expect(
+      holdMount(db, {
+        factoryId: factoryId("factory-1"),
+        repoPath: repo,
+        cellId: cellId("cell-1"),
+        attemptId: "attempt-1",
+      }).ok,
+    ).toBe(true);
+    expect(listMounts(db, repo)).toHaveLength(1);
+  });
+
+  // E: a checked-in dangling lockfile entry is unusable, not absent.
+  it("fails closed on a dangling lockfile entry instead of skipping the install", async () => {
+    const repo = await newRepo();
+    await symlink("no-such-lockfile", join(repo, "pnpm-lock.yaml"));
+    await git(repo, ["add", "-A"]);
+    await git(repo, ["commit", "-qm", "dangling"]);
+
+    const db = await newDb();
+    const cell = queuedCell("factory-1", "cell-1", repo);
+
+    const result = await land(db, cell, { basePort: 3_000, portCount: 10 });
+
+    expect(result.ok).toBe(false);
+    if (result.ok) return;
+    expect(result.error.details["reason"]).toBe("install_unverifiable");
+    expect(listLeases(db, cell.id)).toEqual([]);
+    expect(listMounts(db, repo)).toEqual([]);
+  }, 60_000);
+
+  // E: the charter guard is evaluated in the destination checkout, where the charter lands.
+  it("checks the ignore rule in the destination worktree, not the source checkout", async () => {
+    const repo = await newRepo();
+    const db = await newDb();
+    const branch = branchFor(factoryId("factory-1"), cellId("cell-1"));
+
+    // An existing cell branch whose own .gitignore does NOT cover .mstar/, while the source does.
+    const scratch = await mkdtemp(join(tmpdir(), "mstar-branch-"));
+    repos.push(scratch);
+    await git(repo, ["worktree", "add", "-q", "-b", branch, scratch, "HEAD"]);
+    await writeFile(join(scratch, ".gitignore"), "node_modules/\n");
+    await git(scratch, ["add", "-A"]);
+    await git(scratch, ["commit", "-qm", "no mstar rule on this branch"]);
+    await git(repo, ["worktree", "remove", "--force", scratch]);
+    expect(await git(repo, ["show", `${branch}:.gitignore`])).toBe("node_modules/\n");
+
+    const landingCell = queuedCell("factory-1", "cell-1", repo);
+    const result = await land(db, landingCell, {});
+
+    expect(result.ok).toBe(false);
+    if (result.ok) return;
+    expect(result.error.details["reason"]).toBe("gitignore_missing_mstar");
+    expect(listLeases(db, landingCell.id)).toEqual([]);
+  }, 60_000);
 });

@@ -1,7 +1,7 @@
 import { execFile } from "node:child_process";
 import { join } from "node:path";
 import { err, ok, type Result } from "../domain/index.js";
-import { pathState } from "./worktree.js";
+import { entryState, pathState } from "./worktree.js";
 
 /** A-14: what the per-worktree install actually did; `ran: false` means no lockfile was present. */
 export interface SetupEvidence {
@@ -46,9 +46,13 @@ function installEnv(options: ProvisionOptions): NodeJS.ProcessEnv {
 export type LockfileState = "present" | "absent" | "unverified";
 
 export function lockfileState(worktreePath: string): LockfileState {
-  const state = pathState(join(worktreePath, "pnpm-lock.yaml"));
-  if (state.kind === "absent") return "absent";
-  return state.kind === "present" ? "present" : "unverified";
+  const lockfile = join(worktreePath, "pnpm-lock.yaml");
+  // The entry decides whether a lockfile was committed; the target decides whether it is usable.
+  const entry = entryState(lockfile);
+  if (entry.kind === "absent") return "absent";
+  if (entry.kind === "unverifiable") return "unverified";
+  // An entry that exists but does not resolve (dangling symlink) is unusable, not absent.
+  return pathState(lockfile).kind === "present" ? "present" : "unverified";
 }
 
 /** A-14: the cell's agent stage is only entered after this returns `ok`; a failure is never absorbed. */

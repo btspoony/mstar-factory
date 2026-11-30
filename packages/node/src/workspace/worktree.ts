@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { realpathSync, statSync } from "node:fs";
+import { lstatSync, realpathSync, statSync } from "node:fs";
 import { rm } from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
 import { err, ok, type CellId, type FactoryId, type Result } from "../domain/index.js";
@@ -107,6 +107,23 @@ interface PathIdentity {
   readonly birthtimeMs: number;
 }
 
+/**
+ * Presence of the *entry*, independent of what it points at. `stat` follows symlinks, so a
+ * dangling lockfile symlink stats as ENOENT while the committed entry is still there.
+ */
+export function entryState(path: string): PathState {
+  try {
+    const found = lstatSync(path);
+    return {
+      kind: "present",
+      identity: { dev: found.dev, ino: found.ino, birthtimeMs: found.birthtimeMs },
+    };
+  } catch (cause) {
+    const code = (cause as { code?: unknown }).code;
+    return code === "ENOENT" ? { kind: "absent" } : { kind: "unverifiable" };
+  }
+}
+
 /** `absent` and `unverifiable` are different facts: only the first may be treated as gone. */
 export type PathState =
   | { readonly kind: "present"; readonly identity: PathIdentity }
@@ -210,7 +227,9 @@ async function removeOwned(
     }
     if (found.value.lockReason !== null) await runGit(repo, ["worktree", "unlock", path]);
     const removed = await runGit(repo, ["worktree", "remove", "--force", "--force", path]);
-    if (!removed.ok) {
+    // A concurrent caller may have removed it between the checks above and this call: that is the
+    // desired end state, not a failure. Anything else is a real refusal.
+    if (!removed.ok && pathState(path).kind !== "absent") {
       return err("LANDING_FAILED", "worktree removal failed", {
         reason: "worktree_remove_failed",
         path,
@@ -314,6 +333,16 @@ export async function cleanWorktreeResidue(input: {
   const { repo } = input;
   const path = worktreePathFor(repo, input.factoryId, input.cellId);
   const branch = branchFor(input.factoryId, input.cellId);
+  // Defense in depth: ids are validated at construction, but a recursive delete re-proves the
+  // target is this cell's own directory before touching anything.
+  const root = `${resolve(worktreeRootFor(repo, input.factoryId))}/`;
+  if (!`${resolve(path)}/`.startsWith(root) || resolve(path) === resolve(root)) {
+    return err("LANDING_FAILED", "cleanup target is outside the factory root", {
+      reason: "residue_outside_factory_root",
+      path,
+      root,
+    });
+  }
   const residue = await residueAt(repo, input.factoryId, input.cellId);
   if (residue === undefined) return ok(undefined);
 
@@ -337,7 +366,18 @@ export async function cleanWorktreeResidue(input: {
       path,
     });
   }
-  if (state.kind === "present") await rm(path, { recursive: true, force: true });
+  if (state.kind === "present") {
+    try {
+      await rm(path, { recursive: true, force: true });
+    } catch (cause) {
+      // `force` swallows ENOENT only; every other errno must stay a typed refusal.
+      return err("LANDING_FAILED", "operator cleanup could not remove the directory", {
+        reason: "residue_remove_failed",
+        path,
+        cause: String(cause),
+      });
+    }
+  }
   if (pathState(path).kind !== "absent") {
     return err("LANDING_FAILED", "operator cleanup could not remove the directory", {
       reason: "worktree_survived",
@@ -398,9 +438,19 @@ export async function createWorktree(
   }
 
   // Ownership lives in this closure only: the directory identity captured at creation. It is
-  // never re-derived from disk, a lock reason or another invocation's registration.
+  // never re-derived from disk, a lock reason or another invocation's registration. A capture
+  // that fails is not a handle: publishing one would reach READY with a checkout that can never
+  // be reversed, so the add is reported and the caller keeps its reservations.
   const atCreation = pathState(path);
-  const identity = atCreation.kind === "present" ? atCreation.identity : undefined;
+  if (atCreation.kind !== "present") {
+    return err("LANDING_FAILED", "the new worktree's identity could not be captured", {
+      reason: "worktree_identity_unavailable",
+      path,
+      detail: atCreation.kind,
+      residue: (await residueAt(repo, input.factoryId, input.cellId)) ?? path,
+    });
+  }
+  const identity = atCreation.identity;
   return ok({
     path,
     branch,

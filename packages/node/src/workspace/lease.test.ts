@@ -42,13 +42,15 @@ const cell = (n: number): { factoryId: FactoryId; cellId: CellId; pid: number } 
 });
 
 /**
- * Second connection holding the write lock. Its hold starts on `begin()` and ends `holdMs`
- * later, so the caller's acquisition is guaranteed to contend for the whole window.
+ * Second connection holding the write lock. `acquireLease` is synchronous, so the holder must
+ * release itself from its own thread; the parent decides when by starting the countdown.
  */
 async function holdWriteLock(
   pathName: string,
   holdMs: number,
-): Promise<{ begin: () => void; released: Promise<void>; stop: () => Promise<void> }> {
+): Promise<{ startCountdown: () => void; released: Promise<void>; stop: () => Promise<void> }> {
+  const { promise: locked, resolve: onLocked } = deferred<void>();
+  const { promise: released, resolve: onReleased } = deferred<void>();
   const worker = new Worker(
     `const { parentPort, workerData } = require("node:worker_threads");
      const { DatabaseSync } = require("node:sqlite");
@@ -61,14 +63,28 @@ async function holdWriteLock(
      });`,
     { eval: true, workerData: { path: pathName, holdMs } },
   );
-  await new Promise<void>((resolve) => worker.once("message", () => resolve()));
+  // `on` not `once`: the helper waits for two messages (locked, then released).
+  worker.on("message", (message: string) => {
+    if (message === "locked") onLocked();
+    else onReleased();
+  });
+  await locked;
   return {
-    begin: () => worker.postMessage("begin"),
-    released: new Promise<void>((resolve) => worker.once("message", () => resolve())),
+    startCountdown: () => worker.postMessage("begin"),
+    released,
     stop: async () => {
       await worker.terminate();
     },
   };
+}
+
+/** `Promise.withResolvers` is es2024; this package targets es2023. */
+function deferred<T>(): { promise: Promise<T>; resolve: (value: T) => void } {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((settle) => {
+    resolve = settle;
+  });
+  return { promise, resolve };
 }
 
 const granted = (result: { ok: true; value: LeaseRecord } | { ok: false }): LeaseRecord => {
@@ -227,19 +243,15 @@ describe("acquireLease contention", () => {
     const lock = await holdWriteLock(join(dir, "hub-state.sqlite"), 250);
 
     try {
-      // The 50 ms TTL is spent many times over by the 250 ms lock wait, so a success here
-      // must still carry a strictly future deadline; a dead grant must be refused instead.
-      const startedAt = Date.now();
-      lock.begin();
+      // The holder releases 250 ms after the countdown starts, which the 50 ms TTL cannot outlast.
+      // Whether the grant is refused or granted, the contract is checked against the real clock
+      // at the moment of return — not against the record's own two timestamps.
+      lock.startCountdown();
       const grant = acquireLease(db, { kind: "slot", ...cell(1), slotCap: 1, ttlMs: 50 });
-      expect(Date.now() - startedAt).toBeGreaterThanOrEqual(200); // really waited for the lock
       await lock.released;
       if (grant.ok) {
-        // A grant measured from the post-lock instant is live by construction; compare the
-        // two timestamps the lease itself carries rather than the test's own wall clock.
-        expect(new Date(grant.value.expiresAt).getTime()).toBeGreaterThan(
-          new Date(grant.value.lastHeartbeat).getTime(),
-        );
+        expect(Date.parse(grant.value.expiresAt)).toBeGreaterThan(Date.now());
+        expect(Date.parse(grant.value.lastHeartbeat)).toBeLessThanOrEqual(Date.now());
       } else {
         // The lock was released in time (busy_timeout 5 s), so this is the deadline refusal,
         // not a busy shortcut.
