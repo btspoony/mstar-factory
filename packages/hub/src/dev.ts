@@ -7,24 +7,14 @@ import { createStore } from "./store.js";
 
 const PORT = 4270;
 
-/** One shutdown per server at a time; the guard is per handle, so a retry is always meaningful. */
-const inFlight = new WeakSet<object>();
+/** One shutdown per server: a later caller joins it, and `force` upgrades it in place. */
+const shutdowns = new WeakMap<object, Promise<boolean>>();
 
-/**
- * Stops the Hub. `server.close()` refuses while a pending landing is retained, and the Hub keeps
- * serving so that landing stays retryable; `false` says nothing was closed and another attempt
- * (including a later signal) is meaningful.
- *
- * `force` ends the Hub regardless: the lease handle is closed here either way, so the plan's
- * "no `db.close()` on a forced exit" applies to the process, not to this function.
- */
-export async function stop(
+async function runShutdown(
   server: Pick<ServerHandle, "close">,
   db: Pick<LeaseDb, "close">,
-  force = false,
+  force: boolean,
 ): Promise<boolean> {
-  if (inFlight.has(server)) return false;
-  inFlight.add(server);
   try {
     await server.close(force);
   } catch (cause) {
@@ -32,55 +22,83 @@ export async function stop(
       `hub: shutdown refused, still serving: ${cause instanceof Error ? cause.message : String(cause)}`,
     );
     return false;
-  } finally {
-    inFlight.delete(server);
   }
   // Stopping deletes no on-disk cell: the listener and the lease handle close, nothing else.
   db.close();
   return true;
 }
 
+/**
+ * Stops the Hub. `server.close()` refuses while a pending landing is retained, and the Hub keeps
+ * serving so that landing stays retryable; `false` says nothing was closed and another attempt
+ * (including a later signal) is meaningful.
+ *
+ * A graceful call joins whatever attempt is running. `force` instead upgrades that attempt (the
+ * server's shared close observes the flag), so a stuck shutdown can always be escalated — and the
+ * same promise reports one outcome to every caller, with the lease handle closed once.
+ */
+export function stop(
+  server: Pick<ServerHandle, "close">,
+  db: Pick<LeaseDb, "close">,
+  force = false,
+): Promise<boolean> {
+  const running = shutdowns.get(server);
+  if (running !== undefined) {
+    if (!force) return running;
+    // Upgrade in place; its rejection is already reported to the callers that own the promise.
+    void server.close(true).catch(() => undefined);
+    return running;
+  }
+  const attempt = runShutdown(server, db, force);
+  shutdowns.set(server, attempt);
+  void attempt.then(
+    () => shutdowns.delete(server),
+    () => shutdowns.delete(server),
+  );
+  return attempt;
+}
+
 /** Attempts one shutdown and exits 0 when it closed; `false` leaves the Hub serving. */
 export type Attempt = () => Promise<boolean>;
 
 /**
- * `process.on` (not `once`) and a retryable `stop`: a refusal keeps the Hub serving for its
- * pending landing, so a later signal must still be able to close it. Signals are queued, so a
- * second Ctrl-C during a refused attempt retries once that attempt settles instead of vanishing;
- * a third while the Hub still refuses force-closes it, which is the operator's only way out when
- * a landing will never be recovered.
+ * `process.on` (not `once`): the first signal starts a graceful stop, and every later signal forces
+ * the same attempt immediately — a repeated Ctrl-C must escalate, never queue behind a stuck close.
+ * Exit 0 only when the stop reported success; a failed forced stop exits non-zero.
  */
 export function installShutdown(
   server: Pick<ServerHandle, "close">,
   db: Pick<LeaseDb, "close">,
   exit: (code: number) => void = (code) => process.exit(code),
 ): Attempt {
+  // The attempt and the escalating signal can both settle; the process exits once.
+  let settled = false;
+  const finish = (closed: boolean): void => {
+    if (settled) return;
+    settled = true;
+    if (closed) {
+      exit(0);
+      return;
+    }
+    console.error("hub: shutdown did not complete");
+    exit(1);
+  };
+
   const attempt: Attempt = async () => {
     const closed = await stop(server, db);
-    if (closed) exit(0);
+    if (closed) finish(true);
     return closed;
   };
-  let queue: Promise<unknown> = Promise.resolve();
-  let refused = 0;
+
+  let signals = 0;
   const onSignal = (): void => {
-    queue = queue.then(async () => {
-      // Repeated refusals end the Hub forcibly: the retained handle cannot be recovered here.
-      // The DB still closes through `stop`, so the exit leaves no handle to the OS.
-      if (refused >= 2) {
-        // Only a stop that reports success may exit 0; a refused force is a failed shutdown.
-        const forcedClosed = await stop(server, db, true);
-        if (forcedClosed) {
-          exit(0);
-        } else {
-          console.error("hub: forced shutdown did not complete");
-          exit(1);
-        }
-        return;
-      }
-      const closed = await stop(server, db);
-      if (closed) exit(0);
-      else refused += 1;
-    });
+    signals += 1;
+    // A repeat signal escalates at once: it must not wait behind the attempt it is upgrading.
+    if (signals > 1) {
+      void stop(server, db, true).then(finish);
+      return;
+    }
+    void attempt();
   };
   process.on("SIGINT", onSignal);
   process.on("SIGTERM", onSignal);

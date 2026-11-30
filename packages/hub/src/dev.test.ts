@@ -108,40 +108,63 @@ describe("hub dev shutdown", () => {
     expect(db.closed()).toBe(true);
   });
 
-  it("does not run two shutdowns at once", async () => {
+  it("joins one shutdown instead of starting a second", async () => {
     const db = fakeDb();
-    const gate = deferred<void>();
-    const server: ServerHandle = { port: 0, address: "127.0.0.1", close: () => gate.promise };
+    const gate = deferred<boolean>();
+    let calls = 0;
+    const server: ServerHandle = {
+      port: 0,
+      address: "127.0.0.1",
+      close: () => {
+        calls += 1;
+        return gate.promise.then(() => undefined);
+      },
+    };
 
     const first = stop(server, db);
-    expect(await stop(server, db)).toBe(false);
-    gate.resolve();
+    // The same attempt answers every graceful caller: one close, one outcome, one DB close.
+    expect(stop(server, db)).toBe(first);
+    gate.resolve(true);
     expect(await first).toBe(true);
+    expect(calls).toBe(1);
+    expect(db.closed()).toBe(true);
   });
 
-  it("force-closes after repeated refusals so a stuck landing cannot block exit", async () => {
+  it("escalates a stuck graceful close on the second signal instead of waiting", async () => {
     const cleanup = ownSignals();
     const db = fakeDb();
     const closes: boolean[] = [];
+    // Mirrors `ServerHandle.close`: both calls share one attempt, parked until force upgrades it.
+    const parked = deferred<void>();
+    let forced = false;
+    const shared = parked.promise;
     const server: ServerHandle = {
       port: 0,
       address: "127.0.0.1",
       close: (force = false) => {
         closes.push(force);
-        return force ? Promise.resolve() : Promise.reject(new Error("HUB_PENDING_LANDINGS: f1/c1"));
+        if (force) {
+          forced = true;
+          parked.resolve();
+        }
+        return shared;
       },
     };
     const exit = vi.fn();
 
     try {
       installShutdown(server, db, exit);
-      for (let index = 0; index < 3; index += 1) process.emit("SIGTERM", "SIGTERM");
+      process.emit("SIGTERM", "SIGTERM");
+      await vi.waitFor(() => expect(closes).toEqual([false]));
+      process.emit("SIGTERM", "SIGTERM");
+
+      // The second signal upgrades the parked attempt and settles it; nothing waits for the gate.
       await vi.waitFor(() => expect(exit).toHaveBeenCalledWith(0));
-      // Two refusals, then the forced close: the operator always has a way to stop the Hub, and
-      // the lease handle still closes through `stop`.
-      expect(closes).toEqual([false, false, true]);
+      expect(forced).toBe(true);
       expect(db.closed()).toBe(true);
+      expect(exit).toHaveBeenCalledTimes(1);
     } finally {
+      parked.resolve();
       cleanup();
     }
   });
