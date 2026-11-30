@@ -13,12 +13,79 @@ import {
   type CellEvent,
 } from "./pipeline.js";
 
-const apiEvidence: ShipEvidence = {
+const githubEvidence: ShipEvidence = {
   source: "github-api",
   prUrl: "https://github.com/org/repo/pull/1",
   mergedAt: "2026-01-01T00:00:00Z",
   mergedBy: "bot",
 };
+
+const humanEvidence: ShipEvidence = {
+  source: "human-confirmation",
+  prUrl: "https://github.com/org/repo/pull/2",
+  transcriptRef: "transcript-2",
+};
+
+/**
+ * Test-owned fixtures keyed exhaustively by the production unions: adding a state or
+ * event to the domain fails the typecheck here until this grid gets a row/column.
+ */
+const fixtureByState: Readonly<Record<CellState, readonly CellState[]>> = {
+  QUEUED: ["QUEUED"],
+  LANDING: ["LANDING"],
+  READY: ["READY"],
+  CELL_SETUP_FAILED: ["CELL_SETUP_FAILED"],
+  READY_TO_SHIP: ["READY_TO_SHIP"],
+  SHIPPED: ["SHIPPED"],
+};
+
+const fixtureByEvent: Readonly<Record<CellEvent["type"], readonly CellEvent[]>> = {
+  leaseGranted: [{ type: "leaseGranted" }],
+  landed: [{ type: "landed" }],
+  setupFailed: [{ type: "setupFailed", reason: "clone failed" }],
+  gateCommitted: [{ type: "gateCommitted" }],
+  shipEvidence: [{ type: "shipEvidence", evidence: githubEvidence }],
+};
+
+const states: readonly CellState[] = Object.values(fixtureByState).flat();
+const events: readonly CellEvent[] = Object.values(fixtureByEvent).flat();
+
+/** The plan's transition table, written out independently of the production table. */
+const expectedLegalEdges: Readonly<Record<`${CellState}+${CellEvent["type"]}`, boolean>> = {
+  "QUEUED+leaseGranted": true,
+  "QUEUED+landed": false,
+  "QUEUED+setupFailed": false,
+  "QUEUED+gateCommitted": false,
+  "QUEUED+shipEvidence": false,
+  "LANDING+leaseGranted": false,
+  "LANDING+landed": true,
+  "LANDING+setupFailed": true,
+  "LANDING+gateCommitted": false,
+  "LANDING+shipEvidence": false,
+  "READY+leaseGranted": false,
+  "READY+landed": false,
+  "READY+setupFailed": false,
+  "READY+gateCommitted": true,
+  "READY+shipEvidence": false,
+  "CELL_SETUP_FAILED+leaseGranted": false,
+  "CELL_SETUP_FAILED+landed": false,
+  "CELL_SETUP_FAILED+setupFailed": false,
+  "CELL_SETUP_FAILED+gateCommitted": false,
+  "CELL_SETUP_FAILED+shipEvidence": false,
+  "READY_TO_SHIP+leaseGranted": false,
+  "READY_TO_SHIP+landed": false,
+  "READY_TO_SHIP+setupFailed": false,
+  "READY_TO_SHIP+gateCommitted": false,
+  "READY_TO_SHIP+shipEvidence": true,
+  "SHIPPED+leaseGranted": false,
+  "SHIPPED+landed": false,
+  "SHIPPED+setupFailed": false,
+  "SHIPPED+gateCommitted": false,
+  "SHIPPED+shipEvidence": false,
+};
+
+const legalEdgeCount = Object.values(expectedLegalEdges).filter(Boolean).length;
+const refusedEdgeCount = Object.values(expectedLegalEdges).length - legalEdgeCount;
 
 function cellIn(state: CellState, overrides: Partial<Cell> = {}): Cell {
   return {
@@ -33,58 +100,57 @@ function cellIn(state: CellState, overrides: Partial<Cell> = {}): Cell {
   };
 }
 
-const states: readonly CellState[] = [
-  "QUEUED",
-  "LANDING",
-  "READY",
-  "CELL_SETUP_FAILED",
-  "READY_TO_SHIP",
-  "SHIPPED",
-];
+function runningFactory(name = "alpha") {
+  const created = createFactory({ name });
+  expect(created.ok).toBe(true);
+  if (!created.ok) throw new Error("createFactory failed");
+  return created.value;
+}
 
-const events: readonly CellEvent[] = [
-  { type: "leaseGranted" },
-  { type: "landed" },
-  { type: "setupFailed", reason: "clone failed" },
-  { type: "gateCommitted" },
-  { type: "shipEvidence", evidence: apiEvidence },
-];
+describe("transition grid", () => {
+  it("covers every state and event in the union exactly once", () => {
+    expect(new Set(states).size).toBe(states.length);
+    expect(new Set(events.map((event) => event.type)).size).toBe(events.length);
+    expect(Object.keys(expectedLegalEdges)).toHaveLength(states.length * events.length);
+  });
 
-describe("transition table", () => {
   it("accepts exactly the five legal edges", () => {
+    const observedLegal: string[] = [];
+
     for (const state of states) {
       for (const event of events) {
+        const key = `${state}+${event.type}` as const;
+        const expected = expectedLegalEdges[key];
         const result = transition(cellIn(state), event);
-        const legal = canTransition(state, event.type);
-        expect(result.ok, `${state} + ${event.type}`).toBe(legal);
+
+        expect(canTransition(state, event.type), key).toBe(expected);
+        expect(result.ok, key).toBe(expected);
+        if (expected) observedLegal.push(key);
       }
     }
 
-    const legalEdges = states.flatMap((state) =>
-      events.filter((event) => canTransition(state, event.type)).map((event) => `${state}+${event.type}`),
-    );
-    expect(legalEdges).toEqual([
-      "QUEUED+leaseGranted",
-      "LANDING+landed",
-      "LANDING+setupFailed",
-      "READY+gateCommitted",
-      "READY_TO_SHIP+shipEvidence",
-    ]);
+    expect(observedLegal).toHaveLength(legalEdgeCount);
+    expect(observedLegal).toHaveLength(5);
   });
 
   it("refuses all 25 illegal edges with INVALID_TRANSITION", () => {
     let refused = 0;
+
     for (const state of states) {
       for (const event of events) {
-        if (canTransition(state, event.type)) continue;
+        const key = `${state}+${event.type}` as const;
+        if (expectedLegalEdges[key]) continue;
         refused += 1;
+
         const result = transition(cellIn(state), event);
-        expect(result.ok).toBe(false);
+        expect(result.ok, key).toBe(false);
         if (result.ok) continue;
         expect(result.error.code).toBe("INVALID_TRANSITION");
         expect(result.error.details).toMatchObject({ from: state, event: event.type });
       }
     }
+
+    expect(refused).toBe(refusedEdgeCount);
     expect(refused).toBe(25);
   });
 
@@ -118,12 +184,29 @@ describe("transition table", () => {
     expect(result.value.state).toBe("READY_TO_SHIP");
   });
 
-  it("READY_TO_SHIP + shipEvidence records the evidence and ships", () => {
-    const result = transition(cellIn("READY_TO_SHIP"), { type: "shipEvidence", evidence: apiEvidence });
+  it("READY_TO_SHIP + shipEvidence ships with GitHub proof", () => {
+    const result = transition(cellIn("READY_TO_SHIP"), { type: "shipEvidence", evidence: githubEvidence });
     expect(result.ok).toBe(true);
     if (!result.ok) return;
     expect(result.value.state).toBe("SHIPPED");
-    expect(result.value.shipEvidence).toEqual(apiEvidence);
+    expect(result.value.shipEvidence).toEqual({
+      source: "github-api",
+      prUrl: "https://github.com/org/repo/pull/1",
+      mergedAt: "2026-01-01T00:00:00Z",
+      mergedBy: "bot",
+    });
+  });
+
+  it("READY_TO_SHIP + shipEvidence ships with human confirmation", () => {
+    const result = transition(cellIn("READY_TO_SHIP"), { type: "shipEvidence", evidence: humanEvidence });
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.value.state).toBe("SHIPPED");
+    expect(result.value.shipEvidence).toEqual({
+      source: "human-confirmation",
+      prUrl: "https://github.com/org/repo/pull/2",
+      transcriptRef: "transcript-2",
+    });
   });
 
   it("refuses ship evidence from an unknown source", () => {
@@ -133,6 +216,52 @@ describe("transition table", () => {
     if (result.ok) return;
     expect(result.error.code).toBe("INVALID_TRANSITION");
     expect(result.error.details).toMatchObject({ from: "READY_TO_SHIP", event: "shipEvidence" });
+  });
+
+  it("owns GitHub proof after the caller rewrites its object", () => {
+    const callerEvidence = {
+      source: "github-api" as const,
+      prUrl: "https://github.com/org/repo/pull/1",
+      mergedAt: "2026-01-01T00:00:00Z",
+      mergedBy: "bot",
+    };
+
+    const result = transition(cellIn("READY_TO_SHIP"), { type: "shipEvidence", evidence: callerEvidence });
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.value.shipEvidence).not.toBe(callerEvidence);
+
+    callerEvidence.prUrl = "https://github.com/org/repo/pull/999";
+    callerEvidence.mergedBy = "intruder";
+
+    expect(result.value.shipEvidence).toEqual({
+      source: "github-api",
+      prUrl: "https://github.com/org/repo/pull/1",
+      mergedAt: "2026-01-01T00:00:00Z",
+      mergedBy: "bot",
+    });
+  });
+
+  it("owns human confirmation after the caller rewrites its object", () => {
+    const callerEvidence = {
+      source: "human-confirmation" as const,
+      prUrl: "https://github.com/org/repo/pull/2",
+      transcriptRef: "transcript-2",
+    };
+
+    const result = transition(cellIn("READY_TO_SHIP"), { type: "shipEvidence", evidence: callerEvidence });
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.value.shipEvidence).not.toBe(callerEvidence);
+
+    callerEvidence.prUrl = "https://github.com/org/repo/pull/999";
+    callerEvidence.transcriptRef = "transcript-forged";
+
+    expect(result.value.shipEvidence).toEqual({
+      source: "human-confirmation",
+      prUrl: "https://github.com/org/repo/pull/2",
+      transcriptRef: "transcript-2",
+    });
   });
 
   it("does not mutate takeover when the state changes", () => {
@@ -189,12 +318,24 @@ describe("enterTakeover", () => {
 });
 
 describe("leaveTakeover", () => {
-  it("releases an ACTIVE takeover", () => {
+  it("releases an ACTIVE takeover in READY", () => {
     const result = leaveTakeover(cellIn("READY", { takeover: "ACTIVE" }));
     expect(result.ok).toBe(true);
     if (!result.ok) return;
     expect(result.value.takeover).toBe("NONE");
     expect(result.value.state).toBe("READY");
+  });
+
+  it("releases an ACTIVE takeover after the cell advanced to READY_TO_SHIP", () => {
+    const advanced = transition(cellIn("READY", { takeover: "ACTIVE" }), { type: "gateCommitted" });
+    expect(advanced.ok).toBe(true);
+    if (!advanced.ok) return;
+
+    const result = leaveTakeover(advanced.value);
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.value.state).toBe("READY_TO_SHIP");
+    expect(result.value.takeover).toBe("NONE");
   });
 
   it("refuses when no takeover is active", () => {
@@ -207,13 +348,11 @@ describe("leaveTakeover", () => {
 });
 
 describe("requestSleep", () => {
-  it("refuses while a QUEUED cell is pending", () => {
-    const factory = createFactory({ name: "alpha" });
-    expect(factory.ok).toBe(true);
-    if (!factory.ok) return;
+  it("refuses while a QUEUED cell of the factory is pending", () => {
+    const factory = runningFactory();
+    const queued = cellIn("QUEUED", { id: cellId("cell-queued"), factoryId: factory.id });
 
-    const queued = cellIn("QUEUED");
-    const result = requestSleep(factory.value, [queued]);
+    const result = requestSleep(factory, [queued]);
 
     expect(result.ok).toBe(false);
     if (result.ok) return;
@@ -221,28 +360,52 @@ describe("requestSleep", () => {
     expect(result.error.details).toMatchObject({ activeCells: [queued.id] });
   });
 
-  it("sleeps when every cell is finished or failed", () => {
-    const factory = createFactory({ name: "alpha" });
-    expect(factory.ok).toBe(true);
-    if (!factory.ok) return;
-
-    const result = requestSleep(factory.value, [
-      cellIn("SHIPPED", { id: cellId("cell-2") }),
-      cellIn("CELL_SETUP_FAILED", { id: cellId("cell-3") }),
+  it("sleeps when the target factory has no active cells", () => {
+    const factory = runningFactory();
+    const result = requestSleep(factory, [
+      cellIn("SHIPPED", { id: cellId("cell-2"), factoryId: factory.id }),
+      cellIn("CELL_SETUP_FAILED", { id: cellId("cell-3"), factoryId: factory.id }),
     ]);
 
     expect(result.ok).toBe(true);
     if (!result.ok) return;
     expect(result.value.runState).toBe("sleeping");
-    expect(result.value.id).toBe(factory.value.id);
+    expect(result.value.id).toBe(factory.id);
+  });
+
+  it("sleeps when only another factory owns the active cells", () => {
+    const factory = runningFactory("alpha");
+    const otherFactory = runningFactory("beta");
+    expect(otherFactory.id).not.toBe(factory.id);
+
+    const foreignQueued = cellIn("QUEUED", { id: cellId("cell-foreign"), factoryId: otherFactory.id });
+    const ownShipped = cellIn("SHIPPED", { id: cellId("cell-own"), factoryId: factory.id });
+
+    const result = requestSleep(factory, [foreignQueued, ownShipped]);
+
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.value.runState).toBe("sleeping");
+  });
+
+  it("reports only the target factory's active cells", () => {
+    const factory = runningFactory("alpha");
+    const otherFactory = runningFactory("beta");
+
+    const foreignQueued = cellIn("QUEUED", { id: cellId("cell-foreign"), factoryId: otherFactory.id });
+    const ownReady = cellIn("READY", { id: cellId("cell-own"), factoryId: factory.id });
+
+    const result = requestSleep(factory, [foreignQueued, ownReady]);
+
+    expect(result.ok).toBe(false);
+    if (result.ok) return;
+    expect(result.error.code).toBe("SLEEP_PRECONDITION");
+    expect(result.error.details).toMatchObject({ activeCells: [ownReady.id] });
   });
 
   it("refuses when the factory is already asleep", () => {
-    const factory = createFactory({ name: "alpha" });
-    expect(factory.ok).toBe(true);
-    if (!factory.ok) return;
-
-    const sleeping = requestSleep(factory.value, []);
+    const factory = runningFactory();
+    const sleeping = requestSleep(factory, []);
     expect(sleeping.ok).toBe(true);
     if (!sleeping.ok) return;
 
@@ -253,13 +416,29 @@ describe("requestSleep", () => {
   });
 });
 
+describe("untyped input", () => {
+  /* A registry or config file can hand over a value that outlived the compiler's union. */
+  const foreignState = "PAUSED" as unknown as CellState;
+  const foreignEvent = "rebase" as unknown as CellEvent["type"];
+
+  it("refuses an unknown state instead of throwing", () => {
+    expect(canTransition(foreignState, "leaseGranted")).toBe(false);
+
+    const result = transition(cellIn(foreignState), { type: "leaseGranted" });
+    expect(result.ok).toBe(false);
+    if (result.ok) return;
+    expect(result.error.code).toBe("INVALID_TRANSITION");
+  });
+
+  it("refuses an unknown event type", () => {
+    expect(canTransition("QUEUED", foreignEvent)).toBe(false);
+  });
+});
+
 describe("wake", () => {
   it("wakes a sleeping factory", () => {
-    const factory = createFactory({ name: "alpha" });
-    expect(factory.ok).toBe(true);
-    if (!factory.ok) return;
-
-    const sleeping = requestSleep(factory.value, []);
+    const factory = runningFactory();
+    const sleeping = requestSleep(factory, []);
     expect(sleeping.ok).toBe(true);
     if (!sleeping.ok) return;
 
@@ -270,11 +449,8 @@ describe("wake", () => {
   });
 
   it("refuses to wake a running factory", () => {
-    const factory = createFactory({ name: "alpha" });
-    expect(factory.ok).toBe(true);
-    if (!factory.ok) return;
-
-    const result = wake(factory.value);
+    const factory = runningFactory();
+    const result = wake(factory);
     expect(result.ok).toBe(false);
     if (result.ok) return;
     expect(result.error.code).toBe("INVALID_TRANSITION");

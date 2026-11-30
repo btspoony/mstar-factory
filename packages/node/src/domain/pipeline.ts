@@ -1,6 +1,7 @@
 import type { Cell, CellState, ShipEvidence } from "./cell.js";
 import { err, ok, type Result } from "./errors.js";
 import type { Factory } from "./factory.js";
+import type { CellId } from "./ids.js";
 
 export type CellEvent =
   | { readonly type: "leaseGranted" }
@@ -19,11 +20,26 @@ const legalEvents: Readonly<Record<CellState, readonly CellEvent["type"][]>> = {
 };
 
 function refuse(from: CellState, event: CellEvent["type"]): Result<never> {
-  return err("INVALID_TRANSITION", `Cannot apply ${event} to a cell in ${from}`, { from, event });
+  return err("INVALID_TRANSITION", "That event is not allowed from this cell state", {
+    from,
+    event,
+  });
+}
+
+/** All ShipEvidence fields are primitives, so a shallow copy detaches the cell's proof. */
+function snapshotEvidence(evidence: ShipEvidence): ShipEvidence {
+  return evidence.source === "github-api"
+    ? {
+        source: evidence.source,
+        prUrl: evidence.prUrl,
+        mergedAt: evidence.mergedAt,
+        mergedBy: evidence.mergedBy,
+      }
+    : { source: evidence.source, prUrl: evidence.prUrl, transcriptRef: evidence.transcriptRef };
 }
 
 export function canTransition(from: CellState, eventType: CellEvent["type"]): boolean {
-  return legalEvents[from].includes(eventType);
+  return legalEvents[from]?.includes(eventType) ?? false;
 }
 
 export function transition(cell: Cell, event: CellEvent): Result<Cell> {
@@ -43,7 +59,7 @@ export function transition(cell: Cell, event: CellEvent): Result<Cell> {
       if (evidence.source !== "github-api" && evidence.source !== "human-confirmation") {
         return refuse(cell.state, event.type);
       }
-      return ok({ ...cell, state: "SHIPPED", shipEvidence: evidence });
+      return ok({ ...cell, state: "SHIPPED", shipEvidence: snapshotEvidence(evidence) });
     }
   }
 }
@@ -53,7 +69,7 @@ export function isActiveCell(cell: Cell): boolean {
 }
 
 function takeoverGuard(cell: Cell): Result<never> {
-  return err("TAKEOVER_GUARD", `Cell ${cell.id} cannot change takeover`, {
+  return err("TAKEOVER_GUARD", "Cell cannot change takeover in its current state", {
     cellId: cell.id,
     state: cell.state,
     takeover: cell.takeover,
@@ -71,16 +87,20 @@ export function leaveTakeover(cell: Cell): Result<Cell> {
 }
 
 export function requestSleep(factory: Factory, cells: readonly Cell[]): Result<Factory> {
-  const activeCells = cells.filter(isActiveCell).map((cell) => cell.id);
+  const activeCells: CellId[] = [];
+  for (const cell of cells) {
+    if (cell.factoryId === factory.id && isActiveCell(cell)) activeCells.push(cell.id);
+  }
+
   if (factory.runState !== "running" || activeCells.length > 0) {
-    return err("SLEEP_PRECONDITION", `Factory ${factory.id} cannot sleep`, { activeCells });
+    return err("SLEEP_PRECONDITION", "Factory has active cells or is not running", { activeCells });
   }
   return ok({ ...factory, runState: "sleeping" });
 }
 
 export function wake(factory: Factory): Result<Factory> {
   if (factory.runState !== "sleeping") {
-    return err("INVALID_TRANSITION", `Cannot wake a factory in ${factory.runState}`, {
+    return err("INVALID_TRANSITION", "Only a sleeping factory can wake", {
       from: factory.runState,
       event: "wake",
     });
