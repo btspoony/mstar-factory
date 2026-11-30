@@ -42,7 +42,9 @@ export type Attempt = () => Promise<boolean>;
 /**
  * `process.on` (not `once`) and a retryable `stop`: a refusal keeps the Hub serving for its
  * pending landing, so a later signal must still be able to close it. Signals are queued, so a
- * second Ctrl-C during a refused attempt retries once that attempt settles instead of vanishing.
+ * second Ctrl-C during a refused attempt retries once that attempt settles instead of vanishing;
+ * a third while the Hub still refuses force-closes it, which is the operator's only way out when
+ * a landing will never be recovered.
  */
 export function installShutdown(
   server: Pick<ServerHandle, "close">,
@@ -55,8 +57,19 @@ export function installShutdown(
     return closed;
   };
   let queue: Promise<unknown> = Promise.resolve();
+  let refused = 0;
   const onSignal = (): void => {
-    queue = queue.then(() => attempt());
+    queue = queue.then(async () => {
+      // Repeated refusals end the Hub forcibly: the retained handle cannot be recovered here.
+      if (refused >= 2) {
+        await server.close(true);
+        exit(0);
+        return;
+      }
+      const closed = await stop(server, db);
+      if (closed) exit(0);
+      else refused += 1;
+    });
   };
   process.on("SIGINT", onSignal);
   process.on("SIGTERM", onSignal);

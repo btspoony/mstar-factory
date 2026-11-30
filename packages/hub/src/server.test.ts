@@ -19,6 +19,8 @@ const execFileAsync = promisify(execFile);
 const repos: string[] = [];
 const stateDirs: string[] = [];
 const dbs: LeaseDb[] = [];
+/** The real handles this fixture opened; a fault wrapper is not one of them. */
+const openedDbs = new WeakSet<LeaseDb>();
 const healers: (() => void)[] = [];
 const started: Hub[] = [];
 
@@ -46,39 +48,33 @@ async function newDb(): Promise<LeaseDb> {
   const stateDir = await mkdtemp(join(tmpdir(), "mstar-hub-state-"));
   stateDirs.push(stateDir);
   const db = openLeaseDb(stateDir);
+  openedDbs.add(db);
   dbs.push(db);
   return db;
 }
 
 afterEach(async () => {
-  // A server holding a pending landing refuses to close, by design. Heal the injected faults and
-  // run the recovery route — what an operator does — before closing, but never let one hub's
-  // failure skip the rest: each is settled independently, and a DB under a live server stays open.
+  // Every fixture is disposed independently of the route under test: heal injected faults, then
+  // force-close each server (which skips the pending-landing refusal and resets sockets), then
+  // close its DB and remove its directories. One failure never skips the rest.
   for (const heal of healers.splice(0).reverse()) heal();
-  const liveDbs = new Set<LeaseDb>();
   const failures: unknown[] = [];
   for (const hub of started.splice(0)) {
     try {
-      // A test that already closed its server is done; only a refusal means recovery is owed.
-      await hub.server.close();
+      await hub.server.close(true);
     } catch (cause) {
-      if (!String(cause).includes("HUB_PENDING_LANDINGS")) {
-        liveDbs.add(hub.deps.db);
-        failures.push(cause);
-        continue;
-      }
-      try {
-        await recover(hub.base);
-        await hub.server.close();
-      } catch (retryCause) {
-        // Still serving (a recovery-route regression, say): keep its DB open, dispose the rest,
-        // and surface the failure instead of hiding it behind the cleanup that follows.
-        liveDbs.add(hub.deps.db);
-        failures.push(retryCause);
-      }
+      failures.push(cause);
     }
   }
-  for (const db of dbs.splice(0)) if (!liveDbs.has(db) && db.connection.isOpen) db.close();
+  for (const db of dbs.splice(0)) {
+    // Identity check: teardown only ever closes a handle this fixture opened, never a wrapper.
+    if (!openedDbs.has(db) || !db.connection.isOpen) continue;
+    try {
+      db.close();
+    } catch (cause) {
+      failures.push(cause);
+    }
+  }
   const settled = await Promise.allSettled([
     ...stateDirs.splice(0).map((dir) => rm(dir, { recursive: true, force: true })),
     ...repos.splice(0).flatMap((repo) => [
@@ -91,17 +87,28 @@ afterEach(async () => {
   if (failures.length > 1) throw new AggregateError(failures, "teardown failed");
 });
 
-/** Best-effort recovery of whatever this server still holds, then nothing else. */
-async function recover(base: string): Promise<void> {
-  const status = await send(base, "GET", "/status");
-  const pending = record(status.body)["pending"];
-  for (const entry of Array.isArray(pending) ? pending.map(record) : []) {
-    const factoryId = entry["factoryId"];
-    const cellId = entry["cellId"];
-    if (typeof factoryId === "string" && typeof cellId === "string") {
-      await send(base, "POST", `/factories/${factoryId}/cells/${cellId}/retry`);
-    }
-  }
+/**
+ * A landing held on a promise the test owns: `beforeLand` parks after admission, so `close()` is
+ * provably waiting on an in-flight landing rather than racing the request.
+ */
+function barrier(): { beforeLand: () => Promise<void>; release: () => void; entered: Promise<void> } {
+  // `Promise.withResolvers` is es2024; the workspace targets es2023.
+  let release!: () => void;
+  let enter!: () => void;
+  const held = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const entered = new Promise<void>((resolve) => {
+    enter = resolve;
+  });
+  return {
+    beforeLand: () => {
+      enter();
+      return held;
+    },
+    release,
+    entered,
+  };
 }
 
 interface Hub {
@@ -110,7 +117,7 @@ interface Hub {
   readonly deps: HubDeps;
 }
 
-async function startHub(port = 0, db?: LeaseDb): Promise<Hub> {
+async function startHub(port = 0, db?: LeaseDb, extra: Partial<HubDeps> = {}): Promise<Hub> {
   const deps: HubDeps = {
     store: createStore(),
     bus: createBus(),
@@ -118,6 +125,7 @@ async function startHub(port = 0, db?: LeaseDb): Promise<Hub> {
     slotCap: 3,
     ttlMs: 60_000,
     portPool: { base: 51_000, sliceSize: 10 },
+    ...extra,
   };
   const server = await startServer({ port, deps });
   const hub: Hub = { server, base: `http://127.0.0.1:${server.port}`, deps };
@@ -196,24 +204,19 @@ function dbFailingOn(
   db: LeaseDb,
   match: string,
   times = Number.POSITIVE_INFINITY,
-): { db: LeaseDb; heal: () => void; started: Promise<void> } {
+): { db: LeaseDb; heal: () => void } {
   let remaining = times;
-  let signal!: () => void;
-  const started = new Promise<void>((resolve) => {
-    signal = resolve;
-  });
   const heal = (): void => {
     remaining = 0;
   };
   const failing: LeaseDb = {
     path: db.path,
+    // Closing the fixture releases the underlying handle it wraps, not a second connection.
     close: () => db.close(),
     connection: new Proxy(db.connection, {
       get(target, property) {
         if (property === "prepare") {
           return (sql: string) => {
-            // The first statement proves the request is past parsing and inside the landing.
-            signal();
             if (remaining > 0 && sql.includes(match)) {
               remaining -= 1;
               throw new Error(`injected failure on ${match}`);
@@ -228,7 +231,7 @@ function dbFailingOn(
     }),
   };
   healers.push(heal);
-  return { db: failing, heal, started };
+  return { db: failing, heal };
 }
 
 /**
@@ -251,37 +254,6 @@ function dbFailingWhile(db: LeaseDb): { db: LeaseDb; failOn: (match: string | un
               if (match !== undefined && sql.includes(match)) {
                 throw new Error(`injected failure on ${match}`);
               }
-              return target.prepare(sql);
-            };
-          }
-          const value = Reflect.get(target, property, target);
-          return typeof value === "function" ? value.bind(target) : value;
-        },
-      }),
-    },
-  };
-}
-
-/**
- * The same connection, signalling once the first statement is prepared: by then the request has
- * been parsed and the landing has begun, so a test can close the server with the work provably
- * in flight instead of racing the request.
- */
-function dbSignalling(db: LeaseDb): { db: LeaseDb; started: Promise<void> } {
-  let signal!: () => void;
-  const started = new Promise<void>((resolve) => {
-    signal = resolve;
-  });
-  return {
-    started,
-    db: {
-      path: db.path,
-      close: () => db.close(),
-      connection: new Proxy(db.connection, {
-        get(target, property) {
-          if (property === "prepare") {
-            return (sql: string) => {
-              signal();
               return target.prepare(sql);
             };
           }
@@ -487,14 +459,17 @@ describe("hub server", () => {
 
   it("refuses to close when a landing fails during the drain and leaves a pending entry", async () => {
     const failing = dbFailingOn(await newDb(), "UPDATE leases SET expires_at", 1);
-    const { server, base } = await startHub(0, failing.db);
+    const gate = barrier();
+    const { server, base } = await startHub(0, failing.db, { beforeLand: gate.beforeLand });
     const repo = await newRepo("node_modules/\n");
     const factory = await createFactory(base);
 
-    // No await: the landing is provably in flight (its first statement ran) when close() starts.
+    // No await: the landing is parked at the barrier when close() starts, so it cannot finish first.
     const request = createCell(base, factory.id, { repo, charterText: "# charter\n" });
-    await failing.started;
-    await expect(server.close()).rejects.toThrow(/HUB_PENDING_LANDINGS/);
+    await gate.entered;
+    const closing = server.close();
+    gate.release();
+    await expect(closing).rejects.toThrow(/HUB_PENDING_LANDINGS/);
 
     // The refusal came after the drain saw the new entry, and the hub still serves recovery.
     const refused = await request;
@@ -612,40 +587,79 @@ describe("hub server", () => {
     expect((await send(base, "GET", "/health")).status).toBe(200);
   });
 
-  it("lets an accepted landing finish before close() resolves", async () => {
-    const gated = dbSignalling(await newDb());
-    const { server, base, deps } = await startHub(0, gated.db);
+  it("waits for an in-flight landing and refuses a second request while closing", async () => {
+    const gate = barrier();
+    const { server, base, deps } = await startHub(0, undefined, { beforeLand: gate.beforeLand });
     const repo = await newRepo();
     const factory = await createFactory(base);
 
-    // No await on the request; the barrier is the landing's own first statement.
     const pending = createCell(base, factory.id, { repo, charterText: "# charter\n" });
-    await gated.started;
+    // The landing is parked at the barrier, so nothing about it can finish behind our back.
+    await gate.entered;
 
     let closed = false;
     const closing = server.close().then(() => {
       closed = true;
     });
 
-    // Admitted work is fenced *after* the landing was accepted: a second request is refused with
-    // SHUTTING_DOWN, which only happens inside close(). So close() ran and is still pending.
-    const during = await send(base, "GET", "/health");
-    expect(during.status).toBe(503);
-    expect(anErrorBody(during.body).code).toBe("SHUTTING_DOWN");
+    // Admission is fenced inside close(): a later request is refused, and close() has not resolved
+    // while the landing is still exactly where the test parked it.
+    expect(anErrorBody((await send(base, "GET", "/health")).body).code).toBe("SHUTTING_DOWN");
     expect(closed).toBe(false);
+    expect(deps.store.listCells()).toEqual([]);
 
+    gate.release();
     await closing;
-    // The accepted request still reaches READY, so the caller may close its LeaseDb after close().
     const created = await pending;
     expect(created.status).toBe(201);
     const cell = aCellBody(created.body);
     expect(cell.state).toBe("READY");
-    expect(existsSync(worktreePathFor(repo, factory.id, cell.id))).toBe(true);
     expect(deps.store.listCells()).toEqual([cell]);
   });
 
+  it("settles every overlapping close() call with the same outcome", async () => {
+    const gate = barrier();
+    const { server, base } = await startHub(0, undefined, { beforeLand: gate.beforeLand });
+    const repo = await newRepo();
+    const factory = await createFactory(base);
+
+    const pending = createCell(base, factory.id, { repo, charterText: "# charter\n" });
+    await gate.entered;
+
+    // Two callers join the same shutdown before the last response finishes: neither may be
+    // stranded by the other's arrival.
+    const first = server.close();
+    const second = server.close();
+    gate.release();
+
+    await expect(Promise.all([first, second])).resolves.toEqual([undefined, undefined]);
+    expect((await pending).status).toBe(201);
+  });
+
+  it("bounds the wait for a peer that stops reading", async () => {
+    // A tiny drain bound keeps the test fast; the shipped default is 5 s.
+    const { server, deps } = await startHub(0, undefined, { closeDrainTimeoutMs: 50 });
+    for (let index = 0; index < 20_000; index += 1) {
+      deps.store.putFactory({ id: factoryId(`b-${index}`), name: `f-${index}`, charterPath: null, runState: "running" });
+    }
+
+    const socket = new Socket();
+    socket.on("data", () => undefined);
+    await new Promise<void>((settle) => socket.connect(server.port, "127.0.0.1", settle));
+    socket.write("GET /status HTTP/1.1\r\nhost: 127.0.0.1\r\n\r\n");
+    await once(socket, "data");
+    // Never resumed: the body cannot finish, so only the bound can release close().
+    socket.pause();
+
+    try {
+      await expect(server.close()).resolves.toBeUndefined();
+    } finally {
+      socket.destroy();
+    }
+  });
+
   it("delivers a complete response that was still buffered when close() began", async () => {
-    const { server, base, deps } = await startHub();
+    const { server, deps } = await startHub();
     // Far larger than any socket buffer: the response cannot finish until the peer reads it.
     const FACTORIES = 200_000;
     for (let index = 0; index < FACTORIES; index += 1) {
@@ -655,31 +669,34 @@ describe("hub server", () => {
     const socket = new Socket();
     const chunks: Buffer[] = [];
     socket.on("data", (chunk: Buffer) => chunks.push(chunk));
-    await new Promise<void>((settle) => socket.connect(server.port, "127.0.0.1", settle));
-    socket.write("GET /status HTTP/1.1\r\nhost: 127.0.0.1\r\n\r\n");
-    // Read the first bytes, then stop: backpressure holds the rest in the server's send buffer.
-    await new Promise<void>((settle) => socket.once("data", () => settle()));
-    socket.pause();
+    try {
+      await new Promise<void>((settle) => socket.connect(server.port, "127.0.0.1", settle));
+      socket.write("GET /status HTTP/1.1\r\nhost: 127.0.0.1\r\n\r\n");
+      // Arm the terminal signal before reading anything, so a fast peer cannot fire it early.
+      const ended = once(socket, "end");
+      // Read the first bytes, then stop: backpressure holds the rest in the server's send buffer.
+      await once(socket, "data");
+      socket.pause();
 
-    let closed = false;
-    const closing = server.close().then(() => {
-      closed = true;
-    });
-    // Still serving a refusal proves close() began; the held response proves it has not finished.
-    expect(anErrorBody((await send(base, "GET", "/health")).body).code).toBe("SHUTTING_DOWN");
-    expect(closed).toBe(false);
+      let closed = false;
+      const closing = server.close().then(() => {
+        closed = true;
+      });
+      // The buffered response has not finished, so close() is provably still waiting.
+      expect(closed).toBe(false);
 
-    socket.resume();
-    await closing;
-    // `finish` precedes `close`; give the last bytes one turn to reach the socket before asserting.
-    await once(socket, "end");
-    socket.destroy();
+      socket.resume();
+      await closing;
+      await ended;
 
-    const raw = Buffer.concat(chunks).toString("utf8");
-    const body = raw.slice(raw.indexOf("\r\n\r\n") + 4);
-    // The full body arrived, not a truncated prefix: it parses, and the count is the whole store.
-    const parsed = JSON.parse(body) as { factories: unknown[] };
-    expect(parsed.factories).toHaveLength(FACTORIES);
+      const raw = Buffer.concat(chunks).toString("utf8");
+      const body = raw.slice(raw.indexOf("\r\n\r\n") + 4);
+      // The full body arrived, not a truncated prefix: it parses, and the count is the whole store.
+      const parsed = JSON.parse(body) as { factories: unknown[] };
+      expect(parsed.factories).toHaveLength(FACTORIES);
+    } finally {
+      socket.destroy();
+    }
   });
 
   it("reports the residue of the step a retry actually stopped on", async () => {

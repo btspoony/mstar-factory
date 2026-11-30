@@ -32,13 +32,25 @@ export interface HubDeps {
   readonly ttlMs: number;
   /** Absent → cells land without a port lease. */
   readonly portPool?: { readonly base: number; readonly sliceSize: number };
+  /**
+   * Test seam: awaited after admission and before the landing runs, so a fixture can hold a
+   * request in flight. Never set in production.
+   */
+  readonly beforeLand?: () => Promise<void>;
+  /** How long `close()` waits for buffered responses before resetting their sockets. */
+  readonly closeDrainTimeoutMs?: number;
 }
 
 export interface ServerHandle {
   readonly port: number;
   /** The address the listener actually bound (`127.0.0.1` by construction). */
   readonly address: string;
-  close(): Promise<void>;
+  /**
+   * Graceful stop: refuses with `HUB_PENDING_LANDINGS` while a recovery handle stands, and waits
+   * for buffered responses up to `CLOSE_DRAIN_TIMEOUT_MS`. `force` skips both and resets sockets —
+   * the only way to stop a Hub whose pending landing will never be recovered.
+   */
+  close(force?: boolean): Promise<void>;
 }
 
 /** The plan's error → status map; every error response goes through it. */
@@ -54,6 +66,9 @@ const STATUS: Readonly<Record<DomainErrorCode, number>> = {
 };
 
 const MAX_PORT = 65_535;
+
+/** A peer still not reading a buffered response after this has already lost it; stop waiting. */
+const CLOSE_DRAIN_TIMEOUT_MS = 5_000;
 
 /** Refusals this process raises itself (shutdown, a bug). No domain rule produced them. */
 const OWN_STATUS = { shutdown: 503, internal: 500 } as const;
@@ -414,6 +429,9 @@ async function handle(
     const created = createCell({ factoryId: factory.id, repoPath: repo.value });
     if (!created.ok) return fail(res, created.error);
 
+    // Test seam: admission has happened, the landing has not — a fixture can hold it here.
+    if (deps.beforeLand !== undefined) await deps.beforeLand();
+
     const landed = await landOnFreeSlice(
       {
         db: deps.db,
@@ -453,24 +471,55 @@ export function startServer(input: { port: number; deps: HubDeps }): Promise<Ser
   const inflight = new Set<Promise<void>>();
   /** Responses still writing; a `finish`/`close` on one retires it. */
   const writing = new Set<ServerResponse>();
-  let idle: (() => void) | undefined;
+  /** One shared drain signal: every caller awaits the same promise, so none can lose its wake-up. */
+  let drainWaiter: { promise: Promise<void>; resolve: () => void } | undefined;
+  let attempt: Promise<void> | undefined;
   let closing = false;
 
   const track = (res: ServerResponse): void => {
     writing.add(res);
     const done = (): void => {
       writing.delete(res);
-      if (writing.size === 0) idle?.();
+      if (writing.size === 0 && drainWaiter !== undefined) {
+        drainWaiter.resolve();
+        drainWaiter = undefined;
+      }
     };
     res.once("finish", done);
     res.once("close", done);
   };
 
   /** Resolves once every accepted response has flushed or its peer is gone. */
-  const drained = (): Promise<void> =>
-    writing.size === 0 ? Promise.resolve() : new Promise<void>((settle) => (idle = settle));
+  const drained = (): Promise<void> => {
+    if (writing.size === 0) return Promise.resolve();
+    if (drainWaiter === undefined) {
+      let resolve!: () => void;
+      const promise = new Promise<void>((settle) => {
+        resolve = settle;
+      });
+      drainWaiter = { promise, resolve };
+    }
+    return drainWaiter.promise;
+  };
 
-  const server = createServer((req, res) => {
+  /** The drain, bounded: a peer that never reads cannot pin shutdown forever. */
+  const drainedOrTimeout = async (timeoutMs: number): Promise<boolean> => {
+    const pending = drained();
+    let timer: NodeJS.Timeout | undefined;
+    const timed = new Promise<"timeout">((resolve) => {
+      timer = setTimeout(() => resolve("timeout"), timeoutMs);
+      timer.unref();
+    });
+    try {
+      return (await Promise.race([pending.then(() => "drained" as const), timed])) === "drained";
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+    }
+  };
+
+  // The timeout interval is what makes `requestTimeout` real: the default check runs every 30 s,
+  // so a 3 s threshold could still pin a drain for half a minute.
+  const server = createServer({ connectionsCheckingInterval: 500 }, (req, res) => {
     track(res);
     if (closing) {
       reject(res, OWN_STATUS.shutdown, "SHUTTING_DOWN", "the hub is shutting down");
@@ -494,42 +543,64 @@ export function startServer(input: { port: number; deps: HubDeps }): Promise<Ser
     // A client that sends headers then stalls would otherwise pin the drain for Node's 300 s
     // default; this caps it while still fitting a large local charter.
     server.requestTimeout = 3_000;
+    server.headersTimeout = 5_000;
     server.listen(input.port, "127.0.0.1", () => {
       const { port, address } = server.address() as AddressInfo;
-      settle({
-        port,
-        address,
-        close: async () => {
-          // Checked first for a fast, informative refusal, and again after the drain: an accepted
-          // landing can fail while closing and register a handle no earlier check could see.
-          const refuse = (): never => {
-            throw new Error(`HUB_PENDING_LANDINGS: ${[...pending.keys()].join(", ")}`);
-          };
-          closing = true;
-          try {
+      const shutdown = async (force: boolean): Promise<void> => {
+        // Checked first for a fast, informative refusal, and again after the drain: an accepted
+        // landing can fail while closing and register a handle no earlier check could see.
+        const refuse = (): never => {
+          throw new Error(`HUB_PENDING_LANDINGS: ${[...pending.keys()].join(", ")}`);
+        };
+        closing = true;
+        try {
+          if (!force) {
             // Accepted requests finish — including any landing they are still running — so their
             // outcome, pending entries included, is settled before shutdown is judged.
             await Promise.all(inflight);
             // Then their responses: `res.end()` only queues bytes, and destroying the socket here
-            // would truncate a result the caller has already committed to.
-            await drained();
+            // would truncate a result the caller has already committed to. The bound is the
+            // truncation rule: a peer silent this long has already lost the response.
+            const flushed = await drainedOrTimeout(
+              deps.closeDrainTimeoutMs ?? CLOSE_DRAIN_TIMEOUT_MS,
+            );
             if (pending.size > 0) {
               // Nothing is closed yet: stay serving so `POST …/retry` can still finish the cleanup.
               closing = false;
               refuse();
             }
-            // Every accepted response has finished. Only *idle* sockets are reset (pooled keep-alive
-            // ones), never a socket part-way through writing a response we just waited for.
+            // Every response that could finish has finished. A reset here is only for the peer the
+            // bound above gave up on; idle keep-alive sockets are released by `server.close()`.
             const closed = new Promise<void>((resolve) => server.close(() => resolve()));
-            server.closeIdleConnections();
+            if (!flushed) server.closeAllConnections();
+            else server.closeIdleConnections();
             await closed;
-          } catch (cause) {
-            // A refusal or a failed drain leaves the hub as it was, still reachable.
-            closing = false;
-            throw cause;
+            return;
           }
-        },
-      });
+          const closed = new Promise<void>((resolve) => server.close(() => resolve()));
+          server.closeAllConnections();
+          await closed;
+        } catch (cause) {
+          // A refusal or a failed drain leaves the hub as it was, still reachable.
+          closing = false;
+          throw cause;
+        }
+      };
+
+      const close = (force = false): Promise<void> => {
+        // One attempt shared by every caller: an overlapping call must settle with the same outcome
+        // instead of racing for the drain's wake-up.
+        if (attempt === undefined) {
+          attempt = shutdown(force).catch((cause: unknown) => {
+            // A refusal is retryable: drop the attempt so the next call starts a fresh one.
+            attempt = undefined;
+            throw cause;
+          });
+        }
+        return attempt;
+      };
+
+      settle({ port, address, close });
     });
   });
 }
