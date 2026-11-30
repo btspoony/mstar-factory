@@ -246,8 +246,9 @@ function failLanding(
   const detail: unknown = landed.error.details["cell"];
   const details: Record<string, unknown> = {
     ...landed.error.details,
-    // A slot refusal never reached a state transition, so it reports the cell this route made.
-    cell: recovery?.cell ?? (isCell(detail) ? detail : fallback),
+    // The transitioned cell the domain reports is the failing one; `recovery.cell` is the handle's
+    // pre-transition snapshot, and a slot refusal never transitioned at all.
+    cell: isCell(detail) ? detail : (recovery?.cell ?? fallback),
   };
   // The domain's own `cleanup.retry` hint names an in-process handle, not a wire operation.
   delete details["cleanup"];
@@ -428,18 +429,31 @@ export function startServer(input: { port: number; deps: HubDeps }): Promise<Ser
       settle({
         port,
         close: async () => {
-          if (pending.size > 0) {
+          // Checked first for a fast, informative refusal, and again after the drain: an accepted
+          // landing can fail while closing and register a handle no earlier check could see.
+          const refuse = (): never => {
             throw new Error(`HUB_PENDING_LANDINGS: ${[...pending.keys()].join(", ")}`);
-          }
+          };
           closing = true;
-          // Stop accepting, and drop keep-alive sockets that hold no request: nothing new starts.
-          const closed = new Promise<void>((resolve) => server.close(() => resolve()));
-          server.closeIdleConnections();
-          // Accepted requests finish — including any landing they are still running — before the
-          // handle resolves, so a caller may close its LeaseDb afterwards without stranding work.
-          await Promise.all(inflight);
-          server.closeAllConnections();
-          await closed;
+          try {
+            // Accepted requests finish — including any landing they are still running — so their
+            // outcome, pending entries included, is settled before shutdown is judged.
+            await Promise.all(inflight);
+            if (pending.size > 0) {
+              // Nothing is closed yet: stay serving so `POST …/retry` can still finish the cleanup.
+              closing = false;
+              refuse();
+            }
+            // Nothing new can start and nothing is in flight: drain idle sockets and the listener.
+            const closed = new Promise<void>((resolve) => server.close(() => resolve()));
+            server.closeIdleConnections();
+            server.closeAllConnections();
+            await closed;
+          } catch (cause) {
+            // A refusal or a failed drain leaves the hub as it was, still reachable.
+            closing = false;
+            throw cause;
+          }
         },
       });
     });

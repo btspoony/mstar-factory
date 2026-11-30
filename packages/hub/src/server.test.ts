@@ -166,8 +166,12 @@ function dbFailingOn(
   db: LeaseDb,
   match: string,
   times = Number.POSITIVE_INFINITY,
-): { db: LeaseDb; heal: () => void } {
+): { db: LeaseDb; heal: () => void; started: Promise<void> } {
   let remaining = times;
+  let signal!: () => void;
+  const started = new Promise<void>((resolve) => {
+    signal = resolve;
+  });
   const heal = (): void => {
     remaining = 0;
   };
@@ -178,6 +182,8 @@ function dbFailingOn(
       get(target, property) {
         if (property === "prepare") {
           return (sql: string) => {
+            // The first statement proves the request is past parsing and inside the landing.
+            signal();
             if (remaining > 0 && sql.includes(match)) {
               remaining -= 1;
               throw new Error(`injected failure on ${match}`);
@@ -192,7 +198,7 @@ function dbFailingOn(
     }),
   };
   healers.push(heal);
-  return { db: failing, heal };
+  return { db: failing, heal, started };
 }
 
 /**
@@ -394,6 +400,48 @@ describe("hub server", () => {
     expect(anErrorBody(retried.body).code).toBe("NOT_FOUND");
     expect(record((await send(base, "GET", "/status")).body)["pending"]).toEqual([]);
     expect(deps.store.listCells()).toEqual([]);
+  });
+
+  it("reports the failing CELL_SETUP_FAILED cell when a setup failure cannot roll back", async () => {
+    // The setup fails after the worktree exists; its unwind then fails one release, leaving the
+    // handle's pre-transition LANDING snapshot as the wrong cell to report.
+    const failing = dbFailingOn(await newDb(), "UPDATE leases SET expires_at", 1);
+    const { base } = await startHub(0, failing.db);
+    const repo = await newRepo("node_modules/\n");
+    const factory = await createFactory(base);
+
+    const refused = await createCell(base, factory.id, { repo, charterText: "# charter\n" });
+
+    expect(refused.status).toBe(409);
+    const error = anErrorBody(refused.body);
+    expect(error.code).toBe("LANDING_FAILED");
+    const cell = aCellBody(error.details["cell"]);
+    expect(cell.state).toBe("CELL_SETUP_FAILED");
+    expect(cell.failureReason).toContain("gitignore_missing_mstar");
+    // The recovery handle names the same cell, so both facts agree.
+    expect(record((await send(base, "GET", "/status")).body)["pending"]).toEqual([
+      { factoryId: factory.id, cellId: cell.id, residue: expect.any(String) },
+    ]);
+  });
+
+  it("refuses to close when a landing fails during the drain and leaves a pending entry", async () => {
+    const failing = dbFailingOn(await newDb(), "UPDATE leases SET expires_at", 1);
+    const { server, base } = await startHub(0, failing.db);
+    const repo = await newRepo("node_modules/\n");
+    const factory = await createFactory(base);
+
+    // No await: the landing is provably in flight (its first statement ran) when close() starts.
+    const request = createCell(base, factory.id, { repo, charterText: "# charter\n" });
+    await failing.started;
+    await expect(server.close()).rejects.toThrow(/HUB_PENDING_LANDINGS/);
+
+    // The refusal came after the drain saw the new entry, and the hub still serves recovery.
+    const refused = await request;
+    const cell = aCellBody(anErrorBody(refused.body).details["cell"]);
+    expect((await send(base, "GET", "/health")).status).toBe(200);
+    expect(record((await send(base, "GET", "/status")).body)["pending"]).toEqual([
+      { factoryId: factory.id, cellId: cell.id, residue: expect.any(String) },
+    ]);
   });
 
   it("refuses to close while a pending landing would be stranded", async () => {
