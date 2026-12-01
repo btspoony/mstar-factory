@@ -47,6 +47,9 @@ export interface HubDeps {
   readonly probeEnv?: () => ProbeReport | Promise<ProbeReport>;
   /** How long `close()` waits for buffered responses before resetting their sockets. */
   readonly closeDrainTimeoutMs?: number;
+  /** Test seams: the WebSocket fan-out bound and the close-to-termination grace. */
+  readonly maxBufferedBytes?: number;
+  readonly closeGraceMs?: number;
 }
 
 export interface ServerHandle {
@@ -636,6 +639,8 @@ export function startServer(input: { port: number; deps: HubDeps }): Promise<Ser
         token: deps.token,
         isClosing: () => closing,
         factoryExists: (id) => findFactory(deps.store, id) !== undefined,
+        ...(deps.maxBufferedBytes === undefined ? {} : { maxBufferedBytes: deps.maxBufferedBytes }),
+        ...(deps.closeGraceMs === undefined ? {} : { closeGraceMs: deps.closeGraceMs }),
       });
       const { port, address } = server.address() as AddressInfo;
       /** One shutdown, graceful or forced; a later `close(true)` upgrades a graceful one in place. */

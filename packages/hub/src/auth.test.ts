@@ -48,4 +48,11 @@ describe("hub authorization", () => {
       });
     }
   });
+
+  it("refuses an empty configured secret even against an empty bearer", () => {
+    expect(authorize({ origin: undefined, authorization: "Bearer " }, "")).toEqual({
+      status: 401,
+      code: "UNAUTHORIZED",
+    });
+  });
 });

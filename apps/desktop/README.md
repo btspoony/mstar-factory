@@ -50,18 +50,26 @@ hub: HUB_STATE_DIR_INVALID: MSTAR_HUB_STATE_DIR must be an absolute path, got ".
 (exit 1, the same startup-error path as an occupied port). Before it opens the
 lease DB it creates the directory `0700`, or tightens an existing one to `0700`.
 It then generates a fresh 32-byte token and publishes
-`$MSTAR_HUB_STATE_DIR/hub.token` only after the listener has bound: the file
-mode is set to `0600` before any new byte lands, an existing permissive file
-included, so a start that fails on an occupied port leaves a running Hub's token
-exactly as it was. The startup line names the state directory and never the
-token. Every mutating HTTP request — `POST /factories`,
-`POST /factories/:id/cells`, `POST …/retry` — then needs
+`$MSTAR_HUB_STATE_DIR/hub.token` only after the listener has bound: the token is
+written to a fresh `0600` file (`hub.token.new-<pid>`), synced, and renamed over
+`hub.token`. A descriptor opened on an earlier, more permissive file keeps those
+old bytes — it never reads the new bearer — and a start that fails on an occupied
+port leaves a running Hub's token exactly as it was. The startup line names the
+state directory and never the token. Every mutating HTTP request — `POST
+/factories`, `POST /factories/:id/cells`, `POST …/retry` — then needs
 `Authorization: Bearer <token>`, and the read routes (`/health`, `/status`,
 `/env`) stay open. Restarting the Hub is how a token is revoked.
 
-The desktop reads the same file and refuses to guess a directory of its own.
-While the variable is unset it shows "未配置" and no Hub is running; with one
-absolute directory exported for both processes the token matches.
+The variable is read **per process**, so the three behaviours are independent:
+
+- The Hub refuses to start without it: `HUB_STATE_DIR_INVALID`, exit 1.
+- The desktop shows "未配置" and cannot read a token, so it cannot reach any Hub.
+- The CLI answers `HUB_STATE_DIR_INVALID` (or takes an absolute `--state-dir`).
+
+A desktop launched without the variable beside a Hub started with it (from
+another shell) is unconfigured — not evidence that nothing is listening. The fix
+is the desktop's own launch environment; with one absolute directory exported
+for both processes the token matches.
 
 ## Commands
 

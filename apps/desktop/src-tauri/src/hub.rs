@@ -22,6 +22,10 @@ const WS_ORIGIN: &str = "ws://127.0.0.1:4270";
 const PING_TIMEOUT: Duration = Duration::from_secs(2);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(15);
 
+/// An unanswered WebSocket upgrade is dropped after this: a stalled handshake must
+/// surface as `hub.disconnected` instead of leaving the page pending forever.
+pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// The authenticated socket `connect` hands back; the command owns it for one
 /// subscription and never parts with the stream type.
 pub type HubSocket = WebSocketStream<MaybeTlsStream<TcpStream>>;
@@ -100,9 +104,30 @@ where
     }
 }
 
+/// `connect` bounded by `timeout`: an upgrade that never answers is dropped and
+/// reported as unreachable. There is no retry: a user refresh may subscribe again.
+pub async fn connect_within(
+    timeout: Duration,
+    url: &str,
+    token: &str,
+) -> Result<HubSocket, ShellError> {
+    match tokio::time::timeout(
+        timeout,
+        connect_with(|request| connect_async(request), url, token),
+    )
+    .await
+    {
+        Ok(result) => result,
+        Err(_) => Err(ShellError::new(
+            "HUB_UNREACHABLE",
+            format!("Hub unreachable: WebSocket handshake did not complete within {timeout:?}"),
+        )),
+    }
+}
+
 /// Opens one authenticated socket.
 pub async fn connect(url: &str, token: &str) -> Result<HubSocket, ShellError> {
-    connect_with(|request| connect_async(request), url, token).await
+    connect_within(CONNECT_TIMEOUT, url, token).await
 }
 
 /// One Hub event as the webview sees it: the wire envelope itself. `seq` is the
@@ -207,6 +232,7 @@ mod tests {
     use super::*;
     use std::io::{Read, Write};
     use std::net::{SocketAddr, TcpListener, TcpStream};
+    use std::time::Instant;
     use std::sync::{Arc, Mutex, PoisonError};
     use std::thread::JoinHandle;
 
@@ -451,6 +477,82 @@ mod tests {
             .err()
             .expect("the port is closed");
         assert_eq!(error.code, "HUB_UNREACHABLE");
+    }
+
+    /// A peer that accepts the TCP connection and never answers the upgrade; the
+    /// worker ends when the client's socket closes, which it signals on `closed`.
+    fn stalling_peer() -> (String, std::sync::mpsc::Receiver<()>, JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (closed_tx, closed_rx) = std::sync::mpsc::channel::<()>();
+        let worker = std::thread::spawn(move || {
+            let Ok((mut stream, _)) = listener.accept() else {
+                return;
+            };
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+            let mut buffer = [0u8; 1024];
+            loop {
+                match stream.read(&mut buffer) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {}
+                }
+            }
+            let _ = closed_tx.send(());
+        });
+        (format!("ws://{addr}/ws/hub/summary"), closed_rx, worker)
+    }
+
+    #[tokio::test]
+    async fn connect_within_bounds_a_stalled_handshake() {
+        let (url, closed, worker) = stalling_peer();
+        let started = Instant::now();
+
+        let error = connect_within(Duration::from_millis(200), &url, "test-token")
+            .await
+            .err()
+            .expect("the stalled handshake is abandoned");
+
+        assert_eq!(error.code, "HUB_UNREACHABLE");
+        assert!(error.message.contains("handshake"), "{}", error.message);
+        assert!(started.elapsed() < Duration::from_secs(2));
+        // The dropped future closed its socket, and the peer sees the connection end.
+        assert!(
+            closed.recv_timeout(Duration::from_secs(2)).is_ok(),
+            "the peer must observe the abandoned connection close"
+        );
+        let _ = worker.join();
+    }
+
+    #[tokio::test]
+    async fn a_timed_out_connect_reports_hub_disconnected_and_retires_the_entry() {
+        use crate::subscriptions::SubscriptionRegistry;
+
+        let (url, _closed, worker) = stalling_peer();
+        let registry = SubscriptionRegistry::default();
+        let generation = registry.begin("main", registry.epoch("main")).unwrap();
+        let (start, waiting) = tokio::sync::oneshot::channel::<()>();
+        let _ = start.send(());
+        let mut frames = Vec::new();
+
+        registry
+            .drive(
+                "main",
+                generation,
+                waiting,
+                connect_within(Duration::from_millis(200), &url, "test-token"),
+                |frame| {
+                    frames.push(frame);
+                    Ok(())
+                },
+            )
+            .await;
+
+        assert!(registry.get("main").is_none(), "the failed entry is retired");
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0].seq, 0);
+        assert_eq!(frames[0].event["type"], "hub.disconnected");
+        assert_eq!(frames[0].event["code"], serde_json::Value::Null);
+        let _ = worker.join();
     }
 
     #[test]

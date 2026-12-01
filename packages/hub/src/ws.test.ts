@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
-import { connect } from "node:net";
+import { connect, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
@@ -64,7 +64,7 @@ interface Hub {
   readonly server: ServerHandle;
 }
 
-async function startHub(): Promise<Hub> {
+async function startHub(extra: Partial<HubDeps> = {}): Promise<Hub> {
   const stateDir = await mkdtemp(join(tmpdir(), "mstar-ws-state-"));
   stateDirs.push(stateDir);
   const db = openLeaseDb(stateDir);
@@ -77,6 +77,7 @@ async function startHub(): Promise<Hub> {
     slotCap: 3,
     ttlMs: 60_000,
     portPool: { base: 51_000, sliceSize: 10 },
+    ...extra,
   };
   const server = await startServer({ port: 0, deps });
   started.push(server);
@@ -188,6 +189,37 @@ function statusOf(raw: string): number {
   const match = /^HTTP\/1\.1 (\d{3})/.exec(raw);
   if (match?.[1] === undefined) throw new Error(`no status line in ${raw.slice(0, 80)}`);
   return Number(match[1]);
+}
+
+/**
+ * A raw peer that completes the upgrade and then stops reading: it never answers a close frame,
+ * so only the server's terminate can end it. Resolves once the 101 response arrived.
+ */
+function pausedUpgrade(port: number): Promise<{ readonly socket: Socket; readonly closed: Promise<void> }> {
+  const socket = connect(port, "127.0.0.1");
+  const closed = new Promise<void>((settle) => socket.once("close", () => settle()));
+  return new Promise((settle, fail) => {
+    socket.once("error", fail);
+    socket.once("data", () => {
+      socket.pause();
+      settle({ socket, closed });
+    });
+    socket.once("connect", () => {
+      socket.write(
+        [
+          "GET /ws/hub/summary HTTP/1.1",
+          `Host: 127.0.0.1:${port}`,
+          "Upgrade: websocket",
+          "Connection: Upgrade",
+          "Sec-WebSocket-Version: 13",
+          "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==",
+          `Authorization: Bearer ${TEST_TOKEN}`,
+          "",
+          "",
+        ].join("\r\n"),
+      );
+    });
+  });
 }
 
 describe("parseUpgradeTarget", () => {
@@ -379,18 +411,65 @@ describe("hub websocket", () => {
     socket.close();
   });
 
-  it("closes a slow client at the backpressure bound", async () => {
+  it("retires the client whose write crosses the backpressure bound, with no later frame", async () => {
     const hub = await startHub();
     const socket = await open(hub, "/ws/hub/summary");
     const code = closed(socket);
-    // The peer is not draining: every buffered byte count reads past the 1 MiB bound.
-    const stub = vi.spyOn(WebSocket.prototype, "bufferedAmount", "get").mockReturnValue(2 * 1024 * 1024);
+    // The check that follows the crossing write reads far past the default 1 MiB bound.
+    const buffered = vi
+      .spyOn(WebSocket.prototype, "bufferedAmount", "get")
+      .mockReturnValue(2 * 1024 * 1024);
+    const send = vi.spyOn(WebSocket.prototype, "send");
     try {
       await post(hub.base, "/factories", { name: "factory-1" });
+      // A second event while the peer is closing must not reach it.
+      await post(hub.base, "/factories", { name: "factory-2" });
 
       expect(await code).toBe(1008);
+      expect(send).toHaveBeenCalledTimes(1);
     } finally {
-      stub.mockRestore();
+      send.mockRestore();
+      buffered.mockRestore();
+    }
+  });
+
+  it("terminates a peer that never answers the close frame within the grace", async () => {
+    const hub = await startHub({ closeGraceMs: 200 });
+    const peer = await pausedUpgrade(hub.server.port);
+    const terminate = vi.spyOn(WebSocket.prototype, "terminate");
+
+    try {
+      const startedAt = Date.now();
+      await hub.server.close();
+
+      // Well above the 200 ms grace but far below the 5 s default: terminate ran.
+      expect(Date.now() - startedAt).toBeLessThan(1_000);
+      expect(terminate).toHaveBeenCalled();
+    } finally {
+      terminate.mockRestore();
+    }
+    // The paused peer can only observe the terminated connection once it reads again.
+    peer.socket.resume();
+    await peer.closed;
+  });
+
+  it("clears its close timer when the peer answers inside the grace", async () => {
+    // Only the grace timer is faked: the close handshake itself still runs on real sockets.
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const terminate = vi.spyOn(WebSocket.prototype, "terminate");
+    try {
+      const hub = await startHub({ closeGraceMs: 1_000 });
+      const socket = await open(hub, "/ws/hub/summary");
+      const code = closed(socket);
+
+      await hub.server.close();
+
+      expect(await code).toBe(1001);
+      expect(terminate).not.toHaveBeenCalled();
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      terminate.mockRestore();
+      vi.useRealTimers();
     }
   });
 });

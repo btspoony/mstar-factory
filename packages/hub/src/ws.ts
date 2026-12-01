@@ -16,6 +16,9 @@ export interface WebSocketInput {
   /** Read per upgrade, so a stop in progress refuses the peer instead of accepting it. */
   readonly isClosing: () => boolean;
   readonly factoryExists: (factoryId: string) => boolean;
+  /** Test seams: the fan-out bound (default 1 MiB) and the close grace below. */
+  readonly maxBufferedBytes?: number;
+  readonly closeGraceMs?: number;
 }
 
 export interface WebSocketHandle {
@@ -65,6 +68,9 @@ export function parseUpgradeTarget(raw: string | undefined): UpgradeTarget {
 /** A peer buffered past this has stopped reading; it is closed rather than queued for. */
 const MAX_BUFFERED_BYTES = 1024 * 1024;
 
+/** How long a peer may take to answer a close frame before the socket is terminated. */
+export const WS_CLOSE_GRACE_MS = 5_000;
+
 /** Status line text: the refusal has no body, so this is all the peer reads. */
 const REASON: Readonly<Record<400 | 401 | 403 | 404 | 503, string>> = {
   400: "Bad Request",
@@ -90,6 +96,31 @@ function matches(client: Client, event: BusEvent): boolean {
     : event.cell.factoryId === client.factoryId;
 }
 
+/** Terminates a peer at once and settles when its socket is gone. */
+function terminateNow(socket: WebSocket): Promise<void> {
+  if (socket.readyState === WebSocket.CLOSED) return Promise.resolve();
+  return new Promise<void>((settle) => {
+    socket.once("close", () => settle());
+    socket.terminate();
+  });
+}
+
+/**
+ * Closes one peer and terminates it when no close event arrives within `graceMs`: a peer that
+ * does not answer the close frame cannot hold the server open.
+ */
+function retire(socket: WebSocket, code: number, graceMs: number): Promise<void> {
+  if (socket.readyState === WebSocket.CLOSED) return Promise.resolve();
+  return new Promise<void>((settle) => {
+    const timer = setTimeout(() => socket.terminate(), graceMs);
+    socket.once("close", () => {
+      clearTimeout(timer);
+      settle();
+    });
+    socket.close(code);
+  });
+}
+
 /**
  * Terminates `/ws/hub/summary` and `/ws/factories/:factoryId/stage` on the server's `upgrade`
  * event and fans out every `BusEvent` as `{ seq, event }`. The single subscription is created with
@@ -99,6 +130,10 @@ function matches(client: Client, event: BusEvent): boolean {
 export function attachWebSocket(server: HttpServer, input: WebSocketInput): WebSocketHandle {
   const wss = new WebSocketServer({ noServer: true });
   const clients = new Set<Client>();
+  /** Sockets already told to close: the frame that crossed the bound is their last. */
+  const retiring = new WeakSet<WebSocket>();
+  const maxBufferedBytes = input.maxBufferedBytes ?? MAX_BUFFERED_BYTES;
+  const closeGraceMs = input.closeGraceMs ?? WS_CLOSE_GRACE_MS;
   /** Process-wide, both endpoints: every event takes the next number, delivered or not. */
   let seq = 0;
   let disposed = false;
@@ -107,12 +142,15 @@ export function attachWebSocket(server: HttpServer, input: WebSocketInput): WebS
     seq += 1;
     const frame = JSON.stringify({ seq, event });
     for (const client of clients) {
-      if (client.socket.readyState !== WebSocket.OPEN) continue;
-      if (client.socket.bufferedAmount > MAX_BUFFERED_BYTES) {
-        client.socket.close(1008);
-        continue;
+      // A peer already closing receives no further frame.
+      if (retiring.has(client.socket) || client.socket.readyState !== WebSocket.OPEN) continue;
+      if (!matches(client, event)) continue;
+      client.socket.send(frame);
+      // Checked after the write: the write that crosses the bound is the peer's last frame.
+      if (client.socket.bufferedAmount > maxBufferedBytes) {
+        retiring.add(client.socket);
+        void retire(client.socket, 1008, closeGraceMs);
       }
-      if (matches(client, event)) client.socket.send(frame);
     }
   });
 
@@ -148,17 +186,8 @@ export function attachWebSocket(server: HttpServer, input: WebSocketInput): WebS
     closeAll(code, force = false) {
       const gone: Promise<void>[] = [];
       for (const client of clients) {
-        gone.push(
-          new Promise<void>((settle) => {
-            if (client.socket.readyState === WebSocket.CLOSED) {
-              settle();
-              return;
-            }
-            client.socket.once("close", () => settle());
-            if (force) client.socket.terminate();
-            else client.socket.close(code);
-          }),
-        );
+        retiring.add(client.socket);
+        gone.push(force ? terminateNow(client.socket) : retire(client.socket, code, closeGraceMs));
       }
       return Promise.all(gone).then(() => undefined);
     },

@@ -1,9 +1,10 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::future::Future;
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use tauri::async_runtime::JoinHandle;
 use tauri::webview::PageLoadEvent;
+use tauri::{WebviewWindow, WindowEvent};
 use tokio::sync::oneshot;
 
 use crate::error::ShellError;
@@ -36,7 +37,6 @@ pub struct Active {
 #[derive(Default)]
 struct Registry {
     next_generation: u64,
-    hooked: HashSet<String>,
     entries: HashMap<String, Subscription>,
     epochs: HashMap<String, u64>,
 }
@@ -160,10 +160,11 @@ impl SubscriptionRegistry {
         true
     }
 
-    /// What a window's `Destroyed` listener does.
+    /// Window destruction: a new epoch starts and the entry is retired under one
+    /// lock, so a subscribe dispatched by the destroyed document is refused
+    /// before it can create work.
     pub fn destroyed(&self, label: &str) {
-        let _ = self.remove(label);
-        self.unhook(label);
+        self.page_loaded(label);
     }
 
     #[allow(dead_code)] // read by the lifecycle tests
@@ -174,18 +175,6 @@ impl SubscriptionRegistry {
             phase: entry.phase,
             finished: entry.task.as_ref().is_none_or(|task| task.inner().is_finished()),
         })
-    }
-
-    /// True the first time a label asks for its window-destroyed hook, so a
-    /// re-subscribe does not stack a second listener on the same window.
-    pub fn mark_hooked(&self, label: &str) -> bool {
-        self.lock().hooked.insert(label.to_string())
-    }
-
-    /// Forgets a label's hook once its window is destroyed, so a window created
-    /// later under the same label registers its own listener.
-    pub fn unhook(&self, label: &str) {
-        self.lock().hooked.remove(label);
     }
 
     /// The body of one subscription task. It first awaits `start`: the command
@@ -254,6 +243,19 @@ pub fn on_page_load(
         PageLoadEvent::Started => handle_started(registry, label),
         PageLoadEvent::Finished => inject_epoch(registry, label, eval),
     }
+}
+
+/// The `Destroyed` listener `lib.rs` installs per declared window at `setup`,
+/// before any subscription IPC can run: destruction bumps the label's epoch and
+/// retires its entry, so a delayed subscribe for the destroyed window is refused.
+pub fn on_destroyed(registry: &Arc<SubscriptionRegistry>, window: &WebviewWindow) {
+    let registry = Arc::clone(registry);
+    let label = window.label().to_string();
+    window.on_window_event(move |event| {
+        if matches!(event, WindowEvent::Destroyed) {
+            registry.destroyed(&label);
+        }
+    });
 }
 
 #[cfg(test)]
@@ -580,12 +582,11 @@ mod tests {
     }
 
     #[test]
-    fn a_destroyed_window_cancels_a_stalled_connect_and_rearms_its_hook() {
+    fn a_destroyed_window_cancels_a_stalled_connect() {
         tauri::async_runtime::block_on(async {
             let Endpoint { url, accepted, closed } = endpoint(Script::Stall).await;
             let registry = Arc::new(SubscriptionRegistry::default());
             let generation = registry.begin("main", registry.epoch("main")).unwrap();
-            assert!(registry.mark_hooked("main"));
             let dropped = Arc::new(AtomicBool::new(false));
             let task = spawn_relay(&registry, "main", generation, url, Arc::clone(&dropped));
             assert!(registry.attach("main", generation, task));
@@ -595,7 +596,6 @@ mod tests {
             wait_for(|| dropped.load(Ordering::SeqCst)).await;
             within("the aborted connection to close", closed).await.unwrap();
             assert!(registry.get("main").is_none());
-            assert!(registry.mark_hooked("main"), "a replacement window re-arms the hook");
         });
     }
 
@@ -957,15 +957,98 @@ mod tests {
     }
 
     #[test]
-    fn the_destroyed_hook_is_registered_once_per_window() {
-        let registry = SubscriptionRegistry::default();
-        assert!(registry.mark_hooked("main"));
-        assert!(!registry.mark_hooked("main"), "a re-subscribe adds no second listener");
-        assert!(registry.mark_hooked("other"));
+    fn destroyed_retires_live_and_pending_entries_and_bumps_the_epoch() {
+        tauri::async_runtime::block_on(async {
+            let live_endpoint = endpoint(Script::Wait).await;
+            let pending_endpoint = endpoint(Script::Stall).await;
+            let registry = Arc::new(SubscriptionRegistry::default());
 
-        // A destroyed window leaves no listener behind: a replacement window
-        // under the same label registers its own.
+            let live_generation = registry.begin("live", registry.epoch("live")).unwrap();
+            let dropped_live = Arc::new(AtomicBool::new(false));
+            let live_task = spawn_relay(
+                &registry,
+                "live",
+                live_generation,
+                live_endpoint.url.clone(),
+                Arc::clone(&dropped_live),
+            );
+            assert!(registry.attach("live", live_generation, live_task));
+            within("the live handshake", live_endpoint.accepted).await.unwrap();
+            wait_for(|| registry.get("live").is_some_and(|entry| entry.phase == Phase::Live)).await;
+
+            let pending_generation = registry.begin("pending", registry.epoch("pending")).unwrap();
+            let dropped_pending = Arc::new(AtomicBool::new(false));
+            let pending_task = spawn_relay(
+                &registry,
+                "pending",
+                pending_generation,
+                pending_endpoint.url.clone(),
+                Arc::clone(&dropped_pending),
+            );
+            assert!(registry.attach("pending", pending_generation, pending_task));
+            within("the pending upgrade request", pending_endpoint.accepted).await.unwrap();
+
+            // The one `Destroyed` listener `lib.rs` installs calls exactly this.
+            registry.destroyed("live");
+            registry.destroyed("pending");
+
+            // An aborted task is dropped, which `Dropped` observes on the same boundary
+            // `is_finished()` would report.
+            wait_for(|| dropped_live.load(Ordering::SeqCst)).await;
+            wait_for(|| dropped_pending.load(Ordering::SeqCst)).await;
+            within("the live connection to close", live_endpoint.closed).await.unwrap();
+            within("the pending connection to close", pending_endpoint.closed).await.unwrap();
+            assert!(registry.get("live").is_none(), "the live entry is retired");
+            assert!(registry.get("pending").is_none(), "the pending entry is retired");
+            assert_eq!(registry.epoch("live"), 1, "destruction bumps the epoch exactly once");
+            assert_eq!(registry.epoch("pending"), 1);
+        });
+    }
+
+    #[test]
+    fn a_delayed_subscribe_after_destruction_is_refused_before_creating_work() {
+        let registry = SubscriptionRegistry::default();
+        let old_epoch = registry.epoch("main");
         registry.destroyed("main");
-        assert!(registry.mark_hooked("main"));
+
+        let error = registry.begin("main", old_epoch).unwrap_err();
+        assert_eq!(error.code, "STALE_PAGE_EPOCH");
+        assert!(
+            registry.get("main").is_none(),
+            "a destroyed window opens no entry"
+        );
+        assert!(!registry.attach("main", old_epoch + 1, {
+            tauri::async_runtime::spawn(std::future::pending::<()>())
+        }));
+        assert!(registry.get("main").is_none());
+    }
+
+    #[test]
+    fn a_delayed_subscribe_after_a_successor_cannot_disturb_it() {
+        tauri::async_runtime::block_on(async {
+            let Endpoint { url, accepted, closed } = endpoint(Script::Wait).await;
+            let registry = Arc::new(SubscriptionRegistry::default());
+            let old_epoch = registry.epoch("main");
+            registry.destroyed("main");
+            assert_eq!(registry.epoch("main"), old_epoch + 1);
+
+            // The replacement window subscribes with the epoch it was handed.
+            let generation = subscribe(&registry, "main", &url);
+            within("the successor handshake", accepted).await.unwrap();
+            wait_for(|| registry.get("main").is_some_and(|entry| entry.phase == Phase::Live)).await;
+
+            // The destroyed document's command is refused; nothing it owns is disturbed.
+            let error = registry.begin("main", old_epoch).unwrap_err();
+            assert_eq!(error.code, "STALE_PAGE_EPOCH");
+            let active = registry.get("main").expect("the successor survives");
+            assert_eq!(active.generation, generation);
+            assert_eq!(active.phase, Phase::Live);
+            let mut closed = closed;
+            assert!(
+                closed.try_recv().is_err(),
+                "the successor's connection stays open"
+            );
+            registry.destroyed("main");
+        });
     }
 }

@@ -1,4 +1,4 @@
-import { chmodSync, mkdirSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, closeSync, mkdirSync, openSync, readdirSync, readSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { generateToken, tokenMatches } from "../../packages/hub/src/token.js";
@@ -33,6 +33,8 @@ describe("startup", () => {
     chmodSync(repo.stateDir, 0o777);
     const stale = "stale-token-from-an-earlier-run";
     writeFileSync(join(repo.stateDir, "hub.token"), `${stale}\n`, { mode: 0o644 });
+    // A descriptor an earlier reader may still hold on the permissive file.
+    const staleFd = openSync(join(repo.stateDir, "hub.token"), "r");
 
     const a = await startHub(repo.stateDir);
 
@@ -41,6 +43,16 @@ describe("startup", () => {
     const published = readToken(repo.stateDir);
     expect(tokenMatches(a.token, `Bearer ${published}`)).toBe(true);
     expect(tokenMatches(a.token, `Bearer ${stale}`)).toBe(false);
+
+    // Publication wrote a fresh inode: the stale descriptor keeps the old bytes and never
+    // yields the live bearer, and no staging file survives the rename.
+    const buffer = Buffer.alloc(64);
+    const read = readSync(staleFd, buffer, 0, buffer.length, 0);
+    const staleBytes = buffer.subarray(0, read).toString("utf8").trim();
+    closeSync(staleFd);
+    expect(tokenMatches(a.token, `Bearer ${staleBytes}`)).toBe(false);
+    expect(tokenMatches(stale, `Bearer ${staleBytes}`)).toBe(true);
+    expect(readdirSync(repo.stateDir).filter((entry) => entry.startsWith("hub.token.new-"))).toEqual([]);
 
     // A second start on the occupied port: it must exit without touching A's published token.
     const beforeB = readToken(repo.stateDir);

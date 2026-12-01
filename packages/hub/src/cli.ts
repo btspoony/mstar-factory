@@ -144,21 +144,39 @@ type Auth =
   | { readonly ok: true; readonly token: string }
   | { readonly ok: false; readonly exit: number };
 
+/** `--state-dir` syntax before any file I/O: an explicit relative path is usage, never a read. */
+function stateDirUsage(parsed: Parsed, out: Output): number | undefined {
+  const flagged = flag(parsed, "--state-dir");
+  return flagged !== undefined && !isAbsolute(flagged)
+    ? usage(out, "--state-dir must be an absolute path")
+    : undefined;
+}
+
 /**
- * The bearer a mutating command needs: `--state-dir` (absolute, else usage) or else
- * `MSTAR_HUB_STATE_DIR`; the token is read from `hub.token` there. Every failure answers before a
- * request is built, so a missing state dir or token never reaches the Hub.
+ * The bearer a mutating command needs: `--state-dir` or else `MSTAR_HUB_STATE_DIR`; the token is
+ * read from `hub.token` there. Every failure answers before a request is built, so a missing state
+ * dir, an unreadable token or no token never reaches the Hub.
  */
 function authFor(parsed: Parsed, out: Output): Auth {
-  const flagged = flag(parsed, "--state-dir");
-  if (flagged !== undefined && !isAbsolute(flagged)) {
-    return { ok: false, exit: usage(out, "--state-dir must be an absolute path") };
-  }
-  const dir = resolveStateDir(flagged ?? process.env.MSTAR_HUB_STATE_DIR);
+  const dir = resolveStateDir(flag(parsed, "--state-dir") ?? process.env.MSTAR_HUB_STATE_DIR);
   if (!dir.ok) {
     return { ok: false, exit: emit(out, { error: { code: dir.code, message: dir.message, details: {} } }) };
   }
-  const token = readToken(dir.dir);
+  let token: string | undefined;
+  try {
+    token = readToken(dir.dir);
+  } catch (cause) {
+    return {
+      ok: false,
+      exit: emit(out, {
+        error: {
+          code: "HUB_TOKEN_UNREADABLE",
+          message: String(cause),
+          details: { dir: dir.dir },
+        },
+      }),
+    };
+  }
   if (token === undefined) {
     return {
       ok: false,
@@ -253,6 +271,9 @@ export async function cli(
   }
 
   if (name === "factory create" && target !== undefined) {
+    // Syntax before any file I/O: a relative --state-dir is usage 2, not a charter read.
+    const syntax = stateDirUsage(parsed, out);
+    if (syntax !== undefined) return syntax;
     const charterPath = flag(parsed, "--charter");
     if (charterPath === undefined) {
       const auth = authFor(parsed, out);
@@ -282,6 +303,8 @@ export async function cli(
   }
 
   if (name === "cell create" && target !== undefined) {
+    const syntax = stateDirUsage(parsed, out);
+    if (syntax !== undefined) return syntax;
     const repo = flag(parsed, "--repo");
     const charter = flag(parsed, "--charter");
     const slice = sliceOf(parsed);
