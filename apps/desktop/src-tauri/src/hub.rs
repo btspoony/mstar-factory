@@ -1,13 +1,26 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
+use tokio::net::TcpStream;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::http::HeaderValue;
+use tokio_tungstenite::tungstenite::Error as WsError;
+use tokio_tungstenite::{connect_async, MaybeTlsStream, WebSocketStream};
+
 use crate::error::ShellError;
 
 /// A-21 fixes the port; `packages/hub/src/cli.ts` (DEFAULT_PORT) carries the same number.
 pub const ORIGIN: &str = "http://127.0.0.1:4270";
 
+/// The same fixed port, for the two `ws.ts` endpoints.
+const WS_ORIGIN: &str = "ws://127.0.0.1:4270";
+
 const PING_TIMEOUT: Duration = Duration::from_secs(2);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// The authenticated socket `connect` hands back; the command owns it for one
+/// subscription and never parts with the stream type.
+pub type HubSocket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
 /// Where the Hub's token file lives. `None` unless the state directory is an
 /// absolute path — an empty or relative value reads as not configured instead
@@ -15,6 +28,53 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(15);
 pub fn token_path() -> Option<PathBuf> {
     let dir = PathBuf::from(std::env::var_os("MSTAR_HUB_STATE_DIR")?);
     dir.is_absolute().then(|| dir.join("hub.token"))
+}
+
+/// One path segment: anything outside the unreserved set is percent-encoded, so
+/// a factory id can never introduce a second segment.
+fn encode_segment(value: &str) -> String {
+    let mut encoded = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
+                encoded.push(byte as char);
+            }
+            _ => encoded.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    encoded
+}
+
+/// `ws.ts` `^/ws/hub/summary$`.
+pub fn summary_url() -> String {
+    format!("{WS_ORIGIN}/ws/hub/summary")
+}
+
+/// `ws.ts` `^/ws/factories/<one segment>/stage$`.
+pub fn stage_url(factory_id: &str) -> String {
+    format!("{WS_ORIGIN}/ws/factories/{}/stage", encode_segment(factory_id))
+}
+
+/// Opens one authenticated socket: the bearer is the only place the token
+/// leaves `TokenCell`, and it never appears in an error message.
+pub async fn connect(url: &str, token: &str) -> Result<HubSocket, ShellError> {
+    let unreachable =
+        |error: String| ShellError::new("HUB_UNREACHABLE", format!("Hub unreachable: {error}"));
+    let mut request = url
+        .into_client_request()
+        .map_err(|error| unreachable(error.to_string()))?;
+    let bearer = HeaderValue::from_str(&format!("Bearer {token}"))
+        .map_err(|_| unreachable("the bearer is not a header value".to_string()))?;
+    request.headers_mut().insert("authorization", bearer);
+    match connect_async(request).await {
+        Ok((socket, _)) => Ok(socket),
+        // A refused upgrade is an HTTP answer — 401, 403 or 404 by `ws.ts`.
+        Err(WsError::Http(response)) => Err(ShellError::new(
+            "HUB_WS_REFUSED",
+            format!("WebSocket upgrade answered HTTP {}", response.status().as_u16()),
+        )),
+        Err(error) => Err(unreachable(error.to_string())),
+    }
 }
 
 /// One GET against a fixed loopback origin, answering with the status and the raw
@@ -243,5 +303,89 @@ mod tests {
             Some(value) => std::env::set_var("MSTAR_HUB_STATE_DIR", value),
             None => std::env::remove_var("MSTAR_HUB_STATE_DIR"),
         }
+    }
+
+    /// One endpoint that completes the WebSocket handshake only when the
+    /// request carries `expected`; anything else answers `401` from the same
+    /// handshake. The recorded header is what the client actually sent.
+    async fn serve_handshake(expected: &'static str) -> (String, Arc<Mutex<Option<String>>>) {
+        use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
+        use tokio_tungstenite::tungstenite::http::{Response as HttpResponse, StatusCode};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let slot = Arc::clone(&seen);
+        tokio::spawn(async move {
+            let Ok((stream, _)) = listener.accept().await else {
+                return;
+            };
+            let handshake = tokio_tungstenite::accept_hdr_async(
+                stream,
+                move |request: &Request, response: Response| {
+                    let presented = request
+                        .headers()
+                        .get("authorization")
+                        .and_then(|value| value.to_str().ok())
+                        .map(str::to_string);
+                    *slot.lock().unwrap_or_else(PoisonError::into_inner) = presented.clone();
+                    if presented.as_deref() == Some(expected) {
+                        Ok(response)
+                    } else {
+                        Err(HttpResponse::builder()
+                            .status(StatusCode::UNAUTHORIZED)
+                            .body(Some("unauthorized".to_string()))
+                            .expect("a fixed 401 response builds"))
+                    }
+                },
+            );
+            // The client drops the socket right after `connect`; the outcome is
+            // read from `seen` and the 401 the client received.
+            let _ = handshake.await;
+        });
+        (format!("ws://{addr}/ws/hub/summary"), seen)
+    }
+
+    #[tokio::test]
+    async fn connect_sends_the_bearer_and_maps_refusals() {
+        let (url, seen) = serve_handshake("Bearer test-token").await;
+        let socket = connect(&url, "test-token").await.unwrap();
+        drop(socket);
+        assert_eq!(
+            seen.lock().unwrap_or_else(PoisonError::into_inner).as_deref(),
+            Some("Bearer test-token"),
+            "the upgrade request must carry the bearer"
+        );
+
+        // A refused upgrade is the HTTP status, and the message names no token.
+        let (url, _) = serve_handshake("Bearer test-token").await;
+        let error = connect(&url, "wrong-token").await.err().expect("the upgrade is refused");
+        assert_eq!(error.code, "HUB_WS_REFUSED");
+        assert!(error.message.contains("401"), "{}", error.message);
+        assert!(!error.message.contains("wrong-token"));
+
+        // Nothing listening is a transport failure, not a refusal.
+        let dead = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = dead.local_addr().unwrap();
+        drop(dead);
+        let error = connect(&format!("ws://{addr}/ws/hub/summary"), "test-token")
+            .await
+            .err()
+            .expect("the port is closed");
+        assert_eq!(error.code, "HUB_UNREACHABLE");
+    }
+
+    #[test]
+    fn urls_match_the_two_hub_endpoints() {
+        assert_eq!(summary_url(), "ws://127.0.0.1:4270/ws/hub/summary");
+        assert_eq!(
+            stage_url("factory-1"),
+            "ws://127.0.0.1:4270/ws/factories/factory-1/stage"
+        );
+        // One segment only: a slash or a space cannot add a path segment.
+        assert_eq!(
+            stage_url("a/b c"),
+            "ws://127.0.0.1:4270/ws/factories/a%2Fb%20c/stage"
+        );
     }
 }

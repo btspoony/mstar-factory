@@ -1,4 +1,4 @@
-import { invoke } from "@tauri-apps/api/core";
+import { Channel, invoke } from "@tauri-apps/api/core";
 import type { ProbeReport } from "@mstar-factory/hub";
 
 import {
@@ -18,14 +18,30 @@ const refreshButton = document.querySelector<HTMLButtonElement>("#refresh")!;
 
 let rows: ProbeRow[] = [];
 
+/** One `hub.summary` frame: the Hub's `{ seq, event }` envelope; `seq` 0 is `hub.disconnected`. */
+interface HubEventFrame {
+  readonly seq: number;
+  readonly event: { readonly type: string };
+}
+
+let lastEvent: string | null = null;
+let status: { configured: boolean; ping: PingOutcome; tokenError: ShellError | null } | null =
+  null;
+
+function paintStatus(): void {
+  if (status === null) return;
+  const { label, tone } = hubStatus(status.configured, status.ping, status.tokenError, lastEvent);
+  statusLine.textContent = label;
+  statusLine.dataset.tone = tone;
+}
+
 function renderStatus(
   configured: boolean,
   ping: PingOutcome,
   tokenError: ShellError | null,
 ): void {
-  const { label, tone } = hubStatus(configured, ping, tokenError);
-  statusLine.textContent = label;
-  statusLine.dataset.tone = tone;
+  status = { configured, ping, tokenError };
+  paintStatus();
 }
 
 function renderPanel(nextRows: ProbeRow[], error: string | null): void {
@@ -87,4 +103,23 @@ async function refresh(): Promise<void> {
 }
 
 refreshButton.addEventListener("click", () => void refresh());
-void refresh();
+
+// One subscription for the window's lifetime. It follows the first refresh
+// because the socket needs the token the managed cell reads; a closed socket
+// ends it and the page shows the last event instead of reconnecting (A-22
+// defers reconnect).
+async function subscribe(): Promise<void> {
+  const channel = new Channel<HubEventFrame>((frame) => {
+    lastEvent = frame.event.type;
+    paintStatus();
+  });
+  try {
+    await invoke("subscribe_hub_events", { kind: "summary", factoryId: null, channel });
+  } catch (error) {
+    // No event arrived: the shell's code stands in, so the line names why.
+    lastEvent = toShellError(error).code;
+    paintStatus();
+  }
+}
+
+void refresh().then(subscribe);

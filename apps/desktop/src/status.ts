@@ -42,21 +42,26 @@ export type PingOutcome =
  * 在线/离线 or another error verbatim — with the token state as a suffix,
  * never replacing it. The suffix is `token 未配置` when unconfigured, the
  * read error's message verbatim when the token file cannot be read; none
- * once configured.
+ * once configured. `lastEvent` appends the newest summary event after it.
  */
 export function hubStatus(
   configured: boolean,
   ping: PingOutcome,
   tokenError: ShellError | null = null,
+  lastEvent: string | null = null,
 ): HubState {
   const connectivity = ping.ok
     ? { label: `在线 ${ping.origin}`, tone: "ok" as Tone }
     : ping.error.code === "HUB_UNREACHABLE"
       ? { label: "离线", tone: "error" as Tone }
       : { label: ping.error.message, tone: "error" as Tone };
-  if (configured && tokenError === null) return connectivity;
+  const suffixes = [
+    tokenError?.message ?? (configured ? null : "token 未配置"),
+    lastEvent === null ? null : `最近事件 ${lastEvent}`,
+  ].filter((suffix): suffix is string => suffix !== null);
+  if (suffixes.length === 0) return connectivity;
   return {
-    label: `${connectivity.label} · ${tokenError?.message ?? "token 未配置"}`,
+    label: `${connectivity.label} · ${suffixes.join(" · ")}`,
     tone: tokenError === null ? connectivity.tone : "error",
   };
 }

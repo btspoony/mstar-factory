@@ -9,7 +9,8 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             commands::read_hub_token,
             commands::ping_hub,
-            commands::probe_env
+            commands::probe_env,
+            commands::subscribe_hub_events
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

@@ -61,6 +61,17 @@ describe("hubStatus", () => {
       tone: "error",
     });
   });
+
+  it("appends the last event type after the token suffix", () => {
+    expect(hubStatus(true, online, null, "factory.created")).toEqual({
+      label: "在线 127.0.0.1:4270 · 最近事件 factory.created",
+      tone: "ok",
+    });
+    expect(hubStatus(false, offline, null, "hub.disconnected")).toEqual({
+      label: "离线 · token 未配置 · 最近事件 hub.disconnected",
+      tone: "error",
+    });
+  });
 });
 
 describe("probeRows", () => {
