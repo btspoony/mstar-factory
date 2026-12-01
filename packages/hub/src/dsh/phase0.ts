@@ -14,36 +14,35 @@
 import { execFile, execFileSync, spawn } from "node:child_process";
 import {
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
   readFileSync,
   realpathSync,
+  renameSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
-import { copyFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join } from "node:path";
 import { createInterface } from "node:readline";
-import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { compareSnapshot, rowsOf } from "./compare.ts";
 import { DSH_PIN, PROFILE_IDS, type ProfileId } from "./pin.ts";
 import {
   dumpArgs,
+  GENERATION_FILES,
   materializeConsoleProfile,
   PROFILE_PATCHES,
-  publishSnapshots,
-  recoverSnapshots,
+  publishCandidate,
   snapshotText,
   writeAtomic,
   type Generation,
 } from "./snapshot.ts";
 import { normalizeDump, serializeTree, type NormalizedTree } from "./yaml.ts";
 
-const HERE = dirname(fileURLToPath(import.meta.url));
 const execFileAsync = promisify(execFile);
 
 const TESTS = [1, 2, 3, 4, 5, 6, 7] as const;
@@ -156,40 +155,27 @@ function requireOutDir(): string {
 }
 
 const outDir = requireOutDir();
+
+// Publish mode: the only writer of the current generation. It never validates, never reports, and
+// starts no dsh child of its own.
+if (process.argv.includes("--publish")) {
+  const result = publishCandidate(outDir);
+  if (!result.ok) {
+    console.error(result.reason);
+    process.exit(1);
+  }
+  if (result.warning !== undefined) console.error(`WARN: ${result.warning}`);
+  console.log("phase0: published the snapshots generation");
+  process.exit(0);
+}
+
+// Validate mode never writes snapshots/; it refuses to look current while an earlier report exists.
 mkdirSync(outDir, { recursive: true });
-// A run starts by discarding every earlier artifact: nothing here can be mistaken for this run's result.
-for (const entry of readdirSync(outDir, { withFileTypes: true })) {
-  if (entry.isFile()) rmSync(join(outDir, entry.name));
-}
-// A crash during a previous publication can leave staging files; they are not evidence of anything.
-for (const entry of readdirSync(HERE)) {
-  if (entry.startsWith("sdk-closure.json.tmp-")) rmSync(join(HERE, entry), { force: true });
-}
-for (const entry of existsSync(join(HERE, "snapshots")) ? readdirSync(join(HERE, "snapshots")) : []) {
-  if (entry.includes(".tmp-")) rmSync(join(HERE, "snapshots", entry), { force: true });
-}
+invalidatePriorReport();
+clearEvidence();
 
 const executable = requiredAbsolute("DSH_PHASE0_EXECUTABLE");
 const nodeBin = requiredAbsolute("DSH_PHASE0_NODE");
-
-// Recovery runs before any staging: an interrupted publication must never look current.
-recoverSnapshots();
-
-// The root is created outside the transaction: there is nothing to clean when this itself fails.
-const root = mkdtempSync(join(tmpdir(), "mstar-dsh-phase0-"));
-const home = join(root, "home");
-const osHome = join(root, "os-home");
-let marker = "";
-let cleanup: { ok: boolean; cause?: string } = { ok: true };
-let interrupted: NodeJS.Signals | null = null;
-let activeChild: { kill: (signal?: NodeJS.Signals) => boolean } | null = null;
-let generation: Generation | null = null;
-
-const onSignal = (signal: NodeJS.Signals): void => {
-  interrupted = signal;
-  stops.push(`INTERRUPTED:${signal}`);
-  activeChild?.kill("SIGTERM");
-};
 
 /** Every byte the procedure saw from a child, kept for the credential scan. */
 const captured: string[] = [];
@@ -210,17 +196,22 @@ let go = false;
 let globalBefore: { path: string; version: string } = { path: "", version: "" };
 let globalAfter: { path: string; version: string } = { path: "", version: "" };
 let executableVersion = "";
+let nodeVersion = "";
 let dumpResolvesPlugin = false;
 let consoleSigninName = "";
 let rowKeys: string[] = [];
+let candidateComplete = false;
+let candidateFiles: string[] = [];
+let cleanup: { ok: boolean; cause?: string } = { ok: true };
+let interrupted: NodeJS.Signals | null = null;
+let activeChild: { kill: (signal?: NodeJS.Signals) => boolean } | null = null;
+let generation: Generation | null = null;
 
-const nodeVersion = (() => {
-  try {
-    return execFileSync(nodeBin, ["--version"], { encoding: "utf8" }).trim();
-  } catch {
-    return "";
-  }
-})();
+const onSignal = (signal: NodeJS.Signals): void => {
+  interrupted = signal;
+  stops.push(`INTERRUPTED:${signal}`);
+  activeChild?.kill("SIGTERM");
+};
 
 const childEnv = (): NodeJS.ProcessEnv => ({
   PATH: "/usr/bin:/bin",
@@ -289,11 +280,59 @@ async function globalFingerprint(): Promise<{ path: string; version: string }> {
   return { path, version: stdout.trim() };
 }
 
-function newerThan(dir: string, since: string): string[] {
-  // `/` is never the intended target; a path that derives to it must not scan the whole filesystem.
-  if (dir === "/" || !existsSync(dir)) return [];
-  const out = execFileSync("find", [dir, "-newer", since, "-print"], { encoding: "utf8" });
-  return out.split("\n").filter((line) => line.length > 0);
+/** Path → mtime of every entry under `dir`; the post-cleanup check is filesystem-only. */
+function snapshotTree(dir: string): Record<string, number> {
+  const entries: Record<string, number> = {};
+  const walk = (current: string): void => {
+    let listing;
+    try {
+      listing = readdirSync(current, { withFileTypes: true });
+    } catch {
+      entries[current] = -1;
+      return;
+    }
+    for (const entry of listing) {
+      const path = join(current, entry.name);
+      try {
+        entries[path] = lstatSync(path).mtimeMs;
+      } catch {
+        entries[path] = -1;
+      }
+      if (entry.isDirectory() && !entry.isSymbolicLink()) walk(path);
+    }
+  };
+  if (dir !== "/" && existsSync(dir)) walk(dir);
+  return entries;
+}
+
+function sameTree(before: Record<string, number>, after: Record<string, number>): boolean {
+  const paths = Object.keys(before);
+  return paths.length === Object.keys(after).length && paths.every((path) => after[path] === before[path]);
+}
+
+/** The evidence directory's earlier report stops being current before any other evidence is deleted. */
+function invalidatePriorReport(): void {
+  const report = join(outDir, "phase0-report.json");
+  if (!existsSync(report)) return;
+  try {
+    renameSync(report, `${report}.stale`);
+  } catch (error) {
+    console.error(`phase0: cannot invalidate the prior report: ${error instanceof Error ? error.message : String(error)}`);
+    process.exit(1);
+  }
+}
+
+/** Everything except the invalidated report is this run's to rewrite. */
+function clearEvidence(): void {
+  for (const entry of readdirSync(outDir, { withFileTypes: true })) {
+    if (entry.name === "phase0-report.json.stale") continue;
+    try {
+      rmSync(join(outDir, entry.name), { recursive: entry.isDirectory(), force: true });
+    } catch (error) {
+      console.error(`phase0: cannot clear ${entry.name}: ${error instanceof Error ? error.message : String(error)}`);
+      process.exit(1);
+    }
+  }
 }
 
 function inNodeRange(version: string): boolean {
@@ -534,7 +573,6 @@ async function main(): Promise<void> {
   console.log(`phase0: isolated root ${root}`);
 
   // --- Test 1 (first half): exact version, engine gate -------------------------------------------
-  globalBefore = await globalFingerprint();
   if (!inNodeRange(nodeVersion.replace(/^v/, ""))) fail(1, `node-out-of-range:${nodeVersion}`);
   executableVersion = (await runDsh("version", ["--version"])).trim();
   if (executableVersion !== DSH_PIN.version) fail(1, `version:${executableVersion}`);
@@ -674,18 +712,10 @@ async function main(): Promise<void> {
   }
   evaluated.add(7);
 
-  // --- The real home and the global package stay untouched (uses the in-root start marker) ------
-  const touched = [
-    ...newerThan(join(homedir(), ".dsh"), marker),
-    ...newerThan(globalPackageRoot(globalBefore.path), marker),
-  ];
-  if (touched.length > 0) fail(1, `written-outside-isolation:${touched[0] ?? ""}`);
-
   rowKeys = [
     ...new Set([...dumps.values()].flatMap((dump) => rowObjects(dump.tree).flatMap((row) => Object.keys(row)))),
   ].sort();
 
-  // The generation is built in memory; it is staged and published only after the root is gone.
   generation = {
     "headless.json": snapshotText("headless", serializeTree(headless.tree)),
     "sdk.json": snapshotText("sdk", serializeTree(sdk.tree)),
@@ -695,6 +725,25 @@ async function main(): Promise<void> {
       rows: [...SDK_CLOSURE].sort((left, right) => left.id.localeCompare(right.id)),
     }),
   };
+
+  // The candidate is this run's only generation output; `--publish` alone may promote it.
+  const candidateDir = join(outDir, "candidate");
+  try {
+    rmSync(candidateDir, { recursive: true, force: true });
+    mkdirSync(candidateDir, { recursive: true });
+    for (const name of GENERATION_FILES) writeAtomic(candidateDir, name, generation[name]);
+    candidateFiles = readdirSync(candidateDir).sort();
+    candidateComplete = candidateFiles.join() === [...GENERATION_FILES].sort().join();
+  } catch (error) {
+    stops.push(`candidate:${error instanceof Error ? error.message : String(error)}`);
+  }
+  if (!candidateComplete) stops.push("candidate:incomplete");
+
+  // Post-run fingerprint: the last processes this run starts, before the root is removed.
+  globalAfter = await globalFingerprint();
+  if (globalAfter.path !== globalBefore.path || globalAfter.version !== globalBefore.version) {
+    fail(1, `global-dsh-changed:${globalBefore.path}@${globalBefore.version}->${globalAfter.path}@${globalAfter.version}`);
+  }
 }
 
 /** Written on every exit path, including a thrown procedure error, so evidence can never claim go falsely. */
@@ -716,6 +765,7 @@ function writeReport(): void {
     global: { before: globalBefore, after: globalAfter },
     consoleSigninName,
     cleanup: cleanup.cause === undefined ? { ok: cleanup.ok } : { ok: cleanup.ok, cause: cleanup.cause },
+    candidate: { complete: candidateComplete, files: candidateFiles },
   };
   writeAtomic(outDir, "phase0-report.json", `${JSON.stringify(report, null, 2)}\n`);
   if (!report.go) {
@@ -723,14 +773,29 @@ function writeReport(): void {
   }
 }
 
+// The root is created outside the transaction: there is nothing to clean when this itself fails.
+const root = mkdtempSync(join(tmpdir(), "mstar-dsh-phase0-"));
+const home = join(root, "home");
+const osHome = join(root, "os-home");
+
+// Pre-run state: the global fingerprint first, its filesystem snapshot right after.
+globalBefore = await globalFingerprint();
+const preRealHome = snapshotTree(join(homedir(), ".dsh"));
+const preGlobalPackage = snapshotTree(globalPackageRoot(globalBefore.path));
+
 process.on("SIGINT", onSignal);
 process.on("SIGTERM", onSignal);
 
 try {
   mkdirSync(home, { recursive: true });
   mkdirSync(osHome, { recursive: true });
-  marker = join(root, ".phase0-started");
-  writeFileSync(marker, "");
+  nodeVersion = (() => {
+    try {
+      return execFileSync(nodeBin, ["--version"], { encoding: "utf8" }).trim();
+    } catch {
+      return "";
+    }
+  })();
   await main();
 } catch (error) {
   stops.push(`exception:${error instanceof Error ? error.message : String(error)}`);
@@ -751,34 +816,15 @@ try {
 
 if (!cleanup.ok) stops.push(`CLEANUP_FAILED:${cleanup.cause ?? "unknown"}`);
 
-// Post-run checks run after the root is gone; a cleanup failure or an interrupt publishes nothing.
+// Filesystem-only post checks: no process runs after this point, so no scanned home can be recreated.
 if (cleanup.ok && interrupted === null) {
-  try {
-    globalAfter = await globalFingerprint();
-    if (globalAfter.path !== globalBefore.path || globalAfter.version !== globalBefore.version) {
-      fail(1, `global-dsh-changed:${globalBefore.path}@${globalBefore.version}->${globalAfter.path}@${globalAfter.version}`);
-    }
-    evaluated.add(1);
-  } catch (error) {
-    fail(1, `post-global-check:${error instanceof Error ? error.message : String(error)}`);
-  }
+  if (existsSync(root)) fail(1, "cleanup-root-present");
+  if (!sameTree(preRealHome, snapshotTree(join(homedir(), ".dsh")))) fail(1, "real-home-changed");
+  if (!sameTree(preGlobalPackage, snapshotTree(globalPackageRoot(globalBefore.path)))) fail(1, "global-package-changed");
 }
+evaluated.add(1);
 
-go = cleanup.ok && interrupted === null && stops.length === 0 && evaluated.size === TESTS.length && generation !== null;
-if (go && generation !== null) {
-  try {
-    publishSnapshots(generation);
-    await copyFile(join(HERE, "snapshots", "sdk-closure.json"), join(outDir, "sdk-closure.json"));
-    for (const profile of PROFILE_IDS) {
-      await copyFile(join(HERE, "snapshots", `${profile}.json`), join(outDir, `${profile}.snapshot.json`));
-    }
-    console.log("phase0: published the snapshots generation");
-  } catch (error) {
-    go = false;
-    stops.push(`publication:${error instanceof Error ? error.message : String(error)}`);
-  }
-}
-
+go = cleanup.ok && interrupted === null && stops.length === 0 && evaluated.size === TESTS.length;
 try {
   writeReport();
 } catch (error) {
@@ -787,5 +833,5 @@ try {
 }
 
 console.error(`phase0: ${go ? "GO" : "NO-GO"} — ${stops.join("; ") || "no stops"}`);
-console.log(`phase0: evidence in ${outDir}; raw identical ${JSON.stringify(rawIdentical)}`);
-process.exitCode = go ? 0 : interrupted === null ? 1 : 130;
+console.log(`phase0: evidence in ${outDir}; candidate ${candidateComplete ? "complete" : "incomplete"}`);
+process.exitCode = go ? 0 : 1;

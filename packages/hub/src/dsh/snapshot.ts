@@ -1,5 +1,5 @@
 import { cp } from "node:fs/promises";
-import { existsSync, mkdirSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { DSH_PIN, type DshTarget, type ProfileId, type RunDsh } from "./pin.ts";
@@ -62,7 +62,11 @@ export interface TransactionPaths {
 export interface PublishOptions extends TransactionPaths {
   /** Seam for the incomplete-generation case; production writes through `writeAtomic`. */
   readonly write?: (dir: string, name: string, content: string) => void;
+  /** Seam for the step-5 failure case; production removes the backup with `rmSync`. */
+  readonly removeBackup?: (dir: string) => void;
 }
+
+export type PublishResult = { readonly ok: true; readonly warning?: string } | { readonly ok: false; readonly reason: string };
 
 /** Writes one file through a temporary sibling, and removes that sibling whenever it still exists. */
 export function writeAtomic(dir: string, name: string, content: string): void {
@@ -90,11 +94,13 @@ export function recoverSnapshots({ base = HERE }: TransactionPaths = {}): void {
 
 /**
  * Publishes one complete generation as a whole directory: stage all four files, verify the staged
- * generation, then rename it into place. `snapshots/` is never written file by file.
+ * generation, then rename it into place. `snapshots/` is never written file by file. A failed backup
+ * removal is a warning, not a failed publication: the current generation is already complete.
  */
-export function publishSnapshots(files: Generation, options: PublishOptions = {}): void {
+export function publishSnapshots(files: Generation, options: PublishOptions = {}): { readonly warning?: string } {
   const base = options.base ?? HERE;
   const write = options.write ?? writeAtomic;
+  const removeBackup = options.removeBackup ?? ((dir: string) => rmSync(dir, { recursive: true, force: true }));
   const current = join(base, SNAPSHOTS);
   const staging = join(base, STAGING);
   const backup = join(base, BACKUP);
@@ -112,5 +118,79 @@ export function publishSnapshots(files: Generation, options: PublishOptions = {}
 
   if (existsSync(current)) renameSync(current, backup);
   renameSync(staging, current);
-  rmSync(backup, { recursive: true, force: true });
+  try {
+    removeBackup(backup);
+  } catch (error) {
+    return { warning: `BACKUP_CLEANUP_FAILED: ${error instanceof Error ? error.message : String(error)}` };
+  }
+  return {};
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function readPinned(file: string, name: GenerationFile): string {
+  let text: string;
+  try {
+    text = readFileSync(file, "utf8");
+  } catch (error) {
+    throw new Error(`cannot read ${name}: ${error instanceof Error ? error.message : String(error)}`);
+  }
+  let document: unknown;
+  try {
+    document = JSON.parse(text);
+  } catch (error) {
+    throw new Error(`cannot parse ${name}: ${error instanceof Error ? error.message : String(error)}`);
+  }
+  if (!isPlainObject(document)) throw new Error(`${name} is not a JSON object`);
+  const pin =
+    name === "sdk-closure.json"
+      ? document["pin"]
+      : isPlainObject(document["$snapshot"])
+        ? document["$snapshot"]["pin"]
+        : undefined;
+  if (pin !== DSH_PIN.version) throw new Error(`${name} carries pin ${String(pin)}, expected ${DSH_PIN.version}`);
+  return text;
+}
+
+/**
+ * The `--publish` gate: a validated evidence directory may be published, and nothing else may.
+ * It reads the report and the candidate and never writes either of them.
+ */
+export function publishCandidate(evidenceDir: string, options: PublishOptions = {}): PublishResult {
+  let report: unknown;
+  try {
+    report = JSON.parse(readFileSync(join(evidenceDir, "phase0-report.json"), "utf8"));
+  } catch (error) {
+    return { ok: false, reason: `PUBLISH_REFUSED: no readable validation report: ${error instanceof Error ? error.message : String(error)}` };
+  }
+  if (!isPlainObject(report) || report["go"] !== true) return { ok: false, reason: "PUBLISH_REFUSED: the validation report is not go: true" };
+  const candidate = report["candidate"];
+  if (!isPlainObject(candidate) || candidate["complete"] !== true) {
+    return { ok: false, reason: "PUBLISH_REFUSED: the validation report does not mark a complete candidate" };
+  }
+
+  const dir = join(evidenceDir, "candidate");
+  const names = existsSync(dir) ? readdirSync(dir).sort() : [];
+  const expected = [...GENERATION_FILES].sort();
+  if (names.join() !== expected.join()) {
+    return { ok: false, reason: `PUBLISH_REFUSED: candidate holds ${names.join(", ") || "nothing"}` };
+  }
+
+  const files = {} as Generation;
+  for (const name of GENERATION_FILES) {
+    try {
+      files[name] = readPinned(join(dir, name), name);
+    } catch (error) {
+      return { ok: false, reason: `PUBLISH_REFUSED: ${error instanceof Error ? error.message : String(error)}` };
+    }
+  }
+
+  try {
+    const published = publishSnapshots(files, options);
+    return published.warning === undefined ? { ok: true } : { ok: true, warning: published.warning };
+  } catch (error) {
+    return { ok: false, reason: `PUBLISH_REFUSED: ${error instanceof Error ? error.message : String(error)}` };
+  }
 }
