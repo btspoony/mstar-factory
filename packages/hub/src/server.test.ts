@@ -764,8 +764,6 @@ describe("hub server", () => {
      * request's reply only appears after the first has settled.
      */
     const sockets: Socket[] = [];
-    /** Removes each socket's `error` listener once the test is done with the socket. */
-    const detachError: (() => void)[] = [];
     const open = async (): Promise<{
       admitted: Promise<void>;
       response: Promise<{ status: number; body: unknown }>;
@@ -776,7 +774,8 @@ describe("hub server", () => {
       let ended = false;
       let connected = false;
       // A reset emits `error` on the socket itself; with no listener it fails the worker instead
-      // of this case. Registered from creation, it wakes the waiters that are already parked.
+      // of this case. Registered from creation and never removed: `destroy()` does not cancel an
+      // already-queued error, so the listener must outlive it for the socket's whole life.
       let failure: Error | undefined;
       // Two readers share a socket here (admission, then the body), so every waiter must be
       // woken: a single slot would let the later wait strand the earlier one until the timeout.
@@ -790,7 +789,6 @@ describe("hub server", () => {
         signal();
       };
       socket.on("error", onError);
-      detachError.push(() => socket.off("error", onError));
       socket.on("connect", () => {
         connected = true;
         signal();
@@ -856,8 +854,9 @@ describe("hub server", () => {
     } finally {
       // Teardown also releases the batch; releasing here keeps this test's own sockets free.
       releaseBatch();
+      // The sockets keep their `error` listeners: `destroy()` leaves an already-queued error to be
+      // emitted on a later tick, and detaching here would let it escape the case.
       for (const socket of sockets) socket.destroy();
-      for (const detach of detachError.splice(0)) detach();
     }
 
     expect(calls).toBe(1);
