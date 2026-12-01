@@ -103,9 +103,82 @@ describe("publishSnapshots backup cleanup", () => {
       },
     });
 
-    expect(result.warning).toMatch(/BACKUP_CLEANUP_FAILED: EBUSY/);
+    expect(result.ok).toBe(true);
+    expect(result.ok === true && result.warning).toMatch(/BACKUP_CLEANUP_FAILED: EBUSY/);
     expect(current("headless.json")).toBe("headless.json:new\n");
     expect(readdirSync(join(base, "snapshots.backup")).length).toBe(GENERATION_FILES.length);
+  });
+});
+
+/** A rename seam that fails the pairs its predicate rejects. */
+const ioFailing = (reject: (from: string, to: string, index: number) => boolean) => {
+  let index = 0;
+  return {
+    rename: (from: string, to: string): void => {
+      index++;
+      if (reject(from.replace(/^.*\//, ""), to.replace(/^.*\//, ""), index)) throw new Error("EIO");
+      renameSync(from, to);
+    },
+  };
+};
+
+describe("publishSnapshots rename repair", () => {
+  it("restores the old current when the second rename fails", () => {
+    publishSnapshots(generation("old"), { base });
+
+    const result = publishSnapshots(generation("new"), {
+      base,
+      io: ioFailing((from, to) => from === "snapshots.staging" && to === "snapshots"),
+    });
+
+    expect(result.ok).toBe(false);
+    expect(result.ok === false && result.failure).toBe("RENAME_FAILED");
+    expect(current("headless.json")).toBe("headless.json:old\n");
+    expect(existsSync(join(base, "snapshots.staging"))).toBe(false);
+    expect(existsSync(join(base, "snapshots.backup"))).toBe(false);
+  });
+
+  it("promotes staging when the restore also fails", () => {
+    publishSnapshots(generation("old"), { base });
+    let stagingAttempts = 0;
+
+    const result = publishSnapshots(generation("new"), {
+      base,
+      io: ioFailing((from, to) => {
+        if (from === "snapshots.backup" && to === "snapshots") return true;
+        if (from === "snapshots.staging" && to === "snapshots") {
+          stagingAttempts++;
+          return stagingAttempts === 1;
+        }
+        return false;
+      }),
+    });
+
+    expect(result.ok).toBe(false);
+    expect(result.ok === false && result.failure).toBe("RENAME_FAILED_THEN_PROMOTED");
+    expect(current("headless.json")).toBe("headless.json:new\n");
+  });
+
+  it("reports CURRENT_ABSENT and lets recovery restore a complete generation", () => {
+    publishSnapshots(generation("old"), { base });
+
+    const result = publishSnapshots(generation("new"), {
+      base,
+      io: ioFailing(
+        (from, to) => (from === "snapshots.staging" && to === "snapshots") || (from === "snapshots.backup" && to === "snapshots"),
+      ),
+    });
+
+    expect(result.ok).toBe(false);
+    expect(result.ok === false && result.failure).toBe("CURRENT_ABSENT");
+    expect(existsSync(join(base, "snapshots.backup"))).toBe(true);
+    expect(existsSync(join(base, "snapshots.staging"))).toBe(true);
+
+    recoverSnapshots({ base });
+
+    expect(current("headless.json")).toBe("headless.json:old\n");
+    expect(existsSync(join(base, "snapshots.backup"))).toBe(false);
+    expect(existsSync(join(base, "snapshots.staging"))).toBe(false);
   });
 });
 
@@ -146,6 +219,20 @@ describe("publishCandidate", () => {
       expect(existsSync(join(base, "snapshots"))).toBe(false);
       expect(readFileSync(join(dir, "phase0-report.json"), "utf8")).toBe(reportBefore);
     }
+  });
+
+  it("refuses while .publish-block exists, even beside a go: true report", () => {
+    const dir = evidence(validReport);
+    writeFileSync(join(dir, ".publish-block"), "in progress\n");
+    const reportBefore = readFileSync(join(dir, "phase0-report.json"), "utf8");
+
+    const result = publishCandidate(dir, { base });
+
+    expect(result.ok).toBe(false);
+    expect(result.ok === false && result.reason).toMatch(/PUBLISH_REFUSED: \.publish-block/);
+    expect(existsSync(join(base, "snapshots"))).toBe(false);
+    expect(readFileSync(join(dir, "phase0-report.json"), "utf8")).toBe(reportBefore);
+    expect(existsSync(join(dir, ".publish-block"))).toBe(true);
   });
 
   it("publishes a valid candidate and leaves the report as written", () => {

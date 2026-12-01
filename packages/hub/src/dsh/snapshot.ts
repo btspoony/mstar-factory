@@ -64,9 +64,20 @@ export interface PublishOptions extends TransactionPaths {
   readonly write?: (dir: string, name: string, content: string) => void;
   /** Seam for the step-5 failure case; production removes the backup with `rmSync`. */
   readonly removeBackup?: (dir: string) => void;
+  /** Seam for the rename repair cases; production renames with `renameSync`. */
+  readonly io?: { readonly rename?: (from: string, to: string) => void };
 }
 
+export type PublishFailure = "RENAME_FAILED" | "RENAME_FAILED_THEN_PROMOTED" | "CURRENT_ABSENT";
+
+export type PublishSnapshotsResult =
+  | { readonly ok: true; readonly warning?: string }
+  | { readonly ok: false; readonly failure: PublishFailure; readonly cause: string };
+
 export type PublishResult = { readonly ok: true; readonly warning?: string } | { readonly ok: false; readonly reason: string };
+
+/** The evidence marker that keeps a stale go report from being published by an aborted validation. */
+export const PUBLISH_BLOCK = ".publish-block";
 
 /** Writes one file through a temporary sibling, and removes that sibling whenever it still exists. */
 export function writeAtomic(dir: string, name: string, content: string): void {
@@ -94,13 +105,15 @@ export function recoverSnapshots({ base = HERE }: TransactionPaths = {}): void {
 
 /**
  * Publishes one complete generation as a whole directory: stage all four files, verify the staged
- * generation, then rename it into place. `snapshots/` is never written file by file. A failed backup
- * removal is a warning, not a failed publication: the current generation is already complete.
+ * generation, then rename it into place. A failed second rename is repaired so the caller always
+ * sees either the old or the new complete current generation.
  */
-export function publishSnapshots(files: Generation, options: PublishOptions = {}): { readonly warning?: string } {
+export function publishSnapshots(files: Generation, options: PublishOptions = {}): PublishSnapshotsResult {
   const base = options.base ?? HERE;
   const write = options.write ?? writeAtomic;
   const removeBackup = options.removeBackup ?? ((dir: string) => rmSync(dir, { recursive: true, force: true }));
+  const rename = options.io?.rename ?? renameSync;
+  const causeOf = (error: unknown): string => (error instanceof Error ? error.message : String(error));
   const current = join(base, SNAPSHOTS);
   const staging = join(base, STAGING);
   const backup = join(base, BACKUP);
@@ -116,14 +129,46 @@ export function publishSnapshots(files: Generation, options: PublishOptions = {}
     throw new Error(`INCOMPLETE_GENERATION: expected ${expected.join(", ")}, found ${staged.join(", ") || "nothing"}`);
   }
 
-  if (existsSync(current)) renameSync(current, backup);
-  renameSync(staging, current);
+  if (existsSync(current)) {
+    try {
+      rename(current, backup);
+    } catch (error) {
+      return { ok: false, failure: "RENAME_FAILED", cause: causeOf(error) };
+    }
+  }
+
+  try {
+    rename(staging, current);
+  } catch (error) {
+    const cause = causeOf(error);
+    if (existsSync(backup)) {
+      try {
+        rename(backup, current);
+        rmSync(staging, { recursive: true, force: true });
+        return { ok: false, failure: "RENAME_FAILED", cause };
+      } catch (restoreError) {
+        try {
+          rename(staging, current);
+          return { ok: false, failure: "RENAME_FAILED_THEN_PROMOTED", cause: `${cause}; restore failed: ${causeOf(restoreError)}` };
+        } catch (promoteError) {
+          return { ok: false, failure: "CURRENT_ABSENT", cause: `${cause}; restore failed: ${causeOf(restoreError)}; promote failed: ${causeOf(promoteError)}` };
+        }
+      }
+    }
+    try {
+      rename(staging, current);
+      return { ok: false, failure: "RENAME_FAILED_THEN_PROMOTED", cause };
+    } catch (promoteError) {
+      return { ok: false, failure: "CURRENT_ABSENT", cause: `${cause}; promote failed: ${causeOf(promoteError)}` };
+    }
+  }
+
   try {
     removeBackup(backup);
   } catch (error) {
-    return { warning: `BACKUP_CLEANUP_FAILED: ${error instanceof Error ? error.message : String(error)}` };
+    return { ok: true, warning: `BACKUP_CLEANUP_FAILED: ${causeOf(error)}` };
   }
-  return {};
+  return { ok: true };
 }
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
@@ -159,6 +204,9 @@ function readPinned(file: string, name: GenerationFile): string {
  * It reads the report and the candidate and never writes either of them.
  */
 export function publishCandidate(evidenceDir: string, options: PublishOptions = {}): PublishResult {
+  if (existsSync(join(evidenceDir, PUBLISH_BLOCK))) {
+    return { ok: false, reason: "PUBLISH_REFUSED: .publish-block is present (a validation run is in progress or did not complete)" };
+  }
   let report: unknown;
   try {
     report = JSON.parse(readFileSync(join(evidenceDir, "phase0-report.json"), "utf8"));
@@ -189,8 +237,9 @@ export function publishCandidate(evidenceDir: string, options: PublishOptions = 
 
   try {
     const published = publishSnapshots(files, options);
+    if (!published.ok) return { ok: false, reason: `PUBLISH_FAILED: ${published.failure}: ${published.cause}` };
     return published.warning === undefined ? { ok: true } : { ok: true, warning: published.warning };
   } catch (error) {
-    return { ok: false, reason: `PUBLISH_REFUSED: ${error instanceof Error ? error.message : String(error)}` };
+    return { ok: false, reason: `PUBLISH_FAILED: ${error instanceof Error ? error.message : String(error)}` };
   }
 }
