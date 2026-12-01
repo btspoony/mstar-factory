@@ -1,4 +1,4 @@
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { closeSync, cpSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -8,12 +8,16 @@ import {
   childState,
   formatPublishResult,
   GENERATION_FILES,
+  loadGeneration,
   lockPath,
   publishCandidate,
   publishSnapshots,
   recoverSnapshots,
   releaseLock,
   removeRoot,
+  SnapshotGenerationError,
+  snapshotsLockPath,
+  withSnapshotsLock,
   writeAtomic,
   type Generation,
 } from "./snapshot.ts";
@@ -25,9 +29,10 @@ beforeEach(() => {
 });
 
 afterEach(() => {
-  // A lock lives in the OS temp directory, so removing the test directory does not remove it.
+  // Locks live in the OS temp directory, so removing the test directory does not remove them.
   rmSync(lockPath(base), { force: true });
   rmSync(lockPath(join(base, "evidence")), { force: true });
+  rmSync(snapshotsLockPath(join(base, "snapshots")), { force: true });
   rmSync(base, { recursive: true, force: true });
 });
 
@@ -652,5 +657,256 @@ describe("childState", () => {
     expect(childState(7411, throwing("EPERM"))).toBe("unverified");
     expect(childState(7411, throwing("EINVAL"))).toBe("unverified");
     expect(childState(7411, () => true)).toBe("alive");
+  });
+});
+
+const LOAD_HEADLESS = [
+  "credentials",
+  "authorization",
+  "deepseek-account",
+  "agent-preset-registry",
+  "tool-bash",
+  "tool-pwsh",
+  "tool-fs",
+  "tool-fs-search",
+  "tool-subagent",
+  "tool-subagent-control",
+  "tool-subagent-fork",
+  "tool-workflow",
+];
+const LOAD_CONSOLE = ["credentials", "authorization", "webserver", "deepseek-account", "factory-console-signin"];
+
+interface LoadOptions {
+  readonly pin?: string;
+  readonly profiles?: Partial<Record<"headless" | "sdk" | "console", string>>;
+  readonly configs?: Partial<Record<"headless" | "sdk" | "console", unknown>>;
+  readonly closure?: unknown;
+}
+
+/** A complete, loadable generation under `base`; the lock and validation tests need real files to read. */
+function loadable(options: LoadOptions = {}): string {
+  const dir = join(base, "snapshots");
+  mkdirSync(dir, { recursive: true });
+  const pin = options.pin ?? DSH_PIN.version;
+  const configs: Record<"headless" | "sdk" | "console", unknown> = {
+    headless: LOAD_HEADLESS.map((id) => ({ id })),
+    sdk: [...LOAD_HEADLESS.map((id) => ({ id })), { id: "sdk-app-startup" }],
+    console: LOAD_CONSOLE.map((id) => ({ id })),
+    ...options.configs,
+  };
+  for (const profile of ["headless", "sdk", "console"] as const) {
+    const header = options.profiles?.[profile] ?? profile;
+    writeFileSync(join(dir, `${profile}.json`), JSON.stringify({ $snapshot: { pin, profile: header }, config: configs[profile] }));
+  }
+  writeFileSync(
+    join(dir, "sdk-closure.json"),
+    JSON.stringify(options.closure ?? { pin, rows: [{ id: "sdk-app-startup", disposition: "required-enabled", source: "A-11" }] }),
+  );
+  return dir;
+}
+
+function loadFailure(): SnapshotGenerationError {
+  try {
+    loadGeneration({ base });
+  } catch (error) {
+    if (error instanceof SnapshotGenerationError) return error;
+    throw error;
+  }
+  throw new Error("expected loadGeneration to throw");
+}
+
+describe("loadGeneration", () => {
+  it("fails closed when a file is missing", () => {
+    loadable();
+    rmSync(join(base, "snapshots", "sdk.json"));
+
+    expect(loadFailure()).toMatchObject({ code: "SNAPSHOTS_INCOMPLETE", message: "SNAPSHOTS_INCOMPLETE: sdk.json" });
+  });
+
+  it("ignores the staging and backup scratch directories", () => {
+    loadable();
+    mkdirSync(join(base, "snapshots.staging"));
+    mkdirSync(join(base, "snapshots.backup"));
+    writeFileSync(join(base, "snapshots.staging", "headless.json"), JSON.stringify({ $snapshot: { pin: "9.9.9" }, config: [] }));
+    writeFileSync(join(base, "snapshots.backup", "headless.json"), JSON.stringify({ $snapshot: { pin: "9.9.9" }, config: [] }));
+
+    expect(loadGeneration({ base }).snapshots.headless).toEqual(LOAD_HEADLESS.map((id) => ({ id })));
+  });
+
+  it("reports a drifted snapshot pin instead of comparing", () => {
+    loadable({ pin: "0.2.2-rc.5" });
+
+    expect(loadFailure()).toMatchObject({ code: "SNAPSHOT_PIN_MISMATCH", found: "0.2.2-rc.5" });
+  });
+
+  it("rejects an empty profile array", () => {
+    loadable({ configs: { headless: [] } });
+
+    expect(loadFailure()).toMatchObject({ code: "SNAPSHOTS_INVALID", message: "SNAPSHOTS_INVALID: headless.json carries no rows" });
+  });
+
+  it("rejects a row without an id", () => {
+    loadable({ configs: { headless: [...LOAD_HEADLESS.map((id) => ({ id })), {}] } });
+
+    expect(loadFailure()).toMatchObject({ code: "SNAPSHOTS_INVALID", message: "SNAPSHOTS_INVALID: headless.json carries a row without an id" });
+  });
+
+  it("rejects a duplicate row id", () => {
+    loadable({ configs: { headless: [...LOAD_HEADLESS.map((id) => ({ id })), { id: "credentials" }] } });
+
+    expect(loadFailure()).toMatchObject({ code: "SNAPSHOTS_INVALID", message: "SNAPSHOTS_INVALID: headless.json repeats row credentials" });
+  });
+
+  it("rejects a profile missing a required row", () => {
+    loadable({ configs: { headless: LOAD_HEADLESS.filter((id) => id !== "tool-bash").map((id) => ({ id })) } });
+
+    expect(loadFailure()).toMatchObject({ code: "SNAPSHOTS_INVALID", message: "SNAPSHOTS_INVALID: headless.json does not carry tool-bash" });
+  });
+
+  it("rejects a console profile outside the five rows", () => {
+    loadable({ configs: { console: [...LOAD_CONSOLE.map((id) => ({ id })), { id: "timer" }] } });
+
+    expect(loadFailure()).toMatchObject({
+      code: "SNAPSHOTS_INVALID",
+      message: "SNAPSHOTS_INVALID: console.json carries timer outside the console composition",
+    });
+  });
+
+  it("rejects a snapshot whose profile header names another profile", () => {
+    loadable({ profiles: { headless: "sdk" } });
+
+    expect(loadFailure()).toMatchObject({ code: "SNAPSHOTS_INVALID", message: "SNAPSHOTS_INVALID: headless.json carries profile sdk, expected headless" });
+  });
+
+  it("rejects an empty closure table", () => {
+    loadable({ closure: { pin: DSH_PIN.version, rows: [] } });
+
+    expect(loadFailure()).toMatchObject({ code: "SNAPSHOTS_INVALID", message: "SNAPSHOTS_INVALID: sdk-closure.json carries no rows" });
+  });
+
+  it("rejects a duplicate closure id", () => {
+    loadable({
+      closure: {
+        pin: DSH_PIN.version,
+        rows: [
+          { id: "sdk-app-startup", disposition: "required-enabled", source: "A-11" },
+          { id: "sdk-app-startup", disposition: "closed", source: "A-11" },
+        ],
+      },
+    });
+
+    expect(loadFailure()).toMatchObject({ code: "SNAPSHOTS_INVALID", message: "SNAPSHOTS_INVALID: sdk-closure.json classifies sdk-app-startup twice" });
+  });
+
+  it("rejects a closure table that is not exactly the sdk-only row set", () => {
+    loadable({ closure: { pin: DSH_PIN.version, rows: [{ id: "other", disposition: "closed", source: "A-11" }] } });
+
+    expect(loadFailure()).toMatchObject({ code: "SNAPSHOTS_INVALID", message: expect.stringContaining("missing: sdk-app-startup; extra: other") });
+  });
+});
+
+describe("snapshots lock", () => {
+  it("holds the lock across the four reads and releases it after them", () => {
+    const dir = loadable();
+    const events: string[] = [];
+
+    const loaded = loadGeneration(
+      { base },
+      {
+        readFile: (path) => {
+          events.push(path.replace(/^.*\//, ""));
+          events.push(withSnapshotsLock(dir, "publish", () => "won").ok ? "second-acquired" : "second-refused");
+          return readFileSync(path, "utf8");
+        },
+      },
+    );
+
+    expect(events.filter((event) => event.endsWith(".json"))).toEqual([...GENERATION_FILES]);
+    expect(events.filter((event) => event === "second-refused")).toHaveLength(GENERATION_FILES.length);
+    expect(loaded.snapshots.headless).toHaveLength(LOAD_HEADLESS.length);
+    expect(withSnapshotsLock(dir, "publish", () => "won")).toMatchObject({ ok: true });
+  });
+
+  it("refuses publish, recover and load while the lock is held, touching nothing", () => {
+    const dir = loadable();
+    const path = snapshotsLockPath(dir);
+
+    const outcome = withSnapshotsLock(dir, "load", () => {
+      expect(publishSnapshots(generation("x"), { base })).toEqual({ ok: false, reason: `SNAPSHOTS_LOCKED: ${path}` });
+      expect(recoverSnapshots({ base })).toEqual({ ok: false, reason: `SNAPSHOTS_LOCKED: ${path}` });
+      expect(() => loadGeneration({ base })).toThrow(`SNAPSHOTS_LOCKED: ${path}`);
+      return readdirSync(dir).sort();
+    });
+
+    expect(outcome).toMatchObject({ ok: true, value: fourNames });
+    expect(existsSync(join(base, "snapshots.staging"))).toBe(false);
+    expect(existsSync(join(base, "snapshots.backup"))).toBe(false);
+  });
+
+  it("acquires the snapshots lock exactly once when publish recovers first", () => {
+    let opens = 0;
+
+    const result = publishSnapshots(generation("a"), {
+      base,
+      snapshotsLock: {
+        open: (path, content) => {
+          opens++;
+          const fd = openSync(path, "wx");
+          try {
+            writeFileSync(fd, content);
+          } finally {
+            closeSync(fd);
+          }
+        },
+      },
+    });
+
+    expect(result).toEqual({ ok: true });
+    expect(opens).toBe(1);
+  });
+
+  it("never replaces a lock whose recorded pid is dead", () => {
+    const dir = join(base, "snapshots");
+    const path = snapshotsLockPath(dir);
+    writeFileSync(path, `${JSON.stringify({ purpose: "publish", pid: 999_999, owner: "dead" })}\n`);
+    const before = readFileSync(path, "utf8");
+
+    expect(publishSnapshots(generation("a"), { base })).toEqual({ ok: false, reason: `SNAPSHOTS_LOCKED: ${path}` });
+    expect(recoverSnapshots({ base })).toEqual({ ok: false, reason: `SNAPSHOTS_LOCKED: ${path}` });
+    expect(readFileSync(path, "utf8")).toBe(before);
+    expect(existsSync(join(base, "snapshots"))).toBe(false);
+    rmSync(path, { force: true });
+  });
+
+  it("keys one lock per canonical snapshots path", () => {
+    expect(snapshotsLockPath(join(base, "snapshots"))).toBe(snapshotsLockPath(join(base, "snapshots", "..", "snapshots")));
+    expect(snapshotsLockPath(join(base, "snapshots"))).not.toBe(snapshotsLockPath(join(base, "other", "snapshots")));
+  });
+
+  it("releases only its own lock", () => {
+    const dir = join(base, "snapshots");
+    const path = snapshotsLockPath(dir);
+
+    const outcome = withSnapshotsLock(dir, "load", () => {
+      writeFileSync(path, JSON.stringify({ purpose: "publish", pid: process.pid, owner: "someone-else" }));
+      return "value";
+    });
+
+    expect(outcome.ok).toBe(true);
+    if (!outcome.ok) throw new Error("expected the lock");
+    expect(outcome.release).toMatchObject({ released: false, reason: expect.stringContaining("NOT_OWNER") });
+    expect(existsSync(path)).toBe(true);
+    rmSync(path, { force: true });
+  });
+
+  it("fails closed when the load lock cannot be released", () => {
+    const dir = loadable();
+    try {
+      expect(() =>
+        loadGeneration({ base }, { lock: { readLock: () => JSON.stringify({ purpose: "load", pid: process.pid, owner: "other" }) } }),
+      ).toThrow(/SNAPSHOTS_LOCK_RELEASE_FAILED/);
+    } finally {
+      rmSync(snapshotsLockPath(dir), { force: true });
+    }
   });
 });

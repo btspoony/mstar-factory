@@ -97,9 +97,9 @@ export function productionRun(target: DshTarget, timeouts: RunTimeouts = RUN_TIM
 }
 
 /**
- * Step order matters: an invalid or non-canonical target, and a stale generation, start no process and
- * no copy; a version that is not the complete exact pin runs only `--version`; each profile dump is
- * compared and checked against the one generation loaded for this call.
+ * Step order matters: an invalid or non-canonical target, a stale or locked generation, and an invalid
+ * baseline start no process and no copy; a version that is not the complete exact pin runs only
+ * `--version`; each profile dump is compared and checked against the one generation loaded for this call.
  */
 export async function assertDsh(target: DshTarget, options: GuardOptions = {}): Promise<GuardReport> {
   const checked = checkTarget(target);
@@ -113,6 +113,11 @@ export async function assertDsh(target: DshTarget, options: GuardOptions = {}): 
     return failed([generationViolation(error)]);
   }
 
+  const requested = options.profiles ?? PROFILE_IDS;
+  const baseline = baselineViolations(generation, requested);
+  if (baseline.length > 0) return failed(baseline);
+
+  const contracts = contractsFor(generation);
   const run = options.run ?? productionRun(canonical);
   let version: string | null;
   try {
@@ -123,10 +128,9 @@ export async function assertDsh(target: DshTarget, options: GuardOptions = {}): 
   }
   if (version !== DSH_PIN.version) return { ok: false, version, profiles: [], violations: [{ kind: "version", expected: DSH_PIN.version, found: version }] };
 
-  const contracts = contractsFor(generation);
   const violations: GuardViolation[] = [];
   const profiles: { id: ProfileId; ok: boolean }[] = [];
-  for (const id of options.profiles ?? PROFILE_IDS) {
+  for (const id of requested) {
     const before = violations.length;
     try {
       if (id === "console") await materializeConsoleProfile(canonical.dshHome);
@@ -157,6 +161,22 @@ export function generationViolation(error: unknown): GuardViolation {
   return { kind: "launch", stage: "dump", code: "BAD_OUTPUT", message: error instanceof Error ? error.message : String(error) };
 }
 
+/**
+ * Step 0b: the stored composition must satisfy its own contract before any executable is launched, so a
+ * tampered or half-written generation can never be compared against a live dsh.
+ */
+export function baselineViolations(generation: SnapshotGeneration, profiles: readonly ProfileId[]): GuardViolation[] {
+  const contracts = contractsFor(generation);
+  return profiles.flatMap((id) =>
+    checkContract(contracts[id], generation.snapshots[id]).map(
+      (violation): GuardViolation =>
+        violation.row === undefined
+          ? { kind: "boundary", profile: id, rule: violation.rule, message: `BASELINE: ${violation.message}` }
+          : { kind: "boundary", profile: id, rule: violation.rule, row: violation.row, message: `BASELINE: ${violation.message}` },
+    ),
+  );
+}
+
 type TargetCheck = { readonly ok: true; readonly target: DshTarget } | { readonly ok: false; readonly violation: GuardViolation };
 
 /** Canonical paths only: an alias or any descendant of the real home is refused before a process or copy. */
@@ -183,14 +203,15 @@ function checkTarget(target: DshTarget): TargetCheck {
   }
 
   const realDsh = join(realHome, ".dsh");
-  if (existsSync(realDsh)) {
-    try {
-      if (dshHome === realpathSync(realDsh)) return refuse(`dsh home ${target.dshHome} is the real dsh home`);
-    } catch (error) {
-      return refuse(`cannot canonicalize the real dsh home: ${error instanceof Error ? error.message : String(error)}`);
-    }
+  let canonicalDsh: string;
+  try {
+    canonicalDsh = existsSync(realDsh) ? realpathSync(realDsh) : realDsh;
+  } catch (error) {
+    return refuse(`cannot canonicalize the real dsh home: ${error instanceof Error ? error.message : String(error)}`);
   }
-  if (dshHome === realHome || dshHome.startsWith(`${realHome}${sep}`)) return refuse(`dsh home ${target.dshHome} is inside the real home`);
+  const inside = (path: string, parent: string): boolean => path === parent || path.startsWith(`${parent}${sep}`);
+  if (inside(dshHome, realHome)) return refuse(`FORBIDDEN_DSH_HOME: ${target.dshHome} is inside the real home`);
+  if (inside(dshHome, canonicalDsh)) return refuse(`FORBIDDEN_DSH_HOME: ${target.dshHome} is inside the real dsh home`);
   return { ok: true, target: { executable, dshHome, ...(target.node === undefined ? {} : { node: target.node }) } };
 }
 

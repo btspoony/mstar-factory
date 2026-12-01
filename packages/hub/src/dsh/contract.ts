@@ -145,8 +145,15 @@ const consoleLoopbackHost: Rule = {
   name: "console-loopback-host",
   check: (tree) => {
     const webserver = rowsOf(tree).find((row) => row.id === "webserver");
-    const host = webserver !== undefined && isPlainObject(webserver.config) ? webserver.config["host"] : undefined;
-    return host === "127.0.0.1" ? [] : [{ row: "webserver", message: `webserver host is ${String(host)}, expected 127.0.0.1` }];
+    const config = webserver !== undefined && isPlainObject(webserver.config) ? webserver.config : undefined;
+    const problems: RuleCheck[] = [];
+    if (config === undefined || config["host"] !== "127.0.0.1") {
+      problems.push({ row: "webserver", message: `webserver host is ${String(config?.["host"])}, expected 127.0.0.1` });
+    }
+    if (config === undefined || config["port"] !== 0) {
+      problems.push({ row: "webserver", message: `webserver port is ${String(config?.["port"])}, expected 0` });
+    }
+    return problems;
   },
 };
 

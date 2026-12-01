@@ -2,7 +2,7 @@ import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { checkContract, contractsFor, type RuleViolation } from "./contract.ts";
 import { DSH_PIN } from "./pin.ts";
-import { loadGeneration, type SdkDisposition, type SnapshotGeneration } from "./snapshot.ts";
+import type { SdkDisposition, SnapshotGeneration } from "./snapshot.ts";
 import type { NormalizedTree } from "./yaml.ts";
 
 const HEADLESS_IDS = ["credentials", "authorization", "deepseek-account", "agent-preset-registry", "tool-bash", "tool-jobs"];
@@ -22,7 +22,15 @@ function generation(options: { readonly closure?: Readonly<Record<string, SdkDis
 }
 
 const CONTRACTS = contractsFor(generation());
-const COMMITTED = contractsFor(loadGeneration());
+function committedGeneration(): SnapshotGeneration {
+  return {
+    snapshots: { headless: committedTree("headless"), sdk: committedTree("sdk"), console: committedTree("console") },
+    closure: Object.fromEntries(closureFile().rows.map((row) => [row.id, row.disposition])),
+  };
+}
+
+// Built from the tracked files directly: this file judges the rules, not the loader's lock.
+const COMMITTED = contractsFor(committedGeneration());
 
 function committedTree(profile: "headless" | "sdk" | "console"): NormalizedTree {
   const document = JSON.parse(readFileSync(new URL(`./snapshots/${profile}.json`, import.meta.url), "utf8")) as { config: NormalizedTree };
@@ -173,15 +181,22 @@ describe("console contract", () => {
   });
 
   it("fails a non-loopback host naming the row", () => {
-    const tree = CONSOLE.map((row) => (row.id === "webserver" ? { ...row, config: { host: "0.0.0.0" } } : row));
+    const tree = CONSOLE.map((row) => (row.id === "webserver" ? { ...row, config: { host: "0.0.0.0", port: 0 } } : row));
     expect(names(checkContract(CONTRACTS.console, tree))).toEqual(["console-loopback-host:webserver"]);
+  });
+
+  it("fails a console port other than 0 naming the row", () => {
+    const tree = CONSOLE.map((row) => (row.id === "webserver" ? { ...row, config: { host: "127.0.0.1", port: 8080 } } : row));
+    expect(checkContract(CONTRACTS.console, tree)).toEqual([
+      { rule: "console-loopback-host", row: "webserver", message: "webserver port is 8080, expected 0" },
+    ]);
   });
 });
 
 describe("generation closure", () => {
   it("matches the tracked sdk-closure.json row set and dispositions", () => {
     const file = closureFile();
-    const closure = loadGeneration().closure;
+    const closure = committedGeneration().closure;
     expect(Object.keys(closure).sort()).toEqual(file.rows.map((row) => row.id).sort());
     expect(closure).toEqual(Object.fromEntries(file.rows.map((row) => [row.id, row.disposition])));
   });

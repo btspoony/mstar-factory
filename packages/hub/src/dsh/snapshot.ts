@@ -1,8 +1,8 @@
 import { cp } from "node:fs/promises";
 import { createHash, randomBytes } from "node:crypto";
-import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, isAbsolute, join, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { rowsOf } from "./compare.ts";
 import { DSH_PIN, PROFILE_IDS, type DshTarget, type ProfileId, type RunDsh } from "./pin.ts";
@@ -98,7 +98,12 @@ export interface SnapshotGeneration {
   readonly closure: Readonly<Record<string, SdkDisposition>>;
 }
 
-export type GenerationErrorCode = "SNAPSHOTS_INCOMPLETE" | "SNAPSHOTS_INVALID" | "SNAPSHOT_PIN_MISMATCH" | "SNAPSHOTS_CHANGED";
+export type GenerationErrorCode =
+  | "SNAPSHOTS_INCOMPLETE"
+  | "SNAPSHOTS_INVALID"
+  | "SNAPSHOTS_LOCKED"
+  | "SNAPSHOTS_LOCK_RELEASE_FAILED"
+  | "SNAPSHOT_PIN_MISMATCH";
 
 /** A generation the guard refuses; `found` carries the offending pin when one drifted. */
 export class SnapshotGenerationError extends Error {
@@ -112,21 +117,115 @@ export class SnapshotGenerationError extends Error {
   }
 }
 
-/** The read seam a replacement regression replaces; production reads `snapshots/` directly. */
+/** The read and lock seams a concurrency regression replaces; production reads `snapshots/` directly. */
 export interface GenerationIo {
   readonly readFile: (path: string) => string;
+  readonly lock?: SnapshotsLockSeams;
+}
+
+export interface SnapshotsLockSeams {
+  /** Exclusive creation; must throw `EEXIST` when the lock already exists. */
+  readonly open?: (path: string, content: string) => void;
+  readonly readLock?: (path: string) => string;
+  readonly unlink?: (path: string) => void;
+}
+
+export type SnapshotsLockPurpose = "load" | "publish" | "recover";
+
+export type SnapshotsLockRelease = { readonly released: boolean; readonly reason?: string };
+
+export type SnapshotsLockOutcome<T> =
+  | { readonly ok: true; readonly value: T; readonly release: SnapshotsLockRelease }
+  | { readonly ok: false; readonly reason: "SNAPSHOTS_LOCKED"; readonly path: string };
+
+/** The canonical `snapshots/` path: the realpath of its nearest existing ancestor plus the remainder. */
+function canonicalSnapshotsPath(snapshotsDir: string): string {
+  const absolute = resolve(snapshotsDir);
+  const missing: string[] = [];
+  let existing = absolute;
+  while (!existsSync(existing)) {
+    const parent = dirname(existing);
+    if (parent === existing) break;
+    missing.unshift(basename(existing));
+    existing = parent;
+  }
+  return join(realpathSync(existing), ...missing);
+}
+
+/** The one lock shared by generation reads, publication and recovery, keyed by the canonical snapshots path. */
+export function snapshotsLockPath(snapshotsDir: string): string {
+  const key = createHash("sha256").update(canonicalSnapshotsPath(snapshotsDir)).digest("hex");
+  return join(tmpdir(), `mstar-dsh-snapshots-${key}.lock`);
+}
+
+/**
+ * Runs `body` under the shared snapshots lock. An existing lock always refuses — it is never inspected,
+ * deleted or replaced in-process, so a dead holder still blocks until an operator removes it by hand.
+ * The lock is released owner-only on every exit path.
+ */
+export function withSnapshotsLock<T>(
+  snapshotsDir: string,
+  purpose: SnapshotsLockPurpose,
+  body: () => T,
+  seams: SnapshotsLockSeams = {},
+): SnapshotsLockOutcome<T> {
+  const path = snapshotsLockPath(snapshotsDir);
+  const owner = randomBytes(16).toString("hex");
+  const open = seams.open ?? ((file: string, content: string) => writeNewLock(file, content));
+  try {
+    open(path, `${JSON.stringify({ purpose, pid: process.pid, owner })}\n`);
+  } catch (error) {
+    if (errorCode(error) === "EEXIST" || errorCode(error) === "LOCK_METADATA_FAILED") return { ok: false, reason: "SNAPSHOTS_LOCKED", path };
+    throw error;
+  }
+  let value: T;
+  try {
+    value = body();
+  } catch (error) {
+    releaseSnapshotsLock(path, owner, seams);
+    throw error;
+  }
+  return { ok: true, value, release: releaseSnapshotsLock(path, owner, seams) };
+}
+
+function writeNewLock(path: string, content: string): void {
+  const fd = openSync(path, "wx");
+  try {
+    writeFileSync(fd, content);
+  } catch (error) {
+    // Keep the created lock: removing it would let a second writer win during the failed operation.
+    throw Object.assign(new Error(`${causeOf(error)} (lock kept at ${path})`), { code: "LOCK_METADATA_FAILED" });
+  } finally {
+    closeSync(fd);
+  }
+}
+
+function releaseSnapshotsLock(path: string, owner: string, seams: SnapshotsLockSeams): SnapshotsLockRelease {
+  const readLock = seams.readLock ?? ((file: string) => readFileSync(file, "utf8"));
+  const unlink = seams.unlink ?? ((file: string) => rmSync(file, { force: true }));
+  let recorded: unknown;
+  try {
+    recorded = JSON.parse(readLock(path));
+  } catch (error) {
+    return { released: false, reason: `SNAPSHOTS_LOCK_RELEASE_FAILED: cannot read the lock: ${causeOf(error)}` };
+  }
+  if (!isPlainObject(recorded) || recorded["owner"] !== owner) return { released: false, reason: "SNAPSHOTS_LOCK_RELEASE_FAILED: NOT_OWNER" };
+  try {
+    unlink(path);
+    return { released: true };
+  } catch (error) {
+    return { released: false, reason: `SNAPSHOTS_LOCK_RELEASE_FAILED: ${causeOf(error)}` };
+  }
 }
 
 /**
  * Reads the current generation from `snapshots/` only — never staging, never backup — and never writes.
- * The directory and file identities are fingerprinted around the reads, so a concurrent replacement
- * fails closed instead of returning a mix of two generations. A missing file, an unreadable one, an
- * invalid composition or a pin other than `DSH_PIN.version` also fails closed.
+ * The caller must hold the snapshots lock. A missing file, an unreadable one, an invalid composition or
+ * a pin other than `DSH_PIN.version` fails closed.
  */
-export function loadGeneration({ base = HERE }: TransactionPaths = {}, io: Partial<GenerationIo> = {}): SnapshotGeneration {
+export function readGenerationUnlocked({ base = HERE }: TransactionPaths = {}, io: Partial<GenerationIo> = {}): SnapshotGeneration {
   const readFile = io.readFile ?? ((path: string) => readFileSync(path, "utf8"));
   const dir = join(base, SNAPSHOTS);
-  const before = generationFingerprint(dir);
   const texts = new Map<GenerationFile, string>();
   const missing: GenerationFile[] = [];
   for (const name of GENERATION_FILES) {
@@ -138,9 +237,6 @@ export function loadGeneration({ base = HERE }: TransactionPaths = {}, io: Parti
     }
   }
   if (missing.length > 0) throw new SnapshotGenerationError("SNAPSHOTS_INCOMPLETE", `SNAPSHOTS_INCOMPLETE: ${missing.join(", ")}`);
-  if (generationFingerprint(dir) !== before) {
-    throw new SnapshotGenerationError("SNAPSHOTS_CHANGED", "SNAPSHOTS_CHANGED: snapshots/ was replaced while it was being read");
-  }
 
   const snapshots = {} as Record<ProfileId, NormalizedTree>;
   for (const id of PROFILE_IDS) {
@@ -158,25 +254,19 @@ export function loadGeneration({ base = HERE }: TransactionPaths = {}, io: Parti
   return { snapshots, closure };
 }
 
-/** Directory-listed entry identities; a directory or in-place file replacement changes the string. */
-function generationFingerprint(dir: string): string {
-  let names: string[];
-  try {
-    names = readdirSync(dir).sort();
-  } catch (error) {
-    if (errorCode(error) === "ENOENT") return "absent";
-    throw new SnapshotGenerationError("SNAPSHOTS_INVALID", `SNAPSHOTS_INVALID: cannot list snapshots/: ${causeOf(error)}`);
+/**
+ * The guard's read: one lock across the four reads, so no publication or recovery can interleave — the
+ * ABA and in-place-rewrite windows are removed by exclusion, not detection. A held lock and a failed
+ * release fail closed.
+ */
+export function loadGeneration(paths: TransactionPaths = {}, io: Partial<GenerationIo> = {}): SnapshotGeneration {
+  const snapshotsDir = join(paths.base ?? HERE, SNAPSHOTS);
+  const locked = withSnapshotsLock(snapshotsDir, "load", () => readGenerationUnlocked(paths, io), io.lock);
+  if (!locked.ok) throw new SnapshotGenerationError("SNAPSHOTS_LOCKED", `SNAPSHOTS_LOCKED: ${locked.path}`);
+  if (!locked.release.released) {
+    throw new SnapshotGenerationError("SNAPSHOTS_LOCK_RELEASE_FAILED", locked.release.reason ?? "SNAPSHOTS_LOCK_RELEASE_FAILED");
   }
-  return names
-    .map((name) => {
-      try {
-        const stats = statSync(join(dir, name));
-        return `${name}:${stats.ino}:${stats.size}:${stats.mtimeMs}`;
-      } catch (error) {
-        return `${name}:${causeOf(error)}`;
-      }
-    })
-    .join("|");
+  return locked.value;
 }
 
 function generationDocument(text: string, name: GenerationFile): Record<string, unknown> {
@@ -291,6 +381,7 @@ const defaultIo: TransactionIo = {
 export interface TransactionOptions extends TransactionPaths {
   readonly io?: Partial<TransactionIo>;
   readonly lock?: LockSeams;
+  readonly snapshotsLock?: SnapshotsLockSeams;
 }
 
 export type PublishResult =
@@ -450,11 +541,23 @@ function errorCode(error: unknown): unknown {
   return error !== null && typeof error === "object" && "code" in error ? error.code : undefined;
 }
 
+export type RecoverResult = { readonly ok: true } | { readonly ok: false; readonly reason: string };
+
 /**
  * Startup recovery. Backup-only restores the old generation; an interrupted first publication promotes
  * a verified staging and discards an unverified one; staging is never consumed as current otherwise.
+ * Runs under the shared lock; a held lock refuses without touching anything.
  */
-export function recoverSnapshots({ base = HERE }: TransactionPaths = {}): void {
+export function recoverSnapshots(paths: TransactionPaths = {}): RecoverResult {
+  const base = paths.base ?? HERE;
+  const locked = withSnapshotsLock(join(base, SNAPSHOTS), "recover", () => recoverSnapshotsLocked(paths));
+  if (!locked.ok) return { ok: false, reason: `SNAPSHOTS_LOCKED: ${locked.path}` };
+  if (!locked.release.released) return { ok: false, reason: locked.release.reason ?? "SNAPSHOTS_LOCK_RELEASE_FAILED" };
+  return { ok: true };
+}
+
+/** The recovery state machine; callers must already hold the snapshots lock. */
+export function recoverSnapshotsLocked({ base = HERE }: TransactionPaths = {}): void {
   const current = join(base, SNAPSHOTS);
   const backup = join(base, BACKUP);
   const staging = join(base, STAGING);
@@ -471,18 +574,30 @@ export function recoverSnapshots({ base = HERE }: TransactionPaths = {}): void {
 }
 
 /**
- * Publishes one complete generation as a whole directory: stage all four files, verify the staged
- * generation, then rename it into place. A failed second rename is repaired so the caller always
- * sees either the old or the new complete current generation.
+ * Publishes one complete generation as a whole directory under the shared snapshots lock: stage all
+ * four files, verify the staged generation, then rename it into place. A failed second rename is
+ * repaired so the caller always sees either the old or the new complete current generation.
  */
 export function publishSnapshots(files: Generation, options: TransactionOptions = {}): PublishResult {
+  const base = options.base ?? HERE;
+  const locked = withSnapshotsLock(join(base, SNAPSHOTS), "publish", () => publishSnapshotsLocked(files, options), options.snapshotsLock);
+  if (!locked.ok) return { ok: false, reason: `SNAPSHOTS_LOCKED: ${locked.path}` };
+  const result = locked.value;
+  if (locked.release.released) return result;
+  const warning = locked.release.reason ?? "SNAPSHOTS_LOCK_RELEASE_FAILED";
+  if (!result.ok) return { ok: false, reason: result.reason, warning };
+  return result.warning === undefined ? { ok: true, warning } : { ok: true, warning: `${result.warning}; ${warning}` };
+}
+
+/** The publication transaction; callers must already hold the snapshots lock. */
+function publishSnapshotsLocked(files: Generation, options: TransactionOptions): PublishResult {
   const base = options.base ?? HERE;
   const io = { ...defaultIo, ...options.io };
   const current = join(base, SNAPSHOTS);
   const staging = join(base, STAGING);
   const backup = join(base, BACKUP);
 
-  recoverSnapshots({ base });
+  recoverSnapshotsLocked({ base });
   io.rm(staging);
   io.mkdir(staging);
   for (const name of GENERATION_FILES) io.writeFile(staging, name, files[name]);
