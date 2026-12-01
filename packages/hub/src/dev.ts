@@ -1,5 +1,5 @@
 import { join } from "node:path";
-import { openLeaseDb, type LeaseDb } from "@mstar-factory/node/src/workspace/lease.js";
+import { openLeaseDb, type LeaseDb } from "@mstar-factory/node";
 import { createBus } from "./bus.js";
 import { isEntryPoint } from "./cli.js";
 import { startServer, type ServerHandle } from "./server.js";

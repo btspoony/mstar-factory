@@ -319,6 +319,17 @@ describe("hub server", () => {
     expect(status.body).toEqual({ factories: [factory], cells: [], pending: [] });
   });
 
+  it("refuses a present-but-non-string charterPath with 400 CHARTER_INVALID", async () => {
+    const { base } = await startHub();
+
+    const refused = await send(base, "POST", "/factories", { name: "factory-1", charterPath: 42 });
+
+    expect(refused.status).toBe(400);
+    expect(anErrorBody(refused.body).code).toBe("CHARTER_INVALID");
+    const status = await send(base, "GET", "/status");
+    expect(record(status.body)["factories"]).toEqual([]);
+  });
+
   it("lands a cell on a real worktree and lists it in /status", async () => {
     const { base } = await startHub();
     const repo = await newRepo();
