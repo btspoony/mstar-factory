@@ -20,13 +20,8 @@ export function generateToken(): string {
   return randomBytes(32).toString("base64url");
 }
 
-/** The file operations `publishToken` performs, in the order the security contract fixes. */
-export type TokenOp = "open" | "fchmod" | "write" | "fsync" | "close" | "rename";
-
-/** The seam the ordering test records through: operation names only, never arguments or values. */
+/** Failure seams: the real call unless a test replaces it. */
 export interface TokenIo {
-  readonly record?: (op: TokenOp) => void;
-  /** Failure seams: the real call unless a test replaces it. */
   readonly write?: (fd: number, text: string) => void;
   readonly fsync?: (fd: number) => void;
   readonly close?: (fd: number) => void;
@@ -41,7 +36,6 @@ export interface TokenIo {
  * existing `hub.token` untouched and removes the staging file.
  */
 export function publishToken(dir: string, token: string, io: TokenIo = {}): void {
-  const record = io.record ?? (() => undefined);
   const write = io.write ?? ((fd: number, text: string): void => void writeSync(fd, text));
   const fsync = io.fsync ?? fsyncSync;
   const close = io.close ?? closeSync;
@@ -52,19 +46,13 @@ export function publishToken(dir: string, token: string, io: TokenIo = {}): void
   // This pid's own residue from an interrupted start; no other writer's file is touched.
   rmSync(staging, { force: true });
   let fd: number | undefined = openSync(staging, "wx", 0o600);
-  record("open");
   try {
     fchmodSync(fd, 0o600);
-    record("fchmod");
     write(fd, `${token}\n`);
-    record("write");
     fsync(fd);
-    record("fsync");
     close(fd);
     fd = undefined;
-    record("close");
     rename(staging, target);
-    record("rename");
   } catch (cause) {
     // Any failure before the rename, a failed close included, leaves the new bearer in the
     // staging file: remove it and rethrow the original cause rather than a cleanup error.
