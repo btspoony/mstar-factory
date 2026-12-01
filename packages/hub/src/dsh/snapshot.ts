@@ -1,7 +1,7 @@
 import { cp } from "node:fs/promises";
 import { createHash, randomBytes } from "node:crypto";
-import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
-import { homedir, tmpdir } from "node:os";
+import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir, userInfo } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { rowsOf } from "./compare.ts";
@@ -142,23 +142,40 @@ export type SnapshotsLockOutcome<T> =
   | { readonly ok: true; readonly value: T; readonly release: SnapshotsLockRelease }
   | { readonly ok: false; readonly reason: "SNAPSHOTS_LOCKED"; readonly path: string };
 
-/** The shared lock root: an absolute `MSTAR_LOCK_DIR`, else the user-level cache directory. */
+/**
+ * The shared lock root: an absolute `MSTAR_LOCK_DIR`, else the passwd home's cache directory.
+ * `os.userInfo()` reads the user database, not the process-local `HOME`, so two processes of one
+ * user meet on one root; a relative override or an unresolvable user fails closed.
+ */
 export function lockRoot(): string {
   const override = process.env["MSTAR_LOCK_DIR"];
   if (override !== undefined && override !== "") {
     if (!isAbsolute(override)) throw new Error(`MSTAR_LOCK_DIR must be an absolute path: ${override}`);
     return override;
   }
-  return join(homedir(), ".cache", "mstar");
+  let home: string;
+  try {
+    home = userInfo().homedir;
+  } catch (error) {
+    throw new Error(`SNAPSHOTS_LOCK_ROOT_UNRESOLVED: ${causeOf(error)}`);
+  }
+  if (home.length === 0) throw new Error("SNAPSHOTS_LOCK_ROOT_UNRESOLVED: the user home is empty");
+  return join(home, ".cache", "mstar");
 }
 
 /**
- * The lock of one transaction slot: keyed by the absolute lexical snapshots path — never its current
- * rename state or this process's temp environment — so load, publish and recovery meet on one file
- * whether `snapshots/` is absent, a real directory or a symlink.
+ * The lock of one transaction slot: the canonical parent directory plus the literal `snapshots`
+ * segment, so parent-directory aliases share one slot and every state of `snapshots/` (absent, real,
+ * symlink) maps to the same lock. A parent that cannot be resolved fails closed.
  */
 export function snapshotsLockPath(snapshotsDir: string, root: string = lockRoot()): string {
-  const key = createHash("sha256").update(resolve(snapshotsDir)).digest("hex");
+  let canonicalParent: string;
+  try {
+    canonicalParent = realpathSync(dirname(resolve(snapshotsDir)));
+  } catch (error) {
+    throw new Error(`SNAPSHOTS_LOCK_PATH_UNRESOLVED: ${causeOf(error)}`);
+  }
+  const key = createHash("sha256").update(join(canonicalParent, SNAPSHOTS)).digest("hex");
   return join(root, `dsh-snapshots-${key}.lock`);
 }
 
