@@ -26,6 +26,12 @@ const STOP_GRACE_MS = 8_000;
  */
 const SECRET = /[A-Za-z0-9_-]{43}|(?<=Bearer )\S+/g;
 
+/**
+ * The same shape, spelled out for detection only. Deliberately not derived from `redact`: a leak
+ * check that reused the redaction result would report "clean" whenever redaction itself regressed.
+ */
+const LEAK = /[A-Za-z0-9_-]{43}|(?<=Bearer )\S+/;
+
 /** Removes bearer-shaped values from captured diagnostics; every other line stays as evidence. */
 function redact(text: string): string {
   return text.replace(SECRET, "<redacted>");
@@ -47,6 +53,11 @@ interface Managed {
   readonly exited: Promise<Exit>;
   /** Everything the Hub printed so far, truncated, with bearer-shaped values redacted. */
   output(): string;
+  /**
+   * Did the raw capture hold a bearer-shaped value? Boolean only, and read from the unredacted
+   * buffer: a leak check must neither inspect sanitized text nor be able to print what it found.
+   */
+  leaksBearer(): boolean;
 }
 
 export interface SpawnedHub extends Managed {
@@ -115,7 +126,11 @@ export async function startHub(
   const exited = new Promise<Exit>((resolve) => {
     child.once("exit", (code, signal) => resolve({ code, signal }));
   });
-  const entry: Tracked = { child, pid, exited, output: () => out, stopping: false };
+  // One accessor pair for both the returned hub and the tracked entry: `cleanupHubs` prints the
+  // entry, so a second raw accessor here is exactly the disclosure this fixture must not have.
+  const output = (): string => redact(out);
+  const leaksBearer = (): boolean => LEAK.test(out);
+  const entry: Tracked = { child, pid, exited, output, leaksBearer, stopping: false };
   // Tracked before readiness is awaited, so a child that never listens is still reaped by cleanup.
   tracked.push(entry);
 
@@ -153,7 +168,8 @@ export async function startHub(
       entry.stopping = true;
       child.kill(signal);
     },
-    output: () => redact(out),
+    output,
+    leaksBearer,
   };
 }
 

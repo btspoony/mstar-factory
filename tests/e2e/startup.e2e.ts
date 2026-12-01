@@ -1,6 +1,6 @@
 import { chmodSync, mkdirSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { generateToken, tokenMatches } from "../../packages/hub/src/token.js";
 import { authedRequest } from "./fixtures/http.js";
 import { cleanupHubs, readToken, startHub } from "./fixtures/process.js";
@@ -61,17 +61,16 @@ describe("startup", () => {
     );
     expect(created.status).toBe(201);
 
-    // Neither process printed anything token-shaped, and the non-secret evidence survives.
+    // The leak check reads the raw capture (boolean only); the printed text keeps its evidence.
+    expect(a.leaksBearer()).toBe(false);
     expect(a.output()).toContain("hub: listening");
-    expect(a.output().includes(a.token)).toBe(false);
-    expect(TOKEN_SHAPE.test(a.output())).toBe(false);
     expect(TOKEN_SHAPE.test(failure?.message ?? "")).toBe(false);
 
     a.stop("SIGTERM");
     expect(await a.exited).toEqual({ code: 0, signal: null });
-    // Cleanup reads the output after shutdown: the same accessor sanitizes that text too.
+    // Shutdown-time text is covered by the same pair: raw check, sanitized print.
+    expect(a.leaksBearer()).toBe(false);
     expect(a.output()).toContain("hub: listening");
-    expect(TOKEN_SHAPE.test(a.output())).toBe(false);
   });
 
   it("keeps a bearer out of the message a failed start reports", async () => {
@@ -89,5 +88,36 @@ describe("startup", () => {
     expect(message).toContain("HUB_STATE_DIR_INVALID");
     expect(TOKEN_SHAPE.test(message)).toBe(false);
     expect(message.includes(injected)).toBe(false);
+  });
+
+  it("keeps an injected bearer out of the diagnostic a leaked hub prints", async (context) => {
+    const repo = makeRepo();
+    temp = repo;
+    // The ready line echoes the state directory, so a bearer-shaped name is a real leak path.
+    const injected = generateToken();
+    const stateDir = join(repo.root, `state-${injected}`);
+    mkdirSync(stateDir);
+
+    const hub = await startHub(stateDir);
+    // Premise: the raw capture really does hold the value being checked for.
+    expect(hub.leaksBearer()).toBe(true);
+
+    const printed: string[] = [];
+    const spy = vi.spyOn(console, "error").mockImplementation((...args: unknown[]) => {
+      printed.push(args.map(String).join(" "));
+    });
+    try {
+      // A stopped child is a leak: cleanup kills it and prints what it captured.
+      process.kill(hub.pid, "SIGSTOP");
+      await expect(cleanupHubs(context)).rejects.toThrow(/still running/);
+    } finally {
+      spy.mockRestore();
+    }
+
+    const log = printed.join("\n");
+    // The cleanup diagnostic keeps its evidence and drops the bearer.
+    expect(log).toContain("hub: listening");
+    expect(TOKEN_SHAPE.test(log)).toBe(false);
+    expect(log.includes(injected)).toBe(false);
   });
 });
