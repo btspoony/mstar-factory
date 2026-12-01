@@ -19,7 +19,6 @@ import {
   readdirSync,
   readFileSync,
   realpathSync,
-  renameSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
@@ -32,7 +31,16 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { compareSnapshot, rowsOf } from "./compare.ts";
 import { DSH_PIN, PROFILE_IDS, type ProfileId } from "./pin.ts";
-import { dumpArgs, materializeConsoleProfile, PROFILE_PATCHES, snapshotText } from "./snapshot.ts";
+import {
+  dumpArgs,
+  materializeConsoleProfile,
+  PROFILE_PATCHES,
+  publishSnapshots,
+  recoverSnapshots,
+  snapshotText,
+  writeAtomic,
+  type Generation,
+} from "./snapshot.ts";
 import { normalizeDump, serializeTree, type NormalizedTree } from "./yaml.ts";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -110,17 +118,6 @@ function defer<T>(): Deferred<T> {
   return { promise, resolve, reject };
 }
 
-function writeAtomic(file: string, content: string): void {
-  const temp = `${file}.tmp-${process.pid}`;
-  writeFileSync(temp, content);
-  try {
-    renameSync(temp, file);
-  } catch (error) {
-    rmSync(temp, { force: true });
-    throw error;
-  }
-}
-
 /** Setup cannot run, but the evidence directory still must not show the previous go. */
 function inputFailure(name: string): never {
   const stop = `input:${name} must be an absolute path`;
@@ -134,9 +131,10 @@ function inputFailure(name: string): never {
     pin: DSH_PIN.version,
     executable: process.env["DSH_PHASE0_EXECUTABLE"] ?? "",
     node: process.env["DSH_PHASE0_NODE"] ?? "",
+    cleanup: { ok: true },
   };
-  writeAtomic(join(outDir, "phase0-report.json"), `${JSON.stringify(report, null, 2)}\n`);
-  writeAtomic(join(outDir, "no-go.txt"), `${stop}\n`);
+  writeAtomic(outDir, "phase0-report.json", `${JSON.stringify(report, null, 2)}\n`);
+  writeAtomic(outDir, "no-go.txt", `${stop}\n`);
   console.error(`phase0: ${stop}`);
   process.exit(2);
 }
@@ -174,13 +172,24 @@ for (const entry of existsSync(join(HERE, "snapshots")) ? readdirSync(join(HERE,
 const executable = requiredAbsolute("DSH_PHASE0_EXECUTABLE");
 const nodeBin = requiredAbsolute("DSH_PHASE0_NODE");
 
+// Recovery runs before any staging: an interrupted publication must never look current.
+recoverSnapshots();
+
+// The root is created outside the transaction: there is nothing to clean when this itself fails.
 const root = mkdtempSync(join(tmpdir(), "mstar-dsh-phase0-"));
 const home = join(root, "home");
 const osHome = join(root, "os-home");
-mkdirSync(home, { recursive: true });
-mkdirSync(osHome, { recursive: true });
-const marker = join(root, ".phase0-started");
-writeFileSync(marker, "");
+let marker = "";
+let cleanup: { ok: boolean; cause?: string } = { ok: true };
+let interrupted: NodeJS.Signals | null = null;
+let activeChild: { kill: (signal?: NodeJS.Signals) => boolean } | null = null;
+let generation: Generation | null = null;
+
+const onSignal = (signal: NodeJS.Signals): void => {
+  interrupted = signal;
+  stops.push(`INTERRUPTED:${signal}`);
+  activeChild?.kill("SIGTERM");
+};
 
 /** Every byte the procedure saw from a child, kept for the credential scan. */
 const captured: string[] = [];
@@ -221,17 +230,25 @@ const childEnv = (): NodeJS.ProcessEnv => ({
   DSH_TELEMETRY_DISABLED: "1",
 });
 
-const runDsh = async (stage: "version" | "dump", args: readonly string[]): Promise<string> => {
-  const { stdout, stderr } = await execFileAsync(nodeBin, [executable, ...args], {
-    env: childEnv(),
-    encoding: "utf8",
-    timeout: 180_000,
-    maxBuffer: 64 * 1024 * 1024,
+const runDsh = (stage: "version" | "dump", args: readonly string[]): Promise<string> =>
+  new Promise((resolve, reject) => {
+    const child = execFile(
+      nodeBin,
+      [executable, ...args],
+      { env: childEnv(), encoding: "utf8", timeout: 180_000, maxBuffer: 64 * 1024 * 1024 },
+      (error, stdout, stderr) => {
+        activeChild = null;
+        captured.push(stdout, stderr);
+        if (error !== null) {
+          reject(error);
+          return;
+        }
+        if (stderr.trim().length > 0) console.error(`phase0: ${stage} stderr: ${stderr.trim()}`);
+        resolve(stdout);
+      },
+    );
+    activeChild = child;
   });
-  captured.push(stdout, stderr);
-  if (stderr.trim().length > 0) console.error(`phase0: ${stage} stderr: ${stderr.trim()}`);
-  return stdout;
-};
 
 interface Dump {
   readonly tree: NormalizedTree;
@@ -421,8 +438,12 @@ async function sdkTurnSmoke(): Promise<string | null> {
     stdio: ["pipe", "pipe", "pipe"],
   });
   child.stderr.on("data", (data: Buffer) => captured.push(data.toString()));
+  activeChild = child;
   const exited = defer<number | null>();
-  child.on("exit", (code) => exited.resolve(code));
+  child.on("exit", (code) => {
+    activeChild = null;
+    exited.resolve(code);
+  });
   const lines = createInterface({ input: child.stdout });
   const pending = new Map<number, (frame: Record<string, unknown>) => void>();
   let onNotification: (frame: Record<string, unknown>) => void = () => {};
@@ -653,81 +674,27 @@ async function main(): Promise<void> {
   }
   evaluated.add(7);
 
-  // --- Test 1 (second half): the global executable and the real home are untouched ----------------
-  globalAfter = await globalFingerprint();
-  if (globalAfter.path !== globalBefore.path || globalAfter.version !== globalBefore.version) {
-    fail(1, `global-dsh-changed:${globalBefore.path}@${globalBefore.version}->${globalAfter.path}@${globalAfter.version}`);
-  }
+  // --- The real home and the global package stay untouched (uses the in-root start marker) ------
   const touched = [
     ...newerThan(join(homedir(), ".dsh"), marker),
     ...newerThan(globalPackageRoot(globalBefore.path), marker),
   ];
   if (touched.length > 0) fail(1, `written-outside-isolation:${touched[0] ?? ""}`);
-  evaluated.add(1);
 
-  // --- Report inputs and the go-only artifacts ---------------------------------------------------
   rowKeys = [
     ...new Set([...dumps.values()].flatMap((dump) => rowObjects(dump.tree).flatMap((row) => Object.keys(row)))),
   ].sort();
 
-  go = stops.length === 0 && evaluated.size === TESTS.length;
-  if (go) {
-    const targets = [
-      {
-        file: join(HERE, "sdk-closure.json"),
-        content: serializeTree({
-          pin: DSH_PIN.version,
-          rows: [...SDK_CLOSURE].sort((left, right) => left.id.localeCompare(right.id)),
-        }),
-      },
-      ...PROFILE_IDS.map((profile) => {
-        const dump = dumps.get(profile);
-        if (dump === undefined) throw new Error(`phase0: ${profile} did not dump`);
-        return { file: join(HERE, "snapshots", `${profile}.json`), content: snapshotText(profile, serializeTree(dump.tree)) };
-      }),
-    ];
-    publishArtifacts(targets);
-    for (const target of targets) {
-      const evidence = target.file.endsWith("sdk-closure.json")
-        ? join(outDir, "sdk-closure.json")
-        : join(outDir, `${basename(target.file, ".json")}.snapshot.json`);
-      await copyFile(target.file, evidence);
-      console.log(`phase0: wrote ${target.file}`);
-    }
-  }
-}
-
-function readIfFile(file: string): string | null {
-  try {
-    return readFileSync(file, "utf8");
-  } catch {
-    return null;
-  }
-}
-
-/**
- * Every tracked artifact is staged first, then renamed into place. A failure mid-rename restores the
- * generation that was there before, so a consumer never sees a mix of two pins.
- */
-function publishArtifacts(targets: readonly { file: string; content: string }[]): void {
-  const staged = targets.map((target) => ({ ...target, temp: `${target.file}.tmp-${process.pid}` }));
-  const previous = targets.map((target) => ({ file: target.file, content: readIfFile(target.file) }));
-  try {
-    for (const item of staged) writeFileSync(item.temp, item.content);
-    for (const item of staged) renameSync(item.temp, item.file);
-  } catch (error) {
-    for (const item of staged) rmSync(item.temp, { force: true });
-    for (const item of previous) {
-      try {
-        if (readIfFile(item.file) === item.content) continue;
-        if (item.content === null) rmSync(item.file, { force: true });
-        else writeAtomic(item.file, item.content);
-      } catch (rollbackError) {
-        stops.push(`rollback-failed:${item.file}:${rollbackError instanceof Error ? rollbackError.message : String(rollbackError)}`);
-      }
-    }
-    throw error;
-  }
+  // The generation is built in memory; it is staged and published only after the root is gone.
+  generation = {
+    "headless.json": snapshotText("headless", serializeTree(headless.tree)),
+    "sdk.json": snapshotText("sdk", serializeTree(sdk.tree)),
+    "console.json": snapshotText("console", serializeTree(consoleDump.tree)),
+    "sdk-closure.json": serializeTree({
+      pin: DSH_PIN.version,
+      rows: [...SDK_CLOSURE].sort((left, right) => left.id.localeCompare(right.id)),
+    }),
+  };
 }
 
 /** Written on every exit path, including a thrown procedure error, so evidence can never claim go falsely. */
@@ -748,57 +715,77 @@ function writeReport(): void {
     executableVersion,
     global: { before: globalBefore, after: globalAfter },
     consoleSigninName,
+    cleanup: cleanup.cause === undefined ? { ok: cleanup.ok } : { ok: cleanup.ok, cause: cleanup.cause },
   };
-  writeAtomic(join(outDir, "phase0-report.json"), `${JSON.stringify(report, null, 2)}\n`);
+  writeAtomic(outDir, "phase0-report.json", `${JSON.stringify(report, null, 2)}\n`);
   if (!report.go) {
-    writeAtomic(join(outDir, "no-go.txt"), `${stops.length === 0 ? "aborted before any test completed" : stops.join("\n")}\n`);
+    writeAtomic(outDir, "no-go.txt", `${stops.length === 0 ? "aborted before any test completed" : stops.join("\n")}\n`);
   }
 }
 
-/** A hostile file mode must not turn a no-go into a crash, so cleanup retries once with its own permissions. */
-function removeRoot(): void {
+process.on("SIGINT", onSignal);
+process.on("SIGTERM", onSignal);
+
+try {
+  mkdirSync(home, { recursive: true });
+  mkdirSync(osHome, { recursive: true });
+  marker = join(root, ".phase0-started");
+  writeFileSync(marker, "");
+  await main();
+} catch (error) {
+  stops.push(`exception:${error instanceof Error ? error.message : String(error)}`);
+} finally {
   try {
     rmSync(root, { recursive: true, force: true });
   } catch {
     try {
       execFileSync("chmod", ["-R", "u+rwX", root]);
       rmSync(root, { recursive: true, force: true });
-    } catch (error) {
-      console.error(`phase0: temp cleanup failed: ${error instanceof Error ? error.message : String(error)}`);
+    } catch (retryError) {
+      cleanup = { ok: false, cause: retryError instanceof Error ? retryError.message : String(retryError) };
     }
   }
+  process.off("SIGINT", onSignal);
+  process.off("SIGTERM", onSignal);
 }
 
-/** Report first, then cleanup in its own `finally`: a failed report write still removes the temp root. */
-function finalize(): void {
+if (!cleanup.ok) stops.push(`CLEANUP_FAILED:${cleanup.cause ?? "unknown"}`);
+
+// Post-run checks run after the root is gone; a cleanup failure or an interrupt publishes nothing.
+if (cleanup.ok && interrupted === null) {
   try {
-    writeReport();
+    globalAfter = await globalFingerprint();
+    if (globalAfter.path !== globalBefore.path || globalAfter.version !== globalBefore.version) {
+      fail(1, `global-dsh-changed:${globalBefore.path}@${globalBefore.version}->${globalAfter.path}@${globalAfter.version}`);
+    }
+    evaluated.add(1);
   } catch (error) {
-    go = false;
-    console.error(`phase0: report write failed: ${error instanceof Error ? error.message : String(error)}`);
-  } finally {
-    removeRoot();
+    fail(1, `post-global-check:${error instanceof Error ? error.message : String(error)}`);
   }
 }
 
-// An interrupt publishes no-go and cleans up instead of leaving the previous evidence looking current.
-for (const signal of ["SIGINT", "SIGTERM"] as const) {
-  process.once(signal, () => {
-    stops.push(`interrupted:${signal}`);
+go = cleanup.ok && interrupted === null && stops.length === 0 && evaluated.size === TESTS.length && generation !== null;
+if (go && generation !== null) {
+  try {
+    publishSnapshots(generation);
+    await copyFile(join(HERE, "snapshots", "sdk-closure.json"), join(outDir, "sdk-closure.json"));
+    for (const profile of PROFILE_IDS) {
+      await copyFile(join(HERE, "snapshots", `${profile}.json`), join(outDir, `${profile}.snapshot.json`));
+    }
+    console.log("phase0: published the snapshots generation");
+  } catch (error) {
     go = false;
-    finalize();
-    process.exit(130);
-  });
+    stops.push(`publication:${error instanceof Error ? error.message : String(error)}`);
+  }
 }
 
 try {
-  await main();
+  writeReport();
 } catch (error) {
-  stops.push(`exception:${error instanceof Error ? error.message : String(error)}`);
   go = false;
-} finally {
-  finalize();
-  console.error(`phase0: ${go ? "GO" : "NO-GO"} — ${stops.join("; ") || "no stops"}`);
+  console.error(`phase0: report write failed: ${error instanceof Error ? error.message : String(error)}`);
 }
+
+console.error(`phase0: ${go ? "GO" : "NO-GO"} — ${stops.join("; ") || "no stops"}`);
 console.log(`phase0: evidence in ${outDir}; raw identical ${JSON.stringify(rawIdentical)}`);
-process.exitCode = go ? 0 : 1;
+process.exitCode = go ? 0 : interrupted === null ? 1 : 130;
