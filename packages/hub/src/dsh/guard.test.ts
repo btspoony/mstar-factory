@@ -1,10 +1,10 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { DshRunError, assertDsh, generationViolation, productionRun } from "./guard.ts";
 import { DSH_PIN, PROFILE_IDS, type DshTarget, type ProfileId, type RunDsh } from "./pin.ts";
-import { SnapshotGenerationError, loadGeneration } from "./snapshot.ts";
+import { loadGeneration } from "./snapshot.ts";
 
 const created: string[] = [];
 
@@ -87,6 +87,24 @@ describe("assertDsh", () => {
     expect(calls.map((call) => call.stage)).toEqual(["version"]);
   });
 
+  it("accepts only the complete exact version output", async () => {
+    const calls: Call[] = [];
+
+    const report = await assertDsh(target(), { profiles: ["headless"], run: fakeRun(calls) });
+
+    expect(report.version).toBe(DSH_PIN.version);
+    expect(report.ok).toBe(true);
+  });
+
+  it.each(["0.2.3-alpha.3-evil", "dsh 0.2.3-alpha.3", "v0.2.3-alpha.3"])("rejects %s as not the exact pin", async (reported) => {
+    const calls: Call[] = [];
+
+    const report = await assertDsh(target(), { profiles: ["headless"], run: fakeRun(calls, {}, reported) });
+
+    expect(report.violations).toEqual([{ kind: "version", expected: DSH_PIN.version, found: reported }]);
+    expect(calls.map((call) => call.stage)).toEqual(["version"]);
+  });
+
   it("reports a flipped row as a snapshot violation naming the path", async () => {
     const dump = committedRows("headless");
     dump.find((row) => row.id === "timer")!.disabled = true;
@@ -111,6 +129,16 @@ describe("assertDsh", () => {
       { kind: "boundary", profile: "headless", rule: "l3-tool-rows-absent-or-disabled", row: "tool-bash", message: expect.any(String) },
     ]);
     expect(report.violations.some((violation) => violation.kind === "snapshot")).toBe(true);
+  });
+
+  it("reports a missing required closure row as a boundary violation", async () => {
+    const dump = committedRows("sdk").filter((row) => row.id !== "sdk-app-startup");
+
+    const report = await assertDsh(target(), { profiles: ["sdk"], run: fakeRun([], { sdk: dump }) });
+
+    expect(report.violations.filter((violation) => violation.kind === "boundary")).toContainEqual(
+      expect.objectContaining({ profile: "sdk", rule: "sdk-additions-closed", row: "sdk-app-startup" }),
+    );
   });
 
   it("reports a launch violation when the process seam throws", async () => {
@@ -146,6 +174,35 @@ describe("assertDsh", () => {
     expect(calls).toEqual([]);
   });
 
+  it("refuses a symlink alias of the real home without starting a process", async () => {
+    const alias = join(directory("dsh-alias-"), "home");
+    symlinkSync(homedir(), alias);
+    const calls: Call[] = [];
+
+    const report = await assertDsh(target({ dshHome: alias }), { run: fakeRun(calls) });
+
+    expect(report.violations[0]).toMatchObject({ kind: "launch", code: "EXECUTABLE_MISSING", message: expect.stringContaining("TARGET_INVALID") });
+    expect(calls).toEqual([]);
+  });
+
+  it("refuses a symlink alias of ~/.dsh without starting a process", async () => {
+    const fakeHome = directory("dsh-fake-home-");
+    mkdirSync(join(fakeHome, ".dsh"));
+    const alias = join(directory("dsh-alias-"), "dsh");
+    symlinkSync(join(fakeHome, ".dsh"), alias);
+    const previous = process.env["HOME"];
+    process.env["HOME"] = fakeHome;
+    const calls: Call[] = [];
+    try {
+      const report = await assertDsh(target({ dshHome: alias }), { run: fakeRun(calls) });
+      expect(report.violations[0]).toMatchObject({ kind: "launch", code: "EXECUTABLE_MISSING", message: expect.stringContaining("TARGET_INVALID") });
+    } finally {
+      if (previous === undefined) delete process.env["HOME"];
+      else process.env["HOME"] = previous;
+    }
+    expect(calls).toEqual([]);
+  });
+
   it("materializes the console profile into the isolated home and passes it", async () => {
     const home = directory("dsh-guard-");
 
@@ -158,15 +215,37 @@ describe("assertDsh", () => {
 });
 
 describe("loadGeneration", () => {
-  function generation(pin: string): string {
+  interface GenerationOptions {
+    readonly pin?: string;
+    readonly profiles?: Partial<Record<ProfileId, string>>;
+    readonly configs?: Partial<Record<ProfileId, unknown>>;
+    readonly closure?: unknown;
+  }
+
+  function generation(options: GenerationOptions = {}): string {
     const base = directory("dsh-generation-");
     const dir = join(base, "snapshots");
     mkdirSync(dir);
+    const pin = options.pin ?? DSH_PIN.version;
+    const configs: Record<ProfileId, unknown> = {
+      headless: [{ id: "timer" }],
+      sdk: [{ id: "timer" }, { id: "sdk-app-startup" }],
+      console: [{ id: "credentials" }],
+      ...options.configs,
+    };
     for (const profile of PROFILE_IDS) {
-      writeFileSync(join(dir, `${profile}.json`), JSON.stringify({ $snapshot: { pin, profile }, config: [] }));
+      const header = options.profiles?.[profile] ?? profile;
+      writeFileSync(join(dir, `${profile}.json`), JSON.stringify({ $snapshot: { pin, profile: header }, config: configs[profile] }));
     }
-    writeFileSync(join(dir, "sdk-closure.json"), JSON.stringify({ pin, rows: [] }));
+    writeFileSync(
+      join(dir, "sdk-closure.json"),
+      JSON.stringify(options.closure ?? { pin, rows: [{ id: "sdk-app-startup", disposition: "required-enabled", source: "A-11" }] }),
+    );
     return base;
+  }
+
+  function invalidMessage(base: string): unknown {
+    return generationViolation(thrown(() => loadGeneration({ base })));
   }
 
   it("loads the committed generation", () => {
@@ -177,29 +256,76 @@ describe("loadGeneration", () => {
   });
 
   it("fails closed when a file is missing", () => {
-    const base = generation(DSH_PIN.version);
+    const base = generation();
     rmSync(join(base, "snapshots", "sdk.json"));
 
-    const error = thrown(() => loadGeneration({ base }));
-
-    expect(error).toBeInstanceOf(SnapshotGenerationError);
-    expect(generationViolation(error)).toEqual({ kind: "launch", stage: "dump", code: "BAD_OUTPUT", message: "SNAPSHOTS_INCOMPLETE: sdk.json" });
+    expect(invalidMessage(base)).toEqual({ kind: "launch", stage: "dump", code: "BAD_OUTPUT", message: "SNAPSHOTS_INCOMPLETE: sdk.json" });
   });
 
   it("ignores the staging and backup scratch directories", () => {
-    const base = generation(DSH_PIN.version);
+    const base = generation();
     mkdirSync(join(base, "snapshots.staging"));
     mkdirSync(join(base, "snapshots.backup"));
     writeFileSync(join(base, "snapshots.staging", "headless.json"), JSON.stringify({ $snapshot: { pin: "9.9.9" }, config: [] }));
     writeFileSync(join(base, "snapshots.backup", "headless.json"), JSON.stringify({ $snapshot: { pin: "9.9.9" }, config: [] }));
 
-    expect(loadGeneration({ base }).snapshots.headless).toEqual([]);
+    expect(loadGeneration({ base }).snapshots.headless).toEqual([{ id: "timer" }]);
   });
 
   it("reports a drifted snapshot pin instead of comparing", () => {
-    const error = thrown(() => loadGeneration({ base: generation("0.2.2-rc.5") }));
+    expect(invalidMessage(generation({ pin: "0.2.2-rc.5" }))).toEqual({ kind: "snapshot_pin", expected: DSH_PIN.version, found: "0.2.2-rc.5" });
+  });
 
-    expect(generationViolation(error)).toEqual({ kind: "snapshot_pin", expected: DSH_PIN.version, found: "0.2.2-rc.5" });
+  it("rejects a config that is not a row array", () => {
+    expect(invalidMessage(generation({ configs: { headless: "not-a-row-array" } }))).toEqual({
+      kind: "launch",
+      stage: "dump",
+      code: "BAD_OUTPUT",
+      message: "SNAPSHOTS_INVALID: headless.json does not carry a row array",
+    });
+  });
+
+  it("rejects a snapshot whose profile header names another profile", () => {
+    expect(invalidMessage(generation({ profiles: { headless: "sdk" } }))).toEqual({
+      kind: "launch",
+      stage: "dump",
+      code: "BAD_OUTPUT",
+      message: "SNAPSHOTS_INVALID: headless.json carries profile sdk, expected headless",
+    });
+  });
+
+  it("rejects an empty closure table", () => {
+    expect(invalidMessage(generation({ closure: { pin: DSH_PIN.version, rows: [] } }))).toMatchObject({
+      kind: "launch",
+      code: "BAD_OUTPUT",
+      message: "SNAPSHOTS_INVALID: sdk-closure.json carries no rows",
+    });
+  });
+
+  it("rejects a duplicate closure id", () => {
+    const closure = {
+      pin: DSH_PIN.version,
+      rows: [
+        { id: "sdk-app-startup", disposition: "required-enabled", source: "A-11" },
+        { id: "sdk-app-startup", disposition: "closed", source: "A-11" },
+      ],
+    };
+
+    expect(invalidMessage(generation({ closure }))).toMatchObject({
+      kind: "launch",
+      code: "BAD_OUTPUT",
+      message: "SNAPSHOTS_INVALID: sdk-closure.json classifies sdk-app-startup twice",
+    });
+  });
+
+  it("rejects a closure table that is not exactly the sdk-only row set", () => {
+    const closure = { pin: DSH_PIN.version, rows: [{ id: "other", disposition: "closed", source: "A-11" }] };
+
+    expect(invalidMessage(generation({ closure }))).toMatchObject({
+      kind: "launch",
+      code: "BAD_OUTPUT",
+      message: expect.stringContaining("missing: sdk-app-startup; extra: other"),
+    });
   });
 });
 

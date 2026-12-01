@@ -4,6 +4,7 @@ import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, 
 import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { rowsOf } from "./compare.ts";
 import { DSH_PIN, PROFILE_IDS, type DshTarget, type ProfileId, type RunDsh } from "./pin.ts";
 import { normalizeDump, serializeTree, type NormalizedTree } from "./yaml.ts";
 
@@ -106,14 +107,15 @@ export function loadGeneration({ base = HERE }: TransactionPaths = {}): Snapshot
     const name = `${id}.json` as GenerationFile;
     const document = generationDocument(texts.get(name) as string, name);
     checkPin(document, name);
-    if (!("config" in document)) throw new SnapshotGenerationError("SNAPSHOTS_INVALID", `SNAPSHOTS_INVALID: ${name} carries no config`);
-    snapshots[id] = document["config"] as NormalizedTree;
+    snapshots[id] = configTree(document, name, id);
   }
 
   const closureName: GenerationFile = "sdk-closure.json";
   const closureDocument = generationDocument(texts.get(closureName) as string, closureName);
   checkPin(closureDocument, closureName);
-  return { snapshots, closure: closureTable(closureDocument) };
+  const closure = closureTable(closureDocument);
+  checkClosureCovers(snapshots, closure);
+  return { snapshots, closure };
 }
 
 function generationDocument(text: string, name: GenerationFile): Record<string, unknown> {
@@ -144,17 +146,52 @@ function pinOf(document: Record<string, unknown>, name: GenerationFile): unknown
   return isPlainObject(header) ? header["pin"] : undefined;
 }
 
+/** A snapshot document's row tree; its profile header must name the file it lives in. */
+function configTree(document: Record<string, unknown>, name: GenerationFile, profile: ProfileId): NormalizedTree {
+  const header = document["$snapshot"];
+  const reported = isPlainObject(header) ? header["profile"] : undefined;
+  if (reported !== profile) {
+    throw new SnapshotGenerationError("SNAPSHOTS_INVALID", `SNAPSHOTS_INVALID: ${name} carries profile ${String(reported)}, expected ${profile}`);
+  }
+  const config = document["config"];
+  if (!Array.isArray(config) || config.some((row) => !isPlainObject(row) || typeof row["id"] !== "string")) {
+    throw new SnapshotGenerationError("SNAPSHOTS_INVALID", `SNAPSHOTS_INVALID: ${name} does not carry a row array`);
+  }
+  return config as NormalizedTree;
+}
+
 function closureTable(document: Record<string, unknown>): Record<string, SdkDisposition> {
   const rows = document["rows"];
-  if (!Array.isArray(rows)) throw new SnapshotGenerationError("SNAPSHOTS_INVALID", "SNAPSHOTS_INVALID: sdk-closure.json carries no rows");
+  if (!Array.isArray(rows) || rows.length === 0) throw new SnapshotGenerationError("SNAPSHOTS_INVALID", "SNAPSHOTS_INVALID: sdk-closure.json carries no rows");
   const table: Record<string, SdkDisposition> = {};
   for (const row of rows) {
     if (!isPlainObject(row) || typeof row["id"] !== "string" || (row["disposition"] !== "closed" && row["disposition"] !== "required-enabled")) {
       throw new SnapshotGenerationError("SNAPSHOTS_INVALID", "SNAPSHOTS_INVALID: sdk-closure.json carries an unclassified row");
     }
+    if (Object.hasOwn(table, row["id"])) {
+      throw new SnapshotGenerationError("SNAPSHOTS_INVALID", `SNAPSHOTS_INVALID: sdk-closure.json classifies ${row["id"]} twice`);
+    }
     table[row["id"]] = row["disposition"];
   }
   return table;
+}
+
+/** The closure table must name exactly the SDK-only rows (`sdkRows − headlessRows`) of the same generation. */
+function checkClosureCovers(snapshots: Readonly<Record<ProfileId, NormalizedTree>>, closure: Readonly<Record<string, SdkDisposition>>): void {
+  const headless = new Set(rowsOf(snapshots.headless).map((row) => row.id));
+  const sdkOnly = new Set(
+    rowsOf(snapshots.sdk)
+      .map((row) => row.id)
+      .filter((id) => !headless.has(id)),
+  );
+  const missing = [...sdkOnly].filter((id) => !Object.hasOwn(closure, id));
+  const extra = Object.keys(closure).filter((id) => !sdkOnly.has(id));
+  if (missing.length > 0 || extra.length > 0) {
+    throw new SnapshotGenerationError(
+      "SNAPSHOTS_INVALID",
+      `SNAPSHOTS_INVALID: sdk-closure.json does not classify the SDK-only rows (missing: ${missing.join(", ") || "none"}; extra: ${extra.join(", ") || "none"})`,
+    );
+  }
 }
 
 /** The filesystem seam a forced-failure test replaces; production uses `node:fs`. */

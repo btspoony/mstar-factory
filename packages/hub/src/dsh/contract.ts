@@ -1,6 +1,6 @@
 import { rowsOf } from "./compare.ts";
 import type { ProfileId } from "./pin.ts";
-import { PROFILE_PATCHES, loadGeneration, type SdkDisposition } from "./snapshot.ts";
+import { PROFILE_PATCHES, type SdkDisposition, type SnapshotGeneration } from "./snapshot.ts";
 import type { NormalizedTree } from "./yaml.ts";
 
 /** One failing assertion of a boundary rule; `checkContract` stamps the rule name. */
@@ -30,25 +30,20 @@ export function checkContract(contract: ProfileContract, tree: NormalizedTree): 
 }
 
 /**
- * Row id → disposition, frozen from the tracked `snapshots/sdk-closure.json`. A broken generation is
- * reported by the guard itself; the empty table it leaves behind makes every SDK-only row a violation.
+ * The three boundary contracts bound to one loaded generation: the SDK closure table and the headless
+ * baseline come from the same `snapshots/` generation the snapshot comparison used.
  */
-export const SDK_CLOSURE: Readonly<Record<string, SdkDisposition>> = frozenClosure();
-
-function frozenClosure(): Readonly<Record<string, SdkDisposition>> {
-  try {
-    return loadGeneration().closure;
-  } catch {
-    return {};
-  }
-}
-
-let headlessBaseline: ReadonlySet<string> | undefined;
-
-/** The frozen headless row set; an SDK row outside it is an addition the closure table must classify. */
-function headlessRows(): ReadonlySet<string> {
-  headlessBaseline ??= new Set(rowsOf(loadGeneration().snapshots.headless).map((row) => row.id));
-  return headlessBaseline;
+export function contractsFor(generation: SnapshotGeneration): Readonly<Record<ProfileId, ProfileContract>> {
+  const headless = new Set(rowsOf(generation.snapshots.headless).map((row) => row.id));
+  return {
+    headless: { id: "headless", patch: PROFILE_PATCHES.headless, rules: FOREMAN_RULES },
+    sdk: {
+      id: "sdk",
+      patch: PROFILE_PATCHES.sdk,
+      rules: [...FOREMAN_RULES, sdkAdditionsClosed(generation.closure), sdkOnlyRowsClassified(headless, generation.closure)],
+    },
+    console: { id: "console", patch: PROFILE_PATCHES.console, rules: [consoleExactFive, consoleNoTurnRows, consoleLoopbackHost] },
+  };
 }
 
 const L3_TOOL_ROWS = ["tool-bash", "tool-pwsh", "tool-fs", "tool-fs-search", "tool-workflow", "tool-terminal", "tool-cordis"];
@@ -94,30 +89,33 @@ const noEvidenceWritableRoot: Rule = {
     }),
 };
 
-const sdkAdditionsClosed: Rule = {
-  name: "sdk-additions-closed",
-  check: (tree) => {
-    const rows = new Map(rowsOf(tree).map((row) => [row.id, row]));
-    // A lost row is snapshot drift; this rule only judges the disposition of the rows that are there.
-    return Object.entries(SDK_CLOSURE).flatMap(([id, disposition]) => {
-      const row = rows.get(id);
-      if (row === undefined) return [];
-      if (disposition === "closed" && !row.disabled) return [{ row: id, message: `closure row ${id} must stay disabled` }];
-      if (disposition === "required-enabled" && row.disabled) return [{ row: id, message: `closure row ${id} must stay enabled` }];
-      return [];
-    });
-  },
-};
+/** Every closure row must be present with its frozen disposition; a lost row is a rule failure, not only drift. */
+function sdkAdditionsClosed(closure: Readonly<Record<string, SdkDisposition>>): Rule {
+  return {
+    name: "sdk-additions-closed",
+    check: (tree) => {
+      const rows = new Map(rowsOf(tree).map((row) => [row.id, row]));
+      return Object.entries(closure).flatMap(([id, disposition]) => {
+        const row = rows.get(id);
+        if (row === undefined) return [{ row: id, message: `closure row ${id} is absent` }];
+        if (disposition === "closed" && !row.disabled) return [{ row: id, message: `closure row ${id} must stay disabled` }];
+        if (disposition === "required-enabled" && row.disabled) return [{ row: id, message: `closure row ${id} must stay enabled` }];
+        return [];
+      });
+    },
+  };
+}
 
-const sdkOnlyRowsClassified: Rule = {
-  name: "sdk-only-rows-classified",
-  check: (tree) => {
-    const baseline = headlessRows();
-    return rowsOf(tree)
-      .filter((row) => !baseline.has(row.id) && !Object.hasOwn(SDK_CLOSURE, row.id))
-      .map((row) => ({ row: row.id, message: `sdk-only row ${row.id} is not classified in sdk-closure.json` }));
-  },
-};
+/** The sdk-only set is read against this generation's headless baseline, so it cannot drift apart from it. */
+function sdkOnlyRowsClassified(headless: ReadonlySet<string>, closure: Readonly<Record<string, SdkDisposition>>): Rule {
+  return {
+    name: "sdk-only-rows-classified",
+    check: (tree) =>
+      rowsOf(tree)
+        .filter((row) => !headless.has(row.id) && !Object.hasOwn(closure, row.id))
+        .map((row) => ({ row: row.id, message: `sdk-only row ${row.id} is not classified in sdk-closure.json` })),
+  };
+}
 
 const CONSOLE_ROWS = ["credentials", "authorization", "webserver", "deepseek-account", "factory-console-signin"];
 const CONSOLE_ROW_SET = new Set(CONSOLE_ROWS);
@@ -154,13 +152,6 @@ const consoleLoopbackHost: Rule = {
 };
 
 const FOREMAN_RULES: readonly Rule[] = [l3ToolRows, agentPresetRegistry, credentialRows, noEvidenceWritableRoot];
-
-/** The three normative boundary contracts, one per guard profile. */
-export const CONTRACTS: Readonly<Record<ProfileId, ProfileContract>> = {
-  headless: { id: "headless", patch: PROFILE_PATCHES.headless, rules: FOREMAN_RULES },
-  sdk: { id: "sdk", patch: PROFILE_PATCHES.sdk, rules: [...FOREMAN_RULES, sdkAdditionsClosed, sdkOnlyRowsClassified] },
-  console: { id: "console", patch: PROFILE_PATCHES.console, rules: [consoleExactFive, consoleNoTurnRows, consoleLoopbackHost] },
-};
 
 function enabledProblems(tree: NormalizedTree, ids: readonly string[], kind: string): RuleCheck[] {
   const rows = new Map(rowsOf(tree).map((row) => [row.id, row]));

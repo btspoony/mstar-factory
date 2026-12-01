@@ -1,9 +1,9 @@
 import { execFile } from "node:child_process";
-import { existsSync, statSync } from "node:fs";
+import { existsSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
 import { compareSnapshot } from "./compare.ts";
-import { CONTRACTS, checkContract } from "./contract.ts";
+import { checkContract, contractsFor } from "./contract.ts";
 import { DSH_PIN, PROFILE_IDS, type DshTarget, type ProfileId, type RunDsh } from "./pin.ts";
 import { dumpArgs, loadGeneration, materializeConsoleProfile, SnapshotGenerationError, type SnapshotGeneration } from "./snapshot.ts";
 import { normalizeDump } from "./yaml.ts";
@@ -97,13 +97,14 @@ export function productionRun(target: DshTarget, timeouts: RunTimeouts = RUN_TIM
 }
 
 /**
- * Step order matters: an invalid target or a stale generation starts no process, a wrong version runs
- * only `--version`, and each profile dump is compared and checked independently so one report names
- * every failing profile.
+ * Step order matters: an invalid or non-canonical target, and a stale generation, start no process and
+ * no copy; a version that is not the complete exact pin runs only `--version`; each profile dump is
+ * compared and checked against the one generation loaded for this call.
  */
 export async function assertDsh(target: DshTarget, options: GuardOptions = {}): Promise<GuardReport> {
-  const invalid = targetViolation(target);
-  if (invalid !== null) return failed([invalid]);
+  const checked = checkTarget(target);
+  if (!checked.ok) return failed([checked.violation]);
+  const canonical = checked.target;
 
   let generation: SnapshotGeneration;
   try {
@@ -112,26 +113,28 @@ export async function assertDsh(target: DshTarget, options: GuardOptions = {}): 
     return failed([generationViolation(error)]);
   }
 
-  const run = options.run ?? productionRun(target);
+  const run = options.run ?? productionRun(canonical);
   let version: string | null;
   try {
-    version = versionOf(await run("version", ["--version"]));
+    const reported = (await run("version", ["--version"])).trim();
+    version = reported.length === 0 ? null : reported;
   } catch (error) {
     return failed([launchViolation("version", error)]);
   }
   if (version !== DSH_PIN.version) return { ok: false, version, profiles: [], violations: [{ kind: "version", expected: DSH_PIN.version, found: version }] };
 
+  const contracts = contractsFor(generation);
   const violations: GuardViolation[] = [];
   const profiles: { id: ProfileId; ok: boolean }[] = [];
   for (const id of options.profiles ?? PROFILE_IDS) {
     const before = violations.length;
     try {
-      if (id === "console") await materializeConsoleProfile(target.dshHome);
-      const dumped = normalizeDump(await run("dump", dumpArgs(id)), target.dshHome);
+      if (id === "console") await materializeConsoleProfile(canonical.dshHome);
+      const dumped = normalizeDump(await run("dump", dumpArgs(id)), canonical.dshHome);
       for (const drift of compareSnapshot(generation.snapshots[id], dumped)) {
         violations.push({ kind: "snapshot", profile: id, path: drift.path, expected: drift.expected, found: drift.found });
       }
-      for (const violation of checkContract(CONTRACTS[id], dumped)) {
+      for (const violation of checkContract(contracts[id], dumped)) {
         violations.push(
           violation.row === undefined
             ? { kind: "boundary", profile: id, rule: violation.rule, message: violation.message }
@@ -154,29 +157,32 @@ export function generationViolation(error: unknown): GuardViolation {
   return { kind: "launch", stage: "dump", code: "BAD_OUTPUT", message: error instanceof Error ? error.message : String(error) };
 }
 
-const VERSION = /\d+\.\d+\.\d+(?:-[0-9A-Za-z.]+)?/;
+type TargetCheck = { readonly ok: true; readonly target: DshTarget } | { readonly ok: false; readonly violation: GuardViolation };
 
-function versionOf(stdout: string): string | null {
-  return stdout.match(VERSION)?.[0] ?? null;
+function canonicalPath(path: string): string {
+  try {
+    return realpathSync(path);
+  } catch {
+    return resolve(path);
+  }
 }
 
-function targetViolation(target: DshTarget): GuardViolation | null {
+/** Canonical paths only: a symlink alias of the real home must be refused before any process or copy. */
+function checkTarget(target: DshTarget): TargetCheck {
   const node = target.node ?? process.execPath;
-  const home = resolve(target.dshHome);
-  const realHome = resolve(homedir());
-  const problem =
-    !isAbsolute(target.executable) || !isAbsolute(node) || !isAbsolute(target.dshHome)
-      ? "every target path must be absolute"
-      : !existsSync(target.executable)
-        ? `executable ${target.executable} does not exist`
-        : !existsSync(home) || !statSync(home).isDirectory()
-          ? `dsh home ${target.dshHome} is not a directory`
-          : home === realHome || home === join(realHome, ".dsh")
-            ? `dsh home ${target.dshHome} is the real home`
-            : null;
-  return problem === null
-    ? null
-    : { kind: "launch", stage: "version", code: "EXECUTABLE_MISSING", message: `TARGET_INVALID: ${problem}` };
+  const refuse = (problem: string): TargetCheck => ({
+    ok: false,
+    violation: { kind: "launch", stage: "version", code: "EXECUTABLE_MISSING", message: `TARGET_INVALID: ${problem}` },
+  });
+  if (!isAbsolute(target.executable) || !isAbsolute(node) || !isAbsolute(target.dshHome)) return refuse("every target path must be absolute");
+  if (!existsSync(target.executable)) return refuse(`executable ${target.executable} does not exist`);
+  if (!existsSync(target.dshHome) || !statSync(target.dshHome).isDirectory()) return refuse(`dsh home ${target.dshHome} is not a directory`);
+  const dshHome = canonicalPath(target.dshHome);
+  const realHome = canonicalPath(homedir());
+  const realDsh = join(realHome, ".dsh");
+  const dshAlias = existsSync(realDsh) ? canonicalPath(realDsh) : realDsh;
+  if (dshHome === realHome || dshHome === dshAlias) return refuse(`dsh home ${target.dshHome} is the real home`);
+  return { ok: true, target: { executable: canonicalPath(target.executable), dshHome, ...(target.node === undefined ? {} : { node: target.node }) } };
 }
 
 function launchViolation(stage: "version" | "dump", error: unknown, profile?: ProfileId): GuardViolation {
