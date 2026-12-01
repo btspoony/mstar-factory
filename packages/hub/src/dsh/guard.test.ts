@@ -3,7 +3,7 @@ import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
-import { DshRunError, assertDsh, baselineViolations, generationViolation, productionRun } from "./guard.ts";
+import { DshRunError, assertDsh, baselineViolations, generationViolation, productionRun, type GuardViolation } from "./guard.ts";
 import { DSH_PIN, type DshTarget, type ProfileId, type RunDsh } from "./pin.ts";
 import * as snapshot from "./snapshot.ts";
 import type { NormalizedTree } from "./yaml.ts";
@@ -47,10 +47,24 @@ function committedTree(profile: ProfileId): NormalizedTree {
   return (JSON.parse(readFileSync(new URL(`./snapshots/${profile}.json`, import.meta.url), "utf8")) as { config: NormalizedTree }).config;
 }
 
-function committedRows(profile: ProfileId): { id: string; disabled?: boolean; config?: Record<string, unknown> }[] {
+interface SnapshotRow {
+  id: string;
+  name?: string;
+  disabled?: boolean;
+  config?: Record<string, unknown>;
+}
+
+function committedRows(profile: ProfileId): SnapshotRow[] {
   // The committed snapshot's row shape is the contract asserted by contract.test.ts.
-  const config = committedTree(profile) as { id: string; disabled?: boolean; config?: Record<string, unknown> }[];
+  const config = committedTree(profile) as unknown as SnapshotRow[];
   return structuredClone(config);
+}
+
+/** A committed row array with one row changed; the rest of the composition is the shipped one. */
+function rowDrift(profile: ProfileId, id: string, patch: (row: SnapshotRow) => void): SnapshotRow[] {
+  const rows = committedRows(profile);
+  patch(rows.find((row) => row.id === id)!);
+  return rows;
 }
 
 function committedClosure(): Readonly<Record<string, snapshot.SdkDisposition>> {
@@ -115,17 +129,6 @@ async function withFakeHome(fakeHome: string, body: () => Promise<void>): Promis
 }
 
 describe("assertDsh", () => {
-  it("runs only --version when the executable reports another version", async () => {
-    const calls: Call[] = [];
-
-    const report = await assertDsh(target(), { profiles: ["headless"], run: fakeRun(calls, {}, "0.2.2-rc.5") });
-
-    expect(report.ok).toBe(false);
-    expect(report.version).toBe("0.2.2-rc.5");
-    expect(report.violations).toEqual([{ kind: "version", expected: DSH_PIN.version, found: "0.2.2-rc.5" }]);
-    expect(calls.map((call) => call.stage)).toEqual(["version"]);
-  });
-
   it("accepts only the complete exact version output", async () => {
     const calls: Call[] = [];
 
@@ -142,19 +145,6 @@ describe("assertDsh", () => {
 
     expect(report.violations).toEqual([{ kind: "version", expected: DSH_PIN.version, found: reported }]);
     expect(calls.map((call) => call.stage)).toEqual(["version"]);
-  });
-
-  it("reports a flipped row as a snapshot violation naming the path", async () => {
-    const dump = committedRows("headless");
-    dump.find((row) => row.id === "timer")!.disabled = true;
-    const calls: Call[] = [];
-
-    const report = await assertDsh(target(), { profiles: ["headless"], run: fakeRun(calls, { headless: dump }) });
-
-    expect(report.ok).toBe(false);
-    expect(report.violations).toEqual([{ kind: "snapshot", profile: "headless", path: "[timer].disabled", expected: undefined, found: true }]);
-    expect(report.profiles).toEqual([{ id: "headless", ok: false }]);
-    expect(calls.map((call) => call.stage)).toEqual(["version", "dump"]);
   });
 
   it("reports a boundary violation when the dump enables an L3 tool", async () => {
@@ -313,6 +303,194 @@ describe("assertDsh", () => {
       expect(report.violations).toEqual([
         { kind: "boundary", profile: "headless", rule: "credential-rows-enabled", row: "credentials", message: expect.stringContaining("BASELINE:") },
       ]);
+      expect(calls).toEqual([]);
+    } finally {
+      vi.doUnmock("./snapshot.ts");
+      vi.resetModules();
+    }
+  });
+});
+
+interface MatrixCase {
+  readonly name: string;
+  readonly profiles: readonly ProfileId[];
+  readonly dumps?: Partial<Record<ProfileId, unknown>>;
+  readonly reported?: string;
+  readonly expectedProfiles: readonly { readonly id: ProfileId; readonly ok: boolean }[];
+  readonly violations: readonly GuardViolation[];
+  readonly stages: readonly ("version" | "dump")[];
+}
+
+/**
+ * One negative control per fail-closed boundary. Every case states the exact violations and the exact
+ * process stages: no case may start a dump after `--version` has already failed, and no case may start
+ * a process at all before the target, the generation and the baseline are validated.
+ */
+const MATRIX: readonly MatrixCase[] = [
+  {
+    name: "wrong version stops after --version",
+    profiles: ["headless"],
+    reported: "0.2.2-rc.5",
+    expectedProfiles: [],
+    violations: [{ kind: "version", expected: DSH_PIN.version, found: "0.2.2-rc.5" }],
+    stages: ["version"],
+  },
+  {
+    name: "one headless row drift names its path",
+    profiles: ["headless"],
+    dumps: { headless: rowDrift("headless", "timer", (row) => (row.disabled = true)) },
+    expectedProfiles: [{ id: "headless", ok: false }],
+    violations: [{ kind: "snapshot", profile: "headless", path: "[timer].disabled", expected: undefined, found: true }],
+    stages: ["version", "dump"],
+  },
+  {
+    name: "one sdk row drift names its path",
+    profiles: ["sdk"],
+    dumps: { sdk: rowDrift("sdk", "timer", (row) => (row.disabled = true)) },
+    expectedProfiles: [{ id: "sdk", ok: false }],
+    violations: [{ kind: "snapshot", profile: "sdk", path: "[timer].disabled", expected: undefined, found: true }],
+    stages: ["version", "dump"],
+  },
+  {
+    name: "one console row drift names its path",
+    profiles: ["console"],
+    dumps: { console: rowDrift("console", "authorization", (row) => (row.name = "renamed")) },
+    expectedProfiles: [{ id: "console", ok: false }],
+    violations: [
+      { kind: "snapshot", profile: "console", path: "[authorization].name", expected: "@deepseek-ai/dsh-authorization", found: "renamed" },
+    ],
+    stages: ["version", "dump"],
+  },
+  {
+    name: "a sixth console row fails the exact-five rule",
+    profiles: ["console"],
+    dumps: { console: [...committedRows("console"), { id: "sixth-row", name: "@mstar-factory/sixth-row" }] },
+    expectedProfiles: [{ id: "console", ok: false }],
+    violations: [
+      {
+        kind: "snapshot",
+        profile: "console",
+        path: `[${committedRows("console").length}]`,
+        expected: undefined,
+        found: { id: "sixth-row", name: "@mstar-factory/sixth-row" },
+      },
+      {
+        kind: "boundary",
+        profile: "console",
+        rule: "console-exact-five",
+        row: "sixth-row",
+        message: "console row sixth-row is not one of the five",
+      },
+    ],
+    stages: ["version", "dump"],
+  },
+  {
+    name: "a disabled console row fails the exact-five rule",
+    profiles: ["console"],
+    dumps: { console: rowDrift("console", "credentials", (row) => (row.disabled = true)) },
+    expectedProfiles: [{ id: "console", ok: false }],
+    violations: [
+      { kind: "snapshot", profile: "console", path: "[credentials].disabled", expected: undefined, found: true },
+      {
+        kind: "boundary",
+        profile: "console",
+        rule: "console-exact-five",
+        row: "credentials",
+        message: "console row credentials is disabled",
+      },
+    ],
+    stages: ["version", "dump"],
+  },
+  {
+    name: "a console host other than 127.0.0.1 fails the loopback rule",
+    profiles: ["console"],
+    dumps: { console: rowDrift("console", "webserver", (row) => (row.config = { ...row.config, host: "0.0.0.0" })) },
+    expectedProfiles: [{ id: "console", ok: false }],
+    violations: [
+      { kind: "snapshot", profile: "console", path: "[webserver].config.host", expected: "127.0.0.1", found: "0.0.0.0" },
+      {
+        kind: "boundary",
+        profile: "console",
+        rule: "console-loopback-host",
+        row: "webserver",
+        message: "webserver host is 0.0.0.0, expected 127.0.0.1",
+      },
+    ],
+    stages: ["version", "dump"],
+  },
+  {
+    name: "an unclassified sdk-only row names the row",
+    profiles: ["sdk"],
+    dumps: { sdk: [...committedRows("sdk"), { id: "sdk-extra", name: "@mstar-factory/sdk-extra" }] },
+    expectedProfiles: [{ id: "sdk", ok: false }],
+    violations: [
+      {
+        kind: "snapshot",
+        profile: "sdk",
+        path: `[${committedRows("sdk").length}]`,
+        expected: undefined,
+        found: { id: "sdk-extra", name: "@mstar-factory/sdk-extra" },
+      },
+      {
+        kind: "boundary",
+        profile: "sdk",
+        rule: "sdk-only-rows-classified",
+        row: "sdk-extra",
+        message: "sdk-only row sdk-extra is not classified in sdk-closure.json",
+      },
+    ],
+    stages: ["version", "dump"],
+  },
+];
+
+describe("negative-control matrix", () => {
+  it.each(MATRIX)("$name", async (testCase) => {
+    const calls: Call[] = [];
+
+    const report = await assertDsh(target(), {
+      profiles: testCase.profiles,
+      run: fakeRun(calls, testCase.dumps ?? {}, testCase.reported),
+    });
+
+    expect(report.ok).toBe(false);
+    expect(report.version).toBe(testCase.reported ?? DSH_PIN.version);
+    expect(report.profiles).toEqual(testCase.expectedProfiles);
+    expect(report.violations).toEqual(testCase.violations);
+    expect(calls.map((call) => call.stage)).toEqual(testCase.stages);
+  });
+
+  it("refuses a missing executable with zero process calls", async () => {
+    const home = directory("dsh-guard-");
+    const executable = join(home, "lib", "bin.js");
+    const calls: Call[] = [];
+
+    const report = await assertDsh({ executable, dshHome: home }, { profiles: ["headless"], run: fakeRun(calls) });
+
+    expect(report.violations).toEqual([
+      { kind: "launch", stage: "version", code: "EXECUTABLE_MISSING", message: `TARGET_INVALID: executable ${executable} does not exist` },
+    ]);
+    expect(calls).toEqual([]);
+  });
+
+  it("refuses a snapshot pinned to another version with zero process calls", async () => {
+    const calls: Call[] = [];
+    // A static import cannot be re-mocked per test; this case needs the guard module loaded with a drifted generation.
+    vi.resetModules();
+    vi.doMock("./snapshot.ts", () => ({
+      ...snapshot,
+      loadGeneration: () => {
+        throw new snapshot.SnapshotGenerationError(
+          "SNAPSHOT_PIN_MISMATCH",
+          "SNAPSHOT_PIN_MISMATCH: headless.json carries pin 0.2.2-rc.5",
+          "0.2.2-rc.5",
+        );
+      },
+    }));
+    try {
+      const fresh = await import("./guard.ts");
+      const report = await fresh.assertDsh(target(), { profiles: ["headless"], run: fakeRun(calls) });
+
+      expect(report.violations).toEqual([{ kind: "snapshot_pin", expected: DSH_PIN.version, found: "0.2.2-rc.5" }]);
       expect(calls).toEqual([]);
     } finally {
       vi.doUnmock("./snapshot.ts");
