@@ -25,6 +25,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { createServer } from "node:http";
+import { PassThrough } from "node:stream";
 import { tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join } from "node:path";
 import { createInterface } from "node:readline";
@@ -624,44 +625,68 @@ async function sdkTurnSmoke(runRoot: string): Promise<string | null> {
   activeChild = child;
   if (child.pid > 0) childPgids.add(child.pid);
   const stdin = child.stdin;
-  const lines = createInterface({ input: child.stdout });
+  const framer = new PassThrough();
+  const lines = createInterface({ input: framer });
   const pending = new Map<number, Deferred<Record<string, unknown>>>();
   let onNotification: (frame: Record<string, unknown>) => void = () => {};
   let nextId = 1;
-  let smokeOverflow = false;
   let turnEnded: Deferred<string | null> | null = null;
-  const overflow = (): void => {
-    if (smokeOverflow) return;
-    smokeOverflow = true;
+  let turnTimer: NodeJS.Timeout | null = null;
+  let abortReason: string | null = null;
+  const abort = (reason: string): void => {
+    if (abortReason !== null) return;
+    abortReason = reason;
+    if (turnTimer !== null) clearTimeout(turnTimer);
     terminateTree(child, "SIGKILL");
-    const limit = "BAD_OUTPUT: output exceeded the 64 MiB bound";
-    for (const waiter of pending.values()) waiter.reject(new Error(limit));
+    framer.end();
+    for (const waiter of pending.values()) waiter.reject(new Error(reason));
     pending.clear();
-    turnEnded?.resolve(limit);
+    turnEnded?.resolve(reason);
   };
-  // Meter both raw streams before readline or decoding: an unterminated or multibyte frame cannot
-  // grow past the cap unnoticed.
+  // The combined raw budget is checked before anything is decoded or framed; the crossing chunk
+  // is never forwarded to readline (or captured).
   let ingressBytes = 0;
-  const meter = (chunk: Buffer): void => {
-    if (smokeOverflow) return;
+  const admit = (chunk: Buffer): boolean => {
+    if (ingressBytes + chunk.length > OUTPUT_LIMIT_BYTES) return false;
     ingressBytes += chunk.length;
-    if (ingressBytes > OUTPUT_LIMIT_BYTES) overflow();
+    return true;
   };
-  child.stdout.on("data", meter);
+  child.stdout.on("data", (chunk: Buffer) => {
+    if (abortReason !== null) return;
+    if (!admit(chunk)) {
+      abort("BAD_OUTPUT: output exceeded the 64 MiB bound");
+      return;
+    }
+    framer.write(chunk);
+  });
+  child.stdout.on("end", () => framer.end());
   child.stderr.on("data", (chunk: Buffer) => {
-    meter(chunk);
-    if (!smokeOverflow) capture(chunk.toString("utf8"));
+    if (abortReason !== null) return;
+    if (!admit(chunk)) {
+      abort("BAD_OUTPUT: output exceeded the 64 MiB bound");
+      return;
+    }
+    capture(chunk.toString("utf8"));
   });
   const retain = (text: string): void => {
-    if (smokeOverflow) return;
+    if (abortReason !== null) return;
     capture(text);
     smokeTranscript.push(text);
   };
 
   lines.on("line", (line) => {
     retain(line);
-    if (smokeOverflow) return;
-    const frame = JSON.parse(line) as Record<string, unknown>;
+    if (abortReason !== null) return;
+    let frame: Record<string, unknown>;
+    try {
+      const parsed: unknown = JSON.parse(line);
+      if (parsed === null || typeof parsed !== "object") throw new Error("not a frame object");
+      frame = parsed as Record<string, unknown>;
+    } catch {
+      // A parser error is an SDK outcome, not an uncaught event-handler exception.
+      abort("BAD_OUTPUT: malformed SDK frame");
+      return;
+    }
     if (typeof frame["method"] === "string") {
       onNotification(frame);
       return;
@@ -693,11 +718,13 @@ async function sdkTurnSmoke(runRoot: string): Promise<string | null> {
         sessionId: "phase0",
         contentBlocks: [{ type: "text", text: "ping" }],
       });
+      if (abortReason !== null) return abortReason;
       if ("error" in prompted) return `prompt refused: ${JSON.stringify(prompted["error"])}`;
 
       const ended = defer<string | null>();
       turnEnded = ended;
       const timer = setTimeout(() => ended.resolve("no turn/end within 30 s"), 30_000);
+      turnTimer = timer;
       let finalSeen = false;
       onNotification = (frame) => {
         if (frame["method"] !== "session.event") return;
@@ -718,13 +745,16 @@ async function sdkTurnSmoke(runRoot: string): Promise<string | null> {
         if (event.type !== "turn/end") return;
         const reason = "reason" in data && data.reason !== null && typeof data.reason === "object" ? data.reason : {};
         clearTimeout(timer);
+        turnTimer = null;
         ended.resolve("kind" in reason && reason.kind === "completed" ? null : `turn ended ${JSON.stringify(reason)}`);
       };
       const finished = await ended.promise;
+      // An overflow or frame error during the turn already killed the child; never send a shutdown RPC.
+      if (abortReason !== null) return abortReason;
       await request("shutdown", undefined).catch(() => undefined);
       const exit = await awaitExit(child, { exitMs: 10_000, killMs: 5_000 });
       activeChild = null;
-      if (smokeOverflow) return "BAD_OUTPUT: output exceeded the 64 MiB bound";
+      if (abortReason !== null) return abortReason;
       if (finished !== null) return finished;
       if (!finalSeen) return "no assistant final/finishReason";
       const shutdown = shutdownFailure(exit);
