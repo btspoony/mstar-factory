@@ -216,6 +216,8 @@ describe("createRefreshFlow", () => {
     readonly pingGate?: Promise<void>;
     readonly subscribeGate?: Promise<void>;
     readonly subscribeError?: ShellError;
+    readonly unsubscribeGate?: Promise<void>;
+    readonly unsubscribeError?: ShellError;
     readonly registry?: FakeRegistry;
   }
 
@@ -300,6 +302,8 @@ describe("createRefreshFlow", () => {
           case "unsubscribe_hub_events": {
             const generation = (args as { generation: number }).generation;
             unsubscribed.push(generation);
+            await options.unsubscribeGate;
+            if (options.unsubscribeError !== undefined) throw options.unsubscribeError;
             registry.unsubscribe(generation);
             return null;
           }
@@ -548,6 +552,47 @@ describe("createRefreshFlow", () => {
     expect(oldPage.unsubscribed).toEqual([1]);
     expect(registry.current(), "the old generation's unsubscribe returns false").toBe(2);
     expect(newPage.state().live).toBe(2);
+  });
+
+  it("shares one unsubscribe promise per generation and waits for it", async () => {
+    const subscribeGate = deferred<void>();
+    const unsubscribeGate = deferred<void>();
+    const h = harness({
+      subscribeGate: subscribeGate.promise,
+      unsubscribeGate: unsubscribeGate.promise,
+    });
+    const started = h.whenCommand("subscribe_hub_events");
+    const running = h.flow.refresh();
+    await started;
+
+    let settled = false;
+    const disposing = h.flow.dispose().then(() => {
+      settled = true;
+    });
+    const unsubStarted = h.whenCommand("unsubscribe_hub_events");
+    subscribeGate.resolve();
+    await unsubStarted;
+    await Promise.resolve();
+    expect(settled, "dispose waits for the shared unsubscribe it inherited").toBe(false);
+
+    unsubscribeGate.resolve();
+    await Promise.all([running, disposing]);
+    expect(settled).toBe(true);
+    expect(h.unsubscribeCount(), "one invoke for the one generation").toBe(1);
+    expect(h.state().unsubscribed).toEqual([1]);
+  });
+
+  it("records a rejected unsubscribe and still settles", async () => {
+    const h = harness({
+      unsubscribeError: shellError("HUB_UNREACHABLE", "the shell is gone"),
+    });
+    await h.flow.refresh();
+    await h.flow.dispose();
+    expect(h.unsubscribeCount()).toBe(1);
+    expect(h.state().unsubscribeErrors).toEqual([
+      { code: "HUB_UNREACHABLE", message: "the shell is gone" },
+    ]);
+    expect(h.state().disposed).toBe(true);
   });
 
   it("runs a fresh flow normally after a dispose", async () => {

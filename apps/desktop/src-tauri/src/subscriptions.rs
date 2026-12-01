@@ -197,6 +197,14 @@ impl SubscriptionRegistry {
     }
 }
 
+/// The `PageLoadEvent::Started` hook: a new document is taking over the webview,
+/// so the previous document's subscription is retired here instead of depending
+/// on its JavaScript surviving an IPC round trip. A reload need not destroy the
+/// window, so this is the authority for page navigation.
+pub fn retire_on_page_load(registry: &SubscriptionRegistry, label: &str) {
+    let _ = registry.remove(label);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -772,6 +780,59 @@ mod tests {
             assert!(registry.remove_if("main", second));
             within("the live connection to close", second_closed).await.unwrap();
             assert!(registry.get("main").is_none());
+        });
+    }
+
+    #[test]
+    fn a_page_load_retires_live_and_pending_entries_without_the_old_page() {
+        tauri::async_runtime::block_on(async {
+            let live_endpoint = endpoint(Script::Wait).await;
+            let pending_endpoint = endpoint(Script::Stall).await;
+            let registry = Arc::new(SubscriptionRegistry::default());
+
+            // Label A holds a Live connection; label B a connect still in flight.
+            let dropped_a = Arc::new(AtomicBool::new(false));
+            let generation_a = registry.begin("A");
+            let task_a = spawn_relay(
+                &registry,
+                "A",
+                generation_a,
+                live_endpoint.url.clone(),
+                Arc::clone(&dropped_a),
+            );
+            assert!(registry.attach("A", generation_a, task_a));
+            within("the live handshake", live_endpoint.accepted).await.unwrap();
+            wait_for(|| registry.get("A").is_some_and(|entry| entry.phase == Phase::Live)).await;
+
+            let dropped_b = Arc::new(AtomicBool::new(false));
+            let generation_b = registry.begin("B");
+            let task_b = spawn_relay(
+                &registry,
+                "B",
+                generation_b,
+                pending_endpoint.url.clone(),
+                Arc::clone(&dropped_b),
+            );
+            assert!(registry.attach("B", generation_b, task_b));
+            within("the pending upgrade request", pending_endpoint.accepted).await.unwrap();
+
+            // The closure `lib.rs` registers for `PageLoadEvent::Started`.
+            retire_on_page_load(&registry, "A");
+            retire_on_page_load(&registry, "B");
+
+            wait_for(|| dropped_a.load(Ordering::SeqCst)).await;
+            wait_for(|| dropped_b.load(Ordering::SeqCst)).await;
+            within("the live connection to close", live_endpoint.closed).await.unwrap();
+            within("the pending connection to close", pending_endpoint.closed).await.unwrap();
+            assert!(registry.get("A").is_none(), "the live entry is retired");
+            assert!(registry.get("B").is_none(), "the pending entry is retired");
+
+            // The reload's fresh generation is untouched by the retired one's id.
+            let fresh = registry.begin("A");
+            assert!(fresh > generation_a);
+            assert!(!registry.remove_if("A", generation_a));
+            assert_eq!(registry.get("A").unwrap().generation, fresh);
+            registry.destroyed("A");
         });
     }
 

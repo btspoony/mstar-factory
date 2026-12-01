@@ -151,6 +151,10 @@ export interface FlowState {
   readonly live: number | null;
   /** How many subscribe invokes are still unsettled. */
   readonly pending: number;
+  /** Generations that reached an unsubscribe invoke. */
+  readonly unsubscribed: readonly number[];
+  /** Failures of those invokes, recorded instead of thrown. */
+  readonly unsubscribeErrors: readonly ShellError[];
 }
 
 export interface RefreshFlow {
@@ -177,7 +181,10 @@ export function createRefreshFlow(deps: RefreshFlowDeps): RefreshFlow {
   let disposed = false;
   let live: number | null = null;
   const pending = new Set<{ promise: Promise<number> }>();
-  const unsubscribed = new Set<number>();
+  // One in-flight unsubscribe per generation: every caller — a completion
+  // handler or dispose() — awaits the same promise, never just a marker.
+  const unsubscribes = new Map<number, Promise<unknown>>();
+  const unsubscribeErrors: ShellError[] = [];
   // A frame can arrive while its own invoke is still settling; count them so a
   // completion never records a generation the stream already ended.
   let ends = 0;
@@ -193,12 +200,17 @@ export function createRefreshFlow(deps: RefreshFlowDeps): RefreshFlow {
     if (!disposed) deps.showStatus(configured, ping, tokenError, lastEvent);
   };
 
-  // One unsubscribe per generation, whichever path reaches it first.
-  const unsubscribeOnce = async (generation: number): Promise<void> => {
-    if (unsubscribed.has(generation)) return;
-    unsubscribed.add(generation);
-    // The page is going away; a failed teardown has nobody left to report to.
-    await deps.invoke("unsubscribe_hub_events", { generation }).catch(() => undefined);
+  // One unsubscribe per generation, whichever path reaches it first: later
+  // callers share the same promise, so dispose() cannot outlive its retirement.
+  const unsubscribeGeneration = (generation: number): Promise<unknown> => {
+    const inFlight = unsubscribes.get(generation);
+    if (inFlight !== undefined) return inFlight;
+    const invocation = deps.invoke("unsubscribe_hub_events", { generation }).catch((error: unknown) => {
+      // The page is going away; the failure is recorded instead of reported.
+      unsubscribeErrors.push(toShellError(error));
+    });
+    unsubscribes.set(generation, invocation);
+    return invocation;
   };
 
   const ensureSummarySubscription = async (): Promise<void> => {
@@ -245,7 +257,7 @@ export function createRefreshFlow(deps: RefreshFlowDeps): RefreshFlow {
     pending.delete(entry);
     if (disposed) {
       // The page left while this invoke was starting: retire its generation now.
-      await unsubscribeOnce(generation);
+      await unsubscribeGeneration(generation);
       return;
     }
     // The stream already reported its end while this invoke was settling; a dead
@@ -286,15 +298,25 @@ export function createRefreshFlow(deps: RefreshFlowDeps): RefreshFlow {
     }
   };
 
-  const dispose = async (): Promise<void> => {
-    if (disposed) return;
-    disposed = true;
-    // Wait for every invoke already sent: its entry may exist a moment later.
-    const settled = await Promise.allSettled([...pending].map((entry) => entry.promise));
-    for (const result of settled) {
-      if (result.status === "fulfilled") await unsubscribeOnce(result.value);
-    }
-    if (live !== null) await unsubscribeOnce(live);
+  let disposal: Promise<void> | null = null;
+
+  // Every caller shares one disposal promise, so a second pagehide/beforeunload
+  // cannot observe completion before the first retirement has finished.
+  const dispose = (): Promise<void> => {
+    if (disposal !== null) return disposal;
+    disposal = (async (): Promise<void> => {
+      disposed = true;
+      // Wait for every invoke already sent: its entry may exist a moment later.
+      const settled = await Promise.allSettled([...pending].map((entry) => entry.promise));
+      for (const result of settled) {
+        if (result.status === "fulfilled") void unsubscribeGeneration(result.value);
+      }
+      if (live !== null) void unsubscribeGeneration(live);
+      // Await the shared promises, including the one a completion handler started
+      // while the subscribe entries were settling.
+      await Promise.allSettled(unsubscribes.values());
+    })();
+    return disposal;
   };
 
   return {
@@ -309,6 +331,8 @@ export function createRefreshFlow(deps: RefreshFlowDeps): RefreshFlow {
       disposed,
       live,
       pending: pending.size,
+      unsubscribed: [...unsubscribes.keys()],
+      unsubscribeErrors: [...unsubscribeErrors],
     }),
   };
 }
