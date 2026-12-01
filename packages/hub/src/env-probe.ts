@@ -82,9 +82,8 @@ export interface ProbeExecOptions {
  * win32 a shell would change what `execFile` means, so the direct path stays. `cmd.exe` joins its
  * argv into one line, and only the fixed command names and the fixed `--version` literal reach it.
  *
- * shortcut: through cmd.exe a missing tool exits 1 with an empty stdout instead of failing the
- * spawn, so win32 reports VERSION_UNPARSABLE rather than NOT_FOUND; upgrade by resolving
- * PATH/PATHEXT ourselves if that code has to stay exact there.
+ * Through `cmd.exe` a missing tool exits 1 with empty stdout instead of failing the spawn, so
+ * win32 asks `existsOnWin32` before this launch; the shell no longer decides the verdict alone.
  */
 export function launchOptionsFor(
   platform: NodeJS.Platform,
@@ -105,6 +104,49 @@ const execVersion: RunCommand = (command, args, env) =>
   execFileSync(command, args, launchOptionsFor(process.platform, env));
 
 const execFileAsync = promisify(execFile);
+
+/**
+ * Whether a command is on PATH. `null` means the check itself could not run, so the capture has to
+ * decide; on win32 only.
+ */
+export type CommandExists = (command: string, env: NodeJS.ProcessEnv) => boolean | null;
+
+/** `CommandExists` for the async adapter. */
+export type CommandExistsAsync = (
+  command: string,
+  env: NodeJS.ProcessEnv,
+) => Promise<boolean | null>;
+
+/**
+ * win32's `where`: a tool it cannot find is the exit-1 empty-stdout case `cmd.exe` gives the
+ * capture. `launchFailureOf` separates that (a numeric exit status, so not a spawn failure) from
+ * `where` itself failing to start, which leaves the answer to the capture.
+ *
+ * `where.exe` is a PE image, so it needs no shell — `shell: false` keeps argv literal and lets a
+ * missing `where` fail the spawn instead of becoming another exit status.
+ */
+const whereOptions = (env: NodeJS.ProcessEnv): ProbeExecOptions => ({
+  ...launchOptionsFor("win32", env),
+  shell: false,
+});
+
+const existsOnWin32: CommandExists = (command, env) => {
+  try {
+    execFileSync("where", [command], whereOptions(env));
+    return true;
+  } catch (error) {
+    return launchFailureOf(error) === null ? false : null;
+  }
+};
+
+const existsOnWin32Async: CommandExistsAsync = async (command, env) => {
+  try {
+    await execFileAsync("where", [command], whereOptions(env));
+    return true;
+  } catch (error) {
+    return launchFailureOf(error) === null ? false : null;
+  }
+};
 
 /** Same contract as `RunCommand`, without parking the event loop while the tool runs. */
 export type RunCommandAsync = (
@@ -174,7 +216,8 @@ function atLeast({ parts }: Parsed, minimum: string): boolean {
 
 /** A launch that produced no output: the binary could not start, or it did not exit in time. */
 type LaunchFailure =
-  | { readonly kind: "NOT_FOUND"; readonly detail: string }
+  /** `detail` is the spawn errno, or `null` when an existence check reported it off PATH. */
+  | { readonly kind: "NOT_FOUND"; readonly detail: string | null }
   | { readonly kind: "TIMEOUT" };
 
 interface Launch {
@@ -220,7 +263,15 @@ function launchFailureOf(error: unknown): LaunchFailure | null {
   return { kind: "NOT_FOUND", detail: code };
 }
 
-function launch(run: RunCommand, command: string, env: NodeJS.ProcessEnv): Launch {
+function launch(
+  run: RunCommand,
+  command: string,
+  env: NodeJS.ProcessEnv,
+  exists: CommandExists | null,
+): Launch {
+  if (exists?.(command, env) === false) {
+    return { stdout: null, failure: { kind: "NOT_FOUND", detail: null } };
+  }
   try {
     return { stdout: run(command, ["--version"], env), failure: null };
   } catch (error) {
@@ -246,12 +297,12 @@ function failed(
   return { id, status: "fail", version, found, required, reason };
 }
 
-function notFound(id: ProbeId, detail: string, minimum: string | null): ProbeReason {
+function notFound(id: ProbeId, detail: string | null, minimum: string | null): ProbeReason {
   const suffix = minimum === null ? "" : `; >= ${minimum} required`;
   return {
     code: "NOT_FOUND",
     message:
-      detail === "ENOENT"
+      detail === null || detail === "ENOENT"
         ? `${id} not found on PATH${suffix}`
         : `${id} could not be started (${detail})${suffix}`,
   };
@@ -284,7 +335,11 @@ async function launchAsync(
   run: RunCommandAsync,
   command: string,
   env: NodeJS.ProcessEnv,
+  exists: CommandExistsAsync | null,
 ): Promise<Launch> {
+  if (exists !== null && (await exists(command, env)) === false) {
+    return { stdout: null, failure: { kind: "NOT_FOUND", detail: null } };
+  }
   try {
     return { stdout: await run(command, ["--version"], env), failure: null };
   } catch (error) {
@@ -328,12 +383,15 @@ function judge({ id, minimum, floor, accepts }: TableRow, { stdout, failure }: L
 /**
  * Runs the four `--version` probes and judges node/pnpm/hc against `MINIMUMS`.
  * Never throws: a missing or unparsable tool becomes a `fail` with a stable reason code.
+ *
+ * `exists` is the win32 existence check; off win32 the default is `null` and the capture decides.
  */
 export function probeEnvironment(
   run: RunCommand = execVersion,
   env: NodeJS.ProcessEnv = minimalEnvFor(process.platform, process.env),
+  exists: CommandExists | null = process.platform === "win32" ? existsOnWin32 : null,
 ): ProbeReport {
-  const probes = TABLE.map((row) => judge(row, launch(run, row.command, env)));
+  const probes = TABLE.map((row) => judge(row, launch(run, row.command, env, exists)));
   return { ok: probes.every((probe) => probe.status !== "fail"), probes };
 }
 
@@ -344,9 +402,10 @@ export function probeEnvironment(
 export async function probeEnvironmentAsync(
   run: RunCommandAsync = execVersionAsync,
   env: NodeJS.ProcessEnv = minimalEnvFor(process.platform, process.env),
+  exists: CommandExistsAsync | null = process.platform === "win32" ? existsOnWin32Async : null,
 ): Promise<ProbeReport> {
   const probes = await Promise.all(
-    TABLE.map(async (row) => judge(row, await launchAsync(run, row.command, env))),
+    TABLE.map(async (row) => judge(row, await launchAsync(run, row.command, env, exists))),
   );
   return { ok: probes.every((probe) => probe.status !== "fail"), probes };
 }

@@ -8,6 +8,7 @@ import {
   minimalEnvFor,
   probeEnvironment,
   probeEnvironmentAsync,
+  type CommandExists,
   type ProbeReport,
 } from "./env-probe.js";
 
@@ -441,6 +442,57 @@ describe("probeEnvironment", () => {
       // The 3 s deadline plus process teardown; nowhere near the fixture's own 8 s.
       expect(elapsed).toBeLessThan(6_000);
     });
+  });
+
+  it("tells a win32 missing tool from an unparsable one through the existence check", async () => {
+    // Through cmd.exe a missing tool exits 1 with empty stdout instead of failing the spawn, so
+    // the capture alone reads it as a tool that ran and printed nothing.
+    const cmdExeMiss = (): string => {
+      throw Object.assign(new Error("Command failed: cmd.exe /d /s /c hc --version"), {
+        code: 1,
+        status: 1,
+        stdout: "",
+      });
+    };
+    expect(probe(probeEnvironment(cmdExeMiss, {}, null), "hc").reason?.code).toBe(
+      "VERSION_UNPARSABLE",
+    );
+
+    const missing: CommandExists = (command) => command !== "hc";
+    const present: CommandExists = () => true;
+    const unknown: CommandExists = () => null;
+    const answer = (command: string): string =>
+      command === "hc" ? cmdExeMiss() : (ALL_PRESENT[command as keyof typeof ALL_PRESENT] ?? "");
+
+    const syncMiss = probeEnvironment(answer, {}, missing);
+    expect(probe(syncMiss, "hc")).toEqual({
+      id: "hc",
+      status: "fail",
+      version: null,
+      found: false,
+      required: MINIMUMS.hc,
+      reason: { code: "NOT_FOUND", message: `hc not found on PATH; >= ${MINIMUMS.hc} required` },
+    });
+    // A present tool still goes to the capture and is judged on what it printed.
+    expect(probe(probeEnvironment(answer, {}, present), "hc").reason?.code).toBe(
+      "VERSION_UNPARSABLE",
+    );
+    expect(probe(probeEnvironment(() => "hc 0.1.22\n", {}, present), "hc").status).toBe("pass");
+    // An existence check that could not run leaves the verdict to the capture.
+    expect(probe(probeEnvironment(answer, {}, unknown), "hc").reason?.code).toBe(
+      "VERSION_UNPARSABLE",
+    );
+
+    const asyncMiss = await probeEnvironmentAsync(
+      async (command) => answer(command),
+      {},
+      async (command, env) => missing(command, env),
+    );
+    expect(probe(asyncMiss, "hc")).toEqual(probe(syncMiss, "hc"));
+    expect(
+      probe(await probeEnvironmentAsync(async () => "hc 0.1.22\n", {}, async () => true), "hc")
+        .status,
+    ).toBe("pass");
   });
 
   it("reads an asynchronous rejection the same way as a synchronous one", async () => {
