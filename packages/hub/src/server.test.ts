@@ -11,6 +11,7 @@ import { cellId, factoryId, type Cell, type Factory } from "@mstar-factory/node"
 import { acquireLease, listLeases, openLeaseDb, type LeaseDb } from "@mstar-factory/node/src/workspace/lease.js";
 import { worktreePathFor } from "@mstar-factory/node/src/workspace/worktree.js";
 import { createBus } from "./bus.js";
+import type { ProbeReport } from "./env-probe.js";
 import { startServer, type HubDeps, type ServerHandle } from "./server.js";
 import { createStore } from "./store.js";
 
@@ -634,6 +635,51 @@ describe("hub server", () => {
 
     expect(health.status).toBe(200);
     expect(health.body).toEqual({ ok: true });
+  });
+
+  it("answers /env with the injected probe report", async () => {
+    // Injected, so the report is fixed and no test touches the shared `process.env.PATH`.
+    const report: ProbeReport = {
+      ok: false,
+      probes: [
+        { id: "node", status: "pass", version: "24.22.3", found: true, required: "24.22.3" },
+        {
+          id: "pnpm",
+          status: "fail",
+          version: null,
+          found: false,
+          required: "12.21.0",
+          reason: { code: "NOT_FOUND", message: "pnpm not found on PATH; >= 12.21.0 required" },
+        },
+        { id: "hc", status: "pass", version: "0.1.22", found: true, required: "0.1.22" },
+        { id: "dsh", status: "reported", version: "0.2.2-rc.5", found: true, required: null },
+      ],
+    };
+    const { base } = await startHub(0, undefined, { probeEnv: () => report });
+
+    const env = await send(base, "GET", "/env");
+
+    expect(env.status).toBe(200);
+    expect(env.body).toEqual(report);
+    // `ok` follows the judged entries, not the count of found tools.
+    const probes = record(env.body)["probes"] as { status: string }[];
+    expect(record(env.body)["ok"]).toBe(probes.every((entry) => entry.status !== "fail"));
+  });
+
+  it("answers /env with the real probe when no seam is injected", async () => {
+    const { base } = await startHub();
+
+    const env = await send(base, "GET", "/env");
+
+    expect(env.status).toBe(200);
+    const body = record(env.body);
+    expect(typeof body["ok"]).toBe("boolean");
+    expect((body["probes"] as { id: string }[]).map((entry) => entry.id)).toEqual([
+      "node",
+      "pnpm",
+      "hc",
+      "dsh",
+    ]);
   });
 
   it("binds 127.0.0.1 only", async () => {
