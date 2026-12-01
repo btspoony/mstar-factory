@@ -374,13 +374,20 @@ describe("raw byte leak seams", () => {
   });
 
   it("rejects a failed spawn through the owned call, not an unhandled child error", async () => {
-    // Node returns a child without a PID and emits `error` asynchronously when the command is
-    // missing: the fixture must own that event and reject this call with its cause.
-    const missing = join(tmpdir(), "mstar-cli-no-such-interpreter");
+    // A private, empty directory: the interpreter path is guaranteed absent for this case only,
+    // so no pre-existing executable can turn the spawn failure into a different program.
+    const dir = await mkdtemp(join(tmpdir(), "mstar-cli-no-interpreter-"));
+    try {
+      const missing = join(dir, "hub");
 
-    await expect(runCli(["--help"], process.env, { interpreter: missing })).rejects.toThrow(
-      /ENOENT/,
-    );
+      // Node returns a child without a PID and emits `error` asynchronously when the command is
+      // missing: the fixture must own that event and reject this call with its cause.
+      await expect(runCli(["--help"], process.env, { interpreter: missing })).rejects.toThrow(
+        /ENOENT/,
+      );
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
   });
 
   it("returns a normal CLI run without a timeout or signal", async () => {
@@ -550,6 +557,62 @@ describe("fixture teardown ownership", () => {
 
     expect(Date.now() - startedAt).toBeLessThan(1_000);
     expect(kill).toHaveBeenCalledWith("SIGKILL");
+    expect(outcome.killed).toHaveLength(1);
+    expect(outcome.leaked).toHaveLength(1);
+  });
+
+  it("rechecks status after the stop grace and never counts an exited child as killed", async () => {
+    const kill = vi.fn(() => true);
+    const child: {
+      exitCode: number | null;
+      signalCode: NodeJS.Signals | null;
+      kill: () => boolean;
+    } = { exitCode: null, signalCode: null, kill };
+    const exited = new Promise<void>((settle) => {
+      // The child exits during the grace; its pipes only drain after the grace expires.
+      setTimeout(() => {
+        child.exitCode = 0;
+      }, 20);
+      setTimeout(settle, 80);
+    });
+
+    const outcome = await reap([{ child, exited, stopping: true }], {
+      stopGraceMs: 60,
+      killGraceMs: 500,
+    });
+
+    expect(kill).not.toHaveBeenCalled();
+    expect(outcome.killed).toEqual([]);
+    expect(outcome.leaked).toEqual([]);
+  });
+
+  it("does not count a kill that was not delivered as a forced stop", async () => {
+    const kill = vi.fn(() => false);
+
+    const outcome = await reap(
+      [{ child: { exitCode: null, signalCode: null, kill }, exited: never(), stopping: false }],
+      { killGraceMs: 40 },
+    );
+
+    expect(kill).toHaveBeenCalledWith("SIGKILL");
+    expect(outcome.killed).toEqual([]);
+    expect(outcome.leaked).toHaveLength(1);
+  });
+
+  it("does not treat a rejected close promise as drained pipes", async () => {
+    const kill = vi.fn(() => true);
+
+    const outcome = await reap(
+      [
+        {
+          child: { exitCode: null, signalCode: null, kill },
+          exited: Promise.reject(new Error("kill EPERM")),
+          stopping: false,
+        },
+      ],
+      { killGraceMs: 40 },
+    );
+
     expect(outcome.killed).toHaveLength(1);
     expect(outcome.leaked).toHaveLength(1);
   });

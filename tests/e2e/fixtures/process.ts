@@ -208,11 +208,18 @@ export async function runCli(
   });
   const stdout: Buffer[] = [];
   const stderr: Buffer[] = [];
-  // Installed before the PID branch: a spawn failure arrives later as an `error` event, and this
-  // listener is what turns it into this call's rejection instead of a worker-level error.
-  const closed = new Promise<Exit>((settle, fail) => {
-    child.once("error", fail);
+  // The lifecycle signal is `close` only: it is the one proof the pipes are drained. Every
+  // asynchronous child error is owned from the start, so a spawn failure rejects this call and a
+  // later signalling error can never become an unhandled event or pass for a closed pipe.
+  const closed = new Promise<Exit>((settle) => {
     child.once("close", (code, signal) => settle({ code, signal }));
+  });
+  let childError: Error | undefined;
+  const errored = new Promise<void>((settle) => {
+    child.on("error", (cause: Error) => {
+      childError ??= cause;
+      settle();
+    });
   });
   child.stdout?.on("data", (chunk: Buffer) => stdout.push(chunk));
   child.stderr?.on("data", (chunk: Buffer) => stderr.push(chunk));
@@ -227,7 +234,9 @@ export async function runCli(
 
   const pid = child.pid;
   if (pid === undefined) {
-    // No process was created, so the `error` event above is this call's only outcome.
+    // No process was created, so the owned error event is this call's outcome.
+    await Promise.race([errored, closed]);
+    if (childError !== undefined) throw childError;
     return result(await closed, false);
   }
   // The caller inspects this run's own captures, so the shared summary stays empty and clean.
@@ -368,18 +377,15 @@ export async function startHub(
   };
 }
 
-/** Resolves `true` when `settled` finishes within `ms`; the timer is always cleared. A rejected
- * `settled` counts as finished: a child that never spawned has no pipes left to wait for. */
+/** Resolves `true` only when `settled` finishes within `ms` and did not reject: a rejection is a
+ * bounded failure to report, never proof that the pipes drained. The timer is always cleared. */
 async function settledWithin(settled: Promise<unknown>, ms: number): Promise<boolean> {
   let timer: NodeJS.Timeout | undefined;
   const deadline = new Promise<boolean>((resolve) => {
     timer = setTimeout(resolve, ms, false);
   });
   try {
-    return await Promise.race([settled.then(
-      () => true,
-      () => true,
-    ), deadline]);
+    return await Promise.race([settled.then(() => true, () => false), deadline]);
   } finally {
     clearTimeout(timer);
   }
@@ -424,10 +430,11 @@ export async function reap(
   const leaked: Reapable[] = [];
   for (const entry of entries) {
     const running = entry.child.exitCode === null && entry.child.signalCode === null;
-    if (running) {
-      if (entry.stopping && (await settledWithin(entry.exited, stopGraceMs))) continue;
-      entry.child.kill("SIGKILL");
-      killed.push(entry);
+    if (running && entry.stopping && (await settledWithin(entry.exited, stopGraceMs))) continue;
+    // The grace wait yields: the child may have exited without closing its pipes. Recheck status
+    // before signalling, and count only a signal the child's kill actually accepted.
+    if (entry.child.exitCode === null && entry.child.signalCode === null) {
+      if (entry.child.kill("SIGKILL")) killed.push(entry);
     }
     if (!(await settledWithin(entry.exited, killGraceMs))) leaked.push(entry);
   }
