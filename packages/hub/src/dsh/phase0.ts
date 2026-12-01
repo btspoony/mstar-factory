@@ -201,9 +201,15 @@ if (process.argv.includes("--publish")) {
     process.exit(1);
   }
   const result = publishCandidate(rawOutDir);
-  for (const line of formatPublishResult(result)) console.error(line);
-  if (!result.ok) process.exit(1);
+  if (!result.ok) {
+    for (const line of formatPublishResult(result)) console.error(line);
+    process.exit(1);
+  }
+  // Success keeps the transaction warning before the success line and puts the lock warning last:
+  // a retained lock is the operator's final sight in a combined log.
+  if (result.warning !== undefined) console.error(`WARN: ${result.warning}`);
   console.log("phase0: published the snapshots generation");
+  if (result.lockWarning !== undefined) console.error(`WARN: ${result.lockWarning}`);
   process.exit(0);
 }
 
