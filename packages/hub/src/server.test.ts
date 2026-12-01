@@ -764,6 +764,8 @@ describe("hub server", () => {
      * request's reply only appears after the first has settled.
      */
     const sockets: Socket[] = [];
+    /** Removes each socket's `error` listener once the test is done with the socket. */
+    const detachError: (() => void)[] = [];
     const open = async (): Promise<{
       admitted: Promise<void>;
       response: Promise<{ status: number; body: unknown }>;
@@ -772,6 +774,10 @@ describe("hub server", () => {
       sockets.push(socket);
       const chunks: Buffer[] = [];
       let ended = false;
+      let connected = false;
+      // A reset emits `error` on the socket itself; with no listener it fails the worker instead
+      // of this case. Registered from creation, it wakes the waiters that are already parked.
+      let failure: Error | undefined;
       // Two readers share a socket here (admission, then the body), so every waiter must be
       // woken: a single slot would let the later wait strand the earlier one until the timeout.
       const waiters = new Set<() => void>();
@@ -779,6 +785,16 @@ describe("hub server", () => {
         for (const wake of waiters) wake();
         waiters.clear();
       };
+      const onError = (cause: Error): void => {
+        failure ??= cause;
+        signal();
+      };
+      socket.on("error", onError);
+      detachError.push(() => socket.off("error", onError));
+      socket.on("connect", () => {
+        connected = true;
+        signal();
+      });
       socket.on("data", (chunk: Buffer) => {
         chunks.push(chunk);
         signal();
@@ -794,6 +810,7 @@ describe("hub server", () => {
       const text = (): string => Buffer.concat(chunks).toString();
       const until = async (check: (received: string) => boolean, what: string): Promise<void> => {
         while (!check(text())) {
+          if (failure) throw new Error(`the connection failed before ${what}`, { cause: failure });
           // A peer that closed first would otherwise park this wait for the whole test timeout.
           if (ended) throw new Error(`the connection ended before ${what}`);
           await new Promise<void>((resolve) => {
@@ -801,7 +818,9 @@ describe("hub server", () => {
           });
         }
       };
-      await new Promise<void>((settle) => socket.connect(server.port, "127.0.0.1", settle));
+      socket.connect(server.port, "127.0.0.1");
+      // A refused or reset connect would otherwise park this wait for the whole test timeout.
+      await until(() => connected, "the connection");
       // `connection: close` frames the body with EOF, so the reader owns every byte it parses.
       socket.write(
         "GET /env HTTP/1.1\r\nhost: 127.0.0.1\r\nconnection: close\r\nexpect: 100-continue\r\n\r\n",
@@ -816,10 +835,10 @@ describe("hub server", () => {
       // Awaited below on the passing path; handled here so an earlier failure cannot leave it
       // unhandled.
       void response.catch(() => undefined);
-      return {
-        admitted: until((received) => received.includes("HTTP/1.1 100 Continue\r\n\r\n"), "/env admission"),
-        response,
-      };
+      const admitted = until((received) => received.includes("HTTP/1.1 100 Continue\r\n\r\n"), "/env admission");
+      // Same reason as `response`: a reset can reject this before the test starts opening the rest.
+      void admitted.catch(() => undefined);
+      return { admitted, response };
     };
 
     try {
@@ -838,6 +857,7 @@ describe("hub server", () => {
       // Teardown also releases the batch; releasing here keeps this test's own sockets free.
       releaseBatch();
       for (const socket of sockets) socket.destroy();
+      for (const detach of detachError.splice(0)) detach();
     }
 
     expect(calls).toBe(1);
