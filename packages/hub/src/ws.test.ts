@@ -436,11 +436,18 @@ describe("hub websocket", () => {
   it("terminates a peer that never answers the close frame within the grace", async () => {
     const hub = await startHub({ closeGraceMs: 200 });
     const peer = await pausedUpgrade(hub.server.port);
+    const terminate = vi.spyOn(WebSocket.prototype, "terminate");
 
-    const startedAt = Date.now();
-    await hub.server.close();
+    try {
+      const startedAt = Date.now();
+      await hub.server.close();
 
-    expect(Date.now() - startedAt).toBeLessThan(2_000);
+      // Well above the 200 ms grace but far below the 5 s default: terminate ran.
+      expect(Date.now() - startedAt).toBeLessThan(1_000);
+      expect(terminate).toHaveBeenCalled();
+    } finally {
+      terminate.mockRestore();
+    }
     // The paused peer can only observe the terminated connection once it reads again.
     peer.socket.resume();
     await peer.closed;
