@@ -9,6 +9,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { openLeaseDb, type LeaseDb } from "@mstar-factory/node/src/workspace/lease.js";
 import { createBus } from "./bus.js";
 import { cli } from "./cli.js";
+import type { ProbeReport } from "./env-probe.js";
 import { startServer, type ServerHandle } from "./server.js";
 import { createStore } from "./store.js";
 
@@ -268,6 +269,115 @@ describe("hub cli", () => {
     // `/var` is a symlink to `/private/var` on macOS; both sides are compared real.
     expect(realpathSync(String(cell["repoPath"]))).toBe(realpathSync(repo));
     expect(cell["state"]).toBe("READY");
+  });
+
+  it("prints one aligned line per probe and exits 1 when a judged probe fails", async () => {
+    const report: ProbeReport = {
+      ok: false,
+      probes: [
+        { id: "node", status: "pass", version: "24.22.3", found: true, required: "24.22.3" },
+        { id: "pnpm", status: "pass", version: "12.21.0", found: true, required: "12.21.0" },
+        {
+          id: "hc",
+          status: "fail",
+          version: null,
+          found: false,
+          required: "0.1.22",
+          reason: { code: "NOT_FOUND", message: "hc not found on PATH; >= 0.1.22 required" },
+        },
+        { id: "dsh", status: "reported", version: "0.2.2", found: true, required: null },
+      ],
+    };
+
+    let raw = "";
+    const code = await cli(["env", "probe"], (text) => {
+      raw += text;
+    }, () => report);
+
+    expect(code).toBe(1);
+    expect(raw).toBe(
+      [
+        "node  24.22.3  pass      >= 24.22.3",
+        "pnpm  12.21.0  pass      >= 12.21.0",
+        "hc    -        fail      NOT_FOUND: hc not found on PATH; >= 0.1.22 required",
+        "dsh   0.2.2    reported",
+        "",
+      ].join("\n"),
+    );
+  });
+
+  it("renders a reported dsh reason without changing the exit code", async () => {
+    const report: ProbeReport = {
+      ok: true,
+      probes: [
+        { id: "node", status: "pass", version: "24.22.3", found: true, required: "24.22.3" },
+        { id: "pnpm", status: "pass", version: "12.21.0", found: true, required: "12.21.0" },
+        { id: "hc", status: "pass", version: "0.1.22", found: true, required: "0.1.22" },
+        {
+          id: "dsh",
+          status: "reported",
+          version: null,
+          found: false,
+          required: null,
+          reason: { code: "NOT_FOUND", message: "dsh not found on PATH" },
+        },
+      ],
+    };
+
+    let raw = "";
+    const code = await cli(["env", "probe"], (text) => {
+      raw += text;
+    }, () => report);
+
+    // dsh never decides `ok`: a missing dsh is still a passing report, and the CLI shows why.
+    expect(code).toBe(0);
+    expect(raw).toContain("dsh");
+    expect(raw).toContain("reported");
+    expect(raw).toContain("NOT_FOUND: dsh not found on PATH");
+  });
+
+  it("prints the report object for --json and exits 0 when every judged probe passes", async () => {
+    const report: ProbeReport = {
+      ok: true,
+      probes: [
+        { id: "node", status: "pass", version: "24.22.3", found: true, required: "24.22.3" },
+        { id: "pnpm", status: "pass", version: "12.21.0", found: true, required: "12.21.0" },
+        { id: "hc", status: "pass", version: "0.1.22", found: true, required: "0.1.22" },
+        { id: "dsh", status: "reported", version: "0.2.2", found: true, required: null },
+      ],
+    };
+
+    let raw = "";
+    const code = await cli(["env", "probe", "--json"], (text) => {
+      raw += text;
+    }, () => report);
+
+    expect(code).toBe(0);
+    expect(JSON.parse(raw)).toEqual(report);
+  });
+
+  it("takes --json as a valueless flag instead of consuming the next flag", async () => {
+    const fetchSpy = vi.spyOn(globalThis, "fetch");
+    let raw = "";
+
+    try {
+      const code = await cli(
+        ["env", "probe", "--json", "--port", "4270"],
+        (text) => {
+          raw += text;
+        },
+        () => {
+          throw new Error("the probe must not run when a flag is refused");
+        },
+      );
+
+      // `--port` is refused for `env probe`; had `--json` swallowed it, the usage error would not name it.
+      expect(code).toBe(2);
+      expect(raw).toContain("--port is not a flag of `hub env probe`");
+      expect(fetchSpy).not.toHaveBeenCalled();
+    } finally {
+      fetchSpy.mockRestore();
+    }
   });
 
   it("exits 1 with the domain error when the landing is refused", async () => {
