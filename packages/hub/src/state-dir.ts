@@ -1,3 +1,4 @@
+import { chmodSync, mkdirSync } from "node:fs";
 import { isAbsolute } from "node:path";
 
 export type StateDirResult =
@@ -21,4 +22,14 @@ export function resolveStateDir(value: string | undefined): StateDirResult {
       value === undefined ? "undefined" : JSON.stringify(value)
     }`,
   };
+}
+
+/**
+ * Creates the state directory 0o700, or tightens an existing one: `mkdir`'s mode never applies to a
+ * directory that already exists, and the lease DB and token must never land in a directory this
+ * process did not make private. Throws when the path exists and is not a directory.
+ */
+export function ensureStateDir(dir: string): void {
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  chmodSync(dir, 0o700);
 }

@@ -82,14 +82,14 @@ function viteNodeBin(): string {
  */
 export async function startHub(
   stateDir: string,
-  options: { readonly path?: string } = {},
+  options: { readonly path?: string; readonly port?: number } = {},
 ): Promise<SpawnedHub> {
   const child = spawn(process.execPath, [viteNodeBin(), "--script", "src/dev.ts"], {
     cwd: HUB_DIR,
     env: {
       ...process.env,
       MSTAR_HUB_STATE_DIR: stateDir,
-      MSTAR_HUB_PORT: "0",
+      MSTAR_HUB_PORT: String(options.port ?? 0),
       ...(options.path === undefined ? {} : { PATH: options.path }),
     },
     stdio: ["ignore", "pipe", "pipe"],

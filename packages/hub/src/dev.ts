@@ -2,9 +2,9 @@ import { openLeaseDb, type LeaseDb } from "@mstar-factory/node";
 import { createBus } from "./bus.js";
 import { isEntryPoint } from "./cli.js";
 import { startServer, type ServerHandle } from "./server.js";
-import { resolveStateDir } from "./state-dir.js";
+import { ensureStateDir, resolveStateDir } from "./state-dir.js";
 import { createStore } from "./store.js";
-import { generateToken, writeToken } from "./token.js";
+import { generateToken, publishToken } from "./token.js";
 
 const DEFAULT_PORT = 4270;
 const MAX_PORT = 65_535;
@@ -22,6 +22,11 @@ export function portFromEnv(value: string | undefined): number {
     );
   }
   return port;
+}
+
+/** One line for a failed startup step: no stack, and no value the step was carrying. */
+function reason(cause: unknown): string {
+  return cause instanceof Error ? cause.message : String(cause);
 }
 
 /** One shutdown per server: a later caller joins it, and `force` upgrades it in place. */
@@ -129,14 +134,23 @@ async function main(): Promise<void> {
     console.error(`hub: ${state.code}: ${state.message}`);
     process.exit(1);
   }
+
+  // Before the lease DB creates anything inside it: the directory is private first.
+  try {
+    ensureStateDir(state.dir);
+  } catch (cause) {
+    console.error(`hub: HUB_STATE_DIR_UNWRITABLE: ${reason(cause)}`);
+    process.exit(1);
+  }
+
   const db = openLeaseDb(state.dir);
 
-  // A fresh bearer every start; revocation is a restart (A-21 § Risks).
+  // A fresh bearer every start; revocation is a restart (A-21 § Risks). It stays in memory until
+  // the listener has bound, so a start that fails leaves a running Hub's hub.token untouched.
   const token = generateToken();
 
   let server: ServerHandle;
   try {
-    writeToken(state.dir, token);
     server = await startServer({
       port: portFromEnv(process.env.MSTAR_HUB_PORT),
       deps: { store: createStore(), bus: createBus(), db, token, slotCap: 4, ttlMs: 60_000 },
@@ -144,7 +158,17 @@ async function main(): Promise<void> {
   } catch (cause) {
     // A-25: an occupied port is a named startup error, never a silent move to another port.
     db.close();
-    console.error(`hub: ${cause instanceof Error ? cause.message : String(cause)}`);
+    console.error(`hub: ${reason(cause)}`);
+    process.exit(1);
+  }
+
+  try {
+    publishToken(state.dir, token);
+  } catch (cause) {
+    // A listening Hub whose token nobody can read is unreachable but alive; it stops instead.
+    await server.close(true);
+    db.close();
+    console.error(`hub: HUB_TOKEN_UNWRITABLE: ${reason(cause)}`);
     process.exit(1);
   }
 

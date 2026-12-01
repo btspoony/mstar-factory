@@ -47,10 +47,14 @@ and refuses to run when the value is unset, empty, or not an absolute path:
 hub: HUB_STATE_DIR_INVALID: MSTAR_HUB_STATE_DIR must be an absolute path, got "..."
 ```
 
-(exit 1, the same startup-error path as an occupied port). On a successful start
-it generates a fresh 32-byte token and writes `$MSTAR_HUB_STATE_DIR/hub.token`
-(mode `0600`, inside a `0700` directory); the startup line names the state
-directory and never the token. Every mutating HTTP request — `POST /factories`,
+(exit 1, the same startup-error path as an occupied port). Before it opens the
+lease DB it creates the directory `0700`, or tightens an existing one to `0700`.
+It then generates a fresh 32-byte token and publishes
+`$MSTAR_HUB_STATE_DIR/hub.token` only after the listener has bound: the file
+mode is set to `0600` before any new byte lands, an existing permissive file
+included, so a start that fails on an occupied port leaves a running Hub's token
+exactly as it was. The startup line names the state directory and never the
+token. Every mutating HTTP request — `POST /factories`,
 `POST /factories/:id/cells`, `POST …/retry` — then needs
 `Authorization: Bearer <token>`, and the read routes (`/health`, `/status`,
 `/env`) stay open. Restarting the Hub is how a token is revoked.

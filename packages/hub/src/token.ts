@@ -1,5 +1,5 @@
 import { randomBytes, timingSafeEqual } from "node:crypto";
-import { chmodSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { closeSync, fchmodSync, ftruncateSync, openSync, readFileSync, writeSync } from "node:fs";
 import { join } from "node:path";
 import { TOKEN_FILE } from "./state-dir.ts";
 
@@ -10,18 +10,37 @@ export function generateToken(): string {
   return randomBytes(32).toString("base64url");
 }
 
-/**
- * Writes the token the shell will read. `mode` only applies at creation, so the explicit `chmod`
- * is what re-tightens a file left behind by an earlier run.
- */
-export function writeToken(dir: string, token: string): void {
-  mkdirSync(dir, { recursive: true, mode: 0o700 });
-  const path = join(dir, TOKEN_FILE);
-  writeFileSync(path, `${token}\n`, { mode: 0o600 });
-  chmodSync(path, 0o600);
+/** The file operations `publishToken` performs, in the order the security contract fixes. */
+export type TokenOp = "open" | "fchmod" | "truncate" | "write" | "close";
+
+/** The seam the ordering test records through: operation names only, never arguments or values. */
+export interface TokenIo {
+  readonly record?: (op: TokenOp) => void;
 }
 
-/** The trimmed token; `undefined` when no Hub has written one yet or the file is empty. */
+/**
+ * Publishes the token. The mode is in force before any new byte lands — `open(…, "a")` never
+ * truncates, so `fchmod` runs on the stale file and only then does `ftruncate` cut it; a local
+ * reader in between sees the old token at 0600, never the new one at a permissive mode.
+ */
+export function publishToken(dir: string, token: string, io: TokenIo = {}): void {
+  const record = io.record ?? (() => undefined);
+  const fd = openSync(join(dir, TOKEN_FILE), "a", 0o600);
+  record("open");
+  try {
+    fchmodSync(fd, 0o600);
+    record("fchmod");
+    ftruncateSync(fd, 0);
+    record("truncate");
+    writeSync(fd, `${token}\n`);
+    record("write");
+  } finally {
+    closeSync(fd);
+    record("close");
+  }
+}
+
+/** The trimmed token; `undefined` when no Hub has published one yet or the file is empty. */
 export function readToken(dir: string): string | undefined {
   let raw: string;
   try {

@@ -1,8 +1,14 @@
-import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { chmod, mkdtemp, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { generateToken, readToken, tokenMatches, writeToken } from "./token.js";
+import {
+  generateToken,
+  publishToken,
+  readToken,
+  tokenMatches,
+  type TokenOp,
+} from "./token.js";
 
 const dirs: string[] = [];
 
@@ -20,34 +26,48 @@ async function modeOf(path: string): Promise<number> {
   return (await stat(path)).mode & 0o777;
 }
 
+// Security: every expectation below is a boolean, a mode or an operation name. A generated or
+// file-read token is only ever an argument, so a failing report cannot print one.
+
 describe("hub token", () => {
   it("generates 32 bytes as 43 base64url characters, a new one each time", () => {
-    const token = generateToken();
-
-    expect(token).toMatch(/^[A-Za-z0-9_-]{43}$/);
-    expect(generateToken()).not.toBe(token);
+    expect(/^[A-Za-z0-9_-]{43}$/.test(generateToken())).toBe(true);
+    expect(generateToken() === generateToken()).toBe(false);
   });
 
-  it("creates a 0700 directory holding a 0600 token file", async () => {
-    const dir = join(await tempDir(), "state");
-    const token = generateToken();
-
-    writeToken(dir, token);
-
-    expect(await modeOf(dir)).toBe(0o700);
-    expect(await modeOf(join(dir, "hub.token"))).toBe(0o600);
-    expect(await readFile(join(dir, "hub.token"), "utf8")).toBe(`${token}\n`);
-  });
-
-  it("re-tightens the mode of a token file left by an earlier run", async () => {
+  it("publishes a private file whose bearer matches the written value", async () => {
     const dir = await tempDir();
-    // A permissive file is what an earlier run (or the user) could leave behind.
-    await writeFile(join(dir, "hub.token"), "stale\n", { mode: 0o644 });
+    const written = generateToken();
 
-    writeToken(dir, "fresh");
+    publishToken(dir, written);
 
     expect(await modeOf(join(dir, "hub.token"))).toBe(0o600);
-    expect(await readFile(join(dir, "hub.token"), "utf8")).toBe("fresh\n");
+    expect(tokenMatches(readToken(dir) ?? "", `Bearer ${written}`)).toBe(true);
+  });
+
+  it("makes an existing permissive file private before the stale bytes stop matching", async () => {
+    const dir = await tempDir();
+    const stale = generateToken();
+    const path = join(dir, "hub.token");
+    await writeFile(path, `${stale}\n`);
+    await chmod(path, 0o644);
+    const fresh = generateToken();
+
+    publishToken(dir, fresh);
+
+    expect(await modeOf(path)).toBe(0o600);
+    expect(readToken(dir) === stale).toBe(false);
+    expect(tokenMatches(fresh, `Bearer ${stale}`)).toBe(false);
+    expect(tokenMatches(fresh, `Bearer ${readToken(dir) ?? ""}`)).toBe(true);
+  });
+
+  it("sets the mode before the first new byte, in this operation order", async () => {
+    const dir = await tempDir();
+    const ops: TokenOp[] = [];
+
+    publishToken(dir, generateToken(), { record: (op) => ops.push(op) });
+
+    expect(ops).toEqual(["open", "fchmod", "truncate", "write", "close"]);
   });
 
   it("reads the token trimmed, and nothing when it is absent or empty", async () => {

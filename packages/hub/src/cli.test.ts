@@ -12,7 +12,7 @@ import { cli } from "./cli.js";
 import type { ProbeReport } from "./env-probe.js";
 import { startServer, type ServerHandle } from "./server.js";
 import { createStore } from "./store.js";
-import { generateToken, readToken, writeToken } from "./token.js";
+import { generateToken, publishToken, readToken, tokenMatches } from "./token.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -56,7 +56,7 @@ async function startHub(): Promise<{ readonly port: number; readonly stateDir: s
   const db = openLeaseDb(stateDir);
   dbs.push(db);
   const token = generateToken();
-  writeToken(stateDir, token);
+  publishToken(stateDir, token);
   const server = await startServer({
     port: 0,
     deps: { store: createStore(), bus: createBus(), token, db, slotCap: 3, ttlMs: 60_000 },
@@ -479,9 +479,9 @@ describe("hub cli", () => {
         stateDir,
       ]);
       expect(created.code).toBe(0);
-      expect(headerOf(fetchSpy.mock.calls[0]?.[1], "authorization")).toBe(
-        `Bearer ${readToken(stateDir) as string}`,
-      );
+      // A boolean, so a failing report cannot print the bearer this process just read.
+      const sent = headerOf(fetchSpy.mock.calls[0]?.[1], "authorization");
+      expect(sent !== undefined && tokenMatches(readToken(stateDir) ?? "", sent)).toBe(true);
 
       const status = await run(["status", "--port", String(port)]);
       expect(status.code).toBe(0);
