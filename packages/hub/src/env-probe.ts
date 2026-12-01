@@ -1,4 +1,5 @@
-import { execFileSync } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
+import { promisify } from "node:util";
 
 export type ProbeId = "node" | "pnpm" | "hc" | "dsh";
 
@@ -43,6 +44,18 @@ export type RunCommand = (
 
 const execVersion: RunCommand = (command, args, env) =>
   execFileSync(command, args, { env, timeout: TIMEOUT_MS, encoding: "utf8" });
+
+const execFileAsync = promisify(execFile);
+
+/** Same contract as `RunCommand`, without parking the event loop while the tool runs. */
+export type RunCommandAsync = (
+  command: string,
+  args: readonly string[],
+  env: NodeJS.ProcessEnv,
+) => Promise<string>;
+
+const execVersionAsync: RunCommandAsync = async (command, args, env) =>
+  (await execFileAsync(command, args, { env, timeout: TIMEOUT_MS, encoding: "utf8" })).stdout;
 
 interface TableRow {
   readonly id: ProbeId;
@@ -113,12 +126,16 @@ function launch(run: RunCommand, command: string, env: NodeJS.ProcessEnv): Launc
   try {
     return { stdout: run(command, ["--version"], env), failure: null };
   } catch (error) {
-    const failure = launchFailureOf(error);
-    // A tool that exits non-zero still prints its version; parse that before blaming the launch.
-    return failure === null
-      ? { stdout: stdoutOf(error), failure: null }
-      : { stdout: null, failure };
+    return launchResult(error);
   }
+}
+
+/** The same reading of a rejected launch for both adapters; a non-zero exit may still print a version. */
+function launchResult(error: unknown): Launch {
+  const failure = launchFailureOf(error);
+  return failure === null
+    ? { stdout: stdoutOf(error), failure: null }
+    : { stdout: null, failure };
 }
 
 function failed(
@@ -150,12 +167,20 @@ function tooLow(id: ProbeId, version: string, minimum: string): ProbeReason {
   return { code: "VERSION_TOO_LOW", message: `${id} ${version} is below >= ${minimum}` };
 }
 
-function probeOne(
-  { id, command, minimum }: TableRow,
-  run: RunCommand,
+/** Async twin of `launch`; the same `launchResult` reading decides what a rejection means. */
+async function launchAsync(
+  run: RunCommandAsync,
+  command: string,
   env: NodeJS.ProcessEnv,
-): Probe {
-  const { stdout, failure } = launch(run, command, env);
+): Promise<Launch> {
+  try {
+    return { stdout: await run(command, ["--version"], env), failure: null };
+  } catch (error) {
+    return launchResult(error);
+  }
+}
+
+function judge({ id, minimum }: TableRow, { stdout, failure }: Launch): Probe {
   const parsed = stdout === null ? null : parseVersion(stdout);
 
   if (minimum === null) {
@@ -187,6 +212,20 @@ export function probeEnvironment(
   run: RunCommand = execVersion,
   env: NodeJS.ProcessEnv = process.env,
 ): ProbeReport {
-  const probes = TABLE.map((row) => probeOne(row, run, env));
+  const probes = TABLE.map((row) => judge(row, launch(run, row.command, env)));
+  return { ok: probes.every((probe) => probe.status !== "fail"), probes };
+}
+
+/**
+ * `probeEnvironment` for a caller that must not park its event loop: the four probes start
+ * together and the report is assembled when all of them settle. Same report, same seam shape.
+ */
+export async function probeEnvironmentAsync(
+  run: RunCommandAsync = execVersionAsync,
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<ProbeReport> {
+  const probes = await Promise.all(
+    TABLE.map(async (row) => judge(row, await launchAsync(run, row.command, env))),
+  );
   return { ok: probes.every((probe) => probe.status !== "fail"), probes };
 }

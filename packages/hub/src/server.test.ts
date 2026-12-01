@@ -655,15 +655,42 @@ describe("hub server", () => {
         { id: "dsh", status: "reported", version: "0.2.2-rc.5", found: true, required: null },
       ],
     };
-    const { base } = await startHub(0, undefined, { probeEnv: () => report });
+    const { base } = await startHub(0, undefined, { probeEnv: async () => report });
 
     const env = await send(base, "GET", "/env");
 
     expect(env.status).toBe(200);
     expect(env.body).toEqual(report);
-    // `ok` follows the judged entries, not the count of found tools.
-    const probes = record(env.body)["probes"] as { status: string }[];
-    expect(record(env.body)["ok"]).toBe(probes.every((entry) => entry.status !== "fail"));
+  });
+
+  it("answers /health while a slow probe is still running", async () => {
+    const report: ProbeReport = {
+      ok: true,
+      probes: [
+        { id: "node", status: "pass", version: "24.22.3", found: true, required: "24.22.3" },
+        { id: "pnpm", status: "pass", version: "12.21.0", found: true, required: "12.21.0" },
+        { id: "hc", status: "pass", version: "0.1.22", found: true, required: "0.1.22" },
+        { id: "dsh", status: "reported", version: "0.2.2", found: true, required: null },
+      ],
+    };
+    // A probe that only settles when the test says so: the route must not hold the loop for it.
+    let settle!: () => void;
+    const slow = new Promise<void>((resolve) => {
+      settle = resolve;
+    });
+    const { base } = await startHub(0, undefined, {
+      probeEnv: async () => {
+        await slow;
+        return report;
+      },
+    });
+
+    const env = send(base, "GET", "/env");
+    const health = await send(base, "GET", "/health");
+
+    expect(health.status).toBe(200);
+    settle();
+    expect((await env).body).toEqual(report);
   });
 
   it("answers /env with the real probe when no seam is injected", async () => {

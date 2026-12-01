@@ -19,7 +19,7 @@ import {
   type Result,
 } from "@mstar-factory/node";
 import type { Bus } from "./bus.js";
-import { probeEnvironment } from "./env-probe.js";
+import { probeEnvironmentAsync } from "./env-probe.js";
 import type { Store } from "./store.js";
 
 export interface HubDeps {
@@ -36,8 +36,8 @@ export interface HubDeps {
    * request in flight. Never set in production.
    */
   readonly beforeLand?: () => Promise<void>;
-  /** Test seam: the toolchain probe behind `GET /env`. Defaults to the real one. */
-  readonly probeEnv?: typeof probeEnvironment;
+  /** Test seam: the toolchain probe behind `GET /env`. Defaults to the real, non-blocking one. */
+  readonly probeEnv?: typeof probeEnvironmentAsync;
   /** How long `close()` waits for buffered responses before resetting their sockets. */
   readonly closeDrainTimeoutMs?: number;
 }
@@ -337,7 +337,7 @@ async function handle(
   }
 
   if (method === "GET" && pathname === "/env") {
-    json(res, 200, (deps.probeEnv ?? probeEnvironment)());
+    json(res, 200, await (deps.probeEnv ?? probeEnvironmentAsync)());
     return;
   }
 
