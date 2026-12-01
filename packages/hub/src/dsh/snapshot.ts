@@ -159,7 +159,7 @@ export function lockRoot(): string {
   } catch (error) {
     throw new Error(`SNAPSHOTS_LOCK_ROOT_UNRESOLVED: ${causeOf(error)}`);
   }
-  if (home.length === 0) throw new Error("SNAPSHOTS_LOCK_ROOT_UNRESOLVED: the user home is empty");
+  if (!isAbsolute(home)) throw new Error(`SNAPSHOTS_LOCK_ROOT_UNRESOLVED: the user home is not absolute: ${home}`);
   return join(home, ".cache", "mstar");
 }
 

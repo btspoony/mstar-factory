@@ -1,7 +1,7 @@
 import { execFileSync } from "node:child_process";
 import { cpSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import * as os from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { DSH_PIN } from "./pin.ts";
 import {
@@ -956,6 +956,30 @@ describe("snapshots lock", () => {
       const fresh = await import("./snapshot.ts");
       expect(() => fresh.lockRoot()).toThrow(/SNAPSHOTS_LOCK_ROOT_UNRESOLVED/);
       expect(() => fresh.snapshotsLockPath(join(base, "snapshots"))).toThrow(/SNAPSHOTS_LOCK_ROOT_UNRESOLVED/);
+    } finally {
+      vi.doUnmock("node:os");
+      vi.resetModules();
+      if (previous !== undefined) process.env["MSTAR_LOCK_DIR"] = previous;
+    }
+  });
+
+  it("fails closed when the user home is not absolute", async () => {
+    const previous = process.env["MSTAR_LOCK_DIR"];
+    delete process.env["MSTAR_LOCK_DIR"];
+    const relativeUserInfo = (() => ({ homedir: "relative/home" })) as unknown as typeof os.userInfo;
+    vi.resetModules();
+    vi.doMock("node:os", async (importOriginal) => ({
+      ...(await importOriginal<typeof os>()),
+      userInfo: relativeUserInfo,
+    }));
+    try {
+      const fresh = await import("./snapshot.ts");
+      const dir = join(base, "snapshots");
+
+      expect(() => fresh.lockRoot()).toThrow(/SNAPSHOTS_LOCK_ROOT_UNRESOLVED/);
+      expect(() => fresh.snapshotsLockPath(dir)).toThrow(/SNAPSHOTS_LOCK_ROOT_UNRESOLVED/);
+      expect(() => fresh.withSnapshotsLock(dir, "load", () => "won")).toThrow(/SNAPSHOTS_LOCK_ROOT_UNRESOLVED/);
+      expect(existsSync(resolve("relative"))).toBe(false);
     } finally {
       vi.doUnmock("node:os");
       vi.resetModules();
