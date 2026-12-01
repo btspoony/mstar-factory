@@ -180,7 +180,7 @@ export interface RefreshFlow {
 export function createRefreshFlow(deps: RefreshFlowDeps): RefreshFlow {
   let disposed = false;
   let live: number | null = null;
-  const pending = new Set<{ promise: Promise<number> }>();
+  const pending = new Set<{ promise: Promise<number | null> }>();
   // One in-flight unsubscribe per generation: every caller — a completion
   // handler or dispose() — awaits the same promise, never just a marker.
   const unsubscribes = new Map<number, Promise<unknown>>();
@@ -234,27 +234,37 @@ export function createRefreshFlow(deps: RefreshFlowDeps): RefreshFlow {
       lastEvent = frame.event.type;
       paint();
     });
-    const entry: { promise: Promise<number> } = {
-      promise: deps.invoke("subscribe_hub_events", {
-        kind: "summary",
-        factoryId: null,
-        channel,
-      }) as Promise<number>,
+    // The epoch read and the subscribe are one tracked entry: adding it keeps
+    // idempotence across the two invokes, and the epoch is the one this document
+    // saw, so a reload's page-load hook refuses the command as stale.
+    const entry: { promise: Promise<number | null> } = {
+      promise: (async () => {
+        const epoch = (await deps.invoke("get_page_epoch")) as number;
+        if (disposed) return null; // nothing was sent, so nothing to retire
+        return (await deps.invoke("subscribe_hub_events", {
+          epoch,
+          kind: "summary",
+          factoryId: null,
+          channel,
+        })) as number;
+      })(),
     };
     pending.add(entry);
-    let generation: number;
+    let generation: number | null;
     try {
       generation = await entry.promise;
     } catch (error) {
       pending.delete(entry);
       if (!disposed) {
-        // No event arrived: the shell's code stands in, so the line names why.
+        // A refusal (a stale epoch carries no generation) becomes the status
+        // suffix; nothing exists to unsubscribe and no retry is started.
         lastEvent = toShellError(error).code;
         paint();
       }
       return;
     }
     pending.delete(entry);
+    if (generation === null) return;
     if (disposed) {
       // The page left while this invoke was starting: retire its generation now.
       await unsubscribeGeneration(generation);
@@ -309,7 +319,9 @@ export function createRefreshFlow(deps: RefreshFlowDeps): RefreshFlow {
       // Wait for every invoke already sent: its entry may exist a moment later.
       const settled = await Promise.allSettled([...pending].map((entry) => entry.promise));
       for (const result of settled) {
-        if (result.status === "fulfilled") void unsubscribeGeneration(result.value);
+        if (result.status === "fulfilled" && result.value !== null) {
+        void unsubscribeGeneration(result.value);
+      }
       }
       if (live !== null) void unsubscribeGeneration(live);
       // Await the shared promises, including the one a completion handler started

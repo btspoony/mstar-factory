@@ -192,6 +192,8 @@ describe("createRefreshFlow", () => {
     readonly commands: string[];
     readonly panels: ProbePanel[];
     readonly unsubscribed: number[];
+    /** The epoch every subscribe invoke carried. */
+    readonly epochs: number[];
     readonly statuses: Array<{
       configured: boolean;
       ping: PingOutcome;
@@ -219,6 +221,9 @@ describe("createRefreshFlow", () => {
     readonly unsubscribeGate?: Promise<void>;
     readonly unsubscribeError?: ShellError;
     readonly registry?: FakeRegistry;
+    readonly epoch?: number;
+    /** Page loads that happen right after that many epoch reads. */
+    readonly pageLoadsAfterRead?: number;
   }
 
   const report = (): ProbeReport => ({
@@ -257,6 +262,10 @@ describe("createRefreshFlow", () => {
 
   function harness(options: Options = {}): Harness {
     const registry = options.registry ?? memoryRegistry();
+    // The webview's current document epoch and the loads that happen behind it.
+    let epoch = options.epoch ?? 1;
+    let loadsAfterRead = options.pageLoadsAfterRead ?? 0;
+    const epochs: number[] = [];
     const commands: string[] = [];
     const panels: ProbePanel[] = [];
     const unsubscribed: number[] = [];
@@ -289,7 +298,25 @@ describe("createRefreshFlow", () => {
             return { origin: "127.0.0.1:4270", latencyMs: 1 };
           case "probe_env":
             return (options.probe ?? (async () => report()))();
+          case "get_page_epoch": {
+            const read = epoch;
+            // A reload can land between this read and the subscribe command.
+            if (loadsAfterRead > 0) {
+              loadsAfterRead -= 1;
+              epoch += 1;
+            }
+            return read;
+          }
           case "subscribe_hub_events": {
+            const carrying = (args as { epoch: number }).epoch;
+            epochs.push(carrying);
+            // The Rust prologue refuses a stale document before anything else.
+            if (carrying !== epoch) {
+              throw shellError(
+                "STALE_PAGE_EPOCH",
+                `subscription epoch ${carrying} is stale; the page is at epoch ${epoch}`,
+              );
+            }
             if (options.subscribeError !== undefined) {
               await options.subscribeGate;
               throw options.subscribeError;
@@ -328,6 +355,7 @@ describe("createRefreshFlow", () => {
       commands,
       panels,
       unsubscribed,
+      epochs,
       statuses,
       subscribeCount: () => count("subscribe_hub_events"),
       unsubscribeCount: () => count("unsubscribe_hub_events"),
@@ -355,9 +383,11 @@ describe("createRefreshFlow", () => {
     expect(h.commands).toEqual([
       "read_hub_token",
       "ping_hub",
+      "get_page_epoch",
       "subscribe_hub_events",
       "probe_env",
     ]);
+    expect(h.epochs, "the subscribe carries the epoch read first").toEqual([1]);
     probe.resolve(report());
     await running;
     expect(h.panels).toHaveLength(1);
@@ -420,6 +450,26 @@ describe("createRefreshFlow", () => {
     await h.flow.refresh();
     expect(h.subscribeCount()).toBe(2);
     expect(h.state().live).toBe(2);
+    expect(h.commands.filter((command) => command === "get_page_epoch")).toHaveLength(2);
+    expect(h.epochs).toEqual([1, 1]);
+  });
+
+  it("refuses a stale epoch, keeps nothing pending and retries only on refresh", async () => {
+    // The reload lands between the epoch read and the subscribe command.
+    const h = harness({ pageLoadsAfterRead: 1 });
+    await h.flow.refresh();
+    expect(h.epochs, "the command carried the pre-reload epoch").toEqual([1]);
+    expect(h.subscribeCount()).toBe(1);
+    expect(h.state().lastEvent).toBe("STALE_PAGE_EPOCH");
+    expect(h.state().pending).toBe(0);
+    expect(h.state().live).toBeNull();
+    expect(h.unsubscribeCount(), "a refusal carries no generation to retire").toBe(0);
+
+    // Only a later user refresh reads the new epoch and subscribes once.
+    await h.flow.refresh();
+    expect(h.epochs).toEqual([1, 2]);
+    expect(h.subscribeCount()).toBe(2);
+    expect(h.state().live).toBe(1);
   });
 
   it("retires a live subscription once and then ignores refreshes", async () => {

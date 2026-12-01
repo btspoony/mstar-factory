@@ -18,13 +18,14 @@ pub fn run() {
         .on_page_load(|webview, payload| {
             if payload.event() == PageLoadEvent::Started {
                 let registry = webview.state::<Arc<subscriptions::SubscriptionRegistry>>();
-                subscriptions::retire_on_page_load(registry.inner(), webview.label());
+                subscriptions::on_page_load(registry.inner(), webview.label());
             }
         })
         .invoke_handler(tauri::generate_handler![
             commands::read_hub_token,
             commands::ping_hub,
             commands::probe_env,
+            commands::get_page_epoch,
             commands::subscribe_hub_events,
             commands::unsubscribe_hub_events
         ])

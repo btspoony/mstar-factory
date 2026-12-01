@@ -37,6 +37,7 @@ struct Registry {
     next_generation: u64,
     hooked: HashSet<String>,
     entries: HashMap<String, Subscription>,
+    epochs: HashMap<String, u64>,
 }
 
 /// One subscription per webview label. `begin` installs a fresh `Pending` entry
@@ -51,10 +52,38 @@ impl SubscriptionRegistry {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Replacement: aborts and removes whatever the label holds and installs a
-    /// fresh `Pending` entry. The caller attaches the task handle next.
-    pub fn begin(&self, label: &str) -> u64 {
+    /// The label's current document epoch; `0` before the first page load.
+    pub fn epoch(&self, label: &str) -> u64 {
+        self.lock().epochs.get(label).copied().unwrap_or(0)
+    }
+
+    /// A new document took over the webview: bump the label's epoch and retire
+    /// whatever the previous document held, under one lock so a subscribe
+    /// carrying the old epoch can no longer begin.
+    pub fn page_loaded(&self, label: &str) {
         let mut registry = self.lock();
+        *registry.epochs.entry(label.to_string()).or_insert(0) += 1;
+        if let Some(prior) = registry.entries.remove(label) {
+            if let Some(task) = prior.task {
+                task.abort();
+            }
+        }
+    }
+
+    /// Replacement: aborts and removes whatever the label holds and installs a
+    /// fresh `Pending` entry. The caller attaches the task handle next. An
+    /// `epoch` older than the label's current document is refused before
+    /// anything is created or replaced, so a command dispatched by a departed
+    /// page can neither open a socket nor disturb the page that replaced it.
+    pub fn begin(&self, label: &str, epoch: u64) -> Result<u64, ShellError> {
+        let mut registry = self.lock();
+        let current = registry.epochs.get(label).copied().unwrap_or(0);
+        if epoch != current {
+            return Err(ShellError::new(
+                "STALE_PAGE_EPOCH",
+                format!("subscription epoch {epoch} is stale; the page is at epoch {current}"),
+            ));
+        }
         if let Some(prior) = registry.entries.remove(label) {
             if let Some(task) = prior.task {
                 task.abort();
@@ -70,7 +99,7 @@ impl SubscriptionRegistry {
                 task: None,
             },
         );
-        generation
+        Ok(generation)
     }
 
     /// Stores the handle of a `Pending` entry's task. A handle whose entry was
@@ -198,11 +227,11 @@ impl SubscriptionRegistry {
 }
 
 /// The `PageLoadEvent::Started` hook: a new document is taking over the webview,
-/// so the previous document's subscription is retired here instead of depending
-/// on its JavaScript surviving an IPC round trip. A reload need not destroy the
-/// window, so this is the authority for page navigation.
-pub fn retire_on_page_load(registry: &SubscriptionRegistry, label: &str) {
-    let _ = registry.remove(label);
+/// so its epoch is bumped and the previous document's subscription is retired
+/// here instead of depending on its JavaScript surviving an IPC round trip. A
+/// reload need not destroy the window, so this is the authority for navigation.
+pub fn on_page_load(registry: &SubscriptionRegistry, label: &str) {
+    registry.page_loaded(label);
 }
 
 #[cfg(test)]
@@ -347,7 +376,7 @@ mod tests {
 
     /// The production sequence: begin, spawn behind the barrier, attach, release.
     fn subscribe(registry: &Arc<SubscriptionRegistry>, label: &str, url: &str) -> u64 {
-        let generation = registry.begin(label);
+        let generation = registry.begin(label, registry.epoch(label)).unwrap();
         let (start, waiting) = oneshot::channel();
         let driving = Arc::clone(registry);
         let label_owned = label.to_string();
@@ -367,14 +396,14 @@ mod tests {
         tauri::async_runtime::block_on(async {
             let Endpoint { url, accepted, closed } = endpoint(Script::Wait).await;
             let registry = Arc::new(SubscriptionRegistry::default());
-            let generation = registry.begin("main");
+            let generation = registry.begin("main", registry.epoch("main")).unwrap();
             let dropped = Arc::new(AtomicBool::new(false));
             let task = spawn_relay(&registry, "main", generation, url, Arc::clone(&dropped));
             assert!(registry.attach("main", generation, task));
 
             within("the handshake", accepted).await.unwrap();
 
-            let successor = registry.begin("main");
+            let successor = registry.begin("main", registry.epoch("main")).unwrap();
             assert!(successor > generation);
             wait_for(|| dropped.load(Ordering::SeqCst)).await;
             within("the aborted connection to close", closed).await.unwrap();
@@ -389,7 +418,7 @@ mod tests {
         tauri::async_runtime::block_on(async {
             let Endpoint { url, accepted, closed } = endpoint(Script::Wait).await;
             let registry = Arc::new(SubscriptionRegistry::default());
-            let generation = registry.begin("main");
+            let generation = registry.begin("main", registry.epoch("main")).unwrap();
             let dropped = Arc::new(AtomicBool::new(false));
             let task = spawn_relay(&registry, "main", generation, url, dropped);
             assert!(registry.attach("main", generation, task));
@@ -407,8 +436,8 @@ mod tests {
     fn a_replaced_task_does_not_remove_its_successor() {
         tauri::async_runtime::block_on(async {
             let registry = SubscriptionRegistry::default();
-            let stale = registry.begin("main");
-            let live = registry.begin("main");
+            let stale = registry.begin("main", registry.epoch("main")).unwrap();
+            let live = registry.begin("main", registry.epoch("main")).unwrap();
 
             assert!(!registry.remove_if("main", stale));
             let active = registry.get("main").expect("the successor survives");
@@ -422,7 +451,7 @@ mod tests {
         tauri::async_runtime::block_on(async {
             let Endpoint { url, accepted, .. } = endpoint(Script::Close).await;
             let registry = Arc::new(SubscriptionRegistry::default());
-            let generation = registry.begin("main");
+            let generation = registry.begin("main", registry.epoch("main")).unwrap();
             let driving = Arc::clone(&registry);
             let task = tauri::async_runtime::spawn(async move {
                 driving
@@ -442,7 +471,7 @@ mod tests {
                 endpoint(Script::SendThenWait(r#"{"seq":4,"event":{"type":"factory.created"}}"#))
                     .await;
             let registry = Arc::new(SubscriptionRegistry::default());
-            let generation = registry.begin("main");
+            let generation = registry.begin("main", registry.epoch("main")).unwrap();
             let seen = Arc::new(Mutex::new(Vec::new()));
             let recorded = Arc::clone(&seen);
             let driving = Arc::clone(&registry);
@@ -467,7 +496,7 @@ mod tests {
     fn a_failed_connect_retires_the_entry_and_reports_the_end() {
         tauri::async_runtime::block_on(async {
             let registry = SubscriptionRegistry::default();
-            let generation = registry.begin("main");
+            let generation = registry.begin("main", registry.epoch("main")).unwrap();
             let mut frames = Vec::new();
             registry
                 .drive(
@@ -493,7 +522,7 @@ mod tests {
         tauri::async_runtime::block_on(async {
             let Endpoint { url, accepted, closed } = endpoint(Script::Stall).await;
             let registry = Arc::new(SubscriptionRegistry::default());
-            let generation = registry.begin("main");
+            let generation = registry.begin("main", registry.epoch("main")).unwrap();
             let dropped = Arc::new(AtomicBool::new(false));
             let task = spawn_relay(&registry, "main", generation, url, Arc::clone(&dropped));
             assert!(registry.attach("main", generation, task));
@@ -513,13 +542,13 @@ mod tests {
         tauri::async_runtime::block_on(async {
             let Endpoint { url, accepted, closed } = endpoint(Script::Stall).await;
             let registry = Arc::new(SubscriptionRegistry::default());
-            let generation = registry.begin("main");
+            let generation = registry.begin("main", registry.epoch("main")).unwrap();
             let dropped = Arc::new(AtomicBool::new(false));
             let task = spawn_relay(&registry, "main", generation, url, Arc::clone(&dropped));
             assert!(registry.attach("main", generation, task));
             within("the upgrade request", accepted).await.unwrap();
 
-            let successor = registry.begin("main");
+            let successor = registry.begin("main", registry.epoch("main")).unwrap();
             wait_for(|| dropped.load(Ordering::SeqCst)).await;
             within("the aborted connection to close", closed).await.unwrap();
             let active = registry.get("main").expect("the successor stays pending");
@@ -533,7 +562,7 @@ mod tests {
         tauri::async_runtime::block_on(async {
             let Endpoint { url, accepted, closed } = endpoint(Script::Stall).await;
             let registry = Arc::new(SubscriptionRegistry::default());
-            let generation = registry.begin("main");
+            let generation = registry.begin("main", registry.epoch("main")).unwrap();
             assert!(registry.mark_hooked("main"));
             let dropped = Arc::new(AtomicBool::new(false));
             let task = spawn_relay(&registry, "main", generation, url, Arc::clone(&dropped));
@@ -552,7 +581,7 @@ mod tests {
     fn attach_after_removal_aborts_the_task_and_keeps_no_entry() {
         tauri::async_runtime::block_on(async {
             let registry = SubscriptionRegistry::default();
-            let generation = registry.begin("main");
+            let generation = registry.begin("main", registry.epoch("main")).unwrap();
             assert!(registry.remove("main").is_none(), "nothing was attached yet");
             let task = tauri::async_runtime::spawn(std::future::pending::<()>());
             assert!(!registry.attach("main", generation, task));
@@ -563,8 +592,8 @@ mod tests {
     #[test]
     fn install_is_a_compare_and_swap_on_the_current_generation() {
         let registry = SubscriptionRegistry::default();
-        let stale = registry.begin("main");
-        let live = registry.begin("main");
+        let stale = registry.begin("main", registry.epoch("main")).unwrap();
+        let live = registry.begin("main", registry.epoch("main")).unwrap();
 
         assert!(!registry.install("main", stale), "an older generation never installs");
         assert!(registry.install("main", live));
@@ -581,8 +610,8 @@ mod tests {
             let live_endpoint = endpoint(Script::Wait).await;
             let stale_endpoint = endpoint(Script::Wait).await;
             let registry = Arc::new(SubscriptionRegistry::default());
-            let stale = registry.begin("main");
-            let live = registry.begin("main");
+            let stale = registry.begin("main", registry.epoch("main")).unwrap();
+            let live = registry.begin("main", registry.epoch("main")).unwrap();
 
             // The newer connect resolves first and claims the label.
             let (live_go, live_wait) = oneshot::channel::<()>();
@@ -656,7 +685,7 @@ mod tests {
         tauri::async_runtime::block_on(async {
             let Endpoint { url, accepted, .. } = endpoint(Script::Wait).await;
             let registry = Arc::new(SubscriptionRegistry::default());
-            let generation = registry.begin("main");
+            let generation = registry.begin("main", registry.epoch("main")).unwrap();
             let polls = Arc::new(AtomicUsize::new(0));
             let counting = Arc::clone(&polls);
             let (start, waiting) = oneshot::channel();
@@ -706,7 +735,7 @@ mod tests {
     fn a_refused_attach_never_polls_the_connector() {
         tauri::async_runtime::block_on(async {
             let registry = Arc::new(SubscriptionRegistry::default());
-            let generation = registry.begin("main");
+            let generation = registry.begin("main", registry.epoch("main")).unwrap();
             assert!(registry.remove("main").is_none(), "nothing was attached yet");
 
             let polls = Arc::new(AtomicUsize::new(0));
@@ -789,10 +818,11 @@ mod tests {
             let live_endpoint = endpoint(Script::Wait).await;
             let pending_endpoint = endpoint(Script::Stall).await;
             let registry = Arc::new(SubscriptionRegistry::default());
+            assert_eq!(registry.epoch("A"), 0, "no load has happened yet");
 
             // Label A holds a Live connection; label B a connect still in flight.
             let dropped_a = Arc::new(AtomicBool::new(false));
-            let generation_a = registry.begin("A");
+            let generation_a = registry.begin("A", registry.epoch("A")).unwrap();
             let task_a = spawn_relay(
                 &registry,
                 "A",
@@ -805,7 +835,7 @@ mod tests {
             wait_for(|| registry.get("A").is_some_and(|entry| entry.phase == Phase::Live)).await;
 
             let dropped_b = Arc::new(AtomicBool::new(false));
-            let generation_b = registry.begin("B");
+            let generation_b = registry.begin("B", registry.epoch("B")).unwrap();
             let task_b = spawn_relay(
                 &registry,
                 "B",
@@ -817,8 +847,10 @@ mod tests {
             within("the pending upgrade request", pending_endpoint.accepted).await.unwrap();
 
             // The closure `lib.rs` registers for `PageLoadEvent::Started`.
-            retire_on_page_load(&registry, "A");
-            retire_on_page_load(&registry, "B");
+            on_page_load(&registry, "A");
+            on_page_load(&registry, "B");
+            assert_eq!(registry.epoch("A"), 1, "one load bumps the epoch once");
+            assert_eq!(registry.epoch("B"), 1);
 
             wait_for(|| dropped_a.load(Ordering::SeqCst)).await;
             wait_for(|| dropped_b.load(Ordering::SeqCst)).await;
@@ -828,11 +860,61 @@ mod tests {
             assert!(registry.get("B").is_none(), "the pending entry is retired");
 
             // The reload's fresh generation is untouched by the retired one's id.
-            let fresh = registry.begin("A");
+            let fresh = registry.begin("A", registry.epoch("A")).unwrap();
             assert!(fresh > generation_a);
             assert!(!registry.remove_if("A", generation_a));
             assert_eq!(registry.get("A").unwrap().generation, fresh);
             registry.destroyed("A");
+        });
+    }
+
+    #[test]
+    fn a_stale_epoch_is_refused_before_anything_is_created() {
+        tauri::async_runtime::block_on(async {
+            let registry = SubscriptionRegistry::default();
+            assert_eq!(registry.epoch("main"), 0, "epoch starts at zero");
+            on_page_load(&registry, "main");
+            on_page_load(&registry, "main");
+            assert_eq!(registry.epoch("main"), 2, "each page load bumps it once");
+
+            // A command dispatched by the departed page carries the older epoch.
+            let error = registry.begin("main", 1).unwrap_err();
+            assert_eq!(error.code, "STALE_PAGE_EPOCH");
+            assert!(error.message.contains('1') && error.message.contains('2'));
+            assert!(registry.get("main").is_none(), "no entry is created");
+        });
+    }
+
+    #[test]
+    fn a_delayed_old_command_cannot_disturb_the_new_pages_live_generation() {
+        tauri::async_runtime::block_on(async {
+            let Endpoint { url, accepted, closed } = endpoint(Script::Wait).await;
+            let registry = Arc::new(SubscriptionRegistry::default());
+            let old_epoch = registry.epoch("main");
+
+            // The old page's command is still on its way when the reload starts.
+            on_page_load(&registry, "main");
+            assert_eq!(registry.epoch("main"), old_epoch + 1);
+
+            // The new page subscribes first and is live.
+            let generation = subscribe(&registry, "main", &url);
+            within("the new page's handshake", accepted).await.unwrap();
+            wait_for(|| registry.get("main").is_some_and(|entry| entry.phase == Phase::Live)).await;
+
+            // The delayed command from the old document is refused, untouched.
+            let error = registry.begin("main", old_epoch).unwrap_err();
+            assert_eq!(error.code, "STALE_PAGE_EPOCH");
+            let mut closed = closed;
+            assert!(closed.try_recv().is_err(), "the new page's connection stays open");
+            let active = registry.get("main").expect("the new generation survives");
+            assert_eq!(active.generation, generation);
+            assert_eq!(active.phase, Phase::Live);
+
+            // A subscribe carrying the current epoch still replaces it normally.
+            let successor = registry.begin("main", registry.epoch("main")).unwrap();
+            assert!(successor > generation);
+            within("the replaced connection to close", closed).await.unwrap();
+            registry.destroyed("main");
         });
     }
 

@@ -192,6 +192,7 @@ pub async fn probe_env(cell: State<'_, TokenCell>) -> Result<serde_json::Value, 
 #[tauri::command]
 pub async fn subscribe_hub_events(
     window: WebviewWindow,
+    epoch: u64,
     kind: String,
     factory_id: Option<String>,
     channel: Channel<HubEventFrame>,
@@ -217,10 +218,11 @@ pub async fn subscribe_hub_events(
     let label = window.label().to_string();
     let registry = Arc::clone(registry.inner());
 
-    // Prologue without an await: the `Pending` entry exists, the task is
-    // spawned behind a start barrier and its handle is attached before the
-    // barrier opens, so teardown can always abort a connect that never ran.
-    let generation = registry.begin(&label);
+    // Prologue without an await: a command carrying a stale document epoch is
+    // refused before anything is created or replaced, the `Pending` entry
+    // exists, the task is spawned behind a start barrier and its handle is
+    // attached before the barrier opens.
+    let generation = registry.begin(&label, epoch)?;
     if registry.mark_hooked(&label) {
         let destroyed = Arc::clone(&registry);
         let window_label = label.clone();
@@ -255,6 +257,16 @@ pub async fn subscribe_hub_events(
         let _ = start.send(());
     }
     Ok(generation)
+}
+
+/// The label's document epoch. The webview reads it immediately before every
+/// subscribe, so a command dispatched by a departed page is refused by `begin`.
+#[tauri::command]
+pub async fn get_page_epoch(
+    window: WebviewWindow,
+    registry: State<'_, Arc<SubscriptionRegistry>>,
+) -> Result<u64, ShellError> {
+    Ok(registry.epoch(window.label()))
 }
 
 /// Generation-scoped teardown from the webview: only the caller's own
