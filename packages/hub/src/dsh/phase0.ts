@@ -31,14 +31,18 @@ import { createInterface } from "node:readline";
 import { compareSnapshot, rowsOf } from "./compare.ts";
 import { DSH_PIN, PROFILE_IDS, type ProfileId } from "./pin.ts";
 import {
+  childState,
+  clearPublishBlock,
   dumpArgs,
   GENERATION_FILES,
   materializeConsoleProfile,
   PROFILE_PATCHES,
   publishCandidate,
   PUBLISH_BLOCK,
+  removeRoot,
   snapshotText,
   writeAtomic,
+  writePublishBlock,
   type Generation,
 } from "./snapshot.ts";
 import { normalizeDump, serializeTree, type NormalizedTree } from "./yaml.ts";
@@ -116,64 +120,6 @@ function defer<T>(): Deferred<T> {
   return { promise, resolve, reject };
 }
 
-/** Setup cannot run, but the evidence directory still must not show the previous go. */
-function inputFailure(name: string): never {
-  const stop = `input:${name} must be an absolute path`;
-  const report = {
-    go: false,
-    tests: Object.fromEntries(TESTS.map((id) => [id, "stop"])),
-    stops: [stop],
-    rawIdentical: { headless: false, sdk: false, console: false },
-    dumpResolvesPlugin: false,
-    rowKeys: [],
-    pin: DSH_PIN.version,
-    executable: process.env["DSH_PHASE0_EXECUTABLE"] ?? "",
-    node: process.env["DSH_PHASE0_NODE"] ?? "",
-    cleanup: { ok: true },
-  };
-  writeAtomic(outDir, "phase0-report.json", `${JSON.stringify(report, null, 2)}\n`);
-  writeAtomic(outDir, "no-go.txt", `${stop}\n`);
-  console.error(`phase0: ${stop}`);
-  process.exit(2);
-}
-
-/** Absolute input; invalid setup still writes its no-go, so `inputFailure` owns the exit. */
-function requiredAbsolute(name: string): string {
-  const value = process.env[name];
-  if (value === undefined || value.length === 0 || !isAbsolute(value)) return inputFailure(name);
-  return value;
-}
-
-function requireOutDir(): string {
-  const value = process.env["DSH_PHASE0_OUT"];
-  if (value === undefined || value.length === 0 || !isAbsolute(value)) {
-    console.error("phase0: DSH_PHASE0_OUT must be an absolute path");
-    process.exit(2);
-  }
-  return value;
-}
-
-const outDir = requireOutDir();
-
-// Publish mode: the only writer of the current generation. It never validates, never reports, and
-// starts no dsh child of its own.
-if (process.argv.includes("--publish")) {
-  const result = publishCandidate(outDir);
-  if (!result.ok) {
-    console.error(result.reason);
-    process.exit(1);
-  }
-  if (result.warning !== undefined) console.error(`WARN: ${result.warning}`);
-  console.log("phase0: published the snapshots generation");
-  process.exit(0);
-}
-
-// Validate mode never writes snapshots/; its own protected region handles the earlier report.
-mkdirSync(outDir, { recursive: true });
-
-const executable = requiredAbsolute("DSH_PHASE0_EXECUTABLE");
-const nodeBin = requiredAbsolute("DSH_PHASE0_NODE");
-
 /** Every byte the procedure saw from a child, kept for the credential scan. */
 const captured: string[] = [];
 /** The SDK smoke's own JSON-RPC transcript, written as evidence. */
@@ -214,6 +160,68 @@ const onSignal = (signal: NodeJS.Signals): void => {
   stops.push(`INTERRUPTED:${signal}`);
   activeChild?.kill("SIGTERM");
 };
+
+/** Inputs cannot run, but the marker and a no-go report keep the previous go from being published. */
+function inputFailure(name: string): never {
+  stops.push(`INPUT_INVALID:${name}`);
+  if (!invalidatePriorReport()) console.error("phase0: cannot invalidate the prior report");
+  let written = false;
+  try {
+    writeReport();
+    written = true;
+  } catch (error) {
+    console.error(`phase0: report write failed: ${error instanceof Error ? error.message : String(error)}`);
+  }
+  if (written) clearPublishBlock(outDir);
+  console.error(`phase0: ${stops.join("; ")}`);
+  process.exit(1);
+}
+
+/** Absolute input; invalid setup still writes its no-go, so `inputFailure` owns the exit. */
+function requiredAbsolute(name: string): string {
+  const value = process.env[name];
+  if (value === undefined || value.length === 0 || !isAbsolute(value)) return inputFailure(name);
+  return value;
+}
+
+function requireOutDir(): string {
+  const value = process.env["DSH_PHASE0_OUT"];
+  if (value === undefined || value.length === 0 || !isAbsolute(value)) {
+    console.error("phase0: DSH_PHASE0_OUT must be an absolute path");
+    process.exit(2);
+  }
+  return value;
+}
+
+const outDir = requireOutDir();
+
+// Publish mode: the only writer of the current generation. It never validates, never reports, and
+// starts no dsh child of its own.
+if (process.argv.includes("--publish")) {
+  const result = publishCandidate(outDir);
+  if (!result.ok) {
+    console.error(result.reason);
+    process.exit(1);
+  }
+  if (result.warning !== undefined) console.error(`WARN: ${result.warning}`);
+  console.log("phase0: published the snapshots generation");
+  process.exit(0);
+}
+
+mkdirSync(outDir, { recursive: true });
+
+// Signal handlers first, synchronously: a signal before any await or child still reaches the finally.
+process.on("SIGINT", onSignal);
+process.on("SIGTERM", onSignal);
+
+// The marker is the first validation operation: from here on no older go report is publishable.
+writePublishBlock(outDir);
+
+// Assigned after validation: the input-failure report reads them as empty rather than hitting a TDZ.
+let executable = "";
+let nodeBin = "";
+executable = requiredAbsolute("DSH_PHASE0_EXECUTABLE");
+nodeBin = requiredAbsolute("DSH_PHASE0_NODE");
 
 const childEnv = (): NodeJS.ProcessEnv => ({
   PATH: "/usr/bin:/bin",
@@ -322,16 +330,6 @@ function snapshotTree(dir: string): Record<string, number> {
 function sameTree(before: Record<string, number>, after: Record<string, number>): boolean {
   const paths = Object.keys(before);
   return paths.length === Object.keys(after).length && paths.every((path) => after[path] === before[path]);
-}
-
-/** Written before the prior report is invalidated, so `--publish` refuses a stale go report meanwhile. */
-function writePublishBlock(): void {
-  writeAtomic(outDir, PUBLISH_BLOCK, `${process.pid}\n`);
-}
-
-/** The new canonical report is installed, so an older go can no longer be published. */
-function clearPublishBlock(): void {
-  rmSync(join(outDir, PUBLISH_BLOCK), { force: true });
 }
 
 /** The earlier report stops being current before any other evidence is deleted. */
@@ -776,12 +774,9 @@ async function main(): Promise<void> {
     for (const path of scan.unverifiable) fail(7, `unverifiable-home-entry:${path}`);
   }
   for (const pid of childPids) {
-    try {
-      process.kill(pid, 0);
-      fail(7, `child-alive:${pid}`);
-    } catch {
-      // gone; this is the expected state
-    }
+    const state = childState(pid);
+    if (state === "alive") fail(7, `CHILD_ALIVE:${pid}`);
+    if (state === "unverified") fail(7, `CHILD_UNVERIFIED:${pid}`);
   }
   evaluated.add(7);
 }
@@ -813,10 +808,6 @@ function writeReport(): void {
   }
 }
 
-// Signal handlers first, synchronously: a signal before any await or child still reaches the finally.
-process.on("SIGINT", onSignal);
-process.on("SIGTERM", onSignal);
-
 let root: string | undefined;
 let setupOk = false;
 
@@ -827,8 +818,6 @@ try {
   mkdirSync(home, { recursive: true });
   mkdirSync(osHome, { recursive: true });
 
-  // The marker keeps a stale go report unpublishable until this run installs its own report.
-  writePublishBlock();
   if (!invalidatePriorReport()) throw new Error("INVALIDATION_FAILED: the prior report could not be invalidated");
   clearEvidence();
 
@@ -851,16 +840,8 @@ try {
   stops.push(`exception:${error instanceof Error ? error.message : String(error)}`);
 } finally {
   if (root !== undefined) {
-    try {
-      rmSync(root, { recursive: true, force: true });
-    } catch {
-      try {
-        execFileSync("chmod", ["-R", "u+rwX", root]);
-        rmSync(root, { recursive: true, force: true });
-      } catch (retryError) {
-        cleanup = { ok: false, cause: retryError instanceof Error ? retryError.message : String(retryError) };
-      }
-    }
+    const removal = removeRoot(root);
+    if (!removal.ok) cleanup = { ok: false, cause: removal.cause };
   }
   process.off("SIGINT", onSignal);
   process.off("SIGTERM", onSignal);
@@ -876,16 +857,19 @@ if (setupOk && cleanup.ok && interrupted === null) {
 }
 if (setupOk) evaluated.add(1);
 
+const invalidationFailed = stops.some((stop) => stop.startsWith("INVALIDATION_FAILED"));
 go = setupOk && cleanup.ok && interrupted === null && stops.length === 0 && evaluated.size === TESTS.length;
-let reportWritten = false;
-try {
-  writeReport();
-  reportWritten = true;
-} catch (error) {
-  go = false;
-  console.error(`phase0: report write failed: ${error instanceof Error ? error.message : String(error)}`);
+if (!invalidationFailed) {
+  let reportWritten = false;
+  try {
+    writeReport();
+    reportWritten = true;
+  } catch (error) {
+    go = false;
+    console.error(`phase0: report write failed: ${error instanceof Error ? error.message : String(error)}`);
+  }
+  if (reportWritten) clearPublishBlock(outDir);
 }
-if (reportWritten) clearPublishBlock();
 
 console.error(`phase0: ${go ? "GO" : "NO-GO"} — ${stops.join("; ") || "no stops"}`);
 console.log(`phase0: evidence in ${outDir}; candidate ${candidateComplete ? "complete" : "incomplete"}`);

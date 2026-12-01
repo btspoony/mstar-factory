@@ -4,10 +4,12 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { DSH_PIN } from "./pin.ts";
 import {
+  childState,
   GENERATION_FILES,
   publishCandidate,
   publishSnapshots,
   recoverSnapshots,
+  removeRoot,
   writeAtomic,
   type Generation,
 } from "./snapshot.ts";
@@ -48,6 +50,20 @@ function evidence(
 
 const validReport = { go: true, candidate: { complete: true, files: [...GENERATION_FILES] } };
 
+/** A rename seam that fails the pairs its predicate rejects. */
+const ioFailing = (reject: (from: string, to: string, index: number) => boolean) => {
+  let index = 0;
+  return {
+    rename: (from: string, to: string): void => {
+      index++;
+      if (reject(from.replace(/^.*\//, ""), to.replace(/^.*\//, ""), index)) throw new Error("EIO");
+      renameSync(from, to);
+    },
+  };
+};
+
+const fourNames = [...GENERATION_FILES].sort();
+
 describe("writeAtomic", () => {
   it("leaves no temporary file when the rename fails", () => {
     const dir = join(base, "out");
@@ -62,9 +78,9 @@ describe("writeAtomic", () => {
 
 describe("publishSnapshots", () => {
   it("publishes a fresh generation as exactly the four files", () => {
-    publishSnapshots(generation("a"), { base });
+    expect(publishSnapshots(generation("a"), { base })).toEqual({ ok: true });
 
-    expect(readdirSync(join(base, "snapshots")).sort()).toEqual([...GENERATION_FILES].sort());
+    expect(readdirSync(join(base, "snapshots")).sort()).toEqual(fourNames);
     expect(existsSync(join(base, "snapshots.staging"))).toBe(false);
     expect(existsSync(join(base, "snapshots.backup"))).toBe(false);
     expect(current("sdk.json")).toBe("sdk.json:a\n");
@@ -81,25 +97,28 @@ describe("publishSnapshots", () => {
 
   it("refuses an incomplete staging and leaves the current generation untouched", () => {
     publishSnapshots(generation("old"), { base });
-    const write = (dir: string, name: string, content: string): void => {
-      if (name !== "console.json") writeAtomic(dir, name, content);
+    const io = {
+      writeFile: (dir: string, name: string, content: string): void => {
+        if (name !== "console.json") writeAtomic(dir, name, content);
+      },
     };
 
-    expect(() => publishSnapshots(generation("new"), { base, write })).toThrow(/INCOMPLETE_GENERATION/);
+    expect(() => publishSnapshots(generation("new"), { base, io })).toThrow(/INCOMPLETE_GENERATION/);
 
     expect(current("headless.json")).toBe("headless.json:old\n");
     expect(current("console.json")).toBe("console.json:old\n");
   });
-});
 
-describe("publishSnapshots backup cleanup", () => {
-  it("keeps the new generation and reports the failed backup cleanup", () => {
+  it("keeps the new generation and reports a failed backup cleanup", () => {
     publishSnapshots(generation("old"), { base });
 
     const result = publishSnapshots(generation("new"), {
       base,
-      removeBackup: () => {
-        throw new Error("EBUSY");
+      io: {
+        rm: (path: string): void => {
+          if (path.endsWith("snapshots.backup")) throw new Error("EBUSY");
+          rmSync(path, { recursive: true, force: true });
+        },
       },
     });
 
@@ -109,18 +128,6 @@ describe("publishSnapshots backup cleanup", () => {
     expect(readdirSync(join(base, "snapshots.backup")).length).toBe(GENERATION_FILES.length);
   });
 });
-
-/** A rename seam that fails the pairs its predicate rejects. */
-const ioFailing = (reject: (from: string, to: string, index: number) => boolean) => {
-  let index = 0;
-  return {
-    rename: (from: string, to: string): void => {
-      index++;
-      if (reject(from.replace(/^.*\//, ""), to.replace(/^.*\//, ""), index)) throw new Error("EIO");
-      renameSync(from, to);
-    },
-  };
-};
 
 describe("publishSnapshots rename repair", () => {
   it("restores the old current when the second rename fails", () => {
@@ -132,13 +139,13 @@ describe("publishSnapshots rename repair", () => {
     });
 
     expect(result.ok).toBe(false);
-    expect(result.ok === false && result.failure).toBe("RENAME_FAILED");
+    expect(result.ok === false && result.reason).toMatch(/^RENAME_FAILED: /);
     expect(current("headless.json")).toBe("headless.json:old\n");
     expect(existsSync(join(base, "snapshots.staging"))).toBe(false);
     expect(existsSync(join(base, "snapshots.backup"))).toBe(false);
   });
 
-  it("promotes staging when the restore also fails", () => {
+  it("promotes staging and succeeds with a warning when the restore also fails", () => {
     publishSnapshots(generation("old"), { base });
     let stagingAttempts = 0;
 
@@ -154,8 +161,8 @@ describe("publishSnapshots rename repair", () => {
       }),
     });
 
-    expect(result.ok).toBe(false);
-    expect(result.ok === false && result.failure).toBe("RENAME_FAILED_THEN_PROMOTED");
+    expect(result.ok).toBe(true);
+    expect(result.ok === true && result.warning).toMatch(/^RENAME_FAILED_THEN_PROMOTED: /);
     expect(current("headless.json")).toBe("headless.json:new\n");
   });
 
@@ -170,7 +177,7 @@ describe("publishSnapshots rename repair", () => {
     });
 
     expect(result.ok).toBe(false);
-    expect(result.ok === false && result.failure).toBe("CURRENT_ABSENT");
+    expect(result.ok === false && result.reason).toMatch(/^CURRENT_ABSENT: /);
     expect(existsSync(join(base, "snapshots.backup"))).toBe(true);
     expect(existsSync(join(base, "snapshots.staging"))).toBe(true);
 
@@ -179,72 +186,6 @@ describe("publishSnapshots rename repair", () => {
     expect(current("headless.json")).toBe("headless.json:old\n");
     expect(existsSync(join(base, "snapshots.backup"))).toBe(false);
     expect(existsSync(join(base, "snapshots.staging"))).toBe(false);
-  });
-});
-
-describe("publishCandidate", () => {
-  it("refuses a missing report and touches nothing", () => {
-    const result = publishCandidate(join(base, "nothing-here"), { base });
-
-    expect(result.ok).toBe(false);
-    expect(result.ok === false && result.reason).toMatch(/^PUBLISH_REFUSED:/);
-    expect(existsSync(join(base, "snapshots"))).toBe(false);
-  });
-
-  it("refuses an unparsable report", () => {
-    const dir = join(base, "evidence");
-    mkdirSync(dir);
-    writeFileSync(join(dir, "phase0-report.json"), "{not json");
-
-    expect(publishCandidate(dir, { base }).ok).toBe(false);
-    expect(existsSync(join(base, "snapshots"))).toBe(false);
-  });
-
-  it("refuses a non-go report, an incomplete candidate and a wrong pin without touching the report", () => {
-    const cases: readonly { report: unknown; files?: readonly string[]; pin?: (name: string) => string }[] = [
-      { report: { go: false, candidate: { complete: true } } },
-      { report: { go: true, candidate: { complete: false } } },
-      { report: validReport, files: ["headless.json"] },
-      { report: validReport, pin: (name) => pinned(name).replace(DSH_PIN.version, "0.0.0") },
-    ];
-    for (const item of cases) {
-      rmSync(join(base, "evidence"), { recursive: true, force: true });
-      const dir = evidence(item.report, item.files ?? GENERATION_FILES, item.pin ?? pinned);
-      const reportBefore = readFileSync(join(dir, "phase0-report.json"), "utf8");
-
-      const result = publishCandidate(dir, { base });
-
-      expect(result.ok).toBe(false);
-      expect(result.ok === false && result.reason).toMatch(/^PUBLISH_REFUSED:/);
-      expect(existsSync(join(base, "snapshots"))).toBe(false);
-      expect(readFileSync(join(dir, "phase0-report.json"), "utf8")).toBe(reportBefore);
-    }
-  });
-
-  it("refuses while .publish-block exists, even beside a go: true report", () => {
-    const dir = evidence(validReport);
-    writeFileSync(join(dir, ".publish-block"), "in progress\n");
-    const reportBefore = readFileSync(join(dir, "phase0-report.json"), "utf8");
-
-    const result = publishCandidate(dir, { base });
-
-    expect(result.ok).toBe(false);
-    expect(result.ok === false && result.reason).toMatch(/PUBLISH_REFUSED: \.publish-block/);
-    expect(existsSync(join(base, "snapshots"))).toBe(false);
-    expect(readFileSync(join(dir, "phase0-report.json"), "utf8")).toBe(reportBefore);
-    expect(existsSync(join(dir, ".publish-block"))).toBe(true);
-  });
-
-  it("publishes a valid candidate and leaves the report as written", () => {
-    const dir = evidence(validReport);
-    const reportBefore = readFileSync(join(dir, "phase0-report.json"), "utf8");
-
-    expect(publishCandidate(dir, { base })).toEqual({ ok: true });
-
-    expect(readdirSync(join(base, "snapshots")).sort()).toEqual([...GENERATION_FILES].sort());
-    expect(existsSync(join(base, "snapshots.staging"))).toBe(false);
-    expect(existsSync(join(base, "snapshots.backup"))).toBe(false);
-    expect(readFileSync(join(dir, "phase0-report.json"), "utf8")).toBe(reportBefore);
   });
 });
 
@@ -278,5 +219,141 @@ describe("recoverSnapshots", () => {
 
     expect(current("headless.json")).toBe("headless.json:new\n");
     expect(existsSync(join(base, "snapshots.backup"))).toBe(false);
+  });
+
+  it("promotes a verified staging left by an interrupted first publication", () => {
+    mkdirSync(join(base, "snapshots.staging"));
+    for (const name of GENERATION_FILES) writeFileSync(join(base, "snapshots.staging", name), pinned(name));
+
+    recoverSnapshots({ base });
+
+    expect(readdirSync(join(base, "snapshots")).sort()).toEqual(fourNames);
+    expect(existsSync(join(base, "snapshots.staging"))).toBe(false);
+  });
+
+  it("discards an unverified staging and creates no current", () => {
+    mkdirSync(join(base, "snapshots.staging"));
+    for (const name of ["headless.json", "sdk.json", "console.json"]) {
+      writeFileSync(join(base, "snapshots.staging", name), pinned(name));
+    }
+
+    recoverSnapshots({ base });
+
+    expect(existsSync(join(base, "snapshots"))).toBe(false);
+    expect(existsSync(join(base, "snapshots.staging"))).toBe(false);
+  });
+});
+
+describe("publishCandidate", () => {
+  it("refuses while .publish-block exists, even beside a go: true report", () => {
+    const dir = evidence(validReport);
+    writeFileSync(join(dir, ".publish-block"), "in progress\n");
+
+    const result = publishCandidate(dir, { base });
+
+    expect(result.ok).toBe(false);
+    expect(result.ok === false && result.reason).toBe("PUBLISH_REFUSED: VALIDATION_IN_PROGRESS");
+    expect(existsSync(join(base, "snapshots"))).toBe(false);
+    expect(readFileSync(join(dir, "phase0-report.json"), "utf8")).toContain('"go":true');
+  });
+
+  it("refuses a missing, unparsable, non-go or incomplete-candidate evidence directory", () => {
+    const cases: readonly { report?: unknown; files?: readonly string[]; pin?: (name: string) => string; expected: RegExp }[] = [
+      { report: undefined, expected: /^PUBLISH_REFUSED: REPORT_MISSING$/ },
+      { report: { go: false, candidate: { complete: true } }, expected: /not go: true/ },
+      { report: { go: true, candidate: { complete: false } }, expected: /complete candidate/ },
+      { report: validReport, files: ["headless.json"], expected: /candidate holds headless\.json/ },
+      { report: validReport, pin: (name) => pinned(name).replace(DSH_PIN.version, "0.0.0"), expected: /carries pin 0\.0\.0/ },
+    ];
+    for (const item of cases) {
+      rmSync(join(base, "evidence"), { recursive: true, force: true });
+      let dir: string;
+      if (item.report === undefined) {
+        dir = join(base, "evidence");
+        mkdirSync(dir, { recursive: true });
+      } else {
+        dir = evidence(item.report, item.files ?? GENERATION_FILES, item.pin ?? pinned);
+      }
+
+      const result = publishCandidate(dir, { base });
+
+      expect(result.ok).toBe(false);
+      expect(result.ok === false && result.reason).toMatch(item.expected);
+      expect(existsSync(join(base, "snapshots"))).toBe(false);
+    }
+  });
+
+  it("refuses an unparsable report", () => {
+    const dir = join(base, "evidence");
+    mkdirSync(dir);
+    writeFileSync(join(dir, "phase0-report.json"), "{not json");
+    mkdirSync(join(dir, "candidate"));
+
+    const result = publishCandidate(dir, { base });
+
+    expect(result.ok).toBe(false);
+    expect(result.ok === false && result.reason).toMatch(/PUBLISH_REFUSED: unreadable validation report/);
+  });
+
+  it("publishes, consumes the pair, and refuses a replay", () => {
+    const dir = evidence(validReport);
+
+    const first = publishCandidate(dir, { base });
+
+    expect(first).toEqual({ ok: true });
+    expect(readdirSync(join(base, "snapshots")).sort()).toEqual(fourNames);
+    expect(existsSync(join(dir, "phase0-report.json"))).toBe(false);
+    expect(existsSync(join(dir, "phase0-report.json.published"))).toBe(true);
+    expect(existsSync(join(dir, "candidate"))).toBe(false);
+    expect(existsSync(join(dir, "candidate.published"))).toBe(true);
+
+    const replay = publishCandidate(dir, { base });
+
+    expect(replay.ok).toBe(false);
+    expect(replay.ok === false && replay.reason).toBe("PUBLISH_REFUSED: REPORT_CONSUMED");
+    expect(readdirSync(join(base, "snapshots")).sort()).toEqual(fourNames);
+  });
+});
+
+describe("removeRoot", () => {
+  it("retries and reports the attempts that were needed", () => {
+    let attempts = 0;
+    const result = removeRoot(base, {
+      attempts: 3,
+      rm: () => {
+        attempts++;
+        if (attempts <= 2) throw new Error("EBUSY");
+      },
+    });
+
+    expect(result).toEqual({ ok: true, attempts: 3 });
+  });
+
+  it("reports failure when every attempt fails", () => {
+    const result = removeRoot(base, {
+      attempts: 3,
+      rm: () => {
+        throw new Error("EPERM");
+      },
+    });
+
+    expect(result.ok).toBe(false);
+    expect(result.ok === false && result.cause).toBe("EPERM");
+    expect(result.attempts).toBe(3);
+  });
+});
+
+describe("childState", () => {
+  it("treats only ESRCH as gone", () => {
+    const throwing = (code: string) => () => {
+      const error = new Error(code);
+      Object.assign(error, { code });
+      throw error;
+    };
+
+    expect(childState(7411, throwing("ESRCH"))).toBe("gone");
+    expect(childState(7411, throwing("EPERM"))).toBe("unverified");
+    expect(childState(7411, throwing("EINVAL"))).toBe("unverified");
+    expect(childState(7411, () => true)).toBe("alive");
   });
 });
