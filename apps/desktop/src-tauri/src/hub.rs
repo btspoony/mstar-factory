@@ -95,14 +95,46 @@ mod tests {
 
     /// Env vars are process-global and reqwest clients read them at build time,
     /// so the proxy and redirect scenarios share one test: no parallel test
-    /// sees the proxy setting.
+    /// sees the proxy setting. Inherited `NO_PROXY`/`no_proxy` exclusions are
+    /// cleared — a runner's loopback exclusion would otherwise send the request
+    /// direct even without `.no_proxy()`, a green that proves nothing — and the
+    /// drop restores every touched variable, assertion panics included.
+    struct ProxyEnv {
+        saved: Vec<(String, Option<String>)>,
+    }
+
+    impl ProxyEnv {
+        fn with_dead_proxy() -> Self {
+            let saved = ["HTTP_PROXY", "NO_PROXY", "no_proxy"]
+                .iter()
+                .map(|var| {
+                    let value = std::env::var(var).ok();
+                    std::env::remove_var(var);
+                    (var.to_string(), value)
+                })
+                .collect();
+            std::env::set_var("HTTP_PROXY", "http://127.0.0.1:1");
+            Self { saved }
+        }
+    }
+
+    impl Drop for ProxyEnv {
+        fn drop(&mut self) {
+            for (var, value) in &self.saved {
+                match value {
+                    Some(value) => std::env::set_var(var, value),
+                    None => std::env::remove_var(var),
+                }
+            }
+        }
+    }
+
     #[tokio::test]
     async fn loopback_gets_ignore_proxies_and_judge_redirects_on_the_original_route() {
-        let saved_proxy = std::env::var("HTTP_PROXY").ok();
+        let _proxy_env = ProxyEnv::with_dead_proxy();
 
         // No proxy may carry the loopback GET: port 1 has no proxy listening,
         // so the request only succeeds when it goes out directly, bearer attached.
-        std::env::set_var("HTTP_PROXY", "http://127.0.0.1:1");
         let (url, handle) = serve_once("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
         let (status, body) = get(&url, "/health", PING_TIMEOUT, Some("dummy")).await.unwrap();
         let request = String::from_utf8_lossy(&handle.join().unwrap()).to_string();
@@ -124,11 +156,6 @@ mod tests {
         assert_eq!(status, 302, "the original status is reported, not the destination's");
         assert_eq!(body, "");
         assert!(request.contains("GET /health"));
-
-        match saved_proxy {
-            Some(value) => std::env::set_var("HTTP_PROXY", value),
-            None => std::env::remove_var("HTTP_PROXY"),
-        }
     }
 
     /// An empty or relative `MSTAR_HUB_STATE_DIR` must not resolve against the

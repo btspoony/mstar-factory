@@ -30,6 +30,23 @@ export CARGO_TARGET_DIR="$(dirname "$(dirname "${git_common}")")/mstar-factory.t
 resolves relative to the config file's directory and would land in a different
 place inside each worktree.
 
+## One shared absolute `MSTAR_HUB_STATE_DIR` (A-28)
+
+The Hub and this shell read the token from the same place, so both processes
+must see the **same absolute** `MSTAR_HUB_STATE_DIR`; the shell reads
+`$MSTAR_HUB_STATE_DIR/hub.token`, beside the Hub's `hub-state.sqlite`:
+
+```sh
+export MSTAR_HUB_STATE_DIR="$HOME/.mstar/hub"   # absolute, for both processes
+```
+
+When the variable is unset, empty, or relative the two sides disagree: the Hub
+falls back to `<its cwd>/.mstar/hub`, while the desktop reads the shell as
+unconfigured — it refuses to resolve the value against its own working
+directory, which is no contract for a GUI process (A-28). The window then shows
+"未配置" even though the Hub runs and serves probes. Recovery is the export
+above: one absolute directory, identical for the Hub and the desktop.
+
 ## Commands
 
 | Command | What it does |

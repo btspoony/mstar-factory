@@ -114,9 +114,16 @@ pub async fn ping_hub(cell: State<'_, TokenCell>) -> Result<PingOk, ShellError> 
     ping_result(status, &body, latency_ms)
 }
 
-/// The fields the renderer reads from a probe row: a non-empty `id` and a
-/// status the table has a label for (`status.ts` `STATUS_LABELS`).
+/// The fields the renderer reads from a probe row: a non-empty `id`, a status
+/// the table has a label for (`status.ts` `STATUS_LABELS`), and `version` /
+/// `required` that are a string or null — the cells render `-` for null or
+/// absent, so anything else would reach the DOM unrendered or throwing.
 fn probe_row_renderable(probe: &serde_json::Value) -> bool {
+    let nullable_string = |field: &str| {
+        probe
+            .get(field)
+            .map_or(true, |value| value.is_null() || value.is_string())
+    };
     probe
         .get("id")
         .and_then(serde_json::Value::as_str)
@@ -125,6 +132,8 @@ fn probe_row_renderable(probe: &serde_json::Value) -> bool {
             .get("status")
             .and_then(serde_json::Value::as_str)
             .is_some_and(|status| matches!(status, "pass" | "fail" | "reported"))
+        && nullable_string("version")
+        && nullable_string("required")
 }
 
 fn probe_result(status: u16, body: &str) -> Result<serde_json::Value, ShellError> {
@@ -183,10 +192,21 @@ mod tests {
 
     impl TempDir {
         fn new(name: &str) -> Self {
-            let dir =
-                std::env::temp_dir().join(format!("mstar-desktop-{name}-{}", std::process::id()));
-            std::fs::create_dir_all(&dir).unwrap();
-            Self(dir)
+            // mkdtemp semantics: exclusive `create_dir` — a directory a killed
+            // earlier run left under the same pid is never adopted; the
+            // counter moves to the next free name instead.
+            for attempt in 0..1000u32 {
+                let dir = std::env::temp_dir().join(format!(
+                    "mstar-desktop-{name}-{}-{attempt}",
+                    std::process::id()
+                ));
+                match std::fs::create_dir(&dir) {
+                    Ok(()) => return Self(dir),
+                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(error) => panic!("cannot create {}: {error}", dir.display()),
+                }
+            }
+            panic!("no free mstar-desktop-{name} directory for pid {}", std::process::id());
         }
 
         fn token_path(&self) -> PathBuf {
@@ -226,7 +246,11 @@ mod tests {
 
         // A read error: invalid UTF-8 fails `read_to_string` deterministically,
         // on every platform, for privileged runners too — unlike `chmod 000`,
-        // which a root process can still read through.
+        // which a root process can still read through. The bearer is seeded
+        // again right before the error, so the assertion cannot pass on an
+        // already-empty cell.
+        std::fs::write(&path, SECRET).unwrap();
+        assert!(read_token_at(Some(path.clone()), &cell).unwrap().configured);
         std::fs::write(&path, [0xFF, 0xFE]).unwrap();
         let error = read_token_at(Some(path.clone()), &cell).unwrap_err();
         assert_eq!(error.code, "TOKEN_UNREADABLE");
@@ -264,13 +288,20 @@ mod tests {
     fn unreadable_token_is_token_unreadable_without_naming_the_value() {
         let dir = TempDir::new("token-denied");
         let path = dir.token_path();
+        let cell = TokenCell::default();
+
+        // Seed a previous bearer first: the read error below must retire a
+        // cached token, not merely pass on an already-empty cell.
         std::fs::write(&path, SECRET).unwrap();
+        assert!(read_token_at(Some(path.clone()), &cell).unwrap().configured);
+        assert_eq!(current_token(&cell), Some(SECRET.to_string()));
 
         // Invalid UTF-8 forces a deterministic read error on every platform.
         std::fs::write(&path, [0xFF, 0xFE]).unwrap();
-        let error = read_token_at(Some(path.clone()), &TokenCell::default()).unwrap_err();
+        let error = read_token_at(Some(path.clone()), &cell).unwrap_err();
 
         assert_eq!(error.code, "TOKEN_UNREADABLE");
+        assert_eq!(current_token(&cell), None, "read error clears the seeded bearer");
         // The message names the path (not secret), never the value.
         assert!(!error.message.contains(SECRET));
     }
@@ -316,12 +347,16 @@ mod tests {
         assert_eq!(probe_result(200, &report.to_string()).unwrap(), report);
 
         // A row the renderer cannot read — null element, missing id, unknown
-        // status — is refused at the bridge instead of half-rendering a table.
+        // status, or a non-string, non-null `version`/`required` (the two
+        // remaining table cells) — is refused at the bridge instead of
+        // half-rendering a table.
         for body in [
             r#"{"probes":[null]}"#,
             r#"{"probes":[{"status":"pass"}]}"#,
             r#"{"probes":[{"id":"node","status":"exploded"}]}"#,
             r#"{"probes":[{"id":"","status":"pass"}]}"#,
+            r#"{"probes":[{"id":"node","status":"pass","version":{"semver":"24"}}]}"#,
+            r#"{"probes":[{"id":"node","status":"pass","required":24}]}"#,
         ] {
             let error = probe_result(200, body).unwrap_err();
             assert_eq!(error.code, "ENV_UNAVAILABLE", "{body}");
