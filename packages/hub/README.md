@@ -43,10 +43,14 @@ checking.
 ### Isolation
 
 The executable and the home come only from the flags. The guard never resolves `dsh` on `PATH` and
-never loads a dsh configuration from the real home. Its own writes are bounded: it writes under
-`--dsh-home`, plus its transaction lock under the lock root documented in
+never loads a dsh configuration from the real home. Guard-owned writes are intended for `--dsh-home`
+and its transaction lock under the lock root documented in
 [Snapshots-directory lock](#snapshots-directory-lock), normally `<passwd home>/.cache/mstar`, which
 includes creating that lock directory recursively.
+
+The guard canonicalizes the home itself, not its existing descendants, and imposes no sandbox on its
+own copies. If `<dsh-home>/profiles` is a symlink to a directory outside the home, the
+console-fixture copy follows it and writes there.
 
 The executed program is not sandboxed. `HOME` and `DSH_HOME` point at `--dsh-home` and `TMPDIR` is
 inherited, but that is not a filesystem boundary: the child can write anywhere its user can,
@@ -61,8 +65,8 @@ including through absolute paths, symlink targets, and the lock root.
 - The child environment is the allowlist `PATH=/usr/bin:/bin`, `HOME=<dsh-home>`,
   `DSH_HOME=<dsh-home>`, `TMPDIR`, and `DSH_TELEMETRY_DISABLED=1`; provider keys are never present.
 - For the console profile the guard copies the factory-owned profile fixtures into
-  `<dsh-home>/profiles/` before the dump. That guard-owned copy stays inside the home; the
-  transaction lock is its only other guard-owned write.
+  `<dsh-home>/profiles/` before the dump. The intended location is inside the home; a symlinked
+  `profiles` descendant redirects that guard-owned copy, as described above.
 
 The stored generation is validated before any executable starts. A generation that violates its own
 contract fails at step 0b with a `boundary` violation prefixed `BASELINE:`, and zero process calls.
