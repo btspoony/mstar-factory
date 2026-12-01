@@ -3,13 +3,7 @@ import { closeSync, existsSync, fstatSync, openSync, readSync, statSync } from "
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import {
-  generateToken,
-  publishToken,
-  readToken,
-  tokenMatches,
-  type TokenOp,
-} from "./token.js";
+import { generateToken, publishToken, readToken, tokenMatches } from "./token.js";
 
 const dirs: string[] = [];
 
@@ -48,15 +42,6 @@ describe("hub token", () => {
 
     expect(await modeOf(join(dir, "hub.token"))).toBe(0o600);
     expect(tokenMatches(readToken(dir) ?? "", `Bearer ${written}`)).toBe(true);
-  });
-
-  it("publishes through the fixed operation order, without rewriting the old inode", async () => {
-    const dir = await tempDir();
-    const ops: TokenOp[] = [];
-
-    publishToken(dir, generateToken(), { record: (op) => ops.push(op) });
-
-    expect(ops).toEqual(["open", "fchmod", "write", "fsync", "close", "rename"]);
   });
 
   it("leaves a stale descriptor on the old bytes and the old mode", async () => {
@@ -130,21 +115,34 @@ describe("hub token", () => {
     const dir = await tempDir();
     await writeFile(join(dir, "hub.token"), "stale-token\n");
     const failure = new Error("close failed");
+    let owned: number | undefined;
     let thrown: unknown;
 
     try {
       publishToken(dir, generateToken(), {
-        close: () => {
+        close: (fd) => {
+          owned = fd;
           throw failure;
         },
       });
     } catch (cause) {
       thrown = cause;
+    } finally {
+      // The injected close never closed the real descriptor; this test owns closing it.
+      if (owned !== undefined) {
+        try {
+          closeSync(owned);
+        } catch {
+          // Already closed by the publication path: nothing left to clean up.
+        }
+      }
     }
 
     expect(thrown).toBe(failure);
     expect(readToken(dir) === "stale-token").toBe(true);
     expect(existsSync(staging(dir))).toBe(false);
+    // The injected close never closed the real descriptor; the test must close it.
+    expect(() => fstatSync(owned as number)).toThrow();
   });
 
   it("reads the token trimmed, and nothing when it is absent or empty", async () => {

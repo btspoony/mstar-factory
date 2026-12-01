@@ -13,6 +13,7 @@ import {
   containsBytes,
   containsSecret,
   containsTokenShape,
+  reap,
   runCli,
   startHub,
   type CliResult,
@@ -372,6 +373,16 @@ describe("raw byte leak seams", () => {
     }
   });
 
+  it("rejects a failed spawn through the owned call, not an unhandled child error", async () => {
+    // Node returns a child without a PID and emits `error` asynchronously when the command is
+    // missing: the fixture must own that event and reject this call with its cause.
+    const missing = join(tmpdir(), "mstar-cli-no-such-interpreter");
+
+    await expect(runCli(["--help"], process.env, { interpreter: missing })).rejects.toThrow(
+      /ENOENT/,
+    );
+  });
+
   it("returns a normal CLI run without a timeout or signal", async () => {
     const run = await runCli(["--help"], process.env);
 
@@ -504,5 +515,69 @@ describe("cli auth", () => {
     expect(errorCodeOf(refused.body)).toBe("ORIGIN_REFUSED");
 
     await expectNoLeakAfterExit(started, [started.hub.token], []);
+  });
+});
+
+describe("fixture teardown ownership", () => {
+  const never = (): Promise<void> => new Promise(() => undefined);
+
+  it("waits for pipe closure even when an exit code is already set", async () => {
+    let closed = false;
+    const exited = new Promise<void>((settle) => {
+      setTimeout(() => {
+        closed = true;
+        settle();
+      }, 30);
+    });
+
+    const outcome = await reap(
+      [{ child: { exitCode: 0, signalCode: null, kill: () => true }, exited, stopping: false }],
+      { killGraceMs: 500 },
+    );
+
+    expect(closed).toBe(true);
+    expect(outcome).toEqual({ killed: [], leaked: [] });
+  });
+
+  it("bounds a child whose pipes never close and reports it", async () => {
+    const kill = vi.fn(() => true);
+    const startedAt = Date.now();
+
+    const outcome = await reap(
+      [{ child: { exitCode: null, signalCode: null, kill }, exited: never(), stopping: false }],
+      { killGraceMs: 40 },
+    );
+
+    expect(Date.now() - startedAt).toBeLessThan(1_000);
+    expect(kill).toHaveBeenCalledWith("SIGKILL");
+    expect(outcome.killed).toHaveLength(1);
+    expect(outcome.leaked).toHaveLength(1);
+  });
+
+  it("gives a requested stop its grace before killing", async () => {
+    const kill = vi.fn(() => true);
+    const exited = new Promise<void>((settle) => setTimeout(settle, 20));
+
+    const outcome = await reap(
+      [{ child: { exitCode: null, signalCode: null, kill }, exited, stopping: true }],
+      { stopGraceMs: 500, killGraceMs: 500 },
+    );
+
+    expect(kill).not.toHaveBeenCalled();
+    expect(outcome).toEqual({ killed: [], leaked: [] });
+  });
+
+  it("kills a requested stop that outlives its grace, then still waits for close", async () => {
+    const kill = vi.fn(() => true);
+    const exited = new Promise<void>((settle) => setTimeout(settle, 80));
+
+    const outcome = await reap(
+      [{ child: { exitCode: null, signalCode: null, kill }, exited, stopping: true }],
+      { stopGraceMs: 20, killGraceMs: 500 },
+    );
+
+    expect(kill).toHaveBeenCalledWith("SIGKILL");
+    expect(outcome.killed).toHaveLength(1);
+    expect(outcome.leaked).toEqual([]);
   });
 });
