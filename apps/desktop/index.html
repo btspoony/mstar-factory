@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>mstar-factory</title>
+  </head>
+  <body>
+    <main id="app">
+      <p id="hub-status" data-tone="pending">未配置</p>
+      <table id="probe-table">
+        <thead>
+          <tr>
+            <th>探测项</th>
+            <th>版本</th>
+            <th>要求</th>
+            <th>状态</th>
+          </tr>
+        </thead>
+        <tbody></tbody>
+      </table>
+      <p id="probe-error" hidden></p>
+      <button id="refresh" type="button">刷新</button>
+    </main>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

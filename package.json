@@ -5,6 +5,7 @@
   },
   "scripts": {
     "dev": "pnpm --filter @mstar-factory/hub dev",
+    "dev:desktop": "pnpm --filter @mstar-factory/desktop dev",
     "typecheck": "pnpm -r typecheck",
     "test": "pnpm -r test",
     "lint": "oxlint packages apps"

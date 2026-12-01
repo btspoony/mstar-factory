@@ -155,6 +155,11 @@ vite.config.ts.timestamp-*
 .nx/cache
 .nx/workspace-data
 .nx/migrate-runs
+# Desktop shell (A-29): cargo and tauri-build artifacts never land inside a worktree;
+# CARGO_TARGET_DIR (root .envrc) keeps the build in the shared directory.
+apps/desktop/src-tauri/target/
+apps/desktop/src-tauri/gen/
+
 # Morning Star harness: the process root stays local.
 # Tracked results live under .agents/ and .mstarc declares the layout.
 .mstar/
