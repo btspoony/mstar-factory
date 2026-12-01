@@ -1,0 +1,125 @@
+# @mstar-factory/hub
+
+The local Hub process. This package also carries the pinned dsh composition guard and its operator
+command.
+
+## `hub dsh assert`
+
+Proves that one explicit dsh executable matches the factory's pinned composition
+(`0.2.3-alpha.3`, `src/dsh/pin.ts`) for the `headless`, `sdk` and `console` profiles. For each
+profile the guard runs `--dump-config` once, normalizes the tree and compares it against
+`src/dsh/snapshots/`; it then applies the boundary rules in `src/dsh/contract.ts`. A mismatch names
+the offending version, path or row, and starts no profile beyond the dump that produced it. The
+guard never starts a turn and leaves no child process behind.
+
+### Usage
+
+```sh
+hub dsh assert --executable <path> --dsh-home <path> [--node <path>] [--profile <id>] [--json]
+```
+
+| Flag | Required | Meaning |
+|------|----------|---------|
+| `--executable <path>` | yes | Absolute path to `<prefix>/node_modules/@deepseek-ai/dsh/lib/bin.js`. A relative path is a usage error. |
+| `--dsh-home <path>` | yes | Absolute path to an isolated, already created `DSH_HOME`. A relative path is a usage error. |
+| `--node <path>` | no | Absolute path to the Node interpreter. Defaults to the interpreter running the command. |
+| `--profile <id>` | no | One of `headless`, `sdk`, `console`. Omitted runs all three. |
+| `--json` | no | Print the `GuardReport` as one JSON object instead of the human table. |
+
+Only the complete exact version output is accepted: `0.2.3-alpha.3` passes, while
+`0.2.3-alpha.3-evil`, `dsh 0.2.3-alpha.3` and `v0.2.3-alpha.3` fail as a `version` violation. No
+flag takes a token, and no output field carries a credential.
+
+### Isolation
+
+The executable and the home come only from the flags. The guard never resolves `dsh` on `PATH`,
+never loads a dsh configuration from the real home, and never writes outside `--dsh-home`.
+
+- `--executable`, `--dsh-home` and `--node` must be absolute.
+- `--dsh-home` must already exist and be a directory.
+- `--dsh-home` equal to the real home, inside the real home, equal to canonical `~/.dsh`, or inside
+  canonical `~/.dsh` is refused with `TARGET_INVALID: FORBIDDEN_DSH_HOME` before any process runs
+  and before anything is copied. Paths are canonicalized, so a symlink alias of the real home or of
+  `~/.dsh` is refused too.
+- The child environment is the allowlist `PATH=/usr/bin:/bin`, `HOME=<dsh-home>`,
+  `DSH_HOME=<dsh-home>`, `TMPDIR`, and `DSH_TELEMETRY_DISABLED=1`; provider keys are never present.
+- For the console profile the guard copies the factory-owned profile fixtures into
+  `<dsh-home>/profiles/` before the dump. Nothing outside that home is written.
+
+The stored generation is validated before any executable starts. A generation that violates its own
+contract fails at step 0b with a `boundary` violation prefixed `BASELINE:`, and zero process calls.
+
+### Exit codes
+
+| Exit | When | Output |
+|------|------|--------|
+| `0` | Every requested profile passes | Human: `dsh <version> pass <n>/<n> profiles` and one line per profile. JSON: the `GuardReport`. |
+| `0` | `--help` as the only argument | The usage text. |
+| `1` | Any violation: `version`, `launch`, `snapshot`, `boundary` or `snapshot_pin` | Human: one line per violation naming the kind, profile and path or row. JSON: the `GuardReport` with its `violations`. |
+| `2` | Usage error: missing required flag, relative path, unknown profile, unknown flag, repeated flag, positional argument | The usage text with a fixed diagnostic. |
+
+There is no other exit code. The command contacts no Hub.
+
+### Re-pinning the composition (one script, one transaction)
+
+The pin and the snapshots move together. Re-pin in one change:
+
+1. Edit `src/dsh/pin.ts` (`DSH_PIN.version`).
+2. Regenerate and validate. Validate mode runs the Phase 0 must-tests and writes a candidate
+   generation — `headless.json`, `sdk.json`, `console.json` and `sdk-closure.json` — plus
+   `phase0-report.json` under `DSH_PHASE0_OUT`; it never writes `snapshots/`.
+
+   ```sh
+   DSH_PHASE0_EXECUTABLE=<abs>/lib/bin.js \
+   DSH_PHASE0_NODE=<abs>/bin/node \
+   DSH_PHASE0_OUT=<abs evidence dir> \
+     pnpm --filter @mstar-factory/hub exec vite-node --script src/dsh/phase0.ts
+   ```
+
+3. Publish. `--publish` accepts only a `go: true` report with an unconsumed candidate, replaces
+   `snapshots/` as one directory transaction, and consumes the report and candidate:
+
+   ```sh
+   DSH_PHASE0_OUT=<abs evidence dir> \
+     pnpm --filter @mstar-factory/hub exec vite-node --script src/dsh/phase0.ts --publish
+   ```
+
+4. Commit `snapshots/` only after validation exits `0` **and** publish exits `0`. A consumed pair
+   cannot be replayed (`PUBLISH_REFUSED: REPORT_CONSUMED`); a new publish needs a new validate run.
+
+Do not edit `snapshots/` by hand. A stored snapshot whose `$snapshot.pin` differs from
+`DSH_PIN.version` is a `SNAPSHOT_PIN_MISMATCH` violation, and an incomplete directory is
+`SNAPSHOTS_INCOMPLETE: <names>`.
+
+### Snapshots-directory lock
+
+Every read and every publication of `snapshots/` runs under one exclusive per-slot lock. The path is
+derived from the slot, never from the directory's current state or the process environment:
+
+```
+<lock root>/dsh-snapshots-<sha256 of "<realpath of the snapshots parent>/snapshots">.lock
+```
+
+- The lock root is `MSTAR_LOCK_DIR` when that absolute path is set. Otherwise it is
+  `<passwd home>/.cache/mstar`, using `os.userInfo().homedir` — not `HOME` or `TMPDIR`, so processes
+  with different values of those variables still meet on one lock. A relative `MSTAR_LOCK_DIR`
+  fails closed.
+- The parent of `snapshots/` is canonicalized, while the final segment stays the literal
+  `snapshots`. One slot therefore serves `snapshots/` when it is absent, a real directory or a
+  symlink, and every alias of its parent.
+- A parent that cannot be resolved fails closed with
+  `SNAPSHOTS_LOCK_PATH_UNRESOLVED: <cause>`, and nothing is touched.
+- The lock is created atomically with `wx`. A present lock is never inspected, deleted or replaced
+  in-process, and it is released owner-only.
+
+`SNAPSHOTS_LOCKED: <lock path>` means another operation — `hub dsh assert`, a Phase 0 validation or
+a publication — holds the lock. Wait for it to finish, or recover it by hand:
+
+1. Read the recorded pid from the lock file (`{"purpose": …, "pid": …, "owner": …}`).
+2. Confirm that process is gone: `kill -0 <pid>` must report no such process.
+3. Remove the lock file by hand, then re-run the command.
+
+Remove a lock only after `kill -0` confirms the holder is dead; the guard itself never removes one.
+The Phase 0 validation and publication also share an evidence-directory lock under the OS temp
+directory (`mstar-phase0-<sha256 of the canonical evidence dir>.lock`), so validation and
+`--publish` exclude each other.
