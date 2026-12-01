@@ -306,6 +306,36 @@ describe("hub cli", () => {
     );
   });
 
+  it("renders a reported dsh reason without changing the exit code", async () => {
+    const report: ProbeReport = {
+      ok: true,
+      probes: [
+        { id: "node", status: "pass", version: "24.22.3", found: true, required: "24.22.3" },
+        { id: "pnpm", status: "pass", version: "12.21.0", found: true, required: "12.21.0" },
+        { id: "hc", status: "pass", version: "0.1.22", found: true, required: "0.1.22" },
+        {
+          id: "dsh",
+          status: "reported",
+          version: null,
+          found: false,
+          required: null,
+          reason: { code: "NOT_FOUND", message: "dsh not found on PATH" },
+        },
+      ],
+    };
+
+    let raw = "";
+    const code = await cli(["env", "probe"], (text) => {
+      raw += text;
+    }, () => report);
+
+    // dsh never decides `ok`: a missing dsh is still a passing report, and the CLI shows why.
+    expect(code).toBe(0);
+    expect(raw).toContain("dsh");
+    expect(raw).toContain("reported");
+    expect(raw).toContain("NOT_FOUND: dsh not found on PATH");
+  });
+
   it("prints the report object for --json and exits 0 when every judged probe passes", async () => {
     const report: ProbeReport = {
       ok: true,

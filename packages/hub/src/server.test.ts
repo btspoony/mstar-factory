@@ -693,23 +693,64 @@ describe("hub server", () => {
       ],
     };
     // A probe that only settles when the test says so: the route must not hold the loop for it.
-    let settle!: () => void;
-    const slow = new Promise<void>((resolve) => {
-      settle = resolve;
+    let release!: () => void;
+    const stalled = new Promise<void>((resolve) => {
+      release = resolve;
     });
+    barriers.push(release);
+    let entered!: () => void;
+    const started = new Promise<void>((resolve) => {
+      entered = resolve;
+    });
+    let env: Promise<{ status: number; body: unknown }> | undefined;
+    try {
+      const { base } = await startHub(0, undefined, {
+        probeEnv: async () => {
+          entered();
+          await stalled;
+          return report;
+        },
+      });
+
+      env = send(base, "GET", "/env");
+      // Wait for the probe to actually start: ordering the two requests proves nothing on its own.
+      await started;
+      const health = await send(base, "GET", "/health");
+      expect(health.status).toBe(200);
+    } finally {
+      release();
+    }
+    expect((await env).body).toEqual(report);
+  });
+
+  it("serves a burst of /env requests from one probe batch", async () => {
+    const report: ProbeReport = {
+      ok: true,
+      probes: [
+        { id: "node", status: "pass", version: "24.22.3", found: true, required: "24.22.3" },
+        { id: "pnpm", status: "pass", version: "12.21.0", found: true, required: "12.21.0" },
+        { id: "hc", status: "pass", version: "0.1.22", found: true, required: "0.1.22" },
+        { id: "dsh", status: "reported", version: "0.2.2", found: true, required: null },
+      ],
+    };
+    let calls = 0;
     const { base } = await startHub(0, undefined, {
       probeEnv: async () => {
-        await slow;
+        calls += 1;
+        // Long enough for every request in the burst to reach the route while this runs.
+        await new Promise((resolve) => setTimeout(resolve, 300));
         return report;
       },
     });
 
-    const env = send(base, "GET", "/env");
-    const health = await send(base, "GET", "/health");
+    const answers = await Promise.all(Array.from({ length: 5 }, () => send(base, "GET", "/env")));
 
-    expect(health.status).toBe(200);
-    settle();
-    expect((await env).body).toEqual(report);
+    for (const answer of answers) {
+      expect(answer.status).toBe(200);
+      expect(answer.body).toEqual(report);
+    }
+    // Five requests, one batch: the burst cannot spawn four children per request.
+    expect(calls).toBe(1);
   });
 
   it("answers /env with the real probe when no seam is injected", async () => {

@@ -35,6 +35,19 @@ export const MINIMUMS = {
 
 const TIMEOUT_MS = 3000;
 
+/**
+ * Only what a `--version` call needs. The Hub may hold tokens in its own environment; four
+ * external executables (one of them un-pinned) have no business inheriting them.
+ */
+function minimalEnv(): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = {};
+  for (const key of ["PATH", "HOME", "TMPDIR"] as const) {
+    const value = process.env[key];
+    if (value !== undefined) env[key] = value;
+  }
+  return env;
+}
+
 /** Runs one `--version` command and returns its stdout; throws when it cannot start or times out. */
 export type RunCommand = (
   command: string,
@@ -42,8 +55,15 @@ export type RunCommand = (
   env: NodeJS.ProcessEnv,
 ) => string;
 
+// SIGKILL: `--version` has nothing to clean up, and a tool that ignores SIGTERM would otherwise
+// outlive the deadline and pin the caller's promise.
 const execVersion: RunCommand = (command, args, env) =>
-  execFileSync(command, args, { env, timeout: TIMEOUT_MS, encoding: "utf8" });
+  execFileSync(command, args, {
+    env,
+    timeout: TIMEOUT_MS,
+    killSignal: "SIGKILL",
+    encoding: "utf8",
+  });
 
 const execFileAsync = promisify(execFile);
 
@@ -55,16 +75,38 @@ export type RunCommandAsync = (
 ) => Promise<string>;
 
 const execVersionAsync: RunCommandAsync = async (command, args, env) =>
-  (await execFileAsync(command, args, { env, timeout: TIMEOUT_MS, encoding: "utf8" })).stdout;
+  (
+    await execFileAsync(command, args, {
+      env,
+      timeout: TIMEOUT_MS,
+      killSignal: "SIGKILL",
+      encoding: "utf8",
+    })
+  ).stdout;
+
+/** dsh 0.2.3's engines floor: any 24.x from 24.22.3 up, or 26.13.1 and later (no 25.x, no 26.0–26.13.0). */
+const NODE_RANGE = "^24.22.3 || >=26.13.1";
 
 interface TableRow {
   readonly id: ProbeId;
   readonly command: string;
+  /** The floor reported as `required`; `null` for a probe without a verdict. */
   readonly minimum: string | null;
+  /** What a failing version must satisfy, when it is stricter than `>= minimum`. */
+  readonly floor?: string;
+  /** Verdict rule; defaults to `atLeast(parsed, minimum)`. */
+  readonly accepts?: (parsed: Parsed) => boolean;
 }
 
 const TABLE: readonly TableRow[] = [
-  { id: "node", command: "node", minimum: MINIMUMS.node },
+  // Node passes on 24.22.3+ within 24.x, or on 26.13.1+; `>=` alone would pass 25.x.
+  {
+    id: "node",
+    command: "node",
+    minimum: MINIMUMS.node,
+    floor: NODE_RANGE,
+    accepts: (parsed) => atLeast(parsed, parsed.parts[0] === 24 ? MINIMUMS.node : "26.13.1"),
+  },
   { id: "pnpm", command: "pnpm", minimum: MINIMUMS.pnpm },
   { id: "hc", command: "hc", minimum: MINIMUMS.hc },
   { id: "dsh", command: "dsh", minimum: null },
@@ -96,8 +138,10 @@ function atLeast({ parts }: Parsed, minimum: string): boolean {
   return parts[2] >= patch;
 }
 
-/** A launch that produced no output: the binary is missing, or it did not exit in time. */
-type LaunchFailure = "NOT_FOUND" | "TIMEOUT";
+/** A launch that produced no output: the binary could not start, or it did not exit in time. */
+type LaunchFailure =
+  | { readonly kind: "NOT_FOUND"; readonly detail: string }
+  | { readonly kind: "TIMEOUT" };
 
 interface Launch {
   readonly stdout: string | null;
@@ -115,11 +159,17 @@ function stdoutOf(error: unknown): string | null {
   return typeof stdout === "string" ? stdout : null;
 }
 
+/**
+ * A failed launch is one of three things. Deadline expiry is Node's own `ETIMEDOUT`, or the
+ * `killed` flag `execFile` sets when it terminated the child. Any string `code` is a spawn-time
+ * errno (`ENOENT`, `EACCES`, `E2BIG`, …): the command never ran, whatever the errno. Anything else
+ * is a child that ran and exited non-zero, which may still have printed a version.
+ */
 function launchFailureOf(error: unknown): LaunchFailure | null {
   const code = field(error, "code");
-  if (code === "ENOENT") return "NOT_FOUND";
-  if (code === "ETIMEDOUT" || field(error, "signal") === "SIGTERM") return "TIMEOUT";
-  return null; // it ran, but exited non-zero
+  if (code === "ETIMEDOUT" || field(error, "killed") === true) return { kind: "TIMEOUT" };
+  if (typeof code === "string") return { kind: "NOT_FOUND", detail: code };
+  return null;
 }
 
 function launch(run: RunCommand, command: string, env: NodeJS.ProcessEnv): Launch {
@@ -148,23 +198,37 @@ function failed(
   return { id, status: "fail", version, found, required, reason };
 }
 
-function notFound(id: ProbeId, minimum: string): ProbeReason {
-  return { code: "NOT_FOUND", message: `${id} not found on PATH; >= ${minimum} required` };
+function notFound(id: ProbeId, detail: string, minimum: string | null): ProbeReason {
+  const suffix = minimum === null ? "" : `; >= ${minimum} required`;
+  return {
+    code: "NOT_FOUND",
+    message:
+      detail === "ENOENT"
+        ? `${id} not found on PATH${suffix}`
+        : `${id} could not be started (${detail})${suffix}`,
+  };
 }
 
 function timedOut(id: ProbeId): ProbeReason {
   return { code: "TIMEOUT", message: `${id} --version did not exit within ${TIMEOUT_MS / 1000} s` };
 }
 
-function unparsable(id: ProbeId, minimum: string): ProbeReason {
+function unparsable(id: ProbeId, minimum: string | null): ProbeReason {
+  const suffix = minimum === null ? "" : `; >= ${minimum} required`;
   return {
     code: "VERSION_UNPARSABLE",
-    message: `could not read a version from \`${id} --version\`; >= ${minimum} required`,
+    message: `could not read a version from \`${id} --version\`${suffix}`,
   };
 }
 
-function tooLow(id: ProbeId, version: string, minimum: string): ProbeReason {
-  return { code: "VERSION_TOO_LOW", message: `${id} ${version} is below >= ${minimum}` };
+function tooLow(id: ProbeId, version: string, minimum: string, floor: string | undefined): ProbeReason {
+  return {
+    code: "VERSION_TOO_LOW",
+    message:
+      floor === undefined
+        ? `${id} ${version} is below >= ${minimum}`
+        : `${id} ${version} is outside ${floor}`,
+  };
 }
 
 /** Async twin of `launch`; the same `launchResult` reading decides what a rejection means. */
@@ -180,26 +244,35 @@ async function launchAsync(
   }
 }
 
-function judge({ id, minimum }: TableRow, { stdout, failure }: Launch): Probe {
+function judge({ id, minimum, floor, accepts }: TableRow, { stdout, failure }: Launch): Probe {
   const parsed = stdout === null ? null : parseVersion(stdout);
 
   if (minimum === null) {
-    // dsh has no verdict yet: report whatever it printed, never fail the report.
+    // dsh has no verdict yet: report whatever it printed, never fail the report — but say why
+    // when nothing usable came back.
     const reported: Probe = {
       id,
       status: "reported",
       version: parsed?.version ?? null,
-      found: failure !== "NOT_FOUND",
+      // A timed-out child did start; only a launch failure means it never ran.
+      found: failure?.kind !== "NOT_FOUND",
       required: null,
     };
-    return failure === "TIMEOUT" ? { ...reported, reason: timedOut(id) } : reported;
+    if (failure?.kind === "TIMEOUT") return { ...reported, reason: timedOut(id) };
+    if (failure?.kind === "NOT_FOUND") {
+      return { ...reported, reason: notFound(id, failure.detail, null) };
+    }
+    if (parsed === null) return { ...reported, reason: unparsable(id, null) };
+    return reported;
   }
 
-  if (failure === "TIMEOUT") return failed(id, minimum, timedOut(id), null, true);
-  if (failure === "NOT_FOUND") return failed(id, minimum, notFound(id, minimum), null, false);
+  if (failure?.kind === "TIMEOUT") return failed(id, minimum, timedOut(id), null, true);
+  if (failure?.kind === "NOT_FOUND") {
+    return failed(id, minimum, notFound(id, failure.detail, minimum), null, false);
+  }
   if (parsed === null) return failed(id, minimum, unparsable(id, minimum));
-  if (!atLeast(parsed, minimum)) {
-    return failed(id, minimum, tooLow(id, parsed.version, minimum), parsed.version);
+  if (!(accepts?.(parsed) ?? atLeast(parsed, minimum))) {
+    return failed(id, minimum, tooLow(id, parsed.version, minimum, floor), parsed.version);
   }
   return { id, status: "pass", version: parsed.version, found: true, required: minimum };
 }
@@ -210,7 +283,7 @@ function judge({ id, minimum }: TableRow, { stdout, failure }: Launch): Probe {
  */
 export function probeEnvironment(
   run: RunCommand = execVersion,
-  env: NodeJS.ProcessEnv = process.env,
+  env: NodeJS.ProcessEnv = minimalEnv(),
 ): ProbeReport {
   const probes = TABLE.map((row) => judge(row, launch(run, row.command, env)));
   return { ok: probes.every((probe) => probe.status !== "fail"), probes };
@@ -222,7 +295,7 @@ export function probeEnvironment(
  */
 export async function probeEnvironmentAsync(
   run: RunCommandAsync = execVersionAsync,
-  env: NodeJS.ProcessEnv = process.env,
+  env: NodeJS.ProcessEnv = minimalEnv(),
 ): Promise<ProbeReport> {
   const probes = await Promise.all(
     TABLE.map(async (row) => judge(row, await launchAsync(run, row.command, env))),

@@ -29,6 +29,25 @@ function probe(report: ProbeReport, id: string) {
   return found;
 }
 
+/**
+ * A `dsh` on a private PATH that ignores SIGTERM and would outlive the deadline: only SIGKILL ends
+ * it, so both runners prove the deadline is enforced rather than merely signalled.
+ */
+async function withStalledDsh<T>(body: (dir: string) => Promise<T> | T): Promise<T> {
+  const dir = await mkdtemp(join(tmpdir(), "mstar-probe-stall-"));
+  try {
+    // The shell ignores SIGTERM; its short-lived sleeps leave no long orphan behind SIGKILL.
+    await writeFile(
+      join(dir, "dsh"),
+      "#!/bin/sh\ntrap '' TERM\nwhile :; do /bin/sleep 0.2; done\n",
+    );
+    await chmod(join(dir, "dsh"), 0o755);
+    return await body(dir);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+}
+
 describe("probeEnvironment", () => {
   it("passes node, pnpm and hc and reports dsh without a verdict", () => {
     const { run } = runner(ALL_PRESENT);
@@ -100,6 +119,32 @@ describe("probeEnvironment", () => {
     expect(probe(report, "node").reason?.code).toBe("VERSION_TOO_LOW");
   });
 
+  it("judges node against the engines range, not a plain floor", () => {
+    // `^24.22.3 || >=26.13.1`: 25.x and 26.0–26.13.0 are outside the range.
+    for (const [version, status] of [
+      ["24.22.3", "pass"],
+      ["24.30.0", "pass"],
+      ["25.4.0", "fail"],
+      ["26.13.0", "fail"],
+      ["26.13.1", "pass"],
+      ["27.0.0", "pass"],
+    ] as const) {
+      const { run } = runner({ ...ALL_PRESENT, node: `v${version}\n` });
+      const report = probeEnvironment(run, {});
+      expect({ version, status: probe(report, "node").status }).toEqual({ version, status });
+    }
+  });
+
+  it("names the whole engines range when node is outside it", () => {
+    const { run } = runner({ ...ALL_PRESENT, node: "v25.4.0\n" });
+    const report = probeEnvironment(run, {});
+
+    expect(probe(report, "node").reason).toEqual({
+      code: "VERSION_TOO_LOW",
+      message: "node 25.4.0 is outside ^24.22.3 || >=26.13.1",
+    });
+  });
+
   it("fails unparsable output without throwing", () => {
     const { run } = runner({ ...ALL_PRESENT, pnpm: "something went wrong\n" });
     const report = probeEnvironment(run, {});
@@ -137,7 +182,7 @@ describe("probeEnvironment", () => {
     expect(probe(report, "hc").found).toBe(true);
   });
 
-  it("reports a timed-out dsh as found with its timeout reason", () => {
+  it("reports a timed-out dsh as found with its timeout reason, without failing the report", () => {
     const run = (command: string): string => {
       if (command === "dsh") {
         throw Object.assign(new Error("spawnSync etimedout"), { code: "ETIMEDOUT" });
@@ -154,6 +199,71 @@ describe("probeEnvironment", () => {
       required: null,
       reason: { code: "TIMEOUT", message: "dsh --version did not exit within 3 s" },
     });
+    // dsh carries a reason; it still never decides `ok`.
+    expect(report.ok).toBe(true);
+  });
+
+  it("treats a launch failure other than ENOENT as not found, never as garbage output", () => {
+    const run = (command: string): string => {
+      if (command === "hc") throw Object.assign(new Error("spawnSync EACCES"), { code: "EACCES" });
+      return ALL_PRESENT[command as keyof typeof ALL_PRESENT];
+    };
+    const report = probeEnvironment(run, {});
+
+    expect(probe(report, "hc")).toEqual({
+      id: "hc",
+      status: "fail",
+      version: null,
+      found: false,
+      required: MINIMUMS.hc,
+      reason: {
+        code: "NOT_FOUND",
+        message: `hc could not be started (EACCES); >= ${MINIMUMS.hc} required`,
+      },
+    });
+  });
+
+  it("keeps found true for a tool that ran and printed something unusable", () => {
+    const { run } = runner({ ...ALL_PRESENT, hc: "no version here\n" });
+    const report = probeEnvironment(run, {});
+
+    expect(probe(report, "hc").found).toBe(true);
+    expect(probe(report, "hc").reason?.code).toBe("VERSION_UNPARSABLE");
+  });
+
+  it("gives an unavailable dsh its applicable reason", () => {
+    const missing = probeEnvironment(runner({ ...ALL_PRESENT, dsh: "0.2.2-rc.5\n" }).run, {});
+    expect(probe(missing, "dsh").reason).toBeUndefined();
+
+    const notFoundReport = probeEnvironment(undefined, { PATH: "/nonexistent-mstar-probe" });
+    expect(probe(notFoundReport, "dsh").reason?.code).toBe("NOT_FOUND");
+
+    const unparsableReport = probeEnvironment(runner({ ...ALL_PRESENT, dsh: "???\n" }).run, {});
+    expect(probe(unparsableReport, "dsh").reason?.code).toBe("VERSION_UNPARSABLE");
+  });
+
+  it("hands the child only a minimal environment by default", () => {
+    // Copy each env as the runner sees it: the probe hands every call the same object.
+    const seen: NodeJS.ProcessEnv[] = [];
+    const run = (command: string, _args: readonly string[], env: NodeJS.ProcessEnv): string => {
+      seen.push({ ...env });
+      return ALL_PRESENT[command as keyof typeof ALL_PRESENT] ?? "";
+    };
+
+    const before = process.env["MSTAR_PROBE_SECRET"];
+    process.env["MSTAR_PROBE_SECRET"] = "do-not-inherit";
+    try {
+      probeEnvironment(run);
+    } finally {
+      if (before === undefined) delete process.env["MSTAR_PROBE_SECRET"];
+      else process.env["MSTAR_PROBE_SECRET"] = before;
+    }
+
+    expect(seen).toHaveLength(4);
+    for (const env of seen) {
+      expect(env["MSTAR_PROBE_SECRET"]).toBeUndefined();
+      expect(env["PATH"]).toBe(process.env["PATH"]);
+    }
   });
 
   it("reports the same verdicts when the runner answers asynchronously", async () => {
@@ -170,13 +280,7 @@ describe("probeEnvironment", () => {
   it("keeps the event loop running while the real runner waits on a stalled tool", async () => {
     // PATH is only this directory, so the three judged tools fail fast and `dsh` outlives its
     // timeout: the probe spends ~3 s waiting on a child process instead of on the loop.
-    const dir = await mkdtemp(join(tmpdir(), "mstar-probe-stall-"));
-    try {
-      const stalled = join(dir, "dsh");
-      // `exec` so the signal reaches the sleep process itself, not a shell holding its pipe.
-      await writeFile(stalled, "#!/bin/sh\nexec /bin/sleep 5\n");
-      await chmod(stalled, 0o755);
-
+    await withStalledDsh(async (dir) => {
       let ticks = 0;
       const ticker = setInterval(() => {
         ticks += 1;
@@ -191,9 +295,23 @@ describe("probeEnvironment", () => {
       }
       // ~60 ticks fit in the 3 s the stall lasted; a blocking runner would give none.
       expect(ticks).toBeGreaterThan(10);
-    } finally {
-      await rm(dir, { recursive: true, force: true });
-    }
+    });
+  });
+
+  it("bounds the sync runner on a child that ignores SIGTERM", () => {
+    // The CLI's shipped path: `execFileSync` must return at its deadline, not when the child
+    // finally cooperates. The fixture ignores SIGTERM, so only SIGKILL ends it.
+    return withStalledDsh((dir) => {
+      const started = Date.now();
+      const report = probeEnvironment(undefined, { PATH: dir });
+      const elapsed = Date.now() - started;
+
+      expect(probe(report, "dsh").reason?.code).toBe("TIMEOUT");
+      expect(probe(report, "dsh").found).toBe(true);
+      expect(report.probes).toHaveLength(4);
+      // The 3 s deadline plus process teardown; nowhere near the child's own 30 s.
+      expect(elapsed).toBeLessThan(10_000);
+    });
   });
 
   it("reads an asynchronous rejection the same way as a synchronous one", async () => {
@@ -203,7 +321,7 @@ describe("probeEnvironment", () => {
       }
       if (command === "dsh") {
         // `execFile` reports a timeout as a killed child, not as `ETIMEDOUT`.
-        throw Object.assign(new Error("spawn dsh"), { code: null, killed: true, signal: "SIGTERM" });
+        throw Object.assign(new Error("spawn dsh"), { code: null, killed: true, signal: "SIGKILL" });
       }
       return ALL_PRESENT[command as keyof typeof ALL_PRESENT];
     }, {});
@@ -213,6 +331,24 @@ describe("probeEnvironment", () => {
     expect(probe(report, "hc").found).toBe(false);
     expect(probe(report, "dsh").found).toBe(true);
     expect(probe(report, "dsh").reason?.code).toBe("TIMEOUT");
+  });
+
+  it("does not read a plain SIGTERM exit as a timeout", async () => {
+    // Killed by someone else's signal, but the child printed a version first: it ran and passed.
+    const report = await probeEnvironmentAsync(async (command) => {
+      if (command === "hc") {
+        throw Object.assign(new Error("killed"), {
+          code: null,
+          killed: false,
+          signal: "SIGTERM",
+          stdout: "hc 0.1.22\n",
+        });
+      }
+      return ALL_PRESENT[command as keyof typeof ALL_PRESENT];
+    }, {});
+
+    expect(probe(report, "hc").status).toBe("pass");
+    expect(probe(report, "hc").version).toBe("0.1.22");
   });
 
   it("finds nothing when PATH is empty, yet returns four entries", () => {
@@ -228,6 +364,7 @@ describe("probeEnvironment", () => {
       version: null,
       found: false,
       required: null,
+      reason: { code: "NOT_FOUND", message: "dsh not found on PATH" },
     });
     for (const id of ["node", "pnpm", "hc"] as const) {
       expect(probe(report, id).reason?.code).toBe("NOT_FOUND");

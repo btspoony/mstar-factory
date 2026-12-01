@@ -327,6 +327,7 @@ function failLanding(
 async function handle(
   deps: HubDeps,
   pending: Map<string, PendingLanding>,
+  probeOnce: () => Promise<ProbeReport>,
   req: IncomingMessage,
   res: ServerResponse,
 ): Promise<void> {
@@ -340,7 +341,7 @@ async function handle(
   }
 
   if (method === "GET" && pathname === "/env") {
-    json(res, 200, await (deps.probeEnv ?? probeEnvironmentAsync)());
+    json(res, 200, await probeOnce());
     return;
   }
 
@@ -497,6 +498,20 @@ export function startServer(input: { port: number; deps: HubDeps }): Promise<Ser
   let escalate: (() => void) | undefined;
   let closing = false;
 
+  /**
+   * One probe batch at a time: a concurrent `GET /env` joins the batch already running instead of
+   * spawning four more children. A finished batch keeps no result, so the next request probes again.
+   */
+  let probing: Promise<ProbeReport> | undefined;
+  const probeOnce = (): Promise<ProbeReport> => {
+    probing ??= Promise.resolve()
+      .then(() => (deps.probeEnv ?? probeEnvironmentAsync)())
+      .finally(() => {
+        probing = undefined;
+      });
+    return probing;
+  };
+
   const track = (res: ServerResponse): void => {
     writing.add(res);
     const done = (): void => {
@@ -550,7 +565,7 @@ export function startServer(input: { port: number; deps: HubDeps }): Promise<Ser
       reject(res, OWN_STATUS.shutdown, "SHUTTING_DOWN", "the hub is shutting down");
       return;
     }
-    const work = handle(deps, pending, req, res).catch((cause: unknown) => {
+    const work = handle(deps, pending, probeOnce, req, res).catch((cause: unknown) => {
       // No DomainError code describes a bug in this process; it is not a mapped refusal, and its
       // text may carry internals, so it stays on stderr.
       console.error(cause);
