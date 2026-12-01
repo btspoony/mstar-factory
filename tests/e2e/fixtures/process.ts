@@ -199,25 +199,30 @@ const KILL_GRACE_MS = 5_000;
 export async function runCli(
   args: readonly string[],
   env: NodeJS.ProcessEnv,
-  options: { readonly timeoutMs?: number } = {},
+  options: { readonly timeoutMs?: number; readonly interpreter?: string } = {},
 ): Promise<CliResult> {
-  const child = spawn(process.execPath, [join(HUB_DIR, "src", "cli.ts"), ...args], {
+  const child = spawn(options.interpreter ?? process.execPath, [join(HUB_DIR, "src", "cli.ts"), ...args], {
     cwd: HUB_DIR,
     env,
     stdio: ["ignore", "pipe", "pipe"],
   });
-  const pid = child.pid;
-  if (pid === undefined) throw new Error("cli: spawn returned no pid");
   const stdout: Buffer[] = [];
   const stderr: Buffer[] = [];
-  child.stdout!.on("data", (chunk: Buffer) => stdout.push(chunk));
-  child.stderr!.on("data", (chunk: Buffer) => stderr.push(chunk));
-  const closed = new Promise<Exit>((settle, fail) => {
-    child.once("error", fail);
+  // The lifecycle signal is `close` only: it is the one proof the pipes are drained. Every
+  // asynchronous child error is owned from the start, so a spawn failure rejects this call and a
+  // later signalling error can never become an unhandled event or pass for a closed pipe.
+  const closed = new Promise<Exit>((settle) => {
     child.once("close", (code, signal) => settle({ code, signal }));
   });
-  // The caller inspects this run's own captures, so the shared summary stays empty and clean.
-  tracked.push({ child, pid, exited: closed, output: () => "", leaksBearer: () => false, stopping: false });
+  let childError: Error | undefined;
+  const errored = new Promise<void>((settle) => {
+    child.on("error", (cause: Error) => {
+      childError ??= cause;
+      settle();
+    });
+  });
+  child.stdout?.on("data", (chunk: Buffer) => stdout.push(chunk));
+  child.stderr?.on("data", (chunk: Buffer) => stderr.push(chunk));
 
   const result = (exit: Exit, timedOut: boolean): CliResult => ({
     exitCode: exit.code,
@@ -226,6 +231,16 @@ export async function runCli(
     stderr: Buffer.concat(stderr),
     timedOut,
   });
+
+  const pid = child.pid;
+  if (pid === undefined) {
+    // No process was created, so the owned error event is this call's outcome.
+    await Promise.race([errored, closed]);
+    if (childError !== undefined) throw childError;
+    return result(await closed, false);
+  }
+  // The caller inspects this run's own captures, so the shared summary stays empty and clean.
+  tracked.push({ child, pid, exited: closed, output: () => "", leaksBearer: () => false, stopping: false });
 
   let deadline: NodeJS.Timeout | undefined;
   const timedOut = new Promise<"timeout">((settle) => {
@@ -239,21 +254,10 @@ export async function runCli(
   }
   if (outcome !== "timeout") return result(outcome, false);
 
-  child.kill("SIGKILL");
-  let grace: NodeJS.Timeout | undefined;
-  const killed = new Promise<"unclosed">((settle) => {
-    grace = setTimeout(() => settle("unclosed"), KILL_GRACE_MS);
-  });
-  let killedOutcome: Exit | "unclosed";
-  try {
-    killedOutcome = await Promise.race([closed, killed]);
-  } finally {
-    clearTimeout(grace);
-  }
-  if (killedOutcome === "unclosed") {
-    throw new Error(`cli process ${pid} did not close after SIGKILL`);
-  }
-  return result(killedOutcome, true);
+  // The same bounded teardown `cleanupHubs` uses: kill, then wait on `close`, never on `exit`.
+  const teardown = await reap([{ child, exited: closed, stopping: false }]);
+  if (teardown.leaked.length > 0) throw new Error(`cli process ${pid} did not close after SIGKILL`);
+  return result(await closed, true);
 }
 
 /** The token the Hub wrote at start; read after readiness, never assumed. */
@@ -373,17 +377,68 @@ export async function startHub(
   };
 }
 
-/** Resolves `true` when `settled` finishes within `ms`; the timer is always cleared. */
+/** Resolves `true` only when `settled` finishes within `ms` and did not reject: a rejection is a
+ * bounded failure to report, never proof that the pipes drained. The timer is always cleared. */
 async function settledWithin(settled: Promise<unknown>, ms: number): Promise<boolean> {
   let timer: NodeJS.Timeout | undefined;
   const deadline = new Promise<boolean>((resolve) => {
     timer = setTimeout(resolve, ms, false);
   });
   try {
-    return await Promise.race([settled.then(() => true), deadline]);
+    return await Promise.race([settled.then(() => true, () => false), deadline]);
   } finally {
     clearTimeout(timer);
   }
+}
+
+/** What `reap` needs from one tracked child; a real `ChildProcess` fits it. */
+export interface Reapable {
+  readonly child: {
+    readonly exitCode: number | null;
+    readonly signalCode: NodeJS.Signals | null;
+    kill(signal: NodeJS.Signals): boolean;
+  };
+  /** Settles on `close` (pipes drained), never on `exit`. */
+  readonly exited: Promise<unknown>;
+  readonly stopping: boolean;
+}
+
+/** How long a reap may wait; exported so a regression can bound it. */
+export interface ReapBudget {
+  readonly stopGraceMs?: number;
+  readonly killGraceMs?: number;
+}
+
+/** What one reap produced: entries it had to kill, and entries whose pipes it could not drain. */
+export interface ReapOutcome {
+  readonly killed: Reapable[];
+  readonly leaked: Reapable[];
+}
+
+/**
+ * The one bounded teardown used by the CLI deadline and the file's `afterEach`: a requested stop
+ * gets its grace, anything still running is killed, and every entry is then awaited on `close` —
+ * an exit or signal code alone never proves the pipes are drained.
+ */
+export async function reap(
+  entries: readonly Reapable[],
+  budget: ReapBudget = {},
+): Promise<ReapOutcome> {
+  const stopGraceMs = budget.stopGraceMs ?? STOP_GRACE_MS;
+  const killGraceMs = budget.killGraceMs ?? KILL_GRACE_MS;
+  const killed: Reapable[] = [];
+  const leaked: Reapable[] = [];
+  for (const entry of entries) {
+    const running = entry.child.exitCode === null && entry.child.signalCode === null;
+    if (running && entry.stopping && (await settledWithin(entry.exited, stopGraceMs))) continue;
+    // The grace wait yields: the child may have exited without closing its pipes. Recheck status
+    // before signalling, and count only a signal the child's kill actually accepted.
+    if (entry.child.exitCode === null && entry.child.signalCode === null) {
+      if (entry.child.kill("SIGKILL")) killed.push(entry);
+    }
+    if (!(await settledWithin(entry.exited, killGraceMs))) leaked.push(entry);
+  }
+  return { killed, leaked };
 }
 
 /**
@@ -394,19 +449,15 @@ async function settledWithin(settled: Promise<unknown>, ms: number): Promise<boo
  */
 export async function cleanupHubs(context: TestContext): Promise<void> {
   const started = tracked.splice(0);
-  const leaked: Tracked[] = [];
-  for (const hub of started) {
-    if (hub.child.exitCode !== null || hub.child.signalCode !== null) continue;
-    if (hub.stopping && (await settledWithin(hub.exited, STOP_GRACE_MS))) continue;
-    hub.child.kill("SIGKILL");
-    await hub.exited;
-    leaked.push(hub);
-  }
-  if (context.task.result?.state === "fail" || leaked.length > 0) {
+  // The same bounded, close-based teardown as the CLI deadline: an exit code is not drain proof.
+  // A child this hook had to kill was not stopped by its test, so it is still a leak to report.
+  const teardown = await reap(started);
+  const reported = new Set<Reapable>([...teardown.killed, ...teardown.leaked]);
+  if (context.task.result?.state === "fail" || reported.size > 0) {
     for (const hub of started) console.error(`--- hub ${hub.child.pid} ---\n${hub.output()}`);
   }
-  if (leaked.length > 0) {
-    const pids = leaked.map((hub) => hub.child.pid).join(", ");
+  if (reported.size > 0) {
+    const pids = started.filter((hub) => reported.has(hub)).map((hub) => hub.child.pid).join(", ");
     throw new Error(`hub process(es) still running after the test: ${pids}`);
   }
 }
