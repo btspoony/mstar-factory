@@ -17,6 +17,9 @@ import { createStore } from "./store.js";
 
 const execFileAsync = promisify(execFile);
 
+/** The bearer every in-process Hub is started with; the refusal cases replace or drop it. */
+const TEST_TOKEN = "hub-test-token";
+
 const repos: string[] = [];
 const stateDirs: string[] = [];
 const dbs: LeaseDb[] = [];
@@ -135,6 +138,7 @@ async function startHub(port = 0, db?: LeaseDb, extra: Partial<HubDeps> = {}): P
   const deps: HubDeps = {
     store: createStore(),
     bus: createBus(),
+    token: TEST_TOKEN,
     db: db ?? (await newDb()),
     slotCap: 3,
     ttlMs: 60_000,
@@ -152,7 +156,9 @@ async function send(
   method: "GET" | "POST",
   path: string,
   body?: unknown,
+  auth: { readonly token?: string | null; readonly origin?: string } = {},
 ): Promise<{ status: number; body: unknown }> {
+  const token = auth.token === undefined ? TEST_TOKEN : auth.token;
   const response = await fetch(`${base}${path}`, {
     method,
     // One connection per request: a pooled keep-alive socket can outlive the server that issued
@@ -160,6 +166,8 @@ async function send(
     headers: {
       connection: "close",
       ...(body === undefined ? {} : { "content-type": "application/json" }),
+      ...(token === null ? {} : { authorization: `Bearer ${token}` }),
+      ...(auth.origin === undefined ? {} : { origin: auth.origin }),
     },
     ...(body === undefined ? {} : { body: JSON.stringify(body) }),
   });
@@ -896,7 +904,14 @@ describe("hub server", () => {
     await expect(
       startServer({
         port: server.port,
-        deps: { store: createStore(), bus: createBus(), db: await newDb(), slotCap: 3, ttlMs: 60_000 },
+        deps: {
+          store: createStore(),
+          bus: createBus(),
+          token: TEST_TOKEN,
+          db: await newDb(),
+          slotCap: 3,
+          ttlMs: 60_000,
+        },
       }),
     ).rejects.toThrow("HUB_PORT_OCCUPIED");
 
@@ -1001,6 +1016,7 @@ describe("hub server", () => {
       await new Promise<void>((settle) => socket.connect(server.port, "127.0.0.1", settle));
       socket.write(
         "POST /factories HTTP/1.1\r\nhost: 127.0.0.1\r\nconnection: keep-alive\r\n" +
+          `authorization: Bearer ${TEST_TOKEN}\r\n` +
           "content-type: application/json\r\ncontent-length: 100\r\n\r\n{",
       );
       await new Promise((settle) => setTimeout(settle, 20));
@@ -1154,6 +1170,7 @@ describe("hub server", () => {
     await new Promise<void>((settle) => socket.connect(server.port, "127.0.0.1", settle));
     socket.write(
       `POST /factories/${factory.id}/cells HTTP/1.1\r\nhost: 127.0.0.1\r\n` +
+        `authorization: Bearer ${TEST_TOKEN}\r\n` +
         `content-type: application/json\r\nconnection: close\r\n` +
         `content-length: ${Buffer.byteLength(payload)}\r\n\r\n`,
     );
@@ -1186,5 +1203,79 @@ describe("hub server", () => {
     await server.close();
 
     expect(existsSync(worktreePathFor(repo, factory.id, cell.id))).toBe(true);
+  });
+});
+
+describe("hub http auth", () => {
+  it("gates all three mutating routes on the bearer", async () => {
+    const { base } = await startHub();
+    const factory = await createFactory(base);
+
+    for (const path of [
+      "/factories",
+      `/factories/${factory.id}/cells`,
+      `/factories/${factory.id}/cells/c1/retry`,
+    ]) {
+      const refused = await send(base, "POST", path, { name: "factory-1" }, { token: null });
+
+      expect(refused.status).toBe(401);
+      expect(anErrorBody(refused.body)).toEqual({ code: "UNAUTHORIZED", details: {} });
+    }
+  });
+
+  it("answers a wrong token with the identical body a missing one gets", async () => {
+    const { base } = await startHub();
+
+    const missing = await send(base, "POST", "/factories", { name: "factory-1" }, { token: null });
+    const wrong = await send(
+      base,
+      "POST",
+      "/factories",
+      { name: "factory-1" },
+      { token: "not-the-token" },
+    );
+
+    expect(wrong.status).toBe(401);
+    expect(wrong.body).toEqual(missing.body);
+  });
+
+  it("refuses a foreign origin even with the right bearer", async () => {
+    const { base } = await startHub();
+
+    for (const origin of ["http://evil.example", "null"]) {
+      const refused = await send(base, "POST", "/factories", { name: "factory-1" }, { origin });
+
+      expect(refused.status).toBe(403);
+      expect(anErrorBody(refused.body)).toEqual({ code: "ORIGIN_REFUSED", details: {} });
+    }
+  });
+
+  it("accepts an allowlisted origin with the bearer", async () => {
+    const { base } = await startHub();
+
+    const created = await send(base, "POST", "/factories", { name: "factory-1" }, {
+      origin: "http://localhost:4270",
+    });
+
+    expect(created.status).toBe(201);
+    expect(aFactoryBody(created.body).name).toBe("factory-1");
+  });
+
+  it("leaves the read routes open", async () => {
+    const { base } = await startHub();
+
+    for (const path of ["/health", "/status", "/env"]) {
+      expect((await send(base, "GET", path, undefined, { token: null })).status).toBe(200);
+    }
+  });
+
+  it("refuses an unauthenticated POST before it reads the body or touches the store", async () => {
+    const { base, deps } = await startHub();
+
+    // An array body is refused as not-an-object once read; 401 proves the gate ran first.
+    const refused = await send(base, "POST", "/factories", [], { token: null });
+
+    expect(anErrorBody(refused.body).code).toBe("UNAUTHORIZED");
+    expect(deps.store.listFactories()).toEqual([]);
   });
 });

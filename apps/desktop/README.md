@@ -40,19 +40,28 @@ must see the **same absolute** `MSTAR_HUB_STATE_DIR`; the shell reads
 export MSTAR_HUB_STATE_DIR="$HOME/.mstar/hub"   # absolute, for both processes
 ```
 
-The two sides disagree whenever the value is not one shared absolute path, but
-not in the same way. When the variable is unset, the Hub falls back to
-`<its cwd>/.mstar/hub` (the `??` default in `packages/hub/src/dev.ts`); when it
-is set but relative, the Hub uses that value as given — no fallback — and
-resolves it against its own cwd, so the Hub starts. An explicitly empty value
-is not a fallback either: `openLeaseDb("")` calls `mkdirSync("")`, which throws
-`ENOENT`, so the Hub does not start at all. The desktop reads all three the
-same way, as unconfigured: it refuses to resolve the value against its own
-working directory, which is no contract for a GUI process (A-28). With the
-variable unset or relative the Hub still runs and serves probes, so the window
-shows "未配置" while the Hub is up; with an empty value the Hub is down too.
-Recovery is the export above: one absolute directory, identical for the Hub and
-the desktop.
+The Hub has no default. At every start it takes `MSTAR_HUB_STATE_DIR` as given
+and refuses to run when the value is unset, empty, or not an absolute path:
+
+```text
+hub: HUB_STATE_DIR_INVALID: MSTAR_HUB_STATE_DIR must be an absolute path, got "..."
+```
+
+(exit 1, the same startup-error path as an occupied port). Before it opens the
+lease DB it creates the directory `0700`, or tightens an existing one to `0700`.
+It then generates a fresh 32-byte token and publishes
+`$MSTAR_HUB_STATE_DIR/hub.token` only after the listener has bound: the file
+mode is set to `0600` before any new byte lands, an existing permissive file
+included, so a start that fails on an occupied port leaves a running Hub's token
+exactly as it was. The startup line names the state directory and never the
+token. Every mutating HTTP request — `POST /factories`,
+`POST /factories/:id/cells`, `POST …/retry` — then needs
+`Authorization: Bearer <token>`, and the read routes (`/health`, `/status`,
+`/env`) stay open. Restarting the Hub is how a token is revoked.
+
+The desktop reads the same file and refuses to guess a directory of its own.
+While the variable is unset it shows "未配置" and no Hub is running; with one
+absolute directory exported for both processes the token matches.
 
 ## Commands
 

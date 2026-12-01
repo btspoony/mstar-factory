@@ -2,7 +2,8 @@ import { existsSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import type { FactoryId } from "../../packages/node/src/domain/index.js";
-import { http, startHub, type InProcessHub } from "./fixtures/hub.js";
+import { authedRequest } from "./fixtures/http.js";
+import { startHub, type InProcessHub } from "./fixtures/hub.js";
 import { listLeases, listMounts, type CellId } from "./fixtures/lease.js";
 import { git, makeRepo, type TempRepo } from "./fixtures/repo.js";
 
@@ -50,8 +51,8 @@ async function setup(options: { readonly slotCap?: number } = {}): Promise<{
   return { hub: started, temp: repo };
 }
 
-async function createFactory(base: string): Promise<FactoryBody> {
-  const created = await http(base, "POST", "/factories", { name: "e2e" });
+async function createFactory(hub: InProcessHub): Promise<FactoryBody> {
+  const created = await authedRequest(hub.base, "POST", "/factories", hub.token, { name: "e2e" });
   expect(created.status).toBe(201);
   return created.body as FactoryBody;
 }
@@ -76,10 +77,10 @@ function expectedLock(factoryId: string, cellId: string): string {
 describe("land/lease", () => {
   it("lands a cell on a real worktree with its charter, lease and mount", async () => {
     const { hub, temp } = await setup();
-    const factory = await createFactory(hub.base);
+    const factory = await createFactory(hub);
     const charterText = "# e2e charter\n";
 
-    const landed = await http(hub.base, "POST", `/factories/${factory.id}/cells`, {
+    const landed = await authedRequest(hub.base, "POST", `/factories/${factory.id}/cells`, hub.token, {
       repo: temp.repo,
       charterText,
     });
@@ -114,9 +115,9 @@ describe("land/lease", () => {
 
   it("leases the requested port slice alongside the slot", async () => {
     const { hub, temp } = await setup();
-    const factory = await createFactory(hub.base);
+    const factory = await createFactory(hub);
 
-    const landed = await http(hub.base, "POST", `/factories/${factory.id}/cells`, {
+    const landed = await authedRequest(hub.base, "POST", `/factories/${factory.id}/cells`, hub.token, {
       repo: temp.repo,
       charterText: "# ported\n",
       basePort: 43_100,
@@ -135,14 +136,14 @@ describe("land/lease", () => {
 
   it("refuses a second cell while the only slot is leased", async () => {
     const { hub, temp } = await setup({ slotCap: 1 });
-    const factory = await createFactory(hub.base);
-    const first = await http(hub.base, "POST", `/factories/${factory.id}/cells`, {
+    const factory = await createFactory(hub);
+    const first = await authedRequest(hub.base, "POST", `/factories/${factory.id}/cells`, hub.token, {
       repo: temp.repo,
       charterText: "# one\n",
     });
     expect(first.status).toBe(201);
 
-    const refused = await http(hub.base, "POST", `/factories/${factory.id}/cells`, {
+    const refused = await authedRequest(hub.base, "POST", `/factories/${factory.id}/cells`, hub.token, {
       repo: temp.repo,
       charterText: "# two\n",
     });
@@ -172,8 +173,8 @@ describe("land/lease", () => {
       "drop the harness ignore",
     );
 
-    const factory = await createFactory(hub.base);
-    const refused = await http(hub.base, "POST", `/factories/${factory.id}/cells`, {
+    const factory = await createFactory(hub);
+    const refused = await authedRequest(hub.base, "POST", `/factories/${factory.id}/cells`, hub.token, {
       repo: temp.repo,
       charterText: "# ignored\n",
     });

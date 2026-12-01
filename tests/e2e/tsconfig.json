@@ -1,7 +1,9 @@
 {
   "extends": "../../tsconfig.base.json",
   "compilerOptions": {
-    "noEmit": true
+    "noEmit": true,
+    // The Hub's CLI is runnable as `node cli.ts`, so its graph uses .ts specifiers.
+    "allowImportingTsExtensions": true
   },
   "include": ["."]
 }
