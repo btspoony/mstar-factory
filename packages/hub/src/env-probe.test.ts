@@ -8,6 +8,7 @@ import {
   minimalEnvFor,
   probeEnvironment,
   probeEnvironmentAsync,
+  whereVerdict,
   type CommandExists,
   type ProbeReport,
 } from "./env-probe.js";
@@ -493,6 +494,42 @@ describe("probeEnvironment", () => {
       probe(await probeEnvironmentAsync(async () => "hc 0.1.22\n", {}, async () => true), "hc")
         .status,
     ).toBe("pass");
+  });
+
+  it("reads only where's exit 1 as absent and leaves every other failure indeterminate", () => {
+    // `execFileSync` carries where's exit status on `status`; `execFile` on a numeric `code`.
+    const exited = (status: number): Error =>
+      Object.assign(new Error("Command failed: where hc"), { status });
+    const asyncExited = (code: number): Error =>
+      Object.assign(new Error("Command failed: where hc"), { code, killed: false });
+
+    expect(whereVerdict(exited(1))).toBe(false);
+    expect(whereVerdict(asyncExited(1))).toBe(false);
+    // Exit 2 is `where` reporting its own error, not "no match" — the capture must decide.
+    expect(whereVerdict(exited(2))).toBeNull();
+    expect(whereVerdict(asyncExited(2))).toBeNull();
+    // A `where` that never started has no exit status: a string `code` is a spawn errno.
+    expect(whereVerdict(Object.assign(new Error("spawn where ENOENT"), { code: "ENOENT" }))).toBeNull();
+    expect(whereVerdict(new Error("spawn where"))).toBeNull();
+
+    // Through the probe, an indeterminate answer keeps the capture's own verdict instead of
+    // inventing NOT_FOUND for a tool that may well be installed.
+    const cmdExeMiss = (): string => {
+      throw Object.assign(new Error("Command failed: cmd.exe /d /s /c hc --version"), {
+        code: 1,
+        status: 1,
+        stdout: "",
+      });
+    };
+    const answer = (command: string): string =>
+      command === "hc" ? cmdExeMiss() : (ALL_PRESENT[command as keyof typeof ALL_PRESENT] ?? "");
+    const notFound: CommandExists = () => false;
+    const indeterminate: CommandExists = () => whereVerdict(exited(2));
+
+    expect(probe(probeEnvironment(answer, {}, notFound), "hc").reason?.code).toBe("NOT_FOUND");
+    expect(probe(probeEnvironment(answer, {}, indeterminate), "hc").reason?.code).toBe(
+      "VERSION_UNPARSABLE",
+    );
   });
 
   it("reads an asynchronous rejection the same way as a synchronous one", async () => {

@@ -119,8 +119,9 @@ export type CommandExistsAsync = (
 
 /**
  * win32's `where`: a tool it cannot find is the exit-1 empty-stdout case `cmd.exe` gives the
- * capture. `launchFailureOf` separates that (a numeric exit status, so not a spawn failure) from
- * `where` itself failing to start, which leaves the answer to the capture.
+ * capture. Only exit 1 is that answer — `where` exits 2 for its own errors, and a spawn failure
+ * never ran it — so every other rejection leaves the verdict to the capture rather than
+ * inventing a `NOT_FOUND` the check cannot support.
  *
  * `where.exe` is a PE image, so it needs no shell — `shell: false` keeps argv literal and lets a
  * missing `where` fail the spawn instead of becoming another exit status.
@@ -130,12 +131,25 @@ const whereOptions = (env: NodeJS.ProcessEnv): ProbeExecOptions => ({
   shell: false,
 });
 
+/**
+ * The existence answer a `where` rejection carries: `false` only for its exit-1 "no match",
+ * `null` for any other non-zero exit or a failure to start.
+ *
+ * `execFileSync` reports an exit status on `status`; `execFile` reports it on a numeric `code`
+ * and leaves `status` undefined. A string `code` is a spawn errno (`ENOENT`, …): never ran.
+ * `where` exits 2 for its own errors, which is not an answer either way.
+ */
+export function whereVerdict(error: unknown): boolean | null {
+  const status = field(error, "status") ?? field(error, "code");
+  return status === 1 ? false : null;
+}
+
 const existsOnWin32: CommandExists = (command, env) => {
   try {
     execFileSync("where", [command], whereOptions(env));
     return true;
   } catch (error) {
-    return launchFailureOf(error) === null ? false : null;
+    return whereVerdict(error);
   }
 };
 
@@ -144,7 +158,7 @@ const existsOnWin32Async: CommandExistsAsync = async (command, env) => {
     await execFileAsync("where", [command], whereOptions(env));
     return true;
   } catch (error) {
-    return launchFailureOf(error) === null ? false : null;
+    return whereVerdict(error);
   }
 };
 
