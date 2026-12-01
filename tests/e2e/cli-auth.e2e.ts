@@ -73,8 +73,21 @@ function objectOf(value: unknown): Record<string, unknown> {
   return value as Record<string, unknown>;
 }
 
-function bodyOf(run: CliResult): unknown {
-  return JSON.parse(run.stdout.toString("utf8"));
+/**
+ * The parsed body, but only after the capture passed the secret gate: no byte of a token-bearing
+ * stream can reach `JSON.parse`'s message (V8 quotes the input) or a matcher's received-value diff.
+ * The parse error is deliberately generic for the same reason.
+ */
+function bodyOf(run: CliResult, credentials: readonly string[]): unknown {
+  for (const credential of credentials) {
+    expectNoSecret("cli stdout", run.stdout, credential);
+    expectNoSecret("cli stderr", run.stderr, credential);
+  }
+  try {
+    return JSON.parse(run.stdout.toString("utf8"));
+  } catch {
+    throw new Error("CLI stdout is not JSON");
+  }
 }
 
 function errorCodeOf(body: unknown): string {
@@ -211,6 +224,44 @@ describe("raw byte leak seams", () => {
   });
 });
 
+/** The thrown message, so a regression can prove what a failure diagnostic would print. */
+function messageOf(body: () => unknown): string {
+  try {
+    body();
+    return "<no error>";
+  } catch (cause) {
+    return cause instanceof Error ? cause.message : String(cause);
+  }
+}
+
+describe("diagnostic safety", () => {
+  const token = randomBytes(32).toString("base64url");
+  const runOf = (stdout: string): CliResult => ({
+    exitCode: 1,
+    stdout: Buffer.from(stdout, "utf8"),
+    stderr: Buffer.alloc(0),
+  });
+
+  it("refuses a token-bearing body before any matcher sees it", () => {
+    // Valid JSON with the token in an unexpected field: `toMatchObject` would print the object.
+    const message = messageOf(() => bodyOf(runOf(JSON.stringify({ name: token })), [token]));
+    expect(message).toContain("cli stdout: text");
+    expect(containsSecret(Buffer.from(message, "utf8"), token)).toBe("none");
+  });
+
+  it("keeps a malformed capture out of the parse error", () => {
+    // `JSON.parse` quotes the offending input in its own message: the disclosure path being closed.
+    expect(messageOf(() => JSON.parse("not json"))).toContain("not json");
+    expect(messageOf(() => bodyOf(runOf("not json"), []))).toBe("CLI stdout is not JSON");
+  });
+
+  it("gates a malformed token-bearing capture before parsing it", () => {
+    const message = messageOf(() => bodyOf(runOf(`x${token}`), [token]));
+    expect(message).toContain("cli stdout: text");
+    expect(containsSecret(Buffer.from(message, "utf8"), token)).toBe("none");
+  });
+});
+
 describe("cli auth", () => {
   it("creates a factory through the real CLI and delivers factory.created to a bearer subscriber", async () => {
     const started = await spawn();
@@ -223,7 +274,7 @@ describe("cli auth", () => {
     );
 
     expect(run.exitCode).toBe(0);
-    const body = objectOf(bodyOf(run));
+    const body = objectOf(bodyOf(run, [started.hub.token]));
     expect(body).toMatchObject({ name: "cli-e2e", charterPath: null, runState: "running" });
     const id = body["id"];
     expect(typeof id).toBe("string");
@@ -245,7 +296,7 @@ describe("cli auth", () => {
     );
 
     expect(run.exitCode).toBe(1);
-    expect(errorCodeOf(bodyOf(run))).toBe("HUB_STATE_DIR_INVALID");
+    expect(errorCodeOf(bodyOf(run, [started.hub.token]))).toBe("HUB_STATE_DIR_INVALID");
 
     await expectNoLeakAfterExit(started, [started.hub.token], [run]);
   });
@@ -265,7 +316,7 @@ describe("cli auth", () => {
     );
 
     expect(run.exitCode).toBe(1);
-    expect(errorCodeOf(bodyOf(run))).toBe("UNAUTHORIZED");
+    expect(errorCodeOf(bodyOf(run, [started.hub.token, wrongToken]))).toBe("UNAUTHORIZED");
 
     await expectNoLeakAfterExit(started, [started.hub.token, wrongToken], [run]);
   });
