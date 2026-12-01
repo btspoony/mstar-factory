@@ -45,10 +45,12 @@ already-running graceful attempt, because the attempt was created before the for
    Race the drain against a named constant (`CLOSE_DRAIN_TIMEOUT_MS`) and, on timeout, reset the
    sockets — a peer silent that long has already lost the response. Write the constant and the
    truncation rule into the server's public contract, not only into code.
-3. **One shared attempt, upgradeable.** Keep one in-progress shutdown attempt per server in a
-   `WeakMap`. A graceful caller joins it; a forced caller sets an `attempt.force` flag and resolves
-   an `attempt.stop` promise. Every wait stage — handlers, response drain, listener close — races
-   that promise. A later graceful call simply awaits the forced attempt.
+3. **One shared attempt, upgradeable.** Keep one in-progress shutdown attempt as server-scoped
+   closure state: the `attempt` promise, a `forced` flag, and an `escalate` resolver. A graceful
+   caller joins the attempt; a forced caller sets `forced`, calls `escalate()`, and every wait
+   stage — handlers, response drain, listener close — races that stop signal. A later graceful
+   call simply awaits the forced attempt. A `WeakMap<server, attempt>` is an equivalent
+   alternative when the state has to live outside the closure.
 4. **Refuse, then stay reachable.** If a recoverable failure is pending (for example an incomplete
    landing), `close()` rejects with a named error and keeps serving so the recovery route stays
    reachable; the attempt is cleared so a retry is a real retry.
@@ -87,10 +89,15 @@ server.closeAllConnections();       // truncates a buffered response
 ### After
 
 ```ts
-const attempt = { force: false, stop: deferred() };
-const wait = <T>(p: Promise<T>) => Promise.race([p, attempt.stop.promise.then(() => undefined)]);
+let forced = false;
+let escalate: (() => void) | undefined;
+const stop = new Promise<"forced">((resolve) => {
+  escalate = () => resolve("forced");
+  if (forced) resolve("forced");
+});
+const wait = <T>(p: Promise<T>) => Promise.race([p, stop]);
 
 await wait(Promise.all(inflightResponses)); // retired on 'finish' / 'close'
 await wait(Promise.race([serverClosed, sleep(CLOSE_DRAIN_TIMEOUT_MS)]));
-if (timedOut || attempt.force) server.closeAllConnections();
+if (timedOut || forced) server.closeAllConnections();
 ```

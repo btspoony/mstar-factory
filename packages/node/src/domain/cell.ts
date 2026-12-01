@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { ok, type Result } from "./errors.js";
 import { cellId, type CellId, type FactoryId } from "./ids.js";
 
@@ -36,7 +37,7 @@ export interface Cell {
 
 export function createCell(input: { factoryId: FactoryId; repoPath: string }): Result<Cell> {
   return ok({
-    id: cellId(crypto.randomUUID()),
+    id: cellId(randomUUID()),
     factoryId: input.factoryId,
     repoPath: input.repoPath,
     state: "QUEUED",
