@@ -7,10 +7,12 @@ command.
 
 Proves that one explicit dsh executable matches the factory's pinned composition
 (`0.2.3-alpha.3`, `src/dsh/pin.ts`) for the `headless`, `sdk` and `console` profiles. For each
-profile the guard runs `--dump-config` once, normalizes the tree and compares it against
-`src/dsh/snapshots/`; it then applies the boundary rules in `src/dsh/contract.ts`. A mismatch names
-the offending version, path or row, and starts no profile beyond the dump that produced it. The
-guard never starts a turn and leaves no child process behind.
+requested profile the guard runs `--dump-config` once, normalizes the tree, compares it against
+`src/dsh/snapshots/` and applies the boundary rules in `src/dsh/contract.ts`. A wrong version stops
+the guard after `--version`, before any dump. Once the version passes, each requested profile is
+dumped and checked independently: a snapshot, boundary or dump failure on one profile is recorded
+and the next requested profile still runs, so one report names every failing profile. The guard
+never starts a turn and leaves no child process behind.
 
 ### Usage
 
@@ -28,12 +30,22 @@ hub dsh assert --executable <path> --dsh-home <path> [--node <path>] [--profile 
 
 Only the complete exact version output is accepted: `0.2.3-alpha.3` passes, while
 `0.2.3-alpha.3-evil`, `dsh 0.2.3-alpha.3` and `v0.2.3-alpha.3` fail as a `version` violation. No
-flag takes a token, and no output field carries a credential.
+flag takes a token, and the Hub's token is never passed to the child or included in the report.
+
+Output is not a confidentiality boundary. The command prints the version, paths and rows, the
+child's stderr when a dump fails, and the snapshot `expected`/`found` values taken from the dump.
+An explicit executable can therefore emit sensitive data, including on stderr. Treat stdout and
+stderr as sensitive when the executable, its dump or its errors may carry such data, and do not
+forward them to shared logs or CI artifacts without checking.
 
 ### Isolation
 
-The executable and the home come only from the flags. The guard never resolves `dsh` on `PATH`,
-never loads a dsh configuration from the real home, and never writes outside `--dsh-home`.
+The executable and the home come only from the flags. The guard never resolves `dsh` on `PATH` and
+never loads a dsh configuration from the real home. It does not modify the real home or the real
+dsh home, with one exception: it creates and releases its transaction lock under the lock root
+documented in [Snapshots-directory lock](#snapshots-directory-lock), normally
+`<passwd home>/.cache/mstar`. The dsh child gets `HOME` and `DSH_HOME` pointing at `--dsh-home`, so
+its home-relative writes stay inside that home.
 
 - `--executable`, `--dsh-home` and `--node` must be absolute.
 - `--dsh-home` must already exist and be a directory.
@@ -44,7 +56,8 @@ never loads a dsh configuration from the real home, and never writes outside `--
 - The child environment is the allowlist `PATH=/usr/bin:/bin`, `HOME=<dsh-home>`,
   `DSH_HOME=<dsh-home>`, `TMPDIR`, and `DSH_TELEMETRY_DISABLED=1`; provider keys are never present.
 - For the console profile the guard copies the factory-owned profile fixtures into
-  `<dsh-home>/profiles/` before the dump. Nothing outside that home is written.
+  `<dsh-home>/profiles/` before the dump. That copy stays inside the home; the transaction lock is
+  the only other write.
 
 The stored generation is validated before any executable starts. A generation that violates its own
 contract fails at step 0b with a `boundary` violation prefixed `BASELINE:`, and zero process calls.
@@ -119,7 +132,9 @@ a publication — holds the lock. Wait for it to finish, or recover it by hand:
 2. Confirm that process is gone: `kill -0 <pid>` must report no such process.
 3. Remove the lock file by hand, then re-run the command.
 
-Remove a lock only after `kill -0` confirms the holder is dead; the guard itself never removes one.
-The Phase 0 validation and publication also share an evidence-directory lock under the OS temp
-directory (`mstar-phase0-<sha256 of the canonical evidence dir>.lock`), so validation and
-`--publish` exclude each other.
+Remove a lock by hand only after `kill -0` confirms the holder is dead. The guard removes only the
+lock it created and still owns when its operation ends; it never removes another holder's lock, and
+it never treats a stale lock as removable in-process. The Phase 0 validation and publication also
+share an evidence-directory lock under the OS temp directory
+(`mstar-phase0-<sha256 of the canonical evidence dir>.lock`), so validation and `--publish` exclude
+each other.
