@@ -28,12 +28,11 @@ export type PingOutcome =
   | { readonly ok: false; readonly error: ShellError };
 
 /**
- * Status line per the front-end table. Connectivity drives the line once a
- * ping has answered; `null` is the pre-ping window where "未配置" is the only
- * honest label — a missing token must never mask an online or offline Hub.
+ * Status line per the front-end table: an absent token is "未配置" no matter
+ * what the ping answered; once configured, the ping outcome drives the line.
  */
-export function hubStatus(ping: PingOutcome | null): HubState {
-  if (ping === null) return { label: "未配置", tone: "pending" };
+export function hubStatus(configured: boolean, ping: PingOutcome): HubState {
+  if (!configured) return { label: "未配置", tone: "pending" };
   if (ping.ok) return { label: `在线 ${ping.origin}`, tone: "ok" };
   if (ping.error.code === "HUB_UNREACHABLE") return { label: "离线", tone: "error" };
   return { label: ping.error.message, tone: "error" };

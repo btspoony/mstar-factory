@@ -17,21 +17,22 @@ const shellError = (code: string, message: string): ShellError => ({ code, messa
 
 describe("hubStatus", () => {
   const online: PingOutcome = { ok: true, origin: "127.0.0.1:4270" };
+  const offline: PingOutcome = {
+    ok: false,
+    error: shellError("HUB_UNREACHABLE", "Hub unreachable: connection refused"),
+  };
 
-  it("shows 未配置 before any ping has answered", () => {
-    expect(hubStatus(null)).toEqual({ label: "未配置", tone: "pending" });
+  it("shows 未配置 when unconfigured, even with a successful ping", () => {
+    expect(hubStatus(false, online)).toEqual({ label: "未配置", tone: "pending" });
+    expect(hubStatus(false, offline)).toEqual({ label: "未配置", tone: "pending" });
   });
 
-  it("shows 在线 with the origin the ping answered on, token or not", () => {
-    expect(hubStatus(online)).toEqual({ label: "在线 127.0.0.1:4270", tone: "ok" });
+  it("shows 在线 with the origin the ping answered on once configured", () => {
+    expect(hubStatus(true, online)).toEqual({ label: "在线 127.0.0.1:4270", tone: "ok" });
   });
 
   it("shows 离线 on HUB_UNREACHABLE", () => {
-    const ping: PingOutcome = {
-      ok: false,
-      error: shellError("HUB_UNREACHABLE", "Hub unreachable: connection refused"),
-    };
-    expect(hubStatus(ping)).toEqual({ label: "离线", tone: "error" });
+    expect(hubStatus(true, offline)).toEqual({ label: "离线", tone: "error" });
   });
 
   it("renders any other shell error verbatim in the status line", () => {
@@ -39,7 +40,7 @@ describe("hubStatus", () => {
       ok: false,
       error: shellError("TOKEN_UNREADABLE", "cannot read /x/hub.token: permission denied"),
     };
-    expect(hubStatus(ping)).toEqual({
+    expect(hubStatus(true, ping)).toEqual({
       label: "cannot read /x/hub.token: permission denied",
       tone: "error",
     });

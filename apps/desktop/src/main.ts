@@ -17,8 +17,8 @@ const refreshButton = document.querySelector<HTMLButtonElement>("#refresh")!;
 
 let rows: ProbeRow[] = [];
 
-function renderStatus(ping: PingOutcome | null): void {
-  const { label, tone } = hubStatus(ping);
+function renderStatus(configured: boolean, ping: PingOutcome): void {
+  const { label, tone } = hubStatus(configured, ping);
   statusLine.textContent = label;
   statusLine.dataset.tone = tone;
 }
@@ -64,18 +64,19 @@ async function probe(): Promise<ProbeOutcome> {
 async function refresh(): Promise<void> {
   refreshButton.disabled = true;
   try {
-    // The configured flag is not shown; a read error presets the line until
-    // the ping answers — the cell is cleared Rust-side on every failed path,
-    // so no stale bearer can follow the two GETs.
+    // configured=true covers the token-read error path: an unreadable token
+    // file is an error to show verbatim, not 未配置; the cell is cleared
+    // Rust-side on every failed path, so no stale bearer follows the GETs.
+    let configured = true;
     let status: PingOutcome | null = null;
     try {
-      await invoke<{ configured: boolean }>("read_hub_token");
+      configured = (await invoke<{ configured: boolean }>("read_hub_token")).configured;
     } catch (error) {
       if (!isShellError(error)) throw error;
       status = { ok: false, error };
     }
     if (status === null) status = await ping();
-    renderStatus(status);
+    renderStatus(configured, status);
     const panel = probePanel(rows, await probe());
     renderPanel(panel.rows, panel.error);
   } finally {
