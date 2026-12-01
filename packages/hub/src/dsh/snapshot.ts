@@ -1,4 +1,4 @@
-import { cp, mkdir, writeFile } from "node:fs/promises";
+import { cp } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { DSH_PIN, type DshTarget, type ProfileId, type RunDsh } from "./pin.ts";
@@ -39,11 +39,7 @@ export async function materializeConsoleProfile(dshHome: string): Promise<void> 
   await cp(join(HERE, "profiles", "factory-console-signin"), join(profile, "signin"), { recursive: true });
 }
 
-/** Writes the frozen snapshot for one profile; only a go run calls this. */
-export async function generateSnapshot(profile: ProfileId, normalized: string): Promise<string> {
-  const file = join(HERE, "snapshots", `${profile}.json`);
-  const document = { $snapshot: { pin: DSH_PIN.version, profile }, config: JSON.parse(normalized) as NormalizedTree };
-  await mkdir(dirname(file), { recursive: true });
-  await writeFile(file, serializeTree(document));
-  return file;
+/** The frozen snapshot document for one profile, as JSON text; the caller publishes it. */
+export function snapshotText(profile: ProfileId, normalized: string): string {
+  return serializeTree({ $snapshot: { pin: DSH_PIN.version, profile }, config: JSON.parse(normalized) as NormalizedTree });
 }

@@ -19,6 +19,7 @@ import {
   readdirSync,
   readFileSync,
   realpathSync,
+  renameSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
@@ -31,7 +32,7 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { compareSnapshot, rowsOf } from "./compare.ts";
 import { DSH_PIN, PROFILE_IDS, type ProfileId } from "./pin.ts";
-import { dumpArgs, generateSnapshot, materializeConsoleProfile, PROFILE_PATCHES } from "./snapshot.ts";
+import { dumpArgs, materializeConsoleProfile, PROFILE_PATCHES, snapshotText } from "./snapshot.ts";
 import { normalizeDump, serializeTree, type NormalizedTree } from "./yaml.ts";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -109,24 +110,69 @@ function defer<T>(): Deferred<T> {
   return { promise, resolve, reject };
 }
 
-function requiredPath(name: string): string {
+function writeAtomic(file: string, content: string): void {
+  const temp = `${file}.tmp-${process.pid}`;
+  writeFileSync(temp, content);
+  try {
+    renameSync(temp, file);
+  } catch (error) {
+    rmSync(temp, { force: true });
+    throw error;
+  }
+}
+
+/** Setup cannot run, but the evidence directory still must not show the previous go. */
+function inputFailure(name: string): never {
+  const stop = `input:${name} must be an absolute path`;
+  const report = {
+    go: false,
+    tests: Object.fromEntries(TESTS.map((id) => [id, "stop"])),
+    stops: [stop],
+    rawIdentical: { headless: false, sdk: false, console: false },
+    dumpResolvesPlugin: false,
+    rowKeys: [],
+    pin: DSH_PIN.version,
+    executable: process.env["DSH_PHASE0_EXECUTABLE"] ?? "",
+    node: process.env["DSH_PHASE0_NODE"] ?? "",
+  };
+  writeAtomic(join(outDir, "phase0-report.json"), `${JSON.stringify(report, null, 2)}\n`);
+  writeAtomic(join(outDir, "no-go.txt"), `${stop}\n`);
+  console.error(`phase0: ${stop}`);
+  process.exit(2);
+}
+
+/** Absolute input; invalid setup still writes its no-go, so `inputFailure` owns the exit. */
+function requiredAbsolute(name: string): string {
   const value = process.env[name];
+  if (value === undefined || value.length === 0 || !isAbsolute(value)) return inputFailure(name);
+  return value;
+}
+
+function requireOutDir(): string {
+  const value = process.env["DSH_PHASE0_OUT"];
   if (value === undefined || value.length === 0 || !isAbsolute(value)) {
-    console.error(`phase0: ${name} must be an absolute path`);
+    console.error("phase0: DSH_PHASE0_OUT must be an absolute path");
     process.exit(2);
   }
   return value;
 }
 
-const executable = requiredPath("DSH_PHASE0_EXECUTABLE");
-const nodeBin = requiredPath("DSH_PHASE0_NODE");
-const outDir = requiredPath("DSH_PHASE0_OUT");
-
+const outDir = requireOutDir();
 mkdirSync(outDir, { recursive: true });
 // A run starts by discarding every earlier artifact: nothing here can be mistaken for this run's result.
 for (const entry of readdirSync(outDir, { withFileTypes: true })) {
   if (entry.isFile()) rmSync(join(outDir, entry.name));
 }
+// A crash during a previous publication can leave staging files; they are not evidence of anything.
+for (const entry of readdirSync(HERE)) {
+  if (entry.startsWith("sdk-closure.json.tmp-")) rmSync(join(HERE, entry), { force: true });
+}
+for (const entry of existsSync(join(HERE, "snapshots")) ? readdirSync(join(HERE, "snapshots")) : []) {
+  if (entry.includes(".tmp-")) rmSync(join(HERE, "snapshots", entry), { force: true });
+}
+
+const executable = requiredAbsolute("DSH_PHASE0_EXECUTABLE");
+const nodeBin = requiredAbsolute("DSH_PHASE0_NODE");
 
 const root = mkdtempSync(join(tmpdir(), "mstar-dsh-phase0-"));
 const home = join(root, "home");
@@ -275,28 +321,50 @@ function rowField(tree: NormalizedTree, id: string, field: string): unknown {
   return undefined;
 }
 
-/** Files under `dir` whose text carries a credential-shaped value. */
-function credentialShapedFiles(dir: string): string[] {
-  const hits: string[] = [];
+interface HomeScan {
+  readonly credentialShaped: string[];
+  /** Content the scan could not inspect: a symlink, an unreadable file, or an unreadable directory. */
+  readonly unverifiable: string[];
+}
+
+/** Walks one isolated home; anything it cannot inspect is reported instead of skipped. */
+function scanHome(dir: string): HomeScan {
+  const credentialShaped: string[] = [];
+  const unverifiable: string[] = [];
   const walk = (current: string): void => {
-    for (const entry of readdirSync(current, { withFileTypes: true })) {
+    let entries;
+    try {
+      entries = readdirSync(current, { withFileTypes: true });
+    } catch {
+      unverifiable.push(current);
+      return;
+    }
+    for (const entry of entries) {
       const path = join(current, entry.name);
+      if (entry.isSymbolicLink()) {
+        unverifiable.push(path);
+        continue;
+      }
       if (entry.isDirectory()) {
         walk(path);
         continue;
       }
-      if (!entry.isFile()) continue;
+      if (!entry.isFile()) {
+        unverifiable.push(path);
+        continue;
+      }
       let text: string;
       try {
         text = readFileSync(path, "utf8");
       } catch {
+        unverifiable.push(path);
         continue;
       }
-      if (CREDENTIAL_SHAPED.some((pattern) => pattern.test(text))) hits.push(path);
+      if (CREDENTIAL_SHAPED.some((pattern) => pattern.test(text))) credentialShaped.push(path);
     }
   };
   walk(dir);
-  return hits;
+  return { credentialShaped, unverifiable };
 }
 
 async function sdkTurnSmoke(): Promise<string | null> {
@@ -577,9 +645,11 @@ async function main(): Promise<void> {
   for (const name of ["DEEPSEEK_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY"]) {
     if (name in childEnv()) fail(7, `provider-key-in-child-env:${name}`);
   }
-  // Both isolated homes are scanned in full before the temp root is removed.
+  // Both isolated homes are scanned in full before the temp root is removed; anything unreadable is a stop.
   for (const dir of [home, osHome]) {
-    for (const path of credentialShapedFiles(dir)) fail(7, `credential-shaped-file:${path}`);
+    const scan = scanHome(dir);
+    for (const path of scan.credentialShaped) fail(7, `credential-shaped-file:${path}`);
+    for (const path of scan.unverifiable) fail(7, `unverifiable-home-entry:${path}`);
   }
   evaluated.add(7);
 
@@ -602,21 +672,61 @@ async function main(): Promise<void> {
 
   go = stops.length === 0 && evaluated.size === TESTS.length;
   if (go) {
-    const closure = {
-      pin: DSH_PIN.version,
-      rows: [...SDK_CLOSURE].sort((left, right) => left.id.localeCompare(right.id)),
-    };
-    const closureFile = join(HERE, "sdk-closure.json");
-    writeFileSync(closureFile, serializeTree(closure));
-    await copyFile(closureFile, join(outDir, "sdk-closure.json"));
-    for (const profile of PROFILE_IDS) {
-      const dump = dumps.get(profile);
-      if (dump === undefined) throw new Error(`phase0: ${profile} did not dump`);
-      const snapshot = await generateSnapshot(profile, serializeTree(dump.tree));
-      await copyFile(snapshot, join(outDir, `${profile}.snapshot.json`));
-      console.log(`phase0: wrote ${snapshot}`);
+    const targets = [
+      {
+        file: join(HERE, "sdk-closure.json"),
+        content: serializeTree({
+          pin: DSH_PIN.version,
+          rows: [...SDK_CLOSURE].sort((left, right) => left.id.localeCompare(right.id)),
+        }),
+      },
+      ...PROFILE_IDS.map((profile) => {
+        const dump = dumps.get(profile);
+        if (dump === undefined) throw new Error(`phase0: ${profile} did not dump`);
+        return { file: join(HERE, "snapshots", `${profile}.json`), content: snapshotText(profile, serializeTree(dump.tree)) };
+      }),
+    ];
+    publishArtifacts(targets);
+    for (const target of targets) {
+      const evidence = target.file.endsWith("sdk-closure.json")
+        ? join(outDir, "sdk-closure.json")
+        : join(outDir, `${basename(target.file, ".json")}.snapshot.json`);
+      await copyFile(target.file, evidence);
+      console.log(`phase0: wrote ${target.file}`);
     }
-    console.log(`phase0: go — written ${closureFile}`);
+  }
+}
+
+function readIfFile(file: string): string | null {
+  try {
+    return readFileSync(file, "utf8");
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Every tracked artifact is staged first, then renamed into place. A failure mid-rename restores the
+ * generation that was there before, so a consumer never sees a mix of two pins.
+ */
+function publishArtifacts(targets: readonly { file: string; content: string }[]): void {
+  const staged = targets.map((target) => ({ ...target, temp: `${target.file}.tmp-${process.pid}` }));
+  const previous = targets.map((target) => ({ file: target.file, content: readIfFile(target.file) }));
+  try {
+    for (const item of staged) writeFileSync(item.temp, item.content);
+    for (const item of staged) renameSync(item.temp, item.file);
+  } catch (error) {
+    for (const item of staged) rmSync(item.temp, { force: true });
+    for (const item of previous) {
+      try {
+        if (readIfFile(item.file) === item.content) continue;
+        if (item.content === null) rmSync(item.file, { force: true });
+        else writeAtomic(item.file, item.content);
+      } catch (rollbackError) {
+        stops.push(`rollback-failed:${item.file}:${rollbackError instanceof Error ? rollbackError.message : String(rollbackError)}`);
+      }
+    }
+    throw error;
   }
 }
 
@@ -639,8 +749,46 @@ function writeReport(): void {
     global: { before: globalBefore, after: globalAfter },
     consoleSigninName,
   };
-  writeFileSync(join(outDir, "phase0-report.json"), `${JSON.stringify(report, null, 2)}\n`);
-  if (!report.go) writeFileSync(join(outDir, "no-go.txt"), `${stops.length === 0 ? "aborted before any test completed" : stops.join("\n")}\n`);
+  writeAtomic(join(outDir, "phase0-report.json"), `${JSON.stringify(report, null, 2)}\n`);
+  if (!report.go) {
+    writeAtomic(join(outDir, "no-go.txt"), `${stops.length === 0 ? "aborted before any test completed" : stops.join("\n")}\n`);
+  }
+}
+
+/** A hostile file mode must not turn a no-go into a crash, so cleanup retries once with its own permissions. */
+function removeRoot(): void {
+  try {
+    rmSync(root, { recursive: true, force: true });
+  } catch {
+    try {
+      execFileSync("chmod", ["-R", "u+rwX", root]);
+      rmSync(root, { recursive: true, force: true });
+    } catch (error) {
+      console.error(`phase0: temp cleanup failed: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+}
+
+/** Report first, then cleanup in its own `finally`: a failed report write still removes the temp root. */
+function finalize(): void {
+  try {
+    writeReport();
+  } catch (error) {
+    go = false;
+    console.error(`phase0: report write failed: ${error instanceof Error ? error.message : String(error)}`);
+  } finally {
+    removeRoot();
+  }
+}
+
+// An interrupt publishes no-go and cleans up instead of leaving the previous evidence looking current.
+for (const signal of ["SIGINT", "SIGTERM"] as const) {
+  process.once(signal, () => {
+    stops.push(`interrupted:${signal}`);
+    go = false;
+    finalize();
+    process.exit(130);
+  });
 }
 
 try {
@@ -649,8 +797,7 @@ try {
   stops.push(`exception:${error instanceof Error ? error.message : String(error)}`);
   go = false;
 } finally {
-  writeReport();
-  rmSync(root, { recursive: true, force: true });
+  finalize();
   console.error(`phase0: ${go ? "GO" : "NO-GO"} — ${stops.join("; ") || "no stops"}`);
 }
 console.log(`phase0: evidence in ${outDir}; raw identical ${JSON.stringify(rawIdentical)}`);

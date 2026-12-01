@@ -42,9 +42,12 @@ function normalize(value: unknown, dshHome: string): NormalizedValue {
   return value as null | boolean | number;
 }
 
-/** Rewrites the isolated home wherever it appears, and leaves a longer directory name (`…-other`) alone. */
+/**
+ * Rewrites the isolated home wherever it appears: standalone, embedded (`prefix <home>/a`), repeated,
+ * and inside dsh's `file://` form. A longer name (`<home>-other`) keeps its own path.
+ */
 function normalizeString(value: string, dshHome: string): string {
   const home = dshHome.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  return value.replace(new RegExp(`${home}(?=$|/)`, "g"), "$DSH_HOME");
+  return value.replace(new RegExp(`(?<![\\w.-])${home}(?![\\w.-])`, "g"), "$DSH_HOME");
 }
 
