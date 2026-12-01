@@ -4,7 +4,7 @@ use std::time::Instant;
 
 use serde::Serialize;
 use tauri::ipc::Channel;
-use tauri::{State, WebviewWindow, WindowEvent};
+use tauri::{State, WebviewWindow};
 
 use crate::error::ShellError;
 use crate::hub;
@@ -185,8 +185,8 @@ pub async fn probe_env(cell: State<'_, TokenCell>) -> Result<serde_json::Value, 
 }
 
 /// One socket per webview window, owned by the managed registry: a new call
-/// replaces the window's prior task, `WindowEvent::Destroyed` or a
-/// generation-scoped `unsubscribe_hub_events` aborts it, and a failed
+/// replaces the window's prior task, the `Destroyed` listener installed at
+/// setup or a generation-scoped `unsubscribe_hub_events` aborts it, and a failed
 /// `channel.send` ends it. There is no reconnect (A-22). The returned id is the
 /// subscription's generation, the only handle a later teardown may use.
 #[tauri::command]
@@ -223,15 +223,6 @@ pub async fn subscribe_hub_events(
     // exists, the task is spawned behind a start barrier and its handle is
     // attached before the barrier opens.
     let generation = registry.begin(&label, epoch)?;
-    if registry.mark_hooked(&label) {
-        let destroyed = Arc::clone(&registry);
-        let window_label = label.clone();
-        window.on_window_event(move |event| {
-            if matches!(event, WindowEvent::Destroyed) {
-                destroyed.destroyed(&window_label);
-            }
-        });
-    }
     let (start, waiting) = tokio::sync::oneshot::channel::<()>();
     let task = {
         let registry = Arc::clone(&registry);

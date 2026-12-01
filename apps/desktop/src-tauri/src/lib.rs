@@ -22,6 +22,15 @@ pub fn run() {
                 let _ = webview.eval(script);
             });
         })
+        // Installed once per declared window, before any subscription IPC can run:
+        // destruction bumps the label's epoch and retires its entry atomically.
+        .setup(|app| {
+            let registry = app.state::<Arc<subscriptions::SubscriptionRegistry>>();
+            for window in app.webview_windows().into_values() {
+                subscriptions::on_destroyed(registry.inner(), &window);
+            }
+            Ok(())
+        })
         .invoke_handler(tauri::generate_handler![
             commands::read_hub_token,
             commands::ping_hub,
