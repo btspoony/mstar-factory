@@ -1,0 +1,192 @@
+import { execFile } from "node:child_process";
+import { existsSync, statSync } from "node:fs";
+import { homedir } from "node:os";
+import { isAbsolute, join, resolve } from "node:path";
+import { compareSnapshot } from "./compare.ts";
+import { CONTRACTS, checkContract } from "./contract.ts";
+import { DSH_PIN, PROFILE_IDS, type DshTarget, type ProfileId, type RunDsh } from "./pin.ts";
+import { dumpArgs, loadGeneration, materializeConsoleProfile, SnapshotGenerationError, type SnapshotGeneration } from "./snapshot.ts";
+import { normalizeDump } from "./yaml.ts";
+
+export type { DshTarget, RunDsh } from "./pin.ts";
+
+export type LaunchCode = "EXECUTABLE_MISSING" | "TIMEOUT" | "EXIT_NONZERO" | "BAD_OUTPUT";
+
+export type GuardViolation =
+  | { readonly kind: "version"; readonly expected: string; readonly found: string | null }
+  | {
+      readonly kind: "launch";
+      readonly stage: "version" | "dump";
+      readonly profile?: ProfileId;
+      readonly code: LaunchCode;
+      readonly message: string;
+    }
+  | { readonly kind: "snapshot"; readonly profile: ProfileId; readonly path: string; readonly expected: unknown; readonly found: unknown }
+  | { readonly kind: "boundary"; readonly profile: ProfileId; readonly rule: string; readonly row?: string; readonly message: string }
+  | { readonly kind: "snapshot_pin"; readonly expected: string; readonly found: string };
+
+export interface GuardReport {
+  readonly ok: boolean;
+  readonly version: string | null;
+  readonly profiles: readonly { readonly id: ProfileId; readonly ok: boolean }[];
+  readonly violations: readonly GuardViolation[];
+}
+
+export interface GuardOptions {
+  readonly profiles?: readonly ProfileId[];
+  readonly run?: RunDsh;
+}
+
+export interface RunTimeouts {
+  readonly version: number;
+  readonly dump: number;
+}
+
+/** A version probe has no reason to outlive 5 s, a config dump none to outlive 30 s. */
+export const RUN_TIMEOUT_MS: RunTimeouts = { version: 5_000, dump: 30_000 };
+
+/** A failed dsh child; `code` is what the guard reports as the violation code. */
+export class DshRunError extends Error {
+  constructor(
+    readonly code: LaunchCode,
+    message: string,
+  ) {
+    super(message);
+    this.name = "DshRunError";
+  }
+}
+
+/**
+ * The allowlist: the child inherits no secret from the Hub's environment, and `HOME` is the isolated
+ * home itself, so a tool that writes to `~` still writes inside it.
+ */
+function guardedEnv(dshHome: string): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = {
+    PATH: "/usr/bin:/bin",
+    HOME: dshHome,
+    DSH_HOME: dshHome,
+    DSH_TELEMETRY_DISABLED: "1",
+  };
+  const tmp = process.env["TMPDIR"];
+  if (tmp !== undefined) env["TMPDIR"] = tmp;
+  return env;
+}
+
+/** The production `run`: one child per stage, killed with `SIGKILL` when the stage timeout expires. */
+export function productionRun(target: DshTarget, timeouts: RunTimeouts = RUN_TIMEOUT_MS): RunDsh {
+  const node = target.node ?? process.execPath;
+  return (stage, args) =>
+    // `Promise.withResolvers` is ES2024; this package compiles with the ES2023 lib.
+    new Promise((resolveRun, rejectRun) => {
+      execFile(
+        node,
+        [target.executable, ...args],
+        { env: guardedEnv(target.dshHome), timeout: timeouts[stage], killSignal: "SIGKILL", maxBuffer: 64 * 1024 * 1024, encoding: "utf8" },
+        (error, stdout, stderr) => {
+          if (error === null) {
+            resolveRun(stdout);
+            return;
+          }
+          const killed = error.killed === true || typeof error.signal === "string";
+          const code: LaunchCode = killed ? "TIMEOUT" : error.code === "ENOENT" ? "EXECUTABLE_MISSING" : "EXIT_NONZERO";
+          const detail = killed ? `killed after ${timeouts[stage]} ms` : stderr.trim() || error.message;
+          rejectRun(new DshRunError(code, `${code}: ${detail}`));
+        },
+      );
+    });
+}
+
+/**
+ * Step order matters: an invalid target or a stale generation starts no process, a wrong version runs
+ * only `--version`, and each profile dump is compared and checked independently so one report names
+ * every failing profile.
+ */
+export async function assertDsh(target: DshTarget, options: GuardOptions = {}): Promise<GuardReport> {
+  const invalid = targetViolation(target);
+  if (invalid !== null) return failed([invalid]);
+
+  let generation: SnapshotGeneration;
+  try {
+    generation = loadGeneration();
+  } catch (error) {
+    return failed([generationViolation(error)]);
+  }
+
+  const run = options.run ?? productionRun(target);
+  let version: string | null;
+  try {
+    version = versionOf(await run("version", ["--version"]));
+  } catch (error) {
+    return failed([launchViolation("version", error)]);
+  }
+  if (version !== DSH_PIN.version) return { ok: false, version, profiles: [], violations: [{ kind: "version", expected: DSH_PIN.version, found: version }] };
+
+  const violations: GuardViolation[] = [];
+  const profiles: { id: ProfileId; ok: boolean }[] = [];
+  for (const id of options.profiles ?? PROFILE_IDS) {
+    const before = violations.length;
+    try {
+      if (id === "console") await materializeConsoleProfile(target.dshHome);
+      const dumped = normalizeDump(await run("dump", dumpArgs(id)), target.dshHome);
+      for (const drift of compareSnapshot(generation.snapshots[id], dumped)) {
+        violations.push({ kind: "snapshot", profile: id, path: drift.path, expected: drift.expected, found: drift.found });
+      }
+      for (const violation of checkContract(CONTRACTS[id], dumped)) {
+        violations.push(
+          violation.row === undefined
+            ? { kind: "boundary", profile: id, rule: violation.rule, message: violation.message }
+            : { kind: "boundary", profile: id, rule: violation.rule, row: violation.row, message: violation.message },
+        );
+      }
+    } catch (error) {
+      violations.push(launchViolation("dump", error, id));
+    }
+    profiles.push({ id, ok: violations.length === before });
+  }
+  return { ok: violations.length === 0, version, profiles, violations };
+}
+
+/** A generation the guard could not use, as the structured failure the report carries. */
+export function generationViolation(error: unknown): GuardViolation {
+  if (error instanceof SnapshotGenerationError && error.code === "SNAPSHOT_PIN_MISMATCH") {
+    return { kind: "snapshot_pin", expected: DSH_PIN.version, found: error.found ?? "unknown" };
+  }
+  return { kind: "launch", stage: "dump", code: "BAD_OUTPUT", message: error instanceof Error ? error.message : String(error) };
+}
+
+const VERSION = /\d+\.\d+\.\d+(?:-[0-9A-Za-z.]+)?/;
+
+function versionOf(stdout: string): string | null {
+  return stdout.match(VERSION)?.[0] ?? null;
+}
+
+function targetViolation(target: DshTarget): GuardViolation | null {
+  const node = target.node ?? process.execPath;
+  const home = resolve(target.dshHome);
+  const realHome = resolve(homedir());
+  const problem =
+    !isAbsolute(target.executable) || !isAbsolute(node) || !isAbsolute(target.dshHome)
+      ? "every target path must be absolute"
+      : !existsSync(target.executable)
+        ? `executable ${target.executable} does not exist`
+        : !existsSync(home) || !statSync(home).isDirectory()
+          ? `dsh home ${target.dshHome} is not a directory`
+          : home === realHome || home === join(realHome, ".dsh")
+            ? `dsh home ${target.dshHome} is the real home`
+            : null;
+  return problem === null
+    ? null
+    : { kind: "launch", stage: "version", code: "EXECUTABLE_MISSING", message: `TARGET_INVALID: ${problem}` };
+}
+
+function launchViolation(stage: "version" | "dump", error: unknown, profile?: ProfileId): GuardViolation {
+  const code = error instanceof DshRunError ? error.code : "EXIT_NONZERO";
+  const message = error instanceof Error ? error.message : String(error);
+  return profile === undefined
+    ? { kind: "launch", stage, code, message }
+    : { kind: "launch", stage, code, profile, message };
+}
+
+function failed(violations: readonly GuardViolation[]): GuardReport {
+  return { ok: false, version: null, profiles: [], violations };
+}

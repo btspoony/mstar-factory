@@ -4,7 +4,7 @@ import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, 
 import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { DSH_PIN, type DshTarget, type ProfileId, type RunDsh } from "./pin.ts";
+import { DSH_PIN, PROFILE_IDS, type DshTarget, type ProfileId, type RunDsh } from "./pin.ts";
 import { normalizeDump, serializeTree, type NormalizedTree } from "./yaml.ts";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -59,6 +59,102 @@ const BACKUP = "snapshots.backup";
 export interface TransactionPaths {
   /** Directory holding `snapshots/`, `snapshots.staging/` and `snapshots.backup/`; defaults to this module's directory. */
   readonly base?: string;
+}
+
+export type SdkDisposition = "closed" | "required-enabled";
+
+/** One complete generation: the three normalized trees plus the SDK closure classification. */
+export interface SnapshotGeneration {
+  readonly snapshots: Readonly<Record<ProfileId, NormalizedTree>>;
+  readonly closure: Readonly<Record<string, SdkDisposition>>;
+}
+
+export type GenerationErrorCode = "SNAPSHOTS_INCOMPLETE" | "SNAPSHOTS_INVALID" | "SNAPSHOT_PIN_MISMATCH";
+
+/** A generation the guard refuses; `found` carries the offending pin when one drifted. */
+export class SnapshotGenerationError extends Error {
+  constructor(
+    readonly code: GenerationErrorCode,
+    message: string,
+    readonly found: string | null = null,
+  ) {
+    super(message);
+    this.name = "SnapshotGenerationError";
+  }
+}
+
+/**
+ * Reads the current generation from `snapshots/` only — never staging, never backup — and never writes.
+ * A missing file, an unreadable one or a pin other than `DSH_PIN.version` fails closed.
+ */
+export function loadGeneration({ base = HERE }: TransactionPaths = {}): SnapshotGeneration {
+  const dir = join(base, SNAPSHOTS);
+  const texts = new Map<GenerationFile, string>();
+  const missing: GenerationFile[] = [];
+  for (const name of GENERATION_FILES) {
+    try {
+      texts.set(name, readFileSync(join(dir, name), "utf8"));
+    } catch (error) {
+      if (errorCode(error) === "ENOENT") missing.push(name);
+      else throw new SnapshotGenerationError("SNAPSHOTS_INVALID", `SNAPSHOTS_INVALID: cannot read ${name}: ${causeOf(error)}`);
+    }
+  }
+  if (missing.length > 0) throw new SnapshotGenerationError("SNAPSHOTS_INCOMPLETE", `SNAPSHOTS_INCOMPLETE: ${missing.join(", ")}`);
+
+  const snapshots = {} as Record<ProfileId, NormalizedTree>;
+  for (const id of PROFILE_IDS) {
+    const name = `${id}.json` as GenerationFile;
+    const document = generationDocument(texts.get(name) as string, name);
+    checkPin(document, name);
+    if (!("config" in document)) throw new SnapshotGenerationError("SNAPSHOTS_INVALID", `SNAPSHOTS_INVALID: ${name} carries no config`);
+    snapshots[id] = document["config"] as NormalizedTree;
+  }
+
+  const closureName: GenerationFile = "sdk-closure.json";
+  const closureDocument = generationDocument(texts.get(closureName) as string, closureName);
+  checkPin(closureDocument, closureName);
+  return { snapshots, closure: closureTable(closureDocument) };
+}
+
+function generationDocument(text: string, name: GenerationFile): Record<string, unknown> {
+  let document: unknown;
+  try {
+    document = JSON.parse(text);
+  } catch (error) {
+    throw new SnapshotGenerationError("SNAPSHOTS_INVALID", `SNAPSHOTS_INVALID: ${name}: ${causeOf(error)}`);
+  }
+  if (!isPlainObject(document)) throw new SnapshotGenerationError("SNAPSHOTS_INVALID", `SNAPSHOTS_INVALID: ${name} is not a JSON object`);
+  return document;
+}
+
+function checkPin(document: Record<string, unknown>, name: GenerationFile): void {
+  const pin = pinOf(document, name);
+  if (pin !== DSH_PIN.version) {
+    throw new SnapshotGenerationError(
+      "SNAPSHOT_PIN_MISMATCH",
+      `SNAPSHOT_PIN_MISMATCH: ${name} carries pin ${String(pin)}, expected ${DSH_PIN.version}`,
+      typeof pin === "string" ? pin : null,
+    );
+  }
+}
+
+function pinOf(document: Record<string, unknown>, name: GenerationFile): unknown {
+  if (name === "sdk-closure.json") return document["pin"];
+  const header = document["$snapshot"];
+  return isPlainObject(header) ? header["pin"] : undefined;
+}
+
+function closureTable(document: Record<string, unknown>): Record<string, SdkDisposition> {
+  const rows = document["rows"];
+  if (!Array.isArray(rows)) throw new SnapshotGenerationError("SNAPSHOTS_INVALID", "SNAPSHOTS_INVALID: sdk-closure.json carries no rows");
+  const table: Record<string, SdkDisposition> = {};
+  for (const row of rows) {
+    if (!isPlainObject(row) || typeof row["id"] !== "string" || (row["disposition"] !== "closed" && row["disposition"] !== "required-enabled")) {
+      throw new SnapshotGenerationError("SNAPSHOTS_INVALID", "SNAPSHOTS_INVALID: sdk-closure.json carries an unclassified row");
+    }
+    table[row["id"]] = row["disposition"];
+  }
+  return table;
 }
 
 /** The filesystem seam a forced-failure test replaces; production uses `node:fs`. */
@@ -473,12 +569,7 @@ function readPinned(file: string, name: GenerationFile): string {
     throw new Error(`cannot parse ${name}: ${causeOf(error)}`);
   }
   if (!isPlainObject(document)) throw new Error(`${name} is not a JSON object`);
-  const pin =
-    name === "sdk-closure.json"
-      ? document["pin"]
-      : isPlainObject(document["$snapshot"])
-        ? document["$snapshot"]["pin"]
-        : undefined;
+  const pin = pinOf(document, name);
   if (pin !== DSH_PIN.version) throw new Error(`${name} carries pin ${String(pin)}, expected ${DSH_PIN.version}`);
   return text;
 }
