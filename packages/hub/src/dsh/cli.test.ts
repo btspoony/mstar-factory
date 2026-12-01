@@ -113,6 +113,10 @@ describe("dshAssertCommand usage", () => {
     ["relative --executable", ["--executable", "lib/bin.js", "--dsh-home", DSH_HOME]],
     ["relative --dsh-home", ["--executable", EXECUTABLE, "--dsh-home", "dsh-home"]],
     ["relative --node", [...REQUIRED, "--node", "node"]],
+    ["empty --executable", ["--executable", "", "--dsh-home", DSH_HOME]],
+    ["empty --dsh-home", ["--executable", EXECUTABLE, "--dsh-home", ""]],
+    ["empty --node", [...REQUIRED, "--node", ""]],
+    ["empty --profile", [...REQUIRED, "--profile", ""]],
     ["unknown profile", [...REQUIRED, "--profile", "consolex"]],
     ["foreign flag", [...REQUIRED, "--token", "x"]],
     ["positional argument", [...REQUIRED, "extra"]],
@@ -124,6 +128,23 @@ describe("dshAssertCommand usage", () => {
     expect(code).toBe(2);
     expect(text).toContain("usage: hub dsh assert");
     expect(calls).toEqual([]);
+  });
+
+  it("never repeats a supplied argument in the diagnostic", async () => {
+    const credential = "sk-live-9f8e7d6c";
+    const variants: readonly (readonly string[])[] = [
+      ["--profile", credential, ...REQUIRED],
+      [...REQUIRED, `--token=${credential}`, credential],
+      [...REQUIRED, credential],
+    ];
+
+    for (const argv of variants) {
+      const { code, text, calls } = await run(argv);
+
+      expect(code).toBe(2);
+      expect(text).not.toContain(credential);
+      expect(calls).toEqual([]);
+    }
   });
 
   it("prints the usage text and exits 0 for --help", async () => {

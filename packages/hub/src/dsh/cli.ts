@@ -49,12 +49,6 @@ function parse(argv: readonly string[]): Parsed | undefined {
   return { positionals, flags };
 }
 
-/** A flag value, with the empty string treated as absent (a shell can pass `--dsh-home ""`). */
-function valueOf(parsed: Parsed, name: string): string | undefined {
-  const value = parsed.flags.get(name);
-  return value === undefined || value === "" ? undefined : value;
-}
-
 function usage(out: Output, message?: string): number {
   out(`${message === undefined ? "" : `${message}\n`}${USAGE}\n`);
   return 2;
@@ -122,24 +116,27 @@ export async function dshAssertCommand(
   }
   const parsed = parse(argv);
   if (parsed === undefined) return usage(out, "error: a flag is missing its value");
-  if (parsed.positionals.length > 0) return usage(out, `error: unexpected argument ${parsed.positionals[0] ?? ""}`);
-  const foreign = [...parsed.flags.keys()].find((name) => !FLAGS.includes(name));
-  if (foreign !== undefined) return usage(out, `error: unknown flag ${foreign}`);
+  // A diagnostic never repeats what the caller supplied: an argument can be a credential,
+  // and usage output commonly lands in CI logs.
+  if (parsed.positionals.length > 0) return usage(out, "error: unexpected argument; see the usage below");
+  if ([...parsed.flags.keys()].some((name) => !FLAGS.includes(name))) {
+    return usage(out, "error: unknown flag; see the usage below");
+  }
 
-  const executable = valueOf(parsed, "--executable");
+  const executable = parsed.flags.get("--executable");
   if (executable === undefined) return usage(out, "error: --executable is required");
   if (!isAbsolute(executable)) return usage(out, "error: --executable must be an absolute path");
-  const dshHome = valueOf(parsed, "--dsh-home");
+  const dshHome = parsed.flags.get("--dsh-home");
   if (dshHome === undefined) return usage(out, "error: --dsh-home is required");
   if (!isAbsolute(dshHome)) return usage(out, "error: --dsh-home must be an absolute path");
-  const node = valueOf(parsed, "--node");
+  const node = parsed.flags.get("--node");
   if (node !== undefined && !isAbsolute(node)) return usage(out, "error: --node must be an absolute path");
 
   let profiles: readonly ProfileId[] | undefined;
-  const profile = valueOf(parsed, "--profile");
+  const profile = parsed.flags.get("--profile");
   if (profile !== undefined) {
     const id = PROFILE_IDS.find((candidate) => candidate === profile);
-    if (id === undefined) return usage(out, `error: unknown profile ${profile}`);
+    if (id === undefined) return usage(out, `error: --profile must be one of ${PROFILE_IDS.join(" | ")}`);
     profiles = [id];
   }
 
