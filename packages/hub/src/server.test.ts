@@ -1,0 +1,944 @@
+import { execFile } from "node:child_process";
+import { once } from "node:events";
+import { existsSync } from "node:fs";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { Socket } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { promisify } from "node:util";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { cellId, factoryId, type Cell, type Factory } from "@mstar-factory/node";
+import { acquireLease, listLeases, openLeaseDb, type LeaseDb } from "@mstar-factory/node/src/workspace/lease.js";
+import { worktreePathFor } from "@mstar-factory/node/src/workspace/worktree.js";
+import { createBus } from "./bus.js";
+import { startServer, type HubDeps, type ServerHandle } from "./server.js";
+import { createStore } from "./store.js";
+
+const execFileAsync = promisify(execFile);
+
+const repos: string[] = [];
+const stateDirs: string[] = [];
+const dbs: LeaseDb[] = [];
+/** The real handles this fixture opened; a fault wrapper is not one of them. */
+const openedDbs = new WeakSet<LeaseDb>();
+const healers: (() => void)[] = [];
+const started: Hub[] = [];
+/** Barriers a test holds; released in teardown even when its assertions fail. */
+const barriers: (() => void)[] = [];
+/** Work the fixture started and must see settle before it closes dependencies. */
+const work: Promise<unknown>[] = [];
+
+async function git(cwd: string, args: readonly string[]): Promise<string> {
+  const { stdout } = await execFileAsync("git", ["-C", cwd, ...args]);
+  return stdout;
+}
+
+/** A real repository with one commit; `ignore` is the `.gitignore` body. */
+async function newRepo(ignore = ".mstar/\n"): Promise<string> {
+  const repo = await mkdtemp(join(tmpdir(), "mstar-hub-"));
+  repos.push(repo);
+  await git(repo, ["init", "-q", "-b", "main"]);
+  await git(repo, ["config", "user.email", "test@example.com"]);
+  await git(repo, ["config", "user.name", "Test"]);
+  await git(repo, ["config", "core.excludesFile", join(tmpdir(), "mstar-no-excludes")]);
+  await git(repo, ["config", "core.hooksPath", join(repo, ".git", "no-hooks")]);
+  await writeFile(join(repo, ".gitignore"), ignore);
+  await git(repo, ["add", "-A"]);
+  await git(repo, ["commit", "-q", "-m", "init"]);
+  return repo;
+}
+
+async function newDb(): Promise<LeaseDb> {
+  const stateDir = await mkdtemp(join(tmpdir(), "mstar-hub-state-"));
+  stateDirs.push(stateDir);
+  const db = openLeaseDb(stateDir);
+  openedDbs.add(db);
+  dbs.push(db);
+  return db;
+}
+
+afterEach(async () => {
+  // Every fixture is disposed independently of the route under test: heal injected faults, then
+  // force-close each server (which skips the pending-landing refusal and resets sockets), then
+  // close its DB and remove its directories. One failure never skips the rest.
+  for (const heal of healers.splice(0).reverse()) heal();
+  // Release test-owned barriers first: a parked landing must never leave the fixture wedged.
+  for (const release of barriers.splice(0)) release();
+  const failures: unknown[] = [];
+  for (const hub of started.splice(0)) {
+    try {
+      await hub.server.close(true);
+    } catch (cause) {
+      failures.push(cause);
+    }
+  }
+  // Forced close resets sockets but does not join a running landing; wait for it before the DB.
+  const startedWork = await Promise.allSettled(work.splice(0));
+  for (const outcome of startedWork) if (outcome.status === "rejected") failures.push(outcome.reason);
+  for (const db of dbs.splice(0)) {
+    // Identity check: teardown only ever closes a handle this fixture opened, never a wrapper.
+    if (!openedDbs.has(db) || !db.connection.isOpen) continue;
+    try {
+      db.close();
+    } catch (cause) {
+      failures.push(cause);
+    }
+  }
+  const settled = await Promise.allSettled([
+    ...stateDirs.splice(0).map((dir) => rm(dir, { recursive: true, force: true })),
+    ...repos.splice(0).flatMap((repo) => [
+      rm(repo, { recursive: true, force: true }),
+      rm(`${repo}.worktrees`, { recursive: true, force: true }),
+    ]),
+  ]);
+  for (const outcome of settled) if (outcome.status === "rejected") failures.push(outcome.reason);
+  if (failures.length === 1) throw failures[0];
+  if (failures.length > 1) throw new AggregateError(failures, "teardown failed");
+});
+
+/**
+ * A landing held on a promise the test owns: `beforeLand` parks after admission, so `close()` is
+ * provably waiting on an in-flight landing rather than racing the request.
+ */
+function barrier(): { beforeLand: () => Promise<void>; release: () => void; entered: Promise<void> } {
+  // `Promise.withResolvers` is es2024; the workspace targets es2023.
+  let release!: () => void;
+  let enter!: () => void;
+  const held = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const entered = new Promise<void>((resolve) => {
+    enter = resolve;
+  });
+  barriers.push(release);
+  return {
+    beforeLand: () => {
+      enter();
+      return held;
+    },
+    release: () => {
+      release();
+      barriers.splice(barriers.indexOf(release), 1);
+    },
+    entered,
+  };
+}
+
+interface Hub {
+  readonly server: ServerHandle;
+  readonly base: string;
+  readonly deps: HubDeps;
+}
+
+async function startHub(port = 0, db?: LeaseDb, extra: Partial<HubDeps> = {}): Promise<Hub> {
+  const deps: HubDeps = {
+    store: createStore(),
+    bus: createBus(),
+    db: db ?? (await newDb()),
+    slotCap: 3,
+    ttlMs: 60_000,
+    portPool: { base: 51_000, sliceSize: 10 },
+    ...extra,
+  };
+  const server = await startServer({ port, deps });
+  const hub: Hub = { server, base: `http://127.0.0.1:${server.port}`, deps };
+  started.push(hub);
+  return hub;
+}
+
+async function send(
+  base: string,
+  method: "GET" | "POST",
+  path: string,
+  body?: unknown,
+): Promise<{ status: number; body: unknown }> {
+  const response = await fetch(`${base}${path}`, {
+    method,
+    // One connection per request: a pooled keep-alive socket can outlive the server that issued
+    // it, and undici would then reuse it against a later test that reused the port number.
+    headers: {
+      connection: "close",
+      ...(body === undefined ? {} : { "content-type": "application/json" }),
+    },
+    ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+  });
+  return { status: response.status, body: await response.json() };
+}
+
+// The bodies come from our own server; each reader checks the fields it then reads.
+function record(value: unknown): Record<string, unknown> {
+  if (typeof value !== "object" || value === null) throw new Error("body is not an object");
+  return value as Record<string, unknown>;
+}
+
+/** A factory body. The cast is unchecked on purpose: the wire shape is the domain shape. */
+function aFactoryBody(value: unknown): Factory {
+  const body = record(value);
+  if (typeof body["id"] !== "string" || typeof body["name"] !== "string") {
+    throw new Error("body is not a factory");
+  }
+  return body as unknown as Factory;
+}
+
+/** A cell body; same unchecked cast as `aFactoryBody`. */
+function aCellBody(value: unknown): Cell {
+  const body = record(value);
+  if (typeof body["id"] !== "string" || typeof body["state"] !== "string") {
+    throw new Error("body is not a cell");
+  }
+  return body as unknown as Cell;
+}
+
+function anErrorBody(value: unknown): { code: string; details: Record<string, unknown> } {
+  const error = record(record(value)["error"]);
+  if (typeof error["code"] !== "string") throw new Error("body is not a domain error");
+  return { code: error["code"], details: record(error["details"]) };
+}
+
+async function createFactory(base: string): Promise<Factory> {
+  const created = await send(base, "POST", "/factories", { name: "factory-1" });
+  expect(created.status).toBe(201);
+  return aFactoryBody(created.body);
+}
+
+async function createCell(
+  base: string,
+  factoryId: string,
+  body: Record<string, unknown>,
+): Promise<{ status: number; body: unknown }> {
+  return send(base, "POST", `/factories/${factoryId}/cells`, body);
+}
+
+/**
+ * The same connection, with `prepare` throwing for a matching statement: a real sqlite fault,
+ * injected. `times` bounds the fault, so one landing's rollback fails and the next one works.
+ */
+function dbFailingOn(
+  db: LeaseDb,
+  match: string,
+  times = Number.POSITIVE_INFINITY,
+): { db: LeaseDb; heal: () => void } {
+  let remaining = times;
+  const heal = (): void => {
+    remaining = 0;
+  };
+  const failing: LeaseDb = {
+    path: db.path,
+    // Closing the fixture releases the underlying handle it wraps, not a second connection.
+    close: () => db.close(),
+    connection: new Proxy(db.connection, {
+      get(target, property) {
+        if (property === "prepare") {
+          return (sql: string) => {
+            if (remaining > 0 && sql.includes(match)) {
+              remaining -= 1;
+              throw new Error(`injected failure on ${match}`);
+            }
+            return target.prepare(sql);
+          };
+        }
+        // Accessors such as `isTransaction` reject a proxy receiver, so read them on the target.
+        const value = Reflect.get(target, property, target);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    }),
+  };
+  healers.push(heal);
+  return { db: failing, heal };
+}
+
+/**
+ * The same connection whose `nth` `BEGIN IMMEDIATE` raises SQLITE_BUSY, the way a held write lock
+ * reaches `acquireLease`. The counter is the evidence: one call per lease attempt.
+ */
+function dbBusyOnBegin(db: LeaseDb, nth: number): { db: LeaseDb; begins: () => number } {
+  let seen = 0;
+  const connection = new Proxy(db.connection, {
+    get(target, property) {
+      if (property === "exec") {
+        return (sql: string) => {
+          if (sql === "BEGIN IMMEDIATE" && ++seen === nth) {
+            throw Object.assign(new Error("database is locked"), { errcode: 5 });
+          }
+          return target.exec(sql);
+        };
+      }
+      const value = Reflect.get(target, property, target);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+  return { db: { path: db.path, close: () => db.close(), connection }, begins: () => seen };
+}
+
+/**
+ * The same connection, `prepare` throwing while `match` is set: a fixture can move the fault from
+ * one rollback step to the next, which is how a retry advances to a different blocker.
+ */
+function dbFailingWhile(db: LeaseDb): { db: LeaseDb; failOn: (match: string | undefined) => void } {
+  let match: string | undefined;
+  return {
+    failOn: (next) => {
+      match = next;
+    },
+    db: {
+      path: db.path,
+      close: () => db.close(),
+      connection: new Proxy(db.connection, {
+        get(target, property) {
+          if (property === "prepare") {
+            return (sql: string) => {
+              if (match !== undefined && sql.includes(match)) {
+                throw new Error(`injected failure on ${match}`);
+              }
+              return target.prepare(sql);
+            };
+          }
+          const value = Reflect.get(target, property, target);
+          return typeof value === "function" ? value.bind(target) : value;
+        },
+      }),
+    },
+  };
+}
+
+/** The base port of a cell's live port slice, or `undefined` when it has none. */
+function sliceOf(db: LeaseDb, cell: Cell): number | undefined {
+  return listLeases(db, cell.id).find((lease) => lease.kind === "port_slice")?.basePort ?? undefined;
+}
+
+describe("hub server", () => {
+  it("creates a factory and lists it in /status", async () => {
+    const { base } = await startHub();
+
+    const factory = await createFactory(base);
+    expect(factory.name).toBe("factory-1");
+    expect(factory.runState).toBe("running");
+
+    const status = await send(base, "GET", "/status");
+    expect(status.status).toBe(200);
+    expect(status.body).toEqual({ factories: [factory], cells: [], pending: [] });
+  });
+
+  it("refuses a present-but-non-string charterPath with 400 CHARTER_INVALID", async () => {
+    const { base } = await startHub();
+
+    const refused = await send(base, "POST", "/factories", { name: "factory-1", charterPath: 42 });
+
+    expect(refused.status).toBe(400);
+    expect(anErrorBody(refused.body).code).toBe("CHARTER_INVALID");
+    const status = await send(base, "GET", "/status");
+    expect(record(status.body)["factories"]).toEqual([]);
+  });
+
+  it("lands a cell on a real worktree and lists it in /status", async () => {
+    const { base } = await startHub();
+    const repo = await newRepo();
+    const factory = await createFactory(base);
+
+    const created = await createCell(base, factory.id, { repo, charterText: "# charter\n" });
+
+    expect(created.status).toBe(201);
+    const cell = aCellBody(created.body);
+    expect(cell.factoryId).toBe(factory.id);
+    expect(cell.state).toBe("READY");
+    expect(existsSync(worktreePathFor(repo, factory.id, cell.id))).toBe(true);
+
+    const status = await send(base, "GET", "/status");
+    expect(status.body).toEqual({ factories: [factory], cells: [cell], pending: [] });
+  });
+
+  it("takes the first free pool slice and skips one already leased", async () => {
+    const { base, deps } = await startHub();
+    const repo = await newRepo();
+    const factory = await createFactory(base);
+
+    const first = await createCell(base, factory.id, { repo, charterText: "# charter\n" });
+    const second = await createCell(base, factory.id, { repo, charterText: "# charter\n" });
+
+    expect(first.status).toBe(201);
+    expect(second.status).toBe(201);
+    expect(sliceOf(deps.db, aCellBody(first.body))).toBe(51_000);
+    expect(sliceOf(deps.db, aCellBody(second.body))).toBe(51_010);
+  });
+
+  it("refuses a cell for an unknown factory with 404 NOT_FOUND", async () => {
+    const { base } = await startHub();
+
+    const refused = await createCell(base, "missing", {
+      repo: await newRepo(),
+      charterText: "# charter\n",
+    });
+
+    expect(refused.status).toBe(404);
+    expect(anErrorBody(refused.body).code).toBe("NOT_FOUND");
+  });
+
+  it("answers an unknown route with 404", async () => {
+    const { base } = await startHub();
+
+    const missing = await send(base, "GET", "/nowhere");
+
+    expect(missing.status).toBe(404);
+    expect(anErrorBody(missing.body).code).toBe("NOT_FOUND");
+  });
+
+  it("reports a repository that does not ignore .mstar/ as 409 LANDING_FAILED", async () => {
+    const { base } = await startHub();
+    const repo = await newRepo("node_modules/\n");
+    const factory = await createFactory(base);
+
+    const refused = await createCell(base, factory.id, { repo, charterText: "# charter\n" });
+
+    expect(refused.status).toBe(409);
+    const error = anErrorBody(refused.body);
+    expect(error.code).toBe("LANDING_FAILED");
+    expect(aCellBody(error.details["cell"]).state).toBe("CELL_SETUP_FAILED");
+    // Rollback finished, so nothing is left to retry.
+    expect(record(refused.body)["landing"]).toBeUndefined();
+  });
+
+  it("reports a taken port slice as 409 LEASE_REFUSED with the queued cell", async () => {
+    const { base } = await startHub();
+    const repo = await newRepo();
+    const factory = await createFactory(base);
+    const first = await createCell(base, factory.id, { repo, charterText: "# charter\n" });
+    expect(first.status).toBe(201);
+
+    const refused = await createCell(base, factory.id, {
+      repo,
+      charterText: "# charter\n",
+      basePort: 51_000,
+      portCount: 10,
+    });
+
+    expect(refused.status).toBe(409);
+    const error = anErrorBody(refused.body);
+    expect(error.code).toBe("LEASE_REFUSED");
+    expect(aCellBody(error.details["cell"]).state).toBe("QUEUED");
+  });
+
+  it("reports an incomplete rollback as a pending landing in /status, then retries it", async () => {
+    // One failing release: the unwind stops with both reservations still live, and the retry that
+    // follows finds a healed store, so the retained handle really finishes the cleanup.
+    const db = await newDb();
+    const { base, deps } = await startHub(0, dbFailingOn(db, "UPDATE leases SET expires_at", 1).db);
+    const repo = await newRepo("node_modules/\n");
+    const factory = await createFactory(base);
+
+    const refused = await createCell(base, factory.id, { repo, charterText: "# charter\n" });
+
+    expect(refused.status).toBe(409);
+    const body = record(refused.body);
+    const error = anErrorBody(refused.body);
+    expect(error.code).toBe("LANDING_FAILED");
+    // The domain's own cleanup hint names an in-process handle, not a wire operation.
+    expect(error.details["cleanup"]).toBeUndefined();
+    expect(record(body["landing"])["retryable"]).toBe(true);
+    const cell = aCellBody(error.details["cell"]);
+    expect(listLeases(deps.db, cell.id).map((lease) => lease.kind)).toEqual(["slot", "port_slice"]);
+
+    // The pending list is the recovery path the response points at.
+    const status = await send(base, "GET", "/status");
+    const pending = record(status.body)["pending"];
+    expect(pending).toEqual([{ factoryId: factory.id, cellId: cell.id, residue: expect.stringContaining("release") }]);
+
+    const retried = await send(base, "POST", `/factories/${factory.id}/cells/${cell.id}/retry`);
+    expect(retried.status).toBe(200);
+    expect(retried.body).toEqual({ resolved: true });
+    // The reservations the handle existed to release are actually gone, and the entry is consumed.
+    expect(listLeases(deps.db, cell.id)).toEqual([]);
+    expect(record((await send(base, "GET", "/status")).body)["pending"]).toEqual([]);
+  });
+
+  it("keeps the pending entry when a retry still cannot finish, and the retry answers truthfully", async () => {
+    const db = await newDb();
+    const { base, deps } = await startHub(0, dbFailingOn(db, "UPDATE leases SET expires_at").db);
+    const repo = await newRepo("node_modules/\n");
+    const factory = await createFactory(base);
+
+    const refused = await createCell(base, factory.id, { repo, charterText: "# charter\n" });
+    const cell = aCellBody(anErrorBody(refused.body).details["cell"]);
+
+    const retried = await send(base, "POST", `/factories/${factory.id}/cells/${cell.id}/retry`);
+
+    expect(retried.status).toBe(409);
+    const body = record(retried.body);
+    expect(body["resolved"]).toBe(false);
+    expect(anErrorBody(retried.body).code).toBe("LANDING_FAILED");
+    expect(record(body["landing"])["retryable"]).toBe(true);
+    // Still stranded, still reachable: the entry did not disappear on a failed retry.
+    expect(listLeases(deps.db, cell.id).map((lease) => lease.kind)).toEqual(["slot", "port_slice"]);
+    expect(record((await send(base, "GET", "/status")).body)["pending"]).toHaveLength(1);
+  });
+
+  it("answers 404 when a retry names no pending landing", async () => {
+    const { base, deps } = await startHub();
+
+    const retried = await send(base, "POST", "/factories/f1/cells/c1/retry");
+
+    expect(retried.status).toBe(404);
+    expect(anErrorBody(retried.body).code).toBe("NOT_FOUND");
+    expect(record((await send(base, "GET", "/status")).body)["pending"]).toEqual([]);
+    expect(deps.store.listCells()).toEqual([]);
+  });
+
+  it("reports the failing CELL_SETUP_FAILED cell when a setup failure cannot roll back", async () => {
+    // The setup fails after the worktree exists; its unwind then fails one release, leaving the
+    // handle's pre-transition LANDING snapshot as the wrong cell to report.
+    const failing = dbFailingOn(await newDb(), "UPDATE leases SET expires_at", 1);
+    const { base } = await startHub(0, failing.db);
+    const repo = await newRepo("node_modules/\n");
+    const factory = await createFactory(base);
+
+    const refused = await createCell(base, factory.id, { repo, charterText: "# charter\n" });
+
+    expect(refused.status).toBe(409);
+    const error = anErrorBody(refused.body);
+    expect(error.code).toBe("LANDING_FAILED");
+    const cell = aCellBody(error.details["cell"]);
+    expect(cell.state).toBe("CELL_SETUP_FAILED");
+    expect(cell.failureReason).toContain("gitignore_missing_mstar");
+    // The recovery handle names the same cell, so both facts agree.
+    expect(record((await send(base, "GET", "/status")).body)["pending"]).toEqual([
+      { factoryId: factory.id, cellId: cell.id, residue: expect.any(String) },
+    ]);
+  });
+
+  it("refuses to close when a landing fails during the drain and leaves a pending entry", async () => {
+    const failing = dbFailingOn(await newDb(), "UPDATE leases SET expires_at", 1);
+    const gate = barrier();
+    const { server, base } = await startHub(0, failing.db, { beforeLand: gate.beforeLand });
+    const repo = await newRepo("node_modules/\n");
+    const factory = await createFactory(base);
+
+    // No await: the landing is parked at the barrier when close() starts, so it cannot finish first.
+    const request = createCell(base, factory.id, { repo, charterText: "# charter\n" });
+    work.push(request);
+    await gate.entered;
+    const closing = server.close();
+    gate.release();
+    await expect(closing).rejects.toThrow(/HUB_PENDING_LANDINGS/);
+
+    // The refusal came after the drain saw the new entry, and the hub still serves recovery.
+    const refused = await request;
+    const cell = aCellBody(anErrorBody(refused.body).details["cell"]);
+    expect((await send(base, "GET", "/health")).status).toBe(200);
+    expect(record((await send(base, "GET", "/status")).body)["pending"]).toEqual([
+      { factoryId: factory.id, cellId: cell.id, residue: expect.any(String) },
+    ]);
+  });
+
+  it("refuses to close while a pending landing would be stranded", async () => {
+    const db = await newDb();
+    const { server, base } = await startHub(0, dbFailingOn(db, "UPDATE leases SET expires_at").db);
+    const repo = await newRepo("node_modules/\n");
+    const factory = await createFactory(base);
+
+    const refused = await createCell(base, factory.id, { repo, charterText: "# charter\n" });
+    const cell = aCellBody(anErrorBody(refused.body).details["cell"]);
+
+    await expect(server.close()).rejects.toThrow(`HUB_PENDING_LANDINGS: ${factory.id}/${cell.id}`);
+
+    // The refusal keeps the hub serving, so the recovery route is still reachable.
+    expect((await send(base, "GET", "/health")).status).toBe(200);
+    expect(record((await send(base, "GET", "/status")).body)["pending"]).toHaveLength(1);
+  });
+
+  it("never advances to the next pool slice when a rollback was incomplete", async () => {
+    const db = await newDb();
+    // The pool's first slice is already taken, so this landing is refused at the slice, and its
+    // slot release fails once: the rollback strands the slot instead of finishing.
+    const held = acquireLease(db, {
+      kind: "port_slice",
+      factoryId: factoryId("holder"),
+      cellId: cellId("holder-cell"),
+      pid: process.pid,
+      basePort: 51_000,
+      portCount: 10,
+      ttlMs: 60_000,
+    });
+    expect(held.ok).toBe(true);
+
+    const { base, deps } = await startHub(0, dbFailingOn(db, "UPDATE leases SET expires_at", 1).db);
+    const repo = await newRepo();
+    const factory = await createFactory(base);
+
+    const refused = await createCell(base, factory.id, { repo, charterText: "# charter\n" });
+
+    // Advancing would have landed the cell on 51_010 and answered 201.
+    expect(refused.status).toBe(409);
+    expect(anErrorBody(refused.body).code).toBe("LEASE_REFUSED");
+    expect(record(record(refused.body)["landing"])["retryable"]).toBe(true);
+    const cell = aCellBody(anErrorBody(refused.body).details["cell"]);
+    expect(cell.state).toBe("QUEUED");
+    // The stuck rollback is registered, so a caller can finish it instead of waiting for expiry.
+    expect(record((await send(base, "GET", "/status")).body)["pending"]).toHaveLength(1);
+    // No later slice was taken for a cell whose first attempt could not unwind.
+    expect(sliceOf(deps.db, cell)).toBeUndefined();
+    expect(existsSync(worktreePathFor(repo, factory.id, cell.id))).toBe(false);
+  });
+
+  it("answers a busy lease store immediately instead of walking the pool", async () => {
+    const real = await newDb();
+    // 1 is the slot lease, 2 the port slice: the busy answer must come from the slice.
+    const busy = dbBusyOnBegin(real, 2);
+    const { base } = await startHub(0, busy.db);
+    const repo = await newRepo();
+    const factory = await createFactory(base);
+
+    const refused = await createCell(base, factory.id, { repo, charterText: "# charter\n" });
+
+    // Nothing was taken, so the next slice would be refused the same way: this is the answer.
+    expect(refused.status).toBe(409);
+    const error = anErrorBody(refused.body);
+    expect(error.code).toBe("LEASE_REFUSED");
+    expect(error.details["reason"]).toBe("waiting_port_slice");
+    expect(error.details["busy"]).toBe(true);
+    expect(record(refused.body)["landing"]).toBeUndefined();
+    // One slot attempt plus one slice attempt; walking the pool would have begun again.
+    expect(busy.begins()).toBe(2);
+    expect(aCellBody(error.details["cell"]).state).toBe("QUEUED");
+    expect(existsSync(worktreePathFor(repo, factory.id, aCellBody(error.details["cell"]).id))).toBe(false);
+  });
+
+  it("rejects a present but invalid port slice with 400 CHARTER_INVALID", async () => {
+    const { base, deps } = await startHub();
+    const repo = await newRepo();
+    const factory = await createFactory(base);
+
+    const cases: readonly Record<string, unknown>[] = [
+      { repo, charterText: "# charter\n", basePort: "5100", portCount: 10 },
+      { repo, charterText: "# charter\n", basePort: 51_000, portCount: 10.5 },
+      { repo, charterText: "# charter\n", portCount: 10 },
+      { repo, charterText: "# charter\n", basePort: 51_000 },
+      { repo, charterText: "# charter\n", basePort: null, portCount: null },
+    ];
+
+    for (const body of cases) {
+      const refused = await createCell(base, factory.id, body);
+      expect(refused.status).toBe(400);
+      const error = anErrorBody(refused.body);
+      expect(error.code).toBe("CHARTER_INVALID");
+      // The malformed value is never echoed back.
+      expect(JSON.stringify(error)).not.toContain("5100");
+    }
+
+    // Nothing was leased or stored for any of them.
+    expect(deps.store.listCells()).toEqual([]);
+  });
+
+  it("answers /health", async () => {
+    const { base } = await startHub();
+
+    const health = await send(base, "GET", "/health");
+
+    expect(health.status).toBe(200);
+    expect(health.body).toEqual({ ok: true });
+  });
+
+  it("binds 127.0.0.1 only", async () => {
+    const { server } = await startHub();
+
+    // The bound address, not a probe of an endpoint this process does not own: an IPv6 probe can
+    // fail for host reasons and cannot show which address the listener actually took.
+    expect(server.address).toBe("127.0.0.1");
+  });
+
+  it("rejects a second server on the same port with HUB_PORT_OCCUPIED", async () => {
+    const { server, base } = await startHub();
+
+    await expect(
+      startServer({
+        port: server.port,
+        deps: { store: createStore(), bus: createBus(), db: await newDb(), slotCap: 3, ttlMs: 60_000 },
+      }),
+    ).rejects.toThrow("HUB_PORT_OCCUPIED");
+
+    // The refused start never displaced the running server.
+    expect((await send(base, "GET", "/health")).status).toBe(200);
+  });
+
+  it("waits for an in-flight landing and refuses a second request while closing", async () => {
+    const gate = barrier();
+    const { server, base, deps } = await startHub(0, undefined, { beforeLand: gate.beforeLand });
+    const repo = await newRepo();
+    const factory = await createFactory(base);
+
+    const pending = createCell(base, factory.id, { repo, charterText: "# charter\n" });
+    work.push(pending);
+    // The landing is parked at the barrier, so nothing about it can finish behind our back.
+    await gate.entered;
+
+    let closed = false;
+    const closing = server.close().then(() => {
+      closed = true;
+    });
+
+    // Admission is fenced inside close(): a later request is refused, and close() has not resolved
+    // while the landing is still exactly where the test parked it.
+    expect(anErrorBody((await send(base, "GET", "/health")).body).code).toBe("SHUTTING_DOWN");
+    expect(closed).toBe(false);
+    expect(deps.store.listCells()).toEqual([]);
+
+    gate.release();
+    await closing;
+    const created = await pending;
+    expect(created.status).toBe(201);
+    const cell = aCellBody(created.body);
+    expect(cell.state).toBe("READY");
+    expect(deps.store.listCells()).toEqual([cell]);
+  });
+
+  it("settles every overlapping close() call with the same outcome", async () => {
+    const gate = barrier();
+    const { server, base } = await startHub(0, undefined, { beforeLand: gate.beforeLand });
+    const repo = await newRepo();
+    const factory = await createFactory(base);
+
+    const pending = createCell(base, factory.id, { repo, charterText: "# charter\n" });
+    await gate.entered;
+
+    // Two callers join the same shutdown before the last response finishes: neither may be
+    // stranded by the other's arrival.
+    const first = server.close();
+    const second = server.close();
+    gate.release();
+
+    await expect(Promise.all([first, second])).resolves.toEqual([undefined, undefined]);
+    expect((await pending).status).toBe(201);
+  });
+
+  it("upgrades a blocked graceful close when a caller forces it", async () => {
+    const gate = barrier();
+    const { server, base, deps } = await startHub(0, undefined, { beforeLand: gate.beforeLand });
+    const repo = await newRepo();
+    const factory = await createFactory(base);
+
+    // A forced stop resets this request's socket, so its response may never arrive; teardown only
+    // needs it to finish, not to succeed.
+    const request = createCell(base, factory.id, { repo, charterText: "# charter\n" }).catch(
+      () => undefined,
+    );
+    work.push(request);
+    await gate.entered;
+
+    // A starts a graceful close that is provably blocked on the parked landing.
+    let gracefulSettled = false;
+    const graceful = server.close().then(() => {
+      gracefulSettled = true;
+    });
+    await Promise.resolve();
+    expect(gracefulSettled).toBe(false);
+
+    // B forces. It must not join the blocked attempt passively: the drain is abandoned and the
+    // stop completes while the landing is still exactly where the test parked it.
+    await server.close(true);
+    expect(gracefulSettled).toBe(true);
+    await graceful;
+
+    // The parked landing was not silently dropped: releasing it lets the work finish, and its
+    // outcome is still applied to the store (a destroyed socket does not cancel the mutation).
+    gate.release();
+    await request;
+    // The parked landing was not cancelled: it ran to completion and its result is in the store.
+    await vi.waitFor(() => expect(deps.store.listCells()).toHaveLength(1));
+  });
+
+  it("settles a forced close that arrives while the listener is closing", async () => {
+    // A stalled request keeps its socket active until the request timeout settles it, so the
+    // listener stage can genuinely be in progress when force arrives.
+    const { server } = await startHub(0, undefined, { closeDrainTimeoutMs: 2_000 });
+    const socket = new Socket();
+    socket.on("data", () => undefined);
+
+    try {
+      await new Promise<void>((settle) => socket.connect(server.port, "127.0.0.1", settle));
+      socket.write(
+        "POST /factories HTTP/1.1\r\nhost: 127.0.0.1\r\nconnection: keep-alive\r\n" +
+          "content-type: application/json\r\ncontent-length: 100\r\n\r\n{",
+      );
+      await new Promise((settle) => setTimeout(settle, 20));
+
+      const graceful = server.close().catch(() => undefined);
+      await new Promise((settle) => setTimeout(settle, 20));
+      // Force settles regardless of which stage the graceful attempt had reached.
+      await expect(server.close(true)).resolves.toBeUndefined();
+      await graceful;
+    } finally {
+      socket.destroy();
+    }
+  });
+
+  it("bounds the wait for a peer that stops reading", async () => {
+    // A tiny drain bound keeps the test fast; the shipped default is 5 s.
+    const { server, deps } = await startHub(0, undefined, { closeDrainTimeoutMs: 50 });
+    for (let index = 0; index < 20_000; index += 1) {
+      deps.store.putFactory({ id: factoryId(`b-${index}`), name: `f-${index}`, charterPath: null, runState: "running" });
+    }
+
+    const socket = new Socket();
+    socket.on("data", () => undefined);
+    await new Promise<void>((settle) => socket.connect(server.port, "127.0.0.1", settle));
+    socket.write("GET /status HTTP/1.1\r\nhost: 127.0.0.1\r\n\r\n");
+    await once(socket, "data");
+    // Never resumed: the body cannot finish, so only the bound can release close().
+    socket.pause();
+
+    try {
+      await expect(server.close()).resolves.toBeUndefined();
+    } finally {
+      socket.destroy();
+    }
+  });
+
+  it("delivers a complete response that was still buffered when close() began", async () => {
+    const { server, deps } = await startHub();
+    // Far larger than any socket buffer: the response cannot finish until the peer reads it.
+    const FACTORIES = 200_000;
+    for (let index = 0; index < FACTORIES; index += 1) {
+      deps.store.putFactory({ id: factoryId(`f-${index}`), name: `factory-${index}`, charterPath: null, runState: "running" });
+    }
+
+    const socket = new Socket();
+    const chunks: Buffer[] = [];
+    socket.on("data", (chunk: Buffer) => chunks.push(chunk));
+    try {
+      await new Promise<void>((settle) => socket.connect(server.port, "127.0.0.1", settle));
+      socket.write("GET /status HTTP/1.1\r\nhost: 127.0.0.1\r\n\r\n");
+      // Arm the terminal signal before reading anything, so a fast peer cannot fire it early.
+      const ended = once(socket, "end");
+      // Read the first bytes, then stop: backpressure holds the rest in the server's send buffer.
+      await once(socket, "data");
+      socket.pause();
+
+      let closed = false;
+      const closing = server.close().then(() => {
+        closed = true;
+      });
+      // The buffered response has not finished, so close() is provably still waiting.
+      expect(closed).toBe(false);
+
+      socket.resume();
+      await closing;
+      await ended;
+
+      const raw = Buffer.concat(chunks).toString("utf8");
+      const body = raw.slice(raw.indexOf("\r\n\r\n") + 4);
+      // The full body arrived, not a truncated prefix: it parses, and the count is the whole store.
+      const parsed = JSON.parse(body) as { factories: unknown[] };
+      expect(parsed.factories).toHaveLength(FACTORIES);
+    } finally {
+      socket.destroy();
+    }
+  });
+
+  it("reports the residue of the step a retry actually stopped on", async () => {
+    // The first attempt cannot undo the worktree; heal that, and the lease release fails instead.
+    // The pending entry must follow the retry rather than repeat its first failure forever.
+    const switching = dbFailingWhile(await newDb());
+    const { base } = await startHub(0, switching.db);
+    const repo = await newRepo("node_modules/\n");
+    const factory = await createFactory(base);
+
+    // The mount release fails first; the next attempt gets past it and the worktree removal fails.
+    switching.failOn("DELETE FROM mounts");
+    const refused = await createCell(base, factory.id, { repo, charterText: "# charter\n" });
+    const cell = aCellBody(anErrorBody(refused.body).details["cell"]);
+    const first = record(record(refused.body)["landing"])["residue"];
+    expect(String(first)).toContain("release mount");
+
+    // A different outstanding step now: the status must name the current one, not the first.
+    switching.failOn("UPDATE leases SET expires_at");
+    const retried = await send(base, "POST", `/factories/${factory.id}/cells/${cell.id}/retry`);
+    expect(retried.status).toBe(409);
+    const second = record(record(retried.body)["landing"])["residue"];
+    expect(second).not.toBe(first);
+    expect(String(second)).toContain("release");
+
+    const status = await send(base, "GET", "/status");
+    const pending = record(status.body)["pending"];
+    expect(record((pending as unknown[])[0])["residue"]).toBe(second);
+
+    // Heal the remaining blocker so the teardown's recovery route can finish this landing.
+    switching.failOn(undefined);
+    const healed = await send(base, "POST", `/factories/${factory.id}/cells/${cell.id}/retry`);
+    expect(healed.status).toBe(200);
+  });
+
+  it("rejects a relative repo path with 400 CHARTER_INVALID", async () => {
+    const { base } = await startHub();
+    const factory = await createFactory(base);
+
+    const refused = await createCell(base, factory.id, { repo: "relative/path", charterText: "# c\n" });
+
+    expect(refused.status).toBe(400);
+    expect(anErrorBody(refused.body).code).toBe("CHARTER_INVALID");
+  });
+
+  it("rejects an out-of-range port slice with 400 before leasing anything", async () => {
+    const { base, deps } = await startHub();
+    const repo = await newRepo();
+    const factory = await createFactory(base);
+
+    for (const body of [
+      { repo, charterText: "# c\n", basePort: 0, portCount: 10 },
+      { repo, charterText: "# c\n", basePort: 70_000, portCount: 10 },
+      { repo, charterText: "# c\n", basePort: 51_000, portCount: 0 },
+      { repo, charterText: "# c\n", basePort: 65_530, portCount: 10 },
+    ]) {
+      const refused = await createCell(base, factory.id, body);
+      expect(refused.status).toBe(400);
+      expect(anErrorBody(refused.body).code).toBe("CHARTER_INVALID");
+    }
+
+    // No lease was taken by any refused request.
+    const rows = deps.db.connection.prepare("SELECT lease_id FROM leases").all();
+    expect(rows).toEqual([]);
+  });
+
+  it("refuses an oversized body with 400 instead of buffering it", async () => {
+    const { server, base } = await startHub();
+    const factory = await createFactory(base);
+    // Just past the Hub's 1 MiB cap: the client stops writing there, so the refusal is readable.
+    const payload = JSON.stringify({ repo: "/tmp", charterText: "x".repeat(1024 * 1024 + 64 * 1024) });
+
+    const socket = new Socket();
+    const chunks: Buffer[] = [];
+    socket.on("data", (chunk: Buffer) => chunks.push(chunk));
+    await new Promise<void>((settle) => socket.connect(server.port, "127.0.0.1", settle));
+    socket.write(
+      `POST /factories/${factory.id}/cells HTTP/1.1\r\nhost: 127.0.0.1\r\n` +
+        `content-type: application/json\r\nconnection: close\r\n` +
+        `content-length: ${Buffer.byteLength(payload)}\r\n\r\n`,
+    );
+    socket.write(payload);
+    await once(socket, "end").catch(() => undefined);
+
+    const raw = Buffer.concat(chunks).toString("utf8");
+    expect(raw).toContain("400");
+    expect(raw).toContain("CHARTER_INVALID");
+    socket.destroy();
+  });
+
+  it("answers an array body as not-an-object", async () => {
+    const { base } = await startHub();
+
+    const refused = await send(base, "POST", "/factories", []);
+
+    expect(refused.status).toBe(400);
+    expect(anErrorBody(refused.body).code).toBe("CHARTER_INVALID");
+    expect(String(record(record(refused.body)["error"])["message"])).toContain("must be an object");
+  });
+
+  it("keeps the worktree on disk when the server closes", async () => {
+    const { server, base } = await startHub();
+    const repo = await newRepo();
+    const factory = await createFactory(base);
+    const created = await createCell(base, factory.id, { repo, charterText: "# charter\n" });
+    const cell = aCellBody(created.body);
+
+    await server.close();
+
+    expect(existsSync(worktreePathFor(repo, factory.id, cell.id))).toBe(true);
+  });
+});
