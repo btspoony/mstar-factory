@@ -169,7 +169,9 @@ export async function landCell(
    * surviving stack goes into `details.cleanup` so the caller can finish it instead of stranding
    * the reservations; the error is still the whole answer, so `Result` keeps its single shape.
    */
-  const cancel = async (error: DomainError): Promise<Result<CellHandle>> => {
+  const cancel = async (
+    error: DomainError,
+  ): Promise<Extract<Result<CellHandle>, { ok: false }>> => {
     const rollback = await drain();
     if (rollback === undefined) return { ok: false, error };
     return {
@@ -184,10 +186,13 @@ export async function landCell(
   /** Test observability: whether a teardown is currently running on this landing. */
   const teardownInFlight = (): boolean => inFlight !== undefined;
 
-  /** Every `return finishCancel(...)` hands back the resumable companion when cleanup was stuck. */
+  /**
+   * Every `return finishCancel(...)` hands back the resumable companion with the original error.
+   * `details.cleanup` is present only when the rollback could not finish — the same case in which
+   * that companion is the caller's way to finish it.
+   */
   const finishCancel = async (error: DomainError): Promise<LandResult> => {
     const settled = await cancel(error);
-    if (settled.ok) return settled;
     return {
       ...settled,
       // No destructive member: the failure reports, and cleanup is an explicit operator call.

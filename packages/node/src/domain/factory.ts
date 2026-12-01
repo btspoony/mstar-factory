@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { ok, type Result } from "./errors.js";
 import { factoryId, type FactoryId } from "./ids.js";
 
@@ -12,7 +13,7 @@ export interface Factory {
 
 export function createFactory(input: { name: string; charterPath?: string }): Result<Factory> {
   return ok({
-    id: factoryId(crypto.randomUUID()),
+    id: factoryId(randomUUID()),
     name: input.name,
     charterPath: input.charterPath ?? null,
     runState: "running",

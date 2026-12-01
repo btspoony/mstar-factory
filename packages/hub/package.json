@@ -16,6 +16,7 @@
     "test": "vitest run --passWithNoTests"
   },
   "devDependencies": {
+    "@types/node": "^24.19.4",
     "vite-node": "3.2.4"
   }
 }

@@ -191,6 +191,9 @@ importers:
         specifier: workspace:*
         version: link:../node
     devDependencies:
+      '@types/node':
+        specifier: ^24.19.4
+        version: 24.19.4
       vite-node:
         specifier: 3.2.4
         version: 3.2.4(@types/node@24.19.4)
