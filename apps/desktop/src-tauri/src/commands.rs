@@ -185,9 +185,10 @@ pub async fn probe_env(cell: State<'_, TokenCell>) -> Result<serde_json::Value, 
 }
 
 /// One socket per webview window, owned by the managed registry: a new call
-/// replaces the window's prior task, `WindowEvent::Destroyed` or
-/// `unsubscribe_hub_events` aborts it, and a failed `channel.send` ends it.
-/// There is no reconnect (A-22).
+/// replaces the window's prior task, `WindowEvent::Destroyed` or a
+/// generation-scoped `unsubscribe_hub_events` aborts it, and a failed
+/// `channel.send` ends it. There is no reconnect (A-22). The returned id is the
+/// subscription's generation, the only handle a later teardown may use.
 #[tauri::command]
 pub async fn subscribe_hub_events(
     window: WebviewWindow,
@@ -196,7 +197,7 @@ pub async fn subscribe_hub_events(
     channel: Channel<HubEventFrame>,
     cell: State<'_, TokenCell>,
     registry: State<'_, Arc<SubscriptionRegistry>>,
-) -> Result<(), ShellError> {
+) -> Result<u64, ShellError> {
     let url = match kind.as_str() {
         "summary" => hub::summary_url(),
         "stage" => hub::stage_url(factory_id.as_deref().ok_or_else(|| {
@@ -216,9 +217,9 @@ pub async fn subscribe_hub_events(
     let label = window.label().to_string();
     let registry = Arc::clone(registry.inner());
 
-    // Prologue without an await: the `Pending` entry and its task handle exist
-    // before any connect is polled, so a teardown during the handshake cancels
-    // the connection instead of leaving it to be installed afterwards.
+    // Prologue without an await: the `Pending` entry exists, the task is
+    // spawned behind a start barrier and its handle is attached before the
+    // barrier opens, so teardown can always abort a connect that never ran.
     let generation = registry.begin(&label);
     if registry.mark_hooked(&label) {
         let destroyed = Arc::clone(&registry);
@@ -229,31 +230,43 @@ pub async fn subscribe_hub_events(
             }
         });
     }
+    let (start, waiting) = tokio::sync::oneshot::channel::<()>();
     let task = {
         let registry = Arc::clone(&registry);
         let task_label = label.clone();
         tauri::async_runtime::spawn(async move {
             registry
-                .drive(&task_label, generation, hub::connect(&url, &token), |frame| {
-                    // A closed window leaves nothing to send to; the task ends with it.
-                    channel.send(frame).map_err(|error| error.to_string())
-                })
+                .drive(
+                    &task_label,
+                    generation,
+                    waiting,
+                    hub::connect(&url, &token),
+                    |frame| {
+                        // A closed window leaves nothing to send to; the task ends with it.
+                        channel.send(frame).map_err(|error| error.to_string())
+                    },
+                )
                 .await;
         })
     };
-    registry.attach(&label, generation, task);
-    Ok(())
+    // A refused attach (the entry was replaced or destroyed in between) drops
+    // `start` with the task, so it ends without ever connecting.
+    if registry.attach(&label, generation, task) {
+        let _ = start.send(());
+    }
+    Ok(generation)
 }
 
-/// Explicit teardown from the webview: the page is going away (`pagehide`), so
-/// its socket must not outlive it.
+/// Generation-scoped teardown from the webview: only the caller's own
+/// subscription is removed, so a delayed pagehide from an older page can never
+/// retire the page that replaced it. `true` when the generation was current.
 #[tauri::command]
 pub async fn unsubscribe_hub_events(
     window: WebviewWindow,
+    generation: u64,
     registry: State<'_, Arc<SubscriptionRegistry>>,
-) -> Result<(), ShellError> {
-    let _ = registry.remove(&window.label().to_string());
-    Ok(())
+) -> Result<bool, ShellError> {
+    Ok(registry.remove_if(&window.label().to_string(), generation))
 }
 
 #[cfg(test)]

@@ -44,8 +44,8 @@ const flow = createRefreshFlow({
   rows: () => rows,
 });
 
-window.addEventListener("pagehide", () => flow.dispose());
-window.addEventListener("beforeunload", () => flow.dispose());
+window.addEventListener("pagehide", () => void flow.dispose());
+window.addEventListener("beforeunload", () => void flow.dispose());
 
 refreshButton.addEventListener("click", () => {
   refreshButton.disabled = true;

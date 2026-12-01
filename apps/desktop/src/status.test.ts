@@ -181,10 +181,17 @@ describe("toShellError", () => {
 });
 
 describe("createRefreshFlow", () => {
+  interface FakeRegistry {
+    subscribe(): number;
+    unsubscribe(generation: number): boolean;
+    current(): number | null;
+  }
+
   interface Harness {
     readonly flow: RefreshFlow;
     readonly commands: string[];
     readonly panels: ProbePanel[];
+    readonly unsubscribed: number[];
     readonly statuses: Array<{
       configured: boolean;
       ping: PingOutcome;
@@ -196,7 +203,7 @@ describe("createRefreshFlow", () => {
     /** Resolves once the flow has issued the next `command`. */
     whenCommand(command: string): Promise<void>;
     emit(type: string): void;
-    dispose(): void;
+    dispose(): Promise<void>;
     state(): FlowState;
   }
 
@@ -208,6 +215,8 @@ describe("createRefreshFlow", () => {
     readonly tokenGate?: Promise<void>;
     readonly pingGate?: Promise<void>;
     readonly subscribeGate?: Promise<void>;
+    readonly subscribeError?: ShellError;
+    readonly registry?: FakeRegistry;
   }
 
   const report = (): ProbeReport => ({
@@ -224,9 +233,31 @@ describe("createRefreshFlow", () => {
     return { promise, resolve };
   }
 
+  // The Rust registry's generation ownership, in memory: subscribe allocates the
+  // next generation; unsubscribe removes only when it is current.
+  function memoryRegistry(): FakeRegistry {
+    let next = 0;
+    let current: number | null = null;
+    return {
+      subscribe: () => {
+        next += 1;
+        current = next;
+        return next;
+      },
+      unsubscribe: (generation) => {
+        if (current !== generation) return false;
+        current = null;
+        return true;
+      },
+      current: () => current,
+    };
+  }
+
   function harness(options: Options = {}): Harness {
+    const registry = options.registry ?? memoryRegistry();
     const commands: string[] = [];
     const panels: ProbePanel[] = [];
+    const unsubscribed: number[] = [];
     const statuses: Harness["statuses"] = [];
     const channels: Array<(frame: HubEventFrame) => void> = [];
     const waiters: Array<{ command: string; target: number; resolve: () => void }> = [];
@@ -242,7 +273,7 @@ describe("createRefreshFlow", () => {
       }
     };
     const flow = createRefreshFlow({
-      invoke: async (command) => {
+      invoke: async (command, args) => {
         commands.push(command);
         reached(command);
         switch (command) {
@@ -256,11 +287,22 @@ describe("createRefreshFlow", () => {
             return { origin: "127.0.0.1:4270", latencyMs: 1 };
           case "probe_env":
             return (options.probe ?? (async () => report()))();
-          case "subscribe_hub_events":
+          case "subscribe_hub_events": {
+            if (options.subscribeError !== undefined) {
+              await options.subscribeGate;
+              throw options.subscribeError;
+            }
+            // The command allocates its generation before the IPC reply lands.
+            const generation = registry.subscribe();
             await options.subscribeGate;
+            return generation;
+          }
+          case "unsubscribe_hub_events": {
+            const generation = (args as { generation: number }).generation;
+            unsubscribed.push(generation);
+            registry.unsubscribe(generation);
             return null;
-          case "unsubscribe_hub_events":
-            return null;
+          }
           default:
             throw new Error(`unexpected command: ${command}`);
         }
@@ -281,6 +323,7 @@ describe("createRefreshFlow", () => {
       flow,
       commands,
       panels,
+      unsubscribed,
       statuses,
       subscribeCount: () => count("subscribe_hub_events"),
       unsubscribeCount: () => count("unsubscribe_hub_events"),
@@ -314,6 +357,7 @@ describe("createRefreshFlow", () => {
     probe.resolve(report());
     await running;
     expect(h.panels).toHaveLength(1);
+    expect(h.state().live).toBe(1);
   });
 
   it("delivers events while the probe is pending and applies its result later", async () => {
@@ -367,21 +411,24 @@ describe("createRefreshFlow", () => {
 
     h.emit("hub.disconnected");
     expect(h.statuses.at(-1)?.lastEvent).toBe("hub.disconnected");
+    expect(h.state().live).toBeNull();
 
     await h.flow.refresh();
     expect(h.subscribeCount()).toBe(2);
+    expect(h.state().live).toBe(2);
   });
 
   it("retires a live subscription once and then ignores refreshes", async () => {
     const h = harness();
     await h.flow.refresh();
     expect(h.subscribeCount()).toBe(1);
+    expect(h.state().live).toBe(1);
 
-    h.dispose();
-    expect(h.unsubscribeCount()).toBe(1);
+    await h.dispose();
+    expect(h.unsubscribed, "only the generation this flow received").toEqual([1]);
     expect(h.state().disposed).toBe(true);
 
-    h.dispose();
+    await h.dispose();
     expect(h.unsubscribeCount(), "a second teardown is a no-op").toBe(1);
 
     const before = [...h.commands];
@@ -396,7 +443,7 @@ describe("createRefreshFlow", () => {
     const running = h.flow.refresh();
     await started;
 
-    h.dispose();
+    await h.dispose();
     gate.resolve();
     await running;
     expect(h.commands, "no ping and no subscription follow").toEqual(["read_hub_token"]);
@@ -409,32 +456,104 @@ describe("createRefreshFlow", () => {
     const running = h.flow.refresh();
     await started;
 
-    h.dispose();
+    await h.dispose();
     gate.resolve();
     await running;
     expect(h.commands).toEqual(["read_hub_token", "ping_hub"]);
     expect(h.unsubscribeCount()).toBe(0);
   });
 
-  it("unsubscribes once when the page leaves during the subscribe invoke", async () => {
+  it("waits for the pending subscribe and retires its generation once", async () => {
+    const gate = deferred<void>();
+    const h = harness({ subscribeGate: gate.promise });
+    const started = h.whenCommand("subscribe_hub_events");
+    const running = h.flow.refresh();
+    await started;
+    expect(h.state().pending).toBe(1);
+
+    const disposed = h.dispose();
+    expect(h.unsubscribeCount(), "dispose waits for the invoke").toBe(0);
+    gate.resolve();
+    await Promise.all([running, disposed]);
+    expect(h.unsubscribed).toEqual([1]);
+    expect(h.commands).not.toContain("probe_env");
+  });
+
+  it("never unsubscribes a rejected subscribe invoke", async () => {
+    const h = harness({
+      subscribeError: shellError("HUB_TOKEN_UNCONFIGURED", "the Hub token is not configured"),
+    });
+    await h.flow.refresh();
+    expect(h.subscribeCount()).toBe(1);
+    expect(h.state().live).toBeNull();
+
+    await h.dispose();
+    expect(h.unsubscribeCount()).toBe(0);
+  });
+
+  it("does not record a generation whose stream already ended", async () => {
     const gate = deferred<void>();
     const h = harness({ subscribeGate: gate.promise });
     const started = h.whenCommand("subscribe_hub_events");
     const running = h.flow.refresh();
     await started;
 
-    h.dispose();
-    expect(h.unsubscribeCount(), "the retire waits for the invoke to settle").toBe(0);
+    // The command already spawned the task; its failed connect reports the end
+    // before the invoke's reply reaches the page.
+    h.emit("hub.disconnected");
     gate.resolve();
     await running;
-    expect(h.unsubscribeCount()).toBe(1);
-    expect(h.commands).not.toContain("probe_env");
+    expect(h.state().live).toBeNull();
+
+    await h.flow.refresh();
+    expect(h.subscribeCount(), "the next refresh retries once").toBe(2);
+  });
+
+  it("keeps a newer page's subscription when an old page unsubscribes late", async () => {
+    const registry = memoryRegistry();
+    const oldGate = deferred<void>();
+    const oldPage = harness({ registry, subscribeGate: oldGate.promise });
+    const oldStarted = oldPage.whenCommand("subscribe_hub_events");
+    const oldRun = oldPage.flow.refresh();
+    await oldStarted;
+
+    // The replacement page subscribes first, taking generation 2.
+    const newPage = harness({ registry });
+    await newPage.flow.refresh();
+    expect(newPage.state().live).toBe(2);
+    expect(registry.current()).toBe(2);
+
+    const oldDisposed = oldPage.dispose();
+    oldGate.resolve();
+    await Promise.all([oldRun, oldDisposed]);
+
+    expect(oldPage.state().disposed).toBe(true);
+    expect(oldPage.unsubscribed, "the old page retires only its own generation").toEqual([1]);
+    expect(registry.current(), "the new page's subscription survives").toBe(2);
+    expect(newPage.state().live).toBe(2);
+  });
+
+  it("keeps the replacement subscription when the old page was live first", async () => {
+    const registry = memoryRegistry();
+    const oldPage = harness({ registry });
+    await oldPage.flow.refresh();
+    expect(oldPage.state().live).toBe(1);
+
+    // The replacement page replaces generation 1 with generation 2.
+    const newPage = harness({ registry });
+    await newPage.flow.refresh();
+    expect(newPage.state().live).toBe(2);
+
+    await oldPage.dispose();
+    expect(oldPage.unsubscribed).toEqual([1]);
+    expect(registry.current(), "the old generation's unsubscribe returns false").toBe(2);
+    expect(newPage.state().live).toBe(2);
   });
 
   it("runs a fresh flow normally after a dispose", async () => {
     const first = harness();
     await first.flow.refresh();
-    first.dispose();
+    await first.dispose();
     expect(first.state().disposed).toBe(true);
 
     const second = harness();

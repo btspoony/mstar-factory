@@ -147,30 +147,40 @@ export interface FlowState {
   readonly tokenError: ShellError | null;
   readonly lastEvent: string | null;
   readonly disposed: boolean;
+  /** The installed subscription's generation, or null when none is live. */
+  readonly live: number | null;
+  /** How many subscribe invokes are still unsettled. */
+  readonly pending: number;
 }
 
 export interface RefreshFlow {
   refresh(): Promise<void>;
   ensureSummarySubscription(): Promise<void>;
-  /** The page is going away: no later invoke may start, and the socket is retired. */
-  dispose(): void;
+  /** The page is going away: waits for every invoke, then retires each generation once. */
+  dispose(): Promise<void>;
   state(): FlowState;
 }
 
 /**
  * One refresh = `read_hub_token` → `ping_hub` → summary subscription → `probe_env`.
  * The subscription starts once the token and the Hub are known good and before the
- * probe, so a slow probe cannot hide events; it is idempotent while live, and only
- * a `hub.disconnected` frame (or a refresh after it) starts a new one — never a
- * reconnect loop. `dispose()` (pagehide/beforeunload) is checked at every async
- * boundary, so a teardown during the token read, the ping or the subscribe invoke
- * cannot leave a socket behind.
+ * probe, so a slow probe cannot hide events; it is idempotent while a generation is
+ * live or an invoke is pending, and only a `hub.disconnected` frame (or a refresh
+ * after it) starts a new one — never a reconnect loop.
+ *
+ * Each subscribe invoke is tracked on its own, so overlapping completions never
+ * clear another invoke's state, and every generation is unsubscribed at most once.
+ * `dispose()` (pagehide/beforeunload) is checked at every async boundary, waits for
+ * the invokes still in flight, and retires only the generations this flow received.
  */
 export function createRefreshFlow(deps: RefreshFlowDeps): RefreshFlow {
   let disposed = false;
-  let live = false;
-  let subscriptionCreated = false;
-  let subscribeInFlight = false;
+  let live: number | null = null;
+  const pending = new Set<{ promise: Promise<number> }>();
+  const unsubscribed = new Set<number>();
+  // A frame can arrive while its own invoke is still settling; count them so a
+  // completion never records a generation the stream already ended.
+  let ends = 0;
   let configured = true;
   let tokenError: ShellError | null = null;
   let ping: PingOutcome = {
@@ -183,34 +193,48 @@ export function createRefreshFlow(deps: RefreshFlowDeps): RefreshFlow {
     if (!disposed) deps.showStatus(configured, ping, tokenError, lastEvent);
   };
 
-  // One unsubscribe per created subscription, whether the page goes away live or
-  // while the subscribe invoke is still settling.
-  const unsubscribeOnce = async (): Promise<void> => {
-    if (!subscriptionCreated) return;
-    subscriptionCreated = false;
-    live = false;
+  // One unsubscribe per generation, whichever path reaches it first.
+  const unsubscribeOnce = async (generation: number): Promise<void> => {
+    if (unsubscribed.has(generation)) return;
+    unsubscribed.add(generation);
     // The page is going away; a failed teardown has nobody left to report to.
-    await deps.invoke("unsubscribe_hub_events").catch(() => undefined);
+    await deps.invoke("unsubscribe_hub_events", { generation }).catch(() => undefined);
   };
 
   const ensureSummarySubscription = async (): Promise<void> => {
-    if (disposed || live || !configured || tokenError !== null || !ping.ok) return;
+    if (
+      disposed ||
+      live !== null ||
+      pending.size > 0 ||
+      !configured ||
+      tokenError !== null ||
+      !ping.ok
+    ) {
+      return;
+    }
+    const endsAtStart = ends;
     const channel = deps.openChannel((frame) => {
       if (disposed) return;
-      // The socket task ends with this frame; the next refresh starts one new.
-      live = frame.event.type !== "hub.disconnected";
+      if (frame.event.type === "hub.disconnected") {
+        ends += 1;
+        live = null;
+      }
       lastEvent = frame.event.type;
       paint();
     });
-    live = true;
-    subscriptionCreated = true;
-    subscribeInFlight = true;
+    const entry: { promise: Promise<number> } = {
+      promise: deps.invoke("subscribe_hub_events", {
+        kind: "summary",
+        factoryId: null,
+        channel,
+      }) as Promise<number>,
+    };
+    pending.add(entry);
+    let generation: number;
     try {
-      await deps.invoke("subscribe_hub_events", { kind: "summary", factoryId: null, channel });
+      generation = await entry.promise;
     } catch (error) {
-      subscribeInFlight = false;
-      live = false;
-      subscriptionCreated = false;
+      pending.delete(entry);
       if (!disposed) {
         // No event arrived: the shell's code stands in, so the line names why.
         lastEvent = toShellError(error).code;
@@ -218,12 +242,15 @@ export function createRefreshFlow(deps: RefreshFlowDeps): RefreshFlow {
       }
       return;
     }
-    subscribeInFlight = false;
+    pending.delete(entry);
     if (disposed) {
-      // The page left while the command was starting the subscription: retire it
-      // now that it exists, and never start the probe.
-      await unsubscribeOnce();
+      // The page left while this invoke was starting: retire its generation now.
+      await unsubscribeOnce(generation);
+      return;
     }
+    // The stream already reported its end while this invoke was settling; a dead
+    // generation must not block the next refresh.
+    if (ends === endsAtStart) live = generation;
   };
 
   const refresh = async (): Promise<void> => {
@@ -259,20 +286,29 @@ export function createRefreshFlow(deps: RefreshFlowDeps): RefreshFlow {
     }
   };
 
-  const dispose = (): void => {
+  const dispose = async (): Promise<void> => {
     if (disposed) return;
     disposed = true;
-    live = false;
-    // A subscribe still in flight retires the socket when it settles: the entry
-    // may not exist yet, so unsubscribing now could race ahead of it.
-    if (subscribeInFlight) return;
-    void unsubscribeOnce();
+    // Wait for every invoke already sent: its entry may exist a moment later.
+    const settled = await Promise.allSettled([...pending].map((entry) => entry.promise));
+    for (const result of settled) {
+      if (result.status === "fulfilled") await unsubscribeOnce(result.value);
+    }
+    if (live !== null) await unsubscribeOnce(live);
   };
 
   return {
     refresh,
     ensureSummarySubscription,
     dispose,
-    state: () => ({ configured, ping, tokenError, lastEvent, disposed }),
+    state: () => ({
+      configured,
+      ping,
+      tokenError,
+      lastEvent,
+      disposed,
+      live,
+      pending: pending.size,
+    }),
   };
 }
