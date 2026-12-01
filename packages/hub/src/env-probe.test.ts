@@ -29,23 +29,35 @@ function probe(report: ProbeReport, id: string) {
   return found;
 }
 
-/**
- * A `dsh` on a private PATH that ignores SIGTERM and would outlive the deadline: only SIGKILL ends
- * it, so both runners prove the deadline is enforced rather than merely signalled.
- */
-async function withStalledDsh<T>(body: (dir: string) => Promise<T> | T): Promise<T> {
-  const dir = await mkdtemp(join(tmpdir(), "mstar-probe-stall-"));
+/** A private PATH holding one executable; disposed once the body returns, even when it throws. */
+async function withTool<T>(
+  name: string,
+  script: string,
+  body: (dir: string) => Promise<T> | T,
+): Promise<T> {
+  const dir = await mkdtemp(join(tmpdir(), `mstar-probe-${name}-`));
   try {
-    // The shell ignores SIGTERM; its short-lived sleeps leave no long orphan behind SIGKILL.
-    await writeFile(
-      join(dir, "dsh"),
-      "#!/bin/sh\ntrap '' TERM\nwhile :; do /bin/sleep 0.2; done\n",
-    );
-    await chmod(join(dir, "dsh"), 0o755);
+    await writeFile(join(dir, name), script);
+    await chmod(join(dir, name), 0o755);
     return await body(dir);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
+}
+
+/**
+ * A `dsh` that ignores SIGTERM and outlives the 3 s deadline, yet stops on its own after 8 s: only
+ * SIGKILL ends it at the deadline, and a graceful-only kill still fails a bounded test instead of
+ * pinning the worker. `exec` makes the sleep the child itself, so a kill leaves no orphan.
+ */
+const STALLED_DSH = "#!/bin/sh\ntrap '' TERM\nexec /bin/sleep 8\n";
+
+/**
+ * A `pnpm` that prints `firstLine` then floods stdout past Node's 1 MiB capture cap and exits:
+ * the cap, not the deadline, ends the capture.
+ */
+function flooding(firstLine: string): string {
+  return `#!/bin/sh\nprintf '${firstLine}'\ni=0\nwhile [ $i -lt 40000 ]; do printf '%064d\\n' 0; i=$((i+1)); done\n`;
 }
 
 describe("probeEnvironment", () => {
@@ -231,6 +243,58 @@ describe("probeEnvironment", () => {
     expect(probe(report, "hc").reason?.code).toBe("VERSION_UNPARSABLE");
   });
 
+  it("reads a tool that outgrew the capture cap as found, on both runners", async () => {
+    // Node reports capture overflow after the tool ran: `ENOBUFS` for `execFileSync`,
+    // `ERR_CHILD_PROCESS_STDIO_MAXBUFFER` for `execFile`. Both are string codes, so a tool that
+    // printed its version before the cap is not a failed start.
+    await withTool("hc", flooding(`hc ${MINIMUMS.hc}\n`), async (dir) => {
+      const sync = probeEnvironment(undefined, { PATH: dir });
+      const asyncReport = await probeEnvironmentAsync(undefined, { PATH: dir });
+
+      for (const report of [sync, asyncReport]) {
+        expect(probe(report, "hc")).toEqual({
+          id: "hc",
+          status: "pass",
+          version: MINIMUMS.hc,
+          found: true,
+          required: MINIMUMS.hc,
+        });
+      }
+    });
+  });
+
+  it("fails a tool whose overflowed output holds no version, as ran rather than not started", async () => {
+    await withTool("pnpm", flooding(""), async (dir) => {
+      const sync = probeEnvironment(undefined, { PATH: dir });
+      const asyncReport = await probeEnvironmentAsync(undefined, { PATH: dir });
+
+      for (const report of [sync, asyncReport]) {
+        expect(probe(report, "pnpm").found).toBe(true);
+        expect(probe(report, "pnpm").reason?.code).toBe("VERSION_UNPARSABLE");
+      }
+    });
+  });
+
+  // Two adapters, one 3 s capture deadline each: the default 5 s would cut the second one short.
+  it("reads a left-open output pipe as the tool's own exit, on both runners", { timeout: 20_000 }, async () => {
+    // A wrapper prints its version, exits 0, and leaves a helper holding stdout. `execFileSync`
+    // reports `ETIMEDOUT` for the expired capture deadline while `execFile` reports success; both
+    // recorded the tool's exit, so both must consume the version it printed.
+    await withTool("dsh", "#!/bin/sh\n/bin/sleep 4 &\necho 0.2.2\nexit 0\n", async (dir) => {
+      const syncProbe = probe(probeEnvironment(undefined, { PATH: dir }), "dsh");
+      const asyncProbe = probe(await probeEnvironmentAsync(undefined, { PATH: dir }), "dsh");
+
+      expect(syncProbe).toEqual({
+        id: "dsh",
+        status: "reported",
+        version: "0.2.2",
+        found: true,
+        required: null,
+      });
+      expect(asyncProbe).toEqual(syncProbe);
+    });
+  });
+
   it("gives an unavailable dsh its applicable reason", () => {
     const missing = probeEnvironment(runner({ ...ALL_PRESENT, dsh: "0.2.2-rc.5\n" }).run, {});
     expect(probe(missing, "dsh").reason).toBeUndefined();
@@ -280,7 +344,7 @@ describe("probeEnvironment", () => {
   it("keeps the event loop running while the real runner waits on a stalled tool", async () => {
     // PATH is only this directory, so the three judged tools fail fast and `dsh` outlives its
     // timeout: the probe spends ~3 s waiting on a child process instead of on the loop.
-    await withStalledDsh(async (dir) => {
+    await withTool("dsh", STALLED_DSH, async (dir) => {
       let ticks = 0;
       const ticker = setInterval(() => {
         ticks += 1;
@@ -298,10 +362,12 @@ describe("probeEnvironment", () => {
     });
   });
 
-  it("bounds the sync runner on a child that ignores SIGTERM", () => {
+  // A regression to a graceful-only kill returns at the fixture's own 8 s, so the elapsed
+  // assertion reports it; this timeout only keeps that failure inside one test verdict.
+  it("bounds the sync runner on a child that ignores SIGTERM", { timeout: 20_000 }, () => {
     // The CLI's shipped path: `execFileSync` must return at its deadline, not when the child
     // finally cooperates. The fixture ignores SIGTERM, so only SIGKILL ends it.
-    return withStalledDsh((dir) => {
+    return withTool("dsh", STALLED_DSH, (dir) => {
       const started = Date.now();
       const report = probeEnvironment(undefined, { PATH: dir });
       const elapsed = Date.now() - started;
@@ -309,8 +375,8 @@ describe("probeEnvironment", () => {
       expect(probe(report, "dsh").reason?.code).toBe("TIMEOUT");
       expect(probe(report, "dsh").found).toBe(true);
       expect(report.probes).toHaveLength(4);
-      // The 3 s deadline plus process teardown; nowhere near the child's own 30 s.
-      expect(elapsed).toBeLessThan(10_000);
+      // The 3 s deadline plus process teardown; nowhere near the fixture's own 8 s.
+      expect(elapsed).toBeLessThan(6_000);
     });
   });
 

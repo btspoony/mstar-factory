@@ -159,17 +159,31 @@ function stdoutOf(error: unknown): string | null {
   return typeof stdout === "string" ? stdout : null;
 }
 
+/** The capture cap, reported per adapter after the tool ran: `ENOBUFS` sync, MAXBUFFER async. */
+const OVERFLOW_CODES: readonly string[] = ["ENOBUFS", "ERR_CHILD_PROCESS_STDIO_MAXBUFFER"];
+
 /**
- * A failed launch is one of three things. Deadline expiry is Node's own `ETIMEDOUT`, or the
- * `killed` flag `execFile` sets when it terminated the child. Any string `code` is a spawn-time
- * errno (`ENOENT`, `EACCES`, `E2BIG`, …): the command never ran, whatever the errno. Anything else
- * is a child that ran and exited non-zero, which may still have printed a version.
+ * A failed launch is one of two things: the binary could not start, or it did not exit in time.
+ * Anything else is a child that ran; its captured output is judged as-is.
+ *
+ * - Capture overflow outgrew `maxBuffer` after the tool ran, so it is not a spawn failure; the
+ *   truncated stdout still goes to the judge.
+ * - `execFileSync` reports `ETIMEDOUT` for a capture deadline that expired while a helper the tool
+ *   left behind still held its output pipe. A recorded exit status means the tool itself exited,
+ *   which is what `execFile` reports as success; both adapters read it the same way.
+ * - Real deadline expiry is `ETIMEDOUT` with no exit status, or the `killed` flag `execFile` sets
+ *   when it terminated the child.
+ * - Any other string `code` is a spawn-time errno (`ENOENT`, `EACCES`, `E2BIG`, …): never ran.
  */
 function launchFailureOf(error: unknown): LaunchFailure | null {
   const code = field(error, "code");
-  if (code === "ETIMEDOUT" || field(error, "killed") === true) return { kind: "TIMEOUT" };
-  if (typeof code === "string") return { kind: "NOT_FOUND", detail: code };
-  return null;
+  // `execFile` reports a deadline kill as `code: null, killed: true`, so check it before the code.
+  if (field(error, "killed") === true) return { kind: "TIMEOUT" };
+  if (typeof code !== "string") return null;
+  if (code === "ETIMEDOUT" && typeof field(error, "status") === "number") return null;
+  if (code === "ETIMEDOUT") return { kind: "TIMEOUT" };
+  if (OVERFLOW_CODES.includes(code)) return null;
+  return { kind: "NOT_FOUND", detail: code };
 }
 
 function launch(run: RunCommand, command: string, env: NodeJS.ProcessEnv): Launch {

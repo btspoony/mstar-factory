@@ -702,23 +702,24 @@ describe("hub server", () => {
     const started = new Promise<void>((resolve) => {
       entered = resolve;
     });
-    let env: Promise<{ status: number; body: unknown }> | undefined;
+    const { base } = await startHub(0, undefined, {
+      probeEnv: async () => {
+        entered();
+        await stalled;
+        return report;
+      },
+    });
+    // Launched before the health step so `finally` can always join it: teardown force-closes
+    // sockets, and an abandoned `fetch` would reject unhandled.
+    const env = send(base, "GET", "/env");
     try {
-      const { base } = await startHub(0, undefined, {
-        probeEnv: async () => {
-          entered();
-          await stalled;
-          return report;
-        },
-      });
-
-      env = send(base, "GET", "/env");
       // Wait for the probe to actually start: ordering the two requests proves nothing on its own.
       await started;
-      const health = await send(base, "GET", "/health");
-      expect(health.status).toBe(200);
+      expect((await send(base, "GET", "/health")).status).toBe(200);
     } finally {
       release();
+      // Handled here; the assertion below still sees a rejection, a health failure still surfaces.
+      await env.catch(() => undefined);
     }
     expect((await env).body).toEqual(report);
   });
@@ -734,23 +735,51 @@ describe("hub server", () => {
       ],
     };
     let calls = 0;
-    const { base } = await startHub(0, undefined, {
+    // A gate the test owns: the batch cannot settle until every burst request is provably
+    // admitted, so no wall-clock wait decides whether the requests overlapped.
+    let releaseBatch!: () => void;
+    const held = new Promise<void>((resolve) => {
+      releaseBatch = resolve;
+    });
+    barriers.push(releaseBatch);
+    const { base, server } = await startHub(0, undefined, {
       probeEnv: async () => {
         calls += 1;
-        // Long enough for every request in the burst to reach the route while this runs.
-        await new Promise((resolve) => setTimeout(resolve, 300));
+        await held;
         return report;
       },
     });
 
-    const answers = await Promise.all(Array.from({ length: 5 }, () => send(base, "GET", "/env")));
+    const socket = new Socket();
+    const chunks: Buffer[] = [];
+    socket.on("data", (chunk: Buffer) => chunks.push(chunk));
+    const received = (): string => Buffer.concat(chunks).toString();
+    const responses = (): number => received().split("HTTP/1.1 200").length - 1;
+    try {
+      await new Promise<void>((settle) => socket.connect(server.port, "127.0.0.1", settle));
+      // `/health` first, then the burst on one connection: Node dispatches pipelined requests in
+      // parse order, so its response proves all five `/env` handlers were already admitted.
+      socket.write(
+        "GET /health HTTP/1.1\r\nhost: 127.0.0.1\r\nconnection: keep-alive\r\n\r\n" +
+          "GET /env HTTP/1.1\r\nhost: 127.0.0.1\r\nconnection: keep-alive\r\n\r\n".repeat(5),
+      );
+      while (responses() < 1) await once(socket, "data");
+      // Five admitted requests, one batch: the burst cannot spawn four children per request.
+      expect(calls).toBe(1);
 
-    for (const answer of answers) {
-      expect(answer.status).toBe(200);
-      expect(answer.body).toEqual(report);
+      releaseBatch();
+      while (responses() < 6) await once(socket, "data");
+    } finally {
+      socket.destroy();
     }
-    // Five requests, one batch: the burst cannot spawn four children per request.
+
+    // Every one of the five burst requests got the shared report.
+    expect(received().split(JSON.stringify(report)).length - 1).toBe(5);
     expect(calls).toBe(1);
+
+    // A settled batch is cleared: the next request probes again rather than reusing it.
+    expect((await send(base, "GET", "/env")).status).toBe(200);
+    expect(calls).toBe(2);
   });
 
   it("answers /env with the real probe when no seam is injected", async () => {
