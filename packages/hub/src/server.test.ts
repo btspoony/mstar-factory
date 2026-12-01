@@ -712,19 +712,25 @@ describe("hub server", () => {
     // Launched before the health step so `finally` can always join it: teardown force-closes
     // sockets, and an abandoned `fetch` would reject unhandled.
     const env = send(base, "GET", "/env");
+    // Observed from launch and before any wait: a `/env` that settles before the probe is entered
+    // (a route error, a reset socket, a teardown) fails here instead of parking the entry wait
+    // until the test's own timeout. A settled request is never a successful entry.
+    const entryFailure = env.then(() => {
+      throw new Error("GET /env settled before the probe was entered");
+    });
     try {
       // Wait for the probe to actually start: ordering the two requests proves nothing on its own.
-      await started;
+      await Promise.race([started, entryFailure]);
       expect((await send(base, "GET", "/health")).status).toBe(200);
     } finally {
       release();
-      // Handled here; the assertion below still sees a rejection, a health failure still surfaces.
-      await env.catch(() => undefined);
+      // Joined here too; the rejection this carries in the passing case is already reported above.
+      await entryFailure.catch(() => undefined);
     }
     expect((await env).body).toEqual(report);
   });
 
-  it("serves a burst of /env requests from one probe batch", async () => {
+  it("shares one probe batch between concurrent /env requests", async () => {
     const report: ProbeReport = {
       ok: true,
       probes: [
@@ -735,8 +741,8 @@ describe("hub server", () => {
       ],
     };
     let calls = 0;
-    // A gate the test owns: the batch cannot settle until every burst request is provably
-    // admitted, so no wall-clock wait decides whether the requests overlapped.
+    // The batch cannot settle until every request is provably admitted, so no wall-clock wait
+    // and no earlier response decides whether the requests overlapped.
     let releaseBatch!: () => void;
     const held = new Promise<void>((resolve) => {
       releaseBatch = resolve;
@@ -750,35 +756,94 @@ describe("hub server", () => {
       },
     });
 
-    const socket = new Socket();
-    const chunks: Buffer[] = [];
-    socket.on("data", (chunk: Buffer) => chunks.push(chunk));
-    const received = (): string => Buffer.concat(chunks).toString();
-    const responses = (): number => received().split("HTTP/1.1 200").length - 1;
-    try {
+    /**
+     * One connection carrying one `/env`. `expect: 100-continue` is the per-request admission
+     * signal: Node writes that interim response in the same step that emits `request`, so
+     * receiving it proves this request's handler already ran and joined the batch. A final
+     * response cannot stand in for that — one connection serialises its responses, so a second
+     * request's reply only appears after the first has settled.
+     */
+    const sockets: Socket[] = [];
+    const open = async (): Promise<{
+      admitted: Promise<void>;
+      response: Promise<{ status: number; body: unknown }>;
+    }> => {
+      const socket = new Socket();
+      sockets.push(socket);
+      const chunks: Buffer[] = [];
+      let ended = false;
+      // Two readers share a socket here (admission, then the body), so every waiter must be
+      // woken: a single slot would let the later wait strand the earlier one until the timeout.
+      const waiters = new Set<() => void>();
+      const signal = (): void => {
+        for (const wake of waiters) wake();
+        waiters.clear();
+      };
+      socket.on("data", (chunk: Buffer) => {
+        chunks.push(chunk);
+        signal();
+      });
+      socket.on("end", () => {
+        ended = true;
+        signal();
+      });
+      socket.on("close", () => {
+        ended = true;
+        signal();
+      });
+      const text = (): string => Buffer.concat(chunks).toString();
+      const until = async (check: (received: string) => boolean, what: string): Promise<void> => {
+        while (!check(text())) {
+          // A peer that closed first would otherwise park this wait for the whole test timeout.
+          if (ended) throw new Error(`the connection ended before ${what}`);
+          await new Promise<void>((resolve) => {
+            waiters.add(resolve);
+          });
+        }
+      };
       await new Promise<void>((settle) => socket.connect(server.port, "127.0.0.1", settle));
-      // `/health` first, then the burst on one connection: Node dispatches pipelined requests in
-      // parse order, so its response proves all five `/env` handlers were already admitted.
+      // `connection: close` frames the body with EOF, so the reader owns every byte it parses.
       socket.write(
-        "GET /health HTTP/1.1\r\nhost: 127.0.0.1\r\nconnection: keep-alive\r\n\r\n" +
-          "GET /env HTTP/1.1\r\nhost: 127.0.0.1\r\nconnection: keep-alive\r\n\r\n".repeat(5),
+        "GET /env HTTP/1.1\r\nhost: 127.0.0.1\r\nconnection: close\r\nexpect: 100-continue\r\n\r\n",
       );
-      while (responses() < 1) await once(socket, "data");
-      // Five admitted requests, one batch: the burst cannot spawn four children per request.
+      const response = (async () => {
+        await until(() => ended, "the /env response");
+        const raw = text();
+        // The interim `100 Continue` is not the answer; the last status line before the body is.
+        const head = raw.slice(raw.lastIndexOf("HTTP/1.1 ") + 9, raw.lastIndexOf("\r\n\r\n"));
+        return { status: Number(head.slice(0, 3)), body: JSON.parse(raw.slice(raw.lastIndexOf("\r\n\r\n") + 4)) };
+      })();
+      // Awaited below on the passing path; handled here so an earlier failure cannot leave it
+      // unhandled.
+      void response.catch(() => undefined);
+      return {
+        admitted: until((received) => received.includes("HTTP/1.1 100 Continue\r\n\r\n"), "/env admission"),
+        response,
+      };
+    };
+
+    try {
+      const requests = await Promise.all(Array.from({ length: 5 }, open));
+      // Every request admitted, each with its own proof: any one of them could have started a
+      // second batch, so the shared count is only read once all five are in.
+      await Promise.all(requests.map((request) => request.admitted));
       expect(calls).toBe(1);
 
       releaseBatch();
-      while (responses() < 6) await once(socket, "data");
+      // Each request's own body, parsed from its own connection: no body is left unread.
+      for (const request of requests) {
+        expect(await request.response).toEqual({ status: 200, body: report });
+      }
     } finally {
-      socket.destroy();
+      // Teardown also releases the batch; releasing here keeps this test's own sockets free.
+      releaseBatch();
+      for (const socket of sockets) socket.destroy();
     }
 
-    // Every one of the five burst requests got the shared report.
-    expect(received().split(JSON.stringify(report)).length - 1).toBe(5);
     expect(calls).toBe(1);
 
     // A settled batch is cleared: the next request probes again rather than reusing it.
-    expect((await send(base, "GET", "/env")).status).toBe(200);
+    expect((await send(base, "GET", "/env")).body).toEqual(report);
     expect(calls).toBe(2);
   });
 
