@@ -1,15 +1,19 @@
 {
   "private": true,
+  "type": "module",
   "engines": {
     "node": ">=24.22.3"
   },
   "scripts": {
     "dev": "pnpm --filter @mstar-factory/hub dev",
-    "typecheck": "pnpm -r typecheck",
+    "dev:desktop": "pnpm --filter @mstar-factory/desktop dev",
+    "e2e": "vitest run --config vitest.e2e.config.ts",
+    "typecheck": "pnpm -r typecheck && tsc --noEmit -p tests/e2e",
     "test": "pnpm -r test",
-    "lint": "oxlint packages apps"
+    "lint": "oxlint packages apps tests"
   },
   "devDependencies": {
+    "@types/node": "^24.19.4",
     "oxlint": "^1.95.0",
     "typescript": "^5.9.0",
     "vitest": "^3.2.0"

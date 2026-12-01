@@ -19,6 +19,7 @@ import {
   type Result,
 } from "@mstar-factory/node";
 import type { Bus } from "./bus.js";
+import { probeEnvironmentAsync, type ProbeReport } from "./env-probe.js";
 import type { Store } from "./store.js";
 
 export interface HubDeps {
@@ -35,6 +36,11 @@ export interface HubDeps {
    * request in flight. Never set in production.
    */
   readonly beforeLand?: () => Promise<void>;
+  /**
+   * Test seam: the toolchain probe behind `GET /env`. Defaults to the real, non-blocking one;
+   * the synchronous `probeEnvironment` fits too, because the route awaits either.
+   */
+  readonly probeEnv?: () => ProbeReport | Promise<ProbeReport>;
   /** How long `close()` waits for buffered responses before resetting their sockets. */
   readonly closeDrainTimeoutMs?: number;
 }
@@ -321,6 +327,7 @@ function failLanding(
 async function handle(
   deps: HubDeps,
   pending: Map<string, PendingLanding>,
+  probeOnce: () => Promise<ProbeReport>,
   req: IncomingMessage,
   res: ServerResponse,
 ): Promise<void> {
@@ -330,6 +337,11 @@ async function handle(
 
   if (method === "GET" && pathname === "/health") {
     json(res, 200, { ok: true });
+    return;
+  }
+
+  if (method === "GET" && pathname === "/env") {
+    json(res, 200, await probeOnce());
     return;
   }
 
@@ -486,6 +498,20 @@ export function startServer(input: { port: number; deps: HubDeps }): Promise<Ser
   let escalate: (() => void) | undefined;
   let closing = false;
 
+  /**
+   * One probe batch at a time: a concurrent `GET /env` joins the batch already running instead of
+   * spawning four more children. A finished batch keeps no result, so the next request probes again.
+   */
+  let probing: Promise<ProbeReport> | undefined;
+  const probeOnce = (): Promise<ProbeReport> => {
+    probing ??= Promise.resolve()
+      .then(() => (deps.probeEnv ?? probeEnvironmentAsync)())
+      .finally(() => {
+        probing = undefined;
+      });
+    return probing;
+  };
+
   const track = (res: ServerResponse): void => {
     writing.add(res);
     const done = (): void => {
@@ -539,7 +565,7 @@ export function startServer(input: { port: number; deps: HubDeps }): Promise<Ser
       reject(res, OWN_STATUS.shutdown, "SHUTTING_DOWN", "the hub is shutting down");
       return;
     }
-    const work = handle(deps, pending, req, res).catch((cause: unknown) => {
+    const work = handle(deps, pending, probeOnce, req, res).catch((cause: unknown) => {
       // No DomainError code describes a bug in this process; it is not a mapped refusal, and its
       // text may carry internals, so it stays on stderr.
       console.error(cause);
