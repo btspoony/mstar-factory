@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import {
   MINIMUMS,
+  launchOptionsFor,
   minimalEnvFor,
   probeEnvironment,
   probeEnvironmentAsync,
@@ -356,6 +357,16 @@ describe("probeEnvironment", () => {
       HOME: "/home/x",
       TMPDIR: "/tmp",
     });
+  });
+
+  it("spawns through a shell on win32 only, so a `.cmd`/`.bat` tool can start", () => {
+    // `execFile` cannot exec a `.cmd`/`.bat`; the pnpm/hc/dsh shims must reach cmd.exe to run.
+    const env = { PATH: "C:\\bin" };
+
+    expect(launchOptionsFor("win32", env)).toMatchObject({ env, shell: true });
+    // Off win32 a shell would change what `execFile` means, so the direct path stays.
+    expect(launchOptionsFor("darwin", env).shell).toBe(false);
+    expect(launchOptionsFor("linux", env).shell).toBe(false);
   });
 
   it("hands the child only a minimal environment by default", () => {

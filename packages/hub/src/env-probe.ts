@@ -68,15 +68,41 @@ export type RunCommand = (
   env: NodeJS.ProcessEnv,
 ) => string;
 
-// SIGKILL: `--version` has nothing to clean up, and a tool that ignores SIGTERM would otherwise
-// outlive the deadline and pin the caller's promise.
-const execVersion: RunCommand = (command, args, env) =>
-  execFileSync(command, args, {
+export interface ProbeExecOptions {
+  readonly env: NodeJS.ProcessEnv;
+  readonly timeout: number;
+  readonly killSignal: "SIGKILL";
+  readonly encoding: "utf8";
+  readonly shell: boolean;
+}
+
+/**
+ * Both adapters launch through this. win32 cannot start a `.cmd`/`.bat` shim with a bare
+ * `execFile` — libuv only execs PE images — so the pnpm/hc/dsh shims must reach `cmd.exe`. Off
+ * win32 a shell would change what `execFile` means, so the direct path stays. `cmd.exe` joins its
+ * argv into one line, and only the fixed command names and the fixed `--version` literal reach it.
+ *
+ * shortcut: through cmd.exe a missing tool exits 1 with an empty stdout instead of failing the
+ * spawn, so win32 reports VERSION_UNPARSABLE rather than NOT_FOUND; upgrade by resolving
+ * PATH/PATHEXT ourselves if that code has to stay exact there.
+ */
+export function launchOptionsFor(
+  platform: NodeJS.Platform,
+  env: NodeJS.ProcessEnv,
+): ProbeExecOptions {
+  return {
     env,
+    // SIGKILL: `--version` has nothing to clean up, and a tool that ignores SIGTERM would
+    // otherwise outlive the deadline and pin the caller's promise.
     timeout: TIMEOUT_MS,
     killSignal: "SIGKILL",
     encoding: "utf8",
-  });
+    shell: platform === "win32",
+  };
+}
+
+const execVersion: RunCommand = (command, args, env) =>
+  execFileSync(command, args, launchOptionsFor(process.platform, env));
 
 const execFileAsync = promisify(execFile);
 
@@ -89,12 +115,7 @@ export type RunCommandAsync = (
 
 const execVersionAsync: RunCommandAsync = async (command, args, env) =>
   (
-    await execFileAsync(command, args, {
-      env,
-      timeout: TIMEOUT_MS,
-      killSignal: "SIGKILL",
-      encoding: "utf8",
-    })
+    await execFileAsync(command, args, launchOptionsFor(process.platform, env))
   ).stdout;
 
 /** dsh 0.2.3's engines floor: any 24.x from 24.22.3 up, or 26.13.1 and later (no 25.x, no 26.0–26.13.0). */
