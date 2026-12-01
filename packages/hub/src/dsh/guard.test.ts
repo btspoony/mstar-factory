@@ -2,7 +2,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, 
 import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { DshRunError, assertDsh, baselineViolations, generationViolation, productionRun } from "./guard.ts";
 import { DSH_PIN, type DshTarget, type ProfileId, type RunDsh } from "./pin.ts";
 import * as snapshot from "./snapshot.ts";
@@ -10,6 +10,21 @@ import type { NormalizedTree } from "./yaml.ts";
 
 const MODULE_DIR = dirname(fileURLToPath(import.meta.url));
 const created: string[] = [];
+let testLockRoot = "";
+let previousLockDir: string | undefined;
+
+beforeAll(() => {
+  testLockRoot = mkdtempSync(join(tmpdir(), "dsh-guard-locks-"));
+  previousLockDir = process.env["MSTAR_LOCK_DIR"];
+  process.env["MSTAR_LOCK_DIR"] = testLockRoot;
+});
+
+afterAll(() => {
+  // Owner-safe: only this suite's isolated lock root is removed, never the production ~/.cache/mstar.
+  rmSync(testLockRoot, { recursive: true, force: true });
+  if (previousLockDir === undefined) delete process.env["MSTAR_LOCK_DIR"];
+  else process.env["MSTAR_LOCK_DIR"] = previousLockDir;
+});
 
 function directory(prefix: string): string {
   const dir = mkdtempSync(join(tmpdir(), prefix));
@@ -19,7 +34,6 @@ function directory(prefix: string): string {
 
 afterEach(() => {
   for (const dir of created.splice(0)) rmSync(dir, { recursive: true, force: true });
-  rmSync(snapshot.snapshotsLockPath(join(MODULE_DIR, "snapshots")), { force: true });
 });
 
 function target(overrides: Partial<DshTarget> = {}, home = directory("dsh-guard-")): DshTarget {
@@ -274,19 +288,6 @@ describe("assertDsh", () => {
     expect(calls).toEqual([]);
   });
 
-  it("reports a pre-existing snapshots lock without starting a process", async () => {
-    const lock = snapshot.snapshotsLockPath(join(MODULE_DIR, "snapshots"));
-    writeFileSync(lock, `${JSON.stringify({ purpose: "publish", pid: process.pid, owner: "other" })}\n`);
-    const calls: Call[] = [];
-
-    const report = await assertDsh(target(), { profiles: ["headless"], run: fakeRun(calls) });
-
-    expect(report.violations).toEqual([
-      { kind: "launch", stage: "dump", code: "BAD_OUTPUT", message: expect.stringContaining(`SNAPSHOTS_LOCKED: ${lock}`) },
-    ]);
-    expect(calls).toEqual([]);
-  });
-
   it("materializes the console profile into the isolated home and passes it", async () => {
     const home = directory("dsh-guard-");
 
@@ -442,5 +443,24 @@ describe("production run", () => {
     const error = await rejection(productionRun({ ...target, node: join(target.dshHome, "missing-node") })("version", ["--version"]));
 
     expect(runError(error).code).toBe("EXECUTABLE_MISSING");
+  });
+});
+
+describe("snapshots lock", () => {
+  it("reports a pre-existing snapshots lock without starting a process", async () => {
+    const lock = snapshot.snapshotsLockPath(join(MODULE_DIR, "snapshots"));
+    mkdirSync(dirname(lock), { recursive: true });
+    // Exclusive creation: the suite never overwrites or later unlinks an existing holder's lock.
+    writeFileSync(lock, `${JSON.stringify({ purpose: "publish", pid: process.pid, owner: "foreign" })}\n`, { flag: "wx" });
+    const calls: Call[] = [];
+
+    const report = await assertDsh(target(), { profiles: ["headless"], run: fakeRun(calls) });
+
+    expect(report.violations).toEqual([
+      { kind: "launch", stage: "dump", code: "BAD_OUTPUT", message: expect.stringContaining(`SNAPSHOTS_LOCKED: ${lock}`) },
+    ]);
+    expect(calls).toEqual([]);
+    // The foreign lock survives; the isolated lock root is removed in afterAll, after this assertion.
+    expect(existsSync(lock)).toBe(true);
   });
 });

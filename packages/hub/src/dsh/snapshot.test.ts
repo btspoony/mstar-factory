@@ -1,6 +1,7 @@
-import { closeSync, cpSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { DSH_PIN } from "./pin.ts";
 import {
@@ -23,16 +24,33 @@ import {
 } from "./snapshot.ts";
 
 let base: string;
+let lockRootDir: string;
+let previousLockDir: string | undefined;
+const createdLockRoots: string[] = [];
+
+/** An isolated lock root for one case; never the production `~/.cache/mstar`. */
+function lockDir(): string {
+  const dir = mkdtempSync(join(tmpdir(), "mstar-locks-"));
+  createdLockRoots.push(dir);
+  return dir;
+}
 
 beforeEach(() => {
   base = mkdtempSync(join(tmpdir(), "dsh-snapshot-"));
+  lockRootDir = mkdtempSync(join(tmpdir(), "mstar-locks-"));
+  previousLockDir = process.env["MSTAR_LOCK_DIR"];
+  process.env["MSTAR_LOCK_DIR"] = lockRootDir;
 });
 
 afterEach(() => {
-  // Locks live in the OS temp directory, so removing the test directory does not remove them.
+  // Owner-safe: only this test's isolated lock roots are removed, never the production ~/.cache/mstar.
+  for (const dir of createdLockRoots.splice(0)) rmSync(dir, { recursive: true, force: true });
+  rmSync(lockRootDir, { recursive: true, force: true });
+  if (previousLockDir === undefined) delete process.env["MSTAR_LOCK_DIR"];
+  else process.env["MSTAR_LOCK_DIR"] = previousLockDir;
+  // The Phase 0 evidence lock lives in the OS temp directory, so it is removed explicitly.
   rmSync(lockPath(base), { force: true });
   rmSync(lockPath(join(base, "evidence")), { force: true });
-  rmSync(snapshotsLockPath(join(base, "snapshots")), { force: true });
   rmSync(base, { recursive: true, force: true });
 });
 
@@ -806,16 +824,95 @@ describe("loadGeneration", () => {
 });
 
 describe("snapshots lock", () => {
+  it("keys one lock per absolute lexical snapshots slot across absent, real and symlinked states", () => {
+    const root = lockDir();
+    const dir = join(base, "snapshots");
+
+    const absent = snapshotsLockPath(dir, root);
+    mkdirSync(dir);
+    const real = snapshotsLockPath(dir, root);
+    rmSync(dir, { recursive: true, force: true });
+    mkdirSync(join(base, "external"));
+    symlinkSync(join(base, "external"), dir);
+    const symlinked = snapshotsLockPath(dir, root);
+
+    expect(new Set([absent, real, symlinked]).size).toBe(1);
+    expect(snapshotsLockPath(join(base, "snapshots", "..", "snapshots"), root)).toBe(absent);
+    expect(snapshotsLockPath(join(base, "other", "snapshots"), root)).not.toBe(absent);
+  });
+
+  it("ignores TMPDIR when deriving the lock path", () => {
+    const root = lockDir();
+    const dir = join(base, "snapshots");
+    const previous = process.env["TMPDIR"];
+
+    let first: string;
+    let second: string;
+    try {
+      process.env["TMPDIR"] = lockDir();
+      first = snapshotsLockPath(dir, root);
+      process.env["TMPDIR"] = lockDir();
+      second = snapshotsLockPath(dir, root);
+    } finally {
+      if (previous === undefined) delete process.env["TMPDIR"];
+      else process.env["TMPDIR"] = previous;
+    }
+
+    expect(first).toBe(second);
+  });
+
+  it("derives the same default lock path in processes with different TMPDIR", () => {
+    const dir = join(base, "snapshots");
+    const script = `import { snapshotsLockPath } from ${JSON.stringify(new URL("./snapshot.ts", import.meta.url).href)}; process.stdout.write(snapshotsLockPath(${JSON.stringify(dir)}));`;
+    const previous = process.env["MSTAR_LOCK_DIR"];
+    delete process.env["MSTAR_LOCK_DIR"];
+    let expected: string;
+    try {
+      expected = snapshotsLockPath(dir);
+    } finally {
+      if (previous !== undefined) process.env["MSTAR_LOCK_DIR"] = previous;
+    }
+    const childEnv = (tmp: string): NodeJS.ProcessEnv => {
+      const env: NodeJS.ProcessEnv = { ...process.env, TMPDIR: tmp };
+      delete env["MSTAR_LOCK_DIR"];
+      return env;
+    };
+
+    const first = execFileSync(process.execPath, ["--input-type=module", "-e", script], { env: childEnv(lockDir()), encoding: "utf8" });
+    const second = execFileSync(process.execPath, ["--input-type=module", "-e", script], { env: childEnv(lockDir()), encoding: "utf8" });
+
+    expect(first).toBe(expected);
+    expect(second).toBe(expected);
+  });
+
+  it("honors an absolute MSTAR_LOCK_DIR and refuses a relative one", () => {
+    const root = lockDir();
+    const dir = join(base, "snapshots");
+    const previous = process.env["MSTAR_LOCK_DIR"];
+    process.env["MSTAR_LOCK_DIR"] = root;
+    try {
+      expect(dirname(snapshotsLockPath(dir))).toBe(root);
+      process.env["MSTAR_LOCK_DIR"] = "relative/locks";
+      expect(() => snapshotsLockPath(dir)).toThrow(/absolute/);
+      expect(() => withSnapshotsLock(dir, "load", () => "won")).toThrow(/absolute/);
+    } finally {
+      if (previous === undefined) delete process.env["MSTAR_LOCK_DIR"];
+      else process.env["MSTAR_LOCK_DIR"] = previous;
+    }
+  });
+
   it("holds the lock across the four reads and releases it after them", () => {
     const dir = loadable();
+    const root = lockDir();
     const events: string[] = [];
 
     const loaded = loadGeneration(
       { base },
       {
+        lock: { lockRoot: root },
         readFile: (path) => {
           events.push(path.replace(/^.*\//, ""));
-          events.push(withSnapshotsLock(dir, "publish", () => "won").ok ? "second-acquired" : "second-refused");
+          events.push(withSnapshotsLock(dir, "publish", () => "won", { lockRoot: root }).ok ? "second-acquired" : "second-refused");
           return readFileSync(path, "utf8");
         },
       },
@@ -824,19 +921,25 @@ describe("snapshots lock", () => {
     expect(events.filter((event) => event.endsWith(".json"))).toEqual([...GENERATION_FILES]);
     expect(events.filter((event) => event === "second-refused")).toHaveLength(GENERATION_FILES.length);
     expect(loaded.snapshots.headless).toHaveLength(LOAD_HEADLESS.length);
-    expect(withSnapshotsLock(dir, "publish", () => "won")).toMatchObject({ ok: true });
+    expect(withSnapshotsLock(dir, "publish", () => "won", { lockRoot: root })).toMatchObject({ ok: true });
   });
 
   it("refuses publish, recover and load while the lock is held, touching nothing", () => {
     const dir = loadable();
-    const path = snapshotsLockPath(dir);
+    const root = lockDir();
+    const path = snapshotsLockPath(dir, root);
 
-    const outcome = withSnapshotsLock(dir, "load", () => {
-      expect(publishSnapshots(generation("x"), { base })).toEqual({ ok: false, reason: `SNAPSHOTS_LOCKED: ${path}` });
-      expect(recoverSnapshots({ base })).toEqual({ ok: false, reason: `SNAPSHOTS_LOCKED: ${path}` });
-      expect(() => loadGeneration({ base })).toThrow(`SNAPSHOTS_LOCKED: ${path}`);
-      return readdirSync(dir).sort();
-    });
+    const outcome = withSnapshotsLock(
+      dir,
+      "load",
+      () => {
+        expect(publishSnapshots(generation("x"), { base, snapshotsLock: { lockRoot: root } })).toEqual({ ok: false, reason: `SNAPSHOTS_LOCKED: ${path}` });
+        expect(recoverSnapshots({ base }, { lockRoot: root })).toEqual({ ok: false, reason: `SNAPSHOTS_LOCKED: ${path}` });
+        expect(() => loadGeneration({ base }, { lock: { lockRoot: root } })).toThrow(`SNAPSHOTS_LOCKED: ${path}`);
+        return readdirSync(dir).sort();
+      },
+      { lockRoot: root },
+    );
 
     expect(outcome).toMatchObject({ ok: true, value: fourNames });
     expect(existsSync(join(base, "snapshots.staging"))).toBe(false);
@@ -844,19 +947,16 @@ describe("snapshots lock", () => {
   });
 
   it("acquires the snapshots lock exactly once when publish recovers first", () => {
+    const root = lockDir();
     let opens = 0;
 
     const result = publishSnapshots(generation("a"), {
       base,
       snapshotsLock: {
-        open: (path, content) => {
+        lockRoot: root,
+        open: (path) => {
           opens++;
-          const fd = openSync(path, "wx");
-          try {
-            writeFileSync(fd, content);
-          } finally {
-            closeSync(fd);
-          }
+          return openSync(path, "wx");
         },
       },
     });
@@ -865,48 +965,61 @@ describe("snapshots lock", () => {
     expect(opens).toBe(1);
   });
 
-  it("never replaces a lock whose recorded pid is dead", () => {
+  it("never replaces or removes a lock whose recorded pid is dead", () => {
     const dir = join(base, "snapshots");
-    const path = snapshotsLockPath(dir);
-    writeFileSync(path, `${JSON.stringify({ purpose: "publish", pid: 999_999, owner: "dead" })}\n`);
+    const root = lockDir();
+    const path = snapshotsLockPath(dir, root);
+    writeFileSync(path, `${JSON.stringify({ purpose: "publish", pid: 999_999, owner: "dead" })}\n`, { flag: "wx" });
     const before = readFileSync(path, "utf8");
 
-    expect(publishSnapshots(generation("a"), { base })).toEqual({ ok: false, reason: `SNAPSHOTS_LOCKED: ${path}` });
-    expect(recoverSnapshots({ base })).toEqual({ ok: false, reason: `SNAPSHOTS_LOCKED: ${path}` });
+    expect(publishSnapshots(generation("a"), { base, snapshotsLock: { lockRoot: root } })).toEqual({ ok: false, reason: `SNAPSHOTS_LOCKED: ${path}` });
+    expect(recoverSnapshots({ base }, { lockRoot: root })).toEqual({ ok: false, reason: `SNAPSHOTS_LOCKED: ${path}` });
+    expect(() => loadGeneration({ base }, { lock: { lockRoot: root } })).toThrow(`SNAPSHOTS_LOCKED: ${path}`);
     expect(readFileSync(path, "utf8")).toBe(before);
     expect(existsSync(join(base, "snapshots"))).toBe(false);
-    rmSync(path, { force: true });
-  });
-
-  it("keys one lock per canonical snapshots path", () => {
-    expect(snapshotsLockPath(join(base, "snapshots"))).toBe(snapshotsLockPath(join(base, "snapshots", "..", "snapshots")));
-    expect(snapshotsLockPath(join(base, "snapshots"))).not.toBe(snapshotsLockPath(join(base, "other", "snapshots")));
   });
 
   it("releases only its own lock", () => {
     const dir = join(base, "snapshots");
-    const path = snapshotsLockPath(dir);
+    const root = lockDir();
+    const path = snapshotsLockPath(dir, root);
 
-    const outcome = withSnapshotsLock(dir, "load", () => {
-      writeFileSync(path, JSON.stringify({ purpose: "publish", pid: process.pid, owner: "someone-else" }));
-      return "value";
-    });
+    const outcome = withSnapshotsLock(
+      dir,
+      "load",
+      () => {
+        writeFileSync(path, JSON.stringify({ purpose: "publish", pid: process.pid, owner: "someone-else" }));
+        return "value";
+      },
+      { lockRoot: root },
+    );
 
     expect(outcome.ok).toBe(true);
     if (!outcome.ok) throw new Error("expected the lock");
     expect(outcome.release).toMatchObject({ released: false, reason: expect.stringContaining("NOT_OWNER") });
     expect(existsSync(path)).toBe(true);
-    rmSync(path, { force: true });
   });
 
   it("fails closed when the load lock cannot be released", () => {
-    const dir = loadable();
-    try {
-      expect(() =>
-        loadGeneration({ base }, { lock: { readLock: () => JSON.stringify({ purpose: "load", pid: process.pid, owner: "other" }) } }),
-      ).toThrow(/SNAPSHOTS_LOCK_RELEASE_FAILED/);
-    } finally {
-      rmSync(snapshotsLockPath(dir), { force: true });
-    }
+    loadable();
+    const root = lockDir();
+
+    expect(() =>
+      loadGeneration({ base }, { lock: { lockRoot: root, readLock: () => JSON.stringify({ purpose: "load", pid: process.pid, owner: "other" }) } }),
+    ).toThrow(/SNAPSHOTS_LOCK_RELEASE_FAILED/);
+  });
+
+  it("leaves a foreign lock intact and removes only its own lock root", () => {
+    const dir = join(base, "snapshots");
+    const root = lockDir();
+    const path = snapshotsLockPath(dir, root);
+    writeFileSync(path, `${JSON.stringify({ purpose: "publish", pid: process.pid, owner: "foreign" })}\n`, { flag: "wx" });
+
+    expect(publishSnapshots(generation("a"), { base, snapshotsLock: { lockRoot: root } })).toEqual({ ok: false, reason: `SNAPSHOTS_LOCKED: ${path}` });
+    expect(readFileSync(path, "utf8")).toContain("foreign");
+
+    // The isolated root is removed only after the foreign lock was asserted intact.
+    rmSync(root, { recursive: true, force: true });
+    expect(existsSync(path)).toBe(false);
   });
 });
