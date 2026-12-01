@@ -160,13 +160,14 @@ function probeOne(
 
   if (minimum === null) {
     // dsh has no verdict yet: report whatever it printed, never fail the report.
-    return {
+    const reported: Probe = {
       id,
       status: "reported",
       version: parsed?.version ?? null,
-      found: stdout !== null,
+      found: failure !== "NOT_FOUND",
       required: null,
     };
+    return failure === "TIMEOUT" ? { ...reported, reason: timedOut(id) } : reported;
   }
 
   if (failure === "TIMEOUT") return failed(id, minimum, timedOut(id), null, true);

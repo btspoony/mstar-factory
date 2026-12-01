@@ -134,6 +134,25 @@ describe("probeEnvironment", () => {
     expect(probe(report, "hc").found).toBe(true);
   });
 
+  it("reports a timed-out dsh as found with its timeout reason", () => {
+    const run = (command: string): string => {
+      if (command === "dsh") {
+        throw Object.assign(new Error("spawnSync etimedout"), { code: "ETIMEDOUT" });
+      }
+      return ALL_PRESENT[command as keyof typeof ALL_PRESENT];
+    };
+    const report = probeEnvironment(run, {});
+
+    expect(probe(report, "dsh")).toEqual({
+      id: "dsh",
+      status: "reported",
+      version: null,
+      found: true,
+      required: null,
+      reason: { code: "TIMEOUT", message: "dsh --version did not exit within 3 s" },
+    });
+  });
+
   it("finds nothing when PATH is empty, yet returns four entries", () => {
     // The real runner and a PATH with no tools: every judged probe is a NOT_FOUND fail.
     const report = probeEnvironment(undefined, { PATH: "/nonexistent-mstar-probe" });
