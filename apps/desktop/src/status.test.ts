@@ -3,14 +3,18 @@ import { describe, expect, it } from "vitest";
 import type { ProbeReport } from "@mstar-factory/hub";
 
 import {
+  createRefreshFlow,
   hubStatus,
   isShellError,
   probeError,
   probePanel,
   probeRows,
   toShellError,
+  type HubEventFrame,
   type PingOutcome,
+  type ProbePanel,
   type ProbeRow,
+  type RefreshFlow,
   type ShellError,
 } from "./status.ts";
 
@@ -172,5 +176,197 @@ describe("toShellError", () => {
       message: "桌面端不可用：TypeError: window.__TAURI_INTERNALS__ is undefined",
     });
     expect(converted.message).toContain("__TAURI_INTERNALS__");
+  });
+});
+
+describe("createRefreshFlow", () => {
+  interface Harness {
+    readonly flow: RefreshFlow;
+    readonly commands: string[];
+    readonly panels: ProbePanel[];
+    readonly statuses: Array<{
+      configured: boolean;
+      ping: PingOutcome;
+      tokenError: ShellError | null;
+      lastEvent: string | null;
+    }>;
+    subscribeCount(): number;
+    emit(type: string): void;
+    pageHide(): void;
+  }
+
+  interface Options {
+    readonly configured?: boolean;
+    readonly tokenError?: ShellError;
+    readonly pingError?: ShellError;
+    readonly probe?: () => Promise<ProbeReport>;
+  }
+
+  const report = (): ProbeReport => ({
+    ok: true,
+    probes: [{ id: "node", status: "pass", version: "1.0.0", found: true, required: "1.0.0" }],
+  });
+
+  // One controlled promise: a test decides when the probe answers.
+  function deferred<T>() {
+    let resolve!: (value: T) => void;
+    const promise = new Promise<T>((done) => {
+      resolve = done;
+    });
+    return { promise, resolve };
+  }
+
+  function harness(options: Options = {}): Harness {
+    const commands: string[] = [];
+    const panels: ProbePanel[] = [];
+    const statuses: Harness["statuses"] = [];
+    const channels: Array<(frame: HubEventFrame) => void> = [];
+    let pageHide: (() => void) | null = null;
+    const flow = createRefreshFlow({
+      invoke: async (command) => {
+        commands.push(command);
+        switch (command) {
+          case "read_hub_token":
+            if (options.tokenError !== undefined) throw options.tokenError;
+            return { configured: options.configured ?? true };
+          case "ping_hub":
+            if (options.pingError !== undefined) throw options.pingError;
+            return { origin: "127.0.0.1:4270", latencyMs: 1 };
+          case "probe_env":
+            return (options.probe ?? (async () => report()))();
+          case "subscribe_hub_events":
+          case "unsubscribe_hub_events":
+            return null;
+          default:
+            throw new Error(`unexpected command: ${command}`);
+        }
+      },
+      openChannel: (onFrame) => {
+        channels.push(onFrame);
+        return "channel";
+      },
+      onPageHide: (handler) => {
+        pageHide = handler;
+      },
+      showStatus: (configured, ping, tokenError, lastEvent) => {
+        statuses.push({ configured, ping, tokenError, lastEvent });
+      },
+      showPanel: (panel) => {
+        panels.push(panel);
+      },
+      rows: () => [],
+    });
+    return {
+      flow,
+      commands,
+      panels,
+      statuses,
+      subscribeCount: () => commands.filter((command) => command === "subscribe_hub_events").length,
+      emit: (type) => channels.at(-1)?.({ seq: 1, event: { type } }),
+      pageHide: () => pageHide?.(),
+    };
+  }
+
+  it("subscribes after the ping resolves and before the environment probe", async () => {
+    const probe = deferred<ProbeReport>();
+    const probeStarted = deferred<void>();
+    const h = harness({
+      probe: () => {
+        probeStarted.resolve();
+        return probe.promise;
+      },
+    });
+    const running = h.flow.refresh();
+    await probeStarted.promise;
+    expect(h.commands).toEqual([
+      "read_hub_token",
+      "ping_hub",
+      "subscribe_hub_events",
+      "probe_env",
+    ]);
+    probe.resolve(report());
+    await running;
+    expect(h.panels).toHaveLength(1);
+  });
+
+  it("delivers events while the probe is pending and applies its result later", async () => {
+    const probe = deferred<ProbeReport>();
+    const probeStarted = deferred<void>();
+    const h = harness({
+      probe: () => {
+        probeStarted.resolve();
+        return probe.promise;
+      },
+    });
+    const running = h.flow.refresh();
+    await probeStarted.promise;
+    expect(h.panels).toEqual([]);
+
+    h.emit("factory.created");
+    expect(h.statuses.at(-1)?.lastEvent).toBe("factory.created");
+    expect(h.panels).toEqual([]);
+
+    probe.resolve(report());
+    await running;
+    expect(h.panels).toEqual([
+      { rows: [{ id: "node", version: "1.0.0", required: "1.0.0", status: "通过" }], error: null },
+    ]);
+  });
+
+  it("does not open a second subscription while one is live", async () => {
+    const probe = deferred<ProbeReport>();
+    const secondProbeStarted = deferred<void>();
+    let probes = 0;
+    const h = harness({
+      probe: () => {
+        probes += 1;
+        if (probes === 2) secondProbeStarted.resolve();
+        return probe.promise;
+      },
+    });
+    const first = h.flow.refresh();
+    const second = h.flow.refresh();
+    await secondProbeStarted.promise;
+    expect(h.subscribeCount()).toBe(1);
+    probe.resolve(report());
+    await Promise.all([first, second]);
+    expect(h.subscribeCount()).toBe(1);
+  });
+
+  it("starts exactly one new subscription after hub.disconnected", async () => {
+    const h = harness();
+    await h.flow.refresh();
+    expect(h.subscribeCount()).toBe(1);
+
+    h.emit("hub.disconnected");
+    expect(h.statuses.at(-1)?.lastEvent).toBe("hub.disconnected");
+
+    await h.flow.refresh();
+    expect(h.subscribeCount()).toBe(2);
+  });
+
+  it("retires the socket when the page goes away", async () => {
+    const h = harness();
+    await h.flow.refresh();
+    h.pageHide();
+    expect(h.commands).toContain("unsubscribe_hub_events");
+  });
+
+  it("subscribes to nothing while the token is unconfigured", async () => {
+    const h = harness({ configured: false });
+    await h.flow.refresh();
+    expect(h.subscribeCount()).toBe(0);
+  });
+
+  it("subscribes to nothing when the token cannot be read", async () => {
+    const h = harness({ tokenError: shellError("TOKEN_UNREADABLE", "cannot read /x: denied") });
+    await h.flow.refresh();
+    expect(h.subscribeCount()).toBe(0);
+  });
+
+  it("subscribes to nothing while the Hub is unreachable", async () => {
+    const h = harness({ pingError: shellError("HUB_UNREACHABLE", "Hub unreachable: refused") });
+    await h.flow.refresh();
+    expect(h.subscribeCount()).toBe(0);
   });
 });

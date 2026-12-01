@@ -1,15 +1,15 @@
 use std::path::PathBuf;
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Instant;
 
-use futures_util::{Stream, StreamExt};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use tauri::ipc::Channel;
-use tauri::State;
-use tokio_tungstenite::tungstenite::{Message, Result as WsResult};
+use tauri::{State, WebviewWindow, WindowEvent};
 
 use crate::error::ShellError;
 use crate::hub;
+pub use crate::hub::HubEventFrame;
+use crate::subscriptions::SubscriptionRegistry;
 
 /// The token lives here after `read_hub_token`; managed by `run()`. `ping_hub`
 /// and `probe_env` read it from this cell, never from disk, so one refresh is
@@ -184,60 +184,18 @@ pub async fn probe_env(cell: State<'_, TokenCell>) -> Result<serde_json::Value, 
     probe_result(status, &body)
 }
 
-/// One Hub event as the webview sees it: the wire envelope itself. `seq` is the
-/// Hub's monotonic counter; `0` marks the synthetic `hub.disconnected` frame.
-#[derive(Debug, Deserialize, Serialize)]
-pub struct HubEventFrame {
-    pub seq: u64,
-    pub event: serde_json::Value,
-}
-
-fn disconnected(code: Option<u16>) -> HubEventFrame {
-    HubEventFrame {
-        seq: 0,
-        event: serde_json::json!({ "type": "hub.disconnected", "code": code }),
-    }
-}
-
-/// Relays one Hub frame per text message into `emit`, then one synthetic
-/// `hub.disconnected` frame when the socket closes, fails or ends.
-async fn forward<S, F>(mut stream: S, mut emit: F)
-where
-    S: Stream<Item = WsResult<Message>> + Unpin,
-    F: FnMut(HubEventFrame),
-{
-    while let Some(message) = stream.next().await {
-        match message {
-            Ok(message) if message.is_text() => {
-                // Text outside the envelope carries no event to forward.
-                if let Ok(text) = message.to_text() {
-                    if let Ok(frame) = serde_json::from_str::<HubEventFrame>(text) {
-                        emit(frame);
-                    }
-                }
-            }
-            Ok(Message::Close(frame)) => {
-                emit(disconnected(frame.map(|frame| u16::from(frame.code))));
-                return;
-            }
-            Ok(_) => {}
-            Err(_) => {
-                emit(disconnected(None));
-                return;
-            }
-        }
-    }
-    emit(disconnected(None));
-}
-
-/// One socket per call, owned by the spawned task; a closed window ends it with
-/// the socket and there is no reconnect (A-22).
+/// One socket per webview window, owned by the managed registry: a new call
+/// replaces the window's prior task, `WindowEvent::Destroyed` or
+/// `unsubscribe_hub_events` aborts it, and a failed `channel.send` ends it.
+/// There is no reconnect (A-22).
 #[tauri::command]
 pub async fn subscribe_hub_events(
+    window: WebviewWindow,
     kind: String,
     factory_id: Option<String>,
     channel: Channel<HubEventFrame>,
     cell: State<'_, TokenCell>,
+    registry: State<'_, Arc<SubscriptionRegistry>>,
 ) -> Result<(), ShellError> {
     let url = match kind.as_str() {
         "summary" => hub::summary_url(),
@@ -255,14 +213,43 @@ pub async fn subscribe_hub_events(
     let token = current_token(&cell).ok_or_else(|| {
         ShellError::new("HUB_TOKEN_UNCONFIGURED", "the Hub token is not configured")
     })?;
+    let label = window.label().to_string();
+    let registry = Arc::clone(registry.inner());
+    // Replacement runs before the connect: a failed attempt must not leave the
+    // prior socket delivering to a webview that believes it re-subscribed.
+    let _ = registry.remove(&label);
     let socket = hub::connect(&url, &token).await?;
-    tauri::async_runtime::spawn(async move {
-        forward(socket, |frame| {
+    if registry.mark_hooked(&label) {
+        let destroyed = Arc::clone(&registry);
+        let window_label = label.clone();
+        window.on_window_event(move |event| {
+            if matches!(event, WindowEvent::Destroyed) {
+                destroyed.remove(&window_label);
+                destroyed.unhook(&window_label);
+            }
+        });
+    }
+    let cleanup = Arc::clone(&registry);
+    let task_label = label.clone();
+    registry.replace(&label, move |generation| async move {
+        hub::run_subscription(socket, |frame| {
             // A closed window leaves nothing to send to; the task ends with it.
-            let _ = channel.send(frame);
+            channel.send(frame).map_err(|error| error.to_string())
         })
         .await;
+        cleanup.remove_if_generation(&task_label, generation);
     });
+    Ok(())
+}
+
+/// Explicit teardown from the webview: the page is going away (`pagehide`), so
+/// its socket must not outlive it.
+#[tauri::command]
+pub async fn unsubscribe_hub_events(
+    window: WebviewWindow,
+    registry: State<'_, Arc<SubscriptionRegistry>>,
+) -> Result<(), ShellError> {
+    let _ = registry.remove(&window.label().to_string());
     Ok(())
 }
 
@@ -453,51 +440,5 @@ mod tests {
         assert_eq!(error.code, "ENV_UNAVAILABLE");
         assert!(error.message.contains("PROBE_BUSY"));
         assert_eq!(probe_result(503, "not json").unwrap_err().code, "ENV_UNAVAILABLE");
-    }
-
-    #[tokio::test]
-    async fn forwarding_relays_the_envelope_and_reports_a_close_or_an_end() {
-        // A frame in the Hub's envelope arrives as itself, same seq; the stream
-        // ending right after adds the disconnected frame.
-        let mut frames = Vec::new();
-        let stream = futures_util::stream::iter(vec![Ok(Message::text(
-            r#"{"seq":7,"event":{"type":"factory.created","factory":{"id":"f1"}}}"#,
-        ))]);
-        forward(stream, |frame| frames.push(frame)).await;
-        assert_eq!(frames.len(), 2);
-        assert_eq!(frames[0].seq, 7);
-        assert_eq!(frames[0].event["type"], "factory.created");
-        assert_eq!(frames[1].event["type"], "hub.disconnected");
-
-        // A server close ends the relay with the synthetic frame, code null here.
-        let mut frames = Vec::new();
-        let stream = futures_util::stream::iter(vec![
-            Ok(Message::text(r#"{"seq":8,"event":{"type":"cell.created"}}"#)),
-            Ok(Message::Close(None)),
-        ]);
-        forward(stream, |frame| frames.push(frame)).await;
-        assert_eq!(frames.len(), 2);
-        assert_eq!(frames[1].seq, 0);
-        assert_eq!(frames[1].event["type"], "hub.disconnected");
-        assert_eq!(frames[1].event["code"], serde_json::Value::Null);
-
-        // A close frame's code is carried through to the webview.
-        use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
-        use tokio_tungstenite::tungstenite::protocol::frame::CloseFrame;
-        let mut frames = Vec::new();
-        let stream = futures_util::stream::iter(vec![Ok(Message::Close(Some(CloseFrame {
-            code: CloseCode::Away,
-            reason: "".into(),
-        })))]);
-        forward(stream, |frame| frames.push(frame)).await;
-        assert_eq!(frames.len(), 1);
-        assert_eq!(frames[0].event["code"], 1001);
-
-        // A stream that ends without a close frame still reports the drop.
-        let mut frames = Vec::new();
-        let stream = futures_util::stream::empty::<WsResult<Message>>();
-        forward(stream, |frame| frames.push(frame)).await;
-        assert_eq!(frames.len(), 1);
-        assert_eq!(frames[0].event["type"], "hub.disconnected");
     }
 }

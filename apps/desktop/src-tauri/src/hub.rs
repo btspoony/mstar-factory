@@ -1,10 +1,12 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
+use futures_util::{Stream, StreamExt};
+use serde::{Deserialize, Serialize};
 use tokio::net::TcpStream;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::HeaderValue;
-use tokio_tungstenite::tungstenite::Error as WsError;
+use tokio_tungstenite::tungstenite::{Error as WsError, Message, Result as WsResult};
 use tokio_tungstenite::{connect_async, MaybeTlsStream, WebSocketStream};
 
 use crate::error::ShellError;
@@ -75,6 +77,56 @@ pub async fn connect(url: &str, token: &str) -> Result<HubSocket, ShellError> {
         )),
         Err(error) => Err(unreachable(error.to_string())),
     }
+}
+
+/// One Hub event as the webview sees it: the wire envelope itself. `seq` is the
+/// Hub's monotonic counter; `0` marks the synthetic `hub.disconnected` frame.
+#[derive(Debug, Deserialize, Serialize)]
+pub struct HubEventFrame {
+    pub seq: u64,
+    pub event: serde_json::Value,
+}
+
+fn disconnected(code: Option<u16>) -> HubEventFrame {
+    HubEventFrame {
+        seq: 0,
+        event: serde_json::json!({ "type": "hub.disconnected", "code": code }),
+    }
+}
+
+/// Relays one Hub frame per text message into `sink`, then one synthetic
+/// `hub.disconnected` frame when the socket closes, fails or ends. A sink that
+/// rejects (its consumer is gone) ends the relay with no further frame; the
+/// caller drops the socket with it, which closes the connection.
+pub async fn run_subscription<S, F>(mut stream: S, mut sink: F)
+where
+    S: Stream<Item = WsResult<Message>> + Unpin,
+    F: FnMut(HubEventFrame) -> Result<(), String>,
+{
+    while let Some(message) = stream.next().await {
+        match message {
+            Ok(message) if message.is_text() => {
+                // Text outside the envelope carries no event to forward.
+                if let Ok(text) = message.to_text() {
+                    if let Ok(frame) = serde_json::from_str::<HubEventFrame>(text) {
+                        if sink(frame).is_err() {
+                            return;
+                        }
+                    }
+                }
+            }
+            Ok(Message::Close(frame)) => {
+                let _ = sink(disconnected(frame.map(|frame| u16::from(frame.code))));
+                return;
+            }
+            Ok(_) => {}
+            Err(_) => {
+                let _ = sink(disconnected(None));
+                return;
+            }
+        }
+    }
+    let _ = sink(disconnected(None));
 }
 
 /// One GET against a fixed loopback origin, answering with the status and the raw
@@ -387,5 +439,86 @@ mod tests {
             stage_url("a/b c"),
             "ws://127.0.0.1:4270/ws/factories/a%2Fb%20c/stage"
         );
+    }
+
+    #[tokio::test]
+    async fn run_subscription_relays_the_envelope_and_reports_a_close_or_an_end() {
+        // A frame in the Hub's envelope arrives as itself, same seq; the stream
+        // ending right after adds the disconnected frame.
+        let mut frames = Vec::new();
+        let stream = futures_util::stream::iter(vec![Ok(Message::text(
+            r#"{"seq":7,"event":{"type":"factory.created","factory":{"id":"f1"}}}"#,
+        ))]);
+        run_subscription(stream, |frame| {
+            frames.push(frame);
+            Ok(())
+        })
+        .await;
+        assert_eq!(frames.len(), 2);
+        assert_eq!(frames[0].seq, 7);
+        assert_eq!(frames[0].event["type"], "factory.created");
+        assert_eq!(frames[1].event["type"], "hub.disconnected");
+
+        // A server close ends the relay with the synthetic frame, code null here.
+        let mut frames = Vec::new();
+        let stream = futures_util::stream::iter(vec![
+            Ok(Message::text(r#"{"seq":8,"event":{"type":"cell.created"}}"#)),
+            Ok(Message::Close(None)),
+        ]);
+        run_subscription(stream, |frame| {
+            frames.push(frame);
+            Ok(())
+        })
+        .await;
+        assert_eq!(frames.len(), 2);
+        assert_eq!(frames[1].seq, 0);
+        assert_eq!(frames[1].event["type"], "hub.disconnected");
+        assert_eq!(frames[1].event["code"], serde_json::Value::Null);
+
+        // A close frame's code is carried through to the webview.
+        use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
+        use tokio_tungstenite::tungstenite::protocol::frame::CloseFrame;
+        let mut frames = Vec::new();
+        let stream = futures_util::stream::iter(vec![Ok(Message::Close(Some(CloseFrame {
+            code: CloseCode::Away,
+            reason: "".into(),
+        })))]);
+        run_subscription(stream, |frame| {
+            frames.push(frame);
+            Ok(())
+        })
+        .await;
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0].event["code"], 1001);
+
+        // A stream that ends without a close frame still reports the drop.
+        let mut frames = Vec::new();
+        let stream = futures_util::stream::empty::<WsResult<Message>>();
+        run_subscription(stream, |frame| {
+            frames.push(frame);
+            Ok(())
+        })
+        .await;
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0].event["type"], "hub.disconnected");
+    }
+
+    /// A consumer that is gone ends the relay at once: no `hub.disconnected`
+    /// frame is attempted, because there is nobody left to receive it.
+    #[tokio::test]
+    async fn run_subscription_stops_at_a_rejected_sink_without_a_disconnected_frame() {
+        let mut frames = Vec::new();
+        let stream = futures_util::stream::iter(vec![
+            Ok(Message::text(r#"{"seq":9,"event":{"type":"cell.created"}}"#)),
+            Ok(Message::Close(None)),
+        ]);
+        run_subscription(stream, |frame| {
+            frames.push(frame);
+            Err("the channel is closed".to_string())
+        })
+        .await;
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0].seq, 9);
+        assert_eq!(frames[0].event["type"], "cell.created");
     }
 }
