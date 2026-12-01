@@ -50,6 +50,17 @@ interface StreamCapture {
   tail: string;
   /** This stream's evidence: the first `limit` characters it printed. */
   text: string;
+  /** Retention has stopped; later chunks are detected but never kept. */
+  trimmed: boolean;
+}
+
+/**
+ * The retained prefix must not end inside a shape: a credential could continue into text this
+ * fixture drops. The trailing run a later chunk could complete is the only such fragment, so it
+ * goes — and a trailing `Bearer ` prefix with it. Everything before it stays as evidence.
+ */
+function safeTrim(text: string): string {
+  return text.replace(/[A-Za-z0-9_-]+$/, "").replace(/Bearer $/, "");
 }
 
 export interface Capture {
@@ -70,8 +81,8 @@ export interface Capture {
  */
 export function createCapture(limit: number): Capture {
   const streams: Record<Stream, StreamCapture> = {
-    stdout: { tail: "", text: "" },
-    stderr: { tail: "", text: "" },
+    stdout: { tail: "", text: "", trimmed: false },
+    stderr: { tail: "", text: "", trimmed: false },
   };
   let leaked = false;
   return {
@@ -79,7 +90,15 @@ export function createCapture(limit: number): Capture {
       const state = streams[stream];
       if (LEAK.test(state.tail + chunk)) leaked = true;
       state.tail = `${state.tail}${chunk}`.slice(-SHAPE_OVERLAP);
+      if (state.trimmed) return;
       if (state.text.length < limit) state.text += chunk;
+      if (state.text.length >= limit) {
+        // Retention stops here, so the evidence now ends mid-stream: drop the fragment a later,
+        // unretained chunk could complete. Applied now, not on detection, so it holds even when no
+        // further chunk ever arrives.
+        state.text = safeTrim(state.text);
+        state.trimmed = true;
+      }
     },
     output: () =>
       [streams.stdout.text, streams.stderr.text]

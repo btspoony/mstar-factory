@@ -77,6 +77,26 @@ describe("fixtures", () => {
     expect(clean.output()).toContain("hub: listening");
   });
 
+  // QC fix7: where the evidence buffer stops, a bearer must not be left as a fragment.
+  it("keeps no bearer fragment where the evidence buffer stops", () => {
+    const token = generateToken();
+    const cap = 60;
+    const lead = "hub: listening\n";
+    const atCap = createCapture(cap);
+
+    // The first chunk ends exactly at the cap, holding the first 42 of its 43 characters. The
+    // padding is blank lines: alphanumeric filler would glue onto the run and hide the fragment.
+    atCap.push("stdout", `${lead}${"\n".repeat(cap - lead.length - 42)}${token.slice(0, 42)}`);
+    expect(atCap.output().includes(token.slice(0, 42))).toBe(false);
+    expect(atCap.output()).toContain("hub: listening");
+
+    // The character that would complete it is detected, and never kept.
+    atCap.push("stdout", token.slice(42));
+    expect(atCap.leaksBearer()).toBe(true);
+    expect(atCap.output().includes(token.slice(0, 42))).toBe(false);
+    expect(atCap.output()).toContain("hub: listening");
+  });
+
   // QC1/QC2/QC3 F-001: setup cannot return a handle, so it must release the root itself.
   it("removes the root it could not finish setting up", () => {
     const privateTmp = mkdtempSync(join(tmpdir(), "mstar-e2e-tmp-"));
