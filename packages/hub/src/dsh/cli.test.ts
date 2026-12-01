@@ -195,6 +195,7 @@ describe("dshAssertCommand output boundary", () => {
 
   it("renders a rejected assert as one ASSERT_FAILED report with no sentinel and no stack trace", async () => {
     const token = randomBytes(32).toString("base64url");
+    const bearer = `Bearer ${"b".repeat(24)}`;
     const stderr: string[] = [];
     const spy = vi.spyOn(console, "error").mockImplementation((...args: unknown[]) => {
       stderr.push(args.map(String).join(" "));
@@ -206,13 +207,14 @@ describe("dshAssertCommand output boundary", () => {
           [...REQUIRED, ...mode],
           (text) => chunks.push(text),
           async () => {
-            throw new Error(`sentinel ${token}`);
+            throw new Error(`sentinel ${token} ${bearer}`);
           },
         );
         const text = chunks.join("");
 
         expect(code).toBe(1);
         expect(text).not.toContain(token);
+        expect(text).not.toContain(bearer);
         expect(text).toContain("ASSERT_FAILED");
         if (mode.length === 0) {
           expect(text).toContain("launch  -  version:ASSERT_FAILED");

@@ -37,7 +37,17 @@ export interface TreeChild {
   readonly deadline: { readonly expired: boolean };
   readonly spawnError: NodeJS.ErrnoException | undefined;
   terminate(signal?: NodeJS.Signals): void;
+  /**
+   * Bounds the wait for stdio to close after a termination: an escaped descendant can hold the
+   * pipes open forever, so the exit settles from the last recorded status after the grace.
+   */
+  forceClose(graceMs?: number): void;
 }
+
+/** How long a terminated child may keep its stdio open before the exit is settled anyway. */
+const STDIO_DRAIN_MS = 250;
+/** A leader that exited on its own can still leave an escaped descendant holding its pipes. */
+const STDIO_EXIT_GRACE_MS = 2_000;
 
 function codeOf(error: unknown): unknown {
   return error !== null && typeof error === "object" && "code" in error ? error.code : undefined;
@@ -57,18 +67,36 @@ export function launchTree(command: string, args: readonly string[], options: Tr
   const deadline = { expired: false };
   let spawnError: NodeJS.ErrnoException | undefined;
   let settled = false;
+  let lastExit: TreeExit | null = null;
+  let settle: (exit: TreeExit) => void = () => undefined;
   const exited = new Promise<TreeExit>((resolve) => {
-    const settle = (exit: TreeExit): void => {
+    settle = (exit: TreeExit): void => {
       if (settled) return;
       settled = true;
       resolve(exit);
     };
-    child.on("error", (error) => {
-      spawnError = error as NodeJS.ErrnoException;
-      settle({ code: null, signal: null });
-    });
-    child.on("close", (code, signal) => settle({ code, signal }));
   });
+  // `close` waits for every inherited write end. If an escaped descendant holds one, the bound
+  // releases this process's read side and the child handle, then settles with the last status.
+  const boundedSettle = (graceMs: number): void => {
+    if (settled) return;
+    const timer = setTimeout(() => {
+      child.stdout?.destroy();
+      child.stderr?.destroy();
+      child.unref();
+      settle(lastExit ?? { code: null, signal: null });
+    }, graceMs);
+    void exited.then(() => clearTimeout(timer));
+  };
+  child.on("error", (error) => {
+    spawnError = error as NodeJS.ErrnoException;
+    settle({ code: null, signal: null });
+  });
+  child.on("exit", (code, signal) => {
+    lastExit = { code, signal };
+    boundedSettle(STDIO_EXIT_GRACE_MS);
+  });
+  child.on("close", (code, signal) => settle({ code, signal }));
 
   const tree: TreeChild = {
     pid: child.pid ?? 0,
@@ -81,6 +109,7 @@ export function launchTree(command: string, args: readonly string[], options: Tr
       return spawnError;
     },
     terminate: (signal = "SIGKILL") => terminateTree(tree, signal, options),
+    forceClose: (graceMs = STDIO_DRAIN_MS) => boundedSettle(graceMs),
   };
 
   if (child.pid !== undefined) {
@@ -114,6 +143,7 @@ export function terminateTree(child: TreeChild, signal: NodeJS.Signals = "SIGKIL
         }
       });
     taskkill(["/PID", String(child.pid), "/T", "/F"]);
+    child.forceClose?.();
     return;
   }
   const kill = seams.kill ?? process.kill;
@@ -128,6 +158,7 @@ export function terminateTree(child: TreeChild, signal: NodeJS.Signals = "SIGKIL
       // Already gone.
     }
   }
+  child.forceClose?.();
 }
 
 /** `ESRCH` from the group (or the Windows leader) is the only proof of `gone`. */
@@ -191,4 +222,16 @@ export async function awaitExit(child: TreeChild, wait: ExitWait, seams: TreeSea
   const second = await withinExit(child.exited, wait.killMs);
   if (second !== undefined) return { ...second, escalated: true };
   return { code: null, signal: null, escalated: true };
+}
+
+/**
+ * The SDK smoke's shutdown verdict: an acknowledged shutdown must end in a clean exit. A child the
+ * supervisor had to SIGKILL, a child that survived the kill bound, and a signal death are failures.
+ */
+export function shutdownFailure(exit: ExitResult): string | null {
+  if (exit.escalated) return "sdk child did not exit after shutdown; SIGKILL was required";
+  if (exit.code === null && exit.signal === null) return "sdk child did not exit after SIGKILL";
+  if (exit.signal !== null) return `sdk child exited on signal ${exit.signal}`;
+  if (exit.code !== 0) return `sdk child exited ${String(exit.code)}`;
+  return null;
 }

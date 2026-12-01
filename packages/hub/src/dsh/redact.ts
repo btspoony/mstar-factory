@@ -20,6 +20,9 @@ const SHAPES: readonly { readonly pattern: RegExp; readonly replacement: string 
 /** The same shapes Phase 0 scans its captured child output and evidence with. */
 export const CREDENTIAL_SHAPES: readonly RegExp[] = SHAPES.map((shape) => shape.pattern);
 
+/** An object key whose value is a secret regardless of the value's own shape. */
+const SECRET_NAME = /^(?:api[_-]?key|token|secret|password)$/i;
+
 export function redact(text: string): string {
   let result = text;
   for (const shape of SHAPES) {
@@ -32,7 +35,13 @@ export function redactValue(value: unknown): unknown {
   if (typeof value === "string") return redact(value);
   if (Array.isArray(value)) return value.map((entry) => redactValue(entry));
   if (value !== null && typeof value === "object") {
-    return Object.fromEntries(Object.entries(value).map(([key, entry]) => [key, redactValue(entry)]));
+    return Object.fromEntries(
+      Object.entries(value).map(([key, entry]) => [
+        // A credential-shaped key is redacted too; a secret-named key redacts a plain string value.
+        redact(key),
+        SECRET_NAME.test(key) && typeof entry === "string" ? "[redacted]" : redactValue(entry),
+      ]),
+    );
   }
   return value;
 }

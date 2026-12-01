@@ -1,6 +1,6 @@
 import { cp } from "node:fs/promises";
 import { createHash, randomBytes } from "node:crypto";
-import { closeSync, existsSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, linkSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { userInfo } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -98,13 +98,13 @@ export async function materializeConsoleProfile(dshHome: string): Promise<void> 
   try {
     await cp(join(HERE, "profiles", "factory-console"), profile, { recursive: true });
     await cp(join(HERE, "profiles", "factory-console-signin"), signin, { recursive: true });
+    const file = join(signin, "package.json");
+    const document = JSON.parse(readFileSync(file, "utf8")) as { engines?: Record<string, unknown> };
+    document.engines = { ...document.engines, dsh: DSH_PIN.version };
+    writeAtomic(signin, "package.json", `${JSON.stringify(document, null, 2)}\n`);
   } catch (error) {
     throw new TargetInvalidError(`TARGET_INVALID: cannot materialize the console profile: ${causeOf(error)}`);
   }
-  const file = join(signin, "package.json");
-  const document = JSON.parse(readFileSync(file, "utf8")) as { engines?: Record<string, unknown> };
-  document.engines = { ...document.engines, dsh: DSH_PIN.version };
-  writeAtomic(signin, "package.json", `${JSON.stringify(document, null, 2)}\n`);
 }
 
 /** The frozen snapshot document for one profile, as JSON text. */
@@ -197,6 +197,7 @@ export interface SnapshotsLockSeams {
   readonly readLock?: (path: string) => string;
   readonly rm?: (path: string) => void;
   readonly rename?: (from: string, to: string) => void;
+  readonly link?: (from: string, to: string) => void;
 }
 
 export type SnapshotsLockPurpose = "load" | "publish" | "recover";
@@ -288,6 +289,7 @@ function releaseSnapshotsLock(path: string, owner: string, seams: SnapshotsLockS
   const readLock = seams.readLock ?? ((file: string) => readFileSync(file, "utf8"));
   const rm = seams.rm ?? ((file: string) => rmSync(file, { force: true }));
   const rename = seams.rename ?? ((from: string, to: string) => renameSync(from, to));
+  const link = seams.link ?? ((from: string, to: string) => linkSync(from, to));
   const refuse = (detail: string): SnapshotsLockRelease => ({ released: false, reason: `SNAPSHOTS_LOCK_RELEASE_FAILED: ${detail}` });
   const ownerAt = (file: string): string | undefined => {
     try {
@@ -301,23 +303,25 @@ function releaseSnapshotsLock(path: string, owner: string, seams: SnapshotsLockS
   if (!existsSync(path)) return { released: true, alreadyGone: true };
   if (ownerAt(path) !== owner) return refuse("NOT_OWNER");
 
-  // Rename first: the unlink can then only remove a name this acquisition owns.
-  const releasing = `${path}.releasing`;
+  // The owner token makes the tombstone unique: overlapping releases can never replace each other.
+  const tombstone = `${path}.releasing.${owner}`;
   try {
-    rename(path, releasing);
+    rename(path, tombstone);
   } catch (error) {
     return existsSync(path) ? refuse(causeOf(error)) : { released: true, alreadyGone: true };
   }
-  if (ownerAt(releasing) !== owner) {
+  if (ownerAt(tombstone) !== owner) {
+    // Restore with a no-overwrite link: a lock acquired meanwhile must keep the canonical path.
     try {
-      rename(releasing, path);
+      link(tombstone, path);
+      rm(tombstone);
     } catch {
-      // The foreign owner keeps the lock under its new name; the operator removes it by hand.
+      // EEXIST: a new holder owns the canonical path; any other failure leaves the tombstone for the operator.
     }
     return refuse("NOT_OWNER");
   }
   try {
-    rm(releasing);
+    rm(tombstone);
     return { released: true };
   } catch (error) {
     return refuse(causeOf(error));
@@ -519,14 +523,23 @@ export function formatPublishResult(result: PublishResult): string[] {
 /** The evidence marker that keeps a stale go report from being published by an aborted validation. */
 export const PUBLISH_BLOCK = ".publish-block";
 
-/** Writes one file through a temporary sibling, and removes that sibling whenever it still exists. */
+/** Writes one file through a temporary sibling, refusing a pre-existing temp entry (including a symlink). */
 function writeFileAtomic(file: string, content: string): void {
   const temp = `${file}.tmp`;
+  let created = false;
   try {
-    writeFileSync(temp, content);
+    // `wx` (O_CREAT|O_EXCL) rejects an existing path, so a planted leaf symlink cannot redirect the write.
+    const fd = openSync(temp, "wx");
+    created = true;
+    try {
+      writeFileSync(fd, content);
+    } finally {
+      closeSync(fd);
+    }
     renameSync(temp, file);
   } finally {
-    rmSync(temp, { force: true });
+    // Only a file this call created is removed; a pre-existing entry is left for the caller to refuse.
+    if (created) rmSync(temp, { force: true });
   }
 }
 
@@ -542,6 +555,7 @@ export interface LockSeams {
   readonly readLock?: (path: string) => string;
   readonly rm?: (path: string) => void;
   readonly rename?: (from: string, to: string) => void;
+  readonly link?: (from: string, to: string) => void;
   readonly lockRoot?: string;
 }
 
@@ -647,6 +661,7 @@ export function releaseLock(owner: string, seams: LockSeams = {}): ReleaseResult
   const readLock = seams.readLock ?? ((file: string) => readFileSync(file, "utf8"));
   const rm = seams.rm ?? ((file: string) => rmSync(file, { force: true }));
   const rename = seams.rename ?? ((from: string, to: string) => renameSync(from, to));
+  const link = seams.link ?? ((from: string, to: string) => linkSync(from, to));
   const ownerAt = (file: string): string | undefined => {
     try {
       const recorded = JSON.parse(readLock(file));
@@ -662,9 +677,10 @@ export function releaseLock(owner: string, seams: LockSeams = {}): ReleaseResult
   }
   if (ownerAt(path) !== owner) return { released: false, reason: "NOT_OWNER" };
 
-  const releasing = `${path}.releasing`;
+  // The owner token makes the tombstone unique: overlapping releases can never replace each other.
+  const tombstone = `${path}.releasing.${owner}`;
   try {
-    rename(path, releasing);
+    rename(path, tombstone);
   } catch (error) {
     if (!existsSync(path)) {
       ownedLocks.delete(owner);
@@ -672,16 +688,18 @@ export function releaseLock(owner: string, seams: LockSeams = {}): ReleaseResult
     }
     return { released: false, reason: `RELEASE_FAILED: ${causeOf(error)}` };
   }
-  if (ownerAt(releasing) !== owner) {
+  if (ownerAt(tombstone) !== owner) {
+    // Restore with a no-overwrite link: a lock acquired meanwhile must keep the canonical path.
     try {
-      rename(releasing, path);
+      link(tombstone, path);
+      rm(tombstone);
     } catch {
-      // The foreign owner keeps the lock under its new name; the operator removes it by hand.
+      // EEXIST: a new holder owns the canonical path; any other failure leaves the tombstone for the operator.
     }
     return { released: false, reason: "NOT_OWNER" };
   }
   try {
-    rm(releasing);
+    rm(tombstone);
   } catch (error) {
     return { released: false, reason: `RELEASE_FAILED: ${causeOf(error)}` };
   }

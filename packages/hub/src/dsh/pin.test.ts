@@ -14,7 +14,16 @@ describe("satisfiesNodeRange", () => {
     expect(() => satisfiesNodeRange("24.22.3", range)).toThrow("NODE_RANGE_UNSUPPORTED");
   });
 
-  it("derives the default range from the pin", () => {
-    expect(DSH_PIN.nodeRange).toBe("^24.22.3 || >=26.13.1");
+  it("evaluates a supplied range instead of a copy of the current one", () => {
+    expect(satisfiesNodeRange("24.22.3", "^24.22.3 || >=26.13.1")).toBe(true);
+    expect(satisfiesNodeRange("25.0.0", "^24.22.3 || >=26.13.1")).toBe(false);
+    expect(satisfiesNodeRange("27.0.0", "^24.0.0 || >=26.13.1")).toBe(true);
+  });
+
+  it("uses DSH_PIN.nodeRange as the default range", () => {
+    // A behavioral relation, so a re-pin of the single source does not fail this test.
+    expect(satisfiesNodeRange("24.22.3")).toBe(satisfiesNodeRange("24.22.3", DSH_PIN.nodeRange));
+    expect(satisfiesNodeRange("0.0.1")).toBe(satisfiesNodeRange("0.0.1", DSH_PIN.nodeRange));
+    expect(satisfiesNodeRange("0.0.1", DSH_PIN.nodeRange)).toBe(false);
   });
 });

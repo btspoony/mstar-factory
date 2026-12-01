@@ -209,6 +209,63 @@ describe("assertDsh", () => {
     ]);
   });
 
+  it("reports a descendant beside a malformed dump", async () => {
+    const run: RunDsh = async (stage) =>
+      stage === "version" ? `${DSH_PIN.version}\n` : { stdout: "- not: yaml: [", descendants: "alive" };
+
+    const report = await assertDsh(target(), { profiles: ["headless"], run });
+
+    expect(report.violations).toEqual([
+      {
+        kind: "launch",
+        stage: "dump",
+        profile: "headless",
+        code: "BAD_OUTPUT",
+        message: expect.stringContaining("BAD_OUTPUT: unparsable dump"),
+      },
+      {
+        kind: "launch",
+        stage: "dump",
+        profile: "headless",
+        code: "DESCENDANTS_ALIVE",
+        message: expect.stringContaining("DESCENDANTS_ALIVE"),
+      },
+    ]);
+  });
+
+  it("reports a descendant beside a failed dump stage", async () => {
+    const run: RunDsh = async (stage) => {
+      if (stage === "version") return `${DSH_PIN.version}\n`;
+      throw new DshRunError("TIMEOUT", "TIMEOUT: dump", "unverified");
+    };
+
+    const report = await assertDsh(target(), { profiles: ["headless"], run });
+
+    expect(report.violations).toEqual([
+      { kind: "launch", stage: "dump", profile: "headless", code: "TIMEOUT", message: "TIMEOUT: dump" },
+      {
+        kind: "launch",
+        stage: "dump",
+        profile: "headless",
+        code: "DESCENDANTS_ALIVE",
+        message: expect.stringContaining("unverified"),
+      },
+    ]);
+  });
+
+  it("reports a descendant beside a failed version stage", async () => {
+    const run: RunDsh = async () => {
+      throw new DshRunError("EXIT_NONZERO", "EXIT_NONZERO: boom", "alive");
+    };
+
+    const report = await assertDsh(target(), { profiles: ["headless"], run });
+
+    expect(report.violations).toEqual([
+      { kind: "launch", stage: "version", code: "EXIT_NONZERO", message: "EXIT_NONZERO: boom" },
+      { kind: "launch", stage: "version", code: "DESCENDANTS_ALIVE", message: expect.stringContaining("alive") },
+    ]);
+  });
+
   it("refuses a relative target path without starting a process", async () => {
     const calls: Call[] = [];
 
@@ -441,6 +498,17 @@ describe("output redaction", () => {
 
     expect(JSON.stringify(report)).not.toContain(token);
     expect(JSON.stringify(report)).toContain("[redacted]");
+  });
+
+  it("redacts a secret-named key inside a snapshot value", async () => {
+    const dump = committedRows("headless");
+    dump.find((row) => row.id === "timer")!.config = { apiKey: "sentinel-value-0123456789" };
+
+    const report = await assertDsh(target(), { profiles: ["headless"], run: fakeRun([], { headless: dump }) });
+    const text = JSON.stringify(report);
+
+    expect(text).not.toContain("sentinel-value-0123456789");
+    expect(text).toContain("[redacted]");
   });
 
   it("redacts a child's stderr but keeps the diagnostic", async () => {

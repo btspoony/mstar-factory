@@ -31,7 +31,7 @@ import { createInterface } from "node:readline";
 import { compareSnapshot, rowsOf } from "./compare.ts";
 import { baselineViolations } from "./guard.ts";
 import { DSH_PIN, PROFILE_IDS, satisfiesNodeRange, type ProfileId } from "./pin.ts";
-import { awaitExit, awaitTreeGone, launchTree, terminateTree, treeState, type TreeChild, type TreeExit } from "./process.ts";
+import { awaitExit, awaitTreeGone, launchTree, shutdownFailure, terminateTree, treeState, type TreeChild, type TreeExit } from "./process.ts";
 import { CREDENTIAL_SHAPES, redact } from "./redact.ts";
 import {
   accountHome,
@@ -59,6 +59,8 @@ import { normalizeDump, serializeTree, type NormalizedTree } from "./yaml.ts";
 
 
 const TESTS = [1, 2, 3, 4, 5, 6, 7] as const;
+/** The Node prerequisite probe has no reason to outlive 5 s. */
+const NODE_PROBE_MS = 5_000;
 type TestId = (typeof TESTS)[number];
 
 /** Layer 1 of the no-shell boundary: no enabled row may match these. */
@@ -155,6 +157,8 @@ let candidateComplete = false;
 let candidateFiles: string[] = [];
 let preRealHome: Record<string, number> = {};
 let preGlobalPackage: Record<string, number> = {};
+/** The installed package directory behind the global `dsh`, captured before the Node gate. */
+let globalPackageDir = "";
 /** Every child's process-group id, so the hygiene scan can prove the group is gone. */
 const childPgids = new Set<number>();
 let consoleFixtureEngines = "";
@@ -311,7 +315,7 @@ async function checkedTree(command: string, args: readonly string[], deadlineMs:
 }
 
 const runDsh = async (stage: "version" | "dump", args: readonly string[]): Promise<string> => {
-  const output = await checkedTree(nodeBin, [executable, ...args], 180_000);
+  const output = await checkedTree(nodeBin, [executable, ...args], stage === "version" ? 30_000 : 180_000);
   if (output.stderr.trim().length > 0) console.error(`phase0: ${stage} stderr: ${redact(output.stderr.trim())}`);
   return output.stdout;
 };
@@ -643,8 +647,8 @@ async function sdkTurnSmoke(runRoot: string): Promise<string | null> {
     activeChild = null;
     if (finished !== null) return finished;
     if (!finalSeen) return "no assistant final/finishReason";
-    if (exit.code === null && exit.signal === null) return "sdk child did not exit after SIGKILL";
-    if (!exit.escalated && exit.code !== 0) return `sdk child exited ${String(exit.code)}`;
+    const shutdown = shutdownFailure(exit);
+    if (shutdown !== null) return shutdown;
     const group = await awaitTreeGone(child.pid);
     if (group !== "gone") return `sdk child ${child.pid} survived shutdown`;
     return null;
@@ -682,32 +686,20 @@ async function main(): Promise<void> {
   console.log(`phase0: ${executable} via ${nodeBin}`);
   console.log(`phase0: isolated root ${runRoot}`);
 
-  // --- Prerequisite gate (must-test 1): Node range, then the exact executable version. -----------
-  // A mismatch stops here: no fixture, no dump, no turn, and tests 2-7 stay "stop".
+  // --- Prerequisite gate (must-test 1): the exact executable version; the Node range was checked
+  // before any dsh process. A mismatch stops here: no fixture, no dump, no turn, and tests 2-7 stop.
   let gateFailed = false;
   try {
-    nodeVersion = (await checkedTree(nodeBin, ["--version"], 5_000)).stdout.trim();
+    executableVersion = (await runDsh("version", ["--version"])).trim();
   } catch (error) {
-    fail(1, `node-version-unavailable:${error instanceof Error ? error.message : String(error)}`);
+    fail(1, `version:${error instanceof Error ? error.message : String(error)}`);
     gateFailed = true;
-  }
-  if (!gateFailed && !satisfiesNodeRange(nodeVersion)) {
-    fail(1, `node-out-of-range:${nodeVersion}`);
-    gateFailed = true;
-  }
-  if (!gateFailed) {
-    try {
-      executableVersion = (await runDsh("version", ["--version"])).trim();
-    } catch (error) {
-      fail(1, `version:${error instanceof Error ? error.message : String(error)}`);
-      gateFailed = true;
-    }
-    if (!gateFailed && executableVersion !== DSH_PIN.version) {
-      fail(1, `version:${executableVersion}`);
-      gateFailed = true;
-    }
   }
   writeFileSync(join(outDir, "version.txt"), `${executableVersion}\n`);
+  if (!gateFailed && executableVersion !== DSH_PIN.version) {
+    fail(1, `version:${executableVersion}`);
+    gateFailed = true;
+  }
   if (gateFailed) return;
 
   // --- Test 2 and the inputs of 3/4/6: materialize the normative inputs, dump each profile twice --
@@ -880,7 +872,7 @@ async function main(): Promise<void> {
 
   // Filesystem-only hygiene scan: after the last process, before the root is removed.
   if (!sameTree(preRealHome, snapshotTree(join(accountHome(), ".dsh")))) fail(1, "real-home-changed");
-  if (!sameTree(preGlobalPackage, snapshotTree(globalPackageRoot(globalBefore.path)))) fail(1, "global-package-changed");
+  if (!sameTree(preGlobalPackage, snapshotTree(globalPackageDir))) fail(1, "global-package-changed");
   for (const pattern of CREDENTIAL_SHAPES) {
     if (captured.some((text) => pattern.test(text))) fail(7, `credential-shaped-output:${String(pattern)}`);
   }
@@ -944,14 +936,31 @@ try {
   if (!invalidatePriorReport()) throw new Error("INVALIDATION_FAILED: the prior report could not be invalidated");
   clearEvidence(outDir);
 
-  // The baseline is captured before the first dsh process, so that process's own writes are detectable.
+  // Filesystem baseline and the shell lookup run before any process; the Node gate then runs before
+  // any dsh process, including the fingerprint's global `--version` probe.
   const globalPath = resolveGlobalPath();
+  globalPackageDir = globalPackageRoot(globalPath);
   preRealHome = snapshotTree(join(accountHome(), ".dsh"));
-  preGlobalPackage = snapshotTree(globalPackageRoot(globalPath));
-  globalBefore = { path: globalPath, version: await versionOf(globalPath) };
+  preGlobalPackage = snapshotTree(globalPackageDir);
 
-  setupOk = true;
-  await main();
+  let nodeReady = false;
+  try {
+    nodeVersion = (await checkedTree(nodeBin, ["--version"], NODE_PROBE_MS)).stdout.trim();
+    nodeReady = satisfiesNodeRange(nodeVersion);
+    if (!nodeReady) fail(1, `node-out-of-range:${nodeVersion}`);
+  } catch (error) {
+    fail(1, `node-version-unavailable:${error instanceof Error ? error.message : String(error)}`);
+  }
+
+  if (nodeReady) {
+    // The baseline is captured before the first dsh process, so that process's own writes are detectable.
+    globalBefore = { path: globalPath, version: await versionOf(globalPath) };
+    setupOk = true;
+    await main();
+  } else {
+    writeFileSync(join(outDir, "version.txt"), `${executableVersion}\n`);
+    setupOk = true;
+  }
 } catch (error) {
   stops.push(`exception:${error instanceof Error ? error.message : String(error)}`);
 } finally {
@@ -969,7 +978,7 @@ if (!cleanup.ok) stops.push(`CLEANUP_FAILED:${cleanup.cause ?? "unknown"}`);
 if (setupOk && cleanup.ok && interrupted === null) {
   if (root !== undefined && existsSync(root)) fail(1, "cleanup-root-present");
   if (!sameTree(preRealHome, snapshotTree(join(accountHome(), ".dsh")))) fail(1, "real-home-changed");
-  if (!sameTree(preGlobalPackage, snapshotTree(globalPackageRoot(globalBefore.path)))) fail(1, "global-package-changed");
+  if (!sameTree(preGlobalPackage, snapshotTree(globalPackageDir))) fail(1, "global-package-changed");
 }
 if (setupOk) evaluated.add(1);
 

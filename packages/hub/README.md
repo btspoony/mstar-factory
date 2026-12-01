@@ -12,7 +12,9 @@ requested profile the guard runs `--dump-config` once, normalizes the tree, comp
 the guard after `--version`, before any dump. Once the version passes, each requested profile is
 dumped and checked independently: a snapshot, boundary or dump failure on one profile is recorded
 and the next requested profile still runs, so one report names every failing profile. The guard
-never starts a turn and leaves no child process behind.
+never starts a turn. It terminates the process group a stage led and reports `DESCENDANTS_ALIVE`
+when that group outlives the stage; a descendant that starts its own session (`setsid`, or a
+detached spawn) leaves the group and is not reaped (see [Isolation](#isolation)).
 
 ### Usage
 
@@ -173,6 +175,8 @@ its own symlink, with a trailing slash, before it exists, and across processes w
 `TMPDIR` or `HOME` values. Phase 0 **validation** takes only the evidence lock; the snapshots lock
 is taken by `--publish` through `publishSnapshots`.
 
-Both locks release by renaming the lock to `<lock>.releasing`, re-reading the owner under that name,
-and only then removing it; a foreign owner found there is moved back and reported `NOT_OWNER`. A
-`.releasing` file left by a crash never blocks acquisition and is removed by hand.
+Both locks release by renaming the lock to `<lock>.releasing.<owner>` (unique per release, so
+overlapping releases cannot replace each other), re-reading the owner under that name, and only then
+removing it. A foreign owner found there is restored with a no-overwrite link and reported
+`NOT_OWNER`; a lock acquired during the release therefore keeps the canonical path. A tombstone left
+by a crash never blocks acquisition and is removed by hand.

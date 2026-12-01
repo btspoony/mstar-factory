@@ -76,3 +76,22 @@ describe("redactValue", () => {
     expect(redactValue(null)).toBeNull();
   });
 });
+
+describe("redactValue secret-named keys", () => {
+  it("redacts a plain string under a secret-named key", () => {
+    expect(redactValue({ apiKey: "sentinel-value-0123456789" })).toEqual({ apiKey: "[redacted]" });
+  });
+
+  it("reaches secret-named keys in nested objects", () => {
+    expect(redactValue({ outer: { token: "plain" } })).toEqual({ outer: { token: "[redacted]" } });
+  });
+
+  it("leaves non-secret names alone", () => {
+    expect(redactValue({ apiKeyEnv: "PATH", authorization: "disabled" })).toEqual({ apiKeyEnv: "PATH", authorization: "disabled" });
+  });
+
+  it("redacts a credential-shaped object key", () => {
+    const key = `sk-${"D".repeat(24)}`;
+    expect(redactValue({ [key]: "value" })).toEqual({ "[redacted]": "value" });
+  });
+});

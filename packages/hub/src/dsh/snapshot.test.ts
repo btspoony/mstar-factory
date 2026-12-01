@@ -1,7 +1,7 @@
 import { execFileSync } from "node:child_process";
 import { cpSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import * as os from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { baselineViolations } from "./guard.ts";
 import { DSH_PIN } from "./pin.ts";
@@ -143,6 +143,19 @@ const ioFailing = (reject: (from: string, to: string, index: number) => boolean)
 const fourNames = [...GENERATION_FILES].sort();
 
 describe("writeAtomic", () => {
+  it("refuses a pre-existing leaf temporary symlink and leaves the target untouched", () => {
+    const dir = join(base, "out");
+    const outside = join(base, "outside.txt");
+    mkdirSync(dir);
+    writeFileSync(outside, "safe");
+    symlinkSync(outside, join(dir, "x.json.tmp"));
+
+    expect(() => writeAtomic(dir, "x.json", "secret")).toThrow();
+
+    expect(readFileSync(outside, "utf8")).toBe("safe");
+    expect(existsSync(join(dir, "x.json"))).toBe(false);
+  });
+
   it("leaves no temporary file when the rename fails", () => {
     const dir = join(base, "out");
     mkdirSync(dir);
@@ -533,7 +546,7 @@ describe("shared lock", () => {
       }),
     ).toEqual({ released: false, reason: "RELEASE_FAILED: EACCES: permission denied" });
     expect(existsSync(lockPath(base))).toBe(false);
-    expect(existsSync(`${lockPath(base)}.releasing`)).toBe(true);
+    expect(existsSync(`${lockPath(base)}.releasing.${lock.owner}`)).toBe(true);
   });
 
   it("reports an externally removed lock as already gone", () => {
@@ -594,7 +607,11 @@ describe("shared lock", () => {
     expect(result).toEqual({ ok: true, lockWarning: "LOCK_RELEASE_FAILED: RELEASE_FAILED: EACCES: permission denied" });
     expect(formatPublishResult(result)).toEqual(["WARN: LOCK_RELEASE_FAILED: RELEASE_FAILED: EACCES: permission denied"]);
     expect(existsSync(lockPath(dir))).toBe(false);
-    expect(existsSync(`${lockPath(dir)}.releasing`)).toBe(true);
+    const tombstones = readdirSync(dirname(lockPath(dir))).filter((name) =>
+      name.startsWith(`${basename(lockPath(dir))}.releasing.`),
+    );
+    expect(tombstones).toHaveLength(1);
+    expect(tombstones[0]).toMatch(/\.releasing\.[0-9a-f]{32}$/);
   });
 
   it("keeps a refused publish reason and appends the lock warning last", () => {
@@ -1150,6 +1167,31 @@ describe("snapshots lock", () => {
     ).toThrow(/SNAPSHOTS_LOCK_RELEASE_FAILED/);
   });
 
+  it("does not overwrite a snapshots lock acquired during release", () => {
+    const dir = join(base, "snapshots");
+    mkdirSync(dir);
+    const root = lockDir();
+    const path = snapshotsLockPath(dir, root);
+    const holder = JSON.stringify({ purpose: "publish", pid: process.pid, owner: "new-holder" });
+
+    const outcome = withSnapshotsLock(dir, "load", () => "value", {
+      lockRoot: root,
+      readLock: (file) => {
+        if (file.includes(".releasing.")) {
+          // The canonical path is free after the rename; a new holder acquires it before the restore.
+          writeFileSync(path, holder, { flag: "wx" });
+          return JSON.stringify({ purpose: "load", pid: process.pid, owner: "foreign" });
+        }
+        return readFileSync(file, "utf8");
+      },
+    });
+
+    expect(outcome.ok).toBe(true);
+    if (!outcome.ok) return;
+    expect(outcome.release).toMatchObject({ released: false, reason: expect.stringContaining("NOT_OWNER") });
+    expect(readFileSync(path, "utf8")).toBe(holder);
+  });
+
   it("leaves a foreign lock intact and removes only its own lock root", () => {
     const dir = join(base, "snapshots");
     const root = lockDir();
@@ -1272,11 +1314,38 @@ describe("rename-to-releasing", () => {
     expect(result).toEqual({ released: false, reason: "NOT_OWNER" });
     expect(existsSync(path)).toBe(true);
     expect(readFileSync(path, "utf8")).toBe(actual);
-    expect(existsSync(`${path}.releasing`)).toBe(false);
+    expect(existsSync(`${path}.releasing.${lock.owner}`)).toBe(false);
+  });
+
+  it("does not overwrite a lock acquired during release", () => {
+    const lock = acquireLock(base, "validate");
+    expect(lock.ok).toBe(true);
+    if (!lock.ok) return;
+    const path = lockPath(base);
+    let second: ReturnType<typeof acquireLock> | undefined;
+
+    const result = releaseLock(lock.owner, {
+      readLock: (file) => {
+        if (file.includes(`.releasing.${lock.owner}`)) {
+          // Between the rename and the owner re-read, another holder takes the canonical path.
+          second = acquireLock(base, "publish");
+          return JSON.stringify({ kind: "validate", pid: process.pid, owner: "foreign" });
+        }
+        return readFileSync(file, "utf8");
+      },
+    });
+
+    expect(result).toEqual({ released: false, reason: "NOT_OWNER" });
+    expect(second?.ok).toBe(true);
+    if (second?.ok) {
+      expect(readFileSync(path, "utf8")).toContain(second.owner);
+      expect(releaseLock(second.owner)).toEqual({ released: true });
+    }
+    expect(existsSync(`${path}.releasing.${lock.owner}`)).toBe(true);
   });
 
   it("never lets a pre-existing foreign .releasing file block acquisition", () => {
-    writeFileSync(`${lockPath(base)}.releasing`, "foreign");
+    writeFileSync(`${lockPath(base)}.releasing.deadbeef`, "foreign");
 
     const lock = acquireLock(base, "validate");
 
@@ -1415,6 +1484,18 @@ describe("materializeConsoleProfile", () => {
       engines: { dsh: string };
     };
     expect(document.engines.dsh).toBe(DSH_PIN.version);
+  });
+
+  it("refuses a planted package.json.tmp symlink without writing outside", async () => {
+    const home = join(base, "home");
+    const outside = join(base, "outside.json");
+    const signin = join(home, "profiles", "factory-console", "signin");
+    mkdirSync(signin, { recursive: true });
+    writeFileSync(outside, "safe");
+    symlinkSync(outside, join(signin, "package.json.tmp"));
+
+    await expect(materializeConsoleProfile(home)).rejects.toBeInstanceOf(TargetInvalidError);
+    expect(readFileSync(outside, "utf8")).toBe("safe");
   });
 
   it("refuses a profiles symlink outside the home and writes nothing there", async () => {

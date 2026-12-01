@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawn } from "node:child_process";
 import { afterEach, describe, expect, it } from "vitest";
-import { awaitExit, awaitTreeGone, launchTree, terminateTree, treeState, type TreeChild } from "./process.ts";
+import { awaitExit, awaitTreeGone, launchTree, shutdownFailure, terminateTree, treeState, type TreeChild } from "./process.ts";
 
 const created: string[] = [];
 const tracked: number[] = [];
@@ -215,6 +215,83 @@ setInterval(() => {}, 1000);
     expect(kills).toEqual([]);
   });
 
+  it("settles at the deadline when an escaped descendant holds stdio", async () => {
+    const dir = directory("dsh-tree-");
+    const pidFile = join(dir, "descendant.pid");
+    const leader = script(
+      dir,
+      "leader.cjs",
+      `
+const { spawn } = require("node:child_process");
+const { writeFileSync } = require("node:fs");
+const descendant = spawn(process.execPath, ["-e", "setTimeout(() => {}, 60000)"], {
+  detached: true,
+  stdio: "inherit",
+});
+descendant.unref();
+writeFileSync(process.argv[2], String(descendant.pid));
+setInterval(() => {}, 1000);
+`,
+    );
+    const child = launchTree(process.execPath, [leader, pidFile], { deadlineMs: 100 });
+    const descendantPid = await recorded(pidFile);
+    tracked.push(descendantPid);
+    const started = Date.now();
+
+    const settledExit = await Promise.race([
+      child.exited,
+      new Promise<null>((resolve) => {
+        const timer = setTimeout(() => resolve(null), 3_000);
+        timer.unref();
+      }),
+    ]);
+
+    expect(settledExit).not.toBeNull();
+    expect(child.deadline.expired).toBe(true);
+    expect(Date.now() - started).toBeLessThan(2_000);
+    // The escaped descendant is not reaped; the supervisor only stops waiting for its pipes.
+    expect(alive(descendantPid)).toBe(true);
+    process.kill(descendantPid, "SIGKILL");
+    expect(await awaitDead(descendantPid)).toBe(true);
+  });
+
+  it("settles after an ordinary exit when an escaped descendant holds stdio", async () => {
+    const dir = directory("dsh-tree-");
+    const pidFile = join(dir, "descendant.pid");
+    const leader = script(
+      dir,
+      "leader.cjs",
+      `
+const { spawn } = require("node:child_process");
+const { writeFileSync } = require("node:fs");
+const descendant = spawn(process.execPath, ["-e", "setTimeout(() => {}, 60000)"], {
+  detached: true,
+  stdio: "inherit",
+});
+descendant.unref();
+writeFileSync(process.argv[2], String(descendant.pid));
+`,
+    );
+    const child = launchTree(process.execPath, [leader, pidFile], { deadlineMs: 60_000 });
+    const descendantPid = await recorded(pidFile);
+    tracked.push(descendantPid);
+    const started = Date.now();
+
+    const settled = await Promise.race([
+      child.exited.then(() => true),
+      new Promise<boolean>((resolve) => {
+        const timer = setTimeout(() => resolve(false), 5_000);
+        timer.unref();
+      }),
+    ]);
+
+    expect(settled).toBe(true);
+    expect(Date.now() - started).toBeLessThan(4_000);
+    expect(alive(descendantPid)).toBe(true);
+    process.kill(descendantPid, "SIGKILL");
+    expect(await awaitDead(descendantPid)).toBe(true);
+  });
+
   it("settles the exit wait within its grace plus kill bound when the child never exits", async () => {
     const never: TreeChild = {
       pid: 999_998,
@@ -232,5 +309,15 @@ setInterval(() => {}, 1000);
 
     expect(result).toEqual({ code: null, signal: null, escalated: true });
     expect(Date.now() - started).toBeLessThan(1_000);
+  });
+});
+
+describe("shutdownFailure", () => {
+  it("fails an escalated kill, a surviving child and a signal death", () => {
+    expect(shutdownFailure({ code: null, signal: "SIGKILL", escalated: true })).toContain("SIGKILL was required");
+    expect(shutdownFailure({ code: null, signal: null, escalated: true })).toContain("did not exit");
+    expect(shutdownFailure({ code: null, signal: "SIGTERM", escalated: false })).toContain("signal SIGTERM");
+    expect(shutdownFailure({ code: 2, signal: null, escalated: false })).toContain("exited 2");
+    expect(shutdownFailure({ code: 0, signal: null, escalated: false })).toBeNull();
   });
 });

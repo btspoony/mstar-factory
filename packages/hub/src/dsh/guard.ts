@@ -69,11 +69,13 @@ export class DshRunError extends Error {
   // A field, not a parameter property: `node cli.ts` imports this graph under Node's
   // strip-only type stripping, which refuses constructor parameter properties.
   readonly code: LaunchCode;
+  readonly descendants: "alive" | "unverified" | undefined;
 
-  constructor(code: LaunchCode, message: string) {
+  constructor(code: LaunchCode, message: string, descendants?: "alive" | "unverified") {
     super(message);
     this.name = "DshRunError";
     this.code = code;
+    this.descendants = descendants;
   }
 }
 
@@ -127,21 +129,22 @@ export function productionRun(target: DshTarget, timeouts: RunTimeouts = RUN_TIM
       group = await awaitTreeGone(child.pid);
     }
 
-    if (oversized) throw new DshRunError("BAD_OUTPUT", "BAD_OUTPUT: output exceeded the 64 MiB bound");
+    const descendants = group === "gone" ? undefined : group;
+    if (oversized) throw new DshRunError("BAD_OUTPUT", "BAD_OUTPUT: output exceeded the 64 MiB bound", descendants);
     if (child.spawnError !== undefined) {
       const detail = redact(child.spawnError.message);
-      if (child.spawnError.code === "ENOENT") throw new DshRunError("EXECUTABLE_MISSING", `EXECUTABLE_MISSING: ${detail}`);
-      throw new DshRunError("EXIT_NONZERO", `EXIT_NONZERO: ${detail}`);
+      if (child.spawnError.code === "ENOENT") throw new DshRunError("EXECUTABLE_MISSING", `EXECUTABLE_MISSING: ${detail}`, descendants);
+      throw new DshRunError("EXIT_NONZERO", `EXIT_NONZERO: ${detail}`, descendants);
     }
     if (child.deadline.expired) {
-      throw new DshRunError("TIMEOUT", `TIMEOUT: the ${stage} stage did not finish within ${timeouts[stage]} ms`);
+      throw new DshRunError("TIMEOUT", `TIMEOUT: the ${stage} stage did not finish within ${timeouts[stage]} ms`, descendants);
     }
-    if (exit.signal !== null) throw new DshRunError("EXIT_NONZERO", `EXIT_NONZERO: signal ${exit.signal}`);
+    if (exit.signal !== null) throw new DshRunError("EXIT_NONZERO", `EXIT_NONZERO: signal ${exit.signal}`, descendants);
     if (exit.code !== 0) {
       const tail = stderr.trim();
-      throw new DshRunError("EXIT_NONZERO", `EXIT_NONZERO: ${tail.length === 0 ? `exit ${String(exit.code)}` : redact(tail)}`);
+      throw new DshRunError("EXIT_NONZERO", `EXIT_NONZERO: ${tail.length === 0 ? `exit ${String(exit.code)}` : redact(tail)}`, descendants);
     }
-    return group === "gone" ? { stdout } : { stdout, descendants: group };
+    return descendants === undefined ? { stdout } : { stdout, descendants };
   };
 }
 
@@ -177,7 +180,11 @@ export async function assertDsh(target: DshTarget, options: GuardOptions = {}): 
     version = reported.length === 0 ? null : reported;
     versionGroup = typeof result === "string" ? undefined : result.descendants;
   } catch (error) {
-    return redactReport(failed([launchViolation("version", error)]));
+    const violations = [launchViolation("version", error)];
+    if (error instanceof DshRunError && error.descendants !== undefined) {
+      violations.push(descendantsViolation("version", error.descendants));
+    }
+    return redactReport(failed(violations));
   }
   if (version !== DSH_PIN.version) {
     violations.push({ kind: "version", expected: DSH_PIN.version, found: version });
@@ -189,9 +196,11 @@ export async function assertDsh(target: DshTarget, options: GuardOptions = {}): 
   const profiles: { id: ProfileId; ok: boolean }[] = [];
   for (const id of requested) {
     const before = violations.length;
+    let descendants: "alive" | "unverified" | undefined;
     try {
       if (id === "console") await materializeConsoleProfile(canonical.dshHome);
       const result = await run("dump", dumpArgs(id));
+      if (typeof result !== "string") descendants = result.descendants;
       const dumped = normalizeDump(typeof result === "string" ? result : result.stdout, canonical.dshHome);
       for (const drift of compareSnapshot(generation.snapshots[id], dumped)) {
         violations.push({ kind: "snapshot", profile: id, path: drift.path, expected: drift.expected, found: drift.found });
@@ -203,12 +212,12 @@ export async function assertDsh(target: DshTarget, options: GuardOptions = {}): 
             : { kind: "boundary", profile: id, rule: violation.rule, row: violation.row, message: violation.message },
         );
       }
-      if (typeof result !== "string" && result.descendants !== undefined) {
-        violations.push(descendantsViolation("dump", result.descendants, id));
-      }
     } catch (error) {
       violations.push(launchViolation("dump", error, id));
+      if (error instanceof DshRunError) descendants = error.descendants;
     }
+    // A group that outlived the stage is reported beside that stage's own result, success or not.
+    if (descendants !== undefined) violations.push(descendantsViolation("dump", descendants, id));
     profiles.push({ id, ok: violations.length === before });
   }
   return redactReport({ ok: violations.length === 0, version, profiles, violations });

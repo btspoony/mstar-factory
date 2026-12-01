@@ -1,5 +1,5 @@
 import { isAbsolute } from "node:path";
-import { assertDsh, type GuardReport, type GuardViolation } from "./guard.ts";
+import { assertDsh, redactReport, type GuardReport, type GuardViolation } from "./guard.ts";
 import { PROFILE_IDS, type DshTarget, type ProfileId } from "./pin.ts";
 import { redact } from "./redact.ts";
 
@@ -169,6 +169,8 @@ export async function dshAssertCommand(
       ],
     };
   }
-  out(redact(parsed.flags.has("--json") ? `${JSON.stringify(report)}\n` : human(report)));
-  return report.ok ? 0 : 1;
+  // Redact the structured report before serialization: redacting JSON text can consume its envelope.
+  const redacted = redactReport(report);
+  out(parsed.flags.has("--json") ? `${JSON.stringify(redacted)}\n` : redact(human(redacted)));
+  return redacted.ok ? 0 : 1;
 }
