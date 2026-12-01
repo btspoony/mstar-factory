@@ -1,10 +1,11 @@
 import { cp } from "node:fs/promises";
 import { createHash, randomBytes } from "node:crypto";
-import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir, userInfo } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { DSH_PIN, type DshTarget, type ProfileId, type RunDsh } from "./pin.ts";
+import { rowsOf } from "./compare.ts";
+import { DSH_PIN, PROFILE_IDS, type DshTarget, type ProfileId, type RunDsh } from "./pin.ts";
 import { normalizeDump, serializeTree, type NormalizedTree } from "./yaml.ts";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -61,6 +62,327 @@ export interface TransactionPaths {
   readonly base?: string;
 }
 
+export type SdkDisposition = "closed" | "required-enabled";
+
+/** The console profile's frozen composition: exactly these rows. */
+export const CONSOLE_ROWS = ["credentials", "authorization", "webserver", "deepseek-account", "factory-console-signin"] as const;
+
+/** The account rows every foreman profile carries, enabled. */
+export const CREDENTIAL_ROWS = ["credentials", "authorization", "deepseek-account"] as const;
+
+export const AGENT_PRESET_REGISTRY = "agent-preset-registry";
+
+const FOREMAN_REQUIRED_ROWS = [
+  ...CREDENTIAL_ROWS,
+  AGENT_PRESET_REGISTRY,
+  "tool-bash",
+  "tool-pwsh",
+  "tool-fs",
+  "tool-fs-search",
+  "tool-subagent",
+  "tool-subagent-control",
+  "tool-subagent-fork",
+  "tool-workflow",
+];
+
+/** The rows each frozen profile must carry; console is also closed to anything else. */
+const REQUIRED_PROFILE_ROWS: Readonly<Record<ProfileId, readonly string[]>> = {
+  headless: FOREMAN_REQUIRED_ROWS,
+  sdk: FOREMAN_REQUIRED_ROWS,
+  console: CONSOLE_ROWS,
+};
+
+/** One complete generation: the three normalized trees plus the SDK closure classification. */
+export interface SnapshotGeneration {
+  readonly snapshots: Readonly<Record<ProfileId, NormalizedTree>>;
+  readonly closure: Readonly<Record<string, SdkDisposition>>;
+}
+
+export type GenerationErrorCode =
+  | "SNAPSHOTS_INCOMPLETE"
+  | "SNAPSHOTS_INVALID"
+  | "SNAPSHOTS_LOCKED"
+  | "SNAPSHOTS_LOCK_RELEASE_FAILED"
+  | "SNAPSHOT_PIN_MISMATCH";
+
+/** A generation the guard refuses; `found` carries the offending pin when one drifted. */
+export class SnapshotGenerationError extends Error {
+  readonly code: GenerationErrorCode;
+  readonly found: string | null;
+
+  constructor(code: GenerationErrorCode, message: string, found: string | null = null) {
+    super(message);
+    this.name = "SnapshotGenerationError";
+    this.code = code;
+    this.found = found;
+  }
+}
+
+/** The read and lock seams a concurrency regression replaces; production reads `snapshots/` directly. */
+export interface GenerationIo {
+  readonly readFile: (path: string) => string;
+  readonly lock?: SnapshotsLockSeams;
+}
+
+export interface SnapshotsLockSeams {
+  readonly lockRoot?: string;
+  /** Exclusive creation; must throw `EEXIST` when the lock already exists. */
+  readonly open?: (path: string) => number;
+  readonly writeLock?: (fd: number, text: string) => void;
+  readonly close?: (fd: number) => void;
+  readonly readLock?: (path: string) => string;
+  readonly rm?: (path: string) => void;
+}
+
+export type SnapshotsLockPurpose = "load" | "publish" | "recover";
+
+export type SnapshotsLockRelease = { readonly released: boolean; readonly reason?: string };
+
+export type SnapshotsLockOutcome<T> =
+  | { readonly ok: true; readonly value: T; readonly release: SnapshotsLockRelease }
+  | { readonly ok: false; readonly reason: "SNAPSHOTS_LOCKED"; readonly path: string };
+
+/**
+ * The shared lock root: an absolute `MSTAR_LOCK_DIR`, else the passwd home's cache directory.
+ * `os.userInfo()` reads the user database, not the process-local `HOME`, so two processes of one
+ * user meet on one root; a relative override or an unresolvable user fails closed.
+ */
+export function lockRoot(): string {
+  const override = process.env["MSTAR_LOCK_DIR"];
+  if (override !== undefined && override !== "") {
+    if (!isAbsolute(override)) throw new Error(`MSTAR_LOCK_DIR must be an absolute path: ${override}`);
+    return override;
+  }
+  let home: string;
+  try {
+    home = userInfo().homedir;
+  } catch (error) {
+    throw new Error(`SNAPSHOTS_LOCK_ROOT_UNRESOLVED: ${causeOf(error)}`);
+  }
+  if (!isAbsolute(home)) throw new Error(`SNAPSHOTS_LOCK_ROOT_UNRESOLVED: the user home is not absolute: ${home}`);
+  return join(home, ".cache", "mstar");
+}
+
+/**
+ * The lock of one transaction slot: the canonical parent directory plus the literal `snapshots`
+ * segment, so parent-directory aliases share one slot and every state of `snapshots/` (absent, real,
+ * symlink) maps to the same lock. A parent that cannot be resolved fails closed.
+ */
+export function snapshotsLockPath(snapshotsDir: string, root: string = lockRoot()): string {
+  let canonicalParent: string;
+  try {
+    canonicalParent = realpathSync(dirname(resolve(snapshotsDir)));
+  } catch (error) {
+    throw new Error(`SNAPSHOTS_LOCK_PATH_UNRESOLVED: ${causeOf(error)}`);
+  }
+  const key = createHash("sha256").update(join(canonicalParent, SNAPSHOTS)).digest("hex");
+  return join(root, `dsh-snapshots-${key}.lock`);
+}
+
+/**
+ * Runs `body` under the shared snapshots lock. An existing lock always refuses — it is never inspected,
+ * deleted or replaced in-process, so a dead holder still blocks until an operator removes it by hand.
+ * The lock is released owner-only on every exit path.
+ */
+export function withSnapshotsLock<T>(
+  snapshotsDir: string,
+  purpose: SnapshotsLockPurpose,
+  body: () => T,
+  seams: SnapshotsLockSeams = {},
+): SnapshotsLockOutcome<T> {
+  const root = seams.lockRoot ?? lockRoot();
+  const path = snapshotsLockPath(snapshotsDir, root);
+  const owner = randomBytes(16).toString("hex");
+  const open = seams.open ?? ((file: string) => openSync(file, "wx"));
+  const writeLock = seams.writeLock ?? ((fd: number, text: string) => writeFileSync(fd, text));
+  const close = seams.close ?? ((fd: number) => closeSync(fd));
+  mkdirSync(root, { recursive: true, mode: 0o700 });
+  let fd: number;
+  try {
+    fd = open(path);
+  } catch (error) {
+    if (errorCode(error) === "EEXIST") return { ok: false, reason: "SNAPSHOTS_LOCKED", path };
+    throw error;
+  }
+  try {
+    writeLock(fd, `${JSON.stringify({ purpose, pid: process.pid, owner })}\n`);
+  } catch {
+    close(fd);
+    // The created lock stays: removing it would let a second writer win after the failed operation.
+    return { ok: false, reason: "SNAPSHOTS_LOCKED", path };
+  }
+  close(fd);
+  let value: T;
+  try {
+    value = body();
+  } catch (error) {
+    releaseSnapshotsLock(path, owner, seams);
+    throw error;
+  }
+  return { ok: true, value, release: releaseSnapshotsLock(path, owner, seams) };
+}
+
+function releaseSnapshotsLock(path: string, owner: string, seams: SnapshotsLockSeams): SnapshotsLockRelease {
+  const readLock = seams.readLock ?? ((file: string) => readFileSync(file, "utf8"));
+  const rm = seams.rm ?? ((file: string) => rmSync(file, { force: true }));
+  let recorded: unknown;
+  try {
+    recorded = JSON.parse(readLock(path));
+  } catch (error) {
+    return { released: false, reason: `SNAPSHOTS_LOCK_RELEASE_FAILED: cannot read the lock: ${causeOf(error)}` };
+  }
+  if (!isPlainObject(recorded) || recorded["owner"] !== owner) return { released: false, reason: "SNAPSHOTS_LOCK_RELEASE_FAILED: NOT_OWNER" };
+  try {
+    rm(path);
+    return { released: true };
+  } catch (error) {
+    return { released: false, reason: `SNAPSHOTS_LOCK_RELEASE_FAILED: ${causeOf(error)}` };
+  }
+}
+
+/**
+ * Reads the current generation from `snapshots/` only — never staging, never backup — and never writes.
+ * The caller must hold the snapshots lock. A missing file, an unreadable one, an invalid composition or
+ * a pin other than `DSH_PIN.version` fails closed.
+ */
+export function readGenerationUnlocked({ base = HERE }: TransactionPaths = {}, io: Partial<GenerationIo> = {}): SnapshotGeneration {
+  const readFile = io.readFile ?? ((path: string) => readFileSync(path, "utf8"));
+  const dir = join(base, SNAPSHOTS);
+  const texts = new Map<GenerationFile, string>();
+  const missing: GenerationFile[] = [];
+  for (const name of GENERATION_FILES) {
+    try {
+      texts.set(name, readFile(join(dir, name)));
+    } catch (error) {
+      if (errorCode(error) === "ENOENT") missing.push(name);
+      else throw new SnapshotGenerationError("SNAPSHOTS_INVALID", `SNAPSHOTS_INVALID: cannot read ${name}: ${causeOf(error)}`);
+    }
+  }
+  if (missing.length > 0) throw new SnapshotGenerationError("SNAPSHOTS_INCOMPLETE", `SNAPSHOTS_INCOMPLETE: ${missing.join(", ")}`);
+
+  const snapshots = {} as Record<ProfileId, NormalizedTree>;
+  for (const id of PROFILE_IDS) {
+    const name = `${id}.json` as GenerationFile;
+    const document = generationDocument(texts.get(name) as string, name);
+    checkPin(document, name);
+    snapshots[id] = configTree(document, name, id);
+  }
+
+  const closureName: GenerationFile = "sdk-closure.json";
+  const closureDocument = generationDocument(texts.get(closureName) as string, closureName);
+  checkPin(closureDocument, closureName);
+  const closure = closureTable(closureDocument);
+  checkClosureCovers(snapshots, closure);
+  return { snapshots, closure };
+}
+
+/**
+ * The guard's read: one lock across the four reads, so no publication or recovery can interleave — the
+ * ABA and in-place-rewrite windows are removed by exclusion, not detection. A held lock and a failed
+ * release fail closed.
+ */
+export function loadGeneration(paths: TransactionPaths = {}, io: Partial<GenerationIo> = {}): SnapshotGeneration {
+  const snapshotsDir = join(paths.base ?? HERE, SNAPSHOTS);
+  const locked = withSnapshotsLock(snapshotsDir, "load", () => readGenerationUnlocked(paths, io), io.lock);
+  if (!locked.ok) throw new SnapshotGenerationError("SNAPSHOTS_LOCKED", `SNAPSHOTS_LOCKED: ${locked.path}`);
+  if (!locked.release.released) {
+    throw new SnapshotGenerationError("SNAPSHOTS_LOCK_RELEASE_FAILED", locked.release.reason ?? "SNAPSHOTS_LOCK_RELEASE_FAILED");
+  }
+  return locked.value;
+}
+
+function generationDocument(text: string, name: GenerationFile): Record<string, unknown> {
+  let document: unknown;
+  try {
+    document = JSON.parse(text);
+  } catch (error) {
+    throw new SnapshotGenerationError("SNAPSHOTS_INVALID", `SNAPSHOTS_INVALID: ${name}: ${causeOf(error)}`);
+  }
+  if (!isPlainObject(document)) throw new SnapshotGenerationError("SNAPSHOTS_INVALID", `SNAPSHOTS_INVALID: ${name} is not a JSON object`);
+  return document;
+}
+
+function checkPin(document: Record<string, unknown>, name: GenerationFile): void {
+  const pin = pinOf(document, name);
+  if (pin !== DSH_PIN.version) {
+    throw new SnapshotGenerationError(
+      "SNAPSHOT_PIN_MISMATCH",
+      `SNAPSHOT_PIN_MISMATCH: ${name} carries pin ${String(pin)}, expected ${DSH_PIN.version}`,
+      typeof pin === "string" ? pin : null,
+    );
+  }
+}
+
+function pinOf(document: Record<string, unknown>, name: GenerationFile): unknown {
+  if (name === "sdk-closure.json") return document["pin"];
+  const header = document["$snapshot"];
+  return isPlainObject(header) ? header["pin"] : undefined;
+}
+
+/** A snapshot document's row tree; the profile header, unique non-empty ids and required composition must hold. */
+function configTree(document: Record<string, unknown>, name: GenerationFile, profile: ProfileId): NormalizedTree {
+  const header = document["$snapshot"];
+  const reported = isPlainObject(header) ? header["profile"] : undefined;
+  if (reported !== profile) {
+    throw new SnapshotGenerationError("SNAPSHOTS_INVALID", `SNAPSHOTS_INVALID: ${name} carries profile ${String(reported)}, expected ${profile}`);
+  }
+  const config = document["config"];
+  if (!Array.isArray(config) || config.length === 0) {
+    throw new SnapshotGenerationError("SNAPSHOTS_INVALID", `SNAPSHOTS_INVALID: ${name} carries no rows`);
+  }
+  const ids = new Set<string>();
+  for (const row of config) {
+    const id = isPlainObject(row) && typeof row["id"] === "string" ? row["id"] : "";
+    if (id.length === 0) throw new SnapshotGenerationError("SNAPSHOTS_INVALID", `SNAPSHOTS_INVALID: ${name} carries a row without an id`);
+    if (ids.has(id)) throw new SnapshotGenerationError("SNAPSHOTS_INVALID", `SNAPSHOTS_INVALID: ${name} repeats row ${id}`);
+    ids.add(id);
+  }
+  const required = REQUIRED_PROFILE_ROWS[profile];
+  const missing = required.filter((id) => !ids.has(id));
+  if (missing.length > 0) {
+    throw new SnapshotGenerationError("SNAPSHOTS_INVALID", `SNAPSHOTS_INVALID: ${name} does not carry ${missing.join(", ")}`);
+  }
+  const extra = [...ids].filter((id) => !required.includes(id));
+  if (profile === "console" && extra.length > 0) {
+    throw new SnapshotGenerationError("SNAPSHOTS_INVALID", `SNAPSHOTS_INVALID: ${name} carries ${extra.join(", ")} outside the console composition`);
+  }
+  return config as NormalizedTree;
+}
+
+function closureTable(document: Record<string, unknown>): Record<string, SdkDisposition> {
+  const rows = document["rows"];
+  if (!Array.isArray(rows) || rows.length === 0) throw new SnapshotGenerationError("SNAPSHOTS_INVALID", "SNAPSHOTS_INVALID: sdk-closure.json carries no rows");
+  const table: Record<string, SdkDisposition> = {};
+  for (const row of rows) {
+    if (!isPlainObject(row) || typeof row["id"] !== "string" || (row["disposition"] !== "closed" && row["disposition"] !== "required-enabled")) {
+      throw new SnapshotGenerationError("SNAPSHOTS_INVALID", "SNAPSHOTS_INVALID: sdk-closure.json carries an unclassified row");
+    }
+    if (Object.hasOwn(table, row["id"])) {
+      throw new SnapshotGenerationError("SNAPSHOTS_INVALID", `SNAPSHOTS_INVALID: sdk-closure.json classifies ${row["id"]} twice`);
+    }
+    table[row["id"]] = row["disposition"];
+  }
+  return table;
+}
+
+/** The closure table must name exactly the SDK-only rows (`sdkRows − headlessRows`) of the same generation. */
+function checkClosureCovers(snapshots: Readonly<Record<ProfileId, NormalizedTree>>, closure: Readonly<Record<string, SdkDisposition>>): void {
+  const headless = new Set(rowsOf(snapshots.headless).map((row) => row.id));
+  const sdkOnly = new Set(
+    rowsOf(snapshots.sdk)
+      .map((row) => row.id)
+      .filter((id) => !headless.has(id)),
+  );
+  const missing = [...sdkOnly].filter((id) => !Object.hasOwn(closure, id));
+  const extra = Object.keys(closure).filter((id) => !sdkOnly.has(id));
+  if (missing.length > 0 || extra.length > 0) {
+    throw new SnapshotGenerationError(
+      "SNAPSHOTS_INVALID",
+      `SNAPSHOTS_INVALID: sdk-closure.json does not classify the SDK-only rows (missing: ${missing.join(", ") || "none"}; extra: ${extra.join(", ") || "none"})`,
+    );
+  }
+}
+
 /** The filesystem seam a forced-failure test replaces; production uses `node:fs`. */
 export interface TransactionIo {
   readonly rename: (from: string, to: string) => void;
@@ -81,6 +403,7 @@ const defaultIo: TransactionIo = {
 export interface TransactionOptions extends TransactionPaths {
   readonly io?: Partial<TransactionIo>;
   readonly lock?: LockSeams;
+  readonly snapshotsLock?: SnapshotsLockSeams;
 }
 
 export type PublishResult =
@@ -240,11 +563,23 @@ function errorCode(error: unknown): unknown {
   return error !== null && typeof error === "object" && "code" in error ? error.code : undefined;
 }
 
+export type RecoverResult = { readonly ok: true } | { readonly ok: false; readonly reason: string };
+
 /**
  * Startup recovery. Backup-only restores the old generation; an interrupted first publication promotes
  * a verified staging and discards an unverified one; staging is never consumed as current otherwise.
+ * Runs under the shared lock; a held lock refuses without touching anything.
  */
-export function recoverSnapshots({ base = HERE }: TransactionPaths = {}): void {
+export function recoverSnapshots(paths: TransactionPaths = {}, seams: SnapshotsLockSeams = {}): RecoverResult {
+  const base = paths.base ?? HERE;
+  const locked = withSnapshotsLock(join(base, SNAPSHOTS), "recover", () => recoverSnapshotsLocked(paths), seams);
+  if (!locked.ok) return { ok: false, reason: `SNAPSHOTS_LOCKED: ${locked.path}` };
+  if (!locked.release.released) return { ok: false, reason: locked.release.reason ?? "SNAPSHOTS_LOCK_RELEASE_FAILED" };
+  return { ok: true };
+}
+
+/** The recovery state machine; callers must already hold the snapshots lock. */
+export function recoverSnapshotsLocked({ base = HERE }: TransactionPaths = {}): void {
   const current = join(base, SNAPSHOTS);
   const backup = join(base, BACKUP);
   const staging = join(base, STAGING);
@@ -261,18 +596,30 @@ export function recoverSnapshots({ base = HERE }: TransactionPaths = {}): void {
 }
 
 /**
- * Publishes one complete generation as a whole directory: stage all four files, verify the staged
- * generation, then rename it into place. A failed second rename is repaired so the caller always
- * sees either the old or the new complete current generation.
+ * Publishes one complete generation as a whole directory under the shared snapshots lock: stage all
+ * four files, verify the staged generation, then rename it into place. A failed second rename is
+ * repaired so the caller always sees either the old or the new complete current generation.
  */
 export function publishSnapshots(files: Generation, options: TransactionOptions = {}): PublishResult {
+  const base = options.base ?? HERE;
+  const locked = withSnapshotsLock(join(base, SNAPSHOTS), "publish", () => publishSnapshotsLocked(files, options), options.snapshotsLock);
+  if (!locked.ok) return { ok: false, reason: `SNAPSHOTS_LOCKED: ${locked.path}` };
+  const result = locked.value;
+  if (locked.release.released) return result;
+  const warning = locked.release.reason ?? "SNAPSHOTS_LOCK_RELEASE_FAILED";
+  if (!result.ok) return { ok: false, reason: result.reason, warning };
+  return result.warning === undefined ? { ok: true, warning } : { ok: true, warning: `${result.warning}; ${warning}` };
+}
+
+/** The publication transaction; callers must already hold the snapshots lock. */
+function publishSnapshotsLocked(files: Generation, options: TransactionOptions): PublishResult {
   const base = options.base ?? HERE;
   const io = { ...defaultIo, ...options.io };
   const current = join(base, SNAPSHOTS);
   const staging = join(base, STAGING);
   const backup = join(base, BACKUP);
 
-  recoverSnapshots({ base });
+  recoverSnapshotsLocked({ base });
   io.rm(staging);
   io.mkdir(staging);
   for (const name of GENERATION_FILES) io.writeFile(staging, name, files[name]);
@@ -473,12 +820,7 @@ function readPinned(file: string, name: GenerationFile): string {
     throw new Error(`cannot parse ${name}: ${causeOf(error)}`);
   }
   if (!isPlainObject(document)) throw new Error(`${name} is not a JSON object`);
-  const pin =
-    name === "sdk-closure.json"
-      ? document["pin"]
-      : isPlainObject(document["$snapshot"])
-        ? document["$snapshot"]["pin"]
-        : undefined;
+  const pin = pinOf(document, name);
   if (pin !== DSH_PIN.version) throw new Error(`${name} carries pin ${String(pin)}, expected ${DSH_PIN.version}`);
   return text;
 }

@@ -1,31 +1,55 @@
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { execFileSync } from "node:child_process";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import * as os from "node:os";
+import { dirname, join, resolve } from "node:path";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { DSH_PIN } from "./pin.ts";
 import {
   acquireLock,
   childState,
   formatPublishResult,
   GENERATION_FILES,
+  loadGeneration,
   lockPath,
+  lockRoot,
   publishCandidate,
   publishSnapshots,
   recoverSnapshots,
   releaseLock,
   removeRoot,
+  SnapshotGenerationError,
+  snapshotsLockPath,
+  withSnapshotsLock,
   writeAtomic,
   type Generation,
 } from "./snapshot.ts";
 
 let base: string;
+let lockRootDir: string;
+let previousLockDir: string | undefined;
+const createdLockRoots: string[] = [];
+
+/** An isolated lock root for one case; never the production `~/.cache/mstar`. */
+function lockDir(): string {
+  const dir = mkdtempSync(join(os.tmpdir(), "mstar-locks-"));
+  createdLockRoots.push(dir);
+  return dir;
+}
 
 beforeEach(() => {
-  base = mkdtempSync(join(tmpdir(), "dsh-snapshot-"));
+  base = mkdtempSync(join(os.tmpdir(), "dsh-snapshot-"));
+  lockRootDir = mkdtempSync(join(os.tmpdir(), "mstar-locks-"));
+  previousLockDir = process.env["MSTAR_LOCK_DIR"];
+  process.env["MSTAR_LOCK_DIR"] = lockRootDir;
 });
 
 afterEach(() => {
-  // A lock lives in the OS temp directory, so removing the test directory does not remove it.
+  // Owner-safe: only this test's isolated lock roots are removed, never the production ~/.cache/mstar.
+  for (const dir of createdLockRoots.splice(0)) rmSync(dir, { recursive: true, force: true });
+  rmSync(lockRootDir, { recursive: true, force: true });
+  if (previousLockDir === undefined) delete process.env["MSTAR_LOCK_DIR"];
+  else process.env["MSTAR_LOCK_DIR"] = previousLockDir;
+  // The Phase 0 evidence lock lives in the OS temp directory, so it is removed explicitly.
   rmSync(lockPath(base), { force: true });
   rmSync(lockPath(join(base, "evidence")), { force: true });
   rmSync(base, { recursive: true, force: true });
@@ -652,5 +676,452 @@ describe("childState", () => {
     expect(childState(7411, throwing("EPERM"))).toBe("unverified");
     expect(childState(7411, throwing("EINVAL"))).toBe("unverified");
     expect(childState(7411, () => true)).toBe("alive");
+  });
+});
+
+const LOAD_HEADLESS = [
+  "credentials",
+  "authorization",
+  "deepseek-account",
+  "agent-preset-registry",
+  "tool-bash",
+  "tool-pwsh",
+  "tool-fs",
+  "tool-fs-search",
+  "tool-subagent",
+  "tool-subagent-control",
+  "tool-subagent-fork",
+  "tool-workflow",
+];
+const LOAD_CONSOLE = ["credentials", "authorization", "webserver", "deepseek-account", "factory-console-signin"];
+
+interface LoadOptions {
+  readonly pin?: string;
+  readonly profiles?: Partial<Record<"headless" | "sdk" | "console", string>>;
+  readonly configs?: Partial<Record<"headless" | "sdk" | "console", unknown>>;
+  readonly closure?: unknown;
+}
+
+/** A complete, loadable generation under `base`; the lock and validation tests need real files to read. */
+function loadable(options: LoadOptions = {}): string {
+  const dir = join(base, "snapshots");
+  mkdirSync(dir, { recursive: true });
+  const pin = options.pin ?? DSH_PIN.version;
+  const configs: Record<"headless" | "sdk" | "console", unknown> = {
+    headless: LOAD_HEADLESS.map((id) => ({ id })),
+    sdk: [...LOAD_HEADLESS.map((id) => ({ id })), { id: "sdk-app-startup" }],
+    console: LOAD_CONSOLE.map((id) => ({ id })),
+    ...options.configs,
+  };
+  for (const profile of ["headless", "sdk", "console"] as const) {
+    const header = options.profiles?.[profile] ?? profile;
+    writeFileSync(join(dir, `${profile}.json`), JSON.stringify({ $snapshot: { pin, profile: header }, config: configs[profile] }));
+  }
+  writeFileSync(
+    join(dir, "sdk-closure.json"),
+    JSON.stringify(options.closure ?? { pin, rows: [{ id: "sdk-app-startup", disposition: "required-enabled", source: "A-11" }] }),
+  );
+  return dir;
+}
+
+function loadFailure(): SnapshotGenerationError {
+  try {
+    loadGeneration({ base });
+  } catch (error) {
+    if (error instanceof SnapshotGenerationError) return error;
+    throw error;
+  }
+  throw new Error("expected loadGeneration to throw");
+}
+
+describe("loadGeneration", () => {
+  it("fails closed when a file is missing", () => {
+    loadable();
+    rmSync(join(base, "snapshots", "sdk.json"));
+
+    expect(loadFailure()).toMatchObject({ code: "SNAPSHOTS_INCOMPLETE", message: "SNAPSHOTS_INCOMPLETE: sdk.json" });
+  });
+
+  it("ignores the staging and backup scratch directories", () => {
+    loadable();
+    mkdirSync(join(base, "snapshots.staging"));
+    mkdirSync(join(base, "snapshots.backup"));
+    writeFileSync(join(base, "snapshots.staging", "headless.json"), JSON.stringify({ $snapshot: { pin: "9.9.9" }, config: [] }));
+    writeFileSync(join(base, "snapshots.backup", "headless.json"), JSON.stringify({ $snapshot: { pin: "9.9.9" }, config: [] }));
+
+    expect(loadGeneration({ base }).snapshots.headless).toEqual(LOAD_HEADLESS.map((id) => ({ id })));
+  });
+
+  it("reports a drifted snapshot pin instead of comparing", () => {
+    loadable({ pin: "0.2.2-rc.5" });
+
+    expect(loadFailure()).toMatchObject({ code: "SNAPSHOT_PIN_MISMATCH", found: "0.2.2-rc.5" });
+  });
+
+  it("rejects an empty profile array", () => {
+    loadable({ configs: { headless: [] } });
+
+    expect(loadFailure()).toMatchObject({ code: "SNAPSHOTS_INVALID", message: "SNAPSHOTS_INVALID: headless.json carries no rows" });
+  });
+
+  it("rejects a row without an id", () => {
+    loadable({ configs: { headless: [...LOAD_HEADLESS.map((id) => ({ id })), {}] } });
+
+    expect(loadFailure()).toMatchObject({ code: "SNAPSHOTS_INVALID", message: "SNAPSHOTS_INVALID: headless.json carries a row without an id" });
+  });
+
+  it("rejects a duplicate row id", () => {
+    loadable({ configs: { headless: [...LOAD_HEADLESS.map((id) => ({ id })), { id: "credentials" }] } });
+
+    expect(loadFailure()).toMatchObject({ code: "SNAPSHOTS_INVALID", message: "SNAPSHOTS_INVALID: headless.json repeats row credentials" });
+  });
+
+  it("rejects a profile missing a required row", () => {
+    loadable({ configs: { headless: LOAD_HEADLESS.filter((id) => id !== "tool-bash").map((id) => ({ id })) } });
+
+    expect(loadFailure()).toMatchObject({ code: "SNAPSHOTS_INVALID", message: "SNAPSHOTS_INVALID: headless.json does not carry tool-bash" });
+  });
+
+  it("rejects a console profile outside the five rows", () => {
+    loadable({ configs: { console: [...LOAD_CONSOLE.map((id) => ({ id })), { id: "timer" }] } });
+
+    expect(loadFailure()).toMatchObject({
+      code: "SNAPSHOTS_INVALID",
+      message: "SNAPSHOTS_INVALID: console.json carries timer outside the console composition",
+    });
+  });
+
+  it("rejects a snapshot whose profile header names another profile", () => {
+    loadable({ profiles: { headless: "sdk" } });
+
+    expect(loadFailure()).toMatchObject({ code: "SNAPSHOTS_INVALID", message: "SNAPSHOTS_INVALID: headless.json carries profile sdk, expected headless" });
+  });
+
+  it("rejects an empty closure table", () => {
+    loadable({ closure: { pin: DSH_PIN.version, rows: [] } });
+
+    expect(loadFailure()).toMatchObject({ code: "SNAPSHOTS_INVALID", message: "SNAPSHOTS_INVALID: sdk-closure.json carries no rows" });
+  });
+
+  it("rejects a duplicate closure id", () => {
+    loadable({
+      closure: {
+        pin: DSH_PIN.version,
+        rows: [
+          { id: "sdk-app-startup", disposition: "required-enabled", source: "A-11" },
+          { id: "sdk-app-startup", disposition: "closed", source: "A-11" },
+        ],
+      },
+    });
+
+    expect(loadFailure()).toMatchObject({ code: "SNAPSHOTS_INVALID", message: "SNAPSHOTS_INVALID: sdk-closure.json classifies sdk-app-startup twice" });
+  });
+
+  it("rejects a closure table that is not exactly the sdk-only row set", () => {
+    loadable({ closure: { pin: DSH_PIN.version, rows: [{ id: "other", disposition: "closed", source: "A-11" }] } });
+
+    expect(loadFailure()).toMatchObject({ code: "SNAPSHOTS_INVALID", message: expect.stringContaining("missing: sdk-app-startup; extra: other") });
+  });
+});
+
+describe("snapshots lock", () => {
+  it("keys one lock per absolute lexical snapshots slot across absent, real and symlinked states", () => {
+    const root = lockDir();
+    const dir = join(base, "snapshots");
+
+    const absent = snapshotsLockPath(dir, root);
+    mkdirSync(dir);
+    const real = snapshotsLockPath(dir, root);
+    rmSync(dir, { recursive: true, force: true });
+    mkdirSync(join(base, "external"));
+    symlinkSync(join(base, "external"), dir);
+    const symlinked = snapshotsLockPath(dir, root);
+
+    expect(new Set([absent, real, symlinked]).size).toBe(1);
+    expect(snapshotsLockPath(join(base, "snapshots", "..", "snapshots"), root)).toBe(absent);
+    mkdirSync(join(base, "other"));
+    expect(snapshotsLockPath(join(base, "other", "snapshots"), root)).not.toBe(absent);
+  });
+
+  it("shares one slot across parent-directory aliases", () => {
+    const root = lockDir();
+    const real = join(base, "real");
+    mkdirSync(real);
+    const alias = join(base, "alias");
+    symlinkSync(real, alias);
+
+    const viaReal = snapshotsLockPath(join(real, "snapshots"), root);
+    const viaAlias = snapshotsLockPath(join(alias, "snapshots"), root);
+    expect(viaAlias).toBe(viaReal);
+
+    const inner = withSnapshotsLock(
+      join(alias, "snapshots"),
+      "load",
+      () => withSnapshotsLock(join(real, "snapshots"), "publish", () => "won", { lockRoot: root }),
+      { lockRoot: root },
+    );
+    expect(inner).toMatchObject({ ok: true, value: { ok: false, reason: "SNAPSHOTS_LOCKED", path: viaReal } });
+  });
+
+  it("fails closed when the snapshots parent cannot be resolved", () => {
+    const root = lockDir();
+    const dir = join(base, "missing", "snapshots");
+
+    expect(() => snapshotsLockPath(dir, root)).toThrow(/SNAPSHOTS_LOCK_PATH_UNRESOLVED/);
+    expect(() => withSnapshotsLock(dir, "load", () => "won", { lockRoot: root })).toThrow(/SNAPSHOTS_LOCK_PATH_UNRESOLVED/);
+    expect(readdirSync(root)).toEqual([]);
+  });
+
+  it("ignores TMPDIR when deriving the lock path", () => {
+    const root = lockDir();
+    const dir = join(base, "snapshots");
+    const previous = process.env["TMPDIR"];
+
+    let first: string;
+    let second: string;
+    try {
+      process.env["TMPDIR"] = lockDir();
+      first = snapshotsLockPath(dir, root);
+      process.env["TMPDIR"] = lockDir();
+      second = snapshotsLockPath(dir, root);
+    } finally {
+      if (previous === undefined) delete process.env["TMPDIR"];
+      else process.env["TMPDIR"] = previous;
+    }
+
+    expect(first).toBe(second);
+  });
+
+  it("derives the same default lock path in processes with different TMPDIR", () => {
+    const dir = join(base, "snapshots");
+    const script = `import { snapshotsLockPath } from ${JSON.stringify(new URL("./snapshot.ts", import.meta.url).href)}; process.stdout.write(snapshotsLockPath(${JSON.stringify(dir)}));`;
+    const previous = process.env["MSTAR_LOCK_DIR"];
+    delete process.env["MSTAR_LOCK_DIR"];
+    let expected: string;
+    try {
+      expected = snapshotsLockPath(dir);
+    } finally {
+      if (previous !== undefined) process.env["MSTAR_LOCK_DIR"] = previous;
+    }
+    const childEnv = (tmp: string): NodeJS.ProcessEnv => {
+      const env: NodeJS.ProcessEnv = { ...process.env, TMPDIR: tmp };
+      delete env["MSTAR_LOCK_DIR"];
+      return env;
+    };
+
+    const first = execFileSync(process.execPath, ["--input-type=module", "-e", script], { env: childEnv(lockDir()), encoding: "utf8" });
+    const second = execFileSync(process.execPath, ["--input-type=module", "-e", script], { env: childEnv(lockDir()), encoding: "utf8" });
+
+    expect(first).toBe(expected);
+    expect(second).toBe(expected);
+  });
+
+  it("derives the same default lock root in processes with different HOME", () => {
+    const dir = join(base, "snapshots");
+    const script = `import { lockRoot, snapshotsLockPath } from ${JSON.stringify(new URL("./snapshot.ts", import.meta.url).href)}; process.stdout.write(JSON.stringify({ root: lockRoot(), path: snapshotsLockPath(${JSON.stringify(dir)}) }));`;
+    const previous = process.env["MSTAR_LOCK_DIR"];
+    delete process.env["MSTAR_LOCK_DIR"];
+    let expected: { root: string; path: string };
+    try {
+      expected = { root: lockRoot(), path: snapshotsLockPath(dir) };
+    } finally {
+      if (previous !== undefined) process.env["MSTAR_LOCK_DIR"] = previous;
+    }
+    const childEnv = (home: string): NodeJS.ProcessEnv => {
+      const env: NodeJS.ProcessEnv = { ...process.env, HOME: home };
+      delete env["MSTAR_LOCK_DIR"];
+      return env;
+    };
+    const child = (home: string): { root: string; path: string } =>
+      JSON.parse(execFileSync(process.execPath, ["--input-type=module", "-e", script], { env: childEnv(home), encoding: "utf8" })) as {
+        root: string;
+        path: string;
+      };
+
+    expect(child(lockDir())).toEqual(expected);
+    expect(child(lockDir())).toEqual(expected);
+  });
+
+  it("fails closed when the user info cannot be resolved", async () => {
+    const previous = process.env["MSTAR_LOCK_DIR"];
+    delete process.env["MSTAR_LOCK_DIR"];
+    vi.resetModules();
+    vi.doMock("node:os", async (importOriginal) => ({
+      ...(await importOriginal<typeof os>()),
+      userInfo: () => {
+        throw new Error("no user");
+      },
+    }));
+    try {
+      const fresh = await import("./snapshot.ts");
+      expect(() => fresh.lockRoot()).toThrow(/SNAPSHOTS_LOCK_ROOT_UNRESOLVED/);
+      expect(() => fresh.snapshotsLockPath(join(base, "snapshots"))).toThrow(/SNAPSHOTS_LOCK_ROOT_UNRESOLVED/);
+    } finally {
+      vi.doUnmock("node:os");
+      vi.resetModules();
+      if (previous !== undefined) process.env["MSTAR_LOCK_DIR"] = previous;
+    }
+  });
+
+  it("fails closed when the user home is not absolute", async () => {
+    const previous = process.env["MSTAR_LOCK_DIR"];
+    delete process.env["MSTAR_LOCK_DIR"];
+    const relativeUserInfo = (() => ({ homedir: "relative/home" })) as unknown as typeof os.userInfo;
+    vi.resetModules();
+    vi.doMock("node:os", async (importOriginal) => ({
+      ...(await importOriginal<typeof os>()),
+      userInfo: relativeUserInfo,
+    }));
+    try {
+      const fresh = await import("./snapshot.ts");
+      const dir = join(base, "snapshots");
+
+      expect(() => fresh.lockRoot()).toThrow(/SNAPSHOTS_LOCK_ROOT_UNRESOLVED/);
+      expect(() => fresh.snapshotsLockPath(dir)).toThrow(/SNAPSHOTS_LOCK_ROOT_UNRESOLVED/);
+      expect(() => fresh.withSnapshotsLock(dir, "load", () => "won")).toThrow(/SNAPSHOTS_LOCK_ROOT_UNRESOLVED/);
+      expect(existsSync(resolve("relative"))).toBe(false);
+    } finally {
+      vi.doUnmock("node:os");
+      vi.resetModules();
+      if (previous !== undefined) process.env["MSTAR_LOCK_DIR"] = previous;
+    }
+  });
+
+  it("honors an absolute MSTAR_LOCK_DIR and refuses a relative one", () => {
+    const root = lockDir();
+    const dir = join(base, "snapshots");
+    const previous = process.env["MSTAR_LOCK_DIR"];
+    process.env["MSTAR_LOCK_DIR"] = root;
+    try {
+      expect(dirname(snapshotsLockPath(dir))).toBe(root);
+      process.env["MSTAR_LOCK_DIR"] = "relative/locks";
+      expect(() => snapshotsLockPath(dir)).toThrow(/absolute/);
+      expect(() => withSnapshotsLock(dir, "load", () => "won")).toThrow(/absolute/);
+    } finally {
+      if (previous === undefined) delete process.env["MSTAR_LOCK_DIR"];
+      else process.env["MSTAR_LOCK_DIR"] = previous;
+    }
+  });
+
+  it("holds the lock across the four reads and releases it after them", () => {
+    const dir = loadable();
+    const root = lockDir();
+    const events: string[] = [];
+
+    const loaded = loadGeneration(
+      { base },
+      {
+        lock: { lockRoot: root },
+        readFile: (path) => {
+          events.push(path.replace(/^.*\//, ""));
+          events.push(withSnapshotsLock(dir, "publish", () => "won", { lockRoot: root }).ok ? "second-acquired" : "second-refused");
+          return readFileSync(path, "utf8");
+        },
+      },
+    );
+
+    expect(events.filter((event) => event.endsWith(".json"))).toEqual([...GENERATION_FILES]);
+    expect(events.filter((event) => event === "second-refused")).toHaveLength(GENERATION_FILES.length);
+    expect(loaded.snapshots.headless).toHaveLength(LOAD_HEADLESS.length);
+    expect(withSnapshotsLock(dir, "publish", () => "won", { lockRoot: root })).toMatchObject({ ok: true });
+  });
+
+  it("refuses publish, recover and load while the lock is held, touching nothing", () => {
+    const dir = loadable();
+    const root = lockDir();
+    const path = snapshotsLockPath(dir, root);
+
+    const outcome = withSnapshotsLock(
+      dir,
+      "load",
+      () => {
+        expect(publishSnapshots(generation("x"), { base, snapshotsLock: { lockRoot: root } })).toEqual({ ok: false, reason: `SNAPSHOTS_LOCKED: ${path}` });
+        expect(recoverSnapshots({ base }, { lockRoot: root })).toEqual({ ok: false, reason: `SNAPSHOTS_LOCKED: ${path}` });
+        expect(() => loadGeneration({ base }, { lock: { lockRoot: root } })).toThrow(`SNAPSHOTS_LOCKED: ${path}`);
+        return readdirSync(dir).sort();
+      },
+      { lockRoot: root },
+    );
+
+    expect(outcome).toMatchObject({ ok: true, value: fourNames });
+    expect(existsSync(join(base, "snapshots.staging"))).toBe(false);
+    expect(existsSync(join(base, "snapshots.backup"))).toBe(false);
+  });
+
+  it("acquires the snapshots lock exactly once when publish recovers first", () => {
+    const root = lockDir();
+    let opens = 0;
+
+    const result = publishSnapshots(generation("a"), {
+      base,
+      snapshotsLock: {
+        lockRoot: root,
+        open: (path) => {
+          opens++;
+          return openSync(path, "wx");
+        },
+      },
+    });
+
+    expect(result).toEqual({ ok: true });
+    expect(opens).toBe(1);
+  });
+
+  it("never replaces or removes a lock whose recorded pid is dead", () => {
+    const dir = join(base, "snapshots");
+    const root = lockDir();
+    const path = snapshotsLockPath(dir, root);
+    writeFileSync(path, `${JSON.stringify({ purpose: "publish", pid: 999_999, owner: "dead" })}\n`, { flag: "wx" });
+    const before = readFileSync(path, "utf8");
+
+    expect(publishSnapshots(generation("a"), { base, snapshotsLock: { lockRoot: root } })).toEqual({ ok: false, reason: `SNAPSHOTS_LOCKED: ${path}` });
+    expect(recoverSnapshots({ base }, { lockRoot: root })).toEqual({ ok: false, reason: `SNAPSHOTS_LOCKED: ${path}` });
+    expect(() => loadGeneration({ base }, { lock: { lockRoot: root } })).toThrow(`SNAPSHOTS_LOCKED: ${path}`);
+    expect(readFileSync(path, "utf8")).toBe(before);
+    expect(existsSync(join(base, "snapshots"))).toBe(false);
+  });
+
+  it("releases only its own lock", () => {
+    const dir = join(base, "snapshots");
+    const root = lockDir();
+    const path = snapshotsLockPath(dir, root);
+
+    const outcome = withSnapshotsLock(
+      dir,
+      "load",
+      () => {
+        writeFileSync(path, JSON.stringify({ purpose: "publish", pid: process.pid, owner: "someone-else" }));
+        return "value";
+      },
+      { lockRoot: root },
+    );
+
+    expect(outcome.ok).toBe(true);
+    if (!outcome.ok) throw new Error("expected the lock");
+    expect(outcome.release).toMatchObject({ released: false, reason: expect.stringContaining("NOT_OWNER") });
+    expect(existsSync(path)).toBe(true);
+  });
+
+  it("fails closed when the load lock cannot be released", () => {
+    loadable();
+    const root = lockDir();
+
+    expect(() =>
+      loadGeneration({ base }, { lock: { lockRoot: root, readLock: () => JSON.stringify({ purpose: "load", pid: process.pid, owner: "other" }) } }),
+    ).toThrow(/SNAPSHOTS_LOCK_RELEASE_FAILED/);
+  });
+
+  it("leaves a foreign lock intact and removes only its own lock root", () => {
+    const dir = join(base, "snapshots");
+    const root = lockDir();
+    const path = snapshotsLockPath(dir, root);
+    writeFileSync(path, `${JSON.stringify({ purpose: "publish", pid: process.pid, owner: "foreign" })}\n`, { flag: "wx" });
+
+    expect(publishSnapshots(generation("a"), { base, snapshotsLock: { lockRoot: root } })).toEqual({ ok: false, reason: `SNAPSHOTS_LOCKED: ${path}` });
+    expect(readFileSync(path, "utf8")).toContain("foreign");
+
+    // The isolated root is removed only after the foreign lock was asserted intact.
+    rmSync(root, { recursive: true, force: true });
+    expect(existsSync(path)).toBe(false);
   });
 });

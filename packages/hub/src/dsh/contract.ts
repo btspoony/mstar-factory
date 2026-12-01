@@ -1,0 +1,180 @@
+import { rowsOf } from "./compare.ts";
+import type { ProfileId } from "./pin.ts";
+import { AGENT_PRESET_REGISTRY, CONSOLE_ROWS, CREDENTIAL_ROWS, PROFILE_PATCHES, type SdkDisposition, type SnapshotGeneration } from "./snapshot.ts";
+import type { NormalizedTree } from "./yaml.ts";
+
+/** One failing assertion of a boundary rule; `checkContract` stamps the rule name. */
+export interface RuleCheck {
+  readonly row?: string;
+  readonly message: string;
+}
+
+export interface Rule {
+  readonly name: string;
+  check(tree: NormalizedTree): RuleCheck[];
+}
+
+export interface RuleViolation extends RuleCheck {
+  readonly rule: string;
+}
+
+/** One profile's boundary contract: the patch it dumps with and the rules its tree must satisfy. */
+export interface ProfileContract {
+  readonly id: ProfileId;
+  readonly patch: string | null;
+  readonly rules: readonly Rule[];
+}
+
+export function checkContract(contract: ProfileContract, tree: NormalizedTree): RuleViolation[] {
+  return contract.rules.flatMap((rule) => rule.check(tree).map((check) => ({ rule: rule.name, ...check })));
+}
+
+/**
+ * The three boundary contracts bound to one loaded generation: the SDK closure table and the headless
+ * baseline come from the same `snapshots/` generation the snapshot comparison used.
+ */
+export function contractsFor(generation: SnapshotGeneration): Readonly<Record<ProfileId, ProfileContract>> {
+  const headless = new Set(rowsOf(generation.snapshots.headless).map((row) => row.id));
+  return {
+    headless: { id: "headless", patch: PROFILE_PATCHES.headless, rules: FOREMAN_RULES },
+    sdk: {
+      id: "sdk",
+      patch: PROFILE_PATCHES.sdk,
+      rules: [...FOREMAN_RULES, sdkAdditionsClosed(generation.closure), sdkOnlyRowsClassified(headless, generation.closure)],
+    },
+    console: { id: "console", patch: PROFILE_PATCHES.console, rules: [consoleExactFive, consoleNoTurnRows, consoleLoopbackHost] },
+  };
+}
+
+const L3_TOOL_ROWS = ["tool-bash", "tool-pwsh", "tool-fs", "tool-fs-search", "tool-workflow", "tool-terminal", "tool-cordis"];
+const L3_TOOL_PREFIXES = ["tool-subagent"];
+
+const l3ToolRows: Rule = {
+  name: "l3-tool-rows-absent-or-disabled",
+  check: (tree) =>
+    rowsOf(tree)
+      .filter((row) => (L3_TOOL_ROWS.includes(row.id) || L3_TOOL_PREFIXES.some((prefix) => row.id.startsWith(prefix))) && !row.disabled)
+      .map((row) => ({ row: row.id, message: `row ${row.id} is enabled; an L3 tool stays disabled` })),
+};
+
+const agentPresetRegistry: Rule = {
+  name: "agent-preset-registry-enabled",
+  check: (tree) => enabledProblems(tree, [AGENT_PRESET_REGISTRY], "agent-preset-registry"),
+};
+
+const credentialRows: Rule = {
+  name: "credential-rows-enabled",
+  check: (tree) => enabledProblems(tree, CREDENTIAL_ROWS, "credential"),
+};
+
+const noEvidenceWritableRoot: Rule = {
+  name: "no-evidence-writable-root",
+  check: (tree) =>
+    rowsOf(tree).flatMap((row) => {
+      const problems: RuleCheck[] = [];
+      if (isPlainObject(row.config)) {
+        const roots = row.config["additionalWritableRoots"];
+        // A `!!js` scalar stays data, so dsh resolves it at launch instead of the dump granting a root.
+        const deferred = isPlainObject(roots) && Object.keys(roots).length === 1 && typeof roots["__jsExpr"] === "string";
+        if (roots !== undefined && !deferred) {
+          problems.push({ row: row.id, message: `row ${row.id} grants a concrete additionalWritableRoots value` });
+        }
+      }
+      for (const value of stringsOf(row.config)) {
+        if (value === "--add-dir" || value.startsWith("--add-dir=")) {
+          problems.push({ row: row.id, message: `row ${row.id} passes a --add-dir launch argument` });
+        }
+      }
+      return problems;
+    }),
+};
+
+/** Every closure row must be present with its frozen disposition; a lost row is a rule failure, not only drift. */
+function sdkAdditionsClosed(closure: Readonly<Record<string, SdkDisposition>>): Rule {
+  return {
+    name: "sdk-additions-closed",
+    check: (tree) => {
+      const rows = new Map(rowsOf(tree).map((row) => [row.id, row]));
+      return Object.entries(closure).flatMap(([id, disposition]) => {
+        const row = rows.get(id);
+        if (row === undefined) return [{ row: id, message: `closure row ${id} is absent` }];
+        if (disposition === "closed" && !row.disabled) return [{ row: id, message: `closure row ${id} must stay disabled` }];
+        if (disposition === "required-enabled" && row.disabled) return [{ row: id, message: `closure row ${id} must stay enabled` }];
+        return [];
+      });
+    },
+  };
+}
+
+/** The sdk-only set is read against this generation's headless baseline, so it cannot drift apart from it. */
+function sdkOnlyRowsClassified(headless: ReadonlySet<string>, closure: Readonly<Record<string, SdkDisposition>>): Rule {
+  return {
+    name: "sdk-only-rows-classified",
+    check: (tree) =>
+      rowsOf(tree)
+        .filter((row) => !headless.has(row.id) && !Object.hasOwn(closure, row.id))
+        .map((row) => ({ row: row.id, message: `sdk-only row ${row.id} is not classified in sdk-closure.json` })),
+  };
+}
+
+const CONSOLE_ROW_SET = new Set<string>(CONSOLE_ROWS);
+
+const consoleExactFive: Rule = {
+  name: "console-exact-five",
+  check: (tree) => {
+    const rows = rowsOf(tree);
+    const problems = enabledProblems(tree, CONSOLE_ROWS, "console");
+    for (const row of rows) {
+      if (!row.disabled && !CONSOLE_ROW_SET.has(row.id)) problems.push({ row: row.id, message: `console row ${row.id} is not one of the five` });
+    }
+    return problems;
+  },
+};
+
+const TURN_ROWS = [/^agent/, /^tool-/, /persistence/, /sandbox/];
+
+const consoleNoTurnRows: Rule = {
+  name: "console-no-turn-rows",
+  check: (tree) =>
+    rowsOf(tree)
+      .filter((row) => TURN_ROWS.some((pattern) => pattern.test(row.id)))
+      .map((row) => ({ row: row.id, message: `console row ${row.id} is a turn row` })),
+};
+
+const consoleLoopbackHost: Rule = {
+  name: "console-loopback-host",
+  check: (tree) => {
+    const webserver = rowsOf(tree).find((row) => row.id === "webserver");
+    const config = webserver !== undefined && isPlainObject(webserver.config) ? webserver.config : undefined;
+    const problems: RuleCheck[] = [];
+    if (config === undefined || config["host"] !== "127.0.0.1") {
+      problems.push({ row: "webserver", message: `webserver host is ${String(config?.["host"])}, expected 127.0.0.1` });
+    }
+    if (config === undefined || config["port"] !== 0) {
+      problems.push({ row: "webserver", message: `webserver port is ${String(config?.["port"])}, expected 0` });
+    }
+    return problems;
+  },
+};
+
+const FOREMAN_RULES: readonly Rule[] = [l3ToolRows, agentPresetRegistry, credentialRows, noEvidenceWritableRoot];
+
+function enabledProblems(tree: NormalizedTree, ids: readonly string[], kind: string): RuleCheck[] {
+  const rows = new Map(rowsOf(tree).map((row) => [row.id, row]));
+  return ids.flatMap((id) => {
+    const row = rows.get(id);
+    if (row === undefined) return [{ row: id, message: `${kind} row ${id} is absent` }];
+    return row.disabled ? [{ row: id, message: `${kind} row ${id} is disabled` }] : [];
+  });
+}
+
+function stringsOf(value: unknown): string[] {
+  if (typeof value === "string") return [value];
+  if (Array.isArray(value)) return value.flatMap(stringsOf);
+  if (isPlainObject(value)) return Object.values(value).flatMap(stringsOf);
+  return [];
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
