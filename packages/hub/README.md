@@ -39,9 +39,9 @@ Every string that leaves the guard — the `GuardReport` and both output modes �
 shape), PEM private-key blocks, and `key: value` / `key=value` pairs whose name is an api-key,
 token, secret or password. Each match becomes `[redacted]`. Versions, row ids, snapshot paths, rule
 names, exit codes and the guard's own diagnostics match none of the shapes and are preserved
-verbatim. The same shapes scan Phase 0's captured output and evidence, and Phase 0's own
-diagnostics — including a refused child version — are redacted before they are written or
-retained.
+verbatim. The same shapes scan every accepted Phase 0 child text as it arrives (there is no
+cumulative cutoff that could skip a later stage) and the evidence, and Phase 0's own diagnostics —
+including a refused child version — are redacted before they are written or retained.
 
 Redaction is shape-based, not a confidentiality boundary: a secret matching none of these shapes, a
 value split across two fields, or binary output is not caught. An explicitly supplied executable can
@@ -64,9 +64,9 @@ Every copy destination — `profiles`, `profiles/factory-console` and
 `profiles/factory-console/signin` — must canonicalize to the home or a descendant of it; a symlink
 that resolves outside is refused with `TARGET_INVALID: PROFILE_DESTINATION_OUTSIDE_HOME` before any
 process runs and before anything is copied, and a destination that exists but cannot resolve is
-refused the same way. The approved home's device/inode identity is re-checked before the copy and
-before the generated write, so a replaced directory is refused with `TARGET_INVALID: HOME_CHANGED`
-instead of redirecting the guard-owned copy.
+refused the same way. The approved home's canonical path and device/inode identity are re-checked
+before the copy and before the generated write, so a replaced or same-inode-relocated directory is
+refused with `TARGET_INVALID: HOME_CHANGED` instead of redirecting the guard-owned copy.
 
 - `--executable`, `--dsh-home` and `--node` must be absolute.
 - `--dsh-home` must already exist and be a directory.
@@ -85,9 +85,10 @@ gone. On Windows it runs `taskkill /PID <pid> /T /F` under its own 10 s bound. T
 descendant that starts its own session (`setsid`, or a detached spawn) leaves the group and is not
 reaped, and on Windows only the leader is verified — no descendant proof is claimed there. A group
 that outlives its stage is reported as `DESCENDANTS_ALIVE` beside that stage's result. Phase 0
-buffers at most 64 MiB of a stage's output; an overflow terminates the group and reports
-`BAD_OUTPUT`, and every Phase 0 stage disposes and verifies its own process group on success and on
-an early refusal.
+meters a stage's combined output at byte ingress, before any decoding or line framing, and caps it
+at 64 MiB; an overflow terminates the group and reports `BAD_OUTPUT`, and every Phase 0 stage —
+including the SDK smoke's early refusals — disposes and verifies its own process group before
+returning.
 
 The stored generation is validated before any executable starts. A generation that violates its own
 contract fails at step 0b with a `boundary` violation prefixed `BASELINE:`, and zero process calls.
@@ -179,10 +180,11 @@ Remove a lock by hand only after `kill -0` confirms the holder is dead. The guar
 lock it created and still owns when its operation ends; it never removes another holder's lock, and
 it never treats a stale lock as removable in-process. Phase 0's evidence lock shares this root:
 `dsh-phase0-<sha256 of the canonical evidence slot>.lock`, where the slot is the evidence path's
-nearest existing ancestor canonicalized plus the remaining segments. One physical directory therefore has one lock through a parent alias, through
-its own symlink, with a trailing slash, before it exists, and across processes with different
-`TMPDIR` or `HOME` values. Phase 0 **validation** takes only the evidence lock; the snapshots lock
-is taken by `--publish` through `publishSnapshots`.
+nearest existing ancestor canonicalized plus the remaining segments. One physical directory therefore
+has one lock through a parent alias, with a trailing slash, before it exists, and across processes
+with different `TMPDIR` or `HOME` values; a final symlink is refused rather than resolved. Phase 0
+**validation** takes only the evidence lock; the snapshots lock is taken by `--publish` through
+`publishSnapshots`.
 
 Both locks release by renaming the lock to `<lock>.releasing.<owner>` (unique per release, so
 overlapping releases cannot replace each other), re-reading the owner under that name, and only then

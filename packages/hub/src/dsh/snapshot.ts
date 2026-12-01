@@ -94,13 +94,22 @@ export type EvidenceDirResolution =
   | { readonly ok: false; readonly cause: string };
 
 /**
+ * Whether a path spelling contains a parent component. Windows `isAbsolute`/`resolve` accept both
+ * separators, so the detector must too; POSIX treats a backslash as a filename character.
+ */
+export function hasParentSegment(path: string, platform: NodeJS.Platform = process.platform): boolean {
+  const separators = platform === "win32" ? /[\\/]+/ : /\/+/;
+  return path.split(separators).includes("..");
+}
+
+/**
  * Normalizes the evidence root once, before the lock: a `..` spelling is ambiguous, a final entry
  * that is a symlink or not a directory is refused, and an unresolvable existing ancestor is refused.
  * The returned canonical path is what every later operation must use.
  */
 export function resolveEvidenceDir(evidenceDir: string): EvidenceDirResolution {
   if (evidenceDir.length === 0 || !isAbsolute(evidenceDir)) return { ok: false, cause: "the evidence directory must be absolute" };
-  if (evidenceDir.split(sep).includes("..")) return { ok: false, cause: `ambiguous spelling: ${evidenceDir}` };
+  if (hasParentSegment(evidenceDir)) return { ok: false, cause: `ambiguous spelling: ${evidenceDir}` };
   const normalized = resolve(evidenceDir);
   let parent: string;
   try {
@@ -175,7 +184,7 @@ function verifyHome(approved: HomeIdentity): void {
   } catch {
     throw new TargetInvalidError(`TARGET_INVALID: HOME_CHANGED: ${approved.path}`);
   }
-  if (current.dev !== approved.dev || current.ino !== approved.ino) {
+  if (current.path !== approved.path || current.dev !== approved.dev || current.ino !== approved.ino) {
     throw new TargetInvalidError(`TARGET_INVALID: HOME_CHANGED: ${approved.path}`);
   }
 }
@@ -188,7 +197,7 @@ function verifyHome(approved: HomeIdentity): void {
 export async function materializeConsoleProfile(dshHome: string, approved: HomeIdentity): Promise<void> {
   verifyHome(approved);
   const requested = homeIdentity(dshHome);
-  if (requested.dev !== approved.dev || requested.ino !== approved.ino) {
+  if (requested.path !== approved.path || requested.dev !== approved.dev || requested.ino !== approved.ino) {
     throw new TargetInvalidError(`TARGET_INVALID: HOME_CHANGED: ${dshHome}`);
   }
   const home = approved.path;
@@ -675,8 +684,9 @@ export type LockKind = "validate" | "publish";
 
 /**
  * The lock of one evidence slot, under the same root as the snapshots lock. The key is the canonical
- * evidence slot, so a parent alias, the directory's own symlink, a trailing slash and a directory that
- * does not exist yet all reach one lock; the temp directory and `HOME` play no part.
+ * evidence slot, so a parent alias, a trailing slash and a directory that does not exist yet reach
+ * one lock; the evidence directory itself may not be a symlink, and the temp directory and `HOME`
+ * play no part.
  */
 export function evidenceLockPath(evidenceDir: string, root: string = lockRoot()): string {
   const resolved = resolveEvidenceDir(evidenceDir);

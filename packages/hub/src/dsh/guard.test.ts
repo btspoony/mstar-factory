@@ -1,5 +1,5 @@
 import { randomBytes } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -420,6 +420,32 @@ describe("assertDsh", () => {
     });
     expect(calls).toEqual([]);
     expect(existsSync(join(outside, "factory-console"))).toBe(false);
+  });
+
+  it("refuses a console copy after the approved home is relocated onto the same inode", async () => {
+    const home = directory("dsh-guard-");
+    const moved = join(directory("dsh-moved-"), "home");
+    const run: RunDsh = async (stage) => {
+      if (stage === "version") {
+        renameSync(home, moved);
+        symlinkSync(moved, home);
+        return `${DSH_PIN.version}\n`;
+      }
+      return JSON.stringify(committedTree("console"));
+    };
+
+    const report = await assertDsh(target({}, home), { profiles: ["console"], run });
+
+    expect(report.violations).toEqual([
+      {
+        kind: "launch",
+        stage: "dump",
+        profile: "console",
+        code: "TARGET_INVALID",
+        message: expect.stringContaining("HOME_CHANGED"),
+      },
+    ]);
+    expect(existsSync(join(moved, "profiles"))).toBe(false);
   });
 
   it("refuses a console copy after the approved home is replaced", async () => {

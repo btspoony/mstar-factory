@@ -132,13 +132,19 @@ function defer<T>(): Deferred<T> {
   return { promise, resolve, reject };
 }
 
-/** Every byte the procedure saw from a child, kept for the credential scan, up to a finite bound. */
-const captured: string[] = [];
-let capturedBytes = 0;
+/**
+ * Scans every accepted child text as it arrives. Nothing is retained, so a later stage cannot be
+ * dropped from the credential scan by an earlier stage's volume.
+ */
+let credentialShapedOutput: string | null = null;
 const capture = (text: string): void => {
-  if (capturedBytes >= OUTPUT_LIMIT_BYTES) return;
-  capturedBytes += text.length;
-  captured.push(text);
+  if (credentialShapedOutput !== null) return;
+  for (const pattern of CREDENTIAL_SHAPES) {
+    if (pattern.test(text)) {
+      credentialShapedOutput = String(pattern);
+      return;
+    }
+  }
 };
 /** The SDK smoke's own JSON-RPC transcript, written as evidence. */
 const smokeTranscript: string[] = [];
@@ -618,43 +624,39 @@ async function sdkTurnSmoke(runRoot: string): Promise<string | null> {
   activeChild = child;
   if (child.pid > 0) childPgids.add(child.pid);
   const stdin = child.stdin;
-  if (stdin === null) return "smoke error: the sdk child has no stdin";
   const lines = createInterface({ input: child.stdout });
   const pending = new Map<number, Deferred<Record<string, unknown>>>();
   let onNotification: (frame: Record<string, unknown>) => void = () => {};
   let nextId = 1;
-  let smokeBytes = 0;
   let smokeOverflow = false;
   let turnEnded: Deferred<string | null> | null = null;
   const overflow = (): void => {
     if (smokeOverflow) return;
     smokeOverflow = true;
     terminateTree(child, "SIGKILL");
-    for (const waiter of pending.values()) waiter.reject(new Error("output exceeded the 64 MiB bound"));
+    const limit = "BAD_OUTPUT: output exceeded the 64 MiB bound";
+    for (const waiter of pending.values()) waiter.reject(new Error(limit));
     pending.clear();
-    turnEnded?.resolve("output exceeded the 64 MiB bound");
+    turnEnded?.resolve(limit);
   };
+  // Meter both raw streams before readline or decoding: an unterminated or multibyte frame cannot
+  // grow past the cap unnoticed.
+  let ingressBytes = 0;
+  const meter = (chunk: Buffer): void => {
+    if (smokeOverflow) return;
+    ingressBytes += chunk.length;
+    if (ingressBytes > OUTPUT_LIMIT_BYTES) overflow();
+  };
+  child.stdout.on("data", meter);
+  child.stderr.on("data", (chunk: Buffer) => {
+    meter(chunk);
+    if (!smokeOverflow) capture(chunk.toString("utf8"));
+  });
   const retain = (text: string): void => {
     if (smokeOverflow) return;
-    smokeBytes += text.length;
-    if (smokeBytes > OUTPUT_LIMIT_BYTES) {
-      overflow();
-      return;
-    }
     capture(text);
     smokeTranscript.push(text);
   };
-
-  child.stderr.on("data", (data: Buffer) => {
-    const text = data.toString();
-    if (smokeOverflow) return;
-    smokeBytes += text.length;
-    if (smokeBytes > OUTPUT_LIMIT_BYTES) {
-      overflow();
-      return;
-    }
-    capture(text);
-  });
 
   lines.on("line", (line) => {
     retain(line);
@@ -676,65 +678,83 @@ async function sdkTurnSmoke(runRoot: string): Promise<string | null> {
     const response = defer<Record<string, unknown>>();
     const id = nextId++;
     pending.set(id, response);
-    stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id, method, params })}\n`);
+    stdin?.write(`${JSON.stringify({ jsonrpc: "2.0", id, method, params })}\n`);
     setTimeout(() => {
       if (pending.delete(id)) response.reject(new Error(`${method}: no response within 20 s`));
     }, 20_000).unref();
     return response.promise;
   };
 
-  try {
-    await request("initialize", { cwd: runRoot, provider: "mock", model: "mock-model" });
-    const prompted = await request("session/prompt", {
-      sessionId: "phase0",
-      contentBlocks: [{ type: "text", text: "ping" }],
-    });
-    if ("error" in prompted) return `prompt refused: ${JSON.stringify(prompted["error"])}`;
+  const body = async (): Promise<string | null> => {
+    if (stdin === null) return "smoke error: the sdk child has no stdin";
+    try {
+      await request("initialize", { cwd: runRoot, provider: "mock", model: "mock-model" });
+      const prompted = await request("session/prompt", {
+        sessionId: "phase0",
+        contentBlocks: [{ type: "text", text: "ping" }],
+      });
+      if ("error" in prompted) return `prompt refused: ${JSON.stringify(prompted["error"])}`;
 
-    const ended = defer<string | null>();
-    turnEnded = ended;
-    const timer = setTimeout(() => ended.resolve("no turn/end within 30 s"), 30_000);
-    let finalSeen = false;
-    onNotification = (frame) => {
-      if (frame["method"] !== "session.event") return;
-      const params = frame["params"];
-      const event = params !== null && typeof params === "object" && "event" in params ? params.event : undefined;
-      if (event === null || typeof event !== "object" || !("type" in event)) return;
-      const data = "data" in event && event.data !== null && typeof event.data === "object" ? event.data : {};
-      if (event.type === "assistant/message") {
-        // Must-test 5 wants the model's own final signal, not only the turn boundary.
-        const message = "message" in data && data.message !== null && typeof data.message === "object" ? data.message : {};
-        const source = "source" in message && message.source !== null && typeof message.source === "object" ? message.source : {};
-        const replay = "replayState" in source && source.replayState !== null && typeof source.replayState === "object" ? source.replayState : {};
-        const response = "response" in replay && replay.response !== null && typeof replay.response === "object" ? replay.response : {};
-        const stopReason = "stopReason" in response ? response.stopReason : undefined;
-        if (typeof stopReason === "string" && stopReason.length > 0) finalSeen = true;
-        return;
-      }
-      if (event.type !== "turn/end") return;
-      const reason = "reason" in data && data.reason !== null && typeof data.reason === "object" ? data.reason : {};
-      clearTimeout(timer);
-      ended.resolve("kind" in reason && reason.kind === "completed" ? null : `turn ended ${JSON.stringify(reason)}`);
-    };
-    const finished = await ended.promise;
-    await request("shutdown", undefined).catch(() => undefined);
-    const exit = await awaitExit(child, { exitMs: 10_000, killMs: 5_000 });
-    activeChild = null;
-    if (smokeOverflow) return "output exceeded the 64 MiB bound";
-    if (finished !== null) return finished;
-    if (!finalSeen) return "no assistant final/finishReason";
-    const shutdown = shutdownFailure(exit);
-    if (shutdown !== null) return shutdown;
-    const group = await awaitTreeGone(child.pid);
-    if (group !== "gone") return `sdk child ${child.pid} survived shutdown`;
-    return null;
-  } catch (error) {
-    return `smoke error: ${error instanceof Error ? error.message : String(error)}`;
-  } finally {
-    server.close();
+      const ended = defer<string | null>();
+      turnEnded = ended;
+      const timer = setTimeout(() => ended.resolve("no turn/end within 30 s"), 30_000);
+      let finalSeen = false;
+      onNotification = (frame) => {
+        if (frame["method"] !== "session.event") return;
+        const params = frame["params"];
+        const event = params !== null && typeof params === "object" && "event" in params ? params.event : undefined;
+        if (event === null || typeof event !== "object" || !("type" in event)) return;
+        const data = "data" in event && event.data !== null && typeof event.data === "object" ? event.data : {};
+        if (event.type === "assistant/message") {
+          // Must-test 5 wants the model's own final signal, not only the turn boundary.
+          const message = "message" in data && data.message !== null && typeof data.message === "object" ? data.message : {};
+          const source = "source" in message && message.source !== null && typeof message.source === "object" ? message.source : {};
+          const replay = "replayState" in source && source.replayState !== null && typeof source.replayState === "object" ? source.replayState : {};
+          const response = "response" in replay && replay.response !== null && typeof replay.response === "object" ? replay.response : {};
+          const stopReason = "stopReason" in response ? response.stopReason : undefined;
+          if (typeof stopReason === "string" && stopReason.length > 0) finalSeen = true;
+          return;
+        }
+        if (event.type !== "turn/end") return;
+        const reason = "reason" in data && data.reason !== null && typeof data.reason === "object" ? data.reason : {};
+        clearTimeout(timer);
+        ended.resolve("kind" in reason && reason.kind === "completed" ? null : `turn ended ${JSON.stringify(reason)}`);
+      };
+      const finished = await ended.promise;
+      await request("shutdown", undefined).catch(() => undefined);
+      const exit = await awaitExit(child, { exitMs: 10_000, killMs: 5_000 });
+      activeChild = null;
+      if (smokeOverflow) return "BAD_OUTPUT: output exceeded the 64 MiB bound";
+      if (finished !== null) return finished;
+      if (!finalSeen) return "no assistant final/finishReason";
+      const shutdown = shutdownFailure(exit);
+      if (shutdown !== null) return shutdown;
+      const group = await awaitTreeGone(child.pid);
+      if (group !== "gone") return `sdk child ${child.pid} survived shutdown`;
+      return null;
+    } catch (error) {
+      return `smoke error: ${error instanceof Error ? error.message : String(error)}`;
+    }
+  };
+
+  const outcome = await body();
+  server.close();
+  // Every SDK exit, including an early refusal or an overflow, proves its group is gone.
+  activeChild = child;
+  terminateTree(child, "SIGKILL");
+  // Reap the leader first: a zombie would make the group probe unverified.
+  await child.exited;
+  let group = await awaitTreeGone(child.pid);
+  if (group !== "gone") {
     terminateTree(child, "SIGKILL");
-    activeChild = null;
+    group = await awaitTreeGone(child.pid);
   }
+  activeChild = null;
+  if (group !== "gone") {
+    const cleanup = `sdk child ${child.pid} group remained ${group}`;
+    return outcome === null ? cleanup : `${outcome}; ${cleanup}`;
+  }
+  return outcome;
 }
 
 /** The guard's own step 0b over one generation, rendered as `<profile>:<rule>:<row>:<message>`. */
@@ -946,15 +966,16 @@ async function main(): Promise<void> {
   const finalPath = resolveGlobalPath();
   globalAfter = { path: finalPath, version: await versionOf(finalPath) };
   if (globalAfter.path !== globalBefore.path || globalAfter.version !== globalBefore.version) {
-    fail(1, `global-dsh-changed:${globalBefore.path}@${globalBefore.version}->${globalAfter.path}@${globalAfter.version}`);
+    fail(
+      1,
+      `global-dsh-changed:${globalBefore.path}@${redact(globalBefore.version)}->${globalAfter.path}@${redact(globalAfter.version)}`,
+    );
   }
 
   // Filesystem-only hygiene scan: after the last process, before the root is removed.
   if (!sameTree(preRealHome, snapshotTree(join(accountHome(), ".dsh")))) fail(1, "real-home-changed");
   if (!sameTree(preGlobalPackage, snapshotTree(globalPackageDir))) fail(1, "global-package-changed");
-  for (const pattern of CREDENTIAL_SHAPES) {
-    if (captured.some((text) => pattern.test(text))) fail(7, `credential-shaped-output:${String(pattern)}`);
-  }
+  if (credentialShapedOutput !== null) fail(7, `credential-shaped-output:${credentialShapedOutput}`);
   for (const name of ["DEEPSEEK_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY"]) {
     if (name in childEnv()) fail(7, `provider-key-in-child-env:${name}`);
   }
@@ -990,7 +1011,11 @@ function writeReport(): void {
     node: nodeVersion,
     executable,
     executableVersion,
-    global: { before: globalBefore, after: globalAfter },
+    // The fingerprint equality uses the raw version; every retained diagnostic is redacted.
+    global: {
+      before: { path: globalBefore.path, version: redact(globalBefore.version) },
+      after: { path: globalAfter.path, version: redact(globalAfter.version) },
+    },
     consoleSigninName,
     consoleFixtureEngines,
     cleanup: cleanup.cause === undefined ? { ok: cleanup.ok } : { ok: cleanup.ok, cause: cleanup.cause },

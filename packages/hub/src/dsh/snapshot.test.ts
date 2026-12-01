@@ -11,6 +11,7 @@ import {
   clearEvidence,
   containedDestinations,
   evidenceLockPath,
+  hasParentSegment,
   homeIdentity,
   materializeConsoleProfile,
   resolveEvidenceDir,
@@ -1369,6 +1370,14 @@ describe("evidence root resolution", () => {
     expect(checkEvidenceDir(`${link}/`)).toEqual(refusal);
   });
 
+  it("detects parent components with every platform separator", () => {
+    expect(hasParentSegment("C:/a/../b", "win32")).toBe(true);
+    expect(hasParentSegment("C:\\a\\..\\b", "win32")).toBe(true);
+    expect(hasParentSegment("/a/../b", "linux")).toBe(true);
+    expect(hasParentSegment("/a/b..c", "linux")).toBe(false);
+    expect(hasParentSegment("C:\\a\\b..c", "win32")).toBe(false);
+  });
+
   it("refuses an ambiguous parent spelling", () => {
     const dir = join(base, "evidence");
     mkdirSync(dir);
@@ -1544,6 +1553,18 @@ describe("publishCandidate candidate validation", () => {
 });
 
 describe("materializeConsoleProfile", () => {
+  it("refuses a same-inode root relocated to another canonical path", async () => {
+    const home = join(base, "home");
+    const moved = join(base, "moved-home");
+    mkdirSync(home);
+    const approved = homeIdentity(home);
+    renameSync(home, moved);
+    symlinkSync(moved, home);
+
+    await expect(materializeConsoleProfile(home, approved)).rejects.toThrow(/HOME_CHANGED/);
+    expect(existsSync(join(moved, "profiles"))).toBe(false);
+  });
+
   it("refuses a root replaced after approval", async () => {
     const home = join(base, "home");
     const outside = join(base, "outside");
