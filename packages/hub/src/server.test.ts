@@ -663,6 +663,25 @@ describe("hub server", () => {
     expect(env.body).toEqual(report);
   });
 
+  it("answers /env with a synchronous probe report injected through the seam", async () => {
+    // The brief's seam shape: `typeof probeEnvironment`, no promise. The route must still serve it.
+    const report: ProbeReport = {
+      ok: true,
+      probes: [
+        { id: "node", status: "pass", version: "24.22.3", found: true, required: "24.22.3" },
+        { id: "pnpm", status: "pass", version: "12.21.0", found: true, required: "12.21.0" },
+        { id: "hc", status: "pass", version: "0.1.22", found: true, required: "0.1.22" },
+        { id: "dsh", status: "reported", version: "0.2.2", found: true, required: null },
+      ],
+    };
+    const { base } = await startHub(0, undefined, { probeEnv: () => report });
+
+    const env = await send(base, "GET", "/env");
+
+    expect(env.status).toBe(200);
+    expect(env.body).toEqual(report);
+  });
+
   it("answers /health while a slow probe is still running", async () => {
     const report: ProbeReport = {
       ok: true,
