@@ -1,6 +1,6 @@
 import { cp } from "node:fs/promises";
 import { createHash, randomBytes } from "node:crypto";
-import { closeSync, existsSync, linkSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, linkSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { userInfo } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -57,39 +57,153 @@ export function accountHome(): string {
   return home;
 }
 
-/** Real path of the nearest existing ancestor plus the remaining segments; never a lexical fallback. */
+/**
+ * Real path of the nearest existing ancestor plus the remaining segments. Only an absent entry may
+ * be appended; an entry that exists but cannot resolve (a dangling link, EACCES, ELOOP) is refused
+ * instead of being treated as absent.
+ */
 function canonicalPath(path: string): string {
   let current = resolve(path);
   const missing: string[] = [];
   for (;;) {
+    let exists = false;
     try {
-      return join(realpathSync(current), ...[...missing].reverse());
+      lstatSync(current);
+      exists = true;
     } catch (error) {
-      const parent = dirname(current);
-      if (parent === current) throw error;
-      missing.push(basename(current));
-      current = parent;
+      // ENOENT/ENOTDIR mean the remainder cannot exist; any other failure is an unresolvable entry.
+      const code = errorCode(error);
+      if (code !== "ENOENT" && code !== "ENOTDIR") throw new Error(`CANONICALIZE_FAILED: ${current}: ${causeOf(error)}`);
     }
+    if (exists) {
+      try {
+        return join(realpathSync(current), ...[...missing].reverse());
+      } catch (error) {
+        throw new Error(`UNRESOLVABLE: ${current}: ${causeOf(error)}`);
+      }
+    }
+    const parent = dirname(current);
+    if (parent === current) throw new Error(`UNRESOLVABLE: ${current}`);
+    missing.push(basename(current));
+    current = parent;
   }
+}
+
+export type EvidenceDirResolution =
+  | { readonly ok: true; readonly path: string }
+  | { readonly ok: false; readonly cause: string };
+
+/**
+ * Whether a path spelling contains a parent component. Windows `isAbsolute`/`resolve` accept both
+ * separators, so the detector must too; POSIX treats a backslash as a filename character.
+ */
+export function hasParentSegment(path: string, platform: NodeJS.Platform = process.platform): boolean {
+  const separators = platform === "win32" ? /[\\/]+/ : /\/+/;
+  return path.split(separators).includes("..");
+}
+
+/**
+ * Normalizes the evidence root once, before the lock: a `..` spelling is ambiguous, a final entry
+ * that is a symlink or not a directory is refused, and an unresolvable existing ancestor is refused.
+ * The returned canonical path is what every later operation must use.
+ */
+export function resolveEvidenceDir(evidenceDir: string): EvidenceDirResolution {
+  if (evidenceDir.length === 0 || !isAbsolute(evidenceDir)) return { ok: false, cause: "the evidence directory must be absolute" };
+  if (hasParentSegment(evidenceDir)) return { ok: false, cause: `ambiguous spelling: ${evidenceDir}` };
+  const normalized = resolve(evidenceDir);
+  let parent: string;
+  try {
+    parent = canonicalPath(dirname(normalized));
+  } catch (error) {
+    return { ok: false, cause: causeOf(error) };
+  }
+  const path = join(parent, basename(normalized));
+  let stats;
+  try {
+    stats = lstatSync(path);
+  } catch (error) {
+    if (errorCode(error) === "ENOENT") return { ok: true, path };
+    return { ok: false, cause: causeOf(error) };
+  }
+  if (stats.isSymbolicLink()) return { ok: false, cause: `the evidence directory is a symbolic link: ${path}` };
+  if (!stats.isDirectory()) return { ok: false, cause: path };
+  return { ok: true, path };
 }
 
 export type DestinationCheck = { readonly ok: true } | { readonly ok: false; readonly path: string; readonly canonical: string };
 
-/** Each destination must canonicalize to the home itself or a descendant of it. */
+/** Each destination must canonicalize to the home itself or a descendant of it; unresolvable is refused. */
 export function containedDestinations(dshHome: string, ...paths: readonly string[]): DestinationCheck {
-  const home = canonicalPath(dshHome);
+  let home: string;
+  try {
+    home = canonicalPath(dshHome);
+  } catch (error) {
+    return { ok: false, path: dshHome, canonical: `UNRESOLVED: ${causeOf(error)}` };
+  }
   for (const path of paths) {
-    const canonical = canonicalPath(path);
+    let canonical: string;
+    try {
+      canonical = canonicalPath(path);
+    } catch (error) {
+      return { ok: false, path, canonical: `UNRESOLVED: ${causeOf(error)}` };
+    }
     if (canonical !== home && !canonical.startsWith(`${home}${sep}`)) return { ok: false, path, canonical };
   }
   return { ok: true };
 }
 
-/** Copies the console profile and its local plug-in fixture into `<dshHome>/profiles/`; idempotent. */
-export async function materializeConsoleProfile(dshHome: string): Promise<void> {
-  const profile = join(dshHome, "profiles", "factory-console");
+/** The approved root identity: canonical path plus the device/inode the guard checked. */
+export interface HomeIdentity {
+  readonly path: string;
+  readonly dev: number;
+  readonly ino: number;
+}
+
+/** Captures a home's identity; an unresolvable or non-directory root is refused. */
+export function homeIdentity(path: string): HomeIdentity {
+  let canonical: string;
+  try {
+    canonical = canonicalPath(path);
+  } catch (error) {
+    throw new TargetInvalidError(`TARGET_INVALID: HOME_CHANGED: ${causeOf(error)}`);
+  }
+  let stats;
+  try {
+    stats = statSync(canonical);
+  } catch (error) {
+    throw new TargetInvalidError(`TARGET_INVALID: HOME_CHANGED: ${causeOf(error)}`);
+  }
+  if (!stats.isDirectory()) throw new TargetInvalidError(`TARGET_INVALID: HOME_CHANGED: ${canonical} is not a directory`);
+  return { path: canonical, dev: stats.dev, ino: stats.ino };
+}
+
+function verifyHome(approved: HomeIdentity): void {
+  let current: HomeIdentity;
+  try {
+    current = homeIdentity(approved.path);
+  } catch {
+    throw new TargetInvalidError(`TARGET_INVALID: HOME_CHANGED: ${approved.path}`);
+  }
+  if (current.path !== approved.path || current.dev !== approved.dev || current.ino !== approved.ino) {
+    throw new TargetInvalidError(`TARGET_INVALID: HOME_CHANGED: ${approved.path}`);
+  }
+}
+
+/**
+ * Copies the console profile and its local plug-in fixture into the approved home. The root identity
+ * is re-checked before the copy and before the generated write, so a replaced directory at the same
+ * pathname is refused instead of redirecting the guard-owned copy.
+ */
+export async function materializeConsoleProfile(dshHome: string, approved: HomeIdentity): Promise<void> {
+  verifyHome(approved);
+  const requested = homeIdentity(dshHome);
+  if (requested.path !== approved.path || requested.dev !== approved.dev || requested.ino !== approved.ino) {
+    throw new TargetInvalidError(`TARGET_INVALID: HOME_CHANGED: ${dshHome}`);
+  }
+  const home = approved.path;
+  const profile = join(home, "profiles", "factory-console");
   const signin = join(profile, "signin");
-  const destination = containedDestinations(dshHome, join(dshHome, "profiles"), profile, signin);
+  const destination = containedDestinations(home, join(home, "profiles"), profile, signin);
   if (!destination.ok) {
     throw new TargetInvalidError(
       `TARGET_INVALID: PROFILE_DESTINATION_OUTSIDE_HOME: ${destination.path} resolves to ${destination.canonical}`,
@@ -98,11 +212,14 @@ export async function materializeConsoleProfile(dshHome: string): Promise<void> 
   try {
     await cp(join(HERE, "profiles", "factory-console"), profile, { recursive: true });
     await cp(join(HERE, "profiles", "factory-console-signin"), signin, { recursive: true });
+    // The root must still be the approved one before the generated write lands.
+    verifyHome(approved);
     const file = join(signin, "package.json");
     const document = JSON.parse(readFileSync(file, "utf8")) as { engines?: Record<string, unknown> };
     document.engines = { ...document.engines, dsh: DSH_PIN.version };
     writeAtomic(signin, "package.json", `${JSON.stringify(document, null, 2)}\n`);
   } catch (error) {
+    if (error instanceof TargetInvalidError) throw error;
     throw new TargetInvalidError(`TARGET_INVALID: cannot materialize the console profile: ${causeOf(error)}`);
   }
 }
@@ -567,17 +684,14 @@ export type LockKind = "validate" | "publish";
 
 /**
  * The lock of one evidence slot, under the same root as the snapshots lock. The key is the canonical
- * evidence slot, so a parent alias, the directory's own symlink, a trailing slash and a directory that
- * does not exist yet all reach one lock; the temp directory and `HOME` play no part.
+ * evidence slot, so a parent alias, a trailing slash and a directory that does not exist yet reach
+ * one lock; the evidence directory itself may not be a symlink, and the temp directory and `HOME`
+ * play no part.
  */
 export function evidenceLockPath(evidenceDir: string, root: string = lockRoot()): string {
-  let slot: string;
-  try {
-    slot = canonicalPath(evidenceDir);
-  } catch (error) {
-    throw new Error(`EVIDENCE_LOCK_PATH_UNRESOLVED: ${causeOf(error)}`);
-  }
-  const key = createHash("sha256").update(slot).digest("hex");
+  const resolved = resolveEvidenceDir(evidenceDir);
+  if (!resolved.ok) throw new Error(`EVIDENCE_LOCK_PATH_UNRESOLVED: ${resolved.cause}`);
+  const key = createHash("sha256").update(resolved.path).digest("hex");
   return join(root, `dsh-phase0-${key}.lock`);
 }
 
@@ -739,18 +853,24 @@ function ownedName(name: string): boolean {
  * every owned name present must have its expected type. Nothing is renamed, removed or written.
  */
 export function checkEvidenceDir(evidenceDir: string): EvidenceCheck {
+  // Resolve first: the raw spelling can make a trailing separator follow a final symlink, and the
+  // preflight must inspect the same canonical directory that cleanup later uses.
+  const resolved = resolveEvidenceDir(evidenceDir);
+  if (!resolved.ok) return { ok: false, cause: resolved.cause };
+  const dir = resolved.path;
+
   let stats;
   try {
-    stats = lstatSync(evidenceDir);
+    stats = lstatSync(dir);
   } catch (error) {
     if (errorCode(error) === "ENOENT") return { ok: true };
     return { ok: false, cause: causeOf(error) };
   }
-  if (!stats.isDirectory()) return { ok: false, cause: evidenceDir };
+  if (!stats.isDirectory()) return { ok: false, cause: dir };
 
   let names: string[];
   try {
-    names = readdirSync(evidenceDir);
+    names = readdirSync(dir);
   } catch (error) {
     return { ok: false, cause: causeOf(error) };
   }
@@ -758,7 +878,7 @@ export function checkEvidenceDir(evidenceDir: string): EvidenceCheck {
     if (!ownedName(name)) continue;
     let entry;
     try {
-      entry = lstatSync(join(evidenceDir, name));
+      entry = lstatSync(join(dir, name));
     } catch {
       continue;
     }
@@ -951,12 +1071,15 @@ function publishSnapshotsLocked(files: Generation, options: TransactionOptions):
  * Consumption happens before `snapshots/` is touched, and a failed publication restores the pair.
  */
 export function publishCandidate(evidenceDir: string, options: TransactionOptions = {}): PublishResult {
+  const resolved = resolveEvidenceDir(evidenceDir);
+  if (!resolved.ok) return { ok: false, reason: `PUBLISH_REFUSED: EVIDENCE_DIR_INCOMPATIBLE: ${resolved.cause}` };
+  const dir = resolved.path;
   const io = { ...defaultIo, ...options.io };
-  const lock = acquireLock(evidenceDir, "publish", options.lock);
+  const lock = acquireLock(dir, "publish", options.lock);
   if (!lock.ok) return { ok: false, reason: lock.reason };
   let result: PublishResult;
   try {
-    result = publishUnderLock(evidenceDir, options, io);
+    result = publishUnderLock(dir, options, io);
   } catch (error) {
     result = { ok: false, reason: `PUBLISH_FAILED: ${causeOf(error)}` };
   }

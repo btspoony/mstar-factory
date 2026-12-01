@@ -25,13 +25,14 @@ import {
   writeFileSync,
 } from "node:fs";
 import { createServer } from "node:http";
+import { PassThrough } from "node:stream";
 import { tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join } from "node:path";
 import { createInterface } from "node:readline";
 import { compareSnapshot, rowsOf } from "./compare.ts";
 import { baselineViolations } from "./guard.ts";
 import { DSH_PIN, PROFILE_IDS, satisfiesNodeRange, type ProfileId } from "./pin.ts";
-import { awaitExit, awaitTreeGone, launchTree, shutdownFailure, terminateTree, treeState, type TreeChild, type TreeExit } from "./process.ts";
+import { awaitExit, awaitTreeGone, launchTree, OUTPUT_LIMIT_BYTES, shutdownFailure, terminateTree, treeState, type TreeChild, type TreeExit } from "./process.ts";
 import { CREDENTIAL_SHAPES, redact } from "./redact.ts";
 import {
   accountHome,
@@ -43,12 +44,14 @@ import {
   EVIDENCE_OWNED,
   formatPublishResult,
   GENERATION_FILES,
+  homeIdentity,
   materializeConsoleProfile,
   parseGenerationFiles,
   PROFILE_PATCHES,
   publishCandidate,
   releaseLock,
   removeRoot,
+  resolveEvidenceDir,
   snapshotText,
   writeAtomic,
   writePublishBlock,
@@ -130,8 +133,20 @@ function defer<T>(): Deferred<T> {
   return { promise, resolve, reject };
 }
 
-/** Every byte the procedure saw from a child, kept for the credential scan. */
-const captured: string[] = [];
+/**
+ * Scans every accepted child text as it arrives. Nothing is retained, so a later stage cannot be
+ * dropped from the credential scan by an earlier stage's volume.
+ */
+let credentialShapedOutput: string | null = null;
+const capture = (text: string): void => {
+  if (credentialShapedOutput !== null) return;
+  for (const pattern of CREDENTIAL_SHAPES) {
+    if (pattern.test(text)) {
+      credentialShapedOutput = String(pattern);
+      return;
+    }
+  }
+};
 /** The SDK smoke's own JSON-RPC transcript, written as evidence. */
 const smokeTranscript: string[] = [];
 const stops: string[] = [];
@@ -228,15 +243,26 @@ if (process.argv.includes("--publish")) {
 process.on("SIGINT", onSignal);
 process.on("SIGTERM", onSignal);
 
-// The external lock is the first validation operation: no other validation may race this evidence.
-const lock = acquireLock(rawOutDir, "validate");
+// Resolve the root once, before the lock: every later operation (lock, preflight, marker,
+// cleanup) must address the same canonical directory.
+if (rawOutDir === undefined || rawOutDir.length === 0 || !isAbsolute(rawOutDir)) {
+  console.error("VALIDATION_REFUSED: INPUT_INVALID");
+  process.exit(1);
+}
+const resolvedOutDir = resolveEvidenceDir(rawOutDir);
+if (!resolvedOutDir.ok) {
+  console.error(`VALIDATION_REFUSED: EVIDENCE_DIR_INCOMPATIBLE: ${resolvedOutDir.cause}`);
+  process.exit(1);
+}
+const outDir = resolvedOutDir.path;
+
+// The external lock is the first operation that can contend: no other validation may race this evidence.
+const lock = acquireLock(outDir, "validate");
 if (!lock.ok) {
   console.error(lock.reason);
   process.exit(1);
 }
 const lockOwner = lock.owner;
-if (rawOutDir === undefined) process.exit(1);
-const outDir = rawOutDir;
 // Before the marker: a mis-selected directory must not lose a byte or gain one.
 const evidence = checkEvidenceDir(outDir);
 if (!evidence.ok) {
@@ -275,6 +301,8 @@ interface TreeRunResult {
   readonly stderr: string;
   readonly child: TreeChild;
   readonly exit: TreeExit;
+  readonly group: "gone" | "alive" | "unverified";
+  readonly oversized: boolean;
 }
 
 async function treeRun(
@@ -288,23 +316,43 @@ async function treeRun(
   if (child.pid > 0) childPgids.add(child.pid);
   let stdout = "";
   let stderr = "";
-  child.stdout.on("data", (chunk: Buffer) => {
-    stdout += chunk.toString("utf8");
-  });
-  child.stderr.on("data", (chunk: Buffer) => {
-    stderr += chunk.toString("utf8");
-  });
+  let bytes = 0;
+  let oversized = false;
+  const collect = (chunk: Buffer, target: "stdout" | "stderr"): void => {
+    if (oversized) return;
+    bytes += chunk.length;
+    if (bytes > OUTPUT_LIMIT_BYTES) {
+      oversized = true;
+      terminateTree(child, "SIGKILL");
+      return;
+    }
+    if (target === "stdout") stdout += chunk.toString("utf8");
+    else stderr += chunk.toString("utf8");
+  };
+  child.stdout.on("data", (chunk: Buffer) => collect(chunk, "stdout"));
+  child.stderr.on("data", (chunk: Buffer) => collect(chunk, "stderr"));
   const exit = await child.exited;
+  // Every stage, success or early failure, disposes and verifies its own process group.
+  let group = await awaitTreeGone(child.pid);
+  if (group !== "gone") {
+    terminateTree(child, "SIGKILL");
+    group = await awaitTreeGone(child.pid);
+  }
   activeChild = null;
-  captured.push(stdout, stderr);
-  return { stdout, stderr, child, exit };
+  if (!oversized) {
+    capture(stdout);
+    capture(stderr);
+  }
+  return { stdout, stderr, child, exit, group, oversized };
 }
 
-/** A stage whose non-zero exit, deadline expiry or spawn failure is a thrown cause. */
+/** A stage whose non-zero exit, deadline expiry, group survival or output overflow is a thrown cause. */
 async function checkedTree(command: string, args: readonly string[], deadlineMs: number): Promise<{ stdout: string; stderr: string }> {
   const result = await treeRun(command, args, deadlineMs);
   const spawnError = result.child.spawnError;
   if (spawnError !== undefined) throw new Error(`EXECUTABLE_MISSING: ${spawnError.message}`);
+  if (result.oversized) throw new Error("BAD_OUTPUT: output exceeded the 64 MiB bound");
+  if (result.group !== "gone") throw new Error(`CHILD_ALIVE: process group ${result.child.pid} remained ${result.group}`);
   if (result.child.deadline.expired) throw new Error(`TIMEOUT: did not exit within ${deadlineMs} ms`);
   if (result.exit.signal !== null) throw new Error(`EXIT_NONZERO: signal ${result.exit.signal}`);
   if (result.exit.code !== 0) {
@@ -574,93 +622,173 @@ async function sdkTurnSmoke(runRoot: string): Promise<string | null> {
     deadlineMs: 180_000,
     stdin: true,
   });
-  child.stderr.on("data", (data: Buffer) => captured.push(data.toString()));
   activeChild = child;
   if (child.pid > 0) childPgids.add(child.pid);
   const stdin = child.stdin;
-  if (stdin === null) return "smoke error: the sdk child has no stdin";
-  const lines = createInterface({ input: child.stdout });
-  const pending = new Map<number, (frame: Record<string, unknown>) => void>();
+  const framer = new PassThrough();
+  const lines = createInterface({ input: framer });
+  const pending = new Map<number, Deferred<Record<string, unknown>>>();
   let onNotification: (frame: Record<string, unknown>) => void = () => {};
   let nextId = 1;
+  let turnEnded: Deferred<string | null> | null = null;
+  let turnTimer: NodeJS.Timeout | null = null;
+  let abortReason: string | null = null;
+  const abort = (reason: string): void => {
+    if (abortReason !== null) return;
+    abortReason = reason;
+    if (turnTimer !== null) clearTimeout(turnTimer);
+    terminateTree(child, "SIGKILL");
+    framer.end();
+    for (const waiter of pending.values()) waiter.reject(new Error(reason));
+    pending.clear();
+    turnEnded?.resolve(reason);
+  };
+  // The combined raw budget is checked before anything is decoded or framed; the crossing chunk
+  // is never forwarded to readline (or captured).
+  let ingressBytes = 0;
+  const admit = (chunk: Buffer): boolean => {
+    if (ingressBytes + chunk.length > OUTPUT_LIMIT_BYTES) return false;
+    ingressBytes += chunk.length;
+    return true;
+  };
+  child.stdout.on("data", (chunk: Buffer) => {
+    if (abortReason !== null) return;
+    if (!admit(chunk)) {
+      abort("BAD_OUTPUT: output exceeded the 64 MiB bound");
+      return;
+    }
+    framer.write(chunk);
+  });
+  child.stdout.on("end", () => framer.end());
+  child.stderr.on("data", (chunk: Buffer) => {
+    if (abortReason !== null) return;
+    if (!admit(chunk)) {
+      abort("BAD_OUTPUT: output exceeded the 64 MiB bound");
+      return;
+    }
+    capture(chunk.toString("utf8"));
+  });
+  const retain = (text: string): void => {
+    if (abortReason !== null) return;
+    capture(text);
+    smokeTranscript.push(text);
+  };
 
   lines.on("line", (line) => {
-    captured.push(line);
-    smokeTranscript.push(line);
-    const frame = JSON.parse(line) as Record<string, unknown>;
+    retain(line);
+    if (abortReason !== null) return;
+    let frame: Record<string, unknown>;
+    try {
+      const parsed: unknown = JSON.parse(line);
+      if (parsed === null || typeof parsed !== "object") throw new Error("not a frame object");
+      frame = parsed as Record<string, unknown>;
+    } catch {
+      // A parser error is an SDK outcome, not an uncaught event-handler exception.
+      abort("BAD_OUTPUT: malformed SDK frame");
+      return;
+    }
     if (typeof frame["method"] === "string") {
       onNotification(frame);
       return;
     }
     const id = typeof frame["id"] === "number" ? frame["id"] : -1;
-    const resolve = pending.get(id);
-    if (resolve !== undefined) {
+    const waiter = pending.get(id);
+    if (waiter !== undefined) {
       pending.delete(id);
-      resolve(frame);
+      waiter.resolve(frame);
     }
   });
 
   const request = (method: string, params: unknown): Promise<Record<string, unknown>> => {
+    // Once a frame aborts the SDK, no new RPC may create a waiter or write stdin.
+    if (abortReason !== null) return Promise.reject(new Error(abortReason));
     const response = defer<Record<string, unknown>>();
     const id = nextId++;
-    pending.set(id, response.resolve);
-    stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id, method, params })}\n`);
+    pending.set(id, response);
+    stdin?.write(`${JSON.stringify({ jsonrpc: "2.0", id, method, params })}\n`);
     setTimeout(() => {
       if (pending.delete(id)) response.reject(new Error(`${method}: no response within 20 s`));
     }, 20_000).unref();
     return response.promise;
   };
 
-  try {
-    await request("initialize", { cwd: runRoot, provider: "mock", model: "mock-model" });
-    const prompted = await request("session/prompt", {
-      sessionId: "phase0",
-      contentBlocks: [{ type: "text", text: "ping" }],
-    });
-    if ("error" in prompted) return `prompt refused: ${JSON.stringify(prompted["error"])}`;
+  const body = async (): Promise<string | null> => {
+    if (stdin === null) return "smoke error: the sdk child has no stdin";
+    try {
+      await request("initialize", { cwd: runRoot, provider: "mock", model: "mock-model" });
+      // A malformed frame in the same admitted chunk can abort after initialize resolves.
+      if (abortReason !== null) return abortReason;
+      const prompted = await request("session/prompt", {
+        sessionId: "phase0",
+        contentBlocks: [{ type: "text", text: "ping" }],
+      });
+      if (abortReason !== null) return abortReason;
+      if ("error" in prompted) return `prompt refused: ${JSON.stringify(prompted["error"])}`;
 
-    const turnEnded = defer<string | null>();
-    const timer = setTimeout(() => turnEnded.resolve("no turn/end within 30 s"), 30_000);
-    let finalSeen = false;
-    onNotification = (frame) => {
-      if (frame["method"] !== "session.event") return;
-      const params = frame["params"];
-      const event = params !== null && typeof params === "object" && "event" in params ? params.event : undefined;
-      if (event === null || typeof event !== "object" || !("type" in event)) return;
-      const data = "data" in event && event.data !== null && typeof event.data === "object" ? event.data : {};
-      if (event.type === "assistant/message") {
-        // Must-test 5 wants the model's own final signal, not only the turn boundary.
-        const message = "message" in data && data.message !== null && typeof data.message === "object" ? data.message : {};
-        const source = "source" in message && message.source !== null && typeof message.source === "object" ? message.source : {};
-        const replay = "replayState" in source && source.replayState !== null && typeof source.replayState === "object" ? source.replayState : {};
-        const response = "response" in replay && replay.response !== null && typeof replay.response === "object" ? replay.response : {};
-        const stopReason = "stopReason" in response ? response.stopReason : undefined;
-        if (typeof stopReason === "string" && stopReason.length > 0) finalSeen = true;
-        return;
-      }
-      if (event.type !== "turn/end") return;
-      const reason = "reason" in data && data.reason !== null && typeof data.reason === "object" ? data.reason : {};
-      clearTimeout(timer);
-      turnEnded.resolve("kind" in reason && reason.kind === "completed" ? null : `turn ended ${JSON.stringify(reason)}`);
-    };
-    const finished = await turnEnded.promise;
-    await request("shutdown", undefined).catch(() => undefined);
-    const exit = await awaitExit(child, { exitMs: 10_000, killMs: 5_000 });
-    activeChild = null;
-    if (finished !== null) return finished;
-    if (!finalSeen) return "no assistant final/finishReason";
-    const shutdown = shutdownFailure(exit);
-    if (shutdown !== null) return shutdown;
-    const group = await awaitTreeGone(child.pid);
-    if (group !== "gone") return `sdk child ${child.pid} survived shutdown`;
-    return null;
-  } catch (error) {
-    return `smoke error: ${error instanceof Error ? error.message : String(error)}`;
-  } finally {
-    server.close();
+      const ended = defer<string | null>();
+      turnEnded = ended;
+      const timer = setTimeout(() => ended.resolve("no turn/end within 30 s"), 30_000);
+      turnTimer = timer;
+      let finalSeen = false;
+      onNotification = (frame) => {
+        if (frame["method"] !== "session.event") return;
+        const params = frame["params"];
+        const event = params !== null && typeof params === "object" && "event" in params ? params.event : undefined;
+        if (event === null || typeof event !== "object" || !("type" in event)) return;
+        const data = "data" in event && event.data !== null && typeof event.data === "object" ? event.data : {};
+        if (event.type === "assistant/message") {
+          // Must-test 5 wants the model's own final signal, not only the turn boundary.
+          const message = "message" in data && data.message !== null && typeof data.message === "object" ? data.message : {};
+          const source = "source" in message && message.source !== null && typeof message.source === "object" ? message.source : {};
+          const replay = "replayState" in source && source.replayState !== null && typeof source.replayState === "object" ? source.replayState : {};
+          const response = "response" in replay && replay.response !== null && typeof replay.response === "object" ? replay.response : {};
+          const stopReason = "stopReason" in response ? response.stopReason : undefined;
+          if (typeof stopReason === "string" && stopReason.length > 0) finalSeen = true;
+          return;
+        }
+        if (event.type !== "turn/end") return;
+        const reason = "reason" in data && data.reason !== null && typeof data.reason === "object" ? data.reason : {};
+        clearTimeout(timer);
+        turnTimer = null;
+        ended.resolve("kind" in reason && reason.kind === "completed" ? null : `turn ended ${JSON.stringify(reason)}`);
+      };
+      const finished = await ended.promise;
+      // An overflow or frame error during the turn already killed the child; never send a shutdown RPC.
+      if (abortReason !== null) return abortReason;
+      await request("shutdown", undefined).catch(() => undefined);
+      const exit = await awaitExit(child, { exitMs: 10_000, killMs: 5_000 });
+      activeChild = null;
+      if (abortReason !== null) return abortReason;
+      if (finished !== null) return finished;
+      if (!finalSeen) return "no assistant final/finishReason";
+      const shutdown = shutdownFailure(exit);
+      if (shutdown !== null) return shutdown;
+      const group = await awaitTreeGone(child.pid);
+      if (group !== "gone") return `sdk child ${child.pid} survived shutdown`;
+      return null;
+    } catch (error) {
+      return `smoke error: ${error instanceof Error ? error.message : String(error)}`;
+    }
+  };
+
+  const outcome = await body();
+  server.close();
+  // Every SDK exit, including an early refusal or an overflow, proves its group is gone.
+  activeChild = child;
+  terminateTree(child, "SIGKILL");
+  // Reap the leader first: a zombie would make the group probe unverified.
+  await child.exited;
+  let group = await awaitTreeGone(child.pid);
+  if (group !== "gone") {
     terminateTree(child, "SIGKILL");
-    activeChild = null;
+    group = await awaitTreeGone(child.pid);
   }
+  activeChild = null;
+  if (group !== "gone") {
+    const cleanup = `sdk child ${child.pid} group remained ${group}`;
+    return outcome === null ? cleanup : `${outcome}; ${cleanup}`;
+  }
+  return outcome;
 }
 
 /** The guard's own step 0b over one generation, rendered as `<profile>:<rule>:<row>:<message>`. */
@@ -687,25 +815,28 @@ async function main(): Promise<void> {
   if (runRoot === undefined) throw new Error("phase0: the isolated root is missing");
   console.log(`phase0: ${executable} via ${nodeBin}`);
   console.log(`phase0: isolated root ${runRoot}`);
+  const approvedHome = homeIdentity(home);
 
   // --- Prerequisite gate (must-test 1): the exact executable version; the Node range was checked
   // before any dsh process. A mismatch stops here: no fixture, no dump, no turn, and tests 2-7 stop.
   let gateFailed = false;
   try {
-    executableVersion = (await runDsh("version", ["--version"])).trim();
+    const reported = (await runDsh("version", ["--version"])).trim();
+    // The raw text is kept only for this comparison; every retained diagnostic is redacted.
+    executableVersion = redact(reported);
+    if (reported !== DSH_PIN.version) {
+      fail(1, `version:${redact(reported)}`);
+      gateFailed = true;
+    }
   } catch (error) {
     fail(1, `version:${error instanceof Error ? error.message : String(error)}`);
     gateFailed = true;
   }
   writeFileSync(join(outDir, "version.txt"), `${executableVersion}\n`);
-  if (!gateFailed && executableVersion !== DSH_PIN.version) {
-    fail(1, `version:${executableVersion}`);
-    gateFailed = true;
-  }
   if (gateFailed) return;
 
   // --- Test 2 and the inputs of 3/4/6: materialize the normative inputs, dump each profile twice --
-  await materializeConsoleProfile(home);
+  await materializeConsoleProfile(home, approvedHome);
   consoleFixtureEngines = readFixtureEngines(home);
   for (const profile of PROFILE_IDS) {
     const dump = await dumpProfile(profile);
@@ -869,15 +1000,16 @@ async function main(): Promise<void> {
   const finalPath = resolveGlobalPath();
   globalAfter = { path: finalPath, version: await versionOf(finalPath) };
   if (globalAfter.path !== globalBefore.path || globalAfter.version !== globalBefore.version) {
-    fail(1, `global-dsh-changed:${globalBefore.path}@${globalBefore.version}->${globalAfter.path}@${globalAfter.version}`);
+    fail(
+      1,
+      `global-dsh-changed:${globalBefore.path}@${redact(globalBefore.version)}->${globalAfter.path}@${redact(globalAfter.version)}`,
+    );
   }
 
   // Filesystem-only hygiene scan: after the last process, before the root is removed.
   if (!sameTree(preRealHome, snapshotTree(join(accountHome(), ".dsh")))) fail(1, "real-home-changed");
   if (!sameTree(preGlobalPackage, snapshotTree(globalPackageDir))) fail(1, "global-package-changed");
-  for (const pattern of CREDENTIAL_SHAPES) {
-    if (captured.some((text) => pattern.test(text))) fail(7, `credential-shaped-output:${String(pattern)}`);
-  }
+  if (credentialShapedOutput !== null) fail(7, `credential-shaped-output:${credentialShapedOutput}`);
   for (const name of ["DEEPSEEK_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY"]) {
     if (name in childEnv()) fail(7, `provider-key-in-child-env:${name}`);
   }
@@ -913,7 +1045,11 @@ function writeReport(): void {
     node: nodeVersion,
     executable,
     executableVersion,
-    global: { before: globalBefore, after: globalAfter },
+    // The fingerprint equality uses the raw version; every retained diagnostic is redacted.
+    global: {
+      before: { path: globalBefore.path, version: redact(globalBefore.version) },
+      after: { path: globalAfter.path, version: redact(globalAfter.version) },
+    },
     consoleSigninName,
     consoleFixtureEngines,
     cleanup: cleanup.cause === undefined ? { ok: cleanup.ok } : { ok: cleanup.ok, cause: cleanup.cause },
@@ -947,9 +1083,10 @@ try {
 
   let nodeReady = false;
   try {
-    nodeVersion = (await checkedTree(nodeBin, ["--version"], NODE_PROBE_MS)).stdout.trim();
-    nodeReady = satisfiesNodeRange(nodeVersion);
-    if (!nodeReady) fail(1, `node-out-of-range:${nodeVersion}`);
+    const reported = (await checkedTree(nodeBin, ["--version"], NODE_PROBE_MS)).stdout.trim();
+    nodeVersion = redact(reported);
+    nodeReady = satisfiesNodeRange(reported);
+    if (!nodeReady) fail(1, `node-out-of-range:${redact(reported)}`);
   } catch (error) {
     fail(1, `node-version-unavailable:${error instanceof Error ? error.message : String(error)}`);
   }

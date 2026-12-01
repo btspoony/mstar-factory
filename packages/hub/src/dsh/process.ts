@@ -46,6 +46,9 @@ export interface TreeChild {
   forceClose(graceMs?: number): void;
 }
 
+/** The shared bound on bytes retained from one supervised child. */
+export const OUTPUT_LIMIT_BYTES = 64 * 1024 * 1024;
+
 /** How long a terminated child may keep its stdio open before the exit is settled anyway. */
 const STDIO_DRAIN_MS = 250;
 /** A leader that exited on its own can still leave an escaped descendant holding its pipes. */
