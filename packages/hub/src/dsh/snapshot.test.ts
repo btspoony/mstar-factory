@@ -3,10 +3,15 @@ import { cpSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, rea
 import * as os from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { baselineViolations } from "./guard.ts";
 import { DSH_PIN } from "./pin.ts";
 import {
   acquireLock,
-  childState,
+  checkEvidenceDir,
+  clearEvidence,
+  evidenceLockPath,
+  materializeConsoleProfile,
+  TargetInvalidError,
   formatPublishResult,
   GENERATION_FILES,
   loadGeneration,
@@ -49,9 +54,6 @@ afterEach(() => {
   rmSync(lockRootDir, { recursive: true, force: true });
   if (previousLockDir === undefined) delete process.env["MSTAR_LOCK_DIR"];
   else process.env["MSTAR_LOCK_DIR"] = previousLockDir;
-  // The Phase 0 evidence lock lives in the OS temp directory, so it is removed explicitly.
-  rmSync(lockPath(base), { force: true });
-  rmSync(lockPath(join(base, "evidence")), { force: true });
   rmSync(base, { recursive: true, force: true });
 });
 
@@ -60,10 +62,55 @@ const generation = (tag: string): Generation =>
 
 const current = (name: (typeof GENERATION_FILES)[number]): string => readFileSync(join(base, "snapshots", name), "utf8");
 
-const pinned = (name: string): string =>
-  name === "sdk-closure.json"
-    ? JSON.stringify({ pin: DSH_PIN.version, rows: [] }, null, 2) + "\n"
-    : JSON.stringify({ $snapshot: { pin: DSH_PIN.version, profile: name }, config: [] }, null, 2) + "\n";
+/** A schema-valid candidate generation: the publication gate parses every candidate text. */
+const CANDIDATE_ROWS: Readonly<Record<"headless" | "sdk" | "console", readonly string[]>> = {
+  headless: [
+    "credentials",
+    "authorization",
+    "deepseek-account",
+    "agent-preset-registry",
+    "tool-bash",
+    "tool-pwsh",
+    "tool-fs",
+    "tool-fs-search",
+    "tool-subagent",
+    "tool-subagent-control",
+    "tool-subagent-fork",
+    "tool-workflow",
+  ],
+  sdk: [
+    "credentials",
+    "authorization",
+    "deepseek-account",
+    "agent-preset-registry",
+    "tool-bash",
+    "tool-pwsh",
+    "tool-fs",
+    "tool-fs-search",
+    "tool-subagent",
+    "tool-subagent-control",
+    "tool-subagent-fork",
+    "tool-workflow",
+    "sdk-app-startup",
+  ],
+  console: ["credentials", "authorization", "webserver", "deepseek-account", "factory-console-signin"],
+};
+
+const pinned = (name: string): string => {
+  if (name === "sdk-closure.json") {
+    return `${JSON.stringify(
+      { pin: DSH_PIN.version, rows: [{ id: "sdk-app-startup", disposition: "required-enabled", source: "A-11" }] },
+      null,
+      2,
+    )}\n`;
+  }
+  const profile = name.replace(/\.json$/, "") as "headless" | "sdk" | "console";
+  return `${JSON.stringify(
+    { $snapshot: { pin: DSH_PIN.version, profile }, config: CANDIDATE_ROWS[profile].map((id) => ({ id })) },
+    null,
+    2,
+  )}\n`;
+};
 
 /** An evidence directory: the report it carries, and the candidate files under `candidate/`. */
 function evidence(
@@ -323,7 +370,7 @@ describe("publishCandidate", () => {
       { report: { go: false, candidate: { complete: true } }, expected: /not go: true/ },
       { report: { go: true, candidate: { complete: false } }, expected: /complete candidate/ },
       { report: validReport, files: ["headless.json"], expected: /candidate holds headless\.json/ },
-      { report: validReport, pin: (name) => pinned(name).replace(DSH_PIN.version, "0.0.0"), expected: /carries pin 0\.0\.0/ },
+      { report: validReport, pin: (name) => pinned(name).replace(DSH_PIN.version, "0.0.0"), expected: /CANDIDATE_INVALID: SNAPSHOT_PIN_MISMATCH: .*carries pin 0\.0\.0/ },
     ];
     for (const item of cases) {
       rmSync(join(base, "evidence"), { recursive: true, force: true });
@@ -335,7 +382,7 @@ describe("publishCandidate", () => {
         dir = evidence(item.report, item.files ?? GENERATION_FILES, item.pin ?? pinned);
       }
 
-      const result = publishCandidate(dir, { base });
+      const result = publishCandidate(dir, { base, validateCandidate: () => [] });
 
       expect(result.ok).toBe(false);
       expect(result.ok === false && result.reason).toMatch(item.expected);
@@ -358,7 +405,7 @@ describe("publishCandidate", () => {
   it("publishes, consumes the pair, and refuses a replay", () => {
     const dir = evidence(validReport);
 
-    const first = publishCandidate(dir, { base });
+    const first = publishCandidate(dir, { base, validateCandidate: () => [] });
 
     expect(first).toEqual({ ok: true });
     expect(readdirSync(join(base, "snapshots")).sort()).toEqual(fourNames);
@@ -367,7 +414,7 @@ describe("publishCandidate", () => {
     expect(existsSync(join(dir, "candidate"))).toBe(false);
     expect(existsSync(join(dir, "candidate.published"))).toBe(true);
 
-    const replay = publishCandidate(dir, { base });
+    const replay = publishCandidate(dir, { base, validateCandidate: () => [] });
 
     expect(replay.ok).toBe(false);
     expect(replay.ok === false && replay.reason).toBe("PUBLISH_REFUSED: REPORT_CONSUMED");
@@ -485,7 +532,8 @@ describe("shared lock", () => {
         },
       }),
     ).toEqual({ released: false, reason: "RELEASE_FAILED: EACCES: permission denied" });
-    expect(existsSync(lockPath(base))).toBe(true);
+    expect(existsSync(lockPath(base))).toBe(false);
+    expect(existsSync(`${lockPath(base)}.releasing`)).toBe(true);
   });
 
   it("reports an externally removed lock as already gone", () => {
@@ -513,6 +561,7 @@ describe("shared lock", () => {
 
     const result = publishCandidate(dir, {
       base,
+      validateCandidate: () => [],
       io: {
         rename: (from: string, to: string): void => {
           if (to.endsWith("candidate.publishing")) {
@@ -534,6 +583,7 @@ describe("shared lock", () => {
 
     const result = publishCandidate(dir, {
       base,
+      validateCandidate: () => [],
       lock: {
         rm: () => {
           throw new Error("EACCES: permission denied");
@@ -543,7 +593,8 @@ describe("shared lock", () => {
 
     expect(result).toEqual({ ok: true, lockWarning: "LOCK_RELEASE_FAILED: RELEASE_FAILED: EACCES: permission denied" });
     expect(formatPublishResult(result)).toEqual(["WARN: LOCK_RELEASE_FAILED: RELEASE_FAILED: EACCES: permission denied"]);
-    expect(existsSync(lockPath(dir))).toBe(true);
+    expect(existsSync(lockPath(dir))).toBe(false);
+    expect(existsSync(`${lockPath(dir)}.releasing`)).toBe(true);
   });
 
   it("keeps a refused publish reason and appends the lock warning last", () => {
@@ -586,6 +637,7 @@ describe("publishCandidate consumption", () => {
 
     const result = publishCandidate(dir, {
       base,
+      validateCandidate: () => [],
       io: {
         rename: (from: string, to: string): void => {
           if (to.endsWith("phase0-report.json.publishing")) throw new Error("EBUSY");
@@ -608,6 +660,7 @@ describe("publishCandidate consumption", () => {
 
     const result = publishCandidate(dir, {
       base,
+      validateCandidate: () => [],
       io: ioFailing((from, to) => from === "snapshots.staging" && to === "snapshots"),
     });
 
@@ -623,6 +676,7 @@ describe("publishCandidate consumption", () => {
 
     const result = publishCandidate(dir, {
       base,
+      validateCandidate: () => [],
       io: {
         rename: (from: string, to: string): void => {
           if (to.endsWith("phase0-report.json.published")) throw new Error("EIO");
@@ -636,7 +690,7 @@ describe("publishCandidate consumption", () => {
     expect(existsSync(join(dir, "phase0-report.json"))).toBe(false);
     expect(existsSync(join(dir, "phase0-report.json.publishing"))).toBe(true);
 
-    expect(publishCandidate(dir, { base })).toEqual({ ok: false, reason: "PUBLISH_REFUSED: REPORT_CONSUMED" });
+    expect(publishCandidate(dir, { base, validateCandidate: () => [] })).toEqual({ ok: false, reason: "PUBLISH_REFUSED: REPORT_CONSUMED" });
   });
 });
 
@@ -661,21 +715,6 @@ describe("formatPublishResult", () => {
       }),
     ).toEqual(["RENAME_FAILED: EIO", "WARN: STAGING_CLEANUP_FAILED: EBUSY", "WARN: LOCK_RELEASE_FAILED: NOT_OWNER"]);
     expect(formatPublishResult({ ok: true, lockWarning: "LOCK_RELEASE_FAILED: NOT_OWNER" })).toEqual(["WARN: LOCK_RELEASE_FAILED: NOT_OWNER"]);
-  });
-});
-
-describe("childState", () => {
-  it("treats only ESRCH as gone", () => {
-    const throwing = (code: string) => () => {
-      const error = new Error(code);
-      Object.assign(error, { code });
-      throw error;
-    };
-
-    expect(childState(7411, throwing("ESRCH"))).toBe("gone");
-    expect(childState(7411, throwing("EPERM"))).toBe("unverified");
-    expect(childState(7411, throwing("EINVAL"))).toBe("unverified");
-    expect(childState(7411, () => true)).toBe("alive");
   });
 });
 
@@ -1123,5 +1162,269 @@ describe("snapshots lock", () => {
     // The isolated root is removed only after the foreign lock was asserted intact.
     rmSync(root, { recursive: true, force: true });
     expect(existsSync(path)).toBe(false);
+  });
+});
+
+describe("evidence lock identity", () => {
+  it("keys one slot across aliases, symlinks, a trailing slash and before creation", () => {
+    const root = lockDir();
+    const dir = join(base, "evidence");
+    const before = evidenceLockPath(dir, root);
+
+    expect(evidenceLockPath(dir, root)).toBe(before);
+    mkdirSync(dir);
+    expect(evidenceLockPath(dir, root)).toBe(before);
+    expect(evidenceLockPath(`${dir}/`, root)).toBe(before);
+
+    const aliasParent = join(base, "alias-parent");
+    symlinkSync(base, aliasParent);
+    expect(evidenceLockPath(join(aliasParent, "evidence"), root)).toBe(before);
+
+    const link = join(base, "link");
+    symlinkSync(dir, link);
+    expect(evidenceLockPath(link, root)).toBe(before);
+
+    mkdirSync(join(base, "other"));
+    expect(evidenceLockPath(join(base, "other"), root)).not.toBe(before);
+  });
+
+  it("resolves through the nearest existing ancestor and keeps the key after creation", () => {
+    const root = lockDir();
+    const deep = join(base, "a", "b", "c");
+
+    const before = evidenceLockPath(deep, root);
+    mkdirSync(deep, { recursive: true });
+
+    expect(evidenceLockPath(deep, root)).toBe(before);
+  });
+
+  it("prints one path in processes with different TMPDIR and HOME", () => {
+    const dir = join(base, "evidence");
+    mkdirSync(dir);
+    const script = `import { evidenceLockPath } from ${JSON.stringify(new URL("./snapshot.ts", import.meta.url).href)}; process.stdout.write(evidenceLockPath(${JSON.stringify(dir)}));`;
+    const env = (tmp: string, home: string): NodeJS.ProcessEnv => ({
+      ...process.env,
+      MSTAR_LOCK_DIR: lockRootDir,
+      TMPDIR: tmp,
+      HOME: home,
+    });
+
+    const first = execFileSync(process.execPath, ["--input-type=module", "-e", script], { env: env(lockDir(), lockDir()), encoding: "utf8" });
+    const second = execFileSync(process.execPath, ["--input-type=module", "-e", script], { env: env(lockDir(), lockDir()), encoding: "utf8" });
+
+    expect(first).toBe(second);
+    expect(first.startsWith(lockRootDir)).toBe(true);
+  });
+
+  it("refuses an unresolvable lock root with no directory created", async () => {
+    const previous = process.env["MSTAR_LOCK_DIR"];
+    delete process.env["MSTAR_LOCK_DIR"];
+    vi.resetModules();
+    vi.doMock("node:os", async (importOriginal) => ({
+      ...(await importOriginal<typeof os>()),
+      userInfo: () => {
+        throw new Error("no user");
+      },
+    }));
+    try {
+      const fresh = await import("./snapshot.ts");
+      const dir = join(base, "evidence");
+
+      expect(fresh.acquireLock(dir, "validate")).toEqual({
+        ok: false,
+        reason: expect.stringMatching(/^VALIDATION_REFUSED: LOCK_ROOT_UNRESOLVED: /),
+      });
+      expect(existsSync(dir)).toBe(false);
+    } finally {
+      vi.doUnmock("node:os");
+      vi.resetModules();
+      if (previous !== undefined) process.env["MSTAR_LOCK_DIR"] = previous;
+    }
+  });
+});
+
+describe("rename-to-releasing", () => {
+  it("leaves no .releasing file after a successful release", () => {
+    const lock = acquireLock(base, "validate");
+    expect(lock.ok).toBe(true);
+    if (!lock.ok) return;
+
+    expect(releaseLock(lock.owner)).toEqual({ released: true });
+    expect(existsSync(lockPath(base))).toBe(false);
+    expect(existsSync(`${lockPath(base)}.releasing`)).toBe(false);
+  });
+
+  it("moves a foreign owner back to the lock path and reports NOT_OWNER", () => {
+    const lock = acquireLock(base, "validate");
+    expect(lock.ok).toBe(true);
+    if (!lock.ok) return;
+    let reads = 0;
+    const path = lockPath(base);
+    const actual = readFileSync(path, "utf8");
+
+    const result = releaseLock(lock.owner, {
+      readLock: () => {
+        reads++;
+        return reads === 1 ? actual : JSON.stringify({ kind: "validate", pid: process.pid, owner: "foreign" });
+      },
+    });
+
+    expect(result).toEqual({ released: false, reason: "NOT_OWNER" });
+    expect(existsSync(path)).toBe(true);
+    expect(readFileSync(path, "utf8")).toBe(actual);
+    expect(existsSync(`${path}.releasing`)).toBe(false);
+  });
+
+  it("never lets a pre-existing foreign .releasing file block acquisition", () => {
+    writeFileSync(`${lockPath(base)}.releasing`, "foreign");
+
+    const lock = acquireLock(base, "validate");
+
+    expect(lock.ok).toBe(true);
+    if (lock.ok) expect(releaseLock(lock.owner)).toEqual({ released: true });
+  });
+});
+
+describe("evidence ownership", () => {
+  it("removes exactly the owned names and preserves unrelated entries", () => {
+    const dir = join(base, "evidence");
+    mkdirSync(dir);
+    writeFileSync(join(dir, "operator-notes.txt"), "notes");
+    mkdirSync(join(dir, "screenshots"));
+    writeFileSync(join(dir, "screenshots", "one.png"), "png");
+    writeFileSync(join(dir, "phase0-report.json"), "{}");
+    writeFileSync(join(dir, "version.txt"), "v");
+    mkdirSync(join(dir, "candidate"));
+    writeFileSync(join(dir, "control-x.json"), "[]");
+
+    clearEvidence(dir);
+
+    expect(readFileSync(join(dir, "operator-notes.txt"), "utf8")).toBe("notes");
+    expect(readFileSync(join(dir, "screenshots", "one.png"), "utf8")).toBe("png");
+    for (const name of ["phase0-report.json", "version.txt", "candidate", "control-x.json"]) {
+      expect(existsSync(join(dir, name))).toBe(false);
+    }
+  });
+
+  it("refuses an owned name of the wrong type without touching a byte", () => {
+    const dir = join(base, "evidence");
+    mkdirSync(dir);
+    writeFileSync(join(dir, "phase0-report.json"), '{"go":true}');
+    writeFileSync(join(dir, "candidate"), "not a directory");
+
+    expect(checkEvidenceDir(dir)).toEqual({ ok: false, cause: "candidate" });
+    expect(readFileSync(join(dir, "phase0-report.json"), "utf8")).toBe('{"go":true}');
+    expect(readdirSync(dir).sort()).toEqual(["candidate", "phase0-report.json"]);
+  });
+
+  it("refuses a regular file at the evidence path", () => {
+    const file = join(base, "evidence-file");
+    writeFileSync(file, "keep");
+
+    expect(checkEvidenceDir(file).ok).toBe(false);
+    expect(readFileSync(file, "utf8")).toBe("keep");
+  });
+
+  it("accepts an absent path and a compatible directory", () => {
+    expect(checkEvidenceDir(join(base, "absent"))).toEqual({ ok: true });
+    const dir = join(base, "evidence");
+    mkdirSync(dir);
+    writeFileSync(join(dir, "phase0-report.json"), "{}");
+    mkdirSync(join(dir, "candidate"));
+
+    expect(checkEvidenceDir(dir)).toEqual({ ok: true });
+  });
+});
+
+describe("publishCandidate candidate validation", () => {
+  it("refuses without a validator and touches nothing", () => {
+    const dir = evidence(validReport);
+
+    const result = publishCandidate(dir, { base });
+
+    expect(result).toEqual({ ok: false, reason: "PUBLISH_REFUSED: CANDIDATE_VALIDATOR_MISSING" });
+    expect(existsSync(join(base, "snapshots"))).toBe(false);
+    expect(existsSync(join(dir, "candidate"))).toBe(true);
+    expect(existsSync(join(dir, "phase0-report.json"))).toBe(true);
+  });
+
+  it("refuses a baseline the guard would reject and leaves the pair intact", () => {
+    const consoleWithPort = `${JSON.stringify(
+      {
+        $snapshot: { pin: DSH_PIN.version, profile: "console" },
+        config: CANDIDATE_ROWS.console.map((id) => (id === "webserver" ? { id, config: { host: "127.0.0.1", port: 4173 } } : { id })),
+      },
+      null,
+      2,
+    )}\n`;
+    const dir = evidence(validReport, GENERATION_FILES, (name) => (name === "console.json" ? consoleWithPort : pinned(name)));
+
+    const result = publishCandidate(dir, {
+      base,
+      validateCandidate: (generation) =>
+        baselineViolations(generation, ["console"]).map((violation) =>
+          violation.kind === "boundary" ? `${violation.profile}:${violation.rule}:${violation.row ?? "-"}:${violation.message}` : "unexpected",
+        ),
+    });
+
+    expect(result.ok).toBe(false);
+    expect(result.ok === false && result.reason).toMatch(
+      /^PUBLISH_REFUSED: CANDIDATE_BASELINE_INVALID: console:console-loopback-host:webserver:/,
+    );
+    expect(existsSync(join(dir, "candidate"))).toBe(true);
+    expect(existsSync(join(base, "snapshots"))).toBe(false);
+  });
+
+  it("refuses a malformed candidate as CANDIDATE_INVALID", () => {
+    const dir = evidence(validReport, GENERATION_FILES, (name) => (name === "sdk-closure.json" ? "{not json" : pinned(name)));
+
+    const result = publishCandidate(dir, { base, validateCandidate: () => [] });
+
+    expect(result.ok).toBe(false);
+    expect(result.ok === false && result.reason).toMatch(/^PUBLISH_REFUSED: CANDIDATE_INVALID: SNAPSHOTS_INVALID: /);
+  });
+
+  it("reads each candidate name exactly once", () => {
+    const dir = evidence(validReport);
+    const reads: string[] = [];
+
+    const result = publishCandidate(dir, {
+      base,
+      validateCandidate: () => [],
+      io: {
+        readFile: (path) => {
+          reads.push(path.replace(/^.*\//, ""));
+          return readFileSync(path, "utf8");
+        },
+      },
+    });
+
+    expect(result).toEqual({ ok: true });
+    expect(reads.sort()).toEqual(fourNames);
+  });
+});
+
+describe("materializeConsoleProfile", () => {
+  it("writes the pin into the copied fixture engines", async () => {
+    const home = join(base, "home");
+    mkdirSync(home);
+
+    await materializeConsoleProfile(home);
+
+    const document = JSON.parse(readFileSync(join(home, "profiles", "factory-console", "signin", "package.json"), "utf8")) as {
+      engines: { dsh: string };
+    };
+    expect(document.engines.dsh).toBe(DSH_PIN.version);
+  });
+
+  it("refuses a profiles symlink outside the home and writes nothing there", async () => {
+    const home = join(base, "home");
+    const outside = join(base, "outside");
+    mkdirSync(home);
+    mkdirSync(outside);
+    symlinkSync(outside, join(home, "profiles"));
+
+    await expect(materializeConsoleProfile(home)).rejects.toBeInstanceOf(TargetInvalidError);
+    expect(existsSync(join(outside, "factory-console"))).toBe(false);
   });
 });

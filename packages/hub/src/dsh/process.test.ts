@@ -1,0 +1,236 @@
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { spawn } from "node:child_process";
+import { afterEach, describe, expect, it } from "vitest";
+import { awaitExit, awaitTreeGone, launchTree, terminateTree, treeState, type TreeChild } from "./process.ts";
+
+const created: string[] = [];
+const tracked: number[] = [];
+
+function directory(prefix: string): string {
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  created.push(dir);
+  return dir;
+}
+
+function script(dir: string, name: string, source: string): string {
+  const file = join(dir, name);
+  writeFileSync(file, source);
+  return file;
+}
+
+/** The descendant pid the leader recorded; polling because the write follows the spawn. */
+async function recorded(file: string): Promise<number> {
+  const deadline = Date.now() + 5_000;
+  for (;;) {
+    try {
+      const text = readFileSync(file, "utf8").trim();
+      if (text.length > 0) return Number(text);
+    } catch {
+      // Not written yet.
+    }
+    if (Date.now() >= deadline) throw new Error(`no pid recorded in ${file}`);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+}
+
+function alive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** Bounded poll for ESRCH, because a killed process is briefly still a zombie. */
+async function awaitDead(pid: number): Promise<boolean> {
+  const deadline = Date.now() + 2_000;
+  for (;;) {
+    if (!alive(pid)) return true;
+    if (Date.now() >= deadline) return false;
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+}
+
+async function waitForFile(file: string): Promise<void> {
+  const deadline = Date.now() + 5_000;
+  for (;;) {
+    try {
+      readFileSync(file);
+      return;
+    } catch {
+      if (Date.now() >= deadline) throw new Error(`no file at ${file}`);
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+  }
+}
+
+afterEach(() => {
+  for (const pid of tracked.splice(0)) {
+    try {
+      process.kill(pid, "SIGKILL");
+    } catch {
+      // Already gone.
+    }
+  }
+  for (const dir of created.splice(0)) rmSync(dir, { recursive: true, force: true });
+});
+
+/** A leader that spawns one long-lived descendant in its own group and records that pid. */
+const LEADER_WITH_DESCENDANT = `
+const { spawn } = require("node:child_process");
+const { writeFileSync } = require("node:fs");
+const descendant = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
+writeFileSync(process.argv[2], String(descendant.pid));
+setInterval(() => {}, 1000);
+`;
+
+describe("process-tree supervision", () => {
+  it("reaps a descendant with the group on SIGKILL", async () => {
+    const dir = directory("dsh-tree-");
+    const pidFile = join(dir, "descendant.pid");
+    const leader = script(dir, "leader.cjs", LEADER_WITH_DESCENDANT);
+    const child = launchTree(process.execPath, [leader, pidFile], { deadlineMs: 60_000 });
+    const descendantPid = await recorded(pidFile);
+    tracked.push(descendantPid);
+
+    terminateTree(child, "SIGKILL");
+    await child.exited;
+
+    expect(await awaitTreeGone(child.pid)).toBe("gone");
+    expect(await awaitDead(descendantPid)).toBe(true);
+  });
+
+  it("leaves the descendant alive without a group (the negative control)", async () => {
+    const dir = directory("dsh-tree-");
+    const pidFile = join(dir, "descendant.pid");
+    const leader = script(dir, "leader.cjs", LEADER_WITH_DESCENDANT);
+    const child = spawn(process.execPath, [leader, pidFile], { stdio: "ignore" });
+    const descendantPid = await recorded(pidFile);
+    tracked.push(descendantPid);
+
+    expect(child.pid).toBeDefined();
+    const exited = new Promise((resolve) => child.once("exit", resolve));
+    process.kill(child.pid as number, "SIGKILL");
+    await exited;
+
+    // The group is what reaps it: without one, the orphan keeps running until this test kills it.
+    expect(alive(descendantPid)).toBe(true);
+    process.kill(descendantPid, "SIGKILL");
+    expect(await awaitDead(descendantPid)).toBe(true);
+  });
+
+  it("reports a group alive after its leader exits, until the group is terminated", async () => {
+    const dir = directory("dsh-tree-");
+    const pidFile = join(dir, "descendant.pid");
+    const leader = script(
+      dir,
+      "leader.cjs",
+      `
+const { spawn } = require("node:child_process");
+const { writeFileSync } = require("node:fs");
+const descendant = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
+descendant.unref();
+writeFileSync(process.argv[2], String(descendant.pid));
+`,
+    );
+    const child = launchTree(process.execPath, [leader, pidFile], { deadlineMs: 60_000 });
+    const descendantPid = await recorded(pidFile);
+    tracked.push(descendantPid);
+    await child.exited;
+
+    expect(treeState(child.pid)).toBe("alive");
+
+    terminateTree(child, "SIGKILL");
+    expect(await awaitTreeGone(child.pid)).toBe("gone");
+    expect(alive(descendantPid)).toBe(false);
+  });
+
+  it("fires the deadline and leaves no group", async () => {
+    const dir = directory("dsh-tree-");
+    const leader = script(dir, "leader.cjs", "setInterval(() => {}, 1000);");
+    const child = launchTree(process.execPath, [leader], { deadlineMs: 100 });
+    tracked.push(child.pid);
+
+    await child.exited;
+
+    expect(child.deadline.expired).toBe(true);
+    expect(await awaitTreeGone(child.pid)).toBe("gone");
+  });
+
+  it("keeps a SIGTERM-ignoring descendant alive until SIGKILL", async () => {
+    const dir = directory("dsh-tree-");
+    const pidFile = join(dir, "descendant.pid");
+    const readyFile = join(dir, "descendant.ready");
+    const leader = script(
+      dir,
+      "leader.cjs",
+      `
+const { spawn } = require("node:child_process");
+const { writeFileSync } = require("node:fs");
+const descendant = spawn(
+  process.execPath,
+  [
+    "-e",
+    "process.on('SIGTERM', () => {}); require('node:fs').writeFileSync(process.argv[1], '1'); setInterval(() => {}, 1000)",
+    process.argv[3],
+  ],
+  { stdio: "ignore" },
+);
+writeFileSync(process.argv[2], String(descendant.pid));
+setInterval(() => {}, 1000);
+`,
+    );
+    const child = launchTree(process.execPath, [leader, pidFile, readyFile], { deadlineMs: 60_000 });
+    const descendantPid = await recorded(pidFile);
+    tracked.push(descendantPid);
+    await waitForFile(readyFile);
+
+    terminateTree(child, "SIGTERM");
+    await child.exited;
+    expect(await awaitTreeGone(child.pid, { timeoutMs: 300 })).toBe("alive");
+
+    terminateTree(child, "SIGKILL");
+    expect(await awaitTreeGone(child.pid)).toBe("gone");
+    expect(await awaitDead(descendantPid)).toBe(true);
+  });
+
+  it("uses taskkill /T /F and never a negative pid on win32", async () => {
+    const commands: string[][] = [];
+    const kills: number[] = [];
+    const child = { pid: 4321 } as TreeChild;
+
+    terminateTree(child, "SIGKILL", {
+      platform: "win32",
+      kill: (pid) => {
+        kills.push(pid);
+        return true;
+      },
+      taskkill: (args) => commands.push([...args]),
+    });
+
+    expect(commands).toEqual([["/PID", "4321", "/T", "/F"]]);
+    expect(kills).toEqual([]);
+  });
+
+  it("settles the exit wait within its grace plus kill bound when the child never exits", async () => {
+    const never: TreeChild = {
+      pid: 999_998,
+      exited: new Promise(() => undefined),
+      deadline: { expired: false },
+      spawnError: undefined,
+      stdout: null,
+      stderr: null,
+      stdin: null,
+      terminate: () => undefined,
+    } as unknown as TreeChild;
+    const started = Date.now();
+
+    const result = await awaitExit(never, { exitMs: 50, killMs: 50 }, { platform: "win32", taskkill: () => undefined });
+
+    expect(result).toEqual({ code: null, signal: null, escalated: true });
+    expect(Date.now() - started).toBeLessThan(1_000);
+  });
+});

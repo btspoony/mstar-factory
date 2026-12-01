@@ -1,6 +1,7 @@
 import { isAbsolute } from "node:path";
 import { assertDsh, type GuardReport, type GuardViolation } from "./guard.ts";
 import { PROFILE_IDS, type DshTarget, type ProfileId } from "./pin.ts";
+import { redact } from "./redact.ts";
 
 export type Output = (text: string) => void;
 
@@ -149,7 +150,25 @@ export async function dshAssertCommand(
   }
 
   const target: DshTarget = node === undefined ? { executable, dshHome } : { executable, dshHome, node };
-  const report = await assert(target, profiles === undefined ? {} : { profiles });
-  out(parsed.flags.has("--json") ? `${JSON.stringify(report)}\n` : human(report));
+  let report: GuardReport;
+  try {
+    report = await assert(target, profiles === undefined ? {} : { profiles });
+  } catch (error) {
+    // One report on every path: a rejected assert is still a launch/ASSERT_FAILED result, never a stack.
+    report = {
+      ok: false,
+      version: null,
+      profiles: [],
+      violations: [
+        {
+          kind: "launch",
+          stage: "version",
+          code: "ASSERT_FAILED",
+          message: `ASSERT_FAILED: ${error instanceof Error ? error.message : String(error)}`,
+        },
+      ],
+    };
+  }
+  out(redact(parsed.flags.has("--json") ? `${JSON.stringify(report)}\n` : human(report)));
   return report.ok ? 0 : 1;
 }

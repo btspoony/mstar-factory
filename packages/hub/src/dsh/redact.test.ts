@@ -1,0 +1,78 @@
+import { randomBytes } from "node:crypto";
+import { describe, expect, it } from "vitest";
+import { DSH_PIN } from "./pin.ts";
+import { redact, redactValue } from "./redact.ts";
+
+const SHAPES: readonly { readonly name: string; readonly sentinel: string }[] = [
+  { name: "sk- key", sentinel: `sk-${"A".repeat(24)}` },
+  { name: "bearer token", sentinel: `Bearer ${"b".repeat(24)}` },
+  { name: "hub token shape", sentinel: randomBytes(32).toString("base64url") },
+  {
+    name: "PEM block",
+    sentinel: `-----BEGIN RSA PRIVATE KEY-----\n${randomBytes(32).toString("base64")}\n-----END RSA PRIVATE KEY-----`,
+  },
+  { name: "secret pair", sentinel: `"apiKey": "sentinel-value-0123456789"` },
+];
+
+const PRESERVED: readonly string[] = [
+  "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  DSH_PIN.version,
+  "factory-console-signin",
+  "/a/b/c",
+  "EXIT_NONZERO",
+  "row authorization is disabled",
+  '"authorization":{"disabled":true}',
+  "apiKeyEnv: PATH",
+];
+
+describe("redact", () => {
+  it.each(SHAPES)("replaces the $name alone", ({ sentinel }) => {
+    const output = redact(sentinel);
+
+    expect(output).toContain("[redacted]");
+    expect(output).not.toContain(sentinel);
+  });
+
+  it.each(SHAPES)("replaces the $name inside a longer line", ({ sentinel }) => {
+    const output = redact(`prefix ${sentinel} suffix`);
+
+    expect(output).toContain("[redacted]");
+    expect(output).not.toContain(sentinel);
+    expect(output).toContain("prefix");
+    expect(output).toContain("suffix");
+  });
+
+  it.each(PRESERVED)("preserves %s", (value) => {
+    expect(redact(value)).toBe(value);
+  });
+
+  it("keeps the key name of a secret pair so the line stays readable", () => {
+    expect(redact(`"apiKey": "sentinel-value-0123456789"`)).toBe('"apiKey": "[redacted]"');
+  });
+
+  it("redacts every shape in one text", () => {
+    const text = SHAPES.map((shape) => shape.sentinel).join(" | ");
+
+    const output = redact(text);
+
+    for (const shape of SHAPES) expect(output).not.toContain(shape.sentinel);
+    expect(output.match(/\[redacted\]/g)?.length).toBeGreaterThanOrEqual(SHAPES.length);
+  });
+});
+
+describe("redactValue", () => {
+  it("reaches strings nested in arrays and objects", () => {
+    const sentinel = `sk-${"C".repeat(24)}`;
+
+    const output = redactValue({ rows: [{ id: "tool-bash", note: `value ${sentinel}` }], list: [sentinel, 7, true, null] });
+
+    expect(JSON.stringify(output)).not.toContain(sentinel);
+    expect(output).toEqual({ rows: [{ id: "tool-bash", note: "value [redacted]" }], list: ["[redacted]", 7, true, null] });
+  });
+
+  it("leaves non-string values alone", () => {
+    expect(redactValue(42)).toBe(42);
+    expect(redactValue(true)).toBe(true);
+    expect(redactValue(null)).toBeNull();
+  });
+});

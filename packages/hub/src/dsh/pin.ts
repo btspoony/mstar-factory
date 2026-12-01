@@ -7,6 +7,50 @@ export const DSH_PIN = {
   nodeRange: "^24.22.3 || >=26.13.1",
 } as const;
 
+/**
+ * Evaluates the `^X.Y.Z` and `>=X.Y.Z` alternatives of `range` on the numeric tuple; any other
+ * syntax is unsupported rather than silently ignored.
+ */
+export function satisfiesNodeRange(version: string, range: string = DSH_PIN.nodeRange): boolean {
+  const tuple = parseTuple(version.replace(/^v/, ""));
+  if (tuple === null) return false;
+  for (const alternative of range.split("||").map((part) => part.trim())) {
+    const caret = /^\^(\d+)\.(\d+)\.(\d+)$/.exec(alternative);
+    if (caret !== null) {
+      const floor = tupleOf(caret);
+      const ceiling = [floor[0] + 1, 0, 0] as const;
+      if (compareTuples(tuple, floor) >= 0 && compareTuples(tuple, ceiling) < 0) return true;
+      continue;
+    }
+    const atLeast = /^>=(\d+)\.(\d+)\.(\d+)$/.exec(alternative);
+    if (atLeast !== null) {
+      if (compareTuples(tuple, tupleOf(atLeast)) >= 0) return true;
+      continue;
+    }
+    throw new Error(`NODE_RANGE_UNSUPPORTED: ${range}`);
+  }
+  return false;
+}
+
+type Tuple = readonly [number, number, number];
+
+function parseTuple(version: string): Tuple | null {
+  const match = /^(\d+)\.(\d+)\.(\d+)$/.exec(version);
+  return match === null ? null : tupleOf(match);
+}
+
+function tupleOf(match: RegExpExecArray): Tuple {
+  return [Number(match[1]), Number(match[2]), Number(match[3])];
+}
+
+function compareTuples(left: Tuple, right: Tuple): number {
+  for (let index = 0; index < 3; index += 1) {
+    const difference = (left[index] ?? 0) - (right[index] ?? 0);
+    if (difference !== 0) return difference;
+  }
+  return 0;
+}
+
 /** The guard's profile ids; each one has its own snapshot. */
 export const PROFILE_IDS = ["headless", "sdk", "console"] as const;
 
@@ -21,5 +65,11 @@ export interface DshTarget {
   readonly dshHome: string;
 }
 
-/** `run` is the process seam: `run(stage, args) → stdout`. Production uses `execFile` with the minimal environment. */
-export type RunDsh = (stage: "version" | "dump", args: readonly string[]) => Promise<string>;
+/** A finished stage: its output and, when a group outlived it, that disposition. */
+export interface RunOutput {
+  readonly stdout: string;
+  readonly descendants?: "alive" | "unverified";
+}
+
+/** `run` is the process seam: `run(stage, args) → stdout`. Production uses `launchTree` with the minimal environment. */
+export type RunDsh = (stage: "version" | "dump", args: readonly string[]) => Promise<string | RunOutput>;
