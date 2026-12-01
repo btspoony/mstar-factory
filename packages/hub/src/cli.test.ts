@@ -124,6 +124,32 @@ describe("hub cli", () => {
     expect(listed["pending"]).toEqual([]);
   });
 
+  it("fails a factory whose charter file cannot be read, without reaching the Hub", async () => {
+    const port = await startHub();
+    const fetchSpy = vi.spyOn(globalThis, "fetch");
+
+    try {
+      const refused = await run([
+        "factory",
+        "create",
+        "acme",
+        "--charter",
+        join(tmpdir(), "mstar-cli-no-such-charter.md"),
+        "--port",
+        String(port),
+      ]);
+
+      expect(refused.code).toBe(1);
+      expect(errorCodeOf(refused.body)).toBe("CHARTER_UNREADABLE");
+      expect(fetchSpy).not.toHaveBeenCalled();
+
+      const status = await run(["status", "--port", String(port)]);
+      expect(record(status.body)["factories"]).toEqual([]);
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
+
   it("creates a cell from a charter file and prints the READY cell", async () => {
     const port = await startHub();
     const repo = await newRepo();

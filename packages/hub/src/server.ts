@@ -6,20 +6,18 @@ import {
   createFactory,
   err,
   factoryId,
+  landCell,
   ok,
   type Cell,
   type DomainError,
   type DomainErrorCode,
   type Factory,
-  type Result,
-} from "@mstar-factory/node";
-import {
-  landCell,
   type FailedLanding,
   type LandInput,
   type LandResult,
-} from "@mstar-factory/node/src/workspace/land.js";
-import type { LeaseDb } from "@mstar-factory/node/src/workspace/lease.js";
+  type LeaseDb,
+  type Result,
+} from "@mstar-factory/node";
 import type { Bus } from "./bus.js";
 import type { Store } from "./store.js";
 
@@ -158,9 +156,12 @@ function stringField(body: Record<string, unknown>, field: string): Result<strin
     : err("CHARTER_INVALID", `${field} must be a string`, { field });
 }
 
-function optionalString(body: Record<string, unknown>, field: string): string | undefined {
+function optionalString(body: Record<string, unknown>, field: string): Result<string | undefined> {
   const value = body[field];
-  return typeof value === "string" ? value : undefined;
+  if (value === undefined) return ok(undefined);
+  return typeof value === "string"
+    ? ok(value)
+    : err("CHARTER_INVALID", `${field} must be a string`, { field });
 }
 
 /** A port slice is both fields or neither; a present-but-invalid or lone field is never coerced. */
@@ -353,9 +354,11 @@ async function handle(
     if (!name.ok) return fail(res, name.error);
 
     const charterPath = optionalString(body.value, "charterPath");
+    if (!charterPath.ok) return fail(res, charterPath.error);
+
     const created = createFactory({
       name: name.value,
-      ...(charterPath === undefined ? {} : { charterPath }),
+      ...(charterPath.value === undefined ? {} : { charterPath: charterPath.value }),
     });
     if (!created.ok) return fail(res, created.error);
 

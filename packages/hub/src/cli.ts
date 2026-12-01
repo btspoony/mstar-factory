@@ -160,9 +160,22 @@ export async function cli(
 
   if (name === "factory create" && target !== undefined) {
     const charterPath = flag(parsed, "--charter");
+    if (charterPath === undefined) {
+      return request(out, port, "POST", "/factories", { name: target });
+    }
+
+    // Same contract as `cell create`: a charter the caller cannot read never reaches the Hub.
+    try {
+      await readFile(charterPath, "utf8");
+    } catch (cause) {
+      return emit(out, {
+        error: { code: "CHARTER_UNREADABLE", message: String(cause), details: { path: charterPath } },
+      });
+    }
+
     return request(out, port, "POST", "/factories", {
       name: target,
-      ...(charterPath === undefined ? {} : { charterPath }),
+      charterPath: resolve(charterPath),
     });
   }
 
