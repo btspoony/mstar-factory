@@ -208,6 +208,37 @@ function closeCode(socket: WebSocket): Promise<number> {
   return new Promise((settle) => socket.once("close", (code) => settle(code)));
 }
 
+/**
+ * A raw peer that completes the upgrade and then stops reading: it never answers a close frame,
+ * so only the server's terminate can end it. Resolves once the 101 response arrived.
+ */
+function pausedUpgrade(server: ServerHandle): Promise<{ readonly socket: Socket; readonly closed: Promise<void> }> {
+  const socket = new Socket();
+  const closed = new Promise<void>((settle) => socket.once("close", () => settle()));
+  return new Promise((settle, fail) => {
+    socket.once("error", fail);
+    socket.once("data", () => {
+      socket.pause();
+      settle({ socket, closed });
+    });
+    socket.connect(server.port, "127.0.0.1", () => {
+      socket.write(
+        [
+          "GET /ws/hub/summary HTTP/1.1",
+          `Host: 127.0.0.1:${server.port}`,
+          "Upgrade: websocket",
+          "Connection: Upgrade",
+          "Sec-WebSocket-Version: 13",
+          "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==",
+          `Authorization: Bearer ${TEST_TOKEN}`,
+          "",
+          "",
+        ].join("\r\n"),
+      );
+    });
+  });
+}
+
 /** A bus whose `onAny` records subscriptions, so a test can see the transport's listener go. */
 function observedBus(): { bus: Bus; live: () => number } {
   const base = createBus();
@@ -1354,6 +1385,59 @@ describe("hub websocket shutdown", () => {
     await server.close(true);
 
     expect(await code).toBe(1006);
+  });
+
+  it("retires a paused subscriber when its write crosses the fan-out bound", async () => {
+    const observed = observedBus();
+    const { server, deps } = await startHub(0, undefined, {
+      bus: observed.bus,
+      maxBufferedBytes: 64 * 1024,
+      closeGraceMs: 200,
+    });
+    const peer = await pausedUpgrade(server);
+    const send = vi.spyOn(WebSocket.prototype, "send");
+    const close = vi.spyOn(WebSocket.prototype, "close");
+    const event: BusEvent = {
+      type: "factory.created",
+      factory: {
+        id: factoryId("f-1"),
+        name: "x".repeat(4 * 1024 * 1024),
+        charterPath: null,
+        runState: "running",
+      },
+    };
+
+    try {
+      deps.bus.emit(event);
+      // The crossing write is the peer's last: the second event is never sent.
+      deps.bus.emit(event);
+
+      await vi.waitFor(() => expect(close).toHaveBeenCalledWith(1008));
+      expect(send).toHaveBeenCalledTimes(1);
+    } finally {
+      send.mockRestore();
+      close.mockRestore();
+    }
+
+    const startedAt = Date.now();
+    await expect(server.close()).resolves.toBeUndefined();
+    expect(Date.now() - startedAt).toBeLessThan(2_000);
+    expect(observed.live()).toBe(0);
+    peer.socket.destroy();
+  });
+
+  it("bounds a graceful close behind a peer that never answers the close frame", async () => {
+    const observed = observedBus();
+    const { server } = await startHub(0, undefined, { bus: observed.bus, closeGraceMs: 200 });
+    const peer = await pausedUpgrade(server);
+
+    const startedAt = Date.now();
+    await expect(server.close()).resolves.toBeUndefined();
+
+    // The HTTP drain bound (5 s) plus the WebSocket grace plus a second of slack.
+    expect(Date.now() - startedAt).toBeLessThan(5_000 + 200 + 1_000);
+    expect(observed.live()).toBe(0);
+    peer.socket.destroy();
   });
 
   it("refuses an upgrade while closing and leaves no socket behind", async () => {

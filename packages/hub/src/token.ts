@@ -1,5 +1,15 @@
 import { randomBytes, timingSafeEqual } from "node:crypto";
-import { closeSync, fchmodSync, ftruncateSync, openSync, readFileSync, writeSync } from "node:fs";
+import {
+  closeSync,
+  fchmodSync,
+  fsyncSync,
+  openSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  unlinkSync,
+  writeSync,
+} from "node:fs";
 import { join } from "node:path";
 import { TOKEN_FILE } from "./state-dir.ts";
 
@@ -11,32 +21,68 @@ export function generateToken(): string {
 }
 
 /** The file operations `publishToken` performs, in the order the security contract fixes. */
-export type TokenOp = "open" | "fchmod" | "truncate" | "write" | "close";
+export type TokenOp = "open" | "fchmod" | "write" | "fsync" | "close" | "rename";
 
 /** The seam the ordering test records through: operation names only, never arguments or values. */
 export interface TokenIo {
   readonly record?: (op: TokenOp) => void;
+  /** Failure seams: the real call unless a test replaces it. */
+  readonly write?: (fd: number, text: string) => void;
+  readonly fsync?: (fd: number) => void;
+  readonly rename?: (from: string, to: string) => void;
+  readonly unlink?: (path: string) => void;
 }
 
 /**
- * Publishes the token. The mode is in force before any new byte lands — `open(…, "a")` never
- * truncates, so `fchmod` runs on the stale file and only then does `ftruncate` cut it; a local
- * reader in between sees the old token at 0600, never the new one at a permissive mode.
+ * Publishes the token into a fresh file that is renamed over `hub.token`. A descriptor opened while
+ * an earlier file was permissive keeps the old bytes and mode, so it can never read the new bearer;
+ * the staging file is `0600` before any token byte lands. Any failure before the rename leaves the
+ * existing `hub.token` untouched and removes the staging file.
  */
 export function publishToken(dir: string, token: string, io: TokenIo = {}): void {
   const record = io.record ?? (() => undefined);
-  const fd = openSync(join(dir, TOKEN_FILE), "a", 0o600);
+  const write = io.write ?? ((fd: number, text: string): void => void writeSync(fd, text));
+  const fsync = io.fsync ?? fsyncSync;
+  const rename = io.rename ?? renameSync;
+  const unlink = io.unlink ?? unlinkSync;
+  const staging = join(dir, `${TOKEN_FILE}.new-${process.pid}`);
+  const target = join(dir, TOKEN_FILE);
+  // This pid's own residue from an interrupted start; no other writer's file is touched.
+  rmSync(staging, { force: true });
+  const fd = openSync(staging, "wx", 0o600);
   record("open");
   try {
     fchmodSync(fd, 0o600);
     record("fchmod");
-    ftruncateSync(fd, 0);
-    record("truncate");
-    writeSync(fd, `${token}\n`);
+    write(fd, `${token}\n`);
     record("write");
-  } finally {
-    closeSync(fd);
-    record("close");
+    fsync(fd);
+    record("fsync");
+  } catch (cause) {
+    try {
+      closeSync(fd);
+    } catch {
+      // The fd is already unusable; the staging path below is what teardown needs.
+    }
+    try {
+      unlink(staging);
+    } catch {
+      // Best effort: the rename never ran, so `hub.token` still holds the old bytes either way.
+    }
+    throw cause;
+  }
+  closeSync(fd);
+  record("close");
+  try {
+    rename(staging, target);
+    record("rename");
+  } catch (cause) {
+    try {
+      unlink(staging);
+    } catch {
+      // Best effort, same reason as above.
+    }
+    throw cause;
   }
 }
 
@@ -55,10 +101,11 @@ export function readToken(dir: string): string | undefined {
 
 /**
  * `Bearer <token>` only, compared in constant time. A wrong length never reaches the comparison,
- * and a wrong scheme or absent header is just as false as wrong bytes.
+ * and a wrong scheme or absent header is just as false as wrong bytes. An empty configured secret
+ * authenticates nobody: `Bearer ` alone must not satisfy an empty token.
  */
 export function tokenMatches(expected: string, presented: string | undefined): boolean {
-  if (presented === undefined || !presented.startsWith(BEARER)) return false;
+  if (expected === "" || presented === undefined || !presented.startsWith(BEARER)) return false;
   const want = Buffer.from(expected);
   const got = Buffer.from(presented.slice(BEARER.length));
   return got.length === want.length && timingSafeEqual(got, want);

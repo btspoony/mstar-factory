@@ -1,4 +1,5 @@
-import { chmod, mkdtemp, rm, stat, writeFile } from "node:fs/promises";
+import { chmod, mkdtemp, readdir, rm, stat, writeFile } from "node:fs/promises";
+import { closeSync, existsSync, fstatSync, openSync, readSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -26,6 +27,10 @@ async function modeOf(path: string): Promise<number> {
   return (await stat(path)).mode & 0o777;
 }
 
+function staging(dir: string): string {
+  return join(dir, `hub.token.new-${process.pid}`);
+}
+
 // Security: every expectation below is a boolean, a mode or an operation name. A generated or
 // file-read token is only ever an argument, so a failing report cannot print one.
 
@@ -45,29 +50,80 @@ describe("hub token", () => {
     expect(tokenMatches(readToken(dir) ?? "", `Bearer ${written}`)).toBe(true);
   });
 
-  it("makes an existing permissive file private before the stale bytes stop matching", async () => {
-    const dir = await tempDir();
-    const stale = generateToken();
-    const path = join(dir, "hub.token");
-    await writeFile(path, `${stale}\n`);
-    await chmod(path, 0o644);
-    const fresh = generateToken();
-
-    publishToken(dir, fresh);
-
-    expect(await modeOf(path)).toBe(0o600);
-    expect(readToken(dir) === stale).toBe(false);
-    expect(tokenMatches(fresh, `Bearer ${stale}`)).toBe(false);
-    expect(tokenMatches(fresh, `Bearer ${readToken(dir) ?? ""}`)).toBe(true);
-  });
-
-  it("sets the mode before the first new byte, in this operation order", async () => {
+  it("publishes through the fixed operation order, without rewriting the old inode", async () => {
     const dir = await tempDir();
     const ops: TokenOp[] = [];
 
     publishToken(dir, generateToken(), { record: (op) => ops.push(op) });
 
-    expect(ops).toEqual(["open", "fchmod", "truncate", "write", "close"]);
+    expect(ops).toEqual(["open", "fchmod", "write", "fsync", "close", "rename"]);
+  });
+
+  it("leaves a stale descriptor on the old bytes and the old mode", async () => {
+    const dir = await tempDir();
+    const path = join(dir, "hub.token");
+    await writeFile(path, "stale-token\n");
+    await chmod(path, 0o644);
+    const staleFd = openSync(path, "r");
+    const inodeBefore = fstatSync(staleFd).ino;
+    const fresh = generateToken();
+
+    try {
+      publishToken(dir, fresh);
+
+      // A reader that opened the permissive file earlier still sees the old bytes, never the
+      // new bearer, because publication wrote a fresh inode and renamed it into place.
+      const buffer = Buffer.alloc(64);
+      const read = readSync(staleFd, buffer, 0, buffer.length, 0);
+      const text = buffer.subarray(0, read).toString("utf8").trim();
+      expect(tokenMatches("stale-token", `Bearer ${text}`)).toBe(true);
+      expect(tokenMatches(fresh, `Bearer ${text}`)).toBe(false);
+      expect(fstatSync(staleFd).mode & 0o777).toBe(0o644);
+
+      // The path itself is the new private file, with no staging residue left behind.
+      expect(statSync(path).mode & 0o777).toBe(0o600);
+      expect(statSync(path).ino === inodeBefore).toBe(false);
+      expect(tokenMatches(fresh, `Bearer ${readToken(dir) ?? ""}`)).toBe(true);
+      expect((await readdir(dir)).filter((entry) => entry.startsWith("hub.token.new-"))).toEqual([]);
+    } finally {
+      closeSync(staleFd);
+    }
+  });
+
+  it("keeps the published token and removes the staging file when a write throws", async () => {
+    const dir = await tempDir();
+    await writeFile(join(dir, "hub.token"), "stale-token\n");
+
+    expect(() =>
+      publishToken(dir, generateToken(), {
+        write: () => {
+          throw new Error("disk full");
+        },
+      }),
+    ).toThrow("disk full");
+
+    expect(readToken(dir) === "stale-token").toBe(true);
+    expect(existsSync(staging(dir))).toBe(false);
+  });
+
+  it("keeps the published token, removes the staging file and rethrows when the rename throws", async () => {
+    const dir = await tempDir();
+    await writeFile(join(dir, "hub.token"), "stale-token\n");
+    let thrown: unknown;
+
+    try {
+      publishToken(dir, generateToken(), {
+        rename: () => {
+          throw new Error("rename failed");
+        },
+      });
+    } catch (cause) {
+      thrown = cause;
+    }
+
+    expect(String(thrown)).toContain("rename failed");
+    expect(readToken(dir) === "stale-token").toBe(true);
+    expect(existsSync(staging(dir))).toBe(false);
   });
 
   it("reads the token trimmed, and nothing when it is absent or empty", async () => {
@@ -93,5 +149,11 @@ describe("hub token", () => {
     expect(tokenMatches("abcdefgh", "Bearer abcdefgX")).toBe(false);
     expect(tokenMatches(token, `Bearer ${token.slice(0, -1)}`)).toBe(false);
     expect(tokenMatches(token, `Bearer ${token}x`)).toBe(false);
+  });
+
+  it("never matches an empty configured secret", () => {
+    expect(tokenMatches("", "Bearer ")).toBe(false);
+    expect(tokenMatches("", "Bearer x")).toBe(false);
+    expect(tokenMatches("", undefined)).toBe(false);
   });
 });

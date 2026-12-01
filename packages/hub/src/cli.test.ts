@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { realpathSync } from "node:fs";
-import { mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -175,6 +175,126 @@ describe("hub cli", () => {
 
       const status = await run(["status", "--port", String(port)]);
       expect(record(status.body)["factories"]).toEqual([]);
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
+
+  it("treats an explicit relative --state-dir as usage before reading a charter", async () => {
+    const { port } = await startHub();
+    const fetchSpy = vi.spyOn(globalThis, "fetch");
+    let raw = "";
+
+    try {
+      const created = await cli(
+        [
+          "factory",
+          "create",
+          "acme",
+          "--charter",
+          join(tmpdir(), "mstar-cli-no-such-charter.md"),
+          "--state-dir",
+          "relative/dir",
+          "--port",
+          String(port),
+        ],
+        (text) => {
+          raw += text;
+        },
+      );
+
+      expect(created).toBe(2);
+      expect(raw).toContain("usage: hub factory create");
+      expect(raw).toContain("--state-dir must be an absolute path");
+      expect(raw.includes("CHARTER_UNREADABLE")).toBe(false);
+      expect(fetchSpy).not.toHaveBeenCalled();
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
+
+  it("treats an explicit relative --state-dir as usage for a cell too", async () => {
+    const fetchSpy = vi.spyOn(globalThis, "fetch");
+    let raw = "";
+
+    try {
+      const created = await cli(
+        [
+          "cell",
+          "create",
+          "f1",
+          "--repo",
+          "/tmp",
+          "--charter",
+          join(tmpdir(), "mstar-cli-no-such-charter.md"),
+          "--state-dir",
+          "relative",
+        ],
+        (text) => {
+          raw += text;
+        },
+      );
+
+      expect(created).toBe(2);
+      expect(raw).toContain("hub cell create <factoryId>");
+      expect(raw.includes("CHARTER_UNREADABLE")).toBe(false);
+      expect(fetchSpy).not.toHaveBeenCalled();
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
+
+  it("names an unreadable hub.token instead of leaking a stack", async () => {
+    const { port } = await startHub();
+    const dir = await mkdtemp(join(tmpdir(), "mstar-cli-token-dir-"));
+    files.push(dir);
+    // A directory where the token file belongs: reading it fails for a non-ENOENT reason.
+    await mkdir(join(dir, "hub.token"));
+    const fetchSpy = vi.spyOn(globalThis, "fetch");
+
+    try {
+      const refused = await run([
+        "factory",
+        "create",
+        "acme",
+        "--port",
+        String(port),
+        "--state-dir",
+        dir,
+      ]);
+
+      expect(refused.code).toBe(1);
+      expect(errorCodeOf(refused.body)).toBe("HUB_TOKEN_UNREADABLE");
+      expect(record(record(refused.body)["error"])["details"]).toEqual({ dir });
+      expect(refused.raw.includes("    at ")).toBe(false);
+      expect(fetchSpy).not.toHaveBeenCalled();
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
+
+  it("still answers CHARTER_UNREADABLE for an absolute --state-dir with a missing charter", async () => {
+    const { port } = await startHub();
+    const dir = await mkdtemp(join(tmpdir(), "mstar-cli-state-"));
+    files.push(dir);
+    const fetchSpy = vi.spyOn(globalThis, "fetch");
+
+    try {
+      const refused = await run([
+        "factory",
+        "create",
+        "acme",
+        "--charter",
+        join(tmpdir(), "mstar-cli-no-such-charter.md"),
+        "--state-dir",
+        dir,
+        "--port",
+        String(port),
+      ]);
+
+      expect(refused.code).toBe(1);
+      expect(errorCodeOf(refused.body)).toBe("CHARTER_UNREADABLE");
+      expect(fetchSpy).not.toHaveBeenCalled();
     } finally {
       fetchSpy.mockRestore();
     }
