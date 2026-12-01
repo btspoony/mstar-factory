@@ -97,8 +97,10 @@ describe("land/lease", () => {
     const registration = git(temp.repo, "worktree", "list", "--porcelain")
       .split("\n\n")
       .find((block) => block.split("\n").includes(`worktree ${realpathSync(path)}`));
-    expect(registration).toContain(`branch refs/heads/${expectedBranch(fid, cid)}`);
-    expect(registration).toContain(`locked ${expectedLock(fid, cid)}`);
+    // Whole lines: a substring match would accept `…/<cid>-extra` on either line.
+    const lines = registration?.split("\n") ?? [];
+    expect(lines).toContain(`branch refs/heads/${expectedBranch(fid, cid)}`);
+    expect(lines).toContain(`locked ${expectedLock(fid, cid)}`);
 
     expect(readFileSync(join(path, ".mstar", "runtime", "charter.md"), "utf8")).toBe(charterText);
 

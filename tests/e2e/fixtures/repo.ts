@@ -19,8 +19,30 @@ export interface TempRepo {
  * — the no-toolchain `GET /env` case depends on it.
  *
  * The call is at module scope because every e2e file imports this fixture before it runs Git.
+ *
+ * The list is `git rev-parse --local-env-vars` (git 2.55). Every one of them scopes Git to another
+ * repository; a selector left behind — `GIT_OBJECT_DIRECTORY` especially — sends `git init`'s
+ * object writes outside the temp root, where removing the root cannot undo them.
  */
-for (const name of ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR"]) {
+const GIT_LOCAL_ENV_VARS = [
+  "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+  "GIT_CONFIG",
+  "GIT_CONFIG_PARAMETERS",
+  "GIT_CONFIG_COUNT",
+  "GIT_OBJECT_DIRECTORY",
+  "GIT_DIR",
+  "GIT_WORK_TREE",
+  "GIT_IMPLICIT_WORK_TREE",
+  "GIT_GRAFT_FILE",
+  "GIT_INDEX_FILE",
+  "GIT_NO_REPLACE_OBJECTS",
+  "GIT_REPLACE_REF_BASE",
+  "GIT_PREFIX",
+  "GIT_SHALLOW_FILE",
+  "GIT_COMMON_DIR",
+] as const;
+
+for (const name of GIT_LOCAL_ENV_VARS) {
   delete process.env[name];
 }
 

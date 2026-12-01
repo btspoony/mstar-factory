@@ -1,4 +1,4 @@
-import { existsSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
@@ -10,10 +10,17 @@ import { afterAll, describe, expect, it } from "vitest";
  * to exist before the import.
  */
 const decoy = mkdtempSync(join(tmpdir(), "mstar-e2e-decoy-"));
+/**
+ * `git init` writes its object store to `GIT_OBJECT_DIRECTORY` when set, so this directory is the
+ * one place a leak would show up: it must still be empty after the fixture commits.
+ */
+const decoyObjects = join(decoy, "objects");
+mkdirSync(decoyObjects);
 process.env.GIT_DIR = join(decoy, "gitdir");
 process.env.GIT_WORK_TREE = decoy;
 process.env.GIT_INDEX_FILE = join(decoy, "index");
 process.env.GIT_COMMON_DIR = join(decoy, "common");
+process.env.GIT_OBJECT_DIRECTORY = decoyObjects;
 
 const { git, makeRepo } = await import("./fixtures/repo.js");
 
@@ -22,7 +29,8 @@ describe("git environment", () => {
     rmSync(decoy, { recursive: true, force: true });
   });
 
-  // QC2 F-001: the fixture's writes stay inside its own root, never in the launcher's repository.
+  // QC2 F-001: the fixture's writes stay inside its own root, never in the launcher's repository,
+  // and never in the launcher's object store.
   it("initializes and commits inside the temp root despite inherited Git overrides", () => {
     const temp = makeRepo();
     try {
@@ -32,6 +40,7 @@ describe("git environment", () => {
       rmSync(temp.root, { recursive: true, force: true });
     }
 
-    expect(readdirSync(decoy)).toEqual([]);
+    expect(readdirSync(decoy)).toEqual(["objects"]);
+    expect(readdirSync(decoyObjects)).toEqual([]);
   });
 });

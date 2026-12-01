@@ -5,6 +5,16 @@ import { describe, expect, it } from "vitest";
 import { cleanupHubs, readinessPort, startHub } from "./fixtures/process.js";
 import { makeRepo } from "./fixtures/repo.js";
 
+/**
+ * `process.env.X = undefined` stores the string `"undefined"`, which `tmpdir()` would then use as a
+ * directory. An originally absent key must go back to absent, so the next case still sees the OS
+ * default.
+ */
+function restoreEnv(name: string, value: string | undefined): void {
+  if (value === undefined) delete process.env[name];
+  else process.env[name] = value;
+}
+
 describe("fixtures", () => {
   // QC3-03: a green run never splits the ready line, so the chunk boundary is pinned here.
   it("reads the port only from a complete ready line", () => {
@@ -19,7 +29,7 @@ describe("fixtures", () => {
   // QC1/QC2/QC3 F-001: setup cannot return a handle, so it must release the root itself.
   it("removes the root it could not finish setting up", () => {
     const privateTmp = mkdtempSync(join(tmpdir(), "mstar-e2e-tmp-"));
-    const { TMPDIR, PATH } = process.env;
+    const saved = { TMPDIR: process.env.TMPDIR, PATH: process.env.PATH };
     try {
       // `git` is gone, so `git init` throws after the root already exists.
       process.env.TMPDIR = privateTmp;
@@ -29,10 +39,14 @@ describe("fixtures", () => {
 
       expect(readdirSync(privateTmp)).toEqual([]);
     } finally {
-      process.env.TMPDIR = TMPDIR;
-      process.env.PATH = PATH;
+      restoreEnv("TMPDIR", saved.TMPDIR);
+      restoreEnv("PATH", saved.PATH);
       rmSync(privateTmp, { recursive: true, force: true });
     }
+
+    // QC1/QC2/QC3 F-004: the next case in this worker calls `makeRepo()` via `tmpdir()`.
+    expect(process.env.TMPDIR).toBe(saved.TMPDIR);
+    expect(process.env.PATH).toBe(saved.PATH);
   });
 
   // QC1/QC2/QC3 F-002: a Hub that cannot act on SIGTERM must still be killed, reaped and reported
