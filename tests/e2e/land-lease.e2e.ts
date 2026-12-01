@@ -84,7 +84,7 @@ describe("land/lease", () => {
     // Porcelain reports real paths (macOS `/var` → `/private/var`), so the block is matched by that.
     const registration = git(temp.repo, "worktree", "list", "--porcelain")
       .split("\n\n")
-      .find((block) => block.includes(`worktree ${realpathSync(path)}`));
+      .find((block) => block.split("\n").includes(`worktree ${realpathSync(path)}`));
     expect(registration).toContain(`branch refs/heads/${branchFor(fid, cid)}`);
     expect(registration).toContain(`locked ${lockReasonFor(fid, cid)}`);
 
