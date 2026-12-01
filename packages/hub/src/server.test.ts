@@ -7,10 +7,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { WebSocket } from "ws";
 import { cellId, factoryId, type Cell, type Factory } from "@mstar-factory/node";
 import { acquireLease, listLeases, openLeaseDb, type LeaseDb } from "@mstar-factory/node/src/workspace/lease.js";
 import { worktreePathFor } from "@mstar-factory/node/src/workspace/worktree.js";
-import { createBus } from "./bus.js";
+import { createBus, type Bus, type BusEvent } from "./bus.js";
 import type { ProbeReport } from "./env-probe.js";
 import { startServer, type HubDeps, type ServerHandle } from "./server.js";
 import { createStore } from "./store.js";
@@ -172,6 +173,59 @@ async function send(
     ...(body === undefined ? {} : { body: JSON.stringify(body) }),
   });
   return { status: response.status, body: await response.json() };
+}
+
+function wsUrl(server: ServerHandle, path: string): string {
+  return `ws://127.0.0.1:${server.port}${path}`;
+}
+
+/** An authenticated `ws` client, resolved once the upgrade is accepted. */
+function openSocket(server: ServerHandle, path: string): Promise<WebSocket> {
+  const socket = new WebSocket(wsUrl(server, path), {
+    headers: { authorization: `Bearer ${TEST_TOKEN}` },
+  });
+  return new Promise((settle, fail) => {
+    socket.once("open", () => settle(socket));
+    socket.once("error", fail);
+  });
+}
+
+/** An upgrade the server refuses: `ws` reports the unexpected response status in its own message. */
+function refusedUpgrade(server: ServerHandle, path: string): Promise<string> {
+  const socket = new WebSocket(wsUrl(server, path), {
+    headers: { authorization: `Bearer ${TEST_TOKEN}` },
+  });
+  return new Promise((settle, fail) => {
+    socket.once("error", (cause: Error) => settle(cause.message));
+    socket.once("open", () => {
+      socket.close();
+      fail(new Error("the upgrade was accepted"));
+    });
+  });
+}
+
+function closeCode(socket: WebSocket): Promise<number> {
+  return new Promise((settle) => socket.once("close", (code) => settle(code)));
+}
+
+/** A bus whose `onAny` records subscriptions, so a test can see the transport's listener go. */
+function observedBus(): { bus: Bus; live: () => number } {
+  const base = createBus();
+  const subscribed = new Set<(event: BusEvent) => void>();
+  return {
+    live: () => subscribed.size,
+    bus: {
+      emit: (event) => base.emit(event),
+      on: (type, handler) => base.on(type, handler),
+      onAny: (handler) => {
+        subscribed.add(handler);
+        const off = base.onAny(handler);
+        return () => {
+          if (subscribed.delete(handler)) off();
+        };
+      },
+    },
+  };
 }
 
 // The bodies come from our own server; each reader checks the fields it then reads.
@@ -1277,5 +1331,127 @@ describe("hub http auth", () => {
 
     expect(anErrorBody(refused.body).code).toBe("UNAUTHORIZED");
     expect(deps.store.listFactories()).toEqual([]);
+  });
+});
+
+describe("hub websocket shutdown", () => {
+  it("closes websocket clients with 1001 and resolves after they are gone", async () => {
+    const { server } = await startHub();
+    const socket = await openSocket(server, "/ws/hub/summary");
+    const code = closeCode(socket);
+
+    await server.close();
+
+    expect(await code).toBe(1001);
+    expect(socket.readyState).toBe(WebSocket.CLOSED);
+  });
+
+  it("terminates websocket clients immediately when forced", async () => {
+    const { server } = await startHub();
+    const socket = await openSocket(server, "/ws/hub/summary");
+    const code = closeCode(socket);
+
+    await server.close(true);
+
+    expect(await code).toBe(1006);
+  });
+
+  it("refuses an upgrade while closing and leaves no socket behind", async () => {
+    const hold = barrier();
+    const { base, server } = await startHub(0, undefined, { beforeLand: hold.beforeLand });
+    const factory = await createFactory(base);
+    const landing = createCell(base, factory.id, {
+      repo: await newRepo(),
+      charterText: "# charter\n",
+    });
+    await hold.entered;
+
+    const closing = server.close();
+    const refused = await refusedUpgrade(server, "/ws/hub/summary");
+
+    hold.release();
+    await landing;
+    await closing;
+
+    expect(refused).toBe("Unexpected server response: 503");
+    // The listener is gone, so the refused upgrade left no socket or watcher behind.
+    const after = await refusedUpgrade(server, "/ws/hub/summary");
+    expect(after.includes("ECONNREFUSED")).toBe(true);
+  });
+});
+
+describe("hub websocket subscription lifecycle", () => {
+  it("subscribes once the listener owns the port and disposes when close resolves", async () => {
+    const observed = observedBus();
+    const { server } = await startHub(0, undefined, { bus: observed.bus });
+    expect(observed.live()).toBe(1);
+
+    let liveAtResolve: number | undefined;
+    await server.close().then(() => {
+      liveAtResolve = observed.live();
+    });
+
+    expect(liveAtResolve).toBe(0);
+  });
+
+  it("disposes the subscription on a forced close", async () => {
+    const observed = observedBus();
+    const { server } = await startHub(0, undefined, { bus: observed.bus });
+
+    let liveAtResolve: number | undefined;
+    await server.close(true).then(() => {
+      liveAtResolve = observed.live();
+    });
+
+    expect(liveAtResolve).toBe(0);
+  });
+
+  it("subscribes nothing when the port is already bound", async () => {
+    const first = await startHub();
+    const observed = observedBus();
+
+    await expect(
+      startServer({
+        port: first.server.port,
+        deps: {
+          store: createStore(),
+          bus: observed.bus,
+          token: TEST_TOKEN,
+          db: await newDb(),
+          slotCap: 3,
+          ttlMs: 60_000,
+        },
+      }),
+    ).rejects.toThrow("HUB_PORT_OCCUPIED");
+
+    expect(observed.live()).toBe(0);
+  });
+
+  it("keeps the subscription and its clients when a graceful close is refused", async () => {
+    const observed = observedBus();
+    const db = await newDb();
+    const { base, server, deps } = await startHub(
+      0,
+      dbFailingOn(db, "UPDATE leases SET expires_at").db,
+      { bus: observed.bus },
+    );
+    const factory = await createFactory(base);
+    const socket = await openSocket(server, "/ws/hub/summary");
+    const frame = new Promise<Record<string, unknown>>((settle) =>
+      socket.once("message", (data) => settle(JSON.parse(String(data)) as Record<string, unknown>)),
+    );
+
+    const refused = await createCell(base, factory.id, {
+      repo: await newRepo("node_modules/\n"),
+      charterText: "# charter\n",
+    });
+    expect(refused.status).toBe(409);
+
+    await expect(server.close()).rejects.toThrow("HUB_PENDING_LANDINGS");
+    expect(observed.live()).toBe(1);
+
+    // The still-connected client receives an event emitted after the refusal.
+    deps.bus.emit({ type: "factory.created", factory });
+    expect(record((await frame)["event"])).toMatchObject({ type: "factory.created" });
   });
 });

@@ -61,6 +61,48 @@ describe("bus", () => {
 
     expect(cells).toEqual([]);
   });
+
+  it("reaches an any-handler with every event, in emit order", () => {
+    const bus = createBus();
+    const seen: string[] = [];
+    bus.onAny((event) => seen.push(event.type));
+
+    const factory = aFactory();
+    bus.emit({ type: "factory.created", factory });
+    bus.emit({ type: "cell.created", cell: aCell(factory) });
+
+    expect(seen).toEqual(["factory.created", "cell.created"]);
+  });
+
+  it("stops delivering once the returned unsubscribe function is called", () => {
+    const bus = createBus();
+    const seen: string[] = [];
+    const unsubscribe = bus.onAny((event) => seen.push(event.type));
+
+    bus.emit({ type: "factory.created", factory: aFactory() });
+    unsubscribe();
+    bus.emit({ type: "factory.created", factory: aFactory() });
+
+    expect(seen).toEqual(["factory.created"]);
+  });
+
+  it("abandons the drain when an any-handler throws, like `on`", () => {
+    const bus = createBus();
+    const seen: string[] = [];
+    let armed = true;
+    bus.onAny(() => {
+      if (armed) throw new Error("boom");
+    });
+    bus.onAny((event) => seen.push(event.type));
+
+    expect(() => bus.emit({ type: "factory.created", factory: aFactory() })).toThrow("boom");
+
+    // The handler after the throw never ran, and the next emit drains a fresh queue.
+    armed = false;
+    bus.emit({ type: "factory.created", factory: aFactory() });
+
+    expect(seen).toEqual(["factory.created"]);
+  });
 });
 
 describe("store", () => {

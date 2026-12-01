@@ -22,6 +22,7 @@ import { authorize } from "./auth.js";
 import type { Bus } from "./bus.js";
 import { probeEnvironmentAsync, type ProbeReport } from "./env-probe.js";
 import type { Store } from "./store.js";
+import { attachWebSocket } from "./ws.js";
 
 export interface HubDeps {
   readonly store: Store;
@@ -53,9 +54,11 @@ export interface ServerHandle {
   /** The address the listener actually bound (`127.0.0.1` by construction). */
   readonly address: string;
   /**
-   * Graceful stop: refuses with `HUB_PENDING_LANDINGS` while a recovery handle stands, and waits
-   * for buffered responses up to `CLOSE_DRAIN_TIMEOUT_MS`. `force` skips both and resets sockets —
-   * the only way to stop a Hub whose pending landing will never be recovered.
+   * Graceful stop: refuses with `HUB_PENDING_LANDINGS` while a recovery handle stands, closes
+   * every WebSocket client with `1001` and waits for them, and waits for buffered responses up to
+   * `CLOSE_DRAIN_TIMEOUT_MS`. `force` skips both waits and terminates clients and sockets — the
+   * only way to stop a Hub whose pending landing will never be recovered. A completed stop also
+   * disposes the WebSocket bus subscription; a refused one keeps it, and its clients, alive.
    */
   close(force?: boolean): Promise<void>;
 }
@@ -333,6 +336,18 @@ function failLanding(
   });
 }
 
+/** The routed pathname, or `undefined` when the raw target cannot be parsed at all. */
+function requestPathname(raw: string | undefined): string | undefined {
+  try {
+    const { pathname } = new URL(raw ?? "/", "http://127.0.0.1");
+    // `new URL` keeps invalid percent-encoding; such a target names no route, it is malformed.
+    decodeURIComponent(pathname);
+    return pathname;
+  } catch {
+    return undefined;
+  }
+}
+
 async function handle(
   deps: HubDeps,
   pending: Map<string, PendingLanding>,
@@ -340,7 +355,11 @@ async function handle(
   req: IncomingMessage,
   res: ServerResponse,
 ): Promise<void> {
-  const { pathname } = new URL(req.url ?? "/", "http://127.0.0.1");
+  const pathname = requestPathname(req.url);
+  if (pathname === undefined) {
+    reject(res, 400, "BAD_REQUEST", "malformed request target");
+    return;
+  }
   const segments = pathname.split("/").filter((segment) => segment !== "");
   const method = req.method ?? "GET";
 
@@ -611,6 +630,13 @@ export function startServer(input: { port: number; deps: HubDeps }): Promise<Ser
     server.requestTimeout = 3_000;
     server.headersTimeout = 5_000;
     server.listen(input.port, "127.0.0.1", () => {
+      // Created only once the listener owns the port: a failed bind must subscribe nothing.
+      const sockets = attachWebSocket(server, {
+        bus: deps.bus,
+        token: deps.token,
+        isClosing: () => closing,
+        factoryExists: (id) => findFactory(deps.store, id) !== undefined,
+      });
       const { port, address } = server.address() as AddressInfo;
       /** One shutdown, graceful or forced; a later `close(true)` upgrades a graceful one in place. */
       const shutdown = async (): Promise<void> => {
@@ -647,6 +673,17 @@ export function startServer(input: { port: number; deps: HubDeps }): Promise<Ser
             closing = false;
             refuse();
           }
+          // A stop closes every WebSocket client before the listener: gracefully with 1001, and
+          // immediately once the attempt is (or becomes) forced.
+          await (forced
+            ? sockets.closeAll(1001, true)
+            : Promise.race([
+                sockets.closeAll(1001),
+                stop.then(() => sockets.closeAll(1001, true)),
+              ]));
+          // A refused close threw above, so only a completed shutdown gets here: the subscription
+          // ends with the last client and before `close()` resolves.
+          sockets.dispose();
           // A reset here is only for the peer the bound above gave up on and for a forced stop.
           const reset = (): void => server.closeAllConnections();
           const closed = new Promise<void>((resolve) => server.close(() => resolve()));
