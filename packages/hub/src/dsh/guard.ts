@@ -1,7 +1,7 @@
 import { execFile } from "node:child_process";
 import { existsSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { isAbsolute, join, resolve } from "node:path";
+import { isAbsolute, join, sep } from "node:path";
 import { compareSnapshot } from "./compare.ts";
 import { checkContract, contractsFor } from "./contract.ts";
 import { DSH_PIN, PROFILE_IDS, type DshTarget, type ProfileId, type RunDsh } from "./pin.ts";
@@ -159,15 +159,7 @@ export function generationViolation(error: unknown): GuardViolation {
 
 type TargetCheck = { readonly ok: true; readonly target: DshTarget } | { readonly ok: false; readonly violation: GuardViolation };
 
-function canonicalPath(path: string): string {
-  try {
-    return realpathSync(path);
-  } catch {
-    return resolve(path);
-  }
-}
-
-/** Canonical paths only: a symlink alias of the real home must be refused before any process or copy. */
+/** Canonical paths only: an alias or any descendant of the real home is refused before a process or copy. */
 function checkTarget(target: DshTarget): TargetCheck {
   const node = target.node ?? process.execPath;
   const refuse = (problem: string): TargetCheck => ({
@@ -177,12 +169,29 @@ function checkTarget(target: DshTarget): TargetCheck {
   if (!isAbsolute(target.executable) || !isAbsolute(node) || !isAbsolute(target.dshHome)) return refuse("every target path must be absolute");
   if (!existsSync(target.executable)) return refuse(`executable ${target.executable} does not exist`);
   if (!existsSync(target.dshHome) || !statSync(target.dshHome).isDirectory()) return refuse(`dsh home ${target.dshHome} is not a directory`);
-  const dshHome = canonicalPath(target.dshHome);
-  const realHome = canonicalPath(homedir());
+
+  let executable: string;
+  let dshHome: string;
+  let realHome: string;
+  try {
+    executable = realpathSync(target.executable);
+    dshHome = realpathSync(target.dshHome);
+    realHome = realpathSync(homedir());
+  } catch (error) {
+    // Without canonical paths isolation cannot be established, so there is no lexical fallback.
+    return refuse(`cannot canonicalize the target: ${error instanceof Error ? error.message : String(error)}`);
+  }
+
   const realDsh = join(realHome, ".dsh");
-  const dshAlias = existsSync(realDsh) ? canonicalPath(realDsh) : realDsh;
-  if (dshHome === realHome || dshHome === dshAlias) return refuse(`dsh home ${target.dshHome} is the real home`);
-  return { ok: true, target: { executable: canonicalPath(target.executable), dshHome, ...(target.node === undefined ? {} : { node: target.node }) } };
+  if (existsSync(realDsh)) {
+    try {
+      if (dshHome === realpathSync(realDsh)) return refuse(`dsh home ${target.dshHome} is the real dsh home`);
+    } catch (error) {
+      return refuse(`cannot canonicalize the real dsh home: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+  if (dshHome === realHome || dshHome.startsWith(`${realHome}${sep}`)) return refuse(`dsh home ${target.dshHome} is inside the real home`);
+  return { ok: true, target: { executable, dshHome, ...(target.node === undefined ? {} : { node: target.node }) } };
 }
 
 function launchViolation(stage: "version" | "dump", error: unknown, profile?: ProfileId): GuardViolation {

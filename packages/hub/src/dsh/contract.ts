@@ -1,6 +1,6 @@
 import { rowsOf } from "./compare.ts";
 import type { ProfileId } from "./pin.ts";
-import { PROFILE_PATCHES, type SdkDisposition, type SnapshotGeneration } from "./snapshot.ts";
+import { AGENT_PRESET_REGISTRY, CONSOLE_ROWS, CREDENTIAL_ROWS, PROFILE_PATCHES, type SdkDisposition, type SnapshotGeneration } from "./snapshot.ts";
 import type { NormalizedTree } from "./yaml.ts";
 
 /** One failing assertion of a boundary rule; `checkContract` stamps the rule name. */
@@ -59,12 +59,12 @@ const l3ToolRows: Rule = {
 
 const agentPresetRegistry: Rule = {
   name: "agent-preset-registry-enabled",
-  check: (tree) => enabledProblems(tree, ["agent-preset-registry"], "agent-preset-registry"),
+  check: (tree) => enabledProblems(tree, [AGENT_PRESET_REGISTRY], "agent-preset-registry"),
 };
 
 const credentialRows: Rule = {
   name: "credential-rows-enabled",
-  check: (tree) => enabledProblems(tree, ["credentials", "authorization", "deepseek-account"], "credential"),
+  check: (tree) => enabledProblems(tree, CREDENTIAL_ROWS, "credential"),
 };
 
 const noEvidenceWritableRoot: Rule = {
@@ -117,8 +117,7 @@ function sdkOnlyRowsClassified(headless: ReadonlySet<string>, closure: Readonly<
   };
 }
 
-const CONSOLE_ROWS = ["credentials", "authorization", "webserver", "deepseek-account", "factory-console-signin"];
-const CONSOLE_ROW_SET = new Set(CONSOLE_ROWS);
+const CONSOLE_ROW_SET = new Set<string>(CONSOLE_ROWS);
 
 const consoleExactFive: Rule = {
   name: "console-exact-five",

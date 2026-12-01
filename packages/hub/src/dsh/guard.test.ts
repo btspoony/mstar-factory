@@ -1,10 +1,26 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { DshRunError, assertDsh, generationViolation, productionRun } from "./guard.ts";
 import { DSH_PIN, PROFILE_IDS, type DshTarget, type ProfileId, type RunDsh } from "./pin.ts";
 import { loadGeneration } from "./snapshot.ts";
+
+const FOREMAN_IDS = [
+  "credentials",
+  "authorization",
+  "deepseek-account",
+  "agent-preset-registry",
+  "tool-bash",
+  "tool-pwsh",
+  "tool-fs",
+  "tool-fs-search",
+  "tool-subagent",
+  "tool-subagent-control",
+  "tool-subagent-fork",
+  "tool-workflow",
+];
+const CONSOLE_IDS = ["credentials", "authorization", "webserver", "deepseek-account", "factory-console-signin"];
 
 const created: string[] = [];
 
@@ -73,6 +89,17 @@ async function rejection(promise: Promise<unknown>): Promise<unknown> {
 function runError(error: unknown): DshRunError {
   if (error instanceof DshRunError) return error;
   throw new Error(`expected a DshRunError, got ${String(error)}`);
+}
+
+async function withFakeHome(fakeHome: string, body: () => Promise<void>): Promise<void> {
+  const previous = process.env["HOME"];
+  process.env["HOME"] = fakeHome;
+  try {
+    await body();
+  } finally {
+    if (previous === undefined) delete process.env["HOME"];
+    else process.env["HOME"] = previous;
+  }
 }
 
 describe("assertDsh", () => {
@@ -174,6 +201,24 @@ describe("assertDsh", () => {
     expect(calls).toEqual([]);
   });
 
+  it("refuses a directory under the real home without starting a process", async () => {
+    const fakeHome = directory("dsh-fake-home-");
+    const nested = join(fakeHome, ".dsh", "nested");
+    const elsewhere = join(fakeHome, "workspace");
+    mkdirSync(nested, { recursive: true });
+    mkdirSync(elsewhere, { recursive: true });
+    const calls: Call[] = [];
+
+    await withFakeHome(fakeHome, async () => {
+      for (const dshHome of [nested, elsewhere]) {
+        const report = await assertDsh(target({ dshHome }), { run: fakeRun(calls) });
+        expect(report.violations[0]).toMatchObject({ kind: "launch", code: "EXECUTABLE_MISSING", message: expect.stringContaining("TARGET_INVALID") });
+      }
+    });
+
+    expect(calls).toEqual([]);
+  });
+
   it("refuses a symlink alias of the real home without starting a process", async () => {
     const alias = join(directory("dsh-alias-"), "home");
     symlinkSync(homedir(), alias);
@@ -190,16 +235,29 @@ describe("assertDsh", () => {
     mkdirSync(join(fakeHome, ".dsh"));
     const alias = join(directory("dsh-alias-"), "dsh");
     symlinkSync(join(fakeHome, ".dsh"), alias);
-    const previous = process.env["HOME"];
-    process.env["HOME"] = fakeHome;
     const calls: Call[] = [];
-    try {
+
+    await withFakeHome(fakeHome, async () => {
       const report = await assertDsh(target({ dshHome: alias }), { run: fakeRun(calls) });
       expect(report.violations[0]).toMatchObject({ kind: "launch", code: "EXECUTABLE_MISSING", message: expect.stringContaining("TARGET_INVALID") });
-    } finally {
-      if (previous === undefined) delete process.env["HOME"];
-      else process.env["HOME"] = previous;
-    }
+    });
+
+    expect(calls).toEqual([]);
+  });
+
+  it("fails closed when the real home cannot be canonicalized", async () => {
+    const missing = join(directory("dsh-missing-home-"), "missing");
+    const calls: Call[] = [];
+
+    await withFakeHome(missing, async () => {
+      const report = await assertDsh(target(), { run: fakeRun(calls) });
+      expect(report.violations[0]).toMatchObject({
+        kind: "launch",
+        code: "EXECUTABLE_MISSING",
+        message: expect.stringContaining("cannot canonicalize"),
+      });
+    });
+
     expect(calls).toEqual([]);
   });
 
@@ -228,9 +286,9 @@ describe("loadGeneration", () => {
     mkdirSync(dir);
     const pin = options.pin ?? DSH_PIN.version;
     const configs: Record<ProfileId, unknown> = {
-      headless: [{ id: "timer" }],
-      sdk: [{ id: "timer" }, { id: "sdk-app-startup" }],
-      console: [{ id: "credentials" }],
+      headless: FOREMAN_IDS.map((id) => ({ id })),
+      sdk: [...FOREMAN_IDS.map((id) => ({ id })), { id: "sdk-app-startup" }],
+      console: CONSOLE_IDS.map((id) => ({ id })),
       ...options.configs,
     };
     for (const profile of PROFILE_IDS) {
@@ -269,19 +327,112 @@ describe("loadGeneration", () => {
     writeFileSync(join(base, "snapshots.staging", "headless.json"), JSON.stringify({ $snapshot: { pin: "9.9.9" }, config: [] }));
     writeFileSync(join(base, "snapshots.backup", "headless.json"), JSON.stringify({ $snapshot: { pin: "9.9.9" }, config: [] }));
 
-    expect(loadGeneration({ base }).snapshots.headless).toEqual([{ id: "timer" }]);
+    expect(loadGeneration({ base }).snapshots.headless).toEqual(FOREMAN_IDS.map((id) => ({ id })));
+  });
+
+  it("fails closed when the snapshots directory is replaced during the read", () => {
+    const base = generation();
+    const replacement = generation();
+    let swapped = false;
+
+    const error = thrown(() =>
+      loadGeneration(
+        { base },
+        {
+          readFile: (path) => {
+            const text = readFileSync(path, "utf8");
+            if (!swapped) {
+              swapped = true;
+              rmSync(join(base, "snapshots"), { recursive: true, force: true });
+              renameSync(join(replacement, "snapshots"), join(base, "snapshots"));
+            }
+            return text;
+          },
+        },
+      ),
+    );
+
+    expect(generationViolation(error)).toEqual({
+      kind: "launch",
+      stage: "dump",
+      code: "BAD_OUTPUT",
+      message: "SNAPSHOTS_CHANGED: snapshots/ was replaced while it was being read",
+    });
+  });
+
+  it("fails closed when a generation file is replaced during the read", () => {
+    const base = generation();
+    let swapped = false;
+
+    const error = thrown(() =>
+      loadGeneration(
+        { base },
+        {
+          readFile: (path) => {
+            const text = readFileSync(path, "utf8");
+            if (!swapped) {
+              swapped = true;
+              const next = join(base, "headless.next.json");
+              writeFileSync(next, JSON.stringify({ $snapshot: { pin: DSH_PIN.version, profile: "headless" }, config: [...FOREMAN_IDS].reverse().map((id) => ({ id })) }));
+              renameSync(next, join(base, "snapshots", "headless.json"));
+            }
+            return text;
+          },
+        },
+      ),
+    );
+
+    expect(generationViolation(error)).toMatchObject({ kind: "launch", code: "BAD_OUTPUT", message: expect.stringContaining("SNAPSHOTS_CHANGED") });
   });
 
   it("reports a drifted snapshot pin instead of comparing", () => {
     expect(invalidMessage(generation({ pin: "0.2.2-rc.5" }))).toEqual({ kind: "snapshot_pin", expected: DSH_PIN.version, found: "0.2.2-rc.5" });
   });
 
-  it("rejects a config that is not a row array", () => {
-    expect(invalidMessage(generation({ configs: { headless: "not-a-row-array" } }))).toEqual({
+  it("rejects an empty profile array", () => {
+    expect(invalidMessage(generation({ configs: { headless: [] } }))).toEqual({
       kind: "launch",
       stage: "dump",
       code: "BAD_OUTPUT",
-      message: "SNAPSHOTS_INVALID: headless.json does not carry a row array",
+      message: "SNAPSHOTS_INVALID: headless.json carries no rows",
+    });
+  });
+
+  it("rejects a row without an id", () => {
+    expect(invalidMessage(generation({ configs: { headless: [...FOREMAN_IDS.map((id) => ({ id })), {}] } }))).toEqual({
+      kind: "launch",
+      stage: "dump",
+      code: "BAD_OUTPUT",
+      message: "SNAPSHOTS_INVALID: headless.json carries a row without an id",
+    });
+  });
+
+  it("rejects a duplicate row id", () => {
+    expect(invalidMessage(generation({ configs: { headless: [...FOREMAN_IDS.map((id) => ({ id })), { id: "credentials" }] } }))).toEqual({
+      kind: "launch",
+      stage: "dump",
+      code: "BAD_OUTPUT",
+      message: "SNAPSHOTS_INVALID: headless.json repeats row credentials",
+    });
+  });
+
+  it("rejects a profile missing a required row", () => {
+    const headless = FOREMAN_IDS.filter((id) => id !== "tool-bash").map((id) => ({ id }));
+
+    expect(invalidMessage(generation({ configs: { headless } }))).toEqual({
+      kind: "launch",
+      stage: "dump",
+      code: "BAD_OUTPUT",
+      message: "SNAPSHOTS_INVALID: headless.json does not carry tool-bash",
+    });
+  });
+
+  it("rejects a console profile outside the five rows", () => {
+    expect(invalidMessage(generation({ configs: { console: [...CONSOLE_IDS.map((id) => ({ id })), { id: "timer" }] } }))).toEqual({
+      kind: "launch",
+      stage: "dump",
+      code: "BAD_OUTPUT",
+      message: "SNAPSHOTS_INVALID: console.json carries timer outside the console composition",
     });
   });
 

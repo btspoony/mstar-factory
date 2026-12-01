@@ -1,6 +1,6 @@
 import { cp } from "node:fs/promises";
 import { createHash, randomBytes } from "node:crypto";
-import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -64,13 +64,41 @@ export interface TransactionPaths {
 
 export type SdkDisposition = "closed" | "required-enabled";
 
+/** The console profile's frozen composition: exactly these rows. */
+export const CONSOLE_ROWS = ["credentials", "authorization", "webserver", "deepseek-account", "factory-console-signin"] as const;
+
+/** The account rows every foreman profile carries, enabled. */
+export const CREDENTIAL_ROWS = ["credentials", "authorization", "deepseek-account"] as const;
+
+export const AGENT_PRESET_REGISTRY = "agent-preset-registry";
+
+const FOREMAN_REQUIRED_ROWS = [
+  ...CREDENTIAL_ROWS,
+  AGENT_PRESET_REGISTRY,
+  "tool-bash",
+  "tool-pwsh",
+  "tool-fs",
+  "tool-fs-search",
+  "tool-subagent",
+  "tool-subagent-control",
+  "tool-subagent-fork",
+  "tool-workflow",
+];
+
+/** The rows each frozen profile must carry; console is also closed to anything else. */
+const REQUIRED_PROFILE_ROWS: Readonly<Record<ProfileId, readonly string[]>> = {
+  headless: FOREMAN_REQUIRED_ROWS,
+  sdk: FOREMAN_REQUIRED_ROWS,
+  console: CONSOLE_ROWS,
+};
+
 /** One complete generation: the three normalized trees plus the SDK closure classification. */
 export interface SnapshotGeneration {
   readonly snapshots: Readonly<Record<ProfileId, NormalizedTree>>;
   readonly closure: Readonly<Record<string, SdkDisposition>>;
 }
 
-export type GenerationErrorCode = "SNAPSHOTS_INCOMPLETE" | "SNAPSHOTS_INVALID" | "SNAPSHOT_PIN_MISMATCH";
+export type GenerationErrorCode = "SNAPSHOTS_INCOMPLETE" | "SNAPSHOTS_INVALID" | "SNAPSHOT_PIN_MISMATCH" | "SNAPSHOTS_CHANGED";
 
 /** A generation the guard refuses; `found` carries the offending pin when one drifted. */
 export class SnapshotGenerationError extends Error {
@@ -84,23 +112,35 @@ export class SnapshotGenerationError extends Error {
   }
 }
 
+/** The read seam a replacement regression replaces; production reads `snapshots/` directly. */
+export interface GenerationIo {
+  readonly readFile: (path: string) => string;
+}
+
 /**
  * Reads the current generation from `snapshots/` only — never staging, never backup — and never writes.
- * A missing file, an unreadable one or a pin other than `DSH_PIN.version` fails closed.
+ * The directory and file identities are fingerprinted around the reads, so a concurrent replacement
+ * fails closed instead of returning a mix of two generations. A missing file, an unreadable one, an
+ * invalid composition or a pin other than `DSH_PIN.version` also fails closed.
  */
-export function loadGeneration({ base = HERE }: TransactionPaths = {}): SnapshotGeneration {
+export function loadGeneration({ base = HERE }: TransactionPaths = {}, io: Partial<GenerationIo> = {}): SnapshotGeneration {
+  const readFile = io.readFile ?? ((path: string) => readFileSync(path, "utf8"));
   const dir = join(base, SNAPSHOTS);
+  const before = generationFingerprint(dir);
   const texts = new Map<GenerationFile, string>();
   const missing: GenerationFile[] = [];
   for (const name of GENERATION_FILES) {
     try {
-      texts.set(name, readFileSync(join(dir, name), "utf8"));
+      texts.set(name, readFile(join(dir, name)));
     } catch (error) {
       if (errorCode(error) === "ENOENT") missing.push(name);
       else throw new SnapshotGenerationError("SNAPSHOTS_INVALID", `SNAPSHOTS_INVALID: cannot read ${name}: ${causeOf(error)}`);
     }
   }
   if (missing.length > 0) throw new SnapshotGenerationError("SNAPSHOTS_INCOMPLETE", `SNAPSHOTS_INCOMPLETE: ${missing.join(", ")}`);
+  if (generationFingerprint(dir) !== before) {
+    throw new SnapshotGenerationError("SNAPSHOTS_CHANGED", "SNAPSHOTS_CHANGED: snapshots/ was replaced while it was being read");
+  }
 
   const snapshots = {} as Record<ProfileId, NormalizedTree>;
   for (const id of PROFILE_IDS) {
@@ -116,6 +156,27 @@ export function loadGeneration({ base = HERE }: TransactionPaths = {}): Snapshot
   const closure = closureTable(closureDocument);
   checkClosureCovers(snapshots, closure);
   return { snapshots, closure };
+}
+
+/** Directory-listed entry identities; a directory or in-place file replacement changes the string. */
+function generationFingerprint(dir: string): string {
+  let names: string[];
+  try {
+    names = readdirSync(dir).sort();
+  } catch (error) {
+    if (errorCode(error) === "ENOENT") return "absent";
+    throw new SnapshotGenerationError("SNAPSHOTS_INVALID", `SNAPSHOTS_INVALID: cannot list snapshots/: ${causeOf(error)}`);
+  }
+  return names
+    .map((name) => {
+      try {
+        const stats = statSync(join(dir, name));
+        return `${name}:${stats.ino}:${stats.size}:${stats.mtimeMs}`;
+      } catch (error) {
+        return `${name}:${causeOf(error)}`;
+      }
+    })
+    .join("|");
 }
 
 function generationDocument(text: string, name: GenerationFile): Record<string, unknown> {
@@ -146,7 +207,7 @@ function pinOf(document: Record<string, unknown>, name: GenerationFile): unknown
   return isPlainObject(header) ? header["pin"] : undefined;
 }
 
-/** A snapshot document's row tree; its profile header must name the file it lives in. */
+/** A snapshot document's row tree; the profile header, unique non-empty ids and required composition must hold. */
 function configTree(document: Record<string, unknown>, name: GenerationFile, profile: ProfileId): NormalizedTree {
   const header = document["$snapshot"];
   const reported = isPlainObject(header) ? header["profile"] : undefined;
@@ -154,8 +215,24 @@ function configTree(document: Record<string, unknown>, name: GenerationFile, pro
     throw new SnapshotGenerationError("SNAPSHOTS_INVALID", `SNAPSHOTS_INVALID: ${name} carries profile ${String(reported)}, expected ${profile}`);
   }
   const config = document["config"];
-  if (!Array.isArray(config) || config.some((row) => !isPlainObject(row) || typeof row["id"] !== "string")) {
-    throw new SnapshotGenerationError("SNAPSHOTS_INVALID", `SNAPSHOTS_INVALID: ${name} does not carry a row array`);
+  if (!Array.isArray(config) || config.length === 0) {
+    throw new SnapshotGenerationError("SNAPSHOTS_INVALID", `SNAPSHOTS_INVALID: ${name} carries no rows`);
+  }
+  const ids = new Set<string>();
+  for (const row of config) {
+    const id = isPlainObject(row) && typeof row["id"] === "string" ? row["id"] : "";
+    if (id.length === 0) throw new SnapshotGenerationError("SNAPSHOTS_INVALID", `SNAPSHOTS_INVALID: ${name} carries a row without an id`);
+    if (ids.has(id)) throw new SnapshotGenerationError("SNAPSHOTS_INVALID", `SNAPSHOTS_INVALID: ${name} repeats row ${id}`);
+    ids.add(id);
+  }
+  const required = REQUIRED_PROFILE_ROWS[profile];
+  const missing = required.filter((id) => !ids.has(id));
+  if (missing.length > 0) {
+    throw new SnapshotGenerationError("SNAPSHOTS_INVALID", `SNAPSHOTS_INVALID: ${name} does not carry ${missing.join(", ")}`);
+  }
+  const extra = [...ids].filter((id) => !required.includes(id));
+  if (profile === "console" && extra.length > 0) {
+    throw new SnapshotGenerationError("SNAPSHOTS_INVALID", `SNAPSHOTS_INVALID: ${name} carries ${extra.join(", ")} outside the console composition`);
   }
   return config as NormalizedTree;
 }
