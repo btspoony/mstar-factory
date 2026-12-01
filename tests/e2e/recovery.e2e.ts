@@ -1,0 +1,131 @@
+import { existsSync } from "node:fs";
+import { afterEach, describe, expect, it } from "vitest";
+import type { FactoryId } from "../../packages/node/src/domain/index.js";
+import { worktreePathFor } from "../../packages/node/src/workspace/worktree.js";
+import { request } from "./fixtures/http.js";
+import {
+  expireAllLeases,
+  listLeases,
+  openLeaseDb,
+  type CellId,
+  type LeaseDb,
+} from "./fixtures/lease.js";
+import { cleanupHubs, startHub, type SpawnedHub } from "./fixtures/process.js";
+import { makeRepo, type TempRepo } from "./fixtures/repo.js";
+
+interface FactoryBody {
+  readonly id: string;
+}
+
+interface CellBody {
+  readonly id: string;
+  readonly state: string;
+}
+
+interface ErrorBody {
+  readonly error: {
+    readonly code: string;
+    readonly message: string;
+    readonly details: Record<string, unknown>;
+  };
+}
+
+let hub: SpawnedHub | undefined;
+let temp: TempRepo | undefined;
+let db: LeaseDb | undefined;
+
+afterEach(async (context) => {
+  // Every Hub here is killed explicitly; one still running is a leak `cleanupHubs` reports.
+  if (hub !== undefined) {
+    hub.stop("SIGKILL");
+    await hub.exited;
+    hub = undefined;
+  }
+  await cleanupHubs(context);
+  db?.close();
+  db = undefined;
+  await temp?.cleanup();
+  temp = undefined;
+});
+
+async function createFactory(base: string): Promise<FactoryBody> {
+  const created = await request(base, "POST", "/factories", { name: "e2e" });
+  expect(created.status).toBe(201);
+  return created.body as FactoryBody;
+}
+
+describe("recovery", () => {
+  it("keeps a dead hub's leases live until they expire, then lands again with a higher epoch", async () => {
+    const repo = makeRepo();
+    temp = repo;
+
+    const a = await startHub(repo.stateDir);
+    hub = a;
+    const baseA = `http://127.0.0.1:${a.port}`;
+    const factory = await createFactory(baseA);
+
+    const cells: CellBody[] = [];
+    // The entry's `slotCap` is 4: four cells fill the slots exactly.
+    for (let index = 0; index < 4; index += 1) {
+      const landed = await request(baseA, "POST", `/factories/${factory.id}/cells`, {
+        repo: repo.repo,
+        charterText: `# cell ${index}\n`,
+      });
+      expect(landed.status).toBe(201);
+      cells.push(landed.body as CellBody);
+    }
+
+    a.stop("SIGKILL");
+    expect(await a.exited).toEqual({ code: null, signal: "SIGKILL" });
+    hub = undefined;
+
+    // Killing the process reclaims nothing: the worktrees stay on disk.
+    const fid = factory.id as FactoryId;
+    for (const cell of cells) {
+      expect(existsSync(worktreePathFor(repo.repo, fid, cell.id as CellId))).toBe(true);
+    }
+
+    // A lease is judged by its TTL, never by a pid: the dead hub's rows are still live.
+    const leasesDb = openLeaseDb(repo.stateDir);
+    db = leasesDb;
+    const leases = cells.flatMap((cell) => listLeases(leasesDb, cell.id as CellId));
+    expect(leases).toHaveLength(4);
+    expect(leases.every((lease) => lease.kind === "slot")).toBe(true);
+    const now = Date.now();
+    for (const lease of leases) {
+      expect(lease.pid).toBe(a.pid);
+      expect(Date.parse(lease.expiresAt)).toBeGreaterThan(now);
+    }
+    const epochs = leases.map((lease) => lease.epoch);
+
+    const b = await startHub(repo.stateDir);
+    hub = b;
+    const baseB = `http://127.0.0.1:${b.port}`;
+
+    // The registry is in memory, so a restart starts empty — current behaviour, recorded here.
+    expect(await request(baseB, "GET", "/status")).toEqual({
+      status: 200,
+      body: { factories: [], cells: [], pending: [] },
+    });
+
+    const factoryB = await createFactory(baseB);
+    const landing = { repo: repo.repo, charterText: "# recovered\n" };
+    const refused = await request(baseB, "POST", `/factories/${factoryB.id}/cells`, landing);
+    expect(refused.status).toBe(409);
+    const { error } = refused.body as ErrorBody;
+    expect(error.code).toBe("LEASE_REFUSED");
+    // The dead hub's leases still hold every slot until their deadline passes.
+    expect(error.details["reason"]).toBe("waiting_global_slot");
+
+    expireAllLeases(leasesDb);
+    const relanded = await request(baseB, "POST", `/factories/${factoryB.id}/cells`, landing);
+    expect(relanded.status).toBe(201);
+    const recovered = relanded.body as CellBody;
+    expect(recovered.state).toBe("READY");
+
+    const fresh = listLeases(leasesDb, recovered.id as CellId);
+    expect(fresh.map((lease) => lease.kind)).toEqual(["slot"]);
+    // The epoch is monotonic across the restart: the new lease never reuses a dead one's value.
+    expect(fresh[0]?.epoch).toBeGreaterThan(Math.max(...epochs));
+  });
+});
