@@ -1,7 +1,7 @@
 import { randomBytes, timingSafeEqual } from "node:crypto";
 import { chmodSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { TOKEN_FILE } from "./state-dir.js";
+import { TOKEN_FILE } from "./state-dir.ts";
 
 const BEARER = "Bearer ";
 

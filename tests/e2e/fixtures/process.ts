@@ -1,4 +1,5 @@
 import { spawn, type ChildProcess } from "node:child_process";
+import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -40,7 +41,18 @@ interface Managed {
 
 export interface SpawnedHub extends Managed {
   readonly port: number;
+  readonly stateDir: string;
+  /** The bearer the Hub wrote into `stateDir`; every mutating request needs it. */
+  readonly token: string;
   stop(signal?: NodeJS.Signals): void;
+}
+
+/** The token the Hub wrote at start; read after readiness, never assumed. */
+export function readToken(stateDir: string): string {
+  const path = join(stateDir, "hub.token");
+  const token = readFileSync(path, "utf8").trim();
+  if (token === "") throw new Error(`hub.token is empty: ${path}`);
+  return token;
 }
 
 interface Tracked extends Managed {
@@ -123,6 +135,8 @@ export async function startHub(
     child,
     pid,
     port,
+    stateDir,
+    token: readToken(stateDir),
     exited,
     stop: (signal: NodeJS.Signals = "SIGTERM") => {
       entry.stopping = true;

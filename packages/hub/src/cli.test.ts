@@ -12,6 +12,7 @@ import { cli } from "./cli.js";
 import type { ProbeReport } from "./env-probe.js";
 import { startServer, type ServerHandle } from "./server.js";
 import { createStore } from "./store.js";
+import { generateToken, readToken, writeToken } from "./token.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -48,18 +49,33 @@ async function newFile(name: string, content: string): Promise<string> {
   return path;
 }
 
-/** A hub on an ephemeral port, wired the way `dev.ts` wires it. */
-async function startHub(): Promise<number> {
+/** A hub on an ephemeral port, wired the way `dev.ts` wires it, with its `hub.token` in place. */
+async function startHub(): Promise<{ readonly port: number; readonly stateDir: string }> {
   const stateDir = await mkdtemp(join(tmpdir(), "mstar-cli-state-"));
   stateDirs.push(stateDir);
   const db = openLeaseDb(stateDir);
   dbs.push(db);
+  const token = generateToken();
+  writeToken(stateDir, token);
   const server = await startServer({
     port: 0,
-    deps: { store: createStore(), bus: createBus(), token: "cli-test-token", db, slotCap: 3, ttlMs: 60_000 },
+    deps: { store: createStore(), bus: createBus(), token, db, slotCap: 3, ttlMs: 60_000 },
   });
   started.push(server);
-  return server.port;
+  return { port: server.port, stateDir };
+}
+
+/** Runs `body` with `MSTAR_HUB_STATE_DIR` set (or removed), then restores the caller's value. */
+async function withStateDirEnv<T>(value: string | undefined, body: () => Promise<T>): Promise<T> {
+  const before = process.env.MSTAR_HUB_STATE_DIR;
+  if (value === undefined) delete process.env.MSTAR_HUB_STATE_DIR;
+  else process.env.MSTAR_HUB_STATE_DIR = value;
+  try {
+    return await body();
+  } finally {
+    if (before === undefined) delete process.env.MSTAR_HUB_STATE_DIR;
+    else process.env.MSTAR_HUB_STATE_DIR = before;
+  }
 }
 
 /** Runs `body` with the process cwd moved, then restores it: the CLI resolves --repo against it. */
@@ -107,11 +123,24 @@ function errorCodeOf(body: unknown): string {
   return error["code"];
 }
 
+/** One request header as `fetch` received it; absent and unset read the same. */
+function headerOf(init: RequestInit | undefined, name: string): string | undefined {
+  return (init?.headers as Record<string, string> | undefined)?.[name];
+}
+
 describe("hub cli", () => {
   it("creates a factory and prints it as one JSON object", async () => {
-    const port = await startHub();
+    const { port, stateDir } = await startHub();
 
-    const factory = await run(["factory", "create", "acme", "--port", String(port)]);
+    const factory = await run([
+      "factory",
+      "create",
+      "acme",
+      "--port",
+      String(port),
+      "--state-dir",
+      stateDir,
+    ]);
     expect(factory.code).toBe(0);
     const body = record(factory.body);
     expect(body["name"]).toBe("acme");
@@ -126,7 +155,7 @@ describe("hub cli", () => {
   });
 
   it("fails a factory whose charter file cannot be read, without reaching the Hub", async () => {
-    const port = await startHub();
+    const { port } = await startHub();
     const fetchSpy = vi.spyOn(globalThis, "fetch");
 
     try {
@@ -152,11 +181,19 @@ describe("hub cli", () => {
   });
 
   it("creates a cell from a charter file and prints the READY cell", async () => {
-    const port = await startHub();
+    const { port, stateDir } = await startHub();
     const repo = await newRepo();
     const charter = await newFile("charter.md", "# charter\n");
 
-    const factory = await run(["factory", "create", "acme", "--port", String(port)]);
+    const factory = await run([
+      "factory",
+      "create",
+      "acme",
+      "--port",
+      String(port),
+      "--state-dir",
+      stateDir,
+    ]);
     const factoryId = record(factory.body)["id"] as string;
 
     const cell = await run([
@@ -169,6 +206,8 @@ describe("hub cli", () => {
       charter,
       "--port",
       String(port),
+      "--state-dir",
+      stateDir,
     ]);
 
     expect(cell.code).toBe(0);
@@ -183,7 +222,7 @@ describe("hub cli", () => {
   });
 
   it("prints the usage line and sends nothing when --charter is missing", async () => {
-    const port = await startHub();
+    const { port } = await startHub();
     const fetchSpy = vi.spyOn(globalThis, "fetch");
     let raw = "";
 
@@ -221,7 +260,7 @@ describe("hub cli", () => {
   });
 
   it("rejects a flag that belongs to another command instead of ignoring it", async () => {
-    const port = await startHub();
+    const { port } = await startHub();
     const fetchSpy = vi.spyOn(globalThis, "fetch");
     let raw = "";
 
@@ -242,10 +281,18 @@ describe("hub cli", () => {
   });
 
   it("resolves a relative --repo in the caller's directory before sending", async () => {
-    const port = await startHub();
+    const { port, stateDir } = await startHub();
     const repo = await newRepo();
     const charter = await newFile("charter.md", "# charter\n");
-    const factory = await run(["factory", "create", "acme", "--port", String(port)]);
+    const factory = await run([
+      "factory",
+      "create",
+      "acme",
+      "--port",
+      String(port),
+      "--state-dir",
+      stateDir,
+    ]);
     const factoryId = record(factory.body)["id"] as string;
 
     // The caller's cwd is not the Hub's: a relative `--repo` must leave as an absolute path, or
@@ -261,6 +308,8 @@ describe("hub cli", () => {
         charter,
         "--port",
         String(port),
+        "--state-dir",
+        stateDir,
       ]),
     );
 
@@ -381,12 +430,20 @@ describe("hub cli", () => {
   });
 
   it("exits 1 with the domain error when the landing is refused", async () => {
-    const port = await startHub();
+    const { port, stateDir } = await startHub();
     // A repo that does not ignore .mstar/ cannot receive a charter, so the landing is refused.
     const repo = await newRepo("");
     const charter = await newFile("charter.md", "# charter\n");
 
-    const factory = await run(["factory", "create", "acme", "--port", String(port)]);
+    const factory = await run([
+      "factory",
+      "create",
+      "acme",
+      "--port",
+      String(port),
+      "--state-dir",
+      stateDir,
+    ]);
     const factoryId = record(factory.body)["id"] as string;
 
     const refused = await run([
@@ -399,9 +456,121 @@ describe("hub cli", () => {
       charter,
       "--port",
       String(port),
+      "--state-dir",
+      stateDir,
     ]);
 
     expect(refused.code).toBe(1);
     expect(errorCodeOf(refused.body)).toBe("LANDING_FAILED");
+  });
+
+  it("sends the state-dir bearer on POST and none on status", async () => {
+    const { port, stateDir } = await startHub();
+    const fetchSpy = vi.spyOn(globalThis, "fetch");
+
+    try {
+      const created = await run([
+        "factory",
+        "create",
+        "acme",
+        "--port",
+        String(port),
+        "--state-dir",
+        stateDir,
+      ]);
+      expect(created.code).toBe(0);
+      expect(headerOf(fetchSpy.mock.calls[0]?.[1], "authorization")).toBe(
+        `Bearer ${readToken(stateDir) as string}`,
+      );
+
+      const status = await run(["status", "--port", String(port)]);
+      expect(status.code).toBe(0);
+      expect(headerOf(fetchSpy.mock.calls[1]?.[1], "authorization")).toBeUndefined();
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
+
+  it("uses MSTAR_HUB_STATE_DIR when --state-dir is absent", async () => {
+    const { port, stateDir } = await startHub();
+
+    const created = await withStateDirEnv(stateDir, () =>
+      run(["factory", "create", "acme", "--port", String(port)]),
+    );
+
+    expect(created.code).toBe(0);
+    expect(record(created.body)["name"]).toBe("acme");
+  });
+
+  it("refuses without a hub.token, exit 1, and sends nothing", async () => {
+    const empty = await mkdtemp(join(tmpdir(), "mstar-cli-empty-"));
+    stateDirs.push(empty);
+    const fetchSpy = vi.spyOn(globalThis, "fetch");
+
+    try {
+      const refused = await run(["factory", "create", "acme", "--state-dir", empty]);
+
+      expect(refused.code).toBe(1);
+      expect(errorCodeOf(refused.body)).toBe("HUB_TOKEN_MISSING");
+      expect(record(record(refused.body)["error"])["details"]).toEqual({ dir: empty });
+      expect(fetchSpy).not.toHaveBeenCalled();
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
+
+  it("refuses a non-absolute --state-dir as a usage error", async () => {
+    const fetchSpy = vi.spyOn(globalThis, "fetch");
+    let raw = "";
+
+    try {
+      const code = await cli(["factory", "create", "acme", "--state-dir", "relative/dir"], (text) => {
+        raw += text;
+      });
+
+      expect(code).toBe(2);
+      expect(raw).toContain("--state-dir must be an absolute path");
+      expect(fetchSpy).not.toHaveBeenCalled();
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
+
+  it("reports HUB_STATE_DIR_INVALID when no state dir is configured", async () => {
+    const fetchSpy = vi.spyOn(globalThis, "fetch");
+
+    try {
+      const refused = await withStateDirEnv(undefined, () =>
+        run(["factory", "create", "acme", "--port", "4270"]),
+      );
+
+      expect(refused.code).toBe(1);
+      expect(errorCodeOf(refused.body)).toBe("HUB_STATE_DIR_INVALID");
+      expect(fetchSpy).not.toHaveBeenCalled();
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
+
+  it("emits the Hub's 401 body verbatim and exits 1", async () => {
+    const { port, stateDir } = await startHub();
+    // A stale token: the CLI sends it, the Hub refuses, and the refusal is what the caller sees.
+    await writeFile(join(stateDir, "hub.token"), "not-the-token\n");
+
+    const refused = await run([
+      "factory",
+      "create",
+      "acme",
+      "--port",
+      String(port),
+      "--state-dir",
+      stateDir,
+    ]);
+
+    expect(refused.code).toBe(1);
+    expect(errorCodeOf(refused.body)).toBe("UNAUTHORIZED");
+    expect(record(record(refused.body)["error"])["message"]).toBe(
+      "missing or invalid bearer token",
+    );
   });
 });
