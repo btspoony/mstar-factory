@@ -120,6 +120,15 @@ describe("dshAssertCommand usage", () => {
     ["unknown profile", [...REQUIRED, "--profile", "consolex"]],
     ["foreign flag", [...REQUIRED, "--token", "x"]],
     ["positional argument", [...REQUIRED, "extra"]],
+    ["duplicate --executable", [...REQUIRED, "--executable", EXECUTABLE]],
+    ["duplicate --dsh-home", [...REQUIRED, "--dsh-home", DSH_HOME]],
+    ["duplicate --node", [...REQUIRED, "--node", "/opt/node", "--node", "/opt/node"]],
+    ["duplicate --profile", [...REQUIRED, "--profile", "sdk", "--profile", "sdk"]],
+    ["duplicate --json", [...REQUIRED, "--json", "--json"]],
+    ["empty then valid --profile", [...REQUIRED, "--profile", "", "--profile", "sdk"]],
+    ["valid then empty --profile", [...REQUIRED, "--profile", "sdk", "--profile", ""]],
+    ["empty then valid --node", [...REQUIRED, "--node", "", "--node", "/opt/node"]],
+    ["valid then empty --dsh-home", ["--executable", EXECUTABLE, "--dsh-home", DSH_HOME, "--dsh-home", ""]],
   ];
 
   it.each(refused)("refuses %s with exit 2 before asserting", async (_name, argv) => {
@@ -136,6 +145,7 @@ describe("dshAssertCommand usage", () => {
       ["--profile", credential, ...REQUIRED],
       [...REQUIRED, `--token=${credential}`, credential],
       [...REQUIRED, credential],
+      [...REQUIRED, "--profile", "", "--profile", credential],
     ];
 
     for (const argv of variants) {

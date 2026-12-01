@@ -26,8 +26,14 @@ interface Parsed {
 /** Flags that carry no value; recorded as `"true"` without consuming the following argument. */
 const VALUELESS: Readonly<Record<string, true>> = { "--json": true };
 
-/** Every other `--name value` pair is taken as a flag; which ones this command accepts is checked later. */
-function parse(argv: readonly string[]): Parsed | undefined {
+/** A refused argv: a flag without its value, or the same flag twice. */
+type ParseFailure = "missing-value" | "duplicate";
+
+/**
+ * Every other `--name value` pair is taken as a flag; which ones this command accepts is checked later.
+ * A repeated flag is refused rather than overwritten, so no earlier occurrence can be validated away.
+ */
+function parse(argv: readonly string[]): Parsed | ParseFailure {
   const positionals: string[] = [];
   const flags = new Map<string, string>();
   for (let index = 0; index < argv.length; index += 1) {
@@ -37,12 +43,13 @@ function parse(argv: readonly string[]): Parsed | undefined {
       positionals.push(arg);
       continue;
     }
+    if (flags.has(arg)) return "duplicate";
     if (VALUELESS[arg] === true) {
       flags.set(arg, "true");
       continue;
     }
     const value = argv[index + 1];
-    if (value === undefined || value.startsWith("--")) return undefined;
+    if (value === undefined || value.startsWith("--")) return "missing-value";
     flags.set(arg, value);
     index += 1;
   }
@@ -115,7 +122,8 @@ export async function dshAssertCommand(
     return 0;
   }
   const parsed = parse(argv);
-  if (parsed === undefined) return usage(out, "error: a flag is missing its value");
+  if (parsed === "missing-value") return usage(out, "error: a flag is missing its value");
+  if (parsed === "duplicate") return usage(out, "error: a flag is repeated; see the usage below");
   // A diagnostic never repeats what the caller supplied: an argument can be a credential,
   // and usage output commonly lands in CI logs.
   if (parsed.positionals.length > 0) return usage(out, "error: unexpected argument; see the usage below");
