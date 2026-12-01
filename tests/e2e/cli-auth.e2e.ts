@@ -1,0 +1,335 @@
+import { randomBytes } from "node:crypto";
+import { mkdirSync, writeFileSync } from "node:fs";
+import { request as httpRequest } from "node:http";
+import { createRequire } from "node:module";
+import { join } from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
+import {
+  cleanupHubs,
+  containsBytes,
+  containsSecret,
+  containsTokenShape,
+  runCli,
+  startHub,
+  type CliResult,
+  type SpawnedHub,
+} from "./fixtures/process.js";
+import { makeRepo, type TempRepo } from "./fixtures/repo.js";
+
+/**
+ * `ws` is the Hub's dependency, not this workspace root's, so it resolves from the package that
+ * declares it (`fixtures/process.ts` resolves `vite-node` the same way). Only the client surface
+ * this file uses is typed here; the package has no types of its own.
+ */
+interface ClientSocket {
+  on(event: string, listener: (data: unknown) => void): void;
+  once(event: string, listener: (cause: Error) => void): void;
+  terminate(): void;
+}
+
+const { WebSocket } = createRequire(new URL("../../packages/hub/package.json", import.meta.url))("ws") as {
+  readonly WebSocket: new (url: string, options: { readonly headers: Record<string, string> }) => ClientSocket;
+};
+
+let hub: SpawnedHub | undefined;
+let temp: TempRepo | undefined;
+const sockets: ClientSocket[] = [];
+
+afterEach(async (context) => {
+  // Terminated first: the Hub's stop drains connected clients.
+  for (const socket of sockets.splice(0)) socket.terminate();
+  try {
+    hub?.stop();
+    hub = undefined;
+    // `cleanupHubs` owns the bounded wait and the force-kill; this hook only requests the stop.
+    await cleanupHubs(context);
+  } finally {
+    // The root goes even when the Hub cleanup reports a leak; that error still reaches the test.
+    await temp?.cleanup();
+    temp = undefined;
+  }
+});
+
+/** The temp root and a spawned Hub on it; both are removed after the test. */
+async function spawn(): Promise<{ readonly hub: SpawnedHub; readonly temp: TempRepo }> {
+  const repo = makeRepo();
+  // Registered before the await, so a Hub that fails to start leaves no root behind.
+  temp = repo;
+  const started = await startHub(repo.stateDir);
+  hub = started;
+  return { hub: started, temp: repo };
+}
+
+/** The child's environment with `MSTAR_HUB_STATE_DIR` set, or absent when no state dir is given. */
+function cliEnv(stateDir: string | undefined): NodeJS.ProcessEnv {
+  const env = { ...process.env };
+  if (stateDir === undefined) delete env["MSTAR_HUB_STATE_DIR"];
+  else env["MSTAR_HUB_STATE_DIR"] = stateDir;
+  return env;
+}
+
+function objectOf(value: unknown): Record<string, unknown> {
+  if (typeof value !== "object" || value === null) throw new Error("body is not an object");
+  return value as Record<string, unknown>;
+}
+
+/**
+ * The parsed body, but only after the capture passed the secret gate: no byte of a token-bearing
+ * stream can reach `JSON.parse`'s message (V8 quotes the input) or a matcher's received-value diff.
+ * The parse error is deliberately generic for the same reason.
+ */
+function bodyOf(run: CliResult, credentials: readonly string[]): unknown {
+  for (const credential of credentials) {
+    expectNoSecret("cli stdout", run.stdout, credential);
+    expectNoSecret("cli stderr", run.stderr, credential);
+  }
+  try {
+    return JSON.parse(run.stdout.toString("utf8"));
+  } catch {
+    throw new Error("CLI stdout is not JSON");
+  }
+}
+
+function errorCodeOf(body: unknown): string {
+  const code = objectOf(objectOf(body)["error"])["code"];
+  if (typeof code !== "string") throw new Error("error body has no code");
+  return code;
+}
+
+/**
+ * The secret gate for one stream: the credential's UTF-8 bytes, the 32 bytes it was generated
+ * from, and any bearer-shaped run must all be absent. A failure names the stream and the form only
+ * — the value never reaches a matcher argument or a message.
+ */
+function expectNoSecret(label: string, bytes: Buffer, token: string): void {
+  const found = containsSecret(bytes, token);
+  expect(found === "none", `${label}: ${found}`).toBe(true);
+  expect(containsTokenShape(bytes), `${label}: token shape`).toBe(false);
+}
+
+/**
+ * Stops the Hub, awaits its exit, and only then asserts over the complete capture: a leak in a
+ * shutdown line, in the Origin-refusal path, or in a byte the pipe delivered after `exit` is
+ * covered. Every CLI run's own stdout/stderr is checked in the same pass.
+ */
+async function expectNoLeakAfterExit(
+  started: { readonly hub: SpawnedHub },
+  credentials: readonly string[],
+  runs: readonly CliResult[],
+): Promise<void> {
+  started.hub.stop();
+  expect(await started.hub.exited).toEqual({ code: 0, signal: null });
+  // The gate must search real bytes: an empty or pre-exit capture would pass every check below.
+  expect(started.hub.stdoutBytes().length).toBeGreaterThan(0);
+
+  for (const credential of credentials) {
+    expectNoSecret("hub stdout", started.hub.stdoutBytes(), credential);
+    expectNoSecret("hub stderr", started.hub.stderrBytes(), credential);
+    expectNoSecret("hub output", started.hub.outputBytes(), credential);
+    for (const run of runs) {
+      expectNoSecret("cli stdout", run.stdout, credential);
+      expectNoSecret("cli stderr", run.stderr, credential);
+    }
+  }
+}
+
+interface Frame {
+  readonly seq: number;
+  readonly event: { readonly type: string; readonly factory?: { readonly id: string } };
+}
+
+/** A bearer subscriber on `/ws/hub/summary`, open before the CLI runs so no frame is missed. */
+async function subscribe(port: number, token: string): Promise<ClientSocket> {
+  const socket = new WebSocket(`ws://127.0.0.1:${port}/ws/hub/summary`, {
+    headers: { authorization: `Bearer ${token}` },
+  });
+  sockets.push(socket);
+  await new Promise<void>((settle, fail) => {
+    socket.once("open", () => settle());
+    socket.once("error", fail);
+  });
+  return socket;
+}
+
+/** Settles on the first `factory.created` frame this subscriber receives. */
+function firstFactoryCreated(socket: ClientSocket): Promise<Frame> {
+  return new Promise((settle, fail) => {
+    const timer = setTimeout(() => fail(new Error("no factory.created frame within 10 s")), 10_000);
+    socket.on("message", (data) => {
+      const frame = JSON.parse(String(data)) as Frame;
+      if (frame.event.type !== "factory.created") return;
+      clearTimeout(timer);
+      settle(frame);
+    });
+  });
+}
+
+interface Refusal {
+  readonly status: number;
+  readonly body: unknown;
+}
+
+/**
+ * `authedRequest` carries no `Origin`, and a browser page's Origin is the header under test: the
+ * same authenticated POST with that one header added.
+ */
+function postWithOrigin(port: number, token: string, origin: string, body: unknown): Promise<Refusal> {
+  return new Promise((settle, fail) => {
+    const req = httpRequest(
+      {
+        host: "127.0.0.1",
+        port,
+        path: "/factories",
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${token}`,
+          origin,
+        },
+      },
+      (res) => {
+        const chunks: Buffer[] = [];
+        res.on("data", (chunk: Buffer) => chunks.push(chunk));
+        res.once("error", fail);
+        res.once("end", () => {
+          settle({ status: res.statusCode ?? 0, body: JSON.parse(Buffer.concat(chunks).toString("utf8")) });
+        });
+      },
+    );
+    req.once("error", fail);
+    req.end(JSON.stringify(body));
+  });
+}
+
+describe("raw byte leak seams", () => {
+  /**
+   * The review's finding: a capture that decodes to UTF-8 on the way in cannot retain a credential
+   * whose 32 generated bytes are not valid UTF-8, so the decoded arm has to read the bytes.
+   */
+  const generated = Buffer.from(Array.from({ length: 32 }, (_, index) => (index * 7 + 0x80) % 256));
+  const token = generated.toString("base64url");
+
+  it("detects the token's decoded bytes even when they are not valid UTF-8", () => {
+    expect(token).toMatch(/^[A-Za-z0-9_-]{43}$/);
+    expect(containsSecret(generated, token)).toBe("decoded");
+    // What a string capture would have produced: the needle is gone, so the leak would have passed.
+    expect(containsBytes(Buffer.from(generated.toString("utf8"), "utf8"), generated)).toBe(false);
+  });
+
+  it("names the text and shape forms and leaves a clean stream alone", () => {
+    expect(containsSecret(Buffer.from(`bearer ${token}\n`, "utf8"), token)).toBe("text");
+    expect(containsSecret(Buffer.from("a".repeat(43), "utf8"), token)).toBe("shape");
+    expect(containsTokenShape(Buffer.from("a".repeat(42), "utf8"))).toBe(false);
+    expect(containsSecret(Buffer.from("hub: listening\n", "utf8"), token)).toBe("none");
+  });
+});
+
+/** The thrown message, so a regression can prove what a failure diagnostic would print. */
+function messageOf(body: () => unknown): string {
+  try {
+    body();
+    return "<no error>";
+  } catch (cause) {
+    return cause instanceof Error ? cause.message : String(cause);
+  }
+}
+
+describe("diagnostic safety", () => {
+  const token = randomBytes(32).toString("base64url");
+  const runOf = (stdout: string): CliResult => ({
+    exitCode: 1,
+    stdout: Buffer.from(stdout, "utf8"),
+    stderr: Buffer.alloc(0),
+  });
+
+  it("refuses a token-bearing body before any matcher sees it", () => {
+    // Valid JSON with the token in an unexpected field: `toMatchObject` would print the object.
+    const message = messageOf(() => bodyOf(runOf(JSON.stringify({ name: token })), [token]));
+    expect(message).toContain("cli stdout: text");
+    expect(containsSecret(Buffer.from(message, "utf8"), token)).toBe("none");
+  });
+
+  it("keeps a malformed capture out of the parse error", () => {
+    // `JSON.parse` quotes the offending input in its own message: the disclosure path being closed.
+    expect(messageOf(() => JSON.parse("not json"))).toContain("not json");
+    expect(messageOf(() => bodyOf(runOf("not json"), []))).toBe("CLI stdout is not JSON");
+  });
+
+  it("gates a malformed token-bearing capture before parsing it", () => {
+    const message = messageOf(() => bodyOf(runOf(`x${token}`), [token]));
+    expect(message).toContain("cli stdout: text");
+    expect(containsSecret(Buffer.from(message, "utf8"), token)).toBe("none");
+  });
+});
+
+describe("cli auth", () => {
+  it("creates a factory through the real CLI and delivers factory.created to a bearer subscriber", async () => {
+    const started = await spawn();
+    const socket = await subscribe(started.hub.port, started.hub.token);
+    const created = firstFactoryCreated(socket);
+
+    const run = await runCli(
+      ["factory", "create", "cli-e2e", "--port", String(started.hub.port)],
+      cliEnv(started.hub.stateDir),
+    );
+
+    expect(run.exitCode).toBe(0);
+    const body = objectOf(bodyOf(run, [started.hub.token]));
+    expect(body).toMatchObject({ name: "cli-e2e", charterPath: null, runState: "running" });
+    const id = body["id"];
+    expect(typeof id).toBe("string");
+
+    const frame = await created;
+    expect(frame.event.factory?.id).toBe(id);
+    expect(frame.seq).toBeGreaterThan(0);
+
+    // Released before the stop, so the drain waits on nothing this test still holds.
+    socket.terminate();
+    await expectNoLeakAfterExit(started, [started.hub.token], [run]);
+  });
+
+  it("refuses to run without a state dir, before any request", async () => {
+    const started = await spawn();
+    const run = await runCli(
+      ["factory", "create", "cli-e2e", "--port", String(started.hub.port)],
+      cliEnv(undefined),
+    );
+
+    expect(run.exitCode).toBe(1);
+    expect(errorCodeOf(bodyOf(run, [started.hub.token]))).toBe("HUB_STATE_DIR_INVALID");
+
+    await expectNoLeakAfterExit(started, [started.hub.token], [run]);
+  });
+
+  it("refuses a token from another state directory", async () => {
+    const started = await spawn();
+    // A real second bearer: the CLI supplies it, the Hub never accepts it, and both must stay out
+    // of every capture.
+    const wrongToken = randomBytes(32).toString("base64url");
+    const other = join(started.temp.root, "other-state");
+    mkdirSync(other, { mode: 0o700, recursive: true });
+    writeFileSync(join(other, "hub.token"), `${wrongToken}\n`, { mode: 0o600 });
+
+    const run = await runCli(
+      ["factory", "create", "cli-e2e", "--port", String(started.hub.port)],
+      cliEnv(other),
+    );
+
+    expect(run.exitCode).toBe(1);
+    expect(errorCodeOf(bodyOf(run, [started.hub.token, wrongToken]))).toBe("UNAUTHORIZED");
+
+    await expectNoLeakAfterExit(started, [started.hub.token, wrongToken], [run]);
+  });
+
+  it("refuses a factory create from a foreign Origin", async () => {
+    const started = await spawn();
+    const refused = await postWithOrigin(started.hub.port, started.hub.token, "http://evil.example", {
+      name: "cli-e2e",
+    });
+
+    expect(refused.status).toBe(403);
+    expect(errorCodeOf(refused.body)).toBe("ORIGIN_REFUSED");
+
+    await expectNoLeakAfterExit(started, [started.hub.token], []);
+  });
+});

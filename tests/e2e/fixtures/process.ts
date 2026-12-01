@@ -114,6 +114,30 @@ export interface Exit {
   readonly signal: NodeJS.Signals | null;
 }
 
+/** Byte-level `indexOf` as a boolean: a hit never escapes into a message. */
+export function containsBytes(haystack: Buffer, needle: Buffer): boolean {
+  return haystack.indexOf(needle) !== -1;
+}
+
+/**
+ * Any 43-byte `[A-Za-z0-9_-]` run — the base64url length of a 32-byte bearer. Matched over a
+ * latin1 view so every byte maps to exactly one character and a non-UTF-8 byte cannot split a run.
+ */
+export function containsTokenShape(bytes: Buffer): boolean {
+  return /[A-Za-z0-9_-]{43}/.test(bytes.toString("latin1"));
+}
+
+/**
+ * Which form of `token` the raw bytes carry, or `"none"`. The token may leak as its own UTF-8 text,
+ * as the 32 bytes it was generated from, or as any bearer-shaped run; only the kind is returned, so
+ * an assertion message or a printed failure can never carry the credential itself.
+ */
+export function containsSecret(haystack: Buffer, token: string): "none" | "text" | "decoded" | "shape" {
+  if (containsBytes(haystack, Buffer.from(token, "utf8"))) return "text";
+  if (containsBytes(haystack, Buffer.from(token, "base64url"))) return "decoded";
+  return containsTokenShape(haystack) ? "shape" : "none";
+}
+
 /**
  * A child the fixture owns: enough to wait for it under a bound and to explain a failure.
  * `stopping` records that the test asked for a stop, so teardown may wait for it gracefully.
@@ -121,7 +145,10 @@ export interface Exit {
 interface Managed {
   readonly child: ChildProcess;
   readonly pid: number;
-  /** Settles once the process is gone; `stop()` only sends the signal. */
+  /**
+   * Settles once the process is gone *and* its pipes are drained (`close`, not `exit`): a caller
+   * that reads the capture afterwards must see every byte the child wrote, including its last.
+   */
   readonly exited: Promise<Exit>;
   /** Both streams' evidence so far, truncated per stream, with bearer-shaped values redacted. */
   output(): string;
@@ -138,7 +165,42 @@ export interface SpawnedHub extends Managed {
   readonly stateDir: string;
   /** The bearer the Hub wrote into `stateDir`; every mutating request needs it. */
   readonly token: string;
+  /** Every byte the child wrote to stdout, in arrival order and before any decoding. */
+  stdoutBytes(): Buffer;
+  /** Every byte the child wrote to stderr, in arrival order and before any decoding. */
+  stderrBytes(): Buffer;
+  /** Both streams' raw bytes, `stdout` first; the pair a single-seam leak check can read. */
+  outputBytes(): Buffer;
   stop(signal?: NodeJS.Signals): void;
+}
+
+/** One finished CLI run: the exit code and both pipes exactly as the child wrote them. */
+export interface CliResult {
+  readonly exitCode: number | null;
+  readonly stdout: Buffer;
+  readonly stderr: Buffer;
+}
+
+/**
+ * The CLI as an operator runs it: `node <hub>/src/cli.ts`, with both pipes captured as the child's
+ * own bytes. Nothing is decoded on the way, so a leak that is not valid UTF-8 is still visible to
+ * `containsSecret`; `close` (not `exit`) settles the result, so the capture is complete.
+ */
+export function runCli(args: readonly string[], env: NodeJS.ProcessEnv): Promise<CliResult> {
+  const child = spawn(process.execPath, [join(HUB_DIR, "src", "cli.ts"), ...args], {
+    cwd: HUB_DIR,
+    env,
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  const stdout: Buffer[] = [];
+  const stderr: Buffer[] = [];
+  child.stdout!.on("data", (chunk: Buffer) => stdout.push(chunk));
+  child.stderr!.on("data", (chunk: Buffer) => stderr.push(chunk));
+  const exitCode = new Promise<number | null>((settle, fail) => {
+    child.once("error", fail);
+    child.once("close", (code) => settle(code));
+  });
+  return exitCode.then((code) => ({ exitCode: code, stdout: Buffer.concat(stdout), stderr: Buffer.concat(stderr) }));
 }
 
 /** The token the Hub wrote at start; read after readiness, never assumed. */
@@ -193,9 +255,16 @@ export async function startHub(
 
   const capture = createCapture(OUTPUT_LIMIT);
   const append = (stream: Stream, chunk: string): void => capture.push(stream, chunk);
-  // `Promise.withResolvers` is es2024; this workspace targets es2023.
+  // The child's own bytes, kept whole: the leak gate inspects these, so a credential that is not
+  // valid UTF-8 must survive capture instead of becoming a replacement character.
+  const stdoutChunks: Buffer[] = [];
+  const stderrChunks: Buffer[] = [];
+  const stdoutBytes = (): Buffer => Buffer.concat(stdoutChunks);
+  const stderrBytes = (): Buffer => Buffer.concat(stderrChunks);
+  // `Promise.withResolvers` is es2024; this workspace targets es2023. `close`, not `exit`: it also
+  // means both pipes are drained, which a test that reads the capture needs.
   const exited = new Promise<Exit>((resolve) => {
-    child.once("exit", (code, signal) => resolve({ code, signal }));
+    child.once("close", (code, signal) => resolve({ code, signal }));
   });
   // One accessor pair for both the returned hub and the tracked entry: `cleanupHubs` prints the
   // entry, so a second raw accessor here is exactly the disclosure this fixture must not have.
@@ -204,21 +273,26 @@ export async function startHub(
   // Tracked before readiness is awaited, so a child that never listens is still reaped by cleanup.
   tracked.push(entry);
 
-  // Readiness is scanned from this file's own stdout buffer only: a full diagnostics buffer must
-  // not hide the ready line, and stderr can never supply a port.
+  // Readiness is scanned from this file's own stdout text only: a full diagnostics buffer must not
+  // hide the ready line, and stderr can never supply a port.
   let stdout = "";
   let resolved = false;
   const port = await new Promise<number>((resolve, reject) => {
-    child.stdout!.setEncoding("utf8").on("data", (chunk: string) => {
-      append("stdout", chunk);
+    child.stdout!.on("data", (chunk: Buffer) => {
+      stdoutChunks.push(chunk);
+      const text = chunk.toString("utf8");
+      append("stdout", text);
       if (resolved) return;
-      stdout += chunk;
+      stdout += text;
       const announced = readinessPort(stdout);
       if (announced === undefined) return;
       resolved = true;
       resolve(announced);
     });
-    child.stderr!.setEncoding("utf8").on("data", (chunk: string) => append("stderr", chunk));
+    child.stderr!.on("data", (chunk: Buffer) => {
+      stderrChunks.push(chunk);
+      append("stderr", chunk.toString("utf8"));
+    });
     child.once("error", reject);
     // A Hub that dies before listening fails the start with its own output, not a test timeout.
     // The message is what a failing assertion formats, so the bearer is already gone from it.
@@ -240,6 +314,9 @@ export async function startHub(
     },
     output,
     leaksBearer,
+    stdoutBytes,
+    stderrBytes,
+    outputBytes: () => Buffer.concat([...stdoutChunks, ...stderrChunks]),
   };
 }
 

@@ -47,12 +47,14 @@ export const RUN_TIMEOUT_MS: RunTimeouts = { version: 5_000, dump: 30_000 };
 
 /** A failed dsh child; `code` is what the guard reports as the violation code. */
 export class DshRunError extends Error {
-  constructor(
-    readonly code: LaunchCode,
-    message: string,
-  ) {
+  // A field, not a parameter property: `node cli.ts` imports this graph under Node's
+  // strip-only type stripping, which refuses constructor parameter properties.
+  readonly code: LaunchCode;
+
+  constructor(code: LaunchCode, message: string) {
     super(message);
     this.name = "DshRunError";
+    this.code = code;
   }
 }
 
