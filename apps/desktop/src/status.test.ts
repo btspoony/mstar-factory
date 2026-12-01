@@ -6,8 +6,10 @@ import {
   hubStatus,
   isShellError,
   probeError,
+  probePanel,
   probeRows,
   type PingOutcome,
+  type ProbeRow,
   type ShellError,
 } from "./status.ts";
 
@@ -16,12 +18,12 @@ const shellError = (code: string, message: string): ShellError => ({ code, messa
 describe("hubStatus", () => {
   const online: PingOutcome = { ok: true, origin: "127.0.0.1:4270" };
 
-  it("shows 未配置 while the token is missing, even when the Hub answers", () => {
-    expect(hubStatus(false, online)).toEqual({ label: "未配置", tone: "pending" });
+  it("shows 未配置 before any ping has answered", () => {
+    expect(hubStatus(null)).toEqual({ label: "未配置", tone: "pending" });
   });
 
-  it("shows 在线 with the origin the ping answered on", () => {
-    expect(hubStatus(true, online)).toEqual({ label: "在线 127.0.0.1:4270", tone: "ok" });
+  it("shows 在线 with the origin the ping answered on, token or not", () => {
+    expect(hubStatus(online)).toEqual({ label: "在线 127.0.0.1:4270", tone: "ok" });
   });
 
   it("shows 离线 on HUB_UNREACHABLE", () => {
@@ -29,7 +31,7 @@ describe("hubStatus", () => {
       ok: false,
       error: shellError("HUB_UNREACHABLE", "Hub unreachable: connection refused"),
     };
-    expect(hubStatus(true, ping)).toEqual({ label: "离线", tone: "error" });
+    expect(hubStatus(ping)).toEqual({ label: "离线", tone: "error" });
   });
 
   it("renders any other shell error verbatim in the status line", () => {
@@ -37,7 +39,7 @@ describe("hubStatus", () => {
       ok: false,
       error: shellError("TOKEN_UNREADABLE", "cannot read /x/hub.token: permission denied"),
     };
-    expect(hubStatus(true, ping)).toEqual({
+    expect(hubStatus(ping)).toEqual({
       label: "cannot read /x/hub.token: permission denied",
       tone: "error",
     });
@@ -78,6 +80,44 @@ describe("probeError", () => {
     expect(
       probeError(shellError("ENV_UNAVAILABLE", "environment probe unavailable: PROBE_BUSY")),
     ).toBe("environment probe unavailable: PROBE_BUSY");
+  });
+});
+
+describe("probePanel", () => {
+  const previous: ProbeRow[] = [
+    { id: "node", version: "24.22.3", required: "24.22.3", status: "通过" },
+    { id: "dsh", version: "0.2.2", required: "-", status: "仅报告（待升级 0.2.3）" },
+  ];
+
+  it("keeps the previous rows untouched on HUB_UNREACHABLE and shows Hub 未运行 under them", () => {
+    const panel = probePanel(previous, {
+      ok: false,
+      error: shellError("HUB_UNREACHABLE", "Hub unreachable: connection refused"),
+    });
+    expect(panel).toEqual({ rows: previous, error: "Hub 未运行" });
+  });
+
+  it("keeps the previous rows on any other probe error and shows the message verbatim", () => {
+    const panel = probePanel(previous, {
+      ok: false,
+      error: shellError("ENV_UNAVAILABLE", "environment probe unavailable: PROBE_BUSY"),
+    });
+    expect(panel).toEqual({
+      rows: previous,
+      error: "environment probe unavailable: PROBE_BUSY",
+    });
+  });
+
+  it("replaces the rows and clears the error when the probe answers", () => {
+    const report: ProbeReport = {
+      ok: true,
+      probes: [{ id: "pnpm", status: "fail", version: null, found: false, required: "12.21.0" }],
+    };
+    const panel = probePanel(previous, { ok: true, report });
+    expect(panel).toEqual({
+      rows: [{ id: "pnpm", version: "-", required: "12.21.0", status: "未通过" }],
+      error: null,
+    });
   });
 });
 

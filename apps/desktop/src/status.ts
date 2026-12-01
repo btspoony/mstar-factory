@@ -28,11 +28,12 @@ export type PingOutcome =
   | { readonly ok: false; readonly error: ShellError };
 
 /**
- * Status line per the front-end table. The token state leads: until A-21 writes
- * `hub.token`, "未配置" is the honest window even when the Hub answers.
+ * Status line per the front-end table. Connectivity drives the line once a
+ * ping has answered; `null` is the pre-ping window where "未配置" is the only
+ * honest label — a missing token must never mask an online or offline Hub.
  */
-export function hubStatus(configured: boolean, ping: PingOutcome): HubState {
-  if (!configured) return { label: "未配置", tone: "pending" };
+export function hubStatus(ping: PingOutcome | null): HubState {
+  if (ping === null) return { label: "未配置", tone: "pending" };
   if (ping.ok) return { label: `在线 ${ping.origin}`, tone: "ok" };
   if (ping.error.code === "HUB_UNREACHABLE") return { label: "离线", tone: "error" };
   return { label: ping.error.message, tone: "error" };
@@ -68,4 +69,23 @@ export function probeRows(report: ProbeReport): ProbeRow[] {
  */
 export function probeError(error: ShellError): string {
   return error.code === "HUB_UNREACHABLE" ? "Hub 未运行" : error.message;
+}
+
+export type ProbeOutcome =
+  | { readonly ok: true; readonly report: ProbeReport }
+  | { readonly ok: false; readonly error: ShellError };
+
+export interface ProbePanel {
+  readonly rows: ProbeRow[];
+  readonly error: string | null;
+}
+
+/**
+ * One refresh of the environment table. A report replaces the rows and clears
+ * the error; a failed probe keeps the previous rows untouched and shows the
+ * error text under them — never emptying the table because the Hub is gone.
+ */
+export function probePanel(previous: ProbeRow[], outcome: ProbeOutcome): ProbePanel {
+  if (outcome.ok) return { rows: probeRows(outcome.report), error: null };
+  return { rows: previous, error: probeError(outcome.error) };
 }

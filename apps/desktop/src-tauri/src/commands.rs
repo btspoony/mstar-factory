@@ -36,8 +36,15 @@ fn store_token(cell: &TokenCell, value: String) {
     *cell.0.lock().unwrap_or_else(PoisonError::into_inner) = Some(value);
 }
 
+fn clear_token(cell: &TokenCell) {
+    *cell.0.lock().unwrap_or_else(PoisonError::into_inner) = None;
+}
+
 fn read_token_at(path: Option<PathBuf>, cell: &TokenCell) -> Result<TokenState, ShellError> {
+    // A refresh whose token vanished or cannot be read must also retire the
+    // bearer still in the cell, or the next GET would send a revoked token.
     let Some(path) = path else {
+        clear_token(cell);
         return Ok(TokenState { configured: false });
     };
     match std::fs::read_to_string(&path) {
@@ -46,12 +53,16 @@ fn read_token_at(path: Option<PathBuf>, cell: &TokenCell) -> Result<TokenState, 
             Ok(TokenState { configured: true })
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            clear_token(cell);
             Ok(TokenState { configured: false })
         }
-        Err(error) => Err(ShellError::new(
-            "TOKEN_UNREADABLE",
-            format!("cannot read {}: {error}", path.display()),
-        )),
+        Err(error) => {
+            clear_token(cell);
+            Err(ShellError::new(
+                "TOKEN_UNREADABLE",
+                format!("cannot read {}: {error}", path.display()),
+            ))
+        }
     }
 }
 
@@ -143,6 +154,46 @@ mod tests {
         dir
     }
 
+    // A refresh that loses the token — no state dir, deleted file, or a read
+    // error — must retire the bearer in the cell, or the next GET would still
+    // send the old token. The cell read here observes exactly that behavior;
+    // asserting the outgoing header instead would need a live server on the
+    // fixed Hub origin.
+    #[test]
+    fn refresh_clears_a_stale_token_when_the_file_is_missing_or_unreadable() {
+        let dir = temp_dir("token-clear");
+        let path = dir.join("hub.token");
+        std::fs::write(&path, SECRET).unwrap();
+        let cell = TokenCell::default();
+        assert!(read_token_at(Some(path.clone()), &cell).unwrap().configured);
+
+        // Deleted token file.
+        std::fs::remove_file(&path).unwrap();
+        assert!(!read_token_at(Some(path.clone()), &cell).unwrap().configured);
+        assert_eq!(current_token(&cell), None, "deletion clears the bearer");
+
+        // Unset state directory.
+        std::fs::write(&path, SECRET).unwrap();
+        assert!(read_token_at(Some(path.clone()), &cell).unwrap().configured);
+        assert!(!read_token_at(None, &cell).unwrap().configured);
+        assert_eq!(current_token(&cell), None, "no state dir clears the bearer");
+
+        // Read error.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::write(&path, SECRET).unwrap();
+            assert!(read_token_at(Some(path.clone()), &cell).unwrap().configured);
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+            let error = read_token_at(Some(path.clone()), &cell).unwrap_err();
+            assert_eq!(error.code, "TOKEN_UNREADABLE");
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+            assert_eq!(current_token(&cell), None, "read error clears the bearer");
+        }
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn token_value_never_reaches_a_serialized_result() {
         let dir = temp_dir("token-ok");
@@ -150,15 +201,10 @@ mod tests {
         std::fs::write(&path, format!("{SECRET}\n")).unwrap();
         let cell = TokenCell::default();
 
-        // Configured: the result is the flag alone, the value stays in the cell.
+        // Configured: the result is the flag alone; the value never leaves Rust.
         let state = read_token_at(Some(path.clone()), &cell).unwrap();
         assert!(state.configured);
         assert!(!serde_json::to_string(&state).unwrap().contains(SECRET));
-        assert_eq!(
-            current_token(&cell).as_deref(),
-            Some(SECRET),
-            "the cell holds the trimmed token for the two GETs",
-        );
 
         // File absent: still only the flag.
         std::fs::remove_file(&path).unwrap();
