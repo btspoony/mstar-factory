@@ -187,8 +187,9 @@ export async function landCell(
   const teardownInFlight = (): boolean => inFlight !== undefined;
 
   /**
-   * Every `return finishCancel(...)` hands back the resumable companion when cleanup was stuck.
-   * Cancelling a landing cannot succeed, so the failure always carries `details.cleanup`.
+   * Every `return finishCancel(...)` hands back the resumable companion with the original error.
+   * `details.cleanup` is present only when the rollback could not finish — the same case in which
+   * that companion is the caller's way to finish it.
    */
   const finishCancel = async (error: DomainError): Promise<LandResult> => {
     const settled = await cancel(error);
