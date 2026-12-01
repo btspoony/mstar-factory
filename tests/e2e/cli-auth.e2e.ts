@@ -1,9 +1,13 @@
 import { randomBytes } from "node:crypto";
+import { EventEmitter } from "node:events";
 import { mkdirSync, writeFileSync } from "node:fs";
-import { request as httpRequest } from "node:http";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { createServer, request as httpRequest } from "node:http";
 import { createRequire } from "node:module";
+import { createServer as createNetServer, type AddressInfo } from "node:net";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   cleanupHubs,
   containsBytes,
@@ -23,6 +27,7 @@ import { makeRepo, type TempRepo } from "./fixtures/repo.js";
  */
 interface ClientSocket {
   on(event: string, listener: (data: unknown) => void): void;
+  off(event: string, listener: (data: unknown) => void): void;
   once(event: string, listener: (cause: Error) => void): void;
   terminate(): void;
 }
@@ -151,16 +156,28 @@ async function subscribe(port: number, token: string): Promise<ClientSocket> {
   return socket;
 }
 
-/** Settles on the first `factory.created` frame this subscriber receives. */
+/**
+ * Settles on the first `factory.created` frame this subscriber receives. Every exit path removes
+ * this wait's listener and timer, so a closed socket or a timeout cannot surface later as an
+ * unhandled rejection or leave a live listener behind the test.
+ */
 function firstFactoryCreated(socket: ClientSocket): Promise<Frame> {
   return new Promise((settle, fail) => {
-    const timer = setTimeout(() => fail(new Error("no factory.created frame within 10 s")), 10_000);
-    socket.on("message", (data) => {
-      const frame = JSON.parse(String(data)) as Frame;
-      if (frame.event.type !== "factory.created") return;
+    const finish = (error: Error | undefined, frame?: Frame): void => {
       clearTimeout(timer);
-      settle(frame);
-    });
+      socket.off("message", onMessage);
+      socket.off("close", onClose);
+      if (error === undefined) settle(frame as Frame);
+      else fail(error);
+    };
+    const onMessage = (data: unknown): void => {
+      const frame = JSON.parse(String(data)) as Frame;
+      if (frame.event.type === "factory.created") finish(undefined, frame);
+    };
+    const onClose = (): void => finish(new Error("summary socket closed before a factory.created frame"));
+    const timer = setTimeout(() => finish(new Error("no factory.created frame within 10 s")), 10_000);
+    socket.on("message", onMessage);
+    socket.on("close", onClose);
   });
 }
 
@@ -192,7 +209,14 @@ function postWithOrigin(port: number, token: string, origin: string, body: unkno
         res.on("data", (chunk: Buffer) => chunks.push(chunk));
         res.once("error", fail);
         res.once("end", () => {
-          settle({ status: res.statusCode ?? 0, body: JSON.parse(Buffer.concat(chunks).toString("utf8")) });
+          const status = res.statusCode ?? 0;
+          // Parsed inside the try: `JSON.parse` quotes its input, so a non-JSON refusal body must
+          // never reach the parse error's own message.
+          try {
+            settle({ status, body: JSON.parse(Buffer.concat(chunks).toString("utf8")) });
+          } catch {
+            fail(new Error(`foreign-origin response is not JSON (status ${status})`));
+          }
         });
       },
     );
@@ -222,7 +246,106 @@ describe("raw byte leak seams", () => {
     expect(containsTokenShape(Buffer.from("a".repeat(42), "utf8"))).toBe(false);
     expect(containsSecret(Buffer.from("hub: listening\n", "utf8"), token)).toBe("none");
   });
+
+  it("rejects a non-JSON foreign-origin refusal with fixed text and no body bytes", async () => {
+    const sentinel = "not-json-sentinel-for-the-refusal";
+    const server = createServer((_request, response) => {
+      response.statusCode = 403;
+      response.end(sentinel);
+    });
+    await new Promise<void>((settle) => server.listen(0, "127.0.0.1", settle));
+    try {
+      const { port } = server.address() as AddressInfo;
+      const message = await rejectionOf(() =>
+        postWithOrigin(port, token, "http://evil.example", {}),
+      );
+
+      expect(message).toBe("foreign-origin response is not JSON (status 403)");
+      expect(containsSecret(Buffer.from(message, "utf8"), sentinel)).toBe("none");
+    } finally {
+      await new Promise<void>((settle) => server.close(() => settle()));
+    }
+  });
+
+  it("fails a summary wait on close with fixed text and no timer left", async () => {
+    vi.useFakeTimers();
+    try {
+      const socket = new EventEmitter() as unknown as ClientSocket;
+      const waiting = firstFactoryCreated(socket);
+
+      (socket as unknown as EventEmitter).emit("close", 1006);
+
+      expect(await rejectionOf(() => waiting)).toBe(
+        "summary socket closed before a factory.created frame",
+      );
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("fails a summary wait on timeout with fixed text and no timer left", async () => {
+    vi.useFakeTimers();
+    try {
+      const socket = new EventEmitter() as unknown as ClientSocket;
+      const waiting = firstFactoryCreated(socket);
+
+      vi.advanceTimersByTime(10_000);
+
+      expect(await rejectionOf(() => waiting)).toBe("no factory.created frame within 10 s");
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("kills a CLI run at its deadline and still owns the process", async (context) => {
+    const stateDir = await mkdtemp(join(tmpdir(), "mstar-cli-deadline-"));
+    await writeFile(join(stateDir, "hub.token"), "test-token\n");
+    // Accepts and never answers: the CLI's POST is in flight when its deadline arrives.
+    const blackhole = createNetServer((socket) => socket.on("data", () => undefined));
+    await new Promise<void>((settle) => blackhole.listen(0, "127.0.0.1", settle));
+    try {
+      const { port } = blackhole.address() as AddressInfo;
+      const startedAt = Date.now();
+      const run = await runCli(
+        ["factory", "create", "cli-e2e", "--port", String(port)],
+        { ...process.env, MSTAR_HUB_STATE_DIR: stateDir },
+        { timeoutMs: 500 },
+      );
+
+      expect(run.timedOut).toBe(true);
+      expect(run.signal).toBe("SIGKILL");
+      expect(run.exitCode).toBeNull();
+      expect(Buffer.isBuffer(run.stdout)).toBe(true);
+      expect(Buffer.isBuffer(run.stderr)).toBe(true);
+      expect(Date.now() - startedAt).toBeLessThan(6_000);
+      // The killed child is already reaped; cleanup must not throw for it.
+      await cleanupHubs(context);
+    } finally {
+      await new Promise<void>((settle) => blackhole.close(() => settle()));
+      await rm(stateDir, { recursive: true, force: true });
+    }
+  });
+
+  it("returns a normal CLI run without a timeout or signal", async () => {
+    const run = await runCli(["--help"], process.env);
+
+    expect(run.exitCode).toBe(0);
+    expect(run.timedOut).toBe(false);
+    expect(run.signal).toBeNull();
+  });
 });
+
+/** The rejection message of a promise-returning body, so a diagnostic can be asserted. */
+async function rejectionOf(body: () => Promise<unknown>): Promise<string> {
+  try {
+    await body();
+    return "<no error>";
+  } catch (cause) {
+    return cause instanceof Error ? cause.message : String(cause);
+  }
+}
 
 /** The thrown message, so a regression can prove what a failure diagnostic would print. */
 function messageOf(body: () => unknown): string {
@@ -238,8 +361,10 @@ describe("diagnostic safety", () => {
   const token = randomBytes(32).toString("base64url");
   const runOf = (stdout: string): CliResult => ({
     exitCode: 1,
+    signal: null,
     stdout: Buffer.from(stdout, "utf8"),
     stderr: Buffer.alloc(0),
+    timedOut: false,
   });
 
   it("refuses a token-bearing body before any matcher sees it", () => {
@@ -268,18 +393,22 @@ describe("cli auth", () => {
     const socket = await subscribe(started.hub.port, started.hub.token);
     const created = firstFactoryCreated(socket);
 
-    const run = await runCli(
-      ["factory", "create", "cli-e2e", "--port", String(started.hub.port)],
-      cliEnv(started.hub.stateDir),
-    );
+    const [run, frame] = await Promise.all([
+      runCli(
+        ["factory", "create", "cli-e2e", "--port", String(started.hub.port)],
+        cliEnv(started.hub.stateDir),
+      ),
+      created,
+    ]);
 
     expect(run.exitCode).toBe(0);
+    expect(run.timedOut).toBe(false);
+    expect(run.signal).toBeNull();
     const body = objectOf(bodyOf(run, [started.hub.token]));
     expect(body).toMatchObject({ name: "cli-e2e", charterPath: null, runState: "running" });
     const id = body["id"];
     expect(typeof id).toBe("string");
 
-    const frame = await created;
     expect(frame.event.factory?.id).toBe(id);
     expect(frame.seq).toBeGreaterThan(0);
 

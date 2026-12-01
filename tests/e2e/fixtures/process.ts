@@ -174,33 +174,86 @@ export interface SpawnedHub extends Managed {
   stop(signal?: NodeJS.Signals): void;
 }
 
-/** One finished CLI run: the exit code and both pipes exactly as the child wrote them. */
+/** One finished CLI run: the exit code, both pipes exactly as the child wrote them, and whether
+ * the fixture had to kill it. */
 export interface CliResult {
   readonly exitCode: number | null;
+  readonly signal: NodeJS.Signals | null;
   readonly stdout: Buffer;
   readonly stderr: Buffer;
+  readonly timedOut: boolean;
 }
+
+/** How long one CLI run may take before the fixture kills it. */
+export const CLI_TIMEOUT_MS = 60_000;
+/** How long a killed CLI gets to close its pipes before the fixture gives up on it. */
+const KILL_GRACE_MS = 5_000;
 
 /**
  * The CLI as an operator runs it: `node <hub>/src/cli.ts`, with both pipes captured as the child's
  * own bytes. Nothing is decoded on the way, so a leak that is not valid UTF-8 is still visible to
- * `containsSecret`; `close` (not `exit`) settles the result, so the capture is complete.
+ * `containsSecret`; `close` (not `exit`) settles the result, so the capture is complete. The run is
+ * tracked before it is awaited and killed at `timeoutMs`: a CLI that outlives its test is reaped by
+ * `cleanupHubs` instead of leaking a process.
  */
-export function runCli(args: readonly string[], env: NodeJS.ProcessEnv): Promise<CliResult> {
+export async function runCli(
+  args: readonly string[],
+  env: NodeJS.ProcessEnv,
+  options: { readonly timeoutMs?: number } = {},
+): Promise<CliResult> {
   const child = spawn(process.execPath, [join(HUB_DIR, "src", "cli.ts"), ...args], {
     cwd: HUB_DIR,
     env,
     stdio: ["ignore", "pipe", "pipe"],
   });
+  const pid = child.pid;
+  if (pid === undefined) throw new Error("cli: spawn returned no pid");
   const stdout: Buffer[] = [];
   const stderr: Buffer[] = [];
   child.stdout!.on("data", (chunk: Buffer) => stdout.push(chunk));
   child.stderr!.on("data", (chunk: Buffer) => stderr.push(chunk));
-  const exitCode = new Promise<number | null>((settle, fail) => {
+  const closed = new Promise<Exit>((settle, fail) => {
     child.once("error", fail);
-    child.once("close", (code) => settle(code));
+    child.once("close", (code, signal) => settle({ code, signal }));
   });
-  return exitCode.then((code) => ({ exitCode: code, stdout: Buffer.concat(stdout), stderr: Buffer.concat(stderr) }));
+  // The caller inspects this run's own captures, so the shared summary stays empty and clean.
+  tracked.push({ child, pid, exited: closed, output: () => "", leaksBearer: () => false, stopping: false });
+
+  const result = (exit: Exit, timedOut: boolean): CliResult => ({
+    exitCode: exit.code,
+    signal: exit.signal,
+    stdout: Buffer.concat(stdout),
+    stderr: Buffer.concat(stderr),
+    timedOut,
+  });
+
+  let deadline: NodeJS.Timeout | undefined;
+  const timedOut = new Promise<"timeout">((settle) => {
+    deadline = setTimeout(() => settle("timeout"), options.timeoutMs ?? CLI_TIMEOUT_MS);
+  });
+  let outcome: Exit | "timeout";
+  try {
+    outcome = await Promise.race([closed, timedOut]);
+  } finally {
+    clearTimeout(deadline);
+  }
+  if (outcome !== "timeout") return result(outcome, false);
+
+  child.kill("SIGKILL");
+  let grace: NodeJS.Timeout | undefined;
+  const killed = new Promise<"unclosed">((settle) => {
+    grace = setTimeout(() => settle("unclosed"), KILL_GRACE_MS);
+  });
+  let killedOutcome: Exit | "unclosed";
+  try {
+    killedOutcome = await Promise.race([closed, killed]);
+  } finally {
+    clearTimeout(grace);
+  }
+  if (killedOutcome === "unclosed") {
+    throw new Error(`cli process ${pid} did not close after SIGKILL`);
+  }
+  return result(killedOutcome, true);
 }
 
 /** The token the Hub wrote at start; read after readiness, never assumed. */
