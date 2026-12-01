@@ -700,6 +700,8 @@ async function sdkTurnSmoke(runRoot: string): Promise<string | null> {
   });
 
   const request = (method: string, params: unknown): Promise<Record<string, unknown>> => {
+    // Once a frame aborts the SDK, no new RPC may create a waiter or write stdin.
+    if (abortReason !== null) return Promise.reject(new Error(abortReason));
     const response = defer<Record<string, unknown>>();
     const id = nextId++;
     pending.set(id, response);
@@ -714,6 +716,8 @@ async function sdkTurnSmoke(runRoot: string): Promise<string | null> {
     if (stdin === null) return "smoke error: the sdk child has no stdin";
     try {
       await request("initialize", { cwd: runRoot, provider: "mock", model: "mock-model" });
+      // A malformed frame in the same admitted chunk can abort after initialize resolves.
+      if (abortReason !== null) return abortReason;
       const prompted = await request("session/prompt", {
         sessionId: "phase0",
         contentBlocks: [{ type: "text", text: "ping" }],
