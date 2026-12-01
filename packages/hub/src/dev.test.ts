@@ -67,7 +67,7 @@ async function openDb(): Promise<LeaseDb> {
 async function openServer(db: LeaseDb): Promise<ServerHandle> {
   const server = await startServer({
     port: 0,
-    deps: { store: createStore(), bus: createBus(), db, slotCap: 1, ttlMs: 60_000 },
+    deps: { store: createStore(), bus: createBus(), token: "dev-test-token", db, slotCap: 1, ttlMs: 60_000 },
   });
   servers.push(server);
   return server;

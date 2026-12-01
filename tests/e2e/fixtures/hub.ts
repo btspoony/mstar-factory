@@ -29,6 +29,9 @@ export async function startHub(
       deps: {
         store: createStore(),
         bus: createBus(),
+        // Fixed in-process bearer, so nothing has to read a state dir here; the spawned-Hub e2e
+        // files read the real token from the state directory instead.
+        token: "e2e-token",
         db,
         slotCap: deps.slotCap ?? 4,
         ttlMs: deps.ttlMs ?? 60_000,

@@ -56,7 +56,7 @@ async function startHub(): Promise<number> {
   dbs.push(db);
   const server = await startServer({
     port: 0,
-    deps: { store: createStore(), bus: createBus(), db, slotCap: 3, ttlMs: 60_000 },
+    deps: { store: createStore(), bus: createBus(), token: "cli-test-token", db, slotCap: 3, ttlMs: 60_000 },
   });
   started.push(server);
   return server.port;

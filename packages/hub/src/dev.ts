@@ -1,9 +1,10 @@
-import { join } from "node:path";
 import { openLeaseDb, type LeaseDb } from "@mstar-factory/node";
 import { createBus } from "./bus.js";
 import { isEntryPoint } from "./cli.js";
 import { startServer, type ServerHandle } from "./server.js";
+import { resolveStateDir } from "./state-dir.js";
 import { createStore } from "./store.js";
+import { generateToken, writeToken } from "./token.js";
 
 const DEFAULT_PORT = 4270;
 const MAX_PORT = 65_535;
@@ -122,15 +123,23 @@ export function installShutdown(
 }
 
 async function main(): Promise<void> {
-  /** `MSTAR_HUB_STATE_DIR` moves the lease DB; the default is gitignored with `.mstar/`. */
-  const stateDir = process.env.MSTAR_HUB_STATE_DIR ?? join(process.cwd(), ".mstar", "hub");
-  const db = openLeaseDb(stateDir);
+  // A-28: one shared absolute directory, no default — every process must resolve the same one.
+  const state = resolveStateDir(process.env.MSTAR_HUB_STATE_DIR);
+  if (!state.ok) {
+    console.error(`hub: ${state.code}: ${state.message}`);
+    process.exit(1);
+  }
+  const db = openLeaseDb(state.dir);
+
+  // A fresh bearer every start; revocation is a restart (A-21 § Risks).
+  const token = generateToken();
 
   let server: ServerHandle;
   try {
+    writeToken(state.dir, token);
     server = await startServer({
       port: portFromEnv(process.env.MSTAR_HUB_PORT),
-      deps: { store: createStore(), bus: createBus(), db, slotCap: 4, ttlMs: 60_000 },
+      deps: { store: createStore(), bus: createBus(), db, token, slotCap: 4, ttlMs: 60_000 },
     });
   } catch (cause) {
     // A-25: an occupied port is a named startup error, never a silent move to another port.
@@ -139,7 +148,8 @@ async function main(): Promise<void> {
     process.exit(1);
   }
 
-  console.log(`hub: listening on http://127.0.0.1:${server.port} (state ${db.path})`);
+  // The state directory is what an operator needs to find; the token is read from the file.
+  console.log(`hub: listening on http://127.0.0.1:${server.port} (state ${state.dir})`);
   installShutdown(server, db);
 }
 
