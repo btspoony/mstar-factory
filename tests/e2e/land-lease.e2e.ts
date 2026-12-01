@@ -1,12 +1,7 @@
 import { existsSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import type { FactoryId } from "../../packages/node/src/domain/index.js";
-import {
-  branchFor,
-  lockReasonFor,
-  worktreePathFor,
-} from "../../packages/node/src/workspace/worktree.js";
 import { http, startHub, type InProcessHub } from "./fixtures/hub.js";
 import { listLeases, listMounts, type CellId } from "./fixtures/lease.js";
 import { git, makeRepo, type TempRepo } from "./fixtures/repo.js";
@@ -61,6 +56,23 @@ async function createFactory(base: string): Promise<FactoryBody> {
   return created.body as FactoryBody;
 }
 
+/**
+ * The plan's published shapes, spelled out here: expectations must not be produced by the same
+ * functions the implementation uses, or a renamed prefix would agree with itself and stay green.
+ * `<repo>.worktrees/factory/<fid>/<cid>`, `factory/<fid>/<cid>`, `mstar-factory:<fid>/<cid>`.
+ */
+function expectedWorktree(repo: string, factoryId: string, cellId: string): string {
+  return join(dirname(repo), `${basename(repo)}.worktrees`, "factory", factoryId, cellId);
+}
+
+function expectedBranch(factoryId: string, cellId: string): string {
+  return `factory/${factoryId}/${cellId}`;
+}
+
+function expectedLock(factoryId: string, cellId: string): string {
+  return `mstar-factory:${factoryId}/${cellId}`;
+}
+
 describe("land/lease", () => {
   it("lands a cell on a real worktree with its charter, lease and mount", async () => {
     const { hub, temp } = await setup();
@@ -78,15 +90,15 @@ describe("land/lease", () => {
 
     const fid = factory.id as FactoryId;
     const cid = cell.id as CellId;
-    const path = worktreePathFor(temp.repo, fid, cid);
+    const path = expectedWorktree(temp.repo, fid, cid);
     expect(existsSync(path)).toBe(true);
 
     // Porcelain reports real paths (macOS `/var` → `/private/var`), so the block is matched by that.
     const registration = git(temp.repo, "worktree", "list", "--porcelain")
       .split("\n\n")
       .find((block) => block.split("\n").includes(`worktree ${realpathSync(path)}`));
-    expect(registration).toContain(`branch refs/heads/${branchFor(fid, cid)}`);
-    expect(registration).toContain(`locked ${lockReasonFor(fid, cid)}`);
+    expect(registration).toContain(`branch refs/heads/${expectedBranch(fid, cid)}`);
+    expect(registration).toContain(`locked ${expectedLock(fid, cid)}`);
 
     expect(readFileSync(join(path, ".mstar", "runtime", "charter.md"), "utf8")).toBe(charterText);
 
@@ -171,7 +183,7 @@ describe("land/lease", () => {
 
     const cell = error.details["cell"] as CellBody;
     const cid = cell.id as CellId;
-    expect(existsSync(worktreePathFor(temp.repo, factory.id as FactoryId, cid))).toBe(false);
+    expect(existsSync(expectedWorktree(temp.repo, factory.id, cid))).toBe(false);
     expect(listLeases(hub.db, cid)).toEqual([]);
   });
 });

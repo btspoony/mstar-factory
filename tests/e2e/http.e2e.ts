@@ -23,12 +23,10 @@ let temp: TempRepo | undefined;
 
 afterEach(async (context) => {
   try {
-    // A Hub this test started is stopped here; `cleanupHubs` then fails on anything still running.
-    if (hub !== undefined) {
-      hub.stop();
-      await hub.exited;
-      hub = undefined;
-    }
+    // The graceful stop is requested here; `cleanupHubs` owns the bounded wait and the force-kill,
+    // so a Hub that ignores SIGTERM is killed, reaped and reported instead of hanging this hook.
+    hub?.stop();
+    hub = undefined;
     await cleanupHubs(context);
   } finally {
     // The root goes even when the Hub cleanup reports a leak; that error still reaches the test.
