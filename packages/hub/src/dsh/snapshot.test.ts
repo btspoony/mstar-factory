@@ -4,14 +4,15 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { DSH_PIN } from "./pin.ts";
 import {
-  acquireValidationLock,
+  acquireLock,
   childState,
+  formatPublishResult,
   GENERATION_FILES,
   lockPath,
   publishCandidate,
   publishSnapshots,
   recoverSnapshots,
-  releaseValidationLock,
+  releaseLock,
   removeRoot,
   writeAtomic,
   type Generation,
@@ -25,8 +26,8 @@ beforeEach(() => {
 
 afterEach(() => {
   // A lock lives in the OS temp directory, so removing the test directory does not remove it.
-  releaseValidationLock(base);
-  releaseValidationLock(join(base, "evidence"));
+  rmSync(lockPath(base), { force: true });
+  rmSync(lockPath(join(base, "evidence")), { force: true });
   rmSync(base, { recursive: true, force: true });
 });
 
@@ -378,61 +379,108 @@ describe("removeRoot", () => {
   });
 });
 
-describe("validation lock", () => {
+describe("shared lock", () => {
   it("refuses a missing or relative evidence directory", () => {
-    expect(acquireValidationLock(undefined)).toEqual({ ok: false, reason: "VALIDATION_REFUSED: INPUT_INVALID" });
-    expect(acquireValidationLock("relative/dir")).toEqual({ ok: false, reason: "VALIDATION_REFUSED: INPUT_INVALID" });
+    expect(acquireLock(undefined, "validate")).toEqual({ ok: false, reason: "VALIDATION_REFUSED: INPUT_INVALID" });
+    expect(acquireLock("relative/dir", "publish")).toEqual({ ok: false, reason: "VALIDATION_REFUSED: INPUT_INVALID" });
   });
 
-  it("takes the lock, refuses a live holder, and releases", () => {
-    expect(acquireValidationLock(base)).toEqual({ ok: true });
-    expect(existsSync(lockPath(base))).toBe(true);
+  it("allows exactly one holder per evidence directory, for both kinds", () => {
+    const first = acquireLock(base, "validate");
+    expect(first.ok).toBe(true);
 
-    const held = acquireValidationLock(base, { kill: () => true });
+    expect(acquireLock(base, "validate")).toEqual({ ok: false, reason: "VALIDATION_REFUSED: LOCK_HELD" });
+    expect(acquireLock(base, "publish")).toEqual({ ok: false, reason: "PUBLISH_REFUSED: VALIDATION_LOCKED" });
 
-    expect(held).toEqual({ ok: false, reason: "VALIDATION_REFUSED: LOCK_HELD" });
-    releaseValidationLock(base);
-    expect(existsSync(lockPath(base))).toBe(false);
+    const recorded = JSON.parse(readFileSync(lockPath(base), "utf8"));
+    expect(recorded.kind).toBe("validate");
+    expect(recorded.pid).toBe(process.pid);
+    expect(typeof recorded.owner).toBe("string");
+    if (first.ok) expect(releaseLock(first.owner)).toEqual({ released: true });
   });
 
-  it("replaces a lock whose recorded pid is proven dead", () => {
-    expect(acquireValidationLock(base)).toEqual({ ok: true });
-    writeFileSync(lockPath(base), `${JSON.stringify({ pid: 424242 })}\n`);
-    const dead = () => {
-      const error = new Error("ESRCH");
-      Object.assign(error, { code: "ESRCH" });
-      throw error;
-    };
+  it("refuses an existing lock without inspecting or replacing it", () => {
+    writeFileSync(lockPath(base), "stale content from another run");
 
-    expect(acquireValidationLock(base, { kill: dead })).toEqual({ ok: true });
-    expect(JSON.parse(readFileSync(lockPath(base), "utf8")).pid).toBe(process.pid);
-    releaseValidationLock(base);
+    expect(acquireLock(base, "validate")).toEqual({ ok: false, reason: "VALIDATION_REFUSED: LOCK_HELD" });
+    expect(readFileSync(lockPath(base), "utf8")).toBe("stale content from another run");
+    rmSync(lockPath(base), { force: true });
   });
 
-  it("refuses a lock it cannot verify", () => {
-    writeFileSync(lockPath(base), "not json");
-    expect(acquireValidationLock(base)).toEqual({ ok: false, reason: "VALIDATION_REFUSED: LOCK_UNVERIFIED: unreadable lock content" });
-
-    writeFileSync(lockPath(base), `${JSON.stringify({ pid: 424242 })}\n`);
+  it("refuses when the exclusive creation fails for another reason", () => {
     const denied = () => {
       const error = new Error("EPERM");
       Object.assign(error, { code: "EPERM" });
       throw error;
     };
-    expect(acquireValidationLock(base, { kill: denied })).toEqual({
+
+    expect(acquireLock(base, "publish", { open: denied })).toEqual({
       ok: false,
-      reason: "VALIDATION_REFUSED: LOCK_UNVERIFIED: the recorded pid is not proven dead",
+      reason: "PUBLISH_REFUSED: LOCK_UNVERIFIED: EPERM",
     });
-    releaseValidationLock(base);
   });
 
-  it("blocks publication while the lock exists", () => {
+  it("releases only for its owner", () => {
+    const lock = acquireLock(base, "validate");
+    expect(lock.ok).toBe(true);
+    if (!lock.ok) return;
+
+    expect(releaseLock("not-the-owner")).toEqual({ released: false, reason: "NOT_OWNER" });
+    expect(existsSync(lockPath(base))).toBe(true);
+    expect(releaseLock(lock.owner)).toEqual({ released: true });
+    expect(existsSync(lockPath(base))).toBe(false);
+  });
+
+  it("reports an externally removed lock as already gone", () => {
+    const lock = acquireLock(base, "validate");
+    expect(lock.ok).toBe(true);
+    if (!lock.ok) return;
+    rmSync(lockPath(base), { force: true });
+
+    expect(releaseLock(lock.owner)).toEqual({ released: true, alreadyGone: true });
+  });
+
+  it("blocks publication while a validator holds the lock", () => {
     const dir = evidence(validReport);
-    expect(acquireValidationLock(dir)).toEqual({ ok: true });
+    const lock = acquireLock(dir, "validate");
+    expect(lock.ok).toBe(true);
 
     expect(publishCandidate(dir, { base })).toEqual({ ok: false, reason: "PUBLISH_REFUSED: VALIDATION_LOCKED" });
     expect(existsSync(join(base, "snapshots"))).toBe(false);
-    releaseValidationLock(dir);
+    if (lock.ok) releaseLock(lock.owner);
+  });
+
+  it("holds the lock through consume and publication", () => {
+    const dir = evidence(validReport);
+    let observed: string | undefined;
+
+    const result = publishCandidate(dir, {
+      base,
+      io: {
+        rename: (from: string, to: string): void => {
+          if (to.endsWith("candidate.publishing")) {
+            const attempted = acquireLock(dir, "validate");
+            observed = attempted.ok ? "acquired" : attempted.reason;
+          }
+          renameSync(from, to);
+        },
+      },
+    });
+
+    expect(result).toEqual({ ok: true });
+    expect(observed).toBe("VALIDATION_REFUSED: LOCK_HELD");
+    expect(existsSync(lockPath(dir))).toBe(false);
+  });
+
+  it("releases its lock after a refused publication", () => {
+    const dir = join(base, "evidence");
+    mkdirSync(dir, { recursive: true });
+
+    expect(publishCandidate(dir, { base }).ok).toBe(false);
+
+    const after = acquireLock(dir, "validate");
+    expect(after.ok).toBe(true);
+    if (after.ok) releaseLock(after.owner);
   });
 });
 
@@ -494,6 +542,18 @@ describe("publishCandidate consumption", () => {
     expect(existsSync(join(dir, "phase0-report.json.publishing"))).toBe(true);
 
     expect(publishCandidate(dir, { base })).toEqual({ ok: false, reason: "PUBLISH_REFUSED: REPORT_CONSUMED" });
+  });
+});
+
+describe("formatPublishResult", () => {
+  it("prints both the reason and the warning of a failed publish", () => {
+    expect(formatPublishResult({ ok: false, reason: "RENAME_FAILED: EIO", warning: "STAGING_CLEANUP_FAILED: EBUSY" })).toEqual([
+      "RENAME_FAILED: EIO",
+      "WARN: STAGING_CLEANUP_FAILED: EBUSY",
+    ]);
+    expect(formatPublishResult({ ok: false, reason: "PUBLISH_REFUSED: REPORT_CONSUMED" })).toEqual(["PUBLISH_REFUSED: REPORT_CONSUMED"]);
+    expect(formatPublishResult({ ok: true, warning: "CONSUME_RENAME_FAILED: EIO" })).toEqual(["WARN: CONSUME_RENAME_FAILED: EIO"]);
+    expect(formatPublishResult({ ok: true })).toEqual([]);
   });
 });
 

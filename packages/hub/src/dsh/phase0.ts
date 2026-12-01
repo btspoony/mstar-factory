@@ -32,15 +32,16 @@ import { compareSnapshot, rowsOf } from "./compare.ts";
 import { DSH_PIN, PROFILE_IDS, type ProfileId } from "./pin.ts";
 import {
   childState,
-  acquireValidationLock,
+  acquireLock,
   clearPublishBlock,
+  formatPublishResult,
   dumpArgs,
   GENERATION_FILES,
   materializeConsoleProfile,
   PROFILE_PATCHES,
   publishCandidate,
   PUBLISH_BLOCK,
-  releaseValidationLock,
+  releaseLock,
   removeRoot,
   snapshotText,
   writeAtomic,
@@ -176,7 +177,7 @@ function inputFailure(name: string): never {
   }
   if (written) {
     clearPublishBlock(outDir);
-    releaseValidationLock(outDir);
+    releaseLock(lockOwner);
   }
   console.error(`phase0: ${stops.join("; ")}`);
   process.exit(1);
@@ -199,11 +200,8 @@ if (process.argv.includes("--publish")) {
     process.exit(1);
   }
   const result = publishCandidate(rawOutDir);
-  if (!result.ok) {
-    console.error(result.reason);
-    process.exit(1);
-  }
-  if (result.warning !== undefined) console.error(`WARN: ${result.warning}`);
+  for (const line of formatPublishResult(result)) console.error(line);
+  if (!result.ok) process.exit(1);
   console.log("phase0: published the snapshots generation");
   process.exit(0);
 }
@@ -213,11 +211,12 @@ process.on("SIGINT", onSignal);
 process.on("SIGTERM", onSignal);
 
 // The external lock is the first validation operation: no other validation may race this evidence.
-const lock = acquireValidationLock(rawOutDir);
+const lock = acquireLock(rawOutDir, "validate");
 if (!lock.ok) {
   console.error(lock.reason);
   process.exit(1);
 }
+const lockOwner = lock.owner;
 if (rawOutDir === undefined) process.exit(1);
 const outDir = rawOutDir;
 mkdirSync(outDir, { recursive: true });
@@ -884,7 +883,7 @@ if (!invalidationFailed) {
   }
   if (reportWritten) {
     clearPublishBlock(outDir);
-    releaseValidationLock(outDir);
+    releaseLock(lockOwner);
   }
 }
 

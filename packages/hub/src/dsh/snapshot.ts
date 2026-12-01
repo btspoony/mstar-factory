@@ -1,6 +1,6 @@
 import { cp } from "node:fs/promises";
-import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { createHash, randomBytes } from "node:crypto";
+import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -80,11 +80,18 @@ const defaultIo: TransactionIo = {
 
 export interface TransactionOptions extends TransactionPaths {
   readonly io?: Partial<TransactionIo>;
+  readonly lock?: LockSeams;
 }
 
 export type PublishResult =
   | { readonly ok: true; readonly warning?: string }
   | { readonly ok: false; readonly reason: string; readonly warning?: string };
+
+/** What the `--publish` CLI prints: a failed publish always names its reason and any warning. */
+export function formatPublishResult(result: PublishResult): string[] {
+  if (result.ok) return result.warning === undefined ? [] : [`WARN: ${result.warning}`];
+  return result.warning === undefined ? [result.reason] : [result.reason, `WARN: ${result.warning}`];
+}
 
 /** The evidence marker that keeps a stale go report from being published by an aborted validation. */
 export const PUBLISH_BLOCK = ".publish-block";
@@ -104,58 +111,97 @@ export function writeAtomic(dir: string, name: string, content: string): void {
   writeFileAtomic(join(dir, name), content);
 }
 
-/** The external validation lock path for one evidence directory. */
-export function lockPath(evidenceDir: string): string {
+export interface LockSeams {
+  /** Exclusive creation: throws `EEXIST` when the lock already exists. */
+  readonly open?: (path: string, content: string) => void;
+  readonly readLock?: (path: string) => string;
+  readonly rm?: (path: string) => void;
+}
+
+export type LockResult = { readonly ok: true; readonly owner: string } | { readonly ok: false; readonly reason: string };
+
+export type ReleaseResult = { readonly released: boolean; readonly alreadyGone?: boolean; readonly reason?: string };
+
+export type LockKind = "validate" | "publish";
+
+/** The path of the one lock shared by validation and publication, per evidence directory. */
+function lockFile(evidenceDir: string): string {
   const key = createHash("sha256").update(resolve(evidenceDir)).digest("hex");
   return join(tmpdir(), `mstar-phase0-${key}.lock`);
 }
 
-export interface LockSeams {
-  readonly kill?: (pid: number, signal: 0) => unknown;
-  readonly readLock?: (path: string) => string;
-  readonly writeLock?: (path: string, content: string) => void;
+/** The lock path for one evidence directory; also what the operator inspects by hand. */
+export function lockPath(evidenceDir: string): string {
+  return lockFile(evidenceDir);
 }
 
-export type LockResult = { readonly ok: true } | { readonly ok: false; readonly reason: string };
+const ownedLocks = new Map<string, string>();
+
+function acquireFailure(kind: LockKind, error: unknown): string {
+  const prefix = kind === "validate" ? "VALIDATION_REFUSED" : "PUBLISH_REFUSED";
+  if (errorCode(error) === "EEXIST") return `${prefix}: ${kind === "validate" ? "LOCK_HELD" : "VALIDATION_LOCKED"}`;
+  return `${prefix}: LOCK_UNVERIFIED: ${causeOf(error)}`;
+}
 
 /**
- * The first validation operation: one lock per evidence directory in the OS temp directory. A lock
- * whose recorded pid is proven dead (ESRCH only) is replaced; anything unverifiable refuses.
+ * The first operation of both modes: one atomic exclusive lock (`open(..., "wx")`). An existing lock
+ * always refuses; it is never inspected, deleted or replaced here, so two processes cannot both win.
  */
-export function acquireValidationLock(evidenceDir: string | undefined, seams: LockSeams = {}): LockResult {
+export function acquireLock(evidenceDir: string | undefined, kind: LockKind, seams: LockSeams = {}): LockResult {
   if (evidenceDir === undefined || evidenceDir.length === 0 || !isAbsolute(evidenceDir)) {
     return { ok: false, reason: "VALIDATION_REFUSED: INPUT_INVALID" };
   }
-  const lock = lockPath(evidenceDir);
-  const readLock = seams.readLock ?? ((path: string) => readFileSync(path, "utf8"));
-  const writeLock = seams.writeLock ?? ((path: string, content: string) => writeFileAtomic(path, content));
-
-  if (existsSync(lock)) {
-    let recorded: unknown;
-    try {
-      recorded = JSON.parse(readLock(lock));
-    } catch {
-      return { ok: false, reason: "VALIDATION_REFUSED: LOCK_UNVERIFIED: unreadable lock content" };
-    }
-    if (!isPlainObject(recorded) || typeof recorded["pid"] !== "number") {
-      return { ok: false, reason: "VALIDATION_REFUSED: LOCK_UNVERIFIED: lock carries no pid" };
-    }
-    const state = childState(recorded["pid"], seams.kill ?? process.kill);
-    if (state === "alive") return { ok: false, reason: "VALIDATION_REFUSED: LOCK_HELD" };
-    if (state === "unverified") return { ok: false, reason: "VALIDATION_REFUSED: LOCK_UNVERIFIED: the recorded pid is not proven dead" };
-  }
+  const lock = lockFile(evidenceDir);
+  const owner = randomBytes(16).toString("hex");
+  const content = `${JSON.stringify({ kind, pid: process.pid, owner })}\n`;
+  const open =
+    seams.open ??
+    ((path: string, text: string): void => {
+      const fd = openSync(path, "wx");
+      try {
+        writeFileSync(fd, text);
+      } catch (error) {
+        closeSync(fd);
+        rmSync(path, { force: true });
+        throw error;
+      }
+      closeSync(fd);
+    });
 
   try {
-    writeLock(lock, `${JSON.stringify({ pid: process.pid, startedAt: Date.now() })}\n`);
+    open(lock, content);
   } catch (error) {
-    return { ok: false, reason: `VALIDATION_REFUSED: LOCK_UNVERIFIED: cannot write the lock: ${causeOf(error)}` };
+    return { ok: false, reason: acquireFailure(kind, error) };
   }
-  return { ok: true };
+  ownedLocks.set(owner, lock);
+  return { ok: true, owner };
 }
 
-/** Released under the same report-installed rule as the publish marker. */
-export function releaseValidationLock(evidenceDir: string): void {
-  rmSync(lockPath(evidenceDir), { force: true });
+/**
+ * Owner-only release: the lock is read back and removed only when its recorded owner is this token.
+ * A mismatch or an unreadable file removes nothing, and an already-absent lock is `alreadyGone`.
+ */
+export function releaseLock(owner: string, seams: LockSeams = {}): ReleaseResult {
+  const path = ownedLocks.get(owner);
+  if (path === undefined) return { released: false, reason: "NOT_OWNER" };
+  const readLock = seams.readLock ?? ((file: string) => readFileSync(file, "utf8"));
+  const rm = seams.rm ?? ((file: string) => rmSync(file, { force: true }));
+
+  if (!existsSync(path)) {
+    ownedLocks.delete(owner);
+    return { released: true, alreadyGone: true };
+  }
+  let recorded: unknown;
+  try {
+    recorded = JSON.parse(readLock(path));
+  } catch {
+    return { released: false, reason: "NOT_OWNER" };
+  }
+  if (!isPlainObject(recorded) || recorded["owner"] !== owner) return { released: false, reason: "NOT_OWNER" };
+
+  rm(path);
+  ownedLocks.delete(owner);
+  return { released: true };
 }
 
 /** The first validation operation: no older go report may be published while this run is incomplete. */
@@ -287,7 +333,16 @@ export function publishSnapshots(files: Generation, options: TransactionOptions 
  */
 export function publishCandidate(evidenceDir: string, options: TransactionOptions = {}): PublishResult {
   const io = { ...defaultIo, ...options.io };
-  if (existsSync(lockPath(evidenceDir))) return { ok: false, reason: "PUBLISH_REFUSED: VALIDATION_LOCKED" };
+  const lock = acquireLock(evidenceDir, "publish", options.lock);
+  if (!lock.ok) return { ok: false, reason: lock.reason };
+  try {
+    return publishUnderLock(evidenceDir, options, io);
+  } finally {
+    releaseLock(lock.owner);
+  }
+}
+
+function publishUnderLock(evidenceDir: string, options: TransactionOptions, io: TransactionIo): PublishResult {
   if (existsSync(join(evidenceDir, PUBLISH_BLOCK))) return { ok: false, reason: "PUBLISH_REFUSED: VALIDATION_IN_PROGRESS" };
 
   const reportFile = join(evidenceDir, "phase0-report.json");
