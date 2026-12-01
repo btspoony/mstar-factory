@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { cpSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import * as os from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -9,8 +9,11 @@ import {
   acquireLock,
   checkEvidenceDir,
   clearEvidence,
+  containedDestinations,
   evidenceLockPath,
+  homeIdentity,
   materializeConsoleProfile,
+  resolveEvidenceDir,
   TargetInvalidError,
   formatPublishResult,
   GENERATION_FILES,
@@ -1208,7 +1211,7 @@ describe("snapshots lock", () => {
 });
 
 describe("evidence lock identity", () => {
-  it("keys one slot across aliases, symlinks, a trailing slash and before creation", () => {
+  it("keys one slot across parent aliases, a trailing slash and before creation, and refuses a final symlink", () => {
     const root = lockDir();
     const dir = join(base, "evidence");
     const before = evidenceLockPath(dir, root);
@@ -1224,7 +1227,7 @@ describe("evidence lock identity", () => {
 
     const link = join(base, "link");
     symlinkSync(dir, link);
-    expect(evidenceLockPath(link, root)).toBe(before);
+    expect(() => evidenceLockPath(link, root)).toThrow(/EVIDENCE_LOCK_PATH_UNRESOLVED/);
 
     mkdirSync(join(base, "other"));
     expect(evidenceLockPath(join(base, "other"), root)).not.toBe(before);
@@ -1354,6 +1357,61 @@ describe("rename-to-releasing", () => {
   });
 });
 
+describe("evidence root resolution", () => {
+  it("refuses a final symlink even with a trailing separator", () => {
+    const target = join(base, "target");
+    const link = join(base, "link");
+    mkdirSync(target);
+    symlinkSync(target, link);
+    const refusal = { ok: false, cause: expect.stringContaining("symbolic link") };
+
+    expect(checkEvidenceDir(link)).toEqual(refusal);
+    expect(checkEvidenceDir(`${link}/`)).toEqual(refusal);
+  });
+
+  it("refuses an ambiguous parent spelling", () => {
+    const dir = join(base, "evidence");
+    mkdirSync(dir);
+
+    expect(checkEvidenceDir(`${base}/evidence/../evidence`)).toEqual({
+      ok: false,
+      cause: expect.stringContaining("ambiguous spelling"),
+    });
+  });
+
+  it("refuses an existing dangling entry instead of treating it as absent", () => {
+    const dangling = join(base, "dangling");
+    symlinkSync(join(base, "missing-target"), dangling);
+
+    expect(() => evidenceLockPath(dangling, lockDir())).toThrow(/EVIDENCE_LOCK_PATH_UNRESOLVED/);
+    expect(checkEvidenceDir(dangling)).toEqual({ ok: false, cause: expect.stringContaining("symbolic link") });
+  });
+
+  it("refuses a console destination that exists but cannot resolve", () => {
+    const home = join(base, "home");
+    const profiles = join(home, "profiles");
+    mkdirSync(home);
+    symlinkSync(join(base, "missing-target"), profiles);
+
+    const check = containedDestinations(home, profiles);
+
+    expect(check.ok).toBe(false);
+    expect(check.ok === false && check.canonical).toContain("UNRESOLVED");
+  });
+
+  it("resolves a parent alias to one canonical evidence path", () => {
+    const real = join(base, "real");
+    const alias = join(base, "alias");
+    mkdirSync(real);
+    symlinkSync(real, alias);
+
+    expect(resolveEvidenceDir(join(alias, "evidence"))).toEqual({
+      ok: true,
+      path: join(realpathSync(real), "evidence"),
+    });
+  });
+});
+
 describe("evidence ownership", () => {
   it("removes exactly the owned names and preserves unrelated entries", () => {
     const dir = join(base, "evidence");
@@ -1406,6 +1464,18 @@ describe("evidence ownership", () => {
 });
 
 describe("publishCandidate candidate validation", () => {
+  it("refuses a symlinked evidence root", () => {
+    const target = join(base, "target");
+    const link = join(base, "link");
+    mkdirSync(target);
+    symlinkSync(target, link);
+
+    expect(publishCandidate(link, { base, validateCandidate: () => [] })).toEqual({
+      ok: false,
+      reason: expect.stringMatching(/^PUBLISH_REFUSED: EVIDENCE_DIR_INCOMPATIBLE: /),
+    });
+  });
+
   it("refuses without a validator and touches nothing", () => {
     const dir = evidence(validReport);
 
@@ -1474,11 +1544,24 @@ describe("publishCandidate candidate validation", () => {
 });
 
 describe("materializeConsoleProfile", () => {
+  it("refuses a root replaced after approval", async () => {
+    const home = join(base, "home");
+    const outside = join(base, "outside");
+    mkdirSync(home);
+    mkdirSync(outside);
+    const approved = homeIdentity(home);
+    rmSync(home, { recursive: true, force: true });
+    symlinkSync(outside, home);
+
+    await expect(materializeConsoleProfile(home, approved)).rejects.toThrow(/HOME_CHANGED/);
+    expect(existsSync(join(outside, "profiles"))).toBe(false);
+  });
+
   it("writes the pin into the copied fixture engines", async () => {
     const home = join(base, "home");
     mkdirSync(home);
 
-    await materializeConsoleProfile(home);
+    await materializeConsoleProfile(home, homeIdentity(home));
 
     const document = JSON.parse(readFileSync(join(home, "profiles", "factory-console", "signin", "package.json"), "utf8")) as {
       engines: { dsh: string };
@@ -1494,7 +1577,7 @@ describe("materializeConsoleProfile", () => {
     writeFileSync(outside, "safe");
     symlinkSync(outside, join(signin, "package.json.tmp"));
 
-    await expect(materializeConsoleProfile(home)).rejects.toBeInstanceOf(TargetInvalidError);
+    await expect(materializeConsoleProfile(home, homeIdentity(home))).rejects.toBeInstanceOf(TargetInvalidError);
     expect(readFileSync(outside, "utf8")).toBe("safe");
   });
 
@@ -1505,7 +1588,7 @@ describe("materializeConsoleProfile", () => {
     mkdirSync(outside);
     symlinkSync(outside, join(home, "profiles"));
 
-    await expect(materializeConsoleProfile(home)).rejects.toBeInstanceOf(TargetInvalidError);
+    await expect(materializeConsoleProfile(home, homeIdentity(home))).rejects.toBeInstanceOf(TargetInvalidError);
     expect(existsSync(join(outside, "factory-console"))).toBe(false);
   });
 });

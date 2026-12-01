@@ -422,6 +422,31 @@ describe("assertDsh", () => {
     expect(existsSync(join(outside, "factory-console"))).toBe(false);
   });
 
+  it("refuses a console copy after the approved home is replaced", async () => {
+    const home = directory("dsh-guard-");
+    const run: RunDsh = async (stage) => {
+      if (stage === "version") {
+        rmSync(home, { recursive: true, force: true });
+        mkdirSync(home);
+        return `${DSH_PIN.version}\n`;
+      }
+      return JSON.stringify(committedTree("console"));
+    };
+
+    const report = await assertDsh(target({}, home), { profiles: ["console"], run });
+
+    expect(report.violations).toEqual([
+      {
+        kind: "launch",
+        stage: "dump",
+        profile: "console",
+        code: "TARGET_INVALID",
+        message: expect.stringContaining("HOME_CHANGED"),
+      },
+    ]);
+    expect(existsSync(join(home, "profiles"))).toBe(false);
+  });
+
   it("reports a failed console copy as TARGET_INVALID while the other profiles still dump", async () => {
     const home = directory("dsh-guard-");
     mkdirSync(join(home, "profiles"));

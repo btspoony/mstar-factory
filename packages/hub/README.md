@@ -39,7 +39,9 @@ Every string that leaves the guard — the `GuardReport` and both output modes �
 shape), PEM private-key blocks, and `key: value` / `key=value` pairs whose name is an api-key,
 token, secret or password. Each match becomes `[redacted]`. Versions, row ids, snapshot paths, rule
 names, exit codes and the guard's own diagnostics match none of the shapes and are preserved
-verbatim. The same shapes scan Phase 0's captured output and evidence.
+verbatim. The same shapes scan Phase 0's captured output and evidence, and Phase 0's own
+diagnostics — including a refused child version — are redacted before they are written or
+retained.
 
 Redaction is shape-based, not a confidentiality boundary: a secret matching none of these shapes, a
 value split across two fields, or binary output is not caught. An explicitly supplied executable can
@@ -61,7 +63,10 @@ For the console profile the guard copies the factory-owned fixtures into `<dsh-h
 Every copy destination — `profiles`, `profiles/factory-console` and
 `profiles/factory-console/signin` — must canonicalize to the home or a descendant of it; a symlink
 that resolves outside is refused with `TARGET_INVALID: PROFILE_DESTINATION_OUTSIDE_HOME` before any
-process runs and before anything is copied.
+process runs and before anything is copied, and a destination that exists but cannot resolve is
+refused the same way. The approved home's device/inode identity is re-checked before the copy and
+before the generated write, so a replaced directory is refused with `TARGET_INVALID: HOME_CHANGED`
+instead of redirecting the guard-owned copy.
 
 - `--executable`, `--dsh-home` and `--node` must be absolute.
 - `--dsh-home` must already exist and be a directory.
@@ -79,7 +84,10 @@ process group; the guard signals the group and polls for at most 2 s until only 
 gone. On Windows it runs `taskkill /PID <pid> /T /F` under its own 10 s bound. Two limits remain: a
 descendant that starts its own session (`setsid`, or a detached spawn) leaves the group and is not
 reaped, and on Windows only the leader is verified — no descendant proof is claimed there. A group
-that outlives its stage is reported as `DESCENDANTS_ALIVE` beside that stage's result.
+that outlives its stage is reported as `DESCENDANTS_ALIVE` beside that stage's result. Phase 0
+buffers at most 64 MiB of a stage's output; an overflow terminates the group and reports
+`BAD_OUTPUT`, and every Phase 0 stage disposes and verifies its own process group on success and on
+an early refusal.
 
 The stored generation is validated before any executable starts. A generation that violates its own
 contract fails at step 0b with a `boundary` violation prefixed `BASELINE:`, and zero process calls.
@@ -105,8 +113,9 @@ Prerequisites: `dsh` on `PATH` resolving to the same install as `DSH_PHASE0_EXEC
 and post-run fingerprint compares `readlink -f "$(command -v dsh)"` and `dsh --version`; a changed
 install is a stop), Node inside `DSH_PIN.nodeRange`, an evidence directory that is absent, empty or
 holds only Phase 0 artifacts (unrelated entries are preserved; an owned name of the wrong type is
-refused before anything is touched), and `MSTAR_LOCK_DIR` when the account home must not be
-written. The prerequisite gate stops a Node or exact-version mismatch before any fixture is
+refused before anything is touched; the root is normalized once, and a final symlink, a `..`
+spelling or an unresolved existing entry is refused; the resolved directory is used for the lock,
+preflight, marker and cleanup), and `MSTAR_LOCK_DIR` when the account home must not be written. The prerequisite gate stops a Node or exact-version mismatch before any fixture is
 materialized, any profile is dumped or any turn starts.
 
 The pin and the snapshots move together. Re-pin in one change:

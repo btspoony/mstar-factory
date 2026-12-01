@@ -31,7 +31,7 @@ import { createInterface } from "node:readline";
 import { compareSnapshot, rowsOf } from "./compare.ts";
 import { baselineViolations } from "./guard.ts";
 import { DSH_PIN, PROFILE_IDS, satisfiesNodeRange, type ProfileId } from "./pin.ts";
-import { awaitExit, awaitTreeGone, launchTree, shutdownFailure, terminateTree, treeState, type TreeChild, type TreeExit } from "./process.ts";
+import { awaitExit, awaitTreeGone, launchTree, OUTPUT_LIMIT_BYTES, shutdownFailure, terminateTree, treeState, type TreeChild, type TreeExit } from "./process.ts";
 import { CREDENTIAL_SHAPES, redact } from "./redact.ts";
 import {
   accountHome,
@@ -43,12 +43,14 @@ import {
   EVIDENCE_OWNED,
   formatPublishResult,
   GENERATION_FILES,
+  homeIdentity,
   materializeConsoleProfile,
   parseGenerationFiles,
   PROFILE_PATCHES,
   publishCandidate,
   releaseLock,
   removeRoot,
+  resolveEvidenceDir,
   snapshotText,
   writeAtomic,
   writePublishBlock,
@@ -130,8 +132,14 @@ function defer<T>(): Deferred<T> {
   return { promise, resolve, reject };
 }
 
-/** Every byte the procedure saw from a child, kept for the credential scan. */
+/** Every byte the procedure saw from a child, kept for the credential scan, up to a finite bound. */
 const captured: string[] = [];
+let capturedBytes = 0;
+const capture = (text: string): void => {
+  if (capturedBytes >= OUTPUT_LIMIT_BYTES) return;
+  capturedBytes += text.length;
+  captured.push(text);
+};
 /** The SDK smoke's own JSON-RPC transcript, written as evidence. */
 const smokeTranscript: string[] = [];
 const stops: string[] = [];
@@ -228,15 +236,26 @@ if (process.argv.includes("--publish")) {
 process.on("SIGINT", onSignal);
 process.on("SIGTERM", onSignal);
 
-// The external lock is the first validation operation: no other validation may race this evidence.
-const lock = acquireLock(rawOutDir, "validate");
+// Resolve the root once, before the lock: every later operation (lock, preflight, marker,
+// cleanup) must address the same canonical directory.
+if (rawOutDir === undefined || rawOutDir.length === 0 || !isAbsolute(rawOutDir)) {
+  console.error("VALIDATION_REFUSED: INPUT_INVALID");
+  process.exit(1);
+}
+const resolvedOutDir = resolveEvidenceDir(rawOutDir);
+if (!resolvedOutDir.ok) {
+  console.error(`VALIDATION_REFUSED: EVIDENCE_DIR_INCOMPATIBLE: ${resolvedOutDir.cause}`);
+  process.exit(1);
+}
+const outDir = resolvedOutDir.path;
+
+// The external lock is the first operation that can contend: no other validation may race this evidence.
+const lock = acquireLock(outDir, "validate");
 if (!lock.ok) {
   console.error(lock.reason);
   process.exit(1);
 }
 const lockOwner = lock.owner;
-if (rawOutDir === undefined) process.exit(1);
-const outDir = rawOutDir;
 // Before the marker: a mis-selected directory must not lose a byte or gain one.
 const evidence = checkEvidenceDir(outDir);
 if (!evidence.ok) {
@@ -275,6 +294,8 @@ interface TreeRunResult {
   readonly stderr: string;
   readonly child: TreeChild;
   readonly exit: TreeExit;
+  readonly group: "gone" | "alive" | "unverified";
+  readonly oversized: boolean;
 }
 
 async function treeRun(
@@ -288,23 +309,43 @@ async function treeRun(
   if (child.pid > 0) childPgids.add(child.pid);
   let stdout = "";
   let stderr = "";
-  child.stdout.on("data", (chunk: Buffer) => {
-    stdout += chunk.toString("utf8");
-  });
-  child.stderr.on("data", (chunk: Buffer) => {
-    stderr += chunk.toString("utf8");
-  });
+  let bytes = 0;
+  let oversized = false;
+  const collect = (chunk: Buffer, target: "stdout" | "stderr"): void => {
+    if (oversized) return;
+    bytes += chunk.length;
+    if (bytes > OUTPUT_LIMIT_BYTES) {
+      oversized = true;
+      terminateTree(child, "SIGKILL");
+      return;
+    }
+    if (target === "stdout") stdout += chunk.toString("utf8");
+    else stderr += chunk.toString("utf8");
+  };
+  child.stdout.on("data", (chunk: Buffer) => collect(chunk, "stdout"));
+  child.stderr.on("data", (chunk: Buffer) => collect(chunk, "stderr"));
   const exit = await child.exited;
+  // Every stage, success or early failure, disposes and verifies its own process group.
+  let group = await awaitTreeGone(child.pid);
+  if (group !== "gone") {
+    terminateTree(child, "SIGKILL");
+    group = await awaitTreeGone(child.pid);
+  }
   activeChild = null;
-  captured.push(stdout, stderr);
-  return { stdout, stderr, child, exit };
+  if (!oversized) {
+    capture(stdout);
+    capture(stderr);
+  }
+  return { stdout, stderr, child, exit, group, oversized };
 }
 
-/** A stage whose non-zero exit, deadline expiry or spawn failure is a thrown cause. */
+/** A stage whose non-zero exit, deadline expiry, group survival or output overflow is a thrown cause. */
 async function checkedTree(command: string, args: readonly string[], deadlineMs: number): Promise<{ stdout: string; stderr: string }> {
   const result = await treeRun(command, args, deadlineMs);
   const spawnError = result.child.spawnError;
   if (spawnError !== undefined) throw new Error(`EXECUTABLE_MISSING: ${spawnError.message}`);
+  if (result.oversized) throw new Error("BAD_OUTPUT: output exceeded the 64 MiB bound");
+  if (result.group !== "gone") throw new Error(`CHILD_ALIVE: process group ${result.child.pid} remained ${result.group}`);
   if (result.child.deadline.expired) throw new Error(`TIMEOUT: did not exit within ${deadlineMs} ms`);
   if (result.exit.signal !== null) throw new Error(`EXIT_NONZERO: signal ${result.exit.signal}`);
   if (result.exit.code !== 0) {
@@ -574,36 +615,67 @@ async function sdkTurnSmoke(runRoot: string): Promise<string | null> {
     deadlineMs: 180_000,
     stdin: true,
   });
-  child.stderr.on("data", (data: Buffer) => captured.push(data.toString()));
   activeChild = child;
   if (child.pid > 0) childPgids.add(child.pid);
   const stdin = child.stdin;
   if (stdin === null) return "smoke error: the sdk child has no stdin";
   const lines = createInterface({ input: child.stdout });
-  const pending = new Map<number, (frame: Record<string, unknown>) => void>();
+  const pending = new Map<number, Deferred<Record<string, unknown>>>();
   let onNotification: (frame: Record<string, unknown>) => void = () => {};
   let nextId = 1;
+  let smokeBytes = 0;
+  let smokeOverflow = false;
+  let turnEnded: Deferred<string | null> | null = null;
+  const overflow = (): void => {
+    if (smokeOverflow) return;
+    smokeOverflow = true;
+    terminateTree(child, "SIGKILL");
+    for (const waiter of pending.values()) waiter.reject(new Error("output exceeded the 64 MiB bound"));
+    pending.clear();
+    turnEnded?.resolve("output exceeded the 64 MiB bound");
+  };
+  const retain = (text: string): void => {
+    if (smokeOverflow) return;
+    smokeBytes += text.length;
+    if (smokeBytes > OUTPUT_LIMIT_BYTES) {
+      overflow();
+      return;
+    }
+    capture(text);
+    smokeTranscript.push(text);
+  };
+
+  child.stderr.on("data", (data: Buffer) => {
+    const text = data.toString();
+    if (smokeOverflow) return;
+    smokeBytes += text.length;
+    if (smokeBytes > OUTPUT_LIMIT_BYTES) {
+      overflow();
+      return;
+    }
+    capture(text);
+  });
 
   lines.on("line", (line) => {
-    captured.push(line);
-    smokeTranscript.push(line);
+    retain(line);
+    if (smokeOverflow) return;
     const frame = JSON.parse(line) as Record<string, unknown>;
     if (typeof frame["method"] === "string") {
       onNotification(frame);
       return;
     }
     const id = typeof frame["id"] === "number" ? frame["id"] : -1;
-    const resolve = pending.get(id);
-    if (resolve !== undefined) {
+    const waiter = pending.get(id);
+    if (waiter !== undefined) {
       pending.delete(id);
-      resolve(frame);
+      waiter.resolve(frame);
     }
   });
 
   const request = (method: string, params: unknown): Promise<Record<string, unknown>> => {
     const response = defer<Record<string, unknown>>();
     const id = nextId++;
-    pending.set(id, response.resolve);
+    pending.set(id, response);
     stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id, method, params })}\n`);
     setTimeout(() => {
       if (pending.delete(id)) response.reject(new Error(`${method}: no response within 20 s`));
@@ -619,8 +691,9 @@ async function sdkTurnSmoke(runRoot: string): Promise<string | null> {
     });
     if ("error" in prompted) return `prompt refused: ${JSON.stringify(prompted["error"])}`;
 
-    const turnEnded = defer<string | null>();
-    const timer = setTimeout(() => turnEnded.resolve("no turn/end within 30 s"), 30_000);
+    const ended = defer<string | null>();
+    turnEnded = ended;
+    const timer = setTimeout(() => ended.resolve("no turn/end within 30 s"), 30_000);
     let finalSeen = false;
     onNotification = (frame) => {
       if (frame["method"] !== "session.event") return;
@@ -641,12 +714,13 @@ async function sdkTurnSmoke(runRoot: string): Promise<string | null> {
       if (event.type !== "turn/end") return;
       const reason = "reason" in data && data.reason !== null && typeof data.reason === "object" ? data.reason : {};
       clearTimeout(timer);
-      turnEnded.resolve("kind" in reason && reason.kind === "completed" ? null : `turn ended ${JSON.stringify(reason)}`);
+      ended.resolve("kind" in reason && reason.kind === "completed" ? null : `turn ended ${JSON.stringify(reason)}`);
     };
-    const finished = await turnEnded.promise;
+    const finished = await ended.promise;
     await request("shutdown", undefined).catch(() => undefined);
     const exit = await awaitExit(child, { exitMs: 10_000, killMs: 5_000 });
     activeChild = null;
+    if (smokeOverflow) return "output exceeded the 64 MiB bound";
     if (finished !== null) return finished;
     if (!finalSeen) return "no assistant final/finishReason";
     const shutdown = shutdownFailure(exit);
@@ -687,25 +761,28 @@ async function main(): Promise<void> {
   if (runRoot === undefined) throw new Error("phase0: the isolated root is missing");
   console.log(`phase0: ${executable} via ${nodeBin}`);
   console.log(`phase0: isolated root ${runRoot}`);
+  const approvedHome = homeIdentity(home);
 
   // --- Prerequisite gate (must-test 1): the exact executable version; the Node range was checked
   // before any dsh process. A mismatch stops here: no fixture, no dump, no turn, and tests 2-7 stop.
   let gateFailed = false;
   try {
-    executableVersion = (await runDsh("version", ["--version"])).trim();
+    const reported = (await runDsh("version", ["--version"])).trim();
+    // The raw text is kept only for this comparison; every retained diagnostic is redacted.
+    executableVersion = redact(reported);
+    if (reported !== DSH_PIN.version) {
+      fail(1, `version:${redact(reported)}`);
+      gateFailed = true;
+    }
   } catch (error) {
     fail(1, `version:${error instanceof Error ? error.message : String(error)}`);
     gateFailed = true;
   }
   writeFileSync(join(outDir, "version.txt"), `${executableVersion}\n`);
-  if (!gateFailed && executableVersion !== DSH_PIN.version) {
-    fail(1, `version:${executableVersion}`);
-    gateFailed = true;
-  }
   if (gateFailed) return;
 
   // --- Test 2 and the inputs of 3/4/6: materialize the normative inputs, dump each profile twice --
-  await materializeConsoleProfile(home);
+  await materializeConsoleProfile(home, approvedHome);
   consoleFixtureEngines = readFixtureEngines(home);
   for (const profile of PROFILE_IDS) {
     const dump = await dumpProfile(profile);
@@ -947,9 +1024,10 @@ try {
 
   let nodeReady = false;
   try {
-    nodeVersion = (await checkedTree(nodeBin, ["--version"], NODE_PROBE_MS)).stdout.trim();
-    nodeReady = satisfiesNodeRange(nodeVersion);
-    if (!nodeReady) fail(1, `node-out-of-range:${nodeVersion}`);
+    const reported = (await checkedTree(nodeBin, ["--version"], NODE_PROBE_MS)).stdout.trim();
+    nodeVersion = redact(reported);
+    nodeReady = satisfiesNodeRange(reported);
+    if (!nodeReady) fail(1, `node-out-of-range:${redact(reported)}`);
   } catch (error) {
     fail(1, `node-version-unavailable:${error instanceof Error ? error.message : String(error)}`);
   }

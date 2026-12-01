@@ -1,9 +1,9 @@
-import { existsSync, realpathSync, statSync } from "node:fs";
+import { existsSync, realpathSync, statSync, type Stats } from "node:fs";
 import { isAbsolute, join, sep } from "node:path";
 import { compareSnapshot } from "./compare.ts";
 import { checkContract, contractsFor } from "./contract.ts";
 import { DSH_PIN, PROFILE_IDS, type DshTarget, type ProfileId, type RunDsh } from "./pin.ts";
-import { awaitTreeGone, launchTree, terminateTree } from "./process.ts";
+import { awaitTreeGone, launchTree, terminateTree, OUTPUT_LIMIT_BYTES } from "./process.ts";
 import { redact, redactPathValue } from "./redact.ts";
 import {
   accountHome,
@@ -13,6 +13,7 @@ import {
   materializeConsoleProfile,
   SnapshotGenerationError,
   TargetInvalidError,
+  type HomeIdentity,
   type SnapshotGeneration,
 } from "./snapshot.ts";
 import { normalizeDump } from "./yaml.ts";
@@ -61,9 +62,6 @@ export interface RunTimeouts {
 /** A version probe has no reason to outlive 5 s, a config dump none to outlive 30 s. */
 export const RUN_TIMEOUT_MS: RunTimeouts = { version: 5_000, dump: 30_000 };
 
-/** The dsh output bound; a larger dump is refused rather than truncated into a false comparison. */
-const MAX_BUFFER = 64 * 1024 * 1024;
-
 /** A failed dsh child; `code` is what the guard reports as the violation code. */
 export class DshRunError extends Error {
   // A field, not a parameter property: `node cli.ts` imports this graph under Node's
@@ -111,7 +109,7 @@ export function productionRun(target: DshTarget, timeouts: RunTimeouts = RUN_TIM
     let oversized = false;
     child.stdout.on("data", (chunk: Buffer) => {
       if (oversized) return;
-      if (stdout.length + chunk.length > MAX_BUFFER) {
+      if (stdout.length + chunk.length > OUTPUT_LIMIT_BYTES) {
         oversized = true;
         terminateTree(child, "SIGKILL");
         return;
@@ -200,7 +198,7 @@ export async function assertDsh(target: DshTarget, options: GuardOptions = {}): 
     const before = violations.length;
     let descendants: "alive" | "unverified" | undefined;
     try {
-      if (id === "console") await materializeConsoleProfile(canonical.dshHome);
+      if (id === "console") await materializeConsoleProfile(canonical.dshHome, checked.approvedHome);
       const result = await run("dump", dumpArgs(id));
       if (typeof result !== "string") descendants = result.descendants;
       const dumped = normalizeDump(typeof result === "string" ? result : result.stdout, canonical.dshHome);
@@ -287,7 +285,9 @@ export function baselineViolations(generation: SnapshotGeneration, profiles: rea
   );
 }
 
-type TargetCheck = { readonly ok: true; readonly target: DshTarget } | { readonly ok: false; readonly violation: GuardViolation };
+type TargetCheck =
+  | { readonly ok: true; readonly target: DshTarget; readonly approvedHome: HomeIdentity }
+  | { readonly ok: false; readonly violation: GuardViolation };
 
 /** The real-home identity, injectable so a test can prove `HOME` does not move it. */
 export type AccountHome = () => string;
@@ -319,6 +319,7 @@ export function checkTarget(
 
   let executable: string;
   let dshHome: string;
+  let homeStats: Stats;
   try {
     if (!existsSync(target.executable)) throw new Error(`executable ${target.executable} does not exist`);
     if (!existsSync(target.dshHome) || !statSync(target.dshHome).isDirectory()) {
@@ -326,6 +327,8 @@ export function checkTarget(
     }
     executable = realpathSync(target.executable);
     dshHome = realpathSync(target.dshHome);
+    // The identity the console copy must still match later: a replacement at the pathname is refused.
+    homeStats = statSync(dshHome);
   } catch (error) {
     // Without canonical paths isolation cannot be established, so there is no lexical fallback.
     return refuse(error instanceof Error ? error.message : String(error));
@@ -353,7 +356,11 @@ export function checkTarget(
       return refuse(`PROFILE_DESTINATION_OUTSIDE_HOME: ${destination.path} resolves to ${destination.canonical}`);
     }
   }
-  return { ok: true, target: { executable, dshHome, ...(target.node === undefined ? {} : { node: target.node }) } };
+  return {
+    ok: true,
+    target: { executable, dshHome, ...(target.node === undefined ? {} : { node: target.node }) },
+    approvedHome: { path: dshHome, dev: homeStats.dev, ino: homeStats.ino },
+  };
 }
 
 function descendantsViolation(stage: "version" | "dump", state: "alive" | "unverified", profile?: ProfileId): GuardViolation {
