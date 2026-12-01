@@ -11,28 +11,23 @@ interface ErrorBody {
   };
 }
 
-let hub: SpawnedHub | undefined;
 let temp: TempRepo | undefined;
 
 afterEach(async (context) => {
-  // Every Hub here is stopped explicitly; one still running is a leak `cleanupHubs` reports.
-  if (hub !== undefined) {
-    hub.stop("SIGKILL");
-    await hub.exited;
-    hub = undefined;
+  // Each scenario stops its own Hub; one still running is a leak `cleanupHubs` kills and reports.
+  try {
+    await cleanupHubs(context);
+  } finally {
+    await temp?.cleanup();
+    temp = undefined;
   }
-  await cleanupHubs(context);
-  await temp?.cleanup();
-  temp = undefined;
 });
 
 /** A fresh temp root and the spawned Hub on it; both are gone after the test. */
 async function spawn(): Promise<SpawnedHub> {
   const repo = makeRepo();
   temp = repo;
-  const started = await startHub(repo.stateDir);
-  hub = started;
-  return started;
+  return startHub(repo.stateDir);
 }
 
 /** A stopped Hub refuses the next request; `node:http` surfaces that as its own error code. */
@@ -94,6 +89,9 @@ describe("shutdown", () => {
     const post = slowPost(base, "/factories", '{"name":"e2e"');
     await post.received;
     hub.stop("SIGTERM");
+    // Two pending standard signals coalesce into one delivery. Only after the first is observably
+    // handled (the listener refuses new work) is the second a second delivery that forces the drain.
+    await untilDraining(base);
     hub.stop("SIGTERM");
 
     await expect(post.response).rejects.toMatchObject({ code: "ECONNRESET" });

@@ -10,7 +10,7 @@ import {
   type CellId,
   type LeaseDb,
 } from "./fixtures/lease.js";
-import { cleanupHubs, startHub, type SpawnedHub } from "./fixtures/process.js";
+import { cleanupHubs, startHub } from "./fixtures/process.js";
 import { makeRepo, type TempRepo } from "./fixtures/repo.js";
 
 interface FactoryBody {
@@ -30,22 +30,19 @@ interface ErrorBody {
   };
 }
 
-let hub: SpawnedHub | undefined;
 let temp: TempRepo | undefined;
 let db: LeaseDb | undefined;
 
 afterEach(async (context) => {
-  // Every Hub here is killed explicitly; one still running is a leak `cleanupHubs` reports.
-  if (hub !== undefined) {
-    hub.stop("SIGKILL");
-    await hub.exited;
-    hub = undefined;
+  // Each scenario stops every Hub it starts; one still running is a leak `cleanupHubs` reports.
+  try {
+    await cleanupHubs(context);
+  } finally {
+    db?.close();
+    db = undefined;
+    await temp?.cleanup();
+    temp = undefined;
   }
-  await cleanupHubs(context);
-  db?.close();
-  db = undefined;
-  await temp?.cleanup();
-  temp = undefined;
 });
 
 async function createFactory(base: string): Promise<FactoryBody> {
@@ -60,7 +57,6 @@ describe("recovery", () => {
     temp = repo;
 
     const a = await startHub(repo.stateDir);
-    hub = a;
     const baseA = `http://127.0.0.1:${a.port}`;
     const factory = await createFactory(baseA);
 
@@ -77,7 +73,6 @@ describe("recovery", () => {
 
     a.stop("SIGKILL");
     expect(await a.exited).toEqual({ code: null, signal: "SIGKILL" });
-    hub = undefined;
 
     // Killing the process reclaims nothing: the worktrees stay on disk.
     const fid = factory.id as FactoryId;
@@ -99,7 +94,6 @@ describe("recovery", () => {
     const epochs = leases.map((lease) => lease.epoch);
 
     const b = await startHub(repo.stateDir);
-    hub = b;
     const baseB = `http://127.0.0.1:${b.port}`;
 
     // The registry is in memory, so a restart starts empty — current behaviour, recorded here.
@@ -127,5 +121,9 @@ describe("recovery", () => {
     expect(fresh.map((lease) => lease.kind)).toEqual(["slot"]);
     // The epoch is monotonic across the restart: the new lease never reuses a dead one's value.
     expect(fresh[0]?.epoch).toBeGreaterThan(Math.max(...epochs));
+
+    // B is the last Hub: stopped here, so the leak checker has nothing to kill and report.
+    b.stop("SIGTERM");
+    expect(await b.exited).toEqual({ code: 0, signal: null });
   });
 });
