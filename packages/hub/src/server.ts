@@ -22,6 +22,7 @@ import { authorize } from "./auth.js";
 import type { Bus } from "./bus.js";
 import { probeEnvironmentAsync, type ProbeReport } from "./env-probe.js";
 import type { Store } from "./store.js";
+import { attachWebSocket } from "./ws.js";
 
 export interface HubDeps {
   readonly store: Store;
@@ -53,9 +54,10 @@ export interface ServerHandle {
   /** The address the listener actually bound (`127.0.0.1` by construction). */
   readonly address: string;
   /**
-   * Graceful stop: refuses with `HUB_PENDING_LANDINGS` while a recovery handle stands, and waits
-   * for buffered responses up to `CLOSE_DRAIN_TIMEOUT_MS`. `force` skips both and resets sockets —
-   * the only way to stop a Hub whose pending landing will never be recovered.
+   * Graceful stop: refuses with `HUB_PENDING_LANDINGS` while a recovery handle stands, closes
+   * every WebSocket client with `1001` and waits for them, and waits for buffered responses up to
+   * `CLOSE_DRAIN_TIMEOUT_MS`. `force` skips both waits and terminates clients and sockets — the
+   * only way to stop a Hub whose pending landing will never be recovered.
    */
   close(force?: boolean): Promise<void>;
 }
@@ -602,6 +604,14 @@ export function startServer(input: { port: number; deps: HubDeps }): Promise<Ser
     void work.then(() => inflight.delete(work));
   });
 
+  // Shares the HTTP routes' `closing` flag and factory lookup, so both surfaces answer alike.
+  const sockets = attachWebSocket(server, {
+    bus: deps.bus,
+    token: deps.token,
+    isClosing: () => closing,
+    factoryExists: (id) => findFactory(deps.store, id) !== undefined,
+  });
+
   return new Promise((settle, rejectStart) => {
     server.once("error", (cause: NodeJS.ErrnoException) => {
       rejectStart(cause.code === "EADDRINUSE" ? new Error("HUB_PORT_OCCUPIED") : cause);
@@ -647,6 +657,14 @@ export function startServer(input: { port: number; deps: HubDeps }): Promise<Ser
             closing = false;
             refuse();
           }
+          // A stop closes every WebSocket client before the listener: gracefully with 1001, and
+          // immediately once the attempt is (or becomes) forced.
+          await (forced
+            ? sockets.closeAll(1001, true)
+            : Promise.race([
+                sockets.closeAll(1001),
+                stop.then(() => sockets.closeAll(1001, true)),
+              ]));
           // A reset here is only for the peer the bound above gave up on and for a forced stop.
           const reset = (): void => server.closeAllConnections();
           const closed = new Promise<void>((resolve) => server.close(() => resolve()));
