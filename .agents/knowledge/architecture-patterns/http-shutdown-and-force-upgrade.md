@@ -96,11 +96,13 @@ const stop = new Promise<"forced">((resolve) => {
   if (forced) resolve("forced");
 });
 const wait = <T>(p: Promise<T>) => Promise.race([p, stop]);
+// One bounded shape for both drains: `true` only when the work settled before the deadline, and
+// the force signal abandons the wait exactly like a timeout does. A peer that stops reading can
+// never pin shutdown, which is the whole point of bounding it.
+const within = (work: Promise<unknown>): Promise<boolean> =>
+  wait(Promise.race([work.then(() => true), sleep(CLOSE_DRAIN_TIMEOUT_MS).then(() => false)]));
 
-await wait(Promise.all(inflightResponses)); // retired on 'finish' / 'close'
-// The race carries the answer: `true` only when every accepted response flushed in time.
-const flushed = await wait(
-  Promise.race([drained.then(() => true), sleep(CLOSE_DRAIN_TIMEOUT_MS).then(() => false)]),
-);
-if (!flushed || forced) reset(); // reset = () => server.closeAllConnections()
+const handlersSettled = await within(Promise.all(inflightHandlers)); // resolve at 'finish' / 'close'
+const responsesFlushed = await within(Promise.all(inflightResponses));
+if (!handlersSettled || !responsesFlushed || forced) reset(); // reset = () => server.closeAllConnections()
 ```
