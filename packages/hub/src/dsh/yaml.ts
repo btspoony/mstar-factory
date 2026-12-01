@@ -42,13 +42,9 @@ function normalize(value: unknown, dshHome: string): NormalizedValue {
   return value as null | boolean | number;
 }
 
-/** The console row names its plug-in by path; dsh prints that assignment as a `file://` URL. */
+/** Rewrites the isolated home wherever it appears, and leaves a longer directory name (`…-other`) alone. */
 function normalizeString(value: string, dshHome: string): string {
-  if (value === dshHome) return "$DSH_HOME";
-  if (value.startsWith(`${dshHome}/`)) return `$DSH_HOME${value.slice(dshHome.length)}`;
-  const url = `file://${dshHome}`;
-  if (value === url) return "file://$DSH_HOME";
-  if (value.startsWith(`${url}/`)) return `file://$DSH_HOME${value.slice(url.length)}`;
-  return value;
+  const home = dshHome.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return value.replace(new RegExp(`${home}(?=$|/)`, "g"), "$DSH_HOME");
 }
 

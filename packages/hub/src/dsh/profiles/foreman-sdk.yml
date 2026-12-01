@@ -10,6 +10,10 @@
 - id: deepseek-account
   disabled: false
 
+# Session adoption and persistence read the registry's projection; the sdk bundle leaves it disabled.
+- id: agent-preset-registry
+  disabled: false
+
 - id: tool-plugin-manager
   disabled: true
 

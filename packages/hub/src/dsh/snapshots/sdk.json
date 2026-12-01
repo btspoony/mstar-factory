@@ -181,7 +181,7 @@
       "name": "@deepseek-ai/dsh-session-projection"
     },
     {
-      "disabled": true,
+      "disabled": false,
       "id": "agent-preset-registry",
       "name": "@deepseek-ai/dsh-agent-preset-registry"
     },

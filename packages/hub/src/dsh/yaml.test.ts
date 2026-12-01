@@ -20,13 +20,14 @@ describe("normalizeDump", () => {
 
   it("rewrites this home's paths to $DSH_HOME and leaves other paths alone", () => {
     const tree = normalizeDump(
-      `- name: ${HOME}/profiles/factory-console/signin\n- name: file://${HOME}/profiles/factory-console/signin\n- name: ${HOME}\n- name: ${HOME}-other/x\n- name: /opt/elsewhere\n`,
+      `- name: ${HOME}/profiles/factory-console/signin\n- name: file://${HOME}/profiles/factory-console/signin\n- name: prefix ${HOME}/a and ${HOME}/b\n- name: ${HOME}\n- name: ${HOME}-other/x\n- name: /opt/elsewhere\n`,
       HOME,
     );
 
     expect(tree).toEqual([
       { name: "$DSH_HOME/profiles/factory-console/signin" },
       { name: "file://$DSH_HOME/profiles/factory-console/signin" },
+      { name: "prefix $DSH_HOME/a and $DSH_HOME/b" },
       { name: "$DSH_HOME" },
       { name: `${HOME}-other/x` },
       { name: "/opt/elsewhere" },

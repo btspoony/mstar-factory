@@ -4,17 +4,28 @@
  *
  * Runs the assigned alpha.3 executable with the assigned Node, every child inside one isolated
  * `DSH_HOME`/OS home, and records the seven must-tests plus raw and canonical dumps. CI never runs it.
+ * Any failure or interruption leaves `phase0-report.json` with `go: false`: the evidence directory is
+ * emptied before the run starts, so an earlier go can never look current.
  *
  *   DSH_PHASE0_EXECUTABLE=<abs>/lib/bin.js DSH_PHASE0_NODE=<abs>/node \
  *   DSH_PHASE0_OUT=<abs evidence dir> \
  *     pnpm --filter @mstar-factory/hub exec vite-node --script src/dsh/phase0.ts
  */
 import { execFile, execFileSync, spawn } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { copyFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { homedir, tmpdir } from "node:os";
-import { dirname, isAbsolute, join } from "node:path";
+import { basename, dirname, isAbsolute, join } from "node:path";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
@@ -47,7 +58,7 @@ const CONSOLE_ROWS = ["credentials", "authorization", "webserver", "deepseek-acc
 /** No row of these shapes may appear in the console profile: nothing there runs a turn. */
 const CONSOLE_TURN_ROWS = [/^agent/, /^tool-/, /persistence/, /sandbox/];
 
-/** The synced credential: `agent-preset-registry` plus the three rows the headless README re-enables. */
+/** The rows both foreman profiles must keep enabled: the preset registry plus the three credential rows. */
 const REQUIRED_ROWS = ["agent-preset-registry", "credentials", "authorization", "deepseek-account"];
 
 /**
@@ -112,6 +123,10 @@ const nodeBin = requiredPath("DSH_PHASE0_NODE");
 const outDir = requiredPath("DSH_PHASE0_OUT");
 
 mkdirSync(outDir, { recursive: true });
+// A run starts by discarding every earlier artifact: nothing here can be mistaken for this run's result.
+for (const entry of readdirSync(outDir, { withFileTypes: true })) {
+  if (entry.isFile()) rmSync(join(outDir, entry.name));
+}
 
 const root = mkdtempSync(join(tmpdir(), "mstar-dsh-phase0-"));
 const home = join(root, "home");
@@ -127,10 +142,30 @@ const captured: string[] = [];
 const smokeTranscript: string[] = [];
 const stops: string[] = [];
 const stopped = new Set<TestId>();
+/** Tests whose assertions finished; an aborted run leaves the rest at `stop`. */
+const evaluated = new Set<TestId>();
 const fail = (test: TestId, stop: string): void => {
   stopped.add(test);
   stops.push(`${test}:${stop}`);
 };
+
+const dumps = new Map<ProfileId, Dump>();
+const rawIdentical: Record<ProfileId, boolean> = { headless: false, sdk: false, console: false };
+let go = false;
+let globalBefore: { path: string; version: string } = { path: "", version: "" };
+let globalAfter: { path: string; version: string } = { path: "", version: "" };
+let executableVersion = "";
+let dumpResolvesPlugin = false;
+let consoleSigninName = "";
+let rowKeys: string[] = [];
+
+const nodeVersion = (() => {
+  try {
+    return execFileSync(nodeBin, ["--version"], { encoding: "utf8" }).trim();
+  } catch {
+    return "";
+  }
+})();
 
 const childEnv = (): NodeJS.ProcessEnv => ({
   PATH: "/usr/bin:/bin",
@@ -159,8 +194,6 @@ interface Dump {
   readonly canonicalIdentical: boolean;
 }
 
-const dumps = new Map<ProfileId, Dump>();
-
 async function dumpProfile(profile: ProfileId): Promise<Dump> {
   const args = dumpArgs(profile);
   const first = await runDsh("dump", args);
@@ -173,14 +206,29 @@ async function dumpProfile(profile: ProfileId): Promise<Dump> {
   return { tree, raw: first, rawIdentical: first === second, canonicalIdentical: canonical === serializeTree(normalizeDump(second, home)) };
 }
 
+/** The installed package directory of a resolved `…/lib/bin.js`; any other path is scanned as its own directory. */
+function globalPackageRoot(binPath: string): string {
+  const parent = dirname(binPath);
+  return basename(parent) === "lib" ? dirname(parent) : parent;
+}
+
+/** The global `dsh` as the shell resolves it, measured on its own resolved executable under the isolated environment. */
 async function globalFingerprint(): Promise<{ path: string; version: string }> {
   const which = execFileSync("sh", ["-c", "command -v dsh"], { encoding: "utf8" }).trim();
   if (which.length === 0) throw new Error("phase0: dsh is not on PATH");
-  return { path: realpathSync(which), version: (await runDsh("version", ["--version"])).trim() };
+  const path = realpathSync(which);
+  const { stdout, stderr } = await execFileAsync(nodeBin, [path, "--version"], {
+    env: childEnv(),
+    encoding: "utf8",
+    timeout: 30_000,
+  });
+  captured.push(stdout, stderr);
+  return { path, version: stdout.trim() };
 }
 
 function newerThan(dir: string, since: string): string[] {
-  if (!existsSync(dir)) return [];
+  // `/` is never the intended target; a path that derives to it must not scan the whole filesystem.
+  if (dir === "/" || !existsSync(dir)) return [];
   const out = execFileSync("find", [dir, "-newer", since, "-print"], { encoding: "utf8" });
   return out.split("\n").filter((line) => line.length > 0);
 }
@@ -213,11 +261,42 @@ function missingOrDisabled(tree: NormalizedTree, ids: readonly string[]): string
   });
 }
 
+/** The boundary both foreman profiles share: no L3 tool row, the required rows enabled, no evidence root. */
+function checkSharedBoundary(test: TestId, label: string, dump: Dump): void {
+  for (const id of enabledToolRows(dump.tree, L3_TOOL_IDS)) fail(test, `${label}-enabled-tool-row:${id}`);
+  for (const id of missingOrDisabled(dump.tree, REQUIRED_ROWS)) fail(test, `${label}-required-row:${id}`);
+  if (dump.raw.includes(outDir)) fail(test, `${label}-evidence-root-in-dump`);
+}
+
 function rowField(tree: NormalizedTree, id: string, field: string): unknown {
   for (const row of rowObjects(tree)) {
     if ("id" in row && row.id === id) return Reflect.get(row, field);
   }
   return undefined;
+}
+
+/** Files under `dir` whose text carries a credential-shaped value. */
+function credentialShapedFiles(dir: string): string[] {
+  const hits: string[] = [];
+  const walk = (current: string): void => {
+    for (const entry of readdirSync(current, { withFileTypes: true })) {
+      const path = join(current, entry.name);
+      if (entry.isDirectory()) {
+        walk(path);
+        continue;
+      }
+      if (!entry.isFile()) continue;
+      let text: string;
+      try {
+        text = readFileSync(path, "utf8");
+      } catch {
+        continue;
+      }
+      if (CREDENTIAL_SHAPED.some((pattern) => pattern.test(text))) hits.push(path);
+    }
+  };
+  walk(dir);
+  return hits;
 }
 
 async function sdkTurnSmoke(): Promise<string | null> {
@@ -318,12 +397,24 @@ async function sdkTurnSmoke(): Promise<string | null> {
 
     const turnEnded = defer<string | null>();
     const timer = setTimeout(() => turnEnded.resolve("no turn/end within 30 s"), 30_000);
+    let finalSeen = false;
     onNotification = (frame) => {
       if (frame["method"] !== "session.event") return;
       const params = frame["params"];
       const event = params !== null && typeof params === "object" && "event" in params ? params.event : undefined;
-      if (event === null || typeof event !== "object" || !("type" in event) || event.type !== "turn/end") return;
+      if (event === null || typeof event !== "object" || !("type" in event)) return;
       const data = "data" in event && event.data !== null && typeof event.data === "object" ? event.data : {};
+      if (event.type === "assistant/message") {
+        // Must-test 5 wants the model's own final signal, not only the turn boundary.
+        const message = "message" in data && data.message !== null && typeof data.message === "object" ? data.message : {};
+        const source = "source" in message && message.source !== null && typeof message.source === "object" ? message.source : {};
+        const replay = "replayState" in source && source.replayState !== null && typeof source.replayState === "object" ? source.replayState : {};
+        const response = "response" in replay && replay.response !== null && typeof replay.response === "object" ? replay.response : {};
+        const stopReason = "stopReason" in response ? response.stopReason : undefined;
+        if (typeof stopReason === "string" && stopReason.length > 0) finalSeen = true;
+        return;
+      }
+      if (event.type !== "turn/end") return;
       const reason = "reason" in data && data.reason !== null && typeof data.reason === "object" ? data.reason : {};
       clearTimeout(timer);
       turnEnded.resolve("kind" in reason && reason.kind === "completed" ? null : `turn ended ${JSON.stringify(reason)}`);
@@ -332,6 +423,7 @@ async function sdkTurnSmoke(): Promise<string | null> {
     await request("shutdown", undefined).catch(() => undefined);
     const code = await exited.promise;
     if (finished !== null) return finished;
+    if (!finalSeen) return "no assistant final/finishReason";
     if (code !== 0) return `sdk child exited ${String(code)}`;
     if (child.pid === undefined) return "no child pid";
     try {
@@ -348,198 +440,218 @@ async function sdkTurnSmoke(): Promise<string | null> {
   }
 }
 
-console.log(`phase0: ${executable} via ${nodeBin}`);
-console.log(`phase0: isolated root ${root}`);
+async function main(): Promise<void> {
+  console.log(`phase0: ${executable} via ${nodeBin}`);
+  console.log(`phase0: isolated root ${root}`);
 
-// --- Test 1: isolation, exact version, engine gate -------------------------------------------------
-const globalBefore = await globalFingerprint();
-if (!inNodeRange(execFileSync(nodeBin, ["--version"], { encoding: "utf8" }).trim().replace(/^v/, ""))) {
-  fail(1, `node-out-of-range:${execFileSync(nodeBin, ["--version"], { encoding: "utf8" }).trim()}`);
-}
-const version = (await runDsh("version", ["--version"])).trim();
-if (version !== DSH_PIN.version) fail(1, `version:${version}`);
-writeFileSync(join(outDir, "version.txt"), `${version}\n`);
+  // --- Test 1 (first half): exact version, engine gate -------------------------------------------
+  globalBefore = await globalFingerprint();
+  if (!inNodeRange(nodeVersion.replace(/^v/, ""))) fail(1, `node-out-of-range:${nodeVersion}`);
+  executableVersion = (await runDsh("version", ["--version"])).trim();
+  if (executableVersion !== DSH_PIN.version) fail(1, `version:${executableVersion}`);
+  writeFileSync(join(outDir, "version.txt"), `${executableVersion}\n`);
 
-// --- Test 2 + 3/4/6 inputs: materialize the normative inputs and dump each profile twice ----------
-await materializeConsoleProfile(home);
-for (const profile of PROFILE_IDS) dumps.set(profile, await dumpProfile(profile));
-
-for (const profile of PROFILE_IDS) {
-  const dump = dumps.get(profile);
-  if (dump === undefined || !dump.canonicalIdentical) fail(2, `canonical-drift:${profile}`);
-}
-
-const headless = dumps.get("headless");
-const sdk = dumps.get("sdk");
-const consoleDump = dumps.get("console");
-if (headless === undefined || sdk === undefined || consoleDump === undefined) throw new Error("phase0: a profile did not dump");
-
-// --- Test 3: headless boundary ---------------------------------------------------------------------
-for (const id of enabledToolRows(headless.tree, L3_TOOL_IDS)) fail(3, `enabled-tool-row:${id}`);
-for (const id of missingOrDisabled(headless.tree, REQUIRED_ROWS)) fail(3, `required-row:${id}`);
-if (headless.raw.includes(outDir)) fail(3, "evidence-root-in-headless-dump");
-
-// --- Test 4: SDK closure and classification --------------------------------------------------------
-const headlessIds = new Set(rowsOf(headless.tree).map((row) => row.id));
-const sdkOnly = rowsOf(sdk.tree).filter((row) => !headlessIds.has(row.id));
-const closureById = new Map(SDK_CLOSURE.map((rule) => [rule.id, rule]));
-for (const row of sdkOnly) {
-  const rule = closureById.get(row.id);
-  if (rule === undefined) {
-    fail(4, `unclassified:${row.id}`);
-    continue;
-  }
-  if (rule.disposition === "closed" && !row.disabled) fail(4, `not-closed:${row.id}`);
-  if (rule.disposition === "required-enabled" && row.disabled) fail(4, `required-disabled:${row.id}`);
-}
-for (const rule of SDK_CLOSURE) {
-  if (!sdkOnly.some((row) => row.id === rule.id)) fail(4, `closure-row-absent:${rule.id}`);
-}
-for (const id of enabledToolRows(sdk.tree, L3_TOOL_IDS)) fail(4, `enabled-tool-row:${id}`);
-if (rowsOf(sdk.tree).find((row) => row.id === "tool-plugin-manager")?.disabled !== true) fail(4, "tool-plugin-manager-enabled");
-writeFileSync(join(outDir, "sdk-only-rows.json"), serializeTree(sdkOnly.map((row) => ({ disabled: row.disabled, id: row.id }))));
-
-// --- Test 5: local SDK turn smoke -----------------------------------------------------------------
-const smoke = await sdkTurnSmoke();
-writeFileSync(join(outDir, "smoke-session.jsonl"), smokeTranscript.length === 0 ? "" : `${smokeTranscript.join("\n")}\n`);
-writeFileSync(join(outDir, "smoke-result.txt"), `${smoke ?? "completed turn; child exited; no child remained"}\n`);
-if (smoke !== null) fail(5, `turn-smoke:${smoke}`);
-
-// --- Test 6: console exact five -------------------------------------------------------------------
-const consoleRows = rowsOf(consoleDump.tree);
-const enabledConsole = consoleRows.filter((row) => !row.disabled).map((row) => row.id).sort();
-const expectedConsole = [...CONSOLE_ROWS].sort();
-if (enabledConsole.join(",") !== expectedConsole.join(",")) fail(6, `console-rows:${enabledConsole.join("+")}`);
-for (const row of consoleRows) {
-  if (CONSOLE_TURN_ROWS.some((pattern) => pattern.test(row.id))) fail(6, `console-turn-row:${row.id}`);
-}
-const host = rowField(consoleDump.tree, "webserver", "config");
-const resolvedHost = host !== null && typeof host === "object" && "host" in host ? host.host : undefined;
-if (resolvedHost !== "127.0.0.1") fail(6, `console-host:${String(resolvedHost)}`);
-const signinName = consoleRows.find((row) => row.id === "factory-console-signin")?.name ?? "";
-const dumpResolvesPlugin = signinName.startsWith("file://");
-
-// --- Test 7: negative controls + hygiene ----------------------------------------------------------
-const setRowField = (tree: NormalizedTree, id: string, field: string, value: unknown): void => {
-  for (const row of rowObjects(tree)) {
-    if ("id" in row && row.id === id) Reflect.set(row, field, value);
-  }
-};
-const controls: readonly { name: string; tree: NormalizedTree; mutate: (mutated: NormalizedTree) => void; expect: string }[] = [
-  {
-    name: "headless-one-row-reopened",
-    tree: headless.tree,
-    mutate: (mutated) => setRowField(mutated, "tool-bash", "disabled", false),
-    expect: "tool-bash",
-  },
-  {
-    name: "headless-required-row-disabled",
-    tree: headless.tree,
-    mutate: (mutated) => setRowField(mutated, "credentials", "disabled", true),
-    expect: "credentials",
-  },
-  {
-    name: "console-sixth-row",
-    tree: consoleDump.tree,
-    mutate: (mutated) => {
-      if (Array.isArray(mutated)) mutated.push({ id: "sixth-row", name: "x" });
-    },
-    expect: "[5]",
-  },
-  {
-    name: "console-row-disabled",
-    tree: consoleDump.tree,
-    mutate: (mutated) => setRowField(mutated, "webserver", "disabled", true),
-    expect: "webserver",
-  },
-  {
-    name: "console-host-any",
-    tree: consoleDump.tree,
-    mutate: (mutated) => {
-      const config = rowField(mutated, "webserver", "config");
-      if (config !== null && typeof config === "object") Reflect.set(config, "host", "0.0.0.0");
-    },
-    expect: "host",
-  },
-];
-
-for (const control of controls) {
-  const mutated = structuredClone(control.tree);
-  control.mutate(mutated);
-  const paths = compareSnapshot(control.tree, mutated).map((drift) => drift.path);
-  if (paths.length === 0 || !paths.some((path) => path.includes(control.expect))) {
-    fail(7, `control-passed:${control.name}`);
-  }
-  writeFileSync(join(outDir, `control-${control.name}.json`), serializeTree(paths));
-}
-
-const fakeExecutable = join(root, "fake-dsh.mjs");
-writeFileSync(fakeExecutable, 'process.stdout.write("0.2.2-rc.5\\n");\n');
-const fakeVersion = (await execFileAsync(nodeBin, [fakeExecutable, "--version"], { env: childEnv(), encoding: "utf8" })).stdout.trim();
-if (fakeVersion === DSH_PIN.version) fail(7, "wrong-version-control-passed");
-if (fakeExecutable.startsWith(dirname(dirname(executable)))) fail(7, "wrong-version-control-used-global");
-
-const scanTargets = [...captured, ...(existsSync(join(home, ".credentials.yaml")) ? [readFileSync(join(home, ".credentials.yaml"), "utf8")] : [])];
-for (const pattern of CREDENTIAL_SHAPED) {
-  if (scanTargets.some((text) => pattern.test(text))) fail(7, `credential-shaped:${String(pattern)}`);
-}
-for (const name of ["DEEPSEEK_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY"]) {
-  if (name in childEnv()) fail(7, `provider-key-in-child-env:${name}`);
-}
-
-// --- Isolation after the run ----------------------------------------------------------------------
-const globalAfter = await globalFingerprint();
-if (globalAfter.path !== globalBefore.path || globalAfter.version !== globalBefore.version) {
-  fail(1, `global-dsh-changed:${globalBefore.path}@${globalBefore.version}->${globalAfter.path}@${globalAfter.version}`);
-}
-const realDshHome = join(homedir(), ".dsh");
-const touched = [...newerThan(realDshHome, marker), ...newerThan(dirname(dirname(executable)), marker)];
-if (touched.length > 0) fail(1, `written-outside-isolation:${touched[0] ?? ""}`);
-
-// --- Report, and the go-only artifacts ------------------------------------------------------------
-const rowKeys = [
-  ...new Set(
-    [...dumps.values()].flatMap((dump) =>
-      rowObjects(dump.tree).flatMap((row) => Object.keys(row)),
-    ),
-  ),
-].sort();
-const tests = Object.fromEntries(TESTS.map((id) => [id, stopped.has(id) ? "stop" : "pass"])) as Record<TestId, "pass" | "stop">;
-const go = stops.length === 0;
-const report = {
-  go,
-  tests,
-  stops,
-  rawIdentical: { headless: headless.rawIdentical, sdk: sdk.rawIdentical, console: consoleDump.rawIdentical },
-  dumpResolvesPlugin,
-  rowKeys,
-  pin: DSH_PIN.version,
-  node: execFileSync(nodeBin, ["--version"], { encoding: "utf8" }).trim(),
-  executable,
-  global: { before: globalBefore, after: globalAfter },
-  consoleSigninName: signinName,
-};
-writeFileSync(join(outDir, "phase0-report.json"), `${JSON.stringify(report, null, 2)}\n`);
-
-if (go) {
-  const closure = {
-    pin: DSH_PIN.version,
-    rows: [...SDK_CLOSURE].sort((left, right) => left.id.localeCompare(right.id)),
-  };
-  const closureFile = join(HERE, "sdk-closure.json");
-  writeFileSync(closureFile, serializeTree(closure));
-  await copyFile(closureFile, join(outDir, "sdk-closure.json"));
+  // --- Test 2 and the inputs of 3/4/6: materialize the normative inputs, dump each profile twice --
+  await materializeConsoleProfile(home);
   for (const profile of PROFILE_IDS) {
-    const snapshot = await generateSnapshot(profile, serializeTree(dumps.get(profile)!.tree));
-    await copyFile(snapshot, join(outDir, `${profile}.snapshot.json`));
-    console.log(`phase0: wrote ${snapshot}`);
+    const dump = await dumpProfile(profile);
+    dumps.set(profile, dump);
+    rawIdentical[profile] = dump.rawIdentical;
+    if (!dump.canonicalIdentical) fail(2, `canonical-drift:${profile}`);
   }
-  console.log(`phase0: go — written ${closureFile}`);
-} else {
-  writeFileSync(join(outDir, "no-go.txt"), `${stops.join("\n")}\n`);
-  console.error(`phase0: no-go —\n${stops.join("\n")}`);
+  evaluated.add(2);
+
+  const headless = dumps.get("headless");
+  const sdk = dumps.get("sdk");
+  const consoleDump = dumps.get("console");
+  if (headless === undefined || sdk === undefined || consoleDump === undefined) throw new Error("phase0: a profile did not dump");
+
+  // --- Test 3: headless boundary -----------------------------------------------------------------
+  checkSharedBoundary(3, "headless", headless);
+  evaluated.add(3);
+
+  // --- Test 4: SDK closure, classification and the same shared boundary --------------------------
+  checkSharedBoundary(4, "sdk", sdk);
+  const headlessIds = new Set(rowsOf(headless.tree).map((row) => row.id));
+  const sdkOnly = rowsOf(sdk.tree).filter((row) => !headlessIds.has(row.id));
+  const closureById = new Map(SDK_CLOSURE.map((rule) => [rule.id, rule]));
+  for (const row of sdkOnly) {
+    const rule = closureById.get(row.id);
+    if (rule === undefined) {
+      fail(4, `unclassified:${row.id}`);
+      continue;
+    }
+    if (rule.disposition === "closed" && !row.disabled) fail(4, `not-closed:${row.id}`);
+    if (rule.disposition === "required-enabled" && row.disabled) fail(4, `required-disabled:${row.id}`);
+  }
+  for (const rule of SDK_CLOSURE) {
+    if (!sdkOnly.some((row) => row.id === rule.id)) fail(4, `closure-row-absent:${rule.id}`);
+  }
+  if (rowsOf(sdk.tree).find((row) => row.id === "tool-plugin-manager")?.disabled !== true) fail(4, "tool-plugin-manager-enabled");
+  writeFileSync(join(outDir, "sdk-only-rows.json"), serializeTree(sdkOnly.map((row) => ({ disabled: row.disabled, id: row.id }))));
+  evaluated.add(4);
+
+  // --- Test 5: local SDK turn smoke --------------------------------------------------------------
+  const smoke = await sdkTurnSmoke();
+  writeFileSync(join(outDir, "smoke-session.jsonl"), smokeTranscript.length === 0 ? "" : `${smokeTranscript.join("\n")}\n`);
+  writeFileSync(join(outDir, "smoke-result.txt"), `${smoke ?? "completed turn with an assistant final/finishReason; child exited; no child remained"}\n`);
+  if (smoke !== null) fail(5, `turn-smoke:${smoke}`);
+  evaluated.add(5);
+
+  // --- Test 6: console exact five ----------------------------------------------------------------
+  const consoleRows = rowsOf(consoleDump.tree);
+  const enabledConsole = consoleRows.filter((row) => !row.disabled).map((row) => row.id).sort();
+  if (enabledConsole.join(",") !== [...CONSOLE_ROWS].sort().join(",")) fail(6, `console-rows:${enabledConsole.join("+")}`);
+  for (const row of consoleRows) {
+    if (CONSOLE_TURN_ROWS.some((pattern) => pattern.test(row.id))) fail(6, `console-turn-row:${row.id}`);
+  }
+  const hostConfig = rowField(consoleDump.tree, "webserver", "config");
+  const resolvedHost = hostConfig !== null && typeof hostConfig === "object" && "host" in hostConfig ? hostConfig.host : undefined;
+  if (resolvedHost !== "127.0.0.1") fail(6, `console-host:${String(resolvedHost)}`);
+  consoleSigninName = consoleRows.find((row) => row.id === "factory-console-signin")?.name ?? "";
+  dumpResolvesPlugin = consoleSigninName.startsWith("file://");
+  evaluated.add(6);
+
+  // --- Test 7: negative controls + hygiene -------------------------------------------------------
+  const setRowField = (tree: NormalizedTree, id: string, field: string, value: unknown): void => {
+    for (const row of rowObjects(tree)) {
+      if ("id" in row && row.id === id) Reflect.set(row, field, value);
+    }
+  };
+  const controls: readonly { name: string; tree: NormalizedTree; mutate: (mutated: NormalizedTree) => void; expect: string }[] = [
+    {
+      name: "headless-one-row-reopened",
+      tree: headless.tree,
+      mutate: (mutated) => setRowField(mutated, "tool-bash", "disabled", false),
+      expect: "tool-bash",
+    },
+    {
+      name: "headless-required-row-disabled",
+      tree: headless.tree,
+      mutate: (mutated) => setRowField(mutated, "credentials", "disabled", true),
+      expect: "credentials",
+    },
+    {
+      name: "console-sixth-row",
+      tree: consoleDump.tree,
+      mutate: (mutated) => {
+        if (Array.isArray(mutated)) mutated.push({ id: "sixth-row", name: "x" });
+      },
+      expect: "[5]",
+    },
+    {
+      name: "console-row-disabled",
+      tree: consoleDump.tree,
+      mutate: (mutated) => setRowField(mutated, "webserver", "disabled", true),
+      expect: "webserver",
+    },
+    {
+      name: "console-host-any",
+      tree: consoleDump.tree,
+      mutate: (mutated) => {
+        const config = rowField(mutated, "webserver", "config");
+        if (config !== null && typeof config === "object") Reflect.set(config, "host", "0.0.0.0");
+      },
+      expect: "host",
+    },
+  ];
+  for (const control of controls) {
+    const mutated = structuredClone(control.tree);
+    control.mutate(mutated);
+    const paths = compareSnapshot(control.tree, mutated).map((drift) => drift.path);
+    if (paths.length === 0 || !paths.some((path) => path.includes(control.expect))) {
+      fail(7, `control-passed:${control.name}`);
+    }
+    writeFileSync(join(outDir, `control-${control.name}.json`), serializeTree(paths));
+  }
+
+  const fakeExecutable = join(root, "fake-dsh.mjs");
+  writeFileSync(fakeExecutable, 'process.stdout.write("0.2.2-rc.5\\n");\n');
+  const fakeVersion = (await execFileAsync(nodeBin, [fakeExecutable, "--version"], { env: childEnv(), encoding: "utf8" })).stdout.trim();
+  if (fakeVersion === DSH_PIN.version) fail(7, "wrong-version-control-passed");
+  if (realpathSync(fakeExecutable) === globalBefore.path) fail(7, "wrong-version-control-used-global");
+
+  for (const pattern of CREDENTIAL_SHAPED) {
+    if (captured.some((text) => pattern.test(text))) fail(7, `credential-shaped-output:${String(pattern)}`);
+  }
+  for (const name of ["DEEPSEEK_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY"]) {
+    if (name in childEnv()) fail(7, `provider-key-in-child-env:${name}`);
+  }
+  // Both isolated homes are scanned in full before the temp root is removed.
+  for (const dir of [home, osHome]) {
+    for (const path of credentialShapedFiles(dir)) fail(7, `credential-shaped-file:${path}`);
+  }
+  evaluated.add(7);
+
+  // --- Test 1 (second half): the global executable and the real home are untouched ----------------
+  globalAfter = await globalFingerprint();
+  if (globalAfter.path !== globalBefore.path || globalAfter.version !== globalBefore.version) {
+    fail(1, `global-dsh-changed:${globalBefore.path}@${globalBefore.version}->${globalAfter.path}@${globalAfter.version}`);
+  }
+  const touched = [
+    ...newerThan(join(homedir(), ".dsh"), marker),
+    ...newerThan(globalPackageRoot(globalBefore.path), marker),
+  ];
+  if (touched.length > 0) fail(1, `written-outside-isolation:${touched[0] ?? ""}`);
+  evaluated.add(1);
+
+  // --- Report inputs and the go-only artifacts ---------------------------------------------------
+  rowKeys = [
+    ...new Set([...dumps.values()].flatMap((dump) => rowObjects(dump.tree).flatMap((row) => Object.keys(row)))),
+  ].sort();
+
+  go = stops.length === 0 && evaluated.size === TESTS.length;
+  if (go) {
+    const closure = {
+      pin: DSH_PIN.version,
+      rows: [...SDK_CLOSURE].sort((left, right) => left.id.localeCompare(right.id)),
+    };
+    const closureFile = join(HERE, "sdk-closure.json");
+    writeFileSync(closureFile, serializeTree(closure));
+    await copyFile(closureFile, join(outDir, "sdk-closure.json"));
+    for (const profile of PROFILE_IDS) {
+      const dump = dumps.get(profile);
+      if (dump === undefined) throw new Error(`phase0: ${profile} did not dump`);
+      const snapshot = await generateSnapshot(profile, serializeTree(dump.tree));
+      await copyFile(snapshot, join(outDir, `${profile}.snapshot.json`));
+      console.log(`phase0: wrote ${snapshot}`);
+    }
+    console.log(`phase0: go — written ${closureFile}`);
+  }
 }
 
-rmSync(root, { recursive: true, force: true });
-console.log(`phase0: ${go ? "GO" : "NO-GO"}; evidence in ${outDir}; raw identical ${JSON.stringify(report.rawIdentical)}`);
+/** Written on every exit path, including a thrown procedure error, so evidence can never claim go falsely. */
+function writeReport(): void {
+  const tests = Object.fromEntries(
+    TESTS.map((id) => [id, stopped.has(id) || !evaluated.has(id) ? "stop" : "pass"]),
+  ) as Record<TestId, "pass" | "stop">;
+  const report = {
+    go: go && stops.length === 0,
+    tests,
+    stops,
+    rawIdentical,
+    dumpResolvesPlugin,
+    rowKeys,
+    pin: DSH_PIN.version,
+    node: nodeVersion,
+    executable,
+    executableVersion,
+    global: { before: globalBefore, after: globalAfter },
+    consoleSigninName,
+  };
+  writeFileSync(join(outDir, "phase0-report.json"), `${JSON.stringify(report, null, 2)}\n`);
+  if (!report.go) writeFileSync(join(outDir, "no-go.txt"), `${stops.length === 0 ? "aborted before any test completed" : stops.join("\n")}\n`);
+}
+
+try {
+  await main();
+} catch (error) {
+  stops.push(`exception:${error instanceof Error ? error.message : String(error)}`);
+  go = false;
+} finally {
+  writeReport();
+  rmSync(root, { recursive: true, force: true });
+  console.error(`phase0: ${go ? "GO" : "NO-GO"} — ${stops.join("; ") || "no stops"}`);
+}
+console.log(`phase0: evidence in ${outDir}; raw identical ${JSON.stringify(rawIdentical)}`);
 process.exitCode = go ? 0 : 1;
