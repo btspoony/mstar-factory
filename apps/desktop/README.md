@@ -43,13 +43,16 @@ export MSTAR_HUB_STATE_DIR="$HOME/.mstar/hub"   # absolute, for both processes
 The two sides disagree whenever the value is not one shared absolute path, but
 not in the same way. When the variable is unset, the Hub falls back to
 `<its cwd>/.mstar/hub` (the `??` default in `packages/hub/src/dev.ts`); when it
-is set but empty or relative, the Hub uses that value as given — no fallback —
-resolving a relative path against its own cwd. In all three cases the desktop
-reads the shell as unconfigured: it refuses to resolve the value against its
-own working directory, which is no contract for a GUI process (A-28). The
-window then shows "未配置" even though the Hub runs and serves probes. Recovery
-is the export above: one absolute directory, identical for the Hub and the
-desktop.
+is set but relative, the Hub uses that value as given — no fallback — and
+resolves it against its own cwd, so the Hub starts. An explicitly empty value
+is not a fallback either: `openLeaseDb("")` calls `mkdirSync("")`, which throws
+`ENOENT`, so the Hub does not start at all. The desktop reads all three the
+same way, as unconfigured: it refuses to resolve the value against its own
+working directory, which is no contract for a GUI process (A-28). With the
+variable unset or relative the Hub still runs and serves probes, so the window
+shows "未配置" while the Hub is up; with an empty value the Hub is down too.
+Recovery is the export above: one absolute directory, identical for the Hub and
+the desktop.
 
 ## Commands
 
