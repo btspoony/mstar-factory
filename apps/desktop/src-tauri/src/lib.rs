@@ -1,8 +1,16 @@
-// Task 1 skeleton: open the one window. The Hub bridge commands (read_hub_token,
-// ping_hub, probe_env) and the managed token cell arrive with the next task.
+mod commands;
+mod error;
+mod hub;
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        .manage(commands::TokenCell::default())
+        .invoke_handler(tauri::generate_handler![
+            commands::read_hub_token,
+            commands::ping_hub,
+            commands::probe_env
+        ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
 }
