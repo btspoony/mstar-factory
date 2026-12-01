@@ -20,6 +20,16 @@ const OUTPUT_LIMIT = 8_000;
  * SIGKILLed and reported as a leak.
  */
 const STOP_GRACE_MS = 8_000;
+/**
+ * A 32-byte bearer is 43 base64url characters, and anything after `Bearer ` is a credential.
+ * Captured output may be printed by a failing assertion or by cleanup, so both shapes go first.
+ */
+const SECRET = /[A-Za-z0-9_-]{43}|(?<=Bearer )\S+/g;
+
+/** Removes bearer-shaped values from captured diagnostics; every other line stays as evidence. */
+function redact(text: string): string {
+  return text.replace(SECRET, "<redacted>");
+}
 
 export interface Exit {
   readonly code: number | null;
@@ -35,7 +45,7 @@ interface Managed {
   readonly pid: number;
   /** Settles once the process is gone; `stop()` only sends the signal. */
   readonly exited: Promise<Exit>;
-  /** Everything the Hub printed so far, truncated. */
+  /** Everything the Hub printed so far, truncated, with bearer-shaped values redacted. */
   output(): string;
 }
 
@@ -126,8 +136,9 @@ export async function startHub(
     child.stderr!.setEncoding("utf8").on("data", append);
     child.once("error", reject);
     // A Hub that dies before listening fails the start with its own output, not a test timeout.
+    // The message is what a failing assertion formats, so the bearer is already gone from it.
     void exited.then((gone) =>
-      reject(new Error(`hub exited before listening (${gone.code ?? gone.signal}):\n${out}`)),
+      reject(new Error(redact(`hub exited before listening (${gone.code ?? gone.signal}):\n${out}`))),
     );
   });
 
@@ -142,7 +153,7 @@ export async function startHub(
       entry.stopping = true;
       child.kill(signal);
     },
-    output: () => out,
+    output: () => redact(out),
   };
 }
 

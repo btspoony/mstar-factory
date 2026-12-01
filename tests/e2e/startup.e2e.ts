@@ -1,7 +1,7 @@
 import { chmodSync, mkdirSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { tokenMatches } from "../../packages/hub/src/token.js";
+import { generateToken, tokenMatches } from "../../packages/hub/src/token.js";
 import { authedRequest } from "./fixtures/http.js";
 import { cleanupHubs, readToken, startHub } from "./fixtures/process.js";
 import { makeRepo, type TempRepo } from "./fixtures/repo.js";
@@ -61,11 +61,33 @@ describe("startup", () => {
     );
     expect(created.status).toBe(201);
 
-    // Neither process printed anything token-shaped.
+    // Neither process printed anything token-shaped, and the non-secret evidence survives.
+    expect(a.output()).toContain("hub: listening");
+    expect(a.output().includes(a.token)).toBe(false);
     expect(TOKEN_SHAPE.test(a.output())).toBe(false);
     expect(TOKEN_SHAPE.test(failure?.message ?? "")).toBe(false);
 
     a.stop("SIGTERM");
     expect(await a.exited).toEqual({ code: 0, signal: null });
+    // Cleanup reads the output after shutdown: the same accessor sanitizes that text too.
+    expect(a.output()).toContain("hub: listening");
+    expect(TOKEN_SHAPE.test(a.output())).toBe(false);
+  });
+
+  it("keeps a bearer out of the message a failed start reports", async () => {
+    // A token-shaped value reaches the child's own refusal diagnostic; the fixture must redact it
+    // before that text can be formatted by an assertion or printed by cleanup.
+    const injected = generateToken();
+
+    const failure = await startHub(`relative/${injected}`).then(
+      () => undefined,
+      (cause: unknown) => cause as Error,
+    );
+    const message = failure?.message ?? "";
+
+    // The diagnostic itself is preserved; only the bearer-shaped value is gone.
+    expect(message).toContain("HUB_STATE_DIR_INVALID");
+    expect(TOKEN_SHAPE.test(message)).toBe(false);
+    expect(message.includes(injected)).toBe(false);
   });
 });
