@@ -1,4 +1,5 @@
-import { describe, expect, it } from "vitest";
+import { randomBytes } from "node:crypto";
+import { describe, expect, it, vi } from "vitest";
 import { dshAssertCommand } from "./cli.ts";
 import type { GuardOptions, GuardReport } from "./guard.ts";
 import { DSH_PIN, PROFILE_IDS, type DshTarget } from "./pin.ts";
@@ -163,5 +164,98 @@ describe("dshAssertCommand usage", () => {
     expect(code).toBe(0);
     expect(text).toContain("usage: hub dsh assert --executable <path> --dsh-home <path>");
     expect(calls).toEqual([]);
+  });
+});
+
+describe("dshAssertCommand output boundary", () => {
+  it("redacts a sentinel report in both modes and keeps the version line", async () => {
+    const sk = `sk-${"A".repeat(24)}`;
+    const report: GuardReport = {
+      ok: false,
+      version: "0.2.3-alpha.1",
+      profiles: [],
+      violations: [
+        { kind: "version", expected: DSH_PIN.version, found: "0.2.3-alpha.1" },
+        { kind: "launch", stage: "version", code: "EXIT_NONZERO", message: `boom ${sk}` },
+      ],
+    };
+
+    for (const mode of [[], ["--json"]]) {
+      const { code, text } = await run([...REQUIRED, ...mode], report);
+
+      expect(code).toBe(1);
+      expect(text).not.toContain(sk);
+      if (mode.length === 0) {
+        expect(text).toContain(`version  expected ${DSH_PIN.version} found 0.2.3-alpha.1`);
+      } else {
+        expect(JSON.parse(text)).toMatchObject({ ok: false });
+      }
+    }
+  });
+
+  it("renders a rejected assert as one ASSERT_FAILED report with no sentinel and no stack trace", async () => {
+    const token = randomBytes(32).toString("base64url");
+    const bearer = `Bearer ${"b".repeat(24)}`;
+    const stderr: string[] = [];
+    const spy = vi.spyOn(console, "error").mockImplementation((...args: unknown[]) => {
+      stderr.push(args.map(String).join(" "));
+    });
+    try {
+      for (const mode of [[], ["--json"]]) {
+        const chunks: string[] = [];
+        const code = await dshAssertCommand(
+          [...REQUIRED, ...mode],
+          (text) => chunks.push(text),
+          async () => {
+            throw new Error(`sentinel ${token} ${bearer}`);
+          },
+        );
+        const text = chunks.join("");
+
+        expect(code).toBe(1);
+        expect(text).not.toContain(token);
+        expect(text).not.toContain(bearer);
+        expect(text).toContain("ASSERT_FAILED");
+        if (mode.length === 0) {
+          expect(text).toContain("launch  -  version:ASSERT_FAILED");
+        } else {
+          const report = JSON.parse(text) as GuardReport;
+          expect(report.violations).toEqual([
+            { kind: "launch", stage: "version", code: "ASSERT_FAILED", message: expect.stringContaining("ASSERT_FAILED: sentinel") },
+          ]);
+        }
+      }
+      expect(stderr).toEqual([]);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+});
+
+describe("dshAssertCommand path-aware redaction", () => {
+  it("redacts a secret-named scalar drift in both modes", async () => {
+    const report: GuardReport = {
+      ok: false,
+      version: DSH_PIN.version,
+      profiles: [{ id: "headless", ok: false }],
+      violations: [
+        {
+          kind: "snapshot",
+          profile: "headless",
+          path: "[timer].config.apiKey",
+          expected: undefined,
+          found: "sentinel-value-0123456789",
+        },
+      ],
+    };
+
+    for (const mode of [[], ["--json"]]) {
+      const { code, text } = await run([...REQUIRED, ...mode], report);
+
+      expect(code).toBe(1);
+      expect(text).not.toContain("sentinel-value-0123456789");
+      expect(text).toContain("[redacted]");
+      if (mode.length > 0) expect(() => JSON.parse(text)).not.toThrow();
+    }
   });
 });

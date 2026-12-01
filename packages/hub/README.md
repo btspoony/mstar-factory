@@ -12,7 +12,9 @@ requested profile the guard runs `--dump-config` once, normalizes the tree, comp
 the guard after `--version`, before any dump. Once the version passes, each requested profile is
 dumped and checked independently: a snapshot, boundary or dump failure on one profile is recorded
 and the next requested profile still runs, so one report names every failing profile. The guard
-never starts a turn and leaves no child process behind.
+never starts a turn. It terminates the process group a stage led and reports `DESCENDANTS_ALIVE`
+when that group outlives the stage; a descendant that starts its own session (`setsid`, or a
+detached spawn) leaves the group and is not reaped (see [Isolation](#isolation)).
 
 ### Usage
 
@@ -32,41 +34,52 @@ Only the complete exact version output is accepted: `0.2.3-alpha.3` passes, whil
 `0.2.3-alpha.3-evil`, `dsh 0.2.3-alpha.3` and `v0.2.3-alpha.3` fail as a `version` violation. No
 flag takes a token, and the Hub's token is not passed to the child through its environment.
 
-Output is not a confidentiality boundary, and it is not redacted or checked for the Hub's token or
-any other secret. The command prints the version, paths and rows, the child's stderr when a dump
-fails, and the snapshot `expected`/`found` values taken from the dump. An explicitly supplied
-executable can therefore emit sensitive data — including data it reads itself — into the report, on
-stderr, or in its version output. Treat stdout and stderr as sensitive when the executable, its dump
-or its errors may carry such data, and do not forward them to shared logs or CI artifacts without
-checking.
+Every string that leaves the guard — the `GuardReport` and both output modes — is shape-redacted:
+`sk-` keys, `Bearer` tokens, a 43-character base64url run that is not a hex digest (the Hub token
+shape), PEM private-key blocks, and `key: value` / `key=value` pairs whose name is an api-key,
+token, secret or password. Each match becomes `[redacted]`. Versions, row ids, snapshot paths, rule
+names, exit codes and the guard's own diagnostics match none of the shapes and are preserved
+verbatim. The same shapes scan Phase 0's captured output and evidence.
+
+Redaction is shape-based, not a confidentiality boundary: a secret matching none of these shapes, a
+value split across two fields, or binary output is not caught. An explicitly supplied executable can
+still emit sensitive data in a form the shapes do not cover; treat stdout and stderr as sensitive
+when that is possible, and do not forward them to shared logs or CI artifacts without checking.
 
 ### Isolation
 
 The executable and the home come only from the flags. The guard never resolves `dsh` on `PATH` and
-never loads a dsh configuration from the real home. Guard-owned writes are intended for `--dsh-home`
-and its transaction lock under the lock root documented in
-[Snapshots-directory lock](#snapshots-directory-lock), normally `<passwd home>/.cache/mstar`, which
-includes creating that lock directory recursively.
+never loads a dsh configuration from the real home.
 
-The guard canonicalizes the home itself, not its existing descendants, and imposes no sandbox on its
-own copies. If `<dsh-home>/profiles` is a symlink to a directory outside the home, the
-console-fixture copy follows it and writes there.
+The real home is the account home, `os.userInfo().homedir`, never the process `HOME`: pointing
+`HOME` at another directory does not move the refusal boundary. `--dsh-home` equal to that home,
+inside it, equal to canonical `~/.dsh`, or inside canonical `~/.dsh` is refused with
+`TARGET_INVALID: FORBIDDEN_DSH_HOME` before any process runs and before anything is copied. Paths
+are canonicalized, so a symlink alias of either is refused too.
 
-The executed program is not sandboxed. `HOME` and `DSH_HOME` point at `--dsh-home` and `TMPDIR` is
-inherited, but that is not a filesystem boundary: the child can write anywhere its user can,
-including through absolute paths, symlink targets, and the lock root.
+For the console profile the guard copies the factory-owned fixtures into `<dsh-home>/profiles/`.
+Every copy destination — `profiles`, `profiles/factory-console` and
+`profiles/factory-console/signin` — must canonicalize to the home or a descendant of it; a symlink
+that resolves outside is refused with `TARGET_INVALID: PROFILE_DESTINATION_OUTSIDE_HOME` before any
+process runs and before anything is copied.
 
 - `--executable`, `--dsh-home` and `--node` must be absolute.
 - `--dsh-home` must already exist and be a directory.
-- `--dsh-home` equal to the real home, inside the real home, equal to canonical `~/.dsh`, or inside
-  canonical `~/.dsh` is refused with `TARGET_INVALID: FORBIDDEN_DSH_HOME` before any process runs
-  and before anything is copied. Paths are canonicalized, so a symlink alias of the real home or of
-  `~/.dsh` is refused too.
 - The child environment is the allowlist `PATH=/usr/bin:/bin`, `HOME=<dsh-home>`,
   `DSH_HOME=<dsh-home>`, `TMPDIR`, and `DSH_TELEMETRY_DISABLED=1`; provider keys are never present.
-- For the console profile the guard copies the factory-owned profile fixtures into
-  `<dsh-home>/profiles/` before the dump. The intended location is inside the home; a symlinked
-  `profiles` descendant redirects that guard-owned copy, as described above.
+
+The executed program is not sandboxed: `HOME` and `DSH_HOME` point at `--dsh-home`, but the child
+can write anywhere its user can. Guard-owned writes are `--dsh-home`, its console fixtures, and the
+shared lock root under the account home — `<account home>/.cache/mstar`, created `0700` when absent,
+or an absolute `MSTAR_LOCK_DIR`. That lock root is the one deliberate guard-owned write inside the
+real home; it exists so two processes with different `HOME` or `TMPDIR` values meet on one slot.
+
+Every child runs as a supervised process tree under a deadline. On POSIX the child leads its own
+process group; the guard signals the group and polls for at most 2 s until only `ESRCH` proves it
+gone. On Windows it runs `taskkill /PID <pid> /T /F` under its own 10 s bound. Two limits remain: a
+descendant that starts its own session (`setsid`, or a detached spawn) leaves the group and is not
+reaped, and on Windows only the leader is verified — no descendant proof is claimed there. A group
+that outlives its stage is reported as `DESCENDANTS_ALIVE` beside that stage's result.
 
 The stored generation is validated before any executable starts. A generation that violates its own
 contract fails at step 0b with a `boundary` violation prefixed `BASELINE:`, and zero process calls.
@@ -84,9 +97,21 @@ There is no other exit code. The command contacts no Hub.
 
 ### Re-pinning the composition (one script, one transaction)
 
+`DSH_PIN.version`, and `DSH_PIN.nodeRange` when the Node floor moves, are the only inputs. The
+copied console fixture's `engines.dsh` and the Node range check are derived from the pin at run
+time; no second copy of either exists.
+
+Prerequisites: `dsh` on `PATH` resolving to the same install as `DSH_PHASE0_EXECUTABLE` (the pre-
+and post-run fingerprint compares `readlink -f "$(command -v dsh)"` and `dsh --version`; a changed
+install is a stop), Node inside `DSH_PIN.nodeRange`, an evidence directory that is absent, empty or
+holds only Phase 0 artifacts (unrelated entries are preserved; an owned name of the wrong type is
+refused before anything is touched), and `MSTAR_LOCK_DIR` when the account home must not be
+written. The prerequisite gate stops a Node or exact-version mismatch before any fixture is
+materialized, any profile is dumped or any turn starts.
+
 The pin and the snapshots move together. Re-pin in one change:
 
-1. Edit `src/dsh/pin.ts` (`DSH_PIN.version`).
+1. Edit `src/dsh/pin.ts` (`DSH_PIN.version`; `DSH_PIN.nodeRange` when the floor moves).
 2. Regenerate and validate. Validate mode runs the Phase 0 must-tests and writes a candidate
    generation — `headless.json`, `sdk.json`, `console.json` and `sdk-closure.json` — plus
    `phase0-report.json` under `DSH_PHASE0_OUT`; it never writes `snapshots/`.
@@ -132,7 +157,7 @@ derived from the slot, never from the directory's current state or the process e
 - A parent that cannot be resolved fails closed with
   `SNAPSHOTS_LOCK_PATH_UNRESOLVED: <cause>`, and nothing is touched.
 - The lock is created atomically with `wx`. A present lock is never inspected, deleted or replaced
-  in-process, and it is released owner-only.
+  in-process, and it is released owner-only through the rename-to-releasing sequence below.
 
 `SNAPSHOTS_LOCKED: <lock path>` means another operation — `hub dsh assert`, a Phase 0 validation or
 a publication — holds the lock. Wait for it to finish, or recover it by hand:
@@ -143,7 +168,15 @@ a publication — holds the lock. Wait for it to finish, or recover it by hand:
 
 Remove a lock by hand only after `kill -0` confirms the holder is dead. The guard removes only the
 lock it created and still owns when its operation ends; it never removes another holder's lock, and
-it never treats a stale lock as removable in-process. The Phase 0 validation and publication also
-share an evidence-directory lock under the OS temp directory
-(`mstar-phase0-<sha256 of the canonical evidence dir>.lock`), so validation and `--publish` exclude
-each other.
+it never treats a stale lock as removable in-process. Phase 0's evidence lock shares this root:
+`dsh-phase0-<sha256 of the canonical evidence slot>.lock`, where the slot is the evidence path's
+nearest existing ancestor canonicalized plus the remaining segments. One physical directory therefore has one lock through a parent alias, through
+its own symlink, with a trailing slash, before it exists, and across processes with different
+`TMPDIR` or `HOME` values. Phase 0 **validation** takes only the evidence lock; the snapshots lock
+is taken by `--publish` through `publishSnapshots`.
+
+Both locks release by renaming the lock to `<lock>.releasing.<owner>` (unique per release, so
+overlapping releases cannot replace each other), re-reading the owner under that name, and only then
+removing it. A foreign owner found there is restored with a no-overwrite link and reported
+`NOT_OWNER`; a lock acquired during the release therefore keeps the canonical path. A tombstone left
+by a crash never blocks acquisition and is removed by hand.

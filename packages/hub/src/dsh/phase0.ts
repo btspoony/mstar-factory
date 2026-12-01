@@ -11,7 +11,7 @@
  *   DSH_PHASE0_OUT=<abs evidence dir> \
  *     pnpm --filter @mstar-factory/hub exec vite-node --script src/dsh/phase0.ts
  */
-import { execFile, execFileSync, spawn } from "node:child_process";
+import { execFileSync } from "node:child_process";
 import {
   existsSync,
   lstatSync,
@@ -25,33 +25,42 @@ import {
   writeFileSync,
 } from "node:fs";
 import { createServer } from "node:http";
-import { homedir, tmpdir } from "node:os";
+import { tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join } from "node:path";
 import { createInterface } from "node:readline";
 import { compareSnapshot, rowsOf } from "./compare.ts";
-import { DSH_PIN, PROFILE_IDS, type ProfileId } from "./pin.ts";
+import { baselineViolations } from "./guard.ts";
+import { DSH_PIN, PROFILE_IDS, satisfiesNodeRange, type ProfileId } from "./pin.ts";
+import { awaitExit, awaitTreeGone, launchTree, shutdownFailure, terminateTree, treeState, type TreeChild, type TreeExit } from "./process.ts";
+import { CREDENTIAL_SHAPES, redact } from "./redact.ts";
 import {
-  childState,
+  accountHome,
   acquireLock,
+  checkEvidenceDir,
+  clearEvidence,
   clearPublishBlock,
-  formatPublishResult,
   dumpArgs,
+  EVIDENCE_OWNED,
+  formatPublishResult,
   GENERATION_FILES,
   materializeConsoleProfile,
+  parseGenerationFiles,
   PROFILE_PATCHES,
   publishCandidate,
-  PUBLISH_BLOCK,
   releaseLock,
   removeRoot,
   snapshotText,
   writeAtomic,
   writePublishBlock,
   type Generation,
+  type SnapshotGeneration,
 } from "./snapshot.ts";
 import { normalizeDump, serializeTree, type NormalizedTree } from "./yaml.ts";
 
 
 const TESTS = [1, 2, 3, 4, 5, 6, 7] as const;
+/** The Node prerequisite probe has no reason to outlive 5 s. */
+const NODE_PROBE_MS = 5_000;
 type TestId = (typeof TESTS)[number];
 
 /** Layer 1 of the no-shell boundary: no enabled row may match these. */
@@ -104,8 +113,6 @@ const SDK_CLOSURE: readonly { id: string; disposition: "closed" | "required-enab
   { id: "workspace-dependencies", disposition: "closed", source: "A-11" },
 ];
 
-const CREDENTIAL_SHAPED = [/sk-[A-Za-z0-9_-]{16,}/, /Bearer\s+\S{16,}/];
-
 interface Deferred<T> {
   readonly promise: Promise<T>;
   readonly resolve: (value: T) => void;
@@ -150,10 +157,14 @@ let candidateComplete = false;
 let candidateFiles: string[] = [];
 let preRealHome: Record<string, number> = {};
 let preGlobalPackage: Record<string, number> = {};
-const childPids = new Set<number>();
+/** The installed package directory behind the global `dsh`, captured before the Node gate. */
+let globalPackageDir = "";
+/** Every child's process-group id, so the hygiene scan can prove the group is gone. */
+const childPgids = new Set<number>();
+let consoleFixtureEngines = "";
 let cleanup: { ok: boolean; cause?: string } = { ok: true };
 let interrupted: NodeJS.Signals | null = null;
-let activeChild: { kill: (signal?: NodeJS.Signals) => boolean } | null = null;
+let activeChild: TreeChild | null = null;
 let generation: Generation | null = null;
 let home = "";
 let osHome = "";
@@ -161,7 +172,7 @@ let osHome = "";
 const onSignal = (signal: NodeJS.Signals): void => {
   interrupted = signal;
   stops.push(`INTERRUPTED:${signal}`);
-  activeChild?.kill("SIGTERM");
+  if (activeChild !== null) terminateTree(activeChild, "SIGTERM");
 };
 
 /** Inputs cannot run, but the marker and a no-go report keep the previous go from being published. */
@@ -200,7 +211,7 @@ if (process.argv.includes("--publish")) {
     console.error("PUBLISH_REFUSED: INPUT_INVALID");
     process.exit(1);
   }
-  const result = publishCandidate(rawOutDir);
+  const result = publishCandidate(rawOutDir, { validateCandidate: candidateBaseline });
   if (!result.ok) {
     for (const line of formatPublishResult(result)) console.error(line);
     process.exit(1);
@@ -226,6 +237,14 @@ if (!lock.ok) {
 const lockOwner = lock.owner;
 if (rawOutDir === undefined) process.exit(1);
 const outDir = rawOutDir;
+// Before the marker: a mis-selected directory must not lose a byte or gain one.
+const evidence = checkEvidenceDir(outDir);
+if (!evidence.ok) {
+  console.error(`VALIDATION_REFUSED: EVIDENCE_DIR_INCOMPATIBLE: ${evidence.cause}`);
+  const released = releaseLock(lockOwner);
+  if (!released.released) console.error(`WARN: LOCK_RELEASE_FAILED: ${released.reason ?? "unknown"}`);
+  process.exit(1);
+}
 mkdirSync(outDir, { recursive: true });
 
 // The marker is the next operation: from here on no older go report is publishable. Its failure
@@ -251,44 +270,60 @@ const childEnv = (): NodeJS.ProcessEnv => ({
   DSH_TELEMETRY_DISABLED: "1",
 });
 
-const runDsh = (stage: "version" | "dump", args: readonly string[]): Promise<string> =>
-  new Promise((resolve, reject) => {
-    const child = execFile(
-      nodeBin,
-      [executable, ...args],
-      { env: childEnv(), encoding: "utf8", timeout: 180_000, maxBuffer: 64 * 1024 * 1024 },
-      (error, stdout, stderr) => {
-        activeChild = null;
-        captured.push(stdout, stderr);
-        if (error !== null) {
-          reject(error);
-          return;
-        }
-        if (stderr.trim().length > 0) console.error(`phase0: ${stage} stderr: ${stderr.trim()}`);
-        resolve(stdout);
-      },
-    );
-    activeChild = child;
-    if (child.pid !== undefined) childPids.add(child.pid);
-  });
+interface TreeRunResult {
+  readonly stdout: string;
+  readonly stderr: string;
+  readonly child: TreeChild;
+  readonly exit: TreeExit;
+}
 
-/** Runs a version command through the same seam, recording its pid for the scan. */
-const versionOf = (path: string): Promise<string> =>
-  new Promise((resolve, reject) => {
-    const child = execFile(
-      nodeBin,
-      [path, "--version"],
-      { env: childEnv(), encoding: "utf8", timeout: 30_000 },
-      (error, stdout, stderr) => {
-        activeChild = null;
-        captured.push(stdout, stderr);
-        if (error !== null) reject(error);
-        else resolve(stdout.trim());
-      },
-    );
-    activeChild = child;
-    if (child.pid !== undefined) childPids.add(child.pid);
+async function treeRun(
+  command: string,
+  args: readonly string[],
+  deadlineMs: number,
+  options: { readonly stdin?: boolean } = {},
+): Promise<TreeRunResult> {
+  const child = launchTree(command, args, { env: childEnv(), deadlineMs, stdin: options.stdin === true });
+  activeChild = child;
+  if (child.pid > 0) childPgids.add(child.pid);
+  let stdout = "";
+  let stderr = "";
+  child.stdout.on("data", (chunk: Buffer) => {
+    stdout += chunk.toString("utf8");
   });
+  child.stderr.on("data", (chunk: Buffer) => {
+    stderr += chunk.toString("utf8");
+  });
+  const exit = await child.exited;
+  activeChild = null;
+  captured.push(stdout, stderr);
+  return { stdout, stderr, child, exit };
+}
+
+/** A stage whose non-zero exit, deadline expiry or spawn failure is a thrown cause. */
+async function checkedTree(command: string, args: readonly string[], deadlineMs: number): Promise<{ stdout: string; stderr: string }> {
+  const result = await treeRun(command, args, deadlineMs);
+  const spawnError = result.child.spawnError;
+  if (spawnError !== undefined) throw new Error(`EXECUTABLE_MISSING: ${spawnError.message}`);
+  if (result.child.deadline.expired) throw new Error(`TIMEOUT: did not exit within ${deadlineMs} ms`);
+  if (result.exit.signal !== null) throw new Error(`EXIT_NONZERO: signal ${result.exit.signal}`);
+  if (result.exit.code !== 0) {
+    const tail = result.stderr.trim();
+    throw new Error(`EXIT_NONZERO: exit ${String(result.exit.code)}${tail.length === 0 ? "" : `: ${redact(tail)}`}`);
+  }
+  // A forced close may have discarded trailing output; the stage cannot be trusted.
+  if (result.child.outputForced) throw new Error("BAD_OUTPUT: output closed before EOF");
+  return { stdout: result.stdout, stderr: result.stderr };
+}
+
+const runDsh = async (stage: "version" | "dump", args: readonly string[]): Promise<string> => {
+  const output = await checkedTree(nodeBin, [executable, ...args], stage === "version" ? 30_000 : 180_000);
+  if (output.stderr.trim().length > 0) console.error(`phase0: ${stage} stderr: ${redact(output.stderr.trim())}`);
+  return output.stdout;
+};
+
+/** Runs a version command through the same seam, recording its group for the scan. */
+const versionOf = async (path: string): Promise<string> => (await checkedTree(nodeBin, [path, "--version"], 30_000)).stdout.trim();
 
 interface Dump {
   readonly tree: NormalizedTree;
@@ -317,7 +352,7 @@ function globalPackageRoot(binPath: string): string {
 
 /** The global `dsh` as the shell resolves it; a shell lookup, not a dsh process. */
 function resolveGlobalPath(): string {
-  const which = execFileSync("sh", ["-c", "command -v dsh"], { encoding: "utf8" }).trim();
+  const which = execFileSync("sh", ["-c", "command -v dsh"], { encoding: "utf8", timeout: 5_000 }).trim();
   if (which.length === 0) throw new Error("phase0: dsh is not on PATH");
   return realpathSync(which);
 }
@@ -363,29 +398,6 @@ function invalidatePriorReport(): boolean {
     stops.push(`INVALIDATION_FAILED:${error instanceof Error ? error.message : String(error)}`);
     return false;
   }
-}
-
-/** Everything except the invalidated report and the publish block is this run's to rewrite. */
-function clearEvidence(): void {
-  const failures: string[] = [];
-  for (const entry of readdirSync(outDir, { withFileTypes: true })) {
-    if (entry.name === "phase0-report.json.stale" || entry.name === PUBLISH_BLOCK) continue;
-    try {
-      rmSync(join(outDir, entry.name), { recursive: entry.isDirectory(), force: true });
-    } catch (error) {
-      failures.push(`${entry.name}: ${error instanceof Error ? error.message : String(error)}`);
-    }
-  }
-  if (failures.length > 0) throw new Error(`EVIDENCE_CLEANUP_FAILED: ${failures.join("; ")}`);
-}
-
-function inNodeRange(version: string): boolean {
-  const [major = 0, minor = 0, patch = 0] = version.split(".").map(Number);
-  return (
-    (major === 24 && (minor > 22 || (minor === 22 && patch >= 3))) ||
-    major > 26 ||
-    (major === 26 && (minor > 13 || (minor === 13 && patch >= 1)))
-  );
 }
 
 function rowObjects(tree: NormalizedTree): readonly object[] {
@@ -460,10 +472,51 @@ function scanHome(dir: string): HomeScan {
         unverifiable.push(path);
         continue;
       }
-      if (CREDENTIAL_SHAPED.some((pattern) => pattern.test(text))) credentialShaped.push(path);
+      if (CREDENTIAL_SHAPES.some((pattern) => pattern.test(text))) credentialShaped.push(path);
     }
   };
   walk(dir);
+  return { credentialShaped, unverifiable };
+}
+
+/** Scans only Phase 0's named artifacts; an unrelated entry in the evidence directory is never read. */
+function scanEvidence(dir: string): HomeScan {
+  const credentialShaped: string[] = [];
+  const unverifiable: string[] = [];
+  let names: string[];
+  try {
+    names = readdirSync(dir);
+  } catch {
+    return { credentialShaped, unverifiable: [dir] };
+  }
+  for (const name of names) {
+    if (!EVIDENCE_OWNED.includes(name) && !/^control-.+\.json$/.test(name)) continue;
+    const path = join(dir, name);
+    let entry;
+    try {
+      entry = lstatSync(path);
+    } catch {
+      continue;
+    }
+    if (entry.isDirectory()) {
+      const nested = scanHome(path);
+      credentialShaped.push(...nested.credentialShaped);
+      unverifiable.push(...nested.unverifiable);
+      continue;
+    }
+    if (!entry.isFile()) {
+      unverifiable.push(path);
+      continue;
+    }
+    let text: string;
+    try {
+      text = readFileSync(path, "utf8");
+    } catch {
+      unverifiable.push(path);
+      continue;
+    }
+    if (CREDENTIAL_SHAPES.some((pattern) => pattern.test(text))) credentialShaped.push(path);
+  }
   return { credentialShaped, unverifiable };
 }
 
@@ -516,18 +569,16 @@ async function sdkTurnSmoke(runRoot: string): Promise<string | null> {
 `,
   );
 
-  const child = spawn(nodeBin, [executable, "--profile", "sdk", "--patch", patchFile], {
+  const child = launchTree(nodeBin, [executable, "--profile", "sdk", "--patch", patchFile], {
     env: childEnv(),
-    stdio: ["pipe", "pipe", "pipe"],
+    deadlineMs: 180_000,
+    stdin: true,
   });
   child.stderr.on("data", (data: Buffer) => captured.push(data.toString()));
   activeChild = child;
-  if (child.pid !== undefined) childPids.add(child.pid);
-  const exited = defer<number | null>();
-  child.on("exit", (code) => {
-    activeChild = null;
-    exited.resolve(code);
-  });
+  if (child.pid > 0) childPgids.add(child.pid);
+  const stdin = child.stdin;
+  if (stdin === null) return "smoke error: the sdk child has no stdin";
   const lines = createInterface({ input: child.stdout });
   const pending = new Map<number, (frame: Record<string, unknown>) => void>();
   let onNotification: (frame: Record<string, unknown>) => void = () => {};
@@ -553,7 +604,7 @@ async function sdkTurnSmoke(runRoot: string): Promise<string | null> {
     const response = defer<Record<string, unknown>>();
     const id = nextId++;
     pending.set(id, response.resolve);
-    child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id, method, params })}\n`);
+    stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id, method, params })}\n`);
     setTimeout(() => {
       if (pending.delete(id)) response.reject(new Error(`${method}: no response within 20 s`));
     }, 20_000).unref();
@@ -594,22 +645,40 @@ async function sdkTurnSmoke(runRoot: string): Promise<string | null> {
     };
     const finished = await turnEnded.promise;
     await request("shutdown", undefined).catch(() => undefined);
-    const code = await exited.promise;
+    const exit = await awaitExit(child, { exitMs: 10_000, killMs: 5_000 });
+    activeChild = null;
     if (finished !== null) return finished;
     if (!finalSeen) return "no assistant final/finishReason";
-    if (code !== 0) return `sdk child exited ${String(code)}`;
-    if (child.pid === undefined) return "no child pid";
-    try {
-      process.kill(child.pid, 0);
-      return `sdk child ${child.pid} survived shutdown`;
-    } catch {
-      return null;
-    }
+    const shutdown = shutdownFailure(exit);
+    if (shutdown !== null) return shutdown;
+    const group = await awaitTreeGone(child.pid);
+    if (group !== "gone") return `sdk child ${child.pid} survived shutdown`;
+    return null;
   } catch (error) {
     return `smoke error: ${error instanceof Error ? error.message : String(error)}`;
   } finally {
     server.close();
-    if (child.exitCode === null) child.kill("SIGKILL");
+    terminateTree(child, "SIGKILL");
+    activeChild = null;
+  }
+}
+
+/** The guard's own step 0b over one generation, rendered as `<profile>:<rule>:<row>:<message>`. */
+function candidateBaseline(generation: SnapshotGeneration): string[] {
+  return baselineViolations(generation, PROFILE_IDS).flatMap((violation) =>
+    violation.kind === "boundary" ? [`${violation.profile}:${violation.rule}:${violation.row ?? "-"}:${violation.message}`] : [],
+  );
+}
+
+/** The engine the copied console fixture declares; a value other than the pin is a stop. */
+function readFixtureEngines(dshHome: string): string {
+  try {
+    const document = JSON.parse(readFileSync(join(dshHome, "profiles", "factory-console", "signin", "package.json"), "utf8")) as {
+      engines?: { dsh?: unknown };
+    };
+    return typeof document.engines?.dsh === "string" ? document.engines.dsh : "";
+  } catch {
+    return "";
   }
 }
 
@@ -619,14 +688,25 @@ async function main(): Promise<void> {
   console.log(`phase0: ${executable} via ${nodeBin}`);
   console.log(`phase0: isolated root ${runRoot}`);
 
-  // --- Test 1 (first half): exact version, engine gate -------------------------------------------
-  if (!inNodeRange(nodeVersion.replace(/^v/, ""))) fail(1, `node-out-of-range:${nodeVersion}`);
-  executableVersion = (await runDsh("version", ["--version"])).trim();
-  if (executableVersion !== DSH_PIN.version) fail(1, `version:${executableVersion}`);
+  // --- Prerequisite gate (must-test 1): the exact executable version; the Node range was checked
+  // before any dsh process. A mismatch stops here: no fixture, no dump, no turn, and tests 2-7 stop.
+  let gateFailed = false;
+  try {
+    executableVersion = (await runDsh("version", ["--version"])).trim();
+  } catch (error) {
+    fail(1, `version:${error instanceof Error ? error.message : String(error)}`);
+    gateFailed = true;
+  }
   writeFileSync(join(outDir, "version.txt"), `${executableVersion}\n`);
+  if (!gateFailed && executableVersion !== DSH_PIN.version) {
+    fail(1, `version:${executableVersion}`);
+    gateFailed = true;
+  }
+  if (gateFailed) return;
 
   // --- Test 2 and the inputs of 3/4/6: materialize the normative inputs, dump each profile twice --
   await materializeConsoleProfile(home);
+  consoleFixtureEngines = readFixtureEngines(home);
   for (const profile of PROFILE_IDS) {
     const dump = await dumpProfile(profile);
     dumps.set(profile, dump);
@@ -771,6 +851,19 @@ async function main(): Promise<void> {
     stops.push(`candidate:${error instanceof Error ? error.message : String(error)}`);
   }
   if (!candidateComplete) stops.push("candidate:incomplete");
+  if (consoleFixtureEngines !== DSH_PIN.version) stops.push(`candidate:fixture-engines:${consoleFixtureEngines}`);
+  if (generation !== null) {
+    let candidateGeneration: SnapshotGeneration | null = null;
+    try {
+      candidateGeneration = parseGenerationFiles(generation);
+    } catch (error) {
+      stops.push(`candidate:${error instanceof Error ? error.message : String(error)}`);
+    }
+    if (candidateGeneration !== null) {
+      // The producer applies the consumer's own rules: a generation the guard would refuse never ships.
+      for (const line of candidateBaseline(candidateGeneration)) stops.push(`candidate:baseline:${line}`);
+    }
+  }
 
   // Final fingerprint: the last processes this run starts.
   const finalPath = resolveGlobalPath();
@@ -780,23 +873,26 @@ async function main(): Promise<void> {
   }
 
   // Filesystem-only hygiene scan: after the last process, before the root is removed.
-  if (!sameTree(preRealHome, snapshotTree(join(homedir(), ".dsh")))) fail(1, "real-home-changed");
-  if (!sameTree(preGlobalPackage, snapshotTree(globalPackageRoot(globalBefore.path)))) fail(1, "global-package-changed");
-  for (const pattern of CREDENTIAL_SHAPED) {
+  if (!sameTree(preRealHome, snapshotTree(join(accountHome(), ".dsh")))) fail(1, "real-home-changed");
+  if (!sameTree(preGlobalPackage, snapshotTree(globalPackageDir))) fail(1, "global-package-changed");
+  for (const pattern of CREDENTIAL_SHAPES) {
     if (captured.some((text) => pattern.test(text))) fail(7, `credential-shaped-output:${String(pattern)}`);
   }
   for (const name of ["DEEPSEEK_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY"]) {
     if (name in childEnv()) fail(7, `provider-key-in-child-env:${name}`);
   }
-  for (const dir of [home, osHome, outDir]) {
+  for (const dir of [home, osHome]) {
     const scan = scanHome(dir);
     for (const path of scan.credentialShaped) fail(7, `credential-shaped-file:${path}`);
     for (const path of scan.unverifiable) fail(7, `unverifiable-home-entry:${path}`);
   }
-  for (const pid of childPids) {
-    const state = childState(pid);
-    if (state === "alive") fail(7, `CHILD_ALIVE:${pid}`);
-    if (state === "unverified") fail(7, `CHILD_UNVERIFIED:${pid}`);
+  const evidenceScan = scanEvidence(outDir);
+  for (const path of evidenceScan.credentialShaped) fail(7, `credential-shaped-file:${path}`);
+  for (const path of evidenceScan.unverifiable) fail(7, `unverifiable-home-entry:${path}`);
+  for (const pgid of childPgids) {
+    const state = treeState(pgid);
+    if (state === "alive") fail(7, `CHILD_ALIVE:${pgid}`);
+    if (state === "unverified") fail(7, `CHILD_UNVERIFIED:${pgid}`);
   }
   evaluated.add(7);
 }
@@ -819,6 +915,7 @@ function writeReport(): void {
     executableVersion,
     global: { before: globalBefore, after: globalAfter },
     consoleSigninName,
+    consoleFixtureEngines,
     cleanup: cleanup.cause === undefined ? { ok: cleanup.ok } : { ok: cleanup.ok, cause: cleanup.cause },
     candidate: { complete: candidateComplete, files: candidateFiles },
   };
@@ -839,23 +936,33 @@ try {
   mkdirSync(osHome, { recursive: true });
 
   if (!invalidatePriorReport()) throw new Error("INVALIDATION_FAILED: the prior report could not be invalidated");
-  clearEvidence();
+  clearEvidence(outDir);
 
-  // The baseline is captured before the first dsh process, so that process's own writes are detectable.
+  // Filesystem baseline and the shell lookup run before any process; the Node gate then runs before
+  // any dsh process, including the fingerprint's global `--version` probe.
   const globalPath = resolveGlobalPath();
-  preRealHome = snapshotTree(join(homedir(), ".dsh"));
-  preGlobalPackage = snapshotTree(globalPackageRoot(globalPath));
-  globalBefore = { path: globalPath, version: await versionOf(globalPath) };
+  globalPackageDir = globalPackageRoot(globalPath);
+  preRealHome = snapshotTree(join(accountHome(), ".dsh"));
+  preGlobalPackage = snapshotTree(globalPackageDir);
 
-  nodeVersion = (() => {
-    try {
-      return execFileSync(nodeBin, ["--version"], { encoding: "utf8" }).trim();
-    } catch {
-      return "";
-    }
-  })();
-  setupOk = true;
-  await main();
+  let nodeReady = false;
+  try {
+    nodeVersion = (await checkedTree(nodeBin, ["--version"], NODE_PROBE_MS)).stdout.trim();
+    nodeReady = satisfiesNodeRange(nodeVersion);
+    if (!nodeReady) fail(1, `node-out-of-range:${nodeVersion}`);
+  } catch (error) {
+    fail(1, `node-version-unavailable:${error instanceof Error ? error.message : String(error)}`);
+  }
+
+  if (nodeReady) {
+    // The baseline is captured before the first dsh process, so that process's own writes are detectable.
+    globalBefore = { path: globalPath, version: await versionOf(globalPath) };
+    setupOk = true;
+    await main();
+  } else {
+    writeFileSync(join(outDir, "version.txt"), `${executableVersion}\n`);
+    setupOk = true;
+  }
 } catch (error) {
   stops.push(`exception:${error instanceof Error ? error.message : String(error)}`);
 } finally {
@@ -872,8 +979,8 @@ if (!cleanup.ok) stops.push(`CLEANUP_FAILED:${cleanup.cause ?? "unknown"}`);
 // Filesystem-only post checks: the scan already ran, and no process follows it.
 if (setupOk && cleanup.ok && interrupted === null) {
   if (root !== undefined && existsSync(root)) fail(1, "cleanup-root-present");
-  if (!sameTree(preRealHome, snapshotTree(join(homedir(), ".dsh")))) fail(1, "real-home-changed");
-  if (!sameTree(preGlobalPackage, snapshotTree(globalPackageRoot(globalBefore.path)))) fail(1, "global-package-changed");
+  if (!sameTree(preRealHome, snapshotTree(join(accountHome(), ".dsh")))) fail(1, "real-home-changed");
+  if (!sameTree(preGlobalPackage, snapshotTree(globalPackageDir))) fail(1, "global-package-changed");
 }
 if (setupOk) evaluated.add(1);
 

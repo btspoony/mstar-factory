@@ -1,16 +1,32 @@
-import { execFile } from "node:child_process";
 import { existsSync, realpathSync, statSync } from "node:fs";
-import { homedir } from "node:os";
 import { isAbsolute, join, sep } from "node:path";
 import { compareSnapshot } from "./compare.ts";
 import { checkContract, contractsFor } from "./contract.ts";
 import { DSH_PIN, PROFILE_IDS, type DshTarget, type ProfileId, type RunDsh } from "./pin.ts";
-import { dumpArgs, loadGeneration, materializeConsoleProfile, SnapshotGenerationError, type SnapshotGeneration } from "./snapshot.ts";
+import { awaitTreeGone, launchTree, terminateTree } from "./process.ts";
+import { redact, redactPathValue } from "./redact.ts";
+import {
+  accountHome,
+  containedDestinations,
+  dumpArgs,
+  loadGeneration,
+  materializeConsoleProfile,
+  SnapshotGenerationError,
+  TargetInvalidError,
+  type SnapshotGeneration,
+} from "./snapshot.ts";
 import { normalizeDump } from "./yaml.ts";
 
 export type { DshTarget, RunDsh } from "./pin.ts";
 
-export type LaunchCode = "EXECUTABLE_MISSING" | "TIMEOUT" | "EXIT_NONZERO" | "BAD_OUTPUT";
+export type LaunchCode =
+  | "EXECUTABLE_MISSING"
+  | "TIMEOUT"
+  | "EXIT_NONZERO"
+  | "BAD_OUTPUT"
+  | "TARGET_INVALID"
+  | "DESCENDANTS_ALIVE"
+  | "ASSERT_FAILED";
 
 export type GuardViolation =
   | { readonly kind: "version"; readonly expected: string; readonly found: string | null }
@@ -45,16 +61,21 @@ export interface RunTimeouts {
 /** A version probe has no reason to outlive 5 s, a config dump none to outlive 30 s. */
 export const RUN_TIMEOUT_MS: RunTimeouts = { version: 5_000, dump: 30_000 };
 
+/** The dsh output bound; a larger dump is refused rather than truncated into a false comparison. */
+const MAX_BUFFER = 64 * 1024 * 1024;
+
 /** A failed dsh child; `code` is what the guard reports as the violation code. */
 export class DshRunError extends Error {
   // A field, not a parameter property: `node cli.ts` imports this graph under Node's
   // strip-only type stripping, which refuses constructor parameter properties.
   readonly code: LaunchCode;
+  readonly descendants: "alive" | "unverified" | undefined;
 
-  constructor(code: LaunchCode, message: string) {
+  constructor(code: LaunchCode, message: string, descendants?: "alive" | "unverified") {
     super(message);
     this.name = "DshRunError";
     this.code = code;
+    this.descendants = descendants;
   }
 }
 
@@ -74,69 +95,115 @@ function guardedEnv(dshHome: string): NodeJS.ProcessEnv {
   return env;
 }
 
-/** The production `run`: one child per stage, killed with `SIGKILL` when the stage timeout expires. */
+/**
+ * The production `run`: one supervised child per stage. The deadline, the output bound and the exit
+ * code each map to one `launch.code`; a group that outlives the stage is reported beside the result.
+ */
 export function productionRun(target: DshTarget, timeouts: RunTimeouts = RUN_TIMEOUT_MS): RunDsh {
   const node = target.node ?? process.execPath;
-  return (stage, args) =>
-    // `Promise.withResolvers` is ES2024; this package compiles with the ES2023 lib.
-    new Promise((resolveRun, rejectRun) => {
-      execFile(
-        node,
-        [target.executable, ...args],
-        { env: guardedEnv(target.dshHome), timeout: timeouts[stage], killSignal: "SIGKILL", maxBuffer: 64 * 1024 * 1024, encoding: "utf8" },
-        (error, stdout, stderr) => {
-          if (error === null) {
-            resolveRun(stdout);
-            return;
-          }
-          const killed = error.killed === true || typeof error.signal === "string";
-          const code: LaunchCode = killed ? "TIMEOUT" : error.code === "ENOENT" ? "EXECUTABLE_MISSING" : "EXIT_NONZERO";
-          const detail = killed ? `killed after ${timeouts[stage]} ms` : stderr.trim() || error.message;
-          rejectRun(new DshRunError(code, `${code}: ${detail}`));
-        },
-      );
+  return async (stage, args) => {
+    const child = launchTree(node, [target.executable, ...args], {
+      env: guardedEnv(target.dshHome),
+      deadlineMs: timeouts[stage],
     });
+    let stdout = "";
+    let stderr = "";
+    let oversized = false;
+    child.stdout.on("data", (chunk: Buffer) => {
+      if (oversized) return;
+      if (stdout.length + chunk.length > MAX_BUFFER) {
+        oversized = true;
+        terminateTree(child, "SIGKILL");
+        return;
+      }
+      stdout += chunk.toString("utf8");
+    });
+    child.stderr.on("data", (chunk: Buffer) => {
+      if (stderr.length < 8_192) stderr += chunk.toString("utf8");
+    });
+    const exit = await child.exited;
+    let group = await awaitTreeGone(child.pid);
+    if (group !== "gone") {
+      // A descendant that outlived its leader is still ours to reap before the report returns.
+      terminateTree(child, "SIGKILL");
+      group = await awaitTreeGone(child.pid);
+    }
+
+    const descendants = group === "gone" ? undefined : group;
+    if (oversized) throw new DshRunError("BAD_OUTPUT", "BAD_OUTPUT: output exceeded the 64 MiB bound", descendants);
+    if (child.spawnError !== undefined) {
+      const detail = redact(child.spawnError.message);
+      if (child.spawnError.code === "ENOENT") throw new DshRunError("EXECUTABLE_MISSING", `EXECUTABLE_MISSING: ${detail}`, descendants);
+      throw new DshRunError("EXIT_NONZERO", `EXIT_NONZERO: ${detail}`, descendants);
+    }
+    if (child.deadline.expired) {
+      throw new DshRunError("TIMEOUT", `TIMEOUT: the ${stage} stage did not finish within ${timeouts[stage]} ms`, descendants);
+    }
+    if (exit.signal !== null) throw new DshRunError("EXIT_NONZERO", `EXIT_NONZERO: signal ${exit.signal}`, descendants);
+    if (exit.code !== 0) {
+      const tail = stderr.trim();
+      throw new DshRunError("EXIT_NONZERO", `EXIT_NONZERO: ${tail.length === 0 ? `exit ${String(exit.code)}` : redact(tail)}`, descendants);
+    }
+    // A close that needed the bound may have discarded trailing output: never approve the prefix.
+    if (child.outputForced) throw new DshRunError("BAD_OUTPUT", "BAD_OUTPUT: output closed before EOF", descendants);
+    return descendants === undefined ? { stdout } : { stdout, descendants };
+  };
 }
 
 /**
- * Step order matters: an invalid or non-canonical target, a stale or locked generation, and an invalid
- * baseline start no process and no copy; a version that is not the complete exact pin runs only
- * `--version`; each profile dump is compared and checked against the one generation loaded for this call.
+ * Step order matters: an invalid target or copy destination, a locked or invalid generation, and an
+ * invalid baseline start no process and no copy; a version that is not the complete exact pin runs
+ * only `--version`; each profile dump is compared and checked against the one generation loaded here.
  */
 export async function assertDsh(target: DshTarget, options: GuardOptions = {}): Promise<GuardReport> {
-  const checked = checkTarget(target);
-  if (!checked.ok) return failed([checked.violation]);
+  const requested = options.profiles ?? PROFILE_IDS;
+  const checked = checkTarget(target, accountHome, requested);
+  if (!checked.ok) return redactReport(failed([checked.violation]));
   const canonical = checked.target;
 
   let generation: SnapshotGeneration;
   try {
     generation = loadGeneration();
   } catch (error) {
-    return failed([generationViolation(error)]);
+    return redactReport(failed([generationViolation(error)]));
   }
 
-  const requested = options.profiles ?? PROFILE_IDS;
   const baseline = baselineViolations(generation, requested);
-  if (baseline.length > 0) return failed(baseline);
+  if (baseline.length > 0) return redactReport(failed(baseline));
 
   const contracts = contractsFor(generation);
   const run = options.run ?? productionRun(canonical);
-  let version: string | null;
-  try {
-    const reported = (await run("version", ["--version"])).trim();
-    version = reported.length === 0 ? null : reported;
-  } catch (error) {
-    return failed([launchViolation("version", error)]);
-  }
-  if (version !== DSH_PIN.version) return { ok: false, version, profiles: [], violations: [{ kind: "version", expected: DSH_PIN.version, found: version }] };
-
   const violations: GuardViolation[] = [];
+  let version: string | null;
+  let versionGroup: "alive" | "unverified" | undefined;
+  try {
+    const result = await run("version", ["--version"]);
+    const reported = (typeof result === "string" ? result : result.stdout).trim();
+    version = reported.length === 0 ? null : reported;
+    versionGroup = typeof result === "string" ? undefined : result.descendants;
+  } catch (error) {
+    const violations = [launchViolation("version", error)];
+    if (error instanceof DshRunError && error.descendants !== undefined) {
+      violations.push(descendantsViolation("version", error.descendants));
+    }
+    return redactReport(failed(violations));
+  }
+  if (version !== DSH_PIN.version) {
+    violations.push({ kind: "version", expected: DSH_PIN.version, found: version });
+    if (versionGroup !== undefined) violations.push(descendantsViolation("version", versionGroup));
+    return redactReport({ ok: false, version, profiles: [], violations });
+  }
+  if (versionGroup !== undefined) violations.push(descendantsViolation("version", versionGroup));
+
   const profiles: { id: ProfileId; ok: boolean }[] = [];
   for (const id of requested) {
     const before = violations.length;
+    let descendants: "alive" | "unverified" | undefined;
     try {
       if (id === "console") await materializeConsoleProfile(canonical.dshHome);
-      const dumped = normalizeDump(await run("dump", dumpArgs(id)), canonical.dshHome);
+      const result = await run("dump", dumpArgs(id));
+      if (typeof result !== "string") descendants = result.descendants;
+      const dumped = normalizeDump(typeof result === "string" ? result : result.stdout, canonical.dshHome);
       for (const drift of compareSnapshot(generation.snapshots[id], dumped)) {
         violations.push({ kind: "snapshot", profile: id, path: drift.path, expected: drift.expected, found: drift.found });
       }
@@ -149,10 +216,51 @@ export async function assertDsh(target: DshTarget, options: GuardOptions = {}): 
       }
     } catch (error) {
       violations.push(launchViolation("dump", error, id));
+      if (error instanceof DshRunError) descendants = error.descendants;
     }
+    // A group that outlived the stage is reported beside that stage's own result, success or not.
+    if (descendants !== undefined) violations.push(descendantsViolation("dump", descendants, id));
     profiles.push({ id, ok: violations.length === before });
   }
-  return { ok: violations.length === 0, version, profiles, violations };
+  return redactReport({ ok: violations.length === 0, version, profiles, violations });
+}
+
+/**
+ * The output boundary: every string the report can carry is shape-redacted, while versions, rows,
+ * paths, rule names and exit-code diagnostics pass through verbatim.
+ */
+export function redactReport(report: GuardReport): GuardReport {
+  return {
+    ok: report.ok,
+    version: report.version === null ? null : redact(report.version),
+    profiles: report.profiles,
+    violations: report.violations.map((violation): GuardViolation => {
+      switch (violation.kind) {
+        case "version":
+          return { kind: "version", expected: redact(violation.expected), found: violation.found === null ? null : redact(violation.found) };
+        case "launch":
+          return { ...violation, message: redact(violation.message) };
+        case "snapshot":
+          return {
+            kind: "snapshot",
+            profile: violation.profile,
+            path: redact(violation.path),
+            // The scalar's key context lives in the path, not in the value.
+            expected: redactPathValue(violation.path, violation.expected),
+            found: redactPathValue(violation.path, violation.found),
+          };
+        case "boundary":
+          return {
+            ...violation,
+            rule: redact(violation.rule),
+            message: redact(violation.message),
+            ...(violation.row === undefined ? {} : { row: redact(violation.row) }),
+          };
+        case "snapshot_pin":
+          return { kind: "snapshot_pin", expected: redact(violation.expected), found: redact(violation.found) };
+      }
+    }),
+  };
 }
 
 /** A generation the guard could not use, as the structured failure the report carries. */
@@ -181,27 +289,46 @@ export function baselineViolations(generation: SnapshotGeneration, profiles: rea
 
 type TargetCheck = { readonly ok: true; readonly target: DshTarget } | { readonly ok: false; readonly violation: GuardViolation };
 
-/** Canonical paths only: an alias or any descendant of the real home is refused before a process or copy. */
-function checkTarget(target: DshTarget): TargetCheck {
+/** The real-home identity, injectable so a test can prove `HOME` does not move it. */
+export type AccountHome = () => string;
+
+/**
+ * Canonical paths only: an alias or any descendant of the account home is refused, and a console copy
+ * destination that canonicalizes outside the isolated home is refused with zero process calls.
+ */
+export function checkTarget(
+  target: DshTarget,
+  home: AccountHome = accountHome,
+  profiles: readonly ProfileId[] = PROFILE_IDS,
+): TargetCheck {
   const node = target.node ?? process.execPath;
   const refuse = (problem: string): TargetCheck => ({
     ok: false,
-    violation: { kind: "launch", stage: "version", code: "EXECUTABLE_MISSING", message: `TARGET_INVALID: ${problem}` },
+    violation: { kind: "launch", stage: "version", code: "TARGET_INVALID", message: `TARGET_INVALID: ${problem}` },
   });
   if (!isAbsolute(target.executable) || !isAbsolute(node) || !isAbsolute(target.dshHome)) return refuse("every target path must be absolute");
-  if (!existsSync(target.executable)) return refuse(`executable ${target.executable} does not exist`);
-  if (!existsSync(target.dshHome) || !statSync(target.dshHome).isDirectory()) return refuse(`dsh home ${target.dshHome} is not a directory`);
+
+  let realHome: string;
+  try {
+    const homePath = home();
+    if (!isAbsolute(homePath)) return refuse("HOME_UNRESOLVED");
+    realHome = realpathSync(homePath);
+  } catch {
+    return refuse("HOME_UNRESOLVED");
+  }
 
   let executable: string;
   let dshHome: string;
-  let realHome: string;
   try {
+    if (!existsSync(target.executable)) throw new Error(`executable ${target.executable} does not exist`);
+    if (!existsSync(target.dshHome) || !statSync(target.dshHome).isDirectory()) {
+      throw new Error(`dsh home ${target.dshHome} is not a directory`);
+    }
     executable = realpathSync(target.executable);
     dshHome = realpathSync(target.dshHome);
-    realHome = realpathSync(homedir());
   } catch (error) {
     // Without canonical paths isolation cannot be established, so there is no lexical fallback.
-    return refuse(`cannot canonicalize the target: ${error instanceof Error ? error.message : String(error)}`);
+    return refuse(error instanceof Error ? error.message : String(error));
   }
 
   const realDsh = join(realHome, ".dsh");
@@ -214,15 +341,34 @@ function checkTarget(target: DshTarget): TargetCheck {
   const inside = (path: string, parent: string): boolean => path === parent || path.startsWith(`${parent}${sep}`);
   if (inside(dshHome, realHome)) return refuse(`FORBIDDEN_DSH_HOME: ${target.dshHome} is inside the real home`);
   if (inside(dshHome, canonicalDsh)) return refuse(`FORBIDDEN_DSH_HOME: ${target.dshHome} is inside the real dsh home`);
+
+  if (profiles.includes("console")) {
+    const destination = containedDestinations(
+      dshHome,
+      join(dshHome, "profiles"),
+      join(dshHome, "profiles", "factory-console"),
+      join(dshHome, "profiles", "factory-console", "signin"),
+    );
+    if (!destination.ok) {
+      return refuse(`PROFILE_DESTINATION_OUTSIDE_HOME: ${destination.path} resolves to ${destination.canonical}`);
+    }
+  }
   return { ok: true, target: { executable, dshHome, ...(target.node === undefined ? {} : { node: target.node }) } };
 }
 
-function launchViolation(stage: "version" | "dump", error: unknown, profile?: ProfileId): GuardViolation {
-  const code = error instanceof DshRunError ? error.code : "EXIT_NONZERO";
-  const message = error instanceof Error ? error.message : String(error);
+function descendantsViolation(stage: "version" | "dump", state: "alive" | "unverified", profile?: ProfileId): GuardViolation {
+  const message = `DESCENDANTS_ALIVE: the process group outlived the ${stage} stage (${state})`;
   return profile === undefined
-    ? { kind: "launch", stage, code, message }
-    : { kind: "launch", stage, code, profile, message };
+    ? { kind: "launch", stage, code: "DESCENDANTS_ALIVE", message }
+    : { kind: "launch", stage, code: "DESCENDANTS_ALIVE", profile, message };
+}
+
+function launchViolation(stage: "version" | "dump", error: unknown, profile?: ProfileId): GuardViolation {
+  const message = error instanceof Error ? error.message : String(error);
+  const code: LaunchCode =
+    error instanceof TargetInvalidError ? "TARGET_INVALID" : error instanceof DshRunError ? error.code : "BAD_OUTPUT";
+  const detail = error instanceof TargetInvalidError || error instanceof DshRunError ? message : `BAD_OUTPUT: unparsable dump: ${message}`;
+  return profile === undefined ? { kind: "launch", stage, code, message: detail } : { kind: "launch", stage, code, profile, message: detail };
 }
 
 function failed(violations: readonly GuardViolation[]): GuardReport {

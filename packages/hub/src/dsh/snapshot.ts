@@ -1,8 +1,8 @@
 import { cp } from "node:fs/promises";
 import { createHash, randomBytes } from "node:crypto";
-import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir, userInfo } from "node:os";
-import { dirname, isAbsolute, join, resolve } from "node:path";
+import { closeSync, existsSync, linkSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { userInfo } from "node:os";
+import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { rowsOf } from "./compare.ts";
 import { DSH_PIN, PROFILE_IDS, type DshTarget, type ProfileId, type RunDsh } from "./pin.ts";
@@ -33,14 +33,78 @@ export function dumpArgs(profile: ProfileId): string[] {
 
 /** Dumps one profile through the `run` seam and returns its normalized tree as JSON text. */
 export async function dumpConfig(target: DshTarget, profile: ProfileId, run: RunDsh): Promise<string> {
-  return serializeTree(normalizeDump(await run("dump", dumpArgs(profile)), target.dshHome));
+  const result = await run("dump", dumpArgs(profile));
+  return serializeTree(normalizeDump(typeof result === "string" ? result : result.stdout, target.dshHome));
+}
+
+/** A guard-owned destination that canonicalizes outside the isolated home. */
+export class TargetInvalidError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "TargetInvalidError";
+  }
+}
+
+/** The stable account home: the user database, never the process-local `HOME`. */
+export function accountHome(): string {
+  let home: string;
+  try {
+    home = userInfo().homedir;
+  } catch (error) {
+    throw new Error(`ACCOUNT_HOME_UNRESOLVED: ${causeOf(error)}`);
+  }
+  if (!isAbsolute(home)) throw new Error(`ACCOUNT_HOME_UNRESOLVED: the account home is not absolute: ${home}`);
+  return home;
+}
+
+/** Real path of the nearest existing ancestor plus the remaining segments; never a lexical fallback. */
+function canonicalPath(path: string): string {
+  let current = resolve(path);
+  const missing: string[] = [];
+  for (;;) {
+    try {
+      return join(realpathSync(current), ...[...missing].reverse());
+    } catch (error) {
+      const parent = dirname(current);
+      if (parent === current) throw error;
+      missing.push(basename(current));
+      current = parent;
+    }
+  }
+}
+
+export type DestinationCheck = { readonly ok: true } | { readonly ok: false; readonly path: string; readonly canonical: string };
+
+/** Each destination must canonicalize to the home itself or a descendant of it. */
+export function containedDestinations(dshHome: string, ...paths: readonly string[]): DestinationCheck {
+  const home = canonicalPath(dshHome);
+  for (const path of paths) {
+    const canonical = canonicalPath(path);
+    if (canonical !== home && !canonical.startsWith(`${home}${sep}`)) return { ok: false, path, canonical };
+  }
+  return { ok: true };
 }
 
 /** Copies the console profile and its local plug-in fixture into `<dshHome>/profiles/`; idempotent. */
 export async function materializeConsoleProfile(dshHome: string): Promise<void> {
   const profile = join(dshHome, "profiles", "factory-console");
-  await cp(join(HERE, "profiles", "factory-console"), profile, { recursive: true });
-  await cp(join(HERE, "profiles", "factory-console-signin"), join(profile, "signin"), { recursive: true });
+  const signin = join(profile, "signin");
+  const destination = containedDestinations(dshHome, join(dshHome, "profiles"), profile, signin);
+  if (!destination.ok) {
+    throw new TargetInvalidError(
+      `TARGET_INVALID: PROFILE_DESTINATION_OUTSIDE_HOME: ${destination.path} resolves to ${destination.canonical}`,
+    );
+  }
+  try {
+    await cp(join(HERE, "profiles", "factory-console"), profile, { recursive: true });
+    await cp(join(HERE, "profiles", "factory-console-signin"), signin, { recursive: true });
+    const file = join(signin, "package.json");
+    const document = JSON.parse(readFileSync(file, "utf8")) as { engines?: Record<string, unknown> };
+    document.engines = { ...document.engines, dsh: DSH_PIN.version };
+    writeAtomic(signin, "package.json", `${JSON.stringify(document, null, 2)}\n`);
+  } catch (error) {
+    throw new TargetInvalidError(`TARGET_INVALID: cannot materialize the console profile: ${causeOf(error)}`);
+  }
 }
 
 /** The frozen snapshot document for one profile, as JSON text. */
@@ -132,11 +196,13 @@ export interface SnapshotsLockSeams {
   readonly close?: (fd: number) => void;
   readonly readLock?: (path: string) => string;
   readonly rm?: (path: string) => void;
+  readonly rename?: (from: string, to: string) => void;
+  readonly link?: (from: string, to: string) => void;
 }
 
 export type SnapshotsLockPurpose = "load" | "publish" | "recover";
 
-export type SnapshotsLockRelease = { readonly released: boolean; readonly reason?: string };
+export type SnapshotsLockRelease = { readonly released: boolean; readonly alreadyGone?: boolean; readonly reason?: string };
 
 export type SnapshotsLockOutcome<T> =
   | { readonly ok: true; readonly value: T; readonly release: SnapshotsLockRelease }
@@ -153,14 +219,11 @@ export function lockRoot(): string {
     if (!isAbsolute(override)) throw new Error(`MSTAR_LOCK_DIR must be an absolute path: ${override}`);
     return override;
   }
-  let home: string;
   try {
-    home = userInfo().homedir;
+    return join(accountHome(), ".cache", "mstar");
   } catch (error) {
     throw new Error(`SNAPSHOTS_LOCK_ROOT_UNRESOLVED: ${causeOf(error)}`);
   }
-  if (!isAbsolute(home)) throw new Error(`SNAPSHOTS_LOCK_ROOT_UNRESOLVED: the user home is not absolute: ${home}`);
-  return join(home, ".cache", "mstar");
 }
 
 /**
@@ -225,18 +288,43 @@ export function withSnapshotsLock<T>(
 function releaseSnapshotsLock(path: string, owner: string, seams: SnapshotsLockSeams): SnapshotsLockRelease {
   const readLock = seams.readLock ?? ((file: string) => readFileSync(file, "utf8"));
   const rm = seams.rm ?? ((file: string) => rmSync(file, { force: true }));
-  let recorded: unknown;
+  const rename = seams.rename ?? ((from: string, to: string) => renameSync(from, to));
+  const link = seams.link ?? ((from: string, to: string) => linkSync(from, to));
+  const refuse = (detail: string): SnapshotsLockRelease => ({ released: false, reason: `SNAPSHOTS_LOCK_RELEASE_FAILED: ${detail}` });
+  const ownerAt = (file: string): string | undefined => {
+    try {
+      const recorded = JSON.parse(readLock(file));
+      return isPlainObject(recorded) && typeof recorded["owner"] === "string" ? recorded["owner"] : undefined;
+    } catch {
+      return undefined;
+    }
+  };
+
+  if (!existsSync(path)) return { released: true, alreadyGone: true };
+  if (ownerAt(path) !== owner) return refuse("NOT_OWNER");
+
+  // The owner token makes the tombstone unique: overlapping releases can never replace each other.
+  const tombstone = `${path}.releasing.${owner}`;
   try {
-    recorded = JSON.parse(readLock(path));
+    rename(path, tombstone);
   } catch (error) {
-    return { released: false, reason: `SNAPSHOTS_LOCK_RELEASE_FAILED: cannot read the lock: ${causeOf(error)}` };
+    return existsSync(path) ? refuse(causeOf(error)) : { released: true, alreadyGone: true };
   }
-  if (!isPlainObject(recorded) || recorded["owner"] !== owner) return { released: false, reason: "SNAPSHOTS_LOCK_RELEASE_FAILED: NOT_OWNER" };
+  if (ownerAt(tombstone) !== owner) {
+    // Restore with a no-overwrite link: a lock acquired meanwhile must keep the canonical path.
+    try {
+      link(tombstone, path);
+      rm(tombstone);
+    } catch {
+      // EEXIST: a new holder owns the canonical path; any other failure leaves the tombstone for the operator.
+    }
+    return refuse("NOT_OWNER");
+  }
   try {
-    rm(path);
+    rm(tombstone);
     return { released: true };
   } catch (error) {
-    return { released: false, reason: `SNAPSHOTS_LOCK_RELEASE_FAILED: ${causeOf(error)}` };
+    return refuse(causeOf(error));
   }
 }
 
@@ -259,7 +347,11 @@ export function readGenerationUnlocked({ base = HERE }: TransactionPaths = {}, i
     }
   }
   if (missing.length > 0) throw new SnapshotGenerationError("SNAPSHOTS_INCOMPLETE", `SNAPSHOTS_INCOMPLETE: ${missing.join(", ")}`);
+  return parseGenerationTexts(texts);
+}
 
+/** The schema, pin, row and closure checks shared by the current generation and a candidate. */
+function parseGenerationTexts(texts: ReadonlyMap<GenerationFile, string>): SnapshotGeneration {
   const snapshots = {} as Record<ProfileId, NormalizedTree>;
   for (const id of PROFILE_IDS) {
     const name = `${id}.json` as GenerationFile;
@@ -274,6 +366,11 @@ export function readGenerationUnlocked({ base = HERE }: TransactionPaths = {}, i
   const closure = closureTable(closureDocument);
   checkClosureCovers(snapshots, closure);
   return { snapshots, closure };
+}
+
+/** Parses one candidate's four texts with the rules the current generation gets. */
+export function parseGenerationFiles(files: Generation): SnapshotGeneration {
+  return parseGenerationTexts(new Map<GenerationFile, string>(GENERATION_FILES.map((name) => [name, files[name]])));
 }
 
 /**
@@ -390,6 +487,7 @@ export interface TransactionIo {
   readonly mkdir: (path: string) => void;
   readonly readdir: (path: string) => string[];
   readonly writeFile: (dir: string, name: string, content: string) => void;
+  readonly readFile: (path: string) => string;
 }
 
 const defaultIo: TransactionIo = {
@@ -398,12 +496,15 @@ const defaultIo: TransactionIo = {
   mkdir: (path) => mkdirSync(path, { recursive: true }),
   readdir: (path) => (existsSync(path) ? readdirSync(path) : []),
   writeFile: (dir, name, content) => writeAtomic(dir, name, content),
+  readFile: (path) => readFileSync(path, "utf8"),
 };
 
 export interface TransactionOptions extends TransactionPaths {
   readonly io?: Partial<TransactionIo>;
   readonly lock?: LockSeams;
   readonly snapshotsLock?: SnapshotsLockSeams;
+  /** The guard's own baseline rules over a candidate; publication refuses without it. */
+  readonly validateCandidate?: (generation: SnapshotGeneration) => readonly string[];
 }
 
 export type PublishResult =
@@ -422,14 +523,23 @@ export function formatPublishResult(result: PublishResult): string[] {
 /** The evidence marker that keeps a stale go report from being published by an aborted validation. */
 export const PUBLISH_BLOCK = ".publish-block";
 
-/** Writes one file through a temporary sibling, and removes that sibling whenever it still exists. */
+/** Writes one file through a temporary sibling, refusing a pre-existing temp entry (including a symlink). */
 function writeFileAtomic(file: string, content: string): void {
   const temp = `${file}.tmp`;
+  let created = false;
   try {
-    writeFileSync(temp, content);
+    // `wx` (O_CREAT|O_EXCL) rejects an existing path, so a planted leaf symlink cannot redirect the write.
+    const fd = openSync(temp, "wx");
+    created = true;
+    try {
+      writeFileSync(fd, content);
+    } finally {
+      closeSync(fd);
+    }
     renameSync(temp, file);
   } finally {
-    rmSync(temp, { force: true });
+    // Only a file this call created is removed; a pre-existing entry is left for the caller to refuse.
+    if (created) rmSync(temp, { force: true });
   }
 }
 
@@ -444,6 +554,9 @@ export interface LockSeams {
   readonly write?: (fd: number, text: string) => void;
   readonly readLock?: (path: string) => string;
   readonly rm?: (path: string) => void;
+  readonly rename?: (from: string, to: string) => void;
+  readonly link?: (from: string, to: string) => void;
+  readonly lockRoot?: string;
 }
 
 export type LockResult = { readonly ok: true; readonly owner: string } | { readonly ok: false; readonly reason: string };
@@ -452,15 +565,25 @@ export type ReleaseResult = { readonly released: boolean; readonly alreadyGone?:
 
 export type LockKind = "validate" | "publish";
 
-/** The path of the one lock shared by validation and publication, per evidence directory. */
-function lockFile(evidenceDir: string): string {
-  const key = createHash("sha256").update(resolve(evidenceDir)).digest("hex");
-  return join(tmpdir(), `mstar-phase0-${key}.lock`);
+/**
+ * The lock of one evidence slot, under the same root as the snapshots lock. The key is the canonical
+ * evidence slot, so a parent alias, the directory's own symlink, a trailing slash and a directory that
+ * does not exist yet all reach one lock; the temp directory and `HOME` play no part.
+ */
+export function evidenceLockPath(evidenceDir: string, root: string = lockRoot()): string {
+  let slot: string;
+  try {
+    slot = canonicalPath(evidenceDir);
+  } catch (error) {
+    throw new Error(`EVIDENCE_LOCK_PATH_UNRESOLVED: ${causeOf(error)}`);
+  }
+  const key = createHash("sha256").update(slot).digest("hex");
+  return join(root, `dsh-phase0-${key}.lock`);
 }
 
 /** The lock path for one evidence directory; also what the operator inspects by hand. */
-export function lockPath(evidenceDir: string): string {
-  return lockFile(evidenceDir);
+export function lockPath(evidenceDir: string, root: string = lockRoot()): string {
+  return evidenceLockPath(evidenceDir, root);
 }
 
 const ownedLocks = new Map<string, string>();
@@ -473,14 +596,32 @@ function acquireFailure(kind: LockKind, error: unknown): string {
 }
 
 /**
- * The first operation of both modes: one atomic exclusive lock (`open(..., "wx")`). An existing lock
- * always refuses; it is never inspected, deleted or replaced here, so two processes cannot both win.
+ * The first operation of both modes: one atomic exclusive lock (`open(..., "wx")`) under the shared
+ * root, created `0700` first. An existing lock always refuses; it is never inspected, deleted or
+ * replaced here, so two processes cannot both win.
  */
 export function acquireLock(evidenceDir: string | undefined, kind: LockKind, seams: LockSeams = {}): LockResult {
+  const prefix = kind === "validate" ? "VALIDATION_REFUSED" : "PUBLISH_REFUSED";
   if (evidenceDir === undefined || evidenceDir.length === 0 || !isAbsolute(evidenceDir)) {
     return { ok: false, reason: "VALIDATION_REFUSED: INPUT_INVALID" };
   }
-  const lock = lockFile(evidenceDir);
+  let root: string;
+  try {
+    root = seams.lockRoot ?? lockRoot();
+  } catch (error) {
+    return { ok: false, reason: `${prefix}: LOCK_ROOT_UNRESOLVED: ${causeOf(error)}` };
+  }
+  try {
+    mkdirSync(root, { recursive: true, mode: 0o700 });
+  } catch (error) {
+    return { ok: false, reason: `${prefix}: LOCK_ROOT_UNRESOLVED: ${causeOf(error)}` };
+  }
+  let lock: string;
+  try {
+    lock = evidenceLockPath(evidenceDir, root);
+  } catch (error) {
+    return { ok: false, reason: `${prefix}: EVIDENCE_LOCK_PATH_UNRESOLVED: ${causeOf(error)}` };
+  }
   const owner = randomBytes(16).toString("hex");
   const content = `${JSON.stringify({ kind, pid: process.pid, owner })}\n`;
   const write = seams.write ?? ((fd: number, text: string) => writeFileSync(fd, text));
@@ -510,34 +651,152 @@ export function acquireLock(evidenceDir: string | undefined, kind: LockKind, sea
 }
 
 /**
- * Owner-only release: the lock is read back and removed only when its recorded owner is this token.
- * A mismatch or an unreadable file removes nothing, and an already-absent lock is `alreadyGone`.
+ * Owner-only release by rename-to-releasing: the unlink can only remove a name this acquisition owns,
+ * a foreign owner found after the rename is moved back, and a failure leaves the `.releasing` file
+ * for the operator.
  */
 export function releaseLock(owner: string, seams: LockSeams = {}): ReleaseResult {
   const path = ownedLocks.get(owner);
   if (path === undefined) return { released: false, reason: "NOT_OWNER" };
   const readLock = seams.readLock ?? ((file: string) => readFileSync(file, "utf8"));
   const rm = seams.rm ?? ((file: string) => rmSync(file, { force: true }));
+  const rename = seams.rename ?? ((from: string, to: string) => renameSync(from, to));
+  const link = seams.link ?? ((from: string, to: string) => linkSync(from, to));
+  const ownerAt = (file: string): string | undefined => {
+    try {
+      const recorded = JSON.parse(readLock(file));
+      return isPlainObject(recorded) && typeof recorded["owner"] === "string" ? recorded["owner"] : undefined;
+    } catch {
+      return undefined;
+    }
+  };
 
   if (!existsSync(path)) {
     ownedLocks.delete(owner);
     return { released: true, alreadyGone: true };
   }
-  let recorded: unknown;
+  if (ownerAt(path) !== owner) return { released: false, reason: "NOT_OWNER" };
+
+  // The owner token makes the tombstone unique: overlapping releases can never replace each other.
+  const tombstone = `${path}.releasing.${owner}`;
   try {
-    recorded = JSON.parse(readLock(path));
-  } catch {
+    rename(path, tombstone);
+  } catch (error) {
+    if (!existsSync(path)) {
+      ownedLocks.delete(owner);
+      return { released: true, alreadyGone: true };
+    }
+    return { released: false, reason: `RELEASE_FAILED: ${causeOf(error)}` };
+  }
+  if (ownerAt(tombstone) !== owner) {
+    // Restore with a no-overwrite link: a lock acquired meanwhile must keep the canonical path.
+    try {
+      link(tombstone, path);
+      rm(tombstone);
+    } catch {
+      // EEXIST: a new holder owns the canonical path; any other failure leaves the tombstone for the operator.
+    }
     return { released: false, reason: "NOT_OWNER" };
   }
-  if (!isPlainObject(recorded) || recorded["owner"] !== owner) return { released: false, reason: "NOT_OWNER" };
-
   try {
-    rm(path);
+    rm(tombstone);
   } catch (error) {
     return { released: false, reason: `RELEASE_FAILED: ${causeOf(error)}` };
   }
   ownedLocks.delete(owner);
   return { released: true };
+}
+
+/** The evidence names Phase 0 owns; every other entry in the directory is unrelated and preserved. */
+export const EVIDENCE_OWNED: readonly string[] = [
+  "phase0-report.json",
+  "phase0-report.json.stale",
+  "phase0-report.json.publishing",
+  "phase0-report.json.published",
+  "candidate",
+  "candidate.publishing",
+  "candidate.published",
+  PUBLISH_BLOCK,
+  "no-go.txt",
+  "version.txt",
+  "sdk-only-rows.json",
+  "smoke-session.jsonl",
+  "smoke-result.txt",
+  ...PROFILE_IDS.flatMap((id) => [`${id}.1.yml`, `${id}.2.yml`, `${id}.json`]),
+];
+
+const OWNED_DIRECTORIES: Record<string, true> = { candidate: true, "candidate.publishing": true, "candidate.published": true };
+const CONTROL_FILE = /^control-.+\.json$/;
+
+export type EvidenceCheck = { readonly ok: true } | { readonly ok: false; readonly cause: string };
+
+function ownedName(name: string): boolean {
+  return EVIDENCE_OWNED.includes(name) || CONTROL_FILE.test(name);
+}
+
+/**
+ * Run right after the lock and before the marker: the path must be absent or a real directory, and
+ * every owned name present must have its expected type. Nothing is renamed, removed or written.
+ */
+export function checkEvidenceDir(evidenceDir: string): EvidenceCheck {
+  let stats;
+  try {
+    stats = lstatSync(evidenceDir);
+  } catch (error) {
+    if (errorCode(error) === "ENOENT") return { ok: true };
+    return { ok: false, cause: causeOf(error) };
+  }
+  if (!stats.isDirectory()) return { ok: false, cause: evidenceDir };
+
+  let names: string[];
+  try {
+    names = readdirSync(evidenceDir);
+  } catch (error) {
+    return { ok: false, cause: causeOf(error) };
+  }
+  for (const name of names) {
+    if (!ownedName(name)) continue;
+    let entry;
+    try {
+      entry = lstatSync(join(evidenceDir, name));
+    } catch {
+      continue;
+    }
+    const expectedDirectory = OWNED_DIRECTORIES[name] === true;
+    const wrong = expectedDirectory ? !entry.isDirectory() || entry.isSymbolicLink() : !entry.isFile();
+    if (wrong) return { ok: false, cause: name };
+  }
+  return { ok: true };
+}
+
+export interface EvidenceIo {
+  readonly rm?: (path: string) => void;
+  readonly readdir?: (path: string) => string[];
+}
+
+/**
+ * Removes only the named owned artifacts that are present; an unrelated entry beside them is never
+ * touched. The current run's publish marker is excluded.
+ */
+export function clearEvidence(evidenceDir: string, io: EvidenceIo = {}): void {
+  const rm = io.rm ?? ((path: string) => rmSync(path, { recursive: true, force: true }));
+  const readdir = io.readdir ?? ((path: string) => readdirSync(path));
+  let controls: string[] = [];
+  try {
+    controls = readdir(evidenceDir).filter((name) => CONTROL_FILE.test(name));
+  } catch {
+    controls = [];
+  }
+  const failures: string[] = [];
+  for (const name of [...EVIDENCE_OWNED, ...controls]) {
+    if (name === PUBLISH_BLOCK) continue;
+    try {
+      rm(join(evidenceDir, name));
+    } catch (error) {
+      failures.push(`${name}: ${causeOf(error)}`);
+    }
+  }
+  if (failures.length > 0) throw new Error(`EVIDENCE_CLEANUP_FAILED: ${failures.join("; ")}`);
 }
 
 /** The first validation operation: no older go report may be published while this run is incomplete. */
@@ -750,13 +1009,21 @@ function publishUnderLock(evidenceDir: string, options: TransactionOptions, io: 
   }
 
   const files = {} as Generation;
-  for (const name of GENERATION_FILES) {
-    try {
-      files[name] = readPinned(join(candidateDir, name), name);
-    } catch (error) {
-      return { ok: false, reason: `PUBLISH_REFUSED: ${causeOf(error)}` };
-    }
+  try {
+    // Read once: the validated bytes are the published bytes.
+    for (const name of GENERATION_FILES) files[name] = io.readFile(join(candidateDir, name));
+  } catch (error) {
+    return { ok: false, reason: `PUBLISH_REFUSED: CANDIDATE_INVALID: ${causeOf(error)}` };
   }
+  if (options.validateCandidate === undefined) return { ok: false, reason: "PUBLISH_REFUSED: CANDIDATE_VALIDATOR_MISSING" };
+  let generation: SnapshotGeneration;
+  try {
+    generation = parseGenerationFiles(files);
+  } catch (error) {
+    return { ok: false, reason: `PUBLISH_REFUSED: CANDIDATE_INVALID: ${causeOf(error)}` };
+  }
+  const lines = options.validateCandidate(generation);
+  if (lines.length > 0) return { ok: false, reason: `PUBLISH_REFUSED: CANDIDATE_BASELINE_INVALID: ${lines.join("; ")}` };
 
   // Consume first: the canonical pair stops being publishable before `snapshots/` is touched.
   const moved: ("report" | "candidate")[] = [];
@@ -806,25 +1073,6 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
-function readPinned(file: string, name: GenerationFile): string {
-  let text: string;
-  try {
-    text = readFileSync(file, "utf8");
-  } catch (error) {
-    throw new Error(`cannot read ${name}: ${causeOf(error)}`);
-  }
-  let document: unknown;
-  try {
-    document = JSON.parse(text);
-  } catch (error) {
-    throw new Error(`cannot parse ${name}: ${causeOf(error)}`);
-  }
-  if (!isPlainObject(document)) throw new Error(`${name} is not a JSON object`);
-  const pin = pinOf(document, name);
-  if (pin !== DSH_PIN.version) throw new Error(`${name} carries pin ${String(pin)}, expected ${DSH_PIN.version}`);
-  return text;
-}
-
 export type RootRemoval = { readonly ok: true; readonly attempts: number } | { readonly ok: false; readonly attempts: number; readonly cause: string };
 
 /**
@@ -844,16 +1092,4 @@ export function removeRoot(root: string, options: { readonly rm?: (path: string)
     }
   }
   return { ok: false, attempts, cause };
-}
-
-export type ChildState = "gone" | "alive" | "unverified";
-
-/** Only `ESRCH` proves a recorded child is gone; a live pid is `alive`, any other error `unverified`. */
-export function childState(pid: number, kill: (pid: number, signal: 0) => unknown = process.kill): ChildState {
-  try {
-    kill(pid, 0);
-    return "alive";
-  } catch (error) {
-    return errorCode(error) === "ESRCH" ? "gone" : "unverified";
-  }
 }

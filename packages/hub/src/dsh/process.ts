@@ -1,0 +1,247 @@
+/**
+ * Process-tree supervision. The only module under `src/dsh/` that spawns: every child the guard or
+ * Phase 0 starts leads its own group on POSIX (or is killed as a tree on Windows), so a descendant
+ * cannot outlive the stage it belongs to.
+ */
+import { execFileSync, spawn } from "node:child_process";
+import type { Readable, Writable } from "node:stream";
+
+export type TreeState = "gone" | "alive" | "unverified";
+
+export interface TreeExit {
+  readonly code: number | null;
+  readonly signal: NodeJS.Signals | null;
+}
+
+/** Platform and IO seams; production uses the process defaults. */
+export interface TreeSeams {
+  readonly platform?: NodeJS.Platform;
+  readonly kill?: (pid: number, signal: NodeJS.Signals | 0) => true;
+  readonly taskkill?: (args: readonly string[]) => void;
+}
+
+export interface TreeOptions extends TreeSeams {
+  readonly env?: NodeJS.ProcessEnv;
+  readonly deadlineMs: number;
+  /** The SDK smoke writes JSON-RPC to the child; without this the child's stdin is closed. */
+  readonly stdin?: boolean;
+}
+
+export interface TreeChild {
+  readonly pid: number;
+  readonly stdout: Readable;
+  readonly stderr: Readable;
+  readonly stdin: Writable | null;
+  readonly exited: Promise<TreeExit>;
+  /** Set by the deadline timer; the caller reports `TIMEOUT` only from this flag. */
+  readonly deadline: { readonly expired: boolean };
+  readonly spawnError: NodeJS.ErrnoException | undefined;
+  /** True when the exit was settled without the stdio pipes closing naturally: output may be incomplete. */
+  readonly outputForced: boolean;
+  terminate(signal?: NodeJS.Signals): void;
+  /**
+   * Bounds the wait for stdio to close after a termination: an escaped descendant can hold the
+   * pipes open forever, so the exit settles from the last recorded status after the grace.
+   */
+  forceClose(graceMs?: number): void;
+}
+
+/** How long a terminated child may keep its stdio open before the exit is settled anyway. */
+const STDIO_DRAIN_MS = 250;
+/** A leader that exited on its own can still leave an escaped descendant holding its pipes. */
+const STDIO_EXIT_GRACE_MS = 2_000;
+
+function codeOf(error: unknown): unknown {
+  return error !== null && typeof error === "object" && "code" in error ? error.code : undefined;
+}
+
+/**
+ * Spawns one child as a process-tree leader. The deadline terminates the whole tree with `SIGKILL`
+ * and the returned `exited` promise settles when the child's stdio closes.
+ */
+export function launchTree(command: string, args: readonly string[], options: TreeOptions): TreeChild {
+  const platform = options.platform ?? process.platform;
+  const child = spawn(command, [...args], {
+    env: options.env,
+    stdio: [options.stdin === true ? "pipe" : "ignore", "pipe", "pipe"],
+    detached: platform !== "win32",
+  });
+  const deadline = { expired: false };
+  let spawnError: NodeJS.ErrnoException | undefined;
+  let settled = false;
+  let lastExit: TreeExit | null = null;
+  let forced = false;
+  let settle: (exit: TreeExit) => void = () => undefined;
+  const exited = new Promise<TreeExit>((resolve) => {
+    settle = (exit: TreeExit): void => {
+      if (settled) return;
+      settled = true;
+      resolve(exit);
+    };
+  });
+  // `close` waits for every inherited write end. If an escaped descendant holds one, the bound
+  // releases this process's read side and the child handle, then settles with the last status.
+  const boundedSettle = (graceMs: number): void => {
+    if (settled) return;
+    const timer = setTimeout(() => {
+      forced = true;
+      child.stdout?.destroy();
+      child.stderr?.destroy();
+      child.unref();
+      settle(lastExit ?? { code: null, signal: null });
+    }, graceMs);
+    void exited.then(() => clearTimeout(timer));
+  };
+  child.on("error", (error) => {
+    spawnError = error as NodeJS.ErrnoException;
+    settle({ code: null, signal: null });
+  });
+  child.on("exit", (code, signal) => {
+    lastExit = { code, signal };
+    boundedSettle(STDIO_EXIT_GRACE_MS);
+  });
+  child.on("close", (code, signal) => settle({ code, signal }));
+
+  const tree: TreeChild = {
+    pid: child.pid ?? 0,
+    stdout: child.stdout as Readable,
+    stderr: child.stderr as Readable,
+    stdin: child.stdin,
+    exited,
+    deadline,
+    get spawnError() {
+      return spawnError;
+    },
+    get outputForced() {
+      return forced;
+    },
+    terminate: (signal = "SIGKILL") => terminateTree(tree, signal, options),
+    forceClose: (graceMs = STDIO_DRAIN_MS) => boundedSettle(graceMs),
+  };
+
+  if (child.pid !== undefined) {
+    const timer = setTimeout(() => {
+      deadline.expired = true;
+      terminateTree(tree, "SIGKILL", options);
+    }, options.deadlineMs);
+    // The caller awaits `exited`; the timer must not hold the process open past the stage.
+    timer.unref();
+    void exited.then(() => clearTimeout(timer));
+  }
+  return tree;
+}
+
+/**
+ * Terminates the whole tree: a POSIX group signal (`ESRCH` means already gone), or an awaited,
+ * bounded `taskkill /T /F` on Windows where the leader is the only verifiable pid.
+ */
+export function terminateTree(child: TreeChild, signal: NodeJS.Signals = "SIGKILL", seams: TreeSeams = {}): void {
+  // pid 0 means no process started; signalling it would reach this process's own group.
+  if (child.pid <= 0) return;
+  const platform = seams.platform ?? process.platform;
+  if (platform === "win32") {
+    const taskkill =
+      seams.taskkill ??
+      ((args: readonly string[]): void => {
+        try {
+          execFileSync("taskkill", [...args], { timeout: 10_000, stdio: "ignore" });
+        } catch {
+          // A taskkill failure means the tree is already gone or no longer ours.
+        }
+      });
+    taskkill(["/PID", String(child.pid), "/T", "/F"]);
+    child.forceClose?.();
+    return;
+  }
+  const kill = seams.kill ?? process.kill;
+  try {
+    kill(-child.pid, signal);
+  } catch (error) {
+    if (codeOf(error) === "ESRCH") return;
+    // A group signal can be refused while the leader is still ours; fall back to the leader.
+    try {
+      kill(child.pid, signal);
+    } catch {
+      // Already gone.
+    }
+  }
+  child.forceClose?.();
+}
+
+/** `ESRCH` from the group (or the Windows leader) is the only proof of `gone`. */
+export function treeState(pgid: number, seams: TreeSeams = {}): TreeState {
+  if (pgid <= 0) return "gone";
+  const platform = seams.platform ?? process.platform;
+  const kill = seams.kill ?? process.kill;
+  try {
+    kill(platform === "win32" ? pgid : -pgid, 0);
+    return "alive";
+  } catch (error) {
+    return codeOf(error) === "ESRCH" ? "gone" : "unverified";
+  }
+}
+
+export interface TreeGoneOptions extends TreeSeams {
+  readonly timeoutMs?: number;
+  readonly pollMs?: number;
+}
+
+/** Polls for at most `timeoutMs`; a group that stays `alive` is reported, never assumed gone. */
+export async function awaitTreeGone(pgid: number, options: TreeGoneOptions = {}): Promise<TreeState> {
+  const deadline = Date.now() + (options.timeoutMs ?? 2_000);
+  const pollMs = options.pollMs ?? 50;
+  for (;;) {
+    const state = treeState(pgid, options);
+    if (state !== "alive" || Date.now() >= deadline) return state;
+    await new Promise((resolve) => setTimeout(resolve, pollMs));
+  }
+}
+
+export interface ExitWait {
+  readonly exitMs: number;
+  readonly killMs: number;
+}
+
+export interface ExitResult extends TreeExit {
+  readonly escalated: boolean;
+  /** The stdio pipes were released at the bound instead of closing naturally; output may be incomplete. */
+  readonly forced: boolean;
+}
+
+/** Within `ms`: the exit, or `undefined` when it did not settle in time. Never rejects. */
+function withinExit(exited: Promise<TreeExit>, ms: number): Promise<TreeExit | undefined> {
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => resolve(undefined), ms);
+    timer.unref();
+    void exited.then((value) => {
+      clearTimeout(timer);
+      resolve(value);
+    });
+  });
+}
+
+/**
+ * The bounded wait-then-escalate: wait `exitMs` for an exit, then `SIGKILL` the tree and wait at most
+ * `killMs` more. A child that outlives both is reported with a null exit and `escalated: true`.
+ */
+export async function awaitExit(child: TreeChild, wait: ExitWait, seams: TreeSeams = {}): Promise<ExitResult> {
+  const first = await withinExit(child.exited, wait.exitMs);
+  if (first !== undefined) return { ...first, escalated: false, forced: child.outputForced };
+  terminateTree(child, "SIGKILL", seams);
+  const second = await withinExit(child.exited, wait.killMs);
+  if (second !== undefined) return { ...second, escalated: true, forced: child.outputForced };
+  return { code: null, signal: null, escalated: true, forced: child.outputForced };
+}
+
+/**
+ * The SDK smoke's shutdown verdict: an acknowledged shutdown must end in a clean exit. A child the
+ * supervisor had to SIGKILL, a child that survived the kill bound, and a signal death are failures.
+ */
+export function shutdownFailure(exit: ExitResult): string | null {
+  if (exit.escalated) return "sdk child did not exit after shutdown; SIGKILL was required";
+  if (exit.forced) return "sdk child output closed before EOF";
+  if (exit.code === null && exit.signal === null) return "sdk child did not exit after SIGKILL";
+  if (exit.signal !== null) return `sdk child exited on signal ${exit.signal}`;
+  if (exit.code !== 0) return `sdk child exited ${String(exit.code)}`;
+  return null;
+}

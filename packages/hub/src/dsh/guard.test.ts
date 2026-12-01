@@ -1,9 +1,11 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
-import { homedir, tmpdir } from "node:os";
+import { randomBytes } from "node:crypto";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
-import { DshRunError, assertDsh, baselineViolations, generationViolation, productionRun, type GuardViolation } from "./guard.ts";
+import { DshRunError, assertDsh, baselineViolations, checkTarget, generationViolation, productionRun, type GuardViolation } from "./guard.ts";
+import { awaitTreeGone } from "./process.ts";
 import { DSH_PIN, type DshTarget, type ProfileId, type RunDsh } from "./pin.ts";
 import * as snapshot from "./snapshot.ts";
 import type { NormalizedTree } from "./yaml.ts";
@@ -117,17 +119,6 @@ function runError(error: unknown): DshRunError {
   throw new Error(`expected a DshRunError, got ${String(error)}`);
 }
 
-async function withFakeHome(fakeHome: string, body: () => Promise<void>): Promise<void> {
-  const previous = process.env["HOME"];
-  process.env["HOME"] = fakeHome;
-  try {
-    await body();
-  } finally {
-    if (previous === undefined) delete process.env["HOME"];
-    else process.env["HOME"] = previous;
-  }
-}
-
 describe("assertDsh", () => {
   it("accepts only the complete exact version output", async () => {
     const calls: Call[] = [];
@@ -138,7 +129,7 @@ describe("assertDsh", () => {
     expect(report.ok).toBe(true);
   });
 
-  it.each(["0.2.3-alpha.3-evil", "dsh 0.2.3-alpha.3", "v0.2.3-alpha.3"])("rejects %s as not the exact pin", async (reported) => {
+  it.each([`${DSH_PIN.version}-evil`, `dsh ${DSH_PIN.version}`, `v${DSH_PIN.version}`])("rejects %s as not the exact pin", async (reported) => {
     const calls: Call[] = [];
 
     const report = await assertDsh(target(), { profiles: ["headless"], run: fakeRun(calls, {}, reported) });
@@ -183,13 +174,105 @@ describe("assertDsh", () => {
     expect(report.violations).toEqual([{ kind: "launch", stage: "version", code: "EXIT_NONZERO", message: "dsh exited 1" }]);
   });
 
+  it("maps an unparsable dump to BAD_OUTPUT naming the profile", async () => {
+    const run: RunDsh = async (stage) => (stage === "version" ? `${DSH_PIN.version}\n` : "- not: yaml: [");
+
+    const report = await assertDsh(target(), { profiles: ["headless"], run });
+
+    expect(report.ok).toBe(false);
+    expect(report.violations).toEqual([
+      {
+        kind: "launch",
+        stage: "dump",
+        profile: "headless",
+        code: "BAD_OUTPUT",
+        message: expect.stringContaining("BAD_OUTPUT: unparsable dump"),
+      },
+    ]);
+  });
+
+  it("reports an outliving group beside the stage result", async () => {
+    const run: RunDsh = async (stage) =>
+      stage === "version" ? `${DSH_PIN.version}\n` : { stdout: JSON.stringify(committedTree("headless")), descendants: "alive" };
+
+    const report = await assertDsh(target(), { profiles: ["headless"], run });
+
+    expect(report.profiles).toEqual([{ id: "headless", ok: false }]);
+    expect(report.violations).toEqual([
+      {
+        kind: "launch",
+        stage: "dump",
+        profile: "headless",
+        code: "DESCENDANTS_ALIVE",
+        message: expect.stringContaining("DESCENDANTS_ALIVE"),
+      },
+    ]);
+  });
+
+  it("reports a descendant beside a malformed dump", async () => {
+    const run: RunDsh = async (stage) =>
+      stage === "version" ? `${DSH_PIN.version}\n` : { stdout: "- not: yaml: [", descendants: "alive" };
+
+    const report = await assertDsh(target(), { profiles: ["headless"], run });
+
+    expect(report.violations).toEqual([
+      {
+        kind: "launch",
+        stage: "dump",
+        profile: "headless",
+        code: "BAD_OUTPUT",
+        message: expect.stringContaining("BAD_OUTPUT: unparsable dump"),
+      },
+      {
+        kind: "launch",
+        stage: "dump",
+        profile: "headless",
+        code: "DESCENDANTS_ALIVE",
+        message: expect.stringContaining("DESCENDANTS_ALIVE"),
+      },
+    ]);
+  });
+
+  it("reports a descendant beside a failed dump stage", async () => {
+    const run: RunDsh = async (stage) => {
+      if (stage === "version") return `${DSH_PIN.version}\n`;
+      throw new DshRunError("TIMEOUT", "TIMEOUT: dump", "unverified");
+    };
+
+    const report = await assertDsh(target(), { profiles: ["headless"], run });
+
+    expect(report.violations).toEqual([
+      { kind: "launch", stage: "dump", profile: "headless", code: "TIMEOUT", message: "TIMEOUT: dump" },
+      {
+        kind: "launch",
+        stage: "dump",
+        profile: "headless",
+        code: "DESCENDANTS_ALIVE",
+        message: expect.stringContaining("unverified"),
+      },
+    ]);
+  });
+
+  it("reports a descendant beside a failed version stage", async () => {
+    const run: RunDsh = async () => {
+      throw new DshRunError("EXIT_NONZERO", "EXIT_NONZERO: boom", "alive");
+    };
+
+    const report = await assertDsh(target(), { profiles: ["headless"], run });
+
+    expect(report.violations).toEqual([
+      { kind: "launch", stage: "version", code: "EXIT_NONZERO", message: "EXIT_NONZERO: boom" },
+      { kind: "launch", stage: "version", code: "DESCENDANTS_ALIVE", message: expect.stringContaining("alive") },
+    ]);
+  });
+
   it("refuses a relative target path without starting a process", async () => {
     const calls: Call[] = [];
 
     const report = await assertDsh(target({ executable: "lib/bin.js" }), { run: fakeRun(calls) });
 
     expect(report.violations).toEqual([
-      { kind: "launch", stage: "version", code: "EXECUTABLE_MISSING", message: expect.stringContaining("TARGET_INVALID") },
+      { kind: "launch", stage: "version", code: "TARGET_INVALID", message: expect.stringContaining("TARGET_INVALID") },
     ]);
     expect(calls).toEqual([]);
   });
@@ -197,84 +280,85 @@ describe("assertDsh", () => {
   it("refuses the real home as the dsh home without starting a process", async () => {
     const calls: Call[] = [];
 
-    const report = await assertDsh(target({ dshHome: homedir() }), { run: fakeRun(calls) });
+    const report = await assertDsh(target({ dshHome: snapshot.accountHome() }), { run: fakeRun(calls) });
 
     expect(report.violations[0]).toMatchObject({
       kind: "launch",
-      code: "EXECUTABLE_MISSING",
+      code: "TARGET_INVALID",
       message: expect.stringContaining("FORBIDDEN_DSH_HOME"),
     });
     expect(calls).toEqual([]);
   });
 
-  it("refuses directories under the real home without starting a process or materializing", async () => {
-    const fakeHome = directory("dsh-fake-home-");
-    const nested = join(fakeHome, ".dsh", "profiles", "x");
-    const elsewhere = join(fakeHome, "workspace");
-    mkdirSync(nested, { recursive: true });
-    mkdirSync(elsewhere, { recursive: true });
-    const calls: Call[] = [];
+  it("uses the injected account home, not HOME", () => {
+    const account = directory("dsh-account-");
+    const homeEnv = directory("dsh-home-env-");
+    const insideAccount = join(account, "nested");
+    const insideHome = join(homeEnv, "nested");
+    mkdirSync(insideAccount, { recursive: true });
+    mkdirSync(insideHome, { recursive: true });
+    const previous = process.env["HOME"];
+    process.env["HOME"] = homeEnv;
+    try {
+      const refused = checkTarget(target({ dshHome: insideAccount }), () => account);
+      expect(refused.ok).toBe(false);
+      expect(refused.ok === false && refused.violation).toMatchObject({
+        code: "TARGET_INVALID",
+        message: expect.stringContaining("FORBIDDEN_DSH_HOME"),
+      });
 
-    await withFakeHome(fakeHome, async () => {
-      for (const dshHome of [nested, elsewhere]) {
-        const report = await assertDsh(target({ dshHome }), { run: fakeRun(calls) });
-        expect(report.violations[0]).toMatchObject({ kind: "launch", code: "EXECUTABLE_MISSING", message: expect.stringContaining("FORBIDDEN_DSH_HOME") });
-        expect(existsSync(join(dshHome, "profiles"))).toBe(false);
-      }
-    });
-
-    expect(calls).toEqual([]);
+      // A home below HOME but outside the account home is accepted: HOME does not move the identity.
+      expect(checkTarget(target({ dshHome: insideHome }), () => account).ok).toBe(true);
+    } finally {
+      if (previous === undefined) delete process.env["HOME"];
+      else process.env["HOME"] = previous;
+    }
   });
 
-  it("refuses a descendant of a symlinked canonical ~/.dsh without starting a process", async () => {
+  it("fails closed when the account home is throwing or relative", () => {
+    const throwing = checkTarget(target(), () => {
+      throw new Error("no user");
+    });
+    expect(throwing.ok).toBe(false);
+    expect(throwing).toMatchObject({ ok: false, violation: { message: expect.stringContaining("TARGET_INVALID: HOME_UNRESOLVED") } });
+
+    const relative = checkTarget(target(), () => "relative/home");
+    expect(relative.ok).toBe(false);
+    expect(relative).toMatchObject({ ok: false, violation: { message: expect.stringContaining("TARGET_INVALID: HOME_UNRESOLVED") } });
+  });
+
+  it("refuses a descendant of a symlinked canonical ~/.dsh with zero process calls", async () => {
+    const account = directory("dsh-account-");
     const external = join(directory("dsh-external-"), "dsh");
     const nested = join(external, "profiles", "x");
     mkdirSync(nested, { recursive: true });
-    const fakeHome = directory("dsh-fake-home-");
-    symlinkSync(external, join(fakeHome, ".dsh"));
+    symlinkSync(external, join(account, ".dsh"));
     const alias = join(directory("dsh-alias-"), "nested");
     symlinkSync(nested, alias);
     const calls: Call[] = [];
 
-    await withFakeHome(fakeHome, async () => {
-      for (const dshHome of [nested, alias]) {
-        const report = await assertDsh(target({ dshHome }), { run: fakeRun(calls) });
-        expect(report.violations[0]).toMatchObject({ kind: "launch", code: "EXECUTABLE_MISSING", message: expect.stringContaining("FORBIDDEN_DSH_HOME") });
-        expect(existsSync(join(dshHome, "profiles"))).toBe(false);
-      }
-    });
+    for (const dshHome of [nested, alias]) {
+      const checked = checkTarget(target({ dshHome }), () => account);
+      expect(checked.ok).toBe(false);
+      expect(checked).toMatchObject({ ok: false, violation: { message: expect.stringContaining("FORBIDDEN_DSH_HOME") } });
+      expect(existsSync(join(dshHome, "profiles"))).toBe(false);
+    }
 
     expect(calls).toEqual([]);
   });
 
   it("refuses a symlink alias of the real home without starting a process", async () => {
     const alias = join(directory("dsh-alias-"), "home");
-    symlinkSync(homedir(), alias);
+    symlinkSync(snapshot.accountHome(), alias);
     const calls: Call[] = [];
 
     const report = await assertDsh(target({ dshHome: alias }), { run: fakeRun(calls) });
 
     expect(report.violations[0]).toMatchObject({
       kind: "launch",
-      code: "EXECUTABLE_MISSING",
+      code: "TARGET_INVALID",
       message: expect.stringContaining("FORBIDDEN_DSH_HOME"),
     });
-    expect(calls).toEqual([]);
-  });
-
-  it("fails closed when the real home cannot be canonicalized", async () => {
-    const missing = join(directory("dsh-missing-home-"), "missing");
-    const calls: Call[] = [];
-
-    await withFakeHome(missing, async () => {
-      const report = await assertDsh(target(), { run: fakeRun(calls) });
-      expect(report.violations[0]).toMatchObject({
-        kind: "launch",
-        code: "EXECUTABLE_MISSING",
-        message: expect.stringContaining("cannot canonicalize"),
-      });
-    });
-
     expect(calls).toEqual([]);
   });
 
@@ -286,6 +370,75 @@ describe("assertDsh", () => {
     expect(report.ok).toBe(true);
     expect(report.profiles).toEqual([{ id: "console", ok: true }]);
     expect(existsSync(join(home, "profiles", "factory-console", "package.json"))).toBe(true);
+  });
+
+  it("accepts an absent console profiles directory and creates it inside the home", async () => {
+    const home = directory("dsh-guard-");
+
+    const report = await assertDsh(target({}, home), { profiles: ["console"], run: fakeRun([]) });
+
+    expect(report.ok).toBe(true);
+    expect(existsSync(join(home, "profiles"))).toBe(true);
+  });
+
+  it("refuses a profiles destination that resolves outside the home", async () => {
+    const home = directory("dsh-guard-");
+    const canonicalHome = realpathSync(home);
+    const outside = directory("dsh-outside-");
+    symlinkSync(outside, join(home, "profiles"));
+    const calls: Call[] = [];
+
+    const report = await assertDsh(target({}, home), { profiles: ["console"], run: fakeRun(calls) });
+
+    expect(report.violations).toEqual([
+      {
+        kind: "launch",
+        stage: "version",
+        code: "TARGET_INVALID",
+        message: expect.stringContaining(`PROFILE_DESTINATION_OUTSIDE_HOME: ${join(canonicalHome, "profiles")} resolves to`),
+      },
+    ]);
+    expect(calls).toEqual([]);
+    expect(existsSync(join(outside, "factory-console"))).toBe(false);
+  });
+
+  it("refuses a console profile destination that resolves outside the home", async () => {
+    const home = directory("dsh-guard-");
+    const canonicalHome = realpathSync(home);
+    const outside = directory("dsh-outside-");
+    mkdirSync(join(home, "profiles"));
+    symlinkSync(outside, join(home, "profiles", "factory-console"));
+    const calls: Call[] = [];
+
+    const report = await assertDsh(target({}, home), { profiles: ["console"], run: fakeRun(calls) });
+
+    expect(report.violations[0]).toMatchObject({
+      kind: "launch",
+      stage: "version",
+      code: "TARGET_INVALID",
+      message: expect.stringContaining(`PROFILE_DESTINATION_OUTSIDE_HOME: ${join(canonicalHome, "profiles", "factory-console")} resolves to`),
+    });
+    expect(calls).toEqual([]);
+    expect(existsSync(join(outside, "factory-console"))).toBe(false);
+  });
+
+  it("reports a failed console copy as TARGET_INVALID while the other profiles still dump", async () => {
+    const home = directory("dsh-guard-");
+    mkdirSync(join(home, "profiles"));
+    writeFileSync(join(home, "profiles", "factory-console"), "blocked");
+    const calls: Call[] = [];
+
+    const report = await assertDsh(target({}, home), { run: fakeRun(calls) });
+
+    expect(report.profiles).toEqual([
+      { id: "headless", ok: true },
+      { id: "sdk", ok: true },
+      { id: "console", ok: false },
+    ]);
+    expect(report.violations).toEqual([
+      { kind: "launch", stage: "dump", profile: "console", code: "TARGET_INVALID", message: expect.stringContaining("TARGET_INVALID") },
+    ]);
+    expect(calls.map((call) => call.stage)).toEqual(["version", "dump", "dump"]);
   });
 
   it("returns BASELINE boundary violations before starting a process", async () => {
@@ -308,6 +461,131 @@ describe("assertDsh", () => {
       vi.doUnmock("./snapshot.ts");
       vi.resetModules();
     }
+  });
+});
+
+describe("output redaction", () => {
+  const sk = `sk-${"A".repeat(24)}`;
+  const bearer = `Bearer ${"b".repeat(24)}`;
+  const token = randomBytes(32).toString("base64url");
+
+  it("redacts the version output and keeps the version diagnostic", async () => {
+    const run: RunDsh = async (stage) => (stage === "version" ? `0.2.3-alpha.1 ${sk}\n` : "");
+
+    const report = await assertDsh(target(), { profiles: ["headless"], run });
+
+    expect(JSON.stringify(report)).not.toContain(sk);
+    expect(report.version).toBe("0.2.3-alpha.1 [redacted]");
+    expect(JSON.stringify(report)).toContain("0.2.3-alpha.1");
+  });
+
+  it("redacts a dump value while keeping the path", async () => {
+    const dump = committedRows("headless");
+    dump.find((row) => row.id === "timer")!.name = bearer;
+
+    const report = await assertDsh(target(), { profiles: ["headless"], run: fakeRun([], { headless: dump }) });
+
+    expect(JSON.stringify(report)).not.toContain(bearer);
+    expect(JSON.stringify(report)).toContain("[timer].name");
+    expect(JSON.stringify(report)).toContain("[redacted]");
+  });
+
+  it("redacts a token-shaped row id in the path", async () => {
+    const dump = committedRows("headless");
+    dump.find((row) => row.id === "timer")!.id = token;
+
+    const report = await assertDsh(target(), { profiles: ["headless"], run: fakeRun([], { headless: dump }) });
+
+    expect(JSON.stringify(report)).not.toContain(token);
+    expect(JSON.stringify(report)).toContain("[redacted]");
+  });
+
+  it("redacts a secret-named key inside a snapshot value", async () => {
+    const dump = committedRows("headless");
+    dump.find((row) => row.id === "timer")!.config = { apiKey: "sentinel-value-0123456789" };
+
+    const report = await assertDsh(target(), { profiles: ["headless"], run: fakeRun([], { headless: dump }) });
+    const text = JSON.stringify(report);
+
+    expect(text).not.toContain("sentinel-value-0123456789");
+    expect(text).toContain("[redacted]");
+  });
+
+  it("redacts a scalar drift whose path ends in a secret-named key", async () => {
+    const dump = committedRows("headless");
+    const row = dump.find((candidate) => candidate.id === "agent-default-model")!;
+    row.config = { ...row.config, apiKey: "sentinel-value-0123456789" };
+
+    const report = await assertDsh(target(), { profiles: ["headless"], run: fakeRun([], { headless: dump }) });
+    const text = JSON.stringify(report);
+
+    expect(text).not.toContain("sentinel-value-0123456789");
+    expect(text).toContain("[agent-default-model].config.apiKey");
+    expect(text).toContain("[redacted]");
+  });
+
+  it("redacts every string under a secret-named array in a snapshot", async () => {
+    const dump = committedRows("headless");
+    const row = dump.find((candidate) => candidate.id === "agent-default-model")!;
+    row.config = { ...row.config, token: ["plain-one", "plain-two"] };
+
+    const report = await assertDsh(target(), { profiles: ["headless"], run: fakeRun([], { headless: dump }) });
+    const text = JSON.stringify(report);
+
+    expect(text).not.toContain("plain-one");
+    expect(text).not.toContain("plain-two");
+    expect(text).toContain("[redacted]");
+  });
+
+  it("refuses to approve output whose stdio was force-closed", async () => {
+    const home = directory("dsh-run-");
+    const executable = join(home, "child.js");
+    const pidFile = join(home, "escaped.pid");
+    writeFileSync(
+      executable,
+      `
+const { spawn } = require("node:child_process");
+const { writeFileSync } = require("node:fs");
+const descendant = spawn(
+  process.execPath,
+  ["-e", "setTimeout(() => process.stdout.write(' trailing'), 3000); setTimeout(() => {}, 60000)"],
+  { detached: true, stdio: "inherit" },
+);
+descendant.unref();
+writeFileSync(${JSON.stringify(pidFile)}, String(descendant.pid));
+process.stdout.write("0.2.3-alpha.3\\n");
+`,
+    );
+    try {
+      const error = await rejection(productionRun({ executable, node: process.execPath, dshHome: home })("version", ["--version"]));
+
+      expect(runError(error).code).toBe("BAD_OUTPUT");
+      expect(runError(error).message).toContain("output closed before EOF");
+    } finally {
+      const pid = Number(readFileSync(pidFile, "utf8"));
+      process.kill(pid, "SIGKILL");
+    }
+  });
+
+  it("redacts a child's stderr but keeps the diagnostic", async () => {
+    const home = directory("dsh-run-");
+    const executable = join(home, "child.js");
+    writeFileSync(executable, `process.stderr.write("boom ${sk}"); process.exit(7);`);
+
+    const error = await rejection(productionRun({ executable, node: process.execPath, dshHome: home })("version", ["--version"]));
+
+    expect(runError(error).code).toBe("EXIT_NONZERO");
+    expect(runError(error).message).toContain("boom");
+    expect(runError(error).message).not.toContain(sk);
+  });
+
+  it("redacts through the index re-export", async () => {
+    const { assertDsh: fromIndex } = await import("../index.ts");
+    const run: RunDsh = async (stage) => (stage === "version" ? `0.2.3-alpha.1 ${token}\n` : "");
+
+    const report = await fromIndex(target(), { profiles: ["headless"], run });
+
+    expect(JSON.stringify(report)).not.toContain(token);
   });
 });
 
@@ -467,7 +745,7 @@ describe("negative-control matrix", () => {
     const report = await assertDsh({ executable, dshHome: home }, { profiles: ["headless"], run: fakeRun(calls) });
 
     expect(report.violations).toEqual([
-      { kind: "launch", stage: "version", code: "EXECUTABLE_MISSING", message: `TARGET_INVALID: executable ${executable} does not exist` },
+      { kind: "launch", stage: "version", code: "TARGET_INVALID", message: `TARGET_INVALID: executable ${executable} does not exist` },
     ]);
     expect(calls).toEqual([]);
   });
@@ -579,10 +857,33 @@ describe("production run", () => {
     return { executable, node: process.execPath, dshHome: home };
   }
 
+  async function stdoutOf(promise: Promise<string | { readonly stdout: string }>): Promise<string> {
+    const result = await promise;
+    return typeof result === "string" ? result : result.stdout;
+  }
+
+  function alive(pid: number): boolean {
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  async function awaitDead(pid: number): Promise<boolean> {
+    const deadline = Date.now() + 2_000;
+    for (;;) {
+      if (!alive(pid)) return true;
+      if (Date.now() >= deadline) return false;
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+  }
+
   it("gives the child only the allowlisted environment", async () => {
     const target = script("process.stdout.write(JSON.stringify(process.env));");
 
-    const env = JSON.parse(await productionRun(target)("version", ["--version"])) as Record<string, string>;
+    const env = JSON.parse(await stdoutOf(productionRun(target)("version", ["--version"]))) as Record<string, string>;
 
     expect(env["PATH"]).toBe("/usr/bin:/bin");
     expect(env["HOME"]).toBe(target.dshHome);
@@ -607,12 +908,94 @@ describe("production run", () => {
     expect(existsSync(marker)).toBe(false);
   });
 
+  it("leaves no group behind after TIMEOUT", async () => {
+    const home = directory("dsh-run-");
+    const executable = join(home, "child.js");
+    const pidFile = join(home, "pid.txt");
+    writeFileSync(executable, `require("node:fs").writeFileSync(${JSON.stringify(pidFile)}, String(process.pid)); setInterval(() => {}, 1000);`);
+
+    const error = await rejection(productionRun({ executable, node: process.execPath, dshHome: home }, { version: 100, dump: 100 })("version", ["--version"]));
+
+    expect(runError(error).code).toBe("TIMEOUT");
+    expect(await awaitTreeGone(Number(readFileSync(pidFile, "utf8")))).toBe("gone");
+  });
+
   it("reports a nonzero exit with the child's stderr", async () => {
     const error = await rejection(productionRun(script('process.stderr.write("boom"); process.exit(3);'))("version", ["--version"]));
 
     expect(error).toBeInstanceOf(DshRunError);
     expect(runError(error).code).toBe("EXIT_NONZERO");
     expect(runError(error).message).toContain("boom");
+  });
+
+  it("maps a signal death to EXIT_NONZERO, never TIMEOUT", async () => {
+    const error = await rejection(productionRun(script('process.kill(process.pid, "SIGSEGV");'))("version", ["--version"]));
+
+    expect(runError(error).code).toBe("EXIT_NONZERO");
+    expect(runError(error).message).toContain("SIGSEGV");
+  });
+
+  it("refuses output beyond the 64 MiB bound", async () => {
+    const error = await rejection(
+      productionRun(script('process.stdout.write("x".repeat(70 * 1024 * 1024));'), { version: 30_000, dump: 30_000 })("version", ["--version"]),
+    );
+
+    expect(runError(error).code).toBe("BAD_OUTPUT");
+    expect(runError(error).message).toContain("64 MiB");
+  });
+
+  it("reaps a descendant that outlives its leader", async () => {
+    const home = directory("dsh-run-");
+    const executable = join(home, "child.js");
+    const pidFile = join(home, "descendant.pid");
+    writeFileSync(
+      executable,
+      `
+const { spawn } = require("node:child_process");
+const { writeFileSync } = require("node:fs");
+const descendant = spawn(process.execPath, ["-e", "setTimeout(() => {}, 60000)"], { stdio: "ignore" });
+descendant.unref();
+writeFileSync(${JSON.stringify(pidFile)}, String(descendant.pid));
+process.stdout.write("ok\\n");
+`,
+    );
+
+    const output = await stdoutOf(productionRun({ executable, node: process.execPath, dshHome: home })("version", ["--version"]));
+
+    expect(output).toBe("ok\n");
+    expect(await awaitDead(Number(readFileSync(pidFile, "utf8")))).toBe(true);
+  });
+
+  it("cannot see a descendant that leaves the group (documented residual)", async () => {
+    const home = directory("dsh-run-");
+    const executable = join(home, "child.js");
+    const pidFile = join(home, "descendant.pid");
+    const readyFile = join(home, "descendant.ready");
+    writeFileSync(
+      executable,
+      `
+const { spawn } = require("node:child_process");
+const { existsSync, writeFileSync } = require("node:fs");
+const descendant = spawn(
+  process.execPath,
+  ["-e", "require('node:fs').writeFileSync(process.argv[1], '1'); setTimeout(() => {}, 60000)", ${JSON.stringify(readyFile)}],
+  { detached: true, stdio: "ignore" },
+);
+descendant.unref();
+const sleeper = new Int32Array(new SharedArrayBuffer(4));
+while (!existsSync(${JSON.stringify(readyFile)})) Atomics.wait(sleeper, 0, 0, 5);
+writeFileSync(${JSON.stringify(pidFile)}, String(descendant.pid));
+process.stdout.write("ok\\n");
+`,
+    );
+
+    await stdoutOf(productionRun({ executable, node: process.execPath, dshHome: home })("version", ["--version"]));
+
+    const pid = Number(readFileSync(pidFile, "utf8"));
+    // The group boundary cannot reach a process that made its own session; the README states this limit.
+    expect(alive(pid)).toBe(true);
+    process.kill(pid, "SIGKILL");
+    expect(await awaitDead(pid)).toBe(true);
   });
 
   it("reports a missing interpreter as EXECUTABLE_MISSING", async () => {
