@@ -1,0 +1,169 @@
+import { spawn, type ChildProcess } from "node:child_process";
+import { createRequire } from "node:module";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import type { TestContext } from "vitest";
+
+const HUB_DIR = fileURLToPath(new URL("../../../packages/hub/", import.meta.url));
+/**
+ * The ready line: the port digits must be followed by a non-digit, so a chunk boundary inside the
+ * number cannot settle a truncated port.
+ */
+const READY = /hub: listening on http:\/\/127\.0\.0\.1:(\d+)\D/;
+/** Enough of a broken Hub's output to explain a failure; the rest is noise. */
+const OUTPUT_LIMIT = 8_000;
+/**
+ * How long a stopped Hub may take to exit before the fixture kills it. Same order as the server's
+ * own drain bound, so a draining Hub is never killed by its teardown.
+ */
+const STOP_GRACE_MS = 5_000;
+
+export interface Exit {
+  readonly code: number | null;
+  readonly signal: NodeJS.Signals | null;
+}
+
+/**
+ * A child the fixture owns: enough to wait for it under a bound and to explain a failure.
+ * `stopping` records that the test asked for a stop, so teardown may wait for it gracefully.
+ */
+interface Managed {
+  readonly child: ChildProcess;
+  readonly pid: number;
+  /** Settles once the process is gone; `stop()` only sends the signal. */
+  readonly exited: Promise<Exit>;
+  /** Everything the Hub printed so far, truncated. */
+  output(): string;
+}
+
+export interface SpawnedHub extends Managed {
+  readonly port: number;
+  stop(signal?: NodeJS.Signals): void;
+}
+
+interface Tracked extends Managed {
+  stopping: boolean;
+}
+
+/** Children started in this file, checked by `cleanupHubs` after every test. */
+const tracked: Tracked[] = [];
+
+/** The `MSTAR_HUB_PORT` of the ready line, once that line is complete. */
+export function readinessPort(output: string): number | undefined {
+  const match = READY.exec(output);
+  return match === null ? undefined : Number(match[1]);
+}
+
+/** The real `vite-node` bin, never the `.bin` shim: the spawned pid must be the Hub itself. */
+function viteNodeBin(): string {
+  const fromHub = createRequire(join(HUB_DIR, "package.json"));
+  return join(dirname(fromHub.resolve("vite-node/package.json")), "vite-node.mjs");
+}
+
+/**
+ * The spawned driver: the same `vite-node --script src/dev.ts` that `pnpm dev` runs, so the real
+ * entry (`openLeaseDb` → `startServer` → `installShutdown`) is what the test kills and restarts.
+ *
+ * `options.path` replaces `PATH`, which is how the `GET /env` case runs without a toolchain.
+ */
+export async function startHub(
+  stateDir: string,
+  options: { readonly path?: string } = {},
+): Promise<SpawnedHub> {
+  const child = spawn(process.execPath, [viteNodeBin(), "--script", "src/dev.ts"], {
+    cwd: HUB_DIR,
+    env: {
+      ...process.env,
+      MSTAR_HUB_STATE_DIR: stateDir,
+      MSTAR_HUB_PORT: "0",
+      ...(options.path === undefined ? {} : { PATH: options.path }),
+    },
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  const pid = child.pid;
+  if (pid === undefined) throw new Error("hub: spawn returned no pid");
+
+  let out = "";
+  const append = (text: string): void => {
+    if (out.length < OUTPUT_LIMIT) out += text;
+  };
+  // `Promise.withResolvers` is es2024; this workspace targets es2023.
+  const exited = new Promise<Exit>((resolve) => {
+    child.once("exit", (code, signal) => resolve({ code, signal }));
+  });
+  const entry: Tracked = { child, pid, exited, output: () => out, stopping: false };
+  // Tracked before readiness is awaited, so a child that never listens is still reaped by cleanup.
+  tracked.push(entry);
+
+  // Readiness is scanned from this file's own stdout buffer only: a full diagnostics buffer must
+  // not hide the ready line, and stderr can never supply a port.
+  let stdout = "";
+  let resolved = false;
+  const port = await new Promise<number>((resolve, reject) => {
+    child.stdout!.setEncoding("utf8").on("data", (chunk: string) => {
+      append(chunk);
+      if (resolved) return;
+      stdout += chunk;
+      const announced = readinessPort(stdout);
+      if (announced === undefined) return;
+      resolved = true;
+      resolve(announced);
+    });
+    child.stderr!.setEncoding("utf8").on("data", append);
+    child.once("error", reject);
+    // A Hub that dies before listening fails the start with its own output, not a test timeout.
+    void exited.then((gone) =>
+      reject(new Error(`hub exited before listening (${gone.code ?? gone.signal}):\n${out}`)),
+    );
+  });
+
+  return {
+    child,
+    pid,
+    port,
+    exited,
+    stop: (signal: NodeJS.Signals = "SIGTERM") => {
+      entry.stopping = true;
+      child.kill(signal);
+    },
+    output: () => out,
+  };
+}
+
+/** Resolves `true` when `settled` finishes within `ms`; the timer is always cleared. */
+async function settledWithin(settled: Promise<unknown>, ms: number): Promise<boolean> {
+  let timer: NodeJS.Timeout | undefined;
+  const deadline = new Promise<boolean>((resolve) => {
+    timer = setTimeout(resolve, ms, false);
+  });
+  try {
+    return await Promise.race([settled.then(() => true), deadline]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
+ * The file's `afterEach`: a child the test asked to stop gets `STOP_GRACE_MS` to exit; anything
+ * still running is a leak — killed, awaited, and failed. Killing here rather than awaiting an
+ * unbounded exit is what keeps a stuck Hub from hanging the hook with its root still on disk.
+ * Output is printed for a failed test too, so a red run explains itself.
+ */
+export async function cleanupHubs(context: TestContext): Promise<void> {
+  const started = tracked.splice(0);
+  const leaked: Tracked[] = [];
+  for (const hub of started) {
+    if (hub.child.exitCode !== null || hub.child.signalCode !== null) continue;
+    if (hub.stopping && (await settledWithin(hub.exited, STOP_GRACE_MS))) continue;
+    hub.child.kill("SIGKILL");
+    await hub.exited;
+    leaked.push(hub);
+  }
+  if (context.task.result?.state === "fail" || leaked.length > 0) {
+    for (const hub of started) console.error(`--- hub ${hub.child.pid} ---\n${hub.output()}`);
+  }
+  if (leaked.length > 0) {
+    const pids = leaked.map((hub) => hub.child.pid).join(", ");
+    throw new Error(`hub process(es) still running after the test: ${pids}`);
+  }
+}

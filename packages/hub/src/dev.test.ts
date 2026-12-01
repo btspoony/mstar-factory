@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { openLeaseDb, type LeaseDb } from "@mstar-factory/node/src/workspace/lease.js";
 import { createBus } from "./bus.js";
-import { installShutdown, stop } from "./dev.js";
+import { installShutdown, portFromEnv, stop } from "./dev.js";
 import { startServer, type ServerHandle } from "./server.js";
 import { createStore } from "./store.js";
 
@@ -72,6 +72,21 @@ async function openServer(db: LeaseDb): Promise<ServerHandle> {
   servers.push(server);
   return server;
 }
+
+describe("hub dev port", () => {
+  it("takes MSTAR_HUB_PORT, defaulting to 4270 and allowing 0 for the OS", () => {
+    expect(portFromEnv(undefined)).toBe(4270);
+    expect(portFromEnv("0")).toBe(0);
+    expect(portFromEnv("4270")).toBe(4270);
+    expect(portFromEnv("65535")).toBe(65_535);
+  });
+
+  it("refuses anything that is not a port instead of binding another one", () => {
+    for (const value of ["", "abc", "-1", "1.5", "65536", "0x10", "4270 "]) {
+      expect(() => portFromEnv(value)).toThrow(/^HUB_PORT_INVALID: /);
+    }
+  });
+});
 
 describe("hub dev shutdown", () => {
   it("closes the listener and the lease handle when nothing is pending", async () => {

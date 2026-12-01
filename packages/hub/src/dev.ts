@@ -5,7 +5,23 @@ import { isEntryPoint } from "./cli.js";
 import { startServer, type ServerHandle } from "./server.js";
 import { createStore } from "./store.js";
 
-const PORT = 4270;
+const DEFAULT_PORT = 4270;
+const MAX_PORT = 65_535;
+
+/**
+ * `MSTAR_HUB_PORT`: an integer `0..65535`, default 4270. `0` asks the OS for a free port, which is
+ * what lets e2e files run in parallel; anything else is a named startup error, never a silent move.
+ */
+export function portFromEnv(value: string | undefined): number {
+  if (value === undefined) return DEFAULT_PORT;
+  const port = Number(value);
+  if (!/^\d+$/.test(value) || port > MAX_PORT) {
+    throw new Error(
+      `HUB_PORT_INVALID: MSTAR_HUB_PORT must be an integer 0..${MAX_PORT}, got ${JSON.stringify(value)}`,
+    );
+  }
+  return port;
+}
 
 /** One shutdown per server: a later caller joins it, and `force` upgrades it in place. */
 const shutdowns = new WeakMap<object, Promise<boolean>>();
@@ -113,7 +129,7 @@ async function main(): Promise<void> {
   let server: ServerHandle;
   try {
     server = await startServer({
-      port: PORT,
+      port: portFromEnv(process.env.MSTAR_HUB_PORT),
       deps: { store: createStore(), bus: createBus(), db, slotCap: 4, ttlMs: 60_000 },
     });
   } catch (cause) {
