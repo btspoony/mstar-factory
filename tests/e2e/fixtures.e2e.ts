@@ -2,7 +2,14 @@ import { mkdtempSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { cleanupHubs, readinessPort, startHub } from "./fixtures/process.js";
+import { generateToken } from "../../packages/hub/src/token.js";
+import {
+  OUTPUT_LIMIT,
+  cleanupHubs,
+  createCapture,
+  readinessPort,
+  startHub,
+} from "./fixtures/process.js";
 import { makeRepo } from "./fixtures/repo.js";
 
 /**
@@ -24,6 +31,40 @@ describe("fixtures", () => {
     expect(readinessPort(line.slice(0, insideDigits))).toBeUndefined();
     expect(readinessPort(line.slice(0, line.indexOf(" (")))).toBeUndefined();
     expect(readinessPort(line)).toBe(43_125);
+  });
+
+  // QC fix5: detection reads every chunk, so the evidence limit and chunk boundaries cannot hide
+  // a bearer a Hub printed.
+  it("detects a bearer across a chunk boundary and after the evidence limit", () => {
+    const token = generateToken();
+
+    // One shape, two chunks: the tail of the previous chunk is scanned with the new one.
+    const split = createCapture(8);
+    split.push(`hub: ${token.slice(0, 20)}`);
+    split.push(`${token.slice(20)} end\n`);
+    expect(split.leaksBearer()).toBe(true);
+
+    // The `Bearer ` form splits too, right after the prefix.
+    const bearerSplit = createCapture(4);
+    bearerSplit.push("hub: Bearer ");
+    bearerSplit.push(`${token} \n`);
+    expect(bearerSplit.leaksBearer()).toBe(true);
+
+    // The evidence buffer stops at the limit; detection keeps reading what it never kept.
+    const late = createCapture(OUTPUT_LIMIT);
+    // Plain words: no 43-character run here, so only the late bearer can set the detector.
+    late.push("noise ".repeat(1_400));
+    expect(late.leaksBearer()).toBe(false);
+    late.push(`\nhub: listening on http://127.0.0.1:4270 (state Bearer ${token})\n`);
+    expect(late.leaksBearer()).toBe(true);
+    expect(late.output().includes(token)).toBe(false);
+    expect(late.output().startsWith("noise")).toBe(true);
+
+    // Noise alone is not a leak, and the evidence still reads.
+    const clean = createCapture(8);
+    clean.push("hub: listening on http://127.0.0.1:4270\n");
+    expect(clean.leaksBearer()).toBe(false);
+    expect(clean.output()).toContain("hub: listening");
   });
 
   // QC1/QC2/QC3 F-001: setup cannot return a handle, so it must release the root itself.

@@ -12,7 +12,7 @@ const HUB_DIR = fileURLToPath(new URL("../../../packages/hub/", import.meta.url)
  */
 const READY = /hub: listening on http:\/\/127\.0\.0\.1:(\d+)\D/;
 /** Enough of a broken Hub's output to explain a failure; the rest is noise. */
-const OUTPUT_LIMIT = 8_000;
+export const OUTPUT_LIMIT = 8_000;
 /**
  * How long a stopped Hub may take to exit before the fixture kills it. Strictly above the server's
  * 5 s `CLOSE_DRAIN_TIMEOUT_MS` (`packages/hub/src/server.ts`): at equality a Hub that drains for
@@ -37,6 +37,41 @@ function redact(text: string): string {
   return text.replace(SECRET, "<redacted>");
 }
 
+/**
+ * A shape needs at most its length minus one character of overlap: 42 covers the 43-character
+ * form, and it is more than the `Bearer ` prefix the other form looks behind.
+ */
+const SHAPE_OVERLAP = 42;
+
+export interface Capture {
+  /** Every chunk reaches the detector, whether or not it still fits in the evidence buffer. */
+  push(chunk: string): void;
+  /** The captured evidence: the first `limit` characters, bearer-shaped values redacted. */
+  output(): string;
+  /** Did any chunk, at any point, carry a bearer-shaped value? Boolean only, never the text. */
+  leaksBearer(): boolean;
+}
+
+/**
+ * Captured child output. The evidence buffer is bounded so a noisy Hub cannot flood a report, but
+ * leak detection is streaming: it reads every chunk and keeps the last `SHAPE_OVERLAP` characters,
+ * so a bearer printed after the buffer fills, or split across two chunks, is still caught.
+ */
+export function createCapture(limit: number): Capture {
+  let evidence = "";
+  let tail = "";
+  let leaked = false;
+  return {
+    push: (chunk: string): void => {
+      if (LEAK.test(tail + chunk)) leaked = true;
+      tail = `${tail}${chunk}`.slice(-SHAPE_OVERLAP);
+      if (evidence.length < limit) evidence += chunk;
+    },
+    output: () => redact(evidence),
+    leaksBearer: () => leaked,
+  };
+}
+
 export interface Exit {
   readonly code: number | null;
   readonly signal: NodeJS.Signals | null;
@@ -54,8 +89,9 @@ interface Managed {
   /** Everything the Hub printed so far, truncated, with bearer-shaped values redacted. */
   output(): string;
   /**
-   * Did the raw capture hold a bearer-shaped value? Boolean only, and read from the unredacted
-   * buffer: a leak check must neither inspect sanitized text nor be able to print what it found.
+   * Did any chunk of the raw stream hold a bearer-shaped value? Streaming: text past the evidence
+   * limit and a shape split across two chunks both count. Boolean only, so a leak check can never
+   * print what it found.
    */
   leaksBearer(): boolean;
 }
@@ -118,18 +154,15 @@ export async function startHub(
   const pid = child.pid;
   if (pid === undefined) throw new Error("hub: spawn returned no pid");
 
-  let out = "";
-  const append = (text: string): void => {
-    if (out.length < OUTPUT_LIMIT) out += text;
-  };
+  const capture = createCapture(OUTPUT_LIMIT);
+  const append = (text: string): void => capture.push(text);
   // `Promise.withResolvers` is es2024; this workspace targets es2023.
   const exited = new Promise<Exit>((resolve) => {
     child.once("exit", (code, signal) => resolve({ code, signal }));
   });
   // One accessor pair for both the returned hub and the tracked entry: `cleanupHubs` prints the
   // entry, so a second raw accessor here is exactly the disclosure this fixture must not have.
-  const output = (): string => redact(out);
-  const leaksBearer = (): boolean => LEAK.test(out);
+  const { output, leaksBearer } = capture;
   const entry: Tracked = { child, pid, exited, output, leaksBearer, stopping: false };
   // Tracked before readiness is awaited, so a child that never listens is still reaped by cleanup.
   tracked.push(entry);
@@ -153,7 +186,7 @@ export async function startHub(
     // A Hub that dies before listening fails the start with its own output, not a test timeout.
     // The message is what a failing assertion formats, so the bearer is already gone from it.
     void exited.then((gone) =>
-      reject(new Error(redact(`hub exited before listening (${gone.code ?? gone.signal}):\n${out}`))),
+      reject(new Error(`hub exited before listening (${gone.code ?? gone.signal}):\n${capture.output()}`)),
     );
   });
 
