@@ -33,36 +33,46 @@ describe("fixtures", () => {
     expect(readinessPort(line)).toBe(43_125);
   });
 
-  // QC fix5: detection reads every chunk, so the evidence limit and chunk boundaries cannot hide
-  // a bearer a Hub printed.
-  it("detects a bearer across a chunk boundary and after the evidence limit", () => {
+  // QC fix6: detection and redaction are per stream, so one pipe cannot break the other's shape.
+  it("detects a bearer across chunks, across interleaved streams, and after the limit", () => {
     const token = generateToken();
 
-    // One shape, two chunks: the tail of the previous chunk is scanned with the new one.
+    // One shape, two chunks of the same pipe.
     const split = createCapture(8);
-    split.push(`hub: ${token.slice(0, 20)}`);
-    split.push(`${token.slice(20)} end\n`);
+    split.push("stdout", `hub: ${token.slice(0, 20)}`);
+    split.push("stdout", `${token.slice(20)} end\n`);
     expect(split.leaksBearer()).toBe(true);
 
-    // The `Bearer ` form splits too, right after the prefix.
-    const bearerSplit = createCapture(4);
-    bearerSplit.push("hub: Bearer ");
-    bearerSplit.push(`${token} \n`);
-    expect(bearerSplit.leaksBearer()).toBe(true);
+    // The `Bearer ` form alone, with a credential too short for the 43-character alternative.
+    const short = createCapture(64);
+    short.push("stdout", "hub: Bearer ");
+    short.push("stdout", "abc\n");
+    expect(short.leaksBearer()).toBe(true);
+    expect(short.output()).toContain("Bearer <redacted>");
+
+    // Interleaved: a stderr chunk must not evict stdout's overlap, and stdout's evidence stays one
+    // piece, so the split token is still detected and neither half is ever printed.
+    const interleaved = createCapture(OUTPUT_LIMIT);
+    interleaved.push("stdout", `hub: ${token.slice(0, 20)}`);
+    interleaved.push("stderr", "warning: disk\n");
+    interleaved.push("stdout", `${token.slice(20)} end\n`);
+    expect(interleaved.leaksBearer()).toBe(true);
+    expect(interleaved.output().includes(token.slice(0, 20))).toBe(false);
+    expect(interleaved.output().includes(token.slice(20))).toBe(false);
+    expect(interleaved.output()).toContain("warning: disk");
 
     // The evidence buffer stops at the limit; detection keeps reading what it never kept.
     const late = createCapture(OUTPUT_LIMIT);
-    // Plain words: no 43-character run here, so only the late bearer can set the detector.
-    late.push("noise ".repeat(1_400));
+    late.push("stdout", "noise ".repeat(1_400));
     expect(late.leaksBearer()).toBe(false);
-    late.push(`\nhub: listening on http://127.0.0.1:4270 (state Bearer ${token})\n`);
+    late.push("stdout", `\nhub: listening on http://127.0.0.1:4270 (state Bearer ${token})\n`);
     expect(late.leaksBearer()).toBe(true);
     expect(late.output().includes(token)).toBe(false);
     expect(late.output().startsWith("noise")).toBe(true);
 
     // Noise alone is not a leak, and the evidence still reads.
     const clean = createCapture(8);
-    clean.push("hub: listening on http://127.0.0.1:4270\n");
+    clean.push("stdout", "hub: listening on http://127.0.0.1:4270\n");
     expect(clean.leaksBearer()).toBe(false);
     expect(clean.output()).toContain("hub: listening");
   });

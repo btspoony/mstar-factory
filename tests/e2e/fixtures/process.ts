@@ -43,31 +43,49 @@ function redact(text: string): string {
  */
 const SHAPE_OVERLAP = 42;
 
+export type Stream = "stdout" | "stderr";
+
+interface StreamCapture {
+  /** The last `SHAPE_OVERLAP` characters of this stream, so a shape split across chunks matches. */
+  tail: string;
+  /** This stream's evidence: the first `limit` characters it printed. */
+  text: string;
+}
+
 export interface Capture {
-  /** Every chunk reaches the detector, whether or not it still fits in the evidence buffer. */
-  push(chunk: string): void;
-  /** The captured evidence: the first `limit` characters, bearer-shaped values redacted. */
+  /** Every chunk reaches its own stream's detector, whether or not it fits in the evidence. */
+  push(stream: Stream, chunk: string): void;
+  /** Both streams' evidence, each redacted on its own so the other pipe cannot split a shape. */
   output(): string;
-  /** Did any chunk, at any point, carry a bearer-shaped value? Boolean only, never the text. */
+  /** Did any chunk, on either stream, carry a bearer-shaped value? Boolean only, never the text. */
   leaksBearer(): boolean;
 }
 
 /**
- * Captured child output. The evidence buffer is bounded so a noisy Hub cannot flood a report, but
- * leak detection is streaming: it reads every chunk and keeps the last `SHAPE_OVERLAP` characters,
- * so a bearer printed after the buffer fills, or split across two chunks, is still caught.
+ * Captured child output. Detection and redaction are per stream: one pipe's overlap never evicts
+ * the other's, and each stream's evidence stays contiguous, so a shape split across two chunks of
+ * the same pipe is still one shape here even when the other pipe printed between them. The
+ * evidence is bounded per stream so a noisy Hub cannot flood a report; detection reads every chunk,
+ * so a bearer printed after that bound, or split across chunks, is still caught.
  */
 export function createCapture(limit: number): Capture {
-  let evidence = "";
-  let tail = "";
+  const streams: Record<Stream, StreamCapture> = {
+    stdout: { tail: "", text: "" },
+    stderr: { tail: "", text: "" },
+  };
   let leaked = false;
   return {
-    push: (chunk: string): void => {
-      if (LEAK.test(tail + chunk)) leaked = true;
-      tail = `${tail}${chunk}`.slice(-SHAPE_OVERLAP);
-      if (evidence.length < limit) evidence += chunk;
+    push: (stream, chunk) => {
+      const state = streams[stream];
+      if (LEAK.test(state.tail + chunk)) leaked = true;
+      state.tail = `${state.tail}${chunk}`.slice(-SHAPE_OVERLAP);
+      if (state.text.length < limit) state.text += chunk;
     },
-    output: () => redact(evidence),
+    output: () =>
+      [streams.stdout.text, streams.stderr.text]
+        .map(redact)
+        .filter((text) => text !== "")
+        .join("\n"),
     leaksBearer: () => leaked,
   };
 }
@@ -86,7 +104,7 @@ interface Managed {
   readonly pid: number;
   /** Settles once the process is gone; `stop()` only sends the signal. */
   readonly exited: Promise<Exit>;
-  /** Everything the Hub printed so far, truncated, with bearer-shaped values redacted. */
+  /** Both streams' evidence so far, truncated per stream, with bearer-shaped values redacted. */
   output(): string;
   /**
    * Did any chunk of the raw stream hold a bearer-shaped value? Streaming: text past the evidence
@@ -155,7 +173,7 @@ export async function startHub(
   if (pid === undefined) throw new Error("hub: spawn returned no pid");
 
   const capture = createCapture(OUTPUT_LIMIT);
-  const append = (text: string): void => capture.push(text);
+  const append = (stream: Stream, chunk: string): void => capture.push(stream, chunk);
   // `Promise.withResolvers` is es2024; this workspace targets es2023.
   const exited = new Promise<Exit>((resolve) => {
     child.once("exit", (code, signal) => resolve({ code, signal }));
@@ -173,7 +191,7 @@ export async function startHub(
   let resolved = false;
   const port = await new Promise<number>((resolve, reject) => {
     child.stdout!.setEncoding("utf8").on("data", (chunk: string) => {
-      append(chunk);
+      append("stdout", chunk);
       if (resolved) return;
       stdout += chunk;
       const announced = readinessPort(stdout);
@@ -181,7 +199,7 @@ export async function startHub(
       resolved = true;
       resolve(announced);
     });
-    child.stderr!.setEncoding("utf8").on("data", append);
+    child.stderr!.setEncoding("utf8").on("data", (chunk: string) => append("stderr", chunk));
     child.once("error", reject);
     // A Hub that dies before listening fails the start with its own output, not a test timeout.
     // The message is what a failing assertion formats, so the bearer is already gone from it.
