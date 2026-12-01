@@ -29,6 +29,7 @@ export interface TokenIo {
   /** Failure seams: the real call unless a test replaces it. */
   readonly write?: (fd: number, text: string) => void;
   readonly fsync?: (fd: number) => void;
+  readonly close?: (fd: number) => void;
   readonly rename?: (from: string, to: string) => void;
   readonly unlink?: (path: string) => void;
 }
@@ -43,13 +44,14 @@ export function publishToken(dir: string, token: string, io: TokenIo = {}): void
   const record = io.record ?? (() => undefined);
   const write = io.write ?? ((fd: number, text: string): void => void writeSync(fd, text));
   const fsync = io.fsync ?? fsyncSync;
+  const close = io.close ?? closeSync;
   const rename = io.rename ?? renameSync;
   const unlink = io.unlink ?? unlinkSync;
   const staging = join(dir, `${TOKEN_FILE}.new-${process.pid}`);
   const target = join(dir, TOKEN_FILE);
   // This pid's own residue from an interrupted start; no other writer's file is touched.
   rmSync(staging, { force: true });
-  const fd = openSync(staging, "wx", 0o600);
+  let fd: number | undefined = openSync(staging, "wx", 0o600);
   record("open");
   try {
     fchmodSync(fd, 0o600);
@@ -58,29 +60,25 @@ export function publishToken(dir: string, token: string, io: TokenIo = {}): void
     record("write");
     fsync(fd);
     record("fsync");
+    close(fd);
+    fd = undefined;
+    record("close");
+    rename(staging, target);
+    record("rename");
   } catch (cause) {
-    try {
-      closeSync(fd);
-    } catch {
-      // The fd is already unusable; the staging path below is what teardown needs.
+    // Any failure before the rename, a failed close included, leaves the new bearer in the
+    // staging file: remove it and rethrow the original cause rather than a cleanup error.
+    if (fd !== undefined) {
+      try {
+        close(fd);
+      } catch {
+        // The descriptor is already unusable; the staging path below is what teardown needs.
+      }
     }
     try {
       unlink(staging);
     } catch {
       // Best effort: the rename never ran, so `hub.token` still holds the old bytes either way.
-    }
-    throw cause;
-  }
-  closeSync(fd);
-  record("close");
-  try {
-    rename(staging, target);
-    record("rename");
-  } catch (cause) {
-    try {
-      unlink(staging);
-    } catch {
-      // Best effort, same reason as above.
     }
     throw cause;
   }

@@ -126,6 +126,27 @@ describe("hub token", () => {
     expect(existsSync(staging(dir))).toBe(false);
   });
 
+  it("removes the staging file and rethrows when close fails after the token was written", async () => {
+    const dir = await tempDir();
+    await writeFile(join(dir, "hub.token"), "stale-token\n");
+    const failure = new Error("close failed");
+    let thrown: unknown;
+
+    try {
+      publishToken(dir, generateToken(), {
+        close: () => {
+          throw failure;
+        },
+      });
+    } catch (cause) {
+      thrown = cause;
+    }
+
+    expect(thrown).toBe(failure);
+    expect(readToken(dir) === "stale-token").toBe(true);
+    expect(existsSync(staging(dir))).toBe(false);
+  });
+
   it("reads the token trimmed, and nothing when it is absent or empty", async () => {
     const dir = await tempDir();
     expect(readToken(dir)).toBeUndefined();

@@ -163,6 +163,7 @@ async function subscribe(port: number, token: string): Promise<ClientSocket> {
  */
 function firstFactoryCreated(socket: ClientSocket): Promise<Frame> {
   return new Promise((settle, fail) => {
+    const malformed = "summary socket received a malformed frame";
     const finish = (error: Error | undefined, frame?: Frame): void => {
       clearTimeout(timer);
       socket.off("message", onMessage);
@@ -171,7 +172,24 @@ function firstFactoryCreated(socket: ClientSocket): Promise<Frame> {
       else fail(error);
     };
     const onMessage = (data: unknown): void => {
-      const frame = JSON.parse(String(data)) as Frame;
+      let frame: Frame;
+      try {
+        const parsed: unknown = JSON.parse(String(data));
+        if (
+          typeof parsed !== "object" ||
+          parsed === null ||
+          typeof (parsed as { seq?: unknown }).seq !== "number" ||
+          typeof (parsed as { event?: { type?: unknown } }).event?.type !== "string"
+        ) {
+          finish(new Error(malformed));
+          return;
+        }
+        frame = parsed as Frame;
+      } catch {
+        // The parse error quotes the received bytes; only the fixed text may leave this wait.
+        finish(new Error(malformed));
+        return;
+      }
       if (frame.event.type === "factory.created") finish(undefined, frame);
     };
     const onClose = (): void => finish(new Error("summary socket closed before a factory.created frame"));
@@ -279,6 +297,32 @@ describe("raw byte leak seams", () => {
         "summary socket closed before a factory.created frame",
       );
       expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("fails a summary wait on a malformed frame with a body-free diagnostic and no timer left", async () => {
+    vi.useFakeTimers();
+    try {
+      for (const payload of [
+        "not json: summary-frame-sentinel",
+        JSON.stringify({ seq: 1, event: null }),
+        JSON.stringify({ event: { type: "factory.created" } }),
+        JSON.stringify({ seq: 2, event: { type: 7 } }),
+      ]) {
+        const socket = new EventEmitter() as unknown as ClientSocket;
+        const waiting = firstFactoryCreated(socket);
+
+        (socket as unknown as EventEmitter).emit("message", payload);
+
+        expect(await rejectionOf(() => waiting)).toBe(
+          "summary socket received a malformed frame",
+        );
+        expect((socket as unknown as EventEmitter).listenerCount("message")).toBe(0);
+        expect((socket as unknown as EventEmitter).listenerCount("close")).toBe(0);
+        expect(vi.getTimerCount()).toBe(0);
+      }
     } finally {
       vi.useRealTimers();
     }
