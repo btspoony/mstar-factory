@@ -7,7 +7,7 @@
   "scripts": {
     "dev": "pnpm --filter @mstar-factory/hub dev",
     "dev:desktop": "pnpm --filter @mstar-factory/desktop dev",
-    "e2e": "vitest run --config vitest.e2e.config.ts --passWithNoTests",
+    "e2e": "vitest run --config vitest.e2e.config.ts",
     "typecheck": "pnpm -r typecheck && tsc --noEmit -p tests/e2e",
     "test": "pnpm -r test",
     "lint": "oxlint packages apps tests"

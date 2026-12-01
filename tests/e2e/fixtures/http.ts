@@ -49,6 +49,11 @@ export function request(
 }
 
 export interface SlowPost {
+  /**
+   * Resolves once the server has parsed the headers and dispatched the request; await it before
+   * signaling the Hub so the drain sees this request rather than racing the signal.
+   */
+  readonly received: Promise<void>;
   /** The server's answer; rejects with the socket error when the connection dies. */
   readonly response: Promise<Response>;
   /** Sends the rest of the body; nothing can answer until this runs. */
@@ -58,11 +63,19 @@ export interface SlowPost {
 /**
  * Headers plus half a body, left in flight: chunked encoding means the Hub sees no end until
  * `end()` writes the rest — the request the shutdown group drains.
+ *
+ * `Expect: 100-continue` is the receipt signal: the Hub answers `100 Continue` only after it has
+ * parsed the headers and dispatched the request, so `received` resolves after that dispatch.
  */
 export function slowPost(base: string, path: string, chunk: string): SlowPost {
   const req = httpRequest(new URL(path, base), {
     method: "POST",
-    headers: { "content-type": "application/json" },
+    headers: { "content-type": "application/json", expect: "100-continue" },
+  });
+  // `Promise.withResolvers` is es2024; the workspace targets es2023.
+  const received = new Promise<void>((resolve, reject) => {
+    req.on("continue", () => resolve());
+    req.on("error", reject);
   });
   const response = new Promise<Response>((resolve, reject) => {
     req.on("error", reject);
@@ -71,7 +84,8 @@ export function slowPost(base: string, path: string, chunk: string): SlowPost {
     });
   });
   // The forced-stop test never awaits the body it resets; that must not surface as unhandled.
+  void received.catch(() => undefined);
   void response.catch(() => undefined);
   req.write(chunk);
-  return { response, end: (rest) => req.end(rest) };
+  return { received, response, end: (rest) => req.end(rest) };
 }
