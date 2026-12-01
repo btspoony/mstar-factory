@@ -260,9 +260,12 @@ async function landOnFreeSlice(input: LandInput, pool: HubDeps["portPool"]): Pro
   for (let start = pool.base; start + pool.sliceSize - 1 <= MAX_PORT; start += pool.sliceSize) {
     const landed = toLanding(await landCell({ ...input, basePort: start, portCount: pool.sliceSize }));
     if (landed.ok) return landed;
+    // A busy store answers `waiting_port_slice` too, but nothing was taken: walking the pool
+    // there would just repeat the same refusal on every slice, so it is the cell's answer.
     const sliceTaken =
       landed.error.code === "LEASE_REFUSED" &&
-      landed.error.details["reason"] === "waiting_port_slice";
+      landed.error.details["reason"] === "waiting_port_slice" &&
+      landed.error.details["busy"] !== true;
     if (!sliceTaken || landed.pending !== undefined) return landed;
   }
   return {

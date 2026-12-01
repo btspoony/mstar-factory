@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { lstatSync, realpathSync, statSync } from "node:fs";
-import { rm } from "node:fs/promises";
+import { rm, readdir, readFile } from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
 import { err, ok, validSegment, type CellId, type FactoryId, type Result } from "../domain/index.js";
 
@@ -97,11 +97,23 @@ interface Registration {
   readonly branch: string | null;
 }
 
+/**
+ * Git records real paths, so a registration is only comparable once both sides are. A path that no
+ * longer exists — or whose parents are gone too — cannot be realpath'd, so the nearest existing
+ * ancestor is canonicalized and the absent suffix kept verbatim.
+ */
 function normalizePath(value: string): string {
-  try {
-    return realpathSync(value);
-  } catch {
-    return resolve(value);
+  let current = resolve(value);
+  const suffix: string[] = [];
+  for (;;) {
+    try {
+      return join(realpathSync(current), ...suffix.reverse());
+    } catch {
+      const parent = dirname(current);
+      if (parent === current) return resolve(value); // nothing on this path exists
+      suffix.push(basename(current));
+      current = parent;
+    }
   }
 }
 
@@ -139,6 +151,50 @@ async function registrationAt(repo: string, path: string): Promise<Result<Regist
     (entry) => normalizePath(entry.path) === target,
   );
   return ok(match);
+}
+
+/**
+ * This cell's own admin entry, so a missing directory can be unregistered without touching any
+ * other registration: `git worktree prune` is repository-wide and would drop unrelated stale
+ * entries (an unmounted disk's worktree, for one). The entry is found by reading each entry's
+ * recorded `gitdir`, never by guessing a directory name from the path (two paths can share a
+ * basename).
+ */
+async function adminEntryFor(repo: string, path: string): Promise<Result<string | undefined>> {
+  const common = await runGit(repo, ["rev-parse", "--git-common-dir"]);
+  if (!common.ok) {
+    return err("LANDING_FAILED", "the git directory cannot be read", {
+      reason: "worktree_list_failed",
+      exitCode: common.code,
+      stderr: common.stderr.trim(),
+    });
+  }
+  const root = resolve(repo, common.stdout.trim());
+  const entries = join(root, "worktrees");
+  let names: string[];
+  try {
+    names = await readdir(entries);
+  } catch (cause) {
+    // No admin directory at all: nothing is registered, which is the desired end state.
+    if (typeof cause === "object" && cause !== null && "code" in cause && cause.code === "ENOENT") {
+      return ok(undefined);
+    }
+    return err("LANDING_FAILED", "the worktree admin directory cannot be read", {
+      reason: "worktree_list_failed",
+      cause: String(cause),
+    });
+  }
+  const target = normalizePath(join(path, ".git"));
+  for (const name of names) {
+    let recorded: string;
+    try {
+      recorded = (await readFile(join(entries, name, "gitdir"), "utf8")).trim();
+    } catch {
+      continue; // an entry without a gitdir file is not this cell's
+    }
+    if (normalizePath(recorded) === target) return ok(join(entries, name));
+  }
+  return ok(undefined);
 }
 
 /**
@@ -430,13 +486,41 @@ export async function cleanWorktreeResidue(input: {
         path,
       });
     }
-    const removed = await runGit(repo, ["worktree", "remove", "--force", "--force", path]);
-    if (!removed.ok) {
-      return err("LANDING_FAILED", "operator cleanup could not remove the registration", {
-        reason: "worktree_remove_failed",
-        path,
-        stderr: removed.stderr.trim(),
-      });
+    if (afterUnlock.kind === "absent") {
+      // `git worktree remove` refuses a registration whose directory is gone, which is exactly
+      // the state `removeOwned` routes here. `git worktree prune` would clear it, but prune is
+      // repository-wide: it also drops unrelated stale entries (a worktree on an unmounted disk).
+      // Removing this cell's own admin entry is the same end state, bounded to the operator's cell.
+      const entry = await adminEntryFor(repo, path);
+      if (!entry.ok) return entry;
+      if (entry.value !== undefined) {
+        try {
+          await rm(entry.value, { recursive: true, force: true });
+        } catch (cause) {
+          return err("LANDING_FAILED", "operator cleanup could not remove the registration", {
+            reason: "worktree_remove_failed",
+            path,
+            cause: String(cause),
+          });
+        }
+      }
+      const still = await registrationAt(repo, path);
+      if (!still.ok) return still;
+      if (still.value !== undefined) {
+        return err("LANDING_FAILED", "operator cleanup could not clear the registration", {
+          reason: "worktree_survived",
+          path,
+        });
+      }
+    } else {
+      const removed = await runGit(repo, ["worktree", "remove", "--force", "--force", path]);
+      if (!removed.ok) {
+        return err("LANDING_FAILED", "operator cleanup could not remove the registration", {
+          reason: "worktree_remove_failed",
+          path,
+          stderr: removed.stderr.trim(),
+        });
+      }
     }
   }
   if (state.kind === "present") {

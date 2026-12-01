@@ -2,7 +2,7 @@ import { execFile } from "node:child_process";
 import { existsSync } from "node:fs";
 import { chmod, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { basename, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { promisify } from "node:util";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, it } from "vitest";
@@ -607,6 +607,71 @@ describe("landCell", () => {
     expect(await git(repo, ["branch", "--list", handle.worktree.branch])).not.toBe("");
     expect(listLeases(db, cell.id)).toHaveLength(2);
     expect(listMounts(db, repo)).toHaveLength(1);
+  });
+
+  // Operator path: a registration whose directory is gone is exactly what `removeOwned` routes
+  // here, and `git worktree remove` refuses it. Only this cell's admin entry goes — another
+  // eligible stale registration (its directory is missing too) must survive, which is why the
+  // cleanup cannot be a repository-wide `git worktree prune`.
+  it("clears a registration whose directory is gone and leaves another stale one alone", async () => {
+    const repo = await newRepo();
+    const factory = factoryId("factory-1");
+    const cell = cellId("cell-1");
+    const other = cellId("cell-2");
+
+    const landed = await createWorktree({ repo, factoryId: factory, cellId: cell, baseRef: "HEAD" });
+    expect(landed.ok).toBe(true);
+    if (!landed.ok) return;
+    const { path, branch } = landed.value;
+
+    // A second cell whose directory also goes missing: an unrelated, equally prunable entry.
+    const bystander = await createWorktree({ repo, factoryId: factory, cellId: other, baseRef: "HEAD" });
+    expect(bystander.ok).toBe(true);
+    if (!bystander.ok) return;
+
+    // Out of band: both directories disappear, both registrations stay. The bystander is unlocked
+    // too, so a repository-wide `git worktree prune` would drop it as well.
+    await rm(path, { recursive: true, force: true });
+    await rm(bystander.value.path, { recursive: true, force: true });
+    expect((await runGitFor(repo, ["worktree", "unlock", bystander.value.path])).ok).toBe(true);
+    const listed = await git(repo, ["worktree", "list", "--porcelain"]);
+    expect(listed).toContain(branch);
+    expect(listed).toContain(bystander.value.branch);
+
+    const cleaned = await cleanWorktreeResidue({ repo, factoryId: factory, cellId: cell });
+
+    expect(cleaned.ok).toBe(true);
+    if (!cleaned.ok) return;
+    const after = await git(repo, ["worktree", "list", "--porcelain"]);
+    expect(after).not.toContain(branch);
+    expect(await git(repo, ["branch", "--list", branch])).toBe("");
+    // The other cell is untouched, registration and branch alike.
+    expect(after).toContain(bystander.value.branch);
+    expect(await git(repo, ["branch", "--list", bystander.value.branch])).not.toBe("");
+  });
+
+  // The cell directory *and* its factory parent are gone, so the path cannot be realpath'd at any
+  // level below the anchor: `normalizePath` must still match git's recorded real path.
+  it("clears the registration when the factory directory is gone as well", async () => {
+    const repo = await newRepo();
+    const factory = factoryId("factory-1");
+    const cell = cellId("cell-1");
+
+    const landed = await createWorktree({ repo, factoryId: factory, cellId: cell, baseRef: "HEAD" });
+    expect(landed.ok).toBe(true);
+    if (!landed.ok) return;
+    const { path, branch } = landed.value;
+
+    await rm(dirname(path), { recursive: true, force: true });
+    expect(existsSync(dirname(path))).toBe(false);
+    expect(await git(repo, ["worktree", "list", "--porcelain"])).toContain(branch);
+
+    const cleaned = await cleanWorktreeResidue({ repo, factoryId: factory, cellId: cell });
+
+    expect(cleaned.ok).toBe(true);
+    if (!cleaned.ok) return;
+    expect(await git(repo, ["worktree", "list", "--porcelain"])).not.toContain(branch);
+    expect(await git(repo, ["branch", "--list", branch])).toBe("");
   });
 
   // R4 / Important: worktree removal succeeds, a later inverse fails, and the retry completes.
