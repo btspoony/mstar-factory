@@ -609,6 +609,31 @@ describe("landCell", () => {
     expect(listMounts(db, repo)).toHaveLength(1);
   });
 
+  // Operator path: a registration whose directory is gone is exactly what `removeOwned` routes
+  // here, and `git worktree remove` refuses it. Prune clears it repo-scoped, then the branch goes.
+  it("clears a registration whose directory is gone and deletes its branch", async () => {
+    const repo = await newRepo();
+    const factory = factoryId("factory-1");
+    const cell = cellId("cell-1");
+
+    const landed = await createWorktree({ repo, factoryId: factory, cellId: cell, baseRef: "HEAD" });
+    expect(landed.ok).toBe(true);
+    if (!landed.ok) return;
+    const { path, branch } = landed.value;
+
+    // Out of band: the directory disappears, the (locked) registration stays.
+    await rm(path, { recursive: true, force: true });
+    expect(existsSync(path)).toBe(false);
+    expect(await git(repo, ["worktree", "list", "--porcelain"])).toContain(branch);
+
+    const cleaned = await cleanWorktreeResidue({ repo, factoryId: factory, cellId: cell });
+
+    expect(cleaned.ok).toBe(true);
+    if (!cleaned.ok) return;
+    expect(await git(repo, ["worktree", "list", "--porcelain"])).not.toContain(branch);
+    expect(await git(repo, ["branch", "--list", branch])).toBe("");
+  });
+
   // R4 / Important: worktree removal succeeds, a later inverse fails, and the retry completes.
   it("resumes teardown when a lease release fails after the worktree is gone", async () => {
     const repo = await newRepo();

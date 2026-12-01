@@ -248,6 +248,29 @@ function dbFailingOn(
 }
 
 /**
+ * The same connection whose `nth` `BEGIN IMMEDIATE` raises SQLITE_BUSY, the way a held write lock
+ * reaches `acquireLease`. The counter is the evidence: one call per lease attempt.
+ */
+function dbBusyOnBegin(db: LeaseDb, nth: number): { db: LeaseDb; begins: () => number } {
+  let seen = 0;
+  const connection = new Proxy(db.connection, {
+    get(target, property) {
+      if (property === "exec") {
+        return (sql: string) => {
+          if (sql === "BEGIN IMMEDIATE" && ++seen === nth) {
+            throw Object.assign(new Error("database is locked"), { errcode: 5 });
+          }
+          return target.exec(sql);
+        };
+      }
+      const value = Reflect.get(target, property, target);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+  return { db: { path: db.path, close: () => db.close(), connection }, begins: () => seen };
+}
+
+/**
  * The same connection, `prepare` throwing while `match` is set: a fixture can move the fault from
  * one rollback step to the next, which is how a retry advances to a different blocker.
  */
@@ -542,6 +565,29 @@ describe("hub server", () => {
     // No later slice was taken for a cell whose first attempt could not unwind.
     expect(sliceOf(deps.db, cell)).toBeUndefined();
     expect(existsSync(worktreePathFor(repo, factory.id, cell.id))).toBe(false);
+  });
+
+  it("answers a busy lease store immediately instead of walking the pool", async () => {
+    const real = await newDb();
+    // 1 is the slot lease, 2 the port slice: the busy answer must come from the slice.
+    const busy = dbBusyOnBegin(real, 2);
+    const { base } = await startHub(0, busy.db);
+    const repo = await newRepo();
+    const factory = await createFactory(base);
+
+    const refused = await createCell(base, factory.id, { repo, charterText: "# charter\n" });
+
+    // Nothing was taken, so the next slice would be refused the same way: this is the answer.
+    expect(refused.status).toBe(409);
+    const error = anErrorBody(refused.body);
+    expect(error.code).toBe("LEASE_REFUSED");
+    expect(error.details["reason"]).toBe("waiting_port_slice");
+    expect(error.details["busy"]).toBe(true);
+    expect(record(refused.body)["landing"]).toBeUndefined();
+    // One slot attempt plus one slice attempt; walking the pool would have begun again.
+    expect(busy.begins()).toBe(2);
+    expect(aCellBody(error.details["cell"]).state).toBe("QUEUED");
+    expect(existsSync(worktreePathFor(repo, factory.id, aCellBody(error.details["cell"]).id))).toBe(false);
   });
 
   it("rejects a present but invalid port slice with 400 CHARTER_INVALID", async () => {

@@ -98,6 +98,9 @@ const stop = new Promise<"forced">((resolve) => {
 const wait = <T>(p: Promise<T>) => Promise.race([p, stop]);
 
 await wait(Promise.all(inflightResponses)); // retired on 'finish' / 'close'
-await wait(Promise.race([serverClosed, sleep(CLOSE_DRAIN_TIMEOUT_MS)]));
-if (timedOut || forced) server.closeAllConnections();
+// The race carries the answer: `true` only when every accepted response flushed in time.
+const flushed = await wait(
+  Promise.race([drained.then(() => true), sleep(CLOSE_DRAIN_TIMEOUT_MS).then(() => false)]),
+);
+if (!flushed || forced) reset(); // reset = () => server.closeAllConnections()
 ```

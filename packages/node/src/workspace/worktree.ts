@@ -97,11 +97,20 @@ interface Registration {
   readonly branch: string | null;
 }
 
+/**
+ * Git records real paths, so a registration is only comparable once both sides are. A path whose
+ * directory is already gone cannot be realpath'd itself — the reason a stale registration never
+ * matched — so its parent is canonicalized instead.
+ */
 function normalizePath(value: string): string {
   try {
     return realpathSync(value);
   } catch {
-    return resolve(value);
+    try {
+      return join(realpathSync(dirname(value)), basename(value));
+    } catch {
+      return resolve(value);
+    }
   }
 }
 
@@ -430,13 +439,35 @@ export async function cleanWorktreeResidue(input: {
         path,
       });
     }
-    const removed = await runGit(repo, ["worktree", "remove", "--force", "--force", path]);
-    if (!removed.ok) {
-      return err("LANDING_FAILED", "operator cleanup could not remove the registration", {
-        reason: "worktree_remove_failed",
-        path,
-        stderr: removed.stderr.trim(),
-      });
+    if (afterUnlock.kind === "absent") {
+      // `git worktree remove` refuses a registration whose directory is gone, which is exactly
+      // the state `removeOwned` routes here. Prune is the only git verb that clears it, and it
+      // is repo-scoped: it skips locked entries (unlocked above) and touches nothing present.
+      const pruned = await runGit(repo, ["worktree", "prune"]);
+      if (!pruned.ok) {
+        return err("LANDING_FAILED", "operator cleanup could not prune the registration", {
+          reason: "worktree_prune_failed",
+          path,
+          stderr: pruned.stderr.trim(),
+        });
+      }
+      const still = await registrationAt(repo, path);
+      if (!still.ok) return still;
+      if (still.value !== undefined) {
+        return err("LANDING_FAILED", "operator cleanup could not clear the registration", {
+          reason: "worktree_survived",
+          path,
+        });
+      }
+    } else {
+      const removed = await runGit(repo, ["worktree", "remove", "--force", "--force", path]);
+      if (!removed.ok) {
+        return err("LANDING_FAILED", "operator cleanup could not remove the registration", {
+          reason: "worktree_remove_failed",
+          path,
+          stderr: removed.stderr.trim(),
+        });
+      }
     }
   }
   if (state.kind === "present") {
