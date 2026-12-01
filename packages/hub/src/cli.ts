@@ -3,6 +3,9 @@ import { realpathSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+// A `.ts` specifier keeps `node cli.ts` runnable: Node's type stripping does not map `./x.js` to
+// `./x.ts`. The package tsconfig allows it (it is already `noEmit`).
+import { probeEnvironment, type ProbeReport } from "./env-probe.ts";
 
 const DEFAULT_PORT = 4270;
 
@@ -10,6 +13,7 @@ const USAGE = [
   "usage: hub factory create <name> [--charter <file>] [--port <n>]",
   "       hub cell create <factoryId> --repo <path> --charter <file> [--base-port <n> --port-count <n>] [--port <n>]",
   "       hub status [--port <n>]",
+  "       hub env probe [--json]",
   "       hub --help",
 ].join("\n");
 
@@ -18,6 +22,7 @@ const COMMAND_FLAGS: Readonly<Record<string, readonly string[]>> = {
   "factory create": ["--charter", "--port"],
   "cell create": ["--repo", "--charter", "--base-port", "--port-count", "--port"],
   status: ["--port"],
+  "env probe": ["--json"],
 };
 
 export type Output = (text: string) => void;
@@ -27,7 +32,10 @@ interface Parsed {
   readonly flags: ReadonlyMap<string, string>;
 }
 
-/** Every `--name value` pair is taken as a flag; which ones a command accepts is checked later. */
+/** Flags that carry no value; recorded as `"true"` without consuming the next token. */
+const VALUELESS: Readonly<Record<string, true>> = { "--json": true };
+
+/** Every other `--name value` pair is taken as a flag; which ones a command accepts is checked later. */
 function parse(argv: readonly string[]): Parsed | undefined {
   const positionals: string[] = [];
   const flags = new Map<string, string>();
@@ -36,6 +44,10 @@ function parse(argv: readonly string[]): Parsed | undefined {
     if (arg === undefined) continue;
     if (!arg.startsWith("--")) {
       positionals.push(arg);
+      continue;
+    }
+    if (VALUELESS[arg] === true) {
+      flags.set(arg, "true");
       continue;
     }
     const value = argv[index + 1];
@@ -131,6 +143,30 @@ function sliceOf(parsed: Parsed): { basePort: number; portCount: number } | "inv
   return { basePort, portCount };
 }
 
+/** One aligned line per probe: id, version (or `-`), status, then the reason or the minimum. */
+function probeLines(report: ProbeReport): string {
+  const rows = report.probes.map((probe) => ({
+    id: probe.id,
+    version: probe.version ?? "-",
+    status: probe.status,
+    detail:
+      probe.reason === undefined
+        ? probe.required === null
+          ? ""
+          : `>= ${probe.required}`
+        : `${probe.reason.code}: ${probe.reason.message}`,
+  }));
+  const idWidth = Math.max(...rows.map((row) => row.id.length));
+  const versionWidth = Math.max(...rows.map((row) => row.version.length));
+  const statusWidth = Math.max(...rows.map((row) => row.status.length));
+  const lines = rows.map((row) =>
+    [row.id.padEnd(idWidth), row.version.padEnd(versionWidth), row.status.padEnd(statusWidth), row.detail]
+      .join("  ")
+      .trimEnd(),
+  );
+  return `${lines.join("\n")}\n`;
+}
+
 /**
  * `hub` — one JSON object per command: exit 0 on success, 1 when the body carries `error`,
  * 2 for a usage error (nothing is sent).
@@ -138,6 +174,7 @@ function sliceOf(parsed: Parsed): { basePort: number; portCount: number } | "inv
 export async function cli(
   argv: readonly string[],
   out: Output = (text) => void process.stdout.write(text),
+  probe: () => ProbeReport = probeEnvironment,
 ): Promise<number> {
   if (argv.length === 1 && argv[0] === "--help") {
     out(`${USAGE}\n`);
@@ -157,6 +194,17 @@ export async function cli(
   if (foreign !== undefined) return usage(out, `${foreign} is not a flag of \`hub ${name}\``);
 
   if (name === "status" && target === undefined) return request(out, port, "GET", "/status");
+
+  if (name === "env probe" && target === undefined) {
+    const report = probe();
+    const code = report.ok ? 0 : 1;
+    if (parsed.flags.get("--json") === "true") {
+      out(`${JSON.stringify(report)}\n`);
+      return code;
+    }
+    out(probeLines(report));
+    return code;
+  }
 
   if (name === "factory create" && target !== undefined) {
     const charterPath = flag(parsed, "--charter");
