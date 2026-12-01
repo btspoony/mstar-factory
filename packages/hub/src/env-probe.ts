@@ -39,10 +39,23 @@ const TIMEOUT_MS = 3000;
  * Only what a `--version` call needs. The Hub may hold tokens in its own environment; four
  * external executables (one of them un-pinned) have no business inheriting them.
  */
-function minimalEnv(): NodeJS.ProcessEnv {
+const ALLOWED = ["PATH", "HOME", "TMPDIR"] as const;
+
+/**
+ * win32 children need these to start at all: libuv reads `SystemRoot`/`windir` for the process
+ * environment, and the `.cmd`/`.bat` shims pnpm/hc/dsh install need `ComSpec`/`PATHEXT`.
+ */
+const WINDOWS_REQUIRED = ["SystemRoot", "windir", "ComSpec", "PATHEXT", "TEMP", "TMP"] as const;
+
+/** The fixed allowlist above, for `platform`; a seam so the win32 branch is testable off Windows. */
+export function minimalEnvFor(
+  platform: NodeJS.Platform,
+  source: NodeJS.ProcessEnv,
+): NodeJS.ProcessEnv {
+  const keys = platform === "win32" ? [...ALLOWED, ...WINDOWS_REQUIRED] : ALLOWED;
   const env: NodeJS.ProcessEnv = {};
-  for (const key of ["PATH", "HOME", "TMPDIR"] as const) {
-    const value = process.env[key];
+  for (const key of keys) {
+    const value = source[key];
     if (value !== undefined) env[key] = value;
   }
   return env;
@@ -297,7 +310,7 @@ function judge({ id, minimum, floor, accepts }: TableRow, { stdout, failure }: L
  */
 export function probeEnvironment(
   run: RunCommand = execVersion,
-  env: NodeJS.ProcessEnv = minimalEnv(),
+  env: NodeJS.ProcessEnv = minimalEnvFor(process.platform, process.env),
 ): ProbeReport {
   const probes = TABLE.map((row) => judge(row, launch(run, row.command, env)));
   return { ok: probes.every((probe) => probe.status !== "fail"), probes };
@@ -309,7 +322,7 @@ export function probeEnvironment(
  */
 export async function probeEnvironmentAsync(
   run: RunCommandAsync = execVersionAsync,
-  env: NodeJS.ProcessEnv = minimalEnv(),
+  env: NodeJS.ProcessEnv = minimalEnvFor(process.platform, process.env),
 ): Promise<ProbeReport> {
   const probes = await Promise.all(
     TABLE.map(async (row) => judge(row, await launchAsync(run, row.command, env))),

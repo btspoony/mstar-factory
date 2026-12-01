@@ -3,8 +3,8 @@ import type { ProbeReport } from "@mstar-factory/hub";
 
 import {
   hubStatus,
-  isShellError,
   probePanel,
+  toShellError,
   type PingOutcome,
   type ProbeOutcome,
   type ProbeRow,
@@ -50,8 +50,7 @@ async function ping(): Promise<PingOutcome> {
     const { origin } = await invoke<{ origin: string; latencyMs: number }>("ping_hub");
     return { ok: true, origin };
   } catch (error) {
-    if (!isShellError(error)) throw error;
-    return { ok: false, error };
+    return { ok: false, error: toShellError(error) };
   }
 }
 
@@ -59,8 +58,7 @@ async function probe(): Promise<ProbeOutcome> {
   try {
     return { ok: true, report: await invoke<ProbeReport>("probe_env") };
   } catch (error) {
-    if (!isShellError(error)) throw error;
-    return { ok: false, error };
+    return { ok: false, error: toShellError(error) };
   }
 }
 
@@ -78,8 +76,7 @@ async function refresh(): Promise<void> {
     try {
       configured = (await invoke<{ configured: boolean }>("read_hub_token")).configured;
     } catch (error) {
-      if (!isShellError(error)) throw error;
-      tokenError = error;
+      tokenError = toShellError(error);
     }
     renderStatus(configured, await ping(), tokenError);
     const panel = probePanel(rows, await probe());

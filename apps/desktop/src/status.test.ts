@@ -8,6 +8,7 @@ import {
   probeError,
   probePanel,
   probeRows,
+  toShellError,
   type PingOutcome,
   type ProbeRow,
   type ShellError,
@@ -143,5 +144,22 @@ describe("isShellError", () => {
     expect(isShellError("HUB_UNREACHABLE")).toBe(false);
     expect(isShellError({ code: 1, message: "y" })).toBe(false);
     expect(isShellError(null)).toBe(false);
+  });
+});
+
+describe("toShellError", () => {
+  it("passes a shell error through unchanged", () => {
+    const error = shellError("HUB_UNREACHABLE", "Hub unreachable: connection refused");
+    expect(toShellError(error)).toBe(error);
+  });
+
+  it("renders a non-shell rejection as an error message instead of rethrowing", () => {
+    // `pnpm dev:frontend` over plain Vite: no IPC host, so invoke() throws a TypeError.
+    const converted = toShellError(new TypeError("window.__TAURI_INTERNALS__ is undefined"));
+    expect(converted).toEqual({
+      code: "SHELL_UNAVAILABLE",
+      message: "桌面端不可用：TypeError: window.__TAURI_INTERNALS__ is undefined",
+    });
+    expect(converted.message).toContain("__TAURI_INTERNALS__");
   });
 });

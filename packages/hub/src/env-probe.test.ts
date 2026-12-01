@@ -2,7 +2,13 @@ import { chmod, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { MINIMUMS, probeEnvironment, probeEnvironmentAsync, type ProbeReport } from "./env-probe.js";
+import {
+  MINIMUMS,
+  minimalEnvFor,
+  probeEnvironment,
+  probeEnvironmentAsync,
+  type ProbeReport,
+} from "./env-probe.js";
 
 /** A runner that answers per command and throws `ENOENT` for anything unknown. */
 function runner(answers: Record<string, string>) {
@@ -304,6 +310,52 @@ describe("probeEnvironment", () => {
 
     const unparsableReport = probeEnvironment(runner({ ...ALL_PRESENT, dsh: "???\n" }).run, {});
     expect(probe(unparsableReport, "dsh").reason?.code).toBe("VERSION_UNPARSABLE");
+  });
+
+  it("forwards the Windows start-up variables on win32", () => {
+    // A child without SystemRoot cannot start, and the .cmd shims need ComSpec/PATHEXT.
+    const source: NodeJS.ProcessEnv = {
+      PATH: "C:\\bin",
+      HOME: "C:\\Users\\x",
+      TMPDIR: "C:\\Temp",
+      SystemRoot: "C:\\Windows",
+      windir: "C:\\Windows",
+      ComSpec: "C:\\Windows\\system32\\cmd.exe",
+      PATHEXT: ".COM;.EXE;.BAT;.CMD",
+      TEMP: "C:\\Temp",
+      TMP: "C:\\Temp",
+      MSTAR_HUB_TOKEN: "secret",
+    };
+
+    expect(minimalEnvFor("win32", source)).toEqual({
+      PATH: "C:\\bin",
+      HOME: "C:\\Users\\x",
+      TMPDIR: "C:\\Temp",
+      SystemRoot: "C:\\Windows",
+      windir: "C:\\Windows",
+      ComSpec: "C:\\Windows\\system32\\cmd.exe",
+      PATHEXT: ".COM;.EXE;.BAT;.CMD",
+      TEMP: "C:\\Temp",
+      TMP: "C:\\Temp",
+    });
+  });
+
+  it("keeps the POSIX allowlist unchanged off win32", () => {
+    const source: NodeJS.ProcessEnv = {
+      PATH: "/bin",
+      HOME: "/home/x",
+      TMPDIR: "/tmp",
+      SystemRoot: "C:\\Windows",
+      ComSpec: "C:\\Windows\\system32\\cmd.exe",
+      PATHEXT: ".EXE",
+      MSTAR_HUB_TOKEN: "secret",
+    };
+
+    expect(minimalEnvFor("linux", source)).toEqual({
+      PATH: "/bin",
+      HOME: "/home/x",
+      TMPDIR: "/tmp",
+    });
   });
 
   it("hands the child only a minimal environment by default", () => {
