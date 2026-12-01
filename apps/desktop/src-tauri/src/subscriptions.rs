@@ -4,15 +4,30 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use tauri::async_runtime::JoinHandle;
 
-struct Subscription {
-    generation: u64,
-    task: JoinHandle<()>,
+use crate::error::ShellError;
+use crate::hub::{self, HubEventFrame, HubSocket};
+
+/// A subscription's phase. `Pending` means the task exists but no socket has
+/// been claimed yet, so teardown drops the connect future.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Phase {
+    Pending,
+    Live,
 }
 
-/// What a caller can observe of one live entry.
+struct Subscription {
+    generation: u64,
+    phase: Phase,
+    // `None` only between `begin` and `attach`, both inside the command's
+    // synchronous prologue.
+    task: Option<JoinHandle<()>>,
+}
+
+/// What a caller can observe of one entry.
 #[allow(dead_code)] // read by the lifecycle tests
 pub struct Active {
     pub generation: u64,
+    pub phase: Phase,
     pub finished: bool,
 }
 
@@ -23,9 +38,10 @@ struct Registry {
     entries: HashMap<String, Subscription>,
 }
 
-/// One live socket task per webview label. Replacement aborts the prior task
-/// before the new generation is inserted, so a window never owns two sockets;
-/// each task retires its own entry only while its generation is still current.
+/// One subscription per webview label. `begin` installs a fresh `Pending` entry
+/// (aborting whatever lived there), `attach` stores the task handle so
+/// cancellation reaches a connect still in flight, and `install` is the
+/// compare-and-swap that lets only the current generation go `Live`.
 #[derive(Default)]
 pub struct SubscriptionRegistry(Mutex<Registry>);
 
@@ -34,34 +50,72 @@ impl SubscriptionRegistry {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Starts `task` under a fresh generation, aborting whatever is live for
-    /// `label`. The generation is handed to the task so it can retire its own
-    /// entry when it ends. Holding the lock across the spawn keeps a task that
-    /// ends immediately from missing its own entry.
-    pub fn replace<T, F>(&self, label: &str, task: T) -> u64
-    where
-        T: FnOnce(u64) -> F,
-        F: Future<Output = ()> + Send + 'static,
-    {
+    /// Replacement: aborts and removes whatever the label holds and installs a
+    /// fresh `Pending` entry. The caller attaches the task handle next.
+    pub fn begin(&self, label: &str) -> u64 {
         let mut registry = self.lock();
         if let Some(prior) = registry.entries.remove(label) {
-            prior.task.abort();
+            if let Some(task) = prior.task {
+                task.abort();
+            }
         }
         registry.next_generation += 1;
         let generation = registry.next_generation;
-        let task = tauri::async_runtime::spawn(task(generation));
-        registry
-            .entries
-            .insert(label.to_string(), Subscription { generation, task });
+        registry.entries.insert(
+            label.to_string(),
+            Subscription {
+                generation,
+                phase: Phase::Pending,
+                task: None,
+            },
+        );
         generation
     }
 
-    /// Aborts and removes the live subscription for `label`, if any.
-    pub fn remove(&self, label: &str) -> Option<JoinHandle<()>> {
+    /// Stores the handle of a `Pending` entry's task. A handle whose entry was
+    /// already replaced or removed is aborted instead, so a connect cannot
+    /// outlive the order that started it.
+    pub fn attach(&self, label: &str, generation: u64, task: JoinHandle<()>) -> bool {
         let mut registry = self.lock();
-        let entry = registry.entries.remove(label)?;
-        entry.task.abort();
-        Some(entry.task)
+        match registry.entries.get_mut(label) {
+            Some(entry) if entry.generation == generation && entry.task.is_none() => {
+                entry.task = Some(task);
+                true
+            }
+            _ => {
+                task.abort();
+                false
+            }
+        }
+    }
+
+    /// Compare-and-swap: turns the entry `Live` only while the label still holds
+    /// exactly this generation, still `Pending`. An older connect that resolves
+    /// after a newer subscription took the label is refused here.
+    pub fn install(&self, label: &str, generation: u64) -> bool {
+        let mut registry = self.lock();
+        match registry.entries.get_mut(label) {
+            Some(entry) if entry.generation == generation && entry.phase == Phase::Pending => {
+                entry.phase = Phase::Live;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Aborts and removes the entry for `label`, whether `Pending` (cancelling
+    /// the connect) or `Live` (dropping the socket).
+    pub fn remove(&self, label: &str) -> Option<JoinHandle<()>> {
+        let entry = self.lock().entries.remove(label)?;
+        let task = entry.task?;
+        task.abort();
+        Some(task)
+    }
+
+    /// What a window's `Destroyed` listener does.
+    pub fn destroyed(&self, label: &str) {
+        let _ = self.remove(label);
+        self.unhook(label);
     }
 
     /// Retires the entry only while `generation` is current, so a replaced
@@ -72,7 +126,9 @@ impl SubscriptionRegistry {
             return false;
         }
         if let Some(entry) = registry.entries.remove(label) {
-            entry.task.abort();
+            if let Some(task) = entry.task {
+                task.abort();
+            }
         }
         true
     }
@@ -82,7 +138,8 @@ impl SubscriptionRegistry {
         let registry = self.lock();
         registry.entries.get(label).map(|entry| Active {
             generation: entry.generation,
-            finished: entry.task.inner().is_finished(),
+            phase: entry.phase,
+            finished: entry.task.as_ref().is_none_or(|task| task.inner().is_finished()),
         })
     }
 
@@ -97,11 +154,37 @@ impl SubscriptionRegistry {
     pub fn unhook(&self, label: &str) {
         self.lock().hooked.remove(label);
     }
+
+    /// The body of one subscription task: awaits the connect, claims the entry
+    /// only while `generation` is current, relays frames, then retires. A
+    /// connect that lost its claim drops the socket unserved; a failed connect
+    /// still reports the ended stream so the webview's next refresh can retry.
+    pub async fn drive<C, K>(&self, label: &str, generation: u64, connect: C, mut sink: K)
+    where
+        C: Future<Output = Result<HubSocket, ShellError>>,
+        K: FnMut(HubEventFrame) -> Result<(), String>,
+    {
+        let socket = match connect.await {
+            Ok(socket) => socket,
+            Err(_) => {
+                if self.remove_if_generation(label, generation) {
+                    let _ = sink(hub::disconnected(None));
+                }
+                return;
+            }
+        };
+        if !self.install(label, generation) {
+            return;
+        }
+        hub::run_subscription(socket, &mut sink).await;
+        self.remove_if_generation(label, generation);
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
     use std::time::{Duration, Instant};
 
@@ -109,11 +192,10 @@ mod tests {
     use tokio::sync::oneshot;
     use tokio_tungstenite::tungstenite::Message;
 
-    use crate::hub;
-
     const BOUND: Duration = Duration::from_secs(2);
 
     /// What the in-test peer does right after the handshake.
+    #[derive(Clone, Copy)]
     enum Script {
         /// Close at once; the client's relay must report it and end.
         Close,
@@ -121,11 +203,15 @@ mod tests {
         SendThenWait(&'static str),
         /// Wait for the client to hang up.
         Wait,
+        /// Accept the TCP connection and never answer the upgrade.
+        Stall,
     }
 
     struct Endpoint {
         url: String,
-        accepted: oneshot::Receiver<()>,
+        /// Bytes of the upgrade request the peer read before the handshake; `0`
+        /// when the handshake completed.
+        accepted: oneshot::Receiver<usize>,
         closed: oneshot::Receiver<()>,
     }
 
@@ -135,13 +221,38 @@ mod tests {
         let (accepted_tx, accepted) = oneshot::channel();
         let (closed_tx, closed) = oneshot::channel();
         tokio::spawn(async move {
-            let Ok((stream, _)) = listener.accept().await else {
+            let Ok((mut stream, _)) = listener.accept().await else {
                 return;
             };
+            if let Script::Stall = script {
+                // Read the upgrade request but never answer it: the client's
+                // connect stays in flight until its task is aborted.
+                let mut read = 0;
+                let mut buffer = [0u8; 1024];
+                loop {
+                    match tokio::io::AsyncReadExt::read(&mut stream, &mut buffer).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(now) => {
+                            read += now;
+                            if buffer[..now].windows(4).any(|window| window == b"\r\n\r\n") {
+                                break;
+                            }
+                        }
+                    }
+                }
+                let _ = accepted_tx.send(read);
+                while let Ok(now) = tokio::io::AsyncReadExt::read(&mut stream, &mut buffer).await {
+                    if now == 0 {
+                        break;
+                    }
+                }
+                let _ = closed_tx.send(());
+                return;
+            }
             let Ok(mut socket) = tokio_tungstenite::accept_async(stream).await else {
                 return;
             };
-            let _ = accepted_tx.send(());
+            let _ = accepted_tx.send(0);
             match script {
                 Script::Close => {
                     let _ = socket.close(None).await;
@@ -150,6 +261,7 @@ mod tests {
                     let _ = socket.send(Message::text(text)).await;
                 }
                 Script::Wait => {}
+                Script::Stall => unreachable!(),
             }
             while let Some(Ok(_)) = socket.next().await {}
             let _ = closed_tx.send(());
@@ -161,40 +273,65 @@ mod tests {
         }
     }
 
-    async fn within<T>(
-        what: &str,
-        future: impl Future<Output = T>,
-    ) -> T {
+    async fn within<T>(what: &str, future: impl Future<Output = T>) -> T {
         tokio::time::timeout(BOUND, future)
             .await
             .unwrap_or_else(|_| panic!("{what} did not happen within {BOUND:?}"))
     }
 
-    async fn wait_gone(registry: &SubscriptionRegistry, label: &str) {
+    async fn wait_for(mut check: impl FnMut() -> bool) {
         let deadline = Instant::now() + BOUND;
-        while registry.get(label).is_some() {
-            assert!(Instant::now() < deadline, "the entry for {label} was never retired");
+        while !check() {
+            assert!(Instant::now() < deadline, "the expected state never arrived");
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     }
 
+    /// Records that the task future was dropped — aborted mid-connect.
+    struct Dropped(Arc<AtomicBool>);
+
+    impl Drop for Dropped {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    fn spawn_relay(
+        registry: &Arc<SubscriptionRegistry>,
+        label: &str,
+        generation: u64,
+        url: String,
+        dropped: Arc<AtomicBool>,
+    ) -> JoinHandle<()> {
+        let registry = Arc::clone(registry);
+        let label = label.to_string();
+        tauri::async_runtime::spawn(async move {
+            let _dropped = Dropped(dropped);
+            registry
+                .drive(&label, generation, hub::connect(&url, "test-token"), |_| Ok(()))
+                .await;
+        })
+    }
+
     #[test]
-    fn replacement_aborts_the_prior_task_and_closes_its_socket() {
+    fn replacement_aborts_a_live_task_closes_it_and_keeps_the_new_generation() {
         tauri::async_runtime::block_on(async {
             let Endpoint { url, accepted, closed } = endpoint(Script::Wait).await;
-            let registry = SubscriptionRegistry::default();
-            let first = registry.replace("main", move |_generation| async move {
-                let socket = hub::connect(&url, "test-token").await.unwrap();
-                hub::run_subscription(socket, |_| Ok(())).await;
-            });
+            let registry = Arc::new(SubscriptionRegistry::default());
+            let generation = registry.begin("main");
+            let dropped = Arc::new(AtomicBool::new(false));
+            let task = spawn_relay(&registry, "main", generation, url, Arc::clone(&dropped));
+            assert!(registry.attach("main", generation, task));
+
             within("the handshake", accepted).await.unwrap();
 
-            let successor = registry.replace("main", |_| std::future::pending());
-            assert!(successor > first, "the replacement takes a new generation");
+            let successor = registry.begin("main");
+            assert!(successor > generation);
+            wait_for(|| dropped.load(Ordering::SeqCst)).await;
             within("the aborted connection to close", closed).await.unwrap();
             let active = registry.get("main").expect("the successor stays registered");
             assert_eq!(active.generation, successor);
-            assert!(!active.finished, "the successor is live");
+            assert_eq!(active.phase, Phase::Pending);
         });
     }
 
@@ -202,19 +339,15 @@ mod tests {
     fn remove_aborts_the_live_task_closes_it_and_empties_the_entry() {
         tauri::async_runtime::block_on(async {
             let Endpoint { url, accepted, closed } = endpoint(Script::Wait).await;
-            let registry = SubscriptionRegistry::default();
-            registry.replace("main", move |_generation| async move {
-                let socket = hub::connect(&url, "test-token").await.unwrap();
-                hub::run_subscription(socket, |_| Ok(())).await;
-            });
+            let registry = Arc::new(SubscriptionRegistry::default());
+            let generation = registry.begin("main");
+            let dropped = Arc::new(AtomicBool::new(false));
+            let task = spawn_relay(&registry, "main", generation, url, dropped);
+            assert!(registry.attach("main", generation, task));
             within("the handshake", accepted).await.unwrap();
 
             let task = registry.remove("main").expect("a live entry");
-            let deadline = Instant::now() + BOUND;
-            while !task.inner().is_finished() {
-                assert!(Instant::now() < deadline, "the aborted task still runs");
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
+            wait_for(|| task.inner().is_finished()).await;
             within("the aborted connection to close", closed).await.unwrap();
             assert!(registry.get("main").is_none(), "the entry is gone");
             assert!(registry.remove("main").is_none(), "nothing is left to remove");
@@ -225,14 +358,13 @@ mod tests {
     fn a_replaced_task_does_not_remove_its_successor() {
         tauri::async_runtime::block_on(async {
             let registry = SubscriptionRegistry::default();
-            let stale = registry.replace("main", |_| async {});
-            let live = registry.replace("main", |_| std::future::pending());
+            let stale = registry.begin("main");
+            let live = registry.begin("main");
 
-            // The replaced task's late exit arrives after the successor landed.
             assert!(!registry.remove_if_generation("main", stale));
             let active = registry.get("main").expect("the successor survives");
             assert_eq!(active.generation, live);
-            assert!(!active.finished);
+            assert_eq!(active.phase, Phase::Pending);
         });
     }
 
@@ -241,14 +373,16 @@ mod tests {
         tauri::async_runtime::block_on(async {
             let Endpoint { url, accepted, .. } = endpoint(Script::Close).await;
             let registry = Arc::new(SubscriptionRegistry::default());
-            let cleanup = Arc::clone(&registry);
-            registry.replace("main", move |generation| async move {
-                let socket = hub::connect(&url, "test-token").await.unwrap();
-                hub::run_subscription(socket, |_| Ok(())).await;
-                cleanup.remove_if_generation("main", generation);
+            let generation = registry.begin("main");
+            let driving = Arc::clone(&registry);
+            let task = tauri::async_runtime::spawn(async move {
+                driving
+                    .drive("main", generation, hub::connect(&url, "test-token"), |_| Ok(()))
+                    .await;
             });
+            assert!(registry.attach("main", generation, task));
             within("the handshake", accepted).await.unwrap();
-            wait_gone(&registry, "main").await;
+            wait_for(|| registry.get("main").is_none()).await;
         });
     }
 
@@ -259,23 +393,209 @@ mod tests {
                 endpoint(Script::SendThenWait(r#"{"seq":4,"event":{"type":"factory.created"}}"#))
                     .await;
             let registry = Arc::new(SubscriptionRegistry::default());
-            let cleanup = Arc::clone(&registry);
+            let generation = registry.begin("main");
             let seen = Arc::new(Mutex::new(Vec::new()));
             let recorded = Arc::clone(&seen);
-            registry.replace("main", move |generation| async move {
-                let socket = hub::connect(&url, "test-token").await.unwrap();
-                hub::run_subscription(socket, |frame| {
-                    recorded.lock().unwrap_or_else(PoisonError::into_inner).push(frame.seq);
-                    // The consumer is gone: the first frame fails to send.
-                    Err("the channel is closed".to_string())
-                })
-                .await;
-                cleanup.remove_if_generation("main", generation);
+            let driving = Arc::clone(&registry);
+            let task = tauri::async_runtime::spawn(async move {
+                driving
+                    .drive("main", generation, hub::connect(&url, "test-token"), move |frame| {
+                        recorded.lock().unwrap_or_else(PoisonError::into_inner).push(frame.seq);
+                        // The consumer is gone: the first frame fails to send.
+                        Err("the channel is closed".to_string())
+                    })
+                    .await;
             });
+            assert!(registry.attach("main", generation, task));
             within("the handshake", accepted).await.unwrap();
             within("the rejected sink to close the socket", closed).await.unwrap();
-            wait_gone(&registry, "main").await;
+            wait_for(|| registry.get("main").is_none()).await;
             assert_eq!(*seen.lock().unwrap_or_else(PoisonError::into_inner), vec![4]);
+        });
+    }
+
+    #[test]
+    fn a_failed_connect_retires_the_entry_and_reports_the_end() {
+        tauri::async_runtime::block_on(async {
+            let registry = SubscriptionRegistry::default();
+            let generation = registry.begin("main");
+            let mut frames = Vec::new();
+            registry
+                .drive(
+                    "main",
+                    generation,
+                    async { Err(ShellError::new("HUB_UNREACHABLE", "refused")) },
+                    |frame| {
+                        frames.push(frame);
+                        Ok(())
+                    },
+                )
+                .await;
+            assert!(registry.get("main").is_none(), "the failed entry is retired");
+            assert_eq!(frames.len(), 1);
+            assert_eq!(frames[0].event["type"], "hub.disconnected");
+            assert_eq!(frames[0].event["code"], serde_json::Value::Null);
+        });
+    }
+
+    #[test]
+    fn remove_during_a_stalled_connect_cancels_it_with_no_entry() {
+        tauri::async_runtime::block_on(async {
+            let Endpoint { url, accepted, closed } = endpoint(Script::Stall).await;
+            let registry = Arc::new(SubscriptionRegistry::default());
+            let generation = registry.begin("main");
+            let dropped = Arc::new(AtomicBool::new(false));
+            let task = spawn_relay(&registry, "main", generation, url, Arc::clone(&dropped));
+            assert!(registry.attach("main", generation, task));
+            let read = within("the upgrade request", accepted).await.unwrap();
+            assert!(read > 0, "the connect reached the peer");
+
+            let task = registry.remove("main").expect("a pending entry");
+            wait_for(|| task.inner().is_finished()).await;
+            wait_for(|| dropped.load(Ordering::SeqCst)).await;
+            within("the aborted connection to close", closed).await.unwrap();
+            assert!(registry.get("main").is_none(), "the pending entry is gone");
+        });
+    }
+
+    #[test]
+    fn replacement_during_a_stalled_connect_aborts_the_connect() {
+        tauri::async_runtime::block_on(async {
+            let Endpoint { url, accepted, closed } = endpoint(Script::Stall).await;
+            let registry = Arc::new(SubscriptionRegistry::default());
+            let generation = registry.begin("main");
+            let dropped = Arc::new(AtomicBool::new(false));
+            let task = spawn_relay(&registry, "main", generation, url, Arc::clone(&dropped));
+            assert!(registry.attach("main", generation, task));
+            within("the upgrade request", accepted).await.unwrap();
+
+            let successor = registry.begin("main");
+            wait_for(|| dropped.load(Ordering::SeqCst)).await;
+            within("the aborted connection to close", closed).await.unwrap();
+            let active = registry.get("main").expect("the successor stays pending");
+            assert_eq!(active.generation, successor);
+            assert_eq!(active.phase, Phase::Pending);
+        });
+    }
+
+    #[test]
+    fn a_destroyed_window_cancels_a_stalled_connect_and_rearms_its_hook() {
+        tauri::async_runtime::block_on(async {
+            let Endpoint { url, accepted, closed } = endpoint(Script::Stall).await;
+            let registry = Arc::new(SubscriptionRegistry::default());
+            let generation = registry.begin("main");
+            assert!(registry.mark_hooked("main"));
+            let dropped = Arc::new(AtomicBool::new(false));
+            let task = spawn_relay(&registry, "main", generation, url, Arc::clone(&dropped));
+            assert!(registry.attach("main", generation, task));
+            within("the upgrade request", accepted).await.unwrap();
+
+            registry.destroyed("main");
+            wait_for(|| dropped.load(Ordering::SeqCst)).await;
+            within("the aborted connection to close", closed).await.unwrap();
+            assert!(registry.get("main").is_none());
+            assert!(registry.mark_hooked("main"), "a replacement window re-arms the hook");
+        });
+    }
+
+    #[test]
+    fn attach_after_removal_aborts_the_task_and_keeps_no_entry() {
+        tauri::async_runtime::block_on(async {
+            let registry = SubscriptionRegistry::default();
+            let generation = registry.begin("main");
+            assert!(registry.remove("main").is_none(), "nothing was attached yet");
+            let task = tauri::async_runtime::spawn(std::future::pending::<()>());
+            assert!(!registry.attach("main", generation, task));
+            assert!(registry.get("main").is_none());
+        });
+    }
+
+    #[test]
+    fn install_is_a_compare_and_swap_on_the_current_generation() {
+        let registry = SubscriptionRegistry::default();
+        let stale = registry.begin("main");
+        let live = registry.begin("main");
+
+        assert!(!registry.install("main", stale), "an older generation never installs");
+        assert!(registry.install("main", live));
+        let active = registry.get("main").unwrap();
+        assert_eq!(active.generation, live);
+        assert_eq!(active.phase, Phase::Live);
+        assert!(!registry.install("main", live), "an installed entry does not reinstall");
+        assert!(!registry.install("main", stale));
+    }
+
+    #[test]
+    fn an_out_of_order_connect_drops_its_socket_unserved() {
+        tauri::async_runtime::block_on(async {
+            let live_endpoint = endpoint(Script::Wait).await;
+            let stale_endpoint = endpoint(Script::Wait).await;
+            let registry = Arc::new(SubscriptionRegistry::default());
+            let stale = registry.begin("main");
+            let live = registry.begin("main");
+
+            // The newer connect resolves first and claims the label.
+            let (live_go, live_wait) = oneshot::channel::<()>();
+            let url = live_endpoint.url.clone();
+            let driving = Arc::clone(&registry);
+            let live_task = tauri::async_runtime::spawn(async move {
+                driving
+                    .drive(
+                        "main",
+                        live,
+                        hub::connect_with(
+                            |request| async move {
+                                let _ = live_wait.await;
+                                tokio_tungstenite::connect_async(request).await
+                            },
+                            &url,
+                            "test-token",
+                        ),
+                        |_| Ok(()),
+                    )
+                    .await;
+            });
+            assert!(registry.attach("main", live, live_task));
+            let _ = live_go.send(());
+            wait_for(|| registry.get("main").is_some_and(|active| active.phase == Phase::Live)).await;
+
+            // The older connect resolves afterwards: its socket is dropped unserved.
+            let (stale_go, stale_wait) = oneshot::channel::<()>();
+            let url = stale_endpoint.url.clone();
+            let stale_frames = Arc::new(Mutex::new(Vec::new()));
+            let recorded = Arc::clone(&stale_frames);
+            let driving = Arc::clone(&registry);
+            tauri::async_runtime::spawn(async move {
+                driving
+                    .drive(
+                        "main",
+                        stale,
+                        hub::connect_with(
+                            |request| async move {
+                                let _ = stale_wait.await;
+                                tokio_tungstenite::connect_async(request).await
+                            },
+                            &url,
+                            "test-token",
+                        ),
+                        move |frame| {
+                            recorded.lock().unwrap_or_else(PoisonError::into_inner).push(frame.seq);
+                            Ok(())
+                        },
+                    )
+                    .await;
+            });
+            let _ = stale_go.send(());
+
+            within("the stale socket to close", stale_endpoint.closed).await.unwrap();
+            assert!(
+                stale_frames.lock().unwrap_or_else(PoisonError::into_inner).is_empty(),
+                "the stale sink never receives a frame"
+            );
+            let active = registry.get("main").expect("the newer generation survives");
+            assert_eq!(active.generation, live);
+            assert_eq!(active.phase, Phase::Live);
+            registry.destroyed("main");
         });
     }
 
@@ -288,7 +608,7 @@ mod tests {
 
         // A destroyed window leaves no listener behind: a replacement window
         // under the same label registers its own.
-        registry.unhook("main");
+        registry.destroyed("main");
         assert!(registry.mark_hooked("main"));
     }
 }

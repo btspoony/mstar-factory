@@ -1,3 +1,4 @@
+use std::future::Future;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -5,6 +6,7 @@ use futures_util::{Stream, StreamExt};
 use serde::{Deserialize, Serialize};
 use tokio::net::TcpStream;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::handshake::client::{Request, Response};
 use tokio_tungstenite::tungstenite::http::HeaderValue;
 use tokio_tungstenite::tungstenite::{Error as WsError, Message, Result as WsResult};
 use tokio_tungstenite::{connect_async, MaybeTlsStream, WebSocketStream};
@@ -57,9 +59,9 @@ pub fn stage_url(factory_id: &str) -> String {
     format!("{WS_ORIGIN}/ws/factories/{}/stage", encode_segment(factory_id))
 }
 
-/// Opens one authenticated socket: the bearer is the only place the token
-/// leaves `TokenCell`, and it never appears in an error message.
-pub async fn connect(url: &str, token: &str) -> Result<HubSocket, ShellError> {
+/// The upgrade request: the bearer is the only place the token leaves
+/// `TokenCell`, and it never appears in an error message.
+fn upgrade_request(url: &str, token: &str) -> Result<Request, ShellError> {
     let unreachable =
         |error: String| ShellError::new("HUB_UNREACHABLE", format!("Hub unreachable: {error}"));
     let mut request = url
@@ -68,15 +70,39 @@ pub async fn connect(url: &str, token: &str) -> Result<HubSocket, ShellError> {
     let bearer = HeaderValue::from_str(&format!("Bearer {token}"))
         .map_err(|_| unreachable("the bearer is not a header value".to_string()))?;
     request.headers_mut().insert("authorization", bearer);
-    match connect_async(request).await {
+    Ok(request)
+}
+
+/// `connect` with the transport injected, so a test can hold a connect open and
+/// resolve it — or drop it — by hand. The request is built here either way, so
+/// the bearer never leaves this module.
+pub async fn connect_with<C, F>(
+    connector: C,
+    url: &str,
+    token: &str,
+) -> Result<HubSocket, ShellError>
+where
+    C: FnOnce(Request) -> F,
+    F: Future<Output = Result<(HubSocket, Response), WsError>>,
+{
+    let request = upgrade_request(url, token)?;
+    match connector(request).await {
         Ok((socket, _)) => Ok(socket),
         // A refused upgrade is an HTTP answer — 401, 403 or 404 by `ws.ts`.
         Err(WsError::Http(response)) => Err(ShellError::new(
             "HUB_WS_REFUSED",
             format!("WebSocket upgrade answered HTTP {}", response.status().as_u16()),
         )),
-        Err(error) => Err(unreachable(error.to_string())),
+        Err(error) => Err(ShellError::new(
+            "HUB_UNREACHABLE",
+            format!("Hub unreachable: {error}"),
+        )),
     }
+}
+
+/// Opens one authenticated socket.
+pub async fn connect(url: &str, token: &str) -> Result<HubSocket, ShellError> {
+    connect_with(|request| connect_async(request), url, token).await
 }
 
 /// One Hub event as the webview sees it: the wire envelope itself. `seq` is the
@@ -87,7 +113,7 @@ pub struct HubEventFrame {
     pub event: serde_json::Value,
 }
 
-fn disconnected(code: Option<u16>) -> HubEventFrame {
+pub fn disconnected(code: Option<u16>) -> HubEventFrame {
     HubEventFrame {
         seq: 0,
         event: serde_json::json!({ "type": "hub.disconnected", "code": code }),

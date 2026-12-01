@@ -35,10 +35,6 @@ function renderPanel(panel: ProbePanel): void {
 const flow = createRefreshFlow({
   invoke: (command, args) => invoke(command, args),
   openChannel: (onFrame) => new Channel<HubEventFrame>(onFrame),
-  onPageHide: (handler) => {
-    window.addEventListener("pagehide", handler);
-    window.addEventListener("beforeunload", handler);
-  },
   showStatus: (configured, ping, tokenError, lastEvent) => {
     const { label, tone } = hubStatus(configured, ping, tokenError, lastEvent);
     statusLine.textContent = label;
@@ -47,6 +43,9 @@ const flow = createRefreshFlow({
   showPanel: renderPanel,
   rows: () => rows,
 });
+
+window.addEventListener("pagehide", () => flow.dispose());
+window.addEventListener("beforeunload", () => flow.dispose());
 
 refreshButton.addEventListener("click", () => {
   refreshButton.disabled = true;

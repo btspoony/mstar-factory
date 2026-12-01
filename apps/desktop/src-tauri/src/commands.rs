@@ -215,30 +215,33 @@ pub async fn subscribe_hub_events(
     })?;
     let label = window.label().to_string();
     let registry = Arc::clone(registry.inner());
-    // Replacement runs before the connect: a failed attempt must not leave the
-    // prior socket delivering to a webview that believes it re-subscribed.
-    let _ = registry.remove(&label);
-    let socket = hub::connect(&url, &token).await?;
+
+    // Prologue without an await: the `Pending` entry and its task handle exist
+    // before any connect is polled, so a teardown during the handshake cancels
+    // the connection instead of leaving it to be installed afterwards.
+    let generation = registry.begin(&label);
     if registry.mark_hooked(&label) {
         let destroyed = Arc::clone(&registry);
         let window_label = label.clone();
         window.on_window_event(move |event| {
             if matches!(event, WindowEvent::Destroyed) {
-                destroyed.remove(&window_label);
-                destroyed.unhook(&window_label);
+                destroyed.destroyed(&window_label);
             }
         });
     }
-    let cleanup = Arc::clone(&registry);
-    let task_label = label.clone();
-    registry.replace(&label, move |generation| async move {
-        hub::run_subscription(socket, |frame| {
-            // A closed window leaves nothing to send to; the task ends with it.
-            channel.send(frame).map_err(|error| error.to_string())
+    let task = {
+        let registry = Arc::clone(&registry);
+        let task_label = label.clone();
+        tauri::async_runtime::spawn(async move {
+            registry
+                .drive(&task_label, generation, hub::connect(&url, &token), |frame| {
+                    // A closed window leaves nothing to send to; the task ends with it.
+                    channel.send(frame).map_err(|error| error.to_string())
+                })
+                .await;
         })
-        .await;
-        cleanup.remove_if_generation(&task_label, generation);
-    });
+    };
+    registry.attach(&label, generation, task);
     Ok(())
 }
 

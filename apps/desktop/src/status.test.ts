@@ -11,6 +11,7 @@ import {
   probeRows,
   toShellError,
   type HubEventFrame,
+  type FlowState,
   type PingOutcome,
   type ProbePanel,
   type ProbeRow,
@@ -191,8 +192,12 @@ describe("createRefreshFlow", () => {
       lastEvent: string | null;
     }>;
     subscribeCount(): number;
+    unsubscribeCount(): number;
+    /** Resolves once the flow has issued the next `command`. */
+    whenCommand(command: string): Promise<void>;
     emit(type: string): void;
-    pageHide(): void;
+    dispose(): void;
+    state(): FlowState;
   }
 
   interface Options {
@@ -200,6 +205,9 @@ describe("createRefreshFlow", () => {
     readonly tokenError?: ShellError;
     readonly pingError?: ShellError;
     readonly probe?: () => Promise<ProbeReport>;
+    readonly tokenGate?: Promise<void>;
+    readonly pingGate?: Promise<void>;
+    readonly subscribeGate?: Promise<void>;
   }
 
   const report = (): ProbeReport => ({
@@ -221,20 +229,36 @@ describe("createRefreshFlow", () => {
     const panels: ProbePanel[] = [];
     const statuses: Harness["statuses"] = [];
     const channels: Array<(frame: HubEventFrame) => void> = [];
-    let pageHide: (() => void) | null = null;
+    const waiters: Array<{ command: string; target: number; resolve: () => void }> = [];
+    const count = (command: string): number =>
+      commands.filter((each) => each === command).length;
+    const reached = (command: string): void => {
+      for (let index = waiters.length - 1; index >= 0; index -= 1) {
+        const waiter = waiters[index]!;
+        if (waiter.command === command && count(command) >= waiter.target) {
+          waiters.splice(index, 1);
+          waiter.resolve();
+        }
+      }
+    };
     const flow = createRefreshFlow({
       invoke: async (command) => {
         commands.push(command);
+        reached(command);
         switch (command) {
           case "read_hub_token":
+            await options.tokenGate;
             if (options.tokenError !== undefined) throw options.tokenError;
             return { configured: options.configured ?? true };
           case "ping_hub":
+            await options.pingGate;
             if (options.pingError !== undefined) throw options.pingError;
             return { origin: "127.0.0.1:4270", latencyMs: 1 };
           case "probe_env":
             return (options.probe ?? (async () => report()))();
           case "subscribe_hub_events":
+            await options.subscribeGate;
+            return null;
           case "unsubscribe_hub_events":
             return null;
           default:
@@ -244,9 +268,6 @@ describe("createRefreshFlow", () => {
       openChannel: (onFrame) => {
         channels.push(onFrame);
         return "channel";
-      },
-      onPageHide: (handler) => {
-        pageHide = handler;
       },
       showStatus: (configured, ping, tokenError, lastEvent) => {
         statuses.push({ configured, ping, tokenError, lastEvent });
@@ -261,9 +282,15 @@ describe("createRefreshFlow", () => {
       commands,
       panels,
       statuses,
-      subscribeCount: () => commands.filter((command) => command === "subscribe_hub_events").length,
+      subscribeCount: () => count("subscribe_hub_events"),
+      unsubscribeCount: () => count("unsubscribe_hub_events"),
+      whenCommand: (command) =>
+        new Promise<void>((resolve) => {
+          waiters.push({ command, target: count(command) + 1, resolve });
+        }),
       emit: (type) => channels.at(-1)?.({ seq: 1, event: { type } }),
-      pageHide: () => pageHide?.(),
+      dispose: () => flow.dispose(),
+      state: () => flow.state(),
     };
   }
 
@@ -345,11 +372,76 @@ describe("createRefreshFlow", () => {
     expect(h.subscribeCount()).toBe(2);
   });
 
-  it("retires the socket when the page goes away", async () => {
+  it("retires a live subscription once and then ignores refreshes", async () => {
     const h = harness();
     await h.flow.refresh();
-    h.pageHide();
-    expect(h.commands).toContain("unsubscribe_hub_events");
+    expect(h.subscribeCount()).toBe(1);
+
+    h.dispose();
+    expect(h.unsubscribeCount()).toBe(1);
+    expect(h.state().disposed).toBe(true);
+
+    h.dispose();
+    expect(h.unsubscribeCount(), "a second teardown is a no-op").toBe(1);
+
+    const before = [...h.commands];
+    await h.flow.refresh();
+    expect(h.commands, "a refresh after dispose issues no invoke").toEqual(before);
+  });
+
+  it("stops at a teardown during the token read", async () => {
+    const gate = deferred<void>();
+    const h = harness({ tokenGate: gate.promise });
+    const started = h.whenCommand("read_hub_token");
+    const running = h.flow.refresh();
+    await started;
+
+    h.dispose();
+    gate.resolve();
+    await running;
+    expect(h.commands, "no ping and no subscription follow").toEqual(["read_hub_token"]);
+  });
+
+  it("stops at a teardown during the ping", async () => {
+    const gate = deferred<void>();
+    const h = harness({ pingGate: gate.promise });
+    const started = h.whenCommand("ping_hub");
+    const running = h.flow.refresh();
+    await started;
+
+    h.dispose();
+    gate.resolve();
+    await running;
+    expect(h.commands).toEqual(["read_hub_token", "ping_hub"]);
+    expect(h.unsubscribeCount()).toBe(0);
+  });
+
+  it("unsubscribes once when the page leaves during the subscribe invoke", async () => {
+    const gate = deferred<void>();
+    const h = harness({ subscribeGate: gate.promise });
+    const started = h.whenCommand("subscribe_hub_events");
+    const running = h.flow.refresh();
+    await started;
+
+    h.dispose();
+    expect(h.unsubscribeCount(), "the retire waits for the invoke to settle").toBe(0);
+    gate.resolve();
+    await running;
+    expect(h.unsubscribeCount()).toBe(1);
+    expect(h.commands).not.toContain("probe_env");
+  });
+
+  it("runs a fresh flow normally after a dispose", async () => {
+    const first = harness();
+    await first.flow.refresh();
+    first.dispose();
+    expect(first.state().disposed).toBe(true);
+
+    const second = harness();
+    await second.flow.refresh();
+    expect(second.subscribeCount()).toBe(1);
+    expect(second.commands).toContain("probe_env");
+    expect(second.state().disposed).toBe(false);
   });
 
   it("subscribes to nothing while the token is unconfigured", async () => {

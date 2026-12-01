@@ -130,8 +130,6 @@ export interface RefreshFlowDeps {
   readonly invoke: Invoke;
   /** A fresh IPC channel that delivers summary frames to `onFrame`. */
   readonly openChannel: (onFrame: (frame: HubEventFrame) => void) => unknown;
-  /** Registers the teardown handler the page runs when it is going away. */
-  readonly onPageHide: (handler: () => void) => void;
   readonly showStatus: (
     configured: boolean,
     ping: PingOutcome,
@@ -142,9 +140,21 @@ export interface RefreshFlowDeps {
   readonly rows: () => ProbeRow[];
 }
 
+/** A snapshot of what the flow last told the page. */
+export interface FlowState {
+  readonly configured: boolean;
+  readonly ping: PingOutcome;
+  readonly tokenError: ShellError | null;
+  readonly lastEvent: string | null;
+  readonly disposed: boolean;
+}
+
 export interface RefreshFlow {
   refresh(): Promise<void>;
   ensureSummarySubscription(): Promise<void>;
+  /** The page is going away: no later invoke may start, and the socket is retired. */
+  dispose(): void;
+  state(): FlowState;
 }
 
 /**
@@ -152,9 +162,15 @@ export interface RefreshFlow {
  * The subscription starts once the token and the Hub are known good and before the
  * probe, so a slow probe cannot hide events; it is idempotent while live, and only
  * a `hub.disconnected` frame (or a refresh after it) starts a new one — never a
- * reconnect loop. `pagehide` retires the socket with the page.
+ * reconnect loop. `dispose()` (pagehide/beforeunload) is checked at every async
+ * boundary, so a teardown during the token read, the ping or the subscribe invoke
+ * cannot leave a socket behind.
  */
 export function createRefreshFlow(deps: RefreshFlowDeps): RefreshFlow {
+  let disposed = false;
+  let live = false;
+  let subscriptionCreated = false;
+  let subscribeInFlight = false;
   let configured = true;
   let tokenError: ShellError | null = null;
   let ping: PingOutcome = {
@@ -162,30 +178,56 @@ export function createRefreshFlow(deps: RefreshFlowDeps): RefreshFlow {
     error: { code: "HUB_UNREACHABLE", message: "no ping yet" },
   };
   let lastEvent: string | null = null;
-  let live = false;
 
-  const paint = (): void => deps.showStatus(configured, ping, tokenError, lastEvent);
+  const paint = (): void => {
+    if (!disposed) deps.showStatus(configured, ping, tokenError, lastEvent);
+  };
+
+  // One unsubscribe per created subscription, whether the page goes away live or
+  // while the subscribe invoke is still settling.
+  const unsubscribeOnce = async (): Promise<void> => {
+    if (!subscriptionCreated) return;
+    subscriptionCreated = false;
+    live = false;
+    // The page is going away; a failed teardown has nobody left to report to.
+    await deps.invoke("unsubscribe_hub_events").catch(() => undefined);
+  };
 
   const ensureSummarySubscription = async (): Promise<void> => {
-    if (live || !configured || tokenError !== null || !ping.ok) return;
+    if (disposed || live || !configured || tokenError !== null || !ping.ok) return;
     const channel = deps.openChannel((frame) => {
+      if (disposed) return;
       // The socket task ends with this frame; the next refresh starts one new.
       live = frame.event.type !== "hub.disconnected";
       lastEvent = frame.event.type;
       paint();
     });
     live = true;
+    subscriptionCreated = true;
+    subscribeInFlight = true;
     try {
       await deps.invoke("subscribe_hub_events", { kind: "summary", factoryId: null, channel });
     } catch (error) {
-      // No event arrived: the shell's code stands in, so the line names why.
+      subscribeInFlight = false;
       live = false;
-      lastEvent = toShellError(error).code;
-      paint();
+      subscriptionCreated = false;
+      if (!disposed) {
+        // No event arrived: the shell's code stands in, so the line names why.
+        lastEvent = toShellError(error).code;
+        paint();
+      }
+      return;
+    }
+    subscribeInFlight = false;
+    if (disposed) {
+      // The page left while the command was starting the subscription: retire it
+      // now that it exists, and never start the probe.
+      await unsubscribeOnce();
     }
   };
 
   const refresh = async (): Promise<void> => {
+    if (disposed) return;
     // The ping runs whatever the token state is: connectivity and token state
     // are independent, and a token-read error becomes the status suffix. The
     // cell is cleared Rust-side on every failed path, so no stale bearer
@@ -198,28 +240,39 @@ export function createRefreshFlow(deps: RefreshFlowDeps): RefreshFlow {
       configured = false;
       tokenError = toShellError(error);
     }
+    if (disposed) return;
     try {
       const { origin } = (await deps.invoke("ping_hub")) as { origin: string };
       ping = { ok: true, origin };
     } catch (error) {
       ping = { ok: false, error: toShellError(error) };
     }
+    if (disposed) return;
     paint();
     await ensureSummarySubscription();
+    if (disposed) return;
     try {
       const report = (await deps.invoke("probe_env")) as ProbeReport;
-      deps.showPanel(probePanel(deps.rows(), { ok: true, report }));
+      if (!disposed) deps.showPanel(probePanel(deps.rows(), { ok: true, report }));
     } catch (error) {
-      deps.showPanel(probePanel(deps.rows(), { ok: false, error: toShellError(error) }));
+      if (!disposed) deps.showPanel(probePanel(deps.rows(), { ok: false, error: toShellError(error) }));
     }
   };
 
-  deps.onPageHide(() => {
-    if (!live) return;
+  const dispose = (): void => {
+    if (disposed) return;
+    disposed = true;
     live = false;
-    // The page is going away; a failed teardown has nobody left to report to.
-    void deps.invoke("unsubscribe_hub_events").catch(() => undefined);
-  });
+    // A subscribe still in flight retires the socket when it settles: the entry
+    // may not exist yet, so unsubscribing now could race ahead of it.
+    if (subscribeInFlight) return;
+    void unsubscribeOnce();
+  };
 
-  return { refresh, ensureSummarySubscription };
+  return {
+    refresh,
+    ensureSummarySubscription,
+    dispose,
+    state: () => ({ configured, ping, tokenError, lastEvent, disposed }),
+  };
 }
