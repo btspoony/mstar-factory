@@ -1,0 +1,102 @@
+# The foreman sdk profile (A-11): the shipped `sdk` bundle plus this overlay.
+# It carries the same base boundary as the headless profile, and closes every `sdk-app` addition
+# except the two rows the SDK app cannot start without (`sdk-app-startup`, `sdk-jsonrpc-server`).
+- id: credentials
+  disabled: false
+
+- id: authorization
+  disabled: false
+
+- id: deepseek-account
+  disabled: false
+
+# Session adoption and persistence read the registry's projection; the sdk bundle leaves it disabled.
+- id: agent-preset-registry
+  disabled: false
+
+- id: tool-plugin-manager
+  disabled: true
+
+- id: tool-bash
+  disabled: true
+
+- id: tool-pwsh
+  disabled: true
+
+- id: tool-fs
+  disabled: true
+
+- id: tool-fs-search
+  disabled: true
+
+- id: tool-subagent
+  disabled: true
+
+- id: tool-subagent-control
+  disabled: true
+
+- id: tool-subagent-fork
+  disabled: true
+
+- id: tool-workflow
+  disabled: true
+
+- id: action-cards
+  disabled: true
+
+- id: connection
+  disabled: true
+
+- id: cordis-host-runner
+  disabled: true
+
+- id: creation-recommendations
+  disabled: true
+
+- id: deliverable-file-references
+  disabled: true
+
+- id: file-reference-local
+  disabled: true
+
+- id: file-upload
+  disabled: true
+
+- id: mcp-manager
+  disabled: true
+
+- id: office-kit
+  disabled: true
+
+- id: plugin-recommendations
+  disabled: true
+
+- id: present
+  disabled: true
+
+- id: schedule
+  disabled: true
+
+- id: skill-office
+  disabled: true
+
+- id: time-context
+  disabled: true
+
+- id: tool-ask-user
+  disabled: true
+
+- id: tool-cordis
+  disabled: true
+
+- id: tool-document
+  disabled: true
+
+- id: tool-schedule
+  disabled: true
+
+- id: workspace
+  disabled: true
+
+- id: workspace-dependencies
+  disabled: true

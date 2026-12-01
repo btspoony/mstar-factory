@@ -1,0 +1,115 @@
+{
+  "pin": "0.2.3-alpha.3",
+  "rows": [
+    {
+      "id": "action-cards",
+      "disposition": "closed",
+      "source": "A-11"
+    },
+    {
+      "id": "connection",
+      "disposition": "closed",
+      "source": "phase0-classified"
+    },
+    {
+      "id": "cordis-host-runner",
+      "disposition": "closed",
+      "source": "A-11"
+    },
+    {
+      "id": "creation-recommendations",
+      "disposition": "closed",
+      "source": "A-11"
+    },
+    {
+      "id": "deliverable-file-references",
+      "disposition": "closed",
+      "source": "phase0-classified"
+    },
+    {
+      "id": "file-reference-local",
+      "disposition": "closed",
+      "source": "phase0-classified"
+    },
+    {
+      "id": "file-upload",
+      "disposition": "closed",
+      "source": "phase0-classified"
+    },
+    {
+      "id": "mcp-manager",
+      "disposition": "closed",
+      "source": "A-11"
+    },
+    {
+      "id": "office-kit",
+      "disposition": "closed",
+      "source": "A-11"
+    },
+    {
+      "id": "plugin-recommendations",
+      "disposition": "closed",
+      "source": "A-11"
+    },
+    {
+      "id": "present",
+      "disposition": "closed",
+      "source": "A-11"
+    },
+    {
+      "id": "schedule",
+      "disposition": "closed",
+      "source": "phase0-classified"
+    },
+    {
+      "id": "sdk-app-startup",
+      "disposition": "required-enabled",
+      "source": "phase0-classified"
+    },
+    {
+      "id": "sdk-jsonrpc-server",
+      "disposition": "required-enabled",
+      "source": "phase0-classified"
+    },
+    {
+      "id": "skill-office",
+      "disposition": "closed",
+      "source": "A-11"
+    },
+    {
+      "id": "time-context",
+      "disposition": "closed",
+      "source": "phase0-classified"
+    },
+    {
+      "id": "tool-ask-user",
+      "disposition": "closed",
+      "source": "A-11"
+    },
+    {
+      "id": "tool-cordis",
+      "disposition": "closed",
+      "source": "A-11"
+    },
+    {
+      "id": "tool-document",
+      "disposition": "closed",
+      "source": "A-11"
+    },
+    {
+      "id": "tool-schedule",
+      "disposition": "closed",
+      "source": "A-11"
+    },
+    {
+      "id": "workspace",
+      "disposition": "closed",
+      "source": "phase0-classified"
+    },
+    {
+      "id": "workspace-dependencies",
+      "disposition": "closed",
+      "source": "A-11"
+    }
+  ]
+}

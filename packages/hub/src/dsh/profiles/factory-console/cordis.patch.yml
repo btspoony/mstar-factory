@@ -1,0 +1,22 @@
+# The factory console profile (A-27): an empty bundle list, so these five rows are the whole tree.
+# No agent, tool, persistence or sandbox row is mounted: nothing in this profile runs a turn.
+- insert:
+    - id: credentials
+      name: '@deepseek-ai/dsh-credentials-local'
+
+    - id: authorization
+      name: '@deepseek-ai/dsh-authorization'
+
+    - id: webserver
+      name: '@deepseek-ai/dsh-host-webserver'
+      config:
+        host: '127.0.0.1'
+        port: 0
+
+    - id: deepseek-account
+      name: '@deepseek-ai/dsh-deepseek-account'
+
+    # Resolved relative to this profile directory; the guard copies the fixture next to it as `signin`.
+    # A committed absolute path would be machine-dependent, and dsh still resolves it to an absolute name.
+    - id: factory-console-signin
+      name: ./signin

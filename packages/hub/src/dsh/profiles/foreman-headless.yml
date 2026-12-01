@@ -1,0 +1,35 @@
+# The foreman headless profile (A-11): the shipped `headless` bundle plus this overlay.
+# Layer 1 of the no-shell boundary: every shell, file-writer, subagent and workflow row stays disabled.
+# The three credential rows are re-enabled exactly as the shipped headless README instructs.
+- id: credentials
+  disabled: false
+
+- id: authorization
+  disabled: false
+
+- id: deepseek-account
+  disabled: false
+
+- id: tool-bash
+  disabled: true
+
+- id: tool-pwsh
+  disabled: true
+
+- id: tool-fs
+  disabled: true
+
+- id: tool-fs-search
+  disabled: true
+
+- id: tool-subagent
+  disabled: true
+
+- id: tool-subagent-control
+  disabled: true
+
+- id: tool-subagent-fork
+  disabled: true
+
+- id: tool-workflow
+  disabled: true

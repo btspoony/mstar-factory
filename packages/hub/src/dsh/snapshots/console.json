@@ -1,0 +1,32 @@
+{
+  "$snapshot": {
+    "pin": "0.2.3-alpha.3",
+    "profile": "console"
+  },
+  "config": [
+    {
+      "id": "credentials",
+      "name": "@deepseek-ai/dsh-credentials-local"
+    },
+    {
+      "id": "authorization",
+      "name": "@deepseek-ai/dsh-authorization"
+    },
+    {
+      "config": {
+        "host": "127.0.0.1",
+        "port": 0
+      },
+      "id": "webserver",
+      "name": "@deepseek-ai/dsh-host-webserver"
+    },
+    {
+      "id": "deepseek-account",
+      "name": "@deepseek-ai/dsh-deepseek-account"
+    },
+    {
+      "id": "factory-console-signin",
+      "name": "file://$DSH_HOME/profiles/factory-console/signin"
+    }
+  ]
+}
