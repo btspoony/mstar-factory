@@ -4,11 +4,14 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { DSH_PIN } from "./pin.ts";
 import {
+  acquireValidationLock,
   childState,
   GENERATION_FILES,
+  lockPath,
   publishCandidate,
   publishSnapshots,
   recoverSnapshots,
+  releaseValidationLock,
   removeRoot,
   writeAtomic,
   type Generation,
@@ -21,6 +24,9 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  // A lock lives in the OS temp directory, so removing the test directory does not remove it.
+  releaseValidationLock(base);
+  releaseValidationLock(join(base, "evidence"));
   rmSync(base, { recursive: true, force: true });
 });
 
@@ -189,6 +195,35 @@ describe("publishSnapshots rename repair", () => {
   });
 });
 
+describe("publishSnapshots restore versus cleanup", () => {
+  it("reports RENAME_FAILED with the old current when only the staging cleanup fails", () => {
+    publishSnapshots(generation("old"), { base });
+    let stagingRemovals = 0;
+
+    const result = publishSnapshots(generation("new"), {
+      base,
+      io: {
+        rename: (from: string, to: string): void => {
+          if (from.endsWith("/snapshots.staging") && to.endsWith("/snapshots")) throw new Error("EIO");
+          renameSync(from, to);
+        },
+        rm: (path: string): void => {
+          if (path.endsWith("snapshots.staging")) {
+            stagingRemovals++;
+            if (stagingRemovals > 1) throw new Error("EBUSY");
+          }
+          rmSync(path, { recursive: true, force: true });
+        },
+      },
+    });
+
+    expect(result.ok).toBe(false);
+    expect(result.ok === false && result.reason).toMatch(/^RENAME_FAILED: /);
+    expect(result.ok === false && result.warning).toMatch(/^STAGING_CLEANUP_FAILED: EBUSY/);
+    expect(current("headless.json")).toBe("headless.json:old\n");
+  });
+});
+
 describe("recoverSnapshots", () => {
   it("removes staging and keeps the current generation", () => {
     publishSnapshots(generation("old"), { base });
@@ -340,6 +375,125 @@ describe("removeRoot", () => {
     expect(result.ok).toBe(false);
     expect(result.ok === false && result.cause).toBe("EPERM");
     expect(result.attempts).toBe(3);
+  });
+});
+
+describe("validation lock", () => {
+  it("refuses a missing or relative evidence directory", () => {
+    expect(acquireValidationLock(undefined)).toEqual({ ok: false, reason: "VALIDATION_REFUSED: INPUT_INVALID" });
+    expect(acquireValidationLock("relative/dir")).toEqual({ ok: false, reason: "VALIDATION_REFUSED: INPUT_INVALID" });
+  });
+
+  it("takes the lock, refuses a live holder, and releases", () => {
+    expect(acquireValidationLock(base)).toEqual({ ok: true });
+    expect(existsSync(lockPath(base))).toBe(true);
+
+    const held = acquireValidationLock(base, { kill: () => true });
+
+    expect(held).toEqual({ ok: false, reason: "VALIDATION_REFUSED: LOCK_HELD" });
+    releaseValidationLock(base);
+    expect(existsSync(lockPath(base))).toBe(false);
+  });
+
+  it("replaces a lock whose recorded pid is proven dead", () => {
+    expect(acquireValidationLock(base)).toEqual({ ok: true });
+    writeFileSync(lockPath(base), `${JSON.stringify({ pid: 424242 })}\n`);
+    const dead = () => {
+      const error = new Error("ESRCH");
+      Object.assign(error, { code: "ESRCH" });
+      throw error;
+    };
+
+    expect(acquireValidationLock(base, { kill: dead })).toEqual({ ok: true });
+    expect(JSON.parse(readFileSync(lockPath(base), "utf8")).pid).toBe(process.pid);
+    releaseValidationLock(base);
+  });
+
+  it("refuses a lock it cannot verify", () => {
+    writeFileSync(lockPath(base), "not json");
+    expect(acquireValidationLock(base)).toEqual({ ok: false, reason: "VALIDATION_REFUSED: LOCK_UNVERIFIED: unreadable lock content" });
+
+    writeFileSync(lockPath(base), `${JSON.stringify({ pid: 424242 })}\n`);
+    const denied = () => {
+      const error = new Error("EPERM");
+      Object.assign(error, { code: "EPERM" });
+      throw error;
+    };
+    expect(acquireValidationLock(base, { kill: denied })).toEqual({
+      ok: false,
+      reason: "VALIDATION_REFUSED: LOCK_UNVERIFIED: the recorded pid is not proven dead",
+    });
+    releaseValidationLock(base);
+  });
+
+  it("blocks publication while the lock exists", () => {
+    const dir = evidence(validReport);
+    expect(acquireValidationLock(dir)).toEqual({ ok: true });
+
+    expect(publishCandidate(dir, { base })).toEqual({ ok: false, reason: "PUBLISH_REFUSED: VALIDATION_LOCKED" });
+    expect(existsSync(join(base, "snapshots"))).toBe(false);
+    releaseValidationLock(dir);
+  });
+});
+
+describe("publishCandidate consumption", () => {
+  it("publishes nothing when the consume move fails and leaves the pair canonical", () => {
+    const dir = evidence(validReport);
+    const reportBefore = readFileSync(join(dir, "phase0-report.json"), "utf8");
+
+    const result = publishCandidate(dir, {
+      base,
+      io: {
+        rename: (from: string, to: string): void => {
+          if (to.endsWith("phase0-report.json.publishing")) throw new Error("EBUSY");
+          renameSync(from, to);
+        },
+      },
+    });
+
+    expect(result.ok).toBe(false);
+    expect(result.ok === false && result.reason).toMatch(/^CONSUME_FAILED: /);
+    expect(existsSync(join(base, "snapshots"))).toBe(false);
+    expect(readFileSync(join(dir, "phase0-report.json"), "utf8")).toBe(reportBefore);
+    expect(existsSync(join(dir, "candidate"))).toBe(true);
+  });
+
+  it("restores the canonical pair when publication fails after consumption", () => {
+    publishSnapshots(generation("old"), { base });
+    const dir = evidence(validReport);
+    const reportBefore = readFileSync(join(dir, "phase0-report.json"), "utf8");
+
+    const result = publishCandidate(dir, {
+      base,
+      io: ioFailing((from, to) => from === "snapshots.staging" && to === "snapshots"),
+    });
+
+    expect(result.ok).toBe(false);
+    expect(result.ok === false && result.reason).toMatch(/^RENAME_FAILED: /);
+    expect(readFileSync(join(dir, "phase0-report.json"), "utf8")).toBe(reportBefore);
+    expect(existsSync(join(dir, "candidate"))).toBe(true);
+    expect(current("headless.json")).toBe("headless.json:old\n");
+  });
+
+  it("reports a failed final rename as a warning and still refuses a replay", () => {
+    const dir = evidence(validReport);
+
+    const result = publishCandidate(dir, {
+      base,
+      io: {
+        rename: (from: string, to: string): void => {
+          if (to.endsWith("phase0-report.json.published")) throw new Error("EIO");
+          renameSync(from, to);
+        },
+      },
+    });
+
+    expect(result.ok).toBe(true);
+    expect(result.ok === true && result.warning).toMatch(/CONSUME_RENAME_FAILED: EIO/);
+    expect(existsSync(join(dir, "phase0-report.json"))).toBe(false);
+    expect(existsSync(join(dir, "phase0-report.json.publishing"))).toBe(true);
+
+    expect(publishCandidate(dir, { base })).toEqual({ ok: false, reason: "PUBLISH_REFUSED: REPORT_CONSUMED" });
   });
 });
 

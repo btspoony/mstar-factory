@@ -1,6 +1,8 @@
 import { cp } from "node:fs/promises";
+import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { tmpdir } from "node:os";
+import { dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { DSH_PIN, type DshTarget, type ProfileId, type RunDsh } from "./pin.ts";
 import { normalizeDump, serializeTree, type NormalizedTree } from "./yaml.ts";
@@ -80,21 +82,80 @@ export interface TransactionOptions extends TransactionPaths {
   readonly io?: Partial<TransactionIo>;
 }
 
-export type PublishResult = { readonly ok: true; readonly warning?: string } | { readonly ok: false; readonly reason: string };
+export type PublishResult =
+  | { readonly ok: true; readonly warning?: string }
+  | { readonly ok: false; readonly reason: string; readonly warning?: string };
 
 /** The evidence marker that keeps a stale go report from being published by an aborted validation. */
 export const PUBLISH_BLOCK = ".publish-block";
 
 /** Writes one file through a temporary sibling, and removes that sibling whenever it still exists. */
-export function writeAtomic(dir: string, name: string, content: string): void {
-  const target = join(dir, name);
-  const temp = `${target}.tmp`;
+function writeFileAtomic(file: string, content: string): void {
+  const temp = `${file}.tmp`;
   try {
     writeFileSync(temp, content);
-    renameSync(temp, target);
+    renameSync(temp, file);
   } finally {
     rmSync(temp, { force: true });
   }
+}
+
+export function writeAtomic(dir: string, name: string, content: string): void {
+  writeFileAtomic(join(dir, name), content);
+}
+
+/** The external validation lock path for one evidence directory. */
+export function lockPath(evidenceDir: string): string {
+  const key = createHash("sha256").update(resolve(evidenceDir)).digest("hex");
+  return join(tmpdir(), `mstar-phase0-${key}.lock`);
+}
+
+export interface LockSeams {
+  readonly kill?: (pid: number, signal: 0) => unknown;
+  readonly readLock?: (path: string) => string;
+  readonly writeLock?: (path: string, content: string) => void;
+}
+
+export type LockResult = { readonly ok: true } | { readonly ok: false; readonly reason: string };
+
+/**
+ * The first validation operation: one lock per evidence directory in the OS temp directory. A lock
+ * whose recorded pid is proven dead (ESRCH only) is replaced; anything unverifiable refuses.
+ */
+export function acquireValidationLock(evidenceDir: string | undefined, seams: LockSeams = {}): LockResult {
+  if (evidenceDir === undefined || evidenceDir.length === 0 || !isAbsolute(evidenceDir)) {
+    return { ok: false, reason: "VALIDATION_REFUSED: INPUT_INVALID" };
+  }
+  const lock = lockPath(evidenceDir);
+  const readLock = seams.readLock ?? ((path: string) => readFileSync(path, "utf8"));
+  const writeLock = seams.writeLock ?? ((path: string, content: string) => writeFileAtomic(path, content));
+
+  if (existsSync(lock)) {
+    let recorded: unknown;
+    try {
+      recorded = JSON.parse(readLock(lock));
+    } catch {
+      return { ok: false, reason: "VALIDATION_REFUSED: LOCK_UNVERIFIED: unreadable lock content" };
+    }
+    if (!isPlainObject(recorded) || typeof recorded["pid"] !== "number") {
+      return { ok: false, reason: "VALIDATION_REFUSED: LOCK_UNVERIFIED: lock carries no pid" };
+    }
+    const state = childState(recorded["pid"], seams.kill ?? process.kill);
+    if (state === "alive") return { ok: false, reason: "VALIDATION_REFUSED: LOCK_HELD" };
+    if (state === "unverified") return { ok: false, reason: "VALIDATION_REFUSED: LOCK_UNVERIFIED: the recorded pid is not proven dead" };
+  }
+
+  try {
+    writeLock(lock, `${JSON.stringify({ pid: process.pid, startedAt: Date.now() })}\n`);
+  } catch (error) {
+    return { ok: false, reason: `VALIDATION_REFUSED: LOCK_UNVERIFIED: cannot write the lock: ${causeOf(error)}` };
+  }
+  return { ok: true };
+}
+
+/** Released under the same report-installed rule as the publish marker. */
+export function releaseValidationLock(evidenceDir: string): void {
+  rmSync(lockPath(evidenceDir), { force: true });
 }
 
 /** The first validation operation: no older go report may be published while this run is incomplete. */
@@ -176,15 +237,32 @@ export function publishSnapshots(files: Generation, options: TransactionOptions 
     if (existsSync(backup)) {
       try {
         io.rename(backup, current);
-        io.rm(staging);
-        return { ok: false, reason: `RENAME_FAILED: ${cause}` };
       } catch (restoreError) {
+        // Restoration failed: promote the still-complete new generation instead.
         try {
           io.rename(staging, current);
-          return { ok: true, warning: `RENAME_FAILED_THEN_PROMOTED: ${cause}; restore failed: ${causeOf(restoreError)}` };
         } catch (promoteError) {
-          return { ok: false, reason: `CURRENT_ABSENT: ${cause}; restore failed: ${causeOf(restoreError)}; promote failed: ${causeOf(promoteError)}` };
+          return {
+            ok: false,
+            reason: `CURRENT_ABSENT: ${cause}; restore failed: ${causeOf(restoreError)}; promote failed: ${causeOf(promoteError)}`,
+          };
         }
+        let warning = `RENAME_FAILED_THEN_PROMOTED: ${cause}; restore failed: ${causeOf(restoreError)}`;
+        if (existsSync(backup)) {
+          try {
+            io.rm(backup);
+          } catch (backupError) {
+            warning = `${warning}; BACKUP_CLEANUP_FAILED: ${causeOf(backupError)}`;
+          }
+        }
+        return { ok: true, warning };
+      }
+      // The old generation is restored; staging cleanup is a separate outcome.
+      try {
+        io.rm(staging);
+        return { ok: false, reason: `RENAME_FAILED: ${cause}` };
+      } catch (cleanupError) {
+        return { ok: false, reason: `RENAME_FAILED: ${cause}`, warning: `STAGING_CLEANUP_FAILED: ${causeOf(cleanupError)}` };
       }
     }
     try {
@@ -205,23 +283,30 @@ export function publishSnapshots(files: Generation, options: TransactionOptions 
 
 /**
  * The `--publish` gate: a validated, unconsumed evidence pair may be published, and nothing else may.
- * On success it consumes the pair so an old go can never be replayed.
+ * Consumption happens before `snapshots/` is touched, and a failed publication restores the pair.
  */
 export function publishCandidate(evidenceDir: string, options: TransactionOptions = {}): PublishResult {
   const io = { ...defaultIo, ...options.io };
-  if (existsSync(join(evidenceDir, PUBLISH_BLOCK))) {
-    return { ok: false, reason: "PUBLISH_REFUSED: VALIDATION_IN_PROGRESS" };
-  }
+  if (existsSync(lockPath(evidenceDir))) return { ok: false, reason: "PUBLISH_REFUSED: VALIDATION_LOCKED" };
+  if (existsSync(join(evidenceDir, PUBLISH_BLOCK))) return { ok: false, reason: "PUBLISH_REFUSED: VALIDATION_IN_PROGRESS" };
 
   const reportFile = join(evidenceDir, "phase0-report.json");
-  if (!existsSync(reportFile)) {
-    return { ok: false, reason: existsSync(`${reportFile}.published`) ? "PUBLISH_REFUSED: REPORT_CONSUMED" : "PUBLISH_REFUSED: REPORT_MISSING" };
-  }
+  const publishingReport = `${reportFile}.publishing`;
+  const publishedReport = `${reportFile}.published`;
   const candidateDir = join(evidenceDir, "candidate");
+  const publishingCandidate = join(evidenceDir, "candidate.publishing");
+  const publishedCandidate = join(evidenceDir, "candidate.published");
+
+  if (!existsSync(reportFile)) {
+    return {
+      ok: false,
+      reason: existsSync(publishedReport) || existsSync(publishingReport) ? "PUBLISH_REFUSED: REPORT_CONSUMED" : "PUBLISH_REFUSED: REPORT_MISSING",
+    };
+  }
   if (!existsSync(candidateDir)) {
     return {
       ok: false,
-      reason: existsSync(join(evidenceDir, "candidate.published")) ? "PUBLISH_REFUSED: CANDIDATE_CONSUMED" : "PUBLISH_REFUSED: CANDIDATE_MISSING",
+      reason: existsSync(publishedCandidate) || existsSync(publishingCandidate) ? "PUBLISH_REFUSED: CANDIDATE_CONSUMED" : "PUBLISH_REFUSED: CANDIDATE_MISSING",
     };
   }
 
@@ -251,21 +336,48 @@ export function publishCandidate(evidenceDir: string, options: TransactionOption
     }
   }
 
+  // Consume first: the canonical pair stops being publishable before `snapshots/` is touched.
+  const moved: ("report" | "candidate")[] = [];
+  try {
+    io.rename(reportFile, publishingReport);
+    moved.push("report");
+    io.rename(candidateDir, publishingCandidate);
+    moved.push("candidate");
+  } catch (error) {
+    if (moved.includes("report")) {
+      try {
+        io.rename(publishingReport, reportFile);
+      } catch {
+        // the pair stays under the .publishing names for inspection
+      }
+    }
+    return { ok: false, reason: `CONSUME_FAILED: ${causeOf(error)}` };
+  }
+
   let published: PublishResult;
   try {
     published = publishSnapshots(files, options);
   } catch (error) {
-    return { ok: false, reason: `PUBLISH_FAILED: ${causeOf(error)}` };
+    published = { ok: false, reason: `PUBLISH_FAILED: ${causeOf(error)}` };
   }
-  if (!published.ok) return { ok: false, reason: `PUBLISH_FAILED: ${published.reason}` };
+  if (!published.ok) {
+    try {
+      io.rename(publishingReport, reportFile);
+      io.rename(publishingCandidate, candidateDir);
+    } catch (restoreError) {
+      return { ok: false, reason: `PUBLISH_FAILED_RESTORE_FAILED: ${published.reason}; restore failed: ${causeOf(restoreError)}` };
+    }
+    return published;
+  }
 
   try {
-    io.rename(reportFile, `${reportFile}.published`);
-    io.rename(candidateDir, join(evidenceDir, "candidate.published"));
+    io.rename(publishingReport, publishedReport);
+    io.rename(publishingCandidate, publishedCandidate);
   } catch (error) {
-    return { ok: true, warning: `CONSUME_FAILED: ${causeOf(error)}` };
+    const renamed = `CONSUME_RENAME_FAILED: ${causeOf(error)}`;
+    return { ok: true, warning: published.warning === undefined ? renamed : `${published.warning}; ${renamed}` };
   }
-  return published.warning === undefined ? { ok: true } : { ok: true, warning: published.warning };
+  return published;
 }
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {

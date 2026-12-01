@@ -32,6 +32,7 @@ import { compareSnapshot, rowsOf } from "./compare.ts";
 import { DSH_PIN, PROFILE_IDS, type ProfileId } from "./pin.ts";
 import {
   childState,
+  acquireValidationLock,
   clearPublishBlock,
   dumpArgs,
   GENERATION_FILES,
@@ -39,6 +40,7 @@ import {
   PROFILE_PATCHES,
   publishCandidate,
   PUBLISH_BLOCK,
+  releaseValidationLock,
   removeRoot,
   snapshotText,
   writeAtomic,
@@ -172,7 +174,10 @@ function inputFailure(name: string): never {
   } catch (error) {
     console.error(`phase0: report write failed: ${error instanceof Error ? error.message : String(error)}`);
   }
-  if (written) clearPublishBlock(outDir);
+  if (written) {
+    clearPublishBlock(outDir);
+    releaseValidationLock(outDir);
+  }
   console.error(`phase0: ${stops.join("; ")}`);
   process.exit(1);
 }
@@ -184,21 +189,16 @@ function requiredAbsolute(name: string): string {
   return value;
 }
 
-function requireOutDir(): string {
-  const value = process.env["DSH_PHASE0_OUT"];
-  if (value === undefined || value.length === 0 || !isAbsolute(value)) {
-    console.error("phase0: DSH_PHASE0_OUT must be an absolute path");
-    process.exit(2);
-  }
-  return value;
-}
-
-const outDir = requireOutDir();
+const rawOutDir = process.env["DSH_PHASE0_OUT"];
 
 // Publish mode: the only writer of the current generation. It never validates, never reports, and
 // starts no dsh child of its own.
 if (process.argv.includes("--publish")) {
-  const result = publishCandidate(outDir);
+  if (rawOutDir === undefined || rawOutDir.length === 0 || !isAbsolute(rawOutDir)) {
+    console.error("PUBLISH_REFUSED: INPUT_INVALID");
+    process.exit(1);
+  }
+  const result = publishCandidate(rawOutDir);
   if (!result.ok) {
     console.error(result.reason);
     process.exit(1);
@@ -208,14 +208,28 @@ if (process.argv.includes("--publish")) {
   process.exit(0);
 }
 
-mkdirSync(outDir, { recursive: true });
-
 // Signal handlers first, synchronously: a signal before any await or child still reaches the finally.
 process.on("SIGINT", onSignal);
 process.on("SIGTERM", onSignal);
 
-// The marker is the first validation operation: from here on no older go report is publishable.
-writePublishBlock(outDir);
+// The external lock is the first validation operation: no other validation may race this evidence.
+const lock = acquireValidationLock(rawOutDir);
+if (!lock.ok) {
+  console.error(lock.reason);
+  process.exit(1);
+}
+if (rawOutDir === undefined) process.exit(1);
+const outDir = rawOutDir;
+mkdirSync(outDir, { recursive: true });
+
+// The marker is the next operation: from here on no older go report is publishable. Its failure
+// leaves the lock in place, so `--publish` refuses until a later validation installs its report.
+try {
+  writePublishBlock(outDir);
+} catch (error) {
+  console.error(`phase0: cannot install the publish block: ${error instanceof Error ? error.message : String(error)}`);
+  process.exit(1);
+}
 
 // Assigned after validation: the input-failure report reads them as empty rather than hitting a TDZ.
 let executable = "";
@@ -868,7 +882,10 @@ if (!invalidationFailed) {
     go = false;
     console.error(`phase0: report write failed: ${error instanceof Error ? error.message : String(error)}`);
   }
-  if (reportWritten) clearPublishBlock(outDir);
+  if (reportWritten) {
+    clearPublishBlock(outDir);
+    releaseValidationLock(outDir);
+  }
 }
 
 console.error(`phase0: ${go ? "GO" : "NO-GO"} — ${stops.join("; ") || "no stops"}`);
