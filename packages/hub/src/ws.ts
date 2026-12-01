@@ -34,8 +34,8 @@ export type UpgradeTarget =
   | { readonly ok: false; readonly status: 400 | 404 };
 
 const SUMMARY_PATH = "/ws/hub/summary";
-/** One non-empty id segment; repeated or trailing slashes never match. */
-const STAGE_PATH = /^\/ws\/factories\/([^/]+)\/stage$/;
+/** One non-empty id segment; repeated or trailing slashes, a query, or a fragment never match. */
+const STAGE_PATH = /^\/ws\/factories\/([^/?#]+)\/stage$/;
 
 function canDecode(value: string): boolean {
   try {

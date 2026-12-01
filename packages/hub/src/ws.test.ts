@@ -198,6 +198,12 @@ describe("parseUpgradeTarget", () => {
       kind: "stage",
       factoryId: "a/b",
     });
+    // A delimiter inside the segment is decoded, so an encoded id still names its factory.
+    expect(parseUpgradeTarget("/ws/factories/a%3Fb/stage")).toEqual({
+      ok: true,
+      kind: "stage",
+      factoryId: "a?b",
+    });
   });
 
   it("answers 404 for every other target", () => {
@@ -208,6 +214,8 @@ describe("parseUpgradeTarget", () => {
       "/ws/factories//stage",
       "/ws/factories/a//stage",
       "/ws/factories/a/stage/",
+      "/ws/factories/a?x/stage",
+      "/ws/factories/a#x/stage",
       "/ws/hub/summary?x",
       "/ws/nope",
     ]) {
@@ -276,10 +284,23 @@ describe("hub websocket", () => {
       "/ws/factories//stage",
       "/ws/factories/a//stage",
       "/ws/factories/a/stage/",
+      "/ws/factories/a?x/stage",
+      "/ws/factories/a#x/stage",
       "/ws/hub/summary?x",
       "/ws/nope",
     ]) {
       const raw = await rawExchange(hub.server.port, target, "upgrade", AUTH);
+      expect([target, statusOf(raw)]).toEqual([target, 404]);
+      expect(raw.includes("Sec-WebSocket-Accept")).toBe(false);
+    }
+  });
+
+  it("refuses a stage path carrying a query or fragment with 404", async () => {
+    const hub = await startHub();
+
+    for (const target of ["/ws/factories/a?x/stage", "/ws/factories/a#x/stage"]) {
+      // Unauthenticated on purpose: a query makes the path non-exact, so the 404 is not the 401.
+      const raw = await rawExchange(hub.server.port, target, "upgrade");
       expect([target, statusOf(raw)]).toEqual([target, 404]);
       expect(raw.includes("Sec-WebSocket-Accept")).toBe(false);
     }
