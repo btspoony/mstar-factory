@@ -49,8 +49,16 @@ fn read_token_at(path: Option<PathBuf>, cell: &TokenCell) -> Result<TokenState, 
     };
     match std::fs::read_to_string(&path) {
         Ok(value) => {
-            store_token(cell, value.trim().to_string());
-            Ok(TokenState { configured: true })
+            let trimmed = value.trim().to_string();
+            if trimmed.is_empty() {
+                // An empty or whitespace-only file is an unconfigured shell,
+                // never `Authorization: Bearer ` with an empty value.
+                clear_token(cell);
+                Ok(TokenState { configured: false })
+            } else {
+                store_token(cell, trimmed);
+                Ok(TokenState { configured: true })
+            }
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             clear_token(cell);
@@ -106,6 +114,19 @@ pub async fn ping_hub(cell: State<'_, TokenCell>) -> Result<PingOk, ShellError> 
     ping_result(status, &body, latency_ms)
 }
 
+/// The fields the renderer reads from a probe row: a non-empty `id` and a
+/// status the table has a label for (`status.ts` `STATUS_LABELS`).
+fn probe_row_renderable(probe: &serde_json::Value) -> bool {
+    probe
+        .get("id")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|id| !id.is_empty())
+        && probe
+            .get("status")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|status| matches!(status, "pass" | "fail" | "reported"))
+}
+
 fn probe_result(status: u16, body: &str) -> Result<serde_json::Value, ShellError> {
     let parsed = serde_json::from_str::<serde_json::Value>(body).ok();
     if status / 100 != 2 {
@@ -121,17 +142,25 @@ fn probe_result(status: u16, body: &str) -> Result<serde_json::Value, ShellError
             format!("environment probe unavailable: {code}"),
         ));
     }
-    if parsed
+    let Some(probes) = parsed
         .as_ref()
         .and_then(|value| value.get("probes"))
-        .is_some_and(serde_json::Value::is_array)
-    {
-        return Ok(parsed.expect("just checked"));
+        .and_then(serde_json::Value::as_array)
+    else {
+        return Err(ShellError::new(
+            "HUB_BAD_RESPONSE",
+            "GET /env returned 200 without a probes array",
+        ));
+    };
+    if !probes.iter().all(probe_row_renderable) {
+        // A malformed row must not reach the webview: the table would render
+        // `undefined` cells or throw mid-render with no failure message.
+        return Err(ShellError::new(
+            "ENV_UNAVAILABLE",
+            "environment probe unavailable: malformed probe entry",
+        ));
     }
-    Err(ShellError::new(
-        "HUB_BAD_RESPONSE",
-        "GET /env returned 200 without a probes array",
-    ))
+    Ok(parsed.expect("parsed above"))
 }
 
 #[tauri::command]
@@ -148,10 +177,27 @@ mod tests {
     // Unique marker nothing else in the output contains.
     const SECRET: &str = "hub-token-6b1f0e2-secret";
 
-    fn temp_dir(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("mstar-desktop-{name}-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
+    // A uniquely allocated temporary directory that removes itself on unwind,
+    // so an assertion failure cannot leak state into later runs.
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(name: &str) -> Self {
+            let dir =
+                std::env::temp_dir().join(format!("mstar-desktop-{name}-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+
+        fn token_path(&self) -> PathBuf {
+            self.0.join("hub.token")
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
     }
 
     // A refresh that loses the token — no state dir, deleted file, or a read
@@ -161,8 +207,8 @@ mod tests {
     // fixed Hub origin.
     #[test]
     fn refresh_clears_a_stale_token_when_the_file_is_missing_or_unreadable() {
-        let dir = temp_dir("token-clear");
-        let path = dir.join("hub.token");
+        let dir = TempDir::new("token-clear");
+        let path = dir.token_path();
         std::fs::write(&path, SECRET).unwrap();
         let cell = TokenCell::default();
         assert!(read_token_at(Some(path.clone()), &cell).unwrap().configured);
@@ -178,32 +224,33 @@ mod tests {
         assert!(!read_token_at(None, &cell).unwrap().configured);
         assert_eq!(current_token(&cell), None, "no state dir clears the bearer");
 
-        // Read error.
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::write(&path, SECRET).unwrap();
-            assert!(read_token_at(Some(path.clone()), &cell).unwrap().configured);
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
-            let error = read_token_at(Some(path.clone()), &cell).unwrap_err();
-            assert_eq!(error.code, "TOKEN_UNREADABLE");
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
-            assert_eq!(current_token(&cell), None, "read error clears the bearer");
-        }
-
-        std::fs::remove_dir_all(&dir).unwrap();
+        // A read error: invalid UTF-8 fails `read_to_string` deterministically,
+        // on every platform, for privileged runners too — unlike `chmod 000`,
+        // which a root process can still read through.
+        std::fs::write(&path, [0xFF, 0xFE]).unwrap();
+        let error = read_token_at(Some(path.clone()), &cell).unwrap_err();
+        assert_eq!(error.code, "TOKEN_UNREADABLE");
+        assert_eq!(current_token(&cell), None, "read error clears the bearer");
     }
 
     #[test]
     fn token_value_never_reaches_a_serialized_result() {
-        let dir = temp_dir("token-ok");
-        let path = dir.join("hub.token");
-        std::fs::write(&path, format!("{SECRET}\n")).unwrap();
+        let dir = TempDir::new("token-ok");
+        let path = dir.token_path();
         let cell = TokenCell::default();
 
         // Configured: the result is the flag alone; the value never leaves Rust.
+        std::fs::write(&path, format!("{SECRET}\n")).unwrap();
         let state = read_token_at(Some(path.clone()), &cell).unwrap();
         assert!(state.configured);
+        assert!(!serde_json::to_string(&state).unwrap().contains(SECRET));
+
+        // An empty or whitespace-only file is an unconfigured shell, never an
+        // empty bearer.
+        std::fs::write(&path, "  \n\t").unwrap();
+        let state = read_token_at(Some(path.clone()), &cell).unwrap();
+        assert!(!state.configured);
+        assert_eq!(current_token(&cell), None, "empty file clears the bearer");
         assert!(!serde_json::to_string(&state).unwrap().contains(SECRET));
 
         // File absent: still only the flag.
@@ -211,25 +258,17 @@ mod tests {
         let state = read_token_at(Some(path.clone()), &cell).unwrap();
         assert!(!state.configured);
         assert!(!serde_json::to_string(&state).unwrap().contains(SECRET));
-
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    #[cfg(unix)]
     #[test]
     fn unreadable_token_is_token_unreadable_without_naming_the_value() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let dir = temp_dir("token-denied");
-        let path = dir.join("hub.token");
+        let dir = TempDir::new("token-denied");
+        let path = dir.token_path();
         std::fs::write(&path, SECRET).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
 
+        // Invalid UTF-8 forces a deterministic read error on every platform.
+        std::fs::write(&path, [0xFF, 0xFE]).unwrap();
         let error = read_token_at(Some(path.clone()), &TokenCell::default()).unwrap_err();
-
-        // Restore before cleanup: the directory is otherwise unremovable.
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
-        std::fs::remove_dir_all(&dir).unwrap();
 
         assert_eq!(error.code, "TOKEN_UNREADABLE");
         // The message names the path (not secret), never the value.
@@ -243,6 +282,12 @@ mod tests {
         assert_eq!(ok.latency_ms, 3);
         assert_eq!(
             ping_result(500, r#"{"ok":true}"#, 3).unwrap_err().code,
+            "HUB_UNREACHABLE"
+        );
+        // A redirect is not a healthy answer: the client does not follow one,
+        // and the 3xx itself is judged here (QC3-01/QC1-2).
+        assert_eq!(
+            ping_result(302, r#"{"ok":true}"#, 3).unwrap_err().code,
             "HUB_UNREACHABLE"
         );
         assert_eq!(
@@ -259,6 +304,28 @@ mod tests {
             probe_result(200, r#"{"hello":1}"#).unwrap_err().code,
             "HUB_BAD_RESPONSE"
         );
+
+        // A populated report passes through intact.
+        let report = serde_json::json!({
+            "ok": true,
+            "probes": [
+                { "id": "node", "status": "pass", "version": "24.22.3", "found": true, "required": "24" },
+                { "id": "dsh", "status": "reported", "version": null, "found": false, "required": null }
+            ]
+        });
+        assert_eq!(probe_result(200, &report.to_string()).unwrap(), report);
+
+        // A row the renderer cannot read — null element, missing id, unknown
+        // status — is refused at the bridge instead of half-rendering a table.
+        for body in [
+            r#"{"probes":[null]}"#,
+            r#"{"probes":[{"status":"pass"}]}"#,
+            r#"{"probes":[{"id":"node","status":"exploded"}]}"#,
+            r#"{"probes":[{"id":"","status":"pass"}]}"#,
+        ] {
+            let error = probe_result(200, body).unwrap_err();
+            assert_eq!(error.code, "ENV_UNAVAILABLE", "{body}");
+        }
 
         let error = probe_result(503, r#"{"error":{"code":"PROBE_BUSY"}}"#).unwrap_err();
         assert_eq!(error.code, "ENV_UNAVAILABLE");

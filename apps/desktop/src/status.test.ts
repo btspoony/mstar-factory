@@ -21,27 +21,42 @@ describe("hubStatus", () => {
     ok: false,
     error: shellError("HUB_UNREACHABLE", "Hub unreachable: connection refused"),
   };
+  const tokenReadError: ShellError = shellError(
+    "TOKEN_UNREADABLE",
+    "cannot read /x/hub.token: permission denied",
+  );
 
-  it("shows 未配置 when unconfigured, even with a successful ping", () => {
-    expect(hubStatus(false, online)).toEqual({ label: "未配置", tone: "pending" });
-    expect(hubStatus(false, offline)).toEqual({ label: "未配置", tone: "pending" });
+  it("appends the token suffix to 在线 when the token is unconfigured", () => {
+    expect(hubStatus(false, online)).toEqual({
+      label: "在线 127.0.0.1:4270 · token 未配置",
+      tone: "ok",
+    });
   });
 
-  it("shows 在线 with the origin the ping answered on once configured", () => {
+  it("appends the token suffix to 离线 when the token is unconfigured", () => {
+    expect(hubStatus(false, offline)).toEqual({ label: "离线 · token 未配置", tone: "error" });
+  });
+
+  it("adds no suffix once configured", () => {
     expect(hubStatus(true, online)).toEqual({ label: "在线 127.0.0.1:4270", tone: "ok" });
-  });
-
-  it("shows 离线 on HUB_UNREACHABLE", () => {
     expect(hubStatus(true, offline)).toEqual({ label: "离线", tone: "error" });
   });
 
   it("renders any other shell error verbatim in the status line", () => {
-    const ping: PingOutcome = {
-      ok: false,
-      error: shellError("TOKEN_UNREADABLE", "cannot read /x/hub.token: permission denied"),
-    };
+    const ping: PingOutcome = { ok: false, error: tokenReadError };
     expect(hubStatus(true, ping)).toEqual({
       label: "cannot read /x/hub.token: permission denied",
+      tone: "error",
+    });
+  });
+
+  it("keeps connectivity visible and shows a token-read error as the suffix", () => {
+    expect(hubStatus(false, online, tokenReadError)).toEqual({
+      label: "在线 127.0.0.1:4270 · cannot read /x/hub.token: permission denied",
+      tone: "error",
+    });
+    expect(hubStatus(false, offline, tokenReadError)).toEqual({
+      label: "离线 · cannot read /x/hub.token: permission denied",
       tone: "error",
     });
   });

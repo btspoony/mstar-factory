@@ -8,6 +8,7 @@ import {
   type PingOutcome,
   type ProbeOutcome,
   type ProbeRow,
+  type ShellError,
 } from "./status.ts";
 
 const statusLine = document.querySelector<HTMLElement>("#hub-status")!;
@@ -17,8 +18,12 @@ const refreshButton = document.querySelector<HTMLButtonElement>("#refresh")!;
 
 let rows: ProbeRow[] = [];
 
-function renderStatus(configured: boolean, ping: PingOutcome): void {
-  const { label, tone } = hubStatus(configured, ping);
+function renderStatus(
+  configured: boolean,
+  ping: PingOutcome,
+  tokenError: ShellError | null,
+): void {
+  const { label, tone } = hubStatus(configured, ping, tokenError);
   statusLine.textContent = label;
   statusLine.dataset.tone = tone;
 }
@@ -64,19 +69,19 @@ async function probe(): Promise<ProbeOutcome> {
 async function refresh(): Promise<void> {
   refreshButton.disabled = true;
   try {
-    // configured=true covers the token-read error path: an unreadable token
-    // file is an error to show verbatim, not 未配置; the cell is cleared
-    // Rust-side on every failed path, so no stale bearer follows the GETs.
+    // The ping runs whatever the token state is: connectivity and token state
+    // are independent, and a token-read error becomes the status suffix. The
+    // cell is cleared Rust-side on every failed path, so no stale bearer
+    // follows the GETs.
     let configured = true;
-    let status: PingOutcome | null = null;
+    let tokenError: ShellError | null = null;
     try {
       configured = (await invoke<{ configured: boolean }>("read_hub_token")).configured;
     } catch (error) {
       if (!isShellError(error)) throw error;
-      status = { ok: false, error };
+      tokenError = error;
     }
-    if (status === null) status = await ping();
-    renderStatus(configured, status);
+    renderStatus(configured, await ping(), tokenError);
     const panel = probePanel(rows, await probe());
     renderPanel(panel.rows, panel.error);
   } finally {

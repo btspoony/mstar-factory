@@ -28,14 +28,27 @@ export type PingOutcome =
   | { readonly ok: false; readonly error: ShellError };
 
 /**
- * Status line per the front-end table: an absent token is "未配置" no matter
- * what the ping answered; once configured, the ping outcome drives the line.
+ * Status line per the corrected front-end table: connectivity first —
+ * 在线/离线 or another error verbatim — with the token state as a suffix,
+ * never replacing it. The suffix is `token 未配置` when unconfigured, the
+ * read error's message verbatim when the token file cannot be read; none
+ * once configured.
  */
-export function hubStatus(configured: boolean, ping: PingOutcome): HubState {
-  if (!configured) return { label: "未配置", tone: "pending" };
-  if (ping.ok) return { label: `在线 ${ping.origin}`, tone: "ok" };
-  if (ping.error.code === "HUB_UNREACHABLE") return { label: "离线", tone: "error" };
-  return { label: ping.error.message, tone: "error" };
+export function hubStatus(
+  configured: boolean,
+  ping: PingOutcome,
+  tokenError: ShellError | null = null,
+): HubState {
+  const connectivity = ping.ok
+    ? { label: `在线 ${ping.origin}`, tone: "ok" as Tone }
+    : ping.error.code === "HUB_UNREACHABLE"
+      ? { label: "离线", tone: "error" as Tone }
+      : { label: ping.error.message, tone: "error" as Tone };
+  if (configured && tokenError === null) return connectivity;
+  return {
+    label: `${connectivity.label} · ${tokenError?.message ?? "token 未配置"}`,
+    tone: tokenError === null ? connectivity.tone : "error",
+  };
 }
 
 export interface ProbeRow {
