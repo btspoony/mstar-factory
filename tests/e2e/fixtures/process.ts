@@ -13,10 +13,12 @@ const READY = /hub: listening on http:\/\/127\.0\.0\.1:(\d+)\D/;
 /** Enough of a broken Hub's output to explain a failure; the rest is noise. */
 const OUTPUT_LIMIT = 8_000;
 /**
- * How long a stopped Hub may take to exit before the fixture kills it. Same order as the server's
- * own drain bound, so a draining Hub is never killed by its teardown.
+ * How long a stopped Hub may take to exit before the fixture kills it. Strictly above the server's
+ * 5 s `CLOSE_DRAIN_TIMEOUT_MS` (`packages/hub/src/server.ts`): at equality a Hub that drains for
+ * the full bound reaches this deadline exactly when it would exit, and a correct shutdown would be
+ * SIGKILLed and reported as a leak.
  */
-const STOP_GRACE_MS = 5_000;
+const STOP_GRACE_MS = 8_000;
 
 export interface Exit {
   readonly code: number | null;

@@ -2,7 +2,16 @@ import { chmod, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { MINIMUMS, probeEnvironment, probeEnvironmentAsync, type ProbeReport } from "./env-probe.js";
+import {
+  MINIMUMS,
+  launchOptionsFor,
+  minimalEnvFor,
+  probeEnvironment,
+  probeEnvironmentAsync,
+  whereVerdict,
+  type CommandExists,
+  type ProbeReport,
+} from "./env-probe.js";
 
 /** A runner that answers per command and throws `ENOENT` for anything unknown. */
 function runner(answers: Record<string, string>) {
@@ -306,6 +315,62 @@ describe("probeEnvironment", () => {
     expect(probe(unparsableReport, "dsh").reason?.code).toBe("VERSION_UNPARSABLE");
   });
 
+  it("forwards the Windows start-up variables on win32", () => {
+    // A child without SystemRoot cannot start, and the .cmd shims need ComSpec/PATHEXT.
+    const source: NodeJS.ProcessEnv = {
+      PATH: "C:\\bin",
+      HOME: "C:\\Users\\x",
+      TMPDIR: "C:\\Temp",
+      SystemRoot: "C:\\Windows",
+      windir: "C:\\Windows",
+      ComSpec: "C:\\Windows\\system32\\cmd.exe",
+      PATHEXT: ".COM;.EXE;.BAT;.CMD",
+      TEMP: "C:\\Temp",
+      TMP: "C:\\Temp",
+      MSTAR_HUB_TOKEN: "secret",
+    };
+
+    expect(minimalEnvFor("win32", source)).toEqual({
+      PATH: "C:\\bin",
+      HOME: "C:\\Users\\x",
+      TMPDIR: "C:\\Temp",
+      SystemRoot: "C:\\Windows",
+      windir: "C:\\Windows",
+      ComSpec: "C:\\Windows\\system32\\cmd.exe",
+      PATHEXT: ".COM;.EXE;.BAT;.CMD",
+      TEMP: "C:\\Temp",
+      TMP: "C:\\Temp",
+    });
+  });
+
+  it("keeps the POSIX allowlist unchanged off win32", () => {
+    const source: NodeJS.ProcessEnv = {
+      PATH: "/bin",
+      HOME: "/home/x",
+      TMPDIR: "/tmp",
+      SystemRoot: "C:\\Windows",
+      ComSpec: "C:\\Windows\\system32\\cmd.exe",
+      PATHEXT: ".EXE",
+      MSTAR_HUB_TOKEN: "secret",
+    };
+
+    expect(minimalEnvFor("linux", source)).toEqual({
+      PATH: "/bin",
+      HOME: "/home/x",
+      TMPDIR: "/tmp",
+    });
+  });
+
+  it("spawns through a shell on win32 only, so a `.cmd`/`.bat` tool can start", () => {
+    // `execFile` cannot exec a `.cmd`/`.bat`; the pnpm/hc/dsh shims must reach cmd.exe to run.
+    const env = { PATH: "C:\\bin" };
+
+    expect(launchOptionsFor("win32", env)).toMatchObject({ env, shell: true });
+    // Off win32 a shell would change what `execFile` means, so the direct path stays.
+    expect(launchOptionsFor("darwin", env).shell).toBe(false);
+    expect(launchOptionsFor("linux", env).shell).toBe(false);
+  });
+
   it("hands the child only a minimal environment by default", () => {
     // Copy each env as the runner sees it: the probe hands every call the same object.
     const seen: NodeJS.ProcessEnv[] = [];
@@ -378,6 +443,93 @@ describe("probeEnvironment", () => {
       // The 3 s deadline plus process teardown; nowhere near the fixture's own 8 s.
       expect(elapsed).toBeLessThan(6_000);
     });
+  });
+
+  it("tells a win32 missing tool from an unparsable one through the existence check", async () => {
+    // Through cmd.exe a missing tool exits 1 with empty stdout instead of failing the spawn, so
+    // the capture alone reads it as a tool that ran and printed nothing.
+    const cmdExeMiss = (): string => {
+      throw Object.assign(new Error("Command failed: cmd.exe /d /s /c hc --version"), {
+        code: 1,
+        status: 1,
+        stdout: "",
+      });
+    };
+    expect(probe(probeEnvironment(cmdExeMiss, {}, null), "hc").reason?.code).toBe(
+      "VERSION_UNPARSABLE",
+    );
+
+    const missing: CommandExists = (command) => command !== "hc";
+    const present: CommandExists = () => true;
+    const unknown: CommandExists = () => null;
+    const answer = (command: string): string =>
+      command === "hc" ? cmdExeMiss() : (ALL_PRESENT[command as keyof typeof ALL_PRESENT] ?? "");
+
+    const syncMiss = probeEnvironment(answer, {}, missing);
+    expect(probe(syncMiss, "hc")).toEqual({
+      id: "hc",
+      status: "fail",
+      version: null,
+      found: false,
+      required: MINIMUMS.hc,
+      reason: { code: "NOT_FOUND", message: `hc not found on PATH; >= ${MINIMUMS.hc} required` },
+    });
+    // A present tool still goes to the capture and is judged on what it printed.
+    expect(probe(probeEnvironment(answer, {}, present), "hc").reason?.code).toBe(
+      "VERSION_UNPARSABLE",
+    );
+    expect(probe(probeEnvironment(() => "hc 0.1.22\n", {}, present), "hc").status).toBe("pass");
+    // An existence check that could not run leaves the verdict to the capture.
+    expect(probe(probeEnvironment(answer, {}, unknown), "hc").reason?.code).toBe(
+      "VERSION_UNPARSABLE",
+    );
+
+    const asyncMiss = await probeEnvironmentAsync(
+      async (command) => answer(command),
+      {},
+      async (command, env) => missing(command, env),
+    );
+    expect(probe(asyncMiss, "hc")).toEqual(probe(syncMiss, "hc"));
+    expect(
+      probe(await probeEnvironmentAsync(async () => "hc 0.1.22\n", {}, async () => true), "hc")
+        .status,
+    ).toBe("pass");
+  });
+
+  it("reads only where's exit 1 as absent and leaves every other failure indeterminate", () => {
+    // `execFileSync` carries where's exit status on `status`; `execFile` on a numeric `code`.
+    const exited = (status: number): Error =>
+      Object.assign(new Error("Command failed: where hc"), { status });
+    const asyncExited = (code: number): Error =>
+      Object.assign(new Error("Command failed: where hc"), { code, killed: false });
+
+    expect(whereVerdict(exited(1))).toBe(false);
+    expect(whereVerdict(asyncExited(1))).toBe(false);
+    // Exit 2 is `where` reporting its own error, not "no match" — the capture must decide.
+    expect(whereVerdict(exited(2))).toBeNull();
+    expect(whereVerdict(asyncExited(2))).toBeNull();
+    // A `where` that never started has no exit status: a string `code` is a spawn errno.
+    expect(whereVerdict(Object.assign(new Error("spawn where ENOENT"), { code: "ENOENT" }))).toBeNull();
+    expect(whereVerdict(new Error("spawn where"))).toBeNull();
+
+    // Through the probe, an indeterminate answer keeps the capture's own verdict instead of
+    // inventing NOT_FOUND for a tool that may well be installed.
+    const cmdExeMiss = (): string => {
+      throw Object.assign(new Error("Command failed: cmd.exe /d /s /c hc --version"), {
+        code: 1,
+        status: 1,
+        stdout: "",
+      });
+    };
+    const answer = (command: string): string =>
+      command === "hc" ? cmdExeMiss() : (ALL_PRESENT[command as keyof typeof ALL_PRESENT] ?? "");
+    const notFound: CommandExists = () => false;
+    const indeterminate: CommandExists = () => whereVerdict(exited(2));
+
+    expect(probe(probeEnvironment(answer, {}, notFound), "hc").reason?.code).toBe("NOT_FOUND");
+    expect(probe(probeEnvironment(answer, {}, indeterminate), "hc").reason?.code).toBe(
+      "VERSION_UNPARSABLE",
+    );
   });
 
   it("reads an asynchronous rejection the same way as a synchronous one", async () => {

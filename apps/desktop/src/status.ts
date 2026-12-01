@@ -16,6 +16,16 @@ export function isShellError(value: unknown): value is ShellError {
   );
 }
 
+/**
+ * Every rejection as a `ShellError`, so the renderers below handle it instead of the page going
+ * stale on an unhandled one. The reachable non-`ShellError` case is documented: over plain Vite
+ * (`pnpm dev:frontend`) there is no Tauri IPC host, so `invoke()` throws a `TypeError`.
+ */
+export function toShellError(error: unknown): ShellError {
+  if (isShellError(error)) return error;
+  return { code: "SHELL_UNAVAILABLE", message: `桌面端不可用：${String(error)}` };
+}
+
 export type Tone = "ok" | "pending" | "error";
 
 export interface HubState {

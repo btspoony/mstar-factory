@@ -233,11 +233,11 @@ mod tests {
         std::env::set_var("MSTAR_HUB_STATE_DIR", "relative/dir");
         assert_eq!(token_path(), None);
 
-        std::env::set_var("MSTAR_HUB_STATE_DIR", "/tmp/mstar-hub-state");
-        assert_eq!(
-            token_path(),
-            Some(PathBuf::from("/tmp/mstar-hub-state/hub.token"))
-        );
+        // `temp_dir()` is absolute on Unix and Windows; a Unix literal is not (a
+        // rooted drive-less path is relative there), which would pin this test.
+        let state = std::env::temp_dir().join("mstar-hub-state");
+        std::env::set_var("MSTAR_HUB_STATE_DIR", &state);
+        assert_eq!(token_path(), Some(state.join("hub.token")));
 
         match saved {
             Some(value) => std::env::set_var("MSTAR_HUB_STATE_DIR", value),
