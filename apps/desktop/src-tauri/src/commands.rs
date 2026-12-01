@@ -163,10 +163,12 @@ fn probe_result(status: u16, body: &str) -> Result<serde_json::Value, ShellError
     };
     if !probes.iter().all(probe_row_renderable) {
         // A malformed row must not reach the webview: the table would render
-        // `undefined` cells or throw mid-render with no failure message.
+        // `undefined` cells or throw mid-render with no failure message. A 200
+        // with unreadable entries is a bad response; `ENV_UNAVAILABLE` stays
+        // reserved for non-2xx Hub answers.
         return Err(ShellError::new(
-            "ENV_UNAVAILABLE",
-            "environment probe unavailable: malformed probe entry",
+            "HUB_BAD_RESPONSE",
+            "GET /env returned 200 with a malformed probe entry",
         ));
     }
     Ok(parsed.expect("parsed above"))
@@ -348,8 +350,8 @@ mod tests {
 
         // A row the renderer cannot read — null element, missing id, unknown
         // status, or a non-string, non-null `version`/`required` (the two
-        // remaining table cells) — is refused at the bridge instead of
-        // half-rendering a table.
+        // remaining table cells) — refuses the whole 200 as `HUB_BAD_RESPONSE`;
+        // `ENV_UNAVAILABLE` stays reserved for non-2xx Hub answers below.
         for body in [
             r#"{"probes":[null]}"#,
             r#"{"probes":[{"status":"pass"}]}"#,
@@ -359,7 +361,7 @@ mod tests {
             r#"{"probes":[{"id":"node","status":"pass","required":24}]}"#,
         ] {
             let error = probe_result(200, body).unwrap_err();
-            assert_eq!(error.code, "ENV_UNAVAILABLE", "{body}");
+            assert_eq!(error.code, "HUB_BAD_RESPONSE", "{body}");
         }
 
         let error = probe_result(503, r#"{"error":{"code":"PROBE_BUSY"}}"#).unwrap_err();
