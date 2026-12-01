@@ -30,22 +30,27 @@ hub dsh assert --executable <path> --dsh-home <path> [--node <path>] [--profile 
 
 Only the complete exact version output is accepted: `0.2.3-alpha.3` passes, while
 `0.2.3-alpha.3-evil`, `dsh 0.2.3-alpha.3` and `v0.2.3-alpha.3` fail as a `version` violation. No
-flag takes a token, and the Hub's token is never passed to the child or included in the report.
+flag takes a token, and the Hub's token is not passed to the child through its environment.
 
-Output is not a confidentiality boundary. The command prints the version, paths and rows, the
-child's stderr when a dump fails, and the snapshot `expected`/`found` values taken from the dump.
-An explicit executable can therefore emit sensitive data, including on stderr. Treat stdout and
-stderr as sensitive when the executable, its dump or its errors may carry such data, and do not
-forward them to shared logs or CI artifacts without checking.
+Output is not a confidentiality boundary, and it is not redacted or checked for the Hub's token or
+any other secret. The command prints the version, paths and rows, the child's stderr when a dump
+fails, and the snapshot `expected`/`found` values taken from the dump. An explicitly supplied
+executable can therefore emit sensitive data — including data it reads itself — into the report, on
+stderr, or in its version output. Treat stdout and stderr as sensitive when the executable, its dump
+or its errors may carry such data, and do not forward them to shared logs or CI artifacts without
+checking.
 
 ### Isolation
 
 The executable and the home come only from the flags. The guard never resolves `dsh` on `PATH` and
-never loads a dsh configuration from the real home. It does not modify the real home or the real
-dsh home, with one exception: it creates and releases its transaction lock under the lock root
-documented in [Snapshots-directory lock](#snapshots-directory-lock), normally
-`<passwd home>/.cache/mstar`. The dsh child gets `HOME` and `DSH_HOME` pointing at `--dsh-home`, so
-its home-relative writes stay inside that home.
+never loads a dsh configuration from the real home. Its own writes are bounded: it writes under
+`--dsh-home`, plus its transaction lock under the lock root documented in
+[Snapshots-directory lock](#snapshots-directory-lock), normally `<passwd home>/.cache/mstar`, which
+includes creating that lock directory recursively.
+
+The executed program is not sandboxed. `HOME` and `DSH_HOME` point at `--dsh-home` and `TMPDIR` is
+inherited, but that is not a filesystem boundary: the child can write anywhere its user can,
+including through absolute paths, symlink targets, and the lock root.
 
 - `--executable`, `--dsh-home` and `--node` must be absolute.
 - `--dsh-home` must already exist and be a directory.
@@ -56,8 +61,8 @@ its home-relative writes stay inside that home.
 - The child environment is the allowlist `PATH=/usr/bin:/bin`, `HOME=<dsh-home>`,
   `DSH_HOME=<dsh-home>`, `TMPDIR`, and `DSH_TELEMETRY_DISABLED=1`; provider keys are never present.
 - For the console profile the guard copies the factory-owned profile fixtures into
-  `<dsh-home>/profiles/` before the dump. That copy stays inside the home; the transaction lock is
-  the only other write.
+  `<dsh-home>/profiles/` before the dump. That guard-owned copy stays inside the home; the
+  transaction lock is its only other guard-owned write.
 
 The stored generation is validated before any executable starts. A generation that violates its own
 contract fails at step 0b with a `boundary` violation prefixed `BASELINE:`, and zero process calls.
