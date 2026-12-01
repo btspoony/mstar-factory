@@ -11,7 +11,7 @@ import { WebSocket } from "ws";
 import { cellId, factoryId, type Cell, type Factory } from "@mstar-factory/node";
 import { acquireLease, listLeases, openLeaseDb, type LeaseDb } from "@mstar-factory/node/src/workspace/lease.js";
 import { worktreePathFor } from "@mstar-factory/node/src/workspace/worktree.js";
-import { createBus } from "./bus.js";
+import { createBus, type Bus, type BusEvent } from "./bus.js";
 import type { ProbeReport } from "./env-probe.js";
 import { startServer, type HubDeps, type ServerHandle } from "./server.js";
 import { createStore } from "./store.js";
@@ -206,6 +206,26 @@ function refusedUpgrade(server: ServerHandle, path: string): Promise<string> {
 
 function closeCode(socket: WebSocket): Promise<number> {
   return new Promise((settle) => socket.once("close", (code) => settle(code)));
+}
+
+/** A bus whose `onAny` records subscriptions, so a test can see the transport's listener go. */
+function observedBus(): { bus: Bus; live: () => number } {
+  const base = createBus();
+  const subscribed = new Set<(event: BusEvent) => void>();
+  return {
+    live: () => subscribed.size,
+    bus: {
+      emit: (event) => base.emit(event),
+      on: (type, handler) => base.on(type, handler),
+      onAny: (handler) => {
+        subscribed.add(handler);
+        const off = base.onAny(handler);
+        return () => {
+          if (subscribed.delete(handler)) off();
+        };
+      },
+    },
+  };
 }
 
 // The bodies come from our own server; each reader checks the fields it then reads.
@@ -1357,5 +1377,81 @@ describe("hub websocket shutdown", () => {
     // The listener is gone, so the refused upgrade left no socket or watcher behind.
     const after = await refusedUpgrade(server, "/ws/hub/summary");
     expect(after.includes("ECONNREFUSED")).toBe(true);
+  });
+});
+
+describe("hub websocket subscription lifecycle", () => {
+  it("subscribes once the listener owns the port and disposes when close resolves", async () => {
+    const observed = observedBus();
+    const { server } = await startHub(0, undefined, { bus: observed.bus });
+    expect(observed.live()).toBe(1);
+
+    let liveAtResolve: number | undefined;
+    await server.close().then(() => {
+      liveAtResolve = observed.live();
+    });
+
+    expect(liveAtResolve).toBe(0);
+  });
+
+  it("disposes the subscription on a forced close", async () => {
+    const observed = observedBus();
+    const { server } = await startHub(0, undefined, { bus: observed.bus });
+
+    let liveAtResolve: number | undefined;
+    await server.close(true).then(() => {
+      liveAtResolve = observed.live();
+    });
+
+    expect(liveAtResolve).toBe(0);
+  });
+
+  it("subscribes nothing when the port is already bound", async () => {
+    const first = await startHub();
+    const observed = observedBus();
+
+    await expect(
+      startServer({
+        port: first.server.port,
+        deps: {
+          store: createStore(),
+          bus: observed.bus,
+          token: TEST_TOKEN,
+          db: await newDb(),
+          slotCap: 3,
+          ttlMs: 60_000,
+        },
+      }),
+    ).rejects.toThrow("HUB_PORT_OCCUPIED");
+
+    expect(observed.live()).toBe(0);
+  });
+
+  it("keeps the subscription and its clients when a graceful close is refused", async () => {
+    const observed = observedBus();
+    const db = await newDb();
+    const { base, server, deps } = await startHub(
+      0,
+      dbFailingOn(db, "UPDATE leases SET expires_at").db,
+      { bus: observed.bus },
+    );
+    const factory = await createFactory(base);
+    const socket = await openSocket(server, "/ws/hub/summary");
+    const frame = new Promise<Record<string, unknown>>((settle) =>
+      socket.once("message", (data) => settle(JSON.parse(String(data)) as Record<string, unknown>)),
+    );
+
+    const refused = await createCell(base, factory.id, {
+      repo: await newRepo("node_modules/\n"),
+      charterText: "# charter\n",
+    });
+    expect(refused.status).toBe(409);
+
+    await expect(server.close()).rejects.toThrow("HUB_PENDING_LANDINGS");
+    expect(observed.live()).toBe(1);
+
+    // The still-connected client receives an event emitted after the refusal.
+    deps.bus.emit({ type: "factory.created", factory });
+    expect(record((await frame)["event"])).toMatchObject({ type: "factory.created" });
   });
 });

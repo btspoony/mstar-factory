@@ -11,8 +11,8 @@ type Handler<T extends BusEventType> = (event: Extract<BusEvent, { type: T }>) =
 export interface Bus {
   emit(event: BusEvent): void;
   on<T extends BusEventType>(type: T, handler: Handler<T>): void;
-  /** Sees every event, whatever its type; `on` subscribers of that type run first. */
-  onAny(handler: (event: BusEvent) => void): void;
+  /** Sees every event, whatever its type; `on` subscribers of that type run first. Returns the way to stop delivery. */
+  onAny(handler: (event: BusEvent) => void): () => void;
 }
 
 /** In-process fan-out: subscribers of one type see every event of that type, in emit order. */
@@ -47,6 +47,9 @@ export function createBus(): Bus {
     },
     onAny(handler) {
       anyHandlers.add(handler);
+      return () => {
+        anyHandlers.delete(handler);
+      };
     },
   };
 }

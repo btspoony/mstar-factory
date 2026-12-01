@@ -1,5 +1,6 @@
 import { execFile } from "node:child_process";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { connect } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
@@ -9,6 +10,7 @@ import { openLeaseDb, type LeaseDb } from "@mstar-factory/node/src/workspace/lea
 import { createBus } from "./bus.js";
 import { startServer, type HubDeps, type ServerHandle } from "./server.js";
 import { createStore } from "./store.js";
+import { parseUpgradeTarget } from "./ws.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -152,6 +154,82 @@ function closed(socket: WebSocket): Promise<number> {
   return new Promise((settle) => socket.once("close", (code) => settle(code)));
 }
 
+/** One raw request on a fresh socket: exactly the bytes the peer received, then closed. */
+function rawExchange(
+  port: number,
+  target: string,
+  request: "upgrade" | "plain",
+  headers: Record<string, string> = {},
+): Promise<string> {
+  const socket = connect(port, "127.0.0.1");
+  const chunks: Buffer[] = [];
+  const received = new Promise<string>((settle) => {
+    socket.on("data", (chunk: Buffer) => chunks.push(chunk));
+    socket.on("close", () => settle(Buffer.concat(chunks).toString("utf8")));
+    socket.on("error", () => settle(Buffer.concat(chunks).toString("utf8")));
+  });
+  socket.on("connect", () => {
+    const lines = [`GET ${target} HTTP/1.1`, `Host: 127.0.0.1:${port}`];
+    if (request === "upgrade") {
+      lines.push(
+        "Upgrade: websocket",
+        "Connection: Upgrade",
+        "Sec-WebSocket-Version: 13",
+        "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==",
+      );
+    } else lines.push("Connection: close");
+    for (const [name, value] of Object.entries(headers)) lines.push(`${name}: ${value}`);
+    socket.write(`${lines.join("\r\n")}\r\n\r\n`);
+  });
+  return received;
+}
+
+function statusOf(raw: string): number {
+  const match = /^HTTP\/1\.1 (\d{3})/.exec(raw);
+  if (match?.[1] === undefined) throw new Error(`no status line in ${raw.slice(0, 80)}`);
+  return Number(match[1]);
+}
+
+describe("parseUpgradeTarget", () => {
+  it("parses the two exact endpoints and decodes the stage id once", () => {
+    expect(parseUpgradeTarget("/ws/hub/summary")).toEqual({ ok: true, kind: "summary" });
+    expect(parseUpgradeTarget("/ws/factories/a%2Fb/stage")).toEqual({
+      ok: true,
+      kind: "stage",
+      factoryId: "a/b",
+    });
+  });
+
+  it("answers 404 for every other target", () => {
+    for (const target of [
+      "/ws/hub/summary/",
+      "//ws/hub/summary",
+      "/ws//hub/summary",
+      "/ws/factories//stage",
+      "/ws/factories/a//stage",
+      "/ws/factories/a/stage/",
+      "/ws/hub/summary?x",
+      "/ws/nope",
+    ]) {
+      expect([target, parseUpgradeTarget(target)]).toEqual([target, { ok: false, status: 404 }]);
+    }
+  });
+
+  it("answers 400 for a target it cannot parse", () => {
+    expect(parseUpgradeTarget(undefined)).toEqual({ ok: false, status: 400 });
+    for (const target of [
+      "//",
+      "http://[",
+      "/%/ws/hub/summary",
+      "/ws/factories/%ZZ/stage",
+      "/ws/factories/%E0%A4%A/stage",
+      "/ws/factories/abc%/stage",
+    ]) {
+      expect([target, parseUpgradeTarget(target)]).toEqual([target, { ok: false, status: 400 }]);
+    }
+  });
+});
+
 describe("hub websocket", () => {
   it("refuses an upgrade without the bearer", async () => {
     const hub = await startHub();
@@ -186,6 +264,56 @@ describe("hub websocket", () => {
     expect(await refused(hub, "/ws/factories/nope/stage")).toBe(
       "Unexpected server response: 404",
     );
+  });
+
+  it("refuses every non-exact upgrade path with 404 and no frame", async () => {
+    const hub = await startHub();
+
+    for (const target of [
+      "/ws/hub/summary/",
+      "//ws/hub/summary",
+      "/ws//hub/summary",
+      "/ws/factories//stage",
+      "/ws/factories/a//stage",
+      "/ws/factories/a/stage/",
+      "/ws/hub/summary?x",
+      "/ws/nope",
+    ]) {
+      const raw = await rawExchange(hub.server.port, target, "upgrade", AUTH);
+      expect([target, statusOf(raw)]).toEqual([target, 404]);
+      expect(raw.includes("Sec-WebSocket-Accept")).toBe(false);
+    }
+  });
+
+  it("answers a malformed upgrade target with 400 and keeps serving", async () => {
+    const hub = await startHub();
+
+    for (const target of [
+      "/%/ws/hub/summary",
+      "//",
+      "/ws/factories/%ZZ/stage",
+      "/ws/factories/%E0%A4%A/stage",
+      "/ws/factories/abc%/stage",
+    ]) {
+      // Unauthenticated on purpose: malformedness is answered before the auth gate.
+      const raw = await rawExchange(hub.server.port, target, "upgrade");
+      expect([target, statusOf(raw)]).toEqual([target, 400]);
+      expect(raw.includes("Sec-WebSocket-Accept")).toBe(false);
+    }
+
+    expect((await fetch(`${hub.base}/health`)).status).toBe(200);
+  });
+
+  it("answers a malformed HTTP target with 400 and keeps serving", async () => {
+    const hub = await startHub();
+
+    for (const target of ["/%/ws/hub/summary", "//"]) {
+      const raw = await rawExchange(hub.server.port, target, "plain");
+      expect([target, statusOf(raw)]).toEqual([target, 400]);
+      expect(raw.includes("BAD_REQUEST")).toBe(true);
+    }
+
+    expect((await fetch(`${hub.base}/health`)).status).toBe(200);
   });
 
   it("delivers summary events with one shared seq envelope", async () => {
