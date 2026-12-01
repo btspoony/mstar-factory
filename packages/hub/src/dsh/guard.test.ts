@@ -511,6 +511,62 @@ describe("output redaction", () => {
     expect(text).toContain("[redacted]");
   });
 
+  it("redacts a scalar drift whose path ends in a secret-named key", async () => {
+    const dump = committedRows("headless");
+    const row = dump.find((candidate) => candidate.id === "agent-default-model")!;
+    row.config = { ...row.config, apiKey: "sentinel-value-0123456789" };
+
+    const report = await assertDsh(target(), { profiles: ["headless"], run: fakeRun([], { headless: dump }) });
+    const text = JSON.stringify(report);
+
+    expect(text).not.toContain("sentinel-value-0123456789");
+    expect(text).toContain("[agent-default-model].config.apiKey");
+    expect(text).toContain("[redacted]");
+  });
+
+  it("redacts every string under a secret-named array in a snapshot", async () => {
+    const dump = committedRows("headless");
+    const row = dump.find((candidate) => candidate.id === "agent-default-model")!;
+    row.config = { ...row.config, token: ["plain-one", "plain-two"] };
+
+    const report = await assertDsh(target(), { profiles: ["headless"], run: fakeRun([], { headless: dump }) });
+    const text = JSON.stringify(report);
+
+    expect(text).not.toContain("plain-one");
+    expect(text).not.toContain("plain-two");
+    expect(text).toContain("[redacted]");
+  });
+
+  it("refuses to approve output whose stdio was force-closed", async () => {
+    const home = directory("dsh-run-");
+    const executable = join(home, "child.js");
+    const pidFile = join(home, "escaped.pid");
+    writeFileSync(
+      executable,
+      `
+const { spawn } = require("node:child_process");
+const { writeFileSync } = require("node:fs");
+const descendant = spawn(
+  process.execPath,
+  ["-e", "setTimeout(() => process.stdout.write(' trailing'), 3000); setTimeout(() => {}, 60000)"],
+  { detached: true, stdio: "inherit" },
+);
+descendant.unref();
+writeFileSync(${JSON.stringify(pidFile)}, String(descendant.pid));
+process.stdout.write("0.2.3-alpha.3\\n");
+`,
+    );
+    try {
+      const error = await rejection(productionRun({ executable, node: process.execPath, dshHome: home })("version", ["--version"]));
+
+      expect(runError(error).code).toBe("BAD_OUTPUT");
+      expect(runError(error).message).toContain("output closed before EOF");
+    } finally {
+      const pid = Number(readFileSync(pidFile, "utf8"));
+      process.kill(pid, "SIGKILL");
+    }
+  });
+
   it("redacts a child's stderr but keeps the diagnostic", async () => {
     const home = directory("dsh-run-");
     const executable = join(home, "child.js");

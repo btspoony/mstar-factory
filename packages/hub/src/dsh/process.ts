@@ -36,6 +36,8 @@ export interface TreeChild {
   /** Set by the deadline timer; the caller reports `TIMEOUT` only from this flag. */
   readonly deadline: { readonly expired: boolean };
   readonly spawnError: NodeJS.ErrnoException | undefined;
+  /** True when the exit was settled without the stdio pipes closing naturally: output may be incomplete. */
+  readonly outputForced: boolean;
   terminate(signal?: NodeJS.Signals): void;
   /**
    * Bounds the wait for stdio to close after a termination: an escaped descendant can hold the
@@ -68,6 +70,7 @@ export function launchTree(command: string, args: readonly string[], options: Tr
   let spawnError: NodeJS.ErrnoException | undefined;
   let settled = false;
   let lastExit: TreeExit | null = null;
+  let forced = false;
   let settle: (exit: TreeExit) => void = () => undefined;
   const exited = new Promise<TreeExit>((resolve) => {
     settle = (exit: TreeExit): void => {
@@ -81,6 +84,7 @@ export function launchTree(command: string, args: readonly string[], options: Tr
   const boundedSettle = (graceMs: number): void => {
     if (settled) return;
     const timer = setTimeout(() => {
+      forced = true;
       child.stdout?.destroy();
       child.stderr?.destroy();
       child.unref();
@@ -107,6 +111,9 @@ export function launchTree(command: string, args: readonly string[], options: Tr
     deadline,
     get spawnError() {
       return spawnError;
+    },
+    get outputForced() {
+      return forced;
     },
     terminate: (signal = "SIGKILL") => terminateTree(tree, signal, options),
     forceClose: (graceMs = STDIO_DRAIN_MS) => boundedSettle(graceMs),
@@ -197,6 +204,8 @@ export interface ExitWait {
 
 export interface ExitResult extends TreeExit {
   readonly escalated: boolean;
+  /** The stdio pipes were released at the bound instead of closing naturally; output may be incomplete. */
+  readonly forced: boolean;
 }
 
 /** Within `ms`: the exit, or `undefined` when it did not settle in time. Never rejects. */
@@ -217,11 +226,11 @@ function withinExit(exited: Promise<TreeExit>, ms: number): Promise<TreeExit | u
  */
 export async function awaitExit(child: TreeChild, wait: ExitWait, seams: TreeSeams = {}): Promise<ExitResult> {
   const first = await withinExit(child.exited, wait.exitMs);
-  if (first !== undefined) return { ...first, escalated: false };
+  if (first !== undefined) return { ...first, escalated: false, forced: child.outputForced };
   terminateTree(child, "SIGKILL", seams);
   const second = await withinExit(child.exited, wait.killMs);
-  if (second !== undefined) return { ...second, escalated: true };
-  return { code: null, signal: null, escalated: true };
+  if (second !== undefined) return { ...second, escalated: true, forced: child.outputForced };
+  return { code: null, signal: null, escalated: true, forced: child.outputForced };
 }
 
 /**
@@ -230,6 +239,7 @@ export async function awaitExit(child: TreeChild, wait: ExitWait, seams: TreeSea
  */
 export function shutdownFailure(exit: ExitResult): string | null {
   if (exit.escalated) return "sdk child did not exit after shutdown; SIGKILL was required";
+  if (exit.forced) return "sdk child output closed before EOF";
   if (exit.code === null && exit.signal === null) return "sdk child did not exit after SIGKILL";
   if (exit.signal !== null) return `sdk child exited on signal ${exit.signal}`;
   if (exit.code !== 0) return `sdk child exited ${String(exit.code)}`;

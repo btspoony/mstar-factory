@@ -231,3 +231,31 @@ describe("dshAssertCommand output boundary", () => {
     }
   });
 });
+
+describe("dshAssertCommand path-aware redaction", () => {
+  it("redacts a secret-named scalar drift in both modes", async () => {
+    const report: GuardReport = {
+      ok: false,
+      version: DSH_PIN.version,
+      profiles: [{ id: "headless", ok: false }],
+      violations: [
+        {
+          kind: "snapshot",
+          profile: "headless",
+          path: "[timer].config.apiKey",
+          expected: undefined,
+          found: "sentinel-value-0123456789",
+        },
+      ],
+    };
+
+    for (const mode of [[], ["--json"]]) {
+      const { code, text } = await run([...REQUIRED, ...mode], report);
+
+      expect(code).toBe(1);
+      expect(text).not.toContain("sentinel-value-0123456789");
+      expect(text).toContain("[redacted]");
+      if (mode.length > 0) expect(() => JSON.parse(text)).not.toThrow();
+    }
+  });
+});

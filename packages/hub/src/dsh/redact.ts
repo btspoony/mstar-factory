@@ -31,17 +31,32 @@ export function redact(text: string): string {
   return result;
 }
 
-export function redactValue(value: unknown): unknown {
-  if (typeof value === "string") return redact(value);
-  if (Array.isArray(value)) return value.map((entry) => redactValue(entry));
+function redactAt(value: unknown, secret: boolean): unknown {
+  if (typeof value === "string") return secret ? "[redacted]" : redact(value);
+  if (Array.isArray(value)) return value.map((entry) => redactAt(entry, secret));
   if (value !== null && typeof value === "object") {
     return Object.fromEntries(
       Object.entries(value).map(([key, entry]) => [
-        // A credential-shaped key is redacted too; a secret-named key redacts a plain string value.
+        // A credential-shaped key is redacted too; a secret-named key redacts every string below it.
         redact(key),
-        SECRET_NAME.test(key) && typeof entry === "string" ? "[redacted]" : redactValue(entry),
+        redactAt(entry, secret || SECRET_NAME.test(key)),
       ]),
     );
   }
   return value;
+}
+
+export function redactValue(value: unknown): unknown {
+  return redactAt(value, false);
+}
+
+/**
+ * A diff path names the keys that led to a scalar, so a secret-named segment redacts the value even
+ * when the value itself matches no credential shape (for example `[timer].config.apiKey`).
+ */
+export function redactPathValue(path: string, value: unknown): unknown {
+  return redactAt(
+    value,
+    path.split(/[.[\]]+/).some((segment) => SECRET_NAME.test(segment)),
+  );
 }

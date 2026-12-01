@@ -4,7 +4,7 @@ import { compareSnapshot } from "./compare.ts";
 import { checkContract, contractsFor } from "./contract.ts";
 import { DSH_PIN, PROFILE_IDS, type DshTarget, type ProfileId, type RunDsh } from "./pin.ts";
 import { awaitTreeGone, launchTree, terminateTree } from "./process.ts";
-import { redact, redactValue } from "./redact.ts";
+import { redact, redactPathValue } from "./redact.ts";
 import {
   accountHome,
   containedDestinations,
@@ -144,6 +144,8 @@ export function productionRun(target: DshTarget, timeouts: RunTimeouts = RUN_TIM
       const tail = stderr.trim();
       throw new DshRunError("EXIT_NONZERO", `EXIT_NONZERO: ${tail.length === 0 ? `exit ${String(exit.code)}` : redact(tail)}`, descendants);
     }
+    // A close that needed the bound may have discarded trailing output: never approve the prefix.
+    if (child.outputForced) throw new DshRunError("BAD_OUTPUT", "BAD_OUTPUT: output closed before EOF", descendants);
     return descendants === undefined ? { stdout } : { stdout, descendants };
   };
 }
@@ -243,8 +245,9 @@ export function redactReport(report: GuardReport): GuardReport {
             kind: "snapshot",
             profile: violation.profile,
             path: redact(violation.path),
-            expected: redactValue(violation.expected),
-            found: redactValue(violation.found),
+            // The scalar's key context lives in the path, not in the value.
+            expected: redactPathValue(violation.path, violation.expected),
+            found: redactPathValue(violation.path, violation.found),
           };
         case "boundary":
           return {

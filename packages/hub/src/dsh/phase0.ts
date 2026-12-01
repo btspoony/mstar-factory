@@ -311,6 +311,8 @@ async function checkedTree(command: string, args: readonly string[], deadlineMs:
     const tail = result.stderr.trim();
     throw new Error(`EXIT_NONZERO: exit ${String(result.exit.code)}${tail.length === 0 ? "" : `: ${redact(tail)}`}`);
   }
+  // A forced close may have discarded trailing output; the stage cannot be trusted.
+  if (result.child.outputForced) throw new Error("BAD_OUTPUT: output closed before EOF");
   return { stdout: result.stdout, stderr: result.stderr };
 }
 

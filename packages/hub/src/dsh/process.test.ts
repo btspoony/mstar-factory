@@ -248,6 +248,7 @@ setInterval(() => {}, 1000);
 
     expect(settledExit).not.toBeNull();
     expect(child.deadline.expired).toBe(true);
+    expect(child.outputForced).toBe(true);
     expect(Date.now() - started).toBeLessThan(2_000);
     // The escaped descendant is not reaped; the supervisor only stops waiting for its pipes.
     expect(alive(descendantPid)).toBe(true);
@@ -286,6 +287,7 @@ writeFileSync(process.argv[2], String(descendant.pid));
     ]);
 
     expect(settled).toBe(true);
+    expect(child.outputForced).toBe(true);
     expect(Date.now() - started).toBeLessThan(4_000);
     expect(alive(descendantPid)).toBe(true);
     process.kill(descendantPid, "SIGKILL");
@@ -314,10 +316,11 @@ writeFileSync(process.argv[2], String(descendant.pid));
 
 describe("shutdownFailure", () => {
   it("fails an escalated kill, a surviving child and a signal death", () => {
-    expect(shutdownFailure({ code: null, signal: "SIGKILL", escalated: true })).toContain("SIGKILL was required");
-    expect(shutdownFailure({ code: null, signal: null, escalated: true })).toContain("did not exit");
-    expect(shutdownFailure({ code: null, signal: "SIGTERM", escalated: false })).toContain("signal SIGTERM");
-    expect(shutdownFailure({ code: 2, signal: null, escalated: false })).toContain("exited 2");
-    expect(shutdownFailure({ code: 0, signal: null, escalated: false })).toBeNull();
+    expect(shutdownFailure({ code: null, signal: "SIGKILL", escalated: true, forced: true })).toContain("SIGKILL was required");
+    expect(shutdownFailure({ code: null, signal: null, escalated: true, forced: true })).toContain("did not exit");
+    expect(shutdownFailure({ code: 0, signal: null, escalated: false, forced: true })).toContain("before EOF");
+    expect(shutdownFailure({ code: null, signal: "SIGTERM", escalated: false, forced: false })).toContain("signal SIGTERM");
+    expect(shutdownFailure({ code: 2, signal: null, escalated: false, forced: false })).toContain("exited 2");
+    expect(shutdownFailure({ code: 0, signal: null, escalated: false, forced: false })).toBeNull();
   });
 });

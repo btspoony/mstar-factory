@@ -1,7 +1,7 @@
 import { randomBytes } from "node:crypto";
 import { describe, expect, it } from "vitest";
 import { DSH_PIN } from "./pin.ts";
-import { redact, redactValue } from "./redact.ts";
+import { redact, redactPathValue, redactValue } from "./redact.ts";
 
 const SHAPES: readonly { readonly name: string; readonly sentinel: string }[] = [
   { name: "sk- key", sentinel: `sk-${"A".repeat(24)}` },
@@ -88,6 +88,23 @@ describe("redactValue secret-named keys", () => {
 
   it("leaves non-secret names alone", () => {
     expect(redactValue({ apiKeyEnv: "PATH", authorization: "disabled" })).toEqual({ apiKeyEnv: "PATH", authorization: "disabled" });
+  });
+
+  it("redacts every string inside a secret-named array", () => {
+    expect(redactValue({ token: ["plain-one", "plain-two"] })).toEqual({ token: ["[redacted]", "[redacted]"] });
+  });
+
+  it("redacts strings nested under a secret-named key", () => {
+    expect(redactValue({ token: { nested: ["plain"] } })).toEqual({ token: { nested: ["[redacted]"] } });
+  });
+
+  it("redacts a scalar whose diff path names a secret", () => {
+    expect(redactPathValue("[timer].config.apiKey", "sentinel-value-0123456789")).toBe("[redacted]");
+    expect(redactPathValue("[timer].config.token", "plain")).toBe("[redacted]");
+  });
+
+  it("leaves a scalar whose diff path names no secret", () => {
+    expect(redactPathValue("[timer].config.host", "127.0.0.1")).toBe("127.0.0.1");
   });
 
   it("redacts a credential-shaped object key", () => {
