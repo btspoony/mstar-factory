@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 import type { ProbeReport } from "@mstar-factory/hub";
 
@@ -207,6 +207,8 @@ describe("createRefreshFlow", () => {
     emit(type: string): void;
     dispose(): Promise<void>;
     state(): FlowState;
+    /** Installs or removes the epoch Rust would inject on `Finished`. */
+    setDocEpoch(value?: number): void;
   }
 
   interface Options {
@@ -221,9 +223,10 @@ describe("createRefreshFlow", () => {
     readonly unsubscribeGate?: Promise<void>;
     readonly unsubscribeError?: ShellError;
     readonly registry?: FakeRegistry;
+    /** The webview's current document epoch (what `begin` compares against). */
     readonly epoch?: number;
-    /** Page loads that happen right after that many epoch reads. */
-    readonly pageLoadsAfterRead?: number;
+    /** The injected document epoch; `null` leaves the global absent. */
+    readonly docEpoch?: number | null;
   }
 
   const report = (): ProbeReport => ({
@@ -260,11 +263,22 @@ describe("createRefreshFlow", () => {
     };
   }
 
+  // The global Rust writes on `Finished`; the flow reads only this.
+  type EpochGlobal = { __MSTAR_DOC_EPOCH__?: number };
+  function setDocEpoch(value?: number): void {
+    if (value === undefined) {
+      delete (globalThis as EpochGlobal).__MSTAR_DOC_EPOCH__;
+      return;
+    }
+    (globalThis as EpochGlobal).__MSTAR_DOC_EPOCH__ = value;
+  }
+
   function harness(options: Options = {}): Harness {
     const registry = options.registry ?? memoryRegistry();
-    // The webview's current document epoch and the loads that happen behind it.
+    const docEpoch = options.docEpoch === null ? undefined : (options.docEpoch ?? 1);
+    setDocEpoch(docEpoch);
+    // The webview's current document epoch, which `begin` compares against.
     let epoch = options.epoch ?? 1;
-    let loadsAfterRead = options.pageLoadsAfterRead ?? 0;
     const epochs: number[] = [];
     const commands: string[] = [];
     const panels: ProbePanel[] = [];
@@ -298,15 +312,6 @@ describe("createRefreshFlow", () => {
             return { origin: "127.0.0.1:4270", latencyMs: 1 };
           case "probe_env":
             return (options.probe ?? (async () => report()))();
-          case "get_page_epoch": {
-            const read = epoch;
-            // A reload can land between this read and the subscribe command.
-            if (loadsAfterRead > 0) {
-              loadsAfterRead -= 1;
-              epoch += 1;
-            }
-            return read;
-          }
           case "subscribe_hub_events": {
             const carrying = (args as { epoch: number }).epoch;
             epochs.push(carrying);
@@ -366,6 +371,7 @@ describe("createRefreshFlow", () => {
       emit: (type) => channels.at(-1)?.({ seq: 1, event: { type } }),
       dispose: () => flow.dispose(),
       state: () => flow.state(),
+      setDocEpoch,
     };
   }
 
@@ -383,7 +389,6 @@ describe("createRefreshFlow", () => {
     expect(h.commands).toEqual([
       "read_hub_token",
       "ping_hub",
-      "get_page_epoch",
       "subscribe_hub_events",
       "probe_env",
     ]);
@@ -450,26 +455,70 @@ describe("createRefreshFlow", () => {
     await h.flow.refresh();
     expect(h.subscribeCount()).toBe(2);
     expect(h.state().live).toBe(2);
-    expect(h.commands.filter((command) => command === "get_page_epoch")).toHaveLength(2);
-    expect(h.epochs).toEqual([1, 1]);
+    expect(h.epochs, "the same document epoch on both invokes").toEqual([1, 1]);
   });
 
   it("refuses a stale epoch, keeps nothing pending and retries only on refresh", async () => {
-    // The reload lands between the epoch read and the subscribe command.
-    const h = harness({ pageLoadsAfterRead: 1 });
+    // This document was injected epoch 1; a reload has moved the webview to 2.
+    const h = harness({ epoch: 2, docEpoch: 1 });
     await h.flow.refresh();
-    expect(h.epochs, "the command carried the pre-reload epoch").toEqual([1]);
+    expect(h.epochs, "the command carries this document's injected epoch").toEqual([1]);
     expect(h.subscribeCount()).toBe(1);
     expect(h.state().lastEvent).toBe("STALE_PAGE_EPOCH");
     expect(h.state().pending).toBe(0);
     expect(h.state().live).toBeNull();
     expect(h.unsubscribeCount(), "a refusal carries no generation to retire").toBe(0);
 
-    // Only a later user refresh reads the new epoch and subscribes once.
+    // Only a later user refresh of the new document subscribes.
+    h.setDocEpoch(2);
     await h.flow.refresh();
     expect(h.epochs).toEqual([1, 2]);
     expect(h.subscribeCount()).toBe(2);
     expect(h.state().live).toBe(1);
+  });
+
+  it("waits the bounded time for the injected epoch, then reports EPOCH_NOT_READY", async () => {
+    vi.useFakeTimers();
+    try {
+      const h = harness({ docEpoch: null, epoch: 4 });
+      const running = h.flow.refresh();
+      await vi.advanceTimersByTimeAsync(2000);
+      await running;
+
+      expect(h.subscribeCount(), "no subscribe without an epoch").toBe(0);
+      expect(h.state().pending).toBe(0);
+      expect(h.state().live).toBeNull();
+      expect(h.state().lastEvent).toBe("EPOCH_NOT_READY");
+      expect(h.unsubscribeCount()).toBe(0);
+
+      // The injection lands later; a user refresh subscribes exactly once.
+      h.setDocEpoch(4);
+      await h.flow.refresh();
+      expect(h.epochs).toEqual([4]);
+      expect(h.subscribeCount()).toBe(1);
+      expect(h.state().live).toBe(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("subscribes once when the epoch injection lands within the bound", async () => {
+    vi.useFakeTimers();
+    try {
+      const h = harness({ docEpoch: null, epoch: 7 });
+      const running = h.flow.refresh();
+      await vi.advanceTimersByTimeAsync(100);
+      expect(h.subscribeCount()).toBe(0);
+
+      h.setDocEpoch(7);
+      await vi.advanceTimersByTimeAsync(50);
+      await running;
+      expect(h.epochs).toEqual([7]);
+      expect(h.subscribeCount()).toBe(1);
+      expect(h.state().live).toBe(1);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("retires a live subscription once and then ignores refreshes", async () => {

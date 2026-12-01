@@ -259,16 +259,6 @@ pub async fn subscribe_hub_events(
     Ok(generation)
 }
 
-/// The label's document epoch. The webview reads it immediately before every
-/// subscribe, so a command dispatched by a departed page is refused by `begin`.
-#[tauri::command]
-pub async fn get_page_epoch(
-    window: WebviewWindow,
-    registry: State<'_, Arc<SubscriptionRegistry>>,
-) -> Result<u64, ShellError> {
-    Ok(registry.epoch(window.label()))
-}
-
 /// Generation-scoped teardown from the webview: only the caller's own
 /// subscription is removed, so a delayed pagehide from an older page can never
 /// retire the page that replaced it. `true` when the generation was current.

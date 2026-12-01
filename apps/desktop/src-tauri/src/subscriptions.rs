@@ -3,6 +3,7 @@ use std::future::Future;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use tauri::async_runtime::JoinHandle;
+use tauri::webview::PageLoadEvent;
 use tokio::sync::oneshot;
 
 use crate::error::ShellError;
@@ -226,12 +227,33 @@ impl SubscriptionRegistry {
     }
 }
 
-/// The `PageLoadEvent::Started` hook: a new document is taking over the webview,
+/// The `PageLoadEvent::Started` half: a new document is taking over the webview,
 /// so its epoch is bumped and the previous document's subscription is retired
-/// here instead of depending on its JavaScript surviving an IPC round trip. A
-/// reload need not destroy the window, so this is the authority for navigation.
-pub fn on_page_load(registry: &SubscriptionRegistry, label: &str) {
+/// here instead of depending on its JavaScript surviving an IPC round trip.
+pub fn handle_started(registry: &SubscriptionRegistry, label: &str) {
     registry.page_loaded(label);
+}
+
+/// The `PageLoadEvent::Finished` half: inject this label's current epoch into the
+/// document that just loaded. The document carries that value for its whole
+/// lifetime, so a command dispatched later by an older document still presents
+/// the epoch it was given and is refused.
+pub fn inject_epoch(registry: &SubscriptionRegistry, label: &str, eval: impl FnOnce(String)) {
+    eval(format!("window.__MSTAR_DOC_EPOCH__ = {};", registry.epoch(label)));
+}
+
+/// The one page-load closure `lib.rs` registers: `Started` invalidates the old
+/// document, `Finished` hands the new document its epoch.
+pub fn on_page_load(
+    registry: &SubscriptionRegistry,
+    label: &str,
+    event: PageLoadEvent,
+    eval: impl FnOnce(String),
+) {
+    match event {
+        PageLoadEvent::Started => handle_started(registry, label),
+        PageLoadEvent::Finished => inject_epoch(registry, label, eval),
+    }
 }
 
 #[cfg(test)]
@@ -847,8 +869,8 @@ mod tests {
             within("the pending upgrade request", pending_endpoint.accepted).await.unwrap();
 
             // The closure `lib.rs` registers for `PageLoadEvent::Started`.
-            on_page_load(&registry, "A");
-            on_page_load(&registry, "B");
+            handle_started(&registry, "A");
+            handle_started(&registry, "B");
             assert_eq!(registry.epoch("A"), 1, "one load bumps the epoch once");
             assert_eq!(registry.epoch("B"), 1);
 
@@ -873,8 +895,8 @@ mod tests {
         tauri::async_runtime::block_on(async {
             let registry = SubscriptionRegistry::default();
             assert_eq!(registry.epoch("main"), 0, "epoch starts at zero");
-            on_page_load(&registry, "main");
-            on_page_load(&registry, "main");
+            handle_started(&registry, "main");
+            handle_started(&registry, "main");
             assert_eq!(registry.epoch("main"), 2, "each page load bumps it once");
 
             // A command dispatched by the departed page carries the older epoch.
@@ -893,7 +915,7 @@ mod tests {
             let old_epoch = registry.epoch("main");
 
             // The old page's command is still on its way when the reload starts.
-            on_page_load(&registry, "main");
+            handle_started(&registry, "main");
             assert_eq!(registry.epoch("main"), old_epoch + 1);
 
             // The new page subscribes first and is live.
@@ -916,6 +938,22 @@ mod tests {
             within("the replaced connection to close", closed).await.unwrap();
             registry.destroyed("main");
         });
+    }
+
+    #[test]
+    fn finished_injects_the_epoch_the_preceding_started_produced() {
+        let registry = SubscriptionRegistry::default();
+        let mut scripts: Vec<String> = Vec::new();
+
+        on_page_load(&registry, "main", PageLoadEvent::Started, |script| scripts.push(script));
+        assert!(scripts.is_empty(), "Started alone injects nothing");
+
+        on_page_load(&registry, "main", PageLoadEvent::Finished, |script| scripts.push(script));
+        assert_eq!(scripts, vec!["window.__MSTAR_DOC_EPOCH__ = 1;"]);
+
+        handle_started(&registry, "main");
+        on_page_load(&registry, "main", PageLoadEvent::Finished, |script| scripts.push(script));
+        assert_eq!(scripts.last().unwrap(), "window.__MSTAR_DOC_EPOCH__ = 2;");
     }
 
     #[test]

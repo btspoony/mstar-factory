@@ -123,6 +123,40 @@ export interface HubEventFrame {
   readonly event: { readonly type: string };
 }
 
+declare global {
+  interface Window {
+    /** The document epoch Rust injects on `PageLoadEvent::Finished`. */
+    __MSTAR_DOC_EPOCH__?: number;
+  }
+}
+
+/** How often the flow re-checks for the injected epoch. */
+const EPOCH_POLL_MS = 50;
+/** How long to wait for the `Finished` injection before reporting it missing. */
+const EPOCH_WAIT_MS = 2000;
+
+function injectedEpoch(): number | undefined {
+  // The same object as `window` in the webview; read through `globalThis` so the
+  // flow stays testable without a DOM.
+  const value = (globalThis as { __MSTAR_DOC_EPOCH__?: number }).__MSTAR_DOC_EPOCH__;
+  return typeof value === "number" ? value : undefined;
+}
+
+/**
+ * The epoch Rust injected into this document on `Finished`; `null` when it never
+ * arrived. Nothing asks Rust for the epoch: an older document must keep seeing
+ * the value it was given, or its delayed command would look current.
+ */
+async function readDocEpoch(): Promise<number | null> {
+  const deadline = Date.now() + EPOCH_WAIT_MS;
+  for (;;) {
+    const epoch = injectedEpoch();
+    if (epoch !== undefined) return epoch;
+    if (Date.now() >= deadline) return null;
+    await new Promise((resolve) => setTimeout(resolve, EPOCH_POLL_MS));
+  }
+}
+
 /** One `invoke` into the Rust shell; only the flow below calls it. */
 export type Invoke = (command: string, args?: Record<string, unknown>) => Promise<unknown>;
 
@@ -234,12 +268,21 @@ export function createRefreshFlow(deps: RefreshFlowDeps): RefreshFlow {
       lastEvent = frame.event.type;
       paint();
     });
-    // The epoch read and the subscribe are one tracked entry: adding it keeps
-    // idempotence across the two invokes, and the epoch is the one this document
-    // saw, so a reload's page-load hook refuses the command as stale.
+    // The epoch wait and the subscribe are one tracked entry: adding it keeps
+    // idempotence across the two steps, and the epoch is the one this document
+    // was given, so a reload's page-load hook refuses the command as stale.
     const entry: { promise: Promise<number | null> } = {
       promise: (async () => {
-        const epoch = (await deps.invoke("get_page_epoch")) as number;
+        const epoch = await readDocEpoch();
+        if (epoch === null) {
+          if (!disposed) {
+            // No injection arrived: report it instead of subscribing with a
+            // guessed epoch; a later user refresh tries once more.
+            lastEvent = "EPOCH_NOT_READY";
+            paint();
+          }
+          return null;
+        }
         if (disposed) return null; // nothing was sent, so nothing to retire
         return (await deps.invoke("subscribe_hub_events", {
           epoch,
