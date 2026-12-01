@@ -1,4 +1,4 @@
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import type { FactoryId } from "../../packages/node/src/domain/index.js";
@@ -32,10 +32,14 @@ let hub: InProcessHub | undefined;
 let temp: TempRepo | undefined;
 
 afterEach(async () => {
-  await hub?.close();
-  hub = undefined;
-  await temp?.cleanup();
-  temp = undefined;
+  try {
+    await hub?.close();
+  } finally {
+    // The root goes even when the Hub fails to close; that error still reaches the test.
+    hub = undefined;
+    await temp?.cleanup();
+    temp = undefined;
+  }
 });
 
 /** A fresh temp root and the in-process Hub on its state dir; both are removed after the test. */
@@ -44,8 +48,9 @@ async function setup(options: { readonly slotCap?: number } = {}): Promise<{
   readonly temp: TempRepo;
 }> {
   const repo = makeRepo();
-  const started = await startHub(repo.stateDir, options);
+  // Registered before the await, so a Hub that fails to start leaves no root behind.
   temp = repo;
+  const started = await startHub(repo.stateDir, options);
   hub = started;
   return { hub: started, temp: repo };
 }
@@ -76,9 +81,11 @@ describe("land/lease", () => {
     const path = worktreePathFor(temp.repo, fid, cid);
     expect(existsSync(path)).toBe(true);
 
+    // Porcelain reports real paths (macOS `/var` → `/private/var`), so the block is matched by that.
     const registration = git(temp.repo, "worktree", "list", "--porcelain")
       .split("\n\n")
-      .find((block) => block.includes(`branch refs/heads/${branchFor(fid, cid)}`));
+      .find((block) => block.includes(`worktree ${realpathSync(path)}`));
+    expect(registration).toContain(`branch refs/heads/${branchFor(fid, cid)}`);
     expect(registration).toContain(`locked ${lockReasonFor(fid, cid)}`);
 
     expect(readFileSync(join(path, ".mstar", "runtime", "charter.md"), "utf8")).toBe(charterText);

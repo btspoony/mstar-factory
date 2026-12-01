@@ -22,22 +22,27 @@ let hub: SpawnedHub | undefined;
 let temp: TempRepo | undefined;
 
 afterEach(async (context) => {
-  // A Hub this test started is stopped here; `cleanupHubs` then fails on anything still running.
-  if (hub !== undefined) {
-    hub.stop();
-    await hub.exited;
-    hub = undefined;
+  try {
+    // A Hub this test started is stopped here; `cleanupHubs` then fails on anything still running.
+    if (hub !== undefined) {
+      hub.stop();
+      await hub.exited;
+      hub = undefined;
+    }
+    await cleanupHubs(context);
+  } finally {
+    // The root goes even when the Hub cleanup reports a leak; that error still reaches the test.
+    await temp?.cleanup();
+    temp = undefined;
   }
-  await cleanupHubs(context);
-  await temp?.cleanup();
-  temp = undefined;
 });
 
 /** The temp root and a spawned Hub on it; both are removed after the test. */
 async function spawn(): Promise<{ readonly hub: SpawnedHub; readonly temp: TempRepo }> {
   const repo = makeRepo();
-  const started = await startHub(repo.stateDir);
+  // Registered before the await, so a Hub that fails to start leaves no root behind.
   temp = repo;
+  const started = await startHub(repo.stateDir);
   hub = started;
   return { hub: started, temp: repo };
 }
@@ -86,9 +91,13 @@ describe("http", () => {
     });
     expect((relative.body as ErrorBody).error).toMatchObject({
       code: "CHARTER_INVALID",
+      message: "repo must be an absolute path",
       details: { field: "repo" },
     });
-    expect((missing.body as ErrorBody).error).toMatchObject({ code: "NOT_FOUND" });
+    expect((missing.body as ErrorBody).error).toMatchObject({
+      code: "NOT_FOUND",
+      message: "no route matched",
+    });
   });
 
   it("reports the four probes with a verdict that follows them", async () => {
