@@ -177,7 +177,8 @@ function inputFailure(name: string): never {
   }
   if (written) {
     clearPublishBlock(outDir);
-    releaseLock(lockOwner);
+    const release = releaseLock(lockOwner);
+    if (!release.released) console.error(`WARN: LOCK_RELEASE_FAILED: ${release.reason ?? "unknown"}`);
   }
   console.error(`phase0: ${stops.join("; ")}`);
   process.exit(1);
@@ -872,6 +873,7 @@ if (setupOk) evaluated.add(1);
 
 const invalidationFailed = stops.some((stop) => stop.startsWith("INVALIDATION_FAILED"));
 go = setupOk && cleanup.ok && interrupted === null && stops.length === 0 && evaluated.size === TESTS.length;
+let released = false;
 if (!invalidationFailed) {
   let reportWritten = false;
   try {
@@ -883,10 +885,12 @@ if (!invalidationFailed) {
   }
   if (reportWritten) {
     clearPublishBlock(outDir);
-    releaseLock(lockOwner);
+    const release = releaseLock(lockOwner);
+    released = release.released;
+    if (!released) console.error(`WARN: LOCK_RELEASE_FAILED: ${release.reason ?? "unknown"}`);
   }
 }
 
 console.error(`phase0: ${go ? "GO" : "NO-GO"} — ${stops.join("; ") || "no stops"}`);
 console.log(`phase0: evidence in ${outDir}; candidate ${candidateComplete ? "complete" : "incomplete"}`);
-process.exitCode = go ? 0 : 1;
+process.exitCode = go && released ? 0 : 1;

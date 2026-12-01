@@ -84,13 +84,16 @@ export interface TransactionOptions extends TransactionPaths {
 }
 
 export type PublishResult =
-  | { readonly ok: true; readonly warning?: string }
-  | { readonly ok: false; readonly reason: string; readonly warning?: string };
+  | { readonly ok: true; readonly warning?: string; readonly lockWarning?: string }
+  | { readonly ok: false; readonly reason: string; readonly warning?: string; readonly lockWarning?: string };
 
-/** What the `--publish` CLI prints: a failed publish always names its reason and any warning. */
+/** What the `--publish` CLI prints: reason, then warnings, and the lock warning last. */
 export function formatPublishResult(result: PublishResult): string[] {
-  if (result.ok) return result.warning === undefined ? [] : [`WARN: ${result.warning}`];
-  return result.warning === undefined ? [result.reason] : [result.reason, `WARN: ${result.warning}`];
+  const lines: string[] = [];
+  if (!result.ok) lines.push(result.reason);
+  if (result.warning !== undefined) lines.push(`WARN: ${result.warning}`);
+  if (result.lockWarning !== undefined) lines.push(`WARN: ${result.lockWarning}`);
+  return lines;
 }
 
 /** The evidence marker that keeps a stale go report from being published by an aborted validation. */
@@ -114,6 +117,8 @@ export function writeAtomic(dir: string, name: string, content: string): void {
 export interface LockSeams {
   /** Exclusive creation: throws `EEXIST` when the lock already exists. */
   readonly open?: (path: string, content: string) => void;
+  /** The metadata write inside the default creation; a test injects its failure here. */
+  readonly write?: (fd: number, text: string) => void;
   readonly readLock?: (path: string) => string;
   readonly rm?: (path: string) => void;
 }
@@ -140,6 +145,7 @@ const ownedLocks = new Map<string, string>();
 function acquireFailure(kind: LockKind, error: unknown): string {
   const prefix = kind === "validate" ? "VALIDATION_REFUSED" : "PUBLISH_REFUSED";
   if (errorCode(error) === "EEXIST") return `${prefix}: ${kind === "validate" ? "LOCK_HELD" : "VALIDATION_LOCKED"}`;
+  if (errorCode(error) === "LOCK_METADATA_FAILED") return `${prefix}: LOCK_METADATA_FAILED: ${causeOf(error)}`;
   return `${prefix}: LOCK_UNVERIFIED: ${causeOf(error)}`;
 }
 
@@ -154,16 +160,19 @@ export function acquireLock(evidenceDir: string | undefined, kind: LockKind, sea
   const lock = lockFile(evidenceDir);
   const owner = randomBytes(16).toString("hex");
   const content = `${JSON.stringify({ kind, pid: process.pid, owner })}\n`;
+  const write = seams.write ?? ((fd: number, text: string) => writeFileSync(fd, text));
   const open =
     seams.open ??
     ((path: string, text: string): void => {
       const fd = openSync(path, "wx");
       try {
-        writeFileSync(fd, text);
+        write(fd, text);
       } catch (error) {
         closeSync(fd);
-        rmSync(path, { force: true });
-        throw error;
+        // Keep the created lock: removing it would make the previous go report publishable again.
+        const retained = new Error(`${causeOf(error)} (lock kept at ${path}; remove it after verifying no phase0 process holds it)`);
+        Object.assign(retained, { code: "LOCK_METADATA_FAILED" });
+        throw retained;
       }
       closeSync(fd);
     });
@@ -199,7 +208,11 @@ export function releaseLock(owner: string, seams: LockSeams = {}): ReleaseResult
   }
   if (!isPlainObject(recorded) || recorded["owner"] !== owner) return { released: false, reason: "NOT_OWNER" };
 
-  rm(path);
+  try {
+    rm(path);
+  } catch (error) {
+    return { released: false, reason: `RELEASE_FAILED: ${causeOf(error)}` };
+  }
   ownedLocks.delete(owner);
   return { released: true };
 }
@@ -335,11 +348,18 @@ export function publishCandidate(evidenceDir: string, options: TransactionOption
   const io = { ...defaultIo, ...options.io };
   const lock = acquireLock(evidenceDir, "publish", options.lock);
   if (!lock.ok) return { ok: false, reason: lock.reason };
+  let result: PublishResult;
   try {
-    return publishUnderLock(evidenceDir, options, io);
-  } finally {
-    releaseLock(lock.owner);
+    result = publishUnderLock(evidenceDir, options, io);
+  } catch (error) {
+    result = { ok: false, reason: `PUBLISH_FAILED: ${causeOf(error)}` };
   }
+  // A failed release must not discard the transaction outcome or its diagnostics.
+  const release = releaseLock(lock.owner, options.lock);
+  if (release.released) return result;
+  const lockWarning = `LOCK_RELEASE_FAILED: ${release.reason ?? "unknown"}`;
+  const diagnostics = result.warning === undefined ? { lockWarning } : { warning: result.warning, lockWarning };
+  return result.ok ? { ok: true, ...diagnostics } : { ok: false, reason: result.reason, ...diagnostics };
 }
 
 function publishUnderLock(evidenceDir: string, options: TransactionOptions, io: TransactionIo): PublishResult {

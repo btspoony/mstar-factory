@@ -420,6 +420,24 @@ describe("shared lock", () => {
     });
   });
 
+  it("keeps the created lock when its metadata write fails", () => {
+    const removed: string[] = [];
+    const result = acquireLock(base, "validate", {
+      write: () => {
+        throw new Error("ENOSPC: no space left on device");
+      },
+      rm: (path) => {
+        removed.push(path);
+      },
+    });
+
+    expect(result).toEqual({ ok: false, reason: expect.stringMatching(/^VALIDATION_REFUSED: LOCK_METADATA_FAILED: ENOSPC/) });
+    expect(removed).toEqual([]);
+    expect(existsSync(lockPath(base))).toBe(true);
+    expect(acquireLock(base, "validate")).toEqual({ ok: false, reason: "VALIDATION_REFUSED: LOCK_HELD" });
+    expect(acquireLock(base, "publish")).toEqual({ ok: false, reason: "PUBLISH_REFUSED: VALIDATION_LOCKED" });
+  });
+
   it("releases only for its owner", () => {
     const lock = acquireLock(base, "validate");
     expect(lock.ok).toBe(true);
@@ -429,6 +447,21 @@ describe("shared lock", () => {
     expect(existsSync(lockPath(base))).toBe(true);
     expect(releaseLock(lock.owner)).toEqual({ released: true });
     expect(existsSync(lockPath(base))).toBe(false);
+  });
+
+  it("reports a failed removal instead of throwing", () => {
+    const lock = acquireLock(base, "validate");
+    expect(lock.ok).toBe(true);
+    if (!lock.ok) return;
+
+    expect(
+      releaseLock(lock.owner, {
+        rm: () => {
+          throw new Error("EACCES: permission denied");
+        },
+      }),
+    ).toEqual({ released: false, reason: "RELEASE_FAILED: EACCES: permission denied" });
+    expect(existsSync(lockPath(base))).toBe(true);
   });
 
   it("reports an externally removed lock as already gone", () => {
@@ -470,6 +503,44 @@ describe("shared lock", () => {
     expect(result).toEqual({ ok: true });
     expect(observed).toBe("VALIDATION_REFUSED: LOCK_HELD");
     expect(existsSync(lockPath(dir))).toBe(false);
+  });
+
+  it("keeps a successful publish result and appends a lock warning when release fails", () => {
+    const dir = evidence(validReport);
+
+    const result = publishCandidate(dir, {
+      base,
+      lock: {
+        rm: () => {
+          throw new Error("EACCES: permission denied");
+        },
+      },
+    });
+
+    expect(result).toEqual({ ok: true, lockWarning: "LOCK_RELEASE_FAILED: RELEASE_FAILED: EACCES: permission denied" });
+    expect(formatPublishResult(result)).toEqual(["WARN: LOCK_RELEASE_FAILED: RELEASE_FAILED: EACCES: permission denied"]);
+    expect(existsSync(lockPath(dir))).toBe(true);
+  });
+
+  it("keeps a refused publish reason and appends the lock warning last", () => {
+    const dir = join(base, "evidence");
+    mkdirSync(dir, { recursive: true });
+
+    const result = publishCandidate(dir, {
+      base,
+      lock: {
+        rm: () => {
+          throw new Error("EACCES");
+        },
+      },
+    });
+
+    expect(result).toEqual({
+      ok: false,
+      reason: "PUBLISH_REFUSED: REPORT_MISSING",
+      lockWarning: "LOCK_RELEASE_FAILED: RELEASE_FAILED: EACCES",
+    });
+    expect(formatPublishResult(result)).toEqual(["PUBLISH_REFUSED: REPORT_MISSING", "WARN: LOCK_RELEASE_FAILED: RELEASE_FAILED: EACCES"]);
   });
 
   it("releases its lock after a refused publication", () => {
@@ -554,6 +625,18 @@ describe("formatPublishResult", () => {
     expect(formatPublishResult({ ok: false, reason: "PUBLISH_REFUSED: REPORT_CONSUMED" })).toEqual(["PUBLISH_REFUSED: REPORT_CONSUMED"]);
     expect(formatPublishResult({ ok: true, warning: "CONSUME_RENAME_FAILED: EIO" })).toEqual(["WARN: CONSUME_RENAME_FAILED: EIO"]);
     expect(formatPublishResult({ ok: true })).toEqual([]);
+  });
+
+  it("prints the lock warning after the transaction diagnostics", () => {
+    expect(
+      formatPublishResult({
+        ok: false,
+        reason: "RENAME_FAILED: EIO",
+        warning: "STAGING_CLEANUP_FAILED: EBUSY",
+        lockWarning: "LOCK_RELEASE_FAILED: NOT_OWNER",
+      }),
+    ).toEqual(["RENAME_FAILED: EIO", "WARN: STAGING_CLEANUP_FAILED: EBUSY", "WARN: LOCK_RELEASE_FAILED: NOT_OWNER"]);
+    expect(formatPublishResult({ ok: true, lockWarning: "LOCK_RELEASE_FAILED: NOT_OWNER" })).toEqual(["WARN: LOCK_RELEASE_FAILED: NOT_OWNER"]);
   });
 });
 
