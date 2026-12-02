@@ -1,5 +1,5 @@
 import { randomBytes } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync, type Stats } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync, type Stats } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -422,7 +422,7 @@ describe("assertDsh", () => {
     expect(existsSync(join(outside, "factory-console"))).toBe(false);
   });
 
-  it("follows a relocation of the approved inode and writes into it", async () => {
+  it("refuses a console copy after the approved home is relocated onto the same inode", async () => {
     const home = directory("dsh-guard-");
     const moved = join(directory("dsh-moved-"), "home");
     const run: RunDsh = async (stage) => {
@@ -436,10 +436,49 @@ describe("assertDsh", () => {
 
     const report = await assertDsh(target({}, home), { profiles: ["console"], run });
 
-    // A rename keeps the inode, so the bound child is still writing into the approved directory.
-    expect(report.ok).toBe(true);
-    expect(report.profiles).toEqual([{ id: "console", ok: true }]);
-    expect(existsSync(join(moved, "profiles", "factory-console", "package.json"))).toBe(true);
+    // Same inode, different canonical path: the approved name no longer resolves to it.
+    expect(report.violations).toEqual([
+      {
+        kind: "launch",
+        stage: "dump",
+        profile: "console",
+        code: "TARGET_INVALID",
+        message: expect.stringContaining("HOME_CHANGED"),
+      },
+    ]);
+    expect(existsSync(join(moved, "profiles"))).toBe(false);
+  });
+
+  it("refuses a replacement interleaved after the child bound the approved directory", async () => {
+    const home = directory("dsh-guard-");
+    const run: RunDsh = async (stage) => (stage === "version" ? `${DSH_PIN.version}\n` : JSON.stringify(committedTree("console")));
+    let copied = false;
+
+    const report = await assertDsh(target({}, home), {
+      profiles: ["console"],
+      run,
+      // The child binds the approved directory, copies and exits; the name is replaced after that
+      // bind and before the guard's post-check. Everything the child wrote stayed on the held inode.
+      materialize: async (handle) => {
+        await snapshot.materializeConsoleProfile(handle);
+        copied = existsSync(join(home, "profiles", "factory-console", "package.json"));
+        rmSync(home, { recursive: true, force: true });
+        mkdirSync(home);
+      },
+    });
+
+    expect(copied).toBe(true);
+    expect(report.violations).toEqual([
+      {
+        kind: "launch",
+        stage: "dump",
+        profile: "console",
+        code: "TARGET_INVALID",
+        message: expect.stringContaining("HOME_CHANGED"),
+      },
+    ]);
+    // The replacement target received nothing.
+    expect(readdirSync(home)).toEqual([]);
   });
 
   it("refuses a console copy after the approved home is replaced", async () => {

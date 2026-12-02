@@ -209,8 +209,27 @@ export function homeIdentity(path: string): HomeIdentity {
   return { path: canonical, dev: stats.dev, ino: stats.ino };
 }
 
-/** Opens the approved directory and pins it: a symlink or a different directory at the path is HOME_CHANGED. */
+/**
+ * The approved path must still canonicalize to itself and name the approved directory. A rename, a
+ * symlink alias or a re-created directory at that name is HOME_CHANGED, whatever the device/inode say.
+ */
+export function verifyHomePath(approved: HomeIdentity): void {
+  let canonical: string;
+  let stats;
+  try {
+    canonical = realpathSync(approved.path);
+    stats = statSync(canonical);
+  } catch {
+    throw new TargetInvalidError(`TARGET_INVALID: HOME_CHANGED: ${approved.path}`);
+  }
+  if (canonical !== approved.path || !stats.isDirectory() || stats.dev !== approved.dev || stats.ino !== approved.ino) {
+    throw new TargetInvalidError(`TARGET_INVALID: HOME_CHANGED: ${approved.path}`);
+  }
+}
+
+/** Opens the approved directory and pins it: a symlink, an alias or a different directory at the path is HOME_CHANGED. */
 export function openHome(approved: HomeIdentity): HomeHandle {
+  verifyHomePath(approved);
   let fd: number;
   try {
     fd = openSync(approved.path, HOME_OPEN_FLAGS);
@@ -252,7 +271,14 @@ const MATERIALIZE_REFUSAL = /^(HOME_CHANGED|HOME_BUSY|PROFILE_DESTINATION_OUTSID
  * two runs cannot overwrite each other.
  */
 export async function materializeConsoleProfile(home: HomeHandle): Promise<void> {
-  const args = [MATERIALIZER, join(HERE, "profiles"), DSH_PIN.version, String(home.identity.dev), String(home.identity.ino)];
+  const args = [
+    MATERIALIZER,
+    join(HERE, "profiles"),
+    DSH_PIN.version,
+    String(home.identity.dev),
+    String(home.identity.ino),
+    home.identity.path,
+  ];
   try {
     await runMaterializer(process.execPath, args, {
       cwd: home.identity.path,
@@ -266,6 +292,9 @@ export async function materializeConsoleProfile(home: HomeHandle): Promise<void>
       `TARGET_INVALID: ${MATERIALIZE_REFUSAL.test(line) ? line : `MATERIALIZE_FAILED: ${line.length === 0 ? causeOf(error) : line}`}`,
     );
   }
+  // The name must still resolve to the directory the child wrote into: a rename or a replacement
+  // that happened while the child ran is refused, not accepted.
+  verifyHomePath(home.identity);
 }
 
 /** The frozen snapshot document for one profile, as JSON text. */

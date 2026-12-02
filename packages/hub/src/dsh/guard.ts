@@ -14,6 +14,7 @@ import {
   openHome,
   SnapshotGenerationError,
   TargetInvalidError,
+  verifyHomePath,
   type HomeHandle,
   type HomeIdentity,
   type SnapshotGeneration,
@@ -56,6 +57,8 @@ export interface GuardOptions {
   readonly run?: RunDsh;
   /** Opens the approved directory; the seam a test uses to observe the handle lifetime. */
   readonly open?: (approved: HomeIdentity) => HomeHandle;
+  /** Runs the console materialization; the seam a test uses to interleave a path change. */
+  readonly materialize?: (home: HomeHandle) => Promise<void>;
 }
 
 export interface RunTimeouts {
@@ -242,7 +245,12 @@ async function assertApproved(
     const before = violations.length;
     let descendants: "alive" | "unverified" | undefined;
     try {
-      if (id === "console") await materializeConsoleProfile(home);
+      if (id === "console") {
+        await (options.materialize ?? materializeConsoleProfile)(home);
+        // A seam can interleave a path change after the child bound the directory; the run refuses
+        // a name that no longer resolves to the approved inode instead of accepting the copy.
+        verifyHomePath(home.identity);
+      }
       const result = await run("dump", dumpArgs(id));
       if (typeof result !== "string") descendants = result.descendants;
       const dumped = normalizeDump(typeof result === "string" ? result : result.stdout, canonical.dshHome);

@@ -4,7 +4,7 @@
  * the approved directory, so every path below is relative to that directory inode: no pathname the
  * guard resolved is resolved again here, and a rename of the pathname cannot move these writes.
  *
- *   node materialize-console.mjs <fixture root> <pinned dsh version> <device> <inode>
+ *   node materialize-console.mjs <fixture root> <pinned dsh version> <device> <inode> <approved path>
  *
  * Exit 0 on success; otherwise one `<CODE>: <detail>` line on stderr.
  */
@@ -17,6 +17,7 @@ import {
   openSync,
   readdirSync,
   readFileSync,
+  realpathSync,
   renameSync,
   rmSync,
   unlinkSync,
@@ -25,7 +26,7 @@ import {
 import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 
-const [fixtureRoot, pin, device, inode] = process.argv.slice(2);
+const [fixtureRoot, pin, device, inode, approvedPath] = process.argv.slice(2);
 const LOCK = ".guard-materialize.lock";
 const PROFILE = join("profiles", "factory-console");
 /** The signin tree lives inside the profile tree but comes from its own fixture. */
@@ -56,7 +57,7 @@ function describe(error) {
 /** Opens one path without following a final symlink; POSIX flags, where a platform omits them the caller's checks hold. */
 const NOFOLLOW_READ = constants.O_RDONLY | (constants.O_DIRECTORY ?? 0) | (constants.O_NOFOLLOW ?? 0);
 
-/** The cwd is the bind: only the approved directory may receive these writes. */
+/** The cwd is the bind: only the approved directory, under its approved canonical name, may receive these writes. */
 function verifyBoundDirectory() {
   let fd;
   try {
@@ -71,6 +72,14 @@ function verifyBoundDirectory() {
   } finally {
     if (fd !== undefined) closeSync(fd);
   }
+  // A rename that keeps the inode moves the name this run was approved at; the path must still be it.
+  let canonical;
+  try {
+    canonical = realpathSync(".");
+  } catch (error) {
+    refuse("HOME_CHANGED", `. cannot be resolved (${describe(error)})`);
+  }
+  if (canonical !== approvedPath) refuse("HOME_CHANGED", `. is ${canonical}, not ${approvedPath}`);
 }
 
 /** `absent`, `link`, `dir`, `file`, `other` — `lstat`, so a symlink is never mistaken for its target. */
@@ -218,6 +227,8 @@ function main() {
     enter(SIGNIN);
     const fixtureText = readFileSync(join(fixtureRoot, "factory-console-signin", GENERATED), "utf8");
     syncTree(join(fixtureRoot, "factory-console-signin"), SIGNIN, new Set([GENERATED]));
+    // Recheck after the copy: a path change during it is refused instead of written through.
+    verifyBoundDirectory();
     syncGeneratedPackage(join(SIGNIN, GENERATED), fixtureText, pin);
   } finally {
     releaseLock(lock.fd, lock.owner);

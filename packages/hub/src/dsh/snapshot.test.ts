@@ -1593,7 +1593,7 @@ describe("materializeConsoleProfile", () => {
     }
   };
 
-  it("writes into the approved inode after it is relocated to another path", async () => {
+  it("refuses a same-inode root relocated to another canonical path", async () => {
     const home = join(base, "home");
     const moved = join(base, "moved-home");
     mkdirSync(home);
@@ -1601,13 +1601,23 @@ describe("materializeConsoleProfile", () => {
     try {
       renameSync(home, moved);
       symlinkSync(moved, home);
-      await materializeConsoleProfile(handle);
+      await expect(materializeConsoleProfile(handle)).rejects.toThrow(/HOME_CHANGED/);
     } finally {
       handle.close();
     }
 
-    // A rename keeps the inode, so the bound child still writes into the approved directory.
-    expect(existsSync(join(moved, "profiles", "factory-console", "package.json"))).toBe(true);
+    expect(existsSync(join(moved, "profiles"))).toBe(false);
+  });
+
+  it("refuses to pin a home whose approved path no longer names it", () => {
+    const home = join(base, "home");
+    const moved = join(base, "moved-home");
+    mkdirSync(home);
+    const approved = homeIdentity(home);
+    renameSync(home, moved);
+    symlinkSync(moved, home);
+
+    expect(() => openHome(approved)).toThrow(/HOME_CHANGED/);
   });
 
   it("refuses a root replaced after the handle was opened", async () => {

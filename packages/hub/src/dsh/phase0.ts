@@ -54,6 +54,7 @@ import {
   removeRoot,
   resolveEvidenceDir,
   snapshotText,
+  verifyHomePath,
   writeAtomic,
   writePublishBlock,
   type Generation,
@@ -844,6 +845,8 @@ async function main(): Promise<void> {
 
   // --- Test 2 and the inputs of 3/4/6: materialize the normative inputs, dump each profile twice --
   await materializeConsoleProfile(handle);
+  // The name must still resolve to the directory the copy went into.
+  verifyHomePath(handle.identity);
   consoleFixtureEngines = readFixtureEngines(home);
   for (const profile of PROFILE_IDS) {
     const dump = await dumpProfile(profile);
