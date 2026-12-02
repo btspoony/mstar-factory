@@ -164,7 +164,7 @@ export function containedDestinations(dshHome: string, ...paths: readonly string
     } catch (error) {
       return { ok: false, path, canonical: `UNRESOLVED: ${causeOf(error)}` };
     }
-    if (canonical !== home && !canonical.startsWith(`${home}${sep}`)) return { ok: false, path, canonical };
+    if (canonical !== home && !canonical.startsWith(home.endsWith(sep) ? home : `${home}${sep}`)) return { ok: false, path, canonical };
   }
   return { ok: true };
 }

@@ -1,6 +1,6 @@
 import { mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import * as os from "node:os";
-import { join } from "node:path";
+import { join, parse } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { accountHome } from "./snapshot.ts";
 import {
@@ -52,6 +52,23 @@ describe("resolveManagedHome refusals", () => {
     expectRefused(stateDir, "DSH_HOME_ALIASES_STATE_DIR");
     expectRefused(join(stateDir, "managed"), "DSH_HOME_ALIASES_STATE_DIR");
     expectRefused(base, "DSH_HOME_ALIASES_STATE_DIR");
+    expectRefused(parse(base).root, "DSH_HOME_ALIASES_STATE_DIR");
+  });
+
+  it("refuses a differently cased spelling of the state directory where the filesystem folds case", () => {
+    const variant = join(base, "STATE");
+    let folded = false;
+    try {
+      const spelled = statSync(variant);
+      const state = statSync(stateDir);
+      folded = spelled.dev === state.dev && spelled.ino === state.ino;
+    } catch {
+      // A case-sensitive filesystem has no differently cased alias to refuse.
+    }
+    if (!folded) return;
+
+    expectRefused(variant, "DSH_HOME_ALIASES_STATE_DIR");
+    expectRefused(join(variant, "managed"), "DSH_HOME_ALIASES_STATE_DIR");
   });
 
   it("refuses a symbolic link in the final position", () => {

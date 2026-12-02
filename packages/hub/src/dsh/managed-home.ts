@@ -1,5 +1,5 @@
 import { lstatSync, readFileSync, readdirSync, realpathSync, statSync, type Stats } from "node:fs";
-import { isAbsolute, join, resolve, sep } from "node:path";
+import { dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { accountHome, canonicalPath, containedDestinations, hasParentSegment } from "./snapshot.ts";
 
 export type ManagedHomeCode =
@@ -40,6 +40,34 @@ function markerValid(dir: string): boolean {
     return readFileSync(marker, "utf8") === MANAGED_HOME_MARKER_TEXT;
   } catch {
     return false;
+  }
+}
+
+/** The dev/ino of an existing entry; an absent or unreadable level contributes no evidence. */
+function identity(path: string): { readonly dev: number; readonly ino: number } | undefined {
+  try {
+    const stats = statSync(path);
+    return { dev: stats.dev, ino: stats.ino };
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Whether `path` names `target` or a descendant of it, judged by directory identity. The nearest
+ * existing ancestors carry the evidence, so a differently cased spelling of that directory is
+ * recognized on a filesystem that folds case.
+ */
+function sharesAncestor(path: string, target: string): boolean {
+  const wanted = identity(target);
+  if (wanted === undefined) return false;
+  let current = path;
+  for (;;) {
+    const found = identity(current);
+    if (found !== undefined && found.dev === wanted.dev && found.ino === wanted.ino) return true;
+    const parent = dirname(current);
+    if (parent === current) return false;
+    current = parent;
   }
 }
 
@@ -84,14 +112,11 @@ export function resolveManagedHome(
   if (containedDestinations(path, state).ok || containedDestinations(state, path).ok) {
     return refuse("DSH_HOME_ALIASES_STATE_DIR", `the managed home must not alias the Hub state directory ${state}: ${path}`);
   }
-  try {
-    const home = statSync(path);
-    const hub = statSync(state);
-    if (home.dev === hub.dev && home.ino === hub.ino) {
-      return refuse("DSH_HOME_ALIASES_STATE_DIR", `the managed home is the Hub state directory: ${path}`);
-    }
-  } catch {
-    // At least one side is absent; containment above is then the whole alias contract.
+  if (sharesAncestor(path, state) || sharesAncestor(state, path)) {
+    return refuse(
+      "DSH_HOME_ALIASES_STATE_DIR",
+      `the managed home and the Hub state directory ${state} name the same directory: ${path}`,
+    );
   }
 
   const spelling = resolve(value);

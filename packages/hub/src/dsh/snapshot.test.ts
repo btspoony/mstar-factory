@@ -1,7 +1,7 @@
 import { execFileSync } from "node:child_process";
 import { cpSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import * as os from "node:os";
-import { basename, dirname, join, resolve } from "node:path";
+import { basename, dirname, join, parse, resolve } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { baselineViolations } from "./guard.ts";
 import { DSH_PIN } from "./pin.ts";
@@ -1424,6 +1424,12 @@ describe("evidence root resolution", () => {
 
     expect(() => evidenceLockPath(dangling, lockDir())).toThrow(/EVIDENCE_LOCK_PATH_UNRESOLVED/);
     expect(checkEvidenceDir(dangling)).toEqual({ ok: false, cause: expect.stringContaining("symbolic link") });
+  });
+
+  it("treats the filesystem root as an ancestor of every path beneath it", () => {
+    const root = parse(base).root;
+
+    expect(containedDestinations(root, base, join(base, "home", "profiles"))).toEqual({ ok: true });
   });
 
   it("refuses a console destination that exists but cannot resolve", () => {
