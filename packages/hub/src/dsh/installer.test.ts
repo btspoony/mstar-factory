@@ -5,7 +5,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpath
 import { createServer } from "node:http";
 import * as os from "node:os";
 import { dirname, join, win32 } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   DSH_PACKAGE,
   NPM_CACHE_DIR,
@@ -109,14 +109,14 @@ describe("runtimeExecutable", () => {
 });
 
 describe("removeResidue", () => {
-  it("removes only staging and old-runtime residue and preserves every other entry", () => {
+  it("removes staging residue and preserves every other entry, including a recovery old runtime", () => {
     const dir = managedHome().identity.path;
     for (const name of [RUNTIME_DIR, NPM_CACHE_DIR, "profiles"]) mkdirSync(join(dir, name));
     writeFileSync(join(dir, ".credentials.yaml"), "token: secret\n", { mode: 0o600 });
     mkdirSync(join(dir, `${STAGING_PREFIX}999`));
     mkdirSync(join(dir, `${OLD_PREFIX}999`));
 
-    const preserved = [".credentials.yaml", NPM_CACHE_DIR, "profiles", RUNTIME_DIR];
+    const preserved = [".credentials.yaml", NPM_CACHE_DIR, "profiles", RUNTIME_DIR, `${OLD_PREFIX}999`];
     const before = preserved.map((name) => identityOf(join(dir, name)));
 
     removeResidue(managedHome());
@@ -125,21 +125,24 @@ describe("removeResidue", () => {
     expect(preserved.map((name) => identityOf(join(dir, name)))).toEqual(before);
   });
 
-  it("returns the residue paths whose removal failed", () => {
+  it("returns the staging paths whose removal failed and never visits an old runtime", () => {
     const dir = managedHome().identity.path;
     const failing = join(dir, `${STAGING_PREFIX}1`);
-    const removed = join(dir, `${OLD_PREFIX}1`);
+    const recovery = join(dir, `${OLD_PREFIX}1`);
     mkdirSync(failing);
-    mkdirSync(removed);
+    mkdirSync(recovery);
+    const visited: string[] = [];
 
     const residue = removeResidue(managedHome(), (path) => {
+      visited.push(path);
       if (path === failing) throw new Error("EBUSY: still mounted");
       rmSync(path, { recursive: true, force: true });
     });
 
     expect(residue).toEqual([{ path: failing, cause: "EBUSY: still mounted" }]);
+    expect(visited).toEqual([failing]);
     expect(existsSync(failing)).toBe(true);
-    expect(existsSync(removed)).toBe(false);
+    expect(existsSync(recovery)).toBe(true);
   });
 });
 
@@ -706,6 +709,137 @@ describe("ensureInstalled", () => {
     );
     expect(stagingResidue()).toEqual([]);
     expect(oldResidue()).toEqual([]);
+  });
+
+  it("preserves the previous runtime across a double rename failure and refuses a retry without deleting it", async () => {
+    writeStagedPackage(runtimePath(), "0.0.1-wrong");
+    const dir = managedHome().identity.path;
+    const staging = join(dir, `${STAGING_PREFIX}${process.pid}`);
+    const oldDir = join(dir, `${OLD_PREFIX}${process.pid}`);
+    const rename = (from: string, to: string): void => {
+      if (from === staging || from === oldDir) throw new Error("EXDEV: simulated cross-device rename");
+      renameSync(from, to);
+    };
+
+    const first = await ensureInstalled(managedHome(), {
+      run: stagedRun(),
+      rename,
+      remove: (path) => {
+        if (path === staging) throw new Error("EBUSY: still mounted");
+        rmSync(path, { recursive: true, force: true });
+      },
+    });
+
+    expect(first.ok).toBe(false);
+    if (first.ok) return;
+    expect(first.code).toBe("DSH_INSTALL_PUBLISH_FAILED");
+    expect(first.recovery).toEqual([oldDir]);
+    expect(first.cleanup).toEqual([staging]);
+    expect(first.message).toContain("EXDEV");
+    expect(existsSync(join(oldDir, "node_modules", DSH_PACKAGE, "lib", "bin.js"))).toBe(true);
+    expect(existsSync(runtimePath())).toBe(false);
+
+    const retry = await ensureInstalled(managedHome(), {
+      run: async () => {
+        throw new Error("npm must not run");
+      },
+    });
+
+    expect(retry.ok).toBe(false);
+    if (retry.ok) return;
+    expect(retry.code).toBe("DSH_INSTALL_PUBLISH_FAILED");
+    expect(retry.recovery).toEqual([oldDir]);
+    expect(retry.message).toContain("awaiting recovery");
+    expect(existsSync(oldDir)).toBe(true);
+  });
+
+  it("returns installed with the surviving old runtime when its cleanup fails", async () => {
+    writeStagedPackage(runtimePath(), "0.0.1-wrong");
+    const oldDir = join(managedHome().identity.path, `${OLD_PREFIX}${process.pid}`);
+
+    const result = await ensureInstalled(managedHome(), {
+      run: stagedRun(),
+      remove: (path) => {
+        if (path === oldDir) throw new Error("EBUSY: still mounted");
+        rmSync(path, { recursive: true, force: true });
+      },
+    });
+
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.status).toBe("installed");
+    expect(result.cleanup).toEqual([oldDir]);
+    expect(existsSync(oldDir)).toBe(true);
+    expect(readFileSync(join(runtimePath(), "node_modules", DSH_PACKAGE, "lib", "bin.js"), "utf8")).toBe(
+      `process.stdout.write(${JSON.stringify(DSH_PIN.version)});\n`,
+    );
+  });
+
+  it("propagates a probe whose tree is not confirmed gone and starts no npm child", async () => {
+    writeStagedPackage(runtimePath());
+    // An unverifiable group is the survival case without a child that could outlive SIGKILL.
+    const kill = vi.spyOn(process, "kill").mockImplementation((_pid, signal) => {
+      if (signal === 0) throw Object.assign(new Error("EPERM: not permitted"), { code: "EPERM" });
+      return true;
+    });
+
+    try {
+      const result = await ensureInstalled(managedHome(), {
+        run: async () => {
+          throw new Error("npm must not run");
+        },
+      });
+
+      expect(result.ok).toBe(false);
+      if (result.ok) return;
+      expect(result.code).toBe("DSH_INSTALL_FAILED");
+      expect(result.message).toContain("still unverified");
+    } finally {
+      kill.mockRestore();
+    }
+  });
+
+  it("refuses DSH_INSTALL_HOME_CHANGED before mutating a replaced home", async () => {
+    const dir = managedHome().identity.path;
+    const foreign = join(dir, `${STAGING_PREFIX}999`);
+    renameSync(dir, join(base, "away-entry"));
+    mkdirSync(dir);
+    mkdirSync(foreign);
+
+    const result = await ensureInstalled(managedHome(), {
+      run: async () => {
+        throw new Error("npm must not run");
+      },
+    });
+
+    expect(result.ok).toBe(false);
+    if (result.ok) return;
+    expect(result.code).toBe("DSH_INSTALL_HOME_CHANGED");
+    expect(existsSync(foreign)).toBe(true);
+  });
+
+  it("refuses DSH_INSTALL_HOME_CHANGED when the home is replaced during the idempotence probe", async () => {
+    const dir = managedHome().identity.path;
+    const away = join(base, "away-probe");
+    writeStagedPackage(runtimePath());
+    writeFileSync(
+      join(runtimePath(), "node_modules", DSH_PACKAGE, "lib", "bin.js"),
+      `const fs = require("node:fs");\n` +
+        `fs.renameSync(${JSON.stringify(dir)}, ${JSON.stringify(away)});\n` +
+        `fs.mkdirSync(${JSON.stringify(dir)});\n` +
+        `process.stdout.write(${JSON.stringify(DSH_PIN.version)});\n`,
+    );
+
+    const result = await ensureInstalled(managedHome(), {
+      run: async () => {
+        throw new Error("npm must not run");
+      },
+    });
+
+    expect(result.ok).toBe(false);
+    if (result.ok) return;
+    expect(result.code).toBe("DSH_INSTALL_HOME_CHANGED");
+    expect(existsSync(join(dir, RUNTIME_DIR))).toBe(false);
   });
 
   it("preserves the credentials bytes, mode and inode and the profiles tree across an install", async () => {
