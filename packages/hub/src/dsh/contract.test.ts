@@ -180,6 +180,10 @@ describe("console contract", () => {
     expect(names(violations)).toEqual(["console-exact-five:tool-todo", "console-no-turn-rows:tool-todo"]);
   });
 
+  it("ignores a disabled turn row, which renders nothing", () => {
+    expect(checkContract(CONTRACTS.console, [...CONSOLE, { id: "tool-todo", disabled: true }])).toEqual([]);
+  });
+
   it("fails a non-loopback host naming the row", () => {
     const tree = CONSOLE.map((row) => (row.id === "webserver" ? { ...row, config: { host: "0.0.0.0", port: 0 } } : row));
     expect(names(checkContract(CONTRACTS.console, tree))).toEqual(["console-loopback-host:webserver"]);

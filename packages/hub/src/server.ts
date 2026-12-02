@@ -363,7 +363,8 @@ async function handle(
     reject(res, 400, "BAD_REQUEST", "malformed request target");
     return;
   }
-  const segments = pathname.split("/").filter((segment) => segment !== "");
+  // Each segment is percent-decoded once; `requestPathname` proved every escape is well formed.
+  const segments = pathname.split("/").filter((segment) => segment !== "").map(decodeURIComponent);
   const method = req.method ?? "GET";
 
   /**

@@ -39,7 +39,7 @@ interface Parsed {
 /** Flags that carry no value; recorded as `"true"` without consuming the next token. */
 const VALUELESS: Readonly<Record<string, true>> = { "--json": true };
 
-/** Every other `--name value` pair is taken as a flag; which ones a command accepts is checked later. */
+/** Every other `--name value` pair is taken as a flag; a repeat is usage, not a silent override. */
 function parse(argv: readonly string[]): Parsed | undefined {
   const positionals: string[] = [];
   const flags = new Map<string, string>();
@@ -50,6 +50,7 @@ function parse(argv: readonly string[]): Parsed | undefined {
       positionals.push(arg);
       continue;
     }
+    if (flags.has(arg)) return undefined;
     if (VALUELESS[arg] === true) {
       flags.set(arg, "true");
       continue;
