@@ -275,6 +275,11 @@ export async function dshHomeCommand(
       `${home.identity.path} (held descriptor): ${cause}`,
     ]);
   }
-  out(json ? `${JSON.stringify(home.identity)}\n` : `dsh home ${home.identity.path}\n`);
+  const residue = home.cleanup ?? [];
+  out(
+    json
+      ? `${JSON.stringify(residue.length === 0 ? home.identity : { ...home.identity, cleanup: residue })}\n`
+      : `dsh home ${home.identity.path}\n${residue.map((item) => `cleanup: ${item}\n`).join("")}`,
+  );
   return 0;
 }

@@ -598,6 +598,25 @@ describe("openManagedHome", () => {
     expect(readdirSync(resolution.path).some((name) => name.endsWith(".tmp"))).toBe(true);
   });
 
+  it("keeps a published home open with its temporary-marker residue", () => {
+    const resolution = resolved("home");
+    const home = openManagedHome(resolution, {
+      remove: () => {
+        throw Object.assign(new Error("cleanup refused"), { code: "EACCES" });
+      },
+    });
+    try {
+      expect(home.cleanup?.[0]).toContain(MANAGED_HOME_MARKER);
+      expect(readFileSync(join(resolution.path, MANAGED_HOME_MARKER), "utf8")).toBe(MANAGED_HOME_MARKER_TEXT);
+      expect(readdirSync(resolution.path).some((name) => name.endsWith(".tmp"))).toBe(true);
+    } finally {
+      home.close();
+    }
+
+    openManagedHome(resolved("home")).close();
+    openManagedHome(resolution).close();
+  });
+
   it("verify() refuses a path that no longer names the bound directory", () => {
     const home = openManagedHome(resolved("home"));
     try {
