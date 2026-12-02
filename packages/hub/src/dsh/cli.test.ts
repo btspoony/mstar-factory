@@ -397,9 +397,10 @@ describe("dshHomeCommand", () => {
     }
   });
 
-  it("closes before emitting success and reports a failed close with its residue", async () => {
+  it("keeps the held descriptor and open-path cleanup residue on a failed close", async () => {
     const message = `DSH_HOME_UNWRITABLE: ${HOME_IDENTITY.path}: close refused`;
-    const residue = `${HOME_IDENTITY.path} (held descriptor): close refused`;
+    const openResidue = `${HOME_IDENTITY.path} (temporary marker): cleanup refused`;
+    const heldResidue = `${HOME_IDENTITY.path} (held descriptor): close refused`;
 
     for (const mode of [[], ["--json"]]) {
       const closed = { count: 0 };
@@ -408,6 +409,7 @@ describe("dshHomeCommand", () => {
         resolve: () => ({ ok: true, path: HOME_IDENTITY.path, ownership: "absent" }),
         open: () => ({
           ...homeStub(closed),
+          cleanup: [openResidue],
           close: () => {
             closed.count += 1;
             throw Object.assign(new Error("close refused"), { code: "EIO" });
@@ -420,10 +422,10 @@ describe("dshHomeCommand", () => {
       expect(closed.count).toBe(1);
       if (mode.length > 0) {
         expect(JSON.parse(text)).toEqual({
-          error: { code: "DSH_HOME_UNWRITABLE", message, details: { cleanup: [residue] } },
+          error: { code: "DSH_HOME_UNWRITABLE", message, details: { cleanup: [heldResidue, openResidue] } },
         });
       } else {
-        expect(text).toBe(`${message}\ncleanup: ${residue}\n`);
+        expect(text).toBe(`${message}\ncleanup: ${heldResidue}\ncleanup: ${openResidue}\n`);
       }
     }
   });
