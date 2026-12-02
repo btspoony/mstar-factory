@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { constants, copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, writeFileSync, type Stats } from "node:fs";
+import { closeSync, constants, copyFileSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, writeFileSync, type Stats } from "node:fs";
 import { dirname, join, relative, sep, win32 } from "node:path";
 import { guardedEnv } from "./guard.ts";
 import type { ManagedHome } from "./managed-home.ts";
@@ -83,6 +83,8 @@ export interface InstallOptions {
   readonly run?: InstallRun;
   /** Deterministic cleanup-failure seam; production is `rmSync`. */
   readonly remove?: (path: string) => void;
+  /** Tests only: the token write after the exclusive lease create; production writes the token. */
+  readonly writeToken?: (fd: number, token: string) => void;
 }
 
 /** The publication seam; production is `renameSync`. */
@@ -251,29 +253,98 @@ interface InstallLock {
   readonly token: string;
 }
 
-/** One exclusive lease per managed home; `EEXIST` means another installer owns it. */
-function acquireLock(homePath: string): InstallLock | InstallRefusal {
+/** One owned lease that could not be removed, with the actual filesystem cause. */
+interface LeaseResidue {
+  readonly path: string;
+  readonly cause: string;
+}
+
+/** Merges an unresolved owner lease into either result shape without masking the primary outcome. */
+function withLeaseResidue(result: InstallResult, residue: LeaseResidue | undefined): InstallResult {
+  if (residue === undefined) return result;
+  const cleanup = result.cleanup;
+  const merged =
+    cleanup === undefined ? [residue.path] : cleanup.includes(residue.path) ? cleanup : [...cleanup, residue.path];
+  if (result.ok) return { ...result, cleanup: merged };
+  return {
+    ...result,
+    message: `${result.message}; releasing the owner lease failed: ${residue.cause}`,
+    cleanup: merged,
+  };
+}
+
+/**
+ * One exclusive lease per managed home; `EEXIST` means another installer owns it. Exclusive creation is
+ * separated from the token write so a failed initialization removes only the inode this call created.
+ */
+function acquireLock(
+  homePath: string,
+  remove: (path: string) => void,
+  writeToken: (fd: number, token: string) => void = (fd, token) => writeFileSync(fd, token),
+): InstallLock | InstallRefusal {
   const path = join(homePath, INSTALL_LOCK);
   const token = randomUUID();
+  let fd: number;
   try {
-    writeFileSync(path, token, { flag: "wx", mode: 0o600 });
+    fd = openSync(path, "wx", 0o600);
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "EEXIST") {
       return refuse("DSH_INSTALL_BUSY", `${path} is held by another installer`);
     }
     return refuse("DSH_INSTALL_FAILED", `creating ${path} failed: ${redact(error instanceof Error ? error.message : String(error))}`);
   }
+  let created: Stats | undefined;
+  try {
+    created = fstatSync(fd);
+    writeToken(fd, token);
+    closeSync(fd);
+  } catch (error) {
+    try {
+      closeSync(fd);
+    } catch {
+      // A descriptor that is already gone needs no second close.
+    }
+    const detail = redact(error instanceof Error ? error.message : String(error));
+    // Only the entry this call created may be removed; a foreign or unverifiable entry is reported.
+    let residue: string[] = [];
+    try {
+      const current = lstatSync(path);
+      if (created === undefined || current.dev !== created.dev || current.ino !== created.ino) {
+        residue = [path];
+      } else {
+        try {
+          remove(path);
+        } catch {
+          residue = [path];
+        }
+      }
+    } catch (errorAfter) {
+      if ((errorAfter as NodeJS.ErrnoException).code !== "ENOENT") residue = [path];
+    }
+    return {
+      ...refuse("DSH_INSTALL_FAILED", `initializing ${path} failed: ${detail}`),
+      ...(residue.length === 0 ? {} : { cleanup: residue }),
+    };
+  }
   return { ok: true, token };
 }
 
-/** Removes only the lease this call created; another installer's lock is never removed. */
-function releaseLock(homePath: string, token: string): void {
+/** Removes only the lease this call proves it owns; a foreign or unreadable lock is never removed. */
+function releaseLock(homePath: string, token: string, remove: (path: string) => void): LeaseResidue | undefined {
   const path = join(homePath, INSTALL_LOCK);
+  let current: string;
   try {
-    if (readFileSync(path, "utf8") !== token) return;
-    rmSync(path, { force: true });
-  } catch {
-    // A vanished or unreadable lock needs no action; a foreign token stays in place.
+    current = readFileSync(path, "utf8");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+    return { path, cause: redact(error instanceof Error ? error.message : String(error)) };
+  }
+  if (current !== token) return undefined;
+  try {
+    remove(path);
+    return undefined;
+  } catch (error) {
+    return { path, cause: redact(error instanceof Error ? error.message : String(error)) };
   }
 }
 
@@ -528,6 +599,27 @@ export async function ensureInstalled(
       return refuse("DSH_INSTALL_HOME_CHANGED", redact(error instanceof Error ? error.message : String(error)));
     }
   };
+  // The published entrypoint must still be the exact file this call probed; a link, a swapped entry or
+  // a vanished file would leave P12 with an unusable executable once the old runtime is gone.
+  const checkExecutable = (
+    expected?: { readonly dev: number; readonly ino: number },
+  ): { readonly ok: true; readonly stats: Stats } | InstallRefusal => {
+    const linked = entrypointLinkRefusal(runtimeDir, executable);
+    if (linked !== undefined) return linked;
+    const contained = containmentRefusal(runtimeDir, [executable]);
+    if (contained !== undefined) return contained;
+    let stats: Stats;
+    try {
+      stats = lstatSync(executable);
+    } catch (error) {
+      return refuse("DSH_INSTALL_PATH_UNSAFE", `${executable} disappeared: ${redact(error instanceof Error ? error.message : String(error))}`);
+    }
+    if (!stats.isFile()) return refuse("DSH_INSTALL_PATH_UNSAFE", `${executable} is not a regular file`);
+    if (expected !== undefined && (stats.dev !== expected.dev || stats.ino !== expected.ino)) {
+      return refuse("DSH_INSTALL_PATH_UNSAFE", `${executable} changed during the probe`);
+    }
+    return { ok: true, stats };
+  };
 
   try {
     // A replaced home is refused before any owned path is read or mutated.
@@ -535,7 +627,7 @@ export async function ensureInstalled(
     if (changedBefore !== undefined) return changedBefore;
 
     // The lease covers preflight, staging, publication and cleanup, and is released only by its owner.
-    const lock = acquireLock(homePath);
+    const lock = acquireLock(homePath, remove, options.writeToken);
     if (!lock.ok) return lock;
     const lockPath = join(homePath, INSTALL_LOCK);
     // A handled home change strands the lease in a home this call can no longer reach; report the path
@@ -548,52 +640,66 @@ export async function ensureInstalled(
       const refusal = verify();
       return refusal === undefined ? undefined : reportLease(refusal);
     };
+    // Every leased exit funnels through here: an unresolved lease becomes residue, never a silent blocker.
+    const finish = (result: InstallResult): InstallResult => {
+      const residue =
+        verify() === undefined
+          ? releaseLock(homePath, lock.token, remove)
+          : { path: lockPath, cause: "the managed home no longer verifies" };
+      return withLeaseResidue(result, residue);
+    };
     try {
       const changedAfterLock = verifyHeld();
-      if (changedAfterLock !== undefined) return changedAfterLock;
+      if (changedAfterLock !== undefined) return finish(changedAfterLock);
 
       // Two levels: the runtime root belongs to the Hub inside the home, and the executable to runtime/.
       const cacheDir = join(homePath, NPM_CACHE_DIR);
       for (const owned of [runtimeDir, cacheDir]) {
         const linked = symlinkRefusal(owned);
-        if (linked !== undefined) return linked;
+        if (linked !== undefined) return finish(linked);
       }
       const rootsUnsafe = containmentRefusal(homePath, [runtimeDir, cacheDir]);
-      if (rootsUnsafe !== undefined) return rootsUnsafe;
+      if (rootsUnsafe !== undefined) return finish(rootsUnsafe);
       const executableUnsafe = containmentRefusal(runtimeDir, [executable]);
-      if (executableUnsafe !== undefined) return executableUnsafe;
+      if (executableUnsafe !== undefined) return finish(executableUnsafe);
 
       const residue = removeResidue(home, remove);
       if (residue.length > 0) {
         const detail = residue.map((failure) => `${failure.path} (${redact(failure.cause)})`).join(", ");
-        return {
+        return finish({
           ...refuse("DSH_INSTALL_FAILED", `initial residue removal failed: ${detail}`),
           cleanup: residue.map((failure) => failure.path),
-        };
+        });
       }
 
       // A healthy published runtime is probed before any recovery directory is judged, so an old
       // cleanup leftover does not block every later install.
       if (existsSync(executable)) {
+        const ready = checkExecutable();
+        if (!ready.ok) return finish(ready);
+        const identity = { dev: ready.stats.dev, ino: ready.stats.ino };
         const probed = await probeVersion(home, runtimeDir, executable, collectTree, options.installDeadlineMs);
         // After any completed probe, a replaced home must not continue into staging or report satisfied.
         const changedDuringProbe = verifyHeld();
-        if (changedDuringProbe !== undefined) return changedDuringProbe;
+        if (changedDuringProbe !== undefined) return finish(changedDuringProbe);
         if (probed.ok) {
+          // The probe child can remove or rewrite the published entry; only the same file may satisfy.
+          const stillUsable = checkExecutable(identity);
+          if (!stillUsable.ok) return finish(stillUsable);
           // The active runtime matches the pin, so an old copy is disposable; report what stays.
           const leftovers = readdirSync(homePath)
             .filter((name) => name.startsWith(OLD_PREFIX))
             .map((name) => join(homePath, name));
           const leftoverResidue = leftovers.flatMap(cleanup);
-          return {
+          return finish({
             ok: true,
             status: "satisfied",
             runtime: { executable, version: probed.version },
             ...(leftoverResidue.length === 0 ? {} : { cleanup: leftoverResidue }),
-          };
+          });
         }
         // Only a mismatch is replaced; every spawn/setup and process-tree failure propagates.
-        if (probed.code !== "DSH_INSTALL_VERSION_MISMATCH") return probed;
+        if (probed.code !== "DSH_INSTALL_VERSION_MISMATCH") return finish(probed);
       }
 
       // An old runtime is the only surviving copy after a failed publication; it is never residue.
@@ -601,19 +707,21 @@ export async function ensureInstalled(
         .filter((name) => name.startsWith(OLD_PREFIX))
         .map((name) => join(homePath, name));
       if (awaitingRecovery.length > 0) {
-        return {
+        return finish({
           ...refuse("DSH_INSTALL_PUBLISH_FAILED", `a previous runtime is awaiting recovery: ${awaitingRecovery.join(", ")}`),
           recovery: awaitingRecovery,
-        };
+        });
       }
 
       const staged = await stageRuntime(home, options);
-      if (!staged.ok) return staged.code === "DSH_INSTALL_HOME_CHANGED" ? reportLease(staged) : staged;
+      if (!staged.ok) return finish(staged.code === "DSH_INSTALL_HOME_CHANGED" ? reportLease(staged) : staged);
 
-      // A swapped home is refused before the publication renames; the staging tree is left for the
-      // next install's residue pass rather than removed from a path another home now owns.
+      // A swapped home is refused before the publication renames; both unresolved paths are reported and
+      // the stale spelling is never touched.
       const changedAfterStaging = verifyHeld();
-      if (changedAfterStaging !== undefined) return changedAfterStaging;
+      if (changedAfterStaging !== undefined) {
+        return finish({ ...changedAfterStaging, cleanup: [...(changedAfterStaging.cleanup ?? []), staged.staging] });
+      }
 
       const oldDir = join(homePath, `${OLD_PREFIX}${process.pid}`);
       let previous = false;
@@ -623,13 +731,13 @@ export async function ensureInstalled(
           previous = true;
         } catch (error) {
           const residue = cleanup(staged.staging);
-          return {
+          return finish({
             ...refuse(
               "DSH_INSTALL_PUBLISH_FAILED",
               `moving the previous runtime failed: ${redact(error instanceof Error ? error.message : String(error))}`,
             ),
             ...(residue.length === 0 ? {} : { cleanup: residue }),
-          };
+          });
         }
       }
       try {
@@ -646,27 +754,26 @@ export async function ensureInstalled(
           }
         }
         const residue = cleanup(staged.staging);
-        return {
+        return finish({
           ...refuse("DSH_INSTALL_PUBLISH_FAILED", `publishing the staged runtime failed: ${detail}`),
           ...(residue.length === 0 ? {} : { cleanup: residue }),
           ...(preserved.length === 0 ? {} : { recovery: preserved }),
-        };
+        });
       }
       // The published runtime is usable even when removing this call's old copy fails.
       const cleanupAfterPublish = previous ? cleanup(oldDir) : [];
 
       const changedAfterPublish = verifyHeld();
-      if (changedAfterPublish !== undefined) return changedAfterPublish;
+      if (changedAfterPublish !== undefined) return finish(changedAfterPublish);
 
-      return {
+      return finish({
         ok: true,
         status: "installed",
         runtime: { executable, version: DSH_PIN.version },
         ...(cleanupAfterPublish.length === 0 ? {} : { cleanup: cleanupAfterPublish }),
-      };
-    } finally {
-      // A stale or replacement path is never traversed; the lease is reported in the refusal instead.
-      if (verify() === undefined) releaseLock(homePath, lock.token);
+      });
+    } catch (error) {
+      return finish(refuse("DSH_INSTALL_FAILED", redact(error instanceof Error ? error.message : String(error))));
     }
   } catch (error) {
     return refuse("DSH_INSTALL_FAILED", redact(error instanceof Error ? error.message : String(error)));

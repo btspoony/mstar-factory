@@ -1,7 +1,7 @@
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { once } from "node:events";
-import { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import * as os from "node:os";
 import { dirname, join, win32 } from "node:path";
@@ -23,6 +23,7 @@ import {
   stageRuntime,
   stagingEntries,
   type InstallOutcome,
+  type InstallResult,
   type InstallRun,
 } from "./installer.ts";
 import { MANAGED_HOME_MARKER, openManagedHome, resolveManagedHome, type ManagedHome } from "./managed-home.ts";
@@ -917,6 +918,49 @@ describe("ensureInstalled", () => {
     expect(existsSync(join(managedHome().identity.path, INSTALL_LOCK))).toBe(false);
   });
 
+  it("cleans the lease it created when the token cannot be written", async () => {
+    const lease = join(managedHome().identity.path, INSTALL_LOCK);
+
+    const result = await ensureInstalled(managedHome(), {
+      run: async () => {
+        throw new Error("npm must not run");
+      },
+      writeToken: () => {
+        throw new Error("ENOSPC: no space left on device");
+      },
+    });
+
+    expect(result.ok).toBe(false);
+    if (result.ok) return;
+    expect(result.code).toBe("DSH_INSTALL_FAILED");
+    expect(result.message).toContain("ENOSPC");
+    expect(result.cleanup).toBeUndefined();
+    expect(existsSync(lease)).toBe(false);
+  });
+
+  it("reports the lease entry when its initialization and cleanup both fail", async () => {
+    const lease = join(managedHome().identity.path, INSTALL_LOCK);
+
+    const result = await ensureInstalled(managedHome(), {
+      run: async () => {
+        throw new Error("npm must not run");
+      },
+      writeToken: () => {
+        throw new Error("ENOSPC: no space left on device");
+      },
+      remove: () => {
+        throw new Error("EACCES: permission denied, rm");
+      },
+    });
+
+    expect(result.ok).toBe(false);
+    if (result.ok) return;
+    expect(result.code).toBe("DSH_INSTALL_FAILED");
+    expect(result.message).toContain("ENOSPC");
+    expect(result.cleanup).toEqual([lease]);
+    expect(existsSync(lease)).toBe(true);
+  });
+
   it("refuses a concurrent install with DSH_INSTALL_BUSY and leaves the lease and candidate untouched", async () => {
     const dir = managedHome().identity.path;
     const lease = join(dir, INSTALL_LOCK);
@@ -943,6 +987,90 @@ describe("ensureInstalled", () => {
     expect(runs).toBe(0);
   });
 
+  it("reports an unremovable owner lease on success and blocks the retry until the operator removes it", async () => {
+    const lease = join(managedHome().identity.path, INSTALL_LOCK);
+    const remove = (path: string): void => {
+      if (path === lease) throw new Error("EACCES: permission denied, rm");
+      rmSync(path, { recursive: true, force: true });
+    };
+
+    const result = await ensureInstalled(managedHome(), { run: stagedRun(), remove });
+
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.status).toBe("installed");
+    expect(result.cleanup).toEqual([lease]);
+    expect(existsSync(lease)).toBe(true);
+
+    const busy = await ensureInstalled(managedHome(), { run: stagedRun() });
+
+    expect(busy.ok).toBe(false);
+    if (busy.ok) return;
+    expect(busy.code).toBe("DSH_INSTALL_BUSY");
+
+    rmSync(lease);
+    const retry = await ensureInstalled(managedHome(), { run: stagedRun() });
+
+    expect(retry.ok).toBe(true);
+    if (!retry.ok) return;
+    expect(retry.status).toBe("satisfied");
+  });
+
+  it("appends an unremovable owner lease to the primary refusal", async () => {
+    const dir = managedHome().identity.path;
+    const lease = join(dir, INSTALL_LOCK);
+    const target = join(dir, "profiles", "runtime-alias");
+    writeStagedPackage(target);
+    symlinkSync(target, join(dir, RUNTIME_DIR));
+    const remove = (path: string): void => {
+      if (path === lease) throw new Error("EACCES: permission denied, rm");
+      rmSync(path, { recursive: true, force: true });
+    };
+
+    const result = await ensureInstalled(managedHome(), {
+      run: async () => {
+        throw new Error("npm must not run");
+      },
+      remove,
+    });
+
+    expect(result.ok).toBe(false);
+    if (result.ok) return;
+    expect(result.code).toBe("DSH_INSTALL_PATH_UNSAFE");
+    expect(result.cleanup).toEqual([lease]);
+    expect(result.message).toContain("EACCES");
+    expect(existsSync(lease)).toBe(true);
+  });
+
+  it("reports the stranded owner lease when the install body throws", async () => {
+    const dir = managedHome().identity.path;
+    const lease = join(dir, INSTALL_LOCK);
+    writeStagedPackage(runtimePath());
+    writeFileSync(
+      join(runtimePath(), "node_modules", DSH_PACKAGE, "lib", "bin.js"),
+      `const fs = require("node:fs");\n` +
+        `fs.chmodSync(${JSON.stringify(dir)}, 0o000);\n` +
+        `process.stdout.write(${JSON.stringify(DSH_PIN.version)});\n`,
+    );
+
+    let result: InstallResult | undefined;
+    try {
+      result = await ensureInstalled(managedHome(), {
+        run: async () => {
+          throw new Error("npm must not run");
+        },
+      });
+    } finally {
+      chmodSync(dir, 0o700);
+    }
+
+    expect(result?.ok).toBe(false);
+    if (result === undefined || result.ok) return;
+    expect(result.code).toBe("DSH_INSTALL_FAILED");
+    expect(result.cleanup).toEqual([lease]);
+    expect(existsSync(lease)).toBe(true);
+  });
+
   it("holds the lease across npm and publication so an overlapping install is busy", async () => {
     const dir = managedHome().identity.path;
     const staging = join(dir, `${STAGING_PREFIX}${process.pid}`);
@@ -956,24 +1084,34 @@ describe("ensureInstalled", () => {
     };
 
     const running = ensureInstalled(managedHome(), { run });
-    await entered.promise;
-    const candidate = readdirSync(staging).sort();
-    expect(existsSync(join(dir, INSTALL_LOCK))).toBe(true);
+    // Readiness must be the npm seam, not an early completion of the first install.
+    const ready = await Promise.race([
+      entered.promise.then(() => "entered" as const),
+      running.then(() => "finished" as const),
+    ]);
 
-    const busy = await ensureInstalled(managedHome(), {
-      run: async () => {
-        throw new Error("npm must not run");
-      },
-    });
-    gate.resolve();
+    let first: InstallResult | undefined;
+    try {
+      expect(ready).toBe("entered");
+      const candidate = readdirSync(staging).sort();
+      expect(existsSync(join(dir, INSTALL_LOCK))).toBe(true);
 
-    expect(readdirSync(staging).sort()).toEqual(candidate);
-    expect(busy.ok).toBe(false);
-    if (!busy.ok) expect(busy.code).toBe("DSH_INSTALL_BUSY");
+      const busy = await ensureInstalled(managedHome(), {
+        run: async () => {
+          throw new Error("npm must not run");
+        },
+      });
 
-    const first = await running;
-    expect(first.ok).toBe(true);
-    if (first.ok) expect(first.status).toBe("installed");
+      expect(readdirSync(staging).sort()).toEqual(candidate);
+      expect(busy.ok).toBe(false);
+      if (!busy.ok) expect(busy.code).toBe("DSH_INSTALL_BUSY");
+    } finally {
+      gate.resolve();
+      first = await running;
+    }
+
+    expect(first?.ok).toBe(true);
+    if (first?.ok) expect(first.status).toBe("installed");
     expect(stagingResidue()).toEqual([]);
   });
 
@@ -1056,6 +1194,55 @@ describe("ensureInstalled", () => {
     if (!result.ok) return;
     expect(result.status).toBe("satisfied");
     expect(readFileSync(seen, "utf8")).toBe(runtimePath());
+  });
+
+  it("refuses a published runtime whose entry disappears during a matching probe and preserves recovery copies", async () => {
+    const oldDir = join(managedHome().identity.path, `${OLD_PREFIX}1`);
+    writeStagedPackage(runtimePath());
+    mkdirSync(oldDir);
+    writeFileSync(
+      join(runtimePath(), "node_modules", DSH_PACKAGE, "lib", "bin.js"),
+      `require("node:fs").rmSync(__filename);\n` + `process.stdout.write(${JSON.stringify(DSH_PIN.version)});\n`,
+    );
+
+    const result = await ensureInstalled(managedHome(), {
+      run: async () => {
+        throw new Error("npm must not run");
+      },
+    });
+
+    expect(result.ok).toBe(false);
+    if (result.ok) return;
+    expect(result.code).toBe("DSH_INSTALL_PATH_UNSAFE");
+    expect(result.cleanup).toBeUndefined();
+    expect(existsSync(oldDir)).toBe(true);
+    expect(existsSync(join(runtimePath(), "node_modules", DSH_PACKAGE, "lib", "bin.js"))).toBe(false);
+  });
+
+  it("refuses a published runtime whose entry is replaced during a matching probe", async () => {
+    const oldDir = join(managedHome().identity.path, `${OLD_PREFIX}1`);
+    writeStagedPackage(runtimePath());
+    mkdirSync(oldDir);
+    writeFileSync(
+      join(runtimePath(), "node_modules", DSH_PACKAGE, "lib", "bin.js"),
+      `const fs = require("node:fs");\n` +
+        `fs.renameSync(__filename, __filename + ".probed");\n` +
+        `fs.writeFileSync(__filename, "");\n` +
+        `process.stdout.write(${JSON.stringify(DSH_PIN.version)});\n`,
+    );
+
+    const result = await ensureInstalled(managedHome(), {
+      run: async () => {
+        throw new Error("npm must not run");
+      },
+    });
+
+    expect(result.ok).toBe(false);
+    if (result.ok) return;
+    expect(result.code).toBe("DSH_INSTALL_PATH_UNSAFE");
+    expect(result.message).toContain("changed during the probe");
+    expect(result.cleanup).toBeUndefined();
+    expect(existsSync(oldDir)).toBe(true);
   });
 
   it("replaces a runtime that prints another version", async () => {
@@ -1552,6 +1739,7 @@ describe("ensureInstalled", () => {
 
   it("refuses an initial residue failure with its cause and cleanup path", async () => {
     const residuePath = join(managedHome().identity.path, `${STAGING_PREFIX}999`);
+    const lease = join(managedHome().identity.path, INSTALL_LOCK);
     mkdirSync(residuePath);
     const run: InstallRun = async () => {
       throw new Error("must not run");
@@ -1567,10 +1755,11 @@ describe("ensureInstalled", () => {
     expect(result.ok).toBe(false);
     if (result.ok) return;
     expect(result.code).toBe("DSH_INSTALL_FAILED");
-    expect(result.cleanup).toEqual([residuePath]);
+    expect(result.cleanup).toEqual([residuePath, lease]);
     expect(result.message).toContain(residuePath);
     expect(result.message).toContain("EACCES");
     expect(existsSync(residuePath)).toBe(true);
+    expect(existsSync(lease)).toBe(true);
   });
 
   it("refuses DSH_INSTALL_HOME_CHANGED and publishes nothing when the home is swapped mid-install", async () => {
@@ -1591,5 +1780,33 @@ describe("ensureInstalled", () => {
     if (result.ok) return;
     expect(result.code).toBe("DSH_INSTALL_HOME_CHANGED");
     expect(existsSync(join(dir, RUNTIME_DIR))).toBe(false);
+  });
+
+  it("reports the staged candidate and the lease when the post-staging home check fails", async () => {
+    const dir = managedHome().identity.path;
+    const lease = join(dir, INSTALL_LOCK);
+    const staging = join(dir, `${STAGING_PREFIX}${process.pid}`);
+    const target = managedHome();
+    const originalVerify = target.verify;
+    let checks = 0;
+    target.verify = () => {
+      checks += 1;
+      // The fifth check follows a successful staging run; the earlier checks must keep passing.
+      if (checks === 5) throw new Error("TARGET_INVALID: HOME_CHANGED: simulated swap");
+      originalVerify();
+    };
+
+    try {
+      const result = await ensureInstalled(managedHome(), { run: stagedRun() });
+
+      expect(result.ok).toBe(false);
+      if (result.ok) return;
+      expect(result.code).toBe("DSH_INSTALL_HOME_CHANGED");
+      expect(result.cleanup).toEqual([lease, staging]);
+      expect(existsSync(staging)).toBe(true);
+      expect(existsSync(join(dir, RUNTIME_DIR))).toBe(false);
+    } finally {
+      target.verify = originalVerify;
+    }
   });
 });
