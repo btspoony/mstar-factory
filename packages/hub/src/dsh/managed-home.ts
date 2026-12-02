@@ -1,10 +1,11 @@
-import { fchmodSync, fstatSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, statSync, writeFileSync, type Stats } from "node:fs";
+import { fchmodSync, fstatSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, writeFileSync, type Stats } from "node:fs";
 import { dirname, isAbsolute, join, resolve, sep } from "node:path";
 import {
   accountHome,
   canonicalPath,
   containedDestinations,
   hasParentSegment,
+  homeIdentity,
   openHome,
   TargetInvalidError,
   verifyHomePath,
@@ -198,6 +199,8 @@ export interface ManagedHome {
 export interface ManagedHomeSeams {
   /** The seam a test uses to observe the handle lifetime; production is `openHome`. */
   readonly open?: (approved: HomeIdentity) => HomeHandle;
+  /** The seam a test uses to replace the canonical path right after the staging rename. */
+  readonly rename?: (from: string, to: string) => void;
 }
 
 function changed(path: string): ManagedHomeError {
@@ -225,26 +228,46 @@ function isEmpty(dir: string): boolean {
   }
 }
 
+/** Whether the canonical spelling already names an entry; used only to refuse, never as ownership proof. */
+function entryAt(path: string): boolean {
+  try {
+    lstatSync(path);
+    return true;
+  } catch (error) {
+    if (codeOf(error) === "ENOENT") return false;
+    throw error;
+  }
+}
+
 /**
- * Creates the absent final directory atomically: the parent may be created, the final entry may not
- * already exist. Its identity is read without following a replacement at that spelling.
+ * Creates the absent home through a pinned staging directory: the inode is opened before the rename,
+ * so the approved identity is the one this call created, not whatever later occupies the spelling.
  */
-function createHome(path: string): HomeIdentity {
+function createHome(path: string, seams: ManagedHomeSeams): { readonly identity: HomeIdentity; readonly handle: HomeHandle } {
+  let staging: string | undefined;
+  let pinned: HomeHandle;
   try {
     mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
-    mkdirSync(path, { recursive: false, mode: 0o700 });
+    staging = mkdtempSync(join(dirname(path), ".mstar-home-"));
+    if (entryAt(path)) throw changed(path);
+    pinned = openHome(homeIdentity(staging));
   } catch (error) {
-    if (codeOf(error) === "EEXIST") throw changed(path);
-    throw unwritable(path, error);
+    if (staging !== undefined) rmSync(staging, { recursive: true, force: true });
+    throw error instanceof ManagedHomeError ? error : unwritable(path, error);
   }
-  let entry: Stats;
+
   try {
-    entry = lstatSync(path);
+    (seams.rename ?? renameSync)(staging, path);
   } catch (error) {
+    pinned.close();
+    rmSync(staging, { recursive: true, force: true });
+    const code = codeOf(error);
+    if (code === "EEXIST" || code === "ENOTEMPTY" || code === "ENOTDIR") throw changed(path);
     throw unwritable(path, error);
   }
-  if (!entry.isDirectory()) throw changed(path);
-  return { path, dev: entry.dev, ino: entry.ino };
+
+  const identity: HomeIdentity = { path, dev: pinned.identity.dev, ino: pinned.identity.ino };
+  return { identity, handle: { ...pinned, identity } };
 }
 
 /** Opens the approved directory and rejects a descriptor that names another inode. */
@@ -287,30 +310,34 @@ const openedResolutions = new WeakMap<ManagedHomeResolution, HomeIdentity>();
 // cooperative app-owned writers use the same identity contract.
 export function openManagedHome(resolved: ManagedHomeResolution, seams: ManagedHomeSeams = {}): ManagedHome {
   const path = resolved.path;
-  let identity = resolved.identity;
+  const recorded = resolved.identity ?? openedResolutions.get(resolved);
+  let identity: HomeIdentity;
+  let handle: HomeHandle;
   let created = false;
 
-  if (identity === undefined) {
-    identity = openedResolutions.get(resolved);
-    if (identity === undefined) {
-      identity = createHome(path);
-      created = true;
-    }
-  }
-  const approved: HomeIdentity = identity;
-
-  if (!created) {
+  if (recorded !== undefined) {
+    identity = recorded;
     try {
-      verifyHomePath(approved);
+      verifyHomePath(identity);
     } catch {
       throw changed(path);
     }
+    handle = openApproved(identity, seams);
+  } else {
+    ({ identity, handle } = createHome(path, seams));
+    created = true;
   }
+  const approved = identity;
 
-  const handle = openApproved(approved, seams);
   try {
+    // The canonical spelling must still name the pinned inode before anything is mutated.
+    if (created) verifyHomePath(approved);
     const writeMarker = validateOwnership(path, created, resolved.identity !== undefined);
-    fchmodSync(handle.fd, 0o700);
+    try {
+      fchmodSync(handle.fd, 0o700);
+    } catch (error) {
+      throw unwritable(path, error);
+    }
     if (writeMarker) {
       try {
         writeFileSync(join(path, MANAGED_HOME_MARKER), MANAGED_HOME_MARKER_TEXT, { flag: "wx", mode: 0o600 });
@@ -323,7 +350,8 @@ export function openManagedHome(resolved: ManagedHomeResolution, seams: ManagedH
     if (stats.dev !== approved.dev || stats.ino !== approved.ino) throw changed(path);
   } catch (error) {
     handle.close();
-    throw error instanceof ManagedHomeError ? error : unwritable(path, error);
+    if (error instanceof ManagedHomeError) throw error;
+    throw error instanceof TargetInvalidError ? changed(path) : unwritable(path, error);
   }
 
   openedResolutions.set(resolved, approved);

@@ -212,7 +212,10 @@ describe("openManagedHome", () => {
   });
 
   it("refuses a held descriptor that names a different inode", () => {
-    const resolution = resolved("home");
+    const dir = join(base, "owned");
+    mkdirSync(dir);
+    writeFileSync(join(dir, MANAGED_HOME_MARKER), MANAGED_HOME_MARKER_TEXT);
+    const resolution = resolved("owned");
     const other = join(base, "other");
     mkdirSync(other);
     const fd = openSync(other, "r");
@@ -295,6 +298,41 @@ describe("openManagedHome", () => {
     expect(existsSync(join(dir, MANAGED_HOME_MARKER))).toBe(false);
   });
 
+  it("refuses a path replaced immediately after the staging rename", () => {
+    const resolution = resolved("home");
+    const moved = join(base, "moved");
+
+    expectCode(
+      () =>
+        openManagedHome(resolution, {
+          rename: (from, to) => {
+            renameSync(from, to);
+            renameSync(to, moved);
+            symlinkSync(moved, to);
+          },
+        }),
+      "DSH_HOME_CHANGED",
+    );
+    expect(existsSync(join(moved, MANAGED_HOME_MARKER))).toBe(false);
+  });
+
+  it("refuses a final path that disappeared after the staging rename", () => {
+    const resolution = resolved("home");
+    const dir = join(base, "home");
+
+    expectCode(
+      () =>
+        openManagedHome(resolution, {
+          rename: (from, to) => {
+            renameSync(from, to);
+            rmSync(to, { recursive: true });
+          },
+        }),
+      "DSH_HOME_CHANGED",
+    );
+    expect(existsSync(dir)).toBe(false);
+  });
+
   it("verify() refuses a path that no longer names the bound directory", () => {
     const home = openManagedHome(resolved("home"));
     try {
@@ -306,8 +344,9 @@ describe("openManagedHome", () => {
   });
 
   it("close() is idempotent and releases the descriptor once", () => {
+    mkdirSync(join(base, "open"));
     let closes = 0;
-    const home = openManagedHome(resolved("home"), {
+    const home = openManagedHome(resolved("open"), {
       open: (approved) => {
         const handle = openHome(approved);
         return {
