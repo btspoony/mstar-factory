@@ -79,7 +79,7 @@ export function accountHome(): string {
  * be appended; an entry that exists but cannot resolve (a dangling link, EACCES, ELOOP) is refused
  * instead of being treated as absent.
  */
-function canonicalPath(path: string): string {
+export function canonicalPath(path: string): string {
   let current = resolve(path);
   const missing: string[] = [];
   for (;;) {
