@@ -1,8 +1,8 @@
 import type { Server as HttpServer } from "node:http";
 import type { Duplex } from "node:stream";
 import { WebSocket, WebSocketServer } from "ws";
-import { authorize } from "./auth.js";
-import type { Bus, BusEvent } from "./bus.js";
+import { authorize } from "./auth.ts";
+import type { Bus, BusEvent } from "./bus.ts";
 
 /** One accepted subscriber: `factoryId` absent means `/ws/hub/summary`, present means that stage. */
 interface Client {

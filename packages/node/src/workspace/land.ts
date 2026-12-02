@@ -5,19 +5,19 @@ import {
   type Cell,
   type DomainError,
   type Result,
-} from "../domain/index.js";
+} from "../domain/index.ts";
 import { randomUUID } from "node:crypto";
-import { assertHarnessIgnored, writeCharter } from "./charter.js";
-import { provision, type SetupEvidence } from "./install.js";
+import { assertHarnessIgnored, writeCharter } from "./charter.ts";
+import { provision, type SetupEvidence } from "./install.ts";
 import {
   acquireLease,
   leasesHeldBy,
   releaseLease,
   type LeaseDb,
   type LeaseRecord,
-} from "./lease.js";
-import { holdMount, releaseMount, type MountRow } from "./mount.js";
-import { createWorktree, residueAt, type WorktreeHandle } from "./worktree.js";
+} from "./lease.ts";
+import { holdMount, releaseMount, type MountRow } from "./mount.ts";
+import { createWorktree, residueAt, type WorktreeHandle } from "./worktree.ts";
 
 export interface LandInput {
   readonly db: LeaseDb;

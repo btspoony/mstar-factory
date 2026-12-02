@@ -18,11 +18,11 @@ import {
   type LeaseDb,
   type Result,
 } from "@mstar-factory/node";
-import { authorize } from "./auth.js";
-import type { Bus } from "./bus.js";
-import { probeEnvironmentAsync, type ProbeReport } from "./env-probe.js";
-import type { Store } from "./store.js";
-import { attachWebSocket } from "./ws.js";
+import { authorize } from "./auth.ts";
+import type { Bus } from "./bus.ts";
+import { probeEnvironmentAsync, type ProbeReport } from "./env-probe.ts";
+import type { Store } from "./store.ts";
+import { attachWebSocket } from "./ws.ts";
 
 export interface HubDeps {
   readonly store: Store;

@@ -1,6 +1,6 @@
-import type { Charter } from "../domain/charter.js";
-import type { Result } from "../domain/errors.js";
-import type { CellId, FactoryId } from "../domain/ids.js";
+import type { Charter } from "../domain/charter.ts";
+import type { Result } from "../domain/errors.ts";
+import type { CellId, FactoryId } from "../domain/ids.ts";
 
 export interface MindcorePort {
   /** Writes a cell's charter snapshot to the factory's tenant; the adapter owns translation. */

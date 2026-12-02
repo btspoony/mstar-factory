@@ -1,4 +1,4 @@
-import { err, ok, type Result } from "./errors.js";
+import { err, ok, type Result } from "./errors.ts";
 
 export type Pipeline = "quick-fix" | "standard-feature" | "compete-and-pick";
 

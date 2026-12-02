@@ -1,7 +1,7 @@
 import { execFile } from "node:child_process";
 import { mkdir, writeFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
-import { err, ok, type Result } from "../domain/index.js";
+import { err, ok, type Result } from "../domain/index.ts";
 
 /** A-15: where a landed cell's charter lives inside its worktree. */
 export const CHARTER_RELATIVE_PATH = ".mstar/runtime/charter.md";
