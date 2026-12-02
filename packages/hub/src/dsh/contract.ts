@@ -137,7 +137,8 @@ const consoleNoTurnRows: Rule = {
   name: "console-no-turn-rows",
   check: (tree) =>
     rowsOf(tree)
-      .filter((row) => TURN_ROWS.some((pattern) => pattern.test(row.id)))
+      // A disabled row renders nothing, so it is not a turn in the console.
+      .filter((row) => !row.disabled && TURN_ROWS.some((pattern) => pattern.test(row.id)))
       .map((row) => ({ row: row.id, message: `console row ${row.id} is a turn row` })),
 };
 

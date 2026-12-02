@@ -400,6 +400,29 @@ describe("hub cli", () => {
     }
   });
 
+  it("refuses a repeated flag instead of silently keeping the last value", async () => {
+    const { port } = await startHub();
+    const fetchSpy = vi.spyOn(globalThis, "fetch");
+    let raw = "";
+
+    try {
+      const repeatedValue = await cli(
+        ["cell", "create", "f1", "--repo", "/tmp", "--repo", "/tmp", "--charter", "/tmp/charter.md", "--port", String(port)],
+        (text) => {
+          raw += text;
+        },
+      );
+      expect(repeatedValue).toBe(2);
+      expect(raw).toContain("usage: hub factory create");
+
+      const repeatedValueless = await cli(["env", "probe", "--json", "--json"], () => undefined);
+      expect(repeatedValueless).toBe(2);
+      expect(fetchSpy).not.toHaveBeenCalled();
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
+
   it("resolves a relative --repo in the caller's directory before sending", async () => {
     const { port, stateDir } = await startHub();
     const repo = await newRepo();

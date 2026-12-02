@@ -467,6 +467,46 @@ describe("hub server", () => {
     expect(anErrorBody(refused.body).code).toBe("NOT_FOUND");
   });
 
+  it("decodes each route segment once before naming a factory", async () => {
+    const { base, deps } = await startHub();
+    // The landing fails by design; what the response names is the factory the route matched.
+    const repo = await newRepo("node_modules/\n");
+    for (const id of ["space id", "a%20b"]) {
+      deps.store.putFactory({ id: factoryId(id), name: id, charterPath: null, runState: "running" });
+      const created = await send(base, "POST", `/factories/${encodeURIComponent(id)}/cells`, {
+        repo,
+        charterText: "# charter\n",
+      });
+      expect(created.status).toBe(409);
+      expect(aCellBody(anErrorBody(created.body).details["cell"]).factoryId).toBe(id);
+    }
+
+    // A literal `%20` in the id is reachable only through `%2520`, never through `%20`.
+    const single = await send(base, "POST", "/factories/a%20b/cells", { repo, charterText: "# charter\n" });
+    expect(single.status).toBe(404);
+    const malformed = await send(base, "POST", "/factories/%zz/cells", { repo, charterText: "# charter\n" });
+    expect(malformed.status).toBe(400);
+  });
+
+  it("finds a pending landing by its decoded factory segment", async () => {
+    const db = await newDb();
+    const { base, deps } = await startHub(0, dbFailingOn(db, "UPDATE leases SET expires_at", 1).db);
+    const repo = await newRepo("node_modules/\n");
+    const id = factoryId("space id");
+    deps.store.putFactory({ id, name: "space", charterPath: null, runState: "running" });
+
+    const refused = await send(base, "POST", `/factories/${encodeURIComponent(id)}/cells`, {
+      repo,
+      charterText: "# charter\n",
+    });
+    expect(refused.status).toBe(409);
+    const cell = aCellBody(anErrorBody(refused.body).details["cell"]);
+
+    const retried = await send(base, "POST", `/factories/${encodeURIComponent(id)}/cells/${cell.id}/retry`);
+    expect(retried.status).toBe(200);
+    expect(retried.body).toEqual({ resolved: true });
+  });
+
   it("answers an unknown route with 404", async () => {
     const { base } = await startHub();
 
