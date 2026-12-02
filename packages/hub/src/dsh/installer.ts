@@ -1,4 +1,4 @@
-import { copyFileSync, existsSync, lstatSync, mkdirSync, readdirSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { constants, copyFileSync, existsSync, lstatSync, mkdirSync, readdirSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join, win32 } from "node:path";
 import { guardedEnv } from "./guard.ts";
 import type { ManagedHome } from "./managed-home.ts";
@@ -238,9 +238,22 @@ export async function stageRuntime(
 ): Promise<{ readonly ok: true; readonly staging: string } | InstallRefusal> {
   let staging: string | undefined;
   let created = false;
+  let stagingIdentity: { readonly dev: number; readonly ino: number } | undefined;
   const remove = options.remove ?? ((path: string) => rmSync(path, { recursive: true, force: true }));
+  // The candidate is ours only while its pathname still names the directory created here.
+  const stagingIsOurs = (): boolean => {
+    if (staging === undefined || stagingIdentity === undefined) return false;
+    try {
+      const current = lstatSync(staging);
+      return current.isDirectory() && current.dev === stagingIdentity.dev && current.ino === stagingIdentity.ino;
+    } catch {
+      return false;
+    }
+  };
   const cleanupStaging = (): string[] => {
     if (!created || staging === undefined) return [];
+    // Never remove a pathname that no longer names the directory this call created.
+    if (!stagingIsOurs()) return [staging];
     try {
       remove(staging);
       return [];
@@ -253,6 +266,13 @@ export async function stageRuntime(
     return residue.length === 0 ? refusal : { ...refusal, cleanup: residue };
   };
   const failed = (code: InstallCode, detail: string): InstallRefusal => withCleanup(refuse(code, detail));
+  const stagingRefusal = (): InstallRefusal | undefined => {
+    if (!created || staging === undefined || stagingIsOurs()) return undefined;
+    return {
+      ...refuse("DSH_INSTALL_PATH_UNSAFE", `the staging root ${staging} was replaced or is not the created directory`),
+      cleanup: [staging],
+    };
+  };
   // A replaced home leaves the candidate where it was created; the stale path is reported, not removed.
   const verify = (): InstallRefusal | undefined => {
     try {
@@ -270,6 +290,8 @@ export async function stageRuntime(
     staging = join(home.identity.path, `${STAGING_PREFIX}${process.pid}`);
     mkdirSync(staging);
     created = true;
+    const createdDir = lstatSync(staging);
+    stagingIdentity = { dev: createdDir.dev, ino: createdDir.ino };
 
     const npmCli = npmCliPath();
     // The injected seam replaces npm entirely, so only the production child needs the file.
@@ -288,10 +310,14 @@ export async function stageRuntime(
     } catch (error) {
       const swapped = verify();
       if (swapped !== undefined) return swapped;
+      const replaced = stagingRefusal();
+      if (replaced !== undefined) return replaced;
       return failed("DSH_INSTALL_FAILED", redact(error instanceof Error ? error.message : String(error)));
     }
     const swappedAfterRun = verify();
     if (swappedAfterRun !== undefined) return swappedAfterRun;
+    const replacedAfterRun = stagingRefusal();
+    if (replacedAfterRun !== undefined) return replacedAfterRun;
     // A tree that is not confirmed gone could still mutate the candidate after verification.
     if (outcome.descendants !== "gone") return failed("DSH_INSTALL_FAILED", `the npm install tree is still ${outcome.descendants}`);
     if (outcome.timedOut) return failed("DSH_INSTALL_TIMEOUT", `npm install did not finish within ${deadlineMs} ms`);
@@ -312,20 +338,34 @@ export async function stageRuntime(
     for (const name of ["lib/bin.js", ...NOTICES]) {
       if (!existsSync(join(packageDir, name))) return failed("DSH_INSTALL_INCOMPLETE", `${name} is missing from the installed package`);
     }
-    // npm or an install script could leave a symlink at a notice destination; never write through it.
-    const noticeDestinations: string[] = [];
-    for (const name of NOTICES) noticeDestinations.push(join(staging, name));
-    for (const destination of noticeDestinations) {
-      const linked = symlinkRefusal(destination);
-      if (linked !== undefined) return withCleanup(linked);
+    // npm or an install script can leave a symlink, a hard link or another entry at a notice
+    // destination; create each one exclusively after rejecting anything but a single-link file.
+    for (const name of NOTICES) {
+      const destination = join(staging, name);
+      try {
+        const existing = lstatSync(destination);
+        if (existing.isSymbolicLink() || !existing.isFile() || existing.nlink > 1) {
+          return withCleanup(refuse("DSH_INSTALL_PATH_UNSAFE", `${destination} is not a writable single-link file`));
+        }
+        rmSync(destination);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+      }
+      try {
+        copyFileSync(join(packageDir, name), destination, constants.COPYFILE_EXCL);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "EEXIST") {
+          return withCleanup(refuse("DSH_INSTALL_PATH_UNSAFE", `${destination} appeared during the copy`));
+        }
+        throw error;
+      }
     }
-    const unsafeDestinations = containmentRefusal(staging, noticeDestinations);
-    if (unsafeDestinations !== undefined) return withCleanup(unsafeDestinations);
-    for (const name of NOTICES) copyFileSync(join(packageDir, name), join(staging, name));
 
     const probed = await probeVersion(home, staging, join(packageDir, "lib", "bin.js"));
     const swappedAfterProbe = verify();
     if (swappedAfterProbe !== undefined) return swappedAfterProbe;
+    const replacedAfterProbe = stagingRefusal();
+    if (replacedAfterProbe !== undefined) return replacedAfterProbe;
     if (!probed.ok) return withCleanup(probed);
 
     const entries = stagingEntries(staging);

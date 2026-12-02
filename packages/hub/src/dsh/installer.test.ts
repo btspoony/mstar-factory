@@ -1,7 +1,7 @@
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { once } from "node:events";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import * as os from "node:os";
 import { dirname, join, win32 } from "node:path";
@@ -587,6 +587,56 @@ describe("stageRuntime", () => {
       const staging = stagingDirOf(argv);
       writeStagedPackage(staging);
       symlinkSync(sentinel, join(staging, "LICENSE"));
+      return runResult();
+    };
+
+    const result = await stageRuntime(managedHome(), { run });
+
+    expect(result.ok).toBe(false);
+    if (result.ok) return;
+    expect(result.code).toBe("DSH_INSTALL_PATH_UNSAFE");
+    expect(readFileSync(sentinel, "utf8")).toBe("sentinel\n");
+    expect(stagingResidue()).toEqual([]);
+  });
+
+  it("refuses a staging root replaced by a symlink at the run seam and leaves the external tree untouched", async () => {
+    const marker = join(base, "external-executed.txt");
+    const external = join(base, "external-staging");
+    const externalBin = join(external, "node_modules", DSH_PACKAGE, "lib", "bin.js");
+    mkdirSync(join(external, "node_modules", DSH_PACKAGE, "lib"), { recursive: true });
+    writeFileSync(
+      externalBin,
+      `require("node:fs").writeFileSync(${JSON.stringify(marker)}, "executed");\n` +
+        `process.stdout.write(${JSON.stringify(DSH_PIN.version)});\n`,
+    );
+    writeFileSync(join(external, "package-lock.json"), "{}\n");
+    const staging = join(managedHome().identity.path, `${STAGING_PREFIX}${process.pid}`);
+    const run: InstallRun = async (argv) => {
+      renameSync(stagingDirOf(argv), join(base, "rescued-staging"));
+      symlinkSync(external, stagingDirOf(argv));
+      return runResult();
+    };
+
+    const result = await stageRuntime(managedHome(), { run });
+
+    expect(result.ok).toBe(false);
+    if (result.ok) return;
+    expect(result.code).toBe("DSH_INSTALL_PATH_UNSAFE");
+    expect(result.cleanup).toEqual([staging]);
+    expect(readFileSync(externalBin, "utf8")).toContain("external-executed");
+    expect(existsSync(marker)).toBe(false);
+    expect(existsSync(join(external, "LICENSE"))).toBe(false);
+    expect(existsSync(join(external, "THIRD_PARTY_NOTICES.md"))).toBe(false);
+    expect(existsSync(staging)).toBe(true);
+  });
+
+  it("refuses a notice destination hard-linked to an external file", async () => {
+    const sentinel = join(base, "external-hardlink.txt");
+    writeFileSync(sentinel, "sentinel\n");
+    const run: InstallRun = async (argv) => {
+      const staging = stagingDirOf(argv);
+      writeStagedPackage(staging);
+      linkSync(sentinel, join(staging, "LICENSE"));
       return runResult();
     };
 
