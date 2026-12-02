@@ -417,8 +417,9 @@ function openApproved(identity: HomeIdentity, seams: ManagedHomeSeams): HomeHand
     const stats = fstatSync(handle.fd);
     if (stats.dev !== identity.dev || stats.ino !== identity.ino) throw changed(identity.path);
   } catch (error) {
-    handle.close();
-    throw error instanceof ManagedHomeError ? error : changed(identity.path);
+    const notes: string[] = [];
+    cleanupStep(notes, () => handle.close(), `${identity.path} (held descriptor)`);
+    throw withCleanup(error instanceof ManagedHomeError ? error : changed(identity.path), notes);
   }
   return handle;
 }
