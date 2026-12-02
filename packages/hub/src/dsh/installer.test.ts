@@ -1974,17 +1974,17 @@ describe("ensureInstalled", () => {
     expect(existsSync(join(dir, RUNTIME_DIR))).toBe(false);
   });
 
-  it("reports the staged candidate and the lease when the post-staging home check fails", async () => {
+  it("reports the staged candidate and the lease when the home is swapped after staging", async () => {
     const dir = managedHome().identity.path;
     const lease = join(dir, INSTALL_LOCK);
     const staging = join(dir, `${STAGING_PREFIX}${process.pid}`);
     const target = managedHome();
     const originalVerify = target.verify;
-    let checks = 0;
+    let swapped = false;
     target.verify = () => {
-      checks += 1;
-      // The fifth check follows a successful staging run; the earlier checks must keep passing.
-      if (checks === 5) throw new Error("TARGET_INVALID: HOME_CHANGED: simulated swap");
+      // The swap lands once the staged candidate is complete; a replaced home never heals.
+      if (!swapped && ALLOWED_STAGING.every((name) => existsSync(join(staging, name)))) swapped = true;
+      if (swapped) throw new Error("TARGET_INVALID: HOME_CHANGED: simulated swap");
       originalVerify();
     };
 
@@ -1994,8 +1994,41 @@ describe("ensureInstalled", () => {
       expect(result.ok).toBe(false);
       if (result.ok) return;
       expect(result.code).toBe("DSH_INSTALL_HOME_CHANGED");
-      expect(result.cleanup).toEqual([lease, staging]);
+      // The completed candidate and the owner lease are the residue this refusal must report.
+      expect(result.cleanup).toEqual([staging, lease]);
       expect(existsSync(staging)).toBe(true);
+      expect(existsSync(lease)).toBe(true);
+      expect(existsSync(join(dir, RUNTIME_DIR))).toBe(false);
+    } finally {
+      target.verify = originalVerify;
+    }
+  });
+
+  it("reports only the staged candidate when the home verifies again before the lease is released", async () => {
+    const dir = managedHome().identity.path;
+    const lease = join(dir, INSTALL_LOCK);
+    const staging = join(dir, `${STAGING_PREFIX}${process.pid}`);
+    const target = managedHome();
+    const originalVerify = target.verify;
+    let failed = false;
+    target.verify = () => {
+      // One failed post-staging check models a transient or restored home identity; the lease is then released.
+      if (!failed && ALLOWED_STAGING.every((name) => existsSync(join(staging, name)))) {
+        failed = true;
+        throw new Error("TARGET_INVALID: HOME_CHANGED: transient");
+      }
+      originalVerify();
+    };
+
+    try {
+      const result = await ensureInstalled(managedHome(), { run: stagedRun() });
+
+      expect(result.ok).toBe(false);
+      if (result.ok) return;
+      expect(result.code).toBe("DSH_INSTALL_HOME_CHANGED");
+      expect(result.cleanup).toEqual([staging]);
+      expect(existsSync(staging)).toBe(true);
+      expect(existsSync(lease)).toBe(false);
       expect(existsSync(join(dir, RUNTIME_DIR))).toBe(false);
     } finally {
       target.verify = originalVerify;

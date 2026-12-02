@@ -365,38 +365,33 @@ describe("collectTree", () => {
     expect(collected.exit).toEqual({ code: 0, signal: null });
   });
 
-  it("meters stdout without retaining or decoding it in the count mode", async () => {
+  it("meters stdout without retaining it in the count mode", async () => {
     const dir = directory("dsh-collect-");
     const childScript = script(dir, "child.cjs", 'process.stdout.write("x".repeat(128));');
     const child = launchTree(process.execPath, [childScript], { deadlineMs: 60_000 });
 
-    const collected = await collectTree(child, { stdoutBytes: 1_024, stderrBytes: 32, stdoutMode: "count" }, () => {
-      throw new Error("count mode must not decode stdout");
-    });
+    const collected = await collectTree(child, { stdoutBytes: 1_024, stderrBytes: 32, stdoutMode: "count" });
 
     expect(collected.stdout).toBe("");
     expect(collected.stdoutOversized).toBe(false);
     expect(collected.exit).toEqual({ code: 0, signal: null });
   });
 
-  it("decodes captured stdout only when it is first read", async () => {
+  it("decodes captured stdout across a character split over chunks", async () => {
     const dir = directory("dsh-collect-");
-    const childScript = script(dir, "child.cjs", 'process.stdout.write("captured"); process.exitCode = 1;');
+    // A multi-byte character written in two chunks must still decode as one character.
+    const childScript = script(
+      dir,
+      "child.cjs",
+      'const bytes = Buffer.from("中"); process.stdout.write(bytes.subarray(0, 1)); setImmediate(() => process.stdout.write(bytes.subarray(1)));',
+    );
     const child = launchTree(process.execPath, [childScript], { deadlineMs: 60_000 });
-    let decodes = 0;
 
-    const collected = await collectTree(child, { stdoutBytes: 1_024, stderrBytes: 32 }, (chunks) => {
-      decodes += 1;
-      return Buffer.concat(chunks).toString("utf8");
-    });
+    const collected = await collectTree(child, { stdoutBytes: 1_024, stderrBytes: 32 });
 
-    // A failed child whose stdout is never consumed pays no decode.
-    expect(collected.exit.code).toBe(1);
-    expect(decodes).toBe(0);
-    expect(collected.stdout).toBe("captured");
-    expect(decodes).toBe(1);
-    expect(collected.stdout).toBe("captured");
-    expect(decodes).toBe(1);
+    expect(collected.stdout).toBe("中");
+    expect(collected.stdoutOversized).toBe(false);
+    expect(collected.exit).toEqual({ code: 0, signal: null });
   });
 
   it("mirrors forced output when a descendant holds the pipes", async () => {
