@@ -1,4 +1,4 @@
-import { execFileSync, type ChildProcess } from "node:child_process";
+import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import { chmodSync, closeSync, copyFileSync, existsSync, linkSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, statSync, writeFileSync } from "node:fs";
 import { createServer, type AddressInfo } from "node:net";
 import { dirname, join } from "node:path";
@@ -145,6 +145,22 @@ function readTree(path: string): SupervisedTree | undefined {
   if (!existsSync(path)) return undefined;
   const [leader, child] = readFileSync(path, "utf8").trim().split(/\s+/).map(Number);
   return leader === undefined || child === undefined ? undefined : { leader, child };
+}
+
+/**
+ * Bounded SIGKILL + join for a detached tree a case deliberately leaves alive. Used from `finally`
+ * so a failed diagnostic assertion cannot leak the leader or child into later tests.
+ */
+async function reclaimDetached(tree: SupervisedTree): Promise<void> {
+  for (const target of [-tree.leader, tree.child]) {
+    try {
+      process.kill(target, "SIGKILL");
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error;
+    }
+  }
+  if (await pidGone(tree.leader) && await pidGone(tree.child)) return;
+  throw new Error(`detached supervised tree ${tree.leader} did not settle: ${tree.leader}, ${tree.child}`);
 }
 
 /** Sends the operator's signal only after the supervised tree published its marker. */
@@ -817,35 +833,77 @@ describe("startup", () => {
 
     const readiness = new Error("readiness failed with an unreadable pid marker");
     let tree: SupervisedTree | undefined;
-    const failure = await runServeToExit(repo.stateDir, {
-      dshHome,
-      port: 0,
-      env: { TMPDIR: assertTmp },
-      supervisedTree: () => readTree(unreadable),
-      onSpawn: async (child) => {
-        await waitForFile(marker);
-        tree = readTree(marker);
-        expect(tree).toBeDefined();
-        child.kill("SIGKILL");
-        throw readiness;
-      },
-    }).then(
-      () => undefined,
-      (cause: unknown) => cause as Error,
-    );
+    try {
+      const failure = await runServeToExit(repo.stateDir, {
+        dshHome,
+        port: 0,
+        env: { TMPDIR: assertTmp },
+        supervisedTree: () => readTree(unreadable),
+        onSpawn: async (child) => {
+          await waitForFile(marker);
+          // Capture the tree before the Hub is forced down: the cleanup below owns it from here.
+          tree = readTree(marker);
+          expect(tree).toBeDefined();
+          child.kill("SIGKILL");
+          throw readiness;
+        },
+      }).then(
+        () => undefined,
+        (cause: unknown) => cause as Error,
+      );
 
-    const message = failure?.message ?? "";
-    expect(message).toContain("readiness failed with an unreadable pid marker");
-    expect(message).toContain("identity unavailable");
-    expect(message).toContain("disposition unconfirmed");
-    // The original readiness error is preserved as the cause, not replaced by EISDIR.
-    expect((failure as Error).cause).toBe(readiness);
-    // No guessed reclaim: the tree is still live, so this case reclaims it explicitly.
-    expect(() => process.kill(tree!.leader, 0)).not.toThrow();
-    process.kill(-tree!.leader, "SIGKILL");
-    process.kill(tree!.child, "SIGKILL");
-    expect(await awaitTreeGone(tree!.leader, { timeoutMs: 2_000 })).toBe("gone");
-    expect(await pidGone(tree!.child)).toBe(true);
+      const message = failure?.message ?? "";
+      expect(message).toContain("readiness failed with an unreadable pid marker");
+      expect(message).toContain("identity unavailable");
+      expect(message).toContain("disposition unconfirmed");
+      // The original readiness error is preserved as the cause, not replaced by EISDIR.
+      expect((failure as Error).cause).toBe(readiness);
+      // No guessed reclaim: the tree is still live before the `finally` reclaims it.
+      expect(() => process.kill(tree!.leader, 0)).not.toThrow();
+      expect(() => process.kill(tree!.child, 0)).not.toThrow();
+    } finally {
+      if (tree !== undefined) await reclaimDetached(tree);
+    }
+  });
+
+  it("reclaims a captured detached tree when a diagnostic assertion fails", async () => {
+    const repo = makeRepo();
+    temp = repo;
+    const marker = join(repo.root, "stand-in-pids");
+    const script = [
+      'const { spawn } = require("node:child_process");',
+      'const { writeFileSync } = require("node:fs");',
+      'const child = spawn(process.execPath, ["-e", "process.on(\'SIGTERM\', () => undefined); setInterval(() => undefined, 1000)"], { stdio: "ignore" });',
+      'process.on("SIGTERM", () => undefined);',
+      `writeFileSync(${JSON.stringify(marker)}, \`\${process.pid} \${child.pid}\\n\`);`,
+      "setInterval(() => undefined, 1000);",
+    ].join("\n");
+    // An untracked detached leader/child stands in for a startup tree a failed assertion would leak.
+    const leader = spawn(process.execPath, ["-e", script], { detached: true, stdio: "ignore" });
+    let tree: SupervisedTree | undefined;
+    try {
+      await waitForFile(marker);
+      tree = readTree(marker);
+      expect(tree).toBeDefined();
+      let failure: unknown;
+      try {
+        try {
+          // Stands in for the diagnostic/cause assertions that fail this regression.
+          throw new Error("diagnostic assertion failed");
+        } finally {
+          await reclaimDetached(tree!);
+        }
+      } catch (cause) {
+        failure = cause;
+      }
+      expect((failure as Error).message).toBe("diagnostic assertion failed");
+      // Cleanup is deterministic on the failure path: both processes are gone afterwards.
+      expect(await pidGone(tree!.leader)).toBe(true);
+      expect(await pidGone(tree!.child)).toBe(true);
+    } finally {
+      if (tree !== undefined) await reclaimDetached(tree).catch(() => undefined);
+      leader.kill("SIGKILL");
+    }
   });
 
   it("fails an unusable TMPDIR through DSH_ASSERT_FAILED with no lease DB, token or listener", async () => {
