@@ -1,6 +1,6 @@
 # ADR: Arbitration carrier for slots and port slices
 
-Status: proposed — the carrier and the scheduling rule are decided; no lease table exists and the schema is promoted with the first Hub build
+Status: proposed — the carrier and the scheduling rule are decided; the schema is promoted with the first Hub build
 Date: 2026-12-01
 
 ## Problem

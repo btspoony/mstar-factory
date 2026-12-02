@@ -1,6 +1,6 @@
 # ADR: Hub and node runtime distribution form
 
-Status: proposed — the runtime is decided ahead of implementation; no Hub or node process exists yet, so promotion waits on the first end-to-end Hub + node run on Node 24 that demonstrates the criteria below
+Status: proposed — the runtime is decided; no node process exists yet, so promotion waits on the first end-to-end Hub + node run on Node 24 that demonstrates the criteria below
 Date: 2026-12-01
 
 ## Problem

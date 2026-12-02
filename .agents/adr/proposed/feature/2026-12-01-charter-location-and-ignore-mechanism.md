@@ -1,6 +1,6 @@
 # ADR: Charter lands in `.mstar/runtime/charter.md` and stays out of the diff through the harness gitignore
 
-Status: proposed — decided, but the provisioner check and the `!.mstar/factory.yaml` exception are not yet written into any mounted repository
+Status: proposed — decided, but the `!.mstar/factory.yaml` exception is not yet written into any mounted repository
 Date: 2026-12-01
 
 ## Problem

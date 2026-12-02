@@ -1,6 +1,6 @@
 # ADR: Worktree dependency provisioning — per-worktree install, fail-closed setup
 
-Status: proposed — decided, but the provisioner does not exist yet and the APFS-clone timing is unmeasured on the target repositories
+Status: proposed — decided, but the APFS-clone timing is unmeasured on the target repositories
 Date: 2026-12-01
 
 ## Problem
