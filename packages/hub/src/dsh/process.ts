@@ -25,6 +25,8 @@ export interface TreeOptions extends TreeSeams {
   readonly deadlineMs: number;
   /** The SDK smoke writes JSON-RPC to the child; without this the child's stdin is closed. */
   readonly stdin?: boolean;
+  /** Aborting terminates the whole tree with `SIGKILL`; the child then reports `aborted`. */
+  readonly signal?: AbortSignal;
 }
 
 export interface TreeChild {
@@ -43,6 +45,8 @@ export interface TreeChild {
   readonly descendantsAtLeaderExit: TreeState;
   /** True when the exit was settled without the stdio pipes closing naturally: output may be incomplete. */
   readonly outputForced: boolean;
+  /** The caller's signal fired; the tree was terminated and is no longer a valid run. */
+  readonly aborted: boolean;
   terminate(signal?: NodeJS.Signals): void;
   /**
    * Bounds the wait for stdio to close after a termination: an escaped descendant can hold the
@@ -80,6 +84,7 @@ export function launchTree(command: string, args: readonly string[], options: Tr
   let settled = false;
   let lastExit: TreeExit | null = null;
   let forced = false;
+  let aborted = false;
   let settle: (exit: TreeExit) => void = () => undefined;
   const exited = new Promise<TreeExit>((resolve) => {
     settle = (exit: TreeExit): void => {
@@ -127,12 +132,28 @@ export function launchTree(command: string, args: readonly string[], options: Tr
     get outputForced() {
       return forced;
     },
+    get aborted() {
+      return aborted;
+    },
     get descendantsAtLeaderExit() {
       return leaderExitTree;
     },
     terminate: (signal = "SIGKILL") => terminateTree(tree, signal, options),
     forceClose: (graceMs = STDIO_DRAIN_MS) => boundedSettle(graceMs),
   };
+
+  // One listener per launch, registered only after the tree exists: a synchronous spawn failure
+  // throws before this point and cannot leak it, and the exit releases it on every path.
+  const onAbort = (): void => {
+    aborted = true;
+    terminateTree(tree, "SIGKILL", options);
+  };
+  if (options.signal !== undefined) {
+    options.signal.addEventListener("abort", onAbort, { once: true });
+    // An abort that landed between the caller's check and this registration still kills the tree.
+    if (options.signal.aborted) onAbort();
+    void exited.then(() => options.signal?.removeEventListener("abort", onAbort));
+  }
 
   if (child.pid !== undefined) {
     const timer = setTimeout(() => {
@@ -163,6 +184,8 @@ export interface Collected {
   readonly stdoutOversized: boolean;
   /** stdio released at the bound; the output may be incomplete. */
   readonly forced: boolean;
+  /** The launch signal fired: the tree was terminated by the caller's cancellation. */
+  readonly aborted: boolean;
   /** Survived the one reclaim attempt after its leader exited. */
   readonly descendants: TreeState;
   /** Observed before the reclaim; a non-`gone` value stays a failure even when the reclaim succeeded. */
@@ -244,6 +267,7 @@ export async function collectTree(
     stderr: stderrMode === "tail" ? stderrTail.toString("utf8") : decode(stderrChunks),
     stdoutOversized: oversized,
     forced: child.outputForced,
+    aborted: child.aborted,
     descendants: group,
     descendantsBeforeReclaim: beforeReclaim,
   };
@@ -304,13 +328,17 @@ export interface TreeGoneOptions extends TreeSeams {
   readonly pollMs?: number;
 }
 
-/** Polls for at most `timeoutMs`; a group that stays `alive` is reported, never assumed gone. */
+/**
+ * Polls for at most `timeoutMs`. A group that stays `alive` and a sample that stays `unverified`
+ * (a transient `EPERM` during teardown) are both reported, never assumed gone.
+ */
 export async function awaitTreeGone(pgid: number, options: TreeGoneOptions = {}): Promise<TreeState> {
   const deadline = Date.now() + (options.timeoutMs ?? 2_000);
   const pollMs = options.pollMs ?? 50;
   for (;;) {
     const state = treeState(pgid, options);
-    if (state !== "alive" || Date.now() >= deadline) return state;
+    // `unverified` is missing evidence, not death: keep sampling until the bound, then report it.
+    if (state === "gone" || Date.now() >= deadline) return state;
     await new Promise((resolve) => setTimeout(resolve, pollMs));
   }
 }

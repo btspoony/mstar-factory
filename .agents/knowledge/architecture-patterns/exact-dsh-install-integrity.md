@@ -82,3 +82,9 @@ publishVerifiedCandidate();
 ```
 
 The same pattern applies to staging: pin the candidate root and entrypoint before the probe, revalidate both after it, then copy notices and publish. Lock cleanup and refusal reporting remain independent of the primary result, so an I/O failure cannot silently strand the next startup.
+
+## Edit history
+
+| Time (ISO-8601) | Seat | Model | Iteration | Scope |
+| --- | --- | --- | --- | --- |
+| 2026-12-02T16:54:00Z | fullstack-dev | unknown | iter-4 / 12-supervised-dsh-runner | cancellation propagation through process/guard/installer; bounded unverified polling; runner launch and stdin validation |

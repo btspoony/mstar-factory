@@ -29,6 +29,9 @@ export interface RunRequest {
 }
 
 export type RunnerCode =
+  | "INVALID_REQUEST"
+  | "LAUNCH_FAILED"
+  | "STDIN_FAILED"
   | "TIMEOUT"
   | "CANCELLED"
   | "EXIT_NONZERO"
@@ -65,6 +68,19 @@ function failure(
   return { ok: false, code, message: `${code}: ${message}`, stdout, stderr, descendants };
 }
 
+/** Spawn-time limits feed spawn deadlines and byte comparisons, so they must be finite and non-negative. */
+function invalidLimit(request: RunRequest): string | undefined {
+  const limits: readonly (readonly [string, number])[] = [
+    ["deadlineMs", request.deadlineMs],
+    ["stdoutLimitBytes", request.stdoutLimitBytes ?? OUTPUT_LIMIT_BYTES],
+    ["stderrLimitBytes", request.stderrLimitBytes ?? STDERR_LIMIT_BYTES],
+  ];
+  for (const [name, value] of limits) {
+    if (!Number.isFinite(value) || value < 0) return `${name} must be a finite non-negative number`;
+  }
+  return undefined;
+}
+
 export function createRunner(target: RunnerTarget): DshRunner {
   const node = target.node ?? process.execPath;
   return {
@@ -86,41 +102,56 @@ export function createRunner(target: RunnerTarget): DshRunner {
           undefined,
         );
       }
-      let cancelled = false;
-      let child: TreeChild | undefined;
-      const onAbort = (): void => {
-        cancelled = true;
-        child?.terminate("SIGKILL");
-      };
-      cancel?.addEventListener("abort", onAbort, { once: true });
+      const invalid = invalidLimit(request);
+      if (invalid !== undefined) return failure("INVALID_REQUEST", invalid, "", "", undefined);
       if (cancel?.aborted === true) {
-        cancel.removeEventListener("abort", onAbort);
         return failure("CANCELLED", "the run was cancelled before it started", "", "", undefined);
       }
 
       const stdoutLimit = request.stdoutLimitBytes ?? OUTPUT_LIMIT_BYTES;
-      child = launchTree(node, [target.executable, ...request.args], {
-        env: { ...guardedEnv(home.identity.path), ...request.env },
-        deadlineMs: request.deadlineMs,
-        stdin: request.stdin !== undefined,
-      });
-      // An abort that landed between the registration and the spawn still terminates the new tree.
-      if (cancelled) child.terminate("SIGKILL");
-      // A cancel that arrives after the exit is moot; the listener must not outlive the run.
-      void child.exited.then(() => cancel?.removeEventListener("abort", onAbort));
-
-      if (request.stdin !== undefined && child.stdin !== null) {
-        // A child that exits without reading its stdin makes this write fail with EPIPE; the exit
-        // mapping already reports that failure, so a write error must not escape as a rejection.
-        child.stdin.on("error", () => undefined);
-        child.stdin.end(request.stdin);
+      let child: TreeChild;
+      try {
+        child = launchTree(node, [target.executable, ...request.args], {
+          env: { ...guardedEnv(home.identity.path), ...request.env },
+          deadlineMs: request.deadlineMs,
+          stdin: request.stdin !== undefined,
+          ...(cancel === undefined ? {} : { signal: cancel }),
+        });
+      } catch (error) {
+        // A synchronous spawn refusal never produced a tree, so it also never registered a listener.
+        const missing = error !== null && typeof error === "object" && "code" in error && error.code === "ENOENT";
+        const detail = error instanceof Error ? error.message : String(error);
+        return failure(missing ? "EXECUTABLE_MISSING" : "LAUNCH_FAILED", redact(detail), "", "", undefined);
       }
 
-      const collected = await collectTree(child, {
-        stdoutBytes: stdoutLimit,
-        stderrBytes: request.stderrLimitBytes ?? STDERR_LIMIT_BYTES,
-        stderrMode: "tail",
+      // Success requires the supplied stdin written in full and closed: a child that exits early
+      // leaves a short write behind, and its clean exit code must not hide that.
+      const stdinDone = new Promise<boolean>((resolve) => {
+        if (request.stdin === undefined || child.stdin === null) {
+          resolve(true);
+          return;
+        }
+        const stdin = child.stdin;
+        let settled = false;
+        const settle = (ok: boolean): void => {
+          if (settled) return;
+          settled = true;
+          resolve(ok);
+        };
+        stdin.once("finish", () => settle(true));
+        stdin.once("error", () => settle(false));
+        stdin.once("close", () => settle(false));
+        stdin.end(request.stdin);
       });
+
+      const [collected, stdinOk] = await Promise.all([
+        collectTree(child, {
+          stdoutBytes: stdoutLimit,
+          stderrBytes: request.stderrLimitBytes ?? STDERR_LIMIT_BYTES,
+          stderrMode: "tail",
+        }),
+        stdinDone,
+      ]);
 
       const stdout = collected.stdout;
       const stderr = collected.stderr;
@@ -136,7 +167,9 @@ export function createRunner(target: RunnerTarget): DshRunner {
             : undefined;
       const exitDetail = cause === undefined ? undefined : tail.length === 0 ? cause : `${cause}: ${redact(tail)}`;
 
-      if (cancelled) return failure("CANCELLED", "the run was cancelled", stdout, stderr, descendants);
+      // Precedence is deliberate: the operator's cancel outranks every verdict (a survivor stays in
+      // `descendants`), then the deadline and the child's own failure, then the stdin write.
+      if (child.aborted) return failure("CANCELLED", "the run was cancelled", stdout, stderr, descendants);
       if (collected.stdoutOversized) return failure("BAD_OUTPUT", `output exceeded the ${stdoutLimit} byte bound`, stdout, stderr, descendants);
       if (child.spawnError !== undefined) {
         const detail = redact(child.spawnError.message);
@@ -158,6 +191,7 @@ export function createRunner(target: RunnerTarget): DshRunner {
         );
       }
       if (exitDetail !== undefined) return failure("EXIT_NONZERO", exitDetail, stdout, stderr, descendants);
+      if (!stdinOk) return failure("STDIN_FAILED", "the child closed stdin before it was written in full", stdout, stderr, descendants);
       // A close that needed the bound may have discarded trailing output: never approve the prefix.
       if (collected.forced) return failure("BAD_OUTPUT", "output closed before EOF", stdout, stderr, descendants);
       return { ok: true, stdout, stderr };

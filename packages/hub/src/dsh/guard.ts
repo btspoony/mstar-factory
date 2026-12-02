@@ -25,6 +25,7 @@ export type { DshTarget, RunDsh } from "./pin.ts";
 
 export type LaunchCode =
   | "EXECUTABLE_MISSING"
+  | "CANCELLED"
   | "TIMEOUT"
   | "EXIT_NONZERO"
   | "BAD_OUTPUT"
@@ -55,6 +56,8 @@ export interface GuardReport {
 export interface GuardOptions {
   readonly profiles?: readonly ProfileId[];
   readonly run?: RunDsh;
+  /** Aborts the active stage: its tree is terminated, joined and reported as `CANCELLED`. */
+  readonly signal?: AbortSignal;
   /** Opens the approved directory; the seam a test uses to observe the handle lifetime. */
   readonly open?: (approved: HomeIdentity) => HomeHandle;
   /** Runs the console materialization; the seam a test uses to interleave a path change. */
@@ -107,18 +110,26 @@ export function guardedEnv(dshHome: string): NodeJS.ProcessEnv {
  * The production `run`: one supervised child per stage. The deadline, the output bound and the exit
  * code each map to one `launch.code`; a group that outlives the stage is reported beside the result.
  */
-export function productionRun(target: DshTarget, timeouts: RunTimeouts = RUN_TIMEOUT_MS): RunDsh {
+export function productionRun(
+  target: DshTarget,
+  timeouts: RunTimeouts = RUN_TIMEOUT_MS,
+  signal?: AbortSignal,
+): RunDsh {
   const node = target.node ?? process.execPath;
   return async (stage, args) => {
+    if (signal?.aborted === true) throw new DshRunError("CANCELLED", `CANCELLED: the ${stage} stage was cancelled before it started`);
     const child = launchTree(node, [target.executable, ...args], {
       env: guardedEnv(target.dshHome),
       deadlineMs: timeouts[stage],
+      ...(signal === undefined ? {} : { signal }),
     });
     const collected = await collectTree(child, { stdoutBytes: OUTPUT_LIMIT_BYTES, stderrBytes: STDERR_LIMIT_BYTES });
 
     // A group that outlived its leader stays reported even when the reclaim killed it.
     const survivors = collected.descendantsBeforeReclaim !== "gone" ? collected.descendantsBeforeReclaim : collected.descendants;
     const descendants = survivors === "gone" ? undefined : survivors;
+    // The operator's cancel outranks every stage verdict; the join already reaped the tree.
+    if (collected.aborted) throw new DshRunError("CANCELLED", `CANCELLED: the ${stage} stage was cancelled`, descendants);
     if (collected.stdoutOversized) throw new DshRunError("BAD_OUTPUT", "BAD_OUTPUT: output exceeded the 64 MiB bound", descendants);
     if (child.spawnError !== undefined) {
       const detail = redact(child.spawnError.message);
@@ -187,7 +198,7 @@ async function assertApproved(
   if (baseline.length > 0) return redactReport(failed(baseline));
 
   const contracts = contractsFor(generation);
-  const run = options.run ?? productionRun(canonical);
+  const run = options.run ?? productionRun(canonical, RUN_TIMEOUT_MS, options.signal);
   const violations: GuardViolation[] = [];
   let version: string | null;
   let versionGroup: "alive" | "unverified" | undefined;

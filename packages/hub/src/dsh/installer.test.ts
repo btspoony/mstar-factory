@@ -161,6 +161,7 @@ function runResult(
     readonly timedOut?: boolean;
     readonly forced?: boolean;
     readonly stdoutOversized?: boolean;
+    readonly aborted?: boolean;
   } = {},
 ): InstallOutcome {
   return {
@@ -171,6 +172,7 @@ function runResult(
     timedOut: overrides.timedOut ?? false,
     forced: overrides.forced ?? false,
     stdoutOversized: overrides.stdoutOversized ?? false,
+    aborted: overrides.aborted ?? false,
   };
 }
 
@@ -332,6 +334,16 @@ describe("stageRuntime", () => {
     expect(stagingEntries(result.staging).sort()).toEqual([...ALLOWED_STAGING].sort());
     expect(readFileSync(join(result.staging, "LICENSE"), "utf8")).toBe("license\n");
     expect(readFileSync(join(result.staging, "THIRD_PARTY_NOTICES.md"), "utf8")).toBe("notices\n");
+  });
+
+  it("classifies a cancelled npm child as DSH_INSTALL_CANCELLED and cleans the staging root", async () => {
+    const result = await stageRuntime(managedHome(), { run: async () => runResult({ aborted: true }) });
+
+    expect(result.ok).toBe(false);
+    if (result.ok) return;
+    expect(result.code).toBe("DSH_INSTALL_CANCELLED");
+    expect(result.cleanup).toBeUndefined();
+    expect(readdirSync(managedHome().identity.path).filter((name) => name.startsWith(STAGING_PREFIX))).toEqual([]);
   });
 
   it("passes installDeadlineMs to the npm child", async () => {
@@ -910,6 +922,22 @@ describe("probeVersion", () => {
     expect(result.message).not.toContain(secret);
     expect(result.message).toContain("[redacted]");
     expect(result.message.length).toBeLessThanOrEqual(600);
+  });
+
+  it("classifies an aborted probe as DSH_INSTALL_CANCELLED", async () => {
+    const probeHome = join(base, "probe-cancel");
+    mkdirSync(probeHome);
+    const script = join(probeHome, "bin.js");
+    writeFileSync(script, "setInterval(() => {}, 1000);\n");
+    const controller = new AbortController();
+    const pending = probeVersion(managedHome(), probeHome, script, collectTree, 60_000, controller.signal);
+    controller.abort();
+
+    const result = await pending;
+
+    expect(result.ok).toBe(false);
+    if (result.ok) return;
+    expect(result.code).toBe("DSH_INSTALL_CANCELLED");
   });
 
   it("refuses a probe tree that is not confirmed gone", async () => {

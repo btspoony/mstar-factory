@@ -17,6 +17,7 @@ export const INSTALL_LOCK = ".install.lock";
 export const RUNTIME_PACKAGE_JSON = '{"name":"mstar-dsh-runtime","private":true,"version":"0.0.0"}\n';
 
 export type InstallCode =
+  | "DSH_INSTALL_CANCELLED"
   | "DSH_INSTALL_NPM_MISSING"
   | "DSH_INSTALL_FAILED"
   | "DSH_INSTALL_TIMEOUT"
@@ -72,16 +73,25 @@ export interface InstallOutcome {
   readonly timedOut: boolean;
   readonly forced: boolean;
   readonly stdoutOversized: boolean;
+  /** The install signal fired; the tree was terminated and the candidate must be discarded. */
+  readonly aborted?: boolean;
 }
 
 /** The npm command seam: production is the `launchTree` child; tests replace it. */
-export type InstallRun = (argv: readonly string[], env: NodeJS.ProcessEnv, deadlineMs: number) => Promise<InstallOutcome>;
+export type InstallRun = (
+  argv: readonly string[],
+  env: NodeJS.ProcessEnv,
+  deadlineMs: number,
+  signal?: AbortSignal,
+) => Promise<InstallOutcome>;
 
 export interface InstallOptions {
   /** Tests only: an isolated local registry; production leaves it undefined. */
   readonly registry?: string;
   /** Default 10 minutes. */
   readonly installDeadlineMs?: number;
+  /** Aborts the npm child and the probe: the tree is terminated, joined and refused as cancelled. */
+  readonly signal?: AbortSignal;
   /** The npm command seam; production is `launchTree` + `collectTree`. */
   readonly run?: InstallRun;
   /** Deterministic cleanup-failure seam; production is `rmSync`. */
@@ -200,8 +210,8 @@ export function stagingEntries(staging: string): string[] {
   return readdirSync(staging);
 }
 
-const defaultInstallRun: InstallRun = async (argv, env, deadlineMs) => {
-  const child = launchTree(process.execPath, argv, { env, deadlineMs });
+const defaultInstallRun: InstallRun = async (argv, env, deadlineMs, signal) => {
+  const child = launchTree(process.execPath, argv, { env, deadlineMs, ...(signal === undefined ? {} : { signal }) });
   const collected = await collectTree(child, {
     stdoutBytes: OUTPUT_LIMIT_BYTES,
     stderrBytes: STDERR_LIMIT_BYTES,
@@ -217,6 +227,7 @@ const defaultInstallRun: InstallRun = async (argv, env, deadlineMs) => {
     timedOut: child.deadline.expired,
     forced: collected.forced,
     stdoutOversized: collected.stdoutOversized,
+    aborted: collected.aborted,
   };
 };
 
@@ -492,6 +503,7 @@ export async function stageRuntime(
         npmInstallArgs(npmCli, staging, options.registry),
         npmInstallEnv(staging, join(home.identity.path, NPM_CACHE_DIR), process.env),
         deadlineMs,
+        options.signal,
       );
     } catch (error) {
       const swapped = verify();
@@ -504,6 +516,8 @@ export async function stageRuntime(
     if (swappedAfterRun !== undefined) return swappedAfterRun;
     const replacedAfterRun = stagingRefusal();
     if (replacedAfterRun !== undefined) return replacedAfterRun;
+    // The operator's cancel outranks the install verdicts; the staging cleanup is the same path.
+    if (outcome.aborted === true) return failed("DSH_INSTALL_CANCELLED", "the npm install was cancelled");
     // A tree that is not confirmed gone could still mutate the candidate after verification.
     const afterReclaim = outcome.descendantsAfterReclaim ?? outcome.descendants;
     if (afterReclaim !== "gone") return failed("DSH_INSTALL_FAILED", `the npm install tree is still ${afterReclaim}`);
@@ -535,7 +549,7 @@ export async function stageRuntime(
     // The probe executes the candidate's own code and shares the staging root as HOME, so the notice
     // copies are written only after it settles and the entrypoint is revalidated.
     const probe = options.probe ?? probeVersion;
-    const probed = await probe(home, staging, executable, collectTree, options.installDeadlineMs);
+    const probed = await probe(home, staging, executable, collectTree, options.installDeadlineMs, options.signal);
     const swappedAfterProbe = verify();
     if (swappedAfterProbe !== undefined) return swappedAfterProbe;
     const replacedAfterProbe = stagingRefusal();
@@ -599,13 +613,17 @@ export async function probeVersion(
   executable: string,
   collect: (child: TreeChild, limits: CollectLimits) => Promise<Collected> = collectTree,
   deadlineMs: number = VERSION_PROBE_TIMEOUT_MS,
+  signal?: AbortSignal,
 ): Promise<{ readonly ok: true; readonly version: string } | InstallRefusal> {
   void home;
   const child = launchTree(process.execPath, [executable, "--version"], {
     env: guardedEnv(probeHome),
     deadlineMs,
+    ...(signal === undefined ? {} : { signal }),
   });
   const collected = await collect(child, { stdoutBytes: OUTPUT_LIMIT_BYTES, stderrBytes: STDERR_LIMIT_BYTES, stderrMode: "tail" });
+  // The operator's cancel outranks every probe verdict; the join already reaped the tree.
+  if (collected.aborted) return refuse("DSH_INSTALL_CANCELLED", "the probe was cancelled");
   // An unconfirmed post-reclaim tree outranks a setup failure and is never masked by it.
   if (collected.descendants !== "gone") return refuse("DSH_INSTALL_FAILED", `the probe tree is still ${collected.descendants}`);
   if (child.spawnError !== undefined) {
@@ -745,7 +763,7 @@ export async function ensureInstalled(
         const ready = entrypointCheck(runtimeDir, executable);
         if (!ready.ok) return finish(ready);
         const identity = ready.identity;
-        const probed = await probe(home, runtimeDir, executable, collectTree, options.installDeadlineMs);
+        const probed = await probe(home, runtimeDir, executable, collectTree, options.installDeadlineMs, options.signal);
         // After any completed probe, a replaced home must not continue into staging or report satisfied.
         const changedDuringProbe = verifyHeld();
         if (changedDuringProbe !== undefined) return finish(changedDuringProbe);

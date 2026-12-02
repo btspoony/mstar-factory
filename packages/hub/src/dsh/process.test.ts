@@ -2,6 +2,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawn } from "node:child_process";
+import { getEventListeners } from "node:events";
 import { PassThrough } from "node:stream";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { awaitExit, awaitTreeGone, collectTree, launchTree, shutdownFailure, terminateTree, treeState, type TreeChild } from "./process.ts";
@@ -196,6 +197,52 @@ setInterval(() => {}, 1000);
     terminateTree(child, "SIGKILL");
     expect(await awaitTreeGone(child.pid)).toBe("gone");
     expect(await awaitDead(descendantPid)).toBe(true);
+  });
+
+  it("terminates the tree on abort and releases its listener", async () => {
+    const dir = directory("dsh-tree-");
+    const leader = script(dir, "leader.cjs", "setInterval(() => {}, 1000);");
+    const controller = new AbortController();
+    const child = launchTree(process.execPath, [leader], { deadlineMs: 60_000, signal: controller.signal });
+    tracked.push(child.pid);
+    expect(getEventListeners(controller.signal, "abort")).toHaveLength(1);
+
+    controller.abort();
+    await child.exited;
+
+    expect(child.aborted).toBe(true);
+    expect(await awaitTreeGone(child.pid)).toBe("gone");
+    expect(getEventListeners(controller.signal, "abort")).toHaveLength(0);
+  });
+
+  it("terminates a tree launched with an already-aborted signal", async () => {
+    const dir = directory("dsh-tree-");
+    const leader = script(dir, "leader.cjs", "setInterval(() => {}, 1000);");
+    const child = launchTree(process.execPath, [leader], { deadlineMs: 60_000, signal: AbortSignal.abort() });
+    tracked.push(child.pid);
+
+    expect(child.aborted).toBe(true);
+    await child.exited;
+    expect(await awaitTreeGone(child.pid)).toBe("gone");
+  });
+
+  it("retries a transient unverified sample until the group is gone", async () => {
+    let samples = 0;
+    const kill = (): true => {
+      samples += 1;
+      throw Object.assign(new Error(samples < 3 ? "EPERM" : "ESRCH"), { code: samples < 3 ? "EPERM" : "ESRCH" });
+    };
+
+    expect(await awaitTreeGone(4242, { kill, timeoutMs: 2_000, pollMs: 5 })).toBe("gone");
+    expect(samples).toBe(3);
+  });
+
+  it("fails closed when the group stays unverified until the bound", async () => {
+    const kill = (): true => {
+      throw Object.assign(new Error("EPERM"), { code: "EPERM" });
+    };
+
+    expect(await awaitTreeGone(4242, { kill, timeoutMs: 30, pollMs: 5 })).toBe("unverified");
   });
 
   it("uses taskkill /T /F and never a negative pid on win32", async () => {
@@ -436,6 +483,7 @@ writeFileSync(process.argv[2], String(holder.pid));
         spawnError: undefined,
         descendantsAtLeaderExit: "alive",
         outputForced: false,
+        aborted: false,
         terminate: () => undefined,
         forceClose: () => undefined,
       };

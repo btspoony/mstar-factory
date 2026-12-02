@@ -1204,6 +1204,33 @@ process.stdout.write(${JSON.stringify(DSH_PIN.version)});
     expect(await awaitDead(sleeperPid)).toBe(true);
   });
 
+  it("classifies an aborted stage as CANCELLED and reaps its tree", async () => {
+    const ready = join(directory("dsh-run-abort-"), "ready");
+    const target = script(
+      `require("node:fs").writeFileSync(${JSON.stringify(ready)}, "1"); setInterval(() => {}, 1000);`,
+    );
+    const controller = new AbortController();
+    const pending = rejection(productionRun(target, { version: 60_000, dump: 60_000 }, controller.signal)("version", ["--version"]));
+    // A real child is the behavior under test; wait for it to exist before cancelling mid-stage.
+    while (!existsSync(ready)) await new Promise((resolve) => setTimeout(resolve, 10));
+    controller.abort();
+
+    const error = await pending;
+
+    expect(error).toBeInstanceOf(DshRunError);
+    expect(runError(error).code).toBe("CANCELLED");
+  });
+
+  it("refuses an already-aborted stage before it spawns", async () => {
+    const marker = join(directory("dsh-run-abort-"), "spawned");
+    const target = script(`require("node:fs").writeFileSync(${JSON.stringify(marker)}, "1");`);
+
+    const error = await rejection(productionRun(target, { version: 100, dump: 100 }, AbortSignal.abort())("version", ["--version"]));
+
+    expect(runError(error).code).toBe("CANCELLED");
+    expect(existsSync(marker)).toBe(false);
+  });
+
   it("reports a nonzero exit with the child's stderr", async () => {
     const error = await rejection(productionRun(script('process.stderr.write("boom"); process.exit(3);'))("version", ["--version"]));
 

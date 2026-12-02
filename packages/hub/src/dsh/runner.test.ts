@@ -1,4 +1,5 @@
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { getEventListeners } from "node:events";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -21,7 +22,10 @@ function writeBin(source: string): void {
 
 /** The fake runtime's pid, printed once at startup and recovered from the collected stderr. */
 function pidOf(outcome: { readonly stderr: string }): number {
-  return Number(outcome.stderr.trim().split("\n")[0]);
+  const pid = Number(outcome.stderr.trim().split("\n")[0]);
+  // A missing pid is not evidence of death: an empty string would coerce to the pid-0 sentinel.
+  if (!Number.isInteger(pid) || pid <= 0) throw new Error(`the fake runtime reported no pid: ${JSON.stringify(outcome.stderr)}`);
+  return pid;
 }
 
 /** Bounded poll for a killed process to leave the process table; real process death is the behavior under test. */
@@ -142,6 +146,64 @@ process.stdin.on("end", () => { process.stdout.write("eof:" + input.length); });
 
   // The deadline and cancel cases exercise a real process group and its SIGKILL reclaim, so they
   // cannot use fake timers.
+  it("refuses non-finite and negative limits before spawning", async () => {
+    const marker = join(base, "spawned-for-invalid-limits");
+    writeBin(`require("node:fs").writeFileSync(${JSON.stringify(marker)}, "1");`);
+
+    const requests = [
+      { args: [], deadlineMs: Number.POSITIVE_INFINITY },
+      { args: [], deadlineMs: Number.NaN },
+      { args: [], deadlineMs: 1_000, stdoutLimitBytes: Number.NaN },
+      { args: [], deadlineMs: 1_000, stdoutLimitBytes: -1 },
+      { args: [], deadlineMs: 1_000, stderrLimitBytes: Number.POSITIVE_INFINITY },
+    ];
+    for (const request of requests) {
+      const outcome = await runner.run(request);
+      expect(outcome.ok).toBe(false);
+      if (outcome.ok) return;
+      expect(outcome.code).toBe("INVALID_REQUEST");
+    }
+    expect(existsSync(marker)).toBe(false);
+  });
+
+  it("keeps zero as a valid output bound", async () => {
+    writeBin(`process.stdout.write("");`);
+
+    const outcome = await runner.run({ args: [], deadlineMs: 10_000, stdoutLimitBytes: 0, stderrLimitBytes: 0 });
+
+    expect(outcome).toEqual({ ok: true, stdout: "", stderr: "" });
+  });
+
+  it("classifies a synchronous launch failure without leaking the abort listener", async () => {
+    runner = createRunner({ home, executable, node: "" });
+    const controller = new AbortController();
+
+    const outcome = await runner.run({ args: [], deadlineMs: 1_000 }, controller.signal);
+
+    expect(outcome.ok).toBe(false);
+    if (outcome.ok) return;
+    expect(outcome.code).toBe("LAUNCH_FAILED");
+    expect(getEventListeners(controller.signal, "abort")).toHaveLength(0);
+  });
+
+  it("refuses a run whose stdin the child did not read in full", async () => {
+    writeBin(`process.exit(0);`);
+
+    const outcome = await runner.run({ args: [], stdin: "x".repeat(1024 * 1024), deadlineMs: 10_000 });
+
+    expect(outcome.ok).toBe(false);
+    if (outcome.ok) return;
+    expect(outcome.code).toBe("STDIN_FAILED");
+  });
+
+  it("classifies a pre-aborted cancel before the deadline can", async () => {
+    const outcome = await runner.run({ args: [], deadlineMs: 0 }, AbortSignal.abort());
+
+    expect(outcome.ok).toBe(false);
+    if (outcome.ok) return;
+    expect(outcome.code).toBe("CANCELLED");
+  });
+
   it("maps the deadline to TIMEOUT and leaves no process group", async () => {
     writeBin(`process.stderr.write(String(process.pid) + "\\n"); setInterval(() => {}, 1000);`);
 
