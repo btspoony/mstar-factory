@@ -246,6 +246,51 @@ describe("openManagedHome", () => {
     expect(existsSync(dir)).toBe(false);
   });
 
+  it("refuses a symlink replacement without mutating through it", () => {
+    const dir = join(base, "home");
+    mkdirSync(dir);
+    chmodSync(dir, 0o777);
+    const resolution = resolved("home");
+    const moved = join(base, "moved");
+    renameSync(dir, moved);
+    symlinkSync(moved, dir);
+
+    expectCode(() => openManagedHome(resolution), "DSH_HOME_CHANGED");
+    expect(statSync(moved).mode & 0o777).toBe(0o777);
+    expect(existsSync(join(moved, MANAGED_HOME_MARKER))).toBe(false);
+  });
+
+  it("refuses a resolved empty directory that gained foreign content", () => {
+    const dir = join(base, "open");
+    mkdirSync(dir);
+    const resolution = resolved("open");
+    writeFileSync(join(dir, "foreign"), "x");
+
+    expectCode(() => openManagedHome(resolution), "DSH_HOME_NOT_MANAGED");
+    expect(existsSync(join(dir, MANAGED_HOME_MARKER))).toBe(false);
+  });
+
+  it("refuses a marker replaced with other bytes after resolution", () => {
+    const dir = join(base, "owned");
+    mkdirSync(dir);
+    const marker = join(dir, MANAGED_HOME_MARKER);
+    writeFileSync(marker, MANAGED_HOME_MARKER_TEXT);
+    const resolution = resolved("owned");
+    writeFileSync(marker, "not ours\n");
+
+    expectCode(() => openManagedHome(resolution), "DSH_HOME_NOT_MANAGED");
+    expect(readFileSync(marker, "utf8")).toBe("not ours\n");
+  });
+
+  it("refuses a foreign directory that appeared at an absent resolved path", () => {
+    const resolution = resolved("home");
+    const dir = join(base, "home");
+    mkdirSync(dir);
+
+    expectCode(() => openManagedHome(resolution), "DSH_HOME_CHANGED");
+    expect(existsSync(join(dir, MANAGED_HOME_MARKER))).toBe(false);
+  });
+
   it("verify() refuses a path that no longer names the bound directory", () => {
     const home = openManagedHome(resolved("home"));
     try {

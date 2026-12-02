@@ -1,11 +1,10 @@
-import { chmodSync, existsSync, fstatSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, statSync, writeFileSync, type Stats } from "node:fs";
+import { fchmodSync, fstatSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, statSync, writeFileSync, type Stats } from "node:fs";
 import { dirname, isAbsolute, join, resolve, sep } from "node:path";
 import {
   accountHome,
   canonicalPath,
   containedDestinations,
   hasParentSegment,
-  homeIdentity,
   openHome,
   TargetInvalidError,
   verifyHomePath,
@@ -27,7 +26,7 @@ export interface ManagedHomeResolution {
   readonly ok: true;
   /** Canonical spelling; the directory may not exist yet. */
   readonly path: string;
-  /** The directory as the resolver observed it; absent when the path did not exist. */
+  /** Present iff the final directory existed at resolution. */
   readonly identity?: HomeIdentity;
 }
 
@@ -45,14 +44,22 @@ function refuse(code: ManagedHomeCode, message: string): ManagedHomeRefusal {
   return { ok: false, code, message: `${code}: ${message}` };
 }
 
+type MarkerState = "valid" | "absent" | "invalid";
+
 /** A marker that is not a regular file or does not hold exactly the Hub's text proves no ownership. */
-function markerValid(dir: string): boolean {
+function markerState(dir: string): MarkerState {
   const marker = join(dir, MANAGED_HOME_MARKER);
+  let entry: Stats;
   try {
-    if (!lstatSync(marker).isFile()) return false;
-    return readFileSync(marker, "utf8") === MANAGED_HOME_MARKER_TEXT;
+    entry = lstatSync(marker);
+  } catch (error) {
+    return codeOf(error) === "ENOENT" ? "absent" : "invalid";
+  }
+  if (!entry.isFile()) return "invalid";
+  try {
+    return readFileSync(marker, "utf8") === MANAGED_HOME_MARKER_TEXT ? "valid" : "invalid";
   } catch {
-    return false;
+    return "invalid";
   }
 }
 
@@ -154,7 +161,7 @@ export function resolveManagedHome(
     } catch (error) {
       return refuse("DSH_HOME_INVALID", `${path}: ${causeOf(error)}`);
     }
-    if (names.length > 0 && !markerValid(path)) {
+    if (names.length > 0 && markerState(path) !== "valid") {
       return refuse(
         "DSH_HOME_NOT_MANAGED",
         `the directory is not empty and carries no valid ${MANAGED_HOME_MARKER}: ${path}`,
@@ -201,21 +208,16 @@ function unwritable(path: string, error: unknown): ManagedHomeError {
   return new ManagedHomeError("DSH_HOME_UNWRITABLE", `DSH_HOME_UNWRITABLE: ${path}: ${causeOf(error)}`);
 }
 
-/** The directory as it exists now; absent or unreadable is no identity at all. */
-function observedIdentity(path: string): HomeIdentity | undefined {
-  try {
-    return homeIdentity(path);
-  } catch {
-    return undefined;
-  }
+function codeOf(error: unknown): string | undefined {
+  return error !== null && typeof error === "object" && "code" in error ? String(error.code) : undefined;
 }
 
-/**
- * Whether an entry that appeared after resolution may still be this Hub's own creation: our marker,
- * or nothing at all. Anything else is foreign and is never chmod'ed or marked.
- */
-function adoptable(dir: string): boolean {
-  if (markerValid(dir)) return true;
+function notManaged(path: string): ManagedHomeError {
+  return new ManagedHomeError("DSH_HOME_NOT_MANAGED", `DSH_HOME_NOT_MANAGED: ${path} carries no valid ${MANAGED_HOME_MARKER}`);
+}
+
+/** Whether the directory holds nothing at all; an unreadable directory is not proven empty. */
+function isEmpty(dir: string): boolean {
   try {
     return readdirSync(dir).length === 0;
   } catch {
@@ -224,52 +226,111 @@ function adoptable(dir: string): boolean {
 }
 
 /**
- * Creates, marks and tightens the resolved home, then binds it to a held descriptor. A directory
- * resolved but no longer present under that spelling is refused before anything is written.
+ * Creates the absent final directory atomically: the parent may be created, the final entry may not
+ * already exist. Its identity is read without following a replacement at that spelling.
  */
-export function openManagedHome(resolved: ManagedHomeResolution, seams: ManagedHomeSeams = {}): ManagedHome {
-  const path = resolved.path;
-  const before = observedIdentity(path);
-  const approved = resolved.identity;
-  if (approved === undefined) {
-    if (before !== undefined && !adoptable(path)) throw changed(path);
-  } else if (before === undefined || before.dev !== approved.dev || before.ino !== approved.ino) {
-    throw changed(path);
-  }
-
+function createHome(path: string): HomeIdentity {
   try {
-    // mkdir's mode never applies to an existing directory, so the chmod is unconditional.
-    mkdirSync(path, { recursive: true, mode: 0o700 });
-    chmodSync(path, 0o700);
-    const marker = join(path, MANAGED_HOME_MARKER);
-    if (!existsSync(marker)) writeFileSync(marker, MANAGED_HOME_MARKER_TEXT, { flag: "wx", mode: 0o600 });
+    mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+    mkdirSync(path, { recursive: false, mode: 0o700 });
+  } catch (error) {
+    if (codeOf(error) === "EEXIST") throw changed(path);
+    throw unwritable(path, error);
+  }
+  let entry: Stats;
+  try {
+    entry = lstatSync(path);
   } catch (error) {
     throw unwritable(path, error);
   }
+  if (!entry.isDirectory()) throw changed(path);
+  return { path, dev: entry.dev, ino: entry.ino };
+}
 
-  let identity: HomeIdentity;
+/** Opens the approved directory and rejects a descriptor that names another inode. */
+function openApproved(identity: HomeIdentity, seams: ManagedHomeSeams): HomeHandle {
   let handle: HomeHandle;
   try {
-    identity = homeIdentity(path);
     handle = (seams.open ?? openHome)(identity);
   } catch (error) {
-    throw error instanceof TargetInvalidError ? changed(path) : unwritable(path, error);
+    throw error instanceof TargetInvalidError ? changed(identity.path) : unwritable(identity.path, error);
   }
   try {
     const stats = fstatSync(handle.fd);
-    if (stats.dev !== identity.dev || stats.ino !== identity.ino) throw changed(path);
+    if (stats.dev !== identity.dev || stats.ino !== identity.ino) throw changed(identity.path);
   } catch (error) {
     handle.close();
-    throw error instanceof ManagedHomeError ? error : changed(path);
+    throw error instanceof ManagedHomeError ? error : changed(identity.path);
   }
+  return handle;
+}
+
+/**
+ * Proves ownership at mutation time: a marker, once present, must still hold exactly the Hub's text;
+ * an absent marker may be written only into the directory this call created or a resolved directory
+ * that is still empty. Foreign content is never adopted.
+ */
+function revalidateOwnership(path: string, created: boolean, resolvedExisting: boolean): void {
+  const state = markerState(path);
+  if (state === "valid") return;
+  if (state === "invalid") throw notManaged(path);
+  if (!created && !(resolvedExisting && isEmpty(path))) throw notManaged(path);
+  try {
+    writeFileSync(join(path, MANAGED_HOME_MARKER), MANAGED_HOME_MARKER_TEXT, { flag: "wx", mode: 0o600 });
+  } catch (error) {
+    throw unwritable(path, error);
+  }
+}
+
+/** A successful open recorded for one resolution object is the only ownership proof an EEXIST may use. */
+const openedResolutions = new WeakMap<ManagedHomeResolution, HomeIdentity>();
+
+// shortcut: portable Node has no openat, so the marker pathname write is re-verified after it lands;
+// a non-cooperative writer that replaces the path after this open is outside the guarantee, while
+// cooperative app-owned writers use the same identity contract.
+export function openManagedHome(resolved: ManagedHomeResolution, seams: ManagedHomeSeams = {}): ManagedHome {
+  const path = resolved.path;
+  let identity = resolved.identity;
+  let created = false;
+
+  if (identity === undefined) {
+    identity = openedResolutions.get(resolved);
+    if (identity === undefined) {
+      identity = createHome(path);
+      created = true;
+    }
+  }
+  const approved: HomeIdentity = identity;
+
+  if (!created) {
+    try {
+      verifyHomePath(approved);
+    } catch {
+      throw changed(path);
+    }
+  }
+
+  const handle = openApproved(approved, seams);
+  try {
+    fchmodSync(handle.fd, 0o700);
+    revalidateOwnership(path, created, resolved.identity !== undefined);
+    verifyHomePath(approved);
+    const stats = fstatSync(handle.fd);
+    if (stats.dev !== approved.dev || stats.ino !== approved.ino) throw changed(path);
+  } catch (error) {
+    handle.close();
+    throw error instanceof ManagedHomeError ? error : unwritable(path, error);
+  }
+
+  openedResolutions.set(resolved, approved);
 
   let closed = false;
   return {
-    identity,
+    identity: approved,
     handle,
     verify: () => {
       try {
-        verifyHomePath(identity);
+        verifyHomePath(approved);
       } catch {
         throw changed(path);
       }
