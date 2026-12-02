@@ -17,6 +17,7 @@ Deterministic state must come from a process exit code, not from an agent's acco
 - The audit object is therefore the working tree the agent left, identical on all three hosts. The gate captures `git status --porcelain=v2` before and after the agent run; that pair is the record of what the cell changed.
 - Committing is not editing business code, so the Foreman prohibition on file writes and shell (see `proposed/architecture/2026-12-01-foreman-no-shell-boundary.md`, A-10) stands: the Foreman-side commit runs as deterministic code, not as an LLM turn.
 - Codex `.git` read-only is treated as the expected failure and verified in Phase 0; if it turns out not to hold, the agent still does not commit — the rule is the factory's, not the sandbox's.
+- The commit carries the `dispatch_id` of the dispatch attempt it seals — a `Factory-Dispatch-Id` trailer in the commit message, in the form `proposed/architecture/2026-12-02-work-order-dispatch-reliability.md` defines — and the commit step refuses to run when that id is not the open attempt of its cell: the open attempt is read from the factory's dispatch record, never from the agent's report, and an expired id leaves the worktree uncommitted with a named refusal.
 
 ## Alternatives considered
 
@@ -29,6 +30,7 @@ Deterministic state must come from a process exit code, not from an agent's acco
 - The commit's author is the user's configured identity, never the agent's.
 - On Codex the agent run completes end to end without any `.git` write; the Phase 0 measurement records the observed behaviour of `git add` / `git commit` under `workspace-write`.
 - The commit is created only after the agent process has exited; no commit exists whose timestamp precedes the agent's exit.
+- Every deterministic commit carries a `Factory-Dispatch-Id` trailer equal to the open attempt of its cell at commit time; a commit whose attempt has been superseded is refused with a named refusal and the worktree is left intact (see `proposed/architecture/2026-12-02-work-order-dispatch-reliability.md`).
 
 ## Risks
 
