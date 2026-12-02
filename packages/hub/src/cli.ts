@@ -7,6 +7,7 @@ import { fileURLToPath } from "node:url";
 // `./x.ts`. The package tsconfig allows it (it is already `noEmit`).
 import { dshAssertCommand, dshHomeCommand } from "./dsh/cli.ts";
 import { probeEnvironment, type ProbeReport } from "./env-probe.ts";
+import { serveMain, type ServeOptions } from "./serve.ts";
 import { resolveStateDir } from "./state-dir.ts";
 import { readToken } from "./token.ts";
 
@@ -16,6 +17,7 @@ const USAGE = [
   "usage: hub factory create <name> [--charter <file>] [--state-dir <dir>] [--port <n>]",
   "       hub cell create <factoryId> --repo <path> --charter <file> [--base-port <n> --port-count <n>] [--state-dir <dir>] [--port <n>]",
   "       hub status [--port <n>]",
+  "       hub serve",
   "       hub env probe [--json]",
   "       hub dsh assert --executable <path> --dsh-home <path> [--node <path>] [--profile <id>] [--json]",
   "       hub dsh home [--state-dir <dir>] [--json]",
@@ -27,6 +29,7 @@ const COMMAND_FLAGS: Readonly<Record<string, readonly string[]>> = {
   "factory create": ["--charter", "--state-dir", "--port"],
   "cell create": ["--repo", "--charter", "--base-port", "--port-count", "--state-dir", "--port"],
   status: ["--port"],
+  serve: [],
   "env probe": ["--json"],
 };
 
@@ -237,6 +240,7 @@ export async function cli(
   argv: readonly string[],
   out: Output = (text) => void process.stdout.write(text),
   probe: () => ProbeReport = probeEnvironment,
+  serve: (options: ServeOptions) => Promise<number> = serveMain,
 ): Promise<number> {
   if (argv.length === 1 && argv[0] === "--help") {
     out(`${USAGE}\n`);
@@ -259,6 +263,8 @@ export async function cli(
   const name = command === undefined ? "" : sub === undefined ? command : `${command} ${sub}`;
   const foreign = foreignFlag(parsed, name);
   if (foreign !== undefined) return usage(out, `${foreign} is not a flag of \`hub ${name}\``);
+
+  if (name === "serve" && target === undefined) return serve({ assertRuntime: true });
 
   if (name === "status" && target === undefined) return request(out, port, "GET", "/status");
 

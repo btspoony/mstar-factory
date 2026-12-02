@@ -4,8 +4,17 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { openLeaseDb, type LeaseDb } from "@mstar-factory/node";
+import type { GuardReport } from "./dsh/guard.js";
+import { resolveManagedHome, type ManagedHome } from "./dsh/managed-home.js";
 import { startServer, type ServerHandle } from "./server.js";
-import { startListener, stop, type ListenerSeams } from "./serve.js";
+import {
+  serveMain,
+  startListener,
+  stop,
+  type ListenerSeams,
+  type RunningHub,
+  type ServeOptions,
+} from "./serve.js";
 import { readToken } from "./token.js";
 
 /** Every lease handle the listener opened, so a failed start can be checked for closing it. */
@@ -13,7 +22,11 @@ const opened: LeaseDb[] = [];
 
 const dirs: string[] = [];
 
+/** Signal handlers a successful start installed; removed so none survives into the next test. */
+const signalCleanups: (() => void)[] = [];
+
 afterEach(() => {
+  for (const cleanup of signalCleanups.splice(0)) cleanup();
   for (const db of opened.splice(0)) if (db.connection.isOpen) db.close();
   for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
   vi.restoreAllMocks();
@@ -138,5 +151,226 @@ describe("hub startListener", () => {
     expect(readdirSync(dir).filter((entry) => entry.startsWith("hub.token.new-"))).toEqual([]);
     expect(opened).toHaveLength(1);
     expect(opened[0]?.connection.isOpen).toBe(false);
+  });
+});
+
+/** Removes the signal handlers a successful start installed, so none leaks into the next test. */
+function ownSignals(): () => void {
+  const signals = ["SIGINT", "SIGTERM"] as const;
+  const before = signals.map((signal) => process.listeners(signal));
+  const cleanup = (): void => {
+    signals.forEach((signal, index) => {
+      for (const listener of process.listeners(signal)) {
+        if (!before[index]?.includes(listener)) process.removeListener(signal, listener);
+      }
+    });
+  };
+  signalCleanups.push(cleanup);
+  return cleanup;
+}
+
+const fakeHub = {
+  server: { port: 4270, address: "127.0.0.1", close: () => Promise.resolve() },
+  db: { close: () => undefined },
+  token: "serve-main-token",
+  port: 4270,
+} as unknown as RunningHub;
+
+const fakeHome = {
+  identity: { path: "/managed", dev: 1, ino: 2 },
+  handle: { identity: { path: "/managed", dev: 1, ino: 2 }, fd: 3, close: () => undefined },
+  verify: () => undefined,
+  close: () => undefined,
+} as unknown as ManagedHome;
+
+/** Recording runtime seams: each call appends its name, so the startup order is observable. */
+function runtimeSeams(
+  calls: string[],
+  overrides: Partial<Pick<ServeOptions, "resolveHome" | "openHome" | "install" | "assert" | "start">> = {},
+): Pick<ServeOptions, "resolveHome" | "openHome" | "install" | "assert" | "start"> {
+  return {
+    resolveHome: () => {
+      calls.push("resolveHome");
+      return { ok: true, path: "/managed", ownership: "absent" };
+    },
+    openHome: () => {
+      calls.push("openHome");
+      return fakeHome;
+    },
+    install: async () => {
+      calls.push("install");
+      return { ok: true, status: "installed", runtime: { executable: "/managed/runtime/bin.js", version: "0.2.3-alpha.3" } };
+    },
+    assert: async () => {
+      calls.push("assert");
+      return { ok: true, version: "0.2.3-alpha.3", profiles: [], violations: [] };
+    },
+    start: async () => {
+      calls.push("start");
+      return fakeHub;
+    },
+    ...overrides,
+  };
+}
+
+describe("hub serveMain", () => {
+  it("runs resolveHome, openHome, install, assert and start in order", async () => {
+    const calls: string[] = [];
+    const exits: number[] = [];
+    vi.spyOn(console, "log").mockImplementation(() => undefined);
+    const cleanup = ownSignals();
+    try {
+      const code = await serveMain({
+        assertRuntime: true,
+        env: { MSTAR_HUB_STATE_DIR: stateDir(), MSTAR_DSH_HOME: "/managed" },
+        exit: (value) => exits.push(value),
+        ...runtimeSeams(calls),
+      });
+      expect(code).toBe(0);
+      expect(exits).toEqual([]);
+      expect(calls).toEqual(["resolveHome", "openHome", "install", "assert", "start"]);
+    } finally {
+      cleanup();
+    }
+  });
+
+  it("exits 1 on an install refusal and never asserts or starts", async () => {
+    const calls: string[] = [];
+    const exits: number[] = [];
+    const error = vi.spyOn(console, "error").mockImplementation(() => undefined);
+
+    const code = await serveMain({
+      assertRuntime: true,
+      env: { MSTAR_HUB_STATE_DIR: stateDir(), MSTAR_DSH_HOME: "/managed" },
+      exit: (value) => exits.push(value),
+      ...runtimeSeams(calls, {
+        install: async () => ({ ok: false, code: "DSH_INSTALL_FAILED", message: "DSH_INSTALL_FAILED: boom" }),
+      }),
+    });
+
+    expect(code).toBe(1);
+    expect(exits).toEqual([1]);
+    expect(error).toHaveBeenCalledWith("hub: DSH_INSTALL_FAILED: boom");
+    expect(calls).toEqual(["resolveHome", "openHome"]);
+  });
+
+  it("prints one redacted line per assert violation and never starts", async () => {
+    const calls: string[] = [];
+    const exits: number[] = [];
+    const error = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    const failing: GuardReport = {
+      ok: false,
+      version: null,
+      profiles: [],
+      violations: [
+        { kind: "launch", stage: "version", code: "BAD_OUTPUT", message: "failed sk-live-abcdefghijklmnopqrstuvwx" },
+        { kind: "version", expected: "0.2.3-alpha.3", found: null },
+      ],
+    };
+
+    const code = await serveMain({
+      assertRuntime: true,
+      env: { MSTAR_HUB_STATE_DIR: stateDir(), MSTAR_DSH_HOME: "/managed" },
+      exit: (value) => exits.push(value),
+      ...runtimeSeams(calls, {
+        assert: async () => {
+          calls.push("assert");
+          return failing;
+        },
+      }),
+    });
+
+    expect(code).toBe(1);
+    expect(exits).toEqual([1]);
+    expect(calls).toEqual(["resolveHome", "openHome", "install", "assert"]);
+    expect(error.mock.calls.length).toBe(3);
+    const stderr = error.mock.calls.map((call) => String(call[0])).join("\n");
+    expect(stderr).toContain("DSH_ASSERT_FAILED");
+    expect(stderr).toContain("version  expected 0.2.3-alpha.3 found -");
+    expect(stderr).not.toContain("sk-live");
+  });
+
+  it("starts the listener, prints the ready line and returns 0", async () => {
+    const dir = stateDir();
+    const log = vi.spyOn(console, "log").mockImplementation(() => undefined);
+    const cleanup = ownSignals();
+    const calls: string[] = [];
+    const exits: number[] = [];
+    let hub: RunningHub | undefined;
+    const start: NonNullable<ServeOptions["start"]> = async (state, port) => {
+      hub = await startListener(state, port);
+      return hub;
+    };
+    try {
+      const code = await serveMain({
+        assertRuntime: true,
+        env: { MSTAR_HUB_STATE_DIR: dir, MSTAR_DSH_HOME: "/managed", MSTAR_HUB_PORT: "0" },
+        exit: (value) => exits.push(value),
+        ...runtimeSeams(calls, { start }),
+      });
+      expect(code).toBe(0);
+      expect(exits).toEqual([]);
+      expect(hub).toBeDefined();
+      expect(log).toHaveBeenCalledWith(`hub: listening on http://127.0.0.1:${hub!.port} (state ${dir})`);
+      expect(readToken(dir)).toBe(hub!.token);
+    } finally {
+      if (hub !== undefined) await stop(hub.server, hub.db);
+      cleanup();
+    }
+  });
+
+  it("skips the runtime steps and starts when assertRuntime is false", async () => {
+    const calls: string[] = [];
+    const exits: number[] = [];
+    const cleanup = ownSignals();
+    try {
+      const code = await serveMain({
+        assertRuntime: false,
+        env: { MSTAR_HUB_STATE_DIR: stateDir() },
+        exit: (value) => exits.push(value),
+        ...runtimeSeams(calls),
+      });
+      expect(code).toBe(0);
+      expect(exits).toEqual([]);
+      expect(calls).toEqual(["start"]);
+    } finally {
+      cleanup();
+    }
+  });
+
+  it("exits 1 before any runtime step when MSTAR_HUB_STATE_DIR is missing", async () => {
+    const calls: string[] = [];
+    const exits: number[] = [];
+    const error = vi.spyOn(console, "error").mockImplementation(() => undefined);
+
+    const code = await serveMain({
+      assertRuntime: true,
+      env: {},
+      exit: (value) => exits.push(value),
+      ...runtimeSeams(calls),
+    });
+
+    expect(code).toBe(1);
+    expect(exits).toEqual([1]);
+    expect(calls).toEqual([]);
+    expect(error).toHaveBeenCalledWith(expect.stringContaining("HUB_STATE_DIR_INVALID"));
+  });
+
+  it("exits 1 before opening anything when MSTAR_DSH_HOME is missing", async () => {
+    const calls: string[] = [];
+    const exits: number[] = [];
+    const error = vi.spyOn(console, "error").mockImplementation(() => undefined);
+
+    const code = await serveMain({
+      assertRuntime: true,
+      env: { MSTAR_HUB_STATE_DIR: stateDir() },
+      exit: (value) => exits.push(value),
+      ...runtimeSeams(calls, { resolveHome: resolveManagedHome }),
+    });
+
+    expect(code).toBe(1);
+    expect(exits).toEqual([1]);
+    expect(calls).toEqual([]);
+    expect(error).toHaveBeenCalledWith(expect.stringContaining("DSH_HOME_INVALID"));
   });
 });

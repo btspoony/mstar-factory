@@ -1,6 +1,13 @@
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { openLeaseDb, type LeaseDb } from "@mstar-factory/node";
 import { createBus } from "./bus.ts";
+import { assertDsh, redactReport, type DshTarget, type GuardReport, type GuardViolation } from "./dsh/guard.ts";
+import { ensureInstalled } from "./dsh/installer.ts";
+import { openManagedHome, resolveManagedHome, type ManagedHome } from "./dsh/managed-home.ts";
 import { startServer, type ServerHandle } from "./server.ts";
+import { ensureStateDir, resolveStateDir } from "./state-dir.ts";
 import { createStore } from "./store.ts";
 import { generateToken, publishToken } from "./token.ts";
 
@@ -187,4 +194,133 @@ export async function startListener(
   // The state directory is what an operator needs to find; the token is read from the file.
   console.log(`hub: listening on http://127.0.0.1:${server.port} (state ${state.dir})`);
   return { server, db, token, port: server.port };
+}
+
+/** The startup seams: every real call unless a test replaces it. */
+export interface ServeOptions {
+  /** `hub serve` runs steps 3–5; `pnpm dev` skips them. */
+  readonly assertRuntime: boolean;
+  /** Defaults to `process.env`. */
+  readonly env?: NodeJS.ProcessEnv;
+  /** Defaults to `process.exit`; production never returns from it. */
+  readonly exit?: (code: number) => void;
+  readonly resolveHome?: typeof resolveManagedHome;
+  readonly openHome?: typeof openManagedHome;
+  readonly install?: typeof ensureInstalled;
+  readonly assert?: typeof assertDsh;
+  readonly start?: typeof startListener;
+}
+
+/** One line per violation in the `hub dsh assert` format, so startup and the CLI speak alike. */
+function violationLine(violation: GuardViolation): string {
+  switch (violation.kind) {
+    case "version":
+      return `version  expected ${violation.expected} found ${violation.found ?? "-"}`;
+    case "launch":
+      return ["launch", violation.profile ?? "-", `${violation.stage}:${violation.code}`, violation.message].join("  ");
+    case "snapshot":
+      return [
+        "snapshot",
+        violation.profile,
+        violation.path,
+        `expected ${JSON.stringify(violation.expected)} found ${JSON.stringify(violation.found)}`,
+      ].join("  ");
+    case "boundary":
+      return ["boundary", violation.profile, violation.row ?? violation.rule, `${violation.rule}: ${violation.message}`].join("  ");
+    case "snapshot_pin":
+      return `snapshot_pin  expected ${violation.expected} found ${violation.found}`;
+  }
+}
+
+/** A guard that rejects is still a named refusal: one launch violation, never a stack. */
+async function assertOrFailure(assert: typeof assertDsh, target: DshTarget): Promise<GuardReport> {
+  try {
+    return await assert(target);
+  } catch (cause) {
+    return {
+      ok: false,
+      version: null,
+      profiles: [],
+      violations: [{ kind: "launch", stage: "version", code: "ASSERT_FAILED", message: `ASSERT_FAILED: ${reason(cause)}` }],
+    };
+  }
+}
+
+/**
+ * The Hub process sequence: state directory, runtime validation, listener, shutdown. Every named
+ * failure prints one `hub: <CODE>: <reason>` line and calls `exit(1)`; the returned code mirrors it
+ * for an injected `exit` that returns (tests), while production exits inside it.
+ */
+export async function serveMain(options: ServeOptions): Promise<number> {
+  const env = options.env ?? process.env;
+  const exit = options.exit ?? ((code: number) => process.exit(code));
+  const fail = (line: string): number => {
+    console.error(line);
+    exit(1);
+    return 1;
+  };
+
+  // 1–2: the one shared state directory; nothing else is created when it is invalid.
+  const state = resolveStateDir(env.MSTAR_HUB_STATE_DIR);
+  if (!state.ok) return fail(`hub: ${state.code}: ${state.message}`);
+  try {
+    ensureStateDir(state.dir);
+  } catch (cause) {
+    return fail(`hub: HUB_STATE_DIR_UNWRITABLE: ${reason(cause)}`);
+  }
+
+  let port: number;
+  try {
+    port = portFromEnv(env.MSTAR_HUB_PORT);
+  } catch (cause) {
+    return fail(`hub: ${reason(cause)}`);
+  }
+
+  // 3–5: production only; `pnpm dev` skips them and needs no MSTAR_DSH_HOME.
+  if (options.assertRuntime) {
+    const resolved = (options.resolveHome ?? resolveManagedHome)(env.MSTAR_DSH_HOME, state.dir);
+    if (!resolved.ok) return fail(`hub: ${resolved.message}`);
+
+    let home: ManagedHome;
+    try {
+      home = (options.openHome ?? openManagedHome)(resolved);
+    } catch (cause) {
+      return fail(`hub: ${reason(cause)}`);
+    }
+
+    // 4: a published runtime may already exist; the install is idempotent.
+    const installed = await (options.install ?? ensureInstalled)(home);
+    if (!installed.ok) return fail(`hub: ${installed.message}`);
+
+    // 5: a fresh isolated home per start, never the managed one; removed even when the guard refuses.
+    const validationHome = mkdtempSync(join(tmpdir(), "mstar-dsh-assert-"));
+    try {
+      const report = redactReport(
+        await assertOrFailure(options.assert ?? assertDsh, {
+          executable: installed.runtime.executable,
+          node: process.execPath,
+          dshHome: validationHome,
+        }),
+      );
+      if (!report.ok) {
+        const count = report.violations.length;
+        console.error(`hub: DSH_ASSERT_FAILED: ${count} violation${count === 1 ? "" : "s"}`);
+        for (const violation of report.violations) console.error(violationLine(violation));
+        exit(1);
+        return 1;
+      }
+    } finally {
+      rmSync(validationHome, { recursive: true, force: true });
+    }
+  }
+
+  // 6–8: the listener publishes its token only after the bind; `startListener` prints the ready line.
+  let hub: RunningHub;
+  try {
+    hub = await (options.start ?? startListener)(state, port);
+  } catch (cause) {
+    return fail(`hub: ${reason(cause)}`);
+  }
+  installShutdown(hub.server, hub.db, exit);
+  return 0;
 }
