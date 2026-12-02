@@ -518,10 +518,12 @@ describe("assertDsh", () => {
         copied = existsSync(join(home, "profiles", "factory-console", "package.json"));
         rmSync(home, { recursive: true, force: true });
         mkdirSync(home);
+        writeFileSync(join(home, "replacement.txt"), "not the approved home\n");
       },
     });
 
     expect(copied).toBe(true);
+    expect(report.ok).toBe(false);
     expect(report.violations).toEqual([
       {
         kind: "launch",
@@ -531,8 +533,13 @@ describe("assertDsh", () => {
         message: expect.stringContaining("HOME_CHANGED"),
       },
     ]);
-    // The replacement target received nothing.
-    expect(readdirSync(home)).toEqual([]);
+    // The caller's own identity check carries the veto: no enclosing disposer may delete the
+    // replacement it just refused.
+    expect(report.retainHome).toBe(true);
+    expect(report.cleanup).toEqual([expect.stringContaining("HOME_CHANGED")]);
+    // The replacement target received nothing, and its own contents are preserved.
+    expect(readdirSync(home)).toEqual(["replacement.txt"]);
+    expect(readFileSync(join(home, "replacement.txt"), "utf8")).toBe("not the approved home\n");
   });
 
   it("refuses a console copy after the approved home is replaced", async () => {

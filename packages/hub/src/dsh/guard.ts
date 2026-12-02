@@ -14,7 +14,7 @@ import {
   openHome,
   SnapshotGenerationError,
   TargetInvalidError,
-  verifyHomePath,
+  verifyRetainedHomePath,
   type HomeHandle,
   type HomeIdentity,
   type SnapshotGeneration,
@@ -282,8 +282,9 @@ async function assertApproved(
       try {
         await (options.materialize ?? materializeConsoleProfile)(home, options.signal);
         // A seam can interleave a path change after the child bound the directory; the run refuses
-        // a name that no longer resolves to the approved inode instead of accepting the copy.
-        verifyHomePath(home.identity);
+        // a name that no longer resolves to the approved inode instead of accepting the copy, and the
+        // refusal carries the retention veto so no enclosing owner deletes the rejected name.
+        verifyRetainedHomePath(home.identity);
       } catch (error) {
         // Whatever this run could not release or had to retain is reported beside the verdict.
         if (error instanceof TargetInvalidError) {

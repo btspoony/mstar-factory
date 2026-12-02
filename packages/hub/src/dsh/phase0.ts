@@ -54,7 +54,7 @@ import {
   releaseLock,
   resolveEvidenceDir,
   snapshotText,
-  verifyHomePath,
+  verifyRetainedHomePath,
   writeAtomic,
   writePublishBlock,
   type Generation,
@@ -853,8 +853,9 @@ async function main(): Promise<void> {
   // --- Test 2 and the inputs of 3/4/6: materialize the normative inputs, dump each profile twice --
   try {
     await materializeConsoleProfile(handle);
-    // The name must still resolve to the directory the copy went into.
-    verifyHomePath(handle.identity);
+    // The name must still resolve to the directory the copy went into; a detected replacement is
+    // refused with the retention veto this caller hands to the root release.
+    verifyRetainedHomePath(handle.identity);
   } catch (error) {
     // This caller owns the enclosing root. A structured refusal may have retained the home or its
     // artifacts, so its veto travels with the failure instead of being flattened to a message.

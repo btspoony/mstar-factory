@@ -256,6 +256,19 @@ export function verifyHomePath(approved: HomeIdentity): void {
   }
 }
 
+/**
+ * The caller's own post-copy revalidation. A detected identity change withdraws recursive disposal:
+ * the refusal names the path and carries the veto, so no enclosing owner deletes the rejected name.
+ */
+export function verifyRetainedHomePath(approved: HomeIdentity): void {
+  try {
+    verifyHomePath(approved);
+  } catch (error) {
+    const detail = causeOf(error);
+    throw new TargetInvalidError(detail, { cleanup: [detail], retainHome: true });
+  }
+}
+
 /** The test seam for descriptor acquisition; production is `openSync` with the home flags. */
 export interface HomeOpenSeams {
   readonly open?: (path: string, flags: number) => number;
@@ -319,6 +332,8 @@ export interface MaterializeSeams {
   readonly env?: NodeJS.ProcessEnv;
   /** Replaces the shared collector, so a test can settle without a leader `exit` event. */
   readonly collect?: typeof collectTree;
+  /** Replaces the owner-record close, so a test can prove a secondary close failure stays secondary. */
+  readonly closeRecord?: (fd: number) => void;
 }
 
 /** The refusals the child reports; anything else is a materializer failure. */
@@ -341,23 +356,35 @@ type OwnerRecord =
   | { readonly kind: "record"; readonly value: string }
   | { readonly kind: "foreign"; readonly detail: string };
 
-function readOwnerRecord(path: string, maxBytes: number): OwnerRecord {
+function readOwnerRecord(path: string, maxBytes: number, close: (fd: number) => void = closeSync): OwnerRecord {
   let fd: number | undefined;
+  let outcome: OwnerRecord;
   try {
     fd = openSync(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
-    if (!fstatSync(fd).isFile()) return { kind: "foreign", detail: "not a regular file" };
-    const buffer = Buffer.alloc(maxBytes + 1);
-    const read = readSync(fd, buffer, 0, buffer.length, 0);
-    if (read <= 0 || read > maxBytes) return { kind: "foreign", detail: "not a bounded owner record" };
-    return { kind: "record", value: buffer.subarray(0, read).toString("utf8") };
+    if (!fstatSync(fd).isFile()) outcome = { kind: "foreign", detail: "not a regular file" };
+    else {
+      const buffer = Buffer.alloc(maxBytes + 1);
+      const read = readSync(fd, buffer, 0, buffer.length, 0);
+      outcome =
+        read <= 0 || read > maxBytes
+          ? { kind: "foreign", detail: "not a bounded owner record" }
+          : { kind: "record", value: buffer.subarray(0, read).toString("utf8") };
+    }
   } catch (error) {
     const code = errorCode(error);
-    if (code === "ENOENT" || code === "ENOTDIR") return { kind: "absent" };
     // A final symlink (ELOOP) or any other refusal is somebody else's entry: retained, never deleted.
-    return { kind: "foreign", detail: causeOf(error) };
-  } finally {
-    if (fd !== undefined) closeSync(fd);
+    outcome = code === "ENOENT" || code === "ENOTDIR" ? { kind: "absent" } : { kind: "foreign", detail: causeOf(error) };
   }
+  // A close failure is secondary to the read, but it leaves ownership unproven: the entry is reported
+  // as foreign evidence instead of becoming a deletion authority.
+  if (fd !== undefined) {
+    try {
+      close(fd);
+    } catch (error) {
+      outcome = { kind: "foreign", detail: `${causeOf(error)}; close failed` };
+    }
+  }
+  return outcome;
 }
 
 /** Every artifact this run's token can name inside the home. */
@@ -372,7 +399,7 @@ function ownedArtifacts(homePath: string, owner: string): { readonly lock: strin
  * real directory whose `.owner` witness carries the token. Anything else at a token-named path is a
  * collision or a replacement and is returned as retained evidence, never deleted by spelling.
  */
-function removeOwnedArtifacts(homePath: string, owner: string): string[] {
+function removeOwnedArtifacts(homePath: string, owner: string, close?: (fd: number) => void): string[] {
   const { lock, staged, temp } = ownedArtifacts(homePath, owner);
   const retained: string[] = [];
   const remove = (path: string, recursive = false): void => {
@@ -385,11 +412,15 @@ function removeOwnedArtifacts(homePath: string, owner: string): string[] {
 
   // The shared lock name is not token-named: it is this run's only when its record says so. A foreign
   // holder (or a replaced entry) is another run's business and is left alone.
-  const lockRecord = readOwnerRecord(lock, MATERIALIZE_LOCK_BYTES);
-  if (lockRecord.kind === "foreign") retained.push(`${lock}: ${lockRecord.detail}`);
-  else if (lockRecord.kind === "record" && lockRecord.value === owner) remove(lock);
+  const lockRecord = readOwnerRecord(lock, MATERIALIZE_LOCK_BYTES, close);
+  if (lockRecord.kind === "record") {
+    // A regular record is this run's only when it carries this run's token; any other holder is
+    // foreign evidence that withdraws recursive disposal. The token itself is never echoed.
+    if (lockRecord.value === owner) remove(lock);
+    else retained.push(`${lock}: not this run's acquisition; retained`);
+  } else if (lockRecord.kind === "foreign") retained.push(`${lock}: ${lockRecord.detail}`);
 
-  const stagedRecord = readOwnerRecord(staged, MATERIALIZE_LOCK_BYTES);
+  const stagedRecord = readOwnerRecord(staged, MATERIALIZE_LOCK_BYTES, close);
   if (stagedRecord.kind === "foreign") retained.push(`${staged}: ${stagedRecord.detail}; retained`);
   else if (stagedRecord.kind === "record") {
     if (stagedRecord.value === owner) remove(staged);
@@ -407,7 +438,7 @@ function removeOwnedArtifacts(homePath: string, owner: string): string[] {
     // A symlink, file or FIFO at the temp name was never this run's directory.
     if (!tempStats.isDirectory() || tempStats.isSymbolicLink()) retained.push(`${temp}: not this run's directory; retained`);
     else {
-      const witness = readOwnerRecord(join(temp, MATERIALIZE_TEMP_OWNER), MATERIALIZE_LOCK_BYTES);
+      const witness = readOwnerRecord(join(temp, MATERIALIZE_TEMP_OWNER), MATERIALIZE_LOCK_BYTES, close);
       if (witness.kind === "record" && witness.value === owner) remove(temp, true);
       else retained.push(`${temp}: no acquisition witness for this run; retained`);
     }
@@ -517,7 +548,7 @@ export async function materializeConsoleProfile(
     cleanup.push(causeOf(error));
   }
   // A moved name is not a deletion authority: nothing is removed by a path that no longer binds.
-  const retained = verified ? removeOwnedArtifacts(home.identity.path, owner) : [];
+  const retained = verified ? removeOwnedArtifacts(home.identity.path, owner, seams.closeRecord) : [];
   cleanup.push(...retained);
   // Retained artifacts and a home whose name no longer binds are evidence, not disposables: the
   // caller must not delete the enclosing directory over them.

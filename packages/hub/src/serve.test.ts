@@ -699,6 +699,56 @@ process.exit(9);
     }
   });
 
+  it("retains a rejected home identity and the replacement it protects", async () => {
+    const calls: string[] = [];
+    const exits: number[] = [];
+    const error = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    let retained: string | undefined;
+    try {
+      const code = await serveMain({
+        assertRuntime: true,
+        env: { MSTAR_HUB_STATE_DIR: stateDir(), MSTAR_DSH_HOME: "/managed" },
+        exit: (value) => exits.push(value),
+        ...runtimeSeams(calls, {
+          assert: async (target) => {
+            calls.push("assert");
+            retained = target.dshHome;
+            // The guard's own post-copy revalidation found a replacement at the approved name; its
+            // refusal carries the veto and no recovery path of its own.
+            writeFileSync(join(target.dshHome, "replacement.txt"), "not the approved home\n");
+            return {
+              ok: false,
+              version: null,
+              profiles: [],
+              violations: [
+                {
+                  kind: "launch",
+                  stage: "dump",
+                  code: "TARGET_INVALID",
+                  profile: "console",
+                  message: `TARGET_INVALID: HOME_CHANGED: ${target.dshHome}`,
+                },
+              ],
+              cleanup: [`TARGET_INVALID: HOME_CHANGED: ${target.dshHome}`],
+              retainHome: true,
+            };
+          },
+        }),
+      });
+
+      expect(code).toBe(1);
+      expect(exits).toEqual([1]);
+      const lines = error.mock.calls.map((call) => String(call[0]));
+      expect(lines).toContain("hub: DSH_ASSERT_FAILED: 1 violation");
+      expect(lines).toContain(`hub: cleanup: TARGET_INVALID: HOME_CHANGED: ${retained}`);
+      // The veto outranks this start's disposal authority: the name it refused is not deleted.
+      expect(readFileSync(join(retained!, "replacement.txt"), "utf8")).toBe("not the approved home\n");
+      expect(lines).toContain(`hub: recovery: ${retained}`);
+    } finally {
+      if (retained !== undefined) rmSync(retained, { recursive: true, force: true });
+    }
+  });
+
   it("removes the validation home before the real exit terminates the process", () => {
     const work = mkdtempSync(join(tmpdir(), "mstar-serve-exit-"));
     dirs.push(work);

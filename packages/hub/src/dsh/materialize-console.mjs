@@ -43,6 +43,8 @@ const OWNER = process.env.MSTAR_MATERIALIZE_OWNER;
  * value, so production cannot reach this path.
  */
 const HOOK = process.env.NODE_ENV === "test" ? process.env.MSTAR_MATERIALIZE_HOOK : undefined;
+/** Test-only fault seam, gated exactly like HOOK: a bound-directory close that refuses instead of closing. */
+const SEAM = process.env.NODE_ENV === "test" ? process.env.MSTAR_MATERIALIZE_SEAM : undefined;
 /** A paused child is a deadlock if the test dies: it refuses instead of waiting forever. */
 const HOOK_LIMIT_MS = 10_000;
 // A hooked child ignores SIGTERM, so a cancellation test observes the supervisor's SIGKILL join
@@ -100,6 +102,12 @@ function attemptCleanup(label, action) {
 /** Opens one path without following a final symlink; POSIX flags, where a platform omits them the caller's checks hold. */
 const NOFOLLOW_READ = constants.O_RDONLY | (constants.O_DIRECTORY ?? 0) | (constants.O_NOFOLLOW ?? 0);
 
+/** The verified cwd descriptor: a refused close is a recorded cleanup, never a replacement refusal. */
+function closeVerified(fd) {
+  if (SEAM === "close-cwd") throw Object.assign(new Error("the bound-directory close was refused"), { code: "EIO" });
+  closeSync(fd);
+}
+
 /**
  * The cwd is the bind, and the approved name must still be that directory. The name check is a
  * detection, not the write binding: the writes here are relative to the bound inode, so a rename
@@ -117,7 +125,8 @@ function verifyBoundDirectory() {
     if (error instanceof Refusal) throw error;
     refuse("HOME_CHANGED", `. cannot be opened (${describe(error)})`);
   } finally {
-    if (fd !== undefined) closeSync(fd);
+    // A close failure is a secondary diagnostic: the refusal above stays the primary line.
+    if (fd !== undefined) attemptCleanup("close .", () => closeVerified(fd));
   }
   // The approved name must still resolve to the bound inode; a rename, an alias or a replacement
   // at that name is HOME_CHANGED even before the next write.

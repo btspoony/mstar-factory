@@ -29,6 +29,7 @@ import {
   publishSnapshots,
   recoverSnapshots,
   releaseLock,
+  releaseRoot,
   removeRoot,
   SnapshotGenerationError,
   snapshotsLockPath,
@@ -41,6 +42,9 @@ let base: string;
 let lockRootDir: string;
 let previousLockDir: string | undefined;
 const createdLockRoots: string[] = [];
+
+/** Mode restrictions do not deny a root process; cases that rely on one are skipped, never passed. */
+const isRoot = typeof process.getuid === "function" && process.getuid() === 0;
 
 /** An isolated lock root for one case; never the production `~/.cache/mstar`. */
 function lockDir(): string {
@@ -1592,9 +1596,6 @@ describe("publishCandidate candidate validation", () => {
 });
 
 describe("openHome", () => {
-  /** Mode 0o000 does not deny a root process; report the case as skipped, never as passed. */
-  const isRoot = typeof process.getuid === "function" && process.getuid() === 0;
-
   it.skipIf(isRoot)("keeps an ordinary descriptor-open failure's cause", () => {
     const dir = mkdtempSync(join(os.tmpdir(), "dsh-open-"));
     try {
@@ -1744,7 +1745,8 @@ describe("materializeConsoleProfile", () => {
       const text = read > 0 && read <= 32 ? buffer.subarray(0, read).toString("utf8") : "";
       if (!/^[1-9]\d*$/.test(text)) throw new Error(`${path} carries no bounded hook pid`);
       const pid = Number(text);
-      if (pid > 2_147_483_647 || pid === process.pid) throw new Error(`${path} carries no hook signal target`);
+      // PID 1 is the reserved group selector, not a member this run can have spawned.
+      if (pid <= 1 || pid > 2_147_483_647 || pid === process.pid) throw new Error(`${path} carries no hook signal target`);
       return pid;
     } finally {
       if (fd !== undefined) closeSync(fd);
@@ -1840,6 +1842,73 @@ describe("materializeConsoleProfile", () => {
 
     expect(readFileSync(join(home, ".guard-materialize.lock"), "utf8")).toBe("other-run");
     expect(existsSync(join(home, "profiles"))).toBe(false);
+  });
+
+  it("retains a foreign final lock and vetoes the enclosing disposal", async () => {
+    const home = join(base, "home");
+    mkdirSync(home);
+    const handle = openHome(homeIdentity(home));
+    // The approved name is canonical: the retention evidence is reported under that spelling.
+    const lock = join(handle.identity.path, ".guard-materialize.lock");
+    writeFileSync(lock, "other-run");
+    let failure: TargetInvalidError | undefined;
+    try {
+      failure = await materializeConsoleProfile(handle).then(
+        () => undefined,
+        (cause: unknown) => cause as TargetInvalidError,
+      );
+    } finally {
+      handle.close();
+    }
+
+    expect(failure).toBeInstanceOf(TargetInvalidError);
+    // The child's refusal stays primary and never echoes the foreign owner token.
+    expect(failure?.message).toMatch(/^TARGET_INVALID: HOME_BUSY: /);
+    expect(failure?.message).not.toContain("other-run");
+    // An unmatched regular lock is foreign evidence, exactly like a mismatched staging record.
+    expect(failure?.cleanup).toContain(`${lock}: not this run's acquisition; retained`);
+    expect(failure?.retainHome).toBe(true);
+    expect(readFileSync(lock, "utf8")).toBe("other-run");
+
+    // Every enclosing owner honours the veto: the home and the lock it protects stay on disk.
+    const release = releaseRoot(base, failure);
+    expect(release).toMatchObject({ ok: true, retained: true });
+    expect(existsSync(lock)).toBe(true);
+    expect(readFileSync(lock, "utf8")).toBe("other-run");
+  });
+
+  it("keeps a primary refusal and its retention when both inner closes fail", async () => {
+    const home = join(base, "home");
+    mkdirSync(home);
+    const lock = join(home, ".guard-materialize.lock");
+    writeFileSync(lock, "other-run");
+    const handle = openHome(homeIdentity(home));
+    let failure: TargetInvalidError | undefined;
+    try {
+      failure = await materializeConsoleProfile(handle, undefined, {
+        // The child's bound-directory close refuses, and so does the parent's owner-record close.
+        env: { NODE_ENV: "test", MSTAR_MATERIALIZE_SEAM: "close-cwd" },
+        closeRecord: () => {
+          throw Object.assign(new Error("EIO: the owner-record close was refused"), { code: "EIO" });
+        },
+      }).then(
+        () => undefined,
+        (cause: unknown) => cause as TargetInvalidError,
+      );
+    } finally {
+      handle.close();
+    }
+
+    expect(failure).toBeInstanceOf(TargetInvalidError);
+    // Both closes are diagnostics beside the refusal, never a replacement for it.
+    expect(failure?.message).toMatch(/^TARGET_INVALID: HOME_BUSY: /);
+    expect(failure?.cleanup?.some((entry) => entry.startsWith("close ."))).toBe(true);
+    expect(failure?.cleanup?.some((entry) => entry.includes("close failed"))).toBe(true);
+    // A close that cannot prove ownership leaves the lock retained and the veto standing.
+    expect(failure?.retainHome).toBe(true);
+    expect(readFileSync(lock, "utf8")).toBe("other-run");
+    expect(releaseRoot(base, failure).retained).toBe(true);
+    expect(existsSync(lock)).toBe(true);
   });
 
   it("refuses a symlinked lock without following or removing it", async () => {
@@ -2073,21 +2142,28 @@ describe("materializeConsoleProfile", () => {
         // A forced stdio settlement: the writer is stopped and reaped, but the report carries no
         // leader `exit` event, which is exactly what the shared supervisor reports at its bound.
         collect: async (child) => {
-          let group: string | undefined;
+          let premise: unknown;
           try {
             await waitForFile(join(hook, "bound"));
             const present = readdirSync(approved).filter((name) => name.startsWith(".guard-materialize"));
             expect(present).toContain(".guard-materialize.lock");
             expect(present.some((name) => name.startsWith(".guard-materialize.tmp-"))).toBe(true);
-          } finally {
-            // Teardown is this seam's own unconditional duty: terminate the real tree, await its
-            // supervised exit and prove the group gone, even when a premise above failed. Only then
-            // is the deliberately synthetic collection supplied to the outer gate.
-            child.terminate("SIGKILL");
-            await child.exited;
-            group = await awaitTreeGone(child.pid, { timeoutMs: 2_000 });
+          } catch (error) {
+            premise = error;
           }
-          expect(group).toBe("gone");
+          // Teardown is this seam's own unconditional duty: terminate the real tree, await its
+          // supervised exit event and prove the group gone, even when a premise above failed. A
+          // teardown that cannot prove either fact is composed with that premise, never reported as
+          // a settled run. Only then is the deliberately synthetic collection supplied to the gate.
+          child.terminate("SIGKILL");
+          await child.exited;
+          const group = await awaitTreeGone(child.pid, { timeoutMs: 2_000 });
+          const problems = [
+            ...(premise === undefined ? [] : [`premise: ${premise instanceof Error ? premise.message : String(premise)}`]),
+            ...(child.exitedObserved ? [] : ["the writer's exit was not observed"]),
+            ...(group === "gone" ? [] : [`group ${child.pid} is ${group}`]),
+          ];
+          if (problems.length > 0) throw new Error(`forced-settlement seam: ${problems.join("; ")}`);
           return {
             exit: { code: null, signal: "SIGKILL" },
             stdout: "",
@@ -2233,7 +2309,7 @@ describe("materializeConsoleProfile", () => {
     }
   }, 30_000);
 
-  it("keeps the child's copy failure primary and reports its own cleanup failure", async () => {
+  it.skipIf(isRoot)("keeps the child's copy failure primary and reports its own cleanup failure", async () => {
     const home = join(base, "home");
     mkdirSync(home);
     const hook = mkdtempSync(join(os.tmpdir(), "dsh-materialize-hook-"));
