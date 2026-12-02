@@ -30,7 +30,7 @@ The rewrite changes terms, not mechanism: every sentence above is already a deci
 
 - PRD §1 defines harness, orchestrator and factory in that order, one sentence each, and places the factory as the third layer.
 - PRD §1 states the three differences between the factory and an orchestrator: the foreman inside one harness; cells that never talk to each other; gate acceptance, not conversation end.
-- PRD §1 and its precedent section describe no unsurveyed tool by mechanism; Orca is the named orchestrator-layer reference.
+- PRD §1 and its precedent section name Orca as the surveyed orchestrator-layer reference and T3 Code by name only — unsurveyed, with no mechanism described; no unsurveyed tool is described by mechanism.
 - No sentence in PRD §1 contradicts A-10, A-24, A-13 or A-17 (discipline: the product-manager's revision review of PRD §1 against this record — the carrier is the review, not a tool).
 
 ## Risks
