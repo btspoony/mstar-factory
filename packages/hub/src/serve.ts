@@ -211,24 +211,38 @@ export interface ServeOptions {
   readonly start?: typeof startListener;
 }
 
+/** A rendered field never breaks its line: CR/LF become the two characters `\n`. */
+function oneLine(value: string): string {
+  return value.replace(/\r\n|[\r\n]/g, "\\n");
+}
+
 /** One line per violation in the `hub dsh assert` format, so startup and the CLI speak alike. */
 function violationLine(violation: GuardViolation): string {
   switch (violation.kind) {
     case "version":
-      return `version  expected ${violation.expected} found ${violation.found ?? "-"}`;
+      return `version  expected ${oneLine(violation.expected)} found ${
+        violation.found === null ? "-" : oneLine(violation.found)
+      }`;
     case "launch":
-      return ["launch", violation.profile ?? "-", `${violation.stage}:${violation.code}`, violation.message].join("  ");
+      return ["launch", violation.profile ?? "-", `${violation.stage}:${violation.code}`, oneLine(violation.message)].join(
+        "  ",
+      );
     case "snapshot":
       return [
         "snapshot",
         violation.profile,
-        violation.path,
+        oneLine(violation.path),
         `expected ${JSON.stringify(violation.expected)} found ${JSON.stringify(violation.found)}`,
       ].join("  ");
     case "boundary":
-      return ["boundary", violation.profile, violation.row ?? violation.rule, `${violation.rule}: ${violation.message}`].join("  ");
+      return [
+        "boundary",
+        violation.profile,
+        oneLine(violation.row ?? violation.rule),
+        oneLine(`${violation.rule}: ${violation.message}`),
+      ].join("  ");
     case "snapshot_pin":
-      return `snapshot_pin  expected ${violation.expected} found ${violation.found}`;
+      return `snapshot_pin  expected ${oneLine(violation.expected)} found ${oneLine(violation.found)}`;
   }
 }
 
@@ -243,6 +257,18 @@ async function assertOrFailure(assert: typeof assertDsh, target: DshTarget): Pro
       profiles: [],
       violations: [{ kind: "launch", stage: "version", code: "ASSERT_FAILED", message: `ASSERT_FAILED: ${reason(cause)}` }],
     };
+  }
+}
+
+/** Step 5: assert on a throwaway home, and remove it before returning — never after an exit. */
+async function assertOnFreshHome(assert: typeof assertDsh, executable: string): Promise<GuardReport> {
+  const dshHome = mkdtempSync(join(tmpdir(), "mstar-dsh-assert-"));
+  try {
+    return redactReport(
+      await assertOrFailure(assert, { executable, node: process.execPath, dshHome }),
+    );
+  } finally {
+    rmSync(dshHome, { recursive: true, force: true });
   }
 }
 
@@ -292,25 +318,15 @@ export async function serveMain(options: ServeOptions): Promise<number> {
     const installed = await (options.install ?? ensureInstalled)(home);
     if (!installed.ok) return fail(`hub: ${installed.message}`);
 
-    // 5: a fresh isolated home per start, never the managed one; removed even when the guard refuses.
-    const validationHome = mkdtempSync(join(tmpdir(), "mstar-dsh-assert-"));
-    try {
-      const report = redactReport(
-        await assertOrFailure(options.assert ?? assertDsh, {
-          executable: installed.runtime.executable,
-          node: process.execPath,
-          dshHome: validationHome,
-        }),
-      );
-      if (!report.ok) {
-        const count = report.violations.length;
-        console.error(`hub: DSH_ASSERT_FAILED: ${count} violation${count === 1 ? "" : "s"}`);
-        for (const violation of report.violations) console.error(violationLine(violation));
-        exit(1);
-        return 1;
-      }
-    } finally {
-      rmSync(validationHome, { recursive: true, force: true });
+    // 5: a fresh isolated home per start, never the managed one. Cleanup finishes before any exit,
+    // because production's `process.exit` would not come back through a `finally`.
+    const report = await assertOnFreshHome(options.assert ?? assertDsh, installed.runtime.executable);
+    if (!report.ok) {
+      const count = report.violations.length;
+      console.error(`hub: DSH_ASSERT_FAILED: ${count} violation${count === 1 ? "" : "s"}`);
+      for (const violation of report.violations) console.error(violationLine(violation));
+      exit(1);
+      return 1;
     }
   }
 

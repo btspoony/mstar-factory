@@ -1,7 +1,17 @@
-import { mkdirSync, mkdtempSync, readdirSync, rmSync, statSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import { createServer, type Server } from "node:net";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { openLeaseDb, type LeaseDb } from "@mstar-factory/node";
 import type { GuardReport } from "./dsh/guard.js";
@@ -254,7 +264,7 @@ describe("hub serveMain", () => {
     expect(calls).toEqual(["resolveHome", "openHome"]);
   });
 
-  it("prints one redacted line per assert violation and never starts", async () => {
+  it("prints exactly one redacted line per assert violation, even with multiline messages", async () => {
     const calls: string[] = [];
     const exits: number[] = [];
     const error = vi.spyOn(console, "error").mockImplementation(() => undefined);
@@ -263,8 +273,14 @@ describe("hub serveMain", () => {
       version: null,
       profiles: [],
       violations: [
-        { kind: "launch", stage: "version", code: "BAD_OUTPUT", message: "failed sk-live-abcdefghijklmnopqrstuvwx" },
+        {
+          kind: "launch",
+          stage: "version",
+          code: "BAD_OUTPUT",
+          message: "failed sk-live-abcdefghijklmnopqrstuvwx\ndsh stderr: second line\r\nthird",
+        },
         { kind: "version", expected: "0.2.3-alpha.3", found: null },
+        { kind: "boundary", profile: "console", rule: "provider-key", message: "first line\nsecond line" },
       ],
     };
 
@@ -283,11 +299,82 @@ describe("hub serveMain", () => {
     expect(code).toBe(1);
     expect(exits).toEqual([1]);
     expect(calls).toEqual(["resolveHome", "openHome", "install", "assert"]);
-    expect(error.mock.calls.length).toBe(3);
-    const stderr = error.mock.calls.map((call) => String(call[0])).join("\n");
-    expect(stderr).toContain("DSH_ASSERT_FAILED");
-    expect(stderr).toContain("version  expected 0.2.3-alpha.3 found -");
-    expect(stderr).not.toContain("sk-live");
+    expect(error.mock.calls.length).toBe(4);
+    const lines = error.mock.calls.map((call) => String(call[0]));
+    expect(lines.some((line) => line.includes("DSH_ASSERT_FAILED"))).toBe(true);
+    expect(lines).toContain("version  expected 0.2.3-alpha.3 found -");
+    for (const line of lines) {
+      expect(line).not.toMatch(/[\r\n]/);
+      expect(line).not.toMatch(/sk-[A-Za-z0-9_-]{16,}/);
+    }
+    expect(lines.join("\n")).toContain("dsh stderr: second line");
+  });
+
+  it("removes the validation home before the real exit terminates the process", () => {
+    const work = mkdtempSync(join(tmpdir(), "mstar-serve-exit-"));
+    dirs.push(work);
+    const childTmp = join(work, "tmp");
+    mkdirSync(childTmp);
+    const marker = join(work, "home");
+    const script = join(work, "child.mjs");
+    const serveUrl = new URL("./serve.ts", import.meta.url).href;
+    writeFileSync(
+      script,
+      `
+import { writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { serveMain } from ${JSON.stringify(serveUrl)};
+
+const home = {
+  identity: { path: "/managed", dev: 1, ino: 2 },
+  handle: { identity: { path: "/managed", dev: 1, ino: 2 }, fd: 3, close: () => undefined },
+  verify: () => undefined,
+  close: () => undefined,
+};
+
+await serveMain({
+  assertRuntime: true,
+  env: {
+    MSTAR_HUB_STATE_DIR: process.env.MSTAR_HUB_STATE_DIR,
+    MSTAR_DSH_HOME: "/managed",
+  },
+  resolveHome: () => ({ ok: true, path: "/managed", ownership: "absent" }),
+  openHome: () => home,
+  install: async () => ({
+    ok: true,
+    status: "installed",
+    runtime: { executable: "/managed/runtime/bin.js", version: "0.2.3-alpha.3" },
+  }),
+  assert: async (target) => {
+    writeFileSync(join(target.dshHome, "guard-output.txt"), "guard");
+    writeFileSync(process.env.MSTAR_TEST_HOME_MARKER, target.dshHome);
+    return { ok: false, version: null, profiles: [], violations: [] };
+  },
+});
+
+// Reaching this line means the real exit did not fire.
+process.exit(9);
+`,
+    );
+
+    const result = spawnSync(process.execPath, [script], {
+      encoding: "utf8",
+      timeout: 30_000,
+      env: {
+        ...process.env,
+        TMPDIR: childTmp,
+        MSTAR_HUB_STATE_DIR: join(work, "state"),
+        MSTAR_TEST_HOME_MARKER: marker,
+      },
+    });
+
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain("DSH_ASSERT_FAILED");
+    // The child asserted against this isolated home, and it is gone after the non-returning exit.
+    const created = readFileSync(marker, "utf8");
+    expect(dirname(created)).toBe(childTmp);
+    expect(existsSync(created)).toBe(false);
+    expect(readdirSync(childTmp).filter((entry) => entry.startsWith("mstar-dsh-assert-"))).toEqual([]);
   });
 
   it("starts the listener, prints the ready line and returns 0", async () => {
