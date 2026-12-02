@@ -46,6 +46,7 @@ import {
   GENERATION_FILES,
   homeIdentity,
   materializeConsoleProfile,
+  openHome,
   parseGenerationFiles,
   PROFILE_PATCHES,
   publishCandidate,
@@ -53,9 +54,11 @@ import {
   removeRoot,
   resolveEvidenceDir,
   snapshotText,
+  verifyHomePath,
   writeAtomic,
   writePublishBlock,
   type Generation,
+  type HomeHandle,
   type SnapshotGeneration,
 } from "./snapshot.ts";
 import { normalizeDump, serializeTree, type NormalizedTree } from "./yaml.ts";
@@ -183,6 +186,7 @@ let activeChild: TreeChild | null = null;
 let generation: Generation | null = null;
 let home = "";
 let osHome = "";
+let homeHandle: HomeHandle | undefined;
 
 const onSignal = (signal: NodeJS.Signals): void => {
   interrupted = signal;
@@ -816,6 +820,10 @@ async function main(): Promise<void> {
   console.log(`phase0: ${executable} via ${nodeBin}`);
   console.log(`phase0: isolated root ${runRoot}`);
   const approvedHome = homeIdentity(home);
+  // Held from before the version stage through materialization: the console copy runs in a child
+  // bound to this directory, and the open fd keeps its inode from being reused by a replacement.
+  const handle = openHome(approvedHome);
+  homeHandle = handle;
 
   // --- Prerequisite gate (must-test 1): the exact executable version; the Node range was checked
   // before any dsh process. A mismatch stops here: no fixture, no dump, no turn, and tests 2-7 stop.
@@ -836,7 +844,9 @@ async function main(): Promise<void> {
   if (gateFailed) return;
 
   // --- Test 2 and the inputs of 3/4/6: materialize the normative inputs, dump each profile twice --
-  await materializeConsoleProfile(home, approvedHome);
+  await materializeConsoleProfile(handle);
+  // The name must still resolve to the directory the copy went into.
+  verifyHomePath(handle.identity);
   consoleFixtureEngines = readFixtureEngines(home);
   for (const profile of PROFILE_IDS) {
     const dump = await dumpProfile(profile);
@@ -1103,6 +1113,7 @@ try {
 } catch (error) {
   stops.push(`exception:${error instanceof Error ? error.message : String(error)}`);
 } finally {
+  homeHandle?.close();
   if (root !== undefined) {
     const removal = removeRoot(root);
     if (!removal.ok) cleanup = { ok: false, cause: removal.cause };

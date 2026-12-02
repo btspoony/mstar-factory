@@ -1,9 +1,26 @@
-import { cp } from "node:fs/promises";
+import { execFile } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
-import { closeSync, existsSync, linkSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import {
+  closeSync,
+  constants,
+  existsSync,
+  fstatSync,
+  linkSync,
+  lstatSync,
+  mkdirSync,
+  openSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  renameSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import { userInfo } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
 import { rowsOf } from "./compare.ts";
 import { DSH_PIN, PROFILE_IDS, type DshTarget, type ProfileId, type RunDsh } from "./pin.ts";
 import { normalizeDump, serializeTree, type NormalizedTree } from "./yaml.ts";
@@ -152,12 +169,27 @@ export function containedDestinations(dshHome: string, ...paths: readonly string
   return { ok: true };
 }
 
-/** The approved root identity: canonical path plus the device/inode the guard checked. */
+/** The filesystem identity of an approved home, read once: its canonical path and that directory. */
 export interface HomeIdentity {
   readonly path: string;
   readonly dev: number;
   readonly ino: number;
 }
+
+/**
+ * An approval bound to an open directory. The fd keeps the inode allocated, so a replacement cannot
+ * inherit its device/inode while the handle is open; every write that follows is made by a child
+ * whose cwd is this directory, never by a path this process resolves again.
+ */
+export interface HomeHandle {
+  readonly identity: HomeIdentity;
+  readonly fd: number;
+  /** Idempotent: a second close is a no-op, so one `finally` can own the lifetime. */
+  close(): void;
+}
+
+/** POSIX flags; a platform that omits one falls back to the fstat comparison for the same facts. */
+const HOME_OPEN_FLAGS: number = constants.O_RDONLY | (constants.O_DIRECTORY ?? 0) | (constants.O_NOFOLLOW ?? 0);
 
 /** Captures a home's identity; an unresolvable or non-directory root is refused. */
 export function homeIdentity(path: string): HomeIdentity {
@@ -177,51 +209,92 @@ export function homeIdentity(path: string): HomeIdentity {
   return { path: canonical, dev: stats.dev, ino: stats.ino };
 }
 
-function verifyHome(approved: HomeIdentity): void {
-  let current: HomeIdentity;
+/**
+ * The approved path must still canonicalize to itself and name the approved directory. A rename, a
+ * symlink alias or a re-created directory at that name is HOME_CHANGED, whatever the device/inode say.
+ */
+export function verifyHomePath(approved: HomeIdentity): void {
+  let canonical: string;
+  let stats;
   try {
-    current = homeIdentity(approved.path);
+    canonical = realpathSync(approved.path);
+    stats = statSync(canonical);
   } catch {
     throw new TargetInvalidError(`TARGET_INVALID: HOME_CHANGED: ${approved.path}`);
   }
-  if (current.path !== approved.path || current.dev !== approved.dev || current.ino !== approved.ino) {
+  if (canonical !== approved.path || !stats.isDirectory() || stats.dev !== approved.dev || stats.ino !== approved.ino) {
     throw new TargetInvalidError(`TARGET_INVALID: HOME_CHANGED: ${approved.path}`);
   }
 }
 
-/**
- * Copies the console profile and its local plug-in fixture into the approved home. The root identity
- * is re-checked before the copy and before the generated write, so a replaced directory at the same
- * pathname is refused instead of redirecting the guard-owned copy.
- */
-export async function materializeConsoleProfile(dshHome: string, approved: HomeIdentity): Promise<void> {
-  verifyHome(approved);
-  const requested = homeIdentity(dshHome);
-  if (requested.path !== approved.path || requested.dev !== approved.dev || requested.ino !== approved.ino) {
-    throw new TargetInvalidError(`TARGET_INVALID: HOME_CHANGED: ${dshHome}`);
-  }
-  const home = approved.path;
-  const profile = join(home, "profiles", "factory-console");
-  const signin = join(profile, "signin");
-  const destination = containedDestinations(home, join(home, "profiles"), profile, signin);
-  if (!destination.ok) {
-    throw new TargetInvalidError(
-      `TARGET_INVALID: PROFILE_DESTINATION_OUTSIDE_HOME: ${destination.path} resolves to ${destination.canonical}`,
-    );
+/** Opens the approved directory and pins it: a symlink, an alias or a different directory at the path is HOME_CHANGED. */
+export function openHome(approved: HomeIdentity): HomeHandle {
+  verifyHomePath(approved);
+  let fd: number;
+  try {
+    fd = openSync(approved.path, HOME_OPEN_FLAGS);
+  } catch {
+    throw new TargetInvalidError(`TARGET_INVALID: HOME_CHANGED: ${approved.path}`);
   }
   try {
-    await cp(join(HERE, "profiles", "factory-console"), profile, { recursive: true });
-    await cp(join(HERE, "profiles", "factory-console-signin"), signin, { recursive: true });
-    // The root must still be the approved one before the generated write lands.
-    verifyHome(approved);
-    const file = join(signin, "package.json");
-    const document = JSON.parse(readFileSync(file, "utf8")) as { engines?: Record<string, unknown> };
-    document.engines = { ...document.engines, dsh: DSH_PIN.version };
-    writeAtomic(signin, "package.json", `${JSON.stringify(document, null, 2)}\n`);
+    const stats = fstatSync(fd);
+    if (!stats.isDirectory() || stats.dev !== approved.dev || stats.ino !== approved.ino) {
+      throw new TargetInvalidError(`TARGET_INVALID: HOME_CHANGED: ${approved.path}`);
+    }
   } catch (error) {
-    if (error instanceof TargetInvalidError) throw error;
-    throw new TargetInvalidError(`TARGET_INVALID: cannot materialize the console profile: ${causeOf(error)}`);
+    closeSync(fd);
+    throw error instanceof TargetInvalidError ? error : new TargetInvalidError(`TARGET_INVALID: HOME_CHANGED: ${approved.path}`);
   }
+  let open = true;
+  return {
+    identity: approved,
+    fd,
+    close: () => {
+      if (!open) return;
+      open = false;
+      closeSync(fd);
+    },
+  };
+}
+
+/** The child that performs the copy; plain .mjs so no build step stands between it and the guard. */
+const MATERIALIZER = join(HERE, "materialize-console.mjs");
+const runMaterializer = promisify(execFile);
+
+/** The refusals the child reports; anything else is a materializer failure. */
+const MATERIALIZE_REFUSAL = /^(HOME_CHANGED|HOME_BUSY|PROFILE_DESTINATION_OUTSIDE_HOME|PROFILE_DESTINATION_CONFLICT): /;
+
+/**
+ * Materializes the console profile through a child whose cwd is the approved directory. This
+ * process writes nothing: the child re-opens `.`, refuses unless it is the approved inode, takes an
+ * owner lock for the whole copy and syncs idempotently, so a replacement cannot receive a write and
+ * two runs cannot overwrite each other.
+ */
+export async function materializeConsoleProfile(home: HomeHandle): Promise<void> {
+  const args = [
+    MATERIALIZER,
+    join(HERE, "profiles"),
+    DSH_PIN.version,
+    String(home.identity.dev),
+    String(home.identity.ino),
+    home.identity.path,
+  ];
+  try {
+    await runMaterializer(process.execPath, args, {
+      cwd: home.identity.path,
+      env: { DSH_HOME: home.identity.path, DSH_TELEMETRY_DISABLED: "1" },
+      maxBuffer: 64 * 1024,
+    });
+  } catch (error) {
+    const stderr = error !== null && typeof error === "object" && "stderr" in error && typeof error.stderr === "string" ? error.stderr : "";
+    const line = (stderr.split("\n")[0] ?? "").trim();
+    throw new TargetInvalidError(
+      `TARGET_INVALID: ${MATERIALIZE_REFUSAL.test(line) ? line : `MATERIALIZE_FAILED: ${line.length === 0 ? causeOf(error) : line}`}`,
+    );
+  }
+  // The name must still resolve to the directory the child wrote into: a rename or a replacement
+  // that happened while the child ran is refused, not accepted.
+  verifyHomePath(home.identity);
 }
 
 /** The frozen snapshot document for one profile, as JSON text. */
@@ -654,6 +727,8 @@ function writeFileAtomic(file: string, content: string): void {
       closeSync(fd);
     }
     renameSync(temp, file);
+    // The rename consumed our temp; anything at that pathname now belongs to another writer.
+    created = false;
   } finally {
     // Only a file this call created is removed; a pre-existing entry is left for the caller to refuse.
     if (created) rmSync(temp, { force: true });

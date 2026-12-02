@@ -1,5 +1,6 @@
+import { spawn, type ChildProcess } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync, type Stats } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -34,8 +35,26 @@ function directory(prefix: string): string {
   return dir;
 }
 
-afterEach(() => {
-  for (const dir of created.splice(0)) rmSync(dir, { recursive: true, force: true });
+/**
+ * Materializer children still running. The runner hook owns them, because a timed-out body never
+ * reaches its own `finally` and the directories below are removed right after this hook.
+ */
+const materializers = new Set<MaterializerRun>();
+/** Checks that need the hook's teardown first; the hook throws their failures. */
+const afterTeardown: (() => void)[] = [];
+
+afterEach(async () => {
+  // Kill and await every child before the directories disappear: a survivor must not write into a
+  // home this hook has already removed.
+  for (const run of materializers) await stopMaterializer(run);
+  try {
+    // The queued checks run while the homes still exist, so "no write after teardown" is observable
+    // rather than inferred from a directory this hook has already deleted.
+    for (const check of afterTeardown.splice(0)) check();
+  } finally {
+    // A throwing check must not strand the directories: removal runs on every path.
+    for (const dir of created.splice(0)) rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 function target(overrides: Partial<DshTarget> = {}, home = directory("dsh-guard-")): DshTarget {
@@ -436,6 +455,7 @@ describe("assertDsh", () => {
 
     const report = await assertDsh(target({}, home), { profiles: ["console"], run });
 
+    // Same inode, different canonical path: the approved name no longer resolves to it.
     expect(report.violations).toEqual([
       {
         kind: "launch",
@@ -446,6 +466,38 @@ describe("assertDsh", () => {
       },
     ]);
     expect(existsSync(join(moved, "profiles"))).toBe(false);
+  });
+
+  it("refuses a replacement interleaved after the child bound the approved directory", async () => {
+    const home = directory("dsh-guard-");
+    const run: RunDsh = async (stage) => (stage === "version" ? `${DSH_PIN.version}\n` : JSON.stringify(committedTree("console")));
+    let copied = false;
+
+    const report = await assertDsh(target({}, home), {
+      profiles: ["console"],
+      run,
+      // The child binds the approved directory, copies and exits; the name is replaced after that
+      // bind and before the guard's post-check. Everything the child wrote stayed on the held inode.
+      materialize: async (handle) => {
+        await snapshot.materializeConsoleProfile(handle);
+        copied = existsSync(join(home, "profiles", "factory-console", "package.json"));
+        rmSync(home, { recursive: true, force: true });
+        mkdirSync(home);
+      },
+    });
+
+    expect(copied).toBe(true);
+    expect(report.violations).toEqual([
+      {
+        kind: "launch",
+        stage: "dump",
+        profile: "console",
+        code: "TARGET_INVALID",
+        message: expect.stringContaining("HOME_CHANGED"),
+      },
+    ]);
+    // The replacement target received nothing.
+    expect(readdirSync(home)).toEqual([]);
   });
 
   it("refuses a console copy after the approved home is replaced", async () => {
@@ -471,6 +523,103 @@ describe("assertDsh", () => {
       },
     ]);
     expect(existsSync(join(home, "profiles"))).toBe(false);
+  });
+
+  it("refuses a same-device, same-inode, same-creation-time replacement", async () => {
+    const home = directory("dsh-guard-");
+    const canonicalHome = realpathSync(home);
+    const approved = statSync(canonicalHome);
+    // Reads made after the replacement report exactly the approved tuple, including its creation
+    // time: the stat comparison alone would accept this directory. Only the held fd can refuse it.
+    let replaced = false;
+    const run: RunDsh = async (stage) => {
+      if (stage === "version") {
+        rmSync(home, { recursive: true, force: true });
+        mkdirSync(home);
+        replaced = true;
+        return `${DSH_PIN.version}\n`;
+      }
+      return JSON.stringify(committedTree("console"));
+    };
+
+    vi.resetModules();
+    vi.doMock("node:fs", async (importOriginal) => {
+      const actual = await importOriginal<typeof import("node:fs")>();
+      const stat = ((path: string, options?: unknown) => {
+        const stats = actual.statSync(path, options as never) as Stats;
+        if (path !== canonicalHome || !replaced) return stats;
+        return new Proxy(stats, {
+          get: (target, property, receiver) =>
+            property === "dev"
+              ? approved.dev
+              : property === "ino"
+                ? approved.ino
+                : property === "birthtimeMs"
+                  ? approved.birthtimeMs
+                  : Reflect.get(target, property, receiver),
+        });
+      }) as unknown as typeof actual.statSync;
+      return { ...actual, statSync: stat };
+    });
+    try {
+      const guard = await import("./guard.ts");
+      const report = await guard.assertDsh(target({}, home), { profiles: ["console"], run });
+
+      expect(report.violations).toEqual([
+        {
+          kind: "launch",
+          stage: "dump",
+          profile: "console",
+          code: "TARGET_INVALID",
+          message: expect.stringContaining("HOME_CHANGED"),
+        },
+      ]);
+      expect(existsSync(join(home, "profiles"))).toBe(false);
+    } finally {
+      vi.doUnmock("node:fs");
+      vi.resetModules();
+    }
+  });
+
+  it("closes the approved handle on success and on a failed stage", async () => {
+    const closures: number[] = [];
+    const open = (approved: snapshot.HomeIdentity): snapshot.HomeHandle => {
+      closures.push(0);
+      return {
+        identity: approved,
+        fd: -1,
+        close: () => {
+          closures[closures.length - 1] = (closures[closures.length - 1] ?? 0) + 1;
+        },
+      };
+    };
+
+    const failed = await assertDsh(target(), {
+      profiles: ["headless"],
+      open,
+      run: async () => {
+        throw new DshRunError("EXIT_NONZERO", "EXIT_NONZERO: boom");
+      },
+    });
+    const passed = await assertDsh(target(), { profiles: ["headless"], open, run: fakeRun([]) });
+
+    expect(failed.ok).toBe(false);
+    expect(passed.ok).toBe(true);
+    expect(closures).toEqual([1, 1]);
+  });
+
+  it("reports a home that cannot be pinned as TARGET_INVALID", async () => {
+    const report = await assertDsh(target(), {
+      profiles: ["headless"],
+      run: fakeRun([]),
+      open: () => {
+        throw new snapshot.TargetInvalidError("TARGET_INVALID: HOME_CHANGED: gone");
+      },
+    });
+
+    expect(report.violations).toEqual([
+      { kind: "launch", stage: "version", code: "TARGET_INVALID", message: "TARGET_INVALID: HOME_CHANGED: gone" },
+    ]);
   });
 
   it("reports a failed console copy as TARGET_INVALID while the other profiles still dump", async () => {
@@ -995,6 +1144,27 @@ describe("production run", () => {
     expect(runError(error).message).toContain("64 MiB");
   });
 
+  it("bounds non-ASCII output by the bytes it wrote, not its UTF-16 length", async () => {
+    // 33 Mi characters is under the bound read as text; the same output is 66 MiB on the wire.
+    const error = await rejection(
+      productionRun(script('process.stdout.write("é".repeat(33 * 1024 * 1024));'), { version: 30_000, dump: 30_000 })("version", ["--version"]),
+    );
+
+    expect(runError(error).code).toBe("BAD_OUTPUT");
+    expect(runError(error).message).toContain("64 MiB");
+  });
+
+  it("decodes a character split across two chunks once", async () => {
+    // The chunk boundary is a real pipe write from another process: fake timers cannot split it.
+    const target = script(`
+const tick = Buffer.from("✓");
+process.stdout.write(tick.subarray(0, 1));
+setTimeout(() => process.stdout.write(tick.subarray(1)), 50);
+`);
+
+    expect(await stdoutOf(productionRun(target)("version", ["--version"]))).toBe("✓");
+  });
+
   it("reaps a descendant that outlives its leader", async () => {
     const home = directory("dsh-run-");
     const executable = join(home, "child.js");
@@ -1075,4 +1245,154 @@ describe("snapshots lock", () => {
     // The foreign lock survives; the isolated lock root is removed in afterAll, after this assertion.
     expect(existsSync(lock)).toBe(true);
   });
+});
+
+
+interface MaterializerRun {
+  readonly child: ChildProcess;
+  /** Settles once the child is gone and reaped: `close`, not `exit`. */
+  readonly closed: Promise<number | null>;
+  stderr(): string;
+}
+
+/** Spawns the materializer against `approved`, with the test-only rendezvous armed. */
+function startMaterializer(approved: snapshot.HomeIdentity, hook: string): MaterializerRun {
+  const child = spawn(
+    process.execPath,
+    [
+      join(MODULE_DIR, "materialize-console.mjs"),
+      join(MODULE_DIR, "profiles"),
+      DSH_PIN.version,
+      String(approved.dev),
+      String(approved.ino),
+      approved.path,
+    ],
+    { cwd: approved.path, env: { NODE_ENV: "test", MSTAR_MATERIALIZE_HOOK: hook }, stdio: ["ignore", "ignore", "pipe"] },
+  );
+  let stderr = "";
+  child.stderr.on("data", (chunk: Buffer) => {
+    stderr += chunk.toString("utf8");
+  });
+  const run: MaterializerRun = {
+    child,
+    closed: new Promise<number | null>((resolve) => {
+      child.once("close", (code) => resolve(code));
+      child.once("error", () => resolve(null));
+    }),
+    stderr: () => stderr,
+  };
+  // Registered before anything is awaited, so the runner hook can stop it even when the body times out.
+  materializers.add(run);
+  child.once("close", () => materializers.delete(run));
+  return run;
+}
+
+/**
+ * Idempotent teardown shared by the body `finally` and the runner hook: a live child is killed and
+ * awaited, so nothing it owns can run after the suite removes its directories. A paused child is
+ * killed rather than released, because releasing it would let it copy into a home already gone.
+ */
+async function stopMaterializer(run: MaterializerRun): Promise<void> {
+  if (run.child.exitCode === null && run.child.signalCode === null) run.child.kill("SIGKILL");
+  await run.closed;
+}
+
+/** Polls for a file another process writes; only a real clock crosses the process boundary. */
+async function waitForFile(path: string): Promise<void> {
+  const deadline = Date.now() + 10_000;
+  while (!existsSync(path)) {
+    if (Date.now() >= deadline) throw new Error(`timed out waiting for ${path}`);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+}
+
+function alive(pid: number | undefined): boolean {
+  if (pid === undefined) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+describe("console materializer", () => {
+  it(
+    "keeps the copy on the held inode when the approved path is replaced mid-copy",
+    async () => {
+      const home = directory("dsh-guard-");
+      const hook = directory("dsh-hook-");
+      const moved = join(directory("dsh-moved-"), "home");
+      const run = startMaterializer(snapshot.homeIdentity(home), hook);
+      try {
+        // The child has bound the approved directory and taken its lock; move that directory aside
+        // and install an empty replacement at the approved pathname before the fixture copy begins.
+        await waitForFile(join(hook, "bound"));
+        renameSync(home, moved);
+        mkdirSync(home);
+        writeFileSync(join(hook, "bound.resume"), "");
+
+        expect(await run.closed).not.toBe(0);
+        expect(run.stderr().split("\n")[0]).toContain("HOME_CHANGED");
+        // The copy followed the held inode; the replacement name never received a write.
+        expect(existsSync(join(moved, "profiles", "factory-console", "package.json"))).toBe(true);
+        expect(readdirSync(home)).toEqual([]);
+        // The refused run released its own lock on the way out.
+        expect(existsSync(join(moved, ".guard-materialize.lock"))).toBe(false);
+      } finally {
+        await stopMaterializer(run);
+      }
+    },
+    // Longer than the child's 10 s rendezvous deadline plus shutdown, so a stuck hook is reported
+    // as the child's refusal, never as a bare test timeout.
+    20_000,
+  );
+
+  it(
+    "kills and awaits a paused child when the test body fails",
+    async () => {
+      const home = directory("dsh-guard-");
+      const hook = directory("dsh-hook-");
+      const run = startMaterializer(snapshot.homeIdentity(home), hook);
+      let failure: Error | undefined;
+      try {
+        await waitForFile(join(hook, "bound"));
+        throw new Error("body failed before the copy");
+      } catch (error) {
+        failure = error instanceof Error ? error : new Error(String(error));
+      } finally {
+        await stopMaterializer(run);
+      }
+
+      expect(failure?.message).toBe("body failed before the copy");
+      // The child is gone before this test returns, so nothing can write after the suite removes
+      // its directories.
+      expect(run.child.exitCode !== null || run.child.signalCode !== null).toBe(true);
+      expect(alive(run.child.pid)).toBe(false);
+      expect(existsSync(join(home, "profiles"))).toBe(false);
+    },
+    20_000,
+  );
+
+  it(
+    "leaves a paused child for the runner hook to kill and await",
+    async () => {
+      const home = directory("dsh-guard-");
+      const hook = directory("dsh-hook-");
+      const run = startMaterializer(snapshot.homeIdentity(home), hook);
+      // No release and no body teardown: this child is the runner hook's responsibility, as it would
+      // be for a body the runner times out.
+      await waitForFile(join(hook, "bound"));
+      expect(alive(run.child.pid)).toBe(true);
+      afterTeardown.push(() => {
+        // Runs after the hook stopped the child and before it removes the home, so an absent
+        // `profiles` is evidence the child wrote nothing after its bind, not a deleted directory.
+        expect(alive(run.child.pid)).toBe(false);
+        expect(run.child.exitCode !== null || run.child.signalCode !== null).toBe(true);
+        expect(existsSync(home)).toBe(true);
+        expect(existsSync(join(home, "profiles"))).toBe(false);
+      });
+    },
+    20_000,
+  );
 });

@@ -91,7 +91,8 @@ export function createCapture(limit: number): Capture {
       if (LEAK.test(state.tail + chunk)) leaked = true;
       state.tail = `${state.tail}${chunk}`.slice(-SHAPE_OVERLAP);
       if (state.trimmed) return;
-      if (state.text.length < limit) state.text += chunk;
+      const room = limit - state.text.length;
+      if (room > 0) state.text += chunk.slice(0, room);
       if (state.text.length >= limit) {
         // Retention stops here, so the evidence now ends mid-stream: drop the fragment a later,
         // unretained chunk could complete. Applied now, not on detection, so it holds even when no
@@ -394,6 +395,7 @@ async function settledWithin(settled: Promise<unknown>, ms: number): Promise<boo
 /** What `reap` needs from one tracked child; a real `ChildProcess` fits it. */
 export interface Reapable {
   readonly child: {
+    readonly pid?: number | undefined;
     readonly exitCode: number | null;
     readonly signalCode: NodeJS.Signals | null;
     kill(signal: NodeJS.Signals): boolean;
@@ -442,6 +444,21 @@ export async function reap(
 }
 
 /**
+ * The leak diagnostic. A process the hook still had to kill and a pipe that never closed after its
+ * process exited are different facts, and only the first is "still running".
+ */
+export function leakDiagnostic(outcome: ReapOutcome): string {
+  const pids = (entries: readonly Reapable[]): string => entries.map((entry) => String(entry.child.pid ?? "unknown")).join(", ");
+  const killed = pids(outcome.killed);
+  const undrained = pids(outcome.leaked.filter((entry) => !outcome.killed.includes(entry)));
+  const parts = [
+    ...(killed === "" ? [] : [`still running after the test: ${killed}`]),
+    ...(undrained === "" ? [] : [`exited without closing its pipes: ${undrained}`]),
+  ];
+  return parts.length === 0 ? "" : `hub process(es) ${parts.join("; ")}`;
+}
+
+/**
  * The file's `afterEach`: a child the test asked to stop gets `STOP_GRACE_MS` to exit; anything
  * still running is a leak — killed, awaited, and failed. Killing here rather than awaiting an
  * unbounded exit is what keeps a stuck Hub from hanging the hook with its root still on disk.
@@ -452,12 +469,9 @@ export async function cleanupHubs(context: TestContext): Promise<void> {
   // The same bounded, close-based teardown as the CLI deadline: an exit code is not drain proof.
   // A child this hook had to kill was not stopped by its test, so it is still a leak to report.
   const teardown = await reap(started);
-  const reported = new Set<Reapable>([...teardown.killed, ...teardown.leaked]);
-  if (context.task.result?.state === "fail" || reported.size > 0) {
+  const diagnostic = leakDiagnostic(teardown);
+  if (context.task.result?.state === "fail" || diagnostic !== "") {
     for (const hub of started) console.error(`--- hub ${hub.child.pid} ---\n${hub.output()}`);
   }
-  if (reported.size > 0) {
-    const pids = started.filter((hub) => reported.has(hub)).map((hub) => hub.child.pid).join(", ");
-    throw new Error(`hub process(es) still running after the test: ${pids}`);
-  }
+  if (diagnostic !== "") throw new Error(diagnostic);
 }

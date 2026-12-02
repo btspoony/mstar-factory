@@ -16,7 +16,7 @@ tags:
   - isolation
   - process-supervision
   - redaction
-last_updated: 2026-12-01
+last_updated: 2026-12-02
 related_components:
   - packages/hub/src/dsh/guard.ts
   - packages/hub/src/dsh/phase0.ts
@@ -34,7 +34,7 @@ The guard accepts an explicit dsh executable and an isolated `DSH_HOME`, then va
 
 1. **Separate the account home from process environment.** Use `os.userInfo().homedir` for the stable account identity. `HOME` is process-local and can move the refusal boundary. Keep the one deliberate lock-root write under the account home explicit and redirectable through an absolute `MSTAR_LOCK_DIR`.
 2. **Canonicalize once, then reuse the result.** Evidence validation, locking, marker writes, cleanup and reporting must use the same resolved directory. Refuse relative paths, parent components, final symlinks and existing entries that cannot resolve before any mutation.
-3. **Approve a filesystem tuple, not a pathname.** A console home is approved by canonical path plus device/inode. Recheck the tuple before copy and before generated writes; a same-inode rename can otherwise move the approved directory while the old pathname becomes an alias.
+3. **Bind writes to the approved object under its approved name.** Approve a home by canonical path and directory identity, then open it once and hold the descriptor for the whole run: a held directory cannot be freed, so no replacement can inherit its device and inode, and no timestamp is part of the guarantee. Make every guard-owned write from a child whose cwd is that directory, and have the child verify two separate facts: `fstat(".")` must report the approved device and inode, and the approved **path** must still name that directory — `statSync(approvedPath)` reporting the approved device and inode, and `realpathSync(approvedPath)` still equal to the approved canonical path. Do not use `realpath(".")` as the name check: on APFS the cwd of a renamed directory can keep reporting its old name, so that check misses the replacement it is meant to catch. A rename that keeps the inode is `HOME_CHANGED` because the approved name no longer resolves to it, as is a replacement at the name. Recheck identity and name after the copy. Portable Node has no `openat`/`renameat`: the held root and the child's bound cwd are verified, but each descendant component (`profiles`, `factory-console`, `signin`) is checked by name and then opened or renamed through that name, so an external mutation between the check and the use can replace a descendant with a symlink and redirect that write outside the home. The root cannot be redirected by a rename; a descendant can. Cooperating runs on one home are serialized by the owner lock, but the supported home is per-run and isolated, and a non-cooperating writer is outside the guarantee. Serialize the copy with an exclusive owner lock (a second run is `HOME_BUSY`) and sync idempotently — leave identical entries alone, and refuse differing or unrelated destination content instead of overwriting or deleting it.
 4. **Own named artifacts only.** Evidence reset removes the declared output names and nothing else. An incompatible owned entry type is a refusal, not a cleanup opportunity.
 5. **Validate before consuming.** Parse and baseline-check the exact candidate bytes before moving the evidence pair or replacing `snapshots/`. Publication must not reread unvalidated bytes after the gate.
 6. **Supervise process trees and fail closed on incomplete output.** Bound every probe and stage, terminate the process group, await exit and verify the group. If stdio must be force-closed, mark the output incomplete and reject it; never approve a valid prefix.
@@ -63,9 +63,11 @@ const report = JSON.stringify(redact(JSON.stringify(value)));
 ### After
 
 ```ts
-const current = homeIdentity(dshHome);
-if (current.path !== approved.path || current.dev !== approved.dev || current.ino !== approved.ino) {
-  throw new TargetInvalidError("HOME_CHANGED");
+const home = openHome(approved); // the fd pins the approved directory for the whole run
+try {
+  await materializeConsoleProfile(home); // child cwd = home; re-opens `.` and verifies it
+} finally {
+  home.close();
 }
 const result = await productionRun(...);
 if (result.outputForced) throw new DshRunError("BAD_OUTPUT", "output closed before EOF");

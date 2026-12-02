@@ -11,8 +11,11 @@ import {
   dumpArgs,
   loadGeneration,
   materializeConsoleProfile,
+  openHome,
   SnapshotGenerationError,
   TargetInvalidError,
+  verifyHomePath,
+  type HomeHandle,
   type HomeIdentity,
   type SnapshotGeneration,
 } from "./snapshot.ts";
@@ -52,6 +55,10 @@ export interface GuardReport {
 export interface GuardOptions {
   readonly profiles?: readonly ProfileId[];
   readonly run?: RunDsh;
+  /** Opens the approved directory; the seam a test uses to observe the handle lifetime. */
+  readonly open?: (approved: HomeIdentity) => HomeHandle;
+  /** Runs the console materialization; the seam a test uses to interleave a path change. */
+  readonly materialize?: (home: HomeHandle) => Promise<void>;
 }
 
 export interface RunTimeouts {
@@ -61,6 +68,16 @@ export interface RunTimeouts {
 
 /** A version probe has no reason to outlive 5 s, a config dump none to outlive 30 s. */
 export const RUN_TIMEOUT_MS: RunTimeouts = { version: 5_000, dump: 30_000 };
+
+/** Enough of a failed stage's stderr to explain it; metered in bytes, like the stdout bound. */
+const STDERR_LIMIT_BYTES = 8_192;
+
+/** Decodes the collected bytes once, so a character split across two chunks is still one character. */
+function decode(chunks: readonly Buffer[]): string {
+  const first = chunks[0];
+  if (first === undefined) return "";
+  return (chunks.length === 1 ? first : Buffer.concat(chunks)).toString("utf8");
+}
 
 /** A failed dsh child; `code` is what the guard reports as the violation code. */
 export class DshRunError extends Error {
@@ -104,20 +121,27 @@ export function productionRun(target: DshTarget, timeouts: RunTimeouts = RUN_TIM
       env: guardedEnv(target.dshHome),
       deadlineMs: timeouts[stage],
     });
-    let stdout = "";
-    let stderr = "";
+    const stdoutChunks: Buffer[] = [];
+    const stderrChunks: Buffer[] = [];
+    let stdoutBytes = 0;
+    let stderrBytes = 0;
     let oversized = false;
     child.stdout.on("data", (chunk: Buffer) => {
       if (oversized) return;
-      if (stdout.length + chunk.length > OUTPUT_LIMIT_BYTES) {
+      // The bound is on the bytes the child wrote, not on the UTF-16 length of what is kept.
+      stdoutBytes += chunk.length;
+      if (stdoutBytes > OUTPUT_LIMIT_BYTES) {
         oversized = true;
         terminateTree(child, "SIGKILL");
         return;
       }
-      stdout += chunk.toString("utf8");
+      stdoutChunks.push(chunk);
     });
     child.stderr.on("data", (chunk: Buffer) => {
-      if (stderr.length < 8_192) stderr += chunk.toString("utf8");
+      if (stderrBytes >= STDERR_LIMIT_BYTES) return;
+      const kept = chunk.subarray(0, STDERR_LIMIT_BYTES - stderrBytes);
+      stderrChunks.push(kept);
+      stderrBytes += kept.length;
     });
     const exit = await child.exited;
     let group = await awaitTreeGone(child.pid);
@@ -139,11 +163,12 @@ export function productionRun(target: DshTarget, timeouts: RunTimeouts = RUN_TIM
     }
     if (exit.signal !== null) throw new DshRunError("EXIT_NONZERO", `EXIT_NONZERO: signal ${exit.signal}`, descendants);
     if (exit.code !== 0) {
-      const tail = stderr.trim();
+      const tail = decode(stderrChunks).trim();
       throw new DshRunError("EXIT_NONZERO", `EXIT_NONZERO: ${tail.length === 0 ? `exit ${String(exit.code)}` : redact(tail)}`, descendants);
     }
     // A close that needed the bound may have discarded trailing output: never approve the prefix.
     if (child.outputForced) throw new DshRunError("BAD_OUTPUT", "BAD_OUTPUT: output closed before EOF", descendants);
+    const stdout = decode(stdoutChunks);
     return descendants === undefined ? { stdout } : { stdout, descendants };
   };
 }
@@ -152,13 +177,35 @@ export function productionRun(target: DshTarget, timeouts: RunTimeouts = RUN_TIM
  * Step order matters: an invalid target or copy destination, a locked or invalid generation, and an
  * invalid baseline start no process and no copy; a version that is not the complete exact pin runs
  * only `--version`; each profile dump is compared and checked against the one generation loaded here.
+ *
+ * The approved directory is opened and held from before the version stage: while that fd is open
+ * its inode cannot be freed and reused by a replacement, and the console copy is made by a child
+ * whose cwd is that directory. The handle is closed on every return and every throw.
  */
 export async function assertDsh(target: DshTarget, options: GuardOptions = {}): Promise<GuardReport> {
   const requested = options.profiles ?? PROFILE_IDS;
   const checked = checkTarget(target, accountHome, requested);
   if (!checked.ok) return redactReport(failed([checked.violation]));
-  const canonical = checked.target;
 
+  let home: HomeHandle;
+  try {
+    home = (options.open ?? openHome)(checked.approvedHome);
+  } catch (error) {
+    return redactReport(failed([launchViolation("version", error)]));
+  }
+  try {
+    return await assertApproved(requested, checked.target, home, options);
+  } finally {
+    home.close();
+  }
+}
+
+async function assertApproved(
+  requested: readonly ProfileId[],
+  canonical: DshTarget,
+  home: HomeHandle,
+  options: GuardOptions,
+): Promise<GuardReport> {
   let generation: SnapshotGeneration;
   try {
     generation = loadGeneration();
@@ -198,7 +245,12 @@ export async function assertDsh(target: DshTarget, options: GuardOptions = {}): 
     const before = violations.length;
     let descendants: "alive" | "unverified" | undefined;
     try {
-      if (id === "console") await materializeConsoleProfile(canonical.dshHome, checked.approvedHome);
+      if (id === "console") {
+        await (options.materialize ?? materializeConsoleProfile)(home);
+        // A seam can interleave a path change after the child bound the directory; the run refuses
+        // a name that no longer resolves to the approved inode instead of accepting the copy.
+        verifyHomePath(home.identity);
+      }
       const result = await run("dump", dumpArgs(id));
       if (typeof result !== "string") descendants = result.descendants;
       const dumped = normalizeDump(typeof result === "string" ? result : result.stdout, canonical.dshHome);
@@ -322,13 +374,13 @@ export function checkTarget(
   let homeStats: Stats;
   try {
     if (!existsSync(target.executable)) throw new Error(`executable ${target.executable} does not exist`);
-    if (!existsSync(target.dshHome) || !statSync(target.dshHome).isDirectory()) {
-      throw new Error(`dsh home ${target.dshHome} is not a directory`);
-    }
+    if (!existsSync(target.dshHome)) throw new Error(`dsh home ${target.dshHome} is not a directory`);
     executable = realpathSync(target.executable);
     dshHome = realpathSync(target.dshHome);
-    // The identity the console copy must still match later: a replacement at the pathname is refused.
+    // One resolution, and the tuple it produced is the approval: resolving the pathname again could
+    // follow a replacement into the real home.
     homeStats = statSync(dshHome);
+    if (!homeStats.isDirectory()) throw new Error(`dsh home ${target.dshHome} is not a directory`);
   } catch (error) {
     // Without canonical paths isolation cannot be established, so there is no lexical fallback.
     return refuse(error instanceof Error ? error.message : String(error));

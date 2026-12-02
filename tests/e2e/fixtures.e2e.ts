@@ -7,6 +7,7 @@ import {
   OUTPUT_LIMIT,
   cleanupHubs,
   createCapture,
+  leakDiagnostic,
   readinessPort,
   startHub,
 } from "./fixtures/process.js";
@@ -71,7 +72,7 @@ describe("fixtures", () => {
     expect(late.output().startsWith("noise")).toBe(true);
 
     // Noise alone is not a leak, and the evidence still reads.
-    const clean = createCapture(8);
+    const clean = createCapture(64);
     clean.push("stdout", "hub: listening on http://127.0.0.1:4270\n");
     expect(clean.leaksBearer()).toBe(false);
     expect(clean.output()).toContain("hub: listening");
@@ -95,6 +96,28 @@ describe("fixtures", () => {
     expect(atCap.leaksBearer()).toBe(true);
     expect(atCap.output().includes(token.slice(0, 42))).toBe(false);
     expect(atCap.output()).toContain("hub: listening");
+  });
+
+  it("keeps the evidence inside the declared limit when one chunk overruns it", () => {
+    const capped = createCapture(8);
+    capped.push("stdout", "hub: listening\n");
+
+    expect(capped.output().length).toBeLessThanOrEqual(8);
+    expect(capped.output()).toContain("hub:");
+  });
+
+  // The diagnostic names the fact: a process still running when the hook ran is not a pipe that
+  // outlived an already exited one.
+  it("tells a process it had to kill apart from a pipe that never closed", () => {
+    const exited = new Promise<void>(() => {});
+    const running = { child: { exitCode: null, signalCode: null, pid: 111, kill: () => true }, exited, stopping: false };
+    const undrained = { child: { exitCode: 0, signalCode: null, pid: 222, kill: () => true }, exited, stopping: false };
+
+    expect(leakDiagnostic({ killed: [running], leaked: [running, undrained] })).toBe(
+      "hub process(es) still running after the test: 111; exited without closing its pipes: 222",
+    );
+    expect(leakDiagnostic({ killed: [], leaked: [undrained] })).toBe("hub process(es) exited without closing its pipes: 222");
+    expect(leakDiagnostic({ killed: [], leaked: [] })).toBe("");
   });
 
   // QC1/QC2/QC3 F-001: setup cannot return a handle, so it must release the root itself.
