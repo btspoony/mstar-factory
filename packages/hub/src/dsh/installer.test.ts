@@ -71,7 +71,8 @@ describe("npmCliPath", () => {
     expect(npmCliPath()).toBe(expected);
   });
 
-  it("resolves a symlinked Node executable to its distribution", () => {
+  // The real-filesystem fixture assumes the POSIX npm layout; Windows creation also needs privileges.
+  it.skipIf(process.platform === "win32")("resolves a symlinked Node executable to its distribution", () => {
     mkdirSync(join(base, "dist", "bin"), { recursive: true });
     writeFileSync(join(base, "dist", "bin", "node"), "");
     symlinkSync(join(base, "dist", "bin", "node"), join(base, "node-link"));
