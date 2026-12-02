@@ -132,6 +132,14 @@ export interface RunningHub {
   readonly port: number;
 }
 
+/** Failure-path seams: the real call unless a test replaces it. */
+export interface ListenerSeams {
+  readonly openDb?: typeof openLeaseDb;
+  readonly generateToken?: typeof generateToken;
+  readonly startServer?: typeof startServer;
+  readonly publishToken?: typeof publishToken;
+}
+
 /**
  * Steps 6–7 of the startup sequence plus step 8's listener half: opens the lease DB, binds the
  * listener, publishes the token once it is bound, then prints the ready line. A failed step closes
@@ -140,16 +148,24 @@ export interface RunningHub {
 export async function startListener(
   state: { readonly dir: string },
   port: number,
+  seams?: ListenerSeams,
 ): Promise<RunningHub> {
-  const db = openLeaseDb(state.dir);
+  const db = (seams?.openDb ?? openLeaseDb)(state.dir);
 
   // A fresh bearer every start; revocation is a restart (A-21 § Risks). It stays in memory until
   // the listener has bound, so a start that fails leaves a running Hub's hub.token untouched.
-  const token = generateToken();
+  let token: string;
+  try {
+    token = (seams?.generateToken ?? generateToken)();
+  } catch (cause) {
+    // Nothing else was opened yet: the start leaves no listener, no token and no handle behind.
+    db.close();
+    throw cause;
+  }
 
   let server: ServerHandle;
   try {
-    server = await startServer({
+    server = await (seams?.startServer ?? startServer)({
       port,
       deps: { store: createStore(), bus: createBus(), db, token, slotCap: 4, ttlMs: 60_000 },
     });
@@ -160,7 +176,7 @@ export async function startListener(
   }
 
   try {
-    publishToken(state.dir, token);
+    (seams?.publishToken ?? publishToken)(state.dir, token);
   } catch (cause) {
     // A listening Hub whose token nobody can read is unreachable but alive; it stops instead.
     await server.close(true);
