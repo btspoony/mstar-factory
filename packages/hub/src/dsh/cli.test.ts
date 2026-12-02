@@ -397,8 +397,9 @@ describe("dshHomeCommand", () => {
     }
   });
 
-  it("closes before emitting success and reports a failed close as one error", async () => {
+  it("closes before emitting success and reports a failed close with its residue", async () => {
     const message = `DSH_HOME_UNWRITABLE: ${HOME_IDENTITY.path}: close refused`;
+    const residue = `${HOME_IDENTITY.path} (held descriptor): close refused`;
 
     for (const mode of [[], ["--json"]]) {
       const closed = { count: 0 };
@@ -418,9 +419,11 @@ describe("dshHomeCommand", () => {
       expect(code).toBe(1);
       expect(closed.count).toBe(1);
       if (mode.length > 0) {
-        expect(JSON.parse(text)).toEqual({ error: { code: "DSH_HOME_UNWRITABLE", message, details: {} } });
+        expect(JSON.parse(text)).toEqual({
+          error: { code: "DSH_HOME_UNWRITABLE", message, details: { cleanup: [residue] } },
+        });
       } else {
-        expect(text).toBe(`${message}\n`);
+        expect(text).toBe(`${message}\ncleanup: ${residue}\n`);
       }
     }
   });

@@ -271,7 +271,9 @@ export async function dshHomeCommand(
   } catch (error) {
     // Success is printed only once the pin is released; a failed close is one classified failure.
     const cause = error instanceof Error ? error.message : String(error);
-    return homeFailure(out, json, "DSH_HOME_UNWRITABLE", `DSH_HOME_UNWRITABLE: ${home.identity.path}: ${cause}`);
+    return homeFailure(out, json, "DSH_HOME_UNWRITABLE", `DSH_HOME_UNWRITABLE: ${home.identity.path}: ${cause}`, [
+      `${home.identity.path} (held descriptor): ${cause}`,
+    ]);
   }
   out(json ? `${JSON.stringify(home.identity)}\n` : `dsh home ${home.identity.path}\n`);
   return 0;
