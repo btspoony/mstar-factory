@@ -32,6 +32,9 @@ import {
 let base: string;
 let stateDir: string;
 
+/** Mode 0o000 does not deny a root process; report those cases as skipped, never as passed. */
+const isRoot = typeof process.getuid === "function" && process.getuid() === 0;
+
 /** The refusals must leave the controlled fixture exactly as found; the live account home is not evidence. */
 function world(): unknown {
   return { base: readdirSync(base).sort(), mtime: statSync(base).mtimeMs };
@@ -457,8 +460,7 @@ describe("openManagedHome", () => {
     expect(failure.message).toContain("EMFILE");
   });
 
-  it("reports an unreadable stable home as unwritable, not changed", () => {
-    if (typeof process.getuid === "function" && process.getuid() === 0) return;
+  it.skipIf(isRoot)("reports an unreadable stable home as unwritable, not changed", () => {
     const dir = join(base, "owned");
     mkdirSync(dir);
     writeFileSync(join(dir, MANAGED_HOME_MARKER), MANAGED_HOME_MARKER_TEXT);
@@ -565,6 +567,34 @@ describe("openManagedHome", () => {
     home.close();
     home.close();
     expect(closes).toBe(1);
+  });
+
+  it("labels a cleanup close failure as a held descriptor", () => {
+    const dir = join(base, "open");
+    mkdirSync(dir);
+    const resolution = resolved("open");
+    writeFileSync(join(dir, "foreign"), "x");
+    const fd = openSync(dir, "r");
+    let closes = 0;
+
+    const failure = expectCode(
+      () =>
+        openManagedHome(resolution, {
+          open: (approved) => ({
+            identity: approved,
+            fd,
+            close: () => {
+              closes += 1;
+              closeSync(fd);
+              throw Object.assign(new Error("close refused"), { code: "EBADF" });
+            },
+          }),
+        }),
+      "DSH_HOME_NOT_MANAGED",
+    );
+
+    expect(closes).toBe(1);
+    expect(failure.cleanup).toEqual([`${resolution.path} (held descriptor): close refused`]);
   });
 
   it("refuses a directory whose marker holds other bytes, leaving its mode alone", () => {

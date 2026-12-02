@@ -1590,8 +1590,10 @@ describe("publishCandidate candidate validation", () => {
 });
 
 describe("openHome", () => {
-  it("keeps an ordinary descriptor-open failure's cause", () => {
-    if (typeof process.getuid === "function" && process.getuid() === 0) return;
+  /** Mode 0o000 does not deny a root process; report the case as skipped, never as passed. */
+  const isRoot = typeof process.getuid === "function" && process.getuid() === 0;
+
+  it.skipIf(isRoot)("keeps an ordinary descriptor-open failure's cause", () => {
     const dir = mkdtempSync(join(os.tmpdir(), "dsh-open-"));
     try {
       const approved = homeIdentity(dir);

@@ -5,7 +5,7 @@ import { isAbsolute, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 // A `.ts` specifier keeps `node cli.ts` runnable: Node's type stripping does not map `./x.js` to
 // `./x.ts`. The package tsconfig allows it (it is already `noEmit`).
-import { dshAssertCommand } from "./dsh/cli.ts";
+import { dshAssertCommand, dshHomeCommand } from "./dsh/cli.ts";
 import { probeEnvironment, type ProbeReport } from "./env-probe.ts";
 import { resolveStateDir } from "./state-dir.ts";
 import { readToken } from "./token.ts";
@@ -18,6 +18,7 @@ const USAGE = [
   "       hub status [--port <n>]",
   "       hub env probe [--json]",
   "       hub dsh assert --executable <path> --dsh-home <path> [--node <path>] [--profile <id>] [--json]",
+  "       hub dsh home [--state-dir <dir>] [--json]",
   "       hub --help",
 ].join("\n");
 
@@ -242,9 +243,10 @@ export async function cli(
     return 0;
   }
 
-  // `dsh assert` parses its own argv: it has a second `--help` and its own flag table, so neither
-  // the shared parser nor `COMMAND_FLAGS` sees it.
+  // The `dsh` subcommands parse their own argv: each has a second `--help` and its own flag table,
+  // so neither the shared parser nor `COMMAND_FLAGS` sees them.
   if (argv[0] === "dsh" && argv[1] === "assert") return dshAssertCommand(argv.slice(2), out);
+  if (argv[0] === "dsh" && argv[1] === "home") return dshHomeCommand(argv.slice(2), out);
 
   const parsed = parse(argv);
   if (parsed === undefined) return usage(out);
