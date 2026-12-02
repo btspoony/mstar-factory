@@ -11,6 +11,8 @@ import { containedDestinations } from "./snapshot.ts";
 export const DSH_PACKAGE = "@deepseek-ai/dsh";
 export const RUNTIME_DIR = "runtime";
 export const STAGING_PREFIX = ".staging-";
+/** Marks a staged candidate whose writer was not confirmed gone; only an operator may remove it. */
+export const UNCONFIRMED_MARKER = ".mstar-unconfirmed-tree";
 export const OLD_PREFIX = "runtime.old-";
 export const NPM_CACHE_DIR = ".npm-cache";
 export const INSTALL_LOCK = ".install.lock";
@@ -153,8 +155,9 @@ export function npmCliPath(
 }
 
 /**
- * Removes only this Hub's `<home>/.staging-*` directories and links, and returns the paths whose
- * removal failed. `runtime.old-*` is recovery-critical and is never automatic residue.
+ * Removes only this Hub's unmarked `<home>/.staging-*` directories and links, and returns the paths
+ * whose removal failed. A `.mstar-unconfirmed-tree` candidate may still have a live writer and
+ * `runtime.old-*` is recovery-critical: neither is ever automatic residue.
  */
 export function removeResidue(
   home: ManagedHome,
@@ -165,6 +168,8 @@ export function removeResidue(
     if (!entry.isDirectory() && !entry.isSymbolicLink()) continue;
     if (!entry.name.startsWith(STAGING_PREFIX)) continue;
     const path = join(home.identity.path, entry.name);
+    // Quarantined: the writer was not confirmed gone when this candidate was retained.
+    if (existsSync(join(path, UNCONFIRMED_MARKER))) continue;
     try {
       remove(path);
     } catch (error) {
@@ -464,6 +469,17 @@ export async function stageRuntime(
     const residue = cleanupStaging();
     return residue.length === 0 ? refusal : { ...refusal, cleanup: residue };
   };
+  // A candidate whose writer was not confirmed gone survives this call: mark it, so a later residue
+  // scan refuses it instead of deleting a directory a live tree may still be writing.
+  const quarantineStaging = (): string[] => {
+    if (!created || staging === undefined) return [];
+    try {
+      writeFileSync(join(staging, UNCONFIRMED_MARKER), "");
+    } catch {
+      // The path is still reported as recovery; the marker is the cross-call signal.
+    }
+    return [staging];
+  };
   const failed = (code: InstallCode, detail: string): InstallRefusal => withCleanup(refuse(code, detail));
   const stagingRefusal = (): InstallRefusal | undefined => {
     if (!created || staging === undefined || stagingIsOurs()) return undefined;
@@ -523,16 +539,21 @@ export async function stageRuntime(
     const afterReclaim = outcome.descendantsAfterReclaim ?? outcome.descendants;
     if (outcome.aborted === true) {
       if (afterReclaim !== "gone") {
-        // The writer may still touch the candidate: keep the staging root and report it as residue.
+        // The writer may still touch the candidate: quarantine and report it, never delete it.
         return {
           ...refuse("DSH_INSTALL_CANCELLED", `the npm install was cancelled while its tree is still ${afterReclaim}`),
-          ...(staging === undefined ? {} : { cleanup: [staging] }),
+          recovery: quarantineStaging(),
         };
       }
       return failed("DSH_INSTALL_CANCELLED", "the npm install was cancelled");
     }
     // A tree that is not confirmed gone could still mutate the candidate after verification.
-    if (afterReclaim !== "gone") return failed("DSH_INSTALL_FAILED", `the npm install tree is still ${afterReclaim}`);
+    if (afterReclaim !== "gone") {
+      return {
+        ...refuse("DSH_INSTALL_FAILED", `the npm install tree is still ${afterReclaim}`),
+        recovery: quarantineStaging(),
+      };
+    }
     if (outcome.timedOut) return failed("DSH_INSTALL_TIMEOUT", `npm install did not finish within ${deadlineMs} ms`);
     if (outcome.forced) return failed("DSH_INSTALL_FAILED", "npm closed before EOF; the candidate may still be in use");
     if (outcome.stdoutOversized) return failed("DSH_INSTALL_FAILED", "npm stdout exceeded the output bound");
@@ -567,10 +588,15 @@ export async function stageRuntime(
     const replacedAfterProbe = stagingRefusal();
     if (replacedAfterProbe !== undefined) return replacedAfterProbe;
     if (!probed.ok) {
-      // A cancellation that could not confirm its tree gone already reports the preserved candidate.
-      if (probed.cleanup !== undefined) return probed;
+      // A probe that could not confirm its tree gone keeps and quarantines the candidate.
+      if (probed.recovery !== undefined) {
+        return { ...probed, recovery: quarantineStaging() };
+      }
+      if (isAborted(options.signal)) return failed("DSH_INSTALL_CANCELLED", "the npm install was cancelled");
       return withCleanup(probed);
     }
+    // A cancellation observed at this handoff must not reach the notice copy or a success return.
+    if (isAborted(options.signal)) return failed("DSH_INSTALL_CANCELLED", "the npm install was cancelled after the probe");
     const stillValid = entrypointCheck(staging, executable, executableIdentity);
     if (!stillValid.ok) return withCleanup(stillValid);
 
@@ -647,18 +673,24 @@ export async function probeVersion(
     throw error;
   }
   const collected = await collect(child, { stdoutBytes: OUTPUT_LIMIT_BYTES, stderrBytes: STDERR_LIMIT_BYTES, stderrMode: "tail" });
-  // The operator's cancel outranks every probe verdict; an unconfirmed tree keeps its candidate.
+  // The operator's cancel outranks every probe verdict; an unconfirmed tree is recovery-critical.
   if (collected.aborted) {
     if (collected.descendants !== "gone") {
       return {
         ...refuse("DSH_INSTALL_CANCELLED", `the probe was cancelled while its tree is still ${collected.descendants}`),
-        cleanup: [probeHome],
+        recovery: [probeHome],
       };
     }
     return refuse("DSH_INSTALL_CANCELLED", "the probe was cancelled");
   }
-  // An unconfirmed post-reclaim tree outranks a setup failure and is never masked by it.
-  if (collected.descendants !== "gone") return refuse("DSH_INSTALL_FAILED", `the probe tree is still ${collected.descendants}`);
+  // An unconfirmed post-reclaim tree outranks a setup failure and is never masked by it. The probed
+  // path may still have a live writer, so it is recovery-critical, never disposable cleanup.
+  if (collected.descendants !== "gone") {
+    return {
+      ...refuse("DSH_INSTALL_FAILED", `the probe tree is still ${collected.descendants}`),
+      recovery: [probeHome],
+    };
+  }
   if (child.spawnError !== undefined) {
     return refuse("DSH_INSTALL_FAILED", `the probe could not start: ${redact(child.spawnError.message)}`);
   }
@@ -770,6 +802,21 @@ export async function ensureInstalled(
       const changedAfterLock = verifyHeld();
       if (changedAfterLock !== undefined) return finish(changedAfterLock);
 
+      // A quarantined candidate may still have a live writer: refuse before the residue scan.
+      const quarantined = listHome(homePath)
+        .filter((name) => name.startsWith(STAGING_PREFIX))
+        .map((name) => join(homePath, name))
+        .filter((path) => existsSync(join(path, UNCONFIRMED_MARKER)));
+      if (quarantined.length > 0) {
+        return finish({
+          ...refuse(
+            "DSH_INSTALL_STAGING_POLLUTED",
+            `an unconfirmed install tree is retained until an operator removes it: ${quarantined.join(", ")}`,
+          ),
+          recovery: quarantined,
+        });
+      }
+
       // Two levels: the runtime root belongs to the Hub inside the home, and the executable to runtime/.
       const cacheDir = join(homePath, NPM_CACHE_DIR);
       for (const owned of [runtimeDir, cacheDir]) {
@@ -802,6 +849,12 @@ export async function ensureInstalled(
         // After any completed probe, a replaced home must not continue into staging or report satisfied.
         const changedDuringProbe = verifyHeld();
         if (changedDuringProbe !== undefined) return finish(changedDuringProbe);
+        // A cancellation observed at this handoff must not remove leftovers or report satisfied.
+        if (isAborted(options.signal)) {
+          // A probe that could not confirm its tree gone keeps its recovery evidence first.
+          if (!probed.ok && probed.recovery !== undefined) return finish(probed);
+          return finish(refuse("DSH_INSTALL_CANCELLED", "the install was cancelled after the runtime probe"));
+        }
         if (probed.ok) {
           // A probe can move its own runtime and leave a link at the canonical name; the root must still
           // be the same directory before its leftovers are discarded.
@@ -845,6 +898,15 @@ export async function ensureInstalled(
       const changedAfterStaging = verifyHeld();
       if (changedAfterStaging !== undefined) {
         return finish({ ...changedAfterStaging, cleanup: [...(changedAfterStaging.cleanup ?? []), staged.staging] });
+      }
+
+      // A cancellation observed at this handoff must not publish the candidate.
+      if (isAborted(options.signal)) {
+        const residue = cleanup(staged.staging);
+        return finish({
+          ...refuse("DSH_INSTALL_CANCELLED", "the install was cancelled before publication"),
+          ...(residue.length === 0 ? {} : { cleanup: residue }),
+        });
       }
 
       const oldDir = join(homePath, `${OLD_PREFIX}${process.pid}`);
