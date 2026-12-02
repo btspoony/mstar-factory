@@ -201,7 +201,12 @@ const KILL_GRACE_MS = 5_000;
 export async function runCli(
   args: readonly string[],
   env: NodeJS.ProcessEnv,
-  options: { readonly timeoutMs?: number; readonly interpreter?: string } = {},
+  options: {
+    readonly timeoutMs?: number;
+    readonly interpreter?: string;
+    /** Runs once the child is tracked; the seam a case uses to wait for a marker and signal it. */
+    readonly onSpawn?: (child: ChildProcess) => Promise<void>;
+  } = {},
 ): Promise<CliResult> {
   const child = spawn(options.interpreter ?? process.execPath, [join(HUB_DIR, "src", "cli.ts"), ...args], {
     cwd: HUB_DIR,
@@ -243,6 +248,9 @@ export async function runCli(
   }
   // The caller inspects this run's own captures, so the shared summary stays empty and clean.
   tracked.push({ child, pid, exited: closed, output: () => "", leaksBearer: () => false, stopping: false });
+
+  // A case that must observe the child before signalling it gets the tracked process here.
+  if (options.onSpawn !== undefined) await options.onSpawn(child);
 
   let deadline: NodeJS.Timeout | undefined;
   const timedOut = new Promise<"timeout">((settle) => {
@@ -420,14 +428,23 @@ export async function startServe(
  */
 export async function runServeToExit(
   stateDir: string,
-  options: { readonly dshHome: string; readonly port: number; readonly env?: NodeJS.ProcessEnv },
+  options: {
+    readonly dshHome: string;
+    readonly port: number;
+    readonly env?: NodeJS.ProcessEnv;
+    readonly onSpawn?: (child: ChildProcess) => Promise<void>;
+  },
 ): Promise<{
   readonly code: number | null;
   readonly signal: NodeJS.Signals | null;
   readonly output: string;
   readonly leaksBearer: boolean;
 }> {
-  const result = await runCli(["serve"], { ...serveEnv(stateDir, options), ...options.env }, { timeoutMs: 10_000 });
+  const result = await runCli(
+    ["serve"],
+    { ...serveEnv(stateDir, options), ...options.env },
+    { timeoutMs: 10_000, ...(options.onSpawn === undefined ? {} : { onSpawn: options.onSpawn }) },
+  );
   if (result.timedOut) throw new Error("hub serve did not exit within 10 s");
   const raw = Buffer.concat([result.stdout, result.stderr]);
   return {
@@ -442,12 +459,14 @@ export async function runServeToExit(
  * Writes `<dshHome>/runtime/node_modules/@deepseek-ai/dsh/lib/bin.js`: `--version` prints
  * `DSH_PIN.version`, `--dump-config` exits `dumpExit`, and `hang` starts a same-group child and
  * ignores SIGTERM on both, publishing `<leader> <child>` on stderr and — best effort, when
- * `FAKE_PID_FILE` is set — in that file before hanging. A failed file publication is swallowed, so
- * a broken readiness path still leaves both processes alive for the test to reclaim.
+ * `FAKE_PID_FILE` is set — in that file before hanging. `versionHang` hangs the install probe
+ * instead. Both hang forms also write that pid line to `hung` beside the script, so a case can
+ * signal the parent only after the supervised tree exists. A failed file publication is swallowed,
+ * so a broken readiness path still leaves both processes alive for the test to reclaim.
  */
 export function writeFakeRuntime(
   dshHome: string,
-  behaviour: { readonly dumpExit: number; readonly hang?: boolean },
+  behaviour: { readonly dumpExit: number; readonly hang?: boolean; readonly versionHang?: boolean },
 ): string {
   const executable = join(dshHome, "runtime", "node_modules", "@deepseek-ai", "dsh", "lib", "bin.js");
   mkdirSync(dirname(executable), { recursive: true });
@@ -460,15 +479,20 @@ export function writeFakeRuntime(
     "  process.stderr.write(line);",
     "  const pidFile = process.env.FAKE_PID_FILE;",
     '  try { if (pidFile !== undefined) require("node:fs").writeFileSync(pidFile, line); } catch {}',
+    '  try { require("node:fs").writeFileSync(require("node:path").join(__dirname, "hung"), line); } catch {}',
     ...hold,
   ];
   const dump = behaviour.hang === true ? hang : [`  process.exit(${behaviour.dumpExit});`];
+  const version =
+    behaviour.versionHang === true
+      ? hang
+      : [`  process.stdout.write(${JSON.stringify(`${DSH_PIN.version}\n`)});`];
   const script = [
     "const args = process.argv.slice(2);",
     'if (args.includes("--hold")) {',
     ...hold,
     '} else if (args.includes("--version")) {',
-    `  process.stdout.write(${JSON.stringify(`${DSH_PIN.version}\n`)});`,
+    ...version,
     '} else if (args.includes("--dump-config")) {',
     ...dump,
     "} else {",

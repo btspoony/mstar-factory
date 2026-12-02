@@ -141,8 +141,18 @@ export interface RunningHub {
   readonly port: number;
 }
 
+/** One named startup cancellation: the reason never carries a path or a value from the step. */
+const STARTUP_CANCELLED = "HUB_STARTUP_CANCELLED: startup signalled";
+
+/** A live read of the caller's signal: a local `signal.aborted` check would freeze TS narrowing. */
+function aborted(signal: AbortSignal | undefined): boolean {
+  return signal?.aborted === true;
+}
+
 /** Failure-path seams: the real call unless a test replaces it. */
 export interface ListenerSeams {
+  /** Startup cancellation: a fired signal closes whatever the listener opened and refuses the start. */
+  readonly signal?: AbortSignal;
   readonly openDb?: typeof openLeaseDb;
   readonly generateToken?: typeof generateToken;
   readonly startServer?: typeof startServer;
@@ -159,6 +169,10 @@ export async function startListener(
   port: number,
   seams?: ListenerSeams,
 ): Promise<RunningHub> {
+  const signal = seams?.signal;
+  const cancel = (): Error => new Error(STARTUP_CANCELLED);
+  // A cancelled start opens nothing; the caller reports the same named cancellation either way.
+  if (aborted(signal)) throw cancel();
   const db = (seams?.openDb ?? openLeaseDb)(state.dir);
 
   // A fresh bearer every start; revocation is a restart (A-21 § Risks). It stays in memory until
@@ -171,6 +185,10 @@ export async function startListener(
     db.close();
     throw cause;
   }
+  if (aborted(signal)) {
+    db.close();
+    throw cancel();
+  }
 
   let server: ServerHandle;
   try {
@@ -182,6 +200,12 @@ export async function startListener(
     // A-25: an occupied port is a named startup error, never a silent move to another port.
     db.close();
     throw cause;
+  }
+  // The abort can land while the bind is in flight: close the listener before publishing a token.
+  if (aborted(signal)) {
+    await server.close(true);
+    db.close();
+    throw cancel();
   }
 
   try {
@@ -228,9 +252,13 @@ function closeHome(home: ManagedHome): void {
 }
 
 /** A guard that rejects is still a named refusal: one launch violation, never a stack. */
-async function assertOrFailure(assert: typeof assertDsh, target: DshTarget): Promise<GuardReport> {
+async function assertOrFailure(
+  assert: typeof assertDsh,
+  target: DshTarget,
+  signal: AbortSignal,
+): Promise<GuardReport> {
   try {
-    return await assert(target);
+    return await assert(target, { signal });
   } catch (cause) {
     return {
       ok: false,
@@ -251,7 +279,11 @@ function launchFailure(message: string): GuardViolation {
  * create or remove failure belongs to this step, so it keeps the named assertion route and cannot
  * replace the guard's own report.
  */
-async function assertOnFreshHome(assert: typeof assertDsh, executable: string): Promise<GuardReport> {
+async function assertOnFreshHome(
+  assert: typeof assertDsh,
+  executable: string,
+  signal: AbortSignal,
+): Promise<GuardReport> {
   let dshHome: string;
   try {
     dshHome = mkdtempSync(join(tmpdir(), "mstar-dsh-assert-"));
@@ -267,7 +299,7 @@ async function assertOnFreshHome(assert: typeof assertDsh, executable: string): 
   let report: GuardReport;
   let removal: string | undefined;
   try {
-    report = await assertOrFailure(assert, { executable, node: process.execPath, dshHome });
+    report = await assertOrFailure(assert, { executable, node: process.execPath, dshHome }, signal);
   } finally {
     try {
       rmSync(dshHome, { recursive: true, force: true });
@@ -291,18 +323,34 @@ async function assertOnFreshHome(assert: typeof assertDsh, executable: string): 
 export async function serveMain(options: ServeOptions): Promise<number> {
   const env = options.env ?? process.env;
   const exit = options.exit ?? ((code: number) => process.exit(code));
+  // Startup owns SIGINT/SIGTERM until the ready listener can: a signal aborts the active
+  // install/probe/guard tree through the shared supervisor instead of killing the process
+  // mid-mutation. Handlers are transferred to installShutdown only after readiness.
+  const startup = new AbortController();
+  const onSignal = (): void => startup.abort();
+  process.on("SIGINT", onSignal);
+  process.on("SIGTERM", onSignal);
+  const release = (): void => {
+    process.removeListener("SIGINT", onSignal);
+    process.removeListener("SIGTERM", onSignal);
+  };
+  const cancelled = (): boolean => startup.signal.aborted;
   const fail = (line: string): number => {
+    release();
     console.error(line);
     exit(1);
     return 1;
   };
   const refuse = (line: string, cleanup?: readonly string[], recovery?: readonly string[]): number => {
+    release();
     console.error(line);
     reportResidue("cleanup", cleanup);
     reportResidue("recovery", recovery);
     exit(1);
     return 1;
   };
+  const cancel = (cleanup?: readonly string[], recovery?: readonly string[]): number =>
+    refuse(`hub: ${STARTUP_CANCELLED}`, cleanup, recovery);
 
   // 1–2: the one shared state directory; nothing else is created when it is invalid.
   const state = resolveStateDir(env.MSTAR_HUB_STATE_DIR);
@@ -338,9 +386,14 @@ export async function serveMain(options: ServeOptions): Promise<number> {
     // needs the descriptor, so it is released before the result is reported or the listener starts.
     let installed: InstallResult;
     try {
-      installed = await (options.install ?? ensureInstalled)(home);
+      installed = await (options.install ?? ensureInstalled)(home, { signal: startup.signal });
     } finally {
       closeHome(home);
+    }
+    // A signal that landed during preflight ends the start as a cancellation, after the installer
+    // joined its tree and the home descriptor was released.
+    if (cancelled() || (!installed.ok && installed.code === "DSH_INSTALL_CANCELLED")) {
+      return installed.ok ? cancel(installed.cleanup) : cancel(installed.cleanup, installed.recovery);
     }
     if (!installed.ok) {
       return refuse(`hub: ${installed.message}`, installed.cleanup, installed.recovery);
@@ -350,7 +403,10 @@ export async function serveMain(options: ServeOptions): Promise<number> {
 
     // 5: a fresh isolated home per start, never the managed one. Cleanup finishes before any exit,
     // because production's `process.exit` would not come back through a `finally`.
-    const report = await assertOnFreshHome(options.assert ?? assertDsh, installed.runtime.executable);
+    const report = await assertOnFreshHome(options.assert ?? assertDsh, installed.runtime.executable, startup.signal);
+    if (cancelled() || report.violations.some((violation) => violation.kind === "launch" && violation.code === "CANCELLED")) {
+      return cancel();
+    }
     if (!report.ok) {
       const count = report.violations.length;
       console.error(`hub: DSH_ASSERT_FAILED: ${count} violation${count === 1 ? "" : "s"}`);
@@ -363,10 +419,14 @@ export async function serveMain(options: ServeOptions): Promise<number> {
   // 6–8: the listener publishes its token only after the bind; `startListener` prints the ready line.
   let hub: RunningHub;
   try {
-    hub = await (options.start ?? startListener)(state, port);
+    hub = await (options.start ?? startListener)(state, port, { signal: startup.signal });
   } catch (cause) {
-    return fail(`hub: ${reason(cause)}`);
+    // A cancelled bind closed its own lease DB, listener and unpublished token before refusing.
+    return cancelled() ? cancel() : fail(`hub: ${reason(cause)}`);
   }
+  // The listener is ready: hand ownership over without an await in between, so no signal can slip
+  // into the gap between the two handler sets.
+  release();
   installShutdown(hub.server, hub.db, exit);
   return 0;
 }

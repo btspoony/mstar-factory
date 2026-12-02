@@ -133,6 +133,52 @@ describe("hub startListener", () => {
     expect(opened[0]?.connection.isOpen).toBe(false);
   });
 
+  it("rejects a pre-aborted signal before it opens the lease database", async () => {
+    const dir = stateDir();
+    const controller = new AbortController();
+    controller.abort();
+    let binds = 0;
+    const start: NonNullable<ListenerSeams["startServer"]> = async () => {
+      binds += 1;
+      throw new Error("must not bind");
+    };
+
+    await expect(
+      startListener({ dir }, 0, trackingSeams({ signal: controller.signal, startServer: start })),
+    ).rejects.toThrow(/^HUB_STARTUP_CANCELLED: /);
+
+    expect(binds).toBe(0);
+    expect(opened).toHaveLength(0);
+    expect(readToken(dir)).toBeUndefined();
+  });
+
+  it("closes a listener bound while the signal fired, without publishing a token", async () => {
+    const dir = stateDir();
+    const controller = new AbortController();
+    const closed: (boolean | undefined)[] = [];
+    const start: NonNullable<ListenerSeams["startServer"]> = async () => {
+      // The abort lands while the bind is in flight; only the post-bind check can see it.
+      controller.abort();
+      return {
+        port: 4280,
+        address: "127.0.0.1",
+        close: (force?: boolean) => {
+          closed.push(force);
+          return Promise.resolve();
+        },
+      } as unknown as ServerHandle;
+    };
+
+    await expect(
+      startListener({ dir }, 0, trackingSeams({ signal: controller.signal, startServer: start })),
+    ).rejects.toThrow(/^HUB_STARTUP_CANCELLED: /);
+
+    expect(closed).toEqual([true]);
+    expect(readToken(dir)).toBeUndefined();
+    expect(opened).toHaveLength(1);
+    expect(opened[0]?.connection.isOpen).toBe(false);
+  });
+
   it("rejects an unwritable token directory and closes the listener and lease database", async () => {
     const dir = stateDir();
     // A directory in the token's place fails the rename after the listener has already bound.
@@ -698,5 +744,170 @@ process.exit(9);
     expect(exits).toEqual([1]);
     expect(calls).toEqual([]);
     expect(error).toHaveBeenCalledWith(expect.stringContaining("DSH_HOME_INVALID"));
+  });
+
+  it("cancels an in-flight install through HUB_STARTUP_CANCELLED after closing the home", async () => {
+    const calls: string[] = [];
+    const exits: number[] = [];
+    const error = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    const cleanup = ownSignals();
+    const before = new Set(process.listeners("SIGINT"));
+    const home = { ...fakeHome, close: () => calls.push("closeHome") } as unknown as ManagedHome;
+    try {
+      const code = await serveMain({
+        assertRuntime: true,
+        env: { MSTAR_HUB_STATE_DIR: stateDir(), MSTAR_DSH_HOME: "/managed" },
+        exit: (value) => {
+          calls.push(`exit:${value}`);
+          exits.push(value);
+        },
+        ...runtimeSeams(calls, {
+          openHome: () => {
+            calls.push("openHome");
+            return home;
+          },
+          install: async (_home, installOptions) => {
+            calls.push("install");
+            expect(installOptions?.signal).toBeInstanceOf(AbortSignal);
+            // The npm child is in flight; the operator's SIGINT reaches the startup's own handler.
+            for (const listener of process.listeners("SIGINT")) if (!before.has(listener)) listener("SIGINT");
+            return {
+              ok: false,
+              code: "DSH_INSTALL_CANCELLED",
+              message: "DSH_INSTALL_CANCELLED: cancelled",
+              cleanup: ["/managed/.staging-1"],
+              recovery: ["/managed/runtime.old-1"],
+            };
+          },
+          start: async () => {
+            calls.push("start");
+            return fakeHub;
+          },
+        }),
+      });
+
+      expect(code).toBe(1);
+      expect(exits).toEqual([1]);
+      expect(calls).toEqual(["resolveHome", "openHome", "install", "closeHome", "exit:1"]);
+      const lines = error.mock.calls.map((call) => String(call[0]));
+      expect(lines[0]).toBe("hub: HUB_STARTUP_CANCELLED: startup signalled");
+      expect(lines).toContain("hub: cleanup: /managed/.staging-1");
+      expect(lines).toContain("hub: recovery: /managed/runtime.old-1");
+    } finally {
+      cleanup();
+    }
+  });
+
+  it("cancels a signal-aborted guard through HUB_STARTUP_CANCELLED without starting", async () => {
+    const calls: string[] = [];
+    const exits: number[] = [];
+    const error = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    const cleanup = ownSignals();
+    const before = new Set(process.listeners("SIGINT"));
+    try {
+      const code = await serveMain({
+        assertRuntime: true,
+        env: { MSTAR_HUB_STATE_DIR: stateDir(), MSTAR_DSH_HOME: "/managed" },
+        exit: (value) => {
+          calls.push(`exit:${value}`);
+          exits.push(value);
+        },
+        ...runtimeSeams(calls, {
+          assert: async (_target, guardOptions) => {
+            calls.push("assert");
+            expect(guardOptions?.signal).toBeInstanceOf(AbortSignal);
+            for (const listener of process.listeners("SIGINT")) if (!before.has(listener)) listener("SIGINT");
+            return {
+              ok: false,
+              version: null,
+              profiles: [],
+              violations: [
+                { kind: "launch", stage: "version", code: "CANCELLED", message: "CANCELLED: the version stage was cancelled" },
+              ],
+            };
+          },
+          start: async () => {
+            calls.push("start");
+            return fakeHub;
+          },
+        }),
+      });
+
+      expect(code).toBe(1);
+      expect(exits).toEqual([1]);
+      expect(calls).toEqual(["resolveHome", "openHome", "install", "assert", "exit:1"]);
+      const lines = error.mock.calls.map((call) => String(call[0]));
+      expect(lines[0]).toBe("hub: HUB_STARTUP_CANCELLED: startup signalled");
+      expect(lines.some((line) => line.includes("DSH_ASSERT_FAILED"))).toBe(false);
+    } finally {
+      cleanup();
+    }
+  });
+
+  it("cancels a listener start through HUB_STARTUP_CANCELLED", async () => {
+    const calls: string[] = [];
+    const exits: number[] = [];
+    const error = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    const cleanup = ownSignals();
+    const before = new Set(process.listeners("SIGINT"));
+    try {
+      const code = await serveMain({
+        assertRuntime: true,
+        env: { MSTAR_HUB_STATE_DIR: stateDir(), MSTAR_DSH_HOME: "/managed" },
+        exit: (value) => {
+          calls.push(`exit:${value}`);
+          exits.push(value);
+        },
+        ...runtimeSeams(calls, {
+          start: async (_state, _port, seams) => {
+            calls.push("start");
+            for (const listener of process.listeners("SIGINT")) if (!before.has(listener)) listener("SIGINT");
+            expect(seams?.signal?.aborted).toBe(true);
+            throw new Error("HUB_STARTUP_CANCELLED: startup signalled");
+          },
+        }),
+      });
+
+      expect(code).toBe(1);
+      expect(exits).toEqual([1]);
+      expect(calls).toEqual(["resolveHome", "openHome", "install", "assert", "start", "exit:1"]);
+      expect(error.mock.calls.map((call) => String(call[0]))).toEqual([
+        "hub: HUB_STARTUP_CANCELLED: startup signalled",
+      ]);
+    } finally {
+      cleanup();
+    }
+  });
+
+  it("transfers signal handlers to installShutdown only after readiness", async () => {
+    const exits: number[] = [];
+    const cleanup = ownSignals();
+    const beforeInt = new Set(process.listeners("SIGINT"));
+    const beforeTerm = new Set(process.listeners("SIGTERM"));
+    let startupHandlers: Function[] = [];
+    try {
+      const code = await serveMain({
+        assertRuntime: true,
+        env: { MSTAR_HUB_STATE_DIR: stateDir(), MSTAR_DSH_HOME: "/managed" },
+        exit: (value) => exits.push(value),
+        ...runtimeSeams([], {
+          start: async () => {
+            // Still the startup's own handler while the listener is not yet ready.
+            startupHandlers = process.listeners("SIGINT").filter((listener) => !beforeInt.has(listener));
+            return fakeHub;
+          },
+        }),
+      });
+
+      expect(code).toBe(0);
+      expect(exits).toEqual([]);
+      expect(startupHandlers).toHaveLength(1);
+      const shutdownHandlers = process.listeners("SIGINT").filter((listener) => !beforeInt.has(listener));
+      expect(shutdownHandlers).toHaveLength(1);
+      expect(shutdownHandlers[0]).not.toBe(startupHandlers[0]);
+      expect(process.listeners("SIGTERM").filter((listener) => !beforeTerm.has(listener))).toHaveLength(1);
+    } finally {
+      cleanup();
+    }
   });
 });

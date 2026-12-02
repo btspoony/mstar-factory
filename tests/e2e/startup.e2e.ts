@@ -1,7 +1,7 @@
-import { execFileSync } from "node:child_process";
+import { execFileSync, type ChildProcess } from "node:child_process";
 import { chmodSync, closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, statSync, writeFileSync } from "node:fs";
 import { createServer, type AddressInfo } from "node:net";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { runtimeExecutable } from "../../packages/hub/src/dsh/installer.js";
 import { openManagedHome, resolveManagedHome, type ManagedHome } from "../../packages/hub/src/dsh/managed-home.js";
@@ -122,6 +122,23 @@ async function pidGone(pid: number): Promise<boolean> {
     if (Date.now() >= deadline) return false;
     await new Promise((settle) => setTimeout(settle, 20));
   }
+}
+
+/** Bounded wait for the marker a hanging fake writes before it blocks. */
+async function waitForFile(path: string): Promise<void> {
+  const deadline = Date.now() + 10_000;
+  while (!existsSync(path)) {
+    if (Date.now() >= deadline) throw new Error(`expected ${path} within 10 s`);
+    await new Promise((settle) => setTimeout(settle, 20));
+  }
+}
+
+/** Sends the operator's signal only after the supervised tree published its marker. */
+function signalOnce(marker: string, signal: NodeJS.Signals = "SIGINT") {
+  return async (child: ChildProcess): Promise<void> => {
+    await waitForFile(marker);
+    child.kill(signal);
+  };
 }
 
 describe("startup", () => {
@@ -419,5 +436,124 @@ describe("startup", () => {
     } finally {
       home.close();
     }
+  });
+
+  it("cancels a hanging install probe through HUB_STARTUP_CANCELLED with no residue", async () => {
+    const repo = makeRepo();
+    temp = repo;
+    const home = managedHome(repo.root, repo.stateDir);
+    const dshHome = home.identity.path;
+    home.close();
+    const executable = writeFakeRuntime(dshHome, { dumpExit: 0, versionHang: true });
+    const hang = join(dirname(executable), "hung");
+    // A dedicated TMPDIR makes "no validation home" checkable without touching the worker's temp dir.
+    const assertTmp = join(repo.root, "assert-tmp");
+    mkdirSync(assertTmp);
+
+    const result = await runServeToExit(repo.stateDir, {
+      dshHome,
+      port: 0,
+      env: { TMPDIR: assertTmp },
+      onSpawn: signalOnce(hang),
+    });
+
+    expect(result.code).toBe(1);
+    expect(result.signal).toBeNull();
+    expect(result.output).toContain("hub: HUB_STARTUP_CANCELLED");
+    expect(result.output).not.toContain("hub: listening");
+    expect(result.leaksBearer).toBe(false);
+    // Nothing reached the lease DB, the token or a listener.
+    expect(readdirSync(repo.stateDir)).toEqual([]);
+    expect(readdirSync(assertTmp)).toEqual([]);
+
+    const entries = readdirSync(dshHome);
+    expect(entries).toContain("runtime");
+    expect(entries).not.toContain(".install.lock");
+    // A confirmed-gone tree leaves no staging candidate. An unconfirmed one is quarantined,
+    // retained and rendered as recovery; it is never reported as disposable cleanup.
+    const recovery = result.output
+      .split("\n")
+      .filter((line) => line.startsWith("hub: recovery: "))
+      .map((line) => line.slice("hub: recovery: ".length));
+    const staging = entries.filter((entry) => entry.startsWith(".staging-"));
+    if (recovery.length === 0) {
+      expect(staging).toEqual([]);
+    } else {
+      for (const path of recovery) expect(existsSync(path)).toBe(true);
+      expect(staging).toHaveLength(recovery.length);
+    }
+
+    const [leader, child] = readFileSync(hang, "utf8").trim().split(/\s+/).map(Number);
+    expect(Number.isInteger(leader) && (leader ?? 0) > 0).toBe(true);
+    expect(Number.isInteger(child) && (child ?? 0) > 0).toBe(true);
+    expect(await awaitTreeGone(leader!, { timeoutMs: 2_000 })).toBe("gone");
+    expect(await pidGone(child!)).toBe(true);
+  });
+
+  it("cancels a hanging guard through HUB_STARTUP_CANCELLED and removes the validation home", async () => {
+    const repo = makeRepo();
+    temp = repo;
+    const home = managedHome(repo.root, repo.stateDir);
+    const dshHome = home.identity.path;
+    home.close();
+    // `--version` satisfies the install probe; the guard's console stage hangs on `--dump-config`.
+    const executable = writeFakeRuntime(dshHome, { dumpExit: 0, hang: true });
+    const hang = join(dirname(executable), "hung");
+    const assertTmp = join(repo.root, "assert-tmp");
+    mkdirSync(assertTmp);
+
+    const result = await runServeToExit(repo.stateDir, {
+      dshHome,
+      port: 0,
+      env: { TMPDIR: assertTmp },
+      onSpawn: signalOnce(hang),
+    });
+
+    expect(result.code).toBe(1);
+    expect(result.signal).toBeNull();
+    expect(result.output).toContain("hub: HUB_STARTUP_CANCELLED");
+    expect(result.output).not.toContain("hub: listening");
+    expect(result.output).not.toContain("hub: DSH_ASSERT_FAILED");
+    expect(result.leaksBearer).toBe(false);
+    expect(readdirSync(repo.stateDir)).toEqual([]);
+    // The validation home is removed before the non-returning exit, even on cancellation.
+    expect(readdirSync(assertTmp)).toEqual([]);
+    const entries = readdirSync(dshHome);
+    expect(entries).not.toContain(".install.lock");
+    expect(entries.filter((entry) => entry.startsWith(".staging-"))).toEqual([]);
+
+    const [leader, child] = readFileSync(hang, "utf8").trim().split(/\s+/).map(Number);
+    expect(await awaitTreeGone(leader!, { timeoutMs: 2_000 })).toBe("gone");
+    expect(await pidGone(child!)).toBe(true);
+  });
+
+  it("fails an unusable TMPDIR through DSH_ASSERT_FAILED with no lease DB, token or listener", async () => {
+    const repo = makeRepo();
+    temp = repo;
+    const home = managedHome(repo.root, repo.stateDir);
+    const dshHome = home.identity.path;
+    home.close();
+    writeFakeRuntime(dshHome, { dumpExit: 0 });
+    // Never created: `mkdtempSync` cannot use this TMPDIR.
+    const missing = join(repo.root, "missing-tmp");
+
+    const result = await runServeToExit(repo.stateDir, {
+      dshHome,
+      port: 0,
+      env: { TMPDIR: missing },
+    });
+
+    expect(result.code).toBe(1);
+    expect(result.signal).toBeNull();
+    expect(result.output).toContain("hub: DSH_ASSERT_FAILED");
+    expect(result.output).toContain("validation home unavailable");
+    expect(result.output).not.toContain("hub: HUB_STARTUP_CANCELLED");
+    expect(result.output).not.toContain("hub: listening");
+    expect(result.leaksBearer).toBe(false);
+    // Step 5 fails before the lease DB, the token or the bind.
+    expect(readdirSync(repo.stateDir)).toEqual([]);
+    const entries = readdirSync(dshHome);
+    expect(entries).not.toContain(".install.lock");
+    expect(entries.filter((entry) => entry.startsWith(".staging-"))).toEqual([]);
   });
 });
