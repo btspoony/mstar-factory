@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { constants, copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, writeFileSync, type Stats } from "node:fs";
-import { dirname, join, win32 } from "node:path";
+import { dirname, join, relative, sep, win32 } from "node:path";
 import { guardedEnv } from "./guard.ts";
 import type { ManagedHome } from "./managed-home.ts";
 import { DSH_PIN } from "./pin.ts";
@@ -229,6 +229,23 @@ function symlinkRefusal(path: string): InstallRefusal | undefined {
   return undefined;
 }
 
+/** No link may sit between the verified root and the entrypoint, or it dangles after the rename. */
+function entrypointLinkRefusal(root: string, executable: string): InstallRefusal | undefined {
+  let current = root;
+  for (const part of relative(root, executable).split(sep)) {
+    current = join(current, part);
+    try {
+      if (lstatSync(current).isSymbolicLink()) {
+        return refuse("DSH_INSTALL_PATH_UNSAFE", `${current} is a symbolic link; the entrypoint must be relocatable`);
+      }
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+      throw error;
+    }
+  }
+  return undefined;
+}
+
 interface InstallLock {
   readonly ok: true;
   readonly token: string;
@@ -364,19 +381,9 @@ export async function stageRuntime(
 
     const packageDir = join(staging, "node_modules", DSH_PACKAGE);
     const executable = join(packageDir, "lib", "bin.js");
-    // The entrypoint must survive the publication rename: no link anywhere on the way to it.
-    let component = staging;
-    for (const part of ["node_modules", DSH_PACKAGE, "lib", "bin.js"]) {
-      component = join(component, part);
-      try {
-        if (lstatSync(component).isSymbolicLink()) {
-          return withCleanup(refuse("DSH_INSTALL_PATH_UNSAFE", `${component} is a symbolic link; the entrypoint must be relocatable`));
-        }
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code === "ENOENT") break;
-        throw error;
-      }
-    }
+    // The entrypoint must survive the publication rename: no link on any real path component.
+    const linkUnsafe = entrypointLinkRefusal(staging, executable);
+    if (linkUnsafe !== undefined) return withCleanup(linkUnsafe);
     const unsafe = containmentRefusal(staging, [executable, ...NOTICES.map((name) => join(packageDir, name))]);
     if (unsafe !== undefined) return withCleanup(unsafe);
     for (const name of ["lib/bin.js", ...NOTICES]) {
@@ -414,6 +421,9 @@ export async function stageRuntime(
     const replacedAfterProbe = stagingRefusal();
     if (replacedAfterProbe !== undefined) return replacedAfterProbe;
     if (!probed.ok) return withCleanup(probed);
+    // The probe can replace an intermediate directory with a link while keeping the final inode.
+    const relinked = entrypointLinkRefusal(staging, executable);
+    if (relinked !== undefined) return withCleanup(relinked);
     // The probe child can rewrite its own candidate; accept only the same real entrypoint.
     let entryNow: Stats;
     try {

@@ -1094,6 +1094,58 @@ describe("ensureInstalled", () => {
     expect(stagingResidue()).toEqual([]);
   });
 
+  it("refuses an absolute scope-directory symlink before the probe and keeps the previous runtime", async () => {
+    writeStagedPackage(runtimePath(), "0.0.1-old");
+    const previousBin = join(runtimePath(), "node_modules", DSH_PACKAGE, "lib", "bin.js");
+    const previousBytes = readFileSync(previousBin, "utf8");
+    const run: InstallRun = async (argv) => {
+      const staging = stagingDirOf(argv);
+      writeStagedPackage(staging);
+      const scope = join(staging, "node_modules", "@deepseek-ai");
+      const scopeReal = join(staging, "node_modules", "@deepseek-ai-real");
+      renameSync(scope, scopeReal);
+      symlinkSync(scopeReal, scope);
+      return runResult();
+    };
+
+    const result = await ensureInstalled(managedHome(), { run });
+
+    expect(result.ok).toBe(false);
+    if (result.ok) return;
+    expect(result.code).toBe("DSH_INSTALL_PATH_UNSAFE");
+    expect(readFileSync(previousBin, "utf8")).toBe(previousBytes);
+    expect(stagingResidue()).toEqual([]);
+  });
+
+  it("refuses a lib symlink introduced by the probe and keeps the previous runtime", async () => {
+    writeStagedPackage(runtimePath(), "0.0.1-old");
+    const previousBin = join(runtimePath(), "node_modules", DSH_PACKAGE, "lib", "bin.js");
+    const previousBytes = readFileSync(previousBin, "utf8");
+    const run: InstallRun = async (argv) => {
+      const staging = stagingDirOf(argv);
+      writeStagedPackage(staging);
+      writeFileSync(
+        join(staging, "node_modules", DSH_PACKAGE, "lib", "bin.js"),
+        `const fs = require("node:fs");\n` +
+          `const path = require("node:path");\n` +
+          `const lib = __dirname;\n` +
+          `const moved = path.join(path.dirname(lib), "lib-real");\n` +
+          `fs.renameSync(lib, moved);\n` +
+          `fs.symlinkSync(moved, lib);\n` +
+          `process.stdout.write(${JSON.stringify(DSH_PIN.version)});\n`,
+      );
+      return runResult();
+    };
+
+    const result = await ensureInstalled(managedHome(), { run });
+
+    expect(result.ok).toBe(false);
+    if (result.ok) return;
+    expect(result.code).toBe("DSH_INSTALL_PATH_UNSAFE");
+    expect(readFileSync(previousBin, "utf8")).toBe(previousBytes);
+    expect(stagingResidue()).toEqual([]);
+  });
+
   it("rolls the previous runtime back byte-for-byte when the second rename fails", async () => {
     writeStagedPackage(runtimePath(), "0.0.1-wrong");
     const previous = readdirSync(runtimePath()).sort();
