@@ -193,8 +193,15 @@ export function resolveManagedHome(
   if (sharesIdentity(path, realHome)) {
     return refuse("DSH_HOME_FORBIDDEN", `the managed home cannot be the account home: ${path}`);
   }
+  // An ancestor of the account home would chmod and mark a shared parent, including the filesystem root.
+  if (sharesAncestor(realHome, path)) {
+    return refuse("DSH_HOME_FORBIDDEN", `the managed home cannot contain the account home: ${path}`);
+  }
   if (sharesIdentity(path, dotDsh) || sharesAncestor(path, dotDsh)) {
     return refuse("DSH_HOME_FORBIDDEN", `the managed home cannot be dsh's default home: ${path}`);
+  }
+  if (sharesAncestor(dotDsh, path)) {
+    return refuse("DSH_HOME_FORBIDDEN", `the managed home cannot contain dsh's default home: ${path}`);
   }
   if (identity(dotDsh) === undefined) {
     // No inode evidence exists for an absent default home; the exact spelling is still refused, and
@@ -504,8 +511,9 @@ export function openManagedHome(resolved: ManagedHomeResolution, seams: ManagedH
     },
     close: () => {
       if (closed) return;
-      closed = true;
       handle.close();
+      // Only a released descriptor is closed; a throwing close stays retryable.
+      closed = true;
     },
   };
 }

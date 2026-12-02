@@ -87,6 +87,12 @@ describe("resolveManagedHome refusals", () => {
     expectRefused(join(accountHome(), ".dsh", "profiles"), "DSH_HOME_FORBIDDEN");
   });
 
+  it("refuses ancestors of the account home", () => {
+    expectRefused(dirname(accountHome()), "DSH_HOME_FORBIDDEN");
+    expectRefused(join(accountHome(), ".."), "DSH_HOME_FORBIDDEN");
+    expectRefused(parse(accountHome()).root, "DSH_HOME_FORBIDDEN");
+  });
+
   it("refuses a differently cased account home and default dsh home where the filesystem folds case", (ctx) => {
     const variant = foldedAccountHome();
     if (variant === undefined) return ctx.skip();
@@ -115,7 +121,8 @@ describe("resolveManagedHome refusals", () => {
     expectRefused(stateDir, "DSH_HOME_ALIASES_STATE_DIR");
     expectRefused(join(stateDir, "managed"), "DSH_HOME_ALIASES_STATE_DIR");
     expectRefused(base, "DSH_HOME_ALIASES_STATE_DIR");
-    expectRefused(parse(base).root, "DSH_HOME_ALIASES_STATE_DIR");
+    // The root contains the account home too, and that forbidden-home check runs first.
+    expectRefused(parse(base).root, "DSH_HOME_FORBIDDEN");
   });
 
   it("refuses a differently cased spelling of the state directory where the filesystem folds case", (ctx) => {
@@ -567,6 +574,29 @@ describe("openManagedHome", () => {
     home.close();
     home.close();
     expect(closes).toBe(1);
+  });
+
+  it("keeps a failed close retryable until the descriptor is released", () => {
+    mkdirSync(join(base, "open"));
+    let closes = 0;
+    const home = openManagedHome(resolved("open"), {
+      open: (approved) => {
+        const handle = openHome(approved);
+        return {
+          ...handle,
+          close: () => {
+            closes += 1;
+            if (closes === 1) throw Object.assign(new Error("close refused"), { code: "EIO" });
+            handle.close();
+          },
+        };
+      },
+    });
+
+    expect(() => home.close()).toThrow(/close refused/);
+    home.close();
+    home.close();
+    expect(closes).toBe(2);
   });
 
   it("labels a cleanup close failure as a held descriptor", () => {
