@@ -35,8 +35,20 @@ function directory(prefix: string): string {
   return dir;
 }
 
-afterEach(() => {
+/**
+ * Materializer children still running. The runner hook owns them, because a timed-out body never
+ * reaches its own `finally` and the directories below are removed right after this hook.
+ */
+const materializers = new Set<MaterializerRun>();
+/** Checks that need the hook's teardown first; the hook throws their failures. */
+const afterTeardown: (() => void)[] = [];
+
+afterEach(async () => {
+  // Kill and await every child before the directories disappear: a survivor must not write into a
+  // home this hook has already removed.
+  for (const run of materializers) await stopMaterializer(run);
   for (const dir of created.splice(0)) rmSync(dir, { recursive: true, force: true });
+  for (const check of afterTeardown.splice(0)) check();
 });
 
 function target(overrides: Partial<DshTarget> = {}, home = directory("dsh-guard-")): DshTarget {
@@ -1230,68 +1242,75 @@ describe("snapshots lock", () => {
 });
 
 
+interface MaterializerRun {
+  readonly child: ChildProcess;
+  /** Settles once the child is gone and reaped: `close`, not `exit`. */
+  readonly closed: Promise<number | null>;
+  stderr(): string;
+}
+
+/** Spawns the materializer against `approved`, with the test-only rendezvous armed. */
+function startMaterializer(approved: snapshot.HomeIdentity, hook: string): MaterializerRun {
+  const child = spawn(
+    process.execPath,
+    [
+      join(MODULE_DIR, "materialize-console.mjs"),
+      join(MODULE_DIR, "profiles"),
+      DSH_PIN.version,
+      String(approved.dev),
+      String(approved.ino),
+      approved.path,
+    ],
+    { cwd: approved.path, env: { NODE_ENV: "test", MSTAR_MATERIALIZE_HOOK: hook }, stdio: ["ignore", "ignore", "pipe"] },
+  );
+  let stderr = "";
+  child.stderr.on("data", (chunk: Buffer) => {
+    stderr += chunk.toString("utf8");
+  });
+  const run: MaterializerRun = {
+    child,
+    closed: new Promise<number | null>((resolve) => {
+      child.once("close", (code) => resolve(code));
+      child.once("error", () => resolve(null));
+    }),
+    stderr: () => stderr,
+  };
+  // Registered before anything is awaited, so the runner hook can stop it even when the body times out.
+  materializers.add(run);
+  child.once("close", () => materializers.delete(run));
+  return run;
+}
+
+/**
+ * Idempotent teardown shared by the body `finally` and the runner hook: a live child is killed and
+ * awaited, so nothing it owns can run after the suite removes its directories. A paused child is
+ * killed rather than released, because releasing it would let it copy into a home already gone.
+ */
+async function stopMaterializer(run: MaterializerRun): Promise<void> {
+  if (run.child.exitCode === null && run.child.signalCode === null) run.child.kill("SIGKILL");
+  await run.closed;
+}
+
+/** Polls for a file another process writes; only a real clock crosses the process boundary. */
+async function waitForFile(path: string): Promise<void> {
+  const deadline = Date.now() + 10_000;
+  while (!existsSync(path)) {
+    if (Date.now() >= deadline) throw new Error(`timed out waiting for ${path}`);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+}
+
+function alive(pid: number | undefined): boolean {
+  if (pid === undefined) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 describe("console materializer", () => {
-  interface MaterializerRun {
-    readonly child: ChildProcess;
-    /** Settles once the child is gone and reaped: `close`, not `exit`. */
-    readonly closed: Promise<number | null>;
-    stderr(): string;
-  }
-
-  /** Spawns the materializer against `approved`, with the test-only rendezvous armed. */
-  function startMaterializer(approved: snapshot.HomeIdentity, hook: string): MaterializerRun {
-    const child = spawn(
-      process.execPath,
-      [
-        join(MODULE_DIR, "materialize-console.mjs"),
-        join(MODULE_DIR, "profiles"),
-        DSH_PIN.version,
-        String(approved.dev),
-        String(approved.ino),
-        approved.path,
-      ],
-      { cwd: approved.path, env: { NODE_ENV: "test", MSTAR_MATERIALIZE_HOOK: hook }, stdio: ["ignore", "ignore", "pipe"] },
-    );
-    let stderr = "";
-    child.stderr.on("data", (chunk: Buffer) => {
-      stderr += chunk.toString("utf8");
-    });
-    return {
-      child,
-      closed: new Promise<number | null>((resolve) => child.once("close", (code) => resolve(code))),
-      stderr: () => stderr,
-    };
-  }
-
-  /**
-   * Quiescent teardown, on every path: a child still alive is killed and awaited, so a directory
-   * this suite removes afterwards cannot be written by a survivor. A paused child is killed rather
-   * than released, because releasing it would let it copy into a home already being torn down.
-   */
-  async function stopMaterializer(run: MaterializerRun): Promise<void> {
-    if (run.child.exitCode === null && run.child.signalCode === null) run.child.kill("SIGKILL");
-    await run.closed;
-  }
-
-  /** Polls for a file another process writes; only a real clock crosses the process boundary. */
-  async function waitForFile(path: string): Promise<void> {
-    const deadline = Date.now() + 10_000;
-    while (!existsSync(path)) {
-      if (Date.now() >= deadline) throw new Error(`timed out waiting for ${path}`);
-      await new Promise((resolve) => setTimeout(resolve, 10));
-    }
-  }
-
-  function alive(pid: number | undefined): boolean {
-    if (pid === undefined) return false;
-    try {
-      process.kill(pid, 0);
-      return true;
-    } catch {
-      return false;
-    }
-  }
-
   it(
     "keeps the copy on the held inode when the approved path is replaced mid-copy",
     async () => {
@@ -1345,6 +1364,27 @@ describe("console materializer", () => {
       expect(run.child.exitCode !== null || run.child.signalCode !== null).toBe(true);
       expect(alive(run.child.pid)).toBe(false);
       expect(existsSync(join(home, "profiles"))).toBe(false);
+    },
+    20_000,
+  );
+
+  it(
+    "leaves a paused child for the runner hook to kill and await",
+    async () => {
+      const home = directory("dsh-guard-");
+      const hook = directory("dsh-hook-");
+      const run = startMaterializer(snapshot.homeIdentity(home), hook);
+      // No release and no body teardown: this child is the runner hook's responsibility, as it would
+      // be for a body the runner times out.
+      await waitForFile(join(hook, "bound"));
+      expect(alive(run.child.pid)).toBe(true);
+      afterTeardown.push(() => {
+        // Runs after the hook's cleanup and directory removal: nothing survived, nothing wrote.
+        expect(alive(run.child.pid)).toBe(false);
+        expect(run.child.exitCode !== null || run.child.signalCode !== null).toBe(true);
+        expect(existsSync(join(home, "profiles"))).toBe(false);
+        expect(existsSync(home)).toBe(false);
+      });
     },
     20_000,
   );
