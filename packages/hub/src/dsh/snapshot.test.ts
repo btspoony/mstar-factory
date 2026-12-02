@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, closeSync, cpSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import * as os from "node:os";
 import { basename, dirname, join, parse, resolve } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -1658,6 +1658,39 @@ describe("openHome", () => {
     } finally {
       rmSync(dir, { recursive: true, force: true });
       rmSync(moved, { recursive: true, force: true });
+    }
+  });
+  it("keeps an I/O close failure retryable", () => {
+    const dir = mkdtempSync(join(os.tmpdir(), "dsh-open-"));
+    try {
+      let attempts = 0;
+      const handle = openHome(homeIdentity(dir), {
+        close: (fd) => {
+          attempts += 1;
+          if (attempts === 1) throw Object.assign(new Error("EIO: i/o error"), { code: "EIO" });
+          closeSync(fd);
+        },
+      });
+
+      expect(() => handle.close()).toThrow(/EIO/);
+      handle.close();
+      handle.close();
+      expect(attempts).toBe(2);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("treats a descriptor the OS already closed as closed", () => {
+    const dir = mkdtempSync(join(os.tmpdir(), "dsh-open-"));
+    try {
+      const handle = openHome(homeIdentity(dir));
+      closeSync(handle.fd);
+
+      expect(() => handle.close()).not.toThrow();
+      expect(() => handle.close()).not.toThrow();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
     }
   });
 });

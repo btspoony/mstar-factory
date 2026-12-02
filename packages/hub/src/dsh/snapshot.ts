@@ -242,6 +242,7 @@ export function verifyHomePath(approved: HomeIdentity): void {
 /** The test seam for descriptor acquisition; production is `openSync` with the home flags. */
 export interface HomeOpenSeams {
   readonly open?: (path: string, flags: number) => number;
+  readonly close?: (fd: number) => void;
 }
 
 /** Opens the approved directory and pins it: a symlink, an alias or a different directory at the path is HOME_CHANGED. */
@@ -275,8 +276,13 @@ export function openHome(approved: HomeIdentity, seams: HomeOpenSeams = {}): Hom
     fd,
     close: () => {
       if (!open) return;
+      try {
+        (seams.close ?? closeSync)(fd);
+      } catch (error) {
+        // A descriptor the OS already closed is terminal; other failures stay retryable.
+        if (errorCode(error) !== "EBADF") throw error;
+      }
       open = false;
-      closeSync(fd);
     },
   };
 }
