@@ -5,6 +5,7 @@
  * guard resolved is resolved again here, and a rename of the pathname cannot move these writes.
  *
  *   node materialize-console.mjs <fixture root> <pinned dsh version> <device> <inode> <approved path>
+ *        (with MSTAR_MATERIALIZE_OWNER set to this run's owner token)
  *
  * Exit 0 on success; otherwise one `<CODE>: <detail>` line on stderr.
  */
@@ -13,11 +14,13 @@ import {
   constants,
   existsSync,
   fstatSync,
+  linkSync,
   lstatSync,
   mkdirSync,
   openSync,
   readdirSync,
   readFileSync,
+  readSync,
   realpathSync,
   renameSync,
   rmSync,
@@ -25,10 +28,14 @@ import {
   unlinkSync,
   writeFileSync,
 } from "node:fs";
-import { randomUUID } from "node:crypto";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 
 const [fixtureRoot, pin, device, inode, approvedPath] = process.argv.slice(2);
+/**
+ * This run's owner token. The parent generates it, the lock and the run temp directory carry it, and
+ * the parent removes them after the join only when they still match it.
+ */
+const OWNER = process.env.MSTAR_MATERIALIZE_OWNER;
 /**
  * Test-only rendezvous. Only with NODE_ENV=test and MSTAR_MATERIALIZE_HOOK set does the child pause
  * after binding the approved directory and before the fixture copy, so a test can move that
@@ -38,7 +45,15 @@ const [fixtureRoot, pin, device, inode, approvedPath] = process.argv.slice(2);
 const HOOK = process.env.NODE_ENV === "test" ? process.env.MSTAR_MATERIALIZE_HOOK : undefined;
 /** A paused child is a deadlock if the test dies: it refuses instead of waiting forever. */
 const HOOK_LIMIT_MS = 10_000;
+// A hooked child ignores SIGTERM, so a cancellation test observes the supervisor's SIGKILL join
+// instead of a lucky signal death. Production never has a hook and this handler never installs.
+if (HOOK !== undefined) process.on("SIGTERM", () => undefined);
 const LOCK = ".guard-materialize.lock";
+/**
+ * The run-owned temp directory for atomic writes. Its name carries the owner token, so only this
+ * run can claim it and the parent can tell its residue from anyone else's.
+ */
+const TEMP = `.guard-materialize.tmp-${OWNER ?? "unowned"}`;
 const PROFILE = join("profiles", "factory-console");
 /** The signin tree lives inside the profile tree but comes from its own fixture. */
 const SIGNIN_ENTRY = "signin";
@@ -129,9 +144,12 @@ function enter(path) {
   if (found !== "dir") refuse("PROFILE_DESTINATION_CONFLICT", `${path} already exists and is not a directory`);
 }
 
-/** Writes through a sibling temp, so a reader never sees a half-written file; only its own temp is removed. */
+/**
+ * Writes through a sibling temp in this run's temp directory, so a reader never sees a half-written
+ * file and no other run's temp name is touched; only this run's temp entry is removed.
+ */
 function writeAtomic(path, content) {
-  const temp = `${path}.tmp`;
+  const temp = join(TEMP, basename(path));
   let created = false;
   try {
     const fd = openSync(temp, "wx");
@@ -146,6 +164,75 @@ function writeAtomic(path, content) {
     created = false;
   } finally {
     if (created) rmSync(temp, { force: true });
+  }
+}
+
+/** Creates this run's temp directory; an entry already at that exact name is never adopted or removed. */
+function enterTemp() {
+  try {
+    mkdirSync(TEMP);
+  } catch (error) {
+    if (error !== null && typeof error === "object" && error.code === "EEXIST") {
+      refuse("HOME_BUSY", `${TEMP} already exists`);
+    }
+    refuse("MATERIALIZE_FAILED", `cannot create ${TEMP} (${describe(error)})`);
+  }
+}
+
+/**
+ * Takes the home's one materialization lock with this run's token already in it: the token is written
+ * under a staging name and hard-linked into the lock name, so a kill can never leave an ownerless
+ * lock that no later run can prove it may remove.
+ */
+function acquireLock(owner) {
+  const staged = `${LOCK}.${owner}`;
+  try {
+    writeFileSync(staged, owner, { flag: "wx", mode: 0o600 });
+    try {
+      linkSync(staged, LOCK);
+    } catch (error) {
+      if (error !== null && typeof error === "object" && error.code === "EEXIST") {
+        refuse("HOME_BUSY", `${LOCK} is held by another materialization`);
+      }
+      refuse("MATERIALIZE_FAILED", `cannot create ${LOCK} (${describe(error)})`);
+    }
+  } finally {
+    // The staging name is this run's own; an occupied final name never reaches it.
+    rmSync(staged, { force: true });
+  }
+}
+
+/** A lock record is one short line (the owner token); anything longer is not this run's record. */
+const LOCK_BYTES = 256;
+
+/**
+ * Reads the lock record without following a final symlink and without blocking on a non-regular
+ * entry: a FIFO, a link, a directory or an oversized file yields no owner.
+ */
+function lockOwner() {
+  let fd;
+  try {
+    fd = openSync(LOCK, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
+    if (!fstatSync(fd).isFile()) return undefined;
+    const buffer = Buffer.alloc(LOCK_BYTES + 1);
+    const read = readSync(fd, buffer, 0, buffer.length, 0);
+    if (read <= 0 || read > LOCK_BYTES) return undefined;
+    return buffer.subarray(0, read).toString("utf8");
+  } catch {
+    // Absent, a link, or not a path at all: nothing of ours to remove.
+    return undefined;
+  } finally {
+    if (fd !== undefined) closeSync(fd);
+  }
+}
+
+/** Removes this run's lock and only this run's: a lock someone else wrote is left in place. */
+function releaseLock(owner) {
+  if (lockOwner() !== owner) return;
+  try {
+    unlinkSync(LOCK);
+  } catch {
+    // Already gone; nothing of ours to remove.
   }
 }
 
@@ -206,42 +293,6 @@ function syncGeneratedPackage(path, fixtureText, version) {
   refuse("PROFILE_DESTINATION_CONFLICT", `${path} already exists with different content`);
 }
 
-function acquireLock() {
-  let fd;
-  try {
-    fd = openSync(LOCK, "wx");
-  } catch (error) {
-    if (error !== null && typeof error === "object" && error.code === "EEXIST") {
-      refuse("HOME_BUSY", `${LOCK} is held by another materialization`);
-    }
-    refuse("MATERIALIZE_FAILED", `cannot create ${LOCK} (${describe(error)})`);
-  }
-  const owner = `${process.pid}-${randomUUID()}`;
-  try {
-    writeFileSync(fd, owner);
-  } catch (error) {
-    // A lock that cannot carry its owner is no lock: leave no entry for the next run to trip over.
-    closeSync(fd);
-    try {
-      unlinkSync(LOCK);
-    } catch {
-      // Already gone.
-    }
-    throw error;
-  }
-  return { fd, owner };
-}
-
-/** Removes this run's lock and only this run's: a lock someone else wrote is left in place. */
-function releaseLock(fd, owner) {
-  try {
-    if (readFileSync(LOCK, "utf8") === owner) unlinkSync(LOCK);
-  } catch {
-    // Already gone; nothing of ours to remove.
-  }
-  closeSync(fd);
-}
-
 /** Signals one test hook point and blocks until the test releases it; a no-op outside NODE_ENV=test. */
 function hookPause(point) {
   if (HOOK === undefined) return;
@@ -256,10 +307,14 @@ function hookPause(point) {
   }
 }
 
-function main() {
+function main(owner) {
   verifyBoundDirectory();
-  const lock = acquireLock();
+  // The lock is taken before the temp directory exists, so a busy home creates no artifact at all.
+  acquireLock(owner);
+  let tempOwned = false;
   try {
+    enterTemp();
+    tempOwned = true;
     hookPause("bound");
     enter("profiles");
     enter(PROFILE);
@@ -271,12 +326,15 @@ function main() {
     verifyBoundDirectory();
     syncGeneratedPackage(join(SIGNIN, GENERATED), fixtureText, pin);
   } finally {
-    releaseLock(lock.fd, lock.owner);
+    // Only a directory this run created is removed; a refused `enterTemp` leaves the foreign one alone.
+    if (tempOwned) rmSync(TEMP, { recursive: true, force: true });
+    releaseLock(owner);
   }
 }
 
 try {
-  main();
+  if (OWNER === undefined || OWNER === "") refuse("MATERIALIZE_FAILED", "MSTAR_MATERIALIZE_OWNER is required");
+  main(OWNER);
 } catch (error) {
   process.stderr.write(`${error instanceof Refusal ? error.message : `MATERIALIZE_FAILED: ${describe(error)}`}\n`);
   process.exitCode = 1;

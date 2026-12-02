@@ -1,5 +1,5 @@
 import { spawn, type ChildProcess } from "node:child_process";
-import { randomBytes } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync, type Stats } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, parse } from "node:path";
@@ -1226,24 +1226,30 @@ process.stdout.write(${JSON.stringify(DSH_PIN.version)});
     });
     // A real child is the behavior under test; wait for it to exist before cancelling mid-stage. The
     // bound keeps a launch regression from scheduling timers after the runner gave up on this case.
-    const deadline = Date.now() + 2_000;
+    let outcome: Awaited<typeof settled> | undefined;
     try {
+      const deadline = Date.now() + 2_000;
       while (!existsSync(ready)) {
-        if (settledEarly) throw new Error("the guard assertion settled before it launched a cancellable child");
+        if (settledEarly) {
+          const early = await settled;
+          throw new Error(
+            "the guard assertion settled before it launched a cancellable child",
+            early.ok ? undefined : { cause: early.error },
+          );
+        }
         if (Date.now() >= deadline) throw new Error(`the guard launched no child within 2 s (marker ${ready})`);
         await new Promise((resolve) => setTimeout(resolve, 10));
       }
-    } catch (error) {
-      // Abort and join before the readiness failure escapes: nothing outlives a failed case.
       controller.abort();
-      await settled;
-      throw error;
+    } finally {
+      // One cleanup owner for every exit from the readiness block: abort (idempotent) and join
+      // before any failure escapes, so nothing outlives a failed case.
+      controller.abort();
+      outcome = await settled;
     }
-    controller.abort();
-    const outcome = await settled;
 
-    expect(outcome.ok).toBe(true);
-    if (!outcome.ok) return;
+    expect(outcome?.ok).toBe(true);
+    if (outcome === undefined || !outcome.ok) return;
     expect(outcome.value.ok).toBe(false);
     expect(outcome.value.violations).toEqual([expect.objectContaining({ kind: "launch", stage: "version", code: "CANCELLED" })]);
   });
@@ -1466,7 +1472,7 @@ function startMaterializer(approved: snapshot.HomeIdentity, hook: string): Mater
       String(approved.ino),
       approved.path,
     ],
-    { cwd: approved.path, env: { NODE_ENV: "test", MSTAR_MATERIALIZE_HOOK: hook }, stdio: ["ignore", "ignore", "pipe"] },
+    { cwd: approved.path, env: { NODE_ENV: "test", MSTAR_MATERIALIZE_HOOK: hook, MSTAR_MATERIALIZE_OWNER: randomUUID() }, stdio: ["ignore", "ignore", "pipe"] },
   );
   let stderr = "";
   child.stderr.on("data", (chunk: Buffer) => {

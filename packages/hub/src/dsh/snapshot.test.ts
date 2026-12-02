@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { chmodSync, closeSync, cpSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, closeSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import * as os from "node:os";
 import { basename, dirname, join, parse, resolve } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -1706,6 +1706,26 @@ describe("materializeConsoleProfile", () => {
     }
   };
 
+  /** The copy child publishes its pid at the hook point; only a real clock crosses that boundary. */
+  const waitForFile = async (path: string): Promise<void> => {
+    const deadline = Date.now() + 10_000;
+    while (!existsSync(path)) {
+      if (Date.now() >= deadline) throw new Error(`timed out waiting for ${path}`);
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+  };
+
+  /** One immediate probe: a joined child is reaped before the call, so no retry may hide a delay. */
+  const pidAlive = (pid: number): boolean => {
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ESRCH") return false;
+      throw error;
+    }
+  };
+
   it("refuses a same-inode root relocated to another canonical path", async () => {
     const home = join(base, "home");
     const moved = join(base, "moved-home");
@@ -1776,6 +1796,21 @@ describe("materializeConsoleProfile", () => {
     expect(existsSync(join(home, "profiles"))).toBe(false);
   });
 
+  it("refuses a symlinked lock without following or removing it", async () => {
+    const home = join(base, "home");
+    const outside = join(base, "outside.lock");
+    mkdirSync(home);
+    writeFileSync(outside, "foreign-owner");
+    symlinkSync(outside, join(home, ".guard-materialize.lock"));
+
+    await expect(materialize(home)).rejects.toThrow(/HOME_BUSY/);
+
+    // Exclusive link creation refuses the entry without following it, and nothing of ours is written.
+    expect(readFileSync(outside, "utf8")).toBe("foreign-owner");
+    expect(lstatSync(join(home, ".guard-materialize.lock")).isSymbolicLink()).toBe(true);
+    expect(existsSync(join(home, "profiles"))).toBe(false);
+  });
+
   it("refuses conflicting destination content without deleting it", async () => {
     const home = join(base, "home");
     const profile = join(home, "profiles", "factory-console");
@@ -1814,24 +1849,101 @@ describe("materializeConsoleProfile", () => {
     await materialize(home);
 
     expect(readFileSync(join(signin, "package.json"), "utf8")).toBe(first);
-    expect(existsSync(join(home, ".guard-materialize.lock"))).toBe(false);
+    // Both the lock and this run's temp directory are the child's to remove on an ordinary exit.
+    expect(readdirSync(home).filter((name) => name.startsWith(".guard-materialize"))).toEqual([]);
     expect(readdirSync(signin).filter((name) => name.endsWith(".tmp"))).toEqual([]);
   });
 
-  it("refuses a planted package.json.tmp symlink without writing outside", async () => {
+  it("refuses a destination symlink without writing through it", async () => {
     const home = join(base, "home");
     const outside = join(base, "outside.json");
     const signin = join(home, "profiles", "factory-console", "signin");
     mkdirSync(signin, { recursive: true });
     writeFileSync(outside, "safe");
-    symlinkSync(outside, join(signin, "package.json.tmp"));
+    symlinkSync(outside, join(signin, "package.json"));
 
     await expect(materialize(home)).rejects.toBeInstanceOf(TargetInvalidError);
 
     expect(readFileSync(outside, "utf8")).toBe("safe");
-    // The refused write owns no entry at that name, so the planted one stays.
-    expect(existsSync(join(signin, "package.json.tmp"))).toBe(true);
+    // A symlink is not a regular destination: it is refused, never replaced or followed.
+    expect(readdirSync(join(home, "profiles", "factory-console", "signin")).includes("package.json")).toBe(true);
+    expect(existsSync(join(home, ".guard-materialize.lock"))).toBe(false);
   });
+
+  it("refuses an already-aborted copy before it creates a lock or a child", async () => {
+    const home = join(base, "home");
+    mkdirSync(home);
+    const handle = openHome(homeIdentity(home));
+    try {
+      await expect(materializeConsoleProfile(handle, AbortSignal.abort())).rejects.toThrow(/CANCELLED/);
+      expect(readdirSync(home)).toEqual([]);
+    } finally {
+      handle.close();
+    }
+  });
+
+  it("cancels an in-flight copy only after the writer is joined and removes its artifacts", async () => {
+    const home = join(base, "home");
+    mkdirSync(home);
+    const hook = mkdtempSync(join(os.tmpdir(), "dsh-materialize-hook-"));
+    const handle = openHome(homeIdentity(home));
+    // The child's own artifacts: the token lock and the run-specific temp directory.
+    const artifacts = (): string[] => readdirSync(home).filter((name) => name.startsWith(".guard-materialize"));
+    try {
+      const controller = new AbortController();
+      const pending = materializeConsoleProfile(handle, controller.signal, {
+        timeoutMs: 20_000,
+        env: { NODE_ENV: "test", MSTAR_MATERIALIZE_HOOK: hook },
+      });
+      const marker = join(hook, "bound");
+      await waitForFile(marker);
+      // Premise: the copy holds the lock and a temp directory before the cancel lands.
+      expect(artifacts()).toContain(".guard-materialize.lock");
+      expect(artifacts().some((name) => name.startsWith(".guard-materialize.tmp-"))).toBe(true);
+      const childPid = Number(readFileSync(marker, "utf8"));
+
+      controller.abort();
+      await expect(pending).rejects.toThrow(/CANCELLED/);
+      // The child ignores SIGTERM while hooked, so this observes the supervisor's kill-and-join,
+      // not a signal death: it is gone the moment the cancellation settles, before any home cleanup.
+      expect(pidAlive(childPid)).toBe(false);
+      expect(artifacts()).toEqual([]);
+      // The recovered lock and temp directory leave the home usable for the next run.
+      await materialize(home);
+      expect(existsSync(join(home, "profiles", "factory-console", "signin", "package.json"))).toBe(true);
+    } finally {
+      handle.close();
+      rmSync(hook, { recursive: true, force: true });
+    }
+  }, 30_000);
+
+  it("bounds an in-flight copy, recovers its artifacts and allows a retry", async () => {
+    const home = join(base, "home");
+    mkdirSync(home);
+    const hook = mkdtempSync(join(os.tmpdir(), "dsh-materialize-hook-"));
+    const handle = openHome(homeIdentity(home));
+    try {
+      const pending = materializeConsoleProfile(handle, undefined, {
+        timeoutMs: 300,
+        env: { NODE_ENV: "test", MSTAR_MATERIALIZE_HOOK: hook },
+      });
+      const marker = join(hook, "bound");
+      await waitForFile(marker);
+      expect(readdirSync(home)).toContain(".guard-materialize.lock");
+      const childPid = Number(readFileSync(marker, "utf8"));
+
+      await expect(pending).rejects.toThrow(/MATERIALIZE_FAILED/);
+      // A pure deadline stays a bounded materialization failure, and it is settled only after the
+      // child is reaped: nothing keeps writing into a home the caller may now remove.
+      expect(pidAlive(childPid)).toBe(false);
+      expect(readdirSync(home).filter((name) => name.startsWith(".guard-materialize"))).toEqual([]);
+      await materialize(home);
+      expect(existsSync(join(home, "profiles", "factory-console", "signin", "package.json"))).toBe(true);
+    } finally {
+      handle.close();
+      rmSync(hook, { recursive: true, force: true });
+    }
+  }, 30_000);
 
   it("refuses a profiles symlink outside the home and writes nothing there", async () => {
     const home = join(base, "home");

@@ -1,5 +1,4 @@
-import { execFile } from "node:child_process";
-import { createHash, randomBytes } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import {
   closeSync,
   constants,
@@ -11,6 +10,7 @@ import {
   openSync,
   readdirSync,
   readFileSync,
+  readSync,
   realpathSync,
   renameSync,
   rmSync,
@@ -20,9 +20,9 @@ import {
 import { userInfo } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
-import { promisify } from "node:util";
 import { rowsOf } from "./compare.ts";
 import { DSH_PIN, PROFILE_IDS, type DshTarget, type ProfileId, type RunDsh } from "./pin.ts";
+import { collectTree, isAborted, launchTree, type TreeChild } from "./process.ts";
 import { normalizeDump, serializeTree, type NormalizedTree } from "./yaml.ts";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -289,20 +289,97 @@ export function openHome(approved: HomeIdentity, seams: HomeOpenSeams = {}): Hom
 
 /** The child that performs the copy; plain .mjs so no build step stands between it and the guard. */
 const MATERIALIZER = join(HERE, "materialize-console.mjs");
-const runMaterializer = promisify(execFile);
 /** A console copy has no reason to outlive the dump stage: the bound keeps cleanup from waiting on it. */
 const MATERIALIZE_TIMEOUT_MS = 30_000;
+/** The child's stderr carries one refusal line; the cap keeps a runaway child out of the report. */
+const MATERIALIZE_STDERR_BYTES = 8_192;
+/** The single materialization lock inside the approved home; the child creates it, this process reads it. */
+const MATERIALIZE_LOCK = ".guard-materialize.lock";
+
+/** Test seams: a shorter bound and extra child environment, never used by the guard. */
+export interface MaterializeSeams {
+  readonly timeoutMs?: number;
+  readonly env?: NodeJS.ProcessEnv;
+}
 
 /** The refusals the child reports; anything else is a materializer failure. */
 const MATERIALIZE_REFUSAL = /^(HOME_CHANGED|HOME_BUSY|PROFILE_DESTINATION_OUTSIDE_HOME|PROFILE_DESTINATION_CONFLICT): /;
 
+/** A lock record is one short line (the owner token); anything longer is not this run's record. */
+const MATERIALIZE_LOCK_BYTES = 256;
+
+/**
+ * Reads the lock record without following a final symlink and without blocking on a non-regular
+ * entry: a FIFO, a link, a directory or an oversized file yields no owner. The fd is always closed.
+ */
+function readLockRecord(path: string): { readonly owner?: string; readonly failure?: string } {
+  let fd: number | undefined;
+  try {
+    fd = openSync(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
+    if (!fstatSync(fd).isFile()) return {};
+    const buffer = Buffer.alloc(MATERIALIZE_LOCK_BYTES + 1);
+    const read = readSync(fd, buffer, 0, buffer.length, 0);
+    if (read <= 0 || read > MATERIALIZE_LOCK_BYTES) return {};
+    return { owner: buffer.subarray(0, read).toString("utf8") };
+  } catch (error) {
+    // Absent, a link, or not a path at all: not this run's lock, and nothing to report.
+    const code = errorCode(error);
+    if (code === "ENOENT" || code === "ENOTDIR" || code === "ELOOP") return {};
+    return { failure: causeOf(error) };
+  } finally {
+    if (fd !== undefined) closeSync(fd);
+  }
+}
+
+/**
+ * Removes the artifacts of this run only: the token-named temp directory and staging lock, and a lock
+ * whose content is this run's token. A foreign entry at any of those names is left in place, and a
+ * removal failure is returned so it can never pass as a clean run.
+ */
+function removeOwnedArtifacts(homePath: string, owner: string): string | undefined {
+  const lock = join(homePath, MATERIALIZE_LOCK);
+  const stagedLock = `${lock}.${owner}`;
+  const temp = join(homePath, `.guard-materialize.tmp-${owner}`);
+  const failures: string[] = [];
+  const record = readLockRecord(lock);
+  if (record.failure !== undefined) failures.push(`${lock}: ${record.failure}`);
+  else if (record.owner === owner) {
+    try {
+      rmSync(lock, { force: true });
+    } catch (error) {
+      failures.push(`${lock}: ${causeOf(error)}`);
+    }
+  }
+  for (const path of [stagedLock, temp]) {
+    try {
+      const stats = lstatSync(path);
+      // A symlink here is somebody else's entry: removing it would be deleting their link.
+      if (!stats.isDirectory() && !stats.isFile()) continue;
+      rmSync(path, { recursive: stats.isDirectory(), force: true });
+    } catch (error) {
+      if (errorCode(error) !== "ENOENT") failures.push(`${path}: ${causeOf(error)}`);
+    }
+  }
+  return failures.length === 0 ? undefined : `residue in ${homePath}: ${failures.join("; ")}`;
+}
+
 /**
  * Materializes the console profile through a child whose cwd is the approved directory. This
  * process writes nothing: the child re-opens `.`, refuses unless it is the approved inode, takes an
- * owner lock for the whole copy and syncs idempotently, so a replacement cannot receive a write and
- * two runs cannot overwrite each other.
+ * owner-token lock for the whole copy and syncs idempotently, so a replacement cannot receive a
+ * write and two runs cannot overwrite each other.
+ *
+ * The child is supervised by the shared tree owner: it is reaped before this function returns, and
+ * only then may the artifacts of this run be removed. A cancellation therefore cannot release the
+ * bound home while the copy is still writing into it.
  */
-export async function materializeConsoleProfile(home: HomeHandle, signal?: AbortSignal): Promise<void> {
+export async function materializeConsoleProfile(
+  home: HomeHandle,
+  signal?: AbortSignal,
+  seams: MaterializeSeams = {},
+): Promise<void> {
+  const owner = randomUUID();
+  const timeoutMs = seams.timeoutMs ?? MATERIALIZE_TIMEOUT_MS;
   const args = [
     MATERIALIZER,
     join(HERE, "profiles"),
@@ -310,25 +387,52 @@ export async function materializeConsoleProfile(home: HomeHandle, signal?: Abort
     String(home.identity.dev),
     String(home.identity.ino),
     home.identity.path,
+    owner,
   ];
+  let child: TreeChild;
   try {
-    await runMaterializer(process.execPath, args, {
+    child = launchTree(process.execPath, args, {
       cwd: home.identity.path,
-      env: { DSH_HOME: home.identity.path, DSH_TELEMETRY_DISABLED: "1" },
-      maxBuffer: 64 * 1024,
-      timeout: MATERIALIZE_TIMEOUT_MS,
+      env: {
+        DSH_HOME: home.identity.path,
+        DSH_TELEMETRY_DISABLED: "1",
+        ...seams.env,
+        // The run's token is not a seam: a test may add environment, never replace its owner identity.
+        MSTAR_MATERIALIZE_OWNER: owner,
+      },
+      deadlineMs: timeoutMs,
       ...(signal === undefined ? {} : { signal }),
     });
   } catch (error) {
-    const stderr = error !== null && typeof error === "object" && "stderr" in error && typeof error.stderr === "string" ? error.stderr : "";
-    const line = (stderr.split("\n")[0] ?? "").trim();
+    // A launch signal that already fired creates no process, no lock and no temp directory.
     throw new TargetInvalidError(
-      `TARGET_INVALID: ${MATERIALIZE_REFUSAL.test(line) ? line : `MATERIALIZE_FAILED: ${line.length === 0 ? causeOf(error) : line}`}`,
+      isAborted(signal)
+        ? "TARGET_INVALID: CANCELLED: the console materialization was cancelled before it started"
+        : `TARGET_INVALID: MATERIALIZE_FAILED: ${causeOf(error)}`,
     );
   }
-  // The name must still resolve to the directory the child wrote into: a rename or a replacement
-  // that happened while the child ran is refused, not accepted.
+  const collected = await collectTree(child, { stdoutBytes: 4_096, stderrBytes: MATERIALIZE_STDERR_BYTES });
+
+  const line = (collected.stderr.split("\n")[0] ?? "").trim();
+  let failure: string | undefined;
+  if (collected.aborted) failure = "TARGET_INVALID: CANCELLED: the console materialization was cancelled";
+  else if (child.spawnError !== undefined) failure = `TARGET_INVALID: MATERIALIZE_FAILED: ${causeOf(child.spawnError)}`;
+  else if (child.deadline.expired) failure = `TARGET_INVALID: MATERIALIZE_FAILED: the console materialization did not finish within ${timeoutMs} ms`;
+  else if (collected.stdoutOversized || collected.forced) failure = "TARGET_INVALID: MATERIALIZE_FAILED: output closed before EOF";
+  else if (collected.exit.signal !== null) failure = `TARGET_INVALID: MATERIALIZE_FAILED: signal ${collected.exit.signal}`;
+  else if (collected.exit.code !== 0) {
+    failure = MATERIALIZE_REFUSAL.test(line)
+      ? `TARGET_INVALID: ${line}`
+      : `TARGET_INVALID: MATERIALIZE_FAILED: ${line.length === 0 ? `exit ${String(collected.exit.code)}` : line}`;
+  }
+
+  // The child is joined, so nothing can write here any more. The name must still resolve to the
+  // directory the child wrote into: a rename or a replacement while it ran is refused, not accepted,
+  // and its artifacts stay inside the moved inode rather than being removed from the new one.
   verifyHomePath(home.identity);
+  const residue = removeOwnedArtifacts(home.identity.path, owner);
+  if (failure !== undefined) throw new TargetInvalidError(failure);
+  if (residue !== undefined) throw new TargetInvalidError(`TARGET_INVALID: MATERIALIZE_FAILED: ${residue}`);
 }
 
 /** The frozen snapshot document for one profile, as JSON text. */

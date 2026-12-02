@@ -22,6 +22,8 @@ export interface TreeSeams {
 
 export interface TreeOptions extends TreeSeams {
   readonly env?: NodeJS.ProcessEnv;
+  /** The directory the child binds as its cwd; the materializer's write binding depends on it. */
+  readonly cwd?: string;
   readonly deadlineMs: number;
   /** The SDK smoke writes JSON-RPC to the child; without this the child's stdin is closed. */
   readonly stdin?: boolean;
@@ -84,6 +86,7 @@ export function launchTree(command: string, args: readonly string[], options: Tr
   const platform = options.platform ?? process.platform;
   const child = spawn(command, [...args], {
     env: options.env,
+    ...(options.cwd === undefined ? {} : { cwd: options.cwd }),
     stdio: [options.stdin === true ? "pipe" : "ignore", "pipe", "pipe"],
     detached: platform !== "win32",
   });
