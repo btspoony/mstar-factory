@@ -1,6 +1,6 @@
 # ADR: Repo mount exclusivity
 
-Status: proposed — the shared mount is decided and replaces the PRD's exclusive lock; the mount registry and the provisioner guards are not built, and the harness-side coordinator rule this record leans on is tracked with mstar-harness
+Status: proposed — the shared mount is decided and replaces the PRD's exclusive lock; the harness-side coordinator rule this record leans on is tracked with mstar-harness
 Date: 2026-12-01
 Depends on: proposed/architecture/2026-12-01-factory-and-harness-lifecycle-authority.md
 

@@ -1,6 +1,6 @@
 # ADR: The desktop shell is an isolated sub-package whose Rust build output lives outside the repository and whose release build runs only in CI
 
-Status: proposed — decided ahead of the first `apps/desktop` commit; promotion waits on the first two parallel worktree builds that share one target directory and on the first CI release build
+Status: proposed — decided; promotion waits on the first two parallel worktree builds that share one target directory and on the first CI release build
 Date: 2026-12-01
 Depends on: `proposed/architecture/2026-12-01-pet-shell-technology.md` (A-26)
 
