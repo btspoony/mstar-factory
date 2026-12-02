@@ -684,17 +684,7 @@ export async function ensureInstalled(
     const lock = acquireLock(homePath, remove, options.writeToken);
     if (!lock.ok) return lock;
     const lockPath = join(homePath, INSTALL_LOCK);
-    // A handled home change strands the lease in a home this call can no longer reach; report the path
-    // instead of traversing the stale or replacement directory to remove it.
-    const reportLease = (refusal: InstallRefusal): InstallRefusal => ({
-      ...refusal,
-      cleanup: [...(refusal.cleanup ?? []), lockPath],
-    });
-    const verifyHeld = (): InstallRefusal | undefined => {
-      const refusal = verify();
-      return refusal === undefined ? undefined : reportLease(refusal);
-    };
-    // Every leased exit funnels through here: an unresolved lease becomes residue, never a silent blocker.
+    // Every leased exit funnels through here; only the residue that actually survives release is reported.
     const finish = (result: InstallResult): InstallResult => {
       const residue =
         verify() === undefined
@@ -703,7 +693,7 @@ export async function ensureInstalled(
       return withLeaseResidue(result, residue);
     };
     try {
-      const changedAfterLock = verifyHeld();
+      const changedAfterLock = verify();
       if (changedAfterLock !== undefined) return finish(changedAfterLock);
 
       // Two levels: the runtime root belongs to the Hub inside the home, and the executable to runtime/.
@@ -736,7 +726,7 @@ export async function ensureInstalled(
         const identity = ready.identity;
         const probed = await probe(home, runtimeDir, executable, collectTree, options.installDeadlineMs);
         // After any completed probe, a replaced home must not continue into staging or report satisfied.
-        const changedDuringProbe = verifyHeld();
+        const changedDuringProbe = verify();
         if (changedDuringProbe !== undefined) return finish(changedDuringProbe);
         if (probed.ok) {
           // A probe can move its own runtime and leave a link at the canonical name; the root must still
@@ -774,11 +764,11 @@ export async function ensureInstalled(
       }
 
       const staged = await stageRuntime(home, options);
-      if (!staged.ok) return finish(staged.code === "DSH_INSTALL_HOME_CHANGED" ? reportLease(staged) : staged);
+      if (!staged.ok) return finish(staged);
 
       // A swapped home is refused before the publication renames; both unresolved paths are reported and
       // the stale spelling is never touched.
-      const changedAfterStaging = verifyHeld();
+      const changedAfterStaging = verify();
       if (changedAfterStaging !== undefined) {
         return finish({ ...changedAfterStaging, cleanup: [...(changedAfterStaging.cleanup ?? []), staged.staging] });
       }
@@ -823,7 +813,7 @@ export async function ensureInstalled(
       // The published runtime is usable even when removing this call's old copy fails.
       const cleanupAfterPublish = previous ? cleanup(oldDir) : [];
 
-      const changedAfterPublish = verifyHeld();
+      const changedAfterPublish = verify();
       if (changedAfterPublish !== undefined) return finish(changedAfterPublish);
 
       return finish({

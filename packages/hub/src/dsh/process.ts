@@ -165,12 +165,11 @@ function decode(chunks: readonly Buffer[]): string {
 /**
  * Collects one supervised child: the stdout bound terminates the tree when crossed, stderr is
  * truncated and never a failure, and a descendant that outlives its leader is reclaimed once.
- * Captured stdout is decoded on first read only; `decodeText` is the test seam for that laziness.
+ * Captured stdout is decoded once, on first read.
  */
 export async function collectTree(
   child: TreeChild,
   limits: CollectLimits,
-  decodeText: (chunks: readonly Buffer[]) => string = decode,
 ): Promise<Collected> {
   const stdoutChunks: Buffer[] = [];
   const stderrChunks: Buffer[] = [];
@@ -219,7 +218,7 @@ export async function collectTree(
     exit,
     get stdout(): string {
       if (stdoutMode === "count") return "";
-      if (decodedStdout === undefined) decodedStdout = decodeText(stdoutChunks);
+      if (decodedStdout === undefined) decodedStdout = decode(stdoutChunks);
       return decodedStdout;
     },
     stderr: stderrMode === "tail" ? stderrTail.toString("utf8") : decode(stderrChunks),
