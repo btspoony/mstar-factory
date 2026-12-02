@@ -410,6 +410,15 @@ describe("assertDsh", () => {
     expect(existsSync(join(home, "profiles", "factory-console", "package.json"))).toBe(true);
   });
 
+  it("runs the console dump after a successful materialization", async () => {
+    const calls: Call[] = [];
+
+    const report = await assertDsh(target(), { profiles: ["console"], run: fakeRun(calls), materialize: async () => {} });
+
+    expect(report.profiles).toEqual([{ id: "console", ok: true }]);
+    expect(calls.map((call) => call.stage)).toEqual(["version", "dump"]);
+  });
+
   it("accepts an absent console profiles directory and creates it inside the home", async () => {
     const home = directory("dsh-guard-");
 
@@ -658,6 +667,30 @@ describe("assertDsh", () => {
       { kind: "launch", stage: "dump", profile: "console", code: "TARGET_INVALID", message: expect.stringContaining("TARGET_INVALID") },
     ]);
     expect(calls.map((call) => call.stage)).toEqual(["version", "dump", "dump"]);
+  });
+
+  it("reports a HOME_BUSY materialization failure as TARGET_INVALID without dumping", async () => {
+    const calls: Call[] = [];
+
+    const report = await assertDsh(target(), {
+      profiles: ["console"],
+      run: fakeRun(calls),
+      materialize: async () => {
+        throw new Error("HOME_BUSY: held by pid 1");
+      },
+    });
+
+    expect(report.profiles).toEqual([{ id: "console", ok: false }]);
+    expect(report.violations).toEqual([
+      {
+        kind: "launch",
+        stage: "dump",
+        profile: "console",
+        code: "TARGET_INVALID",
+        message: "TARGET_INVALID: MATERIALIZE_FAILED: HOME_BUSY: held by pid 1",
+      },
+    ]);
+    expect(calls.some((call) => call.stage === "dump")).toBe(false);
   });
 
   it("returns BASELINE boundary violations before starting a process", async () => {

@@ -244,13 +244,24 @@ async function assertApproved(
   for (const id of requested) {
     const before = violations.length;
     let descendants: "alive" | "unverified" | undefined;
-    try {
-      if (id === "console") {
+    if (id === "console") {
+      try {
         await (options.materialize ?? materializeConsoleProfile)(home);
         // A seam can interleave a path change after the child bound the directory; the run refuses
         // a name that no longer resolves to the approved inode instead of accepting the copy.
         verifyHomePath(home.identity);
+      } catch (error) {
+        // No dump ran, so this is a materialization failure of the target, never an unparsable dump.
+        const failure =
+          error instanceof TargetInvalidError
+            ? error
+            : new TargetInvalidError(`TARGET_INVALID: MATERIALIZE_FAILED: ${error instanceof Error ? error.message : String(error)}`);
+        violations.push(launchViolation("dump", failure, id));
+        profiles.push({ id, ok: false });
+        continue;
       }
+    }
+    try {
       const result = await run("dump", dumpArgs(id));
       if (typeof result !== "string") descendants = result.descendants;
       const dumped = normalizeDump(typeof result === "string" ? result : result.stdout, canonical.dshHome);
