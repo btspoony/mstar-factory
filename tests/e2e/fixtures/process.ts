@@ -420,14 +420,14 @@ export async function startServe(
  */
 export async function runServeToExit(
   stateDir: string,
-  options: { readonly dshHome: string; readonly port: number },
+  options: { readonly dshHome: string; readonly port: number; readonly env?: NodeJS.ProcessEnv },
 ): Promise<{
   readonly code: number | null;
   readonly signal: NodeJS.Signals | null;
   readonly output: string;
   readonly leaksBearer: boolean;
 }> {
-  const result = await runCli(["serve"], serveEnv(stateDir, options), { timeoutMs: 10_000 });
+  const result = await runCli(["serve"], { ...serveEnv(stateDir, options), ...options.env }, { timeoutMs: 10_000 });
   if (result.timedOut) throw new Error("hub serve did not exit within 10 s");
   const raw = Buffer.concat([result.stdout, result.stderr]);
   return {

@@ -1,4 +1,5 @@
-import { chmodSync, closeSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, statSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { chmodSync, closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, statSync, writeFileSync } from "node:fs";
 import { createServer, type AddressInfo } from "node:net";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -249,14 +250,43 @@ describe("startup", () => {
     await new Promise<void>((ready) => blocker.listen(0, "127.0.0.1", ready));
     const { port } = blocker.address() as AddressInfo;
     try {
-      const result = await runServeToExit(repo.stateDir, { dshHome, port });
+      // The observer records every `net.Server` listen attempt in the child before delegating.
+      const preload = new URL("./fixtures/observe-listen.mjs", import.meta.url).href;
+      const attempts = join(repo.root, "listen.log");
+      const installed = join(repo.root, "listen.ready");
+      // Proves the observer intercepts a real listen: an empty log is "no attempt", not "no wrapper".
+      const control = join(repo.root, "listen-control.log");
+      execFileSync(
+        process.execPath,
+        ["--import", preload, "-e", "require('node:net').createServer().listen(0, () => process.exit(0))"],
+        {
+          env: {
+            ...process.env,
+            MSTAR_OBSERVE_LISTEN_LOG: control,
+            MSTAR_OBSERVE_LISTEN_READY: `${control}.ready`,
+          },
+          timeout: 5_000,
+        },
+      );
+      expect(readFileSync(control, "utf8")).toBe("listen port 0\n");
+
+      const result = await runServeToExit(repo.stateDir, {
+        dshHome,
+        port,
+        env: {
+          NODE_OPTIONS: [process.env.NODE_OPTIONS, `--import ${preload}`].filter(Boolean).join(" "),
+          MSTAR_OBSERVE_LISTEN_LOG: attempts,
+          MSTAR_OBSERVE_LISTEN_READY: installed,
+        },
+      });
 
       // Step 5 fails on the fake's `--dump-config`: exit 1 before the lease DB, the token or a bind.
       expect(result.code).toBe(1);
       expect(result.signal).toBeNull();
       expect(result.output).toContain("hub: DSH_ASSERT_FAILED");
-      // The owned port was never attempted, so the refusal preceded the bind.
-      expect(result.output).not.toContain("HUB_PORT_OCCUPIED");
+      // The observer was installed and saw no bind attempt, so the refusal preceded the bind.
+      expect(readFileSync(installed, "utf8")).toBe("wrapped\n");
+      expect(existsSync(attempts) ? readFileSync(attempts, "utf8") : "").toBe("");
       expect(readToken(repo.stateDir)).toBe(stale);
       expect(readdirSync(repo.stateDir)).toEqual(["hub.token"]);
       const homeEntries = readdirSync(dshHome);
