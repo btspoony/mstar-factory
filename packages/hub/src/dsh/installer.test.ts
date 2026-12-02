@@ -1,7 +1,7 @@
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { once } from "node:events";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import * as os from "node:os";
 import { dirname, join, win32 } from "node:path";
@@ -122,6 +122,23 @@ describe("removeResidue", () => {
 
     expect(readdirSync(dir).sort()).toEqual([MANAGED_HOME_MARKER, ...preserved].sort());
     expect(preserved.map((name) => identityOf(join(dir, name)))).toEqual(before);
+  });
+
+  it("returns the residue paths whose removal failed", () => {
+    const dir = managedHome().identity.path;
+    const failing = join(dir, `${STAGING_PREFIX}1`);
+    const removed = join(dir, `${OLD_PREFIX}1`);
+    mkdirSync(failing);
+    mkdirSync(removed);
+
+    const residue = removeResidue(managedHome(), (path) => {
+      if (path === failing) throw new Error("EBUSY: still mounted");
+      rmSync(path, { recursive: true, force: true });
+    });
+
+    expect(residue).toEqual([failing]);
+    expect(existsSync(failing)).toBe(true);
+    expect(existsSync(removed)).toBe(false);
   });
 });
 
@@ -427,28 +444,50 @@ describe("stageRuntime", () => {
     expect(readFileSync(staging, "utf8")).toBe("foreign\n");
   });
 
-  it.skipIf(process.platform === "win32")("preserves the primary refusal and reports residue when cleanup fails", async () => {
+  it("classifies an initial residue-removal failure with the surviving path", async () => {
+    const residuePath = join(managedHome().identity.path, `${STAGING_PREFIX}999`);
+    mkdirSync(residuePath);
+    const run: InstallRun = async () => {
+      throw new Error("must not run");
+    };
+
+    const result = await stageRuntime(managedHome(), {
+      run,
+      remove: () => {
+        throw new Error("EBUSY: still mounted");
+      },
+    });
+
+    expect(result.ok).toBe(false);
+    if (result.ok) return;
+    expect(result.code).toBe("DSH_INSTALL_FAILED");
+    expect(result.cleanup).toEqual([residuePath]);
+    expect(result.message).toContain(residuePath);
+    expect(existsSync(residuePath)).toBe(true);
+    expect(existsSync(join(managedHome().identity.path, `${STAGING_PREFIX}${process.pid}`))).toBe(false);
+  });
+
+  it("preserves the primary refusal and reports residue when cleanup fails", async () => {
     const run: InstallRun = async (argv) => {
       const staging = stagingDirOf(argv);
       writeStagedPackage(staging);
-      mkdirSync(join(staging, "poison"));
-      writeFileSync(join(staging, "poison", "file"), "x");
-      chmodSync(join(staging, "poison"), 0o500);
+      writeFileSync(join(staging, ".npm"), "");
       return runResult();
     };
     const staging = join(managedHome().identity.path, `${STAGING_PREFIX}${process.pid}`);
 
-    try {
-      const result = await stageRuntime(managedHome(), { run });
+    const result = await stageRuntime(managedHome(), {
+      run,
+      remove: () => {
+        throw new Error("EBUSY: still mounted");
+      },
+    });
 
-      expect(result.ok).toBe(false);
-      if (result.ok) return;
-      expect(result.code).toBe("DSH_INSTALL_STAGING_POLLUTED");
-      expect(result.cleanup).toEqual([staging]);
-      expect(existsSync(staging)).toBe(true);
-    } finally {
-      chmodSync(join(staging, "poison"), 0o700);
-    }
+    expect(result.ok).toBe(false);
+    if (result.ok) return;
+    expect(result.code).toBe("DSH_INSTALL_STAGING_POLLUTED");
+    expect(result.cleanup).toEqual([staging]);
+    expect(existsSync(staging)).toBe(true);
   });
 
   it("installs the exact pin from an isolated local registry", async () => {

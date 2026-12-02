@@ -60,6 +60,8 @@ export interface InstallOptions {
   readonly installDeadlineMs?: number;
   /** The npm command seam; production is `launchTree` + `collectTree`. */
   readonly run?: InstallRun;
+  /** Deterministic cleanup-failure seam; production is `rmSync`. */
+  readonly remove?: (path: string) => void;
 }
 
 /** A version probe has no reason to outlive 5 s. */
@@ -103,13 +105,26 @@ export function npmCliPath(
   return join(dirname(dirname(canonicalize(node))), "lib", "node_modules", "npm", "bin", "npm-cli.js");
 }
 
-/** Removes only this Hub's `<home>/.staging-*` and `<home>/runtime.old-*` directories and links. */
-export function removeResidue(home: ManagedHome): void {
+/**
+ * Removes only this Hub's `<home>/.staging-*` and `<home>/runtime.old-*` directories and links, and
+ * returns the paths whose removal failed. `remove` is the deterministic test seam.
+ */
+export function removeResidue(
+  home: ManagedHome,
+  remove: (path: string) => void = (path) => rmSync(path, { recursive: true, force: true }),
+): readonly string[] {
+  const residue: string[] = [];
   for (const entry of readdirSync(home.identity.path, { withFileTypes: true })) {
     if (!entry.isDirectory() && !entry.isSymbolicLink()) continue;
     if (!entry.name.startsWith(STAGING_PREFIX) && !entry.name.startsWith(OLD_PREFIX)) continue;
-    rmSync(join(home.identity.path, entry.name), { recursive: true, force: true });
+    const path = join(home.identity.path, entry.name);
+    try {
+      remove(path);
+    } catch {
+      residue.push(path);
+    }
   }
+  return residue;
 }
 
 /** The exact-pin npm install; a test registry is the only caller-supplied source. */
@@ -170,10 +185,11 @@ export async function stageRuntime(
 ): Promise<{ readonly ok: true; readonly staging: string } | InstallRefusal> {
   let staging: string | undefined;
   let created = false;
+  const remove = options.remove ?? ((path: string) => rmSync(path, { recursive: true, force: true }));
   const cleanupStaging = (): string[] => {
     if (!created || staging === undefined) return [];
     try {
-      rmSync(staging, { recursive: true, force: true });
+      remove(staging);
       return [];
     } catch {
       return [staging];
@@ -185,7 +201,10 @@ export async function stageRuntime(
   };
 
   try {
-    removeResidue(home);
+    const residue = removeResidue(home, remove);
+    if (residue.length > 0) {
+      return { ...refuse("DSH_INSTALL_FAILED", `initial residue removal failed: ${residue.join(", ")}`), cleanup: residue };
+    }
     staging = join(home.identity.path, `${STAGING_PREFIX}${process.pid}`);
     mkdirSync(staging);
     created = true;
