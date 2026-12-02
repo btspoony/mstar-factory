@@ -479,6 +479,29 @@ describe("openManagedHome", () => {
     expect(failure.cleanup).toBeUndefined();
   });
 
+  it("reports a staging directory removed before its open as changed and keeps the residue", () => {
+    const resolution = resolved("home");
+    let staging = "";
+
+    const failure = expectCode(
+      () =>
+        openManagedHome(resolution, {
+          open: (approved) => {
+            staging = approved.path;
+            rmSync(staging, { recursive: true, force: true });
+            return openHome(approved);
+          },
+          remove: () => {
+            throw Object.assign(new Error("cleanup refused"), { code: "EIO" });
+          },
+        }),
+      "DSH_HOME_CHANGED",
+    );
+
+    expect(failure.message).toContain("HOME_CHANGED");
+    expect(failure.cleanup).toEqual([`${staging}: cleanup refused`]);
+  });
+
   it("reports a descriptor-open failure on a stable home as unwritable", () => {
     const dir = join(base, "owned");
     mkdirSync(dir);
