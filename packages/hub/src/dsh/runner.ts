@@ -127,6 +127,14 @@ export function createRunner(target: RunnerTarget): DshRunner {
       // A group that outlived its leader stays reported even when the reclaim killed it.
       const survivors = collected.descendantsBeforeReclaim !== "gone" ? collected.descendantsBeforeReclaim : collected.descendants;
       const descendants = survivors === "gone" ? undefined : survivors;
+      const tail = stderr.trim();
+      const cause =
+        collected.exit.signal !== null
+          ? `signal ${collected.exit.signal}`
+          : collected.exit.code !== 0
+            ? `exit ${String(collected.exit.code)}`
+            : undefined;
+      const exitDetail = cause === undefined ? undefined : tail.length === 0 ? cause : `${cause}: ${redact(tail)}`;
 
       if (cancelled) return failure("CANCELLED", "the run was cancelled", stdout, stderr, descendants);
       if (collected.stdoutOversized) return failure("BAD_OUTPUT", `output exceeded the ${stdoutLimit} byte bound`, stdout, stderr, descendants);
@@ -138,15 +146,18 @@ export function createRunner(target: RunnerTarget): DshRunner {
       if (child.deadline.expired) {
         return failure("TIMEOUT", `the run did not finish within ${request.deadlineMs} ms`, stdout, stderr, descendants);
       }
-      if (collected.exit.signal !== null || collected.exit.code !== 0) {
-        const tail = stderr.trim();
-        const cause = collected.exit.signal !== null ? `signal ${collected.exit.signal}` : `exit ${String(collected.exit.code)}`;
-        return failure("EXIT_NONZERO", tail.length === 0 ? cause : `${cause}: ${redact(tail)}`, stdout, stderr, descendants);
-      }
-      // A group that outlived its leader is never presented as a clean run.
+      // An observed survivor outranks the leader's own exit code, but never hides its diagnostic.
       if (descendants !== undefined) {
-        return failure("DESCENDANTS_ALIVE", `a descendant outlived the run (${descendants})`, stdout, stderr, descendants);
+        const detail = `a descendant outlived the run (${descendants})`;
+        return failure(
+          "DESCENDANTS_ALIVE",
+          exitDetail === undefined ? detail : `${detail}; ${exitDetail}`,
+          stdout,
+          stderr,
+          descendants,
+        );
       }
+      if (exitDetail !== undefined) return failure("EXIT_NONZERO", exitDetail, stdout, stderr, descendants);
       // A close that needed the bound may have discarded trailing output: never approve the prefix.
       if (collected.forced) return failure("BAD_OUTPUT", "output closed before EOF", stdout, stderr, descendants);
       return { ok: true, stdout, stderr };

@@ -36,6 +36,11 @@ export interface TreeChild {
   /** Set by the deadline timer; the caller reports `TIMEOUT` only from this flag. */
   readonly deadline: { readonly expired: boolean };
   readonly spawnError: NodeJS.ErrnoException | undefined;
+  /**
+   * The leader's group state sampled inside its `exit` event, before any reclaim. A descendant can
+   * exit before stdio closes, so anything sampled later can erase the survivor.
+   */
+  readonly descendantsAtLeaderExit: TreeState;
   /** True when the exit was settled without the stdio pipes closing naturally: output may be incomplete. */
   readonly outputForced: boolean;
   terminate(signal?: NodeJS.Signals): void;
@@ -71,6 +76,7 @@ export function launchTree(command: string, args: readonly string[], options: Tr
   });
   const deadline = { expired: false };
   let spawnError: NodeJS.ErrnoException | undefined;
+  let leaderExitTree: TreeState = "gone";
   let settled = false;
   let lastExit: TreeExit | null = null;
   let forced = false;
@@ -101,6 +107,9 @@ export function launchTree(command: string, args: readonly string[], options: Tr
   });
   child.on("exit", (code, signal) => {
     lastExit = { code, signal };
+    // The leader is reaped here, so the group now proves only its descendants; sample before the
+    // stdio close wait can outlive a finite-lived or inherited-pipe descendant.
+    leaderExitTree = treeState(child.pid ?? 0, options);
     boundedSettle(STDIO_EXIT_GRACE_MS);
   });
   child.on("close", (code, signal) => settle({ code, signal }));
@@ -117,6 +126,9 @@ export function launchTree(command: string, args: readonly string[], options: Tr
     },
     get outputForced() {
       return forced;
+    },
+    get descendantsAtLeaderExit() {
+      return leaderExitTree;
     },
     terminate: (signal = "SIGKILL") => terminateTree(tree, signal, options),
     forceClose: (graceMs = STDIO_DRAIN_MS) => boundedSettle(graceMs),
@@ -210,9 +222,11 @@ export async function collectTree(
     stderrBytes += kept.length;
   });
   const exit = await child.exited;
+  // Only the exit-event snapshot cannot lose the descendant to the stdio close wait or to the
+  // descendant's own later exit.
+  const beforeReclaim = child.descendantsAtLeaderExit;
   let group = await awaitTreeGone(child.pid);
-  const beforeReclaim = group;
-  if (group !== "gone") {
+  if (beforeReclaim !== "gone" || group !== "gone") {
     // A descendant that outlived its leader is still ours to reap before the report returns.
     terminateTree(child, "SIGKILL");
     group = await awaitTreeGone(child.pid);

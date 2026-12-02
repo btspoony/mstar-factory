@@ -232,4 +232,51 @@ process.stdout.write("done");
     expect(outcome.stdout).toBe("done");
     expect(await awaitDead(sleeperPid)).toBe(true);
   });
+
+  it("reports a survivor behind a nonzero exit as DESCENDANTS_ALIVE with the diagnostic", async () => {
+    const pidFile = join(base, "failed-sleeper.pid");
+    writeBin(`
+const { spawn } = require("node:child_process");
+const { writeFileSync } = require("node:fs");
+const sleeper = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
+sleeper.unref();
+writeFileSync(process.argv[2], String(sleeper.pid));
+process.stderr.write("leader-failed");
+process.exit(3);
+`);
+
+    const outcome = await runner.run({ args: [pidFile], deadlineMs: 10_000 });
+    const sleeperPid = Number(readFileSync(pidFile, "utf8"));
+
+    expect(outcome.ok).toBe(false);
+    if (outcome.ok) return;
+    expect(outcome.code).toBe("DESCENDANTS_ALIVE");
+    expect(outcome.descendants).toBe("alive");
+    expect(outcome.message).toContain("exit 3");
+    expect(outcome.message).toContain("leader-failed");
+    expect(await awaitDead(sleeperPid)).toBe(true);
+  });
+
+  it("reports a survivor behind a signal exit as DESCENDANTS_ALIVE with the diagnostic", async () => {
+    const pidFile = join(base, "signaled-sleeper.pid");
+    writeBin(`
+const { spawn } = require("node:child_process");
+const { writeFileSync } = require("node:fs");
+const sleeper = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
+sleeper.unref();
+writeFileSync(process.argv[2], String(sleeper.pid));
+process.stderr.write("leader-signaled", () => process.kill(process.pid, "SIGTERM"));
+`);
+
+    const outcome = await runner.run({ args: [pidFile], deadlineMs: 10_000 });
+    const sleeperPid = Number(readFileSync(pidFile, "utf8"));
+
+    expect(outcome.ok).toBe(false);
+    if (outcome.ok) return;
+    expect(outcome.code).toBe("DESCENDANTS_ALIVE");
+    expect(outcome.descendants).toBe("alive");
+    expect(outcome.message).toContain("SIGTERM");
+    expect(outcome.message).toContain("leader-signaled");
+    expect(await awaitDead(sleeperPid)).toBe(true);
+  });
 });

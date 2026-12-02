@@ -346,16 +346,71 @@ process.stdout.write("done");
 `,
     );
     const child = launchTree(process.execPath, [childScript, pidFile], { deadlineMs: 60_000 });
+    const collecting = collectTree(child, { stdoutBytes: 1_024, stderrBytes: 1_024 });
     const sleeperPid = await recorded(pidFile);
     tracked.push(sleeperPid);
 
-    const collected = await collectTree(child, { stdoutBytes: 1_024, stderrBytes: 1_024 });
+    const collected = await collecting;
 
     expect(collected.stdout).toBe("done");
     expect(collected.descendantsBeforeReclaim).toBe("alive");
     expect(collected.descendants).toBe("gone");
     expect(treeState(child.pid)).toBe("gone");
     expect(await awaitDead(sleeperPid)).toBe(true);
+  });
+
+  it("keeps a finite-lived descendant from the leader exit snapshot", async () => {
+    const dir = directory("dsh-collect-");
+    const pidFile = join(dir, "finite.pid");
+    const childScript = script(
+      dir,
+      "child.cjs",
+      `
+const { spawn } = require("node:child_process");
+const { writeFileSync } = require("node:fs");
+const descendant = spawn(process.execPath, ["-e", "setTimeout(() => {}, 300)"], { stdio: "ignore" });
+descendant.unref();
+writeFileSync(process.argv[2], String(descendant.pid));
+`,
+    );
+    const child = launchTree(process.execPath, [childScript, pidFile], { deadlineMs: 60_000 });
+    const collecting = collectTree(child, { stdoutBytes: 1_024, stderrBytes: 1_024 });
+    const descendantPid = await recorded(pidFile);
+    tracked.push(descendantPid);
+
+    const collected = await collecting;
+
+    // The old sample after the group poll would wait this descendant out and record `gone`.
+    expect(collected.descendantsBeforeReclaim).toBe("alive");
+    expect(collected.descendants).toBe("gone");
+    expect(await awaitDead(descendantPid)).toBe(true);
+  });
+
+  it("keeps an inherited-pipe descendant from the leader exit snapshot", async () => {
+    const dir = directory("dsh-collect-");
+    const pidFile = join(dir, "holder.pid");
+    const childScript = script(
+      dir,
+      "child.cjs",
+      `
+const { spawn } = require("node:child_process");
+const { writeFileSync } = require("node:fs");
+const holder = spawn(process.execPath, ["-e", "setTimeout(() => {}, 300)"], { stdio: "inherit" });
+holder.unref();
+writeFileSync(process.argv[2], String(holder.pid));
+`,
+    );
+    const child = launchTree(process.execPath, [childScript, pidFile], { deadlineMs: 60_000 });
+    const collecting = collectTree(child, { stdoutBytes: 1_024, stderrBytes: 1_024 });
+    const holderPid = await recorded(pidFile);
+    tracked.push(holderPid);
+
+    const collected = await collecting;
+
+    // `exited` settles only after this holder closes the inherited pipes; a later sample loses it.
+    expect(collected.descendantsBeforeReclaim).toBe("alive");
+    expect(collected.descendants).toBe("gone");
+    expect(await awaitDead(holderPid)).toBe(true);
   });
 
   it("terminates the tree when stdout crosses its bound", async () => {
