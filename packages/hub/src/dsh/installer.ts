@@ -92,6 +92,8 @@ export interface InstallSeams {
   readonly rename?: (from: string, to: string) => void;
   /** Tests only: the owner-token read before release; production is `readFileSync`. */
   readonly readLock?: (path: string) => string;
+  /** Tests only: the home entry listing used for leftovers and recovery; production is `readdirSync`. */
+  readonly listHome?: (path: string) => string[];
 }
 
 /** A version probe has no reason to outlive 5 s. */
@@ -509,6 +511,9 @@ export async function stageRuntime(
 
     const packageDir = join(staging, "node_modules", DSH_PACKAGE);
     const executable = join(packageDir, "lib", "bin.js");
+    // Link safety outranks missing-file classification: a dangling entrypoint link is unsafe, not absent.
+    const linkedEntry = entrypointLinkRefusal(staging, executable);
+    if (linkedEntry !== undefined) return withCleanup(linkedEntry);
     // A package missing a required file never reaches the probe or the notice copy.
     for (const name of ["lib/bin.js", ...NOTICES]) {
       if (!existsSync(join(packageDir, name))) return failed("DSH_INSTALL_INCOMPLETE", `${name} is missing from the installed package`);
@@ -622,6 +627,7 @@ export async function ensureInstalled(
 ): Promise<InstallResult> {
   const remove = options.remove ?? ((path: string) => rmSync(path, { recursive: true, force: true }));
   const rename = options.rename ?? renameSync;
+  const listHome = options.listHome ?? ((path: string) => readdirSync(path));
   const homePath = home.identity.path;
   const runtimeDir = join(homePath, RUNTIME_DIR);
   const executable = runtimeExecutable(home);
@@ -710,7 +716,7 @@ export async function ensureInstalled(
           const stillUsable = entrypointCheck(runtimeDir, executable, identity);
           if (!stillUsable.ok) return finish(stillUsable);
           // The active runtime matches the pin, so an old copy is disposable; report what stays.
-          const leftovers = readdirSync(homePath)
+          const leftovers = listHome(homePath)
             .filter((name) => name.startsWith(OLD_PREFIX))
             .map((name) => join(homePath, name));
           const leftoverResidue = leftovers.flatMap(cleanup);
@@ -726,7 +732,7 @@ export async function ensureInstalled(
       }
 
       // An old runtime is the only surviving copy after a failed publication; it is never residue.
-      const awaitingRecovery = readdirSync(homePath)
+      const awaitingRecovery = listHome(homePath)
         .filter((name) => name.startsWith(OLD_PREFIX))
         .map((name) => join(homePath, name));
       if (awaitingRecovery.length > 0) {

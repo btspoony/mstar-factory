@@ -640,6 +640,25 @@ describe("stageRuntime", () => {
     expect(stagingResidue()).toEqual([]);
   });
 
+  it("refuses a dangling entrypoint link as unsafe instead of incomplete", async () => {
+    const run: InstallRun = async (argv) => {
+      const staging = stagingDirOf(argv);
+      writeStagedPackage(staging);
+      const bin = join(staging, "node_modules", DSH_PACKAGE, "lib", "bin.js");
+      rmSync(bin);
+      symlinkSync(join(staging, "node_modules", DSH_PACKAGE, "lib", "missing-bin.js"), bin);
+      return runResult();
+    };
+
+    const result = await stageRuntime(managedHome(), { run });
+
+    expect(result.ok).toBe(false);
+    if (result.ok) return;
+    expect(result.code).toBe("DSH_INSTALL_PATH_UNSAFE");
+    expect(result.message).toContain("symbolic link");
+    expect(stagingResidue()).toEqual([]);
+  });
+
   it("refuses a notice destination symlink and leaves its external target untouched", async () => {
     const sentinel = join(base, "external-sentinel.txt");
     writeFileSync(sentinel, "sentinel\n");
@@ -1079,6 +1098,29 @@ describe("ensureInstalled", () => {
     expect(retry.ok).toBe(true);
     if (!retry.ok) return;
     expect(retry.status).toBe("satisfied");
+  });
+
+  it("reports a leased-body failure with the stranded lease", async () => {
+    const lease = join(managedHome().identity.path, INSTALL_LOCK);
+
+    const result = await ensureInstalled(managedHome(), {
+      run: async () => {
+        throw new Error("npm must not run");
+      },
+      listHome: () => {
+        throw new Error("EIO: i/o error, readdir");
+      },
+      readLock: () => {
+        throw new Error("EIO: i/o error, read");
+      },
+    });
+
+    expect(result.ok).toBe(false);
+    if (result.ok) return;
+    expect(result.code).toBe("DSH_INSTALL_FAILED");
+    expect(result.message).toContain("readdir");
+    expect(result.cleanup).toEqual([lease]);
+    expect(existsSync(lease)).toBe(true);
   });
 
   it("holds the lease across npm and publication so an overlapping install is busy", async () => {
