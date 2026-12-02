@@ -51,6 +51,10 @@ export interface GuardReport {
   readonly version: string | null;
   readonly profiles: readonly { readonly id: ProfileId; readonly ok: boolean }[];
   readonly violations: readonly GuardViolation[];
+  /** Artifacts a guard-owned step could not remove; rendered beside the primary verdict. */
+  readonly cleanup?: readonly string[];
+  /** Paths retained because a writer was not confirmed gone; recovery evidence, never disposables. */
+  readonly recovery?: readonly string[];
 }
 
 export interface GuardOptions {
@@ -207,6 +211,10 @@ async function assertApproved(
   const contracts = contractsFor(generation);
   const run = options.run ?? productionRun(canonical, RUN_TIMEOUT_MS, options.signal);
   const violations: GuardViolation[] = [];
+  // The materializer's retained evidence survives every verdict, including a cancellation that
+  // replaces its message with the operator-facing one.
+  const cleanup: string[] = [];
+  const recovery: string[] = [];
   let version: string | null;
   let versionGroup: "alive" | "unverified" | undefined;
   try {
@@ -249,6 +257,11 @@ async function assertApproved(
         // a name that no longer resolves to the approved inode instead of accepting the copy.
         verifyHomePath(home.identity);
       } catch (error) {
+        // Whatever this run could not release or had to retain is reported beside the verdict.
+        if (error instanceof TargetInvalidError) {
+          cleanup.push(...(error.cleanup ?? []));
+          recovery.push(...(error.recovery ?? []));
+        }
         if (isAborted(options.signal)) {
           cancelledBefore(id, `the ${id} profile was cancelled during materialization`);
           break;
@@ -290,7 +303,16 @@ async function assertApproved(
     profiles.push({ id, ok: violations.length === before });
     if (cancelled) break;
   }
-  return redactReport({ ok: violations.length === 0, version, profiles, violations });
+  return redactReport(withDiagnostics({ ok: violations.length === 0, version, profiles, violations }, cleanup, recovery));
+}
+
+/** Attaches retained cleanup/recovery evidence without changing the report's verdict. */
+function withDiagnostics(report: GuardReport, cleanup: readonly string[], recovery: readonly string[]): GuardReport {
+  return {
+    ...report,
+    ...(cleanup.length === 0 ? {} : { cleanup }),
+    ...(recovery.length === 0 ? {} : { recovery }),
+  };
 }
 
 /**
@@ -328,6 +350,8 @@ export function redactReport(report: GuardReport): GuardReport {
           return { kind: "snapshot_pin", expected: redact(violation.expected), found: redact(violation.found) };
       }
     }),
+    ...(report.cleanup === undefined ? {} : { cleanup: report.cleanup.map(redact) }),
+    ...(report.recovery === undefined ? {} : { recovery: report.recovery.map(redact) }),
   };
 }
 

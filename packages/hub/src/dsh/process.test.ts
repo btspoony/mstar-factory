@@ -516,6 +516,7 @@ writeFileSync(process.argv[2], String(holder.pid));
         spawnError: undefined,
         descendantsAtLeaderExit: "alive",
         outputForced: false,
+        exitedObserved: false,
         aborted: false,
         terminate: () => undefined,
         forceClose: () => undefined,

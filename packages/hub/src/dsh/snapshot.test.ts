@@ -1,7 +1,8 @@
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { chmodSync, closeSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import * as os from "node:os";
 import { basename, dirname, join, parse, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { baselineViolations } from "./guard.ts";
 import { DSH_PIN } from "./pin.ts";
@@ -1726,6 +1727,27 @@ describe("materializeConsoleProfile", () => {
     }
   };
 
+  /** A settlement observed from launch: the value or the rejection, never an unhandled rejection. */
+  type Observed<T> = { readonly ok: true; readonly value: T } | { readonly ok: false; readonly error: unknown };
+
+  /** The child materializer as the guard launches it, with an explicit token for a collision case. */
+  const runChild = (home: string, owner: string): { readonly status: number | null; readonly stderr: string } => {
+    const identity = homeIdentity(home);
+    const result = spawnSync(
+      process.execPath,
+      [
+        fileURLToPath(new URL("./materialize-console.mjs", import.meta.url)),
+        fileURLToPath(new URL("./profiles", import.meta.url)),
+        DSH_PIN.version,
+        String(identity.dev),
+        String(identity.ino),
+        identity.path,
+      ],
+      { cwd: identity.path, env: { ...process.env, MSTAR_MATERIALIZE_OWNER: owner }, encoding: "utf8" },
+    );
+    return { status: result.status, stderr: result.stderr };
+  };
+
   it("refuses a same-inode root relocated to another canonical path", async () => {
     const home = join(base, "home");
     const moved = join(base, "moved-home");
@@ -1889,12 +1911,17 @@ describe("materializeConsoleProfile", () => {
     const handle = openHome(homeIdentity(home));
     // The child's own artifacts: the token lock and the run-specific temp directory.
     const artifacts = (): string[] => readdirSync(home).filter((name) => name.startsWith(".guard-materialize"));
+    const controller = new AbortController();
+    let settled: Promise<Observed<void>> | undefined;
     try {
-      const controller = new AbortController();
-      const pending = materializeConsoleProfile(handle, controller.signal, {
+      // Handlers attach at launch: a rejection before the marker appears can never go unhandled.
+      settled = materializeConsoleProfile(handle, controller.signal, {
         timeoutMs: 20_000,
         env: { NODE_ENV: "test", MSTAR_MATERIALIZE_HOOK: hook },
-      });
+      }).then(
+        (value) => ({ ok: true as const, value }),
+        (error: unknown) => ({ ok: false as const, error }),
+      );
       const marker = join(hook, "bound");
       await waitForFile(marker);
       // Premise: the copy holds the lock and a temp directory before the cancel lands.
@@ -1903,7 +1930,11 @@ describe("materializeConsoleProfile", () => {
       const childPid = Number(readFileSync(marker, "utf8"));
 
       controller.abort();
-      await expect(pending).rejects.toThrow(/CANCELLED/);
+      const outcome = await settled;
+      expect(outcome.ok).toBe(false);
+      if (outcome.ok) return;
+      expect(outcome.error).toBeInstanceOf(TargetInvalidError);
+      expect((outcome.error as Error).message).toMatch(/CANCELLED/);
       // The child ignores SIGTERM while hooked, so this observes the supervisor's kill-and-join,
       // not a signal death: it is gone the moment the cancellation settles, before any home cleanup.
       expect(pidAlive(childPid)).toBe(false);
@@ -1912,6 +1943,10 @@ describe("materializeConsoleProfile", () => {
       await materialize(home);
       expect(existsSync(join(home, "profiles", "factory-console", "signin", "package.json"))).toBe(true);
     } finally {
+      // One teardown owner: abort is idempotent, and the settlement is joined before the home or the
+      // hook directory is removed — even when an assertion above failed with the copy still in flight.
+      controller.abort();
+      await settled;
       handle.close();
       rmSync(hook, { recursive: true, force: true });
     }
@@ -1922,17 +1957,34 @@ describe("materializeConsoleProfile", () => {
     mkdirSync(home);
     const hook = mkdtempSync(join(os.tmpdir(), "dsh-materialize-hook-"));
     const handle = openHome(homeIdentity(home));
+    let done = false;
+    let settled: Promise<Observed<void>> | undefined;
     try {
-      const pending = materializeConsoleProfile(handle, undefined, {
-        timeoutMs: 300,
+      // A comfortable cold-start bound keeps the premise out of a launch race: the marker below is
+      // reached long before this deadline, and the test verifies that ordering instead of assuming it.
+      settled = materializeConsoleProfile(handle, undefined, {
+        timeoutMs: 2_000,
         env: { NODE_ENV: "test", MSTAR_MATERIALIZE_HOOK: hook },
-      });
-      const marker = join(hook, "bound");
-      await waitForFile(marker);
+      }).then(
+        (value) => {
+          done = true;
+          return { ok: true as const, value };
+        },
+        (error: unknown) => {
+          done = true;
+          return { ok: false as const, error };
+        },
+      );
+      await waitForFile(join(hook, "bound"));
+      // Premise: the child reached the hook while the deadline was still pending.
+      expect(done).toBe(false);
       expect(readdirSync(home)).toContain(".guard-materialize.lock");
-      const childPid = Number(readFileSync(marker, "utf8"));
+      const childPid = Number(readFileSync(join(hook, "bound"), "utf8"));
 
-      await expect(pending).rejects.toThrow(/MATERIALIZE_FAILED/);
+      const outcome = await settled;
+      expect(outcome.ok).toBe(false);
+      if (outcome.ok) return;
+      expect((outcome.error as Error).message).toMatch(/MATERIALIZE_FAILED/);
       // A pure deadline stays a bounded materialization failure, and it is settled only after the
       // child is reaped: nothing keeps writing into a home the caller may now remove.
       expect(pidAlive(childPid)).toBe(false);
@@ -1940,6 +1992,202 @@ describe("materializeConsoleProfile", () => {
       await materialize(home);
       expect(existsSync(join(home, "profiles", "factory-console", "signin", "package.json"))).toBe(true);
     } finally {
+      // The deadline owns teardown here, but a failed premise still joins whatever the copy started.
+      await settled;
+      handle.close();
+      rmSync(hook, { recursive: true, force: true });
+    }
+  }, 30_000);
+
+  it("leaves a foreign staging entry untouched when its exclusive create is refused", () => {
+    const home = join(base, "home");
+    mkdirSync(home);
+    const owner = "collision-staged-run";
+    const staged = join(home, `.guard-materialize.lock.${owner}`);
+    writeFileSync(staged, "foreign-run");
+
+    const run = runChild(home, owner);
+
+    expect(run.status).toBe(1);
+    expect(run.stderr).toContain("HOME_BUSY");
+    // A refused `wx` create never owned that name: the foreign entry is exactly as it was, and no
+    // lock was taken under the final name.
+    expect(readFileSync(staged, "utf8")).toBe("foreign-run");
+    expect(existsSync(join(home, ".guard-materialize.lock"))).toBe(false);
+  });
+
+  it("leaves a foreign temp directory untouched when its create is refused", () => {
+    const home = join(base, "home");
+    mkdirSync(home);
+    const owner = "collision-temp-run";
+    const temp = join(home, `.guard-materialize.tmp-${owner}`);
+    mkdirSync(temp);
+    writeFileSync(join(temp, "keep.txt"), "foreign\n");
+
+    const run = runChild(home, owner);
+
+    expect(run.status).toBe(1);
+    expect(run.stderr).toContain("HOME_BUSY");
+    // Refused, never adopted: the foreign directory, its content and the absent witness all stay.
+    expect(readFileSync(join(temp, "keep.txt"), "utf8")).toBe("foreign\n");
+    expect(existsSync(join(temp, ".owner"))).toBe(false);
+    // The lock this run did take is released on the refusal path.
+    expect(existsSync(join(home, ".guard-materialize.lock"))).toBe(false);
+  });
+
+  it("retains the home and its artifacts when a bounded settlement never observed the writer exit", async () => {
+    const home = join(base, "home");
+    mkdirSync(home);
+    const hook = mkdtempSync(join(os.tmpdir(), "dsh-materialize-hook-"));
+    const handle = openHome(homeIdentity(home));
+    const approved = handle.identity.path;
+    try {
+      const failure = await materializeConsoleProfile(handle, undefined, {
+        timeoutMs: 20_000,
+        env: { NODE_ENV: "test", MSTAR_MATERIALIZE_HOOK: hook },
+        // A forced stdio settlement: the writer is stopped and reaped, but the report carries no
+        // leader `exit` event, which is exactly what the shared supervisor reports at its bound.
+        collect: async (child) => {
+          await waitForFile(join(hook, "bound"));
+          const present = readdirSync(approved).filter((name) => name.startsWith(".guard-materialize"));
+          expect(present).toContain(".guard-materialize.lock");
+          expect(present.some((name) => name.startsWith(".guard-materialize.tmp-"))).toBe(true);
+          child.terminate();
+          await child.exited;
+          return {
+            exit: { code: null, signal: "SIGKILL" },
+            stdout: "",
+            stderr: "",
+            stdoutOversized: false,
+            forced: true,
+            exitedObserved: false,
+            aborted: false,
+            descendants: "gone",
+            descendantsBeforeReclaim: "gone",
+          };
+        },
+      }).then(
+        () => undefined,
+        (cause: unknown) => cause as TargetInvalidError,
+      );
+
+      expect(failure).toBeInstanceOf(TargetInvalidError);
+      expect(failure?.message).toMatch(/output closed before EOF/);
+      // The home and this run's artifacts are recovery evidence, not disposables.
+      expect(failure?.recovery?.[0]).toBe(approved);
+      expect(failure?.recovery).toContain(join(approved, ".guard-materialize.lock"));
+      expect(failure?.recovery?.some((path) => basename(path).startsWith(".guard-materialize.tmp-"))).toBe(true);
+      const artifacts = readdirSync(approved).filter((name) => name.startsWith(".guard-materialize"));
+      expect(artifacts).toContain(".guard-materialize.lock");
+      expect(artifacts.some((name) => name.startsWith(".guard-materialize.tmp-"))).toBe(true);
+    } finally {
+      handle.close();
+      rmSync(hook, { recursive: true, force: true });
+    }
+  }, 30_000);
+
+  it("does not retain recovery evidence when no writer was ever spawned", async () => {
+    const home = join(base, "home");
+    mkdirSync(home);
+    const handle = openHome(homeIdentity(home));
+    try {
+      // The approved directory disappears after approval, so the child cannot even be spawned into
+      // it: there is no writer whose quiescence could be in question.
+      rmSync(home, { recursive: true, force: true });
+
+      const failure = await materializeConsoleProfile(handle).then(
+        () => undefined,
+        (cause: unknown) => cause as TargetInvalidError,
+      );
+
+      expect(failure).toBeInstanceOf(TargetInvalidError);
+      expect(failure?.message).toMatch(/MATERIALIZE_FAILED/);
+      // Quiescent by construction: no recovery home is claimed for a child that never existed.
+      expect(failure?.recovery).toBeUndefined();
+      // The vanished name is still reported as cleanup evidence, beside the spawn failure.
+      expect(failure?.cleanup?.join("; ")).toContain("HOME_CHANGED");
+    } finally {
+      handle.close();
+    }
+  });
+
+  it("retains a token-named temp directory that carries another run's witness", async () => {
+    const home = join(base, "home");
+    mkdirSync(home);
+    const hook = mkdtempSync(join(os.tmpdir(), "dsh-materialize-hook-"));
+    const handle = openHome(homeIdentity(home));
+    const controller = new AbortController();
+    let settled: Promise<Observed<void>> | undefined;
+    try {
+      settled = materializeConsoleProfile(handle, controller.signal, {
+        timeoutMs: 20_000,
+        env: { NODE_ENV: "test", MSTAR_MATERIALIZE_HOOK: hook },
+      }).then(
+        (value) => ({ ok: true as const, value }),
+        (error: unknown) => ({ ok: false as const, error }),
+      );
+      await waitForFile(join(hook, "bound"));
+      const temp = readdirSync(home).find((name) => name.startsWith(".guard-materialize.tmp-"));
+      expect(temp).toBeDefined();
+      if (temp === undefined) return;
+      const tempPath = join(home, temp);
+      // The name still matches this run; the acquisition witness does not.
+      writeFileSync(join(tempPath, ".owner"), "another-run");
+
+      controller.abort();
+      const outcome = await settled;
+      expect(outcome.ok).toBe(false);
+      if (outcome.ok) return;
+      const failure = outcome.error as TargetInvalidError;
+      expect(failure.message).toMatch(/CANCELLED/);
+      expect(failure.cleanup?.join("; ")).toContain(tempPath);
+      // Retained: a same-named directory this run cannot prove it created is never recursively removed.
+      expect(readFileSync(join(tempPath, ".owner"), "utf8")).toBe("another-run");
+    } finally {
+      controller.abort();
+      await settled;
+      handle.close();
+      rmSync(hook, { recursive: true, force: true });
+    }
+  }, 30_000);
+
+  it("keeps the primary cancellation beside a cleanup failure", async () => {
+    const home = join(base, "home");
+    mkdirSync(home);
+    const hook = mkdtempSync(join(os.tmpdir(), "dsh-materialize-hook-"));
+    const handle = openHome(homeIdentity(home));
+    const controller = new AbortController();
+    let settled: Promise<Observed<void>> | undefined;
+    try {
+      settled = materializeConsoleProfile(handle, controller.signal, {
+        timeoutMs: 20_000,
+        env: { NODE_ENV: "test", MSTAR_MATERIALIZE_HOOK: hook },
+      }).then(
+        (value) => ({ ok: true as const, value }),
+        (error: unknown) => ({ ok: false as const, error }),
+      );
+      await waitForFile(join(hook, "bound"));
+      const temp = readdirSync(home).find((name) => name.startsWith(".guard-materialize.tmp-"));
+      expect(temp).toBeDefined();
+      if (temp === undefined) return;
+      const tempPath = join(home, temp);
+      // A file at the token-named temp path is not this run's directory: cleanup must report it and
+      // leave it, while the cancellation stays the primary failure.
+      rmSync(tempPath, { recursive: true, force: true });
+      writeFileSync(tempPath, "replacement\n");
+
+      controller.abort();
+      const outcome = await settled;
+      expect(outcome.ok).toBe(false);
+      if (outcome.ok) return;
+      const failure = outcome.error as TargetInvalidError;
+      expect(failure.message).toMatch(/^TARGET_INVALID: CANCELLED: /);
+      expect(failure.message).toContain("cleanup:");
+      expect(failure.cleanup?.join("; ")).toContain(tempPath);
+      expect(readFileSync(tempPath, "utf8")).toBe("replacement\n");
+    } finally {
+      controller.abort();
+      await settled;
       handle.close();
       rmSync(hook, { recursive: true, force: true });
     }

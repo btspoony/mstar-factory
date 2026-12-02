@@ -143,6 +143,9 @@ function human(report: GuardReport): string {
     ? `dsh ${version} pass ${passCount}`
     : `dsh ${version} fail ${passCount}, ${count} violation${count === 1 ? "" : "s"}`;
   const lines = [summary, ...profileLines(report), ...report.violations.map(violationLine)];
+  // Retained evidence is rendered beside the verdict, never folded into it.
+  for (const item of report.cleanup ?? []) lines.push(`cleanup  ${oneLine(item)}`);
+  for (const item of report.recovery ?? []) lines.push(`recovery  ${oneLine(item)}`);
   return `${lines.join("\n")}\n`;
 }
 

@@ -10,7 +10,7 @@ import { awaitTreeGone, treeState } from "../../packages/hub/src/dsh/process.js"
 import { createRunner } from "../../packages/hub/src/dsh/runner.js";
 import { generateToken, tokenMatches } from "../../packages/hub/src/token.js";
 import { authedRequest } from "./fixtures/http.js";
-import { cleanupHubs, parseSupervisedTree, readToken, readTree, runCli, runServeToExit, settleSupervisedTree, startHub, writeFakeRuntime, type SupervisedTree } from "./fixtures/process.js";
+import { cleanupHubs, parseSupervisedSingle, parseSupervisedTree, readSinglePid, readToken, readTree, reclaimDetached, runCli, runServeToExit, settleSupervisedTree, startHub, writeFakeRuntime, type SettlementPrior, type SupervisedTree } from "./fixtures/process.js";
 import { makeRepo, type TempRepo } from "./fixtures/repo.js";
 
 /** The token shape only: a captured output that matches it printed a bearer. */
@@ -125,48 +125,6 @@ async function waitForFile(path: string, timeoutMs = 10_000): Promise<void> {
 }
 
 /**
- * Bounded reclaim of a stand-in detached group: exactly one group `SIGKILL` for a live group, and a
- * member pid is signalled only after that group is confirmed gone and the member is still alive.
- */
-async function reclaimDetached(leader: number, child?: number): Promise<void> {
-  const up = (target: number): boolean => {
-    try {
-      process.kill(target, 0);
-      return true;
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "ESRCH") return false;
-      throw error;
-    }
-  };
-  const kill = (target: number): void => {
-    try {
-      process.kill(target, "SIGKILL");
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error;
-    }
-  };
-  const group = treeState(leader);
-  if (group === "unverified") throw new Error(`detached group ${leader} could not be probed`);
-  if (group === "alive") {
-    kill(-leader);
-    // The group must be proven gone before any member is signalled on its own: no settlement ever
-    // overlaps a group kill with a member kill.
-    if ((await awaitTreeGone(leader, { timeoutMs: 2_000 })) !== "gone") {
-      throw new Error(`detached group ${leader} did not settle`);
-    }
-  }
-  for (const target of child === undefined ? [leader] : [leader, child]) {
-    if (!up(target)) continue;
-    kill(target);
-    if (!(await pidGone(target))) throw new Error(`detached supervised tree ${leader} did not settle: ${leader}, ${child ?? "unknown"}`);
-  }
-  // The same final proof with or without a group kill: the run-owned group is gone.
-  if ((await awaitTreeGone(leader, { timeoutMs: 2_000 })) !== "gone") {
-    throw new Error(`detached supervised tree ${leader} did not settle: ${leader}, ${child ?? "unknown"}`);
-  }
-}
-
-/**
  * Waits for this run's complete identity record, then sends the operator's signal. The captured
  * record is the one settlement uses, so readiness never opens on file existence and teardown never
  * depends on a second read of the marker.
@@ -180,6 +138,52 @@ function signalOnce(pids: string, nonce: string, signal: NodeJS.Signals = "SIGIN
     },
     tree: (): SupervisedTree | undefined => captured,
   };
+}
+
+/**
+ * The stand-in publisher: a sibling temp plus rename, so a reader never sees a partial record and a
+ * truncated tail can never look like a complete identity.
+ */
+const PUBLISH_RECORD = String.raw`const publish = (target, text) => { const fs = require("node:fs"); const temp = target + "." + String(process.pid); fs.writeFileSync(temp, text); fs.renameSync(temp, target); };`;
+
+/**
+ * Waits for this run's complete single-pid record (a survivor), validated through the same bounded
+ * reader as a pair: the record is never converted to a number on its own.
+ */
+async function publishedSingle(path: string, nonce: string): Promise<number> {
+  const deadline = Date.now() + 2_000;
+  for (;;) {
+    const pid = readSinglePid(path, nonce);
+    if (pid !== undefined) return pid;
+    if (Date.now() >= deadline) throw new Error(`the stand-in published no usable pid at ${path}`);
+    await new Promise((settle) => setTimeout(settle, 20));
+  }
+}
+
+/**
+ * Settles the captured tree and returns a failure instead of throwing, so a test can keep the
+ * primary error and report a cleanup failure beside it rather than in place of it. A bare leader pid
+ * takes the leader-only variant.
+ */
+async function reclaimResult(tree: SupervisedTree | number, prior?: SettlementPrior): Promise<Error | undefined> {
+  try {
+    if (typeof tree === "number") await reclaimDetached(tree, undefined, prior);
+    else await reclaimDetached(tree.leader, tree.child, prior);
+    return undefined;
+  } catch (cause) {
+    return cause instanceof Error ? cause : new Error(String(cause));
+  }
+}
+
+/**
+ * The primary error stays the one that escapes, with its own cause: a cleanup failure is appended
+ * as a diagnostic on the same error, never substituted for it and never silently dropped.
+ */
+function besidePrimary(primary: unknown, cleanup: Error | undefined): Error {
+  if (cleanup === undefined) return primary instanceof Error ? primary : new Error(String(primary));
+  if (primary === undefined) return cleanup;
+  const message = `${primary instanceof Error ? primary.message : String(primary)}; cleanup: ${cleanup.message}`;
+  return new Error(message, { cause: primary instanceof Error ? primary.cause ?? primary : primary });
 }
 
 /**
@@ -532,7 +536,6 @@ describe("startup", () => {
     home.close();
     const nonce = randomUUID();
     const executable = writeFakeRuntime(dshHome, { dumpExit: 0, nonce, versionHang: true });
-    const hang = join(dirname(executable), "hung");
     const pids = join(dirname(executable), "hung.pids");
     // A dedicated TMPDIR makes "no validation home" checkable without touching the worker's temp dir.
     const assertTmp = join(repo.root, "assert-tmp");
@@ -575,7 +578,9 @@ describe("startup", () => {
       expect(staging).toHaveLength(recovery.length);
     }
 
-    const probeTree = readTree(hang, nonce);
+    // Readiness, postconditions and teardown all use the one validated pair captured here; the
+    // `hung` sentinel published later is never a second source of identity.
+    const probeTree = readiness.tree();
     expect(probeTree).toBeDefined();
     if (probeTree === undefined) return;
     expect(await awaitTreeGone(probeTree.leader, { timeoutMs: 2_000 })).toBe("gone");
@@ -591,7 +596,6 @@ describe("startup", () => {
     const nonce = randomUUID();
     // `--version` satisfies the install probe; the guard's console stage hangs on `--dump-config`.
     const executable = writeFakeRuntime(dshHome, { dumpExit: 0, nonce, hang: true });
-    const hang = join(dirname(executable), "hung");
     const pids = join(dirname(executable), "hung.pids");
     const assertTmp = join(repo.root, "assert-tmp");
     mkdirSync(assertTmp);
@@ -619,7 +623,8 @@ describe("startup", () => {
     expect(entries).not.toContain(".install.lock");
     expect(entries.filter((entry) => entry.startsWith(".staging-"))).toEqual([]);
 
-    const guardTree = readTree(hang, nonce);
+    // The same captured pair proves the guard's own join; no later sentinel read is required.
+    const guardTree = readiness.tree();
     expect(guardTree).toBeDefined();
     if (guardTree === undefined) return;
     expect(await awaitTreeGone(guardTree.leader, { timeoutMs: 2_000 })).toBe("gone");
@@ -707,12 +712,19 @@ describe("startup", () => {
     const assertTmp = join(repo.root, "assert-tmp");
     mkdirSync(assertTmp);
 
+    // The identity is validated from `hung.pids`, not from the sentinel that never publishes: the
+    // readiness gate and the postcondition share that one captured pair.
+    let tree: SupervisedTree | undefined;
     const failure = await runServeToExit(repo.stateDir, {
       dshHome,
       port: 0,
       env: { TMPDIR: assertTmp },
-      supervisedTree: () => readTree(pids, nonce),
+      supervisedTree: () => tree,
       onSpawn: async () => {
+        // Identity first: the pair is validated before the readiness failure, so the join is
+        // provable without the sentinel. The sentinel itself never publishes — it is a directory —
+        // so the bounded wait below is this case's readiness error.
+        tree = await publishedPids(pids, nonce);
         await waitForFile(marker, 1_000);
       },
     }).then(
@@ -726,7 +738,8 @@ describe("startup", () => {
     expect(readdirSync(repo.stateDir)).toEqual([]);
     expect(readdirSync(assertTmp)).toEqual([]);
     expect(readdirSync(dshHome)).not.toContain(".install.lock");
-    const tree = await publishedPids(pids, nonce);
+    expect(tree).toBeDefined();
+    if (tree === undefined) return;
     expect(await awaitTreeGone(tree.leader, { timeoutMs: 2_000 })).toBe("gone");
     expect(await pidGone(tree.child)).toBe(true);
   });
@@ -862,18 +875,18 @@ describe("startup", () => {
 
     const readiness = new Error("readiness failed with an unreadable pid marker");
     let tree: SupervisedTree | undefined;
+    let failure: Error | undefined;
+    let verification: unknown;
     try {
-      const failure = await runServeToExit(repo.stateDir, {
+      failure = await runServeToExit(repo.stateDir, {
         dshHome,
         port: 0,
         env: { TMPDIR: assertTmp },
         supervisedTree: () => readTree(unreadable, nonce),
         onSpawn: async (child) => {
-          await waitForFile(marker);
-          // The fallback record is this run's own nonce-bound line: capture it before the kill, so
-          // the cleanup below owns the tree from the moment the Hub can no longer join it.
-          tree = readTree(marker, nonce);
-          if (tree === undefined) throw new Error(`the fake published no usable fallback identity at ${marker}`);
+          // The fallback record is this run's own complete nonce-bound line at the sentinel. It is
+          // validated and retained before the kill, so cleanup owns the tree from that moment.
+          tree = await publishedPids(marker, nonce);
           child.kill("SIGKILL");
           throw readiness;
         },
@@ -888,21 +901,26 @@ describe("startup", () => {
       expect(message).toContain("disposition unconfirmed");
       // The original readiness error is preserved as the cause, not replaced by EISDIR.
       expect((failure as Error).cause).toBe(readiness);
-      // No guessed reclaim: the tree is still live before the `finally` reclaims it.
+      // No guessed reclaim: the tree is still live before this test reclaims it.
       expect(() => process.kill(tree!.leader, 0)).not.toThrow();
       expect(() => process.kill(tree!.child, 0)).not.toThrow();
-    } finally {
-      // The same run-bound fallback when the capture itself did not complete; a failed reclaim
-      // surfaces instead of being swallowed.
-      const owned = tree ?? readTree(marker, nonce);
-      if (owned !== undefined) await reclaimDetached(owned.leader, owned.child);
+    } catch (error) {
+      verification = error;
     }
+    // A failed reclaim is reported beside a failed assertion, never in place of it and never dropped.
+    const cleanup = tree === undefined ? undefined : await reclaimResult(tree);
+    if (cleanup !== undefined && tree !== undefined) {
+      expect(await pidGone(tree.leader)).toBe(true);
+      expect(await pidGone(tree.child)).toBe(true);
+    }
+    if (verification !== undefined) throw besidePrimary(verification, cleanup);
+    if (cleanup !== undefined) throw cleanup;
   });
 
-  it("accepts only one run-bound nonce and two canonical bounded pids", () => {
-    // A foreign nonce, a missing field, a reserved selector, an equal pair, a non-canonical spelling,
-    // an out-of-range value and this runner's own pid are all unavailable identities, never a
-    // destination for a probe or a signal.
+  it("accepts only one complete run-bound record with two canonical bounded pids", () => {
+    // A foreign nonce, a missing terminator, a truncated final token, a second record, a missing
+    // field, a reserved selector, an equal pair, a non-canonical spelling, an out-of-range value and
+    // this runner's own pid are all unavailable identities, never a destination for a probe or signal.
     const nonce = randomUUID();
     const shapes = [
       "",
@@ -910,26 +928,40 @@ describe("startup", () => {
       nonce,
       `${nonce} 2`,
       `${nonce} 2 3 4`,
-      `${nonce} 0 3`,
-      `${nonce} 2 0`,
-      `${nonce} 1 3`,
-      `${nonce} 2 1`,
-      `${nonce} 2 2`,
-      `${nonce} -2 3`,
-      `${nonce} 2.0 3`,
-      `${nonce} 02 3`,
-      `${nonce} 2147483648 3`,
-      `${nonce} 2 2147483648`,
-      `${nonce} 2 nope`,
-      `${nonce} 2 3junk`,
-      `${randomUUID()} 42 43`,
-      "42 43",
-      `${nonce} ${String(process.pid)} 43`,
-      `${nonce} 42 ${String(process.pid)}`,
+      // No record terminator: a file cut off inside its last pid can still end in canonical bytes.
+      `${nonce} 42 43`,
+      `${nonce} 42 4`,
+      `${nonce} 42 43\r\n`,
+      ` ${nonce} 42 43\n`,
+      `${nonce} 42 43\n `,
+      `${nonce} 42 43\n${nonce} 44 45\n`,
+      `${nonce} 0 3\n`,
+      `${nonce} 2 0\n`,
+      `${nonce} 1 3\n`,
+      `${nonce} 2 1\n`,
+      `${nonce} 2 2\n`,
+      `${nonce} -2 3\n`,
+      `${nonce} 2.0 3\n`,
+      `${nonce} 02 3\n`,
+      `${nonce} 2147483648 3\n`,
+      `${nonce} 2 2147483648\n`,
+      `${nonce} 2 nope\n`,
+      `${nonce} 2 3junk\n`,
+      `${randomUUID()} 42 43\n`,
+      "42 43\n",
+      `${nonce} ${String(process.pid)} 43\n`,
+      `${nonce} 42 ${String(process.pid)}\n`,
     ];
     for (const text of shapes) expect(parseSupervisedTree(text, nonce)).toBeUndefined();
-    expect(parseSupervisedTree(` ${nonce} 42 43\n`, nonce)).toEqual({ leader: 42, child: 43 });
-    expect(parseSupervisedTree(`${nonce} 2147483647 42`, nonce)).toEqual({ leader: 2_147_483_647, child: 42 });
+    expect(parseSupervisedTree(`${nonce} 42 43\n`, nonce)).toEqual({ leader: 42, child: 43 });
+    expect(parseSupervisedTree(`${nonce} 2147483647 42\n`, nonce)).toEqual({ leader: 2_147_483_647, child: 42 });
+
+    // The single-pid record obeys the same framing: no terminator, a second field or a foreign nonce
+    // is unavailable, so a survivor is never read as a bare number.
+    for (const text of [`${nonce} 42`, ` ${nonce} 42\n`, `${nonce} 42\n${nonce} 43\n`, `${nonce} 1\n`, `${randomUUID()} 42\n`]) {
+      expect(parseSupervisedSingle(text, nonce)).toBeUndefined();
+    }
+    expect(parseSupervisedSingle(`${nonce} 42\n`, nonce)).toBe(42);
   });
 
   it("preserves the readiness error and signals nothing for a readable invalid pid marker", async () => {
@@ -940,7 +972,6 @@ describe("startup", () => {
     home.close();
     const nonce = randomUUID();
     const executable = writeFakeRuntime(dshHome, { dumpExit: 0, nonce, hang: true });
-    const marker = join(dirname(executable), "hung");
     // Readable but invalid: the reserved group selector `1` and this worker's own pid name nothing
     // this run owns, so neither may become a probe or signal destination.
     const invalid = join(dirname(executable), "invalid.pids");
@@ -955,6 +986,8 @@ describe("startup", () => {
       return true;
     }) as typeof process.kill);
     let failure: Error | undefined;
+    let tree: SupervisedTree | undefined;
+    let verification: unknown;
     try {
       failure = await runServeToExit(repo.stateDir, {
         dshHome,
@@ -962,8 +995,9 @@ describe("startup", () => {
         env: { TMPDIR: assertTmp },
         supervisedTree: () => readTree(invalid, nonce),
         onSpawn: async (child) => {
-          await waitForFile(marker, 1_000);
-          // The real tree still exists; the invalid marker must never become its signal source.
+          // The usable fallback is validated and retained before the Hub loses custody; the invalid
+          // marker is what the fixture intentionally keeps as the reader.
+          tree = await publishedPids(join(dirname(executable), "hung.pids"), nonce);
           child.kill("SIGKILL");
           throw readiness;
         },
@@ -978,15 +1012,23 @@ describe("startup", () => {
       expect(message).toContain("disposition unconfirmed");
       expect(message).not.toContain("killed directly");
       expect((failure as Error).cause).toBe(readiness);
-      // A rejected identity is never probed or signalled: the spy saw no liveness probe either.
+      // A rejected identity is never probed or signalled: the spy saw no liveness probe either, and
+      // the tree captured above is what cleanup owns from here on.
       expect(signals).toEqual([]);
       expect(readFileSync(invalid, "utf8")).toBe(`${nonce} 1 ${String(process.pid)}\n`);
-    } finally {
-      spy.mockRestore();
-      // The invalid marker never named the stand-in tree; reap it from what the fake published.
-      const standIn = readTree(join(dirname(executable), "hung.pids"), nonce);
-      if (standIn !== undefined) await reclaimDetached(standIn.leader, standIn.child).catch(() => undefined);
+    } catch (error) {
+      verification = error;
     }
+    // Restored before the reclaim: the invalid marker must never be the signal source, and this
+    // cleanup is the fixture's own, reported beside a failed assertion when it fails.
+    spy.mockRestore();
+    const cleanup = tree === undefined ? undefined : await reclaimResult(tree);
+    if (tree !== undefined) {
+      expect(await pidGone(tree.leader)).toBe(true);
+      expect(await pidGone(tree.child)).toBe(true);
+    }
+    if (verification !== undefined) throw besidePrimary(verification, cleanup);
+    if (cleanup !== undefined) throw cleanup;
   });
 
   it("rejects a FIFO or symlinked pid marker without blocking", async () => {
@@ -1055,10 +1097,10 @@ describe("startup", () => {
     const marker = join(repo.root, "stand-in-pids");
     const script = [
       'const { spawn } = require("node:child_process");',
-      'const { writeFileSync } = require("node:fs");',
+      PUBLISH_RECORD,
       'const child = spawn(process.execPath, ["-e", "process.on(\'SIGTERM\', () => undefined); setInterval(() => undefined, 1000)"], { stdio: "ignore" });',
       'process.on("SIGTERM", () => undefined);',
-      `writeFileSync(${JSON.stringify(marker)}, ${JSON.stringify(`${nonce} `)} + process.pid + " " + String(child.pid) + "\\n");`,
+      `publish(${JSON.stringify(marker)}, ${JSON.stringify(`${nonce} `)} + process.pid + " " + String(child.pid) + "\\n");`,
       "setInterval(() => undefined, 1000);",
     ].join("\n");
     // An untracked detached leader/child stands in for a startup tree a failed assertion would leak.
@@ -1100,10 +1142,10 @@ describe("startup", () => {
     const pids = join(repo.root, "stand-in-pids");
     const script = [
       'const { spawn } = require("node:child_process");',
-      'const { writeFileSync } = require("node:fs");',
+      PUBLISH_RECORD,
       'const child = spawn(process.execPath, ["-e", "process.on(\'SIGTERM\', () => undefined); setInterval(() => undefined, 1000)"], { stdio: "ignore" });',
       'process.on("SIGTERM", () => undefined);',
-      `writeFileSync(${JSON.stringify(pids)}, ${JSON.stringify(`${nonce} `)} + process.pid + " " + String(child.pid) + "\\n");`,
+      `publish(${JSON.stringify(pids)}, ${JSON.stringify(`${nonce} `)} + process.pid + " " + String(child.pid) + "\\n");`,
       "setInterval(() => undefined, 1000);",
     ].join("\n");
     const leader = spawn(process.execPath, ["-e", script], { detached: true, stdio: "ignore" });
@@ -1142,10 +1184,10 @@ describe("startup", () => {
     const marker = join(repo.root, "settle-pids");
     const script = [
       'const { spawn } = require("node:child_process");',
-      'const { writeFileSync } = require("node:fs");',
+      PUBLISH_RECORD,
       'const child = spawn(process.execPath, ["-e", "process.on(\'SIGTERM\', () => undefined); setInterval(() => undefined, 1000)"], { stdio: "ignore" });',
       'process.on("SIGTERM", () => undefined);',
-      `writeFileSync(${JSON.stringify(marker)}, ${JSON.stringify(`${nonce} `)} + process.pid + " " + String(child.pid) + "\\n");`,
+      `publish(${JSON.stringify(marker)}, ${JSON.stringify(`${nonce} `)} + process.pid + " " + String(child.pid) + "\\n");`,
       "setInterval(() => undefined, 1000);",
     ].join("\n");
     const leader = spawn(process.execPath, ["-e", script], { detached: true, stdio: "ignore" });
@@ -1182,10 +1224,10 @@ describe("startup", () => {
     const marker = join(repo.root, "unknown-pids");
     const script = [
       'const { spawn } = require("node:child_process");',
-      'const { writeFileSync } = require("node:fs");',
+      PUBLISH_RECORD,
       'const child = spawn(process.execPath, ["-e", "process.on(\'SIGTERM\', () => undefined); setInterval(() => undefined, 1000)"], { stdio: "ignore" });',
       'process.on("SIGTERM", () => undefined);',
-      `writeFileSync(${JSON.stringify(marker)}, ${JSON.stringify(`${nonce} `)} + process.pid + " " + String(child.pid) + "\\n");`,
+      `publish(${JSON.stringify(marker)}, ${JSON.stringify(`${nonce} `)} + process.pid + " " + String(child.pid) + "\\n");`,
       "setInterval(() => undefined, 1000);",
     ].join("\n");
     const leader = spawn(process.execPath, ["-e", script], { detached: true, stdio: "ignore" });
@@ -1217,19 +1259,119 @@ describe("startup", () => {
     }
   });
 
+  it("never dispatches a second group kill after an earlier settlement already did", async () => {
+    const repo = makeRepo();
+    temp = repo;
+    const nonce = randomUUID();
+    const marker = join(repo.root, "prior-dispatch-pids");
+    const script = [
+      'const { spawn } = require("node:child_process");',
+      PUBLISH_RECORD,
+      'const child = spawn(process.execPath, ["-e", "process.on(\'SIGTERM\', () => undefined); setInterval(() => undefined, 1000)"], { stdio: "ignore" });',
+      'process.on("SIGTERM", () => undefined);',
+      `publish(${JSON.stringify(marker)}, ${JSON.stringify(`${nonce} `)} + process.pid + " " + String(child.pid) + "\\n");`,
+      "setInterval(() => undefined, 1000);",
+    ].join("\n");
+    const leader = spawn(process.execPath, ["-e", script], { detached: true, stdio: "ignore" });
+    const leaderPid = leader.pid;
+    if (leaderPid === undefined) throw new Error("stand-in leader did not spawn");
+    const realKill = process.kill.bind(process);
+    const groupKills: number[] = [];
+    let tree: SupervisedTree | undefined;
+    try {
+      tree = await publishedPids(marker, nonce);
+      // The first attempt's group kill is accepted but the group survives it: the probe stays the
+      // only source of truth, so the attempt reports `unconfirmed` and its dispatch.
+      const spy = vi.spyOn(process, "kill").mockImplementation(((target: number, signal?: NodeJS.Signals | 0) => {
+        if (target === -leaderPid && signal === "SIGKILL") {
+          groupKills.push(target);
+          return true;
+        }
+        return realKill(target, signal ?? 0);
+      }) as typeof process.kill);
+      try {
+        const first = await settleSupervisedTree(tree, "the Hub failed to cancel");
+        expect(first.disposition).toBe("unconfirmed");
+        expect(first.groupDispatched).toBe(true);
+        // The fallback is told a group kill already happened: it waits, and never dispatches again.
+        const second = await settleSupervisedTree(tree, "the Hub failed to cancel", { groupDispatched: first.groupDispatched });
+        expect(second.disposition).toBe("unconfirmed");
+        expect(second.notes.join("; ")).toContain("after a dispatched kill");
+        expect(groupKills).toEqual([-leaderPid]);
+      } finally {
+        spy.mockRestore();
+      }
+    } finally {
+      // The mocked dispatch never reached the tree, so the fixture still owns its reclaim.
+      if (tree !== undefined) await reclaimDetached(tree.leader, tree.child).catch(() => undefined);
+    }
+  });
+
+  it("reports a fallback over a prior dispatch as reclaimed, never as a Hub join", async () => {
+    const repo = makeRepo();
+    temp = repo;
+    const nonce = randomUUID();
+    const marker = join(repo.root, "prior-reclaim-pids");
+    const script = [
+      'const { spawn } = require("node:child_process");',
+      PUBLISH_RECORD,
+      'const child = spawn(process.execPath, ["-e", "process.on(\'SIGTERM\', () => undefined); setInterval(() => undefined, 1000)"], { stdio: "ignore" });',
+      'process.on("SIGTERM", () => undefined);',
+      `publish(${JSON.stringify(marker)}, ${JSON.stringify(`${nonce} `)} + process.pid + " " + String(child.pid) + "\\n");`,
+      "setInterval(() => undefined, 1000);",
+    ].join("\n");
+    const leader = spawn(process.execPath, ["-e", script], { detached: true, stdio: "ignore" });
+    const leaderPid = leader.pid;
+    if (leaderPid === undefined) throw new Error("stand-in leader did not spawn");
+    const realKill = process.kill.bind(process);
+    const groupKills: number[] = [];
+    const spy = vi.spyOn(process, "kill").mockImplementation(((target: number, signal?: NodeJS.Signals | 0) => {
+      if (signal === "SIGKILL" && target < 0) groupKills.push(target);
+      return realKill(target, signal ?? 0);
+    }) as typeof process.kill);
+    let tree: SupervisedTree | undefined;
+    try {
+      tree = await publishedPids(marker, nonce);
+      const first = await settleSupervisedTree(tree, "the Hub failed to cancel");
+      expect(first.disposition).toBe("reclaimed");
+      expect(first.groupDispatched).toBe(true);
+
+      // The group is gone now; a fallback that knows the fixture already dispatched must report its
+      // own reclaim, not credit the Hub with a join it never performed.
+      const fallback = await settleSupervisedTree(tree, "the Hub failed to cancel", first);
+      expect(fallback.disposition).toBe("reclaimed");
+      expect(fallback.groupDispatched).toBe(true);
+      expect(fallback.notes.join("; ")).toContain("killed directly after the Hub failed to cancel");
+      expect(groupKills).toEqual([-leaderPid]);
+    } finally {
+      spy.mockRestore();
+      if (tree !== undefined) await reclaimDetached(tree.leader, tree.child, { groupDispatched: true }).catch(() => undefined);
+    }
+  });
+
   it("reclaims a leaderless group instead of reporting it joined", async () => {
     const repo = makeRepo();
     temp = repo;
     const nonce = randomUUID();
     const marker = join(repo.root, "leaderless-pids");
     const survivorFile = join(repo.root, "leaderless-survivor");
+    // The survivor publishes its own run-bound single-pid record through the same atomic shape, so
+    // the test reads it as a validated identity instead of converting a file to a number.
+    const survivorScript = [
+      'const fs = require("node:fs");',
+      `const temp = ${JSON.stringify(`${survivorFile}.tmp`)};`,
+      `fs.writeFileSync(temp, ${JSON.stringify(`${nonce} `)} + String(process.pid) + "\\n");`,
+      `fs.renameSync(temp, ${JSON.stringify(survivorFile)});`,
+      'process.on("SIGTERM", () => undefined);',
+      "setInterval(() => undefined, 1000);",
+    ].join(" ");
     const script = [
       'const { spawn } = require("node:child_process");',
-      'const { writeFileSync } = require("node:fs");',
+      PUBLISH_RECORD,
       // The survivor keeps the group alive after both recorded pids exit.
-      `const survivor = spawn(process.execPath, ["-e", ${JSON.stringify(`require("node:fs").writeFileSync(${JSON.stringify(survivorFile)}, String(process.pid)); process.on("SIGTERM", () => undefined); setInterval(() => undefined, 1000)`) }], { stdio: "ignore" });`,
+      `const survivor = spawn(process.execPath, ["-e", ${JSON.stringify(survivorScript)}], { stdio: "ignore" });`,
       'const child = spawn(process.execPath, ["-e", "setTimeout(() => process.exit(0), 50)"], { stdio: "ignore" });',
-      `writeFileSync(${JSON.stringify(marker)}, ${JSON.stringify(`${nonce} `)} + process.pid + " " + String(child.pid) + "\\n");`,
+      `publish(${JSON.stringify(marker)}, ${JSON.stringify(`${nonce} `)} + process.pid + " " + String(child.pid) + "\\n");`,
       "setTimeout(() => process.exit(0), 120);",
       "",
     ].join("\n");
@@ -1243,10 +1385,11 @@ describe("startup", () => {
       return realKill(target, signal ?? 0);
     }) as typeof process.kill);
     let survivor: number | undefined;
+    let tree: SupervisedTree | undefined;
+    let failure: unknown;
     try {
-      const tree = await publishedPids(marker, nonce);
-      await waitForFile(survivorFile);
-      survivor = Number(readFileSync(survivorFile, "utf8"));
+      tree = await publishedPids(marker, nonce);
+      survivor = await publishedSingle(survivorFile, nonce);
       // Premise: both recorded pids are gone while their group still has the survivor in it.
       expect(await pidGone(tree.leader)).toBe(true);
       expect(await pidGone(tree.child)).toBe(true);
@@ -1257,11 +1400,17 @@ describe("startup", () => {
       expect(calls.filter(([, signal]) => signal === "SIGKILL")).toEqual([[-tree.leader, "SIGKILL"]]);
       expect(await pidGone(survivor)).toBe(true);
       expect(await awaitTreeGone(tree.leader, { timeoutMs: 2_000 })).toBe("gone");
+    } catch (error) {
+      failure = error;
     } finally {
       spy.mockRestore();
-      if (survivor !== undefined) await pidGone(survivor);
-      await reclaimDetached(leaderPid).catch(() => undefined);
     }
+    // The leaderless cleanup runs on every path, including a failed survivor wait, and its own
+    // failure is reported beside the primary one instead of replacing it.
+    const cleanup = await reclaimResult(leaderPid);
+    if (survivor !== undefined) await pidGone(survivor);
+    if (failure !== undefined) throw besidePrimary(failure, cleanup);
+    if (cleanup !== undefined) throw cleanup;
   });
 
   it("reports the joined tree on the CLI timeout path, not `none`", async () => {
@@ -1276,6 +1425,9 @@ describe("startup", () => {
     const assertTmp = join(repo.root, "assert-tmp");
     mkdirSync(assertTmp);
 
+    // Readiness captures and validates this run's pair once; teardown reuses that same snapshot
+    // instead of rereading the marker after the CLI deadline.
+    let tree: SupervisedTree | undefined;
     const result = await runCli(
       ["serve"],
       {
@@ -1287,14 +1439,14 @@ describe("startup", () => {
       },
       {
         timeoutMs: 1_500,
-        supervisedTree: () => readTree(pids, nonce),
-        // Readiness is the complete identity; the CLI deadline, not a test signal, ends this run.
+        supervisedTree: () => tree,
         onSpawn: async () => {
-          await publishedPids(pids, nonce);
+          tree = await publishedPids(pids, nonce);
         },
       },
     );
 
+    expect(tree).toBeDefined();
     expect(result.timedOut).toBe(true);
     // The timeout path returns what actually happened to the tree: the Hub joined it, so `joined`.
     expect(result.treeDisposition).toBe("joined");

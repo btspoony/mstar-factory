@@ -47,6 +47,11 @@ export interface TreeChild {
   readonly descendantsAtLeaderExit: TreeState;
   /** True when the exit was settled without the stdio pipes closing naturally: output may be incomplete. */
   readonly outputForced: boolean;
+  /**
+   * The child's own `exit` event was observed: the OS reaped the leader. A bounded pipe settlement
+   * is only a stdio bound, so it never sets this and is not proof that nothing still writes.
+   */
+  readonly exitedObserved: boolean;
   /** The caller's signal fired; the tree was terminated and is no longer a valid run. */
   readonly aborted: boolean;
   /** The launch signal, owned by `collectTree` for the whole collection and reclaim lifecycle. */
@@ -96,6 +101,7 @@ export function launchTree(command: string, args: readonly string[], options: Tr
   let settled = false;
   let lastExit: TreeExit | null = null;
   let forced = false;
+  let reaped = false;
   let settle: (exit: TreeExit) => void = () => undefined;
   const exited = new Promise<TreeExit>((resolve) => {
     settle = (exit: TreeExit): void => {
@@ -125,6 +131,8 @@ export function launchTree(command: string, args: readonly string[], options: Tr
   });
   child.on("exit", (code, signal) => {
     lastExit = { code, signal };
+    // The OS reaped the leader here; this is the only event that proves the leader is gone.
+    reaped = true;
     // The leader is reaped here, so the group now proves only its descendants; sample before the
     // stdio close wait can outlive a finite-lived or inherited-pipe descendant.
     leaderExitTree = treeState(child.pid ?? 0, options);
@@ -148,6 +156,9 @@ export function launchTree(command: string, args: readonly string[], options: Tr
     },
     get outputForced() {
       return forced;
+    },
+    get exitedObserved() {
+      return reaped;
     },
     get aborted() {
       return options.signal?.aborted === true;
@@ -188,6 +199,8 @@ export interface Collected {
   readonly stdoutOversized: boolean;
   /** stdio released at the bound; the output may be incomplete. */
   readonly forced: boolean;
+  /** The leader's own `exit` event was observed: it was reaped, not merely force-closed. */
+  readonly exitedObserved: boolean;
   /** The launch signal fired: the tree was terminated by the caller's cancellation. */
   readonly aborted: boolean;
   /** Survived the one reclaim attempt after its leader exited. */
@@ -207,6 +220,9 @@ function decode(chunks: readonly Buffer[]): string {
  * Collects one supervised child: the stdout bound terminates the tree when crossed, stderr is
  * truncated and never a failure, and a descendant that outlives its leader is reclaimed once.
  * Captured stdout is decoded on first read only; `decodeText` is the test seam for that laziness.
+ *
+ * `exitedObserved` is the reap fact: a settlement that only released the pipes keeps it false, so a
+ * caller that mutates state afterwards can tell "reaped" from "bounded".
  */
 export async function collectTree(
   child: TreeChild,
@@ -285,6 +301,7 @@ export async function collectTree(
       stderr: stderrMode === "tail" ? stderrTail.toString("utf8") : decode(stderrChunks),
       stdoutOversized: oversized,
       forced: child.outputForced,
+      exitedObserved: child.exitedObserved,
       aborted: child.aborted,
       descendants: group,
       descendantsBeforeReclaim: beforeReclaim,

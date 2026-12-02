@@ -51,9 +51,11 @@ if (HOOK !== undefined) process.on("SIGTERM", () => undefined);
 const LOCK = ".guard-materialize.lock";
 /**
  * The run-owned temp directory for atomic writes. Its name carries the owner token, so only this
- * run can claim it and the parent can tell its residue from anyone else's.
+ * run can claim it; the `.owner` witness inside it is what lets the parent prove the directory is
+ * this run's rather than deleting a same-named entry it never created.
  */
 const TEMP = `.guard-materialize.tmp-${OWNER ?? "unowned"}`;
+const TEMP_OWNER = ".owner";
 const PROFILE = join("profiles", "factory-console");
 /** The signin tree lives inside the profile tree but comes from its own fixture. */
 const SIGNIN_ENTRY = "signin";
@@ -167,8 +169,8 @@ function writeAtomic(path, content) {
   }
 }
 
-/** Creates this run's temp directory; an entry already at that exact name is never adopted or removed. */
-function enterTemp() {
+/** Creates this run's temp directory and its ownership witness; a foreign entry is never adopted or removed. */
+function enterTemp(owner) {
   try {
     mkdirSync(TEMP);
   } catch (error) {
@@ -176,6 +178,15 @@ function enterTemp() {
       refuse("HOME_BUSY", `${TEMP} already exists`);
     }
     refuse("MATERIALIZE_FAILED", `cannot create ${TEMP} (${describe(error)})`);
+  }
+  try {
+    // `wx` and the name alone are not ownership evidence: this witness is what the parent reads
+    // after the join, and it is created exclusively so no planted link can redirect the write.
+    writeFileSync(join(TEMP, TEMP_OWNER), owner, { flag: "wx", mode: 0o600 });
+  } catch (error) {
+    // This call did create the directory, so removing it here is authorized; it is not left unwitnessed.
+    rmSync(TEMP, { recursive: true, force: true });
+    refuse("MATERIALIZE_FAILED", `cannot witness ${TEMP} (${describe(error)})`);
   }
 }
 
@@ -186,8 +197,18 @@ function enterTemp() {
  */
 function acquireLock(owner) {
   const staged = `${LOCK}.${owner}`;
+  // Only a staging name this call created may be removed: an occupied one belongs to someone else.
+  let created = false;
   try {
-    writeFileSync(staged, owner, { flag: "wx", mode: 0o600 });
+    try {
+      writeFileSync(staged, owner, { flag: "wx", mode: 0o600 });
+      created = true;
+    } catch (error) {
+      if (error !== null && typeof error === "object" && error.code === "EEXIST") {
+        refuse("HOME_BUSY", `${staged} already exists`);
+      }
+      refuse("MATERIALIZE_FAILED", `cannot create ${staged} (${describe(error)})`);
+    }
     try {
       linkSync(staged, LOCK);
     } catch (error) {
@@ -197,8 +218,8 @@ function acquireLock(owner) {
       refuse("MATERIALIZE_FAILED", `cannot create ${LOCK} (${describe(error)})`);
     }
   } finally {
-    // The staging name is this run's own; an occupied final name never reaches it.
-    rmSync(staged, { force: true });
+    // The hard link keeps the record at the lock name; this run's staging name goes on every exit.
+    if (created) rmSync(staged, { force: true });
   }
 }
 
@@ -297,7 +318,10 @@ function syncGeneratedPackage(path, fixtureText, version) {
 function hookPause(point) {
   if (HOOK === undefined) return;
   const marker = join(HOOK, point);
-  writeFileSync(marker, String(process.pid));
+  // A sibling temp plus rename, so a reader never sees a half-written pid at the hook point.
+  const temp = `${marker}.${String(process.pid)}`;
+  writeFileSync(temp, String(process.pid));
+  renameSync(temp, marker);
   const resume = join(HOOK, `${point}.resume`);
   const deadline = Date.now() + HOOK_LIMIT_MS;
   while (!existsSync(resume)) {
@@ -313,7 +337,7 @@ function main(owner) {
   acquireLock(owner);
   let tempOwned = false;
   try {
-    enterTemp();
+    enterTemp(owner);
     tempOwned = true;
     hookPause("bound");
     enter("profiles");

@@ -595,6 +595,59 @@ process.exit(9);
     }
   });
 
+  it("retains the validation home and renders guard cleanup and recovery without changing the verdict", async () => {
+    const calls: string[] = [];
+    const exits: number[] = [];
+    const error = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    let retained: string | undefined;
+    try {
+      const code = await serveMain({
+        assertRuntime: true,
+        env: { MSTAR_HUB_STATE_DIR: stateDir(), MSTAR_DSH_HOME: "/managed" },
+        exit: (value) => exits.push(value),
+        ...runtimeSeams(calls, {
+          assert: async (target) => {
+            calls.push("assert");
+            retained = target.dshHome;
+            // The artifact the guard retained while it could not prove the writer gone.
+            writeFileSync(join(target.dshHome, ".guard-materialize.lock"), "kept");
+            return {
+              ok: false,
+              version: null,
+              profiles: [],
+              violations: [
+                {
+                  kind: "launch",
+                  stage: "dump",
+                  code: "TARGET_INVALID",
+                  profile: "console",
+                  message: "TARGET_INVALID: MATERIALIZE_FAILED: the console materialization was not confirmed reaped",
+                },
+              ],
+              cleanup: [`${target.dshHome}/.guard-materialize.lock.<owner>: not this run's acquisition; retained`],
+              recovery: [target.dshHome],
+            };
+          },
+        }),
+      });
+
+      expect(code).toBe(1);
+      expect(exits).toEqual([1]);
+      expect(calls).toEqual(["resolveHome", "openHome", "install", "assert"]);
+      const lines = error.mock.calls.map((call) => String(call[0]));
+      expect(lines).toContain("hub: DSH_ASSERT_FAILED: 1 violation");
+      expect(lines).toContain(
+        `hub: cleanup: ${retained}/.guard-materialize.lock.<owner>: not this run's acquisition; retained`,
+      );
+      expect(lines).toContain(`hub: recovery: ${retained}`);
+      // A recovery home is evidence: it is retained with its artifact instead of being deleted.
+      expect(existsSync(join(retained!, ".guard-materialize.lock"))).toBe(true);
+      expect(statSync(retained!).isDirectory()).toBe(true);
+    } finally {
+      if (retained !== undefined) rmSync(retained, { recursive: true, force: true });
+    }
+  });
+
   it("removes the validation home before the real exit terminates the process", () => {
     const work = mkdtempSync(join(tmpdir(), "mstar-serve-exit-"));
     dirs.push(work);

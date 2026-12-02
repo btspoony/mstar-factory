@@ -1315,6 +1315,54 @@ process.stdout.write(${JSON.stringify(DSH_PIN.version)});
     expect(materialized).toEqual([]);
   });
 
+  it("retains materializer cleanup and recovery evidence beside the refused profile", async () => {
+    const retained = new snapshot.TargetInvalidError("TARGET_INVALID: HOME_BUSY: a foreign lock is present", {
+      cleanup: ["/home/.guard-materialize.lock.foreign: retained"],
+      recovery: ["/home: the materializer was not confirmed reaped"],
+    });
+    const run: RunDsh = async (stage) => (stage === "version" ? `${DSH_PIN.version}\n` : JSON.stringify(committedTree("headless")));
+
+    const report = await assertDsh(target(), {
+      profiles: ["headless", "console"],
+      run,
+      materialize: async () => {
+        throw retained;
+      },
+    });
+
+    expect(report.ok).toBe(false);
+    // The refusal stays the profile's violation; the retained evidence rides beside it.
+    expect(report.violations).toEqual([
+      expect.objectContaining({ kind: "launch", stage: "dump", code: "TARGET_INVALID", profile: "console" }),
+    ]);
+    expect(report.cleanup).toEqual(["/home/.guard-materialize.lock.foreign: retained"]);
+    expect(report.recovery).toEqual(["/home: the materializer was not confirmed reaped"]);
+  });
+
+  it("keeps the cancelled classification while retaining the materializer's recovery evidence", async () => {
+    const controller = new AbortController();
+    const retained = new snapshot.TargetInvalidError("TARGET_INVALID: CANCELLED: the console materialization was cancelled", {
+      recovery: ["/home: the materializer was not confirmed reaped"],
+    });
+
+    const report = await assertDsh(target(), {
+      profiles: ["console"],
+      signal: controller.signal,
+      run: async (stage) => {
+        if (stage === "version") return `${DSH_PIN.version}\n`;
+        throw new Error("no dump may run after a cancelled materialization");
+      },
+      materialize: async () => {
+        controller.abort();
+        throw retained;
+      },
+    });
+
+    expect(report.ok).toBe(false);
+    expect(report.violations).toEqual([expect.objectContaining({ kind: "launch", stage: "dump", code: "CANCELLED", profile: "console" })]);
+    expect(report.recovery).toEqual(["/home: the materializer was not confirmed reaped"]);
+  });
+
   it("refuses an already-aborted stage before it spawns", async () => {
     const marker = join(directory("dsh-run-abort-"), "spawned");
     const target = script(`require("node:fs").writeFileSync(${JSON.stringify(marker)}, "1");`);

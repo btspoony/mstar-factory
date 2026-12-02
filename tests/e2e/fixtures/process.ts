@@ -203,17 +203,45 @@ export interface SupervisedTree {
 export type TreeDisposition = "none" | "joined" | "reclaimed" | "unconfirmed";
 
 /**
- * The only marker parser: one run-bound nonce and two canonical decimal PIDs. A missing, foreign,
- * unreadable, incomplete, non-canonical, reserved, out-of-range or equal pair is an unavailable
- * identity, never a probe or signal destination.
+ * The only pair parser: one run-bound nonce, two canonical decimal PIDs and exactly one complete
+ * newline-terminated record. A missing terminator, a truncated final field, an extra record, a
+ * foreign nonce or a non-canonical field is an unavailable identity, never a probe or signal target:
+ * a file cut off inside its last PID still ends in valid-looking bytes, so framing is what makes it
+ * unavailable.
+ *
+ * The nonce authenticates the publication run only. It says nothing about a PID recycled after the
+ * record was written, which stays a documented limit of a marker-based fixture.
  */
 export function parseSupervisedTree(text: string, expectedNonce: string): SupervisedTree | undefined {
-  const fields = text.trim().split(/\s+/);
-  if (fields.length !== 3 || fields[0] !== expectedNonce) return undefined;
-  const leader = markerPid(fields[1]);
-  const child = markerPid(fields[2]);
+  const match = completeRecord(PAIR_RECORD, text);
+  if (match === undefined || match[1] !== expectedNonce) return undefined;
+  const leader = markerPid(match[2]);
+  const child = markerPid(match[3]);
   if (leader === undefined || child === undefined || leader === child) return undefined;
   return { leader, child };
+}
+
+/** The same framing for a single-PID record (a survivor), with the same canonical-value rules. */
+export function parseSupervisedSingle(text: string, expectedNonce: string): number | undefined {
+  const match = completeRecord(SINGLE_RECORD, text);
+  if (match === undefined || match[1] !== expectedNonce) return undefined;
+  return markerPid(match[2]);
+}
+
+/**
+ * `<nonce> <leader> <child>\n` and `<nonce> <pid>\n` exactly: no leading or trailing whitespace, no
+ * second line, and no field that could swallow the terminator.
+ */
+const PAIR_RECORD = /^(\S+) ([^ \n\r]+) ([^ \n\r]+)\n$/;
+const SINGLE_RECORD = /^(\S+) ([^ \n\r]+)\n$/;
+
+/**
+ * A match that consumed the whole text. `$` also matches just before a final line terminator, so an
+ * extra blank line would otherwise pass as one record.
+ */
+function completeRecord(pattern: RegExp, text: string): RegExpExecArray | undefined {
+  const match = pattern.exec(text);
+  return match !== null && match[0].length === text.length ? match : undefined;
 }
 
 /** Node's signed 32-bit PID argument range; anything outside it is not a signal target. */
@@ -233,11 +261,11 @@ function markerPid(field: string | undefined): number | undefined {
 }
 
 /**
- * This run's marker as a valid pair, or `undefined` when it is absent, foreign, unreadable, not a
- * regular file or not a canonical bounded record. The read is bounded and non-blocking: neither a
- * FIFO without a writer nor an oversized entry can stall the readiness or teardown deadline.
+ * One bounded, no-follow, non-blocking read of a marker: neither a FIFO without a writer nor an
+ * oversized entry can stall a readiness or teardown deadline. Everything a pid can reach is parsed
+ * from this text, so no reader converts a raw file into a number on its own.
  */
-export function readTree(path: string, expectedNonce: string): SupervisedTree | undefined {
+function readMarker(path: string): string | undefined {
   let fd: number | undefined;
   try {
     fd = openSync(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
@@ -245,7 +273,7 @@ export function readTree(path: string, expectedNonce: string): SupervisedTree | 
     const buffer = Buffer.alloc(MARKER_BYTES + 1);
     const read = readSync(fd, buffer, 0, buffer.length, 0);
     if (read <= 0 || read > MARKER_BYTES) return undefined;
-    return parseSupervisedTree(buffer.subarray(0, read).toString("utf8"), expectedNonce);
+    return buffer.subarray(0, read).toString("utf8");
   } catch {
     return undefined;
   } finally {
@@ -253,31 +281,81 @@ export function readTree(path: string, expectedNonce: string): SupervisedTree | 
   }
 }
 
+/** This run's marker as a valid pair, or `undefined` when it is absent, foreign or incomplete. */
+export function readTree(path: string, expectedNonce: string): SupervisedTree | undefined {
+  const text = readMarker(path);
+  return text === undefined ? undefined : parseSupervisedTree(text, expectedNonce);
+}
+
+/** A survivor's single pid through the same validation boundary, never a raw number conversion. */
+export function readSinglePid(path: string, expectedNonce: string): number | undefined {
+  const text = readMarker(path);
+  return text === undefined ? undefined : parseSupervisedSingle(text, expectedNonce);
+}
+
 /** How long one CLI run may take before the fixture kills it. */
 export const CLI_TIMEOUT_MS = 60_000;
 /** How long a killed CLI gets to close its pipes before the fixture gives up on it. */
 const KILL_GRACE_MS = 5_000;
 
+/** What one settlement did: the verdict, its diagnostics and the dispatch it owns. */
+export interface Settlement {
+  readonly disposition: TreeDisposition;
+  readonly notes: string[];
+  /** This attempt sent the tree's one group `SIGKILL`; a later fallback must not send another. */
+  readonly groupDispatched: boolean;
+}
+
+/** Evidence of an earlier settlement attempt, so a fallback never starts a second group dispatch. */
+export interface SettlementPrior {
+  readonly groupDispatched?: boolean;
+  /** The earlier attempt's diagnostics, kept so a fallback reports the original dispatch. */
+  readonly notes?: readonly string[];
+}
+
+/** The reason a settlement ran, recorded in its notes. */
+export type SettlementCause = "the Hub failed to cancel" | "the Hub exited without joining it";
+
 /**
- * Settles one run-owned supervised tree and reports what actually happened. A live group gets
- * exactly one group `SIGKILL`; an individual member is signalled only after that group is confirmed
- * gone and a probe confirms that member is still alive. A probe that fails for any reason other
- * than `ESRCH` is missing evidence, so nothing is signalled on it.
+ * Settles a run-owned supervised tree and reports what actually happened. This is the only
+ * dispatch owner: a live group gets at most one group `SIGKILL` (never a second one after an earlier
+ * attempt reported `groupDispatched`), and an individual member is signalled only after that group
+ * is confirmed gone and a probe confirms that member is still alive. A probe that fails for any
+ * reason other than `ESRCH` is missing evidence, so nothing is signalled on it.
  *
  * Exported so the settlement contract can be proven against a real group with a recorded signal
- * sequence: `joined` requires every target confirmed gone and no signal dispatched by this fixture.
+ * sequence: `joined` requires every target confirmed gone and no signal dispatched by this attempt.
  */
 export async function settleSupervisedTree(
   tree: SupervisedTree,
-  after: "the Hub failed to cancel" | "the Hub exited without joining it",
-): Promise<{ readonly disposition: TreeDisposition; readonly notes: string[] }> {
+  after: SettlementCause,
+  prior: SettlementPrior = {},
+): Promise<Settlement> {
+  return settleTargets({ leader: tree.leader, child: tree.child }, after, prior);
+}
+
+/** The leader-only variant: a fixture that holds a spawn handle but no usable pair. */
+export async function settleLeaderOnly(
+  leader: number,
+  after: SettlementCause,
+  prior: SettlementPrior = {},
+): Promise<Settlement> {
+  return settleTargets({ leader }, after, prior);
+}
+
+async function settleTargets(
+  targets: { readonly leader: number; readonly child?: number },
+  after: SettlementCause,
+  prior: SettlementPrior,
+): Promise<Settlement> {
   const notes: string[] = [];
+  let groupDispatched = prior.groupDispatched === true;
   // Probe failures are evidence only when the verdict is `unconfirmed`: a transient refusal that
   // clears while the tree settles must not read as a failure beside a `reclaimed` result.
   const probeNotes: string[] = [];
-  const unconfirmed = (reason: string): { disposition: TreeDisposition; notes: string[] } => {
+  const unconfirmed = (reason: string): Settlement => {
     notes.push(...probeNotes, `supervised tree ${reason}; disposition unconfirmed`);
-    return { disposition: "unconfirmed", notes };
+    return { disposition: "unconfirmed", notes, groupDispatched };
   };
   type Probe = "alive" | "gone" | "unknown";
   const noted = new Set<number>();
@@ -300,30 +378,36 @@ export async function settleSupervisedTree(
   /** The run-owned POSIX PGID: `kill(-pgid, 0)` proves a live group without naming a member. */
   const group = (): Probe => {
     try {
-      process.kill(-tree.leader, 0);
+      process.kill(-targets.leader, 0);
       return "alive";
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === "ESRCH") return "gone";
-      noteProbe(-tree.leader, error instanceof Error ? error.message : String(error));
+      noteProbe(-targets.leader, error instanceof Error ? error.message : String(error));
       return "unknown";
     }
   };
+  const members = targets.child === undefined ? [targets.leader] : [targets.leader, targets.child];
 
-  const initial = { group: group(), leader: probe(tree.leader), child: probe(tree.child) };
-  if (initial.group === "unknown" || initial.leader === "unknown" || initial.child === "unknown") {
+  const initial = { group: group(), members: members.map((pid) => probe(pid)) };
+  if (initial.group === "unknown" || initial.members.includes("unknown")) {
     // Missing evidence forbids acting: no target of this tree is signalled on an unknown probe.
     return unconfirmed("could not be observed");
   }
-  if (initial.group === "gone" && initial.leader === "gone" && initial.child === "gone") {
-    // Nothing was there to kill: the Hub joined it without this fixture dispatching a signal.
-    return { disposition: "joined", notes };
+  if (initial.group === "gone" && initial.members.every((state) => state === "gone")) {
+    if (!groupDispatched) {
+      // Nothing was there to kill and this fixture never signalled it: the Hub joined its own tree.
+      return { disposition: "joined", notes, groupDispatched };
+    }
+    // An earlier attempt of this fixture dispatched the kill: reporting `joined` here would credit the
+    // Hub with a cleanup the fixture had to do.
+    notes.push(...(prior.notes ?? []), `supervised tree ${targets.leader} killed directly after ${after}`);
+    return { disposition: "reclaimed", notes, groupDispatched };
   }
 
-  let dispatched = false;
   const strike = (target: number, label: string): void => {
     try {
       process.kill(target, "SIGKILL");
-      dispatched = true;
+      if (label === "group") groupDispatched = true;
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "ESRCH") {
         const detail = error instanceof Error ? error.message : String(error);
@@ -341,32 +425,56 @@ export async function settleSupervisedTree(
       await new Promise((settle) => setTimeout(settle, 20));
     }
   };
-  /** Observe every target of this run's tree; `gone` only when all three are proven gone. */
+  /** Observe every target of this run's tree; `gone` only when the group and every member are gone. */
   const observe = async (): Promise<Probe> => {
     const deadline = Date.now() + 2_000;
     for (;;) {
-      const states = [group(), probe(tree.leader), probe(tree.child)];
+      const states = [group(), ...members.map((pid) => probe(pid))];
       if (states.every((state) => state === "gone")) return "gone";
       if (Date.now() >= deadline) return states.includes("unknown") ? "unknown" : "alive";
       await new Promise((settle) => setTimeout(settle, 20));
     }
   };
 
-  // One group kill, only for a live group, and only after that group is confirmed gone may a
-  // surviving member be signalled: no settlement ever overlaps a group kill with a child kill.
-  if (initial.group === "alive") {
-    strike(-tree.leader, "group");
+  // At most one group kill per tree, and only after that group is confirmed gone may a surviving
+  // member be signalled: no settlement ever overlaps a group kill with a member kill.
+  if (initial.group === "alive" && !groupDispatched) {
+    strike(-targets.leader, "group");
     const state = await settle(group);
-    if (state !== "gone") return unconfirmed(`group ${tree.leader} still running or unconfirmed`);
+    if (state !== "gone") return unconfirmed(`group ${targets.leader} still running or unconfirmed`);
+  } else if (initial.group !== "gone") {
+    // An earlier attempt already sent the group kill: wait for it, but never dispatch a second one.
+    if ((await settle(group)) !== "gone") return unconfirmed(`group ${targets.leader} still running after a dispatched kill`);
   }
-  if (probe(tree.leader) === "alive") strike(tree.leader, "leader");
-  if (probe(tree.child) === "alive") strike(tree.child, "child");
+  for (const [index, pid] of members.entries()) {
+    if (probe(pid) !== "alive") continue;
+    strike(pid, index === 0 ? "leader" : "child");
+  }
 
   const remaining = await observe();
-  if (remaining !== "gone") return unconfirmed(`tree ${tree.leader} still running or unconfirmed: ${tree.leader}, ${tree.child}`);
-  if (!dispatched) return { disposition: "joined", notes };
-  notes.push(`supervised tree ${tree.leader} killed directly after ${after}`);
-  return { disposition: "reclaimed", notes };
+  if (remaining !== "gone") {
+    return unconfirmed(`tree ${targets.leader} still running or unconfirmed: ${members.join(", ")}`);
+  }
+  if (!groupDispatched) return { disposition: "joined", notes, groupDispatched };
+  notes.push(`supervised tree ${targets.leader} killed directly after ${after}`);
+  return { disposition: "reclaimed", notes, groupDispatched };
+}
+
+/**
+ * The one settlement used by fixture cleanup: a known pair takes the paired path and a bare leader
+ * pid the leader-only variant. A tree that is not proven gone throws; `prior` carries an earlier
+ * attempt's dispatch, so a fallback after a failed settlement never sends a second group kill.
+ */
+export async function reclaimDetached(
+  leader: number,
+  child?: number,
+  prior: SettlementPrior = {},
+): Promise<void> {
+  const cause: SettlementCause = "the Hub exited without joining it";
+  const settled = child === undefined ? await settleLeaderOnly(leader, cause, prior) : await settleSupervisedTree({ leader, child }, cause, prior);
+  if (settled.disposition === "unconfirmed") {
+    throw new Error(settled.notes.join("; ") || `detached supervised tree ${leader} could not be settled`);
+  }
 }
 
 /**

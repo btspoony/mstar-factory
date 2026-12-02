@@ -274,20 +274,11 @@ function launchFailure(message: string): GuardViolation {
   return { kind: "launch", stage: "version", code: "ASSERT_FAILED", message: `ASSERT_FAILED: ${message}` };
 }
 
-/** The validation-home removal violation stays cleanup evidence even when cancellation owns the exit. */
-function removalResidue(report: GuardReport): string[] {
-  const prefix = "ASSERT_FAILED: validation home not removed: ";
-  return report.violations.flatMap((violation) =>
-    violation.kind === "launch" && violation.message.startsWith(prefix)
-      ? [violation.message.slice("ASSERT_FAILED: ".length)]
-      : [],
-  );
-}
-
 /**
- * Step 5: assert on a throwaway home, then remove it before returning — never after an exit. A temp
- * create or remove failure belongs to this step, so it keeps the named assertion route and cannot
- * replace the guard's own report.
+ * Step 5: assert on a throwaway home, then remove it before returning — never after an exit. A
+ * retained recovery home is evidence the operator needs, so it stays; a temp create or remove
+ * failure belongs to this step, so it keeps the named assertion route and cannot replace the
+ * guard's own report.
  */
 async function assertOnFreshHome(
   assert: typeof assertDsh,
@@ -306,23 +297,21 @@ async function assertOnFreshHome(
     });
   }
 
-  let report: GuardReport;
-  let removal: string | undefined;
+  const report = await assertOrFailure(assert, { executable, node: process.execPath, dshHome }, signal);
+  // Only a guard that retained nothing may dispose of the home this start created.
+  if ((report.recovery?.length ?? 0) > 0) return redactReport(report);
   try {
-    report = await assertOrFailure(assert, { executable, node: process.execPath, dshHome }, signal);
-  } finally {
-    try {
-      rmSync(dshHome, { recursive: true, force: true });
-    } catch (cause) {
-      removal = `${dshHome}: ${reason(cause)}`;
-    }
+    rmSync(dshHome, { recursive: true, force: true });
+  } catch (cause) {
+    // The removal failure is cleanup evidence beside the guard's own report, and the named route stays.
+    return redactReport({
+      ...report,
+      ok: false,
+      violations: [...report.violations, launchFailure(`validation home not removed: ${dshHome}: ${reason(cause)}`)],
+      cleanup: [...(report.cleanup ?? []), `validation home not removed: ${dshHome}: ${reason(cause)}`],
+    });
   }
-  if (removal === undefined) return redactReport(report);
-  return redactReport({
-    ...report,
-    ok: false,
-    violations: [...report.violations, launchFailure(`validation home not removed: ${removal}`)],
-  });
+  return redactReport(report);
 }
 
 /**
@@ -415,19 +404,24 @@ export async function serveMain(options: ServeOptions): Promise<number> {
     // because production's `process.exit` would not come back through a `finally`.
     const report = await assertOnFreshHome(options.assert ?? assertDsh, installed.runtime.executable, startup.signal);
     if (cancelled() || report.violations.some((violation) => violation.kind === "launch" && violation.code === "CANCELLED")) {
-      // The cancellation is primary, but a validation home this start could not remove is still
-      // evidence the operator needs: render its path and cause instead of discarding the report.
-      return cancel(removalResidue(report));
+      // The cancellation is primary; whatever the guard retained or could not remove is rendered
+      // beside it, including a validation home this start could not delete.
+      return cancel(report.cleanup, report.recovery);
     }
     if (!report.ok) {
       const count = report.violations.length;
       console.error(`hub: DSH_ASSERT_FAILED: ${count} violation${count === 1 ? "" : "s"}`);
       for (const violation of report.violations) console.error(violationLine(violation));
+      reportResidue("cleanup", report.cleanup);
+      reportResidue("recovery", report.recovery);
       // A returning exit seam must not leave startup handlers behind in the process.
       release();
       exit(1);
       return 1;
     }
+    // A usable runtime keeps its verdict; what the guard retained is still reported.
+    reportResidue("cleanup", report.cleanup);
+    reportResidue("recovery", report.recovery);
   }
 
   // 6–8: the listener publishes its token only after the bind; `startListener` prints the ready line.
