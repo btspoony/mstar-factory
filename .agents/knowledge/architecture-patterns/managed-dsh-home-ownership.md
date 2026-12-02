@@ -1,0 +1,78 @@
+---
+module: packages/hub/src/dsh
+date: 2026-12-02
+problem_type: architecture_pattern
+category: architecture-patterns
+severity: high
+applies_when:
+  - a long-lived application owns a tool home across restarts and reinstalls
+  - a validation home and a production home share guard primitives but not lifetime policy
+  - directory identity, ownership proof and atomic publication must survive path replacement
+plan_id: 10-managed-dsh-home
+tags:
+  - dsh
+  - managed-home
+  - filesystem-identity
+  - ownership
+  - atomic-publication
+  - portable-node
+last_updated: 2026-12-02
+related_components:
+  - packages/hub/src/dsh/managed-home.ts
+  - packages/hub/src/dsh/snapshot.ts
+  - packages/hub/src/dsh/guard.ts
+  - packages/hub/src/state-dir.ts
+---
+
+# Managed dsh home: preserve ownership evidence across every mutation
+
+## Context
+
+A composition guard can use a fresh isolated home for one assertion. A production runtime cannot: the home survives restarts, holds credentials and is mutated by an installer and a long-lived child. Treating the production home as a longer-lived guard home weakens both contracts. The managed home therefore keeps the guard's identity discipline while adding an explicit ownership state and a staging-based creation path.
+
+## Guidance
+
+1. **Separate validation and production lifetimes.** The guard continues to refuse the real account home, canonical `~/.dsh` and the filesystem root for validation. Startup selects a fresh validation home. The managed production home is a distinct contract created by the Hub from an explicit absolute `MSTAR_DSH_HOME`; it may live under the application data directory, but it cannot be the account home itself or the default dsh home.
+2. **Record identity and ownership together.** Resolution returns the canonical path, the directory device/inode when it exists, and one exact ownership observation: `absent`, `empty` or `marked`. Opening revalidates that same observation. A marker that disappears, changes bytes or appears after an empty resolution is an ownership conflict, not adoption evidence.
+3. **Use filesystem identity for forbidden boundaries.** String equality is insufficient on case-folding filesystems that preserve caller spelling. Compare the account home by exact identity, and the default dsh home by identity plus ancestry. When the default home is absent, establish case folding through the existing account home before comparing the first relative segment to `.dsh`; never lowercase the whole path.
+4. **Pin creation before publishing the name.** For an absent home, create a unique staging directory, open it to pin its inode, then rename it to the canonical path. Construct the approved identity from the pinned descriptor and final path, and verify the final path before chmod or marker work. A final-path `lstat` after `mkdir` cannot prove that this call created the directory.
+5. **Open before mutating, then mutate the descriptor.** Verify the approved path, open it with `O_NOFOLLOW|O_DIRECTORY`, revalidate ownership, and use `fchmodSync(fd, 0o700)`. If `openSync` fails, recheck the binding: a changed path is `HOME_CHANGED`; a still-valid path is an ordinary I/O failure with its OS cause.
+6. **Publish ownership proof atomically.** Write the fixed marker bytes to an operation-owned temporary file, then hard-link it to the final marker without replacing an existing entry. Cleanup only entries this call created. A hard stop can leave a temporary file; recovery is operator-owned and must never delete by name pattern.
+7. **Keep failure classification and cleanup separate.** Preserve the primary `ManagedHomeError` code and message, attempt handle close and staging/temp cleanup independently, and attach cleanup failures plus remaining paths. Do not let a cleanup exception hide the original failure.
+8. **Bound ownership reads and test effect boundaries.** Check marker size before reading, read at most the fixed marker length, and inspect at most one directory entry when proving emptiness. Tests must inject every effect boundary they rely on; a broken guard must not reach a real materializer or the live account home.
+
+## Why This Matters
+
+Path spelling, inode identity, ownership state and descriptor lifetime are different facts. A check that preserves only one can accept a symlink replacement, re-adopt a directory after its marker disappears, misreport descriptor exhaustion as replacement, or leave a partial marker that blocks every later start. Portable Node has no `openat` or `RENAME_NOREPLACE`, so the remaining non-cooperative races must be named and bounded rather than hidden.
+
+## When to Apply
+
+- An application owns a tool home across restarts, installs or upgrades.
+- A validator and a production runner share filesystem primitives but have different lifetime policies.
+- A directory can be renamed, replaced, case-folded or modified between resolution and mutation.
+- Ownership proof is published with a marker or another named artifact.
+
+## Examples
+
+### Before
+
+```ts
+mkdirSync(home, { recursive: true, mode: 0o700 });
+chmodSync(home, 0o700);
+writeFileSync(marker, MARKER, { flag: "wx", mode: 0o600 });
+const identity = homeIdentity(home); // follows a replacement and loses creation evidence
+```
+
+### After
+
+```ts
+const resolution = resolveManagedHome(value, stateDir); // identity + ownership observation
+const home = openManagedHome(resolution);              // pinned staging/existing fd + verified path
+try {
+  // installer and runner consume the same held identity
+} finally {
+  home.close();
+}
+```
+
+The implementation still re-verifies pathname-based marker publication because portable Node lacks `openat`. A non-cooperative writer that races the pinned rename or replaces the path after the descriptor is open is outside the supported guarantee; cooperative application-owned writers use the same identity contract.
