@@ -1,4 +1,4 @@
-import { copyFileSync, existsSync, mkdirSync, readdirSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, lstatSync, mkdirSync, readdirSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join, win32 } from "node:path";
 import { guardedEnv } from "./guard.ts";
 import type { ManagedHome } from "./managed-home.ts";
@@ -217,6 +217,16 @@ function containmentRefusal(root: string, paths: readonly string[]): InstallRefu
   return refuse("DSH_INSTALL_PATH_UNSAFE", `${check.path} resolves outside ${root}: ${check.canonical}`);
 }
 
+/** A pre-existing final symlink is refused before a copy or an execution can follow it. */
+function symlinkRefusal(path: string): InstallRefusal | undefined {
+  try {
+    if (lstatSync(path).isSymbolicLink()) return refuse("DSH_INSTALL_PATH_UNSAFE", `${path} is a symbolic link`);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+  }
+  return undefined;
+}
+
 /**
  * Builds and verifies one candidate in `<home>/.staging-<pid>`; publication and residue preflight
  * belong to `ensureInstalled`. The home is re-verified after every await before any pathname access,
@@ -302,6 +312,15 @@ export async function stageRuntime(
     for (const name of ["lib/bin.js", ...NOTICES]) {
       if (!existsSync(join(packageDir, name))) return failed("DSH_INSTALL_INCOMPLETE", `${name} is missing from the installed package`);
     }
+    // npm or an install script could leave a symlink at a notice destination; never write through it.
+    const noticeDestinations: string[] = [];
+    for (const name of NOTICES) noticeDestinations.push(join(staging, name));
+    for (const destination of noticeDestinations) {
+      const linked = symlinkRefusal(destination);
+      if (linked !== undefined) return withCleanup(linked);
+    }
+    const unsafeDestinations = containmentRefusal(staging, noticeDestinations);
+    if (unsafeDestinations !== undefined) return withCleanup(unsafeDestinations);
     for (const name of NOTICES) copyFileSync(join(packageDir, name), join(staging, name));
 
     const probed = await probeVersion(home, staging, join(packageDir, "lib", "bin.js"));
@@ -400,9 +419,16 @@ export async function ensureInstalled(
     const changedBefore = verify();
     if (changedBefore !== undefined) return changedBefore;
 
-    // The marker binds the home; these owned paths must still resolve inside it before any use.
-    const unsafe = containmentRefusal(homePath, [executable, join(homePath, NPM_CACHE_DIR)]);
-    if (unsafe !== undefined) return unsafe;
+    // Two levels: the runtime root belongs to the Hub inside the home, and the executable to runtime/.
+    const cacheDir = join(homePath, NPM_CACHE_DIR);
+    for (const owned of [runtimeDir, cacheDir]) {
+      const linked = symlinkRefusal(owned);
+      if (linked !== undefined) return linked;
+    }
+    const rootsUnsafe = containmentRefusal(homePath, [runtimeDir, cacheDir]);
+    if (rootsUnsafe !== undefined) return rootsUnsafe;
+    const executableUnsafe = containmentRefusal(runtimeDir, [executable]);
+    if (executableUnsafe !== undefined) return executableUnsafe;
 
     const residue = removeResidue(home, remove);
     if (residue.length > 0) {

@@ -580,6 +580,25 @@ describe("stageRuntime", () => {
     expect(stagingResidue()).toEqual([]);
   });
 
+  it("refuses a notice destination symlink and leaves its external target untouched", async () => {
+    const sentinel = join(base, "external-sentinel.txt");
+    writeFileSync(sentinel, "sentinel\n");
+    const run: InstallRun = async (argv) => {
+      const staging = stagingDirOf(argv);
+      writeStagedPackage(staging);
+      symlinkSync(sentinel, join(staging, "LICENSE"));
+      return runResult();
+    };
+
+    const result = await stageRuntime(managedHome(), { run });
+
+    expect(result.ok).toBe(false);
+    if (result.ok) return;
+    expect(result.code).toBe("DSH_INSTALL_PATH_UNSAFE");
+    expect(readFileSync(sentinel, "utf8")).toBe("sentinel\n");
+    expect(stagingResidue()).toEqual([]);
+  });
+
   it("installs the exact pin from an isolated local registry", async () => {
     const source = join(base, "registry-source");
     mkdirSync(join(source, "lib"), { recursive: true });
@@ -990,6 +1009,70 @@ describe("ensureInstalled", () => {
     expect(result.code).toBe("DSH_INSTALL_PATH_UNSAFE");
     expect(runs).toBe(0);
     expect(readdirSync(external)).toEqual([]);
+  });
+
+  it("refuses a runtime executable symlinked into profiles and never executes it", async () => {
+    const marker = join(base, "alias-executed.txt");
+    const profilesBin = join(managedHome().identity.path, "profiles", "alias", "bin.js");
+    mkdirSync(dirname(profilesBin), { recursive: true });
+    writeFileSync(
+      profilesBin,
+      `require("node:fs").writeFileSync(${JSON.stringify(marker)}, "executed");\n` +
+        `process.stdout.write(${JSON.stringify(DSH_PIN.version)});\n`,
+    );
+    const runtimeLib = join(runtimePath(), "node_modules", DSH_PACKAGE, "lib");
+    mkdirSync(runtimeLib, { recursive: true });
+    symlinkSync(profilesBin, join(runtimeLib, "bin.js"));
+    let runs = 0;
+    const run: InstallRun = async () => {
+      runs += 1;
+      throw new Error("npm must not run");
+    };
+
+    const result = await ensureInstalled(managedHome(), { run });
+
+    expect(result.ok).toBe(false);
+    if (result.ok) return;
+    expect(result.code).toBe("DSH_INSTALL_PATH_UNSAFE");
+    expect(runs).toBe(0);
+    expect(existsSync(marker)).toBe(false);
+  });
+
+  it("refuses an in-home runtime symlink before probing", async () => {
+    const target = join(managedHome().identity.path, "profiles", "runtime-alias");
+    writeStagedPackage(target);
+    symlinkSync(target, runtimePath());
+    let runs = 0;
+    const run: InstallRun = async () => {
+      runs += 1;
+      throw new Error("npm must not run");
+    };
+
+    const result = await ensureInstalled(managedHome(), { run });
+
+    expect(result.ok).toBe(false);
+    if (result.ok) return;
+    expect(result.code).toBe("DSH_INSTALL_PATH_UNSAFE");
+    expect(runs).toBe(0);
+  });
+
+  it("refuses an in-home cache symlink before starting npm", async () => {
+    const target = join(managedHome().identity.path, "profiles", "cache-alias");
+    mkdirSync(target, { recursive: true });
+    symlinkSync(target, join(managedHome().identity.path, NPM_CACHE_DIR));
+    let runs = 0;
+    const run: InstallRun = async () => {
+      runs += 1;
+      throw new Error("npm must not run");
+    };
+
+    const result = await ensureInstalled(managedHome(), { run });
+
+    expect(result.ok).toBe(false);
+    if (result.ok) return;
+    expect(result.code).toBe("DSH_INSTALL_PATH_UNSAFE");
+    expect(runs).toBe(0);
+    expect(readdirSync(target)).toEqual([]);
   });
 
   it("refuses DSH_INSTALL_HOME_CHANGED before mutating a replaced home", async () => {
