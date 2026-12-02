@@ -610,6 +610,26 @@ describe("stageRuntime", () => {
     expect(stagingResidue()).toEqual([]);
   });
 
+  it("refuses an absolute in-staging entrypoint symlink", async () => {
+    const run: InstallRun = async (argv) => {
+      const staging = stagingDirOf(argv);
+      writeStagedPackage(staging);
+      const libDir = join(staging, "node_modules", DSH_PACKAGE, "lib");
+      const target = join(libDir, "relocated-bin.js");
+      writeFileSync(target, `process.stdout.write(${JSON.stringify(DSH_PIN.version)});\n`);
+      rmSync(join(libDir, "bin.js"));
+      symlinkSync(target, join(libDir, "bin.js"));
+      return runResult();
+    };
+
+    const result = await stageRuntime(managedHome(), { run });
+
+    expect(result.ok).toBe(false);
+    if (result.ok) return;
+    expect(result.code).toBe("DSH_INSTALL_PATH_UNSAFE");
+    expect(stagingResidue()).toEqual([]);
+  });
+
   it("refuses a notice destination symlink and leaves its external target untouched", async () => {
     const sentinel = join(base, "external-sentinel.txt");
     writeFileSync(sentinel, "sentinel\n");
@@ -1049,6 +1069,29 @@ describe("ensureInstalled", () => {
     expect(readFileSync(join(runtimePath(), "node_modules", DSH_PACKAGE, "lib", "bin.js"), "utf8")).toBe(`process.stdout.write(${JSON.stringify(DSH_PIN.version)});\n`);
     expect(stagingResidue()).toEqual([]);
     expect(oldResidue()).toEqual([]);
+  });
+
+  it("refuses a candidate whose entrypoint disappears during a matching probe and keeps the previous runtime", async () => {
+    writeStagedPackage(runtimePath(), "0.0.1-old");
+    const previousBin = join(runtimePath(), "node_modules", DSH_PACKAGE, "lib", "bin.js");
+    const previousBytes = readFileSync(previousBin, "utf8");
+    const run: InstallRun = async (argv) => {
+      const staging = stagingDirOf(argv);
+      writeStagedPackage(staging);
+      writeFileSync(
+        join(staging, "node_modules", DSH_PACKAGE, "lib", "bin.js"),
+        `require("node:fs").rmSync(__filename);\nprocess.stdout.write(${JSON.stringify(DSH_PIN.version)});\n`,
+      );
+      return runResult();
+    };
+
+    const result = await ensureInstalled(managedHome(), { run });
+
+    expect(result.ok).toBe(false);
+    if (result.ok) return;
+    expect(result.code).toBe("DSH_INSTALL_PATH_UNSAFE");
+    expect(readFileSync(previousBin, "utf8")).toBe(previousBytes);
+    expect(stagingResidue()).toEqual([]);
   });
 
   it("rolls the previous runtime back byte-for-byte when the second rename fails", async () => {

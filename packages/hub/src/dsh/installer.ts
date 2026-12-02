@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { constants, copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { constants, copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, writeFileSync, type Stats } from "node:fs";
 import { dirname, join, win32 } from "node:path";
 import { guardedEnv } from "./guard.ts";
 import type { ManagedHome } from "./managed-home.ts";
@@ -363,14 +363,28 @@ export async function stageRuntime(
     }
 
     const packageDir = join(staging, "node_modules", DSH_PACKAGE);
-    const unsafe = containmentRefusal(staging, [
-      join(packageDir, "lib", "bin.js"),
-      ...NOTICES.map((name) => join(packageDir, name)),
-    ]);
+    const executable = join(packageDir, "lib", "bin.js");
+    // The entrypoint must survive the publication rename: no link anywhere on the way to it.
+    let component = staging;
+    for (const part of ["node_modules", DSH_PACKAGE, "lib", "bin.js"]) {
+      component = join(component, part);
+      try {
+        if (lstatSync(component).isSymbolicLink()) {
+          return withCleanup(refuse("DSH_INSTALL_PATH_UNSAFE", `${component} is a symbolic link; the entrypoint must be relocatable`));
+        }
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "ENOENT") break;
+        throw error;
+      }
+    }
+    const unsafe = containmentRefusal(staging, [executable, ...NOTICES.map((name) => join(packageDir, name))]);
     if (unsafe !== undefined) return withCleanup(unsafe);
     for (const name of ["lib/bin.js", ...NOTICES]) {
       if (!existsSync(join(packageDir, name))) return failed("DSH_INSTALL_INCOMPLETE", `${name} is missing from the installed package`);
     }
+    const executableEntry = lstatSync(executable);
+    if (!executableEntry.isFile()) return withCleanup(refuse("DSH_INSTALL_PATH_UNSAFE", `${executable} is not a regular file`));
+    const executableIdentity = { dev: executableEntry.dev, ino: executableEntry.ino };
     // npm or an install script can leave a symlink, a hard link or another entry at a notice
     // destination; create each one exclusively after rejecting anything but a single-link file.
     for (const name of NOTICES) {
@@ -394,12 +408,29 @@ export async function stageRuntime(
       }
     }
 
-    const probed = await probeVersion(home, staging, join(packageDir, "lib", "bin.js"), collectTree, options.installDeadlineMs);
+    const probed = await probeVersion(home, staging, executable, collectTree, options.installDeadlineMs);
     const swappedAfterProbe = verify();
     if (swappedAfterProbe !== undefined) return swappedAfterProbe;
     const replacedAfterProbe = stagingRefusal();
     if (replacedAfterProbe !== undefined) return replacedAfterProbe;
     if (!probed.ok) return withCleanup(probed);
+    // The probe child can rewrite its own candidate; accept only the same real entrypoint.
+    let entryNow: Stats;
+    try {
+      entryNow = lstatSync(executable);
+    } catch (error) {
+      return withCleanup(
+        refuse(
+          "DSH_INSTALL_PATH_UNSAFE",
+          `${executable} disappeared during the probe: ${redact(error instanceof Error ? error.message : String(error))}`,
+        ),
+      );
+    }
+    const stillContained = containmentRefusal(staging, [executable]);
+    if (stillContained !== undefined) return withCleanup(stillContained);
+    if (!entryNow.isFile() || entryNow.dev !== executableIdentity.dev || entryNow.ino !== executableIdentity.ino) {
+      return withCleanup(refuse("DSH_INSTALL_PATH_UNSAFE", `${executable} changed during the probe`));
+    }
 
     const entries = stagingEntries(staging);
     const unexpected = entries.filter((name) => !STAGING_ALLOWLIST.includes(name));
