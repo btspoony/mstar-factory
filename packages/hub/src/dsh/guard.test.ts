@@ -47,8 +47,10 @@ afterEach(async () => {
   // Kill and await every child before the directories disappear: a survivor must not write into a
   // home this hook has already removed.
   for (const run of materializers) await stopMaterializer(run);
-  for (const dir of created.splice(0)) rmSync(dir, { recursive: true, force: true });
+  // The queued checks run while the homes still exist, so "no write after teardown" is observable
+  // rather than inferred from a directory this hook has already deleted.
   for (const check of afterTeardown.splice(0)) check();
+  for (const dir of created.splice(0)) rmSync(dir, { recursive: true, force: true });
 });
 
 function target(overrides: Partial<DshTarget> = {}, home = directory("dsh-guard-")): DshTarget {
@@ -1379,11 +1381,12 @@ describe("console materializer", () => {
       await waitForFile(join(hook, "bound"));
       expect(alive(run.child.pid)).toBe(true);
       afterTeardown.push(() => {
-        // Runs after the hook's cleanup and directory removal: nothing survived, nothing wrote.
+        // Runs after the hook stopped the child and before it removes the home, so an absent
+        // `profiles` is evidence the child wrote nothing after its bind, not a deleted directory.
         expect(alive(run.child.pid)).toBe(false);
         expect(run.child.exitCode !== null || run.child.signalCode !== null).toBe(true);
+        expect(existsSync(home)).toBe(true);
         expect(existsSync(join(home, "profiles"))).toBe(false);
-        expect(existsSync(home)).toBe(false);
       });
     },
     20_000,
