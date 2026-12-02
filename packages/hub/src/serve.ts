@@ -298,8 +298,13 @@ async function assertOnFreshHome(
   }
 
   const report = await assertOrFailure(assert, { executable, node: process.execPath, dshHome }, signal);
-  // Only a guard that retained nothing may dispose of the home this start created.
-  if ((report.recovery?.length ?? 0) > 0) return redactReport(report);
+  // Only a guard that retained nothing may dispose of the home this start created. Retained
+  // ownership or identity evidence is the operator's; the home joins the recovery paths and the
+  // verdict is unchanged.
+  if (report.retainHome === true || (report.recovery?.length ?? 0) > 0) {
+    const recovery = report.recovery ?? [];
+    return redactReport(recovery.includes(dshHome) ? report : { ...report, recovery: [...recovery, dshHome] });
+  }
   try {
     rmSync(dshHome, { recursive: true, force: true });
   } catch (cause) {

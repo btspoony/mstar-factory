@@ -10,7 +10,7 @@ import { awaitTreeGone, treeState } from "../../packages/hub/src/dsh/process.js"
 import { createRunner } from "../../packages/hub/src/dsh/runner.js";
 import { generateToken, tokenMatches } from "../../packages/hub/src/token.js";
 import { authedRequest } from "./fixtures/http.js";
-import { cleanupHubs, parseSupervisedSingle, parseSupervisedTree, readSinglePid, readToken, readTree, reclaimDetached, runCli, runServeToExit, settleSupervisedTree, startHub, writeFakeRuntime, type SettlementPrior, type SupervisedTree } from "./fixtures/process.js";
+import { cleanupHubs, parseSupervisedSingle, parseSupervisedTree, readSinglePid, readToken, readTree, reclaimDetached, runCli, runServeToExit, settleSupervisedTree, startHub, writeFakeRuntime, type Settlement, type SettlementPrior, type SupervisedTree } from "./fixtures/process.js";
 import { makeRepo, type TempRepo } from "./fixtures/repo.js";
 
 /** The token shape only: a captured output that matches it printed a bearer. */
@@ -173,6 +173,24 @@ async function reclaimResult(tree: SupervisedTree | number, prior?: SettlementPr
   } catch (cause) {
     return cause instanceof Error ? cause : new Error(String(cause));
   }
+}
+
+/**
+ * Reclaims, then proves every owed pid gone through the same bounded observation. A failed reclaim,
+ * a probe that throws and a pid that remained are all cleanup evidence returned together: no
+ * secondary check may escape ahead of the primary failure it belongs beside.
+ */
+async function reclaimAndProve(tree: SupervisedTree | number, prior?: SettlementPrior): Promise<Error | undefined> {
+  const failure = await reclaimResult(tree, prior);
+  const problems: string[] = failure === undefined ? [] : [failure.message];
+  for (const pid of typeof tree === "number" ? [tree] : [tree.leader, tree.child]) {
+    const proof = await pidGone(pid).then(
+      (gone) => (gone ? undefined : `${pid} remained after the reclaim`),
+      (error: unknown) => `liveness probe for ${pid} failed: ${error instanceof Error ? error.message : String(error)}`,
+    );
+    if (proof !== undefined) problems.push(proof);
+  }
+  return problems.length === 0 ? undefined : new Error(problems.join("; "));
 }
 
 /**
@@ -907,12 +925,10 @@ describe("startup", () => {
     } catch (error) {
       verification = error;
     }
-    // A failed reclaim is reported beside a failed assertion, never in place of it and never dropped.
-    const cleanup = tree === undefined ? undefined : await reclaimResult(tree);
-    if (cleanup !== undefined && tree !== undefined) {
-      expect(await pidGone(tree.leader)).toBe(true);
-      expect(await pidGone(tree.child)).toBe(true);
-    }
+    // A failed reclaim and a failed proof are reported beside a failed assertion, never in place of
+    // it and never dropped; `reclaimAndProve` composes them before anything is thrown. Without a
+    // captured identity this test owns no pid, so cleanup stays with the (already dead) Hub.
+    const cleanup = tree === undefined ? undefined : await reclaimAndProve(tree);
     if (verification !== undefined) throw besidePrimary(verification, cleanup);
     if (cleanup !== undefined) throw cleanup;
   });
@@ -964,71 +980,79 @@ describe("startup", () => {
     expect(parseSupervisedSingle(`${nonce} 42\n`, nonce)).toBe(42);
   });
 
-  it("preserves the readiness error and signals nothing for a readable invalid pid marker", async () => {
-    const repo = makeRepo();
-    temp = repo;
-    const home = managedHome(repo.root, repo.stateDir);
-    const dshHome = home.identity.path;
-    home.close();
-    const nonce = randomUUID();
-    const executable = writeFakeRuntime(dshHome, { dumpExit: 0, nonce, hang: true });
-    // Readable but invalid: the reserved group selector `1` and this worker's own pid name nothing
-    // this run owns, so neither may become a probe or signal destination.
-    const invalid = join(dirname(executable), "invalid.pids");
-    writeFileSync(invalid, `${nonce} 1 ${String(process.pid)}\n`);
-    const assertTmp = join(repo.root, "assert-tmp");
-    mkdirSync(assertTmp);
+  it("probes nothing for a truncated final token or a foreign nonce at the reader boundary", async () => {
+    // Both shapes name this run's real pair; only the framing or the nonce is wrong. If the reader
+    // accepted either, the settlement would probe and signal the tree — and the spy would see it.
+    for (const shape of ["truncated", "foreign-nonce"] as const) {
+      const repo = makeRepo();
+      temp = repo;
+      const home = managedHome(repo.root, repo.stateDir);
+      const dshHome = home.identity.path;
+      home.close();
+      const nonce = randomUUID();
+      const executable = writeFakeRuntime(dshHome, { dumpExit: 0, nonce, hang: true });
+      const pids = join(dirname(executable), "hung.pids");
+      const invalid = join(dirname(executable), "invalid.pids");
+      writeFileSync(invalid, `${nonce} 1 ${String(process.pid)}\n`);
+      const assertTmp = join(repo.root, "assert-tmp");
+      mkdirSync(assertTmp);
 
-    const readiness = new Error("readiness failed with an invalid pid marker");
-    const signals: number[] = [];
-    const spy = vi.spyOn(process, "kill").mockImplementation(((target: number) => {
-      signals.push(target);
-      return true;
-    }) as typeof process.kill);
-    let failure: Error | undefined;
-    let tree: SupervisedTree | undefined;
-    let verification: unknown;
-    try {
-      failure = await runServeToExit(repo.stateDir, {
-        dshHome,
-        port: 0,
-        env: { TMPDIR: assertTmp },
-        supervisedTree: () => readTree(invalid, nonce),
-        onSpawn: async (child) => {
-          // The usable fallback is validated and retained before the Hub loses custody; the invalid
-          // marker is what the fixture intentionally keeps as the reader.
-          tree = await publishedPids(join(dirname(executable), "hung.pids"), nonce);
-          child.kill("SIGKILL");
-          throw readiness;
-        },
-      }).then(
-        () => undefined,
-        (cause: unknown) => cause as Error,
-      );
-      // The readiness hook killed the Hub directly; the marker read is what the fixture owns here.
-      const message = failure?.message ?? "";
-      expect(message).toContain("readiness failed with an invalid pid marker");
-      expect(message).toContain("identity unavailable");
-      expect(message).toContain("disposition unconfirmed");
-      expect(message).not.toContain("killed directly");
-      expect((failure as Error).cause).toBe(readiness);
-      // A rejected identity is never probed or signalled: the spy saw no liveness probe either, and
-      // the tree captured above is what cleanup owns from here on.
-      expect(signals).toEqual([]);
-      expect(readFileSync(invalid, "utf8")).toBe(`${nonce} 1 ${String(process.pid)}\n`);
-    } catch (error) {
-      verification = error;
+      const readiness = new Error(`readiness failed with a ${shape} pid marker`);
+      const signals: number[] = [];
+      const spy = vi.spyOn(process, "kill").mockImplementation(((target: number) => {
+        signals.push(target);
+        return true;
+      }) as typeof process.kill);
+      let failure: Error | undefined;
+      let tree: SupervisedTree | undefined;
+      let verification: unknown;
+      let invalidContent = "";
+      try {
+        failure = await runServeToExit(repo.stateDir, {
+          dshHome,
+          port: 0,
+          env: { TMPDIR: assertTmp },
+          supervisedTree: () => readTree(invalid, nonce),
+          onSpawn: async (child) => {
+            // The usable fallback is validated and retained before the Hub loses custody; the
+            // invalid marker is rewritten around that same pair, never around a bare number.
+            tree = await publishedPids(pids, nonce);
+            invalidContent =
+              shape === "truncated"
+                ? // No terminator and a final token cut short: valid-looking bytes, no record.
+                  `${nonce} ${String(tree.leader)} ${String(tree.child).slice(0, -1)}`
+                : `${randomUUID()} ${String(tree.leader)} ${String(tree.child)}\n`;
+            writeFileSync(invalid, invalidContent);
+            child.kill("SIGKILL");
+            throw readiness;
+          },
+        }).then(
+          () => undefined,
+          (cause: unknown) => cause as Error,
+        );
+        // The readiness hook killed the Hub directly; the marker read is what the fixture owns here.
+        const message = failure?.message ?? "";
+        expect(message).toContain(`readiness failed with a ${shape} pid marker`);
+        expect(message).toContain("identity unavailable");
+        expect(message).toContain("disposition unconfirmed");
+        expect(message).not.toContain("killed directly");
+        expect((failure as Error).cause).toBe(readiness);
+        // A rejected identity is never probed or signalled: the spy saw no liveness probe either,
+        // and the tree captured above is what cleanup owns from here on.
+        expect(signals).toEqual([]);
+        expect(readFileSync(invalid, "utf8")).toBe(invalidContent);
+      } catch (error) {
+        verification = error;
+      }
+      // Restored before the reclaim: the invalid marker must never be the signal source, and this
+      // cleanup is the fixture's own, reported beside a failed assertion when it fails.
+      spy.mockRestore();
+      const cleanup = tree === undefined ? undefined : await reclaimAndProve(tree);
+      if (verification !== undefined) throw besidePrimary(verification, cleanup);
+      if (cleanup !== undefined) throw cleanup;
+      await repo.cleanup();
+      temp = undefined;
     }
-    // Restored before the reclaim: the invalid marker must never be the signal source, and this
-    // cleanup is the fixture's own, reported beside a failed assertion when it fails.
-    spy.mockRestore();
-    const cleanup = tree === undefined ? undefined : await reclaimResult(tree);
-    if (tree !== undefined) {
-      expect(await pidGone(tree.leader)).toBe(true);
-      expect(await pidGone(tree.child)).toBe(true);
-    }
-    if (verification !== undefined) throw besidePrimary(verification, cleanup);
-    if (cleanup !== undefined) throw cleanup;
   });
 
   it("rejects a FIFO or symlinked pid marker without blocking", async () => {
@@ -1107,31 +1131,25 @@ describe("startup", () => {
     const leader = spawn(process.execPath, ["-e", script], { detached: true, stdio: "ignore" });
     const leaderPid = leader.pid;
     if (leaderPid === undefined) throw new Error("stand-in leader did not spawn");
-    let child: number | undefined;
+    let tree: SupervisedTree | undefined;
+    let primary: unknown;
     try {
       await waitForFile(marker);
-      const tree = readTree(marker, nonce);
+      tree = readTree(marker, nonce);
       expect(tree).toBeDefined();
-      child = tree!.child;
-      let failure: unknown;
-      try {
-        try {
-          // Stands in for the diagnostic/cause assertions that fail this regression.
-          throw new Error("diagnostic assertion failed");
-        } finally {
-          await reclaimDetached(tree!.leader, tree!.child);
-        }
-      } catch (cause) {
-        failure = cause;
-      }
-      expect((failure as Error).message).toBe("diagnostic assertion failed");
-      // Cleanup is deterministic on the failure path: both processes are gone afterwards.
-      expect(await pidGone(tree!.leader)).toBe(true);
-      expect(await pidGone(tree!.child)).toBe(true);
-    } finally {
-      // Registered from the known leader pid: the group is reclaimable even if the marker never came.
-      await reclaimDetached(leaderPid, child).catch(() => undefined);
+      // Stands in for the diagnostic/cause assertions that fail this regression.
+      throw new Error("diagnostic assertion failed");
+    } catch (cause) {
+      primary = cause;
     }
+    // One cleanup owner, after the primary failure is captured: the group signal and the proof are
+    // composed beside it, and the known leader pid covers a marker that never published.
+    const cleanup = await reclaimAndProve(tree ?? leaderPid);
+    // Cleanup is deterministic on the failure path, so only the primary diagnostic is reported.
+    expect(cleanup).toBeUndefined();
+    expect(besidePrimary(primary, cleanup).message).toBe("diagnostic assertion failed");
+    expect(await pidGone(leaderPid)).toBe(true);
+    if (tree !== undefined) expect(await pidGone(tree.child)).toBe(true);
   });
 
   it("reclaims a stand-in group when the readiness marker never publishes", async () => {
@@ -1152,28 +1170,32 @@ describe("startup", () => {
     const leaderPid = leader.pid;
     if (leaderPid === undefined) throw new Error("stand-in leader did not spawn");
     let child: number | undefined;
+    let primary: unknown;
     try {
-      try {
-        // The readiness marker never appears: the bounded wait fails while the group is live.
-        const failure = await waitForFile(marker, 400).then(
-          () => undefined,
-          (cause: unknown) => cause as Error,
-        );
-        expect(failure?.message).toContain("within 400 ms");
-        expect(() => process.kill(leaderPid, 0)).not.toThrow();
-        // The child is observed independently, only for the post-cleanup assertion.
-        child = (await publishedPids(pids, nonce)).child;
-        expect(child).toBeDefined();
-        expect(() => process.kill(child!, 0)).not.toThrow();
-      } finally {
-        // Only the known leader pid: the negative-leader group signal must reap the child itself.
-        await reclaimDetached(leaderPid);
-      }
-      expect(await pidGone(leaderPid)).toBe(true);
-      expect(await pidGone(child!)).toBe(true);
-    } finally {
-      // Failure hygiene: if group-only reclaim was broken, do not leak the observed child.
-      await reclaimDetached(leaderPid, child).catch(() => undefined);
+      // The readiness marker never appears: the bounded wait fails while the group is live.
+      const failure = await waitForFile(marker, 400).then(
+        () => undefined,
+        (cause: unknown) => cause as Error,
+      );
+      expect(failure?.message).toContain("within 400 ms");
+      expect(() => process.kill(leaderPid, 0)).not.toThrow();
+      // The child is observed independently, only for the post-cleanup assertion.
+      child = (await publishedPids(pids, nonce)).child;
+      expect(child).toBeDefined();
+      expect(() => process.kill(child!, 0)).not.toThrow();
+    } catch (cause) {
+      primary = cause;
+    }
+    // Only the known leader pid is used for the first settlement: the negative-leader group signal
+    // must reap the child itself. Its failure is composed beside the readiness failure.
+    const cleanup = await reclaimAndProve(leaderPid);
+    if (primary !== undefined) throw besidePrimary(primary, cleanup);
+    if (cleanup !== undefined) throw cleanup;
+    // Failure hygiene lives in the same owner: a child observed but not reaped by the group is
+    // settled and proven here rather than leaked behind a swallowed fallback.
+    if (child !== undefined) {
+      const residue = await reclaimAndProve(child);
+      if (residue !== undefined) throw residue;
     }
   });
 
@@ -1200,21 +1222,31 @@ describe("startup", () => {
       return realKill(target, signal ?? 0);
     }) as typeof process.kill);
     let tree: SupervisedTree | undefined;
+    let settled: Settlement | undefined;
+    let primary: unknown;
     try {
       tree = await publishedPids(marker, nonce);
-      const settled = await settleSupervisedTree(tree, "the Hub exited without joining it");
+      settled = await settleSupervisedTree(tree, "the Hub exited without joining it");
 
       expect(settled.disposition).toBe("reclaimed");
+      expect(settled.dispatched).toBe(true);
+      expect(settled.groupDispatched).toBe(true);
       expect(settled.notes.join("; ")).toContain("killed directly after the Hub exited without joining it");
       // Exactly one dispatch, to the run-owned group: the child was in that group, so the fixture
       // never signals the same member twice in one settlement.
       expect(calls.filter(([, signal]) => signal === "SIGKILL")).toEqual([[-tree.leader, "SIGKILL"]]);
       expect(await awaitTreeGone(tree.leader, { timeoutMs: 2_000 })).toBe("gone");
       expect(await pidGone(tree.child)).toBe(true);
+    } catch (cause) {
+      primary = cause;
     } finally {
       spy.mockRestore();
-      if (tree !== undefined) await reclaimDetached(tree.leader, tree.child).catch(() => undefined);
     }
+    // The real first settlement is the fallback's prior, so a later reclaim knows the group kill
+    // already happened and cannot be credited as a Hub join.
+    const cleanup = tree === undefined ? undefined : await reclaimAndProve(tree, settled);
+    if (primary !== undefined) throw besidePrimary(primary, cleanup);
+    if (cleanup !== undefined) throw cleanup;
   });
 
   it("does not signal a tree whose group probe is unknown", async () => {
@@ -1236,27 +1268,33 @@ describe("startup", () => {
     const realKill = process.kill.bind(process);
     const dispatched: (readonly [number, NodeJS.Signals | 0])[] = [];
     let tree: SupervisedTree | undefined;
+    let primary: unknown;
+    let settled: Settlement | undefined;
+    const spy = vi.spyOn(process, "kill").mockImplementation(((target: number, signal?: NodeJS.Signals | 0) => {
+      // A group probe that fails for any reason but ESRCH is missing evidence, not permission.
+      if (target === -tree!.leader && (signal ?? 0) === 0) throw Object.assign(new Error("kill EPERM"), { code: "EPERM" });
+      dispatched.push([target, signal ?? 0]);
+      return realKill(target, signal ?? 0);
+    }) as typeof process.kill);
     try {
       tree = await publishedPids(marker, nonce);
-      // A group probe that fails for any reason but ESRCH is missing evidence, not permission.
-      const spy = vi.spyOn(process, "kill").mockImplementation(((target: number, signal?: NodeJS.Signals | 0) => {
-        if (target === -tree!.leader && (signal ?? 0) === 0) throw Object.assign(new Error("kill EPERM"), { code: "EPERM" });
-        dispatched.push([target, signal ?? 0]);
-        return realKill(target, signal ?? 0);
-      }) as typeof process.kill);
-      try {
-        const settled = await settleSupervisedTree(tree, "the Hub exited without joining it");
-        expect(settled.disposition).toBe("unconfirmed");
-        expect(settled.notes.join("; ")).toContain("kill EPERM");
-        expect(dispatched.filter(([, signal]) => signal === "SIGKILL")).toEqual([]);
-        // Premise: the tree really was live, so the refusal to signal is the behavior under test.
-        expect(() => process.kill(tree!.leader, 0)).not.toThrow();
-      } finally {
-        spy.mockRestore();
-      }
+      settled = await settleSupervisedTree(tree, "the Hub exited without joining it");
+      expect(settled.disposition).toBe("unconfirmed");
+      expect(settled.dispatched).toBe(false);
+      expect(settled.notes.join("; ")).toContain("kill EPERM");
+      expect(dispatched.filter(([, signal]) => signal === "SIGKILL")).toEqual([]);
+      // Premise: the tree really was live, so the refusal to signal is the behavior under test.
+      expect(() => process.kill(tree!.leader, 0)).not.toThrow();
+    } catch (cause) {
+      primary = cause;
     } finally {
-      if (tree !== undefined) await reclaimDetached(tree.leader, tree.child).catch(() => undefined);
+      spy.mockRestore();
     }
+    // The cleanup runs with the real (dispatch-free) settlement as its prior and is composed beside
+    // any failed assertion instead of escaping first.
+    const cleanup = tree === undefined ? undefined : await reclaimAndProve(tree, settled);
+    if (primary !== undefined) throw besidePrimary(primary, cleanup);
+    if (cleanup !== undefined) throw cleanup;
   });
 
   it("never dispatches a second group kill after an earlier settlement already did", async () => {
@@ -1278,33 +1316,40 @@ describe("startup", () => {
     const realKill = process.kill.bind(process);
     const groupKills: number[] = [];
     let tree: SupervisedTree | undefined;
-    try {
-      tree = await publishedPids(marker, nonce);
+    let primary: unknown;
+    let first: Settlement | undefined;
+    const spy = vi.spyOn(process, "kill").mockImplementation(((target: number, signal?: NodeJS.Signals | 0) => {
       // The first attempt's group kill is accepted but the group survives it: the probe stays the
       // only source of truth, so the attempt reports `unconfirmed` and its dispatch.
-      const spy = vi.spyOn(process, "kill").mockImplementation(((target: number, signal?: NodeJS.Signals | 0) => {
-        if (target === -leaderPid && signal === "SIGKILL") {
-          groupKills.push(target);
-          return true;
-        }
-        return realKill(target, signal ?? 0);
-      }) as typeof process.kill);
-      try {
-        const first = await settleSupervisedTree(tree, "the Hub failed to cancel");
-        expect(first.disposition).toBe("unconfirmed");
-        expect(first.groupDispatched).toBe(true);
-        // The fallback is told a group kill already happened: it waits, and never dispatches again.
-        const second = await settleSupervisedTree(tree, "the Hub failed to cancel", { groupDispatched: first.groupDispatched });
-        expect(second.disposition).toBe("unconfirmed");
-        expect(second.notes.join("; ")).toContain("after a dispatched kill");
-        expect(groupKills).toEqual([-leaderPid]);
-      } finally {
-        spy.mockRestore();
+      if (target === -leaderPid && signal === "SIGKILL") {
+        groupKills.push(target);
+        return true;
       }
+      return realKill(target, signal ?? 0);
+    }) as typeof process.kill);
+    try {
+      tree = await publishedPids(marker, nonce);
+      first = await settleSupervisedTree(tree, "the Hub failed to cancel");
+      expect(first.disposition).toBe("unconfirmed");
+      expect(first.dispatched).toBe(true);
+      expect(first.groupDispatched).toBe(true);
+      // The fallback receives the actual first settlement: it waits instead of dispatching again,
+      // and the first attempt's diagnostics survive into the composed outcome.
+      const second = await settleSupervisedTree(tree, "the Hub exited without joining it", first);
+      expect(second.disposition).toBe("unconfirmed");
+      expect(second.notes.join("; ")).toContain(first.notes.join("; "));
+      expect(second.notes.join("; ")).toContain("after a dispatched kill");
+      expect(groupKills).toEqual([-leaderPid]);
+    } catch (cause) {
+      primary = cause;
     } finally {
-      // The mocked dispatch never reached the tree, so the fixture still owns its reclaim.
-      if (tree !== undefined) await reclaimDetached(tree.leader, tree.child).catch(() => undefined);
+      spy.mockRestore();
     }
+    // The mocked dispatch never reached the tree, so it is not a prior signal: this cleanup must
+    // really dispatch. Its failure is composed beside any failed assertion.
+    const cleanup = tree === undefined ? undefined : await reclaimAndProve(tree);
+    if (primary !== undefined) throw besidePrimary(primary, cleanup);
+    if (cleanup !== undefined) throw cleanup;
   });
 
   it("reports a fallback over a prior dispatch as reclaimed, never as a Hub join", async () => {
@@ -1330,23 +1375,37 @@ describe("startup", () => {
       return realKill(target, signal ?? 0);
     }) as typeof process.kill);
     let tree: SupervisedTree | undefined;
+    let primary: unknown;
+    let first: Settlement | undefined;
+    let fallback: Settlement | undefined;
     try {
       tree = await publishedPids(marker, nonce);
-      const first = await settleSupervisedTree(tree, "the Hub failed to cancel");
+      first = await settleSupervisedTree(tree, "the Hub failed to cancel");
       expect(first.disposition).toBe("reclaimed");
+      expect(first.dispatched).toBe(true);
       expect(first.groupDispatched).toBe(true);
+      expect(first.notes.join("; ")).toContain("killed directly after the Hub failed to cancel");
 
       // The group is gone now; a fallback that knows the fixture already dispatched must report its
       // own reclaim, not credit the Hub with a join it never performed.
-      const fallback = await settleSupervisedTree(tree, "the Hub failed to cancel", first);
+      fallback = await settleSupervisedTree(tree, "the Hub exited without joining it", first);
       expect(fallback.disposition).toBe("reclaimed");
+      expect(fallback.dispatched).toBe(true);
       expect(fallback.groupDispatched).toBe(true);
+      // Both attempts' notes survive: the fallback repeats the earlier dispatch and adds its own.
       expect(fallback.notes.join("; ")).toContain("killed directly after the Hub failed to cancel");
+      expect(fallback.notes.join("; ")).toContain("killed directly after the Hub exited without joining it");
       expect(groupKills).toEqual([-leaderPid]);
+    } catch (cause) {
+      primary = cause;
     } finally {
       spy.mockRestore();
-      if (tree !== undefined) await reclaimDetached(tree.leader, tree.child, { groupDispatched: true }).catch(() => undefined);
     }
+    // The fixture's own cleanup runs with the actual fallback settlement (the real prior), and a
+    // failure is composed beside any failed assertion instead of replacing it.
+    const cleanup = tree === undefined ? undefined : await reclaimAndProve(tree, fallback ?? first);
+    if (primary !== undefined) throw besidePrimary(primary, cleanup);
+    if (cleanup !== undefined) throw cleanup;
   });
 
   it("reclaims a leaderless group instead of reporting it joined", async () => {
@@ -1386,6 +1445,7 @@ describe("startup", () => {
     }) as typeof process.kill);
     let survivor: number | undefined;
     let tree: SupervisedTree | undefined;
+    let settled: Settlement | undefined;
     let failure: unknown;
     try {
       tree = await publishedPids(marker, nonce);
@@ -1395,8 +1455,10 @@ describe("startup", () => {
       expect(await pidGone(tree.child)).toBe(true);
       expect(treeState(tree.leader)).toBe("alive");
 
-      const settled = await settleSupervisedTree(tree, "the Hub exited without joining it");
+      settled = await settleSupervisedTree(tree, "the Hub exited without joining it");
       expect(settled.disposition).toBe("reclaimed");
+      expect(settled.dispatched).toBe(true);
+      expect(settled.groupDispatched).toBe(true);
       expect(calls.filter(([, signal]) => signal === "SIGKILL")).toEqual([[-tree.leader, "SIGKILL"]]);
       expect(await pidGone(survivor)).toBe(true);
       expect(await awaitTreeGone(tree.leader, { timeoutMs: 2_000 })).toBe("gone");
@@ -1405,12 +1467,116 @@ describe("startup", () => {
     } finally {
       spy.mockRestore();
     }
-    // The leaderless cleanup runs on every path, including a failed survivor wait, and its own
-    // failure is reported beside the primary one instead of replacing it.
-    const cleanup = await reclaimResult(leaderPid);
-    if (survivor !== undefined) await pidGone(survivor);
+    // The cleanup runs on every path, including a failed survivor wait. The captured pair is used
+    // with the actual settlement as prior; only a pair that never published takes leader-only.
+    let cleanup = await reclaimAndProve(tree ?? leaderPid, settled);
+    if (survivor !== undefined) {
+      const proof = await pidGone(survivor).then(
+        (gone) => (gone ? undefined : new Error(`${survivor} survived the group reclaim`)),
+        (error: unknown) => new Error(`liveness probe for ${survivor} failed: ${error instanceof Error ? error.message : String(error)}`),
+      );
+      if (proof !== undefined) cleanup = cleanup === undefined ? proof : new Error(`${cleanup.message}; ${proof.message}`);
+    }
     if (failure !== undefined) throw besidePrimary(failure, cleanup);
     if (cleanup !== undefined) throw cleanup;
+  });
+
+  it("reclaims a member-only dispatch instead of reporting a Hub join", async () => {
+    const repo = makeRepo();
+    temp = repo;
+    const nonce = randomUUID();
+    const marker = join(repo.root, "member-only-pids");
+    const script = [
+      'const { spawn } = require("node:child_process");',
+      PUBLISH_RECORD,
+      // The member leads its own group, so the recorded leader's group can be gone while it lives.
+      'const child = spawn(process.execPath, ["-e", "process.on(\'SIGTERM\', () => undefined); setInterval(() => undefined, 1000)"], { detached: true, stdio: "ignore" });',
+      "child.unref();",
+      `publish(${JSON.stringify(marker)}, ${JSON.stringify(`${nonce} `)} + process.pid + " " + String(child.pid) + "\\n");`,
+      "setTimeout(() => process.exit(0), 120);",
+      "",
+    ].join("\n");
+    const leader = spawn(process.execPath, ["-e", script], { detached: true, stdio: "ignore" });
+    const leaderPid = leader.pid;
+    if (leaderPid === undefined) throw new Error("stand-in leader did not spawn");
+    const realKill = process.kill.bind(process);
+    const calls: (readonly [number, NodeJS.Signals | 0])[] = [];
+    const spy = vi.spyOn(process, "kill").mockImplementation(((target: number, signal?: NodeJS.Signals | 0) => {
+      calls.push([target, signal ?? 0]);
+      return realKill(target, signal ?? 0);
+    }) as typeof process.kill);
+    let tree: SupervisedTree | undefined;
+    let settled: Settlement | undefined;
+    let primary: unknown;
+    try {
+      tree = await publishedPids(marker, nonce);
+      // Premise: the recorded group is gone, its leader is gone, and the recorded member is live.
+      expect(await pidGone(tree.leader)).toBe(true);
+      expect(treeState(tree.leader)).toBe("gone");
+      expect(() => process.kill(tree!.child, 0)).not.toThrow();
+
+      settled = await settleSupervisedTree(tree, "the Hub exited without joining it");
+      // The only signal was the direct member kill; no group kill was available or sent.
+      expect(settled.disposition).toBe("reclaimed");
+      expect(settled.dispatched).toBe(true);
+      expect(settled.groupDispatched).toBe(false);
+      expect(calls.filter(([, signal]) => signal === "SIGKILL")).toEqual([[tree.child, "SIGKILL"]]);
+      expect(await pidGone(tree.child)).toBe(true);
+    } catch (cause) {
+      primary = cause;
+    } finally {
+      spy.mockRestore();
+    }
+    const cleanup = tree === undefined ? undefined : await reclaimAndProve(tree, settled);
+    if (primary !== undefined) throw besidePrimary(primary, cleanup);
+    if (cleanup !== undefined) throw cleanup;
+  });
+
+  it("composes a primary failure with a cleanup that could not settle the tree", async () => {
+    const repo = makeRepo();
+    temp = repo;
+    const nonce = randomUUID();
+    const marker = join(repo.root, "double-failure-pids");
+    const script = [
+      'const { spawn } = require("node:child_process");',
+      PUBLISH_RECORD,
+      'const child = spawn(process.execPath, ["-e", "process.on(\'SIGTERM\', () => undefined); setInterval(() => undefined, 1000)"], { stdio: "ignore" });',
+      'process.on("SIGTERM", () => undefined);',
+      `publish(${JSON.stringify(marker)}, ${JSON.stringify(`${nonce} `)} + process.pid + " " + String(child.pid) + "\\n");`,
+      "setInterval(() => undefined, 1000);",
+    ].join("\n");
+    const leader = spawn(process.execPath, ["-e", script], { detached: true, stdio: "ignore" });
+    const leaderPid = leader.pid;
+    if (leaderPid === undefined) throw new Error("stand-in leader did not spawn");
+    const realKill = process.kill.bind(process);
+    let tree: SupervisedTree | undefined;
+    let primary: unknown;
+    // An accepted but undelivered group kill: the reclaim cannot settle, and its proof also fails.
+    const spy = vi.spyOn(process, "kill").mockImplementation(((target: number, signal?: NodeJS.Signals | 0) => {
+      if (tree !== undefined && target === -tree.leader && signal === "SIGKILL") return true;
+      return realKill(target, signal ?? 0);
+    }) as typeof process.kill);
+    try {
+      tree = await publishedPids(marker, nonce);
+      // The readiness cause this run would have reported, kept across a cleanup that also fails.
+      const readiness = new Error("readiness failed while the tree was live");
+      const cleanup = await reclaimAndProve(tree);
+      expect(cleanup).toBeDefined();
+      const composed = besidePrimary(readiness, cleanup);
+      // Both failures survive: the original cause first, then the cleanup diagnosis.
+      expect(composed.message).toContain("readiness failed while the tree was live");
+      expect(composed.message).toContain("cleanup:");
+      expect(composed.message).toContain("still running or unconfirmed");
+      expect(composed.message).toContain("remained after the reclaim");
+      expect(composed.cause).toBe(readiness);
+    } catch (cause) {
+      primary = cause;
+    }
+    spy.mockRestore();
+    // The real cleanup after the mock is restored: this run owns the tree it started.
+    const sweep = tree === undefined ? await reclaimAndProve(leaderPid) : await reclaimAndProve(tree);
+    if (primary !== undefined) throw besidePrimary(primary, sweep);
+    if (sweep !== undefined) throw sweep;
   });
 
   it("reports the joined tree on the CLI timeout path, not `none`", async () => {

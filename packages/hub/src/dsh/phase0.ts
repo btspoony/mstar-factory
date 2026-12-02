@@ -40,6 +40,7 @@ import {
   checkEvidenceDir,
   clearEvidence,
   clearPublishBlock,
+  closeAndRelease,
   dumpArgs,
   EVIDENCE_OWNED,
   formatPublishResult,
@@ -51,7 +52,6 @@ import {
   PROFILE_PATCHES,
   publishCandidate,
   releaseLock,
-  removeRoot,
   resolveEvidenceDir,
   snapshotText,
   verifyHomePath,
@@ -59,6 +59,7 @@ import {
   writePublishBlock,
   type Generation,
   type HomeHandle,
+  type RootRelease,
   type SnapshotGeneration,
 } from "./snapshot.ts";
 import { normalizeDump, serializeTree, type NormalizedTree } from "./yaml.ts";
@@ -187,6 +188,12 @@ let generation: Generation | null = null;
 let home = "";
 let osHome = "";
 let homeHandle: HomeHandle | undefined;
+/** The structured materializer refusal, kept so this root's owner can honor its retention veto. */
+let materializerFailure: unknown;
+/** What this run did with the enclosing root, and the evidence it kept instead of deleting. */
+let rootRelease: RootRelease | undefined;
+/** A failed holder close: secondary cleanup evidence, never the primary cause. */
+let descriptorCleanup: string | undefined;
 
 const onSignal = (signal: NodeJS.Signals): void => {
   interrupted = signal;
@@ -844,9 +851,17 @@ async function main(): Promise<void> {
   if (gateFailed) return;
 
   // --- Test 2 and the inputs of 3/4/6: materialize the normative inputs, dump each profile twice --
-  await materializeConsoleProfile(handle);
-  // The name must still resolve to the directory the copy went into.
-  verifyHomePath(handle.identity);
+  try {
+    await materializeConsoleProfile(handle);
+    // The name must still resolve to the directory the copy went into.
+    verifyHomePath(handle.identity);
+  } catch (error) {
+    // This caller owns the enclosing root. A structured refusal may have retained the home or its
+    // artifacts, so its veto travels with the failure instead of being flattened to a message.
+    materializerFailure = error;
+    fail(2, `materialize:${redact(error instanceof Error ? error.message : String(error))}`);
+    return;
+  }
   consoleFixtureEngines = readFixtureEngines(home);
   for (const profile of PROFILE_IDS) {
     const dump = await dumpProfile(profile);
@@ -1063,6 +1078,15 @@ function writeReport(): void {
     consoleSigninName,
     consoleFixtureEngines,
     cleanup: cleanup.cause === undefined ? { ok: cleanup.ok } : { ok: cleanup.ok, cause: cleanup.cause },
+    // Evidence this run kept instead of deleting, redacted before it becomes durable.
+    retention:
+      rootRelease === undefined
+        ? undefined
+        : {
+            retained: rootRelease.retained,
+            cleanup: [...rootRelease.cleanup, ...(descriptorCleanup === undefined ? [] : [descriptorCleanup])].map(redact),
+            recovery: rootRelease.recovery.map(redact),
+          },
     candidate: { complete: candidateComplete, files: candidateFiles },
   };
   writeAtomic(outDir, "phase0-report.json", `${JSON.stringify(report, null, 2)}\n`);
@@ -1113,20 +1137,31 @@ try {
 } catch (error) {
   stops.push(`exception:${error instanceof Error ? error.message : String(error)}`);
 } finally {
-  homeHandle?.close();
-  if (root !== undefined) {
-    const removal = removeRoot(root);
-    if (!removal.ok) cleanup = { ok: false, cause: removal.cause };
-  }
+  // Descriptor closure is secondary: the handoff records it, then releases the root unconditionally
+  // so neither the primary cause nor the retention veto can be lost to a failed close.
+  const handoff = closeAndRelease(homeHandle, root, materializerFailure);
+  rootRelease = handoff.release;
+  if (handoff.close !== undefined) descriptorCleanup = redact(handoff.close);
+  if (rootRelease !== undefined && !rootRelease.ok) cleanup = { ok: false, cause: rootRelease.cause ?? "unknown" };
   process.off("SIGINT", onSignal);
   process.off("SIGTERM", onSignal);
 }
 
+// A close-only failure is a named failure too, appended beside any earlier cleanup cause.
+if (descriptorCleanup !== undefined) {
+  cleanup = { ok: false, cause: cleanup.cause === undefined ? descriptorCleanup : `${cleanup.cause}; ${descriptorCleanup}` };
+}
 if (!cleanup.ok) stops.push(`CLEANUP_FAILED:${cleanup.cause ?? "unknown"}`);
+// Retained evidence is part of the no-go: the operator sees the paths beside the primary cause, and
+// the run can never claim success while a home or artifact is still on disk.
+for (const entry of rootRelease?.cleanup ?? []) stops.push(`RETENTION_CLEANUP:${redact(entry)}`);
+for (const entry of rootRelease?.recovery ?? []) stops.push(`RETENTION_RECOVERY:${redact(entry)}`);
+if (descriptorCleanup !== undefined) stops.push(`RETENTION_CLEANUP:${descriptorCleanup}`);
 
 // Filesystem-only post checks: the scan already ran, and no process follows it.
 if (setupOk && cleanup.ok && interrupted === null) {
-  if (root !== undefined && existsSync(root)) fail(1, "cleanup-root-present");
+  // The removed-root postcondition applies only when this run had the authority to remove it.
+  if (rootRelease?.retained !== true && root !== undefined && existsSync(root)) fail(1, "cleanup-root-present");
   if (!sameTree(preRealHome, snapshotTree(join(accountHome(), ".dsh")))) fail(1, "real-home-changed");
   if (!sameTree(preGlobalPackage, snapshotTree(globalPackageDir))) fail(1, "global-package-changed");
 }

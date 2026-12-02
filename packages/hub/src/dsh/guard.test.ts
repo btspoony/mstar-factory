@@ -1363,6 +1363,68 @@ process.stdout.write(${JSON.stringify(DSH_PIN.version)});
     expect(report.recovery).toEqual(["/home: the materializer was not confirmed reaped"]);
   });
 
+  it("keeps the materializer's recovery veto through a failed descriptor close", async () => {
+    const retained = new snapshot.TargetInvalidError("TARGET_INVALID: CANCELLED: the console materialization was cancelled", {
+      recovery: ["/home: the materializer was not confirmed reaped"],
+      retainHome: true,
+    });
+    const report = await assertDsh(target(), {
+      profiles: ["console"],
+      run: async (stage) => {
+        if (stage === "version") return `${DSH_PIN.version}\n`;
+        throw new Error("no dump may run after a cancelled materialization");
+      },
+      // The supported non-EBADF close path: the descriptor refuses to close after the report is made.
+      open: (approved) => {
+        const handle = snapshot.openHome(approved);
+        return {
+          ...handle,
+          close: () => {
+            handle.close();
+            throw Object.assign(new Error("EIO: close failed"), { code: "EIO" });
+          },
+        };
+      },
+      materialize: async () => {
+        throw retained;
+      },
+    });
+
+    expect(report.ok).toBe(false);
+    // The determined report survives: the refusal, the recovery path and the retention veto.
+    expect(report.violations).toEqual([
+      expect.objectContaining({ kind: "launch", stage: "dump", code: "TARGET_INVALID", profile: "console" }),
+      expect.objectContaining({ kind: "launch", stage: "dump", code: "HOME_CLOSE_FAILED" }),
+    ]);
+    expect(report.recovery).toEqual(["/home: the materializer was not confirmed reaped"]);
+    expect(report.retainHome).toBe(true);
+    // The close failure is secondary evidence, redacted and named beside the primary outcome.
+    expect(report.cleanup).toEqual([expect.stringContaining("held descriptor")]);
+  });
+
+  it("reports a descriptor-close failure as a named failure, never a pass", async () => {
+    const report = await assertDsh(target(), {
+      profiles: ["headless"],
+      run: async (stage) => (stage === "version" ? `${DSH_PIN.version}\n` : JSON.stringify(committedTree("headless"))),
+      open: (approved) => {
+        const handle = snapshot.openHome(approved);
+        return {
+          ...handle,
+          close: () => {
+            handle.close();
+            throw Object.assign(new Error("EIO: close failed"), { code: "EIO" });
+          },
+        };
+      },
+    });
+
+    expect(report.ok).toBe(false);
+    expect(report.violations).toEqual([expect.objectContaining({ kind: "launch", stage: "dump", code: "HOME_CLOSE_FAILED" })]);
+    expect(report.cleanup).toEqual([expect.stringContaining("held descriptor")]);
+    // No retention was reported, so the caller keeps its own disposal authority.
+    expect(report.retainHome).toBeUndefined();
+  });
+
   it("refuses an already-aborted stage before it spawns", async () => {
     const marker = join(directory("dsh-run-abort-"), "spawned");
     const target = script(`require("node:fs").writeFileSync(${JSON.stringify(marker)}, "1");`);

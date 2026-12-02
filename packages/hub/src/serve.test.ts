@@ -648,6 +648,57 @@ process.exit(9);
     }
   });
 
+  it("retains the validation home when only retained ownership evidence is reported", async () => {
+    const calls: string[] = [];
+    const exits: number[] = [];
+    const error = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    let retained: string | undefined;
+    try {
+      const code = await serveMain({
+        assertRuntime: true,
+        env: { MSTAR_HUB_STATE_DIR: stateDir(), MSTAR_DSH_HOME: "/managed" },
+        exit: (value) => exits.push(value),
+        ...runtimeSeams(calls, {
+          assert: async (target) => {
+            calls.push("assert");
+            retained = target.dshHome;
+            // A foreign entry the guard refused to touch: no recovery path, only cleanup evidence.
+            writeFileSync(join(target.dshHome, ".guard-materialize.lock.foreign"), "another-run");
+            return {
+              ok: false,
+              version: null,
+              profiles: [],
+              violations: [
+                {
+                  kind: "launch",
+                  stage: "dump",
+                  code: "TARGET_INVALID",
+                  profile: "console",
+                  message: "TARGET_INVALID: HOME_BUSY: a foreign lock is present",
+                },
+              ],
+              cleanup: [`${target.dshHome}/.guard-materialize.lock.foreign: not this run's acquisition; retained`],
+              retainHome: true,
+            };
+          },
+        }),
+      });
+
+      expect(code).toBe(1);
+      expect(exits).toEqual([1]);
+      const lines = error.mock.calls.map((call) => String(call[0]));
+      expect(lines).toContain("hub: DSH_ASSERT_FAILED: 1 violation");
+      expect(lines.some((line) => line.startsWith("hub: cleanup: ") && line.includes(".guard-materialize.lock.foreign"))).toBe(true);
+      // The retained veto outranks this start's disposal authority; the foreign entry is untouched.
+      expect(existsSync(join(retained!, ".guard-materialize.lock.foreign"))).toBe(true);
+      expect(readFileSync(join(retained!, ".guard-materialize.lock.foreign"), "utf8")).toBe("another-run");
+      // The home is reported as recovery evidence so the operator knows what was kept.
+      expect(lines).toContain(`hub: recovery: ${retained}`);
+    } finally {
+      if (retained !== undefined) rmSync(retained, { recursive: true, force: true });
+    }
+  });
+
   it("removes the validation home before the real exit terminates the process", () => {
     const work = mkdtempSync(join(tmpdir(), "mstar-serve-exit-"));
     dirs.push(work);

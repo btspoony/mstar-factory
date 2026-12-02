@@ -82,6 +82,21 @@ function describe(error) {
   return error instanceof Error ? `${error.code ?? ""} ${error.message}`.trim() : String(error);
 }
 
+/**
+ * Every cleanup this child owns is attempted independently and its failure is recorded, never
+ * thrown: the primary refusal or write cause is the first stderr line, and these lines follow it.
+ * The parent parses them into `TargetInvalidError.cleanup`.
+ */
+const cleanupFailures = [];
+
+function attemptCleanup(label, action) {
+  try {
+    action();
+  } catch (error) {
+    cleanupFailures.push(`${label}: ${describe(error)}`);
+  }
+}
+
 /** Opens one path without following a final symlink; POSIX flags, where a platform omits them the caller's checks hold. */
 const NOFOLLOW_READ = constants.O_RDONLY | (constants.O_DIRECTORY ?? 0) | (constants.O_NOFOLLOW ?? 0);
 
@@ -159,13 +174,14 @@ function writeAtomic(path, content) {
     try {
       writeFileSync(fd, content);
     } finally {
-      closeSync(fd);
+      // A failed close is cleanup evidence: it never replaces the write or rename cause.
+      attemptCleanup(`close ${temp}`, () => closeSync(fd));
     }
     renameSync(temp, path);
     // The rename consumed the temp; whatever appears at that name next belongs to another writer.
     created = false;
   } finally {
-    if (created) rmSync(temp, { force: true });
+    if (created) attemptCleanup(`remove ${temp}`, () => rmSync(temp, { force: true }));
   }
 }
 
@@ -184,8 +200,9 @@ function enterTemp(owner) {
     // after the join, and it is created exclusively so no planted link can redirect the write.
     writeFileSync(join(TEMP, TEMP_OWNER), owner, { flag: "wx", mode: 0o600 });
   } catch (error) {
-    // This call did create the directory, so removing it here is authorized; it is not left unwitnessed.
-    rmSync(TEMP, { recursive: true, force: true });
+    // This call did create the directory, so removing it here is authorized; a failed rollback is
+    // reported beside the witness cause, never in place of it.
+    attemptCleanup(`remove ${TEMP}`, () => rmSync(TEMP, { recursive: true, force: true }));
     refuse("MATERIALIZE_FAILED", `cannot witness ${TEMP} (${describe(error)})`);
   }
 }
@@ -219,7 +236,8 @@ function acquireLock(owner) {
     }
   } finally {
     // The hard link keeps the record at the lock name; this run's staging name goes on every exit.
-    if (created) rmSync(staged, { force: true });
+    // A failed removal is a secondary diagnostic: it never replaces the refusal it accompanies.
+    if (created) attemptCleanup(`remove ${staged}`, () => rmSync(staged, { force: true }));
   }
 }
 
@@ -228,7 +246,8 @@ const LOCK_BYTES = 256;
 
 /**
  * Reads the lock record without following a final symlink and without blocking on a non-regular
- * entry: a FIFO, a link, a directory or an oversized file yields no owner.
+ * entry: a FIFO, a link, a directory or an oversized file yields no owner. An absent entry is
+ * already released; any other read failure is thrown so the caller records it as cleanup evidence.
  */
 function lockOwner() {
   let fd;
@@ -239,11 +258,13 @@ function lockOwner() {
     const read = readSync(fd, buffer, 0, buffer.length, 0);
     if (read <= 0 || read > LOCK_BYTES) return undefined;
     return buffer.subarray(0, read).toString("utf8");
-  } catch {
-    // Absent, a link, or not a path at all: nothing of ours to remove.
-    return undefined;
+  } catch (error) {
+    // Absent means already released; every other refusal is a diagnostic, never a silent release.
+    if (error !== null && typeof error === "object" && (error.code === "ENOENT" || error.code === "ENOTDIR")) return undefined;
+    throw error;
   } finally {
-    if (fd !== undefined) closeSync(fd);
+    // A failed close is secondary: it is recorded and can never replace the read cause above.
+    if (fd !== undefined) attemptCleanup(`close ${LOCK}`, () => closeSync(fd));
   }
 }
 
@@ -252,8 +273,10 @@ function releaseLock(owner) {
   if (lockOwner() !== owner) return;
   try {
     unlinkSync(LOCK);
-  } catch {
-    // Already gone; nothing of ours to remove.
+  } catch (error) {
+    // Already gone is the intended end state; anything else is a cleanup failure the caller reports.
+    if (error !== null && typeof error === "object" && error.code === "ENOENT") return;
+    throw error;
   }
 }
 
@@ -350,16 +373,25 @@ function main(owner) {
     verifyBoundDirectory();
     syncGeneratedPackage(join(SIGNIN, GENERATED), fixtureText, pin);
   } finally {
-    // Only a directory this run created is removed; a refused `enterTemp` leaves the foreign one alone.
-    if (tempOwned) rmSync(TEMP, { recursive: true, force: true });
-    releaseLock(owner);
+    // Only a directory this run created is removed; a refused `enterTemp` leaves the foreign one
+    // alone. Temp removal and lock release are independent, so one failure cannot skip the other.
+    if (tempOwned) attemptCleanup(`remove ${TEMP}`, () => rmSync(TEMP, { recursive: true, force: true }));
+    attemptCleanup(`release ${LOCK}`, () => releaseLock(owner));
   }
 }
 
+let failure;
 try {
   if (OWNER === undefined || OWNER === "") refuse("MATERIALIZE_FAILED", "MSTAR_MATERIALIZE_OWNER is required");
   main(OWNER);
+  // A cleanup failure with no primary refusal is still a named materializer failure.
+  if (cleanupFailures.length > 0) failure = "MATERIALIZE_FAILED: cleanup incomplete";
 } catch (error) {
-  process.stderr.write(`${error instanceof Refusal ? error.message : `MATERIALIZE_FAILED: ${describe(error)}`}\n`);
+  failure = error instanceof Refusal ? error.message : `MATERIALIZE_FAILED: ${describe(error)}`;
+}
+if (failure !== undefined || cleanupFailures.length > 0) {
+  // The primary line first, then one line per owned cleanup that could not finish.
+  process.stderr.write(`${failure ?? "MATERIALIZE_FAILED: cleanup incomplete"}\n`);
+  for (const cleanupFailure of cleanupFailures) process.stderr.write(`MATERIALIZE_CLEANUP: ${cleanupFailure}\n`);
   process.exitCode = 1;
 }

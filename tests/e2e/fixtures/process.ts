@@ -302,12 +302,17 @@ const KILL_GRACE_MS = 5_000;
 export interface Settlement {
   readonly disposition: TreeDisposition;
   readonly notes: string[];
-  /** This attempt sent the tree's one group `SIGKILL`; a later fallback must not send another. */
+  /** Any successful fixture `SIGKILL`, group or direct member, in this attempt or an earlier one. */
+  readonly dispatched: boolean;
+  /** This attempt or an earlier one sent the tree's one group `SIGKILL`: the retry budget. */
   readonly groupDispatched: boolean;
 }
 
-/** Evidence of an earlier settlement attempt, so a fallback never starts a second group dispatch. */
+/** Evidence of an earlier settlement attempt, so a fallback keeps its dispatch history. */
 export interface SettlementPrior {
+  /** Any fixture dispatch already made: a confirmed absence after it is a reclaim, never a join. */
+  readonly dispatched?: boolean;
+  /** The one group-signal budget: a later attempt must not send a second group kill. */
   readonly groupDispatched?: boolean;
   /** The earlier attempt's diagnostics, kept so a fallback reports the original dispatch. */
   readonly notes?: readonly string[];
@@ -348,14 +353,16 @@ async function settleTargets(
   after: SettlementCause,
   prior: SettlementPrior,
 ): Promise<Settlement> {
-  const notes: string[] = [];
+  // Every branch carries the earlier attempt's diagnostics: a fallback never rewrites history.
+  const notes: string[] = [...(prior.notes ?? [])];
+  let dispatched = prior.dispatched === true || prior.groupDispatched === true;
   let groupDispatched = prior.groupDispatched === true;
   // Probe failures are evidence only when the verdict is `unconfirmed`: a transient refusal that
   // clears while the tree settles must not read as a failure beside a `reclaimed` result.
   const probeNotes: string[] = [];
   const unconfirmed = (reason: string): Settlement => {
     notes.push(...probeNotes, `supervised tree ${reason}; disposition unconfirmed`);
-    return { disposition: "unconfirmed", notes, groupDispatched };
+    return { disposition: "unconfirmed", notes, dispatched, groupDispatched };
   };
   type Probe = "alive" | "gone" | "unknown";
   const noted = new Set<number>();
@@ -394,19 +401,17 @@ async function settleTargets(
     return unconfirmed("could not be observed");
   }
   if (initial.group === "gone" && initial.members.every((state) => state === "gone")) {
-    if (!groupDispatched) {
-      // Nothing was there to kill and this fixture never signalled it: the Hub joined its own tree.
-      return { disposition: "joined", notes, groupDispatched };
-    }
-    // An earlier attempt of this fixture dispatched the kill: reporting `joined` here would credit the
-    // Hub with a cleanup the fixture had to do.
-    notes.push(...(prior.notes ?? []), `supervised tree ${targets.leader} killed directly after ${after}`);
-    return { disposition: "reclaimed", notes, groupDispatched };
+    // Nothing is left. With no fixture signal in this attempt or any prior one the Hub joined its
+    // own tree; any dispatch means the fixture had to do it, and that is a reclaim.
+    if (!dispatched) return { disposition: "joined", notes, dispatched, groupDispatched };
+    notes.push(`supervised tree ${targets.leader} killed directly after ${after}`);
+    return { disposition: "reclaimed", notes, dispatched, groupDispatched };
   }
 
   const strike = (target: number, label: string): void => {
     try {
       process.kill(target, "SIGKILL");
+      dispatched = true;
       if (label === "group") groupDispatched = true;
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "ESRCH") {
@@ -455,9 +460,9 @@ async function settleTargets(
   if (remaining !== "gone") {
     return unconfirmed(`tree ${targets.leader} still running or unconfirmed: ${members.join(", ")}`);
   }
-  if (!groupDispatched) return { disposition: "joined", notes, groupDispatched };
+  if (!dispatched) return { disposition: "joined", notes, dispatched, groupDispatched };
   notes.push(`supervised tree ${targets.leader} killed directly after ${after}`);
-  return { disposition: "reclaimed", notes, groupDispatched };
+  return { disposition: "reclaimed", notes, dispatched, groupDispatched };
 }
 
 /**

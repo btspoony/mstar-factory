@@ -31,6 +31,7 @@ export type LaunchCode =
   | "BAD_OUTPUT"
   | "TARGET_INVALID"
   | "DESCENDANTS_ALIVE"
+  | "HOME_CLOSE_FAILED"
   | "ASSERT_FAILED";
 
 export type GuardViolation =
@@ -55,6 +56,8 @@ export interface GuardReport {
   readonly cleanup?: readonly string[];
   /** Paths retained because a writer was not confirmed gone; recovery evidence, never disposables. */
   readonly recovery?: readonly string[];
+  /** Non-disposable evidence: a caller must not delete the enclosing home recursively. */
+  readonly retainHome?: boolean;
 }
 
 export interface GuardOptions {
@@ -185,11 +188,35 @@ export async function assertDsh(target: DshTarget, options: GuardOptions = {}): 
   } catch (error) {
     return redactReport(failed([launchViolation("version", error)]));
   }
+  let report: GuardReport;
   try {
-    return await assertApproved(requested, checked.target, home, options);
-  } finally {
-    home.close();
+    report = await assertApproved(requested, checked.target, home, options);
+  } catch (error) {
+    // An unexpected throw is the primary outcome; a descriptor close is secondary to it either way.
+    try {
+      home.close();
+    } catch {
+      // Nothing to attach: the caller is already receiving the primary cause.
+    }
+    throw error;
   }
+  try {
+    home.close();
+  } catch (error) {
+    // Descriptor closure is secondary: the determined report and its retention veto survive, and the
+    // failure is still named — never a silent pass and never a replacement verdict.
+    const detail = `${home.identity.path} (held descriptor): ${error instanceof Error ? error.message : String(error)}`;
+    return redactReport({
+      ...report,
+      ok: false,
+      violations: [
+        ...report.violations,
+        { kind: "launch", stage: "dump", code: "HOME_CLOSE_FAILED", message: `TARGET_INVALID: HOME_CLOSE_FAILED: ${detail}` },
+      ],
+      cleanup: [...(report.cleanup ?? []), detail],
+    });
+  }
+  return report;
 }
 
 async function assertApproved(
@@ -215,6 +242,7 @@ async function assertApproved(
   // replaces its message with the operator-facing one.
   const cleanup: string[] = [];
   const recovery: string[] = [];
+  let retainHome = false;
   let version: string | null;
   let versionGroup: "alive" | "unverified" | undefined;
   try {
@@ -261,6 +289,7 @@ async function assertApproved(
         if (error instanceof TargetInvalidError) {
           cleanup.push(...(error.cleanup ?? []));
           recovery.push(...(error.recovery ?? []));
+          if (error.retainHome === true) retainHome = true;
         }
         if (isAborted(options.signal)) {
           cancelledBefore(id, `the ${id} profile was cancelled during materialization`);
@@ -303,15 +332,22 @@ async function assertApproved(
     profiles.push({ id, ok: violations.length === before });
     if (cancelled) break;
   }
-  return redactReport(withDiagnostics({ ok: violations.length === 0, version, profiles, violations }, cleanup, recovery));
+  return redactReport(withDiagnostics({ ok: violations.length === 0, version, profiles, violations }, cleanup, recovery, retainHome));
 }
 
 /** Attaches retained cleanup/recovery evidence without changing the report's verdict. */
-function withDiagnostics(report: GuardReport, cleanup: readonly string[], recovery: readonly string[]): GuardReport {
+function withDiagnostics(
+  report: GuardReport,
+  cleanup: readonly string[],
+  recovery: readonly string[],
+  retainHome: boolean,
+): GuardReport {
   return {
     ...report,
     ...(cleanup.length === 0 ? {} : { cleanup }),
     ...(recovery.length === 0 ? {} : { recovery }),
+    // Recovery paths are themselves non-disposable evidence, so either fact withdraws the veto.
+    ...(retainHome || recovery.length > 0 ? { retainHome: true } : {}),
   };
 }
 
@@ -352,6 +388,7 @@ export function redactReport(report: GuardReport): GuardReport {
     }),
     ...(report.cleanup === undefined ? {} : { cleanup: report.cleanup.map(redact) }),
     ...(report.recovery === undefined ? {} : { recovery: report.recovery.map(redact) }),
+    ...(report.retainHome === true ? { retainHome: true } : {}),
   };
 }
 
