@@ -1,7 +1,7 @@
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { once } from "node:events";
-import { chmodSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import * as os from "node:os";
 import { dirname, join, win32 } from "node:path";
@@ -1398,6 +1398,45 @@ describe("ensureInstalled", () => {
     expect(ran).toBe(false);
     expect(existsSync(staging)).toBe(true);
     expect(statSync(marker).isDirectory()).toBe(true);
+  });
+
+  it("retains the lease and an existing marker symlink's target when the marker cannot be created", async () => {
+    const staging = join(managedHome().identity.path, `${STAGING_PREFIX}${process.pid}`);
+    const lease = join(managedHome().identity.path, INSTALL_LOCK);
+    const marker = join(staging, UNCONFIRMED_MARKER);
+    // A planted link: a non-exclusive write would follow it and truncate this file.
+    const target = join(base, "outside-target");
+    writeFileSync(target, "intact");
+    const run: InstallRun = async (argv) => {
+      symlinkSync(target, join(stagingDirOf(argv), UNCONFIRMED_MARKER));
+      return runResult({ aborted: true, descendants: "alive", descendantsAfterReclaim: "unverified" });
+    };
+
+    const first = await ensureInstalled(managedHome(), { run });
+
+    expect(first.ok).toBe(false);
+    if (first.ok) return;
+    expect(first.code).toBe("DSH_INSTALL_CANCELLED");
+    expect(first.recovery).toEqual([staging]);
+    expect(first.cleanup).toEqual([lease]);
+    expect(first.message).toContain("quarantine marker could not be written");
+    expect(lstatSync(marker).isSymbolicLink()).toBe(true);
+    expect(readFileSync(target, "utf8")).toBe("intact");
+    expect(existsSync(lease)).toBe(true);
+
+    let ran = false;
+    const retry = await ensureInstalled(managedHome(), {
+      run: async () => {
+        ran = true;
+        return runResult();
+      },
+    });
+
+    expect(retry.ok).toBe(false);
+    if (retry.ok) return;
+    expect(retry.code).toBe("DSH_INSTALL_BUSY");
+    expect(ran).toBe(false);
+    expect(readFileSync(target, "utf8")).toBe("intact");
   });
 
   it("does not report satisfied when the signal aborts after the runtime probe", async () => {

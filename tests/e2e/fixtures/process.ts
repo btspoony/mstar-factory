@@ -177,19 +177,51 @@ export interface SpawnedHub extends Managed {
 }
 
 /** One finished CLI run: the exit code, both pipes exactly as the child wrote them, and whether
- * the fixture had to kill it. */
+ * the fixture had to kill it. `treeDisposition` records what became of the detached supervised tree
+ * this run was asked to watch, so a cancellation proof can tell a Hub join from fixture cleanup. */
 export interface CliResult {
   readonly exitCode: number | null;
   readonly signal: NodeJS.Signals | null;
   readonly stdout: Buffer;
   readonly stderr: Buffer;
   readonly timedOut: boolean;
+  readonly treeDisposition: TreeDisposition;
+  readonly treeNotes: readonly string[];
 }
 
 /** The detached leader/child a failed readiness must still prove gone when the Hub cannot cancel. */
 export interface SupervisedTree {
   readonly leader: number;
   readonly child: number;
+}
+
+/**
+ * What happened to the run's supervised tree: `none` without a reader, `joined` when the Hub closed
+ * it itself, `reclaimed` when the fixture had to signal it, `unconfirmed` when no usable identity
+ * exists. Only `joined` is proof the Hub owned its cleanup.
+ */
+export type TreeDisposition = "none" | "joined" | "reclaimed" | "unconfirmed";
+
+/**
+ * The only marker parser: exactly two positive integers. A missing, unreadable, incomplete, zero,
+ * negative, fractional or extra-token marker is an unavailable identity, never a signal destination.
+ */
+export function parseSupervisedTree(text: string): SupervisedTree | undefined {
+  const fields = text.trim().split(/\s+/);
+  if (fields.length !== 2) return undefined;
+  const leader = Number(fields[0]);
+  const child = Number(fields[1]);
+  if (!Number.isInteger(leader) || leader <= 0 || !Number.isInteger(child) || child <= 0) return undefined;
+  return { leader, child };
+}
+
+/** This run's marker as a valid pair, or `undefined` when it is absent, unreadable or invalid. */
+export function readTree(path: string): SupervisedTree | undefined {
+  try {
+    return parseSupervisedTree(readFileSync(path, "utf8"));
+  } catch {
+    return undefined;
+  }
 }
 
 /** How long one CLI run may take before the fixture kills it. */
@@ -212,7 +244,7 @@ export async function runCli(
     readonly interpreter?: string;
     /** Runs once the child is tracked; the seam a case uses to wait for a marker and signal it. */
     readonly onSpawn?: (child: ChildProcess) => Promise<void>;
-    /** Reads this run's supervised leader/child from its marker, for failure-path teardown. */
+    /** Reads this run's supervised leader/child from its marker, for failure and completed-path teardown. */
     readonly supervisedTree?: () => SupervisedTree | undefined;
   } = {},
 ): Promise<CliResult> {
@@ -245,6 +277,8 @@ export async function runCli(
     stdout: Buffer.concat(stdout),
     stderr: Buffer.concat(stderr),
     timedOut,
+    treeDisposition: "none",
+    treeNotes: [],
   });
 
   const pid = child.pid;
@@ -262,14 +296,17 @@ export async function runCli(
     deadline = setTimeout(() => settle("timeout"), options.timeoutMs ?? CLI_TIMEOUT_MS);
   });
 
-  /** Kills and joins a detached tree the Hub could not cancel; reports, never throws. */
-  const reclaimTree = async (): Promise<string[]> => {
+  /** Joins this run's detached tree; an unreadable identity is a disposition, never a guessed signal. */
+  const settleTree = async (
+    after: "the Hub failed to cancel" | "the Hub exited without joining it",
+  ): Promise<{ readonly disposition: TreeDisposition; readonly notes: string[] }> => {
     // A caller that supplies no reader makes no claim about a supervised tree.
-    if (options.supervisedTree === undefined) return [];
+    if (options.supervisedTree === undefined) return { disposition: "none", notes: [] };
     const notes: string[] = [];
-    const unconfirmed = (reason: string): string[] => [
-      `supervised tree identity unavailable: ${reason}; disposition unconfirmed`,
-    ];
+    const unconfirmed = (reason: string): { disposition: TreeDisposition; notes: string[] } => ({
+      disposition: "unconfirmed",
+      notes: [`supervised tree identity unavailable: ${reason}; disposition unconfirmed`],
+    });
     let tree: SupervisedTree | undefined;
     try {
       tree = options.supervisedTree();
@@ -277,7 +314,7 @@ export async function runCli(
       // The readiness error remains the primary failure; the identity read reports beside it.
       return unconfirmed(error instanceof Error ? error.message : String(error));
     }
-    if (tree === undefined) return unconfirmed("no pid marker");
+    if (tree === undefined) return unconfirmed("no usable pid marker");
 
     const probeNotes = new Set<number>();
     /** `kill(pid, 0)` is only a liveness probe; anything but ESRCH is unconfirmed, never fatal. */
@@ -295,7 +332,7 @@ export async function runCli(
         return false;
       }
     };
-    if (gone(tree.leader) && gone(tree.child)) return notes;
+    if (gone(tree.leader) && gone(tree.child)) return { disposition: "joined", notes };
 
     const signal = (target: number, label: string): void => {
       try {
@@ -314,12 +351,12 @@ export async function runCli(
     const joinDeadline = Date.now() + 2_000;
     for (;;) {
       if (gone(tree.leader) && gone(tree.child)) {
-        notes.push(`supervised tree ${tree.leader} killed directly after the Hub failed to cancel`);
-        return notes;
+        notes.push(`supervised tree ${tree.leader} killed directly after ${after}`);
+        return { disposition: "reclaimed", notes };
       }
       if (Date.now() >= joinDeadline) {
         notes.push(`supervised tree ${tree.leader} still running or unconfirmed: ${tree.leader}, ${tree.child}`);
-        return notes;
+        return { disposition: "unconfirmed", notes };
       }
       await new Promise((settle) => setTimeout(settle, 20));
     }
@@ -336,7 +373,7 @@ export async function runCli(
     const notes: string[] = [];
     const hub = leakDiagnostic(reaped);
     if (hub !== "") notes.push(hub);
-    notes.push(...(await reclaimTree()));
+    notes.push(...(await settleTree("the Hub failed to cancel")).notes);
     return notes;
   };
 
@@ -361,7 +398,12 @@ export async function runCli(
       }
     }
     const outcome = await Promise.race([closed, timedOut]);
-    if (outcome !== "timeout") return result(outcome, false);
+    if (outcome !== "timeout") {
+      // A completed CLI may have closed without joining its detached tree: settle it here, and
+      // report the disposition so fixture cleanup can never pass for the Hub's own cancellation.
+      const settled = await settleTree("the Hub exited without joining it");
+      return { ...result(outcome, false), treeDisposition: settled.disposition, treeNotes: settled.notes };
+    }
     const notes = await cancel();
     if (notes.length > 0) throw new Error(`cli process ${pid} teardown: ${notes.join("; ")}`);
     return result(await closed, true);
@@ -533,7 +575,7 @@ export async function runServeToExit(
     readonly port: number;
     readonly env?: NodeJS.ProcessEnv;
     readonly onSpawn?: (child: ChildProcess) => Promise<void>;
-    /** Reads this run's supervised leader/child from its marker, for failure-path teardown. */
+    /** Reads this run's supervised leader/child from its marker, for failure and completed-path teardown. */
     readonly supervisedTree?: () => SupervisedTree | undefined;
     /** The Node binary an isolated case runs the Hub under; default `process.execPath`. */
     readonly interpreter?: string;
@@ -543,6 +585,8 @@ export async function runServeToExit(
   readonly signal: NodeJS.Signals | null;
   readonly output: string;
   readonly leaksBearer: boolean;
+  readonly treeDisposition: TreeDisposition;
+  readonly treeNotes: readonly string[];
 }> {
   const result = await runCli(
     ["serve"],
@@ -561,6 +605,8 @@ export async function runServeToExit(
     signal: result.signal,
     output: redact(raw.toString("utf8")),
     leaksBearer: LEAK.test(raw.toString("latin1")),
+    treeDisposition: result.treeDisposition,
+    treeNotes: result.treeNotes,
   };
 }
 

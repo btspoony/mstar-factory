@@ -1215,13 +1215,98 @@ process.stdout.write(${JSON.stringify(DSH_PIN.version)});
       { executable, dshHome: home, node: process.execPath },
       { profiles: ["headless"], signal: controller.signal },
     );
-    // A real child is the behavior under test; wait for it to exist before cancelling mid-stage.
-    while (!existsSync(ready)) await new Promise((resolve) => setTimeout(resolve, 10));
+    // Observed from the start: an early refusal is never mistaken for a child that has not started.
+    const settled = pending.then(
+      (value) => ({ ok: true as const, value }),
+      (error: unknown) => ({ ok: false as const, error }),
+    );
+    let settledEarly = false;
+    void settled.then(() => {
+      settledEarly = true;
+    });
+    // A real child is the behavior under test; wait for it to exist before cancelling mid-stage. The
+    // bound keeps a launch regression from scheduling timers after the runner gave up on this case.
+    const deadline = Date.now() + 2_000;
+    try {
+      while (!existsSync(ready)) {
+        if (settledEarly) throw new Error("the guard assertion settled before it launched a cancellable child");
+        if (Date.now() >= deadline) throw new Error(`the guard launched no child within 2 s (marker ${ready})`);
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+    } catch (error) {
+      // Abort and join before the readiness failure escapes: nothing outlives a failed case.
+      controller.abort();
+      await settled;
+      throw error;
+    }
     controller.abort();
-    const report = await pending;
+    const outcome = await settled;
+
+    expect(outcome.ok).toBe(true);
+    if (!outcome.ok) return;
+    expect(outcome.value.ok).toBe(false);
+    expect(outcome.value.violations).toEqual([expect.objectContaining({ kind: "launch", stage: "version", code: "CANCELLED" })]);
+  });
+
+  it("stops after a cancelled dump and never materializes a later profile", async () => {
+    const calls: Call[] = [];
+    const materialized: string[] = [];
+    // The headless dump observes the cancel; the default profile order would run sdk and console next.
+    const run: RunDsh = async (stage, args) => {
+      calls.push({ stage, args });
+      if (stage === "version") return `${DSH_PIN.version}\n`;
+      throw new DshRunError("CANCELLED", "CANCELLED: the headless stage was cancelled", "alive");
+    };
+
+    const report = await assertDsh(target(), {
+      run,
+      materialize: async (home) => {
+        materialized.push(home.identity.path);
+      },
+    });
 
     expect(report.ok).toBe(false);
-    expect(report.violations).toEqual([expect.objectContaining({ kind: "launch", stage: "version", code: "CANCELLED" })]);
+    // The cancelled stage keeps its profile and its reclaimed survivor; no later profile ran.
+    expect(report.profiles).toEqual([{ id: "headless", ok: false }]);
+    expect(report.violations).toEqual([
+      { kind: "launch", stage: "dump", code: "CANCELLED", profile: "headless", message: expect.stringContaining("cancelled") },
+      { kind: "launch", stage: "dump", code: "DESCENDANTS_ALIVE", profile: "headless", message: expect.stringContaining("alive") },
+    ]);
+    expect(calls.map((call) => call.stage)).toEqual(["version", "dump"]);
+    expect(materialized).toEqual([]);
+  });
+
+  it("does not materialize the console profile when the signal aborts before it", async () => {
+    const controller = new AbortController();
+    const materialized: string[] = [];
+    const calls: Call[] = [];
+    const run: RunDsh = async (stage, args) => {
+      calls.push({ stage, args });
+      if (stage === "version") return `${DSH_PIN.version}\n`;
+      // The operator cancels between two profiles; the next one must not start a child or a copy.
+      controller.abort();
+      return JSON.stringify(committedTree("headless"));
+    };
+
+    const report = await assertDsh(target(), {
+      profiles: ["headless", "console"],
+      run,
+      signal: controller.signal,
+      materialize: async (home) => {
+        materialized.push(home.identity.path);
+      },
+    });
+
+    expect(report.ok).toBe(false);
+    expect(report.profiles).toEqual([
+      { id: "headless", ok: true },
+      { id: "console", ok: false },
+    ]);
+    expect(report.violations).toEqual([
+      { kind: "launch", stage: "dump", code: "CANCELLED", profile: "console", message: expect.stringContaining("before it started") },
+    ]);
+    expect(calls.map((call) => call.stage)).toEqual(["version", "dump"]);
+    expect(materialized).toEqual([]);
   });
 
   it("refuses an already-aborted stage before it spawns", async () => {

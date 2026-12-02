@@ -37,7 +37,7 @@ The guard accepts an explicit dsh executable and an isolated `DSH_HOME`, then va
 3. **Bind writes to the approved object under its approved name.** Approve a home by canonical path and directory identity, then open it once and hold the descriptor for the whole run: a held directory cannot be freed, so no replacement can inherit its device and inode, and no timestamp is part of the guarantee. Make every guard-owned write from a child whose cwd is that directory, and have the child verify two separate facts: `fstat(".")` must report the approved device and inode, and the approved **path** must still name that directory — `statSync(approvedPath)` reporting the approved device and inode, and `realpathSync(approvedPath)` still equal to the approved canonical path. Do not use `realpath(".")` as the name check: on APFS the cwd of a renamed directory can keep reporting its old name, so that check misses the replacement it is meant to catch. A rename that keeps the inode is `HOME_CHANGED` because the approved name no longer resolves to it, as is a replacement at the name. Recheck identity and name after the copy. Portable Node has no `openat`/`renameat`: the held root and the child's bound cwd are verified, but each descendant component (`profiles`, `factory-console`, `signin`) is checked by name and then opened or renamed through that name, so an external mutation between the check and the use can replace a descendant with a symlink and redirect that write outside the home. The root cannot be redirected by a rename; a descendant can. Cooperating runs on one home are serialized by the owner lock, but the supported home is per-run and isolated, and a non-cooperating writer is outside the guarantee. Serialize the copy with an exclusive owner lock (a second run is `HOME_BUSY`) and sync idempotently — leave identical entries alone, and refuse differing or unrelated destination content instead of overwriting or deleting it.
 4. **Own named artifacts only.** Evidence reset removes the declared output names and nothing else. An incompatible owned entry type is a refusal, not a cleanup opportunity.
 5. **Validate before consuming.** Parse and baseline-check the exact candidate bytes before moving the evidence pair or replacing `snapshots/`. Publication must not reread unvalidated bytes after the gate.
-6. **Supervise process trees and fail closed on incomplete output.** Bound every probe and stage, terminate the process group, await exit and verify the group. If stdio must be force-closed, mark the output incomplete and reject it; never approve a valid prefix.
+6. **Supervise process trees and fail closed on incomplete output.** Bound every probe, stage and materialization child; terminate the process group, await exit and verify the group. After a stage reports `CANCELLED`, stop profile progression: no later profile may start a child or a copy. If stdio must be force-closed, mark the output incomplete and reject it; never approve a valid prefix.
 7. **Redact at structured boundaries.** Preserve key context through scalar drift paths, arrays and nested objects. Redact before JSON serialization, and redact early no-go/global-fingerprint diagnostics as well as the final report.
 
 ## Why This Matters
@@ -65,7 +65,8 @@ const report = JSON.stringify(redact(JSON.stringify(value)));
 ```ts
 const home = openHome(approved); // the fd pins the approved directory for the whole run
 try {
-  await materializeConsoleProfile(home); // child cwd = home; re-opens `.` and verifies it
+  // The signal bounds the copy child as well as the dump; a cancelled profile ends the loop.
+  await materializeConsoleProfile(home, options.signal); // child cwd = home; re-opens `.` and verifies it
 } finally {
   home.close();
 }

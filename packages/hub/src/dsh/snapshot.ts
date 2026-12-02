@@ -290,6 +290,8 @@ export function openHome(approved: HomeIdentity, seams: HomeOpenSeams = {}): Hom
 /** The child that performs the copy; plain .mjs so no build step stands between it and the guard. */
 const MATERIALIZER = join(HERE, "materialize-console.mjs");
 const runMaterializer = promisify(execFile);
+/** A console copy has no reason to outlive the dump stage: the bound keeps cleanup from waiting on it. */
+const MATERIALIZE_TIMEOUT_MS = 30_000;
 
 /** The refusals the child reports; anything else is a materializer failure. */
 const MATERIALIZE_REFUSAL = /^(HOME_CHANGED|HOME_BUSY|PROFILE_DESTINATION_OUTSIDE_HOME|PROFILE_DESTINATION_CONFLICT): /;
@@ -300,7 +302,7 @@ const MATERIALIZE_REFUSAL = /^(HOME_CHANGED|HOME_BUSY|PROFILE_DESTINATION_OUTSID
  * owner lock for the whole copy and syncs idempotently, so a replacement cannot receive a write and
  * two runs cannot overwrite each other.
  */
-export async function materializeConsoleProfile(home: HomeHandle): Promise<void> {
+export async function materializeConsoleProfile(home: HomeHandle, signal?: AbortSignal): Promise<void> {
   const args = [
     MATERIALIZER,
     join(HERE, "profiles"),
@@ -314,6 +316,8 @@ export async function materializeConsoleProfile(home: HomeHandle): Promise<void>
       cwd: home.identity.path,
       env: { DSH_HOME: home.identity.path, DSH_TELEMETRY_DISABLED: "1" },
       maxBuffer: 64 * 1024,
+      timeout: MATERIALIZE_TIMEOUT_MS,
+      ...(signal === undefined ? {} : { signal }),
     });
   } catch (error) {
     const stderr = error !== null && typeof error === "object" && "stderr" in error && typeof error.stderr === "string" ? error.stderr : "";

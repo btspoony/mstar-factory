@@ -9,7 +9,7 @@ import { awaitTreeGone } from "../../packages/hub/src/dsh/process.js";
 import { createRunner } from "../../packages/hub/src/dsh/runner.js";
 import { generateToken, tokenMatches } from "../../packages/hub/src/token.js";
 import { authedRequest } from "./fixtures/http.js";
-import { cleanupHubs, readToken, runServeToExit, startHub, writeFakeRuntime, type SupervisedTree } from "./fixtures/process.js";
+import { cleanupHubs, parseSupervisedTree, readToken, readTree, runServeToExit, startHub, writeFakeRuntime, type SupervisedTree } from "./fixtures/process.js";
 import { makeRepo, type TempRepo } from "./fixtures/repo.js";
 
 /** The token shape only: a captured output that matches it printed a bearer. */
@@ -44,7 +44,7 @@ function managedHome(root: string, stateDir: string): ManagedHome {
  * empty, unreadable or non-positive pair never satisfies the proof: the wait retries only within its
  * bound and then throws, so the caller's readiness failure retains that error.
  */
-async function publishedPids(path: string): Promise<{ readonly leader: number; readonly child: number }> {
+async function publishedPids(path: string): Promise<SupervisedTree> {
   const deadline = Date.now() + 2_000;
   for (;;) {
     let content: string | undefined;
@@ -53,20 +53,8 @@ async function publishedPids(path: string): Promise<{ readonly leader: number; r
     } catch {
       // Not published yet (missing, or a path that can never hold the file); the bound decides.
     }
-    if (content !== undefined) {
-      const fields = content.trim().split(/\s+/);
-      const leader = Number(fields[0]);
-      const child = Number(fields[1]);
-      if (
-        fields.length === 2 &&
-        Number.isInteger(leader) &&
-        leader > 0 &&
-        Number.isInteger(child) &&
-        child > 0
-      ) {
-        return { leader, child };
-      }
-    }
+    const tree = content === undefined ? undefined : parseSupervisedTree(content);
+    if (tree !== undefined) return tree;
     if (Date.now() >= deadline) throw new Error(`the fake runtime published no usable pids at ${path}`);
     await new Promise((settle) => setTimeout(settle, 20));
   }
@@ -138,13 +126,6 @@ async function waitForFile(path: string, timeoutMs = 10_000): Promise<void> {
     if (Date.now() >= deadline) throw new Error(`expected ${path} within ${timeoutMs} ms`);
     await new Promise((settle) => setTimeout(settle, 20));
   }
-}
-
-/** The leader/child pair a hanging fake published, or undefined before the marker exists. */
-function readTree(path: string): SupervisedTree | undefined {
-  if (!existsSync(path)) return undefined;
-  const [leader, child] = readFileSync(path, "utf8").trim().split(/\s+/).map(Number);
-  return leader === undefined || child === undefined ? undefined : { leader, child };
 }
 
 /**
@@ -533,6 +514,8 @@ describe("startup", () => {
     expect(result.output).toContain("hub: HUB_STARTUP_CANCELLED");
     expect(result.output).not.toContain("hub: listening");
     expect(result.leaksBearer).toBe(false);
+    // The cancellation proof includes the Hub's own join, not fixture cleanup.
+    expect(result.treeDisposition).toBe("joined");
     // Nothing reached the lease DB, the token or a listener.
     expect(readdirSync(repo.stateDir)).toEqual([]);
     expect(readdirSync(assertTmp)).toEqual([]);
@@ -554,11 +537,11 @@ describe("startup", () => {
       expect(staging).toHaveLength(recovery.length);
     }
 
-    const [leader, child] = readFileSync(hang, "utf8").trim().split(/\s+/).map(Number);
-    expect(Number.isInteger(leader) && (leader ?? 0) > 0).toBe(true);
-    expect(Number.isInteger(child) && (child ?? 0) > 0).toBe(true);
-    expect(await awaitTreeGone(leader!, { timeoutMs: 2_000 })).toBe("gone");
-    expect(await pidGone(child!)).toBe(true);
+    const probeTree = parseSupervisedTree(readFileSync(hang, "utf8"));
+    expect(probeTree).toBeDefined();
+    if (probeTree === undefined) return;
+    expect(await awaitTreeGone(probeTree.leader, { timeoutMs: 2_000 })).toBe("gone");
+    expect(await pidGone(probeTree.child)).toBe(true);
   });
 
   it("cancels a hanging guard through HUB_STARTUP_CANCELLED and removes the validation home", async () => {
@@ -588,6 +571,7 @@ describe("startup", () => {
     expect(result.output).not.toContain("hub: listening");
     expect(result.output).not.toContain("hub: DSH_ASSERT_FAILED");
     expect(result.leaksBearer).toBe(false);
+    expect(result.treeDisposition).toBe("joined");
     expect(readdirSync(repo.stateDir)).toEqual([]);
     // The validation home is removed before the non-returning exit, even on cancellation.
     expect(readdirSync(assertTmp)).toEqual([]);
@@ -595,9 +579,11 @@ describe("startup", () => {
     expect(entries).not.toContain(".install.lock");
     expect(entries.filter((entry) => entry.startsWith(".staging-"))).toEqual([]);
 
-    const [leader, child] = readFileSync(hang, "utf8").trim().split(/\s+/).map(Number);
-    expect(await awaitTreeGone(leader!, { timeoutMs: 2_000 })).toBe("gone");
-    expect(await pidGone(child!)).toBe(true);
+    const guardTree = parseSupervisedTree(readFileSync(hang, "utf8"));
+    expect(guardTree).toBeDefined();
+    if (guardTree === undefined) return;
+    expect(await awaitTreeGone(guardTree.leader, { timeoutMs: 2_000 })).toBe("gone");
+    expect(await pidGone(guardTree.child)).toBe(true);
   });
 
   it("cancels a first install's npm tree through HUB_STARTUP_CANCELLED", async () => {
@@ -634,6 +620,7 @@ describe("startup", () => {
     expect(result.output).not.toContain("hub: listening");
     expect(result.output).not.toContain("hub: DSH_INSTALL_FAILED");
     expect(result.leaksBearer).toBe(false);
+    expect(result.treeDisposition).toBe("joined");
     // Nothing reached the lease DB, the token or a listener; the validation home was never made.
     expect(readdirSync(repo.stateDir)).toEqual([]);
     expect(readdirSync(assertTmp)).toEqual([]);
@@ -658,11 +645,11 @@ describe("startup", () => {
     }
 
     expect(pidsText).toBeDefined();
-    const [leader, child] = pidsText!.trim().split(/\s+/).map(Number);
-    expect(Number.isInteger(leader) && (leader ?? 0) > 0).toBe(true);
-    expect(Number.isInteger(child) && (child ?? 0) > 0).toBe(true);
-    expect(await awaitTreeGone(leader!, { timeoutMs: 2_000 })).toBe("gone");
-    expect(await pidGone(child!)).toBe(true);
+    const npmTree = parseSupervisedTree(pidsText!);
+    expect(npmTree).toBeDefined();
+    if (npmTree === undefined) return;
+    expect(await awaitTreeGone(npmTree.leader, { timeoutMs: 2_000 })).toBe("gone");
+    expect(await pidGone(npmTree.child)).toBe(true);
   });
 
   it("signals and joins the supervised tree when the readiness marker fails to publish", async () => {
@@ -865,6 +852,106 @@ describe("startup", () => {
     } finally {
       if (tree !== undefined) await reclaimDetached(tree.leader, tree.child);
     }
+  });
+
+  it("accepts only exactly two positive integer marker fields", () => {
+    // Missing, unreadable, incomplete, zero, negative, fractional and extra-token shapes are all
+    // unavailable identities, never a destination for a probe or a signal.
+    for (const text of ["", "  ", "1", "1 2 3", "0 2", "2 0", "-1 2", "1.5 2", "1 nope", "1 2junk"]) {
+      expect(parseSupervisedTree(text)).toBeUndefined();
+    }
+    expect(parseSupervisedTree(" 42 43\n")).toEqual({ leader: 42, child: 43 });
+  });
+
+  it("preserves the readiness error and signals nothing for a readable invalid pid marker", async () => {
+    const repo = makeRepo();
+    temp = repo;
+    const home = managedHome(repo.root, repo.stateDir);
+    const dshHome = home.identity.path;
+    home.close();
+    const executable = writeFakeRuntime(dshHome, { dumpExit: 0, hang: true });
+    const marker = join(dirname(executable), "hung");
+    // Readable but invalid: PID zero would target this worker's own process group instead of a child.
+    const invalid = join(dirname(executable), "invalid.pids");
+    writeFileSync(invalid, "0 0\n");
+    const assertTmp = join(repo.root, "assert-tmp");
+    mkdirSync(assertTmp);
+
+    const readiness = new Error("readiness failed with an invalid pid marker");
+    const signals: number[] = [];
+    const spy = vi.spyOn(process, "kill").mockImplementation(((target: number) => {
+      signals.push(target);
+      return true;
+    }) as typeof process.kill);
+    let failure: Error | undefined;
+    try {
+      failure = await runServeToExit(repo.stateDir, {
+        dshHome,
+        port: 0,
+        env: { TMPDIR: assertTmp },
+        supervisedTree: () => readTree(invalid),
+        onSpawn: async (child) => {
+          await waitForFile(marker, 1_000);
+          // The real tree still exists; the invalid marker must never become its signal source.
+          child.kill("SIGKILL");
+          throw readiness;
+        },
+      }).then(
+        () => undefined,
+        (cause: unknown) => cause as Error,
+      );
+      // The readiness hook killed the Hub directly; the marker read is what the fixture owns here.
+      const message = failure?.message ?? "";
+      expect(message).toContain("readiness failed with an invalid pid marker");
+      expect(message).toContain("identity unavailable");
+      expect(message).toContain("disposition unconfirmed");
+      expect(message).not.toContain("killed directly");
+      expect((failure as Error).cause).toBe(readiness);
+      // No signal, probe included, was sent to PID 0 or any other unowned destination.
+      expect(signals.filter((target) => target <= 0)).toEqual([]);
+      expect(readFileSync(invalid, "utf8")).toBe("0 0\n");
+    } finally {
+      spy.mockRestore();
+      // The invalid marker never named the stand-in tree; reap it from what the fake published.
+      const standIn = readTree(join(dirname(executable), "hung.pids"));
+      if (standIn !== undefined) await reclaimDetached(standIn.leader, standIn.child).catch(() => undefined);
+    }
+  });
+
+  it("reclaims the supervised tree when the Hub exits without joining it", async () => {
+    const repo = makeRepo();
+    temp = repo;
+    const home = managedHome(repo.root, repo.stateDir);
+    const dshHome = home.identity.path;
+    home.close();
+    const executable = writeFakeRuntime(dshHome, { dumpExit: 0, hang: true });
+    const pids = join(dirname(executable), "hung.pids");
+    const assertTmp = join(repo.root, "assert-tmp");
+    mkdirSync(assertTmp);
+
+    const result = await runServeToExit(repo.stateDir, {
+      dshHome,
+      port: 0,
+      env: { TMPDIR: assertTmp },
+      supervisedTree: () => readTree(pids),
+      onSpawn: async (child) => {
+        // SIGKILL cannot be handled: the Hub exits ready-path with its detached tree still live.
+        await waitForFile(pids, 5_000);
+        child.kill("SIGKILL");
+      },
+    });
+
+    // Cleanup is established, and the disposition says the Hub did not own it.
+    expect(result.code).toBeNull();
+    expect(result.signal).toBe("SIGKILL");
+    expect(result.leaksBearer).toBe(false);
+    expect(result.treeDisposition).toBe("reclaimed");
+    expect(result.treeNotes.join("; ")).toContain("killed directly after the Hub exited without joining it");
+    const tree = parseSupervisedTree(readFileSync(pids, "utf8"));
+    expect(tree).toBeDefined();
+    if (tree === undefined) return;
+    expect(await awaitTreeGone(tree.leader, { timeoutMs: 2_000 })).toBe("gone");
+    expect(await pidGone(tree.child)).toBe(true);
   });
 
   it("reclaims a captured detached tree when a diagnostic assertion fails", async () => {

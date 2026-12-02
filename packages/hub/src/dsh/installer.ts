@@ -482,7 +482,9 @@ export async function stageRuntime(
   const quarantineStaging = (): { readonly paths: string[]; readonly cause?: string } => {
     if (!created || staging === undefined) return { paths: [] };
     try {
-      writeFileSync(join(staging, UNCONFIRMED_MARKER), "");
+      // Exclusive create: an existing entry (file, link, directory, FIFO) is a failed marker write,
+      // never a target this call may follow, truncate or block on.
+      writeFileSync(join(staging, UNCONFIRMED_MARKER), "", { flag: "wx", mode: 0o600 });
       return { paths: [staging] };
     } catch (error) {
       return { paths: [staging], cause: error instanceof Error ? error.message : String(error) };

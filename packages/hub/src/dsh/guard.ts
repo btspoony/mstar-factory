@@ -60,8 +60,8 @@ export interface GuardOptions {
   readonly signal?: AbortSignal;
   /** Opens the approved directory; the seam a test uses to observe the handle lifetime. */
   readonly open?: (approved: HomeIdentity) => HomeHandle;
-  /** Runs the console materialization; the seam a test uses to interleave a path change. */
-  readonly materialize?: (home: HomeHandle) => Promise<void>;
+  /** Runs the console materialization; the seam a test uses to interleave a path change or a cancel. */
+  readonly materialize?: (home: HomeHandle, signal?: AbortSignal) => Promise<void>;
 }
 
 export interface RunTimeouts {
@@ -229,16 +229,30 @@ async function assertApproved(
   if (versionGroup !== undefined) violations.push(descendantsViolation("version", versionGroup));
 
   const profiles: { id: ProfileId; ok: boolean }[] = [];
+  // A cancellation observed at any handoff ends the guard: no later profile may start a child or a
+  // copy, and the cancelled stage keeps its own profile and descendant evidence.
+  const cancelledBefore = (id: ProfileId, detail: string): void => {
+    violations.push(launchViolation("dump", new DshRunError("CANCELLED", `CANCELLED: ${detail}`), id));
+    profiles.push({ id, ok: false });
+  };
   for (const id of requested) {
+    if (isAborted(options.signal)) {
+      cancelledBefore(id, `the ${id} profile was cancelled before it started`);
+      break;
+    }
     const before = violations.length;
     let descendants: "alive" | "unverified" | undefined;
     if (id === "console") {
       try {
-        await (options.materialize ?? materializeConsoleProfile)(home);
+        await (options.materialize ?? materializeConsoleProfile)(home, options.signal);
         // A seam can interleave a path change after the child bound the directory; the run refuses
         // a name that no longer resolves to the approved inode instead of accepting the copy.
         verifyHomePath(home.identity);
       } catch (error) {
+        if (isAborted(options.signal)) {
+          cancelledBefore(id, `the ${id} profile was cancelled during materialization`);
+          break;
+        }
         // No dump ran, so this is a materialization failure of the target, never an unparsable dump.
         const failure =
           error instanceof TargetInvalidError
@@ -249,6 +263,7 @@ async function assertApproved(
         continue;
       }
     }
+    let cancelled = false;
     try {
       const result = await run("dump", dumpArgs(id));
       if (typeof result !== "string") descendants = result.descendants;
@@ -265,11 +280,15 @@ async function assertApproved(
       }
     } catch (error) {
       violations.push(launchViolation("dump", error, id));
-      if (error instanceof DshRunError) descendants = error.descendants;
+      if (error instanceof DshRunError) {
+        descendants = error.descendants;
+        cancelled = error.code === "CANCELLED";
+      }
     }
     // A group that outlived the stage is reported beside that stage's own result, success or not.
     if (descendants !== undefined) violations.push(descendantsViolation("dump", descendants, id));
     profiles.push({ id, ok: violations.length === before });
+    if (cancelled) break;
   }
   return redactReport({ ok: violations.length === 0, version, profiles, violations });
 }
