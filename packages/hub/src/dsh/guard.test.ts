@@ -298,12 +298,19 @@ describe("assertDsh", () => {
 
   it("refuses the filesystem root as the dsh home before materializing or launching", async () => {
     const calls: Call[] = [];
+    const materialized: string[] = [];
 
     const report = await assertDsh(target({ dshHome: parse(tmpdir()).root }), {
       profiles: ["console"],
       run: fakeRun(calls),
+      // Inert on purpose: a root approval regression must fail here, never copy into the host root.
+      materialize: async (home) => {
+        materialized.push(home.identity.path);
+      },
     });
 
+    // The seam must stay unreached; asserting it first keeps a regression from hiding behind a diff.
+    expect(materialized).toEqual([]);
     expect(report.violations).toEqual([
       {
         kind: "launch",
