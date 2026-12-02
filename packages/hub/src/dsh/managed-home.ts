@@ -266,20 +266,17 @@ function openApproved(identity: HomeIdentity, seams: ManagedHomeSeams): HomeHand
 }
 
 /**
- * Proves ownership at mutation time: a marker, once present, must still hold exactly the Hub's text;
- * an absent marker may be written only into the directory this call created or a resolved directory
- * that is still empty. Foreign content is never adopted.
+ * Proves ownership at mutation time and reports whether the marker must still be written: a marker,
+ * once present, must still hold exactly the Hub's text; an absent marker is allowed only for the
+ * directory this call created or a resolved directory that is still empty. Foreign content is never
+ * chmodded or marked.
  */
-function revalidateOwnership(path: string, created: boolean, resolvedExisting: boolean): void {
+function validateOwnership(path: string, created: boolean, resolvedExisting: boolean): boolean {
   const state = markerState(path);
-  if (state === "valid") return;
+  if (state === "valid") return false;
   if (state === "invalid") throw notManaged(path);
   if (!created && !(resolvedExisting && isEmpty(path))) throw notManaged(path);
-  try {
-    writeFileSync(join(path, MANAGED_HOME_MARKER), MANAGED_HOME_MARKER_TEXT, { flag: "wx", mode: 0o600 });
-  } catch (error) {
-    throw unwritable(path, error);
-  }
+  return true;
 }
 
 /** A successful open recorded for one resolution object is the only ownership proof an EEXIST may use. */
@@ -312,8 +309,15 @@ export function openManagedHome(resolved: ManagedHomeResolution, seams: ManagedH
 
   const handle = openApproved(approved, seams);
   try {
+    const writeMarker = validateOwnership(path, created, resolved.identity !== undefined);
     fchmodSync(handle.fd, 0o700);
-    revalidateOwnership(path, created, resolved.identity !== undefined);
+    if (writeMarker) {
+      try {
+        writeFileSync(join(path, MANAGED_HOME_MARKER), MANAGED_HOME_MARKER_TEXT, { flag: "wx", mode: 0o600 });
+      } catch (error) {
+        throw unwritable(path, error);
+      }
+    }
     verifyHomePath(approved);
     const stats = fstatSync(handle.fd);
     if (stats.dev !== approved.dev || stats.ino !== approved.ino) throw changed(path);

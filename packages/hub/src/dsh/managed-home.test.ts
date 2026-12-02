@@ -260,19 +260,22 @@ describe("openManagedHome", () => {
     expect(existsSync(join(moved, MANAGED_HOME_MARKER))).toBe(false);
   });
 
-  it("refuses a resolved empty directory that gained foreign content", () => {
+  it("refuses a resolved empty directory that gained foreign content without chmodding it", () => {
     const dir = join(base, "open");
     mkdirSync(dir);
+    chmodSync(dir, 0o777);
     const resolution = resolved("open");
     writeFileSync(join(dir, "foreign"), "x");
 
     expectCode(() => openManagedHome(resolution), "DSH_HOME_NOT_MANAGED");
     expect(existsSync(join(dir, MANAGED_HOME_MARKER))).toBe(false);
+    expect(statSync(dir).mode & 0o777).toBe(0o777);
   });
 
-  it("refuses a marker replaced with other bytes after resolution", () => {
+  it("refuses a marker replaced with other bytes after resolution without chmodding it", () => {
     const dir = join(base, "owned");
     mkdirSync(dir);
+    chmodSync(dir, 0o777);
     const marker = join(dir, MANAGED_HOME_MARKER);
     writeFileSync(marker, MANAGED_HOME_MARKER_TEXT);
     const resolution = resolved("owned");
@@ -280,6 +283,7 @@ describe("openManagedHome", () => {
 
     expectCode(() => openManagedHome(resolution), "DSH_HOME_NOT_MANAGED");
     expect(readFileSync(marker, "utf8")).toBe("not ours\n");
+    expect(statSync(dir).mode & 0o777).toBe(0o777);
   });
 
   it("refuses a foreign directory that appeared at an absent resolved path", () => {
