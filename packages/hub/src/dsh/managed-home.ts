@@ -381,11 +381,19 @@ function createHome(path: string, seams: ManagedHomeSeams): { readonly identity:
   let pinned: HomeHandle;
   try {
     if (entryAt(path)) throw changed(path);
-    pinned = openHome(homeIdentity(staging));
+    pinned = (seams.open ?? openHome)(homeIdentity(staging));
   } catch (error) {
     const notes: string[] = [];
     cleanupStep(notes, () => removePath(staging, seams, { recursive: true, force: true }), staging);
-    throw withCleanup(error instanceof ManagedHomeError ? error : unwritable(path, error), notes);
+    const classified =
+      error instanceof ManagedHomeError
+        ? error
+        : error instanceof HomeOpenError
+          ? unwritable(path, error.cause ?? error)
+          : error instanceof TargetInvalidError
+            ? changed(path)
+            : unwritable(path, error);
+    throw withCleanup(classified, notes);
   }
 
   try {
