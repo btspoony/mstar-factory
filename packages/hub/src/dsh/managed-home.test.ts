@@ -87,9 +87,9 @@ describe("resolveManagedHome refusals", () => {
     expectRefused(join(accountHome(), ".dsh", "profiles"), "DSH_HOME_FORBIDDEN");
   });
 
-  it("refuses a differently cased account home and default dsh home where the filesystem folds case", () => {
+  it("refuses a differently cased account home and default dsh home where the filesystem folds case", (ctx) => {
     const variant = foldedAccountHome();
-    if (variant === undefined) return;
+    if (variant === undefined) return ctx.skip();
 
     expectRefused(variant, "DSH_HOME_FORBIDDEN");
     expectRefused(join(variant, ".DSH"), "DSH_HOME_FORBIDDEN");
@@ -118,7 +118,7 @@ describe("resolveManagedHome refusals", () => {
     expectRefused(parse(base).root, "DSH_HOME_ALIASES_STATE_DIR");
   });
 
-  it("refuses a differently cased spelling of the state directory where the filesystem folds case", () => {
+  it("refuses a differently cased spelling of the state directory where the filesystem folds case", (ctx) => {
     const variant = join(base, "STATE");
     let folded = false;
     try {
@@ -128,7 +128,7 @@ describe("resolveManagedHome refusals", () => {
     } catch {
       // A case-sensitive filesystem has no differently cased alias to refuse.
     }
-    if (!folded) return;
+    if (!folded) return ctx.skip();
 
     expectRefused(variant, "DSH_HOME_ALIASES_STATE_DIR");
     expectRefused(join(variant, "managed"), "DSH_HOME_ALIASES_STATE_DIR");

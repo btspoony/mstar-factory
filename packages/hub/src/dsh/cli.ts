@@ -248,12 +248,12 @@ export async function dshHomeCommand(
   const json = flags.has("--json");
   const flagged = flags.get("--state-dir");
   // Syntax before any file I/O, as for the root commands: an explicit relative path is usage, not a read.
-  if (flagged !== undefined && flagged !== "" && !isAbsolute(flagged)) {
+  if (flagged !== undefined && !isAbsolute(flagged)) {
     return usage(out, "--state-dir must be an absolute path", HOME_USAGE);
   }
 
   // Compared against the home only; `resolveStateDir` validates the path and never creates it.
-  const stateDir = resolveStateDir(flagged || process.env.MSTAR_HUB_STATE_DIR);
+  const stateDir = resolveStateDir(flagged ?? process.env.MSTAR_HUB_STATE_DIR);
   if (!stateDir.ok) return homeFailure(out, json, stateDir.code, stateDir.message);
 
   const resolution = (seams.resolve ?? resolveManagedHome)(process.env.MSTAR_DSH_HOME, stateDir.dir);

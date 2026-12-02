@@ -442,6 +442,7 @@ describe("dshHomeCommand", () => {
 describe("dshHomeCommand usage", () => {
   const refused: readonly (readonly [string, readonly string[]])[] = [
     ["relative --state-dir", ["--state-dir", "hub"]],
+    ["empty --state-dir", ["--state-dir", ""]],
     ["unknown flag", ["--dsh-home", "/tmp/home"]],
     ["positional argument", ["extra"]],
     ["duplicate --state-dir", ["--state-dir", "/a", "--state-dir", "/b"]],
