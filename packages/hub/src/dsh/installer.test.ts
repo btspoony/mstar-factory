@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import * as os from "node:os";
 import { dirname, join, win32 } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -45,11 +45,21 @@ afterEach(() => {
 
 describe("npmCliPath", () => {
   it("derives the POSIX npm CLI from the Node distribution", () => {
-    expect(npmCliPath("/opt/node-v24.22.3/bin/node")).toBe("/opt/node-v24.22.3/lib/node_modules/npm/bin/npm-cli.js");
+    expect(npmCliPath("/opt/node-v24.22.3/bin/node", "linux", (path) => path)).toBe(
+      "/opt/node-v24.22.3/lib/node_modules/npm/bin/npm-cli.js",
+    );
   });
 
   it("derives the Windows npm CLI from the Node distribution", () => {
-    expect(npmCliPath("C:\\node\\node.exe", "win32")).toBe("C:\\node\\node_modules\\npm\\bin\\npm-cli.js");
+    expect(npmCliPath("C:\\node\\node.exe", "win32", (path) => path)).toBe("C:\\node\\node_modules\\npm\\bin\\npm-cli.js");
+  });
+
+  it("derives from the canonical Windows distribution, not a symlinked executable", () => {
+    const canonicalize = (path: string): string =>
+      path === "C:\\link\\node.exe" ? "C:\\node-v24.22.3\\node.exe" : path;
+    expect(npmCliPath("C:\\link\\node.exe", "win32", canonicalize)).toBe(
+      "C:\\node-v24.22.3\\node_modules\\npm\\bin\\npm-cli.js",
+    );
   });
 
   it("defaults to the running Node distribution", () => {
@@ -59,6 +69,17 @@ describe("npmCliPath", () => {
         ? win32.join(win32.dirname(node), "node_modules", "npm", "bin", "npm-cli.js")
         : join(dirname(dirname(node)), "lib", "node_modules", "npm", "bin", "npm-cli.js");
     expect(npmCliPath()).toBe(expected);
+  });
+
+  it("resolves a symlinked Node executable to its distribution", () => {
+    mkdirSync(join(base, "dist", "bin"), { recursive: true });
+    writeFileSync(join(base, "dist", "bin", "node"), "");
+    symlinkSync(join(base, "dist", "bin", "node"), join(base, "node-link"));
+
+    const node = realpathSync(join(base, "dist", "bin", "node"));
+    expect(npmCliPath(join(base, "node-link"))).toBe(
+      join(dirname(dirname(node)), "lib", "node_modules", "npm", "bin", "npm-cli.js"),
+    );
   });
 });
 

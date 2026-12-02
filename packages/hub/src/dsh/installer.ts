@@ -1,8 +1,6 @@
-import { readdirSync, rmSync } from "node:fs";
+import { readdirSync, realpathSync, rmSync } from "node:fs";
 import { dirname, join, win32 } from "node:path";
 import type { ManagedHome } from "./managed-home.ts";
-import { DSH_PIN } from "./pin.ts";
-import { canonicalPath } from "./snapshot.ts";
 
 export const DSH_PACKAGE = "@deepseek-ai/dsh";
 export const RUNTIME_DIR = "runtime";
@@ -38,15 +36,19 @@ export function runtimeExecutable(home: ManagedHome): string {
 }
 
 /**
- * The npm CLI of the Hub's own Node distribution, never a `PATH` lookup. The canonical spelling of
- * `node` is what makes a symlinked interpreter (a version manager, Homebrew) resolve to its
- * distribution; an absent `node` spelling keeps its path arithmetic so a test can name one.
+ * The npm CLI of the Hub's own Node distribution, never a `PATH` lookup. `node` is canonicalized
+ * (production `realpathSync`) so a symlinked interpreter resolves to the distribution that owns
+ * npm; tests inject an identity or mapping seam for synthetic platform paths.
  */
-export function npmCliPath(node: string = process.execPath, platform: NodeJS.Platform = process.platform): string {
+export function npmCliPath(
+  node: string = process.execPath,
+  platform: NodeJS.Platform = process.platform,
+  canonicalize: (path: string) => string = realpathSync,
+): string {
   if (platform === "win32") {
-    return win32.join(win32.dirname(win32.resolve(node)), "node_modules", "npm", "bin", "npm-cli.js");
+    return win32.join(win32.dirname(canonicalize(node)), "node_modules", "npm", "bin", "npm-cli.js");
   }
-  return join(dirname(dirname(canonicalPath(node))), "lib", "node_modules", "npm", "bin", "npm-cli.js");
+  return join(dirname(dirname(canonicalize(node))), "lib", "node_modules", "npm", "bin", "npm-cli.js");
 }
 
 /** Removes only this Hub's `<home>/.staging-*` and `<home>/runtime.old-*` directories and links. */
