@@ -1,7 +1,7 @@
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { once } from "node:events";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import * as os from "node:os";
 import { dirname, join, win32 } from "node:path";
@@ -12,6 +12,7 @@ import {
   OLD_PREFIX,
   RUNTIME_DIR,
   STAGING_PREFIX,
+  ensureInstalled,
   npmCliPath,
   npmInstallArgs,
   npmInstallEnv,
@@ -623,5 +624,150 @@ describe("probeVersion", () => {
     expect(result.ok).toBe(false);
     if (result.ok) return;
     expect(result.code).toBe("DSH_INSTALL_FAILED");
+  });
+});
+
+describe("ensureInstalled", () => {
+  function runtimePath(): string {
+    return join(managedHome().identity.path, RUNTIME_DIR);
+  }
+
+  function oldResidue(): string[] {
+    return readdirSync(managedHome().identity.path).filter((name) => name.startsWith(OLD_PREFIX));
+  }
+
+  function stagedRun(): InstallRun {
+    return async (argv) => {
+      writeStagedPackage(stagingDirOf(argv));
+      return runResult();
+    };
+  }
+
+  it("publishes a verified staging tree as runtime/ and leaves no staging or old directory", async () => {
+    const result = await ensureInstalled(managedHome(), { run: stagedRun() });
+
+    expect(result).toEqual({
+      ok: true,
+      status: "installed",
+      runtime: { executable: runtimeExecutable(managedHome()), version: DSH_PIN.version },
+    });
+    expect(readFileSync(join(runtimePath(), "node_modules", DSH_PACKAGE, "lib", "bin.js"), "utf8")).toBe(`process.stdout.write(${JSON.stringify(DSH_PIN.version)});\n`);
+    expect(stagingResidue()).toEqual([]);
+    expect(oldResidue()).toEqual([]);
+  });
+
+  it("returns satisfied without starting npm when the published runtime prints the pin", async () => {
+    writeStagedPackage(runtimePath());
+    const run: InstallRun = async () => {
+      throw new Error("npm must not run");
+    };
+
+    const result = await ensureInstalled(managedHome(), { run });
+
+    expect(result).toEqual({
+      ok: true,
+      status: "satisfied",
+      runtime: { executable: runtimeExecutable(managedHome()), version: DSH_PIN.version },
+    });
+    expect(stagingResidue()).toEqual([]);
+  });
+
+  it("replaces a runtime that prints another version", async () => {
+    writeStagedPackage(runtimePath(), "0.0.1-wrong");
+
+    const result = await ensureInstalled(managedHome(), { run: stagedRun() });
+
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.status).toBe("installed");
+    expect(readFileSync(join(runtimePath(), "node_modules", DSH_PACKAGE, "lib", "bin.js"), "utf8")).toBe(`process.stdout.write(${JSON.stringify(DSH_PIN.version)});\n`);
+    expect(stagingResidue()).toEqual([]);
+    expect(oldResidue()).toEqual([]);
+  });
+
+  it("rolls the previous runtime back byte-for-byte when the second rename fails", async () => {
+    writeStagedPackage(runtimePath(), "0.0.1-wrong");
+    const previous = readdirSync(runtimePath()).sort();
+    const stagingPrefix = join(managedHome().identity.path, STAGING_PREFIX);
+    const rename = (from: string, to: string): void => {
+      if (from.startsWith(stagingPrefix)) throw new Error("EXDEV: simulated cross-device rename");
+      renameSync(from, to);
+    };
+
+    const result = await ensureInstalled(managedHome(), { run: stagedRun(), rename });
+
+    expect(result.ok).toBe(false);
+    if (result.ok) return;
+    expect(result.code).toBe("DSH_INSTALL_PUBLISH_FAILED");
+    expect(result.message).toContain("EXDEV");
+    expect(readdirSync(runtimePath()).sort()).toEqual(previous);
+    expect(readFileSync(join(runtimePath(), "node_modules", DSH_PACKAGE, "lib", "bin.js"), "utf8")).toBe(
+      `process.stdout.write(${JSON.stringify("0.0.1-wrong")});\n`,
+    );
+    expect(stagingResidue()).toEqual([]);
+    expect(oldResidue()).toEqual([]);
+  });
+
+  it("preserves the credentials bytes, mode and inode and the profiles tree across an install", async () => {
+    const dir = managedHome().identity.path;
+    const credentials = join(dir, ".credentials.yaml");
+    const bytes = Buffer.from("token: keep-me\nproject: 42\n");
+    writeFileSync(credentials, bytes, { mode: 0o600 });
+    mkdirSync(join(dir, "profiles", "factory-console"), { recursive: true });
+    writeFileSync(join(dir, "profiles", "factory-console", "config.json"), "{}\n");
+    const before = identityOf(credentials);
+    const profiles = readdirSync(join(dir, "profiles"));
+
+    const result = await ensureInstalled(managedHome(), { run: stagedRun() });
+
+    expect(result.ok).toBe(true);
+    expect(readFileSync(credentials).equals(bytes)).toBe(true);
+    expect(identityOf(credentials)).toEqual(before);
+    expect(statSync(credentials).mode & 0o777).toBe(0o600);
+    expect(readdirSync(join(dir, "profiles"))).toEqual(profiles);
+    expect(readFileSync(join(dir, "profiles", "factory-console", "config.json"), "utf8")).toBe("{}\n");
+  });
+
+  it("refuses an initial residue failure with its cause and cleanup path", async () => {
+    const residuePath = join(managedHome().identity.path, `${STAGING_PREFIX}999`);
+    mkdirSync(residuePath);
+    const run: InstallRun = async () => {
+      throw new Error("must not run");
+    };
+
+    const result = await ensureInstalled(managedHome(), {
+      run,
+      remove: () => {
+        throw new Error("EACCES: permission denied, rm");
+      },
+    });
+
+    expect(result.ok).toBe(false);
+    if (result.ok) return;
+    expect(result.code).toBe("DSH_INSTALL_FAILED");
+    expect(result.cleanup).toEqual([residuePath]);
+    expect(result.message).toContain(residuePath);
+    expect(result.message).toContain("EACCES");
+    expect(existsSync(residuePath)).toBe(true);
+  });
+
+  it("refuses DSH_INSTALL_HOME_CHANGED and publishes nothing when the home is swapped mid-install", async () => {
+    const dir = managedHome().identity.path;
+    const away = join(base, "away");
+    const run: InstallRun = async (argv) => {
+      const staging = stagingDirOf(argv);
+      writeStagedPackage(staging);
+      renameSync(dir, away);
+      mkdirSync(dir);
+      renameSync(join(away, `${STAGING_PREFIX}${process.pid}`), staging);
+      return runResult();
+    };
+
+    const result = await ensureInstalled(managedHome(), { run });
+
+    expect(result.ok).toBe(false);
+    if (result.ok) return;
+    expect(result.code).toBe("DSH_INSTALL_HOME_CHANGED");
+    expect(existsSync(join(dir, RUNTIME_DIR))).toBe(false);
   });
 });

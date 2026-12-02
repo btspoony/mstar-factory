@@ -1,4 +1,4 @@
-import { copyFileSync, existsSync, mkdirSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, readdirSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join, win32 } from "node:path";
 import { guardedEnv } from "./guard.ts";
 import type { ManagedHome } from "./managed-home.ts";
@@ -68,6 +68,11 @@ export interface InstallOptions {
   readonly run?: InstallRun;
   /** Deterministic cleanup-failure seam; production is `rmSync`. */
   readonly remove?: (path: string) => void;
+}
+
+/** The publication seam; production is `renameSync`. */
+export interface InstallSeams {
+  readonly rename?: (from: string, to: string) => void;
 }
 
 /** A version probe has no reason to outlive 5 s. */
@@ -308,4 +313,108 @@ export async function probeVersion(
     return refuse("DSH_INSTALL_VERSION_MISMATCH", `expected ${DSH_PIN.version}, found ${version.length === 0 ? "nothing" : found}`);
   }
   return { ok: true, version };
+}
+
+/**
+ * Installs the exact pin and publishes `<home>/runtime` atomically. The idempotence probe runs
+ * before any npm child, and the publication unit is `runtime/` alone, so every dsh-owned entry
+ * beside it is never opened, renamed or removed.
+ */
+export async function ensureInstalled(
+  home: ManagedHome,
+  options: InstallOptions & InstallSeams = {},
+): Promise<InstallResult> {
+  const remove = options.remove ?? ((path: string) => rmSync(path, { recursive: true, force: true }));
+  const rename = options.rename ?? renameSync;
+  const homePath = home.identity.path;
+  const runtimeDir = join(homePath, RUNTIME_DIR);
+  const executable = runtimeExecutable(home);
+  const cleanup = (path: string): string[] => {
+    try {
+      remove(path);
+      return [];
+    } catch {
+      return [path];
+    }
+  };
+  // `home.verify()` throws DSH_HOME_CHANGED for a path that no longer names the bound directory.
+  const verify = (): InstallRefusal | undefined => {
+    try {
+      home.verify();
+      return undefined;
+    } catch (error) {
+      return refuse("DSH_INSTALL_HOME_CHANGED", redact(error instanceof Error ? error.message : String(error)));
+    }
+  };
+
+  try {
+    const residue = removeResidue(home, remove);
+    if (residue.length > 0) {
+      const detail = residue.map((failure) => `${failure.path} (${redact(failure.cause)})`).join(", ");
+      return {
+        ...refuse("DSH_INSTALL_FAILED", `initial residue removal failed: ${detail}`),
+        cleanup: residue.map((failure) => failure.path),
+      };
+    }
+
+    if (existsSync(executable)) {
+      const probed = await probeVersion(home, runtimeDir, executable);
+      if (probed.ok) return { ok: true, status: "satisfied", runtime: { executable, version: probed.version } };
+    }
+
+    const staged = await stageRuntime(home, options);
+    if (!staged.ok) return staged;
+
+    // A swapped home is refused before the publication renames; the staging tree is left for the
+    // next install's residue pass rather than removed from a path another home now owns.
+    const changed = verify();
+    if (changed !== undefined) return changed;
+
+    const oldDir = join(homePath, `${OLD_PREFIX}${process.pid}`);
+    let previous = false;
+    if (existsSync(runtimeDir)) {
+      try {
+        rename(runtimeDir, oldDir);
+        previous = true;
+      } catch (error) {
+        const residue = cleanup(staged.staging);
+        const detail = `moving the previous runtime failed: ${redact(error instanceof Error ? error.message : String(error))}`;
+        return residue.length === 0
+          ? refuse("DSH_INSTALL_PUBLISH_FAILED", detail)
+          : { ...refuse("DSH_INSTALL_PUBLISH_FAILED", detail), cleanup: residue };
+      }
+    }
+    try {
+      rename(staged.staging, runtimeDir);
+    } catch (error) {
+      let detail = redact(error instanceof Error ? error.message : String(error));
+      if (previous) {
+        try {
+          rename(oldDir, runtimeDir);
+        } catch (rollback) {
+          detail += `; restoring the previous runtime failed: ${redact(rollback instanceof Error ? rollback.message : String(rollback))}`;
+        }
+      }
+      const residue = cleanup(staged.staging);
+      const message = `publishing the staged runtime failed: ${detail}`;
+      return residue.length === 0
+        ? refuse("DSH_INSTALL_PUBLISH_FAILED", message)
+        : { ...refuse("DSH_INSTALL_PUBLISH_FAILED", message), cleanup: residue };
+    }
+    if (previous) {
+      // Best effort: a leftover `runtime.old-*` is owned residue the next install removes.
+      try {
+        remove(oldDir);
+      } catch {
+        // The published runtime is intact, so the install still succeeds.
+      }
+    }
+
+    const changedAfterPublish = verify();
+    if (changedAfterPublish !== undefined) return changedAfterPublish;
+
+    return { ok: true, status: "installed", runtime: { executable, version: DSH_PIN.version } };
+  } catch (error) {
+    return refuse("DSH_INSTALL_FAILED", redact(error instanceof Error ? error.message : String(error)));
+  }
 }
