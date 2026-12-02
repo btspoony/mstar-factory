@@ -47,10 +47,14 @@ afterEach(async () => {
   // Kill and await every child before the directories disappear: a survivor must not write into a
   // home this hook has already removed.
   for (const run of materializers) await stopMaterializer(run);
-  // The queued checks run while the homes still exist, so "no write after teardown" is observable
-  // rather than inferred from a directory this hook has already deleted.
-  for (const check of afterTeardown.splice(0)) check();
-  for (const dir of created.splice(0)) rmSync(dir, { recursive: true, force: true });
+  try {
+    // The queued checks run while the homes still exist, so "no write after teardown" is observable
+    // rather than inferred from a directory this hook has already deleted.
+    for (const check of afterTeardown.splice(0)) check();
+  } finally {
+    // A throwing check must not strand the directories: removal runs on every path.
+    for (const dir of created.splice(0)) rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 function target(overrides: Partial<DshTarget> = {}, home = directory("dsh-guard-")): DshTarget {
