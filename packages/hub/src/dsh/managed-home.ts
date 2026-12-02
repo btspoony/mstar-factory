@@ -1,5 +1,5 @@
 import { randomBytes } from "node:crypto";
-import { closeSync, fchmodSync, fstatSync, linkSync, lstatSync, mkdirSync, mkdtempSync, openSync, opendirSync, readSync, realpathSync, renameSync, rmSync, statSync, writeFileSync, type Stats } from "node:fs";
+import { closeSync, fchmodSync, fstatSync, linkSync, lstatSync, mkdirSync, mkdtempSync, openSync, opendirSync, readSync, realpathSync, renameSync, rmSync, statSync, writeFileSync, type Dir, type Stats } from "node:fs";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import {
   accountHome,
@@ -53,36 +53,44 @@ type MarkerState = "valid" | "absent" | "invalid";
 
 const MARKER_BYTES = Buffer.byteLength(MANAGED_HOME_MARKER_TEXT);
 
+/** The ownership state a read error proves, or `undefined` when it is an ordinary I/O failure. */
+function ownershipEvidence(error: unknown): MarkerState | undefined {
+  const code = codeOf(error);
+  return code === "ENOENT" ? "absent" : code === "ENOTDIR" ? "invalid" : undefined;
+}
+
 /** A marker of another size, not a regular file, or not holding exactly the Hub's text proves no ownership. */
-function markerState(dir: string): MarkerState {
+function markerState(dir: string, reads: OwnershipReadSeams): MarkerState {
   const marker = join(dir, MANAGED_HOME_MARKER);
   let entry: Stats;
   try {
-    entry = lstatSync(marker);
+    entry = (reads.lstatMarker ?? lstatSync)(marker);
   } catch (error) {
-    return codeOf(error) === "ENOENT" ? "absent" : "invalid";
+    const state = ownershipEvidence(error);
+    if (state === undefined) throw error;
+    return state;
   }
   if (!entry.isFile() || entry.size !== MARKER_BYTES) return "invalid";
   let fd: number;
   try {
-    fd = openSync(marker, "r");
-  } catch {
-    return "invalid";
+    fd = (reads.openMarker ?? ((path) => openSync(path, "r")))(marker);
+  } catch (error) {
+    const state = ownershipEvidence(error);
+    if (state === undefined) throw error;
+    return state;
   }
   try {
     const bytes = Buffer.alloc(MARKER_BYTES);
-    const read = readSync(fd, bytes, 0, MARKER_BYTES, 0);
+    const read = (reads.readMarker ?? ((handle, buffer) => readSync(handle, buffer, 0, MARKER_BYTES, 0)))(fd, bytes);
     return read === MARKER_BYTES && bytes.toString("utf8") === MANAGED_HOME_MARKER_TEXT ? "valid" : "invalid";
-  } catch {
-    return "invalid";
   } finally {
     closeSync(fd);
   }
 }
 
 /** Reads at most one entry: ownership only asks whether a directory is populated, never how. */
-function hasEntries(dir: string): boolean {
-  const stream = opendirSync(dir);
+function hasEntries(dir: string, reads: OwnershipReadSeams): boolean {
+  const stream = (reads.openDir ?? opendirSync)(dir);
   try {
     return stream.readSync() !== null;
   } finally {
@@ -164,6 +172,7 @@ function firstSegmentInside(path: string, home: string): string | undefined {
 export function resolveManagedHome(
   value: string | undefined,
   stateDir: string,
+  reads: OwnershipReadSeams = {},
 ): ManagedHomeResolution | ManagedHomeRefusal {
   if (value === undefined || value.length === 0 || !isAbsolute(value) || hasParentSegment(value)) {
     return refuse(
@@ -240,15 +249,24 @@ export function resolveManagedHome(
   if (entry !== undefined) {
     let populated: boolean;
     try {
-      populated = hasEntries(path);
+      populated = hasEntries(path, reads);
     } catch (error) {
-      return refuse("DSH_HOME_INVALID", `${path}: ${causeOf(error)}`);
+      const code = ownershipEvidence(error) === undefined ? "DSH_HOME_UNWRITABLE" : "DSH_HOME_INVALID";
+      return refuse(code, `${path}: ${causeOf(error)}`);
     }
-    if (populated && markerState(path) !== "valid") {
-      return refuse(
-        "DSH_HOME_NOT_MANAGED",
-        `the directory is not empty and carries no valid ${MANAGED_HOME_MARKER}: ${path}`,
-      );
+    if (populated) {
+      let marker: MarkerState;
+      try {
+        marker = markerState(path, reads);
+      } catch (error) {
+        return refuse("DSH_HOME_UNWRITABLE", `${path}: ${causeOf(error)}`);
+      }
+      if (marker !== "valid") {
+        return refuse(
+          "DSH_HOME_NOT_MANAGED",
+          `the directory is not empty and carries no valid ${MANAGED_HOME_MARKER}: ${path}`,
+        );
+      }
     }
     const ownership = populated ? "marked" : "empty";
     return { ok: true, path, ownership, identity: { path, dev: entry.dev, ino: entry.ino } };
@@ -284,7 +302,19 @@ export interface ManagedHome {
   close(): void;
 }
 
-export interface ManagedHomeSeams {
+/** The ownership reads, injectable so a test can fail one with a chosen errno under any UID. */
+export interface OwnershipReadSeams {
+  /** Production is `opendirSync`. */
+  readonly openDir?: (dir: string) => Dir;
+  /** Production is `lstatSync` on the marker. */
+  readonly lstatMarker?: (path: string) => Stats;
+  /** Production is `openSync(path, "r")` on the marker. */
+  readonly openMarker?: (path: string) => number;
+  /** Production is `readSync(fd, bytes, 0, MARKER_BYTES, 0)`. */
+  readonly readMarker?: (fd: number, bytes: Buffer) => number;
+}
+
+export interface ManagedHomeSeams extends OwnershipReadSeams {
   /** The seam a test uses to observe the handle lifetime; production is `openHome`. */
   readonly open?: (approved: HomeIdentity) => HomeHandle;
   /** The seam a test uses to replace the canonical path right after the staging rename. */
@@ -436,8 +466,17 @@ function openApproved(identity: HomeIdentity, seams: ManagedHomeSeams): HomeHand
  * `empty` still requires no marker and an empty directory, and `absent` is proved by the pinned
  * staging creation. A removed or newly appearing marker, foreign content or a conflict is refused.
  */
-function validateOwnership(path: string, ownership: ManagedHomeResolution["ownership"]): boolean {
-  const state = markerState(path);
+function validateOwnership(
+  path: string,
+  ownership: ManagedHomeResolution["ownership"],
+  seams: ManagedHomeSeams,
+): boolean {
+  let state: MarkerState;
+  try {
+    state = markerState(path, seams);
+  } catch (error) {
+    throw unwritable(path, error);
+  }
   if (ownership === "marked") {
     if (state !== "valid") throw notManaged(path);
     return false;
@@ -446,8 +485,9 @@ function validateOwnership(path: string, ownership: ManagedHomeResolution["owner
   if (ownership === "empty") {
     let populated: boolean;
     try {
-      populated = hasEntries(path);
-    } catch {
+      populated = hasEntries(path, seams);
+    } catch (error) {
+      if (ownershipEvidence(error) === undefined) throw unwritable(path, error);
       throw notManaged(path);
     }
     if (populated) throw notManaged(path);
@@ -487,7 +527,7 @@ export function openManagedHome(resolved: ManagedHomeResolution, seams: ManagedH
   try {
     // The canonical spelling must still name the pinned inode before anything is mutated.
     if (created) verifyHomePath(approved);
-    const writeMarker = validateOwnership(path, reopened ? "marked" : resolved.ownership);
+    const writeMarker = validateOwnership(path, reopened ? "marked" : resolved.ownership, seams);
     try {
       fchmodSync(handle.fd, 0o700);
     } catch (error) {
