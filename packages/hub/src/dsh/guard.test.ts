@@ -1,4 +1,4 @@
-import { spawn } from "node:child_process";
+import { spawn, type ChildProcess } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync, type Stats } from "node:fs";
 import { tmpdir } from "node:os";
@@ -1231,20 +1231,15 @@ describe("snapshots lock", () => {
 
 
 describe("console materializer", () => {
-  /** Polls for a file another process writes; only a real clock crosses the process boundary. */
-  async function waitForFile(path: string): Promise<void> {
-    const deadline = Date.now() + 10_000;
-    while (!existsSync(path)) {
-      if (Date.now() >= deadline) throw new Error(`timed out waiting for ${path}`);
-      await new Promise((resolve) => setTimeout(resolve, 10));
-    }
+  interface MaterializerRun {
+    readonly child: ChildProcess;
+    /** Settles once the child is gone and reaped: `close`, not `exit`. */
+    readonly closed: Promise<number | null>;
+    stderr(): string;
   }
 
-  it("keeps the copy on the held inode when the approved path is replaced mid-copy", async () => {
-    const home = directory("dsh-guard-");
-    const hook = directory("dsh-hook-");
-    const moved = join(directory("dsh-moved-"), "home");
-    const approved = snapshot.homeIdentity(home);
+  /** Spawns the materializer against `approved`, with the test-only rendezvous armed. */
+  function startMaterializer(approved: snapshot.HomeIdentity, hook: string): MaterializerRun {
     const child = spawn(
       process.execPath,
       [
@@ -1261,21 +1256,96 @@ describe("console materializer", () => {
     child.stderr.on("data", (chunk: Buffer) => {
       stderr += chunk.toString("utf8");
     });
-    const closed = new Promise<number | null>((resolve) => child.once("close", (code) => resolve(code)));
+    return {
+      child,
+      closed: new Promise<number | null>((resolve) => child.once("close", (code) => resolve(code))),
+      stderr: () => stderr,
+    };
+  }
 
-    // The child has bound the approved directory and taken its lock; move that directory aside and
-    // install an empty replacement at the approved pathname before the fixture copy begins.
-    await waitForFile(join(hook, "bound"));
-    renameSync(home, moved);
-    mkdirSync(home);
-    writeFileSync(join(hook, "bound.resume"), "");
+  /**
+   * Quiescent teardown, on every path: a child still alive is killed and awaited, so a directory
+   * this suite removes afterwards cannot be written by a survivor. A paused child is killed rather
+   * than released, because releasing it would let it copy into a home already being torn down.
+   */
+  async function stopMaterializer(run: MaterializerRun): Promise<void> {
+    if (run.child.exitCode === null && run.child.signalCode === null) run.child.kill("SIGKILL");
+    await run.closed;
+  }
 
-    expect(await closed).not.toBe(0);
-    expect(stderr.split("\n")[0]).toContain("HOME_CHANGED");
-    // The copy followed the held inode; the replacement name never received a write.
-    expect(existsSync(join(moved, "profiles", "factory-console", "package.json"))).toBe(true);
-    expect(readdirSync(home)).toEqual([]);
-    // The refused run released its own lock on the way out.
-    expect(existsSync(join(moved, ".guard-materialize.lock"))).toBe(false);
-  });
+  /** Polls for a file another process writes; only a real clock crosses the process boundary. */
+  async function waitForFile(path: string): Promise<void> {
+    const deadline = Date.now() + 10_000;
+    while (!existsSync(path)) {
+      if (Date.now() >= deadline) throw new Error(`timed out waiting for ${path}`);
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+  }
+
+  function alive(pid: number | undefined): boolean {
+    if (pid === undefined) return false;
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  it(
+    "keeps the copy on the held inode when the approved path is replaced mid-copy",
+    async () => {
+      const home = directory("dsh-guard-");
+      const hook = directory("dsh-hook-");
+      const moved = join(directory("dsh-moved-"), "home");
+      const run = startMaterializer(snapshot.homeIdentity(home), hook);
+      try {
+        // The child has bound the approved directory and taken its lock; move that directory aside
+        // and install an empty replacement at the approved pathname before the fixture copy begins.
+        await waitForFile(join(hook, "bound"));
+        renameSync(home, moved);
+        mkdirSync(home);
+        writeFileSync(join(hook, "bound.resume"), "");
+
+        expect(await run.closed).not.toBe(0);
+        expect(run.stderr().split("\n")[0]).toContain("HOME_CHANGED");
+        // The copy followed the held inode; the replacement name never received a write.
+        expect(existsSync(join(moved, "profiles", "factory-console", "package.json"))).toBe(true);
+        expect(readdirSync(home)).toEqual([]);
+        // The refused run released its own lock on the way out.
+        expect(existsSync(join(moved, ".guard-materialize.lock"))).toBe(false);
+      } finally {
+        await stopMaterializer(run);
+      }
+    },
+    // Longer than the child's 10 s rendezvous deadline plus shutdown, so a stuck hook is reported
+    // as the child's refusal, never as a bare test timeout.
+    20_000,
+  );
+
+  it(
+    "kills and awaits a paused child when the test body fails",
+    async () => {
+      const home = directory("dsh-guard-");
+      const hook = directory("dsh-hook-");
+      const run = startMaterializer(snapshot.homeIdentity(home), hook);
+      let failure: Error | undefined;
+      try {
+        await waitForFile(join(hook, "bound"));
+        throw new Error("body failed before the copy");
+      } catch (error) {
+        failure = error instanceof Error ? error : new Error(String(error));
+      } finally {
+        await stopMaterializer(run);
+      }
+
+      expect(failure?.message).toBe("body failed before the copy");
+      // The child is gone before this test returns, so nothing can write after the suite removes
+      // its directories.
+      expect(run.child.exitCode !== null || run.child.signalCode !== null).toBe(true);
+      expect(alive(run.child.pid)).toBe(false);
+      expect(existsSync(join(home, "profiles"))).toBe(false);
+    },
+    20_000,
+  );
 });
