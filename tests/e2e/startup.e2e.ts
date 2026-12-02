@@ -148,19 +148,20 @@ function readTree(path: string): SupervisedTree | undefined {
 }
 
 /**
- * Bounded SIGKILL + join for a detached tree a case deliberately leaves alive. Used from `finally`
- * so a failed diagnostic assertion cannot leak the leader or child into later tests.
+ * Bounded SIGKILL + join for a stand-in detached group. The leader pid is enough to reach the whole
+ * group, so this runs from `finally` even when a readiness marker never named the child.
  */
-async function reclaimDetached(tree: SupervisedTree): Promise<void> {
-  for (const target of [-tree.leader, tree.child]) {
+async function reclaimDetached(leader: number, child?: number): Promise<void> {
+  for (const target of child === undefined ? [-leader] : [-leader, child]) {
     try {
       process.kill(target, "SIGKILL");
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error;
     }
   }
-  if (await pidGone(tree.leader) && await pidGone(tree.child)) return;
-  throw new Error(`detached supervised tree ${tree.leader} did not settle: ${tree.leader}, ${tree.child}`);
+  const leaderGone = await pidGone(leader);
+  if (leaderGone && (child === undefined || (await pidGone(child)))) return;
+  throw new Error(`detached supervised tree ${leader} did not settle: ${leader}, ${child ?? "unknown"}`);
 }
 
 /** Sends the operator's signal only after the supervised tree published its marker. */
@@ -862,7 +863,7 @@ describe("startup", () => {
       expect(() => process.kill(tree!.leader, 0)).not.toThrow();
       expect(() => process.kill(tree!.child, 0)).not.toThrow();
     } finally {
-      if (tree !== undefined) await reclaimDetached(tree);
+      if (tree !== undefined) await reclaimDetached(tree.leader, tree.child);
     }
   });
 
@@ -880,18 +881,21 @@ describe("startup", () => {
     ].join("\n");
     // An untracked detached leader/child stands in for a startup tree a failed assertion would leak.
     const leader = spawn(process.execPath, ["-e", script], { detached: true, stdio: "ignore" });
-    let tree: SupervisedTree | undefined;
+    const leaderPid = leader.pid;
+    if (leaderPid === undefined) throw new Error("stand-in leader did not spawn");
+    let child: number | undefined;
     try {
       await waitForFile(marker);
-      tree = readTree(marker);
+      const tree = readTree(marker);
       expect(tree).toBeDefined();
+      child = tree!.child;
       let failure: unknown;
       try {
         try {
           // Stands in for the diagnostic/cause assertions that fail this regression.
           throw new Error("diagnostic assertion failed");
         } finally {
-          await reclaimDetached(tree!);
+          await reclaimDetached(tree!.leader, tree!.child);
         }
       } catch (cause) {
         failure = cause;
@@ -901,9 +905,46 @@ describe("startup", () => {
       expect(await pidGone(tree!.leader)).toBe(true);
       expect(await pidGone(tree!.child)).toBe(true);
     } finally {
-      if (tree !== undefined) await reclaimDetached(tree).catch(() => undefined);
-      leader.kill("SIGKILL");
+      // Registered from the known leader pid: the group is reclaimable even if the marker never came.
+      await reclaimDetached(leaderPid, child).catch(() => undefined);
     }
+  });
+
+  it("reclaims a stand-in group when the readiness marker never publishes", async () => {
+    const repo = makeRepo();
+    temp = repo;
+    const marker = join(repo.root, "delayed-marker");
+    const pids = join(repo.root, "stand-in-pids");
+    const script = [
+      'const { spawn } = require("node:child_process");',
+      'const { writeFileSync } = require("node:fs");',
+      'const child = spawn(process.execPath, ["-e", "process.on(\'SIGTERM\', () => undefined); setInterval(() => undefined, 1000)"], { stdio: "ignore" });',
+      'process.on("SIGTERM", () => undefined);',
+      `writeFileSync(${JSON.stringify(pids)}, \`\${process.pid} \${child.pid}\\n\`);`,
+      "setInterval(() => undefined, 1000);",
+    ].join("\n");
+    const leader = spawn(process.execPath, ["-e", script], { detached: true, stdio: "ignore" });
+    const leaderPid = leader.pid;
+    if (leaderPid === undefined) throw new Error("stand-in leader did not spawn");
+    let child: number | undefined;
+    try {
+      // The readiness marker never appears: the bounded wait fails while the group is live.
+      const failure = await waitForFile(marker, 400).then(
+        () => undefined,
+        (cause: unknown) => cause as Error,
+      );
+      expect(failure?.message).toContain("within 400 ms");
+      expect(() => process.kill(leaderPid, 0)).not.toThrow();
+      await waitForFile(pids, 2_000);
+      child = readTree(pids)?.child;
+      expect(child).toBeDefined();
+      expect(() => process.kill(child!, 0)).not.toThrow();
+    } finally {
+      // Registered from the leader pid alone, before any marker could be trusted.
+      await reclaimDetached(leaderPid, child);
+    }
+    expect(await pidGone(leaderPid)).toBe(true);
+    expect(await pidGone(child!)).toBe(true);
   });
 
   it("fails an unusable TMPDIR through DSH_ASSERT_FAILED with no lease DB, token or listener", async () => {
