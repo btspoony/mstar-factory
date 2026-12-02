@@ -97,24 +97,35 @@ async function publishedPids(path: string): Promise<{ readonly leader: number; r
 }
 
 /**
+ * Observes both outcomes at once: the returned promise never rejects, so a run that fails before
+ * readiness can never surface as an unhandled rejection while the wait is still pending.
+ */
+function settle<T>(
+  run: Promise<T>,
+): Promise<{ readonly ok: true; readonly value: T } | { readonly ok: false; readonly error: unknown }> {
+  return run.then(
+    (value) => ({ ok: true, value }),
+    (error: unknown) => ({ ok: false, error }),
+  );
+}
+
+/**
  * Waits for fake readiness; on failure, aborts and joins the supervised run before the original
- * readiness error escapes. The run's own rejection is observed here, so neither an unsettled run
- * nor an unhandled rejection can outlive the failure path.
+ * readiness error escapes. The run's settlement is observed from the moment this helper starts, so
+ * neither an early rejection nor an unsettled run can outlive the failure path, and the readiness
+ * error is the one that escapes.
  */
 async function awaitReadiness(
   run: Promise<unknown>,
   path: string,
   cancel?: AbortController,
 ): Promise<{ readonly leader: number; readonly child: number }> {
+  const settled = settle(run);
   try {
     return await publishedPids(path);
   } catch (error) {
     cancel?.abort();
-    try {
-      await run;
-    } catch {
-      // The readiness failure is the one that escapes; the run's rejection is already observed.
-    }
+    await settled;
     throw error;
   }
 }
@@ -341,9 +352,9 @@ describe("startup", () => {
         controller.signal,
       );
       const order: string[] = [];
-      const observed = run.then((outcome) => {
+      const observed = settle(run).then((result) => {
         order.push("settled");
-        return outcome;
+        return result;
       });
 
       const failure = await awaitReadiness(observed, brokenPids, controller).then(
@@ -357,7 +368,9 @@ describe("startup", () => {
       expect((failure as Error).message).toContain("no usable pids");
       expect(order).toEqual(["settled", "rejected"]);
 
-      const settled = await observed;
+      const settledRun = await observed;
+      if (!settledRun.ok) throw settledRun.error;
+      const settled = settledRun.value;
       expect(settled.ok).toBe(false);
       if (settled.ok) return;
       expect(settled.code).toBe("CANCELLED");
@@ -367,6 +380,29 @@ describe("startup", () => {
       expect(Number.isInteger(child) && (child ?? 0) > 0).toBe(true);
       expect(await awaitTreeGone(leader!, { timeoutMs: 2_000 })).toBe("gone");
       expect(await pidGone(child!)).toBe(true);
+
+      // An immediately rejected run is owned from helper start: the readiness error stays the one
+      // that escapes, and Node never sees an unhandled rejection while the wait is pending.
+      const unhandled: unknown[] = [];
+      const onUnhandled = (reason: unknown): void => {
+        unhandled.push(reason);
+      };
+      process.on("unhandledRejection", onUnhandled);
+      let early: unknown;
+      try {
+        const rejected = Promise.reject(new Error("early run rejection"));
+        early = await awaitReadiness(rejected, brokenPids, new AbortController()).then(
+          () => undefined,
+          (error: unknown) => error,
+        );
+        // Let Node run its unhandled-rejection checkpoint before deciding.
+        await new Promise((resolve) => setImmediate(resolve));
+      } finally {
+        process.off("unhandledRejection", onUnhandled);
+      }
+      expect(early).toBeInstanceOf(Error);
+      expect((early as Error).message).toContain("no usable pids");
+      expect(unhandled).toEqual([]);
     } finally {
       home.close();
     }
