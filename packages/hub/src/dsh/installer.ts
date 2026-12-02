@@ -42,6 +42,12 @@ export interface InstallRefusal {
   readonly cleanup?: readonly string[];
 }
 
+/** One owned path whose removal failed, with the actual filesystem cause. */
+export interface ResidueCleanupFailure {
+  readonly path: string;
+  readonly cause: string;
+}
+
 /** One supervised npm child: the exit, a bounded stderr, the reaped tree and the deadline flag. */
 export interface InstallOutcome {
   readonly exit: TreeExit;
@@ -112,16 +118,16 @@ export function npmCliPath(
 export function removeResidue(
   home: ManagedHome,
   remove: (path: string) => void = (path) => rmSync(path, { recursive: true, force: true }),
-): readonly string[] {
-  const residue: string[] = [];
+): readonly ResidueCleanupFailure[] {
+  const residue: ResidueCleanupFailure[] = [];
   for (const entry of readdirSync(home.identity.path, { withFileTypes: true })) {
     if (!entry.isDirectory() && !entry.isSymbolicLink()) continue;
     if (!entry.name.startsWith(STAGING_PREFIX) && !entry.name.startsWith(OLD_PREFIX)) continue;
     const path = join(home.identity.path, entry.name);
     try {
       remove(path);
-    } catch {
-      residue.push(path);
+    } catch (error) {
+      residue.push({ path, cause: error instanceof Error ? error.message : String(error) });
     }
   }
   return residue;
@@ -203,7 +209,11 @@ export async function stageRuntime(
   try {
     const residue = removeResidue(home, remove);
     if (residue.length > 0) {
-      return { ...refuse("DSH_INSTALL_FAILED", `initial residue removal failed: ${residue.join(", ")}`), cleanup: residue };
+      const detail = residue.map((failure) => `${failure.path} (${redact(failure.cause)})`).join(", ");
+      return {
+        ...refuse("DSH_INSTALL_FAILED", `initial residue removal failed: ${detail}`),
+        cleanup: residue.map((failure) => failure.path),
+      };
     }
     staging = join(home.identity.path, `${STAGING_PREFIX}${process.pid}`);
     mkdirSync(staging);

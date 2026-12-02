@@ -136,7 +136,7 @@ describe("removeResidue", () => {
       rmSync(path, { recursive: true, force: true });
     });
 
-    expect(residue).toEqual([failing]);
+    expect(residue).toEqual([{ path: failing, cause: "EBUSY: still mounted" }]);
     expect(existsSync(failing)).toBe(true);
     expect(existsSync(removed)).toBe(false);
   });
@@ -444,7 +444,7 @@ describe("stageRuntime", () => {
     expect(readFileSync(staging, "utf8")).toBe("foreign\n");
   });
 
-  it("classifies an initial residue-removal failure with the surviving path", async () => {
+  it("classifies an initial residue-removal failure with the surviving path and cause", async () => {
     const residuePath = join(managedHome().identity.path, `${STAGING_PREFIX}999`);
     mkdirSync(residuePath);
     const run: InstallRun = async () => {
@@ -454,7 +454,7 @@ describe("stageRuntime", () => {
     const result = await stageRuntime(managedHome(), {
       run,
       remove: () => {
-        throw new Error("EBUSY: still mounted");
+        throw new Error("EACCES: permission denied, rm");
       },
     });
 
@@ -463,6 +463,7 @@ describe("stageRuntime", () => {
     expect(result.code).toBe("DSH_INSTALL_FAILED");
     expect(result.cleanup).toEqual([residuePath]);
     expect(result.message).toContain(residuePath);
+    expect(result.message).toContain("EACCES");
     expect(existsSync(residuePath)).toBe(true);
     expect(existsSync(join(managedHome().identity.path, `${STAGING_PREFIX}${process.pid}`))).toBe(false);
   });
