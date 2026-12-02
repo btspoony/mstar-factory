@@ -153,22 +153,20 @@ export function containedDestinations(dshHome: string, ...paths: readonly string
 }
 
 /**
- * The guard's own mark inside the approved home. A removed directory's device and inode number can
- * be handed to its replacement, so the tuple alone cannot tell a re-created directory from the
- * approved one; a token only this guard wrote can.
+ * The filesystem identity of an approved home. Device and inode are reusable — the numbers of a
+ * removed directory can be handed to its replacement — while the creation time it was born with is
+ * not. Nothing here is written into the home: approval is read-only, so a replacement between
+ * approval and use cannot redirect a marker write either.
  */
-const HOME_TOKEN = ".guard-home-token";
-
-/** The approved root identity: canonical path, device/inode, and the token the guard wrote there. */
 export interface HomeIdentity {
   readonly path: string;
   readonly dev: number;
   readonly ino: number;
-  readonly token: string;
+  readonly birthtimeMs: number;
 }
 
-/** Canonical path plus the directory the OS currently reports there; unresolvable or non-directory is refused. */
-function statHome(path: string): Omit<HomeIdentity, "token"> {
+/** Captures a home's identity; an unresolvable or non-directory root is refused. */
+export function homeIdentity(path: string): HomeIdentity {
   let canonical: string;
   try {
     canonical = canonicalPath(path);
@@ -182,44 +180,27 @@ function statHome(path: string): Omit<HomeIdentity, "token"> {
     throw new TargetInvalidError(`TARGET_INVALID: HOME_CHANGED: ${causeOf(error)}`);
   }
   if (!stats.isDirectory()) throw new TargetInvalidError(`TARGET_INVALID: HOME_CHANGED: ${canonical} is not a directory`);
-  return { path: canonical, dev: stats.dev, ino: stats.ino };
-}
-
-/** Reads the home as it is now: a missing token is a home the guard did not approve. */
-function readHome(path: string): HomeIdentity {
-  const current = statHome(path);
-  let token: string;
-  try {
-    token = readFileSync(join(current.path, HOME_TOKEN), "utf8");
-  } catch {
-    throw new TargetInvalidError(`TARGET_INVALID: HOME_CHANGED: ${current.path}`);
-  }
-  return { ...current, token };
+  return { path: canonical, dev: stats.dev, ino: stats.ino, birthtimeMs: stats.birthtimeMs };
 }
 
 /**
- * Approves a home: canonical path, device/inode, and a fresh token written inside it. The token is
- * what a filesystem that reuses the freed device/inode cannot reproduce at the same pathname.
+ * All four fields must match, so a reused device/inode is still refused by the creation time. A
+ * filesystem that stores no creation time reports the same value for both directories and leaves
+ * this comparison at path/device/inode; the supported platforms (APFS, ext4/xfs via statx) store it.
  */
-export function homeIdentity(path: string): HomeIdentity {
-  const approved = statHome(path);
-  const token = randomBytes(32).toString("base64url");
-  try {
-    writeAtomic(approved.path, HOME_TOKEN, token);
-  } catch (error) {
-    throw new TargetInvalidError(`TARGET_INVALID: HOME_UNWRITABLE: ${causeOf(error)}`);
-  }
-  return { ...approved, token };
-}
-
 function sameHome(actual: HomeIdentity, expected: HomeIdentity): boolean {
-  return actual.path === expected.path && actual.dev === expected.dev && actual.ino === expected.ino && actual.token === expected.token;
+  return (
+    actual.path === expected.path &&
+    actual.dev === expected.dev &&
+    actual.ino === expected.ino &&
+    actual.birthtimeMs === expected.birthtimeMs
+  );
 }
 
 function verifyHome(approved: HomeIdentity): void {
   let current: HomeIdentity;
   try {
-    current = readHome(approved.path);
+    current = homeIdentity(approved.path);
   } catch {
     throw new TargetInvalidError(`TARGET_INVALID: HOME_CHANGED: ${approved.path}`);
   }
@@ -233,7 +214,7 @@ function verifyHome(approved: HomeIdentity): void {
  */
 export async function materializeConsoleProfile(dshHome: string, approved: HomeIdentity): Promise<void> {
   verifyHome(approved);
-  const requested = readHome(dshHome);
+  const requested = homeIdentity(dshHome);
   if (!sameHome(requested, approved)) {
     throw new TargetInvalidError(`TARGET_INVALID: HOME_CHANGED: ${dshHome}`);
   }

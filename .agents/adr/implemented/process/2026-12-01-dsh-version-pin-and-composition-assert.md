@@ -18,7 +18,7 @@ Phase 0 runs with an explicit executable and an isolated `DSH_HOME`. It checks t
 
 `hub dsh assert` and the guard API compare the selected executable's exact version, load and validate the committed generation, then dump and compare each requested profile. The headless snapshot keeps the L3 layer-1 rows absent and re-enables `agent-preset-registry`, `credentials`, `authorization`, and `deepseek-account`. The SDK snapshot closes the `sdk-app` additions row by row. The console snapshot requires exactly five enabled rows, including the loopback `webserver`, and no turn-capable row.
 
-A mismatch returns a structured violation and starts no later profile or turn. The current iteration ships the guard as a library plus CLI; Hub-start wiring, router demotion, onboarding installation, and the sign-in entry remain separate decisions.
+A mismatch returns a structured violation and starts no later profile or turn. The console home is approved by a read-only tuple — canonical path, device, inode and creation time — taken when the target is checked and rechecked before the copy and before generated writes. No marker is written into the home to prove the approval: the write would be redirectable by the replacement it is meant to detect. The current iteration ships the guard as a library plus CLI; Hub-start wiring, router demotion, onboarding installation, and the sign-in entry remain separate decisions.
 
 ## Alternatives considered
 
@@ -34,5 +34,6 @@ A mismatch returns a structured violation and starts no later profile or turn. T
 - Pinning blocks dsh security fixes until a deliberate re-pin. The pin, snapshots, fixture engine, and Node range move together; the snapshot diff is the review artifact.
 - Phase 0 proved `--dump-config` repeatable on alpha.3, so the semantic-triple fallback was not needed. A future version that is not stable stops Phase 0 and requires an ADR update rather than a silent fallback.
 - Measured behavior is local to macOS arm64 on the pinned version. Windows process-tree behavior is proven only by the `taskkill` argv seam, and live account/provider behavior remains unverified.
+- The home identity depends on the filesystem recording a directory's creation time, which APFS and ext4/xfs (statx) do. On a filesystem that reports none, the tuple degrades to canonical path, device and inode, and a reused inode can pass.
 - The pre-release line may move the `webServer` callback attachment again before rc. The console fixture's `engines.dsh` is pin-derived, so a mismatched plug-in is refused instead of half-working.
 - The guard's output is shape-redacted, not a general confidentiality boundary. Values that match no documented shape, binary output, and secrets split across independent chunks remain outside the guarantee.

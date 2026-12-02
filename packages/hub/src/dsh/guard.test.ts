@@ -473,14 +473,18 @@ describe("assertDsh", () => {
     expect(existsSync(join(home, "profiles"))).toBe(false);
   });
 
-  it("refuses a replacement the filesystem re-created with the approved device and inode", async () => {
+  it("refuses a replacement that keeps the approved device and inode but not its creation time", async () => {
     const home = directory("dsh-guard-");
     const canonicalHome = realpathSync(home);
     const approved = statSync(canonicalHome);
+    // Reads made after the replacement report the tuple a re-created directory carries on a
+    // filesystem that reused the freed inode: same device and inode, later creation time.
+    let replaced = false;
     const run: RunDsh = async (stage) => {
       if (stage === "version") {
         rmSync(home, { recursive: true, force: true });
         mkdirSync(home);
+        replaced = true;
         return `${DSH_PIN.version}\n`;
       }
       return JSON.stringify(committedTree("console"));
@@ -489,14 +493,18 @@ describe("assertDsh", () => {
     vi.resetModules();
     vi.doMock("node:fs", async (importOriginal) => {
       const actual = await importOriginal<typeof import("node:fs")>();
-      // The CI filesystem hands the re-created directory the freed inode number, so the approved
-      // path/device/inode tuple still matches: this is the identity the guard must defeat.
       const stat = ((path: string, options?: unknown) => {
         const stats = actual.statSync(path, options as never) as Stats;
-        if (path !== canonicalHome) return stats;
+        if (path !== canonicalHome || !replaced) return stats;
         return new Proxy(stats, {
           get: (target, property, receiver) =>
-            property === "dev" ? approved.dev : property === "ino" ? approved.ino : Reflect.get(target, property, receiver),
+            property === "dev"
+              ? approved.dev
+              : property === "ino"
+                ? approved.ino
+                : property === "birthtimeMs"
+                  ? approved.birthtimeMs + 1
+                  : Reflect.get(target, property, receiver),
         });
       }) as unknown as typeof actual.statSync;
       return { ...actual, statSync: stat };
@@ -514,6 +522,7 @@ describe("assertDsh", () => {
           message: expect.stringContaining("HOME_CHANGED"),
         },
       ]);
+      expect(existsSync(join(home, "profiles"))).toBe(false);
     } finally {
       vi.doUnmock("node:fs");
       vi.resetModules();

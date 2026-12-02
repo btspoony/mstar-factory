@@ -1,4 +1,4 @@
-import { existsSync, realpathSync, statSync } from "node:fs";
+import { existsSync, realpathSync, statSync, type Stats } from "node:fs";
 import { isAbsolute, join, sep } from "node:path";
 import { compareSnapshot } from "./compare.ts";
 import { checkContract, contractsFor } from "./contract.ts";
@@ -9,7 +9,6 @@ import {
   accountHome,
   containedDestinations,
   dumpArgs,
-  homeIdentity,
   loadGeneration,
   materializeConsoleProfile,
   SnapshotGenerationError,
@@ -338,13 +337,16 @@ export function checkTarget(
 
   let executable: string;
   let dshHome: string;
+  let homeStats: Stats;
   try {
     if (!existsSync(target.executable)) throw new Error(`executable ${target.executable} does not exist`);
-    if (!existsSync(target.dshHome) || !statSync(target.dshHome).isDirectory()) {
-      throw new Error(`dsh home ${target.dshHome} is not a directory`);
-    }
+    if (!existsSync(target.dshHome)) throw new Error(`dsh home ${target.dshHome} is not a directory`);
     executable = realpathSync(target.executable);
     dshHome = realpathSync(target.dshHome);
+    // One resolution, and the tuple it produced is the approval: resolving the pathname again could
+    // follow a replacement into the real home.
+    homeStats = statSync(dshHome);
+    if (!homeStats.isDirectory()) throw new Error(`dsh home ${target.dshHome} is not a directory`);
   } catch (error) {
     // Without canonical paths isolation cannot be established, so there is no lexical fallback.
     return refuse(error instanceof Error ? error.message : String(error));
@@ -372,20 +374,10 @@ export function checkTarget(
       return refuse(`PROFILE_DESTINATION_OUTSIDE_HOME: ${destination.path} resolves to ${destination.canonical}`);
     }
   }
-  let approvedHome: HomeIdentity;
-  try {
-    approvedHome = homeIdentity(dshHome);
-  } catch (error) {
-    // The identity error already carries its code; `refuse` would prefix it twice.
-    return {
-      ok: false,
-      violation: { kind: "launch", stage: "version", code: "TARGET_INVALID", message: error instanceof Error ? error.message : String(error) },
-    };
-  }
   return {
     ok: true,
     target: { executable, dshHome, ...(target.node === undefined ? {} : { node: target.node }) },
-    approvedHome,
+    approvedHome: { path: dshHome, dev: homeStats.dev, ino: homeStats.ino, birthtimeMs: homeStats.birthtimeMs },
   };
 }
 
