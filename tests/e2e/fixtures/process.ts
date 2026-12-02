@@ -440,8 +440,9 @@ export async function runServeToExit(
 
 /**
  * Writes `<dshHome>/runtime/node_modules/@deepseek-ai/dsh/lib/bin.js`: `--version` prints
- * `DSH_PIN.version`, `--dump-config` exits `dumpExit`, and `hang` makes it ignore SIGTERM after
- * printing its pid, so only the supervisor's SIGKILL leaves the group.
+ * `DSH_PIN.version`, `--dump-config` exits `dumpExit`, and `hang` starts a same-group child and
+ * ignores SIGTERM on both, publishing `<leader> <child>` on stderr and — when `FAKE_PID_FILE` is
+ * set — in that file before hanging.
  */
 export function writeFakeRuntime(
   dshHome: string,
@@ -449,16 +450,26 @@ export function writeFakeRuntime(
 ): string {
   const executable = join(dshHome, "runtime", "node_modules", "@deepseek-ai", "dsh", "lib", "bin.js");
   mkdirSync(dirname(executable), { recursive: true });
-  const dump =
-    behaviour.hang === true
-      ? 'process.stderr.write(String(process.pid) + "\\n"); process.on("SIGTERM", () => undefined); setInterval(() => undefined, 1000);'
-      : `process.exit(${behaviour.dumpExit});`;
+  // No package.json sits above the runtime path, so Node loads this file as CommonJS.
+  const hold = ['  process.on("SIGTERM", () => undefined);', "  setInterval(() => undefined, 1000);"];
+  const hang = [
+    '  const { spawn } = require("node:child_process");',
+    '  const child = spawn(process.execPath, [__filename, "--hold"], { stdio: "ignore" });',
+    "  const line = `${process.pid} ${String(child.pid)}\\n`;",
+    "  process.stderr.write(line);",
+    "  const pidFile = process.env.FAKE_PID_FILE;",
+    '  if (pidFile !== undefined) require("node:fs").writeFileSync(pidFile, line);',
+    ...hold,
+  ];
+  const dump = behaviour.hang === true ? hang : [`  process.exit(${behaviour.dumpExit});`];
   const script = [
     "const args = process.argv.slice(2);",
-    'if (args.includes("--version")) {',
+    'if (args.includes("--hold")) {',
+    ...hold,
+    '} else if (args.includes("--version")) {',
     `  process.stdout.write(${JSON.stringify(`${DSH_PIN.version}\n`)});`,
     '} else if (args.includes("--dump-config")) {',
-    `  ${dump}`,
+    ...dump,
     "} else {",
     "  process.exit(2);",
     "}",

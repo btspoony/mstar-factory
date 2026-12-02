@@ -1,4 +1,4 @@
-import { chmodSync, closeSync, mkdirSync, openSync, readdirSync, readSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, closeSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, statSync, writeFileSync } from "node:fs";
 import { connect, createServer } from "node:net";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -61,6 +61,56 @@ function managedHome(root: string, stateDir: string): ManagedHome {
   const resolved = resolveManagedHome(path, stateDir);
   if (!resolved.ok) throw new Error(resolved.message);
   return openManagedHome(resolved);
+}
+
+/**
+ * The leader and same-group child pids the hanging fake publishes once the child exists. A missing,
+ * empty or non-positive pair never satisfies the proof: the wait fails after its bound instead.
+ */
+async function publishedPids(path: string): Promise<{ readonly leader: number; readonly child: number }> {
+  const deadline = Date.now() + 2_000;
+  for (;;) {
+    let content: string | undefined;
+    try {
+      content = readFileSync(path, "utf8");
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    }
+    if (content !== undefined) {
+      const fields = content.trim().split(/\s+/);
+      const leader = Number(fields[0]);
+      const child = Number(fields[1]);
+      if (
+        fields.length === 2 &&
+        Number.isInteger(leader) &&
+        leader > 0 &&
+        Number.isInteger(child) &&
+        child > 0
+      ) {
+        return { leader, child };
+      }
+    }
+    if (Date.now() >= deadline) throw new Error(`the fake runtime published no usable pids at ${path}`);
+    await new Promise((settle) => setTimeout(settle, 20));
+  }
+}
+
+/**
+ * Bounded proof a plain pid left the process table. `treeState` probes a process group, so it would
+ * report a non-leader child's pid as `gone` without ever touching that process.
+ */
+async function pidGone(pid: number): Promise<boolean> {
+  const deadline = Date.now() + 2_000;
+  for (;;) {
+    try {
+      process.kill(pid, 0);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ESRCH") return true;
+      throw error;
+    }
+    if (Date.now() >= deadline) return false;
+    await new Promise((settle) => setTimeout(settle, 20));
+  }
 }
 
 describe("startup", () => {
@@ -208,27 +258,48 @@ describe("startup", () => {
       writeFakeRuntime(home.identity.path, { dumpExit: 0, hang: true });
       const runner = createRunner({ home, executable: runtimeExecutable(home) });
 
+      // The fake publishes both pids only after its same-group child exists, so the timeout starts
+      // against a live leader+child pair and a leader-only kill is detected by the child probe.
+      const timeoutPids = join(home.identity.path, "fake-pids-timeout");
       const started = Date.now();
-      const timedOut = await runner.run({ args: ["--dump-config"], deadlineMs: 1_000 });
+      const timeoutRun = runner.run({
+        args: ["--dump-config"],
+        deadlineMs: 1_000,
+        env: { FAKE_PID_FILE: timeoutPids },
+      });
+      const timedOutPids = await publishedPids(timeoutPids);
+      const timedOut = await timeoutRun;
       expect(Date.now() - started).toBeLessThan(3_000);
       expect(timedOut.ok).toBe(false);
       if (timedOut.ok) return;
       expect(timedOut.code).toBe("TIMEOUT");
-      // The fake prints its own pid before hanging; the supervisor's SIGKILL must be what removes it.
-      const timeoutPid = Number(timedOut.stderr.trim().split("\n")[0]);
-      expect(Number.isInteger(timeoutPid)).toBe(true);
-      expect(await awaitTreeGone(timeoutPid, { timeoutMs: 2_000 })).toBe("gone");
+      // The collected stderr ties the captured pids to this run, not to a stale file.
+      expect(timedOut.stderr).toContain(`${timedOutPids.leader} ${timedOutPids.child}`);
+      expect(await awaitTreeGone(timedOutPids.leader, { timeoutMs: 2_000 })).toBe("gone");
+      expect(await pidGone(timedOutPids.child)).toBe(true);
 
-      const cancelled = await runner.run(
-        { args: ["--dump-config"], deadlineMs: 60_000 },
-        AbortSignal.timeout(300),
+      // Cancellation is synchronized the same way: the abort lands only after the leader and its
+      // same-group child are both observed, so a pre-spawn abort can no longer pass the proof.
+      const cancelPidsPath = join(home.identity.path, "fake-pids-cancel");
+      const controller = new AbortController();
+      const cancelRun = runner.run(
+        { args: ["--dump-config"], deadlineMs: 60_000, env: { FAKE_PID_FILE: cancelPidsPath } },
+        controller.signal,
       );
-      expect(cancelled.ok).toBe(false);
-      if (cancelled.ok) return;
-      expect(cancelled.code).toBe("CANCELLED");
-      const cancelPid = Number(cancelled.stderr.trim().split("\n")[0]);
-      expect(Number.isInteger(cancelPid)).toBe(true);
-      expect(await awaitTreeGone(cancelPid, { timeoutMs: 2_000 })).toBe("gone");
+      try {
+        const cancelledPids = await publishedPids(cancelPidsPath);
+        controller.abort();
+        const cancelled = await cancelRun;
+        expect(cancelled.ok).toBe(false);
+        if (cancelled.ok) return;
+        expect(cancelled.code).toBe("CANCELLED");
+        expect(cancelled.stderr).toContain(`${cancelledPids.leader} ${cancelledPids.child}`);
+        expect(await awaitTreeGone(cancelledPids.leader, { timeoutMs: 2_000 })).toBe("gone");
+        expect(await pidGone(cancelledPids.child)).toBe(true);
+      } finally {
+        // A readiness failure must still not leave the 60 s run alive after the test.
+        controller.abort();
+      }
     } finally {
       home.close();
     }
