@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { cpSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import * as os from "node:os";
 import { basename, dirname, join, parse, resolve } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -13,6 +13,7 @@ import {
   evidenceLockPath,
   hasParentSegment,
   homeIdentity,
+  HomeOpenError,
   materializeConsoleProfile,
   resolveEvidenceDir,
   TargetInvalidError,
@@ -1585,6 +1586,31 @@ describe("publishCandidate candidate validation", () => {
 
     expect(result).toEqual({ ok: true });
     expect(reads.sort()).toEqual(fourNames);
+  });
+});
+
+describe("openHome", () => {
+  it("keeps an ordinary descriptor-open failure's cause", () => {
+    if (typeof process.getuid === "function" && process.getuid() === 0) return;
+    const dir = mkdtempSync(join(os.tmpdir(), "dsh-open-"));
+    try {
+      const approved = homeIdentity(dir);
+      chmodSync(dir, 0o000);
+
+      let thrown: unknown;
+      try {
+        openHome(approved);
+      } catch (error) {
+        thrown = error;
+      }
+      expect(thrown).toBeInstanceOf(HomeOpenError);
+      expect(thrown).toBeInstanceOf(TargetInvalidError);
+      expect((thrown as HomeOpenError).cause).toMatchObject({ code: "EACCES" });
+      expect((thrown as Error).message).toContain("HOME_UNWRITABLE");
+    } finally {
+      chmodSync(dir, 0o700);
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
 

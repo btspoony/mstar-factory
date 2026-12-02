@@ -1,10 +1,12 @@
-import { closeSync, fchmodSync, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, opendirSync, readSync, realpathSync, renameSync, rmSync, statSync, writeFileSync, type Stats } from "node:fs";
+import { randomBytes } from "node:crypto";
+import { closeSync, fchmodSync, fstatSync, linkSync, lstatSync, mkdirSync, mkdtempSync, openSync, opendirSync, readSync, realpathSync, renameSync, rmSync, statSync, writeFileSync, type Stats } from "node:fs";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import {
   accountHome,
   canonicalPath,
   containedDestinations,
   hasParentSegment,
+  HomeOpenError,
   homeIdentity,
   openHome,
   TargetInvalidError,
@@ -252,11 +254,14 @@ export function resolveManagedHome(
 export class ManagedHomeError extends Error {
   // A field, not a parameter property: `node cli.ts` imports this graph under strip-only type stripping.
   readonly code: ManagedHomeCode;
+  /** Cleanup failures and the paths they left behind, when a failure handler could not finish. */
+  readonly cleanup?: readonly string[];
 
-  constructor(code: ManagedHomeCode, message: string) {
+  constructor(code: ManagedHomeCode, message: string, cleanup?: readonly string[]) {
     super(message);
     this.name = "ManagedHomeError";
     this.code = code;
+    if (cleanup !== undefined && cleanup.length > 0) this.cleanup = cleanup;
   }
 }
 
@@ -275,6 +280,8 @@ export interface ManagedHomeSeams {
   readonly open?: (approved: HomeIdentity) => HomeHandle;
   /** The seam a test uses to replace the canonical path right after the staging rename. */
   readonly rename?: (from: string, to: string) => void;
+  /** The seam a test uses to fail the atomic marker publication; production is `linkSync`. */
+  readonly link?: (from: string, to: string) => void;
 }
 
 function changed(path: string): ManagedHomeError {
@@ -293,6 +300,45 @@ function notManaged(path: string): ManagedHomeError {
   return new ManagedHomeError("DSH_HOME_NOT_MANAGED", `DSH_HOME_NOT_MANAGED: ${path} carries no valid ${MANAGED_HOME_MARKER}`);
 }
 
+/** Runs one cleanup step, recording its failure and residue instead of masking the classified error. */
+function cleanupStep(notes: string[], action: () => void, residue: string): void {
+  try {
+    action();
+  } catch (error) {
+    notes.push(`${residue}: ${causeOf(error)}`);
+  }
+}
+
+function withCleanup(error: ManagedHomeError, notes: readonly string[]): ManagedHomeError {
+  const cleanup = [...(error.cleanup ?? []), ...notes];
+  return cleanup.length === 0 ? error : new ManagedHomeError(error.code, error.message, cleanup);
+}
+
+/**
+ * Publishes the ownership marker as complete bytes: an operation-owned temporary file, then one
+ * atomic hard link. The final name never holds partial bytes and is never replaced.
+ */
+function publishMarker(path: string, seams: ManagedHomeSeams): void {
+  const marker = join(path, MANAGED_HOME_MARKER);
+  const temporary = join(path, `${MANAGED_HOME_MARKER}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`);
+  let classified: ManagedHomeError | undefined;
+  try {
+    writeFileSync(temporary, MANAGED_HOME_MARKER_TEXT, { flag: "wx", mode: 0o600 });
+    (seams.link ?? linkSync)(temporary, marker);
+  } catch (error) {
+    classified = codeOf(error) === "EEXIST" ? notManaged(path) : unwritable(path, error);
+  }
+  const notes: string[] = [];
+  cleanupStep(notes, () => rmSync(temporary, { force: true }), temporary);
+  if (classified !== undefined) throw withCleanup(classified, notes);
+  if (notes.length > 0) {
+    throw withCleanup(
+      new ManagedHomeError("DSH_HOME_UNWRITABLE", `DSH_HOME_UNWRITABLE: ${path}: the temporary marker could not be removed`),
+      notes,
+    );
+  }
+}
+
 /** Whether the canonical spelling already names an entry; used only to refuse, never as ownership proof. */
 function entryAt(path: string): boolean {
   try {
@@ -309,26 +355,33 @@ function entryAt(path: string): boolean {
  * so the approved identity is the one this call created, not whatever later occupies the spelling.
  */
 function createHome(path: string, seams: ManagedHomeSeams): { readonly identity: HomeIdentity; readonly handle: HomeHandle } {
-  let staging: string | undefined;
-  let pinned: HomeHandle;
+  let staging: string;
   try {
     mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
     staging = mkdtempSync(join(dirname(path), ".mstar-home-"));
+  } catch (error) {
+    throw unwritable(path, error);
+  }
+
+  let pinned: HomeHandle;
+  try {
     if (entryAt(path)) throw changed(path);
     pinned = openHome(homeIdentity(staging));
   } catch (error) {
-    if (staging !== undefined) rmSync(staging, { recursive: true, force: true });
-    throw error instanceof ManagedHomeError ? error : unwritable(path, error);
+    const notes: string[] = [];
+    cleanupStep(notes, () => rmSync(staging, { recursive: true, force: true }), staging);
+    throw withCleanup(error instanceof ManagedHomeError ? error : unwritable(path, error), notes);
   }
 
   try {
     (seams.rename ?? renameSync)(staging, path);
   } catch (error) {
-    pinned.close();
-    rmSync(staging, { recursive: true, force: true });
+    const notes: string[] = [];
+    cleanupStep(notes, () => pinned.close(), path);
+    cleanupStep(notes, () => rmSync(staging, { recursive: true, force: true }), staging);
     const code = codeOf(error);
-    if (code === "EEXIST" || code === "ENOTEMPTY" || code === "ENOTDIR") throw changed(path);
-    throw unwritable(path, error);
+    const classified = code === "EEXIST" || code === "ENOTEMPTY" || code === "ENOTDIR" ? changed(path) : unwritable(path, error);
+    throw withCleanup(classified, notes);
   }
 
   const identity: HomeIdentity = { path, dev: pinned.identity.dev, ino: pinned.identity.ino };
@@ -341,7 +394,9 @@ function openApproved(identity: HomeIdentity, seams: ManagedHomeSeams): HomeHand
   try {
     handle = (seams.open ?? openHome)(identity);
   } catch (error) {
-    throw error instanceof TargetInvalidError ? changed(identity.path) : unwritable(identity.path, error);
+    if (error instanceof HomeOpenError) throw unwritable(identity.path, error.cause ?? error);
+    if (error instanceof TargetInvalidError) throw changed(identity.path);
+    throw unwritable(identity.path, error);
   }
   try {
     const stats = fstatSync(handle.fd);
@@ -414,20 +469,16 @@ export function openManagedHome(resolved: ManagedHomeResolution, seams: ManagedH
     } catch (error) {
       throw unwritable(path, error);
     }
-    if (writeMarker) {
-      try {
-        writeFileSync(join(path, MANAGED_HOME_MARKER), MANAGED_HOME_MARKER_TEXT, { flag: "wx", mode: 0o600 });
-      } catch (error) {
-        throw unwritable(path, error);
-      }
-    }
+    if (writeMarker) publishMarker(path, seams);
     verifyHomePath(approved);
     const stats = fstatSync(handle.fd);
     if (stats.dev !== approved.dev || stats.ino !== approved.ino) throw changed(path);
   } catch (error) {
-    handle.close();
-    if (error instanceof ManagedHomeError) throw error;
-    throw error instanceof TargetInvalidError ? changed(path) : unwritable(path, error);
+    const notes: string[] = [];
+    cleanupStep(notes, () => handle.close(), path);
+    const classified =
+      error instanceof ManagedHomeError ? error : error instanceof TargetInvalidError ? changed(path) : unwritable(path, error);
+    throw withCleanup(classified, notes);
   }
 
   openedResolutions.set(resolved, approved);

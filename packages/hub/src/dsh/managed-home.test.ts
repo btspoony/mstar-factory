@@ -18,7 +18,7 @@ import {
 import * as os from "node:os";
 import { basename, dirname, join, parse } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { accountHome, openHome, type HomeHandle } from "./snapshot.ts";
+import { accountHome, HomeOpenError, openHome, type HomeHandle } from "./snapshot.ts";
 import {
   MANAGED_HOME_MARKER,
   MANAGED_HOME_MARKER_TEXT,
@@ -191,13 +191,13 @@ describe("resolveManagedHome acceptance", () => {
 });
 
 /** Both the error class and its code are the contract callers branch on. */
-function expectCode(run: () => unknown, code: ManagedHomeCode): void {
+function expectCode(run: () => unknown, code: ManagedHomeCode): ManagedHomeError {
   try {
     run();
   } catch (error) {
     expect(error).toBeInstanceOf(ManagedHomeError);
     expect((error as ManagedHomeError).code).toBe(code);
-    return;
+    return error as ManagedHomeError;
   }
   throw new Error(`expected ${code}, the call returned`);
 }
@@ -408,6 +408,112 @@ describe("openManagedHome", () => {
       "DSH_HOME_CHANGED",
     );
     expect(existsSync(dir)).toBe(false);
+  });
+
+  it("reports a rename that loses to a foreign entry as changed", () => {
+    const resolution = resolved("home");
+
+    expectCode(
+      () =>
+        openManagedHome(resolution, {
+          rename: () => {
+            throw Object.assign(new Error("rename refused"), { code: "ENOTEMPTY" });
+          },
+        }),
+      "DSH_HOME_CHANGED",
+    );
+    expect(existsSync(resolution.path)).toBe(false);
+  });
+
+  it("reports an ordinary rename failure as unwritable", () => {
+    const resolution = resolved("home");
+    const failure = expectCode(
+      () =>
+        openManagedHome(resolution, {
+          rename: () => {
+            throw Object.assign(new Error("rename refused"), { code: "EACCES" });
+          },
+        }),
+      "DSH_HOME_UNWRITABLE",
+    );
+    expect(failure.cleanup).toBeUndefined();
+  });
+
+  it("reports a descriptor-open failure on a stable home as unwritable", () => {
+    const dir = join(base, "owned");
+    mkdirSync(dir);
+    writeFileSync(join(dir, MANAGED_HOME_MARKER), MANAGED_HOME_MARKER_TEXT);
+    const resolution = resolved("owned");
+
+    const failure = expectCode(
+      () =>
+        openManagedHome(resolution, {
+          open: (approved) => {
+            throw new HomeOpenError(approved.path, Object.assign(new Error("EMFILE: too many open files"), { code: "EMFILE" }));
+          },
+        }),
+      "DSH_HOME_UNWRITABLE",
+    );
+    expect(failure.message).toContain("EMFILE");
+  });
+
+  it("reports an unreadable stable home as unwritable, not changed", () => {
+    if (typeof process.getuid === "function" && process.getuid() === 0) return;
+    const dir = join(base, "owned");
+    mkdirSync(dir);
+    writeFileSync(join(dir, MANAGED_HOME_MARKER), MANAGED_HOME_MARKER_TEXT);
+    const resolution = resolved("owned");
+    chmodSync(dir, 0o000);
+    try {
+      const failure = expectCode(() => openManagedHome(resolution), "DSH_HOME_UNWRITABLE");
+      expect(failure.message).toContain("EACCES");
+    } finally {
+      chmodSync(dir, 0o700);
+    }
+  });
+
+  it("leaves no final marker when publication fails and a fresh retry succeeds", () => {
+    const resolution = resolved("home");
+
+    expectCode(
+      () =>
+        openManagedHome(resolution, {
+          link: () => {
+            throw Object.assign(new Error("publication refused"), { code: "EIO" });
+          },
+        }),
+      "DSH_HOME_UNWRITABLE",
+    );
+    expect(existsSync(join(resolution.path, MANAGED_HOME_MARKER))).toBe(false);
+    expect(readdirSync(resolution.path)).toEqual([]);
+
+    const home = openManagedHome(resolved("home"));
+    try {
+      expect(readFileSync(join(resolution.path, MANAGED_HOME_MARKER), "utf8")).toBe(MANAGED_HOME_MARKER_TEXT);
+    } finally {
+      home.close();
+    }
+  });
+
+  it("discloses temporary-marker residue when cleanup fails", () => {
+    const resolution = resolved("home");
+    let failure: ManagedHomeError | undefined;
+    try {
+      failure = expectCode(
+        () =>
+          openManagedHome(resolution, {
+            link: (from) => {
+              chmodSync(dirname(from), 0o500);
+              throw Object.assign(new Error("publication refused"), { code: "EIO" });
+            },
+          }),
+        "DSH_HOME_UNWRITABLE",
+      );
+      expect(failure.cleanup?.[0]).toContain(MANAGED_HOME_MARKER);
+      expect(readdirSync(resolution.path).some((name) => name.endsWith(".tmp"))).toBe(true);
+    } finally {
+      chmodSync(resolution.path, 0o700);
+    }
   });
 
   it("verify() refuses a path that no longer names the bound directory", () => {

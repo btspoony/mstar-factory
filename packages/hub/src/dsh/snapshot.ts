@@ -62,6 +62,18 @@ export class TargetInvalidError extends Error {
   }
 }
 
+/**
+ * An ordinary descriptor-open failure on an approved directory. Extends `TargetInvalidError` so the
+ * guard's outward `TARGET_INVALID` shape is unchanged, while `cause` survives for the managed caller.
+ */
+export class HomeOpenError extends TargetInvalidError {
+  constructor(path: string, cause: unknown) {
+    super(`TARGET_INVALID: HOME_UNWRITABLE: ${path}: ${causeOf(cause)}`);
+    this.name = "HomeOpenError";
+    this.cause = cause;
+  }
+}
+
 /** The stable account home: the user database, never the process-local `HOME`. */
 export function accountHome(): string {
   let home: string;
@@ -233,8 +245,8 @@ export function openHome(approved: HomeIdentity): HomeHandle {
   let fd: number;
   try {
     fd = openSync(approved.path, HOME_OPEN_FLAGS);
-  } catch {
-    throw new TargetInvalidError(`TARGET_INVALID: HOME_CHANGED: ${approved.path}`);
+  } catch (error) {
+    throw new HomeOpenError(approved.path, error);
   }
   try {
     const stats = fstatSync(fd);
