@@ -262,22 +262,41 @@ export async function runCli(
     deadline = setTimeout(() => settle("timeout"), options.timeoutMs ?? CLI_TIMEOUT_MS);
   });
 
-  /** `kill(pid, 0)` is only a liveness probe: it cannot disturb a process the test did not start. */
-  const alive = (target: number): boolean => {
-    try {
-      process.kill(target, 0);
-      return true;
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "ESRCH") return false;
-      throw error;
-    }
-  };
-
-  /** Kills and joins a detached tree the Hub could not cancel, and reports the disposition. */
+  /** Kills and joins a detached tree the Hub could not cancel; reports, never throws. */
   const reclaimTree = async (): Promise<string[]> => {
-    const tree = options.supervisedTree?.();
-    if (tree === undefined || (!alive(tree.leader) && !alive(tree.child))) return [];
+    // A caller that supplies no reader makes no claim about a supervised tree.
+    if (options.supervisedTree === undefined) return [];
     const notes: string[] = [];
+    const unconfirmed = (reason: string): string[] => [
+      `supervised tree identity unavailable: ${reason}; disposition unconfirmed`,
+    ];
+    let tree: SupervisedTree | undefined;
+    try {
+      tree = options.supervisedTree();
+    } catch (error) {
+      // The readiness error remains the primary failure; the identity read reports beside it.
+      return unconfirmed(error instanceof Error ? error.message : String(error));
+    }
+    if (tree === undefined) return unconfirmed("no pid marker");
+
+    const probeNotes = new Set<number>();
+    /** `kill(pid, 0)` is only a liveness probe; anything but ESRCH is unconfirmed, never fatal. */
+    const gone = (target: number): boolean => {
+      try {
+        process.kill(target, 0);
+        return false;
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "ESRCH") return true;
+        if (!probeNotes.has(target)) {
+          probeNotes.add(target);
+          const detail = error instanceof Error ? error.message : String(error);
+          notes.push(`liveness probe for ${target} failed: ${detail}; disposition unconfirmed`);
+        }
+        return false;
+      }
+    };
+    if (gone(tree.leader) && gone(tree.child)) return notes;
+
     const signal = (target: number, label: string): void => {
       try {
         process.kill(target, "SIGKILL");
@@ -293,15 +312,17 @@ export async function runCli(
     signal(-tree.leader, "group");
     signal(tree.child, "child");
     const joinDeadline = Date.now() + 2_000;
-    while (alive(tree.leader) || alive(tree.child)) {
+    for (;;) {
+      if (gone(tree.leader) && gone(tree.child)) {
+        notes.push(`supervised tree ${tree.leader} killed directly after the Hub failed to cancel`);
+        return notes;
+      }
       if (Date.now() >= joinDeadline) {
-        notes.push(`supervised tree ${tree.leader} still running: ${tree.leader}, ${tree.child}`);
+        notes.push(`supervised tree ${tree.leader} still running or unconfirmed: ${tree.leader}, ${tree.child}`);
         return notes;
       }
       await new Promise((settle) => setTimeout(settle, 20));
     }
-    notes.push(`supervised tree ${tree.leader} killed directly after the Hub failed to cancel`);
-    return notes;
   };
 
   /**

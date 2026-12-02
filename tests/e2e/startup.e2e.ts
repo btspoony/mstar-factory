@@ -140,20 +140,6 @@ async function waitForFile(path: string, timeoutMs = 10_000): Promise<void> {
   }
 }
 
-/** Bounded wait for a marker inside the installer's newest `.staging-*` candidate. */
-async function waitForStagingFile(dshHome: string, name: string): Promise<string> {
-  const deadline = Date.now() + 10_000;
-  for (;;) {
-    for (const entry of readdirSync(dshHome)) {
-      if (!entry.startsWith(".staging-")) continue;
-      const path = join(dshHome, entry, name);
-      if (existsSync(path)) return path;
-    }
-    if (Date.now() >= deadline) throw new Error(`expected ${name} in a staging candidate within 10 s`);
-    await new Promise((settle) => setTimeout(settle, 20));
-  }
-}
-
 /** The leader/child pair a hanging fake published, or undefined before the marker exists. */
 function readTree(path: string): SupervisedTree | undefined {
   if (!existsSync(path)) return undefined;
@@ -191,9 +177,10 @@ function fakeNpmInstall(root: string): { readonly node: string; readonly npmCli:
 }
 
 /**
- * The install stand-in: starts a same-group leader/child, publishes their pids into the staging
- * root (`HOME` is the staging root), and ignores SIGTERM so only the supervisor's SIGKILL group
- * termination ends it. It never contacts a registry.
+ * The install stand-in: starts a same-group leader/child, publishes their pids beside the staging
+ * root (`HOME` is the staging root, so its parent is the managed home) where cancellation cannot
+ * remove them, and ignores SIGTERM so only the supervisor's SIGKILL group termination ends it. It
+ * never contacts a registry.
  */
 const FAKE_NPM_SCRIPT = [
   'const { spawn } = require("node:child_process");',
@@ -201,7 +188,7 @@ const FAKE_NPM_SCRIPT = [
   'const { join } = require("node:path");',
   'const child = spawn(process.execPath, ["-e", "process.on(\'SIGTERM\', () => undefined); setInterval(() => undefined, 1000)"], { stdio: "ignore" });',
   'process.on("SIGTERM", () => undefined);',
-  'try { writeFileSync(join(process.env.HOME, "fake-npm-pids"), `${process.pid} ${String(child.pid)}\\n`); } catch {}',
+  'try { writeFileSync(join(process.env.HOME, "..", "fake-npm-pids"), `${process.pid} ${String(child.pid)}\\n`); } catch {}',
   "setInterval(() => undefined, 1000);",
   "",
 ].join("\n");
@@ -511,6 +498,7 @@ describe("startup", () => {
     home.close();
     const executable = writeFakeRuntime(dshHome, { dumpExit: 0, versionHang: true });
     const hang = join(dirname(executable), "hung");
+    const pids = join(dirname(executable), "hung.pids");
     // A dedicated TMPDIR makes "no validation home" checkable without touching the worker's temp dir.
     const assertTmp = join(repo.root, "assert-tmp");
     mkdirSync(assertTmp);
@@ -519,6 +507,7 @@ describe("startup", () => {
       dshHome,
       port: 0,
       env: { TMPDIR: assertTmp },
+      supervisedTree: () => readTree(pids),
       onSpawn: signalOnce(hang),
     });
 
@@ -564,6 +553,7 @@ describe("startup", () => {
     // `--version` satisfies the install probe; the guard's console stage hangs on `--dump-config`.
     const executable = writeFakeRuntime(dshHome, { dumpExit: 0, hang: true });
     const hang = join(dirname(executable), "hung");
+    const pids = join(dirname(executable), "hung.pids");
     const assertTmp = join(repo.root, "assert-tmp");
     mkdirSync(assertTmp);
 
@@ -571,6 +561,7 @@ describe("startup", () => {
       dshHome,
       port: 0,
       env: { TMPDIR: assertTmp },
+      supervisedTree: () => readTree(pids),
       onSpawn: signalOnce(hang),
     });
 
@@ -600,20 +591,22 @@ describe("startup", () => {
     home.close();
     // No published runtime: this exercises the staging npm path, not an existing-runtime probe.
     const { node } = fakeNpmInstall(repo.root);
+    const pids = join(dshHome, "fake-npm-pids");
     const assertTmp = join(repo.root, "assert-tmp");
     mkdirSync(assertTmp);
 
-    let pids: string | undefined;
+    let pidsText: string | undefined;
     const result = await runServeToExit(repo.stateDir, {
       dshHome,
       port: 0,
       env: { TMPDIR: assertTmp },
       interpreter: node,
+      supervisedTree: () => readTree(pids),
       onSpawn: async (child) => {
-        // The fake npm publishes its leader/child only once the install tree is in flight; the
-        // staging candidate (and this marker) is removed by the successful cancellation cleanup.
-        const marker = await waitForStagingFile(dshHome, "fake-npm-pids");
-        pids = readFileSync(marker, "utf8");
+        // The fake npm publishes its leader/child once the install tree is in flight. The marker
+        // lives beside the staging root, so a failed teardown can still identify the tree.
+        await waitForFile(pids);
+        pidsText = readFileSync(pids, "utf8");
         child.kill("SIGINT");
       },
     });
@@ -647,8 +640,8 @@ describe("startup", () => {
       expect(staging).toHaveLength(recovery.length);
     }
 
-    expect(pids).toBeDefined();
-    const [leader, child] = pids!.trim().split(/\s+/).map(Number);
+    expect(pidsText).toBeDefined();
+    const [leader, child] = pidsText!.trim().split(/\s+/).map(Number);
     expect(Number.isInteger(leader) && (leader ?? 0) > 0).toBe(true);
     expect(Number.isInteger(child) && (child ?? 0) > 0).toBe(true);
     expect(await awaitTreeGone(leader!, { timeoutMs: 2_000 })).toBe("gone");
@@ -733,6 +726,126 @@ describe("startup", () => {
     expect(await pidGone(tree!.child)).toBe(true);
     // The killed Hub never reached the lease DB or the token; its validation home dies with the temp root.
     expect(readdirSync(repo.stateDir)).toEqual([]);
+  });
+
+  it("kills and joins a detached install-probe tree when the Hub is force-killed", async () => {
+    const repo = makeRepo();
+    temp = repo;
+    const home = managedHome(repo.root, repo.stateDir);
+    const dshHome = home.identity.path;
+    home.close();
+    const executable = writeFakeRuntime(dshHome, { dumpExit: 0, versionHang: true });
+    const pids = join(dirname(executable), "hung.pids");
+    const assertTmp = join(repo.root, "assert-tmp");
+    mkdirSync(assertTmp);
+
+    let tree: SupervisedTree | undefined;
+    const failure = await runServeToExit(repo.stateDir, {
+      dshHome,
+      port: 0,
+      env: { TMPDIR: assertTmp },
+      supervisedTree: () => readTree(pids),
+      onSpawn: async (child) => {
+        await waitForFile(pids);
+        tree = readTree(pids);
+        expect(tree).toBeDefined();
+        child.kill("SIGKILL");
+        throw new Error("readiness failed after the Hub was force-killed during the install probe");
+      },
+    }).then(
+      () => undefined,
+      (cause: unknown) => cause as Error,
+    );
+
+    expect(failure?.message).toContain("force-killed during the install probe");
+    expect(failure?.message).toContain("killed directly after the Hub failed to cancel");
+    expect(await awaitTreeGone(tree!.leader, { timeoutMs: 2_000 })).toBe("gone");
+    expect(await pidGone(tree!.child)).toBe(true);
+    expect(readdirSync(repo.stateDir)).toEqual([]);
+  });
+
+  it("kills and joins a detached npm tree when the Hub is force-killed", async () => {
+    const repo = makeRepo();
+    temp = repo;
+    const home = managedHome(repo.root, repo.stateDir);
+    const dshHome = home.identity.path;
+    home.close();
+    const { node } = fakeNpmInstall(repo.root);
+    const pids = join(dshHome, "fake-npm-pids");
+    const assertTmp = join(repo.root, "assert-tmp");
+    mkdirSync(assertTmp);
+
+    let tree: SupervisedTree | undefined;
+    const failure = await runServeToExit(repo.stateDir, {
+      dshHome,
+      port: 0,
+      env: { TMPDIR: assertTmp },
+      interpreter: node,
+      supervisedTree: () => readTree(pids),
+      onSpawn: async (child) => {
+        await waitForFile(pids);
+        tree = readTree(pids);
+        expect(tree).toBeDefined();
+        child.kill("SIGKILL");
+        throw new Error("readiness failed after the Hub was force-killed during the first install");
+      },
+    }).then(
+      () => undefined,
+      (cause: unknown) => cause as Error,
+    );
+
+    expect(failure?.message).toContain("force-killed during the first install");
+    expect(failure?.message).toContain("killed directly after the Hub failed to cancel");
+    expect(await awaitTreeGone(tree!.leader, { timeoutMs: 2_000 })).toBe("gone");
+    expect(await pidGone(tree!.child)).toBe(true);
+    expect(readdirSync(repo.stateDir)).toEqual([]);
+  });
+
+  it("preserves the readiness error when the pid marker is unreadable", async () => {
+    const repo = makeRepo();
+    temp = repo;
+    const home = managedHome(repo.root, repo.stateDir);
+    const dshHome = home.identity.path;
+    home.close();
+    const executable = writeFakeRuntime(dshHome, { dumpExit: 0, hang: true });
+    const marker = join(dirname(executable), "hung");
+    // A directory at the pid path: the identity read fails instead of naming a tree.
+    const unreadable = join(dirname(executable), "hung.pids");
+    mkdirSync(unreadable);
+    const assertTmp = join(repo.root, "assert-tmp");
+    mkdirSync(assertTmp);
+
+    const readiness = new Error("readiness failed with an unreadable pid marker");
+    let tree: SupervisedTree | undefined;
+    const failure = await runServeToExit(repo.stateDir, {
+      dshHome,
+      port: 0,
+      env: { TMPDIR: assertTmp },
+      supervisedTree: () => readTree(unreadable),
+      onSpawn: async (child) => {
+        await waitForFile(marker);
+        tree = readTree(marker);
+        expect(tree).toBeDefined();
+        child.kill("SIGKILL");
+        throw readiness;
+      },
+    }).then(
+      () => undefined,
+      (cause: unknown) => cause as Error,
+    );
+
+    const message = failure?.message ?? "";
+    expect(message).toContain("readiness failed with an unreadable pid marker");
+    expect(message).toContain("identity unavailable");
+    expect(message).toContain("disposition unconfirmed");
+    // The original readiness error is preserved as the cause, not replaced by EISDIR.
+    expect((failure as Error).cause).toBe(readiness);
+    // No guessed reclaim: the tree is still live, so this case reclaims it explicitly.
+    expect(() => process.kill(tree!.leader, 0)).not.toThrow();
+    process.kill(-tree!.leader, "SIGKILL");
+    process.kill(tree!.child, "SIGKILL");
+    expect(await awaitTreeGone(tree!.leader, { timeoutMs: 2_000 })).toBe("gone");
+    expect(await pidGone(tree!.child)).toBe(true);
   });
 
   it("fails an unusable TMPDIR through DSH_ASSERT_FAILED with no lease DB, token or listener", async () => {
