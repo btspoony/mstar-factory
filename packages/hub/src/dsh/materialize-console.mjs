@@ -11,6 +11,7 @@
 import {
   closeSync,
   constants,
+  existsSync,
   fstatSync,
   lstatSync,
   mkdirSync,
@@ -20,6 +21,7 @@ import {
   realpathSync,
   renameSync,
   rmSync,
+  statSync,
   unlinkSync,
   writeFileSync,
 } from "node:fs";
@@ -27,6 +29,15 @@ import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 
 const [fixtureRoot, pin, device, inode, approvedPath] = process.argv.slice(2);
+/**
+ * Test-only rendezvous. Only with NODE_ENV=test and MSTAR_MATERIALIZE_HOOK set does the child pause
+ * after binding the approved directory and before the fixture copy, so a test can move that
+ * directory aside and install a replacement at the approved pathname. The guard never passes either
+ * value, so production cannot reach this path.
+ */
+const HOOK = process.env.NODE_ENV === "test" ? process.env.MSTAR_MATERIALIZE_HOOK : undefined;
+/** A paused child is a deadlock if the test dies: it refuses instead of waiting forever. */
+const HOOK_LIMIT_MS = 10_000;
 const LOCK = ".guard-materialize.lock";
 const PROFILE = join("profiles", "factory-console");
 /** The signin tree lives inside the profile tree but comes from its own fixture. */
@@ -57,7 +68,11 @@ function describe(error) {
 /** Opens one path without following a final symlink; POSIX flags, where a platform omits them the caller's checks hold. */
 const NOFOLLOW_READ = constants.O_RDONLY | (constants.O_DIRECTORY ?? 0) | (constants.O_NOFOLLOW ?? 0);
 
-/** The cwd is the bind: only the approved directory, under its approved canonical name, may receive these writes. */
+/**
+ * The cwd is the bind, and the approved name must still be that directory. The name check is a
+ * detection, not the write binding: the writes here are relative to the bound inode, so a rename
+ * moves the directory but cannot redirect them.
+ */
 function verifyBoundDirectory() {
   let fd;
   try {
@@ -72,14 +87,24 @@ function verifyBoundDirectory() {
   } finally {
     if (fd !== undefined) closeSync(fd);
   }
-  // A rename that keeps the inode moves the name this run was approved at; the path must still be it.
+  // The approved name must still resolve to the bound inode; a rename, an alias or a replacement
+  // at that name is HOME_CHANGED even before the next write.
+  let named;
+  try {
+    named = statSync(approvedPath);
+  } catch (error) {
+    refuse("HOME_CHANGED", `${approvedPath} cannot be stat'ed (${describe(error)})`);
+  }
+  if (!named.isDirectory() || named.dev !== Number(device) || named.ino !== Number(inode)) {
+    refuse("HOME_CHANGED", `${approvedPath} is no longer the bound directory`);
+  }
   let canonical;
   try {
-    canonical = realpathSync(".");
+    canonical = realpathSync(approvedPath);
   } catch (error) {
-    refuse("HOME_CHANGED", `. cannot be resolved (${describe(error)})`);
+    refuse("HOME_CHANGED", `${approvedPath} cannot be resolved (${describe(error)})`);
   }
-  if (canonical !== approvedPath) refuse("HOME_CHANGED", `. is ${canonical}, not ${approvedPath}`);
+  if (canonical !== approvedPath) refuse("HOME_CHANGED", `${approvedPath} resolves to ${canonical}`);
 }
 
 /** `absent`, `link`, `dir`, `file`, `other` — `lstat`, so a symlink is never mistaken for its target. */
@@ -217,10 +242,25 @@ function releaseLock(fd, owner) {
   closeSync(fd);
 }
 
+/** Signals one test hook point and blocks until the test releases it; a no-op outside NODE_ENV=test. */
+function hookPause(point) {
+  if (HOOK === undefined) return;
+  const marker = join(HOOK, point);
+  writeFileSync(marker, String(process.pid));
+  const resume = join(HOOK, `${point}.resume`);
+  const deadline = Date.now() + HOOK_LIMIT_MS;
+  while (!existsSync(resume)) {
+    if (Date.now() >= deadline) refuse("MATERIALIZE_FAILED", `${marker} was not released`);
+    // The child is synchronous here; Atomics.wait is the one portable sleep on the main thread.
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
+  }
+}
+
 function main() {
   verifyBoundDirectory();
   const lock = acquireLock();
   try {
+    hookPause("bound");
     enter("profiles");
     enter(PROFILE);
     syncTree(join(fixtureRoot, "factory-console"), PROFILE, new Set(), new Set([SIGNIN_ENTRY]));

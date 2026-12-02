@@ -1,3 +1,4 @@
+import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync, type Stats } from "node:fs";
 import { tmpdir } from "node:os";
@@ -1225,5 +1226,56 @@ describe("snapshots lock", () => {
     expect(calls).toEqual([]);
     // The foreign lock survives; the isolated lock root is removed in afterAll, after this assertion.
     expect(existsSync(lock)).toBe(true);
+  });
+});
+
+
+describe("console materializer", () => {
+  /** Polls for a file another process writes; only a real clock crosses the process boundary. */
+  async function waitForFile(path: string): Promise<void> {
+    const deadline = Date.now() + 10_000;
+    while (!existsSync(path)) {
+      if (Date.now() >= deadline) throw new Error(`timed out waiting for ${path}`);
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+  }
+
+  it("keeps the copy on the held inode when the approved path is replaced mid-copy", async () => {
+    const home = directory("dsh-guard-");
+    const hook = directory("dsh-hook-");
+    const moved = join(directory("dsh-moved-"), "home");
+    const approved = snapshot.homeIdentity(home);
+    const child = spawn(
+      process.execPath,
+      [
+        join(MODULE_DIR, "materialize-console.mjs"),
+        join(MODULE_DIR, "profiles"),
+        DSH_PIN.version,
+        String(approved.dev),
+        String(approved.ino),
+        approved.path,
+      ],
+      { cwd: approved.path, env: { NODE_ENV: "test", MSTAR_MATERIALIZE_HOOK: hook }, stdio: ["ignore", "ignore", "pipe"] },
+    );
+    let stderr = "";
+    child.stderr.on("data", (chunk: Buffer) => {
+      stderr += chunk.toString("utf8");
+    });
+    const closed = new Promise<number | null>((resolve) => child.once("close", (code) => resolve(code)));
+
+    // The child has bound the approved directory and taken its lock; move that directory aside and
+    // install an empty replacement at the approved pathname before the fixture copy begins.
+    await waitForFile(join(hook, "bound"));
+    renameSync(home, moved);
+    mkdirSync(home);
+    writeFileSync(join(hook, "bound.resume"), "");
+
+    expect(await closed).not.toBe(0);
+    expect(stderr.split("\n")[0]).toContain("HOME_CHANGED");
+    // The copy followed the held inode; the replacement name never received a write.
+    expect(existsSync(join(moved, "profiles", "factory-console", "package.json"))).toBe(true);
+    expect(readdirSync(home)).toEqual([]);
+    // The refused run released its own lock on the way out.
+    expect(existsSync(join(moved, ".guard-materialize.lock"))).toBe(false);
   });
 });
