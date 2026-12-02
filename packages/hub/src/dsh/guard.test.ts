@@ -2,7 +2,7 @@ import { spawn, type ChildProcess } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync, type Stats } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, parse } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { DshRunError, assertDsh, baselineViolations, checkTarget, generationViolation, productionRun, type GuardViolation } from "./guard.ts";
@@ -292,6 +292,25 @@ describe("assertDsh", () => {
 
     expect(report.violations).toEqual([
       { kind: "launch", stage: "version", code: "TARGET_INVALID", message: expect.stringContaining("TARGET_INVALID") },
+    ]);
+    expect(calls).toEqual([]);
+  });
+
+  it("refuses the filesystem root as the dsh home before materializing or launching", async () => {
+    const calls: Call[] = [];
+
+    const report = await assertDsh(target({ dshHome: parse(tmpdir()).root }), {
+      profiles: ["console"],
+      run: fakeRun(calls),
+    });
+
+    expect(report.violations).toEqual([
+      {
+        kind: "launch",
+        stage: "version",
+        code: "TARGET_INVALID",
+        message: expect.stringContaining("filesystem root"),
+      },
     ]);
     expect(calls).toEqual([]);
   });

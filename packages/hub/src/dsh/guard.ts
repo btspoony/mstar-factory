@@ -1,5 +1,5 @@
 import { existsSync, realpathSync, statSync, type Stats } from "node:fs";
-import { isAbsolute, join, sep } from "node:path";
+import { isAbsolute, join, parse, sep } from "node:path";
 import { compareSnapshot } from "./compare.ts";
 import { checkContract, contractsFor } from "./contract.ts";
 import { DSH_PIN, PROFILE_IDS, type DshTarget, type ProfileId, type RunDsh } from "./pin.ts";
@@ -385,6 +385,9 @@ export function checkTarget(
     // Without canonical paths isolation cannot be established, so there is no lexical fallback.
     return refuse(error instanceof Error ? error.message : String(error));
   }
+
+  // A root home contains every path: the console copy and the child cwd would land at `/`.
+  if (dshHome === parse(dshHome).root) return refuse(`${target.dshHome} is the filesystem root`);
 
   const realDsh = join(realHome, ".dsh");
   let canonicalDsh: string;
