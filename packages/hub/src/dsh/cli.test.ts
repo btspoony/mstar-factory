@@ -1,7 +1,12 @@
 import { randomBytes } from "node:crypto";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync } from "node:fs";
+import * as os from "node:os";
+import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
-import { dshAssertCommand } from "./cli.ts";
+import { cli } from "../cli.ts";
+import { dshAssertCommand, dshHomeCommand, type DshHomeSeams } from "./cli.ts";
 import type { GuardOptions, GuardReport } from "./guard.ts";
+import { MANAGED_HOME_MARKER, MANAGED_HOME_MARKER_TEXT, ManagedHomeError, type ManagedHome } from "./managed-home.ts";
 import { DSH_PIN, PROFILE_IDS, type DshTarget } from "./pin.ts";
 
 const EXECUTABLE = "/opt/dsh/lib/bin.js";
@@ -256,6 +261,186 @@ describe("dshAssertCommand path-aware redaction", () => {
       expect(text).not.toContain("sentinel-value-0123456789");
       expect(text).toContain("[redacted]");
       if (mode.length > 0) expect(() => JSON.parse(text)).not.toThrow();
+    }
+  });
+});
+
+const HOME_IDENTITY = { path: "/managed/home", dev: 12, ino: 34 };
+
+async function runHome(
+  argv: readonly string[],
+  seams: DshHomeSeams = {},
+): Promise<{ code: number; text: string }> {
+  const chunks: string[] = [];
+  const code = await dshHomeCommand(argv, (text) => chunks.push(text), seams);
+  return { code, text: chunks.join("") };
+}
+
+function homeStub(closed: { count: number }): ManagedHome {
+  return {
+    identity: HOME_IDENTITY,
+    handle: { identity: HOME_IDENTITY, fd: 3, close: () => {} },
+    verify: () => {},
+    close: () => {
+      closed.count += 1;
+    },
+  };
+}
+
+describe("dshHomeCommand", () => {
+  it("prints the opened identity as JSON and closes the handle", async () => {
+    const closed = { count: 0 };
+    let opened = 0;
+
+    const { code, text } = await runHome(["--state-dir", "/srv/hub", "--json"], {
+      resolve: () => ({ ok: true, path: HOME_IDENTITY.path, ownership: "absent" }),
+      open: () => {
+        opened += 1;
+        return homeStub(closed);
+      },
+    });
+
+    expect(code).toBe(0);
+    expect(JSON.parse(text)).toEqual(HOME_IDENTITY);
+    expect(opened).toBe(1);
+    expect(closed.count).toBe(1);
+  });
+
+  it("prints the path without --json", async () => {
+    const closed = { count: 0 };
+
+    const { code, text } = await runHome(["--state-dir", "/srv/hub"], {
+      resolve: () => ({ ok: true, path: HOME_IDENTITY.path, ownership: "marked" }),
+      open: () => homeStub(closed),
+    });
+
+    expect(code).toBe(0);
+    expect(text).toBe(`dsh home ${HOME_IDENTITY.path}\n`);
+    expect(closed.count).toBe(1);
+  });
+
+  it("feeds MSTAR_DSH_HOME and the state directory into resolution", async () => {
+    const saved = process.env.MSTAR_DSH_HOME;
+    process.env.MSTAR_DSH_HOME = "/env/managed";
+    const seen: (readonly [string | undefined, string])[] = [];
+    const closed = { count: 0 };
+    try {
+      const { code } = await runHome(["--state-dir", "/srv/hub"], {
+        resolve: (value, stateDir) => {
+          seen.push([value, stateDir]);
+          return { ok: true, path: HOME_IDENTITY.path, ownership: "absent" };
+        },
+        open: () => homeStub(closed),
+      });
+
+      expect(code).toBe(0);
+      expect(seen).toEqual([["/env/managed", "/srv/hub"]]);
+    } finally {
+      if (saved === undefined) delete process.env.MSTAR_DSH_HOME;
+      else process.env.MSTAR_DSH_HOME = saved;
+    }
+  });
+
+  it("refuses a home aliasing the state directory without creating it", async () => {
+    const base = mkdtempSync(join(os.tmpdir(), "dsh-home-refusal-"));
+    const state = join(base, "state");
+    mkdirSync(state);
+    const saved = process.env.MSTAR_DSH_HOME;
+    process.env.MSTAR_DSH_HOME = join(state, "managed");
+    try {
+      const { code, text } = await runHome(["--state-dir", state, "--json"]);
+
+      expect(code).toBe(1);
+      expect(JSON.parse(text).error.code).toBe("DSH_HOME_ALIASES_STATE_DIR");
+      expect(existsSync(join(state, "managed"))).toBe(false);
+    } finally {
+      if (saved === undefined) delete process.env.MSTAR_DSH_HOME;
+      else process.env.MSTAR_DSH_HOME = saved;
+      rmSync(base, { recursive: true, force: true });
+    }
+  });
+
+  it("reports a managed-home open failure as one error and exits 1", async () => {
+    const { code, text } = await runHome(["--state-dir", "/srv/hub", "--json"], {
+      resolve: () => ({ ok: true, path: HOME_IDENTITY.path, ownership: "absent" }),
+      open: () => {
+        throw new ManagedHomeError("DSH_HOME_UNWRITABLE", "DSH_HOME_UNWRITABLE: publication refused");
+      },
+    });
+
+    expect(code).toBe(1);
+    expect(JSON.parse(text)).toEqual({
+      error: { code: "DSH_HOME_UNWRITABLE", message: "DSH_HOME_UNWRITABLE: publication refused", details: {} },
+    });
+  });
+
+  it("requires an absolute state directory", async () => {
+    const saved = process.env.MSTAR_HUB_STATE_DIR;
+    delete process.env.MSTAR_HUB_STATE_DIR;
+    try {
+      const { code, text } = await runHome(["--json"]);
+
+      expect(code).toBe(1);
+      expect(JSON.parse(text).error.code).toBe("HUB_STATE_DIR_INVALID");
+    } finally {
+      if (saved !== undefined) process.env.MSTAR_HUB_STATE_DIR = saved;
+    }
+  });
+});
+
+describe("dshHomeCommand usage", () => {
+  const refused: readonly (readonly [string, readonly string[]])[] = [
+    ["relative --state-dir", ["--state-dir", "hub"]],
+    ["unknown flag", ["--dsh-home", "/tmp/home"]],
+    ["positional argument", ["extra"]],
+    ["duplicate --state-dir", ["--state-dir", "/a", "--state-dir", "/b"]],
+    ["duplicate --json", ["--json", "--json"]],
+    ["missing value", ["--state-dir"]],
+  ];
+
+  it.each(refused)("refuses %s with exit 2 before resolving", async (_name, argv) => {
+    let resolutions = 0;
+
+    const { code, text } = await runHome(argv, {
+      resolve: () => {
+        resolutions += 1;
+        return { ok: false, code: "DSH_HOME_INVALID", message: "never reached" };
+      },
+    });
+
+    expect(code).toBe(2);
+    expect(text).toContain("usage: hub dsh home");
+    expect(resolutions).toBe(0);
+  });
+
+  it("prints the usage text and exits 0 for --help", async () => {
+    const { code, text } = await runHome(["--help"]);
+
+    expect(code).toBe(0);
+    expect(text).toContain("usage: hub dsh home [--state-dir <dir>] [--json]");
+  });
+});
+
+describe("hub dsh home through the root dispatcher", () => {
+  it("creates, marks and reports the managed home", async () => {
+    const base = mkdtempSync(join(os.tmpdir(), "dsh-home-cli-"));
+    const state = join(base, "state");
+    mkdirSync(state);
+    const saved = process.env.MSTAR_DSH_HOME;
+    const chunks: string[] = [];
+    try {
+      process.env.MSTAR_DSH_HOME = join(base, "managed");
+      const code = await cli(["dsh", "home", "--state-dir", state, "--json"], (text) => chunks.push(text));
+      const identity = JSON.parse(chunks.join("")) as { path: string };
+
+      expect(code).toBe(0);
+      expect(identity.path).toBe(join(realpathSync(base), "managed"));
+      expect(statSync(identity.path).mode & 0o777).toBe(0o700);
+      expect(readFileSync(join(identity.path, MANAGED_HOME_MARKER), "utf8")).toBe(MANAGED_HOME_MARKER_TEXT);
+    } finally {
+      if (saved === undefined) delete process.env.MSTAR_DSH_HOME;
+      else process.env.MSTAR_DSH_HOME = saved;
+      rmSync(base, { recursive: true, force: true });
     }
   });
 });
