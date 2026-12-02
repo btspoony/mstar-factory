@@ -3,7 +3,7 @@ import { isAbsolute, join, parse, sep } from "node:path";
 import { compareSnapshot } from "./compare.ts";
 import { checkContract, contractsFor } from "./contract.ts";
 import { DSH_PIN, PROFILE_IDS, type DshTarget, type ProfileId, type RunDsh } from "./pin.ts";
-import { awaitTreeGone, launchTree, terminateTree, OUTPUT_LIMIT_BYTES } from "./process.ts";
+import { collectTree, launchTree, OUTPUT_LIMIT_BYTES } from "./process.ts";
 import { redact, redactPathValue } from "./redact.ts";
 import {
   accountHome,
@@ -72,13 +72,6 @@ export const RUN_TIMEOUT_MS: RunTimeouts = { version: 5_000, dump: 30_000 };
 /** Enough of a failed stage's stderr to explain it; metered in bytes, like the stdout bound. */
 const STDERR_LIMIT_BYTES = 8_192;
 
-/** Decodes the collected bytes once, so a character split across two chunks is still one character. */
-function decode(chunks: readonly Buffer[]): string {
-  const first = chunks[0];
-  if (first === undefined) return "";
-  return (chunks.length === 1 ? first : Buffer.concat(chunks)).toString("utf8");
-}
-
 /** A failed dsh child; `code` is what the guard reports as the violation code. */
 export class DshRunError extends Error {
   // A field, not a parameter property: `node cli.ts` imports this graph under Node's
@@ -98,7 +91,7 @@ export class DshRunError extends Error {
  * The allowlist: the child inherits no secret from the Hub's environment, and `HOME` is the isolated
  * home itself, so a tool that writes to `~` still writes inside it.
  */
-function guardedEnv(dshHome: string): NodeJS.ProcessEnv {
+export function guardedEnv(dshHome: string): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = {
     PATH: "/usr/bin:/bin",
     HOME: dshHome,
@@ -121,38 +114,10 @@ export function productionRun(target: DshTarget, timeouts: RunTimeouts = RUN_TIM
       env: guardedEnv(target.dshHome),
       deadlineMs: timeouts[stage],
     });
-    const stdoutChunks: Buffer[] = [];
-    const stderrChunks: Buffer[] = [];
-    let stdoutBytes = 0;
-    let stderrBytes = 0;
-    let oversized = false;
-    child.stdout.on("data", (chunk: Buffer) => {
-      if (oversized) return;
-      // The bound is on the bytes the child wrote, not on the UTF-16 length of what is kept.
-      stdoutBytes += chunk.length;
-      if (stdoutBytes > OUTPUT_LIMIT_BYTES) {
-        oversized = true;
-        terminateTree(child, "SIGKILL");
-        return;
-      }
-      stdoutChunks.push(chunk);
-    });
-    child.stderr.on("data", (chunk: Buffer) => {
-      if (stderrBytes >= STDERR_LIMIT_BYTES) return;
-      const kept = chunk.subarray(0, STDERR_LIMIT_BYTES - stderrBytes);
-      stderrChunks.push(kept);
-      stderrBytes += kept.length;
-    });
-    const exit = await child.exited;
-    let group = await awaitTreeGone(child.pid);
-    if (group !== "gone") {
-      // A descendant that outlived its leader is still ours to reap before the report returns.
-      terminateTree(child, "SIGKILL");
-      group = await awaitTreeGone(child.pid);
-    }
+    const collected = await collectTree(child, { stdoutBytes: OUTPUT_LIMIT_BYTES, stderrBytes: STDERR_LIMIT_BYTES });
 
-    const descendants = group === "gone" ? undefined : group;
-    if (oversized) throw new DshRunError("BAD_OUTPUT", "BAD_OUTPUT: output exceeded the 64 MiB bound", descendants);
+    const descendants = collected.descendants === "gone" ? undefined : collected.descendants;
+    if (collected.stdoutOversized) throw new DshRunError("BAD_OUTPUT", "BAD_OUTPUT: output exceeded the 64 MiB bound", descendants);
     if (child.spawnError !== undefined) {
       const detail = redact(child.spawnError.message);
       if (child.spawnError.code === "ENOENT") throw new DshRunError("EXECUTABLE_MISSING", `EXECUTABLE_MISSING: ${detail}`, descendants);
@@ -161,15 +126,18 @@ export function productionRun(target: DshTarget, timeouts: RunTimeouts = RUN_TIM
     if (child.deadline.expired) {
       throw new DshRunError("TIMEOUT", `TIMEOUT: the ${stage} stage did not finish within ${timeouts[stage]} ms`, descendants);
     }
-    if (exit.signal !== null) throw new DshRunError("EXIT_NONZERO", `EXIT_NONZERO: signal ${exit.signal}`, descendants);
-    if (exit.code !== 0) {
-      const tail = decode(stderrChunks).trim();
-      throw new DshRunError("EXIT_NONZERO", `EXIT_NONZERO: ${tail.length === 0 ? `exit ${String(exit.code)}` : redact(tail)}`, descendants);
+    if (collected.exit.signal !== null) throw new DshRunError("EXIT_NONZERO", `EXIT_NONZERO: signal ${collected.exit.signal}`, descendants);
+    if (collected.exit.code !== 0) {
+      const tail = collected.stderr.trim();
+      throw new DshRunError(
+        "EXIT_NONZERO",
+        `EXIT_NONZERO: ${tail.length === 0 ? `exit ${String(collected.exit.code)}` : redact(tail)}`,
+        descendants,
+      );
     }
     // A close that needed the bound may have discarded trailing output: never approve the prefix.
-    if (child.outputForced) throw new DshRunError("BAD_OUTPUT", "BAD_OUTPUT: output closed before EOF", descendants);
-    const stdout = decode(stdoutChunks);
-    return descendants === undefined ? { stdout } : { stdout, descendants };
+    if (collected.forced) throw new DshRunError("BAD_OUTPUT", "BAD_OUTPUT: output closed before EOF", descendants);
+    return descendants === undefined ? { stdout: collected.stdout } : { stdout: collected.stdout, descendants };
   };
 }
 

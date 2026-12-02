@@ -134,6 +134,74 @@ export function launchTree(command: string, args: readonly string[], options: Tr
   return tree;
 }
 
+export interface CollectLimits {
+  readonly stdoutBytes: number;
+  readonly stderrBytes: number;
+}
+
+export interface Collected {
+  readonly exit: TreeExit;
+  readonly stdout: string;
+  readonly stderr: string;
+  /** stdout crossed `stdoutBytes`; the tree was terminated. */
+  readonly stdoutOversized: boolean;
+  /** stdio released at the bound; the output may be incomplete. */
+  readonly forced: boolean;
+  /** After one reclaim attempt. */
+  readonly descendants: TreeState;
+}
+
+/** Decodes the collected bytes once, so a character split across two chunks is still one character. */
+function decode(chunks: readonly Buffer[]): string {
+  const first = chunks[0];
+  if (first === undefined) return "";
+  return (chunks.length === 1 ? first : Buffer.concat(chunks)).toString("utf8");
+}
+
+/**
+ * Collects one supervised child: the stdout bound terminates the tree when crossed, stderr is
+ * truncated and never a failure, and a descendant that outlives its leader is reclaimed once.
+ */
+export async function collectTree(child: TreeChild, limits: CollectLimits): Promise<Collected> {
+  const stdoutChunks: Buffer[] = [];
+  const stderrChunks: Buffer[] = [];
+  let stdoutBytes = 0;
+  let stderrBytes = 0;
+  let oversized = false;
+  child.stdout.on("data", (chunk: Buffer) => {
+    if (oversized) return;
+    // The bound is on the bytes the child wrote, not on the UTF-16 length of what is kept.
+    stdoutBytes += chunk.length;
+    if (stdoutBytes > limits.stdoutBytes) {
+      oversized = true;
+      terminateTree(child, "SIGKILL");
+      return;
+    }
+    stdoutChunks.push(chunk);
+  });
+  child.stderr.on("data", (chunk: Buffer) => {
+    if (stderrBytes >= limits.stderrBytes) return;
+    const kept = chunk.subarray(0, limits.stderrBytes - stderrBytes);
+    stderrChunks.push(kept);
+    stderrBytes += kept.length;
+  });
+  const exit = await child.exited;
+  let group = await awaitTreeGone(child.pid);
+  if (group !== "gone") {
+    // A descendant that outlived its leader is still ours to reap before the report returns.
+    terminateTree(child, "SIGKILL");
+    group = await awaitTreeGone(child.pid);
+  }
+  return {
+    exit,
+    stdout: decode(stdoutChunks),
+    stderr: decode(stderrChunks),
+    stdoutOversized: oversized,
+    forced: child.outputForced,
+    descendants: group,
+  };
+}
+
 /**
  * Terminates the whole tree: a POSIX group signal (`ESRCH` means already gone), or an awaited,
  * bounded `taskkill /T /F` on Windows where the leader is the only verifiable pid.
