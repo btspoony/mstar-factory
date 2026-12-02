@@ -1,4 +1,5 @@
 import { spawn, type ChildProcess } from "node:child_process";
+import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -11,7 +12,7 @@ const HUB_DIR = fileURLToPath(new URL("../../../packages/hub/", import.meta.url)
  */
 const READY = /hub: listening on http:\/\/127\.0\.0\.1:(\d+)\D/;
 /** Enough of a broken Hub's output to explain a failure; the rest is noise. */
-const OUTPUT_LIMIT = 8_000;
+export const OUTPUT_LIMIT = 8_000;
 /**
  * How long a stopped Hub may take to exit before the fixture kills it. Strictly above the server's
  * 5 s `CLOSE_DRAIN_TIMEOUT_MS` (`packages/hub/src/server.ts`): at equality a Hub that drains for
@@ -19,10 +20,123 @@ const OUTPUT_LIMIT = 8_000;
  * SIGKILLed and reported as a leak.
  */
 const STOP_GRACE_MS = 8_000;
+/**
+ * A 32-byte bearer is 43 base64url characters, and anything after `Bearer ` is a credential.
+ * Captured output may be printed by a failing assertion or by cleanup, so both shapes go first.
+ */
+const SECRET = /[A-Za-z0-9_-]{43}|(?<=Bearer )\S+/g;
+
+/**
+ * The same shape, spelled out for detection only. Deliberately not derived from `redact`: a leak
+ * check that reused the redaction result would report "clean" whenever redaction itself regressed.
+ */
+const LEAK = /[A-Za-z0-9_-]{43}|(?<=Bearer )\S+/;
+
+/** Removes bearer-shaped values from captured diagnostics; every other line stays as evidence. */
+function redact(text: string): string {
+  return text.replace(SECRET, "<redacted>");
+}
+
+/**
+ * A shape needs at most its length minus one character of overlap: 42 covers the 43-character
+ * form, and it is more than the `Bearer ` prefix the other form looks behind.
+ */
+const SHAPE_OVERLAP = 42;
+
+export type Stream = "stdout" | "stderr";
+
+interface StreamCapture {
+  /** The last `SHAPE_OVERLAP` characters of this stream, so a shape split across chunks matches. */
+  tail: string;
+  /** This stream's evidence: the first `limit` characters it printed. */
+  text: string;
+  /** Retention has stopped; later chunks are detected but never kept. */
+  trimmed: boolean;
+}
+
+/**
+ * The retained prefix must not end inside a shape: a credential could continue into text this
+ * fixture drops. The trailing run a later chunk could complete is the only such fragment, so it
+ * goes — and a trailing `Bearer ` prefix with it. Everything before it stays as evidence.
+ */
+function safeTrim(text: string): string {
+  return text.replace(/[A-Za-z0-9_-]+$/, "").replace(/Bearer $/, "");
+}
+
+export interface Capture {
+  /** Every chunk reaches its own stream's detector, whether or not it fits in the evidence. */
+  push(stream: Stream, chunk: string): void;
+  /** Both streams' evidence, each redacted on its own so the other pipe cannot split a shape. */
+  output(): string;
+  /** Did any chunk, on either stream, carry a bearer-shaped value? Boolean only, never the text. */
+  leaksBearer(): boolean;
+}
+
+/**
+ * Captured child output. Detection and redaction are per stream: one pipe's overlap never evicts
+ * the other's, and each stream's evidence stays contiguous, so a shape split across two chunks of
+ * the same pipe is still one shape here even when the other pipe printed between them. The
+ * evidence is bounded per stream so a noisy Hub cannot flood a report; detection reads every chunk,
+ * so a bearer printed after that bound, or split across chunks, is still caught.
+ */
+export function createCapture(limit: number): Capture {
+  const streams: Record<Stream, StreamCapture> = {
+    stdout: { tail: "", text: "", trimmed: false },
+    stderr: { tail: "", text: "", trimmed: false },
+  };
+  let leaked = false;
+  return {
+    push: (stream, chunk) => {
+      const state = streams[stream];
+      if (LEAK.test(state.tail + chunk)) leaked = true;
+      state.tail = `${state.tail}${chunk}`.slice(-SHAPE_OVERLAP);
+      if (state.trimmed) return;
+      const room = limit - state.text.length;
+      if (room > 0) state.text += chunk.slice(0, room);
+      if (state.text.length >= limit) {
+        // Retention stops here, so the evidence now ends mid-stream: drop the fragment a later,
+        // unretained chunk could complete. Applied now, not on detection, so it holds even when no
+        // further chunk ever arrives.
+        state.text = safeTrim(state.text);
+        state.trimmed = true;
+      }
+    },
+    output: () =>
+      [streams.stdout.text, streams.stderr.text]
+        .map(redact)
+        .filter((text) => text !== "")
+        .join("\n"),
+    leaksBearer: () => leaked,
+  };
+}
 
 export interface Exit {
   readonly code: number | null;
   readonly signal: NodeJS.Signals | null;
+}
+
+/** Byte-level `indexOf` as a boolean: a hit never escapes into a message. */
+export function containsBytes(haystack: Buffer, needle: Buffer): boolean {
+  return haystack.indexOf(needle) !== -1;
+}
+
+/**
+ * Any 43-byte `[A-Za-z0-9_-]` run — the base64url length of a 32-byte bearer. Matched over a
+ * latin1 view so every byte maps to exactly one character and a non-UTF-8 byte cannot split a run.
+ */
+export function containsTokenShape(bytes: Buffer): boolean {
+  return /[A-Za-z0-9_-]{43}/.test(bytes.toString("latin1"));
+}
+
+/**
+ * Which form of `token` the raw bytes carry, or `"none"`. The token may leak as its own UTF-8 text,
+ * as the 32 bytes it was generated from, or as any bearer-shaped run; only the kind is returned, so
+ * an assertion message or a printed failure can never carry the credential itself.
+ */
+export function containsSecret(haystack: Buffer, token: string): "none" | "text" | "decoded" | "shape" {
+  if (containsBytes(haystack, Buffer.from(token, "utf8"))) return "text";
+  if (containsBytes(haystack, Buffer.from(token, "base64url"))) return "decoded";
+  return containsTokenShape(haystack) ? "shape" : "none";
 }
 
 /**
@@ -32,15 +146,127 @@ export interface Exit {
 interface Managed {
   readonly child: ChildProcess;
   readonly pid: number;
-  /** Settles once the process is gone; `stop()` only sends the signal. */
+  /**
+   * Settles once the process is gone *and* its pipes are drained (`close`, not `exit`): a caller
+   * that reads the capture afterwards must see every byte the child wrote, including its last.
+   */
   readonly exited: Promise<Exit>;
-  /** Everything the Hub printed so far, truncated. */
+  /** Both streams' evidence so far, truncated per stream, with bearer-shaped values redacted. */
   output(): string;
+  /**
+   * Did any chunk of the raw stream hold a bearer-shaped value? Streaming: text past the evidence
+   * limit and a shape split across two chunks both count. Boolean only, so a leak check can never
+   * print what it found.
+   */
+  leaksBearer(): boolean;
 }
 
 export interface SpawnedHub extends Managed {
   readonly port: number;
+  readonly stateDir: string;
+  /** The bearer the Hub wrote into `stateDir`; every mutating request needs it. */
+  readonly token: string;
+  /** Every byte the child wrote to stdout, in arrival order and before any decoding. */
+  stdoutBytes(): Buffer;
+  /** Every byte the child wrote to stderr, in arrival order and before any decoding. */
+  stderrBytes(): Buffer;
+  /** Both streams' raw bytes, `stdout` first; the pair a single-seam leak check can read. */
+  outputBytes(): Buffer;
   stop(signal?: NodeJS.Signals): void;
+}
+
+/** One finished CLI run: the exit code, both pipes exactly as the child wrote them, and whether
+ * the fixture had to kill it. */
+export interface CliResult {
+  readonly exitCode: number | null;
+  readonly signal: NodeJS.Signals | null;
+  readonly stdout: Buffer;
+  readonly stderr: Buffer;
+  readonly timedOut: boolean;
+}
+
+/** How long one CLI run may take before the fixture kills it. */
+export const CLI_TIMEOUT_MS = 60_000;
+/** How long a killed CLI gets to close its pipes before the fixture gives up on it. */
+const KILL_GRACE_MS = 5_000;
+
+/**
+ * The CLI as an operator runs it: `node <hub>/src/cli.ts`, with both pipes captured as the child's
+ * own bytes. Nothing is decoded on the way, so a leak that is not valid UTF-8 is still visible to
+ * `containsSecret`; `close` (not `exit`) settles the result, so the capture is complete. The run is
+ * tracked before it is awaited and killed at `timeoutMs`: a CLI that outlives its test is reaped by
+ * `cleanupHubs` instead of leaking a process.
+ */
+export async function runCli(
+  args: readonly string[],
+  env: NodeJS.ProcessEnv,
+  options: { readonly timeoutMs?: number; readonly interpreter?: string } = {},
+): Promise<CliResult> {
+  const child = spawn(options.interpreter ?? process.execPath, [join(HUB_DIR, "src", "cli.ts"), ...args], {
+    cwd: HUB_DIR,
+    env,
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  const stdout: Buffer[] = [];
+  const stderr: Buffer[] = [];
+  // The lifecycle signal is `close` only: it is the one proof the pipes are drained. Every
+  // asynchronous child error is owned from the start, so a spawn failure rejects this call and a
+  // later signalling error can never become an unhandled event or pass for a closed pipe.
+  const closed = new Promise<Exit>((settle) => {
+    child.once("close", (code, signal) => settle({ code, signal }));
+  });
+  let childError: Error | undefined;
+  const errored = new Promise<void>((settle) => {
+    child.on("error", (cause: Error) => {
+      childError ??= cause;
+      settle();
+    });
+  });
+  child.stdout?.on("data", (chunk: Buffer) => stdout.push(chunk));
+  child.stderr?.on("data", (chunk: Buffer) => stderr.push(chunk));
+
+  const result = (exit: Exit, timedOut: boolean): CliResult => ({
+    exitCode: exit.code,
+    signal: exit.signal,
+    stdout: Buffer.concat(stdout),
+    stderr: Buffer.concat(stderr),
+    timedOut,
+  });
+
+  const pid = child.pid;
+  if (pid === undefined) {
+    // No process was created, so the owned error event is this call's outcome.
+    await Promise.race([errored, closed]);
+    if (childError !== undefined) throw childError;
+    return result(await closed, false);
+  }
+  // The caller inspects this run's own captures, so the shared summary stays empty and clean.
+  tracked.push({ child, pid, exited: closed, output: () => "", leaksBearer: () => false, stopping: false });
+
+  let deadline: NodeJS.Timeout | undefined;
+  const timedOut = new Promise<"timeout">((settle) => {
+    deadline = setTimeout(() => settle("timeout"), options.timeoutMs ?? CLI_TIMEOUT_MS);
+  });
+  let outcome: Exit | "timeout";
+  try {
+    outcome = await Promise.race([closed, timedOut]);
+  } finally {
+    clearTimeout(deadline);
+  }
+  if (outcome !== "timeout") return result(outcome, false);
+
+  // The same bounded teardown `cleanupHubs` uses: kill, then wait on `close`, never on `exit`.
+  const teardown = await reap([{ child, exited: closed, stopping: false }]);
+  if (teardown.leaked.length > 0) throw new Error(`cli process ${pid} did not close after SIGKILL`);
+  return result(await closed, true);
+}
+
+/** The token the Hub wrote at start; read after readiness, never assumed. */
+export function readToken(stateDir: string): string {
+  const path = join(stateDir, "hub.token");
+  const token = readFileSync(path, "utf8").trim();
+  if (token === "") throw new Error(`hub.token is empty: ${path}`);
+  return token;
 }
 
 interface Tracked extends Managed {
@@ -70,14 +296,14 @@ function viteNodeBin(): string {
  */
 export async function startHub(
   stateDir: string,
-  options: { readonly path?: string } = {},
+  options: { readonly path?: string; readonly port?: number } = {},
 ): Promise<SpawnedHub> {
   const child = spawn(process.execPath, [viteNodeBin(), "--script", "src/dev.ts"], {
     cwd: HUB_DIR,
     env: {
       ...process.env,
       MSTAR_HUB_STATE_DIR: stateDir,
-      MSTAR_HUB_PORT: "0",
+      MSTAR_HUB_PORT: String(options.port ?? 0),
       ...(options.path === undefined ? {} : { PATH: options.path }),
     },
     stdio: ["ignore", "pipe", "pipe"],
@@ -85,37 +311,51 @@ export async function startHub(
   const pid = child.pid;
   if (pid === undefined) throw new Error("hub: spawn returned no pid");
 
-  let out = "";
-  const append = (text: string): void => {
-    if (out.length < OUTPUT_LIMIT) out += text;
-  };
-  // `Promise.withResolvers` is es2024; this workspace targets es2023.
+  const capture = createCapture(OUTPUT_LIMIT);
+  const append = (stream: Stream, chunk: string): void => capture.push(stream, chunk);
+  // The child's own bytes, kept whole: the leak gate inspects these, so a credential that is not
+  // valid UTF-8 must survive capture instead of becoming a replacement character.
+  const stdoutChunks: Buffer[] = [];
+  const stderrChunks: Buffer[] = [];
+  const stdoutBytes = (): Buffer => Buffer.concat(stdoutChunks);
+  const stderrBytes = (): Buffer => Buffer.concat(stderrChunks);
+  // `Promise.withResolvers` is es2024; this workspace targets es2023. `close`, not `exit`: it also
+  // means both pipes are drained, which a test that reads the capture needs.
   const exited = new Promise<Exit>((resolve) => {
-    child.once("exit", (code, signal) => resolve({ code, signal }));
+    child.once("close", (code, signal) => resolve({ code, signal }));
   });
-  const entry: Tracked = { child, pid, exited, output: () => out, stopping: false };
+  // One accessor pair for both the returned hub and the tracked entry: `cleanupHubs` prints the
+  // entry, so a second raw accessor here is exactly the disclosure this fixture must not have.
+  const { output, leaksBearer } = capture;
+  const entry: Tracked = { child, pid, exited, output, leaksBearer, stopping: false };
   // Tracked before readiness is awaited, so a child that never listens is still reaped by cleanup.
   tracked.push(entry);
 
-  // Readiness is scanned from this file's own stdout buffer only: a full diagnostics buffer must
-  // not hide the ready line, and stderr can never supply a port.
+  // Readiness is scanned from this file's own stdout text only: a full diagnostics buffer must not
+  // hide the ready line, and stderr can never supply a port.
   let stdout = "";
   let resolved = false;
   const port = await new Promise<number>((resolve, reject) => {
-    child.stdout!.setEncoding("utf8").on("data", (chunk: string) => {
-      append(chunk);
+    child.stdout!.on("data", (chunk: Buffer) => {
+      stdoutChunks.push(chunk);
+      const text = chunk.toString("utf8");
+      append("stdout", text);
       if (resolved) return;
-      stdout += chunk;
+      stdout += text;
       const announced = readinessPort(stdout);
       if (announced === undefined) return;
       resolved = true;
       resolve(announced);
     });
-    child.stderr!.setEncoding("utf8").on("data", append);
+    child.stderr!.on("data", (chunk: Buffer) => {
+      stderrChunks.push(chunk);
+      append("stderr", chunk.toString("utf8"));
+    });
     child.once("error", reject);
     // A Hub that dies before listening fails the start with its own output, not a test timeout.
+    // The message is what a failing assertion formats, so the bearer is already gone from it.
     void exited.then((gone) =>
-      reject(new Error(`hub exited before listening (${gone.code ?? gone.signal}):\n${out}`)),
+      reject(new Error(`hub exited before listening (${gone.code ?? gone.signal}):\n${capture.output()}`)),
     );
   });
 
@@ -123,26 +363,99 @@ export async function startHub(
     child,
     pid,
     port,
+    stateDir,
+    token: readToken(stateDir),
     exited,
     stop: (signal: NodeJS.Signals = "SIGTERM") => {
       entry.stopping = true;
       child.kill(signal);
     },
-    output: () => out,
+    output,
+    leaksBearer,
+    stdoutBytes,
+    stderrBytes,
+    outputBytes: () => Buffer.concat([...stdoutChunks, ...stderrChunks]),
   };
 }
 
-/** Resolves `true` when `settled` finishes within `ms`; the timer is always cleared. */
+/** Resolves `true` only when `settled` finishes within `ms` and did not reject: a rejection is a
+ * bounded failure to report, never proof that the pipes drained. The timer is always cleared. */
 async function settledWithin(settled: Promise<unknown>, ms: number): Promise<boolean> {
   let timer: NodeJS.Timeout | undefined;
   const deadline = new Promise<boolean>((resolve) => {
     timer = setTimeout(resolve, ms, false);
   });
   try {
-    return await Promise.race([settled.then(() => true), deadline]);
+    return await Promise.race([settled.then(() => true, () => false), deadline]);
   } finally {
     clearTimeout(timer);
   }
+}
+
+/** What `reap` needs from one tracked child; a real `ChildProcess` fits it. */
+export interface Reapable {
+  readonly child: {
+    readonly pid?: number | undefined;
+    readonly exitCode: number | null;
+    readonly signalCode: NodeJS.Signals | null;
+    kill(signal: NodeJS.Signals): boolean;
+  };
+  /** Settles on `close` (pipes drained), never on `exit`. */
+  readonly exited: Promise<unknown>;
+  readonly stopping: boolean;
+}
+
+/** How long a reap may wait; exported so a regression can bound it. */
+export interface ReapBudget {
+  readonly stopGraceMs?: number;
+  readonly killGraceMs?: number;
+}
+
+/** What one reap produced: entries it had to kill, and entries whose pipes it could not drain. */
+export interface ReapOutcome {
+  readonly killed: Reapable[];
+  readonly leaked: Reapable[];
+}
+
+/**
+ * The one bounded teardown used by the CLI deadline and the file's `afterEach`: a requested stop
+ * gets its grace, anything still running is killed, and every entry is then awaited on `close` —
+ * an exit or signal code alone never proves the pipes are drained.
+ */
+export async function reap(
+  entries: readonly Reapable[],
+  budget: ReapBudget = {},
+): Promise<ReapOutcome> {
+  const stopGraceMs = budget.stopGraceMs ?? STOP_GRACE_MS;
+  const killGraceMs = budget.killGraceMs ?? KILL_GRACE_MS;
+  const killed: Reapable[] = [];
+  const leaked: Reapable[] = [];
+  for (const entry of entries) {
+    const running = entry.child.exitCode === null && entry.child.signalCode === null;
+    if (running && entry.stopping && (await settledWithin(entry.exited, stopGraceMs))) continue;
+    // The grace wait yields: the child may have exited without closing its pipes. Recheck status
+    // before signalling, and count only a signal the child's kill actually accepted.
+    if (entry.child.exitCode === null && entry.child.signalCode === null) {
+      if (entry.child.kill("SIGKILL")) killed.push(entry);
+    }
+    if (!(await settledWithin(entry.exited, killGraceMs))) leaked.push(entry);
+  }
+  return { killed, leaked };
+}
+
+/**
+ * The leak diagnostic. A process the hook still had to kill and a pipe that never closed after its
+ * process exited are different facts, and only the first is "still running".
+ */
+export function leakDiagnostic(outcome: ReapOutcome): string {
+  const pids = (entries: readonly Reapable[]): string => entries.map((entry) => String(entry.child.pid ?? "unknown")).join(", ");
+  const killed = pids(outcome.killed);
+  const undrained = pids(outcome.leaked.filter((entry) => !outcome.killed.includes(entry)));
+  const parts = [
+    ...(killed === "" ? [] : [`still running after the test: ${killed}`]),
+    ...(undrained === "" ? [] : [`exited without closing its pipes: ${undrained}`]),
+  ];
+  return parts.length === 0 ? "" : `hub process(es) ${parts.join("; ")}`;
 }
 
 /**
@@ -153,19 +466,12 @@ async function settledWithin(settled: Promise<unknown>, ms: number): Promise<boo
  */
 export async function cleanupHubs(context: TestContext): Promise<void> {
   const started = tracked.splice(0);
-  const leaked: Tracked[] = [];
-  for (const hub of started) {
-    if (hub.child.exitCode !== null || hub.child.signalCode !== null) continue;
-    if (hub.stopping && (await settledWithin(hub.exited, STOP_GRACE_MS))) continue;
-    hub.child.kill("SIGKILL");
-    await hub.exited;
-    leaked.push(hub);
-  }
-  if (context.task.result?.state === "fail" || leaked.length > 0) {
+  // The same bounded, close-based teardown as the CLI deadline: an exit code is not drain proof.
+  // A child this hook had to kill was not stopped by its test, so it is still a leak to report.
+  const teardown = await reap(started);
+  const diagnostic = leakDiagnostic(teardown);
+  if (context.task.result?.state === "fail" || diagnostic !== "") {
     for (const hub of started) console.error(`--- hub ${hub.child.pid} ---\n${hub.output()}`);
   }
-  if (leaked.length > 0) {
-    const pids = leaked.map((hub) => hub.child.pid).join(", ");
-    throw new Error(`hub process(es) still running after the test: ${pids}`);
-  }
+  if (diagnostic !== "") throw new Error(diagnostic);
 }

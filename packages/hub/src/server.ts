@@ -18,13 +18,17 @@ import {
   type LeaseDb,
   type Result,
 } from "@mstar-factory/node";
+import { authorize } from "./auth.js";
 import type { Bus } from "./bus.js";
 import { probeEnvironmentAsync, type ProbeReport } from "./env-probe.js";
 import type { Store } from "./store.js";
+import { attachWebSocket } from "./ws.js";
 
 export interface HubDeps {
   readonly store: Store;
   readonly bus: Bus;
+  /** The bearer every mutating route requires; the Hub writes it to `hub.token` at start. */
+  readonly token: string;
   /** Opened by the caller; the Hub never closes it. */
   readonly db: LeaseDb;
   readonly slotCap: number;
@@ -43,6 +47,9 @@ export interface HubDeps {
   readonly probeEnv?: () => ProbeReport | Promise<ProbeReport>;
   /** How long `close()` waits for buffered responses before resetting their sockets. */
   readonly closeDrainTimeoutMs?: number;
+  /** Test seams: the WebSocket fan-out bound and the close-to-termination grace. */
+  readonly maxBufferedBytes?: number;
+  readonly closeGraceMs?: number;
 }
 
 export interface ServerHandle {
@@ -50,9 +57,11 @@ export interface ServerHandle {
   /** The address the listener actually bound (`127.0.0.1` by construction). */
   readonly address: string;
   /**
-   * Graceful stop: refuses with `HUB_PENDING_LANDINGS` while a recovery handle stands, and waits
-   * for buffered responses up to `CLOSE_DRAIN_TIMEOUT_MS`. `force` skips both and resets sockets —
-   * the only way to stop a Hub whose pending landing will never be recovered.
+   * Graceful stop: refuses with `HUB_PENDING_LANDINGS` while a recovery handle stands, closes
+   * every WebSocket client with `1001` and waits for them, and waits for buffered responses up to
+   * `CLOSE_DRAIN_TIMEOUT_MS`. `force` skips both waits and terminates clients and sockets — the
+   * only way to stop a Hub whose pending landing will never be recovered. A completed stop also
+   * disposes the WebSocket bus subscription; a refused one keeps it, and its clients, alive.
    */
   close(force?: boolean): Promise<void>;
 }
@@ -76,6 +85,12 @@ const CLOSE_DRAIN_TIMEOUT_MS = 5_000;
 
 /** Refusals this process raises itself (shutdown, a bug). No domain rule produced them. */
 const OWN_STATUS = { shutdown: 503, internal: 500 } as const;
+
+/** Fixed text: a refusal never echoes the presented header or says which half failed. */
+const AUTH_MESSAGE = {
+  ORIGIN_REFUSED: "origin not allowed",
+  UNAUTHORIZED: "missing or invalid bearer token",
+} as const;
 
 /** A landing whose rollback could not finish, and the domain's handle that can still finish it. */
 interface PendingLanding {
@@ -324,6 +339,18 @@ function failLanding(
   });
 }
 
+/** The routed pathname, or `undefined` when the raw target cannot be parsed at all. */
+function requestPathname(raw: string | undefined): string | undefined {
+  try {
+    const { pathname } = new URL(raw ?? "/", "http://127.0.0.1");
+    // `new URL` keeps invalid percent-encoding; such a target names no route, it is malformed.
+    decodeURIComponent(pathname);
+    return pathname;
+  } catch {
+    return undefined;
+  }
+}
+
 async function handle(
   deps: HubDeps,
   pending: Map<string, PendingLanding>,
@@ -331,9 +358,28 @@ async function handle(
   req: IncomingMessage,
   res: ServerResponse,
 ): Promise<void> {
-  const { pathname } = new URL(req.url ?? "/", "http://127.0.0.1");
-  const segments = pathname.split("/").filter((segment) => segment !== "");
+  const pathname = requestPathname(req.url);
+  if (pathname === undefined) {
+    reject(res, 400, "BAD_REQUEST", "malformed request target");
+    return;
+  }
+  // Each segment is percent-decoded once; `requestPathname` proved every escape is well formed.
+  const segments = pathname.split("/").filter((segment) => segment !== "").map(decodeURIComponent);
   const method = req.method ?? "GET";
+
+  /**
+   * The three mutating routes call this first: Origin, then bearer, both before a body is read or
+   * a store is touched. `closing` already answered 503 ahead of it.
+   */
+  const refused = (): boolean => {
+    const verdict = authorize(
+      { origin: req.headers.origin, authorization: req.headers.authorization },
+      deps.token,
+    );
+    if (verdict === "ok") return false;
+    reject(res, verdict.status, verdict.code, AUTH_MESSAGE[verdict.code]);
+    return true;
+  };
 
   if (method === "GET" && pathname === "/health") {
     json(res, 200, { ok: true });
@@ -359,6 +405,7 @@ async function handle(
   }
 
   if (method === "POST" && segments.length === 1 && segments[0] === "factories") {
+    if (refused()) return;
     const body = await readJson(req);
     if (!body.ok) return fail(res, body.error);
 
@@ -388,6 +435,7 @@ async function handle(
     segments[2] === "cells" &&
     segments[4] === "retry"
   ) {
+    if (refused()) return;
     const key = pendingKey(segments[1] as string, segments[3] as string);
     const entry = pending.get(key);
     if (entry === undefined) {
@@ -411,6 +459,7 @@ async function handle(
   }
 
   if (method === "POST" && segments.length === 3 && segments[0] === "factories" && segments[2] === "cells") {
+    if (refused()) return;
     const body = await readJson(req);
     if (!body.ok) return fail(res, body.error);
 
@@ -585,6 +634,15 @@ export function startServer(input: { port: number; deps: HubDeps }): Promise<Ser
     server.requestTimeout = 3_000;
     server.headersTimeout = 5_000;
     server.listen(input.port, "127.0.0.1", () => {
+      // Created only once the listener owns the port: a failed bind must subscribe nothing.
+      const sockets = attachWebSocket(server, {
+        bus: deps.bus,
+        token: deps.token,
+        isClosing: () => closing,
+        factoryExists: (id) => findFactory(deps.store, id) !== undefined,
+        ...(deps.maxBufferedBytes === undefined ? {} : { maxBufferedBytes: deps.maxBufferedBytes }),
+        ...(deps.closeGraceMs === undefined ? {} : { closeGraceMs: deps.closeGraceMs }),
+      });
       const { port, address } = server.address() as AddressInfo;
       /** One shutdown, graceful or forced; a later `close(true)` upgrades a graceful one in place. */
       const shutdown = async (): Promise<void> => {
@@ -621,6 +679,17 @@ export function startServer(input: { port: number; deps: HubDeps }): Promise<Ser
             closing = false;
             refuse();
           }
+          // A stop closes every WebSocket client before the listener: gracefully with 1001, and
+          // immediately once the attempt is (or becomes) forced.
+          await (forced
+            ? sockets.closeAll(1001, true)
+            : Promise.race([
+                sockets.closeAll(1001),
+                stop.then(() => sockets.closeAll(1001, true)),
+              ]));
+          // A refused close threw above, so only a completed shutdown gets here: the subscription
+          // ends with the last client and before `close()` resolves.
+          sockets.dispose();
           // A reset here is only for the peer the bound above gave up on and for a forced stop.
           const reset = (): void => server.closeAllConnections();
           const closed = new Promise<void>((resolve) => server.close(() => resolve()));

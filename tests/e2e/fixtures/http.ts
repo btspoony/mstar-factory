@@ -28,17 +28,21 @@ function collect(res: IncomingMessage): Promise<Response> {
  *
  * `body` is JSON-encoded unless it is a string, which is how a test sends a body that is not JSON.
  */
-export function request(
+function send(
   base: string,
   method: string,
   path: string,
-  body?: string | object,
+  body: string | object | undefined,
+  authorization?: string,
 ): Promise<Response> {
   const payload = typeof body === "string" ? body : body === undefined ? undefined : JSON.stringify(body);
   return new Promise((resolve, reject) => {
     const req = httpRequest(new URL(path, base), {
       method,
-      ...(payload === undefined ? {} : { headers: { "content-type": "application/json" } }),
+      headers: {
+        ...(payload === undefined ? {} : { "content-type": "application/json" }),
+        ...(authorization === undefined ? {} : { authorization }),
+      },
     });
     req.on("error", reject);
     req.on("response", (res) => {
@@ -46,6 +50,30 @@ export function request(
     });
     req.end(payload);
   });
+}
+
+/** A read route: open by design, so it carries no bearer. */
+export function request(
+  base: string,
+  method: string,
+  path: string,
+  body?: string | object,
+): Promise<Response> {
+  return send(base, method, path, body);
+}
+
+/**
+ * A mutating route: the same client plus the bearer the Hub requires. `token` is the Hub's own
+ * value, read from its state directory by the caller — never a literal.
+ */
+export function authedRequest(
+  base: string,
+  method: string,
+  path: string,
+  token: string,
+  body?: string | object,
+): Promise<Response> {
+  return send(base, method, path, body, `Bearer ${token}`);
 }
 
 export interface SlowPost {
@@ -67,10 +95,14 @@ export interface SlowPost {
  * `Expect: 100-continue` is the receipt signal: the Hub answers `100 Continue` only after it has
  * parsed the headers and dispatched the request, so `received` resolves after that dispatch.
  */
-export function slowPost(base: string, path: string, chunk: string): SlowPost {
+export function slowPost(base: string, path: string, token: string, chunk: string): SlowPost {
   const req = httpRequest(new URL(path, base), {
     method: "POST",
-    headers: { "content-type": "application/json", expect: "100-continue" },
+    headers: {
+      "content-type": "application/json",
+      expect: "100-continue",
+      authorization: `Bearer ${token}`,
+    },
   });
   // `Promise.withResolvers` is es2024; the workspace targets es2023.
   const received = new Promise<void>((resolve, reject) => {

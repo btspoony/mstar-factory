@@ -7,15 +7,19 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { WebSocket } from "ws";
 import { cellId, factoryId, type Cell, type Factory } from "@mstar-factory/node";
 import { acquireLease, listLeases, openLeaseDb, type LeaseDb } from "@mstar-factory/node/src/workspace/lease.js";
 import { worktreePathFor } from "@mstar-factory/node/src/workspace/worktree.js";
-import { createBus } from "./bus.js";
+import { createBus, type Bus, type BusEvent } from "./bus.js";
 import type { ProbeReport } from "./env-probe.js";
 import { startServer, type HubDeps, type ServerHandle } from "./server.js";
 import { createStore } from "./store.js";
 
 const execFileAsync = promisify(execFile);
+
+/** The bearer every in-process Hub is started with; the refusal cases replace or drop it. */
+const TEST_TOKEN = "hub-test-token";
 
 const repos: string[] = [];
 const stateDirs: string[] = [];
@@ -135,6 +139,7 @@ async function startHub(port = 0, db?: LeaseDb, extra: Partial<HubDeps> = {}): P
   const deps: HubDeps = {
     store: createStore(),
     bus: createBus(),
+    token: TEST_TOKEN,
     db: db ?? (await newDb()),
     slotCap: 3,
     ttlMs: 60_000,
@@ -152,7 +157,9 @@ async function send(
   method: "GET" | "POST",
   path: string,
   body?: unknown,
+  auth: { readonly token?: string | null; readonly origin?: string } = {},
 ): Promise<{ status: number; body: unknown }> {
+  const token = auth.token === undefined ? TEST_TOKEN : auth.token;
   const response = await fetch(`${base}${path}`, {
     method,
     // One connection per request: a pooled keep-alive socket can outlive the server that issued
@@ -160,10 +167,96 @@ async function send(
     headers: {
       connection: "close",
       ...(body === undefined ? {} : { "content-type": "application/json" }),
+      ...(token === null ? {} : { authorization: `Bearer ${token}` }),
+      ...(auth.origin === undefined ? {} : { origin: auth.origin }),
     },
     ...(body === undefined ? {} : { body: JSON.stringify(body) }),
   });
   return { status: response.status, body: await response.json() };
+}
+
+function wsUrl(server: ServerHandle, path: string): string {
+  return `ws://127.0.0.1:${server.port}${path}`;
+}
+
+/** An authenticated `ws` client, resolved once the upgrade is accepted. */
+function openSocket(server: ServerHandle, path: string): Promise<WebSocket> {
+  const socket = new WebSocket(wsUrl(server, path), {
+    headers: { authorization: `Bearer ${TEST_TOKEN}` },
+  });
+  return new Promise((settle, fail) => {
+    socket.once("open", () => settle(socket));
+    socket.once("error", fail);
+  });
+}
+
+/** An upgrade the server refuses: `ws` reports the unexpected response status in its own message. */
+function refusedUpgrade(server: ServerHandle, path: string): Promise<string> {
+  const socket = new WebSocket(wsUrl(server, path), {
+    headers: { authorization: `Bearer ${TEST_TOKEN}` },
+  });
+  return new Promise((settle, fail) => {
+    socket.once("error", (cause: Error) => settle(cause.message));
+    socket.once("open", () => {
+      socket.close();
+      fail(new Error("the upgrade was accepted"));
+    });
+  });
+}
+
+function closeCode(socket: WebSocket): Promise<number> {
+  return new Promise((settle) => socket.once("close", (code) => settle(code)));
+}
+
+/**
+ * A raw peer that completes the upgrade and then stops reading: it never answers a close frame,
+ * so only the server's terminate can end it. Resolves once the 101 response arrived.
+ */
+function pausedUpgrade(server: ServerHandle): Promise<{ readonly socket: Socket; readonly closed: Promise<void> }> {
+  const socket = new Socket();
+  const closed = new Promise<void>((settle) => socket.once("close", () => settle()));
+  return new Promise((settle, fail) => {
+    socket.once("error", fail);
+    socket.once("data", () => {
+      socket.pause();
+      settle({ socket, closed });
+    });
+    socket.connect(server.port, "127.0.0.1", () => {
+      socket.write(
+        [
+          "GET /ws/hub/summary HTTP/1.1",
+          `Host: 127.0.0.1:${server.port}`,
+          "Upgrade: websocket",
+          "Connection: Upgrade",
+          "Sec-WebSocket-Version: 13",
+          "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==",
+          `Authorization: Bearer ${TEST_TOKEN}`,
+          "",
+          "",
+        ].join("\r\n"),
+      );
+    });
+  });
+}
+
+/** A bus whose `onAny` records subscriptions, so a test can see the transport's listener go. */
+function observedBus(): { bus: Bus; live: () => number } {
+  const base = createBus();
+  const subscribed = new Set<(event: BusEvent) => void>();
+  return {
+    live: () => subscribed.size,
+    bus: {
+      emit: (event) => base.emit(event),
+      on: (type, handler) => base.on(type, handler),
+      onAny: (handler) => {
+        subscribed.add(handler);
+        const off = base.onAny(handler);
+        return () => {
+          if (subscribed.delete(handler)) off();
+        };
+      },
+    },
+  };
 }
 
 // The bodies come from our own server; each reader checks the fields it then reads.
@@ -372,6 +465,46 @@ describe("hub server", () => {
 
     expect(refused.status).toBe(404);
     expect(anErrorBody(refused.body).code).toBe("NOT_FOUND");
+  });
+
+  it("decodes each route segment once before naming a factory", async () => {
+    const { base, deps } = await startHub();
+    // The landing fails by design; what the response names is the factory the route matched.
+    const repo = await newRepo("node_modules/\n");
+    for (const id of ["space id", "a%20b"]) {
+      deps.store.putFactory({ id: factoryId(id), name: id, charterPath: null, runState: "running" });
+      const created = await send(base, "POST", `/factories/${encodeURIComponent(id)}/cells`, {
+        repo,
+        charterText: "# charter\n",
+      });
+      expect(created.status).toBe(409);
+      expect(aCellBody(anErrorBody(created.body).details["cell"]).factoryId).toBe(id);
+    }
+
+    // A literal `%20` in the id is reachable only through `%2520`, never through `%20`.
+    const single = await send(base, "POST", "/factories/a%20b/cells", { repo, charterText: "# charter\n" });
+    expect(single.status).toBe(404);
+    const malformed = await send(base, "POST", "/factories/%zz/cells", { repo, charterText: "# charter\n" });
+    expect(malformed.status).toBe(400);
+  });
+
+  it("finds a pending landing by its decoded factory segment", async () => {
+    const db = await newDb();
+    const { base, deps } = await startHub(0, dbFailingOn(db, "UPDATE leases SET expires_at", 1).db);
+    const repo = await newRepo("node_modules/\n");
+    const id = factoryId("space id");
+    deps.store.putFactory({ id, name: "space", charterPath: null, runState: "running" });
+
+    const refused = await send(base, "POST", `/factories/${encodeURIComponent(id)}/cells`, {
+      repo,
+      charterText: "# charter\n",
+    });
+    expect(refused.status).toBe(409);
+    const cell = aCellBody(anErrorBody(refused.body).details["cell"]);
+
+    const retried = await send(base, "POST", `/factories/${encodeURIComponent(id)}/cells/${cell.id}/retry`);
+    expect(retried.status).toBe(200);
+    expect(retried.body).toEqual({ resolved: true });
   });
 
   it("answers an unknown route with 404", async () => {
@@ -896,7 +1029,14 @@ describe("hub server", () => {
     await expect(
       startServer({
         port: server.port,
-        deps: { store: createStore(), bus: createBus(), db: await newDb(), slotCap: 3, ttlMs: 60_000 },
+        deps: {
+          store: createStore(),
+          bus: createBus(),
+          token: TEST_TOKEN,
+          db: await newDb(),
+          slotCap: 3,
+          ttlMs: 60_000,
+        },
       }),
     ).rejects.toThrow("HUB_PORT_OCCUPIED");
 
@@ -1001,6 +1141,7 @@ describe("hub server", () => {
       await new Promise<void>((settle) => socket.connect(server.port, "127.0.0.1", settle));
       socket.write(
         "POST /factories HTTP/1.1\r\nhost: 127.0.0.1\r\nconnection: keep-alive\r\n" +
+          `authorization: Bearer ${TEST_TOKEN}\r\n` +
           "content-type: application/json\r\ncontent-length: 100\r\n\r\n{",
       );
       await new Promise((settle) => setTimeout(settle, 20));
@@ -1154,6 +1295,7 @@ describe("hub server", () => {
     await new Promise<void>((settle) => socket.connect(server.port, "127.0.0.1", settle));
     socket.write(
       `POST /factories/${factory.id}/cells HTTP/1.1\r\nhost: 127.0.0.1\r\n` +
+        `authorization: Bearer ${TEST_TOKEN}\r\n` +
         `content-type: application/json\r\nconnection: close\r\n` +
         `content-length: ${Buffer.byteLength(payload)}\r\n\r\n`,
     );
@@ -1186,5 +1328,254 @@ describe("hub server", () => {
     await server.close();
 
     expect(existsSync(worktreePathFor(repo, factory.id, cell.id))).toBe(true);
+  });
+});
+
+describe("hub http auth", () => {
+  it("gates all three mutating routes on the bearer", async () => {
+    const { base } = await startHub();
+    const factory = await createFactory(base);
+
+    for (const path of [
+      "/factories",
+      `/factories/${factory.id}/cells`,
+      `/factories/${factory.id}/cells/c1/retry`,
+    ]) {
+      const refused = await send(base, "POST", path, { name: "factory-1" }, { token: null });
+
+      expect(refused.status).toBe(401);
+      expect(anErrorBody(refused.body)).toEqual({ code: "UNAUTHORIZED", details: {} });
+    }
+  });
+
+  it("answers a wrong token with the identical body a missing one gets", async () => {
+    const { base } = await startHub();
+
+    const missing = await send(base, "POST", "/factories", { name: "factory-1" }, { token: null });
+    const wrong = await send(
+      base,
+      "POST",
+      "/factories",
+      { name: "factory-1" },
+      { token: "not-the-token" },
+    );
+
+    expect(wrong.status).toBe(401);
+    expect(wrong.body).toEqual(missing.body);
+  });
+
+  it("refuses a foreign origin even with the right bearer", async () => {
+    const { base } = await startHub();
+
+    for (const origin of ["http://evil.example", "null"]) {
+      const refused = await send(base, "POST", "/factories", { name: "factory-1" }, { origin });
+
+      expect(refused.status).toBe(403);
+      expect(anErrorBody(refused.body)).toEqual({ code: "ORIGIN_REFUSED", details: {} });
+    }
+  });
+
+  it("accepts an allowlisted origin with the bearer", async () => {
+    const { base } = await startHub();
+
+    const created = await send(base, "POST", "/factories", { name: "factory-1" }, {
+      origin: "http://localhost:4270",
+    });
+
+    expect(created.status).toBe(201);
+    expect(aFactoryBody(created.body).name).toBe("factory-1");
+  });
+
+  it("leaves the read routes open", async () => {
+    const { base } = await startHub();
+
+    for (const path of ["/health", "/status", "/env"]) {
+      expect((await send(base, "GET", path, undefined, { token: null })).status).toBe(200);
+    }
+  });
+
+  it("refuses an unauthenticated POST before it reads the body or touches the store", async () => {
+    const { base, deps } = await startHub();
+
+    // An array body is refused as not-an-object once read; 401 proves the gate ran first.
+    const refused = await send(base, "POST", "/factories", [], { token: null });
+
+    expect(anErrorBody(refused.body).code).toBe("UNAUTHORIZED");
+    expect(deps.store.listFactories()).toEqual([]);
+  });
+});
+
+describe("hub websocket shutdown", () => {
+  it("closes websocket clients with 1001 and resolves after they are gone", async () => {
+    const { server } = await startHub();
+    const socket = await openSocket(server, "/ws/hub/summary");
+    const code = closeCode(socket);
+
+    await server.close();
+
+    expect(await code).toBe(1001);
+    expect(socket.readyState).toBe(WebSocket.CLOSED);
+  });
+
+  it("terminates websocket clients immediately when forced", async () => {
+    const { server } = await startHub();
+    const socket = await openSocket(server, "/ws/hub/summary");
+    const code = closeCode(socket);
+
+    await server.close(true);
+
+    expect(await code).toBe(1006);
+  });
+
+  it("retires a paused subscriber when its write crosses the fan-out bound", async () => {
+    const observed = observedBus();
+    const { server, deps } = await startHub(0, undefined, {
+      bus: observed.bus,
+      maxBufferedBytes: 64 * 1024,
+      closeGraceMs: 200,
+    });
+    const peer = await pausedUpgrade(server);
+    const send = vi.spyOn(WebSocket.prototype, "send");
+    const close = vi.spyOn(WebSocket.prototype, "close");
+    const event: BusEvent = {
+      type: "factory.created",
+      factory: {
+        id: factoryId("f-1"),
+        name: "x".repeat(4 * 1024 * 1024),
+        charterPath: null,
+        runState: "running",
+      },
+    };
+
+    try {
+      deps.bus.emit(event);
+      // The crossing write is the peer's last: the second event is never sent.
+      deps.bus.emit(event);
+
+      await vi.waitFor(() => expect(close).toHaveBeenCalledWith(1008));
+      expect(send).toHaveBeenCalledTimes(1);
+    } finally {
+      send.mockRestore();
+      close.mockRestore();
+    }
+
+    const startedAt = Date.now();
+    await expect(server.close()).resolves.toBeUndefined();
+    expect(Date.now() - startedAt).toBeLessThan(2_000);
+    expect(observed.live()).toBe(0);
+    peer.socket.destroy();
+  });
+
+  it("bounds a graceful close behind a peer that never answers the close frame", async () => {
+    const observed = observedBus();
+    const { server } = await startHub(0, undefined, { bus: observed.bus, closeGraceMs: 200 });
+    const peer = await pausedUpgrade(server);
+
+    const startedAt = Date.now();
+    await expect(server.close()).resolves.toBeUndefined();
+
+    // The HTTP drain bound (5 s) plus the WebSocket grace plus a second of slack.
+    expect(Date.now() - startedAt).toBeLessThan(5_000 + 200 + 1_000);
+    expect(observed.live()).toBe(0);
+    peer.socket.destroy();
+  });
+
+  it("refuses an upgrade while closing and leaves no socket behind", async () => {
+    const hold = barrier();
+    const { base, server } = await startHub(0, undefined, { beforeLand: hold.beforeLand });
+    const factory = await createFactory(base);
+    const landing = createCell(base, factory.id, {
+      repo: await newRepo(),
+      charterText: "# charter\n",
+    });
+    await hold.entered;
+
+    const closing = server.close();
+    const refused = await refusedUpgrade(server, "/ws/hub/summary");
+
+    hold.release();
+    await landing;
+    await closing;
+
+    expect(refused).toBe("Unexpected server response: 503");
+    // The listener is gone, so the refused upgrade left no socket or watcher behind.
+    const after = await refusedUpgrade(server, "/ws/hub/summary");
+    expect(after.includes("ECONNREFUSED")).toBe(true);
+  });
+});
+
+describe("hub websocket subscription lifecycle", () => {
+  it("subscribes once the listener owns the port and disposes when close resolves", async () => {
+    const observed = observedBus();
+    const { server } = await startHub(0, undefined, { bus: observed.bus });
+    expect(observed.live()).toBe(1);
+
+    let liveAtResolve: number | undefined;
+    await server.close().then(() => {
+      liveAtResolve = observed.live();
+    });
+
+    expect(liveAtResolve).toBe(0);
+  });
+
+  it("disposes the subscription on a forced close", async () => {
+    const observed = observedBus();
+    const { server } = await startHub(0, undefined, { bus: observed.bus });
+
+    let liveAtResolve: number | undefined;
+    await server.close(true).then(() => {
+      liveAtResolve = observed.live();
+    });
+
+    expect(liveAtResolve).toBe(0);
+  });
+
+  it("subscribes nothing when the port is already bound", async () => {
+    const first = await startHub();
+    const observed = observedBus();
+
+    await expect(
+      startServer({
+        port: first.server.port,
+        deps: {
+          store: createStore(),
+          bus: observed.bus,
+          token: TEST_TOKEN,
+          db: await newDb(),
+          slotCap: 3,
+          ttlMs: 60_000,
+        },
+      }),
+    ).rejects.toThrow("HUB_PORT_OCCUPIED");
+
+    expect(observed.live()).toBe(0);
+  });
+
+  it("keeps the subscription and its clients when a graceful close is refused", async () => {
+    const observed = observedBus();
+    const db = await newDb();
+    const { base, server, deps } = await startHub(
+      0,
+      dbFailingOn(db, "UPDATE leases SET expires_at").db,
+      { bus: observed.bus },
+    );
+    const factory = await createFactory(base);
+    const socket = await openSocket(server, "/ws/hub/summary");
+    const frame = new Promise<Record<string, unknown>>((settle) =>
+      socket.once("message", (data) => settle(JSON.parse(String(data)) as Record<string, unknown>)),
+    );
+
+    const refused = await createCell(base, factory.id, {
+      repo: await newRepo("node_modules/\n"),
+      charterText: "# charter\n",
+    });
+    expect(refused.status).toBe(409);
+
+    await expect(server.close()).rejects.toThrow("HUB_PENDING_LANDINGS");
+    expect(observed.live()).toBe(1);
+
+    // The still-connected client receives an event emitted after the refusal.
+    deps.bus.emit({ type: "factory.created", factory });
+    expect(record((await frame)["event"])).toMatchObject({ type: "factory.created" });
   });
 });

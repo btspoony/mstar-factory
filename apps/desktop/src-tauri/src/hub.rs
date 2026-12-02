@@ -1,13 +1,34 @@
+use std::future::Future;
 use std::path::PathBuf;
 use std::time::Duration;
+
+use futures_util::{Stream, StreamExt};
+use serde::{Deserialize, Serialize};
+use tokio::net::TcpStream;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::handshake::client::{Request, Response};
+use tokio_tungstenite::tungstenite::http::HeaderValue;
+use tokio_tungstenite::tungstenite::{Error as WsError, Message, Result as WsResult};
+use tokio_tungstenite::{connect_async, MaybeTlsStream, WebSocketStream};
 
 use crate::error::ShellError;
 
 /// A-21 fixes the port; `packages/hub/src/cli.ts` (DEFAULT_PORT) carries the same number.
 pub const ORIGIN: &str = "http://127.0.0.1:4270";
 
+/// The same fixed port, for the two `ws.ts` endpoints.
+const WS_ORIGIN: &str = "ws://127.0.0.1:4270";
+
 const PING_TIMEOUT: Duration = Duration::from_secs(2);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// An unanswered WebSocket upgrade is dropped after this: a stalled handshake must
+/// surface as `hub.disconnected` instead of leaving the page pending forever.
+pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// The authenticated socket `connect` hands back; the command owns it for one
+/// subscription and never parts with the stream type.
+pub type HubSocket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
 /// Where the Hub's token file lives. `None` unless the state directory is an
 /// absolute path — an empty or relative value reads as not configured instead
@@ -15,6 +36,148 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(15);
 pub fn token_path() -> Option<PathBuf> {
     let dir = PathBuf::from(std::env::var_os("MSTAR_HUB_STATE_DIR")?);
     dir.is_absolute().then(|| dir.join("hub.token"))
+}
+
+/// One path segment: anything outside the unreserved set is percent-encoded, so
+/// a factory id can never introduce a second segment.
+fn encode_segment(value: &str) -> String {
+    let mut encoded = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
+                encoded.push(byte as char);
+            }
+            _ => encoded.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    encoded
+}
+
+/// `ws.ts` `^/ws/hub/summary$`.
+pub fn summary_url() -> String {
+    format!("{WS_ORIGIN}/ws/hub/summary")
+}
+
+/// `ws.ts` `^/ws/factories/<one segment>/stage$`.
+pub fn stage_url(factory_id: &str) -> String {
+    format!("{WS_ORIGIN}/ws/factories/{}/stage", encode_segment(factory_id))
+}
+
+/// The upgrade request: the bearer is the only place the token leaves
+/// `TokenCell`, and it never appears in an error message.
+fn upgrade_request(url: &str, token: &str) -> Result<Request, ShellError> {
+    let unreachable =
+        |error: String| ShellError::new("HUB_UNREACHABLE", format!("Hub unreachable: {error}"));
+    let mut request = url
+        .into_client_request()
+        .map_err(|error| unreachable(error.to_string()))?;
+    let bearer = HeaderValue::from_str(&format!("Bearer {token}"))
+        .map_err(|_| unreachable("the bearer is not a header value".to_string()))?;
+    request.headers_mut().insert("authorization", bearer);
+    Ok(request)
+}
+
+/// `connect` with the transport injected, so a test can hold a connect open and
+/// resolve it — or drop it — by hand. The request is built here either way, so
+/// the bearer never leaves this module.
+pub async fn connect_with<C, F>(
+    connector: C,
+    url: &str,
+    token: &str,
+) -> Result<HubSocket, ShellError>
+where
+    C: FnOnce(Request) -> F,
+    F: Future<Output = Result<(HubSocket, Response), WsError>>,
+{
+    let request = upgrade_request(url, token)?;
+    match connector(request).await {
+        Ok((socket, _)) => Ok(socket),
+        // A refused upgrade is an HTTP answer — 401, 403 or 404 by `ws.ts`.
+        Err(WsError::Http(response)) => Err(ShellError::new(
+            "HUB_WS_REFUSED",
+            format!("WebSocket upgrade answered HTTP {}", response.status().as_u16()),
+        )),
+        Err(error) => Err(ShellError::new(
+            "HUB_UNREACHABLE",
+            format!("Hub unreachable: {error}"),
+        )),
+    }
+}
+
+/// `connect` bounded by `timeout`: an upgrade that never answers is dropped and
+/// reported as unreachable. There is no retry: a user refresh may subscribe again.
+pub async fn connect_within(
+    timeout: Duration,
+    url: &str,
+    token: &str,
+) -> Result<HubSocket, ShellError> {
+    match tokio::time::timeout(
+        timeout,
+        connect_with(|request| connect_async(request), url, token),
+    )
+    .await
+    {
+        Ok(result) => result,
+        Err(_) => Err(ShellError::new(
+            "HUB_UNREACHABLE",
+            format!("Hub unreachable: WebSocket handshake did not complete within {timeout:?}"),
+        )),
+    }
+}
+
+/// Opens one authenticated socket.
+pub async fn connect(url: &str, token: &str) -> Result<HubSocket, ShellError> {
+    connect_within(CONNECT_TIMEOUT, url, token).await
+}
+
+/// One Hub event as the webview sees it: the wire envelope itself. `seq` is the
+/// Hub's monotonic counter; `0` marks the synthetic `hub.disconnected` frame.
+#[derive(Debug, Deserialize, Serialize)]
+pub struct HubEventFrame {
+    pub seq: u64,
+    pub event: serde_json::Value,
+}
+
+pub fn disconnected(code: Option<u16>) -> HubEventFrame {
+    HubEventFrame {
+        seq: 0,
+        event: serde_json::json!({ "type": "hub.disconnected", "code": code }),
+    }
+}
+
+/// Relays one Hub frame per text message into `sink`, then one synthetic
+/// `hub.disconnected` frame when the socket closes, fails or ends. A sink that
+/// rejects (its consumer is gone) ends the relay with no further frame; the
+/// caller drops the socket with it, which closes the connection.
+pub async fn run_subscription<S, F>(mut stream: S, mut sink: F)
+where
+    S: Stream<Item = WsResult<Message>> + Unpin,
+    F: FnMut(HubEventFrame) -> Result<(), String>,
+{
+    while let Some(message) = stream.next().await {
+        match message {
+            Ok(message) if message.is_text() => {
+                // Text outside the envelope carries no event to forward.
+                if let Ok(text) = message.to_text() {
+                    if let Ok(frame) = serde_json::from_str::<HubEventFrame>(text) {
+                        if sink(frame).is_err() {
+                            return;
+                        }
+                    }
+                }
+            }
+            Ok(Message::Close(frame)) => {
+                let _ = sink(disconnected(frame.map(|frame| u16::from(frame.code))));
+                return;
+            }
+            Ok(_) => {}
+            Err(_) => {
+                let _ = sink(disconnected(None));
+                return;
+            }
+        }
+    }
+    let _ = sink(disconnected(None));
 }
 
 /// One GET against a fixed loopback origin, answering with the status and the raw
@@ -69,6 +232,7 @@ mod tests {
     use super::*;
     use std::io::{Read, Write};
     use std::net::{SocketAddr, TcpListener, TcpStream};
+    use std::time::Instant;
     use std::sync::{Arc, Mutex, PoisonError};
     use std::thread::JoinHandle;
 
@@ -243,5 +407,246 @@ mod tests {
             Some(value) => std::env::set_var("MSTAR_HUB_STATE_DIR", value),
             None => std::env::remove_var("MSTAR_HUB_STATE_DIR"),
         }
+    }
+
+    /// One endpoint that completes the WebSocket handshake only when the
+    /// request carries `expected`; anything else answers `401` from the same
+    /// handshake. The recorded header is what the client actually sent.
+    async fn serve_handshake(expected: &'static str) -> (String, Arc<Mutex<Option<String>>>) {
+        use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
+        use tokio_tungstenite::tungstenite::http::{Response as HttpResponse, StatusCode};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let slot = Arc::clone(&seen);
+        tokio::spawn(async move {
+            let Ok((stream, _)) = listener.accept().await else {
+                return;
+            };
+            let handshake = tokio_tungstenite::accept_hdr_async(
+                stream,
+                move |request: &Request, response: Response| {
+                    let presented = request
+                        .headers()
+                        .get("authorization")
+                        .and_then(|value| value.to_str().ok())
+                        .map(str::to_string);
+                    *slot.lock().unwrap_or_else(PoisonError::into_inner) = presented.clone();
+                    if presented.as_deref() == Some(expected) {
+                        Ok(response)
+                    } else {
+                        Err(HttpResponse::builder()
+                            .status(StatusCode::UNAUTHORIZED)
+                            .body(Some("unauthorized".to_string()))
+                            .expect("a fixed 401 response builds"))
+                    }
+                },
+            );
+            // The client drops the socket right after `connect`; the outcome is
+            // read from `seen` and the 401 the client received.
+            let _ = handshake.await;
+        });
+        (format!("ws://{addr}/ws/hub/summary"), seen)
+    }
+
+    #[tokio::test]
+    async fn connect_sends_the_bearer_and_maps_refusals() {
+        let (url, seen) = serve_handshake("Bearer test-token").await;
+        let socket = connect(&url, "test-token").await.unwrap();
+        drop(socket);
+        assert_eq!(
+            seen.lock().unwrap_or_else(PoisonError::into_inner).as_deref(),
+            Some("Bearer test-token"),
+            "the upgrade request must carry the bearer"
+        );
+
+        // A refused upgrade is the HTTP status, and the message names no token.
+        let (url, _) = serve_handshake("Bearer test-token").await;
+        let error = connect(&url, "wrong-token").await.err().expect("the upgrade is refused");
+        assert_eq!(error.code, "HUB_WS_REFUSED");
+        assert!(error.message.contains("401"), "{}", error.message);
+        assert!(!error.message.contains("wrong-token"));
+
+        // Nothing listening is a transport failure, not a refusal.
+        let dead = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = dead.local_addr().unwrap();
+        drop(dead);
+        let error = connect(&format!("ws://{addr}/ws/hub/summary"), "test-token")
+            .await
+            .err()
+            .expect("the port is closed");
+        assert_eq!(error.code, "HUB_UNREACHABLE");
+    }
+
+    /// A peer that accepts the TCP connection and never answers the upgrade; the
+    /// worker ends when the client's socket closes, which it signals on `closed`.
+    fn stalling_peer() -> (String, std::sync::mpsc::Receiver<()>, JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (closed_tx, closed_rx) = std::sync::mpsc::channel::<()>();
+        let worker = std::thread::spawn(move || {
+            let Ok((mut stream, _)) = listener.accept() else {
+                return;
+            };
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+            let mut buffer = [0u8; 1024];
+            loop {
+                match stream.read(&mut buffer) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {}
+                }
+            }
+            let _ = closed_tx.send(());
+        });
+        (format!("ws://{addr}/ws/hub/summary"), closed_rx, worker)
+    }
+
+    #[tokio::test]
+    async fn connect_within_bounds_a_stalled_handshake() {
+        let (url, closed, worker) = stalling_peer();
+        let started = Instant::now();
+
+        let error = connect_within(Duration::from_millis(200), &url, "test-token")
+            .await
+            .err()
+            .expect("the stalled handshake is abandoned");
+
+        assert_eq!(error.code, "HUB_UNREACHABLE");
+        assert!(error.message.contains("handshake"), "{}", error.message);
+        assert!(started.elapsed() < Duration::from_secs(2));
+        // The dropped future closed its socket, and the peer sees the connection end.
+        assert!(
+            closed.recv_timeout(Duration::from_secs(2)).is_ok(),
+            "the peer must observe the abandoned connection close"
+        );
+        let _ = worker.join();
+    }
+
+    #[tokio::test]
+    async fn a_timed_out_connect_reports_hub_disconnected_and_retires_the_entry() {
+        use crate::subscriptions::SubscriptionRegistry;
+
+        let (url, _closed, worker) = stalling_peer();
+        let registry = SubscriptionRegistry::default();
+        let generation = registry.begin("main", registry.epoch("main")).unwrap();
+        let (start, waiting) = tokio::sync::oneshot::channel::<()>();
+        let _ = start.send(());
+        let mut frames = Vec::new();
+
+        registry
+            .drive(
+                "main",
+                generation,
+                waiting,
+                connect_within(Duration::from_millis(200), &url, "test-token"),
+                |frame| {
+                    frames.push(frame);
+                    Ok(())
+                },
+            )
+            .await;
+
+        assert!(registry.get("main").is_none(), "the failed entry is retired");
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0].seq, 0);
+        assert_eq!(frames[0].event["type"], "hub.disconnected");
+        assert_eq!(frames[0].event["code"], serde_json::Value::Null);
+        let _ = worker.join();
+    }
+
+    #[test]
+    fn urls_match_the_two_hub_endpoints() {
+        assert_eq!(summary_url(), "ws://127.0.0.1:4270/ws/hub/summary");
+        assert_eq!(
+            stage_url("factory-1"),
+            "ws://127.0.0.1:4270/ws/factories/factory-1/stage"
+        );
+        // One segment only: a slash or a space cannot add a path segment.
+        assert_eq!(
+            stage_url("a/b c"),
+            "ws://127.0.0.1:4270/ws/factories/a%2Fb%20c/stage"
+        );
+    }
+
+    #[tokio::test]
+    async fn run_subscription_relays_the_envelope_and_reports_a_close_or_an_end() {
+        // A frame in the Hub's envelope arrives as itself, same seq; the stream
+        // ending right after adds the disconnected frame.
+        let mut frames = Vec::new();
+        let stream = futures_util::stream::iter(vec![Ok(Message::text(
+            r#"{"seq":7,"event":{"type":"factory.created","factory":{"id":"f1"}}}"#,
+        ))]);
+        run_subscription(stream, |frame| {
+            frames.push(frame);
+            Ok(())
+        })
+        .await;
+        assert_eq!(frames.len(), 2);
+        assert_eq!(frames[0].seq, 7);
+        assert_eq!(frames[0].event["type"], "factory.created");
+        assert_eq!(frames[1].event["type"], "hub.disconnected");
+
+        // A server close ends the relay with the synthetic frame, code null here.
+        let mut frames = Vec::new();
+        let stream = futures_util::stream::iter(vec![
+            Ok(Message::text(r#"{"seq":8,"event":{"type":"cell.created"}}"#)),
+            Ok(Message::Close(None)),
+        ]);
+        run_subscription(stream, |frame| {
+            frames.push(frame);
+            Ok(())
+        })
+        .await;
+        assert_eq!(frames.len(), 2);
+        assert_eq!(frames[1].seq, 0);
+        assert_eq!(frames[1].event["type"], "hub.disconnected");
+        assert_eq!(frames[1].event["code"], serde_json::Value::Null);
+
+        // A close frame's code is carried through to the webview.
+        use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
+        use tokio_tungstenite::tungstenite::protocol::frame::CloseFrame;
+        let mut frames = Vec::new();
+        let stream = futures_util::stream::iter(vec![Ok(Message::Close(Some(CloseFrame {
+            code: CloseCode::Away,
+            reason: "".into(),
+        })))]);
+        run_subscription(stream, |frame| {
+            frames.push(frame);
+            Ok(())
+        })
+        .await;
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0].event["code"], 1001);
+
+        // A stream that ends without a close frame still reports the drop.
+        let mut frames = Vec::new();
+        let stream = futures_util::stream::empty::<WsResult<Message>>();
+        run_subscription(stream, |frame| {
+            frames.push(frame);
+            Ok(())
+        })
+        .await;
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0].event["type"], "hub.disconnected");
+    }
+
+    /// A consumer that is gone ends the relay at once: no `hub.disconnected`
+    /// frame is attempted, because there is nobody left to receive it.
+    #[tokio::test]
+    async fn run_subscription_stops_at_a_rejected_sink_without_a_disconnected_frame() {
+        let mut frames = Vec::new();
+        let stream = futures_util::stream::iter(vec![
+            Ok(Message::text(r#"{"seq":9,"event":{"type":"cell.created"}}"#)),
+            Ok(Message::Close(None)),
+        ]);
+        run_subscription(stream, |frame| {
+            frames.push(frame);
+            Err("the channel is closed".to_string())
+        })
+        .await;
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0].seq, 9);
+        assert_eq!(frames[0].event["type"], "cell.created");
     }
 }

@@ -2,7 +2,7 @@ import { existsSync } from "node:fs";
 import { afterEach, describe, expect, it } from "vitest";
 import type { FactoryId } from "../../packages/node/src/domain/index.js";
 import { worktreePathFor } from "../../packages/node/src/workspace/worktree.js";
-import { request } from "./fixtures/http.js";
+import { authedRequest, request } from "./fixtures/http.js";
 import {
   expireAllLeases,
   listLeases,
@@ -45,8 +45,8 @@ afterEach(async (context) => {
   }
 });
 
-async function createFactory(base: string): Promise<FactoryBody> {
-  const created = await request(base, "POST", "/factories", { name: "e2e" });
+async function createFactory(base: string, token: string): Promise<FactoryBody> {
+  const created = await authedRequest(base, "POST", "/factories", token, { name: "e2e" });
   expect(created.status).toBe(201);
   return created.body as FactoryBody;
 }
@@ -58,12 +58,12 @@ describe("recovery", () => {
 
     const a = await startHub(repo.stateDir);
     const baseA = `http://127.0.0.1:${a.port}`;
-    const factory = await createFactory(baseA);
+    const factory = await createFactory(baseA, a.token);
 
     const cells: CellBody[] = [];
     // The entry's `slotCap` is 4: four cells fill the slots exactly.
     for (let index = 0; index < 4; index += 1) {
-      const landed = await request(baseA, "POST", `/factories/${factory.id}/cells`, {
+      const landed = await authedRequest(baseA, "POST", `/factories/${factory.id}/cells`, a.token, {
         repo: repo.repo,
         charterText: `# cell ${index}\n`,
       });
@@ -102,9 +102,15 @@ describe("recovery", () => {
       body: { factories: [], cells: [], pending: [] },
     });
 
-    const factoryB = await createFactory(baseB);
+    const factoryB = await createFactory(baseB, b.token);
     const landing = { repo: repo.repo, charterText: "# recovered\n" };
-    const refused = await request(baseB, "POST", `/factories/${factoryB.id}/cells`, landing);
+    const refused = await authedRequest(
+      baseB,
+      "POST",
+      `/factories/${factoryB.id}/cells`,
+      b.token,
+      landing,
+    );
     expect(refused.status).toBe(409);
     const { error } = refused.body as ErrorBody;
     expect(error.code).toBe("LEASE_REFUSED");
@@ -112,7 +118,13 @@ describe("recovery", () => {
     expect(error.details["reason"]).toBe("waiting_global_slot");
 
     expireAllLeases(leasesDb);
-    const relanded = await request(baseB, "POST", `/factories/${factoryB.id}/cells`, landing);
+    const relanded = await authedRequest(
+      baseB,
+      "POST",
+      `/factories/${factoryB.id}/cells`,
+      b.token,
+      landing,
+    );
     expect(relanded.status).toBe(201);
     const recovered = relanded.body as CellBody;
     expect(recovered.state).toBe("READY");

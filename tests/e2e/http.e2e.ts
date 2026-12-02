@@ -2,7 +2,7 @@ import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import type { ProbeReport } from "../../packages/hub/src/env-probe.js";
-import { request } from "./fixtures/http.js";
+import { authedRequest, request } from "./fixtures/http.js";
 import { cleanupHubs, startHub, type SpawnedHub } from "./fixtures/process.js";
 import { makeRepo, type TempRepo } from "./fixtures/repo.js";
 
@@ -49,6 +49,7 @@ describe("http", () => {
   it("answers health, status, factories, cells and the request-level refusals", async () => {
     const { hub } = await spawn();
     const base = `http://127.0.0.1:${hub.port}`;
+    const token = hub.token;
 
     expect(await request(base, "GET", "/health")).toEqual({ status: 200, body: { ok: true } });
     expect(await request(base, "GET", "/status")).toEqual({
@@ -56,15 +57,15 @@ describe("http", () => {
       body: { factories: [], cells: [], pending: [] },
     });
 
-    const created = await request(base, "POST", "/factories", { name: "e2e" });
+    const created = await authedRequest(base, "POST", "/factories", token, { name: "e2e" });
     expect(created.status).toBe(201);
     expect(created.body).toMatchObject({ name: "e2e", charterPath: null, runState: "running" });
     const factory = created.body as FactoryBody;
     expect(typeof factory.id).toBe("string");
 
-    const notJson = await request(base, "POST", "/factories", "not json");
-    const nameless = await request(base, "POST", "/factories", {});
-    const relative = await request(base, "POST", `/factories/${factory.id}/cells`, {
+    const notJson = await authedRequest(base, "POST", "/factories", token, "not json");
+    const nameless = await authedRequest(base, "POST", "/factories", token, {});
+    const relative = await authedRequest(base, "POST", `/factories/${factory.id}/cells`, token, {
       repo: "relative/repo",
       charterText: "# e2e\n",
     });

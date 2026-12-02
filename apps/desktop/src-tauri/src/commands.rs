@@ -1,12 +1,15 @@
 use std::path::PathBuf;
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Instant;
 
 use serde::Serialize;
-use tauri::State;
+use tauri::ipc::Channel;
+use tauri::{State, WebviewWindow};
 
 use crate::error::ShellError;
 use crate::hub;
+pub use crate::hub::HubEventFrame;
+use crate::subscriptions::SubscriptionRegistry;
 
 /// The token lives here after `read_hub_token`; managed by `run()`. `ping_hub`
 /// and `probe_env` read it from this cell, never from disk, so one refresh is
@@ -179,6 +182,84 @@ pub async fn probe_env(cell: State<'_, TokenCell>) -> Result<serde_json::Value, 
     let token = current_token(&cell);
     let (status, body) = hub::get_env(token.as_deref()).await?;
     probe_result(status, &body)
+}
+
+/// One socket per webview window, owned by the managed registry: a new call
+/// replaces the window's prior task, the `Destroyed` listener installed at
+/// setup or a generation-scoped `unsubscribe_hub_events` aborts it, and a failed
+/// `channel.send` ends it. There is no reconnect (A-22). The returned id is the
+/// subscription's generation, the only handle a later teardown may use.
+#[tauri::command]
+pub async fn subscribe_hub_events(
+    window: WebviewWindow,
+    epoch: u64,
+    kind: String,
+    factory_id: Option<String>,
+    channel: Channel<HubEventFrame>,
+    cell: State<'_, TokenCell>,
+    registry: State<'_, Arc<SubscriptionRegistry>>,
+) -> Result<u64, ShellError> {
+    let url = match kind.as_str() {
+        "summary" => hub::summary_url(),
+        "stage" => hub::stage_url(factory_id.as_deref().ok_or_else(|| {
+            ShellError::new("BAD_REQUEST", "a stage subscription requires a factory id")
+        })?),
+        other => {
+            return Err(ShellError::new(
+                "BAD_REQUEST",
+                format!("unknown subscription kind: {other}"),
+            ))
+        }
+    };
+    // The bearer is added inside `hub::connect` and nowhere else.
+    let token = current_token(&cell).ok_or_else(|| {
+        ShellError::new("HUB_TOKEN_UNCONFIGURED", "the Hub token is not configured")
+    })?;
+    let label = window.label().to_string();
+    let registry = Arc::clone(registry.inner());
+
+    // Prologue without an await: a command carrying a stale document epoch is
+    // refused before anything is created or replaced, the `Pending` entry
+    // exists, the task is spawned behind a start barrier and its handle is
+    // attached before the barrier opens.
+    let generation = registry.begin(&label, epoch)?;
+    let (start, waiting) = tokio::sync::oneshot::channel::<()>();
+    let task = {
+        let registry = Arc::clone(&registry);
+        let task_label = label.clone();
+        tauri::async_runtime::spawn(async move {
+            registry
+                .drive(
+                    &task_label,
+                    generation,
+                    waiting,
+                    hub::connect(&url, &token),
+                    |frame| {
+                        // A closed window leaves nothing to send to; the task ends with it.
+                        channel.send(frame).map_err(|error| error.to_string())
+                    },
+                )
+                .await;
+        })
+    };
+    // A refused attach (the entry was replaced or destroyed in between) drops
+    // `start` with the task, so it ends without ever connecting.
+    if registry.attach(&label, generation, task) {
+        let _ = start.send(());
+    }
+    Ok(generation)
+}
+
+/// Generation-scoped teardown from the webview: only the caller's own
+/// subscription is removed, so a delayed pagehide from an older page can never
+/// retire the page that replaced it. `true` when the generation was current.
+#[tauri::command]
+pub async fn unsubscribe_hub_events(
+    window: WebviewWindow,
+    generation: u64,
+    registry: State<'_, Arc<SubscriptionRegistry>>,
+) -> Result<bool, ShellError> {
+    Ok(registry.remove_if(&window.label().to_string(), generation))
 }
 
 #[cfg(test)]

@@ -1,26 +1,30 @@
 #!/usr/bin/env node
 import { realpathSync } from "node:fs";
 import { readFile } from "node:fs/promises";
-import { resolve } from "node:path";
+import { isAbsolute, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 // A `.ts` specifier keeps `node cli.ts` runnable: Node's type stripping does not map `./x.js` to
 // `./x.ts`. The package tsconfig allows it (it is already `noEmit`).
+import { dshAssertCommand } from "./dsh/cli.ts";
 import { probeEnvironment, type ProbeReport } from "./env-probe.ts";
+import { resolveStateDir } from "./state-dir.ts";
+import { readToken } from "./token.ts";
 
 const DEFAULT_PORT = 4270;
 
 const USAGE = [
-  "usage: hub factory create <name> [--charter <file>] [--port <n>]",
-  "       hub cell create <factoryId> --repo <path> --charter <file> [--base-port <n> --port-count <n>] [--port <n>]",
+  "usage: hub factory create <name> [--charter <file>] [--state-dir <dir>] [--port <n>]",
+  "       hub cell create <factoryId> --repo <path> --charter <file> [--base-port <n> --port-count <n>] [--state-dir <dir>] [--port <n>]",
   "       hub status [--port <n>]",
   "       hub env probe [--json]",
+  "       hub dsh assert --executable <path> --dsh-home <path> [--node <path>] [--profile <id>] [--json]",
   "       hub --help",
 ].join("\n");
 
 /** The flags each subcommand accepts; a known flag on the wrong command is a usage error. */
 const COMMAND_FLAGS: Readonly<Record<string, readonly string[]>> = {
-  "factory create": ["--charter", "--port"],
-  "cell create": ["--repo", "--charter", "--base-port", "--port-count", "--port"],
+  "factory create": ["--charter", "--state-dir", "--port"],
+  "cell create": ["--repo", "--charter", "--base-port", "--port-count", "--state-dir", "--port"],
   status: ["--port"],
   "env probe": ["--json"],
 };
@@ -35,7 +39,7 @@ interface Parsed {
 /** Flags that carry no value; recorded as `"true"` without consuming the next token. */
 const VALUELESS: Readonly<Record<string, true>> = { "--json": true };
 
-/** Every other `--name value` pair is taken as a flag; which ones a command accepts is checked later. */
+/** Every other `--name value` pair is taken as a flag; a repeat is usage, not a silent override. */
 function parse(argv: readonly string[]): Parsed | undefined {
   const positionals: string[] = [];
   const flags = new Map<string, string>();
@@ -46,6 +50,7 @@ function parse(argv: readonly string[]): Parsed | undefined {
       positionals.push(arg);
       continue;
     }
+    if (flags.has(arg)) return undefined;
     if (VALUELESS[arg] === true) {
       flags.set(arg, "true");
       continue;
@@ -98,21 +103,25 @@ function foreignFlag(parsed: Parsed, command: string): string | undefined {
   return undefined;
 }
 
+/** `token` is sent only on POST: a read route is open and must not carry a bearer (A-21). */
 async function request(
   out: Output,
   port: number,
   method: "GET" | "POST",
   path: string,
   body?: Record<string, unknown>,
+  token?: string,
 ): Promise<number> {
   const url = `http://127.0.0.1:${port}${path}`;
   let response: Response;
   try {
     response = await fetch(url, {
       method,
-      ...(body === undefined
-        ? {}
-        : { headers: { "content-type": "application/json" }, body: JSON.stringify(body) }),
+      headers: {
+        ...(body === undefined ? {} : { "content-type": "application/json" }),
+        ...(method !== "POST" || token === undefined ? {} : { authorization: `Bearer ${token}` }),
+      },
+      ...(body === undefined ? {} : { body: JSON.stringify(body) }),
     });
   } catch (cause) {
     return emit(out, {
@@ -130,6 +139,58 @@ async function request(
     });
   }
   return emit(out, payload);
+}
+
+type Auth =
+  | { readonly ok: true; readonly token: string }
+  | { readonly ok: false; readonly exit: number };
+
+/** `--state-dir` syntax before any file I/O: an explicit relative path is usage, never a read. */
+function stateDirUsage(parsed: Parsed, out: Output): number | undefined {
+  const flagged = flag(parsed, "--state-dir");
+  return flagged !== undefined && !isAbsolute(flagged)
+    ? usage(out, "--state-dir must be an absolute path")
+    : undefined;
+}
+
+/**
+ * The bearer a mutating command needs: `--state-dir` or else `MSTAR_HUB_STATE_DIR`; the token is
+ * read from `hub.token` there. Every failure answers before a request is built, so a missing state
+ * dir, an unreadable token or no token never reaches the Hub.
+ */
+function authFor(parsed: Parsed, out: Output): Auth {
+  const dir = resolveStateDir(flag(parsed, "--state-dir") ?? process.env.MSTAR_HUB_STATE_DIR);
+  if (!dir.ok) {
+    return { ok: false, exit: emit(out, { error: { code: dir.code, message: dir.message, details: {} } }) };
+  }
+  let token: string | undefined;
+  try {
+    token = readToken(dir.dir);
+  } catch (cause) {
+    return {
+      ok: false,
+      exit: emit(out, {
+        error: {
+          code: "HUB_TOKEN_UNREADABLE",
+          message: String(cause),
+          details: { dir: dir.dir },
+        },
+      }),
+    };
+  }
+  if (token === undefined) {
+    return {
+      ok: false,
+      exit: emit(out, {
+        error: {
+          code: "HUB_TOKEN_MISSING",
+          message: `hub.token not found under ${dir.dir}`,
+          details: { dir: dir.dir },
+        },
+      }),
+    };
+  }
+  return { ok: true, token };
 }
 
 /** A port slice is both fields or neither; a lone or non-integer field is a usage error. */
@@ -181,6 +242,10 @@ export async function cli(
     return 0;
   }
 
+  // `dsh assert` parses its own argv: it has a second `--help` and its own flag table, so neither
+  // the shared parser nor `COMMAND_FLAGS` sees it.
+  if (argv[0] === "dsh" && argv[1] === "assert") return dshAssertCommand(argv.slice(2), out);
+
   const parsed = parse(argv);
   if (parsed === undefined) return usage(out);
   const port = portOf(parsed);
@@ -207,9 +272,14 @@ export async function cli(
   }
 
   if (name === "factory create" && target !== undefined) {
+    // Syntax before any file I/O: a relative --state-dir is usage 2, not a charter read.
+    const syntax = stateDirUsage(parsed, out);
+    if (syntax !== undefined) return syntax;
     const charterPath = flag(parsed, "--charter");
     if (charterPath === undefined) {
-      return request(out, port, "POST", "/factories", { name: target });
+      const auth = authFor(parsed, out);
+      if (!auth.ok) return auth.exit;
+      return request(out, port, "POST", "/factories", { name: target }, auth.token);
     }
 
     // Same contract as `cell create`: a charter the caller cannot read never reaches the Hub.
@@ -221,13 +291,21 @@ export async function cli(
       });
     }
 
-    return request(out, port, "POST", "/factories", {
-      name: target,
-      charterPath: resolve(charterPath),
-    });
+    const auth = authFor(parsed, out);
+    if (!auth.ok) return auth.exit;
+    return request(
+      out,
+      port,
+      "POST",
+      "/factories",
+      { name: target, charterPath: resolve(charterPath) },
+      auth.token,
+    );
   }
 
   if (name === "cell create" && target !== undefined) {
+    const syntax = stateDirUsage(parsed, out);
+    if (syntax !== undefined) return syntax;
     const repo = flag(parsed, "--repo");
     const charter = flag(parsed, "--charter");
     const slice = sliceOf(parsed);
@@ -242,12 +320,22 @@ export async function cli(
       });
     }
 
-    return request(out, port, "POST", `/factories/${encodeURIComponent(target)}/cells`, {
-      // Resolved here: the Hub's cwd is not the caller's, so `--repo .` must leave concrete.
-      repo: resolve(repo),
-      charterText,
-      ...(slice === undefined ? {} : slice),
-    });
+    const auth = authFor(parsed, out);
+    if (!auth.ok) return auth.exit;
+
+    return request(
+      out,
+      port,
+      "POST",
+      `/factories/${encodeURIComponent(target)}/cells`,
+      {
+        // Resolved here: the Hub's cwd is not the caller's, so `--repo .` must leave concrete.
+        repo: resolve(repo),
+        charterText,
+        ...(slice === undefined ? {} : slice),
+      },
+      auth.token,
+    );
   }
 
   return usage(out);

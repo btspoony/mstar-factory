@@ -65,7 +65,7 @@ describe("shutdown", () => {
     const hub = await spawn();
     const base = `http://127.0.0.1:${hub.port}`;
 
-    const post = slowPost(base, "/factories", '{"name":"e2e"');
+    const post = slowPost(base, "/factories", hub.token, '{"name":"e2e"');
     await post.received;
     hub.stop("SIGTERM");
 
@@ -86,7 +86,7 @@ describe("shutdown", () => {
     const hub = await spawn();
     const base = `http://127.0.0.1:${hub.port}`;
 
-    const post = slowPost(base, "/factories", '{"name":"e2e"');
+    const post = slowPost(base, "/factories", hub.token, '{"name":"e2e"');
     await post.received;
     hub.stop("SIGTERM");
     // Two pending standard signals coalesce into one delivery. Only after the first is observably

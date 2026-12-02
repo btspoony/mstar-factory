@@ -11,11 +11,14 @@ type Handler<T extends BusEventType> = (event: Extract<BusEvent, { type: T }>) =
 export interface Bus {
   emit(event: BusEvent): void;
   on<T extends BusEventType>(type: T, handler: Handler<T>): void;
+  /** Sees every event, whatever its type; `on` subscribers of that type run first. Returns the way to stop delivery. */
+  onAny(handler: (event: BusEvent) => void): () => void;
 }
 
 /** In-process fan-out: subscribers of one type see every event of that type, in emit order. */
 export function createBus(): Bus {
   const handlers = new Map<BusEventType, Set<(event: BusEvent) => void>>();
+  const anyHandlers = new Set<(event: BusEvent) => void>();
   const queue: BusEvent[] = [];
   let draining = false;
 
@@ -29,6 +32,7 @@ export function createBus(): Bus {
       try {
         for (let next = queue.shift(); next !== undefined; next = queue.shift()) {
           for (const handler of handlers.get(next.type) ?? []) handler(next);
+          for (const handler of anyHandlers) handler(next);
         }
       } finally {
         draining = false;
@@ -40,6 +44,12 @@ export function createBus(): Bus {
       const set = handlers.get(type) ?? new Set();
       handlers.set(type, set);
       set.add(handler as (event: BusEvent) => void);
+    },
+    onAny(handler) {
+      anyHandlers.add(handler);
+      return () => {
+        anyHandlers.delete(handler);
+      };
     },
   };
 }

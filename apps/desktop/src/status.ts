@@ -42,21 +42,26 @@ export type PingOutcome =
  * 在线/离线 or another error verbatim — with the token state as a suffix,
  * never replacing it. The suffix is `token 未配置` when unconfigured, the
  * read error's message verbatim when the token file cannot be read; none
- * once configured.
+ * once configured. `lastEvent` appends the newest summary event after it.
  */
 export function hubStatus(
   configured: boolean,
   ping: PingOutcome,
   tokenError: ShellError | null = null,
+  lastEvent: string | null = null,
 ): HubState {
   const connectivity = ping.ok
     ? { label: `在线 ${ping.origin}`, tone: "ok" as Tone }
     : ping.error.code === "HUB_UNREACHABLE"
       ? { label: "离线", tone: "error" as Tone }
       : { label: ping.error.message, tone: "error" as Tone };
-  if (configured && tokenError === null) return connectivity;
+  const suffixes = [
+    tokenError?.message ?? (configured ? null : "token 未配置"),
+    lastEvent === null ? null : `最近事件 ${lastEvent}`,
+  ].filter((suffix): suffix is string => suffix !== null);
+  if (suffixes.length === 0) return connectivity;
   return {
-    label: `${connectivity.label} · ${tokenError?.message ?? "token 未配置"}`,
+    label: `${connectivity.label} · ${suffixes.join(" · ")}`,
     tone: tokenError === null ? connectivity.tone : "error",
   };
 }
@@ -110,4 +115,279 @@ export interface ProbePanel {
 export function probePanel(previous: ProbeRow[], outcome: ProbeOutcome): ProbePanel {
   if (outcome.ok) return { rows: probeRows(outcome.report), error: null };
   return { rows: previous, error: probeError(outcome.error) };
+}
+
+/** One `hub.summary` frame: the Hub's `{ seq, event }` envelope; `seq` 0 is `hub.disconnected`. */
+export interface HubEventFrame {
+  readonly seq: number;
+  readonly event: { readonly type: string };
+}
+
+declare global {
+  interface Window {
+    /** The document epoch Rust injects on `PageLoadEvent::Finished`. */
+    __MSTAR_DOC_EPOCH__?: number;
+  }
+}
+
+/** How often the flow re-checks for the injected epoch. */
+const EPOCH_POLL_MS = 50;
+/** How long to wait for the `Finished` injection before reporting it missing. */
+const EPOCH_WAIT_MS = 2000;
+
+function injectedEpoch(): number | undefined {
+  // The same object as `window` in the webview; read through `globalThis` so the
+  // flow stays testable without a DOM.
+  const value = (globalThis as { __MSTAR_DOC_EPOCH__?: number }).__MSTAR_DOC_EPOCH__;
+  return typeof value === "number" ? value : undefined;
+}
+
+/**
+ * The epoch Rust injected into this document on `Finished`; `null` when it never
+ * arrived. Nothing asks Rust for the epoch: an older document must keep seeing
+ * the value it was given, or its delayed command would look current.
+ */
+async function readDocEpoch(): Promise<number | null> {
+  const deadline = Date.now() + EPOCH_WAIT_MS;
+  for (;;) {
+    const epoch = injectedEpoch();
+    if (epoch !== undefined) return epoch;
+    if (Date.now() >= deadline) return null;
+    await new Promise((resolve) => setTimeout(resolve, EPOCH_POLL_MS));
+  }
+}
+
+/** One `invoke` into the Rust shell; only the flow below calls it. */
+export type Invoke = (command: string, args?: Record<string, unknown>) => Promise<unknown>;
+
+export interface RefreshFlowDeps {
+  readonly invoke: Invoke;
+  /** A fresh IPC channel that delivers summary frames to `onFrame`. */
+  readonly openChannel: (onFrame: (frame: HubEventFrame) => void) => unknown;
+  readonly showStatus: (
+    configured: boolean,
+    ping: PingOutcome,
+    tokenError: ShellError | null,
+    lastEvent: string | null,
+  ) => void;
+  readonly showPanel: (panel: ProbePanel) => void;
+  readonly rows: () => ProbeRow[];
+}
+
+/** A snapshot of what the flow last told the page. */
+export interface FlowState {
+  readonly configured: boolean;
+  readonly ping: PingOutcome;
+  readonly tokenError: ShellError | null;
+  readonly lastEvent: string | null;
+  readonly disposed: boolean;
+  /** The installed subscription's generation, or null when none is live. */
+  readonly live: number | null;
+  /** How many subscribe invokes are still unsettled. */
+  readonly pending: number;
+  /** Generations that reached an unsubscribe invoke. */
+  readonly unsubscribed: readonly number[];
+  /** Failures of those invokes, recorded instead of thrown. */
+  readonly unsubscribeErrors: readonly ShellError[];
+}
+
+export interface RefreshFlow {
+  refresh(): Promise<void>;
+  ensureSummarySubscription(): Promise<void>;
+  /** The page is going away: waits for every invoke, then retires each generation once. */
+  dispose(): Promise<void>;
+  state(): FlowState;
+}
+
+/**
+ * One refresh = `read_hub_token` → `ping_hub` → summary subscription → `probe_env`.
+ * The subscription starts once the token and the Hub are known good and before the
+ * probe, so a slow probe cannot hide events; it is idempotent while a generation is
+ * live or an invoke is pending, and only a `hub.disconnected` frame (or a refresh
+ * after it) starts a new one — never a reconnect loop.
+ *
+ * Each subscribe invoke is tracked on its own, so overlapping completions never
+ * clear another invoke's state, and every generation is unsubscribed at most once.
+ * `dispose()` (pagehide/beforeunload) is checked at every async boundary, waits for
+ * the invokes still in flight, and retires only the generations this flow received.
+ */
+export function createRefreshFlow(deps: RefreshFlowDeps): RefreshFlow {
+  let disposed = false;
+  let live: number | null = null;
+  const pending = new Set<{ promise: Promise<number | null> }>();
+  // One in-flight unsubscribe per generation: every caller — a completion
+  // handler or dispose() — awaits the same promise, never just a marker.
+  const unsubscribes = new Map<number, Promise<unknown>>();
+  const unsubscribeErrors: ShellError[] = [];
+  // A frame can arrive while its own invoke is still settling; count them so a
+  // completion never records a generation the stream already ended.
+  let ends = 0;
+  let configured = true;
+  let tokenError: ShellError | null = null;
+  let ping: PingOutcome = {
+    ok: false,
+    error: { code: "HUB_UNREACHABLE", message: "no ping yet" },
+  };
+  let lastEvent: string | null = null;
+
+  const paint = (): void => {
+    if (!disposed) deps.showStatus(configured, ping, tokenError, lastEvent);
+  };
+
+  // One unsubscribe per generation, whichever path reaches it first: later
+  // callers share the same promise, so dispose() cannot outlive its retirement.
+  const unsubscribeGeneration = (generation: number): Promise<unknown> => {
+    const inFlight = unsubscribes.get(generation);
+    if (inFlight !== undefined) return inFlight;
+    const invocation = deps.invoke("unsubscribe_hub_events", { generation }).catch((error: unknown) => {
+      // The page is going away; the failure is recorded instead of reported.
+      unsubscribeErrors.push(toShellError(error));
+    });
+    unsubscribes.set(generation, invocation);
+    return invocation;
+  };
+
+  const ensureSummarySubscription = async (): Promise<void> => {
+    if (
+      disposed ||
+      live !== null ||
+      pending.size > 0 ||
+      !configured ||
+      tokenError !== null ||
+      !ping.ok
+    ) {
+      return;
+    }
+    const endsAtStart = ends;
+    const channel = deps.openChannel((frame) => {
+      if (disposed) return;
+      if (frame.event.type === "hub.disconnected") {
+        ends += 1;
+        live = null;
+      }
+      lastEvent = frame.event.type;
+      paint();
+    });
+    // The epoch wait and the subscribe are one tracked entry: adding it keeps
+    // idempotence across the two steps, and the epoch is the one this document
+    // was given, so a reload's page-load hook refuses the command as stale.
+    const entry: { promise: Promise<number | null> } = {
+      promise: (async () => {
+        const epoch = await readDocEpoch();
+        if (epoch === null) {
+          if (!disposed) {
+            // No injection arrived: report it instead of subscribing with a
+            // guessed epoch; a later user refresh tries once more.
+            lastEvent = "EPOCH_NOT_READY";
+            paint();
+          }
+          return null;
+        }
+        if (disposed) return null; // nothing was sent, so nothing to retire
+        return (await deps.invoke("subscribe_hub_events", {
+          epoch,
+          kind: "summary",
+          factoryId: null,
+          channel,
+        })) as number;
+      })(),
+    };
+    pending.add(entry);
+    let generation: number | null;
+    try {
+      generation = await entry.promise;
+    } catch (error) {
+      pending.delete(entry);
+      if (!disposed) {
+        // A refusal (a stale epoch carries no generation) becomes the status
+        // suffix; nothing exists to unsubscribe and no retry is started.
+        lastEvent = toShellError(error).code;
+        paint();
+      }
+      return;
+    }
+    pending.delete(entry);
+    if (generation === null) return;
+    if (disposed) {
+      // The page left while this invoke was starting: retire its generation now.
+      await unsubscribeGeneration(generation);
+      return;
+    }
+    // The stream already reported its end while this invoke was settling; a dead
+    // generation must not block the next refresh.
+    if (ends === endsAtStart) live = generation;
+  };
+
+  const refresh = async (): Promise<void> => {
+    if (disposed) return;
+    // The ping runs whatever the token state is: connectivity and token state
+    // are independent, and a token-read error becomes the status suffix. The
+    // cell is cleared Rust-side on every failed path, so no stale bearer
+    // follows the GETs.
+    try {
+      const state = (await deps.invoke("read_hub_token")) as { configured: boolean };
+      configured = state.configured;
+      tokenError = null;
+    } catch (error) {
+      configured = false;
+      tokenError = toShellError(error);
+    }
+    if (disposed) return;
+    try {
+      const { origin } = (await deps.invoke("ping_hub")) as { origin: string };
+      ping = { ok: true, origin };
+    } catch (error) {
+      ping = { ok: false, error: toShellError(error) };
+    }
+    if (disposed) return;
+    paint();
+    await ensureSummarySubscription();
+    if (disposed) return;
+    try {
+      const report = (await deps.invoke("probe_env")) as ProbeReport;
+      if (!disposed) deps.showPanel(probePanel(deps.rows(), { ok: true, report }));
+    } catch (error) {
+      if (!disposed) deps.showPanel(probePanel(deps.rows(), { ok: false, error: toShellError(error) }));
+    }
+  };
+
+  let disposal: Promise<void> | null = null;
+
+  // Every caller shares one disposal promise, so a second pagehide/beforeunload
+  // cannot observe completion before the first retirement has finished.
+  const dispose = (): Promise<void> => {
+    if (disposal !== null) return disposal;
+    disposal = (async (): Promise<void> => {
+      disposed = true;
+      // Wait for every invoke already sent: its entry may exist a moment later.
+      const settled = await Promise.allSettled([...pending].map((entry) => entry.promise));
+      for (const result of settled) {
+        if (result.status === "fulfilled" && result.value !== null) {
+        void unsubscribeGeneration(result.value);
+      }
+      }
+      if (live !== null) void unsubscribeGeneration(live);
+      // Await the shared promises, including the one a completion handler started
+      // while the subscribe entries were settling.
+      await Promise.allSettled(unsubscribes.values());
+    })();
+    return disposal;
+  };
+
+  return {
+    refresh,
+    ensureSummarySubscription,
+    dispose,
+    state: () => ({
+      configured,
+      ping,
+      tokenError,
+      lastEvent,
+      disposed,
+      live,
+      pending: pending.size,
+      unsubscribed: [...unsubscribes.keys()],
+      unsubscribeErrors: [...unsubscribeErrors],
+    }),
+  };
 }

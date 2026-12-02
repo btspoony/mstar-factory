@@ -1,0 +1,10 @@
+{
+  "name": "dsh-profile-factory-console",
+  "private": true,
+  "dependencies": {},
+  "dsh": {
+    "profile": {
+      "bundles": []
+    }
+  }
+}
