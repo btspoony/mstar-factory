@@ -110,6 +110,34 @@ describe("dshAssertCommand violations", () => {
     expect(text).toMatch(/boundary\s+console\s+tool-bash\s+console-exact-five: sixth row/);
     expect(text).toMatch(new RegExp(`snapshot_pin\\s+expected ${DSH_PIN.version} found 0\\.2\\.2-rc\\.5`));
   });
+
+  it("escapes C0/C1 controls and line separators in every rendered field", async () => {
+    const report: GuardReport = {
+      ok: false,
+      version: DSH_PIN.version,
+      profiles: [],
+      violations: [
+        { kind: "launch", stage: "dump", profile: "sdk", code: "EXIT_NONZERO", message: "exit\u001b[2K\u2028spoof" },
+        {
+          kind: "boundary",
+          profile: "console",
+          rule: "console-exact-five",
+          row: "tool\u0007bash",
+          message: "sixth\u0085row",
+        },
+      ],
+    };
+
+    const { code, text } = await run(REQUIRED, report);
+
+    expect(code).toBe(1);
+    // oxlint-disable-next-line no-control-regex -- the assertion is that none survived
+    expect(text).not.toMatch(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u2028\u2029]/);
+    expect(text).toContain("\\u001b[2K");
+    expect(text).toContain("\\u2028");
+    expect(text).toContain("\\u0007");
+    expect(text).toContain("\\u0085");
+  });
 });
 
 describe("dshAssertCommand usage", () => {

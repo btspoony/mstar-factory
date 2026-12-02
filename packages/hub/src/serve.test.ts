@@ -1,5 +1,6 @@
 import { spawnSync } from "node:child_process";
 import {
+  chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -264,6 +265,132 @@ describe("hub serveMain", () => {
     expect(calls).toEqual(["resolveHome", "openHome"]);
   });
 
+  it("renders install refusal cleanup and recovery as separate redacted hub lines", async () => {
+    const calls: string[] = [];
+    const exits: number[] = [];
+    const error = vi.spyOn(console, "error").mockImplementation(() => undefined);
+
+    const code = await serveMain({
+      assertRuntime: true,
+      env: { MSTAR_HUB_STATE_DIR: stateDir(), MSTAR_DSH_HOME: "/managed" },
+      exit: (value) => exits.push(value),
+      ...runtimeSeams(calls, {
+        install: async () => ({
+          ok: false,
+          code: "DSH_INSTALL_PUBLISH_FAILED",
+          message: "DSH_INSTALL_PUBLISH_FAILED: publication refused",
+          cleanup: ["/managed/.staging-leftover"],
+          recovery: ["/managed/runtime.old-1 sk-live-abcdefghijklmnopqrstuvwx"],
+        }),
+      }),
+    });
+
+    expect(code).toBe(1);
+    expect(exits).toEqual([1]);
+    expect(calls).toEqual(["resolveHome", "openHome"]);
+    const lines = error.mock.calls.map((call) => String(call[0]));
+    expect(lines[0]).toBe("hub: DSH_INSTALL_PUBLISH_FAILED: publication refused");
+    expect(lines).toContain("hub: cleanup: /managed/.staging-leftover");
+    expect(lines).toContain("hub: recovery: /managed/runtime.old-1 [redacted]");
+    for (const line of lines) expect(line).not.toMatch(/sk-[A-Za-z0-9_-]{16,}/);
+  });
+
+  it("reports install and home cleanup residue while keeping a usable start", async () => {
+    const calls: string[] = [];
+    const exits: number[] = [];
+    const error = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    vi.spyOn(console, "log").mockImplementation(() => undefined);
+    const cleanup = ownSignals();
+    const home = { ...fakeHome, cleanup: ["/managed/.marker.tmp"] } as unknown as ManagedHome;
+    try {
+      const code = await serveMain({
+        assertRuntime: true,
+        env: { MSTAR_HUB_STATE_DIR: stateDir(), MSTAR_DSH_HOME: "/managed" },
+        exit: (value) => exits.push(value),
+        ...runtimeSeams(calls, {
+          openHome: () => {
+            calls.push("openHome");
+            return home;
+          },
+          install: async () => {
+            calls.push("install");
+            return {
+              ok: true,
+              status: "installed",
+              runtime: { executable: "/managed/runtime/bin.js", version: "0.2.3-alpha.3" },
+              cleanup: ["/managed/.install.lock"],
+            };
+          },
+        }),
+      });
+
+      expect(code).toBe(0);
+      expect(exits).toEqual([]);
+      expect(calls).toEqual(["resolveHome", "openHome", "install", "assert", "start"]);
+      const lines = error.mock.calls.map((call) => String(call[0]));
+      expect(lines).toContain("hub: cleanup: /managed/.marker.tmp");
+      expect(lines).toContain("hub: cleanup: /managed/.install.lock");
+    } finally {
+      cleanup();
+    }
+  });
+
+  it("closes the managed home before the listener starts", async () => {
+    const calls: string[] = [];
+    vi.spyOn(console, "log").mockImplementation(() => undefined);
+    const cleanup = ownSignals();
+    const home = { ...fakeHome, close: () => calls.push("closeHome") } as unknown as ManagedHome;
+    try {
+      const code = await serveMain({
+        assertRuntime: true,
+        env: { MSTAR_HUB_STATE_DIR: stateDir(), MSTAR_DSH_HOME: "/managed" },
+        exit: () => undefined,
+        ...runtimeSeams(calls, {
+          openHome: () => {
+            calls.push("openHome");
+            return home;
+          },
+        }),
+      });
+
+      expect(code).toBe(0);
+      expect(calls).toEqual(["resolveHome", "openHome", "install", "closeHome", "assert", "start"]);
+    } finally {
+      cleanup();
+    }
+  });
+
+  it("closes the managed home before a non-returning install refusal exits", async () => {
+    const calls: string[] = [];
+    const exits: number[] = [];
+    const error = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    const home = { ...fakeHome, close: () => calls.push("closeHome") } as unknown as ManagedHome;
+
+    const code = await serveMain({
+      assertRuntime: true,
+      env: { MSTAR_HUB_STATE_DIR: stateDir(), MSTAR_DSH_HOME: "/managed" },
+      exit: (value) => {
+        calls.push(`exit:${value}`);
+        exits.push(value);
+      },
+      ...runtimeSeams(calls, {
+        openHome: () => {
+          calls.push("openHome");
+          return home;
+        },
+        install: async () => {
+          calls.push("install");
+          return { ok: false, code: "DSH_INSTALL_FAILED", message: "DSH_INSTALL_FAILED: boom" };
+        },
+      }),
+    });
+
+    expect(code).toBe(1);
+    expect(exits).toEqual([1]);
+    expect(calls).toEqual(["resolveHome", "openHome", "install", "closeHome", "exit:1"]);
+    expect(error).toHaveBeenCalledWith("hub: DSH_INSTALL_FAILED: boom");
+  });
+
   it("prints exactly one redacted line per assert violation, even with multiline messages", async () => {
     const calls: string[] = [];
     const exits: number[] = [];
@@ -277,7 +404,7 @@ describe("hub serveMain", () => {
           kind: "launch",
           stage: "version",
           code: "BAD_OUTPUT",
-          message: "failed sk-live-abcdefghijklmnopqrstuvwx\ndsh stderr: second line\r\nthird",
+          message: "failed sk-live-abcdefghijklmnopqrstuvwx\ndsh stderr: second line\r\nthird\u001b[2K\u2028fourth",
         },
         { kind: "version", expected: "0.2.3-alpha.3", found: null },
         { kind: "boundary", profile: "console", rule: "provider-key", message: "first line\nsecond line" },
@@ -305,9 +432,121 @@ describe("hub serveMain", () => {
     expect(lines).toContain("version  expected 0.2.3-alpha.3 found -");
     for (const line of lines) {
       expect(line).not.toMatch(/[\r\n]/);
+      // oxlint-disable-next-line no-control-regex -- the assertion is that none survived
+      expect(line).not.toMatch(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/);
       expect(line).not.toMatch(/sk-[A-Za-z0-9_-]{16,}/);
     }
     expect(lines.join("\n")).toContain("dsh stderr: second line");
+    expect(lines.join("\n")).toContain("\\u001b[2K");
+    expect(lines.join("\n")).toContain("\\u2028");
+  });
+
+  it("fails through DSH_ASSERT_FAILED without opening a listener when the validation home cannot be created", () => {
+    const work = mkdtempSync(join(tmpdir(), "mstar-serve-tmp-"));
+    dirs.push(work);
+    // Never created: `mkdtempSync` cannot use this TMPDIR.
+    const missing = join(work, "missing-tmp");
+    const marker = join(work, "started");
+    const script = join(work, "child.mjs");
+    const serveUrl = new URL("./serve.ts", import.meta.url).href;
+    writeFileSync(
+      script,
+      `
+import { writeFileSync } from "node:fs";
+import { serveMain } from ${JSON.stringify(serveUrl)};
+
+const home = {
+  identity: { path: "/managed", dev: 1, ino: 2 },
+  handle: { identity: { path: "/managed", dev: 1, ino: 2 }, fd: 3, close: () => undefined },
+  verify: () => undefined,
+  close: () => undefined,
+};
+
+await serveMain({
+  assertRuntime: true,
+  env: {
+    MSTAR_HUB_STATE_DIR: process.env.MSTAR_HUB_STATE_DIR,
+    MSTAR_DSH_HOME: "/managed",
+  },
+  resolveHome: () => ({ ok: true, path: "/managed", ownership: "absent" }),
+  openHome: () => home,
+  install: async () => ({
+    ok: true,
+    status: "installed",
+    runtime: { executable: "/managed/runtime/bin.js", version: "0.2.3-alpha.3" },
+  }),
+  assert: async () => {
+    throw new Error("the guard must not run without a validation home");
+  },
+  start: async () => {
+    writeFileSync(process.env.MSTAR_TEST_STARTED, "started");
+    throw new Error("the listener must not start");
+  },
+});
+
+// Reaching this line means the named assertion route did not fire.
+process.exit(9);
+`,
+    );
+
+    const result = spawnSync(process.execPath, [script], {
+      encoding: "utf8",
+      timeout: 30_000,
+      env: {
+        ...process.env,
+        TMPDIR: missing,
+        MSTAR_HUB_STATE_DIR: join(work, "state"),
+        MSTAR_TEST_STARTED: marker,
+      },
+    });
+
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain("DSH_ASSERT_FAILED");
+    expect(result.stderr).toContain("validation home unavailable");
+    expect(existsSync(marker)).toBe(false);
+  });
+
+  it("preserves the guard report when the validation home cannot be removed", async () => {
+    const calls: string[] = [];
+    const exits: number[] = [];
+    const error = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    let leaked: string | undefined;
+    try {
+      const code = await serveMain({
+        assertRuntime: true,
+        env: { MSTAR_HUB_STATE_DIR: stateDir(), MSTAR_DSH_HOME: "/managed" },
+        exit: (value) => exits.push(value),
+        ...runtimeSeams(calls, {
+          assert: async (target) => {
+            calls.push("assert");
+            writeFileSync(join(target.dshHome, "kept"), "x");
+            // Without write permission on the directory, `rmSync` cannot remove the entry.
+            chmodSync(target.dshHome, 0o500);
+            leaked = target.dshHome;
+            return {
+              ok: false,
+              version: null,
+              profiles: [],
+              violations: [{ kind: "version", expected: "0.2.3-alpha.3", found: null }],
+            };
+          },
+        }),
+      });
+
+      expect(code).toBe(1);
+      expect(exits).toEqual([1]);
+      expect(calls).toEqual(["resolveHome", "openHome", "install", "assert"]);
+      const lines = error.mock.calls.map((call) => String(call[0]));
+      expect(lines).toContain("hub: DSH_ASSERT_FAILED: 2 violations");
+      // The guard's own report is preserved beside the cleanup failure.
+      expect(lines).toContain("version  expected 0.2.3-alpha.3 found -");
+      expect(lines.some((line) => line.includes("validation home not removed"))).toBe(true);
+    } finally {
+      if (leaked !== undefined) {
+        chmodSync(leaked, 0o700);
+        rmSync(leaked, { recursive: true, force: true });
+      }
+    }
   });
 
   it("removes the validation home before the real exit terminates the process", () => {

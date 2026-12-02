@@ -3,9 +3,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { openLeaseDb, type LeaseDb } from "@mstar-factory/node";
 import { createBus } from "./bus.ts";
+import { oneLine, violationLine } from "./dsh/cli.ts";
 import { assertDsh, redactReport, type DshTarget, type GuardReport, type GuardViolation } from "./dsh/guard.ts";
-import { ensureInstalled } from "./dsh/installer.ts";
-import { openManagedHome, resolveManagedHome, type ManagedHome } from "./dsh/managed-home.ts";
+import { ensureInstalled, type InstallResult } from "./dsh/installer.ts";
+import { ManagedHomeError, openManagedHome, resolveManagedHome, type ManagedHome } from "./dsh/managed-home.ts";
+import { redact } from "./dsh/redact.ts";
 import { startServer, type ServerHandle } from "./server.ts";
 import { ensureStateDir, resolveStateDir } from "./state-dir.ts";
 import { createStore } from "./store.ts";
@@ -211,38 +213,17 @@ export interface ServeOptions {
   readonly start?: typeof startListener;
 }
 
-/** A rendered field never breaks its line: CR/LF become the two characters `\n`. */
-function oneLine(value: string): string {
-  return value.replace(/\r\n|[\r\n]/g, "\\n");
+/** Residue a failed owner cleanup left behind: one redacted `hub: <label>: <path>` line per entry. */
+function reportResidue(label: "cleanup" | "recovery", paths: readonly string[] | undefined): void {
+  for (const path of paths ?? []) console.error(redact(`hub: ${label}: ${oneLine(path)}`));
 }
 
-/** One line per violation in the `hub dsh assert` format, so startup and the CLI speak alike. */
-function violationLine(violation: GuardViolation): string {
-  switch (violation.kind) {
-    case "version":
-      return `version  expected ${oneLine(violation.expected)} found ${
-        violation.found === null ? "-" : oneLine(violation.found)
-      }`;
-    case "launch":
-      return ["launch", violation.profile ?? "-", `${violation.stage}:${violation.code}`, oneLine(violation.message)].join(
-        "  ",
-      );
-    case "snapshot":
-      return [
-        "snapshot",
-        violation.profile,
-        oneLine(violation.path),
-        `expected ${JSON.stringify(violation.expected)} found ${JSON.stringify(violation.found)}`,
-      ].join("  ");
-    case "boundary":
-      return [
-        "boundary",
-        violation.profile,
-        oneLine(violation.row ?? violation.rule),
-        oneLine(`${violation.rule}: ${violation.message}`),
-      ].join("  ");
-    case "snapshot_pin":
-      return `snapshot_pin  expected ${oneLine(violation.expected)} found ${oneLine(violation.found)}`;
+/** Releases the preflight's descriptor; a failed close is reported residue, not a second refusal. */
+function closeHome(home: ManagedHome): void {
+  try {
+    home.close();
+  } catch (cause) {
+    reportResidue("cleanup", [`${home.identity.path} (held descriptor): ${reason(cause)}`]);
   }
 }
 
@@ -260,16 +241,46 @@ async function assertOrFailure(assert: typeof assertDsh, target: DshTarget): Pro
   }
 }
 
-/** Step 5: assert on a throwaway home, and remove it before returning — never after an exit. */
+/** A step-5 failure is the same named refusal the guard uses: one launch violation, never a stack. */
+function launchFailure(message: string): GuardViolation {
+  return { kind: "launch", stage: "version", code: "ASSERT_FAILED", message: `ASSERT_FAILED: ${message}` };
+}
+
+/**
+ * Step 5: assert on a throwaway home, then remove it before returning — never after an exit. A temp
+ * create or remove failure belongs to this step, so it keeps the named assertion route and cannot
+ * replace the guard's own report.
+ */
 async function assertOnFreshHome(assert: typeof assertDsh, executable: string): Promise<GuardReport> {
-  const dshHome = mkdtempSync(join(tmpdir(), "mstar-dsh-assert-"));
+  let dshHome: string;
   try {
-    return redactReport(
-      await assertOrFailure(assert, { executable, node: process.execPath, dshHome }),
-    );
-  } finally {
-    rmSync(dshHome, { recursive: true, force: true });
+    dshHome = mkdtempSync(join(tmpdir(), "mstar-dsh-assert-"));
+  } catch (cause) {
+    return redactReport({
+      ok: false,
+      version: null,
+      profiles: [],
+      violations: [launchFailure(`validation home unavailable: ${reason(cause)}`)],
+    });
   }
+
+  let report: GuardReport;
+  let removal: string | undefined;
+  try {
+    report = await assertOrFailure(assert, { executable, node: process.execPath, dshHome });
+  } finally {
+    try {
+      rmSync(dshHome, { recursive: true, force: true });
+    } catch (cause) {
+      removal = `${dshHome}: ${reason(cause)}`;
+    }
+  }
+  if (removal === undefined) return redactReport(report);
+  return redactReport({
+    ...report,
+    ok: false,
+    violations: [...report.violations, launchFailure(`validation home not removed: ${removal}`)],
+  });
 }
 
 /**
@@ -282,6 +293,13 @@ export async function serveMain(options: ServeOptions): Promise<number> {
   const exit = options.exit ?? ((code: number) => process.exit(code));
   const fail = (line: string): number => {
     console.error(line);
+    exit(1);
+    return 1;
+  };
+  const refuse = (line: string, cleanup?: readonly string[], recovery?: readonly string[]): number => {
+    console.error(line);
+    reportResidue("cleanup", cleanup);
+    reportResidue("recovery", recovery);
     exit(1);
     return 1;
   };
@@ -311,12 +329,24 @@ export async function serveMain(options: ServeOptions): Promise<number> {
     try {
       home = (options.openHome ?? openManagedHome)(resolved);
     } catch (cause) {
-      return fail(`hub: ${reason(cause)}`);
+      return refuse(`hub: ${reason(cause)}`, cause instanceof ManagedHomeError ? cause.cleanup : undefined);
     }
+    // Marker residue from opening the home exists whichever way the rest of preflight goes.
+    reportResidue("cleanup", home.cleanup);
 
-    // 4: a published runtime may already exist; the install is idempotent.
-    const installed = await (options.install ?? ensureInstalled)(home);
-    if (!installed.ok) return fail(`hub: ${installed.message}`);
+    // 4: a published runtime may already exist; the install is idempotent. Nothing after this step
+    // needs the descriptor, so it is released before the result is reported or the listener starts.
+    let installed: InstallResult;
+    try {
+      installed = await (options.install ?? ensureInstalled)(home);
+    } finally {
+      closeHome(home);
+    }
+    if (!installed.ok) {
+      return refuse(`hub: ${installed.message}`, installed.cleanup, installed.recovery);
+    }
+    // A usable runtime keeps its result; what its owners could not remove is still reported.
+    reportResidue("cleanup", installed.cleanup);
 
     // 5: a fresh isolated home per start, never the managed one. Cleanup finishes before any exit,
     // because production's `process.exit` would not come back through a `finally`.
