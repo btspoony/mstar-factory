@@ -29,6 +29,12 @@ const STOP_PROOF_MS = 2_000;
 const STAND_IN_SELF_RELEASE_MS = 20_000;
 
 /**
+ * The launch-to-absence bound for a spawn-only proof: half the self-release, so an identity-free
+ * witness plus a proven disappearance cannot be credited to the timer that ends the stand-in.
+ */
+const PRE_RELEASE_PROOF_MS = STAND_IN_SELF_RELEASE_MS / 2;
+
+/**
  * A stand-in member: ignores SIGTERM so only a real `SIGKILL` ends it, and releases itself after the
  * finite bound so even a stand-in whose identity never reaches the parent cannot outlive the test.
  */
@@ -123,6 +129,17 @@ async function pidGone(pid: number, kill: (pid: number, signal: NodeJS.Signals |
     }
     if (Date.now() >= deadline) return false;
     await new Promise((settle) => setTimeout(settle, 20));
+  }
+}
+
+/** One liveness sample of a plain pid: only `ESRCH` reads as gone, never as missing evidence. */
+function pidAlive(pid: number, kill: (pid: number, signal: NodeJS.Signals | 0) => boolean = directKill): boolean {
+  try {
+    kill(pid, 0);
+    return true;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ESRCH") return false;
+    throw error;
   }
 }
 
@@ -340,20 +357,23 @@ async function diagnosticPath(marker: string, nonce: string, leaderPid: number, 
  * A detached stand-in leader and member. Custody (the member's pid under this run's own nonce) is
  * published before the pair, so teardown has a launch-owned member identity even when the
  * acquisition record carries a foreign nonce; both publications can be omitted to leave only the
- * spawn pid. Both programs release themselves after a finite bound, so a stand-in whose identity
- * never arrives cannot outlive the failure path.
+ * spawn pid. A `ready` path carries an identity-free witness written after the member starts, so a
+ * spawn-only proof never has to infer that a member exists from the leader's own group. Both
+ * programs release themselves after a finite bound, so a stand-in whose identity never arrives
+ * cannot outlive the failure path.
  */
 function spawnStandIn(
   marker: string,
   recordNonce: string,
   custody: string,
   runNonce: string,
-  options: { readonly custody?: "publish" | "omit"; readonly record?: "publish" | "omit" } = {},
+  options: { readonly custody?: "publish" | "omit"; readonly record?: "publish" | "omit"; readonly ready?: string } = {},
 ): number {
   const script = [
     'const { spawn } = require("node:child_process");',
     PUBLISH_RECORD,
     `const child = spawn(process.execPath, ["-e", ${JSON.stringify(STAND_IN_MEMBER)}], { stdio: "ignore" });`,
+    ...(options.ready === undefined ? [] : [`publish(${JSON.stringify(options.ready)}, "ready\\n");`]),
     'process.on("SIGTERM", () => undefined);',
     `setTimeout(() => process.exit(0), ${STAND_IN_SELF_RELEASE_MS});`,
     ...(options.custody === "omit" ? [] : [`publish(${JSON.stringify(custody)}, ${JSON.stringify(`${runNonce} `)} + String(child.pid) + "\\n");`]),
@@ -412,6 +432,23 @@ async function stopStandIn(
     if (!gone) problems.push(`${label} ${pid} remained after the launch-owned stop`);
   }
   return problems.length === 0 ? undefined : new Error(problems.join("; "));
+}
+
+/**
+ * Launch-owned stop for a member a raw case spawned outside the leader's group: there is no shared
+ * group to signal, so the fixture signals the pid it has held since launch with the unmocked kill
+ * and proves it gone. The finite self-release stays a backstop, never the join proof.
+ */
+async function stopDetachedMember(pid: number): Promise<Error | undefined> {
+  try {
+    directKill(pid, "SIGKILL");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ESRCH") {
+      return new Error(`detached member ${pid} could not be signalled: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+  const gone = await pidGone(pid, directKill);
+  return gone ? undefined : new Error(`detached member ${pid} remained after the launch-owned stop`);
 }
 
 /**
@@ -1423,6 +1460,7 @@ describe("startup", () => {
     const leaderPid = spawnStandIn(marker, nonce, custody, nonce, { custody: "omit" });
     // The valid pair is an independent observer only: it is never this stop's teardown identity.
     let observed: SupervisedTree | undefined;
+    let memberAlive = false;
     let primary: unknown;
     let verification: unknown;
     let stop: Error | undefined;
@@ -1434,12 +1472,16 @@ describe("startup", () => {
     } catch (cause) {
       primary = cause;
     } finally {
+      // Premise: the pair's member is still running at the teardown boundary, so the leader-only
+      // stop below is what removes a live member rather than a group that only held the leader.
+      if (observed !== undefined) memberAlive = pidAlive(observed.child);
       // Only the spawn-owned leader: a teardown that needs a member identity cannot pass this case.
       stop = await stopStandIn(leaderPid);
     }
     // Captured, not asserted: a failed premise or member proof is composed beside the primary first.
     try {
       expect(observed).toBeDefined();
+      expect(memberAlive).toBe(true);
       // The exact single-record refusal: the spawn published a pair, never a custody record.
       expect((primary as Error).message).toBe(`the stand-in published no usable pid at ${custody}`);
       // Rescue never earns, or invents, the acquisition receipt this run never wrote.
@@ -1457,31 +1499,50 @@ describe("startup", () => {
     const nonce = randomUUID();
     const marker = join(repo.root, "spawn-only-pids");
     const custody = join(repo.root, "spawn-only-member");
-    // Neither record ever leaves the child: only the spawn-owned leader can name the teardown.
-    const leaderPid = spawnStandIn(marker, nonce, custody, nonce, { custody: "omit", record: "omit" });
+    const ready = join(repo.root, "spawn-only-ready");
+    const launchAt = process.hrtime.bigint();
+    // Neither record ever leaves the child: only the spawn-owned leader can name the teardown. The
+    // witness is written after the grouped member starts and carries no pid and no nonce.
+    const leaderPid = spawnStandIn(marker, nonce, custody, nonce, { custody: "omit", record: "omit", ready });
+    let readySeen = false;
     let live = false;
+    let groupLive = false;
     let primary: unknown;
     let verification: unknown;
     let stop: Error | undefined;
     try {
+      // A member that never starts writes no witness, so the sample below can never be satisfied
+      // by the leader alone.
+      await waitForFile(ready, STOP_PROOF_MS);
+      readySeen = true;
       // Premise: the launch-owned group is running while no identity is published.
       live = treeState(leaderPid) === "alive";
       await publishedPids(marker, nonce);
     } catch (cause) {
       primary = cause;
     } finally {
-      // The spawn pid is the only cleanup identity this case can supply.
+      // The group is sampled live at the teardown boundary, then the spawn pid is the only cleanup
+      // identity this case can supply.
+      groupLive = treeState(leaderPid) === "alive";
       stop = await stopStandIn(leaderPid);
     }
+    const absenceMs = Number(process.hrtime.bigint() - launchAt) / 1e6;
     // Captured, not asserted: the composed error escapes before any matcher can replace it.
     try {
+      expect(readySeen).toBe(true);
       expect(live).toBe(true);
+      expect(groupLive).toBe(true);
       expect((primary as Error).message).toBe(`the fake runtime published no usable pids at ${marker}`);
       expect(custodyOf(primary)).toBeUndefined();
+      // Both identity records stayed absent for the whole run, not only where they were read.
+      expect(readTree(marker, nonce)).toBeUndefined();
+      expect(readSinglePid(custody, nonce)).toBeUndefined();
       // The member lives only in the killed group: an `ESRCH` group sample proves it went with the
-      // group, and it lands well before the 20 s self-release could stand in for the teardown.
+      // group, inside a launch-to-absence bound far below the self-release, so the timer can never
+      // stand in for the stop's own proof.
       expect(await awaitTreeGone(leaderPid, { timeoutMs: STOP_PROOF_MS })).toBe("gone");
       expect(treeState(leaderPid)).toBe("gone");
+      expect(absenceMs).toBeLessThan(PRE_RELEASE_PROOF_MS);
     } catch (cause) {
       verification = cause;
     }
@@ -1893,15 +1954,15 @@ describe("startup", () => {
     temp = repo;
     const nonce = randomUUID();
     const marker = join(repo.root, "member-only-pids");
+    // The member leads its own group, so the recorded leader's group can be gone while it lives.
+    // The parent owns it from launch: a failed publication or spy setup still holds its handle.
+    const member = spawn(process.execPath, ["-e", STAND_IN_MEMBER], { detached: true, stdio: "ignore" });
+    member.unref();
+    const memberPid = member.pid;
+    if (memberPid === undefined) throw new Error("detached stand-in member did not spawn");
     const script = [
-      'const { spawn } = require("node:child_process");',
       PUBLISH_RECORD,
-      // The member leads its own group, so the recorded leader's group can be gone while it lives.
-      // The shared finite self-release bounds it: the recorded pair owns the normal path, and a
-      // failed publication cannot leave this separately detached process behind.
-      `const child = spawn(process.execPath, ["-e", ${JSON.stringify(STAND_IN_MEMBER)}], { detached: true, stdio: "ignore" });`,
-      "child.unref();",
-      `publish(${JSON.stringify(marker)}, ${JSON.stringify(`${nonce} `)} + process.pid + " " + String(child.pid) + "\\n");`,
+      `publish(${JSON.stringify(marker)}, ${JSON.stringify(`${nonce} `)} + process.pid + " " + ${JSON.stringify(String(memberPid))} + "\\n");`,
       "setTimeout(() => process.exit(0), 120);",
       "",
     ].join("\n");
@@ -1937,15 +1998,66 @@ describe("startup", () => {
       primary = cause;
     } finally {
       try {
-        // Launch-owned containment before the spy is released: the group stop plus the bounded
-        // self-release of a member whose identity never reached this parent.
-        stop = await stopStandIn(leaderPid, tree?.child);
+        // Launch-owned containment before the spy is released: the detached member this test has
+        // held since launch is joined independently of the settlement under test, and the leader
+        // group is stopped as well. The finite self-release is only a backstop.
+        stop = mergeFailures(await stopDetachedMember(memberPid), await stopStandIn(leaderPid, tree?.child));
       } finally {
         spy?.mockRestore();
       }
     }
     const cleanup = tree === undefined ? undefined : await reclaimAndProve(tree, settled);
     rawTail(primary, stop, cleanup);
+  });
+
+  it("joins a launch-owned detached member when the pair never publishes", async () => {
+    const repo = makeRepo();
+    temp = repo;
+    const nonce = randomUUID();
+    const marker = join(repo.root, "unpublished-member-pids");
+    // The member leads its own group and the leader never publishes a pair, so the failed
+    // acquisition can only settle the leader's group; the parent's launch handle is the one owner
+    // that can still reach this member.
+    const member = spawn(process.execPath, ["-e", STAND_IN_MEMBER], { detached: true, stdio: "ignore" });
+    member.unref();
+    const memberPid = member.pid;
+    if (memberPid === undefined) throw new Error("detached stand-in member did not spawn");
+    const leader = spawn(
+      process.execPath,
+      ["-e", `process.on("SIGTERM", () => undefined); setTimeout(() => process.exit(0), ${STAND_IN_SELF_RELEASE_MS}); setInterval(() => undefined, 1000);`],
+      { detached: true, stdio: "ignore" },
+    );
+    const leaderPid = leader.pid;
+    if (leaderPid === undefined) throw new Error("stand-in leader did not spawn");
+    let memberLive = false;
+    let primary: unknown;
+    let verification: unknown;
+    let inspection: Error | undefined;
+    let stop: Error | undefined;
+    try {
+      // The acquisition fails on its own bounded wait and settles only the leader's group.
+      primary = await publishedPidsOrSettle(marker, nonce, leaderPid).then(
+        () => undefined,
+        (cause: unknown) => cause as Error,
+      );
+    } catch (cause) {
+      verification = cause;
+    } finally {
+      // Premise at the teardown boundary, then the launch-owned join the acquisition cannot reach.
+      memberLive = pidAlive(memberPid);
+      stop = mergeFailures(await stopDetachedMember(memberPid), await stopStandIn(leaderPid));
+    }
+    // Captured, not asserted first: an unexpected setup or stop failure escapes beside the primary.
+    try {
+      expect(memberLive).toBe(true);
+      expect((primary as Error).message).toContain("published no usable pids");
+      expect(custodyOf(primary)).toBeDefined();
+      expect(await pidGone(memberPid)).toBe(true);
+      expect(await awaitTreeGone(leaderPid, { timeoutMs: STOP_PROOF_MS })).toBe("gone");
+    } catch (cause) {
+      inspection = cause instanceof Error ? cause : new Error(String(cause));
+    }
+    standInTail(primary, mergeFailures(verification, inspection), stop);
   });
 
   it("settles the owned leader when the stand-in never publishes a usable pair", async () => {
@@ -2122,32 +2234,49 @@ describe("startup", () => {
         spy?.mockRestore();
       }
     }
-    // The same tail the stand-in callers use: composition happens before any matcher.
+    // The shared tail first: an unexpected premise, probe or teardown failure escapes beside the
+    // captured primary before any matcher can document the intended composition.
     let composed: unknown;
     try {
       standInTail(failure, verification, stop);
     } catch (cause) {
       composed = cause;
     }
-    expect(composed).toBeInstanceOf(Error);
-    expect(composed).not.toBe(failure);
-    // The captured primary keeps its text and its original causal value beside the stop failure.
-    expect((failure as Error).cause).toBeInstanceOf(Error);
-    expect((composed as Error).cause).toBe((failure as Error).cause);
-    expect((composed as Error).message).toContain("published no usable pids");
-    expect((composed as Error).message).toContain("cleanup:");
-    // The real receipt the acquisition carried is still inspectable on the composed error.
-    expect(custodyOf(composed)).toBe(custodyOf(failure));
-    // The stop refused on the member observation alone: no group or leader failure is mixed in.
-    expect(stop?.message).toBe(`liveness probe for member ${childPid ?? 0} failed: kill EPERM`);
-    // Without a primary, the teardown failure is the whole failure.
-    let standalone: unknown;
-    try {
-      standInTail(undefined, undefined, stop);
-    } catch (cause) {
-      standalone = cause;
+    // Only the injected composition may be inspected: a captured verification failure or a stop
+    // that reports anything but the exact member-only diagnostic is the failure that escapes.
+    const expectedStop = `liveness probe for member ${childPid ?? 0} failed: kill EPERM`;
+    if (verification !== undefined || stop?.message !== expectedStop) {
+      throw composed ?? new Error("the launch-owned stop reported no member-only diagnostic");
     }
-    expect(standalone).toBe(stop);
+    let inspection: unknown;
+    try {
+      expect(composed).toBeInstanceOf(Error);
+      const composedError = composed as Error;
+      expect(composedError).not.toBe(failure);
+      // The captured primary keeps its text and its original causal value beside the stop failure.
+      expect(failure).toBeDefined();
+      const primary = failure as Error;
+      expect(primary.cause).toBeInstanceOf(Error);
+      expect(composedError.cause).toBe(primary.cause);
+      // The exact composed message: the acquisition's own text plus the exact member-only stop.
+      expect(composedError.message).toBe(`${primary.message}; cleanup: ${expectedStop}`);
+      // The real receipt the acquisition carried is still the same object on the composed error.
+      expect(custodyOf(composedError)).toBe(custodyOf(primary));
+      // Without a primary, the teardown failure is the whole failure.
+      let standalone: unknown;
+      try {
+        standInTail(undefined, undefined, stop);
+      } catch (cause) {
+        standalone = cause;
+      }
+      expect(standalone).toBe(stop);
+    } catch (cause) {
+      inspection = cause;
+    }
+    // A failed inspection is appended to the composed error, never substituted for it.
+    if (inspection !== undefined) {
+      throw besidePrimary(composed, inspection instanceof Error ? inspection : new Error(String(inspection)));
+    }
   });
 
   it("keeps the acquisition receipt when a wrapped primary is composed again", async () => {
@@ -2176,10 +2305,6 @@ describe("startup", () => {
         () => undefined,
         (cause: unknown) => cause as Error,
       );
-      expect(primary?.message).toContain("published no usable pids");
-      // Premise: this primary already has a cause, the shape the outer tail used to skip.
-      expect(primary?.cause).toBeInstanceOf(Error);
-      expect(custodyOf(primary)).toMatchObject({ disposition: "unconfirmed", dispatched: false, groupDispatched: false });
     } catch (cause) {
       verification = cause;
     } finally {
@@ -2190,25 +2315,79 @@ describe("startup", () => {
         spy?.mockRestore();
       }
     }
-    const receipt = custodyOf(primary);
-    // The second composition every outer tail performs: text, cause and the receipt must survive.
-    let recomposed: unknown;
-    try {
-      recomposed = besidePrimary(primary, new Error("second composition failed"));
-    } catch (cause) {
-      recomposed = cause;
-    }
-    expect(recomposed).toBeInstanceOf(Error);
-    expect((recomposed as Error).cause).toBe(primary?.cause);
-    expect((recomposed as Error).message).toContain("second composition failed");
-    expect(custodyOf(recomposed)).toBe(receipt);
-    expect(custodyOf(recomposed)).toMatchObject({
-      disposition: receipt?.disposition,
-      dispatched: receipt?.dispatched,
-      groupDispatched: receipt?.groupDispatched,
-    });
-    expect(custodyOf(recomposed)?.notes).toEqual(receipt?.notes);
+    // Any unexpected setup, probe or teardown outcome escapes through the shared tail first: it is
+    // composed beside the captured primary, never replaced by the matchers below.
     standInTail(primary, verification, stop);
+    let inspection: unknown;
+    try {
+      expect(primary?.message).toContain("published no usable pids");
+      // Premise: this primary already has a cause, the shape the outer tail used to skip.
+      expect(primary?.cause).toBeInstanceOf(Error);
+      expect(custodyOf(primary)).toMatchObject({ disposition: "unconfirmed", dispatched: false, groupDispatched: false });
+      const receipt = custodyOf(primary);
+      // Captured before the second composition: a regression that flips a dispatch bit or rewrites
+      // the mutable notes in place and returns the same receipt must fail these expectations.
+      const before =
+        receipt === undefined
+          ? undefined
+          : {
+              disposition: receipt.disposition,
+              dispatched: receipt.dispatched,
+              groupDispatched: receipt.groupDispatched,
+              notes: [...receipt.notes],
+            };
+      expect(before).toBeDefined();
+      // The second composition every outer tail performs: text, cause and the receipt must survive.
+      const recomposed = besidePrimary(primary, new Error("second composition failed"));
+      expect(recomposed.cause).toBe(primary?.cause);
+      expect(recomposed.message).toContain("second composition failed");
+      const after = custodyOf(recomposed);
+      expect(after).toBe(receipt);
+      expect(after?.disposition).toBe(before?.disposition);
+      expect(after?.dispatched).toBe(before?.dispatched);
+      expect(after?.groupDispatched).toBe(before?.groupDispatched);
+      expect(after?.notes).toEqual(before?.notes);
+    } catch (cause) {
+      inspection = cause;
+    }
+    // A failed inspection is appended to the primary, never substituted for it.
+    if (inspection !== undefined) {
+      throw besidePrimary(primary, inspection instanceof Error ? inspection : new Error(String(inspection)));
+    }
+  });
+
+  it("escapes an unexpected verification and stop beside the primary, never as a matcher failure", () => {
+    const receipt: Settlement = {
+      disposition: "unconfirmed",
+      notes: ["supervised tree group 7 still running or unconfirmed; disposition unconfirmed"],
+      dispatched: false,
+      groupDispatched: false,
+    };
+    const readiness = new Error("readiness failed while the tree was live");
+    const primary = Object.assign(new Error("acquisition failed"), { cause: readiness, custody: receipt });
+    const verification = new Error("premise failed");
+    const stop = new Error("liveness probe for member 11 failed: kill EPERM");
+    let escaped: unknown;
+    try {
+      standInTail(primary, verification, stop);
+    } catch (cause) {
+      escaped = cause;
+    }
+    expect(escaped).toBeInstanceOf(Error);
+    const composed = escaped as Error;
+    expect(composed).not.toBe(primary);
+    expect(composed.cause).toBe(readiness);
+    expect(composed.message).toContain("acquisition failed");
+    expect(composed.message).toContain("premise failed");
+    expect(composed.message).toContain("liveness probe for member 11 failed: kill EPERM");
+    expect(custodyOf(composed)).toBe(receipt);
+    // A matcher that fails afterwards is appended to the composed error, never substituted for it.
+    const matcher = besidePrimary(composed, new Error("expected the intended composition"));
+    expect(matcher.message).toContain("cleanup: expected the intended composition");
+    expect(matcher.cause).toBe(readiness);
+    expect(custodyOf(matcher)).toBe(receipt);
+    // A standalone teardown failure is the whole failure only when no primary was captured.
+    expect(() => standInTail(undefined, verification, undefined)).toThrow(verification);
   });
 
   it("composes a primary failure with a cleanup that could not settle the tree", async () => {
