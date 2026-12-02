@@ -186,6 +186,12 @@ export interface CliResult {
   readonly timedOut: boolean;
 }
 
+/** The detached leader/child a failed readiness must still prove gone when the Hub cannot cancel. */
+export interface SupervisedTree {
+  readonly leader: number;
+  readonly child: number;
+}
+
 /** How long one CLI run may take before the fixture kills it. */
 export const CLI_TIMEOUT_MS = 60_000;
 /** How long a killed CLI gets to close its pipes before the fixture gives up on it. */
@@ -206,6 +212,8 @@ export async function runCli(
     readonly interpreter?: string;
     /** Runs once the child is tracked; the seam a case uses to wait for a marker and signal it. */
     readonly onSpawn?: (child: ChildProcess) => Promise<void>;
+    /** Reads this run's supervised leader/child from its marker, for failure-path teardown. */
+    readonly supervisedTree?: () => SupervisedTree | undefined;
   } = {},
 ): Promise<CliResult> {
   const child = spawn(options.interpreter ?? process.execPath, [join(HUB_DIR, "src", "cli.ts"), ...args], {
@@ -253,14 +261,62 @@ export async function runCli(
   const timedOut = new Promise<"timeout">((settle) => {
     deadline = setTimeout(() => settle("timeout"), options.timeoutMs ?? CLI_TIMEOUT_MS);
   });
+
+  /** `kill(pid, 0)` is only a liveness probe: it cannot disturb a process the test did not start. */
+  const alive = (target: number): boolean => {
+    try {
+      process.kill(target, 0);
+      return true;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ESRCH") return false;
+      throw error;
+    }
+  };
+
+  /** Kills and joins a detached tree the Hub could not cancel, and reports the disposition. */
+  const reclaimTree = async (): Promise<string[]> => {
+    const tree = options.supervisedTree?.();
+    if (tree === undefined || (!alive(tree.leader) && !alive(tree.child))) return [];
+    const notes: string[] = [];
+    const signal = (target: number, label: string): void => {
+      try {
+        process.kill(target, "SIGKILL");
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ESRCH") {
+          const detail = error instanceof Error ? error.message : String(error);
+          notes.push(`supervised ${label} ${Math.abs(target)} could not be signalled: ${detail}`);
+        }
+      }
+    };
+    // The leader is launched detached: the negative pid reaches its whole group, and the explicit
+    // child kill still covers a child that escaped it.
+    signal(-tree.leader, "group");
+    signal(tree.child, "child");
+    const joinDeadline = Date.now() + 2_000;
+    while (alive(tree.leader) || alive(tree.child)) {
+      if (Date.now() >= joinDeadline) {
+        notes.push(`supervised tree ${tree.leader} still running: ${tree.leader}, ${tree.child}`);
+        return notes;
+      }
+      await new Promise((settle) => setTimeout(settle, 20));
+    }
+    notes.push(`supervised tree ${tree.leader} killed directly after the Hub failed to cancel`);
+    return notes;
+  };
+
   /**
-   * Asks the CLI to cancel startup, then joins it: the Hub's own handler aborts and joins the
-   * supervised tree before it exits, so a readiness failure cannot orphan that tree.
+   * Asks the CLI to cancel startup, then joins it. A force-killed or unclosed Hub cannot be trusted
+   * to have joined its supervised tree, so that tree is killed and joined directly. Every outcome is
+   * returned as a diagnostic: a readiness failure must never hide its own teardown.
    */
-  const cancel = async (): Promise<void> => {
+  const cancel = async (): Promise<string[]> => {
     child.kill("SIGINT");
-    const teardown = await reap([{ child, exited: closed, stopping: true }]);
-    if (teardown.leaked.length > 0) throw new Error(`cli process ${pid} did not close after SIGINT`);
+    const reaped = await reap([{ child, exited: closed, stopping: true }]);
+    const notes: string[] = [];
+    const hub = leakDiagnostic(reaped);
+    if (hub !== "") notes.push(hub);
+    notes.push(...(await reclaimTree()));
+    return notes;
   };
 
   try {
@@ -271,18 +327,22 @@ export async function runCli(
       try {
         ready = await Promise.race([options.onSpawn(child).then(() => true as const), timedOut]);
       } catch (cause) {
-        // A readiness failure must still cancel and join the tree the CLI is supervising.
-        await cancel().catch(() => undefined);
-        throw cause;
+        // The readiness error is rethrown with every teardown diagnostic attached, not suppressed.
+        const notes = await cancel();
+        const detail = notes.length === 0 ? "" : `; teardown: ${notes.join("; ")}`;
+        const message = cause instanceof Error ? cause.message : String(cause);
+        throw new Error(`${message}${detail}`, { cause });
       }
       if (ready === "timeout") {
-        await cancel();
+        const notes = await cancel();
+        if (notes.length > 0) throw new Error(`readiness timed out; teardown: ${notes.join("; ")}`);
         return result(await closed, true);
       }
     }
     const outcome = await Promise.race([closed, timedOut]);
     if (outcome !== "timeout") return result(outcome, false);
-    await cancel();
+    const notes = await cancel();
+    if (notes.length > 0) throw new Error(`cli process ${pid} teardown: ${notes.join("; ")}`);
     return result(await closed, true);
   } finally {
     clearTimeout(deadline);
@@ -452,6 +512,8 @@ export async function runServeToExit(
     readonly port: number;
     readonly env?: NodeJS.ProcessEnv;
     readonly onSpawn?: (child: ChildProcess) => Promise<void>;
+    /** Reads this run's supervised leader/child from its marker, for failure-path teardown. */
+    readonly supervisedTree?: () => SupervisedTree | undefined;
     /** The Node binary an isolated case runs the Hub under; default `process.execPath`. */
     readonly interpreter?: string;
   },
@@ -467,6 +529,7 @@ export async function runServeToExit(
     {
       timeoutMs: 10_000,
       ...(options.onSpawn === undefined ? {} : { onSpawn: options.onSpawn }),
+      ...(options.supervisedTree === undefined ? {} : { supervisedTree: options.supervisedTree }),
       ...(options.interpreter === undefined ? {} : { interpreter: options.interpreter }),
     },
   );

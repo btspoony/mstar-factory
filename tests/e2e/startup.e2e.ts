@@ -9,7 +9,7 @@ import { awaitTreeGone } from "../../packages/hub/src/dsh/process.js";
 import { createRunner } from "../../packages/hub/src/dsh/runner.js";
 import { generateToken, tokenMatches } from "../../packages/hub/src/token.js";
 import { authedRequest } from "./fixtures/http.js";
-import { cleanupHubs, readToken, runServeToExit, startHub, writeFakeRuntime } from "./fixtures/process.js";
+import { cleanupHubs, readToken, runServeToExit, startHub, writeFakeRuntime, type SupervisedTree } from "./fixtures/process.js";
 import { makeRepo, type TempRepo } from "./fixtures/repo.js";
 
 /** The token shape only: a captured output that matches it printed a bearer. */
@@ -152,6 +152,13 @@ async function waitForStagingFile(dshHome: string, name: string): Promise<string
     if (Date.now() >= deadline) throw new Error(`expected ${name} in a staging candidate within 10 s`);
     await new Promise((settle) => setTimeout(settle, 20));
   }
+}
+
+/** The leader/child pair a hanging fake published, or undefined before the marker exists. */
+function readTree(path: string): SupervisedTree | undefined {
+  if (!existsSync(path)) return undefined;
+  const [leader, child] = readFileSync(path, "utf8").trim().split(/\s+/).map(Number);
+  return leader === undefined || child === undefined ? undefined : { leader, child };
 }
 
 /** Sends the operator's signal only after the supervised tree published its marker. */
@@ -667,6 +674,7 @@ describe("startup", () => {
       dshHome,
       port: 0,
       env: { TMPDIR: assertTmp },
+      supervisedTree: () => readTree(pids),
       onSpawn: async () => {
         await waitForFile(marker, 1_000);
       },
@@ -677,12 +685,54 @@ describe("startup", () => {
 
     // The readiness error is still the one that escapes, after the Hub and its tree were joined.
     expect(failure?.message).toContain(marker);
+    expect(failure?.message).not.toContain("killed directly");
     expect(readdirSync(repo.stateDir)).toEqual([]);
     expect(readdirSync(assertTmp)).toEqual([]);
     expect(readdirSync(dshHome)).not.toContain(".install.lock");
     const [leader, child] = readFileSync(pids, "utf8").trim().split(/\s+/).map(Number);
     expect(await awaitTreeGone(leader!, { timeoutMs: 2_000 })).toBe("gone");
     expect(await pidGone(child!)).toBe(true);
+  });
+
+  it("kills and joins a detached tree when the Hub is force-killed before readiness", async () => {
+    const repo = makeRepo();
+    temp = repo;
+    const home = managedHome(repo.root, repo.stateDir);
+    const dshHome = home.identity.path;
+    home.close();
+    const executable = writeFakeRuntime(dshHome, { dumpExit: 0, hang: true });
+    const pids = join(dirname(executable), "hung.pids");
+    const assertTmp = join(repo.root, "assert-tmp");
+    mkdirSync(assertTmp);
+
+    let tree: SupervisedTree | undefined;
+    const failure = await runServeToExit(repo.stateDir, {
+      dshHome,
+      port: 0,
+      env: { TMPDIR: assertTmp },
+      supervisedTree: () => readTree(pids),
+      onSpawn: async (child) => {
+        await waitForFile(pids);
+        tree = readTree(pids);
+        expect(tree).toBeDefined();
+        // Premise: the guard tree is live when the Hub loses its chance to cancel it.
+        expect(() => process.kill(tree!.leader, 0)).not.toThrow();
+        expect(() => process.kill(tree!.child, 0)).not.toThrow();
+        child.kill("SIGKILL");
+        throw new Error("readiness failed after the Hub was force-killed");
+      },
+    }).then(
+      () => undefined,
+      (cause: unknown) => cause as Error,
+    );
+
+    // Both the original readiness error and the fixture's direct-tree disposition survive.
+    expect(failure?.message).toContain("readiness failed after the Hub was force-killed");
+    expect(failure?.message).toContain("killed directly after the Hub failed to cancel");
+    expect(await awaitTreeGone(tree!.leader, { timeoutMs: 2_000 })).toBe("gone");
+    expect(await pidGone(tree!.child)).toBe(true);
+    // The killed Hub never reached the lease DB or the token; its validation home dies with the temp root.
+    expect(readdirSync(repo.stateDir)).toEqual([]);
   });
 
   it("fails an unusable TMPDIR through DSH_ASSERT_FAILED with no lease DB, token or listener", async () => {
