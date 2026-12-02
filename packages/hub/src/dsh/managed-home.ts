@@ -1,6 +1,17 @@
-import { lstatSync, readFileSync, readdirSync, realpathSync, statSync, type Stats } from "node:fs";
+import { chmodSync, existsSync, fstatSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, statSync, writeFileSync, type Stats } from "node:fs";
 import { dirname, isAbsolute, join, resolve, sep } from "node:path";
-import { accountHome, canonicalPath, containedDestinations, hasParentSegment } from "./snapshot.ts";
+import {
+  accountHome,
+  canonicalPath,
+  containedDestinations,
+  hasParentSegment,
+  homeIdentity,
+  openHome,
+  TargetInvalidError,
+  verifyHomePath,
+  type HomeHandle,
+  type HomeIdentity,
+} from "./snapshot.ts";
 
 export type ManagedHomeCode =
   | "DSH_HOME_INVALID"
@@ -16,6 +27,8 @@ export interface ManagedHomeResolution {
   readonly ok: true;
   /** Canonical spelling; the directory may not exist yet. */
   readonly path: string;
+  /** The directory as the resolver observed it; absent when the path did not exist. */
+  readonly identity?: HomeIdentity;
 }
 
 export type ManagedHomeRefusal = { readonly ok: false; readonly code: ManagedHomeCode; readonly message: string };
@@ -149,5 +162,122 @@ export function resolveManagedHome(
     }
   }
 
-  return { ok: true, path };
+  if (entry === undefined) return { ok: true, path };
+  return { ok: true, path, identity: { path, dev: entry.dev, ino: entry.ino } };
+}
+
+/** The managed-home failure callers branch on; `code` carries the spec's DSH_HOME_* name. */
+export class ManagedHomeError extends Error {
+  // A field, not a parameter property: `node cli.ts` imports this graph under strip-only type stripping.
+  readonly code: ManagedHomeCode;
+
+  constructor(code: ManagedHomeCode, message: string) {
+    super(message);
+    this.name = "ManagedHomeError";
+    this.code = code;
+  }
+}
+
+/** The created, marked home and the descriptor that pins it. */
+export interface ManagedHome {
+  readonly identity: HomeIdentity;
+  readonly handle: HomeHandle;
+  /** `verifyHomePath(identity)`; a path that no longer names the bound directory throws DSH_HOME_CHANGED. */
+  verify(): void;
+  /** Idempotent; releases the held descriptor. */
+  close(): void;
+}
+
+export interface ManagedHomeSeams {
+  /** The seam a test uses to observe the handle lifetime; production is `openHome`. */
+  readonly open?: (approved: HomeIdentity) => HomeHandle;
+}
+
+function changed(path: string): ManagedHomeError {
+  return new ManagedHomeError("DSH_HOME_CHANGED", `DSH_HOME_CHANGED: ${path} no longer names the resolved directory`);
+}
+
+function unwritable(path: string, error: unknown): ManagedHomeError {
+  return new ManagedHomeError("DSH_HOME_UNWRITABLE", `DSH_HOME_UNWRITABLE: ${path}: ${causeOf(error)}`);
+}
+
+/** The directory as it exists now; absent or unreadable is no identity at all. */
+function observedIdentity(path: string): HomeIdentity | undefined {
+  try {
+    return homeIdentity(path);
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Whether an entry that appeared after resolution may still be this Hub's own creation: our marker,
+ * or nothing at all. Anything else is foreign and is never chmod'ed or marked.
+ */
+function adoptable(dir: string): boolean {
+  if (markerValid(dir)) return true;
+  try {
+    return readdirSync(dir).length === 0;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Creates, marks and tightens the resolved home, then binds it to a held descriptor. A directory
+ * resolved but no longer present under that spelling is refused before anything is written.
+ */
+export function openManagedHome(resolved: ManagedHomeResolution, seams: ManagedHomeSeams = {}): ManagedHome {
+  const path = resolved.path;
+  const before = observedIdentity(path);
+  const approved = resolved.identity;
+  if (approved === undefined) {
+    if (before !== undefined && !adoptable(path)) throw changed(path);
+  } else if (before === undefined || before.dev !== approved.dev || before.ino !== approved.ino) {
+    throw changed(path);
+  }
+
+  try {
+    // mkdir's mode never applies to an existing directory, so the chmod is unconditional.
+    mkdirSync(path, { recursive: true, mode: 0o700 });
+    chmodSync(path, 0o700);
+    const marker = join(path, MANAGED_HOME_MARKER);
+    if (!existsSync(marker)) writeFileSync(marker, MANAGED_HOME_MARKER_TEXT, { flag: "wx", mode: 0o600 });
+  } catch (error) {
+    throw unwritable(path, error);
+  }
+
+  let identity: HomeIdentity;
+  let handle: HomeHandle;
+  try {
+    identity = homeIdentity(path);
+    handle = (seams.open ?? openHome)(identity);
+  } catch (error) {
+    throw error instanceof TargetInvalidError ? changed(path) : unwritable(path, error);
+  }
+  try {
+    const stats = fstatSync(handle.fd);
+    if (stats.dev !== identity.dev || stats.ino !== identity.ino) throw changed(path);
+  } catch (error) {
+    handle.close();
+    throw error instanceof ManagedHomeError ? error : changed(path);
+  }
+
+  let closed = false;
+  return {
+    identity,
+    handle,
+    verify: () => {
+      try {
+        verifyHomePath(identity);
+      } catch {
+        throw changed(path);
+      }
+    },
+    close: () => {
+      if (closed) return;
+      closed = true;
+      handle.close();
+    },
+  };
 }

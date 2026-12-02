@@ -1,13 +1,32 @@
-import { mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  closeSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  openSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  renameSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  utimesSync,
+  writeFileSync,
+} from "node:fs";
 import * as os from "node:os";
 import { join, parse } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { accountHome } from "./snapshot.ts";
+import { accountHome, openHome, type HomeHandle } from "./snapshot.ts";
 import {
   MANAGED_HOME_MARKER,
   MANAGED_HOME_MARKER_TEXT,
+  ManagedHomeError,
+  openManagedHome,
   resolveManagedHome,
   type ManagedHomeCode,
+  type ManagedHomeResolution,
 } from "./managed-home.ts";
 
 let base: string;
@@ -102,7 +121,11 @@ describe("resolveManagedHome acceptance", () => {
     mkdirSync(owned);
     writeFileSync(join(owned, MANAGED_HOME_MARKER), MANAGED_HOME_MARKER_TEXT);
 
-    expect(resolveManagedHome(owned, stateDir)).toEqual({ ok: true, path: join(realpathSync(base), "owned") });
+    expect(resolveManagedHome(owned, stateDir)).toMatchObject({
+      ok: true,
+      path: join(realpathSync(base), "owned"),
+      identity: { path: join(realpathSync(base), "owned") },
+    });
   });
 
   it("accepts an absent path and returns its canonical spelling", () => {
@@ -110,5 +133,156 @@ describe("resolveManagedHome acceptance", () => {
       ok: true,
       path: join(realpathSync(base), "managed"),
     });
+  });
+});
+
+/** Both the error class and its code are the contract callers branch on. */
+function expectCode(run: () => unknown, code: ManagedHomeCode): void {
+  try {
+    run();
+  } catch (error) {
+    expect(error).toBeInstanceOf(ManagedHomeError);
+    expect((error as ManagedHomeError).code).toBe(code);
+    return;
+  }
+  throw new Error(`expected ${code}, the call returned`);
+}
+
+function resolved(name: string): ManagedHomeResolution {
+  const result = resolveManagedHome(join(base, name), stateDir);
+  if (!result.ok) throw new Error(result.message);
+  return result;
+}
+
+describe("openManagedHome", () => {
+  it("creates an absent home 0700 with a 0600 marker", () => {
+    const home = openManagedHome(resolved("home"));
+    try {
+      expect(statSync(home.identity.path).mode & 0o777).toBe(0o700);
+      const marker = join(home.identity.path, MANAGED_HOME_MARKER);
+      expect(statSync(marker).mode & 0o777).toBe(0o600);
+      expect(readFileSync(marker, "utf8")).toBe(MANAGED_HOME_MARKER_TEXT);
+    } finally {
+      home.close();
+    }
+  });
+
+  it("tightens an existing 0777 directory and writes the marker", () => {
+    const dir = join(base, "open");
+    mkdirSync(dir);
+    chmodSync(dir, 0o777);
+
+    const home = openManagedHome(resolved("open"));
+    try {
+      expect(statSync(dir).mode & 0o777).toBe(0o700);
+      expect(readFileSync(join(dir, MANAGED_HOME_MARKER), "utf8")).toBe(MANAGED_HOME_MARKER_TEXT);
+    } finally {
+      home.close();
+    }
+  });
+
+  it("preserves the marker bytes and mtime of an already managed home", () => {
+    const dir = join(base, "owned");
+    mkdirSync(dir);
+    const marker = join(dir, MANAGED_HOME_MARKER);
+    writeFileSync(marker, MANAGED_HOME_MARKER_TEXT);
+    const old = new Date("2020-01-01T00:00:00Z");
+    utimesSync(marker, old, old);
+    const before = statSync(marker).mtimeMs;
+
+    const home = openManagedHome(resolved("owned"));
+    try {
+      expect(readFileSync(marker, "utf8")).toBe(MANAGED_HOME_MARKER_TEXT);
+      expect(statSync(marker).mtimeMs).toBe(before);
+    } finally {
+      home.close();
+    }
+  });
+
+  it("binds the same identity for a second open of the same resolution", () => {
+    const resolution = resolved("home");
+    const first = openManagedHome(resolution);
+    const second = openManagedHome(resolution);
+    try {
+      expect(second.identity).toEqual(first.identity);
+    } finally {
+      second.close();
+      first.close();
+    }
+  });
+
+  it("refuses a held descriptor that names a different inode", () => {
+    const resolution = resolved("home");
+    const other = join(base, "other");
+    mkdirSync(other);
+    const fd = openSync(other, "r");
+    let closed = false;
+
+    expectCode(
+      () =>
+        openManagedHome(resolution, {
+          open: (approved): HomeHandle => ({
+            identity: approved,
+            fd,
+            close: () => {
+              closed = true;
+              closeSync(fd);
+            },
+          }),
+        }),
+      "DSH_HOME_CHANGED",
+    );
+    expect(closed).toBe(true);
+  });
+
+  it("refuses a resolved directory that was renamed before it was opened", () => {
+    const dir = join(base, "home");
+    mkdirSync(dir);
+    writeFileSync(join(dir, MANAGED_HOME_MARKER), MANAGED_HOME_MARKER_TEXT);
+    const resolution = resolved("home");
+    renameSync(dir, join(base, "moved"));
+
+    expectCode(() => openManagedHome(resolution), "DSH_HOME_CHANGED");
+    expect(existsSync(dir)).toBe(false);
+  });
+
+  it("verify() refuses a path that no longer names the bound directory", () => {
+    const home = openManagedHome(resolved("home"));
+    try {
+      renameSync(join(base, "home"), join(base, "moved"));
+      expectCode(() => home.verify(), "DSH_HOME_CHANGED");
+    } finally {
+      home.close();
+    }
+  });
+
+  it("close() is idempotent and releases the descriptor once", () => {
+    let closes = 0;
+    const home = openManagedHome(resolved("home"), {
+      open: (approved) => {
+        const handle = openHome(approved);
+        return {
+          ...handle,
+          close: () => {
+            closes += 1;
+            handle.close();
+          },
+        };
+      },
+    });
+
+    home.close();
+    home.close();
+    expect(closes).toBe(1);
+  });
+
+  it("refuses a directory whose marker holds other bytes, leaving its mode alone", () => {
+    const foreign = join(base, "foreign");
+    mkdirSync(foreign);
+    chmodSync(foreign, 0o777);
+    writeFileSync(join(foreign, MANAGED_HOME_MARKER), "not ours\n");
+
+    expect(resolveManagedHome(foreign, stateDir)).toMatchObject({ ok: false, code: "DSH_HOME_NOT_MANAGED" });
+    expect(statSync(foreign).mode & 0o777).toBe(0o777);
   });
 });
