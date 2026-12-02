@@ -209,7 +209,7 @@ const defaultInstallRun: InstallRun = async (argv, env, deadlineMs) => {
   return {
     exit: collected.exit,
     stderr: collected.stderr,
-    descendants: collected.descendants,
+    descendants: collected.descendantsBeforeReclaim !== "gone" ? collected.descendantsBeforeReclaim : collected.descendants,
     timedOut: child.deadline.expired,
     forced: collected.forced,
     stdoutOversized: collected.stdoutOversized,
@@ -599,8 +599,10 @@ export async function probeVersion(
     deadlineMs,
   });
   const collected = await collect(child, { stdoutBytes: OUTPUT_LIMIT_BYTES, stderrBytes: STDERR_LIMIT_BYTES, stderrMode: "tail" });
-  // An unconfirmed tree outranks a setup failure and is never masked by it.
-  if (collected.descendants !== "gone") return refuse("DSH_INSTALL_FAILED", `the probe tree is still ${collected.descendants}`);
+  // An unconfirmed tree outranks a setup failure and is never masked by it; a reclaim that
+  // succeeded does not erase the survivor that was observed.
+  const survivors = collected.descendantsBeforeReclaim !== "gone" ? collected.descendantsBeforeReclaim : collected.descendants;
+  if (survivors !== "gone") return refuse("DSH_INSTALL_FAILED", `the probe tree is still ${survivors}`);
   if (child.spawnError !== undefined) {
     return refuse("DSH_INSTALL_FAILED", `the probe could not start: ${redact(child.spawnError.message)}`);
   }

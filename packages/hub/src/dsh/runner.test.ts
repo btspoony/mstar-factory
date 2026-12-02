@@ -1,12 +1,10 @@
-import { existsSync, mkdirSync, mkdtempSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { PassThrough } from "node:stream";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { guardedEnv } from "./guard.ts";
 import { openManagedHome, resolveManagedHome, type ManagedHome } from "./managed-home.ts";
-import { treeState, type Collected, type TreeChild } from "./process.ts";
-import type * as ProcessTree from "./process.ts";
+import { treeState } from "./process.ts";
 import { createRunner, type DshRunner } from "./runner.ts";
 
 const RUNTIME_PATH = "runtime/node_modules/@deepseek-ai/dsh/lib/bin.js";
@@ -24,6 +22,20 @@ function writeBin(source: string): void {
 /** The fake runtime's pid, printed once at startup and recovered from the collected stderr. */
 function pidOf(outcome: { readonly stderr: string }): number {
   return Number(outcome.stderr.trim().split("\n")[0]);
+}
+
+/** Bounded poll for a killed process to leave the process table; real process death is the behavior under test. */
+async function awaitDead(pid: number): Promise<boolean> {
+  const deadline = Date.now() + 2_000;
+  for (;;) {
+    try {
+      process.kill(pid, 0);
+    } catch {
+      return true;
+    }
+    if (Date.now() >= deadline) return false;
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
 }
 
 beforeEach(() => {
@@ -113,6 +125,21 @@ process.stdin.on("end", () => { process.stdout.write("eof:" + input.length); });
     expect(outcome.descendants).toBeUndefined();
   });
 
+  it("retains the bounded redacted stderr tail on a signal exit", async () => {
+    const secret = "sk-abcdefghijklmnopqrstuvwx";
+    writeBin(`process.stderr.write("signal-boom ${secret}", () => process.kill(process.pid, "SIGTERM"));`);
+
+    const outcome = await runner.run({ args: [], deadlineMs: 10_000 });
+
+    expect(outcome.ok).toBe(false);
+    if (outcome.ok) return;
+    expect(outcome.code).toBe("EXIT_NONZERO");
+    expect(outcome.message).toContain("SIGTERM");
+    expect(outcome.message).toContain("signal-boom");
+    expect(outcome.message).toContain("[redacted]");
+    expect(outcome.message).not.toContain(secret);
+  });
+
   // The deadline and cancel cases exercise a real process group and its SIGKILL reclaim, so they
   // cannot use fake timers.
   it("maps the deadline to TIMEOUT and leaves no process group", async () => {
@@ -184,50 +211,25 @@ process.stdin.on("end", () => { process.stdout.write("eof:" + input.length); });
     expect(outcome.code).toBe("EXECUTABLE_MISSING");
   });
 
-  it("maps a descendant that survives reclaim to DESCENDANTS_ALIVE", async () => {
-    writeBin("");
-    vi.resetModules();
-    // The runner hard-codes the P11 primitives, so the survivor branch is reached by replacing the
-    // module for a dynamically imported copy of the runner.
-    vi.doMock("./process.ts", async (importOriginal) => {
-      const actual = await importOriginal<typeof ProcessTree>();
-      const child: TreeChild = {
-        pid: 4321,
-        stdout: new PassThrough(),
-        stderr: new PassThrough(),
-        stdin: null,
-        exited: Promise.resolve({ code: 0, signal: null }),
-        deadline: { expired: false },
-        spawnError: undefined,
-        outputForced: false,
-        terminate: () => undefined,
-        forceClose: () => undefined,
-      };
-      const collected: Collected = {
-        exit: { code: 0, signal: null },
-        stdout: "",
-        stderr: "",
-        stdoutOversized: false,
-        forced: false,
-        descendants: "alive",
-      };
-      return {
-        ...actual,
-        launchTree: () => child,
-        collectTree: async () => collected,
-      };
-    });
-    try {
-      const { createRunner: createMockedRunner } = await import("./runner.ts");
-      const outcome = await createMockedRunner({ home, executable }).run({ args: [], deadlineMs: 1_000 });
+  it("reports a same-group survivor as DESCENDANTS_ALIVE and reaps it", async () => {
+    const pidFile = join(base, "sleeper.pid");
+    writeBin(`
+const { spawn } = require("node:child_process");
+const { writeFileSync } = require("node:fs");
+const sleeper = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
+sleeper.unref();
+writeFileSync(process.argv[2], String(sleeper.pid));
+process.stdout.write("done");
+`);
 
-      expect(outcome.ok).toBe(false);
-      if (outcome.ok) return;
-      expect(outcome.code).toBe("DESCENDANTS_ALIVE");
-      expect(outcome.descendants).toBe("alive");
-    } finally {
-      vi.doUnmock("./process.ts");
-      vi.resetModules();
-    }
+    const outcome = await runner.run({ args: [pidFile], deadlineMs: 10_000 });
+    const sleeperPid = Number(readFileSync(pidFile, "utf8"));
+
+    expect(outcome.ok).toBe(false);
+    if (outcome.ok) return;
+    expect(outcome.code).toBe("DESCENDANTS_ALIVE");
+    expect(outcome.descendants).toBe("alive");
+    expect(outcome.stdout).toBe("done");
+    expect(await awaitDead(sleeperPid)).toBe(true);
   });
 });

@@ -116,7 +116,9 @@ export function productionRun(target: DshTarget, timeouts: RunTimeouts = RUN_TIM
     });
     const collected = await collectTree(child, { stdoutBytes: OUTPUT_LIMIT_BYTES, stderrBytes: STDERR_LIMIT_BYTES });
 
-    const descendants = collected.descendants === "gone" ? undefined : collected.descendants;
+    // A group that outlived its leader stays reported even when the reclaim killed it.
+    const survivors = collected.descendantsBeforeReclaim !== "gone" ? collected.descendantsBeforeReclaim : collected.descendants;
+    const descendants = survivors === "gone" ? undefined : survivors;
     if (collected.stdoutOversized) throw new DshRunError("BAD_OUTPUT", "BAD_OUTPUT: output exceeded the 64 MiB bound", descendants);
     if (child.spawnError !== undefined) {
       const detail = redact(child.spawnError.message);

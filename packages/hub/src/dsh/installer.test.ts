@@ -172,6 +172,20 @@ function runResult(
   };
 }
 
+/** Bounded poll for a killed process to leave the process table; real process death is the behavior under test. */
+async function awaitDead(pid: number): Promise<boolean> {
+  const deadline = Date.now() + 2_000;
+  for (;;) {
+    try {
+      process.kill(pid, 0);
+    } catch {
+      return true;
+    }
+    if (Date.now() >= deadline) return false;
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+}
+
 function stagingDirOf(argv: readonly string[]): string {
   const index = argv.indexOf("--prefix");
   const staging = argv[index + 1];
@@ -862,6 +876,33 @@ describe("probeVersion", () => {
     expect(result.ok).toBe(false);
     if (result.ok) return;
     expect(result.code).toBe("DSH_INSTALL_FAILED");
+  });
+
+  it("refuses a probe whose same-group sleeper outlived the leader and reaps it", async () => {
+    const probeHome = join(base, "probe-sleeper");
+    mkdirSync(probeHome);
+    const pidFile = join(base, "probe-sleeper.pid");
+    const script = join(probeHome, "bin.js");
+    writeFileSync(
+      script,
+      `
+const { spawn } = require("node:child_process");
+const { writeFileSync } = require("node:fs");
+const sleeper = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
+sleeper.unref();
+writeFileSync(${JSON.stringify(pidFile)}, String(sleeper.pid));
+process.stdout.write(${JSON.stringify(DSH_PIN.version)});
+`,
+    );
+
+    const result = await probeVersion(managedHome(), probeHome, script);
+    const sleeperPid = Number(readFileSync(pidFile, "utf8"));
+
+    expect(result.ok).toBe(false);
+    if (result.ok) return;
+    expect(result.code).toBe("DSH_INSTALL_FAILED");
+    expect(result.message).toContain("alive");
+    expect(await awaitDead(sleeperPid)).toBe(true);
   });
 
   it.each(["forced", "stdoutOversized"] as const)("refuses a probe whose %s flag is set as an install failure", async (flag) => {

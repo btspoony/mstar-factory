@@ -151,8 +151,10 @@ export interface Collected {
   readonly stdoutOversized: boolean;
   /** stdio released at the bound; the output may be incomplete. */
   readonly forced: boolean;
-  /** After one reclaim attempt. */
+  /** Survived the one reclaim attempt after its leader exited. */
   readonly descendants: TreeState;
+  /** Observed before the reclaim; a non-`gone` value stays a failure even when the reclaim succeeded. */
+  readonly descendantsBeforeReclaim: TreeState;
 }
 
 /** Decodes the collected bytes once, so a character split across two chunks is still one character. */
@@ -209,6 +211,7 @@ export async function collectTree(
   });
   const exit = await child.exited;
   let group = await awaitTreeGone(child.pid);
+  const beforeReclaim = group;
   if (group !== "gone") {
     // A descendant that outlived its leader is still ours to reap before the report returns.
     terminateTree(child, "SIGKILL");
@@ -226,6 +229,7 @@ export async function collectTree(
     stdoutOversized: oversized,
     forced: child.outputForced,
     descendants: group,
+    descendantsBeforeReclaim: beforeReclaim,
   };
 }
 

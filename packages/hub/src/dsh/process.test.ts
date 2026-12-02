@@ -330,6 +330,34 @@ describe("collectTree", () => {
     expect(collected.descendants).toBe("gone");
   });
 
+  it("keeps the pre-reclaim state when a same-group sleeper outlives its leader, and reaps it", async () => {
+    const dir = directory("dsh-collect-");
+    const pidFile = join(dir, "sleeper.pid");
+    const childScript = script(
+      dir,
+      "child.cjs",
+      `
+const { spawn } = require("node:child_process");
+const { writeFileSync } = require("node:fs");
+const sleeper = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
+sleeper.unref();
+writeFileSync(process.argv[2], String(sleeper.pid));
+process.stdout.write("done");
+`,
+    );
+    const child = launchTree(process.execPath, [childScript, pidFile], { deadlineMs: 60_000 });
+    const sleeperPid = await recorded(pidFile);
+    tracked.push(sleeperPid);
+
+    const collected = await collectTree(child, { stdoutBytes: 1_024, stderrBytes: 1_024 });
+
+    expect(collected.stdout).toBe("done");
+    expect(collected.descendantsBeforeReclaim).toBe("alive");
+    expect(collected.descendants).toBe("gone");
+    expect(treeState(child.pid)).toBe("gone");
+    expect(await awaitDead(sleeperPid)).toBe(true);
+  });
+
   it("terminates the tree when stdout crosses its bound", async () => {
     const dir = directory("dsh-collect-");
     const childScript = script(dir, "child.cjs", 'process.stdout.write("x".repeat(4_096)); setInterval(() => {}, 1000);');

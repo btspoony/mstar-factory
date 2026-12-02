@@ -124,7 +124,9 @@ export function createRunner(target: RunnerTarget): DshRunner {
 
       const stdout = collected.stdout;
       const stderr = collected.stderr;
-      const descendants = collected.descendants === "gone" ? undefined : collected.descendants;
+      // A group that outlived its leader stays reported even when the reclaim killed it.
+      const survivors = collected.descendantsBeforeReclaim !== "gone" ? collected.descendantsBeforeReclaim : collected.descendants;
+      const descendants = survivors === "gone" ? undefined : survivors;
 
       if (cancelled) return failure("CANCELLED", "the run was cancelled", stdout, stderr, descendants);
       if (collected.stdoutOversized) return failure("BAD_OUTPUT", `output exceeded the ${stdoutLimit} byte bound`, stdout, stderr, descendants);
@@ -136,19 +138,17 @@ export function createRunner(target: RunnerTarget): DshRunner {
       if (child.deadline.expired) {
         return failure("TIMEOUT", `the run did not finish within ${request.deadlineMs} ms`, stdout, stderr, descendants);
       }
-      if (collected.exit.signal !== null) {
-        return failure("EXIT_NONZERO", `signal ${collected.exit.signal}`, stdout, stderr, descendants);
-      }
-      if (collected.exit.code !== 0) {
+      if (collected.exit.signal !== null || collected.exit.code !== 0) {
         const tail = stderr.trim();
-        const detail = tail.length === 0 ? `exit ${String(collected.exit.code)}` : redact(tail);
-        return failure("EXIT_NONZERO", detail, stdout, stderr, descendants);
+        const cause = collected.exit.signal !== null ? `signal ${collected.exit.signal}` : `exit ${String(collected.exit.code)}`;
+        return failure("EXIT_NONZERO", tail.length === 0 ? cause : `${cause}: ${redact(tail)}`, stdout, stderr, descendants);
       }
-      // A close that needed the bound may have discarded trailing output: never approve the prefix.
-      if (collected.forced) return failure("BAD_OUTPUT", "output closed before EOF", stdout, stderr, descendants);
+      // A group that outlived its leader is never presented as a clean run.
       if (descendants !== undefined) {
         return failure("DESCENDANTS_ALIVE", `a descendant outlived the run (${descendants})`, stdout, stderr, descendants);
       }
+      // A close that needed the bound may have discarded trailing output: never approve the prefix.
+      if (collected.forced) return failure("BAD_OUTPUT", "output closed before EOF", stdout, stderr, descendants);
       return { ok: true, stdout, stderr };
     },
   };

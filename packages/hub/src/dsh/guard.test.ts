@@ -1179,6 +1179,31 @@ describe("production run", () => {
     expect(await awaitTreeGone(Number(readFileSync(pidFile, "utf8")))).toBe("gone");
   });
 
+  it("reports a reclaimed same-group survivor instead of approving the output", async () => {
+    const home = directory("dsh-run-");
+    const executable = join(home, "child.js");
+    const pidFile = join(home, "sleeper.pid");
+    writeFileSync(
+      executable,
+      `
+const { spawn } = require("node:child_process");
+const { writeFileSync } = require("node:fs");
+const sleeper = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
+sleeper.unref();
+writeFileSync(${JSON.stringify(pidFile)}, String(sleeper.pid));
+process.stdout.write(${JSON.stringify(DSH_PIN.version)});
+`,
+    );
+
+    const result = await productionRun({ executable, node: process.execPath, dshHome: home })("version", ["--version"]);
+    const sleeperPid = Number(readFileSync(pidFile, "utf8"));
+
+    expect(typeof result).toBe("object");
+    if (typeof result === "string") return;
+    expect(result.descendants).toBe("alive");
+    expect(await awaitDead(sleeperPid)).toBe(true);
+  });
+
   it("reports a nonzero exit with the child's stderr", async () => {
     const error = await rejection(productionRun(script('process.stderr.write("boom"); process.exit(3);'))("version", ["--version"]));
 
