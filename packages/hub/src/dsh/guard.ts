@@ -3,7 +3,7 @@ import { isAbsolute, join, parse, sep } from "node:path";
 import { compareSnapshot } from "./compare.ts";
 import { checkContract, contractsFor } from "./contract.ts";
 import { DSH_PIN, PROFILE_IDS, type DshTarget, type ProfileId, type RunDsh } from "./pin.ts";
-import { collectTree, launchTree, OUTPUT_LIMIT_BYTES } from "./process.ts";
+import { collectTree, isAborted, launchTree, OUTPUT_LIMIT_BYTES, type TreeChild } from "./process.ts";
 import { redact, redactPathValue } from "./redact.ts";
 import {
   accountHome,
@@ -117,12 +117,19 @@ export function productionRun(
 ): RunDsh {
   const node = target.node ?? process.execPath;
   return async (stage, args) => {
-    if (signal?.aborted === true) throw new DshRunError("CANCELLED", `CANCELLED: the ${stage} stage was cancelled before it started`);
-    const child = launchTree(node, [target.executable, ...args], {
-      env: guardedEnv(target.dshHome),
-      deadlineMs: timeouts[stage],
-      ...(signal === undefined ? {} : { signal }),
-    });
+    if (isAborted(signal)) throw new DshRunError("CANCELLED", `CANCELLED: the ${stage} stage was cancelled before it started`);
+    let child: TreeChild;
+    try {
+      child = launchTree(node, [target.executable, ...args], {
+        env: guardedEnv(target.dshHome),
+        deadlineMs: timeouts[stage],
+        ...(signal === undefined ? {} : { signal }),
+      });
+    } catch (error) {
+      // The signal can land between the pre-check and the spawn; that refusal is a cancellation.
+      if (isAborted(signal)) throw new DshRunError("CANCELLED", `CANCELLED: the ${stage} stage was cancelled`);
+      throw error;
+    }
     const collected = await collectTree(child, { stdoutBytes: OUTPUT_LIMIT_BYTES, stderrBytes: STDERR_LIMIT_BYTES });
 
     // A group that outlived its leader stays reported even when the reclaim killed it.

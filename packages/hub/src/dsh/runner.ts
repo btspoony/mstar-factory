@@ -104,9 +104,6 @@ export function createRunner(target: RunnerTarget): DshRunner {
       }
       const invalid = invalidLimit(request);
       if (invalid !== undefined) return failure("INVALID_REQUEST", invalid, "", "", undefined);
-      if (cancel?.aborted === true) {
-        return failure("CANCELLED", "the run was cancelled before it started", "", "", undefined);
-      }
 
       const stdoutLimit = request.stdoutLimitBytes ?? OUTPUT_LIMIT_BYTES;
       let child: TreeChild;
@@ -118,6 +115,8 @@ export function createRunner(target: RunnerTarget): DshRunner {
           ...(cancel === undefined ? {} : { signal: cancel }),
         });
       } catch (error) {
+        // A cancel that lands before spawn is a cancellation, not a launch refusal.
+        if (cancel?.aborted === true) return failure("CANCELLED", "the run was cancelled before it started", "", "", undefined);
         // A synchronous spawn refusal never produced a tree, so it also never registered a listener.
         const missing = error !== null && typeof error === "object" && "code" in error && error.code === "ENOENT";
         const detail = error instanceof Error ? error.message : String(error);
@@ -191,9 +190,9 @@ export function createRunner(target: RunnerTarget): DshRunner {
         );
       }
       if (exitDetail !== undefined) return failure("EXIT_NONZERO", exitDetail, stdout, stderr, descendants);
-      if (!stdinOk) return failure("STDIN_FAILED", "the child closed stdin before it was written in full", stdout, stderr, descendants);
       // A close that needed the bound may have discarded trailing output: never approve the prefix.
       if (collected.forced) return failure("BAD_OUTPUT", "output closed before EOF", stdout, stderr, descendants);
+      if (!stdinOk) return failure("STDIN_FAILED", "the child closed stdin before it was written in full", stdout, stderr, descendants);
       return { ok: true, stdout, stderr };
     },
   };

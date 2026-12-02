@@ -47,6 +47,8 @@ export interface TreeChild {
   readonly outputForced: boolean;
   /** The caller's signal fired; the tree was terminated and is no longer a valid run. */
   readonly aborted: boolean;
+  /** The launch signal, owned by `collectTree` for the whole collection and reclaim lifecycle. */
+  readonly signal?: AbortSignal;
   terminate(signal?: NodeJS.Signals): void;
   /**
    * Bounds the wait for stdio to close after a termination: an escaped descendant can hold the
@@ -67,11 +69,18 @@ function codeOf(error: unknown): unknown {
   return error !== null && typeof error === "object" && "code" in error ? error.code : undefined;
 }
 
+/** Reads the live abort state and keeps TypeScript's earlier-check narrowing out of race windows. */
+export function isAborted(signal: AbortSignal | undefined): boolean {
+  return signal?.aborted === true;
+}
+
 /**
  * Spawns one child as a process-tree leader. The deadline terminates the whole tree with `SIGKILL`
  * and the returned `exited` promise settles when the child's stdio closes.
  */
 export function launchTree(command: string, args: readonly string[], options: TreeOptions): TreeChild {
+  // A cancelled caller must not start a process at all: no pid, no group, no cleanup debt.
+  if (options.signal?.aborted === true) throw new Error("the launch signal was already aborted");
   const platform = options.platform ?? process.platform;
   const child = spawn(command, [...args], {
     env: options.env,
@@ -84,7 +93,6 @@ export function launchTree(command: string, args: readonly string[], options: Tr
   let settled = false;
   let lastExit: TreeExit | null = null;
   let forced = false;
-  let aborted = false;
   let settle: (exit: TreeExit) => void = () => undefined;
   const exited = new Promise<TreeExit>((resolve) => {
     settle = (exit: TreeExit): void => {
@@ -94,13 +102,15 @@ export function launchTree(command: string, args: readonly string[], options: Tr
     };
   });
   // `close` waits for every inherited write end. If an escaped descendant holds one, the bound
-  // releases this process's read side and the child handle, then settles with the last status.
+  // releases this process's read side, the owned stdin write and the child handle, then settles
+  // with the last status; a retained stdin write must never keep the caller past its bound.
   const boundedSettle = (graceMs: number): void => {
     if (settled) return;
     const timer = setTimeout(() => {
       forced = true;
       child.stdout?.destroy();
       child.stderr?.destroy();
+      child.stdin?.destroy();
       child.unref();
       settle(lastExit ?? { code: null, signal: null });
     }, graceMs);
@@ -115,6 +125,9 @@ export function launchTree(command: string, args: readonly string[], options: Tr
     // The leader is reaped here, so the group now proves only its descendants; sample before the
     // stdio close wait can outlive a finite-lived or inherited-pipe descendant.
     leaderExitTree = treeState(child.pid ?? 0, options);
+    // The leader was the run's reader; no further stdin write can complete, and an escaped
+    // descendant holding the read end must not keep the write (and the caller) open.
+    child.stdin?.destroy();
     boundedSettle(STDIO_EXIT_GRACE_MS);
   });
   child.on("close", (code, signal) => settle({ code, signal }));
@@ -126,6 +139,7 @@ export function launchTree(command: string, args: readonly string[], options: Tr
     stdin: child.stdin,
     exited,
     deadline,
+    ...(options.signal === undefined ? {} : { signal: options.signal }),
     get spawnError() {
       return spawnError;
     },
@@ -133,7 +147,7 @@ export function launchTree(command: string, args: readonly string[], options: Tr
       return forced;
     },
     get aborted() {
-      return aborted;
+      return options.signal?.aborted === true;
     },
     get descendantsAtLeaderExit() {
       return leaderExitTree;
@@ -141,19 +155,6 @@ export function launchTree(command: string, args: readonly string[], options: Tr
     terminate: (signal = "SIGKILL") => terminateTree(tree, signal, options),
     forceClose: (graceMs = STDIO_DRAIN_MS) => boundedSettle(graceMs),
   };
-
-  // One listener per launch, registered only after the tree exists: a synchronous spawn failure
-  // throws before this point and cannot leak it, and the exit releases it on every path.
-  const onAbort = (): void => {
-    aborted = true;
-    terminateTree(tree, "SIGKILL", options);
-  };
-  if (options.signal !== undefined) {
-    options.signal.addEventListener("abort", onAbort, { once: true });
-    // An abort that landed between the caller's check and this registration still kills the tree.
-    if (options.signal.aborted) onAbort();
-    void exited.then(() => options.signal?.removeEventListener("abort", onAbort));
-  }
 
   if (child.pid !== undefined) {
     const timer = setTimeout(() => {
@@ -209,68 +210,85 @@ export async function collectTree(
   limits: CollectLimits,
   decodeText: (chunks: readonly Buffer[]) => string = decode,
 ): Promise<Collected> {
-  const stdoutChunks: Buffer[] = [];
-  const stderrChunks: Buffer[] = [];
-  let stderrTail: Buffer = Buffer.alloc(0);
-  const stderrMode = limits.stderrMode ?? "head";
-  const stdoutMode = limits.stdoutMode ?? "capture";
-  let stdoutBytes = 0;
-  let stderrBytes = 0;
-  let oversized = false;
-  child.stdout.on("data", (chunk: Buffer) => {
-    if (oversized) return;
-    // The bound is on the bytes the child wrote, not on the UTF-16 length of what is kept.
-    stdoutBytes += chunk.length;
-    if (stdoutBytes > limits.stdoutBytes) {
-      oversized = true;
-      terminateTree(child, "SIGKILL");
-      return;
-    }
-    if (stdoutMode === "capture") stdoutChunks.push(chunk);
-  });
-  child.stderr.on("data", (chunk: Buffer) => {
-    if (stderrMode === "tail") {
-      if (limits.stderrBytes <= 0) return;
-      if (chunk.length >= limits.stderrBytes) {
-        stderrTail = chunk.subarray(chunk.length - limits.stderrBytes);
+  // Cancellation is owned for the whole collection/reclaim lifecycle, not just the child's exit:
+  // the leader can exit while a descendant still holds the group, and the caller's abort must
+  // still terminate it. Released in `finally`, so a collected run never leaves a listener behind.
+  const signal = child.signal;
+  const onAbort = (): void => {
+    // A group already proven gone may have been released and reused; never signal it again.
+    if (treeState(child.pid) !== "gone") terminateTree(child, "SIGKILL");
+  };
+  if (signal !== undefined) {
+    signal.addEventListener("abort", onAbort, { once: true });
+    // An abort that landed between the launch and this registration still reaches the tree.
+    if (signal.aborted) onAbort();
+  }
+  try {
+    const stdoutChunks: Buffer[] = [];
+    const stderrChunks: Buffer[] = [];
+    let stderrTail: Buffer = Buffer.alloc(0);
+    const stderrMode = limits.stderrMode ?? "head";
+    const stdoutMode = limits.stdoutMode ?? "capture";
+    let stdoutBytes = 0;
+    let stderrBytes = 0;
+    let oversized = false;
+    child.stdout.on("data", (chunk: Buffer) => {
+      if (oversized) return;
+      // The bound is on the bytes the child wrote, not on the UTF-16 length of what is kept.
+      stdoutBytes += chunk.length;
+      if (stdoutBytes > limits.stdoutBytes) {
+        oversized = true;
+        terminateTree(child, "SIGKILL");
         return;
       }
-      const overflow = stderrTail.length + chunk.length - limits.stderrBytes;
-      stderrTail = overflow > 0 ? Buffer.concat([stderrTail.subarray(overflow), chunk]) : Buffer.concat([stderrTail, chunk]);
-      return;
+      if (stdoutMode === "capture") stdoutChunks.push(chunk);
+    });
+    child.stderr.on("data", (chunk: Buffer) => {
+      if (stderrMode === "tail") {
+        if (limits.stderrBytes <= 0) return;
+        if (chunk.length >= limits.stderrBytes) {
+          stderrTail = chunk.subarray(chunk.length - limits.stderrBytes);
+          return;
+        }
+        const overflow = stderrTail.length + chunk.length - limits.stderrBytes;
+        stderrTail = overflow > 0 ? Buffer.concat([stderrTail.subarray(overflow), chunk]) : Buffer.concat([stderrTail, chunk]);
+        return;
+      }
+      if (stderrBytes >= limits.stderrBytes) return;
+      const kept = chunk.subarray(0, limits.stderrBytes - stderrBytes);
+      stderrChunks.push(kept);
+      stderrBytes += kept.length;
+    });
+    const exit = await child.exited;
+    // Only the exit-event snapshot cannot lose the descendant to the stdio close wait or to the
+    // descendant's own later exit.
+    const beforeReclaim = child.descendantsAtLeaderExit;
+    let group = await awaitTreeGone(child.pid);
+    // A historical survivor is evidence for classification, never a reason to signal a group the
+    // OS has already released and may have reused.
+    if (group !== "gone") {
+      // A descendant that outlived its leader is still ours to reap before the report returns.
+      terminateTree(child, "SIGKILL");
+      group = await awaitTreeGone(child.pid);
     }
-    if (stderrBytes >= limits.stderrBytes) return;
-    const kept = chunk.subarray(0, limits.stderrBytes - stderrBytes);
-    stderrChunks.push(kept);
-    stderrBytes += kept.length;
-  });
-  const exit = await child.exited;
-  // Only the exit-event snapshot cannot lose the descendant to the stdio close wait or to the
-  // descendant's own later exit.
-  const beforeReclaim = child.descendantsAtLeaderExit;
-  let group = await awaitTreeGone(child.pid);
-  // A historical survivor is evidence for classification, never a reason to signal a group the
-  // OS has already released and may have reused.
-  if (group !== "gone") {
-    // A descendant that outlived its leader is still ours to reap before the report returns.
-    terminateTree(child, "SIGKILL");
-    group = await awaitTreeGone(child.pid);
+    let decodedStdout: string | undefined;
+    return {
+      exit,
+      get stdout(): string {
+        if (stdoutMode === "count") return "";
+        if (decodedStdout === undefined) decodedStdout = decodeText(stdoutChunks);
+        return decodedStdout;
+      },
+      stderr: stderrMode === "tail" ? stderrTail.toString("utf8") : decode(stderrChunks),
+      stdoutOversized: oversized,
+      forced: child.outputForced,
+      aborted: child.aborted,
+      descendants: group,
+      descendantsBeforeReclaim: beforeReclaim,
+    };
+  } finally {
+    signal?.removeEventListener("abort", onAbort);
   }
-  let decodedStdout: string | undefined;
-  return {
-    exit,
-    get stdout(): string {
-      if (stdoutMode === "count") return "";
-      if (decodedStdout === undefined) decodedStdout = decodeText(stdoutChunks);
-      return decodedStdout;
-    },
-    stderr: stderrMode === "tail" ? stderrTail.toString("utf8") : decode(stderrChunks),
-    stdoutOversized: oversized,
-    forced: child.outputForced,
-    aborted: child.aborted,
-    descendants: group,
-    descendantsBeforeReclaim: beforeReclaim,
-  };
 }
 
 /**

@@ -186,6 +186,38 @@ process.stdin.on("end", () => { process.stdout.write("eof:" + input.length); });
     expect(getEventListeners(controller.signal, "abort")).toHaveLength(0);
   });
 
+  it("bounds a run whose escaped descendant keeps inherited stdin open", async () => {
+    writeBin(`
+const { spawn } = require("node:child_process");
+const descendant = spawn(process.execPath, ["-e", "setTimeout(() => {}, 3000)"], {
+  detached: true,
+  stdio: ["inherit", "inherit", "inherit"],
+});
+descendant.unref();
+process.stdout.write("leader-done");
+`);
+    const started = Date.now();
+
+    const outcome = await runner.run({ args: [], stdin: "x".repeat(1024 * 1024), deadlineMs: 30_000 });
+    const elapsed = Date.now() - started;
+
+    // The forced-close bound (2 s) releases the pending write; the caller must never hang on it.
+    expect(elapsed).toBeLessThan(5_000);
+    expect(outcome.ok).toBe(false);
+    if (outcome.ok) return;
+    expect(outcome.code).toBe("BAD_OUTPUT");
+  });
+
+  it("keeps cancellation ahead of an incomplete stdin write", async () => {
+    writeBin(`setInterval(() => {}, 1000);`);
+
+    const outcome = await runner.run({ args: [], stdin: "x".repeat(1024 * 1024), deadlineMs: 60_000 }, AbortSignal.timeout(300));
+
+    expect(outcome.ok).toBe(false);
+    if (outcome.ok) return;
+    expect(outcome.code).toBe("CANCELLED");
+  });
+
   it("refuses a run whose stdin the child did not read in full", async () => {
     writeBin(`process.exit(0);`);
 

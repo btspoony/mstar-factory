@@ -4,7 +4,7 @@ import { dirname, join, relative, sep, win32 } from "node:path";
 import { guardedEnv } from "./guard.ts";
 import type { ManagedHome } from "./managed-home.ts";
 import { DSH_PIN } from "./pin.ts";
-import { collectTree, launchTree, OUTPUT_LIMIT_BYTES, type Collected, type CollectLimits, type TreeChild, type TreeExit, type TreeState } from "./process.ts";
+import { collectTree, isAborted, launchTree, OUTPUT_LIMIT_BYTES, type Collected, type CollectLimits, type TreeChild, type TreeExit, type TreeState } from "./process.ts";
 import { redact } from "./redact.ts";
 import { containedDestinations } from "./snapshot.ts";
 
@@ -433,6 +433,8 @@ export async function stageRuntime(
   home: ManagedHome,
   options: InstallOptions = {},
 ): Promise<{ readonly ok: true; readonly staging: string } | InstallRefusal> {
+  // No staging directory is created and no npm process starts for an already-cancelled caller.
+  if (isAborted(options.signal)) return refuse("DSH_INSTALL_CANCELLED", "the npm install was cancelled before it started");
   let staging: string | undefined;
   let created = false;
   let stagingIdentity: { readonly dev: number; readonly ino: number } | undefined;
@@ -510,16 +512,26 @@ export async function stageRuntime(
       if (swapped !== undefined) return swapped;
       const replaced = stagingRefusal();
       if (replaced !== undefined) return replaced;
+      // The signal can land between the pre-check and `launchTree`; that refusal is a cancellation.
+      if (isAborted(options.signal)) return failed("DSH_INSTALL_CANCELLED", "the npm install was cancelled");
       return failed("DSH_INSTALL_FAILED", redact(error instanceof Error ? error.message : String(error)));
     }
     const swappedAfterRun = verify();
     if (swappedAfterRun !== undefined) return swappedAfterRun;
     const replacedAfterRun = stagingRefusal();
     if (replacedAfterRun !== undefined) return replacedAfterRun;
-    // The operator's cancel outranks the install verdicts; the staging cleanup is the same path.
-    if (outcome.aborted === true) return failed("DSH_INSTALL_CANCELLED", "the npm install was cancelled");
-    // A tree that is not confirmed gone could still mutate the candidate after verification.
     const afterReclaim = outcome.descendantsAfterReclaim ?? outcome.descendants;
+    if (outcome.aborted === true) {
+      if (afterReclaim !== "gone") {
+        // The writer may still touch the candidate: keep the staging root and report it as residue.
+        return {
+          ...refuse("DSH_INSTALL_CANCELLED", `the npm install was cancelled while its tree is still ${afterReclaim}`),
+          ...(staging === undefined ? {} : { cleanup: [staging] }),
+        };
+      }
+      return failed("DSH_INSTALL_CANCELLED", "the npm install was cancelled");
+    }
+    // A tree that is not confirmed gone could still mutate the candidate after verification.
     if (afterReclaim !== "gone") return failed("DSH_INSTALL_FAILED", `the npm install tree is still ${afterReclaim}`);
     if (outcome.timedOut) return failed("DSH_INSTALL_TIMEOUT", `npm install did not finish within ${deadlineMs} ms`);
     if (outcome.forced) return failed("DSH_INSTALL_FAILED", "npm closed before EOF; the candidate may still be in use");
@@ -554,7 +566,11 @@ export async function stageRuntime(
     if (swappedAfterProbe !== undefined) return swappedAfterProbe;
     const replacedAfterProbe = stagingRefusal();
     if (replacedAfterProbe !== undefined) return replacedAfterProbe;
-    if (!probed.ok) return withCleanup(probed);
+    if (!probed.ok) {
+      // A cancellation that could not confirm its tree gone already reports the preserved candidate.
+      if (probed.cleanup !== undefined) return probed;
+      return withCleanup(probed);
+    }
     const stillValid = entrypointCheck(staging, executable, executableIdentity);
     if (!stillValid.ok) return withCleanup(stillValid);
 
@@ -616,14 +632,31 @@ export async function probeVersion(
   signal?: AbortSignal,
 ): Promise<{ readonly ok: true; readonly version: string } | InstallRefusal> {
   void home;
-  const child = launchTree(process.execPath, [executable, "--version"], {
-    env: guardedEnv(probeHome),
-    deadlineMs,
-    ...(signal === undefined ? {} : { signal }),
-  });
+  // An already-cancelled caller starts no probe process.
+  if (isAborted(signal)) return refuse("DSH_INSTALL_CANCELLED", "the probe was cancelled before it started");
+  let child: TreeChild;
+  try {
+    child = launchTree(process.execPath, [executable, "--version"], {
+      env: guardedEnv(probeHome),
+      deadlineMs,
+      ...(signal === undefined ? {} : { signal }),
+    });
+  } catch (error) {
+    // The signal can land between the pre-check and the spawn; that refusal is a cancellation.
+    if (isAborted(signal)) return refuse("DSH_INSTALL_CANCELLED", "the probe was cancelled before it started");
+    throw error;
+  }
   const collected = await collect(child, { stdoutBytes: OUTPUT_LIMIT_BYTES, stderrBytes: STDERR_LIMIT_BYTES, stderrMode: "tail" });
-  // The operator's cancel outranks every probe verdict; the join already reaped the tree.
-  if (collected.aborted) return refuse("DSH_INSTALL_CANCELLED", "the probe was cancelled");
+  // The operator's cancel outranks every probe verdict; an unconfirmed tree keeps its candidate.
+  if (collected.aborted) {
+    if (collected.descendants !== "gone") {
+      return {
+        ...refuse("DSH_INSTALL_CANCELLED", `the probe was cancelled while its tree is still ${collected.descendants}`),
+        cleanup: [probeHome],
+      };
+    }
+    return refuse("DSH_INSTALL_CANCELLED", "the probe was cancelled");
+  }
   // An unconfirmed post-reclaim tree outranks a setup failure and is never masked by it.
   if (collected.descendants !== "gone") return refuse("DSH_INSTALL_FAILED", `the probe tree is still ${collected.descendants}`);
   if (child.spawnError !== undefined) {
@@ -657,6 +690,8 @@ export async function ensureInstalled(
   home: ManagedHome,
   options: InstallOptions & InstallSeams = {},
 ): Promise<InstallResult> {
+  // Cancellation is refused before the first mutation, residue scan or lease: nothing to undo.
+  if (isAborted(options.signal)) return refuse("DSH_INSTALL_CANCELLED", "the install was cancelled before it started");
   const remove = options.remove ?? ((path: string) => rmSync(path, { recursive: true, force: true }));
   const rename = options.rename ?? renameSync;
   const listHome = options.listHome ?? ((path: string) => readdirSync(path));

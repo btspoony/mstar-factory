@@ -346,6 +346,60 @@ describe("stageRuntime", () => {
     expect(readdirSync(managedHome().identity.path).filter((name) => name.startsWith(STAGING_PREFIX))).toEqual([]);
   });
 
+  it("refuses an already-cancelled install before creating staging or starting npm", async () => {
+    let ran = false;
+    const result = await stageRuntime(managedHome(), {
+      signal: AbortSignal.abort(),
+      run: async () => {
+        ran = true;
+        return runResult();
+      },
+    });
+
+    expect(result.ok).toBe(false);
+    if (result.ok) return;
+    expect(result.code).toBe("DSH_INSTALL_CANCELLED");
+    expect(ran).toBe(false);
+    expect(readdirSync(managedHome().identity.path).filter((name) => name !== MANAGED_HOME_MARKER)).toEqual([]);
+  });
+
+  it("retains the staging root when a cancelled npm tree is not confirmed gone", async () => {
+    const result = await stageRuntime(managedHome(), {
+      run: async () => runResult({ aborted: true, descendants: "alive", descendantsAfterReclaim: "unverified" }),
+    });
+    const staging = join(managedHome().identity.path, `${STAGING_PREFIX}${process.pid}`);
+
+    expect(result.ok).toBe(false);
+    if (result.ok) return;
+    expect(result.code).toBe("DSH_INSTALL_CANCELLED");
+    expect(result.message).toContain("unverified");
+    // The unconfirmed writer may still touch the candidate: report it, never delete it.
+    expect(result.cleanup).toEqual([staging]);
+    expect(existsSync(staging)).toBe(true);
+  });
+
+  it("keeps the candidate when the staged probe is cancelled with unconfirmed residue", async () => {
+    const run: InstallRun = async (argv) => {
+      writeStagedPackage(stagingDirOf(argv));
+      return runResult();
+    };
+    const probe: typeof probeVersion = async (_home, probeHome) => ({
+      ok: false,
+      code: "DSH_INSTALL_CANCELLED",
+      message: "DSH_INSTALL_CANCELLED: the probe was cancelled while its tree is still unverified",
+      cleanup: [probeHome],
+    });
+    const staging = join(managedHome().identity.path, `${STAGING_PREFIX}${process.pid}`);
+
+    const result = await stageRuntime(managedHome(), { run, probe });
+
+    expect(result.ok).toBe(false);
+    if (result.ok) return;
+    expect(result.code).toBe("DSH_INSTALL_CANCELLED");
+    expect(result.cleanup).toEqual([staging]);
+    expect(existsSync(staging)).toBe(true);
+  });
+
   it("passes installDeadlineMs to the npm child", async () => {
     let deadline: number | undefined;
     const run: InstallRun = async (argv, env, deadlineMs) => {
@@ -940,6 +994,47 @@ describe("probeVersion", () => {
     expect(result.code).toBe("DSH_INSTALL_CANCELLED");
   });
 
+  it("refuses an already-cancelled probe before spawning", async () => {
+    const probeHome = join(base, "probe-pre-cancel");
+    mkdirSync(probeHome);
+    const marker = join(probeHome, "spawned");
+    const script = join(probeHome, "bin.js");
+    writeFileSync(script, `require("node:fs").writeFileSync(${JSON.stringify(marker)}, "1");`);
+
+    const result = await probeVersion(managedHome(), probeHome, script, collectTree, 1_000, AbortSignal.abort());
+
+    expect(result.ok).toBe(false);
+    if (result.ok) return;
+    expect(result.code).toBe("DSH_INSTALL_CANCELLED");
+    expect(existsSync(marker)).toBe(false);
+  });
+
+  it("reports an unconfirmed cancelled probe tree as retained candidate residue", async () => {
+    const probeHome = join(base, "probe-cancel-unverified");
+    mkdirSync(probeHome);
+    const script = join(probeHome, "bin.js");
+    writeFileSync(script, `process.stdout.write(${JSON.stringify(DSH_PIN.version)});`);
+
+    const result = await probeVersion(
+      managedHome(),
+      probeHome,
+      script,
+      async (child, limits) => ({
+        ...(await collectTree(child, limits)),
+        aborted: true,
+        descendants: "unverified" as const,
+      }),
+      1_000,
+      new AbortController().signal,
+    );
+
+    expect(result.ok).toBe(false);
+    if (result.ok) return;
+    expect(result.code).toBe("DSH_INSTALL_CANCELLED");
+    expect(result.message).toContain("unverified");
+    expect(result.cleanup).toEqual([probeHome]);
+  });
+
   it("refuses a probe tree that is not confirmed gone", async () => {
     const probeHome = join(base, "probe-tree");
     mkdirSync(probeHome);
@@ -1100,6 +1195,29 @@ describe("ensureInstalled", () => {
       return runResult();
     };
   }
+
+  it("refuses an already-cancelled install before any mutation or residue scan", async () => {
+    const residue = join(managedHome().identity.path, `${STAGING_PREFIX}999999`);
+    mkdirSync(residue);
+
+    const result = await ensureInstalled(managedHome(), {
+      signal: AbortSignal.abort(),
+      run: async () => {
+        throw new Error("npm must not run");
+      },
+    });
+
+    expect(result.ok).toBe(false);
+    if (result.ok) return;
+    expect(result.code).toBe("DSH_INSTALL_CANCELLED");
+    expect(result.cleanup).toBeUndefined();
+    // No lease entry, no staging of this call and the pre-existing residue is untouched.
+    expect(existsSync(join(managedHome().identity.path, INSTALL_LOCK))).toBe(false);
+    expect(existsSync(residue)).toBe(true);
+    expect(readdirSync(managedHome().identity.path).filter((name) => name !== MANAGED_HOME_MARKER)).toEqual([
+      `${STAGING_PREFIX}999999`,
+    ]);
+  });
 
   it("publishes a verified staging tree as runtime/ and leaves no staging or old directory", async () => {
     const result = await ensureInstalled(managedHome(), { run: stagedRun() });

@@ -1,4 +1,4 @@
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawn } from "node:child_process";
@@ -199,31 +199,64 @@ setInterval(() => {}, 1000);
     expect(await awaitDead(descendantPid)).toBe(true);
   });
 
-  it("terminates the tree on abort and releases its listener", async () => {
+  it("terminates the tree on abort and releases its listener after collection", async () => {
     const dir = directory("dsh-tree-");
     const leader = script(dir, "leader.cjs", "setInterval(() => {}, 1000);");
     const controller = new AbortController();
     const child = launchTree(process.execPath, [leader], { deadlineMs: 60_000, signal: controller.signal });
     tracked.push(child.pid);
+
+    const pending = collectTree(child, { stdoutBytes: 1_024, stderrBytes: 1_024 });
     expect(getEventListeners(controller.signal, "abort")).toHaveLength(1);
-
     controller.abort();
-    await child.exited;
+    const collected = await pending;
 
-    expect(child.aborted).toBe(true);
+    expect(collected.aborted).toBe(true);
     expect(await awaitTreeGone(child.pid)).toBe("gone");
     expect(getEventListeners(controller.signal, "abort")).toHaveLength(0);
   });
 
-  it("terminates a tree launched with an already-aborted signal", async () => {
+  it("refuses a pre-aborted signal before spawning anything", async () => {
     const dir = directory("dsh-tree-");
-    const leader = script(dir, "leader.cjs", "setInterval(() => {}, 1000);");
-    const child = launchTree(process.execPath, [leader], { deadlineMs: 60_000, signal: AbortSignal.abort() });
-    tracked.push(child.pid);
+    const marker = join(dir, "spawned");
+    const leader = script(dir, "leader.cjs", `require("node:fs").writeFileSync(${JSON.stringify(marker)}, "1");`);
 
-    expect(child.aborted).toBe(true);
+    expect(() => launchTree(process.execPath, [leader], { deadlineMs: 60_000, signal: AbortSignal.abort() })).toThrow(
+      "the launch signal was already aborted",
+    );
+    expect(existsSync(marker)).toBe(false);
+  });
+
+  it("terminates a live group when aborted after the leader exited but before collection finishes", async () => {
+    const dir = directory("dsh-tree-");
+    const pidFile = join(dir, "descendant.pid");
+    const leader = script(
+      dir,
+      "leader.cjs",
+      `
+const { spawn } = require("node:child_process");
+const { writeFileSync } = require("node:fs");
+const descendant = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
+descendant.unref();
+writeFileSync(process.argv[2], String(descendant.pid));
+process.stdout.write("leader-done");
+`,
+    );
+    const controller = new AbortController();
+    const child = launchTree(process.execPath, [leader, pidFile], { deadlineMs: 60_000, signal: controller.signal });
+    const descendantPid = await recorded(pidFile);
+    tracked.push(descendantPid);
+
+    const pending = collectTree(child, { stdoutBytes: 1_024, stderrBytes: 1_024 });
     await child.exited;
+    expect(treeState(child.pid)).toBe("alive");
+    controller.abort();
+    const collected = await pending;
+
+    expect(collected.aborted).toBe(true);
     expect(await awaitTreeGone(child.pid)).toBe("gone");
+    expect(await awaitDead(descendantPid)).toBe(true);
+    expect(getEventListeners(controller.signal, "abort")).toHaveLength(0);
   });
 
   it("retries a transient unverified sample until the group is gone", async () => {
