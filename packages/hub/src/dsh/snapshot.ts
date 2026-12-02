@@ -152,15 +152,23 @@ export function containedDestinations(dshHome: string, ...paths: readonly string
   return { ok: true };
 }
 
-/** The approved root identity: canonical path plus the device/inode the guard checked. */
+/**
+ * The guard's own mark inside the approved home. A removed directory's device and inode number can
+ * be handed to its replacement, so the tuple alone cannot tell a re-created directory from the
+ * approved one; a token only this guard wrote can.
+ */
+const HOME_TOKEN = ".guard-home-token";
+
+/** The approved root identity: canonical path, device/inode, and the token the guard wrote there. */
 export interface HomeIdentity {
   readonly path: string;
   readonly dev: number;
   readonly ino: number;
+  readonly token: string;
 }
 
-/** Captures a home's identity; an unresolvable or non-directory root is refused. */
-export function homeIdentity(path: string): HomeIdentity {
+/** Canonical path plus the directory the OS currently reports there; unresolvable or non-directory is refused. */
+function statHome(path: string): Omit<HomeIdentity, "token"> {
   let canonical: string;
   try {
     canonical = canonicalPath(path);
@@ -177,16 +185,45 @@ export function homeIdentity(path: string): HomeIdentity {
   return { path: canonical, dev: stats.dev, ino: stats.ino };
 }
 
+/** Reads the home as it is now: a missing token is a home the guard did not approve. */
+function readHome(path: string): HomeIdentity {
+  const current = statHome(path);
+  let token: string;
+  try {
+    token = readFileSync(join(current.path, HOME_TOKEN), "utf8");
+  } catch {
+    throw new TargetInvalidError(`TARGET_INVALID: HOME_CHANGED: ${current.path}`);
+  }
+  return { ...current, token };
+}
+
+/**
+ * Approves a home: canonical path, device/inode, and a fresh token written inside it. The token is
+ * what a filesystem that reuses the freed device/inode cannot reproduce at the same pathname.
+ */
+export function homeIdentity(path: string): HomeIdentity {
+  const approved = statHome(path);
+  const token = randomBytes(32).toString("base64url");
+  try {
+    writeAtomic(approved.path, HOME_TOKEN, token);
+  } catch (error) {
+    throw new TargetInvalidError(`TARGET_INVALID: HOME_UNWRITABLE: ${causeOf(error)}`);
+  }
+  return { ...approved, token };
+}
+
+function sameHome(actual: HomeIdentity, expected: HomeIdentity): boolean {
+  return actual.path === expected.path && actual.dev === expected.dev && actual.ino === expected.ino && actual.token === expected.token;
+}
+
 function verifyHome(approved: HomeIdentity): void {
   let current: HomeIdentity;
   try {
-    current = homeIdentity(approved.path);
+    current = readHome(approved.path);
   } catch {
     throw new TargetInvalidError(`TARGET_INVALID: HOME_CHANGED: ${approved.path}`);
   }
-  if (current.path !== approved.path || current.dev !== approved.dev || current.ino !== approved.ino) {
-    throw new TargetInvalidError(`TARGET_INVALID: HOME_CHANGED: ${approved.path}`);
-  }
+  if (!sameHome(current, approved)) throw new TargetInvalidError(`TARGET_INVALID: HOME_CHANGED: ${approved.path}`);
 }
 
 /**
@@ -196,8 +233,8 @@ function verifyHome(approved: HomeIdentity): void {
  */
 export async function materializeConsoleProfile(dshHome: string, approved: HomeIdentity): Promise<void> {
   verifyHome(approved);
-  const requested = homeIdentity(dshHome);
-  if (requested.path !== approved.path || requested.dev !== approved.dev || requested.ino !== approved.ino) {
+  const requested = readHome(dshHome);
+  if (!sameHome(requested, approved)) {
     throw new TargetInvalidError(`TARGET_INVALID: HOME_CHANGED: ${dshHome}`);
   }
   const home = approved.path;
@@ -654,6 +691,8 @@ function writeFileAtomic(file: string, content: string): void {
       closeSync(fd);
     }
     renameSync(temp, file);
+    // The rename consumed our temp; anything at that pathname now belongs to another writer.
+    created = false;
   } finally {
     // Only a file this call created is removed; a pre-existing entry is left for the caller to refuse.
     if (created) rmSync(temp, { force: true });

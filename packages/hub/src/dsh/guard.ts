@@ -1,4 +1,4 @@
-import { existsSync, realpathSync, statSync, type Stats } from "node:fs";
+import { existsSync, realpathSync, statSync } from "node:fs";
 import { isAbsolute, join, sep } from "node:path";
 import { compareSnapshot } from "./compare.ts";
 import { checkContract, contractsFor } from "./contract.ts";
@@ -9,6 +9,7 @@ import {
   accountHome,
   containedDestinations,
   dumpArgs,
+  homeIdentity,
   loadGeneration,
   materializeConsoleProfile,
   SnapshotGenerationError,
@@ -62,6 +63,16 @@ export interface RunTimeouts {
 /** A version probe has no reason to outlive 5 s, a config dump none to outlive 30 s. */
 export const RUN_TIMEOUT_MS: RunTimeouts = { version: 5_000, dump: 30_000 };
 
+/** Enough of a failed stage's stderr to explain it; metered in bytes, like the stdout bound. */
+const STDERR_LIMIT_BYTES = 8_192;
+
+/** Decodes the collected bytes once, so a character split across two chunks is still one character. */
+function decode(chunks: readonly Buffer[]): string {
+  const first = chunks[0];
+  if (first === undefined) return "";
+  return (chunks.length === 1 ? first : Buffer.concat(chunks)).toString("utf8");
+}
+
 /** A failed dsh child; `code` is what the guard reports as the violation code. */
 export class DshRunError extends Error {
   // A field, not a parameter property: `node cli.ts` imports this graph under Node's
@@ -104,20 +115,27 @@ export function productionRun(target: DshTarget, timeouts: RunTimeouts = RUN_TIM
       env: guardedEnv(target.dshHome),
       deadlineMs: timeouts[stage],
     });
-    let stdout = "";
-    let stderr = "";
+    const stdoutChunks: Buffer[] = [];
+    const stderrChunks: Buffer[] = [];
+    let stdoutBytes = 0;
+    let stderrBytes = 0;
     let oversized = false;
     child.stdout.on("data", (chunk: Buffer) => {
       if (oversized) return;
-      if (stdout.length + chunk.length > OUTPUT_LIMIT_BYTES) {
+      // The bound is on the bytes the child wrote, not on the UTF-16 length of what is kept.
+      stdoutBytes += chunk.length;
+      if (stdoutBytes > OUTPUT_LIMIT_BYTES) {
         oversized = true;
         terminateTree(child, "SIGKILL");
         return;
       }
-      stdout += chunk.toString("utf8");
+      stdoutChunks.push(chunk);
     });
     child.stderr.on("data", (chunk: Buffer) => {
-      if (stderr.length < 8_192) stderr += chunk.toString("utf8");
+      if (stderrBytes >= STDERR_LIMIT_BYTES) return;
+      const kept = chunk.subarray(0, STDERR_LIMIT_BYTES - stderrBytes);
+      stderrChunks.push(kept);
+      stderrBytes += kept.length;
     });
     const exit = await child.exited;
     let group = await awaitTreeGone(child.pid);
@@ -139,11 +157,12 @@ export function productionRun(target: DshTarget, timeouts: RunTimeouts = RUN_TIM
     }
     if (exit.signal !== null) throw new DshRunError("EXIT_NONZERO", `EXIT_NONZERO: signal ${exit.signal}`, descendants);
     if (exit.code !== 0) {
-      const tail = stderr.trim();
+      const tail = decode(stderrChunks).trim();
       throw new DshRunError("EXIT_NONZERO", `EXIT_NONZERO: ${tail.length === 0 ? `exit ${String(exit.code)}` : redact(tail)}`, descendants);
     }
     // A close that needed the bound may have discarded trailing output: never approve the prefix.
     if (child.outputForced) throw new DshRunError("BAD_OUTPUT", "BAD_OUTPUT: output closed before EOF", descendants);
+    const stdout = decode(stdoutChunks);
     return descendants === undefined ? { stdout } : { stdout, descendants };
   };
 }
@@ -319,7 +338,6 @@ export function checkTarget(
 
   let executable: string;
   let dshHome: string;
-  let homeStats: Stats;
   try {
     if (!existsSync(target.executable)) throw new Error(`executable ${target.executable} does not exist`);
     if (!existsSync(target.dshHome) || !statSync(target.dshHome).isDirectory()) {
@@ -327,8 +345,6 @@ export function checkTarget(
     }
     executable = realpathSync(target.executable);
     dshHome = realpathSync(target.dshHome);
-    // The identity the console copy must still match later: a replacement at the pathname is refused.
-    homeStats = statSync(dshHome);
   } catch (error) {
     // Without canonical paths isolation cannot be established, so there is no lexical fallback.
     return refuse(error instanceof Error ? error.message : String(error));
@@ -356,10 +372,20 @@ export function checkTarget(
       return refuse(`PROFILE_DESTINATION_OUTSIDE_HOME: ${destination.path} resolves to ${destination.canonical}`);
     }
   }
+  let approvedHome: HomeIdentity;
+  try {
+    approvedHome = homeIdentity(dshHome);
+  } catch (error) {
+    // The identity error already carries its code; `refuse` would prefix it twice.
+    return {
+      ok: false,
+      violation: { kind: "launch", stage: "version", code: "TARGET_INVALID", message: error instanceof Error ? error.message : String(error) },
+    };
+  }
   return {
     ok: true,
     target: { executable, dshHome, ...(target.node === undefined ? {} : { node: target.node }) },
-    approvedHome: { path: dshHome, dev: homeStats.dev, ino: homeStats.ino },
+    approvedHome,
   };
 }
 

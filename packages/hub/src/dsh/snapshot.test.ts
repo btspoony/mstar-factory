@@ -169,6 +169,35 @@ describe("writeAtomic", () => {
 
     expect(readdirSync(dir)).toEqual(["x.json"]);
   });
+
+  it("leaves a temp path a concurrent writer created after its rename", async () => {
+    const dir = join(base, "out");
+    mkdirSync(dir);
+    // The mock must be installed before the module under test loads, so a static import cannot
+    // stand in for this one: the seam places the concurrent writer inside the rename itself.
+    vi.resetModules();
+    vi.doMock("node:fs", async (importOriginal) => {
+      const actual = await importOriginal<typeof import("node:fs")>();
+      return {
+        ...actual,
+        // The rename consumed our temp, so whatever appears at that pathname next is not ours.
+        renameSync: (from: string, to: string) => {
+          actual.renameSync(from, to);
+          actual.writeFileSync(from, "concurrent");
+        },
+      };
+    });
+    try {
+      const atomic = await import("./snapshot.ts");
+      atomic.writeAtomic(dir, "x.json", "ours");
+
+      expect(readFileSync(join(dir, "x.json"), "utf8")).toBe("ours");
+      expect(readFileSync(join(dir, "x.json.tmp"), "utf8")).toBe("concurrent");
+    } finally {
+      vi.doUnmock("node:fs");
+      vi.resetModules();
+    }
+  });
 });
 
 describe("publishSnapshots", () => {

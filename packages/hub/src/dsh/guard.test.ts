@@ -1,5 +1,5 @@
 import { randomBytes } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync, type Stats } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -471,6 +471,53 @@ describe("assertDsh", () => {
       },
     ]);
     expect(existsSync(join(home, "profiles"))).toBe(false);
+  });
+
+  it("refuses a replacement the filesystem re-created with the approved device and inode", async () => {
+    const home = directory("dsh-guard-");
+    const canonicalHome = realpathSync(home);
+    const approved = statSync(canonicalHome);
+    const run: RunDsh = async (stage) => {
+      if (stage === "version") {
+        rmSync(home, { recursive: true, force: true });
+        mkdirSync(home);
+        return `${DSH_PIN.version}\n`;
+      }
+      return JSON.stringify(committedTree("console"));
+    };
+
+    vi.resetModules();
+    vi.doMock("node:fs", async (importOriginal) => {
+      const actual = await importOriginal<typeof import("node:fs")>();
+      // The CI filesystem hands the re-created directory the freed inode number, so the approved
+      // path/device/inode tuple still matches: this is the identity the guard must defeat.
+      const stat = ((path: string, options?: unknown) => {
+        const stats = actual.statSync(path, options as never) as Stats;
+        if (path !== canonicalHome) return stats;
+        return new Proxy(stats, {
+          get: (target, property, receiver) =>
+            property === "dev" ? approved.dev : property === "ino" ? approved.ino : Reflect.get(target, property, receiver),
+        });
+      }) as unknown as typeof actual.statSync;
+      return { ...actual, statSync: stat };
+    });
+    try {
+      const guard = await import("./guard.ts");
+      const report = await guard.assertDsh(target({}, home), { profiles: ["console"], run });
+
+      expect(report.violations).toEqual([
+        {
+          kind: "launch",
+          stage: "dump",
+          profile: "console",
+          code: "TARGET_INVALID",
+          message: expect.stringContaining("HOME_CHANGED"),
+        },
+      ]);
+    } finally {
+      vi.doUnmock("node:fs");
+      vi.resetModules();
+    }
   });
 
   it("reports a failed console copy as TARGET_INVALID while the other profiles still dump", async () => {
@@ -993,6 +1040,27 @@ describe("production run", () => {
 
     expect(runError(error).code).toBe("BAD_OUTPUT");
     expect(runError(error).message).toContain("64 MiB");
+  });
+
+  it("bounds non-ASCII output by the bytes it wrote, not its UTF-16 length", async () => {
+    // 33 Mi characters is under the bound read as text; the same output is 66 MiB on the wire.
+    const error = await rejection(
+      productionRun(script('process.stdout.write("é".repeat(33 * 1024 * 1024));'), { version: 30_000, dump: 30_000 })("version", ["--version"]),
+    );
+
+    expect(runError(error).code).toBe("BAD_OUTPUT");
+    expect(runError(error).message).toContain("64 MiB");
+  });
+
+  it("decodes a character split across two chunks once", async () => {
+    // The chunk boundary is a real pipe write from another process: fake timers cannot split it.
+    const target = script(`
+const tick = Buffer.from("✓");
+process.stdout.write(tick.subarray(0, 1));
+setTimeout(() => process.stdout.write(tick.subarray(1)), 50);
+`);
+
+    expect(await stdoutOf(productionRun(target)("version", ["--version"]))).toBe("✓");
   });
 
   it("reaps a descendant that outlives its leader", async () => {
