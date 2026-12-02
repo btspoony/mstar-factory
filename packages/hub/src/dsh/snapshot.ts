@@ -62,6 +62,18 @@ export class TargetInvalidError extends Error {
   }
 }
 
+/**
+ * An ordinary descriptor-open failure on an approved directory. Extends `TargetInvalidError` so the
+ * guard's outward `TARGET_INVALID` shape is unchanged, while `cause` survives for the managed caller.
+ */
+export class HomeOpenError extends TargetInvalidError {
+  constructor(path: string, cause: unknown) {
+    super(`TARGET_INVALID: HOME_UNWRITABLE: ${path}: ${causeOf(cause)}`);
+    this.name = "HomeOpenError";
+    this.cause = cause;
+  }
+}
+
 /** The stable account home: the user database, never the process-local `HOME`. */
 export function accountHome(): string {
   let home: string;
@@ -79,7 +91,7 @@ export function accountHome(): string {
  * be appended; an entry that exists but cannot resolve (a dangling link, EACCES, ELOOP) is refused
  * instead of being treated as absent.
  */
-function canonicalPath(path: string): string {
+export function canonicalPath(path: string): string {
   let current = resolve(path);
   const missing: string[] = [];
   for (;;) {
@@ -164,7 +176,7 @@ export function containedDestinations(dshHome: string, ...paths: readonly string
     } catch (error) {
       return { ok: false, path, canonical: `UNRESOLVED: ${causeOf(error)}` };
     }
-    if (canonical !== home && !canonical.startsWith(`${home}${sep}`)) return { ok: false, path, canonical };
+    if (canonical !== home && !canonical.startsWith(home.endsWith(sep) ? home : `${home}${sep}`)) return { ok: false, path, canonical };
   }
   return { ok: true };
 }
@@ -227,14 +239,27 @@ export function verifyHomePath(approved: HomeIdentity): void {
   }
 }
 
+/** The test seam for descriptor acquisition; production is `openSync` with the home flags. */
+export interface HomeOpenSeams {
+  readonly open?: (path: string, flags: number) => number;
+  readonly close?: (fd: number) => void;
+}
+
 /** Opens the approved directory and pins it: a symlink, an alias or a different directory at the path is HOME_CHANGED. */
-export function openHome(approved: HomeIdentity): HomeHandle {
+export function openHome(approved: HomeIdentity, seams: HomeOpenSeams = {}): HomeHandle {
   verifyHomePath(approved);
   let fd: number;
   try {
-    fd = openSync(approved.path, HOME_OPEN_FLAGS);
-  } catch {
-    throw new TargetInvalidError(`TARGET_INVALID: HOME_CHANGED: ${approved.path}`);
+    fd = (seams.open ?? openSync)(approved.path, HOME_OPEN_FLAGS);
+  } catch (error) {
+    // The failure may itself be the replacement: a path that no longer verifies is an identity change,
+    // while a still-bound directory keeps its ordinary open failure and cause.
+    try {
+      verifyHomePath(approved);
+    } catch {
+      throw new TargetInvalidError(`TARGET_INVALID: HOME_CHANGED: ${approved.path}`);
+    }
+    throw new HomeOpenError(approved.path, error);
   }
   try {
     const stats = fstatSync(fd);
@@ -251,8 +276,13 @@ export function openHome(approved: HomeIdentity): HomeHandle {
     fd,
     close: () => {
       if (!open) return;
+      try {
+        (seams.close ?? closeSync)(fd);
+      } catch (error) {
+        // A descriptor the OS already closed is terminal; other failures stay retryable.
+        if (errorCode(error) !== "EBADF") throw error;
+      }
       open = false;
-      closeSync(fd);
     },
   };
 }

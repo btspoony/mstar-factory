@@ -1,7 +1,7 @@
 import { execFileSync } from "node:child_process";
-import { cpSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, closeSync, cpSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import * as os from "node:os";
-import { basename, dirname, join, resolve } from "node:path";
+import { basename, dirname, join, parse, resolve } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { baselineViolations } from "./guard.ts";
 import { DSH_PIN } from "./pin.ts";
@@ -13,6 +13,7 @@ import {
   evidenceLockPath,
   hasParentSegment,
   homeIdentity,
+  HomeOpenError,
   materializeConsoleProfile,
   resolveEvidenceDir,
   TargetInvalidError,
@@ -1426,6 +1427,12 @@ describe("evidence root resolution", () => {
     expect(checkEvidenceDir(dangling)).toEqual({ ok: false, cause: expect.stringContaining("symbolic link") });
   });
 
+  it("treats the filesystem root as an ancestor of every path beneath it", () => {
+    const root = parse(base).root;
+
+    expect(containedDestinations(root, base, join(base, "home", "profiles"))).toEqual({ ok: true });
+  });
+
   it("refuses a console destination that exists but cannot resolve", () => {
     const home = join(base, "home");
     const profiles = join(home, "profiles");
@@ -1579,6 +1586,112 @@ describe("publishCandidate candidate validation", () => {
 
     expect(result).toEqual({ ok: true });
     expect(reads.sort()).toEqual(fourNames);
+  });
+});
+
+describe("openHome", () => {
+  /** Mode 0o000 does not deny a root process; report the case as skipped, never as passed. */
+  const isRoot = typeof process.getuid === "function" && process.getuid() === 0;
+
+  it.skipIf(isRoot)("keeps an ordinary descriptor-open failure's cause", () => {
+    const dir = mkdtempSync(join(os.tmpdir(), "dsh-open-"));
+    try {
+      const approved = homeIdentity(dir);
+      chmodSync(dir, 0o000);
+
+      let thrown: unknown;
+      try {
+        openHome(approved);
+      } catch (error) {
+        thrown = error;
+      }
+      expect(thrown).toBeInstanceOf(HomeOpenError);
+      expect(thrown).toBeInstanceOf(TargetInvalidError);
+      expect((thrown as HomeOpenError).cause).toMatchObject({ code: "EACCES" });
+      expect((thrown as Error).message).toContain("HOME_UNWRITABLE");
+    } finally {
+      chmodSync(dir, 0o700);
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("keeps the cause when the approved binding is unchanged", () => {
+    const dir = mkdtempSync(join(os.tmpdir(), "dsh-open-"));
+    try {
+      const approved = homeIdentity(dir);
+      let thrown: unknown;
+      try {
+        openHome(approved, {
+          open: () => {
+            throw Object.assign(new Error("EMFILE: too many open files"), { code: "EMFILE" });
+          },
+        });
+      } catch (error) {
+        thrown = error;
+      }
+      expect(thrown).toBeInstanceOf(HomeOpenError);
+      expect((thrown as HomeOpenError).cause).toMatchObject({ code: "EMFILE" });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("reports a binding that disappears during acquisition as changed", () => {
+    const dir = mkdtempSync(join(os.tmpdir(), "dsh-open-"));
+    const moved = join(dirname(dir), `${basename(dir)}-moved`);
+    try {
+      const approved = homeIdentity(dir);
+      let thrown: unknown;
+      try {
+        openHome(approved, {
+          open: () => {
+            renameSync(dir, moved);
+            throw Object.assign(new Error("ENOENT: no such file or directory"), { code: "ENOENT" });
+          },
+        });
+      } catch (error) {
+        thrown = error;
+      }
+      expect(thrown).toBeInstanceOf(TargetInvalidError);
+      expect(thrown).not.toBeInstanceOf(HomeOpenError);
+      expect((thrown as Error).message).toContain("HOME_CHANGED");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+      rmSync(moved, { recursive: true, force: true });
+    }
+  });
+  it("keeps an I/O close failure retryable", () => {
+    const dir = mkdtempSync(join(os.tmpdir(), "dsh-open-"));
+    try {
+      let attempts = 0;
+      const handle = openHome(homeIdentity(dir), {
+        close: (fd) => {
+          attempts += 1;
+          if (attempts === 1) throw Object.assign(new Error("EIO: i/o error"), { code: "EIO" });
+          closeSync(fd);
+        },
+      });
+
+      expect(() => handle.close()).toThrow(/EIO/);
+      handle.close();
+      handle.close();
+      expect(attempts).toBe(2);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("treats a descriptor the OS already closed as closed", () => {
+    const dir = mkdtempSync(join(os.tmpdir(), "dsh-open-"));
+    try {
+      const handle = openHome(homeIdentity(dir));
+      closeSync(handle.fd);
+
+      expect(() => handle.close()).not.toThrow();
+      expect(() => handle.close()).not.toThrow();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
 
