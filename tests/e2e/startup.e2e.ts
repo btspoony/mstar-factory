@@ -1,5 +1,5 @@
 import { execFileSync, type ChildProcess } from "node:child_process";
-import { chmodSync, closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, closeSync, copyFileSync, existsSync, linkSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, statSync, writeFileSync } from "node:fs";
 import { createServer, type AddressInfo } from "node:net";
 import { dirname, join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -124,11 +124,32 @@ async function pidGone(pid: number): Promise<boolean> {
   }
 }
 
-/** Bounded wait for the marker a hanging fake writes before it blocks. */
-async function waitForFile(path: string): Promise<void> {
+/** Bounded wait for the regular file a hanging fake writes before it blocks. */
+async function waitForFile(path: string, timeoutMs = 10_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  const isFile = (): boolean => {
+    try {
+      return statSync(path).isFile();
+    } catch {
+      return false;
+    }
+  };
+  while (!isFile()) {
+    if (Date.now() >= deadline) throw new Error(`expected ${path} within ${timeoutMs} ms`);
+    await new Promise((settle) => setTimeout(settle, 20));
+  }
+}
+
+/** Bounded wait for a marker inside the installer's newest `.staging-*` candidate. */
+async function waitForStagingFile(dshHome: string, name: string): Promise<string> {
   const deadline = Date.now() + 10_000;
-  while (!existsSync(path)) {
-    if (Date.now() >= deadline) throw new Error(`expected ${path} within 10 s`);
+  for (;;) {
+    for (const entry of readdirSync(dshHome)) {
+      if (!entry.startsWith(".staging-")) continue;
+      const path = join(dshHome, entry, name);
+      if (existsSync(path)) return path;
+    }
+    if (Date.now() >= deadline) throw new Error(`expected ${name} in a staging candidate within 10 s`);
     await new Promise((settle) => setTimeout(settle, 20));
   }
 }
@@ -140,6 +161,43 @@ function signalOnce(marker: string, signal: NodeJS.Signals = "SIGINT") {
     child.kill(signal);
   };
 }
+
+/**
+ * A private fake Node install: `npmCliPath` resolves inside `process.execPath`'s prefix, so running
+ * the Hub with this binary makes the first install launch `FAKE_NPM_SCRIPT` instead of npm. A
+ * hardlink keeps `realpath` inside the fake prefix and costs no copy; a cross-device copy is the
+ * fallback.
+ */
+function fakeNpmInstall(root: string): { readonly node: string; readonly npmCli: string } {
+  const node = join(root, "fake-node", "bin", "node");
+  const npmCli = join(root, "fake-node", "lib", "node_modules", "npm", "bin", "npm-cli.js");
+  mkdirSync(dirname(node), { recursive: true });
+  mkdirSync(dirname(npmCli), { recursive: true });
+  try {
+    linkSync(process.execPath, node);
+  } catch {
+    copyFileSync(process.execPath, node);
+    chmodSync(node, 0o755);
+  }
+  writeFileSync(npmCli, FAKE_NPM_SCRIPT);
+  return { node, npmCli };
+}
+
+/**
+ * The install stand-in: starts a same-group leader/child, publishes their pids into the staging
+ * root (`HOME` is the staging root), and ignores SIGTERM so only the supervisor's SIGKILL group
+ * termination ends it. It never contacts a registry.
+ */
+const FAKE_NPM_SCRIPT = [
+  'const { spawn } = require("node:child_process");',
+  'const { writeFileSync } = require("node:fs");',
+  'const { join } = require("node:path");',
+  'const child = spawn(process.execPath, ["-e", "process.on(\'SIGTERM\', () => undefined); setInterval(() => undefined, 1000)"], { stdio: "ignore" });',
+  'process.on("SIGTERM", () => undefined);',
+  'try { writeFileSync(join(process.env.HOME, "fake-npm-pids"), `${process.pid} ${String(child.pid)}\\n`); } catch {}',
+  "setInterval(() => undefined, 1000);",
+  "",
+].join("\n");
 
 describe("startup", () => {
   it("makes the state private, publishes after bind, and leaves a running hub's token alone", async () => {
@@ -523,6 +581,106 @@ describe("startup", () => {
     expect(entries.filter((entry) => entry.startsWith(".staging-"))).toEqual([]);
 
     const [leader, child] = readFileSync(hang, "utf8").trim().split(/\s+/).map(Number);
+    expect(await awaitTreeGone(leader!, { timeoutMs: 2_000 })).toBe("gone");
+    expect(await pidGone(child!)).toBe(true);
+  });
+
+  it("cancels a first install's npm tree through HUB_STARTUP_CANCELLED", async () => {
+    const repo = makeRepo();
+    temp = repo;
+    const home = managedHome(repo.root, repo.stateDir);
+    const dshHome = home.identity.path;
+    home.close();
+    // No published runtime: this exercises the staging npm path, not an existing-runtime probe.
+    const { node } = fakeNpmInstall(repo.root);
+    const assertTmp = join(repo.root, "assert-tmp");
+    mkdirSync(assertTmp);
+
+    let pids: string | undefined;
+    const result = await runServeToExit(repo.stateDir, {
+      dshHome,
+      port: 0,
+      env: { TMPDIR: assertTmp },
+      interpreter: node,
+      onSpawn: async (child) => {
+        // The fake npm publishes its leader/child only once the install tree is in flight; the
+        // staging candidate (and this marker) is removed by the successful cancellation cleanup.
+        const marker = await waitForStagingFile(dshHome, "fake-npm-pids");
+        pids = readFileSync(marker, "utf8");
+        child.kill("SIGINT");
+      },
+    });
+
+    expect(result.code).toBe(1);
+    expect(result.signal).toBeNull();
+    expect(result.output).toContain("hub: HUB_STARTUP_CANCELLED");
+    expect(result.output).not.toContain("hub: listening");
+    expect(result.output).not.toContain("hub: DSH_INSTALL_FAILED");
+    expect(result.leaksBearer).toBe(false);
+    // Nothing reached the lease DB, the token or a listener; the validation home was never made.
+    expect(readdirSync(repo.stateDir)).toEqual([]);
+    expect(readdirSync(assertTmp)).toEqual([]);
+
+    const entries = readdirSync(dshHome);
+    expect(entries).not.toContain(".install.lock");
+    // A confirmed-gone npm tree lets the installer remove its candidate. Any retained candidate is
+    // quarantined and reported as recovery, never reported as disposable cleanup.
+    const recovery = result.output
+      .split("\n")
+      .filter((line) => line.startsWith("hub: recovery: "))
+      .map((line) => line.slice("hub: recovery: ".length));
+    const staging = entries.filter((entry) => entry.startsWith(".staging-"));
+    if (recovery.length === 0) {
+      expect(staging).toEqual([]);
+    } else {
+      for (const path of recovery) {
+        expect(existsSync(path)).toBe(true);
+        expect(existsSync(join(path, ".mstar-unconfirmed-tree"))).toBe(true);
+      }
+      expect(staging).toHaveLength(recovery.length);
+    }
+
+    expect(pids).toBeDefined();
+    const [leader, child] = pids!.trim().split(/\s+/).map(Number);
+    expect(Number.isInteger(leader) && (leader ?? 0) > 0).toBe(true);
+    expect(Number.isInteger(child) && (child ?? 0) > 0).toBe(true);
+    expect(await awaitTreeGone(leader!, { timeoutMs: 2_000 })).toBe("gone");
+    expect(await pidGone(child!)).toBe(true);
+  });
+
+  it("signals and joins the supervised tree when the readiness marker fails to publish", async () => {
+    const repo = makeRepo();
+    temp = repo;
+    const home = managedHome(repo.root, repo.stateDir);
+    const dshHome = home.identity.path;
+    home.close();
+    const executable = writeFakeRuntime(dshHome, { dumpExit: 0, hang: true });
+    // A directory at the marker path makes the fake's readiness write fail while its tree stays alive.
+    const marker = join(dirname(executable), "hung");
+    mkdirSync(marker);
+    // The fallback file still names the leader/child, so the join is provable without the marker.
+    const pids = join(dirname(executable), "hung.pids");
+    const assertTmp = join(repo.root, "assert-tmp");
+    mkdirSync(assertTmp);
+
+    const failure = await runServeToExit(repo.stateDir, {
+      dshHome,
+      port: 0,
+      env: { TMPDIR: assertTmp },
+      onSpawn: async () => {
+        await waitForFile(marker, 1_000);
+      },
+    }).then(
+      () => undefined,
+      (cause: unknown) => cause as Error,
+    );
+
+    // The readiness error is still the one that escapes, after the Hub and its tree were joined.
+    expect(failure?.message).toContain(marker);
+    expect(readdirSync(repo.stateDir)).toEqual([]);
+    expect(readdirSync(assertTmp)).toEqual([]);
+    expect(readdirSync(dshHome)).not.toContain(".install.lock");
+    const [leader, child] = readFileSync(pids, "utf8").trim().split(/\s+/).map(Number);
     expect(await awaitTreeGone(leader!, { timeoutMs: 2_000 })).toBe("gone");
     expect(await pidGone(child!)).toBe(true);
   });

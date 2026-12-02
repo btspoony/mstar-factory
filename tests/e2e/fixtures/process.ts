@@ -249,25 +249,44 @@ export async function runCli(
   // The caller inspects this run's own captures, so the shared summary stays empty and clean.
   tracked.push({ child, pid, exited: closed, output: () => "", leaksBearer: () => false, stopping: false });
 
-  // A case that must observe the child before signalling it gets the tracked process here.
-  if (options.onSpawn !== undefined) await options.onSpawn(child);
-
   let deadline: NodeJS.Timeout | undefined;
   const timedOut = new Promise<"timeout">((settle) => {
     deadline = setTimeout(() => settle("timeout"), options.timeoutMs ?? CLI_TIMEOUT_MS);
   });
-  let outcome: Exit | "timeout";
+  /**
+   * Asks the CLI to cancel startup, then joins it: the Hub's own handler aborts and joins the
+   * supervised tree before it exits, so a readiness failure cannot orphan that tree.
+   */
+  const cancel = async (): Promise<void> => {
+    child.kill("SIGINT");
+    const teardown = await reap([{ child, exited: closed, stopping: true }]);
+    if (teardown.leaked.length > 0) throw new Error(`cli process ${pid} did not close after SIGINT`);
+  };
+
   try {
-    outcome = await Promise.race([closed, timedOut]);
+    if (options.onSpawn !== undefined) {
+      // The readiness hook shares the CLI deadline, so a marker that never arrives is bounded by
+      // the same budget as a hung CLI.
+      let ready: true | "timeout";
+      try {
+        ready = await Promise.race([options.onSpawn(child).then(() => true as const), timedOut]);
+      } catch (cause) {
+        // A readiness failure must still cancel and join the tree the CLI is supervising.
+        await cancel().catch(() => undefined);
+        throw cause;
+      }
+      if (ready === "timeout") {
+        await cancel();
+        return result(await closed, true);
+      }
+    }
+    const outcome = await Promise.race([closed, timedOut]);
+    if (outcome !== "timeout") return result(outcome, false);
+    await cancel();
+    return result(await closed, true);
   } finally {
     clearTimeout(deadline);
   }
-  if (outcome !== "timeout") return result(outcome, false);
-
-  // The same bounded teardown `cleanupHubs` uses: kill, then wait on `close`, never on `exit`.
-  const teardown = await reap([{ child, exited: closed, stopping: false }]);
-  if (teardown.leaked.length > 0) throw new Error(`cli process ${pid} did not close after SIGKILL`);
-  return result(await closed, true);
 }
 
 /** The token the Hub wrote at start; read after readiness, never assumed. */
@@ -433,6 +452,8 @@ export async function runServeToExit(
     readonly port: number;
     readonly env?: NodeJS.ProcessEnv;
     readonly onSpawn?: (child: ChildProcess) => Promise<void>;
+    /** The Node binary an isolated case runs the Hub under; default `process.execPath`. */
+    readonly interpreter?: string;
   },
 ): Promise<{
   readonly code: number | null;
@@ -443,7 +464,11 @@ export async function runServeToExit(
   const result = await runCli(
     ["serve"],
     { ...serveEnv(stateDir, options), ...options.env },
-    { timeoutMs: 10_000, ...(options.onSpawn === undefined ? {} : { onSpawn: options.onSpawn }) },
+    {
+      timeoutMs: 10_000,
+      ...(options.onSpawn === undefined ? {} : { onSpawn: options.onSpawn }),
+      ...(options.interpreter === undefined ? {} : { interpreter: options.interpreter }),
+    },
   );
   if (result.timedOut) throw new Error("hub serve did not exit within 10 s");
   const raw = Buffer.concat([result.stdout, result.stderr]);
@@ -462,7 +487,8 @@ export async function runServeToExit(
  * `FAKE_PID_FILE` is set — in that file before hanging. `versionHang` hangs the install probe
  * instead. Both hang forms also write that pid line to `hung` beside the script, so a case can
  * signal the parent only after the supervised tree exists. A failed file publication is swallowed,
- * so a broken readiness path still leaves both processes alive for the test to reclaim.
+ * so a broken readiness path still leaves both processes alive for the test to reclaim; `hung.pids`
+ * is the fallback that lets a failed-marker case still prove the tree was joined.
  */
 export function writeFakeRuntime(
   dshHome: string,
@@ -480,6 +506,7 @@ export function writeFakeRuntime(
     "  const pidFile = process.env.FAKE_PID_FILE;",
     '  try { if (pidFile !== undefined) require("node:fs").writeFileSync(pidFile, line); } catch {}',
     '  try { require("node:fs").writeFileSync(require("node:path").join(__dirname, "hung"), line); } catch {}',
+    '  try { require("node:fs").writeFileSync(require("node:path").join(__dirname, "hung.pids"), line); } catch {}',
     ...hold,
   ];
   const dump = behaviour.hang === true ? hang : [`  process.exit(${behaviour.dumpExit});`];

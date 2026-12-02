@@ -879,6 +879,93 @@ process.exit(9);
     }
   });
 
+  it("keeps a cancelled start's validation-home removal failure as cleanup evidence", async () => {
+    const calls: string[] = [];
+    const exits: number[] = [];
+    const error = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    const cleanup = ownSignals();
+    const before = new Set(process.listeners("SIGINT"));
+    let leaked: string | undefined;
+    try {
+      const code = await serveMain({
+        assertRuntime: true,
+        env: { MSTAR_HUB_STATE_DIR: stateDir(), MSTAR_DSH_HOME: "/managed" },
+        exit: (value) => {
+          calls.push(`exit:${value}`);
+          exits.push(value);
+        },
+        ...runtimeSeams(calls, {
+          assert: async (target) => {
+            calls.push("assert");
+            writeFileSync(join(target.dshHome, "kept"), "x");
+            // Without write permission on the directory, `rmSync` cannot remove the entry.
+            chmodSync(target.dshHome, 0o500);
+            leaked = target.dshHome;
+            for (const listener of process.listeners("SIGINT")) if (!before.has(listener)) listener("SIGINT");
+            return {
+              ok: false,
+              version: null,
+              profiles: [],
+              violations: [
+                { kind: "launch", stage: "version", code: "CANCELLED", message: "CANCELLED: the version stage was cancelled" },
+              ],
+            };
+          },
+        }),
+      });
+
+      expect(code).toBe(1);
+      expect(exits).toEqual([1]);
+      expect(calls).toEqual(["resolveHome", "openHome", "install", "assert", "exit:1"]);
+      const lines = error.mock.calls.map((call) => String(call[0]));
+      expect(lines[0]).toBe("hub: HUB_STARTUP_CANCELLED: startup signalled");
+      const residue = lines.find((line) => line.startsWith("hub: cleanup: validation home not removed: "));
+      expect(residue).toBeDefined();
+      expect(residue).toContain(leaked!);
+    } finally {
+      if (leaked !== undefined) {
+        chmodSync(leaked, 0o700);
+        rmSync(leaked, { recursive: true, force: true });
+      }
+      cleanup();
+    }
+  });
+
+  it("releases both startup signal handlers after an ordinary guard refusal with a returning exit", async () => {
+    const calls: string[] = [];
+    const exits: number[] = [];
+    vi.spyOn(console, "error").mockImplementation(() => undefined);
+    const cleanup = ownSignals();
+    const beforeInt = new Set(process.listeners("SIGINT"));
+    const beforeTerm = new Set(process.listeners("SIGTERM"));
+    try {
+      const code = await serveMain({
+        assertRuntime: true,
+        env: { MSTAR_HUB_STATE_DIR: stateDir(), MSTAR_DSH_HOME: "/managed" },
+        exit: (value) => exits.push(value),
+        ...runtimeSeams(calls, {
+          assert: async () => {
+            calls.push("assert");
+            return {
+              ok: false,
+              version: null,
+              profiles: [],
+              violations: [{ kind: "launch", stage: "version", code: "BAD_OUTPUT", message: "BAD_OUTPUT: boom" }],
+            };
+          },
+        }),
+      });
+
+      expect(code).toBe(1);
+      expect(exits).toEqual([1]);
+      expect(calls).toEqual(["resolveHome", "openHome", "install", "assert"]);
+      expect(process.listeners("SIGINT").filter((listener) => !beforeInt.has(listener))).toEqual([]);
+      expect(process.listeners("SIGTERM").filter((listener) => !beforeTerm.has(listener))).toEqual([]);
+    } finally {
+      cleanup();
+    }
+  });
+
   it("transfers signal handlers to installShutdown only after readiness", async () => {
     const exits: number[] = [];
     const cleanup = ownSignals();
