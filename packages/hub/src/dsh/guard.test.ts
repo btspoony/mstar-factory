@@ -2,7 +2,7 @@ import { spawn, type ChildProcess } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync, type Stats } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, parse } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { DshRunError, assertDsh, baselineViolations, checkTarget, generationViolation, productionRun, type GuardViolation } from "./guard.ts";
@@ -296,6 +296,32 @@ describe("assertDsh", () => {
     expect(calls).toEqual([]);
   });
 
+  it("refuses the filesystem root as the dsh home before materializing or launching", async () => {
+    const calls: Call[] = [];
+    const materialized: string[] = [];
+
+    const report = await assertDsh(target({ dshHome: parse(tmpdir()).root }), {
+      profiles: ["console"],
+      run: fakeRun(calls),
+      // Inert on purpose: a root approval regression must fail here, never copy into the host root.
+      materialize: async (home) => {
+        materialized.push(home.identity.path);
+      },
+    });
+
+    // The seam must stay unreached; asserting it first keeps a regression from hiding behind a diff.
+    expect(materialized).toEqual([]);
+    expect(report.violations).toEqual([
+      {
+        kind: "launch",
+        stage: "version",
+        code: "TARGET_INVALID",
+        message: expect.stringContaining("filesystem root"),
+      },
+    ]);
+    expect(calls).toEqual([]);
+  });
+
   it("refuses the real home as the dsh home without starting a process", async () => {
     const calls: Call[] = [];
 
@@ -389,6 +415,15 @@ describe("assertDsh", () => {
     expect(report.ok).toBe(true);
     expect(report.profiles).toEqual([{ id: "console", ok: true }]);
     expect(existsSync(join(home, "profiles", "factory-console", "package.json"))).toBe(true);
+  });
+
+  it("runs the console dump after a successful materialization", async () => {
+    const calls: Call[] = [];
+
+    const report = await assertDsh(target(), { profiles: ["console"], run: fakeRun(calls), materialize: async () => {} });
+
+    expect(report.profiles).toEqual([{ id: "console", ok: true }]);
+    expect(calls.map((call) => call.stage)).toEqual(["version", "dump"]);
   });
 
   it("accepts an absent console profiles directory and creates it inside the home", async () => {
@@ -639,6 +674,30 @@ describe("assertDsh", () => {
       { kind: "launch", stage: "dump", profile: "console", code: "TARGET_INVALID", message: expect.stringContaining("TARGET_INVALID") },
     ]);
     expect(calls.map((call) => call.stage)).toEqual(["version", "dump", "dump"]);
+  });
+
+  it("reports a HOME_BUSY materialization failure as TARGET_INVALID without dumping", async () => {
+    const calls: Call[] = [];
+
+    const report = await assertDsh(target(), {
+      profiles: ["console"],
+      run: fakeRun(calls),
+      materialize: async () => {
+        throw new Error("HOME_BUSY: held by pid 1");
+      },
+    });
+
+    expect(report.profiles).toEqual([{ id: "console", ok: false }]);
+    expect(report.violations).toEqual([
+      {
+        kind: "launch",
+        stage: "dump",
+        profile: "console",
+        code: "TARGET_INVALID",
+        message: "TARGET_INVALID: MATERIALIZE_FAILED: HOME_BUSY: held by pid 1",
+      },
+    ]);
+    expect(calls.some((call) => call.stage === "dump")).toBe(false);
   });
 
   it("returns BASELINE boundary violations before starting a process", async () => {

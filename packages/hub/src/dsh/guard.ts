@@ -1,5 +1,5 @@
 import { existsSync, realpathSync, statSync, type Stats } from "node:fs";
-import { isAbsolute, join, sep } from "node:path";
+import { isAbsolute, join, parse, sep } from "node:path";
 import { compareSnapshot } from "./compare.ts";
 import { checkContract, contractsFor } from "./contract.ts";
 import { DSH_PIN, PROFILE_IDS, type DshTarget, type ProfileId, type RunDsh } from "./pin.ts";
@@ -244,13 +244,24 @@ async function assertApproved(
   for (const id of requested) {
     const before = violations.length;
     let descendants: "alive" | "unverified" | undefined;
-    try {
-      if (id === "console") {
+    if (id === "console") {
+      try {
         await (options.materialize ?? materializeConsoleProfile)(home);
         // A seam can interleave a path change after the child bound the directory; the run refuses
         // a name that no longer resolves to the approved inode instead of accepting the copy.
         verifyHomePath(home.identity);
+      } catch (error) {
+        // No dump ran, so this is a materialization failure of the target, never an unparsable dump.
+        const failure =
+          error instanceof TargetInvalidError
+            ? error
+            : new TargetInvalidError(`TARGET_INVALID: MATERIALIZE_FAILED: ${error instanceof Error ? error.message : String(error)}`);
+        violations.push(launchViolation("dump", failure, id));
+        profiles.push({ id, ok: false });
+        continue;
       }
+    }
+    try {
       const result = await run("dump", dumpArgs(id));
       if (typeof result !== "string") descendants = result.descendants;
       const dumped = normalizeDump(typeof result === "string" ? result : result.stdout, canonical.dshHome);
@@ -385,6 +396,9 @@ export function checkTarget(
     // Without canonical paths isolation cannot be established, so there is no lexical fallback.
     return refuse(error instanceof Error ? error.message : String(error));
   }
+
+  // A root home contains every path: the console copy and the child cwd would land at `/`.
+  if (dshHome === parse(dshHome).root) return refuse(`${target.dshHome} is the filesystem root`);
 
   const realDsh = join(realHome, ".dsh");
   let canonicalDsh: string;
