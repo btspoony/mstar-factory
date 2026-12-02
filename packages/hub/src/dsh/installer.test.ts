@@ -628,6 +628,27 @@ describe("probeVersion", () => {
     if (result.ok) return;
     expect(result.code).toBe("DSH_INSTALL_FAILED");
   });
+
+  it("classifies a probe setup failure as DSH_INSTALL_FAILED with its cause", async () => {
+    const probeHome = join(base, "probe-setup");
+    mkdirSync(probeHome);
+    const script = join(probeHome, "bin.js");
+    writeFileSync(script, `process.stdout.write(${JSON.stringify(DSH_PIN.version)});\n`);
+    const execPath = process.execPath;
+    process.execPath = join(base, "missing-node");
+
+    try {
+      const result = await probeVersion(managedHome(), probeHome, script);
+
+      expect(result.ok).toBe(false);
+      if (result.ok) return;
+      expect(result.code).toBe("DSH_INSTALL_FAILED");
+      expect(result.message).toContain("could not start");
+      expect(result.message).toContain("ENOENT");
+    } finally {
+      process.execPath = execPath;
+    }
+  });
 });
 
 describe("ensureInstalled", () => {
@@ -840,6 +861,53 @@ describe("ensureInstalled", () => {
     if (result.ok) return;
     expect(result.code).toBe("DSH_INSTALL_HOME_CHANGED");
     expect(existsSync(join(dir, RUNTIME_DIR))).toBe(false);
+  });
+
+  it("propagates a probe setup failure with its cause and starts no npm child", async () => {
+    writeStagedPackage(runtimePath());
+    const execPath = process.execPath;
+    process.execPath = join(base, "missing-node");
+
+    try {
+      const result = await ensureInstalled(managedHome(), {
+        run: async () => {
+          throw new Error("npm must not run");
+        },
+      });
+
+      expect(result.ok).toBe(false);
+      if (result.ok) return;
+      expect(result.code).toBe("DSH_INSTALL_FAILED");
+      expect(result.message).toContain("could not start");
+      expect(result.message).toContain("ENOENT");
+      expect(stagingResidue()).toEqual([]);
+    } finally {
+      process.execPath = execPath;
+    }
+  });
+
+  it("refuses DSH_INSTALL_HOME_CHANGED when a mismatch probe replaces the home", async () => {
+    const dir = managedHome().identity.path;
+    const away = join(base, "away-mismatch");
+    writeStagedPackage(runtimePath(), "0.0.1-wrong");
+    writeFileSync(
+      join(runtimePath(), "node_modules", DSH_PACKAGE, "lib", "bin.js"),
+      `const fs = require("node:fs");\n` +
+        `fs.renameSync(${JSON.stringify(dir)}, ${JSON.stringify(away)});\n` +
+        `fs.mkdirSync(${JSON.stringify(dir)});\n` +
+        `process.stdout.write(${JSON.stringify("0.0.1-wrong")});\n`,
+    );
+
+    const result = await ensureInstalled(managedHome(), {
+      run: async () => {
+        throw new Error("npm must not run");
+      },
+    });
+
+    expect(result.ok).toBe(false);
+    if (result.ok) return;
+    expect(result.code).toBe("DSH_INSTALL_HOME_CHANGED");
+    expect(readdirSync(dir)).toEqual([]);
   });
 
   it("preserves the credentials bytes, mode and inode and the profiles tree across an install", async () => {

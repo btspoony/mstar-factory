@@ -289,7 +289,8 @@ export async function stageRuntime(
  * One supervised `--version` probe; the trimmed stdout must equal the pin exactly, as in the guard.
  * `probeHome` is the directory the child may write into; `home` is the managed home the probe
  * serves (the interface of record carries it for the caller's binding). A tree that is not
- * confirmed gone is a failure, and the untrusted mismatch detail is bounded and redacted.
+ * confirmed gone is a failure, a child that cannot start is `DSH_INSTALL_FAILED` with its cause,
+ * and the untrusted mismatch detail is bounded and redacted.
  */
 export async function probeVersion(
   home: ManagedHome,
@@ -303,10 +304,11 @@ export async function probeVersion(
     deadlineMs: VERSION_PROBE_TIMEOUT_MS,
   });
   const collected = await collect(child, { stdoutBytes: OUTPUT_LIMIT_BYTES, stderrBytes: STDERR_LIMIT_BYTES, stderrMode: "tail" });
-  if (child.spawnError !== undefined) {
-    return refuse("DSH_INSTALL_VERSION_MISMATCH", `the probe could not start: ${redact(child.spawnError.message)}`);
-  }
+  // An unconfirmed tree outranks a setup failure and is never masked by it.
   if (collected.descendants !== "gone") return refuse("DSH_INSTALL_FAILED", `the probe tree is still ${collected.descendants}`);
+  if (child.spawnError !== undefined) {
+    return refuse("DSH_INSTALL_FAILED", `the probe could not start: ${redact(child.spawnError.message)}`);
+  }
   const version = collected.stdout.trim();
   if (child.deadline.expired) return refuse("DSH_INSTALL_VERSION_MISMATCH", `the probe did not finish within ${VERSION_PROBE_TIMEOUT_MS} ms`);
   if (collected.exit.code !== 0) {
@@ -382,13 +384,11 @@ export async function ensureInstalled(
 
     if (existsSync(executable)) {
       const probed = await probeVersion(home, runtimeDir, executable);
-      if (probed.ok) {
-        // A probe that ran against a replaced home must not report that home as satisfied.
-        const changedDuringProbe = verify();
-        if (changedDuringProbe !== undefined) return changedDuringProbe;
-        return { ok: true, status: "satisfied", runtime: { executable, version: probed.version } };
-      }
-      // Only a mismatch is replaced; a probe tree not confirmed gone must not overlap installation.
+      // After any completed probe, a replaced home must not continue into staging or report satisfied.
+      const changedDuringProbe = verify();
+      if (changedDuringProbe !== undefined) return changedDuringProbe;
+      if (probed.ok) return { ok: true, status: "satisfied", runtime: { executable, version: probed.version } };
+      // Only a mismatch is replaced; every spawn/setup and process-tree failure propagates.
       if (probed.code !== "DSH_INSTALL_VERSION_MISMATCH") return probed;
     }
 
