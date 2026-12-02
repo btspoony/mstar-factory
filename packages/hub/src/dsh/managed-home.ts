@@ -276,6 +276,8 @@ export class ManagedHomeError extends Error {
 export interface ManagedHome {
   readonly identity: HomeIdentity;
   readonly handle: HomeHandle;
+  /** Residue this open left behind (e.g. an unremoved temporary marker); the home still opened. */
+  readonly cleanup?: readonly string[];
   /** `verifyHomePath(identity)`; a path that no longer names the bound directory throws DSH_HOME_CHANGED. */
   verify(): void;
   /** Idempotent; releases the held descriptor. */
@@ -331,9 +333,11 @@ function removePath(path: string, seams: ManagedHomeSeams, options: { recursive?
 
 /**
  * Publishes the ownership marker as complete bytes: an operation-owned temporary file, then one
- * atomic hard link. The final name never holds partial bytes and is never replaced.
+ * atomic hard link. The final name never holds partial bytes and is never replaced. Publication
+ * failure and temporary-file cleanup are independent outcomes: a failed write or link throws, while
+ * a published marker returns its cleanup residue so success is not reported as a failure.
  */
-function publishMarker(path: string, seams: ManagedHomeSeams): void {
+function publishMarker(path: string, seams: ManagedHomeSeams): readonly string[] {
   const marker = join(path, MANAGED_HOME_MARKER);
   const temporary = join(path, `${MANAGED_HOME_MARKER}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`);
   let classified: ManagedHomeError | undefined;
@@ -346,12 +350,7 @@ function publishMarker(path: string, seams: ManagedHomeSeams): void {
   const notes: string[] = [];
   cleanupStep(notes, () => removePath(temporary, seams, { force: true }), temporary);
   if (classified !== undefined) throw withCleanup(classified, notes);
-  if (notes.length > 0) {
-    throw withCleanup(
-      new ManagedHomeError("DSH_HOME_UNWRITABLE", `DSH_HOME_UNWRITABLE: ${path}: the temporary marker could not be removed`),
-      notes,
-    );
-  }
+  return notes;
 }
 
 /** Whether the canonical spelling already names an entry; used only to refuse, never as ownership proof. */
@@ -483,6 +482,7 @@ export function openManagedHome(resolved: ManagedHomeResolution, seams: ManagedH
     created = true;
   }
   const approved = identity;
+  let cleanup: readonly string[] | undefined;
 
   try {
     // The canonical spelling must still name the pinned inode before anything is mutated.
@@ -493,7 +493,10 @@ export function openManagedHome(resolved: ManagedHomeResolution, seams: ManagedH
     } catch (error) {
       throw unwritable(path, error);
     }
-    if (writeMarker) publishMarker(path, seams);
+    if (writeMarker) {
+      const notes = publishMarker(path, seams);
+      if (notes.length > 0) cleanup = notes;
+    }
     verifyHomePath(approved);
     const stats = fstatSync(handle.fd);
     if (stats.dev !== approved.dev || stats.ino !== approved.ino) throw changed(path);
@@ -510,6 +513,7 @@ export function openManagedHome(resolved: ManagedHomeResolution, seams: ManagedH
   let closed = false;
   return {
     identity: approved,
+    ...(cleanup === undefined ? {} : { cleanup }),
     handle,
     verify: () => {
       try {

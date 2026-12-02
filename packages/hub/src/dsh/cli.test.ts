@@ -428,6 +428,26 @@ describe("dshHomeCommand", () => {
     }
   });
 
+  it("reports success-path cleanup residue with exit 0 in both modes", async () => {
+    const residue = `${HOME_IDENTITY.path} (temporary marker): cleanup refused`;
+
+    for (const mode of [[], ["--json"]]) {
+      const closed = { count: 0 };
+      const { code, text } = await runHome(["--state-dir", "/srv/hub", ...mode], {
+        resolve: () => ({ ok: true, path: HOME_IDENTITY.path, ownership: "absent" }),
+        open: () => ({ ...homeStub(closed), cleanup: [residue] }),
+      });
+
+      expect(code).toBe(0);
+      expect(closed.count).toBe(1);
+      if (mode.length > 0) {
+        expect(JSON.parse(text)).toEqual({ ...HOME_IDENTITY, cleanup: [residue] });
+      } else {
+        expect(text).toBe(`dsh home ${HOME_IDENTITY.path}\ncleanup: ${residue}\n`);
+      }
+    }
+  });
+
   it("requires an absolute state directory", async () => {
     const saved = process.env.MSTAR_HUB_STATE_DIR;
     delete process.env.MSTAR_HUB_STATE_DIR;
