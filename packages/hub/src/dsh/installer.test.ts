@@ -1,7 +1,7 @@
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { once } from "node:events";
-import { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import * as os from "node:os";
 import { dirname, join, win32 } from "node:path";
@@ -427,6 +427,32 @@ describe("stageRuntime", () => {
     expect(result.code).toBe("DSH_INSTALL_CANCELLED");
     expect(result.recovery).toEqual([staging]);
     expect(result.cleanup).toBeUndefined();
+    expect(existsSync(join(staging, UNCONFIRMED_MARKER))).toBe(true);
+  });
+
+  it("classifies a live abort at an unconfirmed staged-probe handoff as cancelled", async () => {
+    const controller = new AbortController();
+    const run: InstallRun = async (argv) => {
+      writeStagedPackage(stagingDirOf(argv));
+      return runResult();
+    };
+    const probe: typeof probeVersion = async (_home, probeHome) => {
+      controller.abort();
+      return {
+        ok: false,
+        code: "DSH_INSTALL_FAILED",
+        message: "DSH_INSTALL_FAILED: the probe tree is still unverified",
+        recovery: [probeHome],
+      };
+    };
+    const staging = join(managedHome().identity.path, `${STAGING_PREFIX}${process.pid}`);
+
+    const result = await stageRuntime(managedHome(), { run, probe, signal: controller.signal });
+
+    expect(result.ok).toBe(false);
+    if (result.ok) return;
+    expect(result.code).toBe("DSH_INSTALL_CANCELLED");
+    expect(result.recovery).toEqual([staging]);
     expect(existsSync(join(staging, UNCONFIRMED_MARKER))).toBe(true);
   });
 
@@ -1299,6 +1325,44 @@ describe("ensureInstalled", () => {
     expect(existsSync(join(staging, UNCONFIRMED_MARKER))).toBe(true);
   });
 
+  it("retains the lease and candidate when the quarantine marker cannot be written", async () => {
+    const staging = join(managedHome().identity.path, `${STAGING_PREFIX}${process.pid}`);
+    const lease = join(managedHome().identity.path, INSTALL_LOCK);
+    const run: InstallRun = async (argv) => {
+      chmodSync(stagingDirOf(argv), 0o500);
+      return runResult({ aborted: true, descendants: "alive", descendantsAfterReclaim: "unverified" });
+    };
+
+    try {
+      const first = await ensureInstalled(managedHome(), { run });
+
+      expect(first.ok).toBe(false);
+      if (first.ok) return;
+      expect(first.code).toBe("DSH_INSTALL_CANCELLED");
+      expect(first.recovery).toEqual([staging]);
+      expect(first.cleanup).toEqual([lease]);
+      expect(first.message).toContain("quarantine marker could not be written");
+      expect(existsSync(lease)).toBe(true);
+      expect(existsSync(staging)).toBe(true);
+
+      let ran = false;
+      const retry = await ensureInstalled(managedHome(), {
+        run: async () => {
+          ran = true;
+          return runResult();
+        },
+      });
+
+      expect(retry.ok).toBe(false);
+      if (retry.ok) return;
+      expect(retry.code).toBe("DSH_INSTALL_BUSY");
+      expect(ran).toBe(false);
+      expect(existsSync(staging)).toBe(true);
+    } finally {
+      chmodSync(staging, 0o700);
+    }
+  });
+
   it("does not report satisfied when the signal aborts after the runtime probe", async () => {
     const published = await ensureInstalled(managedHome(), { run: stagedRun() });
     expect(published.ok).toBe(true);
@@ -1334,6 +1398,37 @@ describe("ensureInstalled", () => {
     });
 
     const result = await ensureInstalled(managedHome(), {
+      probe,
+      run: async () => {
+        throw new Error("npm must not run");
+      },
+    });
+
+    expect(result.ok).toBe(false);
+    if (result.ok) return;
+    expect(result.code).toBe("DSH_INSTALL_CANCELLED");
+    expect(result.recovery).toEqual([runtimeDir]);
+    expect(result.cleanup).toBeUndefined();
+    expect(existsSync(runtimeExecutable(managedHome()))).toBe(true);
+  });
+
+  it("classifies a live abort at an unconfirmed runtime-probe handoff as cancelled", async () => {
+    const published = await ensureInstalled(managedHome(), { run: stagedRun() });
+    expect(published.ok).toBe(true);
+    const runtimeDir = join(managedHome().identity.path, RUNTIME_DIR);
+    const controller = new AbortController();
+    const probe: typeof probeVersion = async (_home, probeHome) => {
+      controller.abort();
+      return {
+        ok: false,
+        code: "DSH_INSTALL_FAILED",
+        message: "DSH_INSTALL_FAILED: the probe tree is still unverified",
+        recovery: [probeHome],
+      };
+    };
+
+    const result = await ensureInstalled(managedHome(), {
+      signal: controller.signal,
       probe,
       run: async () => {
         throw new Error("npm must not run");

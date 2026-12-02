@@ -470,15 +470,27 @@ export async function stageRuntime(
     return residue.length === 0 ? refusal : { ...refusal, cleanup: residue };
   };
   // A candidate whose writer was not confirmed gone survives this call: mark it, so a later residue
-  // scan refuses it instead of deleting a directory a live tree may still be writing.
-  const quarantineStaging = (): string[] => {
-    if (!created || staging === undefined) return [];
+  // scan refuses it instead of deleting a directory a live tree may still be writing. A failed write
+  // is reported so the caller can hold the lease and block the next attempt.
+  const quarantineStaging = (): { readonly paths: string[]; readonly cause?: string } => {
+    if (!created || staging === undefined) return { paths: [] };
     try {
       writeFileSync(join(staging, UNCONFIRMED_MARKER), "");
-    } catch {
-      // The path is still reported as recovery; the marker is the cross-call signal.
+      return { paths: [staging] };
+    } catch (error) {
+      return { paths: [staging], cause: error instanceof Error ? error.message : String(error) };
     }
-    return [staging];
+  };
+  const quarantineRefusal = (code: InstallCode, detail: string): InstallRefusal => {
+    const quarantined = quarantineStaging();
+    const cause =
+      quarantined.cause === undefined
+        ? undefined
+        : `the quarantine marker could not be written: ${redact(quarantined.cause)}`;
+    return {
+      ...refuse(code, cause === undefined ? detail : `${detail}; ${cause}`),
+      ...(quarantined.paths.length === 0 ? {} : { recovery: quarantined.paths }),
+    };
   };
   const failed = (code: InstallCode, detail: string): InstallRefusal => withCleanup(refuse(code, detail));
   const stagingRefusal = (): InstallRefusal | undefined => {
@@ -540,19 +552,16 @@ export async function stageRuntime(
     if (outcome.aborted === true) {
       if (afterReclaim !== "gone") {
         // The writer may still touch the candidate: quarantine and report it, never delete it.
-        return {
-          ...refuse("DSH_INSTALL_CANCELLED", `the npm install was cancelled while its tree is still ${afterReclaim}`),
-          recovery: quarantineStaging(),
-        };
+        return quarantineRefusal(
+          "DSH_INSTALL_CANCELLED",
+          `the npm install was cancelled while its tree is still ${afterReclaim}`,
+        );
       }
       return failed("DSH_INSTALL_CANCELLED", "the npm install was cancelled");
     }
     // A tree that is not confirmed gone could still mutate the candidate after verification.
     if (afterReclaim !== "gone") {
-      return {
-        ...refuse("DSH_INSTALL_FAILED", `the npm install tree is still ${afterReclaim}`),
-        recovery: quarantineStaging(),
-      };
+      return quarantineRefusal("DSH_INSTALL_FAILED", `the npm install tree is still ${afterReclaim}`);
     }
     if (outcome.timedOut) return failed("DSH_INSTALL_TIMEOUT", `npm install did not finish within ${deadlineMs} ms`);
     if (outcome.forced) return failed("DSH_INSTALL_FAILED", "npm closed before EOF; the candidate may still be in use");
@@ -590,7 +599,21 @@ export async function stageRuntime(
     if (!probed.ok) {
       // A probe that could not confirm its tree gone keeps and quarantines the candidate.
       if (probed.recovery !== undefined) {
-        return { ...probed, recovery: quarantineStaging() };
+        const quarantined = quarantineStaging();
+        const cancelledNow = isAborted(options.signal);
+        const cause =
+          quarantined.cause === undefined
+            ? undefined
+            : `the quarantine marker could not be written: ${redact(quarantined.cause)}`;
+        const detail = cancelledNow
+          ? `DSH_INSTALL_CANCELLED: the npm install was cancelled; ${probed.message}`
+          : probed.message;
+        return {
+          ...probed,
+          ...(cancelledNow ? { code: "DSH_INSTALL_CANCELLED" as const } : {}),
+          message: cause === undefined ? detail : `${detail}; ${cause}`,
+          ...(quarantined.paths.length === 0 ? {} : { recovery: quarantined.paths }),
+        };
       }
       if (isAborted(options.signal)) return failed("DSH_INSTALL_CANCELLED", "the npm install was cancelled");
       return withCleanup(probed);
@@ -851,8 +874,14 @@ export async function ensureInstalled(
         if (changedDuringProbe !== undefined) return finish(changedDuringProbe);
         // A cancellation observed at this handoff must not remove leftovers or report satisfied.
         if (isAborted(options.signal)) {
-          // A probe that could not confirm its tree gone keeps its recovery evidence first.
-          if (!probed.ok && probed.recovery !== undefined) return finish(probed);
+          // Keep the unconfirmed path as recovery while classifying the observed abort as cancellation.
+          if (!probed.ok && probed.recovery !== undefined) {
+            return finish({
+              ...probed,
+              code: "DSH_INSTALL_CANCELLED",
+              message: `DSH_INSTALL_CANCELLED: the install was cancelled; ${probed.message}`,
+            });
+          }
           return finish(refuse("DSH_INSTALL_CANCELLED", "the install was cancelled after the runtime probe"));
         }
         if (probed.ok) {
@@ -891,7 +920,14 @@ export async function ensureInstalled(
       }
 
       const staged = await stageRuntime(home, options);
-      if (!staged.ok) return finish(staged.code === "DSH_INSTALL_HOME_CHANGED" ? reportLease(staged) : staged);
+      if (!staged.ok) {
+        // A recovery candidate whose quarantine marker could not be written cannot be protected
+        // across calls: hold the owner lease so the next attempt is BUSY instead of deleting it or
+        // starting npm, and report the lease beside the recovery path.
+        const unmarked = (staged.recovery ?? []).filter((path) => !existsSync(join(path, UNCONFIRMED_MARKER)));
+        if (unmarked.length > 0) return { ...staged, cleanup: [...(staged.cleanup ?? []), lockPath] };
+        return finish(staged.code === "DSH_INSTALL_HOME_CHANGED" ? reportLease(staged) : staged);
+      }
 
       // A swapped home is refused before the publication renames; both unresolved paths are reported and
       // the stale spelling is never touched.
