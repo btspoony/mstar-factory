@@ -441,8 +441,9 @@ export async function runServeToExit(
 /**
  * Writes `<dshHome>/runtime/node_modules/@deepseek-ai/dsh/lib/bin.js`: `--version` prints
  * `DSH_PIN.version`, `--dump-config` exits `dumpExit`, and `hang` starts a same-group child and
- * ignores SIGTERM on both, publishing `<leader> <child>` on stderr and — when `FAKE_PID_FILE` is
- * set — in that file before hanging.
+ * ignores SIGTERM on both, publishing `<leader> <child>` on stderr and — best effort, when
+ * `FAKE_PID_FILE` is set — in that file before hanging. A failed file publication is swallowed, so
+ * a broken readiness path still leaves both processes alive for the test to reclaim.
  */
 export function writeFakeRuntime(
   dshHome: string,
@@ -458,7 +459,7 @@ export function writeFakeRuntime(
     "  const line = `${process.pid} ${String(child.pid)}\\n`;",
     "  process.stderr.write(line);",
     "  const pidFile = process.env.FAKE_PID_FILE;",
-    '  if (pidFile !== undefined) require("node:fs").writeFileSync(pidFile, line);',
+    '  try { if (pidFile !== undefined) require("node:fs").writeFileSync(pidFile, line); } catch {}',
     ...hold,
   ];
   const dump = behaviour.hang === true ? hang : [`  process.exit(${behaviour.dumpExit});`];

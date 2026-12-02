@@ -65,7 +65,8 @@ function managedHome(root: string, stateDir: string): ManagedHome {
 
 /**
  * The leader and same-group child pids the hanging fake publishes once the child exists. A missing,
- * empty or non-positive pair never satisfies the proof: the wait fails after its bound instead.
+ * empty, unreadable or non-positive pair never satisfies the proof: the wait retries only within its
+ * bound and then throws, so the caller's readiness failure retains that error.
  */
 async function publishedPids(path: string): Promise<{ readonly leader: number; readonly child: number }> {
   const deadline = Date.now() + 2_000;
@@ -73,8 +74,8 @@ async function publishedPids(path: string): Promise<{ readonly leader: number; r
     let content: string | undefined;
     try {
       content = readFileSync(path, "utf8");
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    } catch {
+      // Not published yet (missing, or a path that can never hold the file); the bound decides.
     }
     if (content !== undefined) {
       const fields = content.trim().split(/\s+/);
@@ -92,6 +93,29 @@ async function publishedPids(path: string): Promise<{ readonly leader: number; r
     }
     if (Date.now() >= deadline) throw new Error(`the fake runtime published no usable pids at ${path}`);
     await new Promise((settle) => setTimeout(settle, 20));
+  }
+}
+
+/**
+ * Waits for fake readiness; on failure, aborts and joins the supervised run before the original
+ * readiness error escapes. The run's own rejection is observed here, so neither an unsettled run
+ * nor an unhandled rejection can outlive the failure path.
+ */
+async function awaitReadiness(
+  run: Promise<unknown>,
+  path: string,
+  cancel?: AbortController,
+): Promise<{ readonly leader: number; readonly child: number }> {
+  try {
+    return await publishedPids(path);
+  } catch (error) {
+    cancel?.abort();
+    try {
+      await run;
+    } catch {
+      // The readiness failure is the one that escapes; the run's rejection is already observed.
+    }
+    throw error;
   }
 }
 
@@ -267,7 +291,7 @@ describe("startup", () => {
         deadlineMs: 1_000,
         env: { FAKE_PID_FILE: timeoutPids },
       });
-      const timedOutPids = await publishedPids(timeoutPids);
+      const timedOutPids = await awaitReadiness(timeoutRun, timeoutPids);
       const timedOut = await timeoutRun;
       expect(Date.now() - started).toBeLessThan(3_000);
       expect(timedOut.ok).toBe(false);
@@ -286,20 +310,63 @@ describe("startup", () => {
         { args: ["--dump-config"], deadlineMs: 60_000, env: { FAKE_PID_FILE: cancelPidsPath } },
         controller.signal,
       );
-      try {
-        const cancelledPids = await publishedPids(cancelPidsPath);
-        controller.abort();
-        const cancelled = await cancelRun;
-        expect(cancelled.ok).toBe(false);
-        if (cancelled.ok) return;
-        expect(cancelled.code).toBe("CANCELLED");
-        expect(cancelled.stderr).toContain(`${cancelledPids.leader} ${cancelledPids.child}`);
-        expect(await awaitTreeGone(cancelledPids.leader, { timeoutMs: 2_000 })).toBe("gone");
-        expect(await pidGone(cancelledPids.child)).toBe(true);
-      } finally {
-        // A readiness failure must still not leave the 60 s run alive after the test.
-        controller.abort();
-      }
+      const cancelledPids = await awaitReadiness(cancelRun, cancelPidsPath, controller);
+      controller.abort();
+      const cancelled = await cancelRun;
+      expect(cancelled.ok).toBe(false);
+      if (cancelled.ok) return;
+      expect(cancelled.code).toBe("CANCELLED");
+      expect(cancelled.stderr).toContain(`${cancelledPids.leader} ${cancelledPids.child}`);
+      expect(await awaitTreeGone(cancelledPids.leader, { timeoutMs: 2_000 })).toBe("gone");
+      expect(await pidGone(cancelledPids.child)).toBe(true);
+    } finally {
+      home.close();
+    }
+  });
+
+  it("settles the run when the fake's readiness never arrives", async () => {
+    const repo = makeRepo();
+    temp = repo;
+    const home = managedHome(repo.root, repo.stateDir);
+    try {
+      writeFakeRuntime(home.identity.path, { dumpExit: 0, hang: true });
+      const runner = createRunner({ home, executable: runtimeExecutable(home) });
+      // A directory at the pid path makes the fake's publication fail permanently; the fake keeps
+      // both processes alive, so only the helper's abort-and-join can settle the run.
+      const brokenPids = join(home.identity.path, "fake-pids-broken");
+      mkdirSync(brokenPids);
+      const controller = new AbortController();
+      const run = runner.run(
+        { args: ["--dump-config"], deadlineMs: 60_000, env: { FAKE_PID_FILE: brokenPids } },
+        controller.signal,
+      );
+      const order: string[] = [];
+      const observed = run.then((outcome) => {
+        order.push("settled");
+        return outcome;
+      });
+
+      const failure = await awaitReadiness(observed, brokenPids, controller).then(
+        () => undefined,
+        (error: unknown) => error,
+      );
+      order.push("rejected");
+
+      // The original readiness failure escapes, and only after the supervised run settled.
+      expect(failure).toBeInstanceOf(Error);
+      expect((failure as Error).message).toContain("no usable pids");
+      expect(order).toEqual(["settled", "rejected"]);
+
+      const settled = await observed;
+      expect(settled.ok).toBe(false);
+      if (settled.ok) return;
+      expect(settled.code).toBe("CANCELLED");
+      // The fake's stderr still names the processes it started before the run settled.
+      const [leader, child] = settled.stderr.trim().split(/\s+/).map(Number);
+      expect(Number.isInteger(leader) && (leader ?? 0) > 0).toBe(true);
+      expect(Number.isInteger(child) && (child ?? 0) > 0).toBe(true);
+      expect(await awaitTreeGone(leader!, { timeoutMs: 2_000 })).toBe("gone");
+      expect(await pidGone(child!)).toBe(true);
     } finally {
       home.close();
     }
