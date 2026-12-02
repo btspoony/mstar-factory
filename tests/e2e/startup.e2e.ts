@@ -928,23 +928,29 @@ describe("startup", () => {
     if (leaderPid === undefined) throw new Error("stand-in leader did not spawn");
     let child: number | undefined;
     try {
-      // The readiness marker never appears: the bounded wait fails while the group is live.
-      const failure = await waitForFile(marker, 400).then(
-        () => undefined,
-        (cause: unknown) => cause as Error,
-      );
-      expect(failure?.message).toContain("within 400 ms");
-      expect(() => process.kill(leaderPid, 0)).not.toThrow();
-      await waitForFile(pids, 2_000);
-      child = readTree(pids)?.child;
-      expect(child).toBeDefined();
-      expect(() => process.kill(child!, 0)).not.toThrow();
+      try {
+        // The readiness marker never appears: the bounded wait fails while the group is live.
+        const failure = await waitForFile(marker, 400).then(
+          () => undefined,
+          (cause: unknown) => cause as Error,
+        );
+        expect(failure?.message).toContain("within 400 ms");
+        expect(() => process.kill(leaderPid, 0)).not.toThrow();
+        // The child is observed independently, only for the post-cleanup assertion.
+        await waitForFile(pids, 2_000);
+        child = readTree(pids)?.child;
+        expect(child).toBeDefined();
+        expect(() => process.kill(child!, 0)).not.toThrow();
+      } finally {
+        // Only the known leader pid: the negative-leader group signal must reap the child itself.
+        await reclaimDetached(leaderPid);
+      }
+      expect(await pidGone(leaderPid)).toBe(true);
+      expect(await pidGone(child!)).toBe(true);
     } finally {
-      // Registered from the leader pid alone, before any marker could be trusted.
-      await reclaimDetached(leaderPid, child);
+      // Failure hygiene: if group-only reclaim was broken, do not leak the observed child.
+      await reclaimDetached(leaderPid, child).catch(() => undefined);
     }
-    expect(await pidGone(leaderPid)).toBe(true);
-    expect(await pidGone(child!)).toBe(true);
   });
 
   it("fails an unusable TMPDIR through DSH_ASSERT_FAILED with no lease DB, token or listener", async () => {
