@@ -496,8 +496,19 @@ export async function ensureInstalled(
     // The lease covers preflight, staging, publication and cleanup, and is released only by its owner.
     const lock = acquireLock(homePath);
     if (!lock.ok) return lock;
+    const lockPath = join(homePath, INSTALL_LOCK);
+    // A handled home change strands the lease in a home this call can no longer reach; report the path
+    // instead of traversing the stale or replacement directory to remove it.
+    const reportLease = (refusal: InstallRefusal): InstallRefusal => ({
+      ...refusal,
+      cleanup: [...(refusal.cleanup ?? []), lockPath],
+    });
+    const verifyHeld = (): InstallRefusal | undefined => {
+      const refusal = verify();
+      return refusal === undefined ? undefined : reportLease(refusal);
+    };
     try {
-      const changedAfterLock = verify();
+      const changedAfterLock = verifyHeld();
       if (changedAfterLock !== undefined) return changedAfterLock;
 
       // Two levels: the runtime root belongs to the Hub inside the home, and the executable to runtime/.
@@ -525,7 +536,7 @@ export async function ensureInstalled(
       if (existsSync(executable)) {
         const probed = await probeVersion(home, runtimeDir, executable, collectTree, options.installDeadlineMs);
         // After any completed probe, a replaced home must not continue into staging or report satisfied.
-        const changedDuringProbe = verify();
+        const changedDuringProbe = verifyHeld();
         if (changedDuringProbe !== undefined) return changedDuringProbe;
         if (probed.ok) {
           // The active runtime matches the pin, so an old copy is disposable; report what stays.
@@ -556,11 +567,11 @@ export async function ensureInstalled(
       }
 
       const staged = await stageRuntime(home, options);
-      if (!staged.ok) return staged;
+      if (!staged.ok) return staged.code === "DSH_INSTALL_HOME_CHANGED" ? reportLease(staged) : staged;
 
       // A swapped home is refused before the publication renames; the staging tree is left for the
       // next install's residue pass rather than removed from a path another home now owns.
-      const changedAfterStaging = verify();
+      const changedAfterStaging = verifyHeld();
       if (changedAfterStaging !== undefined) return changedAfterStaging;
 
       const oldDir = join(homePath, `${OLD_PREFIX}${process.pid}`);
@@ -603,7 +614,7 @@ export async function ensureInstalled(
       // The published runtime is usable even when removing this call's old copy fails.
       const cleanupAfterPublish = previous ? cleanup(oldDir) : [];
 
-      const changedAfterPublish = verify();
+      const changedAfterPublish = verifyHeld();
       if (changedAfterPublish !== undefined) return changedAfterPublish;
 
       return {
@@ -613,7 +624,8 @@ export async function ensureInstalled(
         ...(cleanupAfterPublish.length === 0 ? {} : { cleanup: cleanupAfterPublish }),
       };
     } finally {
-      releaseLock(homePath, lock.token);
+      // A stale or replacement path is never traversed; the lease is reported in the refusal instead.
+      if (verify() === undefined) releaseLock(homePath, lock.token);
     }
   } catch (error) {
     return refuse("DSH_INSTALL_FAILED", redact(error instanceof Error ? error.message : String(error)));

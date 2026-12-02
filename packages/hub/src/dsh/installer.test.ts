@@ -178,6 +178,15 @@ function stagingDirOf(argv: readonly string[]): string {
   return staging;
 }
 
+/** `Promise.withResolvers` is es2024; the workspace targets es2023. */
+function deferred<T>(): { readonly promise: Promise<T>; readonly resolve: (value: T) => void } {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((settle) => {
+    resolve = settle;
+  });
+  return { promise, resolve };
+}
+
 function writeStagedPackage(staging: string, version: string = DSH_PIN.version): void {
   const packageDir = join(staging, "node_modules", DSH_PACKAGE);
   mkdirSync(join(packageDir, "lib"), { recursive: true });
@@ -914,6 +923,40 @@ describe("ensureInstalled", () => {
     expect(runs).toBe(0);
   });
 
+  it("holds the lease across npm and publication so an overlapping install is busy", async () => {
+    const dir = managedHome().identity.path;
+    const staging = join(dir, `${STAGING_PREFIX}${process.pid}`);
+    const gate = deferred<void>();
+    const entered = deferred<void>();
+    const run: InstallRun = async (argv) => {
+      writeStagedPackage(stagingDirOf(argv));
+      entered.resolve();
+      await gate.promise;
+      return runResult();
+    };
+
+    const running = ensureInstalled(managedHome(), { run });
+    await entered.promise;
+    const candidate = readdirSync(staging).sort();
+    expect(existsSync(join(dir, INSTALL_LOCK))).toBe(true);
+
+    const busy = await ensureInstalled(managedHome(), {
+      run: async () => {
+        throw new Error("npm must not run");
+      },
+    });
+    gate.resolve();
+
+    expect(readdirSync(staging).sort()).toEqual(candidate);
+    expect(busy.ok).toBe(false);
+    if (!busy.ok) expect(busy.code).toBe("DSH_INSTALL_BUSY");
+
+    const first = await running;
+    expect(first.ok).toBe(true);
+    if (first.ok) expect(first.status).toBe("installed");
+    expect(stagingResidue()).toEqual([]);
+  });
+
   it("returns satisfied without starting npm when the published runtime prints the pin", async () => {
     writeStagedPackage(runtimePath());
     const run: InstallRun = async () => {
@@ -1342,6 +1385,54 @@ describe("ensureInstalled", () => {
     if (result.ok) return;
     expect(result.code).toBe("DSH_INSTALL_HOME_CHANGED");
     expect(readdirSync(dir)).toEqual([]);
+  });
+
+  it("reports the stranded owner lease after a handled home change and permits retry once the operator removes it", async () => {
+    const dir = managedHome().identity.path;
+    const away = join(base, "away-lock");
+    const lease = join(dir, INSTALL_LOCK);
+    const run: InstallRun = async () => {
+      throw new Error("npm must not run");
+    };
+    writeStagedPackage(runtimePath());
+    writeFileSync(
+      join(runtimePath(), "node_modules", DSH_PACKAGE, "lib", "bin.js"),
+      `const fs = require("node:fs");\n` +
+        `fs.renameSync(${JSON.stringify(dir)}, ${JSON.stringify(away)});\n` +
+        `fs.mkdirSync(${JSON.stringify(dir)});\n` +
+        `process.stdout.write(${JSON.stringify(DSH_PIN.version)});\n`,
+    );
+
+    const first = await ensureInstalled(managedHome(), { run });
+
+    expect(first.ok).toBe(false);
+    if (first.ok) return;
+    expect(first.code).toBe("DSH_INSTALL_HOME_CHANGED");
+    expect(first.cleanup).toEqual([lease]);
+
+    // Recovery boundary: restore the original home; the stranded owner lease blocks the retry.
+    rmSync(dir, { recursive: true, force: true });
+    renameSync(away, dir);
+    expect(existsSync(lease)).toBe(true);
+    writeFileSync(
+      join(dir, RUNTIME_DIR, "node_modules", DSH_PACKAGE, "lib", "bin.js"),
+      `process.stdout.write(${JSON.stringify(DSH_PIN.version)});\n`,
+    );
+
+    const busy = await ensureInstalled(managedHome(), { run });
+
+    expect(busy.ok).toBe(false);
+    if (busy.ok) return;
+    expect(busy.code).toBe("DSH_INSTALL_BUSY");
+    expect(busy.message).toContain(lease);
+
+    // The operator removes the stranded lease; a retry now succeeds.
+    rmSync(lease);
+    const retry = await ensureInstalled(managedHome(), { run });
+
+    expect(retry.ok).toBe(true);
+    if (!retry.ok) return;
+    expect(retry.status).toBe("satisfied");
   });
 
   it("preserves the credentials bytes, mode and inode and the profiles tree across an install", async () => {
