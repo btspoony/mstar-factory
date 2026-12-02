@@ -34,7 +34,7 @@ The guard accepts an explicit dsh executable and an isolated `DSH_HOME`, then va
 
 1. **Separate the account home from process environment.** Use `os.userInfo().homedir` for the stable account identity. `HOME` is process-local and can move the refusal boundary. Keep the one deliberate lock-root write under the account home explicit and redirectable through an absolute `MSTAR_LOCK_DIR`.
 2. **Canonicalize once, then reuse the result.** Evidence validation, locking, marker writes, cleanup and reporting must use the same resolved directory. Refuse relative paths, parent components, final symlinks and existing entries that cannot resolve before any mutation.
-3. **Approve a filesystem tuple, not a pathname.** A console home is approved by canonical path, device, inode and creation time (`birthtimeMs`), all read-only. Recheck the tuple before copy and before generated writes: a same-inode rename can otherwise move the approved directory while the old pathname becomes an alias, and a filesystem that reuses a freed inode still hands its replacement a later creation time. Never write a marker into the home to prove approval — the write can be redirected by the very replacement it is meant to detect, replaces unrelated files, and collides with concurrent runs.
+3. **Bind writes to the approved object, not to its pathname.** Approve a home by canonical path and directory identity, then open it once and hold the descriptor for the whole run: a held directory cannot be freed, so no replacement can inherit its device and inode, and no timestamp is part of the guarantee. Make every guard-owned write from a child whose cwd is that directory, and have it re-open `.` and refuse unless it is the approved object: a rename that keeps the inode is followed into the same directory, a replacement at the pathname is `HOME_CHANGED`. Serialize the copy with an exclusive owner lock (a second run is `HOME_BUSY`) and sync idempotently — leave identical entries alone, and refuse differing or unrelated destination content instead of overwriting or deleting it.
 4. **Own named artifacts only.** Evidence reset removes the declared output names and nothing else. An incompatible owned entry type is a refusal, not a cleanup opportunity.
 5. **Validate before consuming.** Parse and baseline-check the exact candidate bytes before moving the evidence pair or replacing `snapshots/`. Publication must not reread unvalidated bytes after the gate.
 6. **Supervise process trees and fail closed on incomplete output.** Bound every probe and stage, terminate the process group, await exit and verify the group. If stdio must be force-closed, mark the output incomplete and reject it; never approve a valid prefix.
@@ -63,14 +63,11 @@ const report = JSON.stringify(redact(JSON.stringify(value)));
 ### After
 
 ```ts
-const current = homeIdentity(dshHome);
-if (
-  current.path !== approved.path ||
-  current.dev !== approved.dev ||
-  current.ino !== approved.ino ||
-  current.birthtimeMs !== approved.birthtimeMs
-) {
-  throw new TargetInvalidError("HOME_CHANGED");
+const home = openHome(approved); // the fd pins the approved directory for the whole run
+try {
+  await materializeConsoleProfile(home); // child cwd = home; re-opens `.` and verifies it
+} finally {
+  home.close();
 }
 const result = await productionRun(...);
 if (result.outputForced) throw new DshRunError("BAD_OUTPUT", "output closed before EOF");

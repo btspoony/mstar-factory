@@ -11,8 +11,10 @@ import {
   dumpArgs,
   loadGeneration,
   materializeConsoleProfile,
+  openHome,
   SnapshotGenerationError,
   TargetInvalidError,
+  type HomeHandle,
   type HomeIdentity,
   type SnapshotGeneration,
 } from "./snapshot.ts";
@@ -52,6 +54,8 @@ export interface GuardReport {
 export interface GuardOptions {
   readonly profiles?: readonly ProfileId[];
   readonly run?: RunDsh;
+  /** Opens the approved directory; the seam a test uses to observe the handle lifetime. */
+  readonly open?: (approved: HomeIdentity) => HomeHandle;
 }
 
 export interface RunTimeouts {
@@ -170,13 +174,35 @@ export function productionRun(target: DshTarget, timeouts: RunTimeouts = RUN_TIM
  * Step order matters: an invalid target or copy destination, a locked or invalid generation, and an
  * invalid baseline start no process and no copy; a version that is not the complete exact pin runs
  * only `--version`; each profile dump is compared and checked against the one generation loaded here.
+ *
+ * The approved directory is opened and held from before the version stage: while that fd is open
+ * its inode cannot be freed and reused by a replacement, and the console copy is made by a child
+ * whose cwd is that directory. The handle is closed on every return and every throw.
  */
 export async function assertDsh(target: DshTarget, options: GuardOptions = {}): Promise<GuardReport> {
   const requested = options.profiles ?? PROFILE_IDS;
   const checked = checkTarget(target, accountHome, requested);
   if (!checked.ok) return redactReport(failed([checked.violation]));
-  const canonical = checked.target;
 
+  let home: HomeHandle;
+  try {
+    home = (options.open ?? openHome)(checked.approvedHome);
+  } catch (error) {
+    return redactReport(failed([launchViolation("version", error)]));
+  }
+  try {
+    return await assertApproved(requested, checked.target, home, options);
+  } finally {
+    home.close();
+  }
+}
+
+async function assertApproved(
+  requested: readonly ProfileId[],
+  canonical: DshTarget,
+  home: HomeHandle,
+  options: GuardOptions,
+): Promise<GuardReport> {
   let generation: SnapshotGeneration;
   try {
     generation = loadGeneration();
@@ -216,7 +242,7 @@ export async function assertDsh(target: DshTarget, options: GuardOptions = {}): 
     const before = violations.length;
     let descendants: "alive" | "unverified" | undefined;
     try {
-      if (id === "console") await materializeConsoleProfile(canonical.dshHome, checked.approvedHome);
+      if (id === "console") await materializeConsoleProfile(home);
       const result = await run("dump", dumpArgs(id));
       if (typeof result !== "string") descendants = result.descendants;
       const dumped = normalizeDump(typeof result === "string" ? result : result.stdout, canonical.dshHome);
@@ -377,7 +403,7 @@ export function checkTarget(
   return {
     ok: true,
     target: { executable, dshHome, ...(target.node === undefined ? {} : { node: target.node }) },
-    approvedHome: { path: dshHome, dev: homeStats.dev, ino: homeStats.ino, birthtimeMs: homeStats.birthtimeMs },
+    approvedHome: { path: dshHome, dev: homeStats.dev, ino: homeStats.ino },
   };
 }
 

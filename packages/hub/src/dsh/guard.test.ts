@@ -422,7 +422,7 @@ describe("assertDsh", () => {
     expect(existsSync(join(outside, "factory-console"))).toBe(false);
   });
 
-  it("refuses a console copy after the approved home is relocated onto the same inode", async () => {
+  it("follows a relocation of the approved inode and writes into it", async () => {
     const home = directory("dsh-guard-");
     const moved = join(directory("dsh-moved-"), "home");
     const run: RunDsh = async (stage) => {
@@ -436,16 +436,10 @@ describe("assertDsh", () => {
 
     const report = await assertDsh(target({}, home), { profiles: ["console"], run });
 
-    expect(report.violations).toEqual([
-      {
-        kind: "launch",
-        stage: "dump",
-        profile: "console",
-        code: "TARGET_INVALID",
-        message: expect.stringContaining("HOME_CHANGED"),
-      },
-    ]);
-    expect(existsSync(join(moved, "profiles"))).toBe(false);
+    // A rename keeps the inode, so the bound child is still writing into the approved directory.
+    expect(report.ok).toBe(true);
+    expect(report.profiles).toEqual([{ id: "console", ok: true }]);
+    expect(existsSync(join(moved, "profiles", "factory-console", "package.json"))).toBe(true);
   });
 
   it("refuses a console copy after the approved home is replaced", async () => {
@@ -473,12 +467,12 @@ describe("assertDsh", () => {
     expect(existsSync(join(home, "profiles"))).toBe(false);
   });
 
-  it("refuses a replacement that keeps the approved device and inode but not its creation time", async () => {
+  it("refuses a same-device, same-inode, same-creation-time replacement", async () => {
     const home = directory("dsh-guard-");
     const canonicalHome = realpathSync(home);
     const approved = statSync(canonicalHome);
-    // Reads made after the replacement report the tuple a re-created directory carries on a
-    // filesystem that reused the freed inode: same device and inode, later creation time.
+    // Reads made after the replacement report exactly the approved tuple, including its creation
+    // time: the stat comparison alone would accept this directory. Only the held fd can refuse it.
     let replaced = false;
     const run: RunDsh = async (stage) => {
       if (stage === "version") {
@@ -503,7 +497,7 @@ describe("assertDsh", () => {
               : property === "ino"
                 ? approved.ino
                 : property === "birthtimeMs"
-                  ? approved.birthtimeMs + 1
+                  ? approved.birthtimeMs
                   : Reflect.get(target, property, receiver),
         });
       }) as unknown as typeof actual.statSync;
@@ -527,6 +521,47 @@ describe("assertDsh", () => {
       vi.doUnmock("node:fs");
       vi.resetModules();
     }
+  });
+
+  it("closes the approved handle on success and on a failed stage", async () => {
+    const closures: number[] = [];
+    const open = (approved: snapshot.HomeIdentity): snapshot.HomeHandle => {
+      closures.push(0);
+      return {
+        identity: approved,
+        fd: -1,
+        close: () => {
+          closures[closures.length - 1] = (closures[closures.length - 1] ?? 0) + 1;
+        },
+      };
+    };
+
+    const failed = await assertDsh(target(), {
+      profiles: ["headless"],
+      open,
+      run: async () => {
+        throw new DshRunError("EXIT_NONZERO", "EXIT_NONZERO: boom");
+      },
+    });
+    const passed = await assertDsh(target(), { profiles: ["headless"], open, run: fakeRun([]) });
+
+    expect(failed.ok).toBe(false);
+    expect(passed.ok).toBe(true);
+    expect(closures).toEqual([1, 1]);
+  });
+
+  it("reports a home that cannot be pinned as TARGET_INVALID", async () => {
+    const report = await assertDsh(target(), {
+      profiles: ["headless"],
+      run: fakeRun([]),
+      open: () => {
+        throw new snapshot.TargetInvalidError("TARGET_INVALID: HOME_CHANGED: gone");
+      },
+    });
+
+    expect(report.violations).toEqual([
+      { kind: "launch", stage: "version", code: "TARGET_INVALID", message: "TARGET_INVALID: HOME_CHANGED: gone" },
+    ]);
   });
 
   it("reports a failed console copy as TARGET_INVALID while the other profiles still dump", async () => {

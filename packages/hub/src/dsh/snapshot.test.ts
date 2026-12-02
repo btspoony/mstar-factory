@@ -21,6 +21,7 @@ import {
   loadGeneration,
   lockPath,
   lockRoot,
+  openHome,
   publishCandidate,
   publishSnapshots,
   recoverSnapshots,
@@ -1582,41 +1583,116 @@ describe("publishCandidate candidate validation", () => {
 });
 
 describe("materializeConsoleProfile", () => {
-  it("refuses a same-inode root relocated to another canonical path", async () => {
+  /** Approves, pins and closes the home around one materialization, as the guard does. */
+  const materialize = async (home: string): Promise<void> => {
+    const handle = openHome(homeIdentity(home));
+    try {
+      await materializeConsoleProfile(handle);
+    } finally {
+      handle.close();
+    }
+  };
+
+  it("writes into the approved inode after it is relocated to another path", async () => {
     const home = join(base, "home");
     const moved = join(base, "moved-home");
     mkdirSync(home);
-    const approved = homeIdentity(home);
-    renameSync(home, moved);
-    symlinkSync(moved, home);
+    const handle = openHome(homeIdentity(home));
+    try {
+      renameSync(home, moved);
+      symlinkSync(moved, home);
+      await materializeConsoleProfile(handle);
+    } finally {
+      handle.close();
+    }
 
-    await expect(materializeConsoleProfile(home, approved)).rejects.toThrow(/HOME_CHANGED/);
-    expect(existsSync(join(moved, "profiles"))).toBe(false);
+    // A rename keeps the inode, so the bound child still writes into the approved directory.
+    expect(existsSync(join(moved, "profiles", "factory-console", "package.json"))).toBe(true);
   });
 
-  it("refuses a root replaced after approval", async () => {
+  it("refuses a root replaced after the handle was opened", async () => {
     const home = join(base, "home");
     const outside = join(base, "outside");
     mkdirSync(home);
     mkdirSync(outside);
-    const approved = homeIdentity(home);
-    rmSync(home, { recursive: true, force: true });
-    symlinkSync(outside, home);
+    const handle = openHome(homeIdentity(home));
+    try {
+      rmSync(home, { recursive: true, force: true });
+      symlinkSync(outside, home);
+      await expect(materializeConsoleProfile(handle)).rejects.toThrow(/HOME_CHANGED/);
+    } finally {
+      handle.close();
+    }
 
-    await expect(materializeConsoleProfile(home, approved)).rejects.toThrow(/HOME_CHANGED/);
     expect(existsSync(join(outside, "profiles"))).toBe(false);
+  });
+
+  it("refuses a home replaced by a new directory after the handle was opened", async () => {
+    const home = join(base, "home");
+    mkdirSync(home);
+    const handle = openHome(homeIdentity(home));
+    try {
+      rmSync(home, { recursive: true, force: true });
+      mkdirSync(home);
+      await expect(materializeConsoleProfile(handle)).rejects.toThrow(/HOME_CHANGED/);
+    } finally {
+      handle.close();
+    }
+
+    expect(existsSync(join(home, "profiles"))).toBe(false);
+  });
+
+  it("refuses a concurrent materialization with HOME_BUSY and leaves the foreign lock", async () => {
+    const home = join(base, "home");
+    mkdirSync(home);
+    writeFileSync(join(home, ".guard-materialize.lock"), "other-run");
+
+    await expect(materialize(home)).rejects.toThrow(/HOME_BUSY/);
+
+    expect(readFileSync(join(home, ".guard-materialize.lock"), "utf8")).toBe("other-run");
+    expect(existsSync(join(home, "profiles"))).toBe(false);
+  });
+
+  it("refuses conflicting destination content without deleting it", async () => {
+    const home = join(base, "home");
+    const profile = join(home, "profiles", "factory-console");
+    const extra = join(profile, "unrelated.txt");
+    mkdirSync(profile, { recursive: true });
+    writeFileSync(join(profile, "package.json"), "not the fixture\n");
+    writeFileSync(extra, "keep me\n");
+
+    await expect(materialize(home)).rejects.toThrow(/PROFILE_DESTINATION_CONFLICT/);
+
+    expect(readFileSync(join(profile, "package.json"), "utf8")).toBe("not the fixture\n");
+    expect(readFileSync(extra, "utf8")).toBe("keep me\n");
+    // The refused run released its own lock on the way out.
+    expect(existsSync(join(home, ".guard-materialize.lock"))).toBe(false);
   });
 
   it("writes the pin into the copied fixture engines", async () => {
     const home = join(base, "home");
     mkdirSync(home);
 
-    await materializeConsoleProfile(home, homeIdentity(home));
+    await materialize(home);
 
     const document = JSON.parse(readFileSync(join(home, "profiles", "factory-console", "signin", "package.json"), "utf8")) as {
       engines: { dsh: string };
     };
     expect(document.engines.dsh).toBe(DSH_PIN.version);
+  });
+
+  it("syncs the fixture idempotently and leaves no temp or lock behind", async () => {
+    const home = join(base, "home");
+    const signin = join(home, "profiles", "factory-console", "signin");
+    mkdirSync(home);
+
+    await materialize(home);
+    const first = readFileSync(join(signin, "package.json"), "utf8");
+    await materialize(home);
+
+    expect(readFileSync(join(signin, "package.json"), "utf8")).toBe(first);
+    expect(existsSync(join(home, ".guard-materialize.lock"))).toBe(false);
+    expect(readdirSync(signin).filter((name) => name.endsWith(".tmp"))).toEqual([]);
   });
 
   it("refuses a planted package.json.tmp symlink without writing outside", async () => {
@@ -1627,8 +1703,11 @@ describe("materializeConsoleProfile", () => {
     writeFileSync(outside, "safe");
     symlinkSync(outside, join(signin, "package.json.tmp"));
 
-    await expect(materializeConsoleProfile(home, homeIdentity(home))).rejects.toBeInstanceOf(TargetInvalidError);
+    await expect(materialize(home)).rejects.toBeInstanceOf(TargetInvalidError);
+
     expect(readFileSync(outside, "utf8")).toBe("safe");
+    // The refused write owns no entry at that name, so the planted one stays.
+    expect(existsSync(join(signin, "package.json.tmp"))).toBe(true);
   });
 
   it("refuses a profiles symlink outside the home and writes nothing there", async () => {
@@ -1638,7 +1717,7 @@ describe("materializeConsoleProfile", () => {
     mkdirSync(outside);
     symlinkSync(outside, join(home, "profiles"));
 
-    await expect(materializeConsoleProfile(home, homeIdentity(home))).rejects.toBeInstanceOf(TargetInvalidError);
+    await expect(materialize(home)).rejects.toThrow(/PROFILE_DESTINATION_OUTSIDE_HOME/);
     expect(existsSync(join(outside, "factory-console"))).toBe(false);
   });
 });
