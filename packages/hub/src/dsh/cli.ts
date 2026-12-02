@@ -1,5 +1,14 @@
 import { isAbsolute } from "node:path";
+import { resolveStateDir } from "../state-dir.ts";
 import { assertDsh, redactReport, type GuardReport, type GuardViolation } from "./guard.ts";
+import {
+  ManagedHomeError,
+  openManagedHome,
+  resolveManagedHome,
+  type ManagedHome,
+  type ManagedHomeRefusal,
+  type ManagedHomeResolution,
+} from "./managed-home.ts";
 import { PROFILE_IDS, type DshTarget, type ProfileId } from "./pin.ts";
 import { redact } from "./redact.ts";
 
@@ -16,8 +25,21 @@ const USAGE = [
   "  --json               print the GuardReport as one JSON object",
 ].join("\n");
 
+const HOME_USAGE = [
+  "usage: hub dsh home [--state-dir <dir>] [--json]",
+  "       hub dsh home --help",
+  "",
+  "  --state-dir <dir>  absolute Hub state directory; defaults to MSTAR_HUB_STATE_DIR",
+  "  --json             print the opened home identity as one JSON object",
+  "",
+  "  MSTAR_DSH_HOME must be an absolute path to the managed home.",
+].join("\n");
+
 /** The flags this subcommand accepts; any other flag is a usage error, never ignored. */
 const FLAGS: readonly string[] = ["--executable", "--dsh-home", "--node", "--profile", "--json"];
+
+/** The flags `dsh home` accepts; `--state-dir` names the directory the home must not alias. */
+const HOME_FLAGS: readonly string[] = ["--state-dir", "--json"];
 
 interface Parsed {
   readonly positionals: readonly string[];
@@ -57,8 +79,8 @@ function parse(argv: readonly string[]): Parsed | ParseFailure {
   return { positionals, flags };
 }
 
-function usage(out: Output, message?: string): number {
-  out(`${message === undefined ? "" : `${message}\n`}${USAGE}\n`);
+function usage(out: Output, message?: string, text: string = USAGE): number {
+  out(`${message === undefined ? "" : `${message}\n`}${text}\n`);
   return 2;
 }
 
@@ -173,4 +195,84 @@ export async function dshAssertCommand(
   const redacted = redactReport(report);
   out(parsed.flags.has("--json") ? `${JSON.stringify(redacted)}\n` : redact(human(redacted)));
   return redacted.ok ? 0 : 1;
+}
+
+/** The seams a test uses to observe the managed-home lifetime; production is the real resolve/open. */
+export interface DshHomeSeams {
+  readonly resolve?: (value: string | undefined, stateDir: string) => ManagedHomeResolution | ManagedHomeRefusal;
+  readonly open?: (resolved: ManagedHomeResolution) => ManagedHome;
+}
+
+/**
+ * One error object (JSON) or the human message plus its cleanup residues.
+ * `cleanup` is the recovery evidence a failed cleanup left behind, not part of the classification.
+ */
+function homeFailure(
+  out: Output,
+  json: boolean,
+  code: string,
+  message: string,
+  cleanup?: readonly string[],
+): number {
+  const residues = cleanup ?? [];
+  if (json) {
+    out(`${JSON.stringify({ error: { code, message, details: residues.length === 0 ? {} : { cleanup: residues } } })}\n`);
+  } else {
+    out(`${[message, ...residues.map((residue) => `cleanup: ${residue}`)].join("\n")}\n`);
+  }
+  return 1;
+}
+
+/**
+ * `hub dsh home` — resolves and opens the managed production home named by `MSTAR_DSH_HOME`, prints
+ * its pinned identity and closes the descriptor. Resolution is pure, so a refusal answers before any
+ * directory is created or mutated; `0` on success, `1` for a refusal, `2` for a usage error.
+ */
+export async function dshHomeCommand(
+  argv: readonly string[],
+  out: Output,
+  seams: DshHomeSeams = {},
+): Promise<number> {
+  if (argv.length === 1 && argv[0] === "--help") {
+    out(`${HOME_USAGE}\n`);
+    return 0;
+  }
+  const parsed = parse(argv);
+  if (parsed === "missing-value") return usage(out, "error: a flag is missing its value", HOME_USAGE);
+  if (parsed === "duplicate") return usage(out, "error: a flag is repeated; see the usage below", HOME_USAGE);
+  if (parsed.positionals.length > 0) return usage(out, "error: unexpected argument; see the usage below", HOME_USAGE);
+  const flags = parsed.flags;
+  if ([...flags.keys()].some((name) => !HOME_FLAGS.includes(name))) {
+    return usage(out, "error: unknown flag; see the usage below", HOME_USAGE);
+  }
+  const json = flags.has("--json");
+  const flagged = flags.get("--state-dir");
+  // Syntax before any file I/O, as for the root commands: an explicit relative path is usage, not a read.
+  if (flagged !== undefined && flagged !== "" && !isAbsolute(flagged)) {
+    return usage(out, "--state-dir must be an absolute path", HOME_USAGE);
+  }
+
+  // Compared against the home only; `resolveStateDir` validates the path and never creates it.
+  const stateDir = resolveStateDir(flagged || process.env.MSTAR_HUB_STATE_DIR);
+  if (!stateDir.ok) return homeFailure(out, json, stateDir.code, stateDir.message);
+
+  const resolution = (seams.resolve ?? resolveManagedHome)(process.env.MSTAR_DSH_HOME, stateDir.dir);
+  if (!resolution.ok) return homeFailure(out, json, resolution.code, resolution.message);
+
+  let home: ManagedHome;
+  try {
+    home = (seams.open ?? openManagedHome)(resolution);
+  } catch (error) {
+    if (!(error instanceof ManagedHomeError)) throw error;
+    return homeFailure(out, json, error.code, error.message, error.cleanup);
+  }
+  try {
+    home.close();
+  } catch (error) {
+    // Success is printed only once the pin is released; a failed close is one classified failure.
+    const cause = error instanceof Error ? error.message : String(error);
+    return homeFailure(out, json, "DSH_HOME_UNWRITABLE", `DSH_HOME_UNWRITABLE: ${home.identity.path}: ${cause}`);
+  }
+  out(json ? `${JSON.stringify(home.identity)}\n` : `dsh home ${home.identity.path}\n`);
+  return 0;
 }

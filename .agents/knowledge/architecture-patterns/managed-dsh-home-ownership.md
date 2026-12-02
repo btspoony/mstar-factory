@@ -32,7 +32,7 @@ A composition guard can use a fresh isolated home for one assertion. A productio
 
 ## Guidance
 
-1. **Separate validation and production lifetimes.** The guard continues to refuse the real account home, canonical `~/.dsh` and the filesystem root for validation. Startup selects a fresh validation home. The managed production home is a distinct contract created by the Hub from an explicit absolute `MSTAR_DSH_HOME`; it may live under the application data directory, but it cannot be the account home itself or the default dsh home.
+1. **Separate validation and production lifetimes.** The guard continues to refuse the real account home, canonical `~/.dsh` and the filesystem root for validation, and takes a caller-supplied, already created `--dsh-home`. The managed production home is a distinct contract: `hub dsh home` resolves `MSTAR_DSH_HOME` (an explicit absolute path), opens the marked home, prints its pinned identity and closes the descriptor. It may live under the application data directory, but it cannot be the account home itself or the default dsh home.
 2. **Record identity and ownership together.** Resolution returns the canonical path, the directory device/inode when it exists, and one exact ownership observation: `absent`, `empty` or `marked`. Opening revalidates that same observation. A marker that disappears, changes bytes or appears after an empty resolution is an ownership conflict, not adoption evidence.
 3. **Use filesystem identity for forbidden boundaries.** String equality is insufficient on case-folding filesystems that preserve caller spelling. Compare the account home by exact identity, and the default dsh home by identity plus ancestry. When the default home is absent, establish case folding through the existing account home before comparing the first relative segment to `.dsh`; never lowercase the whole path.
 4. **Pin creation before publishing the name.** For an absent home, create a unique staging directory, open it to pin its inode, then rename it to the canonical path. Construct the approved identity from the pinned descriptor and final path, and verify the final path before chmod or marker work. A final-path `lstat` after `mkdir` cannot prove that this call created the directory.
@@ -67,6 +67,7 @@ const identity = homeIdentity(home); // follows a replacement and loses creation
 
 ```ts
 const resolution = resolveManagedHome(value, stateDir); // identity + ownership observation
+if (!resolution.ok) throw new Error(resolution.message); // DSH_HOME_* refusal, before any mutation
 const home = openManagedHome(resolution);              // pinned staging/existing fd + verified path
 try {
   // installer and runner consume the same held identity

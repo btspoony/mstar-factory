@@ -254,7 +254,7 @@ export function resolveManagedHome(
 export class ManagedHomeError extends Error {
   // A field, not a parameter property: `node cli.ts` imports this graph under strip-only type stripping.
   readonly code: ManagedHomeCode;
-  /** Cleanup failures and the paths they left behind, when a failure handler could not finish. */
+  /** Cleanup failures and the residue each left behind, when a failure handler could not finish. */
   readonly cleanup?: readonly string[];
 
   constructor(code: ManagedHomeCode, message: string, cleanup?: readonly string[]) {
@@ -385,7 +385,7 @@ function createHome(path: string, seams: ManagedHomeSeams): { readonly identity:
     (seams.rename ?? renameSync)(staging, path);
   } catch (error) {
     const notes: string[] = [];
-    cleanupStep(notes, () => pinned.close(), path);
+    cleanupStep(notes, () => pinned.close(), `${path} (held descriptor)`);
     cleanupStep(notes, () => removePath(staging, seams, { recursive: true, force: true }), staging);
     const code = codeOf(error);
     const classified = code === "EEXIST" || code === "ENOTEMPTY" || code === "ENOTDIR" ? changed(path) : unwritable(path, error);
@@ -483,7 +483,7 @@ export function openManagedHome(resolved: ManagedHomeResolution, seams: ManagedH
     if (stats.dev !== approved.dev || stats.ino !== approved.ino) throw changed(path);
   } catch (error) {
     const notes: string[] = [];
-    cleanupStep(notes, () => handle.close(), path);
+    cleanupStep(notes, () => handle.close(), `${path} (held descriptor)`);
     const classified =
       error instanceof ManagedHomeError ? error : error instanceof TargetInvalidError ? changed(path) : unwritable(path, error);
     throw withCleanup(classified, notes);
