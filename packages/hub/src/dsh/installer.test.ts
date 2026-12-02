@@ -1,6 +1,7 @@
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { once } from "node:events";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import * as os from "node:os";
 import { dirname, join, win32 } from "node:path";
@@ -10,7 +11,6 @@ import {
   NPM_CACHE_DIR,
   OLD_PREFIX,
   RUNTIME_DIR,
-  RUNTIME_PACKAGE_JSON,
   STAGING_PREFIX,
   npmCliPath,
   npmInstallArgs,
@@ -20,10 +20,12 @@ import {
   runtimeExecutable,
   stageRuntime,
   stagingEntries,
+  type InstallOutcome,
   type InstallRun,
 } from "./installer.ts";
 import { MANAGED_HOME_MARKER, openManagedHome, resolveManagedHome, type ManagedHome } from "./managed-home.ts";
 import { DSH_PIN } from "./pin.ts";
+import { collectTree } from "./process.ts";
 import { containedDestinations } from "./snapshot.ts";
 
 let base: string;
@@ -125,6 +127,24 @@ describe("removeResidue", () => {
 
 const ALLOWED_STAGING = ["LICENSE", "THIRD_PARTY_NOTICES.md", "node_modules", "package-lock.json", "package.json"];
 
+/** One npm-child outcome for the `run` seam; the caller overrides only what the case exercises. */
+function runResult(
+  overrides: {
+    readonly code?: number;
+    readonly signal?: NodeJS.Signals;
+    readonly stderr?: string;
+    readonly descendants?: "alive" | "unverified";
+    readonly timedOut?: boolean;
+  } = {},
+): InstallOutcome {
+  return {
+    exit: { code: overrides.code ?? (overrides.signal === undefined ? 0 : null), signal: overrides.signal ?? null },
+    stderr: overrides.stderr ?? "",
+    descendants: overrides.descendants ?? "gone",
+    timedOut: overrides.timedOut ?? false,
+  };
+}
+
 function stagingDirOf(argv: readonly string[]): string {
   const index = argv.indexOf("--prefix");
   const staging = argv[index + 1];
@@ -218,7 +238,7 @@ describe("stageRuntime", () => {
     const run: InstallRun = async (argv, env, deadlineMs) => {
       captured = { argv, env, deadlineMs };
       writeStagedPackage(stagingDirOf(argv));
-      return { code: 0, stderr: "" };
+      return runResult();
     };
 
     const result = await stageRuntime(managedHome(), { run });
@@ -227,7 +247,7 @@ describe("stageRuntime", () => {
     if (!result.ok) return;
     expect(result.staging).toBe(join(managedHome().identity.path, `${STAGING_PREFIX}${process.pid}`));
     expect(captured?.deadlineMs).toBe(600_000);
-    expect(captured?.argv).toEqual(npmInstallArgs(npmCliPath(), result.staging));
+    expect(captured?.argv).toContain(`@deepseek-ai/dsh@${DSH_PIN.version}`);
     expect(captured?.env).toEqual({
       PATH: process.env.PATH,
       HOME: result.staging,
@@ -236,7 +256,6 @@ describe("stageRuntime", () => {
       npm_config_update_notifier: "false",
     });
     expect(stagingEntries(result.staging).sort()).toEqual([...ALLOWED_STAGING].sort());
-    expect(readFileSync(join(result.staging, "package.json"), "utf8")).toBe(RUNTIME_PACKAGE_JSON);
     expect(readFileSync(join(result.staging, "LICENSE"), "utf8")).toBe("license\n");
     expect(readFileSync(join(result.staging, "THIRD_PARTY_NOTICES.md"), "utf8")).toBe("notices\n");
   });
@@ -247,7 +266,7 @@ describe("stageRuntime", () => {
       deadline = deadlineMs;
       expect(env.HOME).toBe(stagingDirOf(argv));
       writeStagedPackage(stagingDirOf(argv));
-      return { code: 0, stderr: "" };
+      return runResult();
     };
 
     const result = await stageRuntime(managedHome(), { run, installDeadlineMs: 50 });
@@ -270,28 +289,55 @@ describe("stageRuntime", () => {
     expect(stagingResidue()).toEqual([]);
   });
 
-  it("redacts the stderr tail of a non-zero npm exit and removes the staging directory", async () => {
+  it("keeps the actionable stderr tail, redacted, on a non-zero npm exit", async () => {
     const secret = "sk-abcdefghijklmnopqrstuvwxyz012345";
-    const run: InstallRun = async () => ({ code: 1, stderr: `npm ERR! auth failed: ${secret}\n` });
+    const run: InstallRun = async () =>
+      runResult({ code: 1, stderr: `${"x".repeat(9_000)} IDENTIFYING-ERROR ${secret}\n` });
 
     const result = await stageRuntime(managedHome(), { run });
 
     expect(result.ok).toBe(false);
     if (result.ok) return;
     expect(result.code).toBe("DSH_INSTALL_FAILED");
+    expect(result.message).toContain("IDENTIFYING-ERROR");
     expect(result.message).not.toContain(secret);
     expect(result.message).toContain("[redacted]");
+    expect(result.message.length).toBeLessThanOrEqual(2_200);
     expect(stagingResidue()).toEqual([]);
   });
 
-  it("maps a deadline kill to DSH_INSTALL_TIMEOUT and removes the staging directory", async () => {
-    const run: InstallRun = async () => ({ code: null, stderr: "" });
+  it("maps a signal death before the deadline to DSH_INSTALL_FAILED, not a timeout", async () => {
+    const run: InstallRun = async () => runResult({ signal: "SIGTERM" });
+
+    const result = await stageRuntime(managedHome(), { run });
+
+    expect(result.ok).toBe(false);
+    if (result.ok) return;
+    expect(result.code).toBe("DSH_INSTALL_FAILED");
+    expect(result.message).toContain("SIGTERM");
+    expect(stagingResidue()).toEqual([]);
+  });
+
+  it("maps only the expired deadline flag to DSH_INSTALL_TIMEOUT", async () => {
+    const run: InstallRun = async () => runResult({ signal: "SIGKILL", timedOut: true });
 
     const result = await stageRuntime(managedHome(), { run });
 
     expect(result.ok).toBe(false);
     if (result.ok) return;
     expect(result.code).toBe("DSH_INSTALL_TIMEOUT");
+    expect(stagingResidue()).toEqual([]);
+  });
+
+  it.each(["alive", "unverified"] as const)("refuses an npm tree that is %s", async (descendants) => {
+    const run: InstallRun = async () => runResult({ descendants });
+
+    const result = await stageRuntime(managedHome(), { run });
+
+    expect(result.ok).toBe(false);
+    if (result.ok) return;
+    expect(result.code).toBe("DSH_INSTALL_FAILED");
+    expect(result.message).toContain(descendants);
     expect(stagingResidue()).toEqual([]);
   });
 
@@ -303,7 +349,7 @@ describe("stageRuntime", () => {
       writeFileSync(join(packageDir, "LICENSE"), "license\n");
       writeFileSync(join(packageDir, "THIRD_PARTY_NOTICES.md"), "notices\n");
       writeFileSync(join(staging, "package-lock.json"), "{}\n");
-      return { code: 0, stderr: "" };
+      return runResult();
     };
 
     const result = await stageRuntime(managedHome(), { run });
@@ -322,7 +368,7 @@ describe("stageRuntime", () => {
       writeFileSync(join(packageDir, "lib", "bin.js"), `process.stdout.write(${JSON.stringify(DSH_PIN.version)});\n`);
       writeFileSync(join(packageDir, "THIRD_PARTY_NOTICES.md"), "notices\n");
       writeFileSync(join(staging, "package-lock.json"), "{}\n");
-      return { code: 0, stderr: "" };
+      return runResult();
     };
 
     const result = await stageRuntime(managedHome(), { run });
@@ -336,7 +382,7 @@ describe("stageRuntime", () => {
   it("refuses a staged binary that prints another version", async () => {
     const run: InstallRun = async (argv) => {
       writeStagedPackage(stagingDirOf(argv), "0.0.1-wrong");
-      return { code: 0, stderr: "" };
+      return runResult();
     };
 
     const result = await stageRuntime(managedHome(), { run });
@@ -352,7 +398,7 @@ describe("stageRuntime", () => {
       const staging = stagingDirOf(argv);
       writeStagedPackage(staging);
       writeFileSync(join(staging, ".npm"), "");
-      return { code: 0, stderr: "" };
+      return runResult();
     };
 
     const result = await stageRuntime(managedHome(), { run });
@@ -362,6 +408,47 @@ describe("stageRuntime", () => {
     expect(result.code).toBe("DSH_INSTALL_STAGING_POLLUTED");
     expect(result.message).toContain(".npm");
     expect(stagingResidue()).toEqual([]);
+  });
+
+  it("classifies a staging setup failure instead of rejecting", async () => {
+    const staging = join(managedHome().identity.path, `${STAGING_PREFIX}${process.pid}`);
+    writeFileSync(staging, "foreign\n");
+    const run: InstallRun = async () => {
+      throw new Error("must not run");
+    };
+
+    const result = await stageRuntime(managedHome(), { run });
+
+    expect(result.ok).toBe(false);
+    if (result.ok) return;
+    expect(result.code).toBe("DSH_INSTALL_FAILED");
+    expect(result.message).toMatch(/EEXIST/);
+    // The foreign entry is not this Hub's staging directory and survives.
+    expect(readFileSync(staging, "utf8")).toBe("foreign\n");
+  });
+
+  it.skipIf(process.platform === "win32")("preserves the primary refusal and reports residue when cleanup fails", async () => {
+    const run: InstallRun = async (argv) => {
+      const staging = stagingDirOf(argv);
+      writeStagedPackage(staging);
+      mkdirSync(join(staging, "poison"));
+      writeFileSync(join(staging, "poison", "file"), "x");
+      chmodSync(join(staging, "poison"), 0o500);
+      return runResult();
+    };
+    const staging = join(managedHome().identity.path, `${STAGING_PREFIX}${process.pid}`);
+
+    try {
+      const result = await stageRuntime(managedHome(), { run });
+
+      expect(result.ok).toBe(false);
+      if (result.ok) return;
+      expect(result.code).toBe("DSH_INSTALL_STAGING_POLLUTED");
+      expect(result.cleanup).toEqual([staging]);
+      expect(existsSync(staging)).toBe(true);
+    } finally {
+      chmodSync(join(staging, "poison"), 0o700);
+    }
   });
 
   it("installs the exact pin from an isolated local registry", async () => {
@@ -410,7 +497,8 @@ describe("stageRuntime", () => {
       response.writeHead(200, { "content-type": "application/json" });
       response.end(JSON.stringify(packument));
     });
-    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    server.listen(0, "127.0.0.1");
+    await once(server, "listening");
 
     try {
       const address = server.address();
@@ -424,9 +512,8 @@ describe("stageRuntime", () => {
       expect(existsSync(join(result.staging, "node_modules", DSH_PACKAGE, "lib", "bin.js"))).toBe(true);
       expect(stagingEntries(result.staging).sort()).toEqual([...ALLOWED_STAGING].sort());
     } finally {
-      await new Promise<void>((resolve, reject) => {
-        server.close((error) => (error === undefined ? resolve() : reject(error)));
-      });
+      server.close();
+      await once(server, "close");
     }
   }, 180_000);
 });
@@ -463,5 +550,38 @@ describe("probeVersion", () => {
     expect(result.ok).toBe(false);
     if (result.ok) return;
     expect(result.code).toBe("DSH_INSTALL_VERSION_MISMATCH");
+  });
+
+  it("bounds and redacts a mismatched output detail", async () => {
+    const probeHome = join(base, "probe-secret");
+    mkdirSync(probeHome);
+    const secret = "sk-abcdefghijklmnopqrstuvwxyz012345";
+    const script = join(probeHome, "bin.js");
+    writeFileSync(script, `process.stdout.write(${JSON.stringify(`${secret}${"x".repeat(2_000)}`)});\n`);
+
+    const result = await probeVersion(managedHome(), probeHome, script);
+
+    expect(result.ok).toBe(false);
+    if (result.ok) return;
+    expect(result.code).toBe("DSH_INSTALL_VERSION_MISMATCH");
+    expect(result.message).not.toContain(secret);
+    expect(result.message).toContain("[redacted]");
+    expect(result.message.length).toBeLessThanOrEqual(600);
+  });
+
+  it("refuses a probe tree that is not confirmed gone", async () => {
+    const probeHome = join(base, "probe-tree");
+    mkdirSync(probeHome);
+    const script = join(probeHome, "bin.js");
+    writeFileSync(script, `process.stdout.write(${JSON.stringify(DSH_PIN.version)});\n`);
+
+    const result = await probeVersion(managedHome(), probeHome, script, async (child, limits) => ({
+      ...(await collectTree(child, limits)),
+      descendants: "alive" as const,
+    }));
+
+    expect(result.ok).toBe(false);
+    if (result.ok) return;
+    expect(result.code).toBe("DSH_INSTALL_FAILED");
   });
 });

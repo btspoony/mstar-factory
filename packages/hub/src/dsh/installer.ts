@@ -3,7 +3,7 @@ import { dirname, join, win32 } from "node:path";
 import { guardedEnv } from "./guard.ts";
 import type { ManagedHome } from "./managed-home.ts";
 import { DSH_PIN } from "./pin.ts";
-import { collectTree, launchTree, OUTPUT_LIMIT_BYTES } from "./process.ts";
+import { collectTree, launchTree, OUTPUT_LIMIT_BYTES, type Collected, type CollectLimits, type TreeChild, type TreeExit, type TreeState } from "./process.ts";
 import { redact } from "./redact.ts";
 
 export const DSH_PACKAGE = "@deepseek-ai/dsh";
@@ -32,16 +32,26 @@ export type InstallStatus = "installed" | "satisfied";
 
 export type InstallResult =
   | { readonly ok: true; readonly status: InstallStatus; readonly runtime: InstalledRuntime }
-  | { readonly ok: false; readonly code: InstallCode; readonly message: string };
+  | InstallRefusal;
 
-export type InstallRefusal = { readonly ok: false; readonly code: InstallCode; readonly message: string };
+export interface InstallRefusal {
+  readonly ok: false;
+  readonly code: InstallCode;
+  readonly message: string;
+  /** Staging paths that survived a failed cleanup; the primary refusal is preserved. */
+  readonly cleanup?: readonly string[];
+}
+
+/** One supervised npm child: the exit, a bounded stderr, the reaped tree and the deadline flag. */
+export interface InstallOutcome {
+  readonly exit: TreeExit;
+  readonly stderr: string;
+  readonly descendants: TreeState;
+  readonly timedOut: boolean;
+}
 
 /** The npm command seam: production is the `launchTree` child; tests replace it. */
-export type InstallRun = (
-  argv: readonly string[],
-  env: NodeJS.ProcessEnv,
-  deadlineMs: number,
-) => Promise<{ readonly code: number | null; readonly stderr: string }>;
+export type InstallRun = (argv: readonly string[], env: NodeJS.ProcessEnv, deadlineMs: number) => Promise<InstallOutcome>;
 
 export interface InstallOptions {
   /** Tests only: an isolated local registry; production leaves it undefined. */
@@ -60,6 +70,8 @@ const INSTALL_DEADLINE_MS = 600_000;
 const STDERR_LIMIT_BYTES = 8_192;
 /** The redacted tail a failure message carries. */
 const STDERR_TAIL_CHARS = 2_000;
+/** The untrusted mismatch detail a refusal may carry, after redaction. */
+const MISMATCH_DETAIL_BYTES = 512;
 /** The exact entries a verified staging root may hold. */
 const STAGING_ALLOWLIST: readonly string[] = [
   "package.json",
@@ -138,10 +150,9 @@ export function stagingEntries(staging: string): string[] {
 
 const defaultInstallRun: InstallRun = async (argv, env, deadlineMs) => {
   const child = launchTree(process.execPath, argv, { env, deadlineMs });
-  const collected = await collectTree(child, { stdoutBytes: OUTPUT_LIMIT_BYTES, stderrBytes: STDERR_LIMIT_BYTES });
+  const collected = await collectTree(child, { stdoutBytes: OUTPUT_LIMIT_BYTES, stderrBytes: STDERR_LIMIT_BYTES, stderrMode: "tail" });
   if (child.spawnError !== undefined) throw child.spawnError;
-  // A null exit is the deadline's tree kill, not a child exit.
-  return { code: child.deadline.expired ? null : collected.exit.code, stderr: collected.stderr };
+  return { exit: collected.exit, stderr: collected.stderr, descendants: collected.descendants, timedOut: child.deadline.expired };
 };
 
 function refuse(code: InstallCode, detail: string): InstallRefusal {
@@ -150,21 +161,35 @@ function refuse(code: InstallCode, detail: string): InstallRefusal {
 
 /**
  * Installs the exact pin into `<home>/.staging-<pid>` and verifies it; publication is Task 4's
- * `ensureInstalled`. Every failure removes its staging directory.
+ * `ensureInstalled`. Setup and cleanup failures stay refusals; every failure removes its staging
+ * directory and reports any residue it could not remove.
  */
 export async function stageRuntime(
   home: ManagedHome,
   options: InstallOptions = {},
 ): Promise<{ readonly ok: true; readonly staging: string } | InstallRefusal> {
-  removeResidue(home);
-  const staging = join(home.identity.path, `${STAGING_PREFIX}${process.pid}`);
-  mkdirSync(staging);
+  let staging: string | undefined;
+  let created = false;
+  const cleanupStaging = (): string[] => {
+    if (!created || staging === undefined) return [];
+    try {
+      rmSync(staging, { recursive: true, force: true });
+      return [];
+    } catch {
+      return [staging];
+    }
+  };
   const failed = (code: InstallCode, detail: string): InstallRefusal => {
-    rmSync(staging, { recursive: true, force: true });
-    return refuse(code, detail);
+    const residue = cleanupStaging();
+    return residue.length === 0 ? refuse(code, detail) : { ...refuse(code, detail), cleanup: residue };
   };
 
   try {
+    removeResidue(home);
+    staging = join(home.identity.path, `${STAGING_PREFIX}${process.pid}`);
+    mkdirSync(staging);
+    created = true;
+
     const npmCli = npmCliPath();
     // The injected seam replaces npm entirely, so only the production child needs the file.
     if (options.run === undefined && !existsSync(npmCli)) return failed("DSH_INSTALL_NPM_MISSING", npmCli);
@@ -172,7 +197,7 @@ export async function stageRuntime(
 
     const deadlineMs = options.installDeadlineMs ?? INSTALL_DEADLINE_MS;
     const run = options.run ?? defaultInstallRun;
-    let outcome: { readonly code: number | null; readonly stderr: string };
+    let outcome: InstallOutcome;
     try {
       outcome = await run(
         npmInstallArgs(npmCli, staging, options.registry),
@@ -182,10 +207,13 @@ export async function stageRuntime(
     } catch (error) {
       return failed("DSH_INSTALL_FAILED", redact(error instanceof Error ? error.message : String(error)));
     }
-    if (outcome.code === null) return failed("DSH_INSTALL_TIMEOUT", `npm install did not finish within ${deadlineMs} ms`);
-    if (outcome.code !== 0) {
+    // A tree that is not confirmed gone could still mutate the candidate after verification.
+    if (outcome.descendants !== "gone") return failed("DSH_INSTALL_FAILED", `the npm install tree is still ${outcome.descendants}`);
+    if (outcome.timedOut) return failed("DSH_INSTALL_TIMEOUT", `npm install did not finish within ${deadlineMs} ms`);
+    if (outcome.exit.code !== 0 || outcome.exit.signal !== null) {
       const tail = redact(outcome.stderr.trim()).slice(-STDERR_TAIL_CHARS);
-      return failed("DSH_INSTALL_FAILED", tail.length === 0 ? `npm install exited ${outcome.code}` : tail);
+      const reason = tail.length > 0 ? tail : outcome.exit.signal !== null ? `signal ${outcome.exit.signal}` : `exit ${String(outcome.exit.code)}`;
+      return failed("DSH_INSTALL_FAILED", reason);
     }
 
     const packageDir = join(staging, "node_modules", DSH_PACKAGE);
@@ -196,8 +224,8 @@ export async function stageRuntime(
 
     const probed = await probeVersion(home, staging, join(packageDir, "lib", "bin.js"));
     if (!probed.ok) {
-      rmSync(staging, { recursive: true, force: true });
-      return probed;
+      const residue = cleanupStaging();
+      return residue.length === 0 ? probed : { ...probed, cleanup: residue };
     }
 
     const entries = stagingEntries(staging);
@@ -218,22 +246,26 @@ export async function stageRuntime(
 /**
  * One supervised `--version` probe; the trimmed stdout must equal the pin exactly, as in the guard.
  * `probeHome` is the directory the child may write into; `home` is the managed home the probe
- * serves (the interface of record carries it for the caller's binding).
+ * serves (the interface of record carries it for the caller's binding). A tree that is not
+ * confirmed gone is a failure, and the untrusted mismatch detail is bounded and redacted.
  */
 export async function probeVersion(
   home: ManagedHome,
   probeHome: string,
   executable: string,
+  collect: (child: TreeChild, limits: CollectLimits) => Promise<Collected> = collectTree,
 ): Promise<{ readonly ok: true; readonly version: string } | InstallRefusal> {
+  void home;
   const child = launchTree(process.execPath, [executable, "--version"], {
     env: guardedEnv(probeHome),
     deadlineMs: VERSION_PROBE_TIMEOUT_MS,
   });
-  const collected = await collectTree(child, { stdoutBytes: OUTPUT_LIMIT_BYTES, stderrBytes: STDERR_LIMIT_BYTES });
-  const version = collected.stdout.trim();
+  const collected = await collect(child, { stdoutBytes: OUTPUT_LIMIT_BYTES, stderrBytes: STDERR_LIMIT_BYTES, stderrMode: "tail" });
   if (child.spawnError !== undefined) {
     return refuse("DSH_INSTALL_VERSION_MISMATCH", `the probe could not start: ${redact(child.spawnError.message)}`);
   }
+  if (collected.descendants !== "gone") return refuse("DSH_INSTALL_FAILED", `the probe tree is still ${collected.descendants}`);
+  const version = collected.stdout.trim();
   if (child.deadline.expired) return refuse("DSH_INSTALL_VERSION_MISMATCH", `the probe did not finish within ${VERSION_PROBE_TIMEOUT_MS} ms`);
   if (collected.exit.code !== 0) {
     const detail = collected.exit.signal !== null ? `signal ${collected.exit.signal}` : `exit ${String(collected.exit.code)}`;
@@ -243,7 +275,8 @@ export async function probeVersion(
     return refuse("DSH_INSTALL_VERSION_MISMATCH", "the probe output was not complete");
   }
   if (version !== DSH_PIN.version) {
-    return refuse("DSH_INSTALL_VERSION_MISMATCH", `expected ${DSH_PIN.version}, found ${version.length === 0 ? "nothing" : version}`);
+    const found = Buffer.from(redact(version)).subarray(0, MISMATCH_DETAIL_BYTES).toString("utf8");
+    return refuse("DSH_INSTALL_VERSION_MISMATCH", `expected ${DSH_PIN.version}, found ${version.length === 0 ? "nothing" : found}`);
   }
   return { ok: true, version };
 }

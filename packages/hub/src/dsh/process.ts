@@ -137,6 +137,8 @@ export function launchTree(command: string, args: readonly string[], options: Tr
 export interface CollectLimits {
   readonly stdoutBytes: number;
   readonly stderrBytes: number;
+  /** `"head"` (default) keeps the first bytes; `"tail"` keeps the last, for failure diagnostics. */
+  readonly stderrMode?: "head" | "tail";
 }
 
 export interface Collected {
@@ -165,6 +167,8 @@ function decode(chunks: readonly Buffer[]): string {
 export async function collectTree(child: TreeChild, limits: CollectLimits): Promise<Collected> {
   const stdoutChunks: Buffer[] = [];
   const stderrChunks: Buffer[] = [];
+  let stderrTail: Buffer = Buffer.alloc(0);
+  const stderrMode = limits.stderrMode ?? "head";
   let stdoutBytes = 0;
   let stderrBytes = 0;
   let oversized = false;
@@ -180,6 +184,16 @@ export async function collectTree(child: TreeChild, limits: CollectLimits): Prom
     stdoutChunks.push(chunk);
   });
   child.stderr.on("data", (chunk: Buffer) => {
+    if (stderrMode === "tail") {
+      if (limits.stderrBytes <= 0) return;
+      if (chunk.length >= limits.stderrBytes) {
+        stderrTail = chunk.subarray(chunk.length - limits.stderrBytes);
+        return;
+      }
+      const overflow = stderrTail.length + chunk.length - limits.stderrBytes;
+      stderrTail = overflow > 0 ? Buffer.concat([stderrTail.subarray(overflow), chunk]) : Buffer.concat([stderrTail, chunk]);
+      return;
+    }
     if (stderrBytes >= limits.stderrBytes) return;
     const kept = chunk.subarray(0, limits.stderrBytes - stderrBytes);
     stderrChunks.push(kept);
@@ -195,7 +209,7 @@ export async function collectTree(child: TreeChild, limits: CollectLimits): Prom
   return {
     exit,
     stdout: decode(stdoutChunks),
-    stderr: decode(stderrChunks),
+    stderr: stderrMode === "tail" ? stderrTail.toString("utf8") : decode(stderrChunks),
     stdoutOversized: oversized,
     forced: child.outputForced,
     descendants: group,
