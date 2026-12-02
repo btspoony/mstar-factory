@@ -273,6 +273,7 @@ export async function dshHomeCommand(
     const cause = error instanceof Error ? error.message : String(error);
     return homeFailure(out, json, "DSH_HOME_UNWRITABLE", `DSH_HOME_UNWRITABLE: ${home.identity.path}: ${cause}`, [
       `${home.identity.path} (held descriptor): ${cause}`,
+      ...(home.cleanup ?? []),
     ]);
   }
   const residue = home.cleanup ?? [];
