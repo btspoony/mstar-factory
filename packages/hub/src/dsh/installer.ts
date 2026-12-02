@@ -85,6 +85,8 @@ export interface InstallOptions {
   readonly remove?: (path: string) => void;
   /** Tests only: the token write after the exclusive lease create; production writes the token. */
   readonly writeToken?: (fd: number, token: string) => void;
+  /** Tests only: the `--version` probe; production is `probeVersion`. */
+  readonly probe?: typeof probeVersion;
 }
 
 /** The publication and lease seams; production is `renameSync` and `readFileSync`. */
@@ -525,7 +527,8 @@ export async function stageRuntime(
 
     // The probe executes the candidate's own code and shares the staging root as HOME, so the notice
     // copies are written only after it settles and the entrypoint is revalidated.
-    const probed = await probeVersion(home, staging, executable, collectTree, options.installDeadlineMs);
+    const probe = options.probe ?? probeVersion;
+    const probed = await probe(home, staging, executable, collectTree, options.installDeadlineMs);
     const swappedAfterProbe = verify();
     if (swappedAfterProbe !== undefined) return swappedAfterProbe;
     const replacedAfterProbe = stagingRefusal();
@@ -628,6 +631,7 @@ export async function ensureInstalled(
   const remove = options.remove ?? ((path: string) => rmSync(path, { recursive: true, force: true }));
   const rename = options.rename ?? renameSync;
   const listHome = options.listHome ?? ((path: string) => readdirSync(path));
+  const probe = options.probe ?? probeVersion;
   const homePath = home.identity.path;
   const runtimeDir = join(homePath, RUNTIME_DIR);
   const executable = runtimeExecutable(home);
@@ -647,6 +651,27 @@ export async function ensureInstalled(
     } catch (error) {
       return refuse("DSH_INSTALL_HOME_CHANGED", redact(error instanceof Error ? error.message : String(error)));
     }
+  };
+  // The published root itself must stay the same non-symlink directory across the probe; the entrypoint
+  // check only walks paths beneath whatever that spelling resolves to afterwards.
+  const checkRuntimeRoot = (
+    expected?: { readonly dev: number; readonly ino: number },
+  ): { readonly ok: true; readonly identity: { readonly dev: number; readonly ino: number } } | InstallRefusal => {
+    const linked = symlinkRefusal(runtimeDir);
+    if (linked !== undefined) return linked;
+    const contained = containmentRefusal(homePath, [runtimeDir]);
+    if (contained !== undefined) return contained;
+    let stats: Stats;
+    try {
+      stats = lstatSync(runtimeDir);
+    } catch (error) {
+      return refuse("DSH_INSTALL_PATH_UNSAFE", `${runtimeDir} disappeared: ${redact(error instanceof Error ? error.message : String(error))}`);
+    }
+    if (!stats.isDirectory()) return refuse("DSH_INSTALL_PATH_UNSAFE", `${runtimeDir} is not a directory`);
+    if (expected !== undefined && (stats.dev !== expected.dev || stats.ino !== expected.ino)) {
+      return refuse("DSH_INSTALL_PATH_UNSAFE", `${runtimeDir} changed during the probe`);
+    }
+    return { ok: true, identity: { dev: stats.dev, ino: stats.ino } };
   };
   // The published entrypoint must still be the exact file this call probed; a link, a swapped entry or
   // a vanished file would leave P12 with an unusable executable once the old runtime is gone.
@@ -704,14 +729,20 @@ export async function ensureInstalled(
       // A healthy published runtime is probed before any recovery directory is judged, so an old
       // cleanup leftover does not block every later install.
       if (existsSync(executable)) {
+        const root = checkRuntimeRoot();
+        if (!root.ok) return finish(root);
         const ready = entrypointCheck(runtimeDir, executable);
         if (!ready.ok) return finish(ready);
         const identity = ready.identity;
-        const probed = await probeVersion(home, runtimeDir, executable, collectTree, options.installDeadlineMs);
+        const probed = await probe(home, runtimeDir, executable, collectTree, options.installDeadlineMs);
         // After any completed probe, a replaced home must not continue into staging or report satisfied.
         const changedDuringProbe = verifyHeld();
         if (changedDuringProbe !== undefined) return finish(changedDuringProbe);
         if (probed.ok) {
+          // A probe can move its own runtime and leave a link at the canonical name; the root must still
+          // be the same directory before its leftovers are discarded.
+          const rootAfter = checkRuntimeRoot(root.identity);
+          if (!rootAfter.ok) return finish(rootAfter);
           // The probe child can remove or rewrite the published entry; only the same file may satisfy.
           const stillUsable = entrypointCheck(runtimeDir, executable, identity);
           if (!stillUsable.ok) return finish(stillUsable);

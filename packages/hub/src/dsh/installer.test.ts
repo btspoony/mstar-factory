@@ -313,12 +313,13 @@ describe("stageRuntime", () => {
       writeStagedPackage(stagingDirOf(argv));
       return runResult();
     };
+    // No real probe child runs: this case asserts only the npm deadline propagation.
+    const probe: typeof probeVersion = async () => ({ ok: true, version: DSH_PIN.version });
 
-    // The staged probe shares this deadline, so it must stay well above a probe spawn.
-    const result = await stageRuntime(managedHome(), { run, installDeadlineMs: 1_000 });
+    const result = await stageRuntime(managedHome(), { run, probe, installDeadlineMs: 50 });
 
     expect(result.ok).toBe(true);
-    expect(deadline).toBe(1_000);
+    expect(deadline).toBe(50);
   });
 
   it("carries installDeadlineMs into the staged probe", async () => {
@@ -1337,6 +1338,32 @@ describe("ensureInstalled", () => {
     expect(result.message).toContain("content changed during the probe");
     expect(result.cleanup).toBeUndefined();
     expect(existsSync(oldDir)).toBe(true);
+  });
+
+  it("refuses a published runtime root moved behind a symlink by a matching probe and preserves the backing tree", async () => {
+    const dir = managedHome().identity.path;
+    const runtime = join(dir, RUNTIME_DIR);
+    const away = join(dir, `${OLD_PREFIX}1`);
+    writeStagedPackage(runtime);
+    writeFileSync(
+      join(runtime, "node_modules", DSH_PACKAGE, "lib", "bin.js"),
+      `const fs = require("node:fs");\n` +
+        `fs.renameSync(${JSON.stringify(runtime)}, ${JSON.stringify(away)});\n` +
+        `fs.symlinkSync(${JSON.stringify(away)}, ${JSON.stringify(runtime)});\n` +
+        `process.stdout.write(${JSON.stringify(DSH_PIN.version)});\n`,
+    );
+
+    const result = await ensureInstalled(managedHome(), {
+      run: async () => {
+        throw new Error("npm must not run");
+      },
+    });
+
+    expect(result.ok).toBe(false);
+    if (result.ok) return;
+    expect(result.code).toBe("DSH_INSTALL_PATH_UNSAFE");
+    expect(result.cleanup).toBeUndefined();
+    expect(existsSync(join(away, "node_modules", DSH_PACKAGE, "lib", "bin.js"))).toBe(true);
   });
 
   it("refreshes a notice the matching probe rewrote at the destination", async () => {
