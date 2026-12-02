@@ -1,8 +1,9 @@
 import { spawn, type ChildProcess } from "node:child_process";
-import { readFileSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { DSH_PIN } from "../../../packages/hub/src/dsh/pin.js";
 import type { TestContext } from "vitest";
 
 const HUB_DIR = fileURLToPath(new URL("../../../packages/hub/", import.meta.url));
@@ -308,7 +309,13 @@ export async function startHub(
     },
     stdio: ["ignore", "pipe", "pipe"],
   });
+  return startSpawned(child, stateDir);
+}
+
+/** Readiness, capture and tracking shared by both Hub entry points. */
+async function startSpawned(child: ChildProcess, stateDir: string): Promise<SpawnedHub> {
   const pid = child.pid;
+
   if (pid === undefined) throw new Error("hub: spawn returned no pid");
 
   const capture = createCapture(OUTPUT_LIMIT);
@@ -376,6 +383,89 @@ export async function startHub(
     stderrBytes,
     outputBytes: () => Buffer.concat([...stdoutChunks, ...stderrChunks]),
   };
+}
+
+/** The `hub serve` environment: the managed home is what the guard and the installer read. */
+function serveEnv(
+  stateDir: string,
+  options: { readonly dshHome: string; readonly port?: number },
+): NodeJS.ProcessEnv {
+  return {
+    ...process.env,
+    MSTAR_HUB_STATE_DIR: stateDir,
+    MSTAR_DSH_HOME: options.dshHome,
+    MSTAR_HUB_PORT: String(options.port ?? 0),
+  };
+}
+
+/**
+ * `hub serve` as `node <hub>/src/cli.ts serve` runs it: the full eight-step startup, so a test that
+ * needs a guarded, listening Hub gets the production sequence rather than `pnpm dev`'s shortcut.
+ */
+export async function startServe(
+  stateDir: string,
+  options: { readonly dshHome: string; readonly port?: number },
+): Promise<SpawnedHub> {
+  const child = spawn(process.execPath, [join(HUB_DIR, "src", "cli.ts"), "serve"], {
+    cwd: HUB_DIR,
+    env: serveEnv(stateDir, options),
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  return startSpawned(child, stateDir);
+}
+
+/**
+ * The same run awaited to its exit: the code, the signal and the redacted output a failed startup
+ * prints. `leaksBearer` reads the raw stream, so a redaction regression cannot hide a credential.
+ */
+export async function runServeToExit(
+  stateDir: string,
+  options: { readonly dshHome: string; readonly port: number },
+): Promise<{
+  readonly code: number | null;
+  readonly signal: NodeJS.Signals | null;
+  readonly output: string;
+  readonly leaksBearer: boolean;
+}> {
+  const result = await runCli(["serve"], serveEnv(stateDir, options), { timeoutMs: 10_000 });
+  if (result.timedOut) throw new Error("hub serve did not exit within 10 s");
+  const raw = Buffer.concat([result.stdout, result.stderr]);
+  return {
+    code: result.exitCode,
+    signal: result.signal,
+    output: redact(raw.toString("utf8")),
+    leaksBearer: LEAK.test(raw.toString("latin1")),
+  };
+}
+
+/**
+ * Writes `<dshHome>/runtime/node_modules/@deepseek-ai/dsh/lib/bin.js`: `--version` prints
+ * `DSH_PIN.version`, `--dump-config` exits `dumpExit`, and `hang` makes it ignore SIGTERM after
+ * printing its pid, so only the supervisor's SIGKILL leaves the group.
+ */
+export function writeFakeRuntime(
+  dshHome: string,
+  behaviour: { readonly dumpExit: number; readonly hang?: boolean },
+): string {
+  const executable = join(dshHome, "runtime", "node_modules", "@deepseek-ai", "dsh", "lib", "bin.js");
+  mkdirSync(dirname(executable), { recursive: true });
+  const dump =
+    behaviour.hang === true
+      ? 'process.stderr.write(String(process.pid) + "\\n"); process.on("SIGTERM", () => undefined); setInterval(() => undefined, 1000);'
+      : `process.exit(${behaviour.dumpExit});`;
+  const script = [
+    "const args = process.argv.slice(2);",
+    'if (args.includes("--version")) {',
+    `  process.stdout.write(${JSON.stringify(`${DSH_PIN.version}\n`)});`,
+    '} else if (args.includes("--dump-config")) {',
+    `  ${dump}`,
+    "} else {",
+    "  process.exit(2);",
+    "}",
+    "",
+  ].join("\n");
+  writeFileSync(executable, script);
+  return executable;
 }
 
 /** Resolves `true` only when `settled` finishes within `ms` and did not reject: a rejection is a

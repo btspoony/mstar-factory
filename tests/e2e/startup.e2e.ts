@@ -1,9 +1,14 @@
 import { chmodSync, closeSync, mkdirSync, openSync, readdirSync, readSync, statSync, writeFileSync } from "node:fs";
+import { connect, createServer } from "node:net";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { runtimeExecutable } from "../../packages/hub/src/dsh/installer.js";
+import { openManagedHome, resolveManagedHome, type ManagedHome } from "../../packages/hub/src/dsh/managed-home.js";
+import { awaitTreeGone } from "../../packages/hub/src/dsh/process.js";
+import { createRunner } from "../../packages/hub/src/dsh/runner.js";
 import { generateToken, tokenMatches } from "../../packages/hub/src/token.js";
 import { authedRequest } from "./fixtures/http.js";
-import { cleanupHubs, readToken, startHub } from "./fixtures/process.js";
+import { cleanupHubs, readToken, runServeToExit, startHub, writeFakeRuntime } from "./fixtures/process.js";
 import { makeRepo, type TempRepo } from "./fixtures/repo.js";
 
 /** The token shape only: a captured output that matches it printed a bearer. */
@@ -22,6 +27,40 @@ afterEach(async (context) => {
 
 function modeOf(path: string): number {
   return statSync(path).mode & 0o777;
+}
+
+/** A port the kernel handed out and this test released: nothing listens there when `serve` starts. */
+async function freePort(): Promise<number> {
+  const server = createServer();
+  await new Promise<void>((ready) => server.listen(0, "127.0.0.1", ready));
+  const address = server.address();
+  if (typeof address !== "object" || address === null) throw new Error("no port was assigned");
+  const port = address.port;
+  await new Promise<void>((closed, fail) =>
+    server.close((error) => (error === undefined ? closed() : fail(error))),
+  );
+  return port;
+}
+
+/** A failed connect is the only proof a guard failure left no listener behind. */
+function connectionRefused(port: number): Promise<boolean> {
+  return new Promise((settle) => {
+    const socket = connect({ host: "127.0.0.1", port });
+    socket.once("connect", () => {
+      socket.destroy();
+      settle(false);
+    });
+    socket.once("error", () => settle(true));
+  });
+}
+
+/** A marked managed home: the marker is what makes the directory adoptable by `serve`. */
+function managedHome(root: string, stateDir: string): ManagedHome {
+  const path = join(root, "dsh-home");
+  mkdirSync(path);
+  const resolved = resolveManagedHome(path, stateDir);
+  if (!resolved.ok) throw new Error(resolved.message);
+  return openManagedHome(resolved);
 }
 
 describe("startup", () => {
@@ -131,5 +170,67 @@ describe("startup", () => {
     expect(log).toContain("hub: listening");
     expect(TOKEN_SHAPE.test(log)).toBe(false);
     expect(log.includes(injected)).toBe(false);
+  });
+
+  it("refuses to start when the runtime guard fails, leaving no listener or state", async () => {
+    const repo = makeRepo();
+    temp = repo;
+    mkdirSync(repo.stateDir);
+    const stale = "stale-token-from-an-earlier-run";
+    writeFileSync(join(repo.stateDir, "hub.token"), `${stale}\n`);
+    // The home must be marked before it is populated; the fake runtime is a published install then.
+    const home = managedHome(repo.root, repo.stateDir);
+    const dshHome = home.identity.path;
+    home.close();
+    writeFakeRuntime(dshHome, { dumpExit: 2 });
+    const port = await freePort();
+
+    const result = await runServeToExit(repo.stateDir, { dshHome, port });
+
+    // Step 5 fails on the fake's `--dump-config`: exit 1 before the lease DB, the token or a bind.
+    expect(result.code).toBe(1);
+    expect(result.signal).toBeNull();
+    expect(result.output).toContain("hub: DSH_ASSERT_FAILED");
+    expect(readToken(repo.stateDir)).toBe(stale);
+    expect(readdirSync(repo.stateDir)).toEqual(["hub.token"]);
+    expect(await connectionRefused(port)).toBe(true);
+    const homeEntries = readdirSync(dshHome);
+    expect(homeEntries.filter((entry) => entry.startsWith(".staging-"))).toEqual([]);
+    expect(homeEntries.filter((entry) => entry.startsWith("runtime.old-"))).toEqual([]);
+    expect(result.leaksBearer).toBe(false);
+  });
+
+  it("times out and cancels a supervised run, leaving no process group", async () => {
+    const repo = makeRepo();
+    temp = repo;
+    const home = managedHome(repo.root, repo.stateDir);
+    try {
+      writeFakeRuntime(home.identity.path, { dumpExit: 0, hang: true });
+      const runner = createRunner({ home, executable: runtimeExecutable(home) });
+
+      const started = Date.now();
+      const timedOut = await runner.run({ args: ["--dump-config"], deadlineMs: 1_000 });
+      expect(Date.now() - started).toBeLessThan(3_000);
+      expect(timedOut.ok).toBe(false);
+      if (timedOut.ok) return;
+      expect(timedOut.code).toBe("TIMEOUT");
+      // The fake prints its own pid before hanging; the supervisor's SIGKILL must be what removes it.
+      const timeoutPid = Number(timedOut.stderr.trim().split("\n")[0]);
+      expect(Number.isInteger(timeoutPid)).toBe(true);
+      expect(await awaitTreeGone(timeoutPid, { timeoutMs: 2_000 })).toBe("gone");
+
+      const cancelled = await runner.run(
+        { args: ["--dump-config"], deadlineMs: 60_000 },
+        AbortSignal.timeout(300),
+      );
+      expect(cancelled.ok).toBe(false);
+      if (cancelled.ok) return;
+      expect(cancelled.code).toBe("CANCELLED");
+      const cancelPid = Number(cancelled.stderr.trim().split("\n")[0]);
+      expect(Number.isInteger(cancelPid)).toBe(true);
+      expect(await awaitTreeGone(cancelPid, { timeoutMs: 2_000 })).toBe("gone");
+    } finally {
+      home.close();
+    }
   });
 });
