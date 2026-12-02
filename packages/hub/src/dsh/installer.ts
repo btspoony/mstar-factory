@@ -1,5 +1,5 @@
-import { randomUUID } from "node:crypto";
-import { closeSync, constants, copyFileSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, writeFileSync, type Stats } from "node:fs";
+import { createHash, randomUUID } from "node:crypto";
+import { closeSync, constants, copyFileSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, realpathSync, renameSync, rmSync, writeFileSync, type Stats } from "node:fs";
 import { dirname, join, relative, sep, win32 } from "node:path";
 import { guardedEnv } from "./guard.ts";
 import type { ManagedHome } from "./managed-home.ts";
@@ -248,6 +248,20 @@ function entrypointLinkRefusal(root: string, executable: string): InstallRefusal
   return undefined;
 }
 
+/** Streaming SHA-256 of one file; the executable's bytes are never held as a single buffer. */
+function fileDigest(path: string): string {
+  const hash = createHash("sha256");
+  const fd = openSync(path, "r");
+  try {
+    const chunk = Buffer.allocUnsafe(64 * 1024);
+    let read: number;
+    while ((read = readSync(fd, chunk, 0, chunk.length, null)) > 0) hash.update(chunk.subarray(0, read));
+  } finally {
+    closeSync(fd);
+  }
+  return hash.digest("hex");
+}
+
 interface InstallLock {
   readonly ok: true;
   readonly token: string;
@@ -486,6 +500,8 @@ export async function stageRuntime(
       }
     }
 
+    // The probe executes the candidate's own code, so pin its bytes immediately before the run.
+    const executableDigest = fileDigest(executable);
     const probed = await probeVersion(home, staging, executable, collectTree, options.installDeadlineMs);
     const swappedAfterProbe = verify();
     if (swappedAfterProbe !== undefined) return swappedAfterProbe;
@@ -511,6 +527,10 @@ export async function stageRuntime(
     if (stillContained !== undefined) return withCleanup(stillContained);
     if (!entryNow.isFile() || entryNow.dev !== executableIdentity.dev || entryNow.ino !== executableIdentity.ino) {
       return withCleanup(refuse("DSH_INSTALL_PATH_UNSAFE", `${executable} changed during the probe`));
+    }
+    // An in-place rewrite keeps the inode, so the bytes must still be the ones that were probed.
+    if (fileDigest(executable) !== executableDigest) {
+      return withCleanup(refuse("DSH_INSTALL_PATH_UNSAFE", `${executable} content changed during the probe`));
     }
 
     const entries = stagingEntries(staging);
@@ -602,8 +622,8 @@ export async function ensureInstalled(
   // The published entrypoint must still be the exact file this call probed; a link, a swapped entry or
   // a vanished file would leave P12 with an unusable executable once the old runtime is gone.
   const checkExecutable = (
-    expected?: { readonly dev: number; readonly ino: number },
-  ): { readonly ok: true; readonly stats: Stats } | InstallRefusal => {
+    expected?: { readonly dev: number; readonly ino: number; readonly digest: string },
+  ): { readonly ok: true; readonly stats: Stats; readonly digest: string } | InstallRefusal => {
     const linked = entrypointLinkRefusal(runtimeDir, executable);
     if (linked !== undefined) return linked;
     const contained = containmentRefusal(runtimeDir, [executable]);
@@ -618,7 +638,12 @@ export async function ensureInstalled(
     if (expected !== undefined && (stats.dev !== expected.dev || stats.ino !== expected.ino)) {
       return refuse("DSH_INSTALL_PATH_UNSAFE", `${executable} changed during the probe`);
     }
-    return { ok: true, stats };
+    // An in-place rewrite keeps the inode, so the bytes must still be the ones that were probed.
+    const digest = fileDigest(executable);
+    if (expected !== undefined && digest !== expected.digest) {
+      return refuse("DSH_INSTALL_PATH_UNSAFE", `${executable} content changed during the probe`);
+    }
+    return { ok: true, stats, digest };
   };
 
   try {
@@ -677,7 +702,7 @@ export async function ensureInstalled(
       if (existsSync(executable)) {
         const ready = checkExecutable();
         if (!ready.ok) return finish(ready);
-        const identity = { dev: ready.stats.dev, ino: ready.stats.ino };
+        const identity = { dev: ready.stats.dev, ino: ready.stats.ino, digest: ready.digest };
         const probed = await probeVersion(home, runtimeDir, executable, collectTree, options.installDeadlineMs);
         // After any completed probe, a replaced home must not continue into staging or report satisfied.
         const changedDuringProbe = verifyHeld();

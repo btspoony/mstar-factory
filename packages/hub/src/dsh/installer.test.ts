@@ -197,6 +197,15 @@ function writeStagedPackage(staging: string, version: string = DSH_PIN.version):
   writeFileSync(join(staging, "package-lock.json"), "{}\n");
 }
 
+/** A matching probe that rewrites its own entrypoint in place, keeping the inode. */
+function selfRewritingProbe(): string {
+  return (
+    `const fs = require("node:fs");\n` +
+    `fs.writeFileSync(__filename, "module.exports = 1;\\n");\n` +
+    `process.stdout.write(${JSON.stringify(DSH_PIN.version)});\n`
+  );
+}
+
 function stagingResidue(): string[] {
   return readdirSync(managedHome().identity.path).filter((name) => name.startsWith(STAGING_PREFIX));
 }
@@ -1241,6 +1250,47 @@ describe("ensureInstalled", () => {
     if (result.ok) return;
     expect(result.code).toBe("DSH_INSTALL_PATH_UNSAFE");
     expect(result.message).toContain("changed during the probe");
+    expect(result.cleanup).toBeUndefined();
+    expect(existsSync(oldDir)).toBe(true);
+  });
+
+  it("refuses a staged entrypoint rewritten in place and preserves the previous runtime", async () => {
+    writeStagedPackage(runtimePath(), "0.0.1-wrong");
+    const previous = readFileSync(join(runtimePath(), "node_modules", DSH_PACKAGE, "lib", "bin.js"), "utf8");
+    const run: InstallRun = async (argv) => {
+      const staging = stagingDirOf(argv);
+      writeStagedPackage(staging);
+      writeFileSync(join(staging, "node_modules", DSH_PACKAGE, "lib", "bin.js"), selfRewritingProbe());
+      return runResult();
+    };
+
+    const result = await ensureInstalled(managedHome(), { run });
+
+    expect(result.ok).toBe(false);
+    if (result.ok) return;
+    expect(result.code).toBe("DSH_INSTALL_PATH_UNSAFE");
+    expect(result.message).toContain("content changed during the probe");
+    expect(readFileSync(join(runtimePath(), "node_modules", DSH_PACKAGE, "lib", "bin.js"), "utf8")).toBe(previous);
+    expect(stagingResidue()).toEqual([]);
+    expect(oldResidue()).toEqual([]);
+  });
+
+  it("refuses a published entrypoint rewritten in place by a matching probe and preserves recovery copies", async () => {
+    const oldDir = join(managedHome().identity.path, `${OLD_PREFIX}1`);
+    writeStagedPackage(runtimePath());
+    mkdirSync(oldDir);
+    writeFileSync(join(runtimePath(), "node_modules", DSH_PACKAGE, "lib", "bin.js"), selfRewritingProbe());
+
+    const result = await ensureInstalled(managedHome(), {
+      run: async () => {
+        throw new Error("npm must not run");
+      },
+    });
+
+    expect(result.ok).toBe(false);
+    if (result.ok) return;
+    expect(result.code).toBe("DSH_INSTALL_PATH_UNSAFE");
+    expect(result.message).toContain("content changed during the probe");
     expect(result.cleanup).toBeUndefined();
     expect(existsSync(oldDir)).toBe(true);
   });
