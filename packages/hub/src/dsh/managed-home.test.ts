@@ -302,6 +302,36 @@ describe("openManagedHome", () => {
     expect(closed).toBe(true);
   });
 
+  it("keeps the classification when the mismatched descriptor fails to close", () => {
+    const dir = join(base, "owned");
+    mkdirSync(dir);
+    writeFileSync(join(dir, MANAGED_HOME_MARKER), MANAGED_HOME_MARKER_TEXT);
+    const resolution = resolved("owned");
+    const other = join(base, "other");
+    mkdirSync(other);
+    const fd = openSync(other, "r");
+    let closes = 0;
+
+    const failure = expectCode(
+      () =>
+        openManagedHome(resolution, {
+          open: (approved): HomeHandle => ({
+            identity: approved,
+            fd,
+            close: () => {
+              closes += 1;
+              closeSync(fd);
+              throw Object.assign(new Error("close refused"), { code: "EIO" });
+            },
+          }),
+        }),
+      "DSH_HOME_CHANGED",
+    );
+
+    expect(closes).toBe(1);
+    expect(failure.cleanup).toEqual([`${resolution.path} (held descriptor): close refused`]);
+  });
+
   it("refuses a marked directory whose marker was removed after resolution", () => {
     const dir = join(base, "owned");
     mkdirSync(dir);
