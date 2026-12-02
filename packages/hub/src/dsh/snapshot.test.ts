@@ -1612,6 +1612,52 @@ describe("openHome", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it("keeps the cause when the approved binding is unchanged", () => {
+    const dir = mkdtempSync(join(os.tmpdir(), "dsh-open-"));
+    try {
+      const approved = homeIdentity(dir);
+      let thrown: unknown;
+      try {
+        openHome(approved, {
+          open: () => {
+            throw Object.assign(new Error("EMFILE: too many open files"), { code: "EMFILE" });
+          },
+        });
+      } catch (error) {
+        thrown = error;
+      }
+      expect(thrown).toBeInstanceOf(HomeOpenError);
+      expect((thrown as HomeOpenError).cause).toMatchObject({ code: "EMFILE" });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("reports a binding that disappears during acquisition as changed", () => {
+    const dir = mkdtempSync(join(os.tmpdir(), "dsh-open-"));
+    const moved = join(dirname(dir), `${basename(dir)}-moved`);
+    try {
+      const approved = homeIdentity(dir);
+      let thrown: unknown;
+      try {
+        openHome(approved, {
+          open: () => {
+            renameSync(dir, moved);
+            throw Object.assign(new Error("ENOENT: no such file or directory"), { code: "ENOENT" });
+          },
+        });
+      } catch (error) {
+        thrown = error;
+      }
+      expect(thrown).toBeInstanceOf(TargetInvalidError);
+      expect(thrown).not.toBeInstanceOf(HomeOpenError);
+      expect((thrown as Error).message).toContain("HOME_CHANGED");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+      rmSync(moved, { recursive: true, force: true });
+    }
+  });
 });
 
 describe("materializeConsoleProfile", () => {

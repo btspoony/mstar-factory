@@ -472,6 +472,29 @@ describe("openManagedHome", () => {
     }
   });
 
+  it("reports a binding that changes during acquisition as changed", () => {
+    const dir = join(base, "owned");
+    mkdirSync(dir);
+    writeFileSync(join(dir, MANAGED_HOME_MARKER), MANAGED_HOME_MARKER_TEXT);
+    const resolution = resolved("owned");
+    const moved = join(base, "moved");
+
+    const failure = expectCode(
+      () =>
+        openManagedHome(resolution, {
+          open: (approved) =>
+            openHome(approved, {
+              open: () => {
+                renameSync(approved.path, moved);
+                throw Object.assign(new Error("ENOENT: no such file or directory"), { code: "ENOENT" });
+              },
+            }),
+        }),
+      "DSH_HOME_CHANGED",
+    );
+    expect(failure.message).toContain("HOME_CHANGED");
+  });
+
   it("leaves no final marker when publication fails and a fresh retry succeeds", () => {
     const resolution = resolved("home");
 
@@ -497,23 +520,20 @@ describe("openManagedHome", () => {
 
   it("discloses temporary-marker residue when cleanup fails", () => {
     const resolution = resolved("home");
-    let failure: ManagedHomeError | undefined;
-    try {
-      failure = expectCode(
-        () =>
-          openManagedHome(resolution, {
-            link: (from) => {
-              chmodSync(dirname(from), 0o500);
-              throw Object.assign(new Error("publication refused"), { code: "EIO" });
-            },
-          }),
-        "DSH_HOME_UNWRITABLE",
-      );
-      expect(failure.cleanup?.[0]).toContain(MANAGED_HOME_MARKER);
-      expect(readdirSync(resolution.path).some((name) => name.endsWith(".tmp"))).toBe(true);
-    } finally {
-      chmodSync(resolution.path, 0o700);
-    }
+    const failure = expectCode(
+      () =>
+        openManagedHome(resolution, {
+          link: () => {
+            throw Object.assign(new Error("publication refused"), { code: "EIO" });
+          },
+          remove: () => {
+            throw Object.assign(new Error("cleanup refused"), { code: "EACCES" });
+          },
+        }),
+      "DSH_HOME_UNWRITABLE",
+    );
+    expect(failure.cleanup?.[0]).toContain(MANAGED_HOME_MARKER);
+    expect(readdirSync(resolution.path).some((name) => name.endsWith(".tmp"))).toBe(true);
   });
 
   it("verify() refuses a path that no longer names the bound directory", () => {

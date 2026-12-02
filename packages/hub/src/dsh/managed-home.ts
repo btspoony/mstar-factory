@@ -282,6 +282,8 @@ export interface ManagedHomeSeams {
   readonly rename?: (from: string, to: string) => void;
   /** The seam a test uses to fail the atomic marker publication; production is `linkSync`. */
   readonly link?: (from: string, to: string) => void;
+  /** The seam a test uses to fail cleanup deterministically; production is `rmSync`. */
+  readonly remove?: (path: string, options?: { recursive?: boolean; force?: boolean }) => void;
 }
 
 function changed(path: string): ManagedHomeError {
@@ -314,6 +316,12 @@ function withCleanup(error: ManagedHomeError, notes: readonly string[]): Managed
   return cleanup.length === 0 ? error : new ManagedHomeError(error.code, error.message, cleanup);
 }
 
+/** Removes operation-owned state; the seam lets a test fail cleanup deterministically. */
+function removePath(path: string, seams: ManagedHomeSeams, options: { recursive?: boolean; force?: boolean }): void {
+  if (seams.remove !== undefined) seams.remove(path, options);
+  else rmSync(path, options);
+}
+
 /**
  * Publishes the ownership marker as complete bytes: an operation-owned temporary file, then one
  * atomic hard link. The final name never holds partial bytes and is never replaced.
@@ -329,7 +337,7 @@ function publishMarker(path: string, seams: ManagedHomeSeams): void {
     classified = codeOf(error) === "EEXIST" ? notManaged(path) : unwritable(path, error);
   }
   const notes: string[] = [];
-  cleanupStep(notes, () => rmSync(temporary, { force: true }), temporary);
+  cleanupStep(notes, () => removePath(temporary, seams, { force: true }), temporary);
   if (classified !== undefined) throw withCleanup(classified, notes);
   if (notes.length > 0) {
     throw withCleanup(
@@ -369,7 +377,7 @@ function createHome(path: string, seams: ManagedHomeSeams): { readonly identity:
     pinned = openHome(homeIdentity(staging));
   } catch (error) {
     const notes: string[] = [];
-    cleanupStep(notes, () => rmSync(staging, { recursive: true, force: true }), staging);
+    cleanupStep(notes, () => removePath(staging, seams, { recursive: true, force: true }), staging);
     throw withCleanup(error instanceof ManagedHomeError ? error : unwritable(path, error), notes);
   }
 
@@ -378,7 +386,7 @@ function createHome(path: string, seams: ManagedHomeSeams): { readonly identity:
   } catch (error) {
     const notes: string[] = [];
     cleanupStep(notes, () => pinned.close(), path);
-    cleanupStep(notes, () => rmSync(staging, { recursive: true, force: true }), staging);
+    cleanupStep(notes, () => removePath(staging, seams, { recursive: true, force: true }), staging);
     const code = codeOf(error);
     const classified = code === "EEXIST" || code === "ENOTEMPTY" || code === "ENOTDIR" ? changed(path) : unwritable(path, error);
     throw withCleanup(classified, notes);

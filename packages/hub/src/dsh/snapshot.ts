@@ -239,13 +239,25 @@ export function verifyHomePath(approved: HomeIdentity): void {
   }
 }
 
+/** The test seam for descriptor acquisition; production is `openSync` with the home flags. */
+export interface HomeOpenSeams {
+  readonly open?: (path: string, flags: number) => number;
+}
+
 /** Opens the approved directory and pins it: a symlink, an alias or a different directory at the path is HOME_CHANGED. */
-export function openHome(approved: HomeIdentity): HomeHandle {
+export function openHome(approved: HomeIdentity, seams: HomeOpenSeams = {}): HomeHandle {
   verifyHomePath(approved);
   let fd: number;
   try {
-    fd = openSync(approved.path, HOME_OPEN_FLAGS);
+    fd = (seams.open ?? openSync)(approved.path, HOME_OPEN_FLAGS);
   } catch (error) {
+    // The failure may itself be the replacement: a path that no longer verifies is an identity change,
+    // while a still-bound directory keeps its ordinary open failure and cause.
+    try {
+      verifyHomePath(approved);
+    } catch {
+      throw new TargetInvalidError(`TARGET_INVALID: HOME_CHANGED: ${approved.path}`);
+    }
     throw new HomeOpenError(approved.path, error);
   }
   try {
