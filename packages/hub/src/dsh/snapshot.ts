@@ -347,16 +347,24 @@ const MATERIALIZE_LOCK_BYTES = 256;
 const MATERIALIZE_TEMP_OWNER = ".owner";
 
 /**
- * One bounded no-follow read of an owner record. `absent` is no entry at all; `record` is a regular
- * file within the byte bound; `foreign` is everything else (a link, a FIFO, a directory, an
- * oversized entry, a read failure), which is never a deletion authority and is reported instead.
+ * One bounded no-follow read of an owner record, classified against this run's token before any
+ * close outcome is folded in. `absent` is no entry at all; `owned` is a regular file within the byte
+ * bound carrying exactly this run's token; `foreign` is everything else (a link, a FIFO, a
+ * directory, an oversized entry, a read failure, another run's token, a close that left ownership
+ * unproven), which is never a deletion authority and is reported instead. The token itself is never
+ * carried out of this function.
  */
 type OwnerRecord =
   | { readonly kind: "absent" }
-  | { readonly kind: "record"; readonly value: string }
+  | { readonly kind: "owned" }
   | { readonly kind: "foreign"; readonly detail: string };
 
-function readOwnerRecord(path: string, maxBytes: number, close: (fd: number) => void = closeSync): OwnerRecord {
+function readOwnerRecord(
+  path: string,
+  owner: string,
+  maxBytes: number,
+  close: (fd: number) => void = closeSync,
+): OwnerRecord {
   let fd: number | undefined;
   let outcome: OwnerRecord;
   try {
@@ -365,19 +373,20 @@ function readOwnerRecord(path: string, maxBytes: number, close: (fd: number) => 
     else {
       const buffer = Buffer.alloc(maxBytes + 1);
       const read = readSync(fd, buffer, 0, buffer.length, 0);
-      outcome =
-        read <= 0 || read > maxBytes
-          ? { kind: "foreign", detail: "not a bounded owner record" }
-          : { kind: "record", value: buffer.subarray(0, read).toString("utf8") };
+      // The record is compared with this run's token here, before the close outcome is known, so a
+      // readable foreign token is foreign evidence even when its close later fails.
+      if (read <= 0 || read > maxBytes) outcome = { kind: "foreign", detail: "not a bounded owner record" };
+      else if (buffer.subarray(0, read).toString("utf8") !== owner) outcome = { kind: "foreign", detail: "not this run's acquisition" };
+      else outcome = { kind: "owned" };
     }
   } catch (error) {
     const code = errorCode(error);
     // A final symlink (ELOOP) or any other refusal is somebody else's entry: retained, never deleted.
     outcome = code === "ENOENT" || code === "ENOTDIR" ? { kind: "absent" } : { kind: "foreign", detail: causeOf(error) };
   }
-  // A close failure is secondary to the read, but it leaves ownership unproven: the entry is reported
-  // as foreign evidence instead of becoming a deletion authority. The already selected read or
-  // ownership outcome is kept and the close is appended to it, never replaced by it.
+  // A close failure is secondary to the read, but it leaves ownership unproven: even a matching
+  // record becomes foreign evidence instead of a deletion authority. The already selected read or
+  // ownership reason is kept and the close is appended to it, never replaced by it.
   if (fd !== undefined) {
     try {
       close(fd);
@@ -412,22 +421,16 @@ function removeOwnedArtifacts(homePath: string, owner: string, close?: (fd: numb
     }
   };
 
-  // The shared lock name is not token-named: it is this run's only when its record says so. A foreign
-  // holder (or a replaced entry) is another run's business and is left alone.
-  const lockRecord = readOwnerRecord(lock, MATERIALIZE_LOCK_BYTES, close);
-  if (lockRecord.kind === "record") {
-    // A regular record is this run's only when it carries this run's token; any other holder is
-    // foreign evidence that withdraws recursive disposal. The token itself is never echoed.
-    if (lockRecord.value === owner) remove(lock);
-    else retained.push(`${lock}: not this run's acquisition; retained`);
-  } else if (lockRecord.kind === "foreign") retained.push(`${lock}: ${lockRecord.detail}`);
+  // The shared lock name is not token-named: the reader only calls it owned when its record carries
+  // this run's token. A foreign holder (or a replaced entry) is another run's business and is left
+  // alone; the token itself is never echoed.
+  const lockRecord = readOwnerRecord(lock, owner, MATERIALIZE_LOCK_BYTES, close);
+  if (lockRecord.kind === "owned") remove(lock);
+  else if (lockRecord.kind === "foreign") retained.push(`${lock}: ${lockRecord.detail}; retained`);
 
-  const stagedRecord = readOwnerRecord(staged, MATERIALIZE_LOCK_BYTES, close);
-  if (stagedRecord.kind === "foreign") retained.push(`${staged}: ${stagedRecord.detail}; retained`);
-  else if (stagedRecord.kind === "record") {
-    if (stagedRecord.value === owner) remove(staged);
-    else retained.push(`${staged}: not this run's acquisition; retained`);
-  }
+  const stagedRecord = readOwnerRecord(staged, owner, MATERIALIZE_LOCK_BYTES, close);
+  if (stagedRecord.kind === "owned") remove(staged);
+  else if (stagedRecord.kind === "foreign") retained.push(`${staged}: ${stagedRecord.detail}; retained`);
 
   let tempStats;
   try {
@@ -440,8 +443,8 @@ function removeOwnedArtifacts(homePath: string, owner: string, close?: (fd: numb
     // A symlink, file or FIFO at the temp name was never this run's directory.
     if (!tempStats.isDirectory() || tempStats.isSymbolicLink()) retained.push(`${temp}: not this run's directory; retained`);
     else {
-      const witness = readOwnerRecord(join(temp, MATERIALIZE_TEMP_OWNER), MATERIALIZE_LOCK_BYTES, close);
-      if (witness.kind === "record" && witness.value === owner) remove(temp, true);
+      const witness = readOwnerRecord(join(temp, MATERIALIZE_TEMP_OWNER), owner, MATERIALIZE_LOCK_BYTES, close);
+      if (witness.kind === "owned") remove(temp, true);
       // A foreign witness (including a close that left the read unproven) is evidence under the
       // retained temp path: the reason is forwarded without ever echoing the recorded token.
       else if (witness.kind === "foreign")

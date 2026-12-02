@@ -241,6 +241,92 @@ function custodyOf(primary: unknown): Settlement | undefined {
 }
 
 /**
+ * The one re-entry for an already captured proof: the captured pair when there is one, otherwise the
+ * spawn-owned leader. A receipt from this attempt (`first`/`settled`) or the failed acquisition's
+ * carried custody is reused, so re-entry never opens a second group budget.
+ */
+async function reentry(
+  tree: SupervisedTree | undefined,
+  leaderPid: number,
+  receipt: Settlement | undefined,
+  primary: unknown,
+): Promise<Error | undefined> {
+  return reclaimAndProve(tree ?? leaderPid, receipt ?? custodyOf(primary));
+}
+
+/**
+ * The diagnostic stand-in shared by the clean and refusing runs: acquire the pair, raise the
+ * diagnostic failure, re-enter through the shared helper and throw the composed error before the
+ * primary-only matcher. A refused cleanup therefore escapes as the composed diagnostic instead of
+ * as the assertion that documents the clean path.
+ */
+async function diagnosticPath(marker: string, nonce: string, leaderPid: number, diagnostic: Error): Promise<void> {
+  let tree: SupervisedTree | undefined;
+  let primary: unknown;
+  try {
+    tree = await publishedPidsOrSettle(marker, nonce, leaderPid);
+    throw diagnostic;
+  } catch (cause) {
+    primary = cause;
+  }
+  const cleanup = await reentry(tree, leaderPid, undefined, primary);
+  const composed = besidePrimary(primary, cleanup);
+  // A failed acquisition or cleanup escapes with its original cause before the pass-path assertion:
+  // an equality matcher must never replace the structured failure it was documenting.
+  if (tree === undefined || cleanup !== undefined) throw composed;
+  expect(composed.message).toBe(diagnostic.message);
+}
+
+/**
+ * A detached stand-in leader and member. The member's pid is published under this run's own nonce,
+ * so teardown has a launch-owned member identity even when the acquisition record is foreign.
+ */
+function spawnStandIn(marker: string, recordNonce: string, custody: string, runNonce: string): number {
+  const script = [
+    'const { spawn } = require("node:child_process");',
+    PUBLISH_RECORD,
+    'const child = spawn(process.execPath, ["-e", "process.on(\'SIGTERM\', () => undefined); setInterval(() => undefined, 1000)"], { stdio: "ignore" });',
+    'process.on("SIGTERM", () => undefined);',
+    `publish(${JSON.stringify(marker)}, ${JSON.stringify(`${recordNonce} `)} + process.pid + " " + String(child.pid) + "\\n");`,
+    `publish(${JSON.stringify(custody)}, ${JSON.stringify(`${runNonce} `)} + String(child.pid) + "\\n");`,
+    "setInterval(() => undefined, 1000);",
+  ].join("\n");
+  const leader = spawn(process.execPath, ["-e", script], { detached: true, stdio: "ignore" });
+  const leaderPid = leader.pid;
+  if (leaderPid === undefined) throw new Error("stand-in leader did not spawn");
+  return leaderPid;
+}
+
+/**
+ * Launch-owned bounded stop/join: direct leader and member signals, then a bounded absence proof. It
+ * never calls `settleLeaderOnly`/`settleTargets`, so a regressed dispatch path cannot keep the
+ * stand-ins alive; it is fixture teardown, never the acquisition's cleanup credit.
+ */
+async function stopStandIn(leaderPid: number, childPid: number): Promise<Error | undefined> {
+  const problems: string[] = [];
+  for (const [pid, label] of [[leaderPid, "leader"], [childPid, "member"]] as const) {
+    try {
+      process.kill(pid, "SIGKILL");
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ESRCH") {
+        problems.push(`${label} ${pid} could not be signalled: ${error instanceof Error ? error.message : String(error)}`);
+      }
+    }
+  }
+  for (const pid of [leaderPid, childPid]) {
+    let gone: boolean;
+    try {
+      gone = await pidGone(pid);
+    } catch (error) {
+      problems.push(`liveness probe for ${pid} failed: ${error instanceof Error ? error.message : String(error)}`);
+      gone = true;
+    }
+    if (!gone) problems.push(`${pid} remained after the launch-owned stop`);
+  }
+  return problems.length === 0 ? undefined : new Error(problems.join("; "));
+}
+
+/**
  * A private fake Node install: `npmCliPath` resolves inside `process.execPath`'s prefix, so running
  * the Hub with this binary makes the first install launch `FAKE_NPM_SCRIPT` instead of npm. A
  * hardlink keeps `realpath` inside the fake prefix and costs no copy; a cross-device copy is the
@@ -1155,35 +1241,18 @@ describe("startup", () => {
     temp = repo;
     const nonce = randomUUID();
     const marker = join(repo.root, "stand-in-pids");
-    const script = [
-      'const { spawn } = require("node:child_process");',
-      PUBLISH_RECORD,
-      'const child = spawn(process.execPath, ["-e", "process.on(\'SIGTERM\', () => undefined); setInterval(() => undefined, 1000)"], { stdio: "ignore" });',
-      'process.on("SIGTERM", () => undefined);',
-      `publish(${JSON.stringify(marker)}, ${JSON.stringify(`${nonce} `)} + process.pid + " " + String(child.pid) + "\\n");`,
-      "setInterval(() => undefined, 1000);",
-    ].join("\n");
-    // An untracked detached leader/child stands in for a startup tree a failed assertion would leak.
-    const leader = spawn(process.execPath, ["-e", script], { detached: true, stdio: "ignore" });
-    const leaderPid = leader.pid;
-    if (leaderPid === undefined) throw new Error("stand-in leader did not spawn");
-    let tree: SupervisedTree | undefined;
-    let primary: unknown;
-    try {
-      tree = await publishedPidsOrSettle(marker, nonce, leaderPid);
-      // Stands in for the diagnostic/cause assertions that fail this regression.
-      throw new Error("diagnostic assertion failed");
-    } catch (cause) {
-      primary = cause;
-    }
-    // One cleanup owner, after the primary failure is captured: the group signal and the proof are
-    // composed beside it, and a failed acquisition's own receipt is reused rather than a fresh budget.
-    const cleanup = await reclaimAndProve(tree ?? leaderPid, custodyOf(primary));
-    const composed = besidePrimary(primary, cleanup);
-    // A failed acquisition or cleanup escapes with its cause before the pass-path assertion: an
-    // equality matcher must never replace the structured failure it was documenting.
-    if (tree === undefined || cleanup !== undefined) throw composed;
-    expect(composed.message).toBe("diagnostic assertion failed");
+    const custody = join(repo.root, "stand-in-member");
+    // An untracked detached leader/member stands in for a startup tree a failed assertion would leak.
+    const leaderPid = spawnStandIn(marker, nonce, custody, nonce);
+    const childPid = await publishedSingle(custody, nonce);
+
+    // The same routine the refusing case runs: here its cleanup succeeds, so the composed path is
+    // never taken and the primary-only matcher runs.
+    await diagnosticPath(marker, nonce, leaderPid, new Error("diagnostic assertion failed"));
+
+    // The one cleanup owner proved both stand-in pids gone.
+    expect(await awaitTreeGone(leaderPid, { timeoutMs: 2_000 })).toBe("gone");
+    expect(await pidGone(childPid)).toBe(true);
   });
 
   it("throws the composed diagnostic instead of an assertion when its cleanup refuses", async () => {
@@ -1191,57 +1260,54 @@ describe("startup", () => {
     temp = repo;
     const nonce = randomUUID();
     const marker = join(repo.root, "diagnostic-cleanup-pids");
-    const script = [
-      'const { spawn } = require("node:child_process");',
-      PUBLISH_RECORD,
-      'const child = spawn(process.execPath, ["-e", "process.on(\'SIGTERM\', () => undefined); setInterval(() => undefined, 1000)"], { stdio: "ignore" });',
-      'process.on("SIGTERM", () => undefined);',
-      `publish(${JSON.stringify(marker)}, ${JSON.stringify(`${nonce} `)} + process.pid + " " + String(child.pid) + "\\n");`,
-      "setInterval(() => undefined, 1000);",
-    ].join("\n");
-    const leader = spawn(process.execPath, ["-e", script], { detached: true, stdio: "ignore" });
-    const leaderPid = leader.pid;
-    if (leaderPid === undefined) throw new Error("stand-in leader did not spawn");
+    const custody = join(repo.root, "diagnostic-cleanup-member");
+    const leaderPid = spawnStandIn(marker, nonce, custody, nonce);
+    const childPid = await publishedSingle(custody, nonce);
+    const diagnostic = new Error("diagnostic assertion failed");
     const realKill = process.kill.bind(process);
     const groupStrikes: number[] = [];
-    let tree: SupervisedTree | undefined;
-    let primary: Error | undefined;
-    let escaped: unknown;
-    // The pair's one group strike is acknowledged and not delivered, so the cleanup this fixture
-    // performs genuinely fails while the original diagnostic must still be the outward failure.
+    // An accepted but undelivered group strike: the shared diagnostic's cleanup genuinely fails while
+    // the group stays observable, so the composed error is the one that escapes.
     const spy = vi.spyOn(process, "kill").mockImplementation(((target: number, signal?: NodeJS.Signals | 0) => {
-      if (tree !== undefined && target === -tree.leader && signal === "SIGKILL") {
+      if (target === -leaderPid && signal === "SIGKILL") {
         groupStrikes.push(target);
         return true;
       }
       return realKill(target, signal ?? 0);
     }) as typeof process.kill);
+    let escaped: unknown;
+    let verification: unknown;
+    let stop: Error | undefined;
     try {
-      tree = await publishedPidsOrSettle(marker, nonce, leaderPid);
-      primary = new Error("diagnostic assertion failed");
-      const cleanup = await reclaimAndProve(tree, custodyOf(primary));
-      const composed = besidePrimary(primary, cleanup);
-      if (tree === undefined || cleanup !== undefined) throw composed;
-      expect(composed.message).toBe("diagnostic assertion failed");
+      escaped = await diagnosticPath(marker, nonce, leaderPid, diagnostic).then(
+        () => undefined,
+        (cause: unknown) => cause,
+      );
+      // What the real routine escaped: the composed diagnostic, never the primary-only matcher.
+      expect(escaped).toBeInstanceOf(Error);
+      const composed = escaped as Error;
+      expect(composed).not.toBe(diagnostic);
+      expect(composed.cause).toBe(diagnostic);
+      expect(composed.message).toContain(diagnostic.message);
+      expect(composed.message).toContain("cleanup:");
+      expect(composed.message).toContain("still running or unconfirmed");
+      expect(composed.message).toContain("remained after the reclaim");
+      // The routine's one shared re-entry spent this fixture's only group budget.
+      expect(groupStrikes).toHaveLength(1);
+      expect(treeState(leaderPid)).toBe("alive");
     } catch (cause) {
-      escaped = cause;
+      verification = cause;
     } finally {
+      // Launch-owned stop/join while the group dispatch is still intercepted: the fixture's teardown
+      // never rides on the settlement implementation the case faults.
+      stop = await stopStandIn(leaderPid, childPid);
       spy.mockRestore();
     }
-    // Independent bounded custody with a fresh budget after the mock: the stand-in is reclaimed
-    // whatever the fixture path above did, and that rescue is never part of the escaped diagnostic.
-    const rescue = await reclaimAndProve(tree ?? leaderPid);
-    if (rescue !== undefined) throw rescue;
-    expect(escaped).toBeInstanceOf(Error);
-    const composed = escaped as Error;
-    // The equality assertion never replaced the composed failure: the primary text, the secondary
-    // cleanup diagnosis and the original cause all survive on the escaped value.
-    expect(composed.message).toContain("diagnostic assertion failed");
-    expect(composed.message).toContain("cleanup:");
-    expect(composed.message).toContain("still running or unconfirmed");
-    expect(composed.message).toContain("remained after the reclaim");
-    expect(composed.cause).toBe(primary);
-    expect(groupStrikes).toHaveLength(1);
+    // A teardown failure is composed beside the captured verification failure, never thrown first.
+    if (verification !== undefined) throw besidePrimary(verification, stop);
+    if (stop !== undefined) throw stop;
+    expect(await awaitTreeGone(leaderPid, { timeoutMs: 2_000 })).toBe("gone");
+    expect(await pidGone(childPid)).toBe(true);
   });
 
   it("reclaims a stand-in group when the readiness marker never publishes", async () => {
@@ -1298,9 +1364,9 @@ describe("startup", () => {
     } finally {
       spy.mockRestore();
     }
-    // The fallback keeps the same pair and the real receipt; a failed acquisition's own receipt is
-    // reused instead of a fresh group budget, and every failure is composed before anything throws.
-    let cleanup = await reclaimAndProve(tree ?? leaderPid, first ?? custodyOf(primary));
+    // The shared re-entry keeps the same pair and the real receipt: a failed acquisition's own
+    // receipt is reused instead of a fresh group budget, and every failure is composed first.
+    let cleanup = await reentry(tree, leaderPid, first, primary);
     if (tree !== undefined) {
       const child = tree.child;
       const proof = await pidGone(child).then(
@@ -1586,10 +1652,10 @@ describe("startup", () => {
     } finally {
       spy.mockRestore();
     }
-    // The cleanup runs on every path, including a failed survivor wait. The captured pair is used
-    // with the actual settlement as prior; a failed acquisition's own receipt is reused rather than a
-    // fresh group budget, and only a premise that never acquired takes leader-only.
-    let cleanup = await reclaimAndProve(tree ?? leaderPid, settled ?? custodyOf(failure));
+    // The shared re-entry runs on every path, including a failed survivor wait: the captured pair is
+    // used with the actual settlement as prior, and only a premise that never acquired takes the
+    // spawn-owned leader with the failed acquisition's own receipt.
+    let cleanup = await reentry(tree, leaderPid, settled, failure);
     if (survivor !== undefined) {
       const proof = await pidGone(survivor).then(
         (gone) => (gone ? undefined : new Error(`${survivor} survived the group reclaim`)),
@@ -1660,34 +1726,25 @@ describe("startup", () => {
     const nonce = randomUUID();
     const foreignNonce = randomUUID();
     const marker = join(repo.root, "missing-pids");
+    const custody = join(repo.root, "missing-member");
     // The record exists but carries a foreign nonce: no pair of this run is ever published, so
     // acquisition fails while the fixture already owns a live leader and its group.
-    const script = [
-      'const { spawn } = require("node:child_process");',
-      PUBLISH_RECORD,
-      'const child = spawn(process.execPath, ["-e", "process.on(\'SIGTERM\', () => undefined); setInterval(() => undefined, 1000)"], { stdio: "ignore" });',
-      'process.on("SIGTERM", () => undefined);',
-      `publish(${JSON.stringify(marker)}, ${JSON.stringify(`${foreignNonce} `)} + process.pid + " " + String(child.pid) + "\\n");`,
-      "setInterval(() => undefined, 1000);",
-    ].join("\n");
-    const leader = spawn(process.execPath, ["-e", script], { detached: true, stdio: "ignore" });
-    const leaderPid = leader.pid;
-    if (leaderPid === undefined) throw new Error("stand-in leader did not spawn");
+    const leaderPid = spawnStandIn(marker, foreignNonce, custody, nonce);
+    const childPid = await publishedSingle(custody, nonce);
 
     let failure: Error | undefined;
-    let foreign: SupervisedTree | undefined;
     let verification: unknown;
+    let stop: Error | undefined;
     try {
       // Synchronized on the controlled publisher, so the negative reader is invoked over a live
       // owned group instead of racing a record it may not have written yet. This bounded read is
       // only the liveness premise; the foreign pair is never this run's cleanup identity.
       await waitForFile(marker);
-      foreign = readTree(marker, foreignNonce);
+      const foreign = readTree(marker, foreignNonce);
       expect(foreign).toBeDefined();
       if (foreign === undefined) throw new Error("the stand-in published no readable foreign pair");
-      const pair = foreign;
-      expect(treeState(pair.leader)).toBe("alive");
-      expect(() => process.kill(pair.child, 0)).not.toThrow();
+      expect(treeState(foreign.leader)).toBe("alive");
+      expect(() => process.kill(foreign.child, 0)).not.toThrow();
 
       // Custody starts at launch: the marker failure escapes only after the owned group is settled.
       failure = await publishedPidsOrSettle(marker, nonce, leaderPid).then(
@@ -1700,15 +1757,16 @@ describe("startup", () => {
       // The acquisition's own receipt is real: one leader-only settlement reclaimed the group.
       expect(custodyOf(failure)).toMatchObject({ disposition: "reclaimed", dispatched: true, groupDispatched: true });
       expect(await awaitTreeGone(leaderPid, { timeoutMs: 2_000 })).toBe("gone");
-      expect(await pidGone(pair.child)).toBe(true);
+      expect(await pidGone(childPid)).toBe(true);
     } catch (cause) {
       verification = cause;
+    } finally {
+      // Launch-owned bounded stop/join, taken from spawn publications only: it runs even when the
+      // proof above regressed and never counts as the acquisition's own cleanup.
+      stop = await stopStandIn(leaderPid, childPid);
     }
-    // Independent bounded custody, registered at launch: it runs even when the proof above regressed
-    // and is never credited as the acquisition's own cleanup.
-    const rescue = await reclaimAndProve(leaderPid);
-    if (verification !== undefined) throw besidePrimary(verification, rescue);
-    if (rescue !== undefined) throw rescue;
+    if (verification !== undefined) throw besidePrimary(verification, stop);
+    if (stop !== undefined) throw stop;
   });
 
   it("does not open a second group budget after a failed acquisition strike", async () => {
@@ -1716,18 +1774,10 @@ describe("startup", () => {
     temp = repo;
     const nonce = randomUUID();
     const marker = join(repo.root, "acknowledged-pids");
+    const custody = join(repo.root, "acknowledged-member");
     // A foreign nonce: this run can never acquire the pair, while its leader-owned group stays live.
-    const script = [
-      'const { spawn } = require("node:child_process");',
-      PUBLISH_RECORD,
-      'const child = spawn(process.execPath, ["-e", "process.on(\'SIGTERM\', () => undefined); setInterval(() => undefined, 1000)"], { stdio: "ignore" });',
-      'process.on("SIGTERM", () => undefined);',
-      `publish(${JSON.stringify(marker)}, ${JSON.stringify(`${randomUUID()} `)} + process.pid + " " + String(child.pid) + "\\n");`,
-      "setInterval(() => undefined, 1000);",
-    ].join("\n");
-    const leader = spawn(process.execPath, ["-e", script], { detached: true, stdio: "ignore" });
-    const leaderPid = leader.pid;
-    if (leaderPid === undefined) throw new Error("stand-in leader did not spawn");
+    const leaderPid = spawnStandIn(marker, randomUUID(), custody, nonce);
+    const childPid = await publishedSingle(custody, nonce);
     const realKill = process.kill.bind(process);
     const groupStrikes: number[] = [];
     // An acknowledged but undelivered group strike: the fixture pays for the one group signal while
@@ -1740,8 +1790,8 @@ describe("startup", () => {
       return realKill(target, signal ?? 0);
     }) as typeof process.kill);
     let failure: Error | undefined;
-    let reentry: Settlement | undefined;
     let verification: unknown;
+    let stop: Error | undefined;
     try {
       await waitForFile(marker);
       expect(treeState(leaderPid)).toBe("alive");
@@ -1752,8 +1802,8 @@ describe("startup", () => {
       );
       // The acquisition's own strike and its unconfirmed receipt survive on the escaped diagnostic,
       // so nothing downstream has to rebuild them from its text.
-      const custody = custodyOf(failure);
-      expect(custody).toMatchObject({ disposition: "unconfirmed", dispatched: true, groupDispatched: true });
+      const carried = custodyOf(failure);
+      expect(carried).toMatchObject({ disposition: "unconfirmed", dispatched: true, groupDispatched: true });
       expect(failure?.message).toContain("published no usable pids");
       expect(failure?.message).toContain("still running or unconfirmed");
       expect(failure?.message).toContain("remained after the reclaim");
@@ -1761,27 +1811,34 @@ describe("startup", () => {
       expect(groupStrikes).toHaveLength(1);
       expect(treeState(leaderPid)).toBe("alive");
 
-      // Re-entry with that exact receipt waits only: the one group budget is not reopened, and the
-      // acquisition's own notes are kept at the head of the attempt instead of being rewritten.
-      reentry = await settleLeaderOnly(leaderPid, "the Hub exited without joining it", custody);
-      expect(reentry).toMatchObject({ disposition: "unconfirmed", dispatched: true, groupDispatched: true });
-      expect(custody?.notes).toContain(`supervised tree group ${leaderPid} still running or unconfirmed; disposition unconfirmed`);
-      expect(reentry.notes.slice(0, custody?.notes.length)).toEqual(custody?.notes);
+      // The actual shared re-entry, driven with the carried receipt while the group stays observable
+      // and the strike counter is active: it waits on the spent budget instead of striking again.
+      const denied = await reentry(undefined, leaderPid, undefined, failure);
+      expect(denied).toBeDefined();
+      // Dropping the carried prior at that shared handoff opens a second acknowledged dispatch here,
+      // so the dispatch count is the first thing this re-entry proves.
       expect(groupStrikes).toHaveLength(1);
+      expect(treeState(leaderPid)).toBe("alive");
+      expect(denied?.message).toContain("still running after a dispatched kill");
+      expect(denied?.message).toContain("remained after the reclaim");
+      // The carried attempt's diagnostics stay at the head of the re-entry, never rewritten.
+      expect(denied?.message?.startsWith(carried?.notes.join("; ") ?? "")).toBe(true);
+      expect(carried?.notes).toContain(`supervised tree group ${leaderPid} still running or unconfirmed; disposition unconfirmed`);
     } catch (cause) {
       verification = cause;
     } finally {
+      // Launch-owned stop/join while the group dispatch is still intercepted: direct custody, not a
+      // second settlement, so the teardown does not depend on the code this case faults.
+      stop = await stopStandIn(leaderPid, childPid);
       spy.mockRestore();
     }
-    // Independent bounded custody after the mock: a fresh budget reclaims the stand-in, and it is
-    // never read as the acquisition's own cleanup.
-    const rescue = await reclaimAndProve(leaderPid);
-    if (verification !== undefined) throw besidePrimary(verification, rescue);
-    if (rescue !== undefined) throw rescue;
-    // The rescue reclaimed the stand-in, but it is not the acquisition's own record: the unconfirmed
-    // receipt it escaped with still stands, and the process tree is now independently proven gone.
+    // A teardown failure is composed beside the captured verification failure, never thrown first.
+    if (verification !== undefined) throw besidePrimary(verification, stop);
+    if (stop !== undefined) throw stop;
+    // The teardown never rewrites the acquisition's own record, and the stand-in is now proven gone.
     expect(custodyOf(failure)?.disposition).toBe("unconfirmed");
     expect(await awaitTreeGone(leaderPid, { timeoutMs: 2_000 })).toBe("gone");
+    expect(await pidGone(childPid)).toBe(true);
   });
 
   it("composes a primary failure with a cleanup that could not settle the tree", async () => {
@@ -1825,9 +1882,9 @@ describe("startup", () => {
       primary = cause;
     }
     spy.mockRestore();
-    // The real cleanup after the mock is restored: this run owns the tree it started, and a failed
-    // acquisition's own receipt is reused instead of a second group budget.
-    const sweep = await reclaimAndProve(tree ?? leaderPid, custodyOf(primary));
+    // The real cleanup after the mock is restored: this run owns the tree it started, and the shared
+    // re-entry reuses a failed acquisition's own receipt instead of a second group budget.
+    const sweep = await reentry(tree, leaderPid, undefined, primary);
     if (primary !== undefined) throw besidePrimary(primary, sweep);
     if (sweep !== undefined) throw sweep;
   });
