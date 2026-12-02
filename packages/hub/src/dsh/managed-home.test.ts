@@ -16,7 +16,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import * as os from "node:os";
-import { join, parse } from "node:path";
+import { basename, dirname, join, parse } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { accountHome, openHome, type HomeHandle } from "./snapshot.ts";
 import {
@@ -32,9 +32,26 @@ import {
 let base: string;
 let stateDir: string;
 
-/** The refusals must leave the account home and the temp root exactly as found. */
+/** The refusals must leave the controlled fixture exactly as found; the live account home is not evidence. */
 function world(): unknown {
-  return { account: readdirSync(accountHome()).sort(), base: readdirSync(base).sort(), mtime: statSync(base).mtimeMs };
+  return { base: readdirSync(base).sort(), mtime: statSync(base).mtimeMs };
+}
+
+/** The account home's alternate-cased spelling where this filesystem folds case, else undefined. */
+function foldedAccountHome(): string | undefined {
+  const home = accountHome();
+  const segment = basename(home).replace(/[a-z]/gi, (letter) =>
+    letter === letter.toLowerCase() ? letter.toUpperCase() : letter.toLowerCase(),
+  );
+  const variant = join(dirname(home), segment);
+  if (variant === home) return undefined;
+  try {
+    const spelled = statSync(variant);
+    const real = statSync(home);
+    return spelled.dev === real.dev && spelled.ino === real.ino ? variant : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 function expectRefused(value: string | undefined, code: ManagedHomeCode): void {
@@ -65,6 +82,30 @@ describe("resolveManagedHome refusals", () => {
     expectRefused(accountHome(), "DSH_HOME_FORBIDDEN");
     expectRefused(join(accountHome(), ".dsh"), "DSH_HOME_FORBIDDEN");
     expectRefused(join(accountHome(), ".dsh", "profiles"), "DSH_HOME_FORBIDDEN");
+  });
+
+  it("refuses a differently cased account home and default dsh home where the filesystem folds case", () => {
+    const variant = foldedAccountHome();
+    if (variant === undefined) return;
+
+    expectRefused(variant, "DSH_HOME_FORBIDDEN");
+    expectRefused(join(variant, ".DSH"), "DSH_HOME_FORBIDDEN");
+    expectRefused(join(variant, ".DSH", "profiles"), "DSH_HOME_FORBIDDEN");
+  });
+
+  it("still allows a new child of the account home", () => {
+    expect(resolveManagedHome(join(accountHome(), "mstar-managed-home-probe"), stateDir)).toMatchObject({
+      ok: true,
+      ownership: "absent",
+    });
+  });
+
+  it("refuses an oversized marker without holding it to the marker text", () => {
+    const oversized = join(base, "oversized");
+    mkdirSync(oversized);
+    writeFileSync(join(oversized, MANAGED_HOME_MARKER), "x".repeat(64 * 1024));
+
+    expectRefused(oversized, "DSH_HOME_NOT_MANAGED");
   });
 
   it("refuses the state directory, its children and its ancestors", () => {
@@ -125,6 +166,18 @@ describe("resolveManagedHome acceptance", () => {
       ok: true,
       path: join(realpathSync(base), "owned"),
       identity: { path: join(realpathSync(base), "owned") },
+      ownership: "marked",
+    });
+  });
+
+  it("records an existing empty directory as empty ownership", () => {
+    const empty = join(base, "empty");
+    mkdirSync(empty);
+
+    expect(resolveManagedHome(empty, stateDir)).toMatchObject({
+      ok: true,
+      path: join(realpathSync(base), "empty"),
+      ownership: "empty",
     });
   });
 
@@ -132,6 +185,7 @@ describe("resolveManagedHome acceptance", () => {
     expect(resolveManagedHome(join(base, "managed"), stateDir)).toEqual({
       ok: true,
       path: join(realpathSync(base), "managed"),
+      ownership: "absent",
     });
   });
 });
@@ -236,6 +290,29 @@ describe("openManagedHome", () => {
       "DSH_HOME_CHANGED",
     );
     expect(closed).toBe(true);
+  });
+
+  it("refuses a marked directory whose marker was removed after resolution", () => {
+    const dir = join(base, "owned");
+    mkdirSync(dir);
+    chmodSync(dir, 0o777);
+    const marker = join(dir, MANAGED_HOME_MARKER);
+    writeFileSync(marker, MANAGED_HOME_MARKER_TEXT);
+    const resolution = resolved("owned");
+    rmSync(marker);
+
+    expectCode(() => openManagedHome(resolution), "DSH_HOME_NOT_MANAGED");
+    expect(existsSync(marker)).toBe(false);
+    expect(statSync(dir).mode & 0o777).toBe(0o777);
+  });
+
+  it("refuses a directory marked after resolution observed it empty", () => {
+    const dir = join(base, "open");
+    mkdirSync(dir);
+    const resolution = resolved("open");
+    writeFileSync(join(dir, MANAGED_HOME_MARKER), MANAGED_HOME_MARKER_TEXT);
+
+    expectCode(() => openManagedHome(resolution), "DSH_HOME_NOT_MANAGED");
   });
 
   it("refuses a resolved directory that was renamed before it was opened", () => {

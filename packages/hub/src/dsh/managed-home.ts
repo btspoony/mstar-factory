@@ -1,5 +1,5 @@
-import { fchmodSync, fstatSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, writeFileSync, type Stats } from "node:fs";
-import { dirname, isAbsolute, join, resolve, sep } from "node:path";
+import { closeSync, fchmodSync, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, opendirSync, readSync, realpathSync, renameSync, rmSync, statSync, writeFileSync, type Stats } from "node:fs";
+import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import {
   accountHome,
   canonicalPath,
@@ -29,6 +29,8 @@ export interface ManagedHomeResolution {
   readonly path: string;
   /** Present iff the final directory existed at resolution. */
   readonly identity?: HomeIdentity;
+  /** The exact ownership observed at resolution, enforced unchanged at open. */
+  readonly ownership: "absent" | "empty" | "marked";
 }
 
 export type ManagedHomeRefusal = { readonly ok: false; readonly code: ManagedHomeCode; readonly message: string };
@@ -47,7 +49,9 @@ function refuse(code: ManagedHomeCode, message: string): ManagedHomeRefusal {
 
 type MarkerState = "valid" | "absent" | "invalid";
 
-/** A marker that is not a regular file or does not hold exactly the Hub's text proves no ownership. */
+const MARKER_BYTES = Buffer.byteLength(MANAGED_HOME_MARKER_TEXT);
+
+/** A marker of another size, not a regular file, or not holding exactly the Hub's text proves no ownership. */
 function markerState(dir: string): MarkerState {
   const marker = join(dir, MANAGED_HOME_MARKER);
   let entry: Stats;
@@ -56,11 +60,31 @@ function markerState(dir: string): MarkerState {
   } catch (error) {
     return codeOf(error) === "ENOENT" ? "absent" : "invalid";
   }
-  if (!entry.isFile()) return "invalid";
+  if (!entry.isFile() || entry.size !== MARKER_BYTES) return "invalid";
+  let fd: number;
   try {
-    return readFileSync(marker, "utf8") === MANAGED_HOME_MARKER_TEXT ? "valid" : "invalid";
+    fd = openSync(marker, "r");
   } catch {
     return "invalid";
+  }
+  try {
+    const bytes = Buffer.alloc(MARKER_BYTES);
+    const read = readSync(fd, bytes, 0, MARKER_BYTES, 0);
+    return read === MARKER_BYTES && bytes.toString("utf8") === MANAGED_HOME_MARKER_TEXT ? "valid" : "invalid";
+  } catch {
+    return "invalid";
+  } finally {
+    closeSync(fd);
+  }
+}
+
+/** Reads at most one entry: ownership only asks whether a directory is populated, never how. */
+function hasEntries(dir: string): boolean {
+  const stream = opendirSync(dir);
+  try {
+    return stream.readSync() !== null;
+  } finally {
+    stream.closeSync();
   }
 }
 
@@ -88,6 +112,45 @@ function sharesAncestor(path: string, target: string): boolean {
     if (found !== undefined && found.dev === wanted.dev && found.ino === wanted.ino) return true;
     const parent = dirname(current);
     if (parent === current) return false;
+    current = parent;
+  }
+}
+
+/** Whether both spellings name the same existing entry, whatever their case. */
+function sharesIdentity(path: string, target: string): boolean {
+  const first = identity(path);
+  const second = identity(target);
+  return first !== undefined && second !== undefined && first.dev === second.dev && first.ino === second.ino;
+}
+
+function swapCase(segment: string): string {
+  return segment.replace(/[a-z]/gi, (letter) => (letter === letter.toLowerCase() ? letter.toUpperCase() : letter.toLowerCase()));
+}
+
+/**
+ * The only case-fold evidence available when `~/.dsh` does not exist: an alternate-cased spelling of
+ * the existing account home that resolves to the same directory. No evidence means no ruling.
+ */
+function foldsCase(home: string): boolean {
+  const alternate = join(dirname(home), swapCase(basename(home)));
+  return alternate !== home && sharesIdentity(home, alternate);
+}
+
+/**
+ * The segment directly under `home` in `path`, found by identity so a differently cased spelling of
+ * the account home still locates it. `undefined` when `path` is not inside `home`.
+ */
+function firstSegmentInside(path: string, home: string): string | undefined {
+  const wanted = identity(home);
+  if (wanted === undefined) return undefined;
+  let current = path;
+  let segment: string | undefined;
+  for (;;) {
+    const found = identity(current);
+    if (found !== undefined && found.dev === wanted.dev && found.ino === wanted.ino) return segment;
+    const parent = dirname(current);
+    if (parent === current) return undefined;
+    segment = basename(current);
     current = parent;
   }
 }
@@ -125,9 +188,19 @@ export function resolveManagedHome(
     return refuse("DSH_HOME_INVALID", causeOf(error));
   }
 
-  if (path === realHome) return refuse("DSH_HOME_FORBIDDEN", `the managed home cannot be the account home: ${path}`);
-  if (path === dotDsh || path.startsWith(`${dotDsh}${sep}`)) {
+  if (sharesIdentity(path, realHome)) {
+    return refuse("DSH_HOME_FORBIDDEN", `the managed home cannot be the account home: ${path}`);
+  }
+  if (sharesIdentity(path, dotDsh) || sharesAncestor(path, dotDsh)) {
     return refuse("DSH_HOME_FORBIDDEN", `the managed home cannot be dsh's default home: ${path}`);
+  }
+  if (identity(dotDsh) === undefined) {
+    // No inode evidence exists for an absent default home; the exact spelling is still refused, and
+    // another casing only when the filesystem itself proves it folds case.
+    const first = firstSegmentInside(path, realHome);
+    if (first === ".dsh" || (first !== undefined && foldsCase(realHome) && first.toLowerCase() === ".dsh")) {
+      return refuse("DSH_HOME_FORBIDDEN", `the managed home cannot be dsh's default home: ${path}`);
+    }
   }
 
   if (containedDestinations(path, state).ok || containedDestinations(state, path).ok) {
@@ -156,22 +229,23 @@ export function resolveManagedHome(
     return refuse("DSH_HOME_NOT_DIRECTORY", `the managed home must be a directory: ${spelling}`);
   }
   if (entry !== undefined) {
-    let names: string[];
+    let populated: boolean;
     try {
-      names = readdirSync(path);
+      populated = hasEntries(path);
     } catch (error) {
       return refuse("DSH_HOME_INVALID", `${path}: ${causeOf(error)}`);
     }
-    if (names.length > 0 && markerState(path) !== "valid") {
+    if (populated && markerState(path) !== "valid") {
       return refuse(
         "DSH_HOME_NOT_MANAGED",
         `the directory is not empty and carries no valid ${MANAGED_HOME_MARKER}: ${path}`,
       );
     }
+    const ownership = populated ? "marked" : "empty";
+    return { ok: true, path, ownership, identity: { path, dev: entry.dev, ino: entry.ino } };
   }
 
-  if (entry === undefined) return { ok: true, path };
-  return { ok: true, path, identity: { path, dev: entry.dev, ino: entry.ino } };
+  return { ok: true, path, ownership: "absent" };
 }
 
 /** The managed-home failure callers branch on; `code` carries the spec's DSH_HOME_* name. */
@@ -217,15 +291,6 @@ function codeOf(error: unknown): string | undefined {
 
 function notManaged(path: string): ManagedHomeError {
   return new ManagedHomeError("DSH_HOME_NOT_MANAGED", `DSH_HOME_NOT_MANAGED: ${path} carries no valid ${MANAGED_HOME_MARKER}`);
-}
-
-/** Whether the directory holds nothing at all; an unreadable directory is not proven empty. */
-function isEmpty(dir: string): boolean {
-  try {
-    return readdirSync(dir).length === 0;
-  } catch {
-    return false;
-  }
 }
 
 /** Whether the canonical spelling already names an entry; used only to refuse, never as ownership proof. */
@@ -289,16 +354,26 @@ function openApproved(identity: HomeIdentity, seams: ManagedHomeSeams): HomeHand
 }
 
 /**
- * Proves ownership at mutation time and reports whether the marker must still be written: a marker,
- * once present, must still hold exactly the Hub's text; an absent marker is allowed only for the
- * directory this call created or a resolved directory that is still empty. Foreign content is never
- * chmodded or marked.
+ * Enforces the ownership state observed at resolution: `marked` still requires the exact marker,
+ * `empty` still requires no marker and an empty directory, and `absent` is proved by the pinned
+ * staging creation. A removed or newly appearing marker, foreign content or a conflict is refused.
  */
-function validateOwnership(path: string, created: boolean, resolvedExisting: boolean): boolean {
+function validateOwnership(path: string, ownership: ManagedHomeResolution["ownership"]): boolean {
   const state = markerState(path);
-  if (state === "valid") return false;
-  if (state === "invalid") throw notManaged(path);
-  if (!created && !(resolvedExisting && isEmpty(path))) throw notManaged(path);
+  if (ownership === "marked") {
+    if (state !== "valid") throw notManaged(path);
+    return false;
+  }
+  if (state !== "absent") throw notManaged(path);
+  if (ownership === "empty") {
+    let populated: boolean;
+    try {
+      populated = hasEntries(path);
+    } catch {
+      throw notManaged(path);
+    }
+    if (populated) throw notManaged(path);
+  }
   return true;
 }
 
@@ -310,6 +385,7 @@ const openedResolutions = new WeakMap<ManagedHomeResolution, HomeIdentity>();
 // cooperative app-owned writers use the same identity contract.
 export function openManagedHome(resolved: ManagedHomeResolution, seams: ManagedHomeSeams = {}): ManagedHome {
   const path = resolved.path;
+  const reopened = openedResolutions.has(resolved);
   const recorded = resolved.identity ?? openedResolutions.get(resolved);
   let identity: HomeIdentity;
   let handle: HomeHandle;
@@ -332,7 +408,7 @@ export function openManagedHome(resolved: ManagedHomeResolution, seams: ManagedH
   try {
     // The canonical spelling must still name the pinned inode before anything is mutated.
     if (created) verifyHomePath(approved);
-    const writeMarker = validateOwnership(path, created, resolved.identity !== undefined);
+    const writeMarker = validateOwnership(path, reopened ? "marked" : resolved.ownership);
     try {
       fchmodSync(handle.fd, 0o700);
     } catch (error) {
