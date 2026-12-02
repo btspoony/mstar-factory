@@ -314,10 +314,11 @@ describe("stageRuntime", () => {
       return runResult();
     };
 
-    const result = await stageRuntime(managedHome(), { run, installDeadlineMs: 50 });
+    // The staged probe shares this deadline, so it must stay well above a probe spawn.
+    const result = await stageRuntime(managedHome(), { run, installDeadlineMs: 1_000 });
 
     expect(result.ok).toBe(true);
-    expect(deadline).toBe(50);
+    expect(deadline).toBe(1_000);
   });
 
   it("carries installDeadlineMs into the staged probe", async () => {
