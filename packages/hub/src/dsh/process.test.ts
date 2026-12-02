@@ -365,6 +365,18 @@ describe("collectTree", () => {
     expect(collected.exit).toEqual({ code: 0, signal: null });
   });
 
+  it("meters stdout without retaining it in the count mode", async () => {
+    const dir = directory("dsh-collect-");
+    const childScript = script(dir, "child.cjs", 'process.stdout.write("x".repeat(128));');
+    const child = launchTree(process.execPath, [childScript], { deadlineMs: 60_000 });
+
+    const collected = await collectTree(child, { stdoutBytes: 1_024, stderrBytes: 32, stdoutMode: "count" });
+
+    expect(collected.stdout).toBe("");
+    expect(collected.stdoutOversized).toBe(false);
+    expect(collected.exit).toEqual({ code: 0, signal: null });
+  });
+
   it("mirrors forced output when a descendant holds the pipes", async () => {
     const dir = directory("dsh-collect-");
     const pidFile = join(dir, "descendant.pid");

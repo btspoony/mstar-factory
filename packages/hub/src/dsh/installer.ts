@@ -5,6 +5,7 @@ import type { ManagedHome } from "./managed-home.ts";
 import { DSH_PIN } from "./pin.ts";
 import { collectTree, launchTree, OUTPUT_LIMIT_BYTES, type Collected, type CollectLimits, type TreeChild, type TreeExit, type TreeState } from "./process.ts";
 import { redact } from "./redact.ts";
+import { containedDestinations } from "./snapshot.ts";
 
 export const DSH_PACKAGE = "@deepseek-ai/dsh";
 export const RUNTIME_DIR = "runtime";
@@ -21,7 +22,9 @@ export type InstallCode =
   | "DSH_INSTALL_VERSION_MISMATCH"
   | "DSH_INSTALL_STAGING_POLLUTED"
   | "DSH_INSTALL_PUBLISH_FAILED"
-  | "DSH_INSTALL_HOME_CHANGED";
+  | "DSH_INSTALL_HOME_CHANGED"
+  | "DSH_INSTALL_BUSY"
+  | "DSH_INSTALL_PATH_UNSAFE";
 
 export interface InstalledRuntime {
   readonly executable: string;
@@ -56,12 +59,14 @@ export interface ResidueCleanupFailure {
   readonly cause: string;
 }
 
-/** One supervised npm child: the exit, a bounded stderr, the reaped tree and the deadline flag. */
+/** One supervised npm child: the exit, a bounded stderr, the reaped tree, the deadline and output flags. */
 export interface InstallOutcome {
   readonly exit: TreeExit;
   readonly stderr: string;
   readonly descendants: TreeState;
   readonly timedOut: boolean;
+  readonly forced: boolean;
+  readonly stdoutOversized: boolean;
 }
 
 /** The npm command seam: production is the `launchTree` child; tests replace it. */
@@ -184,19 +189,38 @@ export function stagingEntries(staging: string): string[] {
 
 const defaultInstallRun: InstallRun = async (argv, env, deadlineMs) => {
   const child = launchTree(process.execPath, argv, { env, deadlineMs });
-  const collected = await collectTree(child, { stdoutBytes: OUTPUT_LIMIT_BYTES, stderrBytes: STDERR_LIMIT_BYTES, stderrMode: "tail" });
+  const collected = await collectTree(child, {
+    stdoutBytes: OUTPUT_LIMIT_BYTES,
+    stderrBytes: STDERR_LIMIT_BYTES,
+    stderrMode: "tail",
+    stdoutMode: "count",
+  });
   if (child.spawnError !== undefined) throw child.spawnError;
-  return { exit: collected.exit, stderr: collected.stderr, descendants: collected.descendants, timedOut: child.deadline.expired };
+  return {
+    exit: collected.exit,
+    stderr: collected.stderr,
+    descendants: collected.descendants,
+    timedOut: child.deadline.expired,
+    forced: collected.forced,
+    stdoutOversized: collected.stdoutOversized,
+  };
 };
 
 function refuse(code: InstallCode, detail: string): InstallRefusal {
   return { ok: false, code, message: `${code}: ${detail}` };
 }
 
+/** A canonical path outside the owned root is refused before it is used. */
+function containmentRefusal(root: string, paths: readonly string[]): InstallRefusal | undefined {
+  const check = containedDestinations(root, ...paths);
+  if (check.ok) return undefined;
+  return refuse("DSH_INSTALL_PATH_UNSAFE", `${check.path} resolves outside ${root}: ${check.canonical}`);
+}
+
 /**
- * Installs the exact pin into `<home>/.staging-<pid>` and verifies it; publication is Task 4's
- * `ensureInstalled`. Setup and cleanup failures stay refusals; every failure removes its staging
- * directory and reports any residue it could not remove.
+ * Builds and verifies one candidate in `<home>/.staging-<pid>`; publication and residue preflight
+ * belong to `ensureInstalled`. The home is re-verified after every await before any pathname access,
+ * so a replaced home is never mutated or cleaned through the stale spelling.
  */
 export async function stageRuntime(
   home: ManagedHome,
@@ -214,20 +238,25 @@ export async function stageRuntime(
       return [staging];
     }
   };
-  const failed = (code: InstallCode, detail: string): InstallRefusal => {
+  const withCleanup = (refusal: InstallRefusal): InstallRefusal => {
     const residue = cleanupStaging();
-    return residue.length === 0 ? refuse(code, detail) : { ...refuse(code, detail), cleanup: residue };
+    return residue.length === 0 ? refusal : { ...refusal, cleanup: residue };
+  };
+  const failed = (code: InstallCode, detail: string): InstallRefusal => withCleanup(refuse(code, detail));
+  // A replaced home leaves the candidate where it was created; the stale path is reported, not removed.
+  const verify = (): InstallRefusal | undefined => {
+    try {
+      home.verify();
+      return undefined;
+    } catch (error) {
+      return {
+        ...refuse("DSH_INSTALL_HOME_CHANGED", redact(error instanceof Error ? error.message : String(error))),
+        ...(created && staging !== undefined ? { cleanup: [staging] } : {}),
+      };
+    }
   };
 
   try {
-    const residue = removeResidue(home, remove);
-    if (residue.length > 0) {
-      const detail = residue.map((failure) => `${failure.path} (${redact(failure.cause)})`).join(", ");
-      return {
-        ...refuse("DSH_INSTALL_FAILED", `initial residue removal failed: ${detail}`),
-        cleanup: residue.map((failure) => failure.path),
-      };
-    }
     staging = join(home.identity.path, `${STAGING_PREFIX}${process.pid}`);
     mkdirSync(staging);
     created = true;
@@ -247,11 +276,17 @@ export async function stageRuntime(
         deadlineMs,
       );
     } catch (error) {
+      const swapped = verify();
+      if (swapped !== undefined) return swapped;
       return failed("DSH_INSTALL_FAILED", redact(error instanceof Error ? error.message : String(error)));
     }
+    const swappedAfterRun = verify();
+    if (swappedAfterRun !== undefined) return swappedAfterRun;
     // A tree that is not confirmed gone could still mutate the candidate after verification.
     if (outcome.descendants !== "gone") return failed("DSH_INSTALL_FAILED", `the npm install tree is still ${outcome.descendants}`);
     if (outcome.timedOut) return failed("DSH_INSTALL_TIMEOUT", `npm install did not finish within ${deadlineMs} ms`);
+    if (outcome.forced) return failed("DSH_INSTALL_FAILED", "npm closed before EOF; the candidate may still be in use");
+    if (outcome.stdoutOversized) return failed("DSH_INSTALL_FAILED", "npm stdout exceeded the output bound");
     if (outcome.exit.code !== 0 || outcome.exit.signal !== null) {
       const tail = redact(outcome.stderr.trim()).slice(-STDERR_TAIL_CHARS);
       const reason = tail.length > 0 ? tail : outcome.exit.signal !== null ? `signal ${outcome.exit.signal}` : `exit ${String(outcome.exit.code)}`;
@@ -259,16 +294,20 @@ export async function stageRuntime(
     }
 
     const packageDir = join(staging, "node_modules", DSH_PACKAGE);
+    const unsafe = containmentRefusal(staging, [
+      join(packageDir, "lib", "bin.js"),
+      ...NOTICES.map((name) => join(packageDir, name)),
+    ]);
+    if (unsafe !== undefined) return withCleanup(unsafe);
     for (const name of ["lib/bin.js", ...NOTICES]) {
       if (!existsSync(join(packageDir, name))) return failed("DSH_INSTALL_INCOMPLETE", `${name} is missing from the installed package`);
     }
     for (const name of NOTICES) copyFileSync(join(packageDir, name), join(staging, name));
 
     const probed = await probeVersion(home, staging, join(packageDir, "lib", "bin.js"));
-    if (!probed.ok) {
-      const residue = cleanupStaging();
-      return residue.length === 0 ? probed : { ...probed, cleanup: residue };
-    }
+    const swappedAfterProbe = verify();
+    if (swappedAfterProbe !== undefined) return swappedAfterProbe;
+    if (!probed.ok) return withCleanup(probed);
 
     const entries = stagingEntries(staging);
     const unexpected = entries.filter((name) => !STAGING_ALLOWLIST.includes(name));
@@ -309,15 +348,14 @@ export async function probeVersion(
   if (child.spawnError !== undefined) {
     return refuse("DSH_INSTALL_FAILED", `the probe could not start: ${redact(child.spawnError.message)}`);
   }
-  const version = collected.stdout.trim();
+  if (collected.forced) return refuse("DSH_INSTALL_FAILED", "the probe closed before EOF; the output may be incomplete");
+  if (collected.stdoutOversized) return refuse("DSH_INSTALL_FAILED", "the probe stdout exceeded the output bound");
   if (child.deadline.expired) return refuse("DSH_INSTALL_VERSION_MISMATCH", `the probe did not finish within ${VERSION_PROBE_TIMEOUT_MS} ms`);
   if (collected.exit.code !== 0) {
     const detail = collected.exit.signal !== null ? `signal ${collected.exit.signal}` : `exit ${String(collected.exit.code)}`;
     return refuse("DSH_INSTALL_VERSION_MISMATCH", `the probe ended with ${detail}`);
   }
-  if (collected.stdoutOversized || collected.forced) {
-    return refuse("DSH_INSTALL_VERSION_MISMATCH", "the probe output was not complete");
-  }
+  const version = collected.stdout.trim();
   if (version !== DSH_PIN.version) {
     const found = Buffer.from(redact(version)).subarray(0, MISMATCH_DETAIL_BYTES).toString("utf8");
     return refuse("DSH_INSTALL_VERSION_MISMATCH", `expected ${DSH_PIN.version}, found ${version.length === 0 ? "nothing" : found}`);
@@ -361,6 +399,10 @@ export async function ensureInstalled(
     // A replaced home is refused before any owned path is read or mutated.
     const changedBefore = verify();
     if (changedBefore !== undefined) return changedBefore;
+
+    // The marker binds the home; these owned paths must still resolve inside it before any use.
+    const unsafe = containmentRefusal(homePath, [executable, join(homePath, NPM_CACHE_DIR)]);
+    if (unsafe !== undefined) return unsafe;
 
     const residue = removeResidue(home, remove);
     if (residue.length > 0) {

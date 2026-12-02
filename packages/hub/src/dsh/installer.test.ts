@@ -156,6 +156,8 @@ function runResult(
     readonly stderr?: string;
     readonly descendants?: "alive" | "unverified";
     readonly timedOut?: boolean;
+    readonly forced?: boolean;
+    readonly stdoutOversized?: boolean;
   } = {},
 ): InstallOutcome {
   return {
@@ -163,6 +165,8 @@ function runResult(
     stderr: overrides.stderr ?? "",
     descendants: overrides.descendants ?? "gone",
     timedOut: overrides.timedOut ?? false,
+    forced: overrides.forced ?? false,
+    stdoutOversized: overrides.stdoutOversized ?? false,
   };
 }
 
@@ -448,30 +452,6 @@ describe("stageRuntime", () => {
     expect(readFileSync(staging, "utf8")).toBe("foreign\n");
   });
 
-  it("classifies an initial residue-removal failure with the surviving path and cause", async () => {
-    const residuePath = join(managedHome().identity.path, `${STAGING_PREFIX}999`);
-    mkdirSync(residuePath);
-    const run: InstallRun = async () => {
-      throw new Error("must not run");
-    };
-
-    const result = await stageRuntime(managedHome(), {
-      run,
-      remove: () => {
-        throw new Error("EACCES: permission denied, rm");
-      },
-    });
-
-    expect(result.ok).toBe(false);
-    if (result.ok) return;
-    expect(result.code).toBe("DSH_INSTALL_FAILED");
-    expect(result.cleanup).toEqual([residuePath]);
-    expect(result.message).toContain(residuePath);
-    expect(result.message).toContain("EACCES");
-    expect(existsSync(residuePath)).toBe(true);
-    expect(existsSync(join(managedHome().identity.path, `${STAGING_PREFIX}${process.pid}`))).toBe(false);
-  });
-
   it("preserves the primary refusal and reports residue when cleanup fails", async () => {
     const run: InstallRun = async (argv) => {
       const staging = stagingDirOf(argv);
@@ -493,6 +473,111 @@ describe("stageRuntime", () => {
     expect(result.code).toBe("DSH_INSTALL_STAGING_POLLUTED");
     expect(result.cleanup).toEqual([staging]);
     expect(existsSync(staging)).toBe(true);
+  });
+
+  it("refuses a forced npm child even with a zero exit and removes the staging directory", async () => {
+    const run: InstallRun = async (argv) => {
+      writeStagedPackage(stagingDirOf(argv));
+      return runResult({ forced: true });
+    };
+
+    const result = await stageRuntime(managedHome(), { run });
+
+    expect(result.ok).toBe(false);
+    if (result.ok) return;
+    expect(result.code).toBe("DSH_INSTALL_FAILED");
+    expect(result.message).toMatch(/before EOF/);
+    expect(stagingResidue()).toEqual([]);
+  });
+
+  it("refuses npm stdout that crossed the bound and removes the staging directory", async () => {
+    const run: InstallRun = async (argv) => {
+      writeStagedPackage(stagingDirOf(argv));
+      return runResult({ stdoutOversized: true });
+    };
+
+    const result = await stageRuntime(managedHome(), { run });
+
+    expect(result.ok).toBe(false);
+    if (result.ok) return;
+    expect(result.code).toBe("DSH_INSTALL_FAILED");
+    expect(result.message).toContain("stdout");
+    expect(stagingResidue()).toEqual([]);
+  });
+
+  it("refuses a home swapped during a failed npm run and never deletes through the stale path", async () => {
+    const dir = managedHome().identity.path;
+    const away = join(base, "away-npm");
+    const stagingName = `${STAGING_PREFIX}${process.pid}`;
+    const run: InstallRun = async () => {
+      renameSync(dir, away);
+      mkdirSync(dir);
+      mkdirSync(join(dir, stagingName));
+      writeFileSync(join(dir, stagingName, "replacement.txt"), "replacement\n");
+      throw new Error("npm failed");
+    };
+
+    const result = await stageRuntime(managedHome(), { run });
+
+    expect(result.ok).toBe(false);
+    if (result.ok) return;
+    expect(result.code).toBe("DSH_INSTALL_HOME_CHANGED");
+    expect(result.cleanup).toEqual([join(dir, stagingName)]);
+    expect(readFileSync(join(dir, stagingName, "replacement.txt"), "utf8")).toBe("replacement\n");
+    expect(existsSync(join(away, stagingName))).toBe(true);
+  });
+
+  it("refuses a home swapped during a failed staged probe and leaves the replacement untouched", async () => {
+    const dir = managedHome().identity.path;
+    const away = join(base, "away-probe");
+    const stagingName = `${STAGING_PREFIX}${process.pid}`;
+    const run: InstallRun = async (argv) => {
+      const staging = stagingDirOf(argv);
+      writeStagedPackage(staging);
+      writeFileSync(
+        join(staging, "node_modules", DSH_PACKAGE, "lib", "bin.js"),
+        `const fs = require("node:fs");\n` +
+          `const path = require("node:path");\n` +
+          `fs.renameSync(${JSON.stringify(dir)}, ${JSON.stringify(away)});\n` +
+          `fs.mkdirSync(${JSON.stringify(dir)});\n` +
+          `fs.mkdirSync(path.join(${JSON.stringify(dir)}, ${JSON.stringify(stagingName)}));\n` +
+          `fs.writeFileSync(path.join(${JSON.stringify(dir)}, ${JSON.stringify(stagingName)}, "replacement.txt"), "replacement\\n");\n` +
+          `process.stdout.write("0.0.1-wrong");\n`,
+      );
+      return runResult();
+    };
+
+    const result = await stageRuntime(managedHome(), { run });
+
+    expect(result.ok).toBe(false);
+    if (result.ok) return;
+    expect(result.code).toBe("DSH_INSTALL_HOME_CHANGED");
+    expect(result.cleanup).toEqual([join(dir, stagingName)]);
+    expect(readFileSync(join(dir, stagingName, "replacement.txt"), "utf8")).toBe("replacement\n");
+    expect(existsSync(join(away, stagingName))).toBe(true);
+  });
+
+  it("refuses a staged package whose files escape the staging root", async () => {
+    const external = join(base, "external-package");
+    const packageDir = join(external, DSH_PACKAGE);
+    mkdirSync(join(packageDir, "lib"), { recursive: true });
+    writeFileSync(join(packageDir, "lib", "bin.js"), `process.stdout.write(${JSON.stringify(DSH_PIN.version)});\n`);
+    writeFileSync(join(packageDir, "LICENSE"), "license\n");
+    writeFileSync(join(packageDir, "THIRD_PARTY_NOTICES.md"), "notices\n");
+    const run: InstallRun = async (argv) => {
+      const staging = stagingDirOf(argv);
+      writeFileSync(join(staging, "package-lock.json"), "{}\n");
+      symlinkSync(external, join(staging, "node_modules"));
+      return runResult();
+    };
+
+    const result = await stageRuntime(managedHome(), { run });
+
+    expect(result.ok).toBe(false);
+    if (result.ok) return;
+    expect(result.code).toBe("DSH_INSTALL_PATH_UNSAFE");
+    expect(existsSync(join(packageDir, "lib", "bin.js"))).toBe(true);
+    expect(stagingResidue()).toEqual([]);
   });
 
   it("installs the exact pin from an isolated local registry", async () => {
@@ -622,6 +707,23 @@ describe("probeVersion", () => {
     const result = await probeVersion(managedHome(), probeHome, script, async (child, limits) => ({
       ...(await collectTree(child, limits)),
       descendants: "alive" as const,
+    }));
+
+    expect(result.ok).toBe(false);
+    if (result.ok) return;
+    expect(result.code).toBe("DSH_INSTALL_FAILED");
+  });
+
+  it.each(["forced", "stdoutOversized"] as const)("refuses a probe whose %s flag is set as an install failure", async (flag) => {
+    const probeHome = join(base, `probe-${flag}`);
+    mkdirSync(probeHome);
+    const script = join(probeHome, "bin.js");
+    writeFileSync(script, `process.stdout.write(${JSON.stringify(DSH_PIN.version)});\n`);
+
+    const result = await probeVersion(managedHome(), probeHome, script, async (child, limits) => ({
+      ...(await collectTree(child, limits)),
+      forced: flag === "forced",
+      stdoutOversized: flag === "stdoutOversized",
     }));
 
     expect(result.ok).toBe(false);
@@ -818,6 +920,76 @@ describe("ensureInstalled", () => {
     } finally {
       kill.mockRestore();
     }
+  });
+
+  it("refuses a forced zero-exit idempotence probe and starts no npm child", async () => {
+    const pidFile = join(base, "escaped.pid");
+    writeStagedPackage(runtimePath());
+    writeFileSync(
+      join(runtimePath(), "node_modules", DSH_PACKAGE, "lib", "bin.js"),
+      `const { spawn } = require("node:child_process");\n` +
+        `const { writeFileSync } = require("node:fs");\n` +
+        `const child = spawn(process.execPath, ["-e", "setTimeout(() => {}, 60000)"], { detached: true, stdio: "inherit" });\n` +
+        `child.unref();\n` +
+        `writeFileSync(${JSON.stringify(pidFile)}, String(child.pid));\n` +
+        `process.stdout.write(${JSON.stringify(DSH_PIN.version)});\n`,
+    );
+    let runs = 0;
+    const run: InstallRun = async () => {
+      runs += 1;
+      throw new Error("npm must not run");
+    };
+
+    try {
+      const result = await ensureInstalled(managedHome(), { run });
+
+      expect(result.ok).toBe(false);
+      if (result.ok) return;
+      expect(result.code).toBe("DSH_INSTALL_FAILED");
+      expect(result.message).toMatch(/before EOF/);
+      expect(runs).toBe(0);
+    } finally {
+      const pid = Number(readFileSync(pidFile, "utf8"));
+      if (pid > 0) process.kill(pid, "SIGKILL");
+    }
+  }, 15_000);
+
+  it("refuses a runtime executable that resolves outside the home before probing", async () => {
+    const external = join(base, "external-runtime");
+    writeStagedPackage(external);
+    symlinkSync(external, runtimePath());
+    let runs = 0;
+    const run: InstallRun = async () => {
+      runs += 1;
+      throw new Error("npm must not run");
+    };
+
+    const result = await ensureInstalled(managedHome(), { run });
+
+    expect(result.ok).toBe(false);
+    if (result.ok) return;
+    expect(result.code).toBe("DSH_INSTALL_PATH_UNSAFE");
+    expect(runs).toBe(0);
+    expect(existsSync(join(external, "node_modules", DSH_PACKAGE, "lib", "bin.js"))).toBe(true);
+  });
+
+  it("refuses a cache alias that resolves outside the home before starting npm", async () => {
+    const external = join(base, "external-cache");
+    mkdirSync(external);
+    symlinkSync(external, join(managedHome().identity.path, NPM_CACHE_DIR));
+    let runs = 0;
+    const run: InstallRun = async () => {
+      runs += 1;
+      throw new Error("npm must not run");
+    };
+
+    const result = await ensureInstalled(managedHome(), { run });
+
+    expect(result.ok).toBe(false);
+    if (result.ok) return;
+    expect(result.code).toBe("DSH_INSTALL_PATH_UNSAFE");
+    expect(runs).toBe(0);
+    expect(readdirSync(external)).toEqual([]);
   });
 
   it("refuses DSH_INSTALL_HOME_CHANGED before mutating a replaced home", async () => {

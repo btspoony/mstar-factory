@@ -139,6 +139,8 @@ export interface CollectLimits {
   readonly stderrBytes: number;
   /** `"head"` (default) keeps the first bytes; `"tail"` keeps the last, for failure diagnostics. */
   readonly stderrMode?: "head" | "tail";
+  /** `"capture"` (default) keeps stdout; `"count"` meters it and returns an empty string. */
+  readonly stdoutMode?: "capture" | "count";
 }
 
 export interface Collected {
@@ -169,6 +171,7 @@ export async function collectTree(child: TreeChild, limits: CollectLimits): Prom
   const stderrChunks: Buffer[] = [];
   let stderrTail: Buffer = Buffer.alloc(0);
   const stderrMode = limits.stderrMode ?? "head";
+  const stdoutMode = limits.stdoutMode ?? "capture";
   let stdoutBytes = 0;
   let stderrBytes = 0;
   let oversized = false;
@@ -181,7 +184,7 @@ export async function collectTree(child: TreeChild, limits: CollectLimits): Prom
       terminateTree(child, "SIGKILL");
       return;
     }
-    stdoutChunks.push(chunk);
+    if (stdoutMode === "capture") stdoutChunks.push(chunk);
   });
   child.stderr.on("data", (chunk: Buffer) => {
     if (stderrMode === "tail") {
@@ -208,7 +211,7 @@ export async function collectTree(child: TreeChild, limits: CollectLimits): Prom
   }
   return {
     exit,
-    stdout: decode(stdoutChunks),
+    stdout: stdoutMode === "capture" ? decode(stdoutChunks) : "",
     stderr: stderrMode === "tail" ? stderrTail.toString("utf8") : decode(stderrChunks),
     stdoutOversized: oversized,
     forced: child.outputForced,
