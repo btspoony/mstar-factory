@@ -8,6 +8,7 @@ import { dirname, join, win32 } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   DSH_PACKAGE,
+  INSTALL_LOCK,
   NPM_CACHE_DIR,
   OLD_PREFIX,
   RUNTIME_DIR,
@@ -298,6 +299,26 @@ describe("stageRuntime", () => {
 
     expect(result.ok).toBe(true);
     expect(deadline).toBe(50);
+  });
+
+  it("carries installDeadlineMs into the staged probe", async () => {
+    const run: InstallRun = async (argv) => {
+      const staging = stagingDirOf(argv);
+      writeStagedPackage(staging);
+      // The staged binary blocks without output; only the probe deadline can end it.
+      writeFileSync(
+        join(staging, "node_modules", DSH_PACKAGE, "lib", "bin.js"),
+        "Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0);\n",
+      );
+      return runResult();
+    };
+
+    const result = await stageRuntime(managedHome(), { run, installDeadlineMs: 75 });
+
+    expect(result.ok).toBe(false);
+    if (result.ok) return;
+    expect(result.code).toBe("DSH_INSTALL_VERSION_MISMATCH");
+    expect(result.message).toContain("75 ms");
   });
 
   it("maps a rejected npm child to DSH_INSTALL_FAILED and removes the staging directory", async () => {
@@ -820,6 +841,21 @@ describe("probeVersion", () => {
       process.execPath = execPath;
     }
   });
+
+  it("bounds a hanging probe with the supplied deadline", async () => {
+    const probeHome = join(base, "probe-deadline");
+    mkdirSync(probeHome);
+    const script = join(probeHome, "bin.js");
+    // The child blocks without ever emitting output; only the real probe deadline can end it.
+    writeFileSync(script, "Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0);\n");
+
+    const result = await probeVersion(managedHome(), probeHome, script, collectTree, 75);
+
+    expect(result.ok).toBe(false);
+    if (result.ok) return;
+    expect(result.code).toBe("DSH_INSTALL_VERSION_MISMATCH");
+    expect(result.message).toContain("75 ms");
+  });
 });
 
 describe("ensureInstalled", () => {
@@ -849,6 +885,33 @@ describe("ensureInstalled", () => {
     expect(readFileSync(join(runtimePath(), "node_modules", DSH_PACKAGE, "lib", "bin.js"), "utf8")).toBe(`process.stdout.write(${JSON.stringify(DSH_PIN.version)});\n`);
     expect(stagingResidue()).toEqual([]);
     expect(oldResidue()).toEqual([]);
+    expect(existsSync(join(managedHome().identity.path, INSTALL_LOCK))).toBe(false);
+  });
+
+  it("refuses a concurrent install with DSH_INSTALL_BUSY and leaves the lease and candidate untouched", async () => {
+    const dir = managedHome().identity.path;
+    const lease = join(dir, INSTALL_LOCK);
+    writeFileSync(lease, "another-installer");
+    const candidate = join(dir, `${STAGING_PREFIX}999`);
+    mkdirSync(candidate);
+    writeStagedPackage(candidate);
+    let runs = 0;
+
+    const result = await ensureInstalled(managedHome(), {
+      run: async () => {
+        runs += 1;
+        throw new Error("npm must not run");
+      },
+    });
+
+    expect(result.ok).toBe(false);
+    if (result.ok) return;
+    expect(result.code).toBe("DSH_INSTALL_BUSY");
+    expect(result.message).toContain(lease);
+    expect(readFileSync(lease, "utf8")).toBe("another-installer");
+    expect(existsSync(candidate)).toBe(true);
+    expect(existsSync(join(dir, RUNTIME_DIR))).toBe(false);
+    expect(runs).toBe(0);
   });
 
   it("returns satisfied without starting npm when the published runtime prints the pin", async () => {
@@ -865,6 +928,71 @@ describe("ensureInstalled", () => {
       runtime: { executable: runtimeExecutable(managedHome()), version: DSH_PIN.version },
     });
     expect(stagingResidue()).toEqual([]);
+  });
+
+  it("probes the healthy runtime before judging an old leftover, cleans it, and returns satisfied", async () => {
+    writeStagedPackage(runtimePath());
+    const oldDir = join(managedHome().identity.path, `${OLD_PREFIX}${process.pid}`);
+    mkdirSync(oldDir);
+    let runs = 0;
+
+    const result = await ensureInstalled(managedHome(), {
+      run: async () => {
+        runs += 1;
+        throw new Error("npm must not run");
+      },
+    });
+
+    expect(result).toEqual({
+      ok: true,
+      status: "satisfied",
+      runtime: { executable: runtimeExecutable(managedHome()), version: DSH_PIN.version },
+    });
+    expect(existsSync(oldDir)).toBe(false);
+    expect(runs).toBe(0);
+  });
+
+  it("reports an old leftover it cannot remove while returning satisfied", async () => {
+    writeStagedPackage(runtimePath());
+    const oldDir = join(managedHome().identity.path, `${OLD_PREFIX}${process.pid}`);
+    mkdirSync(oldDir);
+
+    const result = await ensureInstalled(managedHome(), {
+      run: async () => {
+        throw new Error("npm must not run");
+      },
+      remove: (path) => {
+        if (path === oldDir) throw new Error("EBUSY: still mounted");
+        rmSync(path, { recursive: true, force: true });
+      },
+    });
+
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.status).toBe("satisfied");
+    expect(result.cleanup).toEqual([oldDir]);
+    expect(existsSync(oldDir)).toBe(true);
+  });
+
+  it("probes the published runtime with HOME set to the runtime root", async () => {
+    writeStagedPackage(runtimePath());
+    const seen = join(base, "probe-home.txt");
+    writeFileSync(
+      join(runtimePath(), "node_modules", DSH_PACKAGE, "lib", "bin.js"),
+      `require("node:fs").writeFileSync(${JSON.stringify(seen)}, process.env.HOME ?? "unset");\n` +
+        `process.stdout.write(${JSON.stringify(DSH_PIN.version)});\n`,
+    );
+
+    const result = await ensureInstalled(managedHome(), {
+      run: async () => {
+        throw new Error("npm must not run");
+      },
+    });
+
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.status).toBe("satisfied");
+    expect(readFileSync(seen, "utf8")).toBe(runtimePath());
   });
 
   it("replaces a runtime that prints another version", async () => {
@@ -1104,6 +1232,7 @@ describe("ensureInstalled", () => {
     if (result.ok) return;
     expect(result.code).toBe("DSH_INSTALL_PATH_UNSAFE");
     expect(runs).toBe(0);
+    expect(existsSync(join(managedHome().identity.path, INSTALL_LOCK))).toBe(false);
   });
 
   it("refuses an in-home cache symlink before starting npm", async () => {
