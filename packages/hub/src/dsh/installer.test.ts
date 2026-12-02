@@ -1775,6 +1775,45 @@ describe("ensureInstalled", () => {
     }
   });
 
+  it("refuses a non-timeout probe with a reclaimed survivor and starts no npm child", async () => {
+    const pidFile = join(base, "probe-exit-survivor.pid");
+    writeStagedPackage(runtimePath());
+    writeFileSync(
+      join(runtimePath(), "node_modules", DSH_PACKAGE, "lib", "bin.js"),
+      `const { spawn } = require("node:child_process");\n` +
+        `const { writeFileSync } = require("node:fs");\n` +
+        `const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });\n` +
+        `child.unref();\n` +
+        `writeFileSync(${JSON.stringify(pidFile)}, String(child.pid));\n` +
+        `process.exit(3);\n`,
+    );
+    let runs = 0;
+    const run: InstallRun = async () => {
+      runs += 1;
+      throw new Error("npm must not run");
+    };
+    // A killed group can transiently report `unverified`; pin the post-reclaim proof to `gone` so
+    // this regression tests the classification order, not the OS teardown race.
+    const probe: typeof probeVersion = (home, probeHome, executable, _collect, deadlineMs) =>
+      probeVersion(
+        home,
+        probeHome,
+        executable,
+        async (child, limits) => ({ ...(await collectTree(child, limits)), descendants: "gone" as const }),
+        deadlineMs,
+      );
+
+    const result = await ensureInstalled(managedHome(), { probe, run });
+    const memberPid = Number(readFileSync(pidFile, "utf8"));
+
+    expect(result.ok).toBe(false);
+    if (result.ok) return;
+    expect(result.code).toBe("DSH_INSTALL_FAILED");
+    expect(result.message).toContain("outlived its leader");
+    expect(runs).toBe(0);
+    expect(await awaitDead(memberPid)).toBe(true);
+  });
+
   it("refuses a forced zero-exit idempotence probe and starts no npm child", async () => {
     const pidFile = join(base, "escaped.pid");
     writeStagedPackage(runtimePath());

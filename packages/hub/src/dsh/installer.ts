@@ -614,13 +614,13 @@ export async function probeVersion(
   if (collected.forced) return refuse("DSH_INSTALL_FAILED", "the probe closed before EOF; the output may be incomplete");
   if (collected.stdoutOversized) return refuse("DSH_INSTALL_FAILED", "the probe stdout exceeded the output bound");
   if (child.deadline.expired) return refuse("DSH_INSTALL_VERSION_MISMATCH", `the probe did not finish within ${deadlineMs} ms`);
+  // A non-timeout survivor is a process-tree failure, never a replaceable version mismatch.
+  if (collected.descendantsBeforeReclaim !== "gone") {
+    return refuse("DSH_INSTALL_FAILED", `the probe tree outlived its leader (${collected.descendantsBeforeReclaim})`);
+  }
   if (collected.exit.code !== 0) {
     const detail = collected.exit.signal !== null ? `signal ${collected.exit.signal}` : `exit ${String(collected.exit.code)}`;
     return refuse("DSH_INSTALL_VERSION_MISMATCH", `the probe ended with ${detail}`);
-  }
-  // A survivor at the leader exit is refused even when the reclaim confirmed the tree gone.
-  if (collected.descendantsBeforeReclaim !== "gone") {
-    return refuse("DSH_INSTALL_FAILED", `the probe tree outlived its leader (${collected.descendantsBeforeReclaim})`);
   }
   const version = collected.stdout.trim();
   if (version !== DSH_PIN.version) {
