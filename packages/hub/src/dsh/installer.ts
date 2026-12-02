@@ -65,7 +65,10 @@ export interface ResidueCleanupFailure {
 export interface InstallOutcome {
   readonly exit: TreeExit;
   readonly stderr: string;
+  /** Observed at the leader exit; a reclaimed survivor still forbids accepting the candidate. */
   readonly descendants: TreeState;
+  /** Post-reclaim proof; defaults to `descendants` for simple seams. */
+  readonly descendantsAfterReclaim?: TreeState;
   readonly timedOut: boolean;
   readonly forced: boolean;
   readonly stdoutOversized: boolean;
@@ -209,7 +212,8 @@ const defaultInstallRun: InstallRun = async (argv, env, deadlineMs) => {
   return {
     exit: collected.exit,
     stderr: collected.stderr,
-    descendants: collected.descendantsBeforeReclaim !== "gone" ? collected.descendantsBeforeReclaim : collected.descendants,
+    descendants: collected.descendantsBeforeReclaim,
+    descendantsAfterReclaim: collected.descendants,
     timedOut: child.deadline.expired,
     forced: collected.forced,
     stdoutOversized: collected.stdoutOversized,
@@ -501,7 +505,8 @@ export async function stageRuntime(
     const replacedAfterRun = stagingRefusal();
     if (replacedAfterRun !== undefined) return replacedAfterRun;
     // A tree that is not confirmed gone could still mutate the candidate after verification.
-    if (outcome.descendants !== "gone") return failed("DSH_INSTALL_FAILED", `the npm install tree is still ${outcome.descendants}`);
+    const afterReclaim = outcome.descendantsAfterReclaim ?? outcome.descendants;
+    if (afterReclaim !== "gone") return failed("DSH_INSTALL_FAILED", `the npm install tree is still ${afterReclaim}`);
     if (outcome.timedOut) return failed("DSH_INSTALL_TIMEOUT", `npm install did not finish within ${deadlineMs} ms`);
     if (outcome.forced) return failed("DSH_INSTALL_FAILED", "npm closed before EOF; the candidate may still be in use");
     if (outcome.stdoutOversized) return failed("DSH_INSTALL_FAILED", "npm stdout exceeded the output bound");
@@ -510,6 +515,8 @@ export async function stageRuntime(
       const reason = tail.length > 0 ? tail : outcome.exit.signal !== null ? `signal ${outcome.exit.signal}` : `exit ${String(outcome.exit.code)}`;
       return failed("DSH_INSTALL_FAILED", reason);
     }
+    // A survivor at the leader exit is never accepted, even when the reclaim confirmed the tree gone.
+    if (outcome.descendants !== "gone") return failed("DSH_INSTALL_FAILED", `the npm install tree outlived its leader (${outcome.descendants})`);
 
     const packageDir = join(staging, "node_modules", DSH_PACKAGE);
     const executable = join(packageDir, "lib", "bin.js");
@@ -599,10 +606,8 @@ export async function probeVersion(
     deadlineMs,
   });
   const collected = await collect(child, { stdoutBytes: OUTPUT_LIMIT_BYTES, stderrBytes: STDERR_LIMIT_BYTES, stderrMode: "tail" });
-  // An unconfirmed tree outranks a setup failure and is never masked by it; a reclaim that
-  // succeeded does not erase the survivor that was observed.
-  const survivors = collected.descendantsBeforeReclaim !== "gone" ? collected.descendantsBeforeReclaim : collected.descendants;
-  if (survivors !== "gone") return refuse("DSH_INSTALL_FAILED", `the probe tree is still ${survivors}`);
+  // An unconfirmed post-reclaim tree outranks a setup failure and is never masked by it.
+  if (collected.descendants !== "gone") return refuse("DSH_INSTALL_FAILED", `the probe tree is still ${collected.descendants}`);
   if (child.spawnError !== undefined) {
     return refuse("DSH_INSTALL_FAILED", `the probe could not start: ${redact(child.spawnError.message)}`);
   }
@@ -612,6 +617,10 @@ export async function probeVersion(
   if (collected.exit.code !== 0) {
     const detail = collected.exit.signal !== null ? `signal ${collected.exit.signal}` : `exit ${String(collected.exit.code)}`;
     return refuse("DSH_INSTALL_VERSION_MISMATCH", `the probe ended with ${detail}`);
+  }
+  // A survivor at the leader exit is refused even when the reclaim confirmed the tree gone.
+  if (collected.descendantsBeforeReclaim !== "gone") {
+    return refuse("DSH_INSTALL_FAILED", `the probe tree outlived its leader (${collected.descendantsBeforeReclaim})`);
   }
   const version = collected.stdout.trim();
   if (version !== DSH_PIN.version) {

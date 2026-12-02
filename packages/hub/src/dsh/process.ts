@@ -226,7 +226,9 @@ export async function collectTree(
   // descendant's own later exit.
   const beforeReclaim = child.descendantsAtLeaderExit;
   let group = await awaitTreeGone(child.pid);
-  if (beforeReclaim !== "gone" || group !== "gone") {
+  // A historical survivor is evidence for classification, never a reason to signal a group the
+  // OS has already released and may have reused.
+  if (group !== "gone") {
     // A descendant that outlived its leader is still ours to reap before the report returns.
     terminateTree(child, "SIGKILL");
     group = await awaitTreeGone(child.pid);

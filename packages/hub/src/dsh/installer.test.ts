@@ -156,7 +156,8 @@ function runResult(
     readonly code?: number;
     readonly signal?: NodeJS.Signals;
     readonly stderr?: string;
-    readonly descendants?: "alive" | "unverified";
+    readonly descendants?: "gone" | "alive" | "unverified";
+    readonly descendantsAfterReclaim?: "gone" | "alive" | "unverified";
     readonly timedOut?: boolean;
     readonly forced?: boolean;
     readonly stdoutOversized?: boolean;
@@ -166,6 +167,7 @@ function runResult(
     exit: { code: overrides.code ?? (overrides.signal === undefined ? 0 : null), signal: overrides.signal ?? null },
     stderr: overrides.stderr ?? "",
     descendants: overrides.descendants ?? "gone",
+    descendantsAfterReclaim: overrides.descendantsAfterReclaim ?? overrides.descendants ?? "gone",
     timedOut: overrides.timedOut ?? false,
     forced: overrides.forced ?? false,
     stdoutOversized: overrides.stdoutOversized ?? false,
@@ -183,6 +185,19 @@ async function awaitDead(pid: number): Promise<boolean> {
     }
     if (Date.now() >= deadline) return false;
     await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+}
+
+/** Bounded poll for a test child's recorded pid; the writer runs before the child hangs. */
+async function readPid(file: string): Promise<number> {
+  const deadline = Date.now() + 2_000;
+  for (;;) {
+    try {
+      return Number(readFileSync(file, "utf8"));
+    } catch {
+      if (Date.now() >= deadline) throw new Error(`no pid recorded in ${file}`);
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
   }
 }
 
@@ -407,6 +422,41 @@ describe("stageRuntime", () => {
     expect(result.ok).toBe(false);
     if (result.ok) return;
     expect(result.code).toBe("DSH_INSTALL_TIMEOUT");
+    expect(stagingResidue()).toEqual([]);
+  });
+
+  it("keeps DSH_INSTALL_TIMEOUT when the reclaim confirmed a leader-exit survivor gone", async () => {
+    const run: InstallRun = async () => runResult({ signal: "SIGKILL", timedOut: true, descendants: "alive", descendantsAfterReclaim: "gone" });
+
+    const result = await stageRuntime(managedHome(), { run });
+
+    expect(result.ok).toBe(false);
+    if (result.ok) return;
+    expect(result.code).toBe("DSH_INSTALL_TIMEOUT");
+    expect(stagingResidue()).toEqual([]);
+  });
+
+  it("lets an unconfirmed post-reclaim tree override the timeout", async () => {
+    const run: InstallRun = async () => runResult({ timedOut: true, descendants: "gone", descendantsAfterReclaim: "unverified" });
+
+    const result = await stageRuntime(managedHome(), { run });
+
+    expect(result.ok).toBe(false);
+    if (result.ok) return;
+    expect(result.code).toBe("DSH_INSTALL_FAILED");
+    expect(result.message).toContain("unverified");
+    expect(stagingResidue()).toEqual([]);
+  });
+
+  it("refuses a clean run whose leader-exit survivor was reclaimed", async () => {
+    const run: InstallRun = async () => runResult({ descendants: "alive", descendantsAfterReclaim: "gone" });
+
+    const result = await stageRuntime(managedHome(), { run });
+
+    expect(result.ok).toBe(false);
+    if (result.ok) return;
+    expect(result.code).toBe("DSH_INSTALL_FAILED");
+    expect(result.message).toContain("outlived its leader");
     expect(stagingResidue()).toEqual([]);
   });
 
@@ -903,6 +953,54 @@ process.stdout.write(${JSON.stringify(DSH_PIN.version)});
     expect(result.code).toBe("DSH_INSTALL_FAILED");
     expect(result.message).toContain("alive");
     expect(await awaitDead(sleeperPid)).toBe(true);
+  });
+
+  it("classifies a deadline-terminated probe with another group member as a version mismatch and reaps it", async () => {
+    const probeHome = join(base, "probe-deadline-member");
+    mkdirSync(probeHome);
+    const pidFile = join(base, "probe-deadline-member.pid");
+    const script = join(probeHome, "bin.js");
+    writeFileSync(
+      script,
+      `
+const { spawn } = require("node:child_process");
+const { writeFileSync } = require("node:fs");
+const member = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
+member.unref();
+writeFileSync(${JSON.stringify(pidFile)}, String(member.pid));
+setInterval(() => {}, 1000);
+`,
+    );
+
+    const result = await probeVersion(managedHome(), probeHome, script, collectTree, 1_000);
+    const memberPid = await readPid(pidFile);
+
+    expect(result.ok).toBe(false);
+    if (result.ok) return;
+    expect(result.code).toBe("DSH_INSTALL_VERSION_MISMATCH");
+    expect(await awaitDead(memberPid)).toBe(true);
+  });
+
+  it("keeps a probe deadline when the reclaimed tree is confirmed gone", async () => {
+    const probeHome = join(base, "probe-reclaimed-timeout");
+    mkdirSync(probeHome);
+    const script = join(probeHome, "bin.js");
+    writeFileSync(script, "setInterval(() => {}, 1000);\n");
+
+    const result = await probeVersion(
+      managedHome(),
+      probeHome,
+      script,
+      async (child, limits) => {
+        const collected = await collectTree(child, limits);
+        return { ...collected, descendants: "gone" as const, descendantsBeforeReclaim: "alive" as const };
+      },
+      200,
+    );
+
+    expect(result.ok).toBe(false);
+    if (result.ok) return;
+    expect(result.code).toBe("DSH_INSTALL_VERSION_MISMATCH");
   });
 
   it.each(["forced", "stdoutOversized"] as const)("refuses a probe whose %s flag is set as an install failure", async (flag) => {

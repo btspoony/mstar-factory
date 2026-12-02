@@ -2,7 +2,8 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawn } from "node:child_process";
-import { afterEach, describe, expect, it } from "vitest";
+import { PassThrough } from "node:stream";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { awaitExit, awaitTreeGone, collectTree, launchTree, shutdownFailure, terminateTree, treeState, type TreeChild } from "./process.ts";
 
 const created: string[] = [];
@@ -411,6 +412,43 @@ writeFileSync(process.argv[2], String(holder.pid));
     expect(collected.descendantsBeforeReclaim).toBe("alive");
     expect(collected.descendants).toBe("gone");
     expect(await awaitDead(holderPid)).toBe(true);
+  });
+
+  it("does not signal a group already confirmed gone after a leader-exit survivor", async () => {
+    const signals: string[] = [];
+    const kill = vi.spyOn(process, "kill").mockImplementation(((pid: number, signal?: string | number) => {
+      if (signal === 0) {
+        const error: NodeJS.ErrnoException = new Error("ESRCH");
+        error.code = "ESRCH";
+        throw error;
+      }
+      signals.push(`${pid}:${String(signal)}`);
+      return true;
+    }) as typeof process.kill);
+    try {
+      const child: TreeChild = {
+        pid: 999_999,
+        stdout: new PassThrough(),
+        stderr: new PassThrough(),
+        stdin: null,
+        exited: Promise.resolve({ code: 0, signal: null }),
+        deadline: { expired: false },
+        spawnError: undefined,
+        descendantsAtLeaderExit: "alive",
+        outputForced: false,
+        terminate: () => undefined,
+        forceClose: () => undefined,
+      };
+
+      const collected = await collectTree(child, { stdoutBytes: 1_024, stderrBytes: 1_024 });
+
+      // The historical survivor is kept for classification, but the confirmed-gone group is not signalled.
+      expect(collected.descendantsBeforeReclaim).toBe("alive");
+      expect(collected.descendants).toBe("gone");
+      expect(signals).toEqual([]);
+    } finally {
+      kill.mockRestore();
+    }
   });
 
   it("terminates the tree when stdout crosses its bound", async () => {
