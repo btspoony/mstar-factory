@@ -374,6 +374,57 @@ describe("dshHomeCommand", () => {
     });
   });
 
+  it("preserves cleanup residue from a failed open in both modes", async () => {
+    const residue = `${HOME_IDENTITY.path} (held descriptor): close refused`;
+    const message = "DSH_HOME_UNWRITABLE: publication refused";
+
+    for (const mode of [[], ["--json"]]) {
+      const { code, text } = await runHome(["--state-dir", "/srv/hub", ...mode], {
+        resolve: () => ({ ok: true, path: HOME_IDENTITY.path, ownership: "absent" }),
+        open: () => {
+          throw new ManagedHomeError("DSH_HOME_UNWRITABLE", message, [residue]);
+        },
+      });
+
+      expect(code).toBe(1);
+      if (mode.length > 0) {
+        expect(JSON.parse(text)).toEqual({
+          error: { code: "DSH_HOME_UNWRITABLE", message, details: { cleanup: [residue] } },
+        });
+      } else {
+        expect(text).toBe(`${message}\ncleanup: ${residue}\n`);
+      }
+    }
+  });
+
+  it("closes before emitting success and reports a failed close as one error", async () => {
+    const message = `DSH_HOME_UNWRITABLE: ${HOME_IDENTITY.path}: close refused`;
+
+    for (const mode of [[], ["--json"]]) {
+      const closed = { count: 0 };
+      const chunks: string[] = [];
+      const code = await dshHomeCommand(["--state-dir", "/srv/hub", ...mode], (text) => chunks.push(text), {
+        resolve: () => ({ ok: true, path: HOME_IDENTITY.path, ownership: "absent" }),
+        open: () => ({
+          ...homeStub(closed),
+          close: () => {
+            closed.count += 1;
+            throw Object.assign(new Error("close refused"), { code: "EIO" });
+          },
+        }),
+      });
+      const text = chunks.join("");
+
+      expect(code).toBe(1);
+      expect(closed.count).toBe(1);
+      if (mode.length > 0) {
+        expect(JSON.parse(text)).toEqual({ error: { code: "DSH_HOME_UNWRITABLE", message, details: {} } });
+      } else {
+        expect(text).toBe(`${message}\n`);
+      }
+    }
+  });
+
   it("requires an absolute state directory", async () => {
     const saved = process.env.MSTAR_HUB_STATE_DIR;
     delete process.env.MSTAR_HUB_STATE_DIR;

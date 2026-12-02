@@ -203,9 +203,23 @@ export interface DshHomeSeams {
   readonly open?: (resolved: ManagedHomeResolution) => ManagedHome;
 }
 
-/** One error object (JSON) or one human line; both carry the classification the caller branches on. */
-function homeFailure(out: Output, json: boolean, code: string, message: string): number {
-  out(json ? `${JSON.stringify({ error: { code, message, details: {} } })}\n` : `${message}\n`);
+/**
+ * One error object (JSON) or the human message plus its cleanup residues.
+ * `cleanup` is the recovery evidence a failed cleanup left behind, not part of the classification.
+ */
+function homeFailure(
+  out: Output,
+  json: boolean,
+  code: string,
+  message: string,
+  cleanup?: readonly string[],
+): number {
+  const residues = cleanup ?? [];
+  if (json) {
+    out(`${JSON.stringify({ error: { code, message, details: residues.length === 0 ? {} : { cleanup: residues } } })}\n`);
+  } else {
+    out(`${[message, ...residues.map((residue) => `cleanup: ${residue}`)].join("\n")}\n`);
+  }
   return 1;
 }
 
@@ -250,12 +264,15 @@ export async function dshHomeCommand(
     home = (seams.open ?? openManagedHome)(resolution);
   } catch (error) {
     if (!(error instanceof ManagedHomeError)) throw error;
-    return homeFailure(out, json, error.code, error.message);
+    return homeFailure(out, json, error.code, error.message, error.cleanup);
   }
   try {
-    out(json ? `${JSON.stringify(home.identity)}\n` : `dsh home ${home.identity.path}\n`);
-    return 0;
-  } finally {
     home.close();
+  } catch (error) {
+    // Success is printed only once the pin is released; a failed close is one classified failure.
+    const cause = error instanceof Error ? error.message : String(error);
+    return homeFailure(out, json, "DSH_HOME_UNWRITABLE", `DSH_HOME_UNWRITABLE: ${home.identity.path}: ${cause}`);
   }
+  out(json ? `${JSON.stringify(home.identity)}\n` : `dsh home ${home.identity.path}\n`);
+  return 0;
 }
