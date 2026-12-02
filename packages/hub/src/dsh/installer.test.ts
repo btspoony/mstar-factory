@@ -1363,6 +1363,43 @@ describe("ensureInstalled", () => {
     }
   });
 
+  it("retains the lease when a directory already occupies the quarantine marker path", async () => {
+    const staging = join(managedHome().identity.path, `${STAGING_PREFIX}${process.pid}`);
+    const lease = join(managedHome().identity.path, INSTALL_LOCK);
+    const marker = join(staging, UNCONFIRMED_MARKER);
+    const run: InstallRun = async (argv) => {
+      mkdirSync(join(stagingDirOf(argv), UNCONFIRMED_MARKER));
+      return runResult({ aborted: true, descendants: "alive", descendantsAfterReclaim: "unverified" });
+    };
+
+    const first = await ensureInstalled(managedHome(), { run });
+
+    expect(first.ok).toBe(false);
+    if (first.ok) return;
+    expect(first.code).toBe("DSH_INSTALL_CANCELLED");
+    expect(first.recovery).toEqual([staging]);
+    expect(first.cleanup).toEqual([lease]);
+    expect(first.message).toContain("quarantine marker could not be written");
+    // A pre-existing directory satisfies `existsSync`, but the marker write itself failed.
+    expect(statSync(marker).isDirectory()).toBe(true);
+    expect(existsSync(lease)).toBe(true);
+
+    let ran = false;
+    const retry = await ensureInstalled(managedHome(), {
+      run: async () => {
+        ran = true;
+        return runResult();
+      },
+    });
+
+    expect(retry.ok).toBe(false);
+    if (retry.ok) return;
+    expect(retry.code).toBe("DSH_INSTALL_BUSY");
+    expect(ran).toBe(false);
+    expect(existsSync(staging)).toBe(true);
+    expect(statSync(marker).isDirectory()).toBe(true);
+  });
+
   it("does not report satisfied when the signal aborts after the runtime probe", async () => {
     const published = await ensureInstalled(managedHome(), { run: stagedRun() });
     expect(published.ok).toBe(true);

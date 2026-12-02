@@ -240,6 +240,13 @@ function refuse(code: InstallCode, detail: string): InstallRefusal {
   return { ok: false, code, message: `${code}: ${detail}` };
 }
 
+/**
+ * Marker-write failures only the lease owner may act on. The refusal carries the cause in its
+ * message; this side channel avoids both widening the installer's interface of record and trusting
+ * whatever already exists at the marker path.
+ */
+const quarantineWriteFailures = new WeakMap<InstallRefusal, string>();
+
 /** A canonical path outside the owned root is refused before it is used. */
 function containmentRefusal(root: string, paths: readonly string[]): InstallRefusal | undefined {
   const check = containedDestinations(root, ...paths);
@@ -487,10 +494,12 @@ export async function stageRuntime(
       quarantined.cause === undefined
         ? undefined
         : `the quarantine marker could not be written: ${redact(quarantined.cause)}`;
-    return {
+    const refusal: InstallRefusal = {
       ...refuse(code, cause === undefined ? detail : `${detail}; ${cause}`),
       ...(quarantined.paths.length === 0 ? {} : { recovery: quarantined.paths }),
     };
+    if (quarantined.cause !== undefined) quarantineWriteFailures.set(refusal, quarantined.cause);
+    return refusal;
   };
   const failed = (code: InstallCode, detail: string): InstallRefusal => withCleanup(refuse(code, detail));
   const stagingRefusal = (): InstallRefusal | undefined => {
@@ -608,12 +617,14 @@ export async function stageRuntime(
         const detail = cancelledNow
           ? `DSH_INSTALL_CANCELLED: the npm install was cancelled; ${probed.message}`
           : probed.message;
-        return {
+        const refusal: InstallRefusal = {
           ...probed,
           ...(cancelledNow ? { code: "DSH_INSTALL_CANCELLED" as const } : {}),
           message: cause === undefined ? detail : `${detail}; ${cause}`,
           ...(quarantined.paths.length === 0 ? {} : { recovery: quarantined.paths }),
         };
+        if (quarantined.cause !== undefined) quarantineWriteFailures.set(refusal, quarantined.cause);
+        return refusal;
       }
       if (isAborted(options.signal)) return failed("DSH_INSTALL_CANCELLED", "the npm install was cancelled");
       return withCleanup(probed);
@@ -921,11 +932,12 @@ export async function ensureInstalled(
 
       const staged = await stageRuntime(home, options);
       if (!staged.ok) {
-        // A recovery candidate whose quarantine marker could not be written cannot be protected
-        // across calls: hold the owner lease so the next attempt is BUSY instead of deleting it or
-        // starting npm, and report the lease beside the recovery path.
-        const unmarked = (staged.recovery ?? []).filter((path) => !existsSync(join(path, UNCONFIRMED_MARKER)));
-        if (unmarked.length > 0) return { ...staged, cleanup: [...(staged.cleanup ?? []), lockPath] };
+        // A candidate whose marker write failed cannot be protected across calls, even if something
+        // already sits at the marker path: hold the owner lease so the next attempt is BUSY instead
+        // of deleting it or starting npm, and report the lease beside the recovery path.
+        if (quarantineWriteFailures.has(staged)) {
+          return { ...staged, cleanup: [...(staged.cleanup ?? []), lockPath] };
+        }
         return finish(staged.code === "DSH_INSTALL_HOME_CHANGED" ? reportLease(staged) : staged);
       }
 
