@@ -87,9 +87,11 @@ export interface InstallOptions {
   readonly writeToken?: (fd: number, token: string) => void;
 }
 
-/** The publication seam; production is `renameSync`. */
+/** The publication and lease seams; production is `renameSync` and `readFileSync`. */
 export interface InstallSeams {
   readonly rename?: (from: string, to: string) => void;
+  /** Tests only: the owner-token read before release; production is `readFileSync`. */
+  readonly readLock?: (path: string) => string;
 }
 
 /** A version probe has no reason to outlive 5 s. */
@@ -262,6 +264,42 @@ function fileDigest(path: string): string {
   return hash.digest("hex");
 }
 
+interface EntrypointIdentity {
+  readonly dev: number;
+  readonly ino: number;
+  readonly digest: string;
+}
+
+/**
+ * One entrypoint invariant for both probe sites: no link on any real path component, canonical
+ * containment, a regular file and, when an identity is supplied, the same inode and content digest.
+ */
+function entrypointCheck(
+  root: string,
+  executable: string,
+  expected?: EntrypointIdentity,
+): { readonly ok: true; readonly identity: EntrypointIdentity } | InstallRefusal {
+  const linked = entrypointLinkRefusal(root, executable);
+  if (linked !== undefined) return linked;
+  const contained = containmentRefusal(root, [executable]);
+  if (contained !== undefined) return contained;
+  let stats: Stats;
+  try {
+    stats = lstatSync(executable);
+  } catch (error) {
+    return refuse("DSH_INSTALL_PATH_UNSAFE", `${executable} disappeared: ${redact(error instanceof Error ? error.message : String(error))}`);
+  }
+  if (!stats.isFile()) return refuse("DSH_INSTALL_PATH_UNSAFE", `${executable} is not a regular file`);
+  if (expected !== undefined && (stats.dev !== expected.dev || stats.ino !== expected.ino)) {
+    return refuse("DSH_INSTALL_PATH_UNSAFE", `${executable} changed during the probe`);
+  }
+  const digest = fileDigest(executable);
+  if (expected !== undefined && digest !== expected.digest) {
+    return refuse("DSH_INSTALL_PATH_UNSAFE", `${executable} content changed during the probe`);
+  }
+  return { ok: true, identity: { dev: stats.dev, ino: stats.ino, digest } };
+}
+
 interface InstallLock {
   readonly ok: true;
   readonly token: string;
@@ -344,11 +382,16 @@ function acquireLock(
 }
 
 /** Removes only the lease this call proves it owns; a foreign or unreadable lock is never removed. */
-function releaseLock(homePath: string, token: string, remove: (path: string) => void): LeaseResidue | undefined {
+function releaseLock(
+  homePath: string,
+  token: string,
+  remove: (path: string) => void,
+  readLock: (path: string) => string = (path) => readFileSync(path, "utf8"),
+): LeaseResidue | undefined {
   const path = join(homePath, INSTALL_LOCK);
   let current: string;
   try {
-    current = readFileSync(path, "utf8");
+    current = readLock(path);
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
     return { path, cause: redact(error instanceof Error ? error.message : String(error)) };
@@ -466,20 +509,33 @@ export async function stageRuntime(
 
     const packageDir = join(staging, "node_modules", DSH_PACKAGE);
     const executable = join(packageDir, "lib", "bin.js");
-    // The entrypoint must survive the publication rename: no link on any real path component.
-    const linkUnsafe = entrypointLinkRefusal(staging, executable);
-    if (linkUnsafe !== undefined) return withCleanup(linkUnsafe);
-    const unsafe = containmentRefusal(staging, [executable, ...NOTICES.map((name) => join(packageDir, name))]);
-    if (unsafe !== undefined) return withCleanup(unsafe);
+    // A package missing a required file never reaches the probe or the notice copy.
     for (const name of ["lib/bin.js", ...NOTICES]) {
       if (!existsSync(join(packageDir, name))) return failed("DSH_INSTALL_INCOMPLETE", `${name} is missing from the installed package`);
     }
-    const executableEntry = lstatSync(executable);
-    if (!executableEntry.isFile()) return withCleanup(refuse("DSH_INSTALL_PATH_UNSAFE", `${executable} is not a regular file`));
-    const executableIdentity = { dev: executableEntry.dev, ino: executableEntry.ino };
-    // npm or an install script can leave a symlink, a hard link or another entry at a notice
-    // destination; create each one exclusively after rejecting anything but a single-link file.
+    // The entrypoint must survive the publication rename: no link on any real path component.
+    const ready = entrypointCheck(staging, executable);
+    if (!ready.ok) return withCleanup(ready);
+    const executableIdentity = ready.identity;
+
+    // The probe executes the candidate's own code and shares the staging root as HOME, so the notice
+    // copies are written only after it settles and the entrypoint is revalidated.
+    const probed = await probeVersion(home, staging, executable, collectTree, options.installDeadlineMs);
+    const swappedAfterProbe = verify();
+    if (swappedAfterProbe !== undefined) return swappedAfterProbe;
+    const replacedAfterProbe = stagingRefusal();
+    if (replacedAfterProbe !== undefined) return replacedAfterProbe;
+    if (!probed.ok) return withCleanup(probed);
+    const stillValid = entrypointCheck(staging, executable, executableIdentity);
+    if (!stillValid.ok) return withCleanup(stillValid);
+
+    // Re-contain the sources at copy time; npm, an install script or the probe may have replaced them.
+    const unsafeSources = containmentRefusal(staging, NOTICES.map((name) => join(packageDir, name)));
+    if (unsafeSources !== undefined) return withCleanup(unsafeSources);
+    // A destination must be a fresh single-link regular file or absent; create each one exclusively.
     for (const name of NOTICES) {
+      const source = join(packageDir, name);
+      if (!existsSync(source)) return failed("DSH_INSTALL_INCOMPLETE", `${name} is missing from the installed package`);
       const destination = join(staging, name);
       try {
         const existing = lstatSync(destination);
@@ -491,46 +547,13 @@ export async function stageRuntime(
         if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
       }
       try {
-        copyFileSync(join(packageDir, name), destination, constants.COPYFILE_EXCL);
+        copyFileSync(source, destination, constants.COPYFILE_EXCL);
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code === "EEXIST") {
           return withCleanup(refuse("DSH_INSTALL_PATH_UNSAFE", `${destination} appeared during the copy`));
         }
         throw error;
       }
-    }
-
-    // The probe executes the candidate's own code, so pin its bytes immediately before the run.
-    const executableDigest = fileDigest(executable);
-    const probed = await probeVersion(home, staging, executable, collectTree, options.installDeadlineMs);
-    const swappedAfterProbe = verify();
-    if (swappedAfterProbe !== undefined) return swappedAfterProbe;
-    const replacedAfterProbe = stagingRefusal();
-    if (replacedAfterProbe !== undefined) return replacedAfterProbe;
-    if (!probed.ok) return withCleanup(probed);
-    // The probe can replace an intermediate directory with a link while keeping the final inode.
-    const relinked = entrypointLinkRefusal(staging, executable);
-    if (relinked !== undefined) return withCleanup(relinked);
-    // The probe child can rewrite its own candidate; accept only the same real entrypoint.
-    let entryNow: Stats;
-    try {
-      entryNow = lstatSync(executable);
-    } catch (error) {
-      return withCleanup(
-        refuse(
-          "DSH_INSTALL_PATH_UNSAFE",
-          `${executable} disappeared during the probe: ${redact(error instanceof Error ? error.message : String(error))}`,
-        ),
-      );
-    }
-    const stillContained = containmentRefusal(staging, [executable]);
-    if (stillContained !== undefined) return withCleanup(stillContained);
-    if (!entryNow.isFile() || entryNow.dev !== executableIdentity.dev || entryNow.ino !== executableIdentity.ino) {
-      return withCleanup(refuse("DSH_INSTALL_PATH_UNSAFE", `${executable} changed during the probe`));
-    }
-    // An in-place rewrite keeps the inode, so the bytes must still be the ones that were probed.
-    if (fileDigest(executable) !== executableDigest) {
-      return withCleanup(refuse("DSH_INSTALL_PATH_UNSAFE", `${executable} content changed during the probe`));
     }
 
     const entries = stagingEntries(staging);
@@ -621,31 +644,6 @@ export async function ensureInstalled(
   };
   // The published entrypoint must still be the exact file this call probed; a link, a swapped entry or
   // a vanished file would leave P12 with an unusable executable once the old runtime is gone.
-  const checkExecutable = (
-    expected?: { readonly dev: number; readonly ino: number; readonly digest: string },
-  ): { readonly ok: true; readonly stats: Stats; readonly digest: string } | InstallRefusal => {
-    const linked = entrypointLinkRefusal(runtimeDir, executable);
-    if (linked !== undefined) return linked;
-    const contained = containmentRefusal(runtimeDir, [executable]);
-    if (contained !== undefined) return contained;
-    let stats: Stats;
-    try {
-      stats = lstatSync(executable);
-    } catch (error) {
-      return refuse("DSH_INSTALL_PATH_UNSAFE", `${executable} disappeared: ${redact(error instanceof Error ? error.message : String(error))}`);
-    }
-    if (!stats.isFile()) return refuse("DSH_INSTALL_PATH_UNSAFE", `${executable} is not a regular file`);
-    if (expected !== undefined && (stats.dev !== expected.dev || stats.ino !== expected.ino)) {
-      return refuse("DSH_INSTALL_PATH_UNSAFE", `${executable} changed during the probe`);
-    }
-    // An in-place rewrite keeps the inode, so the bytes must still be the ones that were probed.
-    const digest = fileDigest(executable);
-    if (expected !== undefined && digest !== expected.digest) {
-      return refuse("DSH_INSTALL_PATH_UNSAFE", `${executable} content changed during the probe`);
-    }
-    return { ok: true, stats, digest };
-  };
-
   try {
     // A replaced home is refused before any owned path is read or mutated.
     const changedBefore = verify();
@@ -669,7 +667,7 @@ export async function ensureInstalled(
     const finish = (result: InstallResult): InstallResult => {
       const residue =
         verify() === undefined
-          ? releaseLock(homePath, lock.token, remove)
+          ? releaseLock(homePath, lock.token, remove, options.readLock)
           : { path: lockPath, cause: "the managed home no longer verifies" };
       return withLeaseResidue(result, residue);
     };
@@ -700,16 +698,16 @@ export async function ensureInstalled(
       // A healthy published runtime is probed before any recovery directory is judged, so an old
       // cleanup leftover does not block every later install.
       if (existsSync(executable)) {
-        const ready = checkExecutable();
+        const ready = entrypointCheck(runtimeDir, executable);
         if (!ready.ok) return finish(ready);
-        const identity = { dev: ready.stats.dev, ino: ready.stats.ino, digest: ready.digest };
+        const identity = ready.identity;
         const probed = await probeVersion(home, runtimeDir, executable, collectTree, options.installDeadlineMs);
         // After any completed probe, a replaced home must not continue into staging or report satisfied.
         const changedDuringProbe = verifyHeld();
         if (changedDuringProbe !== undefined) return finish(changedDuringProbe);
         if (probed.ok) {
           // The probe child can remove or rewrite the published entry; only the same file may satisfy.
-          const stillUsable = checkExecutable(identity);
+          const stillUsable = entrypointCheck(runtimeDir, executable, identity);
           if (!stillUsable.ok) return finish(stillUsable);
           // The active runtime matches the pin, so an old copy is disposable; report what stays.
           const leftovers = readdirSync(homePath)

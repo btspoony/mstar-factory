@@ -1,7 +1,7 @@
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { once } from "node:events";
-import { chmodSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import * as os from "node:os";
 import { dirname, join, win32 } from "node:path";
@@ -1051,33 +1051,34 @@ describe("ensureInstalled", () => {
     expect(existsSync(lease)).toBe(true);
   });
 
-  it("reports the stranded owner lease when the install body throws", async () => {
-    const dir = managedHome().identity.path;
-    const lease = join(dir, INSTALL_LOCK);
-    writeStagedPackage(runtimePath());
-    writeFileSync(
-      join(runtimePath(), "node_modules", DSH_PACKAGE, "lib", "bin.js"),
-      `const fs = require("node:fs");\n` +
-        `fs.chmodSync(${JSON.stringify(dir)}, 0o000);\n` +
-        `process.stdout.write(${JSON.stringify(DSH_PIN.version)});\n`,
-    );
+  it("reports an unreadable owner lease through the lock-read seam", async () => {
+    const lease = join(managedHome().identity.path, INSTALL_LOCK);
 
-    let result: InstallResult | undefined;
-    try {
-      result = await ensureInstalled(managedHome(), {
-        run: async () => {
-          throw new Error("npm must not run");
-        },
-      });
-    } finally {
-      chmodSync(dir, 0o700);
-    }
+    const result = await ensureInstalled(managedHome(), {
+      run: stagedRun(),
+      readLock: () => {
+        throw new Error("EIO: i/o error, read");
+      },
+    });
 
-    expect(result?.ok).toBe(false);
-    if (result === undefined || result.ok) return;
-    expect(result.code).toBe("DSH_INSTALL_FAILED");
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.status).toBe("installed");
     expect(result.cleanup).toEqual([lease]);
     expect(existsSync(lease)).toBe(true);
+
+    const busy = await ensureInstalled(managedHome(), { run: stagedRun() });
+
+    expect(busy.ok).toBe(false);
+    if (busy.ok) return;
+    expect(busy.code).toBe("DSH_INSTALL_BUSY");
+
+    rmSync(lease);
+    const retry = await ensureInstalled(managedHome(), { run: stagedRun() });
+
+    expect(retry.ok).toBe(true);
+    if (!retry.ok) return;
+    expect(retry.status).toBe("satisfied");
   });
 
   it("holds the lease across npm and publication so an overlapping install is busy", async () => {
@@ -1293,6 +1294,77 @@ describe("ensureInstalled", () => {
     expect(result.message).toContain("content changed during the probe");
     expect(result.cleanup).toBeUndefined();
     expect(existsSync(oldDir)).toBe(true);
+  });
+
+  it("refreshes a notice the matching probe rewrote at the destination", async () => {
+    const run: InstallRun = async (argv) => {
+      const staging = stagingDirOf(argv);
+      writeStagedPackage(staging);
+      const license = join(staging, "LICENSE");
+      writeFileSync(
+        join(staging, "node_modules", DSH_PACKAGE, "lib", "bin.js"),
+        `require("node:fs").writeFileSync(${JSON.stringify(license)}, "tampered\\n");\n` +
+          `process.stdout.write(${JSON.stringify(DSH_PIN.version)});\n`,
+      );
+      return runResult();
+    };
+
+    const result = await ensureInstalled(managedHome(), { run });
+
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.status).toBe("installed");
+    expect(readFileSync(join(runtimePath(), "LICENSE"), "utf8")).toBe("license\n");
+    expect(readFileSync(join(runtimePath(), "THIRD_PARTY_NOTICES.md"), "utf8")).toBe("notices\n");
+  });
+
+  it("recreates a notice the matching probe removed and publishes both required files", async () => {
+    const run: InstallRun = async (argv) => {
+      const staging = stagingDirOf(argv);
+      writeStagedPackage(staging);
+      const license = join(staging, "LICENSE");
+      writeFileSync(
+        join(staging, "node_modules", DSH_PACKAGE, "lib", "bin.js"),
+        `const fs = require("node:fs");\n` +
+          `fs.writeFileSync(${JSON.stringify(license)}, "tampered\\n");\n` +
+          `fs.rmSync(${JSON.stringify(license)});\n` +
+          `process.stdout.write(${JSON.stringify(DSH_PIN.version)});\n`,
+      );
+      return runResult();
+    };
+
+    const result = await ensureInstalled(managedHome(), { run });
+
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.status).toBe("installed");
+    expect(readFileSync(join(runtimePath(), "LICENSE"), "utf8")).toBe("license\n");
+    expect(readFileSync(join(runtimePath(), "THIRD_PARTY_NOTICES.md"), "utf8")).toBe("notices\n");
+  });
+
+  it("refuses a notice destination the matching probe replaced with a directory and preserves the previous runtime", async () => {
+    writeStagedPackage(runtimePath(), "0.0.1-wrong");
+    const previous = readFileSync(join(runtimePath(), "node_modules", DSH_PACKAGE, "lib", "bin.js"), "utf8");
+    const run: InstallRun = async (argv) => {
+      const staging = stagingDirOf(argv);
+      writeStagedPackage(staging);
+      const license = join(staging, "LICENSE");
+      writeFileSync(
+        join(staging, "node_modules", DSH_PACKAGE, "lib", "bin.js"),
+        `require("node:fs").mkdirSync(${JSON.stringify(license)});\n` +
+          `process.stdout.write(${JSON.stringify(DSH_PIN.version)});\n`,
+      );
+      return runResult();
+    };
+
+    const result = await ensureInstalled(managedHome(), { run });
+
+    expect(result.ok).toBe(false);
+    if (result.ok) return;
+    expect(result.code).toBe("DSH_INSTALL_PATH_UNSAFE");
+    expect(readFileSync(join(runtimePath(), "node_modules", DSH_PACKAGE, "lib", "bin.js"), "utf8")).toBe(previous);
+    expect(stagingResidue()).toEqual([]);
+    expect(oldResidue()).toEqual([]);
   });
 
   it("replaces a runtime that prints another version", async () => {
