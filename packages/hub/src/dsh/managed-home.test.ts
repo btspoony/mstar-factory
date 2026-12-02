@@ -27,6 +27,7 @@ import {
   resolveManagedHome,
   type ManagedHomeCode,
   type ManagedHomeResolution,
+  type OwnershipReadSeams,
 } from "./managed-home.ts";
 
 let base: string;
@@ -57,9 +58,9 @@ function foldedAccountHome(): string | undefined {
   }
 }
 
-function expectRefused(value: string | undefined, code: ManagedHomeCode): void {
+function expectRefused(value: string | undefined, code: ManagedHomeCode, reads: OwnershipReadSeams = {}): void {
   const before = world();
-  expect(resolveManagedHome(value, stateDir)).toMatchObject({ ok: false, code });
+  expect(resolveManagedHome(value, stateDir, reads)).toMatchObject({ ok: false, code });
   expect(world()).toEqual(before);
 }
 
@@ -163,6 +164,70 @@ describe("resolveManagedHome refusals", () => {
     writeFileSync(join(foreign, "x"), "x");
 
     expectRefused(foreign, "DSH_HOME_NOT_MANAGED");
+  });
+
+  it("reports an unreadable existing home as unwritable, not invalid or unowned", () => {
+    const foreign = join(base, "foreign");
+    mkdirSync(foreign);
+    writeFileSync(join(foreign, "x"), "x");
+
+    for (const code of ["EACCES", "EPERM", "EIO", "EMFILE"]) {
+      expectRefused(foreign, "DSH_HOME_UNWRITABLE", {
+        openDir: () => {
+          throw Object.assign(new Error(`${code}: read failed`), { code });
+        },
+      });
+    }
+  });
+
+  it("keeps ENOENT and ENOTDIR from the populated-directory read as ownership outcomes", () => {
+    const foreign = join(base, "foreign");
+    mkdirSync(foreign);
+    writeFileSync(join(foreign, "x"), "x");
+
+    for (const code of ["ENOENT", "ENOTDIR"]) {
+      expectRefused(foreign, "DSH_HOME_INVALID", {
+        openDir: () => {
+          throw Object.assign(new Error(code), { code });
+        },
+      });
+    }
+  });
+
+  it("reports an unreadable marker as unwritable, not unowned", () => {
+    const owned = join(base, "owned");
+    mkdirSync(owned);
+    writeFileSync(join(owned, MANAGED_HOME_MARKER), MANAGED_HOME_MARKER_TEXT);
+
+    expectRefused(owned, "DSH_HOME_UNWRITABLE", {
+      lstatMarker: () => {
+        throw Object.assign(new Error("EACCES: permission denied"), { code: "EACCES" });
+      },
+    });
+    expectRefused(owned, "DSH_HOME_UNWRITABLE", {
+      openMarker: () => {
+        throw Object.assign(new Error("EMFILE: too many open files"), { code: "EMFILE" });
+      },
+    });
+    expectRefused(owned, "DSH_HOME_UNWRITABLE", {
+      readMarker: () => {
+        throw Object.assign(new Error("EIO: i/o failure"), { code: "EIO" });
+      },
+    });
+  });
+
+  it("keeps a missing or non-directory marker an ownership conflict", () => {
+    const populated = join(base, "populated");
+    mkdirSync(populated);
+    writeFileSync(join(populated, "x"), "x");
+
+    for (const code of ["ENOENT", "ENOTDIR"]) {
+      expectRefused(populated, "DSH_HOME_NOT_MANAGED", {
+        lstatMarker: () => {
+          throw Object.assign(new Error(code), { code });
+        },
+      });
+    }
   });
 });
 
@@ -532,6 +597,57 @@ describe("openManagedHome", () => {
     } finally {
       chmodSync(dir, 0o700);
     }
+  });
+
+  it("reports an unreadable marker during revalidation as unwritable, not not-managed", () => {
+    const dir = join(base, "owned");
+    mkdirSync(dir);
+    writeFileSync(join(dir, MANAGED_HOME_MARKER), MANAGED_HOME_MARKER_TEXT);
+    const resolution = resolved("owned");
+
+    const failure = expectCode(
+      () =>
+        openManagedHome(resolution, {
+          lstatMarker: () => {
+            throw Object.assign(new Error("EACCES: permission denied"), { code: "EACCES" });
+          },
+        }),
+      "DSH_HOME_UNWRITABLE",
+    );
+    expect(failure.message).toContain("EACCES");
+    expect(readFileSync(join(dir, MANAGED_HOME_MARKER), "utf8")).toBe(MANAGED_HOME_MARKER_TEXT);
+  });
+
+  it("reports an unreadable empty home during revalidation as unwritable", () => {
+    const dir = join(base, "open");
+    mkdirSync(dir);
+    const resolution = resolved("open");
+
+    expectCode(
+      () =>
+        openManagedHome(resolution, {
+          openDir: () => {
+            throw Object.assign(new Error("EIO: i/o failure"), { code: "EIO" });
+          },
+        }),
+      "DSH_HOME_UNWRITABLE",
+    );
+  });
+
+  it("keeps a vanished empty home an ownership conflict during revalidation", () => {
+    const dir = join(base, "open");
+    mkdirSync(dir);
+    const resolution = resolved("open");
+
+    expectCode(
+      () =>
+        openManagedHome(resolution, {
+          openDir: () => {
+            throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
+          },
+        }),
+      "DSH_HOME_NOT_MANAGED",
+    );
   });
 
   it("reports a binding that changes during acquisition as changed", () => {
