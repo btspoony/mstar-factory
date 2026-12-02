@@ -1888,7 +1888,10 @@ describe("materializeConsoleProfile", () => {
       failure = await materializeConsoleProfile(handle, undefined, {
         // The child's bound-directory close refuses, and so does the parent's owner-record close.
         env: { NODE_ENV: "test", MSTAR_MATERIALIZE_SEAM: "close-cwd" },
-        closeRecord: () => {
+        // The real descriptor is released, then the modeled refusal is reported: a failed production
+        // close is never retried, so the fixture must not keep the fd it seized.
+        closeRecord: (fd) => {
+          closeSync(fd);
           throw Object.assign(new Error("EIO: the owner-record close was refused"), { code: "EIO" });
         },
       }).then(
@@ -2135,8 +2138,9 @@ describe("materializeConsoleProfile", () => {
     const hook = mkdtempSync(join(os.tmpdir(), "dsh-materialize-hook-"));
     const handle = openHome(homeIdentity(home));
     const approved = handle.identity.path;
+    let escaped: unknown;
     try {
-      const failure = await materializeConsoleProfile(handle, undefined, {
+      await materializeConsoleProfile(handle, undefined, {
         timeoutMs: 20_000,
         env: { NODE_ENV: "test", MSTAR_MATERIALIZE_HOOK: hook },
         // A forced stdio settlement: the writer is stopped and reaped, but the report carries no
@@ -2176,26 +2180,28 @@ describe("materializeConsoleProfile", () => {
             descendantsBeforeReclaim: "gone",
           };
         },
-      }).then(
-        () => undefined,
-        (cause: unknown) => cause as TargetInvalidError,
-      );
-
-      expect(failure).toBeInstanceOf(TargetInvalidError);
-      expect(failure?.message).toMatch(/output closed before EOF/);
-      // The home and this run's artifacts are recovery evidence, not disposables.
-      expect(failure?.recovery?.[0]).toBe(approved);
-      expect(failure?.recovery).toContain(join(approved, ".guard-materialize.lock"));
-      expect(failure?.recovery?.some((path) => basename(path).startsWith(".guard-materialize.tmp-"))).toBe(true);
-      // Recovery paths are a retention veto: no caller may delete this home on their behalf.
-      expect(failure?.retainHome).toBe(true);
-      const artifacts = readdirSync(approved).filter((name) => name.startsWith(".guard-materialize"));
-      expect(artifacts).toContain(".guard-materialize.lock");
-      expect(artifacts.some((name) => name.startsWith(".guard-materialize.tmp-"))).toBe(true);
+      });
+    } catch (cause) {
+      escaped = cause;
     } finally {
       handle.close();
       rmSync(hook, { recursive: true, force: true });
     }
+
+    // A teardown or premise failure of this seam is not a product refusal: it escapes as-is so its
+    // own diagnosis survives, and the expected product refusal is checked as a separate fact.
+    if (!(escaped instanceof TargetInvalidError)) throw escaped;
+    const failure = escaped;
+    expect(failure.message).toMatch(/output closed before EOF/);
+    // The home and this run's artifacts are recovery evidence, not disposables.
+    expect(failure.recovery?.[0]).toBe(approved);
+    expect(failure.recovery).toContain(join(approved, ".guard-materialize.lock"));
+    expect(failure.recovery?.some((path) => basename(path).startsWith(".guard-materialize.tmp-"))).toBe(true);
+    // Recovery paths are a retention veto: no caller may delete this home on their behalf.
+    expect(failure.retainHome).toBe(true);
+    const artifacts = readdirSync(approved).filter((name) => name.startsWith(".guard-materialize"));
+    expect(artifacts).toContain(".guard-materialize.lock");
+    expect(artifacts.some((name) => name.startsWith(".guard-materialize.tmp-"))).toBe(true);
   }, 30_000);
 
   it("does not retain recovery evidence when no writer was ever spawned", async () => {
@@ -2259,6 +2265,68 @@ describe("materializeConsoleProfile", () => {
       expect(readFileSync(join(tempPath, ".owner"), "utf8")).toBe("another-run");
       // A retained artifact is non-disposable evidence, so the enclosing home has to stay too.
       expect(failure.retainHome).toBe(true);
+    } finally {
+      controller.abort();
+      await settled;
+      handle.close();
+      rmSync(hook, { recursive: true, force: true });
+    }
+  }, 30_000);
+
+  it("retains a matching temp witness and names its close failure", async () => {
+    const home = join(base, "home");
+    mkdirSync(home);
+    const hook = mkdtempSync(join(os.tmpdir(), "dsh-materialize-hook-"));
+    const handle = openHome(homeIdentity(home));
+    const approved = handle.identity.path;
+    const controller = new AbortController();
+    let settled: Promise<Observed<void>> | undefined;
+    let witness: { readonly dev: number; readonly ino: number } | undefined;
+    try {
+      settled = materializeConsoleProfile(handle, controller.signal, {
+        timeoutMs: 20_000,
+        env: { NODE_ENV: "test", MSTAR_MATERIALIZE_HOOK: hook },
+        // The real descriptor is always released; only the matched witness reports a close refusal,
+        // so the lock and staging reads keep their own outcomes.
+        closeRecord: (fd) => {
+          const opened = fstatSync(fd);
+          closeSync(fd);
+          if (witness !== undefined && opened.dev === witness.dev && opened.ino === witness.ino) {
+            throw Object.assign(new Error("EIO: the witness close was refused"), { code: "EIO" });
+          }
+        },
+      }).then(
+        (value) => ({ ok: true as const, value }),
+        (error: unknown) => ({ ok: false as const, error }),
+      );
+      await waitForFile(join(hook, "bound"));
+      const temp = readdirSync(approved).find((name) => name.startsWith(".guard-materialize.tmp-"));
+      expect(temp).toBeDefined();
+      if (temp === undefined) return;
+      const tempPath = join(approved, temp);
+      // Premise: this run's own witness, carrying the token the temp name already spells. The name
+      // matches, so only the close stands between ownership and recursive removal.
+      const owner = lstatSync(join(tempPath, ".owner"));
+      witness = { dev: owner.dev, ino: owner.ino };
+      expect(readFileSync(join(tempPath, ".owner"), "utf8")).toBe(temp.slice(temp.indexOf(".tmp-") + 5));
+
+      controller.abort();
+      const outcome = await settled;
+      expect(outcome.ok).toBe(false);
+      if (outcome.ok) return;
+      const failure = outcome.error as TargetInvalidError;
+      // The cancellation stays primary; the close is a named secondary reason, not a replacement.
+      expect(failure.message).toMatch(/^TARGET_INVALID: CANCELLED: /);
+      expect(failure.cleanup).toContain(`${join(tempPath, ".owner")}: close failed: EIO: the witness close was refused; retained`);
+      // A matching witness is never reported as a mismatch: only its unproven close is named.
+      expect(failure.cleanup?.join("; ")).not.toContain("not this run's acquisition");
+      expect(existsSync(tempPath)).toBe(true);
+      expect(failure.retainHome).toBe(true);
+      // The independent artifact checks still ran: the lock this run owned was released.
+      expect(failure.cleanup?.some((entry) => entry.startsWith(join(approved, ".guard-materialize.lock")))).toBe(false);
+      // Every enclosing owner honours the veto over the retained witness.
+      expect(releaseRoot(base, failure).retained).toBe(true);
+      expect(existsSync(tempPath)).toBe(true);
     } finally {
       controller.abort();
       await settled;

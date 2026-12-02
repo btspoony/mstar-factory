@@ -376,12 +376,14 @@ function readOwnerRecord(path: string, maxBytes: number, close: (fd: number) => 
     outcome = code === "ENOENT" || code === "ENOTDIR" ? { kind: "absent" } : { kind: "foreign", detail: causeOf(error) };
   }
   // A close failure is secondary to the read, but it leaves ownership unproven: the entry is reported
-  // as foreign evidence instead of becoming a deletion authority.
+  // as foreign evidence instead of becoming a deletion authority. The already selected read or
+  // ownership outcome is kept and the close is appended to it, never replaced by it.
   if (fd !== undefined) {
     try {
       close(fd);
     } catch (error) {
-      outcome = { kind: "foreign", detail: `${causeOf(error)}; close failed` };
+      const detail = `close failed: ${causeOf(error)}`;
+      outcome = { kind: "foreign", detail: outcome.kind === "foreign" ? `${outcome.detail}; ${detail}` : detail };
     }
   }
   return outcome;
@@ -440,6 +442,10 @@ function removeOwnedArtifacts(homePath: string, owner: string, close?: (fd: numb
     else {
       const witness = readOwnerRecord(join(temp, MATERIALIZE_TEMP_OWNER), MATERIALIZE_LOCK_BYTES, close);
       if (witness.kind === "record" && witness.value === owner) remove(temp, true);
+      // A foreign witness (including a close that left the read unproven) is evidence under the
+      // retained temp path: the reason is forwarded without ever echoing the recorded token.
+      else if (witness.kind === "foreign")
+        retained.push(`${join(temp, MATERIALIZE_TEMP_OWNER)}: ${witness.detail}; retained`);
       else retained.push(`${temp}: no acquisition witness for this run; retained`);
     }
   }
