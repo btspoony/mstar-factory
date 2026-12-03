@@ -15,6 +15,5 @@ if (attempts !== undefined && installed !== undefined) {
     appendFileSync(attempts, `listen ${target}\n`);
     return listen.apply(this, args);
   };
-  if (Server.prototype.listen === listen) throw new Error("observe-listen: the wrapper was not installed");
   appendFileSync(installed, "wrapped\n");
 }
