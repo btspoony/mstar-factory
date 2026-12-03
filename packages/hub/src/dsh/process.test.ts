@@ -545,6 +545,38 @@ writeFileSync(process.argv[2], String(holder.pid));
     expect(treeState(child.pid)).toBe("gone");
   });
 
+  it.each(["overrun", "reclaim"] as const)("uses launch termination seams for %s", async (path) => {
+    const commands: string[][] = [];
+    const injectedSignals: Array<NodeJS.Signals | 0> = [];
+    const hostKills: Array<string | number | undefined> = [];
+    const hostKill = vi.spyOn(process, "kill").mockImplementation((_pid, signal) => {
+      hostKills.push(signal);
+      const code = path === "reclaim" && commands.length === 0 ? "EPERM" : "ESRCH";
+      throw Object.assign(new Error(code), { code });
+    });
+    try {
+      const child = launchTree(process.execPath, ["-e", 'process.stdout.write("output");'], {
+        deadlineMs: 60_000,
+        platform: "win32",
+        kill: (_pid, signal) => {
+          injectedSignals.push(signal);
+          return true;
+        },
+        taskkill: (args) => commands.push([...args]),
+      });
+
+      const collected = await collectTree(child, { stdoutBytes: path === "overrun" ? 1 : 1_024, stderrBytes: 1_024 });
+
+      expect(collected.stdoutOversized).toBe(path === "overrun");
+      expect(collected.descendants).toBe("gone");
+      expect(commands).toEqual([["/PID", String(child.pid), "/T", "/F"]]);
+      expect(injectedSignals.every((signal) => signal === 0)).toBe(true);
+      expect(hostKills.every((signal) => signal === 0)).toBe(true);
+    } finally {
+      hostKill.mockRestore();
+    }
+  });
+
   it("truncates stderr at its bound without failing the collection", async () => {
     const dir = directory("dsh-collect-");
     const childScript = script(dir, "child.cjs", 'process.stderr.write("abcdefghij");');

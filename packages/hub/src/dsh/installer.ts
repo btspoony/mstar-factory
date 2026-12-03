@@ -761,6 +761,7 @@ export async function probeVersion(
  * Installs the exact pin and publishes `<home>/runtime` atomically. The home is verified before any
  * path mutation and again after the idempotence probe and the publication renames; the publication
  * unit is `runtime/` alone, so every dsh-owned entry beside it is never opened, renamed or removed.
+ * This module lands before its production caller; the P12 `hub serve` layer wires `ensureInstalled`.
  */
 export async function ensureInstalled(
   home: ManagedHome,
