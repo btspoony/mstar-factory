@@ -177,8 +177,21 @@ const SDK_SECOND = chatRequest(MAIN_SYSTEM, [
 ]);
 const TITLE = chatRequest(TITLE_SYSTEM, ["Generate the session title from this JSON array of human messages:\n[]"]);
 
-function judge(input: { sdk: readonly string[]; headless1: readonly string[]; headless2: readonly string[] }) {
-  return judgeLayout({ baseline: BASELINE, sdkTurn: SDK_TURN, headlessTurns: HEADLESS_TURNS, ...input });
+function judge(input: {
+  sdk: readonly string[];
+  headless1: readonly string[];
+  headless2: readonly string[];
+  recorded?: readonly [number, number, number];
+}) {
+  return judgeLayout({
+    baseline: BASELINE,
+    sdkTurn: SDK_TURN,
+    headlessTurns: HEADLESS_TURNS,
+    sdk: input.sdk,
+    headless1: input.headless1,
+    headless2: input.headless2,
+    recorded: input.recorded ?? [input.sdk.length, input.headless1.length, input.headless2.length],
+  });
 }
 
 describe("phase0 request selection and layout judgment", () => {
@@ -202,8 +215,10 @@ describe("phase0 request selection and layout judgment", () => {
       sdk: mainLoopBodies(after, "sdk"),
       headless1: mainLoopBodies(before, "headless-1"),
       headless2: [firstRequest(HEADLESS_TURNS[1])],
+      recorded: [3, 2, 1],
     });
     expect(verdict.findings).toEqual([]);
+    expect(verdict.noRequest).toEqual([]);
     expect(verdict.mainCount).toEqual([]);
   });
 
@@ -217,6 +232,7 @@ describe("phase0 request selection and layout judgment", () => {
       sdk: [SDK_FIRST, SDK_SECOND],
       headless1: mainLoopBodies(requests, "headless-1"),
       headless2: [firstRequest(HEADLESS_TURNS[1])],
+      recorded: [2, 2, 1],
     });
 
     // The first request still passes every owned check; only the exact main-loop count exposes the extra.
@@ -258,6 +274,7 @@ describe("phase0 request selection and layout judgment", () => {
     });
 
     expect(verdict.findings).toEqual([]);
+    expect(verdict.noRequest).toEqual([]);
     expect(verdict.mainCount).toEqual([]);
     expect(verdict.exercised).toEqual(
       expect.arrayContaining(["first-step-order", "within-episode-prefix", "cross-episode-prefix", "system-prompt-constant"]),
@@ -280,10 +297,31 @@ describe("phase0 request selection and layout judgment", () => {
     expect(wrongTail.findings.map((finding) => finding.check)).toEqual(["first-step-order"]);
   });
 
-  it("reports every inexact main-loop count, including a missing episode", () => {
+  it("keeps layout:no-request for an episode with zero recorded requests", () => {
+    const verdict = judge({ sdk: [], headless1: [], headless2: [], recorded: [0, 0, 0] });
+
+    expect(verdict.noRequest).toEqual(["sdk", "headless-1", "headless-2"]);
+    expect(verdict.mainCount).toEqual([]);
+  });
+
+  it("reports an auxiliary-only episode as an inexact main count, not a missing request", () => {
+    const requests = [{ episode: "headless-1", body: TITLE }];
+    const verdict = judge({
+      sdk: [SDK_FIRST, SDK_SECOND],
+      headless1: mainLoopBodies(requests, "headless-1"),
+      headless2: [firstRequest(HEADLESS_TURNS[1])],
+      recorded: [2, 1, 1],
+    });
+
+    expect(verdict.noRequest).toEqual([]);
+    expect(verdict.mainCount).toEqual(["headless-1"]);
+  });
+
+  it("reports an inexact count for an episode with recorded main requests", () => {
     const verdict = judge({ sdk: [SDK_FIRST], headless1: [firstRequest(HEADLESS_TURNS[0])], headless2: [] });
 
-    expect(verdict.mainCount).toEqual(["sdk", "headless-2"]);
+    expect(verdict.noRequest).toEqual(["headless-2"]);
+    expect(verdict.mainCount).toEqual(["sdk"]);
     expect(verdict.exercised).not.toContain("within-episode-prefix");
     expect(verdict.exercised).not.toContain("cross-episode-prefix");
   });

@@ -1013,6 +1013,8 @@ async function headlessWake(runRoot: string, overlay: string, turn: string): Pro
 
 /** Judges the main-loop bodies of the recorded episodes, records test 8 stops, and returns the lines. */
 function layoutVerdicts(): string[] {
+  const recordedCount = (episode: EpisodeLabel): number =>
+    requests.filter((entry) => entry.episode === episode).length;
   const verdict = judgeLayout({
     baseline: BASELINE,
     sdkTurn: SDK_TURN,
@@ -1020,6 +1022,7 @@ function layoutVerdicts(): string[] {
     sdk: mainLoopBodies(requests, "sdk"),
     headless1: mainLoopBodies(requests, "headless-1"),
     headless2: mainLoopBodies(requests, "headless-2"),
+    recorded: [recordedCount("sdk"), recordedCount("headless-1"), recordedCount("headless-2")],
   });
   const reported = new Set<string>();
   const details = new Map<LayoutCheck, string>();
@@ -1030,6 +1033,7 @@ function layoutVerdicts(): string[] {
     reported.add(stop);
     fail(8, stop);
   }
+  for (const episode of verdict.noRequest) fail(8, `layout:no-request:${episode}`);
   // A missing or extra main candidate is a stop even when every owned layout check passes.
   for (const episode of verdict.mainCount) fail(8, `layout:main-count:${episode}`);
 
@@ -1041,11 +1045,11 @@ function layoutVerdicts(): string[] {
     lines.push(detail === undefined ? `PASS ${check}` : `FAIL ${check}: ${detail}`);
   }
   // COUNT keeps every recorded request visible, including the classified title requests.
-  for (const episode of EPISODES) {
-    lines.push(`COUNT ${episode} ${requests.filter((entry) => entry.episode === episode).length}`);
+  for (const episode of EPISODES) lines.push(`COUNT ${episode} ${recordedCount(episode)}`);
+  // Exact counts plus every implemented check are what make test 8 evaluated.
+  if (verdict.noRequest.length === 0 && verdict.mainCount.length === 0 && LAYOUT_CHECKS.every((check) => exercised.has(check))) {
+    evaluated.add(8);
   }
-  // Exact main-loop counts plus every implemented check are what make test 8 evaluated.
-  if (verdict.mainCount.length === 0 && LAYOUT_CHECKS.every((check) => exercised.has(check))) evaluated.add(8);
   return lines;
 }
 

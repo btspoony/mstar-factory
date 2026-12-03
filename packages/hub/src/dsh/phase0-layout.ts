@@ -23,6 +23,8 @@ export interface LayoutJudgeInput {
   readonly sdk: readonly string[];
   readonly headless1: readonly string[];
   readonly headless2: readonly string[];
+  /** Total requests recorded per episode, including classified auxiliary ones. */
+  readonly recorded: readonly [number, number, number];
 }
 
 export interface LayoutVerdict {
@@ -30,7 +32,9 @@ export interface LayoutVerdict {
   readonly findings: readonly LayoutFinding[];
   /** Checks whose evidence was actually exercised. */
   readonly exercised: readonly LayoutCheck[];
-  /** Episodes whose main-loop request count is not exact. */
+  /** Episodes with zero recorded requests. */
+  readonly noRequest: readonly string[];
+  /** Episodes with recorded requests whose main-loop count is not exact. */
   readonly mainCount: readonly string[];
 }
 
@@ -52,16 +56,19 @@ export function judgeLayout(input: LayoutJudgeInput): LayoutVerdict {
   const findings: LayoutFinding[] = [];
   const exercised = new Set<LayoutCheck>();
   // Exact main-loop counts: the SDK takes two turns; each headless one-shot takes one task request.
-  // An unknown auxiliary shape stays a main candidate, so an extra or missing body fails here even
-  // when it arrives after the first request and no owned layout check inspects it.
-  const mainCount = (
+  // A zero-request episode is a missing-request stop; an episode that recorded only auxiliary
+  // requests has no main candidate and is an inexact count. An unknown auxiliary shape stays a
+  // main candidate, so an extra body fails here even after the first request.
+  const counts = (
     [
-      ["sdk", input.sdk.length, 2],
-      ["headless-1", input.headless1.length, 1],
-      ["headless-2", input.headless2.length, 1],
+      ["sdk", input.sdk.length, 2, input.recorded[0]],
+      ["headless-1", input.headless1.length, 1, input.recorded[1]],
+      ["headless-2", input.headless2.length, 1, input.recorded[2]],
     ] as const
-  )
-    .filter(([, count, expected]) => count !== expected)
+  );
+  const noRequest = counts.filter(([, , , recorded]) => recorded === 0).map(([episode]) => episode);
+  const mainCount = counts
+    .filter(([, count, expected, recorded]) => recorded > 0 && count !== expected)
     .map(([episode]) => episode);
 
   if (input.sdk.length > 0) {
@@ -101,5 +108,5 @@ export function judgeLayout(input: LayoutJudgeInput): LayoutVerdict {
     );
   }
 
-  return { findings, exercised: [...exercised], mainCount };
+  return { findings, exercised: [...exercised], noRequest, mainCount };
 }
