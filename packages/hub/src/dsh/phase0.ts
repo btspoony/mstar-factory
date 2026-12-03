@@ -31,7 +31,8 @@ import { basename, dirname, isAbsolute, join } from "node:path";
 import { createInterface } from "node:readline";
 import { compareSnapshot, rowsOf } from "./compare.ts";
 import { baselineViolations } from "./guard.ts";
-import { STANDING_END, checkLayout, composeFirstInput, type LayoutCheck, type LayoutFinding } from "./layout.ts";
+import { STANDING_END, composeFirstInput, type LayoutCheck } from "./layout.ts";
+import { judgeLayout, mainLoopBodies } from "./phase0-layout.ts";
 import { DSH_PIN, PROFILE_IDS, satisfiesNodeRange, type ProfileId } from "./pin.ts";
 import { awaitExit, awaitTreeGone, collectTree, launchTree, OUTPUT_LIMIT_BYTES, shutdownFailure, terminateTree, treeState, type TreeChild, type TreeExit } from "./process.ts";
 import { CREDENTIAL_SHAPES, redact } from "./redact.ts";
@@ -122,15 +123,13 @@ interface RecordedRequest {
 const requests: RecordedRequest[] = [];
 let recordingEpisode: EpisodeLabel = "sdk";
 
-/** The checks one surface can exercise; a one-shot has no within-episode later request. */
+/** The checks the layout evidence reports, in output order. */
 const LAYOUT_CHECKS: readonly LayoutCheck[] = [
   "first-step-order",
   "within-episode-prefix",
   "cross-episode-prefix",
   "system-prompt-constant",
 ];
-const SDK_CHECKS: readonly LayoutCheck[] = ["first-step-order", "within-episode-prefix"];
-const HEADLESS_CHECKS: readonly LayoutCheck[] = ["first-step-order", "cross-episode-prefix", "system-prompt-constant"];
 
 /** Layer 1 of the no-shell boundary: no enabled row may match these. */
 const L3_TOOL_IDS = [
@@ -1012,55 +1011,39 @@ async function headlessWake(runRoot: string, overlay: string, turn: string): Pro
   }
 }
 
-/** Judges the recorded episodes, records findings as test 8 stops, and returns the evidence lines. */
+/** Judges the main-loop bodies of the recorded episodes, records test 8 stops, and returns the lines. */
 function layoutVerdicts(): string[] {
+  const verdict = judgeLayout({
+    baseline: BASELINE,
+    sdkTurn: SDK_TURN,
+    headlessTurns: HEADLESS_TURNS,
+    sdk: mainLoopBodies(requests, "sdk"),
+    headless1: mainLoopBodies(requests, "headless-1"),
+    headless2: mainLoopBodies(requests, "headless-2"),
+  });
   const reported = new Set<string>();
-  const exercised = new Set<LayoutCheck>();
   const details = new Map<LayoutCheck, string>();
-  const note = (finding: LayoutFinding): void => {
+  for (const finding of verdict.findings) {
     if (!details.has(finding.check)) details.set(finding.check, finding.detail);
     const stop = `layout:${finding.check}:${finding.detail}`;
-    if (reported.has(stop)) return;
+    if (reported.has(stop)) continue;
     reported.add(stop);
     fail(8, stop);
-  };
-  const bodies = (episode: EpisodeLabel): readonly string[] =>
-    requests.filter((entry) => entry.episode === episode).map((entry) => entry.body);
-
-  const sdk = bodies("sdk");
-  if (sdk.length === 0) {
-    fail(8, "layout:no-request:sdk");
-  } else {
-    exercised.add("first-step-order");
-    // A one-request episode cannot exercise a later-request prefix: never claim it did.
-    if (sdk.length < 2) fail(8, "layout:no-second-request:sdk");
-    else exercised.add("within-episode-prefix");
-    // The SDK self-comparison is not cross-episode evidence; only its two owned checks are counted.
-    const first = sdk[0]!;
-    for (const finding of checkLayout({ baseline: BASELINE, turn: SDK_TURN, episode: sdk, episodeFirsts: [first, first] })) {
-      if (SDK_CHECKS.includes(finding.check)) note(finding);
-    }
   }
+  for (const episode of verdict.missing) fail(8, `layout:no-request:${episode}`);
+  if (verdict.sdkWithoutSecond) fail(8, "layout:no-second-request:sdk");
 
-  const one = bodies("headless-1");
-  const two = bodies("headless-2");
-  for (const episode of ["headless-1", "headless-2"] as const) {
-    if (bodies(episode).length === 0) fail(8, `layout:no-request:${episode}`);
-  }
-  if (one.length > 0 && two.length > 0) {
-    for (const check of HEADLESS_CHECKS) exercised.add(check);
-    for (const finding of checkLayout({ baseline: BASELINE, turn: HEADLESS_TURNS[0], episode: one, episodeFirsts: [one[0]!, two[0]!] })) {
-      if (HEADLESS_CHECKS.includes(finding.check)) note(finding);
-    }
-  }
-
+  const exercised = new Set(verdict.exercised);
   const lines: string[] = [];
   for (const check of LAYOUT_CHECKS) {
     if (!exercised.has(check)) continue;
     const detail = details.get(check);
     lines.push(detail === undefined ? `PASS ${check}` : `FAIL ${check}: ${detail}`);
   }
-  for (const episode of EPISODES) lines.push(`COUNT ${episode} ${bodies(episode).length}`);
+  // COUNT keeps every recorded request visible, including the classified title requests.
+  for (const episode of EPISODES) {
+    lines.push(`COUNT ${episode} ${requests.filter((entry) => entry.episode === episode).length}`);
+  }
   // Only an episode set that exercised every implemented check can report test 8 as evaluated.
   if (LAYOUT_CHECKS.every((check) => exercised.has(check))) evaluated.add(8);
   return lines;

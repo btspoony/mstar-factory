@@ -2,6 +2,8 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { STANDING_END, composeFirstInput } from "./layout.ts";
+import { judgeLayout, mainLoopBodies } from "./phase0-layout.ts";
 import { closeAndRelease, homeIdentity, openHome, releaseRoot, TargetInvalidError } from "./snapshot.ts";
 
 /**
@@ -141,5 +143,120 @@ describe("phase0 root release", () => {
     expect(handoff.close).toBeUndefined();
     expect(handoff.release).toEqual({ ok: true, retained: false, cleanup: [], recovery: [] });
     expect(existsSync(root)).toBe(false);
+  });
+});
+
+const MAIN_SYSTEM = "You are the factory foreman.";
+const TITLE_SYSTEM =
+  "Create a concise title for an AI coding-assistant session from the supplied human messages.\nReturn only the title on one line.";
+const BASELINE = `standing rules.${STANDING_END}timeline tail: 0`;
+const SDK_TURN = "ping";
+const HEADLESS_TURNS = ["headless wake one", "headless wake two"] as const;
+
+/** An OpenAI chat-completions body shaped like the mock provider records. */
+function chatRequest(system: string, messages: readonly string[]): string {
+  return JSON.stringify({
+    model: "mock-model",
+    messages: [
+      { role: "system", content: system },
+      ...messages.map((text) => ({ role: "user", content: [{ type: "text", text }] })),
+    ],
+    tools: [],
+    stream: true,
+  });
+}
+
+function firstRequest(turn: string, baseline: string = BASELINE): string {
+  return chatRequest(MAIN_SYSTEM, [composeFirstInput({ baseline, turn })]);
+}
+
+const SDK_FIRST = firstRequest(SDK_TURN);
+const SDK_SECOND = chatRequest(MAIN_SYSTEM, [
+  composeFirstInput({ baseline: BASELINE, turn: SDK_TURN }),
+  "clock: 2026-12-03T00:00:00Z; notepad-seq: 2",
+]);
+const TITLE = chatRequest(TITLE_SYSTEM, ["Generate the session title from this JSON array of human messages:\n[]"]);
+
+function judge(input: { sdk: readonly string[]; headless1: readonly string[]; headless2: readonly string[] }) {
+  return judgeLayout({ baseline: BASELINE, sdkTurn: SDK_TURN, headlessTurns: HEADLESS_TURNS, ...input });
+}
+
+describe("phase0 request selection and layout judgment", () => {
+  it("drops title-generation requests before and after a main-loop request", () => {
+    const before = [
+      { episode: "headless-1", body: TITLE },
+      { episode: "headless-1", body: firstRequest(HEADLESS_TURNS[0]) },
+    ];
+    const after = [
+      { episode: "sdk", body: SDK_FIRST },
+      { episode: "sdk", body: TITLE },
+      { episode: "sdk", body: SDK_SECOND },
+    ];
+
+    expect(mainLoopBodies(before, "headless-1")).toEqual([before[1]!.body]);
+    expect(mainLoopBodies(after, "sdk")).toEqual([SDK_FIRST, SDK_SECOND]);
+    // Selection retains every request for the JSONL/COUNT evidence; it only decides what is judged.
+    expect(after).toHaveLength(3);
+
+    expect(
+      judge({
+        sdk: mainLoopBodies(after, "sdk"),
+        headless1: mainLoopBodies(before, "headless-1"),
+        headless2: [firstRequest(HEADLESS_TURNS[1])],
+      }).findings,
+    ).toEqual([]);
+  });
+
+  it("keeps an unknown auxiliary-shaped request as a main candidate", () => {
+    const unknown = chatRequest("Summarize the session so far.", ["x"]);
+    const requests = [
+      { episode: "sdk", body: unknown },
+      { episode: "sdk", body: SDK_FIRST },
+      { episode: "sdk", body: SDK_SECOND },
+    ];
+    const selected = mainLoopBodies(requests, "sdk");
+
+    expect(selected).toEqual([unknown, SDK_FIRST, SDK_SECOND]);
+    expect(judge({ sdk: selected, headless1: [], headless2: [] }).findings.map((finding) => finding.check)).toContain(
+      "first-step-order",
+    );
+  });
+
+  it("checks the second headless wake against its own composed input", () => {
+    const verdict = judge({
+      sdk: [SDK_FIRST, SDK_SECOND],
+      headless1: [firstRequest(HEADLESS_TURNS[0])],
+      headless2: [firstRequest(HEADLESS_TURNS[1])],
+    });
+
+    expect(verdict.findings).toEqual([]);
+    expect(verdict.exercised).toEqual(
+      expect.arrayContaining(["first-step-order", "within-episode-prefix", "cross-episode-prefix", "system-prompt-constant"]),
+    );
+  });
+
+  it("fails the second headless wake when its turn or timeline tail differs", () => {
+    const wrongTurn = judge({
+      sdk: [SDK_FIRST, SDK_SECOND],
+      headless1: [firstRequest(HEADLESS_TURNS[0])],
+      headless2: [firstRequest(HEADLESS_TURNS[0])],
+    });
+    const wrongTail = judge({
+      sdk: [SDK_FIRST, SDK_SECOND],
+      headless1: [firstRequest(HEADLESS_TURNS[0])],
+      headless2: [firstRequest(HEADLESS_TURNS[1], BASELINE.replace("timeline tail: 0", "timeline tail: 1"))],
+    });
+
+    expect(wrongTurn.findings.map((finding) => finding.check)).toEqual(["first-step-order"]);
+    expect(wrongTail.findings.map((finding) => finding.check)).toEqual(["first-step-order"]);
+  });
+
+  it("reports missing main-loop episodes and a one-request SDK episode", () => {
+    const verdict = judge({ sdk: [SDK_FIRST], headless1: [firstRequest(HEADLESS_TURNS[0])], headless2: [] });
+
+    expect(verdict.missing).toEqual(["headless-2"]);
+    expect(verdict.sdkWithoutSecond).toBe(true);
+    expect(verdict.exercised).not.toContain("within-episode-prefix");
+    expect(verdict.exercised).not.toContain("cross-episode-prefix");
   });
 });
