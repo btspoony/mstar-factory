@@ -129,6 +129,16 @@ describe("headless contract", () => {
     expect(names(checkContract(CONTRACTS.headless, tree))).toEqual(["persona-prefix-literal:system-prompt"]);
   });
 
+  it("fails a disabled system-prompt row naming it", () => {
+    const tree = HEADLESS_TREE.map((row) => (row.id === "system-prompt" ? { ...row, disabled: true } : row));
+    expect(names(checkContract(CONTRACTS.headless, tree))).toEqual(["persona-prefix-literal:system-prompt"]);
+  });
+
+  it("fails a blank personaPrefix naming the row", () => {
+    const tree = HEADLESS_TREE.map((row) => (row.id === "system-prompt" ? { ...row, config: { personaPrefix: "   " } } : row));
+    expect(names(checkContract(CONTRACTS.headless, tree))).toEqual(["persona-prefix-literal:system-prompt"]);
+  });
+
   it("fails a missing system-prompt row naming it", () => {
     const tree = HEADLESS_TREE.filter((row) => row.id !== "system-prompt");
     expect(names(checkContract(CONTRACTS.headless, tree))).toEqual(["persona-prefix-literal:system-prompt"]);
@@ -181,6 +191,16 @@ describe("sdk contract", () => {
 
   it("fails a templated sdk personaPrefix naming the row", () => {
     const tree = SDK_TREE.map((row) => (row.id === "system-prompt" ? { ...row, config: { personaPrefix: "You are {{model}}." } } : row));
+    expect(names(checkContract(CONTRACTS.sdk, tree))).toEqual(["persona-prefix-literal:system-prompt"]);
+  });
+
+  it("fails a disabled system-prompt row naming it", () => {
+    const tree = SDK_TREE.map((row) => (row.id === "system-prompt" ? { ...row, disabled: true } : row));
+    expect(names(checkContract(CONTRACTS.sdk, tree))).toEqual(["persona-prefix-literal:system-prompt"]);
+  });
+
+  it("fails a blank personaPrefix naming the row", () => {
+    const tree = SDK_TREE.map((row) => (row.id === "system-prompt" ? { ...row, config: { personaPrefix: "   " } } : row));
     expect(names(checkContract(CONTRACTS.sdk, tree))).toEqual(["persona-prefix-literal:system-prompt"]);
   });
 

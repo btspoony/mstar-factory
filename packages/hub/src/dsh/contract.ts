@@ -176,9 +176,11 @@ const personaPrefixLiteral: Rule = {
   check: (tree) => {
     const row = rowsOf(tree).find((candidate) => candidate.id === "system-prompt");
     if (row === undefined) return [{ row: "system-prompt", message: "system-prompt row is absent" }];
+    if (row.disabled) return [{ row: "system-prompt", message: "system-prompt row is disabled" }];
     const config = isPlainObject(row.config) ? row.config : undefined;
     const prefix = config?.["personaPrefix"];
     if (typeof prefix !== "string") return [{ row: "system-prompt", message: "personaPrefix is not a string" }];
+    if (prefix.trim().length === 0) return [{ row: "system-prompt", message: "personaPrefix is empty after trimming" }];
     if (prefix.includes("{{")) return [{ row: "system-prompt", message: "personaPrefix contains a template variable" }];
     return [];
   },

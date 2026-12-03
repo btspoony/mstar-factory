@@ -1009,6 +1009,8 @@ async function headlessWake(runRoot: string, overlay: string, turn: string): Pro
     return null;
   } catch (error) {
     terminateTree(child, "SIGKILL");
+    // Reap the leader first: a zombie would make the group probe unverified.
+    await child.exited;
     const group = await awaitTreeGone(child.pid);
     return `error: ${error instanceof Error ? error.message : String(error)}; group ${group}`;
   } finally {
