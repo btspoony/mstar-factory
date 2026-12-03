@@ -1,7 +1,7 @@
 import { execFile } from "node:child_process";
 import { join } from "node:path";
-import { err, ok, type Result } from "../domain/index.js";
-import { entryState, pathState } from "./worktree.js";
+import { err, ok, type Result } from "../domain/index.ts";
+import { entryState, pathState } from "./worktree.ts";
 
 /** A-14: what the per-worktree install actually did; `ran: false` means no lockfile was present. */
 export interface SetupEvidence {

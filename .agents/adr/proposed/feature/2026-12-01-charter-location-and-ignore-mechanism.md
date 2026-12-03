@@ -17,6 +17,8 @@ The PRD stated a property (worktree-local ignore) as if git provided the mechani
 - `.mstar/factory.yaml`, the repository-level provisioning protocol, is tracked. The repository's `.gitignore` carries an explicit `!.mstar/factory.yaml` exception under the `.mstar/**` rule. Once that exception exists the harness treats the `.gitignore` as author-owned and stops appending its own `.mstar` rule.
 - Provisioning is resolved repository-level first, factory-level override second: `.mstar/factory.yaml` is the protocol every factory mounting the repository shares, and a factory's own configuration may override individual keys, never replace the file.
 - The discipline that carries "the charter never enters the diff" is the provisioner's pre-cell gitignore check, recorded in the cell's setup evidence.
+- Phase 0 has no cell-to-foreman question path. A cell that meets an ambiguity in the charter decides it, records the decision in its own output and proceeds; a wrong decision is refused by the gate, and the repair order that follows is the correction. The gate's refusal is the loop, and its price — one spent round — is accepted because a `quick-fix` charter is small enough to make the case rare.
+- From Phase 1, with the `standard-feature` line, the charter carries a `clarifications[]` section. The cell writes an entry into `.mstar/runtime/charter.md` inside the checkout — the question, whether it blocks the cell, and the turn that asked it — and ends its turn when the question blocks. The foreman never reads or writes that file: the factory reads the section when it assembles the foreman's next turn input and presents the unanswered entries there, and the foreman's answer reaches the file as the side effect of a controlled tool call that factory code executes — `charter_upsert_and_lock`, the tool through which every charter change already passes, called with the entry id and the answer; the call upserts that entry and leaves the charter's lock state unchanged. The cell reads the answer on its next turn. The exchange is asynchronous through the file: no synchronous call, no live channel, and the foreman is not a relay between a cell and anything else — it answers as the orchestrator, through a tool, or not at all.
 
 ## Alternatives considered
 
@@ -24,6 +26,8 @@ The PRD stated a property (worktree-local ignore) as if git provided the mechani
 - **Factory directory plus a symlink into the worktree.** Keeps the charter physically outside the repository; rejected because Codex sandbox behaviour on reading through a symlink that leaves the workspace is unverified, and an unreadable charter is a cell that cannot start.
 - **`extensions.worktreeConfig` plus a per-worktree `core.excludesFile`.** Genuinely worktree-specific, which is what the PRD wanted. Rejected because it changes repository-global config from inside a cell and only affects git commands — the file would still show up in any tool that is not git.
 - **Leave `.mstar/factory.yaml` untracked.** Rejected because it is the provisioning protocol that every factory mounting the same repository must share; an untracked file would be recreated per worktree and drift between them.
+- **A synchronous question round-trip through the foreman (Phase 0).** The cell asks, the foreman answers, the cell continues — the shortest latency. Rejected for Phase 0: it needs a live channel from a cell process to the foreman session that no record defines; it puts the foreman in the cell's critical path as a relay; and each question would cost a foreman turn, which is an LLM call, against a `quick-fix` charter that is small by design. The gate's refusal already exists and is the loop.
+- **A persistent mailbox between cells.** Every cell an addressable recipient with a durable inbox. Rejected: cells are one-charter units that never address each other (`proposed/architecture/2026-12-01-repo-mount-exclusivity.md` defers collaboration to PR merge), so the inbox has no confirmed sender, and the factory would own routing, queueing and wake-up lifecycle for it. A section in the charter answers the one real question — cell to foreman — at the cost of a file write.
 
 ## Acceptance criteria
 
@@ -31,6 +35,7 @@ The PRD stated a property (worktree-local ignore) as if git provided the mechani
 - The provisioner refuses to open a cell on a repository whose `.gitignore` does not cover `.mstar/`; the refusal is recorded before any `setup_commands` run.
 - The charter is readable by the agent under Codex `workspace-write`.
 - `.mstar/factory.yaml` is tracked in every mounted repository and its `.gitignore` carries `!.mstar/factory.yaml`.
+- From Phase 1 a `standard-feature` charter carries a `clarifications[]` section inside `.mstar/runtime/charter.md`: a cell entry appears in the file with no `terminal.send` from the foreman; the unanswered entries are present in the foreman's next turn input; an answer appears in its entry only after a `charter_upsert_and_lock` call, and no foreman profile holds a tool that reads or writes the file; the section never enters the diff. In Phase 0 no code path delivers a cell question to the foreman.
 
 ## Risks
 

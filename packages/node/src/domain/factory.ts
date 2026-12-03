@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
-import { ok, type Result } from "./errors.js";
-import { factoryId, type FactoryId } from "./ids.js";
+import { ok, type Result } from "./errors.ts";
+import { factoryId, type FactoryId } from "./ids.ts";
 
 export type FactoryRunState = "running" | "sleeping";
 

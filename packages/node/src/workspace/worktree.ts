@@ -2,7 +2,7 @@ import { execFile } from "node:child_process";
 import { lstatSync, realpathSync, statSync } from "node:fs";
 import { rm, readdir, readFile } from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
-import { err, ok, validSegment, type CellId, type FactoryId, type Result } from "../domain/index.js";
+import { err, ok, validSegment, type CellId, type FactoryId, type Result } from "../domain/index.ts";
 
 interface GitRun {
   readonly ok: boolean;

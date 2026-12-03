@@ -11,6 +11,7 @@ import { createBus } from "./bus.js";
 import { cli } from "./cli.js";
 import type { ProbeReport } from "./env-probe.js";
 import { startServer, type ServerHandle } from "./server.js";
+import type { ServeOptions } from "./serve.js";
 import { createStore } from "./store.js";
 import { generateToken, publishToken, readToken, tokenMatches } from "./token.js";
 
@@ -715,5 +716,43 @@ describe("hub cli", () => {
     expect(record(record(refused.body)["error"])["message"]).toBe(
       "missing or invalid bearer token",
     );
+  });
+});
+
+describe("hub serve", () => {
+  const probe = (): ProbeReport => ({ ok: true, probes: [] });
+
+  it("calls the serve seam with assertRuntime true and returns its code", async () => {
+    let received: ServeOptions | undefined;
+    const serve = async (options: ServeOptions): Promise<number> => {
+      received = options;
+      return 7;
+    };
+
+    expect(await cli(["serve"], () => undefined, probe, serve)).toBe(7);
+    expect(received).toEqual({ assertRuntime: true });
+  });
+
+  it("refuses a --port flag and never calls the seam", async () => {
+    const serve = vi.fn(async () => 0);
+    const out: string[] = [];
+
+    expect(await cli(["serve", "--port", "4270"], (text) => out.push(text), probe, serve)).toBe(2);
+    expect(serve).not.toHaveBeenCalled();
+    expect(out.join("")).toContain("not a flag of `hub serve`");
+  });
+
+  it("refuses a positional and never calls the seam", async () => {
+    const serve = vi.fn(async () => 0);
+
+    expect(await cli(["serve", "extra"], () => undefined, probe, serve)).toBe(2);
+    expect(serve).not.toHaveBeenCalled();
+  });
+
+  it("lists hub serve in --help", async () => {
+    const out: string[] = [];
+
+    expect(await cli(["--help"], (text) => out.push(text), probe)).toBe(0);
+    expect(out.join("")).toContain("hub serve");
   });
 });

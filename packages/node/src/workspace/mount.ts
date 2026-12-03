@@ -1,7 +1,7 @@
 import { resolve } from "node:path";
-import { err, ok, type CellId, type FactoryId, type Result } from "../domain/index.js";
-import type { LeaseDb } from "./lease.js";
-import { worktreeRootFor } from "./worktree.js";
+import { err, ok, type CellId, type FactoryId, type Result } from "../domain/index.ts";
+import type { LeaseDb } from "./lease.ts";
+import { worktreeRootFor } from "./worktree.ts";
 
 /** A-24: one row per factory+repository; a repository is shared, so there is no exclusivity column. */
 export interface MountRow {

@@ -1,7 +1,7 @@
-import type { Cell, CellState, ShipEvidence } from "./cell.js";
-import { err, ok, type Result } from "./errors.js";
-import type { Factory } from "./factory.js";
-import type { CellId } from "./ids.js";
+import type { Cell, CellState, ShipEvidence } from "./cell.ts";
+import { err, ok, type Result } from "./errors.ts";
+import type { Factory } from "./factory.ts";
+import type { CellId } from "./ids.ts";
 
 export type CellEvent =
   | { readonly type: "leaseGranted" }

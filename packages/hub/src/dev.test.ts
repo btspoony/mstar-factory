@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { openLeaseDb, type LeaseDb } from "@mstar-factory/node/src/workspace/lease.js";
 import { createBus } from "./bus.js";
-import { installShutdown, portFromEnv, stop } from "./dev.js";
+import { installShutdown, portFromEnv, stop } from "./serve.js";
 import { startServer, type ServerHandle } from "./server.js";
 import { createStore } from "./store.js";
 

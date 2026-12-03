@@ -1,7 +1,7 @@
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { once } from "node:events";
-import { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import * as os from "node:os";
 import { dirname, join, win32 } from "node:path";
@@ -13,6 +13,7 @@ import {
   OLD_PREFIX,
   RUNTIME_DIR,
   STAGING_PREFIX,
+  UNCONFIRMED_MARKER,
   ensureInstalled,
   npmCliPath,
   npmInstallArgs,
@@ -127,6 +128,18 @@ describe("removeResidue", () => {
     expect(preserved.map((name) => identityOf(join(dir, name)))).toEqual(before);
   });
 
+  it("preserves a quarantined candidate and removes only unmarked staging residue", () => {
+    const dir = managedHome().identity.path;
+    const marked = join(dir, `${STAGING_PREFIX}111`);
+    mkdirSync(marked);
+    writeFileSync(join(marked, UNCONFIRMED_MARKER), "");
+    mkdirSync(join(dir, `${STAGING_PREFIX}222`));
+
+    expect(removeResidue(managedHome())).toEqual([]);
+    expect(existsSync(join(marked, UNCONFIRMED_MARKER))).toBe(true);
+    expect(existsSync(join(dir, `${STAGING_PREFIX}222`))).toBe(false);
+  });
+
   it("returns the staging paths whose removal failed and never visits an old runtime", () => {
     const dir = managedHome().identity.path;
     const failing = join(dir, `${STAGING_PREFIX}1`);
@@ -156,20 +169,51 @@ function runResult(
     readonly code?: number;
     readonly signal?: NodeJS.Signals;
     readonly stderr?: string;
-    readonly descendants?: "alive" | "unverified";
+    readonly descendants?: "gone" | "alive" | "unverified";
+    readonly descendantsAfterReclaim?: "gone" | "alive" | "unverified";
     readonly timedOut?: boolean;
     readonly forced?: boolean;
     readonly stdoutOversized?: boolean;
+    readonly aborted?: boolean;
   } = {},
 ): InstallOutcome {
   return {
     exit: { code: overrides.code ?? (overrides.signal === undefined ? 0 : null), signal: overrides.signal ?? null },
     stderr: overrides.stderr ?? "",
     descendants: overrides.descendants ?? "gone",
+    descendantsAfterReclaim: overrides.descendantsAfterReclaim ?? overrides.descendants ?? "gone",
     timedOut: overrides.timedOut ?? false,
     forced: overrides.forced ?? false,
     stdoutOversized: overrides.stdoutOversized ?? false,
+    aborted: overrides.aborted ?? false,
   };
+}
+
+/** Bounded poll for a killed process to leave the process table; real process death is the behavior under test. */
+async function awaitDead(pid: number): Promise<boolean> {
+  const deadline = Date.now() + 2_000;
+  for (;;) {
+    try {
+      process.kill(pid, 0);
+    } catch {
+      return true;
+    }
+    if (Date.now() >= deadline) return false;
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+}
+
+/** Bounded poll for a test child's recorded pid; the writer runs before the child hangs. */
+async function readPid(file: string): Promise<number> {
+  const deadline = Date.now() + 2_000;
+  for (;;) {
+    try {
+      return Number(readFileSync(file, "utf8"));
+    } catch {
+      if (Date.now() >= deadline) throw new Error(`no pid recorded in ${file}`);
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+  }
 }
 
 function stagingDirOf(argv: readonly string[]): string {
@@ -275,6 +319,43 @@ describe("npmInstallEnv", () => {
       npm_config_update_notifier: "false",
     });
   });
+
+  it("forwards only present Windows system and user variables on win32", () => {
+    const env = {
+      SystemRoot: "C:\\Windows",
+      APPDATA: "C:\\Users\\user\\AppData\\Roaming",
+      LOCALAPPDATA: "C:\\Users\\user\\AppData\\Local",
+      USERPROFILE: "C:\\Users\\user",
+      ComSpec: "C:\\Windows\\System32\\cmd.exe",
+      PATHEXT: ".COM;.EXE",
+      NODE_OPTIONS: "--require evil.js",
+      npm_config_registry: "https://registry.invalid",
+      DEEPSEEK_API_KEY: "secret",
+      HUB_BEARER_TOKEN: "secret",
+    };
+    expect(npmInstallEnv("/staging", "/cache", env, "win32")).toEqual({
+      HOME: "/staging",
+      npm_config_cache: "/cache",
+      npm_config_update_notifier: "false",
+      SystemRoot: env.SystemRoot,
+      APPDATA: env.APPDATA,
+      LOCALAPPDATA: env.LOCALAPPDATA,
+      USERPROFILE: env.USERPROFILE,
+      ComSpec: env.ComSpec,
+      PATHEXT: env.PATHEXT,
+    });
+    expect(npmInstallEnv("/staging", "/cache", { SystemRoot: env.SystemRoot }, "win32")).toEqual({
+      HOME: "/staging",
+      npm_config_cache: "/cache",
+      npm_config_update_notifier: "false",
+      SystemRoot: env.SystemRoot,
+    });
+    expect(npmInstallEnv("/staging", "/cache", env, "linux")).toEqual({
+      HOME: "/staging",
+      npm_config_cache: "/cache",
+      npm_config_update_notifier: "false",
+    });
+  });
 });
 
 describe("stageRuntime", () => {
@@ -297,12 +378,147 @@ describe("stageRuntime", () => {
       PATH: process.env.PATH,
       HOME: result.staging,
       ...(process.env.TMPDIR === undefined ? {} : { TMPDIR: process.env.TMPDIR }),
+      ...(process.platform === "win32"
+        ? Object.fromEntries(
+          ["SystemRoot", "APPDATA", "LOCALAPPDATA", "USERPROFILE", "ComSpec", "PATHEXT"]
+            .filter((key) => process.env[key] !== undefined)
+            .map((key) => [key, process.env[key]]),
+        )
+        : {}),
       npm_config_cache: join(managedHome().identity.path, NPM_CACHE_DIR),
       npm_config_update_notifier: "false",
     });
     expect(stagingEntries(result.staging).sort()).toEqual([...ALLOWED_STAGING].sort());
     expect(readFileSync(join(result.staging, "LICENSE"), "utf8")).toBe("license\n");
     expect(readFileSync(join(result.staging, "THIRD_PARTY_NOTICES.md"), "utf8")).toBe("notices\n");
+  });
+
+  it("classifies a cancelled npm child as DSH_INSTALL_CANCELLED and cleans the staging root", async () => {
+    const result = await stageRuntime(managedHome(), { run: async () => runResult({ aborted: true }) });
+
+    expect(result.ok).toBe(false);
+    if (result.ok) return;
+    expect(result.code).toBe("DSH_INSTALL_CANCELLED");
+    expect(result.cleanup).toBeUndefined();
+    expect(readdirSync(managedHome().identity.path).filter((name) => name.startsWith(STAGING_PREFIX))).toEqual([]);
+  });
+
+  it("refuses an already-cancelled install before creating staging or starting npm", async () => {
+    let ran = false;
+    const result = await stageRuntime(managedHome(), {
+      signal: AbortSignal.abort(),
+      run: async () => {
+        ran = true;
+        return runResult();
+      },
+    });
+
+    expect(result.ok).toBe(false);
+    if (result.ok) return;
+    expect(result.code).toBe("DSH_INSTALL_CANCELLED");
+    expect(ran).toBe(false);
+    expect(readdirSync(managedHome().identity.path).filter((name) => name !== MANAGED_HOME_MARKER)).toEqual([]);
+  });
+
+  it("quarantines the staging root when a cancelled npm tree is not confirmed gone", async () => {
+    const result = await stageRuntime(managedHome(), {
+      run: async () => runResult({ aborted: true, descendants: "alive", descendantsAfterReclaim: "unverified" }),
+    });
+    const staging = join(managedHome().identity.path, `${STAGING_PREFIX}${process.pid}`);
+
+    expect(result.ok).toBe(false);
+    if (result.ok) return;
+    expect(result.code).toBe("DSH_INSTALL_CANCELLED");
+    expect(result.message).toContain("unverified");
+    // The unconfirmed writer may still touch the candidate: mark it and report recovery, never cleanup.
+    expect(result.recovery).toEqual([staging]);
+    expect(result.cleanup).toBeUndefined();
+    expect(existsSync(join(staging, UNCONFIRMED_MARKER))).toBe(true);
+  });
+
+  it("quarantines a failed npm candidate whose tree is not confirmed gone", async () => {
+    const result = await stageRuntime(managedHome(), {
+      run: async () => runResult({ descendants: "alive", descendantsAfterReclaim: "unverified" }),
+    });
+    const staging = join(managedHome().identity.path, `${STAGING_PREFIX}${process.pid}`);
+
+    expect(result.ok).toBe(false);
+    if (result.ok) return;
+    expect(result.code).toBe("DSH_INSTALL_FAILED");
+    expect(result.message).toContain("unverified");
+    expect(result.recovery).toEqual([staging]);
+    expect(result.cleanup).toBeUndefined();
+    expect(existsSync(join(staging, UNCONFIRMED_MARKER))).toBe(true);
+  });
+
+  it("keeps the candidate when the staged probe is cancelled with unconfirmed residue", async () => {
+    const run: InstallRun = async (argv) => {
+      writeStagedPackage(stagingDirOf(argv));
+      return runResult();
+    };
+    const probe: typeof probeVersion = async (_home, probeHome) => ({
+      ok: false,
+      code: "DSH_INSTALL_CANCELLED",
+      message: "DSH_INSTALL_CANCELLED: the probe was cancelled while its tree is still unverified",
+      recovery: [probeHome],
+    });
+    const staging = join(managedHome().identity.path, `${STAGING_PREFIX}${process.pid}`);
+
+    const result = await stageRuntime(managedHome(), { run, probe });
+
+    expect(result.ok).toBe(false);
+    if (result.ok) return;
+    expect(result.code).toBe("DSH_INSTALL_CANCELLED");
+    expect(result.recovery).toEqual([staging]);
+    expect(result.cleanup).toBeUndefined();
+    expect(existsSync(join(staging, UNCONFIRMED_MARKER))).toBe(true);
+  });
+
+  it("classifies a live abort at an unconfirmed staged-probe handoff as cancelled", async () => {
+    const controller = new AbortController();
+    const run: InstallRun = async (argv) => {
+      writeStagedPackage(stagingDirOf(argv));
+      return runResult();
+    };
+    const probe: typeof probeVersion = async (_home, probeHome) => {
+      controller.abort();
+      return {
+        ok: false,
+        code: "DSH_INSTALL_FAILED",
+        message: "DSH_INSTALL_FAILED: the probe tree is still unverified",
+        recovery: [probeHome],
+      };
+    };
+    const staging = join(managedHome().identity.path, `${STAGING_PREFIX}${process.pid}`);
+
+    const result = await stageRuntime(managedHome(), { run, probe, signal: controller.signal });
+
+    expect(result.ok).toBe(false);
+    if (result.ok) return;
+    expect(result.code).toBe("DSH_INSTALL_CANCELLED");
+    expect(result.recovery).toEqual([staging]);
+    expect(existsSync(join(staging, UNCONFIRMED_MARKER))).toBe(true);
+  });
+
+  it("stops after the staged probe when the signal aborts at the handoff", async () => {
+    const controller = new AbortController();
+    const run: InstallRun = async (argv) => {
+      writeStagedPackage(stagingDirOf(argv));
+      return runResult();
+    };
+    const probe: typeof probeVersion = async () => {
+      controller.abort();
+      return { ok: true, version: DSH_PIN.version };
+    };
+    const staging = join(managedHome().identity.path, `${STAGING_PREFIX}${process.pid}`);
+
+    const result = await stageRuntime(managedHome(), { run, probe, signal: controller.signal });
+
+    expect(result.ok).toBe(false);
+    if (result.ok) return;
+    expect(result.code).toBe("DSH_INSTALL_CANCELLED");
+    // The probe confirmed the tree gone, so the cancelled candidate is disposable.
+    expect(existsSync(staging)).toBe(false);
   });
 
   it("passes installDeadlineMs to the npm child", async () => {
@@ -338,7 +554,7 @@ describe("stageRuntime", () => {
 
     expect(result.ok).toBe(false);
     if (result.ok) return;
-    expect(result.code).toBe("DSH_INSTALL_VERSION_MISMATCH");
+    expect(result.code).toBe("DSH_INSTALL_TIMEOUT");
     expect(result.message).toContain("75 ms");
   });
 
@@ -396,7 +612,43 @@ describe("stageRuntime", () => {
     expect(stagingResidue()).toEqual([]);
   });
 
-  it.each(["alive", "unverified"] as const)("refuses an npm tree that is %s", async (descendants) => {
+  it("keeps DSH_INSTALL_TIMEOUT when the reclaim confirmed a leader-exit survivor gone", async () => {
+    const run: InstallRun = async () => runResult({ signal: "SIGKILL", timedOut: true, descendants: "alive", descendantsAfterReclaim: "gone" });
+
+    const result = await stageRuntime(managedHome(), { run });
+
+    expect(result.ok).toBe(false);
+    if (result.ok) return;
+    expect(result.code).toBe("DSH_INSTALL_TIMEOUT");
+    expect(stagingResidue()).toEqual([]);
+  });
+
+  it("lets an unconfirmed post-reclaim tree override the timeout", async () => {
+    const run: InstallRun = async () => runResult({ timedOut: true, descendants: "gone", descendantsAfterReclaim: "unverified" });
+
+    const result = await stageRuntime(managedHome(), { run });
+
+    expect(result.ok).toBe(false);
+    if (result.ok) return;
+    expect(result.code).toBe("DSH_INSTALL_FAILED");
+    expect(result.message).toContain("unverified");
+    expect(result.recovery).toEqual([join(managedHome().identity.path, `${STAGING_PREFIX}${process.pid}`)]);
+    expect(stagingResidue()).toEqual([`${STAGING_PREFIX}${process.pid}`]);
+  });
+
+  it("refuses a clean run whose leader-exit survivor was reclaimed", async () => {
+    const run: InstallRun = async () => runResult({ descendants: "alive", descendantsAfterReclaim: "gone" });
+
+    const result = await stageRuntime(managedHome(), { run });
+
+    expect(result.ok).toBe(false);
+    if (result.ok) return;
+    expect(result.code).toBe("DSH_INSTALL_FAILED");
+    expect(result.message).toContain("outlived its leader");
+    expect(stagingResidue()).toEqual([]);
+  });
+
+  it.each(["alive", "unverified"] as const)("refuses and quarantines an npm tree that is %s", async (descendants) => {
     const run: InstallRun = async () => runResult({ descendants });
 
     const result = await stageRuntime(managedHome(), { run });
@@ -405,7 +657,8 @@ describe("stageRuntime", () => {
     if (result.ok) return;
     expect(result.code).toBe("DSH_INSTALL_FAILED");
     expect(result.message).toContain(descendants);
-    expect(stagingResidue()).toEqual([]);
+    expect(result.recovery).toEqual([join(managedHome().identity.path, `${STAGING_PREFIX}${process.pid}`)]);
+    expect(stagingResidue()).toEqual([`${STAGING_PREFIX}${process.pid}`]);
   });
 
   it("refuses a staged package without lib/bin.js", async () => {
@@ -848,6 +1101,64 @@ describe("probeVersion", () => {
     expect(result.message.length).toBeLessThanOrEqual(600);
   });
 
+  it("classifies an aborted probe as DSH_INSTALL_CANCELLED", async () => {
+    const probeHome = join(base, "probe-cancel");
+    mkdirSync(probeHome);
+    const script = join(probeHome, "bin.js");
+    writeFileSync(script, "setInterval(() => {}, 1000);\n");
+    const controller = new AbortController();
+    const pending = probeVersion(managedHome(), probeHome, script, collectTree, 60_000, controller.signal);
+    controller.abort();
+
+    const result = await pending;
+
+    expect(result.ok).toBe(false);
+    if (result.ok) return;
+    expect(result.code).toBe("DSH_INSTALL_CANCELLED");
+  });
+
+  it("refuses an already-cancelled probe before spawning", async () => {
+    const probeHome = join(base, "probe-pre-cancel");
+    mkdirSync(probeHome);
+    const marker = join(probeHome, "spawned");
+    const script = join(probeHome, "bin.js");
+    writeFileSync(script, `require("node:fs").writeFileSync(${JSON.stringify(marker)}, "1");`);
+
+    const result = await probeVersion(managedHome(), probeHome, script, collectTree, 1_000, AbortSignal.abort());
+
+    expect(result.ok).toBe(false);
+    if (result.ok) return;
+    expect(result.code).toBe("DSH_INSTALL_CANCELLED");
+    expect(existsSync(marker)).toBe(false);
+  });
+
+  it("reports an unconfirmed cancelled probe tree as retained candidate residue", async () => {
+    const probeHome = join(base, "probe-cancel-unverified");
+    mkdirSync(probeHome);
+    const script = join(probeHome, "bin.js");
+    writeFileSync(script, `process.stdout.write(${JSON.stringify(DSH_PIN.version)});`);
+
+    const result = await probeVersion(
+      managedHome(),
+      probeHome,
+      script,
+      async (child, limits) => ({
+        ...(await collectTree(child, limits)),
+        aborted: true,
+        descendants: "unverified" as const,
+      }),
+      1_000,
+      new AbortController().signal,
+    );
+
+    expect(result.ok).toBe(false);
+    if (result.ok) return;
+    expect(result.code).toBe("DSH_INSTALL_CANCELLED");
+    expect(result.message).toContain("unverified");
+    expect(result.recovery).toEqual([probeHome]);
+    expect(result.cleanup).toBeUndefined();
+  });
+
   it("refuses a probe tree that is not confirmed gone", async () => {
     const probeHome = join(base, "probe-tree");
     mkdirSync(probeHome);
@@ -862,6 +1173,81 @@ describe("probeVersion", () => {
     expect(result.ok).toBe(false);
     if (result.ok) return;
     expect(result.code).toBe("DSH_INSTALL_FAILED");
+  });
+
+  it("refuses a probe whose same-group sleeper outlived the leader and reaps it", async () => {
+    const probeHome = join(base, "probe-sleeper");
+    mkdirSync(probeHome);
+    const pidFile = join(base, "probe-sleeper.pid");
+    const script = join(probeHome, "bin.js");
+    writeFileSync(
+      script,
+      `
+const { spawn } = require("node:child_process");
+const { writeFileSync } = require("node:fs");
+const sleeper = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
+sleeper.unref();
+writeFileSync(${JSON.stringify(pidFile)}, String(sleeper.pid));
+process.stdout.write(${JSON.stringify(DSH_PIN.version)});
+`,
+    );
+
+    const result = await probeVersion(managedHome(), probeHome, script);
+    const sleeperPid = Number(readFileSync(pidFile, "utf8"));
+
+    expect(result.ok).toBe(false);
+    if (result.ok) return;
+    expect(result.code).toBe("DSH_INSTALL_FAILED");
+    expect(result.message).toContain("alive");
+    expect(await awaitDead(sleeperPid)).toBe(true);
+  });
+
+  it("classifies a deadline-terminated probe with another group member as a timeout and reaps it", async () => {
+    const probeHome = join(base, "probe-deadline-member");
+    mkdirSync(probeHome);
+    const pidFile = join(base, "probe-deadline-member.pid");
+    const script = join(probeHome, "bin.js");
+    writeFileSync(
+      script,
+      `
+const { spawn } = require("node:child_process");
+const { writeFileSync } = require("node:fs");
+const member = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
+member.unref();
+writeFileSync(${JSON.stringify(pidFile)}, String(member.pid));
+setInterval(() => {}, 1000);
+`,
+    );
+
+    const result = await probeVersion(managedHome(), probeHome, script, collectTree, 1_000);
+    const memberPid = await readPid(pidFile);
+
+    expect(result.ok).toBe(false);
+    if (result.ok) return;
+    expect(result.code).toBe("DSH_INSTALL_TIMEOUT");
+    expect(await awaitDead(memberPid)).toBe(true);
+  });
+
+  it("keeps a probe deadline when the reclaimed tree is confirmed gone", async () => {
+    const probeHome = join(base, "probe-reclaimed-timeout");
+    mkdirSync(probeHome);
+    const script = join(probeHome, "bin.js");
+    writeFileSync(script, "setInterval(() => {}, 1000);\n");
+
+    const result = await probeVersion(
+      managedHome(),
+      probeHome,
+      script,
+      async (child, limits) => {
+        const collected = await collectTree(child, limits);
+        return { ...collected, descendants: "gone" as const, descendantsBeforeReclaim: "alive" as const };
+      },
+      200,
+    );
+
+    expect(result.ok).toBe(false);
+    if (result.ok) return;
+    expect(result.code).toBe("DSH_INSTALL_TIMEOUT");
   });
 
   it.each(["forced", "stdoutOversized"] as const)("refuses a probe whose %s flag is set as an install failure", async (flag) => {
@@ -913,8 +1299,64 @@ describe("probeVersion", () => {
 
     expect(result.ok).toBe(false);
     if (result.ok) return;
-    expect(result.code).toBe("DSH_INSTALL_VERSION_MISMATCH");
+    expect(result.code).toBe("DSH_INSTALL_TIMEOUT");
     expect(result.message).toContain("75 ms");
+  });
+
+  it.each(["forced", "stdoutOversized"] as const)(
+    "reports an expired deadline as DSH_INSTALL_TIMEOUT even when %s is set",
+    async (flag) => {
+      const probeHome = join(base, `probe-deadline-${flag}`);
+      mkdirSync(probeHome);
+      const script = join(probeHome, "bin.js");
+      // Only the real deadline ends this child; the seam sets the flag a late kill would also produce.
+      writeFileSync(script, "Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0);\n");
+
+      const result = await probeVersion(
+        managedHome(),
+        probeHome,
+        script,
+        async (child, limits) => ({
+          ...(await collectTree(child, limits)),
+          forced: flag === "forced",
+          stdoutOversized: flag === "stdoutOversized",
+        }),
+        75,
+      );
+
+      expect(result.ok).toBe(false);
+      if (result.ok) return;
+      expect(result.code).toBe("DSH_INSTALL_TIMEOUT");
+      expect(result.message).toBe("DSH_INSTALL_TIMEOUT: the probe did not finish within 75 ms");
+    },
+  );
+
+  it("classifies a probe that dies of a signal as DSH_INSTALL_FAILED, not a mismatch", async () => {
+    const probeHome = join(base, "probe-signal");
+    mkdirSync(probeHome);
+    const script = join(probeHome, "bin.js");
+    writeFileSync(script, `process.kill(process.pid, "SIGTERM");\n`);
+
+    const result = await probeVersion(managedHome(), probeHome, script);
+
+    expect(result.ok).toBe(false);
+    if (result.ok) return;
+    expect(result.code).toBe("DSH_INSTALL_FAILED");
+    expect(result.message).toContain("SIGTERM");
+  });
+
+  it("classifies a non-zero probe exit as DSH_INSTALL_FAILED, as the guard's EXIT_NONZERO does", async () => {
+    const probeHome = join(base, "probe-exit");
+    mkdirSync(probeHome);
+    const script = join(probeHome, "bin.js");
+    writeFileSync(script, "process.exit(3);\n");
+
+    const result = await probeVersion(managedHome(), probeHome, script);
+
+    expect(result.ok).toBe(false);
+    if (result.ok) return;
+    expect(result.code).toBe("DSH_INSTALL_FAILED");
+    expect(result.message).toContain("exit 3");
   });
 });
 
@@ -933,6 +1375,249 @@ describe("ensureInstalled", () => {
       return runResult();
     };
   }
+
+  it("refuses an already-cancelled install before any mutation or residue scan", async () => {
+    const residue = join(managedHome().identity.path, `${STAGING_PREFIX}999999`);
+    mkdirSync(residue);
+
+    const result = await ensureInstalled(managedHome(), {
+      signal: AbortSignal.abort(),
+      run: async () => {
+        throw new Error("npm must not run");
+      },
+    });
+
+    expect(result.ok).toBe(false);
+    if (result.ok) return;
+    expect(result.code).toBe("DSH_INSTALL_CANCELLED");
+    expect(result.cleanup).toBeUndefined();
+    // No lease entry, no staging of this call and the pre-existing residue is untouched.
+    expect(existsSync(join(managedHome().identity.path, INSTALL_LOCK))).toBe(false);
+    expect(existsSync(residue)).toBe(true);
+    expect(readdirSync(managedHome().identity.path).filter((name) => name !== MANAGED_HOME_MARKER)).toEqual([
+      `${STAGING_PREFIX}999999`,
+    ]);
+  });
+
+  it.each([
+    { kind: "cancelled", overrides: { aborted: true, descendants: "alive", descendantsAfterReclaim: "unverified" } },
+    { kind: "failed", overrides: { descendants: "alive", descendantsAfterReclaim: "unverified" } },
+  ] as const)("refuses a retry while a prior $kind tree is quarantined", async ({ overrides }) => {
+    const staging = join(managedHome().identity.path, `${STAGING_PREFIX}${process.pid}`);
+    const first = await ensureInstalled(managedHome(), { run: async () => runResult(overrides) });
+    expect(first.ok).toBe(false);
+    if (first.ok) return;
+    expect(first.recovery).toEqual([staging]);
+
+    let ran = false;
+    const second = await ensureInstalled(managedHome(), {
+      run: async () => {
+        ran = true;
+        return runResult();
+      },
+    });
+
+    expect(second.ok).toBe(false);
+    if (second.ok) return;
+    expect(second.code).toBe("DSH_INSTALL_STAGING_POLLUTED");
+    expect(second.recovery).toEqual([staging]);
+    expect(ran).toBe(false);
+    expect(existsSync(join(staging, UNCONFIRMED_MARKER))).toBe(true);
+  });
+
+  it("retains the lease and candidate when the quarantine marker cannot be written", async () => {
+    const staging = join(managedHome().identity.path, `${STAGING_PREFIX}${process.pid}`);
+    const lease = join(managedHome().identity.path, INSTALL_LOCK);
+    const run: InstallRun = async (argv) => {
+      chmodSync(stagingDirOf(argv), 0o500);
+      return runResult({ aborted: true, descendants: "alive", descendantsAfterReclaim: "unverified" });
+    };
+
+    try {
+      const first = await ensureInstalled(managedHome(), { run });
+
+      expect(first.ok).toBe(false);
+      if (first.ok) return;
+      expect(first.code).toBe("DSH_INSTALL_CANCELLED");
+      expect(first.recovery).toEqual([staging]);
+      expect(first.cleanup).toEqual([lease]);
+      expect(first.message).toContain("quarantine marker could not be written");
+      expect(existsSync(lease)).toBe(true);
+      expect(existsSync(staging)).toBe(true);
+
+      let ran = false;
+      const retry = await ensureInstalled(managedHome(), {
+        run: async () => {
+          ran = true;
+          return runResult();
+        },
+      });
+
+      expect(retry.ok).toBe(false);
+      if (retry.ok) return;
+      expect(retry.code).toBe("DSH_INSTALL_BUSY");
+      expect(ran).toBe(false);
+      expect(existsSync(staging)).toBe(true);
+    } finally {
+      chmodSync(staging, 0o700);
+    }
+  });
+
+  it("retains the lease when a directory already occupies the quarantine marker path", async () => {
+    const staging = join(managedHome().identity.path, `${STAGING_PREFIX}${process.pid}`);
+    const lease = join(managedHome().identity.path, INSTALL_LOCK);
+    const marker = join(staging, UNCONFIRMED_MARKER);
+    const run: InstallRun = async (argv) => {
+      mkdirSync(join(stagingDirOf(argv), UNCONFIRMED_MARKER));
+      return runResult({ aborted: true, descendants: "alive", descendantsAfterReclaim: "unverified" });
+    };
+
+    const first = await ensureInstalled(managedHome(), { run });
+
+    expect(first.ok).toBe(false);
+    if (first.ok) return;
+    expect(first.code).toBe("DSH_INSTALL_CANCELLED");
+    expect(first.recovery).toEqual([staging]);
+    expect(first.cleanup).toEqual([lease]);
+    expect(first.message).toContain("quarantine marker could not be written");
+    // A pre-existing directory satisfies `existsSync`, but the marker write itself failed.
+    expect(statSync(marker).isDirectory()).toBe(true);
+    expect(existsSync(lease)).toBe(true);
+
+    let ran = false;
+    const retry = await ensureInstalled(managedHome(), {
+      run: async () => {
+        ran = true;
+        return runResult();
+      },
+    });
+
+    expect(retry.ok).toBe(false);
+    if (retry.ok) return;
+    expect(retry.code).toBe("DSH_INSTALL_BUSY");
+    expect(ran).toBe(false);
+    expect(existsSync(staging)).toBe(true);
+    expect(statSync(marker).isDirectory()).toBe(true);
+  });
+
+  it("retains the lease and an existing marker symlink's target when the marker cannot be created", async () => {
+    const staging = join(managedHome().identity.path, `${STAGING_PREFIX}${process.pid}`);
+    const lease = join(managedHome().identity.path, INSTALL_LOCK);
+    const marker = join(staging, UNCONFIRMED_MARKER);
+    // A planted link: a non-exclusive write would follow it and truncate this file.
+    const target = join(base, "outside-target");
+    writeFileSync(target, "intact");
+    const run: InstallRun = async (argv) => {
+      symlinkSync(target, join(stagingDirOf(argv), UNCONFIRMED_MARKER));
+      return runResult({ aborted: true, descendants: "alive", descendantsAfterReclaim: "unverified" });
+    };
+
+    const first = await ensureInstalled(managedHome(), { run });
+
+    expect(first.ok).toBe(false);
+    if (first.ok) return;
+    expect(first.code).toBe("DSH_INSTALL_CANCELLED");
+    expect(first.recovery).toEqual([staging]);
+    expect(first.cleanup).toEqual([lease]);
+    expect(first.message).toContain("quarantine marker could not be written");
+    expect(lstatSync(marker).isSymbolicLink()).toBe(true);
+    expect(readFileSync(target, "utf8")).toBe("intact");
+    expect(existsSync(lease)).toBe(true);
+
+    let ran = false;
+    const retry = await ensureInstalled(managedHome(), {
+      run: async () => {
+        ran = true;
+        return runResult();
+      },
+    });
+
+    expect(retry.ok).toBe(false);
+    if (retry.ok) return;
+    expect(retry.code).toBe("DSH_INSTALL_BUSY");
+    expect(ran).toBe(false);
+    expect(readFileSync(target, "utf8")).toBe("intact");
+  });
+
+  it("does not report satisfied when the signal aborts after the runtime probe", async () => {
+    const published = await ensureInstalled(managedHome(), { run: stagedRun() });
+    expect(published.ok).toBe(true);
+
+    const controller = new AbortController();
+    const probe: typeof probeVersion = async () => {
+      controller.abort();
+      return { ok: true, version: DSH_PIN.version };
+    };
+
+    const result = await ensureInstalled(managedHome(), {
+      signal: controller.signal,
+      probe,
+      run: async () => {
+        throw new Error("npm must not run");
+      },
+    });
+
+    expect(result.ok).toBe(false);
+    if (result.ok) return;
+    expect(result.code).toBe("DSH_INSTALL_CANCELLED");
+  });
+
+  it("reports an unconfirmed cancelled runtime probe as recovery, never cleanup", async () => {
+    const published = await ensureInstalled(managedHome(), { run: stagedRun() });
+    expect(published.ok).toBe(true);
+    const runtimeDir = join(managedHome().identity.path, RUNTIME_DIR);
+    const probe: typeof probeVersion = async (_home, probeHome) => ({
+      ok: false,
+      code: "DSH_INSTALL_CANCELLED",
+      message: "DSH_INSTALL_CANCELLED: the probe was cancelled while its tree is still unverified",
+      recovery: [probeHome],
+    });
+
+    const result = await ensureInstalled(managedHome(), {
+      probe,
+      run: async () => {
+        throw new Error("npm must not run");
+      },
+    });
+
+    expect(result.ok).toBe(false);
+    if (result.ok) return;
+    expect(result.code).toBe("DSH_INSTALL_CANCELLED");
+    expect(result.recovery).toEqual([runtimeDir]);
+    expect(result.cleanup).toBeUndefined();
+    expect(existsSync(runtimeExecutable(managedHome()))).toBe(true);
+  });
+
+  it("classifies a live abort at an unconfirmed runtime-probe handoff as cancelled", async () => {
+    const published = await ensureInstalled(managedHome(), { run: stagedRun() });
+    expect(published.ok).toBe(true);
+    const runtimeDir = join(managedHome().identity.path, RUNTIME_DIR);
+    const controller = new AbortController();
+    const probe: typeof probeVersion = async (_home, probeHome) => {
+      controller.abort();
+      return {
+        ok: false,
+        code: "DSH_INSTALL_FAILED",
+        message: "DSH_INSTALL_FAILED: the probe tree is still unverified",
+        recovery: [probeHome],
+      };
+    };
+
+    const result = await ensureInstalled(managedHome(), {
+      signal: controller.signal,
+      probe,
+      run: async () => {
+        throw new Error("npm must not run");
+      },
+    });
+
+    expect(result.ok).toBe(false);
+    if (result.ok) return;
+    expect(result.code).toBe("DSH_INSTALL_CANCELLED");
+    expect(result.recovery).toEqual([runtimeDir]);
+    expect(result.cleanup).toBeUndefined();
+    expect(existsSync(runtimeExecutable(managedHome()))).toBe(true);
+  });
 
   it("publishes a verified staging tree as runtime/ and leaves no staging or old directory", async () => {
     const result = await ensureInstalled(managedHome(), { run: stagedRun() });
@@ -991,7 +1676,7 @@ describe("ensureInstalled", () => {
     expect(existsSync(lease)).toBe(true);
   });
 
-  it("refuses a concurrent install with DSH_INSTALL_BUSY and leaves the lease and candidate untouched", async () => {
+  it("refuses a concurrent install with DSH_INSTALL_BUSY, naming the path and the safe stale-lock recovery, and leaves the lease and candidate untouched", async () => {
     const dir = managedHome().identity.path;
     const lease = join(dir, INSTALL_LOCK);
     writeFileSync(lease, "another-installer");
@@ -1011,6 +1696,8 @@ describe("ensureInstalled", () => {
     if (result.ok) return;
     expect(result.code).toBe("DSH_INSTALL_BUSY");
     expect(result.message).toContain(lease);
+    expect(result.message).toContain("no installer is running");
+    expect(result.message).toContain("stale lock");
     expect(readFileSync(lease, "utf8")).toBe("another-installer");
     expect(existsSync(candidate)).toBe(true);
     expect(existsSync(join(dir, RUNTIME_DIR))).toBe(false);
@@ -1450,6 +2137,53 @@ describe("ensureInstalled", () => {
     expect(oldResidue()).toEqual([]);
   });
 
+  it("refuses a published runtime that outstays the probe deadline without replacing it", async () => {
+    writeStagedPackage(runtimePath());
+    const blocked = "Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0);\n";
+    const bin = join(runtimePath(), "node_modules", DSH_PACKAGE, "lib", "bin.js");
+    writeFileSync(bin, blocked);
+    let runs = 0;
+
+    const result = await ensureInstalled(managedHome(), {
+      run: async () => {
+        runs += 1;
+        throw new Error("npm must not run");
+      },
+      installDeadlineMs: 75,
+    });
+
+    expect(result.ok).toBe(false);
+    if (result.ok) return;
+    expect(result.code).toBe("DSH_INSTALL_TIMEOUT");
+    expect(result.message).toContain("75 ms");
+    expect(readFileSync(bin, "utf8")).toBe(blocked);
+    expect(runs).toBe(0);
+    expect(stagingResidue()).toEqual([]);
+  });
+
+  it("refuses a published runtime that dies of a signal without replacing it", async () => {
+    writeStagedPackage(runtimePath());
+    const dying = `process.kill(process.pid, "SIGTERM");\n`;
+    const bin = join(runtimePath(), "node_modules", DSH_PACKAGE, "lib", "bin.js");
+    writeFileSync(bin, dying);
+    let runs = 0;
+
+    const result = await ensureInstalled(managedHome(), {
+      run: async () => {
+        runs += 1;
+        throw new Error("npm must not run");
+      },
+    });
+
+    expect(result.ok).toBe(false);
+    if (result.ok) return;
+    expect(result.code).toBe("DSH_INSTALL_FAILED");
+    expect(result.message).toContain("SIGTERM");
+    expect(readFileSync(bin, "utf8")).toBe(dying);
+    expect(runs).toBe(0);
+    expect(stagingResidue()).toEqual([]);
+  });
+
   it("refuses a candidate whose entrypoint disappears during a matching probe and keeps the previous runtime", async () => {
     writeStagedPackage(runtimePath(), "0.0.1-old");
     const previousBin = join(runtimePath(), "node_modules", DSH_PACKAGE, "lib", "bin.js");
@@ -1634,6 +2368,45 @@ describe("ensureInstalled", () => {
     } finally {
       kill.mockRestore();
     }
+  });
+
+  it("refuses a non-timeout probe with a reclaimed survivor and starts no npm child", async () => {
+    const pidFile = join(base, "probe-exit-survivor.pid");
+    writeStagedPackage(runtimePath());
+    writeFileSync(
+      join(runtimePath(), "node_modules", DSH_PACKAGE, "lib", "bin.js"),
+      `const { spawn } = require("node:child_process");\n` +
+        `const { writeFileSync } = require("node:fs");\n` +
+        `const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });\n` +
+        `child.unref();\n` +
+        `writeFileSync(${JSON.stringify(pidFile)}, String(child.pid));\n` +
+        `process.exit(3);\n`,
+    );
+    let runs = 0;
+    const run: InstallRun = async () => {
+      runs += 1;
+      throw new Error("npm must not run");
+    };
+    // A killed group can transiently report `unverified`; pin the post-reclaim proof to `gone` so
+    // this regression tests the classification order, not the OS teardown race.
+    const probe: typeof probeVersion = (home, probeHome, executable, _collect, deadlineMs) =>
+      probeVersion(
+        home,
+        probeHome,
+        executable,
+        async (child, limits) => ({ ...(await collectTree(child, limits)), descendants: "gone" as const }),
+        deadlineMs,
+      );
+
+    const result = await ensureInstalled(managedHome(), { probe, run });
+    const memberPid = Number(readFileSync(pidFile, "utf8"));
+
+    expect(result.ok).toBe(false);
+    if (result.ok) return;
+    expect(result.code).toBe("DSH_INSTALL_FAILED");
+    expect(result.message).toContain("outlived its leader");
+    expect(runs).toBe(0);
+    expect(await awaitDead(memberPid)).toBe(true);
   });
 
   it("refuses a forced zero-exit idempotence probe and starts no npm child", async () => {
@@ -1974,17 +2747,17 @@ describe("ensureInstalled", () => {
     expect(existsSync(join(dir, RUNTIME_DIR))).toBe(false);
   });
 
-  it("reports the staged candidate and the lease when the post-staging home check fails", async () => {
+  it("reports the staged candidate and the lease when the home is swapped after staging", async () => {
     const dir = managedHome().identity.path;
     const lease = join(dir, INSTALL_LOCK);
     const staging = join(dir, `${STAGING_PREFIX}${process.pid}`);
     const target = managedHome();
     const originalVerify = target.verify;
-    let checks = 0;
+    let swapped = false;
     target.verify = () => {
-      checks += 1;
-      // The fifth check follows a successful staging run; the earlier checks must keep passing.
-      if (checks === 5) throw new Error("TARGET_INVALID: HOME_CHANGED: simulated swap");
+      // The swap lands once the staged candidate is complete; a replaced home never heals.
+      if (!swapped && ALLOWED_STAGING.every((name) => existsSync(join(staging, name)))) swapped = true;
+      if (swapped) throw new Error("TARGET_INVALID: HOME_CHANGED: simulated swap");
       originalVerify();
     };
 
@@ -1994,8 +2767,41 @@ describe("ensureInstalled", () => {
       expect(result.ok).toBe(false);
       if (result.ok) return;
       expect(result.code).toBe("DSH_INSTALL_HOME_CHANGED");
-      expect(result.cleanup).toEqual([lease, staging]);
+      // The completed candidate and the owner lease are the residue this refusal must report.
+      expect(result.cleanup).toEqual([staging, lease]);
       expect(existsSync(staging)).toBe(true);
+      expect(existsSync(lease)).toBe(true);
+      expect(existsSync(join(dir, RUNTIME_DIR))).toBe(false);
+    } finally {
+      target.verify = originalVerify;
+    }
+  });
+
+  it("reports only the staged candidate when the home verifies again before the lease is released", async () => {
+    const dir = managedHome().identity.path;
+    const lease = join(dir, INSTALL_LOCK);
+    const staging = join(dir, `${STAGING_PREFIX}${process.pid}`);
+    const target = managedHome();
+    const originalVerify = target.verify;
+    let failed = false;
+    target.verify = () => {
+      // One failed post-staging check models a transient or restored home identity; the lease is then released.
+      if (!failed && ALLOWED_STAGING.every((name) => existsSync(join(staging, name)))) {
+        failed = true;
+        throw new Error("TARGET_INVALID: HOME_CHANGED: transient");
+      }
+      originalVerify();
+    };
+
+    try {
+      const result = await ensureInstalled(managedHome(), { run: stagedRun() });
+
+      expect(result.ok).toBe(false);
+      if (result.ok) return;
+      expect(result.code).toBe("DSH_INSTALL_HOME_CHANGED");
+      expect(result.cleanup).toEqual([staging]);
+      expect(existsSync(staging)).toBe(true);
+      expect(existsSync(lease)).toBe(false);
       expect(existsSync(join(dir, RUNTIME_DIR))).toBe(false);
     } finally {
       target.verify = originalVerify;
