@@ -18,6 +18,10 @@ export const HEADLESS_CHECKS: readonly LayoutCheck[] = [
 
 export interface LayoutRequest {
   readonly episode: string;
+  /** Recorder-assigned position within the episode; the truncation stop names it. */
+  readonly index: number;
+  /** The recorder's 256 KiB cap cut this body: kept as evidence, never judged as a request. */
+  readonly truncated: boolean;
   readonly body: string;
 }
 
@@ -52,8 +56,15 @@ export function isTitleRequest(body: string): boolean {
 /** Main-loop bodies of one episode, in order; the caller keeps every request for JSONL/COUNT. */
 export function mainLoopBodies(requests: readonly LayoutRequest[], episode: string): string[] {
   return requests
-    .filter((request) => request.episode === episode && !isTitleRequest(request.body))
+    .filter((request) => request.episode === episode && !request.truncated && !isTitleRequest(request.body))
     .map((request) => request.body);
+}
+
+/** Stops for recorder-truncated bodies: a cropped body is evidence, never an invalid request. */
+export function truncatedStops(requests: readonly LayoutRequest[]): string[] {
+  return requests
+    .filter((request) => request.truncated)
+    .map((request) => `layout:request-truncated:${request.episode}#${request.index}`);
 }
 
 /** One SDK prompt turn's own outcome: its failure, if any, and whether its stream carried the model final signal. */

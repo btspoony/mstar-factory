@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { STANDING_END, composeFirstInput } from "./layout.ts";
-import { judgeLayout, mainLoopBodies, turnFailure, type PromptTurn } from "./phase0-layout.ts";
+import { judgeLayout, mainLoopBodies, truncatedStops, turnFailure, type PromptTurn } from "./phase0-layout.ts";
 import { closeAndRelease, homeIdentity, openHome, releaseRoot, TargetInvalidError } from "./snapshot.ts";
 
 /**
@@ -197,13 +197,13 @@ function judge(input: {
 describe("phase0 request selection and layout judgment", () => {
   it("drops title-generation requests before and after a main-loop request", () => {
     const before = [
-      { episode: "headless-1", body: TITLE },
-      { episode: "headless-1", body: firstRequest(HEADLESS_TURNS[0]) },
+      { episode: "headless-1", index: 0, truncated: false, body: TITLE },
+      { episode: "headless-1", index: 1, truncated: false, body: firstRequest(HEADLESS_TURNS[0]) },
     ];
     const after = [
-      { episode: "sdk", body: SDK_FIRST },
-      { episode: "sdk", body: TITLE },
-      { episode: "sdk", body: SDK_SECOND },
+      { episode: "sdk", index: 0, truncated: false, body: SDK_FIRST },
+      { episode: "sdk", index: 1, truncated: false, body: TITLE },
+      { episode: "sdk", index: 2, truncated: false, body: SDK_SECOND },
     ];
 
     expect(mainLoopBodies(before, "headless-1")).toEqual([before[1]!.body]);
@@ -225,8 +225,8 @@ describe("phase0 request selection and layout judgment", () => {
   it("fails an extra main candidate after a headless main request", () => {
     const unknown = chatRequest("Summarize the session so far.", ["x"]);
     const requests = [
-      { episode: "headless-1", body: firstRequest(HEADLESS_TURNS[0]) },
-      { episode: "headless-1", body: unknown },
+      { episode: "headless-1", index: 0, truncated: false, body: firstRequest(HEADLESS_TURNS[0]) },
+      { episode: "headless-1", index: 1, truncated: false, body: unknown },
     ];
     const verdict = judge({
       sdk: [SDK_FIRST, SDK_SECOND],
@@ -254,9 +254,9 @@ describe("phase0 request selection and layout judgment", () => {
   it("keeps an unknown auxiliary-shaped request as a main candidate", () => {
     const unknown = chatRequest("Summarize the session so far.", ["x"]);
     const requests = [
-      { episode: "sdk", body: unknown },
-      { episode: "sdk", body: SDK_FIRST },
-      { episode: "sdk", body: SDK_SECOND },
+      { episode: "sdk", index: 0, truncated: false, body: unknown },
+      { episode: "sdk", index: 1, truncated: false, body: SDK_FIRST },
+      { episode: "sdk", index: 2, truncated: false, body: SDK_SECOND },
     ];
     const selected = mainLoopBodies(requests, "sdk");
 
@@ -311,7 +311,7 @@ describe("phase0 request selection and layout judgment", () => {
   });
 
   it("reports an auxiliary-only episode as an inexact main count, not a missing request", () => {
-    const requests = [{ episode: "headless-1", body: TITLE }];
+    const requests = [{ episode: "headless-1", index: 0, truncated: false, body: TITLE }];
     const verdict = judge({
       sdk: [SDK_FIRST, SDK_SECOND],
       headless1: mainLoopBodies(requests, "headless-1"),
@@ -342,6 +342,29 @@ describe("phase0 request selection and layout judgment", () => {
 
     expect(verdict.findings.map((finding) => finding.check)).toEqual(["request-shape"]);
     expect(verdict.findings[0]!.detail).toContain("tools");
+  });
+
+  it("names recorder truncation instead of judging the cropped body", () => {
+    const cropped = SDK_SECOND.slice(0, SDK_SECOND.length - 2);
+    const requests = [
+      { episode: "sdk", index: 0, truncated: false, body: SDK_FIRST },
+      { episode: "sdk", index: 1, truncated: true, body: cropped },
+    ];
+
+    // The cap is a recorder fact: its body stays evidence, but it is never a judged request.
+    expect(mainLoopBodies(requests, "sdk")).toEqual([SDK_FIRST]);
+    expect(truncatedStops(requests)).toEqual(["layout:request-truncated:sdk#1"]);
+
+    const verdict = judge({
+      sdk: mainLoopBodies(requests, "sdk"),
+      headless1: [firstRequest(HEADLESS_TURNS[0])],
+      headless2: [firstRequest(HEADLESS_TURNS[1])],
+      recorded: [2, 1, 1],
+    });
+
+    // The cropped body never reaches requestShape; losing one candidate is what the count stop says.
+    expect(verdict.findings).toEqual([]);
+    expect(verdict.mainCount).toEqual(["sdk"]);
   });
 });
 

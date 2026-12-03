@@ -32,7 +32,7 @@ import { createInterface } from "node:readline";
 import { compareSnapshot, rowsOf } from "./compare.ts";
 import { baselineViolations } from "./guard.ts";
 import { STANDING_END, composeFirstInput, type LayoutCheck } from "./layout.ts";
-import { judgeLayout, mainLoopBodies, turnFailure, type PromptTurn } from "./phase0-layout.ts";
+import { judgeLayout, mainLoopBodies, truncatedStops, turnFailure, type PromptTurn } from "./phase0-layout.ts";
 import { DSH_PIN, PROFILE_IDS, satisfiesNodeRange, type ProfileId } from "./pin.ts";
 import { awaitExit, awaitTreeGone, collectHeadless, launchTree, OUTPUT_LIMIT_BYTES, shutdownFailure, terminateTree, treeState, type TreeChild, type TreeExit } from "./process.ts";
 import { CREDENTIAL_SHAPES, redact } from "./redact.ts";
@@ -1028,6 +1028,8 @@ async function headlessWake(runRoot: string, overlay: string, turn: string): Pro
 function layoutVerdicts(): string[] {
   const recordedCount = (episode: EpisodeLabel): number =>
     requests.filter((entry) => entry.episode === episode).length;
+  // A cropped body is evidence, not a request: name the recorder's cap before any shape finding.
+  for (const stop of truncatedStops(requests)) fail(8, stop);
   const verdict = judgeLayout({
     baseline: BASELINE,
     sdkTurn: SDK_TURN,
