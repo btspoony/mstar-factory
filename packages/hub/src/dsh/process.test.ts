@@ -2,7 +2,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawn } from "node:child_process";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { awaitExit, awaitTreeGone, collectTree, launchTree, shutdownFailure, terminateTree, treeState, type TreeChild } from "./process.ts";
 
 const created: string[] = [];
@@ -340,6 +340,38 @@ describe("collectTree", () => {
     expect(collected.stdoutOversized).toBe(true);
     expect(collected.descendants).toBe("gone");
     expect(treeState(child.pid)).toBe("gone");
+  });
+
+  it.each(["overrun", "reclaim"] as const)("uses launch termination seams for %s", async (path) => {
+    const commands: string[][] = [];
+    const injectedKills: number[] = [];
+    const hostKills: Array<string | number | undefined> = [];
+    const hostKill = vi.spyOn(process, "kill").mockImplementation((_pid, signal) => {
+      hostKills.push(signal);
+      const code = path === "reclaim" && commands.length === 0 ? "EPERM" : "ESRCH";
+      throw Object.assign(new Error(code), { code });
+    });
+    try {
+      const child = launchTree(process.execPath, ["-e", 'process.stdout.write("output");'], {
+        deadlineMs: 60_000,
+        platform: "win32",
+        kill: (pid) => {
+          injectedKills.push(pid);
+          return true;
+        },
+        taskkill: (args) => commands.push([...args]),
+      });
+
+      const collected = await collectTree(child, { stdoutBytes: path === "overrun" ? 1 : 1_024, stderrBytes: 1_024 });
+
+      expect(collected.stdoutOversized).toBe(path === "overrun");
+      expect(collected.descendants).toBe("gone");
+      expect(commands).toEqual([["/PID", String(child.pid), "/T", "/F"]]);
+      expect(injectedKills).toEqual([]);
+      expect(hostKills.every((signal) => signal === 0)).toBe(true);
+    } finally {
+      hostKill.mockRestore();
+    }
   });
 
   it("truncates stderr at its bound without failing the collection", async () => {

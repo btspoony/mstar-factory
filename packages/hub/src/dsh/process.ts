@@ -195,7 +195,7 @@ export async function collectTree(
     stdoutBytes += chunk.length;
     if (stdoutBytes > limits.stdoutBytes) {
       oversized = true;
-      terminateTree(child, "SIGKILL");
+      child.terminate("SIGKILL");
       return;
     }
     if (stdoutMode === "capture") stdoutChunks.push(chunk);
@@ -220,7 +220,7 @@ export async function collectTree(
   let group = await awaitTreeGone(child.pid);
   if (group !== "gone") {
     // A descendant that outlived its leader is still ours to reap before the report returns.
-    terminateTree(child, "SIGKILL");
+    child.terminate("SIGKILL");
     group = await awaitTreeGone(child.pid);
   }
   let decodedStdout: string | undefined;
