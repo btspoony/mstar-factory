@@ -30,10 +30,8 @@ export interface LayoutVerdict {
   readonly findings: readonly LayoutFinding[];
   /** Checks whose evidence was actually exercised. */
   readonly exercised: readonly LayoutCheck[];
-  /** Episodes with no main-loop request. */
-  readonly missing: readonly string[];
-  /** The SDK episode never produced its second main-loop request. */
-  readonly sdkWithoutSecond: boolean;
+  /** Episodes whose main-loop request count is not exact. */
+  readonly mainCount: readonly string[];
 }
 
 /** True only for the pinned dsh title request; every other body stays a main-loop candidate. */
@@ -53,16 +51,23 @@ export function mainLoopBodies(requests: readonly LayoutRequest[], episode: stri
 export function judgeLayout(input: LayoutJudgeInput): LayoutVerdict {
   const findings: LayoutFinding[] = [];
   const exercised = new Set<LayoutCheck>();
-  const missing: string[] = [];
-  let sdkWithoutSecond = false;
+  // Exact main-loop counts: the SDK takes two turns; each headless one-shot takes one task request.
+  // An unknown auxiliary shape stays a main candidate, so an extra or missing body fails here even
+  // when it arrives after the first request and no owned layout check inspects it.
+  const mainCount = (
+    [
+      ["sdk", input.sdk.length, 2],
+      ["headless-1", input.headless1.length, 1],
+      ["headless-2", input.headless2.length, 1],
+    ] as const
+  )
+    .filter(([, count, expected]) => count !== expected)
+    .map(([episode]) => episode);
 
-  if (input.sdk.length === 0) {
-    missing.push("sdk");
-  } else {
+  if (input.sdk.length > 0) {
     exercised.add("first-step-order");
     // A one-request episode cannot exercise a later-request prefix: never claim it did.
-    if (input.sdk.length < 2) sdkWithoutSecond = true;
-    else exercised.add("within-episode-prefix");
+    if (input.sdk.length >= 2) exercised.add("within-episode-prefix");
     const first = input.sdk[0]!;
     // The SDK self-comparison is not cross-episode evidence; only its two owned checks are counted.
     findings.push(
@@ -72,8 +77,6 @@ export function judgeLayout(input: LayoutJudgeInput): LayoutVerdict {
     );
   }
 
-  if (input.headless1.length === 0) missing.push("headless-1");
-  if (input.headless2.length === 0) missing.push("headless-2");
   if (input.headless1.length > 0 && input.headless2.length > 0) {
     const first1 = input.headless1[0]!;
     const first2 = input.headless2[0]!;
@@ -98,5 +101,5 @@ export function judgeLayout(input: LayoutJudgeInput): LayoutVerdict {
     );
   }
 
-  return { findings, exercised: [...exercised], missing, sdkWithoutSecond };
+  return { findings, exercised: [...exercised], mainCount };
 }

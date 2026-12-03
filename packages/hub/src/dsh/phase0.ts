@@ -1030,8 +1030,8 @@ function layoutVerdicts(): string[] {
     reported.add(stop);
     fail(8, stop);
   }
-  for (const episode of verdict.missing) fail(8, `layout:no-request:${episode}`);
-  if (verdict.sdkWithoutSecond) fail(8, "layout:no-second-request:sdk");
+  // A missing or extra main candidate is a stop even when every owned layout check passes.
+  for (const episode of verdict.mainCount) fail(8, `layout:main-count:${episode}`);
 
   const exercised = new Set(verdict.exercised);
   const lines: string[] = [];
@@ -1044,8 +1044,8 @@ function layoutVerdicts(): string[] {
   for (const episode of EPISODES) {
     lines.push(`COUNT ${episode} ${requests.filter((entry) => entry.episode === episode).length}`);
   }
-  // Only an episode set that exercised every implemented check can report test 8 as evaluated.
-  if (LAYOUT_CHECKS.every((check) => exercised.has(check))) evaluated.add(8);
+  // Exact main-loop counts plus every implemented check are what make test 8 evaluated.
+  if (verdict.mainCount.length === 0 && LAYOUT_CHECKS.every((check) => exercised.has(check))) evaluated.add(8);
   return lines;
 }
 

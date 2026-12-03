@@ -198,13 +198,41 @@ describe("phase0 request selection and layout judgment", () => {
     // Selection retains every request for the JSONL/COUNT evidence; it only decides what is judged.
     expect(after).toHaveLength(3);
 
-    expect(
-      judge({
-        sdk: mainLoopBodies(after, "sdk"),
-        headless1: mainLoopBodies(before, "headless-1"),
-        headless2: [firstRequest(HEADLESS_TURNS[1])],
-      }).findings,
-    ).toEqual([]);
+    const verdict = judge({
+      sdk: mainLoopBodies(after, "sdk"),
+      headless1: mainLoopBodies(before, "headless-1"),
+      headless2: [firstRequest(HEADLESS_TURNS[1])],
+    });
+    expect(verdict.findings).toEqual([]);
+    expect(verdict.mainCount).toEqual([]);
+  });
+
+  it("fails an extra main candidate after a headless main request", () => {
+    const unknown = chatRequest("Summarize the session so far.", ["x"]);
+    const requests = [
+      { episode: "headless-1", body: firstRequest(HEADLESS_TURNS[0]) },
+      { episode: "headless-1", body: unknown },
+    ];
+    const verdict = judge({
+      sdk: [SDK_FIRST, SDK_SECOND],
+      headless1: mainLoopBodies(requests, "headless-1"),
+      headless2: [firstRequest(HEADLESS_TURNS[1])],
+    });
+
+    // The first request still passes every owned check; only the exact main-loop count exposes the extra.
+    expect(verdict.findings).toEqual([]);
+    expect(verdict.mainCount).toEqual(["headless-1"]);
+  });
+
+  it("fails when the SDK main-loop count is not exactly two", () => {
+    const extra = chatRequest(MAIN_SYSTEM, [
+      composeFirstInput({ baseline: BASELINE, turn: SDK_TURN }),
+      "clock: 2026-12-03T00:00:00Z; notepad-seq: 2",
+    ]);
+    const headless = { headless1: [firstRequest(HEADLESS_TURNS[0])], headless2: [firstRequest(HEADLESS_TURNS[1])] };
+
+    expect(judge({ sdk: [SDK_FIRST, SDK_SECOND, extra], ...headless }).mainCount).toEqual(["sdk"]);
+    expect(judge({ sdk: [SDK_FIRST], ...headless }).mainCount).toEqual(["sdk"]);
   });
 
   it("keeps an unknown auxiliary-shaped request as a main candidate", () => {
@@ -230,6 +258,7 @@ describe("phase0 request selection and layout judgment", () => {
     });
 
     expect(verdict.findings).toEqual([]);
+    expect(verdict.mainCount).toEqual([]);
     expect(verdict.exercised).toEqual(
       expect.arrayContaining(["first-step-order", "within-episode-prefix", "cross-episode-prefix", "system-prompt-constant"]),
     );
@@ -251,11 +280,10 @@ describe("phase0 request selection and layout judgment", () => {
     expect(wrongTail.findings.map((finding) => finding.check)).toEqual(["first-step-order"]);
   });
 
-  it("reports missing main-loop episodes and a one-request SDK episode", () => {
+  it("reports every inexact main-loop count, including a missing episode", () => {
     const verdict = judge({ sdk: [SDK_FIRST], headless1: [firstRequest(HEADLESS_TURNS[0])], headless2: [] });
 
-    expect(verdict.missing).toEqual(["headless-2"]);
-    expect(verdict.sdkWithoutSecond).toBe(true);
+    expect(verdict.mainCount).toEqual(["sdk", "headless-2"]);
     expect(verdict.exercised).not.toContain("within-episode-prefix");
     expect(verdict.exercised).not.toContain("cross-episode-prefix");
   });
