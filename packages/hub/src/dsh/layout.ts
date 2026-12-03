@@ -73,6 +73,8 @@ export function checkLayout(input: LayoutInput): LayoutFinding[] {
   };
   input.episode.forEach((body, index) => shape(body, `request ${index}`));
   input.episodeFirsts.forEach((body, index) => shape(body, `episode first ${index + 1}`));
+  // A malformed body makes every later comparison untrustworthy: report the shape and stop.
+  if (findings.length > 0) return findings;
 
   if (first === undefined || firstInputText(first) !== expectedFirst) {
     findings.push({ check: "first-step-order", detail: "first user text is not the baseline followed by the turn" });

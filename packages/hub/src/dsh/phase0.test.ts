@@ -344,6 +344,23 @@ describe("phase0 request selection and layout judgment", () => {
     expect(verdict.findings[0]!.detail).toContain("tools");
   });
 
+  it("claims only request-shape exercised when a judged body is malformed", () => {
+    const malformed = SDK_SECOND.slice(0, SDK_SECOND.length - 2);
+    const verdict = judge({ sdk: [SDK_FIRST, malformed], headless1: [], headless2: [] });
+
+    expect(verdict.findings.map((finding) => finding.check)).toEqual(["request-shape"]);
+    expect(verdict.exercised).toEqual(["request-shape"]);
+  });
+
+  it("claims no headless prefix or system check for a malformed wake body", () => {
+    const malformed = firstRequest(HEADLESS_TURNS[1]).slice(0, -2);
+    const verdict = judge({ sdk: [], headless1: [firstRequest(HEADLESS_TURNS[0])], headless2: [malformed] });
+
+    expect(verdict.findings.length).toBeGreaterThan(0);
+    expect(verdict.findings.every((finding) => finding.check === "request-shape")).toBe(true);
+    expect(verdict.exercised).toEqual(["request-shape"]);
+  });
+
   it("names recorder truncation instead of judging the cropped body", () => {
     const cropped = SDK_SECOND.slice(0, SDK_SECOND.length - 2);
     const requests = [

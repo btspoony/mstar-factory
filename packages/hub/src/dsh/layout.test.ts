@@ -83,7 +83,7 @@ describe("checkLayout", () => {
     expect(checkLayout({ baseline: BASELINE, turn: TURN, episode: clocked, episodeFirsts })).toEqual([]);
   });
 
-  it("reports every check as a finding, without throwing, on invalid or truncated JSON", () => {
+  it("reports only request-shape, without throwing, on invalid or truncated JSON", () => {
     const cut = episode[0]!.slice(0, -2);
 
     const findings = checkLayout({
@@ -93,13 +93,8 @@ describe("checkLayout", () => {
       episodeFirsts: [cut, episode[1]!],
     });
 
-    expect(findings.map((finding) => finding.check).sort()).toEqual([
-      "cross-episode-prefix",
-      "first-step-order",
-      "request-shape",
-      "system-prompt-constant",
-      "within-episode-prefix",
-    ]);
+    // Comparisons against a body that is not a request at all would be misleading evidence.
+    expect(findings).toEqual([{ check: "request-shape", detail: "request 0: body is not valid JSON" }]);
   });
 
   /** The request-shape findings one body produces when it is the only judged request. */

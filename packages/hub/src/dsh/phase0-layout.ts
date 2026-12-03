@@ -86,6 +86,11 @@ export function turnFailure(label: string, turn: PromptTurn): string | null {
 export function judgeLayout(input: LayoutJudgeInput): LayoutVerdict {
   const findings: LayoutFinding[] = [];
   const exercised = new Set<LayoutCheck>();
+  /** Marks the checks one call actually ran; a malformed body short-circuits after request-shape. */
+  const claim = (call: readonly LayoutFinding[], checks: readonly LayoutCheck[]): void => {
+    const ran = call.some((finding) => finding.check === "request-shape") ? (["request-shape"] as const) : checks;
+    for (const check of ran) exercised.add(check);
+  };
   // Exact main-loop counts: the SDK takes two turns; each headless one-shot takes one task request.
   // A zero-request episode is a missing-request stop; an episode that recorded only auxiliary
   // requests has no main candidate and is an inexact count. An unknown auxiliary shape stays a
@@ -103,41 +108,41 @@ export function judgeLayout(input: LayoutJudgeInput): LayoutVerdict {
     .map(([episode]) => episode);
 
   if (input.sdk.length > 0) {
-    exercised.add("request-shape");
-    exercised.add("first-step-order");
-    // A one-request episode cannot exercise a later-request prefix: never claim it did.
-    if (input.sdk.length >= 2) exercised.add("within-episode-prefix");
     const first = input.sdk[0]!;
     // The SDK self-comparison is not cross-episode evidence; only its two owned checks are counted.
-    findings.push(
-      ...checkLayout({ baseline: input.baseline, turn: input.sdkTurn, episode: input.sdk, episodeFirsts: [first, first] }).filter(
-        (finding) => SDK_CHECKS.includes(finding.check),
-      ),
-    );
+    const judged = checkLayout({
+      baseline: input.baseline,
+      turn: input.sdkTurn,
+      episode: input.sdk,
+      episodeFirsts: [first, first],
+    }).filter((finding) => SDK_CHECKS.includes(finding.check));
+    // A one-request episode cannot exercise a later-request prefix: never claim it did.
+    claim(judged, input.sdk.length >= 2 ? SDK_CHECKS : SDK_CHECKS.filter((check) => check !== "within-episode-prefix"));
+    findings.push(...judged);
   }
 
   if (input.headless1.length > 0 && input.headless2.length > 0) {
     const first1 = input.headless1[0]!;
     const first2 = input.headless2[0]!;
-    for (const check of HEADLESS_CHECKS) exercised.add(check);
     // Wake 1 owns the cross-episode and system comparisons; its later requests never count.
-    findings.push(
-      ...checkLayout({
-        baseline: input.baseline,
-        turn: input.headlessTurns[0],
-        episode: input.headless1,
-        episodeFirsts: [first1, first2],
-      }).filter((finding) => HEADLESS_CHECKS.includes(finding.check)),
-    );
-    // Wake 2 independently owns first-step-order against its own composed input.
-    findings.push(
-      ...checkLayout({
-        baseline: input.baseline,
-        turn: input.headlessTurns[1],
-        episode: input.headless2,
-        episodeFirsts: [first2, first2],
-      }).filter((finding) => finding.check === "first-step-order"),
-    );
+    const wake1 = checkLayout({
+      baseline: input.baseline,
+      turn: input.headlessTurns[0],
+      episode: input.headless1,
+      episodeFirsts: [first1, first2],
+    }).filter((finding) => HEADLESS_CHECKS.includes(finding.check));
+    claim(wake1, HEADLESS_CHECKS);
+    findings.push(...wake1);
+    // Wake 2 independently owns first-step-order against its own composed input; a malformed body
+    // is reported as request-shape rather than silently dropped as an unrelated check.
+    const wake2 = checkLayout({
+      baseline: input.baseline,
+      turn: input.headlessTurns[1],
+      episode: input.headless2,
+      episodeFirsts: [first2, first2],
+    }).filter((finding) => finding.check === "first-step-order" || finding.check === "request-shape");
+    claim(wake2, ["first-step-order"]);
+    findings.push(...wake2);
   }
 
   return { findings, exercised: [...exercised], noRequest, mainCount };

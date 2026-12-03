@@ -3,7 +3,7 @@
  * Phase 0 for the pinned dsh composition guard (plan 08, Task 1) — a procedure, not a test.
  *
  * Runs the assigned alpha.3 executable with the assigned Node, every child inside one isolated
- * `DSH_HOME`/OS home, and records the seven must-tests plus raw and canonical dumps. CI never runs it.
+ * `DSH_HOME`/OS home, and records every must-test plus raw and canonical dumps. CI never runs it.
  * Any failure or interruption leaves `phase0-report.json` with `go: false`: the evidence directory is
  * emptied before the run starts, so an earlier go can never look current.
  *
