@@ -10,8 +10,8 @@ export function composeFirstInput(input: { readonly baseline: string; readonly t
 
 /** Text of the first `user` message of an OpenAI chat-completions request body; null when there is none. */
 export function firstInputText(body: string): string | null {
-  const texts = firstUserTexts(body);
-  return texts.length === 0 ? null : texts.join("");
+  const message = messageList(body)?.find((entry) => entry.role === "user");
+  return message === undefined ? null : textOf(message.content);
 }
 
 /** Concatenated text of the `system` message(s) of an OpenAI chat-completions request body; null when there is none. */
@@ -83,15 +83,31 @@ interface ChatMessage {
   readonly content?: unknown;
 }
 
-/** The raw-body prefix through `marker` inside the first user message's own escaped text; null when it cannot be located there. */
+interface SourceSpan {
+  /** Index of the first raw character inside a JSON string's quotes. */
+  readonly start: number;
+  /** Index of the string's closing quote. */
+  readonly end: number;
+}
+
+interface ObjectFields {
+  readonly role: string | null;
+  readonly text: SourceSpan | null;
+  readonly content: readonly SourceSpan[] | null;
+  readonly next: number;
+}
+
+/** The raw-body prefix through `marker` inside the actual first user message text part; null when the body is unparsable or that text carries no marker. */
 function serializedPrefixThrough(body: string, marker: string): string | null {
+  try {
+    JSON.parse(body);
+  } catch {
+    return null;
+  }
   const needle = JSON.stringify(marker).slice(1, -1);
-  for (const text of firstUserTexts(body)) {
-    const token = JSON.stringify(text);
-    const end = escapedMarkerEnd(token.slice(1, -1), needle);
-    if (end < 0) continue;
-    const at = body.indexOf(token);
-    if (at >= 0) return body.slice(0, at + 1 + end);
+  for (const span of firstUserTextSpans(body)) {
+    const end = escapedMarkerEnd(body.slice(span.start, span.end), needle);
+    if (end >= 0) return body.slice(0, span.start + end);
   }
   return null;
 }
@@ -115,14 +131,152 @@ function startsEscapes(escaped: string, at: number, needle: string): boolean {
   return true;
 }
 
-/** Decoded texts of the first `user` message: its string content, or the text parts of an array content; empty when there is none. */
-function firstUserTexts(body: string): readonly string[] {
-  const content = messageList(body)?.find((entry) => entry.role === "user")?.content;
-  if (typeof content === "string") return [content];
-  if (!Array.isArray(content)) return [];
-  return content.flatMap((part) =>
-    part !== null && typeof part === "object" && "text" in part && typeof part.text === "string" ? [part.text] : [],
-  );
+/** Raw string spans of the actual first `user` message's text in the body; empty when it is absent or the JSON is malformed. */
+function firstUserTextSpans(body: string): readonly SourceSpan[] {
+  let cursor = skipWhitespace(body, 0);
+  if (cursor >= body.length || body[cursor] !== "{") return [];
+  cursor = skipWhitespace(body, cursor + 1);
+  while (cursor >= 0 && cursor < body.length && body[cursor] !== "}") {
+    const key = stringSpan(body, cursor);
+    if (key === null) return [];
+    cursor = skipWhitespace(body, key.next);
+    if (body[cursor] !== ":") return [];
+    cursor = skipWhitespace(body, cursor + 1);
+    if (decodeString(body, key.span) === "messages" && body[cursor] === "[") return userTextSpans(body, cursor);
+    cursor = skipWhitespace(body, skipValue(body, cursor));
+    if (cursor >= 0 && body[cursor] === ",") cursor = skipWhitespace(body, cursor + 1);
+    else break;
+  }
+  return [];
+}
+
+/** Raw text spans of the first `user` element of the messages array at `arrayAt`. */
+function userTextSpans(body: string, arrayAt: number): readonly SourceSpan[] {
+  let cursor = skipWhitespace(body, arrayAt + 1);
+  while (cursor >= 0 && cursor < body.length && body[cursor] !== "]") {
+    if (body[cursor] === "{") {
+      const fields = objectFields(body, cursor);
+      if (fields === null) return [];
+      if (fields.role === "user") return fields.content ?? [];
+      cursor = skipWhitespace(body, fields.next);
+    } else {
+      cursor = skipWhitespace(body, skipValue(body, cursor));
+    }
+    if (cursor >= 0 && body[cursor] === ",") cursor = skipWhitespace(body, cursor + 1);
+    else break;
+  }
+  return [];
+}
+
+/** Shallow object fields a layout check needs, with the raw span of each string value. */
+function objectFields(body: string, objectAt: number): ObjectFields | null {
+  let cursor = skipWhitespace(body, objectAt + 1);
+  let role: string | null = null;
+  let text: SourceSpan | null = null;
+  let content: readonly SourceSpan[] | null = null;
+  while (cursor >= 0 && cursor < body.length && body[cursor] !== "}") {
+    const key = stringSpan(body, cursor);
+    if (key === null) return null;
+    cursor = skipWhitespace(body, key.next);
+    if (body[cursor] !== ":") return null;
+    cursor = skipWhitespace(body, cursor + 1);
+    const name = decodeString(body, key.span);
+    if (name === "role" || name === "text") {
+      const value = stringSpan(body, cursor);
+      if (value === null) return null;
+      if (name === "role") role = decodeString(body, value.span);
+      else text = value.span;
+      cursor = skipWhitespace(body, value.next);
+    } else if (name === "content") {
+      content = contentSpans(body, cursor);
+      cursor = skipWhitespace(body, skipValue(body, cursor));
+    } else {
+      cursor = skipWhitespace(body, skipValue(body, cursor));
+    }
+    if (cursor >= 0 && body[cursor] === ",") cursor = skipWhitespace(body, cursor + 1);
+    else break;
+  }
+  return cursor >= 0 && body[cursor] === "}" ? { role, text, content, next: cursor + 1 } : null;
+}
+
+/** Raw text spans of a message `content` value: the string itself, or every text part of an array. */
+function contentSpans(body: string, at: number): readonly SourceSpan[] {
+  const single = stringSpan(body, at);
+  if (single !== null) return [single.span];
+  if (body[at] !== "[") return [];
+  const spans: SourceSpan[] = [];
+  let cursor = skipWhitespace(body, at + 1);
+  while (cursor >= 0 && cursor < body.length && body[cursor] !== "]") {
+    if (body[cursor] === "{") {
+      const part = objectFields(body, cursor);
+      if (part === null) return [];
+      if (part.text !== null) spans.push(part.text);
+      cursor = skipWhitespace(body, part.next);
+    } else {
+      cursor = skipWhitespace(body, skipValue(body, cursor));
+    }
+    if (cursor >= 0 && body[cursor] === ",") cursor = skipWhitespace(body, cursor + 1);
+    else break;
+  }
+  return spans;
+}
+
+/** The JSON string starting at `at`, as its raw inner span and the index after its closing quote. */
+function stringSpan(body: string, at: number): { readonly span: SourceSpan; readonly next: number } | null {
+  if (body[at] !== '"') return null;
+  for (let index = at + 1; index < body.length; index++) {
+    if (body[index] === "\\") {
+      index++;
+      continue;
+    }
+    if (body[index] === '"') return { span: { start: at + 1, end: index }, next: index + 1 };
+  }
+  return null;
+}
+
+function decodeString(body: string, span: SourceSpan): string {
+  try {
+    return JSON.parse(body.slice(span.start - 1, span.end + 1)) as string;
+  } catch {
+    return "";
+  }
+}
+
+/** Index after the JSON value starting at `at`; -1 when the value is unbalanced. */
+function skipValue(body: string, at: number): number {
+  let cursor = skipWhitespace(body, at);
+  if (cursor >= body.length) return -1;
+  if (body[cursor] === '"') {
+    const value = stringSpan(body, cursor);
+    return value === null ? -1 : value.next;
+  }
+  if (body[cursor] === "{" || body[cursor] === "[") {
+    let depth = 0;
+    while (cursor < body.length) {
+      const char = body[cursor];
+      if (char === '"') {
+        const value = stringSpan(body, cursor);
+        if (value === null) return -1;
+        cursor = value.next;
+        continue;
+      }
+      if (char === "{" || char === "[") depth++;
+      else if (char === "}" || char === "]") {
+        depth--;
+        if (depth === 0) return cursor + 1;
+      }
+      cursor++;
+    }
+    return -1;
+  }
+  while (cursor < body.length && !",]}\t\n\r ".includes(body[cursor]!)) cursor++;
+  return cursor;
+}
+
+function skipWhitespace(body: string, at: number): number {
+  let index = at;
+  while (index < body.length && " \t\n\r".includes(body[index]!)) index++;
+  return index;
 }
 
 function messageList(body: string): readonly ChatMessage[] | null {

@@ -12,7 +12,7 @@ import {
 // Synthetic OpenAI chat-completions bodies in the key order dsh writes them.
 function chatRequest(input: {
   readonly system: string | readonly string[];
-  readonly messages: readonly string[];
+  readonly messages: readonly (string | readonly string[])[];
   readonly tools?: readonly string[];
 }): string {
   const systems = typeof input.system === "string" ? [input.system] : input.system;
@@ -20,7 +20,10 @@ function chatRequest(input: {
     model: "deepseek-chat",
     messages: [
       ...systems.map((text) => ({ role: "system", content: text })),
-      ...input.messages.map((text) => ({ role: "user", content: text })),
+      ...input.messages.map((content) => ({
+        role: "user",
+        content: typeof content === "string" ? content : content.map((text) => ({ type: "text", text })),
+      })),
     ],
     tools: input.tools ?? [],
     stream: true,
@@ -166,6 +169,17 @@ describe("checkLayout", () => {
     const decoy = "\\n[standing end]\\n";
     const one = chatRequest({ system: SYSTEM, messages: [composeFirstInput({ baseline: `same${decoy}standing one`, turn: TURN })] });
     const two = chatRequest({ system: SYSTEM, messages: [composeFirstInput({ baseline: `same${decoy}standing two`, turn: TURN })] });
+
+    const findings = checkLayout({ baseline: BASELINE, turn: TURN, episode, episodeFirsts: [one, two] });
+
+    expect(findings.map((finding) => finding.check)).toEqual(["cross-episode-prefix"]);
+  });
+
+  it("locates the actual user text part rather than an identical earlier system value", () => {
+    const markerPart = `same${STANDING_END}tail`;
+    const system = [SYSTEM, markerPart];
+    const one = chatRequest({ system, messages: [["standing one", markerPart]] });
+    const two = chatRequest({ system, messages: [["standing two", markerPart]] });
 
     const findings = checkLayout({ baseline: BASELINE, turn: TURN, episode, episodeFirsts: [one, two] });
 
