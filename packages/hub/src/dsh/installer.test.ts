@@ -917,6 +917,34 @@ describe("probeVersion", () => {
     expect(result.message).toContain("75 ms");
   });
 
+  it.each(["forced", "stdoutOversized"] as const)(
+    "reports an expired deadline as DSH_INSTALL_TIMEOUT even when %s is set",
+    async (flag) => {
+      const probeHome = join(base, `probe-deadline-${flag}`);
+      mkdirSync(probeHome);
+      const script = join(probeHome, "bin.js");
+      // Only the real deadline ends this child; the seam sets the flag a late kill would also produce.
+      writeFileSync(script, "Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0);\n");
+
+      const result = await probeVersion(
+        managedHome(),
+        probeHome,
+        script,
+        async (child, limits) => ({
+          ...(await collectTree(child, limits)),
+          forced: flag === "forced",
+          stdoutOversized: flag === "stdoutOversized",
+        }),
+        75,
+      );
+
+      expect(result.ok).toBe(false);
+      if (result.ok) return;
+      expect(result.code).toBe("DSH_INSTALL_TIMEOUT");
+      expect(result.message).toContain("75 ms");
+    },
+  );
+
   it("classifies a probe that dies of a signal as DSH_INSTALL_FAILED, not a mismatch", async () => {
     const probeHome = join(base, "probe-signal");
     mkdirSync(probeHome);

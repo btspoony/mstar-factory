@@ -588,9 +588,10 @@ export async function stageRuntime(
  * `probeHome` is the directory the child may write into; `home` is the managed home the probe
  * serves (the interface of record carries it for the caller's binding). A tree that is not
  * confirmed gone is a failure, a child that cannot start or dies of a signal is `DSH_INSTALL_FAILED`
- * with its cause, the deadline is `DSH_INSTALL_TIMEOUT`, and the untrusted mismatch detail is bounded
- * and redacted. Only stdout that is not the pin is a mismatch, so `ensureInstalled` replaces a runtime
- * only for a genuine version disagreement and never for a timeout or a signal.
+ * with its cause, the deadline is `DSH_INSTALL_TIMEOUT` and outranks the forced or oversized output it
+ * caused, and the untrusted mismatch detail is bounded and redacted. Only stdout that is not the pin is
+ * a mismatch, so `ensureInstalled` replaces a runtime only for a genuine version disagreement and never
+ * for a timeout or a signal.
  */
 export async function probeVersion(
   home: ManagedHome,
@@ -610,9 +611,10 @@ export async function probeVersion(
   if (child.spawnError !== undefined) {
     return refuse("DSH_INSTALL_FAILED", `the probe could not start: ${redact(child.spawnError.message)}`);
   }
+  // A deadline that already expired explains the forced or oversized output it caused.
+  if (child.deadline.expired) return refuse("DSH_INSTALL_TIMEOUT", `the probe did not finish within ${deadlineMs} ms`);
   if (collected.forced) return refuse("DSH_INSTALL_FAILED", "the probe closed before EOF; the output may be incomplete");
   if (collected.stdoutOversized) return refuse("DSH_INSTALL_FAILED", "the probe stdout exceeded the output bound");
-  if (child.deadline.expired) return refuse("DSH_INSTALL_TIMEOUT", `the probe did not finish within ${deadlineMs} ms`);
   if (collected.exit.code !== 0) {
     const detail = collected.exit.signal !== null ? `signal ${collected.exit.signal}` : `exit ${String(collected.exit.code)}`;
     return refuse("DSH_INSTALL_FAILED", `the probe ended with ${detail}`);
