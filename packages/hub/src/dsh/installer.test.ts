@@ -510,7 +510,7 @@ describe("stageRuntime", () => {
 
     expect(result.ok).toBe(false);
     if (result.ok) return;
-    expect(result.code).toBe("DSH_INSTALL_VERSION_MISMATCH");
+    expect(result.code).toBe("DSH_INSTALL_TIMEOUT");
     expect(result.message).toContain("75 ms");
   });
 
@@ -1158,7 +1158,7 @@ process.stdout.write(${JSON.stringify(DSH_PIN.version)});
     expect(await awaitDead(sleeperPid)).toBe(true);
   });
 
-  it("classifies a deadline-terminated probe with another group member as a version mismatch and reaps it", async () => {
+  it("classifies a deadline-terminated probe with another group member as a timeout and reaps it", async () => {
     const probeHome = join(base, "probe-deadline-member");
     mkdirSync(probeHome);
     const pidFile = join(base, "probe-deadline-member.pid");
@@ -1180,7 +1180,7 @@ setInterval(() => {}, 1000);
 
     expect(result.ok).toBe(false);
     if (result.ok) return;
-    expect(result.code).toBe("DSH_INSTALL_VERSION_MISMATCH");
+    expect(result.code).toBe("DSH_INSTALL_TIMEOUT");
     expect(await awaitDead(memberPid)).toBe(true);
   });
 
@@ -1203,7 +1203,7 @@ setInterval(() => {}, 1000);
 
     expect(result.ok).toBe(false);
     if (result.ok) return;
-    expect(result.code).toBe("DSH_INSTALL_VERSION_MISMATCH");
+    expect(result.code).toBe("DSH_INSTALL_TIMEOUT");
   });
 
   it.each(["forced", "stdoutOversized"] as const)("refuses a probe whose %s flag is set as an install failure", async (flag) => {
@@ -1255,8 +1255,64 @@ setInterval(() => {}, 1000);
 
     expect(result.ok).toBe(false);
     if (result.ok) return;
-    expect(result.code).toBe("DSH_INSTALL_VERSION_MISMATCH");
+    expect(result.code).toBe("DSH_INSTALL_TIMEOUT");
     expect(result.message).toContain("75 ms");
+  });
+
+  it.each(["forced", "stdoutOversized"] as const)(
+    "reports an expired deadline as DSH_INSTALL_TIMEOUT even when %s is set",
+    async (flag) => {
+      const probeHome = join(base, `probe-deadline-${flag}`);
+      mkdirSync(probeHome);
+      const script = join(probeHome, "bin.js");
+      // Only the real deadline ends this child; the seam sets the flag a late kill would also produce.
+      writeFileSync(script, "Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0);\n");
+
+      const result = await probeVersion(
+        managedHome(),
+        probeHome,
+        script,
+        async (child, limits) => ({
+          ...(await collectTree(child, limits)),
+          forced: flag === "forced",
+          stdoutOversized: flag === "stdoutOversized",
+        }),
+        75,
+      );
+
+      expect(result.ok).toBe(false);
+      if (result.ok) return;
+      expect(result.code).toBe("DSH_INSTALL_TIMEOUT");
+      expect(result.message).toBe("DSH_INSTALL_TIMEOUT: the probe did not finish within 75 ms");
+    },
+  );
+
+  it("classifies a probe that dies of a signal as DSH_INSTALL_FAILED, not a mismatch", async () => {
+    const probeHome = join(base, "probe-signal");
+    mkdirSync(probeHome);
+    const script = join(probeHome, "bin.js");
+    writeFileSync(script, `process.kill(process.pid, "SIGTERM");\n`);
+
+    const result = await probeVersion(managedHome(), probeHome, script);
+
+    expect(result.ok).toBe(false);
+    if (result.ok) return;
+    expect(result.code).toBe("DSH_INSTALL_FAILED");
+    expect(result.message).toContain("SIGTERM");
+  });
+
+  it("classifies a non-zero probe exit as DSH_INSTALL_FAILED, as the guard's EXIT_NONZERO does", async () => {
+    const probeHome = join(base, "probe-exit");
+    mkdirSync(probeHome);
+    const script = join(probeHome, "bin.js");
+    writeFileSync(script, "process.exit(3);\n");
+
+    const result = await probeVersion(managedHome(), probeHome, script);
+
+    expect(result.ok).toBe(false);
+    if (result.ok) return;
+    expect(result.code).toBe("DSH_INSTALL_FAILED");
+    expect(result.message).toContain("exit 3");
   });
 });
 
@@ -1576,7 +1632,7 @@ describe("ensureInstalled", () => {
     expect(existsSync(lease)).toBe(true);
   });
 
-  it("refuses a concurrent install with DSH_INSTALL_BUSY and leaves the lease and candidate untouched", async () => {
+  it("refuses a concurrent install with DSH_INSTALL_BUSY, naming the path and the safe stale-lock recovery, and leaves the lease and candidate untouched", async () => {
     const dir = managedHome().identity.path;
     const lease = join(dir, INSTALL_LOCK);
     writeFileSync(lease, "another-installer");
@@ -1596,6 +1652,8 @@ describe("ensureInstalled", () => {
     if (result.ok) return;
     expect(result.code).toBe("DSH_INSTALL_BUSY");
     expect(result.message).toContain(lease);
+    expect(result.message).toContain("no installer is running");
+    expect(result.message).toContain("stale lock");
     expect(readFileSync(lease, "utf8")).toBe("another-installer");
     expect(existsSync(candidate)).toBe(true);
     expect(existsSync(join(dir, RUNTIME_DIR))).toBe(false);
@@ -2033,6 +2091,53 @@ describe("ensureInstalled", () => {
     expect(readFileSync(join(runtimePath(), "node_modules", DSH_PACKAGE, "lib", "bin.js"), "utf8")).toBe(`process.stdout.write(${JSON.stringify(DSH_PIN.version)});\n`);
     expect(stagingResidue()).toEqual([]);
     expect(oldResidue()).toEqual([]);
+  });
+
+  it("refuses a published runtime that outstays the probe deadline without replacing it", async () => {
+    writeStagedPackage(runtimePath());
+    const blocked = "Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0);\n";
+    const bin = join(runtimePath(), "node_modules", DSH_PACKAGE, "lib", "bin.js");
+    writeFileSync(bin, blocked);
+    let runs = 0;
+
+    const result = await ensureInstalled(managedHome(), {
+      run: async () => {
+        runs += 1;
+        throw new Error("npm must not run");
+      },
+      installDeadlineMs: 75,
+    });
+
+    expect(result.ok).toBe(false);
+    if (result.ok) return;
+    expect(result.code).toBe("DSH_INSTALL_TIMEOUT");
+    expect(result.message).toContain("75 ms");
+    expect(readFileSync(bin, "utf8")).toBe(blocked);
+    expect(runs).toBe(0);
+    expect(stagingResidue()).toEqual([]);
+  });
+
+  it("refuses a published runtime that dies of a signal without replacing it", async () => {
+    writeStagedPackage(runtimePath());
+    const dying = `process.kill(process.pid, "SIGTERM");\n`;
+    const bin = join(runtimePath(), "node_modules", DSH_PACKAGE, "lib", "bin.js");
+    writeFileSync(bin, dying);
+    let runs = 0;
+
+    const result = await ensureInstalled(managedHome(), {
+      run: async () => {
+        runs += 1;
+        throw new Error("npm must not run");
+      },
+    });
+
+    expect(result.ok).toBe(false);
+    if (result.ok) return;
+    expect(result.code).toBe("DSH_INSTALL_FAILED");
+    expect(result.message).toContain("SIGTERM");
+    expect(readFileSync(bin, "utf8")).toBe(dying);
+    expect(runs).toBe(0);
+    expect(stagingResidue()).toEqual([]);
   });
 
   it("refuses a candidate whose entrypoint disappears during a matching probe and keeps the previous runtime", async () => {
@@ -2598,17 +2703,17 @@ describe("ensureInstalled", () => {
     expect(existsSync(join(dir, RUNTIME_DIR))).toBe(false);
   });
 
-  it("reports the staged candidate and the lease when the post-staging home check fails", async () => {
+  it("reports the staged candidate and the lease when the home is swapped after staging", async () => {
     const dir = managedHome().identity.path;
     const lease = join(dir, INSTALL_LOCK);
     const staging = join(dir, `${STAGING_PREFIX}${process.pid}`);
     const target = managedHome();
     const originalVerify = target.verify;
-    let checks = 0;
+    let swapped = false;
     target.verify = () => {
-      checks += 1;
-      // The fifth check follows a successful staging run; the earlier checks must keep passing.
-      if (checks === 5) throw new Error("TARGET_INVALID: HOME_CHANGED: simulated swap");
+      // The swap lands once the staged candidate is complete; a replaced home never heals.
+      if (!swapped && ALLOWED_STAGING.every((name) => existsSync(join(staging, name)))) swapped = true;
+      if (swapped) throw new Error("TARGET_INVALID: HOME_CHANGED: simulated swap");
       originalVerify();
     };
 
@@ -2618,8 +2723,41 @@ describe("ensureInstalled", () => {
       expect(result.ok).toBe(false);
       if (result.ok) return;
       expect(result.code).toBe("DSH_INSTALL_HOME_CHANGED");
-      expect(result.cleanup).toEqual([lease, staging]);
+      // The completed candidate and the owner lease are the residue this refusal must report.
+      expect(result.cleanup).toEqual([staging, lease]);
       expect(existsSync(staging)).toBe(true);
+      expect(existsSync(lease)).toBe(true);
+      expect(existsSync(join(dir, RUNTIME_DIR))).toBe(false);
+    } finally {
+      target.verify = originalVerify;
+    }
+  });
+
+  it("reports only the staged candidate when the home verifies again before the lease is released", async () => {
+    const dir = managedHome().identity.path;
+    const lease = join(dir, INSTALL_LOCK);
+    const staging = join(dir, `${STAGING_PREFIX}${process.pid}`);
+    const target = managedHome();
+    const originalVerify = target.verify;
+    let failed = false;
+    target.verify = () => {
+      // One failed post-staging check models a transient or restored home identity; the lease is then released.
+      if (!failed && ALLOWED_STAGING.every((name) => existsSync(join(staging, name)))) {
+        failed = true;
+        throw new Error("TARGET_INVALID: HOME_CHANGED: transient");
+      }
+      originalVerify();
+    };
+
+    try {
+      const result = await ensureInstalled(managedHome(), { run: stagedRun() });
+
+      expect(result.ok).toBe(false);
+      if (result.ok) return;
+      expect(result.code).toBe("DSH_INSTALL_HOME_CHANGED");
+      expect(result.cleanup).toEqual([staging]);
+      expect(existsSync(staging)).toBe(true);
+      expect(existsSync(lease)).toBe(false);
       expect(existsSync(join(dir, RUNTIME_DIR))).toBe(false);
     } finally {
       target.verify = originalVerify;
