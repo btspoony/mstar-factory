@@ -10,27 +10,23 @@ export function composeFirstInput(input: { readonly baseline: string; readonly t
 
 /** Text of the first `user` message of an OpenAI chat-completions request body; null when there is none. */
 export function firstInputText(body: string): string | null {
-  const message = messageList(body).find((entry) => entry.role === "user");
+  const message = messageList(body)?.find((entry) => entry.role === "user");
   return message === undefined ? null : textOf(message.content);
 }
 
 /** Concatenated text of the `system` message(s) of an OpenAI chat-completions request body; null when there is none. */
 export function systemText(body: string): string | null {
-  const texts = messageList(body)
+  const texts = (messageList(body) ?? [])
     .filter((entry) => entry.role === "system")
     .map((entry) => textOf(entry.content));
   return texts.length === 0 ? null : texts.join("");
 }
 
-/** `raw` from its first byte through the first occurrence of `marker`, inclusive; null when the marker is absent. */
+/** `raw` from its first byte through the first literal occurrence of `marker`, inclusive; null when the literal marker is absent. */
 export function prefixThrough(raw: string, marker: string): string | null {
   const bytes = Buffer.from(raw, "utf8");
-  // Request bodies are JSON, so a marker's newlines reach the wire escaped.
-  for (const needle of [marker, JSON.stringify(marker).slice(1, -1)]) {
-    const at = bytes.indexOf(needle, 0, "utf8");
-    if (at >= 0) return bytes.subarray(0, at + Buffer.byteLength(needle, "utf8")).toString("utf8");
-  }
-  return null;
+  const at = bytes.indexOf(marker, 0, "utf8");
+  return at < 0 ? null : bytes.subarray(0, at + Buffer.byteLength(marker, "utf8")).toString("utf8");
 }
 
 export type LayoutCheck = "first-step-order" | "within-episode-prefix" | "cross-episode-prefix" | "system-prompt-constant";
@@ -57,19 +53,20 @@ export function checkLayout(input: LayoutInput): LayoutFinding[] {
     findings.push({ check: "first-step-order", detail: "first user text is not the baseline followed by the turn" });
   }
 
-  const firstCut = first === undefined ? null : prefixThrough(first, BASELINE_END);
+  const firstCut = first === undefined ? null : serializedPrefixThrough(first, BASELINE_END);
   later.forEach((raw, offset) => {
-    const cut = prefixThrough(raw, BASELINE_END);
+    const cut = serializedPrefixThrough(raw, BASELINE_END);
     if (firstCut === null || cut === null || cut !== firstCut) {
       findings.push({
         check: "within-episode-prefix",
-        detail: `request ${offset + 1} does not open with the first request's baseline`,
+        detail: `request ${offset + 1} does not share the first request's baseline prefix`,
       });
     }
   });
 
   const [earlierFirst, laterFirst] = input.episodeFirsts;
-  if (prefixThrough(earlierFirst, STANDING_END) !== prefixThrough(laterFirst, STANDING_END)) {
+  const standingCut = serializedPrefixThrough(earlierFirst, STANDING_END);
+  if (standingCut === null || standingCut !== serializedPrefixThrough(laterFirst, STANDING_END)) {
     findings.push({ check: "cross-episode-prefix", detail: "episode firsts do not share one standing prefix" });
   }
 
@@ -86,10 +83,41 @@ interface ChatMessage {
   readonly content?: unknown;
 }
 
-function messageList(body: string): readonly ChatMessage[] {
-  const parsed: unknown = JSON.parse(body);
+/** The raw-body prefix through `marker` as a JSON string carries it; null when the body is unparsable or the marker is absent. */
+function serializedPrefixThrough(body: string, marker: string): string | null {
+  try {
+    JSON.parse(body);
+  } catch {
+    return null;
+  }
+  const bytes = Buffer.from(body, "utf8");
+  const needle = Buffer.from(JSON.stringify(marker).slice(1, -1), "utf8");
+  for (let at = bytes.indexOf(needle); at >= 0; at = bytes.indexOf(needle, at + 1)) {
+    if (startsEscapes(bytes, at, needle)) return bytes.subarray(0, at + needle.length).toString("utf8");
+  }
+  return null;
+}
+
+/** True when every backslash of `needle` at `at` starts a JSON escape, not a literal backslash run (`\\n` is text, `\n` is a newline). */
+function startsEscapes(bytes: Buffer, at: number, needle: Buffer): boolean {
+  for (let index = 0; index < needle.length; index++) {
+    if (needle[index] !== 0x5c) continue;
+    let run = 0;
+    while (at + index - run - 1 >= 0 && bytes[at + index - run - 1] === 0x5c) run++;
+    if (run % 2 === 1) return false;
+  }
+  return true;
+}
+
+function messageList(body: string): readonly ChatMessage[] | null {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(body);
+  } catch {
+    return null;
+  }
   if (parsed === null || typeof parsed !== "object" || !("messages" in parsed) || !Array.isArray(parsed.messages)) {
-    return [];
+    return null;
   }
   return parsed.messages.filter(
     (entry): entry is ChatMessage => entry !== null && typeof entry === "object",

@@ -53,8 +53,12 @@ describe("prefixThrough", () => {
     expect(prefixThrough(`héllo${BASELINE_END}tail`, BASELINE_END)).toBe(`héllo${BASELINE_END}`);
   });
 
-  it("returns null when the marker is absent", () => {
+  it("returns null when the literal marker is absent", () => {
     expect(prefixThrough("no marker here", BASELINE_END)).toBeNull();
+  });
+
+  it("does not treat a serialized escape as the literal marker", () => {
+    expect(prefixThrough(JSON.stringify({ content: `a${BASELINE_END}b` }), BASELINE_END)).toBeNull();
   });
 });
 
@@ -69,6 +73,11 @@ describe("firstInputText and systemText", () => {
   it("returns null when the body has no user or no system message", () => {
     expect(firstInputText(chatRequest({ system: SYSTEM, messages: [] }))).toBeNull();
     expect(systemText(chatRequest({ system: [], messages: ["hello"] }))).toBeNull();
+  });
+
+  it("returns null rather than throwing on an unparsable body", () => {
+    expect(firstInputText('{"messages": [')).toBeNull();
+    expect(systemText('{"messages": [')).toBeNull();
   });
 });
 
@@ -86,6 +95,24 @@ describe("checkLayout", () => {
     expect(checkLayout({ baseline: BASELINE, turn: TURN, episode: clocked, episodeFirsts })).toEqual([]);
   });
 
+  it("reports every check as a finding, without throwing, on invalid or truncated JSON", () => {
+    const cut = episode[0]!.slice(0, -2);
+
+    const findings = checkLayout({
+      baseline: BASELINE,
+      turn: TURN,
+      episode: [cut, episode[1]!],
+      episodeFirsts: [cut, episode[1]!],
+    });
+
+    expect(findings.map((finding) => finding.check).sort()).toEqual([
+      "cross-episode-prefix",
+      "first-step-order",
+      "system-prompt-constant",
+      "within-episode-prefix",
+    ]);
+  });
+
   it("reports first-step-order when the first user text puts the turn before the baseline", () => {
     const swapped = chatRequest({ system: SYSTEM, messages: [`${TURN}${BASELINE_END}${BASELINE}`] });
 
@@ -97,7 +124,6 @@ describe("checkLayout", () => {
     });
 
     expect(findings.map((finding) => finding.check)).toEqual(["first-step-order"]);
-    expect(findings[0]!.detail).not.toHaveLength(0);
   });
 
   it("reports within-episode-prefix when a later request changes the system text", () => {
@@ -127,7 +153,26 @@ describe("checkLayout", () => {
     expect(findings.map((finding) => finding.check)).toEqual(["cross-episode-prefix"]);
   });
 
-  it("reports system-prompt-constant when the two episode firsts differ in system text", () => {
+  it("reports cross-episode-prefix when either episode first lacks the standing marker", () => {
+    const plain = chatRequest({ system: SYSTEM, messages: [composeFirstInput({ baseline: "plain baseline", turn: TURN })] });
+    const checks = (firsts: readonly [string, string]): string[] =>
+      checkLayout({ baseline: BASELINE, turn: TURN, episode, episodeFirsts: firsts }).map((finding) => finding.check);
+
+    expect(checks([plain, episode[0]!])).toEqual(["cross-episode-prefix"]);
+    expect(checks([plain, plain])).toEqual(["cross-episode-prefix"]);
+  });
+
+  it("does not accept literal backslash text as a standing marker", () => {
+    const decoy = "\\n[standing end]\\n";
+    const one = chatRequest({ system: SYSTEM, messages: [composeFirstInput({ baseline: `same${decoy}standing one`, turn: TURN })] });
+    const two = chatRequest({ system: SYSTEM, messages: [composeFirstInput({ baseline: `same${decoy}standing two`, turn: TURN })] });
+
+    const findings = checkLayout({ baseline: BASELINE, turn: TURN, episode, episodeFirsts: [one, two] });
+
+    expect(findings.map((finding) => finding.check)).toEqual(["cross-episode-prefix"]);
+  });
+
+  it("reports cross-episode-prefix and system-prompt-constant when the episode firsts differ in system text", () => {
     const first = chatRequest({ system: SYSTEM, messages: [composeFirstInput({ baseline: "b", turn: TURN })] });
     const second = chatRequest({
       system: `${SYSTEM} v2`,
@@ -141,6 +186,6 @@ describe("checkLayout", () => {
       episodeFirsts: [first, second],
     });
 
-    expect(findings.map((finding) => finding.check)).toEqual(["system-prompt-constant"]);
+    expect(findings.map((finding) => finding.check).sort()).toEqual(["cross-episode-prefix", "system-prompt-constant"]);
   });
 });
