@@ -1,4 +1,4 @@
-import { tokenMatches } from "./token.js";
+import { tokenMatches } from "./token.ts";
 
 /**
  * The only page origins allowed to drive the Hub: the Hub itself, and the Tauri webview on the

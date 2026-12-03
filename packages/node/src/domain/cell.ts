@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
-import { ok, type Result } from "./errors.js";
-import { cellId, type CellId, type FactoryId } from "./ids.js";
+import { ok, type Result } from "./errors.ts";
+import { cellId, type CellId, type FactoryId } from "./ids.ts";
 
 export type CellState =
   | "QUEUED"

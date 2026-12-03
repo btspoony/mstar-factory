@@ -427,6 +427,8 @@ describe("diagnostic safety", () => {
     stdout: Buffer.from(stdout, "utf8"),
     stderr: Buffer.alloc(0),
     timedOut: false,
+    treeDisposition: "none",
+    treeNotes: [],
   });
 
   it("refuses a token-bearing body before any matcher sees it", () => {

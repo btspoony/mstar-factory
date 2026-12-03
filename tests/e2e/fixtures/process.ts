@@ -1,8 +1,9 @@
 import { spawn, type ChildProcess } from "node:child_process";
-import { readFileSync } from "node:fs";
+import { closeSync, constants, fstatSync, mkdirSync, openSync, readFileSync, readSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { DSH_PIN } from "../../../packages/hub/src/dsh/pin.js";
 import type { TestContext } from "vitest";
 
 const HUB_DIR = fileURLToPath(new URL("../../../packages/hub/", import.meta.url));
@@ -176,19 +177,310 @@ export interface SpawnedHub extends Managed {
 }
 
 /** One finished CLI run: the exit code, both pipes exactly as the child wrote them, and whether
- * the fixture had to kill it. */
+ * the fixture had to kill it. `treeDisposition` records what became of the detached supervised tree
+ * this run was asked to watch, so a cancellation proof can tell a Hub join from fixture cleanup. */
 export interface CliResult {
   readonly exitCode: number | null;
   readonly signal: NodeJS.Signals | null;
   readonly stdout: Buffer;
   readonly stderr: Buffer;
   readonly timedOut: boolean;
+  readonly treeDisposition: TreeDisposition;
+  readonly treeNotes: readonly string[];
+}
+
+/** The detached leader/child a failed readiness must still prove gone when the Hub cannot cancel. */
+export interface SupervisedTree {
+  readonly leader: number;
+  readonly child: number;
+}
+
+/**
+ * What happened to the run's supervised tree: `none` without a reader, `joined` when the Hub closed
+ * it itself, `reclaimed` when the fixture had to signal it, `unconfirmed` when no usable identity
+ * exists. Only `joined` is proof the Hub owned its cleanup.
+ */
+export type TreeDisposition = "none" | "joined" | "reclaimed" | "unconfirmed";
+
+/**
+ * The only pair parser: one run-bound nonce, two canonical decimal PIDs and exactly one complete
+ * newline-terminated record. A missing terminator, a truncated final field, an extra record, a
+ * foreign nonce or a non-canonical field is an unavailable identity, never a probe or signal target:
+ * a file cut off inside its last PID still ends in valid-looking bytes, so framing is what makes it
+ * unavailable.
+ *
+ * The nonce authenticates the publication run only. It says nothing about a PID recycled after the
+ * record was written, which stays a documented limit of a marker-based fixture.
+ */
+export function parseSupervisedTree(text: string, expectedNonce: string): SupervisedTree | undefined {
+  const match = completeRecord(PAIR_RECORD, text);
+  if (match === undefined || match[1] !== expectedNonce) return undefined;
+  const leader = markerPid(match[2]);
+  const child = markerPid(match[3]);
+  if (leader === undefined || child === undefined || leader === child) return undefined;
+  return { leader, child };
+}
+
+/** The same framing for a single-PID record (a survivor), with the same canonical-value rules. */
+export function parseSupervisedSingle(text: string, expectedNonce: string): number | undefined {
+  const match = completeRecord(SINGLE_RECORD, text);
+  if (match === undefined || match[1] !== expectedNonce) return undefined;
+  return markerPid(match[2]);
+}
+
+/**
+ * `<nonce> <leader> <child>\n` and `<nonce> <pid>\n` exactly: no leading or trailing whitespace, no
+ * second line, and no field that could swallow the terminator.
+ */
+const PAIR_RECORD = /^(\S+) ([^ \n\r]+) ([^ \n\r]+)\n$/;
+const SINGLE_RECORD = /^(\S+) ([^ \n\r]+)\n$/;
+
+/**
+ * A match that consumed the whole text. `$` also matches just before a final line terminator, so an
+ * extra blank line would otherwise pass as one record.
+ */
+function completeRecord(pattern: RegExp, text: string): RegExpExecArray | undefined {
+  const match = pattern.exec(text);
+  return match !== null && match[0].length === text.length ? match : undefined;
+}
+
+/** Node's signed 32-bit PID argument range; anything outside it is not a signal target. */
+const PID_LIMIT = 2_147_483_647;
+/** A marker record is one short line; a longer entry is not an identity this run published. */
+const MARKER_BYTES = 256;
+
+/**
+ * The canonical decimal a marker must carry: no sign, no leading zero, never the reserved group
+ * selector `1` (its negation is the broad `-1`), never this test runner's own pid.
+ */
+function markerPid(field: string | undefined): number | undefined {
+  if (field === undefined || !/^[1-9]\d*$/.test(field)) return undefined;
+  const pid = Number(field);
+  if (pid <= 1 || pid > PID_LIMIT || pid === process.pid) return undefined;
+  return pid;
+}
+
+/**
+ * One bounded, no-follow, non-blocking read of a marker: neither a FIFO without a writer nor an
+ * oversized entry can stall a readiness or teardown deadline. Everything a pid can reach is parsed
+ * from this text, so no reader converts a raw file into a number on its own.
+ */
+function readMarker(path: string): string | undefined {
+  let fd: number | undefined;
+  try {
+    fd = openSync(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
+    if (!fstatSync(fd).isFile()) return undefined;
+    const buffer = Buffer.alloc(MARKER_BYTES + 1);
+    const read = readSync(fd, buffer, 0, buffer.length, 0);
+    if (read <= 0 || read > MARKER_BYTES) return undefined;
+    return buffer.subarray(0, read).toString("utf8");
+  } catch {
+    return undefined;
+  } finally {
+    if (fd !== undefined) closeSync(fd);
+  }
+}
+
+/** This run's marker as a valid pair, or `undefined` when it is absent, foreign or incomplete. */
+export function readTree(path: string, expectedNonce: string): SupervisedTree | undefined {
+  const text = readMarker(path);
+  return text === undefined ? undefined : parseSupervisedTree(text, expectedNonce);
+}
+
+/** A survivor's single pid through the same validation boundary, never a raw number conversion. */
+export function readSinglePid(path: string, expectedNonce: string): number | undefined {
+  const text = readMarker(path);
+  return text === undefined ? undefined : parseSupervisedSingle(text, expectedNonce);
 }
 
 /** How long one CLI run may take before the fixture kills it. */
 export const CLI_TIMEOUT_MS = 60_000;
 /** How long a killed CLI gets to close its pipes before the fixture gives up on it. */
 const KILL_GRACE_MS = 5_000;
+
+/** What one settlement did: the verdict, its diagnostics and the dispatch it owns. */
+export interface Settlement {
+  readonly disposition: TreeDisposition;
+  readonly notes: string[];
+  /** Any successful fixture `SIGKILL`, group or direct member, in this attempt or an earlier one. */
+  readonly dispatched: boolean;
+  /** This attempt or an earlier one sent the tree's one group `SIGKILL`: the retry budget. */
+  readonly groupDispatched: boolean;
+}
+
+/** Evidence of an earlier settlement attempt, so a fallback keeps its dispatch history. */
+export interface SettlementPrior {
+  /** Any fixture dispatch already made: a confirmed absence after it is a reclaim, never a join. */
+  readonly dispatched?: boolean;
+  /** The one group-signal budget: a later attempt must not send a second group kill. */
+  readonly groupDispatched?: boolean;
+  /** The earlier attempt's diagnostics, kept so a fallback reports the original dispatch. */
+  readonly notes?: readonly string[];
+}
+
+/** The reason a settlement ran, recorded in its notes. */
+export type SettlementCause = "the Hub failed to cancel" | "the Hub exited without joining it";
+
+/**
+ * Settles a run-owned supervised tree and reports what actually happened. This is the only
+ * dispatch owner: a live group gets at most one group `SIGKILL` (never a second one after an earlier
+ * attempt reported `groupDispatched`), and an individual member is signalled only after that group
+ * is confirmed gone and a probe confirms that member is still alive. A probe that fails for any
+ * reason other than `ESRCH` is missing evidence, so nothing is signalled on it.
+ *
+ * Exported so the settlement contract can be proven against a real group with a recorded signal
+ * sequence: `joined` requires every target confirmed gone and no signal dispatched by this attempt.
+ */
+export async function settleSupervisedTree(
+  tree: SupervisedTree,
+  after: SettlementCause,
+  prior: SettlementPrior = {},
+): Promise<Settlement> {
+  return settleTargets({ leader: tree.leader, child: tree.child }, after, prior);
+}
+
+/** The leader-only variant: a fixture that holds a spawn handle but no usable pair. */
+export async function settleLeaderOnly(
+  leader: number,
+  after: SettlementCause,
+  prior: SettlementPrior = {},
+): Promise<Settlement> {
+  return settleTargets({ leader }, after, prior);
+}
+
+async function settleTargets(
+  targets: { readonly leader: number; readonly child?: number },
+  after: SettlementCause,
+  prior: SettlementPrior,
+): Promise<Settlement> {
+  // Every branch carries the earlier attempt's diagnostics: a fallback never rewrites history.
+  const notes: string[] = [...(prior.notes ?? [])];
+  let dispatched = prior.dispatched === true || prior.groupDispatched === true;
+  let groupDispatched = prior.groupDispatched === true;
+  // Probe failures are evidence only when the verdict is `unconfirmed`: a transient refusal that
+  // clears while the tree settles must not read as a failure beside a `reclaimed` result.
+  const probeNotes: string[] = [];
+  const unconfirmed = (reason: string): Settlement => {
+    notes.push(...probeNotes, `supervised tree ${reason}; disposition unconfirmed`);
+    return { disposition: "unconfirmed", notes, dispatched, groupDispatched };
+  };
+  type Probe = "alive" | "gone" | "unknown";
+  const noted = new Set<number>();
+  const noteProbe = (target: number, detail: string): void => {
+    if (noted.has(target)) return;
+    noted.add(target);
+    probeNotes.push(`liveness probe for ${target} failed: ${detail}; disposition unconfirmed`);
+  };
+  /** `kill(pid, 0)` is only a liveness probe; anything but ESRCH is unconfirmed, never fatal. */
+  const probe = (target: number): Probe => {
+    try {
+      process.kill(target, 0);
+      return "alive";
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ESRCH") return "gone";
+      noteProbe(target, error instanceof Error ? error.message : String(error));
+      return "unknown";
+    }
+  };
+  /** The run-owned POSIX PGID: `kill(-pgid, 0)` proves a live group without naming a member. */
+  const group = (): Probe => {
+    try {
+      process.kill(-targets.leader, 0);
+      return "alive";
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ESRCH") return "gone";
+      noteProbe(-targets.leader, error instanceof Error ? error.message : String(error));
+      return "unknown";
+    }
+  };
+  const members = targets.child === undefined ? [targets.leader] : [targets.leader, targets.child];
+
+  const initial = { group: group(), members: members.map((pid) => probe(pid)) };
+  if (initial.group === "unknown" || initial.members.includes("unknown")) {
+    // Missing evidence forbids acting: no target of this tree is signalled on an unknown probe.
+    return unconfirmed("could not be observed");
+  }
+  if (initial.group === "gone" && initial.members.every((state) => state === "gone")) {
+    // Nothing is left. With no fixture signal in this attempt or any prior one the Hub joined its
+    // own tree; any dispatch means the fixture had to do it, and that is a reclaim.
+    if (!dispatched) return { disposition: "joined", notes, dispatched, groupDispatched };
+    notes.push(`supervised tree ${targets.leader} killed directly after ${after}`);
+    return { disposition: "reclaimed", notes, dispatched, groupDispatched };
+  }
+
+  const strike = (target: number, label: string): void => {
+    try {
+      process.kill(target, "SIGKILL");
+      dispatched = true;
+      if (label === "group") groupDispatched = true;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ESRCH") {
+        const detail = error instanceof Error ? error.message : String(error);
+        notes.push(`supervised ${label} ${Math.abs(target)} could not be signalled: ${detail}`);
+      }
+    }
+  };
+  const settle = async (read: () => Probe): Promise<Probe> => {
+    // A group that is still exiting can answer a permission check with EPERM for one sample, so
+    // this retries until the group is proven gone; only the bound turns a sample into a verdict.
+    const deadline = Date.now() + 2_000;
+    for (;;) {
+      const state = read();
+      if (state === "gone" || Date.now() >= deadline) return state;
+      await new Promise((settle) => setTimeout(settle, 20));
+    }
+  };
+  /** Observe every target of this run's tree; `gone` only when the group and every member are gone. */
+  const observe = async (): Promise<Probe> => {
+    const deadline = Date.now() + 2_000;
+    for (;;) {
+      const states = [group(), ...members.map((pid) => probe(pid))];
+      if (states.every((state) => state === "gone")) return "gone";
+      if (Date.now() >= deadline) return states.includes("unknown") ? "unknown" : "alive";
+      await new Promise((settle) => setTimeout(settle, 20));
+    }
+  };
+
+  // At most one group kill per tree, and only after that group is confirmed gone may a surviving
+  // member be signalled: no settlement ever overlaps a group kill with a member kill.
+  if (initial.group === "alive" && !groupDispatched) {
+    strike(-targets.leader, "group");
+    const state = await settle(group);
+    if (state !== "gone") return unconfirmed(`group ${targets.leader} still running or unconfirmed`);
+  } else if (initial.group !== "gone") {
+    // An earlier attempt already sent the group kill: wait for it, but never dispatch a second one.
+    if ((await settle(group)) !== "gone") return unconfirmed(`group ${targets.leader} still running after a dispatched kill`);
+  }
+  for (const [index, pid] of members.entries()) {
+    if (probe(pid) !== "alive") continue;
+    strike(pid, index === 0 ? "leader" : "child");
+  }
+
+  const remaining = await observe();
+  if (remaining !== "gone") {
+    return unconfirmed(`tree ${targets.leader} still running or unconfirmed: ${members.join(", ")}`);
+  }
+  if (!dispatched) return { disposition: "joined", notes, dispatched, groupDispatched };
+  notes.push(`supervised tree ${targets.leader} killed directly after ${after}`);
+  return { disposition: "reclaimed", notes, dispatched, groupDispatched };
+}
+
+/**
+ * The one settlement used by fixture cleanup: a known pair takes the paired path and a bare leader
+ * pid the leader-only variant. A tree that is not proven gone throws; `prior` carries an earlier
+ * attempt's dispatch, so a fallback after a failed settlement never sends a second group kill.
+ */
+export async function reclaimDetached(
+  leader: number,
+  child?: number,
+  prior: SettlementPrior = {},
+): Promise<void> {
+  const cause: SettlementCause = "the Hub exited without joining it";
+  const settled = child === undefined ? await settleLeaderOnly(leader, cause, prior) : await settleSupervisedTree({ leader, child }, cause, prior);
+  if (settled.disposition === "unconfirmed") {
+    throw new Error(settled.notes.join("; ") || `detached supervised tree ${leader} could not be settled`);
+  }
+}
 
 /**
  * The CLI as an operator runs it: `node <hub>/src/cli.ts`, with both pipes captured as the child's
@@ -200,7 +492,14 @@ const KILL_GRACE_MS = 5_000;
 export async function runCli(
   args: readonly string[],
   env: NodeJS.ProcessEnv,
-  options: { readonly timeoutMs?: number; readonly interpreter?: string } = {},
+  options: {
+    readonly timeoutMs?: number;
+    readonly interpreter?: string;
+    /** Runs once the child is tracked; the seam a case uses to wait for a marker and signal it. */
+    readonly onSpawn?: (child: ChildProcess) => Promise<void>;
+    /** Reads this run's supervised leader/child from its marker, for failure and completed-path teardown. */
+    readonly supervisedTree?: () => SupervisedTree | undefined;
+  } = {},
 ): Promise<CliResult> {
   const child = spawn(options.interpreter ?? process.execPath, [join(HUB_DIR, "src", "cli.ts"), ...args], {
     cwd: HUB_DIR,
@@ -231,6 +530,8 @@ export async function runCli(
     stdout: Buffer.concat(stdout),
     stderr: Buffer.concat(stderr),
     timedOut,
+    treeDisposition: "none",
+    treeNotes: [],
   });
 
   const pid = child.pid;
@@ -247,18 +548,79 @@ export async function runCli(
   const timedOut = new Promise<"timeout">((settle) => {
     deadline = setTimeout(() => settle("timeout"), options.timeoutMs ?? CLI_TIMEOUT_MS);
   });
-  let outcome: Exit | "timeout";
+
+  /** Reads this run's identity, then settles it; an unreadable identity is a disposition, not a race. */
+  const settleTree = async (
+    after: "the Hub failed to cancel" | "the Hub exited without joining it",
+  ): Promise<{ readonly disposition: TreeDisposition; readonly notes: string[] }> => {
+    // A caller that supplies no reader makes no claim about a supervised tree.
+    if (options.supervisedTree === undefined) return { disposition: "none", notes: [] };
+    let tree: SupervisedTree | undefined;
+    try {
+      tree = options.supervisedTree();
+    } catch (error) {
+      // The readiness error remains the primary failure; the identity read reports beside it.
+      return {
+        disposition: "unconfirmed",
+        notes: [`supervised tree identity unavailable: ${error instanceof Error ? error.message : String(error)}; disposition unconfirmed`],
+      };
+    }
+    if (tree === undefined) {
+      return { disposition: "unconfirmed", notes: ["supervised tree identity unavailable: no usable pid marker; disposition unconfirmed"] };
+    }
+    return settleSupervisedTree(tree, after);
+  };
+
+  /**
+   * Asks the CLI to cancel startup, then joins it. A force-killed or unclosed Hub cannot be trusted
+   * to have joined its supervised tree, so that tree is killed and joined directly. Every outcome is
+   * returned as a diagnostic: a readiness failure must never hide its own teardown.
+   */
+  const cancel = async (): Promise<{ readonly disposition: TreeDisposition; readonly notes: string[] }> => {
+    child.kill("SIGINT");
+    const reaped = await reap([{ child, exited: closed, stopping: true }]);
+    const hub = leakDiagnostic(reaped);
+    const settled = await settleTree("the Hub failed to cancel");
+    return {
+      disposition: settled.disposition,
+      notes: [...(hub === "" ? [] : [hub]), ...settled.notes],
+    };
+  };
+
   try {
-    outcome = await Promise.race([closed, timedOut]);
+    if (options.onSpawn !== undefined) {
+      // The readiness hook shares the CLI deadline, so a marker that never arrives is bounded by
+      // the same budget as a hung CLI.
+      let ready: true | "timeout";
+      try {
+        ready = await Promise.race([options.onSpawn(child).then(() => true as const), timedOut]);
+      } catch (cause) {
+        // The readiness error is rethrown with every teardown diagnostic attached, not suppressed.
+        const teardown = await cancel();
+        const detail = teardown.notes.length === 0 ? "" : `; teardown: ${teardown.notes.join("; ")}`;
+        const message = cause instanceof Error ? cause.message : String(cause);
+        throw new Error(`${message}${detail}`, { cause });
+      }
+      if (ready === "timeout") {
+        const teardown = await cancel();
+        if (teardown.notes.length > 0) throw new Error(`readiness timed out; teardown: ${teardown.notes.join("; ")}`);
+        // `none` means no reader was supplied; a joined tree on this path is reported as such.
+        return { ...result(await closed, true), treeDisposition: teardown.disposition, treeNotes: teardown.notes };
+      }
+    }
+    const outcome = await Promise.race([closed, timedOut]);
+    if (outcome !== "timeout") {
+      // A completed CLI may have closed without joining its detached tree: settle it here, and
+      // report the disposition so fixture cleanup can never pass for the Hub's own cancellation.
+      const settled = await settleTree("the Hub exited without joining it");
+      return { ...result(outcome, false), treeDisposition: settled.disposition, treeNotes: settled.notes };
+    }
+    const teardown = await cancel();
+    if (teardown.notes.length > 0) throw new Error(`cli process ${pid} teardown: ${teardown.notes.join("; ")}`);
+    return { ...result(await closed, true), treeDisposition: teardown.disposition, treeNotes: teardown.notes };
   } finally {
     clearTimeout(deadline);
   }
-  if (outcome !== "timeout") return result(outcome, false);
-
-  // The same bounded teardown `cleanupHubs` uses: kill, then wait on `close`, never on `exit`.
-  const teardown = await reap([{ child, exited: closed, stopping: false }]);
-  if (teardown.leaked.length > 0) throw new Error(`cli process ${pid} did not close after SIGKILL`);
-  return result(await closed, true);
 }
 
 /** The token the Hub wrote at start; read after readiness, never assumed. */
@@ -308,7 +670,13 @@ export async function startHub(
     },
     stdio: ["ignore", "pipe", "pipe"],
   });
+  return startSpawned(child, stateDir);
+}
+
+/** Readiness, capture and tracking shared by both Hub entry points. */
+async function startSpawned(child: ChildProcess, stateDir: string): Promise<SpawnedHub> {
   const pid = child.pid;
+
   if (pid === undefined) throw new Error("hub: spawn returned no pid");
 
   const capture = createCapture(OUTPUT_LIMIT);
@@ -376,6 +744,137 @@ export async function startHub(
     stderrBytes,
     outputBytes: () => Buffer.concat([...stdoutChunks, ...stderrChunks]),
   };
+}
+
+/** The `hub serve` environment: the managed home is what the guard and the installer read. */
+function serveEnv(
+  stateDir: string,
+  options: { readonly dshHome: string; readonly port?: number },
+): NodeJS.ProcessEnv {
+  return {
+    ...process.env,
+    MSTAR_HUB_STATE_DIR: stateDir,
+    MSTAR_DSH_HOME: options.dshHome,
+    MSTAR_HUB_PORT: String(options.port ?? 0),
+  };
+}
+
+/**
+ * `hub serve` as `node <hub>/src/cli.ts serve` runs it: the full eight-step startup, so a test that
+ * needs a guarded, listening Hub gets the production sequence rather than `pnpm dev`'s shortcut.
+ */
+export async function startServe(
+  stateDir: string,
+  options: { readonly dshHome: string; readonly port?: number },
+): Promise<SpawnedHub> {
+  const child = spawn(process.execPath, [join(HUB_DIR, "src", "cli.ts"), "serve"], {
+    cwd: HUB_DIR,
+    env: serveEnv(stateDir, options),
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  return startSpawned(child, stateDir);
+}
+
+/**
+ * The same run awaited to its exit: the code, the signal and the redacted output a failed startup
+ * prints. `leaksBearer` reads the raw stream, so a redaction regression cannot hide a credential.
+ */
+export async function runServeToExit(
+  stateDir: string,
+  options: {
+    readonly dshHome: string;
+    readonly port: number;
+    readonly env?: NodeJS.ProcessEnv;
+    readonly onSpawn?: (child: ChildProcess) => Promise<void>;
+    /** Reads this run's supervised leader/child from its marker, for failure and completed-path teardown. */
+    readonly supervisedTree?: () => SupervisedTree | undefined;
+    /** The Node binary an isolated case runs the Hub under; default `process.execPath`. */
+    readonly interpreter?: string;
+  },
+): Promise<{
+  readonly code: number | null;
+  readonly signal: NodeJS.Signals | null;
+  readonly output: string;
+  readonly leaksBearer: boolean;
+  readonly treeDisposition: TreeDisposition;
+  readonly treeNotes: readonly string[];
+}> {
+  const result = await runCli(
+    ["serve"],
+    { ...serveEnv(stateDir, options), ...options.env },
+    {
+      timeoutMs: 10_000,
+      ...(options.onSpawn === undefined ? {} : { onSpawn: options.onSpawn }),
+      ...(options.supervisedTree === undefined ? {} : { supervisedTree: options.supervisedTree }),
+      ...(options.interpreter === undefined ? {} : { interpreter: options.interpreter }),
+    },
+  );
+  if (result.timedOut) throw new Error("hub serve did not exit within 10 s");
+  const raw = Buffer.concat([result.stdout, result.stderr]);
+  return {
+    code: result.exitCode,
+    signal: result.signal,
+    output: redact(raw.toString("utf8")),
+    leaksBearer: LEAK.test(raw.toString("latin1")),
+    treeDisposition: result.treeDisposition,
+    treeNotes: result.treeNotes,
+  };
+}
+
+/**
+ * Writes `<dshHome>/runtime/node_modules/@deepseek-ai/dsh/lib/bin.js`: `--version` prints
+ * `DSH_PIN.version`, `--dump-config` exits `dumpExit`, and `hang` starts a same-group child and
+ * ignores SIGTERM on both, publishing `<nonce> <leader> <child>` on stderr and — best effort, when
+ * `FAKE_PID_FILE` is set — in that file. `versionHang` hangs the install probe instead.
+ *
+ * The run-bound record is published atomically as `hung.pids` *before* the `hung` readiness
+ * sentinel, so a test can never open the cancellation window before the identity teardown needs is
+ * readable. Both files carry the same nonce, so only this run's record is ever consumed. A failed
+ * publication is swallowed, so a broken readiness path still leaves both processes alive for the
+ * test to reclaim.
+ */
+export function writeFakeRuntime(
+  dshHome: string,
+  behaviour: { readonly dumpExit: number; readonly nonce: string; readonly hang?: boolean; readonly versionHang?: boolean },
+): string {
+  const executable = join(dshHome, "runtime", "node_modules", "@deepseek-ai", "dsh", "lib", "bin.js");
+  mkdirSync(dirname(executable), { recursive: true });
+  // No package.json sits above the runtime path, so Node loads this file as CommonJS.
+  const hold = ['  process.on("SIGTERM", () => undefined);', "  setInterval(() => undefined, 1000);"];
+  const hang = [
+    '  const { spawn } = require("node:child_process");',
+    '  const { renameSync, writeFileSync } = require("node:fs");',
+    '  const { join } = require("node:path");',
+    '  const child = spawn(process.execPath, [__filename, "--hold"], { stdio: "ignore" });',
+    `  const line = ${JSON.stringify(`${behaviour.nonce} `)} + process.pid + " " + String(child.pid) + "\\n";`,
+    "  process.stderr.write(line);",
+    "  const publish = (target, text) => { const temp = `${target}.${String(process.pid)}`; writeFileSync(temp, text); renameSync(temp, target); };",
+    "  const pidFile = process.env.FAKE_PID_FILE;",
+    "  try { if (pidFile !== undefined) publish(pidFile, line); } catch {}",
+    "  try { publish(join(__dirname, \"hung.pids\"), line); } catch {}",
+    "  try { publish(join(__dirname, \"hung\"), line); } catch {}",
+    ...hold,
+  ];
+  const dump = behaviour.hang === true ? hang : [`  process.exit(${behaviour.dumpExit});`];
+  const version =
+    behaviour.versionHang === true
+      ? hang
+      : [`  process.stdout.write(${JSON.stringify(`${DSH_PIN.version}\n`)});`];
+  const script = [
+    "const args = process.argv.slice(2);",
+    'if (args.includes("--hold")) {',
+    ...hold,
+    '} else if (args.includes("--version")) {',
+    ...version,
+    '} else if (args.includes("--dump-config")) {',
+    ...dump,
+    "} else {",
+    "  process.exit(2);",
+    "}",
+    "",
+  ].join("\n");
+  writeFileSync(executable, script);
+  return executable;
 }
 
 /** Resolves `true` only when `settled` finishes within `ms` and did not reject: a rejection is a

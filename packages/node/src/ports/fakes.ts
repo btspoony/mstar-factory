@@ -1,7 +1,7 @@
-import { err, ok, type Result } from "../domain/errors.js";
-import type { ForemanPort } from "./foreman.js";
-import type { HarnessPort } from "./harness.js";
-import type { MindcorePort } from "./mindcore.js";
+import { err, ok, type Result } from "../domain/errors.ts";
+import type { ForemanPort } from "./foreman.ts";
+import type { HarnessPort } from "./harness.ts";
+import type { MindcorePort } from "./mindcore.ts";
 
 export interface FakePort<T> {
   readonly port: T;

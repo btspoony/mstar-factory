@@ -1,5 +1,5 @@
-import type { Result } from "../domain/errors.js";
-import type { CellId, FactoryId } from "../domain/ids.js";
+import type { Result } from "../domain/errors.ts";
+import type { CellId, FactoryId } from "../domain/ids.ts";
 
 export interface HarnessPort {
   /** Runs the agent in a landed worktree and resolves on process exit; the gate commits afterwards (A-13). */

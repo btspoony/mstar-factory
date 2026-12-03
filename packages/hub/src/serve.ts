@@ -1,0 +1,445 @@
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { openLeaseDb, type LeaseDb } from "@mstar-factory/node";
+import { createBus } from "./bus.ts";
+import { oneLine, violationLine } from "./dsh/cli.ts";
+import { assertDsh, redactReport, type DshTarget, type GuardReport, type GuardViolation } from "./dsh/guard.ts";
+import { ensureInstalled, type InstallResult } from "./dsh/installer.ts";
+import { ManagedHomeError, openManagedHome, resolveManagedHome, type ManagedHome } from "./dsh/managed-home.ts";
+import { redact } from "./dsh/redact.ts";
+import { startServer, type ServerHandle } from "./server.ts";
+import { ensureStateDir, resolveStateDir } from "./state-dir.ts";
+import { createStore } from "./store.ts";
+import { generateToken, publishToken } from "./token.ts";
+
+const DEFAULT_PORT = 4270;
+const MAX_PORT = 65_535;
+
+/**
+ * `MSTAR_HUB_PORT`: an integer `0..65535`, default 4270. `0` asks the OS for a free port, which is
+ * what lets e2e files run in parallel; anything else is a named startup error, never a silent move.
+ */
+export function portFromEnv(value: string | undefined): number {
+  if (value === undefined) return DEFAULT_PORT;
+  const port = Number(value);
+  if (!/^\d+$/.test(value) || port > MAX_PORT) {
+    throw new Error(
+      `HUB_PORT_INVALID: MSTAR_HUB_PORT must be an integer 0..${MAX_PORT}, got ${JSON.stringify(value)}`,
+    );
+  }
+  return port;
+}
+
+/** One line for a failed startup step: no stack, and no value the step was carrying. */
+export function reason(cause: unknown): string {
+  return cause instanceof Error ? cause.message : String(cause);
+}
+
+/** One shutdown per server: a later caller joins it, and `force` upgrades it in place. */
+const shutdowns = new WeakMap<object, Promise<boolean>>();
+
+async function runShutdown(
+  server: Pick<ServerHandle, "close">,
+  db: Pick<LeaseDb, "close">,
+  force: boolean,
+): Promise<boolean> {
+  try {
+    await server.close(force);
+  } catch (cause) {
+    console.error(
+      `hub: shutdown refused, still serving: ${cause instanceof Error ? cause.message : String(cause)}`,
+    );
+    return false;
+  }
+  // Stopping deletes no on-disk cell: the listener and the lease handle close, nothing else.
+  db.close();
+  return true;
+}
+
+/**
+ * Stops the Hub. `server.close()` refuses while a pending landing is retained, and the Hub keeps
+ * serving so that landing stays retryable; `false` says nothing was closed and another attempt
+ * (including a later signal) is meaningful.
+ *
+ * A graceful call joins whatever attempt is running. `force` instead upgrades that attempt (the
+ * server's shared close observes the flag), so a stuck shutdown can always be escalated — and the
+ * same promise reports one outcome to every caller, with the lease handle closed once.
+ */
+export function stop(
+  server: Pick<ServerHandle, "close">,
+  db: Pick<LeaseDb, "close">,
+  force = false,
+): Promise<boolean> {
+  const running = shutdowns.get(server);
+  if (running !== undefined) {
+    if (!force) return running;
+    // Upgrade in place; its rejection is already reported to the callers that own the promise.
+    void server.close(true).catch(() => undefined);
+    return running;
+  }
+  const attempt = runShutdown(server, db, force);
+  shutdowns.set(server, attempt);
+  void attempt.then(
+    () => shutdowns.delete(server),
+    () => shutdowns.delete(server),
+  );
+  return attempt;
+}
+
+/** Attempts one shutdown and exits 0 when it closed; `false` leaves the Hub serving. */
+export type Attempt = () => Promise<boolean>;
+
+/**
+ * `process.on` (not `once`): the first signal starts a graceful stop, and every later signal forces
+ * the same attempt immediately — a repeated Ctrl-C must escalate, never queue behind a stuck close.
+ * Exit 0 only when the stop reported success; a failed forced stop exits non-zero.
+ */
+export function installShutdown(
+  server: Pick<ServerHandle, "close">,
+  db: Pick<LeaseDb, "close">,
+  exit: (code: number) => void = (code) => process.exit(code),
+): Attempt {
+  // The attempt and the escalating signal can both settle; the process exits once.
+  let settled = false;
+  const finish = (closed: boolean): void => {
+    if (settled) return;
+    settled = true;
+    if (closed) {
+      exit(0);
+      return;
+    }
+    console.error("hub: shutdown did not complete");
+    exit(1);
+  };
+
+  const attempt: Attempt = async () => {
+    const closed = await stop(server, db);
+    if (closed) finish(true);
+    return closed;
+  };
+
+  let signals = 0;
+  const onSignal = (): void => {
+    signals += 1;
+    // A repeat signal escalates at once: it must not wait behind the attempt it is upgrading.
+    if (signals > 1) {
+      void stop(server, db, true).then(finish);
+      return;
+    }
+    void attempt();
+  };
+  process.on("SIGINT", onSignal);
+  process.on("SIGTERM", onSignal);
+  return attempt;
+}
+
+export interface RunningHub {
+  readonly server: ServerHandle;
+  readonly db: LeaseDb;
+  readonly token: string;
+  readonly port: number;
+}
+
+/** One named startup cancellation: the reason never carries a path or a value from the step. */
+const STARTUP_CANCELLED = "HUB_STARTUP_CANCELLED: startup signalled";
+
+/** A live read of the caller's signal: a local `signal.aborted` check would freeze TS narrowing. */
+function aborted(signal: AbortSignal | undefined): boolean {
+  return signal?.aborted === true;
+}
+
+/** Failure-path seams: the real call unless a test replaces it. */
+export interface ListenerSeams {
+  /** Startup cancellation: a fired signal closes whatever the listener opened and refuses the start. */
+  readonly signal?: AbortSignal;
+  readonly openDb?: typeof openLeaseDb;
+  readonly generateToken?: typeof generateToken;
+  readonly startServer?: typeof startServer;
+  readonly publishToken?: typeof publishToken;
+}
+
+/**
+ * Steps 6–7 of the startup sequence plus step 8's listener half: opens the lease DB, binds the
+ * listener, publishes the token once it is bound, then prints the ready line. A failed step closes
+ * whatever this call opened; the caller prints the rejection and exits.
+ */
+export async function startListener(
+  state: { readonly dir: string },
+  port: number,
+  seams?: ListenerSeams,
+): Promise<RunningHub> {
+  const signal = seams?.signal;
+  const cancel = (): Error => new Error(STARTUP_CANCELLED);
+  // A cancelled start opens nothing; the caller reports the same named cancellation either way.
+  if (aborted(signal)) throw cancel();
+  const db = (seams?.openDb ?? openLeaseDb)(state.dir);
+
+  // A fresh bearer every start; revocation is a restart (A-21 § Risks). It stays in memory until
+  // the listener has bound, so a start that fails leaves a running Hub's hub.token untouched.
+  let token: string;
+  try {
+    token = (seams?.generateToken ?? generateToken)();
+  } catch (cause) {
+    // Nothing else was opened yet: the start leaves no listener, no token and no handle behind.
+    db.close();
+    throw cause;
+  }
+  if (aborted(signal)) {
+    db.close();
+    throw cancel();
+  }
+
+  let server: ServerHandle;
+  try {
+    server = await (seams?.startServer ?? startServer)({
+      port,
+      deps: { store: createStore(), bus: createBus(), db, token, slotCap: 4, ttlMs: 60_000 },
+    });
+  } catch (cause) {
+    // A-25: an occupied port is a named startup error, never a silent move to another port.
+    db.close();
+    throw cause;
+  }
+  // The abort can land while the bind is in flight: close the listener before publishing a token.
+  if (aborted(signal)) {
+    await server.close(true);
+    db.close();
+    throw cancel();
+  }
+
+  try {
+    (seams?.publishToken ?? publishToken)(state.dir, token);
+  } catch (cause) {
+    // A listening Hub whose token nobody can read is unreachable but alive; it stops instead.
+    await server.close(true);
+    db.close();
+    throw new Error(`HUB_TOKEN_UNWRITABLE: ${reason(cause)}`);
+  }
+
+  // The state directory is what an operator needs to find; the token is read from the file.
+  console.log(`hub: listening on http://127.0.0.1:${server.port} (state ${state.dir})`);
+  return { server, db, token, port: server.port };
+}
+
+/** The startup seams: every real call unless a test replaces it. */
+export interface ServeOptions {
+  /** `hub serve` runs steps 3–5; `pnpm dev` skips them. */
+  readonly assertRuntime: boolean;
+  /** Defaults to `process.env`. */
+  readonly env?: NodeJS.ProcessEnv;
+  /** Defaults to `process.exit`; production never returns from it. */
+  readonly exit?: (code: number) => void;
+  readonly resolveHome?: typeof resolveManagedHome;
+  readonly openHome?: typeof openManagedHome;
+  readonly install?: typeof ensureInstalled;
+  readonly assert?: typeof assertDsh;
+  readonly start?: typeof startListener;
+}
+
+/** Residue a failed owner cleanup left behind: one redacted `hub: <label>: <path>` line per entry. */
+function reportResidue(label: "cleanup" | "recovery", paths: readonly string[] | undefined): void {
+  for (const path of paths ?? []) console.error(redact(`hub: ${label}: ${oneLine(path)}`));
+}
+
+/** Releases the preflight's descriptor; a failed close is reported residue, not a second refusal. */
+function closeHome(home: ManagedHome): void {
+  try {
+    home.close();
+  } catch (cause) {
+    reportResidue("cleanup", [`${home.identity.path} (held descriptor): ${reason(cause)}`]);
+  }
+}
+
+/** A guard that rejects is still a named refusal: one launch violation, never a stack. */
+async function assertOrFailure(
+  assert: typeof assertDsh,
+  target: DshTarget,
+  signal: AbortSignal,
+): Promise<GuardReport> {
+  try {
+    return await assert(target, { signal });
+  } catch (cause) {
+    return {
+      ok: false,
+      version: null,
+      profiles: [],
+      violations: [{ kind: "launch", stage: "version", code: "ASSERT_FAILED", message: `ASSERT_FAILED: ${reason(cause)}` }],
+    };
+  }
+}
+
+/** A step-5 failure is the same named refusal the guard uses: one launch violation, never a stack. */
+function launchFailure(message: string): GuardViolation {
+  return { kind: "launch", stage: "version", code: "ASSERT_FAILED", message: `ASSERT_FAILED: ${message}` };
+}
+
+/**
+ * Step 5: assert on a throwaway home, then remove it before returning — never after an exit. A
+ * retained recovery home is evidence the operator needs, so it stays; a temp create or remove
+ * failure belongs to this step, so it keeps the named assertion route and cannot replace the
+ * guard's own report.
+ */
+async function assertOnFreshHome(
+  assert: typeof assertDsh,
+  executable: string,
+  signal: AbortSignal,
+): Promise<GuardReport> {
+  let dshHome: string;
+  try {
+    dshHome = mkdtempSync(join(tmpdir(), "mstar-dsh-assert-"));
+  } catch (cause) {
+    return redactReport({
+      ok: false,
+      version: null,
+      profiles: [],
+      violations: [launchFailure(`validation home unavailable: ${reason(cause)}`)],
+    });
+  }
+
+  const report = await assertOrFailure(assert, { executable, node: process.execPath, dshHome }, signal);
+  // Only a guard that retained nothing may dispose of the home this start created. Retained
+  // ownership or identity evidence is the operator's; the home joins the recovery paths and the
+  // verdict is unchanged.
+  if (report.retainHome === true || (report.recovery?.length ?? 0) > 0) {
+    const recovery = report.recovery ?? [];
+    return redactReport(recovery.includes(dshHome) ? report : { ...report, recovery: [...recovery, dshHome] });
+  }
+  try {
+    rmSync(dshHome, { recursive: true, force: true });
+  } catch (cause) {
+    // The removal failure is cleanup evidence beside the guard's own report, and the named route stays.
+    return redactReport({
+      ...report,
+      ok: false,
+      violations: [...report.violations, launchFailure(`validation home not removed: ${dshHome}: ${reason(cause)}`)],
+      cleanup: [...(report.cleanup ?? []), `validation home not removed: ${dshHome}: ${reason(cause)}`],
+    });
+  }
+  return redactReport(report);
+}
+
+/**
+ * The Hub process sequence: state directory, runtime validation, listener, shutdown. Every named
+ * failure prints one `hub: <CODE>: <reason>` line and calls `exit(1)`; the returned code mirrors it
+ * for an injected `exit` that returns (tests), while production exits inside it.
+ */
+export async function serveMain(options: ServeOptions): Promise<number> {
+  const env = options.env ?? process.env;
+  const exit = options.exit ?? ((code: number) => process.exit(code));
+  // Startup owns SIGINT/SIGTERM until the ready listener can: a signal aborts the active
+  // install/probe/guard tree through the shared supervisor instead of killing the process
+  // mid-mutation. Handlers are transferred to installShutdown only after readiness.
+  const startup = new AbortController();
+  const onSignal = (): void => startup.abort();
+  process.on("SIGINT", onSignal);
+  process.on("SIGTERM", onSignal);
+  const release = (): void => {
+    process.removeListener("SIGINT", onSignal);
+    process.removeListener("SIGTERM", onSignal);
+  };
+  const cancelled = (): boolean => startup.signal.aborted;
+  const fail = (line: string): number => {
+    release();
+    console.error(line);
+    exit(1);
+    return 1;
+  };
+  const refuse = (line: string, cleanup?: readonly string[], recovery?: readonly string[]): number => {
+    release();
+    console.error(line);
+    reportResidue("cleanup", cleanup);
+    reportResidue("recovery", recovery);
+    exit(1);
+    return 1;
+  };
+  const cancel = (cleanup?: readonly string[], recovery?: readonly string[]): number =>
+    refuse(`hub: ${STARTUP_CANCELLED}`, cleanup, recovery);
+
+  // 1–2: the one shared state directory; nothing else is created when it is invalid.
+  const state = resolveStateDir(env.MSTAR_HUB_STATE_DIR);
+  if (!state.ok) return fail(`hub: ${state.code}: ${state.message}`);
+  try {
+    ensureStateDir(state.dir);
+  } catch (cause) {
+    return fail(`hub: HUB_STATE_DIR_UNWRITABLE: ${reason(cause)}`);
+  }
+
+  let port: number;
+  try {
+    port = portFromEnv(env.MSTAR_HUB_PORT);
+  } catch (cause) {
+    return fail(`hub: ${reason(cause)}`);
+  }
+
+  // 3–5: production only; `pnpm dev` skips them and needs no MSTAR_DSH_HOME.
+  if (options.assertRuntime) {
+    const resolved = (options.resolveHome ?? resolveManagedHome)(env.MSTAR_DSH_HOME, state.dir);
+    if (!resolved.ok) return fail(`hub: ${resolved.message}`);
+
+    let home: ManagedHome;
+    try {
+      home = (options.openHome ?? openManagedHome)(resolved);
+    } catch (cause) {
+      return refuse(`hub: ${reason(cause)}`, cause instanceof ManagedHomeError ? cause.cleanup : undefined);
+    }
+    // Marker residue from opening the home exists whichever way the rest of preflight goes.
+    reportResidue("cleanup", home.cleanup);
+
+    // 4: a published runtime may already exist; the install is idempotent. Nothing after this step
+    // needs the descriptor, so it is released before the result is reported or the listener starts.
+    let installed: InstallResult;
+    try {
+      installed = await (options.install ?? ensureInstalled)(home, { signal: startup.signal });
+    } finally {
+      closeHome(home);
+    }
+    // A signal that landed during preflight ends the start as a cancellation, after the installer
+    // joined its tree and the home descriptor was released.
+    if (cancelled() || (!installed.ok && installed.code === "DSH_INSTALL_CANCELLED")) {
+      return installed.ok ? cancel(installed.cleanup) : cancel(installed.cleanup, installed.recovery);
+    }
+    if (!installed.ok) {
+      return refuse(`hub: ${installed.message}`, installed.cleanup, installed.recovery);
+    }
+    // A usable runtime keeps its result; what its owners could not remove is still reported.
+    reportResidue("cleanup", installed.cleanup);
+
+    // 5: a fresh isolated home per start, never the managed one. Cleanup finishes before any exit,
+    // because production's `process.exit` would not come back through a `finally`.
+    const report = await assertOnFreshHome(options.assert ?? assertDsh, installed.runtime.executable, startup.signal);
+    if (cancelled() || report.violations.some((violation) => violation.kind === "launch" && violation.code === "CANCELLED")) {
+      // The cancellation is primary; whatever the guard retained or could not remove is rendered
+      // beside it, including a validation home this start could not delete.
+      return cancel(report.cleanup, report.recovery);
+    }
+    if (!report.ok) {
+      const count = report.violations.length;
+      console.error(`hub: DSH_ASSERT_FAILED: ${count} violation${count === 1 ? "" : "s"}`);
+      for (const violation of report.violations) console.error(violationLine(violation));
+      reportResidue("cleanup", report.cleanup);
+      reportResidue("recovery", report.recovery);
+      // A returning exit seam must not leave startup handlers behind in the process.
+      release();
+      exit(1);
+      return 1;
+    }
+    // A usable runtime keeps its verdict; what the guard retained is still reported.
+    reportResidue("cleanup", report.cleanup);
+    reportResidue("recovery", report.recovery);
+  }
+
+  // 6–8: the listener publishes its token only after the bind; `startListener` prints the ready line.
+  let hub: RunningHub;
+  try {
+    hub = await (options.start ?? startListener)(state, port, { signal: startup.signal });
+  } catch (cause) {
+    // A cancelled bind closed its own lease DB, listener and unpublished token before refusing.
+    return cancelled() ? cancel() : fail(`hub: ${reason(cause)}`);
+  }
+  // The listener is ready: hand ownership over without an await in between, so no signal can slip
+  // into the gap between the two handler sets.
+  release();
+  installShutdown(hub.server, hub.db, exit);
+  return 0;
+}

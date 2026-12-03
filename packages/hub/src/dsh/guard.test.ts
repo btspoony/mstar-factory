@@ -1,5 +1,5 @@
 import { spawn, type ChildProcess } from "node:child_process";
-import { randomBytes } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync, type Stats } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, parse } from "node:path";
@@ -518,10 +518,12 @@ describe("assertDsh", () => {
         copied = existsSync(join(home, "profiles", "factory-console", "package.json"));
         rmSync(home, { recursive: true, force: true });
         mkdirSync(home);
+        writeFileSync(join(home, "replacement.txt"), "not the approved home\n");
       },
     });
 
     expect(copied).toBe(true);
+    expect(report.ok).toBe(false);
     expect(report.violations).toEqual([
       {
         kind: "launch",
@@ -531,8 +533,13 @@ describe("assertDsh", () => {
         message: expect.stringContaining("HOME_CHANGED"),
       },
     ]);
-    // The replacement target received nothing.
-    expect(readdirSync(home)).toEqual([]);
+    // The caller's own identity check carries the veto: no enclosing disposer may delete the
+    // replacement it just refused.
+    expect(report.retainHome).toBe(true);
+    expect(report.cleanup).toEqual([expect.stringContaining("HOME_CHANGED")]);
+    // The replacement target received nothing, and its own contents are preserved.
+    expect(readdirSync(home)).toEqual(["replacement.txt"]);
+    expect(readFileSync(join(home, "replacement.txt"), "utf8")).toBe("not the approved home\n");
   });
 
   it("refuses a console copy after the approved home is replaced", async () => {
@@ -1179,6 +1186,262 @@ describe("production run", () => {
     expect(await awaitTreeGone(Number(readFileSync(pidFile, "utf8")))).toBe("gone");
   });
 
+  it("reports a reclaimed same-group survivor instead of approving the output", async () => {
+    const home = directory("dsh-run-");
+    const executable = join(home, "child.js");
+    const pidFile = join(home, "sleeper.pid");
+    writeFileSync(
+      executable,
+      `
+const { spawn } = require("node:child_process");
+const { writeFileSync } = require("node:fs");
+const sleeper = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
+sleeper.unref();
+writeFileSync(${JSON.stringify(pidFile)}, String(sleeper.pid));
+process.stdout.write(${JSON.stringify(DSH_PIN.version)});
+`,
+    );
+
+    const result = await productionRun({ executable, node: process.execPath, dshHome: home })("version", ["--version"]);
+    const sleeperPid = Number(readFileSync(pidFile, "utf8"));
+
+    expect(typeof result).toBe("object");
+    if (typeof result === "string") return;
+    expect(result.descendants).toBe("alive");
+    expect(await awaitDead(sleeperPid)).toBe(true);
+  });
+
+  it("cancels the version stage through the public assertDsh input and reaps its tree", async () => {
+    const home = directory("dsh-guard-cancel-");
+    const ready = join(home, "ready");
+    const executable = join(home, "bin.js");
+    writeFileSync(executable, `require("node:fs").writeFileSync(${JSON.stringify(ready)}, "1"); setInterval(() => {}, 1000);`);
+    const controller = new AbortController();
+
+    const pending = assertDsh(
+      { executable, dshHome: home, node: process.execPath },
+      { profiles: ["headless"], signal: controller.signal },
+    );
+    // Observed from the start: an early refusal is never mistaken for a child that has not started.
+    const settled = pending.then(
+      (value) => ({ ok: true as const, value }),
+      (error: unknown) => ({ ok: false as const, error }),
+    );
+    let settledEarly = false;
+    void settled.then(() => {
+      settledEarly = true;
+    });
+    // A real child is the behavior under test; wait for it to exist before cancelling mid-stage. The
+    // bound keeps a launch regression from scheduling timers after the runner gave up on this case.
+    let outcome: Awaited<typeof settled> | undefined;
+    try {
+      const deadline = Date.now() + 2_000;
+      while (!existsSync(ready)) {
+        if (settledEarly) {
+          const early = await settled;
+          throw new Error(
+            "the guard assertion settled before it launched a cancellable child",
+            early.ok ? undefined : { cause: early.error },
+          );
+        }
+        if (Date.now() >= deadline) throw new Error(`the guard launched no child within 2 s (marker ${ready})`);
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      controller.abort();
+    } finally {
+      // One cleanup owner for every exit from the readiness block: abort (idempotent) and join
+      // before any failure escapes, so nothing outlives a failed case.
+      controller.abort();
+      outcome = await settled;
+    }
+
+    expect(outcome?.ok).toBe(true);
+    if (outcome === undefined || !outcome.ok) return;
+    expect(outcome.value.ok).toBe(false);
+    expect(outcome.value.violations).toEqual([expect.objectContaining({ kind: "launch", stage: "version", code: "CANCELLED" })]);
+  });
+
+  it("stops after a cancelled dump and never materializes a later profile", async () => {
+    const calls: Call[] = [];
+    const materialized: string[] = [];
+    // The headless dump observes the cancel; the default profile order would run sdk and console next.
+    const run: RunDsh = async (stage, args) => {
+      calls.push({ stage, args });
+      if (stage === "version") return `${DSH_PIN.version}\n`;
+      throw new DshRunError("CANCELLED", "CANCELLED: the headless stage was cancelled", "alive");
+    };
+
+    const report = await assertDsh(target(), {
+      run,
+      materialize: async (home) => {
+        materialized.push(home.identity.path);
+      },
+    });
+
+    expect(report.ok).toBe(false);
+    // The cancelled stage keeps its profile and its reclaimed survivor; no later profile ran.
+    expect(report.profiles).toEqual([{ id: "headless", ok: false }]);
+    expect(report.violations).toEqual([
+      { kind: "launch", stage: "dump", code: "CANCELLED", profile: "headless", message: expect.stringContaining("cancelled") },
+      { kind: "launch", stage: "dump", code: "DESCENDANTS_ALIVE", profile: "headless", message: expect.stringContaining("alive") },
+    ]);
+    expect(calls.map((call) => call.stage)).toEqual(["version", "dump"]);
+    expect(materialized).toEqual([]);
+  });
+
+  it("does not materialize the console profile when the signal aborts before it", async () => {
+    const controller = new AbortController();
+    const materialized: string[] = [];
+    const calls: Call[] = [];
+    const run: RunDsh = async (stage, args) => {
+      calls.push({ stage, args });
+      if (stage === "version") return `${DSH_PIN.version}\n`;
+      // The operator cancels between two profiles; the next one must not start a child or a copy.
+      controller.abort();
+      return JSON.stringify(committedTree("headless"));
+    };
+
+    const report = await assertDsh(target(), {
+      profiles: ["headless", "console"],
+      run,
+      signal: controller.signal,
+      materialize: async (home) => {
+        materialized.push(home.identity.path);
+      },
+    });
+
+    expect(report.ok).toBe(false);
+    expect(report.profiles).toEqual([
+      { id: "headless", ok: true },
+      { id: "console", ok: false },
+    ]);
+    expect(report.violations).toEqual([
+      { kind: "launch", stage: "dump", code: "CANCELLED", profile: "console", message: expect.stringContaining("before it started") },
+    ]);
+    expect(calls.map((call) => call.stage)).toEqual(["version", "dump"]);
+    expect(materialized).toEqual([]);
+  });
+
+  it("retains materializer cleanup and recovery evidence beside the refused profile", async () => {
+    const retained = new snapshot.TargetInvalidError("TARGET_INVALID: HOME_BUSY: a foreign lock is present", {
+      cleanup: ["/home/.guard-materialize.lock.foreign: retained"],
+      recovery: ["/home: the materializer was not confirmed reaped"],
+    });
+    const run: RunDsh = async (stage) => (stage === "version" ? `${DSH_PIN.version}\n` : JSON.stringify(committedTree("headless")));
+
+    const report = await assertDsh(target(), {
+      profiles: ["headless", "console"],
+      run,
+      materialize: async () => {
+        throw retained;
+      },
+    });
+
+    expect(report.ok).toBe(false);
+    // The refusal stays the profile's violation; the retained evidence rides beside it.
+    expect(report.violations).toEqual([
+      expect.objectContaining({ kind: "launch", stage: "dump", code: "TARGET_INVALID", profile: "console" }),
+    ]);
+    expect(report.cleanup).toEqual(["/home/.guard-materialize.lock.foreign: retained"]);
+    expect(report.recovery).toEqual(["/home: the materializer was not confirmed reaped"]);
+  });
+
+  it("keeps the cancelled classification while retaining the materializer's recovery evidence", async () => {
+    const controller = new AbortController();
+    const retained = new snapshot.TargetInvalidError("TARGET_INVALID: CANCELLED: the console materialization was cancelled", {
+      recovery: ["/home: the materializer was not confirmed reaped"],
+    });
+
+    const report = await assertDsh(target(), {
+      profiles: ["console"],
+      signal: controller.signal,
+      run: async (stage) => {
+        if (stage === "version") return `${DSH_PIN.version}\n`;
+        throw new Error("no dump may run after a cancelled materialization");
+      },
+      materialize: async () => {
+        controller.abort();
+        throw retained;
+      },
+    });
+
+    expect(report.ok).toBe(false);
+    expect(report.violations).toEqual([expect.objectContaining({ kind: "launch", stage: "dump", code: "CANCELLED", profile: "console" })]);
+    expect(report.recovery).toEqual(["/home: the materializer was not confirmed reaped"]);
+  });
+
+  it("keeps the materializer's recovery veto through a failed descriptor close", async () => {
+    const retained = new snapshot.TargetInvalidError("TARGET_INVALID: CANCELLED: the console materialization was cancelled", {
+      recovery: ["/home: the materializer was not confirmed reaped"],
+      retainHome: true,
+    });
+    const report = await assertDsh(target(), {
+      profiles: ["console"],
+      run: async (stage) => {
+        if (stage === "version") return `${DSH_PIN.version}\n`;
+        throw new Error("no dump may run after a cancelled materialization");
+      },
+      // The supported non-EBADF close path: the descriptor refuses to close after the report is made.
+      open: (approved) => {
+        const handle = snapshot.openHome(approved);
+        return {
+          ...handle,
+          close: () => {
+            handle.close();
+            throw Object.assign(new Error("EIO: close failed"), { code: "EIO" });
+          },
+        };
+      },
+      materialize: async () => {
+        throw retained;
+      },
+    });
+
+    expect(report.ok).toBe(false);
+    // The determined report survives: the refusal, the recovery path and the retention veto.
+    expect(report.violations).toEqual([
+      expect.objectContaining({ kind: "launch", stage: "dump", code: "TARGET_INVALID", profile: "console" }),
+      expect.objectContaining({ kind: "launch", stage: "dump", code: "HOME_CLOSE_FAILED" }),
+    ]);
+    expect(report.recovery).toEqual(["/home: the materializer was not confirmed reaped"]);
+    expect(report.retainHome).toBe(true);
+    // The close failure is secondary evidence, redacted and named beside the primary outcome.
+    expect(report.cleanup).toEqual([expect.stringContaining("held descriptor")]);
+  });
+
+  it("reports a descriptor-close failure as a named failure, never a pass", async () => {
+    const report = await assertDsh(target(), {
+      profiles: ["headless"],
+      run: async (stage) => (stage === "version" ? `${DSH_PIN.version}\n` : JSON.stringify(committedTree("headless"))),
+      open: (approved) => {
+        const handle = snapshot.openHome(approved);
+        return {
+          ...handle,
+          close: () => {
+            handle.close();
+            throw Object.assign(new Error("EIO: close failed"), { code: "EIO" });
+          },
+        };
+      },
+    });
+
+    expect(report.ok).toBe(false);
+    expect(report.violations).toEqual([expect.objectContaining({ kind: "launch", stage: "dump", code: "HOME_CLOSE_FAILED" })]);
+    expect(report.cleanup).toEqual([expect.stringContaining("held descriptor")]);
+    // No retention was reported, so the caller keeps its own disposal authority.
+    expect(report.retainHome).toBeUndefined();
+  });
+
+  it("refuses an already-aborted stage before it spawns", async () => {
+    const marker = join(directory("dsh-run-abort-"), "spawned");
+    const target = script(`require("node:fs").writeFileSync(${JSON.stringify(marker)}, "1");`);
+
+    const error = await rejection(productionRun(target, { version: 100, dump: 100 }, AbortSignal.abort())("version", ["--version"]));
+
+    expect(runError(error).code).toBe("CANCELLED");
+    expect(existsSync(marker)).toBe(false);
+  });
+
   it("reports a nonzero exit with the child's stderr", async () => {
     const error = await rejection(productionRun(script('process.stderr.write("boom"); process.exit(3);'))("version", ["--version"]));
 
@@ -1326,7 +1589,7 @@ function startMaterializer(approved: snapshot.HomeIdentity, hook: string): Mater
       String(approved.ino),
       approved.path,
     ],
-    { cwd: approved.path, env: { NODE_ENV: "test", MSTAR_MATERIALIZE_HOOK: hook }, stdio: ["ignore", "ignore", "pipe"] },
+    { cwd: approved.path, env: { NODE_ENV: "test", MSTAR_MATERIALIZE_HOOK: hook, MSTAR_MATERIALIZE_OWNER: randomUUID() }, stdio: ["ignore", "ignore", "pipe"] },
   );
   let stderr = "";
   child.stderr.on("data", (chunk: Buffer) => {

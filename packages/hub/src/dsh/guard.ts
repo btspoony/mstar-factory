@@ -3,7 +3,7 @@ import { isAbsolute, join, parse, sep } from "node:path";
 import { compareSnapshot } from "./compare.ts";
 import { checkContract, contractsFor } from "./contract.ts";
 import { DSH_PIN, PROFILE_IDS, type DshTarget, type ProfileId, type RunDsh } from "./pin.ts";
-import { collectTree, launchTree, OUTPUT_LIMIT_BYTES } from "./process.ts";
+import { collectTree, isAborted, launchTree, OUTPUT_LIMIT_BYTES, type TreeChild } from "./process.ts";
 import { redact, redactPathValue } from "./redact.ts";
 import {
   accountHome,
@@ -14,7 +14,7 @@ import {
   openHome,
   SnapshotGenerationError,
   TargetInvalidError,
-  verifyHomePath,
+  verifyRetainedHomePath,
   type HomeHandle,
   type HomeIdentity,
   type SnapshotGeneration,
@@ -25,11 +25,13 @@ export type { DshTarget, RunDsh } from "./pin.ts";
 
 export type LaunchCode =
   | "EXECUTABLE_MISSING"
+  | "CANCELLED"
   | "TIMEOUT"
   | "EXIT_NONZERO"
   | "BAD_OUTPUT"
   | "TARGET_INVALID"
   | "DESCENDANTS_ALIVE"
+  | "HOME_CLOSE_FAILED"
   | "ASSERT_FAILED";
 
 export type GuardViolation =
@@ -50,15 +52,23 @@ export interface GuardReport {
   readonly version: string | null;
   readonly profiles: readonly { readonly id: ProfileId; readonly ok: boolean }[];
   readonly violations: readonly GuardViolation[];
+  /** Artifacts a guard-owned step could not remove; rendered beside the primary verdict. */
+  readonly cleanup?: readonly string[];
+  /** Paths retained because a writer was not confirmed gone; recovery evidence, never disposables. */
+  readonly recovery?: readonly string[];
+  /** Non-disposable evidence: a caller must not delete the enclosing home recursively. */
+  readonly retainHome?: boolean;
 }
 
 export interface GuardOptions {
   readonly profiles?: readonly ProfileId[];
   readonly run?: RunDsh;
+  /** Aborts the active stage: its tree is terminated, joined and reported as `CANCELLED`. */
+  readonly signal?: AbortSignal;
   /** Opens the approved directory; the seam a test uses to observe the handle lifetime. */
   readonly open?: (approved: HomeIdentity) => HomeHandle;
-  /** Runs the console materialization; the seam a test uses to interleave a path change. */
-  readonly materialize?: (home: HomeHandle) => Promise<void>;
+  /** Runs the console materialization; the seam a test uses to interleave a path change or a cancel. */
+  readonly materialize?: (home: HomeHandle, signal?: AbortSignal) => Promise<void>;
 }
 
 export interface RunTimeouts {
@@ -107,16 +117,33 @@ export function guardedEnv(dshHome: string): NodeJS.ProcessEnv {
  * The production `run`: one supervised child per stage. The deadline, the output bound and the exit
  * code each map to one `launch.code`; a group that outlives the stage is reported beside the result.
  */
-export function productionRun(target: DshTarget, timeouts: RunTimeouts = RUN_TIMEOUT_MS): RunDsh {
+export function productionRun(
+  target: DshTarget,
+  timeouts: RunTimeouts = RUN_TIMEOUT_MS,
+  signal?: AbortSignal,
+): RunDsh {
   const node = target.node ?? process.execPath;
   return async (stage, args) => {
-    const child = launchTree(node, [target.executable, ...args], {
-      env: guardedEnv(target.dshHome),
-      deadlineMs: timeouts[stage],
-    });
+    if (isAborted(signal)) throw new DshRunError("CANCELLED", `CANCELLED: the ${stage} stage was cancelled before it started`);
+    let child: TreeChild;
+    try {
+      child = launchTree(node, [target.executable, ...args], {
+        env: guardedEnv(target.dshHome),
+        deadlineMs: timeouts[stage],
+        ...(signal === undefined ? {} : { signal }),
+      });
+    } catch (error) {
+      // The signal can land between the pre-check and the spawn; that refusal is a cancellation.
+      if (isAborted(signal)) throw new DshRunError("CANCELLED", `CANCELLED: the ${stage} stage was cancelled`);
+      throw error;
+    }
     const collected = await collectTree(child, { stdoutBytes: OUTPUT_LIMIT_BYTES, stderrBytes: STDERR_LIMIT_BYTES });
 
-    const descendants = collected.descendants === "gone" ? undefined : collected.descendants;
+    // A group that outlived its leader stays reported even when the reclaim killed it.
+    const survivors = collected.descendantsBeforeReclaim !== "gone" ? collected.descendantsBeforeReclaim : collected.descendants;
+    const descendants = survivors === "gone" ? undefined : survivors;
+    // The operator's cancel outranks every stage verdict; the join already reaped the tree.
+    if (collected.aborted) throw new DshRunError("CANCELLED", `CANCELLED: the ${stage} stage was cancelled`, descendants);
     if (collected.stdoutOversized) throw new DshRunError("BAD_OUTPUT", "BAD_OUTPUT: output exceeded the 64 MiB bound", descendants);
     if (child.spawnError !== undefined) {
       const detail = redact(child.spawnError.message);
@@ -161,11 +188,35 @@ export async function assertDsh(target: DshTarget, options: GuardOptions = {}): 
   } catch (error) {
     return redactReport(failed([launchViolation("version", error)]));
   }
+  let report: GuardReport;
   try {
-    return await assertApproved(requested, checked.target, home, options);
-  } finally {
-    home.close();
+    report = await assertApproved(requested, checked.target, home, options);
+  } catch (error) {
+    // An unexpected throw is the primary outcome; a descriptor close is secondary to it either way.
+    try {
+      home.close();
+    } catch {
+      // Nothing to attach: the caller is already receiving the primary cause.
+    }
+    throw error;
   }
+  try {
+    home.close();
+  } catch (error) {
+    // Descriptor closure is secondary: the determined report and its retention veto survive, and the
+    // failure is still named — never a silent pass and never a replacement verdict.
+    const detail = `${home.identity.path} (held descriptor): ${error instanceof Error ? error.message : String(error)}`;
+    return redactReport({
+      ...report,
+      ok: false,
+      violations: [
+        ...report.violations,
+        { kind: "launch", stage: "dump", code: "HOME_CLOSE_FAILED", message: `TARGET_INVALID: HOME_CLOSE_FAILED: ${detail}` },
+      ],
+      cleanup: [...(report.cleanup ?? []), detail],
+    });
+  }
+  return report;
 }
 
 async function assertApproved(
@@ -185,8 +236,13 @@ async function assertApproved(
   if (baseline.length > 0) return redactReport(failed(baseline));
 
   const contracts = contractsFor(generation);
-  const run = options.run ?? productionRun(canonical);
+  const run = options.run ?? productionRun(canonical, RUN_TIMEOUT_MS, options.signal);
   const violations: GuardViolation[] = [];
+  // The materializer's retained evidence survives every verdict, including a cancellation that
+  // replaces its message with the operator-facing one.
+  const cleanup: string[] = [];
+  const recovery: string[] = [];
+  let retainHome = false;
   let version: string | null;
   let versionGroup: "alive" | "unverified" | undefined;
   try {
@@ -209,16 +265,37 @@ async function assertApproved(
   if (versionGroup !== undefined) violations.push(descendantsViolation("version", versionGroup));
 
   const profiles: { id: ProfileId; ok: boolean }[] = [];
+  // A cancellation observed at any handoff ends the guard: no later profile may start a child or a
+  // copy, and the cancelled stage keeps its own profile and descendant evidence.
+  const cancelledBefore = (id: ProfileId, detail: string): void => {
+    violations.push(launchViolation("dump", new DshRunError("CANCELLED", `CANCELLED: ${detail}`), id));
+    profiles.push({ id, ok: false });
+  };
   for (const id of requested) {
+    if (isAborted(options.signal)) {
+      cancelledBefore(id, `the ${id} profile was cancelled before it started`);
+      break;
+    }
     const before = violations.length;
     let descendants: "alive" | "unverified" | undefined;
     if (id === "console") {
       try {
-        await (options.materialize ?? materializeConsoleProfile)(home);
+        await (options.materialize ?? materializeConsoleProfile)(home, options.signal);
         // A seam can interleave a path change after the child bound the directory; the run refuses
-        // a name that no longer resolves to the approved inode instead of accepting the copy.
-        verifyHomePath(home.identity);
+        // a name that no longer resolves to the approved inode instead of accepting the copy, and the
+        // refusal carries the retention veto so no enclosing owner deletes the rejected name.
+        verifyRetainedHomePath(home.identity);
       } catch (error) {
+        // Whatever this run could not release or had to retain is reported beside the verdict.
+        if (error instanceof TargetInvalidError) {
+          cleanup.push(...(error.cleanup ?? []));
+          recovery.push(...(error.recovery ?? []));
+          if (error.retainHome === true) retainHome = true;
+        }
+        if (isAborted(options.signal)) {
+          cancelledBefore(id, `the ${id} profile was cancelled during materialization`);
+          break;
+        }
         // No dump ran, so this is a materialization failure of the target, never an unparsable dump.
         const failure =
           error instanceof TargetInvalidError
@@ -229,6 +306,7 @@ async function assertApproved(
         continue;
       }
     }
+    let cancelled = false;
     try {
       const result = await run("dump", dumpArgs(id));
       if (typeof result !== "string") descendants = result.descendants;
@@ -245,13 +323,33 @@ async function assertApproved(
       }
     } catch (error) {
       violations.push(launchViolation("dump", error, id));
-      if (error instanceof DshRunError) descendants = error.descendants;
+      if (error instanceof DshRunError) {
+        descendants = error.descendants;
+        cancelled = error.code === "CANCELLED";
+      }
     }
     // A group that outlived the stage is reported beside that stage's own result, success or not.
     if (descendants !== undefined) violations.push(descendantsViolation("dump", descendants, id));
     profiles.push({ id, ok: violations.length === before });
+    if (cancelled) break;
   }
-  return redactReport({ ok: violations.length === 0, version, profiles, violations });
+  return redactReport(withDiagnostics({ ok: violations.length === 0, version, profiles, violations }, cleanup, recovery, retainHome));
+}
+
+/** Attaches retained cleanup/recovery evidence without changing the report's verdict. */
+function withDiagnostics(
+  report: GuardReport,
+  cleanup: readonly string[],
+  recovery: readonly string[],
+  retainHome: boolean,
+): GuardReport {
+  return {
+    ...report,
+    ...(cleanup.length === 0 ? {} : { cleanup }),
+    ...(recovery.length === 0 ? {} : { recovery }),
+    // Recovery paths are themselves non-disposable evidence, so either fact withdraws the veto.
+    ...(retainHome || recovery.length > 0 ? { retainHome: true } : {}),
+  };
 }
 
 /**
@@ -289,6 +387,9 @@ export function redactReport(report: GuardReport): GuardReport {
           return { kind: "snapshot_pin", expected: redact(violation.expected), found: redact(violation.found) };
       }
     }),
+    ...(report.cleanup === undefined ? {} : { cleanup: report.cleanup.map(redact) }),
+    ...(report.recovery === undefined ? {} : { recovery: report.recovery.map(redact) }),
+    ...(report.retainHome === true ? { retainHome: true } : {}),
   };
 }
 

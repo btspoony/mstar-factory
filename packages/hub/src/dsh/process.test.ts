@@ -1,7 +1,9 @@
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawn } from "node:child_process";
+import { getEventListeners } from "node:events";
+import { PassThrough } from "node:stream";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { awaitExit, awaitTreeGone, collectTree, launchTree, shutdownFailure, terminateTree, treeState, type TreeChild } from "./process.ts";
 
@@ -197,6 +199,85 @@ setInterval(() => {}, 1000);
     expect(await awaitDead(descendantPid)).toBe(true);
   });
 
+  it("terminates the tree on abort and releases its listener after collection", async () => {
+    const dir = directory("dsh-tree-");
+    const leader = script(dir, "leader.cjs", "setInterval(() => {}, 1000);");
+    const controller = new AbortController();
+    const child = launchTree(process.execPath, [leader], { deadlineMs: 60_000, signal: controller.signal });
+    tracked.push(child.pid);
+
+    const pending = collectTree(child, { stdoutBytes: 1_024, stderrBytes: 1_024 });
+    expect(getEventListeners(controller.signal, "abort")).toHaveLength(1);
+    controller.abort();
+    const collected = await pending;
+
+    expect(collected.aborted).toBe(true);
+    expect(await awaitTreeGone(child.pid)).toBe("gone");
+    expect(getEventListeners(controller.signal, "abort")).toHaveLength(0);
+  });
+
+  it("refuses a pre-aborted signal before spawning anything", async () => {
+    const dir = directory("dsh-tree-");
+    const marker = join(dir, "spawned");
+    const leader = script(dir, "leader.cjs", `require("node:fs").writeFileSync(${JSON.stringify(marker)}, "1");`);
+
+    expect(() => launchTree(process.execPath, [leader], { deadlineMs: 60_000, signal: AbortSignal.abort() })).toThrow(
+      "the launch signal was already aborted",
+    );
+    expect(existsSync(marker)).toBe(false);
+  });
+
+  it("terminates a live group when aborted after the leader exited but before collection finishes", async () => {
+    const dir = directory("dsh-tree-");
+    const pidFile = join(dir, "descendant.pid");
+    const leader = script(
+      dir,
+      "leader.cjs",
+      `
+const { spawn } = require("node:child_process");
+const { writeFileSync } = require("node:fs");
+const descendant = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
+descendant.unref();
+writeFileSync(process.argv[2], String(descendant.pid));
+process.stdout.write("leader-done");
+`,
+    );
+    const controller = new AbortController();
+    const child = launchTree(process.execPath, [leader, pidFile], { deadlineMs: 60_000, signal: controller.signal });
+    const descendantPid = await recorded(pidFile);
+    tracked.push(descendantPid);
+
+    const pending = collectTree(child, { stdoutBytes: 1_024, stderrBytes: 1_024 });
+    await child.exited;
+    expect(treeState(child.pid)).toBe("alive");
+    controller.abort();
+    const collected = await pending;
+
+    expect(collected.aborted).toBe(true);
+    expect(await awaitTreeGone(child.pid)).toBe("gone");
+    expect(await awaitDead(descendantPid)).toBe(true);
+    expect(getEventListeners(controller.signal, "abort")).toHaveLength(0);
+  });
+
+  it("retries a transient unverified sample until the group is gone", async () => {
+    let samples = 0;
+    const kill = (): true => {
+      samples += 1;
+      throw Object.assign(new Error(samples < 3 ? "EPERM" : "ESRCH"), { code: samples < 3 ? "EPERM" : "ESRCH" });
+    };
+
+    expect(await awaitTreeGone(4242, { kill, timeoutMs: 2_000, pollMs: 5 })).toBe("gone");
+    expect(samples).toBe(3);
+  });
+
+  it("fails closed when the group stays unverified until the bound", async () => {
+    const kill = (): true => {
+      throw Object.assign(new Error("EPERM"), { code: "EPERM" });
+    };
+
+    expect(await awaitTreeGone(4242, { kill, timeoutMs: 30, pollMs: 5 })).toBe("unverified");
+  });
+
   it("uses taskkill /T /F and never a negative pid on win32", async () => {
     const commands: string[][] = [];
     const kills: number[] = [];
@@ -330,6 +411,128 @@ describe("collectTree", () => {
     expect(collected.descendants).toBe("gone");
   });
 
+  it("keeps the pre-reclaim state when a same-group sleeper outlives its leader, and reaps it", async () => {
+    const dir = directory("dsh-collect-");
+    const pidFile = join(dir, "sleeper.pid");
+    const childScript = script(
+      dir,
+      "child.cjs",
+      `
+const { spawn } = require("node:child_process");
+const { writeFileSync } = require("node:fs");
+const sleeper = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
+sleeper.unref();
+writeFileSync(process.argv[2], String(sleeper.pid));
+process.stdout.write("done");
+`,
+    );
+    const child = launchTree(process.execPath, [childScript, pidFile], { deadlineMs: 60_000 });
+    const collecting = collectTree(child, { stdoutBytes: 1_024, stderrBytes: 1_024 });
+    const sleeperPid = await recorded(pidFile);
+    tracked.push(sleeperPid);
+
+    const collected = await collecting;
+
+    expect(collected.stdout).toBe("done");
+    expect(collected.descendantsBeforeReclaim).toBe("alive");
+    expect(collected.descendants).toBe("gone");
+    expect(treeState(child.pid)).toBe("gone");
+    expect(await awaitDead(sleeperPid)).toBe(true);
+  });
+
+  it("keeps a finite-lived descendant from the leader exit snapshot", async () => {
+    const dir = directory("dsh-collect-");
+    const pidFile = join(dir, "finite.pid");
+    const childScript = script(
+      dir,
+      "child.cjs",
+      `
+const { spawn } = require("node:child_process");
+const { writeFileSync } = require("node:fs");
+const descendant = spawn(process.execPath, ["-e", "setTimeout(() => {}, 300)"], { stdio: "ignore" });
+descendant.unref();
+writeFileSync(process.argv[2], String(descendant.pid));
+`,
+    );
+    const child = launchTree(process.execPath, [childScript, pidFile], { deadlineMs: 60_000 });
+    const collecting = collectTree(child, { stdoutBytes: 1_024, stderrBytes: 1_024 });
+    const descendantPid = await recorded(pidFile);
+    tracked.push(descendantPid);
+
+    const collected = await collecting;
+
+    // The old sample after the group poll would wait this descendant out and record `gone`.
+    expect(collected.descendantsBeforeReclaim).toBe("alive");
+    expect(collected.descendants).toBe("gone");
+    expect(await awaitDead(descendantPid)).toBe(true);
+  });
+
+  it("keeps an inherited-pipe descendant from the leader exit snapshot", async () => {
+    const dir = directory("dsh-collect-");
+    const pidFile = join(dir, "holder.pid");
+    const childScript = script(
+      dir,
+      "child.cjs",
+      `
+const { spawn } = require("node:child_process");
+const { writeFileSync } = require("node:fs");
+const holder = spawn(process.execPath, ["-e", "setTimeout(() => {}, 300)"], { stdio: "inherit" });
+holder.unref();
+writeFileSync(process.argv[2], String(holder.pid));
+`,
+    );
+    const child = launchTree(process.execPath, [childScript, pidFile], { deadlineMs: 60_000 });
+    const collecting = collectTree(child, { stdoutBytes: 1_024, stderrBytes: 1_024 });
+    const holderPid = await recorded(pidFile);
+    tracked.push(holderPid);
+
+    const collected = await collecting;
+
+    // `exited` settles only after this holder closes the inherited pipes; a later sample loses it.
+    expect(collected.descendantsBeforeReclaim).toBe("alive");
+    expect(collected.descendants).toBe("gone");
+    expect(await awaitDead(holderPid)).toBe(true);
+  });
+
+  it("does not signal a group already confirmed gone after a leader-exit survivor", async () => {
+    const signals: string[] = [];
+    const kill = vi.spyOn(process, "kill").mockImplementation(((pid: number, signal?: string | number) => {
+      if (signal === 0) {
+        const error: NodeJS.ErrnoException = new Error("ESRCH");
+        error.code = "ESRCH";
+        throw error;
+      }
+      signals.push(`${pid}:${String(signal)}`);
+      return true;
+    }) as typeof process.kill);
+    try {
+      const child: TreeChild = {
+        pid: 999_999,
+        stdout: new PassThrough(),
+        stderr: new PassThrough(),
+        stdin: null,
+        exited: Promise.resolve({ code: 0, signal: null }),
+        deadline: { expired: false },
+        spawnError: undefined,
+        descendantsAtLeaderExit: "alive",
+        outputForced: false,
+        exitedObserved: false,
+        aborted: false,
+        terminate: () => undefined,
+        forceClose: () => undefined,
+      };
+
+      const collected = await collectTree(child, { stdoutBytes: 1_024, stderrBytes: 1_024 });
+
+      // The historical survivor is kept for classification, but the confirmed-gone group is not signalled.
+      expect(collected.descendantsBeforeReclaim).toBe("alive");
+      expect(collected.descendants).toBe("gone");
+      expect(signals).toEqual([]);
+    } finally {
+      kill.mockRestore();
+    }
+  });
+
   it("terminates the tree when stdout crosses its bound", async () => {
     const dir = directory("dsh-collect-");
     const childScript = script(dir, "child.cjs", 'process.stdout.write("x".repeat(4_096)); setInterval(() => {}, 1000);');
@@ -344,7 +547,7 @@ describe("collectTree", () => {
 
   it.each(["overrun", "reclaim"] as const)("uses launch termination seams for %s", async (path) => {
     const commands: string[][] = [];
-    const injectedKills: number[] = [];
+    const injectedSignals: Array<NodeJS.Signals | 0> = [];
     const hostKills: Array<string | number | undefined> = [];
     const hostKill = vi.spyOn(process, "kill").mockImplementation((_pid, signal) => {
       hostKills.push(signal);
@@ -355,8 +558,8 @@ describe("collectTree", () => {
       const child = launchTree(process.execPath, ["-e", 'process.stdout.write("output");'], {
         deadlineMs: 60_000,
         platform: "win32",
-        kill: (pid) => {
-          injectedKills.push(pid);
+        kill: (_pid, signal) => {
+          injectedSignals.push(signal);
           return true;
         },
         taskkill: (args) => commands.push([...args]),
@@ -367,7 +570,7 @@ describe("collectTree", () => {
       expect(collected.stdoutOversized).toBe(path === "overrun");
       expect(collected.descendants).toBe("gone");
       expect(commands).toEqual([["/PID", String(child.pid), "/T", "/F"]]);
-      expect(injectedKills).toEqual([]);
+      expect(injectedSignals.every((signal) => signal === 0)).toBe(true);
       expect(hostKills.every((signal) => signal === 0)).toBe(true);
     } finally {
       hostKill.mockRestore();
