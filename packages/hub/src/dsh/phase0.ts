@@ -31,8 +31,9 @@ import { basename, dirname, isAbsolute, join } from "node:path";
 import { createInterface } from "node:readline";
 import { compareSnapshot, rowsOf } from "./compare.ts";
 import { baselineViolations } from "./guard.ts";
+import { STANDING_END, checkLayout, composeFirstInput, type LayoutCheck, type LayoutFinding } from "./layout.ts";
 import { DSH_PIN, PROFILE_IDS, satisfiesNodeRange, type ProfileId } from "./pin.ts";
-import { awaitExit, awaitTreeGone, launchTree, OUTPUT_LIMIT_BYTES, shutdownFailure, terminateTree, treeState, type TreeChild, type TreeExit } from "./process.ts";
+import { awaitExit, awaitTreeGone, collectTree, launchTree, OUTPUT_LIMIT_BYTES, shutdownFailure, terminateTree, treeState, type TreeChild, type TreeExit } from "./process.ts";
 import { CREDENTIAL_SHAPES, redact } from "./redact.ts";
 import {
   accountHome,
@@ -65,10 +66,71 @@ import {
 import { normalizeDump, serializeTree, type NormalizedTree } from "./yaml.ts";
 
 
-const TESTS = [1, 2, 3, 4, 5, 6, 7] as const;
+const TESTS = [1, 2, 3, 4, 5, 6, 7, 8] as const;
 /** The Node prerequisite probe has no reason to outlive 5 s. */
 const NODE_PROBE_MS = 5_000;
 type TestId = (typeof TESTS)[number];
+
+/**
+ * The frozen baseline both foreman surfaces replay: a standing part, the standing marker, then the
+ * timeline tail. Fixed literals, about 2 KiB, so a real prompt prefix is what must-test 8 judges.
+ */
+const STANDING = `You are the factory foreman.
+Standing rule 01: admitted history is never replaced inside an episode; dsh's condensation rows stay closed.
+Standing rule 02: the frozen baseline is the first bytes of every first input; no request precedes it.
+Standing rule 03: one profile writes one standing prefix; a second episode must not rewrite it.
+Standing rule 04: the timeline tail follows the standing marker and changes only with admitted history.
+Standing rule 05: the turn's own input follows the baseline marker; it never enters the standing prefix.
+Standing rule 06: no shell, filesystem write, subagent dispatch or workflow control is enabled here.
+Standing rule 07: the same five profile rows stay closed on both foreman surfaces.
+Standing rule 08: the persona prefix is one literal; a template variable is refused by the guard.
+Standing rule 09: evidence names are owned by Phase 0; an unrelated entry is preserved, never read.
+Standing rule 10: every child runs in its own process group and is reclaimed before the report.
+Standing rule 11: the mock provider answers only this procedure; no live route is configured.
+Standing rule 12: a stop is written beside its evidence; no earlier go can look current.`;
+
+const TIMELINE_TAIL = `timeline: the factory foreman has admitted one task and no tool results.
+timeline: task state - the request layout is recorded, never a cache hit.
+timeline: episode state - the baseline above was frozen before this turn.
+timeline: notepad state - the operator's sequence counter follows the admitted turns.
+timeline: route state - the mock completion route is local to Phase 0.
+timeline: profile state - the foreman overlay closed the condensation rows.
+timeline: evidence state - smoke-requests.jsonl carries every completion body.
+timeline: judgement state - layout-result.txt carries one line per exercised check.
+timeline: session state - one SDK session carries two prompts; each headless wake is its own.`;
+
+const BASELINE = `${STANDING}${STANDING_END}${TIMELINE_TAIL}`;
+
+const SDK_TURN = "ping";
+const HEADLESS_TURNS = ["headless wake one", "headless wake two"] as const;
+
+const EPISODES = ["sdk", "headless-1", "headless-2"] as const;
+type EpisodeLabel = (typeof EPISODES)[number];
+
+/** One cap per recorded body: a runaway request is evidence too, marked rather than kept whole. */
+const REQUEST_BODY_LIMIT_BYTES = 256 * 1024;
+
+interface RecordedRequest {
+  readonly episode: EpisodeLabel;
+  readonly index: number;
+  readonly path: string;
+  readonly truncated: boolean;
+  readonly body: string;
+}
+
+/** Every completion request the mock answered, in arrival order, tagged by its episode. */
+const requests: RecordedRequest[] = [];
+let recordingEpisode: EpisodeLabel = "sdk";
+
+/** The checks one surface can exercise; a one-shot has no within-episode later request. */
+const LAYOUT_CHECKS: readonly LayoutCheck[] = [
+  "first-step-order",
+  "within-episode-prefix",
+  "cross-episode-prefix",
+  "system-prompt-constant",
+];
+const SDK_CHECKS: readonly LayoutCheck[] = ["first-step-order", "within-episode-prefix"];
+const HEADLESS_CHECKS: readonly LayoutCheck[] = ["first-step-order", "cross-episode-prefix", "system-prompt-constant"];
 
 /** Layer 1 of the no-shell boundary: no enabled row may match these. */
 const L3_TOOL_IDS = [
@@ -579,15 +641,44 @@ function scanEvidence(dir: string): HomeScan {
   return { credentialShaped, unverifiable };
 }
 
-async function sdkTurnSmoke(runRoot: string): Promise<string | null> {
+interface MockProvider {
+  readonly port: number;
+  readonly close: () => Promise<void>;
+}
+
+/** Starts the one mock provider this run uses; every completion body is recorded before it is answered. */
+function startMockProvider(): Promise<MockProvider> {
   const server = createServer((request, response) => {
-    request.resume();
-    request.on("end", () => {
-      if (request.url?.endsWith("/models")) {
+    if (request.url?.endsWith("/models")) {
+      request.resume();
+      request.on("end", () => {
         response.writeHead(200, { "content-type": "application/json" });
         response.end(JSON.stringify({ object: "list", data: [{ id: "mock-model", object: "model" }] }));
+      });
+      return;
+    }
+    const chunks: Buffer[] = [];
+    let bytes = 0;
+    let truncated = false;
+    request.on("data", (chunk: Buffer) => {
+      if (bytes >= REQUEST_BODY_LIMIT_BYTES) {
+        truncated = true;
         return;
       }
+      const kept = chunk.subarray(0, REQUEST_BODY_LIMIT_BYTES - bytes);
+      chunks.push(kept);
+      bytes += kept.length;
+      if (kept.length < chunk.length) truncated = true;
+    });
+    request.on("end", () => {
+      const episode = recordingEpisode;
+      requests.push({
+        episode,
+        index: requests.filter((entry) => entry.episode === episode).length,
+        path: request.url ?? "",
+        truncated,
+        body: Buffer.concat(chunks).toString("utf8"),
+      });
       response.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache" });
       const chunk = (delta: object, finish: string | null): string =>
         `data: ${JSON.stringify({
@@ -602,12 +693,30 @@ async function sdkTurnSmoke(runRoot: string): Promise<string | null> {
       response.end("data: [DONE]\n\n");
     });
   });
-  const listening = defer<void>();
-  server.listen(0, "127.0.0.1", listening.resolve);
-  await listening.promise;
-  const address = server.address();
-  if (address === null || typeof address === "string") throw new Error("phase0: mock provider did not bind a port");
+  const listening = defer<MockProvider>();
+  server.once("error", listening.reject);
+  server.listen(0, "127.0.0.1", () => {
+    server.off("error", listening.reject);
+    const address = server.address();
+    if (address === null || typeof address === "string") {
+      listening.reject(new Error("phase0: mock provider did not bind a port"));
+      return;
+    }
+    listening.resolve({
+      port: address.port,
+      close: () => {
+        const closing = defer<void>();
+        server.close(() => closing.resolve());
+        server.closeAllConnections();
+        return closing.promise;
+      },
+    });
+  });
+  return listening.promise;
+}
 
+/** The two-turn SDK smoke; its request bodies are the SDK half of must-test 8. */
+async function sdkTurnSmoke(runRoot: string, port: number): Promise<string | null> {
   const basePatch = PROFILE_PATCHES["sdk"];
   if (basePatch === null) throw new Error("phase0: the sdk profile has no patch");
   const patchFile = join(runRoot, "sdk-mock.yml");
@@ -622,7 +731,7 @@ async function sdkTurnSmoke(runRoot: string): Promise<string | null> {
       mock:
         api: openai-completions
         apiKeyEnv: PATH
-        baseURL: http://127.0.0.1:${address.port}/v1
+        baseURL: http://127.0.0.1:${port}/v1
         models:
           - id: mock-model
 `,
@@ -729,48 +838,67 @@ async function sdkTurnSmoke(runRoot: string): Promise<string | null> {
       await request("initialize", { cwd: runRoot, provider: "mock", model: "mock-model" });
       // A malformed frame in the same admitted chunk can abort after initialize resolves.
       if (abortReason !== null) return abortReason;
-      const prompted = await request("session/prompt", {
-        sessionId: "phase0",
-        contentBlocks: [{ type: "text", text: "ping" }],
-      });
-      if (abortReason !== null) return abortReason;
-      if ("error" in prompted) return `prompt refused: ${JSON.stringify(prompted["error"])}`;
-
-      const ended = defer<string | null>();
-      turnEnded = ended;
-      const timer = setTimeout(() => ended.resolve("no turn/end within 30 s"), 30_000);
-      turnTimer = timer;
       let finalSeen = false;
-      onNotification = (frame) => {
-        if (frame["method"] !== "session.event") return;
-        const params = frame["params"];
-        const event = params !== null && typeof params === "object" && "event" in params ? params.event : undefined;
-        if (event === null || typeof event !== "object" || !("type" in event)) return;
-        const data = "data" in event && event.data !== null && typeof event.data === "object" ? event.data : {};
-        if (event.type === "assistant/message") {
-          // Must-test 5 wants the model's own final signal, not only the turn boundary.
-          const message = "message" in data && data.message !== null && typeof data.message === "object" ? data.message : {};
-          const source = "source" in message && message.source !== null && typeof message.source === "object" ? message.source : {};
-          const replay = "replayState" in source && source.replayState !== null && typeof source.replayState === "object" ? source.replayState : {};
-          const response = "response" in replay && replay.response !== null && typeof replay.response === "object" ? replay.response : {};
-          const stopReason = "stopReason" in response ? response.stopReason : undefined;
-          if (typeof stopReason === "string" && stopReason.length > 0) finalSeen = true;
-          return;
+      const promptTurn = async (text: string): Promise<string | null> => {
+        const ended = defer<string | null>();
+        turnEnded = ended;
+        const timer = setTimeout(() => {
+          turnTimer = null;
+          ended.resolve("no turn/end within 30 s");
+        }, 30_000);
+        turnTimer = timer;
+        onNotification = (frame) => {
+          if (frame["method"] !== "session.event") return;
+          const params = frame["params"];
+          const event = params !== null && typeof params === "object" && "event" in params ? params.event : undefined;
+          if (event === null || typeof event !== "object" || !("type" in event)) return;
+          const data = "data" in event && event.data !== null && typeof event.data === "object" ? event.data : {};
+          if (event.type === "assistant/message") {
+            // Must-test 5 wants the model's own final signal, not only the turn boundary.
+            const message = "message" in data && data.message !== null && typeof data.message === "object" ? data.message : {};
+            const source = "source" in message && message.source !== null && typeof message.source === "object" ? message.source : {};
+            const replay = "replayState" in source && source.replayState !== null && typeof source.replayState === "object" ? source.replayState : {};
+            const response = "response" in replay && replay.response !== null && typeof replay.response === "object" ? replay.response : {};
+            const stopReason = "stopReason" in response ? response.stopReason : undefined;
+            if (typeof stopReason === "string" && stopReason.length > 0) finalSeen = true;
+            return;
+          }
+          if (event.type !== "turn/end") return;
+          const reason = "reason" in data && data.reason !== null && typeof data.reason === "object" ? data.reason : {};
+          clearTimeout(timer);
+          turnTimer = null;
+          ended.resolve("kind" in reason && reason.kind === "completed" ? null : `turn ended ${JSON.stringify(reason)}`);
+        };
+        try {
+          const prompted = await request("session/prompt", {
+            sessionId: "phase0",
+            contentBlocks: [{ type: "text", text }],
+          });
+          if (abortReason !== null) return abortReason;
+          if ("error" in prompted) {
+            clearTimeout(timer);
+            turnTimer = null;
+            return `prompt refused: ${JSON.stringify(prompted["error"])}`;
+          }
+          return await ended.promise;
+        } catch (error) {
+          clearTimeout(timer);
+          turnTimer = null;
+          throw error;
         }
-        if (event.type !== "turn/end") return;
-        const reason = "reason" in data && data.reason !== null && typeof data.reason === "object" ? data.reason : {};
-        clearTimeout(timer);
-        turnTimer = null;
-        ended.resolve("kind" in reason && reason.kind === "completed" ? null : `turn ended ${JSON.stringify(reason)}`);
       };
-      const finished = await ended.promise;
-      // An overflow or frame error during the turn already killed the child; never send a shutdown RPC.
+
+      const first = await promptTurn(composeFirstInput({ baseline: BASELINE, turn: SDK_TURN }));
       if (abortReason !== null) return abortReason;
+      if (first !== null) return first;
+      // The later turn carries only its own dynamic tail: the baseline and standing prefix stay first.
+      const second = await promptTurn(`clock: ${new Date().toISOString()}; notepad-seq: 2`);
+      if (abortReason !== null) return abortReason;
+      if (second !== null) return second;
       await request("shutdown", undefined).catch(() => undefined);
       const exit = await awaitExit(child, { exitMs: 10_000, killMs: 5_000 });
       activeChild = null;
       if (abortReason !== null) return abortReason;
-      if (finished !== null) return finished;
       if (!finalSeen) return "no assistant final/finishReason";
       const shutdown = shutdownFailure(exit);
       if (shutdown !== null) return shutdown;
@@ -783,7 +911,6 @@ async function sdkTurnSmoke(runRoot: string): Promise<string | null> {
   };
 
   const outcome = await body();
-  server.close();
   // Every SDK exit, including an early refusal or an overflow, proves its group is gone.
   activeChild = child;
   terminateTree(child, "SIGKILL");
@@ -800,6 +927,171 @@ async function sdkTurnSmoke(runRoot: string): Promise<string | null> {
     return outcome === null ? cleanup : `${outcome}; ${cleanup}`;
   }
   return outcome;
+}
+
+/** Writes the headless overlay: the foreman boundary plus the same local mock route as the SDK smoke. */
+function headlessMockPatch(runRoot: string, port: number): string {
+  const basePatch = PROFILE_PATCHES["headless"];
+  if (basePatch === null) throw new Error("phase0: the headless profile has no patch");
+  const patchFile = join(runRoot, "headless-mock.yml");
+  writeFileSync(
+    patchFile,
+    `${readFileSync(basePatch, "utf8")}
+# Local mock route: the one-shot resolves the same mock provider as the SDK smoke.
+- id: agent-default-model
+  config:
+    provider: mock
+    model: mock-model
+- id: llm-pi-ai
+  config:
+    providers:
+      mock:
+        api: openai-completions
+        apiKeyEnv: PATH
+        baseURL: http://127.0.0.1:${port}/v1
+        models:
+          - id: mock-model
+`,
+  );
+  return patchFile;
+}
+
+/** The last `final` event of a `--json` run; null when the stream never closed. */
+function headlessFinal(stdout: string): Record<string, unknown> | null {
+  let final: Record<string, unknown> | null = null;
+  for (const line of stdout.split("\n")) {
+    if (line.trim().length === 0) continue;
+    let frame: unknown;
+    try {
+      frame = JSON.parse(line);
+    } catch {
+      continue;
+    }
+    if (frame !== null && typeof frame === "object" && "type" in frame && frame.type === "final") {
+      final = frame as Record<string, unknown>;
+    }
+  }
+  return final;
+}
+
+/** One headless one-shot under the foreman overlay; its completion request opens the episode. */
+async function headlessWake(runRoot: string, overlay: string, turn: string): Promise<string | null> {
+  const child = launchTree(nodeBin, [executable, "--profile", "headless", "--patch", overlay, "--json", "-"], {
+    cwd: runRoot,
+    env: childEnv(),
+    deadlineMs: 120_000,
+    stdin: true,
+  });
+  activeChild = child;
+  if (child.pid > 0) childPgids.add(child.pid);
+  try {
+    child.stdin?.on("error", () => undefined);
+    child.stdin?.end(composeFirstInput({ baseline: BASELINE, turn }));
+    const collected = await collectTree(child, { stdoutBytes: OUTPUT_LIMIT_BYTES, stderrBytes: 64 * 1024, stderrMode: "tail" });
+    if (collected.stdoutOversized) return "stdout exceeded the 64 MiB bound";
+    if (collected.forced) return "output closed before EOF";
+    if (collected.aborted) return "child aborted";
+    if (collected.descendants !== "gone") return `process group remained ${collected.descendants}`;
+    if (collected.exit.signal !== null) return `exited on signal ${collected.exit.signal}`;
+    if (collected.exit.code !== 0) {
+      const tail = collected.stderr.trim();
+      return `exit ${String(collected.exit.code)}${tail.length === 0 ? "" : `: ${redact(tail)}`}`;
+    }
+    const final = headlessFinal(collected.stdout);
+    if (final === null) return "no final event";
+    const reason = final["reason"];
+    const kind = reason !== null && typeof reason === "object" && "kind" in reason ? reason.kind : undefined;
+    if (kind !== "completed") return `final reason ${JSON.stringify(reason)}`;
+    return null;
+  } catch (error) {
+    terminateTree(child, "SIGKILL");
+    const group = await awaitTreeGone(child.pid);
+    return `error: ${error instanceof Error ? error.message : String(error)}; group ${group}`;
+  } finally {
+    activeChild = null;
+  }
+}
+
+/** Judges the recorded episodes, records findings as test 8 stops, and returns the evidence lines. */
+function layoutVerdicts(): string[] {
+  const reported = new Set<string>();
+  const exercised = new Set<LayoutCheck>();
+  const details = new Map<LayoutCheck, string>();
+  const note = (finding: LayoutFinding): void => {
+    if (!details.has(finding.check)) details.set(finding.check, finding.detail);
+    const stop = `layout:${finding.check}:${finding.detail}`;
+    if (reported.has(stop)) return;
+    reported.add(stop);
+    fail(8, stop);
+  };
+  const bodies = (episode: EpisodeLabel): readonly string[] =>
+    requests.filter((entry) => entry.episode === episode).map((entry) => entry.body);
+
+  const sdk = bodies("sdk");
+  if (sdk.length === 0) {
+    fail(8, "layout:no-request:sdk");
+  } else {
+    exercised.add("first-step-order");
+    // A one-request episode cannot exercise a later-request prefix: never claim it did.
+    if (sdk.length < 2) fail(8, "layout:no-second-request:sdk");
+    else exercised.add("within-episode-prefix");
+    // The SDK self-comparison is not cross-episode evidence; only its two owned checks are counted.
+    const first = sdk[0]!;
+    for (const finding of checkLayout({ baseline: BASELINE, turn: SDK_TURN, episode: sdk, episodeFirsts: [first, first] })) {
+      if (SDK_CHECKS.includes(finding.check)) note(finding);
+    }
+  }
+
+  const one = bodies("headless-1");
+  const two = bodies("headless-2");
+  for (const episode of ["headless-1", "headless-2"] as const) {
+    if (bodies(episode).length === 0) fail(8, `layout:no-request:${episode}`);
+  }
+  if (one.length > 0 && two.length > 0) {
+    for (const check of HEADLESS_CHECKS) exercised.add(check);
+    for (const finding of checkLayout({ baseline: BASELINE, turn: HEADLESS_TURNS[0], episode: one, episodeFirsts: [one[0]!, two[0]!] })) {
+      if (HEADLESS_CHECKS.includes(finding.check)) note(finding);
+    }
+  }
+
+  const lines: string[] = [];
+  for (const check of LAYOUT_CHECKS) {
+    if (!exercised.has(check)) continue;
+    const detail = details.get(check);
+    lines.push(detail === undefined ? `PASS ${check}` : `FAIL ${check}: ${detail}`);
+  }
+  for (const episode of EPISODES) lines.push(`COUNT ${episode} ${bodies(episode).length}`);
+  // Only an episode set that exercised every implemented check can report test 8 as evaluated.
+  if (LAYOUT_CHECKS.every((check) => exercised.has(check))) evaluated.add(8);
+  return lines;
+}
+
+/** Runs the SDK smoke and both headless wakes over one mock provider, then records must-test 8. */
+async function layoutEvidence(runRoot: string): Promise<string | null> {
+  const mock = await startMockProvider();
+  let smoke: string | null = null;
+  try {
+    recordingEpisode = "sdk";
+    smoke = await sdkTurnSmoke(runRoot, mock.port);
+    const overlay = headlessMockPatch(runRoot, mock.port);
+    const wakes = [
+      { episode: "headless-1", turn: HEADLESS_TURNS[0] },
+      { episode: "headless-2", turn: HEADLESS_TURNS[1] },
+    ] as const;
+    for (const wake of wakes) {
+      recordingEpisode = wake.episode;
+      const failure = await headlessWake(runRoot, overlay, wake.turn);
+      if (failure !== null) fail(8, `${wake.episode}:${failure}`);
+    }
+  } finally {
+    recordingEpisode = "sdk";
+    await mock.close();
+  }
+  const lines = layoutVerdicts();
+  const records = requests.map((entry) => JSON.stringify(entry));
+  writeFileSync(join(outDir, "smoke-requests.jsonl"), records.length === 0 ? "" : `${records.join("\n")}\n`);
+  writeFileSync(join(outDir, "layout-result.txt"), `${lines.join("\n")}\n`);
+  return smoke;
 }
 
 /** The guard's own step 0b over one generation, rendered as `<profile>:<rule>:<row>:<message>`. */
@@ -902,8 +1194,8 @@ async function main(): Promise<void> {
   writeFileSync(join(outDir, "sdk-only-rows.json"), serializeTree(sdkOnly.map((row) => ({ disabled: row.disabled, id: row.id }))));
   evaluated.add(4);
 
-  // --- Test 5: local SDK turn smoke --------------------------------------------------------------
-  const smoke = await sdkTurnSmoke(runRoot);
+  // --- Test 5: local SDK turn smoke — Test 8: the serialized request layout it recorded -----------
+  const smoke = await layoutEvidence(runRoot);
   writeFileSync(join(outDir, "smoke-session.jsonl"), smokeTranscript.length === 0 ? "" : `${smokeTranscript.join("\n")}\n`);
   writeFileSync(join(outDir, "smoke-result.txt"), `${smoke ?? "completed turn with an assistant final/finishReason; child exited; no child remained"}\n`);
   if (smoke !== null) fail(5, `turn-smoke:${smoke}`);
