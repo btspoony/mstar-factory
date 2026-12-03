@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { STANDING_END, composeFirstInput } from "./layout.ts";
-import { judgeLayout, mainLoopBodies } from "./phase0-layout.ts";
+import { judgeLayout, mainLoopBodies, turnFailure, type PromptTurn } from "./phase0-layout.ts";
 import { closeAndRelease, homeIdentity, openHome, releaseRoot, TargetInvalidError } from "./snapshot.ts";
 
 /**
@@ -277,7 +277,13 @@ describe("phase0 request selection and layout judgment", () => {
     expect(verdict.noRequest).toEqual([]);
     expect(verdict.mainCount).toEqual([]);
     expect(verdict.exercised).toEqual(
-      expect.arrayContaining(["first-step-order", "within-episode-prefix", "cross-episode-prefix", "system-prompt-constant"]),
+      expect.arrayContaining([
+        "request-shape",
+        "first-step-order",
+        "within-episode-prefix",
+        "cross-episode-prefix",
+        "system-prompt-constant",
+      ]),
     );
   });
 
@@ -324,5 +330,37 @@ describe("phase0 request selection and layout judgment", () => {
     expect(verdict.mainCount).toEqual(["sdk"]);
     expect(verdict.exercised).not.toContain("within-episode-prefix");
     expect(verdict.exercised).not.toContain("cross-episode-prefix");
+  });
+
+  it("reports request-shape for a judged main-loop body without a tools array", () => {
+    const { tools: _tools, ...rest } = JSON.parse(SDK_SECOND) as Record<string, unknown>;
+    const verdict = judge({
+      sdk: [SDK_FIRST, JSON.stringify(rest)],
+      headless1: [firstRequest(HEADLESS_TURNS[0])],
+      headless2: [firstRequest(HEADLESS_TURNS[1])],
+    });
+
+    expect(verdict.findings.map((finding) => finding.check)).toEqual(["request-shape"]);
+    expect(verdict.findings[0]!.detail).toContain("tools");
+  });
+});
+
+describe("sdk smoke turn final signal", () => {
+  const turn = (finalSeen: boolean): PromptTurn => ({ failure: null, finalSeen });
+
+  it("requires each prompt turn to carry its own model final signal", () => {
+    expect(turnFailure("first", turn(true))).toBeNull();
+    expect(turnFailure("first", turn(false))).toBe("first turn emitted no assistant final/finishReason");
+  });
+
+  it("fails the first turn when only the second turn emitted the model final signal", () => {
+    expect(turnFailure("first", turn(false))).not.toBeNull();
+    expect(turnFailure("second", turn(true))).toBeNull();
+  });
+
+  it("keeps a turn failure ahead of the final-signal verdict", () => {
+    expect(turnFailure("second", { failure: 'turn ended {"kind":"error"}', finalSeen: true })).toBe(
+      'turn ended {"kind":"error"}',
+    );
   });
 });

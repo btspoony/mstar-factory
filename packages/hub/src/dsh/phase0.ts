@@ -32,7 +32,7 @@ import { createInterface } from "node:readline";
 import { compareSnapshot, rowsOf } from "./compare.ts";
 import { baselineViolations } from "./guard.ts";
 import { STANDING_END, composeFirstInput, type LayoutCheck } from "./layout.ts";
-import { judgeLayout, mainLoopBodies } from "./phase0-layout.ts";
+import { judgeLayout, mainLoopBodies, turnFailure, type PromptTurn } from "./phase0-layout.ts";
 import { DSH_PIN, PROFILE_IDS, satisfiesNodeRange, type ProfileId } from "./pin.ts";
 import { awaitExit, awaitTreeGone, collectTree, launchTree, OUTPUT_LIMIT_BYTES, shutdownFailure, terminateTree, treeState, type TreeChild, type TreeExit } from "./process.ts";
 import { CREDENTIAL_SHAPES, redact } from "./redact.ts";
@@ -125,6 +125,7 @@ let recordingEpisode: EpisodeLabel = "sdk";
 
 /** The checks the layout evidence reports, in output order. */
 const LAYOUT_CHECKS: readonly LayoutCheck[] = [
+  "request-shape",
   "first-step-order",
   "within-episode-prefix",
   "cross-episode-prefix",
@@ -837,8 +838,9 @@ async function sdkTurnSmoke(runRoot: string, port: number): Promise<string | nul
       await request("initialize", { cwd: runRoot, provider: "mock", model: "mock-model" });
       // A malformed frame in the same admitted chunk can abort after initialize resolves.
       if (abortReason !== null) return abortReason;
-      let finalSeen = false;
-      const promptTurn = async (text: string): Promise<string | null> => {
+      const promptTurn = async (text: string): Promise<PromptTurn> => {
+        // Each prompt owns its final-signal state; a later turn must not cover a missing first one.
+        let finalSeen = false;
         const ended = defer<string | null>();
         turnEnded = ended;
         const timer = setTimeout(() => {
@@ -873,13 +875,13 @@ async function sdkTurnSmoke(runRoot: string, port: number): Promise<string | nul
             sessionId: "phase0",
             contentBlocks: [{ type: "text", text }],
           });
-          if (abortReason !== null) return abortReason;
+          if (abortReason !== null) return { failure: abortReason, finalSeen };
           if ("error" in prompted) {
             clearTimeout(timer);
             turnTimer = null;
-            return `prompt refused: ${JSON.stringify(prompted["error"])}`;
+            return { failure: `prompt refused: ${JSON.stringify(prompted["error"])}`, finalSeen };
           }
-          return await ended.promise;
+          return { failure: await ended.promise, finalSeen };
         } catch (error) {
           clearTimeout(timer);
           turnTimer = null;
@@ -889,16 +891,17 @@ async function sdkTurnSmoke(runRoot: string, port: number): Promise<string | nul
 
       const first = await promptTurn(composeFirstInput({ baseline: BASELINE, turn: SDK_TURN }));
       if (abortReason !== null) return abortReason;
-      if (first !== null) return first;
+      const firstFailure = turnFailure("first", first);
+      if (firstFailure !== null) return firstFailure;
       // The later turn carries only its own dynamic tail: the baseline and standing prefix stay first.
       const second = await promptTurn(`clock: ${new Date().toISOString()}; notepad-seq: 2`);
       if (abortReason !== null) return abortReason;
-      if (second !== null) return second;
+      const secondFailure = turnFailure("second", second);
+      if (secondFailure !== null) return secondFailure;
       await request("shutdown", undefined).catch(() => undefined);
       const exit = await awaitExit(child, { exitMs: 10_000, killMs: 5_000 });
       activeChild = null;
       if (abortReason !== null) return abortReason;
-      if (!finalSeen) return "no assistant final/finishReason";
       const shutdown = shutdownFailure(exit);
       if (shutdown !== null) return shutdown;
       const group = await awaitTreeGone(child.pid);

@@ -1,9 +1,24 @@
-/** Closes the frozen baseline inside a first input. */
+/**
+ * Closes the frozen baseline inside a first input.
+ *
+ * A protocol delimiter, not content: `composeFirstInput` inserts it and the checks below locate the
+ * composer-inserted boundary by this literal. Caller-supplied `baseline` and `turn` text must not
+ * contain `BASELINE_END` or `STANDING_END`; the checker is scoped to the fixed Phase 0 inputs that
+ * satisfy that precondition, and arbitrary Archive text needs an unambiguous boundary first.
+ */
 export const BASELINE_END = "\n[baseline end]\n";
-/** Closes the standing part of a baseline; the timeline tail follows it. */
+/**
+ * Closes the standing part of a baseline; the timeline tail follows it. A protocol delimiter with
+ * the same precondition as `BASELINE_END`: caller inputs must not contain it.
+ */
 export const STANDING_END = "\n[standing end]\n";
 
-/** The first input of an episode: frozen baseline first, then the turn's own input. */
+/**
+ * The first input of an episode: frozen baseline first, then the turn's own input.
+ *
+ * The caller must not put either protocol marker in `baseline` or `turn`; the layout checks cut at
+ * the first marker occurrence and cannot tell an inserted boundary from caller text.
+ */
 export function composeFirstInput(input: { readonly baseline: string; readonly turn: string }): string {
   return input.baseline + BASELINE_END + input.turn;
 }
@@ -29,7 +44,12 @@ export function prefixThrough(raw: string, marker: string): string | null {
   return at < 0 ? null : bytes.subarray(0, at + Buffer.byteLength(marker, "utf8")).toString("utf8");
 }
 
-export type LayoutCheck = "first-step-order" | "within-episode-prefix" | "cross-episode-prefix" | "system-prompt-constant";
+export type LayoutCheck =
+  | "request-shape"
+  | "first-step-order"
+  | "within-episode-prefix"
+  | "cross-episode-prefix"
+  | "system-prompt-constant";
 export interface LayoutFinding {
   readonly check: LayoutCheck;
   readonly detail: string;
@@ -48,6 +68,18 @@ export function checkLayout(input: LayoutInput): LayoutFinding[] {
   const findings: LayoutFinding[] = [];
   const [first, ...later] = input.episode;
   const expectedFirst = composeFirstInput({ baseline: input.baseline, turn: input.turn });
+
+  // Shape first: a malformed body is one explicit finding instead of several misleading
+  // comparisons over a request that is not a chat-completions body at all.
+  const shaped = new Set<string>();
+  const shape = (body: string, where: string): void => {
+    if (shaped.has(body)) return;
+    shaped.add(body);
+    const detail = requestShape(body);
+    if (detail !== null) findings.push({ check: "request-shape", detail: `${where}: ${detail}` });
+  };
+  input.episode.forEach((body, index) => shape(body, `request ${index}`));
+  input.episodeFirsts.forEach((body, index) => shape(body, `episode first ${index + 1}`));
 
   if (first === undefined || firstInputText(first) !== expectedFirst) {
     findings.push({ check: "first-step-order", detail: "first user text is not the baseline followed by the turn" });
@@ -292,6 +324,47 @@ function messageList(body: string): readonly ChatMessage[] | null {
   return parsed.messages.filter(
     (entry): entry is ChatMessage => entry !== null && typeof entry === "object",
   );
+}
+
+/** Why `body` is not a chat-completions object with `messages` and `tools` arrays; null when it is. */
+function requestShape(body: string): string | null {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(body);
+  } catch {
+    return "body is not valid JSON";
+  }
+  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) return "body is not a JSON object";
+  const keys = topLevelKeys(body);
+  if (keys === null) return "body is not a JSON object";
+  // The raw scan enters the first `messages` field while JSON.parse keeps the last; a duplicate
+  // would let the two paths judge different arrays, so it is refused rather than reconciled.
+  if (keys.indexOf("messages") !== keys.lastIndexOf("messages")) return "duplicate top-level messages key";
+  const fields = parsed as { readonly messages?: unknown; readonly tools?: unknown };
+  if (!Array.isArray(fields.messages)) return "messages is missing or not an array";
+  if (!Array.isArray(fields.tools)) return "tools is missing or not an array";
+  return null;
+}
+
+/** Top-level keys of a JSON object body in document order; null when the body is not a balanced object. */
+function topLevelKeys(body: string): string[] | null {
+  let cursor = skipWhitespace(body, 0);
+  if (body[cursor] !== "{") return null;
+  const keys: string[] = [];
+  cursor = skipWhitespace(body, cursor + 1);
+  while (cursor < body.length && body[cursor] !== "}") {
+    const key = stringSpan(body, cursor);
+    if (key === null) return null;
+    keys.push(decodeString(body, key.span));
+    cursor = skipWhitespace(body, key.next);
+    if (body[cursor] !== ":") return null;
+    cursor = skipValue(body, cursor + 1);
+    if (cursor < 0) return null;
+    cursor = skipWhitespace(body, cursor);
+    if (body[cursor] === ",") cursor = skipWhitespace(body, cursor + 1);
+    else break;
+  }
+  return body[cursor] === "}" ? keys : null;
 }
 
 function textOf(content: unknown): string {

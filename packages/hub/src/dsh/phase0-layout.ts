@@ -8,8 +8,13 @@ import { checkLayout, systemText, type LayoutCheck, type LayoutFinding } from ".
 export const TITLE_SYSTEM_PREFIX = "Create a concise title for an AI coding-assistant session from the supplied human messages.";
 
 /** The checks one surface can exercise; a one-shot has no within-episode later request. */
-export const SDK_CHECKS: readonly LayoutCheck[] = ["first-step-order", "within-episode-prefix"];
-export const HEADLESS_CHECKS: readonly LayoutCheck[] = ["first-step-order", "cross-episode-prefix", "system-prompt-constant"];
+export const SDK_CHECKS: readonly LayoutCheck[] = ["request-shape", "first-step-order", "within-episode-prefix"];
+export const HEADLESS_CHECKS: readonly LayoutCheck[] = [
+  "request-shape",
+  "first-step-order",
+  "cross-episode-prefix",
+  "system-prompt-constant",
+];
 
 export interface LayoutRequest {
   readonly episode: string;
@@ -51,6 +56,21 @@ export function mainLoopBodies(requests: readonly LayoutRequest[], episode: stri
     .map((request) => request.body);
 }
 
+/** One SDK prompt turn's own outcome: its failure, if any, and whether its stream carried the model final signal. */
+export interface PromptTurn {
+  readonly failure: string | null;
+  readonly finalSeen: boolean;
+}
+
+/**
+ * The first SDK turn's own stream must carry the model final signal; a later turn never covers it.
+ * The runtime builds one `PromptTurn` per prompt, so no latch can be shared across turns.
+ */
+export function turnFailure(label: string, turn: PromptTurn): string | null {
+  if (turn.failure !== null) return turn.failure;
+  return turn.finalSeen ? null : `${label} turn emitted no assistant final/finishReason`;
+}
+
 /** Judges each surface's main-loop bodies with only the checks that surface can own. */
 export function judgeLayout(input: LayoutJudgeInput): LayoutVerdict {
   const findings: LayoutFinding[] = [];
@@ -72,6 +92,7 @@ export function judgeLayout(input: LayoutJudgeInput): LayoutVerdict {
     .map(([episode]) => episode);
 
   if (input.sdk.length > 0) {
+    exercised.add("request-shape");
     exercised.add("first-step-order");
     // A one-request episode cannot exercise a later-request prefix: never claim it did.
     if (input.sdk.length >= 2) exercised.add("within-episode-prefix");

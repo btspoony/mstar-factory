@@ -111,9 +111,43 @@ describe("checkLayout", () => {
     expect(findings.map((finding) => finding.check).sort()).toEqual([
       "cross-episode-prefix",
       "first-step-order",
+      "request-shape",
       "system-prompt-constant",
       "within-episode-prefix",
     ]);
+  });
+
+  /** The request-shape findings one body produces when it is the only judged request. */
+  const shapeDetails = (body: string): string[] =>
+    checkLayout({ baseline: BASELINE, turn: TURN, episode: [body], episodeFirsts: [body, body] })
+      .filter((finding) => finding.check === "request-shape")
+      .map((finding) => finding.detail);
+
+  it("accepts a chat-completions body with messages and tools arrays", () => {
+    expect(shapeDetails(episode[0]!)).toEqual([]);
+  });
+
+  it("reports request-shape for a missing tools or messages array", () => {
+    const parsed = JSON.parse(episode[0]!) as Record<string, unknown>;
+    const { tools: _tools, ...withoutTools } = parsed;
+    const { messages: _messages, ...withoutMessages } = parsed;
+
+    expect(shapeDetails(JSON.stringify(withoutTools))).toEqual(["request 0: tools is missing or not an array"]);
+    expect(shapeDetails(JSON.stringify({ ...withoutMessages, tools: [] }))).toEqual([
+      "request 0: messages is missing or not an array",
+    ]);
+  });
+
+  it("reports request-shape for invalid JSON and for a non-object body", () => {
+    expect(shapeDetails(episode[0]!.slice(0, -2))).toEqual(["request 0: body is not valid JSON"]);
+    expect(shapeDetails("[]")).toEqual(["request 0: body is not a JSON object"]);
+  });
+
+  it("rejects a duplicate top-level messages key instead of letting the scan and the parse disagree", () => {
+    const user = JSON.stringify([{ role: "user", content: FIRST }]);
+    const duplicated = `{"model":"deepseek-chat","messages":[],"messages":${user},"tools":[],"stream":true}`;
+
+    expect(shapeDetails(duplicated)).toEqual(["request 0: duplicate top-level messages key"]);
   });
 
   it("reports first-step-order when the first user text puts the turn before the baseline", () => {
