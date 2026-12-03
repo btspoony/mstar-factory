@@ -209,7 +209,7 @@ describe("phase0 request selection and layout judgment", () => {
     expect(mainLoopBodies(before, "headless-1")).toEqual([before[1]!.body]);
     expect(mainLoopBodies(after, "sdk")).toEqual([SDK_FIRST, SDK_SECOND]);
     // Selection retains every request for the JSONL/COUNT evidence; it only decides what is judged.
-    expect(after).toHaveLength(3);
+    expect(after.map((request) => request.body)).toEqual([SDK_FIRST, TITLE, SDK_SECOND]);
 
     const verdict = judge({
       sdk: mainLoopBodies(after, "sdk"),

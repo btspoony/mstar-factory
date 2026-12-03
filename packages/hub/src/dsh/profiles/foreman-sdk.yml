@@ -102,7 +102,7 @@
   disabled: true
 
 # A cache-stable episode never replaces admitted history: dsh's condensation rows stay closed
-# (proposed/architecture/2026-12-03-foreman-continuous-timeline-and-cache-episodes.md).
+# (.agents/adr/proposed/architecture/2026-12-03-foreman-continuous-timeline-and-cache-episodes.md).
 - id: compaction-basic
   disabled: true
 

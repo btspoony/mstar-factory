@@ -116,6 +116,7 @@ interface RecordedRequest {
   readonly index: number;
   readonly path: string;
   readonly truncated: boolean;
+  /** Raw decoded body: layout judgment reads it, the JSONL evidence gets its redaction. */
   readonly body: string;
 }
 
@@ -672,12 +673,17 @@ function startMockProvider(): Promise<MockProvider> {
     });
     request.on("end", () => {
       const episode = recordingEpisode;
+      const body = Buffer.concat(chunks).toString("utf8");
+      // Scanned where it is decoded: a shape found here still stops the run, and only redact(body)
+      // reaches the evidence file.
+      const shaped = CREDENTIAL_SHAPES.find((pattern) => pattern.test(body));
+      if (shaped !== undefined) fail(7, `credential-shaped-request:${String(shaped)}`);
       requests.push({
         episode,
         index: requests.filter((entry) => entry.episode === episode).length,
         path: request.url ?? "",
         truncated,
-        body: Buffer.concat(chunks).toString("utf8"),
+        body,
       });
       response.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache" });
       const chunk = (delta: object, finish: string | null): string =>
@@ -1082,7 +1088,7 @@ async function layoutEvidence(runRoot: string): Promise<string | null> {
     await mock.close();
   }
   const lines = layoutVerdicts();
-  const records = requests.map((entry) => JSON.stringify(entry));
+  const records = requests.map((entry) => JSON.stringify({ ...entry, body: redact(entry.body) }));
   writeFileSync(join(outDir, "smoke-requests.jsonl"), records.length === 0 ? "" : `${records.join("\n")}\n`);
   writeFileSync(join(outDir, "layout-result.txt"), `${lines.join("\n")}\n`);
   return smoke;
