@@ -5,7 +5,8 @@ import { spawn } from "node:child_process";
 import { getEventListeners } from "node:events";
 import { PassThrough } from "node:stream";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { awaitExit, awaitTreeGone, collectTree, launchTree, shutdownFailure, terminateTree, treeState, type TreeChild } from "./process.ts";
+import { awaitExit, awaitTreeGone, collectHeadless, collectTree, launchTree, shutdownFailure, terminateTree, treeState, type TreeChild } from "./process.ts";
+import { CREDENTIAL_SHAPES } from "./redact.ts";
 
 const created: string[] = [];
 const tracked: number[] = [];
@@ -611,6 +612,69 @@ writeFileSync(process.argv[2], String(holder.pid));
     expect(collected.stderr.startsWith("\uFFFD")).toBe(false);
     expect(collected.stderr).toBe("中");
     expect(collected.exit).toEqual({ code: 0, signal: null });
+  });
+
+  it("observes every chunk before the bound or the tail window drops it", async () => {
+    const dir = directory("dsh-collect-");
+    const childScript = script(
+      dir,
+      "child.cjs",
+      'process.stdout.write("STDOUT-KEPT"); process.stderr.write("DROPPED-BY-THE-BOUND-0123456789");',
+    );
+    const child = launchTree(process.execPath, [childScript], { deadlineMs: 60_000 });
+    const seen: string[] = [];
+
+    const collected = await collectTree(
+      child,
+      { stdoutBytes: 1_024, stderrBytes: 8 },
+      { onStdout: (text) => seen.push(text), onStderr: (text) => seen.push(text) },
+    );
+
+    // The retained stderr stops at its eight-byte head; the observation saw the rest.
+    expect(collected.stderr).toBe("DROPPED-");
+    expect(seen.join("")).toContain("DROPPED-BY-THE-BOUND-0123456789");
+    expect(seen.join("")).toContain("STDOUT-KEPT");
+  });
+
+  it("hands the headless collection the stderr its retained tail discards", async () => {
+    const dir = directory("dsh-collect-");
+    // The prefix sits beyond the 64 KiB tail window, so only the observation can see it.
+    const childScript = script(
+      dir,
+      "child.cjs",
+      'process.stderr.write("sk-HEADLESS-SCAN-ONLY-0123456789\\n" + "x".repeat(70 * 1024) + "TAIL-MARKER");',
+    );
+    const child = launchTree(process.execPath, [childScript], { deadlineMs: 60_000 });
+    const seen: string[] = [];
+
+    const collected = await collectHeadless(child, { onStderr: (text) => seen.push(text) });
+
+    expect(collected.stderr.includes("sk-HEADLESS-SCAN-ONLY-0123456789")).toBe(false);
+    expect(collected.stderr.endsWith("TAIL-MARKER")).toBe(true);
+    // What the observation carried is what the run-wide credential scan would match.
+    expect(seen.join("")).toContain("sk-HEADLESS-SCAN-ONLY-0123456789");
+    expect(CREDENTIAL_SHAPES.some((pattern) => pattern.test(seen.join("")))).toBe(true);
+    expect(collected.exit).toEqual({ code: 0, signal: null });
+  });
+
+  it("keeps a character split across chunks whole in the observation", async () => {
+    const dir = directory("dsh-collect-");
+    const childScript = script(
+      dir,
+      "child.cjs",
+      'const bytes = Buffer.from("中"); process.stdout.write(bytes.subarray(0, 1)); setImmediate(() => process.stdout.write(bytes.subarray(1)));',
+    );
+    const child = launchTree(process.execPath, [childScript], { deadlineMs: 60_000 });
+    const seen: string[] = [];
+
+    const collected = await collectTree(
+      child,
+      { stdoutBytes: 1_024, stderrBytes: 32 },
+      { onStdout: (text) => seen.push(text) },
+    );
+
+    expect(collected.stdout).toBe("中");
+    expect(seen.join("")).toBe("中");
   });
 
   it("meters stdout without retaining it in the count mode", async () => {

@@ -34,7 +34,7 @@ import { baselineViolations } from "./guard.ts";
 import { STANDING_END, composeFirstInput, type LayoutCheck } from "./layout.ts";
 import { judgeLayout, mainLoopBodies, turnFailure, type PromptTurn } from "./phase0-layout.ts";
 import { DSH_PIN, PROFILE_IDS, satisfiesNodeRange, type ProfileId } from "./pin.ts";
-import { awaitExit, awaitTreeGone, collectTree, launchTree, OUTPUT_LIMIT_BYTES, shutdownFailure, terminateTree, treeState, type TreeChild, type TreeExit } from "./process.ts";
+import { awaitExit, awaitTreeGone, collectHeadless, launchTree, OUTPUT_LIMIT_BYTES, shutdownFailure, terminateTree, treeState, type TreeChild, type TreeExit } from "./process.ts";
 import { CREDENTIAL_SHAPES, redact } from "./redact.ts";
 import {
   accountHome,
@@ -989,7 +989,9 @@ async function headlessWake(runRoot: string, overlay: string, turn: string): Pro
   try {
     child.stdin?.on("error", () => undefined);
     child.stdin?.end(composeFirstInput({ baseline: BASELINE, turn }));
-    const collected = await collectTree(child, { stdoutBytes: OUTPUT_LIMIT_BYTES, stderrBytes: 64 * 1024, stderrMode: "tail" });
+    // Both streams reach the run-wide credential scan as they arrive; the retained tail alone would
+    // drop everything the 64 KiB stderr window discards.
+    const collected = await collectHeadless(child, { onStdout: capture, onStderr: capture });
     if (collected.stdoutOversized) return "stdout exceeded the 64 MiB bound";
     if (collected.forced) return "output closed before EOF";
     if (collected.aborted) return "child aborted";

@@ -5,7 +5,6 @@ import {
   checkLayout,
   composeFirstInput,
   firstInputText,
-  prefixThrough,
   systemText,
 } from "./layout.ts";
 
@@ -48,20 +47,6 @@ const episodeFirsts = [
 describe("composeFirstInput", () => {
   it("puts the frozen baseline ahead of the turn", () => {
     expect(composeFirstInput({ baseline: "b", turn: "t" })).toBe(`b${BASELINE_END}t`);
-  });
-});
-
-describe("prefixThrough", () => {
-  it("cuts inclusively on UTF-8 bytes, keeping multi-byte characters whole", () => {
-    expect(prefixThrough(`héllo${BASELINE_END}tail`, BASELINE_END)).toBe(`héllo${BASELINE_END}`);
-  });
-
-  it("returns null when the literal marker is absent", () => {
-    expect(prefixThrough("no marker here", BASELINE_END)).toBeNull();
-  });
-
-  it("does not treat a serialized escape as the literal marker", () => {
-    expect(prefixThrough(JSON.stringify({ content: `a${BASELINE_END}b` }), BASELINE_END)).toBeNull();
   });
 });
 

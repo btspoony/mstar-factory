@@ -37,13 +37,6 @@ export function systemText(body: string): string | null {
   return texts.length === 0 ? null : texts.join("");
 }
 
-/** `raw` from its first byte through the first literal occurrence of `marker`, inclusive; null when the literal marker is absent. */
-export function prefixThrough(raw: string, marker: string): string | null {
-  const bytes = Buffer.from(raw, "utf8");
-  const at = bytes.indexOf(marker, 0, "utf8");
-  return at < 0 ? null : bytes.subarray(0, at + Buffer.byteLength(marker, "utf8")).toString("utf8");
-}
-
 export type LayoutCheck =
   | "request-shape"
   | "first-step-order"
