@@ -163,6 +163,16 @@ function decode(chunks: readonly Buffer[]): string {
 }
 
 /**
+ * A tail window can start mid-codepoint; at most three continuation bytes are dropped so the retained
+ * text decodes without a leading replacement character and stays within the byte bound.
+ */
+function tailFromCodepoint(tail: Buffer): Buffer {
+  let start = 0;
+  while (start < 3 && start < tail.length && (tail[start]! & 0xc0) === 0x80) start += 1;
+  return start === 0 ? tail : tail.subarray(start);
+}
+
+/**
  * Collects one supervised child: the stdout bound terminates the tree when crossed, stderr is
  * truncated and never a failure, and a descendant that outlives its leader is reclaimed once.
  * Captured stdout is decoded once, on first read.
@@ -221,7 +231,7 @@ export async function collectTree(
       if (decodedStdout === undefined) decodedStdout = decode(stdoutChunks);
       return decodedStdout;
     },
-    stderr: stderrMode === "tail" ? stderrTail.toString("utf8") : decode(stderrChunks),
+    stderr: stderrMode === "tail" ? tailFromCodepoint(stderrTail).toString("utf8") : decode(stderrChunks),
     stdoutOversized: oversized,
     forced: child.outputForced,
     descendants: group,
