@@ -10,8 +10,8 @@ export function composeFirstInput(input: { readonly baseline: string; readonly t
 
 /** Text of the first `user` message of an OpenAI chat-completions request body; null when there is none. */
 export function firstInputText(body: string): string | null {
-  const message = messageList(body)?.find((entry) => entry.role === "user");
-  return message === undefined ? null : textOf(message.content);
+  const texts = firstUserTexts(body);
+  return texts.length === 0 ? null : texts.join("");
 }
 
 /** Concatenated text of the `system` message(s) of an OpenAI chat-completions request body; null when there is none. */
@@ -83,30 +83,46 @@ interface ChatMessage {
   readonly content?: unknown;
 }
 
-/** The raw-body prefix through `marker` as a JSON string carries it; null when the body is unparsable or the marker is absent. */
+/** The raw-body prefix through `marker` inside the first user message's own escaped text; null when it cannot be located there. */
 function serializedPrefixThrough(body: string, marker: string): string | null {
-  try {
-    JSON.parse(body);
-  } catch {
-    return null;
-  }
-  const bytes = Buffer.from(body, "utf8");
-  const needle = Buffer.from(JSON.stringify(marker).slice(1, -1), "utf8");
-  for (let at = bytes.indexOf(needle); at >= 0; at = bytes.indexOf(needle, at + 1)) {
-    if (startsEscapes(bytes, at, needle)) return bytes.subarray(0, at + needle.length).toString("utf8");
+  const needle = JSON.stringify(marker).slice(1, -1);
+  for (const text of firstUserTexts(body)) {
+    const token = JSON.stringify(text);
+    const end = escapedMarkerEnd(token.slice(1, -1), needle);
+    if (end < 0) continue;
+    const at = body.indexOf(token);
+    if (at >= 0) return body.slice(0, at + 1 + end);
   }
   return null;
 }
 
+/** End of the first genuine escaped occurrence of `needle` inside a JSON string body; -1 when there is none. */
+function escapedMarkerEnd(escaped: string, needle: string): number {
+  for (let at = escaped.indexOf(needle); at >= 0; at = escaped.indexOf(needle, at + 1)) {
+    if (startsEscapes(escaped, at, needle)) return at + needle.length;
+  }
+  return -1;
+}
+
 /** True when every backslash of `needle` at `at` starts a JSON escape, not a literal backslash run (`\\n` is text, `\n` is a newline). */
-function startsEscapes(bytes: Buffer, at: number, needle: Buffer): boolean {
+function startsEscapes(escaped: string, at: number, needle: string): boolean {
   for (let index = 0; index < needle.length; index++) {
-    if (needle[index] !== 0x5c) continue;
+    if (needle[index] !== "\\") continue;
     let run = 0;
-    while (at + index - run - 1 >= 0 && bytes[at + index - run - 1] === 0x5c) run++;
+    while (at + index - run - 1 >= 0 && escaped[at + index - run - 1] === "\\") run++;
     if (run % 2 === 1) return false;
   }
   return true;
+}
+
+/** Decoded texts of the first `user` message: its string content, or the text parts of an array content; empty when there is none. */
+function firstUserTexts(body: string): readonly string[] {
+  const content = messageList(body)?.find((entry) => entry.role === "user")?.content;
+  if (typeof content === "string") return [content];
+  if (!Array.isArray(content)) return [];
+  return content.flatMap((part) =>
+    part !== null && typeof part === "object" && "text" in part && typeof part.text === "string" ? [part.text] : [],
+  );
 }
 
 function messageList(body: string): readonly ChatMessage[] | null {

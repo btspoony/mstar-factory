@@ -172,6 +172,70 @@ describe("checkLayout", () => {
     expect(findings.map((finding) => finding.check)).toEqual(["cross-episode-prefix"]);
   });
 
+  it("ignores a real standing marker that only the system message carries", () => {
+    const systemWithMarker = `${SYSTEM}${STANDING_END}shared standing text`;
+    const one = chatRequest({ system: systemWithMarker, messages: [composeFirstInput({ baseline: "standing one", turn: TURN })] });
+    const two = chatRequest({ system: systemWithMarker, messages: [composeFirstInput({ baseline: "standing two", turn: TURN })] });
+
+    const findings = checkLayout({ baseline: BASELINE, turn: TURN, episode, episodeFirsts: [one, two] });
+
+    expect(findings.map((finding) => finding.check)).toEqual(["cross-episode-prefix"]);
+  });
+
+  it("cuts at the first user message's boundary rather than a system boundary", () => {
+    const systemWithMarker = `${SYSTEM}${STANDING_END}system standing`;
+    const one = chatRequest({
+      system: systemWithMarker,
+      messages: [composeFirstInput({ baseline: `same standing one${STANDING_END}tail`, turn: TURN })],
+    });
+    const two = chatRequest({
+      system: systemWithMarker,
+      messages: [composeFirstInput({ baseline: `same standing two${STANDING_END}tail`, turn: TURN })],
+    });
+
+    const findings = checkLayout({ baseline: BASELINE, turn: TURN, episode, episodeFirsts: [one, two] });
+
+    expect(findings.map((finding) => finding.check)).toEqual(["cross-episode-prefix"]);
+  });
+
+  it("cuts at the real first-user boundary after a backslash decoy", () => {
+    const decoy = "\\n[standing end]\\n";
+    const one = chatRequest({
+      system: SYSTEM,
+      messages: [composeFirstInput({ baseline: `same${decoy}standing one${STANDING_END}tail`, turn: TURN })],
+    });
+    const two = chatRequest({
+      system: SYSTEM,
+      messages: [composeFirstInput({ baseline: `same${decoy}standing two${STANDING_END}tail`, turn: TURN })],
+    });
+
+    const findings = checkLayout({ baseline: BASELINE, turn: TURN, episode, episodeFirsts: [one, two] });
+
+    expect(findings.map((finding) => finding.check)).toEqual(["cross-episode-prefix"]);
+  });
+
+  it("ignores a real baseline marker that only the system message carries", () => {
+    const systemWithMarker = `${SYSTEM}${BASELINE_END}system tail`;
+    const shared = `standing prefix${STANDING_END}timeline tail`;
+    const drifted = [
+      chatRequest({ system: systemWithMarker, messages: [composeFirstInput({ baseline: shared, turn: TURN })] }),
+      chatRequest({
+        system: systemWithMarker,
+        messages: [composeFirstInput({ baseline: `different standing${STANDING_END}timeline tail`, turn: TURN })],
+      }),
+    ];
+    const matching = chatRequest({ system: SYSTEM, messages: [composeFirstInput({ baseline: shared, turn: TURN })] });
+
+    const findings = checkLayout({
+      baseline: shared,
+      turn: TURN,
+      episode: drifted,
+      episodeFirsts: [matching, matching],
+    });
+
+    expect(findings.map((finding) => finding.check)).toEqual(["within-episode-prefix"]);
+  });
+
   it("reports cross-episode-prefix and system-prompt-constant when the episode firsts differ in system text", () => {
     const first = chatRequest({ system: SYSTEM, messages: [composeFirstInput({ baseline: "b", turn: TURN })] });
     const second = chatRequest({
