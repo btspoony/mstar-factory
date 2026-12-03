@@ -16,7 +16,7 @@ The Hub owns a managed home, an exact-version installer and one supervised proce
 - **Spawn `dsh` from `PATH` per call.** Rejected: the version and environment are not owned, and no startup gate or teardown proof is possible.
 - **Reuse dsh's own supervisor.** Rejected: the Hub still needs to own the listener/token ordering and the application-owned home; two supervisors drift in deadline, signal and descendant behavior.
 - **Best-effort cleanup after failures.** Rejected: it can mask the primary failure, delete an unconfirmed writer's tree, or leave a listener or process group alive after cancellation.
-- **Treat probe timeout as a version mismatch and reinstall.** Rejected after review: it turns a transient hang into a silent full reinstall; timeout and signal death now have distinct failure codes and only a genuine mismatch replaces the runtime.
+- **Treat probe timeout as a version mismatch and reinstall.** Rejected after review: it turns a transient hang into a silent full reinstall; timeout now has a distinct failure code, signal/nonzero deaths are failures rather than a version mismatch, and only a genuine mismatch replaces the runtime.
 
 ## Consequences
 
