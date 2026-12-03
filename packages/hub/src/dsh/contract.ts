@@ -49,6 +49,11 @@ export function contractsFor(generation: SnapshotGeneration): Readonly<Record<Pr
 const L3_TOOL_ROWS = ["tool-bash", "tool-pwsh", "tool-fs", "tool-fs-search", "tool-workflow", "tool-terminal", "tool-cordis"];
 const L3_TOOL_PREFIXES = ["tool-subagent"];
 
+/** dsh rows that rewrite admitted history; an episode is rotated, never condensed. */
+export const CONDENSATION_ROWS = ["compaction-basic", "command-compact", "tool-result-pruner", "image-offload"] as const;
+
+const CONDENSATION_ROW_SET = new Set<string>(CONDENSATION_ROWS);
+
 const l3ToolRows: Rule = {
   name: "l3-tool-rows-absent-or-disabled",
   check: (tree) =>
@@ -158,7 +163,37 @@ const consoleLoopbackHost: Rule = {
   },
 };
 
-const FOREMAN_RULES: readonly Rule[] = [l3ToolRows, agentPresetRegistry, credentialRows, noEvidenceWritableRoot];
+const condensationRowsClosed: Rule = {
+  name: "condensation-rows-absent-or-disabled",
+  check: (tree) =>
+    rowsOf(tree)
+      .filter((row) => CONDENSATION_ROW_SET.has(row.id) && !row.disabled)
+      .map((row) => ({ row: row.id, message: `row ${row.id} is enabled; admitted history is never replaced inside an episode` })),
+};
+
+const personaPrefixLiteral: Rule = {
+  name: "persona-prefix-literal",
+  check: (tree) => {
+    const row = rowsOf(tree).find((candidate) => candidate.id === "system-prompt");
+    if (row === undefined) return [{ row: "system-prompt", message: "system-prompt row is absent" }];
+    if (row.disabled) return [{ row: "system-prompt", message: "system-prompt row is disabled" }];
+    const config = isPlainObject(row.config) ? row.config : undefined;
+    const prefix = config?.["personaPrefix"];
+    if (typeof prefix !== "string") return [{ row: "system-prompt", message: "personaPrefix is not a string" }];
+    if (prefix.trim().length === 0) return [{ row: "system-prompt", message: "personaPrefix is empty after trimming" }];
+    if (prefix.includes("{{")) return [{ row: "system-prompt", message: "personaPrefix contains a template variable" }];
+    return [];
+  },
+};
+
+const FOREMAN_RULES: readonly Rule[] = [
+  l3ToolRows,
+  agentPresetRegistry,
+  credentialRows,
+  noEvidenceWritableRoot,
+  condensationRowsClosed,
+  personaPrefixLiteral,
+];
 
 function enabledProblems(tree: NormalizedTree, ids: readonly string[], kind: string): RuleCheck[] {
   const rows = new Map(rowsOf(tree).map((row) => [row.id, row]));

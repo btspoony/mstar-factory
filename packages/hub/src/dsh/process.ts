@@ -4,6 +4,7 @@
  * cannot outlive the stage it belongs to.
  */
 import { execFileSync, spawn } from "node:child_process";
+import { StringDecoder } from "node:string_decoder";
 import type { Readable, Writable } from "node:stream";
 
 export type TreeState = "gone" | "alive" | "unverified";
@@ -209,6 +210,15 @@ export interface Collected {
   readonly descendantsBeforeReclaim: TreeState;
 }
 
+/**
+ * A side channel over the raw streams: every chunk, decoded as UTF-8, before retention or truncation.
+ * A listener that receives chunks individually still sees whole characters, never a split sequence.
+ */
+export interface StreamObservation {
+  readonly onStdout?: (text: string) => void;
+  readonly onStderr?: (text: string) => void;
+}
+
 /** Decodes the collected bytes once, so a character split across two chunks is still one character. */
 function decode(chunks: readonly Buffer[]): string {
   const first = chunks[0];
@@ -231,12 +241,16 @@ function tailFromCodepoint(tail: Buffer): Buffer {
  * truncated and never a failure, and a descendant that outlives its leader is reclaimed once.
  * Captured stdout is decoded once, on first read.
  *
+ * `observe` is a pure side channel: it sees each chunk before the bound or the tail window decides
+ * what is kept, and never changes `stdout`, `stderr` or any failure classification.
+ *
  * `exitedObserved` is the reap fact: a settlement that only released the pipes keeps it false, so a
  * caller that mutates state afterwards can tell "reaped" from "bounded".
  */
 export async function collectTree(
   child: TreeChild,
   limits: CollectLimits,
+  observe: StreamObservation = {},
 ): Promise<Collected> {
   // Cancellation is owned for the whole collection/reclaim lifecycle, not just the child's exit:
   // the leader can exit while a descendant still holds the group, and the caller's abort must
@@ -260,7 +274,13 @@ export async function collectTree(
     let stdoutBytes = 0;
     let stderrBytes = 0;
     let oversized = false;
+    // Each stream decodes incrementally: the observer sees whole characters even when a sequence
+    // spans two chunks, and sees the chunk whether or not the bound or the tail window keeps it.
+    const stdoutDecoder = new StringDecoder("utf8");
+    const stderrDecoder = new StringDecoder("utf8");
     child.stdout.on("data", (chunk: Buffer) => {
+      const seen = observe.onStdout === undefined ? "" : stdoutDecoder.write(chunk);
+      if (seen.length > 0) observe.onStdout?.(seen);
       if (oversized) return;
       // The bound is on the bytes the child wrote, not on the UTF-16 length of what is kept.
       stdoutBytes += chunk.length;
@@ -272,6 +292,8 @@ export async function collectTree(
       if (stdoutMode === "capture") stdoutChunks.push(chunk);
     });
     child.stderr.on("data", (chunk: Buffer) => {
+      const seen = observe.onStderr === undefined ? "" : stderrDecoder.write(chunk);
+      if (seen.length > 0) observe.onStderr?.(seen);
       if (stderrMode === "tail") {
         if (limits.stderrBytes <= 0) return;
         if (chunk.length >= limits.stderrBytes) {
@@ -318,6 +340,21 @@ export async function collectTree(
   } finally {
     signal?.removeEventListener("abort", onAbort);
   }
+}
+
+/** The headless one-shot's stderr window: its tail is diagnostic, never a failure. */
+export const HEADLESS_STDERR_BYTES = 64 * 1024;
+
+/**
+ * Collects one headless one-shot: stdout kept in full, stderr kept as a tail, and every chunk of
+ * both handed to `observe` as it arrives, so the tail truncation cannot hide text from its scan.
+ */
+export function collectHeadless(child: TreeChild, observe: StreamObservation): Promise<Collected> {
+  return collectTree(
+    child,
+    { stdoutBytes: OUTPUT_LIMIT_BYTES, stderrBytes: HEADLESS_STDERR_BYTES, stderrMode: "tail" },
+    observe,
+  );
 }
 
 /**

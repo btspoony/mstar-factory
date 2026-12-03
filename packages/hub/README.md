@@ -8,7 +8,10 @@ command.
 Proves that one explicit dsh executable matches the factory's pinned composition
 (`0.2.3-alpha.3`, `src/dsh/pin.ts`) for the `headless`, `sdk` and `console` profiles. For each
 requested profile the guard runs `--dump-config` once, normalizes the tree, compares it against
-`src/dsh/snapshots/` and applies the boundary rules in `src/dsh/contract.ts`. A wrong version stops
+`src/dsh/snapshots/` and applies the boundary rules in `src/dsh/contract.ts`. The two foreman
+profiles must also show dsh's four condensation rows closed and a literal
+`system-prompt.personaPrefix`, so no foreman session can replace admitted history
+(`.agents/adr/proposed/architecture/2026-12-03-foreman-continuous-timeline-and-cache-episodes.md`). A wrong version stops
 the guard after `--version`, before any dump. Once the version passes, each requested profile is
 dumped and checked independently: a snapshot, boundary or dump failure on one profile is recorded
 and the next requested profile still runs, so one report names every failing profile. The guard

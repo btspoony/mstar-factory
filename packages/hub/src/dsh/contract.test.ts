@@ -5,7 +5,19 @@ import { DSH_PIN } from "./pin.ts";
 import type { SdkDisposition, SnapshotGeneration } from "./snapshot.ts";
 import type { NormalizedTree } from "./yaml.ts";
 
-const HEADLESS_IDS = ["credentials", "authorization", "deepseek-account", "agent-preset-registry", "tool-bash", "tool-jobs"];
+const HEADLESS_IDS = [
+  "credentials",
+  "authorization",
+  "deepseek-account",
+  "agent-preset-registry",
+  "tool-bash",
+  "tool-jobs",
+  "system-prompt",
+  "compaction-basic",
+  "command-compact",
+  "tool-result-pruner",
+  "image-offload",
+];
 const SDK_ONLY: Readonly<Record<string, SdkDisposition>> = { "sdk-app-startup": "required-enabled", "action-cards": "closed" };
 
 function generation(options: { readonly closure?: Readonly<Record<string, SdkDisposition>>; readonly headless?: readonly string[] } = {}): SnapshotGeneration {
@@ -47,6 +59,7 @@ const HEADLESS_TREE = [
   { id: "deepseek-account", name: "deepseek-account" },
   { id: "agent-preset-registry", name: "agent-preset-registry" },
   { id: "tool-bash", disabled: true },
+  { id: "system-prompt", config: { personaPrefix: "You are the factory foreman." } },
 ];
 
 const SDK_TREE = [...HEADLESS_TREE, { id: "sdk-app-startup" }, { id: "action-cards", disabled: true }];
@@ -99,6 +112,37 @@ describe("headless contract", () => {
     const tree = [...HEADLESS_TREE, { id: "sandbox-policy", config: { additionalWritableRoots: { __jsExpr: "ctx.headlessStartup.additionalWritableRoots" } } }];
     expect(checkContract(CONTRACTS.headless, tree)).toEqual([]);
   });
+
+  it("fails an enabled condensation row naming the row", () => {
+    expect(names(checkContract(CONTRACTS.headless, [...HEADLESS_TREE, { id: "compaction-basic" }]))).toEqual([
+      "condensation-rows-absent-or-disabled:compaction-basic",
+    ]);
+  });
+
+  it("passes a disabled condensation row and an absent one", () => {
+    expect(checkContract(CONTRACTS.headless, [...HEADLESS_TREE, { id: "image-offload", disabled: true }])).toEqual([]);
+    expect(checkContract(CONTRACTS.headless, [...HEADLESS_TREE, { id: "command-compact", disabled: true }])).toEqual([]);
+  });
+
+  it("fails a templated personaPrefix naming the row", () => {
+    const tree = HEADLESS_TREE.map((row) => (row.id === "system-prompt" ? { ...row, config: { personaPrefix: "You are {{model}}." } } : row));
+    expect(names(checkContract(CONTRACTS.headless, tree))).toEqual(["persona-prefix-literal:system-prompt"]);
+  });
+
+  it("fails a disabled system-prompt row naming it", () => {
+    const tree = HEADLESS_TREE.map((row) => (row.id === "system-prompt" ? { ...row, disabled: true } : row));
+    expect(names(checkContract(CONTRACTS.headless, tree))).toEqual(["persona-prefix-literal:system-prompt"]);
+  });
+
+  it("fails a blank personaPrefix naming the row", () => {
+    const tree = HEADLESS_TREE.map((row) => (row.id === "system-prompt" ? { ...row, config: { personaPrefix: "   " } } : row));
+    expect(names(checkContract(CONTRACTS.headless, tree))).toEqual(["persona-prefix-literal:system-prompt"]);
+  });
+
+  it("fails a missing system-prompt row naming it", () => {
+    const tree = HEADLESS_TREE.filter((row) => row.id !== "system-prompt");
+    expect(names(checkContract(CONTRACTS.headless, tree))).toEqual(["persona-prefix-literal:system-prompt"]);
+  });
 });
 
 describe("sdk contract", () => {
@@ -137,6 +181,27 @@ describe("sdk contract", () => {
 
   it("accepts a headless row the closure table does not classify", () => {
     expect(checkContract(CONTRACTS.sdk, [...SDK_TREE, { id: "tool-jobs" }])).toEqual([]);
+  });
+
+  it("fails an enabled sdk condensation row naming the row", () => {
+    expect(names(checkContract(CONTRACTS.sdk, [...SDK_TREE, { id: "tool-result-pruner" }]))).toEqual([
+      "condensation-rows-absent-or-disabled:tool-result-pruner",
+    ]);
+  });
+
+  it("fails a templated sdk personaPrefix naming the row", () => {
+    const tree = SDK_TREE.map((row) => (row.id === "system-prompt" ? { ...row, config: { personaPrefix: "You are {{model}}." } } : row));
+    expect(names(checkContract(CONTRACTS.sdk, tree))).toEqual(["persona-prefix-literal:system-prompt"]);
+  });
+
+  it("fails a disabled system-prompt row naming it", () => {
+    const tree = SDK_TREE.map((row) => (row.id === "system-prompt" ? { ...row, disabled: true } : row));
+    expect(names(checkContract(CONTRACTS.sdk, tree))).toEqual(["persona-prefix-literal:system-prompt"]);
+  });
+
+  it("fails a blank personaPrefix naming the row", () => {
+    const tree = SDK_TREE.map((row) => (row.id === "system-prompt" ? { ...row, config: { personaPrefix: "   " } } : row));
+    expect(names(checkContract(CONTRACTS.sdk, tree))).toEqual(["persona-prefix-literal:system-prompt"]);
   });
 
   it("binds the closure table and headless baseline to the supplied generation", () => {

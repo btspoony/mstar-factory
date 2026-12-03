@@ -407,10 +407,12 @@
       "name": "@deepseek-ai/dsh-token-meter"
     },
     {
+      "disabled": true,
       "id": "compaction-basic",
       "name": "@deepseek-ai/dsh-compaction-basic"
     },
     {
+      "disabled": true,
       "id": "command-compact",
       "name": "@deepseek-ai/dsh-command-compact"
     },
@@ -510,10 +512,12 @@
         "tailChars": 1024,
         "thresholdChars": 8192
       },
+      "disabled": true,
       "id": "tool-result-pruner",
       "name": "@deepseek-ai/dsh-compaction-tool-result-pruner"
     },
     {
+      "disabled": true,
       "id": "image-offload",
       "name": "@deepseek-ai/dsh-compaction-image-offload"
     },
@@ -599,7 +603,7 @@
     },
     {
       "config": {
-        "personaPrefix": "You are a coding agent powered by the {{model}} model."
+        "personaPrefix": "You are the factory foreman."
       },
       "id": "system-prompt",
       "name": "@deepseek-ai/dsh-system-prompt"

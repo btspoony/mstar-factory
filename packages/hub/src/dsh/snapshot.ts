@@ -1182,6 +1182,8 @@ export const EVIDENCE_OWNED: readonly string[] = [
   "sdk-only-rows.json",
   "smoke-session.jsonl",
   "smoke-result.txt",
+  "smoke-requests.jsonl",
+  "layout-result.txt",
   ...PROFILE_IDS.flatMap((id) => [`${id}.1.yml`, `${id}.2.yml`, `${id}.json`]),
 ];
 
