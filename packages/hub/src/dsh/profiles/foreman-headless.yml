@@ -33,3 +33,22 @@
 
 - id: tool-workflow
   disabled: true
+
+# A cache-stable episode never replaces admitted history: dsh's condensation rows stay closed
+# (proposed/architecture/2026-12-03-foreman-continuous-timeline-and-cache-episodes.md).
+- id: compaction-basic
+  disabled: true
+
+- id: command-compact
+  disabled: true
+
+- id: tool-result-pruner
+  disabled: true
+
+- id: image-offload
+  disabled: true
+
+# `--patch` replaces a row's whole `config`; the dumped config holds only this key.
+- id: system-prompt
+  config:
+    personaPrefix: "You are the factory foreman."
