@@ -198,8 +198,13 @@ export function npmInstallArgs(npmCli: string, staging: string, registry?: strin
   return args;
 }
 
-/** The npm child's allowlist: no `NODE_OPTIONS`, provider key or Hub bearer is inherited. */
-export function npmInstallEnv(staging: string, cacheDir: string, env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+/** Restrict inherited secrets; on win32 preserve system DLL and per-user npmrc/cache paths. */
+export function npmInstallEnv(
+  staging: string,
+  cacheDir: string,
+  env: NodeJS.ProcessEnv,
+  platform: NodeJS.Platform = process.platform,
+): NodeJS.ProcessEnv {
   const child: NodeJS.ProcessEnv = {
     HOME: staging,
     npm_config_cache: cacheDir,
@@ -207,6 +212,11 @@ export function npmInstallEnv(staging: string, cacheDir: string, env: NodeJS.Pro
   };
   if (env.PATH !== undefined) child.PATH = env.PATH;
   if (env.TMPDIR !== undefined) child.TMPDIR = env.TMPDIR;
+  if (platform === "win32") {
+    for (const key of ["SystemRoot", "APPDATA", "LOCALAPPDATA", "USERPROFILE", "ComSpec", "PATHEXT"]) {
+      if (env[key] !== undefined) child[key] = env[key];
+    }
+  }
   return child;
 }
 
