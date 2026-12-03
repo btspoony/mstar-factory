@@ -941,7 +941,7 @@ describe("probeVersion", () => {
       expect(result.ok).toBe(false);
       if (result.ok) return;
       expect(result.code).toBe("DSH_INSTALL_TIMEOUT");
-      expect(result.message).toContain("75 ms");
+      expect(result.message).toBe("DSH_INSTALL_TIMEOUT: the probe did not finish within 75 ms");
     },
   );
 
