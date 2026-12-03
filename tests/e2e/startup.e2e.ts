@@ -647,6 +647,22 @@ async function containFailure<T>(stop: () => Promise<T>, backup: () => Promise<E
   }
 }
 
+/** Stop only targets whose independent absence has not already been established. */
+async function backupRawPair(
+  memberPid: number,
+  leaderPid: number | undefined,
+  absence: { readonly member: boolean; readonly leader: boolean },
+  stopMember = stopDetachedMember,
+  stopLeader = stopStandIn,
+): Promise<Error | undefined> {
+  const memberStop = await settle(absence.member ? Promise.resolve(undefined) : stopMember(memberPid));
+  const leaderStop = await settle(absence.leader || leaderPid === undefined ? Promise.resolve(undefined) : stopLeader(leaderPid));
+  return mergeFailures(
+    memberStop.ok ? memberStop.value : memberStop.error,
+    leaderStop.ok ? leaderStop.value : leaderStop.error instanceof Error ? leaderStop.error : new Error(String(leaderStop.error)),
+  );
+}
+
 /**
  * The one raw leader launch, used by both raw cases and the refused second-launch regression. Node
  * reports a refused spawn asynchronously, so the child's `error` is owned from the launch: the real
@@ -2454,6 +2470,7 @@ describe("startup", () => {
       primary = cause;
     }
     const expectedStop = `liveness probe for detached member ${memberPid} failed: kill EPERM`;
+    const absence = { member: false, leader: false };
     const expected = await containFailure(
       async () => {
         try {
@@ -2465,6 +2482,8 @@ describe("startup", () => {
         const leaderObservation = await settle(
           leaderPid === undefined ? Promise.resolve("gone" as const) : awaitTreeGone(leaderPid, { timeoutMs: STOP_PROOF_MS }),
         );
+        absence.member = memberObservation.ok && memberObservation.value;
+        absence.leader = leaderObservation.ok && leaderObservation.value === "gone";
         const absenceMs = Number(process.hrtime.bigint() - launchAt) / 1e6;
         if (!memberObservation.ok) verification = mergeFailures(memberObservation.error, verification);
         if (!leaderObservation.ok) verification = mergeFailures(leaderObservation.error, verification);
@@ -2478,14 +2497,7 @@ describe("startup", () => {
         }
         return refusedProbeOutcome(primary, verification, stop, expectedStop);
       },
-      async () => {
-        const memberStop = await settle(stopDetachedMember(memberPid));
-        const leaderStop = await settle(leaderPid === undefined ? Promise.resolve(undefined) : stopStandIn(leaderPid));
-        return mergeFailures(
-          memberStop.ok ? memberStop.value : memberStop.error,
-          leaderStop.ok ? leaderStop.value : leaderStop.error instanceof Error ? leaderStop.error : new Error(String(leaderStop.error)),
-        );
-      },
+      () => backupRawPair(memberPid, leaderPid, absence),
     );
     let escaped: unknown;
     try {
@@ -2501,6 +2513,39 @@ describe("startup", () => {
     expect(composed.cause).toBe(primary);
     expect(composed.message).toContain("captured primary beside a refused probe");
     expect(composed.message).toContain(expectedStop);
+  });
+
+  it("does not signal a confirmed-gone member when failed-gate backup stops the leader", async () => {
+    const memberPid = await launchMember();
+    let leaderPid: number | undefined;
+    let memberGone = false;
+    let leaderGone = false;
+    const calls: number[] = [];
+    const primary = new Error("leader absence was not proven");
+    try {
+      leaderPid = await launchLeader(process.execPath, ["-e", STAND_IN_MEMBER]);
+      const memberStop = await stopDetachedMember(memberPid);
+      memberGone = await pidGone(memberPid);
+      expect(memberStop).toBeUndefined();
+      expect(memberGone).toBe(true);
+      expect(pidAlive(leaderPid)).toBe(true);
+      await expect(containFailure(
+        async () => { throw primary; },
+        () => backupRawPair(
+          memberPid,
+          leaderPid,
+          { member: memberGone, leader: false },
+          async (pid) => { calls.push(pid); return undefined; },
+          async (pid) => { calls.push(-pid); return stopStandIn(pid); },
+        ),
+      )).rejects.toBe(primary);
+      leaderGone = (await awaitTreeGone(leaderPid, { timeoutMs: STOP_PROOF_MS })) === "gone";
+      expect(calls).toEqual([-leaderPid]);
+      expect(leaderGone).toBe(true);
+    } finally {
+      if (!memberGone) await stopDetachedMember(memberPid);
+      if (leaderPid !== undefined && !leaderGone) await stopStandIn(leaderPid);
+    }
   });
 
   it("fails the refused-probe gate with the captured primary and the complete stop diagnostic", () => {
