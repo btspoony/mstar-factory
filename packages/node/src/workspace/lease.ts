@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { err, ok, type CellId, type FactoryId, type Result } from "../domain/index.js";
+import { err, ok, type CellId, type FactoryId, type Result } from "../domain/index.ts";
 
 /** Opaque handle over the `hub-state.sqlite` file; the Hub is its only writer. */
 export interface LeaseDb {

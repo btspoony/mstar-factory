@@ -98,8 +98,23 @@ function profileLines(report: GuardReport): string[] {
   return rows.map((row) => `${row.id.padEnd(idWidth)}  ${row.version.padEnd(versionWidth)}  ${row.status}`);
 }
 
+/**
+ * One physical line: CR/LF, other C0/C1 controls and U+2028/U+2029 become visible escapes, so a
+ * child cannot move the cursor, erase a line or split the diagnostic it appears in.
+ */
+export function oneLine(value: string): string {
+  // oxlint-disable-next-line no-control-regex -- escaping these controls is the point
+  return value.replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/g, (char) =>
+    char === "\n" ? "\\n" : char === "\r" ? "\\r" : char === "\t" ? "\\t" : `\\u${char.charCodeAt(0).toString(16).padStart(4, "0")}`,
+  );
+}
+
 /** One line per violation: kind, profile, the offending path or row, then the cause. */
-function violationLine(violation: GuardViolation): string {
+export function violationLine(violation: GuardViolation): string {
+  return oneLine(violationLayout(violation));
+}
+
+function violationLayout(violation: GuardViolation): string {
   switch (violation.kind) {
     case "version":
       return `version  expected ${violation.expected} found ${violation.found ?? "-"}`;
@@ -128,6 +143,9 @@ function human(report: GuardReport): string {
     ? `dsh ${version} pass ${passCount}`
     : `dsh ${version} fail ${passCount}, ${count} violation${count === 1 ? "" : "s"}`;
   const lines = [summary, ...profileLines(report), ...report.violations.map(violationLine)];
+  // Retained evidence is rendered beside the verdict, never folded into it.
+  for (const item of report.cleanup ?? []) lines.push(`cleanup  ${oneLine(item)}`);
+  for (const item of report.recovery ?? []) lines.push(`recovery  ${oneLine(item)}`);
   return `${lines.join("\n")}\n`;
 }
 

@@ -1,0 +1,1154 @@
+import { spawnSync } from "node:child_process";
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
+import { createServer, type Server } from "node:net";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { openLeaseDb, type LeaseDb } from "@mstar-factory/node";
+import type { GuardReport } from "./dsh/guard.js";
+import { resolveManagedHome, type ManagedHome } from "./dsh/managed-home.js";
+import { startServer, type ServerHandle } from "./server.js";
+import {
+  serveMain,
+  startListener,
+  stop,
+  type ListenerSeams,
+  type RunningHub,
+  type ServeOptions,
+} from "./serve.js";
+import { readToken } from "./token.js";
+
+/** Every lease handle the listener opened, so a failed start can be checked for closing it. */
+const opened: LeaseDb[] = [];
+
+const dirs: string[] = [];
+
+/** Signal handlers a successful start installed; removed so none survives into the next test. */
+const signalCleanups: (() => void)[] = [];
+
+afterEach(() => {
+  for (const cleanup of signalCleanups.splice(0)) cleanup();
+  for (const db of opened.splice(0)) if (db.connection.isOpen) db.close();
+  for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
+  vi.restoreAllMocks();
+});
+
+function stateDir(): string {
+  const dir = mkdtempSync(join(tmpdir(), "mstar-serve-"));
+  dirs.push(dir);
+  return dir;
+}
+
+/** Seams carrying the real calls plus a recorder for every lease handle opened. */
+function trackingSeams(overrides: ListenerSeams = {}): ListenerSeams {
+  return {
+    ...overrides,
+    openDb: (dir) => {
+      const db = (overrides.openDb ?? openLeaseDb)(dir);
+      opened.push(db);
+      return db;
+    },
+  };
+}
+
+async function boundPort(server: Server): Promise<number> {
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const address = server.address();
+  return typeof address === "object" && address !== null ? address.port : 0;
+}
+
+describe("hub startListener", () => {
+  it("binds a free port, publishes the token after the bind and prints the ready line", async () => {
+    const dir = stateDir();
+    const log = vi.spyOn(console, "log").mockImplementation(() => undefined);
+
+    const hub = await startListener({ dir }, 0);
+    try {
+      expect(hub.port).toBeGreaterThan(0);
+      expect(hub.port).toBe(hub.server.port);
+      // Published only once the listener owns the port; the file answers with the live bearer.
+      expect(readToken(dir)).toBe(hub.token);
+      expect(hub.db.connection.isOpen).toBe(true);
+      expect(log).toHaveBeenCalledWith(
+        `hub: listening on http://127.0.0.1:${hub.port} (state ${dir})`,
+      );
+      const health = await fetch(`http://127.0.0.1:${hub.port}/health`);
+      expect(health.status).toBe(200);
+    } finally {
+      await stop(hub.server, hub.db);
+    }
+  });
+
+  it("rejects an occupied port, writes no token and closes the lease database", async () => {
+    const dir = stateDir();
+    const blocker = createServer();
+    const port = await boundPort(blocker);
+    try {
+      await expect(startListener({ dir }, port, trackingSeams())).rejects.toThrow(
+        /^HUB_PORT_OCCUPIED/,
+      );
+    } finally {
+      await new Promise<void>((resolve) => blocker.close(() => resolve()));
+    }
+
+    expect(readToken(dir)).toBeUndefined();
+    expect(opened).toHaveLength(1);
+    expect(opened[0]?.connection.isOpen).toBe(false);
+  });
+
+  it("closes the lease database and opens no listener when token generation fails", async () => {
+    const dir = stateDir();
+    let binds = 0;
+    const start: NonNullable<ListenerSeams["startServer"]> = async () => {
+      binds += 1;
+      throw new Error("must not bind");
+    };
+
+    await expect(
+      startListener(
+        { dir },
+        0,
+        trackingSeams({
+          generateToken: () => {
+            throw new Error("ENTROPY_UNAVAILABLE");
+          },
+          startServer: start,
+        }),
+      ),
+    ).rejects.toThrow("ENTROPY_UNAVAILABLE");
+
+    expect(binds).toBe(0);
+    expect(readToken(dir)).toBeUndefined();
+    expect(opened).toHaveLength(1);
+    expect(opened[0]?.connection.isOpen).toBe(false);
+  });
+
+  it("rejects a pre-aborted signal before it opens the lease database", async () => {
+    const dir = stateDir();
+    const controller = new AbortController();
+    controller.abort();
+    let binds = 0;
+    const start: NonNullable<ListenerSeams["startServer"]> = async () => {
+      binds += 1;
+      throw new Error("must not bind");
+    };
+
+    await expect(
+      startListener({ dir }, 0, trackingSeams({ signal: controller.signal, startServer: start })),
+    ).rejects.toThrow(/^HUB_STARTUP_CANCELLED: /);
+
+    expect(binds).toBe(0);
+    expect(opened).toHaveLength(0);
+    expect(readToken(dir)).toBeUndefined();
+  });
+
+  it("closes a listener bound while the signal fired, without publishing a token", async () => {
+    const dir = stateDir();
+    const controller = new AbortController();
+    const closed: (boolean | undefined)[] = [];
+    const start: NonNullable<ListenerSeams["startServer"]> = async () => {
+      // The abort lands while the bind is in flight; only the post-bind check can see it.
+      controller.abort();
+      return {
+        port: 4280,
+        address: "127.0.0.1",
+        close: (force?: boolean) => {
+          closed.push(force);
+          return Promise.resolve();
+        },
+      } as unknown as ServerHandle;
+    };
+
+    await expect(
+      startListener({ dir }, 0, trackingSeams({ signal: controller.signal, startServer: start })),
+    ).rejects.toThrow(/^HUB_STARTUP_CANCELLED: /);
+
+    expect(closed).toEqual([true]);
+    expect(readToken(dir)).toBeUndefined();
+    expect(opened).toHaveLength(1);
+    expect(opened[0]?.connection.isOpen).toBe(false);
+  });
+
+  it("rejects an unwritable token directory and closes the listener and lease database", async () => {
+    const dir = stateDir();
+    // A directory in the token's place fails the rename after the listener has already bound.
+    mkdirSync(join(dir, "hub.token"));
+    let bound: ServerHandle | undefined;
+    let closed = false;
+    const start: NonNullable<ListenerSeams["startServer"]> = async (input) => {
+      const handle = await startServer(input);
+      bound = handle;
+      return {
+        ...handle,
+        close: (force?: boolean) => {
+          closed = true;
+          return handle.close(force);
+        },
+      };
+    };
+
+    await expect(
+      startListener({ dir }, 0, trackingSeams({ startServer: start })),
+    ).rejects.toThrow(/^HUB_TOKEN_UNWRITABLE: /);
+
+    expect(bound?.port).toBeGreaterThan(0);
+    expect(closed).toBe(true);
+    // The publication never replaced the directory and left no staging file behind.
+    expect(statSync(join(dir, "hub.token")).isDirectory()).toBe(true);
+    expect(readdirSync(dir).filter((entry) => entry.startsWith("hub.token.new-"))).toEqual([]);
+    expect(opened).toHaveLength(1);
+    expect(opened[0]?.connection.isOpen).toBe(false);
+  });
+});
+
+/** Removes the signal handlers a successful start installed, so none leaks into the next test. */
+function ownSignals(): () => void {
+  const signals = ["SIGINT", "SIGTERM"] as const;
+  const before = signals.map((signal) => process.listeners(signal));
+  const cleanup = (): void => {
+    signals.forEach((signal, index) => {
+      for (const listener of process.listeners(signal)) {
+        if (!before[index]?.includes(listener)) process.removeListener(signal, listener);
+      }
+    });
+  };
+  signalCleanups.push(cleanup);
+  return cleanup;
+}
+
+const fakeHub = {
+  server: { port: 4270, address: "127.0.0.1", close: () => Promise.resolve() },
+  db: { close: () => undefined },
+  token: "serve-main-token",
+  port: 4270,
+} as unknown as RunningHub;
+
+const fakeHome = {
+  identity: { path: "/managed", dev: 1, ino: 2 },
+  handle: { identity: { path: "/managed", dev: 1, ino: 2 }, fd: 3, close: () => undefined },
+  verify: () => undefined,
+  close: () => undefined,
+} as unknown as ManagedHome;
+
+/** Recording runtime seams: each call appends its name, so the startup order is observable. */
+function runtimeSeams(
+  calls: string[],
+  overrides: Partial<Pick<ServeOptions, "resolveHome" | "openHome" | "install" | "assert" | "start">> = {},
+): Pick<ServeOptions, "resolveHome" | "openHome" | "install" | "assert" | "start"> {
+  return {
+    resolveHome: () => {
+      calls.push("resolveHome");
+      return { ok: true, path: "/managed", ownership: "absent" };
+    },
+    openHome: () => {
+      calls.push("openHome");
+      return fakeHome;
+    },
+    install: async () => {
+      calls.push("install");
+      return { ok: true, status: "installed", runtime: { executable: "/managed/runtime/bin.js", version: "0.2.3-alpha.3" } };
+    },
+    assert: async () => {
+      calls.push("assert");
+      return { ok: true, version: "0.2.3-alpha.3", profiles: [], violations: [] };
+    },
+    start: async () => {
+      calls.push("start");
+      return fakeHub;
+    },
+    ...overrides,
+  };
+}
+
+describe("hub serveMain", () => {
+  it("runs resolveHome, openHome, install, assert and start in order", async () => {
+    const calls: string[] = [];
+    const exits: number[] = [];
+    vi.spyOn(console, "log").mockImplementation(() => undefined);
+    const cleanup = ownSignals();
+    try {
+      const code = await serveMain({
+        assertRuntime: true,
+        env: { MSTAR_HUB_STATE_DIR: stateDir(), MSTAR_DSH_HOME: "/managed" },
+        exit: (value) => exits.push(value),
+        ...runtimeSeams(calls),
+      });
+      expect(code).toBe(0);
+      expect(exits).toEqual([]);
+      expect(calls).toEqual(["resolveHome", "openHome", "install", "assert", "start"]);
+    } finally {
+      cleanup();
+    }
+  });
+
+  it("exits 1 on an install refusal and never asserts or starts", async () => {
+    const calls: string[] = [];
+    const exits: number[] = [];
+    const error = vi.spyOn(console, "error").mockImplementation(() => undefined);
+
+    const code = await serveMain({
+      assertRuntime: true,
+      env: { MSTAR_HUB_STATE_DIR: stateDir(), MSTAR_DSH_HOME: "/managed" },
+      exit: (value) => exits.push(value),
+      ...runtimeSeams(calls, {
+        install: async () => ({ ok: false, code: "DSH_INSTALL_FAILED", message: "DSH_INSTALL_FAILED: boom" }),
+      }),
+    });
+
+    expect(code).toBe(1);
+    expect(exits).toEqual([1]);
+    expect(error).toHaveBeenCalledWith("hub: DSH_INSTALL_FAILED: boom");
+    expect(calls).toEqual(["resolveHome", "openHome"]);
+  });
+
+  it("renders install refusal cleanup and recovery as separate redacted hub lines", async () => {
+    const calls: string[] = [];
+    const exits: number[] = [];
+    const error = vi.spyOn(console, "error").mockImplementation(() => undefined);
+
+    const code = await serveMain({
+      assertRuntime: true,
+      env: { MSTAR_HUB_STATE_DIR: stateDir(), MSTAR_DSH_HOME: "/managed" },
+      exit: (value) => exits.push(value),
+      ...runtimeSeams(calls, {
+        install: async () => ({
+          ok: false,
+          code: "DSH_INSTALL_PUBLISH_FAILED",
+          message: "DSH_INSTALL_PUBLISH_FAILED: publication refused",
+          cleanup: ["/managed/.staging-leftover"],
+          recovery: ["/managed/runtime.old-1 sk-live-abcdefghijklmnopqrstuvwx"],
+        }),
+      }),
+    });
+
+    expect(code).toBe(1);
+    expect(exits).toEqual([1]);
+    expect(calls).toEqual(["resolveHome", "openHome"]);
+    const lines = error.mock.calls.map((call) => String(call[0]));
+    expect(lines[0]).toBe("hub: DSH_INSTALL_PUBLISH_FAILED: publication refused");
+    expect(lines).toContain("hub: cleanup: /managed/.staging-leftover");
+    expect(lines).toContain("hub: recovery: /managed/runtime.old-1 [redacted]");
+    for (const line of lines) expect(line).not.toMatch(/sk-[A-Za-z0-9_-]{16,}/);
+  });
+
+  it("reports install and home cleanup residue while keeping a usable start", async () => {
+    const calls: string[] = [];
+    const exits: number[] = [];
+    const error = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    vi.spyOn(console, "log").mockImplementation(() => undefined);
+    const cleanup = ownSignals();
+    const home = { ...fakeHome, cleanup: ["/managed/.marker.tmp"] } as unknown as ManagedHome;
+    try {
+      const code = await serveMain({
+        assertRuntime: true,
+        env: { MSTAR_HUB_STATE_DIR: stateDir(), MSTAR_DSH_HOME: "/managed" },
+        exit: (value) => exits.push(value),
+        ...runtimeSeams(calls, {
+          openHome: () => {
+            calls.push("openHome");
+            return home;
+          },
+          install: async () => {
+            calls.push("install");
+            return {
+              ok: true,
+              status: "installed",
+              runtime: { executable: "/managed/runtime/bin.js", version: "0.2.3-alpha.3" },
+              cleanup: ["/managed/.install.lock"],
+            };
+          },
+        }),
+      });
+
+      expect(code).toBe(0);
+      expect(exits).toEqual([]);
+      expect(calls).toEqual(["resolveHome", "openHome", "install", "assert", "start"]);
+      const lines = error.mock.calls.map((call) => String(call[0]));
+      expect(lines).toContain("hub: cleanup: /managed/.marker.tmp");
+      expect(lines).toContain("hub: cleanup: /managed/.install.lock");
+    } finally {
+      cleanup();
+    }
+  });
+
+  it("closes the managed home before the listener starts", async () => {
+    const calls: string[] = [];
+    vi.spyOn(console, "log").mockImplementation(() => undefined);
+    const cleanup = ownSignals();
+    const home = { ...fakeHome, close: () => calls.push("closeHome") } as unknown as ManagedHome;
+    try {
+      const code = await serveMain({
+        assertRuntime: true,
+        env: { MSTAR_HUB_STATE_DIR: stateDir(), MSTAR_DSH_HOME: "/managed" },
+        exit: () => undefined,
+        ...runtimeSeams(calls, {
+          openHome: () => {
+            calls.push("openHome");
+            return home;
+          },
+        }),
+      });
+
+      expect(code).toBe(0);
+      expect(calls).toEqual(["resolveHome", "openHome", "install", "closeHome", "assert", "start"]);
+    } finally {
+      cleanup();
+    }
+  });
+
+  it("closes the managed home before a non-returning install refusal exits", async () => {
+    const calls: string[] = [];
+    const exits: number[] = [];
+    const error = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    const home = { ...fakeHome, close: () => calls.push("closeHome") } as unknown as ManagedHome;
+
+    const code = await serveMain({
+      assertRuntime: true,
+      env: { MSTAR_HUB_STATE_DIR: stateDir(), MSTAR_DSH_HOME: "/managed" },
+      exit: (value) => {
+        calls.push(`exit:${value}`);
+        exits.push(value);
+      },
+      ...runtimeSeams(calls, {
+        openHome: () => {
+          calls.push("openHome");
+          return home;
+        },
+        install: async () => {
+          calls.push("install");
+          return { ok: false, code: "DSH_INSTALL_FAILED", message: "DSH_INSTALL_FAILED: boom" };
+        },
+      }),
+    });
+
+    expect(code).toBe(1);
+    expect(exits).toEqual([1]);
+    expect(calls).toEqual(["resolveHome", "openHome", "install", "closeHome", "exit:1"]);
+    expect(error).toHaveBeenCalledWith("hub: DSH_INSTALL_FAILED: boom");
+  });
+
+  it("prints exactly one redacted line per assert violation, even with multiline messages", async () => {
+    const calls: string[] = [];
+    const exits: number[] = [];
+    const error = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    const failing: GuardReport = {
+      ok: false,
+      version: null,
+      profiles: [],
+      violations: [
+        {
+          kind: "launch",
+          stage: "version",
+          code: "BAD_OUTPUT",
+          message: "failed sk-live-abcdefghijklmnopqrstuvwx\ndsh stderr: second line\r\nthird\u001b[2K\u2028fourth",
+        },
+        { kind: "version", expected: "0.2.3-alpha.3", found: null },
+        { kind: "boundary", profile: "console", rule: "provider-key", message: "first line\nsecond line" },
+      ],
+    };
+
+    const code = await serveMain({
+      assertRuntime: true,
+      env: { MSTAR_HUB_STATE_DIR: stateDir(), MSTAR_DSH_HOME: "/managed" },
+      exit: (value) => exits.push(value),
+      ...runtimeSeams(calls, {
+        assert: async () => {
+          calls.push("assert");
+          return failing;
+        },
+      }),
+    });
+
+    expect(code).toBe(1);
+    expect(exits).toEqual([1]);
+    expect(calls).toEqual(["resolveHome", "openHome", "install", "assert"]);
+    expect(error.mock.calls.length).toBe(4);
+    const lines = error.mock.calls.map((call) => String(call[0]));
+    expect(lines.some((line) => line.includes("DSH_ASSERT_FAILED"))).toBe(true);
+    expect(lines).toContain("version  expected 0.2.3-alpha.3 found -");
+    for (const line of lines) {
+      expect(line).not.toMatch(/[\r\n]/);
+      // oxlint-disable-next-line no-control-regex -- the assertion is that none survived
+      expect(line).not.toMatch(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/);
+      expect(line).not.toMatch(/sk-[A-Za-z0-9_-]{16,}/);
+    }
+    expect(lines.join("\n")).toContain("dsh stderr: second line");
+    expect(lines.join("\n")).toContain("\\u001b[2K");
+    expect(lines.join("\n")).toContain("\\u2028");
+  });
+
+  it("fails through DSH_ASSERT_FAILED without opening a listener when the validation home cannot be created", () => {
+    const work = mkdtempSync(join(tmpdir(), "mstar-serve-tmp-"));
+    dirs.push(work);
+    // Never created: `mkdtempSync` cannot use this TMPDIR.
+    const missing = join(work, "missing-tmp");
+    const marker = join(work, "started");
+    const script = join(work, "child.mjs");
+    const serveUrl = new URL("./serve.ts", import.meta.url).href;
+    writeFileSync(
+      script,
+      `
+import { writeFileSync } from "node:fs";
+import { serveMain } from ${JSON.stringify(serveUrl)};
+
+const home = {
+  identity: { path: "/managed", dev: 1, ino: 2 },
+  handle: { identity: { path: "/managed", dev: 1, ino: 2 }, fd: 3, close: () => undefined },
+  verify: () => undefined,
+  close: () => undefined,
+};
+
+await serveMain({
+  assertRuntime: true,
+  env: {
+    MSTAR_HUB_STATE_DIR: process.env.MSTAR_HUB_STATE_DIR,
+    MSTAR_DSH_HOME: "/managed",
+  },
+  resolveHome: () => ({ ok: true, path: "/managed", ownership: "absent" }),
+  openHome: () => home,
+  install: async () => ({
+    ok: true,
+    status: "installed",
+    runtime: { executable: "/managed/runtime/bin.js", version: "0.2.3-alpha.3" },
+  }),
+  assert: async () => {
+    throw new Error("the guard must not run without a validation home");
+  },
+  start: async () => {
+    writeFileSync(process.env.MSTAR_TEST_STARTED, "started");
+    throw new Error("the listener must not start");
+  },
+});
+
+// Reaching this line means the named assertion route did not fire.
+process.exit(9);
+`,
+    );
+
+    const result = spawnSync(process.execPath, [script], {
+      encoding: "utf8",
+      timeout: 30_000,
+      env: {
+        ...process.env,
+        TMPDIR: missing,
+        MSTAR_HUB_STATE_DIR: join(work, "state"),
+        MSTAR_TEST_STARTED: marker,
+      },
+    });
+
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain("DSH_ASSERT_FAILED");
+    expect(result.stderr).toContain("validation home unavailable");
+    expect(existsSync(marker)).toBe(false);
+  });
+
+  it("preserves the guard report when the validation home cannot be removed", async () => {
+    const calls: string[] = [];
+    const exits: number[] = [];
+    const error = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    let leaked: string | undefined;
+    try {
+      const code = await serveMain({
+        assertRuntime: true,
+        env: { MSTAR_HUB_STATE_DIR: stateDir(), MSTAR_DSH_HOME: "/managed" },
+        exit: (value) => exits.push(value),
+        ...runtimeSeams(calls, {
+          assert: async (target) => {
+            calls.push("assert");
+            writeFileSync(join(target.dshHome, "kept"), "x");
+            // Without write permission on the directory, `rmSync` cannot remove the entry.
+            chmodSync(target.dshHome, 0o500);
+            leaked = target.dshHome;
+            return {
+              ok: false,
+              version: null,
+              profiles: [],
+              violations: [{ kind: "version", expected: "0.2.3-alpha.3", found: null }],
+            };
+          },
+        }),
+      });
+
+      expect(code).toBe(1);
+      expect(exits).toEqual([1]);
+      expect(calls).toEqual(["resolveHome", "openHome", "install", "assert"]);
+      const lines = error.mock.calls.map((call) => String(call[0]));
+      expect(lines).toContain("hub: DSH_ASSERT_FAILED: 2 violations");
+      // The guard's own report is preserved beside the cleanup failure.
+      expect(lines).toContain("version  expected 0.2.3-alpha.3 found -");
+      expect(lines.some((line) => line.includes("validation home not removed"))).toBe(true);
+    } finally {
+      if (leaked !== undefined) {
+        chmodSync(leaked, 0o700);
+        rmSync(leaked, { recursive: true, force: true });
+      }
+    }
+  });
+
+  it("retains the validation home and renders guard cleanup and recovery without changing the verdict", async () => {
+    const calls: string[] = [];
+    const exits: number[] = [];
+    const error = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    let retained: string | undefined;
+    try {
+      const code = await serveMain({
+        assertRuntime: true,
+        env: { MSTAR_HUB_STATE_DIR: stateDir(), MSTAR_DSH_HOME: "/managed" },
+        exit: (value) => exits.push(value),
+        ...runtimeSeams(calls, {
+          assert: async (target) => {
+            calls.push("assert");
+            retained = target.dshHome;
+            // The artifact the guard retained while it could not prove the writer gone.
+            writeFileSync(join(target.dshHome, ".guard-materialize.lock"), "kept");
+            return {
+              ok: false,
+              version: null,
+              profiles: [],
+              violations: [
+                {
+                  kind: "launch",
+                  stage: "dump",
+                  code: "TARGET_INVALID",
+                  profile: "console",
+                  message: "TARGET_INVALID: MATERIALIZE_FAILED: the console materialization was not confirmed reaped",
+                },
+              ],
+              cleanup: [`${target.dshHome}/.guard-materialize.lock.<owner>: not this run's acquisition; retained`],
+              recovery: [target.dshHome],
+            };
+          },
+        }),
+      });
+
+      expect(code).toBe(1);
+      expect(exits).toEqual([1]);
+      expect(calls).toEqual(["resolveHome", "openHome", "install", "assert"]);
+      const lines = error.mock.calls.map((call) => String(call[0]));
+      expect(lines).toContain("hub: DSH_ASSERT_FAILED: 1 violation");
+      expect(lines).toContain(
+        `hub: cleanup: ${retained}/.guard-materialize.lock.<owner>: not this run's acquisition; retained`,
+      );
+      expect(lines).toContain(`hub: recovery: ${retained}`);
+      // A recovery home is evidence: it is retained with its artifact instead of being deleted.
+      expect(existsSync(join(retained!, ".guard-materialize.lock"))).toBe(true);
+      expect(statSync(retained!).isDirectory()).toBe(true);
+    } finally {
+      if (retained !== undefined) rmSync(retained, { recursive: true, force: true });
+    }
+  });
+
+  it("retains the validation home when only retained ownership evidence is reported", async () => {
+    const calls: string[] = [];
+    const exits: number[] = [];
+    const error = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    let retained: string | undefined;
+    try {
+      const code = await serveMain({
+        assertRuntime: true,
+        env: { MSTAR_HUB_STATE_DIR: stateDir(), MSTAR_DSH_HOME: "/managed" },
+        exit: (value) => exits.push(value),
+        ...runtimeSeams(calls, {
+          assert: async (target) => {
+            calls.push("assert");
+            retained = target.dshHome;
+            // A foreign entry the guard refused to touch: no recovery path, only cleanup evidence.
+            writeFileSync(join(target.dshHome, ".guard-materialize.lock.foreign"), "another-run");
+            return {
+              ok: false,
+              version: null,
+              profiles: [],
+              violations: [
+                {
+                  kind: "launch",
+                  stage: "dump",
+                  code: "TARGET_INVALID",
+                  profile: "console",
+                  message: "TARGET_INVALID: HOME_BUSY: a foreign lock is present",
+                },
+              ],
+              cleanup: [`${target.dshHome}/.guard-materialize.lock.foreign: not this run's acquisition; retained`],
+              retainHome: true,
+            };
+          },
+        }),
+      });
+
+      expect(code).toBe(1);
+      expect(exits).toEqual([1]);
+      const lines = error.mock.calls.map((call) => String(call[0]));
+      expect(lines).toContain("hub: DSH_ASSERT_FAILED: 1 violation");
+      expect(lines.some((line) => line.startsWith("hub: cleanup: ") && line.includes(".guard-materialize.lock.foreign"))).toBe(true);
+      // The retained veto outranks this start's disposal authority; the foreign entry is untouched.
+      expect(existsSync(join(retained!, ".guard-materialize.lock.foreign"))).toBe(true);
+      expect(readFileSync(join(retained!, ".guard-materialize.lock.foreign"), "utf8")).toBe("another-run");
+      // The home is reported as recovery evidence so the operator knows what was kept.
+      expect(lines).toContain(`hub: recovery: ${retained}`);
+    } finally {
+      if (retained !== undefined) rmSync(retained, { recursive: true, force: true });
+    }
+  });
+
+  it("retains a rejected home identity and the replacement it protects", async () => {
+    const calls: string[] = [];
+    const exits: number[] = [];
+    const error = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    let retained: string | undefined;
+    try {
+      const code = await serveMain({
+        assertRuntime: true,
+        env: { MSTAR_HUB_STATE_DIR: stateDir(), MSTAR_DSH_HOME: "/managed" },
+        exit: (value) => exits.push(value),
+        ...runtimeSeams(calls, {
+          assert: async (target) => {
+            calls.push("assert");
+            retained = target.dshHome;
+            // The guard's own post-copy revalidation found a replacement at the approved name; its
+            // refusal carries the veto and no recovery path of its own.
+            writeFileSync(join(target.dshHome, "replacement.txt"), "not the approved home\n");
+            return {
+              ok: false,
+              version: null,
+              profiles: [],
+              violations: [
+                {
+                  kind: "launch",
+                  stage: "dump",
+                  code: "TARGET_INVALID",
+                  profile: "console",
+                  message: `TARGET_INVALID: HOME_CHANGED: ${target.dshHome}`,
+                },
+              ],
+              cleanup: [`TARGET_INVALID: HOME_CHANGED: ${target.dshHome}`],
+              retainHome: true,
+            };
+          },
+        }),
+      });
+
+      expect(code).toBe(1);
+      expect(exits).toEqual([1]);
+      const lines = error.mock.calls.map((call) => String(call[0]));
+      expect(lines).toContain("hub: DSH_ASSERT_FAILED: 1 violation");
+      expect(lines).toContain(`hub: cleanup: TARGET_INVALID: HOME_CHANGED: ${retained}`);
+      // The veto outranks this start's disposal authority: the name it refused is not deleted.
+      expect(readFileSync(join(retained!, "replacement.txt"), "utf8")).toBe("not the approved home\n");
+      expect(lines).toContain(`hub: recovery: ${retained}`);
+    } finally {
+      if (retained !== undefined) rmSync(retained, { recursive: true, force: true });
+    }
+  });
+
+  it("removes the validation home before the real exit terminates the process", () => {
+    const work = mkdtempSync(join(tmpdir(), "mstar-serve-exit-"));
+    dirs.push(work);
+    const childTmp = join(work, "tmp");
+    mkdirSync(childTmp);
+    const marker = join(work, "home");
+    const script = join(work, "child.mjs");
+    const serveUrl = new URL("./serve.ts", import.meta.url).href;
+    writeFileSync(
+      script,
+      `
+import { writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { serveMain } from ${JSON.stringify(serveUrl)};
+
+const home = {
+  identity: { path: "/managed", dev: 1, ino: 2 },
+  handle: { identity: { path: "/managed", dev: 1, ino: 2 }, fd: 3, close: () => undefined },
+  verify: () => undefined,
+  close: () => undefined,
+};
+
+await serveMain({
+  assertRuntime: true,
+  env: {
+    MSTAR_HUB_STATE_DIR: process.env.MSTAR_HUB_STATE_DIR,
+    MSTAR_DSH_HOME: "/managed",
+  },
+  resolveHome: () => ({ ok: true, path: "/managed", ownership: "absent" }),
+  openHome: () => home,
+  install: async () => ({
+    ok: true,
+    status: "installed",
+    runtime: { executable: "/managed/runtime/bin.js", version: "0.2.3-alpha.3" },
+  }),
+  assert: async (target) => {
+    writeFileSync(join(target.dshHome, "guard-output.txt"), "guard");
+    writeFileSync(process.env.MSTAR_TEST_HOME_MARKER, target.dshHome);
+    return { ok: false, version: null, profiles: [], violations: [] };
+  },
+});
+
+// Reaching this line means the real exit did not fire.
+process.exit(9);
+`,
+    );
+
+    const result = spawnSync(process.execPath, [script], {
+      encoding: "utf8",
+      timeout: 30_000,
+      env: {
+        ...process.env,
+        TMPDIR: childTmp,
+        MSTAR_HUB_STATE_DIR: join(work, "state"),
+        MSTAR_TEST_HOME_MARKER: marker,
+      },
+    });
+
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain("DSH_ASSERT_FAILED");
+    // The child asserted against this isolated home, and it is gone after the non-returning exit.
+    const created = readFileSync(marker, "utf8");
+    expect(dirname(created)).toBe(childTmp);
+    expect(existsSync(created)).toBe(false);
+    expect(readdirSync(childTmp).filter((entry) => entry.startsWith("mstar-dsh-assert-"))).toEqual([]);
+  });
+
+  it("starts the listener, prints the ready line and returns 0", async () => {
+    const dir = stateDir();
+    const log = vi.spyOn(console, "log").mockImplementation(() => undefined);
+    const cleanup = ownSignals();
+    const calls: string[] = [];
+    const exits: number[] = [];
+    let hub: RunningHub | undefined;
+    const start: NonNullable<ServeOptions["start"]> = async (state, port) => {
+      hub = await startListener(state, port);
+      return hub;
+    };
+    try {
+      const code = await serveMain({
+        assertRuntime: true,
+        env: { MSTAR_HUB_STATE_DIR: dir, MSTAR_DSH_HOME: "/managed", MSTAR_HUB_PORT: "0" },
+        exit: (value) => exits.push(value),
+        ...runtimeSeams(calls, { start }),
+      });
+      expect(code).toBe(0);
+      expect(exits).toEqual([]);
+      expect(hub).toBeDefined();
+      expect(log).toHaveBeenCalledWith(`hub: listening on http://127.0.0.1:${hub!.port} (state ${dir})`);
+      expect(readToken(dir)).toBe(hub!.token);
+    } finally {
+      if (hub !== undefined) await stop(hub.server, hub.db);
+      cleanup();
+    }
+  });
+
+  it("skips the runtime steps and starts when assertRuntime is false", async () => {
+    const calls: string[] = [];
+    const exits: number[] = [];
+    const cleanup = ownSignals();
+    try {
+      const code = await serveMain({
+        assertRuntime: false,
+        env: { MSTAR_HUB_STATE_DIR: stateDir() },
+        exit: (value) => exits.push(value),
+        ...runtimeSeams(calls),
+      });
+      expect(code).toBe(0);
+      expect(exits).toEqual([]);
+      expect(calls).toEqual(["start"]);
+    } finally {
+      cleanup();
+    }
+  });
+
+  it("exits 1 before any runtime step when MSTAR_HUB_STATE_DIR is missing", async () => {
+    const calls: string[] = [];
+    const exits: number[] = [];
+    const error = vi.spyOn(console, "error").mockImplementation(() => undefined);
+
+    const code = await serveMain({
+      assertRuntime: true,
+      env: {},
+      exit: (value) => exits.push(value),
+      ...runtimeSeams(calls),
+    });
+
+    expect(code).toBe(1);
+    expect(exits).toEqual([1]);
+    expect(calls).toEqual([]);
+    expect(error).toHaveBeenCalledWith(expect.stringContaining("HUB_STATE_DIR_INVALID"));
+  });
+
+  it("exits 1 before opening anything when MSTAR_DSH_HOME is missing", async () => {
+    const calls: string[] = [];
+    const exits: number[] = [];
+    const error = vi.spyOn(console, "error").mockImplementation(() => undefined);
+
+    const code = await serveMain({
+      assertRuntime: true,
+      env: { MSTAR_HUB_STATE_DIR: stateDir() },
+      exit: (value) => exits.push(value),
+      ...runtimeSeams(calls, { resolveHome: resolveManagedHome }),
+    });
+
+    expect(code).toBe(1);
+    expect(exits).toEqual([1]);
+    expect(calls).toEqual([]);
+    expect(error).toHaveBeenCalledWith(expect.stringContaining("DSH_HOME_INVALID"));
+  });
+
+  it("cancels an in-flight install through HUB_STARTUP_CANCELLED after closing the home", async () => {
+    const calls: string[] = [];
+    const exits: number[] = [];
+    const error = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    const cleanup = ownSignals();
+    const before = new Set(process.listeners("SIGINT"));
+    const home = { ...fakeHome, close: () => calls.push("closeHome") } as unknown as ManagedHome;
+    try {
+      const code = await serveMain({
+        assertRuntime: true,
+        env: { MSTAR_HUB_STATE_DIR: stateDir(), MSTAR_DSH_HOME: "/managed" },
+        exit: (value) => {
+          calls.push(`exit:${value}`);
+          exits.push(value);
+        },
+        ...runtimeSeams(calls, {
+          openHome: () => {
+            calls.push("openHome");
+            return home;
+          },
+          install: async (_home, installOptions) => {
+            calls.push("install");
+            expect(installOptions?.signal).toBeInstanceOf(AbortSignal);
+            // The npm child is in flight; the operator's SIGINT reaches the startup's own handler.
+            for (const listener of process.listeners("SIGINT")) if (!before.has(listener)) listener("SIGINT");
+            return {
+              ok: false,
+              code: "DSH_INSTALL_CANCELLED",
+              message: "DSH_INSTALL_CANCELLED: cancelled",
+              cleanup: ["/managed/.staging-1"],
+              recovery: ["/managed/runtime.old-1"],
+            };
+          },
+          start: async () => {
+            calls.push("start");
+            return fakeHub;
+          },
+        }),
+      });
+
+      expect(code).toBe(1);
+      expect(exits).toEqual([1]);
+      expect(calls).toEqual(["resolveHome", "openHome", "install", "closeHome", "exit:1"]);
+      const lines = error.mock.calls.map((call) => String(call[0]));
+      expect(lines[0]).toBe("hub: HUB_STARTUP_CANCELLED: startup signalled");
+      expect(lines).toContain("hub: cleanup: /managed/.staging-1");
+      expect(lines).toContain("hub: recovery: /managed/runtime.old-1");
+    } finally {
+      cleanup();
+    }
+  });
+
+  it("cancels a signal-aborted guard through HUB_STARTUP_CANCELLED without starting", async () => {
+    const calls: string[] = [];
+    const exits: number[] = [];
+    const error = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    const cleanup = ownSignals();
+    const before = new Set(process.listeners("SIGINT"));
+    try {
+      const code = await serveMain({
+        assertRuntime: true,
+        env: { MSTAR_HUB_STATE_DIR: stateDir(), MSTAR_DSH_HOME: "/managed" },
+        exit: (value) => {
+          calls.push(`exit:${value}`);
+          exits.push(value);
+        },
+        ...runtimeSeams(calls, {
+          assert: async (_target, guardOptions) => {
+            calls.push("assert");
+            expect(guardOptions?.signal).toBeInstanceOf(AbortSignal);
+            for (const listener of process.listeners("SIGINT")) if (!before.has(listener)) listener("SIGINT");
+            return {
+              ok: false,
+              version: null,
+              profiles: [],
+              violations: [
+                { kind: "launch", stage: "version", code: "CANCELLED", message: "CANCELLED: the version stage was cancelled" },
+              ],
+            };
+          },
+          start: async () => {
+            calls.push("start");
+            return fakeHub;
+          },
+        }),
+      });
+
+      expect(code).toBe(1);
+      expect(exits).toEqual([1]);
+      expect(calls).toEqual(["resolveHome", "openHome", "install", "assert", "exit:1"]);
+      const lines = error.mock.calls.map((call) => String(call[0]));
+      expect(lines[0]).toBe("hub: HUB_STARTUP_CANCELLED: startup signalled");
+      expect(lines.some((line) => line.includes("DSH_ASSERT_FAILED"))).toBe(false);
+    } finally {
+      cleanup();
+    }
+  });
+
+  it("cancels a listener start through HUB_STARTUP_CANCELLED", async () => {
+    const calls: string[] = [];
+    const exits: number[] = [];
+    const error = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    const cleanup = ownSignals();
+    const before = new Set(process.listeners("SIGINT"));
+    try {
+      const code = await serveMain({
+        assertRuntime: true,
+        env: { MSTAR_HUB_STATE_DIR: stateDir(), MSTAR_DSH_HOME: "/managed" },
+        exit: (value) => {
+          calls.push(`exit:${value}`);
+          exits.push(value);
+        },
+        ...runtimeSeams(calls, {
+          start: async (_state, _port, seams) => {
+            calls.push("start");
+            for (const listener of process.listeners("SIGINT")) if (!before.has(listener)) listener("SIGINT");
+            expect(seams?.signal?.aborted).toBe(true);
+            throw new Error("HUB_STARTUP_CANCELLED: startup signalled");
+          },
+        }),
+      });
+
+      expect(code).toBe(1);
+      expect(exits).toEqual([1]);
+      expect(calls).toEqual(["resolveHome", "openHome", "install", "assert", "start", "exit:1"]);
+      expect(error.mock.calls.map((call) => String(call[0]))).toEqual([
+        "hub: HUB_STARTUP_CANCELLED: startup signalled",
+      ]);
+    } finally {
+      cleanup();
+    }
+  });
+
+  it("keeps a cancelled start's validation-home removal failure as cleanup evidence", async () => {
+    const calls: string[] = [];
+    const exits: number[] = [];
+    const error = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    const cleanup = ownSignals();
+    const before = new Set(process.listeners("SIGINT"));
+    let leaked: string | undefined;
+    try {
+      const code = await serveMain({
+        assertRuntime: true,
+        env: { MSTAR_HUB_STATE_DIR: stateDir(), MSTAR_DSH_HOME: "/managed" },
+        exit: (value) => {
+          calls.push(`exit:${value}`);
+          exits.push(value);
+        },
+        ...runtimeSeams(calls, {
+          assert: async (target) => {
+            calls.push("assert");
+            writeFileSync(join(target.dshHome, "kept"), "x");
+            // Without write permission on the directory, `rmSync` cannot remove the entry.
+            chmodSync(target.dshHome, 0o500);
+            leaked = target.dshHome;
+            for (const listener of process.listeners("SIGINT")) if (!before.has(listener)) listener("SIGINT");
+            return {
+              ok: false,
+              version: null,
+              profiles: [],
+              violations: [
+                { kind: "launch", stage: "version", code: "CANCELLED", message: "CANCELLED: the version stage was cancelled" },
+              ],
+            };
+          },
+        }),
+      });
+
+      expect(code).toBe(1);
+      expect(exits).toEqual([1]);
+      expect(calls).toEqual(["resolveHome", "openHome", "install", "assert", "exit:1"]);
+      const lines = error.mock.calls.map((call) => String(call[0]));
+      expect(lines[0]).toBe("hub: HUB_STARTUP_CANCELLED: startup signalled");
+      const residue = lines.find((line) => line.startsWith("hub: cleanup: validation home not removed: "));
+      expect(residue).toBeDefined();
+      expect(residue).toContain(leaked!);
+    } finally {
+      if (leaked !== undefined) {
+        chmodSync(leaked, 0o700);
+        rmSync(leaked, { recursive: true, force: true });
+      }
+      cleanup();
+    }
+  });
+
+  it("releases both startup signal handlers after an ordinary guard refusal with a returning exit", async () => {
+    const calls: string[] = [];
+    const exits: number[] = [];
+    vi.spyOn(console, "error").mockImplementation(() => undefined);
+    const cleanup = ownSignals();
+    const beforeInt = new Set(process.listeners("SIGINT"));
+    const beforeTerm = new Set(process.listeners("SIGTERM"));
+    try {
+      const code = await serveMain({
+        assertRuntime: true,
+        env: { MSTAR_HUB_STATE_DIR: stateDir(), MSTAR_DSH_HOME: "/managed" },
+        exit: (value) => exits.push(value),
+        ...runtimeSeams(calls, {
+          assert: async () => {
+            calls.push("assert");
+            return {
+              ok: false,
+              version: null,
+              profiles: [],
+              violations: [{ kind: "launch", stage: "version", code: "BAD_OUTPUT", message: "BAD_OUTPUT: boom" }],
+            };
+          },
+        }),
+      });
+
+      expect(code).toBe(1);
+      expect(exits).toEqual([1]);
+      expect(calls).toEqual(["resolveHome", "openHome", "install", "assert"]);
+      expect(process.listeners("SIGINT").filter((listener) => !beforeInt.has(listener))).toEqual([]);
+      expect(process.listeners("SIGTERM").filter((listener) => !beforeTerm.has(listener))).toEqual([]);
+    } finally {
+      cleanup();
+    }
+  });
+
+  it("transfers signal handlers to installShutdown only after readiness", async () => {
+    const exits: number[] = [];
+    const cleanup = ownSignals();
+    const beforeInt = new Set(process.listeners("SIGINT"));
+    const beforeTerm = new Set(process.listeners("SIGTERM"));
+    let startupHandlers: Function[] = [];
+    try {
+      const code = await serveMain({
+        assertRuntime: true,
+        env: { MSTAR_HUB_STATE_DIR: stateDir(), MSTAR_DSH_HOME: "/managed" },
+        exit: (value) => exits.push(value),
+        ...runtimeSeams([], {
+          start: async () => {
+            // Still the startup's own handler while the listener is not yet ready.
+            startupHandlers = process.listeners("SIGINT").filter((listener) => !beforeInt.has(listener));
+            return fakeHub;
+          },
+        }),
+      });
+
+      expect(code).toBe(0);
+      expect(exits).toEqual([]);
+      expect(startupHandlers).toHaveLength(1);
+      const shutdownHandlers = process.listeners("SIGINT").filter((listener) => !beforeInt.has(listener));
+      expect(shutdownHandlers).toHaveLength(1);
+      expect(shutdownHandlers[0]).not.toBe(startupHandlers[0]);
+      expect(process.listeners("SIGTERM").filter((listener) => !beforeTerm.has(listener))).toHaveLength(1);
+    } finally {
+      cleanup();
+    }
+  });
+});

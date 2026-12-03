@@ -1,5 +1,4 @@
-import { execFile } from "node:child_process";
-import { createHash, randomBytes } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import {
   closeSync,
   constants,
@@ -11,6 +10,7 @@ import {
   openSync,
   readdirSync,
   readFileSync,
+  readSync,
   realpathSync,
   renameSync,
   rmSync,
@@ -20,9 +20,9 @@ import {
 import { userInfo } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
-import { promisify } from "node:util";
 import { rowsOf } from "./compare.ts";
 import { DSH_PIN, PROFILE_IDS, type DshTarget, type ProfileId, type RunDsh } from "./pin.ts";
+import { collectTree, isAborted, launchTree, type TreeChild } from "./process.ts";
 import { normalizeDump, serializeTree, type NormalizedTree } from "./yaml.ts";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -56,9 +56,26 @@ export async function dumpConfig(target: DshTarget, profile: ProfileId, run: Run
 
 /** A guard-owned destination that canonicalizes outside the isolated home. */
 export class TargetInvalidError extends Error {
-  constructor(message: string) {
+  /** Artifacts this run could not remove; rendered beside the primary refusal, never instead of it. */
+  readonly cleanup?: readonly string[];
+  /** Paths retained because a writer was not confirmed gone: recovery evidence, not disposables. */
+  readonly recovery?: readonly string[];
+  /** Non-disposable ownership or identity evidence: no enclosing root may be deleted recursively. */
+  readonly retainHome?: boolean;
+
+  constructor(
+    message: string,
+    diagnostics: {
+      readonly cleanup?: readonly string[];
+      readonly recovery?: readonly string[];
+      readonly retainHome?: boolean;
+    } = {},
+  ) {
     super(message);
     this.name = "TargetInvalidError";
+    if (diagnostics.cleanup !== undefined && diagnostics.cleanup.length > 0) this.cleanup = diagnostics.cleanup;
+    if (diagnostics.recovery !== undefined && diagnostics.recovery.length > 0) this.recovery = diagnostics.recovery;
+    if (diagnostics.retainHome === true) this.retainHome = true;
   }
 }
 
@@ -239,6 +256,19 @@ export function verifyHomePath(approved: HomeIdentity): void {
   }
 }
 
+/**
+ * The caller's own post-copy revalidation. A detected identity change withdraws recursive disposal:
+ * the refusal names the path and carries the veto, so no enclosing owner deletes the rejected name.
+ */
+export function verifyRetainedHomePath(approved: HomeIdentity): void {
+  try {
+    verifyHomePath(approved);
+  } catch (error) {
+    const detail = causeOf(error);
+    throw new TargetInvalidError(detail, { cleanup: [detail], retainHome: true });
+  }
+}
+
 /** The test seam for descriptor acquisition; production is `openSync` with the home flags. */
 export interface HomeOpenSeams {
   readonly open?: (path: string, flags: number) => number;
@@ -289,18 +319,160 @@ export function openHome(approved: HomeIdentity, seams: HomeOpenSeams = {}): Hom
 
 /** The child that performs the copy; plain .mjs so no build step stands between it and the guard. */
 const MATERIALIZER = join(HERE, "materialize-console.mjs");
-const runMaterializer = promisify(execFile);
+/** A console copy has no reason to outlive the dump stage: the bound keeps cleanup from waiting on it. */
+const MATERIALIZE_TIMEOUT_MS = 30_000;
+/** The child's stderr carries one refusal line; the cap keeps a runaway child out of the report. */
+const MATERIALIZE_STDERR_BYTES = 8_192;
+/** The single materialization lock inside the approved home; the child creates it, this process reads it. */
+const MATERIALIZE_LOCK = ".guard-materialize.lock";
+
+/** Test seams: a shorter bound, extra child environment and a replaced collector, never used by the guard. */
+export interface MaterializeSeams {
+  readonly timeoutMs?: number;
+  readonly env?: NodeJS.ProcessEnv;
+  /** Replaces the shared collector, so a test can settle without a leader `exit` event. */
+  readonly collect?: typeof collectTree;
+  /** Replaces the owner-record close, so a test can prove a secondary close failure stays secondary. */
+  readonly closeRecord?: (fd: number) => void;
+}
 
 /** The refusals the child reports; anything else is a materializer failure. */
 const MATERIALIZE_REFUSAL = /^(HOME_CHANGED|HOME_BUSY|PROFILE_DESTINATION_OUTSIDE_HOME|PROFILE_DESTINATION_CONFLICT): /;
+/** The child's secondary stderr line: its own cleanup could not finish, beside the primary cause. */
+const MATERIALIZE_CLEANUP = "MATERIALIZE_CLEANUP: ";
+
+/** A lock record is one short line (the owner token); anything longer is not this run's record. */
+const MATERIALIZE_LOCK_BYTES = 256;
+/** The witness the child writes inside its run temp directory; the name alone is not ownership. */
+const MATERIALIZE_TEMP_OWNER = ".owner";
+
+/**
+ * One bounded no-follow read of an owner record, classified against this run's token before any
+ * close outcome is folded in. `absent` is no entry at all; `owned` is a regular file within the byte
+ * bound carrying exactly this run's token; `foreign` is everything else (a link, a FIFO, a
+ * directory, an oversized entry, a read failure, another run's token, a close that left ownership
+ * unproven), which is never a deletion authority and is reported instead. The token itself is never
+ * carried out of this function.
+ */
+type OwnerRecord =
+  | { readonly kind: "absent" }
+  | { readonly kind: "owned" }
+  | { readonly kind: "foreign"; readonly detail: string };
+
+function readOwnerRecord(
+  path: string,
+  owner: string,
+  maxBytes: number,
+  close: (fd: number) => void = closeSync,
+): OwnerRecord {
+  let fd: number | undefined;
+  let outcome: OwnerRecord;
+  try {
+    fd = openSync(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
+    if (!fstatSync(fd).isFile()) outcome = { kind: "foreign", detail: "not a regular file" };
+    else {
+      const buffer = Buffer.alloc(maxBytes + 1);
+      const read = readSync(fd, buffer, 0, buffer.length, 0);
+      // The record is compared with this run's token here, before the close outcome is known, so a
+      // readable foreign token is foreign evidence even when its close later fails.
+      if (read <= 0 || read > maxBytes) outcome = { kind: "foreign", detail: "not a bounded owner record" };
+      else if (buffer.subarray(0, read).toString("utf8") !== owner) outcome = { kind: "foreign", detail: "not this run's acquisition" };
+      else outcome = { kind: "owned" };
+    }
+  } catch (error) {
+    const code = errorCode(error);
+    // A final symlink (ELOOP) or any other refusal is somebody else's entry: retained, never deleted.
+    outcome = code === "ENOENT" || code === "ENOTDIR" ? { kind: "absent" } : { kind: "foreign", detail: causeOf(error) };
+  }
+  // A close failure is secondary to the read, but it leaves ownership unproven: even a matching
+  // record becomes foreign evidence instead of a deletion authority. The already selected read or
+  // ownership reason is kept and the close is appended to it, never replaced by it.
+  if (fd !== undefined) {
+    try {
+      close(fd);
+    } catch (error) {
+      const detail = `close failed: ${causeOf(error)}`;
+      outcome = { kind: "foreign", detail: outcome.kind === "foreign" ? `${outcome.detail}; ${detail}` : detail };
+    }
+  }
+  return outcome;
+}
+
+/** Every artifact this run's token can name inside the home. */
+function ownedArtifacts(homePath: string, owner: string): { readonly lock: string; readonly staged: string; readonly temp: string } {
+  const lock = join(homePath, MATERIALIZE_LOCK);
+  return { lock, staged: `${lock}.${owner}`, temp: join(homePath, `.guard-materialize.tmp-${owner}`) };
+}
+
+/**
+ * Removes the artifacts this run owns, and only those: the final lock and the staging name only with
+ * this run's token in a bounded no-follow regular-file read, the temp directory only when it is a
+ * real directory whose `.owner` witness carries the token. Anything else at a token-named path is a
+ * collision or a replacement and is returned as retained evidence, never deleted by spelling.
+ */
+function removeOwnedArtifacts(homePath: string, owner: string, close?: (fd: number) => void): string[] {
+  const { lock, staged, temp } = ownedArtifacts(homePath, owner);
+  const retained: string[] = [];
+  const remove = (path: string, recursive = false): void => {
+    try {
+      rmSync(path, { recursive, force: true });
+    } catch (error) {
+      retained.push(`${path}: ${causeOf(error)}`);
+    }
+  };
+
+  // The shared lock name is not token-named: the reader only calls it owned when its record carries
+  // this run's token. A foreign holder (or a replaced entry) is another run's business and is left
+  // alone; the token itself is never echoed.
+  const lockRecord = readOwnerRecord(lock, owner, MATERIALIZE_LOCK_BYTES, close);
+  if (lockRecord.kind === "owned") remove(lock);
+  else if (lockRecord.kind === "foreign") retained.push(`${lock}: ${lockRecord.detail}; retained`);
+
+  const stagedRecord = readOwnerRecord(staged, owner, MATERIALIZE_LOCK_BYTES, close);
+  if (stagedRecord.kind === "owned") remove(staged);
+  else if (stagedRecord.kind === "foreign") retained.push(`${staged}: ${stagedRecord.detail}; retained`);
+
+  let tempStats;
+  try {
+    tempStats = lstatSync(temp);
+  } catch (error) {
+    if (errorCode(error) !== "ENOENT") retained.push(`${temp}: ${causeOf(error)}; retained`);
+    tempStats = undefined;
+  }
+  if (tempStats !== undefined) {
+    // A symlink, file or FIFO at the temp name was never this run's directory.
+    if (!tempStats.isDirectory() || tempStats.isSymbolicLink()) retained.push(`${temp}: not this run's directory; retained`);
+    else {
+      const witness = readOwnerRecord(join(temp, MATERIALIZE_TEMP_OWNER), owner, MATERIALIZE_LOCK_BYTES, close);
+      if (witness.kind === "owned") remove(temp, true);
+      // A foreign witness (including a close that left the read unproven) is evidence under the
+      // retained temp path: the reason is forwarded without ever echoing the recorded token.
+      else if (witness.kind === "foreign")
+        retained.push(`${join(temp, MATERIALIZE_TEMP_OWNER)}: ${witness.detail}; retained`);
+      else retained.push(`${temp}: no acquisition witness for this run; retained`);
+    }
+  }
+  return retained;
+}
 
 /**
  * Materializes the console profile through a child whose cwd is the approved directory. This
  * process writes nothing: the child re-opens `.`, refuses unless it is the approved inode, takes an
- * owner lock for the whole copy and syncs idempotently, so a replacement cannot receive a write and
- * two runs cannot overwrite each other.
+ * owner-token lock for the whole copy and syncs idempotently, so a replacement cannot receive a
+ * write and two runs cannot overwrite each other.
+ *
+ * The child is supervised by the shared tree owner. Releasing the home is gated on quiescence: the
+ * leader's own exit must have been observed and no descendant may survive the reclaim. A bounded
+ * stdio settlement is not that proof, so it retains the home and this run's artifacts as recovery
+ * evidence beside the primary failure instead of deleting them.
  */
-export async function materializeConsoleProfile(home: HomeHandle): Promise<void> {
+export async function materializeConsoleProfile(
+  home: HomeHandle,
+  signal?: AbortSignal,
+  seams: MaterializeSeams = {},
+): Promise<void> {
+  const owner = randomUUID();
+  const timeoutMs = seams.timeoutMs ?? MATERIALIZE_TIMEOUT_MS;
   const args = [
     MATERIALIZER,
     join(HERE, "profiles"),
@@ -309,22 +481,91 @@ export async function materializeConsoleProfile(home: HomeHandle): Promise<void>
     String(home.identity.ino),
     home.identity.path,
   ];
+  let child: TreeChild;
   try {
-    await runMaterializer(process.execPath, args, {
+    child = launchTree(process.execPath, args, {
       cwd: home.identity.path,
-      env: { DSH_HOME: home.identity.path, DSH_TELEMETRY_DISABLED: "1" },
-      maxBuffer: 64 * 1024,
+      env: {
+        DSH_HOME: home.identity.path,
+        DSH_TELEMETRY_DISABLED: "1",
+        ...seams.env,
+        // The env token is the only channel, and it is not a seam: a test may add environment, never
+        // replace the owner identity this process already chose.
+        MSTAR_MATERIALIZE_OWNER: owner,
+      },
+      deadlineMs: timeoutMs,
+      ...(signal === undefined ? {} : { signal }),
     });
   } catch (error) {
-    const stderr = error !== null && typeof error === "object" && "stderr" in error && typeof error.stderr === "string" ? error.stderr : "";
-    const line = (stderr.split("\n")[0] ?? "").trim();
+    // A launch signal that already fired creates no process, no lock and no temp directory.
     throw new TargetInvalidError(
-      `TARGET_INVALID: ${MATERIALIZE_REFUSAL.test(line) ? line : `MATERIALIZE_FAILED: ${line.length === 0 ? causeOf(error) : line}`}`,
+      isAborted(signal)
+        ? "TARGET_INVALID: CANCELLED: the console materialization was cancelled before it started"
+        : `TARGET_INVALID: MATERIALIZE_FAILED: ${causeOf(error)}`,
     );
   }
-  // The name must still resolve to the directory the child wrote into: a rename or a replacement
-  // that happened while the child ran is refused, not accepted.
-  verifyHomePath(home.identity);
+  const collected = await (seams.collect ?? collectTree)(child, { stdoutBytes: 4_096, stderrBytes: MATERIALIZE_STDERR_BYTES });
+
+  // The child writes its primary line first and its own cleanup failures after it, so the
+  // classification never depends on whether a secondary cleanup succeeded.
+  const stderrLines = collected.stderr
+    .split("\n")
+    .map((entry) => entry.trim())
+    .filter((entry) => entry.length > 0);
+  const line = stderrLines[0] ?? "";
+  const childCleanup = stderrLines
+    .filter((entry) => entry.startsWith(MATERIALIZE_CLEANUP))
+    .map((entry) => entry.slice(MATERIALIZE_CLEANUP.length));
+  let failure: string | undefined;
+  if (collected.aborted) failure = "TARGET_INVALID: CANCELLED: the console materialization was cancelled";
+  else if (child.spawnError !== undefined) failure = `TARGET_INVALID: MATERIALIZE_FAILED: ${causeOf(child.spawnError)}`;
+  else if (child.deadline.expired) failure = `TARGET_INVALID: MATERIALIZE_FAILED: the console materialization did not finish within ${timeoutMs} ms`;
+  else if (collected.stdoutOversized || collected.forced) failure = "TARGET_INVALID: MATERIALIZE_FAILED: output closed before EOF";
+  else if (collected.exit.signal !== null) failure = `TARGET_INVALID: MATERIALIZE_FAILED: signal ${collected.exit.signal}`;
+  else if (collected.exit.code !== 0) {
+    failure = MATERIALIZE_REFUSAL.test(line)
+      ? `TARGET_INVALID: ${line}`
+      : `TARGET_INVALID: MATERIALIZE_FAILED: ${line.length === 0 ? `exit ${String(collected.exit.code)}` : line}`;
+  }
+
+  // Quiescence first: no artifact may be removed (and no caller may dispose of this home) while an
+  // unconfirmed writer could still be copying into it. A child that never spawned has no writer at
+  // all, so it is quiescent by construction.
+  const quiescent = child.spawnError !== undefined || (collected.exitedObserved && collected.descendants === "gone");
+  if (!quiescent) {
+    const { lock, staged, temp } = ownedArtifacts(home.identity.path, owner);
+    throw new TargetInvalidError(
+      failure ?? "TARGET_INVALID: MATERIALIZE_FAILED: the console materialization was not confirmed reaped",
+      {
+        cleanup: childCleanup,
+        recovery: [home.identity.path, lock, staged, temp],
+        retainHome: true,
+      },
+    );
+  }
+
+  // The child is joined, so nothing can write here any more. The name must still resolve to the
+  // directory the child wrote into: a rename or a replacement while it ran is refused, and its
+  // artifacts stay inside the moved inode rather than being removed from the new one. Both that
+  // revalidation and the cleanup are attached beside the primary failure, never substituted for it.
+  const cleanup: string[] = [...childCleanup];
+  let verified = true;
+  try {
+    verifyHomePath(home.identity);
+  } catch (error) {
+    verified = false;
+    cleanup.push(causeOf(error));
+  }
+  // A moved name is not a deletion authority: nothing is removed by a path that no longer binds.
+  const retained = verified ? removeOwnedArtifacts(home.identity.path, owner, seams.closeRecord) : [];
+  cleanup.push(...retained);
+  // Retained artifacts and a home whose name no longer binds are evidence, not disposables: the
+  // caller must not delete the enclosing directory over them.
+  const diagnostics = { cleanup, retainHome: !verified || retained.length > 0 };
+  if (failure !== undefined) {
+    throw new TargetInvalidError(cleanup.length === 0 ? failure : `${failure}; cleanup: ${cleanup.join("; ")}`, diagnostics);
+  }
+  if (cleanup.length > 0) throw new TargetInvalidError(`TARGET_INVALID: MATERIALIZE_FAILED: ${cleanup.join("; ")}`, diagnostics);
 }
 
 /** The frozen snapshot document for one profile, as JSON text. */
@@ -1320,4 +1561,68 @@ export function removeRoot(root: string, options: { readonly rm?: (path: string)
     }
   }
   return { ok: false, attempts, cause };
+}
+
+/** What the owner of an enclosing root did with it after a run. */
+export interface RootRelease {
+  readonly ok: boolean;
+  readonly cause?: string;
+  /** The root was kept because the run reported non-disposable evidence. */
+  readonly retained: boolean;
+  readonly cleanup: readonly string[];
+  readonly recovery: readonly string[];
+}
+
+/**
+ * Releases an enclosing root after a run. Evidence an inner layer retained withdraws this owner's
+ * recursive deletion authority: the root is kept and the diagnostics return beside the primary
+ * cause. An ordinary failure still disposes of the root.
+ */
+export function releaseRoot(
+  root: string,
+  failure: unknown,
+  options: { readonly rm?: (path: string) => void; readonly attempts?: number } = {},
+): RootRelease {
+  const cleanup = failure instanceof TargetInvalidError ? [...(failure.cleanup ?? [])] : [];
+  const recovery = failure instanceof TargetInvalidError ? [...(failure.recovery ?? [])] : [];
+  if (failure instanceof TargetInvalidError && (failure.retainHome === true || recovery.length > 0)) {
+    return { ok: true, retained: true, cleanup, recovery };
+  }
+  const removal = removeRoot(root, options);
+  return removal.ok
+    ? { ok: true, retained: false, cleanup, recovery }
+    : { ok: false, cause: removal.cause, retained: false, cleanup, recovery };
+}
+
+/** What a caller owning both a held descriptor and an enclosing root did with them. */
+export interface RootHandoff {
+  readonly release?: RootRelease;
+  /** A failed holder close: secondary evidence, never a replacement for the primary cause. */
+  readonly close?: string;
+}
+
+/**
+ * Closes the held home first and releases the root unconditionally. A close failure is recorded as
+ * secondary evidence, so it can neither skip the release nor replace the primary failure or its
+ * retention veto.
+ */
+export function closeAndRelease(
+  home: { readonly identity: HomeIdentity; close(): void } | undefined,
+  root: string | undefined,
+  failure: unknown,
+  options: { readonly rm?: (path: string) => void; readonly attempts?: number } = {},
+): RootHandoff {
+  let close: string | undefined;
+  if (home !== undefined) {
+    try {
+      home.close();
+    } catch (error) {
+      close = `${home.identity.path} (held descriptor): ${causeOf(error)}`;
+    }
+  }
+  const release = root === undefined ? undefined : releaseRoot(root, failure, options);
+  return {
+    ...(release === undefined ? {} : { release }),
+    ...(close === undefined ? {} : { close }),
+  };
 }

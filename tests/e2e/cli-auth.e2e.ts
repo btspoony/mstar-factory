@@ -344,7 +344,7 @@ describe("raw byte leak seams", () => {
     }
   });
 
-  it("kills a CLI run at its deadline and still owns the process", async (context) => {
+  it("cancels a CLI run at its deadline and still owns the process", async (context) => {
     const stateDir = await mkdtemp(join(tmpdir(), "mstar-cli-deadline-"));
     await writeFile(join(stateDir, "hub.token"), "test-token\n");
     // Accepts and never answers: the CLI's POST is in flight when its deadline arrives.
@@ -360,12 +360,12 @@ describe("raw byte leak seams", () => {
       );
 
       expect(run.timedOut).toBe(true);
-      expect(run.signal).toBe("SIGKILL");
+      expect(["SIGINT", "SIGKILL"]).toContain(run.signal);
       expect(run.exitCode).toBeNull();
       expect(Buffer.isBuffer(run.stdout)).toBe(true);
       expect(Buffer.isBuffer(run.stderr)).toBe(true);
       expect(Date.now() - startedAt).toBeLessThan(6_000);
-      // The killed child is already reaped; cleanup must not throw for it.
+      // The child is already reaped; cleanup must not throw for it.
       await cleanupHubs(context);
     } finally {
       await new Promise<void>((settle) => blackhole.close(() => settle()));
@@ -427,6 +427,8 @@ describe("diagnostic safety", () => {
     stdout: Buffer.from(stdout, "utf8"),
     stderr: Buffer.alloc(0),
     timedOut: false,
+    treeDisposition: "none",
+    treeNotes: [],
   });
 
   it("refuses a token-bearing body before any matcher sees it", () => {
