@@ -345,7 +345,11 @@ function acquireLock(
     fd = openSync(path, "wx", 0o600);
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "EEXIST") {
-      return refuse("DSH_INSTALL_BUSY", `${path} is held by another installer`);
+      // A lease is never broken automatically: only an operator who confirms no installer is running may remove it.
+      return refuse(
+        "DSH_INSTALL_BUSY",
+        `${path} is held by another installer; verify that no installer is running before removing a confirmed stale lock`,
+      );
     }
     return refuse("DSH_INSTALL_FAILED", `creating ${path} failed: ${redact(error instanceof Error ? error.message : String(error))}`);
   }
@@ -583,8 +587,11 @@ export async function stageRuntime(
  * One supervised `--version` probe; the trimmed stdout must equal the pin exactly, as in the guard.
  * `probeHome` is the directory the child may write into; `home` is the managed home the probe
  * serves (the interface of record carries it for the caller's binding). A tree that is not
- * confirmed gone is a failure, a child that cannot start is `DSH_INSTALL_FAILED` with its cause,
- * and the untrusted mismatch detail is bounded and redacted.
+ * confirmed gone is a failure, a child that cannot start or dies of a signal is `DSH_INSTALL_FAILED`
+ * with its cause, the deadline is `DSH_INSTALL_TIMEOUT` and outranks the forced or oversized output it
+ * caused, and the untrusted mismatch detail is bounded and redacted. Only stdout that is not the pin is
+ * a mismatch, so `ensureInstalled` replaces a runtime only for a genuine version disagreement and never
+ * for a timeout or a signal.
  */
 export async function probeVersion(
   home: ManagedHome,
@@ -604,12 +611,13 @@ export async function probeVersion(
   if (child.spawnError !== undefined) {
     return refuse("DSH_INSTALL_FAILED", `the probe could not start: ${redact(child.spawnError.message)}`);
   }
+  // A deadline that already expired explains the forced or oversized output it caused.
+  if (child.deadline.expired) return refuse("DSH_INSTALL_TIMEOUT", `the probe did not finish within ${deadlineMs} ms`);
   if (collected.forced) return refuse("DSH_INSTALL_FAILED", "the probe closed before EOF; the output may be incomplete");
   if (collected.stdoutOversized) return refuse("DSH_INSTALL_FAILED", "the probe stdout exceeded the output bound");
-  if (child.deadline.expired) return refuse("DSH_INSTALL_VERSION_MISMATCH", `the probe did not finish within ${deadlineMs} ms`);
   if (collected.exit.code !== 0) {
     const detail = collected.exit.signal !== null ? `signal ${collected.exit.signal}` : `exit ${String(collected.exit.code)}`;
-    return refuse("DSH_INSTALL_VERSION_MISMATCH", `the probe ended with ${detail}`);
+    return refuse("DSH_INSTALL_FAILED", `the probe ended with ${detail}`);
   }
   const version = collected.stdout.trim();
   if (version !== DSH_PIN.version) {

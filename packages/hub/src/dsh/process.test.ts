@@ -365,6 +365,19 @@ describe("collectTree", () => {
     expect(collected.exit).toEqual({ code: 0, signal: null });
   });
 
+  it("starts a stderr tail on a UTF-8 boundary instead of a replacement character", async () => {
+    const dir = directory("dsh-collect-");
+    // "中中" is six bytes; a four-byte window begins on a continuation byte of the first character.
+    const childScript = script(dir, "child.cjs", 'process.stderr.write("中中");');
+    const child = launchTree(process.execPath, [childScript], { deadlineMs: 60_000 });
+
+    const collected = await collectTree(child, { stdoutBytes: 1_024, stderrBytes: 4, stderrMode: "tail" });
+
+    expect(collected.stderr.startsWith("\uFFFD")).toBe(false);
+    expect(collected.stderr).toBe("中");
+    expect(collected.exit).toEqual({ code: 0, signal: null });
+  });
+
   it("meters stdout without retaining it in the count mode", async () => {
     const dir = directory("dsh-collect-");
     const childScript = script(dir, "child.cjs", 'process.stdout.write("x".repeat(128));');
