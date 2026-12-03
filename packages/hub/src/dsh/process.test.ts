@@ -2,8 +2,8 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawn } from "node:child_process";
-import { afterEach, describe, expect, it } from "vitest";
-import { awaitExit, awaitTreeGone, launchTree, shutdownFailure, terminateTree, treeState, type TreeChild } from "./process.ts";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { awaitExit, awaitTreeGone, collectTree, launchTree, shutdownFailure, terminateTree, treeState, type TreeChild } from "./process.ts";
 
 const created: string[] = [];
 const tracked: number[] = [];
@@ -311,6 +311,157 @@ writeFileSync(process.argv[2], String(descendant.pid));
 
     expect(result).toEqual({ code: null, signal: null, escalated: true });
     expect(Date.now() - started).toBeLessThan(1_000);
+  });
+});
+
+describe("collectTree", () => {
+  it("returns both pipes in full and the reaped group", async () => {
+    const dir = directory("dsh-collect-");
+    const childScript = script(dir, "child.cjs", 'process.stdout.write("out\\n"); process.stderr.write("err\\n");');
+    const child = launchTree(process.execPath, [childScript], { deadlineMs: 60_000 });
+
+    const collected = await collectTree(child, { stdoutBytes: 1_024, stderrBytes: 1_024 });
+
+    expect(collected.exit).toEqual({ code: 0, signal: null });
+    expect(collected.stdout).toBe("out\n");
+    expect(collected.stderr).toBe("err\n");
+    expect(collected.stdoutOversized).toBe(false);
+    expect(collected.forced).toBe(false);
+    expect(collected.descendants).toBe("gone");
+  });
+
+  it("terminates the tree when stdout crosses its bound", async () => {
+    const dir = directory("dsh-collect-");
+    const childScript = script(dir, "child.cjs", 'process.stdout.write("x".repeat(4_096)); setInterval(() => {}, 1000);');
+    const child = launchTree(process.execPath, [childScript], { deadlineMs: 60_000 });
+
+    const collected = await collectTree(child, { stdoutBytes: 64, stderrBytes: 1_024 });
+
+    expect(collected.stdoutOversized).toBe(true);
+    expect(collected.descendants).toBe("gone");
+    expect(treeState(child.pid)).toBe("gone");
+  });
+
+  it.each(["overrun", "reclaim"] as const)("uses launch termination seams for %s", async (path) => {
+    const commands: string[][] = [];
+    const injectedKills: number[] = [];
+    const hostKills: Array<string | number | undefined> = [];
+    const hostKill = vi.spyOn(process, "kill").mockImplementation((_pid, signal) => {
+      hostKills.push(signal);
+      const code = path === "reclaim" && commands.length === 0 ? "EPERM" : "ESRCH";
+      throw Object.assign(new Error(code), { code });
+    });
+    try {
+      const child = launchTree(process.execPath, ["-e", 'process.stdout.write("output");'], {
+        deadlineMs: 60_000,
+        platform: "win32",
+        kill: (pid) => {
+          injectedKills.push(pid);
+          return true;
+        },
+        taskkill: (args) => commands.push([...args]),
+      });
+
+      const collected = await collectTree(child, { stdoutBytes: path === "overrun" ? 1 : 1_024, stderrBytes: 1_024 });
+
+      expect(collected.stdoutOversized).toBe(path === "overrun");
+      expect(collected.descendants).toBe("gone");
+      expect(commands).toEqual([["/PID", String(child.pid), "/T", "/F"]]);
+      expect(injectedKills).toEqual([]);
+      expect(hostKills.every((signal) => signal === 0)).toBe(true);
+    } finally {
+      hostKill.mockRestore();
+    }
+  });
+
+  it("truncates stderr at its bound without failing the collection", async () => {
+    const dir = directory("dsh-collect-");
+    const childScript = script(dir, "child.cjs", 'process.stderr.write("abcdefghij");');
+    const child = launchTree(process.execPath, [childScript], { deadlineMs: 60_000 });
+
+    const collected = await collectTree(child, { stdoutBytes: 1_024, stderrBytes: 5 });
+
+    expect(collected.stderr).toBe("abcde");
+    expect(collected.stdoutOversized).toBe(false);
+    expect(collected.exit).toEqual({ code: 0, signal: null });
+  });
+
+  it("keeps the last stderr bytes when the tail mode is requested", async () => {
+    const dir = directory("dsh-collect-");
+    const childScript = script(dir, "child.cjs", 'process.stderr.write("x".repeat(64) + "TAIL-MARKER");');
+    const child = launchTree(process.execPath, [childScript], { deadlineMs: 60_000 });
+
+    const collected = await collectTree(child, { stdoutBytes: 1_024, stderrBytes: 32, stderrMode: "tail" });
+
+    expect(collected.stderr).toBe(`${"x".repeat(21)}TAIL-MARKER`);
+    expect(collected.exit).toEqual({ code: 0, signal: null });
+  });
+
+  it("starts a stderr tail on a UTF-8 boundary instead of a replacement character", async () => {
+    const dir = directory("dsh-collect-");
+    // "中中" is six bytes; a four-byte window begins on a continuation byte of the first character.
+    const childScript = script(dir, "child.cjs", 'process.stderr.write("中中");');
+    const child = launchTree(process.execPath, [childScript], { deadlineMs: 60_000 });
+
+    const collected = await collectTree(child, { stdoutBytes: 1_024, stderrBytes: 4, stderrMode: "tail" });
+
+    expect(collected.stderr.startsWith("\uFFFD")).toBe(false);
+    expect(collected.stderr).toBe("中");
+    expect(collected.exit).toEqual({ code: 0, signal: null });
+  });
+
+  it("meters stdout without retaining it in the count mode", async () => {
+    const dir = directory("dsh-collect-");
+    const childScript = script(dir, "child.cjs", 'process.stdout.write("x".repeat(128));');
+    const child = launchTree(process.execPath, [childScript], { deadlineMs: 60_000 });
+
+    const collected = await collectTree(child, { stdoutBytes: 1_024, stderrBytes: 32, stdoutMode: "count" });
+
+    expect(collected.stdout).toBe("");
+    expect(collected.stdoutOversized).toBe(false);
+    expect(collected.exit).toEqual({ code: 0, signal: null });
+  });
+
+  it("decodes captured stdout across a character split over chunks", async () => {
+    const dir = directory("dsh-collect-");
+    // A multi-byte character written in two chunks must still decode as one character.
+    const childScript = script(
+      dir,
+      "child.cjs",
+      'const bytes = Buffer.from("中"); process.stdout.write(bytes.subarray(0, 1)); setImmediate(() => process.stdout.write(bytes.subarray(1)));',
+    );
+    const child = launchTree(process.execPath, [childScript], { deadlineMs: 60_000 });
+
+    const collected = await collectTree(child, { stdoutBytes: 1_024, stderrBytes: 32 });
+
+    expect(collected.stdout).toBe("中");
+    expect(collected.stdoutOversized).toBe(false);
+    expect(collected.exit).toEqual({ code: 0, signal: null });
+  });
+
+  it("mirrors forced output when a descendant holds the pipes", async () => {
+    const dir = directory("dsh-collect-");
+    const pidFile = join(dir, "descendant.pid");
+    const childScript = script(
+      dir,
+      "child.cjs",
+      `
+const { spawn } = require("node:child_process");
+const { writeFileSync } = require("node:fs");
+const descendant = spawn(process.execPath, ["-e", "setTimeout(() => {}, 60000)"], { detached: true, stdio: "inherit" });
+descendant.unref();
+writeFileSync(process.argv[2], String(descendant.pid));
+`,
+    );
+    const child = launchTree(process.execPath, [childScript, pidFile], { deadlineMs: 60_000 });
+    const descendantPid = await recorded(pidFile);
+    tracked.push(descendantPid);
+
+    const collected = await collectTree(child, { stdoutBytes: 1_024, stderrBytes: 1_024 });
+
+    expect(collected.forced).toBe(true);
+    expect(child.outputForced).toBe(true);
+    process.kill(descendantPid, "SIGKILL");
   });
 });
 

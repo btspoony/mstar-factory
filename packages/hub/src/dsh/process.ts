@@ -134,6 +134,110 @@ export function launchTree(command: string, args: readonly string[], options: Tr
   return tree;
 }
 
+export interface CollectLimits {
+  readonly stdoutBytes: number;
+  readonly stderrBytes: number;
+  /** `"head"` (default) keeps the first bytes; `"tail"` keeps the last, for failure diagnostics. */
+  readonly stderrMode?: "head" | "tail";
+  /** `"capture"` (default) keeps stdout; `"count"` meters it and returns an empty string. */
+  readonly stdoutMode?: "capture" | "count";
+}
+
+export interface Collected {
+  readonly exit: TreeExit;
+  readonly stdout: string;
+  readonly stderr: string;
+  /** stdout crossed `stdoutBytes`; the tree was terminated. */
+  readonly stdoutOversized: boolean;
+  /** stdio released at the bound; the output may be incomplete. */
+  readonly forced: boolean;
+  /** After one reclaim attempt. */
+  readonly descendants: TreeState;
+}
+
+/** Decodes the collected bytes once, so a character split across two chunks is still one character. */
+function decode(chunks: readonly Buffer[]): string {
+  const first = chunks[0];
+  if (first === undefined) return "";
+  return (chunks.length === 1 ? first : Buffer.concat(chunks)).toString("utf8");
+}
+
+/**
+ * A tail window can start mid-codepoint; at most three continuation bytes are dropped so the retained
+ * text decodes without a leading replacement character and stays within the byte bound.
+ */
+function tailFromCodepoint(tail: Buffer): Buffer {
+  let start = 0;
+  while (start < 3 && start < tail.length && (tail[start]! & 0xc0) === 0x80) start += 1;
+  return start === 0 ? tail : tail.subarray(start);
+}
+
+/**
+ * Collects one supervised child: the stdout bound terminates the tree when crossed, stderr is
+ * truncated and never a failure, and a descendant that outlives its leader is reclaimed once.
+ * Captured stdout is decoded once, on first read.
+ */
+export async function collectTree(
+  child: TreeChild,
+  limits: CollectLimits,
+): Promise<Collected> {
+  const stdoutChunks: Buffer[] = [];
+  const stderrChunks: Buffer[] = [];
+  let stderrTail: Buffer = Buffer.alloc(0);
+  const stderrMode = limits.stderrMode ?? "head";
+  const stdoutMode = limits.stdoutMode ?? "capture";
+  let stdoutBytes = 0;
+  let stderrBytes = 0;
+  let oversized = false;
+  child.stdout.on("data", (chunk: Buffer) => {
+    if (oversized) return;
+    // The bound is on the bytes the child wrote, not on the UTF-16 length of what is kept.
+    stdoutBytes += chunk.length;
+    if (stdoutBytes > limits.stdoutBytes) {
+      oversized = true;
+      child.terminate("SIGKILL");
+      return;
+    }
+    if (stdoutMode === "capture") stdoutChunks.push(chunk);
+  });
+  child.stderr.on("data", (chunk: Buffer) => {
+    if (stderrMode === "tail") {
+      if (limits.stderrBytes <= 0) return;
+      if (chunk.length >= limits.stderrBytes) {
+        stderrTail = chunk.subarray(chunk.length - limits.stderrBytes);
+        return;
+      }
+      const overflow = stderrTail.length + chunk.length - limits.stderrBytes;
+      stderrTail = overflow > 0 ? Buffer.concat([stderrTail.subarray(overflow), chunk]) : Buffer.concat([stderrTail, chunk]);
+      return;
+    }
+    if (stderrBytes >= limits.stderrBytes) return;
+    const kept = chunk.subarray(0, limits.stderrBytes - stderrBytes);
+    stderrChunks.push(kept);
+    stderrBytes += kept.length;
+  });
+  const exit = await child.exited;
+  let group = await awaitTreeGone(child.pid);
+  if (group !== "gone") {
+    // A descendant that outlived its leader is still ours to reap before the report returns.
+    child.terminate("SIGKILL");
+    group = await awaitTreeGone(child.pid);
+  }
+  let decodedStdout: string | undefined;
+  return {
+    exit,
+    get stdout(): string {
+      if (stdoutMode === "count") return "";
+      if (decodedStdout === undefined) decodedStdout = decode(stdoutChunks);
+      return decodedStdout;
+    },
+    stderr: stderrMode === "tail" ? tailFromCodepoint(stderrTail).toString("utf8") : decode(stderrChunks),
+    stdoutOversized: oversized,
+    forced: child.outputForced,
+    descendants: group,
+  };
+}
+
 /**
  * Terminates the whole tree: a POSIX group signal (`ESRCH` means already gone), or an awaited,
  * bounded `taskkill /T /F` on Windows where the leader is the only verifiable pid.
