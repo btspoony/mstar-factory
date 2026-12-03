@@ -275,6 +275,43 @@ describe("npmInstallEnv", () => {
       npm_config_update_notifier: "false",
     });
   });
+
+  it("forwards only present Windows system and user variables on win32", () => {
+    const env = {
+      SystemRoot: "C:\\Windows",
+      APPDATA: "C:\\Users\\user\\AppData\\Roaming",
+      LOCALAPPDATA: "C:\\Users\\user\\AppData\\Local",
+      USERPROFILE: "C:\\Users\\user",
+      ComSpec: "C:\\Windows\\System32\\cmd.exe",
+      PATHEXT: ".COM;.EXE",
+      NODE_OPTIONS: "--require evil.js",
+      npm_config_registry: "https://registry.invalid",
+      DEEPSEEK_API_KEY: "secret",
+      HUB_BEARER_TOKEN: "secret",
+    };
+    expect(npmInstallEnv("/staging", "/cache", env, "win32")).toEqual({
+      HOME: "/staging",
+      npm_config_cache: "/cache",
+      npm_config_update_notifier: "false",
+      SystemRoot: env.SystemRoot,
+      APPDATA: env.APPDATA,
+      LOCALAPPDATA: env.LOCALAPPDATA,
+      USERPROFILE: env.USERPROFILE,
+      ComSpec: env.ComSpec,
+      PATHEXT: env.PATHEXT,
+    });
+    expect(npmInstallEnv("/staging", "/cache", { SystemRoot: env.SystemRoot }, "win32")).toEqual({
+      HOME: "/staging",
+      npm_config_cache: "/cache",
+      npm_config_update_notifier: "false",
+      SystemRoot: env.SystemRoot,
+    });
+    expect(npmInstallEnv("/staging", "/cache", env, "linux")).toEqual({
+      HOME: "/staging",
+      npm_config_cache: "/cache",
+      npm_config_update_notifier: "false",
+    });
+  });
 });
 
 describe("stageRuntime", () => {
@@ -297,6 +334,13 @@ describe("stageRuntime", () => {
       PATH: process.env.PATH,
       HOME: result.staging,
       ...(process.env.TMPDIR === undefined ? {} : { TMPDIR: process.env.TMPDIR }),
+      ...(process.platform === "win32"
+        ? Object.fromEntries(
+          ["SystemRoot", "APPDATA", "LOCALAPPDATA", "USERPROFILE", "ComSpec", "PATHEXT"]
+            .filter((key) => process.env[key] !== undefined)
+            .map((key) => [key, process.env[key]]),
+        )
+        : {}),
       npm_config_cache: join(managedHome().identity.path, NPM_CACHE_DIR),
       npm_config_update_notifier: "false",
     });
