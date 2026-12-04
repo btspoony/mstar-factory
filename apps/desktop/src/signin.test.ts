@@ -873,6 +873,44 @@ describe("createSigninCard", () => {
       expect(h.card.state()).toEqual({ status: "cancelled", attemptId: "busy-c" });
     });
 
+    it("a repeat Cancel for the in-flight target cannot displace the successor's intent", async () => {
+      const h = harness();
+      // A is confirmed and its cancel transport is held open.
+      const first = h.card.start();
+      const firstId = h.attemptIdOf("signin_start");
+      h.settle("signin_start", startedOk(firstId));
+      await first;
+      const firstCancel = h.card.cancel();
+      expect(h.attemptIdOf("signin_cancel")).toBe(firstId);
+      // A repeat click for the attempt already being cancelled is a no-op; it
+      // must not occupy the deferred slot.
+      await h.card.cancel();
+
+      // A settles while its transport is still in flight. B starts and its
+      // first Cancel must replace whatever the stale target was.
+      h.card.onFrame({ type: "signin.attempt", attemptId: firstId, status: "cancelled" });
+      const second = h.card.start();
+      const secondId = h.attemptIdOf("signin_start");
+      await h.card.cancel();
+      h.settle("signin_start", startedOk(secondId));
+      await second;
+      expect(h.calls.filter((call) => call.command === "signin_cancel")).toHaveLength(1);
+
+      // A's transport answers; B is the current active attempt and is cancelled
+      // exactly once.
+      h.settle("signin_cancel", { attemptId: firstId, status: "cancelled" });
+      await firstCancel;
+      await Promise.resolve();
+      await Promise.resolve();
+      const cancels = h.calls.filter((call) => call.command === "signin_cancel");
+      expect(cancels).toHaveLength(2);
+      expect(cancels[1]!.args).toEqual({ attemptId: secondId });
+      h.settle("signin_cancel", { attemptId: secondId, status: "cancelling" });
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(h.card.state()).toEqual({ status: "cancelling", attemptId: secondId });
+    });
+
     it("a new attempt's first Cancel waits for the previous cancel transport", async () => {
       const h = harness();
       // A is confirmed and its cancel transport is held open.

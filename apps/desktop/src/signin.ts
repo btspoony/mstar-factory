@@ -227,7 +227,9 @@ export function createSigninCard(deps: SigninCardDeps): SigninCard {
   let restoreFlight: RestoreFlight | null = null;
   /** One cancel transport at a time, so a repeat click cannot queue intent. */
   let cancelInFlight = false;
-  /** A first Cancel that could not start while another transport was held. */
+  /** The attempt whose cancel transport is in flight, while `cancelInFlight`. */
+  let cancelTarget: string | null = null;
+  /** A Cancel waiting for the in-flight transport, for one attempt. */
   let deferredCancel: string | null = null;
   // Accessors: onFrame mutates `foreign` while a request is in flight, which
   // the narrowing in start() cannot see.
@@ -278,6 +280,7 @@ export function createSigninCard(deps: SigninCardDeps): SigninCard {
   const sendCancel = async (attemptId: string): Promise<void> => {
     if (!deps.isLive() || cancelInFlight) return;
     cancelInFlight = true;
+    cancelTarget = attemptId;
     // A user action: supersedes every in-flight response, including its own
     // predecessors'.
     revision += 1;
@@ -290,6 +293,7 @@ export function createSigninCard(deps: SigninCardDeps): SigninCard {
       // The Hub reconciles through the next signin.attempt frame or refresh.
     } finally {
       cancelInFlight = false;
+      cancelTarget = null;
       // A Cancel raised while this transport was held is sent once now, for the
       // attempt it was raised for, while the card still shows it active.
       const queued = deferredCancel;
@@ -304,6 +308,16 @@ export function createSigninCard(deps: SigninCardDeps): SigninCard {
         void sendCancel(queued);
       }
     }
+  };
+
+  /**
+   * Queue a Cancel behind the in-flight transport. A repeat for the attempt
+   * already being cancelled needs nothing; any other target replaces the stale
+   * one, so the successor's first Cancel is what runs next.
+   */
+  const queueCancel = (attemptId: string): void => {
+    if (attemptId === cancelTarget) return;
+    deferredCancel = attemptId;
   };
 
   /**
@@ -323,7 +337,7 @@ export function createSigninCard(deps: SigninCardDeps): SigninCard {
     if (cancelInFlight) {
       // The single transport is still held by an earlier attempt: keep this
       // attempt's intent and send it when that transport completes.
-      deferredCancel ??= state.attemptId;
+      queueCancel(state.attemptId);
       return;
     }
     await sendCancel(state.attemptId);
@@ -417,7 +431,7 @@ export function createSigninCard(deps: SigninCardDeps): SigninCard {
     if (state.status === "cancelling") return;
     if (cancelInFlight) {
       // The first click of this attempt waits for the previous transport.
-      deferredCancel ??= state.attemptId;
+      queueCancel(state.attemptId);
       return;
     }
     await sendCancel(state.attemptId);
