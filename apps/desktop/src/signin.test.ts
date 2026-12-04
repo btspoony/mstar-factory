@@ -9,6 +9,7 @@ import {
   type SigninEvent,
   type SigninState,
 } from "./signin.ts";
+import { createRefreshFlow, type RefreshFlow } from "./status.ts";
 
 const attemptEvent = (overrides: Partial<SigninEvent> = {}): SigninEvent => ({
   type: "signin.attempt",
@@ -200,16 +201,29 @@ describe("createSigninCard", () => {
     readonly reject: (error: unknown) => void;
   }
 
+  interface Call {
+    readonly command: string;
+    readonly args: Record<string, unknown> | undefined;
+  }
+
   function harness() {
     const renders: SigninState[] = [];
     const pending: Pending[] = [];
+    const calls: Call[] = [];
+    const order: string[] = [];
     let live = true;
     const card = createSigninCard({
-      invoke: (command, args) =>
-        new Promise<unknown>((resolve, reject) => {
+      invoke: (command, args) => {
+        calls.push({ command, args });
+        order.push(`invoke:${command}`);
+        return new Promise<unknown>((resolve, reject) => {
           pending.push({ command, args, resolve, reject });
-        }),
-      render: (state) => renders.push(state),
+        });
+      },
+      render: (state) => {
+        order.push(`render:${state.status}`);
+        renders.push(state);
+      },
       isLive: () => live,
     });
     const settle = (command: string, value: unknown): void => {
@@ -227,6 +241,8 @@ describe("createSigninCard", () => {
       card,
       renders,
       pending,
+      calls,
+      order,
       settle,
       attemptIdOf,
       dispose: () => {
@@ -510,4 +526,381 @@ describe("createSigninCard", () => {
     expect(h.card.state()).toEqual({ status: "starting", attemptId });
     expect(h.renders).toHaveLength(1); // only the pre-invoke `starting` paint
   });
+
+  describe("fixture journeys", () => {
+    const URL = "https://accounts.example.com/authorize?x=1";
+
+    it("success paints starting before the invoke, then a terminal and a manual re-sign-in", async () => {
+      const h = harness();
+      const first = h.card.start();
+      // The `starting` paint lands before `signin_start` leaves the page.
+      expect(h.order.slice(0, 2)).toEqual(["render:starting", "invoke:signin_start"]);
+      const firstId = h.attemptIdOf("signin_start");
+      expect(h.card.state()).toEqual({ status: "starting", attemptId: firstId });
+
+      h.settle("signin_start", startedOk(firstId));
+      await first;
+      h.card.onFrame({
+        type: "signin.attempt",
+        attemptId: firstId,
+        status: "awaiting_browser",
+        authorizeUrl: URL,
+      });
+      expect(signinCopy(h.card.state())).toMatchObject({
+        showCancel: true,
+        primaryLabel: "Sign in",
+      });
+      h.card.onFrame({ type: "signin.attempt", attemptId: firstId, status: "succeeded" });
+      expect(h.card.state()).toEqual({ status: "succeeded", attemptId: firstId });
+      expect(signinCopy(h.card.state())).toMatchObject({
+        primaryLabel: "Re-sign-in",
+        showCancel: false,
+      });
+
+      const second = h.card.start();
+      const secondId = h.attemptIdOf("signin_start");
+      expect(secondId).not.toBe(firstId);
+      expect(h.card.state()).toEqual({ status: "starting", attemptId: secondId });
+      // The settled attempt's late event cannot repaint the new one.
+      h.card.onFrame({ type: "signin.attempt", attemptId: firstId, status: "failed" });
+      expect(h.card.state()).toEqual({ status: "starting", attemptId: secondId });
+      h.settle("signin_start", startedOk(secondId));
+      await second;
+    });
+
+    it("failure keeps the reason and errorCode and offers a retry", async () => {
+      const h = harness();
+      const started = h.card.start();
+      const id = h.attemptIdOf("signin_start");
+      h.settle("signin_start", startedOk(id));
+      await started;
+      h.card.onFrame({
+        type: "signin.attempt",
+        attemptId: id,
+        status: "awaiting_browser",
+        authorizeUrl: URL,
+      });
+      h.card.onFrame({
+        type: "signin.attempt",
+        attemptId: id,
+        status: "failed",
+        reason: "ABNORMAL_EXIT",
+        errorCode: "network",
+      });
+      expect(h.card.state()).toEqual({
+        status: "failed",
+        attemptId: id,
+        reason: "ABNORMAL_EXIT",
+        errorCode: "network",
+      });
+      expect(canRetry(h.card.state())).toBe(true);
+      expect(signinCopy(h.card.state()).primaryLabel).toBe("Re-sign-in");
+
+      const retry = h.card.start();
+      const nextId = h.attemptIdOf("signin_start");
+      expect(nextId).not.toBe(id);
+      h.settle("signin_start", startedOk(nextId));
+      await retry;
+      expect(h.card.state()).toEqual({ status: "starting", attemptId: nextId });
+    });
+
+    it("expiry is terminal, retryable and drops the browser wait", async () => {
+      const h = harness();
+      const started = h.card.start();
+      const id = h.attemptIdOf("signin_start");
+      h.settle("signin_start", startedOk(id));
+      await started;
+      h.card.onFrame({
+        type: "signin.attempt",
+        attemptId: id,
+        status: "awaiting_browser",
+        authorizeUrl: URL,
+      });
+      expect(canRetry(h.card.state())).toBe(false);
+      h.card.onFrame({ type: "signin.attempt", attemptId: id, status: "expired" });
+      expect(h.card.state()).toEqual({ status: "expired", attemptId: id });
+      expect(canRetry(h.card.state())).toBe(true);
+      expect(signinCopy(h.card.state()).primaryLabel).toBe("Re-sign-in");
+    });
+
+    it("cancellation paints cancelling, then the terminal, and retries from there", async () => {
+      const h = harness();
+      const started = h.card.start();
+      const id = h.attemptIdOf("signin_start");
+      h.settle("signin_start", startedOk(id));
+      await started;
+      h.card.onFrame({
+        type: "signin.attempt",
+        attemptId: id,
+        status: "awaiting_browser",
+        authorizeUrl: URL,
+      });
+
+      const cancelling = h.card.cancel();
+      expect(h.attemptIdOf("signin_cancel")).toBe(id);
+      h.settle("signin_cancel", { attemptId: id, status: "cancelling" });
+      await cancelling;
+      expect(h.card.state()).toEqual({ status: "cancelling", attemptId: id });
+      expect(canRetry(h.card.state())).toBe(false);
+      expect(signinCopy(h.card.state()).showCancel).toBe(false);
+
+      h.card.onFrame({ type: "signin.attempt", attemptId: id, status: "cancelled" });
+      expect(h.card.state()).toEqual({ status: "cancelled", attemptId: id });
+      expect(canRetry(h.card.state())).toBe(true);
+      expect(signinCopy(h.card.state()).primaryLabel).toBe("Re-sign-in");
+    });
+
+    it("SIGNIN_BUSY adopts the active attempt and a later retry mints a new id", async () => {
+      const h = harness();
+      const started = h.card.start();
+      const minted = h.attemptIdOf("signin_start");
+      h.settle("signin_start", {
+        started: false,
+        attempt: { attemptId: "busy-1", status: "awaiting_browser", authorizeUrl: URL },
+      });
+      await started;
+      expect(h.card.state()).toEqual({
+        status: "awaiting_browser",
+        attemptId: "busy-1",
+        authorizeUrl: URL,
+      });
+      expect(h.calls.at(-1)).toEqual({
+        command: "signin_start",
+        args: { attemptId: minted },
+      });
+
+      h.card.onFrame({ type: "signin.attempt", attemptId: "busy-1", status: "succeeded" });
+      expect(h.card.state()).toEqual({ status: "succeeded", attemptId: "busy-1" });
+
+      const retry = h.card.start();
+      const nextId = h.attemptIdOf("signin_start");
+      expect(nextId).not.toBe(minted);
+      expect(nextId).not.toBe("busy-1");
+      h.settle("signin_start", startedOk(nextId));
+      await retry;
+    });
+  });
+
+  describe("secret boundary", () => {
+    const URL = "https://accounts.example.com/authorize?x=1";
+    const BEARER = "hub-token-6b1f0e2-secret";
+    const CREDENTIALS = "/home/operator/.dsh/credentials.yaml";
+    // A Hub answer or frame carrying values the card must never hold or send.
+    const hostile = {
+      attemptId: "a-1",
+      status: "awaiting_browser",
+      authorizeUrl: URL,
+      accessToken: BEARER,
+      refreshToken: BEARER,
+      hubBearer: BEARER,
+      credentialsPath: CREDENTIALS,
+    } as const;
+    const leaks = (value: unknown): boolean => {
+      const text = JSON.stringify(value) ?? "";
+      return (
+        text.includes(BEARER) ||
+        text.includes(CREDENTIALS) ||
+        text.includes("Token") ||
+        text.includes("credentialsPath")
+      );
+    };
+
+    it("token-shaped fields in a start answer or a frame never enter state", async () => {
+      const h = harness();
+      const started = h.card.start();
+      const id = h.attemptIdOf("signin_start");
+      h.settle("signin_start", { started: true, attempt: { ...hostile, attemptId: id } });
+      await started;
+      expect(h.card.state()).toEqual({ status: "awaiting_browser", attemptId: id, authorizeUrl: URL });
+      h.card.onFrame({ type: "signin.attempt", ...hostile, attemptId: id });
+      expect(leaks(h.card.state())).toBe(false);
+      expect(h.card.state()).toEqual({ status: "awaiting_browser", attemptId: id, authorizeUrl: URL });
+    });
+
+    it("a busy answer's token-shaped fields never enter state", async () => {
+      const h = harness();
+      const started = h.card.start();
+      h.settle("signin_start", { started: false, attempt: { ...hostile, attemptId: "busy-1" } });
+      await started;
+      expect(h.card.state()).toEqual({
+        status: "awaiting_browser",
+        attemptId: "busy-1",
+        authorizeUrl: URL,
+      });
+      expect(leaks(h.card.state())).toBe(false);
+    });
+
+    it("reconcile and cancel answers are projected the same way", async () => {
+      const h = harness();
+      const reconciling = h.card.reconcile();
+      h.settle("signin_status", { available: true, attempt: hostile });
+      await reconciling;
+      expect(h.card.state()).toEqual({ status: "awaiting_browser", attemptId: "a-1", authorizeUrl: URL });
+      expect(leaks(h.card.state())).toBe(false);
+
+      const cancelling = h.card.cancel();
+      h.settle("signin_cancel", { ...hostile });
+      await cancelling;
+      expect(leaks(h.card.state())).toBe(false);
+    });
+
+    it("every invoked argument carries only the attempt id, never the URL, bearer or credentials", async () => {
+      const h = harness();
+      const started = h.card.start();
+      const id = h.attemptIdOf("signin_start");
+      h.settle("signin_start", startedOk(id));
+      await started;
+      h.card.onFrame({
+        type: "signin.attempt",
+        attemptId: id,
+        status: "awaiting_browser",
+        authorizeUrl: URL,
+      });
+      const cancelling = h.card.cancel();
+      h.settle("signin_cancel", { attemptId: id, status: "cancelling" });
+      await cancelling;
+      const reconciling = h.card.reconcile();
+      h.settle("signin_status", { available: true, attempt: null });
+      await reconciling;
+
+      expect(h.calls.map((call) => call.command)).toEqual([
+        "signin_start",
+        "signin_cancel",
+        "signin_status",
+      ]);
+      expect(Object.keys(h.calls[0]!.args ?? {})).toEqual(["attemptId"]);
+      expect(Object.keys(h.calls[1]!.args ?? {})).toEqual(["attemptId"]);
+      expect(h.calls[2]!.args).toBeUndefined();
+      const serialized = JSON.stringify(h.calls);
+      expect(serialized).not.toContain(URL);
+      expect(serialized).not.toContain(BEARER);
+      expect(serialized).not.toContain(CREDENTIALS);
+      expect(serialized).not.toContain("authorizeUrl");
+    });
+  });
+});
+
+describe("page lifecycle", () => {
+  const URL = "https://accounts.example.com/authorize?x=1";
+  const BEARER = "hub-token-6b1f0e2-secret";
+  type EpochGlobal = { __MSTAR_DOC_EPOCH__?: number };
+
+  interface PageCall {
+    readonly command: string;
+    readonly args: Record<string, unknown> | undefined;
+  }
+
+  // The page exactly as `main.ts` wires it: one card and one refresh flow, both
+  // on the same IPC surface, with the card's liveness read from the flow.
+  function pageHarness(snapshot: { available: boolean; attempt: unknown }) {
+    const calls: PageCall[] = [];
+    const renders: SigninState[] = [];
+    let sink: ((frame: { seq: number; event: SigninEvent }) => void) | null = null;
+    let flow: RefreshFlow;
+    const card = createSigninCard({
+      invoke: async (command, args) => {
+        calls.push({ command, args });
+        if (command !== "signin_status") throw new Error(`unexpected sign-in command: ${command}`);
+        return snapshot;
+      },
+      render: (state) => renders.push(state),
+      isLive: () => !flow.state().disposed,
+    });
+    flow = createRefreshFlow({
+      invoke: async (command, args) => {
+        calls.push({ command, args });
+        switch (command) {
+          case "read_hub_token":
+            return { configured: true };
+          case "ping_hub":
+            return { origin: "127.0.0.1:4270", latencyMs: 1 };
+          case "subscribe_hub_events":
+            return 1;
+          case "unsubscribe_hub_events":
+            return null;
+          case "probe_env":
+            return { ok: true, probes: [] };
+          default:
+            throw new Error(`unexpected command: ${command}`);
+        }
+      },
+      openChannel: (onFrame) => {
+        sink = onFrame;
+        return "channel";
+      },
+      showStatus: () => {},
+      showPanel: () => {},
+      rows: () => [],
+      reconcile: () => card.reconcile(),
+    });
+    return {
+      card,
+      flow,
+      calls,
+      renders,
+      emit: (event: SigninEvent) => sink?.({ seq: 1, event }),
+    };
+  }
+
+  function withEpoch<T>(run: () => Promise<T>): Promise<T> {
+    (globalThis as EpochGlobal).__MSTAR_DOC_EPOCH__ = 1;
+    return run().finally(() => {
+      delete (globalThis as EpochGlobal).__MSTAR_DOC_EPOCH__;
+    });
+  }
+
+  it("a reload restores through signin_status and never opens a browser", () =>
+    withEpoch(async () => {
+      const h = pageHarness({
+        available: true,
+        attempt: {
+          attemptId: "a-7",
+          status: "awaiting_browser",
+          authorizeUrl: URL,
+          accessToken: BEARER,
+          credentialsPath: "/home/operator/.dsh/credentials.yaml",
+        },
+      });
+      await h.flow.refresh();
+      expect(h.card.state()).toEqual({
+        status: "awaiting_browser",
+        attemptId: "a-7",
+        authorizeUrl: URL,
+      });
+      expect(h.calls.map((call) => call.command)).toEqual([
+        "read_hub_token",
+        "ping_hub",
+        "subscribe_hub_events",
+        "signin_status",
+        "probe_env",
+      ]);
+      // The desktop has no opener, and no argument carries the URL or the
+      // bearer the page must not touch.
+      expect(h.calls.some((call) => /open|browser|url/i.test(call.command))).toBe(false);
+      const serialized = JSON.stringify(h.calls);
+      expect(serialized).not.toContain(URL);
+      expect(serialized).not.toContain(BEARER);
+      expect(serialized).not.toContain("authorizeUrl");
+    }));
+
+  it("a navigation disposes: a late frame and a late restore change nothing and invoke nothing", () =>
+    withEpoch(async () => {
+      const h = pageHarness({
+        available: true,
+        attempt: { attemptId: "a-7", status: "awaiting_browser", authorizeUrl: URL },
+      });
+      await h.flow.refresh();
+      const restored = h.card.state();
+      await h.flow.dispose();
+      const sent = h.calls.length;
+      const painted = h.renders.length;
+
+      h.emit({ type: "signin.attempt", attemptId: "a-7", status: "succeeded" });
+      await h.card.reconcile();
+      await h.card.start();
+      await h.card.cancel();
+      expect(h.card.state()).toBe(restored);
+      expect(h.calls).toHaveLength(sent);
+      expect(h.renders).toHaveLength(painted);
+    }));
 });

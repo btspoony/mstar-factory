@@ -628,6 +628,27 @@ describe("createRefreshFlow", () => {
     expect(h.commands).not.toContain("probe_env");
   });
 
+  it("stops at a teardown during the sign-in reconcile", async () => {
+    const entered = deferred<void>();
+    const gate = deferred<void>();
+    const h = harness({
+      reconcile: () => {
+        entered.resolve();
+        return gate.promise;
+      },
+    });
+    const running = h.flow.refresh();
+    await entered.promise;
+    // The restore ran on the authenticated path, after token, ping and socket.
+    expect(h.commands).toEqual(["read_hub_token", "ping_hub", "subscribe_hub_events"]);
+
+    const disposed = h.dispose();
+    gate.resolve();
+    await Promise.all([running, disposed]);
+    expect(h.commands, "the navigation stops the probe").not.toContain("probe_env");
+    expect(h.unsubscribed).toEqual([1]);
+  });
+
   it("never unsubscribes a rejected subscribe invoke", async () => {
     const h = harness({
       subscribeError: shellError("HUB_TOKEN_UNCONFIGURED", "the Hub token is not configured"),

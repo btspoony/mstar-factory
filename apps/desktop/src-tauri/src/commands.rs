@@ -512,13 +512,29 @@ fn names_an_attempt(attempt: &serde_json::Value) -> bool {
         .is_some_and(|id| !id.is_empty())
 }
 
+/// The `SigninAttempt` fields the card renders. Anything else a Hub body
+/// carries — a token, a credential path, a bearer — stays on this side of the
+/// IPC boundary.
+const ATTEMPT_FIELDS: [&str; 6] =
+    ["attemptId", "status", "authorizeUrl", "expiresAt", "errorCode", "reason"];
+
+fn project_attempt(attempt: &serde_json::Value) -> serde_json::Value {
+    let mut projected = serde_json::Map::new();
+    for field in ATTEMPT_FIELDS {
+        if let Some(value) = attempt.get(field) {
+            projected.insert(field.to_string(), value.clone());
+        }
+    }
+    serde_json::Value::Object(projected)
+}
+
 fn readable_attempt(
     attempt: Option<&serde_json::Value>,
     what: &str,
 ) -> Result<serde_json::Value, ShellError> {
     attempt
         .filter(|attempt| names_an_attempt(attempt))
-        .cloned()
+        .map(project_attempt)
         .ok_or_else(|| bad_response(format!("{what} without a readable attempt")))
 }
 
@@ -568,7 +584,7 @@ fn cancel_result(status: u16, body: &str) -> Result<serde_json::Value, ShellErro
             .as_ref()
             .and_then(|value| value.get("attempt"))
             .filter(|attempt| names_an_attempt(attempt))
-            .cloned()
+            .map(project_attempt)
             .ok_or_else(|| {
                 ShellError::new(
                     "SIGNIN_NOT_ACTIVE",
@@ -600,12 +616,18 @@ fn status_result(status: u16, body: &str) -> Result<serde_json::Value, ShellErro
     if parsed.get("available").and_then(serde_json::Value::as_bool).is_none() {
         return Err(bad_response("GET /signin answered without an available flag"));
     }
-    match parsed.get("attempt") {
-        Some(serde_json::Value::Null) => {}
-        Some(attempt) if names_an_attempt(attempt) => {}
+    let attempt = match parsed.get("attempt") {
+        Some(serde_json::Value::Null) => serde_json::Value::Null,
+        Some(attempt) if names_an_attempt(attempt) => project_attempt(attempt),
         _ => return Err(bad_response("GET /signin answered without a readable attempt")),
+    };
+    let mut projected = serde_json::Map::new();
+    projected.insert("available".to_string(), parsed["available"].clone());
+    if let Some(reason) = parsed.get("reason") {
+        projected.insert("reason".to_string(), reason.clone());
     }
-    Ok(parsed)
+    projected.insert("attempt".to_string(), attempt);
+    Ok(serde_json::Value::Object(projected))
 }
 
 /// An absent bearer is refused before any request is built, the way
@@ -1255,6 +1277,86 @@ mod tests {
             status_result(503, r#"{"error":{"code":"SHUTTING_DOWN"}}"#).unwrap_err().code,
             "SIGNIN_BAD_RESPONSE"
         );
+    }
+
+    /// The IPC answers carry the card's own fields: a Hub body with an extra
+    /// token-shaped field never forwards it to the webview.
+    #[test]
+    fn signin_answers_forward_only_the_contract_fields() {
+        const LEAK: &str = "token-9f3c2a7-secret";
+        let attempt = serde_json::json!({
+            "attemptId": "attempt-1234",
+            "status": "awaiting_browser",
+            "authorizeUrl": "https://accounts.example.com/authorize?x=1",
+            "expiresAt": 1_735_689_600_000i64,
+            "accessToken": LEAK,
+            "hubBearer": LEAK,
+            "credentialsPath": "/home/operator/.dsh/credentials.yaml",
+        });
+        fn fields(value: &serde_json::Value) -> Vec<&str> {
+            let mut fields: Vec<&str> = value
+                .as_object()
+                .expect("an object")
+                .keys()
+                .map(String::as_str)
+                .collect();
+            fields.sort_unstable();
+            fields
+        }
+
+        let started = serde_json::to_value(
+            start_result(202, &serde_json::json!({ "attempt": attempt }).to_string()).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            fields(&started["attempt"]),
+            ["attemptId", "authorizeUrl", "expiresAt", "status"]
+        );
+        assert!(!started.to_string().contains(LEAK));
+
+        let busy = serde_json::to_value(
+            start_result(
+                409,
+                &serde_json::json!({
+                    "error": { "code": "SIGNIN_BUSY", "details": { "attempt": attempt } }
+                })
+                .to_string(),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(busy["started"], false);
+        assert_eq!(
+            fields(&busy["attempt"]),
+            ["attemptId", "authorizeUrl", "expiresAt", "status"]
+        );
+        assert!(!busy.to_string().contains(LEAK));
+
+        let cancelled =
+            cancel_result(202, &serde_json::json!({ "attempt": attempt }).to_string()).unwrap();
+        assert_eq!(
+            fields(&cancelled),
+            ["attemptId", "authorizeUrl", "expiresAt", "status"]
+        );
+        assert!(!cancelled.to_string().contains(LEAK));
+
+        let status = status_result(
+            200,
+            &serde_json::json!({
+                "available": true,
+                "reason": "RUNTIME_UNAVAILABLE",
+                "attempt": attempt,
+                "hubBearer": LEAK,
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert_eq!(fields(&status), ["attempt", "available", "reason"]);
+        assert_eq!(
+            fields(&status["attempt"]),
+            ["attemptId", "authorizeUrl", "expiresAt", "status"]
+        );
+        assert!(!status.to_string().contains(LEAK));
     }
 
     /// A start's answer owns exactly the attempt the Hub named: the minted id,
