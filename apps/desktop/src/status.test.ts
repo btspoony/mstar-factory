@@ -227,6 +227,8 @@ describe("createRefreshFlow", () => {
     readonly epoch?: number;
     /** The injected document epoch; `null` leaves the global absent. */
     readonly docEpoch?: number | null;
+    /** Sign-in reconciliation hook; recorded by the tests that pass it. */
+    readonly reconcile?: (generation: number) => Promise<void>;
   }
 
   const report = (): ProbeReport => ({
@@ -354,6 +356,7 @@ describe("createRefreshFlow", () => {
         panels.push(panel);
       },
       rows: () => [],
+      ...(options.reconcile !== undefined ? { reconcile: options.reconcile } : {}),
     });
     return {
       flow,
@@ -456,6 +459,148 @@ describe("createRefreshFlow", () => {
     expect(h.subscribeCount()).toBe(2);
     expect(h.state().live).toBe(2);
     expect(h.epochs, "the same document epoch on both invokes").toEqual([1, 1]);
+  });
+
+  it("reconciles after the token and ping, before the probe, even when the token read is slow", async () => {
+    const tokenGate = deferred<void>();
+    const snapshots: string[][] = [];
+    const h = harness({
+      tokenGate: tokenGate.promise,
+      reconcile: async () => {
+        snapshots.push([...h.commands]);
+      },
+    });
+    const running = h.flow.refresh();
+    await Promise.resolve();
+    expect(snapshots, "nothing reconciles before the token is known").toEqual([]);
+    tokenGate.resolve();
+    await running;
+    expect(snapshots).toEqual([["read_hub_token", "ping_hub", "subscribe_hub_events"]]);
+    expect(h.commands.at(-1)).toBe("probe_env");
+  });
+
+  it("reconciles only after the subscription reports the socket is ready", async () => {
+    const gate = deferred<void>();
+    const restored: string[] = [];
+    const h = harness({
+      subscribeGate: gate.promise,
+      reconcile: async () => {
+        restored.push("reconciled");
+      },
+    });
+    const running = h.flow.refresh();
+    await h.whenCommand("subscribe_hub_events");
+    // The Rust command answers after the upgrade completed, so nothing restores
+    // over a still-connecting stream.
+    expect(restored).toEqual([]);
+    expect(h.state().pending).toBe(1);
+    expect(h.state().live).toBeNull();
+
+    gate.resolve();
+    await running;
+    expect(restored).toEqual(["reconciled"]);
+    expect(h.state().live).toBe(1);
+  });
+
+  it("passes the live generation to the restore", async () => {
+    const generations: number[] = [];
+    const h = harness({
+      reconcile: async (generation: number) => {
+        generations.push(generation);
+      },
+    });
+    await h.flow.refresh();
+    expect(generations).toEqual([1]);
+  });
+
+  it("skips the restore after a refused subscription but still probes", async () => {
+    let reconciled = 0;
+    const h = harness({
+      subscribeError: shellError("HUB_UNREACHABLE", "the upgrade was refused"),
+      reconcile: async () => {
+        reconciled += 1;
+      },
+    });
+    await h.flow.refresh();
+    expect(h.state().live).toBeNull();
+    expect(reconciled, "no snapshot without a stream to receive its terminal").toBe(0);
+    expect(h.commands, "the environment probe is independent").toContain("probe_env");
+    expect(h.state().lastEvent).toBe("HUB_UNREACHABLE");
+
+    // A later manual refresh retries the attachment.
+    await h.flow.refresh();
+    expect(h.subscribeCount()).toBe(2);
+  });
+
+  it("skips the restore when the stream ends before it becomes live", async () => {
+    const gate = deferred<void>();
+    let reconciled = 0;
+    const h = harness({
+      subscribeGate: gate.promise,
+      reconcile: async () => {
+        reconciled += 1;
+      },
+    });
+    const running = h.flow.refresh();
+    await h.whenCommand("subscribe_hub_events");
+    // The socket reports its end while the invoke is still settling.
+    h.emit("hub.disconnected");
+    gate.resolve();
+    await running;
+    expect(h.state().live).toBeNull();
+    expect(reconciled).toBe(0);
+    expect(h.commands).toContain("probe_env");
+  });
+
+  it("overlapping refreshes share one subscription readiness", async () => {
+    const gate = deferred<void>();
+    const observed: boolean[] = [];
+    const h = harness({
+      subscribeGate: gate.promise,
+      reconcile: async () => {
+        observed.push(h.state().live !== null);
+      },
+    });
+    const first = h.flow.refresh();
+    await h.whenCommand("subscribe_hub_events");
+    // A refresh clicked while the first is still attaching must not read ahead
+    // of the socket it is waiting for.
+    const second = h.flow.refresh();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(observed, "no restore before the attachment").toEqual([]);
+    expect(h.subscribeCount()).toBe(1);
+
+    gate.resolve();
+    await Promise.all([first, second]);
+    expect(h.subscribeCount(), "one socket for overlapping refreshes").toBe(1);
+    expect(observed.length).toBeGreaterThanOrEqual(1);
+    expect(observed.every(Boolean), "every restore ran against the ready socket").toBe(true);
+  });
+
+  it("never reconciles while the token is unconfigured, unreadable or the Hub is unreachable", async () => {
+    let calls = 0;
+    const reconcile = async () => {
+      calls += 1;
+    };
+    await harness({ configured: false, reconcile }).flow.refresh();
+    await harness({ tokenError: shellError("TOKEN_UNREADABLE", "denied"), reconcile }).flow.refresh();
+    await harness({ pingError: shellError("HUB_UNREACHABLE", "refused"), reconcile }).flow.refresh();
+    expect(calls).toBe(0);
+  });
+
+  it("reconciles again on the refresh that reconnects after hub.disconnected", async () => {
+    let calls = 0;
+    const h = harness({
+      reconcile: async () => {
+        calls += 1;
+      },
+    });
+    await h.flow.refresh();
+    expect(calls).toBe(1);
+    h.emit("hub.disconnected");
+    await h.flow.refresh();
+    expect(calls).toBe(2);
   });
 
   it("refuses a stale epoch, keeps nothing pending and retries only on refresh", async () => {
@@ -580,6 +725,27 @@ describe("createRefreshFlow", () => {
     await Promise.all([running, disposed]);
     expect(h.unsubscribed).toEqual([1]);
     expect(h.commands).not.toContain("probe_env");
+  });
+
+  it("stops at a teardown during the sign-in reconcile", async () => {
+    const entered = deferred<void>();
+    const gate = deferred<void>();
+    const h = harness({
+      reconcile: () => {
+        entered.resolve();
+        return gate.promise;
+      },
+    });
+    const running = h.flow.refresh();
+    await entered.promise;
+    // The restore ran on the authenticated path, after token, ping and socket.
+    expect(h.commands).toEqual(["read_hub_token", "ping_hub", "subscribe_hub_events"]);
+
+    const disposed = h.dispose();
+    gate.resolve();
+    await Promise.all([running, disposed]);
+    expect(h.commands, "the navigation stops the probe").not.toContain("probe_env");
+    expect(h.unsubscribed).toEqual([1]);
   });
 
   it("never unsubscribes a rejected subscribe invoke", async () => {
