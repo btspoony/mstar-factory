@@ -6,7 +6,15 @@
 import { spawn } from "node:child_process";
 import { assertDsh, guardedEnv, type DshTarget, type GuardReport } from "./dsh/guard.ts";
 import { collectTree, launchTree, OUTPUT_LIMIT_BYTES, type Collected, type TreeChild, type TreeState } from "./dsh/process.ts";
-import { containedDestinations, verifyHomePath, type HomeIdentity } from "./dsh/snapshot.ts";
+import {
+  containedDestinations,
+  HomeOpenError,
+  openHome,
+  TargetInvalidError,
+  verifyHomePath,
+  type HomeHandle,
+  type HomeIdentity,
+} from "./dsh/snapshot.ts";
 
 /** The Hub's reclaim backstop for one attempt; dsh's own `attemptTimeoutMs` expires at 600 000 ms. */
 export const SIGNIN_DEADLINE_MS = 660_000;
@@ -91,6 +99,8 @@ export interface SigninDeps extends SigninRuntime {
   readonly launch?: typeof launchTree;
   /** Test seam for the one-shot collection; production is `collectSignin`. */
   readonly collect?: typeof collectSignin;
+  /** Test seam for the home descriptor; production is `openHome`. */
+  readonly open?: (approved: HomeIdentity) => HomeHandle;
   /** Called with the `authorizeUrl` of the first `waiting-browser` update, once per attempt. */
   readonly openUrl?: (url: string) => Promise<void>;
   /** Timestamp seam; also bounds the cancel grace, so a test can make escalation immediate. */
@@ -119,6 +129,8 @@ export interface SigninService {
   cancel(attemptId: string): SigninCancel;
   /** The latest attempt, terminal included, so a reloaded page can restore the card. */
   current(): SigninAttempt | null;
+  /** True once a shutdown began: every command refuses and the read surface reports unavailable. */
+  isStopped(): boolean;
   stop(force?: boolean): Promise<void>;
 }
 
@@ -206,6 +218,14 @@ function errorCodeOf(error: unknown): unknown {
   return error !== null && typeof error === "object" && "code" in error ? error.code : undefined;
 }
 
+/**
+ * An identity refusal is a `TargetInvalidError`, except `HomeOpenError`, which wraps an ordinary
+ * descriptor-open failure on a home that still verified.
+ */
+function identityRefused(error: unknown): boolean {
+  return error instanceof TargetInvalidError && !(error instanceof HomeOpenError);
+}
+
 function survivorsOf(collected: Collected): TreeState {
   return collected.descendantsBeforeReclaim !== "gone" ? collected.descendantsBeforeReclaim : collected.descendants;
 }
@@ -229,6 +249,7 @@ export function createSigninService(deps: SigninDeps): SigninService {
     assert = assertDsh,
     launch = launchTree,
     collect = collectSignin,
+    open = openHome,
     openUrl = () => Promise.resolve(),
     now = Date.now,
     cancelGraceMs = SIGNIN_CANCEL_GRACE_MS,
@@ -239,6 +260,17 @@ export function createSigninService(deps: SigninDeps): SigninService {
   let attempt: SigninAttempt | null = null;
   let active: Active | undefined;
   let stopped = false;
+  // The descriptor pins the approved inode for the service's lifetime, so a directory re-created
+  // at the same path can never inherit its device/inode. The construction outcome is final: a home
+  // that could not be pinned is never re-opened, because a replacement could hand back a reused
+  // device/inode and be accepted as the startup identity.
+  let home: HomeHandle | undefined;
+  let unpinned: SigninReason | undefined;
+  try {
+    home = open(dshHome);
+  } catch (error) {
+    unpinned = identityRefused(error) ? "HOME_CHANGED" : "LAUNCH_FAILED";
+  }
   /** The last attempt whose tree outlived the bounded reclaim: its slot is never released. */
   let cleanupFailure: { readonly attemptId: string; readonly tree: TreeState } | undefined;
 
@@ -330,10 +362,13 @@ export function createSigninService(deps: SigninDeps): SigninService {
     a.committing = phase === "committing";
     // Once dsh commits (or decides), the Hub stops escalating: dsh's verdict is the outcome.
     if (a.committing) stopEscalation(a);
-    if (typeof authorizeUrl === "string") a.authorizeUrl = authorizeUrl;
-    // The opener and the card read only this frame's URL: a value an earlier phase carried is not
-    // opened, nor displayed, when `waiting-browser` itself carries none.
-    else if (a.phase === "waiting-browser") delete a.authorizeUrl;
+    // The opener and the card read only a `waiting-browser` frame's URL: a value another phase
+    // carries is neither opened nor displayed, and the first frame without one clears an earlier
+    // value. A non-waiting frame never touches the retained URL.
+    if (a.phase === "waiting-browser") {
+      if (typeof authorizeUrl === "string") a.authorizeUrl = authorizeUrl;
+      else delete a.authorizeUrl;
+    }
     if (typeof expiresAt === "number") a.expiresAt = expiresAt;
     if (typeof errorCode === "string" && ERROR_CODES.includes(errorCode)) a.errorCode = errorCode as SigninErrorCode;
     // The audit seam sees the update while it is being processed, before any terminal short-circuit.
@@ -427,14 +462,24 @@ export function createSigninService(deps: SigninDeps): SigninService {
     return { attemptId: a.attemptId, status: "failed", reason: "BAD_OUTPUT" };
   };
 
-  /** The startup identity gates every side-effecting use of the managed runtime. */
-  const identityHolds = (): boolean => {
+  /** True when the pinned home still names the approved directory and confines the executable. */
+  const homeHolds = (handle: HomeHandle): boolean => {
     try {
-      verifyHomePath(dshHome);
-      return containedDestinations(dshHome.path, executable).ok;
+      verifyHomePath(handle.identity);
+      return containedDestinations(handle.identity.path, executable).ok;
     } catch {
       return false;
     }
+  };
+
+  /**
+   * Names why the approved home cannot be used. An identity refusal is HOME_CHANGED, while an
+   * ordinary descriptor-open failure (EMFILE, EACCES) stays LAUNCH_FAILED; either verdict is the
+   * one recorded at construction and is never re-decided against a re-created directory.
+   */
+  const homeFailure = (): SigninReason | undefined => {
+    if (home === undefined) return unpinned;
+    return homeHolds(home) ? undefined : "HOME_CHANGED";
   };
 
   const run = async (a: Active): Promise<void> => {
@@ -445,8 +490,9 @@ export function createSigninService(deps: SigninDeps): SigninService {
         return;
       }
       // Before the first side-effecting assertion: a replaced home never runs the guard.
-      if (!identityHolds()) {
-        publish({ attemptId: a.attemptId, status: "failed", reason: "HOME_CHANGED" });
+      const blocked = homeFailure();
+      if (blocked !== undefined) {
+        publish({ attemptId: a.attemptId, status: "failed", reason: blocked });
         return;
       }
       let report: GuardReport;
@@ -468,8 +514,9 @@ export function createSigninService(deps: SigninDeps): SigninService {
         return;
       }
       // The guard's asynchronous stages are another hand-off: the identity must still hold.
-      if (!identityHolds()) {
-        publish({ attemptId: a.attemptId, status: "failed", reason: "HOME_CHANGED" });
+      const blockedDuringGuard = homeFailure();
+      if (blockedDuringGuard !== undefined) {
+        publish({ attemptId: a.attemptId, status: "failed", reason: blockedDuringGuard });
         return;
       }
 
@@ -585,6 +632,7 @@ export function createSigninService(deps: SigninDeps): SigninService {
     },
     cancel,
     current: () => attempt,
+    isStopped: () => stopped,
     async stop(force = false): Promise<void> {
       const a = active;
       if (a !== undefined) {
@@ -597,14 +645,18 @@ export function createSigninService(deps: SigninDeps): SigninService {
         }
       }
       stopped = true;
-      if (a !== undefined) {
-        await a.done;
-        // A shutdown that cannot prove the tree is gone must not report a completed join.
-        if (cleanupFailure !== undefined && cleanupFailure.attemptId === a.attemptId) {
-          throw new Error(
-            `SIGNIN_TREE_UNRECLAIMED: attempt ${a.attemptId} left a ${cleanupFailure.tree} tree after reclaim`,
-          );
+      try {
+        if (a !== undefined) {
+          await a.done;
+          // A shutdown that cannot prove the tree is gone must not report a completed join.
+          if (cleanupFailure !== undefined && cleanupFailure.attemptId === a.attemptId) {
+            throw new Error(
+              `SIGNIN_TREE_UNRECLAIMED: attempt ${a.attemptId} left a ${cleanupFailure.tree} tree after reclaim`,
+            );
+          }
         }
+      } finally {
+        home?.close();
       }
     },
   };

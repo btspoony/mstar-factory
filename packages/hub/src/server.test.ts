@@ -1688,6 +1688,7 @@ describe("hub sign-in routes", () => {
       start: (attemptId) => ({ ok: true, attempt: { attemptId, status: "starting" } }),
       cancel: (attemptId) => ({ ok: true, attempt: { attemptId, status: "cancelling" } }),
       current: () => null,
+      isStopped: () => false,
       stop: async () => undefined,
       ...overrides,
     };
@@ -1798,6 +1799,35 @@ describe("hub sign-in routes", () => {
     expect(unavailable.body).toEqual({ available: false, reason: "RUNTIME_UNAVAILABLE", attempt: null });
 
     expect((await send(without.base, "GET", "/signin", undefined, { token: null })).status).toBe(401);
+  });
+
+  it("keeps the read surface and the commands consistent after a failed reclaim", async () => {
+    const last: SigninAttempt = { attemptId: ATTEMPT, status: "cancelled" };
+    let stops = 0;
+    let stopped = false;
+    const { base, server } = await startHub(0, undefined, {
+      signin: aSignin({
+        current: () => last,
+        isStopped: () => stopped,
+        start: () => ({ ok: false, code: stopped ? "SHUTTING_DOWN" : "SIGNIN_BUSY" }),
+        stop: async () => {
+          stops += 1;
+          // Production marks the service stopped before the join; only the first close cannot join,
+          // so the teardown's forced close still releases the fixture.
+          stopped = true;
+          if (stops === 1) {
+            throw new Error(`SIGNIN_TREE_UNRECLAIMED: attempt ${ATTEMPT} left a alive tree after reclaim`);
+          }
+        },
+      }),
+    });
+
+    await expect(server.close()).rejects.toThrow(/^SIGNIN_TREE_UNRECLAIMED/);
+    // The hub keeps serving after the refused close: both surfaces must agree that it stopped.
+    const read = await send(base, "GET", "/signin");
+    expect(read.body).toEqual({ available: false, reason: "SHUTTING_DOWN", attempt: last });
+    const start = await send(base, "POST", "/signin", { attemptId: ATTEMPT });
+    expect([start.status, anErrorBody(start.body).code]).toEqual([503, "SHUTTING_DOWN"]);
   });
 
   it("gates both commands on the origin and the bearer before the body or the service", async () => {

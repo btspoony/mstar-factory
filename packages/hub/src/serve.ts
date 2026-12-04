@@ -238,6 +238,13 @@ export async function startListener(
   } catch (cause) {
     // A-25: an occupied port is a named startup error, never a silent move to another port.
     db.close();
+    // The built service pins the home descriptor; a start that never bound must release it. A stop
+    // failure is secondary: the bind error stays the cause the caller reports.
+    try {
+      await signin?.stop(true);
+    } catch {
+      // The listener start already failed; its error is the one the caller must see.
+    }
     throw cause;
   }
   // The abort can land while the bind is in flight: close the listener before publishing a token.

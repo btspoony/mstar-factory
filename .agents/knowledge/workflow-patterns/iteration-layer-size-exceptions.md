@@ -1,6 +1,7 @@
 ---
 module: iteration delivery / PR stack sizing
 date: 2026-12-04
+last_updated: 2026-12-04
 problem_type: workflow_issue
 category: workflow-patterns
 severity: medium
@@ -22,6 +23,14 @@ tags:
 An iteration's PR stack publishes each layer as a coherent, task-reviewed integration range with exactly one accountable plan. Sizing guidance aims for about 300 changed lines per layer and stops publication when a candidate measures more than 1,000 changed lines (`adviseSplit`), unless the owner's written size exception is recorded in that layer's pending `PR stack` row (`mstar-iteration`, PR stack reference, "Sizing" and "Records").
 
 That stop used to become a question to the owner for every oversized candidate. The owner has replaced the repeated question with one standing rule.
+
+## Owner authorization
+
+The standing rule is a direct owner instruction in the `iter-5` coordination session on 2026-12-04, quoted verbatim:
+
+> 你问我任何 size exception 问题，后续我的答案都是同意，不用再问我。
+
+The authorization covers size-exception questions only. It is not a per-layer approval — each layer above the stop still carries its own measured exception entry and PR disclosure (Guidance 5–7) — and it stays in force until the owner revokes it in writing, after which later layers return to ask-before-publication.
 
 ## Guidance
 
