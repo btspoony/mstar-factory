@@ -6,7 +6,7 @@ import {
   type Factory,
   type Result,
 } from "@mstar-factory/node";
-import { createBus } from "./bus.js";
+import { createBus, type BusEvent } from "./bus.js";
 import { createStore } from "./store.js";
 
 function unwrap<T>(result: Result<T>): T {
@@ -23,6 +23,30 @@ function aCell(factory: Factory): Cell {
 }
 
 describe("bus", () => {
+  it("delivers signin.attempt with its fields flattened, in emit order", () => {
+    const bus = createBus();
+    const seen: BusEvent[] = [];
+    bus.on("signin.attempt", (event) => seen.push(event));
+
+    bus.emit({ type: "signin.attempt", attemptId: "attempt-01", status: "starting" });
+    bus.emit({
+      type: "signin.attempt",
+      attemptId: "attempt-01",
+      status: "awaiting_browser",
+      authorizeUrl: "https://chat.deepseek.com/authorize",
+    });
+
+    expect(seen).toEqual([
+      { type: "signin.attempt", attemptId: "attempt-01", status: "starting" },
+      {
+        type: "signin.attempt",
+        attemptId: "attempt-01",
+        status: "awaiting_browser",
+        authorizeUrl: "https://chat.deepseek.com/authorize",
+      },
+    ]);
+  });
+
   it("reaches every subscriber of the emitted type", () => {
     const bus = createBus();
     const first: Factory[] = [];

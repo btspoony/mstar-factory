@@ -2,14 +2,14 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { openLeaseDb, type LeaseDb } from "@mstar-factory/node";
-import { createBus } from "./bus.ts";
+import { createBus, type Bus } from "./bus.ts";
 import { oneLine, violationLine } from "./dsh/cli.ts";
 import { assertDsh, redactReport, type DshTarget, type GuardReport, type GuardViolation } from "./dsh/guard.ts";
 import { ensureInstalled, type InstallResult } from "./dsh/installer.ts";
 import { ManagedHomeError, openManagedHome, resolveManagedHome, type ManagedHome } from "./dsh/managed-home.ts";
 import { redact } from "./dsh/redact.ts";
 import { startServer, type ServerHandle } from "./server.ts";
-import { createSigninService, type SigninRuntime, type SigninService } from "./signin.ts";
+import { createSigninService, platformOpenUrl, type SigninRuntime, type SigninService } from "./signin.ts";
 import { ensureStateDir, resolveStateDir } from "./state-dir.ts";
 import { createStore } from "./store.ts";
 import { generateToken, publishToken } from "./token.ts";
@@ -166,6 +166,15 @@ export interface ListenerSeams {
   readonly createSignin?: (runtime: SigninRuntime) => SigninService;
 }
 
+/** Production service: the platform opener and the summary bus event, built from the runtime. */
+function productionSignin(runtime: SigninRuntime, bus: Bus): SigninService {
+  return createSigninService({
+    ...runtime,
+    openUrl: platformOpenUrl,
+    emit: (attempt) => bus.emit({ type: "signin.attempt", ...attempt }),
+  });
+}
+
 /**
  * Steps 6–7 of the startup sequence plus step 8's listener half: opens the lease DB, binds the
  * listener, publishes the token once it is bound, then prints the ready line. A failed step closes
@@ -197,11 +206,34 @@ export async function startListener(
     throw cancel();
   }
 
+  const bus = createBus();
+  // Built before the listener so the routes receive it; construction spawns nothing. A refusal
+  // here leaves no listener, no token and no handle behind.
+  let signin: SigninService | undefined;
+  try {
+    signin =
+      seams?.runtime === undefined
+        ? undefined
+        : (seams.createSignin ??
+            ((runtime: SigninRuntime): SigninService => productionSignin(runtime, bus)))(seams.runtime);
+  } catch (cause) {
+    db.close();
+    throw cause;
+  }
+
   let server: ServerHandle;
   try {
     server = await (seams?.startServer ?? startServer)({
       port,
-      deps: { store: createStore(), bus: createBus(), db, token, slotCap: 4, ttlMs: 60_000 },
+      deps: {
+        store: createStore(),
+        bus,
+        db,
+        token,
+        slotCap: 4,
+        ttlMs: 60_000,
+        ...(signin === undefined ? {} : { signin }),
+      },
     });
   } catch (cause) {
     // A-25: an occupied port is a named startup error, never a silent move to another port.
@@ -215,21 +247,10 @@ export async function startListener(
     throw cancel();
   }
 
-  // Built before the token is published: a refusal here leaves no token and no listener behind.
-  let signin: SigninService | undefined;
-  try {
-    signin = seams?.runtime === undefined ? undefined : (seams.createSignin ?? createSigninService)(seams.runtime);
-  } catch (cause) {
-    await server.close(true);
-    db.close();
-    throw cause;
-  }
-
   try {
     (seams?.publishToken ?? publishToken)(state.dir, token);
   } catch (cause) {
-    // A failure after acquisition stops the acquired service before the listener and lease close.
-    await signin?.stop(true);
+    // The forced close also stops the acquired service before the lease closes.
     // A listening Hub whose token nobody can read is unreachable but alive; it stops instead.
     await server.close(true);
     db.close();

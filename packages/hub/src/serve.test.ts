@@ -1188,7 +1188,8 @@ describe("hub sign-in hand-off", () => {
       await hub.signin?.stop(true);
       await stop(hub.server, hub.db);
     }
-    expect(stops).toEqual([true]);
+    // The explicit force, then the graceful close's own stop of the same service.
+    expect(stops).toEqual([true, false]);
   });
 
   it("closes the listener and lease without a token when the sign-in service cannot be built", async () => {

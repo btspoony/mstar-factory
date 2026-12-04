@@ -8,6 +8,7 @@ import type { TreeChild, TreeExit, TreeOptions, TreeState } from "./dsh/process.
 import type { HomeIdentity } from "./dsh/snapshot.ts";
 import {
   createSigninService,
+  openerCommand,
   SIGNIN_DEADLINE_MS,
   type SigninAttempt,
   type SigninDeps,
@@ -743,6 +744,12 @@ describe("hub sign-in service", () => {
     f.scripts[0]?.end(0);
     await terminal(f);
     expect(f.service.cancel(ATTEMPT)).toEqual({ ok: false, code: "SIGNIN_NOT_ACTIVE" });
+  });
+
+  it("maps every platform to its no-shell opener", () => {
+    expect(openerCommand("darwin")).toEqual({ command: "/usr/bin/open", args: [] });
+    expect(openerCommand("linux")).toEqual({ command: "xdg-open", args: [] });
+    expect(openerCommand("win32")).toEqual({ command: "rundll32", args: ["url.dll,FileProtocolHandler"] });
   });
 });
 

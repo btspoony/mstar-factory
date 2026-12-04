@@ -14,6 +14,7 @@ import { worktreePathFor } from "@mstar-factory/node/src/workspace/worktree.js";
 import { createBus, type Bus, type BusEvent } from "./bus.js";
 import type { ProbeReport } from "./env-probe.js";
 import { startServer, type HubDeps, type ServerHandle } from "./server.js";
+import type { SigninAttempt, SigninService } from "./signin.js";
 import { createStore } from "./store.js";
 
 const execFileAsync = promisify(execFile);
@@ -1577,5 +1578,212 @@ describe("hub websocket subscription lifecycle", () => {
     // The still-connected client receives an event emitted after the refusal.
     deps.bus.emit({ type: "factory.created", factory });
     expect(record((await frame)["event"])).toMatchObject({ type: "factory.created" });
+  });
+});
+
+describe("hub sign-in routes", () => {
+  const ATTEMPT = "attempt-01";
+  const URL = "https://chat.deepseek.com/authorize";
+
+  /** The routes own the status mapping, so each test states what the service answered. */
+  function aSignin(overrides: Partial<SigninService> = {}): SigninService {
+    return {
+      start: (attemptId) => ({ ok: true, attempt: { attemptId, status: "starting" } }),
+      cancel: (attemptId) => ({ ok: true, attempt: { attemptId, status: "cancelling" } }),
+      current: () => null,
+      stop: async () => undefined,
+      ...overrides,
+    };
+  }
+
+  it("answers 202 with the starting attempt and passes the caller's id through", async () => {
+    const starts: string[] = [];
+    const { base } = await startHub(0, undefined, {
+      signin: aSignin({
+        start: (attemptId) => {
+          starts.push(attemptId);
+          return { ok: true, attempt: { attemptId, status: "starting" } };
+        },
+      }),
+    });
+
+    const started = await send(base, "POST", "/signin", { attemptId: ATTEMPT });
+
+    expect(started.status).toBe(202);
+    expect(started.body).toEqual({ attempt: { attemptId: ATTEMPT, status: "starting" } });
+    expect(starts).toEqual([ATTEMPT]);
+  });
+
+  it("refuses a malformed attempt id with 400 BAD_REQUEST and never reaches the service", async () => {
+    const starts: string[] = [];
+    const { base } = await startHub(0, undefined, {
+      signin: aSignin({
+        start: (attemptId) => {
+          starts.push(attemptId);
+          return { ok: false, code: "BAD_REQUEST" };
+        },
+      }),
+    });
+
+    for (const attemptId of ["short", "has space", 42, undefined]) {
+      const refused = await send(base, "POST", "/signin", { attemptId });
+
+      expect([attemptId, refused.status, anErrorBody(refused.body).code]).toEqual([attemptId, 400, "BAD_REQUEST"]);
+    }
+    expect(starts).toEqual([]);
+  });
+
+  it("answers 409 SIGNIN_BUSY with the attempt already active", async () => {
+    const active: SigninAttempt = { attemptId: "attempt-00", status: "awaiting_browser", authorizeUrl: URL };
+    const { base } = await startHub(0, undefined, {
+      signin: aSignin({ start: () => ({ ok: false, code: "SIGNIN_BUSY", attempt: active }) }),
+    });
+
+    const refused = await send(base, "POST", "/signin", { attemptId: ATTEMPT });
+
+    expect(refused.status).toBe(409);
+    expect(anErrorBody(refused.body)).toEqual({ code: "SIGNIN_BUSY", details: { attempt: active } });
+  });
+
+  it("answers 503 SIGNIN_UNAVAILABLE when no managed runtime is handed over", async () => {
+    const { base } = await startHub();
+
+    const refused = await send(base, "POST", "/signin", { attemptId: ATTEMPT });
+
+    expect(refused.status).toBe(503);
+    expect(anErrorBody(refused.body).code).toBe("SIGNIN_UNAVAILABLE");
+  });
+
+  it("answers 503 SHUTTING_DOWN while the service is stopping", async () => {
+    const { base } = await startHub(0, undefined, {
+      signin: aSignin({
+        start: () => ({ ok: false, code: "SHUTTING_DOWN" }),
+        cancel: () => ({ ok: false, code: "SHUTTING_DOWN" }),
+      }),
+    });
+
+    for (const path of ["/signin", "/signin/cancel"]) {
+      const refused = await send(base, "POST", path, { attemptId: ATTEMPT });
+      expect([path, refused.status, anErrorBody(refused.body).code]).toEqual([path, 503, "SHUTTING_DOWN"]);
+    }
+  });
+
+  it("answers 202 cancelling and refuses a stale id with 409 SIGNIN_NOT_ACTIVE", async () => {
+    const { base } = await startHub(0, undefined, {
+      signin: aSignin({
+        cancel: (attemptId) =>
+          attemptId === ATTEMPT
+            ? { ok: true, attempt: { attemptId, status: "cancelling" } }
+            : { ok: false, code: "SIGNIN_NOT_ACTIVE" },
+      }),
+    });
+
+    const cancelled = await send(base, "POST", "/signin/cancel", { attemptId: ATTEMPT });
+    expect(cancelled.status).toBe(202);
+    expect(cancelled.body).toEqual({ attempt: { attemptId: ATTEMPT, status: "cancelling" } });
+
+    const stale = await send(base, "POST", "/signin/cancel", { attemptId: "attempt-02" });
+    expect(stale.status).toBe(409);
+    expect(anErrorBody(stale.body)).toEqual({ code: "SIGNIN_NOT_ACTIVE", details: { attemptId: "attempt-02" } });
+  });
+
+  it("reports the current attempt and why sign-in is unavailable", async () => {
+    const active: SigninAttempt = { attemptId: ATTEMPT, status: "awaiting_browser", authorizeUrl: URL };
+    const withRuntime = await startHub(0, undefined, { signin: aSignin({ current: () => active }) });
+
+    const read = await send(withRuntime.base, "GET", "/signin");
+    expect(read.status).toBe(200);
+    expect(read.body).toEqual({ available: true, attempt: active });
+
+    const without = await startHub();
+    const unavailable = await send(without.base, "GET", "/signin");
+    expect(unavailable.status).toBe(200);
+    expect(unavailable.body).toEqual({ available: false, reason: "RUNTIME_UNAVAILABLE", attempt: null });
+
+    expect((await send(without.base, "GET", "/signin", undefined, { token: null })).status).toBe(401);
+  });
+
+  it("gates both commands on the origin and the bearer before the body or the service", async () => {
+    const calls: string[] = [];
+    const { base } = await startHub(0, undefined, {
+      signin: aSignin({
+        start: (attemptId) => {
+          calls.push(`start:${attemptId}`);
+          return { ok: true, attempt: { attemptId, status: "starting" } };
+        },
+        cancel: (attemptId) => {
+          calls.push(`cancel:${attemptId}`);
+          return { ok: true, attempt: { attemptId, status: "cancelling" } };
+        },
+      }),
+    });
+
+    for (const path of ["/signin", "/signin/cancel"]) {
+      // An array body is refused as not-an-object once read; the auth refusal proves it was not.
+      const unauthorized = await send(base, "POST", path, [ATTEMPT], { token: null });
+      expect([path, unauthorized.status, anErrorBody(unauthorized.body).code]).toEqual([path, 401, "UNAUTHORIZED"]);
+
+      const foreign = await send(base, "POST", path, [ATTEMPT], { origin: "http://evil.example" });
+      expect([path, foreign.status, anErrorBody(foreign.body).code]).toEqual([path, 403, "ORIGIN_REFUSED"]);
+    }
+    expect(calls).toEqual([]);
+  });
+
+  it("stops sign-in after in-flight requests settle and before the summary client closes", async () => {
+    const order: string[] = [];
+    let release!: () => void;
+    let admitted!: () => void;
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const entered = new Promise<void>((resolve) => {
+      admitted = resolve;
+    });
+    const { base, server } = await startHub(0, undefined, {
+      signin: aSignin({
+        stop: async (force?: boolean) => {
+          order.push(`stop:${force === true}`);
+        },
+      }),
+      beforeLand: async () => {
+        admitted();
+        order.push("landing");
+        await held;
+      },
+    });
+    const repo = await newRepo();
+    const factory = await createFactory(base);
+    const socket = await openSocket(server, "/ws/hub/summary");
+    const closed = closeCode(socket).then((code) => {
+      order.push(`ws:${code}`);
+      return code;
+    });
+
+    const landing = send(base, "POST", `/factories/${factory.id}/cells`, { repo, charterText: "# charter\n" });
+    await entered;
+    const closing = server.close();
+    // The admission gate and the in-flight set are both live; the sign-in service is not touched.
+    expect(order).toEqual(["landing"]);
+
+    release();
+    expect((await landing).status).toBe(201);
+    await closing;
+    expect(await closed).toBe(1001);
+    expect(order).toEqual(["landing", "stop:false", "ws:1001"]);
+  });
+
+  it("forces sign-in stop when the close is forced", async () => {
+    const stops: (boolean | undefined)[] = [];
+    const { server } = await startHub(0, undefined, {
+      signin: aSignin({
+        stop: async (force?: boolean) => {
+          stops.push(force);
+        },
+      }),
+    });
+
+    await server.close(true);
+
+    expect(stops).toEqual([true]);
   });
 });

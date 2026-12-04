@@ -3,6 +3,7 @@
  * `AccountUpdate` lines; dsh keeps the credential store, the expiry and its own attempt id, while the
  * Hub keeps the caller's attempt id, cancellation escalation and reclaim of the child tree.
  */
+import { spawn } from "node:child_process";
 import { assertDsh, guardedEnv, type DshTarget, type GuardReport } from "./dsh/guard.ts";
 import { collectHeadless, launchTree, type Collected, type TreeChild } from "./dsh/process.ts";
 import { containedDestinations, verifyHomePath, type HomeIdentity } from "./dsh/snapshot.ts";
@@ -13,6 +14,28 @@ export const SIGNIN_DEADLINE_MS = 660_000;
 export const SIGNIN_CANCEL_GRACE_MS = 5_000;
 
 const ATTEMPT_ID = /^[A-Za-z0-9_-]{8,64}$/;
+
+/** The desktop mints the attempt id; this rule is the only shape the Hub accepts on the wire. */
+export function isAttemptId(value: unknown): value is string {
+  return typeof value === "string" && ATTEMPT_ID.test(value);
+}
+
+/** The platform opener for one URL: array arguments and no shell, so nothing re-parses the URL. */
+export function openerCommand(platform: string): { command: string; args: string[] } {
+  if (platform === "darwin") return { command: "/usr/bin/open", args: [] };
+  if (platform === "win32") return { command: "rundll32", args: ["url.dll,FileProtocolHandler"] };
+  return { command: "xdg-open", args: [] };
+}
+
+/** Opens `url` and settles at spawn: the browser is not this process's child to wait for. */
+export function platformOpenUrl(url: string): Promise<void> {
+  const { command, args } = openerCommand(process.platform);
+  return new Promise((resolve, reject) => {
+    const child = spawn(command, [...args, url], { shell: false, stdio: "ignore" });
+    child.once("error", reject);
+    child.once("spawn", () => resolve());
+  });
+}
 
 const PHASES = ["initializing", "waiting-browser", "exchanging", "committing", "succeeded", "cancelled", "expired", "failed"] as const;
 type Phase = (typeof PHASES)[number];
@@ -404,7 +427,7 @@ export function createSigninService(deps: SigninDeps): SigninService {
 
   const cancel = (attemptId: string): SigninCancel => {
     if (stopped) return { ok: false, code: "SHUTTING_DOWN" };
-    if (!ATTEMPT_ID.test(attemptId)) return { ok: false, code: "BAD_REQUEST" };
+    if (!isAttemptId(attemptId)) return { ok: false, code: "BAD_REQUEST" };
     const a = active;
     if (a === undefined || a.attemptId !== attemptId) return { ok: false, code: "SIGNIN_NOT_ACTIVE" };
     if (a.cancelled) return { ok: true, attempt: attempt ?? attemptOf(a, "cancelling", undefined) };
@@ -417,7 +440,7 @@ export function createSigninService(deps: SigninDeps): SigninService {
   return {
     start(attemptId: string): SigninStart {
       if (stopped) return { ok: false, code: "SHUTTING_DOWN" };
-      if (!ATTEMPT_ID.test(attemptId)) return { ok: false, code: "BAD_REQUEST" };
+      if (!isAttemptId(attemptId)) return { ok: false, code: "BAD_REQUEST" };
       if (active !== undefined) {
         return { ok: false, code: "SIGNIN_BUSY", ...(attempt === null ? {} : { attempt }) };
       }
