@@ -268,10 +268,16 @@ impl SigninAttemptCell {
         self.mark_pending(attempt_id)
     }
 
+    /// Names this start as the one in flight. Single flight: a start already
+    /// registered, posting or reconciling owns the slot, and a second start is
+    /// refused before it can replace that marker or the confirmed attempt.
     fn mark_pending(&self, attempt_id: &str) -> Result<(), ShellError> {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         if state.shutting_down {
             return Err(shutdown_refused());
+        }
+        if state.pending.is_some() {
+            return Err(start_in_flight());
         }
         state.pending = Some(PendingStart {
             attempt_id: attempt_id.to_string(),
@@ -292,12 +298,23 @@ impl SigninAttemptCell {
             }
             return Err(shutdown_refused());
         }
-        state.pending = Some(PendingStart {
-            attempt_id: attempt_id.to_string(),
-            posting: true,
-            reconcile: false,
-        });
-        Ok(())
+        match state.pending.as_mut() {
+            // Its own registration: the request is now out.
+            Some(pending) if pending.attempt_id == attempt_id => {
+                pending.posting = true;
+                Ok(())
+            }
+            // Another start owns the slot; this one must not replace it.
+            Some(_) => Err(start_in_flight()),
+            None => {
+                state.pending = Some(PendingStart {
+                    attempt_id: attempt_id.to_string(),
+                    posting: true,
+                    reconcile: false,
+                });
+                Ok(())
+            }
+        }
     }
 
     /// Settles a start's answer under one lock: the attempt the Hub named —
@@ -412,6 +429,10 @@ impl Drop for ShutdownGuard<'_> {
 
 fn shutdown_refused() -> ShellError {
     ShellError::new("SIGNIN_UNAVAILABLE", "the app is shutting down")
+}
+
+fn start_in_flight() -> ShellError {
+    ShellError::new("SIGNIN_UNAVAILABLE", "another sign-in start is in flight")
 }
 
 /// Whether a start's refusal proves the Hub created nothing. Everything else —
@@ -1844,6 +1865,69 @@ mod tests {
         assert!(
             !cell.admit_shutdown(),
             "the timed-out decision is completed, with the posting start left to the backstop"
+        );
+    }
+
+    /// Single flight: a start whose request is already out owns the slot, so a
+    /// second start is refused without replacing it — and the shutdown still
+    /// waits for and cancels the first.
+    #[tokio::test]
+    async fn a_second_start_is_refused_while_the_first_is_posting() {
+        let cell = Arc::new(SigninAttemptCell::default());
+        let (started_tx, started) = tokio::sync::oneshot::channel::<()>();
+        let (release, parked) = tokio::sync::oneshot::channel::<()>();
+        let first = {
+            let cell = Arc::clone(&cell);
+            tokio::spawn(async move {
+                cell.register_start("attempt-aaaa", Some("token")).unwrap();
+                cell.start_with("attempt-aaaa", Some("token"), move |_body, _token| async move {
+                    let _ = started_tx.send(());
+                    let _ = parked.await;
+                    Ok((202, String::from(r#"{"attempt":{"attemptId":"attempt-aaaa"}}"#)))
+                })
+                .await
+            })
+        };
+        started.await.expect("A's request is out");
+
+        // B is refused before it can replace A's marker or the confirmed attempt.
+        let refused = cell
+            .register_start("attempt-bbbb", Some("token"))
+            .expect_err("a second start is refused while the first is posting");
+        assert_eq!(refused.code, "SIGNIN_UNAVAILABLE");
+
+        // The shutdown still sees A and waits for its answer.
+        assert!(cell.admit_shutdown(), "A's ownership survives B's refusal");
+        let log: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let close = {
+            let cell = Arc::clone(&cell);
+            let log = Arc::clone(&log);
+            tokio::spawn(async move {
+                shutdown_within(
+                    &cell,
+                    Duration::from_secs(1),
+                    move |attempt_ids| {
+                        log.lock().unwrap_or_else(PoisonError::into_inner).extend(attempt_ids);
+                        async { Ok(()) }
+                    },
+                    || async { Ok(None) },
+                )
+                .await;
+            })
+        };
+        tokio::task::yield_now().await;
+        assert!(
+            log.lock().unwrap_or_else(PoisonError::into_inner).is_empty(),
+            "the shutdown waits for A's answer"
+        );
+
+        release.send(()).expect("A is still parked");
+        assert!(first.await.unwrap().unwrap().started);
+        close.await.unwrap();
+        assert_eq!(
+            *log.lock().unwrap_or_else(PoisonError::into_inner),
+            vec!["attempt-aaaa".to_string()],
+            "A is the attempt the close cancels"
         );
     }
 }
