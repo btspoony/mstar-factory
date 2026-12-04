@@ -17,6 +17,16 @@ export interface Bus {
   onAny(handler: (event: BusEvent) => void): () => void;
 }
 
+/** A subscriber observes the bus; its failure is logged and delivery continues to the rest. */
+function notify(handler: (event: BusEvent) => void, event: BusEvent): void {
+  try {
+    handler(event);
+  } catch (error) {
+    const detail = error instanceof Error ? error.message : String(error);
+    console.error(`hub: bus subscriber threw: ${detail}`);
+  }
+}
+
 /** In-process fan-out: subscribers of one type see every event of that type, in emit order. */
 export function createBus(): Bus {
   const handlers = new Map<BusEventType, Set<(event: BusEvent) => void>>();
@@ -33,12 +43,12 @@ export function createBus(): Bus {
       draining = true;
       try {
         for (let next = queue.shift(); next !== undefined; next = queue.shift()) {
-          for (const handler of handlers.get(next.type) ?? []) handler(next);
-          for (const handler of anyHandlers) handler(next);
+          for (const handler of handlers.get(next.type) ?? []) notify(handler, next);
+          for (const handler of anyHandlers) notify(handler, next);
         }
       } finally {
         draining = false;
-        // A throwing handler abandons the rest, as the direct-call version did.
+        // A drain interrupted outside the subscribers leaves no queued work to misdeliver.
         queue.length = 0;
       }
     },

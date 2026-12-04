@@ -1351,6 +1351,37 @@ describe("createSigninCard", () => {
       expect(h.card.state()).toEqual({ status: "cancelling", attemptId: "busy-1" });
     });
 
+    it("a recovering Cancel click that loses its stream keeps the intent and says so", async () => {
+      const h = harness();
+      const { id } = await unavailableRecovery(h);
+      const cancelling = h.card.cancel();
+      expect(h.pending.filter((call) => call.command === "signin_status")).toHaveLength(1);
+      // The stream is gone before the restore answers: no authoritative verdict exists.
+      h.card.onFrame({ type: "hub.disconnected" });
+      h.settle("signin_status", {
+        available: true,
+        attempt: { attemptId: "busy-1", status: "awaiting_browser", authorizeUrl: URL },
+      });
+      await expect(cancelling).resolves.toEqual({
+        code: "HUB_UNREACHABLE",
+        message: "取消已保留，等连接恢复后再处理。",
+      });
+      expect(h.card.state()).toEqual({ status: "starting", attemptId: id });
+
+      // The intent is still armed: a later live restore settles it.
+      const refresh = h.card.reconcile(2);
+      h.settle("signin_status", {
+        available: true,
+        attempt: { attemptId: "busy-1", status: "awaiting_browser", authorizeUrl: URL },
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(h.attemptIdOf("signin_cancel")).toBe("busy-1");
+      h.settle("signin_cancel", { attemptId: "busy-1", status: "cancelling" });
+      await expect(refresh).resolves.toBe(true);
+      expect(h.card.state()).toEqual({ status: "cancelling", attemptId: "busy-1" });
+    });
+
     it("a SIGNIN_NOT_ACTIVE cancel without a live stream does not read status", async () => {
       const h = harness();
       const id = await awaiting(h); // no boot reconcile: no live generation

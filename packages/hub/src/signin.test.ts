@@ -1,5 +1,6 @@
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import type * as NodeFs from "node:fs";
+import { spawn } from "node:child_process";
 import { EventEmitter, getEventListeners } from "node:events";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
@@ -154,6 +155,10 @@ interface ScriptSettings {
   readonly spawnError?: string;
   /** Every frame write fails: the stdin path failed on top of the spawn failure. */
   readonly stdinError?: boolean;
+  /** The fake child reports its exit only after this delay, like a real tree mid-teardown. */
+  readonly endDelayMs?: number;
+  /** Overrides the leader pid; a real detached group lets a reclaim test meet a survivor. */
+  readonly pid?: number;
 }
 
 /** A supervised-child fixture: each protocol line is delivered synchronously to the real collector. */
@@ -197,9 +202,13 @@ function script(options: TreeOptions, settings: ScriptSettings, changes: () => v
   const end = (code: number | null, signal: NodeJS.Signals | null = null): void => {
     if (closed) return;
     closed = true;
-    reaped = true;
-    settleExit({ code, signal });
-    changes();
+    const settle = (): void => {
+      reaped = true;
+      settleExit({ code, signal });
+      changes();
+    };
+    if (settings.endDelayMs === undefined) settle();
+    else setTimeout(settle, settings.endDelayMs);
   };
   // Only `write` is used on the child's stdin; delivering the frame synchronously keeps the test's
   // ordering exact, and a gated callback models a still-pending pipe write.
@@ -224,7 +233,7 @@ function script(options: TreeOptions, settings: ScriptSettings, changes: () => v
           },
         } as unknown as TreeChild["stdin"]);
   const child: TreeChild = {
-    pid: 0,
+    pid: settings.pid ?? 0,
     stdout,
     stderr,
     stdin,
@@ -360,6 +369,58 @@ describe("hub sign-in service", () => {
     expect(calls).toBeGreaterThanOrEqual(2);
   });
 
+  it("waits for a delayed exit before publishing a failed collection", async () => {
+    let exitedAtPublish: boolean | undefined;
+    let f: Fixture;
+    f = fixture(
+      {
+        collect: () => {
+          throw new Error("COLLECTOR_EXPLODED");
+        },
+        emit: (attempt) => {
+          if (attempt.status === "failed") exitedAtPublish = f.scripts[0]?.child.exitedObserved;
+        },
+      },
+      { endDelayMs: 25 },
+    );
+    f.service.start(ATTEMPT);
+    await vi.waitFor(() => expect(f.service.current()?.status).toBe("failed"));
+    // The publication waits for the reap, not just for the kill signal.
+    expect(exitedAtPublish).toBe(true);
+  });
+
+  it("keeps the slot when a survivor group cannot be reclaimed", async () => {
+    const survivor = spawn(process.execPath, ["-e", "setTimeout(() => {}, 30000)"], {
+      detached: true,
+      stdio: "ignore",
+    });
+    survivor.unref();
+    const pgid = survivor.pid;
+    if (pgid === undefined) throw new Error("the survivor has no pid");
+    try {
+      const f = fixture(
+        {
+          collect: () => {
+            throw new Error("COLLECTOR_EXPLODED");
+          },
+          treeGone: { timeoutMs: 100, pollMs: 10 },
+        },
+        { pid: pgid },
+      );
+      f.service.start(ATTEMPT);
+      await vi.waitFor(() => expect(f.service.current()?.status).toBe("failed"));
+      expect(f.service.current()).toEqual({
+        attemptId: ATTEMPT,
+        status: "failed",
+        reason: "SIGNIN_TREE_UNRECLAIMED",
+      });
+      // The unreclaimed tree retains the slot: no new attempt may take it.
+      expect(f.service.start("attempt-02")).toMatchObject({ ok: false, code: "SIGNIN_BUSY" });
+    } finally {
+      process.kill(-pgid, "SIGKILL");
+    }
+  });
+
   it("stops a stranded child before publishing a failed collection", async () => {
     let stoppedBeforePublish = false;
     const recorded: SigninAttempt[] = [];
@@ -376,7 +437,7 @@ describe("hub sign-in service", () => {
       },
     });
     f.service.start(ATTEMPT);
-    await f.watch.until(() => f.service.current()?.status === "failed");
+    await vi.waitFor(() => expect(f.service.current()?.status).toBe("failed"));
     expect(recorded.at(-1)).toEqual({ attemptId: ATTEMPT, status: "failed", reason: "BAD_OUTPUT" });
     expect(f.scripts[0]?.aborts()).toBe(1);
     expect(stoppedBeforePublish).toBe(true);

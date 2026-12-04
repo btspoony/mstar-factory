@@ -5,7 +5,16 @@
  */
 import { spawn } from "node:child_process";
 import { assertDsh, guardedEnv, type DshTarget, type GuardReport } from "./dsh/guard.ts";
-import { collectTree, launchTree, OUTPUT_LIMIT_BYTES, type Collected, type TreeChild, type TreeState } from "./dsh/process.ts";
+import {
+  collectTree,
+  launchTree,
+  OUTPUT_LIMIT_BYTES,
+  terminateAndReclaim,
+  type Collected,
+  type TreeChild,
+  type TreeGoneOptions,
+  type TreeState,
+} from "./dsh/process.ts";
 import {
   containedDestinations,
   HomeOpenError,
@@ -75,7 +84,8 @@ export type SigninReason =
   | "ABNORMAL_EXIT"
   | "DESCENDANTS_ALIVE"
   | "STDIN_FAILED"
-  | "BROWSER_OPEN_FAILED";
+  | "BROWSER_OPEN_FAILED"
+  | "SIGNIN_TREE_UNRECLAIMED";
 
 export type SigninErrorCode = "no-response" | "network" | "protocol" | "expired" | "storage";
 
@@ -107,6 +117,8 @@ export interface SigninDeps extends SigninRuntime {
   readonly now?: () => number;
   /** Test seam: production uses `SIGNIN_CANCEL_GRACE_MS`. */
   readonly cancelGraceMs?: number;
+  /** Test seam: bounds the failure path's reclaim of a still-live tree. */
+  readonly treeGone?: TreeGoneOptions;
   readonly emit?: (attempt: SigninAttempt) => void;
   /** Test seam: sees the retained attempt after each accepted line; production omits it. */
   readonly inspect?: (retained: Readonly<Record<string, unknown>>) => void;
@@ -253,6 +265,7 @@ export function createSigninService(deps: SigninDeps): SigninService {
     openUrl = () => Promise.resolve(),
     now = Date.now,
     cancelGraceMs = SIGNIN_CANCEL_GRACE_MS,
+    treeGone,
     emit,
     inspect,
   } = deps;
@@ -589,10 +602,15 @@ export function createSigninService(deps: SigninDeps): SigninService {
       }
       publish(verdict);
     } catch {
-      // A run that failed outside its own paths must not strand its tree: stop the
-      // child before the failed publication releases the slot.
+      // A run that failed outside its own paths must not release its slot with a stranded
+      // tree: stop the child and prove the group gone before the failed publication.
       a.signal.abort();
-      a.child?.terminate();
+      const tree = a.child === undefined ? "gone" : await terminateAndReclaim(a.child, treeGone);
+      if (tree !== "gone") {
+        cleanupFailure = { attemptId: a.attemptId, tree };
+        publish({ attemptId: a.attemptId, status: "failed", reason: "SIGNIN_TREE_UNRECLAIMED" });
+        return;
+      }
       publish({ attemptId: a.attemptId, status: "failed", reason: a.child === undefined ? "LAUNCH_FAILED" : "BAD_OUTPUT" });
     } finally {
       clearTimeout(a.grace);
