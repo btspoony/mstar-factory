@@ -437,15 +437,19 @@ export async function awaitTreeGone(pgid: number, options: TreeGoneOptions = {})
 /**
  * Stops a tree whose run ended outside the collector and proves its group gone: the same bounded
  * terminate and reclaim the collector performs, for a failure path that still owns a live child.
- * Only `gone` is proof; a survivor is reported, never assumed dead.
+ * The group is observed before the first signal, because a released group may be reused; only
+ * `gone` is proof, and a survivor is reported, never assumed dead.
  */
 export async function terminateAndReclaim(
   child: TreeChild,
   options: TreeGoneOptions = {},
 ): Promise<TreeState> {
-  child.terminate("SIGKILL");
-  // An escaped descendant can hold the stdio pipes open forever: bound the wait.
-  child.forceClose?.();
+  // Mirrors the collector's abort guard: an already-released group is awaited, never signalled.
+  if (treeState(child.pid, options) !== "gone") {
+    child.terminate("SIGKILL");
+    // An escaped descendant can hold the stdio pipes open forever: bound the wait.
+    child.forceClose?.();
+  }
   await child.exited;
   let group = await awaitTreeGone(child.pid, options);
   if (group !== "gone") {

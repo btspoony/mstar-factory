@@ -5,7 +5,18 @@ import { spawn } from "node:child_process";
 import { getEventListeners } from "node:events";
 import { PassThrough } from "node:stream";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { awaitExit, awaitTreeGone, collectHeadless, collectTree, launchTree, shutdownFailure, terminateTree, treeState, type TreeChild } from "./process.ts";
+import {
+  awaitExit,
+  awaitTreeGone,
+  collectHeadless,
+  collectTree,
+  launchTree,
+  shutdownFailure,
+  terminateAndReclaim,
+  terminateTree,
+  treeState,
+  type TreeChild,
+} from "./process.ts";
 import { CREDENTIAL_SHAPES } from "./redact.ts";
 
 const created: string[] = [];
@@ -277,6 +288,48 @@ process.stdout.write("leader-done");
     };
 
     expect(await awaitTreeGone(4242, { kill, timeoutMs: 30, pollMs: 5 })).toBe("unverified");
+  });
+
+  it("does not signal a group the OS already released", async () => {
+    const signals: string[] = [];
+    const child = {
+      pid: 4242,
+      exited: Promise.resolve({ code: 0, signal: null }),
+      terminate: (signal?: string) => signals.push(signal ?? "SIGKILL"),
+      forceClose: () => signals.push("forceClose"),
+    } as unknown as TreeChild;
+    const kill = (): never => {
+      throw Object.assign(new Error("ESRCH"), { code: "ESRCH" });
+    };
+
+    // A released group may already be reused: observing first must keep it unsignalled.
+    expect(await terminateAndReclaim(child, { kill })).toBe("gone");
+    expect(signals).toEqual([]);
+  });
+
+  it("stops a live group and proves it gone", async () => {
+    const signals: string[] = [];
+    let release = (): void => undefined;
+    const child = {
+      pid: 4243,
+      exited: new Promise((resolve) => {
+        release = () => resolve({ code: 0, signal: null });
+      }),
+      terminate: () => {
+        signals.push("SIGKILL");
+        release();
+      },
+      forceClose: () => undefined,
+    } as unknown as TreeChild;
+    let samples = 0;
+    const kill = (): true => {
+      samples += 1;
+      if (samples === 1) return true;
+      throw Object.assign(new Error("ESRCH"), { code: "ESRCH" });
+    };
+
+    expect(await terminateAndReclaim(child, { kill, timeoutMs: 100, pollMs: 5 })).toBe("gone");
+    expect(signals).toEqual(["SIGKILL"]);
   });
 
   it("uses taskkill /T /F and never a negative pid on win32", async () => {
