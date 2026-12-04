@@ -1,4 +1,4 @@
-import type { ProbeReport } from "@mstar-factory/hub";
+import type { ProbeReport, SigninAttempt } from "@mstar-factory/hub";
 
 /** The serialized shape a rejected `invoke` carries for a `Result<_, ShellError>` command. */
 export interface ShellError {
@@ -120,7 +120,7 @@ export function probePanel(previous: ProbeRow[], outcome: ProbeOutcome): ProbePa
 /** One `hub.summary` frame: the Hub's `{ seq, event }` envelope; `seq` 0 is `hub.disconnected`. */
 export interface HubEventFrame {
   readonly seq: number;
-  readonly event: { readonly type: string };
+  readonly event: { readonly type: string } & Partial<SigninAttempt>;
 }
 
 declare global {
