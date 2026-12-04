@@ -285,6 +285,33 @@ impl SigninAttemptCell {
         }
     }
 
+    /// Applies one streamed frame: a terminal `signin.attempt` for the recorded
+    /// attempt ends its ownership before the webview sees it, so a close after a
+    /// purely streamed terminal does not cancel it again. No await, and the lock
+    /// is released before the frame is handed on.
+    pub fn observe_event(&self, event: &serde_json::Value) {
+        if event.get("type").and_then(serde_json::Value::as_str) != Some("signin.attempt") {
+            return;
+        }
+        let Some(attempt_id) = event.get("attemptId").and_then(serde_json::Value::as_str) else {
+            return;
+        };
+        let terminal = event
+            .get("status")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|status| !live_status(status));
+        if !terminal {
+            return;
+        }
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if matches!(
+            &state.attempt,
+            Some(Attempt::Recorded { attempt_id: recorded, .. }) if recorded.as_str() == attempt_id
+        ) {
+            state.attempt = None;
+        }
+    }
+
     /// One start under the flight slot. The flight serializes every actual start
     /// and every shutdown, so a second start waits for the first instead of
     /// overwriting it, and a start admitted during a shutdown never posts. A
@@ -2341,6 +2368,38 @@ mod tests {
             !cell.admit_shutdown(),
             "a completed sign-in does not hold the close open"
         );
+    }
+
+    /// A terminal delivered only by the stream ends the record, so a close after
+    /// it neither waits nor cancels; live and foreign frames change nothing.
+    #[test]
+    fn a_streamed_terminal_ends_the_recorded_attempt() {
+        let ended = SigninAttemptCell::default();
+        ended.record("attempt-1234");
+        ended.observe_event(&serde_json::json!({
+            "type": "signin.attempt",
+            "attemptId": "attempt-1234",
+            "status": "succeeded",
+        }));
+        assert!(!ended.admit_shutdown(), "a purely streamed terminal is not work");
+
+        let live = SigninAttemptCell::default();
+        live.record("attempt-1234");
+        live.observe_event(&serde_json::json!({
+            "type": "signin.attempt",
+            "attemptId": "attempt-1234",
+            "status": "awaiting_browser",
+        }));
+        assert!(live.admit_shutdown(), "a live frame keeps its ownership");
+
+        let foreign = SigninAttemptCell::default();
+        foreign.record("attempt-1234");
+        foreign.observe_event(&serde_json::json!({
+            "type": "signin.attempt",
+            "attemptId": "other-attempt",
+            "status": "succeeded",
+        }));
+        assert!(foreign.admit_shutdown(), "another attempt's terminal is not ours");
     }
 
     /// A page cancel the Hub already settled clears the record; one still
