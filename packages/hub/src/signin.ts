@@ -89,6 +89,8 @@ export interface SigninRuntime {
 export interface SigninDeps extends SigninRuntime {
   readonly assert?: typeof assertDsh;
   readonly launch?: typeof launchTree;
+  /** Test seam for the one-shot collection; production is `collectSignin`. */
+  readonly collect?: typeof collectSignin;
   /** Called with the `authorizeUrl` of the first `waiting-browser` update, once per attempt. */
   readonly openUrl?: (url: string) => Promise<void>;
   /** Timestamp seam; also bounds the cancel grace, so a test can make escalation immediate. */
@@ -226,6 +228,7 @@ export function createSigninService(deps: SigninDeps): SigninService {
     dshHome,
     assert = assertDsh,
     launch = launchTree,
+    collect = collectSignin,
     openUrl = () => Promise.resolve(),
     now = Date.now,
     cancelGraceMs = SIGNIN_CANCEL_GRACE_MS,
@@ -389,8 +392,7 @@ export function createSigninService(deps: SigninDeps): SigninService {
 
   /** The resolved terminal mapping: dsh's last phase plus how the tree actually exited. */
   const outcome = (a: Active, child: TreeChild, collected: Collected, survivors: TreeState): SigninAttempt => {
-    if (a.frame !== undefined) return { attemptId: a.attemptId, status: "failed", reason: a.frame };
-    // A failed spawn never produced a tree, and reports through the child's own error.
+    // A failed spawn never produced a tree: its own error outranks a stdin write that also failed.
     if (child.spawnError !== undefined) {
       return {
         attemptId: a.attemptId,
@@ -398,6 +400,7 @@ export function createSigninService(deps: SigninDeps): SigninService {
         reason: child.spawnError.code === "ENOENT" ? "EXECUTABLE_MISSING" : "LAUNCH_FAILED",
       };
     }
+    if (a.frame !== undefined) return { attemptId: a.attemptId, status: "failed", reason: a.frame };
     if (a.phase === "succeeded") {
       if (survivors !== "gone") return { attemptId: a.attemptId, status: "failed", reason: "DESCENDANTS_ALIVE" };
       const clean =
@@ -493,7 +496,7 @@ export function createSigninService(deps: SigninDeps): SigninService {
 
       a.child = child;
       // The observer is attached before the trigger is written: no line of the first update is lost.
-      const collecting = collectSignin(child, (text) => consume(a, text));
+      const collecting = collect(child, (text) => consume(a, text));
       try {
         await writeFrame(child, "start\n");
       } catch {
@@ -501,10 +504,19 @@ export function createSigninService(deps: SigninDeps): SigninService {
         child.terminate();
       }
       const collected = await collecting;
+      // History decides the business verdict; the final group check decides whether the slot may
+      // be released. A survivor seen at leader exit that the reclaim then proves gone is not a
+      // cleanup failure, and a final non-gone state always is.
       const survivors = survivorsOf(collected);
-      // Settlement is not reclaim: the slot is released only when the tree is verified gone.
-      if (survivors !== "gone") cleanupFailure = { attemptId: a.attemptId, tree: survivors };
-      publish(outcome(a, child, collected, survivors));
+      const reclaimed = collected.descendants === "gone";
+      if (!reclaimed) cleanupFailure = { attemptId: a.attemptId, tree: collected.descendants };
+      let verdict = outcome(a, child, collected, survivors);
+      // The stream is final at collection: a clean run with an unterminated trailing frame is not
+      // a valid protocol stream. Timeout and forced-close classifications are already non-clean.
+      if (a.frame === undefined && a.buffer.length > 0 && verdict.status === "succeeded") {
+        verdict = { attemptId: a.attemptId, status: "failed", reason: "BAD_FRAME" };
+      }
+      publish(verdict);
     } catch {
       publish({ attemptId: a.attemptId, status: "failed", reason: a.child === undefined ? "LAUNCH_FAILED" : "BAD_OUTPUT" });
     } finally {

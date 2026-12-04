@@ -150,6 +150,10 @@ interface ScriptSettings {
   readonly stdin?: boolean;
   /** Write callbacks are released by the test: the child's answer to a frame stays pending. */
   readonly gateWrites?: boolean;
+  /** The child's own spawn failure, reported asynchronously by the real supervisor. */
+  readonly spawnError?: string;
+  /** Every frame write fails: the stdin path failed on top of the spawn failure. */
+  readonly stdinError?: boolean;
 }
 
 /** A supervised-child fixture: each protocol line is delivered synchronously to the real collector. */
@@ -158,6 +162,8 @@ interface Script {
   readonly frames: string[];
   readonly aborts: () => number;
   readonly push: (line: string) => void;
+  /** Raw stdout bytes, without a line terminator: an unterminated trailing frame. */
+  readonly raw: (text: string) => void;
   readonly end: (code: number | null, signal?: NodeJS.Signals | null) => void;
   readonly survive: (state?: TreeState) => void;
   readonly expire: () => void;
@@ -176,7 +182,8 @@ function script(options: TreeOptions, settings: ScriptSettings, changes: () => v
   const frames: string[] = [];
   const deadline = { expired: false };
   const descendants = { value: "gone" as TreeState };
-  let spawnFailure: NodeJS.ErrnoException | undefined;
+  let spawnFailure: NodeJS.ErrnoException | undefined =
+    settings.spawnError === undefined ? undefined : Object.assign(new Error(`spawn ${settings.spawnError}`), { code: settings.spawnError });
   const held: ((error: Error | null) => void)[] = [];
   let gated = settings.gateWrites === true;
   let pending = "";
@@ -210,8 +217,9 @@ function script(options: TreeOptions, settings: ScriptSettings, changes: () => v
             }
             changes();
             const done = (error: Error | null = null): void => callback?.(error);
+            const failure = settings.stdinError === true ? new Error("EPIPE") : null;
             if (gated) held.push(done);
-            else done();
+            else done(failure);
             return true;
           },
         } as unknown as TreeChild["stdin"]);
@@ -258,6 +266,10 @@ function script(options: TreeOptions, settings: ScriptSettings, changes: () => v
     aborts: () => aborts,
     push: (line) => {
       stdout.emit("data", Buffer.from(`${line}\n`));
+      changes();
+    },
+    raw: (text) => {
+      stdout.emit("data", Buffer.from(text));
       changes();
     },
     end,
@@ -882,25 +894,33 @@ describe("hub sign-in service", () => {
     expect(collected.stderr).toBe("");
   });
 
-  it("keeps the slot and fails the shutdown when reclaim leaves a tree", async () => {
-    for (const tree of ["alive", "unverified"] as const) {
-      const f = fixture();
-      f.service.start(ATTEMPT);
-      await f.watch.until(() => f.scripts.length === 1);
-      f.scripts[0]?.push(update("cancelled"));
-      f.scripts[0]?.survive(tree);
-      f.scripts[0]?.end(2);
-      expect(await terminal(f)).toEqual({ attemptId: ATTEMPT, status: "cancelled" });
-      // Settlement is not reclaim: the terminal attempt still owns the slot.
-      expect(f.service.start("attempt-02")).toEqual({
-        ok: false,
-        code: "SIGNIN_BUSY",
-        attempt: { attemptId: ATTEMPT, status: "cancelled" },
-      });
-      await expect(f.service.stop()).rejects.toThrow(
-        new RegExp(`^SIGNIN_TREE_UNRECLAIMED: attempt ${ATTEMPT} left a ${tree} tree after reclaim`),
-      );
-    }
+  it("rejects an unterminated trailing frame after a valid terminal", async () => {
+    const f = fixture();
+    f.service.start(ATTEMPT);
+    await f.watch.until(() => f.scripts.length === 1);
+    f.scripts[0]?.push(update("succeeded"));
+    f.scripts[0]?.raw('{"type":"snapshot"');
+    f.scripts[0]?.end(0);
+    expect(await terminal(f)).toEqual({ attemptId: ATTEMPT, status: "failed", reason: "BAD_FRAME" });
+
+    // A timeout is not turned into a protocol failure: the classification is preserved.
+    const timed = fixture();
+    timed.service.start(ATTEMPT);
+    await timed.watch.until(() => timed.scripts.length === 1);
+    timed.scripts[0]?.raw('{"type":"snapshot"');
+    timed.scripts[0]?.expire();
+    timed.scripts[0]?.end(null, "SIGKILL");
+    expect(await terminal(timed)).toEqual({ attemptId: ATTEMPT, status: "failed", reason: "TIMEOUT" });
+  });
+
+  it("reports a spawn failure even when the stdin write also fails", async () => {
+    const f = fixture({}, { spawnError: "EMFILE", stdinError: true });
+    f.service.start(ATTEMPT);
+    expect(await terminal(f)).toEqual({ attemptId: ATTEMPT, status: "failed", reason: "LAUNCH_FAILED" });
+
+    const missing = fixture({}, { spawnError: "ENOENT", stdinError: true });
+    missing.service.start(ATTEMPT);
+    expect(await terminal(missing)).toEqual({ attemptId: ATTEMPT, status: "failed", reason: "EXECUTABLE_MISSING" });
   });
 
   it("validates the stream through collection end after a terminal frame", async () => {
@@ -1164,7 +1184,7 @@ describe("hub sign-in audit surfaces", () => {
     expect(leaked(retained, [GRANT, API_KEY, CREDENTIAL])).toEqual([]);
   });
 
-  it("frees the slot only for a verified reclaim and fails the close otherwise", async () => {
+  it("frees the slot for a verified reclaim and keeps it only for a non-gone final check", async () => {
     const verified = fixture();
     verified.service.start(ATTEMPT);
     await verified.watch.until(() => verified.scripts.length === 1);
@@ -1175,15 +1195,31 @@ describe("hub sign-in audit surfaces", () => {
     expect(verified.service.start("attempt-02")).toMatchObject({ ok: true });
     await verified.service.stop(true);
 
+    // A descendant seen at leader exit is a business failure, but the final `gone` reclaim still
+    // releases the slot: the historical observation is not a cleanup failure.
     for (const tree of ["alive", "unverified"] as const) {
-      const f = fixture();
+      const history = fixture();
+      history.service.start(ATTEMPT);
+      await history.watch.until(() => history.scripts.length === 1);
+      history.scripts[0]!.push(update("succeeded"));
+      history.scripts[0]!.survive(tree);
+      history.scripts[0]!.end(0);
+      expect(await terminal(history)).toEqual({ attemptId: ATTEMPT, status: "failed", reason: "DESCENDANTS_ALIVE" });
+      expect(history.service.start("attempt-02")).toMatchObject({ ok: true });
+      await history.watch.until(() => history.scripts.length === 2);
+      await expect(history.service.stop()).resolves.toBeUndefined();
+    }
+
+    // Only a genuinely non-gone final check keeps the slot and fails the close.
+    for (const tree of ["alive", "unverified"] as const) {
+      const f = fixture({
+        collect: async (child, observe) => ({ ...(await collectSignin(child, observe)), descendants: tree }),
+      });
       f.service.start(ATTEMPT);
       await f.watch.until(() => f.scripts.length === 1);
       f.scripts[0]!.push(update("succeeded"));
-      f.scripts[0]!.survive(tree);
       f.scripts[0]!.end(0);
       expect(await terminal(f)).toEqual({ attemptId: ATTEMPT, status: "failed", reason: "DESCENDANTS_ALIVE" });
-      // The verdict is in, but the slot stays owned until the tree is proven gone.
       expect(f.service.start("attempt-02")).toMatchObject({ ok: false, code: "SIGNIN_BUSY" });
       await expect(f.service.stop()).rejects.toThrow(
         new RegExp(`^SIGNIN_TREE_UNRECLAIMED: attempt ${ATTEMPT} left a ${tree} tree after reclaim`),
