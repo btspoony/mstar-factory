@@ -28,6 +28,7 @@ import {
   unlinkSync,
   writeFileSync,
 } from "node:fs";
+import { createHash } from "node:crypto";
 import { basename, join } from "node:path";
 
 const [fixtureRoot, pin, device, inode, approvedPath] = process.argv.slice(2);
@@ -64,6 +65,35 @@ const SIGNIN_ENTRY = "signin";
 const SIGNIN = join(PROFILE, SIGNIN_ENTRY);
 /** The generated file is the fixture's, with the pinned engine version in it. */
 const GENERATED = "package.json";
+
+/**
+ * Factory-owned signin files this release replaces, keyed by their path inside the fixture. A
+ * destination whose bytes are one of these exact predecessors is upgraded in place; every other
+ * difference still refuses, so an unrelated entry is never overwritten.
+ */
+const SIGNIN_SUPERSEDED = new Map([
+  ["index.js", new Set(["65bd101ca0857c90df73a82eb5c894af33dc572db9ce39d47eb8a2d14b16024e"])],
+]);
+
+/**
+ * Fixture documents of earlier factory releases. A generated `package.json` that equals the pinned
+ * form of one of these is the factory's own earlier output and is upgraded; anything else refuses.
+ */
+const SUPERSEDED_FIXTURES = [
+  {
+    name: "@mstar-factory/dsh-console-signin",
+    version: "0.0.0",
+    private: true,
+    type: "module",
+    main: "index.js",
+    engines: { dsh: "${DSH_PIN.version}" },
+  },
+];
+
+/** Exact bytes identify a predecessor; a digest is not a path or a mode, only content. */
+function digest(content) {
+  return createHash("sha256").update(content).digest("hex");
+}
 
 /**
  * A refusal the parent reports as `TARGET_INVALID`. It is thrown rather than exiting, so the lock's
@@ -290,18 +320,20 @@ function releaseLock(owner) {
 }
 
 /**
- * Idempotent fixture sync: absent entries are created, identical ones are left alone, and any
- * differing or unrelated entry is refused instead of overwritten or deleted.
+ * Idempotent fixture sync: absent entries are created, identical ones are left alone, an entry whose
+ * bytes are an exact listed predecessor is upgraded, and any other differing or unrelated entry is
+ * refused instead of overwritten or deleted.
  */
-function syncTree(source, destination, skip = new Set(), owned = new Set()) {
+function syncTree(source, destination, skip = new Set(), owned = new Set(), superseded = new Map(), prefix = "") {
   const entries = readdirSync(source, { withFileTypes: true });
   const expected = new Set([...entries.map((entry) => entry.name), ...owned]);
   for (const entry of entries) {
     const from = join(source, entry.name);
     const to = join(destination, entry.name);
+    const relative = prefix === "" ? entry.name : `${prefix}/${entry.name}`;
     if (entry.isDirectory()) {
       enter(to);
-      syncTree(from, to);
+      syncTree(from, to, skip, owned, superseded, relative);
       continue;
     }
     if (!entry.isFile()) refuse("PROFILE_DESTINATION_CONFLICT", `${to} would come from a non-file fixture entry`);
@@ -313,7 +345,13 @@ function syncTree(source, destination, skip = new Set(), owned = new Set()) {
       continue;
     }
     if (found !== "file") refuse("PROFILE_DESTINATION_CONFLICT", `${to} already exists and is not a file`);
-    if (!readFileSync(to).equals(wanted)) refuse("PROFILE_DESTINATION_CONFLICT", `${to} already exists with different content`);
+    const current = readFileSync(to);
+    if (current.equals(wanted)) continue;
+    const known = superseded.get(relative);
+    if (known === undefined || !known.has(digest(current))) {
+      refuse("PROFILE_DESTINATION_CONFLICT", `${to} already exists with different content`);
+    }
+    writeAtomic(to, wanted);
   }
   for (const name of readdirSync(destination)) {
     if (!expected.has(name)) refuse("PROFILE_DESTINATION_CONFLICT", `${join(destination, name)} is not part of the fixture`);
@@ -321,13 +359,16 @@ function syncTree(source, destination, skip = new Set(), owned = new Set()) {
 }
 
 /** The fixture document with the pinned engine version in it. */
-function pinnedDocument(fixtureText, version) {
-  const document = JSON.parse(fixtureText);
+function pinnedDocument(fixture, version) {
+  const document = typeof fixture === "string" ? JSON.parse(fixture) : { ...fixture };
   document.engines = { ...document.engines, dsh: version };
   return `${JSON.stringify(document, null, 2)}\n`;
 }
 
-/** The generated file: created, kept when identical, repaired from the raw fixture copy, otherwise refused. */
+/**
+ * The generated file: created, kept when identical, upgraded from a pinned form of a known earlier
+ * fixture, otherwise refused.
+ */
 function syncGeneratedPackage(path, fixtureText, version) {
   const wanted = pinnedDocument(fixtureText, version);
   const found = kind(path);
@@ -340,6 +381,11 @@ function syncGeneratedPackage(path, fixtureText, version) {
   if (current === wanted) return;
   // A previous run may have copied the fixture and stopped before the pin was written.
   if (current === fixtureText) {
+    writeAtomic(path, wanted);
+    return;
+  }
+  // The factory's own earlier release: same document with the then-current pin.
+  if (SUPERSEDED_FIXTURES.some((fixture) => pinnedDocument(fixture, version) === current)) {
     writeAtomic(path, wanted);
     return;
   }
@@ -377,7 +423,7 @@ function main(owner) {
     syncTree(join(fixtureRoot, "factory-console"), PROFILE, new Set(), new Set([SIGNIN_ENTRY]));
     enter(SIGNIN);
     const fixtureText = readFileSync(join(fixtureRoot, "factory-console-signin", GENERATED), "utf8");
-    syncTree(join(fixtureRoot, "factory-console-signin"), SIGNIN, new Set([GENERATED]));
+    syncTree(join(fixtureRoot, "factory-console-signin"), SIGNIN, new Set([GENERATED]), new Set(), SIGNIN_SUPERSEDED);
     // Recheck after the copy: a path change during it is refused instead of written through.
     verifyBoundDirectory();
     syncGeneratedPackage(join(SIGNIN, GENERATED), fixtureText, pin);

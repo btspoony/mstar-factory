@@ -7,12 +7,15 @@ import LocalCredentialProvider from "@deepseek-ai/dsh-credentials-local";
 import WebServer from "@deepseek-ai/dsh-host-webserver";
 import { Context } from "@deepseek-ai/cordis";
 import { mkdtemp, rm } from "node:fs/promises";
+import { existsSync, readFileSync } from "node:fs";
 import { request as httpRequest, createServer } from "node:http";
+import { createRequire } from "node:module";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import { afterEach, describe, expect, it } from "vitest";
+import { DSH_PIN } from "./pin.ts";
 // @ts-expect-error -- the console sign-in plug-in is plain JavaScript and ships no declaration file.
 import { apply as pluginApply, inject as pluginInject, internals, name as pluginName } from "./profiles/factory-console-signin/index.js";
 
@@ -36,6 +39,7 @@ const PHASES: Record<string, true> = {
   succeeded: true, cancelled: true, expired: true, failed: true,
 };
 const ERROR_CODES: Record<string, true> = { "no-response": true, network: true, protocol: true, expired: true, storage: true };
+const TERMINAL_PHASES: Record<string, true> = { succeeded: true, cancelled: true, expired: true, failed: true };
 
 /** The wire shape before validation; every member is checked before use. */
 interface RawUpdate {
@@ -143,7 +147,12 @@ async function startPlatform(options: { failExchange?: boolean; holdExchange?: b
     cancelled,
     state: () => state,
     release,
-    close: () => new Promise<void>((resolve, reject) => server.close((error) => (error === undefined ? resolve() : reject(error)))),
+    close: () => new Promise<void>((resolve, reject) => {
+      // A held exchange would otherwise keep its connection open and delay server.close() forever.
+      release();
+      server.close((error) => (error === undefined ? resolve() : reject(error)));
+      server.closeAllConnections();
+    }),
   };
 }
 
@@ -155,6 +164,8 @@ interface CompositionOptions {
 
 interface Composition {
   platform: Platform;
+  /** The temp home the pinned credential provider is bound to. */
+  home: string;
   port: number;
   stdin: PassThrough;
   host: string;
@@ -167,8 +178,20 @@ interface Composition {
 }
 
 async function compose(options: CompositionOptions = {}): Promise<Composition> {
+  const releases: Array<() => Promise<void>> = [];
+  const close = async (): Promise<void> => {
+    for (let release = releases.pop(); release !== undefined; release = releases.pop()) {
+      // Teardown is best-effort: a failed release never replaces the test body's first error.
+      await release().catch(() => undefined);
+    }
+  };
+  // Registered before the first acquisition, so a setup exception still reaches cleanup.
+  open.push(close);
+
   const home = await mkdtemp(join(tmpdir(), "signin-pinned-"));
+  releases.push(() => rm(home, { recursive: true, force: true }));
   const platform = await startPlatform(options);
+  releases.push(() => platform.close());
   const lines: string[] = [];
   const waiters = new Set<() => void>();
   const stdin = new PassThrough();
@@ -192,7 +215,9 @@ async function compose(options: CompositionOptions = {}): Promise<Composition> {
   const exitCode = new Promise<number>((resolve) => { settleExit = resolve; });
   const ctx = new Context();
   const root = ctx.extend({ appExit: (code: number) => { settleExit(code); } });
-  await root.plugin(LocalCredentialProvider, { path: join(home, ".credentials.yaml"), watch: false });
+  releases.push(() => root.fiber.dispose());
+  // The provider's home is the temp home, so its document resolution never reaches `~/.dsh`.
+  await root.plugin(LocalCredentialProvider, { path: join(home, ".credentials.yaml"), dshHome: home, watch: false });
   await root.plugin(AuthorizationService);
   await root.plugin(WebServer, { host: "127.0.0.1", port: 0 });
   await root.plugin(DeepSeekAccount, {
@@ -215,13 +240,20 @@ async function compose(options: CompositionOptions = {}): Promise<Composition> {
   };
   const waitForPhase = async (phase: string): Promise<Update> => {
     for (;;) {
-      const match = updates().findLast((update) => update.state.attempt?.phase === phase);
+      const seen = updates();
+      const match = seen.findLast((update) => update.state.attempt?.phase === phase);
       if (match !== undefined) return match;
+      // A terminal phase that is not the awaited one is the first useful failure, not a timeout.
+      const reached = seen.at(-1)?.state.attempt?.phase;
+      if (reached !== undefined && TERMINAL_PHASES[reached] === true) {
+        throw new Error(`the attempt reached ${reached} before ${phase}; stdout was ${JSON.stringify(lines.join(""))}`);
+      }
       await new Promise<void>((resolve) => { waiters.add(resolve); });
     }
   };
   return {
     platform,
+    home,
     port,
     stdin,
     host: `127.0.0.1:${port}`,
@@ -237,11 +269,7 @@ async function compose(options: CompositionOptions = {}): Promise<Composition> {
         request.on("error", reject);
         request.end();
       }),
-    close: async () => {
-      await root.fiber.dispose();
-      await platform.close();
-      await rm(home, { recursive: true, force: true });
-    },
+    close,
   };
 }
 
@@ -253,20 +281,43 @@ function expectProtocolLines(run: Composition): Update[] {
   return updates;
 }
 
-const open: Composition[] = [];
+const open: Array<() => Promise<void>> = [];
 afterEach(async () => {
-  await Promise.all(open.splice(0).map((run) => run.close()));
+  // Reverse acquisition order: services stop before the home and the listener disappear.
+  for (const close of open.splice(0).reverse()) await close();
 });
 
-async function start(options: CompositionOptions = {}): Promise<Composition> {
-  const run = await compose(options);
-  open.push(run);
-  return run;
+const PINNED_PACKAGES = [
+  "@deepseek-ai/dsh-deepseek-account",
+  "@deepseek-ai/dsh-authorization",
+  "@deepseek-ai/dsh-credentials",
+  "@deepseek-ai/dsh-credentials-local",
+  "@deepseek-ai/dsh-host-webserver",
+];
+const resolvePinned = createRequire(import.meta.url);
+
+interface PackageManifest {
+  version?: unknown;
 }
+
+/** The version of the package the fixture actually mounts, not a lockfile specifier. */
+function mountedVersion(name: string): string {
+  const path = resolvePinned.resolve(`${name}/package.json`);
+  const manifest = JSON.parse(readFileSync(path, "utf8")) as PackageManifest;
+  if (typeof manifest.version !== "string") throw new Error(`${name} declares no package version`);
+  return manifest.version;
+}
+
+describe("pinned package identity", () => {
+  it("mounts the exact dsh packages of the active pin", () => {
+    // A pin bump that forgets the fixture fails here instead of leaving it green on an older API.
+    for (const name of PINNED_PACKAGES) expect([name, mountedVersion(name)]).toEqual([name, DSH_PIN.version]);
+  });
+});
 
 describe("pinned sign-in journeys", () => {
   it("reports waiting-browser and succeeds through the real callback listener", async () => {
-    const run = await start();
+    const run = await compose();
     const waiting = await run.waitForPhase("waiting-browser");
     expect(waiting.state.attempt?.authorizeUrl).toBe(`${run.platform.origin}/dsh/authorize`);
     expect(typeof waiting.state.attempt?.expiresAt).toBe("number");
@@ -279,10 +330,12 @@ describe("pinned sign-in journeys", () => {
     expect(updates.at(-1)?.state.attempt?.phase).toBe("succeeded");
     expect(updates.at(-1)?.state.attempt?.id).toBe(attemptId);
     expect(run.platform.calls).toMatchObject({ init: 1, exchange: 1 });
+    // The grant was committed by the pinned provider inside the fixture home, not a host home.
+    expect(existsSync(join(run.home, ".credentials.yaml"))).toBe(true);
   });
 
   it("cancels the named dsh attempt and records auth_cancel", async () => {
-    const run = await start();
+    const run = await compose();
     const waiting = await run.waitForPhase("waiting-browser");
     run.stdin.write(`cancel ${waiting.state.attempt?.id ?? ""}\n`);
 
@@ -297,7 +350,7 @@ describe("pinned sign-in journeys", () => {
   it("expires on the attempt ceiling without a browser callback", async () => {
     // The attempt ceiling is a real timer in the pinned account service; only its own clock can fire it.
     // A 1.5 s ceiling leaves the local auth_init far more room than the previous 150 ms under load.
-    const run = await start({ attemptTimeoutMs: 1_500 });
+    const run = await compose({ attemptTimeoutMs: 1_500 });
     await run.waitForPhase("waiting-browser");
 
     expect(await run.exitCode).toBe(3);
@@ -307,7 +360,7 @@ describe("pinned sign-in journeys", () => {
   }, 10_000);
 
   it("fails with dsh's error code when the platform rejects the exchange", async () => {
-    const run = await start({ failExchange: true });
+    const run = await compose({ failExchange: true });
     await run.waitForPhase("waiting-browser");
 
     expect(await run.request(`/oauth/callback?code=code-1&state=${run.platform.state() ?? ""}`)).toBe(204);
@@ -320,7 +373,7 @@ describe("pinned sign-in journeys", () => {
 
 describe("pinned callback rejection matrix", () => {
   it("answers 404/400/410 for every non-admitted callback", async () => {
-    const run = await start({ holdExchange: true });
+    const run = await compose({ holdExchange: true });
     await run.waitForPhase("waiting-browser");
     const state = run.platform.state() ?? "";
     const valid = `?code=code-1&state=${state}`;
