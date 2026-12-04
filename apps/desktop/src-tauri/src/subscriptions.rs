@@ -181,16 +181,19 @@ impl SubscriptionRegistry {
     /// stores the handle and only then releases the barrier, so the connect is
     /// never polled before teardown can abort it; a dropped sender (refused
     /// attach or an early teardown) ends the task unconnected. After the
-    /// connect it claims the entry only while `generation` is current, relays
-    /// frames, then retires. A connect that lost its claim drops the socket
-    /// unserved; a failed connect still reports the ended stream so the
-    /// webview's next refresh can retry.
+    /// connect it claims the entry only while `generation` is current and then
+    /// signals `ready` — the caller's only proof that the socket is attached,
+    /// not merely spawned. It relays frames, then retires. A connect that lost
+    /// its claim drops the socket unserved; a failed connect still reports the
+    /// ended stream so the webview's next refresh can retry. Dropping `ready`
+    /// reports that the attempt ended without a socket.
     pub async fn drive<C, K>(
         &self,
         label: &str,
         generation: u64,
         start: oneshot::Receiver<()>,
         connect: C,
+        ready: oneshot::Sender<()>,
         mut sink: K,
     ) where
         C: Future<Output = Result<HubSocket, ShellError>>,
@@ -211,6 +214,7 @@ impl SubscriptionRegistry {
         if !self.install(label, generation) {
             return;
         }
+        let _ = ready.send(());
         hub::run_subscription(socket, &mut sink).await;
         self.remove_if(label, generation);
     }
@@ -381,6 +385,12 @@ mod tests {
         waiting
     }
 
+    /// A readiness channel nobody waits on, for tests that are not about it.
+    fn unwatched_ready() -> oneshot::Sender<()> {
+        let (ready, _) = oneshot::channel();
+        ready
+    }
+
     fn spawn_relay(
         registry: &Arc<SubscriptionRegistry>,
         label: &str,
@@ -393,7 +403,14 @@ mod tests {
         tauri::async_runtime::spawn(async move {
             let _dropped = Dropped(dropped);
             registry
-                .drive(&label, generation, released(), hub::connect(&url, "test-token"), |_| Ok(()))
+                .drive(
+                    &label,
+                    generation,
+                    released(),
+                    hub::connect(&url, "test-token"),
+                    unwatched_ready(),
+                    |_| Ok(()),
+                )
                 .await;
         })
     }
@@ -407,7 +424,14 @@ mod tests {
         let url = url.to_string();
         let task = tauri::async_runtime::spawn(async move {
             driving
-                .drive(&label_owned, generation, waiting, hub::connect(&url, "test-token"), |_| Ok(()))
+                .drive(
+                    &label_owned,
+                    generation,
+                    waiting,
+                    hub::connect(&url, "test-token"),
+                    unwatched_ready(),
+                    |_| Ok(()),
+                )
                 .await;
         });
         assert!(registry.attach(label, generation, task), "the prologue attaches its own task");
@@ -479,7 +503,14 @@ mod tests {
             let driving = Arc::clone(&registry);
             let task = tauri::async_runtime::spawn(async move {
                 driving
-                    .drive("main", generation, released(), hub::connect(&url, "test-token"), |_| Ok(()))
+                    .drive(
+                        "main",
+                        generation,
+                        released(),
+                        hub::connect(&url, "test-token"),
+                        unwatched_ready(),
+                        |_| Ok(()),
+                    )
                     .await;
             });
             assert!(registry.attach("main", generation, task));
@@ -501,11 +532,18 @@ mod tests {
             let driving = Arc::clone(&registry);
             let task = tauri::async_runtime::spawn(async move {
                 driving
-                    .drive("main", generation, released(), hub::connect(&url, "test-token"), move |frame| {
-                        recorded.lock().unwrap_or_else(PoisonError::into_inner).push(frame.seq);
-                        // The consumer is gone: the first frame fails to send.
-                        Err("the channel is closed".to_string())
-                    })
+                    .drive(
+                        "main",
+                        generation,
+                        released(),
+                        hub::connect(&url, "test-token"),
+                        unwatched_ready(),
+                        move |frame| {
+                            recorded.lock().unwrap_or_else(PoisonError::into_inner).push(frame.seq);
+                            // The consumer is gone: the first frame fails to send.
+                            Err("the channel is closed".to_string())
+                        },
+                    )
                     .await;
             });
             assert!(registry.attach("main", generation, task));
@@ -528,6 +566,7 @@ mod tests {
                     generation,
                     released(),
                     async { Err(ShellError::new("HUB_UNREACHABLE", "refused")) },
+                    unwatched_ready(),
                     |frame| {
                         frames.push(frame);
                         Ok(())
@@ -538,6 +577,84 @@ mod tests {
             assert_eq!(frames.len(), 1);
             assert_eq!(frames[0].event["type"], "hub.disconnected");
             assert_eq!(frames[0].event["code"], serde_json::Value::Null);
+        });
+    }
+
+    /// Readiness waits for the upgrade: releasing the start barrier is not a
+    /// ready subscription, so a restore snapshot cannot outrun its stream.
+    #[test]
+    fn readiness_waits_for_the_upgrade() {
+        tauri::async_runtime::block_on(async {
+            let Endpoint { url, accepted, closed } = endpoint(Script::Stall).await;
+            let registry = Arc::new(SubscriptionRegistry::default());
+            let generation = registry.begin("main", registry.epoch("main")).unwrap();
+            let (start, waiting) = oneshot::channel();
+            let (ready_tx, mut ready) = oneshot::channel();
+            let driving = Arc::clone(&registry);
+            let task = tauri::async_runtime::spawn(async move {
+                driving
+                    .drive(
+                        "main",
+                        generation,
+                        waiting,
+                        hub::connect(&url, "test-token"),
+                        ready_tx,
+                        |_| Ok(()),
+                    )
+                    .await;
+            });
+            assert!(registry.attach("main", generation, task));
+            let _ = start.send(());
+            within("the upgrade request", accepted).await.unwrap();
+            assert!(
+                tokio::time::timeout(Duration::from_millis(100), &mut ready)
+                    .await
+                    .is_err(),
+                "the upgrade never completed, so the subscription is not ready"
+            );
+            assert_eq!(
+                registry.get("main").map(|active| active.phase),
+                Some(Phase::Pending),
+                "the connect is still in flight"
+            );
+            assert!(registry.remove_if("main", generation));
+            within("the aborted connect", closed).await.unwrap();
+        });
+    }
+
+    /// Readiness means the socket was claimed, not merely that the task ran.
+    #[test]
+    fn readiness_reports_a_live_entry() {
+        tauri::async_runtime::block_on(async {
+            let Endpoint { url, accepted, closed } = endpoint(Script::Wait).await;
+            let registry = Arc::new(SubscriptionRegistry::default());
+            let generation = registry.begin("main", registry.epoch("main")).unwrap();
+            let (start, waiting) = oneshot::channel();
+            let (ready_tx, ready) = oneshot::channel();
+            let driving = Arc::clone(&registry);
+            let task = tauri::async_runtime::spawn(async move {
+                driving
+                    .drive(
+                        "main",
+                        generation,
+                        waiting,
+                        hub::connect(&url, "test-token"),
+                        ready_tx,
+                        |_| Ok(()),
+                    )
+                    .await;
+            });
+            assert!(registry.attach("main", generation, task));
+            let _ = start.send(());
+            within("the handshake", accepted).await.unwrap();
+            within("readiness", ready).await.unwrap();
+            assert_eq!(
+                registry.get("main").map(|active| active.phase),
+                Some(Phase::Live),
+                "ready is reported only after the entry is live"
+            );
+            assert!(registry.remove_if("main", generation));
+            within("the closed socket", closed).await.unwrap();
         });
     }
 
@@ -653,6 +770,7 @@ mod tests {
                             &url,
                             "test-token",
                         ),
+                        unwatched_ready(),
                         |_| Ok(()),
                     )
                     .await;
@@ -681,6 +799,7 @@ mod tests {
                             &url,
                             "test-token",
                         ),
+                        unwatched_ready(),
                         move |frame| {
                             recorded.lock().unwrap_or_else(PoisonError::into_inner).push(frame.seq);
                             Ok(())
@@ -726,6 +845,7 @@ mod tests {
                             &url,
                             "test-token",
                         ),
+                        unwatched_ready(),
                         |_| Ok(()),
                     )
                     .await;
@@ -781,6 +901,7 @@ mod tests {
                             "ws://127.0.0.1:1/ws/hub/summary",
                             "test-token",
                         ),
+                        unwatched_ready(),
                         |_| Ok(()),
                     )
                     .await;

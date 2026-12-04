@@ -1,4 +1,4 @@
-import type { ProbeReport } from "@mstar-factory/hub";
+import type { ProbeReport, SigninAttempt } from "@mstar-factory/hub";
 
 /** The serialized shape a rejected `invoke` carries for a `Result<_, ShellError>` command. */
 export interface ShellError {
@@ -120,7 +120,7 @@ export function probePanel(previous: ProbeRow[], outcome: ProbeOutcome): ProbePa
 /** One `hub.summary` frame: the Hub's `{ seq, event }` envelope; `seq` 0 is `hub.disconnected`. */
 export interface HubEventFrame {
   readonly seq: number;
-  readonly event: { readonly type: string };
+  readonly event: { readonly type: string } & Partial<SigninAttempt>;
 }
 
 declare global {
@@ -172,6 +172,15 @@ export interface RefreshFlowDeps {
   ) => void;
   readonly showPanel: (panel: ProbePanel) => void;
   readonly rows: () => ProbeRow[];
+  /**
+   * Sign-in reconciliation (`signin_status`), run inside the authenticated
+   * refresh path — after `read_hub_token`, a successful ping and a *live*
+   * subscription — so it fires on the initial load and on every later
+   * refresh/reconnect, never before the token is known and never for a stream
+   * that failed to attach. Receives that subscription's generation. Must not
+   * reject.
+   */
+  readonly reconcile?: (generation: number) => Promise<void>;
 }
 
 /** A snapshot of what the flow last told the page. */
@@ -197,6 +206,20 @@ export interface RefreshFlow {
   /** The page is going away: waits for every invoke, then retires each generation once. */
   dispose(): Promise<void>;
   state(): FlowState;
+}
+
+/** The page's own navigation surface; a real `Window` satisfies it. */
+export interface NavigationTarget {
+  addEventListener(type: "pagehide" | "beforeunload", listener: () => void): void;
+}
+
+/**
+ * Leaving the page disposes the flow. Both hooks share the flow's one disposal,
+ * so a navigation cannot outlive a half-finished retirement.
+ */
+export function onLeave(target: NavigationTarget, dispose: () => void): void {
+  target.addEventListener("pagehide", dispose);
+  target.addEventListener("beforeunload", dispose);
 }
 
 /**
@@ -229,6 +252,8 @@ export function createRefreshFlow(deps: RefreshFlowDeps): RefreshFlow {
     error: { code: "HUB_UNREACHABLE", message: "no ping yet" },
   };
   let lastEvent: string | null = null;
+  /** The attachment every refresh awaits, or null when none is in flight. */
+  let readiness: Promise<void> | null = null;
 
   const paint = (): void => {
     if (!disposed) deps.showStatus(configured, ping, tokenError, lastEvent);
@@ -247,17 +272,12 @@ export function createRefreshFlow(deps: RefreshFlowDeps): RefreshFlow {
     return invocation;
   };
 
-  const ensureSummarySubscription = async (): Promise<void> => {
-    if (
-      disposed ||
-      live !== null ||
-      pending.size > 0 ||
-      !configured ||
-      tokenError !== null ||
-      !ping.ok
-    ) {
-      return;
-    }
+  /**
+   * One subscribe attempt: the epoch wait plus the invoke, tracked in `pending`
+   * so disposal retires a generation that lands after the page left. The
+   * generation becomes `live` only while no frame ended the stream meanwhile.
+   */
+  const subscribeOnce = async (): Promise<void> => {
     const endsAtStart = ends;
     const channel = deps.openChannel((frame) => {
       if (disposed) return;
@@ -318,6 +338,19 @@ export function createRefreshFlow(deps: RefreshFlowDeps): RefreshFlow {
     if (ends === endsAtStart) live = generation;
   };
 
+  const ensureSummarySubscription = async (): Promise<void> => {
+    if (disposed || live !== null || !configured || tokenError !== null || !ping.ok) return;
+    // Every refresh that reaches this point awaits the same attachment: a
+    // second click cannot take a snapshot ahead of the stream it is waiting for,
+    // and a failed handshake is reported as such instead of as a generation.
+    if (readiness === null) {
+      readiness = subscribeOnce().finally(() => {
+        readiness = null;
+      });
+    }
+    await readiness;
+  };
+
   const refresh = async (): Promise<void> => {
     if (disposed) return;
     // The ping runs whatever the token state is: connectivity and token state
@@ -342,6 +375,14 @@ export function createRefreshFlow(deps: RefreshFlowDeps): RefreshFlow {
     if (disposed) return;
     paint();
     await ensureSummarySubscription();
+    if (disposed) return;
+    // A restore needs a live stream: the summary has no replay, so a snapshot
+    // taken without one could show an attempt whose terminal never arrives.
+    // A refused or already-ended attachment skips the restore but not the
+    // independent environment probe; the next refresh retries the attachment.
+    if (configured && tokenError === null && ping.ok && live !== null) {
+      await deps.reconcile?.(live);
+    }
     if (disposed) return;
     try {
       const report = (await deps.invoke("probe_env")) as ProbeReport;

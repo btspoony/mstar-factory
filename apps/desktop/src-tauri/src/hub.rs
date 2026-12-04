@@ -21,6 +21,9 @@ const WS_ORIGIN: &str = "ws://127.0.0.1:4270";
 
 const PING_TIMEOUT: Duration = Duration::from_secs(2);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(15);
+/// The sign-in routes answer before the Hub asserts or spawns, so 5 s bounds
+/// every one of them.
+pub const SIGNIN_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// An unanswered WebSocket upgrade is dropped after this: a stalled handshake must
 /// surface as `hub.disconnected` instead of leaving the page pending forever.
@@ -180,15 +183,18 @@ where
     let _ = sink(disconnected(None));
 }
 
-/// One GET against a fixed loopback origin, answering with the status and the raw
-/// body. Each call builds its own client with its own timeout — two calls per refresh
-/// do not justify a shared one. The client follows no redirects and uses no proxy:
-/// the bearer must not leave the loopback origin, and a 3xx is judged on the
-/// original route. Transport-level failures (connect refused, timeout, unreadable
-/// body) map to `HUB_UNREACHABLE`; status and body shape are judged by the caller.
-async fn get(
+/// One request against a fixed loopback origin, answering with the status and the
+/// raw body. Each call builds its own client with its own timeout — a few calls
+/// per user action do not justify a shared one. The client follows no redirects
+/// and uses no proxy: the bearer must not leave the loopback origin, and a 3xx is
+/// judged on the original route. Transport-level failures (connect refused,
+/// timeout, unreadable body) map to `HUB_UNREACHABLE`; status and body shape are
+/// judged by the caller.
+async fn send(
+    method: reqwest::Method,
     origin: &str,
     path: &str,
+    body: Option<&serde_json::Value>,
     timeout: Duration,
     token: Option<&str>,
 ) -> Result<(u16, String), ShellError> {
@@ -201,7 +207,10 @@ async fn get(
         .no_proxy()
         .build()
         .map_err(|error| unreachable(error.to_string()))?;
-    let mut request = client.get(format!("{origin}{path}"));
+    let mut request = client.request(method, format!("{origin}{path}"));
+    if let Some(body) = body {
+        request = request.json(body);
+    }
     if let Some(token) = token {
         request = request.bearer_auth(token);
     }
@@ -217,6 +226,27 @@ async fn get(
     Ok((status, body))
 }
 
+async fn get(
+    origin: &str,
+    path: &str,
+    timeout: Duration,
+    token: Option<&str>,
+) -> Result<(u16, String), ShellError> {
+    send(reqwest::Method::GET, origin, path, None, timeout, token).await
+}
+
+/// The sign-in routes' POST, under the same redirect, proxy and bearer policy.
+/// The body is JSON, so `reqwest` stamps its content type and length.
+pub async fn post(
+    origin: &str,
+    path: &str,
+    body: &serde_json::Value,
+    timeout: Duration,
+    token: Option<&str>,
+) -> Result<(u16, String), ShellError> {
+    send(reqwest::Method::POST, origin, path, Some(body), timeout, token).await
+}
+
 /// The existing Hub route, answered without a token this iteration.
 pub async fn get_health(token: Option<&str>) -> Result<(u16, String), ShellError> {
     get(ORIGIN, "/health", PING_TIMEOUT, token).await
@@ -225,6 +255,11 @@ pub async fn get_health(token: Option<&str>) -> Result<(u16, String), ShellError
 /// The route plan 05 adds; `Ok` carries the `ProbeReport` verbatim.
 pub async fn get_env(token: Option<&str>) -> Result<(u16, String), ShellError> {
     get(ORIGIN, "/env", PROBE_TIMEOUT, token).await
+}
+
+/// The card's restore read; a page reload must not reopen the browser.
+pub async fn get_signin(token: Option<&str>) -> Result<(u16, String), ShellError> {
+    get(ORIGIN, "/signin", SIGNIN_TIMEOUT, token).await
 }
 
 #[cfg(test)]
@@ -350,7 +385,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn loopback_gets_ignore_proxies_and_judge_redirects_on_the_original_route() {
+    async fn loopback_requests_ignore_proxies_and_judge_redirects_on_the_original_route() {
         // Owned proxy fixture answering a distinct 599: if loopback bypass
         // regresses, the GET lands here and that status fails the assertion.
         let proxy = serve_once("HTTP/1.1 599 Via Proxy\r\nContent-Length: 0\r\n\r\n");
@@ -381,6 +416,32 @@ mod tests {
         assert_eq!(status, 302, "the original status is reported, not the destination's");
         assert_eq!(body, "");
         assert!(String::from_utf8_lossy(&redirect.request()).contains("GET /health"));
+
+        // A POST keeps the same policy: it reaches the origin directly, carries
+        // the bearer and the JSON body, and never follows a redirect either.
+        let body = serde_json::json!({ "attemptId": "attempt-1234" });
+        let posted = serve_once("HTTP/1.1 202 Accepted\r\nContent-Length: 2\r\n\r\nok");
+        let (status, answer) =
+            post(&posted.url, "/signin", &body, PING_TIMEOUT, Some("dummy")).await.unwrap();
+        assert_eq!(status, 202, "the POST went out directly, not through the owned proxy");
+        assert_eq!(answer, "ok");
+        let request = String::from_utf8_lossy(&posted.request()).to_string();
+        assert!(request.contains("POST /signin"));
+        assert!(
+            request.to_ascii_lowercase().contains("authorization: bearer dummy"),
+            "bearer stays on the loopback hop"
+        );
+        assert!(
+            request.to_ascii_lowercase().contains("content-type: application/json"),
+            "the body is sent as JSON"
+        );
+
+        let redirect = serve_once(
+            "HTTP/1.1 307 Temporary Redirect\r\nLocation: http://127.0.0.1:9/next\r\nContent-Length: 0\r\n\r\n",
+        );
+        let (status, _) =
+            post(&redirect.url, "/signin", &body, PING_TIMEOUT, None).await.unwrap();
+        assert_eq!(status, 307, "a POST redirect is not followed either");
     }
 
     /// An empty or relative `MSTAR_HUB_STATE_DIR` must not resolve against the
@@ -540,6 +601,10 @@ mod tests {
                 generation,
                 waiting,
                 connect_within(Duration::from_millis(200), &url, "test-token"),
+                {
+                    let (ready, _) = tokio::sync::oneshot::channel::<()>();
+                    ready
+                },
                 |frame| {
                     frames.push(frame);
                     Ok(())
