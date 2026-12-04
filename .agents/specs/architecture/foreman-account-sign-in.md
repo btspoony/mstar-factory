@@ -31,7 +31,7 @@ The decision record (still `proposed`) is in `.agents/adr/proposed/architecture/
 - Success requires a `succeeded` update and clean child exit; file presence, `SIGTERM`, forced stdio close or surviving descendants never imply success.
 - A stale event or snapshot cannot complete, cancel or replace a newer attempt.
 - Closing the desktop cancels rather than detaches from the recorded active attempt, subject to the explicit timeout/backstop rule.
-- A subscription invoke is not restore readiness; a snapshot is not authoritative without a live generation and generation-scoped event handoff.
+- A successful subscription invoke means the WebSocket is attached — attachment readiness — but not that it stays live for the restore; a snapshot is authoritative only with a live generation and generation-scoped event handoff.
 - IPC responses contain only contract fields with valid scalar/enum types.
 
 ## Where it lives
