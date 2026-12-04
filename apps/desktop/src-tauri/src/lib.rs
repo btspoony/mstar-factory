@@ -8,6 +8,11 @@ use std::sync::Arc;
 
 use tauri::{Manager, RunEvent, WindowEvent};
 
+/// A quit forwards the code it requested; none means success.
+fn requested_exit(code: Option<i32>) -> i32 {
+    code.unwrap_or(0)
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -68,11 +73,11 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("error while building tauri application")
         // The same admission guards an exit that never closed the window first,
-        // then exits with this application's status. A Cmd-Q during a close's
+        // then exits with the requested code (success when none). A Cmd-Q during a close's
         // cancellation waits on that flight instead of exiting under it, and the
         // whole shutdown shares one deadline.
         .run(|app, event| {
-            let RunEvent::ExitRequested { api, .. } = event else {
+            let RunEvent::ExitRequested { api, code, .. } = event else {
                 return;
             };
             let record = app.state::<Arc<signin::SigninAttemptCell>>();
@@ -85,7 +90,19 @@ pub fn run() {
             let app = app.clone();
             tauri::async_runtime::spawn(async move {
                 signin::cancel_recorded(&record, token).await;
-                app.exit(0);
+                app.exit(requested_exit(code));
             });
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::requested_exit;
+
+    /// A requested exit code passes through; a quit without one reports success.
+    #[test]
+    fn a_requested_exit_code_passes_through() {
+        assert_eq!(requested_exit(None), 0);
+        assert_eq!(requested_exit(Some(3)), 3);
+    }
 }

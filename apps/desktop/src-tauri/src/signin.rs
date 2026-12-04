@@ -44,7 +44,9 @@ struct SigninState {
 }
 
 enum Attempt {
-    Recorded(String),
+    /// The last confirmed attempt: its id, and whether its phase still waits on
+    /// the Hub. A terminal phase is not work a close must cancel.
+    Recorded { attempt_id: String, live: bool },
     /// A shutdown flight owns the confirmed attempt.
     Cancelling,
 }
@@ -79,6 +81,11 @@ impl SigninAttemptCell {
         state.shutting_down = true;
         if state.completed {
             return false;
+        }
+        // A completed sign-in or a page cancel the Hub already settled is not
+        // work: only a live recorded attempt may hold the close open.
+        if matches!(&state.attempt, Some(Attempt::Recorded { live: false, .. })) {
+            state.attempt = None;
         }
         state.attempt.is_some()
             || state
@@ -119,9 +126,13 @@ impl SigninAttemptCell {
     }
 
     /// The attempt the Hub named becomes the confirmed one and the slot is clear.
-    fn record_attempt(&self, attempt_id: &str) {
+    fn record_attempt(&self, attempt_id: &str, status: Option<&str>) {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        state.attempt = Some(Attempt::Recorded(attempt_id.to_string()));
+        // A reply without a phase cannot be proven terminal, so it stays owned.
+        state.attempt = Some(Attempt::Recorded {
+            attempt_id: attempt_id.to_string(),
+            live: status.is_none_or(live_status),
+        });
         state.pending = None;
         state.posted = None;
     }
@@ -160,7 +171,8 @@ impl SigninAttemptCell {
                     .get("attemptId")
                     .and_then(serde_json::Value::as_str)
                     .unwrap_or(requested);
-                self.record_attempt(attempt_id);
+                let status = started.attempt.get("status").and_then(serde_json::Value::as_str);
+                self.record_attempt(attempt_id, status);
             }
             Err(error) if self.start_proved_nothing(requested, error) => {
                 let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
@@ -199,10 +211,12 @@ impl SigninAttemptCell {
     fn begin_cancel(&self) -> Option<Shutdown> {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         let confirmed = match state.attempt.take() {
-            Some(Attempt::Recorded(attempt_id)) => Some(attempt_id),
-            // The flight slot is free here, so a stale marker belongs to no live
-            // flight: drop it rather than leaving the cell un-exitable.
-            Some(Attempt::Cancelling) | None => None,
+            Some(Attempt::Recorded { attempt_id, live: true }) => Some(attempt_id),
+            // A terminal phase and a stale marker belong to no live flight:
+            // drop them rather than leaving the cell un-exitable.
+            Some(Attempt::Recorded { live: false, .. })
+            | Some(Attempt::Cancelling)
+            | None => None,
         };
         let ambiguous = state
             .pending
@@ -223,6 +237,52 @@ impl SigninAttemptCell {
         state.completed = true;
         state.attempt = None;
         state.pending = None;
+    }
+
+    /// Ends the record when the page's restore read proves the attempt terminal
+    /// (or gone), and keeps it live when the Hub still shows the same attempt.
+    pub fn observe_status(&self, snapshot: &serde_json::Value) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let recorded = match &state.attempt {
+            Some(Attempt::Recorded { attempt_id, .. }) => Some(attempt_id.clone()),
+            _ => None,
+        };
+        let Some(recorded) = recorded else {
+            return;
+        };
+        let live = snapshot
+            .get("attempt")
+            .filter(|attempt| !attempt.is_null())
+            .filter(|attempt| {
+                attempt.get("attemptId").and_then(serde_json::Value::as_str)
+                    == Some(recorded.as_str())
+            })
+            .and_then(|attempt| attempt.get("status").and_then(serde_json::Value::as_str))
+            .is_some_and(live_status);
+        state.attempt = live.then_some(Attempt::Recorded {
+            attempt_id: recorded,
+            live: true,
+        });
+    }
+
+    /// Ends the record when the page's cancel settled this attempt; a cancel the
+    /// Hub still reports as `cancelling` keeps it owned for the shutdown.
+    pub fn observe_cancel(&self, attempt_id: &str, answer: Option<&serde_json::Value>) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let recorded = match &state.attempt {
+            Some(Attempt::Recorded { attempt_id, .. }) => Some(attempt_id.clone()),
+            _ => None,
+        };
+        if recorded.as_deref() != Some(attempt_id) {
+            return;
+        }
+        let cancelling = answer
+            .and_then(|attempt| attempt.get("status"))
+            .and_then(serde_json::Value::as_str)
+            == Some("cancelling");
+        if !cancelling {
+            state.attempt = None;
+        }
     }
 
     /// One start under the flight slot. The flight serializes every actual start
@@ -253,7 +313,10 @@ impl SigninAttemptCell {
                         .and_then(serde_json::Value::as_str)
                         .unwrap_or(&ambiguous)
                         .to_string();
-                    self.record_attempt(&found);
+                    self.record_attempt(
+                        &found,
+                        attempt.get("status").and_then(serde_json::Value::as_str),
+                    );
                     return Ok(SigninStartResult {
                         started: false,
                         attempt,
@@ -290,8 +353,7 @@ impl SigninAttemptCell {
 
     #[cfg(test)]
     fn record(&self, attempt_id: &str) {
-        self.state.lock().unwrap_or_else(PoisonError::into_inner).attempt =
-            Some(Attempt::Recorded(attempt_id.to_string()));
+        self.record_attempt(attempt_id, Some("starting"));
     }
 
     #[cfg(test)]
@@ -628,15 +690,36 @@ async fn cancel_attempt(
 pub async fn cancel(
     attempt_id: String,
     token: Option<String>,
+    record: &SigninAttemptCell,
 ) -> Result<serde_json::Value, ShellError> {
-    cancel_attempt(&attempt_id, token.as_deref()).await
+    let result = cancel_attempt(&attempt_id, token.as_deref()).await;
+    match &result {
+        Ok(answer) => record.observe_cancel(&attempt_id, Some(answer)),
+        // The Hub names no active attempt: nothing is left for a later close.
+        Err(error) if error.code == "SIGNIN_NOT_ACTIVE" => {
+            record.observe_cancel(&attempt_id, None)
+        }
+        // A transport failure leaves the attempt possibly live.
+        Err(_) => {}
+    }
+    result
 }
 
 /// The Hub's sign-in snapshot, projected onto the card's contract.
-pub async fn status(token: Option<String>) -> Result<serde_json::Value, ShellError> {
+pub async fn status(
+    token: Option<String>,
+    record: &SigninAttemptCell,
+) -> Result<serde_json::Value, ShellError> {
     let token = required_token(token.as_deref())?;
     let (status, body) = hub::get_signin(Some(token)).await?;
-    status_result(status, &body)
+    let snapshot = status_result(status, &body)?;
+    record.observe_status(&snapshot);
+    Ok(snapshot)
+}
+
+/// A phase that still waits on the Hub, so a retry blocks and a close cancels it.
+fn live_status(status: &str) -> bool {
+    matches!(status, "starting" | "awaiting_browser" | "cancelling")
 }
 
 /// The attempt a retry or a shutdown may act on. The Hub keeps terminal attempts
@@ -644,10 +727,10 @@ pub async fn status(token: Option<String>) -> Result<serde_json::Value, ShellErr
 fn live_attempt(attempt: Option<&serde_json::Value>) -> Option<serde_json::Value> {
     attempt
         .filter(|attempt| {
-            matches!(
-                attempt.get("status").and_then(serde_json::Value::as_str),
-                Some("starting" | "awaiting_browser" | "cancelling")
-            )
+            attempt
+                .get("status")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(live_status)
         })
         .cloned()
 }
@@ -2242,6 +2325,46 @@ mod tests {
         let refused = retry.await.unwrap().expect_err("no request after admission");
         assert_eq!(refused.code, "SIGNIN_UNAVAILABLE");
         assert!(!cell.busy(), "nothing is active and nothing was posted");
+    }
+
+    /// A terminal success in the page's restore read ends the record: a later
+    /// close has nothing to cancel.
+    #[test]
+    fn a_terminal_success_ends_the_recorded_attempt() {
+        let cell = SigninAttemptCell::default();
+        cell.record("attempt-1234");
+        cell.observe_status(&serde_json::json!({
+            "available": true,
+            "attempt": { "attemptId": "attempt-1234", "status": "succeeded" },
+        }));
+        assert!(
+            !cell.admit_shutdown(),
+            "a completed sign-in does not hold the close open"
+        );
+    }
+
+    /// A page cancel the Hub already settled clears the record; one still
+    /// cancelling keeps it owned for the shutdown.
+    #[test]
+    fn a_page_cancel_settles_or_keeps_the_recorded_attempt() {
+        let settled = SigninAttemptCell::default();
+        settled.record("attempt-1234");
+        settled.observe_cancel(
+            "attempt-1234",
+            Some(&serde_json::json!({ "attemptId": "attempt-1234", "status": "cancelled" })),
+        );
+        assert!(!settled.admit_shutdown(), "a settled page cancel is not work");
+
+        let cancelling = SigninAttemptCell::default();
+        cancelling.record("attempt-1234");
+        cancelling.observe_cancel(
+            "attempt-1234",
+            Some(&serde_json::json!({ "attemptId": "attempt-1234", "status": "cancelling" })),
+        );
+        assert!(
+            cancelling.admit_shutdown(),
+            "an in-flight page cancel stays owned"
+        );
     }
 
     /// A subscription whose socket never attaches is retired and refused: the

@@ -137,17 +137,27 @@ export function signinCopy(
   };
 }
 
+/** What raised a shell error, so only its owner may clear it. */
+export type ShellErrorOrigin = "action" | "background" | "reconcile";
+
+/** A rendered shell error tagged with its origin. */
+export interface HintError {
+  readonly error: ShellError;
+  readonly origin: ShellErrorOrigin;
+}
+
 /**
- * The shell hint after a reconciliation: only the error the read set out to
- * settle may be cleared, and only when the read was authoritative and no newer
- * failure replaced it while the restore ran.
+ * The shell hint after a reconciliation: only a reconciliation-owned error may be
+ * cleared, and only when the read was authoritative and no newer failure replaced
+ * it while the restore ran. A failure raised elsewhere — a deferred Cancel, a
+ * click — survives routine refreshes.
  */
 export function reconcileShellError(
-  before: ShellError | null,
-  after: ShellError | null,
+  before: HintError | null,
+  after: HintError | null,
   settled: boolean,
-): ShellError | null {
-  return settled && after === before ? null : after;
+): HintError | null {
+  return settled && after === before && before?.origin === "reconcile" ? null : after;
 }
 
 /** `signin_start` answers the started or adopted attempt; `signin_status` the current one. */

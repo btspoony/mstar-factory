@@ -441,6 +441,11 @@ export function createSigninService(deps: SigninDeps): SigninService {
         reason: child.spawnError.code === "ENOENT" ? "EXECUTABLE_MISSING" : "LAUNCH_FAILED",
       };
     }
+    // A requested cancel that aborted the tree owns the verdict: a start-frame
+    // write the same abort failed is a consequence, not the attempt's reason.
+    if (a.frame !== undefined && collected.aborted && (a.cancelled || a.phase === "cancelled")) {
+      return { attemptId: a.attemptId, status: "cancelled" };
+    }
     if (a.frame !== undefined) return { attemptId: a.attemptId, status: "failed", reason: a.frame };
     if (a.phase === "succeeded") {
       if (survivors !== "gone") return { attemptId: a.attemptId, status: "failed", reason: "DESCENDANTS_ALIVE" };

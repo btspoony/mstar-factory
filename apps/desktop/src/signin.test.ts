@@ -180,16 +180,32 @@ describe("signinCopy", () => {
   });
 
   it("clears only the error a successful reconciliation set out to settle", () => {
-    const older = { code: "HUB_UNREACHABLE", message: "older" };
-    const raised = { code: "HUB_UNREACHABLE", message: "cancel refused" };
-    // A newer Cancel failure raised while this reconciliation settled a flight
+    const older = {
+      error: { code: "HUB_UNREACHABLE", message: "older" },
+      origin: "action" as const,
+    };
+    const raised = {
+      error: { code: "HUB_UNREACHABLE", message: "cancel refused" },
+      origin: "reconcile" as const,
+    };
+    // A newer failure raised while this reconciliation settled a flight
     // survives it; the error the read meant to clear goes.
     expect(reconcileShellError(older, raised, true)).toBe(raised);
-    expect(reconcileShellError(older, older, true)).toBeNull();
+    expect(reconcileShellError(raised, raised, true)).toBeNull();
     expect(reconcileShellError(null, null, true)).toBeNull();
     // An unavailable read clears nothing, even without a newer error.
-    expect(reconcileShellError(older, older, false)).toBe(older);
+    expect(reconcileShellError(raised, raised, false)).toBe(raised);
     expect(reconcileShellError(null, raised, false)).toBe(raised);
+  });
+
+  it("leaves a deferred Cancel failure for a routine refresh to clear", () => {
+    // A failure that arrived while the page was idle is not reconcile-owned, so
+    // a routine successful refresh must not erase it.
+    const background = {
+      error: { code: "HUB_UNREACHABLE", message: "cancel refused" },
+      origin: "background" as const,
+    };
+    expect(reconcileShellError(background, background, true)).toBe(background);
   });
 
   it("returns no hint for any other reason or state", () => {
@@ -1368,7 +1384,11 @@ describe("createSigninCard", () => {
       await unavailableRecovery(h);
       // The page's reconciliation wrapper: an older error is what the read set
       // out to settle, and the card raises a newer one while it runs.
-      const before = { code: "BAD_REQUEST", message: "older" };
+      const before = {
+        error: { code: "BAD_REQUEST", message: "older" },
+        origin: "action" as const,
+      };
+      let raised: unknown = null;
       const refresh = h.card.reconcile(2);
       h.settle("signin_status", {
         available: true,
@@ -1378,11 +1398,12 @@ describe("createSigninCard", () => {
       await Promise.resolve();
       h.reject("signin_cancel", { code: "HUB_UNREACHABLE", message: "cancel refused" });
       const settled = await refresh;
-      const raised = h.shellErrors.at(-1) ?? null;
+      raised = h.shellErrors.at(-1) ?? null;
       expect(settled, "the read was authoritative").toBe(true);
       expect(raised).toEqual({ code: "HUB_UNREACHABLE", message: "cancel refused" });
-      // Only the error the read set out to settle may be cleared.
-      expect(reconcileShellError(before, raised, settled)).toBe(raised);
+      // The failure is reconcile-owned: only that one may a later refresh clear.
+      const owned = { error: raised as { code: string; message: string }, origin: "reconcile" as const };
+      expect(reconcileShellError(before, owned, settled)).toBe(owned);
     });
 
     it("a SIGNIN_NOT_ACTIVE cancel reconciles instead of swallowing", async () => {

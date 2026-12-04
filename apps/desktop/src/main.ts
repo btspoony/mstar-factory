@@ -7,12 +7,14 @@ import {
   type HubEventFrame,
   type ProbePanel,
   type ProbeRow,
+  type ShellError,
 } from "./status.ts";
 import {
   canRetry,
   createSigninCard,
   reconcileShellError,
   signinCopy,
+  type HintError,
   type SigninState,
 } from "./signin.ts";
 
@@ -45,11 +47,13 @@ function renderPanel(panel: ProbePanel): void {
   errorLine.hidden = panel.error === null;
 }
 
-/** The background shell error the card renders; it outlives frames. */
-let shellError: { code: string; message: string } | null = null;
+/** The background shell error the card renders, tagged with what raised it. */
+let shellError: HintError | null = null;
+/** True while a restore runs; a background failure then belongs to it. */
+let reconciling = false;
 
 function renderSignin(state: SigninState): void {
-  const copy = signinCopy(state, shellError);
+  const copy = signinCopy(state, shellError?.error ?? null);
   signinStatusLine.textContent = copy.statusText;
   signinPrimaryButton.textContent = copy.primaryLabel;
   signinPrimaryButton.disabled = !canRetry(state);
@@ -67,25 +71,34 @@ const card = createSigninCard({
   invoke: (command, args) => invoke(command, args),
   render: renderSignin,
   isLive: () => !flow.state().disposed,
-  onShellError: showShellError,
+  onShellError: showBackgroundError,
 });
 
-/** One owner: store the error and repaint through `renderSignin`. */
-function showShellError(error: { code: string; message: string } | null): void {
-  if (error === null || flow.state().disposed) return;
-  shellError = error;
-  renderSignin(card.state());
+/** One owner: store the error with its origin and repaint through `renderSignin`. */
+function showShellError(origin: HintError["origin"]) {
+  return (error: ShellError | null): void => {
+    if (error === null || flow.state().disposed) return;
+    shellError = { error, origin };
+    renderSignin(card.state());
+  };
 }
+
+/** A background failure is reconcile-owned only while a restore is running. */
+function showBackgroundError(error: ShellError | null): void {
+  showShellError(reconciling ? "reconcile" : "background")(error);
+}
+
+const showActionError = showShellError("action");
 
 signinPrimaryButton.addEventListener("click", () => {
   // An explicit action clears the previous error; the result replaces it.
   shellError = null;
-  void card.start().then(showShellError);
+  void card.start().then(showActionError);
 });
 
 signinCancelButton.addEventListener("click", () => {
   shellError = null;
-  void card.cancel().then(showShellError);
+  void card.cancel().then(showActionError);
 });
 
 const flow = createRefreshFlow({
@@ -106,13 +119,18 @@ const flow = createRefreshFlow({
   // and a good ping, on the initial load and every later refresh/reconnect.
   reconcile: async (generation) => {
     const before = shellError;
-    const settled = await card.reconcile(generation);
-    const next = reconcileShellError(before, shellError, settled);
-    if (next !== shellError) {
-      // A successful reconciliation clears only its own stale error; a newer
-      // failure raised meanwhile repainted through `showShellError` and stays.
-      shellError = next;
-      renderSignin(card.state());
+    reconciling = true;
+    try {
+      const settled = await card.reconcile(generation);
+      const next = reconcileShellError(before, shellError, settled);
+      if (next !== shellError) {
+        // A successful reconciliation clears only its own stale error; a newer
+        // failure raised meanwhile repainted through `showShellError` and stays.
+        shellError = next;
+        renderSignin(card.state());
+      }
+    } finally {
+      reconciling = false;
     }
   },
 });

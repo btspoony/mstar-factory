@@ -203,13 +203,17 @@ pub async fn signin_start(
 pub async fn signin_cancel(
     attempt_id: String,
     cell: State<'_, TokenCell>,
+    record: State<'_, Arc<signin::SigninAttemptCell>>,
 ) -> Result<serde_json::Value, ShellError> {
-    signin::cancel(attempt_id, current_token(&cell)).await
+    signin::cancel(attempt_id, current_token(&cell), record.inner()).await
 }
 
 #[tauri::command]
-pub async fn signin_status(cell: State<'_, TokenCell>) -> Result<serde_json::Value, ShellError> {
-    signin::status(current_token(&cell)).await
+pub async fn signin_status(
+    cell: State<'_, TokenCell>,
+    record: State<'_, Arc<signin::SigninAttemptCell>>,
+) -> Result<serde_json::Value, ShellError> {
+    signin::status(current_token(&cell), record.inner()).await
 }
 
 /// One socket per webview window, owned by the managed registry: a new call
