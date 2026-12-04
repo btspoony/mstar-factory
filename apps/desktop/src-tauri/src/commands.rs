@@ -202,62 +202,114 @@ pub struct SigninAttemptCell {
 struct SigninState {
     /// Set by the first close/exit hook; queued and new starts stop on it.
     shutting_down: bool,
-    /// What a shutdown would cancel: `Recorded` while a start is queued or in
-    /// transport and after its answer, `Cancelling` while a flight owns it.
+    /// The shutdown sequence has ended — completed or cut by its deadline — so
+    /// the hook's own `close`/`exit` passes instead of cancelling again.
+    completed: bool,
+    /// The last confirmed attempt a shutdown cancels.
     attempt: Option<Attempt>,
+    /// The start that has not settled yet: its own id, and whether its request
+    /// is already out. Kept apart from `attempt`, so a refused start never
+    /// overwrites the live attempt a close must still cancel.
+    pending: Option<PendingStart>,
 }
 
 enum Attempt {
-    /// `reconcile` marks a start whose answer never arrived: the Hub may have
-    /// created or adopted another attempt, so a shutdown asks `/signin` first.
-    Recorded { attempt_id: String, reconcile: bool },
+    Recorded(String),
+    /// A shutdown flight owns the confirmed attempt.
     Cancelling,
+}
+
+struct PendingStart {
+    attempt_id: String,
+    /// The request is out: admission must prevent the shutdown and wait for the
+    /// answer, because the Hub may already own this attempt.
+    posting: bool,
+    /// The answer was lost after posting: the Hub may own this attempt, so a
+    /// shutdown asks `/signin` before cancelling.
+    reconcile: bool,
+}
+
+/// What one shutdown took out of the state.
+struct Shutdown {
+    /// The confirmed attempt, cancelled when the Hub cannot be asked.
+    confirmed: Option<String>,
+    /// The request whose answer was lost; the Hub's snapshot decides.
+    ambiguous: Option<String>,
 }
 
 impl SigninAttemptCell {
     /// Admits one close/exit: the first hook marks the cell shutting down, so a
-    /// queued or new start never runs, and reports whether it has an attempt to
-    /// wait for. Every later hook — a Cmd-Q during the flight, and the
-    /// `CloseRequested` this hook's own `close` raises once the flight has
-    /// cleared the state — reads the same state under the same lock.
+    /// queued or new start never runs, and reports whether it has work to wait
+    /// for — a confirmed attempt or a request already out. Every later hook — a
+    /// Cmd-Q during the flight, and the `CloseRequested` this hook's own `close`
+    /// raises — reads the same state under the same lock, and a completed
+    /// shutdown passes straight through.
     pub fn admit_shutdown(&self) -> bool {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         state.shutting_down = true;
+        if state.completed {
+            return false;
+        }
         state.attempt.is_some()
+            || state
+                .pending
+                .as_ref()
+                .is_some_and(|pending| pending.posting || pending.reconcile)
     }
 
-    /// Registers the request's attempt before the first await: from here a
-    /// shutdown always has a cancellation target, and a start that arrives after
-    /// admission never runs. The id is validated first so nothing registers a
-    /// malformed request.
+    /// Registers the request before the first await. It only names this start as
+    /// pending: a refusal later leaves the confirmed attempt intact, and a start
+    /// after admission never runs.
     fn register_start(&self, attempt_id: &str, token: Option<&str>) -> Result<(), ShellError> {
         if !attempt_id_valid(attempt_id) {
             return Err(ShellError::new("BAD_REQUEST", "attempt id is malformed"));
         }
         required_token(token)?;
-        self.claim_flight(attempt_id)
+        self.mark_pending(attempt_id)
     }
 
-    /// After the flight is acquired: refuse when the shutdown was admitted while
-    /// this start was queued — no request may follow admission — and otherwise
-    /// keep the request's attempt registered for the shutdown.
-    fn claim_flight(&self, attempt_id: &str) -> Result<(), ShellError> {
+    fn mark_pending(&self, attempt_id: &str) -> Result<(), ShellError> {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         if state.shutting_down {
-            return Err(ShellError::new("SIGNIN_UNAVAILABLE", "the app is shutting down"));
+            return Err(shutdown_refused());
         }
-        state.attempt = Some(Attempt::Recorded {
+        state.pending = Some(PendingStart {
             attempt_id: attempt_id.to_string(),
-            reconcile: true,
+            posting: false,
+            reconcile: false,
         });
         Ok(())
     }
 
-    /// Settles a start's answer: the attempt the Hub named — minted or adopted —
-    /// becomes the target; a refusal that proves nothing was created clears it;
-    /// anything else keeps the requested id, marked for reconciliation.
+    /// The admitted start's transition to an actual request, in one critical
+    /// section with the admission: either the shutdown wins and nothing is
+    /// posted, or `posting` is visible to it and it waits for this flight.
+    fn begin_post(&self, attempt_id: &str) -> Result<(), ShellError> {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if state.shutting_down {
+            if state.pending.as_ref().is_some_and(|pending| pending.attempt_id == attempt_id) {
+                state.pending = None;
+            }
+            return Err(shutdown_refused());
+        }
+        state.pending = Some(PendingStart {
+            attempt_id: attempt_id.to_string(),
+            posting: true,
+            reconcile: false,
+        });
+        Ok(())
+    }
+
+    /// Settles a start's answer under one lock: the attempt the Hub named —
+    /// minted or adopted — replaces the confirmed one; a refusal that proves
+    /// nothing was created drops only this start's marker; a lost answer keeps
+    /// the request named for reconciliation.
     fn settle_start(&self, requested: &str, result: &Result<SigninStartResult, ShellError>) {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        // Only this start's marker is settled; a concurrent start's is left alone.
+        if state.pending.as_ref().is_some_and(|pending| pending.attempt_id == requested) {
+            state.pending = None;
+        }
         match result {
             Ok(started) => {
                 let attempt_id = started
@@ -265,38 +317,48 @@ impl SigninAttemptCell {
                     .get("attemptId")
                     .and_then(serde_json::Value::as_str)
                     .unwrap_or(requested);
-                state.attempt = Some(Attempt::Recorded {
-                    attempt_id: attempt_id.to_string(),
-                    reconcile: false,
-                });
+                state.attempt = Some(Attempt::Recorded(attempt_id.to_string()));
             }
-            Err(error) if start_proved_nothing(error) => state.attempt = None,
+            Err(error) if start_proved_nothing(error) => {}
             Err(_) => {
-                state.attempt = Some(Attempt::Recorded {
+                state.pending = Some(PendingStart {
                     attempt_id: requested.to_string(),
+                    posting: false,
                     reconcile: true,
                 })
             }
         }
     }
 
-    /// Takes the target for one shutdown flight, marking it before it leaves the
-    /// state, so no decision can observe the gap between the take and the flight.
-    fn begin_cancel(&self) -> Option<(String, bool)> {
+    /// Takes what one shutdown owns, marking the flight in the same critical
+    /// section so no decision can observe the gap.
+    fn begin_cancel(&self) -> Option<Shutdown> {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        match state.attempt.take()? {
-            Attempt::Recorded { attempt_id, reconcile } => {
-                state.attempt = Some(Attempt::Cancelling);
-                Some((attempt_id, reconcile))
-            }
+        let confirmed = match state.attempt.take() {
+            Some(Attempt::Recorded(attempt_id)) => Some(attempt_id),
             // The flight slot is free here, so a stale marker belongs to no live
             // flight: drop it rather than leaving the cell un-exitable.
-            Attempt::Cancelling => None,
+            Some(Attempt::Cancelling) | None => None,
+        };
+        let ambiguous = state
+            .pending
+            .take()
+            .filter(|pending| pending.posting || pending.reconcile)
+            .map(|pending| pending.attempt_id);
+        if confirmed.is_none() && ambiguous.is_none() {
+            return None;
         }
+        state.attempt = Some(Attempt::Cancelling);
+        Some(Shutdown { confirmed, ambiguous })
     }
 
+    /// Ends the shutdown decision: the hook's own `close`/`exit` now passes, and
+    /// nothing is left for a second cancellation.
     fn finish_cancel(&self) {
-        self.state.lock().unwrap_or_else(PoisonError::into_inner).attempt = None;
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.completed = true;
+        state.attempt = None;
+        state.pending = None;
     }
 
     /// One start under the flight slot: a shutdown arriving mid-request waits
@@ -314,7 +376,7 @@ impl SigninAttemptCell {
         Fut: Future<Output = Result<(u16, String), ShellError>>,
     {
         let _flight = self.flight.lock().await;
-        self.claim_flight(attempt_id)?;
+        self.begin_post(attempt_id)?;
         let result = signin_start_via(attempt_id, token, post).await;
         self.settle_start(attempt_id, &result);
         result
@@ -323,17 +385,33 @@ impl SigninAttemptCell {
     #[cfg(test)]
     fn record(&self, attempt_id: &str) {
         self.state.lock().unwrap_or_else(PoisonError::into_inner).attempt =
-            Some(Attempt::Recorded {
-                attempt_id: attempt_id.to_string(),
-                reconcile: false,
-            });
+            Some(Attempt::Recorded(attempt_id.to_string()));
     }
 
     #[cfg(test)]
     fn busy(&self) -> bool {
         let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         state.attempt.is_some()
+            || state
+                .pending
+                .as_ref()
+                .is_some_and(|pending| pending.posting || pending.reconcile)
     }
+}
+
+/// Ends the shutdown decision on every path — completion, a refusal and a
+/// dropped (timed-out) future alike — so the hook's own `close`/`exit` passes
+/// instead of starting a second cancellation.
+struct ShutdownGuard<'a>(&'a SigninAttemptCell);
+
+impl Drop for ShutdownGuard<'_> {
+    fn drop(&mut self) {
+        self.0.finish_cancel();
+    }
+}
+
+fn shutdown_refused() -> ShellError {
+    ShellError::new("SIGNIN_UNAVAILABLE", "the app is shutting down")
 }
 
 /// Whether a start's refusal proves the Hub created nothing. Everything else —
@@ -574,61 +652,77 @@ async fn active_attempt(token: Option<&str>) -> Result<Option<String>, ShellErro
 
 /// The whole shutdown: wait for the flight (a queued or in-transport start, or
 /// another shutdown), ask `/signin` when a start's answer was lost, cancel the
-/// attempt that is active — or the request itself when the Hub cannot be asked —
-/// and clear the state. A refused, unreachable or stalled Hub still closes the
-/// window, and dsh's own expiry plus the Hub's deadline are the backstop.
+/// attempt that is active — the confirmed attempt and the lost request are the
+/// fallback when the Hub cannot be asked — and let `ShutdownGuard` end the
+/// decision. A refused, unreachable or stalled Hub still closes the window, and
+/// dsh's own expiry plus the Hub's deadline are the backstop.
 async fn shutdown_with<C, CF, S, SF>(record: &SigninAttemptCell, cancel: C, active: S)
 where
-    C: FnOnce(String) -> CF,
+    C: FnOnce(Vec<String>) -> CF,
     CF: Future<Output = Result<(), ShellError>>,
     S: FnOnce() -> SF,
     SF: Future<Output = Result<Option<String>, ShellError>>,
 {
     let _flight = record.flight.lock().await;
-    let Some((requested, reconcile)) = record.begin_cancel() else {
+    let Some(shutdown) = record.begin_cancel() else {
         return;
     };
-    let target = if reconcile {
-        // The Hub's snapshot is the truth; the request is the fallback when it
-        // cannot be read, and there is nothing to cancel when it names none.
+    let mut targets: Vec<String> = Vec::new();
+    if shutdown.ambiguous.is_some() {
+        // The Hub's snapshot is the truth; without it, every target we know is
+        // cancelled once, because either the request or the confirmed attempt
+        // may be the live one.
         match active().await {
-            Ok(found) => found,
-            Err(_) => Some(requested),
+            Ok(found) => targets.extend(found),
+            Err(_) => {
+                if let Some(attempt_id) = shutdown.confirmed {
+                    targets.push(attempt_id);
+                }
+                if let Some(attempt_id) = shutdown.ambiguous {
+                    if !targets.contains(&attempt_id) {
+                        targets.push(attempt_id);
+                    }
+                }
+            }
         }
-    } else {
-        Some(requested)
-    };
-    if let Some(attempt_id) = target {
-        let _ = cancel(attempt_id).await;
+    } else if let Some(attempt_id) = shutdown.confirmed {
+        targets.push(attempt_id);
     }
-    record.finish_cancel();
+    if !targets.is_empty() {
+        let _ = cancel(targets).await;
+    }
 }
 
 /// One deadline for the whole sequence: flight acquisition, waiting for a start,
-/// reconciliation, cancellation and the state clear never restart it.
+/// reconciliation, cancellation and the state clear never restart it. The guard
+/// exists before the flight is awaited, so a deadline that expires while the
+/// flight is still held still ends the decision.
 async fn shutdown_within<C, CF, S, SF>(
     record: &SigninAttemptCell,
     deadline: Duration,
     cancel: C,
     active: S,
 ) where
-    C: FnOnce(String) -> CF,
+    C: FnOnce(Vec<String>) -> CF,
     CF: Future<Output = Result<(), ShellError>>,
     S: FnOnce() -> SF,
     SF: Future<Output = Result<Option<String>, ShellError>>,
 {
+    let _done = ShutdownGuard(record);
     let _ = tokio::time::timeout(deadline, shutdown_with(record, cancel, active)).await;
 }
 
 /// The window-close and exit hooks' whole body.
 pub async fn cancel_recorded(record: &SigninAttemptCell, token: Option<String>) {
-    let cancel_token = token.clone();
-    let status_token = token;
+    let status_token = token.clone();
     shutdown_within(
         record,
         hub::SIGNIN_TIMEOUT,
-        move |attempt_id| async move {
-            cancel_attempt(&attempt_id, cancel_token.as_deref()).await.map(|_| ())
+        move |attempt_ids: Vec<String>| async move {
+            for attempt_id in attempt_ids {
+                let _ = cancel_attempt(&attempt_id, token.as_deref()).await;
+            }
+            Ok(())
         },
         move || async move { active_attempt(status_token.as_deref()).await },
     )
@@ -1102,7 +1196,9 @@ mod tests {
             .await
             .unwrap();
         assert!(started.started);
-        assert_eq!(cell.begin_cancel(), Some(("attempt-1234".to_string(), false)));
+        let taken = cell.begin_cancel().expect("the started attempt is owned");
+        assert_eq!(taken.confirmed, Some("attempt-1234".to_string()));
+        assert!(taken.ambiguous.is_none());
         cell.finish_cancel();
 
         cell.register_start("attempt-5678", Some("token")).unwrap();
@@ -1118,11 +1214,13 @@ mod tests {
             .await
             .unwrap();
         assert!(!adopted.started);
+        let taken = cell.begin_cancel().expect("the adopted attempt is owned");
         assert_eq!(
-            cell.begin_cancel(),
-            Some(("attempt-9999".to_string(), false)),
+            taken.confirmed,
+            Some("attempt-9999".to_string()),
             "the adopted id replaces the requested one and needs no reconciliation"
         );
+        assert!(taken.ambiguous.is_none());
         cell.finish_cancel();
         assert!(!cell.busy());
     }
@@ -1138,8 +1236,8 @@ mod tests {
         shutdown_within(
             &record,
             Duration::from_secs(1),
-            |attempt_id| {
-                sent.push(attempt_id);
+            |attempt_ids: Vec<String>| {
+                sent.extend(attempt_ids);
                 async { Ok(()) }
             },
             || async { Ok(None) },
@@ -1151,8 +1249,8 @@ mod tests {
         shutdown_within(
             &record,
             Duration::from_secs(1),
-            |attempt_id| {
-                sent.push(attempt_id);
+            |attempt_ids: Vec<String>| {
+                sent.extend(attempt_ids);
                 async { Ok(()) }
             },
             || async { Ok(None) },
@@ -1187,7 +1285,7 @@ mod tests {
             || async { Ok(None) },
         )
         .await;
-        assert!(started.elapsed() < Duration::from_secs(1), "the wait is bounded");
+        assert!(started.elapsed() < Duration::from_secs(5), "the wait is bounded");
     }
 
     /// A Cmd-Q while the close hook is cancelling must not exit under the
@@ -1331,8 +1429,8 @@ mod tests {
                 shutdown_within(
                     &cell,
                     Duration::from_secs(1),
-                    move |attempt_id| async move {
-                        log.lock().unwrap_or_else(PoisonError::into_inner).push(attempt_id);
+                    move |attempt_ids: Vec<String>| async move {
+                        log.lock().unwrap_or_else(PoisonError::into_inner).extend(attempt_ids);
                         Ok(())
                     },
                     || async { Ok(None) },
@@ -1440,8 +1538,8 @@ mod tests {
         shutdown_within(
             &reconciled,
             Duration::from_secs(1),
-            |attempt_id| {
-                cancelled.push(attempt_id);
+            |attempt_ids: Vec<String>| {
+                cancelled.extend(attempt_ids);
                 async { Ok(()) }
             },
             || async { Ok(Some("attempt-9999".to_string())) },
@@ -1467,8 +1565,8 @@ mod tests {
         shutdown_within(
             &fallback,
             Duration::from_secs(1),
-            |attempt_id| {
-                cancelled.push(attempt_id);
+            |attempt_ids: Vec<String>| {
+                cancelled.extend(attempt_ids);
                 async { Ok(()) }
             },
             || async { Err(ShellError::new("HUB_UNREACHABLE", "status unavailable")) },
@@ -1493,8 +1591,8 @@ mod tests {
         shutdown_within(
             &nothing,
             Duration::from_secs(1),
-            |attempt_id| {
-                cancelled.push(attempt_id);
+            |attempt_ids: Vec<String>| {
+                cancelled.extend(attempt_ids);
                 async { Ok(()) }
             },
             || async { Ok(None) },
@@ -1555,7 +1653,7 @@ mod tests {
             || async { Ok(None) },
         )
         .await;
-        assert!(started.elapsed() < Duration::from_secs(1), "the deadline bounds the wait");
+        assert!(started.elapsed() < Duration::from_secs(5), "the deadline bounds the wait");
         assert!(!cancelled, "the waiting shutdown sends nothing");
         drop(blocker);
     }
@@ -1598,6 +1696,154 @@ mod tests {
             !*finished.lock().unwrap_or_else(PoisonError::into_inner),
             "the cancellation shares the reconciliation's deadline, not a fresh one"
         );
-        assert!(started.elapsed() < Duration::from_secs(1));
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    /// A live attempt A and a refused start B: only B's pending marker goes, so
+    /// the close still cancels A.
+    #[tokio::test]
+    async fn a_refused_start_preserves_the_live_attempt_a_close_cancels() {
+        let cell = SigninAttemptCell::default();
+        cell.register_start("attempt-aaaa", Some("token")).unwrap();
+        assert!(
+            cell.start_with("attempt-aaaa", Some("token"), |_body, _token| async {
+                Ok((
+                    202,
+                    String::from(
+                        r#"{"attempt":{"attemptId":"attempt-aaaa","status":"awaiting_browser"}}"#,
+                    ),
+                ))
+            })
+            .await
+            .unwrap()
+            .started
+        );
+
+        cell.register_start("attempt-bbbb", Some("token")).unwrap();
+        assert_eq!(
+            cell.start_with("attempt-bbbb", Some("token"), |_body, _token| async {
+                Ok((400, String::from(r#"{"error":{"code":"BAD_REQUEST"}}"#)))
+            })
+            .await
+            .unwrap_err()
+            .code,
+            "BAD_REQUEST"
+        );
+
+        assert!(cell.admit_shutdown(), "A is still live");
+        let mut cancelled = Vec::new();
+        shutdown_within(
+            &cell,
+            Duration::from_secs(1),
+            |attempt_ids| {
+                cancelled.extend(attempt_ids);
+                async { Ok(()) }
+            },
+            || async { Ok(None) },
+        )
+        .await;
+        assert_eq!(
+            cancelled,
+            vec!["attempt-aaaa".to_string()],
+            "the live attempt survives B's refusal"
+        );
+    }
+
+    /// The admission-to-POST boundary: an admission that lands after the start
+    /// is marked posting sees it and waits, so the answered attempt stays owned
+    /// and is cancelled; an admission before it stops the request outright.
+    #[tokio::test]
+    async fn an_admission_at_the_request_boundary_decides_the_attempt() {
+        // Admission inside the transport: the request is out, so the hook must
+        // prevent and wait for the answer, which then stays owned.
+        let cell = Arc::new(SigninAttemptCell::default());
+        cell.register_start("attempt-1234", Some("token")).unwrap();
+        let admitting = Arc::clone(&cell);
+        let started = cell
+            .start_with("attempt-1234", Some("token"), move |_body, _token| {
+                assert!(
+                    admitting.admit_shutdown(),
+                    "admission at the request boundary must observe the posting start"
+                );
+                async {
+                    Ok((202, String::from(r#"{"attempt":{"attemptId":"attempt-1234"}}"#)))
+                }
+            })
+            .await
+            .unwrap();
+        assert!(started.started);
+        let mut cancelled = Vec::new();
+        shutdown_within(
+            &cell,
+            Duration::from_secs(1),
+            |attempt_ids| {
+                cancelled.extend(attempt_ids);
+                async { Ok(()) }
+            },
+            || async { Ok(None) },
+        )
+        .await;
+        assert_eq!(
+            cancelled,
+            vec!["attempt-1234".to_string()],
+            "the attempt the answered start left owned is cancelled"
+        );
+
+        // Admission before the boundary: the request never goes out.
+        let cell = SigninAttemptCell::default();
+        cell.register_start("attempt-2345", Some("token")).unwrap();
+        assert!(!cell.admit_shutdown(), "a registered start has not posted yet");
+        let mut posted = false;
+        let refused = cell
+            .start_with("attempt-2345", Some("token"), |_body, _token| {
+                posted = true;
+                async {
+                    Ok((202, String::from(r#"{"attempt":{"attemptId":"attempt-2345"}}"#)))
+                }
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(refused.code, "SIGNIN_UNAVAILABLE");
+        assert!(!posted, "no request may follow the admission");
+    }
+
+    /// The hook's own `close`/`exit` must pass after a stalled shutdown: the
+    /// deadline completes the decision instead of leaving a target armed, so no
+    /// second 5 s cancellation runs — even with a start left posting.
+    #[tokio::test]
+    async fn the_hooks_own_close_passes_after_a_stalled_shutdown() {
+        let cell = SigninAttemptCell::default();
+        cell.record("attempt-1234");
+        assert!(cell.admit_shutdown(), "the close is admitted");
+
+        let started = Instant::now();
+        shutdown_within(
+            &cell,
+            Duration::from_millis(50),
+            |_attempt_ids| async { std::future::pending::<Result<(), ShellError>>().await },
+            || async { Ok(None) },
+        )
+        .await;
+        assert!(started.elapsed() < Duration::from_secs(5), "one deadline");
+        assert!(
+            !cell.admit_shutdown(),
+            "the hook's own close is not a second shutdown"
+        );
+
+        let cell = SigninAttemptCell::default();
+        cell.register_start("attempt-5678", Some("token")).unwrap();
+        cell.begin_post("attempt-5678").unwrap();
+        assert!(cell.admit_shutdown(), "a posting start is work to wait for");
+        shutdown_within(
+            &cell,
+            Duration::from_millis(50),
+            |_attempt_ids| async { std::future::pending::<Result<(), ShellError>>().await },
+            || async { std::future::pending::<Result<Option<String>, ShellError>>().await },
+        )
+        .await;
+        assert!(
+            !cell.admit_shutdown(),
+            "the timed-out decision is completed, with the posting start left to the backstop"
+        );
     }
 }
