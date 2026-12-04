@@ -18,6 +18,7 @@ import { openLeaseDb, type LeaseDb } from "@mstar-factory/node";
 import type { GuardReport } from "./dsh/guard.js";
 import { resolveManagedHome, type ManagedHome } from "./dsh/managed-home.js";
 import { startServer, type ServerHandle } from "./server.js";
+import type { SigninRuntime, SigninService } from "./signin.js";
 import {
   serveMain,
   startListener,
@@ -1147,6 +1148,80 @@ process.exit(9);
       expect(shutdownHandlers).toHaveLength(1);
       expect(shutdownHandlers[0]).not.toBe(startupHandlers[0]);
       expect(process.listeners("SIGTERM").filter((listener) => !beforeTerm.has(listener))).toHaveLength(1);
+    } finally {
+      cleanup();
+    }
+  });
+});
+
+describe("hub sign-in hand-off", () => {
+  const runtime: SigninRuntime = { executable: "/managed/runtime/bin.js", dshHome: { path: "/managed", dev: 1, ino: 2 } };
+
+  it("builds the sign-in service from the managed runtime and exposes it on the running hub", async () => {
+    const dir = stateDir();
+    let received: SigninRuntime | undefined;
+    const service = {
+      start: () => ({ ok: false, code: "BAD_REQUEST" }),
+      cancel: () => ({ ok: false, code: "BAD_REQUEST" }),
+      current: () => null,
+      stop: () => Promise.resolve(),
+    } as unknown as SigninService;
+
+    const hub = await startListener(
+      { dir },
+      0,
+      trackingSeams({
+        runtime,
+        createSignin: (given) => {
+          received = given;
+          return service;
+        },
+      }),
+    );
+    try {
+      expect(received).toEqual(runtime);
+      expect(hub.signin).toBe(service);
+    } finally {
+      await stop(hub.server, hub.db);
+    }
+  });
+
+  it("leaves sign-in unavailable when no runtime is handed over", async () => {
+    const dir = stateDir();
+    const hub = await startListener({ dir }, 0);
+    try {
+      expect(hub.signin).toBeUndefined();
+    } finally {
+      await stop(hub.server, hub.db);
+    }
+  });
+
+  it("hands the installed executable and the managed home identity to the listener", async () => {
+    const calls: string[] = [];
+    const exits: number[] = [];
+    let received: ListenerSeams | undefined;
+    vi.spyOn(console, "log").mockImplementation(() => undefined);
+    const cleanup = ownSignals();
+    try {
+      const code = await serveMain({
+        assertRuntime: true,
+        env: { MSTAR_HUB_STATE_DIR: stateDir(), MSTAR_DSH_HOME: "/managed" },
+        exit: (value) => exits.push(value),
+        ...runtimeSeams(calls, {
+          start: async (_state, _port, seams) => {
+            received = seams;
+            calls.push("start");
+            return fakeHub;
+          },
+        }),
+      });
+      expect(code).toBe(0);
+      expect(exits).toEqual([]);
+      expect(calls).toEqual(["resolveHome", "openHome", "install", "assert", "start"]);
+      expect(received?.runtime).toEqual({
+        executable: "/managed/runtime/bin.js",
+        dshHome: { path: "/managed", dev: 1, ino: 2 },
+      });
     } finally {
       cleanup();
     }

@@ -1,0 +1,413 @@
+/**
+ * The Hub-owned sign-in attempt. One console runtime per attempt is driven over the P15 trigger and
+ * `AccountUpdate` lines; dsh keeps the credential store, the expiry and its own attempt id, while the
+ * Hub keeps the caller's attempt id, cancellation escalation and reclaim of the child tree.
+ */
+import { assertDsh, guardedEnv, type DshTarget, type GuardReport } from "./dsh/guard.ts";
+import { collectHeadless, launchTree, type Collected, type TreeChild } from "./dsh/process.ts";
+import { containedDestinations, verifyHomePath, type HomeIdentity } from "./dsh/snapshot.ts";
+
+/** The Hub's reclaim backstop for one attempt; dsh's own `attemptTimeoutMs` expires at 600 000 ms. */
+export const SIGNIN_DEADLINE_MS = 660_000;
+/** How long a cancelled attempt may take to end before the Hub kills its tree. */
+export const SIGNIN_CANCEL_GRACE_MS = 5_000;
+
+const ATTEMPT_ID = /^[A-Za-z0-9_-]{8,64}$/;
+
+const PHASES = ["initializing", "waiting-browser", "exchanging", "committing", "succeeded", "cancelled", "expired", "failed"] as const;
+type Phase = (typeof PHASES)[number];
+
+const TERMINAL = ["succeeded", "cancelled", "expired", "failed"];
+const ERROR_CODES = ["no-response", "network", "protocol", "expired", "storage"];
+
+export type SigninStatus = "starting" | "awaiting_browser" | "cancelling" | "succeeded" | "cancelled" | "expired" | "failed";
+
+export type SigninReason =
+  | "ASSERT_FAILED"
+  | "LAUNCH_FAILED"
+  | "EXECUTABLE_MISSING"
+  | "HOME_CHANGED"
+  | "TIMEOUT"
+  | "BAD_FRAME"
+  | "BAD_OUTPUT"
+  | "ABNORMAL_EXIT"
+  | "DESCENDANTS_ALIVE"
+  | "STDIN_FAILED"
+  | "BROWSER_OPEN_FAILED";
+
+export type SigninErrorCode = "no-response" | "network" | "protocol" | "expired" | "storage";
+
+export interface SigninAttempt {
+  readonly attemptId: string;
+  readonly status: SigninStatus;
+  readonly authorizeUrl?: string;
+  readonly expiresAt?: number;
+  readonly errorCode?: SigninErrorCode;
+  readonly reason?: SigninReason;
+}
+
+/** The managed runtime `serveMain` hands over: the executable and the home it is confined to. */
+export interface SigninRuntime {
+  readonly executable: string;
+  readonly dshHome: HomeIdentity;
+}
+
+export interface SigninDeps extends SigninRuntime {
+  readonly assert?: typeof assertDsh;
+  readonly launch?: typeof launchTree;
+  /** Called with the `authorizeUrl` of the first `waiting-browser` update, once per attempt. */
+  readonly openUrl?: (url: string) => Promise<void>;
+  /** Timestamp seam; also bounds the cancel grace, so a test can make escalation immediate. */
+  readonly now?: () => number;
+  /** Test seam: production uses `SIGNIN_CANCEL_GRACE_MS`. */
+  readonly cancelGraceMs?: number;
+  readonly emit?: (attempt: SigninAttempt) => void;
+}
+
+export type SigninStart =
+  | { readonly ok: true; readonly attempt: SigninAttempt }
+  | {
+      readonly ok: false;
+      readonly code: "BAD_REQUEST" | "SIGNIN_BUSY" | "SHUTTING_DOWN";
+      readonly attempt?: SigninAttempt;
+    };
+
+export type SigninCancel =
+  | { readonly ok: true; readonly attempt: SigninAttempt }
+  | { readonly ok: false; readonly code: "BAD_REQUEST" | "SIGNIN_NOT_ACTIVE" | "SHUTTING_DOWN" };
+
+export interface SigninService {
+  start(attemptId: string): SigninStart;
+  cancel(attemptId: string): SigninCancel;
+  /** The latest attempt, terminal included, so a reloaded page can restore the card. */
+  current(): SigninAttempt | null;
+  stop(force?: boolean): Promise<void>;
+}
+
+/** One in-flight attempt: everything the run, a cancel and the shutdown share. */
+interface Active {
+  readonly attemptId: string;
+  readonly signal: AbortController;
+  done: Promise<void>;
+  child?: TreeChild;
+  dshId?: string;
+  phase?: Phase;
+  phaseIndex: number;
+  cancelled: boolean;
+  committing: boolean;
+  opened: boolean;
+  authorizeUrl?: string;
+  expiresAt?: number;
+  errorCode?: SigninErrorCode;
+  reason?: SigninReason;
+  buffer: string;
+  /** A protocol failure already decided the outcome; no further line may change it. */
+  frame?: SigninReason;
+  grace?: NodeJS.Timeout;
+}
+
+function statusFor(phase: Phase): SigninStatus {
+  if (phase === "initializing") return "starting";
+  if (phase === "waiting-browser" || phase === "exchanging" || phase === "committing") return "awaiting_browser";
+  return phase;
+}
+
+function same(left: SigninAttempt | null, right: SigninAttempt): boolean {
+  return (
+    left !== null &&
+    left.attemptId === right.attemptId &&
+    left.status === right.status &&
+    left.authorizeUrl === right.authorizeUrl &&
+    left.expiresAt === right.expiresAt &&
+    left.errorCode === right.errorCode &&
+    left.reason === right.reason
+  );
+}
+
+/** Writes one LF-terminated trigger frame; a child that already left rejects through its callback. */
+function writeFrame(child: TreeChild, text: string): Promise<void> {
+  const stdin = child.stdin;
+  if (stdin === null) return Promise.reject(new Error("SIGNIN: the child exposes no stdin"));
+  return new Promise((resolve, reject) => {
+    stdin.write(text, (error) => {
+      if (error === null || error === undefined) resolve();
+      else reject(error);
+    });
+  });
+}
+
+function errorCodeOf(error: unknown): unknown {
+  return error !== null && typeof error === "object" && "code" in error ? error.code : undefined;
+}
+
+export function createSigninService(deps: SigninDeps): SigninService {
+  const {
+    executable,
+    dshHome,
+    assert = assertDsh,
+    launch = launchTree,
+    openUrl = () => Promise.resolve(),
+    now = Date.now,
+    cancelGraceMs = SIGNIN_CANCEL_GRACE_MS,
+    emit,
+  } = deps;
+
+  let attempt: SigninAttempt | null = null;
+  let active: Active | undefined;
+  let stopped = false;
+
+  /** Emits only a changed attempt: the bus keeps order, so a duplicate frame is noise. */
+  const publish = (next: SigninAttempt): void => {
+    if (same(attempt, next)) return;
+    attempt = next;
+    emit?.(next);
+  };
+
+  const attemptOf = (a: Active, status: SigninStatus, reason: SigninReason | undefined): SigninAttempt => ({
+    attemptId: a.attemptId,
+    status,
+    ...(status === "awaiting_browser" && a.authorizeUrl !== undefined ? { authorizeUrl: a.authorizeUrl } : {}),
+    ...(a.expiresAt === undefined ? {} : { expiresAt: a.expiresAt }),
+    ...(status === "failed" && a.errorCode !== undefined ? { errorCode: a.errorCode } : {}),
+    ...(reason === undefined ? {} : { reason }),
+  });
+
+  /** A cancel must not be undone by an update that was already in flight when it was requested. */
+  const publishUpdate = (a: Active, status: SigninStatus): void => {
+    const settled = a.cancelled && !TERMINAL.includes(status) ? "cancelling" : status;
+    publish(attemptOf(a, settled, settled === "awaiting_browser" ? a.reason : undefined));
+  };
+
+  const badFrame = (a: Active): void => {
+    if (a.frame !== undefined) return;
+    a.frame = "BAD_FRAME";
+    a.signal.abort();
+  };
+
+  /** Escalates a cancel that the child did not answer: the launch signal kills the whole tree. */
+  const arm = (a: Active): void => {
+    if (a.grace !== undefined) return;
+    const until = now() + cancelGraceMs;
+    a.grace = setTimeout(() => a.signal.abort(), Math.max(0, until - now()));
+    a.grace.unref();
+  };
+
+  const readLine = (a: Active, line: string): void => {
+    if (a.frame !== undefined) return;
+    if (a.phase !== undefined && TERMINAL.includes(a.phase)) return;
+    let update: unknown;
+    try {
+      update = JSON.parse(line);
+    } catch {
+      return badFrame(a);
+    }
+    if (typeof update !== "object" || update === null) return badFrame(a);
+    const record = update as { type?: unknown; state?: { attempt?: unknown } | null };
+    if (record.type !== "snapshot" && record.type !== "credentials-changed") return badFrame(a);
+    const view = record.state?.attempt;
+    if (view === null || typeof view !== "object") return badFrame(a);
+    const { id, phase, authorizeUrl, expiresAt, errorCode } = view as Record<string, unknown>;
+    if (typeof id !== "string" || typeof phase !== "string") return badFrame(a);
+    if (a.dshId === undefined) a.dshId = id;
+    else if (a.dshId !== id) return badFrame(a);
+    const index = PHASES.indexOf(phase as Phase);
+    if (index === -1 || index < a.phaseIndex) return badFrame(a);
+    a.phaseIndex = index;
+    a.phase = phase as Phase;
+    a.committing = phase === "committing";
+    if (typeof authorizeUrl === "string") a.authorizeUrl = authorizeUrl;
+    if (typeof expiresAt === "number") a.expiresAt = expiresAt;
+    if (typeof errorCode === "string" && ERROR_CODES.includes(errorCode)) a.errorCode = errorCode as SigninErrorCode;
+    // A terminal update only records the outcome: the event follows the collection.
+    if (TERMINAL.includes(a.phase)) return;
+    if (a.phase === "waiting-browser" && a.authorizeUrl !== undefined && !a.opened) {
+      const url = a.authorizeUrl;
+      a.opened = true;
+      void openUrl(url).then(
+        () => publishUpdate(a, "awaiting_browser"),
+        () => {
+          a.reason = "BROWSER_OPEN_FAILED";
+          publishUpdate(a, "awaiting_browser");
+        },
+      );
+      return;
+    }
+    publishUpdate(a, statusFor(a.phase));
+  };
+
+  /** stdout is line-buffered; each complete line is parsed once, a split one is kept. */
+  const consume = (a: Active, text: string): void => {
+    a.buffer += text;
+    let index = a.buffer.indexOf("\n");
+    while (index !== -1) {
+      const line = a.buffer.slice(0, index);
+      a.buffer = a.buffer.slice(index + 1);
+      readLine(a, line);
+      index = a.buffer.indexOf("\n");
+    }
+  };
+
+  /** The resolved terminal mapping: dsh's last phase plus how the tree actually exited. */
+  const outcome = (a: Active, child: TreeChild, collected: Collected): SigninAttempt => {
+    if (a.frame !== undefined) return { attemptId: a.attemptId, status: "failed", reason: a.frame };
+    if (a.phase === "succeeded") {
+      const survivors = collected.descendantsBeforeReclaim !== "gone" ? collected.descendantsBeforeReclaim : collected.descendants;
+      if (survivors !== "gone") return { attemptId: a.attemptId, status: "failed", reason: "DESCENDANTS_ALIVE" };
+      const clean =
+        collected.exit.code === 0 &&
+        collected.exit.signal === null &&
+        !collected.aborted &&
+        !child.deadline.expired &&
+        collected.exitedObserved &&
+        !collected.forced;
+      return clean
+        ? { attemptId: a.attemptId, status: "succeeded" }
+        : { attemptId: a.attemptId, status: "failed", reason: "ABNORMAL_EXIT" };
+    }
+    if (a.phase === "cancelled" || a.phase === "expired") return { attemptId: a.attemptId, status: a.phase };
+    if (a.phase === "failed") {
+      return {
+        attemptId: a.attemptId,
+        status: "failed",
+        ...(a.errorCode === undefined ? {} : { errorCode: a.errorCode }),
+      };
+    }
+    if (child.deadline.expired) return { attemptId: a.attemptId, status: "failed", reason: "TIMEOUT" };
+    if (collected.aborted) return { attemptId: a.attemptId, status: "cancelled" };
+    return { attemptId: a.attemptId, status: "failed", reason: "BAD_OUTPUT" };
+  };
+
+  const run = async (a: Active): Promise<void> => {
+    try {
+      let report: GuardReport;
+      try {
+        report = await assert(
+          { executable, node: process.execPath, dshHome: dshHome.path } satisfies DshTarget,
+          { profiles: ["console"], signal: a.signal.signal },
+        );
+      } catch {
+        report = { ok: false, version: null, profiles: [], violations: [] };
+      }
+      // A cancel owns the verdict: the guard reports its own abort as a CANCELLED violation.
+      if (a.signal.signal.aborted) {
+        publish({ attemptId: a.attemptId, status: "cancelled" });
+        return;
+      }
+      if (!report.ok) {
+        publish({ attemptId: a.attemptId, status: "failed", reason: "ASSERT_FAILED" });
+        return;
+      }
+      try {
+        verifyHomePath(dshHome);
+        const contained = containedDestinations(dshHome.path, executable);
+        if (!contained.ok) throw new Error(contained.path);
+      } catch {
+        publish({ attemptId: a.attemptId, status: "failed", reason: "HOME_CHANGED" });
+        return;
+      }
+
+      let child: TreeChild;
+      try {
+        child = launch(process.execPath, [executable, "--profile", "factory-console"], {
+          env: guardedEnv(dshHome.path),
+          stdin: true,
+          deadlineMs: SIGNIN_DEADLINE_MS,
+          signal: a.signal.signal,
+        });
+      } catch (error) {
+        if (a.signal.signal.aborted) {
+          publish({ attemptId: a.attemptId, status: "cancelled" });
+          return;
+        }
+        publish({
+          attemptId: a.attemptId,
+          status: "failed",
+          reason: errorCodeOf(error) === "ENOENT" ? "EXECUTABLE_MISSING" : "LAUNCH_FAILED",
+        });
+        return;
+      }
+
+      a.child = child;
+      // The observer is attached before the trigger is written: no line of the first update is lost.
+      const collecting = collectHeadless(child, { onStdout: (text) => consume(a, text) });
+      try {
+        await writeFrame(child, "start\n");
+      } catch {
+        a.frame = "STDIN_FAILED";
+        child.terminate();
+      }
+      const collected = await collecting;
+      publish(outcome(a, child, collected));
+    } catch {
+      publish({ attemptId: a.attemptId, status: "failed", reason: a.child === undefined ? "LAUNCH_FAILED" : "BAD_OUTPUT" });
+    } finally {
+      clearTimeout(a.grace);
+      if (active === a) active = undefined;
+    }
+  };
+
+  const cancel = (attemptId: string): SigninCancel => {
+    if (stopped) return { ok: false, code: "SHUTTING_DOWN" };
+    if (!ATTEMPT_ID.test(attemptId)) return { ok: false, code: "BAD_REQUEST" };
+    const a = active;
+    if (a === undefined || a.attemptId !== attemptId) return { ok: false, code: "SIGNIN_NOT_ACTIVE" };
+    if (a.cancelled) return { ok: true, attempt: attempt ?? attemptOf(a, "cancelling", undefined) };
+    a.cancelled = true;
+    publishUpdate(a, "cancelling");
+    // Once dsh commits, the Hub stops escalating: the attempt ends as dsh decides.
+    if (a.committing) return { ok: true, attempt: attempt as SigninAttempt };
+    if (a.dshId === undefined || a.child === undefined) {
+      // No dsh attempt id yet: the guard or the pre-start launch owns the child, so abort it directly.
+      a.signal.abort();
+      return { ok: true, attempt: attempt as SigninAttempt };
+    }
+    void writeFrame(a.child, `cancel ${a.dshId}\n`).then(
+      () => arm(a),
+      () => a.signal.abort(),
+    );
+    return { ok: true, attempt: attempt as SigninAttempt };
+  };
+
+  return {
+    start(attemptId: string): SigninStart {
+      if (stopped) return { ok: false, code: "SHUTTING_DOWN" };
+      if (!ATTEMPT_ID.test(attemptId)) return { ok: false, code: "BAD_REQUEST" };
+      if (active !== undefined) {
+        return { ok: false, code: "SIGNIN_BUSY", ...(attempt === null ? {} : { attempt }) };
+      }
+      const a: Active = {
+        attemptId,
+        signal: new AbortController(),
+        done: Promise.resolve(),
+        phaseIndex: -1,
+        cancelled: false,
+        committing: false,
+        opened: false,
+        buffer: "",
+      };
+      active = a;
+      const initial: SigninAttempt = { attemptId, status: "starting" };
+      publish(initial);
+      a.done = run(a);
+      return { ok: true, attempt: initial };
+    },
+    cancel,
+    current: () => attempt,
+    async stop(force = false): Promise<void> {
+      const a = active;
+      if (a !== undefined) {
+        if (force) {
+          if (a.grace !== undefined) {
+            clearTimeout(a.grace);
+            delete a.grace;
+          }
+          a.signal.abort();
+        } else {
+          cancel(a.attemptId);
+        }
+      }
+      stopped = true;
+      if (a !== undefined) await a.done;
+    },
+  };
+}

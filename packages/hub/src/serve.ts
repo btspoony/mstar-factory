@@ -9,6 +9,7 @@ import { ensureInstalled, type InstallResult } from "./dsh/installer.ts";
 import { ManagedHomeError, openManagedHome, resolveManagedHome, type ManagedHome } from "./dsh/managed-home.ts";
 import { redact } from "./dsh/redact.ts";
 import { startServer, type ServerHandle } from "./server.ts";
+import { createSigninService, type SigninRuntime, type SigninService } from "./signin.ts";
 import { ensureStateDir, resolveStateDir } from "./state-dir.ts";
 import { createStore } from "./store.ts";
 import { generateToken, publishToken } from "./token.ts";
@@ -139,6 +140,8 @@ export interface RunningHub {
   readonly db: LeaseDb;
   readonly token: string;
   readonly port: number;
+  /** Absent under `pnpm dev`: without a managed runtime every sign-in command is unavailable. */
+  readonly signin?: SigninService;
 }
 
 /** One named startup cancellation: the reason never carries a path or a value from the step. */
@@ -157,6 +160,10 @@ export interface ListenerSeams {
   readonly generateToken?: typeof generateToken;
   readonly startServer?: typeof startServer;
   readonly publishToken?: typeof publishToken;
+  /** The managed runtime the sign-in bridge drives; `serveMain` hands it over after preflight. */
+  readonly runtime?: SigninRuntime;
+  /** Test seam for the service `runtime` builds; production is `createSigninService`. */
+  readonly createSignin?: (runtime: SigninRuntime) => SigninService;
 }
 
 /**
@@ -217,9 +224,12 @@ export async function startListener(
     throw new Error(`HUB_TOKEN_UNWRITABLE: ${reason(cause)}`);
   }
 
+  // Built here so the Hub owns one service per listener; it starts no process until asked.
+  const signin = seams?.runtime === undefined ? undefined : (seams.createSignin ?? createSigninService)(seams.runtime);
+
   // The state directory is what an operator needs to find; the token is read from the file.
   console.log(`hub: listening on http://127.0.0.1:${server.port} (state ${state.dir})`);
-  return { server, db, token, port: server.port };
+  return { server, db, token, port: server.port, ...(signin === undefined ? {} : { signin }) };
 }
 
 /** The startup seams: every real call unless a test replaces it. */
@@ -372,6 +382,9 @@ export async function serveMain(options: ServeOptions): Promise<number> {
     return fail(`hub: ${reason(cause)}`);
   }
 
+  // Absent under `pnpm dev`: the listener then builds no sign-in service.
+  let runtime: SigninRuntime | undefined;
+
   // 3–5: production only; `pnpm dev` skips them and needs no MSTAR_DSH_HOME.
   if (options.assertRuntime) {
     const resolved = (options.resolveHome ?? resolveManagedHome)(env.MSTAR_DSH_HOME, state.dir);
@@ -404,6 +417,8 @@ export async function serveMain(options: ServeOptions): Promise<number> {
     }
     // A usable runtime keeps its result; what its owners could not remove is still reported.
     reportResidue("cleanup", installed.cleanup);
+    // A snapshot, not the released descriptor: the listener builds sign-in from this identity.
+    runtime = { executable: installed.runtime.executable, dshHome: home.identity };
 
     // 5: a fresh isolated home per start, never the managed one. Cleanup finishes before any exit,
     // because production's `process.exit` would not come back through a `finally`.
@@ -432,7 +447,10 @@ export async function serveMain(options: ServeOptions): Promise<number> {
   // 6–8: the listener publishes its token only after the bind; `startListener` prints the ready line.
   let hub: RunningHub;
   try {
-    hub = await (options.start ?? startListener)(state, port, { signal: startup.signal });
+    hub = await (options.start ?? startListener)(state, port, {
+      signal: startup.signal,
+      ...(runtime === undefined ? {} : { runtime }),
+    });
   } catch (cause) {
     // A cancelled bind closed its own lease DB, listener and unpublished token before refusing.
     return cancelled() ? cancel() : fail(`hub: ${reason(cause)}`);
