@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { promisify } from "node:util";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { WebSocket } from "ws";
+import type { Factory } from "@mstar-factory/node";
 import { openLeaseDb, type LeaseDb } from "@mstar-factory/node/src/workspace/lease.js";
 import { createBus } from "./bus.js";
 import { startServer, type HubDeps, type ServerHandle } from "./server.js";
@@ -131,6 +132,9 @@ interface Frame {
     readonly type: string;
     readonly factory?: { readonly id: string };
     readonly cell?: { readonly factoryId: string; readonly id: string };
+    readonly attemptId?: string;
+    readonly status?: string;
+    readonly authorizeUrl?: string;
   };
 }
 
@@ -388,6 +392,42 @@ describe("hub websocket", () => {
     ]);
     expect(JSON.stringify(seen).includes(TEST_TOKEN)).toBe(false);
     socket.close();
+  });
+
+  it("delivers signin.attempt to the summary only, in emit order", async () => {
+    const bus = createBus();
+    const hub = await startHub({ bus });
+    const factory = await post(hub.base, "/factories", { name: "factory-1" });
+    const stage = await open(hub, `/ws/factories/${idOf(factory)}/stage`);
+    const summary = await open(hub, "/ws/hub/summary");
+    const stageFrames = framesOf(stage);
+    const summaryFrames = framesOf(summary);
+
+    bus.emit({ type: "signin.attempt", attemptId: "attempt-01", status: "starting" });
+    bus.emit({
+      type: "signin.attempt",
+      attemptId: "attempt-01",
+      status: "awaiting_browser",
+      authorizeUrl: "https://chat.deepseek.com/authorize",
+    });
+
+    const seen = await summaryFrames.take(2);
+    expect(seen.map((frame) => frame.event)).toEqual([
+      { type: "signin.attempt", attemptId: "attempt-01", status: "starting" },
+      {
+        type: "signin.attempt",
+        attemptId: "attempt-01",
+        status: "awaiting_browser",
+        authorizeUrl: "https://chat.deepseek.com/authorize",
+      },
+    ]);
+
+    // The stage's first frame follows them: a delay would have shown the sign-in events first.
+    bus.emit({ type: "factory.created", factory: factory as unknown as Factory });
+    await stageFrames.take(1);
+    expect(stageFrames.frames.map((frame) => frame.event.type)).toEqual(["factory.created"]);
+    stage.close();
+    summary.close();
   });
 
   it("delivers a stage only its own factory's events", async () => {
