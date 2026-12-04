@@ -257,34 +257,41 @@ impl SigninAttemptCell {
                 .is_some_and(|pending| pending.posting || pending.reconcile)
     }
 
-    /// Registers the request before the first await. It only names this start as
-    /// pending: a refusal later leaves the confirmed attempt intact, and a start
-    /// after admission never runs.
-    fn register_start(&self, attempt_id: &str, token: Option<&str>) -> Result<(), ShellError> {
-        if !attempt_id_valid(attempt_id) {
-            return Err(ShellError::new("BAD_REQUEST", "attempt id is malformed"));
-        }
-        required_token(token)?;
-        self.mark_pending(attempt_id)
+    /// The pending marker that still owns a request whose answer was lost. It is
+    /// left in place while the Hub is asked, so a shutdown admitted during the
+    /// reconciliation still sees ownership and waits for this flight.
+    fn ambiguous(&self) -> Option<String> {
+        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state
+            .pending
+            .as_ref()
+            .filter(|pending| pending.posting || pending.reconcile)
+            .map(|pending| pending.attempt_id.clone())
     }
 
-    /// Names this start as the one in flight. Single flight: a start already
-    /// registered, posting or reconciling owns the slot, and a second start is
-    /// refused before it can replace that marker or the confirmed attempt.
-    fn mark_pending(&self, attempt_id: &str) -> Result<(), ShellError> {
+    fn clear_pending(&self, attempt_id: &str) {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        if state.shutting_down {
-            return Err(shutdown_refused());
+        if state.pending.as_ref().is_some_and(|pending| pending.attempt_id == attempt_id) {
+            state.pending = None;
         }
-        if state.pending.is_some() {
-            return Err(start_in_flight());
-        }
-        state.pending = Some(PendingStart {
-            attempt_id: attempt_id.to_string(),
-            posting: false,
-            reconcile: false,
-        });
-        Ok(())
+    }
+
+    /// Keeps ownership when the Hub could not be asked: the next retry or the
+    /// shutdown reconciles it again.
+    fn keep_ambiguous(&self, attempt_id: &str) {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner).pending =
+            Some(PendingStart {
+                attempt_id: attempt_id.to_string(),
+                posting: false,
+                reconcile: true,
+            });
+    }
+
+    /// The attempt the Hub named becomes the confirmed one and the slot is clear.
+    fn record_attempt(&self, attempt_id: &str) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.attempt = Some(Attempt::Recorded(attempt_id.to_string()));
+        state.pending = None;
     }
 
     /// The admitted start's transition to an actual request, in one critical
@@ -298,23 +305,12 @@ impl SigninAttemptCell {
             }
             return Err(shutdown_refused());
         }
-        match state.pending.as_mut() {
-            // Its own registration: the request is now out.
-            Some(pending) if pending.attempt_id == attempt_id => {
-                pending.posting = true;
-                Ok(())
-            }
-            // Another start owns the slot; this one must not replace it.
-            Some(_) => Err(start_in_flight()),
-            None => {
-                state.pending = Some(PendingStart {
-                    attempt_id: attempt_id.to_string(),
-                    posting: true,
-                    reconcile: false,
-                });
-                Ok(())
-            }
-        }
+        state.pending = Some(PendingStart {
+            attempt_id: attempt_id.to_string(),
+            posting: true,
+            reconcile: false,
+        });
+        Ok(())
     }
 
     /// Settles a start's answer under one lock: the attempt the Hub named —
@@ -322,11 +318,6 @@ impl SigninAttemptCell {
     /// nothing was created drops only this start's marker; a lost answer keeps
     /// the request named for reconciliation.
     fn settle_start(&self, requested: &str, result: &Result<SigninStartResult, ShellError>) {
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        // Only this start's marker is settled; a concurrent start's is left alone.
-        if state.pending.as_ref().is_some_and(|pending| pending.attempt_id == requested) {
-            state.pending = None;
-        }
         match result {
             Ok(started) => {
                 let attempt_id = started
@@ -334,16 +325,15 @@ impl SigninAttemptCell {
                     .get("attemptId")
                     .and_then(serde_json::Value::as_str)
                     .unwrap_or(requested);
-                state.attempt = Some(Attempt::Recorded(attempt_id.to_string()));
+                self.record_attempt(attempt_id);
             }
-            Err(error) if start_proved_nothing(error) => {}
-            Err(_) => {
-                state.pending = Some(PendingStart {
-                    attempt_id: requested.to_string(),
-                    posting: false,
-                    reconcile: true,
-                })
+            Err(error) if start_proved_nothing(error) => {
+                let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+                if state.pending.as_ref().is_some_and(|pending| pending.attempt_id == requested) {
+                    state.pending = None;
+                }
             }
+            Err(_) => self.keep_ambiguous(requested),
         }
     }
 
@@ -378,25 +368,67 @@ impl SigninAttemptCell {
         state.pending = None;
     }
 
-    /// One start under the flight slot: a shutdown arriving mid-request waits
-    /// here, then cancels what the start recorded — including a busy Hub's
-    /// adopted attempt — before it closes or exits. A start queued behind another
-    /// transition re-checks the admission and never posts after it.
-    async fn start_with<F, Fut>(
+    /// One start under the flight slot. The flight serializes every actual start
+    /// and every shutdown, so a second start waits for the first instead of
+    /// overwriting it, and a start admitted during a shutdown never posts. A
+    /// request whose answer was lost is reconciled first: the Hub's active
+    /// attempt is adopted, a Hub with nothing active lets the retry proceed, and
+    /// an unanswerable Hub keeps the ownership for the next try.
+    async fn start_with<P, PF, S, SF>(
         &self,
         attempt_id: &str,
         token: Option<&str>,
-        post: F,
+        post: P,
+        active: S,
     ) -> Result<SigninStartResult, ShellError>
     where
-        F: FnOnce(serde_json::Value, String) -> Fut,
-        Fut: Future<Output = Result<(u16, String), ShellError>>,
+        P: FnOnce(serde_json::Value, String) -> PF,
+        PF: Future<Output = Result<(u16, String), ShellError>>,
+        S: FnOnce() -> SF,
+        SF: Future<Output = Result<Option<serde_json::Value>, ShellError>>,
     {
         let _flight = self.flight.lock().await;
+        if let Some(ambiguous) = self.ambiguous() {
+            match active().await {
+                Ok(Some(attempt)) => {
+                    let found = attempt
+                        .get("attemptId")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or(&ambiguous)
+                        .to_string();
+                    self.record_attempt(&found);
+                    return Ok(SigninStartResult {
+                        started: false,
+                        attempt,
+                    });
+                }
+                // Nothing is active: the lost request owns nothing after all.
+                Ok(None) => self.clear_pending(&ambiguous),
+                // The Hub cannot be asked: the marker stays for the next try.
+                Err(error) => return Err(error),
+            }
+        }
         self.begin_post(attempt_id)?;
         let result = signin_start_via(attempt_id, token, post).await;
         self.settle_start(attempt_id, &result);
         result
+    }
+
+    /// A start with no prior ambiguous request, for the tests that are not about
+    /// reconciliation.
+    #[cfg(test)]
+    async fn start<P, PF>(
+        &self,
+        attempt_id: &str,
+        token: Option<&str>,
+        post: P,
+    ) -> Result<SigninStartResult, ShellError>
+    where
+        P: FnOnce(serde_json::Value, String) -> PF,
+        PF: Future<Output = Result<(u16, String), ShellError>>,
+    {
+        self.start_with(attempt_id, token, post, || async { Ok(None) })
+            .await
     }
 
     #[cfg(test)]
@@ -429,10 +461,6 @@ impl Drop for ShutdownGuard<'_> {
 
 fn shutdown_refused() -> ShellError {
     ShellError::new("SIGNIN_UNAVAILABLE", "the app is shutting down")
-}
-
-fn start_in_flight() -> ShellError {
-    ShellError::new("SIGNIN_UNAVAILABLE", "another sign-in start is in flight")
 }
 
 /// Whether a start's refusal proves the Hub created nothing. Everything else —
@@ -618,15 +646,24 @@ pub async fn signin_start(
     cell: State<'_, TokenCell>,
     record: State<'_, Arc<SigninAttemptCell>>,
 ) -> Result<SigninStartResult, ShellError> {
+    // Argument checks before any await; the flight slot decides the rest, so a
+    // start queued behind another waits instead of overwriting it.
+    if !attempt_id_valid(&attempt_id) {
+        return Err(ShellError::new("BAD_REQUEST", "attempt id is malformed"));
+    }
     let token = current_token(&cell);
+    required_token(token.as_deref())?;
+    let status_token = token.clone();
     let record = Arc::clone(record.inner());
-    // Before the first await: from here a shutdown always has a cancellation
-    // target, and a start after admission never reaches the Hub.
-    record.register_start(&attempt_id, token.as_deref())?;
     record
-        .start_with(&attempt_id, token.as_deref(), |body, token| async move {
-            hub::post(hub::ORIGIN, "/signin", &body, hub::SIGNIN_TIMEOUT, Some(&token)).await
-        })
+        .start_with(
+            &attempt_id,
+            token.as_deref(),
+            |body, token| async move {
+                hub::post(hub::ORIGIN, "/signin", &body, hub::SIGNIN_TIMEOUT, Some(&token)).await
+            },
+            move || async move { active_attempt(status_token.as_deref()).await },
+        )
         .await
 }
 
@@ -660,15 +697,14 @@ pub async fn signin_status(cell: State<'_, TokenCell>) -> Result<serde_json::Val
 
 /// The attempt the Hub reports as active, for a shutdown reconciling a start
 /// whose answer never arrived.
-async fn active_attempt(token: Option<&str>) -> Result<Option<String>, ShellError> {
+async fn active_attempt(token: Option<&str>) -> Result<Option<serde_json::Value>, ShellError> {
     let token = required_token(token)?;
     let (status, body) = hub::get_signin(Some(token)).await?;
     let snapshot = status_result(status, &body)?;
-    Ok(snapshot
-        .get("attempt")
-        .and_then(|attempt| attempt.get("attemptId"))
-        .and_then(serde_json::Value::as_str)
-        .map(str::to_string))
+    Ok(match snapshot.get("attempt") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(attempt) => Some(attempt.clone()),
+    })
 }
 
 /// The whole shutdown: wait for the flight (a queued or in-transport start, or
@@ -682,7 +718,7 @@ where
     C: FnOnce(Vec<String>) -> CF,
     CF: Future<Output = Result<(), ShellError>>,
     S: FnOnce() -> SF,
-    SF: Future<Output = Result<Option<String>, ShellError>>,
+    SF: Future<Output = Result<Option<serde_json::Value>, ShellError>>,
 {
     let _flight = record.flight.lock().await;
     let Some(shutdown) = record.begin_cancel() else {
@@ -694,7 +730,17 @@ where
         // cancelled once, because either the request or the confirmed attempt
         // may be the live one.
         match active().await {
-            Ok(found) => targets.extend(found),
+            Ok(found) => {
+                // The Hub names the attempt that is actually active.
+                if let Some(attempt_id) = found.and_then(|attempt| {
+                    attempt
+                        .get("attemptId")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::to_string)
+                }) {
+                    targets.push(attempt_id);
+                }
+            }
             Err(_) => {
                 if let Some(attempt_id) = shutdown.confirmed {
                     targets.push(attempt_id);
@@ -727,7 +773,7 @@ async fn shutdown_within<C, CF, S, SF>(
     C: FnOnce(Vec<String>) -> CF,
     CF: Future<Output = Result<(), ShellError>>,
     S: FnOnce() -> SF,
-    SF: Future<Output = Result<Option<String>, ShellError>>,
+    SF: Future<Output = Result<Option<serde_json::Value>, ShellError>>,
 {
     let _done = ShutdownGuard(record);
     let _ = tokio::time::timeout(deadline, shutdown_with(record, cancel, active)).await;
@@ -1206,9 +1252,8 @@ mod tests {
     #[tokio::test]
     async fn a_busy_answer_owns_the_attempt_it_adopted() {
         let cell = SigninAttemptCell::default();
-        cell.register_start("attempt-1234", Some("token")).unwrap();
-        let started = cell
-            .start_with("attempt-1234", Some("token"), |_body, _token| async {
+                let started = cell
+            .start("attempt-1234", Some("token"), |_body, _token| async {
                 Ok((
                     202,
                     String::from(r#"{"attempt":{"attemptId":"attempt-1234","status":"starting"}}"#),
@@ -1222,9 +1267,8 @@ mod tests {
         assert!(taken.ambiguous.is_none());
         cell.finish_cancel();
 
-        cell.register_start("attempt-5678", Some("token")).unwrap();
-        let adopted = cell
-            .start_with("attempt-5678", Some("token"), |_body, _token| async {
+                let adopted = cell
+            .start("attempt-5678", Some("token"), |_body, _token| async {
                 Ok((
                     409,
                     String::from(
@@ -1424,7 +1468,7 @@ mod tests {
         let start = {
             let cell = Arc::clone(&cell);
             tokio::spawn(async move {
-                cell.start_with("attempt-1234", Some("token"), move |_body, _token| async move {
+                cell.start("attempt-1234", Some("token"), move |_body, _token| async move {
                     let _ = started_tx.send(());
                     let _ = parked.await;
                     // The Hub accepted and named the attempt it keeps active.
@@ -1504,17 +1548,15 @@ mod tests {
         };
         started.await.expect("the cancellation holds the flight");
 
-        // The start registers while the cancellation holds the flight, and the
-        // close is admitted while the start is still queued.
-        cell.register_start("attempt-1234", Some("token")).unwrap();
-        assert!(cell.admit_shutdown(), "the queued start is still a target");
+        // The close is admitted while the cancellation still holds the flight.
+        assert!(cell.admit_shutdown(), "the running cancellation holds the flight");
 
         let posted = Arc::new(Mutex::new(false));
         let start = {
             let cell = Arc::clone(&cell);
             let posted = Arc::clone(&posted);
             tokio::spawn(async move {
-                cell.start_with("attempt-1234", Some("token"), move |_body, _token| {
+                cell.start("attempt-1234", Some("token"), move |_body, _token| {
                     *posted.lock().unwrap_or_else(PoisonError::into_inner) = true;
                     async {
                         Ok((202, String::from(r#"{"attempt":{"attemptId":"attempt-1234"}}"#)))
@@ -1543,10 +1585,9 @@ mod tests {
     #[tokio::test]
     async fn a_lost_start_answer_is_reconciled_before_the_shutdown_cancels() {
         let reconciled = SigninAttemptCell::default();
-        reconciled.register_start("attempt-1234", Some("token")).unwrap();
-        assert_eq!(
+                assert_eq!(
             reconciled
-                .start_with("attempt-1234", Some("token"), |_body, _token| async {
+                .start("attempt-1234", Some("token"), |_body, _token| async {
                     Err(ShellError::new("HUB_UNREACHABLE", "the answer never arrived"))
                 })
                 .await
@@ -1563,17 +1604,16 @@ mod tests {
                 cancelled.extend(attempt_ids);
                 async { Ok(()) }
             },
-            || async { Ok(Some("attempt-9999".to_string())) },
+            || async { Ok(Some(serde_json::json!({ "attemptId": "attempt-9999" }))) },
         )
         .await;
         assert_eq!(cancelled, vec!["attempt-9999".to_string()], "the active attempt wins");
         assert!(!reconciled.busy());
 
         let fallback = SigninAttemptCell::default();
-        fallback.register_start("attempt-2345", Some("token")).unwrap();
-        assert_eq!(
+                assert_eq!(
             fallback
-                .start_with("attempt-2345", Some("token"), |_body, _token| async {
+                .start("attempt-2345", Some("token"), |_body, _token| async {
                     Err(ShellError::new("HUB_UNREACHABLE", "the answer never arrived"))
                 })
                 .await
@@ -1596,10 +1636,9 @@ mod tests {
         assert_eq!(cancelled, vec!["attempt-2345".to_string()], "the request is the fallback");
 
         let nothing = SigninAttemptCell::default();
-        nothing.register_start("attempt-3456", Some("token")).unwrap();
-        assert_eq!(
+                assert_eq!(
             nothing
-                .start_with("attempt-3456", Some("token"), |_body, _token| async {
+                .start("attempt-3456", Some("token"), |_body, _token| async {
                     Err(ShellError::new("SIGNIN_BAD_RESPONSE", "unreadable success"))
                 })
                 .await
@@ -1622,10 +1661,9 @@ mod tests {
         assert!(cancelled.is_empty(), "nothing active means nothing to cancel");
 
         let refused = SigninAttemptCell::default();
-        refused.register_start("attempt-4567", Some("token")).unwrap();
-        assert_eq!(
+                assert_eq!(
             refused
-                .start_with("attempt-4567", Some("token"), |_body, _token| async {
+                .start("attempt-4567", Some("token"), |_body, _token| async {
                     Ok((400, String::from(r#"{"error":{"code":"BAD_REQUEST"}}"#)))
                 })
                 .await
@@ -1684,9 +1722,8 @@ mod tests {
     #[tokio::test]
     async fn the_shutdown_deadline_covers_reconciliation_and_cancellation() {
         let cell = SigninAttemptCell::default();
-        cell.register_start("attempt-1234", Some("token")).unwrap();
-        assert_eq!(
-            cell.start_with("attempt-1234", Some("token"), |_body, _token| async {
+                assert_eq!(
+            cell.start("attempt-1234", Some("token"), |_body, _token| async {
                 Err(ShellError::new("HUB_UNREACHABLE", "the answer never arrived"))
             })
             .await
@@ -1709,7 +1746,7 @@ mod tests {
             },
             || async {
                 tokio::time::sleep(Duration::from_millis(40)).await;
-                Ok(Some("attempt-9999".to_string()))
+                Ok(Some(serde_json::json!({ "attemptId": "attempt-9999" })))
             },
         )
         .await;
@@ -1725,9 +1762,8 @@ mod tests {
     #[tokio::test]
     async fn a_refused_start_preserves_the_live_attempt_a_close_cancels() {
         let cell = SigninAttemptCell::default();
-        cell.register_start("attempt-aaaa", Some("token")).unwrap();
-        assert!(
-            cell.start_with("attempt-aaaa", Some("token"), |_body, _token| async {
+                assert!(
+            cell.start("attempt-aaaa", Some("token"), |_body, _token| async {
                 Ok((
                     202,
                     String::from(
@@ -1740,9 +1776,8 @@ mod tests {
             .started
         );
 
-        cell.register_start("attempt-bbbb", Some("token")).unwrap();
-        assert_eq!(
-            cell.start_with("attempt-bbbb", Some("token"), |_body, _token| async {
+                assert_eq!(
+            cell.start("attempt-bbbb", Some("token"), |_body, _token| async {
                 Ok((400, String::from(r#"{"error":{"code":"BAD_REQUEST"}}"#)))
             })
             .await
@@ -1778,10 +1813,9 @@ mod tests {
         // Admission inside the transport: the request is out, so the hook must
         // prevent and wait for the answer, which then stays owned.
         let cell = Arc::new(SigninAttemptCell::default());
-        cell.register_start("attempt-1234", Some("token")).unwrap();
-        let admitting = Arc::clone(&cell);
+                let admitting = Arc::clone(&cell);
         let started = cell
-            .start_with("attempt-1234", Some("token"), move |_body, _token| {
+            .start("attempt-1234", Some("token"), move |_body, _token| {
                 assert!(
                     admitting.admit_shutdown(),
                     "admission at the request boundary must observe the posting start"
@@ -1812,11 +1846,10 @@ mod tests {
 
         // Admission before the boundary: the request never goes out.
         let cell = SigninAttemptCell::default();
-        cell.register_start("attempt-2345", Some("token")).unwrap();
-        assert!(!cell.admit_shutdown(), "a registered start has not posted yet");
+                assert!(!cell.admit_shutdown(), "a registered start has not posted yet");
         let mut posted = false;
         let refused = cell
-            .start_with("attempt-2345", Some("token"), |_body, _token| {
+            .start("attempt-2345", Some("token"), |_body, _token| {
                 posted = true;
                 async {
                     Ok((202, String::from(r#"{"attempt":{"attemptId":"attempt-2345"}}"#)))
@@ -1852,14 +1885,13 @@ mod tests {
         );
 
         let cell = SigninAttemptCell::default();
-        cell.register_start("attempt-5678", Some("token")).unwrap();
-        cell.begin_post("attempt-5678").unwrap();
+                cell.begin_post("attempt-5678").unwrap();
         assert!(cell.admit_shutdown(), "a posting start is work to wait for");
         shutdown_within(
             &cell,
             Duration::from_millis(50),
             |_attempt_ids| async { std::future::pending::<Result<(), ShellError>>().await },
-            || async { std::future::pending::<Result<Option<String>, ShellError>>().await },
+            || async { std::future::pending::<Result<Option<serde_json::Value>, ShellError>>().await },
         )
         .await;
         assert!(
@@ -1868,19 +1900,18 @@ mod tests {
         );
     }
 
-    /// Single flight: a start whose request is already out owns the slot, so a
-    /// second start is refused without replacing it — and the shutdown still
-    /// waits for and cancels the first.
+    /// Two overlapping starts: the second waits on the flight instead of
+    /// overwriting the first, and a shutdown admitted meanwhile refuses it while
+    /// still cancelling A.
     #[tokio::test]
-    async fn a_second_start_is_refused_while_the_first_is_posting() {
+    async fn a_second_start_waits_and_never_destroys_the_first() {
         let cell = Arc::new(SigninAttemptCell::default());
         let (started_tx, started) = tokio::sync::oneshot::channel::<()>();
         let (release, parked) = tokio::sync::oneshot::channel::<()>();
         let first = {
             let cell = Arc::clone(&cell);
             tokio::spawn(async move {
-                cell.register_start("attempt-aaaa", Some("token")).unwrap();
-                cell.start_with("attempt-aaaa", Some("token"), move |_body, _token| async move {
+                cell.start("attempt-aaaa", Some("token"), move |_body, _token| async move {
                     let _ = started_tx.send(());
                     let _ = parked.await;
                     Ok((202, String::from(r#"{"attempt":{"attemptId":"attempt-aaaa"}}"#)))
@@ -1890,14 +1921,30 @@ mod tests {
         };
         started.await.expect("A's request is out");
 
-        // B is refused before it can replace A's marker or the confirmed attempt.
-        let refused = cell
-            .register_start("attempt-bbbb", Some("token"))
-            .expect_err("a second start is refused while the first is posting");
-        assert_eq!(refused.code, "SIGNIN_UNAVAILABLE");
+        // B waits for the flight: it cannot post or replace A's marker.
+        let b_posted = Arc::new(Mutex::new(false));
+        let second = {
+            let cell = Arc::clone(&cell);
+            let b_posted = Arc::clone(&b_posted);
+            tokio::spawn(async move {
+                cell.start("attempt-bbbb", Some("token"), move |_body, _token| {
+                    *b_posted.lock().unwrap_or_else(PoisonError::into_inner) = true;
+                    async {
+                        Ok((202, String::from(r#"{"attempt":{"attemptId":"attempt-bbbb"}}"#)))
+                    }
+                })
+                .await
+            })
+        };
+        tokio::task::yield_now().await;
+        assert!(
+            !*b_posted.lock().unwrap_or_else(PoisonError::into_inner),
+            "B waits instead of posting over A"
+        );
+        assert!(!second.is_finished(), "B is queued on the flight");
 
-        // The shutdown still sees A and waits for its answer.
-        assert!(cell.admit_shutdown(), "A's ownership survives B's refusal");
+        // A shutdown admitted while B waits still owns A, and B never posts.
+        assert!(cell.admit_shutdown(), "A owns the slot while B waits");
         let log: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
         let close = {
             let cell = Arc::clone(&cell);
@@ -1915,19 +1962,178 @@ mod tests {
                 .await;
             })
         };
-        tokio::task::yield_now().await;
-        assert!(
-            log.lock().unwrap_or_else(PoisonError::into_inner).is_empty(),
-            "the shutdown waits for A's answer"
-        );
 
         release.send(()).expect("A is still parked");
         assert!(first.await.unwrap().unwrap().started);
+        let refused = second.await.unwrap().expect_err("B never posts after admission");
+        assert_eq!(refused.code, "SIGNIN_UNAVAILABLE");
+        assert!(
+            !*b_posted.lock().unwrap_or_else(PoisonError::into_inner),
+            "B never reached the Hub"
+        );
         close.await.unwrap();
         assert_eq!(
             *log.lock().unwrap_or_else(PoisonError::into_inner),
             vec!["attempt-aaaa".to_string()],
             "A is the attempt the close cancels"
         );
+    }
+
+    /// A retry after a lost answer asks the Hub first: with nothing active the
+    /// new start proceeds, instead of being refused forever.
+    #[tokio::test]
+    async fn a_retry_proceeds_when_the_hub_reports_no_active_attempt() {
+        let cell = SigninAttemptCell::default();
+        let lost = cell
+            .start("attempt-aaaa", Some("token"), |_body, _token| async {
+                Err(ShellError::new("HUB_UNREACHABLE", "the answer never arrived"))
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(lost.code, "HUB_UNREACHABLE");
+        assert!(cell.busy(), "the lost request is still owned");
+
+        let mut asked = 0;
+        let retried = cell
+            .start_with(
+                "attempt-bbbb",
+                Some("token"),
+                |_body, _token| async {
+                    Ok((202, String::from(r#"{"attempt":{"attemptId":"attempt-bbbb"}}"#)))
+                },
+                || {
+                    asked += 1;
+                    async { Ok(None) }
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(asked, 1, "the lost request is reconciled before the retry");
+        assert!(retried.started, "nothing active at the Hub lets the retry run");
+        assert_eq!(retried.attempt["attemptId"], "attempt-bbbb");
+    }
+
+    /// A retry after a lost answer adopts the attempt the Hub still owns, and
+    /// sends no second request.
+    #[tokio::test]
+    async fn a_retry_adopts_the_attempt_the_hub_still_owns() {
+        let cell = SigninAttemptCell::default();
+        let _ = cell
+            .start("attempt-aaaa", Some("token"), |_body, _token| async {
+                Err(ShellError::new("HUB_UNREACHABLE", "the answer never arrived"))
+            })
+            .await;
+        let mut posted = false;
+        let adopted = cell
+            .start_with(
+                "attempt-bbbb",
+                Some("token"),
+                |_body, _token| {
+                    posted = true;
+                    async {
+                        Ok((202, String::from(r#"{"attempt":{"attemptId":"attempt-bbbb"}}"#)))
+                    }
+                },
+                || async {
+                    Ok(Some(serde_json::json!({
+                        "attemptId": "attempt-9999",
+                        "status": "awaiting_browser"
+                    })))
+                },
+            )
+            .await
+            .unwrap();
+        assert!(!posted, "no second request while the first attempt is active");
+        assert!(!adopted.started);
+        assert_eq!(adopted.attempt["attemptId"], "attempt-9999");
+        let taken = cell.begin_cancel().expect("the adopted attempt is owned");
+        assert_eq!(taken.confirmed, Some("attempt-9999".to_string()));
+        assert!(taken.ambiguous.is_none());
+        cell.finish_cancel();
+    }
+
+    /// An unanswerable Hub keeps the lost request owned for the next try, and a
+    /// later retry with the Hub reachable proceeds.
+    #[tokio::test]
+    async fn an_unanswerable_hub_keeps_the_lost_request_for_a_later_retry() {
+        let cell = SigninAttemptCell::default();
+        let _ = cell
+            .start("attempt-aaaa", Some("token"), |_body, _token| async {
+                Err(ShellError::new("HUB_UNREACHABLE", "the answer never arrived"))
+            })
+            .await;
+        let mut posted = false;
+        let refused = cell
+            .start_with(
+                "attempt-bbbb",
+                Some("token"),
+                |_body, _token| {
+                    posted = true;
+                    async {
+                        Ok((202, String::from(r#"{"attempt":{"attemptId":"attempt-bbbb"}}"#)))
+                    }
+                },
+                || async { Err(ShellError::new("HUB_UNREACHABLE", "status unavailable")) },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(refused.code, "HUB_UNREACHABLE");
+        assert!(!posted, "no request while the ownership is unresolved");
+        assert!(cell.busy(), "ownership is kept for the next try");
+
+        let retried = cell
+            .start_with(
+                "attempt-cccc",
+                Some("token"),
+                |_body, _token| async {
+                    Ok((202, String::from(r#"{"attempt":{"attemptId":"attempt-cccc"}}"#)))
+                },
+                || async { Ok(None) },
+            )
+            .await
+            .unwrap();
+        assert!(retried.started, "a later retry proceeds once the Hub answers");
+        assert_eq!(retried.attempt["attemptId"], "attempt-cccc");
+    }
+
+    /// A shutdown admitted while a retry is reconciling still sees the ownership:
+    /// it waits for the flight, and the retry posts nothing afterwards.
+    #[tokio::test]
+    async fn an_admission_during_reconciliation_keeps_the_ownership_visible() {
+        let cell = Arc::new(SigninAttemptCell::default());
+        let _ = cell
+            .start("attempt-aaaa", Some("token"), |_body, _token| async {
+                Err(ShellError::new("HUB_UNREACHABLE", "the answer never arrived"))
+            })
+            .await;
+        let (asked_tx, asked) = tokio::sync::oneshot::channel::<()>();
+        let (release, parked) = tokio::sync::oneshot::channel::<()>();
+        let retrying = Arc::clone(&cell);
+        let retry = tokio::spawn(async move {
+            retrying
+                .start_with(
+                    "attempt-bbbb",
+                    Some("token"),
+                    |_body, _token| async {
+                        Ok((202, String::from(r#"{"attempt":{"attemptId":"attempt-bbbb"}}"#)))
+                    },
+                    move || async move {
+                        let _ = asked_tx.send(());
+                        let _ = parked.await;
+                        Ok(None)
+                    },
+                )
+                .await
+        });
+        asked.await.expect("the retry is reconciling");
+        assert!(
+            cell.admit_shutdown(),
+            "the reconcile marker still owns the request"
+        );
+
+        release.send(()).expect("the reconciliation is still parked");
+        let refused = retry.await.unwrap().expect_err("no request after admission");
+        assert_eq!(refused.code, "SIGNIN_UNAVAILABLE");
+        assert!(!cell.busy(), "nothing is active and nothing was posted");
     }
 }
