@@ -187,64 +187,107 @@ pub async fn probe_env(cell: State<'_, TokenCell>) -> Result<serde_json::Value, 
 }
 
 /// The attempt a successful `signin_start` returned — the one it started, or
-/// the active one a busy Hub named — and the transitions a shutdown must see.
+/// the active one a busy Hub named — plus the shutdown admission and the state a
+/// close/exit must see. One lock over one state: a decision can never read it on
+/// both sides of a transition.
 #[derive(Default)]
 pub struct SigninAttemptCell {
     state: Mutex<SigninState>,
-    /// One transition at a time: a shutdown waits for an in-flight start (so the
-    /// attempt the Hub just minted can still be cancelled) and for a running
-    /// cancellation, and never exits under either.
+    /// One sign-in transition at a time: a queued start, a start in transport
+    /// and a shutdown cancellation never run together.
     flight: tokio::sync::Mutex<()>,
 }
 
 #[derive(Default)]
 struct SigninState {
-    /// The attempt a shutdown would cancel: `Recorded` between a start's answer
-    /// and the close hook, `Cancelling` while a flight owns it, so no reader can
-    /// observe the gap between taking the attempt and counting the flight.
+    /// Set by the first close/exit hook; queued and new starts stop on it.
+    shutting_down: bool,
+    /// What a shutdown would cancel: `Recorded` while a start is queued or in
+    /// transport and after its answer, `Cancelling` while a flight owns it.
     attempt: Option<Attempt>,
-    /// Starts between their request and their answer: the Hub may already hold
-    /// an attempt this process has not been told about yet.
-    pending: usize,
 }
 
-#[derive(Debug, PartialEq)]
 enum Attempt {
-    Recorded(String),
+    /// `reconcile` marks a start whose answer never arrived: the Hub may have
+    /// created or adopted another attempt, so a shutdown asks `/signin` first.
+    Recorded { attempt_id: String, reconcile: bool },
     Cancelling,
 }
 
 impl SigninAttemptCell {
-    /// Recorded, starting or being cancelled: the hook must prevent the close or
-    /// exit and route through `cancel_within` either way. One lock over the one
-    /// state, so a hook can never read the decision on both sides of a
-    /// transition.
-    pub fn busy(&self) -> bool {
-        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        state.pending > 0 || state.attempt.is_some()
-    }
-
-    fn begin_start(&self) {
-        self.state.lock().unwrap_or_else(PoisonError::into_inner).pending += 1;
-    }
-
-    fn finish_start(&self, attempt_id: Option<&str>) {
+    /// Admits one close/exit: the first hook marks the cell shutting down, so a
+    /// queued or new start never runs, and reports whether it has an attempt to
+    /// wait for. Every later hook — a Cmd-Q during the flight, and the
+    /// `CloseRequested` this hook's own `close` raises once the flight has
+    /// cleared the state — reads the same state under the same lock.
+    pub fn admit_shutdown(&self) -> bool {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(attempt_id) = attempt_id {
-            state.attempt = Some(Attempt::Recorded(attempt_id.to_string()));
-        }
-        state.pending -= 1;
+        state.shutting_down = true;
+        state.attempt.is_some()
     }
 
-    /// Takes the attempt for one flight in a single critical section: the record
-    /// becomes `Cancelling` before anything can look, so a shutdown decision is
-    /// either before the flight (still recorded) or inside it (still taken).
-    fn begin_cancel(&self) -> Option<String> {
+    /// Registers the request's attempt before the first await: from here a
+    /// shutdown always has a cancellation target, and a start that arrives after
+    /// admission never runs. The id is validated first so nothing registers a
+    /// malformed request.
+    fn register_start(&self, attempt_id: &str, token: Option<&str>) -> Result<(), ShellError> {
+        if !attempt_id_valid(attempt_id) {
+            return Err(ShellError::new("BAD_REQUEST", "attempt id is malformed"));
+        }
+        required_token(token)?;
+        self.claim_flight(attempt_id)
+    }
+
+    /// After the flight is acquired: refuse when the shutdown was admitted while
+    /// this start was queued — no request may follow admission — and otherwise
+    /// keep the request's attempt registered for the shutdown.
+    fn claim_flight(&self, attempt_id: &str) -> Result<(), ShellError> {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if state.shutting_down {
+            return Err(ShellError::new("SIGNIN_UNAVAILABLE", "the app is shutting down"));
+        }
+        state.attempt = Some(Attempt::Recorded {
+            attempt_id: attempt_id.to_string(),
+            reconcile: true,
+        });
+        Ok(())
+    }
+
+    /// Settles a start's answer: the attempt the Hub named — minted or adopted —
+    /// becomes the target; a refusal that proves nothing was created clears it;
+    /// anything else keeps the requested id, marked for reconciliation.
+    fn settle_start(&self, requested: &str, result: &Result<SigninStartResult, ShellError>) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        match result {
+            Ok(started) => {
+                let attempt_id = started
+                    .attempt
+                    .get("attemptId")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or(requested);
+                state.attempt = Some(Attempt::Recorded {
+                    attempt_id: attempt_id.to_string(),
+                    reconcile: false,
+                });
+            }
+            Err(error) if start_proved_nothing(error) => state.attempt = None,
+            Err(_) => {
+                state.attempt = Some(Attempt::Recorded {
+                    attempt_id: requested.to_string(),
+                    reconcile: true,
+                })
+            }
+        }
+    }
+
+    /// Takes the target for one shutdown flight, marking it before it leaves the
+    /// state, so no decision can observe the gap between the take and the flight.
+    fn begin_cancel(&self) -> Option<(String, bool)> {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         match state.attempt.take()? {
-            Attempt::Recorded(attempt_id) => {
+            Attempt::Recorded { attempt_id, reconcile } => {
                 state.attempt = Some(Attempt::Cancelling);
-                Some(attempt_id)
+                Some((attempt_id, reconcile))
             }
             // The flight slot is free here, so a stale marker belongs to no live
             // flight: drop it rather than leaving the cell un-exitable.
@@ -258,7 +301,8 @@ impl SigninAttemptCell {
 
     /// One start under the flight slot: a shutdown arriving mid-request waits
     /// here, then cancels what the start recorded — including a busy Hub's
-    /// adopted attempt — before it closes or exits.
+    /// adopted attempt — before it closes or exits. A start queued behind another
+    /// transition re-checks the admission and never posts after it.
     async fn start_with<F, Fut>(
         &self,
         attempt_id: &str,
@@ -270,50 +314,36 @@ impl SigninAttemptCell {
         Fut: Future<Output = Result<(u16, String), ShellError>>,
     {
         let _flight = self.flight.lock().await;
-        let mut start = StartFlight::begin(self);
+        self.claim_flight(attempt_id)?;
         let result = signin_start_via(attempt_id, token, post).await;
-        start.settle(result.as_ref().ok());
+        self.settle_start(attempt_id, &result);
         result
     }
 
     #[cfg(test)]
     fn record(&self, attempt_id: &str) {
         self.state.lock().unwrap_or_else(PoisonError::into_inner).attempt =
-            Some(Attempt::Recorded(attempt_id.to_string()));
+            Some(Attempt::Recorded {
+                attempt_id: attempt_id.to_string(),
+                reconcile: false,
+            });
+    }
+
+    #[cfg(test)]
+    fn busy(&self) -> bool {
+        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.attempt.is_some()
     }
 }
 
-/// One start in flight. It holds the cell's flight slot so a shutdown waits for
-/// the answer, and it releases the pending count on drop: a command future the
-/// webview left behind must not keep the app from exiting.
-struct StartFlight<'a> {
-    cell: &'a SigninAttemptCell,
-    settled: bool,
-}
-
-impl<'a> StartFlight<'a> {
-    fn begin(cell: &'a SigninAttemptCell) -> Self {
-        cell.begin_start();
-        Self { cell, settled: false }
-    }
-
-    /// Records the attempt the Hub named — started or adopted — and closes the
-    /// flight; `None` means the start failed and records nothing.
-    fn settle(&mut self, result: Option<&SigninStartResult>) {
-        let attempt_id = result
-            .and_then(|result| result.attempt.get("attemptId"))
-            .and_then(serde_json::Value::as_str);
-        self.cell.finish_start(attempt_id);
-        self.settled = true;
-    }
-}
-
-impl Drop for StartFlight<'_> {
-    fn drop(&mut self) {
-        if !self.settled {
-            self.cell.finish_start(None);
-        }
-    }
+/// Whether a start's refusal proves the Hub created nothing. Everything else —
+/// a lost answer, an unreadable success — keeps the request as the target for a
+/// shutdown to reconcile through `/signin`.
+fn start_proved_nothing(error: &ShellError) -> bool {
+    matches!(
+        error.code.as_str(),
+        "BAD_REQUEST" | "SIGNIN_UNAVAILABLE" | "HUB_TOKEN_UNCONFIGURED"
+    )
 }
 
 /// `signin_start`'s answer: `started: true` for the id the page minted,
@@ -490,8 +520,11 @@ pub async fn signin_start(
     record: State<'_, Arc<SigninAttemptCell>>,
 ) -> Result<SigninStartResult, ShellError> {
     let token = current_token(&cell);
+    let record = Arc::clone(record.inner());
+    // Before the first await: from here a shutdown always has a cancellation
+    // target, and a start after admission never reaches the Hub.
+    record.register_start(&attempt_id, token.as_deref())?;
     record
-        .inner()
         .start_with(&attempt_id, token.as_deref(), |body, token| async move {
             hub::post(hub::ORIGIN, "/signin", &body, hub::SIGNIN_TIMEOUT, Some(&token)).await
         })
@@ -526,30 +559,79 @@ pub async fn signin_status(cell: State<'_, TokenCell>) -> Result<serde_json::Val
     status_result(status, &body)
 }
 
-/// Sends the recorded attempt's cancellation, bounded by `timeout`, and forgets
-/// it either way: a refused, unreachable or stalled Hub still closes the window,
-/// and dsh's own expiry plus the Hub's deadline are the backstop. Waiting on
-/// `flight` here is what makes a shutdown wait for an in-flight start (so the
-/// attempt it records is still cancelled) and for another cancellation (so a
-/// Cmd-Q never exits under a close's, or sends a second one).
-async fn cancel_within<F, Fut>(record: &SigninAttemptCell, timeout: Duration, cancel: F)
+/// The attempt the Hub reports as active, for a shutdown reconciling a start
+/// whose answer never arrived.
+async fn active_attempt(token: Option<&str>) -> Result<Option<String>, ShellError> {
+    let token = required_token(token)?;
+    let (status, body) = hub::get_signin(Some(token)).await?;
+    let snapshot = status_result(status, &body)?;
+    Ok(snapshot
+        .get("attempt")
+        .and_then(|attempt| attempt.get("attemptId"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_string))
+}
+
+/// The whole shutdown: wait for the flight (a queued or in-transport start, or
+/// another shutdown), ask `/signin` when a start's answer was lost, cancel the
+/// attempt that is active — or the request itself when the Hub cannot be asked —
+/// and clear the state. A refused, unreachable or stalled Hub still closes the
+/// window, and dsh's own expiry plus the Hub's deadline are the backstop.
+async fn shutdown_with<C, CF, S, SF>(record: &SigninAttemptCell, cancel: C, active: S)
 where
-    F: FnOnce(String) -> Fut,
-    Fut: Future<Output = Result<(), ShellError>>,
+    C: FnOnce(String) -> CF,
+    CF: Future<Output = Result<(), ShellError>>,
+    S: FnOnce() -> SF,
+    SF: Future<Output = Result<Option<String>, ShellError>>,
 {
     let _flight = record.flight.lock().await;
-    let Some(attempt_id) = record.begin_cancel() else {
+    let Some((requested, reconcile)) = record.begin_cancel() else {
         return;
     };
-    let _ = tokio::time::timeout(timeout, cancel(attempt_id)).await;
+    let target = if reconcile {
+        // The Hub's snapshot is the truth; the request is the fallback when it
+        // cannot be read, and there is nothing to cancel when it names none.
+        match active().await {
+            Ok(found) => found,
+            Err(_) => Some(requested),
+        }
+    } else {
+        Some(requested)
+    };
+    if let Some(attempt_id) = target {
+        let _ = cancel(attempt_id).await;
+    }
     record.finish_cancel();
+}
+
+/// One deadline for the whole sequence: flight acquisition, waiting for a start,
+/// reconciliation, cancellation and the state clear never restart it.
+async fn shutdown_within<C, CF, S, SF>(
+    record: &SigninAttemptCell,
+    deadline: Duration,
+    cancel: C,
+    active: S,
+) where
+    C: FnOnce(String) -> CF,
+    CF: Future<Output = Result<(), ShellError>>,
+    S: FnOnce() -> SF,
+    SF: Future<Output = Result<Option<String>, ShellError>>,
+{
+    let _ = tokio::time::timeout(deadline, shutdown_with(record, cancel, active)).await;
 }
 
 /// The window-close and exit hooks' whole body.
 pub async fn cancel_recorded(record: &SigninAttemptCell, token: Option<String>) {
-    cancel_within(record, hub::SIGNIN_TIMEOUT, move |attempt_id| async move {
-        cancel_attempt(&attempt_id, token.as_deref()).await.map(|_| ())
-    })
+    let cancel_token = token.clone();
+    let status_token = token;
+    shutdown_within(
+        record,
+        hub::SIGNIN_TIMEOUT,
+        move |attempt_id| async move {
+            cancel_attempt(&attempt_id, cancel_token.as_deref()).await.map(|_| ())
+        },
+        move || async move { active_attempt(status_token.as_deref()).await },
+    )
     .await;
 }
 
@@ -1004,19 +1086,43 @@ mod tests {
         );
     }
 
-    /// The close and exit hooks cancel exactly the attempt `signin_start`
-    /// recorded — the started one or the adopted one.
-    #[test]
-    fn the_close_hook_records_the_started_or_adopted_attempt() {
+    /// A start's answer owns exactly the attempt the Hub named: the minted id,
+    /// or the different id a busy Hub adopts.
+    #[tokio::test]
+    async fn a_busy_answer_owns_the_attempt_it_adopted() {
         let cell = SigninAttemptCell::default();
-        cell.begin_start();
-        cell.finish_start(Some("started-1234"));
-        assert_eq!(cell.begin_cancel(), Some("started-1234".to_string()));
+        cell.register_start("attempt-1234", Some("token")).unwrap();
+        let started = cell
+            .start_with("attempt-1234", Some("token"), |_body, _token| async {
+                Ok((
+                    202,
+                    String::from(r#"{"attempt":{"attemptId":"attempt-1234","status":"starting"}}"#),
+                ))
+            })
+            .await
+            .unwrap();
+        assert!(started.started);
+        assert_eq!(cell.begin_cancel(), Some(("attempt-1234".to_string(), false)));
         cell.finish_cancel();
 
-        cell.begin_start();
-        cell.finish_start(Some("adopted-5678"));
-        assert_eq!(cell.begin_cancel(), Some("adopted-5678".to_string()));
+        cell.register_start("attempt-5678", Some("token")).unwrap();
+        let adopted = cell
+            .start_with("attempt-5678", Some("token"), |_body, _token| async {
+                Ok((
+                    409,
+                    String::from(
+                        r#"{"error":{"code":"SIGNIN_BUSY","details":{"attempt":{"attemptId":"attempt-9999","status":"awaiting_browser"}}}}"#,
+                    ),
+                ))
+            })
+            .await
+            .unwrap();
+        assert!(!adopted.started);
+        assert_eq!(
+            cell.begin_cancel(),
+            Some(("attempt-9999".to_string(), false)),
+            "the adopted id replaces the requested one and needs no reconciliation"
+        );
         cell.finish_cancel();
         assert!(!cell.busy());
     }
@@ -1029,47 +1135,64 @@ mod tests {
         record.record("attempt-1234");
 
         let mut sent = Vec::new();
-        cancel_within(&record, Duration::from_secs(1), |attempt_id| {
-            sent.push(attempt_id);
-            async { Ok(()) }
-        })
+        shutdown_within(
+            &record,
+            Duration::from_secs(1),
+            |attempt_id| {
+                sent.push(attempt_id);
+                async { Ok(()) }
+            },
+            || async { Ok(None) },
+        )
         .await;
         assert_eq!(sent, vec!["attempt-1234".to_string()]);
         assert!(!record.busy(), "the record is cleared before the close");
 
-        cancel_within(&record, Duration::from_secs(1), |attempt_id| {
-            sent.push(attempt_id);
-            async { Ok(()) }
-        })
+        shutdown_within(
+            &record,
+            Duration::from_secs(1),
+            |attempt_id| {
+                sent.push(attempt_id);
+                async { Ok(()) }
+            },
+            || async { Ok(None) },
+        )
         .await;
         assert_eq!(sent, vec!["attempt-1234".to_string()], "one cancel per recorded attempt");
     }
 
-    /// A refused, unreachable or stalled cancel still forgets the record: the
-    /// window closes either way, and dsh's own expiry is the backstop.
+    /// A refused, unreachable or stalled shutdown still closes: the record is
+    /// cleared on a refusal, and a stalled transport is cut by the deadline.
     #[tokio::test]
     async fn an_unreachable_or_stalled_cancel_still_closes() {
         let record = SigninAttemptCell::default();
         record.record("attempt-1234");
-        cancel_within(&record, Duration::from_secs(1), |_attempt_id| async {
-            Err(ShellError::new("HUB_UNREACHABLE", "Hub unreachable: connection refused"))
-        })
+        shutdown_within(
+            &record,
+            Duration::from_secs(1),
+            |_attempt_id| async {
+                Err(ShellError::new("HUB_UNREACHABLE", "Hub unreachable: connection refused"))
+            },
+            || async { Ok(None) },
+        )
         .await;
         assert!(!record.busy(), "an unreachable Hub still clears the record");
 
         record.record("attempt-5678");
         let started = Instant::now();
-        cancel_within(&record, Duration::from_millis(50), |_attempt_id| async {
-            std::future::pending::<Result<(), ShellError>>().await
-        })
+        shutdown_within(
+            &record,
+            Duration::from_millis(50),
+            |_attempt_id| async { std::future::pending::<Result<(), ShellError>>().await },
+            || async { Ok(None) },
+        )
         .await;
         assert!(started.elapsed() < Duration::from_secs(1), "the wait is bounded");
-        assert!(!record.busy(), "an expired wait still clears the record");
     }
 
     /// A Cmd-Q while the close hook is cancelling must not exit under the
     /// flight: the exit waits for it, sends no second cancellation, and runs
-    /// only after the record is cleared.
+    /// only after the attempt is cleared.
     #[tokio::test]
     async fn an_exit_during_a_close_cancellation_waits_for_it() {
         let cell = Arc::new(SigninAttemptCell::default());
@@ -1082,19 +1205,24 @@ mod tests {
             let cell = Arc::clone(&cell);
             let log = Arc::clone(&log);
             tokio::spawn(async move {
-                cancel_within(&cell, Duration::from_secs(1), |_attempt_id| async move {
-                    log.lock().unwrap_or_else(PoisonError::into_inner).push("close-cancel");
-                    let _ = started_tx.send(());
-                    let _ = parked.await;
-                    log.lock().unwrap_or_else(PoisonError::into_inner).push("close-cancel-end");
-                    Ok(())
-                })
+                shutdown_within(
+                    &cell,
+                    Duration::from_secs(1),
+                    |_attempt_id| async move {
+                        log.lock().unwrap_or_else(PoisonError::into_inner).push("close-cancel");
+                        let _ = started_tx.send(());
+                        let _ = parked.await;
+                        log.lock().unwrap_or_else(PoisonError::into_inner).push("close-cancel-end");
+                        Ok(())
+                    },
+                    || async { Ok(None) },
+                )
                 .await;
             })
         };
         started.await.expect("the close flight reaches its transport");
         assert!(
-            cell.busy(),
+            cell.admit_shutdown(),
             "an in-flight cancellation still prevents the exit from passing through"
         );
 
@@ -1103,13 +1231,18 @@ mod tests {
             let log = Arc::clone(&log);
             tokio::spawn(async move {
                 let transport_log = Arc::clone(&log);
-                cancel_within(&cell, Duration::from_secs(1), move |_attempt_id| async move {
-                    transport_log
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .push("exit-cancel");
-                    Ok(())
-                })
+                shutdown_within(
+                    &cell,
+                    Duration::from_secs(1),
+                    move |_attempt_id| async move {
+                        transport_log
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .push("exit-cancel");
+                        Ok(())
+                    },
+                    || async { Ok(None) },
+                )
                 .await;
                 log.lock().unwrap_or_else(PoisonError::into_inner).push("exit");
             })
@@ -1125,7 +1258,8 @@ mod tests {
             vec!["close-cancel", "close-cancel-end", "exit"],
             "one cancellation, and the exit only after it finished"
         );
-        assert!(!cell.busy(), "the record is cleared before the exit runs");
+        assert!(!cell.busy(), "the attempt is cleared before the exit runs");
+        assert!(!cell.admit_shutdown(), "the cleared state lets the hook's own exit pass");
     }
 
     /// The hook's decision and the cancellation's transition are one state: the
@@ -1136,14 +1270,13 @@ mod tests {
     fn a_shutdown_decision_cannot_slip_into_a_cancellation_transition() {
         let cell = Arc::new(SigninAttemptCell::default());
         cell.record("attempt-1234");
-        assert!(cell.busy(), "a recorded attempt prevents the shutdown");
 
         // Hold the one state exactly as the transition does; the other hook's
         // decision now blocks on that lock instead of reading a second field.
         let mut state = cell.state.lock().unwrap_or_else(PoisonError::into_inner);
         let decision = {
             let cell = Arc::clone(&cell);
-            std::thread::spawn(move || cell.busy())
+            std::thread::spawn(move || cell.admit_shutdown())
         };
         // The transition, in one critical section: the attempt leaves the record
         // and joins the flight before any decision can look.
@@ -1151,14 +1284,14 @@ mod tests {
         state.attempt = Some(Attempt::Cancelling);
         drop(state);
 
-        assert_eq!(taken, Some(Attempt::Recorded("attempt-1234".to_string())));
+        assert!(taken.is_some());
         assert!(
             decision.join().unwrap(),
             "a decision inside the transition still prevents the shutdown"
         );
-        assert!(cell.busy(), "the flight owns the attempt until it finishes");
+        assert!(cell.admit_shutdown(), "the flight owns the attempt until it finishes");
         cell.finish_cancel();
-        assert!(!cell.busy(), "only the end of the flight makes the cell idle");
+        assert!(!cell.admit_shutdown(), "only the end of the flight makes the cell idle");
     }
 
     /// A close or exit that lands while a start is unanswered must still cancel
@@ -1188,16 +1321,22 @@ mod tests {
         };
         started.await.expect("the start reaches its transport");
         assert!(cell.busy(), "an unanswered start is not idle");
+        assert!(cell.admit_shutdown(), "the start registers its attempt before the answer");
 
         let log: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
         let close = {
             let cell = Arc::clone(&cell);
             let log = Arc::clone(&log);
             tokio::spawn(async move {
-                cancel_within(&cell, Duration::from_secs(1), move |attempt_id| async move {
-                    log.lock().unwrap_or_else(PoisonError::into_inner).push(attempt_id);
-                    Ok(())
-                })
+                shutdown_within(
+                    &cell,
+                    Duration::from_secs(1),
+                    move |attempt_id| async move {
+                        log.lock().unwrap_or_else(PoisonError::into_inner).push(attempt_id);
+                        Ok(())
+                    },
+                    || async { Ok(None) },
+                )
                 .await;
             })
         };
@@ -1218,5 +1357,247 @@ mod tests {
             "the adopted attempt is cancelled before the exit"
         );
         assert!(!cell.busy());
+    }
+
+    /// A start queued behind another transition re-checks the admission after
+    /// acquiring the flight: no POST may follow a close or exit.
+    #[tokio::test]
+    async fn a_queued_start_never_posts_after_shutdown_admission() {
+        let cell = Arc::new(SigninAttemptCell::default());
+        cell.record("attempt-0001");
+        let (started_tx, started) = tokio::sync::oneshot::channel::<()>();
+        let (release, parked) = tokio::sync::oneshot::channel::<()>();
+        let blocker = {
+            let cell = Arc::clone(&cell);
+            tokio::spawn(async move {
+                shutdown_within(
+                    &cell,
+                    Duration::from_secs(1),
+                    move |_attempt_id| async move {
+                        let _ = started_tx.send(());
+                        let _ = parked.await;
+                        Ok(())
+                    },
+                    || async { Ok(None) },
+                )
+                .await;
+            })
+        };
+        started.await.expect("the cancellation holds the flight");
+
+        // The start registers while the cancellation holds the flight, and the
+        // close is admitted while the start is still queued.
+        cell.register_start("attempt-1234", Some("token")).unwrap();
+        assert!(cell.admit_shutdown(), "the queued start is still a target");
+
+        let posted = Arc::new(Mutex::new(false));
+        let start = {
+            let cell = Arc::clone(&cell);
+            let posted = Arc::clone(&posted);
+            tokio::spawn(async move {
+                cell.start_with("attempt-1234", Some("token"), move |_body, _token| {
+                    *posted.lock().unwrap_or_else(PoisonError::into_inner) = true;
+                    async {
+                        Ok((202, String::from(r#"{"attempt":{"attemptId":"attempt-1234"}}"#)))
+                    }
+                })
+                .await
+            })
+        };
+        tokio::task::yield_now().await;
+        assert!(!*posted.lock().unwrap_or_else(PoisonError::into_inner), "no POST while queued");
+
+        release.send(()).expect("the cancellation is still parked");
+        blocker.await.unwrap();
+        let refused = start.await.unwrap().expect_err("the queued start is refused");
+        assert_eq!(refused.code, "SIGNIN_UNAVAILABLE");
+        assert!(
+            !*posted.lock().unwrap_or_else(PoisonError::into_inner),
+            "no POST after shutdown admission"
+        );
+    }
+
+    /// A start whose answer never arrived keeps the request as the target, and
+    /// the shutdown asks `/signin` before cancelling: the active attempt wins,
+    /// the request is the fallback when the Hub cannot be asked, and a Hub with
+    /// nothing active cancels nothing. A refusal that created nothing clears it.
+    #[tokio::test]
+    async fn a_lost_start_answer_is_reconciled_before_the_shutdown_cancels() {
+        let reconciled = SigninAttemptCell::default();
+        reconciled.register_start("attempt-1234", Some("token")).unwrap();
+        assert_eq!(
+            reconciled
+                .start_with("attempt-1234", Some("token"), |_body, _token| async {
+                    Err(ShellError::new("HUB_UNREACHABLE", "the answer never arrived"))
+                })
+                .await
+                .unwrap_err()
+                .code,
+            "HUB_UNREACHABLE"
+        );
+        assert!(reconciled.admit_shutdown(), "the lost request is still a target");
+        let mut cancelled = Vec::new();
+        shutdown_within(
+            &reconciled,
+            Duration::from_secs(1),
+            |attempt_id| {
+                cancelled.push(attempt_id);
+                async { Ok(()) }
+            },
+            || async { Ok(Some("attempt-9999".to_string())) },
+        )
+        .await;
+        assert_eq!(cancelled, vec!["attempt-9999".to_string()], "the active attempt wins");
+        assert!(!reconciled.busy());
+
+        let fallback = SigninAttemptCell::default();
+        fallback.register_start("attempt-2345", Some("token")).unwrap();
+        assert_eq!(
+            fallback
+                .start_with("attempt-2345", Some("token"), |_body, _token| async {
+                    Err(ShellError::new("HUB_UNREACHABLE", "the answer never arrived"))
+                })
+                .await
+                .unwrap_err()
+                .code,
+            "HUB_UNREACHABLE"
+        );
+        assert!(fallback.admit_shutdown());
+        let mut cancelled = Vec::new();
+        shutdown_within(
+            &fallback,
+            Duration::from_secs(1),
+            |attempt_id| {
+                cancelled.push(attempt_id);
+                async { Ok(()) }
+            },
+            || async { Err(ShellError::new("HUB_UNREACHABLE", "status unavailable")) },
+        )
+        .await;
+        assert_eq!(cancelled, vec!["attempt-2345".to_string()], "the request is the fallback");
+
+        let nothing = SigninAttemptCell::default();
+        nothing.register_start("attempt-3456", Some("token")).unwrap();
+        assert_eq!(
+            nothing
+                .start_with("attempt-3456", Some("token"), |_body, _token| async {
+                    Err(ShellError::new("SIGNIN_BAD_RESPONSE", "unreadable success"))
+                })
+                .await
+                .unwrap_err()
+                .code,
+            "SIGNIN_BAD_RESPONSE"
+        );
+        assert!(nothing.admit_shutdown());
+        let mut cancelled = Vec::new();
+        shutdown_within(
+            &nothing,
+            Duration::from_secs(1),
+            |attempt_id| {
+                cancelled.push(attempt_id);
+                async { Ok(()) }
+            },
+            || async { Ok(None) },
+        )
+        .await;
+        assert!(cancelled.is_empty(), "nothing active means nothing to cancel");
+
+        let refused = SigninAttemptCell::default();
+        refused.register_start("attempt-4567", Some("token")).unwrap();
+        assert_eq!(
+            refused
+                .start_with("attempt-4567", Some("token"), |_body, _token| async {
+                    Ok((400, String::from(r#"{"error":{"code":"BAD_REQUEST"}}"#)))
+                })
+                .await
+                .unwrap_err()
+                .code,
+            "BAD_REQUEST"
+        );
+        assert!(!refused.admit_shutdown(), "a request the Hub refused created nothing");
+    }
+
+    /// A flight another hook still holds cannot extend the shutdown: the single
+    /// deadline bounds the wait for it, and the waiting shutdown sends nothing.
+    #[tokio::test]
+    async fn a_locked_flight_cannot_extend_the_shutdown_past_its_deadline() {
+        let cell = Arc::new(SigninAttemptCell::default());
+        cell.record("attempt-0001");
+        let (started_tx, started) = tokio::sync::oneshot::channel::<()>();
+        let (_release, parked) = tokio::sync::oneshot::channel::<()>();
+        let blocker = {
+            let cell = Arc::clone(&cell);
+            tokio::spawn(async move {
+                shutdown_within(
+                    &cell,
+                    Duration::from_secs(30),
+                    move |_attempt_id| async move {
+                        let _ = started_tx.send(());
+                        let _ = parked.await;
+                        Ok(())
+                    },
+                    || async { Ok(None) },
+                )
+                .await;
+            })
+        };
+        started.await.expect("the other shutdown holds the flight");
+
+        let mut cancelled = false;
+        let started = Instant::now();
+        shutdown_within(
+            &cell,
+            Duration::from_millis(60),
+            |_attempt_id| {
+                cancelled = true;
+                async { Ok(()) }
+            },
+            || async { Ok(None) },
+        )
+        .await;
+        assert!(started.elapsed() < Duration::from_secs(1), "the deadline bounds the wait");
+        assert!(!cancelled, "the waiting shutdown sends nothing");
+        drop(blocker);
+    }
+
+    /// One deadline covers reconciliation *and* cancellation: a stalled cancel
+    /// is cut by the same budget instead of getting a fresh one.
+    #[tokio::test]
+    async fn the_shutdown_deadline_covers_reconciliation_and_cancellation() {
+        let cell = SigninAttemptCell::default();
+        cell.register_start("attempt-1234", Some("token")).unwrap();
+        assert_eq!(
+            cell.start_with("attempt-1234", Some("token"), |_body, _token| async {
+                Err(ShellError::new("HUB_UNREACHABLE", "the answer never arrived"))
+            })
+            .await
+            .unwrap_err()
+            .code,
+            "HUB_UNREACHABLE"
+        );
+        assert!(cell.admit_shutdown());
+
+        let finished = Arc::new(Mutex::new(false));
+        let flag = Arc::clone(&finished);
+        let started = Instant::now();
+        shutdown_within(
+            &cell,
+            Duration::from_millis(60),
+            move |_attempt_id| async move {
+                tokio::time::sleep(Duration::from_millis(40)).await;
+                *flag.lock().unwrap_or_else(PoisonError::into_inner) = true;
+                Ok(())
+            },
+            || async {
+                tokio::time::sleep(Duration::from_millis(40)).await;
+                Ok(Some("attempt-9999".to_string()))
+            },
+        )
+        .await;
+        assert!(
+            !*finished.lock().unwrap_or_else(PoisonError::into_inner),
+            "the cancellation shares the reconciliation's deadline, not a fresh one"
+        );
+        assert!(started.elapsed() < Duration::from_secs(1));
     }
 }

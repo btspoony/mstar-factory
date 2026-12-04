@@ -42,16 +42,17 @@ pub fn run() {
             commands::signin_cancel,
             commands::signin_status
         ])
-        // Closing the window cancels the recorded sign-in attempt while the
-        // process is still alive. The record's flight is single, so the
-        // `CloseRequested` this hook's own `close` raises passes straight
-        // through; an unreachable Hub or an expired wait closes anyway.
+        // Closing the window admits the shutdown and cancels the recorded
+        // sign-in attempt while the process is still alive; the admission stops
+        // queued and new starts. The `CloseRequested` this hook's own `close`
+        // raises afterwards finds the attempt cleared and passes straight
+        // through; an unreachable Hub or an expired deadline closes anyway.
         .on_window_event(|window, event| {
             let WindowEvent::CloseRequested { api, .. } = event else {
                 return;
             };
             let record = window.state::<Arc<commands::SigninAttemptCell>>();
-            if !record.busy() {
+            if !record.admit_shutdown() {
                 return;
             }
             api.prevent_close();
@@ -65,15 +66,16 @@ pub fn run() {
         })
         .build(tauri::generate_context!())
         .expect("error while building tauri application")
-        // The same cancellation guards an exit that never closed the window
-        // first, then exits with this application's status. A Cmd-Q during a
-        // close's cancellation waits on that flight instead of exiting under it.
+        // The same admission guards an exit that never closed the window first,
+        // then exits with this application's status. A Cmd-Q during a close's
+        // cancellation waits on that flight instead of exiting under it, and the
+        // whole shutdown shares one deadline.
         .run(|app, event| {
             let RunEvent::ExitRequested { api, .. } = event else {
                 return;
             };
             let record = app.state::<Arc<commands::SigninAttemptCell>>();
-            if !record.busy() {
+            if !record.admit_shutdown() {
                 return;
             }
             api.prevent_exit();
