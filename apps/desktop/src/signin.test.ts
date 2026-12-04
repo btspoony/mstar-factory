@@ -25,6 +25,7 @@ const awaiting: SigninState = {
 
 describe("reduceSignin", () => {
   it("maps every signin.attempt status one to one", () => {
+    const base: SigninState = { status: "starting", attemptId: "a-1" };
     for (const status of [
       "starting",
       "awaiting_browser",
@@ -34,7 +35,7 @@ describe("reduceSignin", () => {
       "expired",
       "failed",
     ] as const) {
-      const next = reduceSignin(awaiting, attemptEvent({ status }));
+      const next = reduceSignin(base, attemptEvent({ status }));
       expect(next.status).toBe(status);
       expect(next.status === "idle" ? null : next.attemptId).toBe("a-1");
     }
@@ -94,6 +95,16 @@ describe("reduceSignin", () => {
     expect(reduceSignin(settled, attemptEvent({ status: "starting" }))).toBe(settled);
     expect(reduceSignin(settled, attemptEvent({ status: "awaiting_browser" }))).toBe(settled);
     expect(reduceSignin(settled, attemptEvent({ status: "cancelling" }))).toBe(settled);
+  });
+
+  it("never regresses a non-terminal status to a lower-ranked one", () => {
+    expect(reduceSignin(awaiting, attemptEvent({ status: "starting" }))).toBe(awaiting);
+    const cancelling: SigninState = { status: "cancelling", attemptId: "a-1" };
+    expect(reduceSignin(cancelling, attemptEvent({ status: "starting" }))).toBe(cancelling);
+    expect(reduceSignin(cancelling, attemptEvent({ status: "awaiting_browser" }))).toBe(cancelling);
+    // The same rank repaints: the Hub re-emits awaiting_browser with a reason.
+    const repainted = reduceSignin(awaiting, attemptEvent({ status: "awaiting_browser", reason: "BROWSER_OPEN_FAILED" }));
+    expect(repainted).toEqual({ status: "awaiting_browser", attemptId: "a-1", reason: "BROWSER_OPEN_FAILED" });
   });
 });
 
@@ -288,6 +299,29 @@ describe("createSigninCard", () => {
     });
   });
 
+  it("drops a busy adoption once any event touched the card after the request", async () => {
+    const h = harness();
+    const started = h.card.start();
+    const attemptId = h.attemptIdOf("signin_start");
+    h.card.onFrame({ type: "signin.attempt", attemptId, status: "awaiting_browser" });
+    h.settle("signin_start", {
+      started: false,
+      attempt: { attemptId: "busy-1", status: "awaiting_browser" },
+    });
+    await started;
+    expect(h.card.state()).toEqual({ status: "awaiting_browser", attemptId });
+  });
+
+  it("drops a delayed start failure once an event settled the attempt", async () => {
+    const h = harness();
+    const started = h.card.start();
+    const attemptId = h.attemptIdOf("signin_start");
+    h.card.onFrame({ type: "signin.attempt", attemptId, status: "succeeded" });
+    h.pending.splice(0, 1)[0]!.reject({ code: "HUB_UNREACHABLE", message: "late refusal" });
+    await expect(started).resolves.toBeNull();
+    expect(h.card.state()).toEqual({ status: "succeeded", attemptId });
+  });
+
   it("a signin_start refusal returns the shell error and repaints idle", async () => {
     const h = harness();
     const started = h.card.start();
@@ -337,6 +371,59 @@ describe("createSigninCard", () => {
     await second;
     expect(h.card.state()).toEqual({ status: "idle" });
     expect(h.renders).toEqual([]);
+  });
+
+  it("a null snapshot after a disconnect resets a live card to idle", async () => {
+    const h = harness();
+    const started = h.card.start();
+    const attemptId = h.attemptIdOf("signin_start");
+    h.settle("signin_start", startedOk(attemptId));
+    await started;
+    const reconciling = h.card.reconcile();
+    h.settle("signin_status", { available: true, attempt: null });
+    await reconciling;
+    expect(h.card.state()).toEqual({ status: "idle" });
+  });
+
+  it("a different-attempt snapshot authoritatively replaces the card after a disconnect", async () => {
+    const h = harness();
+    const started = h.card.start();
+    const attemptId = h.attemptIdOf("signin_start");
+    h.settle("signin_start", startedOk(attemptId));
+    await started;
+    h.card.onFrame({ type: "signin.attempt", attemptId, status: "awaiting_browser" });
+    const reconciling = h.card.reconcile();
+    h.settle("signin_status", {
+      available: true,
+      attempt: { attemptId: "a-other", status: "succeeded" },
+    });
+    await reconciling;
+    expect(h.card.state()).toEqual({ status: "succeeded", attemptId: "a-other" });
+  });
+
+  it("a same-attempt starting snapshot never regresses an awaiting_browser card", async () => {
+    const h = harness();
+    const started = h.card.start();
+    const attemptId = h.attemptIdOf("signin_start");
+    h.settle("signin_start", startedOk(attemptId));
+    await started;
+    h.card.onFrame({
+      type: "signin.attempt",
+      attemptId,
+      status: "awaiting_browser",
+      authorizeUrl: "https://accounts.example.com/authorize?x=1",
+    });
+    const reconciling = h.card.reconcile();
+    h.settle("signin_status", {
+      available: true,
+      attempt: { attemptId, status: "starting" },
+    });
+    await reconciling;
+    expect(h.card.state()).toEqual({
+      status: "awaiting_browser",
+      attemptId,
+      authorizeUrl: "https://accounts.example.com/authorize?x=1",
+    });
   });
 
   it("after disposal no frame, response or reconciliation mutates state or repaints", async () => {

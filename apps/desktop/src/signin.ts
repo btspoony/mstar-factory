@@ -32,15 +32,31 @@ const TERMINAL: Record<SigninStatus, boolean> = {
 };
 
 /**
+ * The Hub's emit order within one attempt: `starting` → `awaiting_browser` →
+ * `cancelling` → a terminal. A lower-ranked update is always older, whether it
+ * rode a frame or a delayed command response.
+ */
+const RANK: Record<SigninStatus, number> = {
+  starting: 0,
+  awaiting_browser: 1,
+  cancelling: 2,
+  succeeded: 3,
+  cancelled: 3,
+  expired: 3,
+  failed: 3,
+};
+
+/**
  * One `signin.attempt` frame reduced onto the card. The status maps one to one
- * and `authorizeUrl`/`reason`/`errorCode` are copied when present. Stale rules:
- * an event whose `attemptId` differs from the state's is ignored, and from
+ * and `authorizeUrl`/`reason`/`errorCode` are copied when present. Ordering
+ * rules: an event whose `attemptId` differs from the state's is ignored; from
  * `idle` only a non-terminal event is adopted, so a late terminal from an
- * earlier attempt never repaints the card. A non-terminal update for the
- * attempt the state already settled as terminal is ignored too, so a delayed
- * `signin_start`/`signin_cancel` response can never undo a terminal the stream
- * already painted. Every other event — including `hub.disconnected` — returns
- * the state unchanged.
+ * earlier attempt never repaints the card; and for the same attempt a
+ * lower-ranked status never replaces a higher-ranked one, so neither a late
+ * frame nor a delayed `signin_start`/`signin_cancel` response can regress the
+ * card (`starting` never replaces `awaiting_browser` or `cancelling`, nothing
+ * non-terminal replaces a terminal). Every other event — including
+ * `hub.disconnected` — returns the state unchanged.
  */
 export function reduceSignin(state: SigninState, event: SigninEvent): SigninState {
   if (event.type !== "signin.attempt") return state;
@@ -49,7 +65,7 @@ export function reduceSignin(state: SigninState, event: SigninEvent): SigninStat
     if (TERMINAL[event.status]) return state;
   } else if (event.attemptId !== state.attemptId) {
     return state;
-  } else if (TERMINAL[state.status] && !TERMINAL[event.status]) {
+  } else if (RANK[event.status] < RANK[state.status]) {
     return state;
   }
   return {
@@ -143,17 +159,20 @@ export interface SigninCard {
 
 /**
  * The account card's wiring around the pure reducer. Every mutation — a frame,
- * a command response or a reconciliation — passes the same stale-aware
- * reduction, so a delayed response can neither undo a terminal the stream
- * painted nor overwrite a newer attempt; and every mutation is gated on the
- * flow's live/disposed boundary first.
+ * a command response or a reconciliation — bumps a local revision, and every
+ * invoke captures the revision it started from: a response that lands after
+ * any intervening event or user action is dropped, so it can neither undo a
+ * terminal the stream painted nor overwrite a newer attempt. Every mutation is
+ * gated on the flow's live/disposed boundary first.
  */
 export function createSigninCard(deps: SigninCardDeps): SigninCard {
   let state: SigninState = { status: "idle" };
+  let revision = 0;
 
   const apply = (next: SigninState): void => {
     if (next === state) return;
     state = next;
+    revision += 1;
     deps.render(state);
   };
 
@@ -168,19 +187,21 @@ export function createSigninCard(deps: SigninCardDeps): SigninCard {
     // the id it belongs to.
     const attemptId = crypto.randomUUID();
     apply({ status: "starting", attemptId });
+    const request = revision;
     try {
       const result = (await deps.invoke("signin_start", { attemptId })) as SigninStartResult;
-      if (!deps.isLive()) return null;
+      // Any intervening event or user action supersedes this response.
+      if (!deps.isLive() || revision !== request) return null;
       if (result.started) {
         applyAttempt(result.attempt);
       } else {
-        // A busy Hub named the active attempt: that id is authoritative, so it
-        // is adopted rather than reduced against the minted one.
+        // A busy Hub named the active attempt: adopted only because the card
+        // is untouched since the request — the id is authoritative.
         apply(attemptState(result.attempt));
       }
       return null;
     } catch (error) {
-      if (!deps.isLive()) return null;
+      if (!deps.isLive() || revision !== request) return null;
       apply({ status: "idle" });
       return toShellError(error);
     }
@@ -189,9 +210,13 @@ export function createSigninCard(deps: SigninCardDeps): SigninCard {
   const cancel = async (): Promise<void> => {
     if (!deps.isLive() || state.status === "idle") return;
     const attemptId = state.attemptId;
+    // A user action: supersedes every in-flight response, including its own
+    // predecessors'.
+    revision += 1;
+    const request = revision;
     try {
       const attempt = (await deps.invoke("signin_cancel", { attemptId })) as SigninAttempt;
-      if (!deps.isLive()) return;
+      if (!deps.isLive() || revision !== request) return;
       applyAttempt(attempt);
     } catch {
       // The Hub reconciles through the next signin.attempt frame or refresh.
@@ -200,15 +225,23 @@ export function createSigninCard(deps: SigninCardDeps): SigninCard {
 
   const reconcile = async (): Promise<void> => {
     if (!deps.isLive()) return;
+    const snapshot = revision;
     try {
       const { attempt } = (await deps.invoke("signin_status")) as SigninStatusResult;
-      if (!deps.isLive() || attempt === null) return;
-      if (state.status === "idle") {
-        // An explicit restore, not a stream event: the last attempt repaints
-        // even when it is terminal — unless a user action moved the card on.
-        apply(attemptState(attempt));
-      } else {
+      // An intervening event or user action supersedes the snapshot.
+      if (!deps.isLive() || revision !== snapshot) return;
+      if (attempt === null) {
+        // Authoritative: the Hub has no attempt, so neither does the card.
+        if (state.status !== "idle") apply({ status: "idle" });
+        return;
+      }
+      if (state.status !== "idle" && attempt.attemptId === state.attemptId) {
+        // Same attempt: the rank-ordered reduction refuses a lower-ranked
+        // older snapshot over the newer state.
         applyAttempt(attempt);
+      } else {
+        // Authoritative: a different attempt (or none shown yet) replaces the card.
+        apply(attemptState(attempt));
       }
     } catch {
       // No Hub yet: the card keeps its current copy.
