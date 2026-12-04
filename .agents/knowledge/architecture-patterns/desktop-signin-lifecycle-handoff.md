@@ -34,7 +34,7 @@ The desktop sign-in card combines four independent ordering domains: the start/c
 - Keep attempt ownership separate from render revision. A revision rejects stale repaint payloads; it does not decide which request owns a Cancel or which attempt is active.
 - Model a start as requested/pending until its reply confirms the started or adopted attempt. Bind early Cancel intent to that start request. Only the owning request may settle the intent, and it must target the confirmed attempt id.
 - Coalesce repeated Cancel for the attempt whose transport is already in flight. Retain one deferred target for the current confirmed attempt; a stale target must not block a successor's first Cancel.
-- Treat subscription readiness as part of restore. A successful subscribe invoke means the native command accepted the work, not that the WebSocket is attached. Refresh must wait for a live generation before taking the restore snapshot.
+- Treat subscription attachment as a precondition, not a guarantee. `subscribe_hub_events` returns only after the native command attached the socket; a failed, dropped or timed-out handshake retires that generation and refuses. The stream can still end between that answer and the snapshot, so refresh must also require a live generation before it restores.
 - Scope restore flights and event buffers to the subscription generation. Replacing or ending a generation invalidates the old flight; its HTTP reply and buffered events must not drain into the replacement.
 - Buffer live events received while a status snapshot is in flight, then flush them exactly once through normal attempt routing on every live exit, including fenced and revision-superseded snapshots.
 - Fence refresh while a manual start is unresolved. A null or older snapshot must not erase provisional start state; reconcile again after settlement without blocking the unrelated environment probe.
@@ -43,7 +43,7 @@ The desktop sign-in card combines four independent ordering domains: the start/c
 
 ## Why This Matters
 
-The Hub retains the latest terminal attempt in status snapshots and does not replay events missed before subscription attachment. The card therefore cannot infer activity from a non-null snapshot, infer readiness from invoke completion, or infer ownership from revision equality. Explicit ownership and generation boundaries are what make retry, cancellation and reload deterministic.
+The Hub retains the latest terminal attempt in status snapshots and does not replay events missed before subscription attachment. The card therefore cannot infer activity from a non-null snapshot, treat one successful subscribe answer as a live stream for the rest of the refresh, or infer ownership from revision equality. Explicit ownership and generation boundaries are what make retry, cancellation and reload deterministic.
 
 ## When to Apply
 
@@ -58,10 +58,10 @@ The Hub retains the latest terminal attempt in status snapshots and does not rep
 ### Before
 
 ```ts
-// Revision equality is treated as request ownership, and any non-null status is active.
-if (revision !== snapshotRevision) return;
+// A non-null status is treated as active, and one subscribe answer is trusted
+// for the rest of the refresh.
 if (snapshot.attempt) return busy(snapshot.attempt);
-await subscribe(); // invoke completion is treated as attachment
+await subscribe();
 const snapshot = await status();
 apply(snapshot);
 ```
@@ -76,8 +76,11 @@ if (flight?.attemptId === current.attemptId) {
   await settleCancelIntent(flight, current.attemptId);
 }
 
-// Restore belongs to one live generation.
-const generation = await subscribeReady();
+// subscribe_hub_events resolves after attachment (or refuses), but the stream
+// can end before the snapshot: restore only while that generation is live.
+await subscribe();
+const generation = flow.liveGeneration();
+if (generation === null) return; // ended meanwhile; the next refresh retries
 const restore = beginRestore(generation);
 const snapshot = await status();
 if (restore.isCurrent(generation)) applySnapshot(snapshot);
