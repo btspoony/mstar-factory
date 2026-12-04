@@ -77,6 +77,17 @@ describe("hubStatus", () => {
       tone: "error",
     });
   });
+
+  it("shows a local refusal as a diagnostic, never as a Hub event", () => {
+    expect(hubStatus(true, online, null, null, "STALE_PAGE_EPOCH")).toEqual({
+      label: "在线 127.0.0.1:4270 · 诊断 STALE_PAGE_EPOCH",
+      tone: "ok",
+    });
+    expect(hubStatus(true, online, null, "factory.created", "STALE_PAGE_EPOCH")).toEqual({
+      label: "在线 127.0.0.1:4270 · 最近事件 factory.created · 诊断 STALE_PAGE_EPOCH",
+      tone: "ok",
+    });
+  });
 });
 
 describe("probeRows", () => {
@@ -199,6 +210,7 @@ describe("createRefreshFlow", () => {
       ping: PingOutcome;
       tokenError: ShellError | null;
       lastEvent: string | null;
+      diagnostic: string | null;
     }>;
     subscribeCount(): number;
     unsubscribeCount(): number;
@@ -219,7 +231,7 @@ describe("createRefreshFlow", () => {
     readonly tokenGate?: Promise<void>;
     readonly pingGate?: Promise<void>;
     readonly subscribeGate?: Promise<void>;
-    readonly subscribeError?: ShellError;
+    readonly subscribeError?: ShellError | (() => ShellError | undefined);
     readonly unsubscribeGate?: Promise<void>;
     readonly unsubscribeError?: ShellError;
     readonly registry?: FakeRegistry;
@@ -324,9 +336,13 @@ describe("createRefreshFlow", () => {
                 `subscription epoch ${carrying} is stale; the page is at epoch ${epoch}`,
               );
             }
-            if (options.subscribeError !== undefined) {
+            const failure =
+              typeof options.subscribeError === "function"
+                ? options.subscribeError()
+                : options.subscribeError;
+            if (failure !== undefined) {
               await options.subscribeGate;
-              throw options.subscribeError;
+              throw failure;
             }
             // The command allocates its generation before the IPC reply lands.
             const generation = registry.subscribe();
@@ -349,8 +365,8 @@ describe("createRefreshFlow", () => {
         channels.push(onFrame);
         return "channel";
       },
-      showStatus: (configured, ping, tokenError, lastEvent) => {
-        statuses.push({ configured, ping, tokenError, lastEvent });
+      showStatus: (configured, ping, tokenError, lastEvent, diagnostic) => {
+        statuses.push({ configured, ping, tokenError, lastEvent, diagnostic });
       },
       showPanel: (panel) => {
         panels.push(panel);
@@ -525,11 +541,34 @@ describe("createRefreshFlow", () => {
     expect(h.state().live).toBeNull();
     expect(reconciled, "no snapshot without a stream to receive its terminal").toBe(0);
     expect(h.commands, "the environment probe is independent").toContain("probe_env");
-    expect(h.state().lastEvent).toBe("HUB_UNREACHABLE");
+    expect(h.state().diagnostic).toBe("HUB_UNREACHABLE");
+    expect(h.state().lastEvent, "a refusal is not a Hub frame").toBeNull();
 
     // A later manual refresh retries the attachment.
     await h.flow.refresh();
     expect(h.subscribeCount()).toBe(2);
+  });
+
+  it("repaints the status line when a retry clears the attach refusal", async () => {
+    let remaining = 1;
+    const h = harness({
+      subscribeError: () =>
+        remaining-- > 0 ? shellError("HUB_UNREACHABLE", "the upgrade was refused") : undefined,
+    });
+    await h.flow.refresh();
+    expect(h.state().diagnostic).toBe("HUB_UNREACHABLE");
+    const refused = h.statuses.at(-1);
+    expect(refused?.diagnostic).toBe("HUB_UNREACHABLE");
+
+    // The retry succeeds and no Hub frame follows: the rendered line must drop
+    // the old refusal now, not on the next event.
+    await h.flow.refresh();
+    expect(h.state().diagnostic).toBeNull();
+    const cleared = h.statuses.at(-1);
+    expect(cleared?.diagnostic).toBeNull();
+    expect(hubStatus(cleared!.configured, cleared!.ping, cleared!.tokenError).label).not.toContain(
+      "诊断",
+    );
   });
 
   it("skips the restore when the stream ends before it becomes live", async () => {
@@ -609,7 +648,8 @@ describe("createRefreshFlow", () => {
     await h.flow.refresh();
     expect(h.epochs, "the command carries this document's injected epoch").toEqual([1]);
     expect(h.subscribeCount()).toBe(1);
-    expect(h.state().lastEvent).toBe("STALE_PAGE_EPOCH");
+    expect(h.state().diagnostic).toBe("STALE_PAGE_EPOCH");
+    expect(h.state().lastEvent).toBeNull();
     expect(h.state().pending).toBe(0);
     expect(h.state().live).toBeNull();
     expect(h.unsubscribeCount(), "a refusal carries no generation to retire").toBe(0);
@@ -633,7 +673,8 @@ describe("createRefreshFlow", () => {
       expect(h.subscribeCount(), "no subscribe without an epoch").toBe(0);
       expect(h.state().pending).toBe(0);
       expect(h.state().live).toBeNull();
-      expect(h.state().lastEvent).toBe("EPOCH_NOT_READY");
+      expect(h.state().diagnostic).toBe("EPOCH_NOT_READY");
+      expect(h.state().lastEvent).toBeNull();
       expect(h.unsubscribeCount()).toBe(0);
 
       // The injection lands later; a user refresh subscribes exactly once.

@@ -12,6 +12,7 @@ import {
 import {
   canRetry,
   createSigninCard,
+  signinTone,
   reconcileShellError,
   signinCopy,
   type HintError,
@@ -53,6 +54,7 @@ let shellError: HintError | null = null;
 function renderSignin(state: SigninState): void {
   const copy = signinCopy(state, shellError?.error ?? null);
   signinStatusLine.textContent = copy.statusText;
+  signinStatusLine.dataset.tone = signinTone(state);
   signinPrimaryButton.textContent = copy.primaryLabel;
   signinPrimaryButton.disabled = !canRetry(state);
   signinCancelButton.hidden = !copy.showCancel;
@@ -101,8 +103,8 @@ const flow = createRefreshFlow({
       card.onFrame(frame.event);
       onFrame(frame);
     }),
-  showStatus: (configured, ping, tokenError, lastEvent) => {
-    const { label, tone } = hubStatus(configured, ping, tokenError, lastEvent);
+  showStatus: (configured, ping, tokenError, lastEvent, diagnostic) => {
+    const { label, tone } = hubStatus(configured, ping, tokenError, lastEvent, diagnostic);
     statusLine.textContent = label;
     statusLine.dataset.tone = tone;
   },

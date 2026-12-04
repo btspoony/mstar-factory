@@ -7,6 +7,7 @@ import {
   reconcileShellError,
   reduceSignin,
   signinCopy,
+  signinTone,
   type SigninEvent,
   type SigninState,
 } from "./signin.ts";
@@ -165,6 +166,16 @@ describe("signinCopy", () => {
     const copy = signinCopy({ ...awaiting, reason: "BROWSER_OPEN_FAILED" });
     expect(copy.hint).not.toBeNull();
     expect(copy.hint).toContain("手动");
+  });
+
+  it("paints the status tone for each state", () => {
+    expect(signinTone({ status: "idle" })).toBe("pending");
+    expect(signinTone({ status: "starting", attemptId: "a-1" })).toBe("pending");
+    expect(signinTone({ status: "awaiting_browser", attemptId: "a-1" })).toBe("pending");
+    expect(signinTone({ status: "succeeded", attemptId: "a-1" })).toBe("ok");
+    expect(signinTone({ status: "cancelled", attemptId: "a-1" })).toBe("pending");
+    expect(signinTone({ status: "expired", attemptId: "a-1" })).toBe("error");
+    expect(signinTone({ status: "failed", attemptId: "a-1" })).toBe("error");
   });
 
   it("renders a background shell error and keeps the manual-open guidance", () => {
