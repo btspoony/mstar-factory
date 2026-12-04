@@ -327,6 +327,33 @@ describe("createSigninCard", () => {
     expect(canRetry(h.card.state())).toBe(true);
   });
 
+  it("an unrelated attempt's later event never overwrites the named attempt's terminal", async () => {
+    const h = harness();
+    const started = h.card.start();
+    const minted = h.attemptIdOf("signin_start");
+    h.card.onFrame({ type: "signin.attempt", attemptId: "b-1", status: "succeeded" });
+    h.card.onFrame({
+      type: "signin.attempt",
+      attemptId: "c-2",
+      status: "awaiting_browser",
+      authorizeUrl: "https://accounts.example.com/authorize?y=2",
+    });
+    expect(h.card.state()).toEqual({ status: "starting", attemptId: minted });
+    h.settle("signin_start", {
+      started: false,
+      attempt: {
+        attemptId: "b-1",
+        status: "awaiting_browser",
+        authorizeUrl: "https://accounts.example.com/authorize?x=1",
+      },
+    });
+    await started;
+    // Only B's own buffered terminal reconciles the adoption; C's event is
+    // discarded with the buffer and neither URL survives.
+    expect(h.card.state()).toEqual({ status: "succeeded", attemptId: "b-1" });
+    expect(canRetry(h.card.state())).toBe(true);
+  });
+
   it("drops a busy adoption once any event touched the card after the request", async () => {
     const h = harness();
     const started = h.card.start();
