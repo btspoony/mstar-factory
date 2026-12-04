@@ -45,15 +45,24 @@ struct SigninState {
     /// Bumped on every ownership mutation: a read captured at an older revision
     /// must not publish its answer over a newer record.
     revision: u64,
-    /// Terminal ids the stream reported during the unresolved start window, so a
-    /// reply that names one of them records a non-live attempt. Cleared when the
-    /// window settles, so unrelated attempts can never evict the evidence.
+    /// True while one start/adoption is unresolved. Only then may streamed
+    /// terminals become evidence for its reply.
+    window_open: bool,
+    /// Terminal ids the stream reported during that window, so a reply that
+    /// names one of them records a non-live attempt. Cleared when the window
+    /// settles, so unrelated attempts can never evict the evidence.
     terminated: HashSet<String>,
 }
 
 /// Records one ownership mutation so an in-flight observation is fenced.
 fn touch(state: &mut SigninState) {
     state.revision = state.revision.wrapping_add(1);
+}
+
+/// Ends the unresolved window: its evidence must not reach a later start.
+fn end_window(state: &mut SigninState) {
+    state.window_open = false;
+    state.terminated.clear();
 }
 
 enum Attempt {
@@ -138,7 +147,7 @@ impl SigninAttemptCell {
             reconcile: true,
         });
         state.posted = None;
-        state.terminated.clear();
+        end_window(&mut state);
         touch(&mut state);
     }
 
@@ -154,8 +163,7 @@ impl SigninAttemptCell {
         });
         state.pending = None;
         state.posted = None;
-        // The window settled: its evidence must not reach a later start.
-        state.terminated.clear();
+        end_window(&mut state);
         touch(&mut state);
     }
 
@@ -204,7 +212,7 @@ impl SigninAttemptCell {
                     state.pending = None;
                 }
                 state.posted = None;
-                state.terminated.clear();
+                end_window(&mut state);
                 touch(&mut state);
             }
             Err(_) => self.keep_ambiguous(requested),
@@ -249,7 +257,7 @@ impl SigninAttemptCell {
             .take()
             .filter(|pending| pending.posting || pending.reconcile)
             .map(|pending| pending.attempt_id);
-        state.terminated.clear();
+        end_window(&mut state);
         touch(&mut state);
         if confirmed.is_none() && ambiguous.is_none() {
             return None;
@@ -265,7 +273,7 @@ impl SigninAttemptCell {
         state.completed = true;
         state.attempt = None;
         state.pending = None;
-        state.terminated.clear();
+        end_window(&mut state);
         touch(&mut state);
     }
 
@@ -333,6 +341,14 @@ impl SigninAttemptCell {
         }
     }
 
+    /// Opens the evidence window for one unresolved start/adoption: a new window
+    /// starts with no evidence.
+    fn open_window(&self) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.window_open = true;
+        state.terminated.clear();
+    }
+
     /// Applies one streamed frame: a terminal `signin.attempt` for the recorded
     /// attempt ends its ownership before the webview sees it, so a close after a
     /// purely streamed terminal does not cancel it again. No await, and the lock
@@ -352,16 +368,19 @@ impl SigninAttemptCell {
             return;
         }
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        // Remember it for a start reply that may follow this frame; the set is
-        // cleared when the window settles or a shutdown starts.
-        state.terminated.insert(attempt_id.to_string());
+        // Only an unresolved start/adoption may keep evidence for a reply that
+        // has not named the attempt yet.
+        if state.window_open {
+            state.terminated.insert(attempt_id.to_string());
+        }
+        // A matching recorded terminal ends ownership at any time.
         if matches!(
             &state.attempt,
             Some(Attempt::Recorded { attempt_id: recorded, .. }) if recorded.as_str() == attempt_id
         ) {
             state.attempt = None;
+            touch(&mut state);
         }
-        touch(&mut state);
     }
 
     /// One start under the flight slot. The flight serializes every actual start
@@ -384,13 +403,9 @@ impl SigninAttemptCell {
         SF: Future<Output = Result<Option<serde_json::Value>, ShellError>>,
     {
         let _flight = self.flight.lock().await;
-        // A new start opens a new evidence window: terminals seen before it are
+        // The unresolved window this start owns: terminals seen before it are
         // about attempts this window does not own.
-        self.state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .terminated
-            .clear();
+        self.open_window();
         if let Some(ambiguous) = self.ambiguous() {
             match active().await {
                 Ok(Some(attempt)) => {
@@ -410,8 +425,12 @@ impl SigninAttemptCell {
                 }
                 // Nothing is active: the lost request owns nothing after all.
                 Ok(None) => self.clear_pending(&ambiguous),
-                // The Hub cannot be asked: the marker stays for the next try.
-                Err(error) => return Err(error),
+                // The Hub cannot be asked: the marker stays for the next try,
+                // but this window has no reply left to settle.
+                Err(error) => {
+                    end_window(&mut self.state.lock().unwrap_or_else(PoisonError::into_inner));
+                    return Err(error);
+                }
             }
         }
         self.begin_post(attempt_id)?;
@@ -2512,6 +2531,7 @@ mod tests {
     #[test]
     fn a_streamed_terminal_before_the_reply_keeps_the_attempt_terminal() {
         let delayed = SigninAttemptCell::default();
+        delayed.open_window();
         delayed.observe_event(&serde_json::json!({
             "type": "signin.attempt",
             "attemptId": "attempt-late",
@@ -2521,6 +2541,7 @@ mod tests {
         assert!(!delayed.admit_shutdown(), "the delayed reply is not work");
 
         let adopted = SigninAttemptCell::default();
+        adopted.open_window();
         adopted.observe_event(&serde_json::json!({
             "type": "signin.attempt",
             "attemptId": "attempt-busy",
@@ -2530,11 +2551,64 @@ mod tests {
         assert!(!adopted.admit_shutdown(), "the adopted attempt is not work");
     }
 
+    /// Outside an unresolved start window a terminal is only good for clearing
+    /// an existing record; it is not kept as evidence for a later reply.
+    #[test]
+    fn terminals_outside_the_window_are_not_retained() {
+        let cell = SigninAttemptCell::default();
+        cell.observe_event(&serde_json::json!({
+            "type": "signin.attempt",
+            "attemptId": "attempt-x",
+            "status": "succeeded",
+        }));
+        cell.record_attempt("attempt-x", Some("starting"));
+        assert!(
+            cell.admit_shutdown(),
+            "no window is open, so nothing is unsettled"
+        );
+    }
+
+    /// Inside the window, the evidence survives unrelated terminals.
+    #[test]
+    fn terminals_inside_the_window_are_retained() {
+        let cell = SigninAttemptCell::default();
+        cell.open_window();
+        cell.observe_event(&serde_json::json!({
+            "type": "signin.attempt",
+            "attemptId": "attempt-busy",
+            "status": "succeeded",
+        }));
+        cell.observe_event(&serde_json::json!({
+            "type": "signin.attempt",
+            "attemptId": "attempt-late",
+            "status": "cancelled",
+        }));
+        cell.record_attempt("attempt-busy", Some("awaiting_browser"));
+        assert!(
+            !cell.admit_shutdown(),
+            "the window's evidence settles the adoption"
+        );
+    }
+
+    /// A matching recorded terminal clears the record even outside a window.
+    #[test]
+    fn a_matching_terminal_clears_the_record_outside_the_window() {
+        let cell = SigninAttemptCell::default();
+        cell.record("attempt-a");
+        cell.observe_event(&serde_json::json!({
+            "type": "signin.attempt",
+            "attemptId": "attempt-a",
+            "status": "succeeded",
+        }));
+        assert!(!cell.admit_shutdown());
+    }
+
     /// Unrelated terminals during the window never evict the busy attempt's
     /// evidence, and a settled window's evidence does not reach the next start.
     #[test]
     fn unrelated_terminals_cannot_evict_the_busy_attempts_evidence() {
         let cell = SigninAttemptCell::default();
+        cell.open_window();
         cell.observe_event(&serde_json::json!({
             "type": "signin.attempt",
             "attemptId": "attempt-busy",
