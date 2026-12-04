@@ -1,7 +1,7 @@
 ---
 module: iteration delivery / PR stack sizing
 date: 2026-12-04
-last_updated: 2026-12-04
+last_updated: 2026-12-05
 problem_type: workflow_issue
 category: workflow-patterns
 severity: medium
@@ -16,7 +16,7 @@ tags:
   - delivery
 ---
 
-# Iteration layer size exceptions are pre-approved by a standing owner rule
+# Iteration layer size exceptions are pre-authorized by a recorded owner ADR
 
 ## Context
 
@@ -24,17 +24,15 @@ An iteration's PR stack publishes each layer as a coherent, task-reviewed integr
 
 That stop used to become a question to the owner for every oversized candidate. The owner has replaced the repeated question with one standing rule.
 
-## Owner authorization
+## Authorization record
 
-The standing rule is a direct owner instruction in the `iter-5` coordination session on 2026-12-04, quoted verbatim:
+The authorization is `.agents/adr/implemented/process/2026-12-04-iteration-layer-size-exception-preauthorization.md`, an implemented process ADR owned by the repository owner. This knowledge note explains how to apply that record; it grants no authorization itself, and quoting the owner's instruction here would make guidance the carrier of a decision only the ADR may carry.
 
-> 你问我任何 size exception 问题，后续我的答案都是同意，不用再问我。
-
-The authorization covers size-exception questions only. It is not a per-layer approval — each layer above the stop still carries its own measured exception entry and PR disclosure (Guidance 5–7) — and it stays in force until the owner revokes it in writing, after which later layers return to ask-before-publication.
+The ADR covers size-exception questions only. It is not a per-layer approval — each layer above the stop still carries its own measured exception entry and PR disclosure (Guidance 5–7) — and it stays in force until the owner revokes it in writing or a successor ADR replaces it, after which later layers return to ask-before-publication.
 
 ## Guidance
 
-1. **Treat the size-exception question as pre-approved.** When the coordinator would ask the owner whether an iteration layer may be published above the size stop, proceed without asking. The owner's standing rule is the written exception for that layer. Do not re-ask unless the owner revokes the rule in writing; a revocation restores ask-before-publication behaviour for later layers.
+1. **Apply the ADR; do not infer authorization from this note.** When the coordinator would ask the owner whether an iteration layer may be published above the size stop, first confirm the ADR is present at its path, marked implemented and not revoked (also checked by `mstar-iteration`'s sizing/revocation check). Only then proceed without asking, citing the ADR as the exception's source. Without that record, ask; a revocation restores ask-before-publication behaviour for later layers.
 
 2. **Measure the candidate first.** Run `mstar pr-review size --base <previous layer> --head <layer>` on the candidate head and record its `changedLines` value. The measurement is what the exception governs; it is not inferred from a plan's task count or a commit list.
 
@@ -42,7 +40,7 @@ The authorization covers size-exception questions only. It is not a per-layer ap
 
 4. **Never split a published range retroactively.** A layer that has been pushed and reviewed is a historical range; rewriting it later to satisfy the size target is not an option. Publish the larger range whole under the exception instead. When a plan is not yet `Done` and one task cannot be split safely, the plan and its acceptance boundaries are revised with the owner first — that is a plan-boundary decision, and this standing rule does not cover it.
 
-5. **Record the exception where the layer is recorded.** When the coordinator creates the layer ref and its pending `PR stack` row, the row carries the measured head and the owner's written size exception, per `mstar-iteration` "Records". The exception entry names: exact changed lines, the head it was measured at, the standing rule as its source, and the reason the range is not split at a safe boundary.
+5. **Record the exception where the layer is recorded.** When the coordinator creates the layer ref and its pending `PR stack` row, the row carries the measured head and the owner's written size exception, per `mstar-iteration` "Records". The exception entry names: exact changed lines, the head it was measured at, the ADR as its source, and the reason the range is not split at a safe boundary.
 
 6. **Disclose it on the PR.** The PR body carries the usual stack position — iteration id, layer order, predecessor PR, accountable plan — and states that the layer is published unsplit under the owner's standing size-exception rule, with the measured changed lines.
 
@@ -50,9 +48,9 @@ The authorization covers size-exception questions only. It is not a per-layer ap
 
 ## Why This Matters
 
-The size stop exists so a reviewer can hold one layer in view; the exception exists because a reviewed, indivisible range is a worse thing to cut than to publish whole. A standing pre-approval removes a repeated round-trip that carried no new decision, while the per-layer measurement, row entry and PR disclosure keep the oversized publication auditable: a later reader can see which layers were above the stop, how far above, and why they were not split.
+The size stop exists so a reviewer can hold one layer in view; the exception exists because a reviewed, indivisible range is a worse thing to cut than to publish whole. The ADR's pre-approval removes a repeated round-trip that carried no new decision, while the per-layer measurement, row entry and PR disclosure keep the oversized publication auditable: a later reader can see which layers were above the stop, how far above, and why they were not split.
 
-The rule waives exactly one thing: the size stop for that layer. It waives no plan QC, no CI result, no review verdict, no PM Acceptance, no merge authorization under the iteration's `pr_merge_policy`, and no unresolved-conversation gate. Each of those is judged on its own evidence for the current head (`mstar-roles`, PR delivery reference, "Merge-ready checklist" and "Merge authorization"; `mstar-iteration`, PR stack reference, "Landing"). A layer published under the exception is otherwise an ordinary layer, including the build-boundary probe that precedes its ref.
+The ADR waives exactly one thing: the size stop for that layer. It waives no plan QC, no CI result, no review verdict, no PM Acceptance, no merge authorization under the iteration's `pr_merge_policy`, and no unresolved-conversation gate. Each of those is judged on its own evidence for the current head (`mstar-roles`, PR delivery reference, "Merge-ready checklist" and "Merge authorization"; `mstar-iteration`, PR stack reference, "Landing"). A layer published under the exception is otherwise an ordinary layer, including the build-boundary probe that precedes its ref.
 
 ## When to Apply
 
@@ -63,18 +61,18 @@ The rule waives exactly one thing: the size stop for that layer. It waives no pl
 
 ## Examples
 
-Pending `PR stack` row entry for a layer published under the standing rule:
+Pending `PR stack` row entry for a layer published under the ADR:
 
 ```markdown
 | 4 | 12-sign-in-bridge | acme/repo#412 | iteration-stack/005-a27-sign-in/s04 |
   base 3f2c1a9 / head 9d4e77b | Build: pass (bun run typecheck) | ready |
   size exception: 1,284 changed lines at 9d4e77b; unsplit — one compile unit
-  (hub observer + decoder), owner standing rule |
+  (hub observer + decoder), ADR 2026-12-04 size-exception preauthorization |
 ```
 
 PR body sentence alongside the stack position:
 
 ```markdown
-Size: 1,284 changed lines, published unsplit under the owner's standing
-size-exception rule (single compile unit; splitting would cut reviewed code).
+Size: 1,284 changed lines, published unsplit under the owner's size-exception
+preauthorization (ADR 2026-12-04; single compile unit; splitting would cut reviewed code).
 ```

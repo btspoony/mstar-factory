@@ -93,6 +93,13 @@ export function attemptState(attempt: SigninAttempt): SigninState {
   };
 }
 
+/** The status tone the page paints for one state, consistent with the Hub line. */
+export function signinTone(state: SigninState): "ok" | "error" | "pending" {
+  if (state.status === "succeeded") return "ok";
+  if (state.status === "failed" || state.status === "expired") return "error";
+  return "pending";
+}
+
 export interface SigninCopy {
   readonly statusText: string;
   /** `Sign in` from `idle`, `Re-sign-in` in every terminal state. */

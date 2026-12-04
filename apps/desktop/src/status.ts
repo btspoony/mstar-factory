@@ -42,13 +42,15 @@ export type PingOutcome =
  * 在线/离线 or another error verbatim — with the token state as a suffix,
  * never replacing it. The suffix is `token 未配置` when unconfigured, the
  * read error's message verbatim when the token file cannot be read; none
- * once configured. `lastEvent` appends the newest summary event after it.
+ * once configured. `lastEvent` appends the newest real Hub frame after it;
+ * `diagnostic` appends a local refusal that is not an event of its own.
  */
 export function hubStatus(
   configured: boolean,
   ping: PingOutcome,
   tokenError: ShellError | null = null,
   lastEvent: string | null = null,
+  diagnostic: string | null = null,
 ): HubState {
   const connectivity = ping.ok
     ? { label: `在线 ${ping.origin}`, tone: "ok" as Tone }
@@ -58,6 +60,7 @@ export function hubStatus(
   const suffixes = [
     tokenError?.message ?? (configured ? null : "token 未配置"),
     lastEvent === null ? null : `最近事件 ${lastEvent}`,
+    diagnostic === null ? null : `诊断 ${diagnostic}`,
   ].filter((suffix): suffix is string => suffix !== null);
   if (suffixes.length === 0) return connectivity;
   return {
@@ -169,6 +172,7 @@ export interface RefreshFlowDeps {
     ping: PingOutcome,
     tokenError: ShellError | null,
     lastEvent: string | null,
+    diagnostic: string | null,
   ) => void;
   readonly showPanel: (panel: ProbePanel) => void;
   readonly rows: () => ProbeRow[];
@@ -189,6 +193,8 @@ export interface FlowState {
   readonly ping: PingOutcome;
   readonly tokenError: ShellError | null;
   readonly lastEvent: string | null;
+  /** A local diagnostic (epoch not ready, invoke refusal), never a Hub frame. */
+  readonly diagnostic: string | null;
   readonly disposed: boolean;
   /** The installed subscription's generation, or null when none is live. */
   readonly live: number | null;
@@ -252,11 +258,13 @@ export function createRefreshFlow(deps: RefreshFlowDeps): RefreshFlow {
     error: { code: "HUB_UNREACHABLE", message: "no ping yet" },
   };
   let lastEvent: string | null = null;
+  /** A local refusal that is not a Hub frame: shown separately from the event. */
+  let diagnostic: string | null = null;
   /** The attachment every refresh awaits, or null when none is in flight. */
   let readiness: Promise<void> | null = null;
 
   const paint = (): void => {
-    if (!disposed) deps.showStatus(configured, ping, tokenError, lastEvent);
+    if (!disposed) deps.showStatus(configured, ping, tokenError, lastEvent, diagnostic);
   };
 
   // One unsubscribe per generation, whichever path reaches it first: later
@@ -298,7 +306,7 @@ export function createRefreshFlow(deps: RefreshFlowDeps): RefreshFlow {
           if (!disposed) {
             // No injection arrived: report it instead of subscribing with a
             // guessed epoch; a later user refresh tries once more.
-            lastEvent = "EPOCH_NOT_READY";
+            diagnostic = "EPOCH_NOT_READY";
             paint();
           }
           return null;
@@ -321,13 +329,15 @@ export function createRefreshFlow(deps: RefreshFlowDeps): RefreshFlow {
       if (!disposed) {
         // A refusal (a stale epoch carries no generation) becomes the status
         // suffix; nothing exists to unsubscribe and no retry is started.
-        lastEvent = toShellError(error).code;
+        diagnostic = toShellError(error).code;
         paint();
       }
       return;
     }
     pending.delete(entry);
     if (generation === null) return;
+    // The attachment succeeded: a previous refusal no longer explains the line.
+    diagnostic = null;
     if (disposed) {
       // The page left while this invoke was starting: retire its generation now.
       await unsubscribeGeneration(generation);
@@ -424,6 +434,7 @@ export function createRefreshFlow(deps: RefreshFlowDeps): RefreshFlow {
       ping,
       tokenError,
       lastEvent,
+      diagnostic,
       disposed,
       live,
       pending: pending.size,
