@@ -216,8 +216,10 @@ describe("createSigninCard", () => {
     const pending: Pending[] = [];
     const calls: Call[] = [];
     const order: string[] = [];
+    const shellErrors: Array<{ code: string; message: string }> = [];
     let live = true;
     const card = createSigninCard({
+      onShellError: (error) => shellErrors.push(error),
       invoke: (command, args) => {
         calls.push({ command, args });
         order.push(`invoke:${command}`);
@@ -248,6 +250,7 @@ describe("createSigninCard", () => {
       pending,
       calls,
       order,
+      shellErrors,
       settle,
       attemptIdOf,
       dispose: () => {
@@ -977,6 +980,13 @@ describe("createSigninCard", () => {
   describe("failure recovery", () => {
     const URL = "https://accounts.example.com/authorize?x=1";
 
+    /** Puts a live stream generation under the card, as the refresh flow does. */
+    async function live(h: ReturnType<typeof harness>) {
+      const boot = h.card.reconcile(1);
+      h.settle("signin_status", { available: true, attempt: null });
+      await boot;
+    }
+
     async function awaiting(h: ReturnType<typeof harness>) {
       const started = h.card.start();
       const id = h.attemptIdOf("signin_start");
@@ -993,6 +1003,7 @@ describe("createSigninCard", () => {
 
     it("an ambiguous start reconciles and honors the queued Cancel before deciding", async () => {
       const h = harness();
+      await live(h);
       const started = h.card.start();
       const id = h.attemptIdOf("signin_start");
       await h.card.cancel();
@@ -1025,6 +1036,7 @@ describe("createSigninCard", () => {
 
     it("an ambiguous start with no active attempt returns to idle and retry", async () => {
       const h = harness();
+      await live(h);
       const started = h.card.start();
       const id = h.attemptIdOf("signin_start");
       h.pending
@@ -1041,6 +1053,145 @@ describe("createSigninCard", () => {
       });
       expect(h.card.state()).toEqual({ status: "idle" });
       expect(canRetry(h.card.state())).toBe(true);
+    });
+
+    it("an unavailable reconciliation keeps the intent and never cancels the provisional id", async () => {
+      const h = harness();
+      await live(h);
+      const started = h.card.start();
+      const id = h.attemptIdOf("signin_start");
+      await h.card.cancel();
+      h.pending
+        .find((call) => call.command === "signin_start")!
+        .reject({ code: "HUB_UNREACHABLE", message: "the answer was lost" });
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(h.card.state()).toEqual({ status: "starting", attemptId: id });
+
+      // The status read cannot answer: the card must not cancel an unconfirmed id.
+      h.pending
+        .find((call) => call.command === "signin_status")!
+        .reject({ code: "HUB_UNREACHABLE", message: "status unreachable" });
+      for (let tick = 0; tick < 6; tick += 1) await Promise.resolve();
+      expect(h.calls.filter((call) => call.command === "signin_cancel")).toHaveLength(0);
+      await expect(started).resolves.toEqual({
+        code: "HUB_UNREACHABLE",
+        message: "status unreachable",
+      });
+      expect(h.card.state()).toEqual({ status: "starting", attemptId: id });
+    });
+
+    it("a stream that ends during the recovery keeps the intent and reports the error", async () => {
+      const h = harness();
+      await live(h);
+      const started = h.card.start();
+      const id = h.attemptIdOf("signin_start");
+      await h.card.cancel();
+      h.pending
+        .find((call) => call.command === "signin_start")!
+        .reject({ code: "HUB_UNREACHABLE", message: "the answer was lost" });
+      await Promise.resolve();
+      await Promise.resolve();
+      // The stream dies while the status read is in flight.
+      h.card.onFrame({ type: "hub.disconnected" });
+      h.pending
+        .find((call) => call.command === "signin_status")!
+        .reject({ code: "HUB_UNREACHABLE", message: "status unreachable" });
+      for (let tick = 0; tick < 6; tick += 1) await Promise.resolve();
+      expect(h.calls.filter((call) => call.command === "signin_cancel")).toHaveLength(0);
+      await expect(started).resolves.toEqual({
+        code: "HUB_UNREACHABLE",
+        message: "status unreachable",
+      });
+      expect(h.card.state()).toEqual({ status: "starting", attemptId: id });
+    });
+
+    it("a same-attempt active update before the failure keeps the queued Cancel", async () => {
+      const h = harness();
+      const started = h.card.start();
+      const id = h.attemptIdOf("signin_start");
+      await h.card.cancel();
+      h.card.onFrame({
+        type: "signin.attempt",
+        attemptId: id,
+        status: "awaiting_browser",
+        authorizeUrl: URL,
+      });
+      h.pending
+        .find((call) => call.command === "signin_start")!
+        .reject({ code: "HUB_UNREACHABLE", message: "the answer was lost" });
+      for (let tick = 0; tick < 4; tick += 1) await Promise.resolve();
+      expect(h.card.state()).toEqual({
+        status: "awaiting_browser",
+        attemptId: id,
+        authorizeUrl: URL,
+      });
+      expect(h.attemptIdOf("signin_cancel")).toBe(id);
+      h.settle("signin_cancel", { attemptId: id, status: "cancelling" });
+      await started;
+      expect(h.card.state()).toEqual({ status: "cancelling", attemptId: id });
+    });
+
+    it("a terminal same-attempt update before the failure drops the Cancel", async () => {
+      const h = harness();
+      const started = h.card.start();
+      const id = h.attemptIdOf("signin_start");
+      await h.card.cancel();
+      h.card.onFrame({ type: "signin.attempt", attemptId: id, status: "succeeded" });
+      h.pending
+        .find((call) => call.command === "signin_start")!
+        .reject({ code: "HUB_UNREACHABLE", message: "the answer was lost" });
+      await started;
+      expect(h.card.state()).toEqual({ status: "succeeded", attemptId: id });
+      expect(h.calls.filter((call) => call.command === "signin_cancel")).toHaveLength(0);
+    });
+
+    it("a deferred Cancel failure reaches the page hint", async () => {
+      const h = harness();
+      // A's transport is held while B's first Cancel queues behind it.
+      const first = h.card.start();
+      const firstId = h.attemptIdOf("signin_start");
+      h.settle("signin_start", startedOk(firstId));
+      await first;
+      const firstCancel = h.card.cancel();
+      expect(h.attemptIdOf("signin_cancel")).toBe(firstId);
+      h.card.onFrame({ type: "signin.attempt", attemptId: firstId, status: "cancelled" });
+      const second = h.card.start();
+      const secondId = h.attemptIdOf("signin_start");
+      await h.card.cancel();
+      h.settle("signin_start", startedOk(secondId));
+      await second;
+
+      // A's transport answers; the queued Cancel for B then fails.
+      h.settle("signin_cancel", { attemptId: firstId, status: "cancelled" });
+      await firstCancel;
+      await Promise.resolve();
+      h.pending
+        .find((call) => call.command === "signin_cancel")!
+        .reject({ code: "HUB_UNREACHABLE", message: "cancel refused" });
+      for (let tick = 0; tick < 4; tick += 1) await Promise.resolve();
+      expect(h.shellErrors).toEqual([{ code: "HUB_UNREACHABLE", message: "cancel refused" }]);
+      expect(h.card.state()).toEqual({ status: "starting", attemptId: secondId });
+    });
+
+    it("a failed start after the stream ended does not reconcile the dead generation", async () => {
+      const h = harness();
+      await live(h);
+      h.card.onFrame({ type: "hub.disconnected" });
+      const started = h.card.start();
+      const id = h.attemptIdOf("signin_start");
+      await h.card.cancel();
+      h.pending
+        .find((call) => call.command === "signin_start")!
+        .reject({ code: "HUB_UNREACHABLE", message: "the answer was lost" });
+      for (let tick = 0; tick < 6; tick += 1) await Promise.resolve();
+      expect(h.pending.filter((call) => call.command === "signin_status")).toHaveLength(0);
+      await expect(started).resolves.toEqual({
+        code: "HUB_UNREACHABLE",
+        message: "the answer was lost",
+      });
+      expect(h.card.state()).toEqual({ status: "starting", attemptId: id });
+      expect(h.calls.filter((call) => call.command === "signin_cancel")).toHaveLength(0);
     });
 
     it("a SIGNIN_NOT_ACTIVE cancel reconciles instead of swallowing", async () => {

@@ -1,6 +1,6 @@
 import type { SigninAttempt, SigninStatus } from "@mstar-factory/hub";
 
-import { toShellError } from "./status.ts";
+import { toShellError, type ShellError } from "./status.ts";
 
 /**
  * The desktop sign-in card's pure state machine. No DOM, no `invoke`: the page
@@ -144,6 +144,8 @@ export interface SigninCardDeps {
   readonly render: (state: SigninState) => void;
   /** The flow's live/disposed boundary; checked before every state or DOM mutation. */
   readonly isLive: () => boolean;
+  /** Surfaces a background failure (a deferred Cancel) through the page's hint. */
+  readonly onShellError?: (error: ShellError) => void;
 }
 
 export interface SigninCard {
@@ -172,11 +174,21 @@ export interface SigninCard {
  */
 const PROVEN_NO_REQUEST = new Set(["BAD_REQUEST", "HUB_TOKEN_UNCONFIGURED", "SHELL_UNAVAILABLE"]);
 
+/**
+ * How one restore ended: an authoritative attempt (`active`), proof that the
+ * Hub holds none (`none`), or neither (`unavailable` — the request failed, or
+ * an event, a newer restore or a dead stream superseded it).
+ */
+type RestoreResult =
+  | { readonly kind: "active" }
+  | { readonly kind: "none" }
+  | { readonly kind: "unavailable"; readonly error: ShellError | null };
+
 /** One restore snapshot in flight, owned by the stream generation that asked. */
 interface RestoreFlight {
   readonly generation: number | null;
   readonly buffer: SigninEvent[];
-  promise: Promise<void>;
+  promise: Promise<RestoreResult>;
   /** False once the stream was replaced; its reply and frames are then stale. */
   valid: boolean;
 }
@@ -328,7 +340,9 @@ export function createSigninCard(deps: SigninCardDeps): SigninCard {
         state.attemptId === queued &&
         (state.status === "starting" || state.status === "awaiting_browser")
       ) {
-        void sendCancel(queued);
+        void sendCancel(queued).then((failure) => {
+          if (failure !== null) deps.onShellError?.(failure);
+        });
       }
     }
   };
@@ -347,13 +361,15 @@ export function createSigninCard(deps: SigninCardDeps): SigninCard {
    * Act on the Cancel intent of one settled request, for the attempt that
    * request just confirmed or adopted. No other request may consume it.
    */
-  const flushCancel = async (flight: StartFlight): Promise<void> => {
-    if (!flight.cancel) return;
+  const flushCancel = async (
+    flight: StartFlight,
+  ): Promise<{ code: string; message: string } | null> => {
+    if (!flight.cancel) return null;
     // Only an attempt still waiting for the browser can be cancelled; a
     // terminal or already-cancelling card needs no second cancel.
     if (state.status !== "starting" && state.status !== "awaiting_browser") {
       flight.cancel = false;
-      return;
+      return null;
     }
     flight.cancel = false;
     flight.sent = true;
@@ -361,9 +377,9 @@ export function createSigninCard(deps: SigninCardDeps): SigninCard {
       // The single transport is still held by an earlier attempt: keep this
       // attempt's intent and send it when that transport completes.
       queueCancel(state.attemptId);
-      return;
+      return null;
     }
-    await sendCancel(state.attemptId);
+    return sendCancel(state.attemptId);
   };
 
   const start = async (): Promise<{ code: string; message: string } | null> => {
@@ -399,8 +415,7 @@ export function createSigninCard(deps: SigninCardDeps): SigninCard {
         }
         applyAttempt(result.attempt); // rank ordering refuses an older status
         flight.provisional = false;
-        await flushCancel(flight);
-        return null;
+        return flushCancel(flight);
       }
       if (result.started) {
         applyAttempt(result.attempt);
@@ -419,14 +434,21 @@ export function createSigninCard(deps: SigninCardDeps): SigninCard {
       // The Hub now owns a real attempt: this request's Cancel targets that id,
       // never the provisional one.
       flight.provisional = false;
-      await flushCancel(flight);
-      return null;
+      return flushCancel(flight);
     } catch (error) {
       const refused = toShellError(error);
       if (!deps.isLive()) return null;
       if (revision !== flight.request) {
-        // The card moved on while this request failed; the intent is dropped
-        // rather than sent for an attempt this request cannot name.
+        // A newer update to the same attempt is not a newer attempt: keep that
+        // state and settle this request's Cancel for it. A different attempt
+        // (or a terminal) supersedes the request, which drops the intent.
+        if (
+          state.status !== "idle" &&
+          state.attemptId === flight.attemptId &&
+          !TERMINAL[state.status]
+        ) {
+          return flushCancel(flight);
+        }
         flight.cancel = false;
         return null;
       }
@@ -436,14 +458,24 @@ export function createSigninCard(deps: SigninCardDeps): SigninCard {
         apply({ status: "idle" });
         return refused;
       }
-      // The request may have reached the Hub. Stay where the card is and ask
-      // before offering a retry; a retained Cancel applies to what it names.
+      // The request may have reached the Hub. Only a live stream can answer,
+      // and only an authoritative answer may target the retained Cancel.
+      const generation = liveGeneration;
+      if (generation === null) return refused;
       flight.provisional = false;
-      await reconcile();
-      await flushCancel(flight);
-      // Only a null snapshot cleared the card for retry; an adopted attempt
-      // keeps running under the stream.
-      return state.status === "idle" ? refused : null;
+      const result = await startRestore(generation);
+      if (result.kind === "active") {
+        // A confirmed attempt — never the provisional id — consumes the intent.
+        return flushCancel(flight);
+      }
+      if (result.kind === "none") {
+        // Proven none: the intent has no target and the card may retry.
+        flight.cancel = false;
+        return refused;
+      }
+      // Failed or superseded: keep the card and its intent, and report why the
+      // recovery could not decide rather than cancelling an unconfirmed id.
+      return result.error ?? refused;
     } finally {
       flight.provisional = false;
       const index = flights.indexOf(flight);
@@ -477,21 +509,25 @@ export function createSigninCard(deps: SigninCardDeps): SigninCard {
     return sendCancel(state.attemptId);
   };
 
-  const runReconcile = async (flight: RestoreFlight): Promise<void> => {
+  const runReconcile = async (flight: RestoreFlight): Promise<RestoreResult> => {
     const snapshot = revision;
     try {
       const { attempt } = (await deps.invoke("signin_status")) as SigninStatusResult;
       // An intervening event, a user action, a newer restore or a stream that
       // is no longer current supersedes the snapshot.
-      if (!deps.isLive() || !flight.valid) return;
-      if (revision !== snapshot || flight.generation !== restoreGeneration) return;
-      if (flight.generation !== null && flight.generation !== liveGeneration) return;
+      if (!deps.isLive() || !flight.valid) return { kind: "unavailable", error: null };
+      if (revision !== snapshot || flight.generation !== restoreGeneration) {
+        return { kind: "unavailable", error: null };
+      }
+      if (flight.generation !== null && flight.generation !== liveGeneration) {
+        return { kind: "unavailable", error: null };
+      }
       const provisionalId = state.status === "idle" ? null : state.attemptId;
       if (provisional() && (attempt === null || attempt.attemptId !== provisionalId)) {
         // The snapshot may predate the POST; only the start's own reply names
         // the attempt it created or adopted. Fence it and retry on settlement.
         reconcileDeferred = true;
-        return;
+        return { kind: "unavailable", error: null };
       }
       let next: SigninState;
       if (attempt === null) {
@@ -506,8 +542,11 @@ export function createSigninCard(deps: SigninCardDeps): SigninCard {
         next = attemptState(attempt);
       }
       apply(next);
-    } catch {
-      // No Hub yet: the card keeps its current copy.
+      return { kind: attempt === null ? "none" : "active" };
+    } catch (error) {
+      // No Hub yet: the card keeps its current copy, and a recovery path reports
+      // this instead of acting on an unconfirmed attempt.
+      return { kind: "unavailable", error: toShellError(error) };
     } finally {
       // A current stream's live evidence applies whether the snapshot was
       // accepted, fenced or superseded — through the normal routing, so an
@@ -524,10 +563,12 @@ export function createSigninCard(deps: SigninCardDeps): SigninCard {
     }
   };
 
-  const reconcile = (
-    generation: number | null = liveGeneration ?? restoreGeneration,
-  ): Promise<void> => {
-    if (!deps.isLive()) return Promise.resolve();
+  /**
+   * One restore for a stream generation, or the one already in flight for it,
+   * with the authoritative outcome its callers may act on.
+   */
+  const startRestore = (generation: number | null): Promise<RestoreResult> => {
+    if (!deps.isLive()) return Promise.resolve({ kind: "unavailable", error: null });
     if (generation !== null) {
       liveGeneration = generation;
       streamEnded = false;
@@ -543,13 +584,17 @@ export function createSigninCard(deps: SigninCardDeps): SigninCard {
     const flight: RestoreFlight = {
       generation,
       buffer: [],
-      promise: Promise.resolve(),
+      promise: Promise.resolve({ kind: "unavailable", error: null }),
       valid: true,
     };
     restoreGeneration = generation;
     flight.promise = runReconcile(flight);
     restoreFlight = flight;
     return flight.promise;
+  };
+
+  const reconcile = async (generation: number | null = liveGeneration): Promise<void> => {
+    await startRestore(generation);
   };
 
   const onFrame = (event: SigninEvent): void => {

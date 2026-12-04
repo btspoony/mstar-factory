@@ -58,6 +58,7 @@ const card = createSigninCard({
   invoke: (command, args) => invoke(command, args),
   render: renderSignin,
   isLive: () => !flow.state().disposed,
+  onShellError: showShellError,
 });
 
 function showShellError(error: { code: string; message: string } | null): void {
