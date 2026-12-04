@@ -1,6 +1,7 @@
+use std::future::Future;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use tauri::ipc::Channel;
@@ -29,7 +30,8 @@ pub struct PingOk {
     pub latency_ms: u64,
 }
 
-fn current_token(cell: &TokenCell) -> Option<String> {
+/// The cached bearer, or `None` when no refresh has configured one.
+pub fn current_token(cell: &TokenCell) -> Option<String> {
     // A poisoned mutex still holds the last good token; recover it rather than
     // dropping the header on every later call.
     cell.0.lock().unwrap_or_else(PoisonError::into_inner).clone()
@@ -184,6 +186,256 @@ pub async fn probe_env(cell: State<'_, TokenCell>) -> Result<serde_json::Value, 
     probe_result(status, &body)
 }
 
+/// The attempt a successful `signin_start` returned — the one it started, or
+/// the active one a busy Hub named. The window-close and exit hooks cancel this
+/// one and nothing else.
+#[derive(Default)]
+pub struct SigninAttemptCell(Mutex<Option<String>>);
+
+impl SigninAttemptCell {
+    /// Whether any attempt is recorded, without consuming it: the close hook
+    /// only takes the record when there is one to cancel.
+    pub fn has(&self) -> bool {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).is_some()
+    }
+
+    fn record(&self, attempt_id: &str) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Some(attempt_id.to_string());
+    }
+
+    /// The single-flight guard: the first close or exit owns the attempt, so a
+    /// second pass — this hook's own `close` raises one — finds nothing.
+    fn take(&self) -> Option<String> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).take()
+    }
+}
+
+/// `signin_start`'s answer: `started: true` for the id the page minted,
+/// `started: false` with the active attempt a busy Hub named.
+#[derive(Debug, Serialize)]
+pub struct SigninStartResult {
+    pub started: bool,
+    pub attempt: serde_json::Value,
+}
+
+/// `ATTEMPT_ID` in `packages/hub/src/signin.ts`: the Hub refuses anything else,
+/// so a malformed id never becomes a request.
+fn attempt_id_valid(value: &str) -> bool {
+    (8..=64).contains(&value.len())
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+}
+
+fn bad_response(message: impl Into<String>) -> ShellError {
+    ShellError::new("SIGNIN_BAD_RESPONSE", message)
+}
+
+/// The Hub's `error.code`, when the body carries one; never the body itself.
+fn error_label(parsed: Option<&serde_json::Value>) -> &str {
+    parsed
+        .and_then(|value| value.get("error"))
+        .and_then(|error| error.get("code"))
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("unknown")
+}
+
+/// A `SigninAttempt` the card can render: an object naming its attempt. Anything
+/// else would reach the webview as `undefined.attemptId` and throw mid-render.
+fn readable_attempt(
+    attempt: Option<&serde_json::Value>,
+    what: &str,
+) -> Result<serde_json::Value, ShellError> {
+    attempt
+        .filter(|attempt| {
+            attempt
+                .get("attemptId")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|id| !id.is_empty())
+        })
+        .cloned()
+        .ok_or_else(|| bad_response(format!("{what} without a readable attempt")))
+}
+
+fn start_result(status: u16, body: &str) -> Result<SigninStartResult, ShellError> {
+    let parsed = serde_json::from_str::<serde_json::Value>(body).ok();
+    if (200..300).contains(&status) {
+        let attempt = parsed.as_ref().and_then(|value| value.get("attempt"));
+        return Ok(SigninStartResult {
+            started: true,
+            attempt: readable_attempt(attempt, "POST /signin answered 2xx")?,
+        });
+    }
+    let error = parsed.as_ref().and_then(|value| value.get("error"));
+    let label = error_label(parsed.as_ref());
+    if status == 409 && label == "SIGNIN_BUSY" {
+        // Not an error: the card adopts the active attempt instead of painting one.
+        let attempt = error
+            .and_then(|error| error.get("details"))
+            .and_then(|details| details.get("attempt"));
+        return Ok(SigninStartResult {
+            started: false,
+            attempt: readable_attempt(attempt, "POST /signin answered 409 SIGNIN_BUSY")?,
+        });
+    }
+    Err(if status / 100 == 5 {
+        ShellError::new(
+            "SIGNIN_UNAVAILABLE",
+            format!("POST /signin answered HTTP {status} ({label})"),
+        )
+    } else {
+        ShellError::new(
+            "BAD_REQUEST",
+            format!("POST /signin answered HTTP {status} ({label})"),
+        )
+    })
+}
+
+fn cancel_result(status: u16, body: &str) -> Result<serde_json::Value, ShellError> {
+    let parsed = serde_json::from_str::<serde_json::Value>(body).ok();
+    if (200..300).contains(&status) {
+        let attempt = parsed.as_ref().and_then(|value| value.get("attempt"));
+        return readable_attempt(attempt, "POST /signin/cancel answered 2xx");
+    }
+    let label = error_label(parsed.as_ref());
+    Err(if status == 400 {
+        ShellError::new("BAD_REQUEST", format!("POST /signin/cancel answered HTTP 400 ({label})"))
+    } else {
+        // 409 SIGNIN_NOT_ACTIVE is the expected refusal; a shutdown has no
+        // active attempt either, and the Hub's own code stays in the message.
+        ShellError::new(
+            "SIGNIN_NOT_ACTIVE",
+            format!("POST /signin/cancel answered HTTP {status} ({label})"),
+        )
+    })
+}
+
+fn status_result(status: u16, body: &str) -> Result<serde_json::Value, ShellError> {
+    let parsed = serde_json::from_str::<serde_json::Value>(body).ok();
+    if !(200..300).contains(&status) {
+        let label = error_label(parsed.as_ref());
+        return Err(bad_response(format!("GET /signin answered HTTP {status} ({label})")));
+    }
+    let Some(parsed) = parsed else {
+        return Err(bad_response("GET /signin answered 2xx without JSON"));
+    };
+    if parsed.get("available").and_then(serde_json::Value::as_bool).is_none() {
+        return Err(bad_response("GET /signin answered without an available flag"));
+    }
+    match parsed.get("attempt") {
+        Some(serde_json::Value::Null) => {}
+        Some(attempt)
+            if attempt
+                .get("attemptId")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|id| !id.is_empty()) => {}
+        _ => return Err(bad_response("GET /signin answered without a readable attempt")),
+    }
+    Ok(parsed)
+}
+
+/// An absent bearer is refused before any request is built, the way
+/// `subscribe_hub_events` already refuses it.
+fn required_token(token: Option<&str>) -> Result<&str, ShellError> {
+    token.ok_or_else(|| {
+        ShellError::new("HUB_TOKEN_UNCONFIGURED", "the Hub token is not configured")
+    })
+}
+
+/// The Hub's sign-in start with the transport injected: the id is checked
+/// first, then the bearer, so neither a malformed id nor an absent token
+/// reaches the network.
+async fn signin_start_via<F, Fut>(
+    attempt_id: &str,
+    token: Option<&str>,
+    post: F,
+) -> Result<SigninStartResult, ShellError>
+where
+    F: FnOnce(serde_json::Value, String) -> Fut,
+    Fut: Future<Output = Result<(u16, String), ShellError>>,
+{
+    if !attempt_id_valid(attempt_id) {
+        return Err(ShellError::new("BAD_REQUEST", "attempt id is malformed"));
+    }
+    let token = required_token(token)?.to_string();
+    let body = serde_json::json!({ "attemptId": attempt_id });
+    let (status, body) = post(body, token).await?;
+    start_result(status, &body)
+}
+
+fn record_attempt(record: &SigninAttemptCell, attempt: &serde_json::Value) {
+    if let Some(attempt_id) = attempt.get("attemptId").and_then(serde_json::Value::as_str) {
+        record.record(attempt_id);
+    }
+}
+
+/// The Hub answers before it asserts or spawns, so 5 s bounds every sign-in call.
+#[tauri::command]
+pub async fn signin_start(
+    attempt_id: String,
+    cell: State<'_, TokenCell>,
+    record: State<'_, Arc<SigninAttemptCell>>,
+) -> Result<SigninStartResult, ShellError> {
+    let token = current_token(&cell);
+    let result = signin_start_via(&attempt_id, token.as_deref(), |body, token| async move {
+        hub::post(hub::ORIGIN, "/signin", &body, hub::SIGNIN_TIMEOUT, Some(&token)).await
+    })
+    .await?;
+    // Started or adopted: either way this is the attempt a close must cancel.
+    record_attempt(record.inner(), &result.attempt);
+    Ok(result)
+}
+
+async fn cancel_attempt(
+    attempt_id: &str,
+    token: Option<&str>,
+) -> Result<serde_json::Value, ShellError> {
+    let token = required_token(token)?;
+    let body = serde_json::json!({ "attemptId": attempt_id });
+    let (status, body) =
+        hub::post(hub::ORIGIN, "/signin/cancel", &body, hub::SIGNIN_TIMEOUT, Some(token)).await?;
+    cancel_result(status, &body)
+}
+
+#[tauri::command]
+pub async fn signin_cancel(
+    attempt_id: String,
+    cell: State<'_, TokenCell>,
+) -> Result<serde_json::Value, ShellError> {
+    let token = current_token(&cell);
+    cancel_attempt(&attempt_id, token.as_deref()).await
+}
+
+#[tauri::command]
+pub async fn signin_status(cell: State<'_, TokenCell>) -> Result<serde_json::Value, ShellError> {
+    let token = current_token(&cell);
+    let token = required_token(token.as_deref())?;
+    let (status, body) = hub::get_signin(Some(token)).await?;
+    status_result(status, &body)
+}
+
+/// Sends the recorded attempt's cancellation, bounded by `timeout`, and forgets
+/// it either way: a refused, unreachable or stalled Hub still closes the window,
+/// and dsh's own expiry plus the Hub's deadline are the backstop.
+async fn cancel_within<F, Fut>(record: &SigninAttemptCell, timeout: Duration, cancel: F)
+where
+    F: FnOnce(String) -> Fut,
+    Fut: Future<Output = Result<(), ShellError>>,
+{
+    let Some(attempt_id) = record.take() else {
+        return;
+    };
+    let _ = tokio::time::timeout(timeout, cancel(attempt_id)).await;
+}
+
+/// The window-close and exit hooks' whole body.
+pub async fn cancel_recorded(record: &SigninAttemptCell, token: Option<String>) {
+    cancel_within(record, hub::SIGNIN_TIMEOUT, move |attempt_id| async move {
+        cancel_attempt(&attempt_id, token.as_deref()).await.map(|_| ())
+    })
+    .await;
+}
+
 /// One socket per webview window, owned by the managed registry: a new call
 /// replaces the window's prior task, the `Destroyed` listener installed at
 /// setup or a generation-scoped `unsubscribe_hub_events` aborts it, and a failed
@@ -212,9 +464,8 @@ pub async fn subscribe_hub_events(
         }
     };
     // The bearer is added inside `hub::connect` and nowhere else.
-    let token = current_token(&cell).ok_or_else(|| {
-        ShellError::new("HUB_TOKEN_UNCONFIGURED", "the Hub token is not configured")
-    })?;
+    let token = current_token(&cell);
+    let token = required_token(token.as_deref())?.to_string();
     let label = window.label().to_string();
     let registry = Arc::clone(registry.inner());
 
@@ -449,5 +700,241 @@ mod tests {
         assert_eq!(error.code, "ENV_UNAVAILABLE");
         assert!(error.message.contains("PROBE_BUSY"));
         assert_eq!(probe_result(503, "not json").unwrap_err().code, "ENV_UNAVAILABLE");
+    }
+
+    /// `ATTEMPT_ID` in `packages/hub/src/signin.ts`: the same set of ids is
+    /// accepted and refused on both sides of the boundary.
+    #[test]
+    fn signin_attempt_ids_follow_the_hub_pattern() {
+        for good in ["abcdefgh", "a1b2c3d4-e5f6-7890-abcd-ef0123456789", "A_b-1234"] {
+            assert!(attempt_id_valid(good), "{good}");
+        }
+        let longest = "a".repeat(64);
+        assert!(attempt_id_valid(&longest), "64 characters is the inclusive bound");
+        let too_long = "a".repeat(65);
+        for bad in [
+            "",
+            "short",
+            too_long.as_str(),
+            "spaces in id",
+            "slash/id",
+            "dot.id",
+            "plus+id",
+            "attempt-1234\n",
+        ] {
+            assert!(!attempt_id_valid(bad), "{bad:?}");
+        }
+    }
+
+    /// A malformed id and an absent token are both decided before the transport
+    /// is built: the closure below marks any request as a failure.
+    #[tokio::test]
+    async fn signin_start_refuses_a_malformed_id_or_an_absent_token_without_a_request() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let called = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&called);
+        let refused = signin_start_via("not an id", Some("token"), move |_body, _token| {
+            flag.store(true, Ordering::SeqCst);
+            async {
+                Ok((202, String::from(r#"{"attempt":{"attemptId":"attempt-1234"}}"#)))
+            }
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(refused.code, "BAD_REQUEST");
+        assert!(!called.load(Ordering::SeqCst), "no request for a malformed id");
+
+        let flag = Arc::clone(&called);
+        let refused = signin_start_via("attempt-1234", None, move |_body, _token| {
+            flag.store(true, Ordering::SeqCst);
+            async {
+                Ok((202, String::from(r#"{"attempt":{"attemptId":"attempt-1234"}}"#)))
+            }
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(refused.code, "HUB_TOKEN_UNCONFIGURED");
+        assert!(!called.load(Ordering::SeqCst), "no request without a bearer");
+    }
+
+    /// The bearer and the page's id are what the transport receives, and the
+    /// 202 attempt is passed through unchanged.
+    #[tokio::test]
+    async fn signin_start_sends_the_minted_id_with_the_bearer() {
+        let started = signin_start_via("attempt-1234", Some("test-token"), |body, token| {
+            assert_eq!(body, serde_json::json!({ "attemptId": "attempt-1234" }));
+            assert_eq!(token, "test-token");
+            async {
+                Ok((
+                    202,
+                    String::from(
+                        r#"{"attempt":{"attemptId":"attempt-1234","status":"starting"}}"#,
+                    ),
+                ))
+            }
+        })
+        .await
+        .unwrap();
+        assert!(started.started);
+        assert_eq!(started.attempt["attemptId"], "attempt-1234");
+        assert_eq!(started.attempt["status"], "starting");
+    }
+
+    #[test]
+    fn signin_start_adopts_a_busy_hub_and_maps_refusals() {
+        let busy = r#"{"error":{"code":"SIGNIN_BUSY","message":"another sign-in attempt is active","details":{"attempt":{"attemptId":"attempt-9999","status":"awaiting_browser"}}}}"#;
+        let adopted = start_result(409, busy).unwrap();
+        assert!(!adopted.started);
+        assert_eq!(adopted.attempt["attemptId"], "attempt-9999");
+        assert_eq!(adopted.attempt["status"], "awaiting_browser");
+
+        // The Hub's own code reaches the message; the body never does.
+        let unavailable = start_result(503, r#"{"error":{"code":"SHUTTING_DOWN"}}"#).unwrap_err();
+        assert_eq!(unavailable.code, "SIGNIN_UNAVAILABLE");
+        assert!(unavailable.message.contains("SHUTTING_DOWN"));
+
+        for (status, body, code) in [
+            (400, r#"{"error":{"code":"BAD_REQUEST"}}"#, "BAD_REQUEST"),
+            (401, r#"{"error":{"code":"UNAUTHORIZED"}}"#, "BAD_REQUEST"),
+            (409, r#"{"error":{"code":"SIGNIN_NOT_ACTIVE"}}"#, "BAD_REQUEST"),
+            (503, r#"{"error":{"code":"SIGNIN_UNAVAILABLE"}}"#, "SIGNIN_UNAVAILABLE"),
+            (500, "not json", "SIGNIN_UNAVAILABLE"),
+        ] {
+            assert_eq!(start_result(status, body).unwrap_err().code, code, "{body}");
+        }
+
+        // A success or a busy answer without a readable attempt cannot be adopted.
+        assert_eq!(
+            start_result(202, r#"{"attempt":null}"#).unwrap_err().code,
+            "SIGNIN_BAD_RESPONSE"
+        );
+        assert_eq!(start_result(202, "not json").unwrap_err().code, "SIGNIN_BAD_RESPONSE");
+        assert_eq!(
+            start_result(409, r#"{"error":{"code":"SIGNIN_BUSY","details":{}}}"#)
+                .unwrap_err()
+                .code,
+            "SIGNIN_BAD_RESPONSE"
+        );
+    }
+
+    #[test]
+    fn signin_cancel_answers_the_attempt_and_maps_refusals() {
+        let attempt = cancel_result(
+            202,
+            r#"{"attempt":{"attemptId":"attempt-1234","status":"cancelling"}}"#,
+        )
+        .unwrap();
+        assert_eq!(attempt["status"], "cancelling");
+
+        assert_eq!(
+            cancel_result(
+                409,
+                r#"{"error":{"code":"SIGNIN_NOT_ACTIVE","details":{"attemptId":"attempt-1234"}}}"#
+            )
+            .unwrap_err()
+            .code,
+            "SIGNIN_NOT_ACTIVE"
+        );
+        assert_eq!(
+            cancel_result(400, r#"{"error":{"code":"BAD_REQUEST"}}"#).unwrap_err().code,
+            "BAD_REQUEST"
+        );
+        // A shutdown has no active attempt to cancel: the refusal stays in the
+        // contract's set, with the Hub's own code in the message.
+        let shutting_down =
+            cancel_result(503, r#"{"error":{"code":"SHUTTING_DOWN"}}"#).unwrap_err();
+        assert_eq!(shutting_down.code, "SIGNIN_NOT_ACTIVE");
+        assert!(shutting_down.message.contains("SHUTTING_DOWN"));
+        // A 202 without a readable attempt is a bad response, never a success.
+        assert_eq!(
+            cancel_result(202, r#"{"attempt":null}"#).unwrap_err().code,
+            "SIGNIN_BAD_RESPONSE"
+        );
+    }
+
+    #[test]
+    fn signin_status_passes_the_snapshot_and_refuses_unreadable_ones() {
+        let snapshot = serde_json::json!({
+            "available": true,
+            "attempt": { "attemptId": "attempt-1234", "status": "succeeded" }
+        });
+        assert_eq!(status_result(200, &snapshot.to_string()).unwrap(), snapshot);
+
+        let idle = r#"{"available":false,"reason":"RUNTIME_UNAVAILABLE","attempt":null}"#;
+        assert_eq!(status_result(200, idle).unwrap()["available"], false);
+
+        for body in [
+            r#"{"available":true}"#,
+            r#"{"attempt":null}"#,
+            r#"{"available":"yes","attempt":null}"#,
+            r#"{"available":true,"attempt":{"status":"failed"}}"#,
+            r#"{"available":true,"attempt":{"attemptId":"","status":"failed"}}"#,
+            "not json",
+        ] {
+            assert_eq!(status_result(200, body).unwrap_err().code, "SIGNIN_BAD_RESPONSE", "{body}");
+        }
+        assert_eq!(
+            status_result(503, r#"{"error":{"code":"SHUTTING_DOWN"}}"#).unwrap_err().code,
+            "SIGNIN_BAD_RESPONSE"
+        );
+    }
+
+    /// The close and exit hooks cancel exactly the attempt `signin_start`
+    /// recorded — the started one or the adopted one.
+    #[test]
+    fn the_close_hook_records_the_started_or_adopted_attempt() {
+        let record = SigninAttemptCell::default();
+        record_attempt(&record, &serde_json::json!({ "attemptId": "started-1234" }));
+        assert_eq!(record.take(), Some("started-1234".to_string()));
+        record_attempt(&record, &serde_json::json!({ "attemptId": "adopted-5678" }));
+        assert_eq!(record.take(), Some("adopted-5678".to_string()));
+        assert!(!record.has());
+    }
+
+    /// Closing cancels the recorded attempt once, forgets it, and leaves nothing
+    /// for the next close — the sequence the window and exit hooks rely on.
+    #[tokio::test]
+    async fn closing_cancels_the_recorded_attempt_once_and_forgets_it() {
+        let record = SigninAttemptCell::default();
+        record.record("attempt-1234");
+
+        let mut sent = Vec::new();
+        cancel_within(&record, Duration::from_secs(1), |attempt_id| {
+            sent.push(attempt_id);
+            async { Ok(()) }
+        })
+        .await;
+        assert_eq!(sent, vec!["attempt-1234".to_string()]);
+        assert!(!record.has(), "the record is cleared before the close");
+
+        cancel_within(&record, Duration::from_secs(1), |attempt_id| {
+            sent.push(attempt_id);
+            async { Ok(()) }
+        })
+        .await;
+        assert_eq!(sent, vec!["attempt-1234".to_string()], "one cancel per recorded attempt");
+    }
+
+    /// A refused, unreachable or stalled cancel still forgets the record: the
+    /// window closes either way, and dsh's own expiry is the backstop.
+    #[tokio::test]
+    async fn an_unreachable_or_stalled_cancel_still_closes() {
+        let record = SigninAttemptCell::default();
+        record.record("attempt-1234");
+        cancel_within(&record, Duration::from_secs(1), |_attempt_id| async {
+            Err(ShellError::new("HUB_UNREACHABLE", "Hub unreachable: connection refused"))
+        })
+        .await;
+        assert!(!record.has(), "an unreachable Hub still clears the record");
+
+        record.record("attempt-5678");
+        let started = Instant::now();
+        cancel_within(&record, Duration::from_millis(50), |_attempt_id| async {
+            std::future::pending::<Result<(), ShellError>>().await
+        })
+        .await;
+        assert!(started.elapsed() < Duration::from_secs(1), "the wait is bounded");
+        assert!(!record.has(), "an expired wait still clears the record");
     }
 }

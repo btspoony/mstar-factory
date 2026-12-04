@@ -5,13 +5,14 @@ mod subscriptions;
 
 use std::sync::Arc;
 
-use tauri::Manager;
+use tauri::{Manager, RunEvent, WindowEvent};
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
         .manage(commands::TokenCell::default())
         .manage(Arc::new(subscriptions::SubscriptionRegistry::default()))
+        .manage(Arc::new(commands::SigninAttemptCell::default()))
         // A new document taking over the webview retires the previous page's
         // socket without needing that page's JavaScript to finish an IPC reply.
         .on_page_load(|webview, payload| {
@@ -36,8 +37,51 @@ pub fn run() {
             commands::ping_hub,
             commands::probe_env,
             commands::subscribe_hub_events,
-            commands::unsubscribe_hub_events
+            commands::unsubscribe_hub_events,
+            commands::signin_start,
+            commands::signin_cancel,
+            commands::signin_status
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        // Closing the window cancels the recorded sign-in attempt while the
+        // process is still alive. `take` guards the flight, so the
+        // `CloseRequested` this hook's own `close` raises passes straight
+        // through; an unreachable Hub or an expired wait closes anyway.
+        .on_window_event(|window, event| {
+            let WindowEvent::CloseRequested { api, .. } = event else {
+                return;
+            };
+            let record = window.state::<Arc<commands::SigninAttemptCell>>();
+            if !record.has() {
+                return;
+            }
+            api.prevent_close();
+            let record = Arc::clone(record.inner());
+            let token = commands::current_token(&window.state::<commands::TokenCell>());
+            let window = window.clone();
+            tauri::async_runtime::spawn(async move {
+                commands::cancel_recorded(&record, token).await;
+                let _ = window.close();
+            });
+        })
+        .build(tauri::generate_context!())
+        .expect("error while building tauri application")
+        // The same cancellation guards an exit that never closed the window
+        // first, then exits with this application's status.
+        .run(|app, event| {
+            let RunEvent::ExitRequested { api, .. } = event else {
+                return;
+            };
+            let record = app.state::<Arc<commands::SigninAttemptCell>>();
+            if !record.has() {
+                return;
+            }
+            api.prevent_exit();
+            let record = Arc::clone(record.inner());
+            let token = commands::current_token(&app.state::<commands::TokenCell>());
+            let app = app.clone();
+            tauri::async_runtime::spawn(async move {
+                commands::cancel_recorded(&record, token).await;
+                app.exit(0);
+            });
+        });
 }
