@@ -39,8 +39,11 @@ function renderPanel(panel: ProbePanel): void {
   errorLine.hidden = panel.error === null;
 }
 
+/** The background shell error the card renders; it outlives frames. */
+let shellError: { code: string; message: string } | null = null;
+
 function renderSignin(state: SigninState): void {
-  const copy = signinCopy(state);
+  const copy = signinCopy(state, shellError);
   signinStatusLine.textContent = copy.statusText;
   signinPrimaryButton.textContent = copy.primaryLabel;
   signinPrimaryButton.disabled = !canRetry(state);
@@ -61,17 +64,21 @@ const card = createSigninCard({
   onShellError: showShellError,
 });
 
+/** One owner: store the error and repaint through `renderSignin`. */
 function showShellError(error: { code: string; message: string } | null): void {
   if (error === null || flow.state().disposed) return;
-  signinHintLine.hidden = false;
-  signinHintLine.textContent = error.message;
+  shellError = error;
+  renderSignin(card.state());
 }
 
 signinPrimaryButton.addEventListener("click", () => {
+  // An explicit action clears the previous error; the result replaces it.
+  shellError = null;
   void card.start().then(showShellError);
 });
 
 signinCancelButton.addEventListener("click", () => {
+  shellError = null;
   void card.cancel().then(showShellError);
 });
 
@@ -91,7 +98,11 @@ const flow = createRefreshFlow({
   rows: () => rows,
   // Reconciliation rides the authenticated refresh path: after `read_hub_token`
   // and a good ping, on the initial load and every later refresh/reconnect.
-  reconcile: (generation) => card.reconcile(generation),
+  reconcile: async (generation) => {
+    // A successful reconciliation settles the previous failure; an unavailable
+    // read keeps it visible.
+    if (await card.reconcile(generation)) shellError = null;
+  },
 });
 
 onLeave(window, () => void flow.dispose());

@@ -114,16 +114,22 @@ const STATUS_TEXT: Record<SigninState["status"], string> = {
   failed: "登录失败",
 };
 
-export function signinCopy(state: SigninState): SigninCopy {
+export function signinCopy(
+  state: SigninState,
+  shellError: { readonly message: string } | null = null,
+): SigninCopy {
   const reason = state.status === "idle" ? undefined : state.reason;
   return {
     statusText: STATUS_TEXT[state.status],
     primaryLabel: state.status !== "idle" && TERMINAL[state.status] ? "Re-sign-in" : "Sign in",
     showCancel: state.status === "starting" || state.status === "awaiting_browser",
+    // The manual-open guidance outranks a background error rather than being
+    // erased by it, and a background error survives every frame that does not
+    // carry a hint of its own.
     hint:
       reason === "BROWSER_OPEN_FAILED"
         ? "无法自动打开浏览器，请手动复制下方地址到浏览器完成登录。"
-        : null,
+        : (shellError?.message ?? null),
   };
 }
 
@@ -161,9 +167,10 @@ export interface SigninCard {
   cancel(): Promise<{ code: string; message: string } | null>;
   /**
    * Reconciles from `signin_status`; called by the refresh flow once its
-   * subscription is live, keyed by that subscription's generation.
+   * subscription is live, keyed by that subscription's generation. `true` when
+   * the read was authoritative (an attempt, or proof of none).
    */
-  reconcile(generation?: number | null): Promise<void>;
+  reconcile(generation?: number | null): Promise<boolean>;
 }
 
 /**
@@ -666,8 +673,9 @@ export function createSigninCard(deps: SigninCardDeps): SigninCard {
     return flight.promise;
   };
 
-  const reconcile = async (generation: number | null = liveGeneration): Promise<void> => {
-    await restoreAndSettle(generation);
+  const reconcile = async (generation: number | null = liveGeneration): Promise<boolean> => {
+    const result = await restoreAndSettle(generation);
+    return result.kind !== "unavailable";
   };
 
   const onFrame = (event: SigninEvent): void => {

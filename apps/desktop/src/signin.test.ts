@@ -166,6 +166,18 @@ describe("signinCopy", () => {
     expect(copy.hint).toContain("手动");
   });
 
+  it("renders a background shell error and keeps the manual-open guidance", () => {
+    const shell = { code: "HUB_UNREACHABLE", message: "cancel refused" };
+    // A background error survives frames that carry no hint of their own.
+    expect(signinCopy(awaiting, shell).hint).toBe("cancel refused");
+    // The manual-open guidance outranks a background error instead of being
+    // erased by it.
+    expect(signinCopy({ ...awaiting, reason: "BROWSER_OPEN_FAILED" }, shell).hint).toContain(
+      "手动",
+    );
+    expect(signinCopy(awaiting).hint).toBeNull();
+  });
+
   it("returns no hint for any other reason or state", () => {
     expect(signinCopy(awaiting).hint).toBeNull();
     expect(signinCopy({ ...awaiting, reason: "TIMEOUT" }).hint).toBeNull();

@@ -1,6 +1,7 @@
 mod commands;
 mod error;
 mod hub;
+mod signin;
 mod subscriptions;
 
 use std::sync::Arc;
@@ -12,7 +13,7 @@ pub fn run() {
     tauri::Builder::default()
         .manage(commands::TokenCell::default())
         .manage(Arc::new(subscriptions::SubscriptionRegistry::default()))
-        .manage(Arc::new(commands::SigninAttemptCell::default()))
+        .manage(Arc::new(signin::SigninAttemptCell::default()))
         // A new document taking over the webview retires the previous page's
         // socket without needing that page's JavaScript to finish an IPC reply.
         .on_page_load(|webview, payload| {
@@ -51,7 +52,7 @@ pub fn run() {
             let WindowEvent::CloseRequested { api, .. } = event else {
                 return;
             };
-            let record = window.state::<Arc<commands::SigninAttemptCell>>();
+            let record = window.state::<Arc<signin::SigninAttemptCell>>();
             if !record.admit_shutdown() {
                 return;
             }
@@ -60,7 +61,7 @@ pub fn run() {
             let token = commands::current_token(&window.state::<commands::TokenCell>());
             let window = window.clone();
             tauri::async_runtime::spawn(async move {
-                commands::cancel_recorded(&record, token).await;
+                signin::cancel_recorded(&record, token).await;
                 let _ = window.close();
             });
         })
@@ -74,7 +75,7 @@ pub fn run() {
             let RunEvent::ExitRequested { api, .. } = event else {
                 return;
             };
-            let record = app.state::<Arc<commands::SigninAttemptCell>>();
+            let record = app.state::<Arc<signin::SigninAttemptCell>>();
             if !record.admit_shutdown() {
                 return;
             }
@@ -83,7 +84,7 @@ pub fn run() {
             let token = commands::current_token(&app.state::<commands::TokenCell>());
             let app = app.clone();
             tauri::async_runtime::spawn(async move {
-                commands::cancel_recorded(&record, token).await;
+                signin::cancel_recorded(&record, token).await;
                 app.exit(0);
             });
         });
