@@ -338,8 +338,14 @@ export function createSigninService(deps: SigninDeps): SigninService {
     if (typeof update !== "object" || update === null) return badFrame(a);
     const record = update as { type?: unknown; state?: { attempt?: unknown } | null };
     if (record.type !== "snapshot" && record.type !== "credentials-changed") return badFrame(a);
-    const view = record.state?.attempt;
-    if (view === null || typeof view !== "object") return badFrame(a);
+    if (typeof record.state !== "object" || record.state === null || !("attempt" in record.state)) {
+      return badFrame(a);
+    }
+    const view = record.state.attempt;
+    // A present-null attempt carries no attempt for this update; only a missing
+    // field or a changed id is a malformed frame.
+    if (view === null) return;
+    if (typeof view !== "object") return badFrame(a);
     const { id, phase, authorizeUrl, expiresAt, errorCode } = view as Record<string, unknown>;
     if (typeof id !== "string" || typeof phase !== "string") return badFrame(a);
     if (a.dshId === undefined) {
@@ -638,6 +644,9 @@ export function createSigninService(deps: SigninDeps): SigninService {
       if (a !== undefined) {
         if (force) {
           stopEscalation(a);
+          // The forced stop owns the verdict: a frame already buffered must not
+          // dispatch its browser URL or repaint the attempt as active.
+          a.cancelled = true;
           a.signal.abort();
         } else if (a.phase === undefined || !TERMINAL.includes(a.phase)) {
           // A decided attempt is only joined: cancelling it would repaint a terminal status.

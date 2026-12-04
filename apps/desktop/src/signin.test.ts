@@ -4,6 +4,7 @@ import {
   attemptState,
   canRetry,
   createSigninCard,
+  reconcileShellError,
   reduceSignin,
   signinCopy,
   type SigninEvent,
@@ -164,6 +165,31 @@ describe("signinCopy", () => {
     const copy = signinCopy({ ...awaiting, reason: "BROWSER_OPEN_FAILED" });
     expect(copy.hint).not.toBeNull();
     expect(copy.hint).toContain("手动");
+  });
+
+  it("renders a background shell error and keeps the manual-open guidance", () => {
+    const shell = { code: "HUB_UNREACHABLE", message: "cancel refused" };
+    // A background error survives frames that carry no hint of their own.
+    expect(signinCopy(awaiting, shell).hint).toBe("cancel refused");
+    // The manual-open guidance and a background error coexist: the actionable
+    // failure must stay visible next to the guidance.
+    const both = signinCopy({ ...awaiting, reason: "BROWSER_OPEN_FAILED" }, shell).hint;
+    expect(both).toContain("手动");
+    expect(both).toContain("cancel refused");
+    expect(signinCopy(awaiting).hint).toBeNull();
+  });
+
+  it("clears only the error a successful reconciliation set out to settle", () => {
+    const older = { code: "HUB_UNREACHABLE", message: "older" };
+    const raised = { code: "HUB_UNREACHABLE", message: "cancel refused" };
+    // A newer Cancel failure raised while this reconciliation settled a flight
+    // survives it; the error the read meant to clear goes.
+    expect(reconcileShellError(older, raised, true)).toBe(raised);
+    expect(reconcileShellError(older, older, true)).toBeNull();
+    expect(reconcileShellError(null, null, true)).toBeNull();
+    // An unavailable read clears nothing, even without a newer error.
+    expect(reconcileShellError(older, older, false)).toBe(older);
+    expect(reconcileShellError(null, raised, false)).toBe(raised);
   });
 
   it("returns no hint for any other reason or state", () => {
@@ -1335,6 +1361,28 @@ describe("createSigninCard", () => {
         message: "the answer was lost",
       });
       expect(h.card.state()).toEqual({ status: "starting", attemptId: id });
+    });
+
+    it("keeps a Cancel failure raised while a successful reconciliation settles", async () => {
+      const h = harness();
+      await unavailableRecovery(h);
+      // The page's reconciliation wrapper: an older error is what the read set
+      // out to settle, and the card raises a newer one while it runs.
+      const before = { code: "BAD_REQUEST", message: "older" };
+      const refresh = h.card.reconcile(2);
+      h.settle("signin_status", {
+        available: true,
+        attempt: { attemptId: "busy-1", status: "awaiting_browser", authorizeUrl: URL },
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+      h.reject("signin_cancel", { code: "HUB_UNREACHABLE", message: "cancel refused" });
+      const settled = await refresh;
+      const raised = h.shellErrors.at(-1) ?? null;
+      expect(settled, "the read was authoritative").toBe(true);
+      expect(raised).toEqual({ code: "HUB_UNREACHABLE", message: "cancel refused" });
+      // Only the error the read set out to settle may be cleared.
+      expect(reconcileShellError(before, raised, settled)).toBe(raised);
     });
 
     it("a SIGNIN_NOT_ACTIVE cancel reconciles instead of swallowing", async () => {

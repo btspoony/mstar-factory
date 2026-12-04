@@ -180,7 +180,7 @@ export interface RefreshFlowDeps {
    * that failed to attach. Receives that subscription's generation. Must not
    * reject.
    */
-  readonly reconcile?: (generation: number) => Promise<void>;
+  readonly reconcile?: (generation: number) => Promise<unknown>;
 }
 
 /** A snapshot of what the flow last told the page. */

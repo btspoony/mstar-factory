@@ -707,8 +707,13 @@ describe("hub sign-in service", () => {
   });
 
   it("fails BAD_FRAME on an unparsable line, a changed attempt id or a backwards phase", async () => {
+    const missingAttempt = JSON.stringify({
+      type: "snapshot",
+      state: { status: "signed-out", links: { usageUrl: "", topUpUrl: "" } },
+    });
     const cases: string[][] = [
       ["not json"],
+      [missingAttempt],
       [update("waiting-browser", { authorizeUrl: URL }), update("waiting-browser", { authorizeUrl: URL }, "11111111-2222-4333-8444-555555555555")],
       [update("exchanging"), update("initializing")],
     ];
@@ -719,6 +724,39 @@ describe("hub sign-in service", () => {
       for (const line of lines) f.scripts[0]?.push(line);
       expect(await terminal(f)).toEqual({ attemptId: ATTEMPT, status: "failed", reason: "BAD_FRAME" });
     }
+  });
+
+  it("ignores an update whose attempt is present but null", async () => {
+    const f = fixture();
+    f.service.start(ATTEMPT);
+    await f.watch.until(() => f.scripts.length === 1);
+    f.scripts[0]?.push(update("waiting-browser", { authorizeUrl: URL }));
+    await f.watch.until(() => f.events.some((event) => event.status === "awaiting_browser"));
+    // A present-null attempt means "no attempt in this update", not a malformed frame.
+    f.scripts[0]?.push(
+      JSON.stringify({
+        type: "credentials-changed",
+        state: { status: "signed-out", links: { usageUrl: "", topUpUrl: "" }, attempt: null },
+      }),
+    );
+    f.scripts[0]?.push(update("succeeded"));
+    f.scripts[0]?.end(0);
+    expect(await terminal(f)).toEqual({ attemptId: ATTEMPT, status: "succeeded" });
+    expect(f.events.some((event) => event.reason === "BAD_FRAME")).toBe(false);
+  });
+
+  it("never opens the browser for a frame buffered after a forced stop", async () => {
+    const f = fixture();
+    f.service.start(ATTEMPT);
+    await f.watch.until(() => f.scripts.length === 1);
+    const stopping = f.service.stop(true);
+    // A waiting-browser line the child had already buffered arrives after the abort:
+    // the forced stop owns the verdict and must never dispatch its URL.
+    f.scripts[0]?.push(update("waiting-browser", { authorizeUrl: URL }));
+    f.scripts[0]?.end(null, "SIGKILL");
+    await stopping;
+    expect(f.opens).toEqual([]);
+    expect(f.service.current()).toEqual({ attemptId: ATTEMPT, status: "cancelled" });
   });
 
   it("fails STDIN_FAILED when the child exposes no stdin", async () => {
