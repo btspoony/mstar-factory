@@ -695,16 +695,26 @@ pub async fn signin_status(cell: State<'_, TokenCell>) -> Result<serde_json::Val
     status_result(status, &body)
 }
 
-/// The attempt the Hub reports as active, for a shutdown reconciling a start
-/// whose answer never arrived.
+/// The attempt a retry or a shutdown may act on. The Hub keeps terminal attempts
+/// in its snapshot, so only a live one blocks a retry or is cancelled.
+fn live_attempt(attempt: Option<&serde_json::Value>) -> Option<serde_json::Value> {
+    attempt
+        .filter(|attempt| {
+            matches!(
+                attempt.get("status").and_then(serde_json::Value::as_str),
+                Some("starting" | "awaiting_browser" | "cancelling")
+            )
+        })
+        .cloned()
+}
+
+/// The attempt the Hub reports as active, for a retry or a shutdown reconciling
+/// a start whose answer never arrived.
 async fn active_attempt(token: Option<&str>) -> Result<Option<serde_json::Value>, ShellError> {
     let token = required_token(token)?;
     let (status, body) = hub::get_signin(Some(token)).await?;
     let snapshot = status_result(status, &body)?;
-    Ok(match snapshot.get("attempt") {
-        None | Some(serde_json::Value::Null) => None,
-        Some(attempt) => Some(attempt.clone()),
-    })
+    Ok(live_attempt(snapshot.get("attempt")))
 }
 
 /// The whole shutdown: wait for the flight (a queued or in-transport start, or
@@ -2094,6 +2104,69 @@ mod tests {
             .unwrap();
         assert!(retried.started, "a later retry proceeds once the Hub answers");
         assert_eq!(retried.attempt["attemptId"], "attempt-cccc");
+    }
+
+    /// The Hub keeps terminal attempts in its snapshot. A retry that finds only
+    /// a terminal one treats it as no active attempt and sends its own request.
+    #[tokio::test]
+    async fn a_retry_after_a_lost_answer_posts_past_a_terminal_attempt() {
+        for terminal in ["succeeded", "failed", "expired", "cancelled"] {
+            let cell = SigninAttemptCell::default();
+            let _ = cell
+                .start("attempt-aaaa", Some("token"), |_body, _token| async {
+                    Err(ShellError::new("HUB_UNREACHABLE", "the answer never arrived"))
+                })
+                .await;
+            let snapshot = serde_json::json!({
+                "available": true,
+                "attempt": { "attemptId": "attempt-9999", "status": terminal }
+            });
+
+            let mut posted = false;
+            let retried = cell
+                .start_with(
+                    "attempt-bbbb",
+                    Some("token"),
+                    |_body, _token| {
+                        posted = true;
+                        async {
+                            Ok((
+                                202,
+                                String::from(
+                                    r#"{"attempt":{"attemptId":"attempt-bbbb","status":"starting"}}"#,
+                                ),
+                            ))
+                        }
+                    },
+                    move || {
+                        let attempt = snapshot.get("attempt").cloned();
+                        async move { Ok(live_attempt(attempt.as_ref())) }
+                    },
+                )
+                .await
+                .unwrap();
+            assert!(posted, "{terminal}: a terminal attempt does not block the retry");
+            assert!(retried.started, "{terminal}");
+            assert_eq!(retried.attempt["attemptId"], "attempt-bbbb");
+        }
+    }
+
+    /// Only a live attempt is reconciliation's answer; a terminal one is not.
+    #[test]
+    fn only_a_live_attempt_counts_as_active() {
+        for live in ["starting", "awaiting_browser", "cancelling"] {
+            let attempt = serde_json::json!({ "attemptId": "attempt-1234", "status": live });
+            assert_eq!(
+                live_attempt(Some(&attempt)),
+                Some(attempt),
+                "{live} is active"
+            );
+        }
+        for terminal in ["succeeded", "failed", "expired", "cancelled"] {
+            let attempt = serde_json::json!({ "attemptId": "attempt-1234", "status": terminal });
+            assert_eq!(live_attempt(Some(&attempt)), None, "{terminal} is not active");
+        }
+        assert_eq!(live_attempt(None), None);
     }
 
     /// A shutdown admitted while a retry is reconciling still sees the ownership:
