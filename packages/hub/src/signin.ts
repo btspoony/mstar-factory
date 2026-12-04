@@ -261,13 +261,15 @@ export function createSigninService(deps: SigninDeps): SigninService {
   let active: Active | undefined;
   let stopped = false;
   // The descriptor pins the approved inode for the service's lifetime, so a directory re-created
-  // at the same path can never inherit its device/inode. Pinning at construction protects the
-  // longest window; a transient open failure is retried at each attempt, never remembered.
+  // at the same path can never inherit its device/inode. The construction outcome is final: a home
+  // that could not be pinned is never re-opened, because a replacement could hand back a reused
+  // device/inode and be accepted as the startup identity.
   let home: HomeHandle | undefined;
+  let unpinned: SigninReason | undefined;
   try {
     home = open(dshHome);
-  } catch {
-    home = undefined;
+  } catch (error) {
+    unpinned = identityRefused(error) ? "HOME_CHANGED" : "LAUNCH_FAILED";
   }
   /** The last attempt whose tree outlived the bounded reclaim: its slot is never released. */
   let cleanupFailure: { readonly attemptId: string; readonly tree: TreeState } | undefined;
@@ -471,18 +473,12 @@ export function createSigninService(deps: SigninDeps): SigninService {
   };
 
   /**
-   * Pins the approved home and names why it cannot be used: an identity refusal is HOME_CHANGED,
-   * while an ordinary descriptor-open failure (EMFILE, EACCES) says nothing about the identity and
-   * is retried on the next attempt instead of being remembered.
+   * Names why the approved home cannot be used. An identity refusal is HOME_CHANGED, while an
+   * ordinary descriptor-open failure (EMFILE, EACCES) stays LAUNCH_FAILED; either verdict is the
+   * one recorded at construction and is never re-decided against a re-created directory.
    */
   const homeFailure = (): SigninReason | undefined => {
-    if (home === undefined) {
-      try {
-        home = open(dshHome);
-      } catch (error) {
-        return identityRefused(error) ? "HOME_CHANGED" : "LAUNCH_FAILED";
-      }
-    }
+    if (home === undefined) return unpinned;
     return homeHolds(home) ? undefined : "HOME_CHANGED";
   };
 

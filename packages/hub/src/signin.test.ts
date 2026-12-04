@@ -949,12 +949,12 @@ describe("hub sign-in service", () => {
     services.push(service);
     service.start(ATTEMPT);
     expect(await terminalOf(events, changes)).toEqual({ attemptId: ATTEMPT, status: "failed", reason: "LAUNCH_FAILED" });
-    // Construction and the attempt each tried; a resource failure is never cached as an identity verdict.
-    expect(opens).toBe(2);
+    // The construction open is the only one: a resource failure is never cached as an identity verdict.
+    expect(opens).toBe(1);
     expect(asserted).toBe(0);
   });
 
-  it("retries the home pin after a transient open failure and runs the attempt", async () => {
+  it("never re-opens an unpinned home for a later attempt", async () => {
     let opens = 0;
     const f = fixture({
       open: (approved) => {
@@ -962,16 +962,58 @@ describe("hub sign-in service", () => {
         if (opens === 1) {
           throw new HomeOpenError(approved.path, Object.assign(new Error("EMFILE"), { code: "EMFILE" }));
         }
+        // A retry would succeed here; the construction-time verdict must stand instead.
         return openHome(approved);
       },
     });
     f.service.start(ATTEMPT);
-    await f.watch.until(() => f.scripts.length === 1);
-    expect(opens).toBe(2);
-    expect(f.asserts).toHaveLength(1);
-    f.scripts[0]?.push(update("succeeded"));
-    f.scripts[0]?.end(0);
-    expect(await terminal(f)).toEqual({ attemptId: ATTEMPT, status: "succeeded" });
+    expect(await terminal(f)).toEqual({ attemptId: ATTEMPT, status: "failed", reason: "LAUNCH_FAILED" });
+    expect(opens).toBe(1);
+    expect(f.asserts).toEqual([]);
+    expect(f.launches).toEqual([]);
+  });
+
+  it("stays fail-closed on a construction-time open failure even after the home is replaced", async () => {
+    const home = managedHome();
+    const events: SigninAttempt[] = [];
+    const changes = watch();
+    let opens = 0;
+    let asserted = 0;
+    let launched = false;
+    const service = createSigninService({
+      ...home,
+      open: (approved) => {
+        opens += 1;
+        if (opens === 1) {
+          throw new HomeOpenError(approved.path, Object.assign(new Error("EMFILE"), { code: "EMFILE" }));
+        }
+        // A retrying implementation would re-open here; the service must never ask again.
+        return openHome(approved);
+      },
+      assert: async () => {
+        asserted += 1;
+        changes.changed();
+        return ok;
+      },
+      launch: () => {
+        launched = true;
+        throw new Error("must not launch");
+      },
+      emit: (attempt) => {
+        events.push(attempt);
+        changes.changed();
+      },
+    });
+    services.push(service);
+    // APFS does not readily reuse a directory inode, so the reuse itself cannot be reproduced
+    // locally; the guarantee under test is that the service never re-opens, so it can never be accepted.
+    rmSync(home.dshHome.path, { recursive: true, force: true });
+    mkdirSync(home.dshHome.path);
+    service.start(ATTEMPT);
+    expect(await terminalOf(events, changes)).toEqual({ attemptId: ATTEMPT, status: "failed", reason: "LAUNCH_FAILED" });
+    expect(opens).toBe(1);
+    expect(asserted).toBe(0);
+    expect(launched).toBe(false);
   });
 
   it("observes protocol lines without retaining raw child output", async () => {
