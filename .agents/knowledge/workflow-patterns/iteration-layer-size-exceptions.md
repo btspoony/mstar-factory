@@ -26,7 +26,7 @@ That stop used to become a question to the owner for every oversized candidate. 
 
 ## Authorization record
 
-The authorization is `.agents/adr/implemented/process/2026-12-04-iteration-layer-size-exception-preauthorization.md`, an implemented process ADR owned by the repository owner. This knowledge note explains how to apply that record; it grants no authorization itself, and quoting the owner's instruction here would make guidance the carrier of a decision only the ADR may carry.
+The authorization is `.agents/adr/implemented/process/2026-12-04-iteration-layer-size-exception-preauthorization.md`, an implemented process ADR owned by the repository owner and registered in the store catalog as `iteration-layer-size-exception-preauthorization`. This knowledge note explains how to apply that record; it grants no authorization itself, and quoting the owner's instruction here would make guidance the carrier of a decision only the ADR may carry.
 
 The ADR covers size-exception questions only. It is not a per-layer approval — each layer above the stop still carries its own measured exception entry and PR disclosure (Guidance 5–7) — and it stays in force until the owner revokes it in writing or a successor ADR replaces it, after which later layers return to ask-before-publication.
 
