@@ -1,12 +1,12 @@
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import type * as NodeFs from "node:fs";
 import { EventEmitter, getEventListeners } from "node:events";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { PassThrough } from "node:stream";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { DshTarget, GuardOptions, GuardReport } from "./dsh/guard.ts";
-import { guardedEnv } from "./dsh/guard.ts";
+import { assertDsh, guardedEnv, type DshTarget, type GuardOptions, type GuardReport } from "./dsh/guard.ts";
+import { DSH_PIN, type RunDsh } from "./dsh/pin.ts";
 import type { TreeChild, TreeExit, TreeOptions, TreeState } from "./dsh/process.ts";
 import type { HomeIdentity } from "./dsh/snapshot.ts";
 import {
@@ -16,6 +16,7 @@ import {
   SIGNIN_DEADLINE_MS,
   type SigninAttempt,
   type SigninDeps,
+  type SigninRetained,
   type SigninService,
 } from "./signin.ts";
 
@@ -868,7 +869,8 @@ function joined(f: Fixture, refusal: "SIGNIN_NOT_ACTIVE" | "SHUTTING_DOWN" = "SI
 
 describe("hub sign-in audit surfaces", () => {
   it("keeps the grant token, the API key and the dsh attempt id off every Hub surface", async () => {
-    const f = fixture();
+    const retained: SigninRetained[] = [];
+    const f = fixture({ inspect: (state) => retained.push(state) });
     const inherited = process.env["MSTAR_AUDIT_SECRET"];
     process.env["MSTAR_AUDIT_SECRET"] = GRANT;
     const written: string[] = [];
@@ -884,6 +886,12 @@ describe("hub sign-in audit surfaces", () => {
       child.push(update("waiting-browser", { authorizeUrl: URL, accessToken: GRANT, apiKey: API_KEY }));
       child.child.stderr.emit("data", Buffer.from(`debug ${GRANT} ${API_KEY}\n`));
       await f.watch.until(() => f.events.length === 2);
+      // The service's in-memory state, observed while the token-bearing update is still the active
+      // attempt: the seam sees the retained fields, not only their terminal projection.
+      expect(retained.some((state) => state.phase === "waiting-browser" && state.dshAttemptId === DSH_ID)).toBe(true);
+      expect(leaked({ retained, current: f.service.current() }, [GRANT, API_KEY, CREDENTIAL])).toEqual([]);
+      expect(f.service.current()?.authorizeUrl).toBe(URL);
+
       f.service.cancel(ATTEMPT);
       await f.watch.until(() => child.frames.includes(`cancel ${DSH_ID}`));
       child.push(update("cancelled", { accessToken: GRANT }));
@@ -901,6 +909,14 @@ describe("hub sign-in audit surfaces", () => {
         stderr: written.join(""),
       };
       expect(leaked(surfaces, [GRANT, API_KEY, DSH_ID, CREDENTIAL])).toEqual([]);
+      expect(leaked(retained, [GRANT, API_KEY, CREDENTIAL])).toEqual([]);
+      // A new retained field must be added here deliberately, so the audited projection cannot drift.
+      expect([...new Set(retained.flatMap((state) => Object.keys(state)))].sort()).toEqual([
+        "attemptId",
+        "authorizeUrl",
+        "dshAttemptId",
+        "phase",
+      ]);
       // The id and the cancel live on the process channel; the card sees only the Hub's attempt.
       expect(child.frames).toEqual(["start", `cancel ${DSH_ID}`]);
       expect(ended).toEqual({ attemptId: ATTEMPT, status: "cancelled" });
@@ -946,6 +962,64 @@ describe("hub sign-in audit surfaces", () => {
     // The recorder sees this graph: the home itself is verified before every spawn.
     for (const home of homes) expect(accesses).toContain(home);
     expect(accesses.filter((path) => basename(path) === CREDENTIAL)).toEqual([]);
+  });
+
+  it("runs the production guard under the recorder for a pass and a refusal", async () => {
+    accesses.length = 0;
+    const snapshot: unknown = JSON.parse(
+      readFileSync(new globalThis.URL("./dsh/snapshots/console.json", import.meta.url), "utf8"),
+    );
+    if (typeof snapshot !== "object" || snapshot === null || !("config" in snapshot)) {
+      throw new Error("the committed console snapshot carries no config");
+    }
+    const dump = snapshot.config;
+    const guardRun =
+      (version: string): RunDsh =>
+      async (stage) =>
+        stage === "version" ? `${version}\n` : JSON.stringify(dump);
+    const prepare = (version: string): { f: Fixture; reports: GuardReport[] } => {
+      const reports: GuardReport[] = [];
+      const f = fixture({
+        // The production guard runs; only its lower-level materializer and run are controlled.
+        assert: async (target, options) => {
+          const report = await assertDsh(target, { ...options, run: guardRun(version), materialize: async () => {} });
+          reports.push(report);
+          return report;
+        },
+      });
+      writeFileSync(join(f.home.dshHome.path, CREDENTIAL), "token: fixture\n", { mode: 0o600 });
+      f.service.start(ATTEMPT);
+      return { f, reports };
+    };
+
+    const lock = mkdtempSync(join(tmpdir(), "mstar-signin-locks-"));
+    const previous = process.env["MSTAR_LOCK_DIR"];
+    process.env["MSTAR_LOCK_DIR"] = lock;
+    try {
+      const passed = prepare(DSH_PIN.version);
+      await passed.f.watch.until(() => passed.f.scripts.length === 1);
+      passed.f.scripts[0]!.push(update("succeeded"));
+      passed.f.scripts[0]!.end(0);
+      expect(await terminal(passed.f)).toEqual({ attemptId: ATTEMPT, status: "succeeded" });
+      expect(passed.reports).toHaveLength(1);
+      expect(passed.reports[0]?.ok).toBe(true);
+      expect(passed.f.launches).toHaveLength(1);
+
+      const refusedRun = prepare("0.0.0");
+      expect(await terminal(refusedRun.f)).toEqual({ attemptId: ATTEMPT, status: "failed", reason: "ASSERT_FAILED" });
+      // The refusal is the real guard's version verdict, not an unexpected throw mapped to one.
+      expect(refusedRun.reports[0]?.ok).toBe(false);
+      expect(refusedRun.reports[0]?.violations).toEqual([{ kind: "version", expected: DSH_PIN.version, found: "0.0.0" }]);
+      expect(refusedRun.f.launches).toEqual([]);
+
+      // The recorder saw each guard's own filesystem work, and never the credential store.
+      for (const run of [passed, refusedRun]) expect(accesses).toContain(run.f.home.dshHome.path);
+      expect(accesses.filter((path) => basename(path) === CREDENTIAL)).toEqual([]);
+    } finally {
+      if (previous === undefined) delete process.env["MSTAR_LOCK_DIR"];
+      else process.env["MSTAR_LOCK_DIR"] = previous;
+      rmSync(lock, { recursive: true, force: true });
+    }
   });
 
   it("leaves no owned child, listener or active attempt on any terminal path", async () => {

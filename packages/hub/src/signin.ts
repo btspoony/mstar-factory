@@ -75,6 +75,17 @@ export interface SigninRuntime {
   readonly dshHome: HomeIdentity;
 }
 
+/** The retained read of one in-flight attempt: the in-memory fields, never the raw line buffer. */
+export interface SigninRetained {
+  readonly attemptId: string;
+  readonly dshAttemptId?: string;
+  readonly phase?: string;
+  readonly authorizeUrl?: string;
+  readonly expiresAt?: number;
+  readonly errorCode?: string;
+  readonly reason?: string;
+}
+
 export interface SigninDeps extends SigninRuntime {
   readonly assert?: typeof assertDsh;
   readonly launch?: typeof launchTree;
@@ -85,6 +96,8 @@ export interface SigninDeps extends SigninRuntime {
   /** Test seam: production uses `SIGNIN_CANCEL_GRACE_MS`. */
   readonly cancelGraceMs?: number;
   readonly emit?: (attempt: SigninAttempt) => void;
+  /** Test seam: sees the retained fields after each accepted line; production omits it. */
+  readonly inspect?: (retained: SigninRetained) => void;
 }
 
 export type SigninStart =
@@ -149,6 +162,19 @@ function same(left: SigninAttempt | null, right: SigninAttempt): boolean {
   );
 }
 
+/** The audit read of the retained attempt: the fields the service keeps, never the raw line buffer. */
+function retainedOf(a: Active): SigninRetained {
+  return {
+    attemptId: a.attemptId,
+    ...(a.dshId === undefined ? {} : { dshAttemptId: a.dshId }),
+    ...(a.phase === undefined ? {} : { phase: a.phase }),
+    ...(a.authorizeUrl === undefined ? {} : { authorizeUrl: a.authorizeUrl }),
+    ...(a.expiresAt === undefined ? {} : { expiresAt: a.expiresAt }),
+    ...(a.errorCode === undefined ? {} : { errorCode: a.errorCode }),
+    ...(a.reason === undefined ? {} : { reason: a.reason }),
+  };
+}
+
 /** Writes one LF-terminated trigger frame; a child that already left rejects through its callback. */
 function writeFrame(child: TreeChild, text: string): Promise<void> {
   const stdin = child.stdin;
@@ -175,6 +201,7 @@ export function createSigninService(deps: SigninDeps): SigninService {
     now = Date.now,
     cancelGraceMs = SIGNIN_CANCEL_GRACE_MS,
     emit,
+    inspect,
   } = deps;
 
   let attempt: SigninAttempt | null = null;
@@ -262,6 +289,8 @@ export function createSigninService(deps: SigninDeps): SigninService {
     else if (a.phase === "waiting-browser") delete a.authorizeUrl;
     if (typeof expiresAt === "number") a.expiresAt = expiresAt;
     if (typeof errorCode === "string" && ERROR_CODES.includes(errorCode)) a.errorCode = errorCode as SigninErrorCode;
+    // The audit seam sees the update while it is being processed, before any terminal short-circuit.
+    inspect?.(retainedOf(a));
     // A terminal update only records the outcome: the event follows the collection.
     if (TERMINAL.includes(a.phase)) {
       stopEscalation(a);
