@@ -299,6 +299,34 @@ describe("createSigninCard", () => {
     });
   });
 
+  it("a busy adoption reconciles against the latest buffered event for that attempt", async () => {
+    const h = harness();
+    const started = h.card.start();
+    const minted = h.attemptIdOf("signin_start");
+    h.card.onFrame({
+      type: "signin.attempt",
+      attemptId: "b-1",
+      status: "awaiting_browser",
+      authorizeUrl: "https://accounts.example.com/authorize?x=1",
+    });
+    // The card keeps showing the minted attempt while the start is pending.
+    expect(h.card.state()).toEqual({ status: "starting", attemptId: minted });
+    h.card.onFrame({ type: "signin.attempt", attemptId: "b-1", status: "succeeded" });
+    h.settle("signin_start", {
+      started: false,
+      attempt: {
+        attemptId: "b-1",
+        status: "awaiting_browser",
+        authorizeUrl: "https://accounts.example.com/authorize?x=1",
+      },
+    });
+    await started;
+    // B's buffered terminal wins over the response's stale awaiting_browser
+    // snapshot, and its authorizeUrl does not survive.
+    expect(h.card.state()).toEqual({ status: "succeeded", attemptId: "b-1" });
+    expect(canRetry(h.card.state())).toBe(true);
+  });
+
   it("drops a busy adoption once any event touched the card after the request", async () => {
     const h = harness();
     const started = h.card.start();

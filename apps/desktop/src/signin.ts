@@ -168,6 +168,22 @@ export interface SigninCard {
 export function createSigninCard(deps: SigninCardDeps): SigninCard {
   let state: SigninState = { status: "idle" };
   let revision = 0;
+  /** In-flight `signin_start` requests; foreign events buffer only while > 0. */
+  let startPending = 0;
+  /**
+   * The latest `signin.attempt` event for an attempt other than the card's,
+   * kept while a start is pending so an authoritative busy adoption reconciles
+   * against it instead of the response's possibly stale snapshot. Buffering is
+   * not a mutation: it deliberately does not advance the revision, or it would
+   * supersede the very response it exists to correct.
+   */
+  let foreign: SigninEvent | null = null;
+  // Accessors: onFrame mutates `foreign` while a request is in flight, which
+  // the narrowing in start() cannot see.
+  const readForeign = (): SigninEvent | null => foreign;
+  const clearForeign = (): void => {
+    foreign = null;
+  };
 
   const apply = (next: SigninState): void => {
     if (next === state) return;
@@ -188,6 +204,8 @@ export function createSigninCard(deps: SigninCardDeps): SigninCard {
     const attemptId = crypto.randomUUID();
     apply({ status: "starting", attemptId });
     const request = revision;
+    clearForeign();
+    startPending += 1;
     try {
       const result = (await deps.invoke("signin_start", { attemptId })) as SigninStartResult;
       // Any intervening event or user action supersedes this response.
@@ -195,15 +213,27 @@ export function createSigninCard(deps: SigninCardDeps): SigninCard {
       if (result.started) {
         applyAttempt(result.attempt);
       } else {
-        // A busy Hub named the active attempt: adopted only because the card
-        // is untouched since the request — the id is authoritative.
-        apply(attemptState(result.attempt));
+        // A busy Hub named the active attempt: adopted because the card is
+        // untouched since the request — but reconciled against the latest
+        // event buffered for that attempt, so a stale snapshot in the
+        // response cannot regress what the stream already reported.
+        const adopted = attemptState(result.attempt);
+        // onFrame may have buffered while the invoke was in flight.
+        const buffered = readForeign();
+        apply(
+          buffered !== null && buffered.attemptId === result.attempt.attemptId
+            ? reduceSignin(adopted, buffered)
+            : adopted,
+        );
+        clearForeign();
       }
       return null;
     } catch (error) {
       if (!deps.isLive() || revision !== request) return null;
       apply({ status: "idle" });
       return toShellError(error);
+    } finally {
+      startPending -= 1;
     }
   };
 
@@ -250,6 +280,19 @@ export function createSigninCard(deps: SigninCardDeps): SigninCard {
 
   const onFrame = (event: SigninEvent): void => {
     if (!deps.isLive()) return;
+    if (
+      startPending > 0 &&
+      event.type === "signin.attempt" &&
+      event.attemptId !== undefined &&
+      (state.status === "idle" || event.attemptId !== state.attemptId)
+    ) {
+      // Another attempt's event while a start is pending: buffer the latest
+      // for the busy-adoption reconciliation; the card keeps showing the
+      // minted attempt, and the revision stays put so the pending response
+      // is not superseded.
+      foreign = event;
+      return;
+    }
     apply(reduceSignin(state, event));
   };
 
