@@ -49,8 +49,6 @@ function renderPanel(panel: ProbePanel): void {
 
 /** The background shell error the card renders, tagged with what raised it. */
 let shellError: HintError | null = null;
-/** True while a restore runs; a background failure then belongs to it. */
-let reconciling = false;
 
 function renderSignin(state: SigninState): void {
   const copy = signinCopy(state, shellError?.error ?? null);
@@ -71,7 +69,7 @@ const card = createSigninCard({
   invoke: (command, args) => invoke(command, args),
   render: renderSignin,
   isLive: () => !flow.state().disposed,
-  onShellError: showBackgroundError,
+  onShellError: (error, origin) => showShellError(origin)(error),
 });
 
 /** One owner: store the error with its origin and repaint through `renderSignin`. */
@@ -81,11 +79,6 @@ function showShellError(origin: HintError["origin"]) {
     shellError = { error, origin };
     renderSignin(card.state());
   };
-}
-
-/** A background failure is reconcile-owned only while a restore is running. */
-function showBackgroundError(error: ShellError | null): void {
-  showShellError(reconciling ? "reconcile" : "background")(error);
 }
 
 const showActionError = showShellError("action");
@@ -119,18 +112,13 @@ const flow = createRefreshFlow({
   // and a good ping, on the initial load and every later refresh/reconnect.
   reconcile: async (generation) => {
     const before = shellError;
-    reconciling = true;
-    try {
-      const settled = await card.reconcile(generation);
-      const next = reconcileShellError(before, shellError, settled);
-      if (next !== shellError) {
-        // A successful reconciliation clears only its own stale error; a newer
-        // failure raised meanwhile repainted through `showShellError` and stays.
-        shellError = next;
-        renderSignin(card.state());
-      }
-    } finally {
-      reconciling = false;
+    const settled = await card.reconcile(generation);
+    const next = reconcileShellError(before, shellError, settled);
+    if (next !== shellError) {
+      // A successful reconciliation clears only its own stale error; a newer
+      // failure raised meanwhile repainted through `showShellError` and stays.
+      shellError = next;
+      renderSignin(card.state());
     }
   },
 });

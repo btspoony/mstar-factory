@@ -857,6 +857,22 @@ describe("hub sign-in service", () => {
     expect(f.service.cancel(ATTEMPT)).toEqual({ ok: false, code: "SHUTTING_DOWN" });
   });
 
+  it("keeps a protocol failure when a cancel arrives after it", async () => {
+    const f = fixture();
+    f.service.start(ATTEMPT);
+    await f.watch.until(() => f.scripts.length === 1);
+    // A malformed line fails the attempt and aborts the tree; a later cancel
+    // must not repaint that verdict as cancelled.
+    f.scripts[0]?.push("not json");
+    f.service.cancel(ATTEMPT);
+    f.scripts[0]?.end(null, "SIGKILL");
+    expect(await terminal(f)).toEqual({
+      attemptId: ATTEMPT,
+      status: "failed",
+      reason: "BAD_FRAME",
+    });
+  });
+
   it("reports cancelled when a cancel races a gated start-frame write", async () => {
     const f = fixture({}, { gateWrites: true });
     f.service.start(ATTEMPT);

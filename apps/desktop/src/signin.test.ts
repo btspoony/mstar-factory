@@ -258,10 +258,10 @@ describe("createSigninCard", () => {
     const pending: Pending[] = [];
     const calls: Call[] = [];
     const order: string[] = [];
-    const shellErrors: Array<{ code: string; message: string }> = [];
+    const shellErrors: Array<{ code: string; message: string; origin: string }> = [];
     let live = true;
     const card = createSigninCard({
-      onShellError: (error) => shellErrors.push(error),
+      onShellError: (error, origin) => shellErrors.push({ ...error, origin }),
       invoke: (command, args) => {
         calls.push({ command, args });
         order.push(`invoke:${command}`);
@@ -1250,7 +1250,9 @@ describe("createSigninCard", () => {
       expect(h.attemptIdOf("signin_cancel")).toBe("busy-1");
       h.reject("signin_cancel", { code: "HUB_UNREACHABLE", message: "cancel refused" });
       await refresh;
-      expect(h.shellErrors).toEqual([{ code: "HUB_UNREACHABLE", message: "cancel refused" }]);
+      expect(h.shellErrors).toEqual([
+        { code: "HUB_UNREACHABLE", message: "cancel refused", origin: "reconcile" },
+      ]);
       expect(h.card.state()).toEqual({
         status: "awaiting_browser",
         attemptId: "busy-1",
@@ -1331,8 +1333,46 @@ describe("createSigninCard", () => {
       await Promise.resolve();
       h.reject("signin_cancel", { code: "HUB_UNREACHABLE", message: "cancel refused" });
       for (let tick = 0; tick < 4; tick += 1) await Promise.resolve();
-      expect(h.shellErrors).toEqual([{ code: "HUB_UNREACHABLE", message: "cancel refused" }]);
+      expect(h.shellErrors).toEqual([
+        { code: "HUB_UNREACHABLE", message: "cancel refused", origin: "background" },
+      ]);
       expect(h.card.state()).toEqual({ status: "starting", attemptId: secondId });
+    });
+
+    it("a deferred Cancel failing during an unrelated refresh keeps its background origin", async () => {
+      const h = harness();
+      const first = h.card.start();
+      const firstId = h.attemptIdOf("signin_start");
+      h.settle("signin_start", startedOk(firstId));
+      await first;
+      const firstCancel = h.card.cancel();
+      expect(h.attemptIdOf("signin_cancel")).toBe(firstId);
+      h.card.onFrame({ type: "signin.attempt", attemptId: firstId, status: "cancelled" });
+      const second = h.card.start();
+      h.settle("signin_start", startedOk(h.attemptIdOf("signin_start")));
+      await h.card.cancel();
+      await second;
+
+      // An unrelated refresh is in flight when A's transport answers and the
+      // queued Cancel for B fails: the failure is not reconcile-owned.
+      const refresh = h.card.reconcile(2);
+      h.settle("signin_cancel", { attemptId: firstId, status: "cancelled" });
+      await firstCancel;
+      await Promise.resolve();
+      h.reject("signin_cancel", { code: "HUB_UNREACHABLE", message: "cancel refused" });
+      for (let tick = 0; tick < 4; tick += 1) await Promise.resolve();
+      expect(h.shellErrors.at(-1)).toEqual({
+        code: "HUB_UNREACHABLE",
+        message: "cancel refused",
+        origin: "background",
+      });
+      h.settle("signin_status", { available: true, attempt: null });
+      await refresh;
+      const owned = {
+        error: { code: "HUB_UNREACHABLE", message: "cancel refused" },
+        origin: "background" as const,
+      };
+      expect(reconcileShellError(owned, owned, true)).toBe(owned);
     });
 
     it("a failed start after the stream ended does not reconcile the dead generation", async () => {
@@ -1400,9 +1440,16 @@ describe("createSigninCard", () => {
       const settled = await refresh;
       raised = h.shellErrors.at(-1) ?? null;
       expect(settled, "the read was authoritative").toBe(true);
-      expect(raised).toEqual({ code: "HUB_UNREACHABLE", message: "cancel refused" });
+      expect(raised).toEqual({
+        code: "HUB_UNREACHABLE",
+        message: "cancel refused",
+        origin: "reconcile",
+      });
       // The failure is reconcile-owned: only that one may a later refresh clear.
-      const owned = { error: raised as { code: string; message: string }, origin: "reconcile" as const };
+      const owned = {
+        error: { code: "HUB_UNREACHABLE", message: "cancel refused" },
+        origin: "reconcile" as const,
+      };
       expect(reconcileShellError(before, owned, settled)).toBe(owned);
     });
 

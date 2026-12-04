@@ -177,8 +177,12 @@ export interface SigninCardDeps {
   readonly render: (state: SigninState) => void;
   /** The flow's live/disposed boundary; checked before every state or DOM mutation. */
   readonly isLive: () => boolean;
-  /** Surfaces a background failure (a deferred Cancel) through the page's hint. */
-  readonly onShellError?: (error: ShellError) => void;
+  /**
+   * Surfaces a background failure through the page's hint, tagged with the
+   * operation that raised it — a restore (`reconcile`) or a deferred Cancel
+   * (`background`) — so only its owner may clear it.
+   */
+  readonly onShellError?: (error: ShellError, origin: "reconcile" | "background") => void;
 }
 
 export interface SigninCard {
@@ -397,7 +401,7 @@ export function createSigninCard(deps: SigninCardDeps): SigninCard {
         (state.status === "starting" || state.status === "awaiting_browser")
       ) {
         void sendCancel(queued).then((failure) => {
-          if (failure !== null) deps.onShellError?.(failure);
+          if (failure !== null) deps.onShellError?.(failure, "background");
         });
       }
     }
@@ -461,7 +465,7 @@ export function createSigninCard(deps: SigninCardDeps): SigninCard {
       // A failed Cancel here has no caller to return to; it reaches the page's
       // hint like any other background failure.
       const failure = await flushCancel(flight);
-      if (failure !== null) deps.onShellError?.(failure);
+      if (failure !== null) deps.onShellError?.(failure, "reconcile");
     }
   };
 
