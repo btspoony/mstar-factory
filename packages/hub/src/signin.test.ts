@@ -8,7 +8,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { assertDsh, guardedEnv, type DshTarget, type GuardOptions, type GuardReport } from "./dsh/guard.ts";
 import { DSH_PIN, type RunDsh } from "./dsh/pin.ts";
 import type { TreeChild, TreeExit, TreeOptions, TreeState } from "./dsh/process.ts";
-import type { HomeIdentity } from "./dsh/snapshot.ts";
+import { HomeOpenError, openHome, type HomeIdentity } from "./dsh/snapshot.ts";
 import {
   collectSignin,
   createSigninService,
@@ -921,6 +921,57 @@ describe("hub sign-in service", () => {
     expect(await terminalOf(events, changes)).toEqual({ attemptId: ATTEMPT, status: "failed", reason: "HOME_CHANGED" });
     expect(asserted).toBe(0);
     expect(launched).toBe(false);
+  });
+
+  it("reports a non-identity home open failure without claiming the identity changed", async () => {
+    const home = managedHome();
+    const events: SigninAttempt[] = [];
+    const changes = watch();
+    let asserted = 0;
+    let opens = 0;
+    const service = createSigninService({
+      ...home,
+      // The production wrapper for an ordinary descriptor failure on a home that still verifies.
+      open: () => {
+        opens += 1;
+        throw new HomeOpenError(home.dshHome.path, Object.assign(new Error("EMFILE"), { code: "EMFILE" }));
+      },
+      assert: async () => {
+        asserted += 1;
+        changes.changed();
+        return ok;
+      },
+      emit: (attempt) => {
+        events.push(attempt);
+        changes.changed();
+      },
+    });
+    services.push(service);
+    service.start(ATTEMPT);
+    expect(await terminalOf(events, changes)).toEqual({ attemptId: ATTEMPT, status: "failed", reason: "LAUNCH_FAILED" });
+    // Construction and the attempt each tried; a resource failure is never cached as an identity verdict.
+    expect(opens).toBe(2);
+    expect(asserted).toBe(0);
+  });
+
+  it("retries the home pin after a transient open failure and runs the attempt", async () => {
+    let opens = 0;
+    const f = fixture({
+      open: (approved) => {
+        opens += 1;
+        if (opens === 1) {
+          throw new HomeOpenError(approved.path, Object.assign(new Error("EMFILE"), { code: "EMFILE" }));
+        }
+        return openHome(approved);
+      },
+    });
+    f.service.start(ATTEMPT);
+    await f.watch.until(() => f.scripts.length === 1);
+    expect(opens).toBe(2);
+    expect(f.asserts).toHaveLength(1);
+    f.scripts[0]?.push(update("succeeded"));
+    f.scripts[0]?.end(0);
+    expect(await terminal(f)).toEqual({ attemptId: ATTEMPT, status: "succeeded" });
   });
 
   it("observes protocol lines without retaining raw child output", async () => {

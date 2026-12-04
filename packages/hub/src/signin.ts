@@ -8,7 +8,9 @@ import { assertDsh, guardedEnv, type DshTarget, type GuardReport } from "./dsh/g
 import { collectTree, launchTree, OUTPUT_LIMIT_BYTES, type Collected, type TreeChild, type TreeState } from "./dsh/process.ts";
 import {
   containedDestinations,
+  HomeOpenError,
   openHome,
+  TargetInvalidError,
   verifyHomePath,
   type HomeHandle,
   type HomeIdentity,
@@ -97,6 +99,8 @@ export interface SigninDeps extends SigninRuntime {
   readonly launch?: typeof launchTree;
   /** Test seam for the one-shot collection; production is `collectSignin`. */
   readonly collect?: typeof collectSignin;
+  /** Test seam for the home descriptor; production is `openHome`. */
+  readonly open?: (approved: HomeIdentity) => HomeHandle;
   /** Called with the `authorizeUrl` of the first `waiting-browser` update, once per attempt. */
   readonly openUrl?: (url: string) => Promise<void>;
   /** Timestamp seam; also bounds the cancel grace, so a test can make escalation immediate. */
@@ -214,6 +218,14 @@ function errorCodeOf(error: unknown): unknown {
   return error !== null && typeof error === "object" && "code" in error ? error.code : undefined;
 }
 
+/**
+ * An identity refusal is a `TargetInvalidError`, except `HomeOpenError`, which wraps an ordinary
+ * descriptor-open failure on a home that still verified.
+ */
+function identityRefused(error: unknown): boolean {
+  return error instanceof TargetInvalidError && !(error instanceof HomeOpenError);
+}
+
 function survivorsOf(collected: Collected): TreeState {
   return collected.descendantsBeforeReclaim !== "gone" ? collected.descendantsBeforeReclaim : collected.descendants;
 }
@@ -237,6 +249,7 @@ export function createSigninService(deps: SigninDeps): SigninService {
     assert = assertDsh,
     launch = launchTree,
     collect = collectSignin,
+    open = openHome,
     openUrl = () => Promise.resolve(),
     now = Date.now,
     cancelGraceMs = SIGNIN_CANCEL_GRACE_MS,
@@ -248,12 +261,11 @@ export function createSigninService(deps: SigninDeps): SigninService {
   let active: Active | undefined;
   let stopped = false;
   // The descriptor pins the approved inode for the service's lifetime, so a directory re-created
-  // at the same path can never inherit its device/inode: `verifyHomePath` stays authoritative even
-  // where the filesystem reuses inodes. An already-replaced home leaves no pin, and every attempt
-  // then fails closed with HOME_CHANGED.
+  // at the same path can never inherit its device/inode. Pinning at construction protects the
+  // longest window; a transient open failure is retried at each attempt, never remembered.
   let home: HomeHandle | undefined;
   try {
-    home = openHome(dshHome);
+    home = open(dshHome);
   } catch {
     home = undefined;
   }
@@ -448,15 +460,30 @@ export function createSigninService(deps: SigninDeps): SigninService {
     return { attemptId: a.attemptId, status: "failed", reason: "BAD_OUTPUT" };
   };
 
-  /** The startup identity gates every side-effecting use of the managed runtime. */
-  const identityHolds = (): boolean => {
-    if (home === undefined) return false;
+  /** True when the pinned home still names the approved directory and confines the executable. */
+  const homeHolds = (handle: HomeHandle): boolean => {
     try {
-      verifyHomePath(home.identity);
-      return containedDestinations(home.identity.path, executable).ok;
+      verifyHomePath(handle.identity);
+      return containedDestinations(handle.identity.path, executable).ok;
     } catch {
       return false;
     }
+  };
+
+  /**
+   * Pins the approved home and names why it cannot be used: an identity refusal is HOME_CHANGED,
+   * while an ordinary descriptor-open failure (EMFILE, EACCES) says nothing about the identity and
+   * is retried on the next attempt instead of being remembered.
+   */
+  const homeFailure = (): SigninReason | undefined => {
+    if (home === undefined) {
+      try {
+        home = open(dshHome);
+      } catch (error) {
+        return identityRefused(error) ? "HOME_CHANGED" : "LAUNCH_FAILED";
+      }
+    }
+    return homeHolds(home) ? undefined : "HOME_CHANGED";
   };
 
   const run = async (a: Active): Promise<void> => {
@@ -467,8 +494,9 @@ export function createSigninService(deps: SigninDeps): SigninService {
         return;
       }
       // Before the first side-effecting assertion: a replaced home never runs the guard.
-      if (!identityHolds()) {
-        publish({ attemptId: a.attemptId, status: "failed", reason: "HOME_CHANGED" });
+      const blocked = homeFailure();
+      if (blocked !== undefined) {
+        publish({ attemptId: a.attemptId, status: "failed", reason: blocked });
         return;
       }
       let report: GuardReport;
@@ -490,8 +518,9 @@ export function createSigninService(deps: SigninDeps): SigninService {
         return;
       }
       // The guard's asynchronous stages are another hand-off: the identity must still hold.
-      if (!identityHolds()) {
-        publish({ attemptId: a.attemptId, status: "failed", reason: "HOME_CHANGED" });
+      const blockedDuringGuard = homeFailure();
+      if (blockedDuringGuard !== undefined) {
+        publish({ attemptId: a.attemptId, status: "failed", reason: blockedDuringGuard });
         return;
       }
 

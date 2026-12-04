@@ -6,6 +6,7 @@ import {
   mkdtempSync,
   readFileSync,
   readdirSync,
+  realpathSync,
   rmSync,
   statSync,
   writeFileSync,
@@ -17,8 +18,9 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { openLeaseDb, type LeaseDb } from "@mstar-factory/node";
 import type { GuardReport } from "./dsh/guard.js";
 import { resolveManagedHome, type ManagedHome } from "./dsh/managed-home.js";
+import { openHome } from "./dsh/snapshot.js";
 import { startServer, type ServerHandle } from "./server.js";
-import type { SigninRuntime, SigninService } from "./signin.js";
+import { createSigninService, type SigninRuntime, type SigninService } from "./signin.js";
 import {
   serveMain,
   startListener,
@@ -1193,6 +1195,51 @@ describe("hub sign-in hand-off", () => {
     }
     // The explicit force, then the graceful close's own stop of the same service.
     expect(stops).toEqual([true, false]);
+  });
+
+  it("releases the sign-in home pin when the listener start refuses", async () => {
+    const path = realpathSync(mkdtempSync(join(tmpdir(), "mstar-signin-")));
+    dirs.push(path);
+    mkdirSync(join(path, "runtime"));
+    const executable = join(path, "runtime", "bin.js");
+    writeFileSync(executable, "");
+    const stats = statSync(path);
+    const runtime: SigninRuntime = { executable, dshHome: { path, dev: stats.dev, ino: stats.ino } };
+    let closes = 0;
+    let service: SigninService | undefined;
+
+    await expect(
+      startListener(
+        { dir: stateDir() },
+        0,
+        trackingSeams({
+          runtime,
+          createSignin: (given) => {
+            service = createSigninService({
+              ...given,
+              open: (approved) => {
+                const handle = openHome(approved);
+                return {
+                  ...handle,
+                  close: () => {
+                    closes += 1;
+                    handle.close();
+                  },
+                };
+              },
+            });
+            return service;
+          },
+          startServer: async () => {
+            throw new Error("HUB_PORT_OCCUPIED");
+          },
+        }),
+      ),
+    ).rejects.toThrow("HUB_PORT_OCCUPIED");
+
+    // The bind error stays the reported cause, and the service is stopped with its pin released.
+    expect(service?.isStopped()).toBe(true);
+    expect(closes).toBe(1);
   });
 
   it("closes the listener and lease without a token when the sign-in service cannot be built", async () => {
