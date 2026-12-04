@@ -183,6 +183,7 @@ describe("hub startListener", () => {
   });
 
   it("still closes the lease database when the aborted listener's close rejects", async () => {
+    const error = vi.spyOn(console, "error").mockImplementation(() => undefined);
     const dir = stateDir();
     const controller = new AbortController();
     const start: NonNullable<ListenerSeams["startServer"]> = async () => {
@@ -204,9 +205,12 @@ describe("hub startListener", () => {
     expect(readToken(dir)).toBeUndefined();
     expect(opened).toHaveLength(1);
     expect(opened[0]?.connection.isOpen).toBe(false);
+    // The secondary close cause is observable even though it is not the thrown error.
+    expect(error.mock.calls.map((call) => String(call[0])).join("\n")).toContain("CLOSE_REFUSED");
   });
 
   it("still closes the lease database when the unwritable-token close rejects", async () => {
+    const error = vi.spyOn(console, "error").mockImplementation(() => undefined);
     const dir = stateDir();
     // A directory in the token's place fails the rename after the listener has bound.
     mkdirSync(join(dir, "hub.token"));
@@ -224,6 +228,7 @@ describe("hub startListener", () => {
 
     expect(opened).toHaveLength(1);
     expect(opened[0]?.connection.isOpen).toBe(false);
+    expect(error.mock.calls.map((call) => String(call[0])).join("\n")).toContain("CLOSE_REFUSED");
   });
 
   it("rejects an unwritable token directory and closes the listener and lease database", async () => {
