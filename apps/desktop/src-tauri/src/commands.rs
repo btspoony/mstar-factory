@@ -327,13 +327,34 @@ impl SigninAttemptCell {
                     .unwrap_or(requested);
                 self.record_attempt(attempt_id);
             }
-            Err(error) if start_proved_nothing(error) => {
+            Err(error) if self.start_proved_nothing(error) => {
                 let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
                 if state.pending.as_ref().is_some_and(|pending| pending.attempt_id == requested) {
                     state.pending = None;
                 }
             }
             Err(_) => self.keep_ambiguous(requested),
+        }
+    }
+
+    /// Whether a start's refusal proves the Hub created nothing. A malformed id
+    /// or an absent bearer is refused before any request is built, and the local
+    /// shutdown refusal clears its marker in `begin_post` before a request
+    /// exists. A `SIGNIN_UNAVAILABLE` answer on a posted request is the Hub's own
+    /// 5xx — the code is flattened there — and it may have created the attempt,
+    /// so that request stays the target for a shutdown to reconcile through
+    /// `/signin`.
+    fn start_proved_nothing(&self, error: &ShellError) -> bool {
+        match error.code.as_str() {
+            "BAD_REQUEST" | "HUB_TOKEN_UNCONFIGURED" => true,
+            "SIGNIN_UNAVAILABLE" => {
+                let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+                // Only a request that never left proves nothing. Anything that
+                // reached settlement was posted and keeps its ownership.
+                state.shutting_down
+                    && state.pending.as_ref().is_none_or(|pending| !pending.posting)
+            }
+            _ => false,
         }
     }
 
@@ -461,16 +482,6 @@ impl Drop for ShutdownGuard<'_> {
 
 fn shutdown_refused() -> ShellError {
     ShellError::new("SIGNIN_UNAVAILABLE", "the app is shutting down")
-}
-
-/// Whether a start's refusal proves the Hub created nothing. Everything else —
-/// a lost answer, an unreadable success — keeps the request as the target for a
-/// shutdown to reconcile through `/signin`.
-fn start_proved_nothing(error: &ShellError) -> bool {
-    matches!(
-        error.code.as_str(),
-        "BAD_REQUEST" | "SIGNIN_UNAVAILABLE" | "HUB_TOKEN_UNCONFIGURED"
-    )
 }
 
 /// `signin_start`'s answer: `started: true` for the id the page minted,
@@ -1895,6 +1906,49 @@ mod tests {
             !*posted.lock().unwrap_or_else(PoisonError::into_inner),
             "no POST after shutdown admission"
         );
+    }
+
+    /// A remote 5xx is flattened to `SIGNIN_UNAVAILABLE`, but the Hub may have
+    /// created the attempt: the posted request stays owned so a close can
+    /// reconcile it through `/signin` before cancelling.
+    #[tokio::test]
+    async fn a_remote_5xx_start_keeps_its_pending_ownership() {
+        for status in [500u16, 503] {
+            let cell = SigninAttemptCell::default();
+            let refused = cell
+                .start("attempt-1234", Some("token"), move |_body, _token| async move {
+                    Ok((status, String::from(r#"{"error":{"code":"SIGNIN_UNAVAILABLE"}}"#)))
+                })
+                .await
+                .unwrap_err();
+            assert_eq!(refused.code, "SIGNIN_UNAVAILABLE", "the public code is unchanged");
+            assert!(cell.busy(), "the posted request is still owned ({status})");
+            assert!(cell.admit_shutdown(), "a close must wait for and reconcile it");
+            let taken = cell.begin_cancel().expect("the posted request is work to wait for");
+            assert_eq!(
+                taken.ambiguous,
+                Some("attempt-1234".to_string()),
+                "the request is reconciled through /signin ({status})"
+            );
+            cell.finish_cancel();
+        }
+    }
+
+    /// The local admission refusal is decided before a request exists: nothing
+    /// is posted, the marker is cleared and a close has nothing to wait for.
+    #[tokio::test]
+    async fn a_local_shutdown_refusal_clears_the_pending_start() {
+        let cell = SigninAttemptCell::default();
+        assert!(!cell.admit_shutdown(), "nothing is owned yet");
+        let refused = cell
+            .start("attempt-1234", Some("token"), |_body, _token| async {
+                panic!("a refused admission must not post")
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(refused.code, "SIGNIN_UNAVAILABLE");
+        assert!(!cell.busy(), "no request was sent");
+        assert!(!cell.admit_shutdown(), "nothing to wait for");
     }
 
     /// A start whose answer never arrived keeps the request as the target, and

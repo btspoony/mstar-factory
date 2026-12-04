@@ -182,6 +182,50 @@ describe("hub startListener", () => {
     expect(opened[0]?.connection.isOpen).toBe(false);
   });
 
+  it("still closes the lease database when the aborted listener's close rejects", async () => {
+    const dir = stateDir();
+    const controller = new AbortController();
+    const start: NonNullable<ListenerSeams["startServer"]> = async () => {
+      // The abort lands while the bind is in flight; only the post-bind check can see it.
+      controller.abort();
+      return {
+        port: 4280,
+        address: "127.0.0.1",
+        close: () => Promise.reject(new Error("CLOSE_REFUSED")),
+      } as unknown as ServerHandle;
+    };
+
+    // A close failure is secondary: the cancellation stays the reported cause,
+    // and the lease handle still closes.
+    await expect(
+      startListener({ dir }, 0, trackingSeams({ signal: controller.signal, startServer: start })),
+    ).rejects.toThrow(/^HUB_STARTUP_CANCELLED: /);
+
+    expect(readToken(dir)).toBeUndefined();
+    expect(opened).toHaveLength(1);
+    expect(opened[0]?.connection.isOpen).toBe(false);
+  });
+
+  it("still closes the lease database when the unwritable-token close rejects", async () => {
+    const dir = stateDir();
+    // A directory in the token's place fails the rename after the listener has bound.
+    mkdirSync(join(dir, "hub.token"));
+    const start: NonNullable<ListenerSeams["startServer"]> = async () =>
+      ({
+        port: 4280,
+        address: "127.0.0.1",
+        close: () => Promise.reject(new Error("CLOSE_REFUSED")),
+      }) as unknown as ServerHandle;
+
+    // The token error stays the reported cause even when the forced close fails.
+    await expect(
+      startListener({ dir }, 0, trackingSeams({ startServer: start })),
+    ).rejects.toThrow(/^HUB_TOKEN_UNWRITABLE: /);
+
+    expect(opened).toHaveLength(1);
+    expect(opened[0]?.connection.isOpen).toBe(false);
+  });
+
   it("rejects an unwritable token directory and closes the listener and lease database", async () => {
     const dir = stateDir();
     // A directory in the token's place fails the rename after the listener has already bound.
