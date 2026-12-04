@@ -1183,6 +1183,9 @@ describe("hub sign-in hand-off", () => {
     );
     try {
       expect(received).toEqual(runtime);
+      // The hand-off is the managed runtime alone: no bearer and no credential path cross it.
+      expect(Object.keys(received ?? {}).sort()).toEqual(["dshHome", "executable"]);
+      expect(JSON.stringify(received)).not.toContain(hub.token);
       expect(hub.signin).toBe(service);
     } finally {
       await hub.signin?.stop(true);

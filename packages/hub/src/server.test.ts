@@ -1,10 +1,11 @@
 import { execFile } from "node:child_process";
 import { once } from "node:events";
-import { existsSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, statSync, writeFileSync } from "node:fs";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { PassThrough } from "node:stream";
 import { promisify } from "node:util";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { WebSocket } from "ws";
@@ -12,9 +13,10 @@ import { cellId, factoryId, type Cell, type Factory } from "@mstar-factory/node"
 import { acquireLease, listLeases, openLeaseDb, type LeaseDb } from "@mstar-factory/node/src/workspace/lease.js";
 import { worktreePathFor } from "@mstar-factory/node/src/workspace/worktree.js";
 import { createBus, type Bus, type BusEvent } from "./bus.js";
+import type { TreeChild, TreeExit, TreeOptions } from "./dsh/process.js";
 import type { ProbeReport } from "./env-probe.js";
 import { startServer, type HubDeps, type ServerHandle } from "./server.js";
-import type { SigninAttempt, SigninService } from "./signin.js";
+import { createSigninService, type SigninAttempt, type SigninRuntime, type SigninService } from "./signin.js";
 import { createStore } from "./store.js";
 
 const execFileAsync = promisify(execFile);
@@ -1584,8 +1586,103 @@ describe("hub websocket subscription lifecycle", () => {
 describe("hub sign-in routes", () => {
   const ATTEMPT = "attempt-01";
   const URL = "https://chat.deepseek.com/authorize";
+  const DSH_ID = "0f7c2c1e-1d3a-4f5b-8a6d-2c3b4a5d6e7f";
 
-  /** The routes own the status mapping, so each test states what the service answered. */
+  /** A managed home whose executable canonicalizes inside it, as the service verifies pre-spawn. */
+  function managedSigninHome(): SigninRuntime {
+    const path = realpathSync(mkdtempSync(join(tmpdir(), "mstar-signin-")));
+    stateDirs.push(path);
+    mkdirSync(join(path, "runtime"));
+    const executable = join(path, "runtime", "bin.js");
+    writeFileSync(executable, "");
+    const stats = statSync(path);
+    return { executable, dshHome: { path, dev: stats.dev, ino: stats.ino } };
+  }
+
+  interface SigninChild {
+    readonly child: TreeChild;
+    readonly frames: string[];
+    readonly push: (line: string) => void;
+    readonly end: (code: number | null) => void;
+  }
+
+  /** A supervised child stand-in: each protocol line reaches the real collector synchronously. */
+  function signinChild(options: TreeOptions): SigninChild {
+    const stdout = new PassThrough();
+    const stderr = new PassThrough();
+    const frames: string[] = [];
+    let reaped = false;
+    let settle: (exit: TreeExit) => void = () => undefined;
+    const exited = new Promise<TreeExit>((resolve) => {
+      settle = resolve;
+    });
+    const end = (code: number | null): void => {
+      if (reaped) return;
+      reaped = true;
+      settle({ code, signal: null });
+    };
+    const child: TreeChild = {
+      pid: 0,
+      stdout,
+      stderr,
+      stdin: {
+        write(text: string, callback?: (error?: Error | null) => void): boolean {
+          frames.push(...text.split("\n").filter((line) => line.length > 0));
+          callback?.();
+          return true;
+        },
+      } as unknown as TreeChild["stdin"],
+      exited,
+      deadline: { expired: false },
+      spawnError: undefined,
+      descendantsAtLeaderExit: "gone",
+      outputForced: false,
+      get exitedObserved() {
+        return reaped;
+      },
+      get aborted() {
+        return options.signal?.aborted === true;
+      },
+      ...(options.signal === undefined ? {} : { signal: options.signal }),
+      terminate: () => end(null),
+      forceClose: () => end(null),
+    };
+    options.signal?.addEventListener("abort", () => end(null));
+    return { child, frames, push: (line) => stdout.emit("data", Buffer.from(`${line}\n`)), end };
+  }
+
+  interface SigninHub {
+    readonly hub: Hub;
+    readonly service: SigninService;
+    readonly children: SigninChild[];
+    readonly attempts: Extract<BusEvent, { type: "signin.attempt" }>[];
+  }
+
+  /** The real service over the real routes and bus, with the spawn boundary faked. */
+  async function signinHub(): Promise<SigninHub> {
+    const bus = createBus();
+    const attempts: SigninHub["attempts"] = [];
+    bus.on("signin.attempt", (event) => attempts.push(event));
+    const children: SigninChild[] = [];
+    const service = createSigninService({
+      ...managedSigninHome(),
+      assert: async () => ({ ok: true, version: "0.2.3-alpha.3", profiles: [{ id: "console", ok: true }], violations: [] }),
+      launch: (_command, _args, options) => {
+        const made = signinChild(options);
+        children.push(made);
+        return made.child;
+      },
+      emit: (attempt) => bus.emit({ type: "signin.attempt", ...attempt }),
+    });
+    return { hub: await startHub(0, undefined, { bus, signin: service }), service, children, attempts };
+  }
+
+  const snapshot = (phase: string, extra: Record<string, unknown> = {}): string =>
+    JSON.stringify({ type: "snapshot", state: { attempt: { id: DSH_ID, phase, ...extra } } });
+
+  /**
+   * The routes own the status mapping, so each test states what the service answered.
+   */
   function aSignin(overrides: Partial<SigninService> = {}): SigninService {
     return {
       start: (attemptId) => ({ ok: true, attempt: { attemptId, status: "starting" } }),
@@ -1785,5 +1882,73 @@ describe("hub sign-in routes", () => {
     await server.close(true);
 
     expect(stops).toEqual([true]);
+  });
+
+  it("keeps a token-shaped protocol value off every sign-in body, bus frame and summary frame", async () => {
+    const grant = "grant-fixture-4d7a91c2";
+    const apiKey = "sk-fixture-8e2b6f30";
+    const { hub, children, attempts } = await signinHub();
+    // The summary socket sees the transport frame: the bus payload plus its `seq` envelope.
+    const summary = await openSocket(hub.server, "/ws/hub/summary");
+    const frames: string[] = [];
+    summary.on("message", (data) => frames.push(String(data)));
+
+    const started = await send(hub.base, "POST", "/signin", { attemptId: ATTEMPT });
+    expect(started.status).toBe(202);
+    await vi.waitFor(() => expect(children).toHaveLength(1));
+    const child = children[0]!;
+    // The child's protocol and envelope carry token-shaped fields the Hub must drop.
+    child.push(
+      JSON.stringify({
+        type: "snapshot",
+        state: { attempt: { id: DSH_ID, phase: "waiting-browser", authorizeUrl: URL, accessToken: grant, apiKey } },
+        secrets: { grant, apiKey },
+      }),
+    );
+    await vi.waitFor(() => expect(attempts).toHaveLength(2));
+
+    const read = await send(hub.base, "GET", "/signin");
+    const cancelled = await send(hub.base, "POST", "/signin/cancel", { attemptId: ATTEMPT });
+    child.push(snapshot("cancelled"));
+    child.end(2);
+    await vi.waitFor(() => expect(attempts.at(-1)?.status).toBe("cancelled"));
+    await vi.waitFor(() => expect(frames.at(-1)).toContain('"status":"cancelled"'));
+
+    const surfaces = JSON.stringify([started.body, read.body, cancelled.body, attempts, frames]);
+    for (const needle of [grant, apiKey, DSH_ID, ".credentials"]) expect(surfaces).not.toContain(needle);
+    // The card's only URL surface is the authorize URL dsh published; the dsh attempt id travels
+    // on the child's own stdin, written by the cancel, and nowhere else.
+    expect(JSON.stringify(read.body)).toContain(URL);
+    expect(frames.some((frame) => frame.includes(URL))).toBe(true);
+    expect(child.frames).toEqual(["start", `cancel ${DSH_ID}`]);
+    summary.close();
+  });
+
+  it("joins the sign-in tree on both close modes", async () => {
+    const waiting = snapshot("waiting-browser", { authorizeUrl: URL });
+
+    const graceful = await signinHub();
+    await send(graceful.hub.base, "POST", "/signin", { attemptId: ATTEMPT });
+    await vi.waitFor(() => expect(graceful.children).toHaveLength(1));
+    graceful.children[0]!.push(waiting);
+    await vi.waitFor(() => expect(graceful.attempts.at(-1)?.status).toBe("awaiting_browser"));
+    const closing = graceful.hub.server.close();
+    await vi.waitFor(() => expect(graceful.children[0]!.frames).toContain(`cancel ${DSH_ID}`));
+    graceful.children[0]!.push(snapshot("cancelled"));
+    graceful.children[0]!.end(2);
+    await closing;
+    expect(graceful.children[0]!.child.exitedObserved).toBe(true);
+    expect(graceful.attempts.at(-1)).toEqual({ type: "signin.attempt", attemptId: ATTEMPT, status: "cancelled" });
+    expect(graceful.service.start("attempt-02")).toEqual({ ok: false, code: "SHUTTING_DOWN" });
+
+    const forced = await signinHub();
+    await send(forced.hub.base, "POST", "/signin", { attemptId: ATTEMPT });
+    await vi.waitFor(() => expect(forced.children).toHaveLength(1));
+    forced.children[0]!.push(waiting);
+    await vi.waitFor(() => expect(forced.attempts.at(-1)?.status).toBe("awaiting_browser"));
+    await forced.hub.server.close(true);
+    expect(forced.children[0]!.child.exitedObserved).toBe(true);
+    expect(forced.attempts.at(-1)).toEqual({ type: "signin.attempt", attemptId: ATTEMPT, status: "cancelled" });
+    expect(forced.service.current()).toEqual({ attemptId: ATTEMPT, status: "cancelled" });
   });
 });

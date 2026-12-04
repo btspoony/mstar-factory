@@ -1,10 +1,12 @@
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { EventEmitter } from "node:events";
+import type * as NodeFs from "node:fs";
+import { EventEmitter, getEventListeners } from "node:events";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { PassThrough } from "node:stream";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { DshTarget, GuardOptions, GuardReport } from "./dsh/guard.ts";
+import { guardedEnv } from "./dsh/guard.ts";
 import type { TreeChild, TreeExit, TreeOptions, TreeState } from "./dsh/process.ts";
 import type { HomeIdentity } from "./dsh/snapshot.ts";
 import {
@@ -16,6 +18,40 @@ import {
   type SigninDeps,
   type SigninService,
 } from "./signin.ts";
+
+/**
+ * Every filesystem access the Hub's sign-in graph makes is recorded, so the audit can prove the run
+ * opens no credential store. The recorder is confined to this file and delegates untouched.
+ */
+const accesses = vi.hoisted(() => [] as string[]);
+
+vi.mock("node:fs", async (importOriginal) => {
+  const actual = await importOriginal<typeof NodeFs>();
+  const source = actual as unknown as Record<string, (...args: unknown[]) => unknown>;
+  const wrapped: Record<string, unknown> = { ...actual };
+  const watched = [
+    "open",
+    "openSync",
+    "readFile",
+    "readFileSync",
+    "createReadStream",
+    "stat",
+    "statSync",
+    "lstatSync",
+    "realpathSync",
+    "access",
+    "accessSync",
+    "existsSync",
+  ];
+  for (const name of watched) {
+    const original = source[name]!;
+    wrapped[name] = (...args: unknown[]) => {
+      accesses.push(String(args[0]));
+      return original(...args);
+    };
+  }
+  return wrapped as typeof NodeFs;
+});
 
 const ATTEMPT = "attempt-01";
 const DSH_ID = "0f7c2c1e-1d3a-4f5b-8a6d-2c3b4a5d6e7f";
@@ -126,6 +162,8 @@ interface Script {
   readonly hold: () => void;
   readonly release: () => void;
   readonly fail: () => void;
+  /** The listener this fixture owns on the launch signal; the run's own must be gone after it. */
+  readonly abortListener: (() => void) | undefined;
 }
 
 function script(options: TreeOptions, settings: ScriptSettings, changes: () => void): Script {
@@ -195,10 +233,11 @@ function script(options: TreeOptions, settings: ScriptSettings, changes: () => v
     forceClose: () => end(null, "SIGKILL"),
   };
   // The real supervisor kills the tree on abort; the fixture's tree is the leader alone.
-  options.signal?.addEventListener("abort", () => {
+  const abortListener = (): void => {
     aborts += 1;
     end(null, "SIGKILL");
-  });
+  };
+  options.signal?.addEventListener("abort", abortListener);
   const settleHeld = (error: Error | null): void => {
     gated = false;
     for (const done of held.splice(0)) done(error);
@@ -208,6 +247,7 @@ function script(options: TreeOptions, settings: ScriptSettings, changes: () => v
   return {
     child,
     frames,
+    abortListener: options.signal === undefined ? undefined : abortListener,
     aborts: () => aborts,
     push: (line) => {
       stdout.emit("data", Buffer.from(`${line}\n`));
@@ -800,6 +840,179 @@ describe("hub sign-in service", () => {
     }) as unknown as Parameters<typeof platformOpenUrl>[1];
 
     await expect(platformOpenUrl(URL, spawner)).rejects.toThrow("ENOENT");
+  });
+});
+
+/** The token-shaped fixtures: they ride the child's protocol and stderr, never a Hub surface. */
+const GRANT = "grant-fixture-4d7a91c2";
+const API_KEY = "sk-fixture-8e2b6f30";
+const CREDENTIAL = ".credentials.yaml";
+
+/** The needles a surface must not carry; flattened once so one scan covers every field. */
+function leaked(surfaces: unknown, needles: readonly string[]): string[] {
+  const text = JSON.stringify(surfaces);
+  return needles.filter((needle) => text.includes(needle));
+}
+
+/** Every launched child was reaped, the run released its abort listener and no attempt stays active. */
+function joined(f: Fixture, refusal: "SIGNIN_NOT_ACTIVE" | "SHUTTING_DOWN" = "SIGNIN_NOT_ACTIVE"): void {
+  f.scripts.forEach((script, index) => {
+    expect(script.child.exitedObserved).toBe(true);
+    const signal = f.launches[index]?.options.signal;
+    const foreign =
+      signal === undefined ? [] : getEventListeners(signal, "abort").filter((listener) => listener !== script.abortListener);
+    expect(foreign).toEqual([]);
+  });
+  expect(f.service.cancel(ATTEMPT)).toEqual({ ok: false, code: refusal });
+}
+
+describe("hub sign-in audit surfaces", () => {
+  it("keeps the grant token, the API key and the dsh attempt id off every Hub surface", async () => {
+    const f = fixture();
+    const inherited = process.env["MSTAR_AUDIT_SECRET"];
+    process.env["MSTAR_AUDIT_SECRET"] = GRANT;
+    const written: string[] = [];
+    const stderr = vi.spyOn(process.stderr, "write").mockImplementation(((chunk: unknown) => {
+      written.push(String(chunk));
+      return true;
+    }) as typeof process.stderr.write);
+    try {
+      f.service.start(ATTEMPT);
+      await f.watch.until(() => f.scripts.length === 1);
+      const child = f.scripts[0]!;
+      // Token-shaped values ride the child's protocol lines and its stderr noise.
+      child.push(update("waiting-browser", { authorizeUrl: URL, accessToken: GRANT, apiKey: API_KEY }));
+      child.child.stderr.emit("data", Buffer.from(`debug ${GRANT} ${API_KEY}\n`));
+      await f.watch.until(() => f.events.length === 2);
+      f.service.cancel(ATTEMPT);
+      await f.watch.until(() => child.frames.includes(`cancel ${DSH_ID}`));
+      child.push(update("cancelled", { accessToken: GRANT }));
+      child.end(2);
+      const ended = await terminal(f);
+
+      const launch = f.launches[0]!;
+      // The child inherits the allowlist alone: the secret set on the Hub process never crosses.
+      expect(launch.options.env).toEqual(guardedEnv(f.home.dshHome.path));
+      const surfaces = {
+        events: f.events,
+        state: f.service.current(),
+        env: launch.options.env,
+        args: launch.args,
+        stderr: written.join(""),
+      };
+      expect(leaked(surfaces, [GRANT, API_KEY, DSH_ID, CREDENTIAL])).toEqual([]);
+      // The id and the cancel live on the process channel; the card sees only the Hub's attempt.
+      expect(child.frames).toEqual(["start", `cancel ${DSH_ID}`]);
+      expect(ended).toEqual({ attemptId: ATTEMPT, status: "cancelled" });
+      expect(f.events.some((event) => event.authorizeUrl === URL)).toBe(true);
+    } finally {
+      stderr.mockRestore();
+      if (inherited === undefined) delete process.env["MSTAR_AUDIT_SECRET"];
+      else process.env["MSTAR_AUDIT_SECRET"] = inherited;
+    }
+  });
+
+  it("opens no credential store on start, cancel, deadline or an assertion failure", async () => {
+    accesses.length = 0;
+    const homes: string[] = [];
+    const drive = async (kind: "cancel" | "deadline"): Promise<void> => {
+      const f = fixture();
+      // The store exists in the managed home, so an accidental read would have a file to open.
+      writeFileSync(join(f.home.dshHome.path, CREDENTIAL), "token: fixture\n", { mode: 0o600 });
+      homes.push(f.home.dshHome.path);
+      f.service.start(ATTEMPT);
+      await f.watch.until(() => f.scripts.length === 1);
+      const child = f.scripts[0]!;
+      if (kind === "cancel") {
+        child.push(update("waiting-browser", { authorizeUrl: URL }));
+        await f.watch.until(() => f.events.length === 2);
+        f.service.cancel(ATTEMPT);
+        await f.watch.until(() => child.frames.includes(`cancel ${DSH_ID}`));
+        child.push(update("cancelled"));
+      } else {
+        child.expire();
+      }
+      child.end(kind === "cancel" ? 2 : null);
+      await terminal(f);
+    };
+
+    await drive("cancel");
+    await drive("deadline");
+    const refusedRun = fixture({ assert: async () => refused });
+    refusedRun.service.start(ATTEMPT);
+    expect(await terminal(refusedRun)).toEqual({ attemptId: ATTEMPT, status: "failed", reason: "ASSERT_FAILED" });
+    expect(refusedRun.launches).toEqual([]);
+
+    // The recorder sees this graph: the home itself is verified before every spawn.
+    for (const home of homes) expect(accesses).toContain(home);
+    expect(accesses.filter((path) => basename(path) === CREDENTIAL)).toEqual([]);
+  });
+
+  it("leaves no owned child, listener or active attempt on any terminal path", async () => {
+    const success = fixture();
+    success.service.start(ATTEMPT);
+    await success.watch.until(() => success.scripts.length === 1);
+    success.scripts[0]!.push(update("waiting-browser", { authorizeUrl: URL }));
+    success.scripts[0]!.push(update("succeeded"));
+    success.scripts[0]!.end(0);
+    expect(await terminal(success)).toEqual({ attemptId: ATTEMPT, status: "succeeded" });
+    joined(success);
+
+    const cancelled = fixture();
+    cancelled.service.start(ATTEMPT);
+    await cancelled.watch.until(() => cancelled.scripts.length === 1);
+    cancelled.scripts[0]!.push(update("waiting-browser", { authorizeUrl: URL }));
+    await cancelled.watch.until(() => cancelled.events.length === 2);
+    cancelled.service.cancel(ATTEMPT);
+    await cancelled.watch.until(() => cancelled.scripts[0]!.frames.includes(`cancel ${DSH_ID}`));
+    cancelled.scripts[0]!.push(update("cancelled"));
+    cancelled.scripts[0]!.end(2);
+    expect(await terminal(cancelled)).toEqual({ attemptId: ATTEMPT, status: "cancelled" });
+    joined(cancelled);
+
+    const timedOut = fixture();
+    timedOut.service.start(ATTEMPT);
+    await timedOut.watch.until(() => timedOut.scripts.length === 1);
+    timedOut.scripts[0]!.expire();
+    timedOut.scripts[0]!.end(null);
+    expect(await terminal(timedOut)).toEqual({ attemptId: ATTEMPT, status: "failed", reason: "TIMEOUT" });
+    joined(timedOut);
+
+    const abnormal = fixture();
+    abnormal.service.start(ATTEMPT);
+    await abnormal.watch.until(() => abnormal.scripts.length === 1);
+    abnormal.scripts[0]!.push(update("succeeded"));
+    abnormal.scripts[0]!.end(2);
+    expect(await terminal(abnormal)).toEqual({ attemptId: ATTEMPT, status: "failed", reason: "ABNORMAL_EXIT" });
+    joined(abnormal);
+
+    const refusedRun = fixture({ assert: async () => refused });
+    refusedRun.service.start(ATTEMPT);
+    expect(await terminal(refusedRun)).toEqual({ attemptId: ATTEMPT, status: "failed", reason: "ASSERT_FAILED" });
+    expect(refusedRun.launches).toEqual([]);
+    expect(refusedRun.service.cancel(ATTEMPT)).toEqual({ ok: false, code: "SIGNIN_NOT_ACTIVE" });
+  });
+
+  it("joins its tree in both stop modes", async () => {
+    const graceful = fixture();
+    graceful.service.start(ATTEMPT);
+    await graceful.watch.until(() => graceful.scripts.length === 1);
+    graceful.scripts[0]!.push(update("waiting-browser", { authorizeUrl: URL }));
+    await graceful.watch.until(() => graceful.events.length === 2);
+    const stopping = graceful.service.stop();
+    await graceful.watch.until(() => graceful.scripts[0]!.frames.includes(`cancel ${DSH_ID}`));
+    graceful.scripts[0]!.push(update("cancelled"));
+    graceful.scripts[0]!.end(2);
+    await stopping;
+    expect(graceful.service.current()).toEqual({ attemptId: ATTEMPT, status: "cancelled" });
+    joined(graceful, "SHUTTING_DOWN");
+
+    const forced = fixture();
+    forced.service.start(ATTEMPT);
+    await forced.watch.until(() => forced.scripts.length === 1);
+    await forced.service.stop(true);
+    expect(forced.service.current()).toEqual({ attemptId: ATTEMPT, status: "cancelled" });
+    joined(forced, "SHUTTING_DOWN");
   });
 });
 
