@@ -172,6 +172,13 @@ export interface RefreshFlowDeps {
   ) => void;
   readonly showPanel: (panel: ProbePanel) => void;
   readonly rows: () => ProbeRow[];
+  /**
+   * Sign-in reconciliation (`signin_status`), run inside the authenticated
+   * refresh path — after `read_hub_token` and a successful ping — so it fires
+   * on the initial load and on every later refresh/reconnect, never before the
+   * token is known. Must not reject.
+   */
+  readonly reconcile?: () => Promise<void>;
 }
 
 /** A snapshot of what the flow last told the page. */
@@ -342,6 +349,8 @@ export function createRefreshFlow(deps: RefreshFlowDeps): RefreshFlow {
     if (disposed) return;
     paint();
     await ensureSummarySubscription();
+    if (disposed) return;
+    if (configured && tokenError === null && ping.ok) await deps.reconcile?.();
     if (disposed) return;
     try {
       const report = (await deps.invoke("probe_env")) as ProbeReport;

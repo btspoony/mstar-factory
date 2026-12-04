@@ -227,6 +227,8 @@ describe("createRefreshFlow", () => {
     readonly epoch?: number;
     /** The injected document epoch; `null` leaves the global absent. */
     readonly docEpoch?: number | null;
+    /** Sign-in reconciliation hook; recorded by the tests that pass it. */
+    readonly reconcile?: () => Promise<void>;
   }
 
   const report = (): ProbeReport => ({
@@ -354,6 +356,7 @@ describe("createRefreshFlow", () => {
         panels.push(panel);
       },
       rows: () => [],
+      ...(options.reconcile !== undefined ? { reconcile: options.reconcile } : {}),
     });
     return {
       flow,
@@ -456,6 +459,49 @@ describe("createRefreshFlow", () => {
     expect(h.subscribeCount()).toBe(2);
     expect(h.state().live).toBe(2);
     expect(h.epochs, "the same document epoch on both invokes").toEqual([1, 1]);
+  });
+
+  it("reconciles after the token and ping, before the probe, even when the token read is slow", async () => {
+    const tokenGate = deferred<void>();
+    const snapshots: string[][] = [];
+    const h = harness({
+      tokenGate: tokenGate.promise,
+      reconcile: async () => {
+        snapshots.push([...h.commands]);
+      },
+    });
+    const running = h.flow.refresh();
+    await Promise.resolve();
+    expect(snapshots, "nothing reconciles before the token is known").toEqual([]);
+    tokenGate.resolve();
+    await running;
+    expect(snapshots).toEqual([["read_hub_token", "ping_hub", "subscribe_hub_events"]]);
+    expect(h.commands.at(-1)).toBe("probe_env");
+  });
+
+  it("never reconciles while the token is unconfigured, unreadable or the Hub is unreachable", async () => {
+    let calls = 0;
+    const reconcile = async () => {
+      calls += 1;
+    };
+    await harness({ configured: false, reconcile }).flow.refresh();
+    await harness({ tokenError: shellError("TOKEN_UNREADABLE", "denied"), reconcile }).flow.refresh();
+    await harness({ pingError: shellError("HUB_UNREACHABLE", "refused"), reconcile }).flow.refresh();
+    expect(calls).toBe(0);
+  });
+
+  it("reconciles again on the refresh that reconnects after hub.disconnected", async () => {
+    let calls = 0;
+    const h = harness({
+      reconcile: async () => {
+        calls += 1;
+      },
+    });
+    await h.flow.refresh();
+    expect(calls).toBe(1);
+    h.emit("hub.disconnected");
+    await h.flow.refresh();
+    expect(calls).toBe(2);
   });
 
   it("refuses a stale epoch, keeps nothing pending and retries only on refresh", async () => {

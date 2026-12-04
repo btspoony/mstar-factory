@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import {
   attemptState,
   canRetry,
+  createSigninCard,
   reduceSignin,
   signinCopy,
   type SigninEvent,
@@ -87,6 +88,13 @@ describe("reduceSignin", () => {
     expect(reduceSignin(awaiting, { type: "signin.attempt", status: "failed" })).toBe(awaiting);
     expect(reduceSignin(awaiting, { type: "signin.attempt", attemptId: "a-1" })).toBe(awaiting);
   });
+
+  it("ignores a non-terminal update for an attempt already settled as terminal", () => {
+    const settled: SigninState = { status: "succeeded", attemptId: "a-1" };
+    expect(reduceSignin(settled, attemptEvent({ status: "starting" }))).toBe(settled);
+    expect(reduceSignin(settled, attemptEvent({ status: "awaiting_browser" }))).toBe(settled);
+    expect(reduceSignin(settled, attemptEvent({ status: "cancelling" }))).toBe(settled);
+  });
 });
 
 describe("canRetry", () => {
@@ -170,5 +178,194 @@ describe("attemptState", () => {
       attemptId: "a-9",
       reason: "TIMEOUT",
     });
+  });
+});
+
+describe("createSigninCard", () => {
+  interface Pending {
+    readonly command: string;
+    readonly args: Record<string, unknown> | undefined;
+    readonly resolve: (value: unknown) => void;
+    readonly reject: (error: unknown) => void;
+  }
+
+  function harness() {
+    const renders: SigninState[] = [];
+    const pending: Pending[] = [];
+    let live = true;
+    const card = createSigninCard({
+      invoke: (command, args) =>
+        new Promise<unknown>((resolve, reject) => {
+          pending.push({ command, args, resolve, reject });
+        }),
+      render: (state) => renders.push(state),
+      isLive: () => live,
+    });
+    const settle = (command: string, value: unknown): void => {
+      const index = pending.findIndex((each) => each.command === command);
+      expect(index, `a pending ${command}`).toBeGreaterThanOrEqual(0);
+      pending.splice(index, 1)[0]!.resolve(value);
+    };
+    // The harness recorded these args itself, so the shape is known.
+    const attemptIdOf = (command: string): string => {
+      const call = pending.filter((each) => each.command === command).at(-1);
+      expect(call, `a pending ${command}`).toBeDefined();
+      return call!.args!["attemptId"] as string;
+    };
+    return {
+      card,
+      renders,
+      pending,
+      settle,
+      attemptIdOf,
+      dispose: () => {
+        live = false;
+      },
+    };
+  }
+
+  const startedOk = (attemptId: string) => ({
+    started: true,
+    attempt: { attemptId, status: "starting" },
+  });
+
+  it("a delayed signin_start response never undoes a terminal the stream painted", async () => {
+    const h = harness();
+    const started = h.card.start();
+    const attemptId = h.attemptIdOf("signin_start");
+    h.card.onFrame({ type: "signin.attempt", attemptId, status: "succeeded" });
+    h.settle("signin_start", startedOk(attemptId));
+    await started;
+    expect(h.card.state()).toEqual({ status: "succeeded", attemptId });
+  });
+
+  it("a delayed signin_cancel response never undoes a terminal the stream painted", async () => {
+    const h = harness();
+    const started = h.card.start();
+    const attemptId = h.attemptIdOf("signin_start");
+    h.settle("signin_start", startedOk(attemptId));
+    await started;
+    const cancelled = h.card.cancel();
+    h.card.onFrame({ type: "signin.attempt", attemptId, status: "expired" });
+    h.settle("signin_cancel", { attemptId, status: "cancelling" });
+    await cancelled;
+    expect(h.card.state()).toEqual({ status: "expired", attemptId });
+  });
+
+  it("a delayed response from the previous attempt never overwrites a retry", async () => {
+    const h = harness();
+    const first = h.card.start();
+    const firstId = h.attemptIdOf("signin_start");
+    // The stream settles the first attempt while its response is still in flight.
+    h.card.onFrame({ type: "signin.attempt", attemptId: firstId, status: "failed" });
+    const second = h.card.start();
+    const secondId = h.attemptIdOf("signin_start");
+    expect(secondId).not.toBe(firstId);
+    h.settle("signin_start", startedOk(firstId)); // the delayed first response
+    await first;
+    expect(h.card.state()).toEqual({ status: "starting", attemptId: secondId });
+    h.settle("signin_start", startedOk(secondId));
+    await second;
+    expect(h.card.state()).toEqual({ status: "starting", attemptId: secondId });
+  });
+
+  it("still adopts the active attempt a busy Hub names", async () => {
+    const h = harness();
+    const started = h.card.start();
+    h.settle("signin_start", {
+      started: false,
+      attempt: {
+        attemptId: "busy-1",
+        status: "awaiting_browser",
+        authorizeUrl: "https://accounts.example.com/authorize?x=1",
+      },
+    });
+    await started;
+    expect(h.card.state()).toEqual({
+      status: "awaiting_browser",
+      attemptId: "busy-1",
+      authorizeUrl: "https://accounts.example.com/authorize?x=1",
+    });
+  });
+
+  it("a signin_start refusal returns the shell error and repaints idle", async () => {
+    const h = harness();
+    const started = h.card.start();
+    h.pending
+      .splice(0, 1)[0]!
+      .reject({ code: "HUB_UNREACHABLE", message: "Hub unreachable: connection refused" });
+    await expect(started).resolves.toEqual({
+      code: "HUB_UNREACHABLE",
+      message: "Hub unreachable: connection refused",
+    });
+    expect(h.card.state()).toEqual({ status: "idle" });
+  });
+
+  it("reconcile restores the last attempt onto an idle card, terminal included", async () => {
+    const h = harness();
+    const reconciling = h.card.reconcile();
+    h.settle("signin_status", {
+      available: true,
+      attempt: { attemptId: "a-7", status: "succeeded" },
+    });
+    await reconciling;
+    expect(h.card.state()).toEqual({ status: "succeeded", attemptId: "a-7" });
+  });
+
+  it("a delayed reconcile never overwrites a user action that moved the card on", async () => {
+    const h = harness();
+    const reconciling = h.card.reconcile();
+    const started = h.card.start();
+    const attemptId = h.attemptIdOf("signin_start");
+    h.settle("signin_status", {
+      available: true,
+      attempt: { attemptId: "a-old", status: "awaiting_browser" },
+    });
+    await reconciling;
+    expect(h.card.state()).toEqual({ status: "starting", attemptId });
+    h.settle("signin_start", startedOk(attemptId));
+    await started;
+  });
+
+  it("reconcile leaves the card alone when the Hub reports no attempt or is unreachable", async () => {
+    const h = harness();
+    const first = h.card.reconcile();
+    h.settle("signin_status", { available: true, attempt: null });
+    await first;
+    const second = h.card.reconcile();
+    h.pending.splice(0, 1)[0]!.reject({ code: "HUB_UNREACHABLE", message: "gone" });
+    await second;
+    expect(h.card.state()).toEqual({ status: "idle" });
+    expect(h.renders).toEqual([]);
+  });
+
+  it("after disposal no frame, response or reconciliation mutates state or repaints", async () => {
+    const h = harness();
+    const started = h.card.start();
+    const attemptId = h.attemptIdOf("signin_start");
+    h.settle("signin_start", startedOk(attemptId));
+    await started;
+    const rendersBefore = h.renders.length;
+    h.dispose();
+    h.card.onFrame({ type: "signin.attempt", attemptId, status: "succeeded" });
+    const reconciling = h.card.reconcile();
+    const cancelling = h.card.cancel();
+    await h.card.start();
+    await reconciling;
+    await cancelling;
+    expect(h.pending, "no invoke is sent once the page is gone").toEqual([]);
+    expect(h.card.state()).toEqual({ status: "starting", attemptId });
+    expect(h.renders).toHaveLength(rendersBefore);
+  });
+
+  it("a response that lands after disposal is dropped before any mutation", async () => {
+    const h = harness();
+    const started = h.card.start();
+    const attemptId = h.attemptIdOf("signin_start");
+    h.dispose();
+    h.settle("signin_start", startedOk(attemptId));
+    await started;
+    expect(h.card.state()).toEqual({ status: "starting", attemptId });
+    expect(h.renders).toHaveLength(1); // only the pre-invoke `starting` paint
   });
 });
