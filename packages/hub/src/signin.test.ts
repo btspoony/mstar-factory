@@ -394,6 +394,26 @@ describe("hub sign-in service", () => {
     expect(await terminal(f)).toEqual({ attemptId: ATTEMPT, status: "succeeded" });
   });
 
+  it("keeps a non-waiting phase's authorizeUrl out of the published attempt", async () => {
+    const late = "https://chat.deepseek.com/exchange";
+    let reads = 0;
+    const f = fixture({ inspect: () => void (reads += 1) });
+    f.service.start(ATTEMPT);
+    await f.watch.until(() => f.scripts.length === 1);
+    f.scripts[0]?.push(update("waiting-browser", { authorizeUrl: URL }));
+    await f.watch.until(() => f.events.at(-1)?.authorizeUrl === URL);
+
+    // dsh may repeat its authorize URL on later snapshots; only the waiting frame may supply it.
+    f.scripts[0]?.push(update("exchanging", { authorizeUrl: late }));
+    f.scripts[0]?.push(update("committing", { authorizeUrl: late }));
+    await f.watch.until(() => reads === 3);
+    expect(f.events.some((event) => event.authorizeUrl === late)).toBe(false);
+    expect(f.service.current()).toEqual({ attemptId: ATTEMPT, status: "awaiting_browser", authorizeUrl: URL });
+    f.scripts[0]?.push(update("succeeded"));
+    f.scripts[0]?.end(0);
+    expect(await terminal(f)).toEqual({ attemptId: ATTEMPT, status: "succeeded" });
+  });
+
   it("holds awaiting_browser until the opener settles when other phases arrive first", async () => {
     const gate = deferred();
     const f = fixture({ openUrl: () => gate.promise });
@@ -871,6 +891,38 @@ describe("hub sign-in service", () => {
     expect(launched).toBe(false);
   });
 
+  it("keeps the approved home pinned, so a replacement before the attempt cannot reuse it", async () => {
+    const home = managedHome();
+    const events: SigninAttempt[] = [];
+    const changes = watch();
+    let asserted = 0;
+    let launched = false;
+    const service = createSigninService({
+      ...home,
+      assert: async () => {
+        asserted += 1;
+        return ok;
+      },
+      launch: () => {
+        launched = true;
+        throw new Error("must not launch");
+      },
+      emit: (attempt) => {
+        events.push(attempt);
+        changes.changed();
+      },
+    });
+    services.push(service);
+    // The service pins the approved inode when it is built, so the re-created directory cannot
+    // inherit its device/inode whatever the filesystem's reuse policy; the numbers alone decide.
+    rmSync(home.dshHome.path, { recursive: true, force: true });
+    mkdirSync(home.dshHome.path);
+    service.start(ATTEMPT);
+    expect(await terminalOf(events, changes)).toEqual({ attemptId: ATTEMPT, status: "failed", reason: "HOME_CHANGED" });
+    expect(asserted).toBe(0);
+    expect(launched).toBe(false);
+  });
+
   it("observes protocol lines without retaining raw child output", async () => {
     const token = "sk-live-0123456789abcdef0123456789abcdef";
     const child = script({ deadlineMs: 1_000 }, {}, () => undefined);
@@ -1234,6 +1286,8 @@ describe("hub sign-in audit surfaces", () => {
       await expect(f.service.stop()).rejects.toThrow(
         new RegExp(`^SIGNIN_TREE_UNRECLAIMED: attempt ${ATTEMPT} left a ${tree} tree after reclaim`),
       );
+      // The failed join leaves the service stopped: both the commands and the read surface say so.
+      expect(f.service.isStopped()).toBe(true);
     }
   });
 

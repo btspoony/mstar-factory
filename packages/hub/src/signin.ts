@@ -6,7 +6,13 @@
 import { spawn } from "node:child_process";
 import { assertDsh, guardedEnv, type DshTarget, type GuardReport } from "./dsh/guard.ts";
 import { collectTree, launchTree, OUTPUT_LIMIT_BYTES, type Collected, type TreeChild, type TreeState } from "./dsh/process.ts";
-import { containedDestinations, verifyHomePath, type HomeIdentity } from "./dsh/snapshot.ts";
+import {
+  containedDestinations,
+  openHome,
+  verifyHomePath,
+  type HomeHandle,
+  type HomeIdentity,
+} from "./dsh/snapshot.ts";
 
 /** The Hub's reclaim backstop for one attempt; dsh's own `attemptTimeoutMs` expires at 600 000 ms. */
 export const SIGNIN_DEADLINE_MS = 660_000;
@@ -119,6 +125,8 @@ export interface SigninService {
   cancel(attemptId: string): SigninCancel;
   /** The latest attempt, terminal included, so a reloaded page can restore the card. */
   current(): SigninAttempt | null;
+  /** True once a shutdown began: every command refuses and the read surface reports unavailable. */
+  isStopped(): boolean;
   stop(force?: boolean): Promise<void>;
 }
 
@@ -239,6 +247,16 @@ export function createSigninService(deps: SigninDeps): SigninService {
   let attempt: SigninAttempt | null = null;
   let active: Active | undefined;
   let stopped = false;
+  // The descriptor pins the approved inode for the service's lifetime, so a directory re-created
+  // at the same path can never inherit its device/inode: `verifyHomePath` stays authoritative even
+  // where the filesystem reuses inodes. An already-replaced home leaves no pin, and every attempt
+  // then fails closed with HOME_CHANGED.
+  let home: HomeHandle | undefined;
+  try {
+    home = openHome(dshHome);
+  } catch {
+    home = undefined;
+  }
   /** The last attempt whose tree outlived the bounded reclaim: its slot is never released. */
   let cleanupFailure: { readonly attemptId: string; readonly tree: TreeState } | undefined;
 
@@ -330,10 +348,13 @@ export function createSigninService(deps: SigninDeps): SigninService {
     a.committing = phase === "committing";
     // Once dsh commits (or decides), the Hub stops escalating: dsh's verdict is the outcome.
     if (a.committing) stopEscalation(a);
-    if (typeof authorizeUrl === "string") a.authorizeUrl = authorizeUrl;
-    // The opener and the card read only this frame's URL: a value an earlier phase carried is not
-    // opened, nor displayed, when `waiting-browser` itself carries none.
-    else if (a.phase === "waiting-browser") delete a.authorizeUrl;
+    // The opener and the card read only a `waiting-browser` frame's URL: a value another phase
+    // carries is neither opened nor displayed, and the first frame without one clears an earlier
+    // value. A non-waiting frame never touches the retained URL.
+    if (a.phase === "waiting-browser") {
+      if (typeof authorizeUrl === "string") a.authorizeUrl = authorizeUrl;
+      else delete a.authorizeUrl;
+    }
     if (typeof expiresAt === "number") a.expiresAt = expiresAt;
     if (typeof errorCode === "string" && ERROR_CODES.includes(errorCode)) a.errorCode = errorCode as SigninErrorCode;
     // The audit seam sees the update while it is being processed, before any terminal short-circuit.
@@ -429,9 +450,10 @@ export function createSigninService(deps: SigninDeps): SigninService {
 
   /** The startup identity gates every side-effecting use of the managed runtime. */
   const identityHolds = (): boolean => {
+    if (home === undefined) return false;
     try {
-      verifyHomePath(dshHome);
-      return containedDestinations(dshHome.path, executable).ok;
+      verifyHomePath(home.identity);
+      return containedDestinations(home.identity.path, executable).ok;
     } catch {
       return false;
     }
@@ -585,6 +607,7 @@ export function createSigninService(deps: SigninDeps): SigninService {
     },
     cancel,
     current: () => attempt,
+    isStopped: () => stopped,
     async stop(force = false): Promise<void> {
       const a = active;
       if (a !== undefined) {
@@ -597,14 +620,18 @@ export function createSigninService(deps: SigninDeps): SigninService {
         }
       }
       stopped = true;
-      if (a !== undefined) {
-        await a.done;
-        // A shutdown that cannot prove the tree is gone must not report a completed join.
-        if (cleanupFailure !== undefined && cleanupFailure.attemptId === a.attemptId) {
-          throw new Error(
-            `SIGNIN_TREE_UNRECLAIMED: attempt ${a.attemptId} left a ${cleanupFailure.tree} tree after reclaim`,
-          );
+      try {
+        if (a !== undefined) {
+          await a.done;
+          // A shutdown that cannot prove the tree is gone must not report a completed join.
+          if (cleanupFailure !== undefined && cleanupFailure.attemptId === a.attemptId) {
+            throw new Error(
+              `SIGNIN_TREE_UNRECLAIMED: attempt ${a.attemptId} left a ${cleanupFailure.tree} tree after reclaim`,
+            );
+          }
         }
+      } finally {
+        home?.close();
       }
     },
   };

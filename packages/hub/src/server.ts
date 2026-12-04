@@ -425,7 +425,9 @@ async function handle(
       200,
       signin === undefined
         ? { available: false, reason: "RUNTIME_UNAVAILABLE", attempt: null }
-        : { available: true, attempt: signin.current() },
+        : signin.isStopped()
+          ? { available: false, reason: "SHUTTING_DOWN", attempt: signin.current() }
+          : { available: true, attempt: signin.current() },
     );
     return;
   }
