@@ -247,6 +247,37 @@ describe("factory-console-signin plug-in", () => {
     expect(h.order.slice(-2)).toEqual(["write", "exit"]);
   });
 
+  it("ignores a cancel that arrives while the terminal update is still being written", async () => {
+    const h = run({ failCancel: true });
+    h.stdout.hold = true;
+    h.stdin.write("start\n");
+    await vi.waitFor(() => expect(h.startCalls).toHaveLength(1));
+    h.stream.push(update("succeeded"));
+    await vi.waitFor(() => expect(h.writes).toHaveLength(1));
+    // The terminal update is already received; its write is held so the cancel lands mid-flight.
+    h.stdin.write(`cancel ${ATTEMPT}\n`);
+    await tick();
+    h.stdout.release();
+    await vi.waitFor(() => expect(h.exits).toEqual([0]));
+    // No service call, and no exit 1 from a rejected late cancel overriding the terminal outcome.
+    expect(h.cancelCalls).toEqual([]);
+    expect(h.diagnostics).toEqual([]);
+  });
+
+  it("ignores EOF that arrives while the terminal update is still being written", async () => {
+    const h = run();
+    h.stdout.hold = true;
+    h.stdin.write("start\n");
+    await vi.waitFor(() => expect(h.startCalls).toHaveLength(1));
+    h.stream.push(update("succeeded"));
+    await vi.waitFor(() => expect(h.writes).toHaveLength(1));
+    h.stdin.end();
+    await tick();
+    h.stdout.release();
+    await vi.waitFor(() => expect(h.exits).toEqual([0]));
+    expect(h.cancelCalls).toEqual([]);
+  });
+
   it("exits 5 when stdin ends before start and no attempt exists", async () => {
     const h = run();
     h.stdin.end();

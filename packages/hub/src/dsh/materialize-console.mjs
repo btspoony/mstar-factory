@@ -76,17 +76,33 @@ const SIGNIN_SUPERSEDED = new Map([
 ]);
 
 /**
- * Fixture documents of earlier factory releases. A generated `package.json` that equals the pinned
- * form of one of these is the factory's own earlier output and is upgraded; anything else refuses.
+ * Package documents of earlier factory releases: the fixture bytes each release copied and the
+ * pinned form its own pin wrote. The pins are literals, so a later re-pin never re-renders an old
+ * home's document into a shape that release never wrote.
  */
 const SUPERSEDED_FIXTURES = [
   {
-    name: "@mstar-factory/dsh-console-signin",
-    version: "0.0.0",
-    private: true,
-    type: "module",
-    main: "index.js",
-    engines: { dsh: "${DSH_PIN.version}" },
+    fixture: {
+      name: "@mstar-factory/dsh-console-signin",
+      version: "0.0.0",
+      private: true,
+      type: "module",
+      main: "index.js",
+      engines: { dsh: "${DSH_PIN.version}" },
+    },
+    pins: ["0.2.3-alpha.3"],
+  },
+  {
+    // The package this release ships: a re-pin leaves a 0.1.0 home with the old pin literal.
+    fixture: {
+      name: "@mstar-factory/dsh-console-signin",
+      version: "0.1.0",
+      private: true,
+      type: "module",
+      main: "index.js",
+      engines: { dsh: "${DSH_PIN.version}" },
+    },
+    pins: ["0.2.3-alpha.3"],
   },
 ];
 
@@ -320,42 +336,60 @@ function releaseLock(owner) {
 }
 
 /**
- * Idempotent fixture sync: absent entries are created, identical ones are left alone, an entry whose
- * bytes are an exact listed predecessor is upgraded, and any other differing or unrelated entry is
- * refused instead of overwritten or deleted.
+ * Idempotent fixture decision: absent entries are created, identical ones are left alone, an entry
+ * whose bytes are an exact listed predecessor is upgraded, and any other differing or unrelated
+ * entry is refused instead of overwritten or deleted. It only reads and refuses; `applyPlan` is
+ * what writes, so a refusal anywhere in the tree can never leave a partial upgrade behind.
  */
-function syncTree(source, destination, skip = new Set(), owned = new Set(), superseded = new Map(), prefix = "") {
+function planTree(source, destination, skip = new Set(), owned = new Set(), superseded = new Map(), prefix = "") {
   const entries = readdirSync(source, { withFileTypes: true });
   const expected = new Set([...entries.map((entry) => entry.name), ...owned]);
+  const found = kind(destination);
+  if (found === "link") refuse("PROFILE_DESTINATION_OUTSIDE_HOME", `${destination} is a symbolic link`);
+  if (found !== "absent" && found !== "dir") {
+    refuse("PROFILE_DESTINATION_CONFLICT", `${destination} already exists and is not a directory`);
+  }
+  const plan = { directories: found === "absent" ? [destination] : [], files: [] };
   for (const entry of entries) {
     const from = join(source, entry.name);
     const to = join(destination, entry.name);
     const relative = prefix === "" ? entry.name : `${prefix}/${entry.name}`;
     if (entry.isDirectory()) {
-      enter(to);
-      syncTree(from, to, skip, owned, superseded, relative);
+      const child = planTree(from, to, skip, owned, superseded, relative);
+      plan.directories.push(...child.directories);
+      plan.files.push(...child.files);
       continue;
     }
     if (!entry.isFile()) refuse("PROFILE_DESTINATION_CONFLICT", `${to} would come from a non-file fixture entry`);
     if (skip.has(entry.name)) continue;
     const wanted = readFileSync(from);
-    const found = kind(to);
-    if (found === "absent") {
-      writeAtomic(to, wanted);
+    const current = kind(to);
+    if (current === "absent") {
+      plan.files.push({ path: to, content: wanted });
       continue;
     }
-    if (found !== "file") refuse("PROFILE_DESTINATION_CONFLICT", `${to} already exists and is not a file`);
-    const current = readFileSync(to);
-    if (current.equals(wanted)) continue;
+    if (current !== "file") refuse("PROFILE_DESTINATION_CONFLICT", `${to} already exists and is not a file`);
+    const present = readFileSync(to);
+    if (present.equals(wanted)) continue;
     const known = superseded.get(relative);
-    if (known === undefined || !known.has(digest(current))) {
+    if (known === undefined || !known.has(digest(present))) {
       refuse("PROFILE_DESTINATION_CONFLICT", `${to} already exists with different content`);
     }
-    writeAtomic(to, wanted);
+    plan.files.push({ path: to, content: wanted });
   }
-  for (const name of readdirSync(destination)) {
-    if (!expected.has(name)) refuse("PROFILE_DESTINATION_CONFLICT", `${join(destination, name)} is not part of the fixture`);
+  // Only a destination that already existed can carry an entry the fixture does not own.
+  if (found === "dir") {
+    for (const name of readdirSync(destination)) {
+      if (!expected.has(name)) refuse("PROFILE_DESTINATION_CONFLICT", `${join(destination, name)} is not part of the fixture`);
+    }
   }
+  return plan;
+}
+
+/** Creates the planned directories, then writes the planned files; nothing else is touched. */
+function applyPlan(plan) {
+  for (const directory of plan.directories) enter(directory);
+  for (const file of plan.files) writeAtomic(file.path, file.content);
 }
 
 /** The fixture document with the pinned engine version in it. */
@@ -365,30 +399,28 @@ function pinnedDocument(fixture, version) {
   return `${JSON.stringify(document, null, 2)}\n`;
 }
 
+/** Every package document an earlier release could leave behind, by exact bytes. */
+const SUPERSEDED_PACKAGES = new Set(
+  SUPERSEDED_FIXTURES.flatMap(({ fixture, pins }) => [
+    // The fixture copy an interrupted run can leave before the pin is written.
+    pinnedDocument(fixture, "${DSH_PIN.version}"),
+    ...pins.map((pin) => pinnedDocument(fixture, pin)),
+  ]),
+);
+
 /**
- * The generated file: created, kept when identical, upgraded from a pinned form of a known earlier
- * fixture, otherwise refused.
+ * The generated file's decision, taken before any write: absent means create, identical means keep,
+ * a raw or pinned predecessor form means upgrade, anything else is refused.
  */
-function syncGeneratedPackage(path, fixtureText, version) {
+function planGeneratedPackage(path, fixtureText, version) {
   const wanted = pinnedDocument(fixtureText, version);
   const found = kind(path);
-  if (found === "absent") {
-    writeAtomic(path, wanted);
-    return;
-  }
+  if (found === "absent") return wanted;
   if (found !== "file") refuse("PROFILE_DESTINATION_CONFLICT", `${path} already exists and is not a file`);
   const current = readFileSync(path, "utf8");
-  if (current === wanted) return;
+  if (current === wanted) return undefined;
   // A previous run may have copied the fixture and stopped before the pin was written.
-  if (current === fixtureText) {
-    writeAtomic(path, wanted);
-    return;
-  }
-  // The factory's own earlier release: same document with the then-current pin.
-  if (SUPERSEDED_FIXTURES.some((fixture) => pinnedDocument(fixture, version) === current)) {
-    writeAtomic(path, wanted);
-    return;
-  }
+  if (current === fixtureText || SUPERSEDED_PACKAGES.has(current)) return wanted;
   refuse("PROFILE_DESTINATION_CONFLICT", `${path} already exists with different content`);
 }
 
@@ -419,14 +451,18 @@ function main(owner) {
     tempOwned = true;
     hookPause("bound");
     enter("profiles");
-    enter(PROFILE);
-    syncTree(join(fixtureRoot, "factory-console"), PROFILE, new Set(), new Set([SIGNIN_ENTRY]));
-    enter(SIGNIN);
+    // Every decision, including every predecessor match, is taken before the first write, so a
+    // refusal can never leave a half-upgraded home behind.
+    const profilePlan = planTree(join(fixtureRoot, "factory-console"), PROFILE, new Set(), new Set([SIGNIN_ENTRY]));
     const fixtureText = readFileSync(join(fixtureRoot, "factory-console-signin", GENERATED), "utf8");
-    syncTree(join(fixtureRoot, "factory-console-signin"), SIGNIN, new Set([GENERATED]), new Set(), SIGNIN_SUPERSEDED);
-    // Recheck after the copy: a path change during it is refused instead of written through.
+    const signinPlan = planTree(join(fixtureRoot, "factory-console-signin"), SIGNIN, new Set([GENERATED]), new Set(), SIGNIN_SUPERSEDED);
+    const generated = planGeneratedPackage(join(SIGNIN, GENERATED), fixtureText, pin);
+    applyPlan(profilePlan);
+    applyPlan(signinPlan);
+    // Recheck after the copy: a path change during it is refused instead of written through. The
+    // copy itself followed the bound inode, so a replaced approved name never receives a write.
     verifyBoundDirectory();
-    syncGeneratedPackage(join(SIGNIN, GENERATED), fixtureText, pin);
+    if (generated !== undefined) writeAtomic(join(SIGNIN, GENERATED), generated);
   } finally {
     // Only a directory this run created is removed; a refused `enterTemp` leaves the foreign one
     // alone. Temp removal and lock release are independent, so one failure cannot skip the other.

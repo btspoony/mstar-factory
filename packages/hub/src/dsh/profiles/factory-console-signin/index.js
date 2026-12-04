@@ -78,12 +78,12 @@ export function apply(ctx) {
       for await (const update of account.watch(controller.signal)) {
         phase = update?.state?.attempt?.phase;
         id = update?.state?.attempt?.id;
+        // A terminal update is known before its write flushes, so a cancel or EOF that arrives
+        // while the last line is in flight is never forwarded to dsh.
+        if (TERMINAL_PHASES.has(phase)) terminal = true;
         writes = writes.then(() => write(internals.stdout, `${JSON.stringify(update)}\n`));
         await writes;
-        if (TERMINAL_PHASES.has(phase)) {
-          terminal = true;
-          break;
-        }
+        if (terminal) break;
       }
     } catch {
       if (finished) return;
@@ -106,6 +106,8 @@ export function apply(ctx) {
   };
 
   const cancel = async (frame) => {
+    // A terminal update already decides the exit; a late cancel must not reach dsh or replace it.
+    if (finished || terminal) return;
     const id = frame.slice("cancel ".length).trim();
     if (attemptId === undefined || id !== attemptId) {
       await diagnostic("ignored cancel for another attempt");
@@ -115,7 +117,8 @@ export function apply(ctx) {
   };
 
   const eof = async () => {
-    if (finished) return;
+    // Same rule for EOF: after a terminal update there is no attempt left to cancel.
+    if (finished || terminal) return;
     if (attemptId === undefined) {
       await finish(5, "stdin ended before start");
       return;
