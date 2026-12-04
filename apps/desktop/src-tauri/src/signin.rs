@@ -176,8 +176,10 @@ impl SigninAttemptCell {
             if state.pending.as_ref().is_some_and(|pending| pending.attempt_id == attempt_id) {
                 state.pending = None;
             }
-            // No request was built: nothing about this start can be posted.
+            // No request was built: nothing about this start can be posted, and
+            // the window it opened has no reply left to settle.
             state.posted = None;
+            end_window(&mut state);
             touch(&mut state);
             return Err(shutdown_refused());
         }
@@ -2549,6 +2551,49 @@ mod tests {
         }));
         adopted.record_attempt("attempt-busy", Some("awaiting_browser"));
         assert!(!adopted.admit_shutdown(), "the adopted attempt is not work");
+    }
+
+    /// A shutdown admitted before the start closes the window its refused post
+    /// opened, so no evidence survives that start.
+    #[tokio::test]
+    async fn an_admission_before_the_start_leaves_no_window_behind() {
+        let cell = SigninAttemptCell::default();
+        assert!(!cell.admit_shutdown(), "nothing is owned yet");
+        let refused = cell
+            .start("attempt-1234", Some("token"), |_body, _token| async {
+                panic!("a refused admission must not post")
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(refused.code, "SIGNIN_UNAVAILABLE");
+        cell.observe_event(&serde_json::json!({
+            "type": "signin.attempt",
+            "attemptId": "attempt-x",
+            "status": "succeeded",
+        }));
+        cell.record_attempt("attempt-x", Some("starting"));
+        assert!(cell.admit_shutdown(), "no window was left open");
+    }
+
+    /// A shutdown admitted between opening the window and posting closes it: the
+    /// abandoned start leaves no evidence for a later reply.
+    #[test]
+    fn a_shutdown_between_open_and_post_closes_the_window() {
+        let cell = SigninAttemptCell::default();
+        cell.open_window();
+        cell.observe_event(&serde_json::json!({
+            "type": "signin.attempt",
+            "attemptId": "attempt-late",
+            "status": "succeeded",
+        }));
+        assert!(!cell.admit_shutdown(), "no work is owned yet");
+        assert_eq!(cell.begin_post("attempt-1234").unwrap_err().code, "SIGNIN_UNAVAILABLE");
+        // The refused post ended the window, so the evidence is gone.
+        cell.record_attempt("attempt-late", Some("starting"));
+        assert!(
+            cell.admit_shutdown(),
+            "the abandoned window left no evidence"
+        );
     }
 
     /// Outside an unresolved start window a terminal is only good for clearing
