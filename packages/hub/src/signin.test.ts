@@ -2,7 +2,6 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync, statSync, writeFileSync }
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
-import { setImmediate as tick } from "node:timers/promises";
 import { afterEach, describe, expect, it } from "vitest";
 import type { DshTarget, GuardOptions, GuardReport } from "./dsh/guard.ts";
 import type { TreeChild, TreeExit, TreeOptions, TreeState } from "./dsh/process.ts";
@@ -28,25 +27,60 @@ const refused: GuardReport = {
   violations: [{ kind: "launch", stage: "version", code: "ASSERT_FAILED", message: "ASSERT_FAILED: refused" }],
 };
 
+/** Every service a test acquired is stopped in teardown, before the temp homes it may still read. */
+const services: SigninService[] = [];
 const dirs: string[] = [];
 
-afterEach(() => {
+afterEach(async () => {
+  for (const service of services.splice(0)) await service.stop(true);
   for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
 });
 
-/** Two event-loop turns: pending stream callbacks, microtasks and zero-delay timers of the run settle. */
-async function settle(): Promise<void> {
-  await tick();
-  await tick();
+/** A state barrier: waiters wake on the next observable change of the fixture, never on a fixed turn. */
+interface Watch {
+  changed(): void;
+  until(check: () => boolean): Promise<void>;
 }
 
-async function terminal(events: SigninAttempt[], turns = 500): Promise<SigninAttempt> {
-  for (let turn = 0; turn < turns; turn += 1) {
-    const last = events.at(-1);
-    if (last !== undefined && TERMINAL.includes(last.status)) return last;
-    await tick();
-  }
-  throw new Error(`no terminal event: ${JSON.stringify(events)}`);
+function watch(): Watch {
+  let waiters: (() => void)[] = [];
+  return {
+    changed() {
+      const pending = waiters;
+      waiters = [];
+      for (const wake of pending) wake();
+    },
+    async until(check) {
+      // No await between the check and the registration, so a change cannot slip in unnoticed.
+      while (!check()) await new Promise<void>((resolve) => waiters.push(resolve));
+    },
+  };
+}
+
+interface Deferred {
+  readonly promise: Promise<void>;
+  readonly resolve: () => void;
+  readonly reject: (error: unknown) => void;
+}
+
+function deferred(): Deferred {
+  let resolve: () => void = () => undefined;
+  let reject: (error: unknown) => void = () => undefined;
+  const promise = new Promise<void>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+async function terminal(f: Fixture): Promise<SigninAttempt> {
+  await f.watch.until(() => {
+    const last = f.events.at(-1);
+    return last !== undefined && TERMINAL.includes(last.status);
+  });
+  const last = f.events.at(-1);
+  if (last === undefined) throw new Error("no terminal event");
+  return last;
 }
 
 /** A home whose executable really canonicalizes inside it: `containedDestinations` runs for real. */
@@ -67,30 +101,36 @@ function update(phase: string, extra: Record<string, unknown> = {}, id = DSH_ID)
   });
 }
 
-interface ScriptOptions {
+interface ScriptSettings {
   readonly stdin?: boolean;
+  /** Write callbacks are released by the test: the child's answer to a frame stays pending. */
+  readonly gateWrites?: boolean;
 }
 
-/** A supervised-child fixture: the service drives it through the real `collectHeadless`. */
+/** A supervised-child fixture: each protocol line is delivered synchronously to the real collector. */
 interface Script {
   readonly child: TreeChild;
   readonly frames: string[];
+  readonly aborts: () => number;
   readonly push: (line: string) => void;
   readonly end: (code: number | null, signal?: NodeJS.Signals | null) => void;
   readonly survive: () => void;
   readonly expire: () => void;
+  readonly release: () => void;
 }
 
-function script(options: TreeOptions, settings: ScriptOptions = {}): Script {
+function script(options: TreeOptions, settings: ScriptSettings, changes: () => void): Script {
   const stdout = new PassThrough();
   const stderr = new PassThrough();
-  const stdin = settings.stdin === false ? null : new PassThrough();
   const frames: string[] = [];
   const deadline = { expired: false };
   const descendants = { value: "gone" as TreeState };
+  const held: (() => void)[] = [];
+  let gated = settings.gateWrites === true;
   let pending = "";
   let reaped = false;
   let closed = false;
+  let aborts = 0;
   let settleExit: (exit: TreeExit) => void = () => undefined;
   const exited = new Promise<TreeExit>((resolve) => {
     settleExit = resolve;
@@ -100,9 +140,29 @@ function script(options: TreeOptions, settings: ScriptOptions = {}): Script {
     closed = true;
     reaped = true;
     settleExit({ code, signal });
-    stdout.end();
-    stderr.end();
+    changes();
   };
+  // Only `write` is used on the child's stdin; delivering the frame synchronously keeps the test's
+  // ordering exact, and a gated callback models a still-pending pipe write.
+  const stdin =
+    settings.stdin === false
+      ? null
+      : ({
+          write(text: string, callback?: (error?: Error | null) => void): boolean {
+            pending += text;
+            let index = pending.indexOf("\n");
+            while (index !== -1) {
+              frames.push(pending.slice(0, index));
+              pending = pending.slice(index + 1);
+              index = pending.indexOf("\n");
+            }
+            changes();
+            const done = (): void => callback?.(null);
+            if (gated) held.push(done);
+            else done();
+            return true;
+          },
+        } as unknown as TreeChild["stdin"]);
   const child: TreeChild = {
     pid: 0,
     stdout,
@@ -126,21 +186,17 @@ function script(options: TreeOptions, settings: ScriptOptions = {}): Script {
     forceClose: () => end(null, "SIGKILL"),
   };
   // The real supervisor kills the tree on abort; the fixture's tree is the leader alone.
-  options.signal?.addEventListener("abort", () => end(null, "SIGKILL"));
-  stdin?.on("data", (chunk: Buffer) => {
-    pending += chunk.toString("utf8");
-    let index = pending.indexOf("\n");
-    while (index !== -1) {
-      frames.push(pending.slice(0, index));
-      pending = pending.slice(index + 1);
-      index = pending.indexOf("\n");
-    }
+  options.signal?.addEventListener("abort", () => {
+    aborts += 1;
+    end(null, "SIGKILL");
   });
   return {
     child,
     frames,
+    aborts: () => aborts,
     push: (line) => {
-      stdout.write(`${line}\n`);
+      stdout.emit("data", Buffer.from(`${line}\n`));
+      changes();
     },
     end,
     survive: () => {
@@ -148,6 +204,11 @@ function script(options: TreeOptions, settings: ScriptOptions = {}): Script {
     },
     expire: () => {
       deadline.expired = true;
+    },
+    release: () => {
+      gated = false;
+      for (const done of held.splice(0)) done();
+      changes();
     },
   };
 }
@@ -161,9 +222,10 @@ interface Fixture {
   readonly opens: string[];
   readonly order: string[];
   readonly home: { dshHome: HomeIdentity; executable: string };
+  readonly watch: Watch;
 }
 
-function fixture(overrides: Partial<SigninDeps> = {}, settings: ScriptOptions = {}): Fixture {
+function fixture(overrides: Partial<SigninDeps> = {}, settings: ScriptSettings = {}): Fixture {
   const home = managedHome();
   const events: SigninAttempt[] = [];
   const scripts: Script[] = [];
@@ -171,37 +233,43 @@ function fixture(overrides: Partial<SigninDeps> = {}, settings: ScriptOptions = 
   const asserts: Fixture["asserts"] = [];
   const opens: string[] = [];
   const order: string[] = [];
+  const changes = watch();
   const service = createSigninService({
     ...home,
     assert: async (target, options) => {
       asserts.push({ target, options: options ?? {} });
+      changes.changed();
       return ok;
     },
     launch: (command, args, options) => {
       launches.push({ command, args, options });
-      const created = script(options, settings);
+      const created = script(options, settings, changes.changed);
       scripts.push(created);
+      changes.changed();
       return created.child;
     },
     openUrl: async (url) => {
       opens.push(url);
       order.push("open");
+      changes.changed();
     },
     emit: (attempt) => {
       events.push(attempt);
       order.push(`event:${attempt.status}`);
+      changes.changed();
     },
     cancelGraceMs: 1_000,
     ...overrides,
   });
-  return { service, events, scripts, launches, asserts, opens, order, home };
+  services.push(service);
+  return { service, events, scripts, launches, asserts, opens, order, home, watch: changes };
 }
 
 describe("hub sign-in service", () => {
   it("asserts the console profile, launches the managed runtime and reports one ordered attempt", async () => {
     const f = fixture();
     expect(f.service.start(ATTEMPT)).toEqual({ ok: true, attempt: { attemptId: ATTEMPT, status: "starting" } });
-    await settle();
+    await f.watch.until(() => f.scripts[0]?.frames.length === 1);
 
     expect(f.asserts).toHaveLength(1);
     expect(f.asserts[0]?.target).toEqual({ executable: f.home.executable, node: process.execPath, dshHome: f.home.dshHome.path });
@@ -214,7 +282,7 @@ describe("hub sign-in service", () => {
     expect(f.scripts[0]?.frames).toEqual(["start"]);
 
     f.scripts[0]?.push(update("waiting-browser", { authorizeUrl: URL, expiresAt: 1_800_000_000_000 }));
-    await settle();
+    await f.watch.until(() => f.events.some((event) => event.status === "awaiting_browser"));
     expect(f.service.current()).toEqual({
       attemptId: ATTEMPT,
       status: "awaiting_browser",
@@ -225,8 +293,20 @@ describe("hub sign-in service", () => {
 
     f.scripts[0]?.push(update("succeeded"));
     f.scripts[0]?.end(0);
-    expect(await terminal(f.events)).toEqual({ attemptId: ATTEMPT, status: "succeeded" });
+    expect(await terminal(f)).toEqual({ attemptId: ATTEMPT, status: "succeeded" });
     expect(f.order).toEqual(["event:starting", "open", "event:awaiting_browser", "event:succeeded"]);
+  });
+
+  it("returns from start before the assertion and the spawn", async () => {
+    const f = fixture();
+    expect(f.service.start(ATTEMPT)).toMatchObject({ ok: true });
+    expect(f.events).toEqual([{ attemptId: ATTEMPT, status: "starting" }]);
+    expect(f.asserts).toEqual([]);
+    expect(f.launches).toEqual([]);
+
+    await f.watch.until(() => f.asserts.length === 1);
+    await f.watch.until(() => f.scripts.length === 1);
+    await f.service.stop(true);
   });
 
   it("refuses a malformed attempt id and a second active attempt", async () => {
@@ -234,19 +314,18 @@ describe("hub sign-in service", () => {
     expect(f.service.start("short")).toEqual({ ok: false, code: "BAD_REQUEST" });
     expect(f.service.start("not a valid id!")).toEqual({ ok: false, code: "BAD_REQUEST" });
     expect(f.service.start(ATTEMPT)).toMatchObject({ ok: true });
-    await settle();
+    await f.watch.until(() => f.scripts.length === 1);
     expect(f.service.start("attempt-02")).toEqual({
       ok: false,
       code: "SIGNIN_BUSY",
       attempt: { attemptId: ATTEMPT, status: "starting" },
     });
-    await f.service.stop(true);
   });
 
   it("ends the attempt as failed ASSERT_FAILED without launching when the guard refuses", async () => {
     const f = fixture({ assert: async () => refused });
     f.service.start(ATTEMPT);
-    expect(await terminal(f.events)).toEqual({ attemptId: ATTEMPT, status: "failed", reason: "ASSERT_FAILED" });
+    expect(await terminal(f)).toEqual({ attemptId: ATTEMPT, status: "failed", reason: "ASSERT_FAILED" });
     expect(f.launches).toEqual([]);
   });
 
@@ -257,7 +336,7 @@ describe("hub sign-in service", () => {
       },
     });
     missing.service.start(ATTEMPT);
-    expect(await terminal(missing.events)).toEqual({ attemptId: ATTEMPT, status: "failed", reason: "EXECUTABLE_MISSING" });
+    expect(await terminal(missing)).toEqual({ attemptId: ATTEMPT, status: "failed", reason: "EXECUTABLE_MISSING" });
 
     const refusedLaunch = fixture({
       launch: () => {
@@ -265,43 +344,55 @@ describe("hub sign-in service", () => {
       },
     });
     refusedLaunch.service.start(ATTEMPT);
-    expect(await terminal(refusedLaunch.events)).toEqual({ attemptId: ATTEMPT, status: "failed", reason: "LAUNCH_FAILED" });
+    expect(await terminal(refusedLaunch)).toEqual({ attemptId: ATTEMPT, status: "failed", reason: "LAUNCH_FAILED" });
   });
 
   it("ends HOME_CHANGED when the managed home no longer matches its identity", async () => {
     const home = managedHome();
     const events: SigninAttempt[] = [];
+    const changes = watch();
     let launched = false;
     const service = createSigninService({
       ...home,
       dshHome: { ...home.dshHome, ino: home.dshHome.ino + 1 },
-      assert: async () => ok,
+      assert: async () => {
+        changes.changed();
+        return ok;
+      },
       launch: () => {
         launched = true;
         throw new Error("must not launch");
       },
-      emit: (attempt) => events.push(attempt),
+      emit: (attempt) => {
+        events.push(attempt);
+        changes.changed();
+      },
     });
+    services.push(service);
     service.start(ATTEMPT);
-    expect(await terminal(events)).toEqual({ attemptId: ATTEMPT, status: "failed", reason: "HOME_CHANGED" });
+    await changes.until(() => events.length > 0);
+    expect(await terminalOf(events, changes)).toEqual({ attemptId: ATTEMPT, status: "failed", reason: "HOME_CHANGED" });
     expect(launched).toBe(false);
   });
 
   it("cancels during the assertion through the guard signal", async () => {
     let guard: AbortSignal | undefined;
+    let notify: () => void = () => undefined;
     const f = fixture({
       assert: async (_target, options) => {
         guard = options?.signal;
+        notify();
         await new Promise<void>((resolve) => {
           options?.signal?.addEventListener("abort", () => resolve());
         });
         return { ok: false, version: null, profiles: [], violations: [{ kind: "launch", stage: "version", code: "CANCELLED", message: "CANCELLED: version stage" }] };
       },
     });
+    notify = f.watch.changed;
     f.service.start(ATTEMPT);
-    await tick();
+    await f.watch.until(() => guard !== undefined);
     expect(f.service.cancel(ATTEMPT)).toMatchObject({ ok: true, attempt: { status: "cancelling" } });
-    expect(await terminal(f.events)).toEqual({ attemptId: ATTEMPT, status: "cancelled" });
+    expect(await terminal(f)).toEqual({ attemptId: ATTEMPT, status: "cancelled" });
     expect(guard?.aborted).toBe(true);
     expect(f.launches).toEqual([]);
   });
@@ -309,85 +400,120 @@ describe("hub sign-in service", () => {
   it("cancels before the first update by aborting the launch signal", async () => {
     const f = fixture();
     f.service.start(ATTEMPT);
-    await settle();
+    await f.watch.until(() => f.scripts[0]?.frames.length === 1);
     expect(f.service.cancel(ATTEMPT)).toMatchObject({ ok: true, attempt: { status: "cancelling" } });
-    expect(await terminal(f.events)).toEqual({ attemptId: ATTEMPT, status: "cancelled" });
+    expect(await terminal(f)).toEqual({ attemptId: ATTEMPT, status: "cancelled" });
     expect(f.scripts[0]?.frames).toEqual(["start"]);
+  });
+
+  it("defers the cancel child work until after the command returns", async () => {
+    const f = fixture();
+    f.service.start(ATTEMPT);
+    await f.watch.until(() => f.scripts[0]?.frames.length === 1);
+    f.scripts[0]?.push(update("waiting-browser", { authorizeUrl: URL }));
+    await f.watch.until(() => f.events.some((event) => event.status === "awaiting_browser"));
+
+    expect(f.service.cancel(ATTEMPT)).toMatchObject({ ok: true, attempt: { status: "cancelling" } });
+    // The answer is out before the child is touched: no frame, no abort yet.
+    expect(f.scripts[0]?.frames).toEqual(["start"]);
+    expect(f.scripts[0]?.aborts()).toBe(0);
+    await f.watch.until(() => f.scripts[0]?.frames.includes(`cancel ${DSH_ID}`) === true);
   });
 
   it("sends the dsh attempt id on cancel and keeps the attempt active until dsh reports", async () => {
     const f = fixture();
     f.service.start(ATTEMPT);
-    await settle();
+    await f.watch.until(() => f.scripts[0]?.frames.length === 1);
     f.scripts[0]?.push(update("waiting-browser", { authorizeUrl: URL }));
-    await settle();
-    expect(f.service.cancel(ATTEMPT)).toMatchObject({ ok: true, attempt: { status: "cancelling" } });
-    await settle();
-    expect(f.scripts[0]?.frames).toContain(`cancel ${DSH_ID}`);
+    await f.watch.until(() => f.events.some((event) => event.status === "awaiting_browser"));
+    f.service.cancel(ATTEMPT);
+    await f.watch.until(() => f.scripts[0]?.frames.includes(`cancel ${DSH_ID}`) === true);
     f.scripts[0]?.push(update("cancelled"));
     f.scripts[0]?.end(2);
-    expect(await terminal(f.events)).toEqual({ attemptId: ATTEMPT, status: "cancelled" });
+    expect(await terminal(f)).toEqual({ attemptId: ATTEMPT, status: "cancelled" });
     expect(f.events.map((event) => event.status)).toEqual(["starting", "awaiting_browser", "cancelling", "cancelled"]);
   });
 
   it("acknowledges a cancel during committing without escalating", async () => {
     const f = fixture();
     f.service.start(ATTEMPT);
-    await settle();
+    await f.watch.until(() => f.scripts[0]?.frames.length === 1);
     f.scripts[0]?.push(update("waiting-browser", { authorizeUrl: URL }));
     f.scripts[0]?.push(update("exchanging"));
     f.scripts[0]?.push(update("committing"));
-    await settle();
     expect(f.service.cancel(ATTEMPT)).toMatchObject({ ok: true, attempt: { status: "cancelling" } });
-    await settle();
-    expect(f.scripts[0]?.frames).toEqual(["start"]);
     f.scripts[0]?.push(update("succeeded"));
     f.scripts[0]?.end(0);
-    expect(await terminal(f.events)).toEqual({ attemptId: ATTEMPT, status: "succeeded" });
+    expect(await terminal(f)).toEqual({ attemptId: ATTEMPT, status: "succeeded" });
+    expect(f.scripts[0]?.frames).toEqual(["start"]);
+    expect(f.scripts[0]?.aborts()).toBe(0);
+  });
+
+  it("never arms the grace when committing lands before the cancel frame's write callback", async () => {
+    const f = fixture({ cancelGraceMs: 0 }, { gateWrites: true });
+    f.service.start(ATTEMPT);
+    await f.watch.until(() => f.scripts[0]?.frames.length === 1);
+    f.scripts[0]?.push(update("waiting-browser", { authorizeUrl: URL }));
+    await f.watch.until(() => f.events.some((event) => event.status === "awaiting_browser"));
+
+    f.service.cancel(ATTEMPT);
+    await f.watch.until(() => f.scripts[0]?.frames.includes(`cancel ${DSH_ID}`) === true);
+    // dsh commits while the cancel frame's callback is still pending, and the callback then settles.
+    f.scripts[0]?.push(update("committing"));
+    f.scripts[0]?.release();
+    // The write callback's reaction arms the grace in a microtask; let it run, then cross the timer
+    // phase. A zero-delay abort armed there fires before this barrier.
+    await Promise.resolve();
+    await new Promise<void>((resolve) => setTimeout(resolve, 0));
+    expect(f.scripts[0]?.aborts()).toBe(0);
+
+    f.scripts[0]?.push(update("succeeded"));
+    f.scripts[0]?.end(0);
+    expect(await terminal(f)).toEqual({ attemptId: ATTEMPT, status: "succeeded" });
+    expect(f.scripts[0]?.aborts()).toBe(0);
   });
 
   it("escalates a cancel that dsh does not acknowledge after the grace", async () => {
     const f = fixture({ cancelGraceMs: 0 });
     f.service.start(ATTEMPT);
-    await settle();
+    await f.watch.until(() => f.scripts[0]?.frames.length === 1);
     f.scripts[0]?.push(update("waiting-browser", { authorizeUrl: URL }));
-    await settle();
+    await f.watch.until(() => f.events.some((event) => event.status === "awaiting_browser"));
     f.service.cancel(ATTEMPT);
-    await settle();
-    expect(f.scripts[0]?.frames).toContain(`cancel ${DSH_ID}`);
-    expect(await terminal(f.events)).toEqual({ attemptId: ATTEMPT, status: "cancelled" });
+    expect(await terminal(f)).toEqual({ attemptId: ATTEMPT, status: "cancelled" });
+    expect(f.scripts[0]?.aborts()).toBe(1);
   });
 
   it("reports the deadline as TIMEOUT and a natural exit without updates as BAD_OUTPUT", async () => {
     const timed = fixture();
     timed.service.start(ATTEMPT);
-    await settle();
+    await timed.watch.until(() => timed.scripts.length === 1);
     timed.scripts[0]?.expire();
     timed.scripts[0]?.end(null, "SIGKILL");
-    expect(await terminal(timed.events)).toEqual({ attemptId: ATTEMPT, status: "failed", reason: "TIMEOUT" });
+    expect(await terminal(timed)).toEqual({ attemptId: ATTEMPT, status: "failed", reason: "TIMEOUT" });
 
     const natural = fixture();
     natural.service.start(ATTEMPT);
-    await settle();
+    await natural.watch.until(() => natural.scripts.length === 1);
     natural.scripts[0]?.end(0);
-    expect(await terminal(natural.events)).toEqual({ attemptId: ATTEMPT, status: "failed", reason: "BAD_OUTPUT" });
+    expect(await terminal(natural)).toEqual({ attemptId: ATTEMPT, status: "failed", reason: "BAD_OUTPUT" });
   });
 
   it("maps a succeeded update with an unclean exit or a survivor to a failure", async () => {
     const abnormal = fixture();
     abnormal.service.start(ATTEMPT);
-    await settle();
+    await abnormal.watch.until(() => abnormal.scripts.length === 1);
     abnormal.scripts[0]?.push(update("succeeded"));
     abnormal.scripts[0]?.end(1);
-    expect(await terminal(abnormal.events)).toEqual({ attemptId: ATTEMPT, status: "failed", reason: "ABNORMAL_EXIT" });
+    expect(await terminal(abnormal)).toEqual({ attemptId: ATTEMPT, status: "failed", reason: "ABNORMAL_EXIT" });
 
     const survivors = fixture();
     survivors.service.start(ATTEMPT);
-    await settle();
+    await survivors.watch.until(() => survivors.scripts.length === 1);
     survivors.scripts[0]?.push(update("succeeded"));
     survivors.scripts[0]?.survive();
     survivors.scripts[0]?.end(0);
-    expect(await terminal(survivors.events)).toEqual({ attemptId: ATTEMPT, status: "failed", reason: "DESCENDANTS_ALIVE" });
+    expect(await terminal(survivors)).toEqual({ attemptId: ATTEMPT, status: "failed", reason: "DESCENDANTS_ALIVE" });
   });
 
   it("fails BAD_FRAME on an unparsable line, a changed attempt id or a backwards phase", async () => {
@@ -399,16 +525,16 @@ describe("hub sign-in service", () => {
     for (const lines of cases) {
       const f = fixture();
       f.service.start(ATTEMPT);
-      await settle();
+      await f.watch.until(() => f.scripts.length === 1);
       for (const line of lines) f.scripts[0]?.push(line);
-      expect(await terminal(f.events)).toEqual({ attemptId: ATTEMPT, status: "failed", reason: "BAD_FRAME" });
+      expect(await terminal(f)).toEqual({ attemptId: ATTEMPT, status: "failed", reason: "BAD_FRAME" });
     }
   });
 
   it("fails STDIN_FAILED when the child exposes no stdin", async () => {
     const f = fixture({}, { stdin: false });
     f.service.start(ATTEMPT);
-    expect(await terminal(f.events)).toEqual({ attemptId: ATTEMPT, status: "failed", reason: "STDIN_FAILED" });
+    expect(await terminal(f)).toEqual({ attemptId: ATTEMPT, status: "failed", reason: "STDIN_FAILED" });
   });
 
   it("re-emits awaiting_browser with BROWSER_OPEN_FAILED and keeps the attempt running", async () => {
@@ -418,24 +544,75 @@ describe("hub sign-in service", () => {
       },
     });
     f.service.start(ATTEMPT);
-    await settle();
+    await f.watch.until(() => f.scripts.length === 1);
     f.scripts[0]?.push(update("waiting-browser", { authorizeUrl: URL }));
-    await settle();
+    await f.watch.until(() => f.events.at(-1)?.reason === "BROWSER_OPEN_FAILED");
     expect(f.events.at(-1)).toEqual({ attemptId: ATTEMPT, status: "awaiting_browser", authorizeUrl: URL, reason: "BROWSER_OPEN_FAILED" });
     f.scripts[0]?.push(update("succeeded"));
     f.scripts[0]?.end(0);
-    expect(await terminal(f.events)).toEqual({ attemptId: ATTEMPT, status: "succeeded" });
+    expect(await terminal(f)).toEqual({ attemptId: ATTEMPT, status: "succeeded" });
+  });
+
+  it("ignores a late opener resolution after the attempt ended", async () => {
+    const gate = deferred();
+    const f = fixture({ openUrl: () => gate.promise });
+    f.service.start(ATTEMPT);
+    await f.watch.until(() => f.scripts.length === 1);
+    f.scripts[0]?.push(update("waiting-browser", { authorizeUrl: URL }));
+    f.scripts[0]?.push(update("succeeded"));
+    f.scripts[0]?.end(0);
+    expect(await terminal(f)).toEqual({ attemptId: ATTEMPT, status: "succeeded" });
+
+    const seen = f.events.length;
+    gate.resolve();
+    await gate.promise;
+    expect(f.events).toHaveLength(seen);
+    expect(f.service.current()).toEqual({ attemptId: ATTEMPT, status: "succeeded" });
+  });
+
+  it("ignores a late opener rejection after the attempt ended", async () => {
+    const gate = deferred();
+    const f = fixture({ openUrl: () => gate.promise });
+    f.service.start(ATTEMPT);
+    await f.watch.until(() => f.scripts.length === 1);
+    f.scripts[0]?.push(update("waiting-browser", { authorizeUrl: URL }));
+    f.scripts[0]?.push(update("succeeded"));
+    f.scripts[0]?.end(0);
+    expect(await terminal(f)).toEqual({ attemptId: ATTEMPT, status: "succeeded" });
+
+    const seen = f.events.length;
+    gate.reject(new Error("late opener failure"));
+    await gate.promise.catch(() => undefined);
+    expect(f.events).toHaveLength(seen);
+    expect(f.service.current()).toEqual({ attemptId: ATTEMPT, status: "succeeded" });
+  });
+
+  it("ignores a late opener resolution once a newer attempt owns the service", async () => {
+    const gate = deferred();
+    const f = fixture({ openUrl: () => gate.promise });
+    f.service.start(ATTEMPT);
+    await f.watch.until(() => f.scripts.length === 1);
+    f.scripts[0]?.push(update("waiting-browser", { authorizeUrl: URL }));
+    f.scripts[0]?.push(update("succeeded"));
+    f.scripts[0]?.end(0);
+    expect(await terminal(f)).toEqual({ attemptId: ATTEMPT, status: "succeeded" });
+
+    expect(f.service.start("attempt-02")).toMatchObject({ ok: true });
+    const seen = f.events.length;
+    gate.resolve();
+    await gate.promise;
+    expect(f.events).toHaveLength(seen);
+    expect(f.service.current()?.attemptId).toBe("attempt-02");
   });
 
   it("stops gracefully by cancelling the active attempt and joining its tree", async () => {
     const f = fixture();
     f.service.start(ATTEMPT);
-    await settle();
+    await f.watch.until(() => f.scripts[0]?.frames.length === 1);
     f.scripts[0]?.push(update("waiting-browser", { authorizeUrl: URL }));
-    await settle();
+    await f.watch.until(() => f.events.some((event) => event.status === "awaiting_browser"));
     const stopping = f.service.stop();
-    await settle();
-    expect(f.scripts[0]?.frames).toContain(`cancel ${DSH_ID}`);
+    await f.watch.until(() => f.scripts[0]?.frames.includes(`cancel ${DSH_ID}`) === true);
     f.scripts[0]?.push(update("cancelled"));
     f.scripts[0]?.end(2);
     await stopping;
@@ -446,21 +623,40 @@ describe("hub sign-in service", () => {
   it("stops forcibly without waiting for dsh's own terminal", async () => {
     const f = fixture();
     f.service.start(ATTEMPT);
-    await settle();
+    await f.watch.until(() => f.scripts.length === 1);
     await f.service.stop(true);
     expect(f.events.at(-1)).toEqual({ attemptId: ATTEMPT, status: "cancelled" });
     expect(f.service.cancel(ATTEMPT)).toEqual({ ok: false, code: "SHUTTING_DOWN" });
+  });
+
+  it("cancels an attempt immediately after start without launching", async () => {
+    const f = fixture();
+    f.service.start(ATTEMPT);
+    expect(f.service.cancel(ATTEMPT)).toMatchObject({ ok: true, attempt: { status: "cancelling" } });
+    expect(f.launches).toEqual([]);
+    expect(await terminal(f)).toEqual({ attemptId: ATTEMPT, status: "cancelled" });
+    expect(f.launches).toEqual([]);
   });
 
   it("refuses a cancel for another or a finished attempt", async () => {
     const f = fixture();
     expect(f.service.cancel(ATTEMPT)).toEqual({ ok: false, code: "SIGNIN_NOT_ACTIVE" });
     f.service.start(ATTEMPT);
-    await settle();
+    await f.watch.until(() => f.scripts.length === 1);
     expect(f.service.cancel("attempt-02")).toEqual({ ok: false, code: "SIGNIN_NOT_ACTIVE" });
     f.scripts[0]?.push(update("succeeded"));
     f.scripts[0]?.end(0);
-    await terminal(f.events);
+    await terminal(f);
     expect(f.service.cancel(ATTEMPT)).toEqual({ ok: false, code: "SIGNIN_NOT_ACTIVE" });
   });
 });
+
+async function terminalOf(events: SigninAttempt[], changes: Watch): Promise<SigninAttempt> {
+  await changes.until(() => {
+    const last = events.at(-1);
+    return last !== undefined && TERMINAL.includes(last.status);
+  });
+  const last = events.at(-1);
+  if (last === undefined) throw new Error("no terminal event");
+  return last;
+}

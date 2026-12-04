@@ -1160,11 +1160,14 @@ describe("hub sign-in hand-off", () => {
   it("builds the sign-in service from the managed runtime and exposes it on the running hub", async () => {
     const dir = stateDir();
     let received: SigninRuntime | undefined;
+    const stops: boolean[] = [];
     const service = {
       start: () => ({ ok: false, code: "BAD_REQUEST" }),
       cancel: () => ({ ok: false, code: "BAD_REQUEST" }),
       current: () => null,
-      stop: () => Promise.resolve(),
+      stop: async (force?: boolean) => {
+        stops.push(force === true);
+      },
     } as unknown as SigninService;
 
     const hub = await startListener(
@@ -1182,8 +1185,60 @@ describe("hub sign-in hand-off", () => {
       expect(received).toEqual(runtime);
       expect(hub.signin).toBe(service);
     } finally {
+      await hub.signin?.stop(true);
       await stop(hub.server, hub.db);
     }
+    expect(stops).toEqual([true]);
+  });
+
+  it("closes the listener and lease without a token when the sign-in service cannot be built", async () => {
+    const dir = stateDir();
+    await expect(
+      startListener(
+        { dir },
+        0,
+        trackingSeams({
+          runtime,
+          createSignin: () => {
+            throw new Error("SIGNIN_BUILD_FAILED");
+          },
+        }),
+      ),
+    ).rejects.toThrow("SIGNIN_BUILD_FAILED");
+    expect(readToken(dir)).toBeUndefined();
+    expect(opened).toHaveLength(1);
+    expect(opened[0]?.connection.isOpen).toBe(false);
+  });
+
+  it("stops the acquired service when a later startup step refuses", async () => {
+    const dir = stateDir();
+    const stops: boolean[] = [];
+    const service = {
+      start: () => ({ ok: false, code: "BAD_REQUEST" }),
+      cancel: () => ({ ok: false, code: "BAD_REQUEST" }),
+      current: () => null,
+      stop: async (force?: boolean) => {
+        stops.push(force === true);
+      },
+    } as unknown as SigninService;
+
+    await expect(
+      startListener(
+        { dir },
+        0,
+        trackingSeams({
+          runtime,
+          createSignin: () => service,
+          publishToken: () => {
+            throw new Error("EPERM");
+          },
+        }),
+      ),
+    ).rejects.toThrow(/^HUB_TOKEN_UNWRITABLE: EPERM/);
+    expect(stops).toEqual([true]);
+    expect(readToken(dir)).toBeUndefined();
+    expect(opened).toHaveLength(1);
+    expect(opened[0]?.connection.isOpen).toBe(false);
   });
 
   it("leaves sign-in unavailable when no runtime is handed over", async () => {

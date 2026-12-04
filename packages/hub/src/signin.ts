@@ -184,9 +184,23 @@ export function createSigninService(deps: SigninDeps): SigninService {
     a.signal.abort();
   };
 
-  /** Escalates a cancel that the child did not answer: the launch signal kills the whole tree. */
+  /** Drops the pending escalation: a later phase owns the outcome and must not be killed. */
+  const stopEscalation = (a: Active): void => {
+    clearTimeout(a.grace);
+    delete a.grace;
+  };
+
+  const owns = (a: Active): boolean =>
+    active === a && a.frame === undefined && !(a.phase !== undefined && TERMINAL.includes(a.phase));
+
+  /**
+   * Escalates a cancel that the child did not answer: the launch signal kills the whole tree.
+   * Committing and terminal phases close this window, including when the child's own verdict lands
+   * while a cancel frame's write callback is still pending.
+   */
   const arm = (a: Active): void => {
-    if (a.grace !== undefined) return;
+    if (a.grace !== undefined || a.committing || a.frame !== undefined) return;
+    if (a.phase !== undefined && TERMINAL.includes(a.phase)) return;
     const until = now() + cancelGraceMs;
     a.grace = setTimeout(() => a.signal.abort(), Math.max(0, until - now()));
     a.grace.unref();
@@ -215,17 +229,26 @@ export function createSigninService(deps: SigninDeps): SigninService {
     a.phaseIndex = index;
     a.phase = phase as Phase;
     a.committing = phase === "committing";
+    // Once dsh commits (or decides), the Hub stops escalating: dsh's verdict is the outcome.
+    if (a.committing) stopEscalation(a);
     if (typeof authorizeUrl === "string") a.authorizeUrl = authorizeUrl;
     if (typeof expiresAt === "number") a.expiresAt = expiresAt;
     if (typeof errorCode === "string" && ERROR_CODES.includes(errorCode)) a.errorCode = errorCode as SigninErrorCode;
     // A terminal update only records the outcome: the event follows the collection.
-    if (TERMINAL.includes(a.phase)) return;
+    if (TERMINAL.includes(a.phase)) {
+      stopEscalation(a);
+      return;
+    }
     if (a.phase === "waiting-browser" && a.authorizeUrl !== undefined && !a.opened) {
       const url = a.authorizeUrl;
       a.opened = true;
+      // The opener settles late: only the attempt still owning this run may repaint it.
       void openUrl(url).then(
-        () => publishUpdate(a, "awaiting_browser"),
         () => {
+          if (owns(a)) publishUpdate(a, "awaiting_browser");
+        },
+        () => {
+          if (!owns(a)) return;
           a.reason = "BROWSER_OPEN_FAILED";
           publishUpdate(a, "awaiting_browser");
         },
@@ -279,6 +302,11 @@ export function createSigninService(deps: SigninDeps): SigninService {
 
   const run = async (a: Active): Promise<void> => {
     try {
+      // A cancel that landed before the scheduled run starts never reaches the guard.
+      if (a.signal.signal.aborted) {
+        publish({ attemptId: a.attemptId, status: "cancelled" });
+        return;
+      }
       let report: GuardReport;
       try {
         report = await assert(
@@ -346,6 +374,27 @@ export function createSigninService(deps: SigninDeps): SigninService {
     }
   };
 
+  /**
+   * The child is touched only after the cancel command returned; ownership is re-checked here, so a
+   * committing or finished attempt that landed meanwhile is never escalated.
+   */
+  const escalate = (a: Active): void => {
+    if (!owns(a) || a.committing) return;
+    if (a.dshId === undefined || a.child === undefined) {
+      // No dsh attempt id yet: the guard or the pre-start launch owns the child, so abort it directly.
+      a.signal.abort();
+      return;
+    }
+    void writeFrame(a.child, `cancel ${a.dshId}\n`).then(
+      () => {
+        if (active === a) arm(a);
+      },
+      () => {
+        if (active === a) a.signal.abort();
+      },
+    );
+  };
+
   const cancel = (attemptId: string): SigninCancel => {
     if (stopped) return { ok: false, code: "SHUTTING_DOWN" };
     if (!ATTEMPT_ID.test(attemptId)) return { ok: false, code: "BAD_REQUEST" };
@@ -354,17 +403,7 @@ export function createSigninService(deps: SigninDeps): SigninService {
     if (a.cancelled) return { ok: true, attempt: attempt ?? attemptOf(a, "cancelling", undefined) };
     a.cancelled = true;
     publishUpdate(a, "cancelling");
-    // Once dsh commits, the Hub stops escalating: the attempt ends as dsh decides.
-    if (a.committing) return { ok: true, attempt: attempt as SigninAttempt };
-    if (a.dshId === undefined || a.child === undefined) {
-      // No dsh attempt id yet: the guard or the pre-start launch owns the child, so abort it directly.
-      a.signal.abort();
-      return { ok: true, attempt: attempt as SigninAttempt };
-    }
-    void writeFrame(a.child, `cancel ${a.dshId}\n`).then(
-      () => arm(a),
-      () => a.signal.abort(),
-    );
+    void Promise.resolve().then(() => escalate(a));
     return { ok: true, attempt: attempt as SigninAttempt };
   };
 
@@ -388,7 +427,8 @@ export function createSigninService(deps: SigninDeps): SigninService {
       active = a;
       const initial: SigninAttempt = { attemptId, status: "starting" };
       publish(initial);
-      a.done = run(a);
+      // The command returns before any assertion or spawn; the run keeps its attempt ownership.
+      a.done = Promise.resolve().then(() => run(a));
       return { ok: true, attempt: initial };
     },
     cancel,
@@ -397,10 +437,7 @@ export function createSigninService(deps: SigninDeps): SigninService {
       const a = active;
       if (a !== undefined) {
         if (force) {
-          if (a.grace !== undefined) {
-            clearTimeout(a.grace);
-            delete a.grace;
-          }
+          stopEscalation(a);
           a.signal.abort();
         } else {
           cancel(a.attemptId);

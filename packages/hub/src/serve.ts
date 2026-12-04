@@ -215,17 +215,26 @@ export async function startListener(
     throw cancel();
   }
 
+  // Built before the token is published: a refusal here leaves no token and no listener behind.
+  let signin: SigninService | undefined;
+  try {
+    signin = seams?.runtime === undefined ? undefined : (seams.createSignin ?? createSigninService)(seams.runtime);
+  } catch (cause) {
+    await server.close(true);
+    db.close();
+    throw cause;
+  }
+
   try {
     (seams?.publishToken ?? publishToken)(state.dir, token);
   } catch (cause) {
+    // A failure after acquisition stops the acquired service before the listener and lease close.
+    await signin?.stop(true);
     // A listening Hub whose token nobody can read is unreachable but alive; it stops instead.
     await server.close(true);
     db.close();
     throw new Error(`HUB_TOKEN_UNWRITABLE: ${reason(cause)}`);
   }
-
-  // Built here so the Hub owns one service per listener; it starts no process until asked.
-  const signin = seams?.runtime === undefined ? undefined : (seams.createSignin ?? createSigninService)(seams.runtime);
 
   // The state directory is what an operator needs to find; the token is read from the file.
   console.log(`hub: listening on http://127.0.0.1:${server.port} (state ${state.dir})`);
