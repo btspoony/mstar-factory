@@ -1,6 +1,5 @@
 use std::future::Future;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -188,38 +187,132 @@ pub async fn probe_env(cell: State<'_, TokenCell>) -> Result<serde_json::Value, 
 }
 
 /// The attempt a successful `signin_start` returned — the one it started, or
-/// the active one a busy Hub named. The window-close and exit hooks cancel this
-/// one and nothing else.
+/// the active one a busy Hub named — and the transitions a shutdown must see.
 #[derive(Default)]
 pub struct SigninAttemptCell {
-    record: Mutex<Option<String>>,
-    /// The close and exit flights: only one runs, and the other waits here
-    /// (bounded by the winner's own timeout) instead of exiting under it.
+    state: Mutex<SigninState>,
+    /// One transition at a time: a shutdown waits for an in-flight start (so the
+    /// attempt the Hub just minted can still be cancelled) and for a running
+    /// cancellation, and never exits under either.
     flight: tokio::sync::Mutex<()>,
-    /// Cancellations in flight, raised before the record disappears so the
-    /// synchronous close/exit decision still sees an attempt being cancelled.
-    active: AtomicUsize,
+}
+
+#[derive(Default)]
+struct SigninState {
+    /// The attempt a shutdown would cancel: `Recorded` between a start's answer
+    /// and the close hook, `Cancelling` while a flight owns it, so no reader can
+    /// observe the gap between taking the attempt and counting the flight.
+    attempt: Option<Attempt>,
+    /// Starts between their request and their answer: the Hub may already hold
+    /// an attempt this process has not been told about yet.
+    pending: usize,
+}
+
+#[derive(Debug, PartialEq)]
+enum Attempt {
+    Recorded(String),
+    Cancelling,
 }
 
 impl SigninAttemptCell {
-    /// Recorded or being cancelled: the hook must prevent the close or exit and
-    /// route through `cancel_within` either way.
+    /// Recorded, starting or being cancelled: the hook must prevent the close or
+    /// exit and route through `cancel_within` either way. One lock over the one
+    /// state, so a hook can never read the decision on both sides of a
+    /// transition.
     pub fn busy(&self) -> bool {
-        self.active.load(Ordering::SeqCst) > 0 || self.has()
+        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.pending > 0 || state.attempt.is_some()
     }
 
-    fn has(&self) -> bool {
-        self.record.lock().unwrap_or_else(PoisonError::into_inner).is_some()
+    fn begin_start(&self) {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner).pending += 1;
     }
 
+    fn finish_start(&self, attempt_id: Option<&str>) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(attempt_id) = attempt_id {
+            state.attempt = Some(Attempt::Recorded(attempt_id.to_string()));
+        }
+        state.pending -= 1;
+    }
+
+    /// Takes the attempt for one flight in a single critical section: the record
+    /// becomes `Cancelling` before anything can look, so a shutdown decision is
+    /// either before the flight (still recorded) or inside it (still taken).
+    fn begin_cancel(&self) -> Option<String> {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        match state.attempt.take()? {
+            Attempt::Recorded(attempt_id) => {
+                state.attempt = Some(Attempt::Cancelling);
+                Some(attempt_id)
+            }
+            // The flight slot is free here, so a stale marker belongs to no live
+            // flight: drop it rather than leaving the cell un-exitable.
+            Attempt::Cancelling => None,
+        }
+    }
+
+    fn finish_cancel(&self) {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner).attempt = None;
+    }
+
+    /// One start under the flight slot: a shutdown arriving mid-request waits
+    /// here, then cancels what the start recorded — including a busy Hub's
+    /// adopted attempt — before it closes or exits.
+    async fn start_with<F, Fut>(
+        &self,
+        attempt_id: &str,
+        token: Option<&str>,
+        post: F,
+    ) -> Result<SigninStartResult, ShellError>
+    where
+        F: FnOnce(serde_json::Value, String) -> Fut,
+        Fut: Future<Output = Result<(u16, String), ShellError>>,
+    {
+        let _flight = self.flight.lock().await;
+        let mut start = StartFlight::begin(self);
+        let result = signin_start_via(attempt_id, token, post).await;
+        start.settle(result.as_ref().ok());
+        result
+    }
+
+    #[cfg(test)]
     fn record(&self, attempt_id: &str) {
-        *self.record.lock().unwrap_or_else(PoisonError::into_inner) = Some(attempt_id.to_string());
+        self.state.lock().unwrap_or_else(PoisonError::into_inner).attempt =
+            Some(Attempt::Recorded(attempt_id.to_string()));
+    }
+}
+
+/// One start in flight. It holds the cell's flight slot so a shutdown waits for
+/// the answer, and it releases the pending count on drop: a command future the
+/// webview left behind must not keep the app from exiting.
+struct StartFlight<'a> {
+    cell: &'a SigninAttemptCell,
+    settled: bool,
+}
+
+impl<'a> StartFlight<'a> {
+    fn begin(cell: &'a SigninAttemptCell) -> Self {
+        cell.begin_start();
+        Self { cell, settled: false }
     }
 
-    /// The single-flight guard: the first close or exit owns the attempt, so a
-    /// second pass — this hook's own `close` raises one — finds nothing.
-    fn take(&self) -> Option<String> {
-        self.record.lock().unwrap_or_else(PoisonError::into_inner).take()
+    /// Records the attempt the Hub named — started or adopted — and closes the
+    /// flight; `None` means the start failed and records nothing.
+    fn settle(&mut self, result: Option<&SigninStartResult>) {
+        let attempt_id = result
+            .and_then(|result| result.attempt.get("attemptId"))
+            .and_then(serde_json::Value::as_str);
+        self.cell.finish_start(attempt_id);
+        self.settled = true;
+    }
+}
+
+impl Drop for StartFlight<'_> {
+    fn drop(&mut self) {
+        if !self.settled {
+            self.cell.finish_start(None);
+        }
     }
 }
 
@@ -253,19 +346,21 @@ fn error_label(parsed: Option<&serde_json::Value>) -> &str {
         .unwrap_or("unknown")
 }
 
-/// A `SigninAttempt` the card can render: an object naming its attempt. Anything
-/// else would reach the webview as `undefined.attemptId` and throw mid-render.
+/// Whether a `SigninAttempt` names its attempt: anything else would reach the
+/// webview as `undefined.attemptId` and throw mid-render.
+fn names_an_attempt(attempt: &serde_json::Value) -> bool {
+    attempt
+        .get("attemptId")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|id| !id.is_empty())
+}
+
 fn readable_attempt(
     attempt: Option<&serde_json::Value>,
     what: &str,
 ) -> Result<serde_json::Value, ShellError> {
     attempt
-        .filter(|attempt| {
-            attempt
-                .get("attemptId")
-                .and_then(serde_json::Value::as_str)
-                .is_some_and(|id| !id.is_empty())
-        })
+        .filter(|attempt| names_an_attempt(attempt))
         .cloned()
         .ok_or_else(|| bad_response(format!("{what} without a readable attempt")))
 }
@@ -304,13 +399,26 @@ fn start_result(status: u16, body: &str) -> Result<SigninStartResult, ShellError
     })
 }
 
+/// The Hub's answer, read against the `signin_cancel` rejection contract: an
+/// attempt comes back on success, `BAD_REQUEST` for a malformed id, and every
+/// other refusal — including a success body that names no attempt — is
+/// `SIGNIN_NOT_ACTIVE`, the only other code the command may reject with.
 fn cancel_result(status: u16, body: &str) -> Result<serde_json::Value, ShellError> {
     let parsed = serde_json::from_str::<serde_json::Value>(body).ok();
-    if (200..300).contains(&status) {
-        let attempt = parsed.as_ref().and_then(|value| value.get("attempt"));
-        return readable_attempt(attempt, "POST /signin/cancel answered 2xx");
-    }
     let label = error_label(parsed.as_ref());
+    if (200..300).contains(&status) {
+        return parsed
+            .as_ref()
+            .and_then(|value| value.get("attempt"))
+            .filter(|attempt| names_an_attempt(attempt))
+            .cloned()
+            .ok_or_else(|| {
+                ShellError::new(
+                    "SIGNIN_NOT_ACTIVE",
+                    format!("POST /signin/cancel answered HTTP {status} ({label})"),
+                )
+            });
+    }
     Err(if status == 400 {
         ShellError::new("BAD_REQUEST", format!("POST /signin/cancel answered HTTP 400 ({label})"))
     } else {
@@ -337,11 +445,7 @@ fn status_result(status: u16, body: &str) -> Result<serde_json::Value, ShellErro
     }
     match parsed.get("attempt") {
         Some(serde_json::Value::Null) => {}
-        Some(attempt)
-            if attempt
-                .get("attemptId")
-                .and_then(serde_json::Value::as_str)
-                .is_some_and(|id| !id.is_empty()) => {}
+        Some(attempt) if names_an_attempt(attempt) => {}
         _ => return Err(bad_response("GET /signin answered without a readable attempt")),
     }
     Ok(parsed)
@@ -376,13 +480,9 @@ where
     start_result(status, &body)
 }
 
-fn record_attempt(record: &SigninAttemptCell, attempt: &serde_json::Value) {
-    if let Some(attempt_id) = attempt.get("attemptId").and_then(serde_json::Value::as_str) {
-        record.record(attempt_id);
-    }
-}
-
 /// The Hub answers before it asserts or spawns, so 5 s bounds every sign-in call.
+/// The start holds the cell's flight slot until its answer lands, so a close or
+/// exit arriving in between waits for the attempt the Hub then names.
 #[tauri::command]
 pub async fn signin_start(
     attempt_id: String,
@@ -390,13 +490,12 @@ pub async fn signin_start(
     record: State<'_, Arc<SigninAttemptCell>>,
 ) -> Result<SigninStartResult, ShellError> {
     let token = current_token(&cell);
-    let result = signin_start_via(&attempt_id, token.as_deref(), |body, token| async move {
-        hub::post(hub::ORIGIN, "/signin", &body, hub::SIGNIN_TIMEOUT, Some(&token)).await
-    })
-    .await?;
-    // Started or adopted: either way this is the attempt a close must cancel.
-    record_attempt(record.inner(), &result.attempt);
-    Ok(result)
+    record
+        .inner()
+        .start_with(&attempt_id, token.as_deref(), |body, token| async move {
+            hub::post(hub::ORIGIN, "/signin", &body, hub::SIGNIN_TIMEOUT, Some(&token)).await
+        })
+        .await
 }
 
 async fn cancel_attempt(
@@ -429,22 +528,21 @@ pub async fn signin_status(cell: State<'_, TokenCell>) -> Result<serde_json::Val
 
 /// Sends the recorded attempt's cancellation, bounded by `timeout`, and forgets
 /// it either way: a refused, unreachable or stalled Hub still closes the window,
-/// and dsh's own expiry plus the Hub's deadline are the backstop. An overlapping
-/// hook waits on `flight` here, so a Cmd-Q cannot exit under a close's
-/// cancellation or send a second one.
+/// and dsh's own expiry plus the Hub's deadline are the backstop. Waiting on
+/// `flight` here is what makes a shutdown wait for an in-flight start (so the
+/// attempt it records is still cancelled) and for another cancellation (so a
+/// Cmd-Q never exits under a close's, or sends a second one).
 async fn cancel_within<F, Fut>(record: &SigninAttemptCell, timeout: Duration, cancel: F)
 where
     F: FnOnce(String) -> Fut,
     Fut: Future<Output = Result<(), ShellError>>,
 {
     let _flight = record.flight.lock().await;
-    record.active.fetch_add(1, Ordering::SeqCst);
-    let Some(attempt_id) = record.take() else {
-        record.active.fetch_sub(1, Ordering::SeqCst);
+    let Some(attempt_id) = record.begin_cancel() else {
         return;
     };
     let _ = tokio::time::timeout(timeout, cancel(attempt_id)).await;
-    record.active.fetch_sub(1, Ordering::SeqCst);
+    record.finish_cancel();
 }
 
 /// The window-close and exit hooks' whole body.
@@ -865,11 +963,18 @@ mod tests {
             cancel_result(503, r#"{"error":{"code":"SHUTTING_DOWN"}}"#).unwrap_err();
         assert_eq!(shutting_down.code, "SIGNIN_NOT_ACTIVE");
         assert!(shutting_down.message.contains("SHUTTING_DOWN"));
-        // A 202 without a readable attempt is a bad response, never a success.
+        // A 202 that names no attempt cannot be reported as one: it stays inside
+        // the command's rejection contract instead of inventing a third code.
         assert_eq!(
             cancel_result(202, r#"{"attempt":null}"#).unwrap_err().code,
-            "SIGNIN_BAD_RESPONSE"
+            "SIGNIN_NOT_ACTIVE"
         );
+        assert_eq!(
+            cancel_result(202, r#"{"attempt":{"status":"cancelling"}}"#).unwrap_err().code,
+            "SIGNIN_NOT_ACTIVE"
+        );
+        assert_eq!(cancel_result(202, "not json").unwrap_err().code, "SIGNIN_NOT_ACTIVE");
+        assert_eq!(cancel_result(401, "not json").unwrap_err().code, "SIGNIN_NOT_ACTIVE");
     }
 
     #[test]
@@ -903,12 +1008,17 @@ mod tests {
     /// recorded — the started one or the adopted one.
     #[test]
     fn the_close_hook_records_the_started_or_adopted_attempt() {
-        let record = SigninAttemptCell::default();
-        record_attempt(&record, &serde_json::json!({ "attemptId": "started-1234" }));
-        assert_eq!(record.take(), Some("started-1234".to_string()));
-        record_attempt(&record, &serde_json::json!({ "attemptId": "adopted-5678" }));
-        assert_eq!(record.take(), Some("adopted-5678".to_string()));
-        assert!(!record.has());
+        let cell = SigninAttemptCell::default();
+        cell.begin_start();
+        cell.finish_start(Some("started-1234"));
+        assert_eq!(cell.begin_cancel(), Some("started-1234".to_string()));
+        cell.finish_cancel();
+
+        cell.begin_start();
+        cell.finish_start(Some("adopted-5678"));
+        assert_eq!(cell.begin_cancel(), Some("adopted-5678".to_string()));
+        cell.finish_cancel();
+        assert!(!cell.busy());
     }
 
     /// Closing cancels the recorded attempt once, forgets it, and leaves nothing
@@ -925,7 +1035,7 @@ mod tests {
         })
         .await;
         assert_eq!(sent, vec!["attempt-1234".to_string()]);
-        assert!(!record.has(), "the record is cleared before the close");
+        assert!(!record.busy(), "the record is cleared before the close");
 
         cancel_within(&record, Duration::from_secs(1), |attempt_id| {
             sent.push(attempt_id);
@@ -945,7 +1055,7 @@ mod tests {
             Err(ShellError::new("HUB_UNREACHABLE", "Hub unreachable: connection refused"))
         })
         .await;
-        assert!(!record.has(), "an unreachable Hub still clears the record");
+        assert!(!record.busy(), "an unreachable Hub still clears the record");
 
         record.record("attempt-5678");
         let started = Instant::now();
@@ -954,7 +1064,7 @@ mod tests {
         })
         .await;
         assert!(started.elapsed() < Duration::from_secs(1), "the wait is bounded");
-        assert!(!record.has(), "an expired wait still clears the record");
+        assert!(!record.busy(), "an expired wait still clears the record");
     }
 
     /// A Cmd-Q while the close hook is cancelling must not exit under the
@@ -1015,6 +1125,98 @@ mod tests {
             vec!["close-cancel", "close-cancel-end", "exit"],
             "one cancellation, and the exit only after it finished"
         );
-        assert!(!cell.has(), "the record is cleared before the exit runs");
+        assert!(!cell.busy(), "the record is cleared before the exit runs");
+    }
+
+    /// The hook's decision and the cancellation's transition are one state: the
+    /// decision below runs *inside* the transition, the interleaving the split
+    /// fields allowed (`active` read before it was raised, the record read after
+    /// it was taken) and it must still prevent the shutdown.
+    #[test]
+    fn a_shutdown_decision_cannot_slip_into_a_cancellation_transition() {
+        let cell = Arc::new(SigninAttemptCell::default());
+        cell.record("attempt-1234");
+        assert!(cell.busy(), "a recorded attempt prevents the shutdown");
+
+        // Hold the one state exactly as the transition does; the other hook's
+        // decision now blocks on that lock instead of reading a second field.
+        let mut state = cell.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let decision = {
+            let cell = Arc::clone(&cell);
+            std::thread::spawn(move || cell.busy())
+        };
+        // The transition, in one critical section: the attempt leaves the record
+        // and joins the flight before any decision can look.
+        let taken = state.attempt.take();
+        state.attempt = Some(Attempt::Cancelling);
+        drop(state);
+
+        assert_eq!(taken, Some(Attempt::Recorded("attempt-1234".to_string())));
+        assert!(
+            decision.join().unwrap(),
+            "a decision inside the transition still prevents the shutdown"
+        );
+        assert!(cell.busy(), "the flight owns the attempt until it finishes");
+        cell.finish_cancel();
+        assert!(!cell.busy(), "only the end of the flight makes the cell idle");
+    }
+
+    /// A close or exit that lands while a start is unanswered must still cancel
+    /// the attempt the Hub then names — including the different id a busy answer
+    /// adopts: the shutdown waits for the start instead of cancelling nothing.
+    #[tokio::test]
+    async fn a_shutdown_waits_for_a_start_and_cancels_the_attempt_it_adopted() {
+        let cell = Arc::new(SigninAttemptCell::default());
+        let (started_tx, started) = tokio::sync::oneshot::channel::<()>();
+        let (release, parked) = tokio::sync::oneshot::channel::<()>();
+        let start = {
+            let cell = Arc::clone(&cell);
+            tokio::spawn(async move {
+                cell.start_with("attempt-1234", Some("token"), move |_body, _token| async move {
+                    let _ = started_tx.send(());
+                    let _ = parked.await;
+                    // The Hub accepted and named the attempt it keeps active.
+                    Ok((
+                        409,
+                        String::from(
+                            r#"{"error":{"code":"SIGNIN_BUSY","details":{"attempt":{"attemptId":"attempt-9999","status":"awaiting_browser"}}}}"#,
+                        ),
+                    ))
+                })
+                .await
+            })
+        };
+        started.await.expect("the start reaches its transport");
+        assert!(cell.busy(), "an unanswered start is not idle");
+
+        let log: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let close = {
+            let cell = Arc::clone(&cell);
+            let log = Arc::clone(&log);
+            tokio::spawn(async move {
+                cancel_within(&cell, Duration::from_secs(1), move |attempt_id| async move {
+                    log.lock().unwrap_or_else(PoisonError::into_inner).push(attempt_id);
+                    Ok(())
+                })
+                .await;
+            })
+        };
+        tokio::task::yield_now().await;
+        assert!(
+            log.lock().unwrap_or_else(PoisonError::into_inner).is_empty(),
+            "the shutdown waits for the answer instead of cancelling nothing"
+        );
+
+        release.send(()).expect("the start is still parked");
+        let adopted = start.await.unwrap().expect("a busy answer is not an error");
+        assert!(!adopted.started);
+        assert_eq!(adopted.attempt["attemptId"], "attempt-9999");
+        close.await.unwrap();
+        assert_eq!(
+            *log.lock().unwrap_or_else(PoisonError::into_inner),
+            vec!["attempt-9999".to_string()],
+            "the adopted attempt is cancelled before the exit"
+        );
+        assert!(!cell.busy());
     }
 }
