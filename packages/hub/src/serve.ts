@@ -37,6 +37,15 @@ export function reason(cause: unknown): string {
   return cause instanceof Error ? cause.message : String(cause);
 }
 
+/** A forced close during startup: its failure is secondary to the startup error. */
+async function closeQuietly(server: Pick<ServerHandle, "close">): Promise<void> {
+  try {
+    await server.close(true);
+  } catch {
+    // The startup cause is the one the caller reports.
+  }
+}
+
 /** One shutdown per server: a later caller joins it, and `force` upgrades it in place. */
 const shutdowns = new WeakMap<object, Promise<boolean>>();
 
@@ -249,7 +258,7 @@ export async function startListener(
   }
   // The abort can land while the bind is in flight: close the listener before publishing a token.
   if (aborted(signal)) {
-    await server.close(true);
+    await closeQuietly(server);
     db.close();
     throw cancel();
   }
@@ -259,7 +268,7 @@ export async function startListener(
   } catch (cause) {
     // The forced close also stops the acquired service before the lease closes.
     // A listening Hub whose token nobody can read is unreachable but alive; it stops instead.
-    await server.close(true);
+    await closeQuietly(server);
     db.close();
     throw new Error(`HUB_TOKEN_UNWRITABLE: ${reason(cause)}`);
   }
