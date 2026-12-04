@@ -423,7 +423,11 @@ export function createSigninCard(deps: SigninCardDeps): SigninCard {
       return;
     }
     for (const flight of waiting) {
-      if (flight.cancel) await flushCancel(flight);
+      if (!flight.cancel) continue;
+      // A failed Cancel here has no caller to return to; it reaches the page's
+      // hint like any other background failure.
+      const failure = await flushCancel(flight);
+      if (failure !== null) deps.onShellError?.(failure);
     }
   };
 
@@ -514,7 +518,12 @@ export function createSigninCard(deps: SigninCardDeps): SigninCard {
       // The request may have reached the Hub. Only a live stream can answer,
       // and only an authoritative answer may target the retained Cancel.
       const generation = liveGeneration;
-      if (generation === null) return refused;
+      if (generation === null) {
+        // No stream can answer: keep this flight's ownership and intent so the
+        // first restore after a reconnect settles them.
+        flight.recovering = true;
+        return refused;
+      }
       flight.provisional = false;
       const result = await startRestore(generation);
       if (result.kind === "active") {

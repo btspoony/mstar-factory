@@ -1162,6 +1162,61 @@ describe("createSigninCard", () => {
       expect(h.calls.filter((call) => call.command === "signin_cancel")).toHaveLength(1);
     });
 
+    it("a flight that fails with no stream keeps its intent across a reconnect", async () => {
+      const h = harness();
+      await live(h);
+      h.card.onFrame({ type: "hub.disconnected" });
+      const started = h.card.start();
+      const id = h.attemptIdOf("signin_start");
+      await h.card.cancel();
+      h.reject("signin_start", { code: "HUB_UNREACHABLE", message: "the answer was lost" });
+      await expect(started).resolves.toEqual({
+        code: "HUB_UNREACHABLE",
+        message: "the answer was lost",
+      });
+      expect(h.card.state()).toEqual({ status: "starting", attemptId: id });
+
+      // Another click updates the retained intent; nothing is sent for the
+      // provisional id.
+      await h.card.cancel();
+      expect(h.calls.filter((call) => call.command === "signin_cancel")).toHaveLength(0);
+
+      // A reconnect settles it on the attempt the live restore adopts.
+      const refresh = h.card.reconcile(2);
+      h.settle("signin_status", {
+        available: true,
+        attempt: { attemptId: "busy-1", status: "awaiting_browser", authorizeUrl: URL },
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(h.attemptIdOf("signin_cancel")).toBe("busy-1");
+      h.settle("signin_cancel", { attemptId: "busy-1", status: "cancelling" });
+      await refresh;
+      expect(h.card.state()).toEqual({ status: "cancelling", attemptId: "busy-1" });
+    });
+
+    it("a retained Cancel that fails on the later restore reaches the hint", async () => {
+      const h = harness();
+      await unavailableRecovery(h);
+      const refresh = h.card.reconcile(2);
+      h.settle("signin_status", {
+        available: true,
+        attempt: { attemptId: "busy-1", status: "awaiting_browser", authorizeUrl: URL },
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(h.attemptIdOf("signin_cancel")).toBe("busy-1");
+      h.reject("signin_cancel", { code: "HUB_UNREACHABLE", message: "cancel refused" });
+      await refresh;
+      expect(h.shellErrors).toEqual([{ code: "HUB_UNREACHABLE", message: "cancel refused" }]);
+      expect(h.card.state()).toEqual({
+        status: "awaiting_browser",
+        attemptId: "busy-1",
+        authorizeUrl: URL,
+      });
+      expect(signinCopy(h.card.state()).showCancel).toBe(true);
+    });
+
     it("a Cancel click while recovering keeps the intent instead of cancelling the provisional id", async () => {
       const h = harness();
       const { id } = await unavailableRecovery(h);
