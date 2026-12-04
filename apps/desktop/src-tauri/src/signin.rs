@@ -541,7 +541,7 @@ const ATTEMPT_STATUSES: [&str; 7] = [
     "failed",
 ];
 
-const SIGNIN_REASONS: [&str; 11] = [
+const SIGNIN_REASONS: [&str; 12] = [
     "ASSERT_FAILED",
     "LAUNCH_FAILED",
     "EXECUTABLE_MISSING",
@@ -553,6 +553,7 @@ const SIGNIN_REASONS: [&str; 11] = [
     "DESCENDANTS_ALIVE",
     "STDIN_FAILED",
     "BROWSER_OPEN_FAILED",
+    "SIGNIN_TREE_UNRECLAIMED",
 ];
 
 const SIGNIN_ERROR_CODES: [&str; 5] = ["no-response", "network", "protocol", "expired", "storage"];
@@ -1286,6 +1287,22 @@ mod tests {
             ["attemptId", "authorizeUrl", "expiresAt", "status"]
         );
         assert!(!status.to_string().contains(LEAK));
+    }
+
+    /// A failed run that could not reap its tree reaches the card as its own
+    /// reason, not as an unreadable-answer error that hides the cause.
+    #[test]
+    fn signin_forwards_the_unreclaimed_tree_reason() {
+        let failed = serde_json::to_value(
+            start_result(
+                202,
+                r#"{"attempt":{"attemptId":"attempt-1234","status":"failed","reason":"SIGNIN_TREE_UNRECLAIMED"}}"#,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(failed["attempt"]["reason"], "SIGNIN_TREE_UNRECLAIMED");
+        assert_eq!(failed["attempt"]["status"], "failed");
     }
 
     /// The projection enforces the contract, not only the key set: a field with

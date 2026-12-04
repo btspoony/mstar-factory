@@ -110,22 +110,36 @@ describe("bus", () => {
     expect(seen).toEqual(["factory.created"]);
   });
 
-  it("abandons the drain when an any-handler throws, like `on`", () => {
+  it("isolates a throwing subscriber so the later ones still receive the event", () => {
     const bus = createBus();
     const seen: string[] = [];
-    let armed = true;
     bus.onAny(() => {
-      if (armed) throw new Error("boom");
+      throw new Error("boom");
     });
     bus.onAny((event) => seen.push(event.type));
 
-    expect(() => bus.emit({ type: "factory.created", factory: aFactory() })).toThrow("boom");
-
-    // The handler after the throw never ran, and the next emit drains a fresh queue.
-    armed = false;
-    bus.emit({ type: "factory.created", factory: aFactory() });
+    expect(() => bus.emit({ type: "factory.created", factory: aFactory() })).not.toThrow();
 
     expect(seen).toEqual(["factory.created"]);
+  });
+
+  it("keeps a queued event reachable after a subscriber throws", () => {
+    const bus = createBus();
+    const first = aFactory();
+    const second = aFactory();
+    const recorded: Factory[] = [];
+    bus.on("factory.created", (event) => {
+      if (event.factory !== first) return;
+      bus.emit({ type: "factory.created", factory: second });
+      throw new Error("boom");
+    });
+    bus.on("factory.created", (event) => recorded.push(event.factory));
+
+    expect(() => bus.emit({ type: "factory.created", factory: first })).not.toThrow();
+
+    // The thrower's own subscriber set is exhausted for the outer event, and the
+    // queued event still reaches the later subscriber in emit order.
+    expect(recorded).toEqual([first, second]);
   });
 });
 

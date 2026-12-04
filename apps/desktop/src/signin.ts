@@ -21,6 +21,12 @@ export type SigninState =
 /** A summary frame's `event`: `{ type }` plus the optional `signin.attempt` fields. */
 export type SigninEvent = { readonly type: string } & Partial<SigninAttempt>;
 
+/** The refusal a recovering Cancel returns when its intent must stay with the card. */
+const RETAINED_CANCEL = {
+  code: "HUB_UNREACHABLE",
+  message: "取消已保留，等连接恢复后再处理。",
+} as const;
+
 const TERMINAL: Record<SigninStatus, boolean> = {
   starting: false,
   awaiting_browser: false,
@@ -619,7 +625,15 @@ export function createSigninCard(deps: SigninCardDeps): SigninCard {
       // The Hub may not own the provisional id yet: keep the intent with this
       // request; only its settlement may dispatch it.
       if (!TERMINAL[state.status] && !flight.cancel && !flight.sent) flight.cancel = true;
-      return null;
+      if (!flight.recovering) return null;
+      // A recovering flight has no reply coming. The click settles it now when a
+      // live stream can answer; otherwise the intent stays armed and the caller
+      // gets a visible refusal instead of a silent no-op.
+      if (liveGeneration === null) return { ...RETAINED_CANCEL };
+      const result = await restoreAndSettle(liveGeneration);
+      // A superseded or disconnected restore has no verdict to report: the intent
+      // stays armed and the click says so instead of returning a silent success.
+      return result.kind === "unavailable" ? (result.error ?? { ...RETAINED_CANCEL }) : null;
     }
     // An already-cancelling card needs no second cancel.
     if (state.status === "cancelling") return null;

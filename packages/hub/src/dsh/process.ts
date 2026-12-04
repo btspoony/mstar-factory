@@ -434,6 +434,27 @@ export async function awaitTreeGone(pgid: number, options: TreeGoneOptions = {})
   }
 }
 
+/**
+ * Stops a tree whose run ended outside the collector and proves its group gone: the same bounded
+ * terminate and reclaim the collector performs, for a failure path that still owns a live child.
+ * Only `gone` is proof; a survivor is reported, never assumed dead.
+ */
+export async function terminateAndReclaim(
+  child: TreeChild,
+  options: TreeGoneOptions = {},
+): Promise<TreeState> {
+  child.terminate("SIGKILL");
+  // An escaped descendant can hold the stdio pipes open forever: bound the wait.
+  child.forceClose?.();
+  await child.exited;
+  let group = await awaitTreeGone(child.pid, options);
+  if (group !== "gone") {
+    child.terminate("SIGKILL");
+    group = await awaitTreeGone(child.pid, options);
+  }
+  return group;
+}
+
 export interface ExitWait {
   readonly exitMs: number;
   readonly killMs: number;
