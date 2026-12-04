@@ -619,7 +619,15 @@ export function createSigninCard(deps: SigninCardDeps): SigninCard {
       // The Hub may not own the provisional id yet: keep the intent with this
       // request; only its settlement may dispatch it.
       if (!TERMINAL[state.status] && !flight.cancel && !flight.sent) flight.cancel = true;
-      return null;
+      if (!flight.recovering) return null;
+      // A recovering flight has no reply coming. The click settles it now when a
+      // live stream can answer; otherwise the intent stays armed and the caller
+      // gets a visible refusal instead of a silent no-op.
+      if (liveGeneration === null) {
+        return { code: "HUB_UNREACHABLE", message: "取消已保留，等连接恢复后再处理。" };
+      }
+      const result = await restoreAndSettle(liveGeneration);
+      return result.kind === "unavailable" ? result.error : null;
     }
     // An already-cancelling card needs no second cancel.
     if (state.status === "cancelling") return null;

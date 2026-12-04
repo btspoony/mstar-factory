@@ -343,6 +343,45 @@ function fixture(overrides: Partial<SigninDeps> = {}, settings: ScriptSettings =
 }
 
 describe("hub sign-in service", () => {
+  it("contains a throwing subscriber and still publishes the terminal", async () => {
+    let calls = 0;
+    const f = fixture({
+      emit: () => {
+        calls += 1;
+        if (calls === 1) throw new Error("SUBSCRIBER_BOOM");
+      },
+    });
+    expect(() => f.service.start(ATTEMPT)).not.toThrow();
+    await vi.waitFor(() => expect(f.scripts).toHaveLength(1));
+    f.scripts[0]?.push(update("succeeded"));
+    f.scripts[0]?.end(0);
+    // The throw never escapes the collector: the terminal publication still lands.
+    await vi.waitFor(() => expect(f.service.current()?.status).toBe("succeeded"));
+    expect(calls).toBeGreaterThanOrEqual(2);
+  });
+
+  it("stops a stranded child before publishing a failed collection", async () => {
+    let stoppedBeforePublish = false;
+    const recorded: SigninAttempt[] = [];
+    let f: Fixture;
+    f = fixture({
+      collect: () => {
+        throw new Error("COLLECTOR_EXPLODED");
+      },
+      emit: (attempt) => {
+        recorded.push(attempt);
+        if (attempt.status === "failed") {
+          stoppedBeforePublish = f.scripts[0]?.child.exitedObserved === true;
+        }
+      },
+    });
+    f.service.start(ATTEMPT);
+    await f.watch.until(() => f.service.current()?.status === "failed");
+    expect(recorded.at(-1)).toEqual({ attemptId: ATTEMPT, status: "failed", reason: "BAD_OUTPUT" });
+    expect(f.scripts[0]?.aborts()).toBe(1);
+    expect(stoppedBeforePublish).toBe(true);
+  });
+
   it("asserts the console profile, launches the managed runtime and reports one ordered attempt", async () => {
     const f = fixture();
     expect(f.service.start(ATTEMPT)).toEqual({ ok: true, attempt: { attemptId: ATTEMPT, status: "starting" } });

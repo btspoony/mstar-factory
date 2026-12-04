@@ -278,7 +278,14 @@ export function createSigninService(deps: SigninDeps): SigninService {
   const publish = (next: SigninAttempt): void => {
     if (same(attempt, next)) return;
     attempt = next;
-    emit?.(next);
+    // A subscriber observes the service; its failure must never escape into the
+    // collector's stdout listener, the run or a command's return.
+    try {
+      emit?.(next);
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : String(error);
+      console.error(`hub: sign-in subscriber threw: ${detail}`);
+    }
   };
 
   const attemptOf = (a: Active, status: SigninStatus, reason: SigninReason | undefined): SigninAttempt => ({
@@ -582,6 +589,10 @@ export function createSigninService(deps: SigninDeps): SigninService {
       }
       publish(verdict);
     } catch {
+      // A run that failed outside its own paths must not strand its tree: stop the
+      // child before the failed publication releases the slot.
+      a.signal.abort();
+      a.child?.terminate();
       publish({ attemptId: a.attemptId, status: "failed", reason: a.child === undefined ? "LAUNCH_FAILED" : "BAD_OUTPUT" });
     } finally {
       clearTimeout(a.grace);

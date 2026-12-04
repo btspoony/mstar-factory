@@ -1305,13 +1305,39 @@ describe("createSigninCard", () => {
       expect(signinCopy(h.card.state()).showCancel).toBe(true);
     });
 
-    it("a Cancel click while recovering keeps the intent instead of cancelling the provisional id", async () => {
+    it("a Cancel click while recovering drives the restore instead of cancelling the provisional id", async () => {
       const h = harness();
       const { id } = await unavailableRecovery(h);
-      await h.card.cancel();
+      const cancelling = h.card.cancel();
+      // The click reconciles through the live stream; nothing is sent for the provisional id.
+      expect(h.pending.filter((call) => call.command === "signin_status")).toHaveLength(1);
       expect(h.calls.filter((call) => call.command === "signin_cancel")).toHaveLength(0);
       expect(h.card.state()).toEqual({ status: "starting", attemptId: id });
+      h.settle("signin_status", {
+        available: true,
+        attempt: { attemptId: "busy-1", status: "awaiting_browser", authorizeUrl: URL },
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(h.attemptIdOf("signin_cancel")).toBe("busy-1");
+      h.settle("signin_cancel", { attemptId: "busy-1", status: "cancelling" });
+      await expect(cancelling).resolves.toBeNull();
+      expect(h.card.state()).toEqual({ status: "cancelling", attemptId: "busy-1" });
+    });
 
+    it("a Cancel click while recovering without a live stream keeps the intent and says so", async () => {
+      const h = harness();
+      const { id } = await unavailableRecovery(h);
+      h.card.onFrame({ type: "hub.disconnected" });
+      const cancelling = h.card.cancel();
+      await expect(cancelling).resolves.toEqual({
+        code: "HUB_UNREACHABLE",
+        message: "取消已保留，等连接恢复后再处理。",
+      });
+      expect(h.pending.filter((call) => call.command === "signin_status")).toHaveLength(0);
+      expect(h.card.state()).toEqual({ status: "starting", attemptId: id });
+
+      // The retained intent still settles as soon as a live restore can answer.
       const refresh = h.card.reconcile(2);
       h.settle("signin_status", {
         available: true,
@@ -1321,7 +1347,8 @@ describe("createSigninCard", () => {
       await Promise.resolve();
       expect(h.attemptIdOf("signin_cancel")).toBe("busy-1");
       h.settle("signin_cancel", { attemptId: "busy-1", status: "cancelling" });
-      await refresh;
+      await expect(refresh).resolves.toBe(true);
+      expect(h.card.state()).toEqual({ status: "cancelling", attemptId: "busy-1" });
     });
 
     it("a SIGNIN_NOT_ACTIVE cancel without a live stream does not read status", async () => {
