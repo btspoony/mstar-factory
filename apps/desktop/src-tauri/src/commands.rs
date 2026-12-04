@@ -8,6 +8,9 @@ use tauri::{State, WebviewWindow};
 
 use crate::error::ShellError;
 use crate::hub;
+use crate::signin;
+use crate::signin::await_subscription_ready;
+use crate::signin::required_token;
 pub use crate::hub::HubEventFrame;
 use crate::subscriptions::SubscriptionRegistry;
 
@@ -29,7 +32,8 @@ pub struct PingOk {
     pub latency_ms: u64,
 }
 
-fn current_token(cell: &TokenCell) -> Option<String> {
+/// The cached bearer, or `None` when no refresh has configured one.
+pub fn current_token(cell: &TokenCell) -> Option<String> {
     // A poisoned mutex still holds the last good token; recover it rather than
     // dropping the header on every later call.
     cell.0.lock().unwrap_or_else(PoisonError::into_inner).clone()
@@ -184,6 +188,34 @@ pub async fn probe_env(cell: State<'_, TokenCell>) -> Result<serde_json::Value, 
     probe_result(status, &body)
 }
 
+/// Thin IPC entry points for the sign-in state machine in `signin.rs`; the
+/// public names, signatures and error contract are unchanged.
+#[tauri::command]
+pub async fn signin_start(
+    attempt_id: String,
+    cell: State<'_, TokenCell>,
+    record: State<'_, Arc<signin::SigninAttemptCell>>,
+) -> Result<signin::SigninStartResult, ShellError> {
+    signin::start(attempt_id, current_token(&cell), record.inner()).await
+}
+
+#[tauri::command]
+pub async fn signin_cancel(
+    attempt_id: String,
+    cell: State<'_, TokenCell>,
+    record: State<'_, Arc<signin::SigninAttemptCell>>,
+) -> Result<serde_json::Value, ShellError> {
+    signin::cancel(attempt_id, current_token(&cell), record.inner()).await
+}
+
+#[tauri::command]
+pub async fn signin_status(
+    cell: State<'_, TokenCell>,
+    record: State<'_, Arc<signin::SigninAttemptCell>>,
+) -> Result<serde_json::Value, ShellError> {
+    signin::status(current_token(&cell), record.inner()).await
+}
+
 /// One socket per webview window, owned by the managed registry: a new call
 /// replaces the window's prior task, the `Destroyed` listener installed at
 /// setup or a generation-scoped `unsubscribe_hub_events` aborts it, and a failed
@@ -197,6 +229,7 @@ pub async fn subscribe_hub_events(
     factory_id: Option<String>,
     channel: Channel<HubEventFrame>,
     cell: State<'_, TokenCell>,
+    record: State<'_, Arc<signin::SigninAttemptCell>>,
     registry: State<'_, Arc<SubscriptionRegistry>>,
 ) -> Result<u64, ShellError> {
     let url = match kind.as_str() {
@@ -212,9 +245,8 @@ pub async fn subscribe_hub_events(
         }
     };
     // The bearer is added inside `hub::connect` and nowhere else.
-    let token = current_token(&cell).ok_or_else(|| {
-        ShellError::new("HUB_TOKEN_UNCONFIGURED", "the Hub token is not configured")
-    })?;
+    let token = current_token(&cell);
+    let token = required_token(token.as_deref())?.to_string();
     let label = window.label().to_string();
     let registry = Arc::clone(registry.inner());
 
@@ -224,8 +256,10 @@ pub async fn subscribe_hub_events(
     // attached before the barrier opens.
     let generation = registry.begin(&label, epoch)?;
     let (start, waiting) = tokio::sync::oneshot::channel::<()>();
+    let (ready, ready_rx) = tokio::sync::oneshot::channel::<()>();
     let task = {
         let registry = Arc::clone(&registry);
+        let record = Arc::clone(record.inner());
         let task_label = label.clone();
         tauri::async_runtime::spawn(async move {
             registry
@@ -234,7 +268,11 @@ pub async fn subscribe_hub_events(
                     generation,
                     waiting,
                     hub::connect(&url, &token),
+                    ready,
                     |frame| {
+                        // The recorded attempt follows the stream before the page
+                        // does: a purely streamed terminal must not hold a close.
+                        record.observe_event(&frame.event);
                         // A closed window leaves nothing to send to; the task ends with it.
                         channel.send(frame).map_err(|error| error.to_string())
                     },
@@ -247,6 +285,11 @@ pub async fn subscribe_hub_events(
     if registry.attach(&label, generation, task) {
         let _ = start.send(());
     }
+    // The generation is handed to the webview only once the socket is attached.
+    // A failed, dropped or timed-out handshake retires this generation and fails
+    // instead, so the page never treats a streaming gap as a complete handoff
+    // and its next refresh retries with a fresh generation.
+    await_subscription_ready(&registry, &label, generation, hub::CONNECT_TIMEOUT, ready_rx).await?;
     Ok(generation)
 }
 
@@ -450,4 +493,5 @@ mod tests {
         assert!(error.message.contains("PROBE_BUSY"));
         assert_eq!(probe_result(503, "not json").unwrap_err().code, "ENV_UNAVAILABLE");
     }
+
 }

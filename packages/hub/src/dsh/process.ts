@@ -310,6 +310,13 @@ export async function collectTree(
       stderrBytes += kept.length;
     });
     const exit = await child.exited;
+    // EOF hand-off: the observer's incremental decoders can still hold an incomplete UTF-8
+    // sequence. Flushing them makes the trailing bytes visible (as the replacement character)
+    // instead of silently dropping them before the caller validates the stream.
+    const stdoutTail = stdoutDecoder.end();
+    if (stdoutTail.length > 0) observe.onStdout?.(stdoutTail);
+    const stderrTailNow = stderrDecoder.end();
+    if (stderrTailNow.length > 0) observe.onStderr?.(stderrTailNow);
     // Only the exit-event snapshot cannot lose the descendant to the stdio close wait or to the
     // descendant's own later exit.
     const beforeReclaim = child.descendantsAtLeaderExit;
@@ -425,6 +432,35 @@ export async function awaitTreeGone(pgid: number, options: TreeGoneOptions = {})
     if (state === "gone" || Date.now() >= deadline) return state;
     await new Promise((resolve) => setTimeout(resolve, pollMs));
   }
+}
+
+/**
+ * Stops a tree whose run ended outside the collector and proves its group gone: the same bounded
+ * terminate and reclaim the collector performs, for a failure path that still owns a live child.
+ * The group is observed before the first signal, because a released group may be reused; only
+ * `gone` is proof, and a survivor is reported, never assumed dead.
+ */
+export async function terminateAndReclaim(
+  child: TreeChild,
+  options: TreeGoneOptions = {},
+): Promise<TreeState> {
+  // Mirrors the collector's abort guard: the initial observation is final, so a group
+  // already released before the wait is awaited only — never re-probed or signalled,
+  // because the pid may belong to an unrelated reused group by then.
+  if (treeState(child.pid, options) === "gone") {
+    await child.exited;
+    return "gone";
+  }
+  child.terminate("SIGKILL");
+  // An escaped descendant can hold the stdio pipes open forever: bound the wait.
+  child.forceClose?.();
+  await child.exited;
+  let group = await awaitTreeGone(child.pid, options);
+  if (group !== "gone") {
+    child.terminate("SIGKILL");
+    group = await awaitTreeGone(child.pid, options);
+  }
+  return group;
 }
 
 export interface ExitWait {

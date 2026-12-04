@@ -6,7 +6,7 @@ import {
   type Factory,
   type Result,
 } from "@mstar-factory/node";
-import { createBus } from "./bus.js";
+import { createBus, type BusEvent } from "./bus.js";
 import { createStore } from "./store.js";
 
 function unwrap<T>(result: Result<T>): T {
@@ -23,6 +23,30 @@ function aCell(factory: Factory): Cell {
 }
 
 describe("bus", () => {
+  it("delivers signin.attempt with its fields flattened, in emit order", () => {
+    const bus = createBus();
+    const seen: BusEvent[] = [];
+    bus.on("signin.attempt", (event) => seen.push(event));
+
+    bus.emit({ type: "signin.attempt", attemptId: "attempt-01", status: "starting" });
+    bus.emit({
+      type: "signin.attempt",
+      attemptId: "attempt-01",
+      status: "awaiting_browser",
+      authorizeUrl: "https://chat.deepseek.com/authorize",
+    });
+
+    expect(seen).toEqual([
+      { type: "signin.attempt", attemptId: "attempt-01", status: "starting" },
+      {
+        type: "signin.attempt",
+        attemptId: "attempt-01",
+        status: "awaiting_browser",
+        authorizeUrl: "https://chat.deepseek.com/authorize",
+      },
+    ]);
+  });
+
   it("reaches every subscriber of the emitted type", () => {
     const bus = createBus();
     const first: Factory[] = [];
@@ -86,22 +110,36 @@ describe("bus", () => {
     expect(seen).toEqual(["factory.created"]);
   });
 
-  it("abandons the drain when an any-handler throws, like `on`", () => {
+  it("isolates a throwing subscriber so the later ones still receive the event", () => {
     const bus = createBus();
     const seen: string[] = [];
-    let armed = true;
     bus.onAny(() => {
-      if (armed) throw new Error("boom");
+      throw new Error("boom");
     });
     bus.onAny((event) => seen.push(event.type));
 
-    expect(() => bus.emit({ type: "factory.created", factory: aFactory() })).toThrow("boom");
-
-    // The handler after the throw never ran, and the next emit drains a fresh queue.
-    armed = false;
-    bus.emit({ type: "factory.created", factory: aFactory() });
+    expect(() => bus.emit({ type: "factory.created", factory: aFactory() })).not.toThrow();
 
     expect(seen).toEqual(["factory.created"]);
+  });
+
+  it("keeps a queued event reachable after a subscriber throws", () => {
+    const bus = createBus();
+    const first = aFactory();
+    const second = aFactory();
+    const recorded: Factory[] = [];
+    bus.on("factory.created", (event) => {
+      if (event.factory !== first) return;
+      bus.emit({ type: "factory.created", factory: second });
+      throw new Error("boom");
+    });
+    bus.on("factory.created", (event) => recorded.push(event.factory));
+
+    expect(() => bus.emit({ type: "factory.created", factory: first })).not.toThrow();
+
+    // The thrower's own subscriber set is exhausted for the outer event, and the
+    // queued event still reaches the later subscriber in emit order.
+    expect(recorded).toEqual([first, second]);
   });
 });
 

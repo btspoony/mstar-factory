@@ -6,6 +6,7 @@ import {
   mkdtempSync,
   readFileSync,
   readdirSync,
+  realpathSync,
   rmSync,
   statSync,
   writeFileSync,
@@ -17,7 +18,9 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { openLeaseDb, type LeaseDb } from "@mstar-factory/node";
 import type { GuardReport } from "./dsh/guard.js";
 import { resolveManagedHome, type ManagedHome } from "./dsh/managed-home.js";
+import { openHome } from "./dsh/snapshot.js";
 import { startServer, type ServerHandle } from "./server.js";
+import { createSigninService, type SigninRuntime, type SigninService } from "./signin.js";
 import {
   serveMain,
   startListener,
@@ -177,6 +180,55 @@ describe("hub startListener", () => {
     expect(readToken(dir)).toBeUndefined();
     expect(opened).toHaveLength(1);
     expect(opened[0]?.connection.isOpen).toBe(false);
+  });
+
+  it("still closes the lease database when the aborted listener's close rejects", async () => {
+    const error = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    const dir = stateDir();
+    const controller = new AbortController();
+    const start: NonNullable<ListenerSeams["startServer"]> = async () => {
+      // The abort lands while the bind is in flight; only the post-bind check can see it.
+      controller.abort();
+      return {
+        port: 4280,
+        address: "127.0.0.1",
+        close: () => Promise.reject(new Error("CLOSE_REFUSED")),
+      } as unknown as ServerHandle;
+    };
+
+    // A close failure is secondary: the cancellation stays the reported cause,
+    // and the lease handle still closes.
+    await expect(
+      startListener({ dir }, 0, trackingSeams({ signal: controller.signal, startServer: start })),
+    ).rejects.toThrow(/^HUB_STARTUP_CANCELLED: /);
+
+    expect(readToken(dir)).toBeUndefined();
+    expect(opened).toHaveLength(1);
+    expect(opened[0]?.connection.isOpen).toBe(false);
+    // The secondary close cause is observable even though it is not the thrown error.
+    expect(error.mock.calls.map((call) => String(call[0])).join("\n")).toContain("CLOSE_REFUSED");
+  });
+
+  it("still closes the lease database when the unwritable-token close rejects", async () => {
+    const error = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    const dir = stateDir();
+    // A directory in the token's place fails the rename after the listener has bound.
+    mkdirSync(join(dir, "hub.token"));
+    const start: NonNullable<ListenerSeams["startServer"]> = async () =>
+      ({
+        port: 4280,
+        address: "127.0.0.1",
+        close: () => Promise.reject(new Error("CLOSE_REFUSED")),
+      }) as unknown as ServerHandle;
+
+    // The token error stays the reported cause even when the forced close fails.
+    await expect(
+      startListener({ dir }, 0, trackingSeams({ startServer: start })),
+    ).rejects.toThrow(/^HUB_TOKEN_UNWRITABLE: /);
+
+    expect(opened).toHaveLength(1);
+    expect(opened[0]?.connection.isOpen).toBe(false);
+    expect(error.mock.calls.map((call) => String(call[0])).join("\n")).toContain("CLOSE_REFUSED");
   });
 
   it("rejects an unwritable token directory and closes the listener and lease database", async () => {
@@ -1147,6 +1199,184 @@ process.exit(9);
       expect(shutdownHandlers).toHaveLength(1);
       expect(shutdownHandlers[0]).not.toBe(startupHandlers[0]);
       expect(process.listeners("SIGTERM").filter((listener) => !beforeTerm.has(listener))).toHaveLength(1);
+    } finally {
+      cleanup();
+    }
+  });
+});
+
+describe("hub sign-in hand-off", () => {
+  const runtime: SigninRuntime = { executable: "/managed/runtime/bin.js", dshHome: { path: "/managed", dev: 1, ino: 2 } };
+
+  it("builds the sign-in service from the managed runtime and exposes it on the running hub", async () => {
+    const dir = stateDir();
+    let received: SigninRuntime | undefined;
+    const stops: boolean[] = [];
+    const service = {
+      start: () => ({ ok: false, code: "BAD_REQUEST" }),
+      cancel: () => ({ ok: false, code: "BAD_REQUEST" }),
+      current: () => null,
+      stop: async (force?: boolean) => {
+        stops.push(force === true);
+      },
+    } as unknown as SigninService;
+
+    const hub = await startListener(
+      { dir },
+      0,
+      trackingSeams({
+        runtime,
+        createSignin: (given) => {
+          received = given;
+          return service;
+        },
+      }),
+    );
+    try {
+      expect(received).toEqual(runtime);
+      // The hand-off is the managed runtime alone: no bearer and no credential path cross it.
+      expect(Object.keys(received ?? {}).sort()).toEqual(["dshHome", "executable"]);
+      expect(JSON.stringify(received)).not.toContain(hub.token);
+      expect(hub.signin).toBe(service);
+    } finally {
+      await hub.signin?.stop(true);
+      await stop(hub.server, hub.db);
+    }
+    // The explicit force, then the graceful close's own stop of the same service.
+    expect(stops).toEqual([true, false]);
+  });
+
+  it("releases the sign-in home pin when the listener start refuses", async () => {
+    const path = realpathSync(mkdtempSync(join(tmpdir(), "mstar-signin-")));
+    dirs.push(path);
+    mkdirSync(join(path, "runtime"));
+    const executable = join(path, "runtime", "bin.js");
+    writeFileSync(executable, "");
+    const stats = statSync(path);
+    const runtime: SigninRuntime = { executable, dshHome: { path, dev: stats.dev, ino: stats.ino } };
+    let closes = 0;
+    let service: SigninService | undefined;
+
+    await expect(
+      startListener(
+        { dir: stateDir() },
+        0,
+        trackingSeams({
+          runtime,
+          createSignin: (given) => {
+            service = createSigninService({
+              ...given,
+              open: (approved) => {
+                const handle = openHome(approved);
+                return {
+                  ...handle,
+                  close: () => {
+                    closes += 1;
+                    handle.close();
+                  },
+                };
+              },
+            });
+            return service;
+          },
+          startServer: async () => {
+            throw new Error("HUB_PORT_OCCUPIED");
+          },
+        }),
+      ),
+    ).rejects.toThrow("HUB_PORT_OCCUPIED");
+
+    // The bind error stays the reported cause, and the service is stopped with its pin released.
+    expect(service?.isStopped()).toBe(true);
+    expect(closes).toBe(1);
+  });
+
+  it("closes the listener and lease without a token when the sign-in service cannot be built", async () => {
+    const dir = stateDir();
+    await expect(
+      startListener(
+        { dir },
+        0,
+        trackingSeams({
+          runtime,
+          createSignin: () => {
+            throw new Error("SIGNIN_BUILD_FAILED");
+          },
+        }),
+      ),
+    ).rejects.toThrow("SIGNIN_BUILD_FAILED");
+    expect(readToken(dir)).toBeUndefined();
+    expect(opened).toHaveLength(1);
+    expect(opened[0]?.connection.isOpen).toBe(false);
+  });
+
+  it("stops the acquired service when a later startup step refuses", async () => {
+    const dir = stateDir();
+    const stops: boolean[] = [];
+    const service = {
+      start: () => ({ ok: false, code: "BAD_REQUEST" }),
+      cancel: () => ({ ok: false, code: "BAD_REQUEST" }),
+      current: () => null,
+      stop: async (force?: boolean) => {
+        stops.push(force === true);
+      },
+    } as unknown as SigninService;
+
+    await expect(
+      startListener(
+        { dir },
+        0,
+        trackingSeams({
+          runtime,
+          createSignin: () => service,
+          publishToken: () => {
+            throw new Error("EPERM");
+          },
+        }),
+      ),
+    ).rejects.toThrow(/^HUB_TOKEN_UNWRITABLE: EPERM/);
+    expect(stops).toEqual([true]);
+    expect(readToken(dir)).toBeUndefined();
+    expect(opened).toHaveLength(1);
+    expect(opened[0]?.connection.isOpen).toBe(false);
+  });
+
+  it("leaves sign-in unavailable when no runtime is handed over", async () => {
+    const dir = stateDir();
+    const hub = await startListener({ dir }, 0);
+    try {
+      expect(hub.signin).toBeUndefined();
+    } finally {
+      await stop(hub.server, hub.db);
+    }
+  });
+
+  it("hands the installed executable and the managed home identity to the listener", async () => {
+    const calls: string[] = [];
+    const exits: number[] = [];
+    let received: ListenerSeams | undefined;
+    vi.spyOn(console, "log").mockImplementation(() => undefined);
+    const cleanup = ownSignals();
+    try {
+      const code = await serveMain({
+        assertRuntime: true,
+        env: { MSTAR_HUB_STATE_DIR: stateDir(), MSTAR_DSH_HOME: "/managed" },
+        exit: (value) => exits.push(value),
+        ...runtimeSeams(calls, {
+          start: async (_state, _port, seams) => {
+            received = seams;
+            calls.push("start");
+            return fakeHub;
+          },
+        }),
+      });
+      expect(code).toBe(0);
+      expect(exits).toEqual([]);
+      expect(calls).toEqual(["resolveHome", "openHome", "install", "assert", "start"]);
+      expect(received?.runtime).toEqual({
+        executable: "/managed/runtime/bin.js",
+        dshHome: { path: "/managed", dev: 1, ino: 2 },
+      });
     } finally {
       cleanup();
     }

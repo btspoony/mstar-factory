@@ -91,9 +91,10 @@ function refuse(socket: Duplex, status: keyof typeof REASON): void {
 
 function matches(client: Client, event: BusEvent): boolean {
   if (client.factoryId === undefined) return true;
-  return event.type === "factory.created"
-    ? event.factory.id === client.factoryId
-    : event.cell.factoryId === client.factoryId;
+  if (event.type === "factory.created") return event.factory.id === client.factoryId;
+  if (event.type === "cell.created") return event.cell.factoryId === client.factoryId;
+  // A sign-in attempt belongs to no factory: only `/ws/hub/summary` clients receive it.
+  return false;
 }
 
 /** Terminates a peer at once and settles when its socket is gone. */
