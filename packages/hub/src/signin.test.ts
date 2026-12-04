@@ -2,7 +2,7 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync, statSync, writeFileSync }
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import type { DshTarget, GuardOptions, GuardReport } from "./dsh/guard.ts";
 import type { TreeChild, TreeExit, TreeOptions, TreeState } from "./dsh/process.ts";
 import type { HomeIdentity } from "./dsh/snapshot.ts";
@@ -29,9 +29,12 @@ const refused: GuardReport = {
 
 /** Every service a test acquired is stopped in teardown, before the temp homes it may still read. */
 const services: SigninService[] = [];
+/** Every held frame write is settled first: a stalled callback must not pin `stop(true)`. */
+const heldWrites: (() => void)[] = [];
 const dirs: string[] = [];
 
 afterEach(async () => {
+  for (const release of heldWrites.splice(0)) release();
   for (const service of services.splice(0)) await service.stop(true);
   for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
 });
@@ -116,7 +119,10 @@ interface Script {
   readonly end: (code: number | null, signal?: NodeJS.Signals | null) => void;
   readonly survive: () => void;
   readonly expire: () => void;
+  /** Holds every later frame write's callback until `release()` or `fail()`. */
+  readonly hold: () => void;
   readonly release: () => void;
+  readonly fail: () => void;
 }
 
 function script(options: TreeOptions, settings: ScriptSettings, changes: () => void): Script {
@@ -125,7 +131,7 @@ function script(options: TreeOptions, settings: ScriptSettings, changes: () => v
   const frames: string[] = [];
   const deadline = { expired: false };
   const descendants = { value: "gone" as TreeState };
-  const held: (() => void)[] = [];
+  const held: ((error: Error | null) => void)[] = [];
   let gated = settings.gateWrites === true;
   let pending = "";
   let reaped = false;
@@ -157,7 +163,7 @@ function script(options: TreeOptions, settings: ScriptSettings, changes: () => v
               index = pending.indexOf("\n");
             }
             changes();
-            const done = (): void => callback?.(null);
+            const done = (error: Error | null = null): void => callback?.(error);
             if (gated) held.push(done);
             else done();
             return true;
@@ -190,6 +196,12 @@ function script(options: TreeOptions, settings: ScriptSettings, changes: () => v
     aborts += 1;
     end(null, "SIGKILL");
   });
+  const settleHeld = (error: Error | null): void => {
+    gated = false;
+    for (const done of held.splice(0)) done(error);
+    changes();
+  };
+  heldWrites.push(() => settleHeld(null));
   return {
     child,
     frames,
@@ -205,11 +217,11 @@ function script(options: TreeOptions, settings: ScriptSettings, changes: () => v
     expire: () => {
       deadline.expired = true;
     },
-    release: () => {
-      gated = false;
-      for (const done of held.splice(0)) done();
-      changes();
+    hold: () => {
+      gated = true;
     },
+    release: () => settleHeld(null),
+    fail: () => settleHeld(new Error("EPIPE")),
   };
 }
 
@@ -295,6 +307,24 @@ describe("hub sign-in service", () => {
     f.scripts[0]?.end(0);
     expect(await terminal(f)).toEqual({ attemptId: ATTEMPT, status: "succeeded" });
     expect(f.order).toEqual(["event:starting", "open", "event:awaiting_browser", "event:succeeded"]);
+  });
+
+  it("holds awaiting_browser until the opener settles when other phases arrive first", async () => {
+    const gate = deferred();
+    const f = fixture({ openUrl: () => gate.promise });
+    f.service.start(ATTEMPT);
+    await f.watch.until(() => f.scripts.length === 1);
+    f.scripts[0]?.push(update("waiting-browser", { authorizeUrl: URL }));
+    f.scripts[0]?.push(update("exchanging"));
+    f.scripts[0]?.push(update("committing"));
+    // The opener still owns the first awaiting_browser: exchanging/committing must not publish it.
+    expect(f.events).toEqual([{ attemptId: ATTEMPT, status: "starting" }]);
+    gate.resolve();
+    await gate.promise;
+    expect(f.events.at(-1)).toEqual({ attemptId: ATTEMPT, status: "awaiting_browser", authorizeUrl: URL });
+    f.scripts[0]?.push(update("succeeded"));
+    f.scripts[0]?.end(0);
+    expect(await terminal(f)).toEqual({ attemptId: ATTEMPT, status: "succeeded" });
   });
 
   it("returns from start before the assertion and the spawn", async () => {
@@ -449,28 +479,83 @@ describe("hub sign-in service", () => {
     expect(f.scripts[0]?.aborts()).toBe(0);
   });
 
-  it("never arms the grace when committing lands before the cancel frame's write callback", async () => {
-    const f = fixture({ cancelGraceMs: 0 }, { gateWrites: true });
+  it("clears an armed grace when committing lands", async () => {
+    vi.useFakeTimers();
+    try {
+      const f = fixture({ cancelGraceMs: 100 });
+      f.service.start(ATTEMPT);
+      await f.watch.until(() => f.scripts[0]?.frames.length === 1);
+      f.scripts[0]?.push(update("waiting-browser", { authorizeUrl: URL }));
+      await f.watch.until(() => f.events.some((event) => event.status === "awaiting_browser"));
+      f.service.cancel(ATTEMPT);
+      await f.watch.until(() => f.scripts[0]?.frames.includes(`cancel ${DSH_ID}`) === true);
+      // The write callback's reaction arms the grace; let it run before the clock moves.
+      await Promise.resolve();
+      vi.advanceTimersByTime(99);
+      expect(f.scripts[0]?.aborts()).toBe(0);
+      // The timer is armed and one tick short; committing must clear it.
+      f.scripts[0]?.push(update("committing"));
+      vi.advanceTimersByTime(5_000);
+      expect(f.scripts[0]?.aborts()).toBe(0);
+      f.scripts[0]?.push(update("succeeded"));
+      f.scripts[0]?.end(0);
+      expect(await terminal(f)).toEqual({ attemptId: ATTEMPT, status: "succeeded" });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("arms the grace even when the cancel write callback never settles", async () => {
+    vi.useFakeTimers();
+    try {
+      const f = fixture({ cancelGraceMs: 100 });
+      f.service.start(ATTEMPT);
+      await f.watch.until(() => f.scripts[0]?.frames.length === 1);
+      f.scripts[0]?.push(update("waiting-browser", { authorizeUrl: URL }));
+      await f.watch.until(() => f.events.some((event) => event.status === "awaiting_browser"));
+      f.scripts[0]?.hold();
+      f.service.cancel(ATTEMPT);
+      await f.watch.until(() => f.scripts[0]?.frames.includes(`cancel ${DSH_ID}`) === true);
+      expect(f.scripts[0]?.aborts()).toBe(0);
+      // The frame's callback is still pending; the grace must not depend on it.
+      vi.advanceTimersByTime(100);
+      expect(f.scripts[0]?.aborts()).toBe(1);
+      expect(await terminal(f)).toEqual({ attemptId: ATTEMPT, status: "cancelled" });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("aborts on a failed cancel write before any verdict", async () => {
+    const f = fixture();
     f.service.start(ATTEMPT);
     await f.watch.until(() => f.scripts[0]?.frames.length === 1);
     f.scripts[0]?.push(update("waiting-browser", { authorizeUrl: URL }));
     await f.watch.until(() => f.events.some((event) => event.status === "awaiting_browser"));
-
+    f.scripts[0]?.hold();
     f.service.cancel(ATTEMPT);
     await f.watch.until(() => f.scripts[0]?.frames.includes(`cancel ${DSH_ID}`) === true);
-    // dsh commits while the cancel frame's callback is still pending, and the callback then settles.
-    f.scripts[0]?.push(update("committing"));
-    f.scripts[0]?.release();
-    // The write callback's reaction arms the grace in a microtask; let it run, then cross the timer
-    // phase. A zero-delay abort armed there fires before this barrier.
-    await Promise.resolve();
-    await new Promise<void>((resolve) => setTimeout(resolve, 0));
-    expect(f.scripts[0]?.aborts()).toBe(0);
+    f.scripts[0]?.fail();
+    expect(await terminal(f)).toEqual({ attemptId: ATTEMPT, status: "cancelled" });
+    expect(f.scripts[0]?.aborts()).toBe(1);
+  });
 
+  it("rechecks committing before aborting on a failed cancel write", async () => {
+    const f = fixture();
+    f.service.start(ATTEMPT);
+    await f.watch.until(() => f.scripts[0]?.frames.length === 1);
+    f.scripts[0]?.push(update("waiting-browser", { authorizeUrl: URL }));
+    await f.watch.until(() => f.events.some((event) => event.status === "awaiting_browser"));
+    f.scripts[0]?.hold();
+    f.service.cancel(ATTEMPT);
+    await f.watch.until(() => f.scripts[0]?.frames.includes(`cancel ${DSH_ID}`) === true);
+    f.scripts[0]?.push(update("committing"));
+    f.scripts[0]?.fail();
+    await Promise.resolve();
+    expect(f.scripts[0]?.aborts()).toBe(0);
     f.scripts[0]?.push(update("succeeded"));
     f.scripts[0]?.end(0);
     expect(await terminal(f)).toEqual({ attemptId: ATTEMPT, status: "succeeded" });
-    expect(f.scripts[0]?.aborts()).toBe(0);
   });
 
   it("escalates a cancel that dsh does not acknowledge after the grace", async () => {
@@ -636,6 +721,16 @@ describe("hub sign-in service", () => {
     expect(f.launches).toEqual([]);
     expect(await terminal(f)).toEqual({ attemptId: ATTEMPT, status: "cancelled" });
     expect(f.launches).toEqual([]);
+  });
+
+  it("lets teardown settle a held write before stopping an interrupted attempt", async () => {
+    const f = fixture({}, { gateWrites: true });
+    f.service.start(ATTEMPT);
+    await f.watch.until(() => f.scripts[0]?.frames.length === 1);
+    // Interrupted while the start frame's callback is still held: `afterEach` must release the write
+    // before it awaits `stop(true)`, or the run would never reach its collection.
+    expect(f.events).toEqual([{ attemptId: ATTEMPT, status: "starting" }]);
+    expect(f.scripts[0]?.frames).toEqual(["start"]);
   });
 
   it("refuses a cancel for another or a finished attempt", async () => {

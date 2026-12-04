@@ -96,6 +96,8 @@ interface Active {
   cancelled: boolean;
   committing: boolean;
   opened: boolean;
+  /** The opener for this attempt has not settled yet; it owns the first `awaiting_browser`. */
+  opening: boolean;
   authorizeUrl?: string;
   expiresAt?: number;
   errorCode?: SigninErrorCode;
@@ -203,7 +205,7 @@ export function createSigninService(deps: SigninDeps): SigninService {
     if (a.phase !== undefined && TERMINAL.includes(a.phase)) return;
     const until = now() + cancelGraceMs;
     a.grace = setTimeout(() => a.signal.abort(), Math.max(0, until - now()));
-    a.grace.unref();
+    a.grace.unref?.();
   };
 
   const readLine = (a: Active, line: string): void => {
@@ -242,19 +244,26 @@ export function createSigninService(deps: SigninDeps): SigninService {
     if (a.phase === "waiting-browser" && a.authorizeUrl !== undefined && !a.opened) {
       const url = a.authorizeUrl;
       a.opened = true;
-      // The opener settles late: only the attempt still owning this run may repaint it.
+      a.opening = true;
+      // The opener owns the first `awaiting_browser`: later phases must not publish it early, and a
+      // settlement may repaint only the attempt that still owns this run in an awaiting phase.
+      const settled = (repaint: () => void): void => {
+        a.opening = false;
+        if (!owns(a) || a.phase === undefined || statusFor(a.phase) !== "awaiting_browser") return;
+        repaint();
+      };
       void openUrl(url).then(
-        () => {
-          if (owns(a)) publishUpdate(a, "awaiting_browser");
-        },
-        () => {
-          if (!owns(a)) return;
-          a.reason = "BROWSER_OPEN_FAILED";
-          publishUpdate(a, "awaiting_browser");
-        },
+        () => settled(() => publishUpdate(a, "awaiting_browser")),
+        () =>
+          settled(() => {
+            a.reason = "BROWSER_OPEN_FAILED";
+            publishUpdate(a, "awaiting_browser");
+          }),
       );
       return;
     }
+    // While the opener is pending, exchanging/committing must not publish `awaiting_browser`.
+    if (a.opening) return;
     publishUpdate(a, statusFor(a.phase));
   };
 
@@ -385,14 +394,12 @@ export function createSigninService(deps: SigninDeps): SigninService {
       a.signal.abort();
       return;
     }
-    void writeFrame(a.child, `cancel ${a.dshId}\n`).then(
-      () => {
-        if (active === a) arm(a);
-      },
-      () => {
-        if (active === a) a.signal.abort();
-      },
-    );
+    // The grace starts with the command, not with the pipe: a stalled write cannot disable it.
+    arm(a);
+    void writeFrame(a.child, `cancel ${a.dshId}\n`).catch(() => {
+      // The write may have failed because the attempt already moved on; never kill that verdict.
+      if (owns(a) && !a.committing) a.signal.abort();
+    });
   };
 
   const cancel = (attemptId: string): SigninCancel => {
@@ -422,6 +429,7 @@ export function createSigninService(deps: SigninDeps): SigninService {
         cancelled: false,
         committing: false,
         opened: false,
+        opening: false,
         buffer: "",
       };
       active = a;
