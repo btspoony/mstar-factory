@@ -1756,15 +1756,19 @@ describe("materializeConsoleProfile", () => {
   /** A settlement observed from launch: the value or the rejection, never an unhandled rejection. */
   type Observed<T> = { readonly ok: true; readonly value: T } | { readonly ok: false; readonly error: unknown };
 
-  /** The child materializer as the guard launches it, with an explicit token for a collision case. */
-  const runChild = (home: string, owner: string): { readonly status: number | null; readonly stderr: string } => {
+  /** The child materializer as the guard launches it, with an explicit token and pin for edge cases. */
+  const runChild = (
+    home: string,
+    owner: string,
+    pin: string = DSH_PIN.version,
+  ): { readonly status: number | null; readonly stderr: string } => {
     const identity = homeIdentity(home);
     const result = spawnSync(
       process.execPath,
       [
         fileURLToPath(new URL("./materialize-console.mjs", import.meta.url)),
         fileURLToPath(new URL("./profiles", import.meta.url)),
-        DSH_PIN.version,
+        pin,
         String(identity.dev),
         String(identity.ino),
         identity.path,
@@ -1952,6 +1956,45 @@ describe("materializeConsoleProfile", () => {
     expect(existsSync(join(home, ".guard-materialize.lock"))).toBe(false);
   });
 
+  /** The console fixtures as they ship in this tree. */
+  const signinFixture = (name: string): string =>
+    readFileSync(fileURLToPath(new URL(`./profiles/factory-console-signin/${name}`, import.meta.url)), "utf8");
+
+  /** The generated package form: the fixture document with the given pin in `engines.dsh`. */
+  const pinnedSigninPackage = (fixture: string, pin: string = DSH_PIN.version): string => {
+    const document = JSON.parse(fixture) as { engines: Record<string, unknown> };
+    document.engines = { ...document.engines, dsh: pin };
+    return `${JSON.stringify(document, null, 2)}\n`;
+  };
+
+  /** The no-op plug-in P15 replaced, exactly as the previous factory release materialized it. */
+  const PREVIOUS_SIGNIN_INDEX = [
+    "// Minimal local fixture plug-in: it proves the console profile admits its fifth row and nothing else.",
+    "// It imports no dsh package and runs no sign-in behaviour (A-27's protocol is out of this plan).",
+    'export const name = "@mstar-factory/dsh-console-signin";',
+    "",
+    "export function apply() {}",
+    "",
+  ].join("\n");
+  /** The previous release's fixture document, before the pin was substituted into it. */
+  const PREVIOUS_SIGNIN_RAW_PACKAGE = `${JSON.stringify({
+    name: "@mstar-factory/dsh-console-signin",
+    version: "0.0.0",
+    private: true,
+    type: "module",
+    main: "index.js",
+    engines: { dsh: "${DSH_PIN.version}" },
+  }, null, 2)}\n`;
+  /** The previous release's generated form: its pin is literal, so no re-pin can re-render it. */
+  const PREVIOUS_SIGNIN_PACKAGE = `${JSON.stringify({
+    name: "@mstar-factory/dsh-console-signin",
+    version: "0.0.0",
+    private: true,
+    type: "module",
+    main: "index.js",
+    engines: { dsh: "0.2.3-alpha.3" },
+  }, null, 2)}\n`;
+
   it("writes the pin into the copied fixture engines", async () => {
     const home = join(base, "home");
     mkdirSync(home);
@@ -1977,6 +2020,111 @@ describe("materializeConsoleProfile", () => {
     // Both the lock and this run's temp directory are the child's to remove on an ordinary exit.
     expect(readdirSync(home).filter((name) => name.startsWith(".guard-materialize"))).toEqual([]);
     expect(readdirSync(signin).filter((name) => name.endsWith(".tmp"))).toEqual([]);
+  });
+
+  it("upgrades the factory's previous sign-in fixture on the same home and keeps unrelated state", async () => {
+    const home = join(base, "home");
+    const signin = join(home, "profiles", "factory-console", "signin");
+    const credentials = join(home, ".credentials.yaml");
+    const unrelated = join(home, "unrelated.log");
+    mkdirSync(signin, { recursive: true });
+    writeFileSync(join(signin, "index.js"), PREVIOUS_SIGNIN_INDEX);
+    writeFileSync(join(signin, "package.json"), PREVIOUS_SIGNIN_PACKAGE);
+    writeFileSync(credentials, "version: 1\nrefs: {}\n");
+    writeFileSync(unrelated, "keep\n");
+
+    await materialize(home);
+
+    expect(readFileSync(join(signin, "index.js"), "utf8")).toBe(signinFixture("index.js"));
+    expect(readFileSync(join(signin, "package.json"), "utf8")).toBe(pinnedSigninPackage(signinFixture("package.json")));
+    // The account state and anything the factory does not own survive the upgrade untouched.
+    expect(readFileSync(credentials, "utf8")).toBe("version: 1\nrefs: {}\n");
+    expect(readFileSync(unrelated, "utf8")).toBe("keep\n");
+  });
+
+  it("upgrades a home pinned by an earlier release without re-rendering it with today's pin", () => {
+    const home = join(base, "home");
+    const signin = join(home, "profiles", "factory-console", "signin");
+    mkdirSync(signin, { recursive: true });
+    writeFileSync(join(signin, "index.js"), PREVIOUS_SIGNIN_INDEX);
+    writeFileSync(join(signin, "package.json"), PREVIOUS_SIGNIN_PACKAGE);
+
+    // The next release's pin differs: the document the earlier one wrote must still be recognized.
+    const run = runChild(home, "old-pin", "0.2.3-alpha.4");
+
+    expect(run.status).toBe(0);
+    expect(readFileSync(join(signin, "index.js"), "utf8")).toBe(signinFixture("index.js"));
+    expect(readFileSync(join(signin, "package.json"), "utf8")).toBe(
+      pinnedSigninPackage(signinFixture("package.json"), "0.2.3-alpha.4"),
+    );
+  });
+
+  it("upgrades a home from this release after a re-pin", () => {
+    const home = join(base, "home");
+    const signin = join(home, "profiles", "factory-console", "signin");
+    mkdirSync(signin, { recursive: true });
+    writeFileSync(join(signin, "index.js"), signinFixture("index.js"));
+    // The shipped 0.1.0 document: this release writes its own pin literal into it.
+    writeFileSync(join(signin, "package.json"), pinnedSigninPackage(signinFixture("package.json"), "0.2.3-alpha.3"));
+
+    // A later release's pin must upgrade this home instead of refusing it as unknown content.
+    const run = runChild(home, "bumped-pin", "0.2.3-alpha.4");
+
+    expect(run.status).toBe(0);
+    expect(readFileSync(join(signin, "package.json"), "utf8")).toBe(
+      pinnedSigninPackage(signinFixture("package.json"), "0.2.3-alpha.4"),
+    );
+  });
+
+  it("accepts the previous release's raw unpinned package after an interrupted copy", async () => {
+    const home = join(base, "home");
+    const signin = join(home, "profiles", "factory-console", "signin");
+    mkdirSync(signin, { recursive: true });
+    writeFileSync(join(signin, "index.js"), PREVIOUS_SIGNIN_INDEX);
+    writeFileSync(join(signin, "package.json"), PREVIOUS_SIGNIN_RAW_PACKAGE);
+
+    await materialize(home);
+
+    expect(readFileSync(join(signin, "index.js"), "utf8")).toBe(signinFixture("index.js"));
+    expect(readFileSync(join(signin, "package.json"), "utf8")).toBe(pinnedSigninPackage(signinFixture("package.json")));
+  });
+
+  it("refuses an unproven generated package before it upgrades the sign-in files", async () => {
+    const home = join(base, "home");
+    const signin = join(home, "profiles", "factory-console", "signin");
+    const unknownPackage = PREVIOUS_SIGNIN_PACKAGE.replace("0.2.3-alpha.3", "0.2.3-alpha.9");
+    mkdirSync(signin, { recursive: true });
+    writeFileSync(join(signin, "index.js"), PREVIOUS_SIGNIN_INDEX);
+    writeFileSync(join(signin, "package.json"), unknownPackage);
+
+    await expect(materialize(home)).rejects.toThrow(/PROFILE_DESTINATION_CONFLICT/);
+
+    // The predecessor decision came first: no file of the sign-in tree was half-upgraded.
+    expect(readFileSync(join(signin, "index.js"), "utf8")).toBe(PREVIOUS_SIGNIN_INDEX);
+    expect(readFileSync(join(signin, "package.json"), "utf8")).toBe(unknownPackage);
+  });
+
+  it("still refuses a sign-in file it cannot prove is the factory's", async () => {
+    const home = join(base, "home");
+    const signin = join(home, "profiles", "factory-console", "signin");
+    mkdirSync(signin, { recursive: true });
+    writeFileSync(join(signin, "index.js"), "export function apply() {}\n");
+
+    await expect(materialize(home)).rejects.toThrow(/PROFILE_DESTINATION_CONFLICT/);
+
+    expect(readFileSync(join(signin, "index.js"), "utf8")).toBe("export function apply() {}\n");
+    expect(existsSync(join(home, ".guard-materialize.lock"))).toBe(false);
+  });
+
+  it("still refuses an unrelated entry inside the sign-in tree", async () => {
+    const home = join(base, "home");
+    const signin = join(home, "profiles", "factory-console", "signin");
+    mkdirSync(signin, { recursive: true });
+    writeFileSync(join(signin, "notes.txt"), "keep\n");
+
+    await expect(materialize(home)).rejects.toThrow(/PROFILE_DESTINATION_CONFLICT/);
+
+    expect(readFileSync(join(signin, "notes.txt"), "utf8")).toBe("keep\n");
   });
 
   it("refuses a destination symlink without writing through it", async () => {
