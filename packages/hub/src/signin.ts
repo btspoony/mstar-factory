@@ -75,17 +75,6 @@ export interface SigninRuntime {
   readonly dshHome: HomeIdentity;
 }
 
-/** The retained read of one in-flight attempt: the in-memory fields, never the raw line buffer. */
-export interface SigninRetained {
-  readonly attemptId: string;
-  readonly dshAttemptId?: string;
-  readonly phase?: string;
-  readonly authorizeUrl?: string;
-  readonly expiresAt?: number;
-  readonly errorCode?: string;
-  readonly reason?: string;
-}
-
 export interface SigninDeps extends SigninRuntime {
   readonly assert?: typeof assertDsh;
   readonly launch?: typeof launchTree;
@@ -96,8 +85,8 @@ export interface SigninDeps extends SigninRuntime {
   /** Test seam: production uses `SIGNIN_CANCEL_GRACE_MS`. */
   readonly cancelGraceMs?: number;
   readonly emit?: (attempt: SigninAttempt) => void;
-  /** Test seam: sees the retained fields after each accepted line; production omits it. */
-  readonly inspect?: (retained: SigninRetained) => void;
+  /** Test seam: sees the retained attempt after each accepted line; production omits it. */
+  readonly inspect?: (retained: Readonly<Record<string, unknown>>) => void;
 }
 
 export type SigninStart =
@@ -162,17 +151,30 @@ function same(left: SigninAttempt | null, right: SigninAttempt): boolean {
   );
 }
 
-/** The audit read of the retained attempt: the fields the service keeps, never the raw line buffer. */
-function retainedOf(a: Active): SigninRetained {
-  return {
-    attemptId: a.attemptId,
-    ...(a.dshId === undefined ? {} : { dshAttemptId: a.dshId }),
-    ...(a.phase === undefined ? {} : { phase: a.phase }),
-    ...(a.authorizeUrl === undefined ? {} : { authorizeUrl: a.authorizeUrl }),
-    ...(a.expiresAt === undefined ? {} : { expiresAt: a.expiresAt }),
-    ...(a.errorCode === undefined ? {} : { errorCode: a.errorCode }),
-    ...(a.reason === undefined ? {} : { reason: a.reason }),
-  };
+/**
+ * Active fields that are handles or transient buffers, never retained attempt data: the abort
+ * controller, the supervised child (audited by its environment and frames), the run's completion
+ * promise, the cancel grace timer, and the raw stdout tail that holds only a split frame.
+ */
+const NON_DATA_FIELDS: Readonly<Record<string, true>> = {
+  signal: true,
+  child: true,
+  done: true,
+  grace: true,
+  buffer: true,
+};
+
+/**
+ * The audit read of the retained attempt: every own enumerable data field of `Active`, so a field
+ * added there reaches the audit without an entry in this helper. Absent optional fields are omitted.
+ */
+export function retainedOf(a: object): Readonly<Record<string, unknown>> {
+  const retained: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(a)) {
+    if (NON_DATA_FIELDS[key] === true || value === undefined) continue;
+    retained[key] = value;
+  }
+  return retained;
 }
 
 /** Writes one LF-terminated trigger frame; a child that already left rejects through its callback. */
@@ -233,6 +235,8 @@ export function createSigninService(deps: SigninDeps): SigninService {
   const badFrame = (a: Active): void => {
     if (a.frame !== undefined) return;
     a.frame = "BAD_FRAME";
+    // The rejected path retains a fixed reason, never line content; the seam still sees the read.
+    inspect?.(retainedOf(a));
     a.signal.abort();
   };
 

@@ -13,10 +13,10 @@ import {
   createSigninService,
   openerCommand,
   platformOpenUrl,
+  retainedOf,
   SIGNIN_DEADLINE_MS,
   type SigninAttempt,
   type SigninDeps,
-  type SigninRetained,
   type SigninService,
 } from "./signin.ts";
 
@@ -869,7 +869,7 @@ function joined(f: Fixture, refusal: "SIGNIN_NOT_ACTIVE" | "SHUTTING_DOWN" = "SI
 
 describe("hub sign-in audit surfaces", () => {
   it("keeps the grant token, the API key and the dsh attempt id off every Hub surface", async () => {
-    const retained: SigninRetained[] = [];
+    const retained: Readonly<Record<string, unknown>>[] = [];
     const f = fixture({ inspect: (state) => retained.push(state) });
     const inherited = process.env["MSTAR_AUDIT_SECRET"];
     process.env["MSTAR_AUDIT_SECRET"] = GRANT;
@@ -888,7 +888,7 @@ describe("hub sign-in audit surfaces", () => {
       await f.watch.until(() => f.events.length === 2);
       // The service's in-memory state, observed while the token-bearing update is still the active
       // attempt: the seam sees the retained fields, not only their terminal projection.
-      expect(retained.some((state) => state.phase === "waiting-browser" && state.dshAttemptId === DSH_ID)).toBe(true);
+      expect(retained.some((state) => state["phase"] === "waiting-browser" && state["dshId"] === DSH_ID)).toBe(true);
       expect(leaked({ retained, current: f.service.current() }, [GRANT, API_KEY, CREDENTIAL])).toEqual([]);
       expect(f.service.current()?.authorizeUrl).toBe(URL);
 
@@ -910,12 +910,18 @@ describe("hub sign-in audit surfaces", () => {
       };
       expect(leaked(surfaces, [GRANT, API_KEY, DSH_ID, CREDENTIAL])).toEqual([]);
       expect(leaked(retained, [GRANT, API_KEY, CREDENTIAL])).toEqual([]);
-      // A new retained field must be added here deliberately, so the audited projection cannot drift.
+      // Every retained data field of `Active` that reaches this flow, exactly: a new field fails
+      // until it is reviewed, and every field above is already inside the needle scan.
       expect([...new Set(retained.flatMap((state) => Object.keys(state)))].sort()).toEqual([
         "attemptId",
         "authorizeUrl",
-        "dshAttemptId",
+        "cancelled",
+        "committing",
+        "dshId",
+        "opened",
+        "opening",
         "phase",
+        "phaseIndex",
       ]);
       // The id and the cancel live on the process channel; the card sees only the Hub's attempt.
       expect(child.frames).toEqual(["start", `cancel ${DSH_ID}`]);
@@ -926,6 +932,49 @@ describe("hub sign-in audit surfaces", () => {
       if (inherited === undefined) delete process.env["MSTAR_AUDIT_SECRET"];
       else process.env["MSTAR_AUDIT_SECRET"] = inherited;
     }
+  });
+
+  it("scans a field that reaches the retained attempt without a projection entry", () => {
+    // The snapshot is derived from the object, so a field `Active` gains is scanned without an
+    // entry anywhere: this is the check that no hand-kept projection can hide one.
+    const retained = retainedOf({
+      attemptId: ATTEMPT,
+      phase: "waiting-browser",
+      dshId: DSH_ID,
+      opened: false,
+      signal: new AbortController(),
+      child: {},
+      done: Promise.resolve(),
+      grace: {},
+      buffer: "half a frame",
+      accessToken: GRANT,
+    });
+
+    expect(Object.keys(retained).sort()).toEqual(["accessToken", "attemptId", "dshId", "opened", "phase"]);
+    expect(leaked(retained, [GRANT, API_KEY, CREDENTIAL])).toEqual([GRANT]);
+  });
+
+  it("observes the retained reason a rejected frame leaves", async () => {
+    const retained: Readonly<Record<string, unknown>>[] = [];
+    const f = fixture({ inspect: (state) => retained.push(state) });
+    f.service.start(ATTEMPT);
+    await f.watch.until(() => f.scripts.length === 1);
+    f.scripts[0]!.push("not a frame");
+    expect(await terminal(f)).toEqual({ attemptId: ATTEMPT, status: "failed", reason: "BAD_FRAME" });
+
+    // The rejection path is part of the retained state: its fixed reason is in the snapshot, and the
+    // exact key set fails on any field that path gains without review.
+    expect(Object.keys(retained.at(-1) ?? {}).sort()).toEqual([
+      "attemptId",
+      "cancelled",
+      "committing",
+      "frame",
+      "opened",
+      "opening",
+      "phaseIndex",
+    ]);
+    expect(retained.at(-1)?.["frame"]).toBe("BAD_FRAME");
+    expect(leaked(retained, [GRANT, API_KEY, CREDENTIAL])).toEqual([]);
   });
 
   it("opens no credential store on start, cancel, deadline or an assertion failure", async () => {
