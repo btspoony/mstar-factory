@@ -642,6 +642,128 @@ describe("createSigninCard", () => {
       await reconciling;
       expect(h.card.state()).toEqual({ status: "succeeded", attemptId: "a-7" });
     });
+
+    it("a fenced snapshot still releases the terminal buffered during its request", async () => {
+      const h = harness();
+      const started = h.card.start();
+      const id = h.attemptIdOf("signin_start");
+      const reconciling = h.card.reconcile();
+      // The Hub accepted the start and settled it while the pre-POST snapshot
+      // was still in flight.
+      h.card.onFrame({ type: "signin.attempt", attemptId: id, status: "succeeded" });
+      h.settle("signin_status", { available: true, attempt: null }); // fenced
+      await reconciling;
+      expect(h.card.state()).toEqual({ status: "succeeded", attemptId: id });
+
+      // The delayed valid reply cannot undo the terminal, and the deferred
+      // status query being unavailable leaves no second event to rely on.
+      h.settle("signin_start", startedOk(id));
+      await started;
+      expect(h.card.state()).toEqual({ status: "succeeded", attemptId: id });
+      h.pending
+        .splice(0, 1)[0]!
+        .reject({ code: "HUB_UNREACHABLE", message: "status unavailable" });
+      await Promise.resolve();
+      expect(h.card.state()).toEqual({ status: "succeeded", attemptId: id });
+      expect(canRetry(h.card.state())).toBe(true);
+    });
+
+    it("a restore overlapping a pending start leaves busy adoption its terminal", async () => {
+      const h = harness();
+      const started = h.card.start();
+      h.attemptIdOf("signin_start");
+      const reconciling = h.card.reconcile();
+      // Another attempt's frames arrive while the snapshot is in flight.
+      h.card.onFrame({
+        type: "signin.attempt",
+        attemptId: "x-1",
+        status: "awaiting_browser",
+        authorizeUrl: URL,
+      });
+      h.card.onFrame({ type: "signin.attempt", attemptId: "x-1", status: "succeeded" });
+      h.settle("signin_status", { available: true, attempt: null }); // fenced
+      await reconciling;
+
+      // The busy reply names X; the terminal buffered during the restore must
+      // reconcile that adoption, not be lost with the snapshot.
+      h.settle("signin_start", {
+        started: false,
+        attempt: { attemptId: "x-1", status: "awaiting_browser", authorizeUrl: URL },
+      });
+      await started;
+      expect(h.card.state()).toEqual({ status: "succeeded", attemptId: "x-1" });
+    });
+  });
+
+  describe("overlapping starts", () => {
+    const URL = "https://accounts.example.com/authorize?x=1";
+
+    it("a superseded start never consumes the next start's Cancel", async () => {
+      const h = harness();
+      const first = h.card.start();
+      const firstId = h.attemptIdOf("signin_start");
+      // The stream settles A while A's invoke is still outstanding, which
+      // enables a retry before the stale reply lands.
+      h.card.onFrame({ type: "signin.attempt", attemptId: firstId, status: "succeeded" });
+
+      const second = h.card.start();
+      const secondId = h.attemptIdOf("signin_start");
+      expect(secondId).not.toBe(firstId);
+      await h.card.cancel();
+      expect(h.pending.map((call) => call.command)).toEqual(["signin_start", "signin_start"]);
+
+      // A's delayed reply must neither send Cancel for B nor disturb B.
+      h.settle("signin_start", startedOk(firstId));
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(
+        h.calls.map((call) => call.command),
+        "a stale settlement cancels nothing",
+      ).toEqual(["signin_start", "signin_start"]);
+      expect(h.card.state()).toEqual({ status: "starting", attemptId: secondId });
+      await first;
+
+      // B's queued Cancel belongs to B: it is consumed by B's own reply and
+      // targets the attempt the Hub adopted.
+      h.settle("signin_start", {
+        started: false,
+        attempt: { attemptId: "busy-c", status: "awaiting_browser", authorizeUrl: URL },
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(h.calls.filter((call) => call.command === "signin_cancel")).toEqual([
+        { command: "signin_cancel", args: { attemptId: "busy-c" } },
+      ]);
+      h.settle("signin_cancel", { attemptId: "busy-c", status: "cancelled" });
+      await second;
+      expect(h.card.state()).toEqual({ status: "cancelled", attemptId: "busy-c" });
+    });
+
+    it("a repeated Cancel during the cancel transport does not leak into the next start", async () => {
+      const h = harness();
+      const started = h.card.start();
+      const id = h.attemptIdOf("signin_start");
+      await h.card.cancel();
+      h.settle("signin_start", startedOk(id));
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(h.attemptIdOf("signin_cancel")).toBe(id);
+
+      // A second click while that cancel is in flight must not queue an intent
+      // for the next start.
+      await h.card.cancel();
+      expect(h.calls.filter((call) => call.command === "signin_cancel")).toHaveLength(1);
+      h.settle("signin_cancel", { attemptId: id, status: "cancelled" });
+      await started;
+      h.card.onFrame({ type: "signin.attempt", attemptId: id, status: "cancelled" });
+
+      const next = h.card.start();
+      const nextId = h.attemptIdOf("signin_start");
+      h.settle("signin_start", startedOk(nextId));
+      await next;
+      expect(h.calls.filter((call) => call.command === "signin_cancel")).toHaveLength(1);
+      expect(h.card.state()).toEqual({ status: "starting", attemptId: nextId });
+    });
   });
 
   describe("fixture journeys", () => {
@@ -911,11 +1033,37 @@ describe("page lifecycle", () => {
     addEventListener(type: "pagehide" | "beforeunload", listener: () => void): void;
   }
 
+  interface PageOptions {
+    /** Held until the test lets the native subscribe return. */
+    readonly subscribeGate?: Promise<void>;
+    /** Held until the test lets the restore snapshot answer. */
+    readonly statusGate?: Promise<void>;
+  }
+
+  function deferred<T>() {
+    let resolve!: (value: T) => void;
+    const promise = new Promise<T>((done) => {
+      resolve = done;
+    });
+    return { promise, resolve };
+  }
+
+  async function until(check: () => boolean): Promise<void> {
+    for (let attempt = 0; attempt < 200; attempt += 1) {
+      if (check()) return;
+      await Promise.resolve();
+    }
+    throw new Error("the expected state never arrived");
+  }
+
   // The page exactly as `main.ts` wires it: one card and one refresh flow, both
   // on the same IPC surface, every summary frame feeding the card first and the
   // flow second, the card's liveness read from the flow, and the navigation
   // hooks registered through the page's own `onLeave`.
-  function pageHarness(snapshot: { available: boolean; attempt: unknown }) {
+  function pageHarness(
+    snapshot: { available: boolean; attempt: unknown },
+    options: PageOptions = {},
+  ) {
     const calls: PageCall[] = [];
     const renders: SigninState[] = [];
     const listeners = new Map<string, Array<() => void>>();
@@ -931,6 +1079,7 @@ describe("page lifecycle", () => {
       invoke: async (command, args) => {
         calls.push({ command, args });
         if (command !== "signin_status") throw new Error(`unexpected sign-in command: ${command}`);
+        await options.statusGate;
         return snapshot;
       },
       render: (state) => renders.push(state),
@@ -945,6 +1094,7 @@ describe("page lifecycle", () => {
           case "ping_hub":
             return { origin: "127.0.0.1:4270", latencyMs: 1 };
           case "subscribe_hub_events":
+            await options.subscribeGate;
             return 1;
           case "unsubscribe_hub_events":
             return null;
@@ -1021,6 +1171,47 @@ describe("page lifecycle", () => {
       expect(serialized).not.toContain(URL);
       expect(serialized).not.toContain(BEARER);
       expect(serialized).not.toContain("authorizeUrl");
+    }));
+
+  it("overlapping refreshes share one ready-socket restore", () =>
+    withEpoch(async () => {
+      const subscribeGate = deferred<void>();
+      const statusGate = deferred<void>();
+      const h = pageHarness(
+        {
+          available: true,
+          attempt: { attemptId: "a-7", status: "awaiting_browser", authorizeUrl: URL },
+        },
+        { subscribeGate: subscribeGate.promise, statusGate: statusGate.promise },
+      );
+      const first = h.flow.refresh();
+      while (!h.calls.some((call) => call.command === "subscribe_hub_events")) {
+        await Promise.resolve();
+      }
+      // A refresh clicked while the first is still attaching must wait for the
+      // same readiness, not fetch a snapshot of its own.
+      const second = h.flow.refresh();
+      // Long enough for the second refresh to reach a restore if it were not
+      // waiting for the same attachment.
+      for (let tick = 0; tick < 50; tick += 1) await Promise.resolve();
+      expect(h.calls.filter((call) => call.command === "signin_status")).toHaveLength(0);
+
+      subscribeGate.resolve();
+      await until(
+        () => h.calls.filter((call) => call.command === "signin_status").length === 1,
+      );
+      // Both refreshes joined the same restore; it is still one snapshot.
+      await Promise.resolve();
+      expect(h.calls.filter((call) => call.command === "signin_status")).toHaveLength(1);
+      statusGate.resolve();
+      await Promise.all([first, second]);
+      expect(h.calls.filter((call) => call.command === "subscribe_hub_events")).toHaveLength(1);
+      expect(h.calls.filter((call) => call.command === "signin_status")).toHaveLength(1);
+      expect(h.card.state()).toEqual({
+        status: "awaiting_browser",
+        attemptId: "a-7",
+        authorizeUrl: URL,
+      });
     }));
 
   it("a live frame reaches the card and the flow, and navigation disposes the page", () =>

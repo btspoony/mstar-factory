@@ -502,6 +502,32 @@ describe("createRefreshFlow", () => {
     expect(h.state().live).toBe(1);
   });
 
+  it("overlapping refreshes share one subscription readiness", async () => {
+    const gate = deferred<void>();
+    const observed: boolean[] = [];
+    const h = harness({
+      subscribeGate: gate.promise,
+      reconcile: async () => {
+        observed.push(h.state().live !== null);
+      },
+    });
+    const first = h.flow.refresh();
+    await h.whenCommand("subscribe_hub_events");
+    // A refresh clicked while the first is still attaching must not read ahead
+    // of the socket it is waiting for.
+    const second = h.flow.refresh();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(observed, "no restore before the attachment").toEqual([]);
+    expect(h.subscribeCount()).toBe(1);
+
+    gate.resolve();
+    await Promise.all([first, second]);
+    expect(h.subscribeCount(), "one socket for overlapping refreshes").toBe(1);
+    expect(observed.length).toBeGreaterThanOrEqual(1);
+    expect(observed.every(Boolean), "every restore ran against the ready socket").toBe(true);
+  });
+
   it("never reconciles while the token is unconfigured, unreadable or the Hub is unreachable", async () => {
     let calls = 0;
     const reconcile = async () => {

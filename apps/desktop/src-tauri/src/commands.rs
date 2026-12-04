@@ -901,6 +901,36 @@ pub async fn cancel_recorded(record: &SigninAttemptCell, token: Option<String>) 
     .await;
 }
 
+/// Waits for a subscription's readiness signal within `timeout`. A ready socket
+/// keeps the generation; a failed, dropped or timed-out handshake retires it and
+/// refuses the command, so the webview can never take its restore snapshot for a
+/// stream that did not attach.
+async fn await_subscription_ready(
+    registry: &SubscriptionRegistry,
+    label: &str,
+    generation: u64,
+    timeout: Duration,
+    ready: tokio::sync::oneshot::Receiver<()>,
+) -> Result<(), ShellError> {
+    match tokio::time::timeout(timeout, ready).await {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(_)) => {
+            registry.remove_if(label, generation);
+            Err(ShellError::new(
+                "HUB_UNREACHABLE",
+                "the subscription ended before its socket was ready",
+            ))
+        }
+        Err(_) => {
+            registry.remove_if(label, generation);
+            Err(ShellError::new(
+                "HUB_UNREACHABLE",
+                "the subscription socket did not become ready in time",
+            ))
+        }
+    }
+}
+
 /// One socket per webview window, owned by the managed registry: a new call
 /// replaces the window's prior task, the `Destroyed` listener installed at
 /// setup or a generation-scoped `unsubscribe_hub_events` aborts it, and a failed
@@ -965,13 +995,11 @@ pub async fn subscribe_hub_events(
     if registry.attach(&label, generation, task) {
         let _ = start.send(());
     }
-    // The generation is handed to the webview only once the socket is attached —
-    // or once the attempt ended without one (a failed connect reports
-    // `hub.disconnected` and the page's next refresh retries). Waiting here
-    // closes the gap where a restore snapshot could outlive the stream that was
-    // meant to deliver its terminal; the connect is already bounded by the
-    // transport timeout.
-    let _ = tokio::time::timeout(hub::CONNECT_TIMEOUT, ready_rx).await;
+    // The generation is handed to the webview only once the socket is attached.
+    // A failed, dropped or timed-out handshake retires this generation and fails
+    // instead, so the page never treats a streaming gap as a complete handoff
+    // and its next refresh retries with a fresh generation.
+    await_subscription_ready(&registry, &label, generation, hub::CONNECT_TIMEOUT, ready_rx).await?;
     Ok(generation)
 }
 
@@ -1964,7 +1992,7 @@ mod tests {
         let blocker = {
             let cell = Arc::clone(&cell);
             tokio::spawn(async move {
-        shutdown_within(
+                shutdown_within(
                     &cell,
                     Duration::from_secs(30),
                     move |_attempt_id| async move {
@@ -2144,7 +2172,7 @@ mod tests {
         let admitting = Arc::clone(&cell);
         let started = cell
             .start("attempt-1234", Some("token"), move |_body, _token| {
-        assert!(
+                assert!(
                     admitting.admit_shutdown(),
                     "admission at the request boundary must observe the posting start"
                 );
@@ -2526,5 +2554,74 @@ mod tests {
         let refused = retry.await.unwrap().expect_err("no request after admission");
         assert_eq!(refused.code, "SIGNIN_UNAVAILABLE");
         assert!(!cell.busy(), "nothing is active and nothing was posted");
+    }
+
+    /// A subscription whose socket never attaches is retired and refused: the
+    /// page must not take a restore snapshot for a stream that is not there.
+    #[tokio::test]
+    async fn a_subscription_that_never_becomes_ready_is_retired_and_refused() {
+        use crate::subscriptions::SubscriptionRegistry;
+
+        let registry = SubscriptionRegistry::default();
+        let generation = registry.begin("main", registry.epoch("main")).unwrap();
+        // The task keeps the sender alive but never reports a socket.
+        let (_ready, waiting) = tokio::sync::oneshot::channel::<()>();
+        let refused = await_subscription_ready(
+            &registry,
+            "main",
+            generation,
+            Duration::from_millis(50),
+            waiting,
+        )
+        .await;
+        assert_eq!(refused.unwrap_err().code, "HUB_UNREACHABLE");
+        assert!(registry.get("main").is_none(), "the pending generation is retired");
+    }
+
+    /// A handshake that ended without a socket (failed connect, refused attach,
+    /// teardown) is refused and retired the same way.
+    #[tokio::test]
+    async fn a_subscription_that_dies_before_ready_is_retired_and_refused() {
+        use crate::subscriptions::SubscriptionRegistry;
+
+        let registry = SubscriptionRegistry::default();
+        let generation = registry.begin("main", registry.epoch("main")).unwrap();
+        let (ready, waiting) = tokio::sync::oneshot::channel::<()>();
+        drop(ready);
+        let refused = await_subscription_ready(
+            &registry,
+            "main",
+            generation,
+            Duration::from_millis(50),
+            waiting,
+        )
+        .await;
+        assert_eq!(refused.unwrap_err().code, "HUB_UNREACHABLE");
+        assert!(registry.get("main").is_none());
+    }
+
+    /// A ready socket keeps its generation.
+    #[tokio::test]
+    async fn a_ready_subscription_keeps_its_generation() {
+        use crate::subscriptions::{Phase, SubscriptionRegistry};
+
+        let registry = SubscriptionRegistry::default();
+        let generation = registry.begin("main", registry.epoch("main")).unwrap();
+        assert!(registry.install("main", generation));
+        let (ready, waiting) = tokio::sync::oneshot::channel::<()>();
+        ready.send(()).unwrap();
+        await_subscription_ready(
+            &registry,
+            "main",
+            generation,
+            Duration::from_millis(50),
+            waiting,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            registry.get("main").map(|active| active.phase),
+            Some(Phase::Live)
+        );
     }
 }

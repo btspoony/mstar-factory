@@ -250,6 +250,8 @@ export function createRefreshFlow(deps: RefreshFlowDeps): RefreshFlow {
     error: { code: "HUB_UNREACHABLE", message: "no ping yet" },
   };
   let lastEvent: string | null = null;
+  /** The attachment every refresh awaits, or null when none is in flight. */
+  let readiness: Promise<void> | null = null;
 
   const paint = (): void => {
     if (!disposed) deps.showStatus(configured, ping, tokenError, lastEvent);
@@ -268,17 +270,12 @@ export function createRefreshFlow(deps: RefreshFlowDeps): RefreshFlow {
     return invocation;
   };
 
-  const ensureSummarySubscription = async (): Promise<void> => {
-    if (
-      disposed ||
-      live !== null ||
-      pending.size > 0 ||
-      !configured ||
-      tokenError !== null ||
-      !ping.ok
-    ) {
-      return;
-    }
+  /**
+   * One subscribe attempt: the epoch wait plus the invoke, tracked in `pending`
+   * so disposal retires a generation that lands after the page left. The
+   * generation becomes `live` only while no frame ended the stream meanwhile.
+   */
+  const subscribeOnce = async (): Promise<void> => {
     const endsAtStart = ends;
     const channel = deps.openChannel((frame) => {
       if (disposed) return;
@@ -337,6 +334,19 @@ export function createRefreshFlow(deps: RefreshFlowDeps): RefreshFlow {
     // The stream already reported its end while this invoke was settling; a dead
     // generation must not block the next refresh.
     if (ends === endsAtStart) live = generation;
+  };
+
+  const ensureSummarySubscription = async (): Promise<void> => {
+    if (disposed || live !== null || !configured || tokenError !== null || !ping.ok) return;
+    // Every refresh that reaches this point awaits the same attachment: a
+    // second click cannot take a snapshot ahead of the stream it is waiting for,
+    // and a failed handshake is reported as such instead of as a generation.
+    if (readiness === null) {
+      readiness = subscribeOnce().finally(() => {
+        readiness = null;
+      });
+    }
+    await readiness;
   };
 
   const refresh = async (): Promise<void> => {

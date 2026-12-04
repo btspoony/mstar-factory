@@ -157,6 +157,20 @@ export interface SigninCard {
   reconcile(): Promise<void>;
 }
 
+/** One in-flight `signin_start`; it owns the Cancel intent raised for it. */
+interface StartFlight {
+  /** The id this request minted; the card shows it until the reply names one. */
+  readonly attemptId: string;
+  /** The revision captured when the request was sent. */
+  readonly request: number;
+  /** A Cancel clicked while this request had no answer yet. */
+  cancel: boolean;
+  /** The intent was already handed to `signin_cancel`. */
+  sent: boolean;
+  /** The Hub has not named this request's attempt yet. */
+  provisional: boolean;
+}
+
 /**
  * The account card's wiring around the pure reducer. Every mutation — a frame,
  * a command response or a reconciliation — bumps a local revision, and every
@@ -173,11 +187,11 @@ export interface SigninCard {
 export function createSigninCard(deps: SigninCardDeps): SigninCard {
   let state: SigninState = { status: "idle" };
   let revision = 0;
-  /** In-flight `signin_start` requests; foreign events buffer only while > 0. */
-  let startPending = 0;
+  /** One entry per `signin_start` still in flight; each owns its Cancel intent. */
+  const flights: StartFlight[] = [];
   /**
    * The latest `signin.attempt` event per attempt other than the card's, kept
-   * while a start is pending so an authoritative busy adoption reconciles
+   * while a start is unresolved so an authoritative busy adoption reconciles
    * against the named attempt's own latest event instead of the response's
    * possibly stale snapshot — an unrelated attempt's later event can never
    * overwrite it. Buffering is not a mutation: it deliberately does not
@@ -185,22 +199,33 @@ export function createSigninCard(deps: SigninCardDeps): SigninCard {
    * to correct.
    */
   const foreign = new Map<string, SigninEvent>();
-  /** A Cancel clicked before the start's attempt was known. */
-  let cancelIntent = false;
-  /** A snapshot arrived while the start's attempt was still unresolved. */
+  /** A snapshot arrived while a start's attempt was still unresolved. */
   let reconcileDeferred = false;
   /**
    * Events received while a restore snapshot is in flight. They are applied
-   * after the snapshot, so a terminal that lands between the request and the
-   * reply cannot be lost to the stale snapshot (the stream has no replay).
+   * after the snapshot on every live exit, so a terminal that lands between
+   * the request and the reply cannot be lost to a stale snapshot (the stream
+   * has no replay).
    */
   let restoring: SigninEvent[] | null = null;
+  /** The restore a refresh is awaiting; overlapping refreshes share it. */
+  let restoreFlight: Promise<void> | null = null;
+  /** One cancel transport at a time, so a repeat click cannot queue intent. */
+  let cancelInFlight = false;
   // Accessors: onFrame mutates `foreign` while a request is in flight, which
   // the narrowing in start() cannot see.
   const readForeign = (attemptId: string): SigninEvent | undefined => foreign.get(attemptId);
   const clearForeign = (): void => {
     foreign.clear();
   };
+  /** Whether any start is still waiting for the Hub to name its attempt. */
+  const provisional = (): boolean => flights.some((flight) => flight.provisional);
+  /** The unresolved start whose provisional id the card is showing. */
+  const currentFlight = (): StartFlight | undefined =>
+    flights.findLast(
+      (flight) =>
+        flight.provisional && state.status !== "idle" && flight.attemptId === state.attemptId,
+    );
 
   const apply = (next: SigninState): void => {
     if (next === state) return;
@@ -221,7 +246,7 @@ export function createSigninCard(deps: SigninCardDeps): SigninCard {
    */
   const route = (event: SigninEvent): void => {
     if (
-      startPending > 0 &&
+      provisional() &&
       event.type === "signin.attempt" &&
       event.attemptId !== undefined &&
       (state.status === "idle" || event.attemptId !== state.attemptId)
@@ -232,10 +257,10 @@ export function createSigninCard(deps: SigninCardDeps): SigninCard {
     apply(reduceSignin(state, event));
   };
 
-  /** Cancel whatever attempt the card now shows. */
-  const sendCancel = async (): Promise<void> => {
-    if (!deps.isLive() || state.status === "idle") return;
-    const attemptId = state.attemptId;
+  /** Cancel one confirmed attempt; a second transport waits for this one. */
+  const sendCancel = async (attemptId: string): Promise<void> => {
+    if (!deps.isLive() || cancelInFlight) return;
+    cancelInFlight = true;
     // A user action: supersedes every in-flight response, including its own
     // predecessors'.
     revision += 1;
@@ -246,15 +271,21 @@ export function createSigninCard(deps: SigninCardDeps): SigninCard {
       applyAttempt(attempt);
     } catch {
       // The Hub reconciles through the next signin.attempt frame or refresh.
+    } finally {
+      cancelInFlight = false;
     }
   };
 
-  /** Act on a Cancel that arrived while the start's attempt was unknown. */
-  const flushCancel = async (): Promise<void> => {
-    if (!cancelIntent) return;
-    cancelIntent = false;
+  /**
+   * Act on the Cancel intent of one settled request, for the attempt that
+   * request just confirmed or adopted. No other request may consume it.
+   */
+  const flushCancel = async (flight: StartFlight): Promise<void> => {
+    if (!flight.cancel) return;
+    flight.cancel = false;
+    flight.sent = true;
     if (!deps.isLive() || state.status === "idle" || TERMINAL[state.status]) return;
-    await sendCancel();
+    await sendCancel(state.attemptId);
   };
 
   const start = async (): Promise<{ code: string; message: string } | null> => {
@@ -263,15 +294,25 @@ export function createSigninCard(deps: SigninCardDeps): SigninCard {
     // the id it belongs to.
     const attemptId = crypto.randomUUID();
     apply({ status: "starting", attemptId });
-    const request = revision;
+    const flight: StartFlight = {
+      attemptId,
+      request: revision,
+      cancel: false,
+      sent: false,
+      provisional: true,
+    };
+    flights.push(flight);
     clearForeign();
-    startPending += 1;
     try {
       const result = (await deps.invoke("signin_start", { attemptId })) as SigninStartResult;
-      // Any intervening event or user action supersedes this response; a
-      // queued Cancel still acts on the attempt the card shows now.
-      if (!deps.isLive() || revision !== request) {
-        await flushCancel();
+      if (!deps.isLive()) {
+        flight.cancel = false;
+        return null;
+      }
+      if (revision !== flight.request) {
+        // A newer attempt superseded this request: its intent dies with it, so
+        // it can neither cancel the card's attempt nor another start's intent.
+        flight.cancel = false;
         return null;
       }
       if (result.started) {
@@ -288,25 +329,25 @@ export function createSigninCard(deps: SigninCardDeps): SigninCard {
         apply(buffered !== undefined ? reduceSignin(adopted, buffered) : adopted);
         clearForeign();
       }
-      // The Hub now owns a real attempt: a Cancel clicked before the reply
-      // targets that id, never the provisional one.
-      await flushCancel();
+      // The Hub now owns a real attempt: this request's Cancel targets that id,
+      // never the provisional one.
+      flight.provisional = false;
+      await flushCancel(flight);
       return null;
     } catch (error) {
-      if (!deps.isLive() || revision !== request) {
-        await flushCancel();
-        return null;
-      }
+      flight.cancel = false;
+      if (!deps.isLive() || revision !== flight.request) return null;
       // The request proved nothing was created: there is nothing to cancel.
-      cancelIntent = false;
       apply({ status: "idle" });
       return toShellError(error);
     } finally {
-      startPending -= 1;
-      if (startPending === 0 && reconcileDeferred) {
+      flight.provisional = false;
+      const index = flights.indexOf(flight);
+      if (index >= 0) flights.splice(index, 1);
+      if (!provisional() && reconcileDeferred) {
         reconcileDeferred = false;
-        // A snapshot fenced by this start is retried once it settles, without
-        // holding the refresh's environment probe behind the start.
+        // A snapshot fenced by the starts is retried once they settle, without
+        // holding the refresh's environment probe behind them.
         void reconcile();
       }
     }
@@ -314,33 +355,29 @@ export function createSigninCard(deps: SigninCardDeps): SigninCard {
 
   const cancel = async (): Promise<void> => {
     if (!deps.isLive() || state.status === "idle") return;
-    if (startPending > 0) {
-      // The Hub may not own the provisional id yet; cancelling it would be
-      // refused and would supersede the reply that names the real attempt.
-      if (!TERMINAL[state.status]) cancelIntent = true;
+    const flight = currentFlight();
+    if (flight !== undefined) {
+      // The Hub may not own the provisional id yet: keep the intent with this
+      // request; only its settlement may dispatch it.
+      if (!TERMINAL[state.status] && !flight.cancel && !flight.sent) flight.cancel = true;
       return;
     }
-    await sendCancel();
+    // Already cancelling, or this attempt's cancel is in flight: a repeat click
+    // is a no-op, never intent for the next start.
+    if (state.status === "cancelling" || cancelInFlight) return;
+    await sendCancel(state.attemptId);
   };
 
-  const reconcile = async (): Promise<void> => {
-    if (!deps.isLive() || restoring !== null) return;
+  const runReconcile = async (): Promise<void> => {
     const snapshot = revision;
     const buffer: SigninEvent[] = [];
     restoring = buffer;
-    let flushed = false;
-    const flush = (): void => {
-      if (flushed) return;
-      flushed = true;
-      if (!deps.isLive()) return;
-      for (const event of buffer) route(event);
-    };
     try {
       const { attempt } = (await deps.invoke("signin_status")) as SigninStatusResult;
       // An intervening event or user action supersedes the snapshot.
       if (!deps.isLive() || revision !== snapshot) return;
-      const provisional = state.status === "idle" ? null : state.attemptId;
-      if (startPending > 0 && (attempt === null || attempt.attemptId !== provisional)) {
+      const provisionalId = state.status === "idle" ? null : state.attemptId;
+      if (provisional() && (attempt === null || attempt.attemptId !== provisionalId)) {
         // The snapshot may predate the POST; only the start's own reply names
         // the attempt it created or adopted. Fence it and retry on settlement.
         reconcileDeferred = true;
@@ -359,15 +396,30 @@ export function createSigninCard(deps: SigninCardDeps): SigninCard {
         next = attemptState(attempt);
       }
       apply(next);
-      // A frame received after the request is newer than the snapshot.
-      flush();
     } catch {
-      // No Hub yet: the card keeps its current copy, but the frames that
-      // arrived during the request are live evidence and still apply.
-      flush();
+      // No Hub yet: the card keeps its current copy.
     } finally {
+      // Live evidence received during the request applies whether the snapshot
+      // was accepted, fenced or superseded — and through the normal routing, so
+      // an overlapping start still gets its foreign-event buffer. Only a
+      // disposed page drops it.
+      if (deps.isLive()) {
+        for (const event of buffer) route(event);
+      }
       if (restoring === buffer) restoring = null;
     }
+  };
+
+  const reconcile = (): Promise<void> => {
+    if (!deps.isLive()) return Promise.resolve();
+    // Overlapping refreshes share one restore: the socket was attached once,
+    // and the snapshot must be taken once on top of it.
+    if (restoreFlight === null) {
+      restoreFlight = runReconcile().finally(() => {
+        restoreFlight = null;
+      });
+    }
+    return restoreFlight;
   };
 
   const onFrame = (event: SigninEvent): void => {
