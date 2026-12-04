@@ -7,12 +7,14 @@ import {
   type HubEventFrame,
   type ProbePanel,
   type ProbeRow,
+  type ShellError,
 } from "./status.ts";
 import {
   canRetry,
   createSigninCard,
   reconcileShellError,
   signinCopy,
+  type HintError,
   type SigninState,
 } from "./signin.ts";
 
@@ -45,11 +47,11 @@ function renderPanel(panel: ProbePanel): void {
   errorLine.hidden = panel.error === null;
 }
 
-/** The background shell error the card renders; it outlives frames. */
-let shellError: { code: string; message: string } | null = null;
+/** The background shell error the card renders, tagged with what raised it. */
+let shellError: HintError | null = null;
 
 function renderSignin(state: SigninState): void {
-  const copy = signinCopy(state, shellError);
+  const copy = signinCopy(state, shellError?.error ?? null);
   signinStatusLine.textContent = copy.statusText;
   signinPrimaryButton.textContent = copy.primaryLabel;
   signinPrimaryButton.disabled = !canRetry(state);
@@ -67,25 +69,29 @@ const card = createSigninCard({
   invoke: (command, args) => invoke(command, args),
   render: renderSignin,
   isLive: () => !flow.state().disposed,
-  onShellError: showShellError,
+  onShellError: (error, origin) => showShellError(origin)(error),
 });
 
-/** One owner: store the error and repaint through `renderSignin`. */
-function showShellError(error: { code: string; message: string } | null): void {
-  if (error === null || flow.state().disposed) return;
-  shellError = error;
-  renderSignin(card.state());
+/** One owner: store the error with its origin and repaint through `renderSignin`. */
+function showShellError(origin: HintError["origin"]) {
+  return (error: ShellError | null): void => {
+    if (error === null || flow.state().disposed) return;
+    shellError = { error, origin };
+    renderSignin(card.state());
+  };
 }
+
+const showActionError = showShellError("action");
 
 signinPrimaryButton.addEventListener("click", () => {
   // An explicit action clears the previous error; the result replaces it.
   shellError = null;
-  void card.start().then(showShellError);
+  void card.start().then(showActionError);
 });
 
 signinCancelButton.addEventListener("click", () => {
   shellError = null;
-  void card.cancel().then(showShellError);
+  void card.cancel().then(showActionError);
 });
 
 const flow = createRefreshFlow({

@@ -2,6 +2,7 @@
 //! helpers. `commands` keeps the thin `tauri::command` entry points; everything a
 //! close, a retry or a page restore reasons about lives here.
 
+use std::collections::HashSet;
 use std::future::Future;
 use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
@@ -41,10 +42,33 @@ struct SigninState {
     /// Kept outside `PendingStart`: a shutdown timeout clears the marker, but a
     /// late answer must still know that the request was posted.
     posted: Option<String>,
+    /// Bumped on every ownership mutation: a read captured at an older revision
+    /// must not publish its answer over a newer record.
+    revision: u64,
+    /// True while one start/adoption is unresolved. Only then may streamed
+    /// terminals become evidence for its reply.
+    window_open: bool,
+    /// Terminal ids the stream reported during that window, so a reply that
+    /// names one of them records a non-live attempt. Cleared when the window
+    /// settles, so unrelated attempts can never evict the evidence.
+    terminated: HashSet<String>,
+}
+
+/// Records one ownership mutation so an in-flight observation is fenced.
+fn touch(state: &mut SigninState) {
+    state.revision = state.revision.wrapping_add(1);
+}
+
+/// Ends the unresolved window: its evidence must not reach a later start.
+fn end_window(state: &mut SigninState) {
+    state.window_open = false;
+    state.terminated.clear();
 }
 
 enum Attempt {
-    Recorded(String),
+    /// The last confirmed attempt: its id, and whether its phase still waits on
+    /// the Hub. A terminal phase is not work a close must cancel.
+    Recorded { attempt_id: String, live: bool },
     /// A shutdown flight owns the confirmed attempt.
     Cancelling,
 }
@@ -80,6 +104,12 @@ impl SigninAttemptCell {
         if state.completed {
             return false;
         }
+        // A completed sign-in or a page cancel the Hub already settled is not
+        // work: only a live recorded attempt may hold the close open.
+        if matches!(&state.attempt, Some(Attempt::Recorded { live: false, .. })) {
+            state.attempt = None;
+            touch(&mut state);
+        }
         state.attempt.is_some()
             || state
                 .pending
@@ -103,6 +133,7 @@ impl SigninAttemptCell {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         if state.pending.as_ref().is_some_and(|pending| pending.attempt_id == attempt_id) {
             state.pending = None;
+            touch(&mut state);
         }
     }
 
@@ -116,14 +147,24 @@ impl SigninAttemptCell {
             reconcile: true,
         });
         state.posted = None;
+        end_window(&mut state);
+        touch(&mut state);
     }
 
     /// The attempt the Hub named becomes the confirmed one and the slot is clear.
-    fn record_attempt(&self, attempt_id: &str) {
+    fn record_attempt(&self, attempt_id: &str, status: Option<&str>) {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        state.attempt = Some(Attempt::Recorded(attempt_id.to_string()));
+        // A reply without a phase cannot be proven terminal, so it stays owned;
+        // a terminal the stream already reported for this id settles it first.
+        let terminated = state.terminated.contains(attempt_id);
+        state.attempt = Some(Attempt::Recorded {
+            attempt_id: attempt_id.to_string(),
+            live: !terminated && status.is_none_or(live_status),
+        });
         state.pending = None;
         state.posted = None;
+        end_window(&mut state);
+        touch(&mut state);
     }
 
     /// The admitted start's transition to an actual request, in one critical
@@ -135,8 +176,11 @@ impl SigninAttemptCell {
             if state.pending.as_ref().is_some_and(|pending| pending.attempt_id == attempt_id) {
                 state.pending = None;
             }
-            // No request was built: nothing about this start can be posted.
+            // No request was built: nothing about this start can be posted, and
+            // the window it opened has no reply left to settle.
             state.posted = None;
+            end_window(&mut state);
+            touch(&mut state);
             return Err(shutdown_refused());
         }
         state.pending = Some(PendingStart {
@@ -145,6 +189,7 @@ impl SigninAttemptCell {
             reconcile: false,
         });
         state.posted = Some(attempt_id.to_string());
+        touch(&mut state);
         Ok(())
     }
 
@@ -160,7 +205,8 @@ impl SigninAttemptCell {
                     .get("attemptId")
                     .and_then(serde_json::Value::as_str)
                     .unwrap_or(requested);
-                self.record_attempt(attempt_id);
+                let status = started.attempt.get("status").and_then(serde_json::Value::as_str);
+                self.record_attempt(attempt_id, status);
             }
             Err(error) if self.start_proved_nothing(requested, error) => {
                 let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
@@ -168,6 +214,8 @@ impl SigninAttemptCell {
                     state.pending = None;
                 }
                 state.posted = None;
+                end_window(&mut state);
+                touch(&mut state);
             }
             Err(_) => self.keep_ambiguous(requested),
         }
@@ -199,16 +247,20 @@ impl SigninAttemptCell {
     fn begin_cancel(&self) -> Option<Shutdown> {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         let confirmed = match state.attempt.take() {
-            Some(Attempt::Recorded(attempt_id)) => Some(attempt_id),
-            // The flight slot is free here, so a stale marker belongs to no live
-            // flight: drop it rather than leaving the cell un-exitable.
-            Some(Attempt::Cancelling) | None => None,
+            Some(Attempt::Recorded { attempt_id, live: true }) => Some(attempt_id),
+            // A terminal phase and a stale marker belong to no live flight:
+            // drop them rather than leaving the cell un-exitable.
+            Some(Attempt::Recorded { live: false, .. })
+            | Some(Attempt::Cancelling)
+            | None => None,
         };
         let ambiguous = state
             .pending
             .take()
             .filter(|pending| pending.posting || pending.reconcile)
             .map(|pending| pending.attempt_id);
+        end_window(&mut state);
+        touch(&mut state);
         if confirmed.is_none() && ambiguous.is_none() {
             return None;
         }
@@ -223,6 +275,114 @@ impl SigninAttemptCell {
         state.completed = true;
         state.attempt = None;
         state.pending = None;
+        end_window(&mut state);
+        touch(&mut state);
+    }
+
+    /// The record's ownership revision: a read captured at this revision may
+    /// publish its answer only while the record is unchanged.
+    pub fn observation(&self) -> u64 {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner).revision
+    }
+
+    /// Ends the record when the page's restore read proves the attempt terminal
+    /// (or gone), and keeps it live when the Hub still shows the same attempt.
+    /// An answer captured at an older revision is stale and changes nothing.
+    pub fn observe_status(&self, snapshot: &serde_json::Value, observed_at: u64) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if state.revision != observed_at {
+            return;
+        }
+        let recorded = match &state.attempt {
+            Some(Attempt::Recorded { attempt_id, .. }) => Some(attempt_id.clone()),
+            _ => None,
+        };
+        let Some(recorded) = recorded else {
+            return;
+        };
+        let live = snapshot
+            .get("attempt")
+            .filter(|attempt| !attempt.is_null())
+            .filter(|attempt| {
+                attempt.get("attemptId").and_then(serde_json::Value::as_str)
+                    == Some(recorded.as_str())
+            })
+            .and_then(|attempt| attempt.get("status").and_then(serde_json::Value::as_str))
+            .is_some_and(live_status);
+        state.attempt = live.then_some(Attempt::Recorded {
+            attempt_id: recorded,
+            live: true,
+        });
+        touch(&mut state);
+    }
+
+    /// Ends the record when the page's cancel settled this attempt; a cancel the
+    /// Hub still reports as `cancelling` keeps it owned for the shutdown.
+    pub fn observe_cancel(&self, attempt_id: &str, answer: Option<&serde_json::Value>) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let recorded = match &state.attempt {
+            Some(Attempt::Recorded { attempt_id, .. }) => Some(attempt_id.clone()),
+            _ => None,
+        };
+        if recorded.as_deref() != Some(attempt_id) {
+            return;
+        }
+        // Only an authoritative answer settles the record: a terminal phase, or
+        // the Hub's own 409 (no active attempt). `cancelling` and unreadable
+        // answers keep it owned.
+        let terminal = match answer {
+            None => true,
+            Some(attempt) => matches!(
+                attempt.get("status").and_then(serde_json::Value::as_str),
+                Some("succeeded" | "cancelled" | "expired" | "failed")
+            ),
+        };
+        if terminal {
+            state.attempt = None;
+            touch(&mut state);
+        }
+    }
+
+    /// Opens the evidence window for one unresolved start/adoption: a new window
+    /// starts with no evidence.
+    fn open_window(&self) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.window_open = true;
+        state.terminated.clear();
+    }
+
+    /// Applies one streamed frame: a terminal `signin.attempt` for the recorded
+    /// attempt ends its ownership before the webview sees it, so a close after a
+    /// purely streamed terminal does not cancel it again. No await, and the lock
+    /// is released before the frame is handed on.
+    pub fn observe_event(&self, event: &serde_json::Value) {
+        if event.get("type").and_then(serde_json::Value::as_str) != Some("signin.attempt") {
+            return;
+        }
+        let Some(attempt_id) = event.get("attemptId").and_then(serde_json::Value::as_str) else {
+            return;
+        };
+        let terminal = event
+            .get("status")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|status| !live_status(status));
+        if !terminal {
+            return;
+        }
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        // Only an unresolved start/adoption may keep evidence for a reply that
+        // has not named the attempt yet.
+        if state.window_open {
+            state.terminated.insert(attempt_id.to_string());
+        }
+        // A matching recorded terminal ends ownership at any time.
+        if matches!(
+            &state.attempt,
+            Some(Attempt::Recorded { attempt_id: recorded, .. }) if recorded.as_str() == attempt_id
+        ) {
+            state.attempt = None;
+            touch(&mut state);
+        }
     }
 
     /// One start under the flight slot. The flight serializes every actual start
@@ -245,6 +405,9 @@ impl SigninAttemptCell {
         SF: Future<Output = Result<Option<serde_json::Value>, ShellError>>,
     {
         let _flight = self.flight.lock().await;
+        // The unresolved window this start owns: terminals seen before it are
+        // about attempts this window does not own.
+        self.open_window();
         if let Some(ambiguous) = self.ambiguous() {
             match active().await {
                 Ok(Some(attempt)) => {
@@ -253,7 +416,10 @@ impl SigninAttemptCell {
                         .and_then(serde_json::Value::as_str)
                         .unwrap_or(&ambiguous)
                         .to_string();
-                    self.record_attempt(&found);
+                    self.record_attempt(
+                        &found,
+                        attempt.get("status").and_then(serde_json::Value::as_str),
+                    );
                     return Ok(SigninStartResult {
                         started: false,
                         attempt,
@@ -261,8 +427,12 @@ impl SigninAttemptCell {
                 }
                 // Nothing is active: the lost request owns nothing after all.
                 Ok(None) => self.clear_pending(&ambiguous),
-                // The Hub cannot be asked: the marker stays for the next try.
-                Err(error) => return Err(error),
+                // The Hub cannot be asked: the marker stays for the next try,
+                // but this window has no reply left to settle.
+                Err(error) => {
+                    end_window(&mut self.state.lock().unwrap_or_else(PoisonError::into_inner));
+                    return Err(error);
+                }
             }
         }
         self.begin_post(attempt_id)?;
@@ -290,8 +460,7 @@ impl SigninAttemptCell {
 
     #[cfg(test)]
     fn record(&self, attempt_id: &str) {
-        self.state.lock().unwrap_or_else(PoisonError::into_inner).attempt =
-            Some(Attempt::Recorded(attempt_id.to_string()));
+        self.record_attempt(attempt_id, Some("starting"));
     }
 
     #[cfg(test)]
@@ -613,30 +782,76 @@ pub async fn start(
         .await
 }
 
+/// One cancel answer before the public mapping: its status class differs even
+/// where the public code does not.
+struct CancelAnswer {
+    status: u16,
+    result: Result<serde_json::Value, ShellError>,
+}
+
 async fn cancel_attempt(
     attempt_id: &str,
     token: Option<&str>,
-) -> Result<serde_json::Value, ShellError> {
+) -> Result<CancelAnswer, ShellError> {
     let token = required_token(token)?;
     let body = serde_json::json!({ "attemptId": attempt_id });
     let (status, body) =
         hub::post(hub::ORIGIN, "/signin/cancel", &body, hub::SIGNIN_TIMEOUT, Some(token)).await?;
-    cancel_result(status, &body)
+    Ok(CancelAnswer {
+        status,
+        result: cancel_result(status, &body),
+    })
+}
+
+/// Whether a cancel answer authoritatively settles this attempt: a 2xx naming a
+/// terminal phase, or the Hub's own 409. A 401/404 or an unreadable 2xx share the
+/// public `SIGNIN_NOT_ACTIVE` code but keep the record owned.
+fn cancel_settles(status: u16, result: &Result<serde_json::Value, ShellError>) -> bool {
+    match result {
+        Ok(attempt) => matches!(
+            attempt.get("status").and_then(serde_json::Value::as_str),
+            Some("succeeded" | "cancelled" | "expired" | "failed")
+        ),
+        Err(error) if error.code == "SIGNIN_NOT_ACTIVE" => status == 409,
+        Err(_) => false,
+    }
 }
 
 /// Cancels one attempt the Hub still owns.
 pub async fn cancel(
     attempt_id: String,
     token: Option<String>,
+    record: &SigninAttemptCell,
 ) -> Result<serde_json::Value, ShellError> {
-    cancel_attempt(&attempt_id, token.as_deref()).await
+    let answer = cancel_attempt(&attempt_id, token.as_deref()).await?;
+    if cancel_settles(answer.status, &answer.result) {
+        match &answer.result {
+            Ok(attempt) => record.observe_cancel(&attempt_id, Some(attempt)),
+            // Only the Hub's own 409 reaches here with an error.
+            Err(_) => record.observe_cancel(&attempt_id, None),
+        }
+    }
+    answer.result
 }
 
 /// The Hub's sign-in snapshot, projected onto the card's contract.
-pub async fn status(token: Option<String>) -> Result<serde_json::Value, ShellError> {
+pub async fn status(
+    token: Option<String>,
+    record: &SigninAttemptCell,
+) -> Result<serde_json::Value, ShellError> {
+    // Captured before the read: a record that moved on while it was in flight
+    // must not be cleared by this older answer.
+    let observed_at = record.observation();
     let token = required_token(token.as_deref())?;
     let (status, body) = hub::get_signin(Some(token)).await?;
-    status_result(status, &body)
+    let snapshot = status_result(status, &body)?;
+    record.observe_status(&snapshot, observed_at);
+    Ok(snapshot)
+}
+
+/// A phase that still waits on the Hub, so a retry blocks and a close cancels it.
+fn live_status(status: &str) -> bool {
+    matches!(status, "starting" | "awaiting_browser" | "cancelling")
 }
 
 /// The attempt a retry or a shutdown may act on. The Hub keeps terminal attempts
@@ -644,10 +859,10 @@ pub async fn status(token: Option<String>) -> Result<serde_json::Value, ShellErr
 fn live_attempt(attempt: Option<&serde_json::Value>) -> Option<serde_json::Value> {
     attempt
         .filter(|attempt| {
-            matches!(
-                attempt.get("status").and_then(serde_json::Value::as_str),
-                Some("starting" | "awaiting_browser" | "cancelling")
-            )
+            attempt
+                .get("status")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(live_status)
         })
         .cloned()
 }
@@ -2242,6 +2457,284 @@ mod tests {
         let refused = retry.await.unwrap().expect_err("no request after admission");
         assert_eq!(refused.code, "SIGNIN_UNAVAILABLE");
         assert!(!cell.busy(), "nothing is active and nothing was posted");
+    }
+
+    /// A terminal success in the page's restore read ends the record: a later
+    /// close has nothing to cancel.
+    #[test]
+    fn a_terminal_success_ends_the_recorded_attempt() {
+        let cell = SigninAttemptCell::default();
+        cell.record("attempt-1234");
+        let observed_at = cell.observation();
+        cell.observe_status(
+            &serde_json::json!({
+                "available": true,
+                "attempt": { "attemptId": "attempt-1234", "status": "succeeded" },
+            }),
+            observed_at,
+        );
+        assert!(
+            !cell.admit_shutdown(),
+            "a completed sign-in does not hold the close open"
+        );
+    }
+
+    /// A terminal delivered only by the stream ends the record, so a close after
+    /// it neither waits nor cancels; live and foreign frames change nothing.
+    #[test]
+    fn a_streamed_terminal_ends_the_recorded_attempt() {
+        let ended = SigninAttemptCell::default();
+        ended.record("attempt-1234");
+        ended.observe_event(&serde_json::json!({
+            "type": "signin.attempt",
+            "attemptId": "attempt-1234",
+            "status": "succeeded",
+        }));
+        assert!(!ended.admit_shutdown(), "a purely streamed terminal is not work");
+
+        let live = SigninAttemptCell::default();
+        live.record("attempt-1234");
+        live.observe_event(&serde_json::json!({
+            "type": "signin.attempt",
+            "attemptId": "attempt-1234",
+            "status": "awaiting_browser",
+        }));
+        assert!(live.admit_shutdown(), "a live frame keeps its ownership");
+
+        let foreign = SigninAttemptCell::default();
+        foreign.record("attempt-1234");
+        foreign.observe_event(&serde_json::json!({
+            "type": "signin.attempt",
+            "attemptId": "other-attempt",
+            "status": "succeeded",
+        }));
+        assert!(foreign.admit_shutdown(), "another attempt's terminal is not ours");
+    }
+
+    /// A status read captured before a newer start must not clear that start.
+    #[test]
+    fn an_older_status_read_cannot_clear_a_newer_start() {
+        let cell = SigninAttemptCell::default();
+        let observed_at = cell.observation();
+        // A new start lands while the page's read is in flight.
+        cell.record("attempt-new");
+        cell.observe_status(
+            &serde_json::json!({ "available": true, "attempt": null }),
+            observed_at,
+        );
+        assert!(
+            cell.admit_shutdown(),
+            "the stale answer does not clear the newer start"
+        );
+    }
+
+    /// A streamed terminal that names the attempt before its start reply (or a
+    /// busy adoption) makes that record non-live from the start.
+    #[test]
+    fn a_streamed_terminal_before_the_reply_keeps_the_attempt_terminal() {
+        let delayed = SigninAttemptCell::default();
+        delayed.open_window();
+        delayed.observe_event(&serde_json::json!({
+            "type": "signin.attempt",
+            "attemptId": "attempt-late",
+            "status": "cancelled",
+        }));
+        delayed.record_attempt("attempt-late", Some("starting"));
+        assert!(!delayed.admit_shutdown(), "the delayed reply is not work");
+
+        let adopted = SigninAttemptCell::default();
+        adopted.open_window();
+        adopted.observe_event(&serde_json::json!({
+            "type": "signin.attempt",
+            "attemptId": "attempt-busy",
+            "status": "succeeded",
+        }));
+        adopted.record_attempt("attempt-busy", Some("awaiting_browser"));
+        assert!(!adopted.admit_shutdown(), "the adopted attempt is not work");
+    }
+
+    /// A shutdown admitted before the start closes the window its refused post
+    /// opened, so no evidence survives that start.
+    #[tokio::test]
+    async fn an_admission_before_the_start_leaves_no_window_behind() {
+        let cell = SigninAttemptCell::default();
+        assert!(!cell.admit_shutdown(), "nothing is owned yet");
+        let refused = cell
+            .start("attempt-1234", Some("token"), |_body, _token| async {
+                panic!("a refused admission must not post")
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(refused.code, "SIGNIN_UNAVAILABLE");
+        cell.observe_event(&serde_json::json!({
+            "type": "signin.attempt",
+            "attemptId": "attempt-x",
+            "status": "succeeded",
+        }));
+        cell.record_attempt("attempt-x", Some("starting"));
+        assert!(cell.admit_shutdown(), "no window was left open");
+    }
+
+    /// A shutdown admitted between opening the window and posting closes it: the
+    /// abandoned start leaves no evidence for a later reply.
+    #[test]
+    fn a_shutdown_between_open_and_post_closes_the_window() {
+        let cell = SigninAttemptCell::default();
+        cell.open_window();
+        cell.observe_event(&serde_json::json!({
+            "type": "signin.attempt",
+            "attemptId": "attempt-late",
+            "status": "succeeded",
+        }));
+        assert!(!cell.admit_shutdown(), "no work is owned yet");
+        assert_eq!(cell.begin_post("attempt-1234").unwrap_err().code, "SIGNIN_UNAVAILABLE");
+        // The refused post ended the window, so the evidence is gone.
+        cell.record_attempt("attempt-late", Some("starting"));
+        assert!(
+            cell.admit_shutdown(),
+            "the abandoned window left no evidence"
+        );
+    }
+
+    /// Outside an unresolved start window a terminal is only good for clearing
+    /// an existing record; it is not kept as evidence for a later reply.
+    #[test]
+    fn terminals_outside_the_window_are_not_retained() {
+        let cell = SigninAttemptCell::default();
+        cell.observe_event(&serde_json::json!({
+            "type": "signin.attempt",
+            "attemptId": "attempt-x",
+            "status": "succeeded",
+        }));
+        cell.record_attempt("attempt-x", Some("starting"));
+        assert!(
+            cell.admit_shutdown(),
+            "no window is open, so nothing is unsettled"
+        );
+    }
+
+    /// Inside the window, the evidence survives unrelated terminals.
+    #[test]
+    fn terminals_inside_the_window_are_retained() {
+        let cell = SigninAttemptCell::default();
+        cell.open_window();
+        cell.observe_event(&serde_json::json!({
+            "type": "signin.attempt",
+            "attemptId": "attempt-busy",
+            "status": "succeeded",
+        }));
+        cell.observe_event(&serde_json::json!({
+            "type": "signin.attempt",
+            "attemptId": "attempt-late",
+            "status": "cancelled",
+        }));
+        cell.record_attempt("attempt-busy", Some("awaiting_browser"));
+        assert!(
+            !cell.admit_shutdown(),
+            "the window's evidence settles the adoption"
+        );
+    }
+
+    /// A matching recorded terminal clears the record even outside a window.
+    #[test]
+    fn a_matching_terminal_clears_the_record_outside_the_window() {
+        let cell = SigninAttemptCell::default();
+        cell.record("attempt-a");
+        cell.observe_event(&serde_json::json!({
+            "type": "signin.attempt",
+            "attemptId": "attempt-a",
+            "status": "succeeded",
+        }));
+        assert!(!cell.admit_shutdown());
+    }
+
+    /// Unrelated terminals during the window never evict the busy attempt's
+    /// evidence, and a settled window's evidence does not reach the next start.
+    #[test]
+    fn unrelated_terminals_cannot_evict_the_busy_attempts_evidence() {
+        let cell = SigninAttemptCell::default();
+        cell.open_window();
+        cell.observe_event(&serde_json::json!({
+            "type": "signin.attempt",
+            "attemptId": "attempt-busy",
+            "status": "succeeded",
+        }));
+        for index in 0..8u32 {
+            cell.observe_event(&serde_json::json!({
+                "type": "signin.attempt",
+                "attemptId": format!("attempt-{index}"),
+                "status": "failed",
+            }));
+        }
+        cell.record_attempt("attempt-busy", Some("awaiting_browser"));
+        assert!(
+            !cell.admit_shutdown(),
+            "the busy attempt's terminal survived unrelated frames"
+        );
+
+        let reused = SigninAttemptCell::default();
+        reused.observe_event(&serde_json::json!({
+            "type": "signin.attempt",
+            "attemptId": "attempt-a",
+            "status": "cancelled",
+        }));
+        reused.record_attempt("attempt-a", Some("starting"));
+        reused.record_attempt("attempt-b", Some("starting"));
+        assert!(
+            reused.admit_shutdown(),
+            "a settled window's evidence does not reach the next start"
+        );
+    }
+
+    /// Only an authoritative cancel answer settles the record: a terminal phase
+    /// or the Hub's own 409. A 401/404/unreadable 2xx keeps it owned.
+    #[test]
+    fn a_cancel_settles_only_an_authoritative_answer() {
+        let not_active = || ShellError::new("SIGNIN_NOT_ACTIVE", "no active attempt");
+        assert!(cancel_settles(409, &Err(not_active())));
+        assert!(!cancel_settles(401, &Err(not_active())));
+        assert!(!cancel_settles(404, &Err(not_active())));
+        assert!(!cancel_settles(202, &Err(not_active())));
+        assert!(cancel_settles(
+            202,
+            &Ok(serde_json::json!({ "attemptId": "attempt-a", "status": "cancelled" }))
+        ));
+        assert!(!cancel_settles(
+            202,
+            &Ok(serde_json::json!({ "attemptId": "attempt-a", "status": "cancelling" }))
+        ));
+
+        let kept = SigninAttemptCell::default();
+        kept.record("attempt-a");
+        kept.observe_cancel(
+            "attempt-a",
+            Some(&serde_json::json!({ "attemptId": "attempt-a", "status": "cancelling" })),
+        );
+        assert!(kept.admit_shutdown(), "an in-flight cancel keeps ownership");
+    }
+
+    /// A page cancel the Hub already settled clears the record; one still
+    /// cancelling keeps it owned for the shutdown.
+    #[test]
+    fn a_page_cancel_settles_or_keeps_the_recorded_attempt() {
+        let settled = SigninAttemptCell::default();
+        settled.record("attempt-1234");
+        settled.observe_cancel(
+            "attempt-1234",
+            Some(&serde_json::json!({ "attemptId": "attempt-1234", "status": "cancelled" })),
+        );
+        assert!(!settled.admit_shutdown(), "a settled page cancel is not work");
+
+        let cancelling = SigninAttemptCell::default();
+        cancelling.record("attempt-1234");
+        cancelling.observe_cancel(
+            "attempt-1234",
+            Some(&serde_json::json!({ "attemptId": "attempt-1234", "status": "cancelling" })),
+        );
+        assert!(
+            cancelling.admit_shutdown(),
+            "an in-flight page cancel stays owned"
+        );
     }
 
     /// A subscription whose socket never attaches is retired and refused: the

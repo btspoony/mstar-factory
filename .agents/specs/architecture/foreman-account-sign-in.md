@@ -20,7 +20,7 @@ The decision record (still `proposed`) is in `.agents/adr/proposed/architecture/
 - The desktop card reduces `signin.attempt` events, ignores foreign ids and lower-rank same-attempt transitions, buffers foreign events during busy adoption, and permits retry from every terminal state. `authorizeUrl` is display-only text.
 - Start ownership is explicit: a requested id is pending until the Hub confirms the started or adopted attempt. Cancel intent belongs to that start request, targets only the confirmed active attempt, coalesces repeats for the in-flight target and retains one current deferred target.
 - Refresh is fenced while a manual start is unresolved. Restore requires a live subscription generation; readiness means the WebSocket is attached, not merely that the invoke returned. Restore flights and event buffers are generation-owned, so a replaced stream cannot replay stale events over the replacement snapshot.
-- Window close and app exit cancel the recorded attempt under one five-second deadline covering flight acquisition, start settlement, reconciliation and cancellation. Timeout clears the shutdown decision so the hook's own close/exit does not restart the wait. Unreachable Hub or expired wait still closes; dsh expiry and the Hub deadline are the backstop.
+- Window close and app exit cancel the live recorded attempt under one five-second deadline covering flight acquisition, start settlement, reconciliation and cancellation. Timeout clears the shutdown decision so the hook's own close/exit does not restart the wait. Unreachable Hub or expired wait still closes; dsh expiry and the Hub deadline are the backstop.
 - Hub shutdown stops the sign-in service after in-flight requests settle and before WebSocket clients close. While the listener is closing, every request answers `503 SHUTTING_DOWN`; a refused close leaves the Hub serving, and `GET /signin` then answers `200 { available: false, reason: "SHUTTING_DOWN", attempt }` so a reload still restores the last attempt. A completed graceful or forced close leaves no sign-in child alive; if final reclaim is unverified, close fails with `SIGNIN_TREE_UNRECLAIMED` and retains the attempt slot until the Hub restarts.
 
 ## Invariants
@@ -30,7 +30,7 @@ The decision record (still `proposed`) is in `.agents/adr/proposed/architecture/
 - The console profile remains exact-five, loopback-only and no-turn.
 - Success requires a `succeeded` update and clean child exit; file presence, `SIGTERM`, forced stdio close or surviving descendants never imply success.
 - A stale event or snapshot cannot complete, cancel or replace a newer attempt.
-- Closing the desktop cancels rather than detaches from the recorded active attempt, subject to the explicit timeout/backstop rule.
+- Closing the desktop cancels rather than detaches from the live recorded attempt, subject to the explicit timeout/backstop rule.
 - A successful subscription invoke means the WebSocket is attached — attachment readiness — but not that it stays live for the restore; a snapshot is authoritative only with a live generation and generation-scoped event handoff.
 - IPC responses contain only contract fields with valid scalar/enum types.
 

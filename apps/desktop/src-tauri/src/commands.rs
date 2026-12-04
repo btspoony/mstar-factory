@@ -203,13 +203,17 @@ pub async fn signin_start(
 pub async fn signin_cancel(
     attempt_id: String,
     cell: State<'_, TokenCell>,
+    record: State<'_, Arc<signin::SigninAttemptCell>>,
 ) -> Result<serde_json::Value, ShellError> {
-    signin::cancel(attempt_id, current_token(&cell)).await
+    signin::cancel(attempt_id, current_token(&cell), record.inner()).await
 }
 
 #[tauri::command]
-pub async fn signin_status(cell: State<'_, TokenCell>) -> Result<serde_json::Value, ShellError> {
-    signin::status(current_token(&cell)).await
+pub async fn signin_status(
+    cell: State<'_, TokenCell>,
+    record: State<'_, Arc<signin::SigninAttemptCell>>,
+) -> Result<serde_json::Value, ShellError> {
+    signin::status(current_token(&cell), record.inner()).await
 }
 
 /// One socket per webview window, owned by the managed registry: a new call
@@ -225,6 +229,7 @@ pub async fn subscribe_hub_events(
     factory_id: Option<String>,
     channel: Channel<HubEventFrame>,
     cell: State<'_, TokenCell>,
+    record: State<'_, Arc<signin::SigninAttemptCell>>,
     registry: State<'_, Arc<SubscriptionRegistry>>,
 ) -> Result<u64, ShellError> {
     let url = match kind.as_str() {
@@ -254,6 +259,7 @@ pub async fn subscribe_hub_events(
     let (ready, ready_rx) = tokio::sync::oneshot::channel::<()>();
     let task = {
         let registry = Arc::clone(&registry);
+        let record = Arc::clone(record.inner());
         let task_label = label.clone();
         tauri::async_runtime::spawn(async move {
             registry
@@ -264,6 +270,9 @@ pub async fn subscribe_hub_events(
                     hub::connect(&url, &token),
                     ready,
                     |frame| {
+                        // The recorded attempt follows the stream before the page
+                        // does: a purely streamed terminal must not hold a close.
+                        record.observe_event(&frame.event);
                         // A closed window leaves nothing to send to; the task ends with it.
                         channel.send(frame).map_err(|error| error.to_string())
                     },

@@ -441,6 +441,15 @@ export function createSigninService(deps: SigninDeps): SigninService {
         reason: child.spawnError.code === "ENOENT" ? "EXECUTABLE_MISSING" : "LAUNCH_FAILED",
       };
     }
+    // A requested cancel that aborted the tree owns the verdict: a start-frame
+    // write the same abort failed is a consequence, not the attempt's reason.
+    if (
+      a.frame === "STDIN_FAILED" &&
+      collected.aborted &&
+      (a.cancelled || a.phase === "cancelled")
+    ) {
+      return { attemptId: a.attemptId, status: "cancelled" };
+    }
     if (a.frame !== undefined) return { attemptId: a.attemptId, status: "failed", reason: a.frame };
     if (a.phase === "succeeded") {
       if (survivors !== "gone") return { attemptId: a.attemptId, status: "failed", reason: "DESCENDANTS_ALIVE" };
@@ -553,7 +562,9 @@ export function createSigninService(deps: SigninDeps): SigninService {
       try {
         await writeFrame(child, "start\n");
       } catch {
-        a.frame = "STDIN_FAILED";
+        // A protocol failure the reader already recorded is the verdict; the
+        // write failure its abort caused must not overwrite it.
+        if (a.frame === undefined) a.frame = "STDIN_FAILED";
         child.terminate();
       }
       const collected = await collecting;
