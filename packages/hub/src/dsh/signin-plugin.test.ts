@@ -70,7 +70,6 @@ function run() {
   const order: string[] = [];
   const exits: number[] = [];
   const stdin = new PassThrough();
-  const exit = Promise.withResolvers<number>();
   internals.stdin = stdin;
   internals.stdout = {
     write(text: string, callback: () => void) {
@@ -106,11 +105,10 @@ function run() {
     appExit: (code: number) => {
       order.push("exit");
       exits.push(code);
-      exit.resolve(code);
       stdin.end();
     },
   });
-  return { stdin, stream, startCalls, cancelCalls, writes, diagnostics, order, exits, exited: exit.promise };
+  return { stdin, stream, startCalls, cancelCalls, writes, diagnostics, order, exits };
 }
 
 describe("factory-console-signin plug-in", () => {
@@ -130,7 +128,7 @@ describe("factory-console-signin plug-in", () => {
     await vi.waitFor(() => expect(h.writes).toHaveLength(1));
     const succeeded = update("succeeded");
     h.stream.push(succeeded);
-    await expect(h.exited).resolves.toBe(0);
+    await vi.waitFor(() => expect(h.exits).toEqual([0]));
     expect(h.writes).toEqual([line(waiting), line(succeeded)]);
     expect(h.order.slice(-2)).toEqual(["write", "exit"]);
     expect(h.diagnostics).toEqual([]);
@@ -144,7 +142,7 @@ describe("factory-console-signin plug-in", () => {
     await vi.waitFor(() => expect(h.writes).toHaveLength(1));
     const cancelled = update("cancelled");
     h.stream.push(cancelled);
-    await expect(h.exited).resolves.toBe(2);
+    await vi.waitFor(() => expect(h.exits).toEqual([2]));
     expect(h.writes).toEqual([line(update("waiting-browser")), line(cancelled)]);
     expect(h.order.slice(-2)).toEqual(["write", "exit"]);
     expect(h.diagnostics.length).toBeGreaterThan(0);
@@ -157,7 +155,7 @@ describe("factory-console-signin plug-in", () => {
     await vi.waitFor(() => expect(h.startCalls).toHaveLength(1));
     const failed = update("failed", { errorCode: "network" });
     h.stream.push(failed);
-    await expect(h.exited).resolves.toBe(4);
+    await vi.waitFor(() => expect(h.exits).toEqual([4]));
     expect(h.writes).toEqual([line(failed)]);
     expect(h.order.slice(-2)).toEqual(["write", "exit"]);
   });
@@ -168,7 +166,7 @@ describe("factory-console-signin plug-in", () => {
     await vi.waitFor(() => expect(h.startCalls).toHaveLength(1));
     const expired = update("expired");
     h.stream.push(expired);
-    await expect(h.exited).resolves.toBe(3);
+    await vi.waitFor(() => expect(h.exits).toEqual([3]));
     expect(h.writes).toEqual([line(expired)]);
     expect(h.order.slice(-2)).toEqual(["write", "exit"]);
   });
@@ -181,7 +179,7 @@ describe("factory-console-signin plug-in", () => {
     h.stream.push(waiting);
     await vi.waitFor(() => expect(h.writes).toHaveLength(1));
     h.stream.end();
-    await expect(h.exited).resolves.toBe(5);
+    await vi.waitFor(() => expect(h.exits).toEqual([5]));
     expect(h.writes).toEqual([line(waiting)]);
     expect(h.order.at(-1)).toBe("exit");
   });
@@ -194,14 +192,14 @@ describe("factory-console-signin plug-in", () => {
     await vi.waitFor(() => expect(h.cancelCalls).toEqual([ATTEMPT]));
     const cancelled = update("cancelled");
     h.stream.push(cancelled);
-    await expect(h.exited).resolves.toBe(2);
+    await vi.waitFor(() => expect(h.exits).toEqual([2]));
     expect(h.writes).toEqual([line(cancelled)]);
   });
 
   it("exits 5 on an unknown trigger line without starting", async () => {
     const h = run();
     h.stdin.write("bogus\n");
-    await expect(h.exited).resolves.toBe(5);
+    await vi.waitFor(() => expect(h.exits).toEqual([5]));
     expect(h.startCalls).toEqual([]);
     expect(h.writes).toEqual([]);
     expect(h.diagnostics).toEqual(["[factory-console-signin] unknown trigger line, exiting 5\n"]);
