@@ -32,7 +32,7 @@ The ADR covers size-exception questions only. It is not a per-layer approval —
 
 ## Guidance
 
-1. **Apply the ADR; do not infer authorization from this note.** When the coordinator would ask the owner whether an iteration layer may be published above the size stop, first confirm the ADR is present at its path, marked implemented and not revoked (also checked by `mstar-iteration`'s sizing/revocation check). Only then proceed without asking, citing the ADR as the exception's source. Without that record, ask; a revocation restores ask-before-publication behaviour for later layers.
+1. **Apply the ADR; do not infer authorization from this note.** When the coordinator would ask the owner whether an iteration layer may be published above the size stop, first verify the ADR is present at its path, marked implemented and not revoked. That verification is the coordinator's explicit obligation at every sizing checkpoint — a process/human check, not an engineering check the tooling performs. Only then proceed without asking, citing the ADR as the exception's source. Without that record, ask; a revocation restores ask-before-publication behaviour for later layers.
 
 2. **Measure the candidate first.** Run `mstar pr-review size --base <previous layer> --head <layer>` on the candidate head and record its `changedLines` value. The measurement is what the exception governs; it is not inferred from a plan's task count or a commit list.
 

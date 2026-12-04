@@ -336,8 +336,12 @@ export function createRefreshFlow(deps: RefreshFlowDeps): RefreshFlow {
     }
     pending.delete(entry);
     if (generation === null) return;
-    // The attachment succeeded: a previous refusal no longer explains the line.
-    diagnostic = null;
+    if (diagnostic !== null) {
+      // The attachment succeeded: a previous refusal no longer explains the
+      // line, so repaint it now rather than waiting for the next frame.
+      diagnostic = null;
+      paint();
+    }
     if (disposed) {
       // The page left while this invoke was starting: retire its generation now.
       await unsubscribeGeneration(generation);

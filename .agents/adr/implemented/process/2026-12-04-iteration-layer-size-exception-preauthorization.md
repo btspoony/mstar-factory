@@ -36,6 +36,6 @@ A coordinator that meets the stop without this record asks the owner first. The 
 
 ## Consequences
 
-- This ADR is the authorization carrier; revoking it is a reviewed edit here, and `mstar-iteration`'s sizing/revocation check reads this record.
+- This ADR is the authorization carrier; revoking it is a reviewed edit here. At every sizing checkpoint the coordinator explicitly verifies that this ADR is present at its path, marked implemented and unrevoked. That is a process/human verification recorded with the layer, not an automatic engine check: no tool refuses an oversized layer on this ADR's behalf.
 - The knowledge pattern cites this ADR instead of quoting the instruction.
 - An oversized layer is still an ordinary layer: every review, gate and landing prerequisite is judged on its own evidence for the current head.

@@ -231,7 +231,7 @@ describe("createRefreshFlow", () => {
     readonly tokenGate?: Promise<void>;
     readonly pingGate?: Promise<void>;
     readonly subscribeGate?: Promise<void>;
-    readonly subscribeError?: ShellError;
+    readonly subscribeError?: ShellError | (() => ShellError | undefined);
     readonly unsubscribeGate?: Promise<void>;
     readonly unsubscribeError?: ShellError;
     readonly registry?: FakeRegistry;
@@ -336,9 +336,13 @@ describe("createRefreshFlow", () => {
                 `subscription epoch ${carrying} is stale; the page is at epoch ${epoch}`,
               );
             }
-            if (options.subscribeError !== undefined) {
+            const failure =
+              typeof options.subscribeError === "function"
+                ? options.subscribeError()
+                : options.subscribeError;
+            if (failure !== undefined) {
               await options.subscribeGate;
-              throw options.subscribeError;
+              throw failure;
             }
             // The command allocates its generation before the IPC reply lands.
             const generation = registry.subscribe();
@@ -543,6 +547,28 @@ describe("createRefreshFlow", () => {
     // A later manual refresh retries the attachment.
     await h.flow.refresh();
     expect(h.subscribeCount()).toBe(2);
+  });
+
+  it("repaints the status line when a retry clears the attach refusal", async () => {
+    let remaining = 1;
+    const h = harness({
+      subscribeError: () =>
+        remaining-- > 0 ? shellError("HUB_UNREACHABLE", "the upgrade was refused") : undefined,
+    });
+    await h.flow.refresh();
+    expect(h.state().diagnostic).toBe("HUB_UNREACHABLE");
+    const refused = h.statuses.at(-1);
+    expect(refused?.diagnostic).toBe("HUB_UNREACHABLE");
+
+    // The retry succeeds and no Hub frame follows: the rendered line must drop
+    // the old refusal now, not on the next event.
+    await h.flow.refresh();
+    expect(h.state().diagnostic).toBeNull();
+    const cleared = h.statuses.at(-1);
+    expect(cleared?.diagnostic).toBeNull();
+    expect(hubStatus(cleared!.configured, cleared!.ping, cleared!.tokenError).label).not.toContain(
+      "诊断",
+    );
   });
 
   it("skips the restore when the stream ends before it becomes live", async () => {
