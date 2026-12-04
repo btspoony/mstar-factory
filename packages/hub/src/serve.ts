@@ -41,8 +41,9 @@ export function reason(cause: unknown): string {
 async function closeQuietly(server: Pick<ServerHandle, "close">): Promise<void> {
   try {
     await server.close(true);
-  } catch {
-    // The startup cause is the one the caller reports.
+  } catch (cause) {
+    // The startup cause is the one the caller reports; this one is still observable.
+    console.error(`hub: startup close failed: ${reason(cause)}`);
   }
 }
 
