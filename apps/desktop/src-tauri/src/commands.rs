@@ -541,8 +541,9 @@ const SIGNIN_REASONS: [&str; 11] = [
 
 const SIGNIN_ERROR_CODES: [&str; 5] = ["no-response", "network", "protocol", "expired", "storage"];
 
-/// `SigninStatus.reason` in `packages/hub/src/signin.ts`.
-const SNAPSHOT_REASONS: [&str; 1] = ["RUNTIME_UNAVAILABLE"];
+/// `SigninStatus.reason` in `packages/hub/src/signin.ts`: the runtime can be
+/// unavailable, and a stopping Hub reports `SHUTTING_DOWN` with its last attempt.
+const SNAPSHOT_REASONS: [&str; 2] = ["RUNTIME_UNAVAILABLE", "SHUTTING_DOWN"];
 
 fn project_attempt(
     attempt: &serde_json::Value,
@@ -1372,6 +1373,17 @@ mod tests {
 
         let idle = r#"{"available":false,"reason":"RUNTIME_UNAVAILABLE","attempt":null}"#;
         assert_eq!(status_result(200, idle).unwrap()["available"], false);
+
+        // The Hub reports a shutdown through the snapshot too, not only 503.
+        let stopping = r#"{"available":false,"reason":"SHUTTING_DOWN","attempt":null}"#;
+        assert_eq!(status_result(200, stopping).unwrap()["reason"], "SHUTTING_DOWN");
+        assert_eq!(
+            status_result(200, r#"{"available":false,"reason":"STOPPING","attempt":null}"#)
+                .unwrap_err()
+                .code,
+            "SIGNIN_BAD_RESPONSE",
+            "an unknown snapshot reason is still malformed"
+        );
 
         for body in [
             r#"{"available":true}"#,
