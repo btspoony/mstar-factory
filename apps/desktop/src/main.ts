@@ -13,6 +13,7 @@ import {
   canRetry,
   createSigninCard,
   signinTone,
+  signinUrl,
   reconcileShellError,
   signinCopy,
   type HintError,
@@ -60,7 +61,7 @@ function renderSignin(state: SigninState): void {
   signinCancelButton.hidden = !copy.showCancel;
   signinHintLine.hidden = copy.hint === null;
   signinHintLine.textContent = copy.hint ?? "";
-  const url = state.status === "idle" ? undefined : state.authorizeUrl;
+  const url = signinUrl(state);
   signinUrlLine.hidden = url === undefined;
   signinUrlLine.textContent = url ?? "";
 }

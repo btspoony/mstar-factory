@@ -93,6 +93,15 @@ export function attemptState(attempt: SigninAttempt): SigninState {
   };
 }
 
+/**
+ * The authorize URL the page renders: only while the browser wait is live. A
+ * starting, cancelling or terminal card shows no link its attempt no longer
+ * serves, even if the state still carries the field.
+ */
+export function signinUrl(state: SigninState): string | undefined {
+  return state.status === "awaiting_browser" ? state.authorizeUrl : undefined;
+}
+
 /** The status tone the page paints for one state, consistent with the Hub line. */
 export function signinTone(state: SigninState): "ok" | "error" | "pending" {
   if (state.status === "succeeded") return "ok";

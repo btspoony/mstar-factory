@@ -1,7 +1,7 @@
 ---
 module: iteration delivery / PR stack sizing
 date: 2026-12-04
-last_updated: 2026-12-05
+last_updated: 2026-12-04
 problem_type: workflow_issue
 category: workflow-patterns
 severity: medium
