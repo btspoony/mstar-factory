@@ -4,7 +4,7 @@
 
 Covers the factory-owned account sign-in vertical slice: the five-row dsh console profile and plug-in protocol, the Hub's supervised single-attempt bridge, and the existing desktop console's sign-in, cancellation and manual retry/re-sign-in lifecycle. It excludes production Foreman turns, automatic credential-rejection recovery, desktop distribution and live provider/account operations.
 
-The standing decision is recorded in `.agents/adr/proposed/architecture/2026-12-01-onboarding-foreman-account-sign-in.md`. Managed-runtime installation, home identity and process supervision are specified in `managed-dsh-runtime.md`.
+The decision record (still `proposed`) is in `.agents/adr/proposed/architecture/2026-12-01-onboarding-foreman-account-sign-in.md`. Managed-runtime installation, home identity and process supervision are specified in `managed-dsh-runtime.md`.
 
 ## Current state
 
@@ -50,4 +50,4 @@ The standing decision is recorded in `.agents/adr/proposed/architecture/2026-12-
 - A protocol, callback, profile-row or exit-code change updates this spec and the plug-in/profile knowledge in the same change.
 - A managed-home identity, assertion, spawn, collection, cancellation, opener, event or shutdown change updates this spec and the Hub bridge knowledge in the same change.
 - A desktop IPC, state-reduction, retry, subscription-readiness, generation-handoff or close/exit change updates this spec and the desktop lifecycle knowledge in the same change.
-- A change to credential custody or token flow updates the standing ADR when the decision itself changes; routine implementation drift updates this spec without creating a second ADR.
+- A change to credential custody or token flow updates the ADR when the decision itself changes; routine implementation drift updates this spec without creating a second ADR.
