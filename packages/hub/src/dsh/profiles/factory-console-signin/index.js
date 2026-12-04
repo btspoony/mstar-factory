@@ -1,7 +1,6 @@
 // Console sign-in plug-in: relays dsh's AccountUpdate stream on stdout and exits by attempt phase.
 // It imports no dsh package; dsh is reached only through the injected services.
 import { readFileSync } from "node:fs";
-import { createInterface } from "node:readline";
 
 const { version } = JSON.parse(readFileSync(new URL("./package.json", import.meta.url), "utf8"));
 
@@ -36,21 +35,39 @@ export function apply(ctx) {
   let started = false;
   let finished = false;
   let terminal = false;
+  let ended = false;
+  let listening = true;
+  let buffer = "";
   let controller;
   let writes = Promise.resolve();
   let queue = Promise.resolve();
-  let rl;
 
   const diagnostic = (message) => write(internals.stderr, `${PREFIX} ${message}\n`);
 
-  const finish = async (code) => {
+  const stopStdin = () => {
+    if (!listening) return;
+    listening = false;
+    internals.stdin.removeListener("data", onData);
+    internals.stdin.removeListener("end", onEnd);
+    internals.stdin.removeListener("close", onEnd);
+    internals.stdin.pause?.();
+  };
+
+  // The exit is claimed before any I/O, so a concurrent terminal update cannot replace it.
+  const finish = async (code, message) => {
     if (finished) return;
     finished = true;
     controller?.abort();
-    rl.close();
+    stopStdin();
+    if (message !== undefined) await diagnostic(message);
     // A forced exit discards pending pipe writes, so the last line's callback comes first.
     await writes;
     ctx.appExit(code);
+  };
+
+  const enqueue = (handler) => {
+    // A rejected service call exits 1 with a prefixed line, and the chain stays usable for cleanup.
+    queue = queue.then(handler).catch(() => finish(1, "service call failed"));
   };
 
   const relay = async () => {
@@ -68,8 +85,12 @@ export function apply(ctx) {
           break;
         }
       }
-    } catch (error) {
-      if (!terminal) throw error;
+    } catch {
+      if (finished) return;
+      if (!terminal) {
+        await finish(1, "watch failed");
+        return;
+      }
     }
     if (!terminal) await finish(5);
     else if (phase === "succeeded") await finish(id === attemptId ? 0 : 5);
@@ -84,8 +105,8 @@ export function apply(ctx) {
     void relay();
   };
 
-  const cancel = async (line) => {
-    const id = line.slice("cancel ".length).trim();
+  const cancel = async (frame) => {
+    const id = frame.slice("cancel ".length).trim();
     if (attemptId === undefined || id !== attemptId) {
       await diagnostic("ignored cancel for another attempt");
       return;
@@ -96,32 +117,45 @@ export function apply(ctx) {
   const eof = async () => {
     if (finished) return;
     if (attemptId === undefined) {
-      await diagnostic("stdin ended before start");
-      await finish(5);
+      await finish(5, "stdin ended before start");
       return;
     }
     await account.cancelSignIn(attemptId);
   };
 
-  const handleLine = async (text) => {
+  const handleFrame = async (frame) => {
     if (finished) return;
-    if (text === "start") {
+    if (frame === "start") {
       await start();
       return;
     }
-    if (text.startsWith("cancel ")) {
-      await cancel(text);
+    if (frame.startsWith("cancel ")) {
+      await cancel(frame);
       return;
     }
-    await diagnostic("unknown trigger line, exiting 5");
-    await finish(5);
+    await finish(5, "unknown trigger line, exiting 5");
   };
 
-  rl = createInterface({ input: internals.stdin, crlfDelay: Infinity });
-  rl.on("line", (text) => {
-    queue = queue.then(() => handleLine(text));
-  });
-  rl.on("close", () => {
-    queue = queue.then(() => eof());
-  });
+  const onData = (chunk) => {
+    buffer += chunk;
+    let index;
+    while ((index = buffer.indexOf("\n")) !== -1) {
+      let frame = buffer.slice(0, index);
+      buffer = buffer.slice(index + 1);
+      if (frame.endsWith("\r")) frame = frame.slice(0, -1);
+      enqueue(() => handleFrame(frame));
+    }
+  };
+
+  function onEnd() {
+    if (ended) return;
+    ended = true;
+    buffer = ""; // A partial final frame is not a command.
+    enqueue(eof);
+  }
+
+  internals.stdin.setEncoding?.("utf8");
+  internals.stdin.on("data", onData);
+  internals.stdin.on("end", onEnd);
+  internals.stdin.on("close", onEnd);
 }
