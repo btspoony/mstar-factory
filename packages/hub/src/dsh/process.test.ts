@@ -307,6 +307,30 @@ process.stdout.write("leader-done");
     expect(signals).toEqual([]);
   });
 
+  it("keeps a gone observation across the exit wait instead of re-probing a reused group", async () => {
+    const signals: string[] = [];
+    const probes: number[] = [];
+    const child = {
+      pid: 4244,
+      exited: new Promise((resolve) => {
+        setTimeout(() => resolve({ code: 0, signal: null }), 5);
+      }),
+      terminate: () => signals.push("SIGKILL"),
+      forceClose: () => signals.push("forceClose"),
+    } as unknown as TreeChild;
+    const kill = (): true => {
+      probes.push(probes.length);
+      // Only the first sample says gone; a later sample describes a reused live group.
+      if (probes.length === 1) throw Object.assign(new Error("ESRCH"), { code: "ESRCH" });
+      return true;
+    };
+
+    // The observation is final: a group gone before the wait is neither re-probed nor signalled.
+    expect(await terminateAndReclaim(child, { kill })).toBe("gone");
+    expect(probes).toHaveLength(1);
+    expect(signals).toEqual([]);
+  });
+
   it("stops a live group and proves it gone", async () => {
     const signals: string[] = [];
     let release = (): void => undefined;

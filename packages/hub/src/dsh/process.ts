@@ -444,12 +444,16 @@ export async function terminateAndReclaim(
   child: TreeChild,
   options: TreeGoneOptions = {},
 ): Promise<TreeState> {
-  // Mirrors the collector's abort guard: an already-released group is awaited, never signalled.
-  if (treeState(child.pid, options) !== "gone") {
-    child.terminate("SIGKILL");
-    // An escaped descendant can hold the stdio pipes open forever: bound the wait.
-    child.forceClose?.();
+  // Mirrors the collector's abort guard: the initial observation is final, so a group
+  // already released before the wait is awaited only — never re-probed or signalled,
+  // because the pid may belong to an unrelated reused group by then.
+  if (treeState(child.pid, options) === "gone") {
+    await child.exited;
+    return "gone";
   }
+  child.terminate("SIGKILL");
+  // An escaped descendant can hold the stdio pipes open forever: bound the wait.
+  child.forceClose?.();
   await child.exited;
   let group = await awaitTreeGone(child.pid, options);
   if (group !== "gone") {
