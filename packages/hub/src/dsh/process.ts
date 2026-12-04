@@ -310,6 +310,13 @@ export async function collectTree(
       stderrBytes += kept.length;
     });
     const exit = await child.exited;
+    // EOF hand-off: the observer's incremental decoders can still hold an incomplete UTF-8
+    // sequence. Flushing them makes the trailing bytes visible (as the replacement character)
+    // instead of silently dropping them before the caller validates the stream.
+    const stdoutTail = stdoutDecoder.end();
+    if (stdoutTail.length > 0) observe.onStdout?.(stdoutTail);
+    const stderrTailNow = stderrDecoder.end();
+    if (stderrTailNow.length > 0) observe.onStderr?.(stderrTailNow);
     // Only the exit-event snapshot cannot lose the descendant to the stdio close wait or to the
     // descendant's own later exit.
     const beforeReclaim = child.descendantsAtLeaderExit;

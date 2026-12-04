@@ -8,3 +8,15 @@ export type {
   ProbeReport,
   ProbeStatus,
 } from "./env-probe.js";
+export {
+  createSigninService,
+  SIGNIN_CANCEL_GRACE_MS,
+  SIGNIN_DEADLINE_MS,
+  type SigninAttempt,
+  type SigninCancel,
+  type SigninErrorCode,
+  type SigninReason,
+  type SigninService,
+  type SigninStart,
+  type SigninStatus,
+} from "./signin.js";
