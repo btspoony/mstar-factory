@@ -629,6 +629,59 @@ describe("createSigninCard", () => {
       expect(h.card.state()).toEqual({ status: "starting", attemptId: id });
     });
 
+    it("a stale generation's buffered frames cannot suppress the replacement snapshot", async () => {
+      const h = harness();
+      const g1 = h.card.reconcile(1);
+      // G1 buffers a non-terminal frame for A.
+      h.card.onFrame({
+        type: "signin.attempt",
+        attemptId: "a-1",
+        status: "awaiting_browser",
+        authorizeUrl: URL,
+      });
+      // The stream dies, A settles in the gap, and a replacement stream asks
+      // for the authoritative terminal.
+      h.card.onFrame({ type: "hub.disconnected" });
+      const g2 = h.card.reconcile(2);
+      const statuses = h.pending.filter((call) => call.command === "signin_status");
+      expect(statuses).toHaveLength(2);
+
+      // The dead stream's reply settles first: it must neither apply nor replay.
+      statuses[0]!.resolve({
+        available: true,
+        attempt: { attemptId: "a-1", status: "awaiting_browser", authorizeUrl: URL },
+      });
+      await g1;
+      expect(h.card.state()).toEqual({ status: "idle" });
+
+      // The replacement's terminal snapshot still wins.
+      statuses[1]!.resolve({
+        available: true,
+        attempt: { attemptId: "a-1", status: "succeeded" },
+      });
+      await g2;
+      expect(h.card.state()).toEqual({ status: "succeeded", attemptId: "a-1" });
+      expect(canRetry(h.card.state())).toBe(true);
+    });
+
+    it("a fenced start settling after disconnect issues no dead-generation read", async () => {
+      const h = harness();
+      const started = h.card.start();
+      const id = h.attemptIdOf("signin_start");
+      const g1 = h.card.reconcile(1);
+      h.settle("signin_status", { available: true, attempt: null }); // fenced
+      await g1;
+      expect(h.card.state()).toEqual({ status: "starting", attemptId: id });
+
+      // The stream dies before the start settles.
+      h.card.onFrame({ type: "hub.disconnected" });
+      h.settle("signin_start", startedOk(id));
+      await started;
+      // No restore is issued for the dead generation.
+      expect(h.pending.filter((call) => call.command === "signin_status")).toHaveLength(0);
+      expect(h.card.state()).toEqual({ status: "starting", attemptId: id });
+    });
+
     it("a replacement stream gets its own restore and discards the old reply", async () => {
       const h = harness();
       const first = h.card.reconcile(1);
@@ -818,6 +871,41 @@ describe("createSigninCard", () => {
       h.settle("signin_cancel", { attemptId: "busy-c", status: "cancelled" });
       await second;
       expect(h.card.state()).toEqual({ status: "cancelled", attemptId: "busy-c" });
+    });
+
+    it("a new attempt's first Cancel waits for the previous cancel transport", async () => {
+      const h = harness();
+      // A is confirmed and its cancel transport is held open.
+      const first = h.card.start();
+      const firstId = h.attemptIdOf("signin_start");
+      h.settle("signin_start", startedOk(firstId));
+      await first;
+      const firstCancel = h.card.cancel();
+      expect(h.attemptIdOf("signin_cancel")).toBe(firstId);
+
+      // A settles while that transport is still in flight; B starts and the
+      // user cancels before B has an answer.
+      h.card.onFrame({ type: "signin.attempt", attemptId: firstId, status: "cancelled" });
+      const second = h.card.start();
+      const secondId = h.attemptIdOf("signin_start");
+      await h.card.cancel();
+      h.settle("signin_start", startedOk(secondId));
+      await second;
+      expect(h.calls.filter((call) => call.command === "signin_cancel")).toHaveLength(1);
+      expect(h.pending.filter((call) => call.command === "signin_cancel")).toHaveLength(1);
+
+      // The held transport answers; B's retained intent is sent once for B.
+      h.settle("signin_cancel", { attemptId: firstId, status: "cancelled" });
+      await firstCancel;
+      await Promise.resolve();
+      await Promise.resolve();
+      const cancels = h.calls.filter((call) => call.command === "signin_cancel");
+      expect(cancels).toHaveLength(2);
+      expect(cancels[1]!.args).toEqual({ attemptId: secondId });
+      h.settle("signin_cancel", { attemptId: secondId, status: "cancelling" });
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(h.card.state()).toEqual({ status: "cancelling", attemptId: secondId });
     });
 
     it("a repeated Cancel during the cancel transport does not leak into the next start", async () => {
