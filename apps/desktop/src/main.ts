@@ -58,18 +58,22 @@ const card = createSigninCard({
   invoke: (command, args) => invoke(command, args),
   render: renderSignin,
   isLive: () => !flow.state().disposed,
+  onShellError: showShellError,
 });
+
+function showShellError(error: { code: string; message: string } | null): void {
+  if (error === null || flow.state().disposed) return;
+  signinHintLine.hidden = false;
+  signinHintLine.textContent = error.message;
+}
 
 signinPrimaryButton.addEventListener("click", () => {
-  void card.start().then((error) => {
-    if (error !== null && !flow.state().disposed) {
-      signinHintLine.hidden = false;
-      signinHintLine.textContent = error.message;
-    }
-  });
+  void card.start().then(showShellError);
 });
 
-signinCancelButton.addEventListener("click", () => void card.cancel());
+signinCancelButton.addEventListener("click", () => {
+  void card.cancel().then(showShellError);
+});
 
 const flow = createRefreshFlow({
   invoke: (command, args) => invoke(command, args),

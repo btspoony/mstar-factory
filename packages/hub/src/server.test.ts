@@ -1801,6 +1801,18 @@ describe("hub sign-in routes", () => {
     expect((await send(without.base, "GET", "/signin", undefined, { token: null })).status).toBe(401);
   });
 
+  it("reports SHUTTING_DOWN on the read path while the service is stopped but the hub serves", async () => {
+    const last: SigninAttempt = { attemptId: ATTEMPT, status: "cancelled" };
+    // While the listener is closing every request answers 503; this is the
+    // state a refused close leaves behind, where the Hub serves again.
+    const { base } = await startHub(0, undefined, {
+      signin: aSignin({ current: () => last, isStopped: () => true }),
+    });
+    const read = await send(base, "GET", "/signin");
+    expect(read.status).toBe(200);
+    expect(read.body).toEqual({ available: false, reason: "SHUTTING_DOWN", attempt: last });
+  });
+
   it("keeps the read surface and the commands consistent after a failed reclaim", async () => {
     const last: SigninAttempt = { attemptId: ATTEMPT, status: "cancelled" };
     let stops = 0;
