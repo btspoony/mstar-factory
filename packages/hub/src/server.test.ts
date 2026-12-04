@@ -1951,4 +1951,22 @@ describe("hub sign-in routes", () => {
     expect(forced.attempts.at(-1)).toEqual({ type: "signin.attempt", attemptId: ATTEMPT, status: "cancelled" });
     expect(forced.service.current()).toEqual({ attemptId: ATTEMPT, status: "cancelled" });
   });
+
+  it("fails the close when sign-in cannot verify its tree", async () => {
+    let calls = 0;
+    const hub = await startHub(0, undefined, {
+      signin: aSignin({
+        stop: async () => {
+          calls += 1;
+          // The first join cannot prove the tree is gone; the retry after a forced escalation can.
+          if (calls === 1) {
+            throw new Error(`SIGNIN_TREE_UNRECLAIMED: attempt ${ATTEMPT} left a alive tree after reclaim`);
+          }
+        },
+      }),
+    });
+    // The close is not "joined" while the tree may still run: the failure reaches the caller.
+    await expect(hub.server.close()).rejects.toThrow(/^SIGNIN_TREE_UNRECLAIMED: attempt attempt-01 left a alive tree/);
+    expect(calls).toBe(1);
+  });
 });

@@ -10,6 +10,7 @@ import { DSH_PIN, type RunDsh } from "./dsh/pin.ts";
 import type { TreeChild, TreeExit, TreeOptions, TreeState } from "./dsh/process.ts";
 import type { HomeIdentity } from "./dsh/snapshot.ts";
 import {
+  collectSignin,
   createSigninService,
   openerCommand,
   platformOpenUrl,
@@ -75,7 +76,8 @@ const dirs: string[] = [];
 
 afterEach(async () => {
   for (const release of heldWrites.splice(0)) release();
-  for (const service of services.splice(0)) await service.stop(true);
+  // An unreclaimed tree deliberately makes `stop` fail; teardown still finishes every fixture.
+  for (const service of services.splice(0)) await service.stop(true).catch(() => undefined);
   for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
 });
 
@@ -157,8 +159,9 @@ interface Script {
   readonly aborts: () => number;
   readonly push: (line: string) => void;
   readonly end: (code: number | null, signal?: NodeJS.Signals | null) => void;
-  readonly survive: () => void;
+  readonly survive: (state?: TreeState) => void;
   readonly expire: () => void;
+  readonly spawnFail: (code: string) => void;
   /** Holds every later frame write's callback until `release()` or `fail()`. */
   readonly hold: () => void;
   readonly release: () => void;
@@ -173,6 +176,7 @@ function script(options: TreeOptions, settings: ScriptSettings, changes: () => v
   const frames: string[] = [];
   const deadline = { expired: false };
   const descendants = { value: "gone" as TreeState };
+  let spawnFailure: NodeJS.ErrnoException | undefined;
   const held: ((error: Error | null) => void)[] = [];
   let gated = settings.gateWrites === true;
   let pending = "";
@@ -218,7 +222,9 @@ function script(options: TreeOptions, settings: ScriptSettings, changes: () => v
     stdin,
     exited,
     deadline,
-    spawnError: undefined,
+    get spawnError() {
+      return spawnFailure;
+    },
     get descendantsAtLeaderExit() {
       return descendants.value;
     },
@@ -255,8 +261,11 @@ function script(options: TreeOptions, settings: ScriptSettings, changes: () => v
       changes();
     },
     end,
-    survive: () => {
-      descendants.value = "alive";
+    survive: (state = "alive") => {
+      descendants.value = state;
+    },
+    spawnFail: (code) => {
+      spawnFailure = Object.assign(new Error(`spawn ${code}`), { code });
     },
     expire: () => {
       deadline.expired = true;
@@ -668,7 +677,7 @@ describe("hub sign-in service", () => {
   it("fails BAD_FRAME on an unparsable line, a changed attempt id or a backwards phase", async () => {
     const cases: string[][] = [
       ["not json"],
-      [update("waiting-browser", { authorizeUrl: URL }), update("waiting-browser", { authorizeUrl: URL }, "another-id")],
+      [update("waiting-browser", { authorizeUrl: URL }), update("waiting-browser", { authorizeUrl: URL }, "11111111-2222-4333-8444-555555555555")],
       [update("exchanging"), update("initializing")],
     ];
     for (const lines of cases) {
@@ -795,6 +804,186 @@ describe("hub sign-in service", () => {
     // before it awaits `stop(true)`, or the run would never reach its collection.
     expect(f.events).toEqual([{ attemptId: ATTEMPT, status: "starting" }]);
     expect(f.scripts[0]?.frames).toEqual(["start"]);
+  });
+
+  it("verifies the startup identity before the guard runs", async () => {
+    const home = managedHome();
+    const events: SigninAttempt[] = [];
+    const changes = watch();
+    let asserted = 0;
+    const service = createSigninService({
+      ...home,
+      dshHome: { ...home.dshHome, ino: home.dshHome.ino + 1 },
+      assert: async () => {
+        asserted += 1;
+        changes.changed();
+        return ok;
+      },
+      emit: (attempt) => {
+        events.push(attempt);
+        changes.changed();
+      },
+    });
+    services.push(service);
+    service.start(ATTEMPT);
+    expect(await terminalOf(events, changes)).toEqual({ attemptId: ATTEMPT, status: "failed", reason: "HOME_CHANGED" });
+    expect(asserted).toBe(0);
+  });
+
+  it("rechecks the startup identity after the assertion before launching", async () => {
+    const home = managedHome();
+    const events: SigninAttempt[] = [];
+    const changes = watch();
+    let launched = false;
+    const service = createSigninService({
+      ...home,
+      assert: async () => {
+        // A replacement between the pre-check and the guard's asynchronous stages.
+        rmSync(home.dshHome.path, { recursive: true, force: true });
+        mkdirSync(home.dshHome.path);
+        changes.changed();
+        return ok;
+      },
+      launch: () => {
+        launched = true;
+        throw new Error("must not launch");
+      },
+      emit: (attempt) => {
+        events.push(attempt);
+        changes.changed();
+      },
+    });
+    services.push(service);
+    service.start(ATTEMPT);
+    expect(await terminalOf(events, changes)).toEqual({ attemptId: ATTEMPT, status: "failed", reason: "HOME_CHANGED" });
+    expect(launched).toBe(false);
+  });
+
+  it("observes protocol lines without retaining raw child output", async () => {
+    const token = "sk-live-0123456789abcdef0123456789abcdef";
+    const child = script({ deadlineMs: 1_000 }, {}, () => undefined);
+    const seen: string[] = [];
+    const collecting = collectSignin(child.child, (text) => seen.push(text));
+    child.push(
+      JSON.stringify({
+        type: "snapshot",
+        state: { attempt: { id: DSH_ID, phase: "waiting-browser", authorizeUrl: `${URL}?token=${token}` }, note: token },
+      }),
+    );
+    child.child.stderr.emit("data", Buffer.from(`debug ${token}\n`));
+    child.end(0);
+    const collected = await collecting;
+    // Framing still sees the text; the collection boundary retains neither stream.
+    expect(seen.join("")).toContain(token);
+    expect(collected.stdout).toBe("");
+    expect(collected.stderr).toBe("");
+  });
+
+  it("keeps the slot and fails the shutdown when reclaim leaves a tree", async () => {
+    for (const tree of ["alive", "unverified"] as const) {
+      const f = fixture();
+      f.service.start(ATTEMPT);
+      await f.watch.until(() => f.scripts.length === 1);
+      f.scripts[0]?.push(update("cancelled"));
+      f.scripts[0]?.survive(tree);
+      f.scripts[0]?.end(2);
+      expect(await terminal(f)).toEqual({ attemptId: ATTEMPT, status: "cancelled" });
+      // Settlement is not reclaim: the terminal attempt still owns the slot.
+      expect(f.service.start("attempt-02")).toEqual({
+        ok: false,
+        code: "SIGNIN_BUSY",
+        attempt: { attemptId: ATTEMPT, status: "cancelled" },
+      });
+      await expect(f.service.stop()).rejects.toThrow(
+        new RegExp(`^SIGNIN_TREE_UNRECLAIMED: attempt ${ATTEMPT} left a ${tree} tree after reclaim`),
+      );
+    }
+  });
+
+  it("validates the stream through collection end after a terminal frame", async () => {
+    const bad = fixture();
+    bad.service.start(ATTEMPT);
+    await bad.watch.until(() => bad.scripts.length === 1);
+    bad.scripts[0]?.push(update("succeeded"));
+    bad.scripts[0]?.push("not a frame");
+    bad.scripts[0]?.end(0);
+    expect(await terminal(bad)).toEqual({ attemptId: ATTEMPT, status: "failed", reason: "BAD_FRAME" });
+
+    const contradictory = fixture();
+    contradictory.service.start(ATTEMPT);
+    await contradictory.watch.until(() => contradictory.scripts.length === 1);
+    contradictory.scripts[0]?.push(update("succeeded"));
+    contradictory.scripts[0]?.push(update("cancelled"));
+    contradictory.scripts[0]?.end(0);
+    expect(await terminal(contradictory)).toEqual({ attemptId: ATTEMPT, status: "failed", reason: "BAD_FRAME" });
+
+    const repeat = fixture();
+    repeat.service.start(ATTEMPT);
+    await repeat.watch.until(() => repeat.scripts.length === 1);
+    repeat.scripts[0]?.push(update("succeeded"));
+    repeat.scripts[0]?.push(update("succeeded"));
+    repeat.scripts[0]?.end(0);
+    expect(await terminal(repeat)).toEqual({ attemptId: ATTEMPT, status: "succeeded" });
+  });
+
+  it("never opens the browser for an attempt cancelled before the URL frame", async () => {
+    const f = fixture();
+    f.service.start(ATTEMPT);
+    await f.watch.until(() => f.scripts.length === 1);
+    f.scripts[0]?.push(update("initializing"));
+    f.service.cancel(ATTEMPT);
+    await f.watch.until(() => f.scripts[0]?.frames.includes(`cancel ${DSH_ID}`) === true);
+    f.scripts[0]?.push(update("waiting-browser", { authorizeUrl: URL }));
+    expect(f.opens).toEqual([]);
+    expect(f.events.at(-1)).toMatchObject({ status: "cancelling" });
+    f.scripts[0]?.push(update("cancelled"));
+    f.scripts[0]?.end(2);
+    expect(await terminal(f)).toEqual({ attemptId: ATTEMPT, status: "cancelled" });
+  });
+
+  it("maps a real spawn failure from the child's spawnError", async () => {
+    const missing = fixture();
+    missing.service.start(ATTEMPT);
+    await missing.watch.until(() => missing.scripts.length === 1);
+    missing.scripts[0]?.spawnFail("ENOENT");
+    missing.scripts[0]?.end(null);
+    expect(await terminal(missing)).toEqual({ attemptId: ATTEMPT, status: "failed", reason: "EXECUTABLE_MISSING" });
+
+    const refusedSpawn = fixture();
+    refusedSpawn.service.start(ATTEMPT);
+    await refusedSpawn.watch.until(() => refusedSpawn.scripts.length === 1);
+    refusedSpawn.scripts[0]?.spawnFail("EMFILE");
+    refusedSpawn.scripts[0]?.end(null);
+    expect(await terminal(refusedSpawn)).toEqual({ attemptId: ATTEMPT, status: "failed", reason: "LAUNCH_FAILED" });
+  });
+
+  it("never dispatches a non-HTTPS authorize URL", async () => {
+    for (const url of ["file:///etc/passwd", "http://127.0.0.1:9/oauth/callback"]) {
+      const f = fixture();
+      f.service.start(ATTEMPT);
+      await f.watch.until(() => f.scripts.length === 1);
+      f.scripts[0]?.push(update("waiting-browser", { authorizeUrl: url }));
+      await f.watch.until(() => f.events.some((event) => event.authorizeUrl === url));
+      expect(f.opens).toEqual([]);
+      expect(f.events.at(-1)).toEqual({ attemptId: ATTEMPT, status: "awaiting_browser", authorizeUrl: url, reason: "BROWSER_OPEN_FAILED" });
+      f.scripts[0]?.push(update("succeeded"));
+      f.scripts[0]?.end(0);
+      expect(await terminal(f)).toEqual({ attemptId: ATTEMPT, status: "succeeded" });
+    }
+  });
+
+  it("refuses a dsh attempt id that is not the pinned UUID", async () => {
+    // The same id on the terminal frame: the changed-id rule cannot catch these, only the shape can.
+    for (const id of ["not-a-uuid", `x\ncancel ${DSH_ID}`]) {
+      const f = fixture();
+      f.service.start(ATTEMPT);
+      await f.watch.until(() => f.scripts.length === 1);
+      f.scripts[0]?.push(update("waiting-browser", { authorizeUrl: URL }, id));
+      f.scripts[0]?.push(update("cancelled", {}, id));
+      f.scripts[0]?.end(2);
+      expect(await terminal(f)).toEqual({ attemptId: ATTEMPT, status: "failed", reason: "BAD_FRAME" });
+      expect(f.scripts[0]?.frames).toEqual(["start"]);
+    }
   });
 
   it("refuses a cancel for another or a finished attempt", async () => {

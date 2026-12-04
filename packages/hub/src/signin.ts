@@ -5,7 +5,7 @@
  */
 import { spawn } from "node:child_process";
 import { assertDsh, guardedEnv, type DshTarget, type GuardReport } from "./dsh/guard.ts";
-import { collectHeadless, launchTree, type Collected, type TreeChild } from "./dsh/process.ts";
+import { collectTree, launchTree, OUTPUT_LIMIT_BYTES, type Collected, type TreeChild, type TreeState } from "./dsh/process.ts";
 import { containedDestinations, verifyHomePath, type HomeIdentity } from "./dsh/snapshot.ts";
 
 /** The Hub's reclaim backstop for one attempt; dsh's own `attemptTimeoutMs` expires at 600 000 ms. */
@@ -14,6 +14,8 @@ export const SIGNIN_DEADLINE_MS = 660_000;
 export const SIGNIN_CANCEL_GRACE_MS = 5_000;
 
 const ATTEMPT_ID = /^[A-Za-z0-9_-]{8,64}$/;
+/** The pinned dsh mints `randomUUID()`; anything else is refused before it reaches a trigger line. */
+const DSH_ATTEMPT_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 /** The desktop mints the attempt id; this rule is the only shape the Hub accepts on the wire. */
 export function isAttemptId(value: unknown): value is string {
@@ -35,6 +37,15 @@ export function platformOpenUrl(url: string, spawner: typeof spawn = spawn): Pro
     child.once("error", reject);
     child.once("spawn", () => resolve());
   });
+}
+
+/** Only an HTTPS authorize URL may reach a platform opener; anything else is not dispatched. */
+function isHttpsUrl(value: string): boolean {
+  try {
+    return new URL(value).protocol === "https:";
+  } catch {
+    return false;
+  }
 }
 
 const PHASES = ["initializing", "waiting-browser", "exchanging", "committing", "succeeded", "cancelled", "expired", "failed"] as const;
@@ -193,6 +204,22 @@ function errorCodeOf(error: unknown): unknown {
   return error !== null && typeof error === "object" && "code" in error ? error.code : undefined;
 }
 
+function survivorsOf(collected: Collected): TreeState {
+  return collected.descendantsBeforeReclaim !== "gone" ? collected.descendantsBeforeReclaim : collected.descendants;
+}
+
+/**
+ * The sign-in one-shot: stdout is observed only, and neither stream is retained. The protocol is
+ * line data, so a token-shaped field in a rejected frame or on stderr must not stay in Hub memory.
+ */
+export function collectSignin(child: TreeChild, observe: (text: string) => void): Promise<Collected> {
+  return collectTree(
+    child,
+    { stdoutBytes: OUTPUT_LIMIT_BYTES, stdoutMode: "count", stderrBytes: 0 },
+    { onStdout: observe },
+  );
+}
+
 export function createSigninService(deps: SigninDeps): SigninService {
   const {
     executable,
@@ -209,6 +236,8 @@ export function createSigninService(deps: SigninDeps): SigninService {
   let attempt: SigninAttempt | null = null;
   let active: Active | undefined;
   let stopped = false;
+  /** The last attempt whose tree outlived the bounded reclaim: its slot is never released. */
+  let cleanupFailure: { readonly attemptId: string; readonly tree: TreeState } | undefined;
 
   /** Emits only a changed attempt: the bus keeps order, so a duplicate frame is noise. */
   const publish = (next: SigninAttempt): void => {
@@ -264,7 +293,7 @@ export function createSigninService(deps: SigninDeps): SigninService {
 
   const readLine = (a: Active, line: string): void => {
     if (a.frame !== undefined) return;
-    if (a.phase !== undefined && TERMINAL.includes(a.phase)) return;
+    const decided = a.phase !== undefined && TERMINAL.includes(a.phase);
     let update: unknown;
     try {
       update = JSON.parse(line);
@@ -278,10 +307,21 @@ export function createSigninService(deps: SigninDeps): SigninService {
     if (view === null || typeof view !== "object") return badFrame(a);
     const { id, phase, authorizeUrl, expiresAt, errorCode } = view as Record<string, unknown>;
     if (typeof id !== "string" || typeof phase !== "string") return badFrame(a);
-    if (a.dshId === undefined) a.dshId = id;
-    else if (a.dshId !== id) return badFrame(a);
+    if (a.dshId === undefined) {
+      // The id is written back as a trigger line on cancel: only the pinned UUID shape is retained.
+      if (!DSH_ATTEMPT_ID.test(id)) return badFrame(a);
+      a.dshId = id;
+    } else if (a.dshId !== id) {
+      return badFrame(a);
+    }
     const index = PHASES.indexOf(phase as Phase);
     if (index === -1 || index < a.phaseIndex) return badFrame(a);
+    // The first terminal phase is the candidate verdict, but validation continues through the
+    // collection: only a repeat of that phase is tolerable, and a bad line still ends as BAD_FRAME.
+    if (decided) {
+      if (phase !== a.phase) return badFrame(a);
+      return;
+    }
     a.phaseIndex = index;
     a.phase = phase as Phase;
     a.committing = phase === "committing";
@@ -300,7 +340,8 @@ export function createSigninService(deps: SigninDeps): SigninService {
       stopEscalation(a);
       return;
     }
-    if (a.phase === "waiting-browser" && a.authorizeUrl !== undefined && !a.opened) {
+    // A cancelled attempt causes no further external effect: its URL is never dispatched.
+    if (a.phase === "waiting-browser" && a.authorizeUrl !== undefined && !a.opened && !a.cancelled) {
       const url = a.authorizeUrl;
       a.opened = true;
       a.opening = true;
@@ -311,14 +352,22 @@ export function createSigninService(deps: SigninDeps): SigninService {
         if (!owns(a) || a.phase === undefined || statusFor(a.phase) !== "awaiting_browser") return;
         repaint();
       };
-      void openUrl(url).then(
-        () => settled(() => publishUpdate(a, "awaiting_browser")),
-        () =>
-          settled(() => {
-            a.reason = "BROWSER_OPEN_FAILED";
-            publishUpdate(a, "awaiting_browser");
-          }),
-      );
+      if (isHttpsUrl(url)) {
+        void openUrl(url).then(
+          () => settled(() => publishUpdate(a, "awaiting_browser")),
+          () =>
+            settled(() => {
+              a.reason = "BROWSER_OPEN_FAILED";
+              publishUpdate(a, "awaiting_browser");
+            }),
+        );
+      } else {
+        // The single opener decision for this attempt is spent on a URL no platform opener may take.
+        settled(() => {
+          a.reason = "BROWSER_OPEN_FAILED";
+          publishUpdate(a, "awaiting_browser");
+        });
+      }
       return;
     }
     // While the opener is pending, exchanging/committing must not publish `awaiting_browser`.
@@ -339,10 +388,17 @@ export function createSigninService(deps: SigninDeps): SigninService {
   };
 
   /** The resolved terminal mapping: dsh's last phase plus how the tree actually exited. */
-  const outcome = (a: Active, child: TreeChild, collected: Collected): SigninAttempt => {
+  const outcome = (a: Active, child: TreeChild, collected: Collected, survivors: TreeState): SigninAttempt => {
     if (a.frame !== undefined) return { attemptId: a.attemptId, status: "failed", reason: a.frame };
+    // A failed spawn never produced a tree, and reports through the child's own error.
+    if (child.spawnError !== undefined) {
+      return {
+        attemptId: a.attemptId,
+        status: "failed",
+        reason: child.spawnError.code === "ENOENT" ? "EXECUTABLE_MISSING" : "LAUNCH_FAILED",
+      };
+    }
     if (a.phase === "succeeded") {
-      const survivors = collected.descendantsBeforeReclaim !== "gone" ? collected.descendantsBeforeReclaim : collected.descendants;
       if (survivors !== "gone") return { attemptId: a.attemptId, status: "failed", reason: "DESCENDANTS_ALIVE" };
       const clean =
         collected.exit.code === 0 &&
@@ -368,11 +424,26 @@ export function createSigninService(deps: SigninDeps): SigninService {
     return { attemptId: a.attemptId, status: "failed", reason: "BAD_OUTPUT" };
   };
 
+  /** The startup identity gates every side-effecting use of the managed runtime. */
+  const identityHolds = (): boolean => {
+    try {
+      verifyHomePath(dshHome);
+      return containedDestinations(dshHome.path, executable).ok;
+    } catch {
+      return false;
+    }
+  };
+
   const run = async (a: Active): Promise<void> => {
     try {
       // A cancel that landed before the scheduled run starts never reaches the guard.
       if (a.signal.signal.aborted) {
         publish({ attemptId: a.attemptId, status: "cancelled" });
+        return;
+      }
+      // Before the first side-effecting assertion: a replaced home never runs the guard.
+      if (!identityHolds()) {
+        publish({ attemptId: a.attemptId, status: "failed", reason: "HOME_CHANGED" });
         return;
       }
       let report: GuardReport;
@@ -393,11 +464,8 @@ export function createSigninService(deps: SigninDeps): SigninService {
         publish({ attemptId: a.attemptId, status: "failed", reason: "ASSERT_FAILED" });
         return;
       }
-      try {
-        verifyHomePath(dshHome);
-        const contained = containedDestinations(dshHome.path, executable);
-        if (!contained.ok) throw new Error(contained.path);
-      } catch {
+      // The guard's asynchronous stages are another hand-off: the identity must still hold.
+      if (!identityHolds()) {
         publish({ attemptId: a.attemptId, status: "failed", reason: "HOME_CHANGED" });
         return;
       }
@@ -425,7 +493,7 @@ export function createSigninService(deps: SigninDeps): SigninService {
 
       a.child = child;
       // The observer is attached before the trigger is written: no line of the first update is lost.
-      const collecting = collectHeadless(child, { onStdout: (text) => consume(a, text) });
+      const collecting = collectSignin(child, (text) => consume(a, text));
       try {
         await writeFrame(child, "start\n");
       } catch {
@@ -433,12 +501,15 @@ export function createSigninService(deps: SigninDeps): SigninService {
         child.terminate();
       }
       const collected = await collecting;
-      publish(outcome(a, child, collected));
+      const survivors = survivorsOf(collected);
+      // Settlement is not reclaim: the slot is released only when the tree is verified gone.
+      if (survivors !== "gone") cleanupFailure = { attemptId: a.attemptId, tree: survivors };
+      publish(outcome(a, child, collected, survivors));
     } catch {
       publish({ attemptId: a.attemptId, status: "failed", reason: a.child === undefined ? "LAUNCH_FAILED" : "BAD_OUTPUT" });
     } finally {
       clearTimeout(a.grace);
-      if (active === a) active = undefined;
+      if (active === a && cleanupFailure?.attemptId !== a.attemptId) active = undefined;
     }
   };
 
@@ -466,6 +537,8 @@ export function createSigninService(deps: SigninDeps): SigninService {
     if (!isAttemptId(attemptId)) return { ok: false, code: "BAD_REQUEST" };
     const a = active;
     if (a === undefined || a.attemptId !== attemptId) return { ok: false, code: "SIGNIN_NOT_ACTIVE" };
+    // A decided attempt is only joined or awaited; a cancel must never repaint its terminal status.
+    if (a.phase !== undefined && TERMINAL.includes(a.phase)) return { ok: false, code: "SIGNIN_NOT_ACTIVE" };
     if (a.cancelled) return { ok: true, attempt: attempt ?? attemptOf(a, "cancelling", undefined) };
     a.cancelled = true;
     publishUpdate(a, "cancelling");
@@ -506,12 +579,21 @@ export function createSigninService(deps: SigninDeps): SigninService {
         if (force) {
           stopEscalation(a);
           a.signal.abort();
-        } else {
+        } else if (a.phase === undefined || !TERMINAL.includes(a.phase)) {
+          // A decided attempt is only joined: cancelling it would repaint a terminal status.
           cancel(a.attemptId);
         }
       }
       stopped = true;
-      if (a !== undefined) await a.done;
+      if (a !== undefined) {
+        await a.done;
+        // A shutdown that cannot prove the tree is gone must not report a completed join.
+        if (cleanupFailure !== undefined && cleanupFailure.attemptId === a.attemptId) {
+          throw new Error(
+            `SIGNIN_TREE_UNRECLAIMED: attempt ${a.attemptId} left a ${cleanupFailure.tree} tree after reclaim`,
+          );
+        }
+      }
     },
   };
 }
