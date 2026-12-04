@@ -211,6 +211,10 @@ struct SigninState {
     /// is already out. Kept apart from `attempt`, so a refused start never
     /// overwrites the live attempt a close must still cancel.
     pending: Option<PendingStart>,
+    /// The attempt id whose request was handed to transport and has not settled.
+    /// Kept outside `PendingStart`: a shutdown timeout clears the marker, but a
+    /// late answer must still know that the request was posted.
+    posted: Option<String>,
 }
 
 enum Attempt {
@@ -279,12 +283,13 @@ impl SigninAttemptCell {
     /// Keeps ownership when the Hub could not be asked: the next retry or the
     /// shutdown reconciles it again.
     fn keep_ambiguous(&self, attempt_id: &str) {
-        self.state.lock().unwrap_or_else(PoisonError::into_inner).pending =
-            Some(PendingStart {
-                attempt_id: attempt_id.to_string(),
-                posting: false,
-                reconcile: true,
-            });
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.pending = Some(PendingStart {
+            attempt_id: attempt_id.to_string(),
+            posting: false,
+            reconcile: true,
+        });
+        state.posted = None;
     }
 
     /// The attempt the Hub named becomes the confirmed one and the slot is clear.
@@ -292,6 +297,7 @@ impl SigninAttemptCell {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         state.attempt = Some(Attempt::Recorded(attempt_id.to_string()));
         state.pending = None;
+        state.posted = None;
     }
 
     /// The admitted start's transition to an actual request, in one critical
@@ -303,6 +309,8 @@ impl SigninAttemptCell {
             if state.pending.as_ref().is_some_and(|pending| pending.attempt_id == attempt_id) {
                 state.pending = None;
             }
+            // No request was built: nothing about this start can be posted.
+            state.posted = None;
             return Err(shutdown_refused());
         }
         state.pending = Some(PendingStart {
@@ -310,6 +318,7 @@ impl SigninAttemptCell {
             posting: true,
             reconcile: false,
         });
+        state.posted = Some(attempt_id.to_string());
         Ok(())
     }
 
@@ -327,11 +336,12 @@ impl SigninAttemptCell {
                     .unwrap_or(requested);
                 self.record_attempt(attempt_id);
             }
-            Err(error) if self.start_proved_nothing(error) => {
+            Err(error) if self.start_proved_nothing(requested, error) => {
                 let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
                 if state.pending.as_ref().is_some_and(|pending| pending.attempt_id == requested) {
                     state.pending = None;
                 }
+                state.posted = None;
             }
             Err(_) => self.keep_ambiguous(requested),
         }
@@ -344,15 +354,15 @@ impl SigninAttemptCell {
     /// 5xx — the code is flattened there — and it may have created the attempt,
     /// so that request stays the target for a shutdown to reconcile through
     /// `/signin`.
-    fn start_proved_nothing(&self, error: &ShellError) -> bool {
+    fn start_proved_nothing(&self, requested: &str, error: &ShellError) -> bool {
         match error.code.as_str() {
             "BAD_REQUEST" | "HUB_TOKEN_UNCONFIGURED" => true,
             "SIGNIN_UNAVAILABLE" => {
+                // The posted fact outlives the pending marker, which a shutdown
+                // timeout clears: a late 5xx for this request is still ambiguous
+                // rather than proof that the Hub created nothing.
                 let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-                // Only a request that never left proves nothing. Anything that
-                // reached settlement was posted and keeps its ownership.
-                state.shutting_down
-                    && state.pending.as_ref().is_none_or(|pending| !pending.posting)
+                state.posted.as_deref() != Some(requested)
             }
             _ => false,
         }
@@ -1932,6 +1942,47 @@ mod tests {
             );
             cell.finish_cancel();
         }
+    }
+
+    /// A shutdown that times out while the posted request is still in transport
+    /// clears the pending marker; the late 5xx must still know it was posted and
+    /// keep its reconciliation ownership for the next start.
+    #[tokio::test]
+    async fn a_late_5xx_after_a_timed_out_shutdown_keeps_its_ownership() {
+        let cell = Arc::new(SigninAttemptCell::default());
+        let (posted_tx, posted) = tokio::sync::oneshot::channel::<()>();
+        let (release_tx, release) = tokio::sync::oneshot::channel::<()>();
+        let starting = {
+            let cell = Arc::clone(&cell);
+            tokio::spawn(async move {
+                cell.start("attempt-1234", Some("token"), move |_body, _token| async move {
+                    let _ = posted_tx.send(());
+                    let _ = release.await;
+                    Ok((500, String::from(r#"{"error":{"code":"SIGNIN_UNAVAILABLE"}}"#)))
+                })
+                .await
+            })
+        };
+        posted.await.expect("the request is in transport");
+        assert!(cell.admit_shutdown());
+
+        // The deadline expires while the posted request still holds the flight:
+        // the decision completes and clears the pending marker.
+        shutdown_within(
+            &cell,
+            Duration::from_millis(50),
+            |_attempt_ids| async { Ok(()) },
+            || async { Ok(None) },
+        )
+        .await;
+        assert!(!cell.admit_shutdown(), "the timed-out decision is completed");
+
+        release_tx.send(()).expect("the request is parked");
+        let refused = starting.await.unwrap().unwrap_err();
+        assert_eq!(refused.code, "SIGNIN_UNAVAILABLE", "the public code is unchanged");
+        // The posted fact survived the timeout: the late answer stays the
+        // reconcile target instead of proving nothing.
+        assert!(cell.busy(), "the late 5xx keeps its ownership");
     }
 
     /// The local admission refusal is decided before a request exists: nothing
