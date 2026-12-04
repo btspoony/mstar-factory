@@ -174,11 +174,13 @@ export interface RefreshFlowDeps {
   readonly rows: () => ProbeRow[];
   /**
    * Sign-in reconciliation (`signin_status`), run inside the authenticated
-   * refresh path — after `read_hub_token` and a successful ping — so it fires
-   * on the initial load and on every later refresh/reconnect, never before the
-   * token is known. Must not reject.
+   * refresh path — after `read_hub_token`, a successful ping and a *live*
+   * subscription — so it fires on the initial load and on every later
+   * refresh/reconnect, never before the token is known and never for a stream
+   * that failed to attach. Receives that subscription's generation. Must not
+   * reject.
    */
-  readonly reconcile?: () => Promise<void>;
+  readonly reconcile?: (generation: number) => Promise<void>;
 }
 
 /** A snapshot of what the flow last told the page. */
@@ -374,7 +376,13 @@ export function createRefreshFlow(deps: RefreshFlowDeps): RefreshFlow {
     paint();
     await ensureSummarySubscription();
     if (disposed) return;
-    if (configured && tokenError === null && ping.ok) await deps.reconcile?.();
+    // A restore needs a live stream: the summary has no replay, so a snapshot
+    // taken without one could show an attempt whose terminal never arrives.
+    // A refused or already-ended attachment skips the restore but not the
+    // independent environment probe; the next refresh retries the attachment.
+    if (configured && tokenError === null && ping.ok && live !== null) {
+      await deps.reconcile?.(live);
+    }
     if (disposed) return;
     try {
       const report = (await deps.invoke("probe_env")) as ProbeReport;

@@ -87,7 +87,7 @@ const flow = createRefreshFlow({
   rows: () => rows,
   // Reconciliation rides the authenticated refresh path: after `read_hub_token`
   // and a good ping, on the initial load and every later refresh/reconnect.
-  reconcile: () => card.reconcile(),
+  reconcile: (generation) => card.reconcile(generation),
 });
 
 onLeave(window, () => void flow.dispose());

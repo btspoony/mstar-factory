@@ -228,7 +228,7 @@ describe("createRefreshFlow", () => {
     /** The injected document epoch; `null` leaves the global absent. */
     readonly docEpoch?: number | null;
     /** Sign-in reconciliation hook; recorded by the tests that pass it. */
-    readonly reconcile?: () => Promise<void>;
+    readonly reconcile?: (generation: number) => Promise<void>;
   }
 
   const report = (): ProbeReport => ({
@@ -500,6 +500,56 @@ describe("createRefreshFlow", () => {
     await running;
     expect(restored).toEqual(["reconciled"]);
     expect(h.state().live).toBe(1);
+  });
+
+  it("passes the live generation to the restore", async () => {
+    const generations: number[] = [];
+    const h = harness({
+      reconcile: async (generation: number) => {
+        generations.push(generation);
+      },
+    });
+    await h.flow.refresh();
+    expect(generations).toEqual([1]);
+  });
+
+  it("skips the restore after a refused subscription but still probes", async () => {
+    let reconciled = 0;
+    const h = harness({
+      subscribeError: shellError("HUB_UNREACHABLE", "the upgrade was refused"),
+      reconcile: async () => {
+        reconciled += 1;
+      },
+    });
+    await h.flow.refresh();
+    expect(h.state().live).toBeNull();
+    expect(reconciled, "no snapshot without a stream to receive its terminal").toBe(0);
+    expect(h.commands, "the environment probe is independent").toContain("probe_env");
+    expect(h.state().lastEvent).toBe("HUB_UNREACHABLE");
+
+    // A later manual refresh retries the attachment.
+    await h.flow.refresh();
+    expect(h.subscribeCount()).toBe(2);
+  });
+
+  it("skips the restore when the stream ends before it becomes live", async () => {
+    const gate = deferred<void>();
+    let reconciled = 0;
+    const h = harness({
+      subscribeGate: gate.promise,
+      reconcile: async () => {
+        reconciled += 1;
+      },
+    });
+    const running = h.flow.refresh();
+    await h.whenCommand("subscribe_hub_events");
+    // The socket reports its end while the invoke is still settling.
+    h.emit("hub.disconnected");
+    gate.resolve();
+    await running;
+    expect(h.state().live).toBeNull();
+    expect(reconciled).toBe(0);
+    expect(h.commands).toContain("probe_env");
   });
 
   it("overlapping refreshes share one subscription readiness", async () => {

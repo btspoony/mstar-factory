@@ -629,6 +629,40 @@ describe("createSigninCard", () => {
       expect(h.card.state()).toEqual({ status: "starting", attemptId: id });
     });
 
+    it("a replacement stream gets its own restore and discards the old reply", async () => {
+      const h = harness();
+      const first = h.card.reconcile(1);
+      expect(h.pending.filter((call) => call.command === "signin_status")).toHaveLength(1);
+      // The socket was replaced while the first snapshot was in flight: the new
+      // stream must not join the old generation's restore.
+      const second = h.card.reconcile(2);
+      const statuses = h.pending.filter((call) => call.command === "signin_status");
+      expect(statuses).toHaveLength(2);
+
+      statuses[1]!.resolve({
+        available: true,
+        attempt: { attemptId: "a-2", status: "awaiting_browser", authorizeUrl: URL },
+      });
+      await second;
+      expect(h.card.state()).toEqual({
+        status: "awaiting_browser",
+        attemptId: "a-2",
+        authorizeUrl: URL,
+      });
+
+      // The old stream's late answer cannot repaint the replacement stream.
+      statuses[0]!.resolve({
+        available: true,
+        attempt: { attemptId: "a-1", status: "awaiting_browser", authorizeUrl: URL },
+      });
+      await first;
+      expect(h.card.state()).toEqual({
+        status: "awaiting_browser",
+        attemptId: "a-2",
+        authorizeUrl: URL,
+      });
+    });
+
     it("a terminal received during the restore outranks the stale snapshot", async () => {
       const h = harness();
       const reconciling = h.card.reconcile();
@@ -641,6 +675,53 @@ describe("createSigninCard", () => {
       });
       await reconciling;
       expect(h.card.state()).toEqual({ status: "succeeded", attemptId: "a-7" });
+    });
+
+    it("a same-attempt update before the reply keeps the queued Cancel", async () => {
+      const h = harness();
+      const started = h.card.start();
+      const id = h.attemptIdOf("signin_start");
+      await h.card.cancel();
+      // The stream advances the same attempt before the start reply lands.
+      h.card.onFrame({
+        type: "signin.attempt",
+        attemptId: id,
+        status: "awaiting_browser",
+        authorizeUrl: URL,
+      });
+      expect(h.card.state()).toEqual({
+        status: "awaiting_browser",
+        attemptId: id,
+        authorizeUrl: URL,
+      });
+
+      h.settle("signin_start", startedOk(id));
+      await Promise.resolve();
+      await Promise.resolve();
+      // The newer card state survives and the queued Cancel still targets A.
+      expect(h.card.state()).toEqual({
+        status: "awaiting_browser",
+        attemptId: id,
+        authorizeUrl: URL,
+      });
+      expect(h.calls.filter((call) => call.command === "signin_cancel")).toEqual([
+        { command: "signin_cancel", args: { attemptId: id } },
+      ]);
+      h.settle("signin_cancel", { attemptId: id, status: "cancelling" });
+      await started;
+      expect(h.card.state()).toEqual({ status: "cancelling", attemptId: id });
+    });
+
+    it("a terminal for the same attempt before the reply sends no Cancel", async () => {
+      const h = harness();
+      const started = h.card.start();
+      const id = h.attemptIdOf("signin_start");
+      await h.card.cancel();
+      h.card.onFrame({ type: "signin.attempt", attemptId: id, status: "succeeded" });
+      h.settle("signin_start", startedOk(id));
+      await started;
+      expect(h.calls.filter((call) => call.command === "signin_cancel")).toHaveLength(0);
+      expect(h.card.state()).toEqual({ status: "succeeded", attemptId: id });
     });
 
     it("a fenced snapshot still releases the terminal buffered during its request", async () => {
@@ -1038,6 +1119,10 @@ describe("page lifecycle", () => {
     readonly subscribeGate?: Promise<void>;
     /** Held until the test lets the restore snapshot answer. */
     readonly statusGate?: Promise<void>;
+    /** Per-call gates for `signin_status`, overriding `statusGate`. */
+    readonly statusGates?: Array<Promise<void>>;
+    /** Per-call answers for `signin_status`, overriding the fixed snapshot. */
+    readonly statusReplies?: Array<{ available: boolean; attempt: unknown }>;
   }
 
   function deferred<T>() {
@@ -1074,13 +1159,17 @@ describe("page lifecycle", () => {
     };
     let lastEvent: string | null = null;
     let sink: ((frame: HubEventFrame) => void) | null = null;
+    let nextGeneration = 0;
+    let statusCalls = 0;
     let flow: RefreshFlow;
     const card = createSigninCard({
       invoke: async (command, args) => {
         calls.push({ command, args });
         if (command !== "signin_status") throw new Error(`unexpected sign-in command: ${command}`);
-        await options.statusGate;
-        return snapshot;
+        const index = statusCalls;
+        statusCalls += 1;
+        await (options.statusGates?.[index] ?? options.statusGate);
+        return options.statusReplies?.[index] ?? snapshot;
       },
       render: (state) => renders.push(state),
       isLive: () => !flow.state().disposed,
@@ -1095,7 +1184,8 @@ describe("page lifecycle", () => {
             return { origin: "127.0.0.1:4270", latencyMs: 1 };
           case "subscribe_hub_events":
             await options.subscribeGate;
-            return 1;
+            nextGeneration += 1;
+            return nextGeneration;
           case "unsubscribe_hub_events":
             return null;
           case "probe_env":
@@ -1116,7 +1206,7 @@ describe("page lifecycle", () => {
       },
       showPanel: () => {},
       rows: () => [],
-      reconcile: () => card.reconcile(),
+      reconcile: (generation) => card.reconcile(generation),
     });
     onLeave(pageWindow, () => void flow.dispose());
     return {
@@ -1185,9 +1275,7 @@ describe("page lifecycle", () => {
         { subscribeGate: subscribeGate.promise, statusGate: statusGate.promise },
       );
       const first = h.flow.refresh();
-      while (!h.calls.some((call) => call.command === "subscribe_hub_events")) {
-        await Promise.resolve();
-      }
+      await until(() => h.calls.some((call) => call.command === "subscribe_hub_events"));
       // A refresh clicked while the first is still attaching must wait for the
       // same readiness, not fetch a snapshot of its own.
       const second = h.flow.refresh();
@@ -1212,6 +1300,43 @@ describe("page lifecycle", () => {
         attemptId: "a-7",
         authorizeUrl: URL,
       });
+    }));
+
+  it("a replacement stream gets a new restore and discards the old reply", () =>
+    withEpoch(async () => {
+      const firstStatus = deferred<void>();
+      const secondStatus = deferred<void>();
+      const h = pageHarness(
+        { available: true, attempt: null },
+        {
+          statusGates: [firstStatus.promise, secondStatus.promise],
+          statusReplies: [
+            {
+              available: true,
+              attempt: { attemptId: "a-1", status: "awaiting_browser", authorizeUrl: URL },
+            },
+            { available: true, attempt: { attemptId: "a-2", status: "succeeded" } },
+          ],
+        },
+      );
+      const first = h.flow.refresh();
+      await until(() => h.calls.filter((call) => call.command === "signin_status").length === 1);
+
+      // The socket drops and a replacement attaches while the first reply is
+      // still held; the new stream must not join the old generation's restore.
+      h.emit({ type: "hub.disconnected" });
+      const second = h.flow.refresh();
+      await until(() => h.calls.filter((call) => call.command === "signin_status").length === 2);
+      expect(h.calls.filter((call) => call.command === "subscribe_hub_events")).toHaveLength(2);
+
+      secondStatus.resolve();
+      await second;
+      expect(h.card.state()).toEqual({ status: "succeeded", attemptId: "a-2" });
+
+      // The old stream's late answer cannot repaint the replacement stream.
+      firstStatus.resolve();
+      await first;
+      expect(h.card.state()).toEqual({ status: "succeeded", attemptId: "a-2" });
     }));
 
   it("a live frame reaches the card and the flow, and navigation disposes the page", () =>

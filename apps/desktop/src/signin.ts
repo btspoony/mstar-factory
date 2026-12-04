@@ -153,8 +153,11 @@ export interface SigninCard {
   /** Mints an id, paints `starting`, then invokes; the shell error on refusal, else null. */
   start(): Promise<{ code: string; message: string } | null>;
   cancel(): Promise<void>;
-  /** Reconciles from `signin_status`; called by the refresh flow once authenticated. */
-  reconcile(): Promise<void>;
+  /**
+   * Reconciles from `signin_status`; called by the refresh flow once its
+   * subscription is live, keyed by that subscription's generation.
+   */
+  reconcile(generation?: number | null): Promise<void>;
 }
 
 /** One in-flight `signin_start`; it owns the Cancel intent raised for it. */
@@ -202,14 +205,17 @@ export function createSigninCard(deps: SigninCardDeps): SigninCard {
   /** A snapshot arrived while a start's attempt was still unresolved. */
   let reconcileDeferred = false;
   /**
-   * Events received while a restore snapshot is in flight. They are applied
-   * after the snapshot on every live exit, so a terminal that lands between
-   * the request and the reply cannot be lost to a stale snapshot (the stream
-   * has no replay).
+   * Buffers for events received while restore snapshots are in flight. They are
+   * applied after their snapshot on every live exit, so a terminal that lands
+   * between the request and the reply cannot be lost to a stale snapshot (the
+   * stream has no replay). A replacement stream may overlap the old one, so
+   * every in-flight restore keeps its own buffer.
    */
-  let restoring: SigninEvent[] | null = null;
-  /** The restore a refresh is awaiting; overlapping refreshes share it. */
-  let restoreFlight: Promise<void> | null = null;
+  const restoreBuffers: SigninEvent[][] = [];
+  /** The generation of the latest restore asked for; older replies are stale. */
+  let restoreGeneration: number | null = null;
+  /** The restore in flight, keyed by subscription generation. */
+  let restoreFlight: { generation: number | null; promise: Promise<void> } | null = null;
   /** One cancel transport at a time, so a repeat click cannot queue intent. */
   let cancelInFlight = false;
   // Accessors: onFrame mutates `foreign` while a request is in flight, which
@@ -284,7 +290,14 @@ export function createSigninCard(deps: SigninCardDeps): SigninCard {
     if (!flight.cancel) return;
     flight.cancel = false;
     flight.sent = true;
-    if (!deps.isLive() || state.status === "idle" || TERMINAL[state.status]) return;
+    // Only an attempt still waiting for the browser can be cancelled; a
+    // terminal or already-cancelling card needs no second cancel.
+    if (
+      !deps.isLive() ||
+      (state.status !== "starting" && state.status !== "awaiting_browser")
+    ) {
+      return;
+    }
     await sendCancel(state.attemptId);
   };
 
@@ -310,9 +323,18 @@ export function createSigninCard(deps: SigninCardDeps): SigninCard {
         return null;
       }
       if (revision !== flight.request) {
-        // A newer attempt superseded this request: its intent dies with it, so
-        // it can neither cancel the card's attempt nor another start's intent.
-        flight.cancel = false;
+        // The card moved on while this reply was in flight. A newer update to
+        // the same attempt is not a newer attempt: keep that newer state and
+        // settle this request's Cancel for the attempt the Hub just named. A
+        // different attempt, an idle card or a terminal supersedes it instead.
+        const named = result.attempt.attemptId;
+        if (state.status === "idle" || state.attemptId !== named || TERMINAL[state.status]) {
+          flight.cancel = false;
+          return null;
+        }
+        applyAttempt(result.attempt); // rank ordering refuses an older status
+        flight.provisional = false;
+        await flushCancel(flight);
         return null;
       }
       if (result.started) {
@@ -368,14 +390,16 @@ export function createSigninCard(deps: SigninCardDeps): SigninCard {
     await sendCancel(state.attemptId);
   };
 
-  const runReconcile = async (): Promise<void> => {
+  const runReconcile = async (generation: number | null): Promise<void> => {
     const snapshot = revision;
     const buffer: SigninEvent[] = [];
-    restoring = buffer;
+    restoreBuffers.push(buffer);
+    restoreGeneration = generation;
     try {
       const { attempt } = (await deps.invoke("signin_status")) as SigninStatusResult;
-      // An intervening event or user action supersedes the snapshot.
-      if (!deps.isLive() || revision !== snapshot) return;
+      // An intervening event, a user action or a replacement stream supersedes
+      // the snapshot; a stale stream's answer must not paint over the new one.
+      if (!deps.isLive() || revision !== snapshot || generation !== restoreGeneration) return;
       const provisionalId = state.status === "idle" ? null : state.attemptId;
       if (provisional() && (attempt === null || attempt.attemptId !== provisionalId)) {
         // The snapshot may predate the POST; only the start's own reply names
@@ -406,26 +430,33 @@ export function createSigninCard(deps: SigninCardDeps): SigninCard {
       if (deps.isLive()) {
         for (const event of buffer) route(event);
       }
-      if (restoring === buffer) restoring = null;
+      const index = restoreBuffers.indexOf(buffer);
+      if (index >= 0) restoreBuffers.splice(index, 1);
     }
   };
 
-  const reconcile = (): Promise<void> => {
+  const reconcile = (generation: number | null = restoreGeneration): Promise<void> => {
     if (!deps.isLive()) return Promise.resolve();
-    // Overlapping refreshes share one restore: the socket was attached once,
-    // and the snapshot must be taken once on top of it.
-    if (restoreFlight === null) {
-      restoreFlight = runReconcile().finally(() => {
-        restoreFlight = null;
-      });
+    // Overlapping refreshes of one stream share its restore; a replacement
+    // stream gets a new snapshot instead of joining the old generation's.
+    if (restoreFlight !== null && restoreFlight.generation === generation) {
+      return restoreFlight.promise;
     }
-    return restoreFlight;
+    const promise = runReconcile(generation).finally(() => {
+      if (restoreFlight?.promise === promise) restoreFlight = null;
+    });
+    restoreFlight = { generation, promise };
+    return promise;
   };
 
   const onFrame = (event: SigninEvent): void => {
     if (!deps.isLive()) return;
-    if (restoring !== null && event.type === "signin.attempt" && event.attemptId !== undefined) {
-      restoring.push(event);
+    if (
+      restoreBuffers.length > 0 &&
+      event.type === "signin.attempt" &&
+      event.attemptId !== undefined
+    ) {
+      for (const buffer of restoreBuffers) buffer.push(event);
       return;
     }
     route(event);
