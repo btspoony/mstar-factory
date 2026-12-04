@@ -1311,6 +1311,32 @@ describe("createSigninCard", () => {
       expect(h.calls.filter((call) => call.command === "signin_cancel")).toHaveLength(0);
     });
 
+    it("a shutdown snapshot cannot consume the retained Cancel", async () => {
+      const h = harness();
+      await live(h);
+      const started = h.card.start();
+      const id = h.attemptIdOf("signin_start");
+      await h.card.cancel();
+      h.reject("signin_start", { code: "HUB_UNREACHABLE", message: "the answer was lost" });
+      await Promise.resolve();
+      await Promise.resolve();
+
+      // The Hub is stopping: its read has no available runtime, so it must not
+      // be treated as an authoritative active attempt.
+      h.settle("signin_status", {
+        available: false,
+        reason: "SHUTTING_DOWN",
+        attempt: { attemptId: "busy-1", status: "awaiting_browser", authorizeUrl: URL },
+      });
+      for (let tick = 0; tick < 6; tick += 1) await Promise.resolve();
+      expect(h.calls.filter((call) => call.command === "signin_cancel")).toHaveLength(0);
+      await expect(started).resolves.toEqual({
+        code: "HUB_UNREACHABLE",
+        message: "the answer was lost",
+      });
+      expect(h.card.state()).toEqual({ status: "starting", attemptId: id });
+    });
+
     it("a SIGNIN_NOT_ACTIVE cancel reconciles instead of swallowing", async () => {
       const h = harness();
       await live(h);

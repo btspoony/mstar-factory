@@ -677,11 +677,19 @@ fn cancel_result(status: u16, body: &str) -> Result<serde_json::Value, ShellErro
             )
         });
     }
-    Err(if status == 400 {
+    Err(if status / 100 == 5 {
+        // A stopping or failing Hub has no active attempt either, but the answer
+        // is the shared unavailable transport failure, not a cancellation verdict.
+        ShellError::new(
+            "SIGNIN_UNAVAILABLE",
+            format!("POST /signin/cancel answered HTTP {status} ({label})"),
+        )
+    } else if status == 400 {
         ShellError::new("BAD_REQUEST", format!("POST /signin/cancel answered HTTP 400 ({label})"))
     } else {
-        // 409 SIGNIN_NOT_ACTIVE is the expected refusal; a shutdown has no
-        // active attempt either, and the Hub's own code stays in the message.
+        // 409 SIGNIN_NOT_ACTIVE is the expected refusal; every other non-5xx
+        // answer stays in the command's not-active set, with the Hub's own code
+        // in the message.
         ShellError::new(
             "SIGNIN_NOT_ACTIVE",
             format!("POST /signin/cancel answered HTTP {status} ({label})"),
@@ -1364,12 +1372,14 @@ mod tests {
             cancel_result(400, r#"{"error":{"code":"BAD_REQUEST"}}"#).unwrap_err().code,
             "BAD_REQUEST"
         );
-        // A shutdown has no active attempt to cancel: the refusal stays in the
-        // contract's set, with the Hub's own code in the message.
-        let shutting_down =
-            cancel_result(503, r#"{"error":{"code":"SHUTTING_DOWN"}}"#).unwrap_err();
-        assert_eq!(shutting_down.code, "SIGNIN_NOT_ACTIVE");
-        assert!(shutting_down.message.contains("SHUTTING_DOWN"));
+        // A stopping or failing Hub has no active attempt either, but the answer
+        // is a transport failure, not a cancellation verdict.
+        for status in [500u16, 503] {
+            let refused =
+                cancel_result(status, r#"{"error":{"code":"SHUTTING_DOWN"}}"#).unwrap_err();
+            assert_eq!(refused.code, "SIGNIN_UNAVAILABLE", "{status}");
+            assert!(refused.message.contains("SHUTTING_DOWN"), "{status}");
+        }
         // A 202 that names no attempt cannot be reported as one: it stays inside
         // the command's rejection contract instead of inventing a third code.
         assert_eq!(
@@ -1381,7 +1391,15 @@ mod tests {
             "SIGNIN_NOT_ACTIVE"
         );
         assert_eq!(cancel_result(202, "not json").unwrap_err().code, "SIGNIN_NOT_ACTIVE");
-        assert_eq!(cancel_result(401, "not json").unwrap_err().code, "SIGNIN_NOT_ACTIVE");
+        // Every other non-5xx answer keeps the command's established not-active
+        // classification; only status classes the contract names are remapped.
+        for status in [401u16, 404] {
+            assert_eq!(
+                cancel_result(status, "not json").unwrap_err().code,
+                "SIGNIN_NOT_ACTIVE",
+                "{status}"
+            );
+        }
     }
 
     #[test]

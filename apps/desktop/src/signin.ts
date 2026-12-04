@@ -580,7 +580,7 @@ export function createSigninCard(deps: SigninCardDeps): SigninCard {
   const runReconcile = async (flight: RestoreFlight): Promise<RestoreResult> => {
     const snapshot = revision;
     try {
-      const { attempt } = (await deps.invoke("signin_status")) as SigninStatusResult;
+      const { available, attempt } = (await deps.invoke("signin_status")) as SigninStatusResult;
       // An intervening event, a user action, a newer restore or a stream that
       // is no longer current supersedes the snapshot.
       if (!deps.isLive() || !flight.valid) return { kind: "unavailable", error: null };
@@ -588,6 +588,11 @@ export function createSigninCard(deps: SigninCardDeps): SigninCard {
         return { kind: "unavailable", error: null };
       }
       if (flight.generation !== null && flight.generation !== liveGeneration) {
+        return { kind: "unavailable", error: null };
+      }
+      if (!available) {
+        // No runtime, or a stopping Hub: the read cannot confirm an attempt, so
+        // it must not consume Cancel as one.
         return { kind: "unavailable", error: null };
       }
       const provisionalId = state.status === "idle" ? null : state.attemptId;
