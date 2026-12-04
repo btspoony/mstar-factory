@@ -29,6 +29,56 @@ interface Update {
   state: { attempt: AttemptView | null };
 }
 
+const UPDATE_TYPES: Record<string, true> = { snapshot: true, "credentials-changed": true };
+const STATUSES: Record<string, true> = { "signed-out": true, "credential-stored": true };
+const PHASES: Record<string, true> = {
+  initializing: true, "waiting-browser": true, exchanging: true, committing: true,
+  succeeded: true, cancelled: true, expired: true, failed: true,
+};
+const ERROR_CODES: Record<string, true> = { "no-response": true, network: true, protocol: true, expired: true, storage: true };
+
+/** The wire shape before validation; every member is checked before use. */
+interface RawUpdate {
+  type?: unknown;
+  state?: {
+    status?: unknown;
+    links?: { usageUrl?: unknown; topUpUrl?: unknown } | null;
+    attempt?: { id?: unknown; phase?: unknown; authorizeUrl?: unknown; expiresAt?: unknown; errorCode?: unknown } | null;
+  } | null;
+}
+
+function failFrame(frame: string, reason: string): never {
+  throw new Error(`stdout frame is not an AccountUpdate (${reason}): ${frame}`);
+}
+
+/** Rejects anything the pinned account service would not have emitted as an AccountUpdate. */
+function parseUpdate(frame: string): Update {
+  let value: RawUpdate;
+  try {
+    value = JSON.parse(frame) as RawUpdate;
+  } catch {
+    throw new Error(`stdout frame is not JSON: ${JSON.stringify(frame)}`);
+  }
+  if (typeof value !== "object" || value === null) failFrame(frame, "object");
+  if (typeof value.type !== "string" || UPDATE_TYPES[value.type] !== true) failFrame(frame, "type");
+  const state = value.state;
+  if (typeof state !== "object" || state === null) failFrame(frame, "state");
+  if (typeof state.status !== "string" || STATUSES[state.status] !== true) failFrame(frame, "state.status");
+  const links = state.links;
+  if (typeof links !== "object" || links === null) failFrame(frame, "state.links");
+  if (typeof links.usageUrl !== "string" || typeof links.topUpUrl !== "string") failFrame(frame, "state.links");
+  const attempt = state.attempt;
+  if (attempt !== null) {
+    if (typeof attempt !== "object" || attempt === undefined) failFrame(frame, "state.attempt");
+    if (typeof attempt.id !== "string") failFrame(frame, "state.attempt.id");
+    if (typeof attempt.phase !== "string" || PHASES[attempt.phase] !== true) failFrame(frame, "state.attempt.phase");
+    if (attempt.authorizeUrl !== undefined && typeof attempt.authorizeUrl !== "string") failFrame(frame, "authorizeUrl");
+    if (attempt.expiresAt !== undefined && typeof attempt.expiresAt !== "number") failFrame(frame, "expiresAt");
+    if (attempt.errorCode !== undefined && (typeof attempt.errorCode !== "string" || ERROR_CODES[attempt.errorCode] !== true)) failFrame(frame, "errorCode");
+  }
+  return value as unknown as Update;
+}
+
 interface Platform {
   origin: string;
   readonly calls: { init: number; exchange: number; cancel: string[] };
@@ -156,8 +206,13 @@ async function compose(options: CompositionOptions = {}): Promise<Composition> {
   // The Hub's first stdin line; the plug-in starts exactly one attempt per process.
   stdin.write("start\n");
 
-  const updates = (): Update[] =>
-    lines.join("").split("\n").filter((line) => line.length > 0).map((line) => JSON.parse(line) as Update);
+  const updates = (): Update[] => {
+    const text = lines.join("");
+    if (text.length === 0) return [];
+    // Every frame is one JSON line terminated by LF; an unterminated tail is a truncation.
+    if (!text.endsWith("\n")) throw new Error(`stdout ended with an unterminated frame: ${JSON.stringify(text)}`);
+    return text.slice(0, -1).split("\n").map(parseUpdate);
+  };
   const waitForPhase = async (phase: string): Promise<Update> => {
     for (;;) {
       const match = updates().findLast((update) => update.state.attempt?.phase === phase);
@@ -190,14 +245,11 @@ async function compose(options: CompositionOptions = {}): Promise<Composition> {
   };
 }
 
-/** Every protocol line parses, and none carries a credential-shaped field. */
+/** Every stdout line parsed and validated as a token-free AccountUpdate. */
 function expectProtocolLines(run: Composition): Update[] {
   const updates = run.updates();
   expect(updates.length).toBeGreaterThan(0);
-  for (const update of updates) {
-    expect(["snapshot", "credentials-changed"]).toContain(update.type);
-    expect(JSON.stringify(update)).not.toContain('"token"');
-  }
+  for (const update of updates) expect(JSON.stringify(update)).not.toContain('"token"');
   return updates;
 }
 
@@ -244,14 +296,15 @@ describe("pinned sign-in journeys", () => {
 
   it("expires on the attempt ceiling without a browser callback", async () => {
     // The attempt ceiling is a real timer in the pinned account service; only its own clock can fire it.
-    const run = await start({ attemptTimeoutMs: 150 });
+    // A 1.5 s ceiling leaves the local auth_init far more room than the previous 150 ms under load.
+    const run = await start({ attemptTimeoutMs: 1_500 });
     await run.waitForPhase("waiting-browser");
 
     expect(await run.exitCode).toBe(3);
     const updates = expectProtocolLines(run);
     expect(updates.at(-1)?.state.attempt?.phase).toBe("expired");
     expect(run.platform.calls.exchange).toBe(0);
-  });
+  }, 10_000);
 
   it("fails with dsh's error code when the platform rejects the exchange", async () => {
     const run = await start({ failExchange: true });
@@ -277,6 +330,7 @@ describe("pinned callback rejection matrix", () => {
     expect(await run.request(`/not-oauth/callback${valid}`)).toBe(404);
     // A wrong, missing or duplicated state, a missing or duplicated code, and a non-GET method.
     expect(await run.request(`/oauth/callback?code=code-1&state=${state.slice(0, -1)}`)).toBe(400);
+    expect(await run.request(`/oauth/callback?code=code-1`)).toBe(400);
     expect(await run.request(`/oauth/callback?code=code-1&state=${state}&state=${state}`)).toBe(400);
     expect(await run.request(`/oauth/callback?state=${state}`)).toBe(400);
     expect(await run.request(`/oauth/callback?code=one&code=two&state=${state}`)).toBe(400);
@@ -284,9 +338,13 @@ describe("pinned callback rejection matrix", () => {
 
     // The one admitted callback holds the exchange, so a second callback arrives after waiting-browser.
     const admitted = run.request(`/oauth/callback${valid}`);
-    await run.waitForPhase("exchanging");
-    expect(await run.request(`/oauth/callback${valid}`)).toBe(410);
-    run.platform.release();
+    try {
+      await run.waitForPhase("exchanging");
+      expect(await run.request(`/oauth/callback${valid}`)).toBe(410);
+    } finally {
+      // A failed 410 assertion must not leave the pinned exchange parked.
+      run.platform.release();
+    }
     expect(await admitted).toBe(302);
     expect(await run.exitCode).toBe(0);
     expectProtocolLines(run);
