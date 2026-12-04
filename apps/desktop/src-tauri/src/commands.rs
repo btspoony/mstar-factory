@@ -1,5 +1,6 @@
 use std::future::Future;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -190,23 +191,35 @@ pub async fn probe_env(cell: State<'_, TokenCell>) -> Result<serde_json::Value, 
 /// the active one a busy Hub named. The window-close and exit hooks cancel this
 /// one and nothing else.
 #[derive(Default)]
-pub struct SigninAttemptCell(Mutex<Option<String>>);
+pub struct SigninAttemptCell {
+    record: Mutex<Option<String>>,
+    /// The close and exit flights: only one runs, and the other waits here
+    /// (bounded by the winner's own timeout) instead of exiting under it.
+    flight: tokio::sync::Mutex<()>,
+    /// Cancellations in flight, raised before the record disappears so the
+    /// synchronous close/exit decision still sees an attempt being cancelled.
+    active: AtomicUsize,
+}
 
 impl SigninAttemptCell {
-    /// Whether any attempt is recorded, without consuming it: the close hook
-    /// only takes the record when there is one to cancel.
-    pub fn has(&self) -> bool {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner).is_some()
+    /// Recorded or being cancelled: the hook must prevent the close or exit and
+    /// route through `cancel_within` either way.
+    pub fn busy(&self) -> bool {
+        self.active.load(Ordering::SeqCst) > 0 || self.has()
+    }
+
+    fn has(&self) -> bool {
+        self.record.lock().unwrap_or_else(PoisonError::into_inner).is_some()
     }
 
     fn record(&self, attempt_id: &str) {
-        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Some(attempt_id.to_string());
+        *self.record.lock().unwrap_or_else(PoisonError::into_inner) = Some(attempt_id.to_string());
     }
 
     /// The single-flight guard: the first close or exit owns the attempt, so a
     /// second pass — this hook's own `close` raises one — finds nothing.
     fn take(&self) -> Option<String> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner).take()
+        self.record.lock().unwrap_or_else(PoisonError::into_inner).take()
     }
 }
 
@@ -416,16 +429,22 @@ pub async fn signin_status(cell: State<'_, TokenCell>) -> Result<serde_json::Val
 
 /// Sends the recorded attempt's cancellation, bounded by `timeout`, and forgets
 /// it either way: a refused, unreachable or stalled Hub still closes the window,
-/// and dsh's own expiry plus the Hub's deadline are the backstop.
+/// and dsh's own expiry plus the Hub's deadline are the backstop. An overlapping
+/// hook waits on `flight` here, so a Cmd-Q cannot exit under a close's
+/// cancellation or send a second one.
 async fn cancel_within<F, Fut>(record: &SigninAttemptCell, timeout: Duration, cancel: F)
 where
     F: FnOnce(String) -> Fut,
     Fut: Future<Output = Result<(), ShellError>>,
 {
+    let _flight = record.flight.lock().await;
+    record.active.fetch_add(1, Ordering::SeqCst);
     let Some(attempt_id) = record.take() else {
+        record.active.fetch_sub(1, Ordering::SeqCst);
         return;
     };
     let _ = tokio::time::timeout(timeout, cancel(attempt_id)).await;
+    record.active.fetch_sub(1, Ordering::SeqCst);
 }
 
 /// The window-close and exit hooks' whole body.
@@ -936,5 +955,66 @@ mod tests {
         .await;
         assert!(started.elapsed() < Duration::from_secs(1), "the wait is bounded");
         assert!(!record.has(), "an expired wait still clears the record");
+    }
+
+    /// A Cmd-Q while the close hook is cancelling must not exit under the
+    /// flight: the exit waits for it, sends no second cancellation, and runs
+    /// only after the record is cleared.
+    #[tokio::test]
+    async fn an_exit_during_a_close_cancellation_waits_for_it() {
+        let cell = Arc::new(SigninAttemptCell::default());
+        cell.record("attempt-1234");
+        let log: Arc<Mutex<Vec<&'static str>>> = Arc::new(Mutex::new(Vec::new()));
+
+        let (started_tx, started) = tokio::sync::oneshot::channel::<()>();
+        let (release, parked) = tokio::sync::oneshot::channel::<()>();
+        let close = {
+            let cell = Arc::clone(&cell);
+            let log = Arc::clone(&log);
+            tokio::spawn(async move {
+                cancel_within(&cell, Duration::from_secs(1), |_attempt_id| async move {
+                    log.lock().unwrap_or_else(PoisonError::into_inner).push("close-cancel");
+                    let _ = started_tx.send(());
+                    let _ = parked.await;
+                    log.lock().unwrap_or_else(PoisonError::into_inner).push("close-cancel-end");
+                    Ok(())
+                })
+                .await;
+            })
+        };
+        started.await.expect("the close flight reaches its transport");
+        assert!(
+            cell.busy(),
+            "an in-flight cancellation still prevents the exit from passing through"
+        );
+
+        let exit = {
+            let cell = Arc::clone(&cell);
+            let log = Arc::clone(&log);
+            tokio::spawn(async move {
+                let transport_log = Arc::clone(&log);
+                cancel_within(&cell, Duration::from_secs(1), move |_attempt_id| async move {
+                    transport_log
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .push("exit-cancel");
+                    Ok(())
+                })
+                .await;
+                log.lock().unwrap_or_else(PoisonError::into_inner).push("exit");
+            })
+        };
+        tokio::task::yield_now().await;
+        assert!(!exit.is_finished(), "the exit waits for the close cancellation");
+
+        release.send(()).expect("the close flight is still parked");
+        close.await.unwrap();
+        exit.await.unwrap();
+        assert_eq!(
+            *log.lock().unwrap_or_else(PoisonError::into_inner),
+            vec!["close-cancel", "close-cancel-end", "exit"],
+            "one cancellation, and the exit only after it finished"
+        );
+        assert!(!cell.has(), "the record is cleared before the exit runs");
     }
 }

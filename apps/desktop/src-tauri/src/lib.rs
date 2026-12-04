@@ -43,7 +43,7 @@ pub fn run() {
             commands::signin_status
         ])
         // Closing the window cancels the recorded sign-in attempt while the
-        // process is still alive. `take` guards the flight, so the
+        // process is still alive. The record's flight is single, so the
         // `CloseRequested` this hook's own `close` raises passes straight
         // through; an unreachable Hub or an expired wait closes anyway.
         .on_window_event(|window, event| {
@@ -51,7 +51,7 @@ pub fn run() {
                 return;
             };
             let record = window.state::<Arc<commands::SigninAttemptCell>>();
-            if !record.has() {
+            if !record.busy() {
                 return;
             }
             api.prevent_close();
@@ -66,13 +66,14 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("error while building tauri application")
         // The same cancellation guards an exit that never closed the window
-        // first, then exits with this application's status.
+        // first, then exits with this application's status. A Cmd-Q during a
+        // close's cancellation waits on that flight instead of exiting under it.
         .run(|app, event| {
             let RunEvent::ExitRequested { api, .. } = event else {
                 return;
             };
             let record = app.state::<Arc<commands::SigninAttemptCell>>();
-            if !record.has() {
+            if !record.busy() {
                 return;
             }
             api.prevent_exit();
