@@ -2059,6 +2059,23 @@ describe("materializeConsoleProfile", () => {
     );
   });
 
+  it("upgrades a home from this release after a re-pin", () => {
+    const home = join(base, "home");
+    const signin = join(home, "profiles", "factory-console", "signin");
+    mkdirSync(signin, { recursive: true });
+    writeFileSync(join(signin, "index.js"), signinFixture("index.js"));
+    // The shipped 0.1.0 document: this release writes its own pin literal into it.
+    writeFileSync(join(signin, "package.json"), pinnedSigninPackage(signinFixture("package.json"), "0.2.3-alpha.3"));
+
+    // A later release's pin must upgrade this home instead of refusing it as unknown content.
+    const run = runChild(home, "bumped-pin", "0.2.3-alpha.4");
+
+    expect(run.status).toBe(0);
+    expect(readFileSync(join(signin, "package.json"), "utf8")).toBe(
+      pinnedSigninPackage(signinFixture("package.json"), "0.2.3-alpha.4"),
+    );
+  });
+
   it("accepts the previous release's raw unpinned package after an interrupted copy", async () => {
     const home = join(base, "home");
     const signin = join(home, "profiles", "factory-console", "signin");

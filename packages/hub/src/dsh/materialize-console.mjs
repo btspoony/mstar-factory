@@ -92,6 +92,18 @@ const SUPERSEDED_FIXTURES = [
     },
     pins: ["0.2.3-alpha.3"],
   },
+  {
+    // The package this release ships: a re-pin leaves a 0.1.0 home with the old pin literal.
+    fixture: {
+      name: "@mstar-factory/dsh-console-signin",
+      version: "0.1.0",
+      private: true,
+      type: "module",
+      main: "index.js",
+      engines: { dsh: "${DSH_PIN.version}" },
+    },
+    pins: ["0.2.3-alpha.3"],
+  },
 ];
 
 /** Exact bytes identify a predecessor; a digest is not a path or a mode, only content. */
@@ -445,10 +457,11 @@ function main(owner) {
     const fixtureText = readFileSync(join(fixtureRoot, "factory-console-signin", GENERATED), "utf8");
     const signinPlan = planTree(join(fixtureRoot, "factory-console-signin"), SIGNIN, new Set([GENERATED]), new Set(), SIGNIN_SUPERSEDED);
     const generated = planGeneratedPackage(join(SIGNIN, GENERATED), fixtureText, pin);
-    // Recheck after the decisions: a path change during them is refused instead of written through.
-    verifyBoundDirectory();
     applyPlan(profilePlan);
     applyPlan(signinPlan);
+    // Recheck after the copy: a path change during it is refused instead of written through. The
+    // copy itself followed the bound inode, so a replaced approved name never receives a write.
+    verifyBoundDirectory();
     if (generated !== undefined) writeAtomic(join(SIGNIN, GENERATED), generated);
   } finally {
     // Only a directory this run created is removed; a refused `enterTemp` leaves the foreign one
