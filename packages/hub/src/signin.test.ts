@@ -1,4 +1,5 @@
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { EventEmitter } from "node:events";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
@@ -9,6 +10,7 @@ import type { HomeIdentity } from "./dsh/snapshot.ts";
 import {
   createSigninService,
   openerCommand,
+  platformOpenUrl,
   SIGNIN_DEADLINE_MS,
   type SigninAttempt,
   type SigninDeps,
@@ -750,6 +752,34 @@ describe("hub sign-in service", () => {
     expect(openerCommand("darwin")).toEqual({ command: "/usr/bin/open", args: [] });
     expect(openerCommand("linux")).toEqual({ command: "xdg-open", args: [] });
     expect(openerCommand("win32")).toEqual({ command: "rundll32", args: ["url.dll,FileProtocolHandler"] });
+  });
+
+  it("spawns the opener with array arguments, no shell, and settles at spawn", async () => {
+    const calls: { command: string; args: readonly string[]; options: Record<string, unknown> }[] = [];
+    const spawner = ((command: string, args: readonly string[], options: Record<string, unknown>) => {
+      calls.push({ command, args, options });
+      const child = new EventEmitter();
+      // No `exit` or `close` is ever emitted: settling on spawn alone is what the promise proves.
+      queueMicrotask(() => child.emit("spawn"));
+      return child;
+    }) as unknown as Parameters<typeof platformOpenUrl>[1];
+
+    await platformOpenUrl(URL, spawner);
+
+    const opener = openerCommand(process.platform);
+    expect(calls).toEqual([
+      { command: opener.command, args: [...opener.args, URL], options: { shell: false, stdio: "ignore" } },
+    ]);
+  });
+
+  it("rejects when the opener cannot be spawned", async () => {
+    const spawner = (() => {
+      const child = new EventEmitter();
+      queueMicrotask(() => child.emit("error", new Error("ENOENT")));
+      return child;
+    }) as unknown as Parameters<typeof platformOpenUrl>[1];
+
+    await expect(platformOpenUrl(URL, spawner)).rejects.toThrow("ENOENT");
   });
 });
 

@@ -28,10 +28,10 @@ export function openerCommand(platform: string): { command: string; args: string
 }
 
 /** Opens `url` and settles at spawn: the browser is not this process's child to wait for. */
-export function platformOpenUrl(url: string): Promise<void> {
+export function platformOpenUrl(url: string, spawner: typeof spawn = spawn): Promise<void> {
   const { command, args } = openerCommand(process.platform);
   return new Promise((resolve, reject) => {
-    const child = spawn(command, [...args, url], { shell: false, stdio: "ignore" });
+    const child = spawner(command, [...args, url], { shell: false, stdio: "ignore" });
     child.once("error", reject);
     child.once("spawn", () => resolve());
   });
