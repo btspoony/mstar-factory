@@ -8,6 +8,7 @@ import {
   reduceSignin,
   signinCopy,
   signinTone,
+  signinUrl,
   type SigninEvent,
   type SigninState,
 } from "./signin.ts";
@@ -166,6 +167,38 @@ describe("signinCopy", () => {
     const copy = signinCopy({ ...awaiting, reason: "BROWSER_OPEN_FAILED" });
     expect(copy.hint).not.toBeNull();
     expect(copy.hint).toContain("手动");
+  });
+
+  it("renders the authorize URL only while the browser wait is live", () => {
+    const authorize = "https://accounts.example.com/authorize?x=1";
+    const awaiting = attemptState({
+      attemptId: "a-1",
+      status: "awaiting_browser",
+      authorizeUrl: authorize,
+    });
+    expect(signinUrl(awaiting)).toBe(authorize);
+
+    for (const status of ["succeeded", "cancelled", "expired", "failed"] as const) {
+      const terminal = reduceSignin(awaiting, {
+        type: "signin.attempt",
+        attemptId: "a-1",
+        status,
+      });
+      expect(signinUrl(terminal), status).toBeUndefined();
+      // A state that still carries the field (a status/adoption answer) must not
+      // render it: only the browser wait does.
+      expect(
+        signinUrl({ status, attemptId: "a-1", authorizeUrl: authorize }),
+        status,
+      ).toBeUndefined();
+    }
+    expect(
+      signinUrl({ status: "starting", attemptId: "a-1", authorizeUrl: authorize }),
+    ).toBeUndefined();
+    expect(
+      signinUrl({ status: "cancelling", attemptId: "a-1", authorizeUrl: authorize }),
+    ).toBeUndefined();
+    expect(signinUrl({ status: "idle" })).toBeUndefined();
   });
 
   it("paints the status tone for each state", () => {
