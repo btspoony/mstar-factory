@@ -1884,6 +1884,24 @@ describe("hub sign-in routes", () => {
     expect(stops).toEqual([true]);
   });
 
+  it("fails the close when sign-in cannot prove a verified reclaim", async () => {
+    let stops = 0;
+    const { server } = await startHub(0, undefined, {
+      signin: aSignin({
+        stop: async () => {
+          stops += 1;
+          // Only the first close sees the unreclaimed tree; the teardown's forced close joins.
+          if (stops === 1) {
+            throw new Error("SIGNIN_TREE_UNRECLAIMED: attempt attempt-01 left a live tree after reclaim");
+          }
+        },
+      }),
+    });
+
+    await expect(server.close()).rejects.toThrow(/^SIGNIN_TREE_UNRECLAIMED/);
+    expect(stops).toBe(1);
+  });
+
   it("keeps a token-shaped protocol value off every sign-in body, bus frame and summary frame", async () => {
     const grant = "grant-fixture-4d7a91c2";
     const apiKey = "sk-fixture-8e2b6f30";

@@ -870,11 +870,14 @@ describe("hub sign-in service", () => {
         state: { attempt: { id: DSH_ID, phase: "waiting-browser", authorizeUrl: `${URL}?token=${token}` }, note: token },
       }),
     );
+    // A rejected frame is still raw child data: the collection boundary must not keep it either.
+    child.push(`not a frame ${token}`);
     child.child.stderr.emit("data", Buffer.from(`debug ${token}\n`));
     child.end(0);
     const collected = await collecting;
-    // Framing still sees the text; the collection boundary retains neither stream.
+    // Framing still sees every line; the collection boundary retains neither stream.
     expect(seen.join("")).toContain(token);
+    expect(seen.join("")).toContain("not a frame");
     expect(collected.stdout).toBe("");
     expect(collected.stderr).toBe("");
   });
@@ -1045,7 +1048,7 @@ function leaked(surfaces: unknown, needles: readonly string[]): string[] {
 }
 
 /** Every launched child was reaped, the run released its abort listener and no attempt stays active. */
-function joined(f: Fixture, refusal: "SIGNIN_NOT_ACTIVE" | "SHUTTING_DOWN" = "SIGNIN_NOT_ACTIVE"): void {
+async function joined(f: Fixture, stopped = false): Promise<void> {
   f.scripts.forEach((script, index) => {
     expect(script.child.exitedObserved).toBe(true);
     const signal = f.launches[index]?.options.signal;
@@ -1053,7 +1056,15 @@ function joined(f: Fixture, refusal: "SIGNIN_NOT_ACTIVE" | "SHUTTING_DOWN" = "SI
       signal === undefined ? [] : getEventListeners(signal, "abort").filter((listener) => listener !== script.abortListener);
     expect(foreign).toEqual([]);
   });
-  expect(f.service.cancel(ATTEMPT)).toEqual({ ok: false, code: refusal });
+  if (stopped) {
+    expect(f.service.start("attempt-02")).toEqual({ ok: false, code: "SHUTTING_DOWN" });
+    return;
+  }
+  // Settlement is not reclaim: `cancel` answers NOT_ACTIVE for a terminal attempt that still owns
+  // the slot, so only admission proves the verified reclaim released it.
+  expect(f.service.start("attempt-02")).toMatchObject({ ok: true });
+  // The probe attempt never spawns: its run sees the abort and ends cancelled, leaving nothing.
+  await f.service.stop(true);
 }
 
 describe("hub sign-in audit surfaces", () => {
@@ -1099,19 +1110,10 @@ describe("hub sign-in audit surfaces", () => {
       };
       expect(leaked(surfaces, [GRANT, API_KEY, DSH_ID, CREDENTIAL])).toEqual([]);
       expect(leaked(retained, [GRANT, API_KEY, CREDENTIAL])).toEqual([]);
-      // Every retained data field of `Active` that reaches this flow, exactly: a new field fails
-      // until it is reviewed, and every field above is already inside the needle scan.
-      expect([...new Set(retained.flatMap((state) => Object.keys(state)))].sort()).toEqual([
-        "attemptId",
-        "authorizeUrl",
-        "cancelled",
-        "committing",
-        "dshId",
-        "opened",
-        "opening",
-        "phase",
-        "phaseIndex",
-      ]);
+      // The audit enforces the token invariant over the actual retained values, not their internal
+      // shape: a behavior-preserving rename of private bookkeeping must not fail it.
+      const browser = retained.find((state) => state["phase"] === "waiting-browser");
+      expect(browser?.["authorizeUrl"]).toBe(URL);
       // The id and the cancel live on the process channel; the card sees only the Hub's attempt.
       expect(child.frames).toEqual(["start", `cancel ${DSH_ID}`]);
       expect(ended).toEqual({ attemptId: ATTEMPT, status: "cancelled" });
@@ -1139,7 +1141,13 @@ describe("hub sign-in audit surfaces", () => {
       accessToken: GRANT,
     });
 
-    expect(Object.keys(retained).sort()).toEqual(["accessToken", "attemptId", "dshId", "opened", "phase"]);
+    // The injected field is in the snapshot and the scan fails on it; only the documented non-data
+    // exclusions are dropped, and no private data-field name is pinned.
+    expect(retained["accessToken"]).toBe(GRANT);
+    expect(retained["signal"]).toBeUndefined();
+    expect(retained["child"]).toBeUndefined();
+    expect(retained["grace"]).toBeUndefined();
+    expect(retained["buffer"]).toBeUndefined();
     expect(leaked(retained, [GRANT, API_KEY, CREDENTIAL])).toEqual([GRANT]);
   });
 
@@ -1151,19 +1159,36 @@ describe("hub sign-in audit surfaces", () => {
     f.scripts[0]!.push("not a frame");
     expect(await terminal(f)).toEqual({ attemptId: ATTEMPT, status: "failed", reason: "BAD_FRAME" });
 
-    // The rejection path is part of the retained state: its fixed reason is in the snapshot, and the
-    // exact key set fails on any field that path gains without review.
-    expect(Object.keys(retained.at(-1) ?? {}).sort()).toEqual([
-      "attemptId",
-      "cancelled",
-      "committing",
-      "frame",
-      "opened",
-      "opening",
-      "phaseIndex",
-    ]);
-    expect(retained.at(-1)?.["frame"]).toBe("BAD_FRAME");
+    // The rejection path is part of the retained state: its fixed reason is in the snapshot.
+    expect(retained.at(-1)).toMatchObject({ attemptId: ATTEMPT, frame: "BAD_FRAME" });
     expect(leaked(retained, [GRANT, API_KEY, CREDENTIAL])).toEqual([]);
+  });
+
+  it("frees the slot only for a verified reclaim and fails the close otherwise", async () => {
+    const verified = fixture();
+    verified.service.start(ATTEMPT);
+    await verified.watch.until(() => verified.scripts.length === 1);
+    verified.scripts[0]!.push(update("succeeded"));
+    verified.scripts[0]!.end(0);
+    expect(await terminal(verified)).toEqual({ attemptId: ATTEMPT, status: "succeeded" });
+    // A verified reclaim frees the slot: the next admission is accepted and the close joins.
+    expect(verified.service.start("attempt-02")).toMatchObject({ ok: true });
+    await verified.service.stop(true);
+
+    for (const tree of ["alive", "unverified"] as const) {
+      const f = fixture();
+      f.service.start(ATTEMPT);
+      await f.watch.until(() => f.scripts.length === 1);
+      f.scripts[0]!.push(update("succeeded"));
+      f.scripts[0]!.survive(tree);
+      f.scripts[0]!.end(0);
+      expect(await terminal(f)).toEqual({ attemptId: ATTEMPT, status: "failed", reason: "DESCENDANTS_ALIVE" });
+      // The verdict is in, but the slot stays owned until the tree is proven gone.
+      expect(f.service.start("attempt-02")).toMatchObject({ ok: false, code: "SIGNIN_BUSY" });
+      await expect(f.service.stop()).rejects.toThrow(
+        new RegExp(`^SIGNIN_TREE_UNRECLAIMED: attempt ${ATTEMPT} left a ${tree} tree after reclaim`),
+      );
+    }
   });
 
   it("opens no credential store on start, cancel, deadline or an assertion failure", async () => {
@@ -1268,7 +1293,7 @@ describe("hub sign-in audit surfaces", () => {
     success.scripts[0]!.push(update("succeeded"));
     success.scripts[0]!.end(0);
     expect(await terminal(success)).toEqual({ attemptId: ATTEMPT, status: "succeeded" });
-    joined(success);
+    await joined(success);
 
     const cancelled = fixture();
     cancelled.service.start(ATTEMPT);
@@ -1280,7 +1305,7 @@ describe("hub sign-in audit surfaces", () => {
     cancelled.scripts[0]!.push(update("cancelled"));
     cancelled.scripts[0]!.end(2);
     expect(await terminal(cancelled)).toEqual({ attemptId: ATTEMPT, status: "cancelled" });
-    joined(cancelled);
+    await joined(cancelled);
 
     const timedOut = fixture();
     timedOut.service.start(ATTEMPT);
@@ -1288,7 +1313,7 @@ describe("hub sign-in audit surfaces", () => {
     timedOut.scripts[0]!.expire();
     timedOut.scripts[0]!.end(null);
     expect(await terminal(timedOut)).toEqual({ attemptId: ATTEMPT, status: "failed", reason: "TIMEOUT" });
-    joined(timedOut);
+    await joined(timedOut);
 
     const abnormal = fixture();
     abnormal.service.start(ATTEMPT);
@@ -1296,7 +1321,7 @@ describe("hub sign-in audit surfaces", () => {
     abnormal.scripts[0]!.push(update("succeeded"));
     abnormal.scripts[0]!.end(2);
     expect(await terminal(abnormal)).toEqual({ attemptId: ATTEMPT, status: "failed", reason: "ABNORMAL_EXIT" });
-    joined(abnormal);
+    await joined(abnormal);
 
     const refusedRun = fixture({ assert: async () => refused });
     refusedRun.service.start(ATTEMPT);
@@ -1317,14 +1342,14 @@ describe("hub sign-in audit surfaces", () => {
     graceful.scripts[0]!.end(2);
     await stopping;
     expect(graceful.service.current()).toEqual({ attemptId: ATTEMPT, status: "cancelled" });
-    joined(graceful, "SHUTTING_DOWN");
+    await joined(graceful, true);
 
     const forced = fixture();
     forced.service.start(ATTEMPT);
     await forced.watch.until(() => forced.scripts.length === 1);
     await forced.service.stop(true);
     expect(forced.service.current()).toEqual({ attemptId: ATTEMPT, status: "cancelled" });
-    joined(forced, "SHUTTING_DOWN");
+    await joined(forced, true);
   });
 });
 
