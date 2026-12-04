@@ -163,7 +163,7 @@ interface Script {
   readonly aborts: () => number;
   readonly push: (line: string) => void;
   /** Raw stdout bytes, without a line terminator: an unterminated trailing frame. */
-  readonly raw: (text: string) => void;
+  readonly raw: (chunk: string | Uint8Array) => void;
   readonly end: (code: number | null, signal?: NodeJS.Signals | null) => void;
   readonly survive: (state?: TreeState) => void;
   readonly expire: () => void;
@@ -268,8 +268,8 @@ function script(options: TreeOptions, settings: ScriptSettings, changes: () => v
       stdout.emit("data", Buffer.from(`${line}\n`));
       changes();
     },
-    raw: (text) => {
-      stdout.emit("data", Buffer.from(text));
+    raw: (chunk) => {
+      stdout.emit("data", Buffer.from(chunk));
       changes();
     },
     end,
@@ -902,6 +902,16 @@ describe("hub sign-in service", () => {
     f.scripts[0]?.raw('{"type":"snapshot"');
     f.scripts[0]?.end(0);
     expect(await terminal(f)).toEqual({ attemptId: ATTEMPT, status: "failed", reason: "BAD_FRAME" });
+
+    // An incomplete multi-byte sequence is hidden inside the observer's incremental decoder until
+    // the collector flushes at EOF; the bridge then sees a nonempty tail and rejects the run.
+    const truncated = fixture();
+    truncated.service.start(ATTEMPT);
+    await truncated.watch.until(() => truncated.scripts.length === 1);
+    truncated.scripts[0]?.push(update("succeeded"));
+    truncated.scripts[0]?.raw(Buffer.from([0xe2, 0x82]));
+    truncated.scripts[0]?.end(0);
+    expect(await terminal(truncated)).toEqual({ attemptId: ATTEMPT, status: "failed", reason: "BAD_FRAME" });
 
     // A timeout is not turned into a protocol failure: the classification is preserved.
     const timed = fixture();
