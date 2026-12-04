@@ -940,6 +940,7 @@ pub async fn subscribe_hub_events(
     // attached before the barrier opens.
     let generation = registry.begin(&label, epoch)?;
     let (start, waiting) = tokio::sync::oneshot::channel::<()>();
+    let (ready, ready_rx) = tokio::sync::oneshot::channel::<()>();
     let task = {
         let registry = Arc::clone(&registry);
         let task_label = label.clone();
@@ -950,6 +951,7 @@ pub async fn subscribe_hub_events(
                     generation,
                     waiting,
                     hub::connect(&url, &token),
+                    ready,
                     |frame| {
                         // A closed window leaves nothing to send to; the task ends with it.
                         channel.send(frame).map_err(|error| error.to_string())
@@ -963,6 +965,13 @@ pub async fn subscribe_hub_events(
     if registry.attach(&label, generation, task) {
         let _ = start.send(());
     }
+    // The generation is handed to the webview only once the socket is attached —
+    // or once the attempt ended without one (a failed connect reports
+    // `hub.disconnected` and the page's next refresh retries). Waiting here
+    // closes the gap where a restore snapshot could outlive the stream that was
+    // meant to deliver its terminal; the connect is already bounded by the
+    // transport timeout.
+    let _ = tokio::time::timeout(hub::CONNECT_TIMEOUT, ready_rx).await;
     Ok(generation)
 }
 
@@ -1522,7 +1531,7 @@ mod tests {
     #[tokio::test]
     async fn a_busy_answer_owns_the_attempt_it_adopted() {
         let cell = SigninAttemptCell::default();
-                let started = cell
+        let started = cell
             .start("attempt-1234", Some("token"), |_body, _token| async {
                 Ok((
                     202,
@@ -1537,7 +1546,7 @@ mod tests {
         assert!(taken.ambiguous.is_none());
         cell.finish_cancel();
 
-                let adopted = cell
+        let adopted = cell
             .start("attempt-5678", Some("token"), |_body, _token| async {
                 Ok((
                     409,
@@ -1855,7 +1864,7 @@ mod tests {
     #[tokio::test]
     async fn a_lost_start_answer_is_reconciled_before_the_shutdown_cancels() {
         let reconciled = SigninAttemptCell::default();
-                assert_eq!(
+        assert_eq!(
             reconciled
                 .start("attempt-1234", Some("token"), |_body, _token| async {
                     Err(ShellError::new("HUB_UNREACHABLE", "the answer never arrived"))
@@ -1881,7 +1890,7 @@ mod tests {
         assert!(!reconciled.busy());
 
         let fallback = SigninAttemptCell::default();
-                assert_eq!(
+        assert_eq!(
             fallback
                 .start("attempt-2345", Some("token"), |_body, _token| async {
                     Err(ShellError::new("HUB_UNREACHABLE", "the answer never arrived"))
@@ -1906,7 +1915,7 @@ mod tests {
         assert_eq!(cancelled, vec!["attempt-2345".to_string()], "the request is the fallback");
 
         let nothing = SigninAttemptCell::default();
-                assert_eq!(
+        assert_eq!(
             nothing
                 .start("attempt-3456", Some("token"), |_body, _token| async {
                     Err(ShellError::new("SIGNIN_BAD_RESPONSE", "unreadable success"))
@@ -1931,7 +1940,7 @@ mod tests {
         assert!(cancelled.is_empty(), "nothing active means nothing to cancel");
 
         let refused = SigninAttemptCell::default();
-                assert_eq!(
+        assert_eq!(
             refused
                 .start("attempt-4567", Some("token"), |_body, _token| async {
                     Ok((400, String::from(r#"{"error":{"code":"BAD_REQUEST"}}"#)))
@@ -1955,7 +1964,7 @@ mod tests {
         let blocker = {
             let cell = Arc::clone(&cell);
             tokio::spawn(async move {
-                shutdown_within(
+        shutdown_within(
                     &cell,
                     Duration::from_secs(30),
                     move |_attempt_id| async move {
@@ -1987,12 +1996,15 @@ mod tests {
         drop(blocker);
     }
 
-    /// One deadline covers reconciliation *and* cancellation: a stalled cancel
-    /// is cut by the same budget instead of getting a fresh one.
+    /// One deadline covers reconciliation *and* cancellation: the reconciliation
+    /// consumes most of the budget, the cancellation is dispatched against the
+    /// live snapshot, and that very transport is cut by the original deadline
+    /// rather than a fresh one.
     #[tokio::test]
     async fn the_shutdown_deadline_covers_reconciliation_and_cancellation() {
-        let cell = SigninAttemptCell::default();
-                assert_eq!(
+        const DEADLINE: Duration = Duration::from_millis(500);
+        let cell = Arc::new(SigninAttemptCell::default());
+        assert_eq!(
             cell.start("attempt-1234", Some("token"), |_body, _token| async {
                 Err(ShellError::new("HUB_UNREACHABLE", "the answer never arrived"))
             })
@@ -2003,28 +2015,74 @@ mod tests {
         );
         assert!(cell.admit_shutdown());
 
-        let finished = Arc::new(Mutex::new(false));
-        let flag = Arc::clone(&finished);
+        let (reconciled_tx, reconciled) = tokio::sync::oneshot::channel::<()>();
+        let (reconcile_tx, reconcile_gate) = tokio::sync::oneshot::channel::<()>();
+        let (cancel_tx, cancel_gate) = tokio::sync::oneshot::channel::<()>();
+        let (entered_tx, mut entered) = tokio::sync::oneshot::channel::<Vec<String>>();
         let started = Instant::now();
-        shutdown_within(
-            &cell,
-            Duration::from_millis(60),
-            move |_attempt_id| async move {
-                tokio::time::sleep(Duration::from_millis(40)).await;
-                *flag.lock().unwrap_or_else(PoisonError::into_inner) = true;
-                Ok(())
-            },
-            || async {
-                tokio::time::sleep(Duration::from_millis(40)).await;
-                Ok(Some(serde_json::json!({ "attemptId": "attempt-9999" })))
-            },
-        )
-        .await;
+        let shutdown = {
+            let cell = Arc::clone(&cell);
+            tokio::spawn(async move {
+                shutdown_within(
+                    &cell,
+                    DEADLINE,
+                    move |attempt_ids: Vec<String>| async move {
+                        // The transport is entered and then never completes: only
+                        // the deadline can end it.
+                        let _ = entered_tx.send(attempt_ids);
+                        let _ = cancel_gate.await;
+                        Ok(())
+                    },
+                    move || async move {
+                        // The snapshot answers late, so the cancellation gets
+                        // only the remainder of the shared budget.
+                        let _ = reconciled_tx.send(());
+                        let _ = reconcile_gate.await;
+                        Ok(Some(serde_json::json!({
+                            "attemptId": "attempt-9999",
+                            "status": "awaiting_browser",
+                        })))
+                    },
+                )
+                .await;
+            })
+        };
+
+        tokio::time::timeout(Duration::from_secs(5), reconciled)
+            .await
+            .expect("the reconciliation is asked within the deadline")
+            .expect("the reconciliation reports itself");
         assert!(
-            !*finished.lock().unwrap_or_else(PoisonError::into_inner),
-            "the cancellation shares the reconciliation's deadline, not a fresh one"
+            tokio::time::timeout(Duration::from_millis(100), &mut entered)
+                .await
+                .is_err(),
+            "no cancellation is dispatched while reconciliation still holds the budget"
         );
-        assert!(started.elapsed() < Duration::from_secs(5));
+
+        // Three fifths into the budget the snapshot answers; the cancel transport
+        // is entered and parked, so only the deadline can stop it.
+        tokio::time::sleep(DEADLINE * 3 / 5).await;
+        let _ = reconcile_tx.send(());
+        let targets = tokio::time::timeout(Duration::from_secs(5), entered)
+            .await
+            .expect("the cancellation is dispatched once the attempt is known")
+            .expect("the cancellation reports its targets");
+        assert_eq!(targets, vec!["attempt-9999".to_string()]);
+
+        shutdown.await.expect("the shutdown task ends");
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed >= DEADLINE,
+            "the shared deadline, not completion, ends the sequence: {elapsed:?}"
+        );
+        assert!(
+            elapsed < DEADLINE + Duration::from_millis(250),
+            "the cancellation is cut by the original deadline, not a fresh one: {elapsed:?}"
+        );
+        assert!(
+            cancel_tx.is_closed(),
+            "the cancel transport was dropped mid-await by the deadline"
+        );
     }
 
     /// A live attempt A and a refused start B: only B's pending marker goes, so
@@ -2032,7 +2090,7 @@ mod tests {
     #[tokio::test]
     async fn a_refused_start_preserves_the_live_attempt_a_close_cancels() {
         let cell = SigninAttemptCell::default();
-                assert!(
+        assert!(
             cell.start("attempt-aaaa", Some("token"), |_body, _token| async {
                 Ok((
                     202,
@@ -2046,7 +2104,7 @@ mod tests {
             .started
         );
 
-                assert_eq!(
+        assert_eq!(
             cell.start("attempt-bbbb", Some("token"), |_body, _token| async {
                 Ok((400, String::from(r#"{"error":{"code":"BAD_REQUEST"}}"#)))
             })
@@ -2083,10 +2141,10 @@ mod tests {
         // Admission inside the transport: the request is out, so the hook must
         // prevent and wait for the answer, which then stays owned.
         let cell = Arc::new(SigninAttemptCell::default());
-                let admitting = Arc::clone(&cell);
+        let admitting = Arc::clone(&cell);
         let started = cell
             .start("attempt-1234", Some("token"), move |_body, _token| {
-                assert!(
+        assert!(
                     admitting.admit_shutdown(),
                     "admission at the request boundary must observe the posting start"
                 );
@@ -2116,7 +2174,7 @@ mod tests {
 
         // Admission before the boundary: the request never goes out.
         let cell = SigninAttemptCell::default();
-                assert!(!cell.admit_shutdown(), "a registered start has not posted yet");
+        assert!(!cell.admit_shutdown(), "a registered start has not posted yet");
         let mut posted = false;
         let refused = cell
             .start("attempt-2345", Some("token"), |_body, _token| {
@@ -2155,7 +2213,7 @@ mod tests {
         );
 
         let cell = SigninAttemptCell::default();
-                cell.begin_post("attempt-5678").unwrap();
+        cell.begin_post("attempt-5678").unwrap();
         assert!(cell.admit_shutdown(), "a posting start is work to wait for");
         shutdown_within(
             &cell,

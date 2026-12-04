@@ -164,6 +164,11 @@ export interface SigninCard {
  * any intervening event or user action is dropped, so it can neither undo a
  * terminal the stream painted nor overwrite a newer attempt. Every mutation is
  * gated on the flow's live/disposed boundary first.
+ *
+ * Two orderings need more than the revision: a Cancel clicked while `starting`
+ * is a pending start whose real id the Hub has not named yet, and a `refresh`
+ * snapshot taken during that start may predate the POST. Both are resolved
+ * against the start's own reply rather than racing it.
  */
 export function createSigninCard(deps: SigninCardDeps): SigninCard {
   let state: SigninState = { status: "idle" };
@@ -180,6 +185,16 @@ export function createSigninCard(deps: SigninCardDeps): SigninCard {
    * to correct.
    */
   const foreign = new Map<string, SigninEvent>();
+  /** A Cancel clicked before the start's attempt was known. */
+  let cancelIntent = false;
+  /** A snapshot arrived while the start's attempt was still unresolved. */
+  let reconcileDeferred = false;
+  /**
+   * Events received while a restore snapshot is in flight. They are applied
+   * after the snapshot, so a terminal that lands between the request and the
+   * reply cannot be lost to the stale snapshot (the stream has no replay).
+   */
+  let restoring: SigninEvent[] | null = null;
   // Accessors: onFrame mutates `foreign` while a request is in flight, which
   // the narrowing in start() cannot see.
   const readForeign = (attemptId: string): SigninEvent | undefined => foreign.get(attemptId);
@@ -199,44 +214,26 @@ export function createSigninCard(deps: SigninCardDeps): SigninCard {
     apply(reduceSignin(state, { type: "signin.attempt", ...attempt }));
   };
 
-  const start = async (): Promise<{ code: string; message: string } | null> => {
-    if (!deps.isLive() || !canRetry(state)) return null;
-    // The state moves to `starting` before the invoke, so no event can precede
-    // the id it belongs to.
-    const attemptId = crypto.randomUUID();
-    apply({ status: "starting", attemptId });
-    const request = revision;
-    clearForeign();
-    startPending += 1;
-    try {
-      const result = (await deps.invoke("signin_start", { attemptId })) as SigninStartResult;
-      // Any intervening event or user action supersedes this response.
-      if (!deps.isLive() || revision !== request) return null;
-      if (result.started) {
-        applyAttempt(result.attempt);
-      } else {
-        // A busy Hub named the active attempt: adopted because the card is
-        // untouched since the request — but reconciled against the latest
-        // event buffered for that attempt, so a stale snapshot in the
-        // response cannot regress what the stream already reported.
-        const adopted = attemptState(result.attempt);
-        // onFrame may have buffered while the invoke was in flight; only the
-        // named attempt's latest event reconciles the adoption.
-        const buffered = readForeign(result.attempt.attemptId);
-        apply(buffered !== undefined ? reduceSignin(adopted, buffered) : adopted);
-        clearForeign();
-      }
-      return null;
-    } catch (error) {
-      if (!deps.isLive() || revision !== request) return null;
-      apply({ status: "idle" });
-      return toShellError(error);
-    } finally {
-      startPending -= 1;
+  /**
+   * Route one summary frame: while a start is unresolved, another attempt's
+   * event is buffered for the busy-adoption reconciliation; everything else is
+   * reduced onto the card.
+   */
+  const route = (event: SigninEvent): void => {
+    if (
+      startPending > 0 &&
+      event.type === "signin.attempt" &&
+      event.attemptId !== undefined &&
+      (state.status === "idle" || event.attemptId !== state.attemptId)
+    ) {
+      foreign.set(event.attemptId, event);
+      return;
     }
+    apply(reduceSignin(state, event));
   };
 
-  const cancel = async (): Promise<void> => {
+  /** Cancel whatever attempt the card now shows. */
+  const sendCancel = async (): Promise<void> => {
     if (!deps.isLive() || state.status === "idle") return;
     const attemptId = state.attemptId;
     // A user action: supersedes every in-flight response, including its own
@@ -252,47 +249,134 @@ export function createSigninCard(deps: SigninCardDeps): SigninCard {
     }
   };
 
+  /** Act on a Cancel that arrived while the start's attempt was unknown. */
+  const flushCancel = async (): Promise<void> => {
+    if (!cancelIntent) return;
+    cancelIntent = false;
+    if (!deps.isLive() || state.status === "idle" || TERMINAL[state.status]) return;
+    await sendCancel();
+  };
+
+  const start = async (): Promise<{ code: string; message: string } | null> => {
+    if (!deps.isLive() || !canRetry(state)) return null;
+    // The state moves to `starting` before the invoke, so no event can precede
+    // the id it belongs to.
+    const attemptId = crypto.randomUUID();
+    apply({ status: "starting", attemptId });
+    const request = revision;
+    clearForeign();
+    startPending += 1;
+    try {
+      const result = (await deps.invoke("signin_start", { attemptId })) as SigninStartResult;
+      // Any intervening event or user action supersedes this response; a
+      // queued Cancel still acts on the attempt the card shows now.
+      if (!deps.isLive() || revision !== request) {
+        await flushCancel();
+        return null;
+      }
+      if (result.started) {
+        applyAttempt(result.attempt);
+      } else {
+        // A busy Hub named the active attempt: adopted because the card is
+        // untouched since the request — but reconciled against the latest
+        // event buffered for that attempt, so a stale snapshot in the
+        // response cannot regress what the stream already reported.
+        const adopted = attemptState(result.attempt);
+        // onFrame may have buffered while the invoke was in flight; only the
+        // named attempt's latest event reconciles the adoption.
+        const buffered = readForeign(result.attempt.attemptId);
+        apply(buffered !== undefined ? reduceSignin(adopted, buffered) : adopted);
+        clearForeign();
+      }
+      // The Hub now owns a real attempt: a Cancel clicked before the reply
+      // targets that id, never the provisional one.
+      await flushCancel();
+      return null;
+    } catch (error) {
+      if (!deps.isLive() || revision !== request) {
+        await flushCancel();
+        return null;
+      }
+      // The request proved nothing was created: there is nothing to cancel.
+      cancelIntent = false;
+      apply({ status: "idle" });
+      return toShellError(error);
+    } finally {
+      startPending -= 1;
+      if (startPending === 0 && reconcileDeferred) {
+        reconcileDeferred = false;
+        // A snapshot fenced by this start is retried once it settles, without
+        // holding the refresh's environment probe behind the start.
+        void reconcile();
+      }
+    }
+  };
+
+  const cancel = async (): Promise<void> => {
+    if (!deps.isLive() || state.status === "idle") return;
+    if (startPending > 0) {
+      // The Hub may not own the provisional id yet; cancelling it would be
+      // refused and would supersede the reply that names the real attempt.
+      if (!TERMINAL[state.status]) cancelIntent = true;
+      return;
+    }
+    await sendCancel();
+  };
+
   const reconcile = async (): Promise<void> => {
-    if (!deps.isLive()) return;
+    if (!deps.isLive() || restoring !== null) return;
     const snapshot = revision;
+    const buffer: SigninEvent[] = [];
+    restoring = buffer;
+    let flushed = false;
+    const flush = (): void => {
+      if (flushed) return;
+      flushed = true;
+      if (!deps.isLive()) return;
+      for (const event of buffer) route(event);
+    };
     try {
       const { attempt } = (await deps.invoke("signin_status")) as SigninStatusResult;
       // An intervening event or user action supersedes the snapshot.
       if (!deps.isLive() || revision !== snapshot) return;
-      if (attempt === null) {
-        // Authoritative: the Hub has no attempt, so neither does the card.
-        if (state.status !== "idle") apply({ status: "idle" });
+      const provisional = state.status === "idle" ? null : state.attemptId;
+      if (startPending > 0 && (attempt === null || attempt.attemptId !== provisional)) {
+        // The snapshot may predate the POST; only the start's own reply names
+        // the attempt it created or adopted. Fence it and retry on settlement.
+        reconcileDeferred = true;
         return;
       }
-      if (state.status !== "idle" && attempt.attemptId === state.attemptId) {
+      let next: SigninState;
+      if (attempt === null) {
+        // Authoritative: the Hub has no attempt, so neither does the card.
+        next = state.status === "idle" ? state : { status: "idle" };
+      } else if (state.status !== "idle" && attempt.attemptId === state.attemptId) {
         // Same attempt: the rank-ordered reduction refuses a lower-ranked
         // older snapshot over the newer state.
-        applyAttempt(attempt);
+        next = reduceSignin(state, { type: "signin.attempt", ...attempt });
       } else {
         // Authoritative: a different attempt (or none shown yet) replaces the card.
-        apply(attemptState(attempt));
+        next = attemptState(attempt);
       }
+      apply(next);
+      // A frame received after the request is newer than the snapshot.
+      flush();
     } catch {
-      // No Hub yet: the card keeps its current copy.
+      // No Hub yet: the card keeps its current copy, but the frames that
+      // arrived during the request are live evidence and still apply.
+      flush();
+    } finally {
+      if (restoring === buffer) restoring = null;
     }
   };
 
   const onFrame = (event: SigninEvent): void => {
     if (!deps.isLive()) return;
-    if (
-      startPending > 0 &&
-      event.type === "signin.attempt" &&
-      event.attemptId !== undefined &&
-      (state.status === "idle" || event.attemptId !== state.attemptId)
-    ) {
-      // Another attempt's event while a start is pending: buffer the latest
-      // per attempt for the busy-adoption reconciliation; the card keeps
-      // showing the minted attempt, and the revision stays put so the pending
-      // response is not superseded.
-      foreign.set(event.attemptId, event);
+    if (restoring !== null && event.type === "signin.attempt" && event.attemptId !== undefined) {
+      restoring.push(event);
       return;
     }
-    apply(reduceSignin(state, event));
+    route(event);
   };
 
   return { state: () => state, onFrame, start, cancel, reconcile };

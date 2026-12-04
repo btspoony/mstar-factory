@@ -601,6 +601,10 @@ mod tests {
                 generation,
                 waiting,
                 connect_within(Duration::from_millis(200), &url, "test-token"),
+                {
+                    let (ready, _) = tokio::sync::oneshot::channel::<()>();
+                    ready
+                },
                 |frame| {
                     frames.push(frame);
                     Ok(())

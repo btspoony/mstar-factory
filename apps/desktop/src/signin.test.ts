@@ -532,6 +532,118 @@ describe("createSigninCard", () => {
     expect(h.renders).toHaveLength(1); // only the pre-invoke `starting` paint
   });
 
+  describe("pending start races", () => {
+    const URL = "https://accounts.example.com/authorize?x=1";
+
+    it("an early Cancel waits for the start and cancels the attempt the Hub names", async () => {
+      const h = harness();
+      const started = h.card.start();
+      const minted = h.attemptIdOf("signin_start");
+      // Cancel lands before the Hub answered: the minted id is not a live
+      // attempt yet, so nothing is sent until Start names the real one.
+      await h.card.cancel();
+      expect(h.pending.map((call) => call.command)).toEqual(["signin_start"]);
+      expect(h.card.state()).toEqual({ status: "starting", attemptId: minted });
+
+      h.settle("signin_start", {
+        started: false,
+        attempt: { attemptId: "busy-1", status: "awaiting_browser", authorizeUrl: URL },
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+      // Start adopted the Hub's active attempt; Cancel now targets that id.
+      expect(h.attemptIdOf("signin_cancel")).toBe("busy-1");
+      h.settle("signin_cancel", { attemptId: "busy-1", status: "cancelling" });
+      await started;
+      expect(h.card.state()).toEqual({ status: "cancelling", attemptId: "busy-1" });
+
+      h.card.onFrame({ type: "signin.attempt", attemptId: "busy-1", status: "cancelled" });
+      expect(h.card.state()).toEqual({ status: "cancelled", attemptId: "busy-1" });
+      expect(canRetry(h.card.state())).toBe(true);
+    });
+
+    it("an early Cancel is dropped when the start was refused", async () => {
+      const h = harness();
+      const started = h.card.start();
+      await h.card.cancel();
+      h.pending
+        .splice(0, 1)[0]!
+        .reject({ code: "HUB_UNREACHABLE", message: "Hub unreachable: connection refused" });
+      await expect(started).resolves.toEqual({
+        code: "HUB_UNREACHABLE",
+        message: "Hub unreachable: connection refused",
+      });
+      expect(h.card.state()).toEqual({ status: "idle" });
+      expect(h.calls.map((call) => call.command)).toEqual(["signin_start"]);
+    });
+
+    it("a refresh cannot replace a pending start with a pre-start snapshot", async () => {
+      const h = harness();
+      const started = h.card.start();
+      const id = h.attemptIdOf("signin_start");
+      const reconciling = h.card.reconcile();
+      h.settle("signin_status", { available: true, attempt: null });
+      await reconciling;
+      // The snapshot may predate the POST: it is fenced, not applied over the
+      // provisional start, and the reply still lands.
+      expect(h.card.state()).toEqual({ status: "starting", attemptId: id });
+
+      h.settle("signin_start", startedOk(id));
+      await started;
+      expect(h.card.state()).toEqual({ status: "starting", attemptId: id });
+
+      // Settlement schedules the deferred reconciliation; it must not have
+      // blocked Start, and its snapshot applies on top of the confirmed attempt.
+      expect(h.pending.some((call) => call.command === "signin_status")).toBe(true);
+      h.settle("signin_status", {
+        available: true,
+        attempt: { attemptId: id, status: "awaiting_browser", authorizeUrl: URL },
+      });
+      await Promise.resolve();
+      expect(h.card.state()).toEqual({
+        status: "awaiting_browser",
+        attemptId: id,
+        authorizeUrl: URL,
+      });
+    });
+
+    it("a stale terminal snapshot cannot displace a pending start", async () => {
+      const h = harness();
+      const started = h.card.start();
+      const id = h.attemptIdOf("signin_start");
+      const reconciling = h.card.reconcile();
+      h.settle("signin_status", {
+        available: true,
+        attempt: { attemptId: "old-1", status: "succeeded" },
+      });
+      await reconciling;
+      expect(h.card.state()).toEqual({ status: "starting", attemptId: id });
+
+      h.settle("signin_start", startedOk(id));
+      await started;
+      h.settle("signin_status", {
+        available: true,
+        attempt: { attemptId: id, status: "starting" },
+      });
+      await Promise.resolve();
+      expect(h.card.state()).toEqual({ status: "starting", attemptId: id });
+    });
+
+    it("a terminal received during the restore outranks the stale snapshot", async () => {
+      const h = harness();
+      const reconciling = h.card.reconcile();
+      // The socket is attached and the terminal lands while the snapshot is in
+      // flight; the Hub summary stream has no replay.
+      h.card.onFrame({ type: "signin.attempt", attemptId: "a-7", status: "succeeded" });
+      h.settle("signin_status", {
+        available: true,
+        attempt: { attemptId: "a-7", status: "awaiting_browser", authorizeUrl: URL },
+      });
+      await reconciling;
+      expect(h.card.state()).toEqual({ status: "succeeded", attemptId: "a-7" });
+    });
+  });
+
   describe("fixture journeys", () => {
     const URL = "https://accounts.example.com/authorize?x=1";
 

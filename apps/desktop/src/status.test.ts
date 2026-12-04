@@ -479,6 +479,29 @@ describe("createRefreshFlow", () => {
     expect(h.commands.at(-1)).toBe("probe_env");
   });
 
+  it("reconciles only after the subscription reports the socket is ready", async () => {
+    const gate = deferred<void>();
+    const restored: string[] = [];
+    const h = harness({
+      subscribeGate: gate.promise,
+      reconcile: async () => {
+        restored.push("reconciled");
+      },
+    });
+    const running = h.flow.refresh();
+    await h.whenCommand("subscribe_hub_events");
+    // The Rust command answers after the upgrade completed, so nothing restores
+    // over a still-connecting stream.
+    expect(restored).toEqual([]);
+    expect(h.state().pending).toBe(1);
+    expect(h.state().live).toBeNull();
+
+    gate.resolve();
+    await running;
+    expect(restored).toEqual(["reconciled"]);
+    expect(h.state().live).toBe(1);
+  });
+
   it("never reconciles while the token is unconfigured, unreadable or the Hub is unreachable", async () => {
     let calls = 0;
     const reconcile = async () => {
