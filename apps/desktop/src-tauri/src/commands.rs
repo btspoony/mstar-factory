@@ -512,30 +512,91 @@ fn names_an_attempt(attempt: &serde_json::Value) -> bool {
         .is_some_and(|id| !id.is_empty())
 }
 
-/// The `SigninAttempt` fields the card renders. Anything else a Hub body
-/// carries — a token, a credential path, a bearer — stays on this side of the
-/// IPC boundary.
-const ATTEMPT_FIELDS: [&str; 6] =
-    ["attemptId", "status", "authorizeUrl", "expiresAt", "errorCode", "reason"];
+/// The `SigninAttempt` contract the card renders: only these fields cross the
+/// IPC boundary, each with its declared type or enum value. A token, a
+/// credential path or a bearer never does.
+const ATTEMPT_STATUSES: [&str; 7] = [
+    "starting",
+    "awaiting_browser",
+    "cancelling",
+    "succeeded",
+    "cancelled",
+    "expired",
+    "failed",
+];
 
-fn project_attempt(attempt: &serde_json::Value) -> serde_json::Value {
-    let mut projected = serde_json::Map::new();
-    for field in ATTEMPT_FIELDS {
-        if let Some(value) = attempt.get(field) {
-            projected.insert(field.to_string(), value.clone());
-        }
+const SIGNIN_REASONS: [&str; 11] = [
+    "ASSERT_FAILED",
+    "LAUNCH_FAILED",
+    "EXECUTABLE_MISSING",
+    "HOME_CHANGED",
+    "TIMEOUT",
+    "BAD_FRAME",
+    "BAD_OUTPUT",
+    "ABNORMAL_EXIT",
+    "DESCENDANTS_ALIVE",
+    "STDIN_FAILED",
+    "BROWSER_OPEN_FAILED",
+];
+
+const SIGNIN_ERROR_CODES: [&str; 5] = ["no-response", "network", "protocol", "expired", "storage"];
+
+/// `SigninStatus.reason` in `packages/hub/src/signin.ts`.
+const SNAPSHOT_REASONS: [&str; 1] = ["RUNTIME_UNAVAILABLE"];
+
+fn project_attempt(
+    attempt: &serde_json::Value,
+    what: &str,
+) -> Result<serde_json::Value, ShellError> {
+    if !names_an_attempt(attempt) {
+        return Err(bad_response(format!("{what} without a readable attempt")));
     }
-    serde_json::Value::Object(projected)
+    let malformed = |field: &str| bad_response(format!("{what} with a malformed attempt {field}"));
+    let status = attempt
+        .get("status")
+        .and_then(serde_json::Value::as_str)
+        .filter(|status| ATTEMPT_STATUSES.contains(status))
+        .ok_or_else(|| malformed("status"))?;
+    let mut projected = serde_json::Map::new();
+    projected.insert("attemptId".to_string(), attempt["attemptId"].clone());
+    projected.insert("status".to_string(), serde_json::Value::from(status));
+    if let Some(value) = attempt.get("authorizeUrl") {
+        let url = value.as_str().ok_or_else(|| malformed("authorizeUrl"))?;
+        projected.insert("authorizeUrl".to_string(), serde_json::Value::from(url));
+    }
+    if let Some(value) = attempt.get("expiresAt") {
+        // Epoch milliseconds: the card renders a time, so a negative or
+        // fractional value is malformed rather than a time in the past.
+        let at = value
+            .as_i64()
+            .filter(|at| *at >= 0)
+            .ok_or_else(|| malformed("expiresAt"))?;
+        projected.insert("expiresAt".to_string(), serde_json::Value::from(at));
+    }
+    if let Some(value) = attempt.get("errorCode") {
+        let code = value
+            .as_str()
+            .filter(|code| SIGNIN_ERROR_CODES.contains(code))
+            .ok_or_else(|| malformed("errorCode"))?;
+        projected.insert("errorCode".to_string(), serde_json::Value::from(code));
+    }
+    if let Some(value) = attempt.get("reason") {
+        let reason = value
+            .as_str()
+            .filter(|reason| SIGNIN_REASONS.contains(reason))
+            .ok_or_else(|| malformed("reason"))?;
+        projected.insert("reason".to_string(), serde_json::Value::from(reason));
+    }
+    Ok(serde_json::Value::Object(projected))
 }
 
 fn readable_attempt(
     attempt: Option<&serde_json::Value>,
     what: &str,
 ) -> Result<serde_json::Value, ShellError> {
-    attempt
-        .filter(|attempt| names_an_attempt(attempt))
-        .map(project_attempt)
-        .ok_or_else(|| bad_response(format!("{what} without a readable attempt")))
+    let attempt =
+        attempt.ok_or_else(|| bad_response(format!("{what} without a readable attempt")))?;
+    project_attempt(attempt, what)
 }
 
 fn start_result(status: u16, body: &str) -> Result<SigninStartResult, ShellError> {
@@ -580,17 +641,19 @@ fn cancel_result(status: u16, body: &str) -> Result<serde_json::Value, ShellErro
     let parsed = serde_json::from_str::<serde_json::Value>(body).ok();
     let label = error_label(parsed.as_ref());
     if (200..300).contains(&status) {
-        return parsed
+        // The command's refusal set has no SIGNIN_BAD_RESPONSE: an answer that
+        // names no valid attempt is still "no active attempt", and the value
+        // never crosses IPC either way.
+        let attempt = parsed
             .as_ref()
             .and_then(|value| value.get("attempt"))
-            .filter(|attempt| names_an_attempt(attempt))
-            .map(project_attempt)
-            .ok_or_else(|| {
-                ShellError::new(
-                    "SIGNIN_NOT_ACTIVE",
-                    format!("POST /signin/cancel answered HTTP {status} ({label})"),
-                )
-            });
+            .and_then(|attempt| project_attempt(attempt, "POST /signin/cancel answered 2xx").ok());
+        return attempt.ok_or_else(|| {
+            ShellError::new(
+                "SIGNIN_NOT_ACTIVE",
+                format!("POST /signin/cancel answered HTTP {status} ({label})"),
+            )
+        });
     }
     Err(if status == 400 {
         ShellError::new("BAD_REQUEST", format!("POST /signin/cancel answered HTTP 400 ({label})"))
@@ -613,18 +676,28 @@ fn status_result(status: u16, body: &str) -> Result<serde_json::Value, ShellErro
     let Some(parsed) = parsed else {
         return Err(bad_response("GET /signin answered 2xx without JSON"));
     };
-    if parsed.get("available").and_then(serde_json::Value::as_bool).is_none() {
-        return Err(bad_response("GET /signin answered without an available flag"));
-    }
+    let available = parsed
+        .get("available")
+        .and_then(serde_json::Value::as_bool)
+        .ok_or_else(|| bad_response("GET /signin answered without an available flag"))?;
+    let reason = match parsed.get("reason") {
+        None => None,
+        Some(value) => Some(
+            value
+                .as_str()
+                .filter(|reason| SNAPSHOT_REASONS.contains(reason))
+                .ok_or_else(|| bad_response("GET /signin answered with a malformed reason"))?,
+        ),
+    };
     let attempt = match parsed.get("attempt") {
         Some(serde_json::Value::Null) => serde_json::Value::Null,
-        Some(attempt) if names_an_attempt(attempt) => project_attempt(attempt),
-        _ => return Err(bad_response("GET /signin answered without a readable attempt")),
+        Some(attempt) => project_attempt(attempt, "GET /signin")?,
+        None => return Err(bad_response("GET /signin answered without a readable attempt")),
     };
     let mut projected = serde_json::Map::new();
-    projected.insert("available".to_string(), parsed["available"].clone());
-    if let Some(reason) = parsed.get("reason") {
-        projected.insert("reason".to_string(), reason.clone());
+    projected.insert("available".to_string(), serde_json::Value::Bool(available));
+    if let Some(reason) = reason {
+        projected.insert("reason".to_string(), serde_json::Value::from(reason));
     }
     projected.insert("attempt".to_string(), attempt);
     Ok(serde_json::Value::Object(projected))
@@ -1129,7 +1202,7 @@ mod tests {
         let refused = signin_start_via("not an id", Some("token"), move |_body, _token| {
             flag.store(true, Ordering::SeqCst);
             async {
-                Ok((202, String::from(r#"{"attempt":{"attemptId":"attempt-1234"}}"#)))
+                Ok((202, String::from(r#"{"attempt":{"attemptId":"attempt-1234","status":"starting"}}"#)))
             }
         })
         .await
@@ -1141,7 +1214,7 @@ mod tests {
         let refused = signin_start_via("attempt-1234", None, move |_body, _token| {
             flag.store(true, Ordering::SeqCst);
             async {
-                Ok((202, String::from(r#"{"attempt":{"attemptId":"attempt-1234"}}"#)))
+                Ok((202, String::from(r#"{"attempt":{"attemptId":"attempt-1234","status":"starting"}}"#)))
             }
         })
         .await
@@ -1357,6 +1430,91 @@ mod tests {
             ["attemptId", "authorizeUrl", "expiresAt", "status"]
         );
         assert!(!status.to_string().contains(LEAK));
+    }
+
+    /// The projection enforces the contract, not only the key set: a field with
+    /// the wrong type or an unknown enum value is refused instead of crossing IPC.
+    #[test]
+    fn signin_answers_refuse_malformed_contract_values() {
+        let valid = serde_json::json!({
+            "attemptId": "attempt-1234",
+            "status": "failed",
+            "reason": "TIMEOUT",
+            "errorCode": "network",
+            "expiresAt": 1_735_689_600_000i64,
+            "authorizeUrl": "https://accounts.example.com/authorize?x=1",
+        });
+        // Control: the well-formed body is accepted with every optional field.
+        let accepted =
+            start_result(202, &serde_json::json!({ "attempt": valid }).to_string()).unwrap();
+        assert_eq!(accepted.attempt["reason"], "TIMEOUT");
+        assert_eq!(accepted.attempt["errorCode"], "network");
+
+        for (field, malformed) in [
+            ("status", serde_json::json!("credential-stored")),
+            ("status", serde_json::json!(["failed"])),
+            ("reason", serde_json::json!("token-shaped")),
+            ("reason", serde_json::json!(7)),
+            ("errorCode", serde_json::json!("bearer")),
+            ("authorizeUrl", serde_json::json!({ "url": "https://accounts.example.com" })),
+            ("expiresAt", serde_json::json!("soon")),
+            ("expiresAt", serde_json::json!(-1)),
+            ("attemptId", serde_json::json!("")),
+        ] {
+            let mut hostile = valid.clone();
+            hostile[field] = malformed.clone();
+            let what = format!("{field} {malformed}");
+            let body = serde_json::json!({ "attempt": hostile }).to_string();
+            assert_eq!(
+                start_result(202, &body).unwrap_err().code,
+                "SIGNIN_BAD_RESPONSE",
+                "{what}"
+            );
+            let snapshot =
+                serde_json::json!({ "available": true, "attempt": hostile }).to_string();
+            assert_eq!(
+                status_result(200, &snapshot).unwrap_err().code,
+                "SIGNIN_BAD_RESPONSE",
+                "{what}"
+            );
+        }
+
+        // The snapshot's own reason is an enum too, and an attempt is required.
+        for reason in [
+            serde_json::json!("token-shaped"),
+            serde_json::json!("UNAVAILABLE"),
+            serde_json::json!(3),
+        ] {
+            let body = serde_json::json!({
+                "available": false,
+                "reason": reason,
+                "attempt": null
+            })
+            .to_string();
+            assert_eq!(
+                status_result(200, &body).unwrap_err().code,
+                "SIGNIN_BAD_RESPONSE",
+                "{reason}"
+            );
+        }
+        assert_eq!(
+            status_result(
+                200,
+                r#"{"available":false,"reason":"RUNTIME_UNAVAILABLE","attempt":null}"#
+            )
+            .unwrap()["reason"],
+            "RUNTIME_UNAVAILABLE"
+        );
+
+        // The cancel command's refusal set has no SIGNIN_BAD_RESPONSE: a
+        // malformed answer is still "no active attempt", and never crosses IPC.
+        let hostile = serde_json::json!({
+            "attempt": { "attemptId": "attempt-1234", "status": "token-shaped" }
+        });
+        assert_eq!(
+            cancel_result(202, &hostile.to_string()).unwrap_err().code,
+            "SIGNIN_NOT_ACTIVE"
+        );
     }
 
     /// A start's answer owns exactly the attempt the Hub named: the minted id,
@@ -1671,7 +1829,7 @@ mod tests {
                 cell.start("attempt-1234", Some("token"), move |_body, _token| {
                     *posted.lock().unwrap_or_else(PoisonError::into_inner) = true;
                     async {
-                        Ok((202, String::from(r#"{"attempt":{"attemptId":"attempt-1234"}}"#)))
+                        Ok((202, String::from(r#"{"attempt":{"attemptId":"attempt-1234","status":"starting"}}"#)))
                     }
                 })
                 .await
@@ -1933,7 +2091,7 @@ mod tests {
                     "admission at the request boundary must observe the posting start"
                 );
                 async {
-                    Ok((202, String::from(r#"{"attempt":{"attemptId":"attempt-1234"}}"#)))
+                    Ok((202, String::from(r#"{"attempt":{"attemptId":"attempt-1234","status":"starting"}}"#)))
                 }
             })
             .await
@@ -1964,7 +2122,7 @@ mod tests {
             .start("attempt-2345", Some("token"), |_body, _token| {
                 posted = true;
                 async {
-                    Ok((202, String::from(r#"{"attempt":{"attemptId":"attempt-2345"}}"#)))
+                    Ok((202, String::from(r#"{"attempt":{"attemptId":"attempt-2345","status":"starting"}}"#)))
                 }
             })
             .await
@@ -2026,7 +2184,7 @@ mod tests {
                 cell.start("attempt-aaaa", Some("token"), move |_body, _token| async move {
                     let _ = started_tx.send(());
                     let _ = parked.await;
-                    Ok((202, String::from(r#"{"attempt":{"attemptId":"attempt-aaaa"}}"#)))
+                    Ok((202, String::from(r#"{"attempt":{"attemptId":"attempt-aaaa","status":"starting"}}"#)))
                 })
                 .await
             })
@@ -2042,7 +2200,7 @@ mod tests {
                 cell.start("attempt-bbbb", Some("token"), move |_body, _token| {
                     *b_posted.lock().unwrap_or_else(PoisonError::into_inner) = true;
                     async {
-                        Ok((202, String::from(r#"{"attempt":{"attemptId":"attempt-bbbb"}}"#)))
+                        Ok((202, String::from(r#"{"attempt":{"attemptId":"attempt-bbbb","status":"starting"}}"#)))
                     }
                 })
                 .await
@@ -2111,7 +2269,7 @@ mod tests {
                 "attempt-bbbb",
                 Some("token"),
                 |_body, _token| async {
-                    Ok((202, String::from(r#"{"attempt":{"attemptId":"attempt-bbbb"}}"#)))
+                    Ok((202, String::from(r#"{"attempt":{"attemptId":"attempt-bbbb","status":"starting"}}"#)))
                 },
                 || {
                     asked += 1;
@@ -2143,7 +2301,7 @@ mod tests {
                 |_body, _token| {
                     posted = true;
                     async {
-                        Ok((202, String::from(r#"{"attempt":{"attemptId":"attempt-bbbb"}}"#)))
+                        Ok((202, String::from(r#"{"attempt":{"attemptId":"attempt-bbbb","status":"starting"}}"#)))
                     }
                 },
                 || async {
@@ -2182,7 +2340,7 @@ mod tests {
                 |_body, _token| {
                     posted = true;
                     async {
-                        Ok((202, String::from(r#"{"attempt":{"attemptId":"attempt-bbbb"}}"#)))
+                        Ok((202, String::from(r#"{"attempt":{"attemptId":"attempt-bbbb","status":"starting"}}"#)))
                     }
                 },
                 || async { Err(ShellError::new("HUB_UNREACHABLE", "status unavailable")) },
@@ -2198,7 +2356,7 @@ mod tests {
                 "attempt-cccc",
                 Some("token"),
                 |_body, _token| async {
-                    Ok((202, String::from(r#"{"attempt":{"attemptId":"attempt-cccc"}}"#)))
+                    Ok((202, String::from(r#"{"attempt":{"attemptId":"attempt-cccc","status":"starting"}}"#)))
                 },
                 || async { Ok(None) },
             )
@@ -2290,7 +2448,7 @@ mod tests {
                     "attempt-bbbb",
                     Some("token"),
                     |_body, _token| async {
-                        Ok((202, String::from(r#"{"attempt":{"attemptId":"attempt-bbbb"}}"#)))
+                        Ok((202, String::from(r#"{"attempt":{"attemptId":"attempt-bbbb","status":"starting"}}"#)))
                     },
                     move || async move {
                         let _ = asked_tx.send(());

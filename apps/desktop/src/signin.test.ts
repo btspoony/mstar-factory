@@ -9,7 +9,12 @@ import {
   type SigninEvent,
   type SigninState,
 } from "./signin.ts";
-import { createRefreshFlow, type RefreshFlow } from "./status.ts";
+import {
+  createRefreshFlow,
+  onLeave,
+  type HubEventFrame,
+  type RefreshFlow,
+} from "./status.ts";
 
 const attemptEvent = (overrides: Partial<SigninEvent> = {}): SigninEvent => ({
   type: "signin.attempt",
@@ -790,12 +795,25 @@ describe("page lifecycle", () => {
     readonly args: Record<string, unknown> | undefined;
   }
 
+  interface PageWindow {
+    addEventListener(type: "pagehide" | "beforeunload", listener: () => void): void;
+  }
+
   // The page exactly as `main.ts` wires it: one card and one refresh flow, both
-  // on the same IPC surface, with the card's liveness read from the flow.
+  // on the same IPC surface, every summary frame feeding the card first and the
+  // flow second, the card's liveness read from the flow, and the navigation
+  // hooks registered through the page's own `onLeave`.
   function pageHarness(snapshot: { available: boolean; attempt: unknown }) {
     const calls: PageCall[] = [];
     const renders: SigninState[] = [];
-    let sink: ((frame: { seq: number; event: SigninEvent }) => void) | null = null;
+    const listeners = new Map<string, Array<() => void>>();
+    const pageWindow: PageWindow = {
+      addEventListener: (type, listener) => {
+        listeners.set(type, [...(listeners.get(type) ?? []), listener]);
+      },
+    };
+    let lastEvent: string | null = null;
+    let sink: ((frame: HubEventFrame) => void) | null = null;
     let flow: RefreshFlow;
     const card = createSigninCard({
       invoke: async (command, args) => {
@@ -825,20 +843,30 @@ describe("page lifecycle", () => {
         }
       },
       openChannel: (onFrame) => {
-        sink = onFrame;
+        sink = (frame) => {
+          card.onFrame(frame.event);
+          onFrame(frame);
+        };
         return "channel";
       },
-      showStatus: () => {},
+      showStatus: (_configured, _ping, _tokenError, event) => {
+        lastEvent = event;
+      },
       showPanel: () => {},
       rows: () => [],
       reconcile: () => card.reconcile(),
     });
+    onLeave(pageWindow, () => void flow.dispose());
     return {
       card,
       flow,
       calls,
       renders,
       emit: (event: SigninEvent) => sink?.({ seq: 1, event }),
+      navigate: (type: "pagehide" | "beforeunload") => {
+        for (const listener of listeners.get(type) ?? []) listener();
+      },
+      lastEvent: () => lastEvent,
     };
   }
 
@@ -883,24 +911,41 @@ describe("page lifecycle", () => {
       expect(serialized).not.toContain("authorizeUrl");
     }));
 
-  it("a navigation disposes: a late frame and a late restore change nothing and invoke nothing", () =>
+  it("a live frame reaches the card and the flow, and navigation disposes the page", () =>
     withEpoch(async () => {
       const h = pageHarness({
         available: true,
         attempt: { attemptId: "a-7", status: "awaiting_browser", authorizeUrl: URL },
       });
       await h.flow.refresh();
-      const restored = h.card.state();
+
+      // The page's own wiring: one frame feeds the card and the refresh flow.
+      h.emit({ type: "signin.attempt", attemptId: "a-7", status: "succeeded" });
+      expect(h.card.state()).toEqual({ status: "succeeded", attemptId: "a-7" });
+      expect(h.lastEvent()).toBe("signin.attempt");
+
+      const settled = h.card.state();
+      h.navigate("pagehide");
+      expect(h.flow.state().disposed, "the pagehide hook disposes the flow").toBe(true);
       await h.flow.dispose();
       const sent = h.calls.length;
       const painted = h.renders.length;
 
-      h.emit({ type: "signin.attempt", attemptId: "a-7", status: "succeeded" });
+      // A late frame is ignored on both sides, the second hook is a no-op, and
+      // no late restore can invoke anything.
+      h.emit({ type: "signin.attempt", attemptId: "a-7", status: "failed" });
+      h.navigate("beforeunload");
       await h.card.reconcile();
       await h.card.start();
       await h.card.cancel();
-      expect(h.card.state()).toBe(restored);
+      await h.flow.dispose();
+      expect(h.card.state()).toBe(settled);
       expect(h.calls).toHaveLength(sent);
       expect(h.renders).toHaveLength(painted);
+      expect(h.lastEvent()).toBe("signin.attempt");
+      expect(
+        h.calls.filter((call) => call.command === "unsubscribe_hub_events"),
+        "one retirement for one navigation, however many hooks fire",
+      ).toHaveLength(1);
     }));
 });

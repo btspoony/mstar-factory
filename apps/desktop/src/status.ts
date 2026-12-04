@@ -206,6 +206,20 @@ export interface RefreshFlow {
   state(): FlowState;
 }
 
+/** The page's own navigation surface; a real `Window` satisfies it. */
+export interface NavigationTarget {
+  addEventListener(type: "pagehide" | "beforeunload", listener: () => void): void;
+}
+
+/**
+ * Leaving the page disposes the flow. Both hooks share the flow's one disposal,
+ * so a navigation cannot outlive a half-finished retirement.
+ */
+export function onLeave(target: NavigationTarget, dispose: () => void): void {
+  target.addEventListener("pagehide", dispose);
+  target.addEventListener("beforeunload", dispose);
+}
+
 /**
  * One refresh = `read_hub_token` → `ping_hub` → summary subscription → `probe_env`.
  * The subscription starts once the token and the Hub are known good and before the

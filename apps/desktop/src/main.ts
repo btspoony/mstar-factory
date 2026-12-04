@@ -3,6 +3,7 @@ import { Channel, invoke } from "@tauri-apps/api/core";
 import {
   createRefreshFlow,
   hubStatus,
+  onLeave,
   type HubEventFrame,
   type ProbePanel,
   type ProbeRow,
@@ -89,8 +90,7 @@ const flow = createRefreshFlow({
   reconcile: () => card.reconcile(),
 });
 
-window.addEventListener("pagehide", () => void flow.dispose());
-window.addEventListener("beforeunload", () => void flow.dispose());
+onLeave(window, () => void flow.dispose());
 
 refreshButton.addEventListener("click", () => {
   refreshButton.disabled = true;
