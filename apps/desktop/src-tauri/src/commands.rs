@@ -686,17 +686,12 @@ fn cancel_result(status: u16, body: &str) -> Result<serde_json::Value, ShellErro
         )
     } else if status == 400 {
         ShellError::new("BAD_REQUEST", format!("POST /signin/cancel answered HTTP 400 ({label})"))
-    } else if status == 409 {
-        // The expected refusal: the id has no active attempt.
+    } else {
+        // 409 SIGNIN_NOT_ACTIVE is the expected refusal; every other non-5xx
+        // answer stays in the command's not-active set, with the Hub's own code
+        // in the message.
         ShellError::new(
             "SIGNIN_NOT_ACTIVE",
-            format!("POST /signin/cancel answered HTTP 409 ({label})"),
-        )
-    } else {
-        // Any other non-2xx refusal (auth, routing) is a bad request, as the
-        // start command classifies it; the Hub's own code stays in the message.
-        ShellError::new(
-            "BAD_REQUEST",
             format!("POST /signin/cancel answered HTTP {status} ({label})"),
         )
     })
@@ -1396,10 +1391,15 @@ mod tests {
             "SIGNIN_NOT_ACTIVE"
         );
         assert_eq!(cancel_result(202, "not json").unwrap_err().code, "SIGNIN_NOT_ACTIVE");
-        // Any other refusal is a bad request, as the start command classifies it;
-        // only 409 means the id has no active attempt.
-        assert_eq!(cancel_result(401, "not json").unwrap_err().code, "BAD_REQUEST");
-        assert_eq!(cancel_result(404, "not json").unwrap_err().code, "BAD_REQUEST");
+        // Every other non-5xx answer keeps the command's established not-active
+        // classification; only status classes the contract names are remapped.
+        for status in [401u16, 404] {
+            assert_eq!(
+                cancel_result(status, "not json").unwrap_err().code,
+                "SIGNIN_NOT_ACTIVE",
+                "{status}"
+            );
+        }
     }
 
     #[test]
