@@ -312,6 +312,26 @@ describe("hub sign-in service", () => {
     expect(f.order).toEqual(["event:starting", "open", "event:awaiting_browser", "event:succeeded"]);
   });
 
+  it("opens only a URL carried by a waiting-browser frame, never one from an earlier phase", async () => {
+    const stale = "https://chat.deepseek.com/stale";
+    const f = fixture();
+    f.service.start(ATTEMPT);
+    await f.watch.until(() => f.scripts.length === 1);
+
+    f.scripts[0]?.push(update("initializing", { authorizeUrl: stale }));
+    f.scripts[0]?.push(update("waiting-browser"));
+    await f.watch.until(() => f.events.at(-1)?.status === "awaiting_browser");
+    expect(f.opens).toEqual([]);
+    expect(f.events.at(-1)).toEqual({ attemptId: ATTEMPT, status: "awaiting_browser" });
+
+    f.scripts[0]?.push(update("waiting-browser", { authorizeUrl: URL }));
+    await f.watch.until(() => f.events.at(-1)?.authorizeUrl === URL);
+    expect(f.opens).toEqual([URL]);
+    f.scripts[0]?.push(update("succeeded"));
+    f.scripts[0]?.end(0);
+    expect(await terminal(f)).toEqual({ attemptId: ATTEMPT, status: "succeeded" });
+  });
+
   it("holds awaiting_browser until the opener settles when other phases arrive first", async () => {
     const gate = deferred();
     const f = fixture({ openUrl: () => gate.promise });

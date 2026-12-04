@@ -257,6 +257,9 @@ export function createSigninService(deps: SigninDeps): SigninService {
     // Once dsh commits (or decides), the Hub stops escalating: dsh's verdict is the outcome.
     if (a.committing) stopEscalation(a);
     if (typeof authorizeUrl === "string") a.authorizeUrl = authorizeUrl;
+    // The opener and the card read only this frame's URL: a value an earlier phase carried is not
+    // opened, nor displayed, when `waiting-browser` itself carries none.
+    else if (a.phase === "waiting-browser") delete a.authorizeUrl;
     if (typeof expiresAt === "number") a.expiresAt = expiresAt;
     if (typeof errorCode === "string" && ERROR_CODES.includes(errorCode)) a.errorCode = errorCode as SigninErrorCode;
     // A terminal update only records the outcome: the event follows the collection.
