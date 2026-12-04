@@ -426,6 +426,9 @@ async function handle(
       signin === undefined
         ? { available: false, reason: "RUNTIME_UNAVAILABLE", attempt: null }
         : signin.isStopped()
+          // Reachable after a refused close: `closing` is cleared and the Hub
+          // keeps serving with the sign-in service stopped, so the read reports
+          // that instead of claiming a runtime is available.
           ? { available: false, reason: "SHUTTING_DOWN", attempt: signin.current() }
           : { available: true, attempt: signin.current() },
     );

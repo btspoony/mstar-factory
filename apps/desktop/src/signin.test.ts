@@ -398,17 +398,18 @@ describe("createSigninCard", () => {
     expect(h.card.state()).toEqual({ status: "succeeded", attemptId });
   });
 
-  it("a signin_start refusal returns the shell error and repaints idle", async () => {
+  it("a proven start refusal returns the shell error and repaints idle", async () => {
     const h = harness();
     const started = h.card.start();
     h.pending
       .splice(0, 1)[0]!
-      .reject({ code: "HUB_UNREACHABLE", message: "Hub unreachable: connection refused" });
+      .reject({ code: "BAD_REQUEST", message: "attempt id is malformed" });
     await expect(started).resolves.toEqual({
-      code: "HUB_UNREACHABLE",
-      message: "Hub unreachable: connection refused",
+      code: "BAD_REQUEST",
+      message: "attempt id is malformed",
     });
     expect(h.card.state()).toEqual({ status: "idle" });
+    expect(h.calls.map((call) => call.command)).toEqual(["signin_start"]);
   });
 
   it("reconcile restores the last attempt onto an idle card, terminal included", async () => {
@@ -568,10 +569,10 @@ describe("createSigninCard", () => {
       await h.card.cancel();
       h.pending
         .splice(0, 1)[0]!
-        .reject({ code: "HUB_UNREACHABLE", message: "Hub unreachable: connection refused" });
+        .reject({ code: "BAD_REQUEST", message: "attempt id is malformed" });
       await expect(started).resolves.toEqual({
-        code: "HUB_UNREACHABLE",
-        message: "Hub unreachable: connection refused",
+        code: "BAD_REQUEST",
+        message: "attempt id is malformed",
       });
       expect(h.card.state()).toEqual({ status: "idle" });
       expect(h.calls.map((call) => call.command)).toEqual(["signin_start"]);
@@ -970,6 +971,115 @@ describe("createSigninCard", () => {
       await next;
       expect(h.calls.filter((call) => call.command === "signin_cancel")).toHaveLength(1);
       expect(h.card.state()).toEqual({ status: "starting", attemptId: nextId });
+    });
+  });
+
+  describe("failure recovery", () => {
+    const URL = "https://accounts.example.com/authorize?x=1";
+
+    async function awaiting(h: ReturnType<typeof harness>) {
+      const started = h.card.start();
+      const id = h.attemptIdOf("signin_start");
+      h.settle("signin_start", startedOk(id));
+      await started;
+      h.card.onFrame({
+        type: "signin.attempt",
+        attemptId: id,
+        status: "awaiting_browser",
+        authorizeUrl: URL,
+      });
+      return id;
+    }
+
+    it("an ambiguous start reconciles and honors the queued Cancel before deciding", async () => {
+      const h = harness();
+      const started = h.card.start();
+      const id = h.attemptIdOf("signin_start");
+      await h.card.cancel();
+      h.pending
+        .find((call) => call.command === "signin_start")!
+        .reject({ code: "HUB_UNREACHABLE", message: "the answer was lost" });
+      await Promise.resolve();
+      await Promise.resolve();
+      // The request may have reached the Hub: the card stays provisional until
+      // the status snapshot answers.
+      expect(h.card.state()).toEqual({ status: "starting", attemptId: id });
+
+      h.settle("signin_status", {
+        available: true,
+        attempt: { attemptId: "busy-1", status: "awaiting_browser", authorizeUrl: URL },
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(h.card.state()).toEqual({
+        status: "awaiting_browser",
+        attemptId: "busy-1",
+        authorizeUrl: URL,
+      });
+      // The Cancel raised before the error applies to the adopted attempt.
+      expect(h.attemptIdOf("signin_cancel")).toBe("busy-1");
+      h.settle("signin_cancel", { attemptId: "busy-1", status: "cancelling" });
+      await started;
+      expect(h.card.state()).toEqual({ status: "cancelling", attemptId: "busy-1" });
+    });
+
+    it("an ambiguous start with no active attempt returns to idle and retry", async () => {
+      const h = harness();
+      const started = h.card.start();
+      const id = h.attemptIdOf("signin_start");
+      h.pending
+        .find((call) => call.command === "signin_start")!
+        .reject({ code: "SIGNIN_UNAVAILABLE", message: "POST /signin answered HTTP 500" });
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(h.card.state()).toEqual({ status: "starting", attemptId: id });
+
+      h.settle("signin_status", { available: true, attempt: null });
+      await expect(started).resolves.toEqual({
+        code: "SIGNIN_UNAVAILABLE",
+        message: "POST /signin answered HTTP 500",
+      });
+      expect(h.card.state()).toEqual({ status: "idle" });
+      expect(canRetry(h.card.state())).toBe(true);
+    });
+
+    it("a SIGNIN_NOT_ACTIVE cancel reconciles instead of swallowing", async () => {
+      const h = harness();
+      const id = await awaiting(h);
+      const cancelling = h.card.cancel();
+      h.pending
+        .find((call) => call.command === "signin_cancel")!
+        .reject({ code: "SIGNIN_NOT_ACTIVE", message: "no active attempt" });
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(h.pending.filter((call) => call.command === "signin_status")).toHaveLength(1);
+
+      h.settle("signin_status", {
+        available: true,
+        attempt: { attemptId: id, status: "succeeded" },
+      });
+      await cancelling;
+      expect(h.card.state()).toEqual({ status: "succeeded", attemptId: id });
+    });
+
+    it("a failed cancel transport surfaces the error and keeps Cancel armed", async () => {
+      const h = harness();
+      const id = await awaiting(h);
+      const cancelling = h.card.cancel();
+      h.pending
+        .find((call) => call.command === "signin_cancel")!
+        .reject({ code: "HUB_UNREACHABLE", message: "Hub unreachable: connection refused" });
+      await expect(cancelling).resolves.toEqual({
+        code: "HUB_UNREACHABLE",
+        message: "Hub unreachable: connection refused",
+      });
+      // The attempt is preserved and the button re-arms for another try.
+      expect(h.card.state()).toEqual({
+        status: "awaiting_browser",
+        attemptId: id,
+        authorizeUrl: URL,
+      });
+      expect(signinCopy(h.card.state()).showCancel).toBe(true);
     });
   });
 
