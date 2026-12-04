@@ -8,7 +8,13 @@ import {
   type ProbePanel,
   type ProbeRow,
 } from "./status.ts";
-import { createSigninCard, signinCopy, canRetry, type SigninState } from "./signin.ts";
+import {
+  canRetry,
+  createSigninCard,
+  reconcileShellError,
+  signinCopy,
+  type SigninState,
+} from "./signin.ts";
 
 const statusLine = document.querySelector<HTMLElement>("#hub-status")!;
 const tableBody = document.querySelector<HTMLElement>("#probe-table tbody")!;
@@ -99,9 +105,15 @@ const flow = createRefreshFlow({
   // Reconciliation rides the authenticated refresh path: after `read_hub_token`
   // and a good ping, on the initial load and every later refresh/reconnect.
   reconcile: async (generation) => {
-    // A successful reconciliation settles the previous failure; an unavailable
-    // read keeps it visible.
-    if (await card.reconcile(generation)) shellError = null;
+    const before = shellError;
+    const settled = await card.reconcile(generation);
+    const next = reconcileShellError(before, shellError, settled);
+    if (next !== shellError) {
+      // A successful reconciliation clears only its own stale error; a newer
+      // failure raised meanwhile repainted through `showShellError` and stays.
+      shellError = next;
+      renderSignin(card.state());
+    }
   },
 });
 

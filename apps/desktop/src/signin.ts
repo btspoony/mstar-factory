@@ -119,18 +119,35 @@ export function signinCopy(
   shellError: { readonly message: string } | null = null,
 ): SigninCopy {
   const reason = state.status === "idle" ? undefined : state.reason;
+  const manualHint =
+    reason === "BROWSER_OPEN_FAILED"
+      ? "无法自动打开浏览器，请手动复制下方地址到浏览器完成登录。"
+      : null;
+  // The manual-open guidance never hides a background failure: when both apply,
+  // the hint carries both messages. A background error also survives every frame
+  // that does not carry a hint of its own.
+  const hints = [manualHint, shellError?.message ?? null].filter(
+    (hint): hint is string => hint !== null,
+  );
   return {
     statusText: STATUS_TEXT[state.status],
     primaryLabel: state.status !== "idle" && TERMINAL[state.status] ? "Re-sign-in" : "Sign in",
     showCancel: state.status === "starting" || state.status === "awaiting_browser",
-    // The manual-open guidance outranks a background error rather than being
-    // erased by it, and a background error survives every frame that does not
-    // carry a hint of its own.
-    hint:
-      reason === "BROWSER_OPEN_FAILED"
-        ? "无法自动打开浏览器，请手动复制下方地址到浏览器完成登录。"
-        : (shellError?.message ?? null),
+    hint: hints.length === 0 ? null : hints.join("\n"),
   };
+}
+
+/**
+ * The shell hint after a reconciliation: only the error the read set out to
+ * settle may be cleared, and only when the read was authoritative and no newer
+ * failure replaced it while the restore ran.
+ */
+export function reconcileShellError(
+  before: ShellError | null,
+  after: ShellError | null,
+  settled: boolean,
+): ShellError | null {
+  return settled && after === before ? null : after;
 }
 
 /** `signin_start` answers the started or adopted attempt; `signin_status` the current one. */
