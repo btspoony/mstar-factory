@@ -1,6 +1,6 @@
 # ADR: Where mstar-inspector sits on the line
 
-Status: proposed — the push, PR and `SHIPPED` steps are decided; none is built, and inspector must be deployed and installed on each target repository before the gate is real
+Status: proposed — the push, PR and `SHIPPED` steps are decided; only the state machine edge is built (`READY_TO_SHIP` reaches `SHIPPED` on a `ShipEvidence` that is a GitHub `merged: true` proof or a human hotline confirmation), while the deterministic push and PR steps, the patrol and the hotline record are not, and inspector must be deployed and installed on each target repository before the gate is real
 Date: 2026-12-01
 Depends on: proposed/architecture/2026-12-01-task-leader-git-write-and-commit-ownership.md
 

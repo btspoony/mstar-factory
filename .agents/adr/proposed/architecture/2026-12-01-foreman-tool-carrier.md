@@ -1,6 +1,6 @@
 # ADR: Carrier for the ten controlled foreman tools
 
-Status: proposed — awaiting Phase 0 measurement of the factory MCP server handshake cost and of first-turn tool visibility under a delayed server
+Status: proposed — the closed rows its first criterion names are already asserted: both committed foreman snapshots hold the L3 tool rows absent or disabled and `FOREMAN_RULES` keeps them there on each guard run; the factory MCP server handshake cost, first-turn tool visibility under a delayed server and the tool table's prompt tokens remain unmeasured, whether dsh's approval chain covers MCP tools as it does native ones remains unverified, and no `mcp-client` row, factory MCP server or readiness gate is built
 Depends on: proposed/architecture/2026-12-01-foreman-dsh-embedding-channel.md
 Date: 2026-12-01
 

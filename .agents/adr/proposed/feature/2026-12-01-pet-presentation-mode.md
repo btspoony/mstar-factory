@@ -28,7 +28,7 @@ Phase 0's single window is built as the aggregated dock skeleton: one floating, 
 - A single factory renders in the dock; adding a second factory adds a badge without a window-management change.
 - No per-factory file carries a window-mode key; the `factory.toml` schema refuses `pet_window_mode`.
 - Dock RSS is measured in the Phase 0 shell spike and recorded.
-- The dock's factory state comes from the Hub's event bus (`proposed/architecture/2026-12-01-local-gateway-topology.md`), never from screen text or an agent's relay.
+- The dock's factory state comes from the Hub's event bus (`implemented/architecture/2026-12-01-local-gateway-topology.md`), never from screen text or an agent's relay.
 - Discipline: the dock is the only pet window. Nothing in the shell enforces that; it is carried by the window-creation code having exactly one pet window constructor.
 
 ## Risks
