@@ -857,6 +857,23 @@ describe("hub sign-in service", () => {
     expect(f.service.cancel(ATTEMPT)).toEqual({ ok: false, code: "SHUTTING_DOWN" });
   });
 
+  it("keeps a protocol failure recorded before the start write fails", async () => {
+    const f = fixture({}, { gateWrites: true });
+    f.service.start(ATTEMPT);
+    await f.watch.until(() => f.scripts.length === 1);
+    // A malformed line fails the attempt while the start write is still pending;
+    // the failing write and a cancel must not overwrite that verdict.
+    f.scripts[0]?.push("not json");
+    f.service.cancel(ATTEMPT);
+    f.scripts[0]?.fail();
+    f.scripts[0]?.end(null, "SIGKILL");
+    expect(await terminal(f)).toEqual({
+      attemptId: ATTEMPT,
+      status: "failed",
+      reason: "BAD_FRAME",
+    });
+  });
+
   it("keeps a protocol failure when a cancel arrives after it", async () => {
     const f = fixture();
     f.service.start(ATTEMPT);

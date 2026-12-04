@@ -2,7 +2,7 @@
 //! helpers. `commands` keeps the thin `tauri::command` entry points; everything a
 //! close, a retry or a page restore reasons about lives here.
 
-use std::collections::VecDeque;
+use std::collections::HashSet;
 use std::future::Future;
 use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
@@ -45,13 +45,11 @@ struct SigninState {
     /// Bumped on every ownership mutation: a read captured at an older revision
     /// must not publish its answer over a newer record.
     revision: u64,
-    /// Terminal ids the stream reported, bounded, so a start reply that names one
-    /// of them records a non-live attempt.
-    terminated: VecDeque<String>,
+    /// Terminal ids the stream reported during the unresolved start window, so a
+    /// reply that names one of them records a non-live attempt. Cleared when the
+    /// window settles, so unrelated attempts can never evict the evidence.
+    terminated: HashSet<String>,
 }
-
-/// How many streamed terminal ids are remembered for a start reply that follows.
-const TERMINATED_CAPACITY: usize = 4;
 
 /// Records one ownership mutation so an in-flight observation is fenced.
 fn touch(state: &mut SigninState) {
@@ -140,6 +138,7 @@ impl SigninAttemptCell {
             reconcile: true,
         });
         state.posted = None;
+        state.terminated.clear();
         touch(&mut state);
     }
 
@@ -148,13 +147,15 @@ impl SigninAttemptCell {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         // A reply without a phase cannot be proven terminal, so it stays owned;
         // a terminal the stream already reported for this id settles it first.
-        let terminated = state.terminated.iter().any(|id| id == attempt_id);
+        let terminated = state.terminated.contains(attempt_id);
         state.attempt = Some(Attempt::Recorded {
             attempt_id: attempt_id.to_string(),
             live: !terminated && status.is_none_or(live_status),
         });
         state.pending = None;
         state.posted = None;
+        // The window settled: its evidence must not reach a later start.
+        state.terminated.clear();
         touch(&mut state);
     }
 
@@ -203,6 +204,7 @@ impl SigninAttemptCell {
                     state.pending = None;
                 }
                 state.posted = None;
+                state.terminated.clear();
                 touch(&mut state);
             }
             Err(_) => self.keep_ambiguous(requested),
@@ -247,6 +249,7 @@ impl SigninAttemptCell {
             .take()
             .filter(|pending| pending.posting || pending.reconcile)
             .map(|pending| pending.attempt_id);
+        state.terminated.clear();
         touch(&mut state);
         if confirmed.is_none() && ambiguous.is_none() {
             return None;
@@ -262,6 +265,7 @@ impl SigninAttemptCell {
         state.completed = true;
         state.attempt = None;
         state.pending = None;
+        state.terminated.clear();
         touch(&mut state);
     }
 
@@ -348,12 +352,9 @@ impl SigninAttemptCell {
             return;
         }
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        // Remember it for a start reply that may follow this frame.
-        state.terminated.retain(|id| id != attempt_id);
-        state.terminated.push_back(attempt_id.to_string());
-        while state.terminated.len() > TERMINATED_CAPACITY {
-            state.terminated.pop_front();
-        }
+        // Remember it for a start reply that may follow this frame; the set is
+        // cleared when the window settles or a shutdown starts.
+        state.terminated.insert(attempt_id.to_string());
         if matches!(
             &state.attempt,
             Some(Attempt::Recorded { attempt_id: recorded, .. }) if recorded.as_str() == attempt_id
@@ -383,6 +384,13 @@ impl SigninAttemptCell {
         SF: Future<Output = Result<Option<serde_json::Value>, ShellError>>,
     {
         let _flight = self.flight.lock().await;
+        // A new start opens a new evidence window: terminals seen before it are
+        // about attempts this window does not own.
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .terminated
+            .clear();
         if let Some(ambiguous) = self.ambiguous() {
             match active().await {
                 Ok(Some(attempt)) => {
@@ -2520,6 +2528,43 @@ mod tests {
         }));
         adopted.record_attempt("attempt-busy", Some("awaiting_browser"));
         assert!(!adopted.admit_shutdown(), "the adopted attempt is not work");
+    }
+
+    /// Unrelated terminals during the window never evict the busy attempt's
+    /// evidence, and a settled window's evidence does not reach the next start.
+    #[test]
+    fn unrelated_terminals_cannot_evict_the_busy_attempts_evidence() {
+        let cell = SigninAttemptCell::default();
+        cell.observe_event(&serde_json::json!({
+            "type": "signin.attempt",
+            "attemptId": "attempt-busy",
+            "status": "succeeded",
+        }));
+        for index in 0..8u32 {
+            cell.observe_event(&serde_json::json!({
+                "type": "signin.attempt",
+                "attemptId": format!("attempt-{index}"),
+                "status": "failed",
+            }));
+        }
+        cell.record_attempt("attempt-busy", Some("awaiting_browser"));
+        assert!(
+            !cell.admit_shutdown(),
+            "the busy attempt's terminal survived unrelated frames"
+        );
+
+        let reused = SigninAttemptCell::default();
+        reused.observe_event(&serde_json::json!({
+            "type": "signin.attempt",
+            "attemptId": "attempt-a",
+            "status": "cancelled",
+        }));
+        reused.record_attempt("attempt-a", Some("starting"));
+        reused.record_attempt("attempt-b", Some("starting"));
+        assert!(
+            reused.admit_shutdown(),
+            "a settled window's evidence does not reach the next start"
+        );
     }
 
     /// Only an authoritative cancel answer settles the record: a terminal phase

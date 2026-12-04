@@ -562,7 +562,9 @@ export function createSigninService(deps: SigninDeps): SigninService {
       try {
         await writeFrame(child, "start\n");
       } catch {
-        a.frame = "STDIN_FAILED";
+        // A protocol failure the reader already recorded is the verdict; the
+        // write failure its abort caused must not overwrite it.
+        if (a.frame === undefined) a.frame = "STDIN_FAILED";
         child.terminate();
       }
       const collected = await collecting;
