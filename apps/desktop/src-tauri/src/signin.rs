@@ -3,8 +3,8 @@
 //! close, a retry or a page restore reasons about lives here.
 
 use std::future::Future;
-use std::sync::{Arc, Mutex, PoisonError};
-use std::time::{Duration, Instant};
+use std::sync::{Mutex, PoisonError};
+use std::time::Duration;
 
 use serde::Serialize;
 
@@ -782,6 +782,9 @@ pub(crate) async fn await_subscription_ready(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+    use std::time::Instant;
+
     use super::*;
 
     /// `ATTEMPT_ID` in `packages/hub/src/signin.ts`: the same set of ids is
