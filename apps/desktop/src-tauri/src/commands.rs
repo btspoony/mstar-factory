@@ -194,6 +194,7 @@ pub enum TimelineKind {
     Event,
     Reply,
     Outcome,
+    Human,
 }
 
 /// One record exactly as the presentation contract names it: four fields, never a fifth.
@@ -631,6 +632,7 @@ mod tests {
             "factoryName": "acme",
             "records": [
                 { "sequence": 7, "occurred_at": "2026-01-02T03:04:05Z", "kind": "event", "summary": "foreman event" },
+                { "sequence": 8, "occurred_at": "2026-01-02T03:04:30Z", "kind": "human", "summary": "you wrote: \"hello\"" },
                 { "sequence": 9, "occurred_at": "2026-01-02T03:05:00Z", "kind": "outcome", "summary": "sealed" }
             ]
         });

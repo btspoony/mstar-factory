@@ -24,6 +24,10 @@ import type { Bus } from "./bus.ts";
 import { redact } from "./dsh/redact.ts";
 import { probeEnvironmentAsync, type ProbeReport } from "./env-probe.ts";
 import type { ForemanEpisodeService } from "./foreman-episode.ts";
+import {
+  projectConversation,
+  type ConversationSnapshot,
+} from "./foreman-conversation.ts";
 import { projectTimeline } from "./foreman-timeline.ts";
 import { isAttemptId, type SigninService } from "./signin.ts";
 import type { Store } from "./store.ts";
@@ -456,6 +460,68 @@ async function handle(
       });
     }
     json(res, 200, { factoryName: redact(factory.name), records: projected.records });
+    return;
+  }
+
+  // POST /foreman/messages — the human turn's admission; answers as soon as it is decided.
+  if (method === "POST" && pathname === "/foreman/messages") {
+    if (refused()) return;
+    const factory = deps.store.listFactories()[0];
+    if (factory === undefined) {
+      return fail(res, { code: "NOT_FOUND", message: "no factory", details: {} });
+    }
+    const episodes = deps.episodes;
+    if (episodes === undefined || episodes.turn === undefined) {
+      return reject(res, 503, "CONVERSATION_UNAVAILABLE", "no resident episode service");
+    }
+    const body = await readJson(req);
+    if (!body.ok) return reject(res, 400, "BAD_REQUEST", "the request body is not JSON");
+    const turnId: unknown = body.value["turnId"];
+    if (!isAttemptId(turnId)) return reject(res, 400, "BAD_REQUEST", "turnId is malformed");
+    const text: unknown = body.value["text"];
+    if (typeof text !== "string" || text.trim().length === 0) {
+      return reject(res, 400, "BAD_REQUEST", "text must be a non-blank string");
+    }
+
+    const admission = await episodes.turn({ factoryId: factory.id, turnId, text });
+    if (admission.status === "busy") return reject(res, 409, "BUSY", "another turn is in flight");
+    if (admission.status === "refused") {
+      // The reason is the service's closed list; the submitted text is never echoed.
+      return reject(res, 422, "TURN_REFUSED", "the turn was refused before admission", {
+        reason: admission.reason,
+      });
+    }
+    json(res, admission.status === "admitted" ? 202 : 200, {
+      status: admission.status,
+      turnId: admission.turnId,
+      humanSequence: admission.humanSequence,
+    });
+    return;
+  }
+
+  // GET /foreman/conversation — the panel's projection of the resident conversation.
+  if (method === "GET" && pathname === "/foreman/conversation") {
+    if (refused()) return;
+    const factory = deps.store.listFactories()[0];
+    if (factory === undefined) {
+      return fail(res, { code: "NOT_FOUND", message: "no factory", details: {} });
+    }
+    const episodes = deps.episodes;
+    if (episodes === undefined || episodes.conversationState === undefined) {
+      return reject(res, 503, "CONVERSATION_UNAVAILABLE", "no resident episode service");
+    }
+    const projected = projectConversation(listArchiveEntries(deps.db, factory.id));
+    if (!projected.ok) {
+      return reject(res, 503, "CONVERSATION_UNAVAILABLE", "the conversation could not be projected", {
+        sequence: projected.sequence,
+      });
+    }
+    const snapshot: ConversationSnapshot = {
+      factoryName: redact(factory.name),
+      entries: projected.entries,
+      turn: episodes.conversationState(factory.id),
+    };
+    json(res, 200, snapshot);
     return;
   }
 

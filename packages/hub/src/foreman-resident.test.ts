@@ -589,6 +589,34 @@ describe("resident episode", () => {
     expect(rows(db, "outcome").map((row) => row.text)).toEqual([OUTCOME_UNSUCCESSFUL]);
   });
 
+  it("answers admitted while the first open is still pending, with the claim durable", async () => {
+    const db = open(await newDir());
+    const opened = deferred<SdkOpenOutcome>();
+    const { episode } = resident(db, { open: () => opened.promise });
+
+    expect(await episode.submit({ turnId: "turn-1", text: "hello" })).toMatchObject({
+      status: "admitted",
+      turnId: "turn-1",
+      humanSequence: 1,
+    });
+    // The open has not settled: the response carries the durable claim and the in-flight marker.
+    expect(episode.state()).toEqual({ inFlight: true, humanSequence: 1 });
+    expect(rows(db, "human")).toHaveLength(1);
+    expect(rows(db, "reply")).toHaveLength(0);
+    expect(episodeTransitions(db)).toEqual(["opened"]);
+
+    opened.resolve({ ok: false, code: "LAUNCH_FAILED", reclaim: { pgid: null, treeState: null } });
+    for (let step = 0; step < 200 && episode.isOpen(); step += 1) await Promise.resolve();
+
+    // The post-claim failure still owes one controlled outcome and its seal.
+    expect(episode.state()).toEqual({ inFlight: false, humanSequence: 1 });
+    expect(rows(db, "outcome").map((row) => row.text)).toEqual([
+      OUTCOME_TURN_ABORTED,
+      OUTCOME_ROTATED["turn-failed"],
+    ]);
+    expect(episodeTransitions(db)).toEqual(["opened", "sealed", "reclaimed"]);
+  });
+
   it("an open that failed after the claim settles the turn and its drain", async () => {
     const db = open(await newDir());
     const { episode, lease } = resident(db, {

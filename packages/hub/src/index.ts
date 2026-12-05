@@ -28,3 +28,9 @@ export {
   type TimelineRecord,
   type TimelineSnapshot,
 } from "./foreman-timeline.js";
+
+export type {
+  ConversationEntry,
+  ConversationRole,
+  ConversationSnapshot,
+} from "./foreman-conversation.js";
