@@ -1,0 +1,96 @@
+---
+module: packages/hub/src/foreman-episode.ts
+date: 2026-12-06
+problem_type: architecture_pattern
+category: architecture-patterns
+severity: high
+applies_when:
+  - a deferred event must preempt a reusable resident episode
+  - multiple factories share one FIFO child lease
+  - a human admission can wait across reclaim and replacement
+  - a deadline must survive queue handoff until its own claim settles
+plan_id: 22-foreman-resident-episode
+tags:
+  - foreman
+  - c1-deferral
+  - child-lease
+  - admission
+  - reclaim
+  - deadline
+related_components:
+  - packages/hub/src/foreman-episode.ts
+  - packages/hub/src/foreman-resident.ts
+  - packages/hub/src/foreman-child-lease.ts
+  - packages/hub/src/serve.ts
+---
+
+# Keep deferred-wake preemption claim-scoped until the claim settles
+
+## Context
+
+The Foreman service lets event wakes wait behind an open resident SDK episode. The wait is bounded: when the oldest deferred wake reaches its deferral bound, it must preempt the resident at a safe turn boundary. Human turns have priority only before that bound. The service, resident episodes and headless wakes share one FIFO `ChildLease`, so queue order and lease order are related but not identical.
+
+A factory-wide expiry flag is not sufficient. A factory can have an older wake already in the global headless drain and a younger wake deferred behind its resident. If the younger wake expires while the older wake is waiting for the resident's lease, the older wake's acquisition can clear the younger wake's preemption. The replacement human episode then keeps the lease after its first turn, while the younger wake has neither a timer nor a marker. The same loss occurs when admission cleanup clears the marker at the first replacement reclaim before the marked wake has acquired or been refused.
+
+The durable invariant is claim-owned: an expired wake keeps its preemption until that exact wake acquires the lease or reaches a terminal refusal. Sealing an episode, releasing a deferred queue, or settling a different wake is not claim settlement.
+
+## Guidance
+
+1. **Key retained expiry by wake claim identity, not by factory.** Store the `wakeId` that owns the deadline. A factory may have several deferred claims, and activity on one must not consume another's right to preempt.
+2. **Clear the marker only in the claim's terminal paths.** `play()` clears it when that same wake acquires the lease; `refuse()` clears it when that same wake is refused. `stop()` settles each queued claim through `refuse()`, so terminal cleanup remains claim-scoped.
+3. **Do not treat queue release as lease reservation.** When the shared drain is busy, appending a wake to the global queue does not register its lease wait. A replacement human admission can otherwise obtain the next hold first.
+4. **Retain the claim while the drain is occupied.** Seal the old resident at expiry, but keep the overdue wake deferred and marked until the drain can give it a lease position. If a human already owns the next position, let that first turn finish and seal the replacement with `deferral-expired` at its first boundary.
+5. **Keep the marker across replacement reclaims.** Admission cleanup may arm the first-boundary seal, but it must not delete the marker. A rival wake can receive the lease at that reclaim, and a later human can queue before the overdue wake reaches the drain.
+6. **Test the handoff, not only the timer.** Use the real shared lease and a gated runner. Cover an older same-factory wake in the drain, a younger overdue wake, a rival factory wake at the first reclaim, and a later human admission. Assert the overdue wake settles without a manual seal and without a reusable replacement retaining the lease.
+7. **Keep unexpired human priority explicit.** The claim-scoped marker is created only when the deferral bound expires. Before expiry, the existing reclaim guard gives a waiting human the first position and leaves the wake deferred.
+
+## Why This Matters
+
+A timer that disappears while its claim is still pending converts a bounded deferral into an unbounded wait. The failure is visible only under contention: one factory's drain, another factory's lease handoff, and a replacement human admission interleave so that no single-component test reproduces it. The shared lease prevents two children, but it does not by itself preserve the overdue wake's priority.
+
+Claim-scoped lifetime makes the guarantee local and auditable. The marker has one producer (expiry) and two consumers (matching acquisition or terminal refusal). Every other lifecycle event leaves it intact, so a later human turn cannot silently inherit a reusable episode while the overdue wake waits for an unrelated seal.
+
+## When to Apply
+
+- A deferred task has a deadline and shares a FIFO resource with interactive work.
+- Queue insertion and resource acquisition are separate steps.
+- A replacement operation can start while the original deadline is still pending.
+- Multiple factories, sessions or tenants share the same resource.
+- Tests use fake clocks but must prove real ordering across promise and lease handoffs.
+
+## Examples
+
+### Before
+
+```ts
+// Wrong: another wake from the same factory consumes the overdue wake's priority.
+expiredAdmissions.delete(factoryId);
+
+// Wrong: the first replacement reclaim spends a marker whose claim has not settled.
+if (expiredAdmissions.delete(factoryId)) {
+  void current.seal("deferral-expired");
+}
+```
+
+### After
+
+```ts
+// The marker belongs to the exact overdue claim.
+expiredClaims.set(factoryId, overdueWake.wakeId);
+
+// Admission cleanup arms preemption but leaves claim settlement to play/refuse.
+if (expiredClaims.has(factoryId)) {
+  void current.seal("deferral-expired");
+}
+
+// A different wake cannot clear it.
+if (expiredClaims.get(item.input.factoryId) === item.claim.wakeId) {
+  expiredClaims.delete(item.input.factoryId);
+}
+```
+
+## Edit history
+
+| Time (ISO-8601) | Seat | Model | Iteration | Scope |
+| --- | --- | --- | --- | --- |
+| 2026-12-06T06:40:13+08:00 | project-manager | stepfun-cn/step-5 | iter-7 / 22-foreman-resident-episode | initial capture of claim-scoped C1 expiry lifetime and contention regression discipline |
