@@ -26,7 +26,7 @@ export interface ReplayProjection {
   readonly entries: readonly ArchiveEntry[];
 }
 
-/** `duplicate` is a successful result: the caller retries the stored wake instead of a new one. */
+/** `duplicate` acknowledges the stored claim: the caller must not start another attempt. */
 export type WakeClaimResult =
   | { readonly outcome: "claimed"; readonly claim: WakeClaim }
   | { readonly outcome: "duplicate"; readonly claim: WakeClaim };
@@ -109,20 +109,28 @@ CREATE TABLE IF NOT EXISTS foreman_archive (
 `;
 
 const APPEND_ONLY_TABLES = [
-  "foreman_wake_claims",
-  "foreman_identity_versions",
-  "foreman_episode_transitions",
-  "foreman_archive",
+  ["foreman_wake_claims", ["factory_id", "wake_id"]],
+  ["foreman_identity_versions", ["factory_id", "version"]],
+  ["foreman_episode_transitions", ["factory_id", "wake_id", "attempt", "step"]],
+  ["foreman_archive", ["factory_id", "sequence"]],
 ] as const;
 
-/** History is never rewritten: an UPDATE or DELETE aborts, and a correction is a new row. */
-const TRIGGERS = APPEND_ONLY_TABLES.map(
-  (table) => `CREATE TRIGGER IF NOT EXISTS ${table}_no_update BEFORE UPDATE ON ${table}
+/**
+ * History is never rewritten: an UPDATE, DELETE or same-key INSERT aborts, and a correction is a
+ * new row. The insert guard is schema-local because `INSERT OR REPLACE` skips the delete trigger
+ * unless `recursive_triggers` is on.
+ */
+const TRIGGERS = APPEND_ONLY_TABLES.map(([table, key]) => {
+  const match = key.map((column) => `${column} = NEW.${column}`).join(" AND ");
+  return `CREATE TRIGGER IF NOT EXISTS ${table}_no_update BEFORE UPDATE ON ${table}
 BEGIN SELECT RAISE(ABORT, '${table} is append-only'); END;
 CREATE TRIGGER IF NOT EXISTS ${table}_no_delete BEFORE DELETE ON ${table}
 BEGIN SELECT RAISE(ABORT, '${table} is append-only'); END;
-`,
-).join("");
+CREATE TRIGGER IF NOT EXISTS ${table}_no_replace BEFORE INSERT ON ${table}
+WHEN EXISTS (SELECT 1 FROM ${table} WHERE ${match})
+BEGIN SELECT RAISE(ABORT, '${table} is append-only'); END;
+`;
+}).join("");
 
 export const FOREMAN_ARCHIVE_SCHEMA = `${TABLES}${TRIGGERS}`;
 

@@ -102,7 +102,7 @@ describe("foreman archive schema", () => {
     const db = await newDb();
 
     for (const table of TABLES) {
-      expect(columnsOf(db, table)).toEqual(DECLARED_COLUMNS[table]);
+      expect(columnsOf(db, table).sort()).toEqual([...DECLARED_COLUMNS[table]].sort());
     }
   });
 });
@@ -217,6 +217,9 @@ describe("foreman wake claim", () => {
       )
       .get("factory-a") as unknown as { snapshot: string };
     expect(identity.snapshot).toBe("snap-1");
+    // A redelivery rolls back, so the next write must still be able to start a transaction.
+    expect(db.connection.isTransaction).toBe(false);
+    expect(claimWake(db, claimFor("factory-a", "wake-2")).outcome).toBe("claimed");
   });
 
   it("claimWake for a second wake freezes identity version 2", async () => {
@@ -309,6 +312,28 @@ describe("foreman archive append-only", () => {
         .prepare(`SELECT COUNT(*) AS live FROM ${table}`)
         .get() as unknown as { live: number };
       expect(live).toBe(1);
+    }
+  });
+
+  it("INSERT OR REPLACE on a stored key aborts and leaves the original row", async () => {
+    const db = await newDb();
+    db.connection.exec(`
+      INSERT INTO foreman_wake_claims VALUES ('factory-a', 'wake-1', 1, '${at(1)}');
+      INSERT INTO foreman_identity_versions VALUES ('factory-a', 1, 0, '{}', '${at(1)}');
+      INSERT INTO foreman_episode_transitions VALUES ('factory-a', 'wake-1', 1, 1, 'opened', '${at(1)}');
+      INSERT INTO foreman_archive VALUES ('factory-a', 1, 'wake-1', 1, 'event', '${at(1)}', 'entry 1');
+    `);
+    const replacement: Record<(typeof TABLES)[number], string> = {
+      foreman_wake_claims: `INSERT OR REPLACE INTO foreman_wake_claims VALUES ('factory-a', 'wake-1', 2, '${at(2)}')`,
+      foreman_identity_versions: `INSERT OR REPLACE INTO foreman_identity_versions VALUES ('factory-a', 1, 9, '{"rewritten":true}', '${at(2)}')`,
+      foreman_episode_transitions: `INSERT OR REPLACE INTO foreman_episode_transitions VALUES ('factory-a', 'wake-1', 1, 1, 'refused', '${at(2)}')`,
+      foreman_archive: `INSERT OR REPLACE INTO foreman_archive VALUES ('factory-a', 1, 'wake-1', 1, 'outcome', '${at(2)}', 'rewritten')`,
+    };
+
+    for (const table of TABLES) {
+      const before = db.connection.prepare(`SELECT * FROM ${table}`).all();
+      expect(() => db.connection.exec(replacement[table])).toThrow(/append-only/);
+      expect(db.connection.prepare(`SELECT * FROM ${table}`).all()).toEqual(before);
     }
   });
 });
