@@ -1,0 +1,181 @@
+# Tracked design baseline — Foreman conversation (r2)
+
+This directory holds the tracked, redacted r2 design baseline for the lightweight Foreman
+conversation panel, the generator that derives its machine-readable fixture, and the generated
+fixture itself.
+
+- Baseline: `foreman-conversation.html` — approved prototype r2, chrome removed, units marked.
+- Generator: `fixture.ts` — `--write` regenerates the fixture; `--check` byte-compares it.
+- Fixture: `foreman-conversation.fixture.json` — written by the generator only, never by hand.
+
+The authority direction is one-way: `baseline → fixture → DESIGN.md`. Edit the baseline, rerun the
+generator, then bring the design contract in line. The retained prototype under `.mstar/` remains
+design history only; it is gitignored and is not a repository baseline.
+
+## Baseline shape
+
+- Every compared element carries a `data-unit` attribute; every JavaScript-built unit is declared as
+  a `<template data-unit="…">` element and the script clones templates instead of building nodes.
+- CSS selectors address units by attribute (`[data-unit="bubble"]`); the rule a declaration belongs
+  to is the last `data-unit` in its selector.
+- Static controls carry `data-copy` attributes, so their copy is read from the markup, not typed into
+  the generator.
+- The document follows an XHTML subset: double-quoted attributes only, every element explicitly
+  closed, and no literal `<` or `>` in text or attribute values outside `script` and `style`. The
+  generator refuses markup outside that subset.
+- The eleven-state matrix is a `<script type="application/json" id="state-matrix">` block entered
+  from the iteration spec's State contract. It is the authority for the states; the generator
+  cross-checks every status key against the `COPY` object.
+- The `COPY` object is the `<script type="application/json" id="copy">` block, carried from the
+  prototype without a wording change.
+
+## Redaction record
+
+The approved r2 prototype is not committable as-is because it is a working prototype page, not a
+repository baseline. The following material was removed or replaced before tracking. No rendered
+value, copy string or selector intent changed.
+
+| Removed or replaced | Reason |
+|---|---|
+| `.proto-bar` header, its state buttons (`data-state`), the `settlement` selector, the `reset-proto` button and the `proto-meta` line | Prototype controls, not product UI |
+| `.stage` backdrop and `.fake-window` mock desktop | Prototype presentation context, not product UI |
+| `details#design-notes` and its notes body | Prototype design notes, not product UI |
+| Literal `Blueberry Factory` in the panel heading | Replaced by the literal token `{factory_display_name}`; no real factory name is committed |
+| Imperative scenario builder (`runScenario`, `freezeSend`, timers, sample draft and reply rotation) | Prototype-only simulation; the tracked baseline keeps a small rendering script |
+| `data-state`-driven `aria-pressed` state bar | Removed with the prototype chrome |
+
+Marking changes (additive):
+
+- `data-unit` on the sixteen static units and as a `<template>` for the seven JavaScript-built units;
+- `data-copy` on the six static controls (`open`, `close`, `composerLabel`, `send`, `retry`, `newReply`);
+- CSS selectors rewritten to address units by attribute, with prototype-chrome rules removed;
+- `hidden` attributes written as `hidden="hidden"` and every element explicitly closed to satisfy the
+  XHTML subset;
+- the `COPY` object and the state matrix carried as JSON script blocks.
+
+Nothing under this directory is ignored by Git: the baseline and the fixture are tracked files.
+
+## Regenerating
+
+From the repository root:
+
+```
+pnpm --filter @mstar-factory/desktop design:write
+pnpm --filter @mstar-factory/desktop design:check
+```
+
+`design:check` exits 1 on drift and on a missing baseline or fixture. A missing baseline reports the
+owed counts read from the tracked fixture; with neither file it reports `owed: unknown`.
+
+## Decision record
+
+One block per seed row of the iteration spec's "Known baseline–spec differences" table. Decisions
+are recorded here because this README is the baseline's own contract record.
+
+### Opener control
+
+```
+unit:            launcher
+baseline:        an "Open conversation" launcher button
+implementation:  the first-slice panel renders the same launcher outside the panel
+class:           decision
+reason:          the spec was silent on the opener's copy; approved as "Open conversation" (compass
+                 D16). The control table now lists it. Rejected: an icon-only opener, which would
+                 lose the accessible name the baseline establishes.
+```
+
+### Retry label while reconnecting
+
+```
+unit:            retry
+baseline:        the button text becomes "Reconnecting…" while connecting
+implementation:  the label stays "Retry connection" and the control is disabled while connecting
+class:           decision
+reason:          the copy SSOT is the spec (compass D11), whose control table says the label never
+                 changes. The state copy "Reconnecting to the conversation…" carries the transition.
+                 Rejected: a changing control label, which would duplicate state in two places.
+```
+
+### Retry visible on an unknown settlement
+
+```
+unit:            retry
+baseline:        visible
+implementation:  visible (enabled) while a send's settlement is unknown and no attempt is in flight
+class:           decision
+reason:          the spec said "only in stale and unavailable", yet reconciliation needs the control
+                 to be reachable. Approved as visible (compass D17); the control table now says so.
+                 Rejected: hiding it and relying on an automatic retry, which the spec forbids.
+```
+
+### Document language
+
+```
+unit:            document
+baseline:        an lang="en" document
+implementation:  English fragments carry lang="en" inside the existing zh-CN desktop document
+class:           phantom
+reason:          the localized-document phantom class: the unit and its placement are identical, so
+                 compare role and placement, not the document language.
+```
+
+### Result cards
+
+```
+unit:            card-summary, card-digest
+baseline:        two fixture-only card units
+implementation:  fixture-only design units; the first slice renders plain text and claims no live
+                 structured result
+class:           decision
+reason:          r2 confirmation 4. The units are counted as fixture-only and their absence from the
+                 first-slice render is never a defect. Rejected: implementing live cards, which would
+                 require a tool/query surface the first slice deliberately omits.
+```
+
+### Escape closes the panel
+
+```
+unit:            panel
+baseline:        Escape closes the panel
+implementation:  Escape closes the panel
+class:           decision
+reason:          the spec is silent; the baseline behaviour stands. Closing returns focus to the
+                 opener, as the baseline already does. Rejected: a modal that traps Escape, which
+                 would contradict aria-modal="false".
+```
+
+### List accessible name and composer description
+
+```
+unit:            messages, input
+baseline:        the list is named "Conversation"; the composer is described by the status region
+implementation:  same names and relationships
+class:           decision
+reason:          the spec is silent on both; the baseline behaviour stands. Rejected: dropping the
+                 list name, which would leave an ordered list unnamed for assistive technology.
+```
+
+### Thinking indicator
+
+```
+unit:            thinking
+baseline:        three dots loop at 1.2s under prefers-reduced-motion: no-preference
+implementation:  the loop stays; the static text remains sufficient when reduced motion removes it
+class:           decision
+reason:          the spec asks that reduced motion be respected and that the static text remain
+                 sufficient. This is a recorded override of the design contract's no-looping rule:
+                 the loop is confined to a transient pending indicator, never decorative, and the
+                 no-preference media query removes it under reduced motion. Rejected: a static
+                 indicator only, which loses the baseline's approved pending affordance.
+```
+
+### Prototype chrome
+
+```
+unit:            prototype chrome
+baseline:        the state bar, the design notes and the stage backdrop
+implementation:  removed
+class:           none (redaction)
+reason:          not product UI. The removals are listed in the redaction record above; the state
+                 matrix moved into the tracked JSON block so no comparison unit was lost.
+```

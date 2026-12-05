@@ -1,0 +1,439 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Foreman conversation — tracked design baseline r2</title>
+    <style>
+      :root {
+        --stage: #0b0c0e;
+        --panel: #17181c;
+        --panel-edge: #2a2c33;
+        --bubble-bot: #26282e;
+        --bubble-bot-edge: #33363e;
+        --bubble-user: #2b7fff;
+        --ink: #f2f3f5;
+        --ink-dim: #9aa0a8;
+        --ink-faint: #7d828b;
+        --card: #1e2026;
+        --composer: #232529;
+        --danger: #e8a33d;
+        --mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+      }
+      * { box-sizing: border-box; }
+      body {
+        margin: 0;
+        background: var(--stage);
+        color: var(--ink);
+        font: 14.5px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", "Helvetica Neue", Arial, sans-serif;
+      }
+      :focus-visible { outline: 2px solid var(--bubble-user); outline-offset: 2px; }
+      .sr-only {
+        position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px;
+        overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0;
+      }
+
+      [data-unit="launcher"] {
+        position: relative; z-index: 2;
+        font: inherit; font-size: 14px; font-weight: 600;
+        background: var(--panel); color: var(--ink);
+        border: 1px solid var(--panel-edge); border-radius: 999px;
+        padding: 10px 22px; cursor: pointer;
+        box-shadow: 0 12px 40px rgba(0, 0, 0, 0.5);
+      }
+      [data-unit="launcher"]:hover { background: #1d1f24; }
+
+      [data-unit="panel"] {
+        position: relative; z-index: 2;
+        width: min(440px, 94vw);
+        height: min(660px, 82vh);
+        display: flex; flex-direction: column;
+        background: var(--panel);
+        border: 1px solid var(--panel-edge);
+        border-radius: 20px;
+        box-shadow: 0 24px 70px rgba(0, 0, 0, 0.55);
+        overflow: hidden;
+        margin: 28px auto;
+      }
+      [data-unit="panel"][hidden="hidden"] { display: none; }
+      [data-unit="panel-head"] {
+        display: flex; align-items: center; justify-content: space-between;
+        padding: 12px 14px 10px 18px;
+        border-bottom: 1px solid #212329;
+      }
+      [data-unit="panel-head"] [data-unit="heading"] { margin: 0; font-size: 14.5px; font-weight: 600; }
+      [data-unit="close"] {
+        display: inline-flex; align-items: center; justify-content: center;
+        width: 28px; height: 28px; border-radius: 50%;
+        background: #22242a; color: var(--ink-dim); border: 1px solid #30333b;
+        cursor: pointer; font-size: 15px; line-height: 1;
+      }
+      [data-unit="close"]:hover { background: #2a2d34; color: var(--ink); }
+
+      [data-unit="status-row"] {
+        display: flex; align-items: center; gap: 10px;
+        padding: 6px 18px; min-height: 26px;
+      }
+      [data-unit="status"] { margin: 0; font-size: 12.5px; color: var(--ink-dim); flex: 1; }
+      [data-unit="status"]:empty { display: none; }
+      [data-unit="status"].attention { color: var(--danger); }
+      [data-unit="retry"] {
+        font: inherit; font-size: 12px; font-weight: 600;
+        background: transparent; color: var(--bubble-user);
+        border: 1px solid var(--bubble-user); border-radius: 999px;
+        padding: 3px 12px; cursor: pointer; white-space: nowrap;
+      }
+      [data-unit="retry"]:disabled { color: var(--ink-faint); border-color: #33363e; cursor: not-allowed; }
+
+      [data-unit="history"] { flex: 1; overflow-y: auto; padding: 8px 16px 12px; scrollbar-width: thin; }
+      [data-unit="messages"] { list-style: none; margin: 0; padding: 0; }
+
+      [data-unit="date-separator"] {
+        text-align: center; color: var(--ink-faint); font-size: 11.5px;
+        margin: 18px 0 10px; font-weight: 600; letter-spacing: 0.02em;
+      }
+      [data-unit="time-separator"] {
+        text-align: center; color: var(--ink-faint); font-size: 11.5px;
+        margin: 18px 0 10px;
+      }
+
+      [data-unit="group-human"], [data-unit="group-foreman"] {
+        margin: 0 0 4px; display: flex; flex-direction: column;
+      }
+      [data-unit="group-human"] + [data-unit="group-foreman"], [data-unit="group-foreman"] + [data-unit="group-human"], [data-unit="group-human"] + [data-unit="group-human"], [data-unit="group-foreman"] + [data-unit="group-foreman"] { margin-top: 10px; }
+      [data-unit="group-human"] { align-items: flex-end; }
+      [data-unit="group-foreman"] { align-items: flex-start; }
+
+      [data-unit="group-foreman"] .foreman-id, [data-unit="thinking"] .foreman-id { display: flex; align-items: center; gap: 7px; margin: 0 0 5px 2px; }
+      [data-unit="group-foreman"] .avatar, [data-unit="thinking"] .avatar {
+        width: 22px; height: 22px; border-radius: 50%;
+        background: #2b3a55; color: #bcd2ff;
+        display: inline-flex; align-items: center; justify-content: center;
+        font-size: 11px; font-weight: 700;
+      }
+      [data-unit="group-foreman"] .name, [data-unit="thinking"] .name { font-size: 12px; font-weight: 600; color: var(--ink-dim); }
+
+      [data-unit="group-human"] .bubble, [data-unit="group-foreman"] .bubble, [data-unit="thinking"] .bubble {
+        max-width: 86%;
+        padding: 9px 13px;
+        border-radius: 16px;
+        white-space: pre-wrap;
+        overflow-wrap: anywhere;
+        font-size: 14px;
+      }
+      [data-unit="group-human"] .bubble { background: var(--bubble-user); color: #fff; border-bottom-right-radius: 5px; }
+      [data-unit="group-foreman"] .bubble, [data-unit="thinking"] .bubble {
+        background: var(--bubble-bot); border: 1px solid var(--bubble-bot-edge);
+        border-bottom-left-radius: 5px;
+      }
+      [data-unit="group-human"] .bubble + .bubble, [data-unit="group-foreman"] .bubble + .bubble { margin-top: 4px; }
+      [data-unit="group-human"] .send-state { margin: 4px 4px 0 0; font-size: 11.5px; color: var(--ink-faint); }
+
+      [data-unit="card-summary"], [data-unit="card-digest"] {
+        max-width: 92%;
+        background: var(--card); border: 1px solid var(--bubble-bot-edge);
+        border-radius: 14px; padding: 11px 14px; margin-top: 4px;
+      }
+      [data-unit="card-summary"] .card-head, [data-unit="card-digest"] .card-head { display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap; }
+      [data-unit="card-summary"] .card-title, [data-unit="card-digest"] .card-title { font-weight: 650; font-size: 13.5px; }
+      [data-unit="card-summary"] .card-status, [data-unit="card-digest"] .card-status { font-size: 12px; color: var(--ink-dim); }
+      [data-unit="card-summary"] .fixture-tag, [data-unit="card-digest"] .fixture-tag {
+        margin-left: auto; font-size: 10px; font-weight: 700; letter-spacing: 0.06em;
+        text-transform: uppercase; color: var(--ink-faint);
+        border: 1px solid #33363e; border-radius: 3px; padding: 1px 5px;
+      }
+      [data-unit="card-summary"] dl {
+        display: grid; grid-template-columns: auto 1fr; gap: 3px 14px;
+        margin: 8px 0 0; font-size: 12.5px;
+      }
+      [data-unit="card-summary"] dt { color: var(--ink-faint); }
+      [data-unit="card-summary"] dd { margin: 0; }
+      [data-unit="card-digest"] ul { margin: 8px 0 0; padding-left: 18px; font-size: 13px; }
+      [data-unit="card-digest"] li { margin: 5px 0; }
+      [data-unit="card-digest"] li .meta { display: block; font-size: 11.5px; color: var(--ink-faint); }
+
+      [data-unit="thinking"] .thinking-dots { display: inline-flex; gap: 3px; margin-left: 6px; vertical-align: middle; }
+      [data-unit="thinking"] .thinking-dots i { width: 4px; height: 4px; border-radius: 50%; background: var(--ink-dim); }
+      @media (prefers-reduced-motion: no-preference) {
+        [data-unit="thinking"] .thinking-dots i { animation: blink 1.2s infinite; }
+        [data-unit="thinking"] .thinking-dots i:nth-child(2) { animation-delay: 0.2s; }
+        [data-unit="thinking"] .thinking-dots i:nth-child(3) { animation-delay: 0.4s; }
+        @keyframes blink { 0%, 60%, 100% { opacity: 0.25; } 30% { opacity: 1; } }
+      }
+
+      [data-unit="new-reply"] {
+        position: absolute; left: 50%; transform: translateX(-50%);
+        bottom: 86px; z-index: 3;
+        font: inherit; font-size: 12.5px; font-weight: 600;
+        background: #2a2d34; color: var(--ink);
+        border: 1px solid #3a3d45; border-radius: 999px;
+        padding: 6px 16px; cursor: pointer;
+        box-shadow: 0 6px 20px rgba(0, 0, 0, 0.45);
+      }
+
+      [data-unit="composer"] {
+        display: flex; align-items: flex-end; gap: 10px;
+        margin: 6px 12px 12px;
+        background: var(--composer);
+        border: 1px solid #34373f;
+        border-radius: 22px;
+        padding: 9px 9px 9px 16px;
+      }
+      [data-unit="composer"]:focus-within { border-color: var(--bubble-user); }
+      [data-unit="input"] {
+        flex: 1; border: 0; background: transparent; resize: none;
+        color: var(--ink); font: inherit; font-size: 14.5px;
+        max-height: 120px; padding: 4px 0;
+      }
+      [data-unit="input"]::placeholder { color: var(--ink-faint); }
+      [data-unit="input"]:focus { outline: none; }
+      [data-unit="send"] {
+        flex: 0 0 34px; width: 34px; height: 34px; border-radius: 50%;
+        border: 0; cursor: pointer;
+        background: var(--bubble-user); color: #fff;
+        display: inline-flex; align-items: center; justify-content: center;
+      }
+      [data-unit="send"]:disabled { background: #33363e; color: var(--ink-faint); cursor: not-allowed; }
+      [data-unit="send"] svg { width: 16px; height: 16px; }
+
+      @media (max-width: 560px) {
+        [data-unit="panel"] { height: min(600px, 86vh); }
+      }
+    </style>
+  </head>
+  <body>
+    <button type="button" data-unit="launcher" data-copy="open" id="open-conversation" hidden="hidden">Open conversation</button>
+
+    <section data-unit="panel" id="panel" role="dialog" aria-modal="false" aria-labelledby="panel-title" tabindex="-1">
+      <header data-unit="panel-head">
+        <h1 data-unit="heading" id="panel-title">Foreman — {factory_display_name}</h1>
+        <button type="button" data-unit="close" data-copy="close" id="close-conversation" aria-label="Close conversation">✕</button>
+      </header>
+
+      <div data-unit="status-row">
+        <p data-unit="status" id="conv-status" role="status" aria-live="polite" aria-atomic="true" lang="en"></p>
+        <button type="button" data-unit="retry" data-copy="retry" id="retry-connection" hidden="hidden">Retry connection</button>
+      </div>
+
+      <div data-unit="history" id="scroll" aria-busy="true">
+        <ol data-unit="messages" id="messages" aria-label="Conversation"></ol>
+        <div data-unit="additions" id="conv-additions" class="sr-only" role="status" aria-live="polite"></div>
+      </div>
+
+      <button type="button" data-unit="new-reply" data-copy="newReply" id="new-reply" hidden="hidden">New reply</button>
+
+      <form data-unit="composer" id="composer">
+        <label data-unit="composer-label" data-copy="composerLabel" for="input" class="sr-only" lang="en">Message Foreman</label>
+        <textarea data-unit="input" id="input" rows="1" placeholder="Message Foreman" lang="en" aria-describedby="conv-status"></textarea>
+        <button type="submit" data-unit="send" data-copy="send" id="send" aria-label="Send message" disabled="disabled">
+          <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 12.5v-9M4.2 7.3 8 3.5l3.8 3.8" stroke="currentColor" fill="none" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" /></svg>
+        </button>
+      </form>
+    </section>
+
+    <div id="unit-templates" hidden="hidden">
+      <template data-unit="date-separator"><li class="date-sep"></li></template>
+      <template data-unit="time-separator"><li class="time-sep"><time datetime=""></time></li></template>
+      <template data-unit="group-human"><li class="turn from-human"><div class="bubble"></div></li></template>
+      <template data-unit="group-foreman"><li class="turn from-foreman"><div class="foreman-id"><span class="avatar" aria-hidden="true">F</span><span class="name">Foreman</span></div><div class="bubble"></div></li></template>
+      <template data-unit="thinking"><li class="turn from-foreman"><div class="foreman-id"><span class="avatar" aria-hidden="true">F</span><span class="name">Foreman</span></div><div class="bubble"><span class="thinking-text"></span><span class="thinking-dots" aria-hidden="true"><i></i><i></i><i></i></span></div></li></template>
+      <template data-unit="card-summary" data-scope="fixture-only"><div class="card card-summary"><div class="card-head"><span class="card-title"></span><span class="card-status"></span><span class="fixture-tag">fixture</span></div><dl></dl></div></template>
+      <template data-unit="card-digest" data-scope="fixture-only"><div class="card card-digest"><div class="card-head"><span class="card-title"></span><span class="card-status"></span><span class="fixture-tag">fixture</span></div><ul></ul></div></template>
+    </div>
+
+    <script type="application/json" id="copy">
+      {
+        "empty": "No messages yet. Send Foreman a message to start.",
+        "loading": "Loading conversation…",
+        "sending": "Sending…",
+        "thinking": "Foreman is thinking…",
+        "busy": "Foreman is already handling another message. You can keep writing, but wait to send.",
+        "success": "Foreman replied.",
+        "preFailure": "Your message wasn't sent. Your draft is back in the composer. Try again.",
+        "postFailure": "Foreman couldn't complete this reply. Your message is saved. You can send a follow-up.",
+        "stale": "Couldn't refresh the conversation. Showing the last saved messages. Sending is paused until reconnection.",
+        "unavailable": "Conversation unavailable. Reconnect to load your messages.",
+        "reconnecting": "Reconnecting to the conversation…",
+        "connected": "Connected. Conversation is up to date.",
+        "lost": "Connection lost. Your message may have been received. Reconnect before trying again."
+      }
+    </script>
+
+    <script type="application/json" id="state-matrix">
+      [
+        { "name": "empty", "baselineState": "empty", "status": "empty", "send": "text", "retry": "hidden", "composer": "editable", "focus": "none", "history": "keep" },
+        { "name": "loading history", "baselineState": "loading", "status": "loading", "send": "off", "retry": "hidden", "composer": "editable", "focus": "none", "history": "loading" },
+        { "name": "sending", "baselineState": "sending", "status": "sending", "send": "off", "retry": "hidden", "composer": "cleared", "focus": "composer", "history": "keep" },
+        { "name": "thinking", "baselineState": "thinking", "status": "thinking", "send": "off", "retry": "hidden", "composer": "editable", "focus": "none", "history": "keep" },
+        { "name": "busy", "baselineState": "busy", "status": "busy", "send": "off", "retry": "hidden", "composer": "editable", "focus": "draft", "history": "keep" },
+        { "name": "success", "baselineState": "success", "status": "success", "send": "text", "retry": "hidden", "composer": "editable", "focus": "none", "history": "keep" },
+        { "name": "failure before admission", "baselineState": "pre-failure", "status": "preFailure", "send": "text", "retry": "hidden", "composer": "editable", "focus": "draft", "history": "keep" },
+        { "name": "failure after admission", "baselineState": "post-failure", "status": "postFailure", "send": "text", "retry": "hidden", "composer": "editable", "focus": "none", "history": "keep" },
+        { "name": "stale", "baselineState": "stale", "status": "stale", "send": "off", "retry": "available", "composer": "editable", "focus": "none", "history": "unavailable" },
+        { "name": "unavailable", "baselineState": "unavailable", "status": "unavailable", "send": "off", "retry": "available", "composer": "editable", "focus": "none", "history": "none" },
+        { "name": "reconnect", "baselineState": "reconnect", "status": "reconnecting", "send": "off", "retry": "disabled", "composer": "editable", "focus": "none", "history": "loading", "variants": [{ "when": "a send's settlement is unknown and no connection attempt is in flight", "status": "lost", "retry": "available" }] }
+      ]
+    </script>
+
+    <script>
+      (function () {
+        "use strict";
+
+        var copy = JSON.parse(document.getElementById("copy").textContent);
+        var panel = document.getElementById("panel");
+        var openBtn = document.getElementById("open-conversation");
+        var closeBtn = document.getElementById("close-conversation");
+        var statusEl = document.getElementById("conv-status");
+        var listEl = document.getElementById("messages");
+        var additionsEl = document.getElementById("conv-additions");
+        var input = document.getElementById("input");
+        var sendBtn = document.getElementById("send");
+
+        function cloneUnit(name) {
+          var tpl = document.querySelector('template[data-unit="' + name + '"]');
+          if (!tpl) throw new Error("missing template " + name);
+          return tpl.content.firstElementChild.cloneNode(true);
+        }
+
+        var visibleTime = new Intl.DateTimeFormat("en-GB", { hour: "2-digit", minute: "2-digit", hour12: false });
+        var accessibleTime = new Intl.DateTimeFormat("en-GB", { dateStyle: "full", timeStyle: "long" });
+
+        var messages = [
+          { from: "human", kind: "text", text: "What changed while I was away?", time: "2026-12-04T18:12:00+08:00", date: "Yesterday" },
+          { from: "foreman", kind: "text", text: "Two cells landed overnight and both episodes sealed cleanly. Nothing needs your attention.", time: "2026-12-04T18:13:00+08:00", date: "Yesterday" },
+          { from: "foreman", kind: "card", time: "2026-12-04T18:13:30+08:00", date: "Yesterday", card: { type: "summary", title: "Overnight landing summary", status: "All clear", facts: [["Cells landed", "2"], ["Alerts open", "0"], ["As of", "06:40 factory time"]] } },
+          { from: "human", kind: "text", text: "Any open issues I should look at?", time: "2026-12-05T09:24:00+08:00", date: "Today" },
+          { from: "foreman", kind: "text", text: "One item is worth a look when you have a minute; the rest are routine.", time: "2026-12-05T09:25:00+08:00", date: "Today" },
+          { from: "foreman", kind: "card", time: "2026-12-05T09:25:20+08:00", date: "Today", card: { type: "digest", title: "Open items digest", context: "3 items · today", items: [{ title: "Cell 42 lease renewal", meta: "Routine · due today" }, { title: "Archive size review", meta: "Low · this week" }, { title: "Profile snapshot refresh", meta: "Low · after the next pin" }] } }
+        ];
+
+        function setStatus(text) {
+          statusEl.textContent = text;
+        }
+
+        function timeSeparator(message) {
+          var node = cloneUnit("time-separator");
+          var time = node.querySelector("time");
+          time.setAttribute("datetime", message.time);
+          time.setAttribute("aria-label", accessibleTime.format(new Date(message.time)));
+          time.textContent = visibleTime.format(new Date(message.time));
+          return node;
+        }
+
+        function cardNode(card) {
+          var node = cloneUnit(card.type === "summary" ? "card-summary" : "card-digest");
+          node.querySelector(".card-title").textContent = card.title;
+          node.querySelector(".card-status").textContent = card.status || card.context || "";
+          if (card.type === "summary") {
+            var dl = node.querySelector("dl");
+            card.facts.forEach(function (pair) {
+              var dt = document.createElement("dt");
+              dt.textContent = pair[0];
+              var dd = document.createElement("dd");
+              dd.textContent = pair[1];
+              dl.appendChild(dt);
+              dl.appendChild(dd);
+            });
+          } else {
+            var ul = node.querySelector("ul");
+            card.items.forEach(function (item) {
+              var li = document.createElement("li");
+              li.textContent = item.title;
+              var meta = document.createElement("span");
+              meta.className = "meta";
+              meta.textContent = item.meta;
+              li.appendChild(meta);
+              ul.appendChild(li);
+            });
+          }
+          return node;
+        }
+
+        function render() {
+          while (listEl.firstChild) listEl.removeChild(listEl.firstChild);
+          var lastDate = null;
+          var group = null;
+          var groupFrom = null;
+          var groupDate = null;
+          messages.forEach(function (message) {
+            if (message.date !== lastDate) {
+              var dateNode = cloneUnit("date-separator");
+              dateNode.textContent = message.date;
+              listEl.appendChild(dateNode);
+              lastDate = message.date;
+            }
+            listEl.appendChild(timeSeparator(message));
+            if (group && groupFrom === message.from && groupDate === message.date) {
+              if (message.kind === "card") {
+                group.appendChild(cardNode(message.card));
+              } else {
+                var bubble = group.querySelector(".bubble").cloneNode(false);
+                bubble.textContent = message.text;
+                group.appendChild(bubble);
+              }
+              return;
+            }
+            group = cloneUnit(message.from === "human" ? "group-human" : "group-foreman");
+            groupFrom = message.from;
+            groupDate = message.date;
+            if (message.kind === "card") {
+              group.appendChild(cardNode(message.card));
+            } else {
+              group.querySelector(".bubble").textContent = message.text;
+            }
+            listEl.appendChild(group);
+          });
+          sendBtn.disabled = input.value.trim() === "";
+        }
+
+        input.addEventListener("input", function () {
+          sendBtn.disabled = input.value.trim() === "";
+          if (statusEl.textContent === copy.success) setStatus("");
+        });
+
+        document.getElementById("composer").addEventListener("submit", function (event) {
+          event.preventDefault();
+          var text = input.value;
+          if (text.trim() === "") return;
+          messages.push({ from: "human", kind: "text", text: text, time: new Date().toISOString(), date: "Today" });
+          input.value = "";
+          setStatus(copy.sending);
+          render();
+          var thinking = cloneUnit("thinking");
+          thinking.querySelector(".thinking-text").textContent = copy.thinking;
+          listEl.appendChild(thinking);
+          setTimeout(function () {
+            listEl.removeChild(thinking);
+            messages.push({ from: "foreman", kind: "text", text: "Here is the latest status. Nothing needs your attention.", time: new Date().toISOString(), date: "Today" });
+            setStatus(copy.success);
+            render();
+          }, 1200);
+        });
+
+        document.getElementById("composer").addEventListener("keydown", function (event) {
+          if (event.key === "Enter" && !event.shiftKey) {
+            event.preventDefault();
+            document.getElementById("composer").requestSubmit();
+          }
+        });
+
+        closeBtn.addEventListener("click", function () {
+          panel.hidden = true;
+          openBtn.hidden = false;
+          openBtn.focus();
+        });
+        openBtn.addEventListener("click", function () {
+          openBtn.hidden = true;
+          panel.hidden = false;
+          panel.focus();
+        });
+        document.addEventListener("keydown", function (event) {
+          if (event.key === "Escape" && !panel.hidden) closeBtn.click();
+        });
+
+        setStatus(copy.empty);
+        render();
+      })();
+    </script>
+  </body>
+</html>
