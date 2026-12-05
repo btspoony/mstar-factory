@@ -183,6 +183,45 @@ describe("parseBaseline", () => {
     ).toBe("0 24px 70px rgba(0, 0, 0, 0.55)");
   });
 
+  it("marks each template's cloned root without counting the unit twice", () => {
+    const clonedRoots = [
+      ...baselineHtml.matchAll(/<template [^>]*data-unit="([a-z-]+)"[^>]*><([a-z]+) data-unit="\1"/g),
+    ].map((match) => match[1]);
+    expect(clonedRoots).toEqual([
+      "date-separator",
+      "time-separator",
+      "group-human",
+      "group-foreman",
+      "thinking",
+      "card-summary",
+      "card-digest",
+    ]);
+    expect(fixture.counts.units).toBe(23);
+  });
+
+  it("reads the global and inherited declarations", () => {
+    expect(fixture.globals["*|box-sizing"]).toBe("border-box");
+    expect(fixture.globals["body|color"]).toBe("var(--ink)");
+    expect(fixture.globals["body|font"]).toContain("-apple-system");
+    expect(fixture.globals[":focus-visible|outline"]).toContain("var(--bubble-user)");
+  });
+
+  it("refuses inherited names as status keys", () => {
+    const inheritedRow = baselineHtml.replace(
+      '"name": "empty", "baselineState": "empty", "status": "empty"',
+      '"name": "empty", "baselineState": "empty", "status": "toString"',
+    );
+    expect(inheritedRow).not.toBe(baselineHtml);
+    expect(() => parseBaseline(inheritedRow)).toThrow(/toString/);
+
+    const inheritedVariant = baselineHtml.replace(
+      '"status": "lost", "retry": "available"',
+      '"status": "constructor", "retry": "available"',
+    );
+    expect(inheritedVariant).not.toBe(baselineHtml);
+    expect(() => parseBaseline(inheritedVariant)).toThrow(/constructor/);
+  });
+
   it("refuses markup outside the XHTML subset", () => {
     const broken = baselineHtml.replace(
       '<button type="button" data-unit="launcher"',
@@ -212,6 +251,30 @@ describe("checkFixture", () => {
     expect(changed).not.toBe(baselineHtml);
     const result = failed(checkFixture(changed, tracked));
     expect(result.reason).toBe("drift");
+    expect(result.owed).toEqual(trackedFixture().counts);
+  });
+
+  it("checkFixture reports drift when a global declaration changes", () => {
+    const changed = baselineHtml.replace(
+      "font: 14.5px/1.5 -apple-system",
+      "font: 15px/1.5 -apple-system",
+    );
+    expect(changed).not.toBe(baselineHtml);
+    const result = failed(checkFixture(changed, trackedFixtureText()));
+    expect(result.reason).toBe("drift");
+    expect(result.owed).toEqual(trackedFixture().counts);
+  });
+
+  it("checkFixture reports the tracked owed counts after a count-changing edit", () => {
+    const tracked = trackedFixtureText();
+    const changed = baselineHtml.replace(/^[ \t]*\{ "name": "empty".*\n/m, "");
+    expect(changed).not.toBe(baselineHtml);
+    expect(parseBaseline(changed).counts.states).toBe(10);
+
+    const result = failed(checkFixture(changed, tracked));
+    expect(result.reason).toBe("drift");
+    if (result.owed === "unknown") throw new Error("expected tracked owed counts");
+    expect(result.owed.states).toBe(11);
     expect(result.owed).toEqual(trackedFixture().counts);
   });
 

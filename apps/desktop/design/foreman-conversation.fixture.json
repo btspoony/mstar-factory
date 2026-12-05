@@ -12,7 +12,7 @@
     "productUnits": 21,
     "fixtureOnlyUnits": 2,
     "tokens": 13,
-    "declarations": 289,
+    "declarations": 314,
     "breakpoints": 2
   },
   "copy": {
@@ -739,6 +739,33 @@
       "[data-unit=\"send\"] svg|width": "16px",
       "[data-unit=\"send\"] svg|height": "16px"
     }
+  },
+  "globals": {
+    "*|box-sizing": "border-box",
+    "body|margin": "0",
+    "body|background": "var(--stage)",
+    "body|color": "var(--ink)",
+    "body|font": "14.5px/1.5 -apple-system, BlinkMacSystemFont, \"Segoe UI\", \"Helvetica Neue\", Arial, sans-serif",
+    "body|min-height": "100vh",
+    "body|display": "flex",
+    "body|align-items": "center",
+    "body|justify-content": "center",
+    "body|padding": "28px 16px",
+    ":focus-visible|outline": "2px solid var(--bubble-user)",
+    ":focus-visible|outline-offset": "2px",
+    ".sr-only|position": "absolute",
+    ".sr-only|width": "1px",
+    ".sr-only|height": "1px",
+    ".sr-only|padding": "0",
+    ".sr-only|margin": "-1px",
+    ".sr-only|overflow": "hidden",
+    ".sr-only|clip": "rect(0, 0, 0, 0)",
+    ".sr-only|white-space": "nowrap",
+    ".sr-only|border": "0",
+    "@media (prefers-reduced-motion: no-preference) @keyframes blink 0%|opacity": "0.25",
+    "@media (prefers-reduced-motion: no-preference) @keyframes blink 60%|opacity": "0.25",
+    "@media (prefers-reduced-motion: no-preference) @keyframes blink 100%|opacity": "0.25",
+    "@media (prefers-reduced-motion: no-preference) @keyframes blink 30%|opacity": "1"
   },
   "breakpoints": [
     {

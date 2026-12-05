@@ -159,6 +159,16 @@ console, so there is no second responsive breakpoint; none is invented to satisf
 checklist item. A second width breakpoint returns to prototype review if the panel ever becomes
 fluid.
 
+**Approved scoped exception — Level 1 breakpoint item.** The project manager approved on 2026-12-06
+(P23 Task 1 fix round) that this baseline's single responsive width breakpoint is an explicit,
+scoped exception to the `mstar-design-md` Level 1 checklist item "Breakpoints — at least 2
+responsive breakpoints documented in body". The approved r2 baseline has exactly one; adding a
+second would change the approved design, so none is added. Achieved level: **MVP (Level 1) with
+this one exception** — every other Level 1 item passes, this item does not, and the completeness
+audit reports `breakpoints-2` as failed. The exception covers that item only; any other Level 1 gap
+would still fail the claim. It expires if the panel becomes fluid, at which point a second
+breakpoint returns to prototype review.
+
 ## Elevation & Depth
 
 Hierarchy comes from tonal surfaces and borders first; shadows are few and quiet.

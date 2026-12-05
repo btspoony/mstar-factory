@@ -58,6 +58,8 @@ export interface ConversationFixture {
   readonly tokens: Readonly<Record<string, string>>;
   /** unit, then `selector|property`, then the declared value. */
   readonly styles: Readonly<Record<string, Readonly<Record<string, string>>>>;
+  /** Declarations that belong to no unit (body, universal, focus, keyframes): `selector|property` to value. */
+  readonly globals: Readonly<Record<string, string>>;
   readonly breakpoints: readonly { readonly kind: "width" | "motion"; readonly expr: string }[];
 }
 
@@ -204,8 +206,10 @@ function collectUnits(root: RawNode): UnitNode[] {
   const collected: { name: string; parent: string | null; tag: string; attrs: Record<string, string>; scope: "product" | "fixture-only" }[] = [];
   const seen = new Set<string>();
 
-  const walk = (node: RawNode, parentUnit: string | null): void => {
-    const name = node.attrs["data-unit"];
+  const walk = (node: RawNode, parentUnit: string | null, templateUnits: ReadonlySet<string>): void => {
+    const declared = node.attrs["data-unit"];
+    // A template's rendered root repeats the template's marker so clones match the unit selectors; it is the same unit, not a second one.
+    const name = declared !== undefined && templateUnits.has(declared) ? undefined : declared;
     if (name !== undefined) {
       if (seen.has(name)) throw new Error(`baseline invalid: duplicate data-unit "${name}"`);
       seen.add(name);
@@ -218,10 +222,11 @@ function collectUnits(root: RawNode): UnitNode[] {
       });
     }
     const nextParent = name ?? parentUnit;
-    for (const child of node.children) walk(child, nextParent);
+    const innerTemplates = node.tag === "template" && name !== undefined ? new Set([...templateUnits, name]) : templateUnits;
+    for (const child of node.children) walk(child, nextParent, innerTemplates);
   };
 
-  walk(root, null);
+  walk(root, null, new Set());
 
   const children = new Map<string, string[]>();
   for (const unit of collected) {
@@ -328,7 +333,7 @@ function readStates(root: RawNode, copy: Readonly<Record<string, string>>): Stat
     if (status !== null && typeof status !== "string") {
       throw new Error(`baseline invalid: state row ${index} status is not a string or null`);
     }
-    if (typeof status === "string" && !(status in copy)) {
+    if (typeof status === "string" && !Object.hasOwn(copy, status)) {
       throw new Error(`baseline invalid: state row ${index} status "${status}" is not a COPY key`);
     }
     let variants: StateVariant[] | undefined;
@@ -348,7 +353,7 @@ function readStates(root: RawNode, copy: Readonly<Record<string, string>>): Stat
         if (variantStatus !== null && typeof variantStatus !== "string") {
           throw new Error(`baseline invalid: state row ${index} variant ${variantIndex} status is not a string or null`);
         }
-        if (typeof variantStatus === "string" && !(variantStatus in copy)) {
+        if (typeof variantStatus === "string" && !Object.hasOwn(copy, variantStatus)) {
           throw new Error(`baseline invalid: state row ${index} variant ${variantIndex} status "${variantStatus}" is not a COPY key`);
         }
         return {
@@ -417,6 +422,7 @@ function readHeading(root: RawNode): ConversationFixture["heading"] {
 interface CssFacts {
   readonly tokens: Record<string, string>;
   readonly styles: Record<string, Record<string, string>>;
+  readonly globals: Record<string, string>;
   readonly breakpoints: { kind: "width" | "motion"; expr: string }[];
 }
 
@@ -424,6 +430,7 @@ function parseCss(css: string): CssFacts {
   const source = css.replace(/\/\*[\s\S]*?\*\//g, "");
   const tokens: Record<string, string> = {};
   const styles: Record<string, Record<string, string>> = {};
+  const globals: Record<string, string> = {};
   const breakpoints: { kind: "width" | "motion"; expr: string }[] = [];
   const breakpointKeys = new Set<string>();
   const contexts: string[] = [];
@@ -454,12 +461,15 @@ function parseCss(css: string): CssFacts {
       }
       for (const part of head.split(",")) {
         const selector = part.trim().replace(/\s+/g, " ");
+        const key = context.length === 0 ? `${selector}|${property}` : `${context} ${selector}|${property}`;
         const matches = [...selector.matchAll(UNIT_SELECTOR)];
         const last = matches[matches.length - 1];
-        if (last === undefined || last[1] === undefined || last[1].length === 0) continue;
+        if (last === undefined || last[1] === undefined || last[1].length === 0) {
+          globals[key] = value;
+          continue;
+        }
         const unit = last[1];
         const bucket = styles[unit] ?? {};
-        const key = context.length === 0 ? `${selector}|${property}` : `${context} ${selector}|${property}`;
         bucket[key] = value;
         styles[unit] = bucket;
       }
@@ -508,7 +518,7 @@ function parseCss(css: string): CssFacts {
   }
   if (contexts.length > 0) throw new Error("baseline invalid: unclosed CSS block");
 
-  return { tokens, styles, breakpoints };
+  return { tokens, styles, globals, breakpoints };
 }
 
 function readStyle(root: RawNode): string {
@@ -531,7 +541,7 @@ export function parseBaseline(html: string): ConversationFixture {
   const states = readStates(root, copy);
   const controls = readControls(root);
   const heading = readHeading(root);
-  const { tokens, styles, breakpoints } = parseCss(readStyle(root));
+  const { tokens, styles, globals, breakpoints } = parseCss(readStyle(root));
 
   for (const unit of Object.keys(styles)) {
     if (!units.some((node) => node.name === unit)) {
@@ -539,10 +549,9 @@ export function parseBaseline(html: string): ConversationFixture {
     }
   }
 
-  const declarations = Object.values(styles).reduce(
-    (total, bucket) => total + Object.keys(bucket).length,
-    0,
-  );
+  const declarations =
+    Object.keys(globals).length +
+    Object.values(styles).reduce((total, bucket) => total + Object.keys(bucket).length, 0);
 
   const counts: FixtureCounts = {
     copyStrings: Object.keys(copy).length,
@@ -567,6 +576,7 @@ export function parseBaseline(html: string): ConversationFixture {
     units,
     tokens,
     styles,
+    globals,
     breakpoints,
   };
 }
@@ -604,7 +614,7 @@ export function checkFixture(baselineHtml: string | null, trackedFixture: string
     return {
       ok: false,
       reason: "drift",
-      owed: fixture.counts,
+      owed,
       detail: `first difference at generated line ${line + 1}`,
     };
   }

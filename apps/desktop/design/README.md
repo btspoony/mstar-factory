@@ -16,8 +16,12 @@ design history only; it is gitignored and is not a repository baseline.
 
 - Every compared element carries a `data-unit` attribute; every JavaScript-built unit is declared as
   a `<template data-unit="…">` element and the script clones templates instead of building nodes.
+  Each template's rendered root repeats the same `data-unit`, so a clone matches the rewritten
+  `[data-unit=…]` selectors; the generator counts the template once, not the repeated marker.
 - CSS selectors address units by attribute (`[data-unit="bubble"]`); the rule a declaration belongs
-  to is the last `data-unit` in its selector.
+  to is the last `data-unit` in its selector. Declarations that belong to no unit — the universal
+  box sizing, the `body` font and colours, `:focus-visible` and the keyframes — are recorded in the
+  fixture's `globals` map, so editing them drifts `design:check` too.
 - Static controls carry `data-copy` attributes, so their copy is read from the markup, not typed into
   the generator.
 - The document follows an XHTML subset: double-quoted attributes only, every element explicitly
@@ -198,9 +202,11 @@ reason:          the plan named a composer shadow, but the baseline is silent on
 unit:            panel
 baseline:        one width breakpoint, max-width 560px, plus prefers-reduced-motion: no-preference
 implementation:  the same one width breakpoint
-class:           decision
+class:           decision (PM-approved scoped exception)
 reason:          the panel is a fixed-width overlay on the existing console; a second responsive
-                 width breakpoint would be invented. The DESIGN.md Level 1 breakpoint item records
-                 this silence rather than adding a value the baseline does not carry. Rejected: a
-                 fluid panel with an extra breakpoint.
+                 width breakpoint would be invented. The PM approved on 2026-12-06 (P23 Task 1 fix
+                 round) this single width breakpoint as an explicit scoped exception to the
+                 mstar-design-md Level 1 "at least 2 responsive breakpoints" item; the achieved
+                 level is MVP (Level 1) with that one exception, recorded in DESIGN.md. Rejected:
+                 a fluid panel with an extra breakpoint.
 ```

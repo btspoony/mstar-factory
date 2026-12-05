@@ -111,8 +111,9 @@ light theme. The base unit is 4px. Radii: `sm` 14px cards, `md` 16px bubbles, `l
 ### Breakpoints
 
 The breakpoints are identical to `DESIGN.md`; do not duplicate them here. In short: `sm: 560px` is
-the one width breakpoint (the recorded single-breakpoint decision applies), and
-`prefers-reduced-motion: no-preference` gates the thinking-dot loop.
+the one width breakpoint, and `prefers-reduced-motion: no-preference` gates the thinking-dot loop.
+The PM-approved scoped Level 1 exception for the single width breakpoint (2026-12-06) applies to
+both themes; `DESIGN.md` records it.
 
 ## Elevation & Depth
 
