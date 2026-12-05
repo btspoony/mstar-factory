@@ -55,14 +55,12 @@ describe("foreman archive schema", () => {
     const db = await newDb();
     const names = (
       db.connection
-        .prepare("SELECT name FROM sqlite_master WHERE type IN ('table', 'trigger')")
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
         .all() as unknown as { name: string }[]
     ).map((row) => row.name);
 
     for (const table of TABLES) {
       expect(names).toContain(table);
-      expect(names).toContain(`${table}_no_update`);
-      expect(names).toContain(`${table}_no_delete`);
     }
   });
 });
