@@ -249,6 +249,8 @@ export function createForemanEpisodeService(deps: ForemanEpisodeDeps): ForemanEp
   /** A refusal is terminal and before process start: the transition, the outcome row and the event. */
   const refuse = (item: QueuedWake, reason: RefusalReason): WakeResult => {
     const { factoryId, cellId } = item.input;
+    // A refused claim spends its preemption: no replacement episode needs to yield to it.
+    expiredAdmissions.delete(factoryId);
     const at = timestamp();
     appendEpisodeTransition(db, {
       factoryId,
@@ -305,6 +307,8 @@ export function createForemanEpisodeService(deps: ForemanEpisodeDeps): ForemanEp
       hold.release("gone");
       return refuse(item, "hub-stopping");
     }
+    // The overdue claim now owns the slot: the preemption it retained is spent.
+    expiredAdmissions.delete(factoryId);
 
     appendEpisodeTransition(db, {
       factoryId,
@@ -427,10 +431,18 @@ export function createForemanEpisodeService(deps: ForemanEpisodeDeps): ForemanEp
     if (stopped || pending === undefined || pending.length === 0) return;
     const target = residentFor(factoryId);
     if (target !== undefined && target.isOpen()) {
-      // Hand the claim to the drain before sealing: its acquire queues behind the resident's own
-      // hold but ahead of a human admission that has not opened its replacement episode yet, so an
-      // expired wake keeps the next slot instead of yielding to that admission.
-      releaseDeferred(factoryId);
+      if (draining !== undefined) {
+        // Another factory's wake already owns the drain, so handing this claim over now would let
+        // a human replacement admission register its lease wait first and keep the slot past the
+        // deadline. Keep the claim deferred and preempt that replacement at its first turn
+        // boundary instead; its reclaim releases the overdue wake.
+        expiredAdmissions.add(factoryId);
+      } else {
+        // Hand the claim to the drain before sealing: its acquire queues behind the resident's own
+        // hold but ahead of a human admission that has not opened its replacement episode yet, so an
+        // expired wake keeps the next slot instead of yielding to that admission.
+        releaseDeferred(factoryId);
+      }
       // Sealing waits for the turn boundary, so a human turn in flight always ends first.
       try {
         await target.seal("deferral-expired");
