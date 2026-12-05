@@ -19,6 +19,9 @@ tauri-build = { version = "2", features = [] }
 tauri = { version = "2", features = [] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# RFC 3339 parsing for the timeline boundary; only the string parser is needed,
+# so no clock, `now` or `wasmbind`.
+chrono = { version = "0.4.45", default-features = false, features = ["alloc"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
 # The async runtime both the HTTP and the WebSocket transport run on; already in
 # the tree through tauri.

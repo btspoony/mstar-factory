@@ -215,6 +215,55 @@ pub struct TimelineSnapshot {
     pub records: Vec<TimelineRecord>,
 }
 
+/// The Hub's offset shape, checked before `chrono` sees the value: chrono also
+/// accepts a lowercase `t`/`z` and leap seconds, which the webview's
+/// `Date.parse` contract does not.
+fn occurred_at_has_offset_shape(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    if bytes.len() < 20 {
+        return false;
+    }
+    let fixed_digits = [0, 1, 2, 3, 5, 6, 8, 9, 11, 12, 14, 15, 17, 18]
+        .iter()
+        .all(|&index| bytes[index].is_ascii_digit());
+    if !fixed_digits
+        || bytes[4] != b'-'
+        || bytes[7] != b'-'
+        || bytes[10] != b'T'
+        || bytes[13] != b':'
+        || bytes[16] != b':'
+    {
+        return false;
+    }
+    // RFC 3339 allows `:60` for a leap second and chrono accepts it, but the
+    // webview's `Date.parse` does not; the Hub never projects one either.
+    let seconds = (bytes[17] - b'0') * 10 + (bytes[18] - b'0');
+    if seconds > 59 {
+        return false;
+    }
+    let mut rest = &bytes[19..];
+    if rest[0] == b'.' {
+        let fraction = rest[1..]
+            .iter()
+            .take_while(|byte| byte.is_ascii_digit())
+            .count();
+        if fraction == 0 {
+            return false;
+        }
+        rest = &rest[1 + fraction..];
+    }
+    match rest {
+        [b'Z'] => true,
+        [sign, hour, minute, b':', offset_hour, offset_minute] => {
+            (*sign == b'+' || *sign == b'-')
+                && [*hour, *minute, *offset_hour, *offset_minute]
+                    .iter()
+                    .all(u8::is_ascii_digit)
+        }
+        _ => false,
+    }
+}
+
 fn timeline_result(status: u16, body: &str) -> Result<TimelineSnapshot, ShellError> {
     if status / 100 != 2 {
         // The refusal is fixed: the body's `error.code` is untrusted text and
@@ -242,6 +291,17 @@ fn timeline_result(status: u16, body: &str) -> Result<TimelineSnapshot, ShellErr
         return Err(ShellError::new(
             "HUB_BAD_RESPONSE",
             "GET /foreman/timeline returned 200 with an empty factory name or an out-of-order sequence",
+        ));
+    }
+    // A shape-valid string that names no real instant would make the webview's
+    // `Date.parse` throw after it replaced its last-good records.
+    if snapshot.records.iter().any(|record| {
+        !occurred_at_has_offset_shape(&record.occurred_at)
+            || chrono::DateTime::parse_from_rfc3339(&record.occurred_at).is_err()
+    }) {
+        return Err(ShellError::new(
+            "HUB_BAD_RESPONSE",
+            "GET /foreman/timeline returned 200 with a timestamp that is not a real instant",
         ));
     }
     Ok(snapshot)
@@ -612,9 +672,53 @@ mod tests {
                 {"sequence":2,"occurred_at":"t","kind":"event","summary":"s"},
                 {"sequence":2,"occurred_at":"t","kind":"reply","summary":"s"}
             ]}"#,
+            // A timestamp outside the Hub's offset shape: no offset, then a
+            // lowercase separator chrono would otherwise accept.
+            r#"{"factoryName":"acme","records":[{"sequence":1,"occurred_at":"2026-12-05T09:41:00","kind":"event","summary":"s"}]}"#,
+            r#"{"factoryName":"acme","records":[{"sequence":1,"occurred_at":"2026-12-05t09:41:00Z","kind":"event","summary":"s"}]}"#,
+            // A leap second: chrono accepts `:60`, the webview's `Date.parse` does not.
+            r#"{"factoryName":"acme","records":[{"sequence":1,"occurred_at":"2026-12-05T09:41:60Z","kind":"event","summary":"s"}]}"#,
         ] {
             let error = timeline_result(200, body).unwrap_err();
             assert_eq!(error.code, "HUB_BAD_RESPONSE", "{body}");
+        }
+    }
+
+    // QC3-02: a shape-valid timestamp that names no real instant must not reach
+    // the webview, where `Date.parse` would throw after the last-good records
+    // were already replaced.
+    #[test]
+    fn timeline_refuses_a_shape_valid_row_whose_date_is_not_a_real_instant() {
+        let one_row = |occurred_at: &str| {
+            serde_json::json!({
+                "factoryName": "acme",
+                "records": [{
+                    "sequence": 1,
+                    "occurred_at": occurred_at,
+                    "kind": "event",
+                    "summary": "s"
+                }]
+            })
+            .to_string()
+        };
+        for occurred_at in [
+            "2026-02-30T09:41:00.000Z",
+            "2026-13-05T09:41:00.000Z",
+            "2026-12-05T25:41:00.000Z",
+        ] {
+            let error = timeline_result(200, &one_row(occurred_at)).unwrap_err();
+            assert_eq!(error.code, "HUB_BAD_RESPONSE", "{occurred_at}");
+            assert_eq!(
+                error.message,
+                "GET /foreman/timeline returned 200 with a timestamp that is not a real instant",
+                "{occurred_at}"
+            );
+        }
+        for occurred_at in ["2026-02-28T09:41:00.000Z", "2026-12-05T09:41:00+08:00"] {
+            assert!(
+                timeline_result(200, &one_row(occurred_at)).is_ok(),
+                "{occurred_at}"
+            );
         }
     }
 
