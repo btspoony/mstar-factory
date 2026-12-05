@@ -21,13 +21,13 @@ Two ADRs stay `proposed`; this page describes the named subset of them that is i
 
 **Owner and storage.** `packages/node/src/workspace/factory-registry.ts` owns the `factories` table on the same `<stateDir>/hub-state.sqlite` file; `openLeaseDb` creates it idempotently, so a Hub that never registered a factory reads an empty registry. The Hub stays the only writer.
 
-**Schema.** One row per factory keyed by `factory_id`, carrying `name`, `charter_path` and `run_state`, where `run_state` is `running` or `sleeping`. `writeFactory` upserts on `factory_id`; `readFactories` returns every row in creation order (`ORDER BY rowid`), the order the Hub published them.
+**Schema.** One row per factory, ordered by an explicit monotonic creation key `seq INTEGER PRIMARY KEY AUTOINCREMENT`, with `factory_id TEXT NOT NULL UNIQUE`, carrying `name`, `charter_path` and `run_state`, where `run_state` is `running` or `sleeping`. `writeFactory` upserts on `factory_id` and never rewrites `seq`, so a rename keeps the row's creation position. `readFactories` returns every row in creation order (`ORDER BY seq`), the order the Hub published them, independent of physical row order; `seq` orders reads and is not part of the domain `Factory`.
 
 **Durability and startup hydration.** `putFactory` writes the row before it updates the in-memory map, so a factory is durable before it is published and announced. `startListener` builds the store with `createStore(db)`, whose construction reads every row into the map once; the registry a request sees after a start is therefore the file, not process memory. `GET /status` and the timeline route read that same map, and a new registration writes both.
 
 **Restart read.** A stop and start over one state directory reopens the same file through `openLeaseDb`; the hydrated registry answers `GET /status` with the same `id`, `name`, `charterPath` and `runState`, and that factory's Archive rows remain readable through `GET /foreman/timeline`.
 
-**Secret boundary.** The registry stores `name` as supplied; every read that crosses the wire still passes `redact(factory.name)`, so a credential-shaped name is stored but never exposed.
+**Secret boundary.** The registry stores `name` as supplied; both wire reads of registry state — `GET /status` and `GET /foreman/timeline` — pass every factory name through `redact(factory.name)` before serializing, so a credential-shaped name is stored but never exposed.
 
 ### Archive and Identity contract
 
@@ -146,6 +146,7 @@ A record missing any required field, or a response with an invalid field value, 
 
 - The visible heading labels a semantic `section`; records are an ordered list (`ol`/`li`) in the same ascending order as the visual rows.
 - Each timestamp uses a machine-readable `time` element. Its accessible name includes the full localized date, time and zone even though the visible time is `HH:mm`.
+- Language tags separate controlled copy from archive text. The console document declares `lang="zh-CN"`, so an untagged string takes that document language. Each controlled English fragment carries `lang="en"`: the `Foreman timeline` heading label, the loading, empty, unavailable and stale-read copy, and every event and outcome sentence. A factory name and archive-derived reply text carry no tag and inherit the document language. Each timestamp's `time` element carries the locale its text was formatted in — the formatter's resolved `Intl` locale — in rows and announcements alike; the announcement region carries no tag of its own.
 - Loading, empty, unavailable and stale-read messages occupy one polite, atomic status region (`role="status"`, `aria-live="polite"`). The section is `aria-busy` while a read is pending. State changes never move focus.
 - After initial rendering, appended rows are announced politely as additions without re-announcing the whole list. The decorative arrow in an event row is hidden from accessibility APIs; its accessible event text is `{event_name}, episode opened`.
 - Stale and unavailable meaning is always visible text, never color or an icon alone. Long replies wrap without truncation and preserve line breaks. Rows have no interactive controls and remain in normal reading order.
@@ -208,7 +209,7 @@ A row whose `occurred_at` is not an ISO 8601 timestamp with an explicit offset i
 - Headless process exit seals the episode; final outcome requires protocol evidence and clean reclaim.
 - No cache field participates in routing, sealing, acceptance or escalation.
 - Timeline rows contain only `sequence`, `occurred_at`, `kind` and `summary`, appear in ascending `sequence` order and use the exact controlled copy in the presentation contract.
-- The timeline exposes the labelled section, ordered list, machine-readable timestamps, polite status announcements and focus-stable updates defined above; replies remain full plain text and state meaning is not color-only.
+- The timeline exposes the labelled section, ordered list, machine-readable timestamps, per-fragment language tags, polite status announcements and focus-stable updates defined above; replies remain full plain text and state meaning is not color-only.
 - Factory identity and display metadata survive a restart: the rehydrated registry answers with the same `id`, `name`, `charterPath` and `runState`, and that factory's Archive rows read back through the timeline route.
 - The read-only timeline survives window reload without changing Archive, Identity or episode state and exposes no credential, token or raw tool secret.
 - The timeline read writes nothing and never rewrites or partially renders a stored row; a row outside the Archive `text` rules fails the whole read.
