@@ -275,22 +275,41 @@ describe("timelineModel", () => {
     expect(model.rows[0]!.parts).toEqual([{ text: summary, presentation: "text" }]);
   });
 
-  it("announces appended rows as additions", () => {
+  it("announces an appended row as its localized time and the row's English parts", () => {
     const first = record(1, "event", "cell.ready → episode opened");
     const added = record(2, "reply", 'foreman reply: "on it"');
     const model = timelineModel(timelineView(shown([first]), ok([first, added])), UTC);
     expect(model.announcements).toHaveLength(1);
     const [announcement] = model.announcements;
-    expect(announcement).toMatch(/2026/);
-    expect(announcement).toContain('foreman reply: "on it"');
-    const accessible = timelineTime(added.occurred_at, UTC).accessible;
-    expect(announcement).toBe(`${accessible}, foreman reply: "on it"`);
+    const time = timelineTime(added.occurred_at, UTC);
+    expect(announcement).toEqual({
+      datetime: added.occurred_at,
+      time: time.accessible,
+      timeLang: time.lang,
+      parts: [{ text: 'foreman reply: "on it"', presentation: "text" }],
+    });
+    expect(announcement!.time).toMatch(/2026/);
+  });
 
-    const eventModel = timelineModel(
+  it("keeps an announcement's English parts under the region tag and its time under the app's locale", () => {
+    const zh = { locale: "zh-CN", timeZone: "UTC" } as const;
+    const model = timelineModel(
       timelineView(shown([]), ok([record(3, "event", "cell.ready → episode opened")])),
-      UTC,
+      zh,
     );
-    expect(eventModel.announcements[0]).toContain("cell.ready, episode opened");
+    expect(model.lang).toBe("en");
+    const [announcement] = model.announcements;
+    expect(announcement!.parts).toEqual([
+      { text: "cell.ready", presentation: "text" },
+      { text: " →", presentation: "decorative" },
+      { text: ",", presentation: "assistive" },
+      { text: " episode opened", presentation: "text" },
+    ]);
+    expect(announcement!.timeLang).toBe(new Intl.DateTimeFormat("zh-CN").resolvedOptions().locale);
+    expect(announcement!.timeLang).not.toBe("en");
+    // The timestamp is the only localized text; the copy around it never enters it.
+    expect(announcement!.time).not.toContain("cell.ready");
+    expect(announcement!.time).not.toContain("episode opened");
   });
 
   // The route's two answer paths, run through the Hub's own production

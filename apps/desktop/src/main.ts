@@ -10,7 +10,7 @@ import {
   type ShellError,
   type TimelineOutcome,
 } from "./status.ts";
-import { timelineModel, timelineView, type TimelineView } from "./timeline.ts";
+import { timelineModel, timelineView, type TimelineTextPart, type TimelineView } from "./timeline.ts";
 import {
   canRetry,
   createSigninCard,
@@ -104,6 +104,16 @@ let timeline: TimelineView = {
 // is that model's and an unchanged model repaints nothing.
 let lastTimelinePaint = JSON.stringify(timelineModel(timeline));
 
+/** A row or announcement part: the arrow is visual only, assistive copy is visually hidden. */
+function partNode(part: TimelineTextPart): Node {
+  if (part.presentation === "text") return document.createTextNode(part.text);
+  const span = document.createElement("span");
+  if (part.presentation === "decorative") span.setAttribute("aria-hidden", "true");
+  else span.className = "sr-only";
+  span.textContent = part.text;
+  return span;
+}
+
 function renderTimeline(outcome: TimelineOutcome | undefined): void {
   timeline = timelineView(timeline, outcome);
   const model = timelineModel(timeline);
@@ -130,18 +140,7 @@ function renderTimeline(outcome: TimelineOutcome | undefined): void {
       accessibleTime.className = "sr-only";
       accessibleTime.textContent = row.accessibleTime;
       time.append(visibleTime, accessibleTime);
-      li.append(time, " ");
-      for (const part of row.parts) {
-        if (part.presentation === "text") {
-          li.append(part.text);
-        } else {
-          const span = document.createElement("span");
-          if (part.presentation === "decorative") span.setAttribute("aria-hidden", "true");
-          else span.className = "sr-only";
-          span.textContent = part.text;
-          li.append(span);
-        }
-      }
+      li.append(time, " ", ...row.parts.map(partNode));
       return li;
     }),
   );
@@ -149,7 +148,12 @@ function renderTimeline(outcome: TimelineOutcome | undefined): void {
     ...model.announcements.map((announcement) => {
       const span = document.createElement("span");
       span.className = "sr-only";
-      span.textContent = announcement;
+      const time = document.createElement("time");
+      time.lang = announcement.timeLang;
+      time.dateTime = announcement.datetime;
+      time.textContent = announcement.time;
+      // The region is English; only the timestamp covers text in the app's locale.
+      span.append(time, ", ", ...announcement.parts.map(partNode));
       return span;
     }),
   );

@@ -45,8 +45,18 @@ export interface TimelineModel {
   /** The state's exact copy; null for `records`. */
   readonly status: string | null;
   readonly rows: readonly TimelineRowModel[];
-  /** Accessible text of each appended row. */
-  readonly announcements: readonly string[];
+  readonly announcements: readonly TimelineAnnouncement[];
+}
+
+export interface TimelineAnnouncement {
+  /** The stored ISO 8601 timestamp with its offset: the `time` element's machine value. */
+  readonly datetime: string;
+  /** The full localized date, time and zone: the `time` element's text. */
+  readonly time: string;
+  /** The locale `time` was formatted in: the `time` element's language tag inside the English region. */
+  readonly timeLang: string;
+  /** The English copy that follows the time. */
+  readonly parts: readonly TimelineTextPart[];
 }
 
 const STATUS_COPY: Record<Exclude<TimelineState, "records">, string> = {
@@ -128,13 +138,6 @@ function rowParts(record: TimelineRecord): readonly TimelineTextPart[] {
   return [{ text: record.summary, presentation: "text" }];
 }
 
-function accessibleText(parts: readonly TimelineTextPart[]): string {
-  return parts
-    .filter((part) => part.presentation !== "decorative")
-    .map((part) => part.text)
-    .join("");
-}
-
 export function timelineModel(
   view: TimelineView,
   locale?: { readonly locale?: string; readonly timeZone?: string },
@@ -152,7 +155,12 @@ export function timelineModel(
   });
   const announcements = view.appended.map((record) => {
     const time = timelineTime(record.occurred_at, locale);
-    return `${time.accessible}, ${accessibleText(rowParts(record))}`;
+    return {
+      datetime: record.occurred_at,
+      time: time.accessible,
+      timeLang: time.lang,
+      parts: rowParts(record),
+    };
   });
   return {
     heading:

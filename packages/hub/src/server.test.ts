@@ -450,6 +450,25 @@ describe("hub server", () => {
     expect(status.body).toEqual({ factories: [factory], cells: [], pending: [] });
   });
 
+  it("redacts a credential-shaped factory name in /status and keeps its other fields", async () => {
+    const { base } = await startHub();
+    const sentinel = `sk-${"E".repeat(24)}`;
+    expect(CREDENTIAL_SHAPES.some((shape) => shape.test(sentinel))).toBe(true);
+    const created = await send(base, "POST", "/factories", { name: `factory ${sentinel}` });
+    expect(created.status).toBe(201);
+    const factory = aFactoryBody(created.body);
+
+    const status = await send(base, "GET", "/status");
+
+    expect(status.status).toBe(200);
+    expect(status.body).toEqual({
+      factories: [{ ...factory, name: "factory [redacted]" }],
+      cells: [],
+      pending: [],
+    });
+    expect(JSON.stringify(status.body)).not.toContain(sentinel);
+  });
+
   it("refuses a present-but-non-string charterPath with 400 CHARTER_INVALID", async () => {
     const { base } = await startHub();
 
