@@ -127,6 +127,8 @@ type RefusalReason = WakeRefusal | "hub-stopping" | "child-unreclaimed";
 interface QueuedWake {
   readonly input: WakeInput;
   readonly claim: WakeClaim;
+  /** The opening event's sequence: the replay cutoff for this episode's input. */
+  readonly openingSequence: number;
   readonly settle: (result: WakeResult) => void;
   readonly reject: (cause: unknown) => void;
 }
@@ -184,24 +186,11 @@ export function createForemanEpisodeService(deps: ForemanEpisodeDeps): ForemanEp
     const { factoryId, cellId } = item.input;
     const wakeId = item.claim.wakeId;
 
-    const openedAt = timestamp();
-    appendEpisodeTransition(db, {
+    const projection = replayProjection(db, {
       factoryId,
-      wakeId,
-      attempt: EPISODE_ATTEMPT,
-      transition: "opened",
-      at: openedAt,
+      identityVersion: item.claim.identityVersion,
+      throughSequence: item.openingSequence,
     });
-    appendArchiveEntry(db, {
-      factoryId,
-      wakeId,
-      attempt: EPISODE_ATTEMPT,
-      kind: "event",
-      occurredAt: openedAt,
-      text: EVENT_TEXT,
-    });
-
-    const projection = replayProjection(db, { factoryId, identityVersion: item.claim.identityVersion });
     if (!projection.ok) return refuse(item, "unmeasurable");
     const standing = standingOf(projection.value.identity.snapshot);
     if (standing === undefined) return refuse(item, "unmeasurable");
@@ -321,8 +310,25 @@ export function createForemanEpisodeService(deps: ForemanEpisodeDeps): ForemanEp
         publish({ factoryId: input.factoryId, cellId: input.cellId, status: "duplicate" });
         return Promise.resolve({ status: "duplicate" });
       }
+      // The claim owns the opening record: a wake refused later still shows it opened then refused.
+      const openedAt = timestamp();
+      appendEpisodeTransition(db, {
+        factoryId: input.factoryId,
+        wakeId,
+        attempt: EPISODE_ATTEMPT,
+        transition: "opened",
+        at: openedAt,
+      });
+      const opening = appendArchiveEntry(db, {
+        factoryId: input.factoryId,
+        wakeId,
+        attempt: EPISODE_ATTEMPT,
+        kind: "event",
+        occurredAt: openedAt,
+        text: EVENT_TEXT,
+      });
       return new Promise<WakeResult>((settle, reject) => {
-        queue.push({ input, claim: claimed.claim, settle, reject });
+        queue.push({ input, claim: claimed.claim, openingSequence: opening.sequence, settle, reject });
         drain();
       });
     },

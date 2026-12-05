@@ -2,7 +2,14 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { cellId, factoryId, listArchiveEntries, openLeaseDb, type LeaseDb } from "@mstar-factory/node";
+import {
+  appendArchiveEntry,
+  cellId,
+  factoryId,
+  listArchiveEntries,
+  openLeaseDb,
+  type LeaseDb,
+} from "@mstar-factory/node";
 import { CREDENTIAL_SHAPES } from "./dsh/redact.ts";
 import type { DshRunner, RunOutcome, RunRequest } from "./dsh/runner.ts";
 import {
@@ -394,15 +401,49 @@ describe("foreman episode service", () => {
     expect(calls).toHaveLength(2);
     expect(rows(db).map((row) => `${row.wakeId}:${row.kind}`)).toEqual([
       "cell.ready:cell-1:event",
+      "cell.ready:cell-2:event",
       "cell.ready:cell-1:reply",
       "cell.ready:cell-1:outcome",
-      "cell.ready:cell-2:event",
       "cell.ready:cell-2:reply",
       "cell.ready:cell-2:outcome",
     ]);
   });
 
-  it("stop refuses queued wakes before process start", async () => {
+  it("a later archive append does not change the replay at the recorded cutoff", async () => {
+    const db = open(await newDir());
+    const held = deferred<RunOutcome>();
+    const { runner, calls } = recorder((_request, _signal, index) =>
+      index === 0 ? held.promise : Promise.resolve(completed("second")),
+    );
+    const episodes = service(db, runner);
+
+    const owned = episodes.wake(input("cell-1"));
+    const queued = episodes.wake(input("cell-2"));
+    expect(calls).toHaveLength(1);
+    // A row appended after the queued wake's own event row must not enter its replayed input.
+    appendArchiveEntry(db, {
+      factoryId: FACTORY,
+      wakeId: "cell.ready:cell-1",
+      attempt: 1,
+      kind: "event",
+      occurredAt: new Date(NOW).toISOString(),
+      text: "later append",
+    });
+
+    held.resolve(completed("first"));
+    expect(await Promise.all([owned, queued])).toEqual([{ status: "sealed" }, { status: "sealed" }]);
+
+    const stdin = calls[1]?.request.stdin ?? "";
+    const timeline = stdin
+      .split("\n")
+      .filter((line) => line.startsWith("timeline "))
+      .map((line) => line.split(" ")[1]);
+    // Sequence 2 is the queued wake's own event row: the replayed input ends there.
+    expect(timeline).toEqual(["2"]);
+    expect(stdin).not.toContain("later append");
+  });
+
+  it("a queued wake refused by stop still has its opened transition and event row", async () => {
     const db = open(await newDir());
     const { runner, calls } = recorder((_request, signal) => {
       const { promise, resolve } = deferred<RunOutcome>();
@@ -422,10 +463,11 @@ describe("foreman episode service", () => {
     expect(ownedResult).toEqual({ status: "unsuccessful", reason: "runner-failed" });
     expect(queuedResult).toEqual({ status: "unsuccessful", reason: "hub-stopping" });
     expect(calls).toHaveLength(1);
-    // A queued wake is refused at the claim: it never reached the opened transition or its event row.
-    expect(transitions(db, "cell-2")).toEqual(["refused"]);
-    expect(forWake(db, "cell-2").map((row) => row.kind)).toEqual(["outcome"]);
-    expect(forWake(db, "cell-2")[0]?.text).toBe(OUTCOME_REFUSED);
+    // The claim wrote the opening record before enqueue; the refusal adds only its own rows.
+    expect(transitions(db, "cell-2")).toEqual(["opened", "refused"]);
+    expect(forWake(db, "cell-2").map((row) => row.kind)).toEqual(["event", "outcome"]);
+    expect(forWake(db, "cell-2")[0]?.text).toBe(EVENT_TEXT);
+    expect(forWake(db, "cell-2")[1]?.text).toBe(OUTCOME_REFUSED);
   });
 
   it("stop aborts the owned child and waits for its result", async () => {
@@ -488,7 +530,7 @@ describe("foreman episode service", () => {
     expect(replies.map((row) => row.text)).toEqual(["reply-0", "reply-1", "reply-2"]);
   });
 
-  it("refuses a queued wake after an unreclaimed outcome", async () => {
+  it("a queued wake refused by the unreclaimed latch still has its opened transition and event row", async () => {
     const db = open(await newDir());
     const held = deferred<RunOutcome>();
     const { runner, calls } = recorder((_request, _signal, index) =>
@@ -505,9 +547,10 @@ describe("foreman episode service", () => {
     expect(await queued).toEqual({ status: "unsuccessful", reason: "child-unreclaimed" });
 
     expect(calls).toHaveLength(1);
-    expect(transitions(db, "cell-2")).toEqual(["refused"]);
-    expect(forWake(db, "cell-2").map((row) => row.kind)).toEqual(["outcome"]);
-    expect(forWake(db, "cell-2")[0]?.text).toBe(OUTCOME_REFUSED);
+    expect(transitions(db, "cell-2")).toEqual(["opened", "refused"]);
+    expect(forWake(db, "cell-2").map((row) => row.kind)).toEqual(["event", "outcome"]);
+    expect(forWake(db, "cell-2")[0]?.text).toBe(EVENT_TEXT);
+    expect(forWake(db, "cell-2")[1]?.text).toBe(OUTCOME_REFUSED);
   });
 
   it("refuses every later wake after an unreclaimed outcome", async () => {
@@ -518,9 +561,10 @@ describe("foreman episode service", () => {
     expect(await episodes.wake(input("cell-1"))).toEqual({ status: "unsuccessful", reason: "child-unreclaimed" });
     for (const cell of ["cell-2", "cell-3"]) {
       expect(await episodes.wake(input(cell))).toEqual({ status: "unsuccessful", reason: "child-unreclaimed" });
-      expect(transitions(db, cell)).toEqual(["refused"]);
-      expect(forWake(db, cell).map((row) => row.kind)).toEqual(["outcome"]);
-      expect(forWake(db, cell)[0]?.text).toBe(OUTCOME_REFUSED);
+      expect(transitions(db, cell)).toEqual(["opened", "refused"]);
+      expect(forWake(db, cell).map((row) => row.kind)).toEqual(["event", "outcome"]);
+      expect(forWake(db, cell)[0]?.text).toBe(EVENT_TEXT);
+      expect(forWake(db, cell)[1]?.text).toBe(OUTCOME_REFUSED);
     }
     expect(calls).toHaveLength(1);
   });
