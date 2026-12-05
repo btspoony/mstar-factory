@@ -11,7 +11,9 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { WebSocket } from "ws";
 import {
   appendArchiveEntry,
+  appendEpisodeTransition,
   cellId,
+  claimWake,
   factoryId,
   listArchiveEntries,
   type ArchiveKind,
@@ -23,6 +25,7 @@ import { worktreePathFor } from "@mstar-factory/node/src/workspace/worktree.js";
 import { createBus, type Bus, type BusEvent } from "./bus.js";
 import type { TreeChild, TreeExit, TreeOptions } from "./dsh/process.js";
 import type { RunRequest } from "./dsh/runner.js";
+import { CREDENTIAL_SHAPES } from "./dsh/redact.js";
 import type { ProbeReport } from "./env-probe.js";
 import {
   createForemanEpisodeService,
@@ -2257,19 +2260,21 @@ describe("hub foreman timeline route", () => {
   it("answers 503 TIMELINE_UNAVAILABLE over a malformed store, without the row text", async () => {
     const { base, deps } = await startHub();
     const factory = await createFactory(base);
-    const stored = "credential sk-abcdefghijklmnopqrst leaked";
-    append(deps.db, factory, "reply", stored);
+    const sentinel = `sk-${"a".repeat(20)}`;
+    expect(CREDENTIAL_SHAPES.some((shape) => shape.test(sentinel))).toBe(true);
+    append(deps.db, factory, "reply", `credential ${sentinel} leaked`);
 
     const read = await send(base, "GET", "/foreman/timeline");
 
     expect(read.status).toBe(503);
     expect(anErrorBody(read.body)).toEqual({ code: "TIMELINE_UNAVAILABLE", details: { sequence: 1 } });
-    expect(JSON.stringify(read.body)).not.toContain(stored);
+    expect(JSON.stringify(read.body)).not.toContain(sentinel);
   });
 
   it("redacts a credential-shaped factory name and still answers 200", async () => {
     const { base } = await startHub();
     const sentinel = `sk-${"E".repeat(24)}`;
+    expect(CREDENTIAL_SHAPES.some((shape) => shape.test(sentinel))).toBe(true);
     expect((await send(base, "POST", "/factories", { name: `factory ${sentinel}` })).status).toBe(201);
 
     const read = await send(base, "GET", "/foreman/timeline");
@@ -2282,6 +2287,14 @@ describe("hub foreman timeline route", () => {
   it("leaves every foreman table unchanged across two timeline reads", async () => {
     const { base, deps } = await startHub();
     const factory = await createFactory(base);
+    claimWake(deps.db, { factoryId: factory.id, wakeId: "wake-1", snapshot: "identity v1" });
+    appendEpisodeTransition(deps.db, {
+      factoryId: factory.id,
+      wakeId: "wake-1",
+      attempt: 1,
+      transition: "opened",
+      at: AT,
+    });
     append(deps.db, factory, "event", EVENT_TEXT);
     append(deps.db, factory, "reply", "the cell is ready");
 
@@ -2301,7 +2314,10 @@ describe("hub foreman timeline route", () => {
         ]),
       );
     const before = dump();
-    expect(before["foreman_archive"], "the seeded rows are what the reads could rewrite").toHaveLength(2);
+    // Every table is populated, so "unchanged" cannot pass on empty sets.
+    for (const table of tables) {
+      expect(before[table], `${table} seeded`).not.toHaveLength(0);
+    }
 
     for (let read = 0; read < 2; read += 1) {
       const answer = await send(base, "GET", "/foreman/timeline");

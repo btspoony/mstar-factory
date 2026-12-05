@@ -217,17 +217,11 @@ pub struct TimelineSnapshot {
 
 fn timeline_result(status: u16, body: &str) -> Result<TimelineSnapshot, ShellError> {
     if status / 100 != 2 {
-        // The message carries the Hub's `error.code` when the body has one.
-        let parsed = serde_json::from_str::<serde_json::Value>(body).ok();
-        let code = parsed
-            .as_ref()
-            .and_then(|value| value.get("error"))
-            .and_then(|error| error.get("code"))
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or("unknown");
+        // The refusal is fixed: the body's `error.code` is untrusted text and
+        // never crosses IPC, not even inside a message.
         return Err(ShellError::new(
             "TIMELINE_UNAVAILABLE",
-            format!("foreman timeline unavailable: {code}"),
+            "foreman timeline unavailable",
         ));
     }
     let Ok(snapshot) = serde_json::from_str::<TimelineSnapshot>(body) else {
@@ -582,12 +576,12 @@ mod tests {
         let parsed = timeline_result(200, &snapshot.to_string()).unwrap();
         assert_eq!(serde_json::to_value(&parsed).unwrap(), snapshot);
 
-        let error = timeline_result(503, r#"{"error":{"code":"TIMELINE_UNAVAILABLE"}}"#).unwrap_err();
-        assert_eq!(error.code, "TIMELINE_UNAVAILABLE");
-        assert!(error.message.contains("TIMELINE_UNAVAILABLE"));
-        let error = timeline_result(503, "not json").unwrap_err();
-        assert_eq!(error.code, "TIMELINE_UNAVAILABLE");
-        assert!(error.message.contains("unknown"));
+        // Any non-2xx refuses with the fixed code and message, whatever the body.
+        for body in [r#"{"error":{"code":"TIMELINE_UNAVAILABLE"}}"#, "not json"] {
+            let error = timeline_result(503, body).unwrap_err();
+            assert_eq!(error.code, "TIMELINE_UNAVAILABLE");
+            assert_eq!(error.message, "foreman timeline unavailable");
+        }
 
         for body in [
             // Missing `occurred_at`.
@@ -626,6 +620,15 @@ mod tests {
         assert_eq!(error.code, "TIMELINE_UNAVAILABLE");
         let serialized = serde_json::to_string(&error).unwrap();
         assert!(!serialized.contains(secret), "the body's secret stays in Rust: {serialized}");
+        assert!(!serialized.contains(SECRET), "the bearer stays in Rust: {serialized}");
+
+        // A secret smuggled into the body's `error.code` never crosses either:
+        // the refusal is the fixed code and message, with no body interpolation.
+        let smuggled = format!(r#"{{"error":{{"code":"{secret}","message":"m"}}}}"#);
+        let error = timeline_result(503, &smuggled).unwrap_err();
+        assert_eq!(error.code, "TIMELINE_UNAVAILABLE");
+        let serialized = serde_json::to_string(&error).unwrap();
+        assert!(!serialized.contains(secret), "the body's code stays in Rust: {serialized}");
         assert!(!serialized.contains(SECRET), "the bearer stays in Rust: {serialized}");
 
         // A 200 whose malformed body carries a secret refuses the same way.
