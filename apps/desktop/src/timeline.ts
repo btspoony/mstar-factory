@@ -8,7 +8,7 @@ export interface TimelineView {
   readonly state: TimelineState;
   /** A read is in flight. */
   readonly busy: boolean;
-  /** Known once a successful read named the factory; null before that and while unavailable. */
+  /** Known once a successful read named the factory and kept by every later view; null only before the first successful read. */
   readonly factoryName: string | null;
   /** Rows on screen: the last successful read's records, or none. */
   readonly records: readonly TimelineRecord[];
@@ -82,7 +82,9 @@ export function timelineView(
   if (previous.state === "records" || previous.state === "stale-read") {
     return { ...previous, state: "stale-read", busy: false, appended: [] };
   }
-  return { state: "unavailable", busy: false, factoryName: null, records: [], appended: [] };
+  // A failed read keeps the name (and with it the recovery marker): the next
+  // successful read still announces the rows this view never showed.
+  return { state: "unavailable", busy: false, factoryName: previous.factoryName, records: [], appended: [] };
 }
 
 export function timelineTime(

@@ -165,6 +165,28 @@ describe("timelineView", () => {
     expect(view.appended).toEqual([added]);
     expect(timelineModel(view, UTC).announcements).toHaveLength(1);
   });
+
+  it("keeps the known factory name across an empty read that fails and announces the rows of its recovery", () => {
+    // The real refresh sequence: a successful empty read, a failed refresh
+    // during a Hub outage, its pending retry, then the first recorded rows.
+    const empty = timelineView(initial, ok([], "Factory A"));
+    const failedRead = timelineView(empty, failed());
+    expect(failedRead.state).toBe("unavailable");
+    expect(failedRead.records).toEqual([]);
+    expect(timelineModel(failedRead, UTC).heading).toBe("Foreman timeline — Factory A");
+
+    const pending = timelineView(failedRead, undefined);
+    expect(pending.state).toBe("loading");
+    expect(pending.busy).toBe(true);
+    expect(timelineModel(pending, UTC).heading).toBe("Foreman timeline — Factory A");
+
+    const added = record(1, "event", "cell.ready → episode opened");
+    const recovered = timelineView(pending, ok([added], "Factory A"));
+    expect(recovered.state).toBe("records");
+    expect(recovered.factoryName).toBe("Factory A");
+    expect(recovered.appended).toEqual([added]);
+    expect(timelineModel(recovered, UTC).announcements).toHaveLength(1);
+  });
 });
 
 describe("timelineModel", () => {
@@ -258,17 +280,18 @@ describe("timelineModel", () => {
   });
   const nameSentinel = `sk-${"E".repeat(24)}`;
   const replySentinel = `sk-${"a".repeat(20)}`;
-  const token = "hub-test-token";
 
   it("renders the projected records and the redacted factory name, with no secret in state", () => {
     // Both fixtures are credential-shaped by the production redactor's own judgement.
     expect(redact(nameSentinel)).not.toBe(nameSentinel);
     expect(redact(replySentinel)).not.toBe(replySentinel);
+    const sanitizedReply = redact(replySentinel);
 
-    // The route's success path: projectTimeline over clean rows, redact over the name.
+    // The route's success path: projectTimeline over the writer's sanitized
+    // rows, redact over the name.
     const projected = projectTimeline([
       entry(1, "event", "cell.ready → episode opened"),
-      entry(2, "reply", "the cell is ready"),
+      entry(2, "reply", sanitizedReply),
     ]);
     expect(projected.ok).toBe(true);
     if (!projected.ok) return;
@@ -282,10 +305,14 @@ describe("timelineModel", () => {
     const model = timelineModel(view, UTC);
     expect(model.heading).toBe("Foreman timeline — factory [redacted]");
     expect(model.rows).toHaveLength(2);
+    // The sanitized reply reaches the rendered model whole; the sentinel does not.
+    expect(model.rows[1]!.parts).toEqual([
+      { text: `foreman reply: "${sanitizedReply}"`, presentation: "text" },
+    ]);
     const surfaces = JSON.stringify([view, model]);
+    expect(surfaces).toContain(sanitizedReply);
     expect(surfaces).not.toContain(nameSentinel);
     expect(surfaces).not.toContain(replySentinel);
-    expect(surfaces).not.toContain(token);
   });
 
   it("refuses a raw credential reply the way the route does, and renders only the fixed copy", () => {
@@ -298,7 +325,10 @@ describe("timelineModel", () => {
     expect(projected).toEqual({ ok: false, reason: "malformed-store", sequence: 1 });
     const outcome: TimelineOutcome = {
       ok: false,
-      error: { code: "TIMELINE_UNAVAILABLE", message: "foreman timeline unavailable" },
+      error: {
+        code: "TIMELINE_UNAVAILABLE",
+        message: "foreman timeline unavailable: TIMELINE_UNAVAILABLE",
+      },
     };
 
     const view = timelineView(initial, outcome);
@@ -312,6 +342,5 @@ describe("timelineModel", () => {
     const surfaces = JSON.stringify([view, model]);
     expect(surfaces).not.toContain(nameSentinel);
     expect(surfaces).not.toContain(replySentinel);
-    expect(surfaces).not.toContain(token);
   });
 });

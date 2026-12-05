@@ -218,10 +218,11 @@ pub struct TimelineSnapshot {
 fn timeline_result(status: u16, body: &str) -> Result<TimelineSnapshot, ShellError> {
     if status / 100 != 2 {
         // The refusal is fixed: the body's `error.code` is untrusted text and
-        // never crosses IPC, not even inside a message.
+        // never crosses IPC, not even inside a message; the message names only
+        // the code this shell owns.
         return Err(ShellError::new(
             "TIMELINE_UNAVAILABLE",
-            "foreman timeline unavailable",
+            "foreman timeline unavailable: TIMELINE_UNAVAILABLE",
         ));
     }
     let Ok(snapshot) = serde_json::from_str::<TimelineSnapshot>(body) else {
@@ -576,11 +577,21 @@ mod tests {
         let parsed = timeline_result(200, &snapshot.to_string()).unwrap();
         assert_eq!(serde_json::to_value(&parsed).unwrap(), snapshot);
 
-        // Any non-2xx refuses with the fixed code and message, whatever the body.
-        for body in [r#"{"error":{"code":"TIMELINE_UNAVAILABLE"}}"#, "not json"] {
-            let error = timeline_result(503, body).unwrap_err();
+        // Every non-2xx answers this one code and message, byte for byte,
+        // whatever the body holds; the body is never parsed or echoed.
+        let secret = "sk-abcdefghijklmnopqrst";
+        for (status, body) in [
+            (503, r#"{"error":{"code":"TIMELINE_UNAVAILABLE"}}"#),
+            (500, r#"{"error":{"code":"INTERNAL","message":"upstream said sk-abcdefghijklmnopqrst"}}"#),
+            (502, "not json"),
+        ] {
+            let error = timeline_result(status, body).unwrap_err();
             assert_eq!(error.code, "TIMELINE_UNAVAILABLE");
-            assert_eq!(error.message, "foreman timeline unavailable");
+            assert_eq!(
+                error.message, "foreman timeline unavailable: TIMELINE_UNAVAILABLE",
+                "{body}"
+            );
+            assert!(!error.message.contains(secret), "{body}");
         }
 
         for body in [

@@ -273,6 +273,8 @@ export function createRefreshFlow(deps: RefreshFlowDeps): RefreshFlow {
   let diagnostic: string | null = null;
   /** The attachment every refresh awaits, or null when none is in flight. */
   let readiness: Promise<void> | null = null;
+  /** Timeline read generation: monotonically increasing, never reset, so only the latest read publishes. */
+  let timelineReads = 0;
 
   const paint = (): void => {
     if (!disposed) deps.showStatus(configured, ping, tokenError, lastEvent, diagnostic);
@@ -410,14 +412,19 @@ export function createRefreshFlow(deps: RefreshFlowDeps): RefreshFlow {
     }
     if (disposed) return;
     // A snapshot read: it needs only the bearer `read_hub_token` cached, so it
-    // rides every refresh and never waits for a live stream.
+    // rides every refresh and never waits for a live stream. Only the latest
+    // read may publish: an older one must neither clear `busy` nor overwrite
+    // newer records.
     if (deps.showTimeline !== undefined) {
+      const generation = ++timelineReads;
       deps.showTimeline(undefined);
       try {
         const snapshot = (await deps.invoke("read_foreman_timeline")) as TimelineSnapshot;
-        if (!disposed) deps.showTimeline({ ok: true, snapshot });
+        if (!disposed && generation === timelineReads) deps.showTimeline({ ok: true, snapshot });
       } catch (error) {
-        if (!disposed) deps.showTimeline({ ok: false, error: toShellError(error) });
+        if (!disposed && generation === timelineReads) {
+          deps.showTimeline({ ok: false, error: toShellError(error) });
+        }
       }
       if (disposed) return;
     }

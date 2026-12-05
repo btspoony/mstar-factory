@@ -19,6 +19,7 @@ import {
   type ShellError,
   type TimelineOutcome,
 } from "./status.ts";
+import { timelineView, type TimelineView } from "./timeline.ts";
 
 const shellError = (code: string, message: string): ShellError => ({ code, message });
 
@@ -248,6 +249,8 @@ describe("createRefreshFlow", () => {
     readonly showTimeline?: (outcome: TimelineOutcome | undefined) => void;
     readonly timelineGate?: Promise<void>;
     readonly timelineError?: ShellError;
+    /** Per-call timeline answer; the gate above still applies to every read. */
+    readonly timeline?: () => Promise<TimelineSnapshot>;
   }
 
   const report = (): ProbeReport => ({
@@ -350,7 +353,7 @@ describe("createRefreshFlow", () => {
           case "read_foreman_timeline":
             await options.timelineGate;
             if (options.timelineError !== undefined) throw options.timelineError;
-            return timelineSnapshot;
+            return (options.timeline ?? (async () => timelineSnapshot))();
           case "subscribe_hub_events": {
             const carrying = (args as { epoch: number }).epoch;
             epochs.push(carrying);
@@ -1035,6 +1038,72 @@ describe("createRefreshFlow", () => {
     await Promise.all([running, disposed]);
     expect(outcomes, "only the pending report painted").toEqual([undefined]);
     expect(h.commands, "the navigation stops the probe").not.toContain("probe_env");
+  });
+
+  it("publishes only the latest timeline read when refreshes overlap", async () => {
+    const snapshotA: TimelineSnapshot = { ...timelineSnapshot, factoryName: "factory-a" };
+    const snapshotB: TimelineSnapshot = {
+      factoryName: "factory-b",
+      records: [
+        ...timelineSnapshot.records,
+        {
+          sequence: 2,
+          occurred_at: "2026-12-05T09:42:00Z",
+          kind: "reply",
+          summary: 'foreman reply: "on it"',
+        },
+      ],
+    };
+    // What the webview holds: the published outcomes replayed through the real view.
+    const settle = (outcomes: readonly (TimelineOutcome | undefined)[]): TimelineView => {
+      let view: TimelineView = {
+        state: "loading",
+        busy: true,
+        factoryName: null,
+        records: [],
+        appended: [],
+      };
+      for (const outcome of outcomes) view = timelineView(view, outcome);
+      return view;
+    };
+
+    // The older read settles after the newer one published, by resolve and by reject.
+    for (const olderFails of [false, true]) {
+      const gates = [deferred<void>(), deferred<void>()];
+      const outcomes: Array<TimelineOutcome | undefined> = [];
+      let reads = 0;
+      const h = harness({
+        timeline: async () => {
+          const index = reads++;
+          await gates[index]!.promise;
+          if (index === 0 && olderFails) throw shellError("TIMELINE_UNAVAILABLE", "late refusal");
+          return index === 0 ? snapshotA : snapshotB;
+        },
+        showTimeline: (outcome) => outcomes.push(outcome),
+      });
+      const older = h.flow.refresh();
+      await h.whenCommand("read_foreman_timeline");
+      const newer = h.flow.refresh();
+      await h.whenCommand("read_foreman_timeline");
+
+      gates[1]!.resolve();
+      await newer;
+      expect(outcomes.at(-1), `older reads: ${olderFails}`).toEqual({
+        ok: true,
+        snapshot: snapshotB,
+      });
+      gates[0]!.resolve();
+      await older;
+
+      // The older settlement never reaches the view: B and its settled busy stay.
+      expect(outcomes.filter((outcome) => outcome !== undefined)).toEqual([
+        { ok: true, snapshot: snapshotB },
+      ]);
+      const view = settle(outcomes);
+      expect(view.busy).toBe(false);
+      expect(view.factoryName).toBe("factory-b");
+      expect(view.records).toEqual(snapshotB.records);
+    }
   });
 
   it("sends the timeline command no arguments and nothing back", async () => {

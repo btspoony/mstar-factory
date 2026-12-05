@@ -17,6 +17,7 @@ import {
   OUTCOME_UNSUCCESSFUL,
 } from "./foreman-episode.js";
 import { projectTimeline } from "./foreman-timeline.js";
+import { redact } from "./dsh/redact.js";
 
 const FACTORY = factoryId("factory-1");
 const AT = "2026-12-05T09:00:00.000Z";
@@ -166,6 +167,48 @@ describe("foreman timeline projection", () => {
       reason: "malformed-store",
       sequence: 1,
     });
+  });
+
+  it("refuses a timestamp whose shape is valid but whose instant is not real", async () => {
+    for (const occurredAt of [
+      "2026-02-30T09:41:00.000Z", // no 30 February
+      "2026-13-05T09:41:00.000Z", // month 13
+      "2026-12-05T25:41:00.000Z", // hour 25
+      "2025-02-29T09:41:00Z", // 29 February outside a leap year
+    ]) {
+      const db = await newDb();
+      append(db, "event", EVENT_TEXT, occurredAt);
+
+      expect(projectTimeline(listArchiveEntries(db, FACTORY)), occurredAt).toEqual({
+        ok: false,
+        reason: "malformed-store",
+        sequence: 1,
+      });
+    }
+
+    // The same shape on a real leap day still projects.
+    const db = await newDb();
+    append(db, "event", EVENT_TEXT, "2024-02-29T09:41:00Z");
+    expect(projectTimeline(listArchiveEntries(db, FACTORY)).ok).toBe(true);
+  });
+
+  it("passes a redacted reply and its summary carries the redacted value, not the sentinel", async () => {
+    const db = await newDb();
+    const sentinel = `sk-${"a".repeat(20)}`;
+    const sanitized = redact(sentinel);
+    // The fixture is credential-shaped rather than an already-sanitized literal.
+    expect(sanitized).not.toBe(sentinel);
+    append(db, "reply", sanitized);
+
+    const projected = projectTimeline(listArchiveEntries(db, FACTORY));
+
+    expect(projected).toEqual({
+      ok: true,
+      records: [
+        { sequence: 1, occurred_at: AT, kind: "reply", summary: `foreman reply: "${sanitized}"` },
+      ],
+    });
+    expect(JSON.stringify(projected)).not.toContain(sentinel);
   });
 
   it("names the first refusing row by sequence alone", async () => {
