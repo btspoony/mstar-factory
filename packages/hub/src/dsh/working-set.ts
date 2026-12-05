@@ -13,11 +13,12 @@ export const FOREMAN_STANDING = [
 /** Limit of the composed first input, measured on its JSON string payload (the two quotes included), in UTF-8 bytes. */
 export const WORKING_SET_LIMIT_BYTES = 128 * 1024;
 
-/**
- * The resident projection's hard ceiling: the growth bound plus the reserved margin a fresh episode
- * may admit. Kept beside `EPISODE_BOUNDS`; the two move together.
- */
-export const EPISODE_WORKING_SET_LIMIT_BYTES = 524_288 + 32_768;
+/** The growth bound seeds, owned here: the seal threshold and the hard admission ceiling are one arithmetic. */
+export const EPISODE_GROWTH_BOUND_BYTES = 524_288;
+export const EPISODE_RESERVED_MARGIN_BYTES = 32_768;
+
+/** The resident projection's hard ceiling: the growth bound plus the reserved margin a fresh episode may admit. */
+export const EPISODE_WORKING_SET_LIMIT_BYTES = EPISODE_GROWTH_BOUND_BYTES + EPISODE_RESERVED_MARGIN_BYTES;
 
 export interface WorkingSetInput {
   /** The Identity snapshot's standing text. */

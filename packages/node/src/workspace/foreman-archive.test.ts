@@ -13,7 +13,9 @@ import {
   findHumanTurn,
   listArchiveEntries,
   listArchiveTail,
+  listEpisodeEntries,
   listOpenEpisodes,
+  listRecordedFactories,
   migrateForemanArchive,
   openEpisode,
   recordEpisodeProcess,
@@ -234,6 +236,20 @@ describe("foreman archive read", () => {
       text: "entry 1",
     });
   });
+
+  it("listEpisodeEntries returns one episode's rows in sequence order", async () => {
+    const db = await newDb();
+
+    appendArchiveEntry(db, { ...entryFor("factory-a", 1), wakeId: "episode-1" });
+    appendArchiveEntry(db, { ...entryFor("factory-a", 2), wakeId: "episode-2" });
+    appendArchiveEntry(db, { ...entryFor("factory-a", 3), wakeId: "episode-1" });
+    appendArchiveEntry(db, { ...entryFor("factory-b", 1), wakeId: "episode-1" });
+
+    const listed = listEpisodeEntries(db, factoryId("factory-a"), "episode-1");
+
+    expect(listed.map((entry) => entry.text)).toEqual(["entry 1", "entry 3"]);
+    expect(listEpisodeEntries(db, factoryId("factory-a"), "episode-9")).toEqual([]);
+  });
 });
 
 function claimFor(factory: string, wakeId: string, snapshot = "snap-1") {
@@ -343,6 +359,25 @@ describe("foreman episode transitions", () => {
     expect(append(1)).toEqual([1, 2, 3]);
     expect(append(2)).toEqual([1, 2, 3]);
     expect(append(1)).toEqual([4, 5, 6]);
+  });
+
+  it("listRecordedFactories lists each factory with a transition row once, in id order", async () => {
+    const db = await newDb();
+    const append = (factory: string, wakeId: string): void => {
+      appendEpisodeTransition(db, {
+        factoryId: factoryId(factory),
+        wakeId,
+        attempt: 0,
+        transition: "opened",
+        at: at(1),
+      });
+    };
+
+    append("factory-b", "wake-1");
+    append("factory-a", "wake-1");
+    append("factory-a", "wake-2");
+
+    expect(listRecordedFactories(db)).toEqual([factoryId("factory-a"), factoryId("factory-b")]);
   });
 });
 
@@ -653,6 +688,7 @@ describe("foreman human turn claim", () => {
       turnId: "turn-1",
       episodeId: "episode-1",
       humanSequence: 1,
+      ordinal: 1,
       claimedAt: at(1),
     });
     expect(duplicate).toEqual({ outcome: "duplicate", claim: first.claim });
@@ -677,6 +713,8 @@ describe("foreman human turn claim", () => {
     const second = claimHumanTurn(db, human("turn-2", "episode-1", "two", 2));
 
     expect(second.claim.humanSequence).toBe(2);
+    expect(second.claim.ordinal).toBe(2);
+    expect(claimHumanTurn(db, human("turn-2", "episode-1", "two", 2)).claim.ordinal).toBe(2);
     expect(
       db.connection
         .prepare("SELECT attempt FROM foreman_archive WHERE kind = 'human' ORDER BY sequence")

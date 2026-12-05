@@ -300,7 +300,7 @@ A row whose `occurred_at` is not an ISO 8601 timestamp with an explicit offset i
 
 ## Non-goals
 
-- The hotline route and UI, event-wake deferral (C1), degraded continuation and the controlled-tool carrier.
+- The hotline route and UI, degraded continuation and the controlled-tool carrier.
 - MCP/ten-tool carrier, deterministic fallback, write-ahead offloading and images.
 - Automatic credential-rejection recovery, distribution, and live provider/account/browser/device/signing/updater validation.
 - Composition of earlier reply and outcome history into a Working Set: replay ends at the episode's own opening `event` row.
