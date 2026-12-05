@@ -3,8 +3,11 @@ import { redact } from "./dsh/redact.ts";
 import {
   EVENT_TEXT,
   OUTCOME_REFUSED,
+  OUTCOME_ROTATED,
   OUTCOME_SEALED,
+  OUTCOME_TURN_ABORTED,
   OUTCOME_UNSUCCESSFUL,
+  SEAL_REASONS,
 } from "./foreman-episode.ts";
 
 /** The presentation contract's record: exactly these four fields cross the wire. */
@@ -48,7 +51,13 @@ function monthDays(year: number, month: number): number | undefined {
   return MONTH_DAYS[month - 1];
 }
 
-const OUTCOMES: readonly string[] = [OUTCOME_SEALED, OUTCOME_REFUSED, OUTCOME_UNSUCCESSFUL];
+const OUTCOMES: readonly string[] = [
+  OUTCOME_SEALED,
+  OUTCOME_REFUSED,
+  OUTCOME_UNSUCCESSFUL,
+  OUTCOME_TURN_ABORTED,
+  ...SEAL_REASONS.map((reason) => OUTCOME_ROTATED[reason]),
+];
 
 /** Maps one factory's Archive rows, in ascending `sequence`, to timeline records; never rewrites a row. */
 export function projectTimeline(entries: readonly ArchiveEntry[]): TimelineProjection {
@@ -76,6 +85,8 @@ function summarize(entry: ArchiveEntry): string | undefined {
       // The stored text is already what the writer saw; a credential shape here means the row
       // predates the redaction boundary or bypassed it, so the read refuses rather than echoes it.
       return redact(entry.text) === entry.text ? `foreman reply: "${entry.text}"` : undefined;
+    case "human":
+      return redact(entry.text) === entry.text ? `you wrote: "${entry.text}"` : undefined;
     case "outcome":
       return OUTCOMES.includes(entry.text) ? entry.text : undefined;
   }

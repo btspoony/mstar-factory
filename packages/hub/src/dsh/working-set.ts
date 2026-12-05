@@ -13,6 +13,12 @@ export const FOREMAN_STANDING = [
 /** Limit of the composed first input, measured on its JSON string payload (the two quotes included), in UTF-8 bytes. */
 export const WORKING_SET_LIMIT_BYTES = 128 * 1024;
 
+/**
+ * The resident projection's hard ceiling: the growth bound plus the reserved margin a fresh episode
+ * may admit. Kept beside `EPISODE_BOUNDS`; the two move together.
+ */
+export const EPISODE_WORKING_SET_LIMIT_BYTES = 524_288 + 32_768;
+
 export interface WorkingSetInput {
   /** The Identity snapshot's standing text. */
   readonly standing: string;
@@ -57,4 +63,52 @@ export function measureWorkingSet(input: WorkingSetInput): WorkingSetMeasure {
     return { ok: false, refusal: "over-bound", bytes, limit: WORKING_SET_LIMIT_BYTES };
   }
   return { ok: true, firstInput, bytes };
+}
+
+export interface EpisodeWorkingSetInput {
+  readonly standing: string;
+  /** Tail rows already selected under the byte budget, oldest first. */
+  readonly tail: readonly { readonly sequence: number; readonly kind: ArchiveKind; readonly text: string }[];
+  /** Text admitted so far in this episode, in order. */
+  readonly admitted: readonly string[];
+  readonly candidate: string;
+}
+
+export type EpisodeWorkingSetMeasure =
+  | { readonly ok: true; readonly baseline: string; readonly bytes: number }
+  | { readonly ok: false; readonly refusal: "unmeasurable"; readonly reason: UnmeasurableReason }
+  | { readonly ok: false; readonly refusal: "over-bound"; readonly bytes: number; readonly limit: number };
+
+/** `standing` + `STANDING_END` + the tail lines, each prefixed with its `sequence` and `kind`. */
+export function composeEpisodeBaseline(input: Pick<EpisodeWorkingSetInput, "standing" | "tail">): string {
+  const lines = input.tail.map((row) => {
+    const prefix = `timeline ${row.sequence} ${row.kind}: `;
+    return prefix + row.text.replaceAll("\n", "\n" + prefix);
+  });
+  return input.standing + STANDING_END + lines.join("\n");
+}
+
+/** Measures the would-be-resent projection: baseline, admitted text and the candidate, JSON-serialized, in UTF-8 bytes. Reads no counter. */
+export function measureEpisodeWorkingSet(input: EpisodeWorkingSetInput): EpisodeWorkingSetMeasure {
+  if (typeof input.standing !== "string" || input.standing.length === 0) {
+    return { ok: false, refusal: "unmeasurable", reason: "malformed-snapshot" };
+  }
+  const baseline = composeEpisodeBaseline(input);
+  const callerText = [
+    input.standing,
+    ...input.tail.map((row) => row.text),
+    ...input.admitted,
+    input.candidate,
+  ].join("\n");
+  if (markerCollisions(callerText).length > 0) {
+    return { ok: false, refusal: "unmeasurable", reason: "marker-collision" };
+  }
+  const bytes = Buffer.byteLength(
+    JSON.stringify({ baseline, admitted: input.admitted, candidate: input.candidate }),
+    "utf8",
+  );
+  if (bytes > EPISODE_WORKING_SET_LIMIT_BYTES) {
+    return { ok: false, refusal: "over-bound", bytes, limit: EPISODE_WORKING_SET_LIMIT_BYTES };
+  }
+  return { ok: true, baseline, bytes };
 }

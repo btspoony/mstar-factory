@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { err, ok, type CellId, type FactoryId, type Result } from "../domain/index.ts";
 import { FACTORY_REGISTRY_SCHEMA, migrateFactoryRegistry } from "./factory-registry.ts";
-import { FOREMAN_ARCHIVE_SCHEMA } from "./foreman-archive.ts";
+import { FOREMAN_ARCHIVE_SCHEMA, migrateForemanArchive } from "./foreman-archive.ts";
 
 /** Opaque handle over the `hub-state.sqlite` file; the Hub is its only writer. */
 export interface LeaseDb {
@@ -153,6 +153,13 @@ export function openLeaseDb(stateDir: string): LeaseDb {
     throw cause;
   }
   connection.exec(FOREMAN_ARCHIVE_SCHEMA);
+  try {
+    // After the create: a pre-`human` Archive exists already, so the create was a no-op.
+    migrateForemanArchive(db);
+  } catch (cause) {
+    connection.close();
+    throw cause;
+  }
   return db;
 }
 

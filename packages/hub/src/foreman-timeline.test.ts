@@ -13,8 +13,11 @@ import {
 import {
   EVENT_TEXT,
   OUTCOME_REFUSED,
+  OUTCOME_ROTATED,
   OUTCOME_SEALED,
+  OUTCOME_TURN_ABORTED,
   OUTCOME_UNSUCCESSFUL,
+  SEAL_REASONS,
 } from "./foreman-episode.js";
 import { projectTimeline } from "./foreman-timeline.js";
 import { redact } from "./dsh/redact.js";
@@ -84,6 +87,36 @@ describe("foreman timeline projection", () => {
       OUTCOME_REFUSED,
       OUTCOME_UNSUCCESSFUL,
     ]);
+  });
+
+  it("wraps a human row in the human copy", async () => {
+    const db = await newDb();
+    append(db, "human", "please check the cell");
+
+    expect(projectTimeline(listArchiveEntries(db, FACTORY))).toEqual({
+      ok: true,
+      records: [
+        {
+          sequence: 1,
+          occurred_at: AT,
+          kind: "human",
+          summary: 'you wrote: "please check the cell"',
+        },
+      ],
+    });
+  });
+
+  it("passes the aborted-turn and rotation outcome copies", async () => {
+    const db = await newDb();
+    const copies = [
+      OUTCOME_TURN_ABORTED,
+      ...SEAL_REASONS.map((reason) => OUTCOME_ROTATED[reason]),
+    ];
+    for (const text of copies) append(db, "outcome", text);
+
+    const projected = projectTimeline(listArchiveEntries(db, FACTORY));
+
+    expect(projected.ok && projected.records.map((entry) => entry.summary)).toEqual(copies);
   });
 
   it("carries sequence and occurred_at unchanged", async () => {
@@ -156,6 +189,17 @@ describe("foreman timeline projection", () => {
       reason: "malformed-store",
       sequence: 1,
     });
+  });
+
+  it("refuses a human row that still carries a credential shape", async () => {
+    const db = await newDb();
+    const sentinel = `sk-${"b".repeat(20)}`;
+    append(db, "human", sentinel);
+
+    const projected = projectTimeline(listArchiveEntries(db, FACTORY));
+
+    expect(projected).toEqual({ ok: false, reason: "malformed-store", sequence: 1 });
+    expect(JSON.stringify(projected)).not.toContain(sentinel);
   });
 
   it("refuses a row whose timestamp has no explicit offset", async () => {
