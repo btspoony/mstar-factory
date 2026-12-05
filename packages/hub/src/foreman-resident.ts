@@ -28,7 +28,12 @@ import {
   type EpisodeWorkingSetMeasure,
 } from "./dsh/working-set.ts";
 import type { ChildLease, ChildLeaseHold } from "./foreman-child-lease.ts";
-import { OUTCOME_ROTATED, OUTCOME_TURN_ABORTED, type SealReason } from "./foreman-episode.ts";
+import {
+  OUTCOME_ROTATED,
+  OUTCOME_TURN_ABORTED,
+  OUTCOME_UNSUCCESSFUL,
+  type SealReason,
+} from "./foreman-episode.ts";
 
 /** Seeds, each an inference until the implementing phase's measurement record says otherwise. */
 export const EPISODE_BOUNDS = {
@@ -129,30 +134,126 @@ function deferred(): { readonly promise: Promise<void>; readonly resolve: () => 
   return { promise, resolve };
 }
 
-/** Builds the holder and runs restart accounting once, before the first `submit`. */
-export function createResidentEpisode(deps: ResidentDeps): ResidentEpisode {
-  const { db, factoryId, lease, open, assert, now = Date.now, onAlarm } = deps;
-
-  let episode: ResidentState | null = null;
-  let inFlight = false;
-  let stopping = false;
-  let pendingSeal: SealReason | null = null;
-  let turn: TurnHandle | null = null;
-  let turnAbort: AbortController | null = null;
-  let humanSequence: number | null = null;
-  let reclaiming: Promise<void> | null = null;
-  let unavailableAlarmed = false;
-  let openCount = 0;
-
-  const timestamp = (): string => new Date(now()).toISOString();
-
-  const alarm = (reason: string): void => {
+/** Runs an observer without letting it change the episode's outcome. */
+function safeAlarm(onAlarm?: (reason: string) => void): (reason: string) => void {
+  return (reason) => {
     try {
       onAlarm?.(reason);
     } catch {
       // An observer never changes the episode's outcome.
     }
   };
+}
+
+/**
+ * Settles every episode a previous Hub left open: closes it, writes one aborted row for each turn
+ * that was never answered, and latches the lease when the tree cannot be proven gone. A settlement
+ * already recorded is re-read, never rewritten, so repeated recovery is idempotent.
+ */
+export function settleOrphanedEpisodes(
+  db: LeaseDb,
+  factoryId: FactoryId,
+  lease: ChildLease,
+  now: () => number = Date.now,
+  onAlarm?: (reason: string) => void,
+): void {
+  const at = new Date(now()).toISOString();
+  const alarm = safeAlarm(onAlarm);
+  for (const orphan of listOpenEpisodes(db, factoryId)) {
+    const state: TreeState = orphan.pgid === null ? "gone" : treeState(orphan.pgid);
+    const entries = listArchiveEntries(db, factoryId).filter((row) => row.wakeId === orphan.episodeId);
+    // Attempt 0's outcome row is the settlement marker: only new proof is written for it.
+    if (entries.some((row) => row.kind === "outcome" && row.attempt === 0)) {
+      if (state === "gone") {
+        appendEpisodeTransition(db, {
+          factoryId,
+          wakeId: orphan.episodeId,
+          attempt: 0,
+          transition: "reclaimed",
+          at,
+        });
+      } else {
+        lease.latch();
+      }
+      continue;
+    }
+    const unsettled: number[] = [];
+    let ordinal = 0;
+    let open = 0;
+    for (const entry of entries) {
+      if (entry.kind === "human") {
+        ordinal += 1;
+        if (open !== 0) unsettled.push(open);
+        open = ordinal;
+      } else if (entry.kind === "reply" || (entry.kind === "outcome" && entry.text === OUTCOME_TURN_ABORTED)) {
+        // A reply settled its turn; so did the aborted row a refused prompt already wrote.
+        open = 0;
+      }
+    }
+    if (open !== 0) unsettled.push(open);
+    for (const attempt of unsettled) {
+      appendArchiveEntry(db, {
+        factoryId,
+        wakeId: orphan.episodeId,
+        attempt,
+        kind: "outcome",
+        occurredAt: at,
+        text: OUTCOME_TURN_ABORTED,
+      });
+    }
+    appendEpisodeTransition(db, {
+      factoryId,
+      wakeId: orphan.episodeId,
+      attempt: 0,
+      transition: "sealed",
+      at,
+    });
+    if (state === "gone") {
+      appendEpisodeTransition(db, {
+        factoryId,
+        wakeId: orphan.episodeId,
+        attempt: 0,
+        transition: "reclaimed",
+        at,
+      });
+    }
+    appendArchiveEntry(db, {
+      factoryId,
+      wakeId: orphan.episodeId,
+      attempt: 0,
+      kind: "outcome",
+      occurredAt: at,
+      // The rotation copy claims a reclaimed child; an unproven tree gets the failure copy.
+      text: state === "gone" ? OUTCOME_ROTATED.restart : OUTCOME_UNSUCCESSFUL,
+    });
+    if (state !== "gone") {
+      // The tree is still there: no later holder may start a second child, whoever holds the slot.
+      lease.latch();
+      alarm(`restart reclaim unproven: ${state}`);
+    }
+  }
+}
+
+/** Builds the holder and settles restart accounting once, before the first `submit`. */
+export function createResidentEpisode(deps: ResidentDeps): ResidentEpisode {
+  const { db, factoryId, lease, open, assert, now = Date.now, onAlarm } = deps;
+
+  let episode: ResidentState | null = null;
+  let inFlight = false;
+  let admitting = false;
+  let stopping = false;
+  let pendingSeal: SealReason | null = null;
+  let turn: TurnHandle | null = null;
+  let turnAbort: AbortController | null = null;
+  let humanSequence: number | null = null;
+  let reclaiming: Promise<void> | null = null;
+  let idleTimer: NodeJS.Timeout | null = null;
+  let unavailableAlarmed = false;
+  let openCount = 0;
+
+  const timestamp = (): string => new Date(now()).toISOString();
+
+  const alarm = safeAlarm(onAlarm);
 
   const refuse = (reason: TurnRefusal): TurnAdmission => ({ status: "refused", reason });
 
@@ -184,54 +285,77 @@ export function createResidentEpisode(deps: ResidentDeps): ResidentEpisode {
     });
   };
 
+  const clearIdle = (): void => {
+    if (idleTimer === null) return;
+    clearTimeout(idleTimer);
+    idleTimer = null;
+  };
+
   const ensureReclaim = (reason: SealReason, proof: TreeState | null = null): Promise<void> => {
     if (reclaiming !== null) return reclaiming;
     const current = episode;
     if (current === null) return Promise.resolve();
-    reclaiming = (async () => {
+    clearIdle();
+    // Install the in-progress promise before the work starts: a reclaim with a proof can finish
+    // synchronously, and a resolved promise must never stay installed past its own completion.
+    let settle!: () => void;
+    let fail!: (cause: unknown) => void;
+    const gate = new Promise<void>((resolve, reject) => {
+      settle = resolve;
+      fail = reject;
+    });
+    reclaiming = gate;
+    void (async () => {
       let state: TreeState = proof ?? "gone";
-      if (proof === null && current.session !== null) {
-        try {
-          state = await current.session.close();
-        } catch {
-          state = "unverified";
+      try {
+        if (proof === null && current.session !== null) {
+          try {
+            state = await current.session.close();
+          } catch {
+            state = "unverified";
+          }
         }
-      }
-      const at = timestamp();
-      appendEpisodeTransition(db, {
-        factoryId,
-        wakeId: current.episodeId,
-        attempt: 0,
-        transition: "sealed",
-        at,
-      });
-      if (state === "gone") {
+        const at = timestamp();
         appendEpisodeTransition(db, {
           factoryId,
           wakeId: current.episodeId,
           attempt: 0,
-          transition: "reclaimed",
+          transition: "sealed",
           at,
         });
-      }
-      appendArchiveEntry(db, {
-        factoryId,
-        wakeId: current.episodeId,
-        attempt: 0,
-        kind: "outcome",
-        occurredAt: at,
-        text: OUTCOME_ROTATED[reason],
-      });
-      current.hold.release(state);
-      episode = null;
-      pendingSeal = null;
-      reclaiming = null;
-      if (state !== "gone" && !current.alarmed) {
-        current.alarmed = true;
-        alarm(`resident reclaim unproven: ${state}`);
+        if (state === "gone") {
+          appendEpisodeTransition(db, {
+            factoryId,
+            wakeId: current.episodeId,
+            attempt: 0,
+            transition: "reclaimed",
+            at,
+          });
+        }
+        appendArchiveEntry(db, {
+          factoryId,
+          wakeId: current.episodeId,
+          attempt: 0,
+          kind: "outcome",
+          occurredAt: at,
+          // The rotation copy claims a reclaimed child; an unproven tree gets the failure copy.
+          text: state === "gone" ? OUTCOME_ROTATED[reason] : OUTCOME_UNSUCCESSFUL,
+        });
+        if (state !== "gone" && !current.alarmed) {
+          current.alarmed = true;
+          alarm(`resident reclaim unproven: ${state}`);
+        }
+      } catch (cause) {
+        fail(cause);
+      } finally {
+        current.hold.release(state);
+        episode = null;
+        pendingSeal = null;
+        reclaiming = null;
+        settle();
       }
     })();
-    return reclaiming;
+    return gate;
   };
 
   const seal = async (reason: SealReason): Promise<void> => {
@@ -239,6 +363,18 @@ export function createResidentEpisode(deps: ResidentDeps): ResidentEpisode {
     pendingSeal = reason;
     if (inFlight && turn !== null) await turn.done;
     await ensureReclaim(pendingSeal ?? reason);
+  };
+
+  const armIdle = (): void => {
+    clearIdle();
+    if (stopping || episode === null) return;
+    const timer = setTimeout(() => {
+      idleTimer = null;
+      if (stopping || episode === null || admitting || inFlight) return;
+      void seal("idle-bound").catch(() => alarm("resident idle seal failed"));
+    }, EPISODE_BOUNDS.idleBoundMs);
+    timer.unref?.();
+    idleTimer = timer;
   };
 
   const endTurn = (settle: TurnHandle): void => {
@@ -323,100 +459,50 @@ export function createResidentEpisode(deps: ResidentDeps): ResidentEpisode {
       const after = measure(state.tail, state.admitted, "");
       if (after.ok) state.projectedBytes = after.bytes;
       endTurn(handle);
+      armIdle();
       return;
     }
 
-    const code = outcome.ok ? "INCOMPLETE" : outcome.code;
-    if (code === "PROMPT_REFUSED" && pendingSeal === null) {
-      // A refused prompt leaves the session for the close ladder; the episode stays open.
-      writeAborted(state, handle.ordinal, timestamp());
-      endTurn(handle);
-      return;
-    }
+    // Any non-completed turn leaves a session the driver no longer trusts (a refusal reclaims its
+    // tree): the proof comes from the reclaim ladder and the episode never reuses the session.
     await failTurn(state, handle, session, pendingSeal ?? "turn-failed", timestamp());
   };
 
   // Restart accounting: an episode whose process outlived the Hub is closed, never adopted.
-  for (const orphan of listOpenEpisodes(db, factoryId)) {
-    const state: TreeState = orphan.pgid === null ? "gone" : treeState(orphan.pgid);
-    const entries = listArchiveEntries(db, factoryId).filter((row) => row.wakeId === orphan.episodeId);
-    const unsettled: number[] = [];
-    let ordinal = 0;
-    let open = 0;
-    for (const entry of entries) {
-      if (entry.kind === "human") {
-        ordinal += 1;
-        if (open !== 0) unsettled.push(open);
-        open = ordinal;
-      } else if (entry.kind === "reply") {
-        open = 0;
-      }
-    }
-    if (open !== 0) unsettled.push(open);
-    const at = timestamp();
-    for (const attempt of unsettled) {
-      appendArchiveEntry(db, {
-        factoryId,
-        wakeId: orphan.episodeId,
-        attempt,
-        kind: "outcome",
-        occurredAt: at,
-        text: OUTCOME_TURN_ABORTED,
-      });
-    }
-    appendEpisodeTransition(db, {
-      factoryId,
-      wakeId: orphan.episodeId,
-      attempt: 0,
-      transition: "sealed",
-      at,
-    });
-    if (state === "gone") {
-      appendEpisodeTransition(db, {
-        factoryId,
-        wakeId: orphan.episodeId,
-        attempt: 0,
-        transition: "reclaimed",
-        at,
-      });
-    }
-    appendArchiveEntry(db, {
-      factoryId,
-      wakeId: orphan.episodeId,
-      attempt: 0,
-      kind: "outcome",
-      occurredAt: at,
-      text: OUTCOME_ROTATED.restart,
-    });
-    if (state !== "gone") {
-      // The tree is still there: no later holder may start a second child.
-      lease.tryAcquire()?.release(state);
-      alarm(`restart reclaim unproven: ${state}`);
-    }
-  }
+  settleOrphanedEpisodes(db, factoryId, lease, now, alarm);
 
-  const submit = async (input: { readonly turnId: string; readonly text: string }): Promise<TurnAdmission> => {
-    if (stopping) return refuse("hub-stopping");
-    if (lease.latched) return refuse("latched");
-    if (inFlight) return { status: "busy" };
-
+  const admit = async (input: { readonly turnId: string; readonly text: string }): Promise<TurnAdmission> => {
     // The measure reads the turn as delivered; a marker collision is refused, never rewritten into a pass.
     const candidate = input.text;
     let tail = episode?.tail ?? freshTail();
     let measurement = measure(tail, episode?.admitted ?? [], candidate);
-    if (!measurement.ok) return refuse(measurement.refusal);
+    // An overflow on an open episode's projection is a rotation, not a refusal: only a candidate
+    // that also overflows a fresh baseline is over-bound.
+    if (!measurement.ok && measurement.refusal === "unmeasurable") return refuse(measurement.refusal);
+    if (!measurement.ok && episode === null) return refuse(measurement.refusal);
 
-    if (episode === null && !assert()) {
+    const ensureSdk = (): boolean => {
+      if (assert()) return true;
       if (!unavailableAlarmed) {
         unavailableAlarmed = true;
         alarm("sdk-unavailable");
       }
-      return refuse("sdk-unavailable");
-    }
+      return false;
+    };
+
+    if (episode === null && !ensureSdk()) return refuse("sdk-unavailable");
 
     const existing = findHumanTurn(db, { factoryId, turnId: input.turnId });
     if (existing !== undefined) {
       return { status: "duplicate", turnId: input.turnId, humanSequence: existing.humanSequence };
+    }
+
+    if (!measurement.ok) {
+      await seal("growth-bound");
+      tail = freshTail();
+      measurement = measure(tail, [], candidate);
+      if (!measurement.ok) return refuse(measurement.refusal);
+      if (!ensureSdk()) return refuse("sdk-unavailable");
     }
 
     if (episode !== null) {
@@ -489,6 +575,7 @@ export function createResidentEpisode(deps: ResidentDeps): ResidentEpisode {
       done: handle.promise,
       settle: handle.resolve,
     };
+    clearIdle();
     inFlight = true;
     turn = turnHandle;
     humanSequence = claimed.claim.humanSequence;
@@ -505,7 +592,8 @@ export function createResidentEpisode(deps: ResidentDeps): ResidentEpisode {
         writeAborted(current, turnHandle.ordinal, timestamp());
         endTurn(turnHandle);
         await ensureReclaim(reason, opened.reclaim.treeState ?? "gone");
-        return refuse("sdk-unavailable");
+        // The claim is spent: the caller owns an admitted turn whose failure is durable.
+        return { status: "admitted", turnId: input.turnId, humanSequence: claimed.claim.humanSequence };
       }
       current.session = opened.session;
       first = true;
@@ -513,6 +601,21 @@ export function createResidentEpisode(deps: ResidentDeps): ResidentEpisode {
 
     void runTurn(current, turnHandle, current.session, text, input.turnId, controller, first);
     return { status: "admitted", turnId: input.turnId, humanSequence: claimed.claim.humanSequence };
+  };
+
+  const submit = async (input: { readonly turnId: string; readonly text: string }): Promise<TurnAdmission> => {
+    if (stopping) return refuse("hub-stopping");
+    if (lease.latched) return refuse("latched");
+    // One admission at a time: a lease wait or a rotation is part of the admission, so a second turn
+    // answers busy instead of opening a second episode or spending an extra row. A reclaim already
+    // in progress owns the closing session; no turn may claim it.
+    if (admitting || inFlight || reclaiming !== null) return { status: "busy" };
+    admitting = true;
+    try {
+      return await admit(input);
+    } finally {
+      admitting = false;
+    }
   };
 
   return {

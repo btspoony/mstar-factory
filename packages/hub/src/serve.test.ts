@@ -1525,9 +1525,9 @@ describe("hub episode wiring", () => {
       const factory = factoryId("factory-1");
       const result = await hub.episodes!.turn!({ factoryId: factory, turnId: "turn-1", text: "hello" });
 
-      // The runtime file does not exist, so the SDK open fails after the claim: the turn is refused
-      // and the episode is closed with its aborted row, never left open.
-      expect(result).toEqual({ status: "refused", reason: "sdk-unavailable" });
+      // The runtime file does not exist, so the SDK open fails after the claim. The claim is
+      // admission: the turn is admitted and its failure is durable, never reported as a refusal.
+      expect(result).toEqual({ status: "admitted", turnId: "turn-1", humanSequence: 1 });
       const rows = hub.db.connection
         .prepare("SELECT kind, text FROM foreman_archive WHERE factory_id = ? ORDER BY sequence")
         .all(factory) as unknown as { readonly kind: string; readonly text: string }[];

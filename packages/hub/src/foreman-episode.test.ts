@@ -2,16 +2,21 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
+import { spawn, type ChildProcess } from "node:child_process";
 import {
   appendArchiveEntry,
   cellId,
+  claimHumanTurn,
   factoryId,
   listArchiveEntries,
+  openEpisode,
   openLeaseDb,
+  recordEpisodeProcess,
   type LeaseDb,
 } from "@mstar-factory/node";
 import { CREDENTIAL_SHAPES } from "./dsh/redact.ts";
 import type { DshRunner, RunOutcome, RunRequest } from "./dsh/runner.ts";
+import { FOREMAN_STANDING } from "./dsh/working-set.ts";
 import { createChildLease, type ChildLease, type ChildLeaseHold } from "./foreman-child-lease.ts";
 import {
   createForemanEpisodeService,
@@ -19,13 +24,15 @@ import {
   EVENT_TEXT,
   OUTCOME_REFUSED,
   OUTCOME_SEALED,
+  OUTCOME_TURN_ABORTED,
   OUTCOME_UNSUCCESSFUL,
   type ForemanEpisodeEvent,
   type ForemanEpisodeService,
   type WakeInput,
   type WakeResult,
 } from "./foreman-episode.ts";
-import type { ResidentEpisode } from "./foreman-resident.ts";
+import { createResidentEpisode, type ResidentEpisode } from "./foreman-resident.ts";
+import type { SdkSession } from "./dsh/sdk-runner.ts";
 
 const FACTORY = factoryId("factory-1");
 const NOW = Date.parse("2026-12-05T00:00:00.000Z");
@@ -33,6 +40,7 @@ const HEADLESS_ARGS = ["--profile", "headless", "--json", "-"] as const;
 
 const dirs: string[] = [];
 const dbs: LeaseDb[] = [];
+const children: ChildProcess[] = [];
 
 function newDir(): Promise<string> {
   return mkdtemp(join(tmpdir(), "mstar-episode-")).then((dir) => {
@@ -48,6 +56,14 @@ function open(dir: string): LeaseDb {
 }
 
 afterEach(async () => {
+  for (const child of children.splice(0)) {
+    if (child.pid === undefined) continue;
+    try {
+      process.kill(-child.pid, "SIGKILL");
+    } catch {
+      // Already gone.
+    }
+  }
   for (const db of dbs.splice(0)) db.close();
   await Promise.all(dirs.splice(0).map((dir) => rm(dir, { recursive: true, force: true })));
 });
@@ -688,6 +704,7 @@ describe("foreman episode service", () => {
       get latched() {
         return lease.latched;
       },
+      latch: () => lease.latch(),
       stop: () => lease.stop(),
     };
     const { runner, calls } = recorder();
@@ -749,6 +766,108 @@ describe("foreman episode service", () => {
     expect(lease.latched).toBe(true);
     expect(calls).toHaveLength(0);
     expect(transitions(db, "cell-1")).toEqual(["opened", "refused"]);
+  });
+
+  it("settles and latches an orphaned resident tree before a wake can launch", async () => {
+    const db = open(await newDir());
+    const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], {
+      detached: true,
+      stdio: "ignore",
+    });
+    children.push(child);
+    expect(child.pid).toBeGreaterThan(0);
+    const episodeId = "resident:0:1";
+    openEpisode(db, {
+      factoryId: FACTORY,
+      episodeId,
+      snapshot: JSON.stringify({ standing: FOREMAN_STANDING }),
+    });
+    recordEpisodeProcess(db, { factoryId: FACTORY, episodeId, pgid: child.pid! });
+    claimHumanTurn(db, {
+      factoryId: FACTORY,
+      turnId: "turn-1",
+      episodeId,
+      occurredAt: new Date(NOW).toISOString(),
+      text: "unsettled",
+    });
+    const lease = createChildLease();
+    const { runner, calls } = recorder();
+    const episodes = service(db, runner, [], lease);
+
+    const result = await episodes.wake(input());
+
+    expect(result).toEqual({ status: "unsuccessful", reason: "child-unreclaimed" });
+    expect(calls).toHaveLength(0);
+    expect(lease.latched).toBe(true);
+    const orphan = db.connection
+      .prepare(
+        "SELECT transition FROM foreman_episode_transitions WHERE factory_id = ? AND wake_id = ? AND attempt = 0 ORDER BY step",
+      )
+      .all(FACTORY, episodeId) as unknown as { readonly transition: string }[];
+    expect(orphan.map((row) => row.transition)).toEqual(["opened", "sealed"]);
+    const outcomes = listArchiveEntries(db, FACTORY)
+      .filter((row) => row.wakeId === episodeId && row.kind === "outcome")
+      .map((row) => row.text);
+    expect(outcomes).toEqual([OUTCOME_TURN_ABORTED, OUTCOME_UNSUCCESSFUL]);
+  });
+
+  it("does not settle the resident episode the service holds before a wake", async () => {
+    const db = open(await newDir());
+    const lease = createChildLease();
+    const session: SdkSession = {
+      pgid: 2_000_321,
+      prompt: () =>
+        Promise.resolve({
+          ok: true,
+          result: { endKind: "completed", finalSeen: true, text: "ok", usage: [], rpc: "result" },
+        }),
+      close: () => Promise.resolve("gone"),
+      kill: () => Promise.resolve("gone"),
+    };
+    let target: ResidentEpisode | undefined;
+    const { runner, calls } = recorder();
+    const episodes = createForemanEpisodeService({
+      db,
+      runner,
+      headlessArgs: HEADLESS_ARGS,
+      now: () => NOW,
+      lease,
+      resident: () =>
+        (target = createResidentEpisode({
+          db,
+          factoryId: FACTORY,
+          lease,
+          now: () => NOW,
+          assert: () => true,
+          open: (_signal, onLaunched) => {
+            onLaunched(session.pgid);
+            return Promise.resolve({ ok: true, session });
+          },
+        })),
+    });
+
+    await episodes.turn!({ factoryId: FACTORY, turnId: "turn-1", text: "hello" });
+    for (let step = 0; step < 50 && episodes.conversationState!(FACTORY).inFlight; step += 1) {
+      await Promise.resolve();
+    }
+    expect(episodes.conversationState!(FACTORY).inFlight).toBe(false);
+    const live = listArchiveEntries(db, FACTORY).find((row) => row.kind === "human")!.wakeId;
+
+    const waking = episodes.wake(input());
+    for (let step = 0; step < 10; step += 1) await Promise.resolve();
+
+    // The wake waits on the resident's lease; its live episode is not settled behind it.
+    expect(transitions(db, "cell-1")).toEqual(["opened"]);
+    const liveTransitions = db.connection
+      .prepare(
+        "SELECT transition FROM foreman_episode_transitions WHERE factory_id = ? AND wake_id = ? ORDER BY step",
+      )
+      .all(FACTORY, live) as unknown as { readonly transition: string }[];
+    expect(liveTransitions.map((row) => row.transition)).toEqual(["opened"]);
+    expect(calls).toHaveLength(0);
+
+    await target!.drain();
+    expect(await waking).toEqual({ status: "sealed" });
   });
 });
 

@@ -23,7 +23,7 @@ import {
   measureEpisodeWorkingSet,
 } from "./dsh/working-set.ts";
 import { createChildLease, type ChildLease } from "./foreman-child-lease.ts";
-import { OUTCOME_ROTATED, OUTCOME_TURN_ABORTED, type SealReason } from "./foreman-episode.ts";
+import { OUTCOME_ROTATED, OUTCOME_TURN_ABORTED, OUTCOME_UNSUCCESSFUL, type SealReason } from "./foreman-episode.ts";
 import {
   EPISODE_BOUNDS,
   createResidentEpisode,
@@ -79,9 +79,10 @@ function fakeSession(
   respond: (text: string, signal?: AbortSignal) => Promise<PromptOutcome> = (text) =>
     Promise.resolve(turned(`reply to ${text}`)),
   proofs: { readonly close?: TreeState; readonly kill?: TreeState } = {},
+  pgid = 4242,
 ): FakeSession {
   const session = {
-    pgid: 4242,
+    pgid,
     prompts: [] as string[],
     closeCalls: 0,
     killCalls: 0,
@@ -340,6 +341,8 @@ describe("resident episode", () => {
     expect(lease.latched).toBe(true);
     expect(alarms).toHaveLength(1);
     expect(episodeTransitions(db)).toEqual(["opened", "sealed"]);
+    // An unproven tree never carries the "child reclaimed" copy.
+    expect(rows(db, "outcome").map((row) => row.text)).toEqual([OUTCOME_UNSUCCESSFUL]);
   });
 
   it("an open whose reclaim is not gone latches the lease and raises one alarm", async () => {
@@ -352,12 +355,13 @@ describe("resident episode", () => {
     const result = await episode.submit({ turnId: "turn-1", text: "hello" });
     await idle(episode);
 
-    expect(result).toEqual({ status: "refused", reason: "sdk-unavailable" });
+    // The claim is admission: the failure is durable, not a pre-admission refusal.
+    expect(result).toEqual({ status: "admitted", turnId: "turn-1", humanSequence: 1 });
     expect(lease.latched).toBe(true);
     expect(alarms).toHaveLength(1);
     expect(rows(db, "outcome").map((row) => row.text)).toEqual([
       OUTCOME_TURN_ABORTED,
-      OUTCOME_ROTATED["turn-failed"],
+      OUTCOME_UNSUCCESSFUL,
     ]);
   });
 
@@ -436,29 +440,153 @@ describe("resident episode", () => {
     expect(await episode.submit({ turnId: "turn-1", text: "hello" })).toMatchObject({ status: "admitted" });
     await idle(episode);
 
-    expect(rows(db, "outcome").map((row) => row.text)).toEqual([OUTCOME_TURN_ABORTED]);
-    expect(episode.isOpen()).toBe(true);
+    // The driver reclaimed the refused session's tree: the episode never reuses it.
+    expect(rows(db, "outcome").map((row) => row.text)).toEqual([
+      OUTCOME_TURN_ABORTED,
+      OUTCOME_ROTATED["turn-failed"],
+    ]);
+    expect(episode.isOpen()).toBe(false);
+    expect(episodeTransitions(db)).toEqual(["opened", "sealed", "reclaimed"]);
     const calls = db.connection
       .prepare("SELECT input_tokens, cache_read_tokens, cache_write_tokens, output_tokens FROM foreman_model_calls")
       .all();
     expect(calls).toEqual([{ input_tokens: 7, cache_read_tokens: 1, cache_write_tokens: null, output_tokens: 2 }]);
   });
 
-  it("a refused turn keeps the episode open", async () => {
+  it("a refused session is reclaimed and the next turn reaches a live session", async () => {
     const db = open(await newDir());
-    const session = fakeSession(() =>
+    const refused = fakeSession(() =>
       Promise.resolve({ ok: false, code: "PROMPT_REFUSED", partial: null }),
     );
-    const { episode, openCalls } = resident(db, { session });
+    const live = fakeSession();
+    let attempts = 0;
+    const { episode, lease } = resident(db, {
+      open: (_signal, onLaunched) => {
+        const session = attempts === 0 ? refused : live;
+        attempts += 1;
+        onLaunched(session.pgid);
+        return Promise.resolve({ ok: true, session });
+      },
+    });
 
-    await episode.submit({ turnId: "turn-1", text: "hello" });
+    expect(await episode.submit({ turnId: "turn-1", text: "hello" })).toMatchObject({ status: "admitted" });
     await idle(episode);
+    expect(episode.isOpen()).toBe(false);
+    expect(lease.latched).toBe(false);
+    expect(refused.prompts).toHaveLength(1);
+
     expect(await episode.submit({ turnId: "turn-2", text: "again" })).toMatchObject({ status: "admitted" });
     await idle(episode);
 
-    expect(openCalls).toHaveLength(1);
-    expect(session.prompts).toHaveLength(2);
-    expect(episode.isOpen()).toBe(true);
+    expect(attempts).toBe(2);
+    expect(live.prompts).toHaveLength(1);
+    expect(episodeTransitions(db)).toEqual(["opened", "sealed", "reclaimed", "opened"]);
+  });
+
+  it("a refused session whose tree is alive keeps its proof and latches", async () => {
+    const db = open(await newDir());
+    const session = fakeSession(
+      () => Promise.resolve({ ok: false, code: "PROMPT_REFUSED", partial: null }),
+      { kill: "alive" },
+    );
+    const { episode, lease, alarms } = resident(db, { session });
+
+    await episode.submit({ turnId: "turn-1", text: "hello" });
+    await idle(episode);
+
+    expect(lease.latched).toBe(true);
+    expect(alarms).toHaveLength(1);
+    expect(episodeTransitions(db)).toEqual(["opened", "sealed"]);
+    expect(rows(db, "outcome").map((row) => row.text)).toEqual([
+      OUTCOME_TURN_ABORTED,
+      OUTCOME_UNSUCCESSFUL,
+    ]);
+  });
+
+  it("a reclaim that completed synchronously does not mask the next seal", async () => {
+    const db = open(await newDir());
+    const session = fakeSession();
+    let attempts = 0;
+    const { episode, lease } = resident(db, {
+      open: (_signal, onLaunched) => {
+        attempts += 1;
+        if (attempts === 1) {
+          // No process started: this reclaim finishes before its promise is installed.
+          return Promise.resolve({ ok: false, code: "LAUNCH_FAILED", reclaim: { pgid: null, treeState: null } });
+        }
+        onLaunched(session.pgid);
+        return Promise.resolve({ ok: true, session });
+      },
+    });
+
+    expect(await episode.submit({ turnId: "turn-1", text: "hello" })).toMatchObject({ status: "admitted" });
+    expect(await episode.submit({ turnId: "turn-2", text: "again" })).toMatchObject({ status: "admitted" });
+    await idle(episode);
+    expect(session.prompts).toHaveLength(1);
+
+    await episode.seal("drain");
+
+    expect(session.closeCalls).toBe(1);
+    expect(episode.isOpen()).toBe(false);
+    expect(episodeTransitions(db)).toEqual([
+      "opened",
+      "sealed",
+      "reclaimed",
+      "opened",
+      "sealed",
+      "reclaimed",
+    ]);
+    expect(lease.latched).toBe(false);
+    expect(lease.tryAcquire()).not.toBeNull();
+  });
+
+  it("a second submission during the lease wait answers busy with no extra episode or claim", async () => {
+    const db = open(await newDir());
+    const lease = createChildLease();
+    const blocker = await lease.acquire();
+    if (blocker === null) throw new Error("expected a hold");
+    const { episode } = resident(db, { lease });
+
+    const first = episode.submit({ turnId: "turn-1", text: "first" });
+    expect(rows(db, "human")).toHaveLength(0);
+    expect(episodeTransitions(db)).toEqual(["opened"]);
+
+    expect(await episode.submit({ turnId: "turn-2", text: "second" })).toEqual({ status: "busy" });
+    expect(rows(db, "human")).toHaveLength(0);
+    expect(episodeTransitions(db)).toEqual(["opened"]);
+
+    blocker.release("gone");
+    expect(await first).toMatchObject({ status: "admitted" });
+    await idle(episode);
+    expect(rows(db, "human")).toHaveLength(1);
+  });
+
+  it("a second submission during a delayed rotation close answers busy", async () => {
+    const db = open(await newDir());
+    const session = fakeSession((text) => Promise.resolve(turned(`ok-${text.length}`)));
+    const closing = deferred<TreeState>();
+    session.close = () => {
+      session.closeCalls += 1;
+      return closing.promise;
+    };
+    const { episode } = resident(db, { session });
+
+    await episode.submit({ turnId: "turn-1", text: "a".repeat(300 * 1024) });
+    await idle(episode);
+
+    const rotating = episode.submit({ turnId: "turn-2", text: "b".repeat(230 * 1024) });
+    // Let the rotation reach the close it awaits before any row is written.
+    for (let step = 0; step < 10; step += 1) await Promise.resolve();
+    expect(await episode.submit({ turnId: "turn-3", text: "third" })).toEqual({ status: "busy" });
+    expect(rows(db, "human")).toHaveLength(1);
+    expect(episodeTransitions(db)).toEqual(["opened"]);
+
+    closing.resolve("gone");
+    expect(await rotating).toMatchObject({ status: "admitted" });
+    await idle(episode);
+
+    expect(episodeTransitions(db)).toEqual(["opened", "sealed", "reclaimed", "opened"]);
+    expect(rows(db, "human")).toHaveLength(2);
   });
 });
 
@@ -536,6 +664,26 @@ describe("resident follower turns and bounds", () => {
     expect(session.prompts[1]).toContain(OUTCOME_ROTATED["growth-bound"]);
   });
 
+  it("a candidate past the old projection's ceiling but within a fresh baseline rotates and is admitted", async () => {
+    const db = open(await newDir());
+    const session = fakeSession((text) => Promise.resolve(turned(`ok-${text.length}`)));
+    const { episode, openCalls } = resident(db, { session });
+
+    await episode.submit({ turnId: "turn-1", text: "a".repeat(450 * 1024) });
+    await idle(episode);
+    expect(episodeTransitions(db)).toEqual(["opened"]);
+
+    // 450 KiB + 150 KiB overflows the episode's hard ceiling; the candidate alone fits a fresh one.
+    const result = await episode.submit({ turnId: "turn-2", text: "b".repeat(150 * 1024) });
+    await idle(episode);
+
+    expect(result).toMatchObject({ status: "admitted" });
+    expect(openCalls).toHaveLength(2);
+    expect(episodeTransitions(db)).toEqual(["opened", "sealed", "reclaimed", "opened"]);
+    expect(rows(db, "outcome").map((row) => row.text)).toContain(OUTCOME_ROTATED["growth-bound"]);
+    expect(session.prompts).toHaveLength(2);
+  });
+
   it("the idle bound seals at the next turn boundary", async () => {
     const db = open(await newDir());
     let clock = CLOCK;
@@ -553,6 +701,64 @@ describe("resident follower turns and bounds", () => {
     expect(episodeTransitions(db)).toEqual(["opened", "sealed", "reclaimed", "opened"]);
     expect(rows(db, "outcome").map((row) => row.text)).toContain(OUTCOME_ROTATED["idle-bound"]);
     expect(session.prompts).toHaveLength(2);
+  });
+
+  it("the idle bound seals and reclaims without another submit", async () => {
+    const db = open(await newDir());
+    const session = fakeSession();
+    let episode!: ResidentEpisode;
+    vi.useFakeTimers();
+    try {
+      episode = resident(db, { session }).episode;
+      await episode.submit({ turnId: "turn-1", text: "hello" });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(episode.state().inFlight).toBe(false);
+      expect(episodeTransitions(db)).toEqual(["opened"]);
+
+      await vi.advanceTimersByTimeAsync(EPISODE_BOUNDS.idleBoundMs - 1);
+      expect(session.closeCalls).toBe(0);
+      expect(episode.isOpen()).toBe(true);
+
+      await vi.advanceTimersByTimeAsync(1);
+      expect(session.closeCalls).toBe(1);
+      expect(episode.isOpen()).toBe(false);
+      expect(episodeTransitions(db)).toEqual(["opened", "sealed", "reclaimed"]);
+      expect(rows(db, "outcome").map((row) => row.text)).toEqual([OUTCOME_ROTATED["idle-bound"]]);
+
+      // A completed episode arms no further timer.
+      await vi.advanceTimersByTimeAsync(EPISODE_BOUNDS.idleBoundMs);
+      expect(session.closeCalls).toBe(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("a follow-up turn cancels and re-arms the idle timer", async () => {
+    const db = open(await newDir());
+    const session = fakeSession();
+    let episode!: ResidentEpisode;
+    vi.useFakeTimers();
+    try {
+      episode = resident(db, { session }).episode;
+      await episode.submit({ turnId: "turn-1", text: "first" });
+      await vi.advanceTimersByTimeAsync(0);
+      await vi.advanceTimersByTimeAsync(EPISODE_BOUNDS.idleBoundMs - 1);
+      expect(session.closeCalls).toBe(0);
+
+      await episode.submit({ turnId: "turn-2", text: "second" });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(episode.isOpen()).toBe(true);
+      expect(session.closeCalls).toBe(0);
+
+      await vi.advanceTimersByTimeAsync(EPISODE_BOUNDS.idleBoundMs - 1);
+      expect(session.closeCalls).toBe(0);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(session.closeCalls).toBe(1);
+      expect(session.prompts).toHaveLength(2);
+      expect(episodeTransitions(db)).toEqual(["opened", "sealed", "reclaimed"]);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("a turn past the deadline kills the tree, writes the aborted row and seals", async () => {
@@ -656,6 +862,90 @@ describe("resident restart accounting", () => {
     expect(lease.latched).toBe(true);
     expect(alarms).toHaveLength(1);
     expect(episodeTransitions(db)).toEqual(["opened", "sealed"]);
+    // A surviving tree is reported with the failure copy, never as a reclaimed child.
+    expect(rows(db, "outcome").map((row) => row.text)).toEqual([OUTCOME_UNSUCCESSFUL]);
+  });
+
+  it("restart does not write a second aborted row for a turn that already has one", async () => {
+    const db = open(await newDir());
+    const episodeId = seed(db);
+    claimHumanTurn(db, { factoryId: FACTORY, turnId: "turn-1", episodeId, occurredAt: AT, text: "refused" });
+    appendArchiveEntry(db, {
+      factoryId: FACTORY,
+      wakeId: episodeId,
+      attempt: 1,
+      kind: "outcome",
+      occurredAt: AT,
+      text: OUTCOME_TURN_ABORTED,
+    });
+
+    resident(db);
+
+    const aborted = rows(db, "outcome").filter((row) => row.text === OUTCOME_TURN_ABORTED);
+    expect(aborted).toHaveLength(1);
+    expect(rows(db, "outcome").some((row) => row.text === OUTCOME_ROTATED.restart)).toBe(true);
+    expect(episodeTransitions(db)).toEqual(["opened", "sealed", "reclaimed"]);
+  });
+
+  it("repeated settlement writes nothing twice and latches an unproven tree regardless", async () => {
+    const db = open(await newDir());
+    const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], {
+      detached: true,
+      stdio: "ignore",
+    });
+    children.push(child);
+    expect(child.pid).toBeGreaterThan(0);
+    seed(db, { pgid: child.pid! });
+
+    const first = resident(db);
+    const settledTransitions = episodeTransitions(db);
+    const settledRows = rows(db).length;
+
+    const second = resident(db);
+
+    expect(episodeTransitions(db)).toEqual(settledTransitions);
+    expect(rows(db)).toHaveLength(settledRows);
+    expect(first.alarms).toHaveLength(1);
+    expect(second.alarms).toEqual([]);
+    expect(second.lease.latched).toBe(true);
+  });
+
+  it("restart latches an alive orphan while another holder occupies the lease", async () => {
+    const db = open(await newDir());
+    const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], {
+      detached: true,
+      stdio: "ignore",
+    });
+    children.push(child);
+    expect(child.pid).toBeGreaterThan(0);
+    seed(db, { pgid: child.pid! });
+    const lease = createChildLease();
+    const blocker = await lease.acquire();
+    if (blocker === null) throw new Error("expected a hold");
+
+    const { alarms } = resident(db, { lease });
+
+    expect(lease.latched).toBe(true);
+    expect(alarms).toHaveLength(1);
+  });
+
+  it("restart settles an episode left open by an unproven reclaim without rewriting its rows", async () => {
+    const db = open(await newDir());
+    const session = fakeSession(undefined, { close: "alive" }, 2_000_123);
+    const first = resident(db, { session });
+
+    await first.episode.submit({ turnId: "turn-1", text: "hello" });
+    await idle(first.episode);
+    await first.episode.seal("drain");
+    expect(first.lease.latched).toBe(true);
+    expect(episodeTransitions(db)).toEqual(["opened", "sealed"]);
+    const settledRows = rows(db, "outcome").map((row) => row.text);
+    expect(settledRows).toEqual([OUTCOME_UNSUCCESSFUL]);
+
+    resident(db);
+
+    expect(episodeTransitions(db)).toEqual(["opened", "sealed", "reclaimed"]);
+    expect(rows(db, "outcome").map((row) => row.text)).toEqual(settledRows);
   });
 });
 

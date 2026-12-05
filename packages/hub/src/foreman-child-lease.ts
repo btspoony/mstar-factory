@@ -19,6 +19,11 @@ export interface ChildLease {
    */
   tryAcquire(): ChildLeaseHold | null;
   readonly latched: boolean;
+  /**
+   * Latches the lease without taking a hold: a survivor proved elsewhere that no later holder may
+   * start a second child, whoever holds the slot at that moment.
+   */
+  latch(): void;
   /** Resolves every pending `acquire` with `null`; a hold in use is released by its holder. */
   stop(): void;
 }
@@ -68,6 +73,10 @@ export function createChildLease(): ChildLease {
     tryAcquire: grant,
     get latched(): boolean {
       return latched;
+    },
+    latch(): void {
+      latched = true;
+      for (const pending of waiting.splice(0)) pending(null);
     },
     stop(): void {
       stopped = true;

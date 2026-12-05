@@ -17,7 +17,7 @@ import { redact } from "./dsh/redact.ts";
 import type { DshRunner, RunOutcome } from "./dsh/runner.ts";
 import { FOREMAN_STANDING, measureWorkingSet } from "./dsh/working-set.ts";
 import { createChildLease, type ChildLease } from "./foreman-child-lease.ts";
-import type { ResidentEpisode, TurnAdmission } from "./foreman-resident.ts";
+import { settleOrphanedEpisodes, type ResidentEpisode, type TurnAdmission } from "./foreman-resident.ts";
 
 /** The bound phase0.ts:990 already runs a headless one-shot under. */
 export const EPISODE_DEADLINE_MS = 120_000;
@@ -225,6 +225,11 @@ export function createForemanEpisodeService(deps: ForemanEpisodeDeps): ForemanEp
   const play = async (item: QueuedWake): Promise<WakeResult> => {
     const { factoryId, cellId } = item.input;
     const wakeId = item.claim.wakeId;
+
+    // Settle the previous Hub's open episodes before this wake can launch. When a resident is
+    // wired, its construction is that settlement — and it is the resident that owns any later open
+    // episode, so a live episode is never mistaken for an orphan. Without one, settle here.
+    if (residentFor(factoryId) === undefined) settleOrphanedEpisodes(db, factoryId, lease, now);
 
     const projection = replayProjection(db, {
       factoryId,
