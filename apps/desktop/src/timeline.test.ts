@@ -1,6 +1,11 @@
 import { describe, expect, it } from "vitest";
 
-import type { TimelineRecord, TimelineSnapshot } from "@mstar-factory/hub";
+import {
+  projectTimeline,
+  redact,
+  type TimelineRecord,
+  type TimelineSnapshot,
+} from "@mstar-factory/hub";
 
 import type { TimelineOutcome } from "./status.ts";
 import {
@@ -238,32 +243,65 @@ describe("timelineModel", () => {
     expect(eventModel.announcements[0]).toContain("cell.ready, episode opened");
   });
 
-  it("shows the route's redacted factory name without the credential-shaped original", () => {
-    // What the route answers after redaction: the sentinel never leaves the Hub,
-    // so state and rendered text built from this outcome cannot contain it.
-    const sentinel = `sk-${"E".repeat(24)}`;
-    const token = "hub-test-token";
-    const view = timelineView(
-      initial,
-      ok([record(1, "reply", 'foreman reply: "on it"')], "factory [redacted]"),
-    );
+  // The route's two answer paths, run through the Hub's own production
+  // functions (`projectTimeline`, `redact`) and then through the desktop's
+  // view/model pipeline: no secret the Archive holds can reach state or text.
+  type ArchiveEntry = Parameters<typeof projectTimeline>[0][number];
+  const entry = (sequence: number, kind: ArchiveEntry["kind"], text: string): ArchiveEntry => ({
+    factoryId: "factory-1" as ArchiveEntry["factoryId"],
+    sequence,
+    wakeId: "wake-1",
+    attempt: 1,
+    kind,
+    occurredAt: "2026-12-05T09:41:00Z",
+    text,
+  });
+  const nameSentinel = `sk-${"E".repeat(24)}`;
+  const replySentinel = `sk-${"a".repeat(20)}`;
+  const token = "hub-test-token";
+
+  it("renders the projected records and the redacted factory name, with no secret in state", () => {
+    // Both fixtures are credential-shaped by the production redactor's own judgement.
+    expect(redact(nameSentinel)).not.toBe(nameSentinel);
+    expect(redact(replySentinel)).not.toBe(replySentinel);
+
+    // The route's success path: projectTimeline over clean rows, redact over the name.
+    const projected = projectTimeline([
+      entry(1, "event", "cell.ready → episode opened"),
+      entry(2, "reply", "the cell is ready"),
+    ]);
+    expect(projected.ok).toBe(true);
+    if (!projected.ok) return;
+    const outcome: TimelineOutcome = {
+      ok: true,
+      snapshot: { factoryName: redact(`factory ${nameSentinel}`), records: projected.records },
+    };
+
+    const view = timelineView(initial, outcome);
     expect(view.state).toBe("records");
     const model = timelineModel(view, UTC);
     expect(model.heading).toBe("Foreman timeline — factory [redacted]");
-    expect(model.rows).toHaveLength(1);
+    expect(model.rows).toHaveLength(2);
     const surfaces = JSON.stringify([view, model]);
-    expect(surfaces).not.toContain(sentinel);
+    expect(surfaces).not.toContain(nameSentinel);
+    expect(surfaces).not.toContain(replySentinel);
     expect(surfaces).not.toContain(token);
   });
 
-  it("shows the exact unavailable copy for the route's fixed refusal, with no secret in state", () => {
-    const sentinel = `sk-${"E".repeat(24)}`;
-    const token = "hub-test-token";
-    const refusal: TimelineOutcome = {
+  it("refuses a raw credential reply the way the route does, and renders only the fixed copy", () => {
+    expect(redact(replySentinel)).not.toBe(replySentinel);
+
+    // The route's refusal path: projectTimeline refuses the credential-shaped
+    // row, so its text never leaves the Hub; the shell's fixed refusal is all
+    // the webview ever sees.
+    const projected = projectTimeline([entry(1, "reply", `credential ${replySentinel} leaked`)]);
+    expect(projected).toEqual({ ok: false, reason: "malformed-store", sequence: 1 });
+    const outcome: TimelineOutcome = {
       ok: false,
       error: { code: "TIMELINE_UNAVAILABLE", message: "foreman timeline unavailable" },
     };
-    const view = timelineView(initial, refusal);
+
+    const view = timelineView(initial, outcome);
     expect(view.state).toBe("unavailable");
     expect(view.records).toEqual([]);
     const model = timelineModel(view, UTC);
@@ -272,7 +310,8 @@ describe("timelineModel", () => {
     );
     expect(model.rows).toEqual([]);
     const surfaces = JSON.stringify([view, model]);
-    expect(surfaces).not.toContain(sentinel);
+    expect(surfaces).not.toContain(nameSentinel);
+    expect(surfaces).not.toContain(replySentinel);
     expect(surfaces).not.toContain(token);
   });
 });
