@@ -3,7 +3,13 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { factoryId } from "../domain/index.js";
-import { appendArchiveEntry, listArchiveEntries } from "./foreman-archive.js";
+import {
+  appendArchiveEntry,
+  appendEpisodeTransition,
+  claimWake,
+  listArchiveEntries,
+  replayProjection,
+} from "./foreman-archive.js";
 import { openLeaseDb, type LeaseDb } from "./lease.js";
 
 const dirs: string[] = [];
@@ -101,6 +107,139 @@ describe("foreman archive read", () => {
       occurredAt: at(1),
       text: "entry 1",
     });
+  });
+});
+
+function claimFor(factory: string, wakeId: string, snapshot = "snap-1") {
+  return { factoryId: factoryId(factory), wakeId, snapshot };
+}
+
+function countRows(db: LeaseDb, table: (typeof TABLES)[number]): number {
+  return (
+    db.connection.prepare(`SELECT COUNT(*) AS rows FROM ${table}`).get() as unknown as {
+      rows: number;
+    }
+  ).rows;
+}
+
+describe("foreman wake claim", () => {
+  it("claimWake claims once and freezes identity version 1 with the current archive mark", async () => {
+    const db = await newDb();
+    appendArchiveEntry(db, entryFor("factory-a", 1));
+    appendArchiveEntry(db, entryFor("factory-a", 2));
+
+    const result = claimWake(db, claimFor("factory-a", "wake-1", '{"charter":"v1"}'));
+
+    expect(result.outcome).toBe("claimed");
+    expect(result.claim).toMatchObject({
+      factoryId: factoryId("factory-a"),
+      wakeId: "wake-1",
+      identityVersion: 1,
+      archiveAfter: 2,
+    });
+
+    const identity = db.connection
+      .prepare(
+        "SELECT version, archive_after, snapshot, created_at FROM foreman_identity_versions WHERE factory_id = ?",
+      )
+      .get("factory-a") as unknown as {
+      version: number;
+      archive_after: number;
+      snapshot: string;
+      created_at: string;
+    };
+    expect(identity).toEqual({
+      version: 1,
+      archive_after: 2,
+      snapshot: '{"charter":"v1"}',
+      created_at: result.claim.claimedAt,
+    });
+  });
+
+  it("claimWake on a claimed wake returns duplicate with the original claim and writes no row", async () => {
+    const db = await newDb();
+    const first = claimWake(db, claimFor("factory-a", "wake-1", "snap-1"));
+
+    const second = claimWake(db, claimFor("factory-a", "wake-1", "snap-2"));
+
+    expect(second.outcome).toBe("duplicate");
+    expect(second.claim).toEqual(first.claim);
+    expect(countRows(db, "foreman_identity_versions")).toBe(1);
+    expect(countRows(db, "foreman_wake_claims")).toBe(1);
+    const identity = db.connection
+      .prepare(
+        "SELECT snapshot FROM foreman_identity_versions WHERE factory_id = ? AND version = 1",
+      )
+      .get("factory-a") as unknown as { snapshot: string };
+    expect(identity.snapshot).toBe("snap-1");
+  });
+
+  it("claimWake for a second wake freezes identity version 2", async () => {
+    const db = await newDb();
+    claimWake(db, claimFor("factory-a", "wake-1"));
+    appendArchiveEntry(db, entryFor("factory-a", 1));
+
+    const result = claimWake(db, claimFor("factory-a", "wake-2"));
+
+    expect(result.outcome).toBe("claimed");
+    expect(result.claim.identityVersion).toBe(2);
+    expect(result.claim.archiveAfter).toBe(1);
+  });
+});
+
+describe("foreman episode transitions", () => {
+  it("appendEpisodeTransition numbers steps 1..n per episode", async () => {
+    const db = await newDb();
+    const append = (attempt: number): number[] =>
+      (["opened", "admitted", "sealed"] as const).map(
+        (transition) =>
+          appendEpisodeTransition(db, {
+            factoryId: factoryId("factory-a"),
+            wakeId: "wake-1",
+            attempt,
+            transition,
+            at: at(1),
+          }).step,
+      );
+
+    expect(append(1)).toEqual([1, 2, 3]);
+    expect(append(2)).toEqual([1, 2, 3]);
+    expect(append(1)).toEqual([4, 5, 6]);
+  });
+});
+
+describe("foreman replay projection", () => {
+  it("replayProjection returns the frozen snapshot and only entries after the freeze mark", async () => {
+    const db = await newDb();
+    appendArchiveEntry(db, entryFor("factory-a", 1));
+    appendArchiveEntry(db, entryFor("factory-a", 2));
+    const claim = claimWake(db, claimFor("factory-a", "wake-1", "snap-1"));
+    appendArchiveEntry(db, entryFor("factory-a", 3));
+
+    const result = replayProjection(db, {
+      factoryId: factoryId("factory-a"),
+      identityVersion: claim.claim.identityVersion,
+    });
+
+    expect(result.ok).toBe(true);
+    if (!result.ok) throw new Error(result.error.code);
+    expect(result.value.identity).toMatchObject({
+      version: 1,
+      archiveAfter: 2,
+      snapshot: "snap-1",
+    });
+    expect(result.value.entries.map((entry) => entry.text)).toEqual(["entry 3"]);
+  });
+
+  it("replayProjection for an unknown version returns NOT_FOUND", async () => {
+    const db = await newDb();
+
+    const result = replayProjection(db, {
+      factoryId: factoryId("factory-a"),
+      identityVersion: 9,
+    });
+
+    expect(result).toMatchObject({ ok: false, error: { code: "NOT_FOUND" } });
   });
 });
 
