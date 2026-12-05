@@ -9,7 +9,7 @@ A resident floating window needs low memory, a global hotkey, always-on-top, tra
 
 The candidates have different cost structures. Electron bundles its engine: 165–496 MB for `Electron Framework` across 20 applications measured on the development machine, and multi-process memory (Grok Bot: 825.8 MiB over 9 processes). Native AppKit is the lowest (Calendar 9.3, Clock 18.3, Notes 4.7 MiB in a background sample) but macOS only. Tauri's own small-window RSS is unmeasured.
 
-Without a decision Phase 0 exit criterion 4 depends on an unselected shell, and the console — the client of the Hub's event bus (`proposed/architecture/2026-12-01-local-gateway-topology.md`) — has no host.
+Without a decision Phase 0 exit criterion 4 depends on an unselected shell, and the console — the client of the Hub's event bus (`implemented/architecture/2026-12-01-local-gateway-topology.md`) — has no host.
 
 ## Proposal
 
@@ -19,7 +19,7 @@ Tauri 2: a Rust shell, a TypeScript front-end and the system webview. The pet an
 - **Transparency.** Accepted: transparent windows on macOS need `macOSPrivateApi`. This product is a local developer tool and is not distributed through the App Store. If App Store distribution is ever required, transparency is dropped in favour of a compact opaque window — the decision is made here so it is not re-argued then.
 - **Hotkey and click-through.** The `global-shortcut` plugin registers the hotkey; no global event tap is used, so no Accessibility permission is asked. Click-through is whole-window only (`setIgnoreCursorEvents`); the design avoids large transparent regions — a compact window, with any expanded state in a separate window.
 - **Independence from herdr-app.** The pet is its own process. The only herdr-app touch is the CLI call for "one-click takeover", `herdr-app do agent.focus --terminal <t>`; no QuickJS mod, no shared process.
-- **Hub access.** The Hub token (`proposed/architecture/2026-12-01-local-gateway-topology.md`) is read on the Rust side and attached there; the webview never holds it.
+- **Hub access.** The Hub token (`implemented/architecture/2026-12-01-local-gateway-topology.md`) is read on the Rust side and attached there; the webview never holds it.
 - **Node runtime.** The Node runtime the Hub and dsh need is bundled with the application as a Tauri sidecar; the shell never looks for a Node on the user's machine (`proposed/architecture/2026-12-01-app-distribution-and-update.md`).
 
 ## Alternatives considered
@@ -31,10 +31,10 @@ Tauri 2: a Rust shell, a TypeScript front-end and the system webview. The pet an
 ## Acceptance criteria
 
 - A spike window's RSS is measured and recorded; the Dock icon is hidden; the hotkey summons the pet from any application.
-- The shell connects to the Hub (`proposed/architecture/2026-12-01-local-gateway-topology.md`) with a token read on the Rust side; the TypeScript front-end never receives the token.
+- The shell connects to the Hub (`implemented/architecture/2026-12-01-local-gateway-topology.md`) with a token read on the Rust side; the TypeScript front-end never receives the token.
 - VoiceOver reads the pet's accessible name; a "reduce motion" setting is honoured.
 - A hidden pet window is still running after ten minutes (no `backgroundThrottling` suspension).
-- Discipline: the token is a secret the shell must not leak to web content. Tauri does not enforce that; it is carried by the Rust-side read and the `connect-src` the Hub's origin whitelist allows (`proposed/architecture/2026-12-01-local-gateway-topology.md`).
+- Discipline: the token is a secret the shell must not leak to web content. Tauri does not enforce that; it is carried by the Rust-side read and the `connect-src` the Hub's origin whitelist allows (`implemented/architecture/2026-12-01-local-gateway-topology.md`).
 
 ## Risks
 

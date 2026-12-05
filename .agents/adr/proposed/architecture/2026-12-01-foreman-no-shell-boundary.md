@@ -1,6 +1,6 @@
 # ADR: Enforcing "the foreman never merges main" with three layers
 
-Status: proposed — awaiting Phase 0 confirmation that a single-row `disabled: true` closes each `sdk-app` tool row on the pinned dsh version
+Status: proposed — layer 1 is confirmed on the pinned dsh version: both committed foreman snapshots hold the L3 tool rows absent or disabled and every `sdk-app` addition at its frozen disposition, asserted by `FOREMAN_RULES` and the sdk closure rules on each guard run, as is the evidence writable-root rule of layer 2; the controlled-tool carrier, the gate process, the `setWorkingDirectory` static check and the `escalate_to_human` answer to a merge request are not built, and no production foreman turn has run
 Depends on: proposed/architecture/2026-12-01-foreman-tool-carrier.md
 Date: 2026-12-01
 
@@ -20,7 +20,7 @@ L3 is three verifiable layers; no single layer is trusted alone.
 2. **Sandbox boundary.** `workspaceRoot` is the factory directory; the evidence directory never appears in `additionalWritableRoots`, and the headless channel is never launched with `--add-dir` on it. On the `sdk` channel the factory never calls `setWorkingDirectory` — a discipline, since the protocol allows it.
 3. **External gate.** Merge and push are performed only by the deterministic gate process after `READY_TO_SHIP`, never by a model-driven session. A foreman asked to "merge main" answers with `escalate_to_human`.
 
-The assertion runs **once per profile**: `--dump-config` of `foreman-headless` and of `foreman-sdk` are each compared against their own snapshot at start (`proposed/process/2026-12-01-dsh-version-pin-and-composition-assert.md`). Asserting one profile does not cover the other.
+The assertion runs **once per profile**: `--dump-config` of `foreman-headless` and of `foreman-sdk` are each compared against their own snapshot at start (`implemented/process/2026-12-01-dsh-version-pin-and-composition-assert.md`). Asserting one profile does not cover the other.
 
 ## Alternatives considered
 

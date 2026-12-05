@@ -1,6 +1,6 @@
 # ADR: `TAKING_OVER` is a factory state, not an `hc` lock
 
-Status: proposed — decided, but the PRD still describes `TAKING_OVER` as an `hc` "write lock" and the factory state machine does not exist yet
+Status: proposed — decided; the per-cell state machine exists and carries takeover as a switch (`enterTakeover` on a `READY` cell, `leaveTakeover`, `TAKEOVER_GUARD` otherwise) with the no-turn rule held only as a `ForemanPort` discipline, but the PRD still describes `TAKING_OVER` as an `hc` "write lock", and the three `hc` courtesy primitives, the hand-back rescan and the intent log are not built
 Date: 2026-12-01
 Depends on: none. Related: `proposed/architecture/2026-12-01-hc-session-isolation-model.md` (A-8), `proposed/architecture/2026-12-01-factory-sleep-semantics.md` (A-18)
 

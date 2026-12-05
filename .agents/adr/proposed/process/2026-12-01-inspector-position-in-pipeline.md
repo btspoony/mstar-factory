@@ -1,6 +1,6 @@
 # ADR: Where mstar-inspector sits on the line
 
-Status: proposed — the push, PR and `SHIPPED` steps are decided; none is built, and inspector must be deployed and installed on each target repository before the gate is real
+Status: proposed — the push, PR and `SHIPPED` steps are decided; only the state machine edge is built, and it re-checks `evidence.source` only, accepting `ShipEvidence` `{ source: "github-api", prUrl, mergedAt, mergedBy }` or `{ source: "human-confirmation", prUrl, transcriptRef }`. Nothing re-reads the PR's merge state, nothing verifies a hotline transcript, and the acceptance criterion that refuses `SHIPPED` without a `merged: true` API result or an explicit human confirmation is therefore not enforced; the deterministic push and PR steps, the patrol and the hotline record are unbuilt, and inspector must be deployed and installed on each target repository before the gate is real.
 Date: 2026-12-01
 Depends on: proposed/architecture/2026-12-01-task-leader-git-write-and-commit-ownership.md
 

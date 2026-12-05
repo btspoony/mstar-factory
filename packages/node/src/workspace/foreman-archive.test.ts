@@ -1,0 +1,469 @@
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
+import { factoryId } from "../domain/index.js";
+import {
+  appendArchiveEntry,
+  appendEpisodeTransition,
+  claimWake,
+  listArchiveEntries,
+  replayProjection,
+  type EpisodeTransition,
+} from "./foreman-archive.js";
+import { openLeaseDb, type LeaseDb } from "./lease.js";
+
+const dirs: string[] = [];
+const openDbs: LeaseDb[] = [];
+
+async function newDir(): Promise<string> {
+  const dir = await mkdtemp(join(tmpdir(), "mstar-foreman-archive-"));
+  dirs.push(dir);
+  return dir;
+}
+
+function openDbAt(dir: string): LeaseDb {
+  const db = openLeaseDb(dir);
+  openDbs.push(db);
+  return db;
+}
+
+async function newDb(): Promise<LeaseDb> {
+  return openDbAt(await newDir());
+}
+
+/** Closes a handle before `afterEach` would close it again. */
+function closeDb(db: LeaseDb): void {
+  openDbs.splice(openDbs.indexOf(db), 1);
+  db.close();
+}
+
+afterEach(async () => {
+  for (const db of openDbs.splice(0)) db.close();
+  await Promise.all(dirs.splice(0).map((dir) => rm(dir, { recursive: true, force: true })));
+});
+
+const TABLES = [
+  "foreman_wake_claims",
+  "foreman_identity_versions",
+  "foreman_episode_transitions",
+  "foreman_archive",
+] as const;
+
+/** One mutable column per table, so the append-only probes never touch a primary key. */
+const MUTABLE_COLUMN = {
+  foreman_wake_claims: "claimed_at",
+  foreman_identity_versions: "created_at",
+  foreman_episode_transitions: "at",
+  foreman_archive: "text",
+} as const;
+
+const DECLARED_COLUMNS: Record<(typeof TABLES)[number], readonly string[]> = {
+  foreman_wake_claims: ["factory_id", "wake_id", "identity_version", "claimed_at"],
+  foreman_identity_versions: ["factory_id", "version", "archive_after", "snapshot", "created_at"],
+  foreman_episode_transitions: ["factory_id", "wake_id", "attempt", "step", "transition", "at"],
+  foreman_archive: ["factory_id", "sequence", "wake_id", "attempt", "kind", "occurred_at", "text"],
+};
+
+function columnsOf(db: LeaseDb, table: (typeof TABLES)[number]): string[] {
+  return (
+    db.connection.prepare(`PRAGMA table_info(${table})`).all() as unknown as { name: string }[]
+  ).map((column) => column.name);
+}
+
+const at = (n: number): string => `2026-01-01T00:00:0${n}.000Z`;
+
+function entryFor(factory: string, n: number) {
+  return {
+    factoryId: factoryId(factory),
+    wakeId: "wake-1",
+    attempt: 1,
+    kind: "event" as const,
+    occurredAt: at(n),
+    text: `entry ${n}`,
+  };
+}
+
+describe("foreman archive schema", () => {
+  it("openLeaseDb creates the four foreman tables", async () => {
+    const db = await newDb();
+    const names = (
+      db.connection
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
+        .all() as unknown as { name: string }[]
+    ).map((row) => row.name);
+
+    for (const table of TABLES) {
+      expect(names).toContain(table);
+    }
+  });
+
+  it("each foreman table has exactly its declared columns", async () => {
+    const db = await newDb();
+
+    for (const table of TABLES) {
+      expect(columnsOf(db, table).sort()).toEqual([...DECLARED_COLUMNS[table]].sort());
+    }
+  });
+});
+
+describe("foreman archive append", () => {
+  it("appendArchiveEntry numbers sequences 1..n per factory", async () => {
+    const db = await newDb();
+
+    const a = [1, 2, 3].map((n) => appendArchiveEntry(db, entryFor("factory-a", n)));
+    const b = [1, 2].map((n) => appendArchiveEntry(db, entryFor("factory-b", n)));
+
+    expect(a.map((entry) => entry.sequence)).toEqual([1, 2, 3]);
+    expect(b.map((entry) => entry.sequence)).toEqual([1, 2]);
+    expect(a[2]).toMatchObject(entryFor("factory-a", 3));
+  });
+});
+
+describe("foreman archive read", () => {
+  it("listArchiveEntries returns one factory's entries in ascending sequence order", async () => {
+    const db = await newDb();
+
+    // Interleaved writers: each factory's own sequence stays dense and ascending.
+    appendArchiveEntry(db, entryFor("factory-a", 1));
+    appendArchiveEntry(db, entryFor("factory-b", 1));
+    appendArchiveEntry(db, entryFor("factory-a", 2));
+    appendArchiveEntry(db, entryFor("factory-b", 2));
+
+    const listed = listArchiveEntries(db, factoryId("factory-a"));
+
+    expect(listed.map((entry) => entry.sequence)).toEqual([1, 2]);
+    expect(listed.map((entry) => entry.text)).toEqual(["entry 1", "entry 2"]);
+    expect(listed[0]).toEqual({
+      factoryId: factoryId("factory-a"),
+      sequence: 1,
+      wakeId: "wake-1",
+      attempt: 1,
+      kind: "event",
+      occurredAt: at(1),
+      text: "entry 1",
+    });
+  });
+});
+
+function claimFor(factory: string, wakeId: string, snapshot = "snap-1") {
+  return { factoryId: factoryId(factory), wakeId, snapshot };
+}
+
+/** Full row contents, so the reopen case compares values and not just counts. */
+function episodeRows(db: LeaseDb) {
+  return db.connection
+    .prepare(
+      "SELECT factory_id, wake_id, attempt, step, transition, at FROM foreman_episode_transitions ORDER BY attempt, step",
+    )
+    .all();
+}
+
+function countRows(db: LeaseDb, table: (typeof TABLES)[number]): number {
+  return (
+    db.connection.prepare(`SELECT COUNT(*) AS rows FROM ${table}`).get() as unknown as {
+      rows: number;
+    }
+  ).rows;
+}
+
+describe("foreman wake claim", () => {
+  it("claimWake claims once and freezes identity version 1 with the current archive mark", async () => {
+    const db = await newDb();
+    appendArchiveEntry(db, entryFor("factory-a", 1));
+    appendArchiveEntry(db, entryFor("factory-a", 2));
+
+    const result = claimWake(db, claimFor("factory-a", "wake-1", '{"charter":"v1"}'));
+
+    expect(result.outcome).toBe("claimed");
+    expect(result.claim).toMatchObject({
+      factoryId: factoryId("factory-a"),
+      wakeId: "wake-1",
+      identityVersion: 1,
+      archiveAfter: 2,
+    });
+
+    const identity = db.connection
+      .prepare(
+        "SELECT version, archive_after, snapshot, created_at FROM foreman_identity_versions WHERE factory_id = ?",
+      )
+      .get("factory-a") as unknown as {
+      version: number;
+      archive_after: number;
+      snapshot: string;
+      created_at: string;
+    };
+    expect(identity).toEqual({
+      version: 1,
+      archive_after: 2,
+      snapshot: '{"charter":"v1"}',
+      created_at: result.claim.claimedAt,
+    });
+  });
+
+  it("claimWake on a claimed wake returns duplicate with the original claim and writes no row", async () => {
+    const db = await newDb();
+    const first = claimWake(db, claimFor("factory-a", "wake-1", "snap-1"));
+
+    const second = claimWake(db, claimFor("factory-a", "wake-1", "snap-2"));
+
+    expect(second.outcome).toBe("duplicate");
+    expect(second.claim).toEqual(first.claim);
+    expect(countRows(db, "foreman_identity_versions")).toBe(1);
+    expect(countRows(db, "foreman_wake_claims")).toBe(1);
+    const identity = db.connection
+      .prepare(
+        "SELECT snapshot FROM foreman_identity_versions WHERE factory_id = ? AND version = 1",
+      )
+      .get("factory-a") as unknown as { snapshot: string };
+    expect(identity.snapshot).toBe("snap-1");
+    // A redelivery rolls back, so the next write must still be able to start a transaction.
+    expect(db.connection.isTransaction).toBe(false);
+    expect(claimWake(db, claimFor("factory-a", "wake-2")).outcome).toBe("claimed");
+  });
+
+  it("claimWake for a second wake freezes identity version 2", async () => {
+    const db = await newDb();
+    claimWake(db, claimFor("factory-a", "wake-1"));
+    appendArchiveEntry(db, entryFor("factory-a", 1));
+
+    const result = claimWake(db, claimFor("factory-a", "wake-2"));
+
+    expect(result.outcome).toBe("claimed");
+    expect(result.claim.identityVersion).toBe(2);
+    expect(result.claim.archiveAfter).toBe(1);
+  });
+});
+
+describe("foreman episode transitions", () => {
+  it("appendEpisodeTransition numbers steps 1..n per episode", async () => {
+    const db = await newDb();
+    const append = (attempt: number): number[] =>
+      (["opened", "admitted", "sealed"] as const).map(
+        (transition) =>
+          appendEpisodeTransition(db, {
+            factoryId: factoryId("factory-a"),
+            wakeId: "wake-1",
+            attempt,
+            transition,
+            at: at(1),
+          }).step,
+      );
+
+    expect(append(1)).toEqual([1, 2, 3]);
+    expect(append(2)).toEqual([1, 2, 3]);
+    expect(append(1)).toEqual([4, 5, 6]);
+  });
+});
+
+describe("foreman replay projection", () => {
+  it("replayProjection returns the frozen snapshot and only entries after the freeze mark", async () => {
+    const db = await newDb();
+    appendArchiveEntry(db, entryFor("factory-a", 1));
+    appendArchiveEntry(db, entryFor("factory-a", 2));
+    const claim = claimWake(db, claimFor("factory-a", "wake-1", "snap-1"));
+    appendArchiveEntry(db, entryFor("factory-a", 3));
+
+    const result = replayProjection(db, {
+      factoryId: factoryId("factory-a"),
+      identityVersion: claim.claim.identityVersion,
+    });
+
+    expect(result.ok).toBe(true);
+    if (!result.ok) throw new Error(result.error.code);
+    expect(result.value.identity).toMatchObject({
+      version: 1,
+      archiveAfter: 2,
+      snapshot: "snap-1",
+    });
+    expect(result.value.entries.map((entry) => entry.text)).toEqual(["entry 3"]);
+  });
+
+  it("replayProjection for an unknown version returns NOT_FOUND", async () => {
+    const db = await newDb();
+
+    const result = replayProjection(db, {
+      factoryId: factoryId("factory-a"),
+      identityVersion: 9,
+    });
+
+    expect(result).toMatchObject({ ok: false, error: { code: "NOT_FOUND" } });
+  });
+});
+
+describe("foreman archive append-only", () => {
+  it("UPDATE and DELETE abort on every foreman table", async () => {
+    const db = await newDb();
+    db.connection.exec(`
+      INSERT INTO foreman_wake_claims VALUES ('factory-a', 'wake-1', 1, '${at(1)}');
+      INSERT INTO foreman_identity_versions VALUES ('factory-a', 1, 0, '{}', '${at(1)}');
+      INSERT INTO foreman_episode_transitions VALUES ('factory-a', 'wake-1', 1, 1, 'opened', '${at(1)}');
+      INSERT INTO foreman_archive VALUES ('factory-a', 1, 'wake-1', 1, 'event', '${at(1)}', 'entry 1');
+    `);
+
+    for (const table of TABLES) {
+      const column = MUTABLE_COLUMN[table];
+      expect(() => db.connection.exec(`UPDATE ${table} SET ${column} = ${column}`)).toThrow(
+        /append-only/,
+      );
+      expect(() => db.connection.exec(`DELETE FROM ${table}`)).toThrow(/append-only/);
+
+      const { live } = db.connection
+        .prepare(`SELECT COUNT(*) AS live FROM ${table}`)
+        .get() as unknown as { live: number };
+      expect(live).toBe(1);
+    }
+  });
+
+  it("same-key INSERT OR REPLACE/IGNORE aborts, keeps the row, and a fresh key still inserts", async () => {
+    const db = await newDb();
+    db.connection.exec(`
+      INSERT INTO foreman_wake_claims VALUES ('factory-a', 'wake-1', 1, '${at(1)}');
+      INSERT INTO foreman_identity_versions VALUES ('factory-a', 1, 0, '{}', '${at(1)}');
+      INSERT INTO foreman_episode_transitions VALUES ('factory-a', 'wake-1', 1, 1, 'opened', '${at(1)}');
+      INSERT INTO foreman_archive VALUES ('factory-a', 1, 'wake-1', 1, 'event', '${at(1)}', 'entry 1');
+    `);
+    const stored: Record<(typeof TABLES)[number], string> = {
+      foreman_wake_claims: `'factory-a', 'wake-1', 2, '${at(2)}'`,
+      foreman_identity_versions: `'factory-a', 1, 9, '{"rewritten":true}', '${at(2)}'`,
+      foreman_episode_transitions: `'factory-a', 'wake-1', 1, 1, 'refused', '${at(2)}'`,
+      foreman_archive: `'factory-a', 1, 'wake-1', 1, 'outcome', '${at(2)}', 'rewritten'`,
+    };
+    const fresh: Record<(typeof TABLES)[number], string> = {
+      foreman_wake_claims: `'factory-a', 'wake-2', 2, '${at(2)}'`,
+      foreman_identity_versions: `'factory-a', 2, 9, '{"fresh":true}', '${at(2)}'`,
+      foreman_episode_transitions: `'factory-a', 'wake-1', 1, 2, 'sealed', '${at(2)}'`,
+      foreman_archive: `'factory-a', 2, 'wake-1', 1, 'outcome', '${at(2)}', 'entry 2'`,
+    };
+
+    for (const table of TABLES) {
+      const before = db.connection.prepare(`SELECT * FROM ${table}`).all();
+      for (const verb of ["REPLACE", "IGNORE"] as const) {
+        expect(() =>
+          db.connection.exec(`INSERT OR ${verb} INTO ${table} VALUES (${stored[table]})`),
+        ).toThrow(/append-only/);
+        expect(db.connection.prepare(`SELECT * FROM ${table}`).all()).toEqual(before);
+      }
+
+      expect(() =>
+        db.connection.exec(`INSERT INTO ${table} VALUES (${fresh[table]})`),
+      ).not.toThrow();
+      expect(countRows(db, table)).toBe(2);
+    }
+  });
+});
+
+describe("foreman archive durability", () => {
+  it("reopen keeps every row and turns the same wake into duplicate", async () => {
+    const dir = await newDir();
+    let db = openDbAt(dir);
+    appendArchiveEntry(db, entryFor("factory-a", 1));
+    const first = claimWake(db, claimFor("factory-a", "wake-1", "snap-1"));
+    const episode = (attempt: number, transition: EpisodeTransition, n: number) =>
+      appendEpisodeTransition(db, {
+        factoryId: factoryId("factory-a"),
+        wakeId: "wake-1",
+        attempt,
+        transition,
+        at: at(n),
+      });
+    episode(1, "opened", 1);
+    episode(1, "admitted", 2);
+    episode(2, "opened", 3);
+    appendArchiveEntry(db, entryFor("factory-a", 2));
+
+    const entries = listArchiveEntries(db, factoryId("factory-a"));
+    const episodes = episodeRows(db);
+    expect(episodes).toEqual([
+      { factory_id: "factory-a", wake_id: "wake-1", attempt: 1, step: 1, transition: "opened", at: at(1) },
+      { factory_id: "factory-a", wake_id: "wake-1", attempt: 1, step: 2, transition: "admitted", at: at(2) },
+      { factory_id: "factory-a", wake_id: "wake-1", attempt: 2, step: 1, transition: "opened", at: at(3) },
+    ]);
+    const rows = TABLES.map((table) => countRows(db, table));
+    expect(rows).toEqual([1, 1, 3, 2]);
+    closeDb(db);
+
+    db = openDbAt(dir);
+    expect(listArchiveEntries(db, factoryId("factory-a"))).toEqual(entries);
+    expect(episodeRows(db)).toEqual(episodes);
+    const again = claimWake(db, claimFor("factory-a", "wake-1"));
+    expect(again).toEqual({ outcome: "duplicate", claim: first.claim });
+    expect(TABLES.map((table) => countRows(db, table))).toEqual(rows);
+  });
+
+  it("replayProjection is identical before and after reopen", async () => {
+    const dir = await newDir();
+    let db = openDbAt(dir);
+    appendArchiveEntry(db, entryFor("factory-a", 1));
+    const claim = claimWake(db, claimFor("factory-a", "wake-1", "snap-1"));
+    appendArchiveEntry(db, entryFor("factory-a", 2));
+    const input = {
+      factoryId: factoryId("factory-a"),
+      identityVersion: claim.claim.identityVersion,
+    };
+
+    const before = replayProjection(db, input);
+    closeDb(db);
+
+    db = openDbAt(dir);
+    expect(replayProjection(db, input)).toEqual(before);
+    if (!before.ok) throw new Error(before.error.code);
+    expect(before.value.entries.map((entry) => entry.text)).toEqual(["entry 2"]);
+  });
+
+  it("two connections on one state dir never share a sequence", async () => {
+    const dir = await newDir();
+    const first = openDbAt(dir);
+    const second = openDbAt(dir);
+
+    const sequences = [1, 2, 3, 4, 5, 6].map(
+      (n) => appendArchiveEntry(n % 2 === 0 ? second : first, entryFor("factory-a", n)).sequence,
+    );
+
+    expect(sequences).toEqual([1, 2, 3, 4, 5, 6]);
+    expect(listArchiveEntries(second, factoryId("factory-a"))).toEqual(
+      listArchiveEntries(first, factoryId("factory-a")),
+    );
+
+    // A rival write transaction on the same file: with no busy waiting, the competing append
+    // must refuse rather than read the sequence the rival is about to reuse.
+    first.connection.exec("BEGIN IMMEDIATE");
+    second.connection.exec("PRAGMA busy_timeout = 0");
+    let refusal: number | undefined;
+    try {
+      appendArchiveEntry(second, entryFor("factory-a", 7));
+    } catch (cause) {
+      const code = cause instanceof Error && "errcode" in cause ? cause.errcode : undefined;
+      refusal = typeof code === "number" ? code : undefined;
+    } finally {
+      first.connection.exec("COMMIT");
+    }
+    // SQLITE_BUSY / SQLITE_LOCKED: the contender is refused, not queued behind the rival.
+    expect([5, 6]).toContain(refusal);
+
+    // The lock is gone, so the next append is numbered after the rival's committed rows.
+    expect(appendArchiveEntry(second, entryFor("factory-a", 7)).sequence).toBe(7);
+    expect(listArchiveEntries(second, factoryId("factory-a"))).toEqual(
+      listArchiveEntries(first, factoryId("factory-a")),
+    );
+  });
+
+  it("snapshot and text round-trip verbatim", async () => {
+    const snapshot = '{"charter":"v1","note":"line 1\\nline 2","quote":"\\"x\\"","check":"✓"}';
+    const text = 'BEGIN\n  "quoted" — ✓\nEND';
+    const dir = await newDir();
+    let db = openDbAt(dir);
+    claimWake(db, claimFor("factory-a", "wake-1", snapshot));
+    appendArchiveEntry(db, { ...entryFor("factory-a", 1), text });
+    closeDb(db);
+
+    db = openDbAt(dir);
+    const projection = replayProjection(db, {
+      factoryId: factoryId("factory-a"),
+      identityVersion: 1,
+    });
+    if (!projection.ok) throw new Error(projection.error.code);
+    expect(projection.value.identity.snapshot).toBe(snapshot);
+    expect(projection.value.entries.map((entry) => entry.text)).toEqual([text]);
+  });
+});
