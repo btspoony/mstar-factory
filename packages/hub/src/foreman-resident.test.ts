@@ -561,6 +561,27 @@ describe("resident episode", () => {
     expect(rows(db, "human")).toHaveLength(1);
   });
 
+  it("a lease wait that ends latched reports an unproven outcome, never a reclaim", async () => {
+    const db = open(await newDir());
+    const lease = createChildLease();
+    const blocker = await lease.acquire();
+    if (blocker === null) throw new Error("expected a hold");
+    const { episode } = resident(db, { lease });
+
+    const waiting = episode.submit({ turnId: "turn-1", text: "hello" });
+    expect(episodeTransitions(db)).toEqual(["opened"]);
+
+    // The previous holder's tree is alive: the waiting acquire resolves null and the lease latches.
+    blocker.release("alive");
+
+    expect(await waiting).toEqual({ status: "refused", reason: "latched" });
+    expect(lease.latched).toBe(true);
+    expect(episode.isOpen()).toBe(false);
+    expect(rows(db, "human")).toHaveLength(0);
+    expect(episodeTransitions(db)).toEqual(["opened", "sealed"]);
+    expect(rows(db, "outcome").map((row) => row.text)).toEqual([OUTCOME_UNSUCCESSFUL]);
+  });
+
   it("a second submission during a delayed rotation close answers busy", async () => {
     const db = open(await newDir());
     const session = fakeSession((text) => Promise.resolve(turned(`ok-${text.length}`)));

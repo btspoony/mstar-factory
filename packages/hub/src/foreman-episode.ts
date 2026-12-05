@@ -17,7 +17,7 @@ import { redact } from "./dsh/redact.ts";
 import type { DshRunner, RunOutcome } from "./dsh/runner.ts";
 import { FOREMAN_STANDING, measureWorkingSet } from "./dsh/working-set.ts";
 import { createChildLease, type ChildLease } from "./foreman-child-lease.ts";
-import { settleOrphanedEpisodes, type ResidentEpisode, type TurnAdmission } from "./foreman-resident.ts";
+import { createRestartRecovery, type ResidentEpisode, type TurnAdmission } from "./foreman-resident.ts";
 
 /** The bound phase0.ts:990 already runs a headless one-shot under. */
 export const EPISODE_DEADLINE_MS = 120_000;
@@ -172,9 +172,14 @@ export function createForemanEpisodeService(deps: ForemanEpisodeDeps): ForemanEp
 
   /** One resident per factory, built on first use so its restart accounting runs before its first turn. */
   const residents = new Map<FactoryId, ResidentEpisode | undefined>();
+  // One lease covers every factory, so its recovery runs once for all of them before any launch.
+  const recover = createRestartRecovery(db, lease, now);
   const residentFor = (factoryId: FactoryId): ResidentEpisode | undefined => {
     if (resident === undefined) return undefined;
-    if (!residents.has(factoryId)) residents.set(factoryId, resident(factoryId));
+    if (!residents.has(factoryId)) {
+      recover();
+      residents.set(factoryId, resident(factoryId));
+    }
     return residents.get(factoryId);
   };
 
@@ -226,10 +231,9 @@ export function createForemanEpisodeService(deps: ForemanEpisodeDeps): ForemanEp
     const { factoryId, cellId } = item.input;
     const wakeId = item.claim.wakeId;
 
-    // Settle the previous Hub's open episodes before this wake can launch. When a resident is
-    // wired, its construction is that settlement — and it is the resident that owns any later open
-    // episode, so a live episode is never mistaken for an orphan. Without one, settle here.
-    if (residentFor(factoryId) === undefined) settleOrphanedEpisodes(db, factoryId, lease, now);
+    // Settle the previous Hub's open episodes for every factory sharing this lease before this wake
+    // can launch. When a resident is wired, its construction runs the same one-shot gate first.
+    if (residentFor(factoryId) === undefined) recover();
 
     const projection = replayProjection(db, {
       factoryId,

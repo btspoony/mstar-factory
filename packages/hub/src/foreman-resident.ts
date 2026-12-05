@@ -234,6 +234,33 @@ export function settleOrphanedEpisodes(
   }
 }
 
+/** Every factory with an episode row: the candidates `listOpenEpisodes` then filters. */
+function recordedFactories(db: LeaseDb): readonly FactoryId[] {
+  const rows = db.connection
+    .prepare("SELECT DISTINCT factory_id FROM foreman_episode_transitions ORDER BY factory_id")
+    .all() as unknown as { readonly factory_id: string }[];
+  return rows.map((row) => row.factory_id as FactoryId);
+}
+
+/**
+ * Settles the previous Hub's open episodes for every factory sharing one lease, and only once:
+ * the gate runs before the first child launch, while this process owns no episode yet, so a live
+ * episode is never settled and a survivor in one factory blocks every factory's first launch.
+ */
+export function createRestartRecovery(
+  db: LeaseDb,
+  lease: ChildLease,
+  now: () => number = Date.now,
+  onAlarm?: (reason: string) => void,
+): () => void {
+  let recovered = false;
+  return () => {
+    if (recovered) return;
+    recovered = true;
+    for (const factory of recordedFactories(db)) settleOrphanedEpisodes(db, factory, lease, now, onAlarm);
+  };
+}
+
 /** Builds the holder and settles restart accounting once, before the first `submit`. */
 export function createResidentEpisode(deps: ResidentDeps): ResidentEpisode {
   const { db, factoryId, lease, open, assert, now = Date.now, onAlarm } = deps;
@@ -540,7 +567,8 @@ export function createResidentEpisode(deps: ResidentDeps): ResidentEpisode {
           attempt: 0,
           kind: "outcome",
           occurredAt: at,
-          text: OUTCOME_ROTATED[reason],
+          // A latched wait means the previous holder's tree is alive or unverified: no reclaim.
+          text: lease.latched ? OUTCOME_UNSUCCESSFUL : OUTCOME_ROTATED[reason],
         });
         return refuse(stopping ? "hub-stopping" : "latched");
       }

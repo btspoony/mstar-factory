@@ -12,6 +12,7 @@ import {
   openEpisode,
   openLeaseDb,
   recordEpisodeProcess,
+  type FactoryId,
   type LeaseDb,
 } from "@mstar-factory/node";
 import { CREDENTIAL_SHAPES } from "./dsh/redact.ts";
@@ -155,6 +156,14 @@ function transitions(db: LeaseDb, cell: string): string[] {
       "SELECT transition FROM foreman_episode_transitions WHERE factory_id = ? AND wake_id = ? ORDER BY step",
     )
     .all(FACTORY, `cell.ready:${cell}`) as unknown as { readonly transition: string }[];
+  return result.map((row) => row.transition);
+}
+
+/** Any factory's episode transitions, for the shared-lease recovery cases. */
+function factoryTransitions(db: LeaseDb, factory: FactoryId, wakeId: string): string[] {
+  const result = db.connection
+    .prepare("SELECT transition FROM foreman_episode_transitions WHERE factory_id = ? AND wake_id = ? ORDER BY step")
+    .all(factory, wakeId) as unknown as { readonly transition: string }[];
   return result.map((row) => row.transition);
 }
 
@@ -868,6 +877,154 @@ describe("foreman episode service", () => {
 
     await target!.drain();
     expect(await waking).toEqual({ status: "sealed" });
+  });
+
+  it("a surviving orphan in another factory latches the shared lease before this wake launches", async () => {
+    const db = open(await newDir());
+    const other = factoryId("factory-2");
+    const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], {
+      detached: true,
+      stdio: "ignore",
+    });
+    children.push(child);
+    expect(child.pid).toBeGreaterThan(0);
+    const orphanId = "resident:0:1";
+    openEpisode(db, {
+      factoryId: other,
+      episodeId: orphanId,
+      snapshot: JSON.stringify({ standing: FOREMAN_STANDING }),
+    });
+    recordEpisodeProcess(db, { factoryId: other, episodeId: orphanId, pgid: child.pid! });
+    claimHumanTurn(db, {
+      factoryId: other,
+      turnId: "turn-b",
+      episodeId: orphanId,
+      occurredAt: new Date(NOW).toISOString(),
+      text: "unsettled",
+    });
+    const lease = createChildLease();
+    const { runner, calls } = recorder();
+    const episodes = service(db, runner, [], lease);
+
+    // The first child path is a wake for another factory: recovery must settle the orphan first.
+    expect(await episodes.wake(input())).toEqual({ status: "unsuccessful", reason: "child-unreclaimed" });
+
+    expect(calls).toHaveLength(0);
+    expect(lease.latched).toBe(true);
+    expect(factoryTransitions(db, other, orphanId)).toEqual(["opened", "sealed"]);
+    expect(
+      listArchiveEntries(db, other)
+        .filter((row) => row.wakeId === orphanId && row.kind === "outcome")
+        .map((row) => row.text),
+    ).toEqual([OUTCOME_TURN_ABORTED, OUTCOME_UNSUCCESSFUL]);
+    expect(transitions(db, "cell-1")).toEqual(["opened", "refused"]);
+  });
+
+  it("a surviving orphan in another factory blocks this factory's first resident turn", async () => {
+    const db = open(await newDir());
+    const other = factoryId("factory-2");
+    const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], {
+      detached: true,
+      stdio: "ignore",
+    });
+    children.push(child);
+    expect(child.pid).toBeGreaterThan(0);
+    const orphanId = "resident:0:1";
+    openEpisode(db, {
+      factoryId: other,
+      episodeId: orphanId,
+      snapshot: JSON.stringify({ standing: FOREMAN_STANDING }),
+    });
+    recordEpisodeProcess(db, { factoryId: other, episodeId: orphanId, pgid: child.pid! });
+    const lease = createChildLease();
+    const { runner } = recorder();
+    const session: SdkSession = {
+      pgid: 2_000_411,
+      prompt: () =>
+        Promise.resolve({
+          ok: true,
+          result: { endKind: "completed", finalSeen: true, text: "ok", usage: [], rpc: "result" },
+        }),
+      close: () => Promise.resolve("gone"),
+      kill: () => Promise.resolve("gone"),
+    };
+    let opened = 0;
+    const episodes = createForemanEpisodeService({
+      db,
+      runner,
+      headlessArgs: HEADLESS_ARGS,
+      now: () => NOW,
+      lease,
+      resident: () =>
+        createResidentEpisode({
+          db,
+          factoryId: FACTORY,
+          lease,
+          now: () => NOW,
+          assert: () => true,
+          open: (_signal, onLaunched) => {
+            opened += 1;
+            onLaunched(session.pgid);
+            return Promise.resolve({ ok: true, session });
+          },
+        }),
+    });
+
+    expect(await episodes.turn!({ factoryId: FACTORY, turnId: "turn-1", text: "hello" })).toEqual({
+      status: "refused",
+      reason: "latched",
+    });
+    expect(opened).toBe(0);
+    expect(rows(db)).toEqual([]);
+    expect(lease.latched).toBe(true);
+    expect(factoryTransitions(db, other, orphanId)).toEqual(["opened", "sealed"]);
+  });
+
+  it("a later factory's resident construction does not settle this process's live episode", async () => {
+    const db = open(await newDir());
+    const lease = createChildLease();
+    const session: SdkSession = {
+      pgid: 2_000_412,
+      prompt: () =>
+        Promise.resolve({
+          ok: true,
+          result: { endKind: "completed", finalSeen: true, text: "ok", usage: [], rpc: "result" },
+        }),
+      close: () => Promise.resolve("gone"),
+      kill: () => Promise.resolve("gone"),
+    };
+    const episodes = createForemanEpisodeService({
+      db,
+      runner: recorder().runner,
+      headlessArgs: HEADLESS_ARGS,
+      now: () => NOW,
+      lease,
+      resident: (factory) =>
+        createResidentEpisode({
+          db,
+          factoryId: factory,
+          lease,
+          now: () => NOW,
+          assert: () => true,
+          open: (_signal, onLaunched) => {
+            onLaunched(session.pgid);
+            return Promise.resolve({ ok: true, session });
+          },
+        }),
+    });
+
+    await episodes.turn!({ factoryId: FACTORY, turnId: "turn-1", text: "hello" });
+    for (let step = 0; step < 50 && episodes.conversationState!(FACTORY).inFlight; step += 1) {
+      await Promise.resolve();
+    }
+    expect(episodes.conversationState!(FACTORY).inFlight).toBe(false);
+    const live = listArchiveEntries(db, FACTORY).find((row) => row.kind === "human")!.wakeId;
+
+    // Recovery already ran before this process's first launch; building another factory's
+    // resident must not settle the live episode behind it.
+    episodes.conversationState!(factoryId("factory-2"));
+
+    expect(factoryTransitions(db, FACTORY, live)).toEqual(["opened"]);
   });
 });
 
