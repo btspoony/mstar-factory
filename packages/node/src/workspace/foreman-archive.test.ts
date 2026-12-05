@@ -9,6 +9,7 @@ import {
   claimWake,
   listArchiveEntries,
   replayProjection,
+  type EpisodeTransition,
 } from "./foreman-archive.js";
 import { openLeaseDb, type LeaseDb } from "./lease.js";
 
@@ -147,6 +148,15 @@ describe("foreman archive read", () => {
 
 function claimFor(factory: string, wakeId: string, snapshot = "snap-1") {
   return { factoryId: factoryId(factory), wakeId, snapshot };
+}
+
+/** Full row contents, so the reopen case compares values and not just counts. */
+function episodeRows(db: LeaseDb) {
+  return db.connection
+    .prepare(
+      "SELECT factory_id, wake_id, attempt, step, transition, at FROM foreman_episode_transitions ORDER BY attempt, step",
+    )
+    .all();
 }
 
 function countRows(db: LeaseDb, table: (typeof TABLES)[number]): number {
@@ -309,22 +319,33 @@ describe("foreman archive durability", () => {
     let db = openDbAt(dir);
     appendArchiveEntry(db, entryFor("factory-a", 1));
     const first = claimWake(db, claimFor("factory-a", "wake-1", "snap-1"));
-    appendEpisodeTransition(db, {
-      factoryId: factoryId("factory-a"),
-      wakeId: "wake-1",
-      attempt: 1,
-      transition: "opened",
-      at: at(1),
-    });
+    const episode = (attempt: number, transition: EpisodeTransition, n: number) =>
+      appendEpisodeTransition(db, {
+        factoryId: factoryId("factory-a"),
+        wakeId: "wake-1",
+        attempt,
+        transition,
+        at: at(n),
+      });
+    episode(1, "opened", 1);
+    episode(1, "admitted", 2);
+    episode(2, "opened", 3);
     appendArchiveEntry(db, entryFor("factory-a", 2));
 
     const entries = listArchiveEntries(db, factoryId("factory-a"));
+    const episodes = episodeRows(db);
+    expect(episodes).toEqual([
+      { factory_id: "factory-a", wake_id: "wake-1", attempt: 1, step: 1, transition: "opened", at: at(1) },
+      { factory_id: "factory-a", wake_id: "wake-1", attempt: 1, step: 2, transition: "admitted", at: at(2) },
+      { factory_id: "factory-a", wake_id: "wake-1", attempt: 2, step: 1, transition: "opened", at: at(3) },
+    ]);
     const rows = TABLES.map((table) => countRows(db, table));
-    expect(rows).toEqual([1, 1, 1, 2]);
+    expect(rows).toEqual([1, 1, 3, 2]);
     closeDb(db);
 
     db = openDbAt(dir);
     expect(listArchiveEntries(db, factoryId("factory-a"))).toEqual(entries);
+    expect(episodeRows(db)).toEqual(episodes);
     const again = claimWake(db, claimFor("factory-a", "wake-1"));
     expect(again).toEqual({ outcome: "duplicate", claim: first.claim });
     expect(TABLES.map((table) => countRows(db, table))).toEqual(rows);
