@@ -209,7 +209,7 @@ pub struct TimelineRecord {
 /// The webview's whole timeline payload. `TimelineRecord` keeps its own field names,
 /// so this rename reaches `factory_name` only.
 #[derive(Debug, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct TimelineSnapshot {
     pub factory_name: String,
     pub records: Vec<TimelineRecord>,
@@ -598,6 +598,8 @@ mod tests {
             r#"{"factoryName":"acme","records":[{"sequence":1,"occurred_at":"t","kind":"wake","summary":"s"}]}"#,
             // Unparseable body.
             "not json",
+            // A top-level field the snapshot does not name.
+            r#"{"factoryName":"acme","records":[],"extra":1}"#,
             // Empty factory name.
             r#"{"factoryName":"","records":[]}"#,
             // A sequence that does not strictly increase.
