@@ -115,6 +115,39 @@
 - id: image-offload
   disabled: true
 
+# Stage 1 of the tool surface: an asserted empty roster. `approval` is pinned to `never` (A-6), and
+# every row that could register a model-visible tool or a background job stays closed.
+- id: approval
+  config:
+    policy: never
+
+- id: jobs
+  disabled: true
+
+- id: tool-jobs
+  disabled: true
+
+- id: tool-web
+  disabled: true
+
+- id: tool-todo
+  disabled: true
+
+- id: tool-goal
+  disabled: true
+
+- id: agent-team
+  disabled: true
+
+- id: tool-agent-team
+  disabled: true
+
+- id: tool-skill
+  disabled: true
+
+- id: user-questions
+  disabled: true
+
 # `--patch` replaces a row's whole `config`; the dumped config holds only this key.
 - id: system-prompt
   config:

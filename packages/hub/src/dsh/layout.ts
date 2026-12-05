@@ -321,7 +321,7 @@ function messageList(body: string): readonly ChatMessage[] | null {
   );
 }
 
-/** Why `body` is not a chat-completions object with `messages` and `tools` arrays; null when it is. */
+/** Why `body` is not a chat-completions object: it needs a `messages` array, `tools` may be omitted, and a present `tools` must be an array; null when valid. */
 function requestShape(body: string): string | null {
   let parsed: unknown;
   try {
@@ -337,7 +337,8 @@ function requestShape(body: string): string | null {
   if (keys.indexOf("messages") !== keys.lastIndexOf("messages")) return "duplicate top-level messages key";
   const fields = parsed as { readonly messages?: unknown; readonly tools?: unknown };
   if (!Array.isArray(fields.messages)) return "messages is missing or not an array";
-  if (!Array.isArray(fields.tools)) return "tools is missing or not an array";
+  // D22: dsh omits `tools` when the model-visible roster is empty; only a malformed table is refused.
+  if (fields.tools !== undefined && !Array.isArray(fields.tools)) return "tools is not an array";
   return null;
 }
 

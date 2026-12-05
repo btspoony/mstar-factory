@@ -31,11 +31,21 @@ import { basename, dirname, isAbsolute, join } from "node:path";
 import { createInterface } from "node:readline";
 import { compareSnapshot, rowsOf } from "./compare.ts";
 import { baselineViolations } from "./guard.ts";
-import { STANDING_END, composeFirstInput, type LayoutCheck } from "./layout.ts";
-import { judgeLayout, mainLoopBodies, truncatedStops, turnFailure, type PromptTurn } from "./phase0-layout.ts";
+import { STANDING_END, composeFirstInput } from "./layout.ts";
+import {
+  layoutOutcome,
+  MOCK_USAGE,
+  sdkWireShape,
+  turnFailure,
+  usageTranslationStops,
+  writeRpcFrame,
+  type EpisodeLabel,
+  type PromptTurn,
+  type RecordedRequest,
+} from "./phase0-layout.ts";
 import { DSH_PIN, PROFILE_IDS, satisfiesNodeRange, type ProfileId } from "./pin.ts";
 import { awaitExit, awaitTreeGone, collectHeadless, launchTree, OUTPUT_LIMIT_BYTES, shutdownFailure, terminateTree, treeState, type TreeChild, type TreeExit } from "./process.ts";
-import { CREDENTIAL_SHAPES, redact } from "./redact.ts";
+import { CREDENTIAL_SHAPES, redact, redactValue } from "./redact.ts";
 import {
   accountHome,
   acquireLock,
@@ -105,33 +115,12 @@ const BASELINE = `${STANDING}${STANDING_END}${TIMELINE_TAIL}`;
 const SDK_TURN = "ping";
 const HEADLESS_TURNS = ["headless wake one", "headless wake two"] as const;
 
-const EPISODES = ["sdk", "headless-1", "headless-2"] as const;
-type EpisodeLabel = (typeof EPISODES)[number];
-
 /** One cap per recorded body: a runaway request is evidence too, marked rather than kept whole. */
 const REQUEST_BODY_LIMIT_BYTES = 256 * 1024;
-
-interface RecordedRequest {
-  readonly episode: EpisodeLabel;
-  readonly index: number;
-  readonly path: string;
-  readonly truncated: boolean;
-  /** Raw decoded body: layout judgment reads it, the JSONL evidence gets its redaction. */
-  readonly body: string;
-}
 
 /** Every completion request the mock answered, in arrival order, tagged by its episode. */
 const requests: RecordedRequest[] = [];
 let recordingEpisode: EpisodeLabel = "sdk";
-
-/** The checks the layout evidence reports, in output order. */
-const LAYOUT_CHECKS: readonly LayoutCheck[] = [
-  "request-shape",
-  "first-step-order",
-  "within-episode-prefix",
-  "cross-episode-prefix",
-  "system-prompt-constant",
-];
 
 /** Layer 1 of the no-shell boundary: no enabled row may match these. */
 const L3_TOOL_IDS = [
@@ -214,7 +203,7 @@ const capture = (text: string): void => {
     }
   }
 };
-/** The SDK smoke's own JSON-RPC transcript, written as evidence. */
+/** The SDK smoke's JSON-RPC transcript — outbound frames and inbound lines, in order — written as evidence. */
 const smokeTranscript: string[] = [];
 const stops: string[] = [];
 const stopped = new Set<TestId>();
@@ -686,16 +675,19 @@ function startMockProvider(): Promise<MockProvider> {
         body,
       });
       response.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache" });
-      const chunk = (delta: object, finish: string | null): string =>
+      const chunk = (choices: readonly object[], usage?: object): string =>
         `data: ${JSON.stringify({
           id: "phase0",
           object: "chat.completion.chunk",
           created: 0,
           model: "mock-model",
-          choices: [{ index: 0, delta, finish_reason: finish }],
+          choices,
+          ...(usage === undefined ? {} : { usage }),
         })}\n\n`;
-      response.write(chunk({ role: "assistant", content: "pong" }, null));
-      response.write(chunk({}, "stop"));
+      response.write(chunk([{ index: 0, delta: { role: "assistant", content: "pong" }, finish_reason: null }]));
+      response.write(chunk([{ index: 0, delta: {}, finish_reason: "stop" }]));
+      // One choice-less chunk carries the sentinel counts: the only usage source this route reports.
+      response.write(chunk([], MOCK_USAGE));
       response.end("data: [DONE]\n\n");
     });
   });
@@ -831,7 +823,8 @@ async function sdkTurnSmoke(runRoot: string, port: number): Promise<string | nul
     const response = defer<Record<string, unknown>>();
     const id = nextId++;
     pending.set(id, response);
-    stdin?.write(`${JSON.stringify({ jsonrpc: "2.0", id, method, params })}\n`);
+    // One recorder owns append + write: the outbound frame is both evidence and the shape source.
+    writeRpcFrame({ transcript: smokeTranscript, stdin, observe: capture }, id, method, params);
     setTimeout(() => {
       if (pending.delete(id)) response.reject(new Error(`${method}: no response within 20 s`));
     }, 20_000).unref();
@@ -1026,46 +1019,10 @@ async function headlessWake(runRoot: string, overlay: string, turn: string): Pro
 
 /** Judges the main-loop bodies of the recorded episodes, records test 8 stops, and returns the lines. */
 function layoutVerdicts(): string[] {
-  const recordedCount = (episode: EpisodeLabel): number =>
-    requests.filter((entry) => entry.episode === episode).length;
-  // A cropped body is evidence, not a request: name the recorder's cap before any shape finding.
-  for (const stop of truncatedStops(requests)) fail(8, stop);
-  const verdict = judgeLayout({
-    baseline: BASELINE,
-    sdkTurn: SDK_TURN,
-    headlessTurns: HEADLESS_TURNS,
-    sdk: mainLoopBodies(requests, "sdk"),
-    headless1: mainLoopBodies(requests, "headless-1"),
-    headless2: mainLoopBodies(requests, "headless-2"),
-    recorded: [recordedCount("sdk"), recordedCount("headless-1"), recordedCount("headless-2")],
-  });
-  const reported = new Set<string>();
-  const details = new Map<LayoutCheck, string>();
-  for (const finding of verdict.findings) {
-    if (!details.has(finding.check)) details.set(finding.check, finding.detail);
-    const stop = `layout:${finding.check}:${finding.detail}`;
-    if (reported.has(stop)) continue;
-    reported.add(stop);
-    fail(8, stop);
-  }
-  for (const episode of verdict.noRequest) fail(8, `layout:no-request:${episode}`);
-  // A missing or extra main candidate is a stop even when every owned layout check passes.
-  for (const episode of verdict.mainCount) fail(8, `layout:main-count:${episode}`);
-
-  const exercised = new Set(verdict.exercised);
-  const lines: string[] = [];
-  for (const check of LAYOUT_CHECKS) {
-    if (!exercised.has(check)) continue;
-    const detail = details.get(check);
-    lines.push(detail === undefined ? `PASS ${check}` : `FAIL ${check}: ${detail}`);
-  }
-  // COUNT keeps every recorded request visible, including the classified title requests.
-  for (const episode of EPISODES) lines.push(`COUNT ${episode} ${recordedCount(episode)}`);
-  // Exact counts plus every implemented check are what make test 8 evaluated.
-  if (verdict.noRequest.length === 0 && verdict.mainCount.length === 0 && LAYOUT_CHECKS.every((check) => exercised.has(check))) {
-    evaluated.add(8);
-  }
-  return lines;
+  const outcome = layoutOutcome({ baseline: BASELINE, sdkTurn: SDK_TURN, headlessTurns: HEADLESS_TURNS, requests });
+  for (const entry of outcome.stops) fail(entry.test, entry.stop);
+  if (outcome.go) evaluated.add(8);
+  return [...outcome.lines];
 }
 
 /** Runs the SDK smoke and both headless wakes over one mock provider, then records must-test 8. */
@@ -1090,9 +1047,13 @@ async function layoutEvidence(runRoot: string): Promise<string | null> {
     await mock.close();
   }
   const lines = layoutVerdicts();
+  const wire = sdkWireShape({ transcript: smokeTranscript, requests });
+  // I-000251: every reported count must be the mock's field through the pinned translation.
+  for (const stop of usageTranslationStops(wire.usage.observed)) fail(8, stop);
   const records = requests.map((entry) => JSON.stringify({ ...entry, body: redact(entry.body) }));
   writeFileSync(join(outDir, "smoke-requests.jsonl"), records.length === 0 ? "" : `${records.join("\n")}\n`);
   writeFileSync(join(outDir, "layout-result.txt"), `${lines.join("\n")}\n`);
+  writeFileSync(join(outDir, "sdk-wire-shape.json"), `${JSON.stringify(redactValue(wire), null, 2)}\n`);
   return smoke;
 }
 

@@ -1,0 +1,194 @@
+{
+  "pin": "0.2.3-alpha.3",
+  "initialize": {
+    "paramsKeys": [
+      "cwd",
+      "provider",
+      "model"
+    ],
+    "resultKeys": [
+      "serverInfo"
+    ]
+  },
+  "promptResultKeys": [
+    "messageId"
+  ],
+  "eventTypes": [
+    "agent/inbox/spliced",
+    "turn/start",
+    "step/start",
+    "system/message",
+    "user/message",
+    "request/header",
+    "request/context",
+    "session/title",
+    "assistant/message",
+    "step/end",
+    "turn/end"
+  ],
+  "turnEndReasonKinds": [
+    "completed",
+    "completed"
+  ],
+  "usage": {
+    "found": true,
+    "observed": [
+      {
+        "field": "inputTokens",
+        "path": "params.event.data.usage.inputTokens",
+        "value": 1304,
+        "sentinel": 1304,
+        "event": "assistant/message",
+        "turn": 1
+      },
+      {
+        "field": "outputTokens",
+        "path": "params.event.data.usage.outputTokens",
+        "value": 1302,
+        "sentinel": 1302,
+        "event": "assistant/message",
+        "turn": 1
+      },
+      {
+        "field": "totalTokens",
+        "path": "params.event.data.usage.totalTokens",
+        "value": 3909,
+        "sentinel": null,
+        "event": "assistant/message",
+        "turn": 1
+      },
+      {
+        "field": "cacheReadTokens",
+        "path": "params.event.data.usage.cacheReadTokens",
+        "value": 1303,
+        "sentinel": 1303,
+        "event": "assistant/message",
+        "turn": 1
+      },
+      {
+        "field": "inputTokens",
+        "path": "params.event.data.stream[3].chunk.usage.inputTokens",
+        "value": 1304,
+        "sentinel": 1304,
+        "event": "assistant/message",
+        "turn": 1
+      },
+      {
+        "field": "outputTokens",
+        "path": "params.event.data.stream[3].chunk.usage.outputTokens",
+        "value": 1302,
+        "sentinel": 1302,
+        "event": "assistant/message",
+        "turn": 1
+      },
+      {
+        "field": "totalTokens",
+        "path": "params.event.data.stream[3].chunk.usage.totalTokens",
+        "value": 3909,
+        "sentinel": null,
+        "event": "assistant/message",
+        "turn": 1
+      },
+      {
+        "field": "cacheReadTokens",
+        "path": "params.event.data.stream[3].chunk.usage.cacheReadTokens",
+        "value": 1303,
+        "sentinel": 1303,
+        "event": "assistant/message",
+        "turn": 1
+      },
+      {
+        "field": "inputTokens",
+        "path": "params.event.data.usage.inputTokens",
+        "value": 1304,
+        "sentinel": 1304,
+        "event": "assistant/message",
+        "turn": 2
+      },
+      {
+        "field": "outputTokens",
+        "path": "params.event.data.usage.outputTokens",
+        "value": 1302,
+        "sentinel": 1302,
+        "event": "assistant/message",
+        "turn": 2
+      },
+      {
+        "field": "totalTokens",
+        "path": "params.event.data.usage.totalTokens",
+        "value": 3909,
+        "sentinel": null,
+        "event": "assistant/message",
+        "turn": 2
+      },
+      {
+        "field": "cacheReadTokens",
+        "path": "params.event.data.usage.cacheReadTokens",
+        "value": 1303,
+        "sentinel": 1303,
+        "event": "assistant/message",
+        "turn": 2
+      },
+      {
+        "field": "inputTokens",
+        "path": "params.event.data.stream[3].chunk.usage.inputTokens",
+        "value": 1304,
+        "sentinel": 1304,
+        "event": "assistant/message",
+        "turn": 2
+      },
+      {
+        "field": "outputTokens",
+        "path": "params.event.data.stream[3].chunk.usage.outputTokens",
+        "value": 1302,
+        "sentinel": 1302,
+        "event": "assistant/message",
+        "turn": 2
+      },
+      {
+        "field": "totalTokens",
+        "path": "params.event.data.stream[3].chunk.usage.totalTokens",
+        "value": 3909,
+        "sentinel": null,
+        "event": "assistant/message",
+        "turn": 2
+      },
+      {
+        "field": "cacheReadTokens",
+        "path": "params.event.data.stream[3].chunk.usage.cacheReadTokens",
+        "value": 1303,
+        "sentinel": 1303,
+        "event": "assistant/message",
+        "turn": 2
+      }
+    ]
+  },
+  "requests": {
+    "sdk": [
+      {
+        "model": "mock-model",
+        "tools": [],
+        "stream": true
+      },
+      {
+        "model": "mock-model",
+        "tools": [],
+        "stream": true
+      }
+    ],
+    "headless-1": [
+      {
+        "model": "mock-model",
+        "tools": [],
+        "stream": true
+      }
+    ],
+    "headless-2": [
+      {
+        "model": "mock-model",
+        "tools": [],
+        "stream": true
+      }
+    ]
+  }
+}

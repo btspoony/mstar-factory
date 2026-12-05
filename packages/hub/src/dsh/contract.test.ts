@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
-import { checkContract, contractsFor, type RuleViolation } from "./contract.ts";
+import { checkContract, contractsFor, STAGE1_CLOSED_ROWS, type RuleViolation } from "./contract.ts";
 import { DSH_PIN } from "./pin.ts";
 import type { SdkDisposition, SnapshotGeneration } from "./snapshot.ts";
 import type { NormalizedTree } from "./yaml.ts";
@@ -9,9 +9,12 @@ const HEADLESS_IDS = [
   "credentials",
   "authorization",
   "deepseek-account",
+  "approval",
   "agent-preset-registry",
   "tool-bash",
   "tool-jobs",
+  "tool-registry-native",
+  "jobs",
   "system-prompt",
   "session-title-llm",
   "compaction-basic",
@@ -60,6 +63,8 @@ const HEADLESS_TREE = [
   { id: "deepseek-account", name: "deepseek-account" },
   { id: "agent-preset-registry", name: "agent-preset-registry" },
   { id: "tool-bash", disabled: true },
+  { id: "tool-registry-native", name: "tool-registry-native" },
+  { id: "approval", config: { policy: "never" } },
   { id: "system-prompt", config: { personaPrefix: "You are the factory foreman." } },
   { id: "session-title-llm", disabled: true },
 ];
@@ -87,7 +92,7 @@ describe("headless contract", () => {
 
   it("fails an enabled L3 tool row naming the row", () => {
     const violations = checkContract(CONTRACTS.headless, [...HEADLESS_TREE, { id: "tool-subagent-control" }]);
-    expect(names(violations)).toEqual(["l3-tool-rows-absent-or-disabled:tool-subagent-control"]);
+    expect(names(violations)).toEqual(["l3-tool-rows-absent-or-disabled:tool-subagent-control", "stage1-closed-rows:tool-subagent-control"]);
   });
 
   it("fails a disabled agent-preset-registry naming the row", () => {
@@ -192,7 +197,7 @@ describe("sdk contract", () => {
   });
 
   it("accepts a headless row the closure table does not classify", () => {
-    expect(checkContract(CONTRACTS.sdk, [...SDK_TREE, { id: "tool-jobs" }])).toEqual([]);
+    expect(checkContract(CONTRACTS.sdk, [...SDK_TREE, { id: "tool-jobs", disabled: true }])).toEqual([]);
   });
 
   it("leaves the sdk contract without the session-title-llm rule", () => {
@@ -202,6 +207,7 @@ describe("sdk contract", () => {
   it("fails an enabled sdk condensation row naming the row", () => {
     expect(names(checkContract(CONTRACTS.sdk, [...SDK_TREE, { id: "tool-result-pruner" }]))).toEqual([
       "condensation-rows-absent-or-disabled:tool-result-pruner",
+      "stage1-closed-rows:tool-result-pruner",
     ]);
   });
 
@@ -276,6 +282,59 @@ describe("console contract", () => {
       { rule: "console-loopback-host", row: "webserver", message: "webserver port is 8080, expected 0" },
     ]);
   });
+});
+
+describe("stage-1 roster", () => {
+  const foremen = [
+    ["headless", CONTRACTS.headless, HEADLESS_TREE],
+    ["sdk", CONTRACTS.sdk, SDK_TREE],
+  ] as const;
+
+  for (const [profile, contract, tree] of foremen) {
+    describe(profile, () => {
+      it("fails an approval row whose policy is not the literal never", () => {
+        const rows = tree.map((row) => (row.id === "approval" ? { ...row, config: { policy: "ask" } } : row));
+        expect(names(checkContract(contract, rows))).toEqual(["approval-policy-never:approval"]);
+      });
+
+      it("fails a disabled approval row", () => {
+        const rows = tree.map((row) => (row.id === "approval" ? { ...row, disabled: true } : row));
+        expect(names(checkContract(contract, rows))).toEqual(["approval-policy-never:approval"]);
+      });
+
+      it("fails an enabled jobs row", () => {
+        expect(names(checkContract(contract, [...tree, { id: "jobs" }]))).toEqual(["jobs-unmounted:jobs"]);
+      });
+
+      it("fails each enabled stage-1 closed row naming the row", () => {
+        for (const id of STAGE1_CLOSED_ROWS) {
+          expect(names(checkContract(contract, [...tree, { id }]))).toContain(`stage1-closed-rows:${id}`);
+        }
+      });
+
+      it("passes a tree where every stage-1 row is absent", () => {
+        expect(checkContract(contract, tree)).toEqual([]);
+      });
+
+      it("passes the mounted tool-registry-native row", () => {
+        expect(checkContract(contract, tree)).toEqual([]);
+      });
+
+      it("fails a disabled tool-registry-native row", () => {
+        const rows = tree.map((row) => (row.id === "tool-registry-native" ? { ...row, disabled: true } : row));
+        expect(names(checkContract(contract, rows))).toEqual(["tool-registry-mounted:tool-registry-native"]);
+      });
+
+      it("fails an absent tool-registry-native row", () => {
+        const rows = tree.filter((row) => row.id !== "tool-registry-native");
+        expect(names(checkContract(contract, rows))).toEqual(["tool-registry-mounted:tool-registry-native"]);
+      });
+
+      it("fails an enabled tool- row outside the closed list", () => {
+        expect(names(checkContract(contract, [...tree, { id: "tool-mystery" }]))).toContain("stage1-closed-rows:tool-mystery");
+      });
+    });
+  }
 });
 
 describe("generation closure", () => {

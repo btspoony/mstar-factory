@@ -82,6 +82,7 @@
       "name": "@deepseek-ai/dsh-session-title-first-prompt-llm"
     },
     {
+      "disabled": true,
       "id": "user-questions",
       "name": "@deepseek-ai/dsh-user-questions"
     },
@@ -102,6 +103,7 @@
       "name": "@deepseek-ai/dsh-agent-default-model"
     },
     {
+      "disabled": true,
       "id": "jobs",
       "name": "@deepseek-ai/dsh-jobs-local"
     },
@@ -290,9 +292,7 @@
     },
     {
       "config": {
-        "policy": {
-          "__jsExpr": "(process.env.DSH_PERMISSION_MODE ?? 'workspace-write') === 'danger-full-access' ? 'never' : 'ask'"
-        }
+        "policy": "never"
       },
       "id": "approval",
       "name": "@deepseek-ai/dsh-user-approval"
@@ -332,6 +332,7 @@
       "name": "@deepseek-ai/dsh-tool-pwsh"
     },
     {
+      "disabled": true,
       "id": "tool-jobs",
       "name": "@deepseek-ai/dsh-tool-jobs"
     },
@@ -369,6 +370,7 @@
       "name": "@deepseek-ai/dsh-skill-filesystem"
     },
     {
+      "disabled": true,
       "id": "tool-skill",
       "name": "@deepseek-ai/dsh-tool-skill"
     },
@@ -425,10 +427,12 @@
       "config": {
         "maxTasks": 256
       },
+      "disabled": true,
       "id": "agent-team",
       "name": "@deepseek-ai/dsh-agent-team"
     },
     {
+      "disabled": true,
       "id": "tool-agent-team",
       "name": "@deepseek-ai/dsh-tool-agent-team"
     },
@@ -526,10 +530,12 @@
       "config": {
         "allowParallelInProgress": true
       },
+      "disabled": true,
       "id": "tool-todo",
       "name": "@deepseek-ai/dsh-tool-todo"
     },
     {
+      "disabled": true,
       "id": "tool-goal",
       "name": "@deepseek-ai/dsh-tool-goal"
     },
@@ -582,6 +588,7 @@
         "fetch": true,
         "searchTimeoutMs": 60000
       },
+      "disabled": true,
       "id": "tool-web",
       "name": "@deepseek-ai/dsh-tool-web"
     },

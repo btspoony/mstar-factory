@@ -1,6 +1,7 @@
 ---
 module: packages/hub/src/dsh
 date: 2026-12-03
+last_updated: 2026-12-05
 problem_type: architecture_pattern
 category: architecture-patterns
 severity: medium
@@ -16,13 +17,16 @@ tags:
   - prefix-cache
   - phase0
   - probe-evidence
-  - json-scanning
   - request-shape
+  - tool-surface
+  - usage-evidence
 related_components:
   - packages/hub/src/dsh/layout.ts
   - packages/hub/src/dsh/phase0-layout.ts
   - packages/hub/src/dsh/phase0.ts
   - packages/hub/src/dsh/snapshot.ts
+  - packages/hub/src/dsh/contract.ts
+  - packages/hub/src/dsh/pin.test.ts
 ---
 
 # Prove the request layout from recorded bodies, not from the intended order
@@ -33,7 +37,7 @@ Cache reuse over a provider prefix cache is a byte property: everything ahead of
 
 A probe answers the question the design cannot: record every request body a loopback mock provider receives during a pinned-dsh run, then judge those bodies with pure functions. The timeline episode ADR (`.agents/adr/proposed/architecture/2026-12-03-foreman-continuous-timeline-and-cache-episodes.md`) assigns the request layout to Phase 0 must-test 8, which is why the probe belongs to Phase 0 and not to a unit test; A-11 (`.agents/adr/implemented/process/2026-12-01-dsh-version-pin-and-composition-assert.md`) owns the pin and the per-profile composition assertion, not the layout-evidence assignment.
 
-Implemented here: the composer, the body scanner, the request-shape and count gates, and Phase 0's layout must-test. Not implemented, and never claimed by the evidence: the episode runtime, baseline freeze, rotation, Archive and Identity, and any cache-hit measurement. The evidence establishes *eligibility* on one pinned version; it says nothing about whether the provider served those bytes.
+Implemented here: the composer, the body scanner, the request-shape and count gates, the stage-1 model-visible tool-surface assertion, usage-field capture and Phase 0's layout must-test. The stage-1 surface keeps `tool-registry-native` mounted as runtime infrastructure, closes every model-visible tool row, pins `approval` to `never`, and treats an omitted `tools` field as the empty roster. Not implemented, and never claimed by the evidence: the episode runtime, baseline freeze, rotation, Archive and Identity, the MCP carrier, and any cache-hit measurement. The evidence establishes *eligibility* and the observed stage-1 wire shape on one pinned version; it says nothing about whether the provider served those bytes.
 
 ## Guidance
 
@@ -43,7 +47,7 @@ Implemented here: the composer, the body scanner, the request-shape and count ga
 
 3. **Scan the body positionally; never search the raw text globally.** A serialized body holds the marker escaped (`\n` becomes `\\n`), may repeat identical text in the system message, and may hold a literal backslash run that only looks like a newline escape. The scanner therefore walks the top-level object to the actual first `user` message, takes that message's text spans, matches the JSON-escaped needle inside them, and rejects a match whose preceding backslashes are odd (`\\n` is text, `\n` is a newline). That position-aware serialized-body cut is the one production uses; a literal byte search over the raw JSON is not a substitute, because the escaped marker it would look for does not occur literally in a real body.
 
-4. **Judge shape before comparing bytes, and keep recorder truncation apart from invalid JSON.** Gate every judged body as a JSON object with `messages` and `tools` arrays. Invalid JSON, a non-object, a missing field, or a duplicate top-level `messages` key is one `request-shape` finding, never an exception and never a fallback to string comparison. That finding is the whole judgment for a malformed body: while any judged body fails shape, the first-step, prefix and system comparisons are not run, because comparing the bytes of a request that is not a chat-completions body at all would only restate its unparsability. A body the recorder itself cut at its byte limit is `request-truncated` instead: it never reaches the shape gate or any comparison, since a cropped body can only fail as malformed, but it stays in the JSONL and in the `COUNT` line so the count gate still sees the episode it belonged to. Duplicate `messages` is refused rather than reconciled: the positional scanner enters the first field while `JSON.parse` keeps the last, so the two paths would otherwise judge different arrays.
+4. **Judge shape before comparing bytes, and keep recorder truncation apart from invalid JSON.** Gate every judged body as a JSON object with a `messages` array and a `tools` array when the field is present. On the pinned stage-1 runtime an empty tool surface is represented by an omitted `tools` field, so omission normalizes to the empty roster; a present non-array or non-empty table is a refusal. Invalid JSON, a non-object, a missing `messages` field, or a duplicate top-level `messages` key is one `request-shape` finding, never an exception and never a fallback to string comparison. That finding is the whole judgment for a malformed body: while any judged body fails shape, the first-step, prefix and system comparisons are not run, because comparing the bytes of a request that is not a chat-completions body at all would only restate its unparsability. A body the recorder itself cut at its byte limit is `request-truncated` instead: it never reaches the shape gate or any comparison, since a cropped body can only fail as malformed, but it stays in the JSONL and in the `COUNT` line so the count gate still sees the episode it belonged to. Duplicate `messages` is refused rather than reconciled: the positional scanner enters the first field while `JSON.parse` keeps the last, so the two paths would otherwise judge different arrays.
 
 5. **Gate exact main-loop counts, and keep the auxiliary evidence visible.** Define the expected main-loop request count per surface — two prompt turns for the SDK episode, one per headless one-shot — and fail the episode when its main-loop count differs, wherever the missing or extra request appeared. Distinguish an episode with zero recorded requests (the mock was never reached) from one that recorded only auxiliary requests (no main-loop candidate). Retain every request in the JSONL and in the per-episode `COUNT` line so the count gate stays auditable.
 
@@ -57,11 +61,19 @@ Implemented here: the composer, the body scanner, the request-shape and count ga
 
 10. **Prove the committed head, not the working tree.** Phase 0 is operator-run and CI never runs it, so its evidence is the only proof of what ships. Record the run against a clean checkout at the commit under acceptance, and compare the evidence timestamp with the commit time: evidence written before the commit proves some earlier tree. When that ordering fails, re-run at the head into a new directory and keep the superseded one rather than overwriting it.
 
+11. **Separate runtime infrastructure from the model-visible tool roster.** The pinned runtime needs `tool-registry-native` to start a turn, even when no tool may be exposed. Keep that row enabled, assert it in the profile contract, and close the named `jobs`, `agent-team` and `user-questions` rows plus every other `tool-*` row. Prove the product boundary on the wire: omitted `tools` and `tools: []` are the empty roster; any non-empty table stops the run. A row-name guess is not evidence, and closing the registry to make the roster look empty breaks the carrier.
+
+12. **Record usage as observed evidence, never as a routing or seal input.** Capture each reported count with its value, sentinel match, event type and prompt-turn ordinal, including `totalTokens` when the runtime reports it. On the pinned mock, uncached `inputTokens` is the prompt count minus the cache-read count; a clamped zero is a translation failure, not an absent field. Cache counters may explain a later measurement, but no route, outcome, retry, readiness or episode bound may read them.
+
+13. **Test the production verdict, not only its helper.** A regression that calls a parser or stop-builder can stay green after the procedure stops recording the stop. Put the complete test-8 decision in a shared function used by the procedure, drive an otherwise layout-valid populated request through it, and assert the report-level result: `go: false` with the exact request stop. The regression must fail when the shared stop recording is removed. Pin evidence must also require completed turn ends, because a request body exists before its outcome is known.
+
 ## Why This Matters
 
 Each gate closes a silent pass. Global text search would report a stable prefix on a body whose marker appears in a later field or as escaped text; a shrunken episode would report every remaining request as stable because the awkward one was filtered out; a shared final-signal latch would let one good turn cover a broken one; and untouched evidence would let a review approve a layout that no committed build ever produced. The probe's value is that it fails loudly on the pinned version and records what it saw, which is exactly the evidence a re-pin needs to invalidate.
 
 The distinction between recorded and measured matters too. These checks establish that the factory-authored prefix is byte-identical across the judged requests. They do not establish a cache hit share, they do not prove an episode runtime exists, and they carry no bound or threshold. Keeping that boundary in the document prevents later work from citing the probe as proof of a behavior it never exercised.
+
+The same boundary applies to the tool surface and usage stream. A mounted registry is infrastructure, not a product tool; an omitted `tools` field is the pinned runtime's empty-roster representation, not missing evidence. Usage counts are observations with provenance, not inputs to routing or episode policy. Treating either as a proxy for the other produces a carrier that cannot start or a cache policy that obeys the counters it was meant only to record.
 
 ## When to Apply
 
@@ -108,3 +120,5 @@ const mainCount = counts
 | Time (ISO-8601) | Seat | Model | Iteration | Scope |
 | --- | --- | --- | --- | --- |
 | 2026-12-03T14:58:26Z | writing-specialist | unknown | standalone / 14-foreman-cache-stable-episodes | initial capture of the request-layout probe mechanism, its fail-closed gates and its evidence discipline (observed attribution time; the exact edit time was not observed) |
+| 2026-12-05T18:04:48Z | project-manager | stepfun-cn/step-5 | iter-7 / 21-foreman-sdk-profile-and-wire | stage-1 registry infrastructure vs model-visible roster, omitted-tools normalization, usage value/event/turn evidence and production-verdict regression discipline |
+| 2026-12-05T18:18:38Z | fullstack-dev | ollama-cloud/deepseek-v4.1-flash:1017 | iter-7 / 21-foreman-sdk-profile-and-wire | PR #26 review fix — name the full stage-1 closure set (`jobs`, `agent-team`, `user-questions`, every other `tool-*` row) |
