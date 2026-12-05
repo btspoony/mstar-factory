@@ -382,10 +382,10 @@ class ResidentWire {
   }
 
   private async runClose(): Promise<TreeState> {
-    this.clearTimers();
     // A tree already being reclaimed has no protocol left; the proof is the reclaim's own.
     if (this.ended !== null) return this.ended;
-    // A turn in flight ends with the tree; the ladder below owns the shutdown, so no SIGKILL yet.
+    // A turn in flight ends with the tree and its armed timer is cleared here; the ladder below owns
+    // the shutdown, so no SIGKILL yet.
     this.latch("CHILD_EXITED");
     this.notify("shutdown", undefined);
     this.child.stdin?.end();

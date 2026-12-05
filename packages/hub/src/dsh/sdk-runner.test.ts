@@ -75,6 +75,41 @@ async function awaitDead(pid: number): Promise<boolean> {
   }
 }
 
+/**
+ * Counts the timers this process has armed, by their requested delay, so a driver timer that is
+ * cleared (`clearTimeout`) is distinguishable from one that stays armed and would fire later.
+ * Delegates to the real timer functions; restore() must run in a `finally`.
+ */
+function trackTimers(): { count(ms: number): number; restore(): void } {
+  const realSetTimeout = globalThis.setTimeout;
+  const realClearTimeout = globalThis.clearTimeout;
+  const pending = new Map<NodeJS.Timeout, number>();
+  globalThis.setTimeout = ((
+    handler: (...args: unknown[]) => void,
+    timeout?: number,
+    ...args: unknown[]
+  ): NodeJS.Timeout => {
+    let handle: NodeJS.Timeout;
+    handle = realSetTimeout((...inner: unknown[]) => {
+      pending.delete(handle);
+      handler(...inner, ...args);
+    }, timeout);
+    pending.set(handle, timeout ?? 0);
+    return handle;
+  }) as unknown as typeof globalThis.setTimeout;
+  globalThis.clearTimeout = ((handle: NodeJS.Timeout | undefined) => {
+    if (handle !== undefined) pending.delete(handle);
+    realClearTimeout(handle);
+  }) as typeof globalThis.clearTimeout;
+  return {
+    count: (ms) => [...pending.values()].filter((value) => value === ms).length,
+    restore: () => {
+      globalThis.setTimeout = realSetTimeout;
+      globalThis.clearTimeout = realClearTimeout;
+    },
+  };
+}
+
 async function open(executable: string, options: Partial<SdkOpenOptions> = {}) {
   return openSdkSession(
     { home, executable, patch: join(home.identity.path, "sdk.yml") },
@@ -955,6 +990,69 @@ setInterval(() => undefined, 1_000);
     expect(treeState(session.pgid)).toBe("gone");
     await new Promise((resolve) => setTimeout(resolve, 400));
     await expect(session.prompt("after")).resolves.toEqual({ ok: false, code: "CHILD_EXITED", partial: null });
+  });
+
+  it("clears the in-flight prompt timer synchronously when the session closes", async () => {
+    const executable = writeFake(
+      "timer-close",
+      `
+on("session/prompt", (frame) => {
+  reply(frame.id, { messageId: "m" });
+});
+`,
+    );
+    const opened = await open(executable, { promptTimeoutMs: 400 });
+    expect(opened.ok).toBe(true);
+    if (!opened.ok) return;
+    session = opened.session;
+
+    const probe = trackTimers();
+    try {
+      const ongoing = session.prompt("slow");
+      expect(probe.count(400)).toBe(1);
+      const closing = session.close();
+      // The close path clears the armed turn timer before the turn's own continuation can run.
+      expect(probe.count(400)).toBe(0);
+      const [outcome, state] = await Promise.all([ongoing, closing]);
+      expect(outcome).toMatchObject({ ok: false, code: "CHILD_EXITED" });
+      expect(state).toBe("gone");
+      expect(probe.count(400)).toBe(0);
+    } finally {
+      probe.restore();
+    }
+    expect(treeState(session.pgid)).toBe("gone");
+  });
+
+  it("clears the in-flight prompt timer synchronously when the session is killed", async () => {
+    const executable = writeFake(
+      "timer-kill",
+      `
+on("session/prompt", (frame) => {
+  reply(frame.id, { messageId: "m" });
+});
+setInterval(() => undefined, 1_000);
+`,
+    );
+    const opened = await open(executable, { promptTimeoutMs: 400 });
+    expect(opened.ok).toBe(true);
+    if (!opened.ok) return;
+    session = opened.session;
+
+    const probe = trackTimers();
+    try {
+      const ongoing = session.prompt("slow");
+      expect(probe.count(400)).toBe(1);
+      const killed = session.kill();
+      // The kill path clears the armed turn timer before the turn's own continuation can run.
+      expect(probe.count(400)).toBe(0);
+      const [outcome, state] = await Promise.all([ongoing, killed]);
+      expect(outcome).toMatchObject({ ok: false, code: "CHILD_EXITED" });
+      expect(state).toBe("gone");
+      expect(probe.count(400)).toBe(0);
+    } finally {
+      probe.restore();
+    }
+    expect(treeState(session.pgid)).toBe("gone");
   });
 
   it("refuses a home that changed since it opened with a null reclaim proof", async () => {
