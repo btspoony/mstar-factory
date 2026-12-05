@@ -48,7 +48,9 @@ export function migrateFactoryRegistry(db: LeaseDb): void {
     `);
     connection.exec("COMMIT");
   } catch (cause) {
-    connection.exec("ROLLBACK");
+    // SQLite auto-rolls back some failures (full disk, I/O error); a second ROLLBACK would
+    // replace the real cause with "cannot rollback - no transaction is active".
+    if (connection.isTransaction) connection.exec("ROLLBACK");
     throw cause;
   }
 }

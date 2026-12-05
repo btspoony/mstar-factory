@@ -306,12 +306,6 @@ describe("timelineModel", () => {
     expect(parts.map((part) => part.text).join("")).toBe(summary);
   });
 
-  it("keeps a reply row outside the Hub's frame whole and untagged", () => {
-    const summary = "cell says hi";
-    const model = timelineModel(shown([record(1, "reply", summary)]), UTC);
-    expect(model.rows[0]!.parts).toEqual([{ text: summary, presentation: "text" }]);
-  });
-
   it("announces an appended row as its localized time and the row's tagged parts", () => {
     const first = record(1, "event", "cell.ready → episode opened");
     const added = record(2, "reply", 'foreman reply: "on it"');
@@ -428,6 +422,25 @@ describe("timelineModel", () => {
     expect(surfaces).toContain(sanitizedReply);
     expect(surfaces).not.toContain(nameSentinel);
     expect(surfaces).not.toContain(replySentinel);
+  });
+
+  it("splits the frame from the body of a reply the Hub itself projected", () => {
+    // The producer's own frame, not a hand-written literal: an embedded quote, a line break and
+    // CJK body prove the splitter still binds to what `projectTimeline` emits.
+    const body = '他说 "done"，\n第二行';
+    const projected = projectTimeline([entry(1, "reply", body)]);
+    expect(projected.ok).toBe(true);
+    if (!projected.ok) return;
+    const [projectedRow] = projected.records;
+    expect(projectedRow!.summary).toBe(`foreman reply: "${body}"`);
+
+    const model = timelineModel(shown(projected.records), UTC);
+    expect(model.rows[0]!.parts).toEqual([
+      { text: 'foreman reply: "', presentation: "text", lang: "en" },
+      // The quoted archive body in any language: untagged, so it inherits the document's language.
+      { text: body, presentation: "text" },
+      { text: '"', presentation: "text", lang: "en" },
+    ]);
   });
 
   it("refuses a raw credential reply the way the route does, and renders only the fixed copy", () => {
