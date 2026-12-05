@@ -202,7 +202,6 @@ const personaPrefixLiteral: Rule = {
  * and registers no model-visible tool of its own.
  */
 export const STAGE1_CLOSED_ROWS = [
-  "jobs",
   "tool-jobs",
   "tool-web",
   "tool-todo",
@@ -229,6 +228,7 @@ const approvalPolicyNever: Rule = {
   },
 };
 
+/** The `jobs` row is enforced here, not through STAGE1_CLOSED_ROWS, so one regression yields one diagnostic. */
 const jobsUnmounted: Rule = {
   name: "jobs-unmounted",
   check: (tree) =>

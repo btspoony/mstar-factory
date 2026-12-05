@@ -321,7 +321,7 @@ function messageList(body: string): readonly ChatMessage[] | null {
   );
 }
 
-/** Why `body` is not a chat-completions object with `messages` and `tools` arrays; null when it is. */
+/** Why `body` is not a chat-completions object: it needs a `messages` array, `tools` may be omitted, and a present `tools` must be an array; null when valid. */
 function requestShape(body: string): string | null {
   let parsed: unknown;
   try {

@@ -1,7 +1,7 @@
 ---
 module: packages/hub/src/dsh
 date: 2026-12-03
-last_updated: 2026-12-06
+last_updated: 2026-12-05
 problem_type: architecture_pattern
 category: architecture-patterns
 severity: medium
@@ -61,7 +61,7 @@ Implemented here: the composer, the body scanner, the request-shape and count ga
 
 10. **Prove the committed head, not the working tree.** Phase 0 is operator-run and CI never runs it, so its evidence is the only proof of what ships. Record the run against a clean checkout at the commit under acceptance, and compare the evidence timestamp with the commit time: evidence written before the commit proves some earlier tree. When that ordering fails, re-run at the head into a new directory and keep the superseded one rather than overwriting it.
 
-11. **Separate runtime infrastructure from the model-visible tool roster.** The pinned runtime needs `tool-registry-native` to start a turn, even when no tool may be exposed. Keep that row enabled, assert it in the profile contract, and close every model-visible `tool-*`/job row. Prove the product boundary on the wire: omitted `tools` and `tools: []` are the empty roster; any non-empty table stops the run. A row-name guess is not evidence, and closing the registry to make the roster look empty breaks the carrier.
+11. **Separate runtime infrastructure from the model-visible tool roster.** The pinned runtime needs `tool-registry-native` to start a turn, even when no tool may be exposed. Keep that row enabled, assert it in the profile contract, and close the named `jobs`, `agent-team` and `user-questions` rows plus every other `tool-*` row. Prove the product boundary on the wire: omitted `tools` and `tools: []` are the empty roster; any non-empty table stops the run. A row-name guess is not evidence, and closing the registry to make the roster look empty breaks the carrier.
 
 12. **Record usage as observed evidence, never as a routing or seal input.** Capture each reported count with its value, sentinel match, event type and prompt-turn ordinal, including `totalTokens` when the runtime reports it. On the pinned mock, uncached `inputTokens` is the prompt count minus the cache-read count; a clamped zero is a translation failure, not an absent field. Cache counters may explain a later measurement, but no route, outcome, retry, readiness or episode bound may read them.
 
@@ -121,3 +121,4 @@ const mainCount = counts
 | --- | --- | --- | --- | --- |
 | 2026-12-03T14:58:26Z | writing-specialist | unknown | standalone / 14-foreman-cache-stable-episodes | initial capture of the request-layout probe mechanism, its fail-closed gates and its evidence discipline (observed attribution time; the exact edit time was not observed) |
 | 2026-12-05T18:04:48Z | project-manager | stepfun-cn/step-5 | iter-7 / 21-foreman-sdk-profile-and-wire | stage-1 registry infrastructure vs model-visible roster, omitted-tools normalization, usage value/event/turn evidence and production-verdict regression discipline |
+| 2026-12-05T18:18:38Z | fullstack-dev | ollama-cloud/deepseek-v4.1-flash:1017 | iter-7 / 21-foreman-sdk-profile-and-wire | PR #26 review fix — name the full stage-1 closure set (`jobs`, `agent-team`, `user-questions`, every other `tool-*` row) |

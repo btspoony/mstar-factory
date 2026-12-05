@@ -303,7 +303,7 @@ describe("stage-1 roster", () => {
       });
 
       it("fails an enabled jobs row", () => {
-        expect(names(checkContract(contract, [...tree, { id: "jobs" }]))).toEqual(["jobs-unmounted:jobs", "stage1-closed-rows:jobs"]);
+        expect(names(checkContract(contract, [...tree, { id: "jobs" }]))).toEqual(["jobs-unmounted:jobs"]);
       });
 
       it("fails each enabled stage-1 closed row naming the row", () => {
