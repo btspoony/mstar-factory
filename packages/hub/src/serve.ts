@@ -59,6 +59,15 @@ const shutdowns = new WeakMap<object, Promise<boolean>>();
  */
 const episodeOwners = new WeakMap<object, ForemanEpisodeService>();
 
+/** A failed stop is residual, never the error the caller reports or a reason to skip the lease close. */
+async function stopEpisodes(service: ForemanEpisodeService | undefined): Promise<void> {
+  try {
+    await service?.stop();
+  } catch (cause) {
+    console.error(`hub: episode stop failed: ${reason(cause)}`);
+  }
+}
+
 async function runShutdown(
   server: Pick<ServerHandle, "close">,
   db: Pick<LeaseDb, "close">,
@@ -74,7 +83,7 @@ async function runShutdown(
   }
   // The listener is closed, so no landing can queue another wake: the episode service refuses what
   // it still holds and waits for its child before the lease handle closes.
-  await episodeOwners.get(server)?.stop();
+  await stopEpisodes(episodeOwners.get(server));
   // Stopping deletes no on-disk cell: the listener and the lease handle close, nothing else.
   db.close();
   return true;
@@ -314,7 +323,7 @@ export async function startListener(
   } catch (cause) {
     // A-25: an occupied port is a named startup error, never a silent move to another port.
     // The episode service writes Archive rows through the lease db: it stops before that closes.
-    await episodes?.stop();
+    await stopEpisodes(episodes);
     db.close();
     // The built service pins the home descriptor; a start that never bound must release it. A stop
     // failure is secondary: the bind error stays the cause the caller reports.
@@ -328,7 +337,7 @@ export async function startListener(
   // The abort can land while the bind is in flight: close the listener before publishing a token.
   if (aborted(signal)) {
     await closeQuietly(server);
-    await episodes?.stop();
+    await stopEpisodes(episodes);
     db.close();
     throw cancel();
   }
@@ -339,7 +348,7 @@ export async function startListener(
     // The forced close also stops the acquired service before the lease closes.
     // A listening Hub whose token nobody can read is unreachable but alive; it stops instead.
     await closeQuietly(server);
-    await episodes?.stop();
+    await stopEpisodes(episodes);
     db.close();
     throw new Error(`HUB_TOKEN_UNWRITABLE: ${reason(cause)}`);
   }

@@ -13,9 +13,6 @@ export const FOREMAN_STANDING = [
 /** Limit of the composed first input, measured on its JSON string payload (the two quotes included), in UTF-8 bytes. */
 export const WORKING_SET_LIMIT_BYTES = 128 * 1024;
 
-/** Reserved for everything in the request body outside that payload — the system prompt, the tool schema and the JSON envelope: the Phase 0 recorder cap (256 KiB) minus the limit. */
-export const WORKING_SET_MARGIN_BYTES = 128 * 1024;
-
 export interface WorkingSetInput {
   /** The Identity snapshot's standing text. */
   readonly standing: string;

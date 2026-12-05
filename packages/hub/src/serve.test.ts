@@ -1413,6 +1413,14 @@ describe("hub episode wiring", () => {
     };
   }
 
+  /** An episode service whose stop rejects: every startup failure and shutdown path must survive it. */
+  function stuckEpisodes(): ForemanEpisodeService {
+    return {
+      wake: () => Promise.resolve({ status: "duplicate" }),
+      stop: () => Promise.reject(new Error("CHILD_STUCK")),
+    };
+  }
+
   /** A lease handle whose close is observable: the episode service must stop before it. */
   function orderedDb(order: string[]): NonNullable<ListenerSeams["openDb"]> {
     return (dir) => {
@@ -1485,6 +1493,48 @@ describe("hub episode wiring", () => {
     ).rejects.toThrow("HUB_PORT_OCCUPIED");
 
     expect(order).toEqual(["episodes.stop", "db.close"]);
+  });
+
+  it("keeps the bind cause and closes the lease db when the episode stop fails", async () => {
+    const order: string[] = [];
+    const log = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    await expect(
+      startListener(
+        { dir: stateDir() },
+        0,
+        trackingSeams({
+          runtime,
+          createEpisodes: stuckEpisodes,
+          createSignin: () => stubSignin(),
+          openDb: orderedDb(order),
+          startServer: async () => {
+            throw new Error("HUB_PORT_OCCUPIED");
+          },
+        }),
+      ),
+    ).rejects.toThrow("HUB_PORT_OCCUPIED");
+
+    expect(order).toEqual(["db.close"]);
+    expect(log).toHaveBeenCalledWith("hub: episode stop failed: CHILD_STUCK");
+  });
+
+  it("closes the lease db when the episode stop fails on shutdown", async () => {
+    const order: string[] = [];
+    const log = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    const hub = await startListener(
+      { dir: stateDir() },
+      0,
+      trackingSeams({
+        runtime,
+        createEpisodes: stuckEpisodes,
+        createSignin: () => stubSignin(),
+        openDb: orderedDb(order),
+      }),
+    );
+
+    await expect(stop(hub.server, hub.db)).resolves.toBe(true);
+    expect(order).toEqual(["db.close"]);
+    expect(log).toHaveBeenCalledWith("hub: episode stop failed: CHILD_STUCK");
   });
 
   it("stops the episode service on shutdown before the lease db closes", async () => {

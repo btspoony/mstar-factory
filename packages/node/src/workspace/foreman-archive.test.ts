@@ -280,20 +280,23 @@ describe("foreman replay projection", () => {
     expect(result.value.entries.map((entry) => entry.text)).toEqual(["entry 3"]);
   });
 
-  it("replayProjection requires throughSequence", async () => {
+  it("replayProjection cuts at throughSequence: cutoff 0 drops the row cutoff 3 returns", async () => {
     const db = await newDb();
     const claim = claimWake(db, claimFor("factory-a", "wake-1", "snap-1"));
     appendArchiveEntry(db, entryFor("factory-a", 3));
-
-    const result = replayProjection(db, {
+    const input = {
       factoryId: factoryId("factory-a"),
       identityVersion: claim.claim.identityVersion,
-      throughSequence: claim.claim.archiveAfter,
-    });
+    };
 
-    expect(result.ok).toBe(true);
-    if (!result.ok) throw new Error(result.error.code);
-    expect(result.value.entries).toEqual([]);
+    const atZero = replayProjection(db, { ...input, throughSequence: 0 });
+    const atThree = replayProjection(db, { ...input, throughSequence: 3 });
+
+    if (!atZero.ok) throw new Error(atZero.error.code);
+    if (!atThree.ok) throw new Error(atThree.error.code);
+    // One store, two cutoffs: the row exists either way and the bound is what decides.
+    expect(atZero.value.entries).toEqual([]);
+    expect(atThree.value.entries.map((entry) => entry.text)).toEqual(["entry 3"]);
   });
 
   it("returns only entries up to throughSequence", async () => {
