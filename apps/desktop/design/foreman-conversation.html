@@ -26,6 +26,11 @@
         background: var(--stage);
         color: var(--ink);
         font: 14.5px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", "Helvetica Neue", Arial, sans-serif;
+        min-height: 100vh;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        padding: 28px 16px;
       }
       :focus-visible { outline: 2px solid var(--bubble-user); outline-offset: 2px; }
       .sr-only {
@@ -53,7 +58,6 @@
         border-radius: 20px;
         box-shadow: 0 24px 70px rgba(0, 0, 0, 0.55);
         overflow: hidden;
-        margin: 28px auto;
       }
       [data-unit="panel"][hidden="hidden"] { display: none; }
       [data-unit="panel-head"] {
