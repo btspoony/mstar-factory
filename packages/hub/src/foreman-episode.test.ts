@@ -101,6 +101,13 @@ function input(cell = "cell-1"): WakeInput {
   return { factoryId: FACTORY, cellId: cellId(cell), event: "cell.ready" };
 }
 
+/** A hold is always granted here: the test asks for one while the lease is free. */
+async function acquired(lease: ChildLease): Promise<ChildLeaseHold> {
+  const hold = await lease.acquire();
+  if (hold === null) throw new Error("expected a hold");
+  return hold;
+}
+
 function service(
   db: LeaseDb,
   runner: DshRunner,
@@ -658,5 +665,88 @@ describe("foreman episode service", () => {
     expect(lease.latched).toBe(true);
     expect(await lease.acquire()).toBeNull();
     expect(await episodes.wake(input("cell-2"))).toEqual({ status: "unsuccessful", reason: "child-unreclaimed" });
+  });
+
+  it("refuses a hold handed off after stop and never starts its child", async () => {
+    const db = open(await newDir());
+    const lease = createChildLease();
+    // The service's own hold is watched so its release state is observed after the lease stops.
+    const released: string[] = [];
+    const watch = (hold: ChildLeaseHold | null): ChildLeaseHold | null =>
+      hold === null
+        ? null
+        : {
+            release: (state) => {
+              released.push(state);
+              hold.release(state);
+            },
+          };
+    const watched: ChildLease = {
+      acquire: () => lease.acquire().then(watch),
+      tryAcquire: () => watch(lease.tryAcquire()),
+      get latched() {
+        return lease.latched;
+      },
+      stop: () => lease.stop(),
+    };
+    const { runner, calls } = recorder();
+    const episodes = service(db, runner, [], watched);
+    const blocker = await acquired(lease);
+
+    const waking = episodes.wake(input("cell-1"));
+    // The wake waits at acquire: only its opening record exists yet.
+    expect(transitions(db, "cell-1")).toEqual(["opened"]);
+
+    // The handoff resolves the waiting acquire synchronously; stop() wins the race to its continuation.
+    blocker.release("gone");
+    const stopping = episodes.stop();
+    const [result] = await Promise.all([waking, stopping]);
+
+    expect(result).toEqual({ status: "unsuccessful", reason: "hub-stopping" });
+    expect(calls).toHaveLength(0);
+    expect(transitions(db, "cell-1")).toEqual(["opened", "refused"]);
+    expect(forWake(db, "cell-1").map((row) => row.kind)).toEqual(["event", "outcome"]);
+    expect(forWake(db, "cell-1")[1]?.text).toBe(OUTCOME_REFUSED);
+    // The already-granted hold went back as gone and did not latch the lease.
+    expect(released).toEqual(["gone"]);
+    expect(lease.latched).toBe(false);
+  });
+
+  it("records a pending acquire refused by stop as opened then refused", async () => {
+    const db = open(await newDir());
+    const lease = createChildLease();
+    const { runner, calls } = recorder();
+    const episodes = service(db, runner, [], lease);
+    const blocker = await acquired(lease);
+
+    const waking = episodes.wake(input("cell-1"));
+    expect(transitions(db, "cell-1")).toEqual(["opened"]);
+
+    const stopping = episodes.stop();
+    const [result] = await Promise.all([waking, stopping]);
+
+    expect(result).toEqual({ status: "unsuccessful", reason: "hub-stopping" });
+    expect(calls).toHaveLength(0);
+    // A refused wake never claims admission: no admitted row, no child.
+    expect(transitions(db, "cell-1")).toEqual(["opened", "refused"]);
+    blocker.release("gone");
+  });
+
+  it("records a pending acquire refused by the latch as opened then refused", async () => {
+    const db = open(await newDir());
+    const lease = createChildLease();
+    const { runner, calls } = recorder();
+    const episodes = service(db, runner, [], lease);
+    const blocker = await acquired(lease);
+
+    const waking = episodes.wake(input("cell-1"));
+    expect(transitions(db, "cell-1")).toEqual(["opened"]);
+
+    blocker.release("alive");
+    expect(await waking).toEqual({ status: "unsuccessful", reason: "child-unreclaimed" });
+
+    expect(lease.latched).toBe(true);
+    expect(calls).toHaveLength(0);
+    expect(transitions(db, "cell-1")).toEqual(["opened", "refused"]);
   });
 });

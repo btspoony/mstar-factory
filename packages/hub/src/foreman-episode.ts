@@ -228,6 +228,14 @@ export function createForemanEpisodeService(deps: ForemanEpisodeDeps): ForemanEp
     });
     if (!measure.ok) return refuse(item, measure.refusal);
 
+    const hold = lease.tryAcquire() ?? (await lease.acquire());
+    if (hold === null) return refuse(item, stopped ? "hub-stopping" : "child-unreclaimed");
+    // A hold handed off by the holder's release just before stop() resumes here after stop began.
+    if (stopped) {
+      hold.release("gone");
+      return refuse(item, "hub-stopping");
+    }
+
     appendEpisodeTransition(db, {
       factoryId,
       wakeId,
@@ -235,9 +243,6 @@ export function createForemanEpisodeService(deps: ForemanEpisodeDeps): ForemanEp
       transition: "admitted",
       at: timestamp(),
     });
-
-    const hold = lease.tryAcquire() ?? (await lease.acquire());
-    if (hold === null) return refuse(item, stopped ? "hub-stopping" : "child-unreclaimed");
 
     const controller = new AbortController();
     active = controller;
