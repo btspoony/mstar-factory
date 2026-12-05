@@ -151,6 +151,52 @@ describe("conversationView", () => {
     expect(view.turn.humanSequence).toBe(4);
   });
 
+  it("a lost answer settled by its same-ID duplicate keeps the success", () => {
+    const answered = snapshot([human(3), foreman(4)]);
+    const view = drive([
+      read(snapshot()),
+      started(TURN, "hello"),
+      lost(),
+      read(snapshot([human(3)], { inFlight: true, humanSequence: 3 })),
+      read(answered),
+      started(TURN, "hello"),
+      settled({ status: "duplicate", humanSequence: 3 }),
+    ]);
+    expect(view.candidate).toBeNull();
+    expect(view.lastOutcome).toEqual({ kind: "success", sequence: 3 });
+    expect(conversationState(view)).toBe("success");
+    const reread = conversationView(view, read(answered, view.admissionGeneration));
+    expect(reread.lastOutcome).toEqual({ kind: "success", sequence: 3 });
+    expect(conversationState(reread)).toBe("success");
+  });
+
+  it("a duplicate derives the success from a reply even after the outcome was cleared", () => {
+    const view = drive([
+      read(snapshot()),
+      started(TURN),
+      lost(),
+      read(snapshot([human(3)], { inFlight: true, humanSequence: 3 })),
+      read(snapshot([human(3), foreman(4)])),
+      edited,
+      started(TURN),
+      settled({ status: "duplicate", humanSequence: 3 }),
+    ]);
+    expect(view.lastOutcome).toEqual({ kind: "success", sequence: 3 });
+    expect(conversationState(view)).toBe("success");
+  });
+
+  it("a duplicate without a reply does not invent a success", () => {
+    const view = drive([
+      read(snapshot([human(4)])),
+      started(),
+      settled({ status: "duplicate", humanSequence: 4 }),
+    ]);
+    expect(view.candidate).toBeNull();
+    expect(view.turn).toEqual({ inFlight: false, humanSequence: 4 });
+    expect(view.lastOutcome).toBeNull();
+    expect(conversationState(view)).toBe("idle");
+  });
+
   it("a refused send restores the exact draft and the same turnId", () => {
     const text = "  keep this\n";
     const view = drive([

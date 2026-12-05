@@ -70,6 +70,17 @@ export type ConversationEvent =
   | { readonly type: "send-failed"; readonly turnId: string; readonly text: string }
   | { readonly type: "draft-edited" };
 
+/** Whether the recorded human turn `sequence` already has a Foreman reply after it. */
+function hasForemanReply(
+  entries: readonly ConversationEntry[],
+  sequence: number,
+): boolean {
+  const own = entries.findIndex(
+    (entry) => entry.sequence === sequence && entry.role === "human",
+  );
+  return own !== -1 && entries.slice(own + 1).some((entry) => entry.role === "foreman");
+}
+
 /** The reply to the turn the last read still showed in flight, if this read settled it with one. */
 function settledOutcome(
   previous: ConversationView,
@@ -83,12 +94,9 @@ function settledOutcome(
   ) {
     return previous.lastOutcome;
   }
-  const own = snapshot.entries.findIndex(
-    (entry) => entry.sequence === sequence && entry.role === "human",
-  );
-  const replied =
-    own !== -1 && snapshot.entries.slice(own + 1).some((entry) => entry.role === "foreman");
-  return replied ? { kind: "success", sequence } : previous.lastOutcome;
+  return hasForemanReply(snapshot.entries, sequence)
+    ? { kind: "success", sequence }
+    : previous.lastOutcome;
 }
 
 export function conversationView(
@@ -154,15 +162,31 @@ export function conversationView(
           restoredDraft: { text: candidate.text, turnId: candidate.turnId },
         };
       }
+      const sequence = outcome.humanSequence;
+      if (outcome.status === "admitted") {
+        return {
+          ...previous,
+          candidate: null,
+          admissionGeneration: previous.admissionGeneration + 1,
+          turn: { inFlight: true, humanSequence: sequence },
+          lastOutcome: null,
+          restoredDraft: null,
+        };
+      }
+      // A duplicate is a turn already recorded: its reply, if any, is what keeps the success.
+      const prior = previous.lastOutcome;
+      const success =
+        prior?.kind === "success" && prior.sequence === sequence
+          ? prior
+          : hasForemanReply(previous.entries, sequence)
+            ? { kind: "success" as const, sequence }
+            : null;
       return {
         ...previous,
         candidate: null,
         admissionGeneration: previous.admissionGeneration + 1,
-        turn:
-          outcome.status === "admitted"
-            ? { inFlight: true, humanSequence: outcome.humanSequence }
-            : { inFlight: previous.turn.inFlight, humanSequence: outcome.humanSequence },
-        lastOutcome: null,
+        turn: { inFlight: previous.turn.inFlight, humanSequence: sequence },
+        lastOutcome: success,
         restoredDraft: null,
       };
     }
