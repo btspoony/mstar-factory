@@ -179,3 +179,28 @@ class:           none (redaction)
 reason:          not product UI. The removals are listed in the redaction record above; the state
                  matrix moved into the tracked JSON block so no comparison unit was lost.
 ```
+
+### Composer elevation
+
+```
+unit:            composer
+baseline:        a 1px border, no box-shadow
+implementation:  the same border; the composer is separated by tone, not elevation
+class:           decision
+reason:          the plan named a composer shadow, but the baseline is silent on composer
+                 elevation. No shadow is invented; the border is the only separation from the
+                 panel. Rejected: adding a shadow the prototype never had.
+```
+
+### Single width breakpoint
+
+```
+unit:            panel
+baseline:        one width breakpoint, max-width 560px, plus prefers-reduced-motion: no-preference
+implementation:  the same one width breakpoint
+class:           decision
+reason:          the panel is a fixed-width overlay on the existing console; a second responsive
+                 width breakpoint would be invented. The DESIGN.md Level 1 breakpoint item records
+                 this silence rather than adding a value the baseline does not carry. Rejected: a
+                 fluid panel with an extra breakpoint.
+```
