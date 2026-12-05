@@ -100,6 +100,8 @@ export interface ResidentEpisode {
   seal(reason: SealReason): Promise<void>;
   /** Aborts a turn in flight and seals with `drain`; resolves like `seal`. */
   drain(): Promise<void>;
+  /** Registers the observer the service runs after every reclaim completes; the last registration wins. */
+  onReclaimed(handler: () => void): void;
 }
 
 interface TailRow {
@@ -277,6 +279,7 @@ export function createResidentEpisode(deps: ResidentDeps): ResidentEpisode {
   let idleTimer: NodeJS.Timeout | null = null;
   let unavailableAlarmed = false;
   let openCount = 0;
+  let reclaimed: (() => void) | undefined;
 
   const timestamp = (): string => new Date(now()).toISOString();
 
@@ -380,6 +383,8 @@ export function createResidentEpisode(deps: ResidentDeps): ResidentEpisode {
         pendingSeal = null;
         reclaiming = null;
         settle();
+        // The safe boundary: a wake deferred behind this episode may run now.
+        reclaimed?.();
       }
     })();
     return gate;
@@ -651,6 +656,9 @@ export function createResidentEpisode(deps: ResidentDeps): ResidentEpisode {
     state: () => ({ inFlight, humanSequence }),
     isOpen: () => episode !== null,
     seal,
+    onReclaimed(handler: () => void): void {
+      reclaimed = handler;
+    },
     async drain(): Promise<void> {
       stopping = true;
       turnAbort?.abort();

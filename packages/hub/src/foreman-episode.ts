@@ -209,7 +209,10 @@ export function createForemanEpisodeService(deps: ForemanEpisodeDeps): ForemanEp
     if (resident === undefined) return undefined;
     if (!residents.has(factoryId)) {
       recover();
-      residents.set(factoryId, resident(factoryId));
+      const target = resident(factoryId);
+      // The resident's other seals are the safe boundary a deferred wake waits for.
+      target?.onReclaimed(() => residentReclaimed(factoryId));
+      residents.set(factoryId, target);
     }
     return residents.get(factoryId);
   };
@@ -218,10 +221,14 @@ export function createForemanEpisodeService(deps: ForemanEpisodeDeps): ForemanEp
   let draining: Promise<void> | undefined;
   let active: AbortController | undefined;
   let stopped = false;
-  /** Wakes claimed while a resident episode was open; the deferral timer hands them to the drain. */
-  const deferred: DeferredWake[] = [];
-  let deferralTimer: unknown;
-  let expiring: Promise<void> | undefined;
+  /** Wakes claimed while their factory's resident episode was open, in claim order. */
+  const deferred = new Map<FactoryId, DeferredWake[]>();
+  /** One armed timer per factory: its oldest deferred wake's deadline. */
+  const deferralTimers = new Map<FactoryId, unknown>();
+  /** Human turns inside an admission; a wake released by a reclaim waits for them. */
+  const admittingTurns = new Map<FactoryId, number>();
+  /** Expiries in progress; stop() waits for every one of them. */
+  const expiring = new Set<Promise<void>>();
 
   const timestamp = (): string => new Date(now()).toISOString();
 
@@ -388,23 +395,33 @@ export function createForemanEpisodeService(deps: ForemanEpisodeDeps): ForemanEp
     });
   };
 
-  const clearDeferral = (): void => {
-    if (deferralTimer === undefined) return;
-    clearTimer(deferralTimer);
-    deferralTimer = undefined;
+  const clearDeferral = (factoryId: FactoryId): void => {
+    const timer = deferralTimers.get(factoryId);
+    if (timer === undefined) return;
+    clearTimer(timer);
+    deferralTimers.delete(factoryId);
   };
 
-  /** A sealed resident has released the slot: every deferred wake joins the drain in claim order. */
-  const releaseDeferred = (): void => {
-    clearDeferral();
-    for (const item of deferred.splice(0)) queue.push(item);
+  /** That factory's resident has released the slot: its deferred wakes join the drain in claim order. */
+  const releaseDeferred = (factoryId: FactoryId): void => {
+    clearDeferral(factoryId);
+    const items = deferred.get(factoryId);
+    if (items === undefined) return;
+    deferred.delete(factoryId);
+    queue.push(...items);
     drain();
   };
 
-  const expire = async (): Promise<void> => {
-    const oldest = deferred[0];
-    if (stopped || oldest === undefined) return;
-    const target = residentFor(oldest.input.factoryId);
+  /** Another seal of that factory's resident is the safe boundary; a turn inside its admission goes first. */
+  const residentReclaimed = (factoryId: FactoryId): void => {
+    if ((admittingTurns.get(factoryId) ?? 0) > 0) return;
+    releaseDeferred(factoryId);
+  };
+
+  const expire = async (factoryId: FactoryId): Promise<void> => {
+    const pending = deferred.get(factoryId);
+    if (stopped || pending === undefined || pending.length === 0) return;
+    const target = residentFor(factoryId);
     if (target !== undefined && target.isOpen()) {
       // Sealing waits for the turn boundary, so a human turn in flight always ends first.
       try {
@@ -416,25 +433,27 @@ export function createForemanEpisodeService(deps: ForemanEpisodeDeps): ForemanEp
     }
     // stop() voids the queue itself; a raced expiry must not hand a voided wake to the drain.
     if (stopped) return;
-    releaseDeferred();
+    releaseDeferred(factoryId);
   };
 
-  const armDeferral = (): void => {
-    if (deferralTimer !== undefined) return;
-    const oldest = deferred[0];
+  const armDeferral = (factoryId: FactoryId): void => {
+    if (deferralTimers.has(factoryId)) return;
+    const oldest = deferred.get(factoryId)?.[0];
     if (oldest === undefined) return;
     const remaining = oldest.queuedAt + deferralBoundMs - now();
-    deferralTimer = setTimer(() => {
-      deferralTimer = undefined;
-      expiring = expire()
+    const timer = setTimer(() => {
+      deferralTimers.delete(factoryId);
+      const running = expire(factoryId)
         .catch((cause) => {
           const detail = cause instanceof Error ? cause.message : String(cause);
           console.error(`hub: resident deferral expiry failed: ${detail}`);
         })
         .finally(() => {
-          expiring = undefined;
+          expiring.delete(running);
         });
+      expiring.add(running);
     }, remaining > 0 ? remaining : 0);
+    deferralTimers.set(factoryId, timer);
   };
 
   const service: ForemanEpisodeService = {
@@ -476,8 +495,11 @@ export function createForemanEpisodeService(deps: ForemanEpisodeDeps): ForemanEp
         const item: QueuedWake = { input, claim: claimed.claim, openingSequence: opening.sequence, settle, reject };
         // An open resident owns the one child slot: the wake defers behind it and never drains.
         if (residentFor(input.factoryId)?.isOpen() === true) {
-          deferred.push({ ...item, queuedAt: now() });
-          armDeferral();
+          const entry: DeferredWake = { ...item, queuedAt: now() };
+          const items = deferred.get(input.factoryId);
+          if (items === undefined) deferred.set(input.factoryId, [entry]);
+          else items.push(entry);
+          armDeferral(input.factoryId);
           return;
         }
         queue.push(item);
@@ -487,8 +509,11 @@ export function createForemanEpisodeService(deps: ForemanEpisodeDeps): ForemanEp
     async stop(): Promise<void> {
       stopped = true;
       // A deferred wake is never swapped to a prompt after stop: it is refused like a queued one.
-      clearDeferral();
-      for (const item of deferred.splice(0)) item.settle(refuse(item, "hub-stopping"));
+      for (const factoryId of [...deferralTimers.keys()]) clearDeferral(factoryId);
+      for (const [factoryId, items] of [...deferred.entries()]) {
+        deferred.delete(factoryId);
+        for (const item of items) item.settle(refuse(item, "hub-stopping"));
+      }
       // Residents first: each proves its tree gone before the headless queue drains.
       for (const target of residents.values()) {
         try {
@@ -501,20 +526,30 @@ export function createForemanEpisodeService(deps: ForemanEpisodeDeps): ForemanEp
       // A pending acquire is cut short; a hold in use is released by its own run.
       lease.stop();
       active?.abort();
-      // An expiry already sealing its resident must settle before stop resolves.
-      while (expiring !== undefined) await expiring;
+      // Every expiry already sealing its resident must settle before stop resolves.
+      while (expiring.size > 0) await Promise.all([...expiring]);
       // The active episode settles through the run's own outcome; queued wakes are refused by drain.
       while (draining !== undefined) await draining;
     },
   };
 
   if (resident !== undefined) {
-    service.turn = (input) => {
-      if (stopped) return Promise.resolve({ status: "refused", reason: "hub-stopping" });
+    service.turn = async (input) => {
+      if (stopped) return { status: "refused", reason: "hub-stopping" };
       const target = residentFor(input.factoryId);
-      return target === undefined
-        ? Promise.resolve({ status: "refused", reason: "sdk-unavailable" })
-        : target.submit({ turnId: input.turnId, text: input.text });
+      if (target === undefined) return { status: "refused", reason: "sdk-unavailable" };
+      admittingTurns.set(input.factoryId, (admittingTurns.get(input.factoryId) ?? 0) + 1);
+      try {
+        return await target.submit({ turnId: input.turnId, text: input.text });
+      } finally {
+        const left = (admittingTurns.get(input.factoryId) ?? 1) - 1;
+        if (left > 0) admittingTurns.set(input.factoryId, left);
+        else {
+          admittingTurns.delete(input.factoryId);
+          // An admission that ended without an episode is a safe boundary the reclaim hook missed.
+          if (residentFor(input.factoryId)?.isOpen() !== true) releaseDeferred(input.factoryId);
+        }
+      }
     };
     service.conversationState = (factoryId) =>
       residentFor(factoryId)?.state() ?? { inFlight: false, humanSequence: null };
