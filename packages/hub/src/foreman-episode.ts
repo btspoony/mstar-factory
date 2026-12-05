@@ -305,6 +305,12 @@ export function createForemanEpisodeService(deps: ForemanEpisodeDeps): ForemanEp
 
   return {
     wake(input: WakeInput): Promise<WakeResult> {
+      // A stopped service may already be behind the lease handle's close, so it refuses before the
+      // claim: the insert-once claim is not spent, and no transition or Archive row is written.
+      if (stopped) {
+        publish({ factoryId: input.factoryId, cellId: input.cellId, status: "unsuccessful", reason: "hub-stopping" });
+        return Promise.resolve({ status: "unsuccessful", reason: "hub-stopping" });
+      }
       const wakeId = `cell.ready:${input.cellId}`;
       const claimed = claimWake(db, {
         factoryId: input.factoryId,

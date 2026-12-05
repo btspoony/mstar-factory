@@ -595,8 +595,11 @@ async function handle(
 
     deps.store.putCell(landed.cell);
     deps.bus.emit({ type: "cell.created", cell: landed.cell });
-    // Not awaited: the landing's answer is unchanged, and a wake never fails it.
-    void deps.episodes?.wake({ factoryId: landed.cell.factoryId, cellId: landed.cell.id, event: "cell.ready" });
+    // Not awaited: the synchronous claim and the asynchronous episode both run behind a promise
+    // whose failure is swallowed here, so the landing's answer is unchanged and nothing goes unhandled.
+    void Promise.resolve()
+      .then(() => deps.episodes?.wake({ factoryId: landed.cell.factoryId, cellId: landed.cell.id, event: "cell.ready" }))
+      .catch(() => undefined);
     json(res, 201, landed.cell);
     return;
   }

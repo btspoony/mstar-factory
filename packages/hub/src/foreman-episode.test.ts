@@ -525,6 +525,26 @@ describe("foreman episode service", () => {
     expect(calls).toHaveLength(1);
   });
 
+  it("resolves hub-stopping without a claim or a row when already stopped", async () => {
+    const db = open(await newDir());
+    const events: ForemanEpisodeEvent[] = [];
+    const { runner, calls } = recorder();
+    const episodes = service(db, runner, events);
+    await episodes.stop();
+
+    const result = await episodes.wake(input());
+
+    expect(result).toEqual({ status: "unsuccessful", reason: "hub-stopping" });
+    // The insert-once claim is not spent: no claim, no transition, no Archive row, no child.
+    expect(claims(db)).toEqual([]);
+    expect(transitions(db, "cell-1")).toEqual([]);
+    expect(rows(db)).toEqual([]);
+    expect(calls).toHaveLength(0);
+    expect(events).toEqual([
+      { factoryId: FACTORY, cellId: cellId("cell-1"), status: "unsuccessful", reason: "hub-stopping" },
+    ]);
+  });
+
   it("keeps token-shaped fixtures out of the archive, the bus and logs", async () => {
     const db = open(await newDir());
     const events: ForemanEpisodeEvent[] = [];

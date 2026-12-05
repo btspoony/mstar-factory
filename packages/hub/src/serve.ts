@@ -203,8 +203,12 @@ function productionSignin(runtime: SigninRuntime, bus: Bus): SigninService {
 
 /**
  * Production service: one runner inside the managed home the runtime was handed over with. The
- * runtime carries the approved identity, and re-opening it proves the same inode and the Hub's
- * ownership marker; the descriptor lives exactly as long as the service, which releases it on stop.
+ * runtime carries the approved identity and never a `ManagedHome`, so the home is re-opened from it:
+ * `openManagedHome` proves the same device/inode through the held descriptor and requires the Hub's
+ * ownership marker, and it releases a descriptor it opened on a path that then fails. A home that no
+ * longer matches refuses with its own `DSH_HOME_*` error, which fails the Hub start rather than
+ * degrading it to an episode-less Hub. The descriptor behind a built service is released by its
+ * `stop()`, so it lives exactly as long as the service.
  */
 function productionEpisodes(runtime: SigninRuntime, db: LeaseDb): ForemanEpisodeService | undefined {
   const headlessPatch = PROFILE_PATCHES.headless;

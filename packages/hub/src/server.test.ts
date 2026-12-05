@@ -9,13 +9,14 @@ import { PassThrough } from "node:stream";
 import { promisify } from "node:util";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { WebSocket } from "ws";
-import { cellId, factoryId, type Cell, type Factory } from "@mstar-factory/node";
+import { cellId, factoryId, listArchiveEntries, type Cell, type Factory } from "@mstar-factory/node";
 import { acquireLease, listLeases, openLeaseDb, type LeaseDb } from "@mstar-factory/node/src/workspace/lease.js";
 import { worktreePathFor } from "@mstar-factory/node/src/workspace/worktree.js";
 import { createBus, type Bus, type BusEvent } from "./bus.js";
 import type { TreeChild, TreeExit, TreeOptions } from "./dsh/process.js";
+import type { RunRequest } from "./dsh/runner.js";
 import type { ProbeReport } from "./env-probe.js";
-import type { ForemanEpisodeService, WakeInput, WakeResult } from "./foreman-episode.js";
+import { createForemanEpisodeService, type ForemanEpisodeService, type WakeInput, type WakeResult } from "./foreman-episode.js";
 import { startServer, type HubDeps, type ServerHandle } from "./server.js";
 import { createSigninService, type SigninAttempt, type SigninRuntime, type SigninService } from "./signin.js";
 import { createStore } from "./store.js";
@@ -502,6 +503,82 @@ describe("hub server", () => {
     expect(deps.episodes).toBeUndefined();
     expect(created.status).toBe(201);
     expect(aCellBody(created.body).state).toBe("READY");
+  });
+
+  it("a synchronous throw from wake does not fail the landing", async () => {
+    let attempted = false;
+    const { base } = await startHub(0, undefined, {
+      episodes: {
+        wake: () => {
+          attempted = true;
+          throw new Error("WAKE_THREW");
+        },
+        stop: () => Promise.resolve(),
+      },
+    });
+    const repo = await newRepo();
+    const factory = await createFactory(base);
+
+    const created = await createCell(base, factory.id, { repo, charterText: "# charter\n" });
+
+    expect(attempted).toBe(true);
+    expect(created.status).toBe(201);
+    expect(aCellBody(created.body).state).toBe("READY");
+  });
+
+  it("an asynchronous rejection from wake is handled and leaves no unhandled rejection", async () => {
+    const unhandled: unknown[] = [];
+    const onUnhandled = (cause: unknown): void => {
+      unhandled.push(cause);
+    };
+    process.on("unhandledRejection", onUnhandled);
+    try {
+      const { base } = await startHub(0, undefined, {
+        episodes: {
+          wake: () => Promise.reject(new Error("WAKE_REJECTED")),
+          stop: () => Promise.resolve(),
+        },
+      });
+      const repo = await newRepo();
+      const factory = await createFactory(base);
+
+      const created = await createCell(base, factory.id, { repo, charterText: "# charter\n" });
+
+      expect(created.status).toBe(201);
+      expect(aCellBody(created.body).state).toBe("READY");
+      // An unhandled rejection is reported once the microtask queue drains; a macrotask turn sees it.
+      await new Promise((settle) => setImmediate(settle));
+      expect(unhandled).toEqual([]);
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+    }
+  });
+
+  it("a landing that finishes after the episode service stopped still answers 201 and starts no episode", async () => {
+    const db = await newDb();
+    const runs: RunRequest[] = [];
+    const episodes = createForemanEpisodeService({
+      db,
+      runner: {
+        run: (request) => {
+          runs.push(request);
+          return Promise.resolve({ ok: true, stdout: "", stderr: "" });
+        },
+      },
+      headlessArgs: ["--profile", "headless", "--json", "-"],
+    });
+    await episodes.stop();
+    const { base } = await startHub(0, db, { episodes });
+    const repo = await newRepo();
+    const factory = await createFactory(base);
+
+    const created = await createCell(base, factory.id, { repo, charterText: "# charter\n" });
+
+    expect(created.status).toBe(201);
+    expect(aCellBody(created.body).state).toBe("READY");
+    // No child, and no Archive row: the stopped service refuses before it spends the wake claim.
+    expect(runs).toEqual([]);
+    expect(listArchiveEntries(db, factoryId(factory.id))).toEqual([]);
   });
 
   it("takes the first free pool slice and skips one already leased", async () => {
