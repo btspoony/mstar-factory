@@ -310,7 +310,7 @@ export async function startListener(
     server = await (seams?.startServer ?? startServer)({
       port,
       deps: {
-        store: createStore(),
+        store: createStore(db),
         bus,
         db,
         token,

@@ -58,7 +58,7 @@ Read-only is the hard part. Every layer can produce a plausible success while br
 
 - A read-only view that rewrites rows destroys the only evidence a future reader has: a corrected timeline and a corrupt archive become indistinguishable.
 - Refusal is the only answer that keeps both properties at once — no partial render and no secret echo. A message carrying the offending text is a leak channel that looks like a helpful diagnostic.
-- Shape validation without instant validation fails exactly where recovery is impossible: the renderer has already committed the new records when `Date.parse` throws, so last-good data is gone and no later check can restore it.
+- Shape validation without instant validation fails exactly where recovery is impossible: `Date.parse` answers `NaN` rather than throwing, so the invalid date only surfaces when the renderer formats it — `Intl.DateTimeFormat.format` (as a `toISOString` round-trip) throws `RangeError` — and by then the new records are already committed, so last-good data is gone and no later check can restore it.
 - A trusted shell boundary keeps one authority per boundary. Two shape checks in two languages drift; a second check in TypeScript adds no protection because the shell is the last point able to refuse before IPC.
 - Without a read generation, a slow answer silently reinstates stale records and clears a `busy` that a newer read still owns.
 - Preserving `factoryName` through a failed empty read is what makes recovery announce rows instead of presenting them as if they had always been there.

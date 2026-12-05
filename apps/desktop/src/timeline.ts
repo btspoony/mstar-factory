@@ -32,11 +32,15 @@ export interface TimelineRowModel {
   readonly visibleTime: string;
   /** The full localized date, time and zone. */
   readonly accessibleTime: string;
+  /** The locale the two times above were formatted in: the `time` element's language tag. */
+  readonly timeLang: string;
   readonly parts: readonly TimelineTextPart[];
 }
 
 export interface TimelineModel {
   readonly heading: string;
+  /** The section's copy is English whatever the document's language; the rows carry their own tags. */
+  readonly lang: "en";
   readonly busy: boolean;
   /** The state's exact copy; null for `records`. */
   readonly status: string | null;
@@ -90,20 +94,22 @@ export function timelineView(
 export function timelineTime(
   iso: string,
   locale?: { readonly locale?: string; readonly timeZone?: string },
-): { readonly visible: string; readonly accessible: string } {
+): { readonly visible: string; readonly accessible: string; readonly lang: string } {
   const date = new Date(iso);
-  const visible = new Intl.DateTimeFormat(locale?.locale, {
+  const visibleFormat = new Intl.DateTimeFormat(locale?.locale, {
     hour: "2-digit",
     minute: "2-digit",
     hourCycle: "h23",
     timeZone: locale?.timeZone,
-  }).format(date);
+  });
+  const visible = visibleFormat.format(date);
   const accessible = new Intl.DateTimeFormat(locale?.locale, {
     dateStyle: "full",
     timeStyle: "full",
     timeZone: locale?.timeZone,
   }).format(date);
-  return { visible, accessible };
+  // The locale the platform actually resolved, not the request: that is what the text says.
+  return { visible, accessible, lang: visibleFormat.resolvedOptions().locale };
 }
 
 function rowParts(record: TimelineRecord): readonly TimelineTextPart[] {
@@ -140,6 +146,7 @@ export function timelineModel(
       datetime: record.occurred_at,
       visibleTime: time.visible,
       accessibleTime: time.accessible,
+      timeLang: time.lang,
       parts: rowParts(record),
     };
   });
@@ -150,6 +157,7 @@ export function timelineModel(
   return {
     heading:
       view.factoryName === null ? "Foreman timeline" : `Foreman timeline — ${view.factoryName}`,
+    lang: "en",
     busy: view.busy,
     status: view.state === "records" ? null : STATUS_COPY[view.state],
     rows,
