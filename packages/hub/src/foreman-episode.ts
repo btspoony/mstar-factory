@@ -1,0 +1,317 @@
+/**
+ * The headless episode service: one wake claim, one working-set admission, one supervised dsh
+ * child and one ordered Archive record set per episode (`#headless-episode-runtime-contract`).
+ */
+import {
+  appendArchiveEntry,
+  appendEpisodeTransition,
+  claimWake,
+  replayProjection,
+  type CellId,
+  type FactoryId,
+  type LeaseDb,
+  type WakeClaim,
+} from "@mstar-factory/node";
+import { neutralizeMarkers } from "./dsh/framing.ts";
+import { redact } from "./dsh/redact.ts";
+import type { DshRunner, RunOutcome } from "./dsh/runner.ts";
+import { FOREMAN_STANDING, measureWorkingSet } from "./dsh/working-set.ts";
+
+/** The bound phase0.ts:990 already runs a headless one-shot under. */
+export const EPISODE_DEADLINE_MS = 120_000;
+
+export const EPISODE_ATTEMPT = 1;
+/** The presentation contract's controlled copy; the only Archive `text` the factory writes itself. */
+export const EVENT_TEXT = "cell.ready → episode opened";
+export const OUTCOME_SEALED = "episode sealed (process exit), child reclaimed";
+export const OUTCOME_REFUSED = "episode refused before process start";
+export const OUTCOME_UNSUCCESSFUL = "episode ended without a clean seal/reclaim outcome";
+
+export type WakeRefusal = "unmeasurable" | "over-bound";
+export type EpisodeReason =
+  | "completed" // runner ok, final frame present, reason.kind === "completed"
+  | "no-final" // runner ok but the stdout carries no final frame
+  | "incomplete" // a final frame whose reason.kind is not "completed"
+  | "runner-failed" // RunOutcome.ok === false
+  | "child-unreclaimed" // descendants reported alive or unverified
+  | "hub-stopping"; // a queued wake refused by stop()
+
+export interface WakeInput {
+  readonly factoryId: FactoryId;
+  readonly cellId: CellId;
+  readonly event: "cell.ready";
+}
+export type WakeResult =
+  | { readonly status: "duplicate" }
+  | { readonly status: "refused"; readonly reason: WakeRefusal }
+  | { readonly status: "sealed" }
+  | { readonly status: "unsuccessful"; readonly reason: EpisodeReason };
+
+export interface ForemanEpisodeEvent {
+  readonly factoryId: FactoryId;
+  readonly cellId: CellId;
+  readonly status: WakeResult["status"];
+  readonly reason?: WakeRefusal | EpisodeReason;
+}
+
+export interface ForemanEpisodeDeps {
+  /** The Hub's lease db: every P18 operation takes it first and opens nothing. */
+  readonly db: LeaseDb;
+  readonly runner: DshRunner;
+  readonly headlessArgs: readonly string[];
+  /** Timestamp seam; production is `Date.now`. */
+  readonly now?: () => number;
+  readonly emit?: (event: ForemanEpisodeEvent) => void;
+}
+
+export interface ForemanEpisodeService {
+  wake(input: WakeInput): Promise<WakeResult>;
+  /** Refuses every queued wake before process start, aborts the owned child and waits for its result. */
+  stop(): Promise<void>;
+}
+
+type Verdict =
+  | { readonly completed: true; readonly replyText: string }
+  | { readonly completed: false; readonly reason: EpisodeReason };
+
+/** The last `final` event of a `--json` run; null when the stream never closed (phase0's rule). */
+function finalFrame(stdout: string): Record<string, unknown> | null {
+  let final: Record<string, unknown> | null = null;
+  for (const line of stdout.split("\n")) {
+    if (line.trim().length === 0) continue;
+    let frame: unknown;
+    try {
+      frame = JSON.parse(line);
+    } catch {
+      continue;
+    }
+    if (frame !== null && typeof frame === "object" && "type" in frame && frame.type === "final") {
+      // Parsed JSON at the protocol boundary; the pinned dsh frame owns this shape.
+      final = frame as Record<string, unknown>;
+    }
+  }
+  return final;
+}
+
+/** Protocol evidence decides the outcome; the runner's own diagnostics never take part. */
+function classify(outcome: RunOutcome): Verdict {
+  if (!outcome.ok) {
+    return {
+      completed: false,
+      reason: outcome.descendants === undefined ? "runner-failed" : "child-unreclaimed",
+    };
+  }
+  const frame = finalFrame(outcome.stdout);
+  if (frame === null) return { completed: false, reason: "no-final" };
+  const reason = frame["reason"];
+  const kind = reason !== null && typeof reason === "object" && "kind" in reason ? reason.kind : undefined;
+  if (kind !== "completed") return { completed: false, reason: "incomplete" };
+  return { completed: true, replyText: typeof frame["text"] === "string" ? frame["text"] : "" };
+}
+
+/** The stored Identity snapshot is the only standing source; any other shape has no fallback. */
+function standingOf(snapshot: string): string | undefined {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(snapshot);
+  } catch {
+    return undefined;
+  }
+  if (parsed === null || typeof parsed !== "object" || !("standing" in parsed)) return undefined;
+  const standing = parsed.standing;
+  return typeof standing === "string" && standing.length > 0 ? standing : undefined;
+}
+
+interface QueuedWake {
+  readonly input: WakeInput;
+  readonly claim: WakeClaim;
+  readonly settle: (result: WakeResult) => void;
+  readonly reject: (cause: unknown) => void;
+}
+
+export function createForemanEpisodeService(deps: ForemanEpisodeDeps): ForemanEpisodeService {
+  const { db, runner, headlessArgs, now = Date.now, emit } = deps;
+
+  const queue: QueuedWake[] = [];
+  let draining: Promise<void> | undefined;
+  let active: AbortController | undefined;
+  let stopped = false;
+
+  const timestamp = (): string => new Date(now()).toISOString();
+
+  /** A subscriber observes the service; its failure must never change the episode's outcome. */
+  const publish = (event: ForemanEpisodeEvent): void => {
+    try {
+      emit?.(event);
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : String(error);
+      console.error(`hub: foreman episode subscriber threw: ${detail}`);
+    }
+  };
+
+  /** A refusal is terminal and before process start: the transition, the outcome row and the event. */
+  const refuse = (item: QueuedWake, reason: WakeRefusal | "hub-stopping"): WakeResult => {
+    const { factoryId, cellId } = item.input;
+    const at = timestamp();
+    appendEpisodeTransition(db, {
+      factoryId,
+      wakeId: item.claim.wakeId,
+      attempt: EPISODE_ATTEMPT,
+      transition: "refused",
+      at,
+    });
+    appendArchiveEntry(db, {
+      factoryId,
+      wakeId: item.claim.wakeId,
+      attempt: EPISODE_ATTEMPT,
+      kind: "outcome",
+      occurredAt: at,
+      text: OUTCOME_REFUSED,
+    });
+    if (reason === "hub-stopping") {
+      publish({ factoryId, cellId, status: "unsuccessful", reason });
+      return { status: "unsuccessful", reason };
+    }
+    publish({ factoryId, cellId, status: "refused", reason });
+    return { status: "refused", reason };
+  };
+
+  const play = async (item: QueuedWake): Promise<WakeResult> => {
+    const { factoryId, cellId } = item.input;
+    const wakeId = item.claim.wakeId;
+
+    const openedAt = timestamp();
+    appendEpisodeTransition(db, {
+      factoryId,
+      wakeId,
+      attempt: EPISODE_ATTEMPT,
+      transition: "opened",
+      at: openedAt,
+    });
+    appendArchiveEntry(db, {
+      factoryId,
+      wakeId,
+      attempt: EPISODE_ATTEMPT,
+      kind: "event",
+      occurredAt: openedAt,
+      text: EVENT_TEXT,
+    });
+
+    const projection = replayProjection(db, { factoryId, identityVersion: item.claim.identityVersion });
+    if (!projection.ok) return refuse(item, "unmeasurable");
+    const standing = standingOf(projection.value.identity.snapshot);
+    if (standing === undefined) return refuse(item, "unmeasurable");
+
+    const measure = measureWorkingSet({
+      standing,
+      timeline: projection.value.entries,
+      event: item.input.event,
+      cellId,
+    });
+    if (!measure.ok) return refuse(item, measure.refusal);
+
+    appendEpisodeTransition(db, {
+      factoryId,
+      wakeId,
+      attempt: EPISODE_ATTEMPT,
+      transition: "admitted",
+      at: timestamp(),
+    });
+
+    const controller = new AbortController();
+    active = controller;
+    let outcome: RunOutcome;
+    try {
+      outcome = await runner.run(
+        { args: headlessArgs, stdin: measure.firstInput, deadlineMs: EPISODE_DEADLINE_MS },
+        controller.signal,
+      );
+    } finally {
+      active = undefined;
+    }
+
+    const verdict = classify(outcome);
+    if (verdict.completed) {
+      appendArchiveEntry(db, {
+        factoryId,
+        wakeId,
+        attempt: EPISODE_ATTEMPT,
+        kind: "reply",
+        occurredAt: timestamp(),
+        text: neutralizeMarkers(redact(verdict.replyText)),
+      });
+    }
+    appendEpisodeTransition(db, {
+      factoryId,
+      wakeId,
+      attempt: EPISODE_ATTEMPT,
+      transition: "sealed",
+      at: timestamp(),
+    });
+    // A success outcome proves the tree gone by construction; a failure reports it in `descendants`.
+    if (outcome.ok || outcome.descendants === undefined) {
+      appendEpisodeTransition(db, {
+        factoryId,
+        wakeId,
+        attempt: EPISODE_ATTEMPT,
+        transition: "reclaimed",
+        at: timestamp(),
+      });
+    }
+    appendArchiveEntry(db, {
+      factoryId,
+      wakeId,
+      attempt: EPISODE_ATTEMPT,
+      kind: "outcome",
+      occurredAt: timestamp(),
+      text: verdict.completed ? OUTCOME_SEALED : OUTCOME_UNSUCCESSFUL,
+    });
+
+    if (verdict.completed) {
+      publish({ factoryId, cellId, status: "sealed" });
+      return { status: "sealed" };
+    }
+    publish({ factoryId, cellId, status: "unsuccessful", reason: verdict.reason });
+    return { status: "unsuccessful", reason: verdict.reason };
+  };
+
+  const drain = (): void => {
+    if (draining !== undefined) return;
+    draining = (async () => {
+      for (let item = queue.shift(); item !== undefined; item = queue.shift()) {
+        try {
+          item.settle(stopped ? refuse(item, "hub-stopping") : await play(item));
+        } catch (cause) {
+          item.reject(cause);
+        }
+      }
+    })().finally(() => {
+      draining = undefined;
+    });
+  };
+
+  return {
+    wake(input: WakeInput): Promise<WakeResult> {
+      const wakeId = `cell.ready:${input.cellId}`;
+      const claimed = claimWake(db, {
+        factoryId: input.factoryId,
+        wakeId,
+        snapshot: JSON.stringify({ standing: FOREMAN_STANDING }),
+      });
+      if (claimed.outcome === "duplicate") {
+        publish({ factoryId: input.factoryId, cellId: input.cellId, status: "duplicate" });
+        return Promise.resolve({ status: "duplicate" });
+      }
+      return new Promise<WakeResult>((settle, reject) => {
+        queue.push({ input, claim: claimed.claim, settle, reject });
+        drain();
+      });
+    },
+    async stop(): Promise<void> {
+      stopped = true;
+      active?.abort();
+      // The active episode settles through the run's own outcome; queued wakes are refused by drain.
+      while (draining !== undefined) await draining;
+    },
+  };
+}

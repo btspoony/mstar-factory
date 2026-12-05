@@ -1,0 +1,441 @@
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
+import { cellId, factoryId, listArchiveEntries, openLeaseDb, type LeaseDb } from "@mstar-factory/node";
+import { CREDENTIAL_SHAPES } from "./dsh/redact.ts";
+import type { DshRunner, RunOutcome, RunRequest } from "./dsh/runner.ts";
+import {
+  createForemanEpisodeService,
+  EPISODE_DEADLINE_MS,
+  EVENT_TEXT,
+  OUTCOME_REFUSED,
+  OUTCOME_SEALED,
+  OUTCOME_UNSUCCESSFUL,
+  type ForemanEpisodeEvent,
+  type ForemanEpisodeService,
+  type WakeInput,
+} from "./foreman-episode.ts";
+
+const FACTORY = factoryId("factory-1");
+const NOW = Date.parse("2026-12-05T00:00:00.000Z");
+const HEADLESS_ARGS = ["--profile", "headless", "--json", "-"] as const;
+
+const dirs: string[] = [];
+const dbs: LeaseDb[] = [];
+
+function newDir(): Promise<string> {
+  return mkdtemp(join(tmpdir(), "mstar-episode-")).then((dir) => {
+    dirs.push(dir);
+    return dir;
+  });
+}
+
+function open(dir: string): LeaseDb {
+  const db = openLeaseDb(dir);
+  dbs.push(db);
+  return db;
+}
+
+afterEach(async () => {
+  for (const db of dbs.splice(0)) db.close();
+  await Promise.all(dirs.splice(0).map((dir) => rm(dir, { recursive: true, force: true })));
+});
+
+interface RunCall {
+  readonly request: RunRequest;
+  readonly signal: AbortSignal | undefined;
+}
+
+type Respond = (request: RunRequest, signal: AbortSignal | undefined, index: number) => Promise<RunOutcome>;
+
+interface Recorder {
+  readonly runner: DshRunner;
+  readonly calls: RunCall[];
+}
+
+/** `Promise.withResolvers` is not in this package's es2023 lib target. */
+function deferred<T>(): { readonly promise: Promise<T>; readonly resolve: (value: T) => void } {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((settle) => {
+    resolve = settle;
+  });
+  return { promise, resolve };
+}
+
+function recorder(respond: Respond = () => Promise.resolve(completed("the answer"))): Recorder {
+  const calls: RunCall[] = [];
+  return {
+    calls,
+    runner: {
+      run: (request, signal) => {
+        calls.push({ request, signal });
+        return respond(request, signal, calls.length - 1);
+      },
+    },
+  };
+}
+
+function completed(text: string, stderr = ""): RunOutcome {
+  return {
+    ok: true,
+    stdout: `${JSON.stringify({ type: "final", sessionId: "session-1", reason: { kind: "completed" }, text })}\n`,
+    stderr,
+  };
+}
+
+function failed(message: string, descendants: "alive" | "unverified" | undefined): RunOutcome {
+  return { ok: false, code: "EXIT_NONZERO", message, stdout: "", stderr: "", descendants };
+}
+
+function input(cell = "cell-1"): WakeInput {
+  return { factoryId: FACTORY, cellId: cellId(cell), event: "cell.ready" };
+}
+
+function service(
+  db: LeaseDb,
+  runner: DshRunner,
+  events: ForemanEpisodeEvent[] = [],
+): ForemanEpisodeService {
+  return createForemanEpisodeService({
+    db,
+    runner,
+    headlessArgs: HEADLESS_ARGS,
+    now: () => NOW,
+    emit: (event) => events.push(event),
+  });
+}
+
+function rows(db: LeaseDb) {
+  return listArchiveEntries(db, FACTORY);
+}
+
+function forWake(db: LeaseDb, cell: string) {
+  return rows(db).filter((row) => row.wakeId === `cell.ready:${cell}`);
+}
+
+function transitions(db: LeaseDb, cell: string): string[] {
+  const result = db.connection
+    .prepare(
+      "SELECT transition FROM foreman_episode_transitions WHERE factory_id = ? AND wake_id = ? ORDER BY step",
+    )
+    .all(FACTORY, `cell.ready:${cell}`) as unknown as { readonly transition: string }[];
+  return result.map((row) => row.transition);
+}
+
+function claims(db: LeaseDb): string[] {
+  const result = db.connection
+    .prepare("SELECT wake_id FROM foreman_wake_claims WHERE factory_id = ? ORDER BY wake_id")
+    .all(FACTORY) as unknown as { readonly wake_id: string }[];
+  return result.map((row) => row.wake_id);
+}
+
+/**
+ * The run reads the stored Identity snapshot, which `claimWake` always writes as valid JSON. A
+ * tampered row is the only route to the malformed-snapshot and over-bound refusals.
+ */
+function withIdentityRow(db: LeaseDb, row: unknown): LeaseDb {
+  const connection = new Proxy(db.connection, {
+    get(target, property) {
+      if (property !== "prepare") {
+        const value = Reflect.get(target, property, target) as unknown;
+        return typeof value === "function" ? value.bind(target) : value;
+      }
+      return (sql: string) => {
+        const statement = target.prepare(sql);
+        if (!sql.includes("FROM foreman_identity_versions WHERE factory_id = ? AND version = ?")) return statement;
+        return new Proxy(statement, {
+          get(inner, key) {
+            if (key === "get") return () => row;
+            const value = Reflect.get(inner, key, inner) as unknown;
+            return typeof value === "function" ? value.bind(inner) : value;
+          },
+        });
+      };
+    },
+  }) as LeaseDb["connection"];
+  return { path: db.path, connection, close: () => db.close() };
+}
+
+function identityRow(snapshot: string): unknown {
+  return { version: 1, archive_after: 0, snapshot, created_at: new Date(NOW).toISOString() };
+}
+
+describe("foreman episode service", () => {
+  it("derives the wake id and claims once", async () => {
+    const db = open(await newDir());
+    const { runner } = recorder();
+    const result = await service(db, runner).wake(input());
+
+    expect(result).toEqual({ status: "sealed" });
+    expect(claims(db)).toEqual(["cell.ready:cell-1"]);
+    expect(transitions(db, "cell-1")[0]).toBe("opened");
+  });
+
+  it("answers duplicate on a redelivered wake with no second transition or spawn", async () => {
+    const db = open(await newDir());
+    const { runner, calls } = recorder();
+    const episodes = service(db, runner);
+
+    await episodes.wake(input());
+    const before = rows(db).length;
+    const result = await episodes.wake(input());
+
+    expect(result).toEqual({ status: "duplicate" });
+    expect(calls).toHaveLength(1);
+    expect(rows(db)).toHaveLength(before);
+    expect(transitions(db, "cell-1")).toEqual(["opened", "admitted", "sealed", "reclaimed"]);
+  });
+
+  it("answers duplicate after a restart against the same lease db", async () => {
+    const dir = await newDir();
+    const first = open(dir);
+    const original = recorder();
+    await service(first, original.runner).wake(input());
+    first.close();
+    dbs.splice(dbs.indexOf(first), 1);
+
+    const reopened = open(dir);
+    const restarted = recorder();
+    const result = await service(reopened, restarted.runner).wake(input());
+
+    expect(result).toEqual({ status: "duplicate" });
+    expect(restarted.calls).toHaveLength(0);
+    expect(transitions(reopened, "cell-1")).toEqual(["opened", "admitted", "sealed", "reclaimed"]);
+  });
+
+  it("composes the first input and admits before calling run", async () => {
+    const db = open(await newDir());
+    let admittedAtRun: string[] = [];
+    const { runner, calls } = recorder(() => {
+      const steps = db.connection
+        .prepare("SELECT transition FROM foreman_episode_transitions WHERE factory_id = ? ORDER BY step")
+        .all(FACTORY) as unknown as { readonly transition: string }[];
+      admittedAtRun = steps.map((step) => step.transition);
+      return Promise.resolve(completed("ok"));
+    });
+
+    await service(db, runner).wake(input());
+
+    expect(calls).toHaveLength(1);
+    const request = calls[0]?.request;
+    expect(request?.args).toEqual([...HEADLESS_ARGS]);
+    expect(request?.deadlineMs).toBe(EPISODE_DEADLINE_MS);
+    expect(admittedAtRun).toEqual(["opened", "admitted"]);
+    const stdin = request?.stdin ?? "";
+    expect(stdin.indexOf("You are the factory foreman.")).toBeGreaterThanOrEqual(0);
+    expect(stdin.indexOf("event: cell.ready cell cell-1")).toBeGreaterThan(stdin.indexOf("You are the factory foreman."));
+  });
+
+  it("refuses unmeasurable before run is called", async () => {
+    const dir = await newDir();
+    const db = open(dir);
+    const tampered = withIdentityRow(db, undefined);
+    const events: ForemanEpisodeEvent[] = [];
+    const { runner, calls } = recorder();
+    const episodes = service(tampered, runner, events);
+
+    const result = await episodes.wake(input());
+
+    expect(result).toEqual({ status: "refused", reason: "unmeasurable" });
+    expect(calls).toHaveLength(0);
+    expect(transitions(db, "cell-1")).toEqual(["opened", "refused"]);
+    expect(forWake(db, "cell-1").map((row) => row.kind)).toEqual(["event", "outcome"]);
+    expect(forWake(db, "cell-1")[1]?.text).toBe(OUTCOME_REFUSED);
+    expect(events).toEqual([{ factoryId: FACTORY, cellId: cellId("cell-1"), status: "refused", reason: "unmeasurable" }]);
+
+    // The same refusal covers every malformed stored snapshot, before any run can start.
+    const malformed = ["not json", JSON.stringify({}), JSON.stringify({ standing: "" }), JSON.stringify({ standing: 5 })];
+    for (const [index, snapshot] of malformed.entries()) {
+      const episodes = service(withIdentityRow(db, identityRow(snapshot)), runner);
+      expect(await episodes.wake(input(`cell-malformed-${index}`))).toEqual({
+        status: "refused",
+        reason: "unmeasurable",
+      });
+      expect(transitions(db, `cell-malformed-${index}`)).toEqual(["opened", "refused"]);
+    }
+    expect(calls).toHaveLength(0);
+  });
+
+  it("refuses over-bound before run is called", async () => {
+    const db = open(await newDir());
+    const tampered = withIdentityRow(db, identityRow(JSON.stringify({ standing: "x".repeat(140 * 1024) })));
+    const { runner, calls } = recorder();
+    const result = await service(tampered, runner).wake(input());
+
+    expect(result).toEqual({ status: "refused", reason: "over-bound" });
+    expect(calls).toHaveLength(0);
+    expect(transitions(db, "cell-1")).toEqual(["opened", "refused"]);
+    expect(forWake(db, "cell-1")[1]?.text).toBe(OUTCOME_REFUSED);
+  });
+
+  it("never passes env to the runner", async () => {
+    const db = open(await newDir());
+    const { runner, calls } = recorder();
+    await service(db, runner).wake(input());
+
+    expect(calls).toHaveLength(1);
+    expect("env" in (calls[0]?.request ?? {})).toBe(false);
+  });
+
+  it("seals on a completed final frame and records reply then outcome in that order", async () => {
+    const db = open(await newDir());
+    const events: ForemanEpisodeEvent[] = [];
+    const { runner } = recorder(() => Promise.resolve(completed("hello foreman")));
+    const result = await service(db, runner, events).wake(input());
+
+    expect(result).toEqual({ status: "sealed" });
+    expect(rows(db).map((row) => row.kind)).toEqual(["event", "reply", "outcome"]);
+    expect(transitions(db, "cell-1")).toEqual(["opened", "admitted", "sealed", "reclaimed"]);
+    const [event, reply, outcome] = rows(db);
+    expect(event?.text).toBe(EVENT_TEXT);
+    expect(reply?.text).toBe("hello foreman");
+    expect(outcome?.text).toBe(OUTCOME_SEALED);
+    expect(events).toEqual([{ factoryId: FACTORY, cellId: cellId("cell-1"), status: "sealed" }]);
+  });
+
+  it("reports no-final when the stdout carries no final frame", async () => {
+    const db = open(await newDir());
+    const { runner } = recorder(() =>
+      Promise.resolve({ ok: true, stdout: `${JSON.stringify({ type: "status", text: "busy" })}\n`, stderr: "" }),
+    );
+    const result = await service(db, runner).wake(input());
+
+    expect(result).toEqual({ status: "unsuccessful", reason: "no-final" });
+    expect(rows(db).map((row) => row.kind)).toEqual(["event", "outcome"]);
+    expect(rows(db)[1]?.text).toBe(OUTCOME_UNSUCCESSFUL);
+  });
+
+  it("reports incomplete when the final reason is not completed", async () => {
+    const db = open(await newDir());
+    const { runner } = recorder(() =>
+      Promise.resolve({ ok: true, stdout: `${JSON.stringify({ type: "final", reason: { kind: "error" }, text: "partial" })}\n`, stderr: "" }),
+    );
+    const result = await service(db, runner).wake(input());
+
+    expect(result).toEqual({ status: "unsuccessful", reason: "incomplete" });
+    expect(rows(db).map((row) => row.kind)).toEqual(["event", "outcome"]);
+  });
+
+  it("reports runner-failed on a failed outcome without storing its message", async () => {
+    const db = open(await newDir());
+    const events: ForemanEpisodeEvent[] = [];
+    const { runner } = recorder(() => Promise.resolve(failed("EXIT_NONZERO: secret detail", undefined)));
+    const result = await service(db, runner, events).wake(input());
+
+    expect(result).toEqual({ status: "unsuccessful", reason: "runner-failed" });
+    expect(rows(db).map((row) => row.kind)).toEqual(["event", "outcome"]);
+    for (const row of rows(db)) expect(row.text).not.toContain("secret detail");
+    for (const event of events) expect(JSON.stringify(event)).not.toContain("secret detail");
+  });
+
+  it("appends reclaimed only when the tree is gone", async () => {
+    for (const descendants of ["alive", "unverified"] as const) {
+      const db = open(await newDir());
+      const { runner } = recorder(() => Promise.resolve(failed("EXIT_NONZERO: survivor", descendants)));
+      const result = await service(db, runner).wake(input());
+
+      expect(result).toEqual({ status: "unsuccessful", reason: "child-unreclaimed" });
+      expect(transitions(db, "cell-1")).toEqual(["opened", "admitted", "sealed"]);
+      expect(rows(db).map((row) => row.kind)).toEqual(["event", "outcome"]);
+    }
+  });
+
+  it("redacts a token-shaped reply before it is stored", async () => {
+    const db = open(await newDir());
+    const events: ForemanEpisodeEvent[] = [];
+    const token = `sk-${"a".repeat(32)}`;
+    expect(CREDENTIAL_SHAPES.some((shape) => new RegExp(shape.source, shape.flags).test(token))).toBe(true);
+
+    const { runner } = recorder(() => Promise.resolve(completed(`here ${token}`, `warning ${token}`)));
+    await service(db, runner, events).wake(input());
+
+    const reply = forWake(db, "cell-1").find((row) => row.kind === "reply");
+    expect(reply?.text).toBe("here [redacted]");
+    for (const row of rows(db)) expect(row.text).not.toContain(token);
+    for (const event of events) expect(JSON.stringify(event)).not.toContain(token);
+  });
+
+  it("queues a second wake while a child is owned and runs it after", async () => {
+    const db = open(await newDir());
+    const { promise: first, resolve: settleFirst } = deferred<RunOutcome>();
+    const { runner, calls } = recorder((_request, _signal, index) =>
+      index === 0 ? first : Promise.resolve(completed("second")),
+    );
+    const episodes = service(db, runner);
+
+    const firstWake = episodes.wake(input("cell-1"));
+    const secondWake = episodes.wake(input("cell-2"));
+    expect(calls).toHaveLength(1);
+    expect(claims(db)).toEqual(["cell.ready:cell-1", "cell.ready:cell-2"]);
+    await Promise.resolve();
+    expect(calls).toHaveLength(1);
+
+    settleFirst(completed("first"));
+    expect(await Promise.all([firstWake, secondWake])).toEqual([{ status: "sealed" }, { status: "sealed" }]);
+    expect(calls).toHaveLength(2);
+    expect(rows(db).map((row) => `${row.wakeId}:${row.kind}`)).toEqual([
+      "cell.ready:cell-1:event",
+      "cell.ready:cell-1:reply",
+      "cell.ready:cell-1:outcome",
+      "cell.ready:cell-2:event",
+      "cell.ready:cell-2:reply",
+      "cell.ready:cell-2:outcome",
+    ]);
+  });
+
+  it("stop refuses queued wakes before process start", async () => {
+    const db = open(await newDir());
+    const { runner, calls } = recorder((_request, signal) => {
+      const { promise, resolve } = deferred<RunOutcome>();
+      signal?.addEventListener("abort", () => resolve(failed("CANCELLED: requested", undefined)), { once: true });
+      return promise;
+    });
+    const episodes = service(db, runner);
+
+    const owned = episodes.wake(input("cell-1"));
+    const queued = episodes.wake(input("cell-2"));
+    expect(calls).toHaveLength(1);
+    const stopping = episodes.stop();
+
+    const [ownedResult, queuedResult] = await Promise.all([owned, queued]);
+    await stopping;
+
+    expect(ownedResult).toEqual({ status: "unsuccessful", reason: "runner-failed" });
+    expect(queuedResult).toEqual({ status: "unsuccessful", reason: "hub-stopping" });
+    expect(calls).toHaveLength(1);
+    // A queued wake is refused at the claim: it never reached the opened transition or its event row.
+    expect(transitions(db, "cell-2")).toEqual(["refused"]);
+    expect(forWake(db, "cell-2").map((row) => row.kind)).toEqual(["outcome"]);
+    expect(forWake(db, "cell-2")[0]?.text).toBe(OUTCOME_REFUSED);
+  });
+
+  it("stop aborts the owned child and waits for its result", async () => {
+    const db = open(await newDir());
+    let aborted = false;
+    const { promise: outcome, resolve: release } = deferred<RunOutcome>();
+    const { runner } = recorder(() => outcome);
+    // The abort marks the child; the outcome arrives only when the test releases it.
+    const episodes = service(db, {
+      run: (request, signal) => {
+        signal?.addEventListener("abort", () => (aborted = true), { once: true });
+        return runner.run(request, signal);
+      },
+    });
+
+    const owned = episodes.wake(input());
+    expect(aborted).toBe(false);
+    const stopping = episodes.stop();
+    let stopped = false;
+    void stopping.then(() => (stopped = true));
+    await Promise.resolve();
+    expect(aborted).toBe(true);
+    expect(stopped).toBe(false);
+
+    release(failed("CANCELLED: requested", undefined));
+    await Promise.all([owned, stopping]);
+
+    expect(stopped).toBe(true);
+    expect(transitions(db, "cell-1")).toEqual(["opened", "admitted", "sealed", "reclaimed"]);
+  });
+});
