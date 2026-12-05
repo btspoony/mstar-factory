@@ -542,7 +542,7 @@ export function createForemanEpisodeService(deps: ForemanEpisodeDeps): ForemanEp
       stopped = true;
       // A deferred wake is never swapped to a prompt after stop: it is refused like a queued one.
       for (const factoryId of [...deferralTimers.keys()]) clearDeferral(factoryId);
-      expiredClaims.clear();
+      // Each marked claim spends its own preemption through the hub-stopping refusal below.
       for (const [factoryId, items] of [...deferred.entries()]) {
         deferred.delete(factoryId);
         for (const item of items) item.settle(refuse(item, "hub-stopping"));
@@ -594,7 +594,8 @@ export function createForemanEpisodeService(deps: ForemanEpisodeDeps): ForemanEp
           if (current?.isOpen() === true) {
             // An expiry that fired during this admission keeps its claim: preempt the replacement
             // episode at its first turn boundary instead of leaving the wake without a deadline.
-            if (expiredClaims.delete(input.factoryId)) {
+            // The marker belongs to that claim until it acquires the lease or is refused.
+            if (expiredClaims.has(input.factoryId)) {
               void current.seal("deferral-expired").catch((cause) => {
                 const detail = cause instanceof Error ? cause.message : String(cause);
                 console.error(`hub: resident deferral seal failed: ${detail}`);
@@ -603,7 +604,6 @@ export function createForemanEpisodeService(deps: ForemanEpisodeDeps): ForemanEp
             }
           } else {
             // An admission that ended without an episode is a safe boundary the reclaim hook missed.
-            expiredClaims.delete(input.factoryId);
             releaseDeferred(input.factoryId);
           }
         }

@@ -1731,14 +1731,27 @@ describe("C1 wake deferral", () => {
     const db = open(await newDir());
     const timers = timerHarness();
     const lease = createChildLease();
-    let target: ResidentEpisode | undefined;
-    const { runner, calls } = recorder(() => Promise.resolve(completed("headless")));
+    const B = factoryId("factory-b");
+    const residents = new Map<FactoryId, ResidentEpisode>();
+    const runs: { readonly cell: string; readonly residentOpen: boolean }[] = [];
+    const bGate = deferred<void>();
+    const { runner, calls } = recorder((request) => {
+      const stdin = request.stdin ?? "";
+      const cell = stdin.includes("cell cell-b1") ? "b1" : stdin.includes("cell cell-a2") ? "a2" : "a1";
+      runs.push({ cell, residentOpen: residents.get(FACTORY)?.isOpen() ?? false });
+      // The rival wake holds the drain while the third human turn arrives.
+      return cell === "b1"
+        ? bGate.promise.then(() => completed(`headless ${cell}`))
+        : Promise.resolve(completed(`headless ${cell}`));
+    });
     let prompts = 0;
     const closing = deferred<TreeState>();
     let closes = 0;
     const sdk = session(() => {
       prompts += 1;
-      return Promise.resolve(answer(prompts === 1 ? "first" : "human second"));
+      return Promise.resolve(
+        answer(prompts === 1 ? "first" : prompts === 2 ? "human second" : "human third"),
+      );
     });
     sdk.close = () => {
       closes += 1;
@@ -1752,8 +1765,8 @@ describe("C1 wake deferral", () => {
       lease,
       setTimer: timers.setTimer,
       clearTimer: timers.clearTimer,
-      resident: (factory) =>
-        (target = createResidentEpisode({
+      resident: (factory) => {
+        const entry = createResidentEpisode({
           db,
           factoryId: factory,
           lease,
@@ -1763,18 +1776,25 @@ describe("C1 wake deferral", () => {
             onLaunched(sdk.pgid);
             return Promise.resolve({ ok: true, session: sdk });
           },
-        })),
+        });
+        residents.set(factory, entry);
+        return entry;
+      },
     });
-
     // Another request owns the shared slot, so this factory's first human admission waits for it.
     const rival = lease.acquire();
     const first = episodes.turn!({ factoryId: FACTORY, turnId: "turn-1", text: "a".repeat(300 * 1024) });
     for (let step = 0; step < 50; step += 1) await Promise.resolve();
-    expect(target!.isOpen()).toBe(false);
+    expect(residents.get(FACTORY)!.isOpen()).toBe(false);
 
     // The older wake lands in that admission gap with no open resident and no deferred queue, so it
     // joins the shared drain and waits for the lease behind the admission.
     const older = episodes.wake(input("cell-a1"));
+    for (let step = 0; step < 50; step += 1) await Promise.resolve();
+    expect(calls).toHaveLength(0);
+
+    // A rival factory's wake queues behind it in the same drain, still waiting for the lease.
+    const rivalB = episodes.wake(input("cell-b1", B));
     for (let step = 0; step < 50; step += 1) await Promise.resolve();
     expect(calls).toHaveLength(0);
 
@@ -1783,7 +1803,7 @@ describe("C1 wake deferral", () => {
     rivalHold.release("gone");
     await first;
     await idle(episodes);
-    expect(target!.isOpen()).toBe(true);
+    expect(residents.get(FACTORY)!.isOpen()).toBe(true);
 
     // A younger wake of the same factory defers behind that resident, in the older wake's drain.
     const younger = episodes.wake(input("cell-a2"));
@@ -1794,7 +1814,7 @@ describe("C1 wake deferral", () => {
     const rotating = episodes.turn!({ factoryId: FACTORY, turnId: "turn-2", text: "b".repeat(230 * 1024) });
     for (let step = 0; step < 50; step += 1) await Promise.resolve();
     expect(closes).toBe(1);
-    expect(target!.isOpen()).toBe(true);
+    expect(residents.get(FACTORY)!.isOpen()).toBe(true);
 
     // The younger wake's deadline fires now; the older same-factory wake then takes the freed slot.
     await timers.fire();
@@ -1804,8 +1824,26 @@ describe("C1 wake deferral", () => {
     expect(admission).toMatchObject({ status: "admitted", turnId: "turn-2" });
     expect(olderResult).toEqual({ status: "sealed" });
 
-    // No third human turn and no manual seal: the overdue wake settles by preempting the replacement
-    // at its first turn boundary.
+    // That replacement's first-boundary seal hands the lease to the rival wake, so the overdue claim
+    // waits behind an occupied drain with no timer left. Its marker must survive the seal request.
+    for (let step = 0; step < 500 && calls.length < 2; step += 1) await Promise.resolve();
+    expect(calls).toHaveLength(2);
+    expect(runs.map((run) => run.cell)).toEqual(["a1", "b1"]);
+    expect(prompts).toBe(2);
+
+    // A third human turn of this factory lands while the rival wake owns the drain.
+    const third = episodes.turn!({ factoryId: FACTORY, turnId: "turn-3", text: "c" });
+    for (let step = 0; step < 50; step += 1) await Promise.resolve();
+    expect(calls).toHaveLength(2);
+    expect(prompts).toBe(2);
+
+    // The rival releases to that human, which runs its first turn and is preempted at its boundary.
+    bGate.resolve();
+    expect(await third).toMatchObject({ status: "admitted", turnId: "turn-3" });
+    expect(await rivalB).toEqual({ status: "sealed" });
+    await idle(episodes);
+
+    // No manual seal: the retained preemption settles the overdue wake behind the third human turn.
     let settled = false;
     void younger.then(() => {
       settled = true;
@@ -1813,22 +1851,40 @@ describe("C1 wake deferral", () => {
     for (let step = 0; step < 500 && !settled; step += 1) await Promise.resolve();
     expect(settled).toBe(true);
     expect(await younger).toEqual({ status: "sealed" });
-    expect(target!.isOpen()).toBe(false);
+    expect(residents.get(FACTORY)!.isOpen()).toBe(false);
 
+    expect(runs).toEqual([
+      { cell: "a1", residentOpen: false },
+      { cell: "b1", residentOpen: false },
+      { cell: "a2", residentOpen: false },
+    ]);
+    expect(calls).toHaveLength(3);
     expect(rows(db).filter((row) => row.kind === "reply").map((row) => row.text)).toEqual([
       "first",
-      "headless",
+      "headless a1",
       "human second",
-      "headless",
+      "human third",
+      "headless a2",
     ]);
-    const replacement = rows(db).filter((row) => row.kind === "human")[1]!.wakeId;
     expect(
-      rows(db)
-        .filter((row) => row.wakeId === replacement && row.kind === "outcome")
+      listArchiveEntries(db, B)
+        .filter((row) => row.kind === "reply")
         .map((row) => row.text),
-    ).toEqual([OUTCOME_ROTATED["deferral-expired"]]);
+    ).toEqual(["headless b1"]);
+    const replacements = rows(db)
+      .filter((row) => row.kind === "human")
+      .map((row) => row.wakeId);
+    expect(replacements).toHaveLength(3);
+    for (const replacement of replacements.slice(1)) {
+      expect(
+        rows(db)
+          .filter((row) => row.wakeId === replacement && row.kind === "outcome")
+          .map((row) => row.text),
+      ).toEqual([OUTCOME_ROTATED["deferral-expired"]]);
+    }
     expect(transitions(db, "cell-a1")).toEqual(["opened", "admitted", "sealed", "reclaimed"]);
     expect(transitions(db, "cell-a2")).toEqual(["opened", "admitted", "sealed", "reclaimed"]);
+    expect(factoryTransitions(db, B, "cell.ready:cell-b1")).toEqual(["opened", "admitted", "sealed", "reclaimed"]);
     expect(timers.pending()).toEqual([]);
     await episodes.stop();
   });
