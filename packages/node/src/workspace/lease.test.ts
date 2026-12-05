@@ -107,6 +107,45 @@ describe("openLeaseDb", () => {
 
     expect(tables).toEqual(expect.arrayContaining(["leases", "mounts"]));
   });
+
+  it("upgrades a pre-human Archive file on open and keeps its rows", async () => {
+    const dir = await newStateDir();
+    const raw = new DatabaseSync(join(dir, "hub-state.sqlite"));
+    raw.exec(`
+      CREATE TABLE foreman_archive (
+        factory_id TEXT NOT NULL,
+        sequence   INTEGER NOT NULL,
+        wake_id    TEXT NOT NULL,
+        attempt    INTEGER NOT NULL,
+        kind       TEXT NOT NULL CHECK (kind IN ('event', 'reply', 'outcome')),
+        occurred_at TEXT NOT NULL,
+        text       TEXT NOT NULL,
+        PRIMARY KEY (factory_id, sequence)
+      );
+      INSERT INTO foreman_archive VALUES
+        ('factory-1', 1, 'wake-1', 1, 'event', '2026-01-01T00:00:01.000Z', 'entry 1'),
+        ('factory-1', 2, 'wake-1', 1, 'reply', '2026-01-01T00:00:02.000Z', 'entry 2');
+    `);
+    raw.close();
+
+    const db = openLeaseDb(dir);
+    openDbs.push(db);
+
+    expect(
+      db.connection
+        .prepare("SELECT sequence, kind, text FROM foreman_archive ORDER BY sequence")
+        .all(),
+    ).toEqual([
+      { sequence: 1, kind: "event", text: "entry 1" },
+      { sequence: 2, kind: "reply", text: "entry 2" },
+    ]);
+    // `node:sqlite` returns untyped rows; the shape is fixed by this query.
+    const table = db.connection
+      .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'foreman_archive'")
+      .get() as unknown as { readonly sql: string };
+    expect(table.sql).toContain("human");
+    expect(() => db.connection.exec("UPDATE foreman_archive SET text = text")).toThrow(/append-only/);
+  });
 });
 
 describe("acquireLease slots", () => {

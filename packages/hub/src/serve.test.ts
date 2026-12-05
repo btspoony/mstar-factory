@@ -1513,6 +1513,35 @@ describe("hub episode wiring", () => {
     }
   }
 
+  it("builds the resident turn surface over the managed runtime", async () => {
+    const handedOver = await managedRuntime();
+    const hub = await startListener(
+      { dir: stateDir() },
+      0,
+      trackingSeams({ runtime: handedOver, createSignin: () => stubSignin() }),
+    );
+    try {
+      expect(hub.episodes?.turn).toBeTypeOf("function");
+      const factory = factoryId("factory-1");
+      const result = await hub.episodes!.turn!({ factoryId: factory, turnId: "turn-1", text: "hello" });
+
+      // The runtime file does not exist, so the SDK open fails after the claim. The claim is
+      // admission: the turn is admitted and its failure is durable, never reported as a refusal.
+      expect(result).toEqual({ status: "admitted", turnId: "turn-1", humanSequence: 1 });
+      const rows = hub.db.connection
+        .prepare("SELECT kind, text FROM foreman_archive WHERE factory_id = ? ORDER BY sequence")
+        .all(factory) as unknown as { readonly kind: string; readonly text: string }[];
+      expect(rows.map((row) => row.kind)).toEqual(["human", "outcome", "outcome"]);
+      expect(rows.slice(1).map((row) => row.text)).toEqual([
+        "human turn ended without a reply",
+        "episode sealed (turn-failed), child reclaimed",
+      ]);
+      expect(hub.episodes?.conversationState?.(factory)).toEqual({ inFlight: false, humanSequence: 1 });
+    } finally {
+      await stop(hub.server, hub.db);
+    }
+  });
+
   it("passes the episode service to the server when a runtime is handed over", async () => {
     const handedOver = await managedRuntime();
     let received: ForemanEpisodeService | undefined;

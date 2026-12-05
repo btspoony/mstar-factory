@@ -2,7 +2,7 @@
 
 ## Scope
 
-One factory-owned, headless-only Foreman event path: wake admission, Archive and Identity state, Working Set composition and measurement, one dsh process lifecycle, and the read-only timeline projection with its desktop view. It excludes SDK episodes, human input, tool action, offloading, distribution and live provider operations.
+One factory-owned Foreman path: wake admission, Archive and Identity state, Working Set composition and measurement, the bounded resident `sdk` episode beside the headless one-shot, and the read-only timeline projection with its desktop view. It excludes the hotline route and UI, degraded continuation, tool action, offloading, distribution and live provider operations.
 
 Two ADRs stay `proposed`; this page describes the named subset of them that is implemented:
 
@@ -14,7 +14,8 @@ Two ADRs stay `proposed`; this page describes the named subset of them that is i
 - The foreman profiles carry closed condensation rows and a literal `personaPrefix`; `composeFirstInput` composes the first input and the Phase 0 layout judge is fixed.
 - The managed dsh runtime and the supervised process launch/reclaim path exist.
 - `ForemanPort` is a port declaration with no production adapter; the headless episode service is the production Foreman path.
-- The factory owns Archive, Identity and factory-registry state in the Hub's lease database, runs one dsh child per admitted wake, and serves one read-only timeline route.
+- The factory owns Archive, Identity and factory-registry state in the Hub's lease database, runs at most one dsh child at a time through one child lease, and serves one read-only timeline route.
+- A bounded resident `sdk` episode carries human turns: `foreman-resident.ts` holds the baseline, the admitted history, the bounds and restart accounting; `foreman-episode.ts` exposes the `turn` and `conversationState` entries beside the headless `wake`.
 - The desktop console renders Hub status, sign-in state and the selected factory's Foreman timeline.
 
 ### Factory registry
@@ -35,16 +36,23 @@ Two ADRs stay `proposed`; this page describes the named subset of them that is i
 
 **Owner and storage.** The node package owns the Archive/Identity contract: schema, append rules and the replay projection live in `packages/node/src/workspace/foreman-archive.ts`, beside the existing `lease.ts` persistence exemplar. Storage is the existing `<stateDir>/hub-state.sqlite` file on the Hub's existing `LeaseDb.connection`; `openLeaseDb` creates the Foreman tables idempotently. The Hub process is the only writer — it already opens that connection in `packages/hub/src/serve.ts` — and the module opens no connection of its own. There is no second runtime, no second database file and no Hub/node dual write; the Hub runs no Archive SQL of its own.
 
-**Schema.** Four append-only tables, one per data record below; the Working Set is never stored.
+**Schema.** Seven append-only tables, one per data record below; the Working Set is never stored.
 
 | Table | Key | Other columns | Rule |
 |---|---|---|---|
 | `foreman_wake_claims` | `(factory_id, wake_id)` | `identity_version`, `claimed_at` | Insert once; the row is the deduplication fact. |
 | `foreman_identity_versions` | `(factory_id, version)` | `archive_after`, `snapshot`, `created_at` | Immutable; `version` is `MAX(version) + 1` per factory, `snapshot` is the frozen JSON, `archive_after` is the Archive high-water mark at freeze. |
 | `foreman_episode_transitions` | `(factory_id, wake_id, attempt, step)` | `transition`, `at` | Append-only; `step` is `MAX(step) + 1` per episode; `transition` is one of `opened`, `admitted`, `refused`, `sealed`, `reclaimed`. |
-| `foreman_archive` | `(factory_id, sequence)` | `wake_id`, `attempt`, `kind`, `occurred_at`, `text` | Append-only; `sequence` is `MAX(sequence) + 1` per factory; `kind` is `event`, `reply` or `outcome`. |
+| `foreman_archive` | `(factory_id, sequence)` | `wake_id`, `attempt`, `kind`, `occurred_at`, `text` | Append-only; `sequence` is `MAX(sequence) + 1` per factory; `kind` is `event`, `reply`, `outcome` or `human`. |
+| `foreman_turn_claims` | `(factory_id, turn_id)` | `episode_id`, `human_sequence`, `claimed_at` | Insert once, with its `human` row in one transaction; the row is the turn's deduplication fact and names that row's `sequence`. |
+| `foreman_episode_processes` | `(factory_id, episode_id)` | `pgid`, `launched_at` | Insert once when the tree launches; restart accounting reads the process-group id back. |
+| `foreman_model_calls` | `(factory_id, episode_id, turn_id, call_index)` | `input_tokens`, `cache_read_tokens`, `cache_write_tokens`, `output_tokens`, `recorded_at` | Append-only; a count dsh did not report is stored as NULL, never as zero. |
 
-`BEFORE UPDATE`, `BEFORE DELETE` and same-key `BEFORE INSERT` triggers on all four tables abort, so append-only is a storage invariant rather than a convention; a correction is a new row. The insert guard exists because `INSERT OR REPLACE` on an existing primary key would otherwise delete the conflicting row without firing the DELETE trigger. It is schema-local: it changes no `recursive_triggers` setting and no lease pragma. No `DomainErrorCode` is added: the only refusal is `NOT_FOUND` from the replay read.
+`BEFORE UPDATE`, `BEFORE DELETE` and same-key `BEFORE INSERT` triggers on all seven tables abort, so append-only is a storage invariant rather than a convention; a correction is a new row. The insert guard exists because `INSERT OR REPLACE` on an existing primary key would otherwise delete the conflicting row without firing the DELETE trigger. It is schema-local: it changes no `recursive_triggers` setting and no lease pragma. No `DomainErrorCode` is added: the only refusal is `NOT_FOUND` from the replay read.
+
+**Pre-`human` upgrade.** SQLite cannot alter a CHECK, so an Archive written before the `human` kind existed is rebuilt by `migrateForemanArchive`, which `openLeaseDb` calls after the schema create. A table whose `sqlite_master.sql` already names `human` is left untouched. An older table is rebuilt in one `BEGIN IMMEDIATE`: the current table is created beside it, every row is copied ordered by `sequence`, the old table is dropped and the new one renamed, and the current trigger set is re-created in the same transaction. Any failure rolls back to the old table, rows, sequences and triggers unchanged.
+
+**Human turns, episodes and model calls.** `claimHumanTurn` is one `BEGIN IMMEDIATE` that appends the `human` row and inserts its `turn_claims` row together, so a redelivered `turnId` answers `duplicate` with the first claim and writes nothing; `findHumanTurn` is the pre-open read that detects the duplicate. The `human` row's `wake_id` is the episode id and its `attempt` is the turn's ordinal in that episode, starting at `1`. `openEpisode` freezes a new Identity version and appends the episode's `opened` transition (`attempt 0`) in one transaction; its open instant is strictly after every recorded Identity version, which is what pairs the episode with its version in `listOpenEpisodes`. `recordEpisodeProcess` writes the launched tree's `pgid` once, and `listOpenEpisodes` returns every episode with `opened` and no `reclaimed`, with its frozen version, cutoff and recorded `pgid` or `null`. `appendModelCall` stores what dsh reported per call, an absent count as NULL. `listArchiveTail` selects whole rows before `beforeSequence`, newest first, until the next row's UTF-8 `text` bytes would cross the budget, and returns the selection oldest first; a partial row is never returned.
 
 **Wake claim and Identity versioning.** `claimWake` is one `BEGIN IMMEDIATE` transaction that inserts the wake claim and freezes the next Identity version together. Redelivery of a claimed wake — in the same process or after a restart — returns `duplicate` with the original claim and writes nothing, so no second turn is created. A restart reopens the same file through `openLeaseDb`; every row survives.
 
@@ -60,15 +68,46 @@ Two ADRs stay `proposed`; this page describes the named subset of them that is i
 
 **Identity snapshot.** The snapshot handed to `claimWake` is `JSON.stringify({ standing: FOREMAN_STANDING })`: the constant standing text from `packages/hub/src/dsh/working-set.ts`. Only `archive_after` moves between versions, so a version is the replay starting point and the baseline carries no dynamic value.
 
-**One-child ownership.** One service owns at most one dsh child, through one queue and a `draining` flag. `wake` reads `stopped` before anything else: once the service is stopping or stopped it resolves `unsuccessful` with reason `hub-stopping` before `claimWake` and writes no row, so a landing that finishes after `stop()` can neither touch a closed db nor leave a claim. Otherwise `wake` claims, appends `opened` and the `event` row immediately — before the wake is enqueued, never when it is played — keeps that row's `sequence` as the episode's replay cutoff, then enqueues the claimed wake; a wake that arrives while a child is owned therefore waits. Every claimed wake has an opening record, even when `stop()` or the unreclaimed latch later refuses it; a duplicate writes nothing. When the drain finds the queue empty it clears `draining` and re-checks the queue once: a wake enqueued between the last empty check and the clear saw `draining` set and started no drain, so a non-empty queue after the clear restarts the drain, and a queued wake is never left unstarted. `stop()` refuses each queued wake (transition `refused`, outcome row `episode refused before process start`, reason `hub-stopping`), aborts the owned child and waits for its result before returning. A refused wake is terminal: the claim is insert-once, so the same event is never retried.
+**One-child ownership.** One service owns at most one dsh child, through one queue and a `draining` flag. `wake` reads `stopped` before anything else: once the service is stopping or stopped it resolves `unsuccessful` with reason `hub-stopping` before `claimWake` and writes no row, so a landing that finishes after `stop()` can neither touch a closed db nor leave a claim. Otherwise `wake` claims, appends `opened` and the `event` row immediately — before the wake is enqueued, never when it is played — keeps that row's `sequence` as the episode's replay cutoff, then enqueues the claimed wake unless that factory's resident episode is open or its deferred queue still holds an older claim, in which case it defers; a wake that arrives while a headless child is owned therefore waits in the drain. Every claimed wake has an opening record, even when `stop()` or the unreclaimed latch later refuses it; a duplicate writes nothing. When the drain finds the queue empty it clears `draining` and re-checks the queue once: a wake enqueued between the last empty check and the clear saw `draining` set and started no drain, so a non-empty queue after the clear restarts the drain, and a queued wake is never left unstarted. `stop()` refuses each queued wake (transition `refused`, outcome row `episode refused before process start`, reason `hub-stopping`), closes the shared lease's admission before it awaits any resident drain — resolving a pending acquire with `null` and releasing a hold a resident was granted but never used — waits for every admission in progress to settle, aborts the owned child and waits for its result before returning, so no resident can claim or launch after stop began. A refused wake is terminal: the claim is insert-once, so the same event is never retried.
+
+**C1 deferral.** A wake claimed while its factory's resident episode is open never enters that episode and starts no drain: it joins that factory's `deferred` queue with its `queuedAt`, and one timer is armed per factory for its oldest `queuedAt + deferralBoundMs` (`EPISODE_BOUNDS.deferralBoundMs`, above the idle bound). When a factory's timer fires, the service hands that factory's deferred wakes to the drain before it seals the resident with `deferral-expired` — the seal waits for a turn in flight to end — so the wake's lease wait is registered ahead of a human admission that has not opened its replacement episode, and the timer never starts a second child. When another factory's wake — or this factory's own older wake — already owns the drain, the claim stays deferred instead and preempts the replacement at its first turn boundary: the admission's cleanup seals the replacement with `deferral-expired`, and that reclaim releases the overdue wake, so an occupied drain cannot strand it behind a reusable replacement. That retained preemption belongs to the expired claim and is spent only when that exact claim acquires the lease or is refused, so no other wake of the factory consumes it. A resident sealed by any other cause releases that factory's deferred wakes at the reclaim, once a turn in flight has ended: a human turn whose admission took the lease position before the bound expired goes first and runs its own episode, and a wake whose bound had already expired keeps its preemption — when it fires with no open episode while that admission owns the next lease position, it stays deferred and runs at the replacement episode's first turn boundary instead of losing its deadline to the drain. While that factory's deferred queue is non-empty, a later wake of the same factory joins it too, so a wake claimed during the admission's wait for the shared lease never overtakes the older deferred claim. One factory's expiry seals and releases only that factory; another factory's resident and its deferral deadline are untouched. `stop()` clears every timer and voids every deferred wake through the existing `hub-stopping` refusal, one `episode refused before process start` outcome row each, and resolves only after an expiry in progress has settled. `ForemanEpisodeDeps` takes `deferralBoundMs`, `setTimer` and `clearTimer` as seams; production leaves the timer seams unset, and `ResidentEpisode.onReclaimed` is the reclaim boundary the service releases behind.
+
+**Child lease.** The single child slot is `ChildLease` from `packages/hub/src/foreman-child-lease.ts`, the same owner a resident episode shares. `createChildLease()` grants one hold at a time in arrival order: `acquire` resolves once the previous holder releases `gone`, and `tryAcquire` grants at once while the slot is free, so a wake's child still starts in the landing's own tick instead of a later microtask. `release("alive" | "unverified")` latches the lease for the rest of the Hub's lifetime — every later `acquire` resolves `null` — and a second `release` on one hold is ignored. A survivor proved outside a hold latches it directly (`latch()`): restart settlement stops a child launch even while another holder occupies the slot. The episode takes the hold before `runner.run` and releases it as soon as the run returns, so a hold never outlives the child it guards. `ForemanEpisodeDeps.lease` injects the shared lease; the default is one the service alone owns. A hold handed off after `stop()` began is released `gone` and its wake refused `hub-stopping`, so no child starts after stop.
 
 **Runner and managed home.** Production composition does not widen `SigninRuntime`. It re-opens the home handed over as `dshHome: HomeIdentity` through `openManagedHome({ ok: true, path, identity, ownership: "marked" })`, keeping the opener's existing inode and marker verification, and builds the one `DshRunner` with `createRunner` over that home and the runtime's executable. A `DSH_HOME_*` refusal from the open is fail-closed: the Hub start fails with that error instead of running without episodes. A descriptor opened on a path that then fails is released in `finally`; the descriptor behind a built service is released when that service stops.
 
 **Outcome evidence.** Reply and seal evidence come from the protocol `final` event plus the process exit, through `DshRunner.run` only. The final frame is the last stdout line whose parsed frame has `type === "final"`, the rule `packages/hub/src/dsh/phase0.ts` already applies, and the reply text is that frame's `text` member. The episode is sealed only when `RunOutcome.ok` is `true` and that frame's `reason.kind` is `"completed"`. `RunOutcome.message`, `RunnerCode` and both raw streams are never stored, emitted or logged. The episode passes no `env` to the runner: the guard's allowlisted environment is the only one.
 
-**Reclaim sequence.** The runner's collection reclaims the tree once after the leader exits and reports survivors in `descendants`. `reclaimed` is appended when the run reports no survivors: a successful run, or a failed run whose `descendants` is `undefined`. A reported `alive` or `unverified` tree leaves the episode without a `reclaimed` transition, writes the unsuccessful outcome row, and latches the service as unreclaimed for the rest of its lifetime: no later wake starts a child. Every queued wake, and every wake that arrives afterwards, is refused the same way — transition `refused`, outcome row `episode refused before process start`, result `unsuccessful` with reason `child-unreclaimed` — so no claim stays pending and no second child is started while a tree is unproven. A sealed episode's outcome row is written only after its tree is proven gone.
+**Reclaim sequence.** The runner's collection reclaims the tree once after the leader exits and reports survivors in `descendants`. `reclaimed` is appended when the run reports no survivors: a successful run, or a failed run whose `descendants` is `undefined`. A reported `alive` or `unverified` tree leaves the episode without a `reclaimed` transition, writes the unsuccessful outcome row, and releases the lease with that state, latching it as unreclaimed for the rest of the Hub's lifetime: no later wake acquires it and no later wake starts a child. A run that throws releases `unverified`: it proved nothing about the tree. Every queued wake, and every wake that arrives afterwards, is refused the same way — transition `refused`, outcome row `episode refused before process start`, result `unsuccessful` with reason `child-unreclaimed` — so no claim stays pending and no second child is started while a tree is unproven. A sealed episode's outcome row is written only after its tree is proven gone.
 
-**Write order (admission order).** `opened` transition and `event` row `cell.ready → episode opened`; then either `refused` transition and outcome row `episode refused before process start`, or `admitted` transition, the run, the `reply` row when the verdict is completed, the `sealed` transition, `reclaimed` when the tree is proven gone, and finally the outcome row. The outcome row copy is exactly the presentation contract's three `outcome` forms.
+**Write order (admission order).** `opened` transition and `event` row `cell.ready → episode opened`; then either `refused` transition and outcome row `episode refused before process start`, or `admitted` transition, the run, the `reply` row when the verdict is completed, the `sealed` transition, `reclaimed` when the tree is proven gone, and finally the outcome row. `admitted` is appended only once the lease hold is taken and immediately before `runner.run`, so a wake that a shared holder or stop resolves to `null` records `opened → refused` and never claims admission. The outcome row copy is exactly the presentation contract's three `outcome` forms.
+
+### Resident episode runtime contract
+
+**Owner and wiring.** `packages/hub/src/foreman-resident.ts` owns one factory's resident episode: `createResidentEpisode(deps)` returns `{ submit, state, isOpen, seal, drain }`. `packages/hub/src/serve.ts`'s `productionEpisodes` builds one per factory over the managed home, shared with the headless path through one `ChildLease`, and passes the `open` seam (`openSdkSession` with `PROFILE_PATCHES.sdk`) and the `assert` seam (`checkContract(contractsFor(loadGeneration()).sdk, generation.snapshots.sdk)` is empty). `ForemanEpisodeService` gains optional `turn({ factoryId, turnId, text })` and `conversationState(factoryId)`; `stop()` closes the shared lease's admission, drains every resident before the headless queue, and waits for pending admissions; one home is closed once.
+
+**Admission ends at the claim.** `submit` serializes the whole admission, so `busy` covers another admission in progress as well as a turn in flight. It decides in this fixed order, each step before any row: `hub-stopping` after `drain`; `latched` while the lease is; `busy` while another admission or a turn is in flight; `unmeasurable`, or `over-bound` on a fresh baseline, from `measureEpisodeWorkingSet`; `sdk-unavailable` when `assert()` is false and no episode is open (one alarm); `duplicate` from `findHumanTurn`; then, when the candidate overflows only the open episode's projection, the `growth-bound` seal and a re-measure against the fresh baseline, otherwise a seal decided by `sealDecision` (growth or idle) with its own re-measure, `openEpisode` when none is open, the lease acquire, `claimHumanTurn`, and the first or follow-up prompt. Every wait — a growth or idle seal, or the lease acquire — is followed by a `hub-stopping` recheck before the claim, and a hold granted by a reclaim after drain began is released `gone` with its opened episode closed and no claim or launch. Once the claim succeeds the turn is admitted: an open or prompt failure is durable in its aborted outcome, never reported as a pre-admission refusal. The human text is measured as delivered, so a marker collision is refused rather than rewritten into a pass, and is then `neutralizeMarkers(redact(text))` before it is stored or sent.
+
+**Composition.** The baseline is `composeEpisodeBaseline({ standing, tail })`: the frozen standing text, `STANDING_END`, then each tail row as `timeline <sequence> <kind>: <text>` with continuation lines re-prefixed. The first prompt of an episode is `composeFirstInput({ baseline, turn })`; every follow-up sends only its own text. Within an episode the baseline bytes are never re-sent or replaced, and a new episode re-freezes them from a fresh tail.
+
+**Measure and bounds.** `measureEpisodeWorkingSet` measures the would-be-resent projection — baseline, admitted texts and the candidate — as `Buffer.byteLength(JSON.stringify({ baseline, admitted, candidate }), "utf8")`. It reads no usage or cache counter. A marker collision or an empty standing text is `unmeasurable`; a payload over `EPISODE_WORKING_SET_LIMIT_BYTES` (the growth bound plus the reserved margin) is `over-bound`. `sealDecision({ now, lastAdmittedAt, projectedBytes, trigger })` is the whole seal rule: an outside trigger first, then `projectedBytes + reservedMarginBytes >= growthBoundBytes`, then `now - lastAdmittedAt >= idleBoundMs`. The bounds are seeds, marked as inferences until the implementing phase's measurement record says otherwise:
+
+| Bound | Seed | Measured |
+|---|---|---|
+| `turnDeadlineMs` | 300 000 | fake clock only |
+| `idleBoundMs` | 600 000 | fake clock only |
+| `deferralBoundMs` | 900 000 (> idle bound) | fake clock only |
+| `growthBoundBytes` | 524 288 | fake clock only |
+| `reservedMarginBytes` | 32 768 | not measured |
+| `tailBudgetBytes` | 16 384 | fake clock only |
+| `processLifetimeMs` | 86 400 000 (≤ 2 147 483 647) | not measured |
+| `initializeTimeoutMs` | 60 000 | not measured |
+
+**Seal and reclaim.** A seal waits for the turn boundary and closes the session; `drain()` aborts a turn in flight, seals with `drain`, and resolves only after the admission it interrupted has settled. The episode appends `sealed` and, only when the proof is `gone`, `reclaimed` (both at attempt 0) plus the controlled rotation copy; an `alive` or `unverified` proof writes the unsuccessful copy instead. An unproven proof latches the lease and raises one alarm; a proof is never dropped and no child remains after a reclaim. A turn past its deadline kills the tree, writes one `OUTCOME_TURN_ABORTED` row and seals with `turn-failed`; a refused prompt's session is unusable and is reclaimed the same way, so no later turn reuses it; an open that fails releases the lease with its own proof. A submission whose lease wait resolves `null` because the lease already latched writes `sealed` without `reclaimed` and the unsuccessful copy, never the rotation copy. The idle bound is scheduled when a turn settles, so an idle episode is sealed and reclaimed without a further submission, and the timer is cancelled at every seal, drain and new turn.
+
+**Usage.** Each `PromptResult` usage report becomes one `appendModelCall` row, in order, as reported; a count the wire did not carry stays `NULL`. A refused prompt still records the usage folded so far.
+
+**Restart accounting.** Every child path settles the previous Hub's open episodes before it can launch, for every factory sharing the one lease and once per process: the service's one-shot recovery runs before the first resident construction or headless wake, so a live episode this process owns is never settled, and a survivor in any factory latches the lease before any factory launches. The headless wake path reads the Working Set afterwards; resident construction settles its own factory, and a live episode owned by that resident is never mistaken for one. A recorded pgid is proved with `treeState`; `gone` closes the episode with `sealed`, `reclaimed` and the `restart` rotation copy, while `alive` or `unverified` closes only `sealed`, writes the unsuccessful copy, latches the lease — even while another holder occupies it — and raises one alarm. Every `human` row that neither a `reply` row nor an `OUTCOME_TURN_ABORTED` row settled gets one `OUTCOME_TURN_ABORTED` row. Settlement is idempotent: the attempt-0 outcome row marks it, so repeated recovery writes nothing twice, and an episode left open by an unproven reclaim gains only its late `reclaimed` transition once the tree is proved gone. A recovery that throws latches the lease and raises one alarm instead of marking itself complete, so a partially settled recovery can never allow a later child launch. No previous dsh session is adopted and no prompt is replayed.
 
 ### Working Set admission contract
 
@@ -80,6 +119,8 @@ Two ADRs stay `proposed`; this page describes the named subset of them that is i
 - `turn` is the rendered rows in ascending `sequence` order, then the event line, joined by `\n`.
 
 **Measure and bound.** `measureWorkingSet` in `packages/hub/src/dsh/working-set.ts` returns the composed input and its size as `Buffer.byteLength(JSON.stringify(firstInput), "utf8")`: the bytes of the first input's JSON string payload, the two quotes included. The escaped payload is the measured unit because the request body carries the string JSON-escaped — a control character is one raw byte but six escaped bytes — so the raw UTF-8 length does not bound the body. `WORKING_SET_LIMIT_BYTES` is 128 KiB, and a payload above it is `over-bound`.
+
+**Episode measure.** The resident path measures beside the headless one: the baseline composed from the frozen standing text and the bounded tail, the texts admitted so far in the episode, and the candidate. Its hard ceiling is the growth bound plus the reserved margin. A candidate that overflows the open episode's projection is not refused: the episode seals with `growth-bound` and the candidate is measured again against the fresh baseline, and only a payload that overflows that fresh baseline is refused `over-bound`. The seal rule reads exactly `now`, `lastAdmittedAt`, `projectedBytes` and `trigger`; no usage or cache field is part of it.
 
 **Refusal before model admission.** A Working Set is refused, and `DshRunner.run` is not called, when:
 
@@ -95,13 +136,14 @@ A refusal appends the `refused` transition and the outcome row `episode refused 
 
 **Marker rules.** The two protocol markers, `STANDING_END` and `BASELINE_END`, are inserted only by the composer. Any other text that reaches an Identity snapshot or an Archive row passes `neutralizeMarkers` first (`packages/hub/src/dsh/framing.ts`): each occurrence of a marker core, `[standing end]` or `[baseline end]`, with or without its line breaks, gets a full-width `]` (U+FF3D). The admission count above then verifies the invariant instead of trusting it. The read side never rewrites stored text: a colliding row is refused, and a correction is a new appended row. `packages/hub/src/dsh/layout.ts` is imported and not modified, so layout scanner behavior is unchanged.
 
-**Archive `text` rules.** `text` is one of exactly three sources:
+**Archive `text` rules.** `text` is one of exactly four sources:
 
 | `kind` | `text` | Source |
 |---|---|---|
 | `event` | `cell.ready → episode opened` | Factory literal; the presentation contract's `event` copy. No event payload or cell name. |
 | `reply` | `neutralizeMarkers(redact(replyText))` | The final frame's reply, secret-screened with `packages/hub/src/dsh/redact.ts`, plain text. |
-| `outcome` | One of the three controlled `outcome` copies of the presentation contract | Factory literal. No internal error text. |
+| `human` | `neutralizeMarkers(redact(text))` | The admitted human turn's text, screened by the Hub before `claimHumanTurn`; non-empty text is never trimmed. |
+| `outcome` | One of the controlled `outcome` copies of the presentation contract | Factory literal. No internal error text. |
 
 **Secret boundary.** Credentials stay in dsh's own store. The episode passes no environment to the runner, raw child output and runner diagnostics are neither stored nor emitted nor logged, and `ForemanEpisodeEvent` carries only `factoryId`, `cellId`, `status` and `reason`. The audit is one test that plants a `CREDENTIAL_SHAPES` value in the fake reply and in the fake runner's stderr and asserts it is absent from every Archive row, every emitted event and every argument of every `console.log`, `console.error`, `console.warn` and `console.info` call captured for the episode.
 
@@ -119,7 +161,7 @@ Each projected timeline record has exactly these fields:
 |---|---|
 | `sequence` | Monotonically increasing integer within the factory; stable row key and sort order, not displayed. |
 | `occurred_at` | ISO 8601 timestamp with an explicit offset; rendered as local 24-hour `HH:mm` and exposed to assistive technology as the full localized date, time and zone. |
-| `kind` | One of `event`, `reply` or `outcome`; selects the controlled summary form below. |
+| `kind` | One of `event`, `reply`, `outcome` or `human`; selects the controlled summary form below. |
 | `summary` | Complete secret-screened plain-text row copy, excluding the timestamp. Raw Archive payloads, internal error text, credentials and tool/provider payloads are never supplied as substitutes. |
 
 The `summary` forms are exact:
@@ -128,8 +170,11 @@ The `summary` forms are exact:
 |---|---|
 | `event` | `{event_name} → episode opened`; the initial supported event yields `cell.ready → episode opened`. |
 | `reply` | `foreman reply: "{reply_text}"`; the full secret-screened reply is plain text, not Markdown, HTML or tool output. |
+| `human` | `you wrote: "{text}"`; the full secret-screened human text is plain text, not Markdown, HTML or tool output. |
 | `outcome` — sealed and reclaimed successfully | `episode sealed (process exit), child reclaimed` |
 | `outcome` — admission refused before process start | `episode refused before process start` |
+| `outcome` — a human turn admitted and ended without a reply | `human turn ended without a reply` |
+| `outcome` — a resident episode sealed by a named cause | `episode sealed ({reason}), child reclaimed` when the tree is proven gone, `{reason}` one of `growth-bound`, `idle-bound`, `drain`, `assertion-failed`, `turn-failed`, `deferral-expired`, `restart`; otherwise `episode ended without a clean seal/reclaim outcome` |
 | `outcome` — every other unsuccessful terminal result | `episode ended without a clean seal/reclaim outcome` |
 
 A record missing any required field, or a response with an invalid field value, is not partially rendered. The read is treated as failed and enters `unavailable` or `stale-read` according to whether last-good records exist.
@@ -174,7 +219,8 @@ A record missing any required field, or a response with an invalid field value, 
 |---|---|---|
 | `event` | the row `text` | `text` is not exactly the `EVENT_TEXT` copy `cell.ready → episode opened` |
 | `reply` | `foreman reply: "` + `text` + `"` | `redact(text)` differs from `text`: a credential shape survived the write boundary |
-| `outcome` | the row `text` | `text` is not one of the three controlled outcome copies |
+| `human` | `you wrote: "` + `text` + `"` | `redact(text)` differs from `text` |
+| `outcome` | the row `text` | `text` is not one of the controlled outcome copies: the three wake copies, `human turn ended without a reply`, or the seven rotation copies |
 
 A row whose `occurred_at` is not an ISO 8601 timestamp with an explicit offset is refused the same way, whatever its `kind`. So is a value that matches that shape without naming a real instant: an out-of-range month, hour, minute or second, or a calendar day that does not exist (30 February, 31 April, 29 February outside a leap year). The Hub is the first value-validation boundary; the desktop shell repeats the check before IPC.
 
@@ -198,7 +244,10 @@ A row whose `occurred_at` is not an ISO 8601 timestamp with an explicit offset i
 | Wake claim | `factory_id`, `wake_id` | Insert once | Redelivery/restart deduplication. |
 | Identity version | `factory_id`, version | Immutable | Frozen baseline source. |
 | Episode | `factory_id`, `wake_id`, attempt | Append-only transitions | Open/admit/seal/reclaim. |
-| Archive entry | `factory_id`, sequence | Append-only | Timeline and replay source. |
+| Archive entry | `factory_id`, sequence | Append-only | Timeline, replay and conversation source; `kind` is `event`, `reply`, `outcome` or `human`. |
+| Turn claim | `factory_id`, `turn_id` | Insert once | A human turn's deduplication fact and the `sequence` of its `human` row. |
+| Episode process | `factory_id`, `episode_id` | Insert once | The launched tree's process-group id for restart accounting. |
+| Model call | `factory_id`, `episode_id`, `turn_id`, `call_index` | Append-only | Reported token counts; an absent count stays NULL. |
 | Working Set | episode id | Disposable | Measured request projection; never a record. |
 
 ## Invariants
@@ -226,7 +275,8 @@ A row whose `occurred_at` is not an ISO 8601 timestamp with an explicit offset i
 | Archive/Identity schema, append rules, replay and list reads | `packages/node/src/workspace/foreman-archive.ts`, created by `openLeaseDb` in `packages/node/src/workspace/lease.ts` |
 | Factory registry schema and row reads/writes | `packages/node/src/workspace/factory-registry.ts`, created by `openLeaseDb` in `packages/node/src/workspace/lease.ts` |
 | Factory store and startup hydration | `packages/hub/src/store.ts` |
-| Episode lifecycle and the controlled Archive copy | `packages/hub/src/foreman-episode.ts` |
+| Headless episode lifecycle and the controlled Archive copy | `packages/hub/src/foreman-episode.ts` |
+| Resident episode lifecycle, bounds, seal rule and restart accounting | `packages/hub/src/foreman-resident.ts` |
 | Marker framing and Working Set measurement | `packages/hub/src/dsh/framing.ts`, `packages/hub/src/dsh/working-set.ts` |
 | Reply redaction | `packages/hub/src/dsh/redact.ts` |
 | Hub routes, including `GET /foreman/timeline` | `packages/hub/src/server.ts` |
@@ -250,7 +300,7 @@ A row whose `occurred_at` is not an ISO 8601 timestamp with an explicit offset i
 
 ## Non-goals
 
-- SDK resident episodes, human hotline input, multi-turn continuity and degraded continuation.
+- The hotline route and UI, degraded continuation and the controlled-tool carrier.
 - MCP/ten-tool carrier, deterministic fallback, write-ahead offloading and images.
 - Automatic credential-rejection recovery, distribution, and live provider/account/browser/device/signing/updater validation.
 - Composition of earlier reply and outcome history into a Working Set: replay ends at the episode's own opening `event` row.
