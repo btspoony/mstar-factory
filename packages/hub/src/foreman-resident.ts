@@ -23,7 +23,6 @@ import { treeState, type TreeState } from "./dsh/process.ts";
 import { redact } from "./dsh/redact.ts";
 import type { PromptOutcome, PromptResult, SdkOpenOutcome, SdkSession } from "./dsh/sdk-runner.ts";
 import {
-  EPISODE_WORKING_SET_LIMIT_BYTES,
   FOREMAN_STANDING,
   measureEpisodeWorkingSet,
   type EpisodeWorkingSetMeasure,
@@ -36,7 +35,7 @@ export const EPISODE_BOUNDS = {
   turnDeadlineMs: 300_000,
   idleBoundMs: 600_000,
   deferralBoundMs: 900_000,
-  growthBoundBytes: EPISODE_WORKING_SET_LIMIT_BYTES,
+  growthBoundBytes: 524_288,
   reservedMarginBytes: 32_768,
   tailBudgetBytes: 16_384,
   /** The `launchTree` lifetime guard: an episode-level fuse behind the idle bound; at most `2_147_483_647`. */
