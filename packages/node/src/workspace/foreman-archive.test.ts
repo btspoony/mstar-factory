@@ -424,6 +424,28 @@ describe("foreman archive durability", () => {
     expect(listArchiveEntries(second, factoryId("factory-a"))).toEqual(
       listArchiveEntries(first, factoryId("factory-a")),
     );
+
+    // A rival write transaction on the same file: with no busy waiting, the competing append
+    // must refuse rather than read the sequence the rival is about to reuse.
+    first.connection.exec("BEGIN IMMEDIATE");
+    second.connection.exec("PRAGMA busy_timeout = 0");
+    let refusal: number | undefined;
+    try {
+      appendArchiveEntry(second, entryFor("factory-a", 7));
+    } catch (cause) {
+      const code = cause instanceof Error && "errcode" in cause ? cause.errcode : undefined;
+      refusal = typeof code === "number" ? code : undefined;
+    } finally {
+      first.connection.exec("COMMIT");
+    }
+    // SQLITE_BUSY / SQLITE_LOCKED: the contender is refused, not queued behind the rival.
+    expect([5, 6]).toContain(refusal);
+
+    // The lock is gone, so the next append is numbered after the rival's committed rows.
+    expect(appendArchiveEntry(second, entryFor("factory-a", 7)).sequence).toBe(7);
+    expect(listArchiveEntries(second, factoryId("factory-a"))).toEqual(
+      listArchiveEntries(first, factoryId("factory-a")),
+    );
   });
 
   it("snapshot and text round-trip verbatim", async () => {
