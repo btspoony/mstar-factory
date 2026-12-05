@@ -13,6 +13,7 @@ const HEADLESS_IDS = [
   "tool-bash",
   "tool-jobs",
   "system-prompt",
+  "session-title-llm",
   "compaction-basic",
   "command-compact",
   "tool-result-pruner",
@@ -60,6 +61,7 @@ const HEADLESS_TREE = [
   { id: "agent-preset-registry", name: "agent-preset-registry" },
   { id: "tool-bash", disabled: true },
   { id: "system-prompt", config: { personaPrefix: "You are the factory foreman." } },
+  { id: "session-title-llm", disabled: true },
 ];
 
 const SDK_TREE = [...HEADLESS_TREE, { id: "sdk-app-startup" }, { id: "action-cards", disabled: true }];
@@ -143,6 +145,16 @@ describe("headless contract", () => {
     const tree = HEADLESS_TREE.filter((row) => row.id !== "system-prompt");
     expect(names(checkContract(CONTRACTS.headless, tree))).toEqual(["persona-prefix-literal:system-prompt"]);
   });
+
+  it("requires a disabled session-title-llm row on the headless contract", () => {
+    const absent = HEADLESS_TREE.filter((row) => row.id !== "session-title-llm");
+    expect(names(checkContract(CONTRACTS.headless, absent))).toEqual(["session-title-llm-disabled:session-title-llm"]);
+
+    const enabled = HEADLESS_TREE.map((row) => (row.id === "session-title-llm" ? { ...row, disabled: false } : row));
+    expect(names(checkContract(CONTRACTS.headless, enabled))).toEqual(["session-title-llm-disabled:session-title-llm"]);
+
+    expect(checkContract(CONTRACTS.headless, HEADLESS_TREE)).toEqual([]);
+  });
 });
 
 describe("sdk contract", () => {
@@ -181,6 +193,10 @@ describe("sdk contract", () => {
 
   it("accepts a headless row the closure table does not classify", () => {
     expect(checkContract(CONTRACTS.sdk, [...SDK_TREE, { id: "tool-jobs" }])).toEqual([]);
+  });
+
+  it("leaves the sdk contract without the session-title-llm rule", () => {
+    expect(checkContract(CONTRACTS.sdk, SDK_TREE.filter((row) => row.id !== "session-title-llm"))).toEqual([]);
   });
 
   it("fails an enabled sdk condensation row naming the row", () => {

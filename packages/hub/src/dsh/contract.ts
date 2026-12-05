@@ -36,7 +36,7 @@ export function checkContract(contract: ProfileContract, tree: NormalizedTree): 
 export function contractsFor(generation: SnapshotGeneration): Readonly<Record<ProfileId, ProfileContract>> {
   const headless = new Set(rowsOf(generation.snapshots.headless).map((row) => row.id));
   return {
-    headless: { id: "headless", patch: PROFILE_PATCHES.headless, rules: FOREMAN_RULES },
+    headless: { id: "headless", patch: PROFILE_PATCHES.headless, rules: [...FOREMAN_RULES, sessionTitleLlmDisabled] },
     sdk: {
       id: "sdk",
       patch: PROFILE_PATCHES.sdk,
@@ -169,6 +169,16 @@ const condensationRowsClosed: Rule = {
     rowsOf(tree)
       .filter((row) => CONDENSATION_ROW_SET.has(row.id) && !row.disabled)
       .map((row) => ({ row: row.id, message: `row ${row.id} is enabled; admitted history is never replaced inside an episode` })),
+};
+
+/** Compass D5 / I-000140: the headless one-shot makes no dsh-owned title call; the row must exist and be disabled. */
+const sessionTitleLlmDisabled: Rule = {
+  name: "session-title-llm-disabled",
+  check: (tree) => {
+    const row = rowsOf(tree).find((candidate) => candidate.id === "session-title-llm");
+    if (row === undefined) return [{ row: "session-title-llm", message: "session-title-llm row is absent" }];
+    return row.disabled ? [] : [{ row: "session-title-llm", message: "session-title-llm row is enabled" }];
+  },
 };
 
 const personaPrefixLiteral: Rule = {
