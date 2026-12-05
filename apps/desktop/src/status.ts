@@ -1,4 +1,4 @@
-import type { ProbeReport, SigninAttempt } from "@mstar-factory/hub";
+import type { ProbeReport, SigninAttempt, TimelineSnapshot } from "@mstar-factory/hub";
 
 /** The serialized shape a rejected `invoke` carries for a `Result<_, ShellError>` command. */
 export interface ShellError {
@@ -105,6 +105,10 @@ export type ProbeOutcome =
   | { readonly ok: true; readonly report: ProbeReport }
   | { readonly ok: false; readonly error: ShellError };
 
+export type TimelineOutcome =
+  | { readonly ok: true; readonly snapshot: TimelineSnapshot }
+  | { readonly ok: false; readonly error: ShellError };
+
 export interface ProbePanel {
   readonly rows: ProbeRow[];
   readonly error: string | null;
@@ -185,6 +189,13 @@ export interface RefreshFlowDeps {
    * reject.
    */
   readonly reconcile?: (generation: number) => Promise<unknown>;
+  /**
+   * One timeline read per refresh, between the sign-in reconciliation and the
+   * environment probe. Called with `undefined` while the read is pending and then
+   * with its settled outcome; a rejected read is a failed outcome, never a thrown
+   * error. Must not reject.
+   */
+  readonly showTimeline?: (outcome: TimelineOutcome | undefined) => void;
 }
 
 /** A snapshot of what the flow last told the page. */
@@ -398,6 +409,18 @@ export function createRefreshFlow(deps: RefreshFlowDeps): RefreshFlow {
       await deps.reconcile?.(live);
     }
     if (disposed) return;
+    // A snapshot read: it needs only the bearer `read_hub_token` cached, so it
+    // rides every refresh and never waits for a live stream.
+    if (deps.showTimeline !== undefined) {
+      deps.showTimeline(undefined);
+      try {
+        const snapshot = (await deps.invoke("read_foreman_timeline")) as TimelineSnapshot;
+        if (!disposed) deps.showTimeline({ ok: true, snapshot });
+      } catch (error) {
+        if (!disposed) deps.showTimeline({ ok: false, error: toShellError(error) });
+      }
+      if (disposed) return;
+    }
     try {
       const report = (await deps.invoke("probe_env")) as ProbeReport;
       if (!disposed) deps.showPanel(probePanel(deps.rows(), { ok: true, report }));

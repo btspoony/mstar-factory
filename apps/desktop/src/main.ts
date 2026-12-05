@@ -8,7 +8,9 @@ import {
   type ProbePanel,
   type ProbeRow,
   type ShellError,
+  type TimelineOutcome,
 } from "./status.ts";
+import { timelineModel, timelineView, type TimelineView } from "./timeline.ts";
 import {
   canRetry,
   createSigninCard,
@@ -29,6 +31,11 @@ const signinHintLine = document.querySelector<HTMLElement>("#signin-hint")!;
 const signinUrlLine = document.querySelector<HTMLElement>("#signin-authorize-url")!;
 const signinPrimaryButton = document.querySelector<HTMLButtonElement>("#signin-primary")!;
 const signinCancelButton = document.querySelector<HTMLButtonElement>("#signin-cancel")!;
+const timelineSection = document.querySelector<HTMLElement>("#foreman-timeline")!;
+const timelineHeading = document.querySelector<HTMLElement>("#foreman-timeline-heading")!;
+const timelineStatusLine = document.querySelector<HTMLElement>("#foreman-timeline-status")!;
+const timelineRecords = document.querySelector<HTMLOListElement>("#foreman-timeline-records")!;
+const timelineAdditions = document.querySelector<HTMLElement>("#foreman-timeline-additions")!;
 
 let rows: ProbeRow[] = [];
 
@@ -86,6 +93,63 @@ function showShellError(origin: HintError["origin"]) {
 
 const showActionError = showShellError("action");
 
+let timeline: TimelineView = {
+  state: "loading",
+  busy: true,
+  factoryName: null,
+  records: [],
+  appended: [],
+};
+// The static document already shows the initial model, so the first paint key
+// is that model's and an unchanged model repaints nothing.
+let lastTimelinePaint = JSON.stringify(timelineModel(timeline));
+
+function renderTimeline(outcome: TimelineOutcome | undefined): void {
+  timeline = timelineView(timeline, outcome);
+  const model = timelineModel(timeline);
+  const paint = JSON.stringify(model);
+  if (paint === lastTimelinePaint) return;
+  lastTimelinePaint = paint;
+  timelineHeading.textContent = model.heading;
+  timelineStatusLine.textContent = model.status ?? "";
+  timelineSection.setAttribute("aria-busy", model.busy ? "true" : "false");
+  timelineRecords.replaceChildren(
+    ...model.rows.map((row) => {
+      const li = document.createElement("li");
+      const time = document.createElement("time");
+      time.dateTime = row.datetime;
+      const visibleTime = document.createElement("span");
+      visibleTime.setAttribute("aria-hidden", "true");
+      visibleTime.textContent = row.visibleTime;
+      const accessibleTime = document.createElement("span");
+      accessibleTime.className = "sr-only";
+      accessibleTime.textContent = row.accessibleTime;
+      time.append(visibleTime, accessibleTime);
+      li.append(time, " ");
+      for (const part of row.parts) {
+        if (part.presentation === "text") {
+          li.append(part.text);
+        } else {
+          const span = document.createElement("span");
+          if (part.presentation === "decorative") span.setAttribute("aria-hidden", "true");
+          else span.className = "sr-only";
+          span.textContent = part.text;
+          li.append(span);
+        }
+      }
+      return li;
+    }),
+  );
+  timelineAdditions.replaceChildren(
+    ...model.announcements.map((announcement) => {
+      const span = document.createElement("span");
+      span.className = "sr-only";
+      span.textContent = announcement;
+      return span;
+    }),
+  );
+}
+
 signinPrimaryButton.addEventListener("click", () => {
   // An explicit action clears the previous error; the result replaces it.
   shellError = null;
@@ -124,6 +188,7 @@ const flow = createRefreshFlow({
       renderSignin(card.state());
     }
   },
+  showTimeline: renderTimeline,
 });
 
 onLeave(window, () => void flow.dispose());

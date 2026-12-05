@@ -1,0 +1,154 @@
+import type { TimelineRecord } from "@mstar-factory/hub";
+
+import type { TimelineOutcome } from "./status.ts";
+
+export type TimelineState = "loading" | "empty" | "records" | "unavailable" | "stale-read";
+
+export interface TimelineView {
+  readonly state: TimelineState;
+  /** A read is in flight. */
+  readonly busy: boolean;
+  /** Known once a successful read named the factory; null before that and while unavailable. */
+  readonly factoryName: string | null;
+  /** Rows on screen: the last successful read's records, or none. */
+  readonly records: readonly TimelineRecord[];
+  /** Rows the latest successful read added over the one before it. */
+  readonly appended: readonly TimelineRecord[];
+}
+
+export type TimelineTextPart =
+  | { readonly text: string; readonly presentation: "text" }
+  /** Visible, hidden from assistive technology: an event row's arrow. */
+  | { readonly text: string; readonly presentation: "decorative" }
+  /** Hidden visually, read by assistive technology. */
+  | { readonly text: string; readonly presentation: "assistive" };
+
+export interface TimelineRowModel {
+  /** `String(sequence)`: the stable row key. */
+  readonly key: string;
+  /** The stored ISO 8601 timestamp with its offset. */
+  readonly datetime: string;
+  /** Local 24-hour `HH:mm`. */
+  readonly visibleTime: string;
+  /** The full localized date, time and zone. */
+  readonly accessibleTime: string;
+  readonly parts: readonly TimelineTextPart[];
+}
+
+export interface TimelineModel {
+  readonly heading: string;
+  readonly busy: boolean;
+  /** The state's exact copy; null for `records`. */
+  readonly status: string | null;
+  readonly rows: readonly TimelineRowModel[];
+  /** Accessible text of each appended row. */
+  readonly announcements: readonly string[];
+}
+
+const STATUS_COPY: Record<Exclude<TimelineState, "records">, string> = {
+  loading: "Loading Foreman timeline…",
+  empty: "No Foreman timeline records yet.",
+  unavailable: "Foreman timeline is unavailable. Reopen this window to try again.",
+  "stale-read": "Foreman timeline could not be refreshed. Showing the last loaded records.",
+};
+
+/** `undefined` is a pending read. */
+export function timelineView(
+  previous: TimelineView,
+  outcome: TimelineOutcome | undefined,
+): TimelineView {
+  if (outcome === undefined) {
+    return previous.records.length > 0
+      ? { ...previous, busy: true, appended: [] }
+      : { ...previous, state: "loading", busy: true, appended: [] };
+  }
+  if (outcome.ok) {
+    const { factoryName, records } = outcome.snapshot;
+    if (records.length === 0) {
+      return { state: "empty", busy: false, factoryName, records: [], appended: [] };
+    }
+    // A first successful read announces nothing; a later one announces only
+    // the sequences it added over the rows already on screen.
+    const appended =
+      previous.state === "records" || previous.state === "stale-read" || previous.state === "empty"
+        ? records.filter(
+            (next) => !previous.records.some((shown) => shown.sequence === next.sequence),
+          )
+        : [];
+    return { state: "records", busy: false, factoryName, records, appended };
+  }
+  if (previous.state === "records" || previous.state === "stale-read") {
+    return { ...previous, state: "stale-read", busy: false, appended: [] };
+  }
+  return { state: "unavailable", busy: false, factoryName: null, records: [], appended: [] };
+}
+
+export function timelineTime(
+  iso: string,
+  locale?: { readonly locale?: string; readonly timeZone?: string },
+): { readonly visible: string; readonly accessible: string } {
+  const date = new Date(iso);
+  const visible = new Intl.DateTimeFormat(locale?.locale, {
+    hour: "2-digit",
+    minute: "2-digit",
+    hourCycle: "h23",
+    timeZone: locale?.timeZone,
+  }).format(date);
+  const accessible = new Intl.DateTimeFormat(locale?.locale, {
+    dateStyle: "full",
+    timeStyle: "full",
+    timeZone: locale?.timeZone,
+  }).format(date);
+  return { visible, accessible };
+}
+
+function rowParts(record: TimelineRecord): readonly TimelineTextPart[] {
+  if (record.kind === "event") {
+    const event = /^(.+) → episode opened$/u.exec(record.summary);
+    if (event !== null) {
+      // The arrow is visual only; assistive technology reads `{event}, episode opened`.
+      return [
+        { text: event[1]!, presentation: "text" },
+        { text: " →", presentation: "decorative" },
+        { text: ",", presentation: "assistive" },
+        { text: " episode opened", presentation: "text" },
+      ];
+    }
+  }
+  return [{ text: record.summary, presentation: "text" }];
+}
+
+function accessibleText(parts: readonly TimelineTextPart[]): string {
+  return parts
+    .filter((part) => part.presentation !== "decorative")
+    .map((part) => part.text)
+    .join("");
+}
+
+export function timelineModel(
+  view: TimelineView,
+  locale?: { readonly locale?: string; readonly timeZone?: string },
+): TimelineModel {
+  const rows = view.records.map((record) => {
+    const time = timelineTime(record.occurred_at, locale);
+    return {
+      key: String(record.sequence),
+      datetime: record.occurred_at,
+      visibleTime: time.visible,
+      accessibleTime: time.accessible,
+      parts: rowParts(record),
+    };
+  });
+  const announcements = view.appended.map((record) => {
+    const time = timelineTime(record.occurred_at, locale);
+    return `${time.accessible}, ${accessibleText(rowParts(record))}`;
+  });
+  return {
+    heading:
+      view.factoryName === null ? "Foreman timeline" : `Foreman timeline — ${view.factoryName}`,
+    busy: view.busy,
+    status: view.state === "records" ? null : STATUS_COPY[view.state],
+    rows,
+    announcements,
+  };
+}
