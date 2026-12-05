@@ -1,6 +1,6 @@
 # ADR: One continuous foreman timeline per factory, executed in cache-stable bounded episodes
 
-Status: proposed — direction awaiting user approval; the four condensation rows and the literal personaPrefix are asserted on both foreman profiles (A-11), and the request layout is recorded by Phase 0 must-test 8; the episode bounds, runtime first-input composition, Archive/Identity/Working Set and cache hit share remain unbuilt or unmeasured
+Status: proposed — direction awaiting user approval; the four condensation rows and the literal personaPrefix are asserted on both foreman profiles (A-11), and the request layout is recorded by Phase 0 must-test 8; Archive/Identity/Working Set, the headless single-turn episode and the read-only timeline projection with its desktop view are implemented, while SDK episodes, the controlled-tool carrier, write-ahead offloading, cache-hit share and full admitted-history composition remain unbuilt or unmeasured
 Date: 2026-12-03
 Depends on: proposed/architecture/2026-12-01-foreman-dsh-embedding-channel.md (A-6)
 
