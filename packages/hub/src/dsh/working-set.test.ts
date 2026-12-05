@@ -9,6 +9,11 @@ import {
 
 const eventLine = "event: cell.ready cell cell-1";
 
+/** The measured unit: the JSON string payload of `text`, its two quotes included. */
+function escapedBytes(text: string): number {
+  return Buffer.byteLength(JSON.stringify(text), "utf8");
+}
+
 function input(overrides: Partial<WorkingSetInput> = {}): WorkingSetInput {
   return {
     standing: FOREMAN_STANDING,
@@ -69,9 +74,19 @@ describe("measureWorkingSet", () => {
     ).toEqual({ ok: false, refusal: "unmeasurable", reason: "marker-collision" });
   });
 
-  it("refuses over-bound above the limit and records the byte count", () => {
+  it("reports the JSON-escaped payload bytes, quotes included", () => {
+    const measure = measureWorkingSet(input());
+    expect(measure.ok).toBe(true);
+    if (!measure.ok) {
+      return;
+    }
+    expect(measure.bytes).toBe(escapedBytes(measure.firstInput));
+    expect(measure.bytes).toBeGreaterThan(Buffer.byteLength(measure.firstInput, "utf8"));
+  });
+
+  it("refuses over-bound above the limit on the escaped measure and records the byte count", () => {
     const standing = "s".repeat(WORKING_SET_LIMIT_BYTES);
-    const bytes = Buffer.byteLength(standing + STANDING_END + BASELINE_END + eventLine, "utf8");
+    const bytes = escapedBytes(standing + STANDING_END + BASELINE_END + eventLine);
     expect(bytes).toBeGreaterThan(WORKING_SET_LIMIT_BYTES);
     expect(measureWorkingSet(input({ standing }))).toEqual({
       ok: false,
@@ -81,14 +96,41 @@ describe("measureWorkingSet", () => {
     });
   });
 
-  it("admits exactly at the limit", () => {
-    const overhead = Buffer.byteLength(STANDING_END + BASELINE_END + eventLine, "utf8");
+  it("admits exactly at the limit on the escaped measure", () => {
+    const overhead = escapedBytes(STANDING_END + BASELINE_END + eventLine);
     const standing = "s".repeat(WORKING_SET_LIMIT_BYTES - overhead);
     const measure = measureWorkingSet(input({ standing }));
     expect(measure.ok).toBe(true);
     if (measure.ok) {
       expect(measure.bytes).toBe(WORKING_SET_LIMIT_BYTES);
     }
+  });
+
+  it("refuses over-bound one escaped byte above the limit", () => {
+    const overhead = escapedBytes(STANDING_END + BASELINE_END + eventLine);
+    const standing = "s".repeat(WORKING_SET_LIMIT_BYTES - overhead + 1);
+    const bytes = escapedBytes(standing + STANDING_END + BASELINE_END + eventLine);
+    expect(bytes).toBe(WORKING_SET_LIMIT_BYTES + 1);
+    expect(measureWorkingSet(input({ standing }))).toEqual({
+      ok: false,
+      refusal: "over-bound",
+      bytes,
+      limit: WORKING_SET_LIMIT_BYTES,
+    });
+  });
+
+  it("refuses over-bound when raw bytes are under the limit but JSON-escaped bytes are over it", () => {
+    const standing = "\u0001".repeat(23_000);
+    const rawBytes = Buffer.byteLength(standing + STANDING_END + BASELINE_END + eventLine, "utf8");
+    const bytes = escapedBytes(standing + STANDING_END + BASELINE_END + eventLine);
+    expect(rawBytes).toBeLessThan(WORKING_SET_LIMIT_BYTES);
+    expect(bytes).toBeGreaterThan(WORKING_SET_LIMIT_BYTES);
+    expect(measureWorkingSet(input({ standing }))).toEqual({
+      ok: false,
+      refusal: "over-bound",
+      bytes,
+      limit: WORKING_SET_LIMIT_BYTES,
+    });
   });
 
   it("refuses unmeasurable on an empty standing text", () => {

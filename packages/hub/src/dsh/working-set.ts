@@ -10,10 +10,10 @@ export const FOREMAN_STANDING = [
   "Standing rule 03: no shell, filesystem write, subagent dispatch or workflow control is enabled; answer in plain text.",
 ].join("\n");
 
-/** Limit of the composed first input, in UTF-8 bytes. */
+/** Limit of the composed first input, measured on its JSON string payload (the two quotes included), in UTF-8 bytes. */
 export const WORKING_SET_LIMIT_BYTES = 128 * 1024;
 
-/** Reserved for the system prompt, tool schema and JSON envelope: the Phase 0 recorder cap (256 KiB) minus the limit. */
+/** Reserved for everything in the request body outside that payload — the system prompt, the tool schema and the JSON envelope: the Phase 0 recorder cap (256 KiB) minus the limit. */
 export const WORKING_SET_MARGIN_BYTES = 128 * 1024;
 
 export interface WorkingSetInput {
@@ -27,6 +27,7 @@ export interface WorkingSetInput {
 
 export type UnmeasurableReason = "marker-collision" | "malformed-snapshot";
 
+/** `bytes` is always `Buffer.byteLength(JSON.stringify(firstInput), "utf8")`: the JSON-escaped payload, never the raw input length. */
 export type WorkingSetMeasure =
   | { readonly ok: true; readonly firstInput: string; readonly bytes: number }
   | { readonly ok: false; readonly refusal: "unmeasurable"; readonly reason: UnmeasurableReason }
@@ -54,7 +55,7 @@ export function measureWorkingSet(input: WorkingSetInput): WorkingSetMeasure {
   ) {
     return { ok: false, refusal: "unmeasurable", reason: "marker-collision" };
   }
-  const bytes = Buffer.byteLength(firstInput, "utf8");
+  const bytes = Buffer.byteLength(JSON.stringify(firstInput), "utf8");
   if (bytes > WORKING_SET_LIMIT_BYTES) {
     return { ok: false, refusal: "over-bound", bytes, limit: WORKING_SET_LIMIT_BYTES };
   }
