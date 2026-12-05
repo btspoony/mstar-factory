@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { DSH_PIN, satisfiesNodeRange } from "./pin.ts";
 
@@ -28,5 +29,39 @@ describe("satisfiesNodeRange", () => {
     expect(satisfiesNodeRange("24.22.3")).toBe(satisfiesNodeRange("24.22.3", DSH_PIN.nodeRange));
     expect(satisfiesNodeRange("0.0.1")).toBe(satisfiesNodeRange("0.0.1", DSH_PIN.nodeRange));
     expect(satisfiesNodeRange("0.0.1", DSH_PIN.nodeRange)).toBe(false);
+  });
+});
+
+interface WireEvidence {
+  readonly pin: string;
+  readonly turnEndReasonKinds: readonly string[];
+  readonly requests: Readonly<Record<string, readonly { readonly tools?: readonly string[] }[]>>;
+}
+
+/** The Phase 0 wire record on the pinned runtime; P22 Task 2 also reads its initialize and prompt shapes. */
+function readWireEvidence(): WireEvidence {
+  return JSON.parse(
+    readFileSync(new URL("./wire-evidence/sdk-0.2.3-alpha.3.json", import.meta.url), "utf8"),
+  ) as WireEvidence;
+}
+
+describe("tracked wire evidence", () => {
+  it("the tracked wire evidence names the pin", () => {
+    expect(readWireEvidence().pin).toBe(DSH_PIN.version);
+  });
+
+  it("the tracked wire evidence shows an empty tool table on both foreman surfaces", () => {
+    const { requests, turnEndReasonKinds } = readWireEvidence();
+    // A request reaches the wire before its turn's outcome is known: the record must prove completion.
+    expect(turnEndReasonKinds.length, "no turn end recorded").toBeGreaterThan(0);
+    expect(turnEndReasonKinds).toEqual(turnEndReasonKinds.map(() => "completed"));
+    for (const surface of ["sdk", "headless"] as const) {
+      const bodies = Object.entries(requests)
+        .filter(([name]) => name === surface || name.startsWith(`${surface}-`))
+        .flatMap(([, samples]) => samples);
+      const tables = bodies.map((body) => body.tools ?? []);
+      expect(tables.length, `no ${surface} request recorded`).toBeGreaterThan(0);
+      expect(tables).toEqual(tables.map(() => []));
+    }
   });
 });

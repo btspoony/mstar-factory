@@ -1,6 +1,6 @@
 # ADR: Carrier for the ten controlled foreman tools
 
-Status: proposed — the closed rows its first criterion names are already asserted: both committed foreman snapshots hold the L3 tool rows absent or disabled and `FOREMAN_RULES` keeps them there on each guard run; the factory MCP server handshake cost, first-turn tool visibility under a delayed server and the tool table's prompt tokens remain unmeasured, whether dsh's approval chain covers MCP tools as it does native ones remains unverified, and no `mcp-client` row, factory MCP server or readiness gate is built
+Status: proposed — the closed rows its first criterion names are already asserted: both committed foreman snapshots hold the L3 tool rows absent or disabled and `FOREMAN_RULES` keeps them there on each guard run; the factory MCP server handshake cost, first-turn tool visibility under a delayed server and the tool table's prompt tokens remain unmeasured, whether dsh's approval chain covers MCP tools as it does native ones remains unverified, and no `mcp-client` row, factory MCP server or readiness gate is built; amended 2026-12-05 to stage the surface: stage 1 keeps registry infrastructure with no model-visible tools, and this record's carrier is stage 2
 Depends on: proposed/architecture/2026-12-01-foreman-dsh-embedding-channel.md
 Date: 2026-12-01
 
@@ -15,6 +15,8 @@ The PRD lists ten foreman tools (`notepad_update` … `order_mark_ready_to_ship`
 Without a decision, L3 — "the foreman acts only through ten controlled tools" — depends on dsh internals that move on an rc line, and a foreman that cannot see `notepad_update` on its first SDK turn improvises. Deterministic state ("the tool ran") must come from a message the factory process receives, not from the model's narration.
 
 ## Proposal
+
+**Staged.** Stage 1 mounts no carrier and exposes no model-visible tool: both foreman profiles keep `tool-registry-native` as runtime infrastructure, assert every model-visible tool row closed, and prove the empty surface on the pinned wire. Everything below — the `mcp-client` row, the readiness gate, the intent log and the shared tool module — is stage 2, triggered when an iteration includes the carrier. The row closures stage 1 performs are work the first criterion below needs anyway.
 
 Carry the ten tools in one factory-owned MCP server over `stdio`, mounted by one `mcp-client` row in both foreman profiles, and make readiness an explicit gate rather than a hope.
 
@@ -35,7 +37,8 @@ Approval policy is `never` on both dsh profiles, which removes the open question
 
 ## Acceptance criteria
 
-- A foreman turn in either dsh channel sees exactly `mcp__factory__*` and nothing else; `--dump-config` of both profiles shows the closed rows (`proposed/architecture/2026-12-01-foreman-no-shell-boundary.md`).
+- (stage 2) A foreman turn in either dsh channel sees exactly `mcp__factory__*` and nothing else; `--dump-config` of both profiles shows the closed rows (`proposed/architecture/2026-12-01-foreman-no-shell-boundary.md`).
+- (stage 1) A foreman turn in either dsh channel sees no model-visible tool at all (Phase 0 evidence: omitted `tools` or `tools: []` on the first request of each channel).
 - In the `sdk` channel, a factory MCP server delayed beyond `startupWaitMs` delays the first accepted turn instead of producing a tool-less one (Phase 0 test: server connects after 6 s; first turn's tool table is inspected).
 - An MCP server that fails to start blocks the channel (`failOnStartupError`) and raises `ESCALATE_ALARM`; no turn runs without the tool surface.
 - The ten tool implementations exist once; the MCP server and the `deterministic` adapter call the same functions.
@@ -50,3 +53,4 @@ Approval policy is `never` on both dsh profiles, which removes the open question
 - MCP tools register "as if native"; whether the approval chain covers them identically is unverified. Moot under `never`, which is one more reason to pin it.
 - `--patch` replaces a targeted row's whole `config` rather than merging, so a patch that touches the `mcp-client` row must carry its full config.
 - The tool schemas are loaded into context up front on every foreman turn, orchestration or not — the cost class a CLI-plus-manual carrier avoids by loading on demand. Phase 0 measurement: the prompt tokens the tool table consumes on one `headless` turn and on the first `sdk` turn, on the surface Phase 0 mounts (nine tools — `cell_relay_leader` mounts with `proposed/architecture/2026-12-02-cell-session-continuity.md`). A material result is answered by a smaller surface per turn class, never by a second carrier.
+- **Stage 2 needs an explicit permission preset (I-000254, open).** Stage 1 runs with `approval.policy` pinned to the literal `never` while `sandbox-policy.mode` keeps its shipped `workspace-write` default, a pair the pinned version's own preset table does not contain; stage 1 shows no failure because no model-visible tool exists to approve, and why the composed-default check does not fire with the registry mounted is still unproven. Before stage 2 mounts the carrier, set `permission.config.defaultPreset` explicitly (or pin a sandbox mode that pairs with `never` on the pinned version) and re-validate both profiles. This is a stage-2 precondition, not a stage-1 defect: nothing in this record asserts the carrier exists.
