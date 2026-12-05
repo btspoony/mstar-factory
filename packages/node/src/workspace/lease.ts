@@ -3,6 +3,7 @@ import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { err, ok, type CellId, type FactoryId, type Result } from "../domain/index.ts";
+import { FOREMAN_ARCHIVE_SCHEMA } from "./foreman-archive.ts";
 
 /** Opaque handle over the `hub-state.sqlite` file; the Hub is its only writer. */
 export interface LeaseDb {
@@ -132,7 +133,7 @@ function isBusy(cause: unknown): boolean {
   return typeof errcode === "number" && (errcode === SQLITE_BUSY || errcode === SQLITE_LOCKED);
 }
 
-/** Creates `<stateDir>/hub-state.sqlite` (and both tables) when absent. */
+/** Creates `<stateDir>/hub-state.sqlite` (and every module's tables) when absent. */
 export function openLeaseDb(stateDir: string): LeaseDb {
   mkdirSync(stateDir, { recursive: true });
   const path = join(stateDir, "hub-state.sqlite");
@@ -140,6 +141,7 @@ export function openLeaseDb(stateDir: string): LeaseDb {
   connection.exec("PRAGMA journal_mode = WAL");
   connection.exec(`PRAGMA busy_timeout = ${BUSY_TIMEOUT_MS}`);
   connection.exec(SCHEMA);
+  connection.exec(FOREMAN_ARCHIVE_SCHEMA);
   return { path, connection, close: () => connection.close() };
 }
 
