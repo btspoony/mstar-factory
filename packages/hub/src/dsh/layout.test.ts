@@ -107,15 +107,17 @@ describe("checkLayout", () => {
     expect(shapeDetails(episode[0]!)).toEqual([]);
   });
 
-  it("reports request-shape for a missing tools or messages array", () => {
+  it("accepts an omitted tools table and still rejects a malformed one", () => {
     const parsed = JSON.parse(episode[0]!) as Record<string, unknown>;
     const { tools: _tools, ...withoutTools } = parsed;
     const { messages: _messages, ...withoutMessages } = parsed;
 
-    expect(shapeDetails(JSON.stringify(withoutTools))).toEqual(["request 0: tools is missing or not an array"]);
+    // D22: dsh omits `tools` when the model-visible roster is empty; only a malformed table is refused.
+    expect(shapeDetails(JSON.stringify(withoutTools))).toEqual([]);
     expect(shapeDetails(JSON.stringify({ ...withoutMessages, tools: [] }))).toEqual([
       "request 0: messages is missing or not an array",
     ]);
+    expect(shapeDetails(JSON.stringify({ ...withoutTools, tools: "bash" }))).toEqual(["request 0: tools is not an array"]);
   });
 
   it("reports request-shape for invalid JSON and for a non-object body", () => {

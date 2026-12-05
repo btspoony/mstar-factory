@@ -196,6 +196,61 @@ const personaPrefixLiteral: Rule = {
   },
 };
 
+/**
+ * Stage 1 of the tool surface: these rows stay disabled or absent on both foreman profiles. The
+ * mounted `tool-registry-native` row is excluded (D22): it provides the registry every turn needs
+ * and registers no model-visible tool of its own.
+ */
+export const STAGE1_CLOSED_ROWS = [
+  "jobs",
+  "tool-jobs",
+  "tool-web",
+  "tool-todo",
+  "tool-goal",
+  "agent-team",
+  "tool-agent-team",
+  "tool-skill",
+  "user-questions",
+] as const;
+
+const STAGE1_ROW_SET = new Set<string>(STAGE1_CLOSED_ROWS);
+
+/** A registry mount, not a model-visible tool: stage 1 keeps the registry and closes the tools. */
+const STAGE1_REGISTRY_ROW = "tool-registry-native";
+
+const approvalPolicyNever: Rule = {
+  name: "approval-policy-never",
+  check: (tree) => {
+    const row = rowsOf(tree).find((candidate) => candidate.id === "approval");
+    if (row === undefined) return [{ row: "approval", message: "approval row is absent" }];
+    if (row.disabled) return [{ row: "approval", message: "approval row is disabled" }];
+    const policy = isPlainObject(row.config) ? row.config["policy"] : undefined;
+    return policy === "never" ? [] : [{ row: "approval", message: `approval policy is ${String(policy)}, expected the literal never` }];
+  },
+};
+
+const jobsUnmounted: Rule = {
+  name: "jobs-unmounted",
+  check: (tree) =>
+    rowsOf(tree)
+      .filter((row) => row.id === "jobs" && !row.disabled)
+      .map((row) => ({ row: row.id, message: "row jobs is enabled; stage 1 mounts no background job" })),
+};
+
+const stage1ClosedRows: Rule = {
+  name: "stage1-closed-rows",
+  check: (tree) =>
+    rowsOf(tree)
+      .filter((row) => !row.disabled && row.id !== STAGE1_REGISTRY_ROW && (STAGE1_ROW_SET.has(row.id) || row.id.startsWith("tool-")))
+      .map((row) => ({ row: row.id, message: `row ${row.id} is enabled; stage 1 mounts no tool` })),
+};
+
+/** D22: the registry is infrastructure the pinned runtime needs to start any turn; it must be mounted. */
+const toolRegistryMounted: Rule = {
+  name: "tool-registry-mounted",
+  check: (tree) => enabledProblems(tree, [STAGE1_REGISTRY_ROW], "tool-registry"),
+};
+
 const FOREMAN_RULES: readonly Rule[] = [
   l3ToolRows,
   agentPresetRegistry,
@@ -203,6 +258,10 @@ const FOREMAN_RULES: readonly Rule[] = [
   noEvidenceWritableRoot,
   condensationRowsClosed,
   personaPrefixLiteral,
+  approvalPolicyNever,
+  jobsUnmounted,
+  stage1ClosedRows,
+  toolRegistryMounted,
 ];
 
 function enabledProblems(tree: NormalizedTree, ids: readonly string[], kind: string): RuleCheck[] {

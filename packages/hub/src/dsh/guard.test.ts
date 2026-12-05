@@ -166,6 +166,7 @@ describe("assertDsh", () => {
     expect(report.ok).toBe(false);
     expect(report.violations.filter((violation) => violation.kind === "boundary")).toEqual([
       { kind: "boundary", profile: "headless", rule: "l3-tool-rows-absent-or-disabled", row: "tool-bash", message: expect.any(String) },
+      { kind: "boundary", profile: "headless", rule: "stage1-closed-rows", row: "tool-bash", message: expect.any(String) },
     ]);
     expect(report.violations.some((violation) => violation.kind === "snapshot")).toBe(true);
   });
