@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 
 import {
@@ -229,6 +230,33 @@ describe("timelineModel", () => {
     expect(row!.accessibleTime).toMatch(/2026/);
     expect(row!.accessibleTime).toMatch(/9:41:00 AM/);
     expect(row!.accessibleTime).toMatch(/Coordinated Universal Time|UTC|GMT/);
+  });
+
+  it("tags the English copy as English and each time with the locale it was formatted in", () => {
+    const model = timelineModel(shown([record(1, "event", "cell.ready → episode opened")]), UTC);
+    expect(model.lang).toBe("en");
+    expect(model.rows[0]!.timeLang).toBe(new Intl.DateTimeFormat("en-US").resolvedOptions().locale);
+
+    // The document is zh-CN: the row text stays English, the time carries the app's locale.
+    const zh = { locale: "zh-CN", timeZone: "UTC" } as const;
+    const localized = timelineModel(shown([record(1, "event", "cell.ready → episode opened")]), zh);
+    expect(localized.lang).toBe("en");
+    expect(localized.rows[0]!.timeLang).toBe(new Intl.DateTimeFormat("zh-CN").resolvedOptions().locale);
+    expect(localized.rows[0]!.timeLang).not.toBe("en");
+  });
+
+  // The static document is the first paint, and no DOM runs under vitest: its three
+  // English nodes must already carry the tag `renderTimeline` would set.
+  it("marks the static timeline heading, status and additions region as English", () => {
+    const html = readFileSync(new URL("../index.html", import.meta.url), "utf8");
+    for (const id of [
+      "foreman-timeline-heading",
+      "foreman-timeline-status",
+      "foreman-timeline-additions",
+    ]) {
+      const tag = new RegExp(`<[a-z0-9]+[^>]*id="${id}"[^>]*>`).exec(html)?.[0];
+      expect(tag, id).toContain('lang="en"');
+    }
   });
 
   it("hides an event row's arrow from assistive technology and reads it as {event_name}, episode opened", () => {

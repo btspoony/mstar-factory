@@ -110,13 +110,18 @@ function renderTimeline(outcome: TimelineOutcome | undefined): void {
   const paint = JSON.stringify(model);
   if (paint === lastTimelinePaint) return;
   lastTimelinePaint = paint;
+  timelineHeading.lang = model.lang;
   timelineHeading.textContent = model.heading;
+  timelineStatusLine.lang = model.lang;
   timelineStatusLine.textContent = model.status ?? "";
+  timelineAdditions.lang = model.lang;
   timelineSection.setAttribute("aria-busy", model.busy ? "true" : "false");
   timelineRecords.replaceChildren(
     ...model.rows.map((row) => {
       const li = document.createElement("li");
+      li.lang = model.lang;
       const time = document.createElement("time");
+      time.lang = row.timeLang;
       time.dateTime = row.datetime;
       const visibleTime = document.createElement("span");
       visibleTime.setAttribute("aria-hidden", "true");

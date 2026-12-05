@@ -1,4 +1,12 @@
-import type { Cell, CellId, Factory, FactoryId } from "@mstar-factory/node";
+import {
+  readFactories,
+  writeFactory,
+  type Cell,
+  type CellId,
+  type Factory,
+  type FactoryId,
+  type LeaseDb,
+} from "@mstar-factory/node";
 
 export interface Store {
   putFactory(factory: Factory): void;
@@ -9,13 +17,21 @@ export interface Store {
   listCells(): Cell[];
 }
 
-/** In-memory registry; `GET /status` reads it and a restart starts empty until the DB backs it. */
-export function createStore(): Store {
+/**
+ * `db` makes factories durable: the registry hydrates the map once at construction and every
+ * publish writes it before the map, so a restart answers with the factory it was given. Without
+ * `db` the store is in-memory, which is all a route test needs.
+ */
+export function createStore(db?: LeaseDb): Store {
   const factories = new Map<FactoryId, Factory>();
+  for (const factory of db === undefined ? [] : readFactories(db)) factories.set(factory.id, factory);
   const cells = new Map<CellId, Cell>();
 
   return {
-    putFactory: (factory) => void factories.set(factory.id, factory),
+    putFactory: (factory) => {
+      if (db !== undefined) writeFactory(db, factory);
+      factories.set(factory.id, factory);
+    },
     getFactory: (id) => factories.get(id),
     listFactories: () => [...factories.values()],
     putCell: (cell) => void cells.set(cell.id, cell),

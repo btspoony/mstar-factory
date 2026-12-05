@@ -15,11 +15,11 @@ import { createServer, type Server } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { openLeaseDb, type LeaseDb } from "@mstar-factory/node";
+import { appendArchiveEntry, factoryId, openLeaseDb, type LeaseDb } from "@mstar-factory/node";
 import type { GuardReport } from "./dsh/guard.js";
 import { openManagedHome, resolveManagedHome, type ManagedHome } from "./dsh/managed-home.js";
 import { openHome } from "./dsh/snapshot.js";
-import type { ForemanEpisodeService } from "./foreman-episode.js";
+import { EVENT_TEXT, OUTCOME_SEALED, type ForemanEpisodeService } from "./foreman-episode.js";
 import { startServer, type ServerHandle } from "./server.js";
 import { createSigninService, type SigninRuntime, type SigninService } from "./signin.js";
 import {
@@ -90,6 +90,68 @@ describe("hub startListener", () => {
       expect(health.status).toBe(200);
     } finally {
       await stop(hub.server, hub.db);
+    }
+  });
+
+  it("keeps the factory and its timeline rows across a restart of the same state directory", async () => {
+    const dir = stateDir();
+    const at = "2026-12-05T09:41:00.000Z";
+    vi.spyOn(console, "log").mockImplementation(() => undefined);
+    const call = (port: number, token: string, method: string, path: string, body?: unknown) =>
+      fetch(`http://127.0.0.1:${port}${path}`, {
+        method,
+        headers: {
+          connection: "close",
+          authorization: `Bearer ${token}`,
+          ...(body === undefined ? {} : { "content-type": "application/json" }),
+        },
+        ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+      });
+
+    const first = await startListener({ dir }, 0, trackingSeams());
+    let id = "";
+    try {
+      const created = await call(first.port, first.token, "POST", "/factories", { name: "factory-1" });
+      expect(created.status).toBe(201);
+      const factory = (await created.json()) as { id: string };
+      id = factory.id;
+      appendArchiveEntry(first.db, {
+        factoryId: factoryId(id),
+        wakeId: "wake-1",
+        attempt: 1,
+        kind: "event",
+        occurredAt: at,
+        text: EVENT_TEXT,
+      });
+      appendArchiveEntry(first.db, {
+        factoryId: factoryId(id),
+        wakeId: "wake-1",
+        attempt: 1,
+        kind: "outcome",
+        occurredAt: at,
+        text: OUTCOME_SEALED,
+      });
+    } finally {
+      await stop(first.server, first.db);
+    }
+
+    const second = await startListener({ dir }, 0, trackingSeams());
+    try {
+      const read = await call(second.port, second.token, "GET", "/foreman/timeline");
+      expect(read.status).toBe(200);
+      expect(await read.json()).toEqual({
+        factoryName: "factory-1",
+        records: [
+          { sequence: 1, occurred_at: at, kind: "event", summary: EVENT_TEXT },
+          { sequence: 2, occurred_at: at, kind: "outcome", summary: OUTCOME_SEALED },
+        ],
+      });
+      const status = await call(second.port, second.token, "GET", "/status");
+      expect((await status.json()) as { factories: { id: string }[] }).toMatchObject({
+        factories: [{ id }],
+      });
+    } finally {
+      await stop(second.server, second.db);
     }
   });
 
