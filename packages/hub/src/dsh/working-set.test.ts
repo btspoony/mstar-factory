@@ -1,0 +1,101 @@
+import { describe, expect, it } from "vitest";
+import { BASELINE_END, STANDING_END } from "./layout.ts";
+import {
+  FOREMAN_STANDING,
+  WORKING_SET_LIMIT_BYTES,
+  measureWorkingSet,
+  type WorkingSetInput,
+} from "./working-set.ts";
+
+const eventLine = "event: cell.ready cell cell-1";
+
+function input(overrides: Partial<WorkingSetInput> = {}): WorkingSetInput {
+  return {
+    standing: FOREMAN_STANDING,
+    timeline: [],
+    event: "cell.ready",
+    cellId: "cell-1",
+    ...overrides,
+  };
+}
+
+function firstInputOf(inputValue: WorkingSetInput): string {
+  const measure = measureWorkingSet(inputValue);
+  if (!measure.ok) {
+    throw new Error(`expected an admitted working set, got ${JSON.stringify(measure)}`);
+  }
+  return measure.firstInput;
+}
+
+describe("measureWorkingSet", () => {
+  it("puts the standing text before the standing marker and the turn after the baseline marker", () => {
+    const firstInput = firstInputOf(input());
+    expect(firstInput.startsWith(FOREMAN_STANDING + STANDING_END)).toBe(true);
+    expect(firstInput.endsWith(BASELINE_END + eventLine)).toBe(true);
+  });
+
+  it("renders replayed rows in sequence order before the event line", () => {
+    const firstInput = firstInputOf(
+      input({
+        timeline: [
+          { sequence: 1, kind: "event", text: "wake opened" },
+          { sequence: 2, kind: "reply", text: "hello" },
+        ],
+      }),
+    );
+    expect(firstInput.endsWith(BASELINE_END + "timeline 1 event: wake opened\ntimeline 2 reply: hello\n" + eventLine)).toBe(
+      true,
+    );
+  });
+
+  it("prefixes every continuation line of a multi-line reply", () => {
+    const firstInput = firstInputOf(
+      input({ timeline: [{ sequence: 3, kind: "reply", text: "first\nsecond\nthird" }] }),
+    );
+    expect(firstInput).toContain("timeline 3 reply: first\ntimeline 3 reply: second\ntimeline 3 reply: third\n" + eventLine);
+  });
+
+  it("refuses unmeasurable when the standing text carries a marker core", () => {
+    expect(measureWorkingSet(input({ standing: FOREMAN_STANDING + "\n[standing end]" }))).toEqual({
+      ok: false,
+      refusal: "unmeasurable",
+      reason: "marker-collision",
+    });
+  });
+
+  it("refuses unmeasurable when a replayed row carries a marker core", () => {
+    expect(
+      measureWorkingSet(input({ timeline: [{ sequence: 1, kind: "reply", text: "[baseline end]" }] })),
+    ).toEqual({ ok: false, refusal: "unmeasurable", reason: "marker-collision" });
+  });
+
+  it("refuses over-bound above the limit and records the byte count", () => {
+    const standing = "s".repeat(WORKING_SET_LIMIT_BYTES);
+    const bytes = Buffer.byteLength(standing + STANDING_END + BASELINE_END + eventLine, "utf8");
+    expect(bytes).toBeGreaterThan(WORKING_SET_LIMIT_BYTES);
+    expect(measureWorkingSet(input({ standing }))).toEqual({
+      ok: false,
+      refusal: "over-bound",
+      bytes,
+      limit: WORKING_SET_LIMIT_BYTES,
+    });
+  });
+
+  it("admits exactly at the limit", () => {
+    const overhead = Buffer.byteLength(STANDING_END + BASELINE_END + eventLine, "utf8");
+    const standing = "s".repeat(WORKING_SET_LIMIT_BYTES - overhead);
+    const measure = measureWorkingSet(input({ standing }));
+    expect(measure.ok).toBe(true);
+    if (measure.ok) {
+      expect(measure.bytes).toBe(WORKING_SET_LIMIT_BYTES);
+    }
+  });
+
+  it("refuses unmeasurable on an empty standing text", () => {
+    expect(measureWorkingSet(input({ standing: "" }))).toEqual({
+      ok: false,
+      refusal: "unmeasurable",
+      reason: "malformed-snapshot",
+    });
+  });
+});
