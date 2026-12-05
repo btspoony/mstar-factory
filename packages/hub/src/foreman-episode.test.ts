@@ -15,6 +15,7 @@ import {
   type ForemanEpisodeEvent,
   type ForemanEpisodeService,
   type WakeInput,
+  type WakeResult,
 } from "./foreman-episode.ts";
 
 const FACTORY = factoryId("factory-1");
@@ -347,13 +348,30 @@ describe("foreman episode service", () => {
     const token = `sk-${"a".repeat(32)}`;
     expect(CREDENTIAL_SHAPES.some((shape) => new RegExp(shape.source, shape.flags).test(token))).toBe(true);
 
-    const { runner } = recorder(() => Promise.resolve(completed(`here ${token}`, `warning ${token}`)));
-    await service(db, runner, events).wake(input());
+    const logged: string[] = [];
+    const originals = { log: console.log, error: console.error, warn: console.warn, info: console.info };
+    const capture = (...args: unknown[]): void => {
+      logged.push(args.map((arg) => (typeof arg === "string" ? arg : JSON.stringify(arg))).join(" "));
+    };
+    console.log = capture;
+    console.error = capture;
+    console.warn = capture;
+    console.info = capture;
+    try {
+      const { runner } = recorder(() => Promise.resolve(completed(`here ${token}`, `warning ${token}`)));
+      await service(db, runner, events).wake(input());
+    } finally {
+      console.log = originals.log;
+      console.error = originals.error;
+      console.warn = originals.warn;
+      console.info = originals.info;
+    }
 
     const reply = forWake(db, "cell-1").find((row) => row.kind === "reply");
     expect(reply?.text).toBe("here [redacted]");
     for (const row of rows(db)) expect(row.text).not.toContain(token);
     for (const event of events) expect(JSON.stringify(event)).not.toContain(token);
+    for (const line of logged) expect(line).not.toContain(token);
   });
 
   it("queues a second wake while a child is owned and runs it after", async () => {
@@ -437,5 +455,73 @@ describe("foreman episode service", () => {
 
     expect(stopped).toBe(true);
     expect(transitions(db, "cell-1")).toEqual(["opened", "admitted", "sealed", "reclaimed"]);
+  });
+
+  it("restarts the drain for a wake queued from the settling episode's continuation", async () => {
+    const db = open(await newDir());
+    const held = deferred<RunOutcome>();
+    const { runner, calls } = recorder((_request, _signal, index) =>
+      index === 0 ? held.promise : Promise.resolve(completed(`reply-${index}`)),
+    );
+    const episodes = service(db, runner);
+
+    const owned = episodes.wake(input("cell-1"));
+    let third: Promise<WakeResult> | undefined;
+    const queued = episodes.wake(input("cell-2")).then((result) => {
+      third = episodes.wake(input("cell-3"));
+      return result;
+    });
+    expect(calls).toHaveLength(1);
+
+    held.resolve(completed("reply-0"));
+    expect(await Promise.all([owned, queued])).toEqual([{ status: "sealed" }, { status: "sealed" }]);
+    expect(third).toBeDefined();
+    expect(await third).toEqual({ status: "sealed" });
+
+    expect(calls).toHaveLength(3);
+    const replies = rows(db).filter((row) => row.kind === "reply");
+    expect(replies.map((row) => row.wakeId)).toEqual([
+      "cell.ready:cell-1",
+      "cell.ready:cell-2",
+      "cell.ready:cell-3",
+    ]);
+    expect(replies.map((row) => row.text)).toEqual(["reply-0", "reply-1", "reply-2"]);
+  });
+
+  it("refuses a queued wake after an unreclaimed outcome", async () => {
+    const db = open(await newDir());
+    const held = deferred<RunOutcome>();
+    const { runner, calls } = recorder((_request, _signal, index) =>
+      index === 0 ? held.promise : Promise.resolve(completed("queued")),
+    );
+    const episodes = service(db, runner);
+
+    const owned = episodes.wake(input("cell-1"));
+    const queued = episodes.wake(input("cell-2"));
+    expect(calls).toHaveLength(1);
+
+    held.resolve(failed("EXIT_NONZERO: survivor", "alive"));
+    expect(await owned).toEqual({ status: "unsuccessful", reason: "child-unreclaimed" });
+    expect(await queued).toEqual({ status: "unsuccessful", reason: "child-unreclaimed" });
+
+    expect(calls).toHaveLength(1);
+    expect(transitions(db, "cell-2")).toEqual(["refused"]);
+    expect(forWake(db, "cell-2").map((row) => row.kind)).toEqual(["outcome"]);
+    expect(forWake(db, "cell-2")[0]?.text).toBe(OUTCOME_REFUSED);
+  });
+
+  it("refuses every later wake after an unreclaimed outcome", async () => {
+    const db = open(await newDir());
+    const { runner, calls } = recorder(() => Promise.resolve(failed("EXIT_NONZERO: survivor", "unverified")));
+    const episodes = service(db, runner);
+
+    expect(await episodes.wake(input("cell-1"))).toEqual({ status: "unsuccessful", reason: "child-unreclaimed" });
+    for (const cell of ["cell-2", "cell-3"]) {
+      expect(await episodes.wake(input(cell))).toEqual({ status: "unsuccessful", reason: "child-unreclaimed" });
+      expect(transitions(db, cell)).toEqual(["refused"]);
+      expect(forWake(db, cell).map((row) => row.kind)).toEqual(["outcome"]);
+      expect(forWake(db, cell)[0]?.text).toBe(OUTCOME_REFUSED);
+    }
+    expect(calls).toHaveLength(1);
   });
 });

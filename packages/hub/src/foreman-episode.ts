@@ -122,6 +122,8 @@ function standingOf(snapshot: string): string | undefined {
   return typeof standing === "string" && standing.length > 0 ? standing : undefined;
 }
 
+type RefusalReason = WakeRefusal | "hub-stopping" | "child-unreclaimed";
+
 interface QueuedWake {
   readonly input: WakeInput;
   readonly claim: WakeClaim;
@@ -136,6 +138,8 @@ export function createForemanEpisodeService(deps: ForemanEpisodeDeps): ForemanEp
   let draining: Promise<void> | undefined;
   let active: AbortController | undefined;
   let stopped = false;
+  /** An episode that could not prove its tree gone latches the service: no later child may start. */
+  let latched = false;
 
   const timestamp = (): string => new Date(now()).toISOString();
 
@@ -150,7 +154,7 @@ export function createForemanEpisodeService(deps: ForemanEpisodeDeps): ForemanEp
   };
 
   /** A refusal is terminal and before process start: the transition, the outcome row and the event. */
-  const refuse = (item: QueuedWake, reason: WakeRefusal | "hub-stopping"): WakeResult => {
+  const refuse = (item: QueuedWake, reason: RefusalReason): WakeResult => {
     const { factoryId, cellId } = item.input;
     const at = timestamp();
     appendEpisodeTransition(db, {
@@ -168,12 +172,12 @@ export function createForemanEpisodeService(deps: ForemanEpisodeDeps): ForemanEp
       occurredAt: at,
       text: OUTCOME_REFUSED,
     });
-    if (reason === "hub-stopping") {
-      publish({ factoryId, cellId, status: "unsuccessful", reason });
-      return { status: "unsuccessful", reason };
+    if (reason === "unmeasurable" || reason === "over-bound") {
+      publish({ factoryId, cellId, status: "refused", reason });
+      return { status: "refused", reason };
     }
-    publish({ factoryId, cellId, status: "refused", reason });
-    return { status: "refused", reason };
+    publish({ factoryId, cellId, status: "unsuccessful", reason });
+    return { status: "unsuccessful", reason };
   };
 
   const play = async (item: QueuedWake): Promise<WakeResult> => {
@@ -231,6 +235,7 @@ export function createForemanEpisodeService(deps: ForemanEpisodeDeps): ForemanEp
     }
 
     const verdict = classify(outcome);
+    if (!outcome.ok && outcome.descendants !== undefined) latched = true;
     if (verdict.completed) {
       appendArchiveEntry(db, {
         factoryId,
@@ -277,16 +282,24 @@ export function createForemanEpisodeService(deps: ForemanEpisodeDeps): ForemanEp
 
   const drain = (): void => {
     if (draining !== undefined) return;
-    draining = (async () => {
-      for (let item = queue.shift(); item !== undefined; item = queue.shift()) {
+    const run = (async () => {
+      for (;;) {
+        const item = queue.shift();
+        if (item === undefined) return;
         try {
-          item.settle(stopped ? refuse(item, "hub-stopping") : await play(item));
+          item.settle(
+            stopped ? refuse(item, "hub-stopping") : latched ? refuse(item, "child-unreclaimed") : await play(item),
+          );
         } catch (cause) {
           item.reject(cause);
         }
       }
-    })().finally(() => {
+    })();
+    draining = run.then(() => {
+      // Release the slot before the final emptiness check: a wake queued from the settling episode's
+      // continuation runs after this drain returned, so it must start a new drain, not find a stale owner.
       draining = undefined;
+      if (queue.length > 0) drain();
     });
   };
 
