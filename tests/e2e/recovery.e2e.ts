@@ -1,6 +1,6 @@
 import { existsSync } from "node:fs";
 import { afterEach, describe, expect, it } from "vitest";
-import type { FactoryId } from "../../packages/node/src/domain/index.js";
+import type { Factory, FactoryId } from "../../packages/node/src/domain/index.js";
 import { worktreePathFor } from "../../packages/node/src/workspace/worktree.js";
 import { authedRequest, request } from "./fixtures/http.js";
 import {
@@ -12,10 +12,6 @@ import {
 } from "./fixtures/lease.js";
 import { cleanupHubs, startHub } from "./fixtures/process.js";
 import { makeRepo, type TempRepo } from "./fixtures/repo.js";
-
-interface FactoryBody {
-  readonly id: string;
-}
 
 interface CellBody {
   readonly id: string;
@@ -45,10 +41,10 @@ afterEach(async (context) => {
   }
 });
 
-async function createFactory(base: string, token: string): Promise<FactoryBody> {
+async function createFactory(base: string, token: string): Promise<Factory> {
   const created = await authedRequest(base, "POST", "/factories", token, { name: "e2e" });
   expect(created.status).toBe(201);
-  return created.body as FactoryBody;
+  return created.body as Factory;
 }
 
 describe("recovery", () => {
@@ -96,18 +92,19 @@ describe("recovery", () => {
     const b = await startHub(repo.stateDir);
     const baseB = `http://127.0.0.1:${b.port}`;
 
-    // The registry is in memory, so a restart starts empty — current behaviour, recorded here.
+    // The registry is durable: a restart answers with the factory published before the kill,
+    // while cells and pending stay in memory.
     expect(await request(baseB, "GET", "/status")).toEqual({
       status: 200,
-      body: { factories: [], cells: [], pending: [] },
+      body: { factories: [factory], cells: [], pending: [] },
     });
 
-    const factoryB = await createFactory(baseB, b.token);
+    // Recovery lands in that same factory; the surviving Hub publishes no second one.
     const landing = { repo: repo.repo, charterText: "# recovered\n" };
     const refused = await authedRequest(
       baseB,
       "POST",
-      `/factories/${factoryB.id}/cells`,
+      `/factories/${factory.id}/cells`,
       b.token,
       landing,
     );
@@ -121,7 +118,7 @@ describe("recovery", () => {
     const relanded = await authedRequest(
       baseB,
       "POST",
-      `/factories/${factoryB.id}/cells`,
+      `/factories/${factory.id}/cells`,
       b.token,
       landing,
     );

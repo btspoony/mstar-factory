@@ -10,7 +10,7 @@ import {
   type ShellError,
   type TimelineOutcome,
 } from "./status.ts";
-import { timelineModel, timelineView, type TimelineView } from "./timeline.ts";
+import { timelineModel, timelineView, type TimelineTextPart, type TimelineView } from "./timeline.ts";
 import {
   canRetry,
   createSigninCard,
@@ -104,22 +104,29 @@ let timeline: TimelineView = {
 // is that model's and an unchanged model repaints nothing.
 let lastTimelinePaint = JSON.stringify(timelineModel(timeline));
 
+/** A row, heading or announcement part: the arrow is visual only, assistive copy is visually hidden. */
+function partNode(part: TimelineTextPart): Node {
+  if (part.presentation === "text" && part.lang === undefined) return document.createTextNode(part.text);
+  const span = document.createElement("span");
+  if (part.lang !== undefined) span.lang = part.lang;
+  if (part.presentation === "decorative") span.setAttribute("aria-hidden", "true");
+  else if (part.presentation === "assistive") span.className = "sr-only";
+  span.textContent = part.text;
+  return span;
+}
+
 function renderTimeline(outcome: TimelineOutcome | undefined): void {
   timeline = timelineView(timeline, outcome);
   const model = timelineModel(timeline);
   const paint = JSON.stringify(model);
   if (paint === lastTimelinePaint) return;
   lastTimelinePaint = paint;
-  timelineHeading.lang = model.lang;
-  timelineHeading.textContent = model.heading;
-  timelineStatusLine.lang = model.lang;
+  timelineHeading.replaceChildren(...model.headingParts.map(partNode));
   timelineStatusLine.textContent = model.status ?? "";
-  timelineAdditions.lang = model.lang;
   timelineSection.setAttribute("aria-busy", model.busy ? "true" : "false");
   timelineRecords.replaceChildren(
     ...model.rows.map((row) => {
       const li = document.createElement("li");
-      li.lang = model.lang;
       const time = document.createElement("time");
       time.lang = row.timeLang;
       time.dateTime = row.datetime;
@@ -130,18 +137,7 @@ function renderTimeline(outcome: TimelineOutcome | undefined): void {
       accessibleTime.className = "sr-only";
       accessibleTime.textContent = row.accessibleTime;
       time.append(visibleTime, accessibleTime);
-      li.append(time, " ");
-      for (const part of row.parts) {
-        if (part.presentation === "text") {
-          li.append(part.text);
-        } else {
-          const span = document.createElement("span");
-          if (part.presentation === "decorative") span.setAttribute("aria-hidden", "true");
-          else span.className = "sr-only";
-          span.textContent = part.text;
-          li.append(span);
-        }
-      }
+      li.append(time, " ", ...row.parts.map(partNode));
       return li;
     }),
   );
@@ -149,7 +145,12 @@ function renderTimeline(outcome: TimelineOutcome | undefined): void {
     ...model.announcements.map((announcement) => {
       const span = document.createElement("span");
       span.className = "sr-only";
-      span.textContent = announcement;
+      const time = document.createElement("time");
+      time.lang = announcement.timeLang;
+      time.dateTime = announcement.datetime;
+      time.textContent = announcement.time;
+      // The region inherits the document's language; the time and each English part carry theirs.
+      span.append(time, ", ", ...announcement.parts.map(partNode));
       return span;
     }),
   );

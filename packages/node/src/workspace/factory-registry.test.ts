@@ -60,4 +60,33 @@ describe("factory registry", () => {
       { id: "factory-2", name: "Cell Two", charterPath: null, runState: "running" },
     ]);
   });
+
+  it("keeps creation order when a rebuild renumbers the physical rows", async () => {
+    const db = open(await newStateDir());
+    writeFactory(db, factory({ name: "Cell One" }));
+    writeFactory(db, factory({ id: factoryId("factory-2"), name: "Cell Two" }));
+    writeFactory(db, factory({ id: factoryId("factory-3"), name: "Cell Three" }));
+
+    // A compaction that copies the columns into a table without the creation key: the rows land
+    // in reverse physical order and take fresh rowids, while `seq` alone says when they were made.
+    db.connection.exec(`
+      CREATE TABLE factories_rebuilt (
+        factory_id   TEXT NOT NULL UNIQUE,
+        name         TEXT NOT NULL,
+        charter_path TEXT,
+        run_state    TEXT NOT NULL CHECK (run_state IN ('running', 'sleeping')),
+        seq          INTEGER NOT NULL
+      );
+      INSERT INTO factories_rebuilt (factory_id, name, charter_path, run_state, seq)
+        SELECT factory_id, name, charter_path, run_state, seq FROM factories ORDER BY factory_id DESC;
+      DROP TABLE factories;
+      ALTER TABLE factories_rebuilt RENAME TO factories;
+    `);
+
+    expect(readFactories(db)).toEqual([
+      { id: "factory-1", name: "Cell One", charterPath: null, runState: "running" },
+      { id: "factory-2", name: "Cell Two", charterPath: null, runState: "running" },
+      { id: "factory-3", name: "Cell Three", charterPath: null, runState: "running" },
+    ]);
+  });
 });

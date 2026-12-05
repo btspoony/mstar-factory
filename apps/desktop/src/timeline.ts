@@ -16,12 +16,16 @@ export interface TimelineView {
   readonly appended: readonly TimelineRecord[];
 }
 
-export type TimelineTextPart =
-  | { readonly text: string; readonly presentation: "text" }
-  /** Visible, hidden from assistive technology: an event row's arrow. */
-  | { readonly text: string; readonly presentation: "decorative" }
-  /** Hidden visually, read by assistive technology. */
-  | { readonly text: string; readonly presentation: "assistive" };
+export interface TimelineTextPart {
+  readonly text: string;
+  /** Visible copy, an arrow hidden from assistive technology, or copy read but visually hidden. */
+  readonly presentation: "text" | "decorative" | "assistive";
+  /**
+   * Present on the factory's controlled English copy. Absent on archive-derived text — a reply,
+   * a factory name — which inherits the document's language.
+   */
+  readonly lang?: "en";
+}
 
 export interface TimelineRowModel {
   /** `String(sequence)`: the stable row key. */
@@ -38,16 +42,27 @@ export interface TimelineRowModel {
 }
 
 export interface TimelineModel {
-  readonly heading: string;
-  /** The section's copy is English whatever the document's language; the rows carry their own tags. */
-  readonly lang: "en";
+  /** The section heading's parts: the English label, plus the factory name once a read named it. */
+  readonly headingParts: readonly TimelineTextPart[];
   readonly busy: boolean;
-  /** The state's exact copy; null for `records`. */
+  /** The state's exact English copy; null for `records`. */
   readonly status: string | null;
   readonly rows: readonly TimelineRowModel[];
-  /** Accessible text of each appended row. */
-  readonly announcements: readonly string[];
+  readonly announcements: readonly TimelineAnnouncement[];
 }
+
+export interface TimelineAnnouncement {
+  /** The stored ISO 8601 timestamp with its offset: the `time` element's machine value. */
+  readonly datetime: string;
+  /** The full localized date, time and zone: the `time` element's text. */
+  readonly time: string;
+  /** The locale `time` was formatted in: the `time` element's language tag. */
+  readonly timeLang: string;
+  /** The row's parts, each carrying its own language tag where it is controlled English. */
+  readonly parts: readonly TimelineTextPart[];
+}
+
+const HEADING_LABEL = "Foreman timeline";
 
 const STATUS_COPY: Record<Exclude<TimelineState, "records">, string> = {
   loading: "Loading Foreman timeline…",
@@ -116,23 +131,22 @@ function rowParts(record: TimelineRecord): readonly TimelineTextPart[] {
   if (record.kind === "event") {
     const event = /^(.+) → episode opened$/u.exec(record.summary);
     if (event !== null) {
-      // The arrow is visual only; assistive technology reads `{event}, episode opened`.
+      // The factory writes this event copy itself; the arrow and its a11y comma are punctuation.
       return [
-        { text: event[1]!, presentation: "text" },
+        { text: event[1]!, presentation: "text", lang: "en" },
         { text: " →", presentation: "decorative" },
         { text: ",", presentation: "assistive" },
-        { text: " episode opened", presentation: "text" },
+        { text: " episode opened", presentation: "text", lang: "en" },
       ];
     }
   }
+  if (record.kind === "outcome") {
+    // The Hub projects only its three controlled outcome sentences.
+    return [{ text: record.summary, presentation: "text", lang: "en" }];
+  }
+  // A reply leads with the factory's English label but quotes archive text in any language, so
+  // the part stays untagged and inherits the document's language.
   return [{ text: record.summary, presentation: "text" }];
-}
-
-function accessibleText(parts: readonly TimelineTextPart[]): string {
-  return parts
-    .filter((part) => part.presentation !== "decorative")
-    .map((part) => part.text)
-    .join("");
 }
 
 export function timelineModel(
@@ -152,12 +166,22 @@ export function timelineModel(
   });
   const announcements = view.appended.map((record) => {
     const time = timelineTime(record.occurred_at, locale);
-    return `${time.accessible}, ${accessibleText(rowParts(record))}`;
+    return {
+      datetime: record.occurred_at,
+      time: time.accessible,
+      timeLang: time.lang,
+      parts: rowParts(record),
+    };
   });
   return {
-    heading:
-      view.factoryName === null ? "Foreman timeline" : `Foreman timeline — ${view.factoryName}`,
-    lang: "en",
+    headingParts:
+      view.factoryName === null
+        ? [{ text: HEADING_LABEL, presentation: "text", lang: "en" }]
+        : [
+            { text: HEADING_LABEL, presentation: "text", lang: "en" },
+            // The archive's name is not English copy: it inherits the document's language.
+            { text: ` — ${view.factoryName}`, presentation: "text" },
+          ],
     busy: view.busy,
     status: view.state === "records" ? null : STATUS_COPY[view.state],
     rows,

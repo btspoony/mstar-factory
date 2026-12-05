@@ -51,6 +51,14 @@ const initial: TimelineView = {
 const shown = (records: readonly TimelineRecord[], factoryName = "factory-1"): TimelineView =>
   timelineView(initial, ok(records, factoryName));
 
+const headingText = (
+  view: TimelineView,
+  locale: { readonly locale?: string; readonly timeZone?: string } = UTC,
+): string =>
+  timelineModel(view, locale)
+    .headingParts.map((part) => part.text)
+    .join("");
+
 describe("timelineView", () => {
   it("starts in loading and stays busy while the first read is pending", () => {
     const view = timelineView(initial, undefined);
@@ -174,12 +182,12 @@ describe("timelineView", () => {
     const failedRead = timelineView(empty, failed());
     expect(failedRead.state).toBe("unavailable");
     expect(failedRead.records).toEqual([]);
-    expect(timelineModel(failedRead, UTC).heading).toBe("Foreman timeline — Factory A");
+    expect(headingText(failedRead)).toBe("Foreman timeline — Factory A");
 
     const pending = timelineView(failedRead, undefined);
     expect(pending.state).toBe("loading");
     expect(pending.busy).toBe(true);
-    expect(timelineModel(pending, UTC).heading).toBe("Foreman timeline — Factory A");
+    expect(headingText(pending)).toBe("Foreman timeline — Factory A");
 
     const added = record(1, "event", "cell.ready → episode opened");
     const recovered = timelineView(pending, ok([added], "Factory A"));
@@ -192,15 +200,13 @@ describe("timelineView", () => {
 
 describe("timelineModel", () => {
   it("headings name the factory once a read named it", () => {
-    expect(timelineModel(initial, UTC).heading).toBe("Foreman timeline");
+    expect(headingText(initial)).toBe("Foreman timeline");
     const view = shown([], "Cell One");
-    expect(timelineModel(view, UTC).heading).toBe("Foreman timeline — Cell One");
+    expect(headingText(view)).toBe("Foreman timeline — Cell One");
     // A failed refresh keeps the name; an unavailable read never had one.
     const withRows = shown([record(1, "event", "cell.ready → episode opened")], "Cell One");
-    expect(timelineModel(timelineView(withRows, failed()), UTC).heading).toBe(
-      "Foreman timeline — Cell One",
-    );
-    expect(timelineModel(timelineView(initial, failed()), UTC).heading).toBe("Foreman timeline");
+    expect(headingText(timelineView(withRows, failed()))).toBe("Foreman timeline — Cell One");
+    expect(headingText(timelineView(initial, failed()))).toBe("Foreman timeline");
   });
 
   it("uses the exact state copy and none for records", () => {
@@ -232,65 +238,122 @@ describe("timelineModel", () => {
     expect(row!.accessibleTime).toMatch(/Coordinated Universal Time|UTC|GMT/);
   });
 
-  it("tags the English copy as English and each time with the locale it was formatted in", () => {
+  it("tags the controlled English copy as English and each time with the locale it was formatted in", () => {
     const model = timelineModel(shown([record(1, "event", "cell.ready → episode opened")]), UTC);
-    expect(model.lang).toBe("en");
+    // The label is English; the archive's name beside it is not.
+    expect(model.headingParts).toEqual([
+      { text: "Foreman timeline", presentation: "text", lang: "en" },
+      { text: " — factory-1", presentation: "text" },
+    ]);
     expect(model.rows[0]!.timeLang).toBe(new Intl.DateTimeFormat("en-US").resolvedOptions().locale);
 
-    // The document is zh-CN: the row text stays English, the time carries the app's locale.
+    // The document is zh-CN: the factory's copy stays English, the time carries the app's locale.
     const zh = { locale: "zh-CN", timeZone: "UTC" } as const;
     const localized = timelineModel(shown([record(1, "event", "cell.ready → episode opened")]), zh);
-    expect(localized.lang).toBe("en");
     expect(localized.rows[0]!.timeLang).toBe(new Intl.DateTimeFormat("zh-CN").resolvedOptions().locale);
     expect(localized.rows[0]!.timeLang).not.toBe("en");
   });
 
-  // The static document is the first paint, and no DOM runs under vitest: its three
-  // English nodes must already carry the tag `renderTimeline` would set.
-  it("marks the static timeline heading, status and additions region as English", () => {
+  // The static document is the first paint, and no DOM runs under vitest: its English
+  // fragments must already carry the tags `renderTimeline` sets, and the regions that also
+  // hold archive or localized text must leave the document's language alone.
+  it("tags the static heading label and status as English and the additions region as the document's language", () => {
     const html = readFileSync(new URL("../index.html", import.meta.url), "utf8");
-    for (const id of [
-      "foreman-timeline-heading",
-      "foreman-timeline-status",
-      "foreman-timeline-additions",
-    ]) {
-      const tag = new RegExp(`<[a-z0-9]+[^>]*id="${id}"[^>]*>`).exec(html)?.[0];
-      expect(tag, id).toContain('lang="en"');
-    }
+    expect(html).toContain('<html lang="zh-CN">');
+
+    const tag = (id: string, element: string) =>
+      new RegExp(`<${element}[^>]*id="${id}"[^>]*>`).exec(html)?.[0];
+
+    expect(tag("foreman-timeline-heading", "h2"), "the mixed heading inherits zh-CN").not.toContain(
+      "lang=",
+    );
+    expect(html).toContain('<span lang="en">Foreman timeline</span>');
+    expect(tag("foreman-timeline-status", "p"), "the English status copy").toContain('lang="en"');
+    expect(tag("foreman-timeline-additions", "div"), "the additions region").not.toContain("lang=");
   });
 
   it("hides an event row's arrow from assistive technology and reads it as {event_name}, episode opened", () => {
     const model = timelineModel(shown([record(1, "event", "cell.ready → episode opened")]), UTC);
     expect(model.rows[0]!.parts).toEqual([
-      { text: "cell.ready", presentation: "text" },
+      { text: "cell.ready", presentation: "text", lang: "en" },
       { text: " →", presentation: "decorative" },
       { text: ",", presentation: "assistive" },
-      { text: " episode opened", presentation: "text" },
+      { text: " episode opened", presentation: "text", lang: "en" },
     ]);
   });
 
-  it("keeps a reply full and plain, including its line breaks", () => {
+  it("tags the controlled outcome sentence as English", () => {
+    const model = timelineModel(
+      shown([record(4, "outcome", "episode sealed (process exit), child reclaimed")]),
+      UTC,
+    );
+    expect(model.rows[0]!.parts).toEqual([
+      { text: "episode sealed (process exit), child reclaimed", presentation: "text", lang: "en" },
+    ]);
+  });
+
+  it("keeps a reply full and plain, including its line breaks, under the document's language", () => {
     const summary = 'foreman reply: "first line\nsecond line"';
     const model = timelineModel(shown([record(1, "reply", summary)]), UTC);
     expect(model.rows[0]!.parts).toEqual([{ text: summary, presentation: "text" }]);
   });
 
-  it("announces appended rows as additions", () => {
+  it("announces an appended row as its localized time and the row's tagged parts", () => {
     const first = record(1, "event", "cell.ready → episode opened");
     const added = record(2, "reply", 'foreman reply: "on it"');
     const model = timelineModel(timelineView(shown([first]), ok([first, added])), UTC);
     expect(model.announcements).toHaveLength(1);
     const [announcement] = model.announcements;
-    expect(announcement).toMatch(/2026/);
-    expect(announcement).toContain('foreman reply: "on it"');
-    const accessible = timelineTime(added.occurred_at, UTC).accessible;
-    expect(announcement).toBe(`${accessible}, foreman reply: "on it"`);
+    const time = timelineTime(added.occurred_at, UTC);
+    expect(announcement).toEqual({
+      datetime: added.occurred_at,
+      time: time.accessible,
+      timeLang: time.lang,
+      parts: [{ text: 'foreman reply: "on it"', presentation: "text" }],
+    });
+    expect(announcement!.time).toMatch(/2026/);
+  });
 
-    const eventModel = timelineModel(
-      timelineView(shown([]), ok([record(3, "event", "cell.ready → episode opened")])),
-      UTC,
-    );
-    expect(eventModel.announcements[0]).toContain("cell.ready, episode opened");
+  it("keeps an announcement mixed: English parts tagged, archive copy untagged, the time in the app's locale", () => {
+    const zh = { locale: "zh-CN", timeZone: "UTC" } as const;
+    const first = record(1, "event", "cell.ready → episode opened");
+    const event = record(2, "event", "cell.ready → episode opened");
+    const reply = record(3, "reply", 'foreman reply: "收到"');
+    const model = timelineModel(timelineView(shown([first]), ok([first, event, reply])), zh);
+    const [eventAnnouncement, replyAnnouncement] = model.announcements;
+    const timeLang = new Intl.DateTimeFormat("zh-CN").resolvedOptions().locale;
+
+    expect(eventAnnouncement!.parts).toEqual([
+      { text: "cell.ready", presentation: "text", lang: "en" },
+      { text: " →", presentation: "decorative" },
+      { text: ",", presentation: "assistive" },
+      { text: " episode opened", presentation: "text", lang: "en" },
+    ]);
+    expect(eventAnnouncement!.timeLang).toBe(timeLang);
+    expect(eventAnnouncement!.timeLang).not.toBe("en");
+    // The timestamp is the only localized text; the copy around it never enters it.
+    expect(eventAnnouncement!.time).not.toContain("cell.ready");
+    expect(eventAnnouncement!.time).not.toContain("episode opened");
+
+    // The reply quotes the archive, so it keeps the document's language; only its time is tagged.
+    expect(replyAnnouncement!.parts).toEqual([
+      { text: 'foreman reply: "收到"', presentation: "text" },
+    ]);
+    expect(replyAnnouncement!.timeLang).toBe(timeLang);
+  });
+
+  it("leaves a localized factory name untagged beside the English heading label", () => {
+    const zh = { locale: "zh-CN", timeZone: "UTC" } as const;
+    const view = shown([record(1, "reply", 'foreman reply: "第一行\n第二行"')], "第一车间");
+    const model = timelineModel(view, zh);
+    expect(model.headingParts).toEqual([
+      { text: "Foreman timeline", presentation: "text", lang: "en" },
+      { text: " — 第一车间", presentation: "text" },
+    ]);
+    expect(model.rows[0]!.parts).toEqual([
+      { text: 'foreman reply: "第一行\n第二行"', presentation: "text" },
+    ]);
+    expect(model.rows[0]!.timeLang).toBe(new Intl.DateTimeFormat("zh-CN").resolvedOptions().locale);
   });
 
   // The route's two answer paths, run through the Hub's own production
@@ -331,7 +394,7 @@ describe("timelineModel", () => {
     const view = timelineView(initial, outcome);
     expect(view.state).toBe("records");
     const model = timelineModel(view, UTC);
-    expect(model.heading).toBe("Foreman timeline — factory [redacted]");
+    expect(headingText(view)).toBe("Foreman timeline — factory [redacted]");
     expect(model.rows).toHaveLength(2);
     // The sanitized reply reaches the rendered model whole; the sentinel does not.
     expect(model.rows[1]!.parts).toEqual([

@@ -411,7 +411,8 @@ async function handle(
 
   if (method === "GET" && pathname === "/status") {
     json(res, 200, {
-      factories: deps.store.listFactories(),
+      // Unauthenticated: a name the operator typed may be a credential, so it crosses as redacted.
+      factories: deps.store.listFactories().map((factory) => ({ ...factory, name: redact(factory.name) })),
       cells: deps.store.listCells(),
       pending: [...pending.values()].map((entry) => ({
         factoryId: entry.factoryId,
