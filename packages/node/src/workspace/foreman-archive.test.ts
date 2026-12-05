@@ -124,6 +124,13 @@ CREATE TABLE foreman_archive (
   text       TEXT NOT NULL,
   PRIMARY KEY (factory_id, sequence)
 );
+CREATE TRIGGER foreman_archive_no_update BEFORE UPDATE ON foreman_archive
+BEGIN SELECT RAISE(ABORT, 'foreman_archive is append-only'); END;
+CREATE TRIGGER foreman_archive_no_delete BEFORE DELETE ON foreman_archive
+BEGIN SELECT RAISE(ABORT, 'foreman_archive is append-only'); END;
+CREATE TRIGGER foreman_archive_no_replace BEFORE INSERT ON foreman_archive
+WHEN EXISTS (SELECT 1 FROM foreman_archive WHERE factory_id = NEW.factory_id AND sequence = NEW.sequence)
+BEGIN SELECT RAISE(ABORT, 'foreman_archive is append-only'); END;
 `;
 
 /** A pre-`openLeaseDb` file: no lease schema, no triggers, one legacy Archive table. */
@@ -679,8 +686,10 @@ describe("foreman human turn claim", () => {
 
   it("writes the human row in the same transaction as its claim", async () => {
     const db = await newDb();
+    // The claim insert fails after the human row insert has already run, so only a rollback can
+    // leave neither row behind.
     db.connection.exec(
-      "CREATE TRIGGER reject_human BEFORE INSERT ON foreman_archive WHEN NEW.kind = 'human' BEGIN SELECT RAISE(ABORT, 'rejected'); END",
+      "CREATE TRIGGER reject_claim BEFORE INSERT ON foreman_turn_claims BEGIN SELECT RAISE(ABORT, 'rejected'); END",
     );
 
     expect(() => claimHumanTurn(db, human("turn-1"))).toThrow(/rejected/);
@@ -689,7 +698,7 @@ describe("foreman human turn claim", () => {
     expect(countRows(db, "foreman_archive")).toBe(0);
     expect(db.connection.isTransaction).toBe(false);
 
-    db.connection.exec("DROP TRIGGER reject_human");
+    db.connection.exec("DROP TRIGGER reject_claim");
     expect(claimHumanTurn(db, human("turn-1"))).toMatchObject({
       outcome: "claimed",
       claim: { humanSequence: 1 },
@@ -862,6 +871,48 @@ describe("foreman archive tail", () => {
       }),
     ).toEqual([]);
   });
+
+  it("reads only the rows the budget admits from a large history", async () => {
+    const db = await newDb();
+    const values = Array.from({ length: 5_000 }, (_, index) => {
+      const sequence = index + 1;
+      return `('factory-a', ${sequence}, 'wake-1', 1, 'reply', '${at(1)}', '${String(sequence).padStart(4, "0")}')`;
+    }).join(",");
+    db.connection.exec(`INSERT INTO foreman_archive VALUES ${values}`);
+
+    const prepare = db.connection.prepare.bind(db.connection);
+    let stepped = 0;
+    // The tail statement is the only one this call prepares; count the rows it actually steps.
+    db.connection.prepare = (sql: string) => {
+      const statement = prepare(sql);
+      const iterate = statement.iterate.bind(statement);
+      const counting = (...params: Parameters<typeof iterate>): Iterator<Record<string, unknown>> => {
+        const rows = iterate(...params);
+        return {
+          next: () => {
+            const step = rows.next();
+            if (!step.done) stepped += 1;
+            return step;
+          },
+          return: () => rows.return?.() ?? { done: true, value: undefined },
+        };
+      };
+      statement.iterate = counting as unknown as typeof statement.iterate;
+      return statement;
+    };
+
+    const tail = listArchiveTail(db, {
+      factoryId: factoryId("factory-a"),
+      beforeSequence: 5_001,
+      byteBudget: 40,
+    });
+
+    expect(tail.map((entry) => entry.sequence)).toEqual([
+      4_991, 4_992, 4_993, 4_994, 4_995, 4_996, 4_997, 4_998, 4_999, 5_000,
+    ]);
+    // Ten admitted rows plus the one row that crossed the budget; the other 4,989 were never read.
+    expect(stepped).toBe(11);
+  });
 });
 
 describe("foreman archive migration", () => {
@@ -918,17 +969,29 @@ describe("foreman archive migration", () => {
     ]);
   });
 
-  it("rolls back and keeps the old table when the rebuild fails", async () => {
+  it("rolls back to the old table, rows and triggers when the rebuild fails after its drop", async () => {
     const { db } = await legacyDb();
     db.connection.exec(`INSERT INTO foreman_archive VALUES ${legacyEntry(1)}`);
-    // A name the rebuild needs is taken, so its first statement fails inside the transaction.
-    db.connection.exec("CREATE TABLE foreman_archive_upgraded (blocker TEXT)");
+    const sql = tableSql(db, "foreman_archive");
+    const rows = db.connection.prepare("SELECT * FROM foreman_archive").all();
+    // An index named like one of the new tables survives the drop and makes the schema re-creation
+    // after the drop and rename fail, so the rollback must restore the table that was already gone.
+    db.connection.exec(
+      "CREATE TABLE probe (x TEXT); CREATE INDEX foreman_turn_claims ON probe (x)",
+    );
 
-    expect(() => migrateForemanArchive(db)).toThrow(/already exists/u);
+    expect(() => migrateForemanArchive(db)).toThrow(/already an index named foreman_turn_claims/u);
 
     expect(db.connection.isTransaction).toBe(false);
-    expect(tableSql(db, "foreman_archive")).not.toMatch(/human/u);
-    expect(db.connection.prepare("SELECT * FROM foreman_archive").all()).toHaveLength(1);
+    expect(tableSql(db, "foreman_archive")).toBe(sql);
+    expect(db.connection.prepare("SELECT * FROM foreman_archive").all()).toEqual(rows);
+    expect(() => db.connection.exec("UPDATE foreman_archive SET text = text")).toThrow(/append-only/u);
+    expect(() => db.connection.exec("DELETE FROM foreman_archive")).toThrow(/append-only/u);
+    expect(() =>
+      db.connection.exec(
+        `INSERT OR REPLACE INTO foreman_archive VALUES ('factory-a', 1, 'wake-1', 1, 'outcome', '${at(1)}', 'rewritten')`,
+      ),
+    ).toThrow(/append-only/u);
     expect(() =>
       db.connection.exec(
         `INSERT INTO foreman_archive VALUES ('factory-a', 2, 'wake-1', 1, 'human', '${at(2)}', 'hello')`,

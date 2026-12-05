@@ -690,21 +690,29 @@ export function listArchiveTail(
   db: LeaseDb,
   input: { readonly factoryId: FactoryId; readonly beforeSequence: number; readonly byteBudget: number },
 ): readonly ArchiveEntry[] {
-  const rows = db.connection
-    .prepare(
-      `SELECT ${COLUMNS} FROM foreman_archive
-       WHERE factory_id = ? AND sequence < ? ORDER BY sequence DESC`,
-    )
-    .all(input.factoryId, input.beforeSequence) as unknown as ArchiveRow[];
+  const statement = db.connection.prepare(
+    `SELECT ${COLUMNS} FROM foreman_archive
+     WHERE factory_id = ? AND sequence < ? ORDER BY sequence DESC`,
+  );
+  const rows = statement.iterate(
+    input.factoryId,
+    input.beforeSequence,
+  ) as unknown as Iterator<ArchiveRow>;
 
+  const selected: ArchiveEntry[] = [];
   let bytes = 0;
-  let taken = 0;
-  for (const row of rows) {
-    const size = Buffer.byteLength(row.text, "utf8");
-    // A row that would cross the budget is left out whole; a partial row is never returned.
-    if (bytes + size > input.byteBudget) break;
-    bytes += size;
-    taken += 1;
+  try {
+    for (let step = rows.next(); !step.done; step = rows.next()) {
+      const row = step.value;
+      const size = Buffer.byteLength(row.text, "utf8");
+      // A row that would cross the budget is left out whole; the rest of the history is never read.
+      if (bytes + size > input.byteBudget) break;
+      bytes += size;
+      selected.push(toEntry(row));
+    }
+  } finally {
+    // Release the cursor when the budget stops the scan before the query's own end.
+    rows.return?.();
   }
-  return rows.slice(0, taken).reverse().map(toEntry);
+  return selected.reverse();
 }
