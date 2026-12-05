@@ -127,6 +127,12 @@ export function timelineTime(
   return { visible, accessible, lang: visibleFormat.resolvedOptions().locale };
 }
 
+/**
+ * The Hub frames a reply as its English label around archive text, which keeps its own language:
+ * `foreman reply: "<archive text>"`. Greedy `.*` anchors the closing quote to the summary's end.
+ */
+const REPLY_PARTS = /^(foreman reply: ")(.*)(")$/su;
+
 function rowParts(record: TimelineRecord): readonly TimelineTextPart[] {
   if (record.kind === "event") {
     const event = /^(.+) → episode opened$/u.exec(record.summary);
@@ -144,8 +150,16 @@ function rowParts(record: TimelineRecord): readonly TimelineTextPart[] {
     // The Hub projects only its three controlled outcome sentences.
     return [{ text: record.summary, presentation: "text", lang: "en" }];
   }
-  // A reply leads with the factory's English label but quotes archive text in any language, so
-  // the part stays untagged and inherits the document's language.
+  const reply = REPLY_PARTS.exec(record.summary);
+  if (reply !== null) {
+    return [
+      { text: reply[1]!, presentation: "text", lang: "en" },
+      // The quoted archive text in any language: it inherits the document's language.
+      { text: reply[2]!, presentation: "text" },
+      { text: reply[3]!, presentation: "text", lang: "en" },
+    ];
+  }
+  // A reply row outside the Hub's frame is archive text all the way: untagged, and kept whole.
   return [{ text: record.summary, presentation: "text" }];
 }
 
