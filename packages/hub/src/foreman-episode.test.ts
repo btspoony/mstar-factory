@@ -1727,6 +1727,112 @@ describe("C1 wake deferral", () => {
     await episodes.stop();
   });
 
+  it("an older same-factory wake does not clear a younger overdue wake's preemption", async () => {
+    const db = open(await newDir());
+    const timers = timerHarness();
+    const lease = createChildLease();
+    let target: ResidentEpisode | undefined;
+    const { runner, calls } = recorder(() => Promise.resolve(completed("headless")));
+    let prompts = 0;
+    const closing = deferred<TreeState>();
+    let closes = 0;
+    const sdk = session(() => {
+      prompts += 1;
+      return Promise.resolve(answer(prompts === 1 ? "first" : "human second"));
+    });
+    sdk.close = () => {
+      closes += 1;
+      return closing.promise;
+    };
+    const episodes = createForemanEpisodeService({
+      db,
+      runner,
+      headlessArgs: HEADLESS_ARGS,
+      now: () => NOW,
+      lease,
+      setTimer: timers.setTimer,
+      clearTimer: timers.clearTimer,
+      resident: (factory) =>
+        (target = createResidentEpisode({
+          db,
+          factoryId: factory,
+          lease,
+          now: () => NOW,
+          assert: () => true,
+          open: (_signal, onLaunched) => {
+            onLaunched(sdk.pgid);
+            return Promise.resolve({ ok: true, session: sdk });
+          },
+        })),
+    });
+
+    // Another request owns the shared slot, so this factory's first human admission waits for it.
+    const rival = lease.acquire();
+    const first = episodes.turn!({ factoryId: FACTORY, turnId: "turn-1", text: "a".repeat(300 * 1024) });
+    for (let step = 0; step < 50; step += 1) await Promise.resolve();
+    expect(target!.isOpen()).toBe(false);
+
+    // The older wake lands in that admission gap with no open resident and no deferred queue, so it
+    // joins the shared drain and waits for the lease behind the admission.
+    const older = episodes.wake(input("cell-a1"));
+    for (let step = 0; step < 50; step += 1) await Promise.resolve();
+    expect(calls).toHaveLength(0);
+
+    const rivalHold = await rival;
+    if (rivalHold === null) throw new Error("expected a hold");
+    rivalHold.release("gone");
+    await first;
+    await idle(episodes);
+    expect(target!.isOpen()).toBe(true);
+
+    // A younger wake of the same factory defers behind that resident, in the older wake's drain.
+    const younger = episodes.wake(input("cell-a2"));
+    for (let step = 0; step < 10; step += 1) await Promise.resolve();
+    expect(timers.pending().map((timer) => timer.delayMs)).toEqual([EPISODE_BOUNDS.deferralBoundMs]);
+
+    // The growth rotation blocks at the old SDK close while the older wake still owns the drain.
+    const rotating = episodes.turn!({ factoryId: FACTORY, turnId: "turn-2", text: "b".repeat(230 * 1024) });
+    for (let step = 0; step < 50; step += 1) await Promise.resolve();
+    expect(closes).toBe(1);
+    expect(target!.isOpen()).toBe(true);
+
+    // The younger wake's deadline fires now; the older same-factory wake then takes the freed slot.
+    await timers.fire();
+    closing.resolve("gone");
+
+    const [admission, olderResult] = await Promise.all([rotating, older]);
+    expect(admission).toMatchObject({ status: "admitted", turnId: "turn-2" });
+    expect(olderResult).toEqual({ status: "sealed" });
+
+    // No third human turn and no manual seal: the overdue wake settles by preempting the replacement
+    // at its first turn boundary.
+    let settled = false;
+    void younger.then(() => {
+      settled = true;
+    });
+    for (let step = 0; step < 500 && !settled; step += 1) await Promise.resolve();
+    expect(settled).toBe(true);
+    expect(await younger).toEqual({ status: "sealed" });
+    expect(target!.isOpen()).toBe(false);
+
+    expect(rows(db).filter((row) => row.kind === "reply").map((row) => row.text)).toEqual([
+      "first",
+      "headless",
+      "human second",
+      "headless",
+    ]);
+    const replacement = rows(db).filter((row) => row.kind === "human")[1]!.wakeId;
+    expect(
+      rows(db)
+        .filter((row) => row.wakeId === replacement && row.kind === "outcome")
+        .map((row) => row.text),
+    ).toEqual([OUTCOME_ROTATED["deferral-expired"]]);
+    expect(transitions(db, "cell-a1")).toEqual(["opened", "admitted", "sealed", "reclaimed"]);
+    expect(transitions(db, "cell-a2")).toEqual(["opened", "admitted", "sealed", "reclaimed"]);
+    expect(timers.pending()).toEqual([]);
+    await episodes.stop();
+  });
+
   it("stop during a delayed growth rotation refuses the waiting turn and starts no child", async () => {
     const db = open(await newDir());
     const timers = timerHarness();

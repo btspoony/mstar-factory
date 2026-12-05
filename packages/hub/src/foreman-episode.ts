@@ -229,8 +229,8 @@ export function createForemanEpisodeService(deps: ForemanEpisodeDeps): ForemanEp
   const admittingTurns = new Map<FactoryId, number>();
   /** In-progress human admissions; stop() settles their cleanup before it returns. */
   const admissions = new Set<Promise<TurnAdmission>>();
-  /** Factories whose wake expiry landed while a human admission was still acquiring the slot. */
-  const expiredAdmissions = new Set<FactoryId>();
+  /** The expired deferred claim per factory, kept until that exact claim acquires or is refused. */
+  const expiredClaims = new Map<FactoryId, string>();
   /** Expiries in progress; stop() waits for every one of them. */
   const expiring = new Set<Promise<void>>();
 
@@ -249,8 +249,8 @@ export function createForemanEpisodeService(deps: ForemanEpisodeDeps): ForemanEp
   /** A refusal is terminal and before process start: the transition, the outcome row and the event. */
   const refuse = (item: QueuedWake, reason: RefusalReason): WakeResult => {
     const { factoryId, cellId } = item.input;
-    // A refused claim spends its preemption: no replacement episode needs to yield to it.
-    expiredAdmissions.delete(factoryId);
+    // A refused claim spends its own preemption; another wake's marker is not this claim's to clear.
+    if (expiredClaims.get(factoryId) === item.claim.wakeId) expiredClaims.delete(factoryId);
     const at = timestamp();
     appendEpisodeTransition(db, {
       factoryId,
@@ -307,8 +307,8 @@ export function createForemanEpisodeService(deps: ForemanEpisodeDeps): ForemanEp
       hold.release("gone");
       return refuse(item, "hub-stopping");
     }
-    // The overdue claim now owns the slot: the preemption it retained is spent.
-    expiredAdmissions.delete(factoryId);
+    // The overdue claim now owns the slot: only its own retained preemption is spent.
+    if (expiredClaims.get(factoryId) === wakeId) expiredClaims.delete(factoryId);
 
     appendEpisodeTransition(db, {
       factoryId,
@@ -429,6 +429,8 @@ export function createForemanEpisodeService(deps: ForemanEpisodeDeps): ForemanEp
   const expire = async (factoryId: FactoryId): Promise<void> => {
     const pending = deferred.get(factoryId);
     if (stopped || pending === undefined || pending.length === 0) return;
+    const oldest = pending[0];
+    if (oldest === undefined) return;
     const target = residentFor(factoryId);
     if (target !== undefined && target.isOpen()) {
       if (draining !== undefined) {
@@ -436,7 +438,7 @@ export function createForemanEpisodeService(deps: ForemanEpisodeDeps): ForemanEp
         // a human replacement admission register its lease wait first and keep the slot past the
         // deadline. Keep the claim deferred and preempt that replacement at its first turn
         // boundary instead; its reclaim releases the overdue wake.
-        expiredAdmissions.add(factoryId);
+        expiredClaims.set(factoryId, oldest.claim.wakeId);
       } else {
         // Hand the claim to the drain before sealing: its acquire queues behind the resident's own
         // hold but ahead of a human admission that has not opened its replacement episode yet, so an
@@ -458,7 +460,7 @@ export function createForemanEpisodeService(deps: ForemanEpisodeDeps): ForemanEp
       // No episode to seal and the human admission already owns the next lease position: releasing
       // to the drain would spend the deadline behind that admission. Keep the claim's preemption
       // and honor it at the replacement episode's first turn boundary.
-      expiredAdmissions.add(factoryId);
+      expiredClaims.set(factoryId, oldest.claim.wakeId);
       return;
     }
     releaseDeferred(factoryId);
@@ -540,7 +542,7 @@ export function createForemanEpisodeService(deps: ForemanEpisodeDeps): ForemanEp
       stopped = true;
       // A deferred wake is never swapped to a prompt after stop: it is refused like a queued one.
       for (const factoryId of [...deferralTimers.keys()]) clearDeferral(factoryId);
-      expiredAdmissions.clear();
+      expiredClaims.clear();
       for (const [factoryId, items] of [...deferred.entries()]) {
         deferred.delete(factoryId);
         for (const item of items) item.settle(refuse(item, "hub-stopping"));
@@ -592,7 +594,7 @@ export function createForemanEpisodeService(deps: ForemanEpisodeDeps): ForemanEp
           if (current?.isOpen() === true) {
             // An expiry that fired during this admission keeps its claim: preempt the replacement
             // episode at its first turn boundary instead of leaving the wake without a deadline.
-            if (expiredAdmissions.delete(input.factoryId)) {
+            if (expiredClaims.delete(input.factoryId)) {
               void current.seal("deferral-expired").catch((cause) => {
                 const detail = cause instanceof Error ? cause.message : String(cause);
                 console.error(`hub: resident deferral seal failed: ${detail}`);
@@ -601,7 +603,7 @@ export function createForemanEpisodeService(deps: ForemanEpisodeDeps): ForemanEp
             }
           } else {
             // An admission that ended without an episode is a safe boundary the reclaim hook missed.
-            expiredAdmissions.delete(input.factoryId);
+            expiredClaims.delete(input.factoryId);
             releaseDeferred(input.factoryId);
           }
         }
