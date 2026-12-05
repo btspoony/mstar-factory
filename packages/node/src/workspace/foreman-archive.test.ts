@@ -267,6 +267,7 @@ describe("foreman replay projection", () => {
     const result = replayProjection(db, {
       factoryId: factoryId("factory-a"),
       identityVersion: claim.claim.identityVersion,
+      throughSequence: 3,
     });
 
     expect(result.ok).toBe(true);
@@ -279,12 +280,68 @@ describe("foreman replay projection", () => {
     expect(result.value.entries.map((entry) => entry.text)).toEqual(["entry 3"]);
   });
 
+  it("replayProjection requires throughSequence", async () => {
+    const db = await newDb();
+    const claim = claimWake(db, claimFor("factory-a", "wake-1", "snap-1"));
+    appendArchiveEntry(db, entryFor("factory-a", 3));
+
+    const result = replayProjection(db, {
+      factoryId: factoryId("factory-a"),
+      identityVersion: claim.claim.identityVersion,
+      throughSequence: claim.claim.archiveAfter,
+    });
+
+    expect(result.ok).toBe(true);
+    if (!result.ok) throw new Error(result.error.code);
+    expect(result.value.entries).toEqual([]);
+  });
+
+  it("returns only entries up to throughSequence", async () => {
+    const db = await newDb();
+    appendArchiveEntry(db, entryFor("factory-a", 1));
+    appendArchiveEntry(db, entryFor("factory-a", 2));
+    const claim = claimWake(db, claimFor("factory-a", "wake-1", "snap-1"));
+    appendArchiveEntry(db, entryFor("factory-a", 3));
+    appendArchiveEntry(db, entryFor("factory-a", 4));
+
+    const result = replayProjection(db, {
+      factoryId: factoryId("factory-a"),
+      identityVersion: claim.claim.identityVersion,
+      throughSequence: 3,
+    });
+
+    expect(result.ok).toBe(true);
+    if (!result.ok) throw new Error(result.error.code);
+    expect(result.value.entries.map((entry) => entry.text)).toEqual(["entry 3"]);
+  });
+
+  it("a later archive append does not change the replay at the recorded cutoff", async () => {
+    const db = await newDb();
+    const claim = claimWake(db, claimFor("factory-a", "wake-1", "snap-1"));
+    appendArchiveEntry(db, entryFor("factory-a", 1));
+    const input = {
+      factoryId: factoryId("factory-a"),
+      identityVersion: claim.claim.identityVersion,
+      throughSequence: 1,
+    };
+
+    const before = replayProjection(db, input);
+    appendArchiveEntry(db, entryFor("factory-a", 2));
+    const after = replayProjection(db, input);
+
+    if (!before.ok) throw new Error(before.error.code);
+    if (!after.ok) throw new Error(after.error.code);
+    expect(after.value.entries).toEqual(before.value.entries);
+    expect(after.value.entries.map((entry) => entry.text)).toEqual(["entry 1"]);
+  });
+
   it("replayProjection for an unknown version returns NOT_FOUND", async () => {
     const db = await newDb();
 
     const result = replayProjection(db, {
       factoryId: factoryId("factory-a"),
       identityVersion: 9,
+      throughSequence: 0,
     });
 
     expect(result).toMatchObject({ ok: false, error: { code: "NOT_FOUND" } });
@@ -400,6 +457,7 @@ describe("foreman archive durability", () => {
     const input = {
       factoryId: factoryId("factory-a"),
       identityVersion: claim.claim.identityVersion,
+      throughSequence: 2,
     };
 
     const before = replayProjection(db, input);
@@ -461,6 +519,7 @@ describe("foreman archive durability", () => {
     const projection = replayProjection(db, {
       factoryId: factoryId("factory-a"),
       identityVersion: 1,
+      throughSequence: 1,
     });
     if (!projection.ok) throw new Error(projection.error.code);
     expect(projection.value.identity.snapshot).toBe(snapshot);

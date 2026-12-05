@@ -21,6 +21,7 @@ import {
 import { authorize } from "./auth.ts";
 import type { Bus } from "./bus.ts";
 import { probeEnvironmentAsync, type ProbeReport } from "./env-probe.ts";
+import type { ForemanEpisodeService } from "./foreman-episode.ts";
 import { isAttemptId, type SigninService } from "./signin.ts";
 import type { Store } from "./store.ts";
 import { attachWebSocket } from "./ws.ts";
@@ -56,6 +57,8 @@ export interface HubDeps {
    * reports that no attempt exists.
    */
   readonly signin?: SigninService;
+  /** Absent when no managed runtime was handed over: a landing succeeds without waking an episode. */
+  readonly episodes?: ForemanEpisodeService;
 }
 
 export interface ServerHandle {
@@ -592,6 +595,11 @@ async function handle(
 
     deps.store.putCell(landed.cell);
     deps.bus.emit({ type: "cell.created", cell: landed.cell });
+    // Not awaited: the synchronous claim and the asynchronous episode both run behind a promise
+    // whose failure is swallowed here, so the landing's answer is unchanged and nothing goes unhandled.
+    void Promise.resolve()
+      .then(() => deps.episodes?.wake({ factoryId: landed.cell.factoryId, cellId: landed.cell.id, event: "cell.ready" }))
+      .catch(() => undefined);
     json(res, 201, landed.cell);
     return;
   }

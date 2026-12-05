@@ -17,8 +17,9 @@ import { dirname, join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { openLeaseDb, type LeaseDb } from "@mstar-factory/node";
 import type { GuardReport } from "./dsh/guard.js";
-import { resolveManagedHome, type ManagedHome } from "./dsh/managed-home.js";
+import { openManagedHome, resolveManagedHome, type ManagedHome } from "./dsh/managed-home.js";
 import { openHome } from "./dsh/snapshot.js";
+import type { ForemanEpisodeService } from "./foreman-episode.js";
 import { startServer, type ServerHandle } from "./server.js";
 import { createSigninService, type SigninRuntime, type SigninService } from "./signin.js";
 import {
@@ -1226,6 +1227,8 @@ describe("hub sign-in hand-off", () => {
       0,
       trackingSeams({
         runtime,
+        // The episode service is the case under test elsewhere; this fake home cannot be re-opened.
+        createEpisodes: () => undefined,
         createSignin: (given) => {
           received = given;
           return service;
@@ -1263,6 +1266,7 @@ describe("hub sign-in hand-off", () => {
         0,
         trackingSeams({
           runtime,
+          createEpisodes: () => undefined,
           createSignin: (given) => {
             service = createSigninService({
               ...given,
@@ -1299,6 +1303,7 @@ describe("hub sign-in hand-off", () => {
         0,
         trackingSeams({
           runtime,
+          createEpisodes: () => undefined,
           createSignin: () => {
             throw new Error("SIGNIN_BUILD_FAILED");
           },
@@ -1328,6 +1333,7 @@ describe("hub sign-in hand-off", () => {
         0,
         trackingSeams({
           runtime,
+          createEpisodes: () => undefined,
           createSignin: () => service,
           publishToken: () => {
             throw new Error("EPERM");
@@ -1380,5 +1386,125 @@ describe("hub sign-in hand-off", () => {
     } finally {
       cleanup();
     }
+  });
+});
+
+describe("hub episode wiring", () => {
+  const runtime: SigninRuntime = { executable: "/managed/runtime/bin.js", dshHome: { path: "/managed", dev: 1, ino: 2 } };
+
+  /** A sign-in stub: these cases observe the episode lifecycle, not sign-in. */
+  function stubSignin(): SigninService {
+    return {
+      start: () => ({ ok: false, code: "BAD_REQUEST" }),
+      cancel: () => ({ ok: false, code: "BAD_REQUEST" }),
+      current: () => null,
+      stop: async () => undefined,
+    } as unknown as SigninService;
+  }
+
+  /** An episode service stub whose stop is observable, so the shutdown order is checkable. */
+  function stubEpisodes(order: string[]): ForemanEpisodeService {
+    return {
+      wake: () => Promise.resolve({ status: "duplicate" }),
+      stop: () => {
+        order.push("episodes.stop");
+        return Promise.resolve();
+      },
+    };
+  }
+
+  /** A lease handle whose close is observable: the episode service must stop before it. */
+  function orderedDb(order: string[]): NonNullable<ListenerSeams["openDb"]> {
+    return (dir) => {
+      const db = openLeaseDb(dir);
+      return {
+        path: db.path,
+        connection: db.connection,
+        close: () => {
+          order.push("db.close");
+          db.close();
+        },
+      };
+    };
+  }
+
+  /** The runtime production hands over: a real managed home, released again before the listener. */
+  async function managedRuntime(): Promise<SigninRuntime> {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "mstar-episode-home-")));
+    dirs.push(root);
+    const path = join(root, "dsh");
+    const resolved = resolveManagedHome(path, join(root, "state"));
+    if (!resolved.ok) throw new Error(resolved.message);
+    const home = openManagedHome(resolved);
+    try {
+      return { executable: join(path, "bin.js"), dshHome: home.identity };
+    } finally {
+      home.close();
+    }
+  }
+
+  it("passes the episode service to the server when a runtime is handed over", async () => {
+    const handedOver = await managedRuntime();
+    let received: ForemanEpisodeService | undefined;
+    const hub = await startListener(
+      { dir: stateDir() },
+      0,
+      trackingSeams({
+        runtime: handedOver,
+        createSignin: () => stubSignin(),
+        startServer: async (input) => {
+          received = input.deps.episodes;
+          return startServer(input);
+        },
+      }),
+    );
+    try {
+      expect(received).toBeDefined();
+      expect(hub.episodes).toBe(received);
+    } finally {
+      await stop(hub.server, hub.db);
+    }
+  });
+
+  it("stops the episode service before the lease db closes on a failed start", async () => {
+    const order: string[] = [];
+    await expect(
+      startListener(
+        { dir: stateDir() },
+        0,
+        trackingSeams({
+          runtime,
+          createEpisodes: () => stubEpisodes(order),
+          createSignin: () => stubSignin(),
+          openDb: orderedDb(order),
+          startServer: async () => {
+            throw new Error("HUB_PORT_OCCUPIED");
+          },
+        }),
+      ),
+    ).rejects.toThrow("HUB_PORT_OCCUPIED");
+
+    expect(order).toEqual(["episodes.stop", "db.close"]);
+  });
+
+  it("stops the episode service on shutdown before the lease db closes", async () => {
+    const order: string[] = [];
+    const hub = await startListener(
+      { dir: stateDir() },
+      0,
+      trackingSeams({
+        runtime,
+        createEpisodes: () => stubEpisodes(order),
+        createSignin: () => stubSignin(),
+        openDb: orderedDb(order),
+      }),
+    );
+    try {
+      expect(hub.episodes).toBeDefined();
+    } finally {
+      await stop(hub.server, hub.db);
+    }
+
+    expect(order).toEqual(["episodes.stop", "db.close"]);
   });
 });

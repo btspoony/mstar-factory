@@ -52,3 +52,7 @@
 - id: system-prompt
   config:
     personaPrefix: "You are the factory foreman."
+
+# Compass D5 / I-000140: no dsh-owned title call outside the episode's request accounting.
+- id: session-title-llm
+  disabled: true
