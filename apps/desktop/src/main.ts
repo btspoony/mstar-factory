@@ -104,12 +104,13 @@ let timeline: TimelineView = {
 // is that model's and an unchanged model repaints nothing.
 let lastTimelinePaint = JSON.stringify(timelineModel(timeline));
 
-/** A row or announcement part: the arrow is visual only, assistive copy is visually hidden. */
+/** A row, heading or announcement part: the arrow is visual only, assistive copy is visually hidden. */
 function partNode(part: TimelineTextPart): Node {
-  if (part.presentation === "text") return document.createTextNode(part.text);
+  if (part.presentation === "text" && part.lang === undefined) return document.createTextNode(part.text);
   const span = document.createElement("span");
+  if (part.lang !== undefined) span.lang = part.lang;
   if (part.presentation === "decorative") span.setAttribute("aria-hidden", "true");
-  else span.className = "sr-only";
+  else if (part.presentation === "assistive") span.className = "sr-only";
   span.textContent = part.text;
   return span;
 }
@@ -120,16 +121,12 @@ function renderTimeline(outcome: TimelineOutcome | undefined): void {
   const paint = JSON.stringify(model);
   if (paint === lastTimelinePaint) return;
   lastTimelinePaint = paint;
-  timelineHeading.lang = model.lang;
-  timelineHeading.textContent = model.heading;
-  timelineStatusLine.lang = model.lang;
+  timelineHeading.replaceChildren(...model.headingParts.map(partNode));
   timelineStatusLine.textContent = model.status ?? "";
-  timelineAdditions.lang = model.lang;
   timelineSection.setAttribute("aria-busy", model.busy ? "true" : "false");
   timelineRecords.replaceChildren(
     ...model.rows.map((row) => {
       const li = document.createElement("li");
-      li.lang = model.lang;
       const time = document.createElement("time");
       time.lang = row.timeLang;
       time.dateTime = row.datetime;
@@ -152,7 +149,7 @@ function renderTimeline(outcome: TimelineOutcome | undefined): void {
       time.lang = announcement.timeLang;
       time.dateTime = announcement.datetime;
       time.textContent = announcement.time;
-      // The region is English; only the timestamp covers text in the app's locale.
+      // The region inherits the document's language; the time and each English part carry theirs.
       span.append(time, ", ", ...announcement.parts.map(partNode));
       return span;
     }),
