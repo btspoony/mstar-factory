@@ -1,4 +1,4 @@
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, readdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -113,6 +113,44 @@ describe("factory registry", () => {
       { id: "factory-1", name: "Cell One renamed", charterPath: null, runState: "sleeping" },
       { id: "factory-2", name: "Cell Two", charterPath: null, runState: "running" },
     ]);
+  });
+
+  it("closes the handle and keeps the original error when the upgrade cannot read the legacy table", async () => {
+    const dir = await newStateDir();
+    // Drifted from the four released columns: the rebuild's copy cannot resolve `charter_path`.
+    const legacy = new DatabaseSync(join(dir, "hub-state.sqlite"));
+    legacy.exec(`
+      CREATE TABLE factories (
+        factory_id TEXT PRIMARY KEY,
+        name       TEXT NOT NULL,
+        run_state  TEXT NOT NULL
+      );
+      INSERT INTO factories (factory_id, name, run_state) VALUES ('factory-a', 'Cell Alpha', 'running');
+    `);
+    legacy.close();
+
+    let failure: Error | undefined;
+    try {
+      openLeaseDb(dir);
+    } catch (cause) {
+      failure = cause as Error;
+    }
+    expect(failure?.message).toMatch(/no such column: charter_path/);
+    // Not the `cannot rollback - no transaction is active` an unguarded rollback would substitute.
+    expect(failure?.message).not.toMatch(/rollback/);
+    // A failed open returns no handle, so the connection must already be closed: SQLite deletes
+    // its WAL sidecars only when the last connection closes.
+    expect(await readdir(dir)).toEqual(["hub-state.sqlite"]);
+
+    // The failed upgrade rolled back: the legacy table and its row are untouched.
+    const kept = new DatabaseSync(join(dir, "hub-state.sqlite"));
+    const columns = kept
+      .prepare("SELECT name FROM pragma_table_info('factories')")
+      .all()
+      .map((column) => column.name);
+    expect(columns).toEqual(["factory_id", "name", "run_state"]);
+    expect(kept.prepare("SELECT COUNT(*) AS rows FROM factories").get()).toEqual({ rows: 1 });
+    kept.close();
   });
 
   it("keeps creation order when a rebuild renumbers the physical rows", async () => {

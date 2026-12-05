@@ -144,8 +144,14 @@ export function openLeaseDb(stateDir: string): LeaseDb {
   connection.exec(SCHEMA);
   const db: LeaseDb = { path, connection, close: () => connection.close() };
   connection.exec(FACTORY_REGISTRY_SCHEMA);
-  // After the create: a registry that predates `seq` exists already, so the create was a no-op.
-  migrateFactoryRegistry(db);
+  try {
+    // After the create: a registry that predates `seq` exists already, so the create was a no-op.
+    migrateFactoryRegistry(db);
+  } catch (cause) {
+    // The caller gets no handle, so it cannot close this connection itself.
+    connection.close();
+    throw cause;
+  }
   connection.exec(FOREMAN_ARCHIVE_SCHEMA);
   return db;
 }

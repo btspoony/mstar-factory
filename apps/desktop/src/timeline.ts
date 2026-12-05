@@ -21,8 +21,9 @@ export interface TimelineTextPart {
   /** Visible copy, an arrow hidden from assistive technology, or copy read but visually hidden. */
   readonly presentation: "text" | "decorative" | "assistive";
   /**
-   * Present on the factory's controlled English copy. Absent on archive-derived text — a reply,
-   * a factory name — which inherits the document's language.
+   * Present on the factory's controlled English copy, including a reply's `foreman reply: "` frame
+   * and its closing quote. Absent on archive-derived text — the quoted reply body, a factory name —
+   * which inherits the document's language.
    */
   readonly lang?: "en";
 }
