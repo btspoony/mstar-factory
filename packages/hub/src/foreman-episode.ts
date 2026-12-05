@@ -16,6 +16,7 @@ import { neutralizeMarkers } from "./dsh/framing.ts";
 import { redact } from "./dsh/redact.ts";
 import type { DshRunner, RunOutcome } from "./dsh/runner.ts";
 import { FOREMAN_STANDING, measureWorkingSet } from "./dsh/working-set.ts";
+import { createChildLease, type ChildLease } from "./foreman-child-lease.ts";
 
 /** The bound phase0.ts:990 already runs a headless one-shot under. */
 export const EPISODE_DEADLINE_MS = 120_000;
@@ -82,6 +83,8 @@ export interface ForemanEpisodeDeps {
   readonly db: LeaseDb;
   readonly runner: DshRunner;
   readonly headlessArgs: readonly string[];
+  /** The one owner of the factory's `dsh` child; defaults to a lease this service alone holds. */
+  readonly lease?: ChildLease;
   /** Timestamp seam; production is `Date.now`. */
   readonly now?: () => number;
   readonly emit?: (event: ForemanEpisodeEvent) => void;
@@ -158,13 +161,12 @@ interface QueuedWake {
 
 export function createForemanEpisodeService(deps: ForemanEpisodeDeps): ForemanEpisodeService {
   const { db, runner, headlessArgs, now = Date.now, emit } = deps;
+  const lease = deps.lease ?? createChildLease();
 
   const queue: QueuedWake[] = [];
   let draining: Promise<void> | undefined;
   let active: AbortController | undefined;
   let stopped = false;
-  /** An episode that could not prove its tree gone latches the service: no later child may start. */
-  let latched = false;
 
   const timestamp = (): string => new Date(now()).toISOString();
 
@@ -234,6 +236,9 @@ export function createForemanEpisodeService(deps: ForemanEpisodeDeps): ForemanEp
       at: timestamp(),
     });
 
+    const hold = lease.tryAcquire() ?? (await lease.acquire());
+    if (hold === null) return refuse(item, stopped ? "hub-stopping" : "child-unreclaimed");
+
     const controller = new AbortController();
     active = controller;
     let outcome: RunOutcome;
@@ -242,12 +247,16 @@ export function createForemanEpisodeService(deps: ForemanEpisodeDeps): ForemanEp
         { args: headlessArgs, stdin: measure.firstInput, deadlineMs: EPISODE_DEADLINE_MS },
         controller.signal,
       );
+    } catch (cause) {
+      // A run that threw proved nothing about the tree: the lease latches like a survivor report.
+      hold.release("unverified");
+      throw cause;
     } finally {
       active = undefined;
     }
+    hold.release(outcome.ok || outcome.descendants === undefined ? "gone" : outcome.descendants);
 
     const verdict = classify(outcome);
-    if (!outcome.ok && outcome.descendants !== undefined) latched = true;
     if (verdict.completed) {
       appendArchiveEntry(db, {
         factoryId,
@@ -300,7 +309,7 @@ export function createForemanEpisodeService(deps: ForemanEpisodeDeps): ForemanEp
         if (item === undefined) return;
         try {
           item.settle(
-            stopped ? refuse(item, "hub-stopping") : latched ? refuse(item, "child-unreclaimed") : await play(item),
+            stopped ? refuse(item, "hub-stopping") : lease.latched ? refuse(item, "child-unreclaimed") : await play(item),
           );
         } catch (cause) {
           item.reject(cause);
@@ -357,6 +366,8 @@ export function createForemanEpisodeService(deps: ForemanEpisodeDeps): ForemanEp
     },
     async stop(): Promise<void> {
       stopped = true;
+      // A pending acquire is cut short; a hold in use is released by its own run.
+      lease.stop();
       active?.abort();
       // The active episode settles through the run's own outcome; queued wakes are refused by drain.
       while (draining !== undefined) await draining;

@@ -12,6 +12,7 @@ import {
 } from "@mstar-factory/node";
 import { CREDENTIAL_SHAPES } from "./dsh/redact.ts";
 import type { DshRunner, RunOutcome, RunRequest } from "./dsh/runner.ts";
+import { createChildLease, type ChildLease, type ChildLeaseHold } from "./foreman-child-lease.ts";
 import {
   createForemanEpisodeService,
   EPISODE_DEADLINE_MS,
@@ -104,6 +105,7 @@ function service(
   db: LeaseDb,
   runner: DshRunner,
   events: ForemanEpisodeEvent[] = [],
+  lease?: ChildLease,
 ): ForemanEpisodeService {
   return createForemanEpisodeService({
     db,
@@ -111,6 +113,7 @@ function service(
     headlessArgs: HEADLESS_ARGS,
     now: () => NOW,
     emit: (event) => events.push(event),
+    ...(lease === undefined ? {} : { lease }),
   });
 }
 
@@ -622,5 +625,38 @@ describe("foreman episode service", () => {
     for (const row of rows(db)) expect(JSON.stringify(row)).not.toContain(token);
     expect(JSON.stringify(events)).not.toContain(token);
     for (const args of calls) for (const arg of args) expect(JSON.stringify(arg) ?? "").not.toContain(token);
+  });
+
+  it("the headless path holds the lease only while its child lives", async () => {
+    const db = open(await newDir());
+    const lease = createChildLease();
+    const { promise: outcome, resolve } = deferred<RunOutcome>();
+    const { runner } = recorder(() => outcome);
+    const episodes = service(db, runner, [], lease);
+
+    const waking = episodes.wake(input());
+    let queued: ChildLeaseHold | null | undefined;
+    const waiting = lease.acquire().then((hold) => (queued = hold));
+    await Promise.resolve();
+    expect(queued).toBeUndefined();
+
+    resolve(completed("the answer"));
+    expect(await waking).toEqual({ status: "sealed" });
+    await waiting;
+    expect(queued).not.toBeNull();
+    expect(lease.latched).toBe(false);
+    queued?.release("gone");
+  });
+
+  it("a survivor reported by the runner latches the lease", async () => {
+    const db = open(await newDir());
+    const lease = createChildLease();
+    const { runner } = recorder(() => Promise.resolve(failed("EXIT_NONZERO: survivor", "alive")));
+    const episodes = service(db, runner, [], lease);
+
+    expect(await episodes.wake(input("cell-1"))).toEqual({ status: "unsuccessful", reason: "child-unreclaimed" });
+    expect(lease.latched).toBe(true);
+    expect(await lease.acquire()).toBeNull();
+    expect(await episodes.wake(input("cell-2"))).toEqual({ status: "unsuccessful", reason: "child-unreclaimed" });
   });
 });
