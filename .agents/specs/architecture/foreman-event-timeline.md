@@ -14,8 +14,20 @@ Two ADRs stay `proposed`; this page describes the named subset of them that is i
 - The foreman profiles carry closed condensation rows and a literal `personaPrefix`; `composeFirstInput` composes the first input and the Phase 0 layout judge is fixed.
 - The managed dsh runtime and the supervised process launch/reclaim path exist.
 - `ForemanPort` is a port declaration with no production adapter; the headless episode service is the production Foreman path.
-- The factory owns Archive and Identity state in the Hub's lease database, runs one dsh child per admitted wake, and serves one read-only timeline route.
+- The factory owns Archive, Identity and factory-registry state in the Hub's lease database, runs one dsh child per admitted wake, and serves one read-only timeline route.
 - The desktop console renders Hub status, sign-in state and the selected factory's Foreman timeline.
+
+### Factory registry
+
+**Owner and storage.** `packages/node/src/workspace/factory-registry.ts` owns the `factories` table on the same `<stateDir>/hub-state.sqlite` file; `openLeaseDb` creates it idempotently, so a Hub that never registered a factory reads an empty registry. The Hub stays the only writer.
+
+**Schema.** One row per factory keyed by `factory_id`, carrying `name`, `charter_path` and `run_state`, where `run_state` is `running` or `sleeping`. `writeFactory` upserts on `factory_id`; `readFactories` returns every row in creation order (`ORDER BY rowid`), the order the Hub published them.
+
+**Durability and startup hydration.** `putFactory` writes the row before it updates the in-memory map, so a factory is durable before it is published and announced. `startListener` builds the store with `createStore(db)`, whose construction reads every row into the map once; the registry a request sees after a start is therefore the file, not process memory. `GET /status` and the timeline route read that same map, and a new registration writes both.
+
+**Restart read.** A stop and start over one state directory reopens the same file through `openLeaseDb`; the hydrated registry answers `GET /status` with the same `id`, `name`, `charterPath` and `runState`, and that factory's Archive rows remain readable through `GET /foreman/timeline`.
+
+**Secret boundary.** The registry stores `name` as supplied; every read that crosses the wire still passes `redact(factory.name)`, so a credential-shaped name is stored but never exposed.
 
 ### Archive and Identity contract
 
@@ -151,7 +163,7 @@ A record missing any required field, or a response with an invalid field value, 
 | A stored row breaks the Archive `text` rules | 503 `TIMELINE_UNAVAILABLE` with `details.sequence`; the row text is never echoed |
 | Otherwise | 200 `{ factoryName, records }` with `factoryName` = `redact(factory.name)`; `records` is `[]` for a factory without rows |
 
-**Selected factory.** The route takes no factory id: it projects the first entry of the Hub's factory list. The factory name is redacted before it crosses the wire, so a credential-shaped name never reaches the webview; a readable factory still answers 200, and a name that redacts to nothing fails the read as `HUB_BAD_RESPONSE` on the desktop side.
+**Selected factory.** The route takes no factory id: it projects the first entry of the Hub's factory list, the durable registry hydrated at startup, so the projected factory is the earliest-registered one and the same after a restart. The factory name is redacted before it crosses the wire, so a credential-shaped name never reaches the webview; a readable factory still answers 200, and a name that redacts to nothing fails the read as `HUB_BAD_RESPONSE` on the desktop side.
 
 **Projection.** `projectTimeline` in `packages/hub/src/foreman-timeline.ts` maps `listArchiveEntries` of that factory, in ascending `sequence`, to records with exactly `sequence`, `occurred_at`, `kind` and `summary`. It never rewrites a row; the first row that breaks a rule fails the whole read. `projectTimeline`, `redact`, `TimelineRecord` and `TimelineSnapshot` are exported from `@mstar-factory/hub`, so a desktop fixture test can run the production functions.
 
@@ -197,6 +209,7 @@ A row whose `occurred_at` is not an ISO 8601 timestamp with an explicit offset i
 - No cache field participates in routing, sealing, acceptance or escalation.
 - Timeline rows contain only `sequence`, `occurred_at`, `kind` and `summary`, appear in ascending `sequence` order and use the exact controlled copy in the presentation contract.
 - The timeline exposes the labelled section, ordered list, machine-readable timestamps, polite status announcements and focus-stable updates defined above; replies remain full plain text and state meaning is not color-only.
+- Factory identity and display metadata survive a restart: the rehydrated registry answers with the same `id`, `name`, `charterPath` and `runState`, and that factory's Archive rows read back through the timeline route.
 - The read-only timeline survives window reload without changing Archive, Identity or episode state and exposes no credential, token or raw tool secret.
 - The timeline read writes nothing and never rewrites or partially renders a stored row; a row outside the Archive `text` rules fails the whole read.
 - Only the latest timeline read may change the view: an older response never clears `aria-busy` and never overwrites newer records.
@@ -208,6 +221,8 @@ A row whose `occurred_at` is not an ISO 8601 timestamp with an explicit offset i
 | Concern | Path |
 |---|---|
 | Archive/Identity schema, append rules, replay and list reads | `packages/node/src/workspace/foreman-archive.ts`, created by `openLeaseDb` in `packages/node/src/workspace/lease.ts` |
+| Factory registry schema and row reads/writes | `packages/node/src/workspace/factory-registry.ts`, created by `openLeaseDb` in `packages/node/src/workspace/lease.ts` |
+| Factory store and startup hydration | `packages/hub/src/store.ts` |
 | Episode lifecycle and the controlled Archive copy | `packages/hub/src/foreman-episode.ts` |
 | Marker framing and Working Set measurement | `packages/hub/src/dsh/framing.ts`, `packages/hub/src/dsh/working-set.ts` |
 | Reply redaction | `packages/hub/src/dsh/redact.ts` |
@@ -226,6 +241,7 @@ A row whose `occurred_at` is not an ISO 8601 timestamp with an explicit offset i
 - A new Archive `kind`, record field or timestamp format updates `foreman-timeline.ts`, the Rust snapshot types and `timeline.ts` together; a field reaches the webview only by being named in all three.
 - A change to `authorize`, to the console refresh sequence or to `TokenCell` custody re-checks the timeline route gate and the `read_foreman_timeline` command.
 - A change to the `replayProjection` cutoff, or to where the `opened` transition and the `event` row are written, updates `foreman-archive.test.ts`, `foreman-episode.test.ts` and the Working Set serialization together.
+- A change to the `factories` table shape, `putFactory`'s write-before-publish order or the startup hydration in `createStore` updates `factory-registry.test.ts`, the restart case in `serve.test.ts` and the first-factory sentence in the timeline read contract together.
 - A change to a view state, its entry condition or its copy updates the presentation contract and the fixture tests that assert it.
 - A factory picker or a timeline change notification is a design change: it reopens this read contract before any code lands.
 
