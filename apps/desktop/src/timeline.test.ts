@@ -292,8 +292,22 @@ describe("timelineModel", () => {
     ]);
   });
 
-  it("keeps a reply full and plain, including its line breaks, under the document's language", () => {
+  it("splits a reply into the Hub's English frame and the archive text it quotes", () => {
     const summary = 'foreman reply: "first line\nsecond line"';
+    const model = timelineModel(shown([record(1, "reply", summary)]), UTC);
+    const parts = model.rows[0]!.parts;
+    expect(parts).toEqual([
+      { text: 'foreman reply: "', presentation: "text", lang: "en" },
+      // Line breaks and all: the quoted archive text inherits the document's language.
+      { text: "first line\nsecond line", presentation: "text" },
+      { text: '"', presentation: "text", lang: "en" },
+    ]);
+    // The split is presentational only: the parts rejoin to the stored summary byte for byte.
+    expect(parts.map((part) => part.text).join("")).toBe(summary);
+  });
+
+  it("keeps a reply row outside the Hub's frame whole and untagged", () => {
+    const summary = "cell says hi";
     const model = timelineModel(shown([record(1, "reply", summary)]), UTC);
     expect(model.rows[0]!.parts).toEqual([{ text: summary, presentation: "text" }]);
   });
@@ -309,7 +323,11 @@ describe("timelineModel", () => {
       datetime: added.occurred_at,
       time: time.accessible,
       timeLang: time.lang,
-      parts: [{ text: 'foreman reply: "on it"', presentation: "text" }],
+      parts: [
+        { text: 'foreman reply: "', presentation: "text", lang: "en" },
+        { text: "on it", presentation: "text" },
+        { text: '"', presentation: "text", lang: "en" },
+      ],
     });
     expect(announcement!.time).toMatch(/2026/);
   });
@@ -335,9 +353,11 @@ describe("timelineModel", () => {
     expect(eventAnnouncement!.time).not.toContain("cell.ready");
     expect(eventAnnouncement!.time).not.toContain("episode opened");
 
-    // The reply quotes the archive, so it keeps the document's language; only its time is tagged.
+    // The reply's frame is the Hub's English copy; the archive quote keeps the document's language.
     expect(replyAnnouncement!.parts).toEqual([
-      { text: 'foreman reply: "收到"', presentation: "text" },
+      { text: 'foreman reply: "', presentation: "text", lang: "en" },
+      { text: "收到", presentation: "text" },
+      { text: '"', presentation: "text", lang: "en" },
     ]);
     expect(replyAnnouncement!.timeLang).toBe(timeLang);
   });
@@ -351,7 +371,9 @@ describe("timelineModel", () => {
       { text: " — 第一车间", presentation: "text" },
     ]);
     expect(model.rows[0]!.parts).toEqual([
-      { text: 'foreman reply: "第一行\n第二行"', presentation: "text" },
+      { text: 'foreman reply: "', presentation: "text", lang: "en" },
+      { text: "第一行\n第二行", presentation: "text" },
+      { text: '"', presentation: "text", lang: "en" },
     ]);
     expect(model.rows[0]!.timeLang).toBe(new Intl.DateTimeFormat("zh-CN").resolvedOptions().locale);
   });
@@ -398,7 +420,9 @@ describe("timelineModel", () => {
     expect(model.rows).toHaveLength(2);
     // The sanitized reply reaches the rendered model whole; the sentinel does not.
     expect(model.rows[1]!.parts).toEqual([
-      { text: `foreman reply: "${sanitizedReply}"`, presentation: "text" },
+      { text: 'foreman reply: "', presentation: "text", lang: "en" },
+      { text: sanitizedReply, presentation: "text" },
+      { text: '"', presentation: "text", lang: "en" },
     ]);
     const surfaces = JSON.stringify([view, model]);
     expect(surfaces).toContain(sanitizedReply);

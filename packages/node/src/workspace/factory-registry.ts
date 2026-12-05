@@ -1,15 +1,18 @@
 import type { Factory, FactoryId, FactoryRunState } from "../domain/index.ts";
 import type { LeaseDb } from "./lease.ts";
 
-/** `openLeaseDb` creates it, so a Hub that never registered a factory reads an empty registry. */
-export const FACTORY_REGISTRY_SCHEMA = `
-CREATE TABLE IF NOT EXISTS factories (
+/** Shared by the table's own DDL and the pre-`seq` upgrade, so the two shapes cannot drift. */
+const COLUMN_DDL = `
   seq          INTEGER PRIMARY KEY AUTOINCREMENT,
   factory_id   TEXT NOT NULL UNIQUE,
   name         TEXT NOT NULL,
   charter_path TEXT,
   run_state    TEXT NOT NULL CHECK (run_state IN ('running', 'sleeping'))
-);
+`;
+
+/** `openLeaseDb` creates it, so a Hub that never registered a factory reads an empty registry. */
+export const FACTORY_REGISTRY_SCHEMA = `
+CREATE TABLE IF NOT EXISTS factories (${COLUMN_DDL});
 `;
 
 /** `node:sqlite` returns untyped rows; this shape is fixed by this module's own SQL. */
@@ -21,6 +24,34 @@ interface FactoryRow {
 }
 
 const COLUMNS = "factory_id, name, charter_path, run_state";
+
+/**
+ * A registry written before `seq` keyed rows by `factory_id` alone, so its order was the physical
+ * row order. Rebuilding keeps the rows in that order and renumbers them; a current registry is
+ * already the current shape and is left untouched.
+ */
+export function migrateFactoryRegistry(db: LeaseDb): void {
+  const columns = db.connection
+    .prepare("SELECT name FROM pragma_table_info('factories')")
+    .all() as unknown as { readonly name: string }[];
+  if (columns.length === 0 || columns.some((column) => column.name === "seq")) return;
+
+  const connection = db.connection;
+  connection.exec("BEGIN IMMEDIATE");
+  try {
+    connection.exec(`
+      CREATE TABLE factories_upgraded (${COLUMN_DDL});
+      INSERT INTO factories_upgraded (${COLUMNS})
+        SELECT ${COLUMNS} FROM factories ORDER BY rowid;
+      DROP TABLE factories;
+      ALTER TABLE factories_upgraded RENAME TO factories;
+    `);
+    connection.exec("COMMIT");
+  } catch (cause) {
+    connection.exec("ROLLBACK");
+    throw cause;
+  }
+}
 
 /**
  * Creation order is the order the Hub published them in; the view's single factory comes first.

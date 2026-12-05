@@ -3,7 +3,7 @@ import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { err, ok, type CellId, type FactoryId, type Result } from "../domain/index.ts";
-import { FACTORY_REGISTRY_SCHEMA } from "./factory-registry.ts";
+import { FACTORY_REGISTRY_SCHEMA, migrateFactoryRegistry } from "./factory-registry.ts";
 import { FOREMAN_ARCHIVE_SCHEMA } from "./foreman-archive.ts";
 
 /** Opaque handle over the `hub-state.sqlite` file; the Hub is its only writer. */
@@ -142,9 +142,12 @@ export function openLeaseDb(stateDir: string): LeaseDb {
   connection.exec("PRAGMA journal_mode = WAL");
   connection.exec(`PRAGMA busy_timeout = ${BUSY_TIMEOUT_MS}`);
   connection.exec(SCHEMA);
+  const db: LeaseDb = { path, connection, close: () => connection.close() };
   connection.exec(FACTORY_REGISTRY_SCHEMA);
+  // After the create: a registry that predates `seq` exists already, so the create was a no-op.
+  migrateFactoryRegistry(db);
   connection.exec(FOREMAN_ARCHIVE_SCHEMA);
-  return { path, connection, close: () => connection.close() };
+  return db;
 }
 
 function toRecord(row: LeaseRow): LeaseRecord {

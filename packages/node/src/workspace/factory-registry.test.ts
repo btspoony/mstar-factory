@@ -1,6 +1,7 @@
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, it } from "vitest";
 import { factoryId, type Factory } from "../domain/index.js";
 import { readFactories, writeFactory } from "./factory-registry.js";
@@ -19,6 +20,29 @@ function open(dir: string): LeaseDb {
   const db = openLeaseDb(dir);
   openDbs.push(db);
   return db;
+}
+
+/** The registry as a released build wrote it: `factory_id` keyed, and no creation order column. */
+const LEGACY_SCHEMA = `
+CREATE TABLE factories (
+  factory_id   TEXT PRIMARY KEY,
+  name         TEXT NOT NULL,
+  charter_path TEXT,
+  run_state    TEXT NOT NULL CHECK (run_state IN ('running', 'sleeping'))
+);
+`;
+
+function writeLegacyRegistry(
+  dir: string,
+  rows: readonly (readonly [string, string, string | null, "running" | "sleeping"])[],
+): void {
+  const connection = new DatabaseSync(join(dir, "hub-state.sqlite"));
+  connection.exec(LEGACY_SCHEMA);
+  const insert = connection.prepare(
+    "INSERT INTO factories (factory_id, name, charter_path, run_state) VALUES (?, ?, ?, ?)",
+  );
+  for (const [id, name, charterPath, runState] of rows) insert.run(id, name, charterPath, runState);
+  connection.close();
 }
 
 afterEach(async () => {
@@ -46,6 +70,36 @@ describe("factory registry", () => {
 
     expect(readFactories(restarted)).toEqual([
       { id: "factory-1", name: "Cell One", charterPath: "/charters/cell-one.md", runState: "running" },
+    ]);
+  });
+
+  it("upgrades a registry that predates seq, keeping every factory in its written order", async () => {
+    const dir = await newStateDir();
+    // Insertion order differs from `factory_id` order, so only a row-order copy can reproduce it.
+    writeLegacyRegistry(dir, [
+      ["factory-z", "Cell Zulu", null, "sleeping"],
+      ["factory-a", "Cell Alpha", "/charters/alpha.md", "running"],
+    ]);
+
+    const upgraded = open(dir);
+    expect(readFactories(upgraded)).toEqual([
+      { id: "factory-z", name: "Cell Zulu", charterPath: null, runState: "sleeping" },
+      { id: "factory-a", name: "Cell Alpha", charterPath: "/charters/alpha.md", runState: "running" },
+    ]);
+    // The upgraded table carries the current key: later factories take their place after these.
+    writeFactory(upgraded, factory({ id: factoryId("factory-0"), name: "Cell Zero" }));
+    expect(readFactories(upgraded).map((entry) => entry.id)).toEqual([
+      "factory-z",
+      "factory-a",
+      "factory-0",
+    ]);
+    upgraded.close();
+
+    // A second open finds the current shape and changes nothing.
+    expect(readFactories(open(dir)).map((entry) => entry.id)).toEqual([
+      "factory-z",
+      "factory-a",
+      "factory-0",
     ]);
   });
 
