@@ -4,6 +4,23 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>mstar-factory</title>
+    <style>
+      .sr-only {
+        position: absolute;
+        width: 1px;
+        height: 1px;
+        padding: 0;
+        margin: -1px;
+        overflow: hidden;
+        clip: rect(0, 0, 0, 0);
+        white-space: nowrap;
+        border: 0;
+      }
+      #foreman-timeline-records li {
+        white-space: pre-wrap;
+        overflow-wrap: anywhere;
+      }
+    </style>
   </head>
   <body>
     <main id="app">
@@ -27,6 +44,12 @@
         <p id="signin-authorize-url" hidden></p>
         <button id="signin-primary" type="button">Sign in</button>
         <button id="signin-cancel" type="button" hidden>Cancel</button>
+      </section>
+      <section id="foreman-timeline" aria-labelledby="foreman-timeline-heading" aria-busy="true">
+        <h2 id="foreman-timeline-heading"><span lang="en">Foreman timeline</span></h2>
+        <p id="foreman-timeline-status" lang="en" role="status" aria-live="polite" aria-atomic="true">Loading Foreman timeline…</p>
+        <ol id="foreman-timeline-records"></ol>
+        <div id="foreman-timeline-additions" class="sr-only" role="status" aria-live="polite"></div>
       </section>
     </main>
     <script type="module" src="/src/main.ts"></script>

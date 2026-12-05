@@ -310,7 +310,11 @@ export function appendEpisodeTransition(
 
 export function replayProjection(
   db: LeaseDb,
-  input: { readonly factoryId: FactoryId; readonly identityVersion: number },
+  input: {
+    readonly factoryId: FactoryId;
+    readonly identityVersion: number;
+    readonly throughSequence: number;
+  },
 ): Result<ReplayProjection> {
   const identity = db.connection
     .prepare(
@@ -328,9 +332,9 @@ export function replayProjection(
 
   const rows = db.connection
     .prepare(
-      `SELECT ${COLUMNS} FROM foreman_archive WHERE factory_id = ? AND sequence > ? ORDER BY sequence`,
+      `SELECT ${COLUMNS} FROM foreman_archive WHERE factory_id = ? AND sequence > ? AND sequence <= ? ORDER BY sequence`,
     )
-    .all(input.factoryId, identity.archive_after) as unknown as ArchiveRow[];
+    .all(input.factoryId, identity.archive_after, input.throughSequence) as unknown as ArchiveRow[];
 
   return ok({
     identity: {

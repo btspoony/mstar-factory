@@ -24,6 +24,8 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(15);
 /// The sign-in routes answer before the Hub asserts or spawns, so 5 s bounds
 /// every one of them.
 pub const SIGNIN_TIMEOUT: Duration = Duration::from_secs(5);
+/// Bound like the sign-in reads: one SQLite projection behind a loopback GET.
+const TIMELINE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// An unanswered WebSocket upgrade is dropped after this: a stalled handshake must
 /// surface as `hub.disconnected` instead of leaving the page pending forever.
@@ -262,6 +264,20 @@ pub async fn get_signin(token: Option<&str>) -> Result<(u16, String), ShellError
     get(ORIGIN, "/signin", SIGNIN_TIMEOUT, token).await
 }
 
+/// `server.ts` `GET /foreman/timeline`: the console's one-factory read projection.
+pub async fn get_foreman_timeline(token: Option<&str>) -> Result<(u16, String), ShellError> {
+    get_foreman_timeline_from(ORIGIN, token).await
+}
+
+/// The request the wrapper sends, against a caller-named origin so a loopback
+/// fixture can record it.
+async fn get_foreman_timeline_from(
+    origin: &str,
+    token: Option<&str>,
+) -> Result<(u16, String), ShellError> {
+    get(origin, "/foreman/timeline", TIMELINE_TIMEOUT, token).await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -320,13 +336,20 @@ mod tests {
             let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
             let mut received = Vec::new();
             let mut buffer = [0u8; 1024];
+            let mut headers_done = false;
             loop {
                 match stream.read(&mut buffer) {
                     Ok(0) | Err(_) => break,
                     Ok(read) => {
                         received.extend_from_slice(&buffer[..read]);
-                        if received.windows(4).any(|window| window == b"\r\n\r\n") {
-                            break;
+                        if !headers_done && received.windows(4).any(|window| window == b"\r\n\r\n")
+                        {
+                            headers_done = true;
+                            // Keep reading briefly: a body byte sent after the
+                            // header terminator must still land in the recorded
+                            // request instead of racing the response.
+                            let _ =
+                                stream.set_read_timeout(Some(Duration::from_millis(200)));
                         }
                     }
                 }
@@ -694,6 +717,25 @@ mod tests {
         .await;
         assert_eq!(frames.len(), 1);
         assert_eq!(frames[0].event["type"], "hub.disconnected");
+    }
+
+    /// Plan 20's read is exactly one GET with the bearer and no body: the
+    /// production wrapper runs against the fixture, whose recorded request —
+    /// kept reading past the header terminator — fails on anything more.
+    #[tokio::test]
+    async fn get_foreman_timeline_sends_one_get_with_the_bearer() {
+        let fixture = serve_once("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+        let (status, _) = get_foreman_timeline_from(&fixture.url, Some("dummy")).await.unwrap();
+        assert_eq!(status, 200);
+        let request = String::from_utf8_lossy(&fixture.request()).to_string();
+        assert!(request.starts_with("GET /foreman/timeline "), "one GET on the route: {request:?}");
+        // hyper lowercases header names on the wire.
+        assert!(
+            request.to_ascii_lowercase().contains("authorization: bearer dummy"),
+            "the bearer rides the one loopback hop"
+        );
+        // Nothing else: the request ends at the header terminator — no body bytes.
+        assert!(request.ends_with("\r\n\r\n"), "the read carries no body: {request:?}");
     }
 
     /// A consumer that is gone ends the relay at once: no `hub.disconnected`

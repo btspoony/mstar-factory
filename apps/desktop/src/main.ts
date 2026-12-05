@@ -8,7 +8,9 @@ import {
   type ProbePanel,
   type ProbeRow,
   type ShellError,
+  type TimelineOutcome,
 } from "./status.ts";
+import { timelineModel, timelineView, type TimelineTextPart, type TimelineView } from "./timeline.ts";
 import {
   canRetry,
   createSigninCard,
@@ -29,6 +31,11 @@ const signinHintLine = document.querySelector<HTMLElement>("#signin-hint")!;
 const signinUrlLine = document.querySelector<HTMLElement>("#signin-authorize-url")!;
 const signinPrimaryButton = document.querySelector<HTMLButtonElement>("#signin-primary")!;
 const signinCancelButton = document.querySelector<HTMLButtonElement>("#signin-cancel")!;
+const timelineSection = document.querySelector<HTMLElement>("#foreman-timeline")!;
+const timelineHeading = document.querySelector<HTMLElement>("#foreman-timeline-heading")!;
+const timelineStatusLine = document.querySelector<HTMLElement>("#foreman-timeline-status")!;
+const timelineRecords = document.querySelector<HTMLOListElement>("#foreman-timeline-records")!;
+const timelineAdditions = document.querySelector<HTMLElement>("#foreman-timeline-additions")!;
 
 let rows: ProbeRow[] = [];
 
@@ -86,6 +93,69 @@ function showShellError(origin: HintError["origin"]) {
 
 const showActionError = showShellError("action");
 
+let timeline: TimelineView = {
+  state: "loading",
+  busy: true,
+  factoryName: null,
+  records: [],
+  appended: [],
+};
+// The static document already shows the initial model, so the first paint key
+// is that model's and an unchanged model repaints nothing.
+let lastTimelinePaint = JSON.stringify(timelineModel(timeline));
+
+/** A row, heading or announcement part: the arrow is visual only, assistive copy is visually hidden. */
+function partNode(part: TimelineTextPart): Node {
+  if (part.presentation === "text" && part.lang === undefined) return document.createTextNode(part.text);
+  const span = document.createElement("span");
+  if (part.lang !== undefined) span.lang = part.lang;
+  if (part.presentation === "decorative") span.setAttribute("aria-hidden", "true");
+  else if (part.presentation === "assistive") span.className = "sr-only";
+  span.textContent = part.text;
+  return span;
+}
+
+function renderTimeline(outcome: TimelineOutcome | undefined): void {
+  timeline = timelineView(timeline, outcome);
+  const model = timelineModel(timeline);
+  const paint = JSON.stringify(model);
+  if (paint === lastTimelinePaint) return;
+  lastTimelinePaint = paint;
+  timelineHeading.replaceChildren(...model.headingParts.map(partNode));
+  timelineStatusLine.textContent = model.status ?? "";
+  timelineSection.setAttribute("aria-busy", model.busy ? "true" : "false");
+  timelineRecords.replaceChildren(
+    ...model.rows.map((row) => {
+      const li = document.createElement("li");
+      const time = document.createElement("time");
+      time.lang = row.timeLang;
+      time.dateTime = row.datetime;
+      const visibleTime = document.createElement("span");
+      visibleTime.setAttribute("aria-hidden", "true");
+      visibleTime.textContent = row.visibleTime;
+      const accessibleTime = document.createElement("span");
+      accessibleTime.className = "sr-only";
+      accessibleTime.textContent = row.accessibleTime;
+      time.append(visibleTime, accessibleTime);
+      li.append(time, " ", ...row.parts.map(partNode));
+      return li;
+    }),
+  );
+  timelineAdditions.replaceChildren(
+    ...model.announcements.map((announcement) => {
+      const span = document.createElement("span");
+      span.className = "sr-only";
+      const time = document.createElement("time");
+      time.lang = announcement.timeLang;
+      time.dateTime = announcement.datetime;
+      time.textContent = announcement.time;
+      // The region inherits the document's language; the time and each English part carry theirs.
+      span.append(time, ", ", ...announcement.parts.map(partNode));
+      return span;
+    }),
+  );
+}
+
 signinPrimaryButton.addEventListener("click", () => {
   // An explicit action clears the previous error; the result replaces it.
   shellError = null;
@@ -124,6 +194,7 @@ const flow = createRefreshFlow({
       renderSignin(card.state());
     }
   },
+  showTimeline: renderTimeline,
 });
 
 onLeave(window, () => void flow.dispose());

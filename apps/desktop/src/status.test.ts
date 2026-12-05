@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 
-import type { ProbeReport } from "@mstar-factory/hub";
+import type { ProbeReport, TimelineSnapshot } from "@mstar-factory/hub";
 
 import {
   createRefreshFlow,
@@ -17,7 +17,9 @@ import {
   type ProbeRow,
   type RefreshFlow,
   type ShellError,
+  type TimelineOutcome,
 } from "./status.ts";
+import { timelineView, type TimelineView } from "./timeline.ts";
 
 const shellError = (code: string, message: string): ShellError => ({ code, message });
 
@@ -205,6 +207,8 @@ describe("createRefreshFlow", () => {
     readonly unsubscribed: number[];
     /** The epoch every subscribe invoke carried. */
     readonly epochs: number[];
+    /** Every invoke the flow issued, with the arguments it carried. */
+    readonly invokes: Array<{ readonly command: string; readonly args: unknown }>;
     readonly statuses: Array<{
       configured: boolean;
       ping: PingOutcome;
@@ -241,12 +245,30 @@ describe("createRefreshFlow", () => {
     readonly docEpoch?: number | null;
     /** Sign-in reconciliation hook; recorded by the tests that pass it. */
     readonly reconcile?: (generation: number) => Promise<void>;
+    /** Timeline read hook; recorded by the tests that pass it. */
+    readonly showTimeline?: (outcome: TimelineOutcome | undefined) => void;
+    readonly timelineGate?: Promise<void>;
+    readonly timelineError?: ShellError;
+    /** Per-call timeline answer; the gate above still applies to every read. */
+    readonly timeline?: () => Promise<TimelineSnapshot>;
   }
 
   const report = (): ProbeReport => ({
     ok: true,
     probes: [{ id: "node", status: "pass", version: "1.0.0", found: true, required: "1.0.0" }],
   });
+
+  const timelineSnapshot: TimelineSnapshot = {
+    factoryName: "factory-1",
+    records: [
+      {
+        sequence: 1,
+        occurred_at: "2026-12-05T09:41:00Z",
+        kind: "event",
+        summary: "cell.ready → episode opened",
+      },
+    ],
+  };
 
   // One controlled promise: a test decides when the probe answers.
   function deferred<T>() {
@@ -294,6 +316,7 @@ describe("createRefreshFlow", () => {
     // The webview's current document epoch, which `begin` compares against.
     let epoch = options.epoch ?? 1;
     const epochs: number[] = [];
+    const invokes: Array<{ command: string; args: unknown }> = [];
     const commands: string[] = [];
     const panels: ProbePanel[] = [];
     const unsubscribed: number[] = [];
@@ -314,6 +337,7 @@ describe("createRefreshFlow", () => {
     const flow = createRefreshFlow({
       invoke: async (command, args) => {
         commands.push(command);
+        invokes.push({ command, args });
         reached(command);
         switch (command) {
           case "read_hub_token":
@@ -326,6 +350,10 @@ describe("createRefreshFlow", () => {
             return { origin: "127.0.0.1:4270", latencyMs: 1 };
           case "probe_env":
             return (options.probe ?? (async () => report()))();
+          case "read_foreman_timeline":
+            await options.timelineGate;
+            if (options.timelineError !== undefined) throw options.timelineError;
+            return (options.timeline ?? (async () => timelineSnapshot))();
           case "subscribe_hub_events": {
             const carrying = (args as { epoch: number }).epoch;
             epochs.push(carrying);
@@ -373,10 +401,12 @@ describe("createRefreshFlow", () => {
       },
       rows: () => [],
       ...(options.reconcile !== undefined ? { reconcile: options.reconcile } : {}),
+      ...(options.showTimeline !== undefined ? { showTimeline: options.showTimeline } : {}),
     });
     return {
       flow,
       commands,
+      invokes,
       panels,
       unsubscribed,
       epochs,
@@ -930,5 +960,164 @@ describe("createRefreshFlow", () => {
     const h = harness({ pingError: shellError("HUB_UNREACHABLE", "Hub unreachable: refused") });
     await h.flow.refresh();
     expect(h.subscribeCount()).toBe(0);
+  });
+
+  it("reads the timeline once per refresh, after the restore and before the probe", async () => {
+    const restored: string[][] = [];
+    const h = harness({
+      reconcile: async () => {
+        restored.push([...h.commands]);
+      },
+      showTimeline: () => {},
+    });
+    await h.flow.refresh();
+    expect(restored, "the restore ran before the timeline read").toEqual([
+      ["read_hub_token", "ping_hub", "subscribe_hub_events"],
+    ]);
+    expect(h.commands).toEqual([
+      "read_hub_token",
+      "ping_hub",
+      "subscribe_hub_events",
+      "read_foreman_timeline",
+      "probe_env",
+    ]);
+    expect(h.commands.filter((each) => each === "read_foreman_timeline")).toHaveLength(1);
+  });
+
+  it("reports the pending timeline read and then its snapshot", async () => {
+    const gate = deferred<void>();
+    const outcomes: Array<TimelineOutcome | undefined> = [];
+    const h = harness({
+      timelineGate: gate.promise,
+      showTimeline: (outcome) => outcomes.push(outcome),
+    });
+    const running = h.flow.refresh();
+    await h.whenCommand("read_foreman_timeline");
+    expect(outcomes, "the pending read is reported first").toEqual([undefined]);
+    gate.resolve();
+    await running;
+    expect(outcomes).toEqual([undefined, { ok: true, snapshot: timelineSnapshot }]);
+  });
+
+  it("reports a rejected timeline read as a failed outcome instead of throwing", async () => {
+    const outcomes: Array<TimelineOutcome | undefined> = [];
+    const refusal = shellError("TIMELINE_UNAVAILABLE", "the Hub refused the read");
+    const h = harness({
+      timelineError: refusal,
+      showTimeline: (outcome) => outcomes.push(outcome),
+    });
+    await h.flow.refresh();
+    expect(outcomes).toEqual([undefined, { ok: false, error: refusal }]);
+    expect(h.commands, "a failed read still probes the environment").toContain("probe_env");
+  });
+
+  it("reads the timeline without waiting for a live subscription", async () => {
+    const outcomes: Array<TimelineOutcome | undefined> = [];
+    const h = harness({
+      subscribeError: shellError("HUB_UNREACHABLE", "the upgrade was refused"),
+      showTimeline: (outcome) => outcomes.push(outcome),
+    });
+    await h.flow.refresh();
+    expect(h.state().live, "no stream attached").toBeNull();
+    expect(h.commands).toContain("read_foreman_timeline");
+    expect(outcomes.at(-1)).toEqual({ ok: true, snapshot: timelineSnapshot });
+  });
+
+  it("paints no timeline after a teardown during the read", async () => {
+    const gate = deferred<void>();
+    const outcomes: Array<TimelineOutcome | undefined> = [];
+    const h = harness({
+      timelineGate: gate.promise,
+      showTimeline: (outcome) => outcomes.push(outcome),
+    });
+    const running = h.flow.refresh();
+    await h.whenCommand("read_foreman_timeline");
+
+    const disposed = h.dispose();
+    gate.resolve();
+    await Promise.all([running, disposed]);
+    expect(outcomes, "only the pending report painted").toEqual([undefined]);
+    expect(h.commands, "the navigation stops the probe").not.toContain("probe_env");
+  });
+
+  it("publishes only the latest timeline read when refreshes overlap", async () => {
+    const snapshotA: TimelineSnapshot = { ...timelineSnapshot, factoryName: "factory-a" };
+    const snapshotB: TimelineSnapshot = {
+      factoryName: "factory-b",
+      records: [
+        ...timelineSnapshot.records,
+        {
+          sequence: 2,
+          occurred_at: "2026-12-05T09:42:00Z",
+          kind: "reply",
+          summary: 'foreman reply: "on it"',
+        },
+      ],
+    };
+    // What the webview holds: the published outcomes replayed through the real view.
+    const settle = (outcomes: readonly (TimelineOutcome | undefined)[]): TimelineView => {
+      let view: TimelineView = {
+        state: "loading",
+        busy: true,
+        factoryName: null,
+        records: [],
+        appended: [],
+      };
+      for (const outcome of outcomes) view = timelineView(view, outcome);
+      return view;
+    };
+
+    // The older read settles after the newer one published, by resolve and by reject.
+    for (const olderFails of [false, true]) {
+      const gates = [deferred<void>(), deferred<void>()];
+      const outcomes: Array<TimelineOutcome | undefined> = [];
+      let reads = 0;
+      const h = harness({
+        timeline: async () => {
+          const index = reads++;
+          await gates[index]!.promise;
+          if (index === 0 && olderFails) throw shellError("TIMELINE_UNAVAILABLE", "late refusal");
+          return index === 0 ? snapshotA : snapshotB;
+        },
+        showTimeline: (outcome) => outcomes.push(outcome),
+      });
+      const older = h.flow.refresh();
+      await h.whenCommand("read_foreman_timeline");
+      const newer = h.flow.refresh();
+      await h.whenCommand("read_foreman_timeline");
+
+      gates[1]!.resolve();
+      await newer;
+      expect(outcomes.at(-1), `older reads: ${olderFails}`).toEqual({
+        ok: true,
+        snapshot: snapshotB,
+      });
+      gates[0]!.resolve();
+      await older;
+
+      // The older settlement never reaches the view: B and its settled busy stay.
+      expect(outcomes.filter((outcome) => outcome !== undefined)).toEqual([
+        { ok: true, snapshot: snapshotB },
+      ]);
+      const view = settle(outcomes);
+      expect(view.busy).toBe(false);
+      expect(view.factoryName).toBe("factory-b");
+      expect(view.records).toEqual(snapshotB.records);
+    }
+  });
+
+  it("sends the timeline command no arguments and nothing back", async () => {
+    const h = harness({ showTimeline: () => {} });
+    await h.flow.refresh();
+
+    const reads = h.invokes.filter((each) => each.command === "read_foreman_timeline");
+    expect(reads).toHaveLength(1);
+    expect(reads[0]!.args, "the read takes no arguments").toBeUndefined();
+    // No invoke in the flow — subscribe, unsubscribe, probes included — ever
+    // carries a timeline record back toward the shell.
+    for (const invoke of h.invokes) {
+      expect(JSON.stringify(invoke.args ?? null), invoke.command).not.toContain('"sequence"');
+      expect(JSON.stringify(invoke.args ?? null), invoke.command).not.toContain('"occurred_at"');
+    }
   });
 });

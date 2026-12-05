@@ -8,6 +8,9 @@ import { assertDsh, redactReport, type DshTarget, type GuardReport, type GuardVi
 import { ensureInstalled, type InstallResult } from "./dsh/installer.ts";
 import { ManagedHomeError, openManagedHome, resolveManagedHome, type ManagedHome } from "./dsh/managed-home.ts";
 import { redact } from "./dsh/redact.ts";
+import { createRunner } from "./dsh/runner.ts";
+import { PROFILE_PATCHES } from "./dsh/snapshot.ts";
+import { createForemanEpisodeService, type ForemanEpisodeService } from "./foreman-episode.ts";
 import { startServer, type ServerHandle } from "./server.ts";
 import { createSigninService, platformOpenUrl, type SigninRuntime, type SigninService } from "./signin.ts";
 import { ensureStateDir, resolveStateDir } from "./state-dir.ts";
@@ -50,6 +53,21 @@ async function closeQuietly(server: Pick<ServerHandle, "close">): Promise<void> 
 /** One shutdown per server: a later caller joins it, and `force` upgrades it in place. */
 const shutdowns = new WeakMap<object, Promise<boolean>>();
 
+/**
+ * The episode service each started server owns: `stop()` must stop it before the lease handle it
+ * writes through closes, including on the forced and escalated paths.
+ */
+const episodeOwners = new WeakMap<object, ForemanEpisodeService>();
+
+/** A failed stop is residual, never the error the caller reports or a reason to skip the lease close. */
+async function stopEpisodes(service: ForemanEpisodeService | undefined): Promise<void> {
+  try {
+    await service?.stop();
+  } catch (cause) {
+    console.error(`hub: episode stop failed: ${reason(cause)}`);
+  }
+}
+
 async function runShutdown(
   server: Pick<ServerHandle, "close">,
   db: Pick<LeaseDb, "close">,
@@ -63,6 +81,9 @@ async function runShutdown(
     );
     return false;
   }
+  // The listener is closed, so no landing can queue another wake: the episode service refuses what
+  // it still holds and waits for its child before the lease handle closes.
+  await stopEpisodes(episodeOwners.get(server));
   // Stopping deletes no on-disk cell: the listener and the lease handle close, nothing else.
   db.close();
   return true;
@@ -152,6 +173,8 @@ export interface RunningHub {
   readonly port: number;
   /** Absent under `pnpm dev`: without a managed runtime every sign-in command is unavailable. */
   readonly signin?: SigninService;
+  /** Absent under `pnpm dev`: without a managed runtime a landing wakes no episode. */
+  readonly episodes?: ForemanEpisodeService;
 }
 
 /** One named startup cancellation: the reason never carries a path or a value from the step. */
@@ -174,6 +197,8 @@ export interface ListenerSeams {
   readonly runtime?: SigninRuntime;
   /** Test seam for the service `runtime` builds; production is `createSigninService`. */
   readonly createSignin?: (runtime: SigninRuntime) => SigninService;
+  /** Test seam for the service `runtime` builds; production is `productionEpisodes`. */
+  readonly createEpisodes?: (runtime: SigninRuntime, db: LeaseDb) => ForemanEpisodeService | undefined;
 }
 
 /** Production service: the platform opener and the summary bus event, built from the runtime. */
@@ -183,6 +208,44 @@ function productionSignin(runtime: SigninRuntime, bus: Bus): SigninService {
     openUrl: platformOpenUrl,
     emit: (attempt) => bus.emit({ type: "signin.attempt", ...attempt }),
   });
+}
+
+/**
+ * Production service: one runner inside the managed home the runtime was handed over with. The
+ * runtime carries the approved identity and never a `ManagedHome`, so the home is re-opened from it:
+ * `openManagedHome` proves the same device/inode through the held descriptor and requires the Hub's
+ * ownership marker, and it releases a descriptor it opened on a path that then fails. A home that no
+ * longer matches refuses with its own `DSH_HOME_*` error, which fails the Hub start rather than
+ * degrading it to an episode-less Hub. The descriptor behind a built service is released by its
+ * `stop()`, so it lives exactly as long as the service.
+ */
+function productionEpisodes(runtime: SigninRuntime, db: LeaseDb): ForemanEpisodeService | undefined {
+  const headlessPatch = PROFILE_PATCHES.headless;
+  // A null patch names no overlay: the start behaves as when no runtime is handed over, and `null`
+  // never reaches argv.
+  if (headlessPatch === null) return undefined;
+  const headlessArgs: readonly string[] = ["--profile", "headless", "--patch", headlessPatch, "--json", "-"];
+  const home = openManagedHome({
+    ok: true,
+    path: runtime.dshHome.path,
+    identity: runtime.dshHome,
+    ownership: "marked",
+  });
+  const service = createForemanEpisodeService({
+    db,
+    runner: createRunner({ home, executable: runtime.executable }),
+    headlessArgs,
+  });
+  return {
+    wake: (input) => service.wake(input),
+    stop: async () => {
+      try {
+        await service.stop();
+      } finally {
+        home.close();
+      }
+    },
+  };
 }
 
 /**
@@ -220,14 +283,25 @@ export async function startListener(
   // Built before the listener so the routes receive it; construction spawns nothing. A refusal
   // here leaves no listener, no token and no handle behind.
   let signin: SigninService | undefined;
+  let episodes: ForemanEpisodeService | undefined;
   try {
     signin =
       seams?.runtime === undefined
         ? undefined
         : (seams.createSignin ??
             ((runtime: SigninRuntime): SigninService => productionSignin(runtime, bus)))(seams.runtime);
+    episodes =
+      seams?.runtime === undefined
+        ? undefined
+        : (seams.createEpisodes ?? productionEpisodes)(seams.runtime, db);
   } catch (cause) {
     db.close();
+    // A built service pins its home descriptor; the refusal is why the caller never sees it.
+    try {
+      await signin?.stop(true);
+    } catch {
+      // The build error is the one the caller reports.
+    }
     throw cause;
   }
 
@@ -236,17 +310,20 @@ export async function startListener(
     server = await (seams?.startServer ?? startServer)({
       port,
       deps: {
-        store: createStore(),
+        store: createStore(db),
         bus,
         db,
         token,
         slotCap: 4,
         ttlMs: 60_000,
         ...(signin === undefined ? {} : { signin }),
+        ...(episodes === undefined ? {} : { episodes }),
       },
     });
   } catch (cause) {
     // A-25: an occupied port is a named startup error, never a silent move to another port.
+    // The episode service writes Archive rows through the lease db: it stops before that closes.
+    await stopEpisodes(episodes);
     db.close();
     // The built service pins the home descriptor; a start that never bound must release it. A stop
     // failure is secondary: the bind error stays the cause the caller reports.
@@ -260,6 +337,7 @@ export async function startListener(
   // The abort can land while the bind is in flight: close the listener before publishing a token.
   if (aborted(signal)) {
     await closeQuietly(server);
+    await stopEpisodes(episodes);
     db.close();
     throw cancel();
   }
@@ -270,13 +348,23 @@ export async function startListener(
     // The forced close also stops the acquired service before the lease closes.
     // A listening Hub whose token nobody can read is unreachable but alive; it stops instead.
     await closeQuietly(server);
+    await stopEpisodes(episodes);
     db.close();
     throw new Error(`HUB_TOKEN_UNWRITABLE: ${reason(cause)}`);
   }
 
+  // Registered before the ready line: every later shutdown stops it before the lease handle closes.
+  if (episodes !== undefined) episodeOwners.set(server, episodes);
   // The state directory is what an operator needs to find; the token is read from the file.
   console.log(`hub: listening on http://127.0.0.1:${server.port} (state ${state.dir})`);
-  return { server, db, token, port: server.port, ...(signin === undefined ? {} : { signin }) };
+  return {
+    server,
+    db,
+    token,
+    port: server.port,
+    ...(signin === undefined ? {} : { signin }),
+    ...(episodes === undefined ? {} : { episodes }),
+  };
 }
 
 /** The startup seams: every real call unless a test replaces it. */

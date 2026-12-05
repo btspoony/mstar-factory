@@ -9,12 +9,32 @@ import { PassThrough } from "node:stream";
 import { promisify } from "node:util";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { WebSocket } from "ws";
-import { cellId, factoryId, type Cell, type Factory } from "@mstar-factory/node";
+import {
+  appendArchiveEntry,
+  appendEpisodeTransition,
+  cellId,
+  claimWake,
+  factoryId,
+  listArchiveEntries,
+  type ArchiveKind,
+  type Cell,
+  type Factory,
+} from "@mstar-factory/node";
 import { acquireLease, listLeases, openLeaseDb, type LeaseDb } from "@mstar-factory/node/src/workspace/lease.js";
 import { worktreePathFor } from "@mstar-factory/node/src/workspace/worktree.js";
 import { createBus, type Bus, type BusEvent } from "./bus.js";
 import type { TreeChild, TreeExit, TreeOptions } from "./dsh/process.js";
+import type { RunRequest } from "./dsh/runner.js";
+import { CREDENTIAL_SHAPES } from "./dsh/redact.js";
 import type { ProbeReport } from "./env-probe.js";
+import {
+  createForemanEpisodeService,
+  EVENT_TEXT,
+  OUTCOME_SEALED,
+  type ForemanEpisodeService,
+  type WakeInput,
+  type WakeResult,
+} from "./foreman-episode.js";
 import { startServer, type HubDeps, type ServerHandle } from "./server.js";
 import { createSigninService, type SigninAttempt, type SigninRuntime, type SigninService } from "./signin.js";
 import { createStore } from "./store.js";
@@ -153,6 +173,20 @@ async function startHub(port = 0, db?: LeaseDb, extra: Partial<HubDeps> = {}): P
   const hub: Hub = { server, base: `http://127.0.0.1:${server.port}`, deps };
   started.push(hub);
   return hub;
+}
+
+/** An episode service stub: `wake` records the input, and `run` supplies a result a test can hold open. */
+function recordingEpisodes(
+  wakes: WakeInput[],
+  run: () => Promise<WakeResult> = () => Promise.resolve({ status: "duplicate" }),
+): ForemanEpisodeService {
+  return {
+    wake: (input) => {
+      wakes.push(input);
+      return run();
+    },
+    stop: () => Promise.resolve(),
+  };
 }
 
 async function send(
@@ -416,6 +450,25 @@ describe("hub server", () => {
     expect(status.body).toEqual({ factories: [factory], cells: [], pending: [] });
   });
 
+  it("redacts a credential-shaped factory name in /status and keeps its other fields", async () => {
+    const { base } = await startHub();
+    const sentinel = `sk-${"E".repeat(24)}`;
+    expect(CREDENTIAL_SHAPES.some((shape) => shape.test(sentinel))).toBe(true);
+    const created = await send(base, "POST", "/factories", { name: `factory ${sentinel}` });
+    expect(created.status).toBe(201);
+    const factory = aFactoryBody(created.body);
+
+    const status = await send(base, "GET", "/status");
+
+    expect(status.status).toBe(200);
+    expect(status.body).toEqual({
+      factories: [{ ...factory, name: "factory [redacted]" }],
+      cells: [],
+      pending: [],
+    });
+    expect(JSON.stringify(status.body)).not.toContain(sentinel);
+  });
+
   it("refuses a present-but-non-string charterPath with 400 CHARTER_INVALID", async () => {
     const { base } = await startHub();
 
@@ -442,6 +495,127 @@ describe("hub server", () => {
 
     const status = await send(base, "GET", "/status");
     expect(status.body).toEqual({ factories: [factory], cells: [cell], pending: [] });
+  });
+
+  it("wakes one cell.ready episode after a landing succeeds and leaves the 201 body unchanged", async () => {
+    const wakes: WakeInput[] = [];
+    // Held open: the landing must answer 201 without waiting for the episode to settle.
+    const held = new Promise<WakeResult>(() => undefined);
+    const { base } = await startHub(0, undefined, { episodes: recordingEpisodes(wakes, () => held) });
+    const repo = await newRepo();
+    const factory = await createFactory(base);
+
+    const created = await createCell(base, factory.id, { repo, charterText: "# charter\n" });
+
+    expect(created.status).toBe(201);
+    const cell = aCellBody(created.body);
+    expect(cell.state).toBe("READY");
+    expect(wakes).toEqual([{ factoryId: factory.id, cellId: cell.id, event: "cell.ready" }]);
+  });
+
+  it("does not wake when the landing fails", async () => {
+    const db = await newDb();
+    const wakes: WakeInput[] = [];
+    // The mount hold write fails, so no cell lands and the refusal answers instead of a 201.
+    const { base } = await startHub(0, dbFailingOn(db, "INSERT INTO mount_holds").db, {
+      episodes: recordingEpisodes(wakes),
+    });
+    const repo = await newRepo();
+    const factory = await createFactory(base);
+
+    const refused = await createCell(base, factory.id, { repo, charterText: "# charter\n" });
+
+    expect(refused.status).toBe(409);
+    expect(anErrorBody(refused.body).code).toBe("LANDING_FAILED");
+    expect(wakes).toEqual([]);
+  });
+
+  it("does not wake when no episode service is configured", async () => {
+    const { base, deps } = await startHub();
+    const repo = await newRepo();
+    const factory = await createFactory(base);
+
+    const created = await createCell(base, factory.id, { repo, charterText: "# charter\n" });
+
+    expect(deps.episodes).toBeUndefined();
+    expect(created.status).toBe(201);
+    expect(aCellBody(created.body).state).toBe("READY");
+  });
+
+  it("a synchronous throw from wake does not fail the landing", async () => {
+    let attempted = false;
+    const { base } = await startHub(0, undefined, {
+      episodes: {
+        wake: () => {
+          attempted = true;
+          throw new Error("WAKE_THREW");
+        },
+        stop: () => Promise.resolve(),
+      },
+    });
+    const repo = await newRepo();
+    const factory = await createFactory(base);
+
+    const created = await createCell(base, factory.id, { repo, charterText: "# charter\n" });
+
+    expect(attempted).toBe(true);
+    expect(created.status).toBe(201);
+    expect(aCellBody(created.body).state).toBe("READY");
+  });
+
+  it("an asynchronous rejection from wake is handled and leaves no unhandled rejection", async () => {
+    const unhandled: unknown[] = [];
+    const onUnhandled = (cause: unknown): void => {
+      unhandled.push(cause);
+    };
+    process.on("unhandledRejection", onUnhandled);
+    try {
+      const { base } = await startHub(0, undefined, {
+        episodes: {
+          wake: () => Promise.reject(new Error("WAKE_REJECTED")),
+          stop: () => Promise.resolve(),
+        },
+      });
+      const repo = await newRepo();
+      const factory = await createFactory(base);
+
+      const created = await createCell(base, factory.id, { repo, charterText: "# charter\n" });
+
+      expect(created.status).toBe(201);
+      expect(aCellBody(created.body).state).toBe("READY");
+      // An unhandled rejection is reported once the microtask queue drains; a macrotask turn sees it.
+      await new Promise((settle) => setImmediate(settle));
+      expect(unhandled).toEqual([]);
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+    }
+  });
+
+  it("a landing that finishes after the episode service stopped still answers 201 and starts no episode", async () => {
+    const db = await newDb();
+    const runs: RunRequest[] = [];
+    const episodes = createForemanEpisodeService({
+      db,
+      runner: {
+        run: (request) => {
+          runs.push(request);
+          return Promise.resolve({ ok: true, stdout: "", stderr: "" });
+        },
+      },
+      headlessArgs: ["--profile", "headless", "--json", "-"],
+    });
+    await episodes.stop();
+    const { base } = await startHub(0, db, { episodes });
+    const repo = await newRepo();
+    const factory = await createFactory(base);
+
+    const created = await createCell(base, factory.id, { repo, charterText: "# charter\n" });
+
+    expect(created.status).toBe(201);
+    expect(aCellBody(created.body).state).toBe("READY");
+    // No child, and no Archive row: the stopped service refuses before it spends the wake claim.
+    expect(runs).toEqual([]);
+    expect(listArchiveEntries(db, factoryId(factory.id))).toEqual([]);
   });
 
   it("takes the first free pool slice and skips one already leased", async () => {
@@ -2028,5 +2202,164 @@ describe("hub sign-in routes", () => {
     // The close is not "joined" while the tree may still run: the failure reaches the caller.
     await expect(hub.server.close()).rejects.toThrow(/^SIGNIN_TREE_UNRECLAIMED: attempt attempt-01 left a alive tree/);
     expect(calls).toBe(1);
+  });
+});
+
+describe("hub foreman timeline route", () => {
+  const AT = "2026-12-05T09:00:00.000Z";
+
+  function append(db: LeaseDb, factory: Factory, kind: ArchiveKind, text: string): void {
+    appendArchiveEntry(db, {
+      factoryId: factory.id,
+      wakeId: "wake-1",
+      attempt: 1,
+      kind,
+      occurredAt: AT,
+      text,
+    });
+  }
+
+  it("refuses GET /foreman/timeline without the bearer", async () => {
+    const { base } = await startHub();
+
+    const refused = await send(base, "GET", "/foreman/timeline", undefined, { token: null });
+
+    expect(refused.status).toBe(401);
+    expect(anErrorBody(refused.body)).toEqual({ code: "UNAUTHORIZED", details: {} });
+  });
+
+  it("refuses a foreign origin on GET /foreman/timeline even with the bearer", async () => {
+    const { base } = await startHub();
+
+    const refused = await send(base, "GET", "/foreman/timeline", undefined, { origin: "http://evil.example" });
+
+    expect(refused.status).toBe(403);
+    expect(anErrorBody(refused.body)).toEqual({ code: "ORIGIN_REFUSED", details: {} });
+  });
+
+  it("answers 404 NOT_FOUND for GET /foreman/timeline with no factory", async () => {
+    const { base } = await startHub();
+
+    const missing = await send(base, "GET", "/foreman/timeline");
+
+    expect(missing.status).toBe(404);
+    expect(anErrorBody(missing.body).code).toBe("NOT_FOUND");
+  });
+
+  it("answers the factory name and its records in ascending sequence order", async () => {
+    const { base, deps } = await startHub();
+    const factory = await createFactory(base);
+    append(deps.db, factory, "event", EVENT_TEXT);
+    append(deps.db, factory, "reply", "the cell is ready");
+    append(deps.db, factory, "outcome", OUTCOME_SEALED);
+
+    const read = await send(base, "GET", "/foreman/timeline");
+
+    expect(read.status).toBe(200);
+    expect(record(read.body)).toEqual({
+      factoryName: factory.name,
+      records: [
+        { sequence: 1, occurred_at: AT, kind: "event", summary: EVENT_TEXT },
+        { sequence: 2, occurred_at: AT, kind: "reply", summary: 'foreman reply: "the cell is ready"' },
+        { sequence: 3, occurred_at: AT, kind: "outcome", summary: OUTCOME_SEALED },
+      ],
+    });
+  });
+
+  it("answers an empty records array for a factory without rows", async () => {
+    const { base } = await startHub();
+    const factory = await createFactory(base);
+
+    const read = await send(base, "GET", "/foreman/timeline");
+
+    expect(read.status).toBe(200);
+    expect(record(read.body)).toEqual({ factoryName: factory.name, records: [] });
+  });
+
+  it("answers 503 TIMELINE_UNAVAILABLE over a malformed store, without the row text", async () => {
+    const { base, deps } = await startHub();
+    const factory = await createFactory(base);
+    const sentinel = `sk-${"a".repeat(20)}`;
+    expect(CREDENTIAL_SHAPES.some((shape) => shape.test(sentinel))).toBe(true);
+    append(deps.db, factory, "reply", `credential ${sentinel} leaked`);
+
+    const read = await send(base, "GET", "/foreman/timeline");
+
+    expect(read.status).toBe(503);
+    expect(anErrorBody(read.body)).toEqual({ code: "TIMELINE_UNAVAILABLE", details: { sequence: 1 } });
+    expect(JSON.stringify(read.body)).not.toContain(sentinel);
+  });
+
+  it("redacts a credential-shaped factory name and still answers 200", async () => {
+    const { base } = await startHub();
+    const sentinel = `sk-${"E".repeat(24)}`;
+    expect(CREDENTIAL_SHAPES.some((shape) => shape.test(sentinel))).toBe(true);
+    expect((await send(base, "POST", "/factories", { name: `factory ${sentinel}` })).status).toBe(201);
+
+    const read = await send(base, "GET", "/foreman/timeline");
+
+    expect(read.status).toBe(200);
+    expect(record(read.body)).toEqual({ factoryName: "factory [redacted]", records: [] });
+    expect(JSON.stringify(read.body)).not.toContain(sentinel);
+  });
+
+  it("leaves every foreman table unchanged across two timeline reads", async () => {
+    const { base, deps } = await startHub();
+    const factory = await createFactory(base);
+    claimWake(deps.db, { factoryId: factory.id, wakeId: "wake-1", snapshot: "identity v1" });
+    appendEpisodeTransition(deps.db, {
+      factoryId: factory.id,
+      wakeId: "wake-1",
+      attempt: 1,
+      transition: "opened",
+      at: AT,
+    });
+    append(deps.db, factory, "event", EVENT_TEXT);
+    append(deps.db, factory, "reply", "the cell is ready");
+
+    // A window close/reopen is two more reads over the same lease db; the read
+    // route must not acquire a write path into any foreman table.
+    const tables = [
+      "foreman_archive",
+      "foreman_wake_claims",
+      "foreman_episode_transitions",
+      "foreman_identity_versions",
+    ] as const;
+    const dump = () =>
+      Object.fromEntries(
+        tables.map((table) => [
+          table,
+          deps.db.connection.prepare(`SELECT * FROM ${table} ORDER BY rowid`).all(),
+        ]),
+      );
+    const before = dump();
+    // Every table is populated, so "unchanged" cannot pass on empty sets.
+    for (const table of tables) {
+      expect(before[table], `${table} seeded`).not.toHaveLength(0);
+    }
+
+    for (let read = 0; read < 2; read += 1) {
+      const answer = await send(base, "GET", "/foreman/timeline");
+      expect(answer.status).toBe(200);
+    }
+
+    expect(dump(), "two reads change no foreman row").toEqual(before);
+  });
+
+  it("keeps the bearer out of every timeline answer", async () => {
+    const { base, deps } = await startHub();
+    const factory = await createFactory(base);
+    append(deps.db, factory, "reply", "the cell is ready");
+
+    const read = await send(base, "GET", "/foreman/timeline");
+    expect(read.status).toBe(200);
+    expect(JSON.stringify(read.body)).not.toContain(TEST_TOKEN);
+
+    // A refusal reached with a bearer on the request never echoes it back.
+    const wrong = "wrong-bearer-value";
+    const refused = await send(base, "GET", "/foreman/timeline", undefined, { token: wrong });
+    expect(refused.status).toBe(401);
+    expect(JSON.stringify(refused.body)).not.toContain(TEST_TOKEN);
+    expect(JSON.stringify(refused.body)).not.toContain(wrong);
   });
 });

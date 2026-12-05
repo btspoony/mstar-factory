@@ -7,6 +7,7 @@ import {
   err,
   factoryId,
   landCell,
+  listArchiveEntries,
   ok,
   type Cell,
   type DomainError,
@@ -20,7 +21,10 @@ import {
 } from "@mstar-factory/node";
 import { authorize } from "./auth.ts";
 import type { Bus } from "./bus.ts";
+import { redact } from "./dsh/redact.ts";
 import { probeEnvironmentAsync, type ProbeReport } from "./env-probe.ts";
+import type { ForemanEpisodeService } from "./foreman-episode.ts";
+import { projectTimeline } from "./foreman-timeline.ts";
 import { isAttemptId, type SigninService } from "./signin.ts";
 import type { Store } from "./store.ts";
 import { attachWebSocket } from "./ws.ts";
@@ -56,6 +60,8 @@ export interface HubDeps {
    * reports that no attempt exists.
    */
   readonly signin?: SigninService;
+  /** Absent when no managed runtime was handed over: a landing succeeds without waking an episode. */
+  readonly episodes?: ForemanEpisodeService;
 }
 
 export interface ServerHandle {
@@ -405,7 +411,8 @@ async function handle(
 
   if (method === "GET" && pathname === "/status") {
     json(res, 200, {
-      factories: deps.store.listFactories(),
+      // Unauthenticated: a name the operator typed may be a credential, so it crosses as redacted.
+      factories: deps.store.listFactories().map((factory) => ({ ...factory, name: redact(factory.name) })),
       cells: deps.store.listCells(),
       pending: [...pending.values()].map((entry) => ({
         factoryId: entry.factoryId,
@@ -432,6 +439,23 @@ async function handle(
           ? { available: false, reason: "SHUTTING_DOWN", attempt: signin.current() }
           : { available: true, attempt: signin.current() },
     );
+    return;
+  }
+
+  // GET /foreman/timeline — the console's read-only projection; no Archive SQL runs here.
+  if (method === "GET" && pathname === "/foreman/timeline") {
+    if (refused()) return;
+    const factory = deps.store.listFactories()[0];
+    if (factory === undefined) {
+      return fail(res, { code: "NOT_FOUND", message: "no factory", details: {} });
+    }
+    const projected = projectTimeline(listArchiveEntries(deps.db, factory.id));
+    if (!projected.ok) {
+      return reject(res, 503, "TIMELINE_UNAVAILABLE", "the foreman timeline could not be projected", {
+        sequence: projected.sequence,
+      });
+    }
+    json(res, 200, { factoryName: redact(factory.name), records: projected.records });
     return;
   }
 
@@ -592,6 +616,11 @@ async function handle(
 
     deps.store.putCell(landed.cell);
     deps.bus.emit({ type: "cell.created", cell: landed.cell });
+    // Not awaited: the synchronous claim and the asynchronous episode both run behind a promise
+    // whose failure is swallowed here, so the landing's answer is unchanged and nothing goes unhandled.
+    void Promise.resolve()
+      .then(() => deps.episodes?.wake({ factoryId: landed.cell.factoryId, cellId: landed.cell.id, event: "cell.ready" }))
+      .catch(() => undefined);
     json(res, 201, landed.cell);
     return;
   }
