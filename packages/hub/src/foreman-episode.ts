@@ -17,7 +17,12 @@ import { redact } from "./dsh/redact.ts";
 import type { DshRunner, RunOutcome } from "./dsh/runner.ts";
 import { FOREMAN_STANDING, measureWorkingSet } from "./dsh/working-set.ts";
 import { createChildLease, type ChildLease } from "./foreman-child-lease.ts";
-import { createRestartRecovery, type ResidentEpisode, type TurnAdmission } from "./foreman-resident.ts";
+import {
+  createRestartRecovery,
+  EPISODE_BOUNDS,
+  type ResidentEpisode,
+  type TurnAdmission,
+} from "./foreman-resident.ts";
 
 /** The bound phase0.ts:990 already runs a headless one-shot under. */
 export const EPISODE_DEADLINE_MS = 120_000;
@@ -93,6 +98,11 @@ export interface ForemanEpisodeDeps {
   readonly resident?: (factoryId: FactoryId) => ResidentEpisode | undefined;
   /** The alarm observer the residents use; shared restart recovery reports a survivor through it. */
   readonly onAlarm?: (reason: string) => void;
+  /** How long a wake defers behind an open resident episode; defaults to the measured seed. */
+  readonly deferralBoundMs?: number;
+  /** Timer seams; production leaves both unset and uses `setTimeout`/`clearTimeout`. */
+  readonly setTimer?: (callback: () => void, delayMs: number) => unknown;
+  readonly clearTimer?: (handle: unknown) => void;
 }
 
 export interface ForemanEpisodeService {
@@ -168,9 +178,28 @@ interface QueuedWake {
   readonly reject: (cause: unknown) => void;
 }
 
+interface DeferredWake extends QueuedWake {
+  /** Claimed at; the wake's deferral bound is measured from here. */
+  readonly queuedAt: number;
+}
+
 export function createForemanEpisodeService(deps: ForemanEpisodeDeps): ForemanEpisodeService {
   const { db, runner, headlessArgs, now = Date.now, emit, resident, onAlarm } = deps;
   const lease = deps.lease ?? createChildLease();
+  const deferralBoundMs = deps.deferralBoundMs ?? EPISODE_BOUNDS.deferralBoundMs;
+  const setTimer =
+    deps.setTimer ??
+    ((callback: () => void, delayMs: number): unknown => {
+      const timer = setTimeout(callback, delayMs);
+      // A pending deferral never keeps the Hub's process alive on its own.
+      timer.unref?.();
+      return timer;
+    });
+  const clearTimer =
+    deps.clearTimer ??
+    ((handle: unknown): void => {
+      clearTimeout(handle as NodeJS.Timeout);
+    });
 
   /** One resident per factory, built on first use so its restart accounting runs before its first turn. */
   const residents = new Map<FactoryId, ResidentEpisode | undefined>();
@@ -189,6 +218,10 @@ export function createForemanEpisodeService(deps: ForemanEpisodeDeps): ForemanEp
   let draining: Promise<void> | undefined;
   let active: AbortController | undefined;
   let stopped = false;
+  /** Wakes claimed while a resident episode was open; the deferral timer hands them to the drain. */
+  const deferred: DeferredWake[] = [];
+  let deferralTimer: unknown;
+  let expiring: Promise<void> | undefined;
 
   const timestamp = (): string => new Date(now()).toISOString();
 
@@ -355,6 +388,55 @@ export function createForemanEpisodeService(deps: ForemanEpisodeDeps): ForemanEp
     });
   };
 
+  const clearDeferral = (): void => {
+    if (deferralTimer === undefined) return;
+    clearTimer(deferralTimer);
+    deferralTimer = undefined;
+  };
+
+  /** A sealed resident has released the slot: every deferred wake joins the drain in claim order. */
+  const releaseDeferred = (): void => {
+    clearDeferral();
+    for (const item of deferred.splice(0)) queue.push(item);
+    drain();
+  };
+
+  const expire = async (): Promise<void> => {
+    const oldest = deferred[0];
+    if (stopped || oldest === undefined) return;
+    const target = residentFor(oldest.input.factoryId);
+    if (target !== undefined && target.isOpen()) {
+      // Sealing waits for the turn boundary, so a human turn in flight always ends first.
+      try {
+        await target.seal("deferral-expired");
+      } catch (cause) {
+        const detail = cause instanceof Error ? cause.message : String(cause);
+        console.error(`hub: resident deferral seal failed: ${detail}`);
+      }
+    }
+    // stop() voids the queue itself; a raced expiry must not hand a voided wake to the drain.
+    if (stopped) return;
+    releaseDeferred();
+  };
+
+  const armDeferral = (): void => {
+    if (deferralTimer !== undefined) return;
+    const oldest = deferred[0];
+    if (oldest === undefined) return;
+    const remaining = oldest.queuedAt + deferralBoundMs - now();
+    deferralTimer = setTimer(() => {
+      deferralTimer = undefined;
+      expiring = expire()
+        .catch((cause) => {
+          const detail = cause instanceof Error ? cause.message : String(cause);
+          console.error(`hub: resident deferral expiry failed: ${detail}`);
+        })
+        .finally(() => {
+          expiring = undefined;
+        });
+    }, remaining > 0 ? remaining : 0);
+  };
+
   const service: ForemanEpisodeService = {
     wake(input: WakeInput): Promise<WakeResult> {
       // A stopped service may already be behind the lease handle's close, so it refuses before the
@@ -391,12 +473,22 @@ export function createForemanEpisodeService(deps: ForemanEpisodeDeps): ForemanEp
         text: EVENT_TEXT,
       });
       return new Promise<WakeResult>((settle, reject) => {
-        queue.push({ input, claim: claimed.claim, openingSequence: opening.sequence, settle, reject });
+        const item: QueuedWake = { input, claim: claimed.claim, openingSequence: opening.sequence, settle, reject };
+        // An open resident owns the one child slot: the wake defers behind it and never drains.
+        if (residentFor(input.factoryId)?.isOpen() === true) {
+          deferred.push({ ...item, queuedAt: now() });
+          armDeferral();
+          return;
+        }
+        queue.push(item);
         drain();
       });
     },
     async stop(): Promise<void> {
       stopped = true;
+      // A deferred wake is never swapped to a prompt after stop: it is refused like a queued one.
+      clearDeferral();
+      for (const item of deferred.splice(0)) item.settle(refuse(item, "hub-stopping"));
       // Residents first: each proves its tree gone before the headless queue drains.
       for (const target of residents.values()) {
         try {
@@ -409,6 +501,8 @@ export function createForemanEpisodeService(deps: ForemanEpisodeDeps): ForemanEp
       // A pending acquire is cut short; a hold in use is released by its own run.
       lease.stop();
       active?.abort();
+      // An expiry already sealing its resident must settle before stop resolves.
+      while (expiring !== undefined) await expiring;
       // The active episode settles through the run's own outcome; queued wakes are refused by drain.
       while (draining !== undefined) await draining;
     },

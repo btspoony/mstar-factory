@@ -24,6 +24,7 @@ import {
   EPISODE_DEADLINE_MS,
   EVENT_TEXT,
   OUTCOME_REFUSED,
+  OUTCOME_ROTATED,
   OUTCOME_SEALED,
   OUTCOME_TURN_ABORTED,
   OUTCOME_UNSUCCESSFUL,
@@ -32,8 +33,8 @@ import {
   type WakeInput,
   type WakeResult,
 } from "./foreman-episode.ts";
-import { createResidentEpisode, type ResidentEpisode } from "./foreman-resident.ts";
-import type { SdkSession } from "./dsh/sdk-runner.ts";
+import { createResidentEpisode, EPISODE_BOUNDS, type ResidentEpisode } from "./foreman-resident.ts";
+import type { PromptOutcome, SdkSession } from "./dsh/sdk-runner.ts";
 
 const FACTORY = factoryId("factory-1");
 const NOW = Date.parse("2026-12-05T00:00:00.000Z");
@@ -140,6 +141,94 @@ function service(
     emit: (event) => events.push(event),
     ...(lease === undefined ? {} : { lease }),
   });
+}
+
+/** A timer seam the test fires by hand; the service arms at most one deferral timer. */
+interface TimerHarness {
+  readonly setTimer: (callback: () => void, delayMs: number) => unknown;
+  readonly clearTimer: (handle: unknown) => void;
+  readonly pending: () => { readonly handle: unknown; readonly delayMs: number }[];
+  readonly fire: () => Promise<void>;
+}
+
+function timerHarness(): TimerHarness {
+  const armed = new Map<unknown, { readonly callback: () => void; readonly delayMs: number }>();
+  let next = 0;
+  return {
+    setTimer: (callback, delayMs) => {
+      const handle = ++next;
+      armed.set(handle, { callback, delayMs });
+      return handle;
+    },
+    clearTimer: (handle) => {
+      armed.delete(handle);
+    },
+    pending: () => [...armed.entries()].map(([handle, entry]) => ({ handle, delayMs: entry.delayMs })),
+    async fire() {
+      const entries = [...armed.values()];
+      armed.clear();
+      for (const entry of entries) entry.callback();
+      // The expiry seals, reclaims and drains through promises already resolved.
+      for (let step = 0; step < 50; step += 1) await Promise.resolve();
+    },
+  };
+}
+
+function session(prompt: SdkSession["prompt"], pgid = 2_000_501): SdkSession {
+  return { pgid, prompt, close: () => Promise.resolve("gone"), kill: () => Promise.resolve("gone") };
+}
+
+function answer(text = "ok"): PromptOutcome {
+  return { ok: true, result: { endKind: "completed", finalSeen: true, text, usage: [], rpc: "result" } };
+}
+
+/** One resident service over a real resident; the headless runner is a recorder and the lease is shared. */
+function residentService(
+  db: LeaseDb,
+  sdk: SdkSession,
+  options: {
+    readonly respond?: Respond;
+    readonly timers?: TimerHarness;
+    readonly deferralBoundMs?: number;
+  } = {},
+): {
+  readonly episodes: ForemanEpisodeService;
+  readonly calls: RunCall[];
+  readonly target: () => ResidentEpisode | undefined;
+} {
+  const lease = createChildLease();
+  const { runner, calls } = recorder(options.respond ?? (() => Promise.resolve(completed("headless"))));
+  let target: ResidentEpisode | undefined;
+  const episodes = createForemanEpisodeService({
+    db,
+    runner,
+    headlessArgs: HEADLESS_ARGS,
+    now: () => NOW,
+    lease,
+    ...(options.timers === undefined ? {} : { setTimer: options.timers.setTimer, clearTimer: options.timers.clearTimer }),
+    ...(options.deferralBoundMs === undefined ? {} : { deferralBoundMs: options.deferralBoundMs }),
+    resident: (factory) =>
+      (target = createResidentEpisode({
+        db,
+        factoryId: factory,
+        lease,
+        now: () => NOW,
+        assert: () => true,
+        open: (_signal, onLaunched) => {
+          onLaunched(sdk.pgid);
+          return Promise.resolve({ ok: true, session: sdk });
+        },
+      })),
+  });
+  return { episodes, calls, target: () => target };
+}
+
+/** A submitted turn settles through promises; the resident's own state says when it is idle again. */
+async function idle(episodes: ForemanEpisodeService): Promise<void> {
+  for (let step = 0; step < 100 && episodes.conversationState!(FACTORY).inFlight; step += 1) {
+    await Promise.resolve();
+  }
+  expect(episodes.conversationState!(FACTORY).inFlight).toBe(false);
 }
 
 function rows(db: LeaseDb) {
@@ -841,6 +930,8 @@ describe("foreman episode service", () => {
       headlessArgs: HEADLESS_ARGS,
       now: () => NOW,
       lease,
+      // The wake defers; a zero bound lets the test's drain release it without waiting.
+      deferralBoundMs: 0,
       resident: () =>
         (target = createResidentEpisode({
           db,
@@ -865,7 +956,7 @@ describe("foreman episode service", () => {
     const waking = episodes.wake(input());
     for (let step = 0; step < 10; step += 1) await Promise.resolve();
 
-    // The wake waits on the resident's lease; its live episode is not settled behind it.
+    // The wake defers behind the resident; its live episode is not settled behind it.
     expect(transitions(db, "cell-1")).toEqual(["opened"]);
     const liveTransitions = db.connection
       .prepare(
@@ -1060,6 +1151,265 @@ describe("foreman episode service", () => {
     episodes.conversationState!(factoryId("factory-2"));
 
     expect(factoryTransitions(db, FACTORY, live)).toEqual(["opened"]);
+  });
+});
+
+describe("C1 wake deferral", () => {
+  it("a wake claimed while a resident episode is open starts no child", async () => {
+    const db = open(await newDir());
+    const timers = timerHarness();
+    const { episodes, calls } = residentService(db, session(() => Promise.resolve(answer())), { timers });
+
+    await episodes.turn!({ factoryId: FACTORY, turnId: "turn-1", text: "hello" });
+    await idle(episodes);
+    const live = rows(db).find((row) => row.kind === "human")!.wakeId;
+
+    const waking = episodes.wake(input());
+    for (let step = 0; step < 10; step += 1) await Promise.resolve();
+
+    expect(calls).toHaveLength(0);
+    expect(transitions(db, "cell-1")).toEqual(["opened"]);
+    expect(timers.pending().map((timer) => timer.delayMs)).toEqual([EPISODE_BOUNDS.deferralBoundMs]);
+    // Deferring leaves the resident episode open and unsealed.
+    expect(factoryTransitions(db, FACTORY, live)).toEqual(["opened"]);
+
+    const stopping = episodes.stop();
+    expect(await waking).toEqual({ status: "unsuccessful", reason: "hub-stopping" });
+    await stopping;
+  });
+
+  it("a deferred wake preempts an idle episode when its bound expires", async () => {
+    const db = open(await newDir());
+    const timers = timerHarness();
+    const { episodes, calls } = residentService(db, session(() => Promise.resolve(answer())), { timers });
+
+    await episodes.turn!({ factoryId: FACTORY, turnId: "turn-1", text: "hello" });
+    await idle(episodes);
+    const live = rows(db).find((row) => row.kind === "human")!.wakeId;
+
+    const waking = episodes.wake(input());
+    for (let step = 0; step < 10; step += 1) await Promise.resolve();
+    expect(calls).toHaveLength(0);
+
+    await timers.fire();
+
+    expect(await waking).toEqual({ status: "sealed" });
+    expect(calls).toHaveLength(1);
+    expect(factoryTransitions(db, FACTORY, live)).toEqual(["opened", "sealed", "reclaimed"]);
+    expect(
+      rows(db)
+        .filter((row) => row.wakeId === live && row.kind === "outcome")
+        .map((row) => row.text),
+    ).toEqual([OUTCOME_ROTATED["deferral-expired"]]);
+    expect(transitions(db, "cell-1")).toEqual(["opened", "admitted", "sealed", "reclaimed"]);
+  });
+
+  it("a deferred wake waits for a turn in flight, then preempts", async () => {
+    const db = open(await newDir());
+    const timers = timerHarness();
+    const held = deferred<PromptOutcome>();
+    const { episodes, calls } = residentService(db, session(() => held.promise), { timers });
+
+    const admitting = episodes.turn!({ factoryId: FACTORY, turnId: "turn-1", text: "hello" });
+    for (let step = 0; step < 50 && !episodes.conversationState!(FACTORY).inFlight; step += 1) {
+      await Promise.resolve();
+    }
+    await admitting;
+    expect(episodes.conversationState!(FACTORY).inFlight).toBe(true);
+    const live = rows(db).find((row) => row.kind === "human")!.wakeId;
+
+    const waking = episodes.wake(input());
+    for (let step = 0; step < 10; step += 1) await Promise.resolve();
+    expect(calls).toHaveLength(0);
+
+    await timers.fire();
+    // The bound expired, but the human turn is still in flight: no seal and no child yet.
+    expect(calls).toHaveLength(0);
+    expect(factoryTransitions(db, FACTORY, live)).toEqual(["opened"]);
+
+    held.resolve(answer("human first"));
+    for (let step = 0; step < 100 && calls.length === 0; step += 1) await Promise.resolve();
+
+    expect(await waking).toEqual({ status: "sealed" });
+    expect(calls).toHaveLength(1);
+    expect(rows(db).find((row) => row.kind === "reply" && row.wakeId === live)?.text).toBe("human first");
+    expect(factoryTransitions(db, FACTORY, live)).toEqual(["opened", "sealed", "reclaimed"]);
+    expect(
+      rows(db)
+        .filter((row) => row.wakeId === live && row.kind === "outcome")
+        .map((row) => row.text),
+    ).toEqual([OUTCOME_ROTATED["deferral-expired"]]);
+  });
+
+  it("a wake queued behind a sealed episode runs after the reclaim", async () => {
+    const db = open(await newDir());
+    const timers = timerHarness();
+    const { episodes, calls, target } = residentService(db, session(() => Promise.resolve(answer())), { timers });
+
+    await episodes.turn!({ factoryId: FACTORY, turnId: "turn-1", text: "hello" });
+    await idle(episodes);
+    const live = rows(db).find((row) => row.kind === "human")!.wakeId;
+
+    const waking = episodes.wake(input());
+    for (let step = 0; step < 10; step += 1) await Promise.resolve();
+    expect(calls).toHaveLength(0);
+
+    // Another cause seals and reclaims first; the deferral expiry then finds the episode closed.
+    await target()!.seal("idle-bound");
+    expect(factoryTransitions(db, FACTORY, live)).toEqual(["opened", "sealed", "reclaimed"]);
+    expect(calls).toHaveLength(0);
+
+    await timers.fire();
+
+    expect(await waking).toEqual({ status: "sealed" });
+    expect(calls).toHaveLength(1);
+    expect(
+      rows(db)
+        .filter((row) => row.wakeId === live && row.kind === "outcome")
+        .map((row) => row.text),
+    ).toEqual([OUTCOME_ROTATED["idle-bound"]]);
+  });
+
+  it("a waiting human turn goes first after a reclaim when the wake's bound has not expired", async () => {
+    const db = open(await newDir());
+    const timers = timerHarness();
+    const prompts: { promise: Promise<PromptOutcome>; resolve: (outcome: PromptOutcome) => void }[] = [];
+    const sdk = session(() => {
+      const gate = deferred<PromptOutcome>();
+      prompts.push(gate);
+      return gate.promise;
+    });
+    const { episodes, calls, target } = residentService(db, sdk, { timers });
+
+    const first = episodes.turn!({ factoryId: FACTORY, turnId: "turn-1", text: "hello" });
+    for (let step = 0; step < 50 && !episodes.conversationState!(FACTORY).inFlight; step += 1) {
+      await Promise.resolve();
+    }
+    await first;
+    prompts[0]!.resolve(answer("first"));
+    await idle(episodes);
+
+    const waking = episodes.wake(input());
+    for (let step = 0; step < 10; step += 1) await Promise.resolve();
+    expect(calls).toHaveLength(0);
+
+    await target()!.seal("idle-bound");
+
+    // A human turn is admitted in the gap after the reclaim: the wake still defers.
+    const second = episodes.turn!({ factoryId: FACTORY, turnId: "turn-2", text: "second" });
+    for (let step = 0; step < 50 && !episodes.conversationState!(FACTORY).inFlight; step += 1) {
+      await Promise.resolve();
+    }
+    await second;
+    expect(episodes.conversationState!(FACTORY).inFlight).toBe(true);
+
+    await timers.fire();
+    expect(calls).toHaveLength(0);
+
+    prompts[1]!.resolve(answer("human second"));
+    for (let step = 0; step < 100 && calls.length === 0; step += 1) await Promise.resolve();
+
+    expect(await waking).toEqual({ status: "sealed" });
+    expect(calls).toHaveLength(1);
+    const replies = rows(db)
+      .filter((row) => row.kind === "reply")
+      .map((row) => row.text);
+    expect(replies).toEqual(["first", "human second", "headless"]);
+    expect(episodes.conversationState!(FACTORY).inFlight).toBe(false);
+  });
+
+  it("stop voids every deferred wake with one controlled outcome row each", async () => {
+    const db = open(await newDir());
+    const timers = timerHarness();
+    const { episodes, calls } = residentService(db, session(() => Promise.resolve(answer())), { timers });
+
+    await episodes.turn!({ factoryId: FACTORY, turnId: "turn-1", text: "hello" });
+    await idle(episodes);
+
+    const first = episodes.wake(input("cell-1"));
+    const second = episodes.wake(input("cell-2"));
+    for (let step = 0; step < 10; step += 1) await Promise.resolve();
+    expect(timers.pending()).toHaveLength(1);
+
+    const stopping = episodes.stop();
+    expect(await Promise.all([first, second])).toEqual([
+      { status: "unsuccessful", reason: "hub-stopping" },
+      { status: "unsuccessful", reason: "hub-stopping" },
+    ]);
+    await stopping;
+
+    expect(calls).toHaveLength(0);
+    expect(timers.pending()).toEqual([]);
+    for (const cell of ["cell-1", "cell-2"]) {
+      expect(transitions(db, cell)).toEqual(["opened", "refused"]);
+      expect(forWake(db, cell).map((row) => row.kind)).toEqual(["event", "outcome"]);
+      expect(forWake(db, cell)[1]?.text).toBe(OUTCOME_REFUSED);
+    }
+  });
+
+  it("the deferral timer never starts a second child", async () => {
+    const db = open(await newDir());
+    const timers = timerHarness();
+    const held = deferred<RunOutcome>();
+    let openAtRun: boolean | undefined;
+    let probe: (() => boolean) | undefined;
+    const { episodes, calls, target } = residentService(db, session(() => Promise.resolve(answer())), {
+      timers,
+      respond: () => {
+        openAtRun = probe!();
+        return held.promise;
+      },
+    });
+    probe = () => target()!.isOpen();
+
+    await episodes.turn!({ factoryId: FACTORY, turnId: "turn-1", text: "hello" });
+    await idle(episodes);
+
+    const waking = episodes.wake(input());
+    for (let step = 0; step < 10; step += 1) await Promise.resolve();
+
+    await timers.fire();
+    expect(calls).toHaveLength(1);
+    // The resident was reclaimed before the wake's child launched.
+    expect(openAtRun).toBe(false);
+
+    // A second expiry has nothing armed and cannot launch another child.
+    await timers.fire();
+    expect(calls).toHaveLength(1);
+
+    held.resolve(completed("headless"));
+    expect(await waking).toEqual({ status: "sealed" });
+    expect(calls).toHaveLength(1);
+  });
+
+  it("a deferred wake redelivered after a restart answers duplicate", async () => {
+    const dir = await newDir();
+    const first = open(dir);
+    const timers = timerHarness();
+    const before = residentService(first, session(() => Promise.resolve(answer())), { timers });
+
+    await before.episodes.turn!({ factoryId: FACTORY, turnId: "turn-1", text: "hello" });
+    await idle(before.episodes);
+    const waking = before.episodes.wake(input());
+    for (let step = 0; step < 10; step += 1) await Promise.resolve();
+    expect(before.calls).toHaveLength(0);
+
+    const stopping = before.episodes.stop();
+    expect(await waking).toEqual({ status: "unsuccessful", reason: "hub-stopping" });
+    await stopping;
+    first.close();
+    dbs.splice(dbs.indexOf(first), 1);
+
+    const reopened = open(dir);
+    const restarted = residentService(reopened, session(() => Promise.resolve(answer())), {
+      timers: timerHarness(),
+    });
+    expect(await restarted.episodes.wake(input())).toEqual({ status: "duplicate" });
+
+    expect(restarted.calls).toHaveLength(0);
+    // The stop voided the deferred wake; the redelivery writes nothing beyond that opening record.
+    expect(transitions(reopened, "cell-1")).toEqual(["opened", "refused"]);
+    expect(forWake(reopened, "cell-1").map((row) => row.kind)).toEqual(["event", "outcome"]);
   });
 });
 
