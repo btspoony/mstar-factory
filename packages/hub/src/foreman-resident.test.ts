@@ -216,6 +216,12 @@ describe("sealDecision", () => {
   it("the process lifetime is within the timer bound", () => {
     expect(EPISODE_BOUNDS.processLifetimeMs).toBeLessThanOrEqual(2_147_483_647);
   });
+
+  it("the admission ceiling is the seal threshold's own arithmetic", () => {
+    expect(EPISODE_WORKING_SET_LIMIT_BYTES).toBe(
+      EPISODE_BOUNDS.growthBoundBytes + EPISODE_BOUNDS.reservedMarginBytes,
+    );
+  });
 });
 
 describe("resident episode", () => {
@@ -680,6 +686,8 @@ describe("resident follower turns and bounds", () => {
     expect(openCalls).toHaveLength(1);
     expect(session.prompts).toHaveLength(3);
     expect(rows(db, "human")).toHaveLength(3);
+    expect(rows(db, "human").map((row) => row.attempt)).toEqual([1, 2, 3]);
+    expect(rows(db, "reply").map((row) => row.attempt)).toEqual([1, 2, 3]);
     expect(episodeTransitions(db)).toEqual(["opened"]);
   });
 
@@ -910,6 +918,42 @@ describe("resident restart accounting", () => {
     const aborted = rows(db, "outcome").filter((row) => row.text === OUTCOME_TURN_ABORTED);
     expect(aborted.map((row) => row.attempt)).toEqual([1]);
     expect(rows(db, "outcome").some((row) => row.text === OUTCOME_ROTATED.restart)).toBe(true);
+  });
+
+  it("settles each open episode from its own rows", async () => {
+    const db = open(await newDir());
+    for (const episodeId of ["resident:0:1", "resident:0:2"]) {
+      openEpisode(db, {
+        factoryId: FACTORY,
+        episodeId,
+        snapshot: JSON.stringify({ standing: FOREMAN_STANDING }),
+      });
+    }
+    claimHumanTurn(db, {
+      factoryId: FACTORY,
+      turnId: "turn-1",
+      episodeId: "resident:0:1",
+      occurredAt: AT,
+      text: "one",
+    });
+    claimHumanTurn(db, {
+      factoryId: FACTORY,
+      turnId: "turn-2",
+      episodeId: "resident:0:2",
+      occurredAt: AT,
+      text: "two",
+    });
+
+    resident(db);
+
+    expect(
+      rows(db, "outcome")
+        .filter((row) => row.text === OUTCOME_TURN_ABORTED)
+        .map((row) => [row.wakeId, row.attempt]),
+    ).toEqual([
+      ["resident:0:1", 1],
+      ["resident:0:2", 1],
+    ]);
   });
 
   it("a restart with no recorded pgid closes the episode without latching", async () => {

@@ -8,9 +8,10 @@ import {
   appendModelCall,
   claimHumanTurn,
   findHumanTurn,
-  listArchiveEntries,
   listArchiveTail,
+  listEpisodeEntries,
   listOpenEpisodes,
+  listRecordedFactories,
   openEpisode,
   recordEpisodeProcess,
   type FactoryId,
@@ -23,6 +24,8 @@ import { treeState, type TreeState } from "./dsh/process.ts";
 import { redact } from "./dsh/redact.ts";
 import type { PromptOutcome, PromptResult, SdkOpenOutcome, SdkSession } from "./dsh/sdk-runner.ts";
 import {
+  EPISODE_GROWTH_BOUND_BYTES,
+  EPISODE_RESERVED_MARGIN_BYTES,
   FOREMAN_STANDING,
   measureEpisodeWorkingSet,
   type EpisodeWorkingSetMeasure,
@@ -40,8 +43,8 @@ export const EPISODE_BOUNDS = {
   turnDeadlineMs: 300_000,
   idleBoundMs: 600_000,
   deferralBoundMs: 900_000,
-  growthBoundBytes: 524_288,
-  reservedMarginBytes: 32_768,
+  growthBoundBytes: EPISODE_GROWTH_BOUND_BYTES,
+  reservedMarginBytes: EPISODE_RESERVED_MARGIN_BYTES,
   tailBudgetBytes: 16_384,
   /** The `launchTree` lifetime guard: an episode-level fuse behind the idle bound; at most `2_147_483_647`. */
   processLifetimeMs: 86_400_000,
@@ -163,7 +166,7 @@ export function settleOrphanedEpisodes(
   const alarm = safeAlarm(onAlarm);
   for (const orphan of listOpenEpisodes(db, factoryId)) {
     const state: TreeState = orphan.pgid === null ? "gone" : treeState(orphan.pgid);
-    const entries = listArchiveEntries(db, factoryId).filter((row) => row.wakeId === orphan.episodeId);
+    const entries = listEpisodeEntries(db, factoryId, orphan.episodeId);
     // Attempt 0's outcome row is the settlement marker: only new proof is written for it.
     if (entries.some((row) => row.kind === "outcome" && row.attempt === 0)) {
       if (state === "gone") {
@@ -236,14 +239,6 @@ export function settleOrphanedEpisodes(
   }
 }
 
-/** Every factory with an episode row: the candidates `listOpenEpisodes` then filters. */
-function recordedFactories(db: LeaseDb): readonly FactoryId[] {
-  const rows = db.connection
-    .prepare("SELECT DISTINCT factory_id FROM foreman_episode_transitions ORDER BY factory_id")
-    .all() as unknown as { readonly factory_id: string }[];
-  return rows.map((row) => row.factory_id as FactoryId);
-}
-
 /**
  * Settles the previous Hub's open episodes for every factory sharing one lease, and only once:
  * the gate runs before the first child launch, while this process owns no episode yet, so a live
@@ -260,7 +255,7 @@ export function createRestartRecovery(
   return () => {
     if (recovered) return;
     try {
-      for (const factory of recordedFactories(db)) settleOrphanedEpisodes(db, factory, lease, now, onAlarm);
+      for (const factory of listRecordedFactories(db)) settleOrphanedEpisodes(db, factory, lease, now, onAlarm);
       recovered = true;
     } catch (cause) {
       // A settlement that threw leaves factories unsettled: both fail closed, so no later child
@@ -295,9 +290,6 @@ export function createResidentEpisode(deps: ResidentDeps): ResidentEpisode {
   const alarm = safeAlarm(onAlarm);
 
   const refuse = (reason: TurnRefusal): TurnAdmission => ({ status: "refused", reason });
-
-  const humanRows = (episodeId: string): number =>
-    listArchiveEntries(db, factoryId).filter((row) => row.wakeId === episodeId && row.kind === "human").length;
 
   const freshTail = (): readonly TailRow[] =>
     listArchiveTail(db, {
@@ -623,7 +615,7 @@ export function createResidentEpisode(deps: ResidentDeps): ResidentEpisode {
     const current = episode;
     const handle = deferred();
     const turnHandle: TurnHandle = {
-      ordinal: humanRows(current.episodeId),
+      ordinal: claimed.claim.ordinal,
       done: handle.promise,
       settle: handle.resolve,
     };

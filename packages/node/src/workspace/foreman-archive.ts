@@ -36,6 +36,8 @@ export interface HumanTurnClaim {
   readonly turnId: string;
   readonly episodeId: string;
   readonly humanSequence: number;
+  /** The turn's ordinal in its episode, as written to the row's `attempt`: 1 for the first human turn. */
+  readonly ordinal: number;
   readonly claimedAt: string;
 }
 
@@ -95,6 +97,7 @@ interface HumanTurnClaimRow {
   readonly turn_id: string;
   readonly episode_id: string;
   readonly human_sequence: number;
+  readonly attempt: number;
   readonly claimed_at: string;
 }
 
@@ -305,6 +308,21 @@ export function listArchiveEntries(db: LeaseDb, factoryId: FactoryId): readonly 
   return rows.map(toEntry);
 }
 
+/** One episode's rows in `sequence` order, without reading the factory's other episodes. */
+export function listEpisodeEntries(
+  db: LeaseDb,
+  factoryId: FactoryId,
+  episodeId: string,
+): readonly ArchiveEntry[] {
+  const rows = db.connection
+    .prepare(
+      `SELECT ${COLUMNS} FROM foreman_archive
+       WHERE factory_id = ? AND wake_id = ? ORDER BY sequence`,
+    )
+    .all(factoryId, episodeId) as unknown as ArchiveRow[];
+  return rows.map(toEntry);
+}
+
 /**
  * Deduplication and Identity freezing are one transaction: a retried wake sees the first
  * claim and its Identity version, and a duplicate writes nothing.
@@ -455,6 +473,7 @@ function toClaim(row: HumanTurnClaimRow): HumanTurnClaim {
     turnId: row.turn_id,
     episodeId: row.episode_id,
     humanSequence: row.human_sequence,
+    ordinal: row.attempt,
     claimedAt: row.claimed_at,
   };
 }
@@ -478,8 +497,10 @@ export function claimHumanTurn(
   try {
     const existing = db.connection
       .prepare(
-        `SELECT factory_id, turn_id, episode_id, human_sequence, claimed_at
-         FROM foreman_turn_claims WHERE factory_id = ? AND turn_id = ?`,
+        `SELECT c.factory_id, c.turn_id, c.episode_id, c.human_sequence, a.attempt, c.claimed_at
+         FROM foreman_turn_claims c
+         JOIN foreman_archive a ON a.factory_id = c.factory_id AND a.sequence = c.human_sequence
+         WHERE c.factory_id = ? AND c.turn_id = ?`,
       )
       .get(input.factoryId, input.turnId) as unknown as HumanTurnClaimRow | undefined;
 
@@ -526,6 +547,7 @@ export function claimHumanTurn(
         turnId: input.turnId,
         episodeId: input.episodeId,
         humanSequence: sequence.next,
+        ordinal: prior.rows + 1,
         claimedAt: input.occurredAt,
       },
     };
@@ -541,8 +563,10 @@ export function findHumanTurn(
 ): HumanTurnClaim | undefined {
   const row = db.connection
     .prepare(
-      `SELECT factory_id, turn_id, episode_id, human_sequence, claimed_at
-       FROM foreman_turn_claims WHERE factory_id = ? AND turn_id = ?`,
+      `SELECT c.factory_id, c.turn_id, c.episode_id, c.human_sequence, a.attempt, c.claimed_at
+       FROM foreman_turn_claims c
+       JOIN foreman_archive a ON a.factory_id = c.factory_id AND a.sequence = c.human_sequence
+       WHERE c.factory_id = ? AND c.turn_id = ?`,
     )
     .get(input.factoryId, input.turnId) as unknown as HumanTurnClaimRow | undefined;
   return row === undefined ? undefined : toClaim(row);
@@ -613,6 +637,14 @@ export function recordEpisodeProcess(
       "INSERT INTO foreman_episode_processes (factory_id, episode_id, pgid, launched_at) VALUES (?, ?, ?, ?)",
     )
     .run(input.factoryId, input.episodeId, input.pgid, new Date().toISOString());
+}
+
+/** Every factory with an episode row, in id order: the restart gate's candidate list. */
+export function listRecordedFactories(db: LeaseDb): readonly FactoryId[] {
+  const rows = db.connection
+    .prepare("SELECT DISTINCT factory_id FROM foreman_episode_transitions ORDER BY factory_id")
+    .all() as unknown as { readonly factory_id: string }[];
+  return rows.map((row) => row.factory_id as FactoryId);
 }
 
 /** Every resident episode with `opened` and no `reclaimed`, each with its recorded pgid or `null`. */
