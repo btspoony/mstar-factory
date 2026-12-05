@@ -150,9 +150,14 @@ function parseFrame(line: string): Frame | null {
   const method = frame["method"];
   if (typeof method === "string") return "id" in frame ? null : { kind: "notification", method, params: frame["params"] };
   if (typeof frame["id"] !== "number") return null;
-  if ("result" in frame) return { kind: "response", id: frame["id"], result: frame["result"] };
-  if (!("error" in frame)) return null;
-  const refused = objectAt(frame["error"])["code"];
+  const hasResult = "result" in frame;
+  const hasError = "error" in frame;
+  // A response carries exactly one of result or error; either both or neither is not the recorded shape.
+  if (hasResult === hasError) return null;
+  if (hasResult) return { kind: "response", id: frame["id"], result: frame["result"] };
+  const error = frame["error"];
+  if (error === null || typeof error !== "object" || Array.isArray(error)) return null;
+  const refused = (error as Record<string, unknown>)["code"];
   return { kind: "error", id: frame["id"], refused: typeof refused === "number" ? refused : null };
 }
 
@@ -160,6 +165,12 @@ type Answer =
   | { readonly kind: "result"; readonly result: unknown }
   | { readonly kind: "error"; readonly refused: number | null }
   | { readonly kind: "failed"; readonly code: SdkRunnerCode };
+
+/** One awaited request: the promise its caller awaits and the observer that runs in frame order. */
+interface PendingAnswer {
+  readonly resolve: (answer: Answer) => void;
+  readonly observe: ((answer: Answer) => void) | undefined;
+}
 
 interface TurnFold {
   readonly text: string[];
@@ -210,7 +221,7 @@ class ResidentWire {
   readonly pgid: number;
   private readonly child: TreeChild;
   private readonly signal: AbortSignal | undefined;
-  private readonly pending = new Map<number, (answer: Answer) => void>();
+  private readonly pending = new Map<number, PendingAnswer>();
   private readonly timers = new Set<NodeJS.Timeout>();
   private nextId = 1;
   private bytes = 0;
@@ -283,7 +294,11 @@ class ResidentWire {
     this.writeFrame(this.nextId++, method, params);
   }
 
-  send(method: string, params: unknown): { readonly id: number; readonly answered: Promise<Answer> } {
+  send(
+    method: string,
+    params: unknown,
+    observe?: (answer: Answer) => void,
+  ): { readonly id: number; readonly answered: Promise<Answer> } {
     const id = this.nextId++;
     if (this.code !== null) return { id, answered: Promise.resolve({ kind: "failed", code: this.code }) };
     if (this.child.stdin === null) {
@@ -291,7 +306,7 @@ class ResidentWire {
       return { id, answered: Promise.resolve({ kind: "failed", code: "CHILD_EXITED" }) };
     }
     const deferred = defer<Answer>();
-    this.pending.set(id, deferred.resolve);
+    this.pending.set(id, { resolve: deferred.resolve, observe });
     this.writeFrame(id, method, params);
     return { id, answered: deferred.promise };
   }
@@ -308,9 +323,10 @@ class ResidentWire {
 
   /** The session is no longer usable: settle every in-flight call, then reclaim the tree. */
   fail(code: SdkRunnerCode): void {
-    if (this.code !== null) return;
     this.latch(code);
-    void this.reclaim();
+    // A latched code never excuses a live tree: an abort after a refusal still reaches the reclaim.
+    // During close the ladder owns the shutdown, so only the ladder starts a reclaim then.
+    if (this.closing === null) void this.reclaim();
   }
 
   kill(): Promise<TreeState> {
@@ -331,13 +347,14 @@ class ResidentWire {
     return this.ended;
   }
 
-  /** A refused prompt: the turn ends at once, the code is kept, and the tree stays for the close ladder. */
+  /** A refused prompt: the turn ends at once and the unusable session reclaims its tree, proof included. */
   private refuse(turn: TurnFold, refused: number | null): void {
     if (this.turn !== turn) return;
     this.turn = null;
     this.code ??= "PROMPT_REFUSED";
     turn.rpc = { refused };
     turn.settle("PROMPT_REFUSED");
+    void this.reclaim();
   }
 
   private latch(code: SdkRunnerCode): void {
@@ -346,7 +363,11 @@ class ResidentWire {
     this.code = code;
     const pending = [...this.pending.values()];
     this.pending.clear();
-    for (const answer of pending) answer({ kind: "failed", code });
+    for (const entry of pending) {
+      const answer: Answer = { kind: "failed", code };
+      entry.observe?.(answer);
+      entry.resolve(answer);
+    }
     const turn = this.turn;
     this.turn = null;
     turn?.settle(code);
@@ -406,11 +427,14 @@ class ResidentWire {
       if (frame.method === "session.event") this.onEvent(objectAt(frame.params)["event"]);
       return;
     }
-    const answer = this.pending.get(frame.id);
-    if (answer === undefined) return;
+    const entry = this.pending.get(frame.id);
+    if (entry === undefined) return;
     this.pending.delete(frame.id);
-    if (frame.kind === "error") answer({ kind: "error", refused: frame.refused });
-    else answer({ kind: "result", result: frame.result });
+    const answer: Answer =
+      frame.kind === "error" ? { kind: "error", refused: frame.refused } : { kind: "result", result: frame.result };
+    // The observer runs before the next line of this chunk, so a refusal or a result is in frame order.
+    entry.observe?.(answer);
+    entry.resolve(answer);
   }
 
   private onEvent(value: unknown): void {
@@ -501,8 +525,11 @@ export async function openSdkSession(target: SdkRunnerTarget, options: SdkOpenOp
     const promptTimer = wire.arm(options.promptTimeoutMs, () => wire.fail("PROMPT_TIMEOUT"));
     const onCancel = (): void => wire.fail("CANCELLED");
     cancel?.addEventListener("abort", onCancel, { once: true });
-    const sent = wire.send("session/prompt", { sessionId: SESSION_ID, contentBlocks: [{ type: "text", text }] });
-    void sent.answered.then((answer) => wire.applyPromptAnswer(turn, answer));
+    wire.send(
+      "session/prompt",
+      { sessionId: SESSION_ID, contentBlocks: [{ type: "text", text }] },
+      (answer) => wire.applyPromptAnswer(turn, answer),
+    );
     try {
       const code = await turn.settled;
       if (code !== null) {

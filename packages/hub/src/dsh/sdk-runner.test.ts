@@ -708,6 +708,124 @@ on("initialize", (frame) => {
     expect(opened.reclaim.treeState).toBe("gone");
   });
 
+  it("refuses a response that carries both result and error", async () => {
+    const executable = writeFake(
+      "both-result-error",
+      `
+on("initialize", (frame) => {
+  send({ jsonrpc: "2.0", id: frame.id, result: { serverInfo: {} }, error: { code: 1, message: "both" } });
+});
+`,
+    );
+
+    const opened = await open(executable, { initializeTimeoutMs: 5_000 });
+
+    expect(opened.ok).toBe(false);
+    if (opened.ok) return;
+    expect(opened.code).toBe("BAD_FRAME");
+    expect(opened.reclaim.treeState).toBe("gone");
+  });
+
+  it("refuses a response whose error is not an object", async () => {
+    const executable = writeFake(
+      "error-not-object",
+      `
+on("session/prompt", (frame) => {
+  send({ jsonrpc: "2.0", id: frame.id, error: "refused" });
+});
+`,
+    );
+
+    const opened = await open(executable);
+    expect(opened.ok).toBe(true);
+    if (!opened.ok) return;
+    session = opened.session;
+
+    const outcome = await session.prompt("go");
+
+    expect(outcome).toEqual({ ok: false, code: "BAD_FRAME", partial: EMPTY_FOLD });
+    expect(treeState(session.pgid)).toBe("gone");
+  });
+
+  it("reclaims the tree when a prompt is refused and keeps the proof for close and an abort", async () => {
+    const executable = writeFake(
+      "refused-reclaim",
+      `
+on("session/prompt", (frame) => {
+  send({ jsonrpc: "2.0", id: frame.id, error: { code: 400, message: "refused" } });
+});
+`,
+    );
+    const controller = new AbortController();
+    const opened = await open(executable, { signal: controller.signal });
+    expect(opened.ok).toBe(true);
+    if (!opened.ok) return;
+    session = opened.session;
+
+    const outcome = await session.prompt("go");
+
+    expect(outcome).toMatchObject({ ok: false, code: "PROMPT_REFUSED" });
+    // A refused session is unusable, so the refusal reclaimed the child before the prompt resolved.
+    expect(treeState(session.pgid)).toBe("gone");
+    controller.abort();
+    const [closed, killed] = await Promise.all([session.close(), session.kill()]);
+    expect(closed).toBe("gone");
+    expect(killed).toBe("gone");
+    expect(await awaitDead(session.pgid)).toBe(true);
+  });
+
+  it("refuses a prompt when the error response and turn/end share one chunk", async () => {
+    const executable = writeFake(
+      "chunk-error",
+      `
+on("session/prompt", (frame) => {
+  const notify = (type, data) => ({ jsonrpc: "2.0", method: "session.event", params: { sessionId: "resident", event: { type, data } } });
+  const lines = [
+    { jsonrpc: "2.0", id: frame.id, error: { code: 400, message: "refused" } },
+    notify("turn/end", { reason: { kind: "completed" } }),
+  ];
+  process.stdout.write(lines.map((line) => JSON.stringify(line)).join("\\n") + "\\n");
+});
+`,
+    );
+    const opened = await open(executable);
+    expect(opened.ok).toBe(true);
+    if (!opened.ok) return;
+    session = opened.session;
+
+    const outcome = await session.prompt("go");
+
+    expect(outcome).toMatchObject({ ok: false, code: "PROMPT_REFUSED", partial: { rpc: { refused: 400 }, endKind: null } });
+  });
+
+  it("keeps the result when the result and turn/end share one chunk", async () => {
+    const executable = writeFake(
+      "chunk-result",
+      `
+on("session/prompt", (frame) => {
+  const notify = (type, data) => ({ jsonrpc: "2.0", method: "session.event", params: { sessionId: "resident", event: { type, data } } });
+  const lines = [
+    { jsonrpc: "2.0", id: frame.id, result: { messageId: "m" } },
+    notify("assistant/message", { message: { content: [{ type: "text", text: "done" }], source: { replayState: { response: { stopReason: "stop" } } } } }),
+    notify("turn/end", { reason: { kind: "completed" } }),
+  ];
+  process.stdout.write(lines.map((line) => JSON.stringify(line)).join("\\n") + "\\n");
+});
+`,
+    );
+    const opened = await open(executable);
+    expect(opened.ok).toBe(true);
+    if (!opened.ok) return;
+    session = opened.session;
+
+    const outcome = await session.prompt("go");
+
+    expect(outcome).toEqual({
+      ok: true,
+      result: { endKind: "completed", finalSeen: true, text: "done", usage: [], rpc: "result" },
+    });
+  });
+
   it("refuses a home that changed since it opened with a null reclaim proof", async () => {
     renameSync(home.identity.path, `${home.identity.path}-moved`);
     mkdirSync(home.identity.path);
