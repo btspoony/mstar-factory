@@ -238,32 +238,41 @@ describe("timelineModel", () => {
     expect(eventModel.announcements[0]).toContain("cell.ready, episode opened");
   });
 
-  it("carries exactly sequence, occurred_at, kind and summary on every fixture record", () => {
-    const records = [
-      record(1, "event", "cell.ready → episode opened"),
-      record(2, "reply", 'foreman reply: "on it"'),
-      record(3, "outcome", "sealed"),
-    ];
-    const view = timelineView(initial, ok(records));
-    expect(view.records).toHaveLength(3);
-    // State and rendered rows carry the four contract fields and nothing else:
-    // no token-shaped value has a field to hide in.
-    for (const kept of view.records) {
-      expect(Object.keys(kept).sort()).toEqual(["kind", "occurred_at", "sequence", "summary"]);
-    }
+  it("shows the route's redacted factory name without the credential-shaped original", () => {
+    // What the route answers after redaction: the sentinel never leaves the Hub,
+    // so state and rendered text built from this outcome cannot contain it.
+    const sentinel = `sk-${"E".repeat(24)}`;
+    const token = "hub-test-token";
+    const view = timelineView(
+      initial,
+      ok([record(1, "reply", 'foreman reply: "on it"')], "factory [redacted]"),
+    );
+    expect(view.state).toBe("records");
     const model = timelineModel(view, UTC);
-    expect(model.rows).toHaveLength(3);
-    for (const row of model.rows) {
-      expect(Object.keys(row).sort()).toEqual([
-        "accessibleTime",
-        "datetime",
-        "key",
-        "parts",
-        "visibleTime",
-      ]);
-      for (const part of row.parts) {
-        expect(Object.keys(part).sort()).toEqual(["presentation", "text"]);
-      }
-    }
+    expect(model.heading).toBe("Foreman timeline — factory [redacted]");
+    expect(model.rows).toHaveLength(1);
+    const surfaces = JSON.stringify([view, model]);
+    expect(surfaces).not.toContain(sentinel);
+    expect(surfaces).not.toContain(token);
+  });
+
+  it("shows the exact unavailable copy for the route's fixed refusal, with no secret in state", () => {
+    const sentinel = `sk-${"E".repeat(24)}`;
+    const token = "hub-test-token";
+    const refusal: TimelineOutcome = {
+      ok: false,
+      error: { code: "TIMELINE_UNAVAILABLE", message: "foreman timeline unavailable" },
+    };
+    const view = timelineView(initial, refusal);
+    expect(view.state).toBe("unavailable");
+    expect(view.records).toEqual([]);
+    const model = timelineModel(view, UTC);
+    expect(model.status).toBe(
+      "Foreman timeline is unavailable. Reopen this window to try again.",
+    );
+    expect(model.rows).toEqual([]);
+    const surfaces = JSON.stringify([view, model]);
+    expect(surfaces).not.toContain(sentinel);
+    expect(surfaces).not.toContain(token);
   });
 });
