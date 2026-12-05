@@ -15,12 +15,26 @@ import { openLeaseDb, type LeaseDb } from "./lease.js";
 const dirs: string[] = [];
 const openDbs: LeaseDb[] = [];
 
-async function newDb(): Promise<LeaseDb> {
+async function newDir(): Promise<string> {
   const dir = await mkdtemp(join(tmpdir(), "mstar-foreman-archive-"));
   dirs.push(dir);
+  return dir;
+}
+
+function openDbAt(dir: string): LeaseDb {
   const db = openLeaseDb(dir);
   openDbs.push(db);
   return db;
+}
+
+async function newDb(): Promise<LeaseDb> {
+  return openDbAt(await newDir());
+}
+
+/** Closes a handle before `afterEach` would close it again. */
+function closeDb(db: LeaseDb): void {
+  openDbs.splice(openDbs.indexOf(db), 1);
+  db.close();
 }
 
 afterEach(async () => {
@@ -42,6 +56,19 @@ const MUTABLE_COLUMN = {
   foreman_episode_transitions: "at",
   foreman_archive: "text",
 } as const;
+
+const DECLARED_COLUMNS: Record<(typeof TABLES)[number], readonly string[]> = {
+  foreman_wake_claims: ["factory_id", "wake_id", "identity_version", "claimed_at"],
+  foreman_identity_versions: ["factory_id", "version", "archive_after", "snapshot", "created_at"],
+  foreman_episode_transitions: ["factory_id", "wake_id", "attempt", "step", "transition", "at"],
+  foreman_archive: ["factory_id", "sequence", "wake_id", "attempt", "kind", "occurred_at", "text"],
+};
+
+function columnsOf(db: LeaseDb, table: (typeof TABLES)[number]): string[] {
+  return (
+    db.connection.prepare(`PRAGMA table_info(${table})`).all() as unknown as { name: string }[]
+  ).map((column) => column.name);
+}
 
 const at = (n: number): string => `2026-01-01T00:00:0${n}.000Z`;
 
@@ -67,6 +94,14 @@ describe("foreman archive schema", () => {
 
     for (const table of TABLES) {
       expect(names).toContain(table);
+    }
+  });
+
+  it("each foreman table has exactly its declared columns", async () => {
+    const db = await newDb();
+
+    for (const table of TABLES) {
+      expect(columnsOf(db, table)).toEqual(DECLARED_COLUMNS[table]);
     }
   });
 });
@@ -265,5 +300,87 @@ describe("foreman archive append-only", () => {
         .get() as unknown as { live: number };
       expect(live).toBe(1);
     }
+  });
+});
+
+describe("foreman archive durability", () => {
+  it("reopen keeps every row and turns the same wake into duplicate", async () => {
+    const dir = await newDir();
+    let db = openDbAt(dir);
+    appendArchiveEntry(db, entryFor("factory-a", 1));
+    const first = claimWake(db, claimFor("factory-a", "wake-1", "snap-1"));
+    appendEpisodeTransition(db, {
+      factoryId: factoryId("factory-a"),
+      wakeId: "wake-1",
+      attempt: 1,
+      transition: "opened",
+      at: at(1),
+    });
+    appendArchiveEntry(db, entryFor("factory-a", 2));
+
+    const entries = listArchiveEntries(db, factoryId("factory-a"));
+    const rows = TABLES.map((table) => countRows(db, table));
+    expect(rows).toEqual([1, 1, 1, 2]);
+    closeDb(db);
+
+    db = openDbAt(dir);
+    expect(listArchiveEntries(db, factoryId("factory-a"))).toEqual(entries);
+    const again = claimWake(db, claimFor("factory-a", "wake-1"));
+    expect(again).toEqual({ outcome: "duplicate", claim: first.claim });
+    expect(TABLES.map((table) => countRows(db, table))).toEqual(rows);
+  });
+
+  it("replayProjection is identical before and after reopen", async () => {
+    const dir = await newDir();
+    let db = openDbAt(dir);
+    appendArchiveEntry(db, entryFor("factory-a", 1));
+    const claim = claimWake(db, claimFor("factory-a", "wake-1", "snap-1"));
+    appendArchiveEntry(db, entryFor("factory-a", 2));
+    const input = {
+      factoryId: factoryId("factory-a"),
+      identityVersion: claim.claim.identityVersion,
+    };
+
+    const before = replayProjection(db, input);
+    closeDb(db);
+
+    db = openDbAt(dir);
+    expect(replayProjection(db, input)).toEqual(before);
+    if (!before.ok) throw new Error(before.error.code);
+    expect(before.value.entries.map((entry) => entry.text)).toEqual(["entry 2"]);
+  });
+
+  it("two connections on one state dir never share a sequence", async () => {
+    const dir = await newDir();
+    const first = openDbAt(dir);
+    const second = openDbAt(dir);
+
+    const sequences = [1, 2, 3, 4, 5, 6].map(
+      (n) => appendArchiveEntry(n % 2 === 0 ? second : first, entryFor("factory-a", n)).sequence,
+    );
+
+    expect(sequences).toEqual([1, 2, 3, 4, 5, 6]);
+    expect(listArchiveEntries(second, factoryId("factory-a"))).toEqual(
+      listArchiveEntries(first, factoryId("factory-a")),
+    );
+  });
+
+  it("snapshot and text round-trip verbatim", async () => {
+    const snapshot = '{"charter":"v1","note":"line 1\\nline 2","quote":"\\"x\\"","check":"✓"}';
+    const text = 'BEGIN\n  "quoted" — ✓\nEND';
+    const dir = await newDir();
+    let db = openDbAt(dir);
+    claimWake(db, claimFor("factory-a", "wake-1", snapshot));
+    appendArchiveEntry(db, { ...entryFor("factory-a", 1), text });
+    closeDb(db);
+
+    db = openDbAt(dir);
+    const projection = replayProjection(db, {
+      factoryId: factoryId("factory-a"),
+      identityVersion: 1,
+    });
+    if (!projection.ok) throw new Error(projection.error.code);
+    expect(projection.value.identity.snapshot).toBe(snapshot);
+    expect(projection.value.entries.map((entry) => entry.text)).toEqual([text]);
   });
 });
