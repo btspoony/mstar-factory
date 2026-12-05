@@ -27,6 +27,12 @@ pub const SIGNIN_TIMEOUT: Duration = Duration::from_secs(5);
 /// Bound like the sign-in reads: one SQLite projection behind a loopback GET.
 const TIMELINE_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Admission is one SQLite write and a launch, so 10 s bounds it; the turn itself
+/// never holds this request.
+const MESSAGE_TIMEOUT: Duration = Duration::from_secs(10);
+/// The conversation read is the timeline read's neighbour: one SQLite projection.
+const CONVERSATION_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// An unanswered WebSocket upgrade is dropped after this: a stalled handshake must
 /// surface as `hub.disconnected` instead of leaving the page pending forever.
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -276,6 +282,37 @@ async fn get_foreman_timeline_from(
     token: Option<&str>,
 ) -> Result<(u16, String), ShellError> {
     get(origin, "/foreman/timeline", TIMELINE_TIMEOUT, token).await
+}
+
+/// `server.ts` `POST /foreman/messages`; the bearer rides the one loopback hop
+/// inside `send`.
+pub async fn post_foreman_message(
+    body: &serde_json::Value,
+    token: Option<&str>,
+) -> Result<(u16, String), ShellError> {
+    post_foreman_message_from(ORIGIN, body, token).await
+}
+
+async fn post_foreman_message_from(
+    origin: &str,
+    body: &serde_json::Value,
+    token: Option<&str>,
+) -> Result<(u16, String), ShellError> {
+    post(origin, "/foreman/messages", body, MESSAGE_TIMEOUT, token).await
+}
+
+/// `server.ts` `GET /foreman/conversation`.
+pub async fn get_foreman_conversation(
+    token: Option<&str>,
+) -> Result<(u16, String), ShellError> {
+    get_foreman_conversation_from(ORIGIN, token).await
+}
+
+async fn get_foreman_conversation_from(
+    origin: &str,
+    token: Option<&str>,
+) -> Result<(u16, String), ShellError> {
+    get(origin, "/foreman/conversation", CONVERSATION_TIMEOUT, token).await
 }
 
 #[cfg(test)]
@@ -735,6 +772,42 @@ mod tests {
             "the bearer rides the one loopback hop"
         );
         // Nothing else: the request ends at the header terminator — no body bytes.
+        assert!(request.ends_with("\r\n\r\n"), "the read carries no body: {request:?}");
+    }
+
+    /// The conversation pair is one request each on its `server.ts` route: the
+    /// POST carries the turn as JSON, the GET carries no body, both the bearer.
+    #[tokio::test]
+    async fn foreman_conversation_helpers_send_one_request_on_their_routes() {
+        let posted = serve_once("HTTP/1.1 202 Accepted\r\nContent-Length: 2\r\n\r\nok");
+        let body = serde_json::json!({ "turnId": "turn-1234", "text": "hello foreman" });
+        let (status, answer) =
+            post_foreman_message_from(&posted.url, &body, Some("dummy")).await.unwrap();
+        assert_eq!((status, answer.as_str()), (202, "ok"));
+        let request = String::from_utf8_lossy(&posted.request()).to_string();
+        assert!(
+            request.starts_with("POST /foreman/messages "),
+            "one POST on the route: {request:?}"
+        );
+        assert!(
+            request.to_ascii_lowercase().contains("authorization: bearer dummy"),
+            "the bearer rides the one loopback hop"
+        );
+        assert!(
+            request.contains("turn-1234") && request.contains("hello foreman"),
+            "the turn is the body: {request:?}"
+        );
+
+        let read = serve_once("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+        let (status, answer) =
+            get_foreman_conversation_from(&read.url, Some("dummy")).await.unwrap();
+        assert_eq!((status, answer.as_str()), (200, "ok"));
+        let request = String::from_utf8_lossy(&read.request()).to_string();
+        assert!(
+            request.starts_with("GET /foreman/conversation "),
+            "one GET on the route: {request:?}"
+        );
+        assert!(request.to_ascii_lowercase().contains("authorization: bearer dummy"));
         assert!(request.ends_with("\r\n\r\n"), "the read carries no body: {request:?}");
     }
 

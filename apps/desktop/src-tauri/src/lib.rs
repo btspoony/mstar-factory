@@ -47,7 +47,9 @@ pub fn run() {
             commands::signin_start,
             commands::signin_cancel,
             commands::signin_status,
-            commands::read_foreman_timeline
+            commands::read_foreman_timeline,
+            commands::send_foreman_message,
+            commands::read_foreman_conversation
         ])
         // Closing the window admits the shutdown and cancels the recorded
         // sign-in attempt while the process is still alive; the admission stops
