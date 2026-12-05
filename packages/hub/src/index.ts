@@ -20,3 +20,5 @@ export {
   type SigninStart,
   type SigninStatus,
 } from "./signin.js";
+
+export type { TimelineRecord, TimelineSnapshot } from "./foreman-timeline.js";

@@ -9,14 +9,29 @@ import { PassThrough } from "node:stream";
 import { promisify } from "node:util";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { WebSocket } from "ws";
-import { cellId, factoryId, listArchiveEntries, type Cell, type Factory } from "@mstar-factory/node";
+import {
+  appendArchiveEntry,
+  cellId,
+  factoryId,
+  listArchiveEntries,
+  type ArchiveKind,
+  type Cell,
+  type Factory,
+} from "@mstar-factory/node";
 import { acquireLease, listLeases, openLeaseDb, type LeaseDb } from "@mstar-factory/node/src/workspace/lease.js";
 import { worktreePathFor } from "@mstar-factory/node/src/workspace/worktree.js";
 import { createBus, type Bus, type BusEvent } from "./bus.js";
 import type { TreeChild, TreeExit, TreeOptions } from "./dsh/process.js";
 import type { RunRequest } from "./dsh/runner.js";
 import type { ProbeReport } from "./env-probe.js";
-import { createForemanEpisodeService, type ForemanEpisodeService, type WakeInput, type WakeResult } from "./foreman-episode.js";
+import {
+  createForemanEpisodeService,
+  EVENT_TEXT,
+  OUTCOME_SEALED,
+  type ForemanEpisodeService,
+  type WakeInput,
+  type WakeResult,
+} from "./foreman-episode.js";
 import { startServer, type HubDeps, type ServerHandle } from "./server.js";
 import { createSigninService, type SigninAttempt, type SigninRuntime, type SigninService } from "./signin.js";
 import { createStore } from "./store.js";
@@ -2165,5 +2180,90 @@ describe("hub sign-in routes", () => {
     // The close is not "joined" while the tree may still run: the failure reaches the caller.
     await expect(hub.server.close()).rejects.toThrow(/^SIGNIN_TREE_UNRECLAIMED: attempt attempt-01 left a alive tree/);
     expect(calls).toBe(1);
+  });
+});
+
+describe("hub foreman timeline route", () => {
+  const AT = "2026-12-05T09:00:00.000Z";
+
+  function append(db: LeaseDb, factory: Factory, kind: ArchiveKind, text: string): void {
+    appendArchiveEntry(db, {
+      factoryId: factory.id,
+      wakeId: "wake-1",
+      attempt: 1,
+      kind,
+      occurredAt: AT,
+      text,
+    });
+  }
+
+  it("refuses GET /foreman/timeline without the bearer", async () => {
+    const { base } = await startHub();
+
+    const refused = await send(base, "GET", "/foreman/timeline", undefined, { token: null });
+
+    expect(refused.status).toBe(401);
+    expect(anErrorBody(refused.body)).toEqual({ code: "UNAUTHORIZED", details: {} });
+  });
+
+  it("refuses a foreign origin on GET /foreman/timeline even with the bearer", async () => {
+    const { base } = await startHub();
+
+    const refused = await send(base, "GET", "/foreman/timeline", undefined, { origin: "http://evil.example" });
+
+    expect(refused.status).toBe(403);
+    expect(anErrorBody(refused.body)).toEqual({ code: "ORIGIN_REFUSED", details: {} });
+  });
+
+  it("answers 404 NOT_FOUND for GET /foreman/timeline with no factory", async () => {
+    const { base } = await startHub();
+
+    const missing = await send(base, "GET", "/foreman/timeline");
+
+    expect(missing.status).toBe(404);
+    expect(anErrorBody(missing.body).code).toBe("NOT_FOUND");
+  });
+
+  it("answers the factory name and its records in ascending sequence order", async () => {
+    const { base, deps } = await startHub();
+    const factory = await createFactory(base);
+    append(deps.db, factory, "event", EVENT_TEXT);
+    append(deps.db, factory, "reply", "the cell is ready");
+    append(deps.db, factory, "outcome", OUTCOME_SEALED);
+
+    const read = await send(base, "GET", "/foreman/timeline");
+
+    expect(read.status).toBe(200);
+    expect(record(read.body)).toEqual({
+      factoryName: factory.name,
+      records: [
+        { sequence: 1, occurred_at: AT, kind: "event", summary: EVENT_TEXT },
+        { sequence: 2, occurred_at: AT, kind: "reply", summary: 'foreman reply: "the cell is ready"' },
+        { sequence: 3, occurred_at: AT, kind: "outcome", summary: OUTCOME_SEALED },
+      ],
+    });
+  });
+
+  it("answers an empty records array for a factory without rows", async () => {
+    const { base } = await startHub();
+    const factory = await createFactory(base);
+
+    const read = await send(base, "GET", "/foreman/timeline");
+
+    expect(read.status).toBe(200);
+    expect(record(read.body)).toEqual({ factoryName: factory.name, records: [] });
+  });
+
+  it("answers 503 TIMELINE_UNAVAILABLE over a malformed store, without the row text", async () => {
+    const { base, deps } = await startHub();
+    const factory = await createFactory(base);
+    const stored = "credential sk-abcdefghijklmnopqrst leaked";
+    append(deps.db, factory, "reply", stored);
+
+    const read = await send(base, "GET", "/foreman/timeline");
+
+    expect(read.status).toBe(503);
+    expect(anErrorBody(read.body)).toEqual({ code: "TIMELINE_UNAVAILABLE", details: { sequence: 1 } });
+    expect(JSON.stringify(read.body)).not.toContain(stored);
   });
 });
