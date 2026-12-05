@@ -35,16 +35,23 @@ Two ADRs stay `proposed`; this page describes the named subset of them that is i
 
 **Owner and storage.** The node package owns the Archive/Identity contract: schema, append rules and the replay projection live in `packages/node/src/workspace/foreman-archive.ts`, beside the existing `lease.ts` persistence exemplar. Storage is the existing `<stateDir>/hub-state.sqlite` file on the Hub's existing `LeaseDb.connection`; `openLeaseDb` creates the Foreman tables idempotently. The Hub process is the only writer — it already opens that connection in `packages/hub/src/serve.ts` — and the module opens no connection of its own. There is no second runtime, no second database file and no Hub/node dual write; the Hub runs no Archive SQL of its own.
 
-**Schema.** Four append-only tables, one per data record below; the Working Set is never stored.
+**Schema.** Seven append-only tables, one per data record below; the Working Set is never stored.
 
 | Table | Key | Other columns | Rule |
 |---|---|---|---|
 | `foreman_wake_claims` | `(factory_id, wake_id)` | `identity_version`, `claimed_at` | Insert once; the row is the deduplication fact. |
 | `foreman_identity_versions` | `(factory_id, version)` | `archive_after`, `snapshot`, `created_at` | Immutable; `version` is `MAX(version) + 1` per factory, `snapshot` is the frozen JSON, `archive_after` is the Archive high-water mark at freeze. |
 | `foreman_episode_transitions` | `(factory_id, wake_id, attempt, step)` | `transition`, `at` | Append-only; `step` is `MAX(step) + 1` per episode; `transition` is one of `opened`, `admitted`, `refused`, `sealed`, `reclaimed`. |
-| `foreman_archive` | `(factory_id, sequence)` | `wake_id`, `attempt`, `kind`, `occurred_at`, `text` | Append-only; `sequence` is `MAX(sequence) + 1` per factory; `kind` is `event`, `reply` or `outcome`. |
+| `foreman_archive` | `(factory_id, sequence)` | `wake_id`, `attempt`, `kind`, `occurred_at`, `text` | Append-only; `sequence` is `MAX(sequence) + 1` per factory; `kind` is `event`, `reply`, `outcome` or `human`. |
+| `foreman_turn_claims` | `(factory_id, turn_id)` | `episode_id`, `human_sequence`, `claimed_at` | Insert once, with its `human` row in one transaction; the row is the turn's deduplication fact and names that row's `sequence`. |
+| `foreman_episode_processes` | `(factory_id, episode_id)` | `pgid`, `launched_at` | Insert once when the tree launches; restart accounting reads the process-group id back. |
+| `foreman_model_calls` | `(factory_id, episode_id, turn_id, call_index)` | `input_tokens`, `cache_read_tokens`, `cache_write_tokens`, `output_tokens`, `recorded_at` | Append-only; a count dsh did not report is stored as NULL, never as zero. |
 
-`BEFORE UPDATE`, `BEFORE DELETE` and same-key `BEFORE INSERT` triggers on all four tables abort, so append-only is a storage invariant rather than a convention; a correction is a new row. The insert guard exists because `INSERT OR REPLACE` on an existing primary key would otherwise delete the conflicting row without firing the DELETE trigger. It is schema-local: it changes no `recursive_triggers` setting and no lease pragma. No `DomainErrorCode` is added: the only refusal is `NOT_FOUND` from the replay read.
+`BEFORE UPDATE`, `BEFORE DELETE` and same-key `BEFORE INSERT` triggers on all seven tables abort, so append-only is a storage invariant rather than a convention; a correction is a new row. The insert guard exists because `INSERT OR REPLACE` on an existing primary key would otherwise delete the conflicting row without firing the DELETE trigger. It is schema-local: it changes no `recursive_triggers` setting and no lease pragma. No `DomainErrorCode` is added: the only refusal is `NOT_FOUND` from the replay read.
+
+**Pre-`human` upgrade.** SQLite cannot alter a CHECK, so an Archive written before the `human` kind existed is rebuilt by `migrateForemanArchive`, which `openLeaseDb` calls after the schema create. A table whose `sqlite_master.sql` already names `human` is left untouched. An older table is rebuilt in one `BEGIN IMMEDIATE`: the current table is created beside it, every row is copied ordered by `sequence`, the old table is dropped and the new one renamed, and the current trigger set is re-created in the same transaction. Any failure rolls back to the old table, rows, sequences and triggers unchanged.
+
+**Human turns, episodes and model calls.** `claimHumanTurn` is one `BEGIN IMMEDIATE` that appends the `human` row and inserts its `turn_claims` row together, so a redelivered `turnId` answers `duplicate` with the first claim and writes nothing; `findHumanTurn` is the pre-open read that detects the duplicate. The `human` row's `wake_id` is the episode id and its `attempt` is the turn's ordinal in that episode, starting at `1`. `openEpisode` freezes a new Identity version and appends the episode's `opened` transition (`attempt 0`) in one transaction; its open instant is strictly after every recorded Identity version, which is what pairs the episode with its version in `listOpenEpisodes`. `recordEpisodeProcess` writes the launched tree's `pgid` once, and `listOpenEpisodes` returns every episode with `opened` and no `reclaimed`, with its frozen version, cutoff and recorded `pgid` or `null`. `appendModelCall` stores what dsh reported per call, an absent count as NULL. `listArchiveTail` selects whole rows before `beforeSequence`, newest first, until the next row's UTF-8 `text` bytes would cross the budget, and returns the selection oldest first; a partial row is never returned.
 
 **Wake claim and Identity versioning.** `claimWake` is one `BEGIN IMMEDIATE` transaction that inserts the wake claim and freezes the next Identity version together. Redelivery of a claimed wake — in the same process or after a restart — returns `duplicate` with the original claim and writes nothing, so no second turn is created. A restart reopens the same file through `openLeaseDb`; every row survives.
 
@@ -95,13 +102,14 @@ A refusal appends the `refused` transition and the outcome row `episode refused 
 
 **Marker rules.** The two protocol markers, `STANDING_END` and `BASELINE_END`, are inserted only by the composer. Any other text that reaches an Identity snapshot or an Archive row passes `neutralizeMarkers` first (`packages/hub/src/dsh/framing.ts`): each occurrence of a marker core, `[standing end]` or `[baseline end]`, with or without its line breaks, gets a full-width `]` (U+FF3D). The admission count above then verifies the invariant instead of trusting it. The read side never rewrites stored text: a colliding row is refused, and a correction is a new appended row. `packages/hub/src/dsh/layout.ts` is imported and not modified, so layout scanner behavior is unchanged.
 
-**Archive `text` rules.** `text` is one of exactly three sources:
+**Archive `text` rules.** `text` is one of exactly four sources:
 
 | `kind` | `text` | Source |
 |---|---|---|
 | `event` | `cell.ready → episode opened` | Factory literal; the presentation contract's `event` copy. No event payload or cell name. |
 | `reply` | `neutralizeMarkers(redact(replyText))` | The final frame's reply, secret-screened with `packages/hub/src/dsh/redact.ts`, plain text. |
-| `outcome` | One of the three controlled `outcome` copies of the presentation contract | Factory literal. No internal error text. |
+| `human` | `neutralizeMarkers(redact(text))` | The admitted human turn's text, screened by the Hub before `claimHumanTurn`; non-empty text is never trimmed. |
+| `outcome` | One of the controlled `outcome` copies of the presentation contract | Factory literal. No internal error text. |
 
 **Secret boundary.** Credentials stay in dsh's own store. The episode passes no environment to the runner, raw child output and runner diagnostics are neither stored nor emitted nor logged, and `ForemanEpisodeEvent` carries only `factoryId`, `cellId`, `status` and `reason`. The audit is one test that plants a `CREDENTIAL_SHAPES` value in the fake reply and in the fake runner's stderr and asserts it is absent from every Archive row, every emitted event and every argument of every `console.log`, `console.error`, `console.warn` and `console.info` call captured for the episode.
 
@@ -119,7 +127,7 @@ Each projected timeline record has exactly these fields:
 |---|---|
 | `sequence` | Monotonically increasing integer within the factory; stable row key and sort order, not displayed. |
 | `occurred_at` | ISO 8601 timestamp with an explicit offset; rendered as local 24-hour `HH:mm` and exposed to assistive technology as the full localized date, time and zone. |
-| `kind` | One of `event`, `reply` or `outcome`; selects the controlled summary form below. |
+| `kind` | One of `event`, `reply`, `outcome` or `human`; selects the controlled summary form below. |
 | `summary` | Complete secret-screened plain-text row copy, excluding the timestamp. Raw Archive payloads, internal error text, credentials and tool/provider payloads are never supplied as substitutes. |
 
 The `summary` forms are exact:
@@ -128,8 +136,11 @@ The `summary` forms are exact:
 |---|---|
 | `event` | `{event_name} → episode opened`; the initial supported event yields `cell.ready → episode opened`. |
 | `reply` | `foreman reply: "{reply_text}"`; the full secret-screened reply is plain text, not Markdown, HTML or tool output. |
+| `human` | `you wrote: "{text}"`; the full secret-screened human text is plain text, not Markdown, HTML or tool output. |
 | `outcome` — sealed and reclaimed successfully | `episode sealed (process exit), child reclaimed` |
 | `outcome` — admission refused before process start | `episode refused before process start` |
+| `outcome` — a human turn admitted and ended without a reply | `human turn ended without a reply` |
+| `outcome` — a resident episode sealed by a named cause | `episode sealed ({reason}), child reclaimed`, `{reason}` one of `growth-bound`, `idle-bound`, `drain`, `assertion-failed`, `turn-failed`, `deferral-expired`, `restart` |
 | `outcome` — every other unsuccessful terminal result | `episode ended without a clean seal/reclaim outcome` |
 
 A record missing any required field, or a response with an invalid field value, is not partially rendered. The read is treated as failed and enters `unavailable` or `stale-read` according to whether last-good records exist.
@@ -174,7 +185,8 @@ A record missing any required field, or a response with an invalid field value, 
 |---|---|---|
 | `event` | the row `text` | `text` is not exactly the `EVENT_TEXT` copy `cell.ready → episode opened` |
 | `reply` | `foreman reply: "` + `text` + `"` | `redact(text)` differs from `text`: a credential shape survived the write boundary |
-| `outcome` | the row `text` | `text` is not one of the three controlled outcome copies |
+| `human` | `you wrote: "` + `text` + `"` | `redact(text)` differs from `text` |
+| `outcome` | the row `text` | `text` is not one of the controlled outcome copies: the three wake copies, `human turn ended without a reply`, or the seven rotation copies |
 
 A row whose `occurred_at` is not an ISO 8601 timestamp with an explicit offset is refused the same way, whatever its `kind`. So is a value that matches that shape without naming a real instant: an out-of-range month, hour, minute or second, or a calendar day that does not exist (30 February, 31 April, 29 February outside a leap year). The Hub is the first value-validation boundary; the desktop shell repeats the check before IPC.
 
@@ -198,7 +210,10 @@ A row whose `occurred_at` is not an ISO 8601 timestamp with an explicit offset i
 | Wake claim | `factory_id`, `wake_id` | Insert once | Redelivery/restart deduplication. |
 | Identity version | `factory_id`, version | Immutable | Frozen baseline source. |
 | Episode | `factory_id`, `wake_id`, attempt | Append-only transitions | Open/admit/seal/reclaim. |
-| Archive entry | `factory_id`, sequence | Append-only | Timeline and replay source. |
+| Archive entry | `factory_id`, sequence | Append-only | Timeline, replay and conversation source; `kind` is `event`, `reply`, `outcome` or `human`. |
+| Turn claim | `factory_id`, `turn_id` | Insert once | A human turn's deduplication fact and the `sequence` of its `human` row. |
+| Episode process | `factory_id`, `episode_id` | Insert once | The launched tree's process-group id for restart accounting. |
+| Model call | `factory_id`, `episode_id`, `turn_id`, `call_index` | Append-only | Reported token counts; an absent count stays NULL. |
 | Working Set | episode id | Disposable | Measured request projection; never a record. |
 
 ## Invariants

@@ -1,13 +1,22 @@
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, it } from "vitest";
 import { factoryId } from "../domain/index.js";
 import {
   appendArchiveEntry,
   appendEpisodeTransition,
+  appendModelCall,
+  claimHumanTurn,
   claimWake,
+  findHumanTurn,
   listArchiveEntries,
+  listArchiveTail,
+  listOpenEpisodes,
+  migrateForemanArchive,
+  openEpisode,
+  recordEpisodeProcess,
   replayProjection,
   type EpisodeTransition,
 } from "./foreman-archive.js";
@@ -48,6 +57,9 @@ const TABLES = [
   "foreman_identity_versions",
   "foreman_episode_transitions",
   "foreman_archive",
+  "foreman_turn_claims",
+  "foreman_episode_processes",
+  "foreman_model_calls",
 ] as const;
 
 /** One mutable column per table, so the append-only probes never touch a primary key. */
@@ -56,6 +68,9 @@ const MUTABLE_COLUMN = {
   foreman_identity_versions: "created_at",
   foreman_episode_transitions: "at",
   foreman_archive: "text",
+  foreman_turn_claims: "claimed_at",
+  foreman_episode_processes: "launched_at",
+  foreman_model_calls: "recorded_at",
 } as const;
 
 const DECLARED_COLUMNS: Record<(typeof TABLES)[number], readonly string[]> = {
@@ -63,6 +78,19 @@ const DECLARED_COLUMNS: Record<(typeof TABLES)[number], readonly string[]> = {
   foreman_identity_versions: ["factory_id", "version", "archive_after", "snapshot", "created_at"],
   foreman_episode_transitions: ["factory_id", "wake_id", "attempt", "step", "transition", "at"],
   foreman_archive: ["factory_id", "sequence", "wake_id", "attempt", "kind", "occurred_at", "text"],
+  foreman_turn_claims: ["factory_id", "turn_id", "episode_id", "human_sequence", "claimed_at"],
+  foreman_episode_processes: ["factory_id", "episode_id", "pgid", "launched_at"],
+  foreman_model_calls: [
+    "factory_id",
+    "episode_id",
+    "turn_id",
+    "call_index",
+    "input_tokens",
+    "cache_read_tokens",
+    "cache_write_tokens",
+    "output_tokens",
+    "recorded_at",
+  ],
 };
 
 function columnsOf(db: LeaseDb, table: (typeof TABLES)[number]): string[] {
@@ -84,8 +112,47 @@ function entryFor(factory: string, n: number) {
   };
 }
 
+/** The Archive as it was before the `human` kind existed, for the upgrade cases. */
+const LEGACY_ARCHIVE = `
+CREATE TABLE foreman_archive (
+  factory_id TEXT NOT NULL,
+  sequence   INTEGER NOT NULL,
+  wake_id    TEXT NOT NULL,
+  attempt    INTEGER NOT NULL,
+  kind       TEXT NOT NULL CHECK (kind IN ('event', 'reply', 'outcome')),
+  occurred_at TEXT NOT NULL,
+  text       TEXT NOT NULL,
+  PRIMARY KEY (factory_id, sequence)
+);
+`;
+
+/** A pre-`openLeaseDb` file: no lease schema, no triggers, one legacy Archive table. */
+async function legacyDb(): Promise<{ readonly dir: string; readonly db: LeaseDb }> {
+  const dir = await newDir();
+  const path = join(dir, "hub-state.sqlite");
+  const connection = new DatabaseSync(path);
+  const db: LeaseDb = { path, connection, close: () => connection.close() };
+  openDbs.push(db);
+  connection.exec(LEGACY_ARCHIVE);
+  return { dir, db };
+}
+
+function tableSql(db: LeaseDb, table: string): string {
+  const row = db.connection
+    .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?")
+    .get(table) as unknown as { readonly sql: string };
+  return row.sql;
+}
+
+function rootpageOf(db: LeaseDb, table: string): number {
+  const row = db.connection
+    .prepare("SELECT rootpage FROM sqlite_master WHERE type = 'table' AND name = ?")
+    .get(table) as unknown as { readonly rootpage: number };
+  return row.rootpage;
+}
+
 describe("foreman archive schema", () => {
-  it("openLeaseDb creates the four foreman tables", async () => {
+  it("openLeaseDb creates the seven foreman tables", async () => {
     const db = await newDb();
     const names = (
       db.connection
@@ -117,6 +184,22 @@ describe("foreman archive append", () => {
     expect(a.map((entry) => entry.sequence)).toEqual([1, 2, 3]);
     expect(b.map((entry) => entry.sequence)).toEqual([1, 2]);
     expect(a[2]).toMatchObject(entryFor("factory-a", 3));
+  });
+
+  it("inserts a human row", async () => {
+    const db = await newDb();
+
+    const entry = appendArchiveEntry(db, {
+      factoryId: factoryId("factory-a"),
+      wakeId: "episode-1",
+      attempt: 1,
+      kind: "human",
+      occurredAt: at(1),
+      text: "hello foreman",
+    });
+
+    expect(entry).toMatchObject({ kind: "human", text: "hello foreman" });
+    expect(listArchiveEntries(db, factoryId("factory-a"))).toEqual([entry]);
   });
 });
 
@@ -359,6 +442,9 @@ describe("foreman archive append-only", () => {
       INSERT INTO foreman_identity_versions VALUES ('factory-a', 1, 0, '{}', '${at(1)}');
       INSERT INTO foreman_episode_transitions VALUES ('factory-a', 'wake-1', 1, 1, 'opened', '${at(1)}');
       INSERT INTO foreman_archive VALUES ('factory-a', 1, 'wake-1', 1, 'event', '${at(1)}', 'entry 1');
+      INSERT INTO foreman_turn_claims VALUES ('factory-a', 'turn-1', 'episode-1', 1, '${at(1)}');
+      INSERT INTO foreman_episode_processes VALUES ('factory-a', 'episode-1', 4242, '${at(1)}');
+      INSERT INTO foreman_model_calls VALUES ('factory-a', 'episode-1', 'turn-1', 1, NULL, NULL, NULL, NULL, '${at(1)}');
     `);
 
     for (const table of TABLES) {
@@ -382,18 +468,27 @@ describe("foreman archive append-only", () => {
       INSERT INTO foreman_identity_versions VALUES ('factory-a', 1, 0, '{}', '${at(1)}');
       INSERT INTO foreman_episode_transitions VALUES ('factory-a', 'wake-1', 1, 1, 'opened', '${at(1)}');
       INSERT INTO foreman_archive VALUES ('factory-a', 1, 'wake-1', 1, 'event', '${at(1)}', 'entry 1');
+      INSERT INTO foreman_turn_claims VALUES ('factory-a', 'turn-1', 'episode-1', 1, '${at(1)}');
+      INSERT INTO foreman_episode_processes VALUES ('factory-a', 'episode-1', 4242, '${at(1)}');
+      INSERT INTO foreman_model_calls VALUES ('factory-a', 'episode-1', 'turn-1', 1, NULL, NULL, NULL, NULL, '${at(1)}');
     `);
     const stored: Record<(typeof TABLES)[number], string> = {
       foreman_wake_claims: `'factory-a', 'wake-1', 2, '${at(2)}'`,
       foreman_identity_versions: `'factory-a', 1, 9, '{"rewritten":true}', '${at(2)}'`,
       foreman_episode_transitions: `'factory-a', 'wake-1', 1, 1, 'refused', '${at(2)}'`,
       foreman_archive: `'factory-a', 1, 'wake-1', 1, 'outcome', '${at(2)}', 'rewritten'`,
+      foreman_turn_claims: `'factory-a', 'turn-1', 'episode-9', 9, '${at(2)}'`,
+      foreman_episode_processes: `'factory-a', 'episode-1', 9999, '${at(2)}'`,
+      foreman_model_calls: `'factory-a', 'episode-1', 'turn-1', 1, 5, 5, 5, 5, '${at(2)}'`,
     };
     const fresh: Record<(typeof TABLES)[number], string> = {
       foreman_wake_claims: `'factory-a', 'wake-2', 2, '${at(2)}'`,
       foreman_identity_versions: `'factory-a', 2, 9, '{"fresh":true}', '${at(2)}'`,
       foreman_episode_transitions: `'factory-a', 'wake-1', 1, 2, 'sealed', '${at(2)}'`,
       foreman_archive: `'factory-a', 2, 'wake-1', 1, 'outcome', '${at(2)}', 'entry 2'`,
+      foreman_turn_claims: `'factory-a', 'turn-2', 'episode-1', 2, '${at(2)}'`,
+      foreman_episode_processes: `'factory-a', 'episode-2', 4242, '${at(2)}'`,
+      foreman_model_calls: `'factory-a', 'episode-1', 'turn-1', 2, 1, NULL, NULL, 1, '${at(2)}'`,
     };
 
     for (const table of TABLES) {
@@ -440,7 +535,7 @@ describe("foreman archive durability", () => {
       { factory_id: "factory-a", wake_id: "wake-1", attempt: 2, step: 1, transition: "opened", at: at(3) },
     ]);
     const rows = TABLES.map((table) => countRows(db, table));
-    expect(rows).toEqual([1, 1, 3, 2]);
+    expect(rows).toEqual([1, 1, 3, 2, 0, 0, 0]);
     closeDb(db);
 
     db = openDbAt(dir);
@@ -527,5 +622,337 @@ describe("foreman archive durability", () => {
     if (!projection.ok) throw new Error(projection.error.code);
     expect(projection.value.identity.snapshot).toBe(snapshot);
     expect(projection.value.entries.map((entry) => entry.text)).toEqual([text]);
+  });
+});
+
+describe("foreman human turn claim", () => {
+  const human = (turnId: string, episodeId = "episode-1", text = "hello foreman", n = 1) => ({
+    factoryId: factoryId("factory-a"),
+    turnId,
+    episodeId,
+    occurredAt: at(n),
+    text,
+  });
+
+  it("claims a human turn once and answers duplicate with the first claim", async () => {
+    const db = await newDb();
+
+    const first = claimHumanTurn(db, human("turn-1", "episode-1", "first text", 1));
+    const duplicate = claimHumanTurn(db, human("turn-1", "episode-1", "second text", 2));
+
+    expect(first.outcome).toBe("claimed");
+    expect(first.claim).toEqual({
+      factoryId: factoryId("factory-a"),
+      turnId: "turn-1",
+      episodeId: "episode-1",
+      humanSequence: 1,
+      claimedAt: at(1),
+    });
+    expect(duplicate).toEqual({ outcome: "duplicate", claim: first.claim });
+    expect(findHumanTurn(db, { factoryId: factoryId("factory-a"), turnId: "turn-1" })).toEqual(
+      first.claim,
+    );
+    expect(findHumanTurn(db, { factoryId: factoryId("factory-a"), turnId: "turn-9" })).toBeUndefined();
+    expect(countRows(db, "foreman_turn_claims")).toBe(1);
+
+    const rows = db.connection
+      .prepare("SELECT sequence, attempt, kind, text FROM foreman_archive")
+      .all() as unknown as { sequence: number; attempt: number; kind: string; text: string }[];
+    expect(rows).toEqual([
+      { sequence: 1, attempt: 1, kind: "human", text: "first text" },
+    ]);
+  });
+
+  it("numbers each human turn of an episode with its own attempt", async () => {
+    const db = await newDb();
+
+    claimHumanTurn(db, human("turn-1", "episode-1", "one", 1));
+    const second = claimHumanTurn(db, human("turn-2", "episode-1", "two", 2));
+
+    expect(second.claim.humanSequence).toBe(2);
+    expect(
+      db.connection
+        .prepare("SELECT attempt FROM foreman_archive WHERE kind = 'human' ORDER BY sequence")
+        .all(),
+    ).toEqual([{ attempt: 1 }, { attempt: 2 }]);
+  });
+
+  it("writes the human row in the same transaction as its claim", async () => {
+    const db = await newDb();
+    db.connection.exec(
+      "CREATE TRIGGER reject_human BEFORE INSERT ON foreman_archive WHEN NEW.kind = 'human' BEGIN SELECT RAISE(ABORT, 'rejected'); END",
+    );
+
+    expect(() => claimHumanTurn(db, human("turn-1"))).toThrow(/rejected/);
+
+    expect(countRows(db, "foreman_turn_claims")).toBe(0);
+    expect(countRows(db, "foreman_archive")).toBe(0);
+    expect(db.connection.isTransaction).toBe(false);
+
+    db.connection.exec("DROP TRIGGER reject_human");
+    expect(claimHumanTurn(db, human("turn-1"))).toMatchObject({
+      outcome: "claimed",
+      claim: { humanSequence: 1 },
+    });
+  });
+});
+
+describe("foreman episode open", () => {
+  const snapshot = '{"standing":"standing text"}';
+  const open = (db: LeaseDb, episodeId: string) =>
+    openEpisode(db, { factoryId: factoryId("factory-a"), episodeId, snapshot });
+
+  it("opens one episode and freezes its identity version and cutoff", async () => {
+    const db = await newDb();
+    appendArchiveEntry(db, entryFor("factory-a", 1));
+    appendArchiveEntry(db, entryFor("factory-a", 2));
+
+    const record = open(db, "episode-1");
+
+    expect(record).toMatchObject({
+      factoryId: factoryId("factory-a"),
+      episodeId: "episode-1",
+      identityVersion: 1,
+      archiveAfter: 2,
+    });
+    expect(Date.parse(record.openedAt)).not.toBeNaN();
+    expect(
+      db.connection
+        .prepare(
+          "SELECT version, archive_after, snapshot, created_at FROM foreman_identity_versions WHERE factory_id = ?",
+        )
+        .get("factory-a"),
+    ).toEqual({
+      version: 1,
+      archive_after: 2,
+      snapshot,
+      created_at: record.openedAt,
+    });
+    expect(
+      db.connection
+        .prepare(
+          "SELECT attempt, step, transition, at FROM foreman_episode_transitions WHERE factory_id = ? AND wake_id = ?",
+        )
+        .all("factory-a", "episode-1"),
+    ).toEqual([{ attempt: 0, step: 1, transition: "opened", at: record.openedAt }]);
+
+    appendArchiveEntry(db, entryFor("factory-a", 3));
+    expect(open(db, "episode-2")).toMatchObject({ identityVersion: 2, archiveAfter: 3 });
+  });
+
+  it("lists open episodes with their pgid", async () => {
+    const db = await newDb();
+    const first = open(db, "episode-a");
+    const second = open(db, "episode-b");
+    recordEpisodeProcess(db, {
+      factoryId: factoryId("factory-a"),
+      episodeId: "episode-a",
+      pgid: 4242,
+    });
+
+    expect(listOpenEpisodes(db, factoryId("factory-a"))).toEqual([
+      { ...first, pgid: 4242 },
+      { ...second, pgid: null },
+    ]);
+
+    appendEpisodeTransition(db, {
+      factoryId: factoryId("factory-a"),
+      wakeId: "episode-a",
+      attempt: 0,
+      transition: "reclaimed",
+      at: at(5),
+    });
+    expect(listOpenEpisodes(db, factoryId("factory-a"))).toEqual([{ ...second, pgid: null }]);
+  });
+});
+
+describe("foreman model calls", () => {
+  it("stores an absent count as null and a reported one as its number", async () => {
+    const db = await newDb();
+
+    appendModelCall(db, {
+      factoryId: factoryId("factory-a"),
+      episodeId: "episode-1",
+      turnId: "turn-1",
+      callIndex: 1,
+      inputTokens: null,
+      cacheReadTokens: 120,
+      cacheWriteTokens: null,
+      outputTokens: 30,
+    });
+    appendModelCall(db, {
+      factoryId: factoryId("factory-a"),
+      episodeId: "episode-1",
+      turnId: "turn-1",
+      callIndex: 2,
+      inputTokens: null,
+      cacheReadTokens: null,
+      cacheWriteTokens: null,
+      outputTokens: null,
+    });
+
+    expect(
+      db.connection
+        .prepare(
+          "SELECT call_index, input_tokens, cache_read_tokens, cache_write_tokens, output_tokens FROM foreman_model_calls ORDER BY call_index",
+        )
+        .all(),
+    ).toEqual([
+      {
+        call_index: 1,
+        input_tokens: null,
+        cache_read_tokens: 120,
+        cache_write_tokens: null,
+        output_tokens: 30,
+      },
+      {
+        call_index: 2,
+        input_tokens: null,
+        cache_read_tokens: null,
+        cache_write_tokens: null,
+        output_tokens: null,
+      },
+    ]);
+  });
+});
+
+describe("foreman archive tail", () => {
+  const tailEntry = (n: number) => ({
+    factoryId: factoryId("factory-a"),
+    wakeId: "wake-1",
+    attempt: 1,
+    kind: "reply" as const,
+    occurredAt: at(n),
+    text: `row${n}`,
+  });
+
+  it("selects whole rows newest first under the byte budget and returns them oldest first", async () => {
+    const db = await newDb();
+    for (const n of [1, 2, 3, 4, 5, 6]) appendArchiveEntry(db, tailEntry(n));
+
+    const tail = listArchiveTail(db, {
+      factoryId: factoryId("factory-a"),
+      beforeSequence: 6,
+      byteBudget: 8,
+    });
+
+    expect(tail.map((entry) => entry.sequence)).toEqual([4, 5]);
+    expect(tail.map((entry) => entry.text)).toEqual(["row4", "row5"]);
+  });
+
+  it("never returns a partial row", async () => {
+    const db = await newDb();
+    for (const n of [1, 2, 3, 4, 5]) appendArchiveEntry(db, tailEntry(n));
+
+    // 8 selected bytes plus a 4-byte row is 12, so the third row does not fit and is dropped whole.
+    expect(
+      listArchiveTail(db, {
+        factoryId: factoryId("factory-a"),
+        beforeSequence: 6,
+        byteBudget: 11,
+      }).map((entry) => entry.text),
+    ).toEqual(["row4", "row5"]);
+
+    // A single row larger than the whole budget yields nothing rather than a truncated row.
+    expect(
+      listArchiveTail(db, {
+        factoryId: factoryId("factory-a"),
+        beforeSequence: 6,
+        byteBudget: 3,
+      }),
+    ).toEqual([]);
+  });
+});
+
+describe("foreman archive migration", () => {
+  const legacyEntry = (n: number): string =>
+    `('factory-a', ${n}, 'wake-1', 1, 'event', '${at(n)}', 'entry ${n}')`;
+
+  it("rebuilds a pre-human table and keeps every row, its sequence and its triggers", async () => {
+    const { db } = await legacyDb();
+    db.connection.exec(`
+      INSERT INTO foreman_archive VALUES ${legacyEntry(1)}, ${legacyEntry(2)};
+    `);
+    const before = db.connection
+      .prepare("SELECT * FROM foreman_archive ORDER BY sequence")
+      .all();
+
+    migrateForemanArchive(db);
+
+    expect(db.connection.prepare("SELECT * FROM foreman_archive ORDER BY sequence").all()).toEqual(
+      before,
+    );
+    expect(tableSql(db, "foreman_archive")).toMatch(/human/u);
+    expect(() =>
+      appendArchiveEntry(db, {
+        factoryId: factoryId("factory-a"),
+        wakeId: "episode-1",
+        attempt: 1,
+        kind: "human",
+        occurredAt: at(3),
+        text: "hello",
+      }),
+    ).not.toThrow();
+
+    expect(() => db.connection.exec("UPDATE foreman_archive SET text = text")).toThrow(/append-only/);
+    expect(() => db.connection.exec("DELETE FROM foreman_archive")).toThrow(/append-only/);
+    expect(() =>
+      db.connection.exec(
+        `INSERT OR REPLACE INTO foreman_archive VALUES ('factory-a', 1, 'wake-1', 1, 'outcome', '${at(1)}', 'rewritten')`,
+      ),
+    ).toThrow(/append-only/);
+  });
+
+  it("leaves a current table untouched", async () => {
+    const db = await newDb();
+    appendArchiveEntry(db, entryFor("factory-a", 1));
+    const rootpage = rootpageOf(db, "foreman_archive");
+    const sql = tableSql(db, "foreman_archive");
+
+    migrateForemanArchive(db);
+
+    expect(rootpageOf(db, "foreman_archive")).toBe(rootpage);
+    expect(tableSql(db, "foreman_archive")).toBe(sql);
+    expect(listArchiveEntries(db, factoryId("factory-a")).map((entry) => entry.text)).toEqual([
+      "entry 1",
+    ]);
+  });
+
+  it("rolls back and keeps the old table when the rebuild fails", async () => {
+    const { db } = await legacyDb();
+    db.connection.exec(`INSERT INTO foreman_archive VALUES ${legacyEntry(1)}`);
+    // A name the rebuild needs is taken, so its first statement fails inside the transaction.
+    db.connection.exec("CREATE TABLE foreman_archive_upgraded (blocker TEXT)");
+
+    expect(() => migrateForemanArchive(db)).toThrow(/already exists/u);
+
+    expect(db.connection.isTransaction).toBe(false);
+    expect(tableSql(db, "foreman_archive")).not.toMatch(/human/u);
+    expect(db.connection.prepare("SELECT * FROM foreman_archive").all()).toHaveLength(1);
+    expect(() =>
+      db.connection.exec(
+        `INSERT INTO foreman_archive VALUES ('factory-a', 2, 'wake-1', 1, 'human', '${at(2)}', 'hello')`,
+      ),
+    ).toThrow(/CHECK/u);
+  });
+
+  it("still refuses update, delete and same-key insert after a rebuild and a reopen", async () => {
+    const { dir, db } = await legacyDb();
+    db.connection.exec(`INSERT INTO foreman_archive VALUES ${legacyEntry(1)}`);
+    migrateForemanArchive(db);
+    closeDb(db);
+
+    const reopened = openDbAt(dir);
+
+    expect(() => reopened.connection.exec("UPDATE foreman_archive SET text = text")).toThrow(
+      /append-only/u,
+    );
+    expect(() => reopened.connection.exec("DELETE FROM foreman_archive")).toThrow(/append-only/u);
+    expect(() =>
+      reopened.connection.exec(
+        `INSERT OR REPLACE INTO foreman_archive VALUES ('factory-a', 1, 'wake-1', 1, 'outcome', '${at(1)}', 'rewritten')`,
+      ),
+    ).toThrow(/append-only/u);
+    expect(tableSql(reopened, "foreman_archive")).toMatch(/human/u);
   });
 });

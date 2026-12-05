@@ -26,6 +26,29 @@ export const EVENT_TEXT = "cell.ready → episode opened";
 export const OUTCOME_SEALED = "episode sealed (process exit), child reclaimed";
 export const OUTCOME_REFUSED = "episode refused before process start";
 export const OUTCOME_UNSUCCESSFUL = "episode ended without a clean seal/reclaim outcome";
+/** A human turn that was admitted and then ended without a reply. */
+export const OUTCOME_TURN_ABORTED = "human turn ended without a reply";
+/** The closed list of seal causes; each writes one rotation outcome row. */
+export const SEAL_REASONS = [
+  "growth-bound",
+  "idle-bound",
+  "drain",
+  "assertion-failed",
+  "turn-failed",
+  "deferral-expired",
+  "restart",
+] as const;
+export type SealReason = (typeof SEAL_REASONS)[number];
+/** `episode sealed (<reason>), child reclaimed`, one controlled copy per reason. */
+export const OUTCOME_ROTATED: Readonly<Record<SealReason, string>> = {
+  "growth-bound": "episode sealed (growth-bound), child reclaimed",
+  "idle-bound": "episode sealed (idle-bound), child reclaimed",
+  drain: "episode sealed (drain), child reclaimed",
+  "assertion-failed": "episode sealed (assertion-failed), child reclaimed",
+  "turn-failed": "episode sealed (turn-failed), child reclaimed",
+  "deferral-expired": "episode sealed (deferral-expired), child reclaimed",
+  restart: "episode sealed (restart), child reclaimed",
+};
 
 export type WakeRefusal = "unmeasurable" | "over-bound";
 export type EpisodeReason =
