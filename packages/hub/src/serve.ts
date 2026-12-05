@@ -1,16 +1,20 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { openLeaseDb, type LeaseDb } from "@mstar-factory/node";
+import { openLeaseDb, type FactoryId, type LeaseDb } from "@mstar-factory/node";
 import { createBus, type Bus } from "./bus.ts";
 import { oneLine, violationLine } from "./dsh/cli.ts";
+import { checkContract, contractsFor } from "./dsh/contract.ts";
 import { assertDsh, redactReport, type DshTarget, type GuardReport, type GuardViolation } from "./dsh/guard.ts";
 import { ensureInstalled, type InstallResult } from "./dsh/installer.ts";
 import { ManagedHomeError, openManagedHome, resolveManagedHome, type ManagedHome } from "./dsh/managed-home.ts";
 import { redact } from "./dsh/redact.ts";
 import { createRunner } from "./dsh/runner.ts";
-import { PROFILE_PATCHES } from "./dsh/snapshot.ts";
+import { openSdkSession } from "./dsh/sdk-runner.ts";
+import { PROFILE_PATCHES, loadGeneration } from "./dsh/snapshot.ts";
+import { createChildLease } from "./foreman-child-lease.ts";
 import { createForemanEpisodeService, type ForemanEpisodeService } from "./foreman-episode.ts";
+import { EPISODE_BOUNDS, createResidentEpisode, type ResidentEpisode } from "./foreman-resident.ts";
 import { startServer, type ServerHandle } from "./server.ts";
 import { createSigninService, platformOpenUrl, type SigninRuntime, type SigninService } from "./signin.ts";
 import { ensureStateDir, resolveStateDir } from "./state-dir.ts";
@@ -231,17 +235,55 @@ function productionEpisodes(runtime: SigninRuntime, db: LeaseDb): ForemanEpisode
     identity: runtime.dshHome,
     ownership: "marked",
   });
+  // Headless wakes and resident episodes contend through this one lease, so the factory never holds
+  // two turn-capable children.
+  const lease = createChildLease();
+  const generation = loadGeneration();
+  const sdkPatch = PROFILE_PATCHES.sdk;
+  // One resident target per factory: its restart accounting runs at construction, before its first turn.
+  const residents = new Map<FactoryId, ResidentEpisode>();
+  const resident = (factoryId: FactoryId): ResidentEpisode => {
+    const existing = residents.get(factoryId);
+    if (existing !== undefined) return existing;
+    const target = createResidentEpisode({
+      db,
+      factoryId,
+      lease,
+      open: (signal, onLaunched) =>
+        sdkPatch === null
+          ? Promise.resolve({ ok: false, code: "LAUNCH_FAILED", reclaim: { pgid: null, treeState: null } })
+          : openSdkSession(
+              { home, executable: runtime.executable, patch: sdkPatch },
+              {
+                initializeTimeoutMs: EPISODE_BOUNDS.initializeTimeoutMs,
+                promptTimeoutMs: EPISODE_BOUNDS.turnDeadlineMs,
+                processLifetimeMs: EPISODE_BOUNDS.processLifetimeMs,
+                signal,
+                onLaunched,
+              },
+            ),
+      assert: () => checkContract(contractsFor(generation).sdk, generation.snapshots.sdk).length === 0,
+      onAlarm: (alarm) => console.error(`hub: foreman resident alarm: ${alarm}`),
+    });
+    residents.set(factoryId, target);
+    return target;
+  };
   const service = createForemanEpisodeService({
     db,
     runner: createRunner({ home, executable: runtime.executable }),
     headlessArgs,
+    lease,
+    resident,
   });
   return {
     wake: (input) => service.wake(input),
+    turn: (input) => service.turn!(input),
+    conversationState: (factoryId) => service.conversationState!(factoryId),
     stop: async () => {
       try {
         await service.stop();
       } finally {
+        // One home, one close: the residents and the headless runner share it.
         home.close();
       }
     },

@@ -2,7 +2,7 @@
 
 ## Scope
 
-One factory-owned, headless-only Foreman event path: wake admission, Archive and Identity state, Working Set composition and measurement, one dsh process lifecycle, and the read-only timeline projection with its desktop view. It excludes SDK episodes, human input, tool action, offloading, distribution and live provider operations.
+One factory-owned Foreman path: wake admission, Archive and Identity state, Working Set composition and measurement, the bounded resident `sdk` episode beside the headless one-shot, and the read-only timeline projection with its desktop view. It excludes the hotline route and UI, event-wake deferral, degraded continuation, tool action, offloading, distribution and live provider operations.
 
 Two ADRs stay `proposed`; this page describes the named subset of them that is implemented:
 
@@ -14,7 +14,8 @@ Two ADRs stay `proposed`; this page describes the named subset of them that is i
 - The foreman profiles carry closed condensation rows and a literal `personaPrefix`; `composeFirstInput` composes the first input and the Phase 0 layout judge is fixed.
 - The managed dsh runtime and the supervised process launch/reclaim path exist.
 - `ForemanPort` is a port declaration with no production adapter; the headless episode service is the production Foreman path.
-- The factory owns Archive, Identity and factory-registry state in the Hub's lease database, runs one dsh child per admitted wake, and serves one read-only timeline route.
+- The factory owns Archive, Identity and factory-registry state in the Hub's lease database, runs at most one dsh child at a time through one child lease, and serves one read-only timeline route.
+- A bounded resident `sdk` episode carries human turns: `foreman-resident.ts` holds the baseline, the admitted history, the bounds and restart accounting; `foreman-episode.ts` exposes the `turn` and `conversationState` entries beside the headless `wake`.
 - The desktop console renders Hub status, sign-in state and the selected factory's Foreman timeline.
 
 ### Factory registry
@@ -79,6 +80,33 @@ Two ADRs stay `proposed`; this page describes the named subset of them that is i
 
 **Write order (admission order).** `opened` transition and `event` row `cell.ready → episode opened`; then either `refused` transition and outcome row `episode refused before process start`, or `admitted` transition, the run, the `reply` row when the verdict is completed, the `sealed` transition, `reclaimed` when the tree is proven gone, and finally the outcome row. `admitted` is appended only once the lease hold is taken and immediately before `runner.run`, so a wake that a shared holder or stop resolves to `null` records `opened → refused` and never claims admission. The outcome row copy is exactly the presentation contract's three `outcome` forms.
 
+### Resident episode runtime contract
+
+**Owner and wiring.** `packages/hub/src/foreman-resident.ts` owns one factory's resident episode: `createResidentEpisode(deps)` returns `{ submit, state, isOpen, seal, drain }`. `packages/hub/src/serve.ts`'s `productionEpisodes` builds one per factory over the managed home, shared with the headless path through one `ChildLease`, and passes the `open` seam (`openSdkSession` with `PROFILE_PATCHES.sdk`) and the `assert` seam (`checkContract(contractsFor(loadGeneration()).sdk, generation.snapshots.sdk)` is empty). `ForemanEpisodeService` gains optional `turn({ factoryId, turnId, text })` and `conversationState(factoryId)`; `stop()` drains every resident before the headless queue, and one home is closed once.
+
+**Admission ends at the claim.** `submit` decides in this fixed order, each step before any row: `hub-stopping` after `drain`; `latched` while the lease is; `busy` while a turn is in flight; `unmeasurable` or `over-bound` from `measureEpisodeWorkingSet`; `sdk-unavailable` when `assert()` is false and no episode is open (one alarm); `duplicate` from `findHumanTurn`; then a seal decided by `sealDecision` (growth or idle), a re-measure against the fresh baseline, `openEpisode` when none is open, `claimHumanTurn`, the lease acquire and the first or follow-up prompt. The human text is measured as delivered, so a marker collision is refused rather than rewritten into a pass, and is then `neutralizeMarkers(redact(text))` before it is stored or sent.
+
+**Composition.** The baseline is `composeEpisodeBaseline({ standing, tail })`: the frozen standing text, `STANDING_END`, then each tail row as `timeline <sequence> <kind>: <text>` with continuation lines re-prefixed. The first prompt of an episode is `composeFirstInput({ baseline, turn })`; every follow-up sends only its own text. Within an episode the baseline bytes are never re-sent or replaced, and a new episode re-freezes them from a fresh tail.
+
+**Measure and bounds.** `measureEpisodeWorkingSet` measures the would-be-resent projection — baseline, admitted texts and the candidate — as `Buffer.byteLength(JSON.stringify({ baseline, admitted, candidate }), "utf8")`. It reads no usage or cache counter. A marker collision or an empty standing text is `unmeasurable`; a payload over `EPISODE_WORKING_SET_LIMIT_BYTES` (the growth bound plus the reserved margin) is `over-bound`. `sealDecision({ now, lastAdmittedAt, projectedBytes, trigger })` is the whole seal rule: an outside trigger first, then `projectedBytes + reservedMarginBytes >= growthBoundBytes`, then `now - lastAdmittedAt >= idleBoundMs`. The bounds are seeds, marked as inferences until the implementing phase's measurement record says otherwise:
+
+| Bound | Seed | Measured |
+|---|---|---|
+| `turnDeadlineMs` | 300 000 | fake clock only |
+| `idleBoundMs` | 600 000 | fake clock only |
+| `deferralBoundMs` | 900 000 (> idle bound) | fake clock only |
+| `growthBoundBytes` | 524 288 | fake clock only |
+| `reservedMarginBytes` | 32 768 | not measured |
+| `tailBudgetBytes` | 16 384 | fake clock only |
+| `processLifetimeMs` | 86 400 000 (≤ 2 147 483 647) | not measured |
+| `initializeTimeoutMs` | 60 000 | not measured |
+
+**Seal and reclaim.** A seal waits for the turn boundary and closes the session; `drain()` aborts a turn in flight and seals with `drain`. The episode appends `sealed` and, only when the proof is `gone`, `reclaimed` (both at attempt 0) plus one controlled rotation copy. An `alive` or `unverified` proof latches the lease and raises one alarm; a proof is never dropped and no child remains after a reclaim. A turn past its deadline kills the tree, writes one `OUTCOME_TURN_ABORTED` row and seals with `turn-failed`; a refused prompt writes the aborted row and keeps the episode open; an open that fails releases the lease with its own proof.
+
+**Usage.** Each `PromptResult` usage report becomes one `appendModelCall` row, in order, as reported; a count the wire did not carry stays `NULL`. A refused prompt still records the usage folded so far.
+
+**Restart accounting.** Construction reads `listOpenEpisodes`. A recorded pgid is proved with `treeState`; `gone` closes the episode with `sealed`, `reclaimed` and the `restart` rotation copy, while `alive` or `unverified` closes only `sealed`, latches the lease and raises one alarm. Every `human` row without a following `reply` row in that episode gets one `OUTCOME_TURN_ABORTED` row. No previous dsh session is adopted and no prompt is replayed.
+
 ### Working Set admission contract
 
 **Serialization.** The Working Set is one string, the episode's first input: `composeFirstInput({ baseline, turn })` from `packages/hub/src/dsh/layout.ts`.
@@ -89,6 +117,8 @@ Two ADRs stay `proposed`; this page describes the named subset of them that is i
 - `turn` is the rendered rows in ascending `sequence` order, then the event line, joined by `\n`.
 
 **Measure and bound.** `measureWorkingSet` in `packages/hub/src/dsh/working-set.ts` returns the composed input and its size as `Buffer.byteLength(JSON.stringify(firstInput), "utf8")`: the bytes of the first input's JSON string payload, the two quotes included. The escaped payload is the measured unit because the request body carries the string JSON-escaped — a control character is one raw byte but six escaped bytes — so the raw UTF-8 length does not bound the body. `WORKING_SET_LIMIT_BYTES` is 128 KiB, and a payload above it is `over-bound`.
+
+**Episode measure.** The resident path measures beside the headless one: the baseline composed from the frozen standing text and the bounded tail, the texts admitted so far in the episode, and the candidate. Its hard ceiling is the growth bound plus the reserved margin, so a turn that would cross the growth bound is still measurable and seals the open episode first; only a payload past the ceiling is refused `over-bound`. The seal rule reads exactly `now`, `lastAdmittedAt`, `projectedBytes` and `trigger`; no usage or cache field is part of it.
 
 **Refusal before model admission.** A Working Set is refused, and `DshRunner.run` is not called, when:
 
@@ -243,7 +273,8 @@ A row whose `occurred_at` is not an ISO 8601 timestamp with an explicit offset i
 | Archive/Identity schema, append rules, replay and list reads | `packages/node/src/workspace/foreman-archive.ts`, created by `openLeaseDb` in `packages/node/src/workspace/lease.ts` |
 | Factory registry schema and row reads/writes | `packages/node/src/workspace/factory-registry.ts`, created by `openLeaseDb` in `packages/node/src/workspace/lease.ts` |
 | Factory store and startup hydration | `packages/hub/src/store.ts` |
-| Episode lifecycle and the controlled Archive copy | `packages/hub/src/foreman-episode.ts` |
+| Headless episode lifecycle and the controlled Archive copy | `packages/hub/src/foreman-episode.ts` |
+| Resident episode lifecycle, bounds, seal rule and restart accounting | `packages/hub/src/foreman-resident.ts` |
 | Marker framing and Working Set measurement | `packages/hub/src/dsh/framing.ts`, `packages/hub/src/dsh/working-set.ts` |
 | Reply redaction | `packages/hub/src/dsh/redact.ts` |
 | Hub routes, including `GET /foreman/timeline` | `packages/hub/src/server.ts` |
@@ -267,7 +298,7 @@ A row whose `occurred_at` is not an ISO 8601 timestamp with an explicit offset i
 
 ## Non-goals
 
-- SDK resident episodes, human hotline input, multi-turn continuity and degraded continuation.
+- The hotline route and UI, event-wake deferral (C1), degraded continuation and the controlled-tool carrier.
 - MCP/ten-tool carrier, deterministic fallback, write-ahead offloading and images.
 - Automatic credential-rejection recovery, distribution, and live provider/account/browser/device/signing/updater validation.
 - Composition of earlier reply and outcome history into a Working Set: replay ends at the episode's own opening `event` row.
