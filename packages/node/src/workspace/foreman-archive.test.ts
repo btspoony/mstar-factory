@@ -315,7 +315,7 @@ describe("foreman archive append-only", () => {
     }
   });
 
-  it("INSERT OR REPLACE on a stored key aborts and leaves the original row", async () => {
+  it("same-key INSERT OR REPLACE/IGNORE aborts, keeps the row, and a fresh key still inserts", async () => {
     const db = await newDb();
     db.connection.exec(`
       INSERT INTO foreman_wake_claims VALUES ('factory-a', 'wake-1', 1, '${at(1)}');
@@ -323,17 +323,32 @@ describe("foreman archive append-only", () => {
       INSERT INTO foreman_episode_transitions VALUES ('factory-a', 'wake-1', 1, 1, 'opened', '${at(1)}');
       INSERT INTO foreman_archive VALUES ('factory-a', 1, 'wake-1', 1, 'event', '${at(1)}', 'entry 1');
     `);
-    const replacement: Record<(typeof TABLES)[number], string> = {
-      foreman_wake_claims: `INSERT OR REPLACE INTO foreman_wake_claims VALUES ('factory-a', 'wake-1', 2, '${at(2)}')`,
-      foreman_identity_versions: `INSERT OR REPLACE INTO foreman_identity_versions VALUES ('factory-a', 1, 9, '{"rewritten":true}', '${at(2)}')`,
-      foreman_episode_transitions: `INSERT OR REPLACE INTO foreman_episode_transitions VALUES ('factory-a', 'wake-1', 1, 1, 'refused', '${at(2)}')`,
-      foreman_archive: `INSERT OR REPLACE INTO foreman_archive VALUES ('factory-a', 1, 'wake-1', 1, 'outcome', '${at(2)}', 'rewritten')`,
+    const stored: Record<(typeof TABLES)[number], string> = {
+      foreman_wake_claims: `'factory-a', 'wake-1', 2, '${at(2)}'`,
+      foreman_identity_versions: `'factory-a', 1, 9, '{"rewritten":true}', '${at(2)}'`,
+      foreman_episode_transitions: `'factory-a', 'wake-1', 1, 1, 'refused', '${at(2)}'`,
+      foreman_archive: `'factory-a', 1, 'wake-1', 1, 'outcome', '${at(2)}', 'rewritten'`,
+    };
+    const fresh: Record<(typeof TABLES)[number], string> = {
+      foreman_wake_claims: `'factory-a', 'wake-2', 2, '${at(2)}'`,
+      foreman_identity_versions: `'factory-a', 2, 9, '{"fresh":true}', '${at(2)}'`,
+      foreman_episode_transitions: `'factory-a', 'wake-1', 1, 2, 'sealed', '${at(2)}'`,
+      foreman_archive: `'factory-a', 2, 'wake-1', 1, 'outcome', '${at(2)}', 'entry 2'`,
     };
 
     for (const table of TABLES) {
       const before = db.connection.prepare(`SELECT * FROM ${table}`).all();
-      expect(() => db.connection.exec(replacement[table])).toThrow(/append-only/);
-      expect(db.connection.prepare(`SELECT * FROM ${table}`).all()).toEqual(before);
+      for (const verb of ["REPLACE", "IGNORE"] as const) {
+        expect(() =>
+          db.connection.exec(`INSERT OR ${verb} INTO ${table} VALUES (${stored[table]})`),
+        ).toThrow(/append-only/);
+        expect(db.connection.prepare(`SELECT * FROM ${table}`).all()).toEqual(before);
+      }
+
+      expect(() =>
+        db.connection.exec(`INSERT INTO ${table} VALUES (${fresh[table]})`),
+      ).not.toThrow();
+      expect(countRows(db, table)).toBe(2);
     }
   });
 });
