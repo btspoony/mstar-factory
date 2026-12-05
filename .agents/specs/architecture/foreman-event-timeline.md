@@ -1,0 +1,238 @@
+# Architecture: Foreman event timeline
+
+## Scope
+
+One factory-owned, headless-only Foreman event path: wake admission, Archive and Identity state, Working Set composition and measurement, one dsh process lifecycle, and the read-only timeline projection with its desktop view. It excludes SDK episodes, human input, tool action, offloading, distribution and live provider operations.
+
+Two ADRs stay `proposed`; this page describes the named subset of them that is implemented:
+
+- `.agents/adr/proposed/architecture/2026-12-03-foreman-continuous-timeline-and-cache-episodes.md`
+- `.agents/adr/proposed/architecture/2026-12-01-foreman-dsh-embedding-channel.md`
+
+## Current state
+
+- The foreman profiles carry closed condensation rows and a literal `personaPrefix`; `composeFirstInput` composes the first input and the Phase 0 layout judge is fixed.
+- The managed dsh runtime and the supervised process launch/reclaim path exist.
+- `ForemanPort` is a port declaration with no production adapter; the headless episode service is the production Foreman path.
+- The factory owns Archive and Identity state in the Hub's lease database, runs one dsh child per admitted wake, and serves one read-only timeline route.
+- The desktop console renders Hub status, sign-in state and the selected factory's Foreman timeline.
+
+### Archive and Identity contract
+
+**Owner and storage.** The node package owns the Archive/Identity contract: schema, append rules and the replay projection live in `packages/node/src/workspace/foreman-archive.ts`, beside the existing `lease.ts` persistence exemplar. Storage is the existing `<stateDir>/hub-state.sqlite` file on the Hub's existing `LeaseDb.connection`; `openLeaseDb` creates the Foreman tables idempotently. The Hub process is the only writer — it already opens that connection in `packages/hub/src/serve.ts` — and the module opens no connection of its own. There is no second runtime, no second database file and no Hub/node dual write; the Hub runs no Archive SQL of its own.
+
+**Schema.** Four append-only tables, one per data record below; the Working Set is never stored.
+
+| Table | Key | Other columns | Rule |
+|---|---|---|---|
+| `foreman_wake_claims` | `(factory_id, wake_id)` | `identity_version`, `claimed_at` | Insert once; the row is the deduplication fact. |
+| `foreman_identity_versions` | `(factory_id, version)` | `archive_after`, `snapshot`, `created_at` | Immutable; `version` is `MAX(version) + 1` per factory, `snapshot` is the frozen JSON, `archive_after` is the Archive high-water mark at freeze. |
+| `foreman_episode_transitions` | `(factory_id, wake_id, attempt, step)` | `transition`, `at` | Append-only; `step` is `MAX(step) + 1` per episode; `transition` is one of `opened`, `admitted`, `refused`, `sealed`, `reclaimed`. |
+| `foreman_archive` | `(factory_id, sequence)` | `wake_id`, `attempt`, `kind`, `occurred_at`, `text` | Append-only; `sequence` is `MAX(sequence) + 1` per factory; `kind` is `event`, `reply` or `outcome`. |
+
+`BEFORE UPDATE`, `BEFORE DELETE` and same-key `BEFORE INSERT` triggers on all four tables abort, so append-only is a storage invariant rather than a convention; a correction is a new row. The insert guard exists because `INSERT OR REPLACE` on an existing primary key would otherwise delete the conflicting row without firing the DELETE trigger. It is schema-local: it changes no `recursive_triggers` setting and no lease pragma. No `DomainErrorCode` is added: the only refusal is `NOT_FOUND` from the replay read.
+
+**Wake claim and Identity versioning.** `claimWake` is one `BEGIN IMMEDIATE` transaction that inserts the wake claim and freezes the next Identity version together. Redelivery of a claimed wake — in the same process or after a restart — returns `duplicate` with the original claim and writes nothing, so no second turn is created. A restart reopens the same file through `openLeaseDb`; every row survives.
+
+**Replay projection.** `replayProjection({ factoryId, identityVersion, throughSequence })` returns the immutable Identity version plus that factory's Archive entries whose `sequence` is greater than the version's `archive_after` and less than or equal to `throughSequence`, in ascending `sequence` order. `throughSequence` is required: an episode passes the `sequence` of its own `event` row, so its admitted input is exactly the rows admitted up to its opening and no later wake can change it. It is a pure read of stored rows, so the same Archive plus the same recorded version and cutoff rebuilds the same projection. `claimWake` freezes `archive_after` at the factory's current `MAX(sequence)` and replay ends at the episode's own opening `event` row, so a replayed timeline is exactly that row and a Working Set carries no earlier reply or outcome history.
+
+**Framing boundary.** Archive entries are structured rows with one column per field, so the storage layer has no text delimiter to collide with. Serialization framing of the Working Set is defined in [Working Set admission contract](#working-set-admission-contract); Archive text rules and the secret boundary in [Archive framing and secret boundary](#archive-framing-and-secret-boundary). The timeline projection consumes the same Archive `text` rules and screens a reply with the same `redact` boundary.
+
+### Headless episode runtime contract
+
+**Owner and shape.** `packages/hub/src/foreman-episode.ts` owns the episode lifecycle; `createForemanEpisodeService(deps)` returns `ForemanEpisodeService { wake(input: WakeInput): Promise<WakeResult>; stop(): Promise<void> }`. `WakeInput` is `{ factoryId, cellId, event: "cell.ready" }`. `WakeResult` is a controlled union — `duplicate`, `refused` with `unmeasurable` or `over-bound`, `sealed`, or `unsuccessful` with one of `completed`, `no-final`, `incomplete`, `runner-failed`, `child-unreclaimed`, `hub-stopping` — and never carries child output or a free-text diagnostic. The service holds no Archive SQL: it calls the node package's Archive operations.
+
+**Wake identity.** One Hub landing success is the one supported transition. `packages/hub/src/server.ts` calls `wake` immediately after the landed cell is stored and the `cell.created` bus event is emitted, as `void Promise.resolve().then(() => wake(...)).catch(() => undefined)`: not awaited, with a synchronous throw and an asynchronous rejection both swallowed there, so the landing response is unchanged and nothing becomes an unhandled rejection. The wake id is derived, never supplied: `wakeId = "cell.ready:" + cellId`, and the claim key is `(factory_id, wake_id)`. The same `(factoryId, cellId, event)` entering `wake` again — in the same process or after a restart — derives the same id; `claimWake` answers `duplicate` and the service writes no transition, no Archive row and starts no child.
+
+**Identity snapshot.** The snapshot handed to `claimWake` is `JSON.stringify({ standing: FOREMAN_STANDING })`: the constant standing text from `packages/hub/src/dsh/working-set.ts`. Only `archive_after` moves between versions, so a version is the replay starting point and the baseline carries no dynamic value.
+
+**One-child ownership.** One service owns at most one dsh child, through one queue and a `draining` flag. `wake` reads `stopped` before anything else: once the service is stopping or stopped it resolves `unsuccessful` with reason `hub-stopping` before `claimWake` and writes no row, so a landing that finishes after `stop()` can neither touch a closed db nor leave a claim. Otherwise `wake` claims, appends `opened` and the `event` row immediately — before the wake is enqueued, never when it is played — keeps that row's `sequence` as the episode's replay cutoff, then enqueues the claimed wake; a wake that arrives while a child is owned therefore waits. Every claimed wake has an opening record, even when `stop()` or the unreclaimed latch later refuses it; a duplicate writes nothing. When the drain finds the queue empty it clears `draining` and re-checks the queue once: a wake enqueued between the last empty check and the clear saw `draining` set and started no drain, so a non-empty queue after the clear restarts the drain, and a queued wake is never left unstarted. `stop()` refuses each queued wake (transition `refused`, outcome row `episode refused before process start`, reason `hub-stopping`), aborts the owned child and waits for its result before returning. A refused wake is terminal: the claim is insert-once, so the same event is never retried.
+
+**Runner and managed home.** Production composition does not widen `SigninRuntime`. It re-opens the home handed over as `dshHome: HomeIdentity` through `openManagedHome({ ok: true, path, identity, ownership: "marked" })`, keeping the opener's existing inode and marker verification, and builds the one `DshRunner` with `createRunner` over that home and the runtime's executable. A `DSH_HOME_*` refusal from the open is fail-closed: the Hub start fails with that error instead of running without episodes. A descriptor opened on a path that then fails is released in `finally`; the descriptor behind a built service is released when that service stops.
+
+**Outcome evidence.** Reply and seal evidence come from the protocol `final` event plus the process exit, through `DshRunner.run` only. The final frame is the last stdout line whose parsed frame has `type === "final"`, the rule `packages/hub/src/dsh/phase0.ts` already applies, and the reply text is that frame's `text` member. The episode is sealed only when `RunOutcome.ok` is `true` and that frame's `reason.kind` is `"completed"`. `RunOutcome.message`, `RunnerCode` and both raw streams are never stored, emitted or logged. The episode passes no `env` to the runner: the guard's allowlisted environment is the only one.
+
+**Reclaim sequence.** The runner's collection reclaims the tree once after the leader exits and reports survivors in `descendants`. `reclaimed` is appended when the run reports no survivors: a successful run, or a failed run whose `descendants` is `undefined`. A reported `alive` or `unverified` tree leaves the episode without a `reclaimed` transition, writes the unsuccessful outcome row, and latches the service as unreclaimed for the rest of its lifetime: no later wake starts a child. Every queued wake, and every wake that arrives afterwards, is refused the same way — transition `refused`, outcome row `episode refused before process start`, result `unsuccessful` with reason `child-unreclaimed` — so no claim stays pending and no second child is started while a tree is unproven. A sealed episode's outcome row is written only after its tree is proven gone.
+
+**Write order (admission order).** `opened` transition and `event` row `cell.ready → episode opened`; then either `refused` transition and outcome row `episode refused before process start`, or `admitted` transition, the run, the `reply` row when the verdict is completed, the `sealed` transition, `reclaimed` when the tree is proven gone, and finally the outcome row. The outcome row copy is exactly the presentation contract's three `outcome` forms.
+
+### Working Set admission contract
+
+**Serialization.** The Working Set is one string, the episode's first input: `composeFirstInput({ baseline, turn })` from `packages/hub/src/dsh/layout.ts`.
+
+- `baseline = standing + STANDING_END`. The replayed timeline is dynamic input and never enters the baseline.
+- Each replayed Archive row renders as `timeline <sequence> <kind>: <text>`, and every line break inside `text` starts a new line with the same prefix, so a reply cannot pose as another row.
+- The event line is `event: cell.ready cell <cellId>`.
+- `turn` is the rendered rows in ascending `sequence` order, then the event line, joined by `\n`.
+
+**Measure and bound.** `measureWorkingSet` in `packages/hub/src/dsh/working-set.ts` returns the composed input and its size as `Buffer.byteLength(JSON.stringify(firstInput), "utf8")`: the bytes of the first input's JSON string payload, the two quotes included. The escaped payload is the measured unit because the request body carries the string JSON-escaped — a control character is one raw byte but six escaped bytes — so the raw UTF-8 length does not bound the body. `WORKING_SET_LIMIT_BYTES` is 128 KiB, and a payload above it is `over-bound`.
+
+**Refusal before model admission.** A Working Set is refused, and `DshRunner.run` is not called, when:
+
+| Refusal | Condition |
+|---|---|
+| `unmeasurable` | The replay projection could not be read, or `identity.snapshot` is not JSON holding an object with a non-empty string `standing`. No default standing text exists. |
+| `unmeasurable` | `STANDING_END` or `BASELINE_END` occurs in the composed input other than exactly once each. |
+| `over-bound` | The JSON-escaped payload bytes exceed `WORKING_SET_LIMIT_BYTES`. |
+
+A refusal appends the `refused` transition and the outcome row `episode refused before process start`; no cache count, screen text or model output takes part in it. The measure's internal reason tags (`malformed-snapshot`, `marker-collision`) are implementation detail and do not cross the service boundary: `WakeResult` carries only `unmeasurable` or `over-bound`.
+
+### Archive framing and secret boundary
+
+**Marker rules.** The two protocol markers, `STANDING_END` and `BASELINE_END`, are inserted only by the composer. Any other text that reaches an Identity snapshot or an Archive row passes `neutralizeMarkers` first (`packages/hub/src/dsh/framing.ts`): each occurrence of a marker core, `[standing end]` or `[baseline end]`, with or without its line breaks, gets a full-width `]` (U+FF3D). The admission count above then verifies the invariant instead of trusting it. The read side never rewrites stored text: a colliding row is refused, and a correction is a new appended row. `packages/hub/src/dsh/layout.ts` is imported and not modified, so layout scanner behavior is unchanged.
+
+**Archive `text` rules.** `text` is one of exactly three sources:
+
+| `kind` | `text` | Source |
+|---|---|---|
+| `event` | `cell.ready → episode opened` | Factory literal; the presentation contract's `event` copy. No event payload or cell name. |
+| `reply` | `neutralizeMarkers(redact(replyText))` | The final frame's reply, secret-screened with `packages/hub/src/dsh/redact.ts`, plain text. |
+| `outcome` | One of the three controlled `outcome` copies of the presentation contract | Factory literal. No internal error text. |
+
+**Secret boundary.** Credentials stay in dsh's own store. The episode passes no environment to the runner, raw child output and runner diagnostics are neither stored nor emitted nor logged, and `ForemanEpisodeEvent` carries only `factoryId`, `cellId`, `status` and `reason`. The audit is one test that plants a `CREDENTIAL_SHAPES` value in the fake reply and in the fake runner's stderr and asserts it is absent from every Archive row, every emitted event and every argument of every `console.log`, `console.error`, `console.warn` and `console.info` call captured for the episode.
+
+**Headless profile and snapshots.** `packages/hub/src/dsh/profiles/foreman-headless.yml` disables the `session-title-llm` row, and the headless contract in `packages/hub/src/dsh/contract.ts` requires that row to exist and be disabled. The request-count evidence is the Phase 0 `COUNT headless-1 1` and `COUNT headless-2 1` lines of `layout-result.txt`. Because the profile dump changes, the snapshot generation in `packages/hub/src/dsh/snapshots/` is regenerated and published by the Phase 0 procedure's `--publish` mode, the only writer of the current generation; the JSON files are never edited by hand.
+
+### Timeline presentation contract
+
+The status window contains one section headed `Foreman timeline — {factory_display_name}` for the selected factory. It renders records in ascending Archive `sequence` order, the order the factory admitted them. There is no cross-factory aggregation, pagination, composer, retry control, tool output renderer or second window.
+
+#### Record fields and row copy
+
+Each projected timeline record has exactly these fields:
+
+| Field | Required product contract |
+|---|---|
+| `sequence` | Monotonically increasing integer within the factory; stable row key and sort order, not displayed. |
+| `occurred_at` | ISO 8601 timestamp with an explicit offset; rendered as local 24-hour `HH:mm` and exposed to assistive technology as the full localized date, time and zone. |
+| `kind` | One of `event`, `reply` or `outcome`; selects the controlled summary form below. |
+| `summary` | Complete secret-screened plain-text row copy, excluding the timestamp. Raw Archive payloads, internal error text, credentials and tool/provider payloads are never supplied as substitutes. |
+
+The `summary` forms are exact:
+
+| `kind` / outcome | Visible summary after the timestamp |
+|---|---|
+| `event` | `{event_name} → episode opened`; the initial supported event yields `cell.ready → episode opened`. |
+| `reply` | `foreman reply: "{reply_text}"`; the full secret-screened reply is plain text, not Markdown, HTML or tool output. |
+| `outcome` — sealed and reclaimed successfully | `episode sealed (process exit), child reclaimed` |
+| `outcome` — admission refused before process start | `episode refused before process start` |
+| `outcome` — every other unsuccessful terminal result | `episode ended without a clean seal/reclaim outcome` |
+
+A record missing any required field, or a response with an invalid field value, is not partially rendered. The read is treated as failed and enters `unavailable` or `stale-read` according to whether last-good records exist.
+
+#### View states and exact copy
+
+| State | Entry condition | Visible content |
+|---|---|---|
+| `loading` | Initial read with no cached records | Heading plus `Loading Foreman timeline…`; no empty-state copy. During a later refresh, existing rows remain visible instead of a loading-only view. |
+| `empty` | Successful read containing zero records | Heading plus `No Foreman timeline records yet.` |
+| `records` | Successful read containing one or more valid records | Heading and the ordered rows; no additional status copy. |
+| `unavailable` | Failed or malformed read with no last-good records | Heading plus `Foreman timeline is unavailable. Reopen this window to try again.` No partial or fabricated rows. |
+| `stale-read` | Failed or malformed refresh with last-good records | Heading, all last-good rows, plus `Foreman timeline could not be refreshed. Showing the last loaded records.` |
+
+#### Accessibility behavior
+
+- The visible heading labels a semantic `section`; records are an ordered list (`ol`/`li`) in the same ascending order as the visual rows.
+- Each timestamp uses a machine-readable `time` element. Its accessible name includes the full localized date, time and zone even though the visible time is `HH:mm`.
+- Loading, empty, unavailable and stale-read messages occupy one polite, atomic status region (`role="status"`, `aria-live="polite"`). The section is `aria-busy` while a read is pending. State changes never move focus.
+- After initial rendering, appended rows are announced politely as additions without re-announcing the whole list. The decorative arrow in an event row is hidden from accessibility APIs; its accessible event text is `{event_name}, episode opened`.
+- Stale and unavailable meaning is always visible text, never color or an icon alone. Long replies wrap without truncation and preserve line breaks. Rows have no interactive controls and remain in normal reading order.
+
+### Timeline read contract
+
+**Hub route.** `GET /foreman/timeline` is the only timeline read. It passes the same Origin-then-bearer gate as `GET /signin` (the `refused()` closure in `packages/hub/src/server.ts`), reads no request body and writes nothing.
+
+| Condition | Answer |
+|---|---|
+| Bearer missing or wrong | 401 `UNAUTHORIZED`, fixed text; nothing of the request is echoed |
+| Origin not allowed | 403 `ORIGIN_REFUSED` |
+| Hub shutting down | 503 `SHUTTING_DOWN` |
+| No factory exists | 404 `NOT_FOUND` |
+| A stored row breaks the Archive `text` rules | 503 `TIMELINE_UNAVAILABLE` with `details.sequence`; the row text is never echoed |
+| Otherwise | 200 `{ factoryName, records }` with `factoryName` = `redact(factory.name)`; `records` is `[]` for a factory without rows |
+
+**Selected factory.** The route takes no factory id: it projects the first entry of the Hub's factory list. The factory name is redacted before it crosses the wire, so a credential-shaped name never reaches the webview; a readable factory still answers 200, and a name that redacts to nothing fails the read as `HUB_BAD_RESPONSE` on the desktop side.
+
+**Projection.** `projectTimeline` in `packages/hub/src/foreman-timeline.ts` maps `listArchiveEntries` of that factory, in ascending `sequence`, to records with exactly `sequence`, `occurred_at`, `kind` and `summary`. It never rewrites a row; the first row that breaks a rule fails the whole read. `projectTimeline`, `redact`, `TimelineRecord` and `TimelineSnapshot` are exported from `@mstar-factory/hub`, so a desktop fixture test can run the production functions.
+
+| `kind` | `summary` | Refused when |
+|---|---|---|
+| `event` | the row `text` | `text` is not exactly the `EVENT_TEXT` copy `cell.ready → episode opened` |
+| `reply` | `foreman reply: "` + `text` + `"` | `redact(text)` differs from `text`: a credential shape survived the write boundary |
+| `outcome` | the row `text` | `text` is not one of the three controlled outcome copies |
+
+A row whose `occurred_at` is not an ISO 8601 timestamp with an explicit offset is refused the same way, whatever its `kind`. So is a value that matches that shape without naming a real instant: an out-of-range month, hour, minute or second, or a calendar day that does not exist (30 February, 31 April, 29 February outside a leap year). The Hub is the first value-validation boundary; the desktop shell repeats the check before IPC.
+
+**Desktop command.** `read_foreman_timeline` takes no argument from the webview. The Rust shell sends one loopback GET with the bearer `read_hub_token` cached; the bearer, the raw body and the row text of a refusal never cross IPC. The shell judges the answer the way `probe_result` judges `/env`: every non-2xx answer is `TIMELINE_UNAVAILABLE` with one fixed message, `foreman timeline unavailable: TIMELINE_UNAVAILABLE` — the refusal body is neither parsed nor interpolated — and a 2xx answer is `HUB_BAD_RESPONSE` when it is not a four-field snapshot (a missing, extra or unknown field, an unknown `kind`, an empty factory name or a non-ascending `sequence`) or when a record's `occurred_at` passes the Hub's offset shape but does not parse as a real RFC 3339 instant. Each `occurred_at` is checked twice on the shell side: the offset shape, then `chrono` `DateTime::parse_from_rfc3339` — `chrono` is a direct dependency of the desktop crate at the locked `0.4.45` with `default-features = false`. The Hub is the first boundary, the shell the second. The webview receives `{ factoryName, records }` and nothing else, and TypeScript performs no second shape check.
+
+**Refresh and state mapping.** The console refresh reads the timeline once, between the sign-in reconciliation and the environment probe: on the initial load, the refresh button and a refresh after `hub.disconnected`. There is no timeline event, bus type or subscription. A read that fails, is refused or is malformed is one failed read: with rows from a last successful read on screen it is `stale-read` and every row stays; otherwise it is `unavailable` and no row is shown. A failed refresh after a successful empty read is `unavailable`. While a read is pending the section is `aria-busy` and rows already on screen stay instead of a loading-only view. The heading reads `Foreman timeline` until a successful read names the factory. Each read takes the next number of a monotonically increasing read generation, and only the latest read may publish its pending or settled outcome: an older response never clears `aria-busy` and never overwrites newer records. Once a successful read has named the factory, every later view keeps that name — a failed empty read shows `unavailable` under the same heading — and the next successful read announces the rows the view did not have. The order is the same for every read outcome — timeline read, state publish, environment probe: an invalid timestamp is rejected at IPC and published as a normal failed read, never thrown during rendering.
+
+### Event and episode lifecycle
+
+1. A supported cell-transition event enters with a stable `wakeId`.
+2. The factory claims the wake once and freezes an Identity version.
+3. The headless adapter composes baseline before event input and measures the Working Set.
+4. An unmeasurable or over-bound turn is refused before any model call and recorded as a terminal episode outcome.
+5. An admissible turn starts one headless process; reply evidence comes from the final event plus process exit.
+6. The episode seals on process exit and records reclaim evidence; no child remains.
+
+### Data records
+
+| Record | Required identity | Mutability | Notes |
+|---|---|---|---|
+| Wake claim | `factory_id`, `wake_id` | Insert once | Redelivery/restart deduplication. |
+| Identity version | `factory_id`, version | Immutable | Frozen baseline source. |
+| Episode | `factory_id`, `wake_id`, attempt | Append-only transitions | Open/admit/seal/reclaim. |
+| Archive entry | `factory_id`, sequence | Append-only | Timeline and replay source. |
+| Working Set | episode id | Disposable | Measured request projection; never a record. |
+
+## Invariants
+
+- Wake redelivery, including after restart, produces one episode attempt and at most one headless spawn.
+- Every claimed wake has an `opened` transition and an `event` row before it waits or is refused; a duplicate writes none.
+- Archive plus the recorded Identity version and the episode's opening `sequence` rebuild the factory-authored replay projection exactly; a later Archive append does not change it.
+- Baseline precedes dynamic input in the first request; no dynamic value enters the frozen baseline.
+- Unmeasurable or over-bound Working Sets are refused before model admission.
+- Headless process exit seals the episode; final outcome requires protocol evidence and clean reclaim.
+- No cache field participates in routing, sealing, acceptance or escalation.
+- Timeline rows contain only `sequence`, `occurred_at`, `kind` and `summary`, appear in ascending `sequence` order and use the exact controlled copy in the presentation contract.
+- The timeline exposes the labelled section, ordered list, machine-readable timestamps, polite status announcements and focus-stable updates defined above; replies remain full plain text and state meaning is not color-only.
+- The read-only timeline survives window reload without changing Archive, Identity or episode state and exposes no credential, token or raw tool secret.
+- The timeline read writes nothing and never rewrites or partially renders a stored row; a row outside the Archive `text` rules fails the whole read.
+- Only the latest timeline read may change the view: an older response never clears `aria-busy` and never overwrites newer records.
+- A view keeps the factory name once a successful read has named it, and the next successful read announces the rows it did not have.
+- The desktop shell accepts a timeline answer only when every `occurred_at` is a real RFC 3339 instant; a malformed 200 is `HUB_BAD_RESPONSE`, is published like any other failed read, and the refresh still continues to the environment probe.
+
+## Where it lives
+
+| Concern | Path |
+|---|---|
+| Archive/Identity schema, append rules, replay and list reads | `packages/node/src/workspace/foreman-archive.ts`, created by `openLeaseDb` in `packages/node/src/workspace/lease.ts` |
+| Episode lifecycle and the controlled Archive copy | `packages/hub/src/foreman-episode.ts` |
+| Marker framing and Working Set measurement | `packages/hub/src/dsh/framing.ts`, `packages/hub/src/dsh/working-set.ts` |
+| Reply redaction | `packages/hub/src/dsh/redact.ts` |
+| Hub routes, including `GET /foreman/timeline` | `packages/hub/src/server.ts` |
+| Timeline projection | `packages/hub/src/foreman-timeline.ts` |
+| Loopback HTTP and WebSocket client | `apps/desktop/src-tauri/src/hub.rs` |
+| IPC commands and answer judging | `apps/desktop/src-tauri/src/commands.rs` |
+| RFC 3339 validation of `occurred_at` on the shell side | `chrono` (`apps/desktop/src-tauri/Cargo.toml`, `default-features = false`), used in `apps/desktop/src-tauri/src/commands.rs` |
+| Timeline view state and row model | `apps/desktop/src/timeline.ts` |
+| Console refresh flow | `apps/desktop/src/status.ts` |
+| Console document and DOM wiring | `apps/desktop/index.html`, `apps/desktop/src/main.ts` |
+
+## Change obligations
+
+- A change to the Archive `text` rules, the controlled outcome copies or the event copy updates the projection's refusal rules and the presentation contract's row copy in the same change.
+- A new Archive `kind`, record field or timestamp format updates `foreman-timeline.ts`, the Rust snapshot types and `timeline.ts` together; a field reaches the webview only by being named in all three.
+- A change to `authorize`, to the console refresh sequence or to `TokenCell` custody re-checks the timeline route gate and the `read_foreman_timeline` command.
+- A change to the `replayProjection` cutoff, or to where the `opened` transition and the `event` row are written, updates `foreman-archive.test.ts`, `foreman-episode.test.ts` and the Working Set serialization together.
+- A change to a view state, its entry condition or its copy updates the presentation contract and the fixture tests that assert it.
+- A factory picker or a timeline change notification is a design change: it reopens this read contract before any code lands.
+
+## Non-goals
+
+- SDK resident episodes, human hotline input, multi-turn continuity and degraded continuation.
+- MCP/ten-tool carrier, deterministic fallback, write-ahead offloading and images.
+- Automatic credential-rejection recovery, distribution, and live provider/account/browser/device/signing/updater validation.
+- Composition of earlier reply and outcome history into a Working Set: replay ends at the episode's own opening `event` row.
+- Full timeline-ADR acceptance or promotion.
