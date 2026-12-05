@@ -664,10 +664,12 @@ if (entry !== undefined && resolve(entry) === fileURLToPath(import.meta.url)) {
     console.log(`fixture: ${countsText(result.counts)}`);
     process.exit(0);
   }
+  const label =
+    result.reason === "drift" ? "fixture drift" : result.reason.replace("-", " ");
   console.error(
     result.owed === "unknown"
       ? "owed: unknown"
-      : `${result.reason}: owed ${countsText(result.owed)}`,
+      : `${label}: owed ${countsText(result.owed)}`,
   );
   if (result.detail !== undefined) console.error(result.detail);
   process.exit(1);

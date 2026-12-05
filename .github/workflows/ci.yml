@@ -18,6 +18,7 @@ jobs:
           node-version: 24.22.3
           cache: pnpm
       - run: pnpm install --frozen-lockfile
+      - run: pnpm --filter @mstar-factory/desktop design:check
       - run: pnpm typecheck
       - run: pnpm test
       - run: pnpm lint

@@ -8,7 +8,9 @@
     "dev:frontend": "vite",
     "build": "vite build",
     "typecheck": "tsc --noEmit",
-    "test": "vitest run"
+    "test": "vitest run",
+    "design:write": "node design/fixture.ts --write",
+    "design:check": "node design/fixture.ts --check"
   },
   "dependencies": {
     "@mstar-factory/hub": "workspace:*",
