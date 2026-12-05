@@ -15,6 +15,7 @@ import { worktreePathFor } from "@mstar-factory/node/src/workspace/worktree.js";
 import { createBus, type Bus, type BusEvent } from "./bus.js";
 import type { TreeChild, TreeExit, TreeOptions } from "./dsh/process.js";
 import type { ProbeReport } from "./env-probe.js";
+import type { ForemanEpisodeService, WakeInput, WakeResult } from "./foreman-episode.js";
 import { startServer, type HubDeps, type ServerHandle } from "./server.js";
 import { createSigninService, type SigninAttempt, type SigninRuntime, type SigninService } from "./signin.js";
 import { createStore } from "./store.js";
@@ -153,6 +154,20 @@ async function startHub(port = 0, db?: LeaseDb, extra: Partial<HubDeps> = {}): P
   const hub: Hub = { server, base: `http://127.0.0.1:${server.port}`, deps };
   started.push(hub);
   return hub;
+}
+
+/** An episode service stub: `wake` records the input, and `run` supplies a result a test can hold open. */
+function recordingEpisodes(
+  wakes: WakeInput[],
+  run: () => Promise<WakeResult> = () => Promise.resolve({ status: "duplicate" }),
+): ForemanEpisodeService {
+  return {
+    wake: (input) => {
+      wakes.push(input);
+      return run();
+    },
+    stop: () => Promise.resolve(),
+  };
 }
 
 async function send(
@@ -442,6 +457,51 @@ describe("hub server", () => {
 
     const status = await send(base, "GET", "/status");
     expect(status.body).toEqual({ factories: [factory], cells: [cell], pending: [] });
+  });
+
+  it("wakes one cell.ready episode after a landing succeeds and leaves the 201 body unchanged", async () => {
+    const wakes: WakeInput[] = [];
+    // Held open: the landing must answer 201 without waiting for the episode to settle.
+    const held = new Promise<WakeResult>(() => undefined);
+    const { base } = await startHub(0, undefined, { episodes: recordingEpisodes(wakes, () => held) });
+    const repo = await newRepo();
+    const factory = await createFactory(base);
+
+    const created = await createCell(base, factory.id, { repo, charterText: "# charter\n" });
+
+    expect(created.status).toBe(201);
+    const cell = aCellBody(created.body);
+    expect(cell.state).toBe("READY");
+    expect(wakes).toEqual([{ factoryId: factory.id, cellId: cell.id, event: "cell.ready" }]);
+  });
+
+  it("does not wake when the landing fails", async () => {
+    const db = await newDb();
+    const wakes: WakeInput[] = [];
+    // The mount hold write fails, so no cell lands and the refusal answers instead of a 201.
+    const { base } = await startHub(0, dbFailingOn(db, "INSERT INTO mount_holds").db, {
+      episodes: recordingEpisodes(wakes),
+    });
+    const repo = await newRepo();
+    const factory = await createFactory(base);
+
+    const refused = await createCell(base, factory.id, { repo, charterText: "# charter\n" });
+
+    expect(refused.status).toBe(409);
+    expect(anErrorBody(refused.body).code).toBe("LANDING_FAILED");
+    expect(wakes).toEqual([]);
+  });
+
+  it("does not wake when no episode service is configured", async () => {
+    const { base, deps } = await startHub();
+    const repo = await newRepo();
+    const factory = await createFactory(base);
+
+    const created = await createCell(base, factory.id, { repo, charterText: "# charter\n" });
+
+    expect(deps.episodes).toBeUndefined();
+    expect(created.status).toBe(201);
+    expect(aCellBody(created.body).state).toBe("READY");
   });
 
   it("takes the first free pool slice and skips one already leased", async () => {

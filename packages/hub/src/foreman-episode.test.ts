@@ -524,4 +524,39 @@ describe("foreman episode service", () => {
     }
     expect(calls).toHaveLength(1);
   });
+
+  it("keeps token-shaped fixtures out of the archive, the bus and logs", async () => {
+    const db = open(await newDir());
+    const events: ForemanEpisodeEvent[] = [];
+    const token = `sk-${"b".repeat(32)}`;
+    expect(CREDENTIAL_SHAPES.some((shape) => new RegExp(shape.source, shape.flags).test(token))).toBe(true);
+
+    // Every Hub log call for the duration of the episode, as its own argument list.
+    const calls: unknown[][] = [];
+    const capture = (...args: unknown[]): void => {
+      calls.push(args);
+    };
+    const originals = { log: console.log, error: console.error, warn: console.warn, info: console.info };
+    console.log = capture;
+    console.error = capture;
+    console.warn = capture;
+    console.info = capture;
+    try {
+      // The reply and the child's own diagnostics both carry the value; neither may cross the boundary.
+      const { runner } = recorder(() => Promise.resolve(completed(`done ${token}`, `stderr ${token}`)));
+      expect(await service(db, runner, events).wake(input())).toEqual({ status: "sealed" });
+    } finally {
+      console.log = originals.log;
+      console.error = originals.error;
+      console.warn = originals.warn;
+      console.info = originals.info;
+    }
+
+    // Both channels were live: the reply row exists and the sealed event was published.
+    expect(forWake(db, "cell-1").map((row) => row.kind)).toEqual(["event", "reply", "outcome"]);
+    expect(events.map((event) => event.status)).toEqual(["sealed"]);
+    for (const row of rows(db)) expect(JSON.stringify(row)).not.toContain(token);
+    expect(JSON.stringify(events)).not.toContain(token);
+    for (const args of calls) for (const arg of args) expect(JSON.stringify(arg) ?? "").not.toContain(token);
+  });
 });
