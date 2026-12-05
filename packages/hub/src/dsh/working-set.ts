@@ -13,6 +13,12 @@ export const FOREMAN_STANDING = [
 /** Limit of the composed first input, measured on its JSON string payload (the two quotes included), in UTF-8 bytes. */
 export const WORKING_SET_LIMIT_BYTES = 128 * 1024;
 
+/**
+ * The resident projection's hard ceiling: the growth bound plus the reserved margin a fresh episode
+ * may admit. Kept beside `EPISODE_BOUNDS`; the two move together.
+ */
+export const EPISODE_WORKING_SET_LIMIT_BYTES = 524_288 + 32_768;
+
 export interface WorkingSetInput {
   /** The Identity snapshot's standing text. */
   readonly standing: string;
@@ -101,8 +107,8 @@ export function measureEpisodeWorkingSet(input: EpisodeWorkingSetInput): Episode
     JSON.stringify({ baseline, admitted: input.admitted, candidate: input.candidate }),
     "utf8",
   );
-  if (bytes > WORKING_SET_LIMIT_BYTES) {
-    return { ok: false, refusal: "over-bound", bytes, limit: WORKING_SET_LIMIT_BYTES };
+  if (bytes > EPISODE_WORKING_SET_LIMIT_BYTES) {
+    return { ok: false, refusal: "over-bound", bytes, limit: EPISODE_WORKING_SET_LIMIT_BYTES };
   }
   return { ok: true, baseline, bytes };
 }

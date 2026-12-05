@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { BASELINE_END, STANDING_END } from "./layout.ts";
 import {
+  EPISODE_WORKING_SET_LIMIT_BYTES,
   FOREMAN_STANDING,
   WORKING_SET_LIMIT_BYTES,
   composeEpisodeBaseline,
@@ -181,14 +182,14 @@ describe("episode working set", () => {
       standing,
       tail,
       admitted: [],
-      candidate: "x".repeat(WORKING_SET_LIMIT_BYTES),
+      candidate: "x".repeat(EPISODE_WORKING_SET_LIMIT_BYTES),
     });
 
     expect(measure.ok).toBe(false);
     if (measure.ok) return;
     expect(measure.refusal).toBe("over-bound");
     if (measure.refusal !== "over-bound") return;
-    expect(measure.limit).toBe(WORKING_SET_LIMIT_BYTES);
-    expect(measure.bytes).toBeGreaterThan(WORKING_SET_LIMIT_BYTES);
+    expect(measure.limit).toBe(EPISODE_WORKING_SET_LIMIT_BYTES);
+    expect(measure.bytes).toBeGreaterThan(EPISODE_WORKING_SET_LIMIT_BYTES);
   });
 });

@@ -1,11 +1,14 @@
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { spawn, type ChildProcess } from "node:child_process";
 import {
+  appendArchiveEntry,
   claimHumanTurn,
   factoryId,
   listArchiveEntries,
+  listArchiveTail,
   openEpisode,
   openLeaseDb,
   recordEpisodeProcess,
@@ -13,7 +16,12 @@ import {
 } from "@mstar-factory/node";
 import type { PromptOutcome, PromptResult, SdkOpenOutcome, SdkSession, SdkUsage } from "./dsh/sdk-runner.ts";
 import type { TreeState } from "./dsh/process.ts";
-import { FOREMAN_STANDING, composeEpisodeBaseline } from "./dsh/working-set.ts";
+import {
+  EPISODE_WORKING_SET_LIMIT_BYTES,
+  FOREMAN_STANDING,
+  composeEpisodeBaseline,
+  measureEpisodeWorkingSet,
+} from "./dsh/working-set.ts";
 import { createChildLease, type ChildLease } from "./foreman-child-lease.ts";
 import { OUTCOME_ROTATED, OUTCOME_TURN_ABORTED, type SealReason } from "./foreman-episode.ts";
 import {
@@ -29,6 +37,7 @@ const CLOCK = Date.parse("2026-12-06T00:00:00.000Z");
 
 const dirs: string[] = [];
 const dbs: LeaseDb[] = [];
+const children: ChildProcess[] = [];
 
 async function newDir(): Promise<string> {
   const dir = await mkdtemp(join(tmpdir(), "mstar-resident-"));
@@ -43,6 +52,15 @@ function open(dir: string): LeaseDb {
 }
 
 afterEach(async () => {
+  for (const child of children.splice(0)) {
+    if (child.pid !== undefined) {
+      try {
+        process.kill(-child.pid, "SIGKILL");
+      } catch {
+        // Already gone.
+      }
+    }
+  }
   for (const db of dbs.splice(0)) db.close();
   await Promise.all(dirs.splice(0).map((dir) => rm(dir, { recursive: true, force: true })));
 });
@@ -172,8 +190,9 @@ describe("sealDecision", () => {
     expect(sealDecision({ ...base, now: idleAt })).toBe("idle-bound");
     expect(sealDecision({ ...base, now: idleAt - 1 })).toBeNull();
     expect(sealDecision({ ...base, now: 9_999_999, lastAdmittedAt: 9_999_999 })).toBeNull();
-    expect(sealDecision({ ...base, projectedBytes: EPISODE_BOUNDS.growthBoundBytes })).toBe("growth-bound");
-    expect(sealDecision({ ...base, projectedBytes: EPISODE_BOUNDS.growthBoundBytes - 1 })).toBeNull();
+    const growthAt = EPISODE_BOUNDS.growthBoundBytes - EPISODE_BOUNDS.reservedMarginBytes;
+    expect(sealDecision({ ...base, projectedBytes: growthAt })).toBe("growth-bound");
+    expect(sealDecision({ ...base, projectedBytes: growthAt - 1 })).toBeNull();
     expect(sealDecision({ ...base, trigger: "drain" })).toBe("drain");
     // The outside trigger wins over a bound that also holds.
     expect(
@@ -250,7 +269,7 @@ describe("resident episode", () => {
     const db = open(await newDir());
     const { episode, openCalls } = resident(db);
 
-    const result = await episode.submit({ turnId: "turn-1", text: "x".repeat(160 * 1024) });
+    const result = await episode.submit({ turnId: "turn-1", text: "x".repeat(EPISODE_WORKING_SET_LIMIT_BYTES) });
 
     expect(result).toEqual({ status: "refused", reason: "over-bound" });
     expect(rows(db)).toEqual([]);
@@ -440,6 +459,250 @@ describe("resident episode", () => {
     expect(openCalls).toHaveLength(1);
     expect(session.prompts).toHaveLength(2);
     expect(episode.isOpen()).toBe(true);
+  });
+});
+
+
+describe("resident follower turns and bounds", () => {
+  it("N turns in one episode open one session", async () => {
+    const db = open(await newDir());
+    const session = fakeSession();
+    const { episode, openCalls } = resident(db, { session });
+
+    for (const turnId of ["turn-1", "turn-2", "turn-3"]) {
+      expect(await episode.submit({ turnId, text: `text ${turnId}` })).toMatchObject({ status: "admitted" });
+      await idle(episode);
+    }
+
+    expect(openCalls).toHaveLength(1);
+    expect(session.prompts).toHaveLength(3);
+    expect(rows(db, "human")).toHaveLength(3);
+    expect(episodeTransitions(db)).toEqual(["opened"]);
+  });
+
+  it("a follow-up sends only its own text", async () => {
+    const db = open(await newDir());
+    const session = fakeSession();
+    const { episode } = resident(db, { session });
+
+    await episode.submit({ turnId: "turn-1", text: "first" });
+    await idle(episode);
+    await episode.submit({ turnId: "turn-2", text: "second" });
+    await idle(episode);
+
+    expect(session.prompts[1]).toBe("second");
+    expect(session.prompts[1]).not.toContain("[standing end]");
+  });
+
+  it("every turn of one episode shares the prefix bytes", async () => {
+    const db = open(await newDir());
+    const session = fakeSession();
+    const { episode } = resident(db, { session });
+
+    for (const turnId of ["turn-1", "turn-2", "turn-3"]) {
+      await episode.submit({ turnId, text: `text ${turnId}` });
+      await idle(episode);
+    }
+
+    const baseline = composeEpisodeBaseline({ standing: FOREMAN_STANDING, tail: [] });
+    expect(session.prompts[0]).toBe(`${baseline}\n[baseline end]\ntext turn-1`);
+    expect(session.prompts.slice(1).every((prompt) => !prompt.includes(FOREMAN_STANDING))).toBe(true);
+  });
+
+  it("a turn that would cross the growth bound seals first and refreezes the baseline", async () => {
+    const db = open(await newDir());
+    const session = fakeSession((text) => Promise.resolve(turned(`ok-${text.length}`)));
+    const { episode } = resident(db, { session });
+
+    await episode.submit({ turnId: "turn-1", text: "a".repeat(300 * 1024) });
+    await idle(episode);
+    expect(episodeTransitions(db)).toEqual(["opened"]);
+
+    expect(await episode.submit({ turnId: "turn-2", text: "b".repeat(230 * 1024) })).toMatchObject({
+      status: "admitted",
+    });
+    await idle(episode);
+
+    expect(episodeTransitions(db)).toEqual(["opened", "sealed", "reclaimed", "opened"]);
+    const rotation = rows(db, "outcome").find((row) => row.text === OUTCOME_ROTATED["growth-bound"]);
+    expect(rotation).toBeDefined();
+    const freshTail = listArchiveTail(db, {
+      factoryId: FACTORY,
+      beforeSequence: rotation!.sequence + 1,
+      byteBudget: EPISODE_BOUNDS.tailBudgetBytes,
+    });
+    const freshBaseline = composeEpisodeBaseline({ standing: FOREMAN_STANDING, tail: freshTail });
+    expect(session.prompts[1]?.startsWith(freshBaseline)).toBe(true);
+    expect(session.prompts[1]).toContain(OUTCOME_ROTATED["growth-bound"]);
+  });
+
+  it("the idle bound seals at the next turn boundary", async () => {
+    const db = open(await newDir());
+    let clock = CLOCK;
+    const session = fakeSession();
+    const { episode } = resident(db, { session, now: () => clock });
+
+    await episode.submit({ turnId: "turn-1", text: "first" });
+    await idle(episode);
+    expect(episodeTransitions(db)).toEqual(["opened"]);
+
+    clock += EPISODE_BOUNDS.idleBoundMs;
+    await episode.submit({ turnId: "turn-2", text: "second" });
+    await idle(episode);
+
+    expect(episodeTransitions(db)).toEqual(["opened", "sealed", "reclaimed", "opened"]);
+    expect(rows(db, "outcome").map((row) => row.text)).toContain(OUTCOME_ROTATED["idle-bound"]);
+    expect(session.prompts).toHaveLength(2);
+  });
+
+  it("a turn past the deadline kills the tree, writes the aborted row and seals", async () => {
+    const db = open(await newDir());
+    const session = fakeSession(
+      (_text, signal) =>
+        new Promise((resolve) => {
+          signal?.addEventListener("abort", () => resolve({ ok: false, code: "CANCELLED", partial: null }), {
+            once: true,
+          });
+        }),
+    );
+    let episode: ResidentEpisode | undefined;
+    vi.useFakeTimers();
+    try {
+      episode = resident(db, { session }).episode;
+      expect(await episode.submit({ turnId: "turn-1", text: "hello" })).toMatchObject({ status: "admitted" });
+
+      await vi.advanceTimersByTimeAsync(EPISODE_BOUNDS.turnDeadlineMs);
+      for (let step = 0; step < 50; step += 1) await Promise.resolve();
+    } finally {
+      vi.useRealTimers();
+    }
+
+    expect(session.killCalls).toBeGreaterThanOrEqual(1);
+    expect(episode?.isOpen()).toBe(false);
+    expect(rows(db, "outcome").map((row) => row.text)).toEqual([
+      OUTCOME_TURN_ABORTED,
+      OUTCOME_ROTATED["turn-failed"],
+    ]);
+    expect(episodeTransitions(db)).toEqual(["opened", "sealed", "reclaimed"]);
+  });
+
+  it("the deferral bound exceeds the idle bound", () => {
+    expect(EPISODE_BOUNDS.deferralBoundMs).toBeGreaterThan(EPISODE_BOUNDS.idleBoundMs);
+  });
+});
+
+describe("resident restart accounting", () => {
+  const AT = new Date(CLOCK).toISOString();
+
+  function seed(db: LeaseDb, options: { readonly pgid?: number } = {}): string {
+    const episodeId = "resident:0:1";
+    openEpisode(db, {
+      factoryId: FACTORY,
+      episodeId,
+      snapshot: JSON.stringify({ standing: FOREMAN_STANDING }),
+    });
+    if (options.pgid !== undefined) {
+      recordEpisodeProcess(db, { factoryId: FACTORY, episodeId, pgid: options.pgid });
+    }
+    return episodeId;
+  }
+
+  it("restart closes an orphaned episode, writes an aborted row for each unsettled turn and adopts nothing", async () => {
+    const db = open(await newDir());
+    const episodeId = seed(db, { pgid: 2_000_000 });
+    claimHumanTurn(db, { factoryId: FACTORY, turnId: "turn-1", episodeId, occurredAt: AT, text: "unsettled" });
+    claimHumanTurn(db, { factoryId: FACTORY, turnId: "turn-2", episodeId, occurredAt: AT, text: "settled" });
+    appendArchiveEntry(db, {
+      factoryId: FACTORY,
+      wakeId: episodeId,
+      attempt: 2,
+      kind: "reply",
+      occurredAt: AT,
+      text: "answer",
+    });
+
+    const { episode, openCalls } = resident(db);
+
+    expect(openCalls).toHaveLength(0);
+    expect(episode.isOpen()).toBe(false);
+    expect(episodeTransitions(db)).toEqual(["opened", "sealed", "reclaimed"]);
+    const aborted = rows(db, "outcome").filter((row) => row.text === OUTCOME_TURN_ABORTED);
+    expect(aborted.map((row) => row.attempt)).toEqual([1]);
+    expect(rows(db, "outcome").some((row) => row.text === OUTCOME_ROTATED.restart)).toBe(true);
+  });
+
+  it("a restart with no recorded pgid closes the episode without latching", async () => {
+    const db = open(await newDir());
+    seed(db);
+    const { lease, alarms } = resident(db);
+
+    expect(lease.latched).toBe(false);
+    expect(alarms).toEqual([]);
+    expect(episodeTransitions(db)).toEqual(["opened", "sealed", "reclaimed"]);
+  });
+
+  it("a tree still alive at restart latches the lease and raises one alarm", async () => {
+    const db = open(await newDir());
+    const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], {
+      detached: true,
+      stdio: "ignore",
+    });
+    children.push(child);
+    expect(child.pid).toBeGreaterThan(0);
+    seed(db, { pgid: child.pid! });
+
+    const { lease, alarms } = resident(db);
+
+    expect(lease.latched).toBe(true);
+    expect(alarms).toHaveLength(1);
+    expect(episodeTransitions(db)).toEqual(["opened", "sealed"]);
+  });
+});
+
+describe("resident working set measurement", () => {
+  it("measures a synthetic archive of 40 rows and eight follow-up turns", async () => {
+    const db = open(await newDir());
+    const text = "x".repeat(1024);
+    for (let index = 0; index < 40; index += 1) {
+      appendArchiveEntry(db, {
+        factoryId: FACTORY,
+        wakeId: "resident:seed",
+        attempt: 1,
+        kind: index % 2 === 0 ? "human" : "reply",
+        occurredAt: new Date(CLOCK + index).toISOString(),
+        text,
+      });
+    }
+
+    const tail = listArchiveTail(db, {
+      factoryId: FACTORY,
+      beforeSequence: Number.MAX_SAFE_INTEGER,
+      byteBudget: EPISODE_BOUNDS.tailBudgetBytes,
+    });
+    const tailBytes = tail.reduce((sum, row) => sum + Buffer.byteLength(row.text, "utf8"), 0);
+    const lines = [`measure: tail rows=${tail.length} bytes=${tailBytes}`];
+
+    const standing = FOREMAN_STANDING;
+    const tailRows = tail.map((row) => ({ sequence: row.sequence, kind: row.kind, text: row.text }));
+    const admitted: string[] = [];
+    let lastAdmittedAt = CLOCK;
+    for (let turn = 1; turn <= 8; turn += 1) {
+      const candidate = `question ${turn}: ` + "y".repeat(200);
+      const projection = measureEpisodeWorkingSet({ standing, tail: tailRows, admitted, candidate });
+      if (!projection.ok) throw new Error(`unexpected refusal at turn ${turn}: ${JSON.stringify(projection)}`);
+      lines.push(`measure: turn ${turn} projected bytes=${projection.bytes}`);
+      admitted.push(candidate, `answer ${turn}: ` + "z".repeat(400));
+    }
+
+    const idleAt = lastAdmittedAt + EPISODE_BOUNDS.idleBoundMs;
+    expect(sealDecision({ now: idleAt - 1, lastAdmittedAt, projectedBytes: 0, trigger: null })).toBeNull();
+    expect(sealDecision({ now: idleAt, lastAdmittedAt, projectedBytes: 0, trigger: null })).toBe("idle-bound");
+    lines.push(`measure: idle-bound seals at fake-clock ${idleAt} (${new Date(idleAt).toISOString()})`);
+
+    for (const line of lines) console.log(line);
+    expect(tail.length).toBeGreaterThan(0);
+    expect(tailBytes).toBeLessThanOrEqual(EPISODE_BOUNDS.tailBudgetBytes);
+    lastAdmittedAt = 0;
   });
 });
 

@@ -25,6 +25,7 @@ import {
   type WakeInput,
   type WakeResult,
 } from "./foreman-episode.ts";
+import type { ResidentEpisode } from "./foreman-resident.ts";
 
 const FACTORY = factoryId("factory-1");
 const NOW = Date.parse("2026-12-05T00:00:00.000Z");
@@ -748,5 +749,96 @@ describe("foreman episode service", () => {
     expect(lease.latched).toBe(true);
     expect(calls).toHaveLength(0);
     expect(transitions(db, "cell-1")).toEqual(["opened", "refused"]);
+  });
+});
+
+describe("resident facade", () => {
+  function stubResident(log: string[]): ResidentEpisode {
+    return {
+      submit: (input) => {
+        log.push(`submit:${input.turnId}`);
+        return Promise.resolve({ status: "admitted", turnId: input.turnId, humanSequence: 7 });
+      },
+      state: () => ({ inFlight: false, humanSequence: 7 }),
+      isOpen: () => false,
+      seal: () => Promise.resolve(),
+      drain: () => {
+        log.push("drain");
+        return Promise.resolve();
+      },
+    };
+  }
+
+  function facade(db: LeaseDb, log: string[]): ForemanEpisodeService {
+    const { runner } = recorder();
+    const target = stubResident(log);
+    return createForemanEpisodeService({
+      db,
+      runner,
+      headlessArgs: HEADLESS_ARGS,
+      now: () => NOW,
+      resident: (factory) => {
+        log.push(`resident:${factory}`);
+        return target;
+      },
+    });
+  }
+
+  it("turn forwards to the resident episode of that factory", async () => {
+    const db = open(await newDir());
+    const log: string[] = [];
+    const episodes = facade(db, log);
+
+    expect(await episodes.turn!({ factoryId: FACTORY, turnId: "turn-1", text: "hello" })).toEqual({
+      status: "admitted",
+      turnId: "turn-1",
+      humanSequence: 7,
+    });
+    expect(log).toEqual(["resident:factory-1", "submit:turn-1"]);
+  });
+
+  it("conversationState reads the resident turn and the resident is built once", async () => {
+    const db = open(await newDir());
+    const log: string[] = [];
+    const episodes = facade(db, log);
+
+    expect(episodes.conversationState!(FACTORY)).toEqual({ inFlight: false, humanSequence: 7 });
+    await episodes.turn!({ factoryId: FACTORY, turnId: "turn-1", text: "hello" });
+
+    expect(log.filter((line) => line.startsWith("resident:"))).toEqual(["resident:factory-1"]);
+  });
+
+  it("a turn after stop is refused hub-stopping without reaching the resident", async () => {
+    const db = open(await newDir());
+    const log: string[] = [];
+    const episodes = facade(db, log);
+
+    await episodes.stop();
+
+    expect(await episodes.turn!({ factoryId: FACTORY, turnId: "turn-1", text: "hello" })).toEqual({
+      status: "refused",
+      reason: "hub-stopping",
+    });
+    expect(log).not.toContain("submit:turn-1");
+  });
+
+  it("stop drains every resident episode", async () => {
+    const db = open(await newDir());
+    const log: string[] = [];
+    const episodes = facade(db, log);
+
+    await episodes.turn!({ factoryId: FACTORY, turnId: "turn-1", text: "hello" });
+    await episodes.stop();
+
+    expect(log).toContain("drain");
+  });
+
+  it("without a resident target the turn surface is absent", async () => {
+    const db = open(await newDir());
+    const { runner } = recorder();
+    const episodes = createForemanEpisodeService({ db, runner, headlessArgs: HEADLESS_ARGS, now: () => NOW });
+
+    expect(episodes.turn).toBeUndefined();
+    expect(episodes.conversationState).toBeUndefined();
   });
 });

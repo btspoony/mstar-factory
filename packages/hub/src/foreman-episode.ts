@@ -17,6 +17,7 @@ import { redact } from "./dsh/redact.ts";
 import type { DshRunner, RunOutcome } from "./dsh/runner.ts";
 import { FOREMAN_STANDING, measureWorkingSet } from "./dsh/working-set.ts";
 import { createChildLease, type ChildLease } from "./foreman-child-lease.ts";
+import type { ResidentEpisode, TurnAdmission } from "./foreman-resident.ts";
 
 /** The bound phase0.ts:990 already runs a headless one-shot under. */
 export const EPISODE_DEADLINE_MS = 120_000;
@@ -88,11 +89,17 @@ export interface ForemanEpisodeDeps {
   /** Timestamp seam; production is `Date.now`. */
   readonly now?: () => number;
   readonly emit?: (event: ForemanEpisodeEvent) => void;
+  /** The resident episode of a factory; built on first use and drained by `stop()`. */
+  readonly resident?: (factoryId: FactoryId) => ResidentEpisode | undefined;
 }
 
 export interface ForemanEpisodeService {
   wake(input: WakeInput): Promise<WakeResult>;
-  /** Refuses every queued wake before process start, aborts the owned child and waits for its result. */
+  /** The human turn entry; absent when no resident target is wired. */
+  turn?(input: { readonly factoryId: FactoryId; readonly turnId: string; readonly text: string }): Promise<TurnAdmission>;
+  /** The resident conversation's turn; absent when no resident target is wired. */
+  conversationState?(factoryId: FactoryId): { readonly inFlight: boolean; readonly humanSequence: number | null };
+  /** Refuses every queued wake before process start, drains every resident, aborts the owned child and waits for its result. */
   stop(): Promise<void>;
 }
 
@@ -160,8 +167,16 @@ interface QueuedWake {
 }
 
 export function createForemanEpisodeService(deps: ForemanEpisodeDeps): ForemanEpisodeService {
-  const { db, runner, headlessArgs, now = Date.now, emit } = deps;
+  const { db, runner, headlessArgs, now = Date.now, emit, resident } = deps;
   const lease = deps.lease ?? createChildLease();
+
+  /** One resident per factory, built on first use so its restart accounting runs before its first turn. */
+  const residents = new Map<FactoryId, ResidentEpisode | undefined>();
+  const residentFor = (factoryId: FactoryId): ResidentEpisode | undefined => {
+    if (resident === undefined) return undefined;
+    if (!residents.has(factoryId)) residents.set(factoryId, resident(factoryId));
+    return residents.get(factoryId);
+  };
 
   const queue: QueuedWake[] = [];
   let draining: Promise<void> | undefined;
@@ -329,7 +344,7 @@ export function createForemanEpisodeService(deps: ForemanEpisodeDeps): ForemanEp
     });
   };
 
-  return {
+  const service: ForemanEpisodeService = {
     wake(input: WakeInput): Promise<WakeResult> {
       // A stopped service may already be behind the lease handle's close, so it refuses before the
       // claim: the insert-once claim is not spent, and no transition or Archive row is written.
@@ -371,6 +386,15 @@ export function createForemanEpisodeService(deps: ForemanEpisodeDeps): ForemanEp
     },
     async stop(): Promise<void> {
       stopped = true;
+      // Residents first: each proves its tree gone before the headless queue drains.
+      for (const target of residents.values()) {
+        try {
+          await target?.drain();
+        } catch (cause) {
+          const detail = cause instanceof Error ? cause.message : String(cause);
+          console.error(`hub: resident episode drain failed: ${detail}`);
+        }
+      }
       // A pending acquire is cut short; a hold in use is released by its own run.
       lease.stop();
       active?.abort();
@@ -378,4 +402,18 @@ export function createForemanEpisodeService(deps: ForemanEpisodeDeps): ForemanEp
       while (draining !== undefined) await draining;
     },
   };
+
+  if (resident !== undefined) {
+    service.turn = (input) => {
+      if (stopped) return Promise.resolve({ status: "refused", reason: "hub-stopping" });
+      const target = residentFor(input.factoryId);
+      return target === undefined
+        ? Promise.resolve({ status: "refused", reason: "sdk-unavailable" })
+        : target.submit({ turnId: input.turnId, text: input.text });
+    };
+    service.conversationState = (factoryId) =>
+      residentFor(factoryId)?.state() ?? { inFlight: false, humanSequence: null };
+  }
+
+  return service;
 }

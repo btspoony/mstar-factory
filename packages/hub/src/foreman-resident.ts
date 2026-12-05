@@ -22,7 +22,12 @@ import { composeFirstInput } from "./dsh/layout.ts";
 import { treeState, type TreeState } from "./dsh/process.ts";
 import { redact } from "./dsh/redact.ts";
 import type { PromptOutcome, PromptResult, SdkOpenOutcome, SdkSession } from "./dsh/sdk-runner.ts";
-import { FOREMAN_STANDING, measureEpisodeWorkingSet, type EpisodeWorkingSetMeasure } from "./dsh/working-set.ts";
+import {
+  EPISODE_WORKING_SET_LIMIT_BYTES,
+  FOREMAN_STANDING,
+  measureEpisodeWorkingSet,
+  type EpisodeWorkingSetMeasure,
+} from "./dsh/working-set.ts";
 import type { ChildLease, ChildLeaseHold } from "./foreman-child-lease.ts";
 import { OUTCOME_ROTATED, OUTCOME_TURN_ABORTED, type SealReason } from "./foreman-episode.ts";
 
@@ -31,7 +36,7 @@ export const EPISODE_BOUNDS = {
   turnDeadlineMs: 300_000,
   idleBoundMs: 600_000,
   deferralBoundMs: 900_000,
-  growthBoundBytes: 524_288,
+  growthBoundBytes: EPISODE_WORKING_SET_LIMIT_BYTES,
   reservedMarginBytes: 32_768,
   tailBudgetBytes: 16_384,
   /** The `launchTree` lifetime guard: an episode-level fuse behind the idle bound; at most `2_147_483_647`. */
@@ -51,7 +56,9 @@ export interface SealInput {
 /** The first cause in a fixed order: the outside trigger, then the growth bound, then the idle bound; `null` keeps the episode open. */
 export function sealDecision(input: SealInput): SealReason | null {
   if (input.trigger !== null) return input.trigger;
-  if (input.projectedBytes >= EPISODE_BOUNDS.growthBoundBytes) return "growth-bound";
+  if (input.projectedBytes + EPISODE_BOUNDS.reservedMarginBytes >= EPISODE_BOUNDS.growthBoundBytes) {
+    return "growth-bound";
+  }
   if (input.now - input.lastAdmittedAt >= EPISODE_BOUNDS.idleBoundMs) return "idle-bound";
   return null;
 }
