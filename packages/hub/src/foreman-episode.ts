@@ -493,8 +493,10 @@ export function createForemanEpisodeService(deps: ForemanEpisodeDeps): ForemanEp
       });
       return new Promise<WakeResult>((settle, reject) => {
         const item: QueuedWake = { input, claim: claimed.claim, openingSequence: opening.sequence, settle, reject };
-        // An open resident owns the one child slot: the wake defers behind it and never drains.
-        if (residentFor(input.factoryId)?.isOpen() === true) {
+        // An open resident owns the one child slot. So does a factory with older deferred wakes
+        // still waiting for a human admission to settle: without an open episode in the gap after
+        // its reclaim, a later wake would drain ahead of them and reverse the claim order.
+        if (residentFor(input.factoryId)?.isOpen() === true || deferred.has(input.factoryId)) {
           const entry: DeferredWake = { ...item, queuedAt: now() };
           const items = deferred.get(input.factoryId);
           if (items === undefined) deferred.set(input.factoryId, [entry]);

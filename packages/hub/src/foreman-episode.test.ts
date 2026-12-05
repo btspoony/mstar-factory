@@ -1325,6 +1325,88 @@ describe("C1 wake deferral", () => {
     expect(timers.pending()).toEqual([]);
   });
 
+  it("a later same-factory wake stays behind the deferred queue while a human admission waits for the lease", async () => {
+    const db = open(await newDir());
+    const timers = timerHarness();
+    const lease = createChildLease();
+    const { runner, calls } = recorder(() => Promise.resolve(completed("headless")));
+    let prompts = 0;
+    const sdk = session(() => {
+      prompts += 1;
+      return Promise.resolve(answer(prompts === 1 ? "first" : "human second"));
+    });
+    let target: ResidentEpisode | undefined;
+    const episodes = createForemanEpisodeService({
+      db,
+      runner,
+      headlessArgs: HEADLESS_ARGS,
+      now: () => NOW,
+      lease,
+      setTimer: timers.setTimer,
+      clearTimer: timers.clearTimer,
+      resident: (factory) =>
+        (target = createResidentEpisode({
+          db,
+          factoryId: factory,
+          lease,
+          now: () => NOW,
+          assert: () => true,
+          open: (_signal, onLaunched) => {
+            onLaunched(sdk.pgid);
+            return Promise.resolve({ ok: true, session: sdk });
+          },
+        })),
+    });
+
+    await episodes.turn!({ factoryId: FACTORY, turnId: "turn-1", text: "a".repeat(300 * 1024) });
+    await idle(episodes);
+
+    const older = episodes.wake(input("cell-1"));
+    const order: string[] = [];
+    void older.then(() => order.push("cell-1"));
+    for (let step = 0; step < 10; step += 1) await Promise.resolve();
+    expect(calls).toHaveLength(0);
+    expect(timers.pending().map((timer) => timer.delayMs)).toEqual([EPISODE_BOUNDS.deferralBoundMs]);
+
+    // Another factory's request is already next for the one shared child lease.
+    const rival = lease.acquire();
+
+    // This admission crosses the growth bound: it rotates the episode the older wake waits behind
+    // and then waits itself, with no open episode, for the lease the rival now holds.
+    const human = episodes.turn!({ factoryId: FACTORY, turnId: "turn-2", text: "b".repeat(230 * 1024) });
+    for (let step = 0; step < 50; step += 1) await Promise.resolve();
+    expect(target!.isOpen()).toBe(false);
+
+    // A later wake claimed in that gap joins the older deferred claim instead of the drain.
+    const later = episodes.wake(input("cell-2"));
+    void later.then(() => order.push("cell-2"));
+    for (let step = 0; step < 10; step += 1) await Promise.resolve();
+    expect(calls).toHaveLength(0);
+    expect(timers.pending()).toHaveLength(1);
+
+    const rivalHold = await rival;
+    rivalHold!.release("gone");
+    await human;
+    await idle(episodes);
+
+    // The human's new episode seals at its own boundary; the deferred claims then run in order.
+    await target!.seal("idle-bound");
+
+    expect(await Promise.all([older, later])).toEqual([{ status: "sealed" }, { status: "sealed" }]);
+    expect(order).toEqual(["cell-1", "cell-2"]);
+    expect(calls).toHaveLength(2);
+    expect(transitions(db, "cell-1")).toEqual(["opened", "admitted", "sealed", "reclaimed"]);
+    expect(transitions(db, "cell-2")).toEqual(["opened", "admitted", "sealed", "reclaimed"]);
+    expect(rows(db).filter((row) => row.kind === "reply").map((row) => row.text)).toEqual([
+      "first",
+      "human second",
+      "headless",
+      "headless",
+    ]);
+    expect(timers.pending()).toEqual([]);
+    await episodes.stop();
+  });
+
   it("stop voids every deferred wake with one controlled outcome row each", async () => {
     const db = open(await newDir());
     const timers = timerHarness();
