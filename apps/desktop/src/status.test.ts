@@ -206,6 +206,8 @@ describe("createRefreshFlow", () => {
     readonly unsubscribed: number[];
     /** The epoch every subscribe invoke carried. */
     readonly epochs: number[];
+    /** Every invoke the flow issued, with the arguments it carried. */
+    readonly invokes: Array<{ readonly command: string; readonly args: unknown }>;
     readonly statuses: Array<{
       configured: boolean;
       ping: PingOutcome;
@@ -311,6 +313,7 @@ describe("createRefreshFlow", () => {
     // The webview's current document epoch, which `begin` compares against.
     let epoch = options.epoch ?? 1;
     const epochs: number[] = [];
+    const invokes: Array<{ command: string; args: unknown }> = [];
     const commands: string[] = [];
     const panels: ProbePanel[] = [];
     const unsubscribed: number[] = [];
@@ -331,6 +334,7 @@ describe("createRefreshFlow", () => {
     const flow = createRefreshFlow({
       invoke: async (command, args) => {
         commands.push(command);
+        invokes.push({ command, args });
         reached(command);
         switch (command) {
           case "read_hub_token":
@@ -399,6 +403,7 @@ describe("createRefreshFlow", () => {
     return {
       flow,
       commands,
+      invokes,
       panels,
       unsubscribed,
       epochs,
@@ -1030,5 +1035,20 @@ describe("createRefreshFlow", () => {
     await Promise.all([running, disposed]);
     expect(outcomes, "only the pending report painted").toEqual([undefined]);
     expect(h.commands, "the navigation stops the probe").not.toContain("probe_env");
+  });
+
+  it("sends the timeline command no arguments and nothing back", async () => {
+    const h = harness({ showTimeline: () => {} });
+    await h.flow.refresh();
+
+    const reads = h.invokes.filter((each) => each.command === "read_foreman_timeline");
+    expect(reads).toHaveLength(1);
+    expect(reads[0]!.args, "the read takes no arguments").toBeUndefined();
+    // No invoke in the flow — subscribe, unsubscribe, probes included — ever
+    // carries a timeline record back toward the shell.
+    for (const invoke of h.invokes) {
+      expect(JSON.stringify(invoke.args ?? null), invoke.command).not.toContain('"sequence"');
+      expect(JSON.stringify(invoke.args ?? null), invoke.command).not.toContain('"occurred_at"');
+    }
   });
 });

@@ -613,4 +613,28 @@ mod tests {
         }
     }
 
+    // A refusal body can carry anything the Hub wrote — even a leaked
+    // credential in its message; the ShellError crossing IPC keeps the code
+    // only, so neither that secret nor the bearer reaches the webview.
+    #[test]
+    fn timeline_errors_never_carry_the_bearer_or_the_body() {
+        let secret = "sk-abcdefghijklmnopqrst";
+        let refusal = format!(
+            r#"{{"error":{{"code":"TIMELINE_UNAVAILABLE","message":"bearer {SECRET} rejected; upstream said {secret}"}}}}"#
+        );
+        let error = timeline_result(503, &refusal).unwrap_err();
+        assert_eq!(error.code, "TIMELINE_UNAVAILABLE");
+        let serialized = serde_json::to_string(&error).unwrap();
+        assert!(!serialized.contains(secret), "the body's secret stays in Rust: {serialized}");
+        assert!(!serialized.contains(SECRET), "the bearer stays in Rust: {serialized}");
+
+        // A 200 whose malformed body carries a secret refuses the same way.
+        let malformed = format!(r#"{{"factoryName":"acme","records":"{secret}"}}"#);
+        let error = timeline_result(200, &malformed).unwrap_err();
+        assert_eq!(error.code, "HUB_BAD_RESPONSE");
+        let serialized = serde_json::to_string(&error).unwrap();
+        assert!(!serialized.contains(secret), "the body's secret stays in Rust: {serialized}");
+        assert!(!serialized.contains(SECRET), "the bearer stays in Rust: {serialized}");
+    }
+
 }

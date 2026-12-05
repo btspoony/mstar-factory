@@ -2278,4 +2278,53 @@ describe("hub foreman timeline route", () => {
     expect(record(read.body)).toEqual({ factoryName: "factory [redacted]", records: [] });
     expect(JSON.stringify(read.body)).not.toContain(sentinel);
   });
+
+  it("leaves every foreman table unchanged across two timeline reads", async () => {
+    const { base, deps } = await startHub();
+    const factory = await createFactory(base);
+    append(deps.db, factory, "event", EVENT_TEXT);
+    append(deps.db, factory, "reply", "the cell is ready");
+
+    // A window close/reopen is two more reads over the same lease db; the read
+    // route must not acquire a write path into any foreman table.
+    const tables = [
+      "foreman_archive",
+      "foreman_wake_claims",
+      "foreman_episode_transitions",
+      "foreman_identity_versions",
+    ] as const;
+    const dump = () =>
+      Object.fromEntries(
+        tables.map((table) => [
+          table,
+          deps.db.connection.prepare(`SELECT * FROM ${table} ORDER BY rowid`).all(),
+        ]),
+      );
+    const before = dump();
+    expect(before["foreman_archive"], "the seeded rows are what the reads could rewrite").toHaveLength(2);
+
+    for (let read = 0; read < 2; read += 1) {
+      const answer = await send(base, "GET", "/foreman/timeline");
+      expect(answer.status).toBe(200);
+    }
+
+    expect(dump(), "two reads change no foreman row").toEqual(before);
+  });
+
+  it("keeps the bearer out of every timeline answer", async () => {
+    const { base, deps } = await startHub();
+    const factory = await createFactory(base);
+    append(deps.db, factory, "reply", "the cell is ready");
+
+    const read = await send(base, "GET", "/foreman/timeline");
+    expect(read.status).toBe(200);
+    expect(JSON.stringify(read.body)).not.toContain(TEST_TOKEN);
+
+    // A refusal reached with a bearer on the request never echoes it back.
+    const wrong = "wrong-bearer-value";
+    const refused = await send(base, "GET", "/foreman/timeline", undefined, { token: wrong });
+    expect(refused.status).toBe(401);
+    expect(JSON.stringify(refused.body)).not.toContain(TEST_TOKEN);
+    expect(JSON.stringify(refused.body)).not.toContain(wrong);
+  });
 });

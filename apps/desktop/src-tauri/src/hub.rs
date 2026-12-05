@@ -703,6 +703,25 @@ mod tests {
         assert_eq!(frames[0].event["type"], "hub.disconnected");
     }
 
+    /// Plan 20's read is exactly one GET with the bearer and no body: the
+    /// fixture records the raw request, so anything more fails here.
+    #[tokio::test]
+    async fn get_foreman_timeline_sends_one_get_with_the_bearer() {
+        let fixture = serve_once("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+        let (status, _) =
+            get(&fixture.url, "/foreman/timeline", TIMELINE_TIMEOUT, Some("dummy")).await.unwrap();
+        assert_eq!(status, 200);
+        let request = String::from_utf8_lossy(&fixture.request()).to_string();
+        assert!(request.starts_with("GET /foreman/timeline "), "one GET on the route: {request:?}");
+        // hyper lowercases header names on the wire.
+        assert!(
+            request.to_ascii_lowercase().contains("authorization: bearer dummy"),
+            "the bearer rides the one loopback hop"
+        );
+        // Nothing else: the request ends at the header terminator — no body bytes.
+        assert!(request.ends_with("\r\n\r\n"), "the read carries no body: {request:?}");
+    }
+
     /// A consumer that is gone ends the relay at once: no `hub.disconnected`
     /// frame is attempted, because there is nobody left to receive it.
     #[tokio::test]
