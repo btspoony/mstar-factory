@@ -1,12 +1,14 @@
 ---
 module: packages/node/src/workspace
 date: 2026-12-05
+last_updated: 2026-12-05
 problem_type: architecture_pattern
 category: architecture-patterns
 severity: high
 applies_when:
   - a durable table is a history whose rows may never be edited or removed
   - a retried request must be deduplicated while a derived snapshot is frozen
+  - a replay must return exactly the history that existed at a recorded point, while the table keeps growing
   - several modules share one SQLite connection that a single process opens
 plan_id: 18-foreman-archive-identity
 tags:
@@ -20,10 +22,11 @@ related_components:
   - packages/node/src/workspace/foreman-archive.ts
   - packages/node/src/workspace/lease.ts
   - packages/node/src/workspace/foreman-archive.test.ts
+  - packages/hub/src/foreman-episode.ts
   - packages/hub/src/serve.ts
 ---
 
-# Make archive history append-only in the schema and freeze Identity inside the claim
+# Make archive history append-only in the schema, freeze Identity inside the claim, and bound replay explicitly
 
 ## Context
 
@@ -47,7 +50,7 @@ Callers can be wrong — a correction, a retried write, a future module. Immutab
 
 7. **Make the claim the transaction that freezes Identity.** `claimWake` opens `BEGIN IMMEDIATE`; when `(factory_id, wake_id)` already exists it rolls back and returns `{ outcome: "duplicate", claim }` with the stored row. Otherwise it inserts `MAX(version) + 1` with `archive_after = MAX(sequence)`, the caller's snapshot, and one instant used for both `created_at` and `claimed_at`, then commits. `duplicate` is a terminal successful result, not an error: it adds no domain error code, and it tells the caller not to start another attempt.
 
-8. **Keep replay a pure read over stored rows.** `replayProjection` reads one Identity version and that factory's Archive rows with `sequence > archive_after` in ascending order; an unknown version returns `NOT_FOUND`. Nothing on the read path writes, so the projection is identical before and after reopening the store.
+8. **Keep replay a pure read over stored rows, bounded on both ends.** `replayProjection` requires the caller's `throughSequence` and returns one Identity version plus that factory's Archive rows with `archive_after < sequence <= throughSequence` in ascending order; an unknown version returns `NOT_FOUND`. The lower bound is the claim's own mark; the upper bound belongs to the caller — an episode passes the `sequence` of the opening `event` row it appended when it claimed the wake. Nothing on the read path writes, so the projection is identical before and after reopening the store, and a row appended later cannot enter a replay that was already bounded.
 
 ## Why This Matters
 
@@ -55,12 +58,14 @@ Callers can be wrong — a correction, a retried write, a future module. Immutab
 - Triggers are the only enforcement that covers direct SQL; validation inside the write helpers covers only their callers.
 - The `INSERT OR REPLACE` path is a real SQLite hole, not a hypothetical: without the insert guard, an append-only test can pass while one replace statement rewrites the row.
 - Claiming and freezing in one transaction removes the two failure states a retry cannot repair — claimed without Identity, or two Identities for one wake.
+- An unbounded replay silently rewrites history: a projection rebuilt after later appends returns rows the consumer never saw, so the same mark composes two different inputs and the stored evidence stops explaining the stored result.
 - One connection owner preserves the `BEGIN IMMEDIATE` transaction shape and the single-writer assumption the lease store already relies on.
 
 ## When to Apply
 
 - A durable table is a history: rows are appended and never edited or removed.
 - A dedupe key and a derived snapshot (version, sequence mark) must be written together.
+- A consumer must replay exactly the history that existed when it started, while the same table keeps receiving rows.
 - Several modules share one SQLite connection that a single process opens.
 - A future consumer replays stored rows as the source of truth.
 
@@ -81,6 +86,11 @@ BEGIN SELECT RAISE(ABORT, 'foreman_archive is append-only'); END;
 const version = nextIdentityVersion(db, factoryId);
 insertIdentity(db, factoryId, version, snapshot);
 insertClaim(db, factoryId, wakeId, version);
+```
+
+```ts
+// Replay with a lower bound only: whatever the archive gained later joins the same rebuild.
+const projection = replayProjection(db, { factoryId, identityVersion: claim.identityVersion });
 ```
 
 ### After
@@ -131,8 +141,18 @@ try {
 }
 ```
 
+```ts
+// The cutoff is the consumer's own opening row: a later append never enters this rebuild.
+const projection = replayProjection(db, {
+  factoryId,
+  identityVersion: claim.identityVersion,
+  throughSequence: openingSequence,
+});
+```
+
 ## Edit history
 
 | Time (ISO-8601) | Seat | Model | Iteration | Scope |
 | --- | --- | --- | --- | --- |
 | 2026-12-05T03:54:27Z | writing-specialist | opencode-go/deepseek-v4.1-flash | iter-6 / 18-foreman-archive-identity | initial capture of the append-only trigger set, the same-key insert guard and the claim-time Identity freeze (observed attribution time; the exact edit time was not observed) |
+| 2026-12-05T06:05:00Z | writing-specialist | opencode-go/deepseek-v4.1-flash | iter-6 / 19-foreman-headless-episode | replay is now bounded on both ends: `throughSequence` is required and returns only `archive_after < sequence <= throughSequence` (observed attribution time; the exact edit time was not observed) |
