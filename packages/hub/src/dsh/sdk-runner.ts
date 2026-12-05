@@ -134,8 +134,8 @@ type Frame =
 
 /**
  * A line is a JSON-RPC frame exactly when it carries the version and either a notification's method
- * or a numeric response id with a result or an error. A method-bearing object with an id is a
- * client-bound request, which the recorded wire never sends, so it is not a frame this driver reads.
+ * or a numeric response id with a result or an error. Any method key with an id — whatever the
+ * method value or type — is a client-bound request, which the recorded wire never sends.
  */
 function parseFrame(line: string): Frame | null {
   let parsed: unknown;
@@ -147,8 +147,11 @@ function parseFrame(line: string): Frame | null {
   if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) return null;
   const frame = parsed as Record<string, unknown>;
   if (frame["jsonrpc"] !== "2.0") return null;
-  const method = frame["method"];
-  if (typeof method === "string") return "id" in frame ? null : { kind: "notification", method, params: frame["params"] };
+  if ("method" in frame) {
+    if ("id" in frame) return null;
+    const method = frame["method"];
+    return typeof method === "string" ? { kind: "notification", method, params: frame["params"] } : null;
+  }
   if (typeof frame["id"] !== "number") return null;
   const hasResult = "result" in frame;
   const hasError = "error" in frame;

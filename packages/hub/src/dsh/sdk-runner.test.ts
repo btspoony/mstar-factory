@@ -4,8 +4,15 @@ import { dirname, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { guardedEnv } from "./guard.ts";
 import { openManagedHome, resolveManagedHome, type ManagedHome } from "./managed-home.ts";
-import { treeState } from "./process.ts";
-import { openSdkSession, type PromptResult, type SdkOpenOptions, type SdkOpenOutcome, type SdkSession } from "./sdk-runner.ts";
+import { treeState, type TreeState } from "./process.ts";
+import {
+  openSdkSession,
+  type PromptOutcome,
+  type PromptResult,
+  type SdkOpenOptions,
+  type SdkOpenOutcome,
+  type SdkSession,
+} from "./sdk-runner.ts";
 
 let base: string;
 let home: ManagedHome;
@@ -824,6 +831,130 @@ on("session/prompt", (frame) => {
       ok: true,
       result: { endKind: "completed", finalSeen: true, text: "done", usage: [], rpc: "result" },
     });
+  });
+
+  it("refuses a client-bound frame whose method is not a string", async () => {
+    const executable = writeFake(
+      "method-null",
+      `
+on("initialize", (frame) => {
+  send({ jsonrpc: "2.0", id: frame.id, method: null, result: { serverInfo: {} } });
+});
+`,
+    );
+
+    const opened = await open(executable, { initializeTimeoutMs: 5_000 });
+
+    expect(opened.ok).toBe(false);
+    if (opened.ok) return;
+    expect(opened.code).toBe("BAD_FRAME");
+    expect(opened.reclaim.treeState).toBe("gone");
+  });
+
+  it(
+    "keeps the refusal reclaim's proof when the session aborts mid-reclaim",
+    async () => {
+      const executable = writeFake(
+        "refused-abort",
+        `
+on("session/prompt", (frame) => {
+  send({ jsonrpc: "2.0", id: frame.id, error: { code: 400, message: "refused" } });
+});
+`,
+      );
+      const controller = new AbortController();
+      const opened = await open(executable, { signal: controller.signal });
+      expect(opened.ok).toBe(true);
+      if (!opened.ok) return;
+      session = opened.session;
+
+      // A delayed proof: the group probe keeps the reclaim in flight after its kill, and the first
+      // probe after that kill aborts the session while the refusal's reclaim is still running.
+      const realKill = process.kill;
+      let killed = false;
+      let aborted = false;
+      process.kill = ((pid: number, signal?: string | number) => {
+        if (pid < 0 && signal === 0) {
+          if (killed && !aborted) {
+            aborted = true;
+            controller.abort();
+          }
+          return true;
+        }
+        if (pid < 0 && signal === "SIGKILL") killed = true;
+        return realKill.call(process, pid, signal);
+      }) as typeof process.kill;
+      let outcome: PromptOutcome;
+      let closed: TreeState;
+      try {
+        outcome = await opened.session.prompt("go");
+        closed = await opened.session.close();
+      } finally {
+        process.kill = realKill;
+      }
+
+      expect(aborted).toBe(true);
+      expect(outcome).toMatchObject({ ok: false, code: "PROMPT_REFUSED" });
+      // The abort reused the in-flight reclaim: the proof is the same, not a shortened `gone`.
+      expect(closed).toBe("alive");
+      expect(await opened.session.kill()).toBe("alive");
+      expect(await awaitDead(opened.session.pgid)).toBe(true);
+    },
+    30_000,
+  );
+
+  it("settles an in-flight prompt when the session closes and proves the tree gone", async () => {
+    const executable = writeFake(
+      "close-in-flight",
+      `
+on("session/prompt", (frame) => {
+  reply(frame.id, { messageId: "m" });
+});
+`,
+    );
+    const opened = await open(executable, { promptTimeoutMs: 300 });
+    expect(opened.ok).toBe(true);
+    if (!opened.ok) return;
+    session = opened.session;
+
+    const ongoing = session.prompt("slow");
+    const closing = session.close();
+    const [outcome, state] = await Promise.all([ongoing, closing]);
+
+    expect(outcome).toMatchObject({ ok: false, code: "CHILD_EXITED" });
+    if (!outcome.ok) expect(outcome.partial).not.toBeNull();
+    expect(state).toBe("gone");
+    expect(treeState(session.pgid)).toBe("gone");
+    // Past the prompt bound the cleared timer cannot rewrite the settled session.
+    await new Promise((resolve) => setTimeout(resolve, 400));
+    await expect(session.prompt("after")).resolves.toEqual({ ok: false, code: "CHILD_EXITED", partial: null });
+  });
+
+  it("settles an in-flight prompt when the session is killed and proves the tree gone", async () => {
+    const executable = writeFake(
+      "kill-in-flight",
+      `
+on("session/prompt", (frame) => {
+  reply(frame.id, { messageId: "m" });
+});
+setInterval(() => undefined, 1_000);
+`,
+    );
+    const opened = await open(executable, { promptTimeoutMs: 300 });
+    expect(opened.ok).toBe(true);
+    if (!opened.ok) return;
+    session = opened.session;
+
+    const ongoing = session.prompt("slow");
+    const killed = session.kill();
+    const [outcome, state] = await Promise.all([ongoing, killed]);
+
+    expect(outcome).toMatchObject({ ok: false, code: "CHILD_EXITED" });
+    if (!outcome.ok) expect(outcome.partial).not.toBeNull();
+    expect(state).toBe("gone");
+    expect(treeState(session.pgid)).toBe("gone");
+    await new Promise((resolve) => setTimeout(resolve, 400));
+    await expect(session.prompt("after")).resolves.toEqual({ ok: false, code: "CHILD_EXITED", partial: null });
   });
 
   it("refuses a home that changed since it opened with a null reclaim proof", async () => {
