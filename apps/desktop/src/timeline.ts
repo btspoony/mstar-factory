@@ -67,14 +67,16 @@ export function timelineView(
     if (records.length === 0) {
       return { state: "empty", busy: false, factoryName, records: [], appended: [] };
     }
-    // A first successful read announces nothing; a later one announces only
-    // the sequences it added over the rows already on screen.
+    // A factory name is the successful-read marker: only a view that never had
+    // one (a true first read) announces nothing; rows added over the ones
+    // already on screen are announced, including after empty → pending, where
+    // the transient `loading` state still carries the name.
     const appended =
-      previous.state === "records" || previous.state === "stale-read" || previous.state === "empty"
-        ? records.filter(
+      previous.factoryName === null
+        ? []
+        : records.filter(
             (next) => !previous.records.some((shown) => shown.sequence === next.sequence),
-          )
-        : [];
+          );
     return { state: "records", busy: false, factoryName, records, appended };
   }
   if (previous.state === "records" || previous.state === "stale-read") {

@@ -146,6 +146,20 @@ describe("timelineView", () => {
     expect(view.state).toBe("records");
     expect(view.appended).toEqual([]);
   });
+
+  it("announces the added rows when records arrive after an empty read and a pending refresh", () => {
+    // The real refresh sequence: a successful empty read, then a pending read
+    // (transient `loading`, rows none), then the first records.
+    const empty = timelineView(initial, ok([], "factory-1"));
+    const pending = timelineView(empty, undefined);
+    expect(pending.state).toBe("loading");
+    expect(pending.factoryName).toBe("factory-1");
+    const added = record(1, "event", "cell.ready → episode opened");
+    const view = timelineView(pending, ok([added]));
+    expect(view.state).toBe("records");
+    expect(view.appended).toEqual([added]);
+    expect(timelineModel(view, UTC).announcements).toHaveLength(1);
+  });
 });
 
 describe("timelineModel", () => {
