@@ -2,7 +2,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Instant;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tauri::ipc::Channel;
 use tauri::{State, WebviewWindow};
 
@@ -186,6 +186,80 @@ pub async fn probe_env(cell: State<'_, TokenCell>) -> Result<serde_json::Value, 
     let token = current_token(&cell);
     let (status, body) = hub::get_env(token.as_deref()).await?;
     probe_result(status, &body)
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TimelineKind {
+    Event,
+    Reply,
+    Outcome,
+}
+
+/// One record exactly as the presentation contract names it: four fields, never a fifth.
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct TimelineRecord {
+    pub sequence: u64,
+    pub occurred_at: String,
+    pub kind: TimelineKind,
+    pub summary: String,
+}
+
+/// The webview's whole timeline payload. `TimelineRecord` keeps its own field names,
+/// so this rename reaches `factory_name` only.
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TimelineSnapshot {
+    pub factory_name: String,
+    pub records: Vec<TimelineRecord>,
+}
+
+fn timeline_result(status: u16, body: &str) -> Result<TimelineSnapshot, ShellError> {
+    if status / 100 != 2 {
+        // The message carries the Hub's `error.code` when the body has one.
+        let parsed = serde_json::from_str::<serde_json::Value>(body).ok();
+        let code = parsed
+            .as_ref()
+            .and_then(|value| value.get("error"))
+            .and_then(|error| error.get("code"))
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("unknown");
+        return Err(ShellError::new(
+            "TIMELINE_UNAVAILABLE",
+            format!("foreman timeline unavailable: {code}"),
+        ));
+    }
+    let Ok(snapshot) = serde_json::from_str::<TimelineSnapshot>(body) else {
+        return Err(ShellError::new(
+            "HUB_BAD_RESPONSE",
+            "GET /foreman/timeline returned 200 with a malformed timeline snapshot",
+        ));
+    };
+    // The list renders in the archive's write order, so a sequence that repeats
+    // or reverses would reorder it silently.
+    if snapshot.factory_name.is_empty()
+        || !snapshot
+            .records
+            .windows(2)
+            .all(|pair| pair[0].sequence < pair[1].sequence)
+    {
+        return Err(ShellError::new(
+            "HUB_BAD_RESPONSE",
+            "GET /foreman/timeline returned 200 with an empty factory name or an out-of-order sequence",
+        ));
+    }
+    Ok(snapshot)
+}
+
+/// Ok carries the snapshot alone; the bearer stays in `hub::send`.
+#[tauri::command]
+pub async fn read_foreman_timeline(
+    cell: State<'_, TokenCell>,
+) -> Result<TimelineSnapshot, ShellError> {
+    let token = current_token(&cell);
+    let (status, body) = hub::get_foreman_timeline(token.as_deref()).await?;
+    timeline_result(status, &body)
 }
 
 /// Thin IPC entry points for the sign-in state machine in `signin.rs`; the
@@ -492,6 +566,49 @@ mod tests {
         assert_eq!(error.code, "ENV_UNAVAILABLE");
         assert!(error.message.contains("PROBE_BUSY"));
         assert_eq!(probe_result(503, "not json").unwrap_err().code, "ENV_UNAVAILABLE");
+    }
+
+    // Plan 20's read must keep a malformed or out-of-order snapshot in Rust
+    // instead of handing the webview a list it cannot render in order.
+    #[test]
+    fn timeline_judges_status_and_snapshot_per_contract() {
+        let snapshot = serde_json::json!({
+            "factoryName": "acme",
+            "records": [
+                { "sequence": 7, "occurred_at": "2026-01-02T03:04:05Z", "kind": "event", "summary": "foreman event" },
+                { "sequence": 9, "occurred_at": "2026-01-02T03:05:00Z", "kind": "outcome", "summary": "sealed" }
+            ]
+        });
+        let parsed = timeline_result(200, &snapshot.to_string()).unwrap();
+        assert_eq!(serde_json::to_value(&parsed).unwrap(), snapshot);
+
+        let error = timeline_result(503, r#"{"error":{"code":"TIMELINE_UNAVAILABLE"}}"#).unwrap_err();
+        assert_eq!(error.code, "TIMELINE_UNAVAILABLE");
+        assert!(error.message.contains("TIMELINE_UNAVAILABLE"));
+        let error = timeline_result(503, "not json").unwrap_err();
+        assert_eq!(error.code, "TIMELINE_UNAVAILABLE");
+        assert!(error.message.contains("unknown"));
+
+        for body in [
+            // Missing `occurred_at`.
+            r#"{"factoryName":"acme","records":[{"sequence":1,"kind":"event","summary":"s"}]}"#,
+            // A fifth record field.
+            r#"{"factoryName":"acme","records":[{"sequence":1,"occurred_at":"t","kind":"event","summary":"s","extra":1}]}"#,
+            // A kind the contract does not name.
+            r#"{"factoryName":"acme","records":[{"sequence":1,"occurred_at":"t","kind":"wake","summary":"s"}]}"#,
+            // Unparseable body.
+            "not json",
+            // Empty factory name.
+            r#"{"factoryName":"","records":[]}"#,
+            // A sequence that does not strictly increase.
+            r#"{"factoryName":"acme","records":[
+                {"sequence":2,"occurred_at":"t","kind":"event","summary":"s"},
+                {"sequence":2,"occurred_at":"t","kind":"reply","summary":"s"}
+            ]}"#,
+        ] {
+            let error = timeline_result(200, body).unwrap_err();
+            assert_eq!(error.code, "HUB_BAD_RESPONSE", "{body}");
+        }
     }
 
 }

@@ -24,6 +24,8 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(15);
 /// The sign-in routes answer before the Hub asserts or spawns, so 5 s bounds
 /// every one of them.
 pub const SIGNIN_TIMEOUT: Duration = Duration::from_secs(5);
+/// Bound like the sign-in reads: one SQLite projection behind a loopback GET.
+const TIMELINE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// An unanswered WebSocket upgrade is dropped after this: a stalled handshake must
 /// surface as `hub.disconnected` instead of leaving the page pending forever.
@@ -260,6 +262,11 @@ pub async fn get_env(token: Option<&str>) -> Result<(u16, String), ShellError> {
 /// The card's restore read; a page reload must not reopen the browser.
 pub async fn get_signin(token: Option<&str>) -> Result<(u16, String), ShellError> {
     get(ORIGIN, "/signin", SIGNIN_TIMEOUT, token).await
+}
+
+/// `server.ts` `GET /foreman/timeline`: the console's one-factory read projection.
+pub async fn get_foreman_timeline(token: Option<&str>) -> Result<(u16, String), ShellError> {
+    get(ORIGIN, "/foreman/timeline", TIMELINE_TIMEOUT, token).await
 }
 
 #[cfg(test)]
