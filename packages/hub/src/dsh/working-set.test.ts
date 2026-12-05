@@ -3,6 +3,8 @@ import { BASELINE_END, STANDING_END } from "./layout.ts";
 import {
   FOREMAN_STANDING,
   WORKING_SET_LIMIT_BYTES,
+  composeEpisodeBaseline,
+  measureEpisodeWorkingSet,
   measureWorkingSet,
   type WorkingSetInput,
 } from "./working-set.ts";
@@ -139,5 +141,54 @@ describe("measureWorkingSet", () => {
       refusal: "unmeasurable",
       reason: "malformed-snapshot",
     });
+  });
+});
+
+describe("episode working set", () => {
+  const standing = "You are the factory foreman.";
+  const tail = [
+    { sequence: 4, kind: "human" as const, text: "hello" },
+    { sequence: 5, kind: "reply" as const, text: "hi\nthere" },
+  ];
+
+  it("composes the baseline from the standing text and the tail rows", () => {
+    expect(composeEpisodeBaseline({ standing, tail })).toBe(
+      standing + STANDING_END + "timeline 4 human: hello\ntimeline 5 reply: hi\ntimeline 5 reply: there",
+    );
+  });
+
+  it("measures baseline, admitted text and candidate together", () => {
+    const admitted = ["first question", "first answer"];
+    const candidate = "second question";
+    const measure = measureEpisodeWorkingSet({ standing, tail, admitted, candidate });
+
+    const baseline = composeEpisodeBaseline({ standing, tail });
+    expect(measure).toEqual({
+      ok: true,
+      baseline,
+      bytes: Buffer.byteLength(JSON.stringify({ baseline, admitted, candidate }), "utf8"),
+    });
+  });
+
+  it("refuses a marker collision in the candidate as unmeasurable", () => {
+    expect(
+      measureEpisodeWorkingSet({ standing, tail, admitted: [], candidate: "repeat [baseline end] now" }),
+    ).toEqual({ ok: false, refusal: "unmeasurable", reason: "marker-collision" });
+  });
+
+  it("refuses a candidate over the limit", () => {
+    const measure = measureEpisodeWorkingSet({
+      standing,
+      tail,
+      admitted: [],
+      candidate: "x".repeat(WORKING_SET_LIMIT_BYTES),
+    });
+
+    expect(measure.ok).toBe(false);
+    if (measure.ok) return;
+    expect(measure.refusal).toBe("over-bound");
+    if (measure.refusal !== "over-bound") return;
+    expect(measure.limit).toBe(WORKING_SET_LIMIT_BYTES);
+    expect(measure.bytes).toBeGreaterThan(WORKING_SET_LIMIT_BYTES);
   });
 });
