@@ -1,0 +1,205 @@
+import type { ConversationEntry, ConversationSnapshot } from "@mstar-factory/hub";
+
+/** The eleven approved states; `conversationState` also answers `idle`, which has no copy row. */
+export type ConversationState =
+  | "empty"
+  | "loading history"
+  | "sending"
+  | "thinking"
+  | "busy"
+  | "success"
+  | "failure before admission"
+  | "failure after admission"
+  | "stale"
+  | "unavailable"
+  | "reconnect";
+
+export type Connection = "ready" | "stale" | "unavailable" | "reconnecting";
+
+/** `TurnRefusal` in `foreman-resident.ts`, as the Hub writes it into `details.reason`. */
+export type RefusalReason =
+  | "unmeasurable"
+  | "over-bound"
+  | "sdk-unavailable"
+  | "latched"
+  | "hub-stopping";
+
+/** The shell's judged answer; the caller's own `turnId` is never echoed back. */
+export type MessageOutcome =
+  | { readonly status: "admitted"; readonly humanSequence: number }
+  | { readonly status: "duplicate"; readonly humanSequence: number }
+  | { readonly status: "busy" }
+  | { readonly status: "refused"; readonly reason: RefusalReason };
+
+export interface LocalCandidate {
+  readonly turnId: string;
+  readonly text: string;
+  readonly phase: "sending" | "unknown";
+}
+
+export interface ConversationView {
+  readonly factoryName: string | null;
+  /** Last-good entries, in Archive order. */
+  readonly entries: readonly ConversationEntry[];
+  readonly connection: Connection;
+  readonly turn: { readonly inFlight: boolean; readonly humanSequence: number | null };
+  readonly candidate: LocalCandidate | null;
+  /** `pre-failure` restores the draft; `success` keeps its copy until the next draft edit. */
+  readonly lastOutcome: {
+    readonly kind: "success" | "pre-failure" | "post-failure";
+    readonly sequence: number | null;
+  } | null;
+  readonly restoredDraft: { readonly text: string; readonly turnId: string } | null;
+  readonly hasLoaded: boolean;
+}
+
+export type ConversationEvent =
+  | { readonly type: "opened" }
+  | {
+      readonly type: "read";
+      readonly outcome:
+        | { readonly ok: true; readonly snapshot: ConversationSnapshot }
+        | { readonly ok: false };
+    }
+  | { readonly type: "send-started"; readonly turnId: string; readonly text: string }
+  | { readonly type: "send-settled"; readonly turnId: string; readonly outcome: MessageOutcome }
+  | { readonly type: "send-failed"; readonly turnId: string; readonly text: string }
+  | { readonly type: "draft-edited" };
+
+/** The durable human row for a local bubble: same untrimmed text, so the bubble is now a duplicate. */
+function reconciled(
+  candidate: LocalCandidate | null,
+  entries: readonly ConversationEntry[],
+): LocalCandidate | null {
+  if (candidate === null) return null;
+  return entries.some((entry) => entry.role === "human" && entry.text === candidate.text)
+    ? null
+    : candidate;
+}
+
+/** The reply to the turn the last read still showed in flight, if this read settled it with one. */
+function settledOutcome(
+  previous: ConversationView,
+  snapshot: ConversationSnapshot,
+): ConversationView["lastOutcome"] {
+  const sequence = previous.turn.humanSequence;
+  if (
+    !previous.turn.inFlight ||
+    snapshot.turn.inFlight ||
+    sequence === null
+  ) {
+    return previous.lastOutcome;
+  }
+  const own = snapshot.entries.findIndex(
+    (entry) => entry.sequence === sequence && entry.role === "human",
+  );
+  const replied =
+    own !== -1 && snapshot.entries.slice(own + 1).some((entry) => entry.role === "foreman");
+  return replied ? { kind: "success", sequence } : previous.lastOutcome;
+}
+
+export function conversationView(
+  previous: ConversationView,
+  event: ConversationEvent,
+): ConversationView {
+  switch (event.type) {
+    case "opened":
+      // A read is about to run: a failed connection shows the reconnect copy while it does.
+      return previous.connection === "stale" || previous.connection === "unavailable"
+        ? { ...previous, connection: "reconnecting" }
+        : previous;
+    case "read": {
+      if (!event.outcome.ok) {
+        // A failed first read has no last-good history to keep; a later one keeps all of it.
+        return { ...previous, connection: previous.hasLoaded ? "stale" : "unavailable" };
+      }
+      const snapshot = event.outcome.snapshot;
+      return {
+        ...previous,
+        factoryName: snapshot.factoryName,
+        entries: snapshot.entries,
+        turn: snapshot.turn,
+        connection: "ready",
+        candidate: reconciled(previous.candidate, snapshot.entries),
+        lastOutcome: settledOutcome(previous, snapshot),
+        hasLoaded: true,
+      };
+    }
+    case "send-started":
+      // Text is never trimmed, and a second activation under a live candidate creates no turn.
+      if (event.text.trim().length === 0 || previous.candidate !== null) return previous;
+      return {
+        ...previous,
+        candidate: { turnId: event.turnId, text: event.text, phase: "sending" },
+        lastOutcome: null,
+        restoredDraft: null,
+      };
+    case "send-settled": {
+      const candidate = previous.candidate;
+      // A settlement for a turn that is no longer the candidate cannot overwrite it.
+      if (candidate === null || candidate.turnId !== event.turnId) return previous;
+      const { outcome } = event;
+      if (outcome.status === "busy" || outcome.status === "refused") {
+        // Nothing was written: the exact text and its id go back for the next attempt.
+        return {
+          ...previous,
+          candidate: null,
+          lastOutcome:
+            outcome.status === "refused" ? { kind: "pre-failure", sequence: null } : null,
+          restoredDraft: { text: candidate.text, turnId: candidate.turnId },
+        };
+      }
+      return {
+        ...previous,
+        candidate: null,
+        turn:
+          outcome.status === "admitted"
+            ? { inFlight: true, humanSequence: outcome.humanSequence }
+            : { inFlight: previous.turn.inFlight, humanSequence: outcome.humanSequence },
+        lastOutcome: null,
+        restoredDraft: null,
+      };
+    }
+    case "send-failed": {
+      const candidate = previous.candidate;
+      if (candidate === null || candidate.turnId !== event.turnId) return previous;
+      // The answer is lost, not the send: the id and text stay for one reconciliation.
+      return {
+        ...previous,
+        candidate: { turnId: candidate.turnId, text: candidate.text, phase: "unknown" },
+      };
+    }
+    case "draft-edited":
+      return { ...previous, restoredDraft: null, lastOutcome: null };
+  }
+}
+
+export function conversationState(view: ConversationView): ConversationState | "idle" {
+  if (!view.hasLoaded && view.connection === "unavailable") return "unavailable";
+  if (view.connection === "reconnecting") return "reconnect";
+  if (view.connection === "stale") return "stale";
+  if (view.connection === "unavailable") return "unavailable";
+  if (view.candidate?.phase === "unknown") return "reconnect";
+  if (!view.hasLoaded) return "loading history";
+  if (view.candidate?.phase === "sending") return "sending";
+  const last = view.entries.at(-1);
+  if (view.turn.inFlight) {
+    return last !== undefined &&
+      last.role === "human" &&
+      last.sequence === view.turn.humanSequence
+      ? "thinking"
+      : "busy";
+  }
+  const latestHuman = view.entries.findLastIndex((entry) => entry.role === "human");
+  if (
+    last?.role === "turn-failed" &&
+    latestHuman === view.entries.length - 2
+  ) {
+    return "failure after admission";
+  }
+  if (view.lastOutcome?.kind === "pre-failure" && view.restoredDraft !== null) {
+    return "failure before admission";
+  }
+  if (view.lastOutcome?.kind === "success") return "success";
+  return view.entries.length === 0 ? "empty" : "idle";
+}
