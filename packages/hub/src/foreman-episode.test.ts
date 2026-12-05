@@ -16,6 +16,7 @@ import {
   type LeaseDb,
 } from "@mstar-factory/node";
 import { CREDENTIAL_SHAPES } from "./dsh/redact.ts";
+import type { TreeState } from "./dsh/process.ts";
 import type { DshRunner, RunOutcome, RunRequest } from "./dsh/runner.ts";
 import { FOREMAN_STANDING } from "./dsh/working-set.ts";
 import { createChildLease, type ChildLease, type ChildLeaseHold } from "./foreman-child-lease.ts";
@@ -1434,6 +1435,273 @@ describe("C1 wake deferral", () => {
       expect(forWake(db, cell).map((row) => row.kind)).toEqual(["event", "outcome"]);
       expect(forWake(db, cell)[1]?.text).toBe(OUTCOME_REFUSED);
     }
+  });
+
+  it("an expired wake takes the next slot ahead of a growth rotation's human replacement", async () => {
+    const db = open(await newDir());
+    const timers = timerHarness();
+    const lease = createChildLease();
+    let openAtRun: boolean | undefined;
+    let target: ResidentEpisode | undefined;
+    const { runner, calls } = recorder(() => {
+      openAtRun = target!.isOpen();
+      return Promise.resolve(completed("headless"));
+    });
+    let prompts = 0;
+    const closing = deferred<TreeState>();
+    let closes = 0;
+    const sdk = session(() => {
+      prompts += 1;
+      return Promise.resolve(answer(prompts === 1 ? "first" : "human second"));
+    });
+    sdk.close = () => {
+      closes += 1;
+      return closing.promise;
+    };
+    const episodes = createForemanEpisodeService({
+      db,
+      runner,
+      headlessArgs: HEADLESS_ARGS,
+      now: () => NOW,
+      lease,
+      setTimer: timers.setTimer,
+      clearTimer: timers.clearTimer,
+      resident: (factory) =>
+        (target = createResidentEpisode({
+          db,
+          factoryId: factory,
+          lease,
+          now: () => NOW,
+          assert: () => true,
+          open: (_signal, onLaunched) => {
+            onLaunched(sdk.pgid);
+            return Promise.resolve({ ok: true, session: sdk });
+          },
+        })),
+    });
+
+    await episodes.turn!({ factoryId: FACTORY, turnId: "turn-1", text: "a".repeat(300 * 1024) });
+    await idle(episodes);
+    const firstEpisode = rows(db).find((row) => row.kind === "human")!.wakeId;
+
+    const waking = episodes.wake(input("cell-1"));
+    for (let step = 0; step < 10; step += 1) await Promise.resolve();
+    expect(calls).toHaveLength(0);
+    expect(timers.pending().map((timer) => timer.delayMs)).toEqual([EPISODE_BOUNDS.deferralBoundMs]);
+
+    // The human turn crosses the growth bound and blocks at the episode's gated close.
+    const human = episodes.turn!({ factoryId: FACTORY, turnId: "turn-2", text: "b".repeat(230 * 1024) });
+    for (let step = 0; step < 50; step += 1) await Promise.resolve();
+    expect(closes).toBe(1);
+    expect(target!.isOpen()).toBe(true);
+
+    // The bound expires while that rotation still owns the slot: the wake keeps its place.
+    await timers.fire();
+    closing.resolve("gone");
+
+    const [admission, wakeResult] = await Promise.all([human, waking]);
+
+    expect(admission).toMatchObject({ status: "admitted", turnId: "turn-2" });
+    expect(wakeResult).toEqual({ status: "sealed" });
+    expect(calls).toHaveLength(1);
+    expect(openAtRun).toBe(false);
+    expect(timers.pending()).toEqual([]);
+    expect(rows(db).filter((row) => row.kind === "reply").map((row) => row.text)).toEqual([
+      "first",
+      "headless",
+      "human second",
+    ]);
+    expect(factoryTransitions(db, FACTORY, firstEpisode)).toEqual(["opened", "sealed", "reclaimed"]);
+    const secondEpisode = rows(db).filter((row) => row.kind === "human")[1]!.wakeId;
+    expect(secondEpisode).not.toBe(firstEpisode);
+    expect(factoryTransitions(db, FACTORY, secondEpisode)).toEqual(["opened"]);
+    expect(transitions(db, "cell-1")).toEqual(["opened", "admitted", "sealed", "reclaimed"]);
+    expect(rows(db).map((row) => row.text)).not.toContain(OUTCOME_ROTATED["deferral-expired"]);
+    await episodes.stop();
+  });
+
+  it("an expiry in a lease wait keeps its preemption to the replacement's first boundary", async () => {
+    const db = open(await newDir());
+    const timers = timerHarness();
+    const lease = createChildLease();
+    let openAtRun: boolean | undefined;
+    let target: ResidentEpisode | undefined;
+    const { runner, calls } = recorder(() => {
+      openAtRun = target!.isOpen();
+      return Promise.resolve(completed("headless"));
+    });
+    let prompts = 0;
+    const sdk = session(() => {
+      prompts += 1;
+      return Promise.resolve(answer(prompts === 1 ? "first" : "human second"));
+    });
+    const episodes = createForemanEpisodeService({
+      db,
+      runner,
+      headlessArgs: HEADLESS_ARGS,
+      now: () => NOW,
+      lease,
+      setTimer: timers.setTimer,
+      clearTimer: timers.clearTimer,
+      resident: (factory) =>
+        (target = createResidentEpisode({
+          db,
+          factoryId: factory,
+          lease,
+          now: () => NOW,
+          assert: () => true,
+          open: (_signal, onLaunched) => {
+            onLaunched(sdk.pgid);
+            return Promise.resolve({ ok: true, session: sdk });
+          },
+        })),
+    });
+
+    await episodes.turn!({ factoryId: FACTORY, turnId: "turn-1", text: "a".repeat(300 * 1024) });
+    await idle(episodes);
+    const firstEpisode = rows(db).find((row) => row.kind === "human")!.wakeId;
+
+    const waking = episodes.wake(input("cell-1"));
+    for (let step = 0; step < 10; step += 1) await Promise.resolve();
+    expect(calls).toHaveLength(0);
+
+    // Another request already owns the next shared lease position.
+    const rival = lease.acquire();
+    const human = episodes.turn!({ factoryId: FACTORY, turnId: "turn-2", text: "b".repeat(230 * 1024) });
+    for (let step = 0; step < 50; step += 1) await Promise.resolve();
+    expect(target!.isOpen()).toBe(false);
+    expect(timers.pending()).toHaveLength(1);
+
+    // The deadline fires while that admission waits for the lease: it stays deferred, not drained.
+    await timers.fire();
+    expect(calls).toHaveLength(0);
+    expect(timers.pending()).toEqual([]);
+    expect(transitions(db, "cell-1")).toEqual(["opened"]);
+
+    const rivalHold = await rival;
+    if (rivalHold === null) throw new Error("expected a hold");
+    rivalHold.release("gone");
+
+    const [admission, wakeResult] = await Promise.all([human, waking]);
+
+    expect(admission).toMatchObject({ status: "admitted", turnId: "turn-2" });
+    expect(wakeResult).toEqual({ status: "sealed" });
+    expect(calls).toHaveLength(1);
+    expect(openAtRun).toBe(false);
+    expect(timers.pending()).toEqual([]);
+    expect(rows(db).filter((row) => row.kind === "reply").map((row) => row.text)).toEqual([
+      "first",
+      "human second",
+      "headless",
+    ]);
+    expect(factoryTransitions(db, FACTORY, firstEpisode)).toEqual(["opened", "sealed", "reclaimed"]);
+    const secondEpisode = rows(db).filter((row) => row.kind === "human")[1]!.wakeId;
+    expect(factoryTransitions(db, FACTORY, secondEpisode)).toEqual(["opened", "sealed", "reclaimed"]);
+    expect(
+      rows(db)
+        .filter((row) => row.wakeId === secondEpisode && row.kind === "outcome")
+        .map((row) => row.text),
+    ).toEqual([OUTCOME_ROTATED["deferral-expired"]]);
+    expect(transitions(db, "cell-1")).toEqual(["opened", "admitted", "sealed", "reclaimed"]);
+    await episodes.stop();
+  });
+
+  it("stop during a delayed growth rotation refuses the waiting turn and starts no child", async () => {
+    const db = open(await newDir());
+    const timers = timerHarness();
+    const closing = deferred<TreeState>();
+    let closes = 0;
+    let prompts = 0;
+    const sdk = session(() => {
+      prompts += 1;
+      return Promise.resolve(answer(`reply ${prompts}`));
+    });
+    sdk.close = () => {
+      closes += 1;
+      return closing.promise;
+    };
+    const { episodes, calls } = residentService(db, sdk, { timers });
+
+    await episodes.turn!({ factoryId: FACTORY, turnId: "turn-1", text: "a".repeat(300 * 1024) });
+    await idle(episodes);
+    const live = rows(db).find((row) => row.kind === "human")!.wakeId;
+
+    const rotating = episodes.turn!({ factoryId: FACTORY, turnId: "turn-2", text: "b".repeat(230 * 1024) });
+    for (let step = 0; step < 50; step += 1) await Promise.resolve();
+    expect(closes).toBe(1);
+    expect(rows(db).filter((row) => row.kind === "human")).toHaveLength(1);
+
+    let settled = false;
+    void rotating.then(() => {
+      settled = true;
+    });
+    const stopping = episodes.stop();
+    closing.resolve("gone");
+    await stopping;
+
+    // stop waited for the admission's cleanup; it refused before any claim or launch.
+    expect(settled).toBe(true);
+    expect(await rotating).toEqual({ status: "refused", reason: "hub-stopping" });
+    expect(prompts).toBe(1);
+    expect(rows(db).filter((row) => row.kind === "human")).toHaveLength(1);
+    expect(calls).toHaveLength(0);
+    expect(factoryTransitions(db, FACTORY, live)).toEqual(["opened", "sealed", "reclaimed"]);
+    expect(rows(db).filter((row) => row.kind === "outcome").map((row) => row.text)).toEqual([
+      OUTCOME_ROTATED["growth-bound"],
+    ]);
+    expect(timers.pending()).toEqual([]);
+  });
+
+  it("stop closes lease admission before draining so a waiting resident cannot claim or launch", async () => {
+    const db = open(await newDir());
+    const lease = createChildLease();
+    const A = factoryId("factory-a");
+    const B = factoryId("factory-b");
+    const opened: FactoryId[] = [];
+    const episodes = createForemanEpisodeService({
+      db,
+      runner: recorder().runner,
+      headlessArgs: HEADLESS_ARGS,
+      now: () => NOW,
+      lease,
+      resident: (factory) =>
+        createResidentEpisode({
+          db,
+          factoryId: factory,
+          lease,
+          now: () => NOW,
+          assert: () => true,
+          open: (_signal, onLaunched) => {
+            opened.push(factory);
+            onLaunched(2_000_000 + opened.length);
+            return Promise.resolve({ ok: true, session: session(() => Promise.resolve(answer())) });
+          },
+        }),
+    });
+
+    expect(await episodes.turn!({ factoryId: A, turnId: "turn-a", text: "hello a" })).toMatchObject({
+      status: "admitted",
+    });
+    for (let step = 0; step < 100 && episodes.conversationState!(A).inFlight; step += 1) {
+      await Promise.resolve();
+    }
+    expect(episodes.conversationState!(A).inFlight).toBe(false);
+
+    // B opens its episode and waits for A's hold: no claim, no child.
+    const waiting = episodes.turn!({ factoryId: B, turnId: "turn-b", text: "hello b" });
+    for (let step = 0; step < 50; step += 1) await Promise.resolve();
+    expect(factoryTransitions(db, B, `resident:${NOW}:1`)).toEqual(["opened"]);
+    expect(listArchiveEntries(db, B)).toEqual([]);
+
+    const stopping = episodes.stop();
+    const [result] = await Promise.all([waiting, stopping]);
+
+    expect(result).toEqual({ status: "refused", reason: "hub-stopping" });
+    expect(opened).toEqual([A]);
+    expect(listArchiveEntries(db, B).map((row) => row.kind)).toEqual(["outcome"]);
+    expect(listArchiveEntries(db, B)[0]?.text).toBe(OUTCOME_ROTATED.drain);
+    expect(factoryTransitions(db, B, `resident:${NOW}:1`)).toEqual(["opened", "sealed", "reclaimed"]);
+    expect(factoryTransitions(db, A, `resident:${NOW}:1`)).toEqual(["opened", "sealed", "reclaimed"]);
   });
 
   it("the deferral timer never starts a second child", async () => {

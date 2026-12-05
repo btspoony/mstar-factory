@@ -499,7 +499,14 @@ export async function openSdkSession(target: SdkRunnerTarget, options: SdkOpenOp
   // A spawn refusal has no tree and no proof to report; `launchTree` already recorded the error.
   if (child.pid <= 0) return { ok: false, code: "LAUNCH_FAILED", reclaim: NO_PROCESS };
 
-  options.onLaunched?.(child.pid);
+  // A recorder failure after spawn must not leave a launched tree unreported: reclaim it and
+  // return the same measured proof every other launch failure carries, before initialize is sent.
+  try {
+    options.onLaunched?.(child.pid);
+  } catch {
+    const treeState = await terminateAndReclaim(child);
+    return { ok: false, code: "LAUNCH_FAILED", reclaim: { pgid: child.pid, treeState } };
+  }
   const wire = new ResidentWire(child, options.signal);
   const initialize = wire.send("initialize", { cwd: process.cwd() });
   const initTimer = wire.arm(options.initializeTimeoutMs, () => wire.fail("INIT_TIMEOUT"));

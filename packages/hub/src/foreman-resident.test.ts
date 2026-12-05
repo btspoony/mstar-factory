@@ -27,6 +27,7 @@ import { OUTCOME_ROTATED, OUTCOME_TURN_ABORTED, OUTCOME_UNSUCCESSFUL, type SealR
 import {
   EPISODE_BOUNDS,
   createResidentEpisode,
+  createRestartRecovery,
   sealDecision,
   type ResidentEpisode,
   type SealInput,
@@ -582,6 +583,59 @@ describe("resident episode", () => {
     expect(rows(db, "outcome").map((row) => row.text)).toEqual([OUTCOME_UNSUCCESSFUL]);
   });
 
+  it("an open that failed after the claim settles the turn and its drain", async () => {
+    const db = open(await newDir());
+    const { episode, lease } = resident(db, {
+      open: () =>
+        Promise.resolve({ ok: false, code: "LAUNCH_FAILED", reclaim: { pgid: 4242, treeState: "gone" } }),
+    });
+
+    expect(await episode.submit({ turnId: "turn-1", text: "hello" })).toMatchObject({
+      status: "admitted",
+      turnId: "turn-1",
+    });
+    await idle(episode);
+
+    expect(rows(db, "human")).toHaveLength(1);
+    expect(rows(db, "outcome").map((row) => row.text)).toEqual([
+      OUTCOME_TURN_ABORTED,
+      OUTCOME_ROTATED["turn-failed"],
+    ]);
+    expect(episodeTransitions(db)).toEqual(["opened", "sealed", "reclaimed"]);
+    expect(lease.latched).toBe(false);
+    // The failed open settled the turn gate: stop's drain resolves instead of waiting on it.
+    await expect(episode.drain()).resolves.toBeUndefined();
+    expect(episode.isOpen()).toBe(false);
+  });
+
+  it("a hold granted just before drain is released unused with no claim or launch", async () => {
+    const db = open(await newDir());
+    const lease = createChildLease();
+    const blocker = await lease.acquire();
+    if (blocker === null) throw new Error("expected a hold");
+    const { episode, openCalls } = resident(db, { lease });
+
+    const waiting = episode.submit({ turnId: "turn-1", text: "hello" });
+    expect(episodeTransitions(db)).toEqual(["opened"]);
+
+    // The release publishes the hold; the drain runs before the admission resumes to claim.
+    blocker.release("gone");
+    const draining = episode.drain();
+
+    expect(await waiting).toEqual({ status: "refused", reason: "hub-stopping" });
+    await draining;
+
+    expect(openCalls).toHaveLength(0);
+    expect(rows(db, "human")).toHaveLength(0);
+    expect(episodeTransitions(db)).toEqual(["opened", "sealed", "reclaimed"]);
+    expect(rows(db, "outcome").map((row) => row.text)).toEqual([OUTCOME_ROTATED.drain]);
+    expect(episode.isOpen()).toBe(false);
+    // The unused hold went back `gone`; the lease is not latched.
+    const probe = lease.tryAcquire();
+    expect(probe).not.toBeNull();
+    probe?.release("gone");
+  });
+
   it("a second submission during a delayed rotation close answers busy", async () => {
     const db = open(await newDir());
     const session = fakeSession((text) => Promise.resolve(turned(`ok-${text.length}`)));
@@ -947,6 +1001,32 @@ describe("resident restart accounting", () => {
     const { alarms } = resident(db, { lease });
 
     expect(lease.latched).toBe(true);
+    expect(alarms).toHaveLength(1);
+  });
+
+  it("a recovery that throws latches the lease and alarms once instead of marking itself complete", () => {
+    const lease = createChildLease();
+    const alarms: string[] = [];
+    const broken = {
+      path: ":memory:",
+      connection: {
+        prepare: () => {
+          throw new Error("disk I/O error");
+        },
+      },
+      close: () => undefined,
+    } as unknown as LeaseDb;
+    const recover = createRestartRecovery(broken, lease, () => CLOCK, (reason) => alarms.push(reason));
+
+    // Recovery reports through its fail-closed latch, not by throwing into the launch path.
+    expect(() => recover()).not.toThrow();
+    expect(lease.latched).toBe(true);
+    expect(lease.tryAcquire()).toBeNull();
+    expect(alarms).toHaveLength(1);
+    expect(alarms[0]).toContain("restart recovery failed");
+
+    // The unproven recovery is not retried, so one failure cannot turn into a launch.
+    recover();
     expect(alarms).toHaveLength(1);
   });
 

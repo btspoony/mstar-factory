@@ -255,11 +255,20 @@ export function createRestartRecovery(
   now: () => number = Date.now,
   onAlarm?: (reason: string) => void,
 ): () => void {
+  const alarm = safeAlarm(onAlarm);
   let recovered = false;
   return () => {
     if (recovered) return;
-    recovered = true;
-    for (const factory of recordedFactories(db)) settleOrphanedEpisodes(db, factory, lease, now, onAlarm);
+    try {
+      for (const factory of recordedFactories(db)) settleOrphanedEpisodes(db, factory, lease, now, onAlarm);
+      recovered = true;
+    } catch (cause) {
+      // A settlement that threw leaves factories unsettled: both fail closed, so no later child
+      // launch can sit beside an unproven orphan, and no retry runs an unproven recovery twice.
+      lease.latch();
+      alarm(`restart recovery failed: ${cause instanceof Error ? cause.message : String(cause)}`);
+      recovered = true;
+    }
   };
 }
 
@@ -269,7 +278,7 @@ export function createResidentEpisode(deps: ResidentDeps): ResidentEpisode {
 
   let episode: ResidentState | null = null;
   let inFlight = false;
-  let admitting = false;
+  let admitting: Promise<TurnAdmission> | null = null;
   let stopping = false;
   let pendingSeal: SealReason | null = null;
   let turn: TurnHandle | null = null;
@@ -402,7 +411,7 @@ export function createResidentEpisode(deps: ResidentDeps): ResidentEpisode {
     if (stopping || episode === null) return;
     const timer = setTimeout(() => {
       idleTimer = null;
-      if (stopping || episode === null || admitting || inFlight) return;
+      if (stopping || episode === null || admitting !== null || inFlight) return;
       void seal("idle-bound").catch(() => alarm("resident idle seal failed"));
     }, EPISODE_BOUNDS.idleBoundMs);
     timer.unref?.();
@@ -531,6 +540,8 @@ export function createResidentEpisode(deps: ResidentDeps): ResidentEpisode {
 
     if (!measurement.ok) {
       await seal("growth-bound");
+      // A drain that won during the rotation must not spend a new claim or launch a child.
+      if (stopping) return refuse("hub-stopping");
       tail = freshTail();
       measurement = measure(tail, [], candidate);
       if (!measurement.ok) return refuse(measurement.refusal);
@@ -546,6 +557,7 @@ export function createResidentEpisode(deps: ResidentDeps): ResidentEpisode {
       });
       if (decision !== null) {
         await seal(decision);
+        if (stopping) return refuse("hub-stopping");
         tail = freshTail();
         measurement = measure(tail, [], candidate);
         if (!measurement.ok) return refuse(measurement.refusal);
@@ -588,6 +600,13 @@ export function createResidentEpisode(deps: ResidentDeps): ResidentEpisode {
         projectedBytes: measurement.bytes,
         alarmed: false,
       };
+    }
+
+    // The hold may have been granted by a reclaim that ran after drain began: it is unused and the
+    // open episode is closed with its own rotation copy before the refusal.
+    if (stopping) {
+      await ensureReclaim("drain");
+      return refuse("hub-stopping");
     }
 
     const claimed = claimHumanTurn(db, {
@@ -642,12 +661,13 @@ export function createResidentEpisode(deps: ResidentDeps): ResidentEpisode {
     // One admission at a time: a lease wait or a rotation is part of the admission, so a second turn
     // answers busy instead of opening a second episode or spending an extra row. A reclaim already
     // in progress owns the closing session; no turn may claim it.
-    if (admitting || inFlight || reclaiming !== null) return { status: "busy" };
-    admitting = true;
+    if (admitting !== null || inFlight || reclaiming !== null) return { status: "busy" };
+    const admission = admit(input);
+    admitting = admission;
     try {
-      return await admit(input);
+      return await admission;
     } finally {
-      admitting = false;
+      admitting = null;
     }
   };
 
@@ -662,7 +682,11 @@ export function createResidentEpisode(deps: ResidentDeps): ResidentEpisode {
     async drain(): Promise<void> {
       stopping = true;
       turnAbort?.abort();
+      // Capture before sealing: an admission waiting through a rotation or a lease grant owns
+      // cleanup rows stop must not leave behind.
+      const pending = admitting;
       await seal("drain");
+      if (pending !== null) await pending.then(() => undefined, () => undefined);
     },
   };
 }

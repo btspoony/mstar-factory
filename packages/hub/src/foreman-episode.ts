@@ -227,6 +227,10 @@ export function createForemanEpisodeService(deps: ForemanEpisodeDeps): ForemanEp
   const deferralTimers = new Map<FactoryId, unknown>();
   /** Human turns inside an admission; a wake released by a reclaim waits for them. */
   const admittingTurns = new Map<FactoryId, number>();
+  /** In-progress human admissions; stop() settles their cleanup before it returns. */
+  const admissions = new Set<Promise<TurnAdmission>>();
+  /** Factories whose wake expiry landed while a human admission was still acquiring the slot. */
+  const expiredAdmissions = new Set<FactoryId>();
   /** Expiries in progress; stop() waits for every one of them. */
   const expiring = new Set<Promise<void>>();
 
@@ -423,6 +427,10 @@ export function createForemanEpisodeService(deps: ForemanEpisodeDeps): ForemanEp
     if (stopped || pending === undefined || pending.length === 0) return;
     const target = residentFor(factoryId);
     if (target !== undefined && target.isOpen()) {
+      // Hand the claim to the drain before sealing: its acquire queues behind the resident's own
+      // hold but ahead of a human admission that has not opened its replacement episode yet, so an
+      // expired wake keeps the next slot instead of yielding to that admission.
+      releaseDeferred(factoryId);
       // Sealing waits for the turn boundary, so a human turn in flight always ends first.
       try {
         await target.seal("deferral-expired");
@@ -430,9 +438,17 @@ export function createForemanEpisodeService(deps: ForemanEpisodeDeps): ForemanEp
         const detail = cause instanceof Error ? cause.message : String(cause);
         console.error(`hub: resident deferral seal failed: ${detail}`);
       }
+      return;
     }
     // stop() voids the queue itself; a raced expiry must not hand a voided wake to the drain.
     if (stopped) return;
+    if ((admittingTurns.get(factoryId) ?? 0) > 0) {
+      // No episode to seal and the human admission already owns the next lease position: releasing
+      // to the drain would spend the deadline behind that admission. Keep the claim's preemption
+      // and honor it at the replacement episode's first turn boundary.
+      expiredAdmissions.add(factoryId);
+      return;
+    }
     releaseDeferred(factoryId);
   };
 
@@ -512,24 +528,33 @@ export function createForemanEpisodeService(deps: ForemanEpisodeDeps): ForemanEp
       stopped = true;
       // A deferred wake is never swapped to a prompt after stop: it is refused like a queued one.
       for (const factoryId of [...deferralTimers.keys()]) clearDeferral(factoryId);
+      expiredAdmissions.clear();
       for (const [factoryId, items] of [...deferred.entries()]) {
         deferred.delete(factoryId);
         for (const item of items) item.settle(refuse(item, "hub-stopping"));
       }
-      // Residents first: each proves its tree gone before the headless queue drains.
-      for (const target of residents.values()) {
-        try {
-          await target?.drain();
-        } catch (cause) {
-          const detail = cause instanceof Error ? cause.message : String(cause);
-          console.error(`hub: resident episode drain failed: ${detail}`);
-        }
-      }
-      // A pending acquire is cut short; a hold in use is released by its own run.
+      // Close the shared slot's admission before any resident drain: a reclaim released while a
+      // resident drains cannot hand a waiting admission a hold it would spend after stop began.
       lease.stop();
+      // Every resident stops admitting before any of them is awaited; each drain settles the
+      // admission it owns, including a hold already granted but never used.
+      await Promise.all(
+        [...residents.values()].map(async (target) => {
+          try {
+            await target?.drain();
+          } catch (cause) {
+            const detail = cause instanceof Error ? cause.message : String(cause);
+            console.error(`hub: resident episode drain failed: ${detail}`);
+          }
+        }),
+      );
       active?.abort();
       // Every expiry already sealing its resident must settle before stop resolves.
       while (expiring.size > 0) await Promise.all([...expiring]);
+      // An admission released by the closed slot still owns its cleanup rows.
+      while (admissions.size > 0) {
+        await Promise.all([...admissions].map((admission) => admission.then(() => undefined, () => undefined)));
+      }
       // The active episode settles through the run's own outcome; queued wakes are refused by drain.
       while (draining !== undefined) await draining;
     },
@@ -541,15 +566,32 @@ export function createForemanEpisodeService(deps: ForemanEpisodeDeps): ForemanEp
       const target = residentFor(input.factoryId);
       if (target === undefined) return { status: "refused", reason: "sdk-unavailable" };
       admittingTurns.set(input.factoryId, (admittingTurns.get(input.factoryId) ?? 0) + 1);
+      const admission = target.submit({ turnId: input.turnId, text: input.text });
+      admissions.add(admission);
       try {
-        return await target.submit({ turnId: input.turnId, text: input.text });
+        return await admission;
       } finally {
+        admissions.delete(admission);
         const left = (admittingTurns.get(input.factoryId) ?? 1) - 1;
         if (left > 0) admittingTurns.set(input.factoryId, left);
         else {
           admittingTurns.delete(input.factoryId);
-          // An admission that ended without an episode is a safe boundary the reclaim hook missed.
-          if (residentFor(input.factoryId)?.isOpen() !== true) releaseDeferred(input.factoryId);
+          const current = residentFor(input.factoryId);
+          if (current?.isOpen() === true) {
+            // An expiry that fired during this admission keeps its claim: preempt the replacement
+            // episode at its first turn boundary instead of leaving the wake without a deadline.
+            if (expiredAdmissions.delete(input.factoryId)) {
+              void current.seal("deferral-expired").catch((cause) => {
+                const detail = cause instanceof Error ? cause.message : String(cause);
+                console.error(`hub: resident deferral seal failed: ${detail}`);
+                releaseDeferred(input.factoryId);
+              });
+            }
+          } else {
+            // An admission that ended without an episode is a safe boundary the reclaim hook missed.
+            expiredAdmissions.delete(input.factoryId);
+            releaseDeferred(input.factoryId);
+          }
         }
       }
     };

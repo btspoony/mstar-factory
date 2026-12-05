@@ -419,6 +419,25 @@ setInterval(() => undefined, 1_000);
     expect(initWritten).toBe(false);
   });
 
+  it("a throwing onLaunched after spawn returns the reclaim proof and writes no initialize", async () => {
+    const executable = writeFake("throw-on-launched");
+
+    const opened = await open(executable, {
+      onLaunched: () => {
+        throw new Error("process record failed");
+      },
+    });
+
+    expect(opened.ok).toBe(false);
+    if (opened.ok) return;
+    expect(opened.code).toBe("LAUNCH_FAILED");
+    // The launched tree is reclaimed, not stranded, and its proof reaches the holder.
+    expect(opened.reclaim.pgid).toBeGreaterThan(0);
+    expect(opened.reclaim.treeState).toBe("gone");
+    expect(existsSync(recordPath("init"))).toBe(false);
+    expect(await awaitDead(opened.reclaim.pgid as number)).toBe(true);
+  });
+
   it("fails a prompt promptly on an RPC error response and keeps the events folded so far", async () => {
     const executable = writeFake(
       "refused",
