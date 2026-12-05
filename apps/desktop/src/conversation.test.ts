@@ -59,13 +59,15 @@ const EMPTY: ConversationView = {
   lastOutcome: null,
   restoredDraft: null,
   hasLoaded: false,
+  admissionGeneration: 0,
 };
 
-const read = (value: ConversationSnapshot): ConversationEvent => ({
+const read = (value: ConversationSnapshot, generation = 0): ConversationEvent => ({
   type: "read",
+  generation,
   outcome: { ok: true, snapshot: value },
 });
-const readFailed: ConversationEvent = { type: "read", outcome: { ok: false } };
+const readFailed: ConversationEvent = { type: "read", generation: 0, outcome: { ok: false } };
 const opened: ConversationEvent = { type: "opened" };
 const edited: ConversationEvent = { type: "draft-edited" };
 const started = (turnId = TURN, text = "hello"): ConversationEvent => ({
@@ -211,5 +213,80 @@ describe("conversationView", () => {
     expect(view.restoredDraft).toBeNull();
     expect(view.lastOutcome).toBeNull();
     expect(conversationState(view)).toBe("empty");
+  });
+
+  it("identical earlier text never clears a pending candidate", () => {
+    const view = drive([
+      read(snapshot([human(1)])),
+      started(TURN, "hello"),
+      read(snapshot([human(1)])),
+    ]);
+    expect(view.candidate).toEqual({ turnId: TURN, text: "hello", phase: "sending" });
+    expect(conversationState(view)).toBe("sending");
+  });
+
+  it("identical earlier text never swallows a refusal or its draft", () => {
+    const text = "  hello\n";
+    const view = drive([
+      read(snapshot([human(1, text)])),
+      started(TURN, text),
+      read(snapshot([human(1, text)])),
+      settled({ status: "refused", reason: "over-bound" }),
+    ]);
+    expect(view.candidate).toBeNull();
+    expect(view.restoredDraft).toEqual({ text, turnId: TURN });
+    expect(conversationState(view)).toBe("failure before admission");
+  });
+
+  it("identical earlier text never swallows a busy answer", () => {
+    const view = drive([
+      read(snapshot([human(1)])),
+      started(TURN, "hello"),
+      read(snapshot([human(1)])),
+      settled({ status: "busy" }),
+    ]);
+    expect(view.candidate).toBeNull();
+    expect(view.restoredDraft).toEqual({ text: "hello", turnId: TURN });
+    expect(view.turn.inFlight).toBe(false);
+  });
+
+  it("identical earlier text never clears a lost answer, and a same-ID retry re-arms it", () => {
+    const view = drive([
+      read(snapshot([human(1)])),
+      started(TURN, "hello"),
+      read(snapshot([human(1)])),
+      lost(),
+    ]);
+    expect(view.candidate).toEqual({ turnId: TURN, text: "hello", phase: "unknown" });
+    expect(conversationState(view)).toBe("reconnect");
+    expect(conversationView(view, started(TURN, "hello")).candidate).toEqual({
+      turnId: TURN,
+      text: "hello",
+      phase: "sending",
+    });
+    expect(conversationView(view, started("turn-other", "hello")).candidate).toEqual(view.candidate);
+  });
+
+  it("a read started before an admission cannot overwrite the newer turn", () => {
+    const before = drive([read(snapshot([human(3)])), started()]);
+    const staleRead = read(snapshot([human(3)]), 0);
+    const admitted = conversationView(before, settled({ status: "admitted", humanSequence: 5 }));
+    expect(admitted.admissionGeneration).toBe(1);
+    expect(admitted.turn).toEqual({ inFlight: true, humanSequence: 5 });
+    expect(conversationView(admitted, staleRead)).toBe(admitted);
+    const applied = conversationView(
+      admitted,
+      read(snapshot([human(3), human(5)], { inFlight: true, humanSequence: 5 }), 1),
+    );
+    expect(applied.entries).toHaveLength(2);
+    expect(applied.turn).toEqual({ inFlight: true, humanSequence: 5 });
+  });
+
+  it("a stale read failure cannot mark a newer admission stale", () => {
+    const before = drive([read(snapshot([human(3)])), started()]);
+    const admitted = conversationView(before, settled({ status: "duplicate", humanSequence: 3 }));
+    const late = conversationView(admitted, readFailed);
+    expect(late).toBe(admitted);
+    expect(late.connection).toBe("ready");
   });
 });

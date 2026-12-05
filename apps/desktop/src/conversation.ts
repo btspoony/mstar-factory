@@ -51,12 +51,16 @@ export interface ConversationView {
   } | null;
   readonly restoredDraft: { readonly text: string; readonly turnId: string } | null;
   readonly hasLoaded: boolean;
+  /** Bumped by every admitted or duplicate settlement; a read carrying an older value is discarded. */
+  readonly admissionGeneration: number;
 }
 
 export type ConversationEvent =
   | { readonly type: "opened" }
   | {
       readonly type: "read";
+      /** The view's `admissionGeneration`, captured when the read started. */
+      readonly generation: number;
       readonly outcome:
         | { readonly ok: true; readonly snapshot: ConversationSnapshot }
         | { readonly ok: false };
@@ -65,17 +69,6 @@ export type ConversationEvent =
   | { readonly type: "send-settled"; readonly turnId: string; readonly outcome: MessageOutcome }
   | { readonly type: "send-failed"; readonly turnId: string; readonly text: string }
   | { readonly type: "draft-edited" };
-
-/** The durable human row for a local bubble: same untrimmed text, so the bubble is now a duplicate. */
-function reconciled(
-  candidate: LocalCandidate | null,
-  entries: readonly ConversationEntry[],
-): LocalCandidate | null {
-  if (candidate === null) return null;
-  return entries.some((entry) => entry.role === "human" && entry.text === candidate.text)
-    ? null
-    : candidate;
-}
 
 /** The reply to the turn the last read still showed in flight, if this read settled it with one. */
 function settledOutcome(
@@ -109,6 +102,8 @@ export function conversationView(
         ? { ...previous, connection: "reconnecting" }
         : previous;
     case "read": {
+      // A read that started before the latest admission cannot describe it.
+      if (event.generation < previous.admissionGeneration) return previous;
       if (!event.outcome.ok) {
         // A failed first read has no last-good history to keep; a later one keeps all of it.
         return { ...previous, connection: previous.hasLoaded ? "stale" : "unavailable" };
@@ -120,20 +115,30 @@ export function conversationView(
         entries: snapshot.entries,
         turn: snapshot.turn,
         connection: "ready",
-        candidate: reconciled(previous.candidate, snapshot.entries),
+        // History never identifies this send: only its settlement or its own retry may clear it.
         lastOutcome: settledOutcome(previous, snapshot),
         hasLoaded: true,
       };
     }
-    case "send-started":
+    case "send-started": {
       // Text is never trimmed, and a second activation under a live candidate creates no turn.
-      if (event.text.trim().length === 0 || previous.candidate !== null) return previous;
+      if (event.text.trim().length === 0) return previous;
+      const candidate = previous.candidate;
+      if (candidate !== null) {
+        // A lost answer is re-armed only by the retry of that same turn.
+        if (candidate.phase !== "unknown" || candidate.turnId !== event.turnId) return previous;
+        return {
+          ...previous,
+          candidate: { turnId: event.turnId, text: event.text, phase: "sending" },
+        };
+      }
       return {
         ...previous,
         candidate: { turnId: event.turnId, text: event.text, phase: "sending" },
         lastOutcome: null,
         restoredDraft: null,
       };
+    }
     case "send-settled": {
       const candidate = previous.candidate;
       // A settlement for a turn that is no longer the candidate cannot overwrite it.
@@ -152,6 +157,7 @@ export function conversationView(
       return {
         ...previous,
         candidate: null,
+        admissionGeneration: previous.admissionGeneration + 1,
         turn:
           outcome.status === "admitted"
             ? { inFlight: true, humanSequence: outcome.humanSequence }
