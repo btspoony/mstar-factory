@@ -1,6 +1,11 @@
 import type { ArchiveEntry, ArchiveKind } from "@mstar-factory/node";
 import { redact } from "./dsh/redact.ts";
-import { OUTCOME_REFUSED, OUTCOME_SEALED, OUTCOME_UNSUCCESSFUL } from "./foreman-episode.ts";
+import {
+  EVENT_TEXT,
+  OUTCOME_REFUSED,
+  OUTCOME_SEALED,
+  OUTCOME_UNSUCCESSFUL,
+} from "./foreman-episode.ts";
 
 /** The presentation contract's record: exactly these four fields cross the wire. */
 export interface TimelineRecord {
@@ -18,9 +23,6 @@ export interface TimelineSnapshot {
 export type TimelineProjection =
   | { readonly ok: true; readonly records: readonly TimelineRecord[] }
   | { readonly ok: false; readonly reason: "malformed-store"; readonly sequence: number };
-
-/** A row the archive itself wrote: the opening line is prefixed, the rest is a controlled copy. */
-const EVENT_OPENED = /^.+ → episode opened$/u;
 
 /** An explicit offset is required; a bare local time cannot be ordered against a wake. */
 const TIMESTAMP = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/u;
@@ -47,7 +49,8 @@ export function projectTimeline(entries: readonly ArchiveEntry[]): TimelineProje
 function summarize(entry: ArchiveEntry): string | undefined {
   switch (entry.kind) {
     case "event":
-      return EVENT_OPENED.test(entry.text) ? entry.text : undefined;
+      // Exact copy, not a shape: an event row carrying anything else is a legacy or foreign row.
+      return entry.text === EVENT_TEXT ? entry.text : undefined;
     case "reply":
       // The stored text is already what the writer saw; a credential shape here means the row
       // predates the redaction boundary or bypassed it, so the read refuses rather than echoes it.

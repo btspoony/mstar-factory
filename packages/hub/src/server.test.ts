@@ -2266,4 +2266,16 @@ describe("hub foreman timeline route", () => {
     expect(anErrorBody(read.body)).toEqual({ code: "TIMELINE_UNAVAILABLE", details: { sequence: 1 } });
     expect(JSON.stringify(read.body)).not.toContain(stored);
   });
+
+  it("redacts a credential-shaped factory name and still answers 200", async () => {
+    const { base } = await startHub();
+    const sentinel = `sk-${"E".repeat(24)}`;
+    expect((await send(base, "POST", "/factories", { name: `factory ${sentinel}` })).status).toBe(201);
+
+    const read = await send(base, "GET", "/foreman/timeline");
+
+    expect(read.status).toBe(200);
+    expect(record(read.body)).toEqual({ factoryName: "factory [redacted]", records: [] });
+    expect(JSON.stringify(read.body)).not.toContain(sentinel);
+  });
 });

@@ -124,15 +124,26 @@ describe("foreman timeline projection", () => {
     });
   });
 
-  it("refuses an event row that does not end with the opened copy", async () => {
+  it("refuses an event row whose text is not the controlled event copy", async () => {
     const db = await newDb();
-    append(db, "event", "cell.ready → episode started");
+    append(db, "event", "other.event → episode opened");
 
     expect(projectTimeline(listArchiveEntries(db, FACTORY))).toEqual({
       ok: false,
       reason: "malformed-store",
       sequence: 1,
     });
+  });
+
+  it("refuses a credential-shaped event text and names only its sequence", async () => {
+    const db = await newDb();
+    const sentinel = `sk-${"A".repeat(24)}`;
+    append(db, "event", `${sentinel} → episode opened`);
+
+    const projected = projectTimeline(listArchiveEntries(db, FACTORY));
+
+    expect(projected).toEqual({ ok: false, reason: "malformed-store", sequence: 1 });
+    expect(JSON.stringify(projected)).not.toContain(sentinel);
   });
 
   it("refuses a reply row that still carries a credential shape", async () => {

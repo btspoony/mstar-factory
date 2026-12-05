@@ -21,6 +21,7 @@ import {
 } from "@mstar-factory/node";
 import { authorize } from "./auth.ts";
 import type { Bus } from "./bus.ts";
+import { redact } from "./dsh/redact.ts";
 import { probeEnvironmentAsync, type ProbeReport } from "./env-probe.ts";
 import type { ForemanEpisodeService } from "./foreman-episode.ts";
 import { projectTimeline } from "./foreman-timeline.ts";
@@ -453,7 +454,7 @@ async function handle(
         sequence: projected.sequence,
       });
     }
-    json(res, 200, { factoryName: factory.name, records: projected.records });
+    json(res, 200, { factoryName: redact(factory.name), records: projected.records });
     return;
   }
 
