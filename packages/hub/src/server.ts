@@ -7,6 +7,7 @@ import {
   err,
   factoryId,
   landCell,
+  listArchiveEntries,
   ok,
   type Cell,
   type DomainError,
@@ -20,8 +21,10 @@ import {
 } from "@mstar-factory/node";
 import { authorize } from "./auth.ts";
 import type { Bus } from "./bus.ts";
+import { redact } from "./dsh/redact.ts";
 import { probeEnvironmentAsync, type ProbeReport } from "./env-probe.ts";
 import type { ForemanEpisodeService } from "./foreman-episode.ts";
+import { projectTimeline } from "./foreman-timeline.ts";
 import { isAttemptId, type SigninService } from "./signin.ts";
 import type { Store } from "./store.ts";
 import { attachWebSocket } from "./ws.ts";
@@ -435,6 +438,23 @@ async function handle(
           ? { available: false, reason: "SHUTTING_DOWN", attempt: signin.current() }
           : { available: true, attempt: signin.current() },
     );
+    return;
+  }
+
+  // GET /foreman/timeline — the console's read-only projection; no Archive SQL runs here.
+  if (method === "GET" && pathname === "/foreman/timeline") {
+    if (refused()) return;
+    const factory = deps.store.listFactories()[0];
+    if (factory === undefined) {
+      return fail(res, { code: "NOT_FOUND", message: "no factory", details: {} });
+    }
+    const projected = projectTimeline(listArchiveEntries(deps.db, factory.id));
+    if (!projected.ok) {
+      return reject(res, 503, "TIMELINE_UNAVAILABLE", "the foreman timeline could not be projected", {
+        sequence: projected.sequence,
+      });
+    }
+    json(res, 200, { factoryName: redact(factory.name), records: projected.records });
     return;
   }
 

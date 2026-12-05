@@ -20,3 +20,11 @@ export {
   type SigninStart,
   type SigninStatus,
 } from "./signin.js";
+
+export { redact } from "./dsh/redact.js";
+export {
+  projectTimeline,
+  type TimelineProjection,
+  type TimelineRecord,
+  type TimelineSnapshot,
+} from "./foreman-timeline.js";

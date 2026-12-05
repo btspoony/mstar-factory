@@ -2,7 +2,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Instant;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tauri::ipc::Channel;
 use tauri::{State, WebviewWindow};
 
@@ -186,6 +186,135 @@ pub async fn probe_env(cell: State<'_, TokenCell>) -> Result<serde_json::Value, 
     let token = current_token(&cell);
     let (status, body) = hub::get_env(token.as_deref()).await?;
     probe_result(status, &body)
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TimelineKind {
+    Event,
+    Reply,
+    Outcome,
+}
+
+/// One record exactly as the presentation contract names it: four fields, never a fifth.
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct TimelineRecord {
+    pub sequence: u64,
+    pub occurred_at: String,
+    pub kind: TimelineKind,
+    pub summary: String,
+}
+
+/// The webview's whole timeline payload. `TimelineRecord` keeps its own field names,
+/// so this rename reaches `factory_name` only.
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct TimelineSnapshot {
+    pub factory_name: String,
+    pub records: Vec<TimelineRecord>,
+}
+
+/// The Hub's offset shape, checked before `chrono` sees the value: chrono also
+/// accepts a lowercase `t`/`z` and leap seconds, which the webview's
+/// `Date.parse` contract does not.
+fn occurred_at_has_offset_shape(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    if bytes.len() < 20 {
+        return false;
+    }
+    let fixed_digits = [0, 1, 2, 3, 5, 6, 8, 9, 11, 12, 14, 15, 17, 18]
+        .iter()
+        .all(|&index| bytes[index].is_ascii_digit());
+    if !fixed_digits
+        || bytes[4] != b'-'
+        || bytes[7] != b'-'
+        || bytes[10] != b'T'
+        || bytes[13] != b':'
+        || bytes[16] != b':'
+    {
+        return false;
+    }
+    // RFC 3339 allows `:60` for a leap second and chrono accepts it, but the
+    // webview's `Date.parse` does not; the Hub never projects one either.
+    let seconds = (bytes[17] - b'0') * 10 + (bytes[18] - b'0');
+    if seconds > 59 {
+        return false;
+    }
+    let mut rest = &bytes[19..];
+    if rest[0] == b'.' {
+        let fraction = rest[1..]
+            .iter()
+            .take_while(|byte| byte.is_ascii_digit())
+            .count();
+        if fraction == 0 {
+            return false;
+        }
+        rest = &rest[1 + fraction..];
+    }
+    match rest {
+        [b'Z'] => true,
+        [sign, hour, minute, b':', offset_hour, offset_minute] => {
+            (*sign == b'+' || *sign == b'-')
+                && [*hour, *minute, *offset_hour, *offset_minute]
+                    .iter()
+                    .all(u8::is_ascii_digit)
+        }
+        _ => false,
+    }
+}
+
+fn timeline_result(status: u16, body: &str) -> Result<TimelineSnapshot, ShellError> {
+    if status / 100 != 2 {
+        // The refusal is fixed: the body's `error.code` is untrusted text and
+        // never crosses IPC, not even inside a message; the message names only
+        // the code this shell owns.
+        return Err(ShellError::new(
+            "TIMELINE_UNAVAILABLE",
+            "foreman timeline unavailable: TIMELINE_UNAVAILABLE",
+        ));
+    }
+    let Ok(snapshot) = serde_json::from_str::<TimelineSnapshot>(body) else {
+        return Err(ShellError::new(
+            "HUB_BAD_RESPONSE",
+            "GET /foreman/timeline returned 200 with a malformed timeline snapshot",
+        ));
+    };
+    // The list renders in the archive's write order, so a sequence that repeats
+    // or reverses would reorder it silently.
+    if snapshot.factory_name.is_empty()
+        || !snapshot
+            .records
+            .windows(2)
+            .all(|pair| pair[0].sequence < pair[1].sequence)
+    {
+        return Err(ShellError::new(
+            "HUB_BAD_RESPONSE",
+            "GET /foreman/timeline returned 200 with an empty factory name or an out-of-order sequence",
+        ));
+    }
+    // A shape-valid string that names no real instant would make the webview's
+    // `Date.parse` throw after it replaced its last-good records.
+    if snapshot.records.iter().any(|record| {
+        !occurred_at_has_offset_shape(&record.occurred_at)
+            || chrono::DateTime::parse_from_rfc3339(&record.occurred_at).is_err()
+    }) {
+        return Err(ShellError::new(
+            "HUB_BAD_RESPONSE",
+            "GET /foreman/timeline returned 200 with a timestamp that is not a real instant",
+        ));
+    }
+    Ok(snapshot)
+}
+
+/// Ok carries the snapshot alone; the bearer stays in `hub::send`.
+#[tauri::command]
+pub async fn read_foreman_timeline(
+    cell: State<'_, TokenCell>,
+) -> Result<TimelineSnapshot, ShellError> {
+    let token = current_token(&cell);
+    let (status, body) = hub::get_foreman_timeline(token.as_deref()).await?;
+    timeline_result(status, &body)
 }
 
 /// Thin IPC entry points for the sign-in state machine in `signin.rs`; the
@@ -492,6 +621,138 @@ mod tests {
         assert_eq!(error.code, "ENV_UNAVAILABLE");
         assert!(error.message.contains("PROBE_BUSY"));
         assert_eq!(probe_result(503, "not json").unwrap_err().code, "ENV_UNAVAILABLE");
+    }
+
+    // Plan 20's read must keep a malformed or out-of-order snapshot in Rust
+    // instead of handing the webview a list it cannot render in order.
+    #[test]
+    fn timeline_judges_status_and_snapshot_per_contract() {
+        let snapshot = serde_json::json!({
+            "factoryName": "acme",
+            "records": [
+                { "sequence": 7, "occurred_at": "2026-01-02T03:04:05Z", "kind": "event", "summary": "foreman event" },
+                { "sequence": 9, "occurred_at": "2026-01-02T03:05:00Z", "kind": "outcome", "summary": "sealed" }
+            ]
+        });
+        let parsed = timeline_result(200, &snapshot.to_string()).unwrap();
+        assert_eq!(serde_json::to_value(&parsed).unwrap(), snapshot);
+
+        // Every non-2xx answers this one code and message, byte for byte,
+        // whatever the body holds; the body is never parsed or echoed.
+        let secret = "sk-abcdefghijklmnopqrst";
+        for (status, body) in [
+            (503, r#"{"error":{"code":"TIMELINE_UNAVAILABLE"}}"#),
+            (500, r#"{"error":{"code":"INTERNAL","message":"upstream said sk-abcdefghijklmnopqrst"}}"#),
+            (502, "not json"),
+        ] {
+            let error = timeline_result(status, body).unwrap_err();
+            assert_eq!(error.code, "TIMELINE_UNAVAILABLE");
+            assert_eq!(
+                error.message, "foreman timeline unavailable: TIMELINE_UNAVAILABLE",
+                "{body}"
+            );
+            assert!(!error.message.contains(secret), "{body}");
+        }
+
+        for body in [
+            // Missing `occurred_at`.
+            r#"{"factoryName":"acme","records":[{"sequence":1,"kind":"event","summary":"s"}]}"#,
+            // A fifth record field.
+            r#"{"factoryName":"acme","records":[{"sequence":1,"occurred_at":"t","kind":"event","summary":"s","extra":1}]}"#,
+            // A kind the contract does not name.
+            r#"{"factoryName":"acme","records":[{"sequence":1,"occurred_at":"t","kind":"wake","summary":"s"}]}"#,
+            // Unparseable body.
+            "not json",
+            // A top-level field the snapshot does not name.
+            r#"{"factoryName":"acme","records":[],"extra":1}"#,
+            // Empty factory name.
+            r#"{"factoryName":"","records":[]}"#,
+            // A sequence that does not strictly increase.
+            r#"{"factoryName":"acme","records":[
+                {"sequence":2,"occurred_at":"t","kind":"event","summary":"s"},
+                {"sequence":2,"occurred_at":"t","kind":"reply","summary":"s"}
+            ]}"#,
+            // A timestamp outside the Hub's offset shape: no offset, then a
+            // lowercase separator chrono would otherwise accept.
+            r#"{"factoryName":"acme","records":[{"sequence":1,"occurred_at":"2026-12-05T09:41:00","kind":"event","summary":"s"}]}"#,
+            r#"{"factoryName":"acme","records":[{"sequence":1,"occurred_at":"2026-12-05t09:41:00Z","kind":"event","summary":"s"}]}"#,
+            // A leap second: chrono accepts `:60`, the webview's `Date.parse` does not.
+            r#"{"factoryName":"acme","records":[{"sequence":1,"occurred_at":"2026-12-05T09:41:60Z","kind":"event","summary":"s"}]}"#,
+        ] {
+            let error = timeline_result(200, body).unwrap_err();
+            assert_eq!(error.code, "HUB_BAD_RESPONSE", "{body}");
+        }
+    }
+
+    // QC3-02: a shape-valid timestamp that names no real instant must not reach
+    // the webview, where `Date.parse` would throw after the last-good records
+    // were already replaced.
+    #[test]
+    fn timeline_refuses_a_shape_valid_row_whose_date_is_not_a_real_instant() {
+        let one_row = |occurred_at: &str| {
+            serde_json::json!({
+                "factoryName": "acme",
+                "records": [{
+                    "sequence": 1,
+                    "occurred_at": occurred_at,
+                    "kind": "event",
+                    "summary": "s"
+                }]
+            })
+            .to_string()
+        };
+        for occurred_at in [
+            "2026-02-30T09:41:00.000Z",
+            "2026-13-05T09:41:00.000Z",
+            "2026-12-05T25:41:00.000Z",
+        ] {
+            let error = timeline_result(200, &one_row(occurred_at)).unwrap_err();
+            assert_eq!(error.code, "HUB_BAD_RESPONSE", "{occurred_at}");
+            assert_eq!(
+                error.message,
+                "GET /foreman/timeline returned 200 with a timestamp that is not a real instant",
+                "{occurred_at}"
+            );
+        }
+        for occurred_at in ["2026-02-28T09:41:00.000Z", "2026-12-05T09:41:00+08:00"] {
+            assert!(
+                timeline_result(200, &one_row(occurred_at)).is_ok(),
+                "{occurred_at}"
+            );
+        }
+    }
+
+    // A refusal body can carry anything the Hub wrote — even a leaked
+    // credential in its message; the ShellError crossing IPC keeps the code
+    // only, so neither that secret nor the bearer reaches the webview.
+    #[test]
+    fn timeline_errors_never_carry_the_bearer_or_the_body() {
+        let secret = "sk-abcdefghijklmnopqrst";
+        let refusal = format!(
+            r#"{{"error":{{"code":"TIMELINE_UNAVAILABLE","message":"bearer {SECRET} rejected; upstream said {secret}"}}}}"#
+        );
+        let error = timeline_result(503, &refusal).unwrap_err();
+        assert_eq!(error.code, "TIMELINE_UNAVAILABLE");
+        let serialized = serde_json::to_string(&error).unwrap();
+        assert!(!serialized.contains(secret), "the body's secret stays in Rust: {serialized}");
+        assert!(!serialized.contains(SECRET), "the bearer stays in Rust: {serialized}");
+
+        // A secret smuggled into the body's `error.code` never crosses either:
+        // the refusal is the fixed code and message, with no body interpolation.
+        let smuggled = format!(r#"{{"error":{{"code":"{secret}","message":"m"}}}}"#);
+        let error = timeline_result(503, &smuggled).unwrap_err();
+        assert_eq!(error.code, "TIMELINE_UNAVAILABLE");
+        let serialized = serde_json::to_string(&error).unwrap();
+        assert!(!serialized.contains(secret), "the body's code stays in Rust: {serialized}");
+        assert!(!serialized.contains(SECRET), "the bearer stays in Rust: {serialized}");
+
+        // A 200 whose malformed body carries a secret refuses the same way.
+        let malformed = format!(r#"{{"factoryName":"acme","records":"{secret}"}}"#);
+        let error = timeline_result(200, &malformed).unwrap_err();
+        assert_eq!(error.code, "HUB_BAD_RESPONSE");
+        let serialized = serde_json::to_string(&error).unwrap();
+        assert!(!serialized.contains(secret), "the body's secret stays in Rust: {serialized}");
+        assert!(!serialized.contains(SECRET), "the bearer stays in Rust: {serialized}");
     }
 
 }
