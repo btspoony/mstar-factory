@@ -23,6 +23,7 @@ export type SdkRunnerCode =
   | "HOME_CHANGED"
   | "INIT_TIMEOUT"
   | "PROMPT_TIMEOUT"
+  | "PROMPT_REFUSED"
   | "BAD_FRAME"
   | "CHILD_EXITED"
   | "OUTPUT_BOUND"
@@ -45,11 +46,21 @@ export interface PromptResult {
   readonly text: string;
   /** One entry per usage report this turn carried; a count the wire did not carry stays `null`. */
   readonly usage: readonly SdkUsage[];
+  /** How the prompt's own RPC ended: with a result, with an error response (dsh's numeric code, or `null` when it sent none), or not at all yet. */
+  readonly rpc: "result" | { readonly refused: number | null } | "unanswered";
 }
 
 export type PromptOutcome =
   | { readonly ok: true; readonly result: PromptResult }
-  | { readonly ok: false; readonly code: SdkRunnerCode };
+  | { readonly ok: false; readonly code: SdkRunnerCode; readonly partial: PromptResult | null };
+
+/** What a failed open or a closed session proved about the tree it launched. */
+export interface ReclaimProof {
+  /** `null` when no process was started: the home check or the launch refused, or the spawn reported no pid. */
+  readonly pgid: number | null;
+  /** `null` when no process was started; otherwise exactly what the reclaim proved. `gone` is proof, never an assumption. */
+  readonly treeState: TreeState | null;
+}
 
 export interface SdkSession {
   /** The process-group id of the launched tree: the key of every proof and record. */
@@ -64,7 +75,7 @@ export interface SdkSession {
 
 export type SdkOpenOutcome =
   | { readonly ok: true; readonly session: SdkSession }
-  | { readonly ok: false; readonly code: SdkRunnerCode };
+  | { readonly ok: false; readonly code: SdkRunnerCode; readonly reclaim: ReclaimProof };
 
 export interface SdkRunnerTarget {
   readonly home: ManagedHome;
@@ -75,18 +86,25 @@ export interface SdkRunnerTarget {
   readonly node?: string;
 }
 
+export interface SdkOpenOptions {
+  readonly initializeTimeoutMs: number;
+  readonly promptTimeoutMs: number;
+  /** The `launchTree` lifetime guard; at most `2_147_483_647`, the largest delay a timer accepts. */
+  readonly processLifetimeMs: number;
+  readonly signal?: AbortSignal;
+  /** Called synchronously once the tree exists, before `initialize` is written: the holder records the pgid here. */
+  readonly onLaunched?: (pgid: number) => void;
+}
+
 /** One session id per episode; the sdk wire has no create call (the Phase 0 smoke used a fixed id). */
 const SESSION_ID = "resident";
 
-/**
- * The tree's outer bound. A resident episode is sealed far inside it, so the launch deadline is only
- * a backstop; initialize and each turn are bounded by this driver's own timers.
- */
-const SESSION_DEADLINE_MS = 24 * 60 * 60 * 1000;
 /** After stdin EOF: how long the runtime may take to exit before SIGTERM. */
 const CLOSE_EXIT_MS = 3_000;
 /** After SIGTERM: how long before SIGKILL. */
 const SIGTERM_GRACE_MS = 2_000;
+
+const NO_PROCESS: ReclaimProof = { pgid: null, treeState: null };
 
 interface Deferred<T> {
   readonly promise: Promise<T>;
@@ -109,8 +127,17 @@ function countAt(value: unknown): number | null {
   return typeof value === "number" && Number.isFinite(value) ? value : null;
 }
 
-/** A line is a JSON-RPC frame exactly when it carries the version and either a method or an id. */
-function parseFrame(line: string): Record<string, unknown> | null {
+type Frame =
+  | { readonly kind: "notification"; readonly method: string; readonly params: unknown }
+  | { readonly kind: "response"; readonly id: number; readonly result: unknown }
+  | { readonly kind: "error"; readonly id: number; readonly refused: number | null };
+
+/**
+ * A line is a JSON-RPC frame exactly when it carries the version and either a notification's method
+ * or a numeric response id with a result or an error. A method-bearing object with an id is a
+ * client-bound request, which the recorded wire never sends, so it is not a frame this driver reads.
+ */
+function parseFrame(line: string): Frame | null {
   let parsed: unknown;
   try {
     parsed = JSON.parse(line);
@@ -120,17 +147,26 @@ function parseFrame(line: string): Record<string, unknown> | null {
   if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) return null;
   const frame = parsed as Record<string, unknown>;
   if (frame["jsonrpc"] !== "2.0") return null;
-  if (typeof frame["method"] === "string") return frame;
-  return typeof frame["id"] === "number" ? frame : null;
+  const method = frame["method"];
+  if (typeof method === "string") return "id" in frame ? null : { kind: "notification", method, params: frame["params"] };
+  if (typeof frame["id"] !== "number") return null;
+  if ("result" in frame) return { kind: "response", id: frame["id"], result: frame["result"] };
+  if (!("error" in frame)) return null;
+  const refused = objectAt(frame["error"])["code"];
+  return { kind: "error", id: frame["id"], refused: typeof refused === "number" ? refused : null };
 }
 
-type Answer = { readonly ok: true; readonly frame: Record<string, unknown> } | { readonly ok: false; readonly code: SdkRunnerCode };
+type Answer =
+  | { readonly kind: "result"; readonly result: unknown }
+  | { readonly kind: "error"; readonly refused: number | null }
+  | { readonly kind: "failed"; readonly code: SdkRunnerCode };
 
 interface TurnFold {
   readonly text: string[];
   readonly usage: SdkUsage[];
   finalSeen: boolean;
   endKind: string | null;
+  rpc: PromptResult["rpc"];
   readonly settled: Promise<SdkRunnerCode | null>;
   settle(code: SdkRunnerCode | null): void;
 }
@@ -142,8 +178,20 @@ function openTurn(): TurnFold {
     usage: [],
     finalSeen: false,
     endKind: null,
+    rpc: "unanswered",
     settled: settled.promise,
     settle: (code) => settled.resolve(code),
+  };
+}
+
+/** The fold as the contract reports it, whatever ended the turn. */
+function promptResult(turn: TurnFold): PromptResult {
+  return {
+    endKind: turn.endKind,
+    finalSeen: turn.finalSeen,
+    text: turn.text.join(""),
+    usage: turn.usage,
+    rpc: turn.rpc,
   };
 }
 
@@ -163,6 +211,7 @@ class ResidentWire {
   private readonly child: TreeChild;
   private readonly signal: AbortSignal | undefined;
   private readonly pending = new Map<number, (answer: Answer) => void>();
+  private readonly timers = new Set<NodeJS.Timeout>();
   private nextId = 1;
   private bytes = 0;
   private code: SdkRunnerCode | null = null;
@@ -213,23 +262,48 @@ class ResidentWire {
     return this.turn;
   }
 
+  /** Arms one bounded driver timer; a firing timer leaves the registry before it runs. */
+  arm(ms: number, fire: () => void): NodeJS.Timeout {
+    const timer = setTimeout(() => {
+      this.timers.delete(timer);
+      fire();
+    }, ms);
+    timer.unref();
+    this.timers.add(timer);
+    return timer;
+  }
+
+  disarm(timer: NodeJS.Timeout): void {
+    clearTimeout(timer);
+    this.timers.delete(timer);
+  }
+
   /** Sends a frame whose answer this driver does not await; an unmatched response is ignored. */
   notify(method: string, params: unknown): void {
-    if (this.code !== null) return;
     this.writeFrame(this.nextId++, method, params);
   }
 
-  send(method: string, params: unknown): { readonly id: number; readonly answer: Promise<Answer> } {
+  send(method: string, params: unknown): { readonly id: number; readonly answered: Promise<Answer> } {
     const id = this.nextId++;
-    if (this.code !== null) return { id, answer: Promise.resolve({ ok: false, code: this.code }) };
+    if (this.code !== null) return { id, answered: Promise.resolve({ kind: "failed", code: this.code }) };
     if (this.child.stdin === null) {
       this.fail("CHILD_EXITED");
-      return { id, answer: Promise.resolve({ ok: false, code: "CHILD_EXITED" }) };
+      return { id, answered: Promise.resolve({ kind: "failed", code: "CHILD_EXITED" }) };
     }
     const deferred = defer<Answer>();
     this.pending.set(id, deferred.resolve);
     this.writeFrame(id, method, params);
-    return { id, answer: deferred.promise };
+    return { id, answered: deferred.promise };
+  }
+
+  /** Applies a prompt's own RPC answer: a result marks it, an error refuses the turn on the spot. */
+  applyPromptAnswer(turn: TurnFold, answer: Answer): void {
+    if (this.turn !== turn) return;
+    if (answer.kind === "result") {
+      turn.rpc = "result";
+      return;
+    }
+    if (answer.kind === "error") this.refuse(turn, answer.refused);
   }
 
   /** The session is no longer usable: settle every in-flight call, then reclaim the tree. */
@@ -251,29 +325,46 @@ class ResidentWire {
 
   reclaim(): Promise<TreeState> {
     this.ended ??= terminateAndReclaim(this.child).finally(() => {
+      this.clearTimers();
       this.signal?.removeEventListener("abort", this.onSessionAbort);
     });
     return this.ended;
   }
 
+  /** A refused prompt: the turn ends at once, the code is kept, and the tree stays for the close ladder. */
+  private refuse(turn: TurnFold, refused: number | null): void {
+    if (this.turn !== turn) return;
+    this.turn = null;
+    this.code ??= "PROMPT_REFUSED";
+    turn.rpc = { refused };
+    turn.settle("PROMPT_REFUSED");
+  }
+
   private latch(code: SdkRunnerCode): void {
+    this.clearTimers();
     if (this.code !== null) return;
     this.code = code;
     const pending = [...this.pending.values()];
     this.pending.clear();
-    for (const answer of pending) answer({ ok: false, code });
+    for (const answer of pending) answer({ kind: "failed", code });
     const turn = this.turn;
     this.turn = null;
     turn?.settle(code);
   }
 
+  private clearTimers(): void {
+    for (const timer of this.timers) clearTimeout(timer);
+    this.timers.clear();
+  }
+
   private async runClose(): Promise<TreeState> {
-    // A tree already failing has no protocol left: its reclaim owns the cleanup.
-    if (this.code !== null) return this.reclaim();
-    this.notify("shutdown", undefined);
-    this.child.stdin?.end();
+    this.clearTimers();
+    // A tree already being reclaimed has no protocol left; the proof is the reclaim's own.
+    if (this.ended !== null) return this.ended;
     // A turn in flight ends with the tree; the ladder below owns the shutdown, so no SIGKILL yet.
     this.latch("CHILD_EXITED");
+    this.notify("shutdown", undefined);
+    this.child.stdin?.end();
     // `exited` settles through the stdio bound after a signal, so only the group proves the tree gone.
     if ((await awaitTreeGone(this.child.pid, { timeoutMs: CLOSE_EXIT_MS })) !== "gone") {
       terminateTree(this.child, "SIGTERM");
@@ -310,21 +401,16 @@ class ResidentWire {
       this.fail("BAD_FRAME");
       return;
     }
-    if (typeof frame["method"] === "string") {
-      // Only `session.event` carries turn data; `session.status` and future methods are not turn input.
-      if (frame["method"] === "session.event") this.onEvent(objectAt(frame["params"])["event"]);
+    if (frame.kind === "notification") {
+      // Only `session.event` carries turn data; `session.status` and future notifications are not turn input.
+      if (frame.method === "session.event") this.onEvent(objectAt(frame.params)["event"]);
       return;
     }
-    const id = frame["id"] as number;
-    const answer = this.pending.get(id);
+    const answer = this.pending.get(frame.id);
     if (answer === undefined) return;
-    this.pending.delete(id);
-    if ("error" in frame) {
-      // The recorded wire has no error shape; a refusal means the frames no longer match it.
-      this.fail("BAD_FRAME");
-      return;
-    }
-    answer({ ok: true, frame });
+    this.pending.delete(frame.id);
+    if (frame.kind === "error") answer({ kind: "error", refused: frame.refused });
+    else answer({ kind: "result", result: frame.result });
   }
 
   private onEvent(value: unknown): void {
@@ -359,70 +445,74 @@ class ResidentWire {
   }
 }
 
-/** Launches one tree, then `initialize`. A launch or `initialize` failure leaves no child. */
-export async function openSdkSession(
-  target: SdkRunnerTarget,
-  options: { readonly initializeTimeoutMs: number; readonly promptTimeoutMs: number; readonly signal?: AbortSignal },
-): Promise<SdkOpenOutcome> {
+/** Launches one tree, then `initialize`. A failure reports what its reclaim proved; it never leaves an unproven tree unreported. */
+export async function openSdkSession(target: SdkRunnerTarget, options: SdkOpenOptions): Promise<SdkOpenOutcome> {
   const { home } = target;
   try {
     home.verify();
   } catch {
-    return { ok: false, code: "HOME_CHANGED" };
+    return { ok: false, code: "HOME_CHANGED", reclaim: NO_PROCESS };
   }
-  const contained = containedDestinations(home.identity.path, target.executable);
-  if (!contained.ok) return { ok: false, code: "HOME_CHANGED" };
+  if (!containedDestinations(home.identity.path, target.executable).ok) {
+    return { ok: false, code: "HOME_CHANGED", reclaim: NO_PROCESS };
+  }
 
   let child: TreeChild;
   try {
     child = launchTree(target.node ?? process.execPath, [target.executable, "--profile", "sdk", "--patch", target.patch], {
       env: guardedEnv(home.identity.path),
-      deadlineMs: SESSION_DEADLINE_MS,
+      deadlineMs: options.processLifetimeMs,
       stdin: true,
       ...(options.signal === undefined ? {} : { signal: options.signal }),
     });
   } catch {
     // A cancel that lands before spawn is a cancellation, not a launch refusal.
-    return { ok: false, code: options.signal?.aborted === true ? "CANCELLED" : "LAUNCH_FAILED" };
+    return { ok: false, code: options.signal?.aborted === true ? "CANCELLED" : "LAUNCH_FAILED", reclaim: NO_PROCESS };
   }
+  // A spawn refusal has no tree and no proof to report; `launchTree` already recorded the error.
+  if (child.pid <= 0) return { ok: false, code: "LAUNCH_FAILED", reclaim: NO_PROCESS };
 
+  options.onLaunched?.(child.pid);
   const wire = new ResidentWire(child, options.signal);
   const initialize = wire.send("initialize", { cwd: process.cwd() });
-  const timer = setTimeout(() => wire.fail("INIT_TIMEOUT"), options.initializeTimeoutMs);
-  timer.unref();
-  const answer = await initialize.answer;
-  clearTimeout(timer);
-  if (!answer.ok) {
-    // A settle-time option/abort failure has no answered child; reclaim before reporting it.
-    await wire.reclaim();
-    const code = answer.code === "CHILD_EXITED" && child.spawnError !== undefined ? "LAUNCH_FAILED" : answer.code;
-    return { ok: false, code };
+  const initTimer = wire.arm(options.initializeTimeoutMs, () => wire.fail("INIT_TIMEOUT"));
+  const answer = await initialize.answered;
+  wire.disarm(initTimer);
+  if (answer.kind !== "result") {
+    const code = answer.kind === "error" ? "BAD_FRAME" : answer.code;
+    // An error response is not a recorded frame shape: the session fails and its tree is reclaimed.
+    if (answer.kind === "error") wire.fail("BAD_FRAME");
+    const treeState = await wire.reclaim();
+    return { ok: false, code, reclaim: { pgid: child.pid, treeState } };
   }
 
   const prompt = async (text: string, cancel?: AbortSignal): Promise<PromptOutcome> => {
     const failure = wire.failure;
-    if (failure !== null) return { ok: false, code: failure };
+    if (failure !== null) return { ok: false, code: failure, partial: null };
+    // A signal already aborted writes no frame; cancellation still owns the tree.
+    if (cancel?.aborted === true) {
+      wire.fail("CANCELLED");
+      await wire.reclaiming;
+      return { ok: false, code: "CANCELLED", partial: null };
+    }
     const turn = wire.beginTurn();
     // The caller serializes; a second in-flight prompt is refused, never queued.
-    if (turn === null) return { ok: false, code: "CANCELLED" };
-    const promptTimer = setTimeout(() => wire.fail("PROMPT_TIMEOUT"), options.promptTimeoutMs);
-    promptTimer.unref();
+    if (turn === null) return { ok: false, code: "CANCELLED", partial: null };
+    const promptTimer = wire.arm(options.promptTimeoutMs, () => wire.fail("PROMPT_TIMEOUT"));
     const onCancel = (): void => wire.fail("CANCELLED");
     cancel?.addEventListener("abort", onCancel, { once: true });
-    wire.notify("session/prompt", { sessionId: SESSION_ID, contentBlocks: [{ type: "text", text }] });
+    const sent = wire.send("session/prompt", { sessionId: SESSION_ID, contentBlocks: [{ type: "text", text }] });
+    void sent.answered.then((answer) => wire.applyPromptAnswer(turn, answer));
     try {
       const code = await turn.settled;
       if (code !== null) {
-        // A failure killed the tree; await that reclaim so the caller never sees a live child.
+        // A tree-level failure reclaims at once; a refusal keeps the tree for the close ladder.
         await wire.reclaiming;
-        return { ok: false, code };
+        return { ok: false, code, partial: promptResult(turn) };
       }
-      return {
-        ok: true,
-        result: { endKind: turn.endKind, finalSeen: turn.finalSeen, text: turn.text.join(""), usage: turn.usage },
-      };
+      return { ok: true, result: promptResult(turn) };
     } finally {
-      clearTimeout(promptTimer);
+      wire.disarm(promptTimer);
       cancel?.removeEventListener("abort", onCancel);
     }
   };

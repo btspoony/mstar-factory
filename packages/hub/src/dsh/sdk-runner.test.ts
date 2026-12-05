@@ -1,20 +1,24 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { guardedEnv } from "./guard.ts";
 import { openManagedHome, resolveManagedHome, type ManagedHome } from "./managed-home.ts";
 import { treeState } from "./process.ts";
-import { openSdkSession, type SdkSession } from "./sdk-runner.ts";
+import { openSdkSession, type PromptResult, type SdkOpenOptions, type SdkOpenOutcome, type SdkSession } from "./sdk-runner.ts";
 
 let base: string;
 let home: ManagedHome;
 let session: SdkSession | null;
 
+/** The fold of a turn that carried no assistant event; the expectation for early failures. */
+const EMPTY_FOLD: PromptResult = { endKind: null, finalSeen: false, text: "", usage: [], rpc: "unanswered" };
+
 /** The fake speaks the recorded frame shapes: one JSON-RPC frame per line on stdio. */
 const FAKE = (body: string): string => `
 import { createInterface } from "node:readline";
 import { writeFileSync } from "node:fs";
+import { StringDecoder } from "node:string_decoder";
 const record = (name, value) => writeFileSync(new URL("./" + name + ".json", import.meta.url), JSON.stringify(value));
 const send = (frame) => process.stdout.write(JSON.stringify(frame) + "\\n");
 const reply = (id, result = {}) => send({ jsonrpc: "2.0", id, result });
@@ -46,15 +50,33 @@ function readRecord(name: string): unknown {
   return JSON.parse(readFileSync(join(home.identity.path, "bin", `${name}.json`), "utf8"));
 }
 
-async function open(
-  executable: string,
-  options: { readonly initializeTimeoutMs?: number; readonly promptTimeoutMs?: number } = {},
-) {
+function recordPath(name: string): string {
+  return join(home.identity.path, "bin", `${name}.json`);
+}
+
+/** Bounded poll for a killed process to leave the process table; real process death is the behavior under test. */
+async function awaitDead(pid: number): Promise<boolean> {
+  const deadline = Date.now() + 2_000;
+  for (;;) {
+    try {
+      process.kill(pid, 0);
+    } catch {
+      return true;
+    }
+    if (Date.now() >= deadline) return false;
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+}
+
+async function open(executable: string, options: Partial<SdkOpenOptions> = {}) {
   return openSdkSession(
     { home, executable, patch: join(home.identity.path, "sdk.yml") },
     {
       initializeTimeoutMs: options.initializeTimeoutMs ?? 5_000,
       promptTimeoutMs: options.promptTimeoutMs ?? 5_000,
+      processLifetimeMs: options.processLifetimeMs ?? 60_000,
+      ...(options.signal === undefined ? {} : { signal: options.signal }),
+      ...(options.onLaunched === undefined ? {} : { onLaunched: options.onLaunched }),
     },
   );
 }
@@ -111,7 +133,7 @@ on("session/prompt", (frame) => {
 
     expect(outcome).toEqual({
       ok: true,
-      result: { endKind: "completed", finalSeen: true, text: "pong", usage: [] },
+      result: { endKind: "completed", finalSeen: true, text: "pong", usage: [], rpc: "result" },
     });
     expect(readRecord("prompts")).toEqual([
       { sessionId: "resident", contentBlocks: [{ type: "text", text: "ping" }] },
@@ -148,6 +170,7 @@ on("session/prompt", (frame) => {
           { inputTokens: 5, cacheReadTokens: null, cacheWriteTokens: null, outputTokens: 2 },
           { inputTokens: 6, cacheReadTokens: 3, cacheWriteTokens: 1, outputTokens: 4 },
         ],
+        rpc: "result",
       },
     });
   });
@@ -173,7 +196,7 @@ on("session/prompt", (frame) => {
     // The turn boundary arrived; the model's own final signal did not.
     expect(outcome).toEqual({
       ok: true,
-      result: { endKind: "completed", finalSeen: false, text: "partial", usage: [] },
+      result: { endKind: "completed", finalSeen: false, text: "partial", usage: [], rpc: "result" },
     });
   });
 
@@ -193,11 +216,11 @@ on("session/prompt", () => {
 
     const outcome = await session.prompt("go");
 
-    expect(outcome).toEqual({ ok: false, code: "BAD_FRAME" });
+    expect(outcome).toEqual({ ok: false, code: "BAD_FRAME", partial: EMPTY_FOLD });
     expect(treeState(session.pgid)).toBe("gone");
   });
 
-  it("times a prompt out, kills the tree and leaves no child", async () => {
+  it("times a prompt out from the driver's timer, kills the tree and leaves no child", async () => {
     const executable = writeFake(
       "timeout",
       `
@@ -206,14 +229,17 @@ on("session/prompt", (frame) => {
 });
 `,
     );
-    const opened = await open(executable, { promptTimeoutMs: 200 });
+    const opened = await open(executable, { promptTimeoutMs: 150 });
     expect(opened.ok).toBe(true);
     if (!opened.ok) return;
     session = opened.session;
 
     const outcome = await session.prompt("stall");
 
-    expect(outcome).toEqual({ ok: false, code: "PROMPT_TIMEOUT" });
+    expect(outcome.ok).toBe(false);
+    if (outcome.ok) return;
+    expect(outcome.code).toBe("PROMPT_TIMEOUT");
+    expect(outcome.partial?.text).toBe("");
     expect(treeState(session.pgid)).toBe("gone");
   });
 
@@ -248,17 +274,229 @@ setInterval(() => undefined, 1_000);
     30_000,
   );
 
-  it("a launch failure leaves no child", async () => {
+  it("a launch that started no process returns a null reclaim proof", async () => {
     const executable = writeFake("launch", `record("ran", true);`);
 
-    const opened = await openSdkSession(
+    const outside = await openSdkSession(
+      { home, executable: process.execPath, patch: join(home.identity.path, "sdk.yml") },
+      { initializeTimeoutMs: 1_000, promptTimeoutMs: 1_000, processLifetimeMs: 60_000 },
+    );
+    expect(outside).toEqual({ ok: false, code: "HOME_CHANGED", reclaim: { pgid: null, treeState: null } });
+
+    const spawned = await openSdkSession(
       { home, executable, patch: join(home.identity.path, "sdk.yml"), node: join(base, "missing-node") },
-      { initializeTimeoutMs: 2_000, promptTimeoutMs: 2_000 },
+      { initializeTimeoutMs: 1_000, promptTimeoutMs: 1_000, processLifetimeMs: 60_000 },
+    );
+    expect(spawned).toEqual({ ok: false, code: "LAUNCH_FAILED", reclaim: { pgid: null, treeState: null } });
+    expect(existsSync(recordPath("ran"))).toBe(false);
+  });
+
+  it("an initialize that times out returns INIT_TIMEOUT with the reclaim proof", async () => {
+    const executable = writeFake("init-timeout", `on("initialize", () => {});`);
+
+    const opened = await open(executable, { initializeTimeoutMs: 150 });
+
+    expect(opened.ok).toBe(false);
+    if (opened.ok) return;
+    expect(opened.code).toBe("INIT_TIMEOUT");
+    expect(opened.reclaim.pgid).toBeGreaterThan(0);
+    expect(opened.reclaim.treeState).toBe("gone");
+    expect(await awaitDead(opened.reclaim.pgid as number)).toBe(true);
+  });
+
+  it(
+    "an open whose tree survives the reclaim returns alive and the proof is not dropped",
+    async () => {
+      const executable = writeFake("survivor", `on("initialize", () => {});`);
+      const realKill = process.kill;
+      // An unprovable group: every `kill(-pgid, 0)` probe reports a survivor while real signals still land.
+      process.kill = ((pid: number, signal?: string | number) => {
+        if (pid < 0 && signal === 0) return true;
+        return realKill.call(process, pid, signal);
+      }) as typeof process.kill;
+      let opened: SdkOpenOutcome;
+      try {
+        opened = await open(executable, { initializeTimeoutMs: 150 });
+      } finally {
+        process.kill = realKill;
+      }
+
+      expect(opened.ok).toBe(false);
+      if (opened.ok) return;
+      expect(opened.code).toBe("INIT_TIMEOUT");
+      expect(opened.reclaim.pgid).toBeGreaterThan(0);
+      expect(opened.reclaim.treeState).toBe("alive");
+      expect(await awaitDead(opened.reclaim.pgid as number)).toBe(true);
+    },
+    30_000,
+  );
+
+  it(
+    "an open whose group stays unverified keeps the proof",
+    async () => {
+      const executable = writeFake("unverified", `on("initialize", () => {});`);
+      const realKill = process.kill;
+      // A probe the OS refuses: the group state stays unproven while the real leader kill still lands.
+      process.kill = ((pid: number, signal?: string | number) => {
+        if (pid < 0) throw Object.assign(new Error("EPERM"), { code: "EPERM" });
+        return realKill.call(process, pid, signal);
+      }) as typeof process.kill;
+      let opened: SdkOpenOutcome;
+      try {
+        opened = await open(executable, { initializeTimeoutMs: 150 });
+      } finally {
+        process.kill = realKill;
+      }
+
+      expect(opened.ok).toBe(false);
+      if (opened.ok) return;
+      expect(opened.code).toBe("INIT_TIMEOUT");
+      expect(opened.reclaim.pgid).toBeGreaterThan(0);
+      expect(opened.reclaim.treeState).toBe("unverified");
+      expect(await awaitDead(opened.reclaim.pgid as number)).toBe(true);
+    },
+    30_000,
+  );
+
+  it("calls onLaunched with the pgid before initialize is written", async () => {
+    const executable = writeFake("on-launched");
+    const launched: number[] = [];
+    let initWritten = false;
+
+    const opened = await open(executable, {
+      onLaunched: (pgid) => {
+        launched.push(pgid);
+        initWritten = existsSync(recordPath("init"));
+      },
+    });
+
+    expect(opened.ok).toBe(true);
+    if (!opened.ok) return;
+    session = opened.session;
+    expect(launched).toEqual([session.pgid]);
+    expect(initWritten).toBe(false);
+  });
+
+  it("fails a prompt promptly on an RPC error response and keeps the events folded so far", async () => {
+    const executable = writeFake(
+      "refused",
+      `
+on("session/prompt", (frame) => {
+  event("assistant/message", { message: { content: [{ type: "text", text: "half" }] } });
+  send({ jsonrpc: "2.0", id: frame.id, error: { code: 400, message: "refused" } });
+});
+`,
+    );
+    const opened = await open(executable, { promptTimeoutMs: 5_000 });
+    expect(opened.ok).toBe(true);
+    if (!opened.ok) return;
+    session = opened.session;
+
+    const outcome = await session.prompt("go");
+
+    expect(outcome).toEqual({
+      ok: false,
+      code: "PROMPT_REFUSED",
+      partial: { endKind: null, finalSeen: false, text: "half", usage: [], rpc: { refused: 400 } },
+    });
+  });
+
+  it("keeps a turn that already ended when its RPC error arrives late", async () => {
+    const executable = writeFake(
+      "late-error",
+      `
+on("session/prompt", (frame) => {
+  reply(frame.id, { messageId: "m" });
+  event("assistant/message", { message: { content: [{ type: "text", text: "done" }], source: { replayState: { response: { stopReason: "stop" } } } } });
+  event("turn/end", { reason: { kind: "completed" } });
+  send({ jsonrpc: "2.0", id: frame.id, error: { code: 500, message: "late" } });
+});
+`,
+    );
+    const opened = await open(executable);
+    expect(opened.ok).toBe(true);
+    if (!opened.ok) return;
+    session = opened.session;
+
+    const first = await session.prompt("first");
+    const second = await session.prompt("second");
+
+    expect(first).toMatchObject({ ok: true, result: { endKind: "completed", finalSeen: true, text: "done" } });
+    // The late error for the first turn must not refuse or latch the session.
+    expect(second).toMatchObject({ ok: true, result: { endKind: "completed", text: "done" } });
+  });
+
+  it("drops an error message and keeps only a numeric code", async () => {
+    const coded = writeFake(
+      "refused-coded",
+      `
+on("session/prompt", (frame) => {
+  send({ jsonrpc: "2.0", id: frame.id, error: { code: 427, message: "provider secret text", data: { detail: "hidden payload" } } });
+});
+`,
+    );
+    const uncoded = writeFake(
+      "refused-uncoded",
+      `
+on("session/prompt", (frame) => {
+  send({ jsonrpc: "2.0", id: frame.id, error: { message: "no code here" } });
+});
+`,
     );
 
-    expect(opened).toEqual({ ok: false, code: "LAUNCH_FAILED" });
-    expect(existsSync(join(home.identity.path, "bin", "ran.json"))).toBe(false);
+    const first = await open(coded);
+    expect(first.ok).toBe(true);
+    if (!first.ok) return;
+    session = first.session;
+    const withCode = await first.session.prompt("go");
+
+    expect(withCode).toMatchObject({ ok: false, code: "PROMPT_REFUSED", partial: { rpc: { refused: 427 } } });
+    expect(JSON.stringify(withCode)).not.toContain("provider secret text");
+    expect(JSON.stringify(withCode)).not.toContain("hidden payload");
+    await first.session.kill();
+
+    const second = await open(uncoded);
+    expect(second.ok).toBe(true);
+    if (!second.ok) return;
+    session = second.session;
+    const withoutCode = await second.session.prompt("go");
+
+    expect(withoutCode).toMatchObject({ ok: false, code: "PROMPT_REFUSED", partial: { rpc: { refused: null } } });
   });
+
+  it(
+    "clears every timer when its request settles, its turn ends or the session closes",
+    async () => {
+      const executable = writeFake(
+        "timers",
+        `
+on("session/prompt", (frame) => {
+  reply(frame.id, { messageId: "m" });
+  event("assistant/message", { message: { content: [{ type: "text", text: "ok" }], source: { replayState: { response: { stopReason: "stop" } } } } });
+  event("turn/end", { reason: { kind: "completed" } });
+});
+`,
+      );
+
+      // The initialize bound settled; its timer must not fire into the live session.
+      const opened = await open(executable, { initializeTimeoutMs: 150 });
+      expect(opened.ok).toBe(true);
+      if (!opened.ok) return;
+      session = opened.session;
+      await new Promise((resolve) => setTimeout(resolve, 250));
+      await expect(session.prompt("after-init")).resolves.toMatchObject({ ok: true, result: { text: "ok" } });
+
+      // The turn ended inside its bound; the next turn must not be timed out by a leak.
+      await new Promise((resolve) => setTimeout(resolve, 250));
+      await expect(session.prompt("after-turn")).resolves.toMatchObject({ ok: true, result: { text: "ok" } });
+      await expect(session.close()).resolves.toBe("gone");
+
+      // A close with a turn in flight clears that turn's timer and owns the outcome.
+      await new Promise((resolve) => setTimeout(resolve, 250));
+      await expect(session.prompt("after-close")).resolves.toEqual({ ok: false, code: "CHILD_EXITED", partial: null });
+    },
+    30_000,
+  );
 
   it("passes no environment beyond guardedEnv", async () => {
     const executable = writeFake(
@@ -310,7 +548,172 @@ on("session/prompt", (frame) => {
     const ongoing = session.prompt("slow", cancel.signal);
     cancel.abort();
 
-    await expect(ongoing).resolves.toEqual({ ok: false, code: "CANCELLED" });
+    const outcome = await ongoing;
+    expect(outcome).toMatchObject({ ok: false, code: "CANCELLED" });
+    if (!outcome.ok) expect(outcome.partial).not.toBeNull();
     expect(treeState(session.pgid)).toBe("gone");
+  });
+
+  it("a prompt on a failed session answers the same code without writing to stdin", async () => {
+    const executable = writeFake(
+      "failed-session",
+      `
+const prompts = [];
+on("session/prompt", (frame) => {
+  prompts.push(frame.params);
+  record("prompts", prompts);
+  send({ jsonrpc: "2.0", id: frame.id, error: { code: 400, message: "refused" } });
+});
+`,
+    );
+    const opened = await open(executable);
+    expect(opened.ok).toBe(true);
+    if (!opened.ok) return;
+    session = opened.session;
+
+    const first = await session.prompt("first");
+    const second = await session.prompt("second");
+
+    expect(first).toMatchObject({ ok: false, code: "PROMPT_REFUSED" });
+    expect(second).toEqual({ ok: false, code: "PROMPT_REFUSED", partial: null });
+    expect(readRecord("prompts")).toHaveLength(1);
+  });
+
+  it("sends two sequential prompts on one session", async () => {
+    const executable = writeFake(
+      "sequential",
+      `
+const prompts = [];
+on("session/prompt", (frame) => {
+  prompts.push(frame.params.contentBlocks[0].text);
+  record("prompts", prompts);
+  reply(frame.id, { messageId: "m" });
+  event("assistant/message", { message: { content: [{ type: "text", text: "ack:" + frame.params.contentBlocks[0].text }], source: { replayState: { response: { stopReason: "stop" } } } } });
+  event("turn/end", { reason: { kind: "completed" } });
+});
+`,
+    );
+    const opened = await open(executable);
+    expect(opened.ok).toBe(true);
+    if (!opened.ok) return;
+    session = opened.session;
+
+    const first = await session.prompt("one");
+    const second = await session.prompt("two");
+
+    expect(first).toMatchObject({ ok: true, result: { text: "ack:one", endKind: "completed" } });
+    expect(second).toMatchObject({ ok: true, result: { text: "ack:two", endKind: "completed" } });
+    expect(readRecord("prompts")).toEqual(["one", "two"]);
+  });
+
+  it("bounds the combined raw output as OUTPUT_BOUND", async () => {
+    const executable = writeFake(
+      "output-bound",
+      `
+on("session/prompt", (frame) => {
+  reply(frame.id, { messageId: "m" });
+  process.stdout.write(Buffer.alloc(64 * 1024 * 1024 + 1, 120));
+});
+`,
+    );
+    const opened = await open(executable);
+    expect(opened.ok).toBe(true);
+    if (!opened.ok) return;
+    session = opened.session;
+
+    const outcome = await session.prompt("flood");
+
+    expect(outcome).toMatchObject({ ok: false, code: "OUTPUT_BOUND" });
+    if (!outcome.ok) expect(outcome.partial).not.toBeNull();
+    expect(treeState(session.pgid)).toBe("gone");
+  });
+
+  it("writes no frame for an already-aborted signal and reclaims the tree", async () => {
+    const executable = writeFake(
+      "pre-abort",
+      `
+const prompts = [];
+on("session/prompt", (frame) => {
+  prompts.push(frame.params);
+  record("prompts", prompts);
+});
+`,
+    );
+    const opened = await open(executable);
+    expect(opened.ok).toBe(true);
+    if (!opened.ok) return;
+    session = opened.session;
+
+    const cancel = new AbortController();
+    cancel.abort();
+    const outcome = await session.prompt("never sent", cancel.signal);
+
+    expect(outcome).toEqual({ ok: false, code: "CANCELLED", partial: null });
+    expect(existsSync(recordPath("prompts"))).toBe(false);
+    expect(treeState(session.pgid)).toBe("gone");
+  });
+
+  it("an initialize error response fails promptly with BAD_FRAME and the reclaim proof", async () => {
+    const executable = writeFake(
+      "init-error",
+      `
+on("initialize", (frame) => {
+  send({ jsonrpc: "2.0", id: frame.id, error: { code: -1, message: "no session" } });
+});
+`,
+    );
+
+    const opened = await open(executable, { initializeTimeoutMs: 5_000 });
+
+    expect(opened.ok).toBe(false);
+    if (opened.ok) return;
+    expect(opened.code).toBe("BAD_FRAME");
+    expect(opened.reclaim.treeState).toBe("gone");
+    expect(await awaitDead(opened.reclaim.pgid as number)).toBe(true);
+  });
+
+  it("refuses a response that carries neither result nor error", async () => {
+    const executable = writeFake(
+      "empty-response",
+      `
+on("initialize", (frame) => {
+  send({ jsonrpc: "2.0", id: frame.id });
+});
+`,
+    );
+
+    const opened = await open(executable, { initializeTimeoutMs: 5_000 });
+
+    expect(opened.ok).toBe(false);
+    if (opened.ok) return;
+    expect(opened.code).toBe("BAD_FRAME");
+    expect(opened.reclaim.treeState).toBe("gone");
+  });
+
+  it("refuses a client-bound request frame", async () => {
+    const executable = writeFake(
+      "request-frame",
+      `
+on("initialize", (frame) => {
+  send({ jsonrpc: "2.0", id: frame.id, method: "ping" });
+});
+`,
+    );
+
+    const opened = await open(executable, { initializeTimeoutMs: 5_000 });
+
+    expect(opened.ok).toBe(false);
+    if (opened.ok) return;
+    expect(opened.code).toBe("BAD_FRAME");
+    expect(opened.reclaim.treeState).toBe("gone");
+  });
+
+  it("refuses a home that changed since it opened with a null reclaim proof", async () => {
+    renameSync(home.identity.path, `${home.identity.path}-moved`);
+    mkdirSync(home.identity.path);
+
+    const opened = await open(join(home.identity.path, "bin", "gone.mjs"));
+
+    expect(opened).toEqual({ ok: false, code: "HOME_CHANGED", reclaim: { pgid: null, treeState: null } });
   });
 });
