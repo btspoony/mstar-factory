@@ -240,6 +240,8 @@ function productionEpisodes(runtime: SigninRuntime, db: LeaseDb): ForemanEpisode
   const lease = createChildLease();
   const generation = loadGeneration();
   const sdkPatch = PROFILE_PATCHES.sdk;
+  // One observer for every alarm: the residents and the shared restart recovery raise through it.
+  const onAlarm = (reason: string): void => console.error(`hub: foreman resident alarm: ${reason}`);
   // One resident target per factory: its restart accounting runs at construction, before its first turn.
   const residents = new Map<FactoryId, ResidentEpisode>();
   const resident = (factoryId: FactoryId): ResidentEpisode => {
@@ -263,7 +265,7 @@ function productionEpisodes(runtime: SigninRuntime, db: LeaseDb): ForemanEpisode
               },
             ),
       assert: () => checkContract(contractsFor(generation).sdk, generation.snapshots.sdk).length === 0,
-      onAlarm: (alarm) => console.error(`hub: foreman resident alarm: ${alarm}`),
+      onAlarm,
     });
     residents.set(factoryId, target);
     return target;
@@ -274,6 +276,7 @@ function productionEpisodes(runtime: SigninRuntime, db: LeaseDb): ForemanEpisode
     headlessArgs,
     lease,
     resident,
+    onAlarm,
   });
   return {
     wake: (input) => service.wake(input),

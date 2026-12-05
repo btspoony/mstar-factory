@@ -920,6 +920,41 @@ describe("foreman episode service", () => {
     expect(transitions(db, "cell-1")).toEqual(["opened", "refused"]);
   });
 
+  it("a surviving orphan in another factory raises the restart alarm before this wake launches", async () => {
+    const db = open(await newDir());
+    const other = factoryId("factory-2");
+    const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], {
+      detached: true,
+      stdio: "ignore",
+    });
+    children.push(child);
+    expect(child.pid).toBeGreaterThan(0);
+    const orphanId = "resident:0:1";
+    openEpisode(db, {
+      factoryId: other,
+      episodeId: orphanId,
+      snapshot: JSON.stringify({ standing: FOREMAN_STANDING }),
+    });
+    recordEpisodeProcess(db, { factoryId: other, episodeId: orphanId, pgid: child.pid! });
+    const lease = createChildLease();
+    const { runner, calls } = recorder();
+    const alarms: string[] = [];
+    const episodes = createForemanEpisodeService({
+      db,
+      runner,
+      headlessArgs: HEADLESS_ARGS,
+      now: () => NOW,
+      lease,
+      onAlarm: (reason) => alarms.push(reason),
+    });
+
+    expect(await episodes.wake(input())).toEqual({ status: "unsuccessful", reason: "child-unreclaimed" });
+
+    // The shared recovery runs before any resident exists, so its alarm cannot depend on one.
+    expect(calls).toHaveLength(0);
+    expect(alarms).toEqual(["restart reclaim unproven: alive"]);
+  });
+
   it("a surviving orphan in another factory blocks this factory's first resident turn", async () => {
     const db = open(await newDir());
     const other = factoryId("factory-2");

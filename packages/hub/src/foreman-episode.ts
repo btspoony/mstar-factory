@@ -91,6 +91,8 @@ export interface ForemanEpisodeDeps {
   readonly emit?: (event: ForemanEpisodeEvent) => void;
   /** The resident episode of a factory; built on first use and drained by `stop()`. */
   readonly resident?: (factoryId: FactoryId) => ResidentEpisode | undefined;
+  /** The alarm observer the residents use; shared restart recovery reports a survivor through it. */
+  readonly onAlarm?: (reason: string) => void;
 }
 
 export interface ForemanEpisodeService {
@@ -167,13 +169,13 @@ interface QueuedWake {
 }
 
 export function createForemanEpisodeService(deps: ForemanEpisodeDeps): ForemanEpisodeService {
-  const { db, runner, headlessArgs, now = Date.now, emit, resident } = deps;
+  const { db, runner, headlessArgs, now = Date.now, emit, resident, onAlarm } = deps;
   const lease = deps.lease ?? createChildLease();
 
   /** One resident per factory, built on first use so its restart accounting runs before its first turn. */
   const residents = new Map<FactoryId, ResidentEpisode | undefined>();
   // One lease covers every factory, so its recovery runs once for all of them before any launch.
-  const recover = createRestartRecovery(db, lease, now);
+  const recover = createRestartRecovery(db, lease, now, onAlarm);
   const residentFor = (factoryId: FactoryId): ResidentEpisode | undefined => {
     if (resident === undefined) return undefined;
     if (!residents.has(factoryId)) {
