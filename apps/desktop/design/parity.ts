@@ -112,11 +112,23 @@ function normalizeSelector(selector: string): string {
 /** Words that continue an at-rule prelude; no selector in either document starts with one. */
 const CONTEXT_WORD = /^(?:and|or|not|only|to|all|print|screen|speech)$/i;
 
+/** The index just past the parentheses that open at `index`, nesting counted. */
+function skipParentheses(text: string, index: number): number {
+  let depth = 0;
+  do {
+    if (text[index] === "(") depth += 1;
+    else if (text[index] === ")") depth -= 1;
+    index += 1;
+  } while (index < text.length && depth > 0);
+  return index;
+}
+
 /**
  * The fixture stores the at-rule context and the selector space-joined, so a prefix is split by
- * consuming each prelude in turn: `@name`, a balanced parenthesized condition, or a prelude word,
- * with any whitespace between tokens. The selector starts at the first other token, so
- * `@scope  (body#conversation)` keeps its scope root whatever the spacing around it.
+ * consuming each prelude in turn: `@name`, a balanced condition, a function-form token such as
+ * `selector(...)`, or a prelude word, with any whitespace between tokens. The selector starts at
+ * the first other token, so `@supports selector(body#conversation) @scope  (body)` keeps its
+ * prelude whatever the spacing around it.
  */
 function splitKeyPrefix(prefix: string): { readonly context: string; readonly selector: string } {
   if (!prefix.startsWith("@")) return { context: "", selector: prefix };
@@ -131,17 +143,19 @@ function splitKeyPrefix(prefix: string): { readonly context: string; readonly se
       continue;
     }
     if (character === "(") {
-      let depth = 0;
-      do {
-        if (prefix[index] === "(") depth += 1;
-        else if (prefix[index] === ")") depth -= 1;
-        index += 1;
-      } while (index < prefix.length && depth > 0);
+      index = skipParentheses(prefix, index);
       continue;
     }
     const word = /^[A-Za-z-]+/.exec(prefix.slice(index))?.[0] ?? "";
+    if (word.length === 0) break;
+    const after = index + word.length;
+    // A function-form prelude (`selector(...)`, `style(...)`) is context whatever the function is.
+    if (prefix[after] === "(") {
+      index = skipParentheses(prefix, after);
+      continue;
+    }
     if (!CONTEXT_WORD.test(word)) break;
-    index += word.length;
+    index = after;
   }
   return { context: prefix.slice(0, index).trim(), selector: prefix.slice(index).trim() };
 }

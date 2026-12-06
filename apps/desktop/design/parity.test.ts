@@ -551,6 +551,44 @@ describe("compareParity", () => {
     expect(matched.ok).toBe(true);
   });
 
+  it("appearance: a function-form at-rule prelude is context, not selector text", () => {
+    const dotRule =
+      '      @media (prefers-reduced-motion: no-preference) {\n        #conversation [data-unit="thinking"] .thinking-dots i {\n          animation: blink 1.2s infinite;\n        }';
+    const dotKey = '@media (prefers-reduced-motion: no-preference) [data-unit="thinking"] .thinking-dots i|animation';
+    const baselineKey =
+      '@supports  selector(body#conversation) @scope  (body#conversation) [data-unit="thinking"] .thinking-dots > i|animation';
+    const declaredKey =
+      '@supports  selector(body#conversation) @scope  (body) [data-unit="thinking"] .thinking-dots > i|animation';
+    const styles = Object.fromEntries(
+      Object.entries(fixture.styles).map(([unit, bucket]) => [
+        unit,
+        Object.fromEntries(
+          Object.entries(bucket).map(([name, value]) => [name === dotKey ? baselineKey : name, value]),
+        ),
+      ]),
+    );
+    const scoped = (root: string): string =>
+      `      @supports  selector(body#conversation) {\n        @scope  (${root}) {\n          #conversation [data-unit="thinking"] .thinking-dots>i {\n            animation: blink 1.2s infinite;\n          }\n        }\n      }\n      @media (prefers-reduced-motion: no-preference) {`;
+
+    // The identical function-form condition matches in both directions, function form included.
+    const matched = compare({
+      fixture: { ...fixture, styles },
+      indexHtml: indexHtml.replace(dotRule, scoped("body#conversation")),
+    });
+    console.log(formatParity(matched));
+    expect(matched.ok).toBe(true);
+
+    // A different scope root under the identical function-form condition still declares the selector.
+    const mismatched = indexHtml.replace(dotRule, scoped("body"));
+    expect(mismatched).not.toBe(indexHtml);
+    const report = compare({ fixture: { ...fixture, styles }, indexHtml: mismatched });
+    console.log(formatParity(report));
+    expect(report.ok).toBe(false);
+    const details = report.differences.map((difference) => difference.detail);
+    expect(details).toContain(`${baselineKey}: expected blink 1.2s infinite, not declared`);
+    expect(details).toContain(`${declaredKey}: not in the baseline`);
+  });
+
   it("appearance: a pseudo-classed host rule cannot carry an inherited global", () => {
     const hovered = indexHtml
       .replace("        color: var(--ink);\n", "")
