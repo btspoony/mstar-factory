@@ -15,7 +15,6 @@ import {
 import type { ConversationFixture, StateRule, StateVariant } from "./fixture.ts";
 import {
   compareParity,
-  focusOutput,
   formatParity,
   PROBES,
   type ImplementedState,
@@ -71,7 +70,7 @@ function implementedState(row: StateRule, variant: StateVariant | null): Impleme
         : "available"
       : "hidden",
     composer: model.controls.composerEditable ? "editable" : "cleared",
-    focus: focusOutput(fixture, events),
+    focus: model.focus,
     status: copyKey(model.status?.text ?? null),
   };
 }
@@ -193,6 +192,23 @@ describe("compareParity", () => {
     );
     expect(difference).toBeDefined();
     expect(difference?.detail).toMatch(/expected .+, declared .+/);
+  });
+
+  it("behaviour: a row's focus policy is compared, so a divergent fixture row fails", () => {
+    const states = fixture.states.map((row) =>
+      row.name === "busy" ? { ...row, focus: "composer" as const } : row,
+    );
+    const report = compare({ fixture: { ...fixture, states } });
+    console.log(formatParity(report));
+    expect(report.ok).toBe(false);
+    expect(
+      report.differences.some(
+        (difference) =>
+          difference.layer === "behaviour" &&
+          difference.unit === "busy" &&
+          difference.detail.includes("focus: expected composer, declared draft"),
+      ),
+    ).toBe(true);
   });
 
   it("a missing baseline fails with the owed counts", () => {

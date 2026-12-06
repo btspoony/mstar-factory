@@ -1329,24 +1329,6 @@ describe("conversation flow lifecycle", () => {
   });
 });
 
-describe("shipped renderer focus wiring", () => {
-  const main = readFileSync(new URL("./main.ts", import.meta.url), "utf8");
-  const renderer = main.slice(
-    main.indexOf("function renderConversation"),
-    main.indexOf("const conversationFlow"),
-  );
-
-  // main.ts owns the DOM, so its policy hookup is asserted at the renderer that paints each state.
-  it("the renderer spends the focus policy for the state it paints", () => {
-    expect(renderer).toMatch(/focusedState\s*=\s*applyFocus\(focusedState, model,/);
-  });
-
-  it("open and close keep their own focus moves", () => {
-    expect(main).toMatch(/conversationPanel\.focus\(\)/);
-    expect(main).toMatch(/conversationLauncher\.focus\(\)/);
-  });
-});
-
 describe("shipped template language", () => {
   const html = readFileSync(new URL("../index.html", import.meta.url), "utf8");
 

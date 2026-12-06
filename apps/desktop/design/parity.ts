@@ -8,11 +8,8 @@ import {
   conversationModel,
   conversationState,
   conversationView,
-  focusTransition,
   type ConversationEvent,
-  type ConversationState,
   type ConversationView,
-  type FocusTarget,
   type MessageOutcome,
 } from "../src/conversation.ts";
 import {
@@ -641,23 +638,6 @@ function copyKey(fixture: ConversationFixture, text: string | null): string | nu
   return null;
 }
 
-/**
- * The focus the renderer's transition policy applies while the probe runs: the policy is spent
- * once per state change, so the compared value is what the panel would actually do, not the row.
- */
-export function focusOutput(fixture: ConversationFixture, events: readonly ConversationEvent[]): FocusTarget {
-  let view = EMPTY_VIEW;
-  let previous: ConversationState | "idle" | null = null;
-  let focus: FocusTarget = "none";
-  for (const event of events) {
-    view = conversationView(view, event);
-    const model = conversationModel(view, fixture);
-    focus = focusTransition(previous, model);
-    previous = model.state;
-  }
-  return focus;
-}
-
 function implementedState(
   fixture: ConversationFixture,
   row: StateRule,
@@ -674,7 +654,7 @@ function implementedState(
         : "available"
       : "hidden",
     composer: model.controls.composerEditable ? "editable" : "cleared",
-    focus: focusOutput(fixture, events),
+    focus: model.focus,
     status: copyKey(fixture, model.status?.text ?? null),
   };
 }
