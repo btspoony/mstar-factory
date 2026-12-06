@@ -1,5 +1,8 @@
 import type { ConversationEntry, ConversationSnapshot } from "@mstar-factory/hub";
 
+import type { ConversationFixture, StateRule } from "../design/fixture.ts";
+import { timelineTime } from "./timeline.ts";
+
 /** The eleven approved states; `conversationState` also answers `idle`, which has no copy row. */
 export type ConversationState =
   | "empty"
@@ -55,6 +58,8 @@ export interface ConversationView {
   readonly hasLoaded: boolean;
   /** Bumped by every admitted or duplicate settlement; a read carrying an older value is discarded. */
   readonly admissionGeneration: number;
+  /** The Foreman entries the latest successful read added over the ones on screen. */
+  readonly arrived: readonly ConversationEntry[];
 }
 
 export type ConversationEvent =
@@ -120,6 +125,7 @@ export function conversationView(
       }
       const snapshot = event.outcome.snapshot;
       const lastOutcome = settledOutcome(previous, snapshot);
+      const shown = new Set(previous.entries.map((entry) => entry.sequence));
       return {
         ...previous,
         factoryName: snapshot.factoryName,
@@ -134,6 +140,12 @@ export function conversationView(
             ? false
             : previous.dismissedSuccess,
         hasLoaded: true,
+        // Initial history loading restores the dialogue; only a later read announces what is new.
+        arrived: previous.hasLoaded
+          ? snapshot.entries.filter(
+              (entry) => entry.role === "foreman" && !shown.has(entry.sequence),
+            )
+          : [],
       };
     }
     case "send-started": {
@@ -242,4 +254,133 @@ export function conversationState(view: ConversationView): ConversationState | "
   }
   if (view.lastOutcome?.kind === "success") return "success";
   return view.entries.length === 0 ? "empty" : "idle";
+}
+
+export type ConversationTextPart = { readonly text: string; readonly lang?: "en" };
+
+export type HistoryNode =
+  | { readonly kind: "date-separator" | "turn-failed"; readonly key: string; readonly text: string }
+  | { readonly kind: "time"; readonly key: string; readonly datetime: string; readonly visible: string; readonly accessible: string; readonly lang: string }
+  | { readonly kind: "group"; readonly key: string; readonly from: "human" | "foreman"; readonly items: readonly { readonly kind: "bubble" | "send-state"; readonly text: string }[] };
+
+export interface ConversationModel {
+  readonly heading: readonly ConversationTextPart[];
+  readonly state: ConversationState | "idle";
+  /** The fixture copy for the state, `lang: "en"`; `null` for `idle`. */
+  readonly status: ConversationTextPart | null;
+  readonly attention: boolean;
+  readonly controls: { readonly sendDisabled: boolean; readonly retryVisible: boolean; readonly retryDisabled: boolean; readonly composerEditable: boolean; readonly newReplyVisible: boolean };
+  readonly focus: "none" | "composer" | "draft";
+  readonly historyBusy: boolean;
+  readonly nodes: readonly HistoryNode[];
+  /** Only the groups the view did not have; `null` when nothing arrived. */
+  readonly announcement: readonly ConversationTextPart[] | null;
+}
+
+/** One pending local bubble for `sending`, never an entry. */
+export function sendingNode(view: ConversationView): HistoryNode | null {
+  const candidate = view.candidate;
+  if (candidate === null || candidate.phase !== "sending") return null;
+  return {
+    kind: "group",
+    key: candidate.turnId,
+    from: "human",
+    items: [{ kind: "bubble", text: candidate.text }],
+  };
+}
+
+function headingParts(view: ConversationView, fixture: ConversationFixture): ConversationTextPart[] {
+  if (view.factoryName === null) return [{ text: fixture.heading.foremanName, lang: "en" }];
+  const [prefix = fixture.heading.foremanName] = fixture.heading.template.split("{factory_display_name}");
+  return [{ text: prefix, lang: "en" }, { text: view.factoryName }];
+}
+
+/**
+ * Archive order, one time label per entry, a date separator where the local day changes, and
+ * one group per contiguous run: the Foreman name renders once above that group's bubbles.
+ */
+function historyNodes(
+  view: ConversationView,
+  fixture: ConversationFixture,
+  locale?: { readonly locale?: string; readonly timeZone?: string },
+): HistoryNode[] {
+  const nodes: HistoryNode[] = [];
+  const dates = new Intl.DateTimeFormat(locale?.locale, { dateStyle: "long", timeZone: locale?.timeZone });
+  let lastDate: string | null = null;
+  let group: { kind: "group"; key: string; from: "human" | "foreman"; items: { kind: "bubble" | "send-state"; text: string }[] } | null = null;
+  for (const entry of view.entries) {
+    const date = dates.format(new Date(entry.occurredAt));
+    if (date !== lastDate) {
+      nodes.push({ kind: "date-separator", key: `date-${entry.sequence}`, text: date });
+      lastDate = date;
+      group = null;
+    }
+    const time = timelineTime(entry.occurredAt, locale);
+    nodes.push({
+      kind: "time",
+      key: String(entry.sequence),
+      datetime: entry.occurredAt,
+      visible: time.visible,
+      accessible: time.accessible,
+      lang: time.lang,
+    });
+    if (entry.role === "turn-failed") {
+      // A controlled outcome renders its own copy, never a fabricated reply.
+      nodes.push({ kind: "turn-failed", key: String(entry.sequence), text: fixture.copy["postFailure"]! });
+      group = null;
+      continue;
+    }
+    if (group === null || group.from !== entry.role) {
+      group = { kind: "group", key: String(entry.sequence), from: entry.role, items: [] };
+      nodes.push(group);
+    }
+    group.items.push({ kind: "bubble", text: entry.text });
+  }
+  return nodes;
+}
+
+export function conversationModel(
+  view: ConversationView,
+  fixture: ConversationFixture,
+  atBottom: boolean,
+  locale?: { readonly locale?: string; readonly timeZone?: string },
+): ConversationModel {
+  const state = conversationState(view);
+  const row: StateRule | undefined = fixture.states.find((rule) => rule.name === state);
+  // The lost-settlement case of `reconnect`: unknown settlement, no connection attempt in flight.
+  const variant =
+    state === "reconnect" && view.connection !== "reconnecting" && view.candidate?.phase === "unknown"
+      ? row?.variants?.[0]
+      : undefined;
+  const statusKey = variant?.status ?? row?.status ?? null;
+  const statusText = statusKey === null ? undefined : fixture.copy[statusKey];
+  const retry = variant?.retry ?? row?.retry ?? "hidden";
+  const announcement =
+    view.arrived.length === 0 ? null : view.arrived.map((entry) => ({ text: entry.text }));
+  const nodes = historyNodes(view, fixture, locale);
+  const pending = sendingNode(view);
+  if (pending !== null && pending.kind === "group") {
+    nodes.push({
+      ...pending,
+      items: [...pending.items, { kind: "send-state", text: fixture.copy["sending"]! }],
+    });
+  }
+  return {
+    heading: headingParts(view, fixture),
+    state,
+    status: statusText === undefined ? null : { text: statusText, lang: "en" },
+    attention:
+      state === "failure before admission" || state === "failure after admission" || statusKey === "lost",
+    controls: {
+      sendDisabled: row?.send !== "text",
+      retryVisible: retry !== "hidden",
+      retryDisabled: retry === "disabled",
+      composerEditable: row?.composer === "editable",
+      newReplyVisible: !atBottom && announcement !== null,
+    },
+    focus: row?.focus ?? "none",
+    historyBusy: row?.history === "loading",
+    nodes,
+    announcement,
+  };
 }

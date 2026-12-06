@@ -6,12 +6,15 @@ import type { ConversationEntry, ConversationSnapshot } from "@mstar-factory/hub
 
 import type { ConversationFixture } from "../design/fixture.ts";
 import {
+  conversationModel,
   conversationState,
   conversationView,
+  sendingNode,
   type ConversationEvent,
   type ConversationView,
   type MessageOutcome,
 } from "./conversation.ts";
+import { timelineTime } from "./timeline.ts";
 
 const fixture = JSON.parse(
   readFileSync(
@@ -61,6 +64,7 @@ const EMPTY: ConversationView = {
   restoredDraft: null,
   hasLoaded: false,
   admissionGeneration: 0,
+  arrived: [],
 };
 
 const read = (value: ConversationSnapshot, generation = 0): ConversationEvent => ({
@@ -383,5 +387,173 @@ describe("conversationView", () => {
     const late = conversationView(admitted, readFailed);
     expect(late).toBe(admitted);
     expect(late.connection).toBe("ready");
+  });
+});
+
+/** The one state row with a second copy-and-control case needs a probe without the variant. */
+const matrixProbes: Readonly<Record<string, readonly ConversationEvent[]>> = {
+  ...PROBES,
+  reconnect: [readFailed, opened],
+};
+
+describe("conversationModel fixture rows", () => {
+  for (const row of fixture.states) {
+    it(`state ${row.name} takes its status, controls and focus rule from the fixture`, () => {
+      const probe = matrixProbes[row.name];
+      if (probe === undefined) throw new Error(`no probe for fixture row ${row.name}`);
+      const model = conversationModel(drive(probe), fixture, true);
+      expect(model.state).toBe(row.name);
+      expect(model.status).toEqual(
+        row.status === null ? null : { text: fixture.copy[row.status], lang: "en" },
+      );
+      expect(model.controls.sendDisabled).toBe(row.send !== "text");
+      expect(model.controls.retryVisible).toBe(row.retry !== "hidden");
+      expect(model.controls.retryDisabled).toBe(row.retry === "disabled");
+      expect(model.controls.composerEditable).toBe(row.composer === "editable");
+      expect(model.focus).toBe(row.focus);
+      expect(model.historyBusy).toBe(row.history === "loading");
+      expect(model.attention).toBe(
+        row.name === "failure before admission" || row.name === "failure after admission",
+      );
+    });
+  }
+
+  it("every copy string the model emits is the fixture's", () => {
+    const copy = new Set(Object.values(fixture.copy));
+    for (const events of Object.values(PROBES)) {
+      const model = conversationModel(drive(events), fixture, true);
+      if (model.status !== null) {
+        expect(copy.has(model.status.text)).toBe(true);
+        expect(model.status.lang).toBe("en");
+      }
+      for (const node of model.nodes) {
+        if (node.kind !== "group") continue;
+        for (const item of node.items) {
+          if (item.kind === "send-state") expect(item.text).toBe(fixture.copy["sending"]);
+        }
+      }
+    }
+  });
+
+  it("the heading is the fixture template around the name the read carried", () => {
+    const loaded = conversationModel(drive([read(snapshot())]), fixture, true);
+    const [prefix] = fixture.heading.template.split("{factory_display_name}");
+    expect(loaded.heading).toEqual([{ text: prefix, lang: "en" }, { text: "acme" }]);
+    const loading = conversationModel(drive([]), fixture, true);
+    expect(loading.heading).toEqual([{ text: fixture.heading.foremanName, lang: "en" }]);
+    expect(loading.state).toBe("loading history");
+    expect(loading.status).toEqual({ text: fixture.copy["loading"], lang: "en" });
+    expect(loading.historyBusy).toBe(true);
+  });
+
+  it("an unknown settlement shows the fixture's lost copy and an available Retry", () => {
+    const model = conversationModel(drive(PROBES["reconnect"]!), fixture, true);
+    expect(model.state).toBe("reconnect");
+    expect(model.status).toEqual({ text: fixture.copy["lost"], lang: "en" });
+    expect(model.attention).toBe(true);
+    expect(model.controls.retryVisible).toBe(true);
+    expect(model.controls.retryDisabled).toBe(false);
+  });
+});
+
+describe("conversationModel history", () => {
+  it("a new group announces once and only the added group", () => {
+    const shown = snapshot([human(3)]);
+    const replied = snapshot([human(3), foreman(4, "the reply")]);
+    const before = drive([read(shown)]);
+    const arrived = conversationView(before, read(replied, before.admissionGeneration));
+    expect(conversationModel(arrived, fixture, true).announcement).toEqual([{ text: "the reply" }]);
+    const reread = conversationView(arrived, read(replied, arrived.admissionGeneration));
+    expect(reread.arrived).toEqual([]);
+    expect(conversationModel(reread, fixture, true).announcement).toBeNull();
+  });
+
+  it("the first read announces no restored history", () => {
+    const view = drive([read(snapshot([human(3), foreman(4)]))]);
+    expect(view.arrived).toEqual([]);
+    expect(conversationModel(view, fixture, true).announcement).toBeNull();
+  });
+
+  it("arrival while scrolled up keeps the position and shows New reply", () => {
+    const shown = snapshot([human(3)]);
+    const replied = snapshot([human(3), foreman(4, "the reply")]);
+    const view = conversationView(drive([read(shown)]), read(replied, 0));
+    expect(conversationModel(view, fixture, true).controls.newReplyVisible).toBe(false);
+    const scrolledUp = conversationModel(view, fixture, false);
+    expect(scrolledUp.controls.newReplyVisible).toBe(true);
+    expect(scrolledUp.announcement).toEqual([{ text: "the reply" }]);
+  });
+
+  it("a turn-failed entry renders the post-failure copy and no fabricated reply", () => {
+    const view = drive([read(snapshot([human(3), turnFailed(4)]))]);
+    const model = conversationModel(view, fixture, true);
+    expect(model.state).toBe("failure after admission");
+    const failed = model.nodes.filter((node) => node.kind === "turn-failed");
+    expect(failed).toEqual([{ kind: "turn-failed", key: "4", text: fixture.copy["postFailure"] }]);
+    expect(model.nodes.some((node) => node.kind === "group" && node.from === "foreman")).toBe(false);
+  });
+
+  it("a human entry renders right and a foreman entry left with the name on the group", () => {
+    const view = drive([read(snapshot([human(3, "one"), foreman(4, "two"), foreman(5, "three")]))]);
+    const groups = conversationModel(view, fixture, true).nodes.flatMap((node) =>
+      node.kind === "group" ? [node] : [],
+    );
+    // One group per contiguous run: the Foreman name renders once for both of its bubbles.
+    expect(groups.map((group) => group.from)).toEqual(["human", "foreman"]);
+    expect(groups[1]?.items).toEqual([
+      { kind: "bubble", text: "two" },
+      { kind: "bubble", text: "three" },
+    ]);
+  });
+
+  it("date separators and quiet time labels follow Archive order", () => {
+    const later = "2026-12-06T00:10:00Z";
+    const view = drive([
+      read(
+        snapshot([
+          human(3, "before midnight"),
+          { sequence: 4, occurredAt: later, role: "human", text: "after midnight" },
+        ]),
+      ),
+    ]);
+    const locale = { locale: "en-GB", timeZone: "UTC" };
+    const model = conversationModel(view, fixture, true, locale);
+    const kinds = model.nodes.map((node) => node.kind);
+    expect(kinds.filter((kind) => kind === "date-separator")).toHaveLength(2);
+    const times = model.nodes.flatMap((node) => (node.kind === "time" ? [node] : []));
+    expect(times.map((node) => node.datetime)).toEqual([AT, later]);
+    const first = timelineTime(AT, locale);
+    expect(times[0]).toEqual({
+      kind: "time",
+      key: "3",
+      datetime: AT,
+      visible: first.visible,
+      accessible: first.accessible,
+      lang: first.lang,
+    });
+  });
+
+  it("sending shows one pending local bubble and never an entry", () => {
+    const view = drive([read(snapshot()), started(TURN, "  keep this\n")]);
+    expect(view.entries).toEqual([]);
+    expect(sendingNode(view)).toEqual({
+      kind: "group",
+      key: TURN,
+      from: "human",
+      items: [{ kind: "bubble", text: "  keep this\n" }],
+    });
+    const model = conversationModel(view, fixture, true);
+    expect(model.state).toBe("sending");
+    expect(model.status).toEqual({ text: fixture.copy["sending"], lang: "en" });
+    expect(model.nodes.at(-1)).toEqual({
+      kind: "group",
+      key: TURN,
+      from: "human",
+      items: [
+        { kind: "bubble", text: "  keep this\n" },
+        { kind: "send-state", text: fixture.copy["sending"] },
+      ],
+    });
+    expect(sendingNode(drive([read(snapshot())]))).toBeNull();
   });
 });
