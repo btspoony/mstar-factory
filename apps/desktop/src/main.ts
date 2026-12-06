@@ -326,6 +326,8 @@ function renderConversation(view: ConversationView): void {
     }
     nodes.push(thinking);
   }
+  // A replacement can clamp the history to a shorter bottom; that scroll is not the owner's.
+  ownerScroll.invalidate();
   conversationMessages.replaceChildren(...nodes);
   const key = arrivalKey(model);
   if (key !== null && key !== announcedReply) {
@@ -406,7 +408,7 @@ conversationNewReply.addEventListener("click", () => {
   }
 });
 
-installOwnerScrollAcknowledgement({
+const ownerScroll = installOwnerScrollAcknowledgement({
   surface: conversationHistory,
   keySurface: conversationPanel,
   panelOpen: () => !conversationPanel.hidden,

@@ -427,29 +427,34 @@ export function newReplyVisible(view: ConversationView): boolean {
   return view.unseen.length > 0;
 }
 
-/** Keys that scroll the history while focus is outside a text control. */
-const OWNER_SCROLL_KEYS: Record<string, true> = {
-  ArrowDown: true,
-  ArrowUp: true,
-  End: true,
-  Home: true,
-  PageDown: true,
-  PageUp: true,
-  " ": true,
+/** Keys that scroll the history while focus is outside a text control, and which way. */
+const OWNER_SCROLL_KEYS: Record<string, -1 | 1> = {
+  ArrowDown: 1,
+  ArrowUp: -1,
+  End: 1,
+  Home: -1,
+  PageDown: 1,
+  PageUp: -1,
+  " ": 1,
 };
 
 /** How recently the owner must have moved the history for a scroll event to be theirs. */
 export const OWNER_INTENT_WINDOW_MS = 1_000;
 
-/** The one listener call this acknowledgement needs, so a fake surface can stand in for history. */
-export interface ScrollSurface {
+/** The one listener call a surface needs, so a fake surface can stand in for the panel. */
+export interface EventSurface {
   addEventListener(type: string, listener: (event: Event) => void): void;
+}
+
+/** History, plus where it sits: a scroll that leaves this unchanged moved nothing. */
+export interface ScrollSurface extends EventSurface {
+  readonly scrollTop: number;
 }
 
 export interface OwnerScrollDeps {
   readonly surface: ScrollSurface;
   /** The dialog: a keydown from any focused panel child bubbles here, unlike the history element. */
-  readonly keySurface: ScrollSurface;
+  readonly keySurface: EventSurface;
   readonly panelOpen: () => boolean;
   readonly atBottom: () => boolean;
   readonly acknowledge: () => void;
@@ -471,27 +476,41 @@ function scrollGesture(event: Event): boolean {
 /** A drag shorter than this is a press; only travel means the owner moved the history. */
 const DRAG_THRESHOLD_PX = 4;
 
+/** The owner's live gesture: when it ran, where the history stood, and which way it should move. */
+interface OwnerIntent {
+  readonly at: number;
+  readonly from: number;
+  readonly dir: number;
+}
+
+export interface OwnerScrollHandle {
+  /** Drop owner intent: a render may clamp the history, and that scroll is not the owner's. */
+  invalidate(): void;
+}
+
 /**
  * Acknowledge unseen replies only for a trusted scroll to the bottom of the open panel that
  * follows the owner actually moving the history: a wheel, touch or scrollbar drag that travelled,
- * or a scroll key. Presses, layout scrolls and script scrolls carry no such cause; one owner
- * gesture acknowledges once, and nothing here runs from a render or read.
+ * or a scroll key. An input that moved nothing authorizes nothing, and a render — which can clamp
+ * the history — invalidates intent before it replaces the content. One gesture acknowledges once.
  */
-export function installOwnerScrollAcknowledgement(deps: OwnerScrollDeps): void {
+export function installOwnerScrollAcknowledgement(deps: OwnerScrollDeps): OwnerScrollHandle {
   // Compared with the history element itself: a scrollbar or gutter drag targets it, while a
   // press on content targets a child and only selects text.
   const ownSurface: unknown = deps.surface;
-  let intentAt = Number.NEGATIVE_INFINITY;
+  let intent: OwnerIntent | null = null;
   let dragFrom: { x: number; y: number } | null = null;
-  const arm = (): void => {
-    intentAt = Date.now();
+  // Captured before the input's default scroll: only movement from here is the owner's.
+  const arm = (dir: number): void => {
+    intent = { at: Date.now(), from: deps.surface.scrollTop, dir };
   };
   const wheel = (event: Event): void => {
-    if (event.isTrusted && scrollGesture(event)) arm();
+    if (!event.isTrusted || !scrollGesture(event)) return;
+    arm(Math.sign((event as WheelEvent).deltaY || 0));
   };
   const touchmove = (event: Event): void => {
     // Only movement scrolls; a touchstart merely places the finger.
-    if (event.isTrusted && scrollGesture(event)) arm();
+    if (event.isTrusted && scrollGesture(event)) arm(0);
   };
   const pointerdown = (event: Event): void => {
     dragFrom = null;
@@ -504,28 +523,25 @@ export function installOwnerScrollAcknowledgement(deps: OwnerScrollDeps): void {
     // `buttons === 0` is a hover, so a drag whose release was missed cannot arm later.
     if (dragFrom === null || !event.isTrusted || move.buttons === 0) return;
     if (Math.hypot(move.clientX - dragFrom.x, move.clientY - dragFrom.y) < DRAG_THRESHOLD_PX) return;
-    arm();
+    arm(0);
   };
   const release = (): void => {
     dragFrom = null;
   };
   const key = (event: Event): void => {
-    const pressed = (event as KeyboardEvent).key;
-    if (event.isTrusted && scrollGesture(event) && OWNER_SCROLL_KEYS[pressed] === true) {
-      arm();
-    }
+    const dir = OWNER_SCROLL_KEYS[(event as KeyboardEvent).key];
+    if (event.isTrusted && scrollGesture(event) && dir !== undefined) arm(dir);
   };
   const scroll = (event: Event): void => {
-    if (
-      event.isTrusted &&
-      deps.panelOpen() &&
-      deps.atBottom() &&
-      Date.now() - intentAt <= OWNER_INTENT_WINDOW_MS
-    ) {
-      // One acknowledgement per owner gesture; a later layout scroll cannot spend it again.
-      intentAt = Number.NEGATIVE_INFINITY;
-      deps.acknowledge();
-    }
+    if (!event.isTrusted || intent === null || !deps.panelOpen()) return;
+    // Spent whether or not it qualifies: a scroll that moved nothing, went the wrong way or
+    // arrived too late cannot leave the gesture armed for the next layout scroll.
+    const { at, from, dir } = intent;
+    intent = null;
+    const moved = deps.surface.scrollTop - from;
+    if (moved === 0 || (dir !== 0 && Math.sign(moved) !== dir)) return;
+    if (Date.now() - at > OWNER_INTENT_WINDOW_MS || !deps.atBottom()) return;
+    deps.acknowledge();
   };
   deps.surface.addEventListener("wheel", wheel);
   deps.surface.addEventListener("touchmove", touchmove);
@@ -535,6 +551,11 @@ export function installOwnerScrollAcknowledgement(deps: OwnerScrollDeps): void {
   deps.surface.addEventListener("pointercancel", release);
   deps.surface.addEventListener("scroll", scroll);
   deps.keySurface.addEventListener("keydown", key);
+  return {
+    invalidate: () => {
+      intent = null;
+    },
+  };
 }
 
 /** A restored draft takes focus only in the open panel; a late settlement never reaches a closed one. */
