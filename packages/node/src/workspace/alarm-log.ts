@@ -450,7 +450,7 @@ export function recordAlarm(
 
 /** What one recovery attempt wrote, or why it wrote nothing. */
 export type RecoveryMarkerOutcome =
-  | { readonly outcome: "marker"; readonly alarm: AlarmProjection }
+  | { readonly outcome: "marker"; readonly alarm: AlarmProjection; readonly inserted: boolean }
   | { readonly outcome: "live" }
   | { readonly outcome: "settled" }
   | { readonly outcome: "expired" };
@@ -513,6 +513,7 @@ export function recordRecoveryMarker(
 
     const existing = findByKey(db, input.factoryId, "PENDING_TOOL_CALL", input.intentId);
     let alarm: AlarmProjection;
+    const inserted = existing === undefined;
     if (existing !== undefined) {
       if (existing.intent_id !== input.intentId) {
         db.connection.exec("ROLLBACK");
@@ -561,7 +562,7 @@ export function recordRecoveryMarker(
       )
       .run(input.intentId, claimToken);
     db.connection.exec("COMMIT");
-    return ok({ outcome: "marker", alarm });
+    return ok({ outcome: "marker", alarm, inserted });
   } catch (cause) {
     if (db.connection.isTransaction) db.connection.exec("ROLLBACK");
     throw cause;

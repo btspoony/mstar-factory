@@ -2,6 +2,7 @@ import { spawn } from "node:child_process";
 import { mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
 import { listAlarms, recordAlarm } from "./alarm-log.js";
@@ -27,6 +28,34 @@ function openOwner(stateDir: string): FactoryNotepadOwner {
   const owner = openFactoryNotepad(resolved.value);
   owners.push(owner);
   return owner;
+}
+
+/** The pre-claim notepad shape: claim columns absent, so every open must add them. */
+const PRE_CLAIM_SCHEMA = `
+CREATE TABLE factory_intent_log (
+  intent_id        TEXT PRIMARY KEY,
+  cell_id          TEXT,
+  intent_type      TEXT NOT NULL CHECK (
+    intent_type IN (
+      'tool_call', 'create_worktree', 'spawn_hc_session', 'mindcore_settle', 'teardown_cell'
+    )
+  ),
+  resource_ref     TEXT NOT NULL,
+  idempotency_key  TEXT NOT NULL UNIQUE,
+  state            TEXT NOT NULL CHECK (
+    state IN ('pending', 'committed', 'rolled_back')
+  ) DEFAULT 'pending',
+  created_at       TEXT NOT NULL,
+  CHECK (cell_id IS NOT NULL OR intent_type = 'tool_call')
+);
+`;
+
+function seedPreClaimNotepad(stateDir: string): void {
+  const resolved = resolveFactoryRuntimeContext({ stateDir, factoryId: "factory-1" });
+  if (!resolved.ok) throw new Error(resolved.error.message);
+  const legacy = new DatabaseSync(join(resolved.value.factoryDir, "notepad.sqlite"));
+  legacy.exec(PRE_CLAIM_SCHEMA);
+  legacy.close();
 }
 
 interface RunningEscalation {
@@ -180,5 +209,28 @@ describe("same-key escalation across processes", () => {
       survivor.alarm?.alarmId,
     );
     expect(listPendingIntents(owner.db).map((intent) => intent.intentId)).toEqual([intentId]);
+  }, 30_000);
+
+  it("upgrades a pre-claim notepad when two processes open it at once", async () => {
+    const stateDir = newStateDir();
+    seedPreClaimNotepad(stateDir);
+
+    const [first, second] = await Promise.all([
+      startEscalation(stateDir, "req-legacy-a", "ACTION_REQUIRED").done,
+      startEscalation(stateDir, "req-legacy-b", "ACTION_REQUIRED").done,
+    ]);
+    // Both processes found (or waited for) the claim-aware shape and wrote through it.
+    expect(first.status).toBe("escalated");
+    expect(second.status).toBe("escalated");
+
+    const owner = openOwner(stateDir);
+    const columns = (
+      owner.db.connection.prepare("PRAGMA table_info('factory_intent_log')").all() as unknown as {
+        readonly name: string;
+      }[]
+    ).map((column) => column.name);
+    expect(columns).toEqual(expect.arrayContaining(["claim_token", "claim_expires_at"]));
+    expect(listPendingIntents(owner.db)).toEqual([]);
+    expect(codes(owner)).toEqual(["HUMAN_ACTION_REQUIRED", "HUMAN_ACTION_REQUIRED"]);
   }, 30_000);
 });
