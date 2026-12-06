@@ -116,6 +116,25 @@ describe("foreman conversation projection", () => {
     });
   });
 
+  it("refuses a non-instant occurredAt on every projected and excluded row", () => {
+    // The timeline refuses these same rows: one store cannot be malformed for one read only.
+    const at = "2026-02-30T09:00:00.000Z";
+    const cases = [
+      [entry(1, "human", "hello", TURN, at)],
+      [entry(1, "human", "hello", TURN), entry(2, "reply", "hi back", TURN, at)],
+      [entry(1, "human", "hello", TURN), entry(2, "outcome", OUTCOME_TURN_ABORTED, TURN, at)],
+      [entry(1, "outcome", OUTCOME_SEALED, undefined, at)],
+    ];
+
+    for (const rows of cases) {
+      expect(projectConversation(rows)).toEqual({
+        ok: false,
+        reason: "malformed-store",
+        sequence: rows[rows.length - 1]!.sequence,
+      });
+    }
+  });
+
   it("refuses a credential-shaped human text", () => {
     const sentinel = `sk-${"a".repeat(20)}`;
 

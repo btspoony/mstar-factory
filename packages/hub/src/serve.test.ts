@@ -23,6 +23,7 @@ import { EVENT_TEXT, OUTCOME_SEALED, type ForemanEpisodeService } from "./forema
 import { startServer, type ServerHandle } from "./server.js";
 import { createSigninService, type SigninRuntime, type SigninService } from "./signin.js";
 import {
+  residentAlarm,
   serveMain,
   startListener,
   stop,
@@ -1448,6 +1449,19 @@ describe("hub sign-in hand-off", () => {
     } finally {
       cleanup();
     }
+  });
+});
+
+describe("resident alarm line", () => {
+  it("redacts the reason before it reaches the log", () => {
+    const error = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    const sentinel = `sk-${"a".repeat(24)}`;
+
+    residentAlarm(`restart recovery failed: open /managed/home/${sentinel}/hub.db`);
+
+    const line = String(error.mock.calls[0]?.[0]);
+    expect(line).toContain("hub: foreman resident alarm: restart recovery failed:");
+    expect(line).not.toContain(sentinel);
   });
 });
 

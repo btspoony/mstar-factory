@@ -762,6 +762,36 @@ describe("foreman episode service", () => {
     for (const args of calls) for (const arg of args) expect(JSON.stringify(arg) ?? "").not.toContain(token);
   });
 
+  it("redacts a subscriber failure's detail before it reaches the log", async () => {
+    const db = open(await newDir());
+    const sentinel = `sk-${"c".repeat(32)}`;
+    const calls: unknown[][] = [];
+    const capture = (...args: unknown[]): void => {
+      calls.push(args);
+    };
+    const original = console.error;
+    console.error = capture;
+    try {
+      const { runner } = recorder();
+      const episodes = createForemanEpisodeService({
+        db,
+        runner,
+        headlessArgs: HEADLESS_ARGS,
+        now: () => NOW,
+        emit: () => {
+          throw new Error(`open /managed/home/${sentinel}/hub.db`);
+        },
+      });
+      expect(await episodes.wake(input())).toEqual({ status: "sealed" });
+    } finally {
+      console.error = original;
+    }
+
+    const lines = calls.map((args) => args.map(String).join(" "));
+    expect(lines.some((line) => line.includes("hub: foreman episode subscriber threw:"))).toBe(true);
+    expect(lines.join("\n")).not.toContain(sentinel);
+  });
+
   it("the headless path holds the lease only while its child lives", async () => {
     const db = open(await newDir());
     const lease = createChildLease();
