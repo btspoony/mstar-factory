@@ -119,6 +119,7 @@ export function conversationView(
         return { ...previous, connection: previous.hasLoaded ? "stale" : "unavailable" };
       }
       const snapshot = event.outcome.snapshot;
+      const lastOutcome = settledOutcome(previous, snapshot);
       return {
         ...previous,
         factoryName: snapshot.factoryName,
@@ -126,7 +127,12 @@ export function conversationView(
         turn: snapshot.turn,
         connection: "ready",
         // History never identifies this send: only its settlement or its own retry may clear it.
-        lastOutcome: settledOutcome(previous, snapshot),
+        lastOutcome,
+        // A success this read records is new, so an edit made before it cannot keep it dismissed.
+        dismissedSuccess:
+          lastOutcome?.kind === "success" && previous.lastOutcome?.kind !== "success"
+            ? false
+            : previous.dismissedSuccess,
         hasLoaded: true,
       };
     }

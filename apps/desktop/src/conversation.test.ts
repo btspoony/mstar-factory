@@ -190,6 +190,26 @@ describe("conversationView", () => {
     expect(conversationState(reread)).toBe("idle");
   });
 
+  it("a draft edit before the reply cannot dismiss the success that reply records", () => {
+    const answered = snapshot([human(3), foreman(4)]);
+    const view = drive([
+      read(snapshot()),
+      started(TURN),
+      lost(),
+      edited,
+      read(snapshot([human(3)], { inFlight: true, humanSequence: 3 })),
+      read(answered),
+      started(TURN),
+      settled({ status: "duplicate", humanSequence: 3 }),
+    ]);
+    expect(view.candidate).toBeNull();
+    expect(view.lastOutcome).toEqual({ kind: "success", sequence: 3 });
+    expect(conversationState(view)).toBe("success");
+    const reread = conversationView(view, read(answered, view.admissionGeneration));
+    expect(reread.lastOutcome).toEqual({ kind: "success", sequence: 3 });
+    expect(conversationState(reread)).toBe("success");
+  });
+
   it("a duplicate derives the success from an already observed reply", () => {
     const view = drive([
       read(snapshot([human(3), foreman(4)])),
