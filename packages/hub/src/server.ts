@@ -75,6 +75,11 @@ export interface HubDeps {
    * acknowledgement routes then answer `ALARMS_UNAVAILABLE` instead of inventing state.
    */
   readonly alarms?: AlarmAccess;
+  /**
+   * The Hub startup `MSTAR_OPERATOR_ID`, already validated. Absent when missing or invalid, which
+   * refuses acknowledgement; it is never read from a request or forwarded to dsh/MCP/model.
+   */
+  readonly operatorId?: string;
 }
 
 /**
@@ -88,7 +93,7 @@ export interface AlarmAccess {
   ): Result<AlarmPage>;
   acknowledge(
     factoryId: FactoryId,
-    input: { readonly alarmId: string; readonly actor: string },
+    input: { readonly alarmId: string; readonly operatorId: string },
   ): Result<AlarmProjection>;
 }
 
@@ -702,11 +707,21 @@ async function handle(
     }
     const alarms = deps.alarms;
     if (alarms === undefined) return reject(res, 503, "ALARMS_UNAVAILABLE", "no factory alarm carrier");
+    // The audit identity is Hub startup configuration; a missing/invalid value has no fallback.
+    const operatorId = deps.operatorId;
+    if (operatorId === undefined) {
+      return reject(res, 503, "OPERATOR_UNAVAILABLE", "no validated operator identity");
+    }
     const body = await readJson(req);
     if (!body.ok) return fail(res, body.error);
-    const actor: unknown = body.value["actor"];
-    if (typeof actor !== "string") return reject(res, 400, "BAD_REQUEST", "actor must be a string");
-    const acknowledged = alarms.acknowledge(factory.id, { alarmId: segments[3] as string, actor });
+    // The request carries no actor and no other field: any supplied value is a forged identity.
+    if (Object.keys(body.value).length > 0) {
+      return reject(res, 400, "BAD_REQUEST", "the acknowledgement request accepts no fields");
+    }
+    const acknowledged = alarms.acknowledge(factory.id, {
+      alarmId: segments[3] as string,
+      operatorId,
+    });
     if (!acknowledged.ok) return fail(res, acknowledged.error);
     json(res, 200, { alarm: acknowledged.value });
     return;

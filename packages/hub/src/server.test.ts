@@ -10,6 +10,7 @@ import { promisify } from "node:util";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { WebSocket } from "ws";
 import {
+  ALARM_MESSAGES,
   appendArchiveEntry,
   appendEpisodeTransition,
   cellId,
@@ -2914,8 +2915,9 @@ describe("hub alarm routes", () => {
       factoryId: factory,
       type: "ESCALATE_ALARM",
       code: "HUMAN_ACTION_REQUIRED",
+      reasonCode: "ACTION_REQUIRED",
+      message: ALARM_MESSAGES.ACTION_REQUIRED,
       state: "open",
-      summary: "Human action requested",
       occurrenceId: "intent-1",
       intentId: "intent-1",
       createdAt: AT,
@@ -3029,36 +3031,32 @@ describe("hub alarm routes", () => {
     expect(anErrorBody(unavailable.body).code).toBe("ALARMS_UNAVAILABLE");
   });
 
-  it("acknowledges with the requested actor and maps a missing alarm to 404", async () => {
-    const calls: { readonly alarmId: string; readonly actor: string }[] = [];
+  it("acknowledges with the startup operator id, refuses a body actor, and maps a missing alarm", async () => {
+    const calls: { readonly alarmId: string; readonly operatorId: string }[] = [];
     let alarm: AlarmProjection | undefined;
     const access: AlarmAccess = {
       list: () => ok({ alarms: [], next: null }),
       acknowledge: (_factoryIdValue, input) => {
         calls.push(input);
         if (alarm === undefined) return err("NOT_FOUND", "No alarm with that id", { alarmId: input.alarmId });
-        return ok({ ...alarm, state: "acknowledged", acknowledgedAt: AT, acknowledgedBy: input.actor });
+        return ok({ ...alarm, state: "acknowledged", acknowledgedAt: AT, acknowledgedBy: input.operatorId });
       },
     };
-    const { base } = await startHub(0, undefined, { alarms: access });
+    const { base } = await startHub(0, undefined, { alarms: access, operatorId: "operator-a" });
     const factory = await createFactory(base);
 
-    const missing = await send(base, "POST", `/factories/${factory.id}/alarms/not-there/acknowledge`, {
-      actor: "operator-a",
-    });
+    const missing = await send(base, "POST", `/factories/${factory.id}/alarms/not-there/acknowledge`, {});
     expect(missing.status).toBe(404);
 
-    const noActor = await send(base, "POST", `/factories/${factory.id}/alarms/alarm-1/acknowledge`, {});
-    const wrongActor = await send(base, "POST", `/factories/${factory.id}/alarms/alarm-1/acknowledge`, {
-      actor: 7,
+    // The request body names no identity: a supplied actor is refused before the access is called.
+    const forged = await send(base, "POST", `/factories/${factory.id}/alarms/alarm-1/acknowledge`, {
+      actor: "operator-b",
     });
-    expect(noActor.status).toBe(400);
-    expect(wrongActor.status).toBe(400);
+    expect(forged.status).toBe(400);
+    expect(anErrorBody(forged.body).code).toBe("BAD_REQUEST");
 
     alarm = projection(factory.id, "alarm-1");
-    const acknowledged = await send(base, "POST", `/factories/${factory.id}/alarms/alarm-1/acknowledge`, {
-      actor: "operator-a",
-    });
+    const acknowledged = await send(base, "POST", `/factories/${factory.id}/alarms/alarm-1/acknowledge`, {});
     expect(acknowledged.status).toBe(200);
     expect(record(acknowledged.body)["alarm"]).toEqual({
       ...alarm,
@@ -3067,8 +3065,27 @@ describe("hub alarm routes", () => {
       acknowledgedBy: "operator-a",
     });
     expect(calls).toEqual([
-      { alarmId: "not-there", actor: "operator-a" },
-      { alarmId: "alarm-1", actor: "operator-a" },
+      { alarmId: "not-there", operatorId: "operator-a" },
+      { alarmId: "alarm-1", operatorId: "operator-a" },
     ]);
+  });
+
+  it("refuses acknowledgement when the hub has no validated operator identity", async () => {
+    const calls: string[] = [];
+    const access: AlarmAccess = {
+      list: () => ok({ alarms: [], next: null }),
+      acknowledge: () => {
+        calls.push("acknowledge");
+        return err("NOT_FOUND", "No alarm with that id", {});
+      },
+    };
+    const { base } = await startHub(0, undefined, { alarms: access });
+    const factory = await createFactory(base);
+
+    const refused = await send(base, "POST", `/factories/${factory.id}/alarms/alarm-1/acknowledge`, {});
+
+    expect(refused.status).toBe(503);
+    expect(anErrorBody(refused.body).code).toBe("OPERATOR_UNAVAILABLE");
+    expect(calls).toEqual([]);
   });
 });
