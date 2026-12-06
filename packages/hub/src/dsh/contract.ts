@@ -375,6 +375,16 @@ const mcpResourcesClosed: Rule = {
   },
 };
 
+/** The manager is not the readiness gate and must not be enabled on the launched SDK overlay. */
+const mcpManagerClosed: Rule = {
+  name: "mcp-manager-closed",
+  check: (tree) => {
+    const row = rowsOf(tree).find((candidate) => candidate.id === "mcp-manager");
+    if (row === undefined) return [{ row: "mcp-manager", message: "mcp-manager row is absent" }];
+    return row.disabled ? [] : [{ row: "mcp-manager", message: "mcp-manager row is enabled" }];
+  },
+};
+
 /** Exactly one model-visible MCP server: any other enabled `mcp-*` row would add a second roster. */
 const noOtherMcpRows: Rule = {
   name: "no-other-mcp-rows",
@@ -403,6 +413,29 @@ const sdkStartupWaitZero: Rule = {
       : [{ row: row.id, message: `startupWaitMs is ${String(config?.["startupWaitMs"])}, expected 0` }];
   },
 };
+
+/**
+ * The carrier/closure rules an overlay file alone can decide. The launched YAML is validated with
+ * these same rules (not a weaker copy), so a parseable overlay cannot silently shrink the roster.
+ */
+const CARRIER_OVERLAY_RULES: readonly Rule[] = [factoryCarrierRow, mcpResourcesClosed, noOtherMcpRows];
+const SDK_CARRIER_OVERLAY_RULES: readonly Rule[] = [
+  ...CARRIER_OVERLAY_RULES,
+  sdkStartupWaitZero,
+  mcpManagerClosed,
+];
+
+/** Applies the complete carrier/closure contract to the rows an overlay actually carries. */
+export function checkCarrierOverlay(profile: "headless" | "sdk", tree: NormalizedTree): RuleViolation[] {
+  return checkContract(
+    {
+      id: profile,
+      patch: PROFILE_PATCHES[profile],
+      rules: profile === "sdk" ? SDK_CARRIER_OVERLAY_RULES : CARRIER_OVERLAY_RULES,
+    },
+    tree,
+  );
+}
 
 const FOREMAN_RULES: readonly Rule[] = [
   l3ToolRows,

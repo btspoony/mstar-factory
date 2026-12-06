@@ -23,7 +23,7 @@ import {
 } from "@mstar-factory/node";
 import { createBus, type Bus } from "./bus.ts";
 import { oneLine, violationLine } from "./dsh/cli.ts";
-import { checkContract, contractsFor, FACTORY_CARRIER_PACKAGE } from "./dsh/contract.ts";
+import { checkCarrierOverlay, checkContract, contractsFor } from "./dsh/contract.ts";
 import { assertDsh, redactReport, type DshTarget, type GuardReport, type GuardViolation } from "./dsh/guard.ts";
 import { ensureInstalled, type InstallResult } from "./dsh/installer.ts";
 import { ManagedHomeError, openManagedHome, resolveManagedHome, type ManagedHome } from "./dsh/managed-home.ts";
@@ -327,30 +327,8 @@ function profileOverlayValid(path: string | null, profile: "headless" | "sdk"): 
     if (Array.isArray(insert)) rows.push(...insert);
     else rows.push(entry);
   }
-  const rowOf = (id: string): NormalizedValue | undefined =>
-    rows.find((row) => isMapping(row) && row["id"] === id);
-  const factory = rowOf("mcp-factory");
-  const config = isMapping(factory) ? factory["config"] : undefined;
-  if (
-    !isMapping(factory) ||
-    factory["name"] !== FACTORY_CARRIER_PACKAGE ||
-    !isMapping(config) ||
-    config["transport"] !== "stdio" ||
-    config["serverName"] !== "factory" ||
-    config["failOnStartupError"] !== true ||
-    !isMapping(config["reconnect"]) ||
-    config["reconnect"]["enabled"] !== false
-  ) {
-    return false;
-  }
-  const resources = rowOf("mcp-resources");
-  if (!isMapping(resources) || resources["disabled"] !== true) return false;
-  if (profile === "sdk") {
-    const server = rowOf("sdk-jsonrpc-server");
-    const serverConfig = isMapping(server) ? server["config"] : undefined;
-    if (!isMapping(serverConfig) || serverConfig["startupWaitMs"] !== 0) return false;
-  }
-  return true;
+  // The same carrier/closure contract the full profile is held to decides the overlay's own rows.
+  return checkCarrierOverlay(profile, rows).length === 0;
 }
 
 function productionEpisodes(

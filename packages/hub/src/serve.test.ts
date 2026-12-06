@@ -1750,6 +1750,94 @@ describe("hub episode wiring", () => {
     },
   );
 
+  it("refuses parseable overlays that break the carrier contract", async () => {
+    const headless = PROFILE_PATCHES.headless;
+    const sdk = PROFILE_PATCHES.sdk;
+    if (headless === null || sdk === null) throw new Error("the tracked profiles are missing");
+    const headlessText = readFileSync(headless, "utf8");
+    const sdkText = readFileSync(sdk, "utf8");
+    const cases = [
+      {
+        profile: "headless" as const,
+        name: "missing args",
+        text: headlessText.replace(
+          "        args:\n          - !!js process.env.MSTAR_FACTORY_MCP_ENTRY\n",
+          "",
+        ),
+      },
+      {
+        profile: "headless" as const,
+        name: "disabled carrier row",
+        text: headlessText.replace(
+          "    - id: mcp-factory\n",
+          "    - id: mcp-factory\n      disabled: true\n",
+        ),
+      },
+      {
+        profile: "headless" as const,
+        name: "extra enabled MCP row",
+        text: `${headlessText}\n- id: mcp-extra\n  name: '@deepseek-ai/dsh-mcp-extra'\n`,
+      },
+      {
+        profile: "sdk" as const,
+        name: "enabled manager",
+        text: sdkText.replace("- id: mcp-manager\n  disabled: true", "- id: mcp-manager\n  disabled: false"),
+      },
+      {
+        profile: "sdk" as const,
+        name: "wrong startup wait",
+        text: sdkText.replace("startupWaitMs: 0", "startupWaitMs: 5000"),
+      },
+    ];
+    for (const item of cases) {
+      const source = item.profile === "headless" ? headlessText : sdkText;
+      expect(item.text, item.name).not.toBe(source);
+    }
+
+    for (const item of cases) {
+      const handedOver = await managedRuntime();
+      const state = stateDir();
+      const broken = join(state, `broken-${item.profile}-${item.name.replaceAll(" ", "-")}.yml`);
+      writeFileSync(broken, item.text);
+      const profiles =
+        item.profile === "headless"
+          ? { headless: broken, sdk }
+          : { headless, sdk: broken };
+      const hub = await startListener(
+        { dir: state },
+        0,
+        trackingSeams({ runtime: handedOver, createSignin: () => stubSignin(), profiles }),
+      );
+      try {
+        const factory = factoryId("factory-1");
+        if (item.profile === "headless") {
+          const wake = await hub.episodes!.wake!({
+            factoryId: factory,
+            cellId: cellId("cell-1"),
+            event: "cell.ready",
+          });
+          expect(wake, item.name).toEqual({ status: "refused", reason: "carrier-unavailable" });
+        } else {
+          const turn = await hub.episodes!.turn!({ factoryId: factory, turnId: "turn-1", text: "hello" });
+          expect(turn, item.name).toEqual({ status: "refused", reason: "carrier-unavailable" });
+        }
+        const count = (table: string): number => {
+          const row = hub.db.connection
+            .prepare(`SELECT COUNT(*) AS count FROM ${table} WHERE factory_id = ?`)
+            .get(factory) as unknown as { readonly count: number };
+          return row.count;
+        };
+        expect(count("foreman_wake_claims"), item.name).toBe(0);
+        expect(count("foreman_turn_claims"), item.name).toBe(0);
+        expect(count("foreman_archive"), item.name).toBe(0);
+        expect(count("foreman_episode_transitions"), item.name).toBe(0);
+        expect(existsSync(join(state, "factories", factory, "notepad.sqlite")), item.name).toBe(false);
+      } finally {
+        await stop(hub.server, hub.db);
+      }
+    }
+  });
+
   it("passes the episode service to the server when a runtime is handed over", async () => {
     const handedOver = await managedRuntime();
     let received: ForemanEpisodeService | undefined;
