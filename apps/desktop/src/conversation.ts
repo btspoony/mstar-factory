@@ -534,13 +534,21 @@ export function installOwnerScrollAcknowledgement(deps: OwnerScrollDeps): OwnerS
   };
   const scroll = (event: Event): void => {
     if (!event.isTrusted || intent === null || !deps.panelOpen()) return;
-    // Spent whether or not it qualifies: a scroll that moved nothing, went the wrong way or
-    // arrived too late cannot leave the gesture armed for the next layout scroll.
+    // One gesture can arrive as several scroll events. Only a scroll that moved nothing, went
+    // the wrong way or arrived too late spends it; intermediate movement retains it for the
+    // event that finally reaches the bottom.
     const { at, from, dir } = intent;
-    intent = null;
     const moved = deps.surface.scrollTop - from;
-    if (moved === 0 || (dir !== 0 && Math.sign(moved) !== dir)) return;
-    if (Date.now() - at > OWNER_INTENT_WINDOW_MS || !deps.atBottom()) return;
+    const stale = Date.now() - at > OWNER_INTENT_WINDOW_MS;
+    if (moved === 0 || (dir !== 0 && Math.sign(moved) !== dir) || stale) {
+      intent = null;
+      return;
+    }
+    if (!deps.atBottom()) {
+      intent = { at, from: deps.surface.scrollTop, dir };
+      return;
+    }
+    intent = null;
     deps.acknowledge();
   };
   deps.surface.addEventListener("wheel", wheel);

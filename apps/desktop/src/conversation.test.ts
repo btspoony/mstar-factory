@@ -1157,6 +1157,22 @@ describe("owner scroll acknowledgement at the installed listener", () => {
     expect(page.acknowledge).not.toHaveBeenCalled();
   });
 
+  it("one owner gesture keeps its intent across intermediate scroll events until the bottom", () => {
+    const page = harness();
+    page.away();
+    page.keys("keydown", { isTrusted: true, key: "End", target: div });
+    page.setTop(450);
+    page.emit("scroll", { isTrusted: true });
+    expect(page.acknowledge).not.toHaveBeenCalled();
+    page.setTop(480);
+    page.emit("scroll", { isTrusted: true });
+    expect(page.acknowledge).not.toHaveBeenCalled();
+    page.setTop(500);
+    page.back();
+    page.emit("scroll", { isTrusted: true });
+    expect(page.acknowledge).toHaveBeenCalledTimes(1);
+  });
+
   it("a layout scroll after an acknowledgement cannot acknowledge again", () => {
     const page = harness();
     page.emit("wheel", { isTrusted: true, target: div });
