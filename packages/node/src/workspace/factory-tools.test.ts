@@ -10,6 +10,7 @@ import {
   ALARM_MESSAGES,
   listAlarms,
   recordAlarm,
+  recordRecoveryMarker,
   type AlarmProjection,
 } from "./alarm-log.js";
 import { openFactoryNotepad, type FactoryNotepadOwner } from "./factory-notepad.js";
@@ -684,4 +685,147 @@ describe("claim lease timing", () => {
     expect(claim.claim_token).toBe(recorded.value.claimToken);
     expect(claim.claim_expires_at).toBe(0);
   });
+
+  it("caps a first-read-miss insert at the remaining deadline", () => {
+    const owner = open();
+    // Both first deliveries read before the competing insert exists; this one is left ~200 ms.
+    const blocker = new DatabaseSync(owner.db.path);
+    blocker.exec("BEGIN IMMEDIATE");
+    const started = Date.now();
+    let virtual = 0;
+    const clock: EscalationClock = {
+      now: () => (virtual += 4_800),
+      sleep: () => {
+        throw new Error("a first-read miss must not poll");
+      },
+    };
+    try {
+      const duplicate = escalateToHuman(
+        owner,
+        { requestId: "req-first-read-miss", reasonCode: "BLOCKED" },
+        clock,
+      );
+      expect(duplicate.status).toBe("failed");
+      expect(duplicate.code).toBeNull();
+      expect(Date.now() - started).toBeLessThan(2_000);
+    } finally {
+      blocker.exec("ROLLBACK");
+      blocker.close();
+    }
+
+    // The capped acquisition refused: no intent row and no effect were written after the deadline.
+    expect(rowCount(owner, "factory_intent_log")).toBe(0);
+    expect(alarms(owner)).toEqual([]);
+  });
+
+  it("caps its last poll at the deadline and fails a settlement observed after it", () => {
+    const owner = open();
+    const recorded = recordIntent(owner.db, {
+      cellId: null,
+      intentType: "tool_call",
+      resourceRef: "escalate_to_human:BLOCKED",
+      idempotencyKey: "escalate_to_human:req-late-settlement",
+    });
+    if (!recorded.ok || recorded.value.outcome !== "recorded") {
+      throw new Error("the winner's pending intent was not recorded");
+    }
+    const { intent, claimToken } = recorded.value;
+    // The winner's action alarm is durable; only its terminal commit is still outstanding.
+    const action = recordAlarm(owner.db, {
+      factoryId: owner.factoryId,
+      source: { code: "HUMAN_ACTION_REQUIRED", intentId: intent.intentId, reasonCode: "BLOCKED" },
+      claim: { intentId: intent.intentId, claimToken, resourceRef: "escalate_to_human:BLOCKED" },
+    });
+    expect(action.ok).toBe(true);
+
+    const start = Date.now();
+    let time = start;
+    let reads = 0;
+    const slept: number[] = [];
+    let committed = false;
+    const clock: EscalationClock = {
+      // The duplicate's budget read is followed by 4 990 ms of work before it settles.
+      now: () => {
+        if (reads++ === 1) time = start + 4_990;
+        return time;
+      },
+      sleep: (ms) => {
+        slept.push(ms);
+        time += ms;
+        // The winner commits exactly as the duplicate's wait reaches its deadline.
+        committed = markIntentCommitted(owner.db, intent.intentId, claimToken).ok;
+      },
+    };
+    const duplicate = escalateToHuman(
+      owner,
+      { requestId: "req-late-settlement", reasonCode: "BLOCKED" },
+      clock,
+    );
+
+    expect(slept).toEqual([10]);
+    expect(committed).toBe(true);
+    expect(duplicate.status).toBe("failed");
+    expect(duplicate.code).toBeNull();
+    expect(duplicate.alarm).toBeNull();
+    expect(intentStates(owner)).toEqual(["committed"]);
+  });
+
+  it("writes no takeover or marker when its lock is acquired past the deadline", () => {
+    const owner = open();
+    const recorded = recordIntent(owner.db, {
+      cellId: null,
+      intentType: "tool_call",
+      resourceRef: "escalate_to_human:BLOCKED",
+      idempotencyKey: "escalate_to_human:req-under-lock-expiry",
+    });
+    if (!recorded.ok || recorded.value.outcome !== "recorded") {
+      throw new Error("the lapsed intent was not recorded");
+    }
+    const { intent, claimToken } = recorded.value;
+    owner.db.connection
+      .prepare("UPDATE factory_intent_log SET claim_expires_at = 0 WHERE intent_id = ?")
+      .run(intent.intentId);
+
+    // The lock is free and acquired at once, but the deadline passed: the fresh under-lock check
+    // must roll back with no takeover, no marker, and no recovery token.
+    const recovered = recordRecoveryMarker(owner.db, {
+      factoryId: owner.factoryId,
+      intentId: intent.intentId,
+      deadlineMs: Date.now() - 1,
+    });
+    expect(recovered.ok).toBe(true);
+    if (!recovered.ok) return;
+    expect(recovered.value.outcome).toBe("expired");
+
+    const claim = owner.db.connection
+      .prepare("SELECT claim_token, claim_expires_at FROM factory_intent_log WHERE intent_id = ?")
+      .get(intent.intentId) as unknown as {
+      readonly claim_token: string | null;
+      readonly claim_expires_at: number | null;
+    };
+    expect(claim.claim_token).toBe(claimToken);
+    expect(claim.claim_expires_at).toBe(0);
+    expect(alarms(owner)).toEqual([]);
+  });
+
+  it("keeps startup recovery's writer wait at the 5 s bound", () => {
+    const owner = open();
+    const crashed = unconfirmedCommit(owner, "req-startup-orphan");
+    expect(crashed.status).toBe("reconciliation_required");
+
+    // The recovery window is ~30.5 s, but one SQLite write may wait only the configured 5 s.
+    const blocker = new DatabaseSync(owner.db.path);
+    blocker.exec("BEGIN IMMEDIATE");
+    const started = Date.now();
+    try {
+      const result = reconcilePendingEscalations(owner);
+      expect(result.ok).toBe(false);
+      if (result.ok) throw new Error("a held writer must not consume the whole recovery window");
+      expect(result.error.code).toBe("FACTORY_NOTEPAD_UNAVAILABLE");
+    } finally {
+      blocker.exec("ROLLBACK");
+      blocker.close();
+    }
+    expect(Date.now() - started).toBeLessThan(10_000);
+  }, 20_000);
 });

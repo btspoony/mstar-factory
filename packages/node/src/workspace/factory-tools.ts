@@ -3,13 +3,14 @@ import {
   CALLER_REASON_CODES,
   findAlarm,
   recordAlarm,
+  recordRecoveryMarker,
   type AlarmProjection,
   type CallerReasonCode,
+  type RecoveryMarkerOutcome,
 } from "./alarm-log.ts";
 import type { FactoryNotepadOwner } from "./factory-notepad.ts";
 import {
   INTENT_CLAIM_TTL_MS,
-  claimPendingIntent,
   listPendingIntents,
   markIntentCommitted,
   probePendingIntent,
@@ -18,7 +19,6 @@ import {
   releasePendingIntentClaim,
   withBusyTimeout,
   type FactoryNotepadDb,
-  type IntentClaim,
   type IntentProbe,
   type IntentRecord,
 } from "./intent-log.ts";
@@ -217,23 +217,6 @@ function readAlarm(
   }
 }
 
-/** The deduplicated reconciliation marker; `null` when no durable marker could be returned. */
-function writeMarker(
-  db: FactoryNotepadDb,
-  factoryId: FactoryId,
-  intentId: string,
-): AlarmProjection | null {
-  try {
-    const written = recordAlarm(db, {
-      factoryId,
-      source: { code: "PENDING_TOOL_CALL", intentId },
-    });
-    return written.ok ? written.value.alarm : null;
-  } catch {
-    return null;
-  }
-}
-
 const SLEEP_BUFFER = new Int32Array(new SharedArrayBuffer(4));
 
 /** The core is synchronous (`node:sqlite`); this is how a caller waits on another process. */
@@ -259,8 +242,9 @@ type PendingOutcome =
  * Second-caller settlement for a pending intent under this operation's identity. A live claim
  * belongs to the winning process: a read-only probe waits up to the caller's deadline and reports
  * that process's original alarm, so a concurrent duplicate never takes a writer lock and never
- * marks a live escalation as abandoned. Only a lapsed claim is taken over, and the takeover's lock
- * wait is capped by the remaining budget so the deadline cannot be overrun.
+ * marks a live escalation as abandoned. Only a lapsed claim is taken over, and the takeover and
+ * its marker share one transaction whose lock wait and under-lock check stay inside the remaining
+ * budget. No settlement is interpreted once the deadline has passed.
  */
 function settlePendingEscalation(
   db: FactoryNotepadDb,
@@ -270,6 +254,11 @@ function settlePendingEscalation(
   clock: EscalationClock,
 ): PendingOutcome {
   for (;;) {
+    // Checked before the read and before any write: a winner that settles after this caller's
+    // deadline never turns its controlled failure into a late duplicate.
+    const now = clock.now();
+    if (now >= deadline) return { kind: "unconfirmed" };
+
     // A read-only probe: no writer lock, so a contended writer cannot consume this budget here.
     let probe: Result<IntentProbe>;
     try {
@@ -286,44 +275,29 @@ function settlePendingEscalation(
       return alarm === null ? { kind: "unconfirmed" } : { kind: "duplicate", alarm };
     }
 
-    const now = clock.now();
     if (claimExpiresAt !== null && claimExpiresAt > now) {
-      // A live owner holds the claim; wait without any writer lock, never fence it.
-      if (now >= deadline) return { kind: "unconfirmed" };
-      clock.sleep(SETTLE_POLL_MS);
+      // A live owner holds the claim; wait read-only, never past this caller's deadline.
+      clock.sleep(Math.min(SETTLE_POLL_MS, deadline - now));
       continue;
     }
 
-    // Only an absent or lapsed claim may be taken over, and only inside the remaining budget.
-    const remaining = deadline - now;
-    if (remaining <= 0) return { kind: "unconfirmed" };
-    let claim: Result<IntentClaim>;
+    // The takeover and its marker are one transaction: the lock wait is capped by the remaining
+    // budget, and the transaction re-checks the deadline under the lock before writing anything.
+    let recovered: Result<RecoveryMarkerOutcome>;
     try {
-      claim = withBusyTimeout(db, remaining, () =>
-        claimPendingIntent(db, intentId, { nowMs: now }),
+      recovered = withBusyTimeout(db, deadline - now, () =>
+        recordRecoveryMarker(db, { factoryId, intentId, deadlineMs: deadline }),
       );
     } catch {
       // SQLITE_BUSY after the bounded wait is a controlled failure, not a marker.
       return { kind: "unconfirmed" };
     }
-    if (!claim.ok || claim.value.outcome !== "claimed") continue;
-    const { claimToken } = claim.value;
-
-    if (clock.now() >= deadline) {
-      // The lock wait spent the budget: leave neither a marker nor a recovery claim behind.
-      withBusyTimeout(db, 0, () => releaseClaim(db, intentId, claimToken));
-      return { kind: "unconfirmed" };
+    if (!recovered.ok) return { kind: "unconfirmed" };
+    if (recovered.value.outcome === "marker") {
+      return { kind: "marker", marker: recovered.value.alarm };
     }
-    const marker = withBusyTimeout(db, deadline - clock.now(), () =>
-      writeMarker(db, factoryId, intentId),
-    );
-    if (marker === null) {
-      withBusyTimeout(db, 0, () => releaseClaim(db, intentId, claimToken));
-      return { kind: "unconfirmed" };
-    }
-    // The marker is durable; a release that cannot run at once is covered by the claim expiry.
-    withBusyTimeout(db, 0, () => releaseClaim(db, intentId, claimToken));
-    return { kind: "marker", marker };
+    if (recovered.value.outcome === "expired") return { kind: "unconfirmed" };
+    // A live claim appeared, or another writer settled the row: the next probe decides.
   }
 }
 
@@ -406,11 +380,14 @@ function execute(
     }
     return existingIntent(db, factoryId, input.requestId, existing, clock, duplicateDeadline);
   }
+  // The first same-key insert is a contended writer too, so its lock wait is charged to the same
+  // duplicate budget: a caller that misses the read must not start another full busy timeout.
   const recorded = recordIntent(db, {
     cellId: null,
     intentType: "tool_call",
     resourceRef,
     idempotencyKey,
+    busyTimeoutMs: duplicateDeadline - clock.now(),
   });
   if (!recorded.ok) {
     return recorded.error.code === "INTENT_IDEMPOTENCY_CONFLICT"

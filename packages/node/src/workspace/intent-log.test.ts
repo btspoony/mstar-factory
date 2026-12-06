@@ -15,6 +15,7 @@ import {
   openFactoryNotepadDb,
   recordIntent,
   releasePendingIntentClaim,
+  withBusyTimeout,
   type FactoryNotepadDb,
   type IntentType,
 } from "./intent-log.js";
@@ -391,6 +392,25 @@ describe("openFactoryNotepadDb setup failure", () => {
     expect(() => openFactoryNotepadDb(dir)).toThrow(/no such column: state/);
     // A leaked connection would keep its WAL sidecars; a closed one removes them.
     expect((await readdir(dir)).sort()).toEqual(["notepad.sqlite"]);
+  });
+});
+
+describe("writer lock budget", () => {
+  it("never raises SQLite's per-write timeout above the configured 5 s", async () => {
+    const db = open(await newFactoryDir());
+    const read = (): unknown => {
+      const row = db.connection.prepare("PRAGMA busy_timeout").get() as unknown as {
+        readonly timeout: number;
+      };
+      return row.timeout;
+    };
+
+    // Startup recovery passes its ~30.5 s window; one write may still wait only the 5 s bound.
+    expect(withBusyTimeout(db, 30_500, read)).toBe(5_000);
+    expect(read()).toBe(5_000);
+    // A tighter remaining budget is honored, and the configured value is restored afterwards.
+    expect(withBusyTimeout(db, 120, read)).toBe(120);
+    expect(read()).toBe(5_000);
   });
 });
 

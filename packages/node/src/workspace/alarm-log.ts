@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { err, ok, type FactoryId, type Result } from "../domain/index.ts";
-import type { FactoryNotepadDb } from "./intent-log.ts";
+import { INTENT_CLAIM_TTL_MS, type FactoryNotepadDb } from "./intent-log.ts";
 
 export type AlarmType = "ESCALATE_ALARM";
 
@@ -442,6 +442,123 @@ export function recordAlarm(
       );
     db.connection.exec("COMMIT");
     return ok({ outcome: "recorded", alarm });
+  } catch (cause) {
+    if (db.connection.isTransaction) db.connection.exec("ROLLBACK");
+    throw cause;
+  }
+}
+
+/** What one recovery attempt wrote, or why it wrote nothing. */
+export type RecoveryMarkerOutcome =
+  | { readonly outcome: "marker"; readonly alarm: AlarmProjection }
+  | { readonly outcome: "live" }
+  | { readonly outcome: "settled" }
+  | { readonly outcome: "expired" };
+
+/**
+ * Takes over a pending intent whose claim is absent or lapsed and writes its `PENDING_TOOL_CALL`
+ * marker in one transaction. The deadline is re-read under the lock: a wait that spent the caller's
+ * budget rolls back with no takeover, no marker, and no recovery token left behind.
+ */
+export function recordRecoveryMarker(
+  db: FactoryNotepadDb,
+  input: {
+    readonly factoryId: FactoryId;
+    readonly intentId: string;
+    readonly deadlineMs: number;
+  },
+): Result<RecoveryMarkerOutcome> {
+  db.connection.exec("BEGIN IMMEDIATE");
+  try {
+    const now = Date.now();
+    if (now >= input.deadlineMs) {
+      db.connection.exec("ROLLBACK");
+      return ok({ outcome: "expired" });
+    }
+
+    const owner = db.connection
+      .prepare(`SELECT state, claim_expires_at FROM factory_intent_log WHERE intent_id = ?`)
+      .get(input.intentId) as unknown as
+      | { readonly state: string; readonly claim_expires_at: number | null }
+      | undefined;
+    if (owner === undefined) {
+      db.connection.exec("ROLLBACK");
+      return err("NOT_FOUND", "No intent with that id", { intentId: input.intentId });
+    }
+    if (owner.state !== "pending") {
+      db.connection.exec("ROLLBACK");
+      return ok({ outcome: "settled" });
+    }
+    if (owner.claim_expires_at !== null && owner.claim_expires_at > now) {
+      db.connection.exec("ROLLBACK");
+      return ok({ outcome: "live" });
+    }
+
+    // The conditional update is the takeover fence: only an absent or lapsed claim is replaced.
+    const claimToken = randomUUID();
+    const taken = db.connection
+      .prepare(
+        `UPDATE factory_intent_log SET claim_token = ?, claim_expires_at = ?
+          WHERE intent_id = ? AND state = 'pending'
+            AND (claim_expires_at IS NULL OR claim_expires_at <= ?)`,
+      )
+      .run(claimToken, now + INTENT_CLAIM_TTL_MS, input.intentId, now);
+    if (taken.changes === 0) {
+      db.connection.exec("ROLLBACK");
+      return ok({ outcome: "live" });
+    }
+
+    const existing = findByKey(db, input.factoryId, "PENDING_TOOL_CALL", input.intentId);
+    let alarm: AlarmProjection;
+    if (existing !== undefined) {
+      if (existing.intent_id !== input.intentId) {
+        db.connection.exec("ROLLBACK");
+        return err("ALARM_IDENTITY_CONFLICT", "That pending-alarm key belongs to another intent", {
+          alarmId: existing.alarm_id,
+        });
+      }
+      alarm = toProjection(existing);
+    } else {
+      alarm = {
+        alarmId: randomUUID(),
+        factoryId: input.factoryId,
+        type: "ESCALATE_ALARM",
+        code: "PENDING_TOOL_CALL",
+        reasonCode: "RECONCILIATION_REQUIRED",
+        message: ALARM_MESSAGES.RECONCILIATION_REQUIRED,
+        state: "open",
+        occurrenceId: input.intentId,
+        intentId: input.intentId,
+        createdAt: new Date().toISOString(),
+        acknowledgedAt: null,
+        acknowledgedBy: null,
+      };
+      db.connection
+        .prepare(`INSERT INTO factory_alarm_log (${COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+        .run(
+          alarm.alarmId,
+          alarm.factoryId,
+          alarm.type,
+          alarm.code,
+          alarm.occurrenceId,
+          alarm.intentId,
+          alarm.reasonCode,
+          alarm.state,
+          alarm.createdAt,
+          alarm.acknowledgedAt,
+          alarm.acknowledgedBy,
+        );
+    }
+
+    // The recovery claim is consumed by the marker it wrote: no token outlives this transaction.
+    db.connection
+      .prepare(
+        `UPDATE factory_intent_log SET claim_token = NULL, claim_expires_at = NULL
+          WHERE intent_id = ? AND state = 'pending' AND claim_token = ?`,
+      )
+      .run(input.intentId, claimToken);
+    db.connection.exec("COMMIT");
+    return ok({ outcome: "marker", alarm });
   } catch (cause) {
     if (db.connection.isTransaction) db.connection.exec("ROLLBACK");
     throw cause;

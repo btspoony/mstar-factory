@@ -168,15 +168,17 @@ export function probePendingIntent(db: FactoryNotepadDb, intentId: string): Resu
 }
 
 /**
- * Runs one write under a caller-defined lock budget. A duplicate's remaining deadline caps how long
- * SQLite may wait for the writer lock, so a contended acquisition cannot overrun that deadline.
+ * Runs one write under the smaller of the configured per-write timeout and the caller's remaining
+ * budget. A duplicate's deadline caps how long SQLite may wait for the writer lock, while no caller
+ * (recovery included) may extend the 5 s bound a live claim is sized against.
  */
 export function withBusyTimeout<T>(
   db: FactoryNotepadDb,
   busyTimeoutMs: number,
   run: () => T,
 ): T {
-  db.connection.exec(`PRAGMA busy_timeout = ${Math.max(0, Math.floor(busyTimeoutMs))}`);
+  const wait = Math.max(0, Math.min(BUSY_TIMEOUT_MS, Math.floor(busyTimeoutMs)));
+  db.connection.exec(`PRAGMA busy_timeout = ${wait}`);
   try {
     return run();
   } finally {
@@ -197,6 +199,8 @@ export function recordIntent(
     readonly intentType: IntentType;
     readonly resourceRef: string;
     readonly idempotencyKey: string;
+    /** Caps this insertion's writer-lock wait; omitted means the configured per-write timeout. */
+    readonly busyTimeoutMs?: number;
   },
 ): Result<RecordedIntent> {
   if (input.cellId === null && input.intentType !== "tool_call") {
@@ -205,56 +209,62 @@ export function recordIntent(
     });
   }
 
-  db.connection.exec("BEGIN IMMEDIATE");
-  try {
-    const existing = findByKey(db, input.idempotencyKey);
-    if (existing !== undefined) {
-      db.connection.exec("COMMIT");
-      const intent = toRecord(existing);
-      const same =
-        intent.intentType === input.intentType &&
-        intent.cellId === input.cellId &&
-        intent.resourceRef === input.resourceRef;
-      return same
-        ? ok({ outcome: "duplicate", intent })
-        : err("INTENT_IDEMPOTENCY_CONFLICT", "That idempotency key belongs to another intent", {
-            idempotencyKey: input.idempotencyKey,
-            intentId: intent.intentId,
-          });
-    }
+  const write = (): Result<RecordedIntent> => {
+    db.connection.exec("BEGIN IMMEDIATE");
+    try {
+      const existing = findByKey(db, input.idempotencyKey);
+      if (existing !== undefined) {
+        db.connection.exec("COMMIT");
+        const intent = toRecord(existing);
+        const same =
+          intent.intentType === input.intentType &&
+          intent.cellId === input.cellId &&
+          intent.resourceRef === input.resourceRef;
+        return same
+          ? ok({ outcome: "duplicate", intent })
+          : err("INTENT_IDEMPOTENCY_CONFLICT", "That idempotency key belongs to another intent", {
+              idempotencyKey: input.idempotencyKey,
+              intentId: intent.intentId,
+            });
+      }
 
-    const intent: IntentRecord = {
-      intentId: randomUUID(),
-      cellId: input.cellId,
-      intentType: input.intentType,
-      resourceRef: input.resourceRef,
-      idempotencyKey: input.idempotencyKey,
-      state: "pending",
-      createdAt: new Date().toISOString(),
-    };
-    const claimToken = randomUUID();
-    db.connection
-      .prepare(
-        `INSERT INTO factory_intent_log (${COLUMNS}, claim_token, claim_expires_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      )
-      .run(
-        intent.intentId,
-        intent.cellId,
-        intent.intentType,
-        intent.resourceRef,
-        intent.idempotencyKey,
-        intent.state,
-        intent.createdAt,
-        claimToken,
-        Date.now() + INTENT_CLAIM_TTL_MS,
-      );
-    db.connection.exec("COMMIT");
-    return ok({ outcome: "recorded", intent, claimToken });
-  } catch (cause) {
-    if (db.connection.isTransaction) db.connection.exec("ROLLBACK");
-    throw cause;
-  }
+      const intent: IntentRecord = {
+        intentId: randomUUID(),
+        cellId: input.cellId,
+        intentType: input.intentType,
+        resourceRef: input.resourceRef,
+        idempotencyKey: input.idempotencyKey,
+        state: "pending",
+        createdAt: new Date().toISOString(),
+      };
+      const claimToken = randomUUID();
+      db.connection
+        .prepare(
+          `INSERT INTO factory_intent_log (${COLUMNS}, claim_token, claim_expires_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          intent.intentId,
+          intent.cellId,
+          intent.intentType,
+          intent.resourceRef,
+          intent.idempotencyKey,
+          intent.state,
+          intent.createdAt,
+          claimToken,
+          Date.now() + INTENT_CLAIM_TTL_MS,
+        );
+      db.connection.exec("COMMIT");
+      return ok({ outcome: "recorded", intent, claimToken });
+    } catch (cause) {
+      if (db.connection.isTransaction) db.connection.exec("ROLLBACK");
+      throw cause;
+    }
+  };
+
+  return input.busyTimeoutMs === undefined
+    ? write()
+    : withBusyTimeout(db, input.busyTimeoutMs, write);
 }
 
 export function listPendingIntents(
