@@ -2934,7 +2934,7 @@ describe("hub alarm routes", () => {
     const access: AlarmAccess = {
       list: () => {
         calls.push("list");
-        return ok([]);
+        return ok({ alarms: [], next: null });
       },
       acknowledge: () => {
         calls.push("acknowledge");
@@ -2960,15 +2960,20 @@ describe("hub alarm routes", () => {
   });
 
   it("answers the factory's alarms and passes an explicit read bound", async () => {
-    const calls: { readonly factoryId: FactoryId; readonly limit?: number }[] = [];
+    const calls: {
+      readonly factoryId: FactoryId;
+      readonly limit?: number;
+      readonly after?: { readonly createdAt: string; readonly alarmId: string };
+    }[] = [];
     let alarm: AlarmProjection | undefined;
     const access: AlarmAccess = {
       list: (factoryIdValue, options) => {
         calls.push({
           factoryId: factoryIdValue,
           ...(options?.limit === undefined ? {} : { limit: options.limit }),
+          ...(options?.after === undefined ? {} : { after: options.after }),
         });
-        return ok(alarm === undefined ? [] : [alarm]);
+        return ok({ alarms: alarm === undefined ? [] : [alarm], next: null });
       },
       acknowledge: unreachable,
     };
@@ -2978,20 +2983,37 @@ describe("hub alarm routes", () => {
 
     const bounded = await send(base, "GET", `/factories/${factory.id}/alarms?limit=2`);
     const defaults = await send(base, "GET", `/factories/${factory.id}/alarms`);
+    const cursor = "2026-12-06T00:00:00.000Z";
+    const paged = await send(
+      base,
+      "GET",
+      `/factories/${factory.id}/alarms?limit=1&afterCreatedAt=${encodeURIComponent(cursor)}&afterAlarmId=alarm-1`,
+    );
 
     expect(bounded.status).toBe(200);
-    expect(record(bounded.body)).toEqual({ alarms: [alarm] });
+    expect(record(bounded.body)).toEqual({ alarms: [alarm], next: null });
     expect(defaults.status).toBe(200);
-    expect(calls).toEqual([{ factoryId: factory.id, limit: 2 }, { factoryId: factory.id }]);
+    expect(paged.status).toBe(200);
+    expect(calls).toEqual([
+      { factoryId: factory.id, limit: 2 },
+      { factoryId: factory.id },
+      { factoryId: factory.id, limit: 1, after: { createdAt: cursor, alarmId: "alarm-1" } },
+    ]);
   });
 
   it("refuses a malformed read bound, an unknown factory, and a missing carrier", async () => {
     const { base } = await startHub(0, undefined, {
-      alarms: { list: () => ok([]), acknowledge: unreachable },
+      alarms: { list: () => ok({ alarms: [], next: null }), acknowledge: unreachable },
     });
     const factory = await createFactory(base);
 
     for (const query of ["?limit=0", "?limit=201", "?limit=abc"]) {
+      const refused = await send(base, "GET", `/factories/${factory.id}/alarms${query}`);
+      expect(refused.status).toBe(400);
+      expect(anErrorBody(refused.body).code).toBe("BAD_REQUEST");
+    }
+
+    for (const query of ["?afterCreatedAt=2026-12-06T00:00:00.000Z", "?afterAlarmId=alarm-1", "?afterCreatedAt=&afterAlarmId="]) {
       const refused = await send(base, "GET", `/factories/${factory.id}/alarms${query}`);
       expect(refused.status).toBe(400);
       expect(anErrorBody(refused.body).code).toBe("BAD_REQUEST");
@@ -3011,7 +3033,7 @@ describe("hub alarm routes", () => {
     const calls: { readonly alarmId: string; readonly actor: string }[] = [];
     let alarm: AlarmProjection | undefined;
     const access: AlarmAccess = {
-      list: () => ok([]),
+      list: () => ok({ alarms: [], next: null }),
       acknowledge: (_factoryIdValue, input) => {
         calls.push(input);
         if (alarm === undefined) return err("NOT_FOUND", "No alarm with that id", { alarmId: input.alarmId });

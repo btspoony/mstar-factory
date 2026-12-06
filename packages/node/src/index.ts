@@ -19,6 +19,8 @@ export {
   MAX_ALARM_READ_LIMIT,
   MAX_ALARM_SUMMARY_CODE_POINTS,
   type AlarmCode,
+  type AlarmCursor,
+  type AlarmPage,
   type AlarmProjection,
   type AlarmSource,
   type AlarmState,
