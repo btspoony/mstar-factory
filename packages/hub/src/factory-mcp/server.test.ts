@@ -403,15 +403,21 @@ describe("factory MCP stdio server", () => {
 
   it("settles a two-process same-key race as one escalated and one duplicate", async () => {
     const factory = newFactory();
+    // Start sequentially: first-open WAL/schema contention is a startup concern, not the claim race
+    // this test measures; both processes are alive and their calls run concurrently below.
     const first = startServer(createAttemptReadyDir(factory.factoryDir, "race:1"), factory);
+    await first.initialize();
     const second = startServer(createAttemptReadyDir(factory.factoryDir, "race:2"), factory);
-    await Promise.all([first.initialize(), second.initialize()]);
+    await second.initialize();
 
     const [left, right] = await Promise.all([
       first.call({ requestId: "race-1", reasonCode: "REVIEW_REQUIRED" }),
       second.call({ requestId: "race-1", reasonCode: "REVIEW_REQUIRED" }),
     ]);
-    expect([left.status, right.status].sort()).toEqual(["duplicate", "escalated"]);
+    expect([left.status, right.status].sort(), JSON.stringify([left, right])).toEqual([
+      "duplicate",
+      "escalated",
+    ]);
     const winner = left.status === "escalated" ? left : right;
     const loser = left.status === "escalated" ? right : left;
     expect(winner.alarm?.reasonCode).toBe("REVIEW_REQUIRED");
@@ -462,6 +468,38 @@ describe("factory MCP stdio server", () => {
     expect(await server.listTools()).toHaveLength(1);
     expect(existsSync(readyReceiptPath(readyDir))).toBe(false);
 
+    const invalid: readonly [string, unknown][] = [
+      ["summary", { requestId: "bad", reasonCode: "BLOCKED", summary: "legacy summary" }],
+      ["caller message", { requestId: "bad", reasonCode: "BLOCKED", message: "caller message" }],
+      ["detail", { requestId: "bad", reasonCode: "BLOCKED", detail: "caller detail" }],
+      ["factoryId override", { requestId: "bad", reasonCode: "BLOCKED", factoryId: "factory-2" }],
+      ["factoryDir override", { requestId: "bad", reasonCode: "BLOCKED", factoryDir: "/tmp/other" }],
+      ["readyDir override", { requestId: "bad", reasonCode: "BLOCKED", readyDir: "/tmp/other" }],
+      ["system carrier code", { requestId: "bad", reasonCode: "CARRIER_UNAVAILABLE" }],
+      ["system reconciliation code", { requestId: "bad", reasonCode: "RECONCILIATION_REQUIRED" }],
+      ["alias", { requestId: "bad", reasonCode: "ACTION" }],
+      ["case variant", { requestId: "bad", reasonCode: "blocked" }],
+      ["missing reasonCode", { requestId: "bad" }],
+      ["empty arguments", {}],
+      ["empty requestId", { requestId: "", reasonCode: "BLOCKED" }],
+      ["control character", { requestId: "bad\u0000id", reasonCode: "BLOCKED" }],
+      ["numeric requestId", { requestId: 7, reasonCode: "BLOCKED" }],
+    ];
+    for (const [name, args] of invalid) {
+      const refused = await server.call(args);
+      expect(refused.status, name).toBe("refused");
+      expect(refused.code, name).toBeNull();
+      expect(refused.factoryId, name).toBe("");
+      expect(refused.intentId, name).toBeNull();
+      expect(refused.alarm, name).toBeNull();
+      expect(refused.message, name).toBe("The escalation was refused. No new alarm was recorded.");
+    }
+    expect((await server.call({ requestId: "bad", reasonCode: "BLOCKED", summary: "x" })).requestId).toBe("bad");
+    expect((await server.call({ requestId: "", reasonCode: "BLOCKED" })).requestId).toBe("");
+    expect(existsSync(readyReceiptPath(readyDir))).toBe(false);
+    expect(existsSync(join(factory.factoryDir, "notepad.sqlite"))).toBe(false);
+    expect(readdirSync(factory.factoryDir)).toEqual(["runtime"]);
+
     const receipt = await server.call({ requestId: "pre-1", reasonCode: "BLOCKED" });
     expect(receipt).toMatchObject({
       operation: "escalate_to_human",
@@ -487,6 +525,35 @@ describe("factory MCP stdio server", () => {
     await server.initialize();
     expect(await server.listTools()).toHaveLength(1);
     expect(existsSync(readyReceiptPath(readyDir))).toBe(false);
+
+    const invalid: readonly [string, unknown][] = [
+      ["summary", { requestId: "bad", reasonCode: "BLOCKED", summary: "legacy summary" }],
+      ["caller message", { requestId: "bad", reasonCode: "BLOCKED", message: "caller message" }],
+      ["detail", { requestId: "bad", reasonCode: "BLOCKED", detail: "caller detail" }],
+      ["factoryId override", { requestId: "bad", reasonCode: "BLOCKED", factoryId: "factory-2" }],
+      ["factoryDir override", { requestId: "bad", reasonCode: "BLOCKED", factoryDir: "/tmp/other" }],
+      ["readyDir override", { requestId: "bad", reasonCode: "BLOCKED", readyDir: "/tmp/other" }],
+      ["system carrier code", { requestId: "bad", reasonCode: "CARRIER_UNAVAILABLE" }],
+      ["system reconciliation code", { requestId: "bad", reasonCode: "RECONCILIATION_REQUIRED" }],
+      ["alias", { requestId: "bad", reasonCode: "ACTION" }],
+      ["case variant", { requestId: "bad", reasonCode: "blocked" }],
+      ["missing reasonCode", { requestId: "bad" }],
+      ["empty arguments", {}],
+      ["empty requestId", { requestId: "", reasonCode: "BLOCKED" }],
+      ["control character", { requestId: "bad\u0000id", reasonCode: "BLOCKED" }],
+      ["numeric requestId", { requestId: 7, reasonCode: "BLOCKED" }],
+    ];
+    for (const [name, args] of invalid) {
+      const refused = await server.call(args);
+      expect(refused.status, name).toBe("refused");
+      expect(refused.code, name).toBeNull();
+      expect(refused.factoryId, name).toBe(factory.factoryId);
+      expect(refused.intentId, name).toBeNull();
+      expect(refused.alarm, name).toBeNull();
+      expect(refused.message, name).toBe("The escalation was refused. No new alarm was recorded.");
+    }
+    expect(existsSync(readyReceiptPath(readyDir))).toBe(false);
+    expect(readdirSync(factory.factoryDir).sort()).toEqual(["notepad.sqlite", "runtime"]);
 
     const receipt = await server.call({ requestId: "pre-2", reasonCode: "ACTION_REQUIRED" });
     expect(receipt).toMatchObject({

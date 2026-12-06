@@ -18,6 +18,7 @@ import { StdioServerTransport } from "@modelcontextprotocol/server/stdio";
 import {
   CALLER_REASON_CODES,
   escalateToHuman,
+  escalationInput,
   FACTORY_ID_ENV,
   failedEscalation,
   openFactoryNotepad,
@@ -98,9 +99,14 @@ export async function activateFactoryMcpServer(
   let apply: ApplyCall;
   const resolved = readFactoryRuntimeContextFromEnv(env);
   if (!resolved.ok) {
-    // The id is echoed only when the core's own boundary considers it a path-safe segment.
+    // Parameters are judged first, exactly as the core and CLI do: an invalid input is the same
+    // parameter refusal even when the trusted context never resolved. The id is echoed only when
+    // the core's own boundary considers it a path-safe segment.
     const selected = env[FACTORY_ID_ENV] ?? "";
-    apply = (args) => refusedEscalation(selected, args, "FACTORY_ROOT_UNSAFE");
+    apply = (args) =>
+      escalationInput(args) === null
+        ? refusedEscalation(selected, args, null)
+        : refusedEscalation(selected, args, "FACTORY_ROOT_UNSAFE");
     process.stderr.write("factory-mcp: the trusted factory context is invalid\n");
   } else {
     const context = resolved.value;
@@ -109,7 +115,10 @@ export async function activateFactoryMcpServer(
       owner = opened;
       apply = (args) => escalate(opened, args);
     } catch {
-      apply = (args) => failedEscalation(context.factoryId, args, "FACTORY_NOTEPAD_OPEN_FAILED");
+      apply = (args) =>
+        escalationInput(args) === null
+          ? refusedEscalation(context.factoryId, args, null)
+          : failedEscalation(context.factoryId, args, "FACTORY_NOTEPAD_OPEN_FAILED");
       process.stderr.write("factory-mcp: the factory notepad could not be opened\n");
     }
   }
