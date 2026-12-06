@@ -1,0 +1,780 @@
+{
+  "$schema": 1,
+  "baseline": {
+    "file": "foreman-conversation.html",
+    "revision": "r2"
+  },
+  "counts": {
+    "copyStrings": 13,
+    "controls": 6,
+    "states": 11,
+    "units": 23,
+    "productUnits": 21,
+    "fixtureOnlyUnits": 2,
+    "tokens": 13,
+    "declarations": 314,
+    "breakpoints": 2
+  },
+  "copy": {
+    "empty": "No messages yet. Send Foreman a message to start.",
+    "loading": "Loading conversation…",
+    "sending": "Sending…",
+    "thinking": "Foreman is thinking…",
+    "busy": "Foreman is already handling another message. You can keep writing, but wait to send.",
+    "success": "Foreman replied.",
+    "preFailure": "Your message wasn't sent. Your draft is back in the composer. Try again.",
+    "postFailure": "Foreman couldn't complete this reply. Your message is saved. You can send a follow-up.",
+    "stale": "Couldn't refresh the conversation. Showing the last saved messages. Sending is paused until reconnection.",
+    "unavailable": "Conversation unavailable. Reconnect to load your messages.",
+    "reconnecting": "Reconnecting to the conversation…",
+    "connected": "Connected. Conversation is up to date.",
+    "lost": "Connection lost. Your message may have been received. Reconnect before trying again."
+  },
+  "controls": {
+    "close": "Close conversation",
+    "composerLabel": "Message Foreman",
+    "send": "Send message",
+    "retry": "Retry connection",
+    "newReply": "New reply",
+    "open": "Open conversation"
+  },
+  "heading": {
+    "template": "Foreman — {factory_display_name}",
+    "foremanName": "Foreman"
+  },
+  "states": [
+    {
+      "name": "empty",
+      "baselineState": "empty",
+      "status": "empty",
+      "send": "text",
+      "retry": "hidden",
+      "composer": "editable",
+      "focus": "none",
+      "history": "keep"
+    },
+    {
+      "name": "loading history",
+      "baselineState": "loading",
+      "status": "loading",
+      "send": "off",
+      "retry": "hidden",
+      "composer": "editable",
+      "focus": "none",
+      "history": "loading"
+    },
+    {
+      "name": "sending",
+      "baselineState": "sending",
+      "status": "sending",
+      "send": "off",
+      "retry": "hidden",
+      "composer": "cleared",
+      "focus": "composer",
+      "history": "keep"
+    },
+    {
+      "name": "thinking",
+      "baselineState": "thinking",
+      "status": "thinking",
+      "send": "off",
+      "retry": "hidden",
+      "composer": "editable",
+      "focus": "none",
+      "history": "keep"
+    },
+    {
+      "name": "busy",
+      "baselineState": "busy",
+      "status": "busy",
+      "send": "off",
+      "retry": "hidden",
+      "composer": "editable",
+      "focus": "draft",
+      "history": "keep"
+    },
+    {
+      "name": "success",
+      "baselineState": "success",
+      "status": "success",
+      "send": "text",
+      "retry": "hidden",
+      "composer": "editable",
+      "focus": "none",
+      "history": "keep"
+    },
+    {
+      "name": "failure before admission",
+      "baselineState": "pre-failure",
+      "status": "preFailure",
+      "send": "text",
+      "retry": "hidden",
+      "composer": "editable",
+      "focus": "draft",
+      "history": "keep"
+    },
+    {
+      "name": "failure after admission",
+      "baselineState": "post-failure",
+      "status": "postFailure",
+      "send": "text",
+      "retry": "hidden",
+      "composer": "editable",
+      "focus": "none",
+      "history": "keep"
+    },
+    {
+      "name": "stale",
+      "baselineState": "stale",
+      "status": "stale",
+      "send": "off",
+      "retry": "available",
+      "composer": "editable",
+      "focus": "none",
+      "history": "unavailable"
+    },
+    {
+      "name": "unavailable",
+      "baselineState": "unavailable",
+      "status": "unavailable",
+      "send": "off",
+      "retry": "available",
+      "composer": "editable",
+      "focus": "none",
+      "history": "none"
+    },
+    {
+      "name": "reconnect",
+      "baselineState": "reconnect",
+      "status": "reconnecting",
+      "send": "off",
+      "retry": "disabled",
+      "composer": "editable",
+      "focus": "none",
+      "history": "loading",
+      "variants": [
+        {
+          "when": "a send's settlement is unknown and no connection attempt is in flight",
+          "status": "lost",
+          "retry": "available"
+        }
+      ]
+    }
+  ],
+  "units": [
+    {
+      "name": "launcher",
+      "parent": null,
+      "children": [],
+      "tag": "button",
+      "attrs": {},
+      "scope": "product"
+    },
+    {
+      "name": "panel",
+      "parent": null,
+      "children": [
+        "panel-head",
+        "status-row",
+        "history",
+        "new-reply",
+        "composer"
+      ],
+      "tag": "section",
+      "attrs": {
+        "role": "dialog",
+        "aria-modal": "false",
+        "aria-labelledby": "panel-title",
+        "tabindex": "-1"
+      },
+      "scope": "product"
+    },
+    {
+      "name": "panel-head",
+      "parent": "panel",
+      "children": [
+        "heading",
+        "close"
+      ],
+      "tag": "header",
+      "attrs": {},
+      "scope": "product"
+    },
+    {
+      "name": "heading",
+      "parent": "panel-head",
+      "children": [],
+      "tag": "h1",
+      "attrs": {},
+      "scope": "product"
+    },
+    {
+      "name": "close",
+      "parent": "panel-head",
+      "children": [],
+      "tag": "button",
+      "attrs": {
+        "aria-label": "Close conversation"
+      },
+      "scope": "product"
+    },
+    {
+      "name": "status-row",
+      "parent": "panel",
+      "children": [
+        "status",
+        "retry"
+      ],
+      "tag": "div",
+      "attrs": {},
+      "scope": "product"
+    },
+    {
+      "name": "status",
+      "parent": "status-row",
+      "children": [],
+      "tag": "p",
+      "attrs": {
+        "role": "status",
+        "aria-live": "polite",
+        "aria-atomic": "true",
+        "lang": "en"
+      },
+      "scope": "product"
+    },
+    {
+      "name": "retry",
+      "parent": "status-row",
+      "children": [],
+      "tag": "button",
+      "attrs": {},
+      "scope": "product"
+    },
+    {
+      "name": "history",
+      "parent": "panel",
+      "children": [
+        "messages",
+        "additions"
+      ],
+      "tag": "div",
+      "attrs": {
+        "aria-busy": "true"
+      },
+      "scope": "product"
+    },
+    {
+      "name": "messages",
+      "parent": "history",
+      "children": [],
+      "tag": "ol",
+      "attrs": {
+        "aria-label": "Conversation"
+      },
+      "scope": "product"
+    },
+    {
+      "name": "additions",
+      "parent": "history",
+      "children": [],
+      "tag": "div",
+      "attrs": {
+        "role": "status",
+        "aria-live": "polite"
+      },
+      "scope": "product"
+    },
+    {
+      "name": "new-reply",
+      "parent": "panel",
+      "children": [],
+      "tag": "button",
+      "attrs": {},
+      "scope": "product"
+    },
+    {
+      "name": "composer",
+      "parent": "panel",
+      "children": [
+        "composer-label",
+        "input",
+        "send"
+      ],
+      "tag": "form",
+      "attrs": {},
+      "scope": "product"
+    },
+    {
+      "name": "composer-label",
+      "parent": "composer",
+      "children": [],
+      "tag": "label",
+      "attrs": {
+        "lang": "en"
+      },
+      "scope": "product"
+    },
+    {
+      "name": "input",
+      "parent": "composer",
+      "children": [],
+      "tag": "textarea",
+      "attrs": {
+        "lang": "en",
+        "aria-describedby": "conv-status"
+      },
+      "scope": "product"
+    },
+    {
+      "name": "send",
+      "parent": "composer",
+      "children": [],
+      "tag": "button",
+      "attrs": {
+        "aria-label": "Send message"
+      },
+      "scope": "product"
+    },
+    {
+      "name": "date-separator",
+      "parent": null,
+      "children": [],
+      "tag": "template",
+      "attrs": {},
+      "scope": "product"
+    },
+    {
+      "name": "time-separator",
+      "parent": null,
+      "children": [],
+      "tag": "template",
+      "attrs": {},
+      "scope": "product"
+    },
+    {
+      "name": "group-human",
+      "parent": null,
+      "children": [],
+      "tag": "template",
+      "attrs": {},
+      "scope": "product"
+    },
+    {
+      "name": "group-foreman",
+      "parent": null,
+      "children": [],
+      "tag": "template",
+      "attrs": {},
+      "scope": "product"
+    },
+    {
+      "name": "thinking",
+      "parent": null,
+      "children": [],
+      "tag": "template",
+      "attrs": {},
+      "scope": "product"
+    },
+    {
+      "name": "card-summary",
+      "parent": null,
+      "children": [],
+      "tag": "template",
+      "attrs": {},
+      "scope": "fixture-only"
+    },
+    {
+      "name": "card-digest",
+      "parent": null,
+      "children": [],
+      "tag": "template",
+      "attrs": {},
+      "scope": "fixture-only"
+    }
+  ],
+  "tokens": {
+    "stage": "#0b0c0e",
+    "panel": "#17181c",
+    "panel-edge": "#2a2c33",
+    "bubble-bot": "#26282e",
+    "bubble-bot-edge": "#33363e",
+    "bubble-user": "#2b7fff",
+    "ink": "#f2f3f5",
+    "ink-dim": "#9aa0a8",
+    "ink-faint": "#7d828b",
+    "card": "#1e2026",
+    "composer": "#232529",
+    "danger": "#e8a33d",
+    "mono": "ui-monospace, \"SF Mono\", Menlo, Consolas, monospace"
+  },
+  "styles": {
+    "launcher": {
+      "[data-unit=\"launcher\"]|position": "relative",
+      "[data-unit=\"launcher\"]|z-index": "2",
+      "[data-unit=\"launcher\"]|font": "inherit",
+      "[data-unit=\"launcher\"]|font-size": "14px",
+      "[data-unit=\"launcher\"]|font-weight": "600",
+      "[data-unit=\"launcher\"]|background": "var(--panel)",
+      "[data-unit=\"launcher\"]|color": "var(--ink)",
+      "[data-unit=\"launcher\"]|border": "1px solid var(--panel-edge)",
+      "[data-unit=\"launcher\"]|border-radius": "999px",
+      "[data-unit=\"launcher\"]|padding": "10px 22px",
+      "[data-unit=\"launcher\"]|cursor": "pointer",
+      "[data-unit=\"launcher\"]|box-shadow": "0 12px 40px rgba(0, 0, 0, 0.5)",
+      "[data-unit=\"launcher\"]:hover|background": "#1d1f24"
+    },
+    "panel": {
+      "[data-unit=\"panel\"]|position": "relative",
+      "[data-unit=\"panel\"]|z-index": "2",
+      "[data-unit=\"panel\"]|width": "min(440px, 94vw)",
+      "[data-unit=\"panel\"]|height": "min(660px, 82vh)",
+      "[data-unit=\"panel\"]|display": "flex",
+      "[data-unit=\"panel\"]|flex-direction": "column",
+      "[data-unit=\"panel\"]|background": "var(--panel)",
+      "[data-unit=\"panel\"]|border": "1px solid var(--panel-edge)",
+      "[data-unit=\"panel\"]|border-radius": "20px",
+      "[data-unit=\"panel\"]|box-shadow": "0 24px 70px rgba(0, 0, 0, 0.55)",
+      "[data-unit=\"panel\"]|overflow": "hidden",
+      "[data-unit=\"panel\"][hidden=\"hidden\"]|display": "none",
+      "@media (max-width: 560px) [data-unit=\"panel\"]|height": "min(600px, 86vh)"
+    },
+    "panel-head": {
+      "[data-unit=\"panel-head\"]|display": "flex",
+      "[data-unit=\"panel-head\"]|align-items": "center",
+      "[data-unit=\"panel-head\"]|justify-content": "space-between",
+      "[data-unit=\"panel-head\"]|padding": "12px 14px 10px 18px",
+      "[data-unit=\"panel-head\"]|border-bottom": "1px solid #212329"
+    },
+    "heading": {
+      "[data-unit=\"panel-head\"] [data-unit=\"heading\"]|margin": "0",
+      "[data-unit=\"panel-head\"] [data-unit=\"heading\"]|font-size": "14.5px",
+      "[data-unit=\"panel-head\"] [data-unit=\"heading\"]|font-weight": "600"
+    },
+    "close": {
+      "[data-unit=\"close\"]|display": "inline-flex",
+      "[data-unit=\"close\"]|align-items": "center",
+      "[data-unit=\"close\"]|justify-content": "center",
+      "[data-unit=\"close\"]|width": "28px",
+      "[data-unit=\"close\"]|height": "28px",
+      "[data-unit=\"close\"]|border-radius": "50%",
+      "[data-unit=\"close\"]|background": "#22242a",
+      "[data-unit=\"close\"]|color": "var(--ink-dim)",
+      "[data-unit=\"close\"]|border": "1px solid #30333b",
+      "[data-unit=\"close\"]|cursor": "pointer",
+      "[data-unit=\"close\"]|font-size": "15px",
+      "[data-unit=\"close\"]|line-height": "1",
+      "[data-unit=\"close\"]:hover|background": "#2a2d34",
+      "[data-unit=\"close\"]:hover|color": "var(--ink)"
+    },
+    "status-row": {
+      "[data-unit=\"status-row\"]|display": "flex",
+      "[data-unit=\"status-row\"]|align-items": "center",
+      "[data-unit=\"status-row\"]|gap": "10px",
+      "[data-unit=\"status-row\"]|padding": "6px 18px",
+      "[data-unit=\"status-row\"]|min-height": "26px"
+    },
+    "status": {
+      "[data-unit=\"status\"]|margin": "0",
+      "[data-unit=\"status\"]|font-size": "12.5px",
+      "[data-unit=\"status\"]|color": "var(--ink-dim)",
+      "[data-unit=\"status\"]|flex": "1",
+      "[data-unit=\"status\"]:empty|display": "none",
+      "[data-unit=\"status\"].attention|color": "var(--danger)"
+    },
+    "retry": {
+      "[data-unit=\"retry\"]|font": "inherit",
+      "[data-unit=\"retry\"]|font-size": "12px",
+      "[data-unit=\"retry\"]|font-weight": "600",
+      "[data-unit=\"retry\"]|background": "transparent",
+      "[data-unit=\"retry\"]|color": "var(--bubble-user)",
+      "[data-unit=\"retry\"]|border": "1px solid var(--bubble-user)",
+      "[data-unit=\"retry\"]|border-radius": "999px",
+      "[data-unit=\"retry\"]|padding": "3px 12px",
+      "[data-unit=\"retry\"]|cursor": "pointer",
+      "[data-unit=\"retry\"]|white-space": "nowrap",
+      "[data-unit=\"retry\"]:disabled|color": "var(--ink-faint)",
+      "[data-unit=\"retry\"]:disabled|border-color": "#33363e",
+      "[data-unit=\"retry\"]:disabled|cursor": "not-allowed"
+    },
+    "history": {
+      "[data-unit=\"history\"]|flex": "1",
+      "[data-unit=\"history\"]|overflow-y": "auto",
+      "[data-unit=\"history\"]|padding": "8px 16px 12px",
+      "[data-unit=\"history\"]|scrollbar-width": "thin"
+    },
+    "messages": {
+      "[data-unit=\"messages\"]|list-style": "none",
+      "[data-unit=\"messages\"]|margin": "0",
+      "[data-unit=\"messages\"]|padding": "0"
+    },
+    "date-separator": {
+      "[data-unit=\"date-separator\"]|text-align": "center",
+      "[data-unit=\"date-separator\"]|color": "var(--ink-faint)",
+      "[data-unit=\"date-separator\"]|font-size": "11.5px",
+      "[data-unit=\"date-separator\"]|margin": "18px 0 10px",
+      "[data-unit=\"date-separator\"]|font-weight": "600",
+      "[data-unit=\"date-separator\"]|letter-spacing": "0.02em"
+    },
+    "time-separator": {
+      "[data-unit=\"time-separator\"]|text-align": "center",
+      "[data-unit=\"time-separator\"]|color": "var(--ink-faint)",
+      "[data-unit=\"time-separator\"]|font-size": "11.5px",
+      "[data-unit=\"time-separator\"]|margin": "18px 0 10px"
+    },
+    "group-human": {
+      "[data-unit=\"group-human\"]|margin": "0 0 4px",
+      "[data-unit=\"group-human\"]|display": "flex",
+      "[data-unit=\"group-human\"]|flex-direction": "column",
+      "[data-unit=\"group-foreman\"] + [data-unit=\"group-human\"]|margin-top": "10px",
+      "[data-unit=\"group-human\"] + [data-unit=\"group-human\"]|margin-top": "10px",
+      "[data-unit=\"group-human\"]|align-items": "flex-end",
+      "[data-unit=\"group-human\"] .bubble|max-width": "86%",
+      "[data-unit=\"group-human\"] .bubble|padding": "9px 13px",
+      "[data-unit=\"group-human\"] .bubble|border-radius": "16px",
+      "[data-unit=\"group-human\"] .bubble|white-space": "pre-wrap",
+      "[data-unit=\"group-human\"] .bubble|overflow-wrap": "anywhere",
+      "[data-unit=\"group-human\"] .bubble|font-size": "14px",
+      "[data-unit=\"group-human\"] .bubble|background": "var(--bubble-user)",
+      "[data-unit=\"group-human\"] .bubble|color": "#fff",
+      "[data-unit=\"group-human\"] .bubble|border-bottom-right-radius": "5px",
+      "[data-unit=\"group-human\"] .bubble + .bubble|margin-top": "4px",
+      "[data-unit=\"group-human\"] .send-state|margin": "4px 4px 0 0",
+      "[data-unit=\"group-human\"] .send-state|font-size": "11.5px",
+      "[data-unit=\"group-human\"] .send-state|color": "var(--ink-faint)"
+    },
+    "group-foreman": {
+      "[data-unit=\"group-foreman\"]|margin": "0 0 4px",
+      "[data-unit=\"group-foreman\"]|display": "flex",
+      "[data-unit=\"group-foreman\"]|flex-direction": "column",
+      "[data-unit=\"group-human\"] + [data-unit=\"group-foreman\"]|margin-top": "10px",
+      "[data-unit=\"group-foreman\"] + [data-unit=\"group-foreman\"]|margin-top": "10px",
+      "[data-unit=\"group-foreman\"]|align-items": "flex-start",
+      "[data-unit=\"group-foreman\"] .foreman-id|display": "flex",
+      "[data-unit=\"group-foreman\"] .foreman-id|align-items": "center",
+      "[data-unit=\"group-foreman\"] .foreman-id|gap": "7px",
+      "[data-unit=\"group-foreman\"] .foreman-id|margin": "0 0 5px 2px",
+      "[data-unit=\"group-foreman\"] .avatar|width": "22px",
+      "[data-unit=\"group-foreman\"] .avatar|height": "22px",
+      "[data-unit=\"group-foreman\"] .avatar|border-radius": "50%",
+      "[data-unit=\"group-foreman\"] .avatar|background": "#2b3a55",
+      "[data-unit=\"group-foreman\"] .avatar|color": "#bcd2ff",
+      "[data-unit=\"group-foreman\"] .avatar|display": "inline-flex",
+      "[data-unit=\"group-foreman\"] .avatar|align-items": "center",
+      "[data-unit=\"group-foreman\"] .avatar|justify-content": "center",
+      "[data-unit=\"group-foreman\"] .avatar|font-size": "11px",
+      "[data-unit=\"group-foreman\"] .avatar|font-weight": "700",
+      "[data-unit=\"group-foreman\"] .name|font-size": "12px",
+      "[data-unit=\"group-foreman\"] .name|font-weight": "600",
+      "[data-unit=\"group-foreman\"] .name|color": "var(--ink-dim)",
+      "[data-unit=\"group-foreman\"] .bubble|max-width": "86%",
+      "[data-unit=\"group-foreman\"] .bubble|padding": "9px 13px",
+      "[data-unit=\"group-foreman\"] .bubble|border-radius": "16px",
+      "[data-unit=\"group-foreman\"] .bubble|white-space": "pre-wrap",
+      "[data-unit=\"group-foreman\"] .bubble|overflow-wrap": "anywhere",
+      "[data-unit=\"group-foreman\"] .bubble|font-size": "14px",
+      "[data-unit=\"group-foreman\"] .bubble|background": "var(--bubble-bot)",
+      "[data-unit=\"group-foreman\"] .bubble|border": "1px solid var(--bubble-bot-edge)",
+      "[data-unit=\"group-foreman\"] .bubble|border-bottom-left-radius": "5px",
+      "[data-unit=\"group-foreman\"] .bubble + .bubble|margin-top": "4px"
+    },
+    "thinking": {
+      "[data-unit=\"thinking\"] .foreman-id|display": "flex",
+      "[data-unit=\"thinking\"] .foreman-id|align-items": "center",
+      "[data-unit=\"thinking\"] .foreman-id|gap": "7px",
+      "[data-unit=\"thinking\"] .foreman-id|margin": "0 0 5px 2px",
+      "[data-unit=\"thinking\"] .avatar|width": "22px",
+      "[data-unit=\"thinking\"] .avatar|height": "22px",
+      "[data-unit=\"thinking\"] .avatar|border-radius": "50%",
+      "[data-unit=\"thinking\"] .avatar|background": "#2b3a55",
+      "[data-unit=\"thinking\"] .avatar|color": "#bcd2ff",
+      "[data-unit=\"thinking\"] .avatar|display": "inline-flex",
+      "[data-unit=\"thinking\"] .avatar|align-items": "center",
+      "[data-unit=\"thinking\"] .avatar|justify-content": "center",
+      "[data-unit=\"thinking\"] .avatar|font-size": "11px",
+      "[data-unit=\"thinking\"] .avatar|font-weight": "700",
+      "[data-unit=\"thinking\"] .name|font-size": "12px",
+      "[data-unit=\"thinking\"] .name|font-weight": "600",
+      "[data-unit=\"thinking\"] .name|color": "var(--ink-dim)",
+      "[data-unit=\"thinking\"] .bubble|max-width": "86%",
+      "[data-unit=\"thinking\"] .bubble|padding": "9px 13px",
+      "[data-unit=\"thinking\"] .bubble|border-radius": "16px",
+      "[data-unit=\"thinking\"] .bubble|white-space": "pre-wrap",
+      "[data-unit=\"thinking\"] .bubble|overflow-wrap": "anywhere",
+      "[data-unit=\"thinking\"] .bubble|font-size": "14px",
+      "[data-unit=\"thinking\"] .bubble|background": "var(--bubble-bot)",
+      "[data-unit=\"thinking\"] .bubble|border": "1px solid var(--bubble-bot-edge)",
+      "[data-unit=\"thinking\"] .bubble|border-bottom-left-radius": "5px",
+      "[data-unit=\"thinking\"] .thinking-dots|display": "inline-flex",
+      "[data-unit=\"thinking\"] .thinking-dots|gap": "3px",
+      "[data-unit=\"thinking\"] .thinking-dots|margin-left": "6px",
+      "[data-unit=\"thinking\"] .thinking-dots|vertical-align": "middle",
+      "[data-unit=\"thinking\"] .thinking-dots i|width": "4px",
+      "[data-unit=\"thinking\"] .thinking-dots i|height": "4px",
+      "[data-unit=\"thinking\"] .thinking-dots i|border-radius": "50%",
+      "[data-unit=\"thinking\"] .thinking-dots i|background": "var(--ink-dim)",
+      "@media (prefers-reduced-motion: no-preference) [data-unit=\"thinking\"] .thinking-dots i|animation": "blink 1.2s infinite",
+      "@media (prefers-reduced-motion: no-preference) [data-unit=\"thinking\"] .thinking-dots i:nth-child(2)|animation-delay": "0.2s",
+      "@media (prefers-reduced-motion: no-preference) [data-unit=\"thinking\"] .thinking-dots i:nth-child(3)|animation-delay": "0.4s"
+    },
+    "card-summary": {
+      "[data-unit=\"card-summary\"]|max-width": "92%",
+      "[data-unit=\"card-summary\"]|background": "var(--card)",
+      "[data-unit=\"card-summary\"]|border": "1px solid var(--bubble-bot-edge)",
+      "[data-unit=\"card-summary\"]|border-radius": "14px",
+      "[data-unit=\"card-summary\"]|padding": "11px 14px",
+      "[data-unit=\"card-summary\"]|margin-top": "4px",
+      "[data-unit=\"card-summary\"] .card-head|display": "flex",
+      "[data-unit=\"card-summary\"] .card-head|align-items": "baseline",
+      "[data-unit=\"card-summary\"] .card-head|gap": "8px",
+      "[data-unit=\"card-summary\"] .card-head|flex-wrap": "wrap",
+      "[data-unit=\"card-summary\"] .card-title|font-weight": "650",
+      "[data-unit=\"card-summary\"] .card-title|font-size": "13.5px",
+      "[data-unit=\"card-summary\"] .card-status|font-size": "12px",
+      "[data-unit=\"card-summary\"] .card-status|color": "var(--ink-dim)",
+      "[data-unit=\"card-summary\"] .fixture-tag|margin-left": "auto",
+      "[data-unit=\"card-summary\"] .fixture-tag|font-size": "10px",
+      "[data-unit=\"card-summary\"] .fixture-tag|font-weight": "700",
+      "[data-unit=\"card-summary\"] .fixture-tag|letter-spacing": "0.06em",
+      "[data-unit=\"card-summary\"] .fixture-tag|text-transform": "uppercase",
+      "[data-unit=\"card-summary\"] .fixture-tag|color": "var(--ink-faint)",
+      "[data-unit=\"card-summary\"] .fixture-tag|border": "1px solid #33363e",
+      "[data-unit=\"card-summary\"] .fixture-tag|border-radius": "3px",
+      "[data-unit=\"card-summary\"] .fixture-tag|padding": "1px 5px",
+      "[data-unit=\"card-summary\"] dl|display": "grid",
+      "[data-unit=\"card-summary\"] dl|grid-template-columns": "auto 1fr",
+      "[data-unit=\"card-summary\"] dl|gap": "3px 14px",
+      "[data-unit=\"card-summary\"] dl|margin": "8px 0 0",
+      "[data-unit=\"card-summary\"] dl|font-size": "12.5px",
+      "[data-unit=\"card-summary\"] dt|color": "var(--ink-faint)",
+      "[data-unit=\"card-summary\"] dd|margin": "0"
+    },
+    "card-digest": {
+      "[data-unit=\"card-digest\"]|max-width": "92%",
+      "[data-unit=\"card-digest\"]|background": "var(--card)",
+      "[data-unit=\"card-digest\"]|border": "1px solid var(--bubble-bot-edge)",
+      "[data-unit=\"card-digest\"]|border-radius": "14px",
+      "[data-unit=\"card-digest\"]|padding": "11px 14px",
+      "[data-unit=\"card-digest\"]|margin-top": "4px",
+      "[data-unit=\"card-digest\"] .card-head|display": "flex",
+      "[data-unit=\"card-digest\"] .card-head|align-items": "baseline",
+      "[data-unit=\"card-digest\"] .card-head|gap": "8px",
+      "[data-unit=\"card-digest\"] .card-head|flex-wrap": "wrap",
+      "[data-unit=\"card-digest\"] .card-title|font-weight": "650",
+      "[data-unit=\"card-digest\"] .card-title|font-size": "13.5px",
+      "[data-unit=\"card-digest\"] .card-status|font-size": "12px",
+      "[data-unit=\"card-digest\"] .card-status|color": "var(--ink-dim)",
+      "[data-unit=\"card-digest\"] .fixture-tag|margin-left": "auto",
+      "[data-unit=\"card-digest\"] .fixture-tag|font-size": "10px",
+      "[data-unit=\"card-digest\"] .fixture-tag|font-weight": "700",
+      "[data-unit=\"card-digest\"] .fixture-tag|letter-spacing": "0.06em",
+      "[data-unit=\"card-digest\"] .fixture-tag|text-transform": "uppercase",
+      "[data-unit=\"card-digest\"] .fixture-tag|color": "var(--ink-faint)",
+      "[data-unit=\"card-digest\"] .fixture-tag|border": "1px solid #33363e",
+      "[data-unit=\"card-digest\"] .fixture-tag|border-radius": "3px",
+      "[data-unit=\"card-digest\"] .fixture-tag|padding": "1px 5px",
+      "[data-unit=\"card-digest\"] ul|margin": "8px 0 0",
+      "[data-unit=\"card-digest\"] ul|padding-left": "18px",
+      "[data-unit=\"card-digest\"] ul|font-size": "13px",
+      "[data-unit=\"card-digest\"] li|margin": "5px 0",
+      "[data-unit=\"card-digest\"] li .meta|display": "block",
+      "[data-unit=\"card-digest\"] li .meta|font-size": "11.5px",
+      "[data-unit=\"card-digest\"] li .meta|color": "var(--ink-faint)"
+    },
+    "new-reply": {
+      "[data-unit=\"new-reply\"]|position": "absolute",
+      "[data-unit=\"new-reply\"]|left": "50%",
+      "[data-unit=\"new-reply\"]|transform": "translateX(-50%)",
+      "[data-unit=\"new-reply\"]|bottom": "86px",
+      "[data-unit=\"new-reply\"]|z-index": "3",
+      "[data-unit=\"new-reply\"]|font": "inherit",
+      "[data-unit=\"new-reply\"]|font-size": "12.5px",
+      "[data-unit=\"new-reply\"]|font-weight": "600",
+      "[data-unit=\"new-reply\"]|background": "#2a2d34",
+      "[data-unit=\"new-reply\"]|color": "var(--ink)",
+      "[data-unit=\"new-reply\"]|border": "1px solid #3a3d45",
+      "[data-unit=\"new-reply\"]|border-radius": "999px",
+      "[data-unit=\"new-reply\"]|padding": "6px 16px",
+      "[data-unit=\"new-reply\"]|cursor": "pointer",
+      "[data-unit=\"new-reply\"]|box-shadow": "0 6px 20px rgba(0, 0, 0, 0.45)"
+    },
+    "composer": {
+      "[data-unit=\"composer\"]|display": "flex",
+      "[data-unit=\"composer\"]|align-items": "flex-end",
+      "[data-unit=\"composer\"]|gap": "10px",
+      "[data-unit=\"composer\"]|margin": "6px 12px 12px",
+      "[data-unit=\"composer\"]|background": "var(--composer)",
+      "[data-unit=\"composer\"]|border": "1px solid #34373f",
+      "[data-unit=\"composer\"]|border-radius": "22px",
+      "[data-unit=\"composer\"]|padding": "9px 9px 9px 16px",
+      "[data-unit=\"composer\"]:focus-within|border-color": "var(--bubble-user)"
+    },
+    "input": {
+      "[data-unit=\"input\"]|flex": "1",
+      "[data-unit=\"input\"]|border": "0",
+      "[data-unit=\"input\"]|background": "transparent",
+      "[data-unit=\"input\"]|resize": "none",
+      "[data-unit=\"input\"]|color": "var(--ink)",
+      "[data-unit=\"input\"]|font": "inherit",
+      "[data-unit=\"input\"]|font-size": "14.5px",
+      "[data-unit=\"input\"]|max-height": "120px",
+      "[data-unit=\"input\"]|padding": "4px 0",
+      "[data-unit=\"input\"]::placeholder|color": "var(--ink-faint)",
+      "[data-unit=\"input\"]:focus|outline": "none"
+    },
+    "send": {
+      "[data-unit=\"send\"]|flex": "0 0 34px",
+      "[data-unit=\"send\"]|width": "34px",
+      "[data-unit=\"send\"]|height": "34px",
+      "[data-unit=\"send\"]|border-radius": "50%",
+      "[data-unit=\"send\"]|border": "0",
+      "[data-unit=\"send\"]|cursor": "pointer",
+      "[data-unit=\"send\"]|background": "var(--bubble-user)",
+      "[data-unit=\"send\"]|color": "#fff",
+      "[data-unit=\"send\"]|display": "inline-flex",
+      "[data-unit=\"send\"]|align-items": "center",
+      "[data-unit=\"send\"]|justify-content": "center",
+      "[data-unit=\"send\"]:disabled|background": "#33363e",
+      "[data-unit=\"send\"]:disabled|color": "var(--ink-faint)",
+      "[data-unit=\"send\"]:disabled|cursor": "not-allowed",
+      "[data-unit=\"send\"] svg|width": "16px",
+      "[data-unit=\"send\"] svg|height": "16px"
+    }
+  },
+  "globals": {
+    "*|box-sizing": "border-box",
+    "body|margin": "0",
+    "body|background": "var(--stage)",
+    "body|color": "var(--ink)",
+    "body|font": "14.5px/1.5 -apple-system, BlinkMacSystemFont, \"Segoe UI\", \"Helvetica Neue\", Arial, sans-serif",
+    "body|min-height": "100vh",
+    "body|display": "flex",
+    "body|align-items": "center",
+    "body|justify-content": "center",
+    "body|padding": "28px 16px",
+    ":focus-visible|outline": "2px solid var(--bubble-user)",
+    ":focus-visible|outline-offset": "2px",
+    ".sr-only|position": "absolute",
+    ".sr-only|width": "1px",
+    ".sr-only|height": "1px",
+    ".sr-only|padding": "0",
+    ".sr-only|margin": "-1px",
+    ".sr-only|overflow": "hidden",
+    ".sr-only|clip": "rect(0, 0, 0, 0)",
+    ".sr-only|white-space": "nowrap",
+    ".sr-only|border": "0",
+    "@media (prefers-reduced-motion: no-preference) @keyframes blink 0%|opacity": "0.25",
+    "@media (prefers-reduced-motion: no-preference) @keyframes blink 60%|opacity": "0.25",
+    "@media (prefers-reduced-motion: no-preference) @keyframes blink 100%|opacity": "0.25",
+    "@media (prefers-reduced-motion: no-preference) @keyframes blink 30%|opacity": "1"
+  },
+  "breakpoints": [
+    {
+      "kind": "motion",
+      "expr": "no-preference"
+    },
+    {
+      "kind": "width",
+      "expr": "560px"
+    }
+  ]
+}

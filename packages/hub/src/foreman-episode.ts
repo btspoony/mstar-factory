@@ -236,13 +236,18 @@ export function createForemanEpisodeService(deps: ForemanEpisodeDeps): ForemanEp
 
   const timestamp = (): string => new Date(now()).toISOString();
 
+  /** A caught failure's message crosses the redaction boundary before it reaches the log. */
+  const reportFailure = (label: string, cause: unknown): void => {
+    const detail = cause instanceof Error ? cause.message : String(cause);
+    console.error(redact(`hub: ${label}: ${detail}`));
+  };
+
   /** A subscriber observes the service; its failure must never change the episode's outcome. */
   const publish = (event: ForemanEpisodeEvent): void => {
     try {
       emit?.(event);
     } catch (error) {
-      const detail = error instanceof Error ? error.message : String(error);
-      console.error(`hub: foreman episode subscriber threw: ${detail}`);
+      reportFailure("foreman episode subscriber threw", error);
     }
   };
 
@@ -449,8 +454,7 @@ export function createForemanEpisodeService(deps: ForemanEpisodeDeps): ForemanEp
       try {
         await target.seal("deferral-expired");
       } catch (cause) {
-        const detail = cause instanceof Error ? cause.message : String(cause);
-        console.error(`hub: resident deferral seal failed: ${detail}`);
+        reportFailure("resident deferral seal failed", cause);
       }
       return;
     }
@@ -475,8 +479,7 @@ export function createForemanEpisodeService(deps: ForemanEpisodeDeps): ForemanEp
       deferralTimers.delete(factoryId);
       const running = expire(factoryId)
         .catch((cause) => {
-          const detail = cause instanceof Error ? cause.message : String(cause);
-          console.error(`hub: resident deferral expiry failed: ${detail}`);
+          reportFailure("resident deferral expiry failed", cause);
         })
         .finally(() => {
           expiring.delete(running);
@@ -557,8 +560,7 @@ export function createForemanEpisodeService(deps: ForemanEpisodeDeps): ForemanEp
           try {
             await target?.drain();
           } catch (cause) {
-            const detail = cause instanceof Error ? cause.message : String(cause);
-            console.error(`hub: resident episode drain failed: ${detail}`);
+            reportFailure("resident episode drain failed", cause);
           }
         }),
       );
@@ -597,8 +599,7 @@ export function createForemanEpisodeService(deps: ForemanEpisodeDeps): ForemanEp
             // The marker belongs to that claim until it acquires the lease or is refused.
             if (expiredClaims.has(input.factoryId)) {
               void current.seal("deferral-expired").catch((cause) => {
-                const detail = cause instanceof Error ? cause.message : String(cause);
-                console.error(`hub: resident deferral seal failed: ${detail}`);
+                reportFailure("resident deferral seal failed", cause);
                 releaseDeferred(input.factoryId);
               });
             }

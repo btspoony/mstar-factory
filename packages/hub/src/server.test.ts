@@ -4,7 +4,7 @@ import { existsSync, mkdirSync, mkdtempSync, realpathSync, statSync, writeFileSy
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { Socket } from "node:net";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { PassThrough } from "node:stream";
 import { promisify } from "node:util";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -13,9 +13,11 @@ import {
   appendArchiveEntry,
   appendEpisodeTransition,
   cellId,
+  claimHumanTurn,
   claimWake,
   factoryId,
   listArchiveEntries,
+  openEpisode,
   type ArchiveKind,
   type Cell,
   type Factory,
@@ -35,7 +37,12 @@ import {
   type WakeInput,
   type WakeResult,
 } from "./foreman-episode.js";
+import { createChildLease } from "./foreman-child-lease.ts";
+import { FOREMAN_STANDING } from "./dsh/working-set.ts";
 import { startServer, type HubDeps, type ServerHandle } from "./server.js";
+import { createResidentEpisode, type TurnAdmission } from "./foreman-resident.js";
+import { openManagedHome, resolveManagedHome, type ManagedHome } from "./dsh/managed-home.js";
+import { openSdkSession, type SdkOpenOutcome } from "./dsh/sdk-runner.js";
 import { createSigninService, type SigninAttempt, type SigninRuntime, type SigninService } from "./signin.js";
 import { createStore } from "./store.js";
 
@@ -51,6 +58,8 @@ const dbs: LeaseDb[] = [];
 const openedDbs = new WeakSet<LeaseDb>();
 const healers: (() => void)[] = [];
 const started: Hub[] = [];
+/** Managed homes opened for a wire fixture; closed before their roots are removed. */
+const sdkHomes: { readonly home: ManagedHome; readonly root: string }[] = [];
 /** Barriers a test holds; released in teardown even when its assertions fail. */
 const barriers: (() => void)[] = [];
 /** Work the fixture started and must see settle before it closes dependencies. */
@@ -112,6 +121,10 @@ afterEach(async () => {
       failures.push(cause);
     }
   }
+  for (const { home, root } of sdkHomes.splice(0)) {
+    home.close();
+    stateDirs.push(root);
+  }
   const settled = await Promise.allSettled([
     ...stateDirs.splice(0).map((dir) => rm(dir, { recursive: true, force: true })),
     ...repos.splice(0).flatMap((repo) => [
@@ -150,6 +163,15 @@ function barrier(): { beforeLand: () => Promise<void>; release: () => void; ente
     },
     entered,
   };
+}
+
+/** A promise the test settles by hand: one held SDK open or one controlled answer. */
+function pending<T>(): { readonly promise: Promise<T>; readonly resolve: (value: T) => void } {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((settle) => {
+    resolve = settle;
+  });
+  return { promise, resolve };
 }
 
 interface Hub {
@@ -2361,5 +2383,520 @@ describe("hub foreman timeline route", () => {
     expect(refused.status).toBe(401);
     expect(JSON.stringify(refused.body)).not.toContain(TEST_TOKEN);
     expect(JSON.stringify(refused.body)).not.toContain(wrong);
+  });
+});
+
+describe("hub foreman conversation route", () => {
+  const AT = "2026-12-05T09:00:00.000Z";
+  const TURN_ID = "turn-0001";
+
+  type TurnInput = { readonly factoryId: string; readonly turnId: string; readonly text: string };
+
+  /** A conversation service whose admission the test dictates; `turn` records every call. */
+  function conversationEpisodes(
+    admit: (input: TurnInput) => TurnAdmission,
+    state: { readonly inFlight: boolean; readonly humanSequence: number | null } = {
+      inFlight: false,
+      humanSequence: null,
+    },
+  ): { readonly service: ForemanEpisodeService; readonly turns: TurnInput[] } {
+    const turns: TurnInput[] = [];
+    return {
+      turns,
+      service: {
+        wake: () => Promise.resolve<WakeResult>({ status: "duplicate" }),
+        turn: (input) => {
+          turns.push(input);
+          return Promise.resolve(admit(input));
+        },
+        conversationState: () => state,
+        stop: () => Promise.resolve(),
+      },
+    };
+  }
+
+  /** A real episode service and resident over a fake SDK: the boundary the conversation rides. */
+  function realService(
+    db: LeaseDb,
+    open: (signal: AbortSignal, onLaunched: (pgid: number) => void) => Promise<SdkOpenOutcome>,
+  ): ForemanEpisodeService {
+    const lease = createChildLease();
+    return createForemanEpisodeService({
+      db,
+      runner: { run: () => Promise.resolve({ ok: true, stdout: "", stderr: "" }) },
+      headlessArgs: ["--profile", "headless", "--json", "-"],
+      now: () => Date.parse(AT),
+      lease,
+      resident: (factory) =>
+        createResidentEpisode({
+          db,
+          factoryId: factory,
+          lease,
+          now: () => Date.parse(AT),
+          assert: () => true,
+          open,
+        }),
+    });
+  }
+
+  /** A fake `dsh --profile sdk`: one JSON-RPC frame per line on stdio, in the recorded shapes. */
+  const FAKE_SDK = (body: string): string => `
+import { createInterface } from "node:readline";
+const send = (frame) => process.stdout.write(JSON.stringify(frame) + "\\n");
+const reply = (id, result = {}) => send({ jsonrpc: "2.0", id, result });
+const event = (type, data) => send({ jsonrpc: "2.0", method: "session.event", params: { sessionId: "resident", event: { type, data } } });
+const handlers = new Map();
+const on = (method, handler) => handlers.set(method, handler);
+const rl = createInterface({ input: process.stdin });
+rl.on("line", (line) => {
+  const frame = JSON.parse(line);
+  const handler = handlers.get(frame.method);
+  if (handler === undefined) reply(frame.id);
+  else handler(frame);
+});
+on("initialize", (frame) => reply(frame.id, { serverInfo: { name: "fake", version: "0" } }));
+${body}
+`;
+
+  /** A managed home with one fake executable: the real driver launches it and speaks the wire to it. */
+  function wireSdk(
+    body: string,
+  ): (signal: AbortSignal, onLaunched: (pgid: number) => void) => Promise<SdkOpenOutcome> {
+    const root = mkdtempSync(join(tmpdir(), "mstar-hub-sdk-"));
+    mkdirSync(join(root, "state"));
+    const resolved = resolveManagedHome(join(root, "home"), join(root, "state"));
+    if (!resolved.ok) throw new Error(resolved.message);
+    const home = openManagedHome(resolved);
+    sdkHomes.push({ home, root });
+    const executable = join(home.identity.path, "bin", "wire.mjs");
+    mkdirSync(dirname(executable), { recursive: true });
+    writeFileSync(executable, FAKE_SDK(body));
+    return (signal, onLaunched) =>
+      openSdkSession(
+        { home, executable, patch: join(home.identity.path, "sdk.yml") },
+        { initializeTimeoutMs: 5_000, promptTimeoutMs: 5_000, processLifetimeMs: 60_000, signal, onLaunched },
+      );
+  }
+
+  const admitted = (humanSequence: number): TurnAdmission => ({
+    status: "admitted",
+    turnId: TURN_ID,
+    humanSequence,
+  });
+  const duplicate = (humanSequence: number): TurnAdmission => ({
+    status: "duplicate",
+    turnId: TURN_ID,
+    humanSequence,
+  });
+
+  function append(
+    db: LeaseDb,
+    factory: Factory,
+    kind: ArchiveKind,
+    text: string,
+    wakeId = "wake-1",
+    attempt = 1,
+  ): void {
+    appendArchiveEntry(db, { factoryId: factory.id, wakeId, attempt, kind, occurredAt: AT, text });
+  }
+
+  it("refuses POST /foreman/messages without the bearer", async () => {
+    const { base } = await startHub();
+
+    const refused = await send(
+      base,
+      "POST",
+      "/foreman/messages",
+      { turnId: TURN_ID, text: "hi" },
+      { token: null },
+    );
+
+    expect(refused.status).toBe(401);
+    expect(anErrorBody(refused.body)).toEqual({ code: "UNAUTHORIZED", details: {} });
+  });
+
+  it("refuses a foreign origin on POST /foreman/messages even with the bearer", async () => {
+    const { base } = await startHub();
+
+    const refused = await send(
+      base,
+      "POST",
+      "/foreman/messages",
+      { turnId: TURN_ID, text: "hi" },
+      { origin: "http://evil.example" },
+    );
+
+    expect(refused.status).toBe(403);
+    expect(anErrorBody(refused.body)).toEqual({ code: "ORIGIN_REFUSED", details: {} });
+  });
+
+  it("answers 404 with no factory", async () => {
+    const { service } = conversationEpisodes(() => admitted(1));
+    const { base } = await startHub(0, undefined, { episodes: service });
+
+    const missing = await send(base, "POST", "/foreman/messages", { turnId: TURN_ID, text: "hi" });
+
+    expect(missing.status).toBe(404);
+    expect(anErrorBody(missing.body).code).toBe("NOT_FOUND");
+  });
+
+  it("answers 503 without an episode service", async () => {
+    const { base } = await startHub();
+    await createFactory(base);
+
+    const sent = await send(base, "POST", "/foreman/messages", { turnId: TURN_ID, text: "hi" });
+    const read = await send(base, "GET", "/foreman/conversation");
+
+    expect(sent.status).toBe(503);
+    expect(anErrorBody(sent.body).code).toBe("CONVERSATION_UNAVAILABLE");
+    expect(read.status).toBe(503);
+    expect(anErrorBody(read.body).code).toBe("CONVERSATION_UNAVAILABLE");
+  });
+
+  it("answers 400 for a malformed turnId or blank text", async () => {
+    const { service, turns } = conversationEpisodes(() => admitted(1));
+    const { base } = await startHub(0, undefined, { episodes: service });
+    await createFactory(base);
+
+    const badTurn = await send(base, "POST", "/foreman/messages", { turnId: "short", text: "hi" });
+    const blank = await send(base, "POST", "/foreman/messages", { turnId: TURN_ID, text: "   " });
+    const raw = await fetch(`${base}/foreman/messages`, {
+      method: "POST",
+      headers: {
+        connection: "close",
+        "content-type": "application/json",
+        authorization: `Bearer ${TEST_TOKEN}`,
+      },
+      body: "not json",
+    });
+
+    expect(badTurn.status).toBe(400);
+    expect(anErrorBody(badTurn.body)).toEqual({ code: "BAD_REQUEST", details: {} });
+    expect(blank.status).toBe(400);
+    expect(anErrorBody(blank.body)).toEqual({ code: "BAD_REQUEST", details: {} });
+    expect(raw.status).toBe(400);
+    expect(anErrorBody(await raw.json())).toEqual({ code: "BAD_REQUEST", details: {} });
+    expect(turns).toEqual([]);
+  });
+
+  it("answers 202 admitted", async () => {
+    const { service, turns } = conversationEpisodes(() => admitted(7));
+    const { base } = await startHub(0, undefined, { episodes: service });
+    const factory = await createFactory(base);
+
+    const sent = await send(base, "POST", "/foreman/messages", { turnId: TURN_ID, text: "hello there" });
+
+    expect(sent.status).toBe(202);
+    expect(record(sent.body)).toEqual({ status: "admitted", turnId: TURN_ID, humanSequence: 7 });
+    expect(turns).toEqual([{ factoryId: factory.id, turnId: TURN_ID, text: "hello there" }]);
+  });
+
+  it("answers 200 duplicate with the first sequence", async () => {
+    const { service } = conversationEpisodes(() => duplicate(3));
+    const { base } = await startHub(0, undefined, { episodes: service });
+    await createFactory(base);
+
+    const sent = await send(base, "POST", "/foreman/messages", { turnId: TURN_ID, text: "hello there" });
+
+    expect(sent.status).toBe(200);
+    expect(record(sent.body)).toEqual({ status: "duplicate", turnId: TURN_ID, humanSequence: 3 });
+  });
+
+  it("answers 409 busy", async () => {
+    const { service } = conversationEpisodes(() => ({ status: "busy" }));
+    const { base } = await startHub(0, undefined, { episodes: service });
+    await createFactory(base);
+
+    const sent = await send(base, "POST", "/foreman/messages", { turnId: TURN_ID, text: "hello there" });
+
+    expect(sent.status).toBe(409);
+    expect(anErrorBody(sent.body).code).toBe("BUSY");
+  });
+
+  it("answers 422 with the refusal reason and no row", async () => {
+    const { service } = conversationEpisodes(() => ({ status: "refused", reason: "over-bound" }));
+    const { base, deps } = await startHub(0, undefined, { episodes: service });
+    const factory = await createFactory(base);
+
+    const sent = await send(base, "POST", "/foreman/messages", { turnId: TURN_ID, text: "hello there" });
+
+    expect(sent.status).toBe(422);
+    expect(anErrorBody(sent.body)).toEqual({
+      code: "TURN_REFUSED",
+      details: { reason: "over-bound" },
+    });
+    // A pre-admission refusal writes nothing and never echoes the submitted text.
+    expect(listArchiveEntries(deps.db, factory.id)).toEqual([]);
+    expect(JSON.stringify(sent.body)).not.toContain("hello there");
+  });
+
+  it("keeps 422 for the unmeasurable, sdk-unavailable and latched refusals", async () => {
+    // A latched lease is terminal until restart, so it is refused rather than retried.
+    for (const reason of ["unmeasurable", "sdk-unavailable", "latched"] as const) {
+      const { service } = conversationEpisodes(() => ({ status: "refused", reason }));
+      const { base } = await startHub(0, undefined, { episodes: service });
+      await createFactory(base);
+
+      const sent = await send(base, "POST", "/foreman/messages", { turnId: TURN_ID, text: "hello there" });
+
+      expect(sent.status).toBe(422);
+      expect(anErrorBody(sent.body)).toEqual({ code: "TURN_REFUSED", details: { reason } });
+    }
+  });
+
+  it("answers 503 CONVERSATION_UNAVAILABLE while the Hub is stopping", async () => {
+    const { service } = conversationEpisodes(() => ({ status: "refused", reason: "hub-stopping" }));
+    const { base } = await startHub(0, undefined, { episodes: service });
+    await createFactory(base);
+
+    const sent = await send(base, "POST", "/foreman/messages", { turnId: TURN_ID, text: "hello there" });
+
+    expect(sent.status).toBe(503);
+    expect(anErrorBody(sent.body)).toEqual({
+      code: "CONVERSATION_UNAVAILABLE",
+      details: { reason: "hub-stopping" },
+    });
+  });
+
+  it("GET /foreman/conversation answers the projection and the in-flight marker", async () => {
+    const { service } = conversationEpisodes(() => admitted(1), { inFlight: true, humanSequence: 1 });
+    const { base, deps } = await startHub(0, undefined, { episodes: service });
+    const factory = await createFactory(base);
+    append(deps.db, factory, "human", "hello", "resident:1:1");
+    append(deps.db, factory, "reply", "hi back", "resident:1:1");
+
+    const read = await send(base, "GET", "/foreman/conversation");
+
+    expect(read.status).toBe(200);
+    expect(record(read.body)).toEqual({
+      factoryName: factory.name,
+      entries: [
+        { sequence: 1, occurredAt: AT, role: "human", text: "hello" },
+        { sequence: 2, occurredAt: AT, role: "foreman", text: "hi back" },
+      ],
+      turn: { inFlight: true, humanSequence: 1 },
+    });
+  });
+
+  it("the first read after a restart includes the accounting's failed turn", async () => {
+    const db = await newDb();
+    const episodes = realService(db, () =>
+      Promise.resolve({ ok: false, code: "LAUNCH_FAILED", reclaim: { pgid: null, treeState: null } }),
+    );
+    const { base } = await startHub(0, db, { episodes });
+    const factory = await createFactory(base);
+    // A previous Hub left this turn claimed in an open episode: only restart accounting settles it.
+    const episodeId = "resident:earlier:1";
+    openEpisode(db, {
+      factoryId: factory.id,
+      episodeId,
+      snapshot: JSON.stringify({ standing: FOREMAN_STANDING }),
+    });
+    claimHumanTurn(db, {
+      factoryId: factory.id,
+      turnId: TURN_ID,
+      episodeId,
+      occurredAt: AT,
+      text: "unsettled",
+    });
+
+    const read = await send(base, "GET", "/foreman/conversation");
+
+    expect(read.status).toBe(200);
+    const body = record(read.body);
+    expect(body["entries"]).toEqual([
+      { sequence: 1, occurredAt: AT, role: "human", text: "unsettled" },
+      { sequence: 2, occurredAt: AT, role: "turn-failed", text: "" },
+    ]);
+    expect(body["turn"]).toEqual({ inFlight: false, humanSequence: null });
+    // The settlement is idempotent: a second read adds neither a row nor an entry.
+    const again = await send(base, "GET", "/foreman/conversation");
+    expect(record(again.body)["entries"]).toEqual(body["entries"]);
+    await episodes.stop();
+  });
+
+  it("GET fails 503 with the sequence on a malformed row", async () => {
+    const sentinel = `sk-${"a".repeat(20)}`;
+    const { base, deps } = await startHub(0, undefined, {
+      episodes: conversationEpisodes(() => admitted(1)).service,
+    });
+    const factory = await createFactory(base);
+    append(deps.db, factory, "reply", `credential ${sentinel} leaked`);
+
+    const read = await send(base, "GET", "/foreman/conversation");
+
+    expect(read.status).toBe(503);
+    expect(anErrorBody(read.body)).toEqual({
+      code: "CONVERSATION_UNAVAILABLE",
+      details: { sequence: 1 },
+    });
+    expect(JSON.stringify(read.body)).not.toContain(sentinel);
+  });
+
+  it("the bearer appears in no answer", async () => {
+    const { service } = conversationEpisodes(() => admitted(1));
+    const { base, deps } = await startHub(0, undefined, { episodes: service });
+    const factory = await createFactory(base);
+    append(deps.db, factory, "human", "hello", "resident:1:1");
+
+    const sent = await send(base, "POST", "/foreman/messages", { turnId: TURN_ID, text: "hello" });
+    const read = await send(base, "GET", "/foreman/conversation");
+    const wrong = "wrong-bearer-value";
+    const refused = await send(base, "POST", "/foreman/messages", { turnId: TURN_ID, text: "hello" }, { token: wrong });
+
+    expect(sent.status).toBe(202);
+    expect(read.status).toBe(200);
+    expect(refused.status).toBe(401);
+    for (const body of [sent.body, read.body, refused.body]) {
+      expect(JSON.stringify(body)).not.toContain(TEST_TOKEN);
+      expect(JSON.stringify(body)).not.toContain(wrong);
+    }
+  });
+
+  it("a credential-shaped human text and a credential-shaped reply reach no answer and no console line", async () => {
+    const sentinel = `sk-${"a".repeat(20)}`;
+    const lines: string[] = [];
+    const spies = (["log", "info", "warn", "error"] as const).map((level) =>
+      vi.spyOn(console, level).mockImplementation((...args: unknown[]) => {
+        lines.push(args.map((argument) => String(argument)).join(" "));
+      }),
+    );
+
+    try {
+      // The admitted text crosses to the service and never comes back in its answer.
+      const first = await startHub(0, undefined, {
+        episodes: conversationEpisodes(() => admitted(1)).service,
+      });
+      const factory = await createFactory(first.base);
+      const sent = await send(first.base, "POST", "/foreman/messages", {
+        turnId: TURN_ID,
+        text: `credential ${sentinel}`,
+      });
+      expect(sent.status).toBe(202);
+      expect(JSON.stringify(sent.body)).not.toContain(sentinel);
+
+      // A credential-shaped human row fails the read without echoing the row.
+      append(first.deps.db, factory, "human", `credential ${sentinel}`, "resident:1:1");
+      const humanRead = await send(first.base, "GET", "/foreman/conversation");
+      expect(humanRead.status).toBe(503);
+      expect(JSON.stringify(humanRead.body)).not.toContain(sentinel);
+
+      // A credential-shaped reply fails it the same way.
+      const second = await startHub(0, undefined, {
+        episodes: conversationEpisodes(() => admitted(1)).service,
+      });
+      const other = await createFactory(second.base);
+      append(second.deps.db, other, "human", "hello", "resident:1:1");
+      append(second.deps.db, other, "reply", `credential ${sentinel}`, "resident:1:1");
+      const replyRead = await send(second.base, "GET", "/foreman/conversation");
+      expect(replyRead.status).toBe(503);
+      expect(anErrorBody(replyRead.body)).toEqual({
+        code: "CONVERSATION_UNAVAILABLE",
+        details: { sequence: 2 },
+      });
+      expect(JSON.stringify(replyRead.body)).not.toContain(sentinel);
+    } finally {
+      for (const spy of spies) spy.mockRestore();
+    }
+
+    expect(lines.join("\n")).not.toContain(sentinel);
+  });
+
+  it("answers 202 before the first SDK open settles", async () => {
+    const db = await newDb();
+    const opened = pending<SdkOpenOutcome>();
+    const episodes = realService(db, () => opened.promise);
+    const { base } = await startHub(0, db, { episodes });
+    const factory = await createFactory(base);
+
+    // The open is never released before the answer: the admission is decided, not the SDK.
+    const sent = await send(base, "POST", "/foreman/messages", { turnId: TURN_ID, text: "hello there" });
+
+    expect(sent.status).toBe(202);
+    expect(record(sent.body)).toEqual({ status: "admitted", turnId: TURN_ID, humanSequence: 1 });
+    expect(episodes.conversationState!(factory.id)).toEqual({ inFlight: true, humanSequence: 1 });
+    expect(listArchiveEntries(db, factory.id).map((row) => row.kind)).toEqual(["human"]);
+
+    opened.resolve({ ok: false, code: "LAUNCH_FAILED", reclaim: { pgid: null, treeState: null } });
+    // The post-claim failure settles behind the answer: one controlled outcome and its seal.
+    await vi.waitFor(() =>
+      expect(listArchiveEntries(db, factory.id).map((row) => row.kind)).toEqual([
+        "human",
+        "outcome",
+        "outcome",
+      ]),
+    );
+    expect(episodes.conversationState!(factory.id).inFlight).toBe(false);
+    await episodes.stop();
+  });
+
+  it("a secret-bearing SDK event and provider error body reach neither the answers nor the console", async () => {
+    const secret = `sk-${"c".repeat(32)}`;
+    expect(CREDENTIAL_SHAPES.some((shape) => shape.test(secret))).toBe(true);
+    const lines: string[] = [];
+    const spies = (["log", "info", "warn", "error"] as const).map((level) =>
+      vi.spyOn(console, level).mockImplementation((...args: unknown[]) => {
+        lines.push(args.map((argument) => String(argument)).join(" "));
+      }),
+    );
+
+    const db = await newDb();
+    // Turn one's assistant/message event body, then turn two's provider answer as a JSON-RPC error;
+    // the driver parses and folds both, so only its own boundary stands between them and the answers.
+    const open = wireSdk(`
+let prompts = 0;
+on("session/prompt", (frame) => {
+  prompts += 1;
+  if (prompts === 1) {
+    reply(frame.id, { messageId: "m1" });
+    event("assistant/message", { message: { content: [{ type: "text", text: "answer ${secret}" }], source: { replayState: { response: { stopReason: "stop" } } } } });
+    event("turn/end", { reason: { kind: "completed" } });
+  } else {
+    send({ jsonrpc: "2.0", id: frame.id, error: { code: -32000, message: "provider ${secret}" } });
+  }
+});
+`);
+    const episodes = realService(db, open);
+    const { base } = await startHub(0, db, { episodes });
+    const factory = await createFactory(base);
+
+    try {
+      const sent = await send(base, "POST", "/foreman/messages", { turnId: TURN_ID, text: "hello there" });
+      expect(sent.status).toBe(202);
+      await vi.waitFor(
+        () => expect(listArchiveEntries(db, factory.id).map((row) => row.kind)).toEqual(["human", "reply"]),
+        { timeout: 5_000 },
+      );
+      const read = await send(base, "GET", "/foreman/conversation");
+      expect(read.status).toBe(200);
+      expect(JSON.stringify(read.body)).toContain("answer [redacted]");
+
+      // The second turn's provider error never completes: only a controlled turn-failed entry may appear.
+      const failed = await send(base, "POST", "/foreman/messages", { turnId: "turn-0002", text: "second" });
+      expect(failed.status).toBe(202);
+      await vi.waitFor(
+        () =>
+          expect(listArchiveEntries(db, factory.id).map((row) => row.kind)).toEqual([
+            "human",
+            "reply",
+            "human",
+            "outcome",
+            "outcome",
+          ]),
+        { timeout: 5_000 },
+      );
+      const after = await send(base, "GET", "/foreman/conversation");
+      expect(after.status).toBe(200);
+      expect(JSON.stringify(after.body)).toContain('"role":"turn-failed"');
+      expect(JSON.stringify(after.body)).not.toContain("provider");
+
+      for (const body of [sent.body, read.body, failed.body, after.body]) {
+        expect(JSON.stringify(body)).not.toContain(secret);
+      }
+      expect(lines.join("\n")).not.toContain(secret);
+    } finally {
+      for (const spy of spies) spy.mockRestore();
+      await episodes.stop();
+    }
   });
 });

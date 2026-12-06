@@ -133,6 +133,8 @@ export function timelineTime(
  * `foreman reply: "<archive text>"`. Greedy `.*` anchors the closing quote to the summary's end.
  */
 const REPLY_PARTS = /^(foreman reply: ")(.*)(")$/su;
+/** The Hub frames a human row the same way: `you wrote: "<archive text>"`. */
+const HUMAN_PARTS = /^(you wrote: ")(.*)(")$/su;
 
 function rowParts(record: TimelineRecord): readonly TimelineTextPart[] {
   if (record.kind === "event") {
@@ -150,6 +152,17 @@ function rowParts(record: TimelineRecord): readonly TimelineTextPart[] {
   if (record.kind === "outcome") {
     // The Hub projects only its three controlled outcome sentences.
     return [{ text: record.summary, presentation: "text", lang: "en" }];
+  }
+  if (record.kind === "human") {
+    const human = HUMAN_PARTS.exec(record.summary);
+    if (human !== null) {
+      return [
+        { text: human[1]!, presentation: "text", lang: "en" },
+        // The quoted human text in any language: it inherits the document's language.
+        { text: human[2]!, presentation: "text" },
+        { text: human[3]!, presentation: "text", lang: "en" },
+      ];
+    }
   }
   const reply = REPLY_PARTS.exec(record.summary);
   if (reply !== null) {

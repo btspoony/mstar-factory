@@ -44,6 +44,11 @@ export function reason(cause: unknown): string {
   return cause instanceof Error ? cause.message : String(cause);
 }
 
+/** The resident alarm's one line: its reason carries error text, so it crosses the redaction boundary. */
+export function residentAlarm(detail: string): void {
+  console.error(redact(`hub: foreman resident alarm: ${detail}`));
+}
+
 /** A forced close during startup: its failure is secondary to the startup error. */
 async function closeQuietly(server: Pick<ServerHandle, "close">): Promise<void> {
   try {
@@ -240,8 +245,6 @@ function productionEpisodes(runtime: SigninRuntime, db: LeaseDb): ForemanEpisode
   const lease = createChildLease();
   const generation = loadGeneration();
   const sdkPatch = PROFILE_PATCHES.sdk;
-  // One observer for every alarm: the residents and the shared restart recovery raise through it.
-  const onAlarm = (reason: string): void => console.error(`hub: foreman resident alarm: ${reason}`);
   // One resident target per factory: its restart accounting runs at construction, before its first turn.
   const residents = new Map<FactoryId, ResidentEpisode>();
   const resident = (factoryId: FactoryId): ResidentEpisode => {
@@ -265,7 +268,7 @@ function productionEpisodes(runtime: SigninRuntime, db: LeaseDb): ForemanEpisode
               },
             ),
       assert: () => checkContract(contractsFor(generation).sdk, generation.snapshots.sdk).length === 0,
-      onAlarm,
+      onAlarm: residentAlarm,
     });
     residents.set(factoryId, target);
     return target;
@@ -276,7 +279,7 @@ function productionEpisodes(runtime: SigninRuntime, db: LeaseDb): ForemanEpisode
     headlessArgs,
     lease,
     resident,
-    onAlarm,
+    onAlarm: residentAlarm,
   });
   return {
     wake: (input) => service.wake(input),
