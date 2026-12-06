@@ -14,6 +14,7 @@ import { timelineModel, timelineView, type TimelineTextPart, type TimelineView }
 import fixtureJson from "../design/foreman-conversation.fixture.json" with { type: "json" };
 import type { ConversationFixture } from "../design/fixture.ts";
 import {
+  applyFocus,
   applyHistoryPlacement,
   conversationModel,
   conversationView,
@@ -25,6 +26,7 @@ import {
   planHistoryPaint,
   restoreDraftInto,
   type ConversationModel,
+  type ConversationState,
   type ConversationTextPart,
   type ConversationView,
   type HistoryNode,
@@ -280,6 +282,8 @@ let paintedHistory: Pick<ConversationView, "hasLoaded" | "entries"> = {
 let announcedReply: string | null = null;
 /** The turn whose restored draft already took focus, so later repaints leave focus alone. */
 let restoredDraftTurn: string | null = null;
+/** The state whose focus the policy already applied; a repaint of it moves nothing. */
+let focusedState: ConversationState | "idle" | null = null;
 
 function arrivalKey(model: ConversationModel): string | null {
   if (model.announcement === null) return null;
@@ -314,6 +318,7 @@ function renderConversation(view: ConversationView): void {
   const shown = restored ? conversationView(view, { type: "draft-applied" }) : view;
   const model = conversationModel(shown, conversationFixture);
   conversationState = model;
+  focusedState = applyFocus(focusedState, model, conversationInput, conversationPanel.hidden);
   const paint = JSON.stringify(model);
   const visible = !conversationPanel.hidden;
   const plan = planHistoryPaint(paintedHistory, view, atBottom(), visible);
@@ -382,7 +387,6 @@ function sendDraft(): void {
   const text = conversationInput.value;
   if (text.trim().length === 0) return;
   conversationInput.value = "";
-  conversationInput.focus();
   void conversationFlow.send(text, draftTurnId(conversationFlow.state(), text, () => crypto.randomUUID()));
 }
 

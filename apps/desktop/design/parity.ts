@@ -8,8 +8,11 @@ import {
   conversationModel,
   conversationState,
   conversationView,
+  focusTransition,
   type ConversationEvent,
+  type ConversationState,
   type ConversationView,
+  type FocusTarget,
   type MessageOutcome,
 } from "../src/conversation.ts";
 import {
@@ -638,13 +641,31 @@ function copyKey(fixture: ConversationFixture, text: string | null): string | nu
   return null;
 }
 
+/**
+ * The focus the renderer's transition policy applies while the probe runs: the policy is spent
+ * once per state change, so the compared value is what the panel would actually do, not the row.
+ */
+export function focusOutput(fixture: ConversationFixture, events: readonly ConversationEvent[]): FocusTarget {
+  let view = EMPTY_VIEW;
+  let previous: ConversationState | "idle" | null = null;
+  let focus: FocusTarget = "none";
+  for (const event of events) {
+    view = conversationView(view, event);
+    const model = conversationModel(view, fixture);
+    focus = focusTransition(previous, model);
+    previous = model.state;
+  }
+  return focus;
+}
+
 function implementedState(
   fixture: ConversationFixture,
   row: StateRule,
   variant: StateVariant | null,
 ): ImplementedState {
   const key = variant === null ? row.name : `${row.name}/${variant.status}`;
-  const model = conversationModel(drive(PROBES[key] ?? []), fixture);
+  const events = PROBES[key] ?? [];
+  const model = conversationModel(drive(events), fixture);
   return {
     send: model.controls.sendDisabled ? "off" : "text",
     retry: model.controls.retryVisible
@@ -653,7 +674,7 @@ function implementedState(
         : "available"
       : "hidden",
     composer: model.controls.composerEditable ? "editable" : "cleared",
-    focus: model.focus,
+    focus: focusOutput(fixture, events),
     status: copyKey(fixture, model.status?.text ?? null),
   };
 }

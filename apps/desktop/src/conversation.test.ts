@@ -6,6 +6,7 @@ import type { ConversationEntry, ConversationSnapshot } from "@mstar-factory/hub
 
 import type { ConversationFixture } from "../design/fixture.ts";
 import {
+  applyFocus,
   applyHistoryPlacement,
   conversationModel,
   conversationState,
@@ -14,6 +15,7 @@ import {
   draftTurnId,
   enterSends,
   focusRestoredDraft,
+  focusTarget,
   historyPlacement,
   installOwnerScrollAcknowledgement,
   OWNER_INTENT_WINDOW_MS,
@@ -468,7 +470,7 @@ const matrixProbes: Readonly<Record<string, readonly ConversationEvent[]>> = {
 
 describe("conversationModel fixture rows", () => {
   for (const row of fixture.states) {
-    it(`state ${row.name} takes its status, controls and focus rule from the fixture`, () => {
+    it(`state ${row.name} takes its status, controls and focus policy from the fixture`, () => {
       const probe = matrixProbes[row.name];
       if (probe === undefined) throw new Error(`no probe for fixture row ${row.name}`);
       const model = conversationModel(drive(probe), fixture);
@@ -566,6 +568,39 @@ describe("conversationModel fixture rows", () => {
     expect(model.status).toBeNull();
     expect(model.controls.sendDisabled).toBe(false);
     expect(model.controls.composerEditable).toBe(true);
+  });
+});
+
+describe("focus policy", () => {
+  const composer = { focus: vi.fn() };
+
+  it("the design states map to their focus target and every other state moves nothing", () => {
+    expect(focusTarget("sending")).toBe("composer");
+    expect(focusTarget("busy")).toBe("draft");
+    expect(focusTarget("failure before admission")).toBe("draft");
+    expect(focusTarget("failure after admission")).toBe("none");
+    expect(focusTarget("idle")).toBe("none");
+  });
+
+  it("focus is spent once per state change; a repaint and a none target leave focus alone", () => {
+    composer.focus.mockClear();
+    const sending = { state: "sending" as const, focus: "composer" as const };
+    let previous = applyFocus(null, sending, composer, false);
+    expect(composer.focus).toHaveBeenCalledTimes(1);
+    previous = applyFocus(previous, sending, composer, false);
+    expect(composer.focus).toHaveBeenCalledTimes(1);
+    previous = applyFocus(previous, { state: "thinking", focus: "none" }, composer, false);
+    expect(composer.focus).toHaveBeenCalledTimes(1);
+    expect(previous).toBe("thinking");
+  });
+
+  it("a closed panel never takes focus, and its transition is still spent", () => {
+    composer.focus.mockClear();
+    const next = applyFocus(null, { state: "busy", focus: "draft" }, composer, true);
+    expect(next).toBe("busy");
+    expect(composer.focus).not.toHaveBeenCalled();
+    applyFocus(next, { state: "busy", focus: "draft" }, composer, false);
+    expect(composer.focus).not.toHaveBeenCalled();
   });
 });
 
@@ -1291,6 +1326,24 @@ describe("conversation flow lifecycle", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+});
+
+describe("shipped renderer focus wiring", () => {
+  const main = readFileSync(new URL("./main.ts", import.meta.url), "utf8");
+  const renderer = main.slice(
+    main.indexOf("function renderConversation"),
+    main.indexOf("const conversationFlow"),
+  );
+
+  // main.ts owns the DOM, so its policy hookup is asserted at the renderer that paints each state.
+  it("the renderer spends the focus policy for the state it paints", () => {
+    expect(renderer).toMatch(/focusedState\s*=\s*applyFocus\(focusedState, model,/);
+  });
+
+  it("open and close keep their own focus moves", () => {
+    expect(main).toMatch(/conversationPanel\.focus\(\)/);
+    expect(main).toMatch(/conversationLauncher\.focus\(\)/);
   });
 });
 

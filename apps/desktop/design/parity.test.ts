@@ -15,6 +15,7 @@ import {
 import type { ConversationFixture, StateRule, StateVariant } from "./fixture.ts";
 import {
   compareParity,
+  focusOutput,
   formatParity,
   PROBES,
   type ImplementedState,
@@ -60,8 +61,8 @@ function copyKey(text: string | null): string | null {
 
 function implementedState(row: StateRule, variant: StateVariant | null): ImplementedState {
   const key = variant === null ? row.name : `${row.name}/${variant.status}`;
-  const view = drive(PROBES[key] ?? []);
-  const model = conversationModel(view, fixture);
+  const events = PROBES[key] ?? [];
+  const model = conversationModel(drive(events), fixture);
   return {
     send: model.controls.sendDisabled ? "off" : "text",
     retry: model.controls.retryVisible
@@ -70,7 +71,7 @@ function implementedState(row: StateRule, variant: StateVariant | null): Impleme
         : "available"
       : "hidden",
     composer: model.controls.composerEditable ? "editable" : "cleared",
-    focus: model.focus,
+    focus: focusOutput(fixture, events),
     status: copyKey(model.status?.text ?? null),
   };
 }

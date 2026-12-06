@@ -317,6 +317,44 @@ export function conversationState(view: ConversationView): ConversationState | "
   return view.entries.length === 0 ? "empty" : "idle";
 }
 
+/** Where a state transition sends focus; `none` leaves the owner's focus alone. */
+export type FocusTarget = "none" | "composer" | "draft";
+
+/** The states whose row asks focus to move; every other state moves nothing. */
+export function focusTarget(state: ConversationState | "idle"): FocusTarget {
+  switch (state) {
+    case "sending":
+      return "composer";
+    case "busy":
+    case "failure before admission":
+      return "draft";
+    default:
+      return "none";
+  }
+}
+
+/** The model's policy output, spent once: a repaint of the same state moves nothing. */
+export function focusTransition(
+  previous: ConversationState | "idle" | null,
+  model: Pick<ConversationModel, "state" | "focus">,
+): FocusTarget {
+  return model.state === previous ? "none" : model.focus;
+}
+
+/**
+ * Applies that policy to the composer; a hidden panel never takes focus, but the transition is
+ * still spent so reopening keeps the panel's own focus.
+ */
+export function applyFocus(
+  previous: ConversationState | "idle" | null,
+  model: Pick<ConversationModel, "state" | "focus">,
+  composer: Pick<ComposerSurface, "focus">,
+  panelHidden: boolean,
+): ConversationState | "idle" {
+  if (!panelHidden && focusTransition(previous, model) !== "none") composer.focus();
+  return model.state;
+}
+
 export type ConversationTextPart = { readonly text: string; readonly lang?: "en" };
 
 export type HistoryNode =
@@ -331,7 +369,7 @@ export interface ConversationModel {
   readonly status: ConversationTextPart | null;
   readonly attention: boolean;
   readonly controls: { readonly sendDisabled: boolean; readonly retryVisible: boolean; readonly retryDisabled: boolean; readonly composerEditable: boolean; readonly newReplyVisible: boolean };
-  readonly focus: "none" | "composer" | "draft";
+  readonly focus: FocusTarget;
   readonly historyBusy: boolean;
   readonly nodes: readonly HistoryNode[];
   /** Only the groups the view did not have, keyed by their stable entry sequence; `null` when none. */
@@ -447,7 +485,7 @@ export function conversationModel(
       composerEditable: ready?.composer === "editable",
       newReplyVisible: newReplyVisible(view),
     },
-    focus: ready?.focus ?? "none",
+    focus: focusTarget(state),
     historyBusy: ready?.history === "loading",
     nodes,
     announcement,
