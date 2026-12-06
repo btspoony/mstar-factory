@@ -95,6 +95,8 @@ export interface AlarmAccess {
     factoryId: FactoryId,
     input: { readonly alarmId: string; readonly operatorId: string },
   ): Result<AlarmProjection>;
+  /** The attempt's durable `CARRIER_UNAVAILABLE` alarm, or null; absent when no lookup exists. */
+  findCarrier?(factoryId: FactoryId, attemptId: string): Result<AlarmProjection | null>;
 }
 
 export interface ServerHandle {
@@ -505,11 +507,27 @@ async function handle(
     if (factory === undefined) {
       return fail(res, { code: "NOT_FOUND", message: "no factory", details: {} });
     }
-    const projected = projectTimeline(listArchiveEntries(deps.db, factory.id));
+    const alarms = deps.alarms;
+    const findCarrier = alarms?.findCarrier;
+    // The outcome row's attempt is the alarm occurrence key. A read failure is unknown, not absent.
+    const alarmFor =
+      alarms === undefined || findCarrier === undefined
+        ? undefined
+        : (attemptId: string): AlarmProjection | null | undefined => {
+            const found = findCarrier.call(alarms, factory.id, attemptId);
+            return found.ok ? found.value : undefined;
+          };
+    const projected = projectTimeline(listArchiveEntries(deps.db, factory.id), alarmFor);
     if (!projected.ok) {
-      return reject(res, 503, "TIMELINE_UNAVAILABLE", "the foreman timeline could not be projected", {
-        sequence: projected.sequence,
-      });
+      return reject(
+        res,
+        503,
+        "TIMELINE_UNAVAILABLE",
+        "the foreman timeline could not be projected",
+        projected.reason === "carrier-outcome-unavailable"
+          ? { sequence: projected.sequence, reason: projected.reason }
+          : { sequence: projected.sequence },
+      );
     }
     json(res, 200, { factoryName: redact(factory.name), records: projected.records });
     return;

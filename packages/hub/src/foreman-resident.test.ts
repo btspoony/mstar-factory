@@ -1382,4 +1382,41 @@ describe("carrier readiness", () => {
     expect(recorded).toHaveLength(1);
     expect(rows(db, "outcome").map((row) => row.text)).toContain(OUTCOME_CARRIER_UNAVAILABLE_NO_ALARM);
   });
+
+  it.each(["HOME_CHANGED", "LAUNCH_FAILED"] as const)(
+    "routes a post-claim %s open refusal through the carrier outcome",
+    async (code) => {
+      const db = open(await newDir());
+      const recorded: string[] = [];
+      const rig = resident(db, {
+        carrier: fakeCarrier(recorded),
+        open: () => Promise.resolve({ ok: false, code, reclaim: { pgid: null, treeState: null } }),
+      });
+
+      const result = await rig.episode.submit({ turnId: "turn-1", text: "hello" });
+      await idle(rig.episode);
+
+      expect(result).toMatchObject({ status: "admitted", humanSequence: 1 });
+      expect(recorded).toHaveLength(1);
+      expect(recorded[0]).toMatch(/:1$/);
+      expect(rows(db, "outcome").map((row) => row.text)).toContain(OUTCOME_CARRIER_UNAVAILABLE_NO_ALARM);
+      expect(rig.episode.isOpen()).toBe(false);
+    },
+  );
+
+  it("keeps a cancelled open out of the carrier outcome", async () => {
+    const db = open(await newDir());
+    const recorded: string[] = [];
+    const rig = resident(db, {
+      carrier: fakeCarrier(recorded),
+      open: () => Promise.resolve({ ok: false, code: "CANCELLED", reclaim: { pgid: null, treeState: null } }),
+    });
+
+    await rig.episode.submit({ turnId: "turn-1", text: "hello" });
+    await idle(rig.episode);
+
+    expect(recorded).toEqual([]);
+    expect(rows(db, "outcome").map((row) => row.text)).toContain(OUTCOME_TURN_ABORTED);
+    expect(rows(db, "outcome").map((row) => row.text)).not.toContain(OUTCOME_CARRIER_UNAVAILABLE_NO_ALARM);
+  });
 });

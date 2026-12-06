@@ -11,6 +11,7 @@ import { guardedEnv } from "./guard.ts";
 import type { ManagedHome } from "./managed-home.ts";
 import {
   awaitTreeGone,
+  isAborted,
   launchTree,
   OUTPUT_LIMIT_BYTES,
   terminateAndReclaim,
@@ -484,6 +485,8 @@ class ResidentWire {
 /** Launches one tree, then `initialize`. A failure reports what its reclaim proved; it never leaves an unproven tree unreported. */
 export async function openSdkSession(target: SdkRunnerTarget, options: SdkOpenOptions): Promise<SdkOpenOutcome> {
   const { home } = target;
+  // The operator's cancel outranks every launch refusal, including a changed home.
+  if (isAborted(options.signal)) return { ok: false, code: "CANCELLED", reclaim: NO_PROCESS };
   try {
     home.verify();
   } catch {
