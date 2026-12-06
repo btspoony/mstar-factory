@@ -306,7 +306,7 @@ function settlePendingEscalation(
     let recovered: Result<RecoveryMarkerOutcome>;
     try {
       recovered = withBusyTimeout(db, deadline - fresh, () =>
-        recordRecoveryMarker(db, { factoryId, intentId, deadlineMs: deadline }),
+        recordRecoveryMarker(db, { factoryId, intentId, deadlineMs: deadline }, clock.now),
       );
     } catch {
       // SQLITE_BUSY after the bounded wait is a controlled failure, not a marker.

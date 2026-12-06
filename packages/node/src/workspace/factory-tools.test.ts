@@ -728,7 +728,9 @@ describe("claim lease timing", () => {
     const blocker = new DatabaseSync(owner.db.path);
     blocker.exec("BEGIN IMMEDIATE");
     const started = Date.now();
-    // Each read advances 1.6 s, so the takeover sees ~200 ms of budget left when it must wait.
+    // Each read advances 1.6 s, so the takeover sees ~200 ms of budget left when it must wait. The
+    // held writer lock is what refuses this attempt (SQLITE_BUSY against that remaining budget);
+    // the under-lock deadline check has its own uncontended test below in this suite.
     let virtual = 0;
     const clock: EscalationClock = {
       now: () => (virtual += 1_600),
@@ -1069,7 +1071,7 @@ describe("claim lease timing", () => {
     expect(intentStates(owner)).toEqual(["committed"]);
   });
 
-  it("writes no takeover or marker when its lock is acquired past the deadline", () => {
+  it("refuses an expired virtual deadline under the lock without a marker", () => {
     const owner = open();
     const recorded = recordIntent(owner.db, {
       cellId: null,
@@ -1078,37 +1080,40 @@ describe("claim lease timing", () => {
       idempotencyKey: "escalate_to_human:req-under-lock-expiry",
     });
     if (!recorded.ok || recorded.value.outcome !== "recorded") {
-      throw new Error("the lapsed intent was not recorded");
+      throw new Error("the live-claim intent was not recorded");
     }
-    const { intent, claimToken } = recorded.value;
-    owner.db.connection
-      .prepare("UPDATE factory_intent_log SET claim_expires_at = 0 WHERE intent_id = ?")
-      .run(intent.intentId);
+    const { intent } = recorded.value;
+    const readClaim = () =>
+      owner.db.connection
+        .prepare("SELECT claim_token, claim_expires_at FROM factory_intent_log WHERE intent_id = ?")
+        .get(intent.intentId) as unknown as {
+        readonly claim_token: string | null;
+        readonly claim_expires_at: number | null;
+      };
+    const before = readClaim();
 
-    // The lock is free and acquired at once, but the deadline passed: the fresh under-lock check
-    // must roll back with no takeover, no marker, and no recovery token.
-    const recovered = recordRecoveryMarker(owner.db, {
-      factoryId: owner.factoryId,
-      intentId: intent.intentId,
-      deadlineMs: Date.now() - 1,
-    });
+    // The lock is free and taken at once, and the claim is still live: only the under-lock deadline
+    // check can refuse. Its virtual now is past the deadline while the wall clock is not, so a
+    // regression back to `Date.now` would report the live claim instead of an expired deadline.
+    const deadlineMs = Date.now() + 30_000;
+    const recovered = recordRecoveryMarker(
+      owner.db,
+      { factoryId: owner.factoryId, intentId: intent.intentId, deadlineMs },
+      () => deadlineMs + 1,
+    );
     expect(recovered.ok).toBe(true);
     if (!recovered.ok) return;
     expect(recovered.value.outcome).toBe("expired");
 
-    const claim = owner.db.connection
-      .prepare("SELECT claim_token, claim_expires_at FROM factory_intent_log WHERE intent_id = ?")
-      .get(intent.intentId) as unknown as {
-      readonly claim_token: string | null;
-      readonly claim_expires_at: number | null;
-    };
-    expect(claim.claim_token).toBe(claimToken);
-    expect(claim.claim_expires_at).toBe(0);
+    // No takeover, no marker, and no recovery token left behind.
+    expect(readClaim()).toEqual(before);
     expect(alarms(owner)).toEqual([]);
   });
 
   it("keeps startup recovery's writer wait at the 5 s bound", () => {
     const owner = open();
+    // A claim must outlive the longest protected write this process can wait on.
+    expect(INTENT_CLAIM_TTL_MS).toBeGreaterThan(5_000);
     const crashed = unconfirmedCommit(owner, "req-startup-orphan");
     expect(crashed.status).toBe("reconciliation_required");
 

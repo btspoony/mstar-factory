@@ -457,8 +457,10 @@ export type RecoveryMarkerOutcome =
 
 /**
  * Takes over a pending intent whose claim is absent or lapsed and writes its `PENDING_TOOL_CALL`
- * marker in one transaction. The deadline is re-read under the lock: a wait that spent the caller's
- * budget rolls back with no takeover, no marker, and no recovery token left behind.
+ * marker in one transaction. The deadline is re-read under the lock with the caller's clock: a wait
+ * that spent the caller's budget rolls back with no takeover, no marker, and no recovery token left
+ * behind. The settlement path passes its escalation clock (`Date.now` in production); an injected
+ * clock makes this check testable.
  */
 export function recordRecoveryMarker(
   db: FactoryNotepadDb,
@@ -467,11 +469,12 @@ export function recordRecoveryMarker(
     readonly intentId: string;
     readonly deadlineMs: number;
   },
+  now: () => number = Date.now,
 ): Result<RecoveryMarkerOutcome> {
   db.connection.exec("BEGIN IMMEDIATE");
   try {
-    const now = Date.now();
-    if (now >= input.deadlineMs) {
+    const at = now();
+    if (at >= input.deadlineMs) {
       db.connection.exec("ROLLBACK");
       return ok({ outcome: "expired" });
     }
@@ -489,7 +492,7 @@ export function recordRecoveryMarker(
       db.connection.exec("ROLLBACK");
       return ok({ outcome: "settled" });
     }
-    if (owner.claim_expires_at !== null && owner.claim_expires_at > now) {
+    if (owner.claim_expires_at !== null && owner.claim_expires_at > at) {
       db.connection.exec("ROLLBACK");
       return ok({ outcome: "live" });
     }
@@ -502,7 +505,7 @@ export function recordRecoveryMarker(
           WHERE intent_id = ? AND state = 'pending'
             AND (claim_expires_at IS NULL OR claim_expires_at <= ?)`,
       )
-      .run(claimToken, now + INTENT_CLAIM_TTL_MS, input.intentId, now);
+      .run(claimToken, at + INTENT_CLAIM_TTL_MS, input.intentId, at);
     if (taken.changes === 0) {
       db.connection.exec("ROLLBACK");
       return ok({ outcome: "live" });

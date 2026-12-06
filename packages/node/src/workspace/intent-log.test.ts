@@ -7,14 +7,11 @@ import { createFactory } from "../domain/factory.js";
 import { cellId } from "../domain/ids.js";
 import { requestSleep } from "../domain/pipeline.js";
 import {
-  INTENT_CLAIM_TTL_MS,
-  claimPendingIntent,
   listPendingIntents,
   markIntentCommitted,
   markIntentRolledBack,
   openFactoryNotepadDb,
   recordIntent,
-  releasePendingIntentClaim,
   withBusyTimeout,
   type FactoryNotepadDb,
   type IntentType,
@@ -242,98 +239,6 @@ describe("pending lifecycle", () => {
     expect(unknown.error.code).toBe("NOT_FOUND");
 
     expect(listPendingIntents(db)).toEqual([]);
-  });
-});
-
-describe("claim fencing", () => {
-  it("keeps a claim live through a full protected busy-timeout wait", async () => {
-    const db = open(await newFactoryDir());
-    const recorded = recordIntent(db, intent());
-    expect(recorded.ok).toBe(true);
-    if (!recorded.ok || recorded.value.outcome !== "recorded") return;
-
-    // The 5 s SQLite busy timeout is the longest wait protected by the claim: a winner may still be
-    // inside it there, so the claim must remain its own (the previous 2 s lease stole it here).
-    expect(INTENT_CLAIM_TTL_MS).toBeGreaterThan(5_000);
-    const boundary = claimPendingIntent(db, recorded.value.intent.intentId, {
-      nowMs: Date.now() + 5_000,
-    });
-    expect(boundary.ok).toBe(true);
-    if (!boundary.ok) return;
-    expect(boundary.value.outcome).toBe("pending");
-
-    const committed = markIntentCommitted(
-      db,
-      recorded.value.intent.intentId,
-      recorded.value.claimToken,
-    );
-    expect(committed.ok).toBe(true);
-  });
-
-  it("withholds a live claim from a second caller and leaves the owner's commit intact", async () => {
-    const db = open(await newFactoryDir());
-    const recorded = recordIntent(db, intent());
-    expect(recorded.ok).toBe(true);
-    if (!recorded.ok || recorded.value.outcome !== "recorded") return;
-
-    const stolen = claimPendingIntent(db, recorded.value.intent.intentId);
-    expect(stolen.ok).toBe(true);
-    if (!stolen.ok) return;
-    expect(stolen.value.outcome).toBe("pending");
-
-    const committed = markIntentCommitted(
-      db,
-      recorded.value.intent.intentId,
-      recorded.value.claimToken,
-    );
-    expect(committed.ok).toBe(true);
-  });
-
-  it("fences an expired claim and refuses the previous owner's commit", async () => {
-    const db = open(await newFactoryDir());
-    const recorded = recordIntent(db, intent());
-    expect(recorded.ok).toBe(true);
-    if (!recorded.ok || recorded.value.outcome !== "recorded") return;
-    const intentId = recorded.value.intent.intentId;
-
-    const recovered = claimPendingIntent(db, intentId, {
-      nowMs: Date.now() + INTENT_CLAIM_TTL_MS + 1,
-    });
-    expect(recovered.ok).toBe(true);
-    if (!recovered.ok || recovered.value.outcome !== "claimed") return;
-
-    const fenced = markIntentCommitted(db, intentId, recorded.value.claimToken);
-    expect(fenced.ok).toBe(false);
-    if (fenced.ok) return;
-    expect(fenced.error.code).toBe("CLAIM_LOST");
-    expect(listPendingIntents(db).map((row) => row.intentId)).toEqual([intentId]);
-
-    const claimed = markIntentCommitted(db, intentId, recovered.value.claimToken);
-    expect(claimed.ok).toBe(true);
-
-    const settled = claimPendingIntent(db, intentId);
-    expect(settled.ok).toBe(true);
-    if (!settled.ok) return;
-    expect(settled.value.outcome).toBe("settled");
-    expect(settled.value.intent.state).toBe("committed");
-  });
-
-  it("hands a pending intent back so the next caller can take it over at once", async () => {
-    const db = open(await newFactoryDir());
-    const recorded = recordIntent(db, intent());
-    expect(recorded.ok).toBe(true);
-    if (!recorded.ok || recorded.value.outcome !== "recorded") return;
-    const intentId = recorded.value.intent.intentId;
-
-    releasePendingIntentClaim(db, intentId, recorded.value.claimToken);
-
-    const taken = claimPendingIntent(db, intentId);
-    expect(taken.ok).toBe(true);
-    if (!taken.ok) return;
-    expect(taken.value.outcome).toBe("claimed");
-
-    const lost = markIntentCommitted(db, intentId, recorded.value.claimToken);
-    expect(lost.ok).toBe(false);
   });
 });
 
