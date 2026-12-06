@@ -20,12 +20,15 @@ import {
   ALARM_MESSAGES,
   appendArchiveEntry,
   cellId,
+  escalateToHuman,
   factoryId,
+  listPendingIntents,
   MAX_ALARM_READ_LIMIT,
   openFactoryNotepad,
   openLeaseDb,
   recordAlarm,
   resolveFactoryRuntimeContext,
+  type FactoryId,
   type FactoryNotepadOwner,
   type LeaseDb,
 } from "@mstar-factory/node";
@@ -1827,6 +1830,131 @@ describe("hub episode wiring", () => {
     } finally {
       await stop(hub.server, hub.db);
       notepad?.close();
+    }
+  }, 30_000);
+
+  it("reconciles a pending escalation when the production owner reopens after a restart", async () => {
+    const handedOver = await managedRuntime();
+    const state = stateDir();
+    vi.spyOn(console, "log").mockImplementation(() => undefined);
+
+    // First start only registers the factory in the lease DB; its notepad outlives the process.
+    const first = await startListener(
+      { dir: state },
+      0,
+      trackingSeams({ runtime: handedOver, createSignin: () => stubSignin(), operatorId: "operator-a" }),
+    );
+    let id: FactoryId | undefined;
+    try {
+      const created = await callHub(first, "POST", "/factories", { name: "restart factory" });
+      expect(created.status).toBe(201);
+      id = factoryId(created.body["id"] as string);
+    } finally {
+      await stop(first.server, first.db);
+    }
+    if (id === undefined) throw new Error("the factory was not created");
+
+    // The crash window a restart finds: a durable action alarm and a pending intent whose commit
+    // never completed. The owner closes before the Hub starts again.
+    const context = resolveFactoryRuntimeContext({ stateDir: state, factoryId: id });
+    if (!context.ok) throw new Error(context.error.message);
+    const crashedOwner = openFactoryNotepad(context.value);
+    crashedOwner.db.connection.exec(
+      "CREATE TRIGGER block_commit BEFORE UPDATE ON factory_intent_log BEGIN SELECT RAISE(ABORT, 'commit blocked'); END",
+    );
+    const crashed = escalateToHuman(crashedOwner, { requestId: "restart-1", reasonCode: "ACTION_REQUIRED" });
+    crashedOwner.db.connection.exec("DROP TRIGGER block_commit");
+    crashedOwner.close();
+    expect(crashed.status).toBe("reconciliation_required");
+
+    const hub = await startListener(
+      { dir: state },
+      0,
+      trackingSeams({ runtime: handedOver, createSignin: () => stubSignin(), operatorId: "operator-a" }),
+    );
+    try {
+      // The first production owner open after restart reconciles before this factory is admitted.
+      const read = await callHub(hub, "GET", `/factories/${id}/alarms`);
+      expect(read.status).toBe(200);
+      const alarms = read.body["alarms"] as readonly Record<string, unknown>[];
+      expect(alarms).toHaveLength(2);
+      const action = alarms.find((alarm) => alarm["code"] === "HUMAN_ACTION_REQUIRED");
+      const pending = alarms.find((alarm) => alarm["code"] === "PENDING_TOOL_CALL");
+      expect(action?.["alarmId"]).toBe(crashed.alarm?.alarmId);
+      expect(action?.["reasonCode"]).toBe("ACTION_REQUIRED");
+      expect(pending).toMatchObject({
+        reasonCode: "RECONCILIATION_REQUIRED",
+        intentId: crashed.intentId,
+        occurrenceId: crashed.intentId,
+        state: "open",
+      });
+
+      // The production composition holds this owner: the intent is still pending, never replayed.
+      const live = openFactoryNotepad(context.value);
+      expect(listPendingIntents(live.db).map((intent) => intent.intentId)).toEqual([crashed.intentId]);
+
+      const ack = await callHub(
+        hub,
+        "POST",
+        `/factories/${id}/alarms/${String(pending?.["alarmId"])}/acknowledge`,
+        {},
+      );
+      expect(ack.status).toBe(200);
+      expect(ack.body["alarm"]).toMatchObject({ state: "acknowledged", acknowledgedBy: "operator-a" });
+
+      const after = await callHub(hub, "GET", `/factories/${id}/alarms`);
+      const afterAlarms = after.body["alarms"] as readonly Record<string, unknown>[];
+      expect(afterAlarms).toHaveLength(2);
+      expect(afterAlarms.find((alarm) => alarm["code"] === "PENDING_TOOL_CALL")?.["state"]).toBe(
+        "acknowledged",
+      );
+      // Acknowledgement neither replays the escalation nor clears the pending intent.
+      expect(listPendingIntents(live.db).map((intent) => intent.intentId)).toEqual([crashed.intentId]);
+    } finally {
+      await stop(hub.server, hub.db);
+    }
+  }, 30_000);
+
+  it("refuses the factory surface when restart reconciliation cannot read the notepad", async () => {
+    const handedOver = await managedRuntime();
+    const state = stateDir();
+    vi.spyOn(console, "log").mockImplementation(() => undefined);
+
+    const first = await startListener(
+      { dir: state },
+      0,
+      trackingSeams({ runtime: handedOver, createSignin: () => stubSignin(), operatorId: "operator-a" }),
+    );
+    let id: FactoryId | undefined;
+    try {
+      const created = await callHub(first, "POST", "/factories", { name: "unreadable factory" });
+      expect(created.status).toBe(201);
+      id = factoryId(created.body["id"] as string);
+    } finally {
+      await stop(first.server, first.db);
+    }
+    if (id === undefined) throw new Error("the factory was not created");
+
+    const context = resolveFactoryRuntimeContext({ stateDir: state, factoryId: id });
+    if (!context.ok) throw new Error(context.error.message);
+    const broken = openFactoryNotepad(context.value);
+    // The intent table is replaced by a same-named table with the wrong columns, so reopening cannot
+    // recreate a usable schema and the pending read fails rather than reporting an empty queue.
+    broken.db.connection.exec("ALTER TABLE factory_intent_log RENAME TO factory_intent_log_hidden");
+    broken.db.connection.exec("CREATE TABLE factory_intent_log (junk TEXT)");
+    broken.close();
+
+    const hub = await startListener(
+      { dir: state },
+      0,
+      trackingSeams({ runtime: handedOver, createSignin: () => stubSignin(), operatorId: "operator-a" }),
+    );
+    try {
+      const read = await callHub(hub, "GET", `/factories/${id}/alarms`);
+      expect(read.status).toBe(500);
+      expect((read.body["error"] as Record<string, unknown>)["code"]).toBe("FACTORY_NOTEPAD_UNAVAILABLE");
+    } finally {
+      await stop(hub.server, hub.db);
     }
   }, 30_000);
 

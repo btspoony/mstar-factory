@@ -126,6 +126,8 @@ describe("factory-tools cli", () => {
       [],
       base.slice(0, -1),
       [...base, "--summary", "legacy"],
+      [...base, "--message", "legacy"],
+      [...base, "--detail", "legacy"],
       [...base, "--factory-dir", "/tmp/elsewhere"],
       [...base, "--reason-code", "BLOCKED"],
       ["positional", ...base],
@@ -137,6 +139,25 @@ describe("factory-tools cli", () => {
       expect(raw).toContain("usage: factory-tools");
     }
     expect(existsSync(join(stateDir, "factories"))).toBe(false);
+  });
+
+  it("applies the core input rule before creating any factory state", () => {
+    const stateDir = newStateDir();
+    const cases: readonly (readonly string[])[] = [
+      argvFor(stateDir, "req-fresh", "CARRIER_UNAVAILABLE"),
+      argvFor(stateDir, "req-fresh", "RECONCILIATION_REQUIRED"),
+      argvFor(stateDir, "req-fresh", "action_required"),
+      argvFor(stateDir, "req-fresh", "ACTION_REQUIRED "),
+      argvFor(stateDir, "x".repeat(129), "ACTION_REQUIRED"),
+      argvFor(stateDir, " req-fresh", "ACTION_REQUIRED"),
+    ];
+    for (const argv of cases) {
+      const { code, raw } = run(argv);
+      expect(code, JSON.stringify(argv)).toBe(2);
+      expect(raw).toContain("usage: factory-tools");
+    }
+    expect(existsSync(join(stateDir, "factories"))).toBe(false);
+    expect(existsSync(join(stateDir, "notepad.sqlite"))).toBe(false);
   });
 
   it("prints the usage for --help and writes nothing", () => {
@@ -171,9 +192,8 @@ describe("factory-tools cli", () => {
     );
 
     const invalid = run(argvFor(stateDir, "req-cli-2", "CARRIER_UNAVAILABLE"));
-    expect(invalid.code).toBe(1);
-    expect(invalid.body.status).toBe("refused");
-    expect(invalid.body.message).toBe("The escalation was refused. No new alarm was recorded.");
+    expect(invalid.code).toBe(2);
+    expect(invalid.raw).toContain("usage: factory-tools");
 
     const owner = openOwner(stateDir);
     expect(count(owner, "factory_intent_log")).toBe(1);

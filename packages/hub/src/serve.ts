@@ -9,6 +9,7 @@ import {
   openFactoryNotepad,
   OPERATOR_ID_PATTERN,
   openLeaseDb,
+  reconcilePendingEscalations,
   resolveFactoryRuntimeContext,
   type FactoryId,
   type FactoryNotepadDb,
@@ -324,13 +325,22 @@ function productionEpisodes(
     if (cached !== undefined) return { ok: true, value: cached };
     const resolved = resolveFactoryRuntimeContext({ stateDir, factoryId });
     if (!resolved.ok) return resolved;
+    let owner: FactoryNotepadOwner;
     try {
-      const owner = openFactoryNotepad(resolved.value);
-      notepads.push(owner);
-      owners.set(factoryId, owner);
+      owner = openFactoryNotepad(resolved.value);
     } catch (cause) {
       return err("FACTORY_NOTEPAD_UNAVAILABLE", `The factory notepad could not be opened: ${reason(cause)}`);
     }
+    // The production startup boundary for this factory: a pending intent discovered after a restart
+    // is reported with its PENDING_TOOL_CALL alarm before any admission, never replayed, and a
+    // failed discovery refuses instead of continuing with an empty queue.
+    const reconciled = reconcilePendingEscalations(owner);
+    if (!reconciled.ok) {
+      owner.close();
+      return err("FACTORY_NOTEPAD_UNAVAILABLE", "The factory notepad could not be reconciled");
+    }
+    notepads.push(owner);
+    owners.set(factoryId, owner);
     contexts.set(factoryId, resolved.value);
     return resolved;
   };

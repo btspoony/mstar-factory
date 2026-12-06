@@ -32,8 +32,10 @@ export {
 } from "./workspace/alarm-log.ts";
 export {
   escalateToHuman,
+  escalationInput,
   reconcilePendingEscalations,
   ESCALATE_OPERATION,
+  type EscalationInput,
   type EscalationResult,
   type EscalationStatus,
 } from "./workspace/factory-tools.ts";

@@ -85,6 +85,12 @@ function unconfirmedCommit(owner: FactoryNotepadOwner, requestId: string): Escal
   }
 }
 
+function reconcile(owner: FactoryNotepadOwner): readonly EscalationResult[] {
+  const result = reconcilePendingEscalations(owner);
+  if (!result.ok) throw new Error(result.error.message);
+  return result.value;
+}
+
 afterEach(() => {
   for (const owner of owners.splice(0)) owner.close();
   for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
@@ -292,7 +298,7 @@ describe("pending escalation reconciliation", () => {
     const originalAlarm = crashed.alarm;
     expect(originalAlarm).not.toBeNull();
 
-    const [reported] = reconcilePendingEscalations(owner);
+    const [reported] = reconcile(owner);
     expect(reported?.status).toBe("reconciliation_required");
     expect(reported?.code).toBe("PENDING_TOOL_CALL");
     expect(reported?.message).toBe(RECONCILIATION_COPY);
@@ -305,7 +311,7 @@ describe("pending escalation reconciliation", () => {
     expect(alarms(owner)).toHaveLength(2);
     expect(alarms(owner).find((alarm) => alarm.alarmId === originalAlarm?.alarmId)).toEqual(originalAlarm);
 
-    const [again] = reconcilePendingEscalations(owner);
+    const [again] = reconcile(owner);
     expect(again?.alarm).toEqual(reported?.alarm);
     expect(alarms(owner)).toHaveLength(2);
 
@@ -322,7 +328,7 @@ describe("pending escalation reconciliation", () => {
   it("keeps blocking sleep after the alarms are acknowledged", () => {
     const owner = open();
     const crashed = unconfirmedCommit(owner, "req-sleep");
-    reconcilePendingEscalations(owner);
+    reconcile(owner);
 
     const factory: Factory = {
       id: owner.factoryId,
@@ -348,7 +354,7 @@ describe("pending escalation reconciliation", () => {
     expect(listPendingIntents(owner.db)).toHaveLength(1);
     expect(requestSleep(factory, [], listPendingIntents(owner.db)).ok).toBe(false);
 
-    const [reported] = reconcilePendingEscalations(owner);
+    const [reported] = reconcile(owner);
     expect(reported?.status).toBe("reconciliation_required");
     expect(alarms(owner)).toHaveLength(2);
   });
@@ -363,8 +369,28 @@ describe("pending escalation reconciliation", () => {
     });
     expect(other.ok).toBe(true);
 
-    expect(reconcilePendingEscalations(owner)).toEqual([]);
+    expect(reconcile(owner)).toEqual([]);
     expect(rowCount(owner, "factory_alarm_log")).toBe(0);
     expect(listPendingIntents(owner.db)).toHaveLength(1);
+  });
+
+  it("returns a controlled error when pending discovery cannot be read", () => {
+    const owner = open();
+    owner.db.connection.exec("ALTER TABLE factory_intent_log RENAME TO factory_intent_log_hidden");
+    const failed = reconcilePendingEscalations(owner);
+    expect(failed.ok).toBe(false);
+    if (failed.ok) throw new Error("an unreadable intent set must not report an empty queue");
+    expect(failed.error.code).toBe("FACTORY_NOTEPAD_UNAVAILABLE");
+    expect(rowCount(owner, "factory_alarm_log")).toBe(0);
+    owner.db.connection.exec("ALTER TABLE factory_intent_log_hidden RENAME TO factory_intent_log");
+  });
+
+  it("returns a controlled error once the owner is closed", () => {
+    const owner = open();
+    owner.close();
+    const result = reconcilePendingEscalations(owner);
+    expect(result.ok).toBe(false);
+    if (result.ok) throw new Error("a closed owner must not report an empty queue");
+    expect(result.error.code).toBe("FACTORY_NOTEPAD_UNAVAILABLE");
   });
 });
