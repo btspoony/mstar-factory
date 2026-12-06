@@ -43,3 +43,13 @@ The assertion runs **once per profile**: `--dump-config` of `foreman-headless` a
 - No shell means the foreman cannot read the repository directly; it depends on what the tools and the Notepad expose. Accepted by design.
 - A single upstream row rename turns "physically absent" back into "physically present" with no factory-side change. Borne by the per-profile start assertion.
 - A late tool arriving on the SDK channel could re-open the surface; borne by the readiness gate in the tool carrier decision, which refuses a turn rather than running with a partial surface.
+
+## Stage-2A readiness amendment (2026-12-07)
+
+The Stage-2A carrier makes the readiness gate operative. This tracked restatement keeps the contract reviewable without the iteration workspace:
+
+- SDK `sdk-jsonrpc-server.startupWaitMs` is `0` and is not the readiness gate; `mcp-manager` stays disabled.
+- Readiness is an attempt-scoped receipt the factory MCP server writes after `tools/list`, accepted only when factory id, attempt id, server name, protocol version and the exact tool set all match. Stale or mismatched receipts are rejected.
+- Neither channel admits a first turn before the receipt is accepted, and SDK `initialize` succeeded where applicable.
+- A server delayed strictly beyond the 10 s startup budget fails closed after claim: no SDK prompt, no headless stdin write, no provider request, and one deduplicated `CARRIER_UNAVAILABLE` alarm.
+- This restates the locked contract in `.mstar/iterations/iter-8/specs/stage-2a-runtime-context-and-mcp-readiness.md`; it is not acceptance evidence and the gate process remains unbuilt.
