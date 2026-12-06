@@ -77,10 +77,17 @@ const COLUMNS =
 const BUSY_TIMEOUT_MS = 5_000;
 
 /**
- * How long a pending claim stays valid. The holder performs only short local transactions inside
- * this window; once it lapses, another process may fence the claim and reconcile the intent.
+ * Safety margin over one full busy-timeout wait: a stalled holder may spend the whole timeout on a
+ * single protected write and still needs room to finish its remaining writes before it is fenced.
  */
-export const INTENT_CLAIM_TTL_MS = 2_000;
+const CLAIM_SAFETY_MARGIN_MS = 25_000;
+
+/**
+ * How long a pending claim stays valid: the 5 s protected busy timeout plus a 25 s margin, so an
+ * owner stalled on a lock is never expired or fenced while its write may still legitimately wait.
+ * Once it lapses, another process may fence the claim and reconcile the intent.
+ */
+export const INTENT_CLAIM_TTL_MS = BUSY_TIMEOUT_MS + CLAIM_SAFETY_MARGIN_MS;
 
 /** Creates `<factoryDir>/notepad.sqlite`; the Hub-owned `hub-state.sqlite` is never touched. */
 export function openFactoryNotepadDb(factoryDir: string): FactoryNotepadDb {

@@ -245,6 +245,30 @@ describe("pending lifecycle", () => {
 });
 
 describe("claim fencing", () => {
+  it("keeps a claim live through a full protected busy-timeout wait", async () => {
+    const db = open(await newFactoryDir());
+    const recorded = recordIntent(db, intent());
+    expect(recorded.ok).toBe(true);
+    if (!recorded.ok || recorded.value.outcome !== "recorded") return;
+
+    // The 5 s SQLite busy timeout is the longest wait protected by the claim: a winner may still be
+    // inside it there, so the claim must remain its own (the previous 2 s lease stole it here).
+    expect(INTENT_CLAIM_TTL_MS).toBeGreaterThan(5_000);
+    const boundary = claimPendingIntent(db, recorded.value.intent.intentId, {
+      nowMs: Date.now() + 5_000,
+    });
+    expect(boundary.ok).toBe(true);
+    if (!boundary.ok) return;
+    expect(boundary.value.outcome).toBe("pending");
+
+    const committed = markIntentCommitted(
+      db,
+      recorded.value.intent.intentId,
+      recorded.value.claimToken,
+    );
+    expect(committed.ok).toBe(true);
+  });
+
   it("withholds a live claim from a second caller and leaves the owner's commit intact", async () => {
     const db = open(await newFactoryDir());
     const recorded = recordIntent(db, intent());

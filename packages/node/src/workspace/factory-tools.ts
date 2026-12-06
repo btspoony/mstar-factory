@@ -56,9 +56,12 @@ const COPY = {
 } as const;
 
 const MAX_REQUEST_ID = 128;
-// A duplicate waits past one full claim lease, so a live winner always commits first and a
-// crashed owner always becomes reclaimable inside the wait.
-const SETTLE_WAIT_MS = INTENT_CLAIM_TTL_MS + 500;
+// A duplicate waits only for a live winner's short local writes. This deadline is independent of
+// the 30 s claim lease and may be shorter: when it expires first the duplicate fails and the live
+// claim is neither fenced nor consumed.
+const DUPLICATE_WAIT_MS = 5_000;
+// Recovery waits out a crashed owner's lease once, then fences the expired claim.
+const RECOVERY_WAIT_MS = INTENT_CLAIM_TTL_MS + 500;
 const SETTLE_POLL_MS = 50;
 // A control character in a request id is untrusted input, not a regex mistake.
 // oxlint-disable-next-line no-control-regex -- the boundary rejects exactly these code points
@@ -224,6 +227,14 @@ function sleepSync(ms: number): void {
   Atomics.wait(SLEEP_BUFFER, 0, 0, ms);
 }
 
+/** Injectable settlement time, so timing tests advance a clock instead of sleeping a lease. */
+export interface EscalationClock {
+  readonly now: () => number;
+  readonly sleep: (ms: number) => void;
+}
+
+const REAL_CLOCK: EscalationClock = { now: Date.now, sleep: sleepSync };
+
 type PendingOutcome =
   | { readonly kind: "duplicate"; readonly alarm: AlarmProjection }
   | { readonly kind: "marker"; readonly marker: AlarmProjection }
@@ -232,20 +243,22 @@ type PendingOutcome =
 
 /**
  * Second-caller settlement for a pending intent under this operation's identity. A live claim
- * belongs to the winning process: this waits for its commit and reports that process's original
- * alarm, so a concurrent duplicate never marks a live escalation as abandoned. Only a lapsed claim
- * is taken over, and the takeover fences the previous owner's commit.
+ * belongs to the winning process: this waits up to the caller's deadline and reports that process's
+ * original alarm, so a concurrent duplicate never marks a live escalation as abandoned. Only a
+ * lapsed claim is taken over, and the takeover fences the previous owner's commit.
  */
 function settlePendingEscalation(
   db: FactoryNotepadDb,
   factoryId: FactoryId,
   intentId: string,
+  waitMs: number,
+  clock: EscalationClock,
 ): PendingOutcome {
-  const deadline = Date.now() + SETTLE_WAIT_MS;
+  const deadline = clock.now() + waitMs;
   for (;;) {
     let claim: Result<IntentClaim>;
     try {
-      claim = claimPendingIntent(db, intentId);
+      claim = claimPendingIntent(db, intentId, { nowMs: clock.now() });
     } catch {
       return { kind: "unconfirmed" };
     }
@@ -263,8 +276,8 @@ function settlePendingEscalation(
       return alarm === null ? { kind: "unconfirmed" } : { kind: "duplicate", alarm };
     }
     // A live owner holds the claim; a bounded wait keeps this caller from inventing a marker.
-    if (Date.now() >= deadline) return { kind: "unconfirmed" };
-    sleepSync(SETTLE_POLL_MS);
+    if (clock.now() >= deadline) return { kind: "unconfirmed" };
+    clock.sleep(SETTLE_POLL_MS);
   }
 }
 
@@ -274,6 +287,7 @@ function existingIntent(
   factoryId: FactoryId,
   requestId: string,
   intent: IntentRecord,
+  clock: EscalationClock,
 ): EscalationResult {
   if (intent.state === "committed") {
     const alarm = readAlarm(db, factoryId, intent.intentId);
@@ -293,7 +307,13 @@ function existingIntent(
     // A rolled-back identity recorded no effect; the request id is not reusable.
     return refused(factoryId, requestId, null, COPY.refused);
   }
-  const settled = settlePendingEscalation(db, factoryId, intent.intentId);
+  const settled = settlePendingEscalation(
+    db,
+    factoryId,
+    intent.intentId,
+    DUPLICATE_WAIT_MS,
+    clock,
+  );
   if (settled.kind === "duplicate") {
     return envelope(
       factoryId,
@@ -322,6 +342,7 @@ function execute(
   db: FactoryNotepadDb,
   factoryId: FactoryId,
   input: EscalationInput,
+  clock: EscalationClock,
 ): EscalationResult {
   const recorded = recordIntent(db, {
     cellId: null,
@@ -335,7 +356,7 @@ function execute(
       : refused(factoryId, input.requestId, null, COPY.refused);
   }
   if (recorded.value.outcome === "duplicate") {
-    return existingIntent(db, factoryId, input.requestId, recorded.value.intent);
+    return existingIntent(db, factoryId, input.requestId, recorded.value.intent, clock);
   }
   const { intent, claimToken } = recorded.value;
 
@@ -365,13 +386,17 @@ function execute(
  * arguments are exactly `{requestId, reasonCode}`, so no tool argument can select a factory or
  * change the persisted identity. A refusal is reported, never thrown.
  */
-export function escalateToHuman(owner: FactoryNotepadOwner, args: unknown): EscalationResult {
+export function escalateToHuman(
+  owner: FactoryNotepadOwner,
+  args: unknown,
+  clock: EscalationClock = REAL_CLOCK,
+): EscalationResult {
   const factoryId = owner.factoryId;
   const input = escalationInput(args);
   if (input === null) return refused(factoryId, rawRequestId(args), null, COPY.refused);
   if (owner.closed) return refused(factoryId, input.requestId, null, COPY.refused);
   try {
-    return execute(owner.db, factoryId, input);
+    return execute(owner.db, factoryId, input, clock);
   } catch {
     return failed(factoryId, input.requestId, null);
   }
@@ -397,6 +422,7 @@ const RECONCILE_BATCH = 50;
 
 export function reconcilePendingEscalations(
   owner: FactoryNotepadOwner,
+  clock: EscalationClock = REAL_CLOCK,
 ): Result<readonly EscalationResult[]> {
   if (owner.closed) {
     return err("FACTORY_NOTEPAD_UNAVAILABLE", "The factory notepad owner is closed");
@@ -421,7 +447,13 @@ export function reconcilePendingEscalations(
           results.push(reconciliation(owner.factoryId, requestId, intent.intentId, confirmed));
           continue;
         }
-        const settled = settlePendingEscalation(db, owner.factoryId, intent.intentId);
+        const settled = settlePendingEscalation(
+          db,
+          owner.factoryId,
+          intent.intentId,
+          RECOVERY_WAIT_MS,
+          clock,
+        );
         if (settled.kind === "unconfirmed") {
           return err(
             "FACTORY_NOTEPAD_UNAVAILABLE",

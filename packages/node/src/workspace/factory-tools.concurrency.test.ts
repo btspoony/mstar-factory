@@ -146,7 +146,10 @@ describe("same-key escalation across processes", () => {
     const original = crashed.alarm;
     expect(original?.code).toBe("HUMAN_ACTION_REQUIRED");
 
-    // The next identical call waits out the stale lease, fences it, and marks only: no replay.
+    // The crashed owner's lease is injected as lapsed: recovery must not sleep a real 30 s lease.
+    owner.db.connection.exec("UPDATE factory_intent_log SET claim_expires_at = 0");
+
+    // The next identical call finds the lapsed lease, fences it, and marks only: no replay.
     const survivor = await startEscalation(stateDir, "req-crash", "BLOCKED").done;
     expect(survivor.status).toBe("reconciliation_required");
     expect(survivor.code).toBe("PENDING_TOOL_CALL");

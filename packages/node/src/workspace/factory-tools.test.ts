@@ -15,9 +15,15 @@ import { resolveFactoryRuntimeContext } from "./factory-runtime-context.js";
 import {
   escalateToHuman,
   reconcilePendingEscalations,
+  type EscalationClock,
   type EscalationResult,
 } from "./factory-tools.js";
-import { listPendingIntents, recordIntent } from "./intent-log.js";
+import {
+  INTENT_CLAIM_TTL_MS,
+  listPendingIntents,
+  markIntentCommitted,
+  recordIntent,
+} from "./intent-log.js";
 
 const dirs: string[] = [];
 const owners: FactoryNotepadOwner[] = [];
@@ -72,7 +78,7 @@ const RECONCILIATION_COPY =
 /**
  * Produces the crash window this core must reconcile: the intent is pending and the action alarm is
  * durable, but the commit cannot complete. The trigger is the only fault injection; no hook exists
- * in production code.
+ * in production code. The lapsed lease is then injected, so recovery tests never sleep a real one.
  */
 function unconfirmedCommit(owner: FactoryNotepadOwner, requestId: string): EscalationResult {
   owner.db.connection.exec(
@@ -82,7 +88,19 @@ function unconfirmedCommit(owner: FactoryNotepadOwner, requestId: string): Escal
     return escalateToHuman(owner, { requestId, reasonCode: "BLOCKED" });
   } finally {
     owner.db.connection.exec("DROP TRIGGER block_commit");
+    expireClaims(owner);
   }
+}
+
+/** Injects a lapsed claim, so a crash test does not wait a real lease. */
+function expireClaims(owner: FactoryNotepadOwner): void {
+  owner.db.connection.exec("UPDATE factory_intent_log SET claim_expires_at = 0");
+}
+
+/** Injected settlement time; `sleep` advances the clock instead of blocking the test process. */
+function manualClock(start = Date.now()): EscalationClock {
+  let time = start;
+  return { now: () => time, sleep: (ms) => { time += ms; } };
 }
 
 function reconcile(owner: FactoryNotepadOwner): readonly EscalationResult[] {
@@ -465,5 +483,51 @@ describe("pending escalation reconciliation", () => {
     } finally {
       owner.db.connection.exec("PRAGMA query_only = OFF");
     }
+  });
+});
+
+describe("claim lease timing", () => {
+  it("fails a duplicate at its own deadline without fencing or consuming a live claim", () => {
+    const owner = open();
+    const recorded = recordIntent(owner.db, {
+      cellId: null,
+      intentType: "tool_call",
+      resourceRef: "escalate_to_human:BLOCKED",
+      idempotencyKey: "escalate_to_human:req-stalled-winner",
+    });
+    if (!recorded.ok || recorded.value.outcome !== "recorded") {
+      throw new Error("the winner's pending intent was not recorded");
+    }
+    const intentId = recorded.value.intent.intentId;
+    // The winner is already past the old 2 s lease but still inside the protected busy-timeout window.
+    owner.db.connection
+      .prepare("UPDATE factory_intent_log SET claim_expires_at = ? WHERE intent_id = ?")
+      .run(Date.now() + INTENT_CLAIM_TTL_MS - 2_100, intentId);
+
+    // The duplicate's own deadline advances on the injected clock: the test does not wait 5 s.
+    const duplicate = escalateToHuman(
+      owner,
+      { requestId: "req-stalled-winner", reasonCode: "BLOCKED" },
+      manualClock(),
+    );
+    expect(duplicate.status).toBe("failed");
+    expect(duplicate.code).toBeNull();
+    expect(duplicate.message).toBe(
+      "The escalation could not be confirmed. Operator investigation is required.",
+    );
+    expect(alarms(owner)).toEqual([]);
+
+    const claim = owner.db.connection
+      .prepare("SELECT claim_token, claim_expires_at FROM factory_intent_log WHERE intent_id = ?")
+      .get(intentId) as unknown as {
+      readonly claim_token: string;
+      readonly claim_expires_at: number;
+    };
+    expect(claim.claim_token).toBe(recorded.value.claimToken);
+    expect(claim.claim_expires_at).toBeGreaterThan(Date.now());
+
+    // The stalled winner still holds the claim and can commit; no marker was written for it.
+    const committed = markIntentCommitted(owner.db, intentId, recorded.value.claimToken);
+    expect(committed.ok).toBe(true);
   });
 });

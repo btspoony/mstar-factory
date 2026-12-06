@@ -1865,6 +1865,8 @@ describe("hub episode wiring", () => {
     );
     const crashed = escalateToHuman(crashedOwner, { requestId: "restart-1", reasonCode: "ACTION_REQUIRED" });
     crashedOwner.db.connection.exec("DROP TRIGGER block_commit");
+    // Injected expiry: startup reconciliation must not wait a real crashed-owner lease.
+    crashedOwner.db.connection.exec("UPDATE factory_intent_log SET claim_expires_at = 0");
     crashedOwner.close();
     expect(crashed.status).toBe("reconciliation_required");
 
@@ -1987,6 +1989,7 @@ describe("hub episode wiring", () => {
     );
     const crashed = escalateToHuman(unmarked, { requestId: "unmarked-1", reasonCode: "ACTION_REQUIRED" });
     unmarked.db.connection.exec("DROP TRIGGER block_commit");
+    unmarked.db.connection.exec("UPDATE factory_intent_log SET claim_expires_at = 0");
     expect(crashed.status).toBe("reconciliation_required");
     // Every later alarm insert fails: the pending escalation has no durable marker at owner open.
     unmarked.db.connection.exec(
