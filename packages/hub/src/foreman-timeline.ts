@@ -1,14 +1,21 @@
-import type { ArchiveEntry, ArchiveKind } from "@mstar-factory/node";
+import type { AlarmProjection, ArchiveEntry, ArchiveKind } from "@mstar-factory/node";
 import { redact } from "./dsh/redact.ts";
-import { EVENT_TEXT } from "./foreman-episode.ts";
+import {
+  EVENT_TEXT,
+  OUTCOME_CARRIER_UNAVAILABLE,
+  OUTCOME_CARRIER_UNAVAILABLE_NO_ALARM,
+} from "./foreman-episode.ts";
+import type { CarrierUnavailableOutcome } from "./factory-carrier.ts";
 import { isInstant, OUTCOMES } from "./foreman-projection.ts";
 
-/** The presentation contract's record: exactly these four fields cross the wire. */
+/** The presentation contract's record; a carrier failure row additionally carries the closed result. */
 export interface TimelineRecord {
   readonly sequence: number;
   readonly occurred_at: string;
   readonly kind: ArchiveKind;
   readonly summary: string;
+  /** The closed carrier failure result, on the one outcome row that records it. */
+  readonly carrierOutcome?: CarrierUnavailableOutcome;
 }
 
 export interface TimelineSnapshot {
@@ -21,19 +28,49 @@ export type TimelineProjection =
   | { readonly ok: false; readonly reason: "malformed-store"; readonly sequence: number };
 
 /** Maps one factory's Archive rows, in ascending `sequence`, to timeline records; never rewrites a row. */
-export function projectTimeline(entries: readonly ArchiveEntry[]): TimelineProjection {
+export function projectTimeline(
+  entries: readonly ArchiveEntry[],
+  alarmFor?: (attemptId: string) => AlarmProjection | null,
+): TimelineProjection {
   const records: TimelineRecord[] = [];
   for (const entry of entries) {
     const summary = isInstant(entry.occurredAt) ? summarize(entry) : undefined;
     if (summary === undefined) return { ok: false, reason: "malformed-store", sequence: entry.sequence };
+    const carrierOutcome = carrierOutcomeOf(entry, alarmFor);
     records.push({
       sequence: entry.sequence,
       occurred_at: entry.occurredAt,
       kind: entry.kind,
       summary,
+      ...(carrierOutcome === undefined ? {} : { carrierOutcome }),
     });
   }
   return { ok: true, records };
+}
+
+/**
+ * The closed post-claim, pre-provider result the outcome row records. The row's attempt is the
+ * alarm's occurrence key, so the operator sees exactly which durable alarm belongs to it, or null.
+ */
+function carrierOutcomeOf(
+  entry: ArchiveEntry,
+  alarmFor: ((attemptId: string) => AlarmProjection | null) | undefined,
+): CarrierUnavailableOutcome | undefined {
+  if (
+    alarmFor === undefined ||
+    entry.kind !== "outcome" ||
+    (entry.text !== OUTCOME_CARRIER_UNAVAILABLE && entry.text !== OUTCOME_CARRIER_UNAVAILABLE_NO_ALARM)
+  ) {
+    return undefined;
+  }
+  return {
+    outcome: "aborted",
+    reason: "carrier-unavailable",
+    actionTaken: false,
+    providerRequested: false,
+    alarm: alarmFor(`${entry.wakeId}:${entry.attempt}`),
+    message: entry.text,
+  };
 }
 
 /** The row's presentation copy, or `undefined` when the row is not the shape the archive writes. */

@@ -1128,6 +1128,10 @@ setInterval(() => undefined, 1_000);
     const opened = await open(join(home.identity.path, "bin", "gone.mjs"));
 
     expect(opened).toEqual({ ok: false, code: "HOME_CHANGED", reclaim: { pgid: null, treeState: null } });
+
+    const cancelled = await open(join(home.identity.path, "bin", "gone.mjs"), { signal: AbortSignal.abort() });
+
+    expect(cancelled).toEqual({ ok: false, code: "CANCELLED", reclaim: { pgid: null, treeState: null } });
   });
 });
 

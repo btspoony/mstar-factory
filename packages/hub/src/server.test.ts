@@ -37,6 +37,7 @@ import type { ProbeReport } from "./env-probe.js";
 import {
   createForemanEpisodeService,
   EVENT_TEXT,
+  OUTCOME_CARRIER_UNAVAILABLE,
   OUTCOME_SEALED,
   type ForemanEpisodeService,
   type WakeInput,
@@ -2301,6 +2302,57 @@ describe("hub foreman timeline route", () => {
 
     expect(read.status).toBe(200);
     expect(record(read.body)).toEqual({ factoryName: factory.name, records: [] });
+  });
+
+  it("carries the closed carrier outcome and its alarm on the authenticated read", async () => {
+    const alarm: AlarmProjection = {
+      alarmId: "alarm-1",
+      factoryId: factoryId("placeholder"),
+      type: "ESCALATE_ALARM",
+      code: "CARRIER_UNAVAILABLE",
+      reasonCode: "CARRIER_UNAVAILABLE",
+      message: "The factory action carrier is unavailable.",
+      state: "open",
+      occurrenceId: "wake-1:1",
+      intentId: null,
+      createdAt: AT,
+      acknowledgedAt: null,
+      acknowledgedBy: null,
+    };
+    const access: AlarmAccess = {
+      list: () => ok({ alarms: [], next: null }),
+      acknowledge: () => err("NOT_FOUND", "not used", {}),
+      findCarrier: (_factoryId, attemptId) =>
+        ok(attemptId === "wake-1:1" ? { ...alarm, factoryId: _factoryId } : null),
+    };
+    const { base, deps } = await startHub(0, undefined, { alarms: access });
+    const factory = await createFactory(base);
+    append(deps.db, factory, "outcome", OUTCOME_CARRIER_UNAVAILABLE);
+
+    const read = await send(base, "GET", "/foreman/timeline");
+
+    expect(read.status).toBe(200);
+    expect(record(read.body)).toEqual({
+      factoryName: factory.name,
+      records: [
+        {
+          sequence: 1,
+          occurred_at: AT,
+          kind: "outcome",
+          summary: OUTCOME_CARRIER_UNAVAILABLE,
+          carrierOutcome: {
+            outcome: "aborted",
+            reason: "carrier-unavailable",
+            actionTaken: false,
+            providerRequested: false,
+            alarm: { ...alarm, factoryId: factory.id },
+            message: OUTCOME_CARRIER_UNAVAILABLE,
+          },
+        },
+      ],
+    });
+    const withoutBearer = await send(base, "GET", "/foreman/timeline", undefined, { token: null });
+    expect(withoutBearer.status).toBe(401);
   });
 
   it("answers 503 TIMELINE_UNAVAILABLE over a malformed store, without the row text", async () => {

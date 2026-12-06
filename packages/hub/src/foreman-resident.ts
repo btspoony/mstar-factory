@@ -687,11 +687,16 @@ export function createResidentEpisode(deps: ResidentDeps): ResidentEpisode {
               : undefined;
           if (opened === undefined || !opened.ok) {
             const reason: SealReason = pendingSeal ?? "turn-failed";
+            // A carrier launch that definitely failed before any prompt is the shared carrier
+            // outcome, not an ordinary aborted turn; cancellation and post-request failures stay distinct.
+            const preProvider =
+              opened !== undefined &&
+              launch !== undefined &&
+              (opened.code === "CARRIER_UNAVAILABLE" ||
+                opened.code === "HOME_CHANGED" ||
+                opened.code === "LAUNCH_FAILED");
             const failure =
-              unready ??
-              (opened !== undefined && opened.code === "CARRIER_UNAVAILABLE"
-                ? carrierUnavailable(carrier, attemptId)
-                : undefined);
+              unready ?? (preProvider ? carrierUnavailable(carrier, attemptId) : undefined);
             if (failure !== undefined) {
               // The carrier outcome is the turn's product-visible failure; the rotation row below is the seal.
               appendArchiveEntry(db, {

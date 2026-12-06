@@ -326,6 +326,17 @@ process.stdout.write("leader-done");
     expect(outcome.code).toBe("HOME_CHANGED");
   });
 
+  it("keeps an operator cancel ahead of a changed home", async () => {
+    renameSync(home.identity.path, join(base, "home-moved"));
+    mkdirSync(home.identity.path);
+
+    const outcome = await runner.run({ args: [], deadlineMs: 1_000 }, AbortSignal.abort());
+
+    expect(outcome.ok).toBe(false);
+    if (outcome.ok) return;
+    expect(outcome.code).toBe("CANCELLED");
+  });
+
   it("maps a missing interpreter to EXECUTABLE_MISSING", async () => {
     runner = createRunner({ home, executable, node: join(base, "missing-node") });
 

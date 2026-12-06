@@ -5,6 +5,7 @@ import { fileURLToPath } from "node:url";
 import {
   acknowledgeAlarm,
   err,
+  findAlarm,
   listAlarms,
   ok,
   openFactoryNotepad,
@@ -290,6 +291,11 @@ export function factoryAlarms(
       const db = databaseFor(factoryId);
       if (!db.ok) return db;
       return acknowledgeAlarm(db.value, { factoryId, alarmId: input.alarmId, operatorId: input.operatorId });
+    },
+    findCarrier: (factoryId, attemptId) => {
+      const db = databaseFor(factoryId);
+      if (!db.ok) return db;
+      return ok(findAlarm(db.value, factoryId, "CARRIER_UNAVAILABLE", attemptId));
     },
   };
 }

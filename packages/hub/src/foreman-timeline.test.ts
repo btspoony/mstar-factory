@@ -7,11 +7,14 @@ import {
   factoryId,
   listArchiveEntries,
   openLeaseDb,
+  type AlarmProjection,
   type ArchiveKind,
   type LeaseDb,
 } from "@mstar-factory/node";
 import {
   EVENT_TEXT,
+  OUTCOME_CARRIER_UNAVAILABLE,
+  OUTCOME_CARRIER_UNAVAILABLE_NO_ALARM,
   OUTCOME_REFUSED,
   OUTCOME_ROTATED,
   OUTCOME_SEALED,
@@ -117,6 +120,76 @@ describe("foreman timeline projection", () => {
     const projected = projectTimeline(listArchiveEntries(db, FACTORY));
 
     expect(projected.ok && projected.records.map((entry) => entry.summary)).toEqual(copies);
+  });
+
+  it("carries the closed carrier outcome with its durable alarm", async () => {
+    const db = await newDb();
+    append(db, "outcome", OUTCOME_CARRIER_UNAVAILABLE);
+    const alarm: AlarmProjection = {
+      alarmId: "alarm-1",
+      factoryId: FACTORY,
+      type: "ESCALATE_ALARM",
+      code: "CARRIER_UNAVAILABLE",
+      reasonCode: "CARRIER_UNAVAILABLE",
+      message: "The factory action carrier is unavailable.",
+      state: "open",
+      occurrenceId: "wake-1:1",
+      intentId: null,
+      createdAt: AT,
+      acknowledgedAt: null,
+      acknowledgedBy: null,
+    };
+
+    const projected = projectTimeline(listArchiveEntries(db, FACTORY), (attemptId) =>
+      attemptId === "wake-1:1" ? alarm : null,
+    );
+
+    expect(projected).toEqual({
+      ok: true,
+      records: [
+        {
+          sequence: 1,
+          occurred_at: AT,
+          kind: "outcome",
+          summary: OUTCOME_CARRIER_UNAVAILABLE,
+          carrierOutcome: {
+            outcome: "aborted",
+            reason: "carrier-unavailable",
+            actionTaken: false,
+            providerRequested: false,
+            alarm,
+            message: OUTCOME_CARRIER_UNAVAILABLE,
+          },
+        },
+      ],
+    });
+  });
+
+  it("carries an explicit null alarm for the no-alarm copy", async () => {
+    const db = await newDb();
+    append(db, "outcome", OUTCOME_CARRIER_UNAVAILABLE_NO_ALARM);
+
+    const projected = projectTimeline(listArchiveEntries(db, FACTORY), () => null);
+
+    expect(projected).toEqual({
+      ok: true,
+      records: [
+        {
+          sequence: 1,
+          occurred_at: AT,
+          kind: "outcome",
+          summary: OUTCOME_CARRIER_UNAVAILABLE_NO_ALARM,
+          carrierOutcome: {
+            outcome: "aborted",
+            reason: "carrier-unavailable",
+            actionTaken: false,
+            providerRequested: false,
+            alarm: null,
+            message: OUTCOME_CARRIER_UNAVAILABLE_NO_ALARM,
+          },
+        },
+      ],
+    });
   });
 
   it("carries sequence and occurred_at unchanged", async () => {
