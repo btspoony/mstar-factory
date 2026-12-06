@@ -38,7 +38,7 @@ import {
 import type { GuardReport } from "./dsh/guard.js";
 import { openManagedHome, resolveManagedHome, type ManagedHome } from "./dsh/managed-home.js";
 import { createRunner } from "./dsh/runner.js";
-import { openHome } from "./dsh/snapshot.js";
+import { openHome, PROFILE_PATCHES } from "./dsh/snapshot.js";
 import {
   createForemanEpisodeService,
   EVENT_TEXT,
@@ -1690,6 +1690,65 @@ describe("hub episode wiring", () => {
       await stop(hub.server, hub.db);
     }
   });
+
+  it.each([
+    ["headless", "missing"],
+    ["headless", "invalid"],
+    ["sdk", "missing"],
+    ["sdk", "invalid"],
+  ] as const)(
+    "refuses %s admission before the claim when the %s YAML profile cannot load",
+    async (profile, kind) => {
+      const handedOver = await managedRuntime();
+      const state = stateDir();
+      const broken =
+        kind === "missing"
+          ? join(state, `missing-${profile}.yml`)
+          : join(state, `invalid-${profile}.yml`);
+      if (kind === "invalid") writeFileSync(broken, "- id: [\n");
+      const profiles =
+        profile === "headless"
+          ? { headless: broken, sdk: PROFILE_PATCHES.sdk }
+          : { headless: PROFILE_PATCHES.headless, sdk: broken };
+      const hub = await startListener(
+        { dir: state },
+        0,
+        trackingSeams({
+          runtime: handedOver,
+          createSignin: () => stubSignin(),
+          profiles,
+        }),
+      );
+      try {
+        const factory = factoryId("factory-1");
+        if (profile === "headless") {
+          const wake = await hub.episodes!.wake!({
+            factoryId: factory,
+            cellId: cellId("cell-1"),
+            event: "cell.ready",
+          });
+          expect(wake).toEqual({ status: "refused", reason: "carrier-unavailable" });
+        } else {
+          const turn = await hub.episodes!.turn!({ factoryId: factory, turnId: "turn-1", text: "hello" });
+          expect(turn).toEqual({ status: "refused", reason: "carrier-unavailable" });
+        }
+
+        const count = (table: string): number => {
+          const row = hub.db.connection
+            .prepare(`SELECT COUNT(*) AS count FROM ${table} WHERE factory_id = ?`)
+            .get(factory) as unknown as { readonly count: number };
+          return row.count;
+        };
+        expect(count("foreman_wake_claims")).toBe(0);
+        expect(count("foreman_turn_claims")).toBe(0);
+        expect(count("foreman_archive")).toBe(0);
+        expect(count("foreman_episode_transitions")).toBe(0);
+        expect(existsSync(join(state, "factories", factory, "notepad.sqlite"))).toBe(false);
+      } finally {
+        await stop(hub.server, hub.db);
+      }
+    },
+  );
 
   it("passes the episode service to the server when a runtime is handed over", async () => {
     const handedOver = await managedRuntime();

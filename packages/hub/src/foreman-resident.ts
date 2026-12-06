@@ -583,6 +583,10 @@ export function createResidentEpisode(deps: ResidentDeps): ResidentEpisode {
       }
     }
 
+    // A rotation sealed the old episode: the replacement must prove the carrier prerequisites
+    // again before it opens, claims, or launches anything.
+    if (episode === null && !ensureSdk()) return refuse("carrier-unavailable");
+
     const text = neutralizeMarkers(redact(input.text));
 
     if (episode === null) {

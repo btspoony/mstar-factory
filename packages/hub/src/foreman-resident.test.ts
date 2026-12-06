@@ -1,3 +1,4 @@
+import { existsSync, unlinkSync, writeFileSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -1329,6 +1330,37 @@ describe("carrier readiness", () => {
     const outcome = rows(db, "outcome");
     expect(outcome.map((row) => row.text)).toContain(OUTCOME_CARRIER_UNAVAILABLE_NO_ALARM);
     expect(rig.episode.isOpen()).toBe(false);
+  });
+
+  it("re-runs carrier prerequisites after a rotation seals the open episode", async () => {
+    const db = open(await newDir());
+    const entry = join(await newDir(), "factory-mcp-server.ts");
+    writeFileSync(entry, "");
+    const recorded: string[] = [];
+    const session = fakeSession((text) => Promise.resolve(turned(`ok-${text.length}`)));
+    const rig = resident(db, {
+      carrier: fakeCarrier(recorded),
+      assert: () => existsSync(entry),
+      session,
+    });
+
+    await rig.episode.submit({ turnId: "turn-1", text: "a".repeat(300 * 1024) });
+    await idle(rig.episode);
+    expect(episodeTransitions(db)).toEqual(["opened"]);
+
+    // The entrypoint disappears while the resident is open: the next turn rotates first.
+    unlinkSync(entry);
+    const result = await rig.episode.submit({ turnId: "turn-2", text: "b".repeat(230 * 1024) });
+
+    expect(result).toEqual({ status: "refused", reason: "carrier-unavailable" });
+    expect(episodeTransitions(db)).toEqual(["opened", "sealed", "reclaimed"]);
+    expect(rows(db, "human")).toHaveLength(1);
+    const claims = db.connection
+      .prepare("SELECT COUNT(*) AS count FROM foreman_turn_claims WHERE factory_id = ?")
+      .get(FACTORY) as unknown as { readonly count: number };
+    expect(claims.count).toBe(1);
+    expect(rig.openCalls).toHaveLength(1);
+    expect(recorded).toEqual([]);
   });
 
   it("records the alarm without opening when the attempt directory fails", async () => {
