@@ -38,10 +38,11 @@ design history only; it is gitignored and is not a repository baseline.
   or an at-rule fails even though the value still exists on a rule. Conditional declarations are
   compared symmetrically: every declaration the implementation places under an at-rule must also
   exist in the baseline for the same unit, property and condition, so a conflicting narrow-window
-  override fails even while the unconditional declaration stays correct. Keys are normalized the
-  same way in both directions, and only the selector half is normalized: `.thinking-dots>i` and
-  `.thinking-dots > i` compare equal while at-rule condition text is compared verbatim, so
-  `@scope (body#conversation)` never equals `@scope (body)`.
+  override fails even while the unconditional declaration stays correct. Both directions build the
+  key from the same structured halves: the at-rule context is consumed to the end of its balanced
+  parentheses whatever the whitespace around it and compared verbatim, while only the selector is
+  normalized, so `.thinking-dots>i` and `.thinking-dots > i` compare equal and
+  `@scope (body#conversation)` never equals `@scope (body)` or `@scope  (body)`.
 - The document follows an XHTML subset: double-quoted attributes only, every element explicitly
   closed, and no literal `<` or `>` in text or attribute values outside `script` and `style`. The
   generator refuses markup outside that subset.

@@ -516,6 +516,41 @@ describe("compareParity", () => {
     expect(matched.ok).toBe(true);
   });
 
+  it("appearance: an at-rule condition is split whatever the whitespace around it", () => {
+    const dotRule =
+      '      @media (prefers-reduced-motion: no-preference) {\n        #conversation [data-unit="thinking"] .thinking-dots i {\n          animation: blink 1.2s infinite;\n        }';
+    const dotKey = '@media (prefers-reduced-motion: no-preference) [data-unit="thinking"] .thinking-dots i|animation';
+    const baselineKey = '@scope  (body#conversation) [data-unit="thinking"] .thinking-dots > i|animation';
+    const declaredKey = '@scope  (body) [data-unit="thinking"] .thinking-dots > i|animation';
+    // The fixture scopes the dots to `body#conversation`; two spaces before the root must not hide it.
+    const styles = Object.fromEntries(
+      Object.entries(fixture.styles).map(([unit, bucket]) => [
+        unit,
+        Object.fromEntries(
+          Object.entries(bucket).map(([name, value]) => [name === dotKey ? baselineKey : name, value]),
+        ),
+      ]),
+    );
+    const scoped =
+      '      @scope  (body) {\n        #conversation [data-unit="thinking"] .thinking-dots>i {\n          animation: blink 1.2s infinite;\n        }\n      }\n      @media (prefers-reduced-motion: no-preference) {';
+
+    const mismatched = indexHtml.replace(dotRule, scoped);
+    expect(mismatched).not.toBe(indexHtml);
+    const report = compare({ fixture: { ...fixture, styles }, indexHtml: mismatched });
+    console.log(formatParity(report));
+    expect(report.ok).toBe(false);
+    const details = report.differences.map((difference) => difference.detail);
+    expect(details).toContain(`${baselineKey}: expected blink 1.2s infinite, not declared`);
+    expect(details).toContain(`${declaredKey}: not in the baseline`);
+
+    const matched = compare({
+      fixture: { ...fixture, styles },
+      indexHtml: mismatched.replace("@scope  (body) {", "@scope  (body#conversation) {"),
+    });
+    console.log(formatParity(matched));
+    expect(matched.ok).toBe(true);
+  });
+
   it("appearance: a pseudo-classed host rule cannot carry an inherited global", () => {
     const hovered = indexHtml
       .replace("        color: var(--ink);\n", "")

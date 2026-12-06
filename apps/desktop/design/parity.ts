@@ -112,32 +112,57 @@ function normalizeSelector(selector: string): string {
 /** Words that continue an at-rule prelude; no selector in either document starts with one. */
 const CONTEXT_WORD = /^(?:and|or|not|only|to|all|print|screen|speech)$/i;
 
-/** A key prefix joins the at-rule context to the selector with one space; the context starts at `@`. */
+/**
+ * The fixture stores the at-rule context and the selector space-joined, so a prefix is split by
+ * consuming each prelude in turn: `@name`, a balanced parenthesized condition, or a prelude word,
+ * with any whitespace between tokens. The selector starts at the first other token, so
+ * `@scope  (body#conversation)` keeps its scope root whatever the spacing around it.
+ */
 function splitKeyPrefix(prefix: string): { readonly context: string; readonly selector: string } {
   if (!prefix.startsWith("@")) return { context: "", selector: prefix };
   let index = 0;
-  let depth = 0;
-  for (; index < prefix.length; index += 1) {
+  while (index < prefix.length) {
+    while (/\s/.test(prefix[index] ?? "")) index += 1;
+    if (index >= prefix.length) break;
     const character = prefix[index];
-    if (character === "(") depth += 1;
-    else if (character === ")") depth = Math.max(0, depth - 1);
-    if (depth > 0 || character !== " ") continue;
-    const rest = prefix.slice(index + 1);
-    const word = /^[A-Za-z-]+/.exec(rest)?.[0] ?? "";
-    if (rest.startsWith("@") || rest.startsWith("(") || CONTEXT_WORD.test(word)) continue;
-    break;
+    if (character === "@") {
+      index += 1;
+      while (/[A-Za-z-]/.test(prefix[index] ?? "")) index += 1;
+      continue;
+    }
+    if (character === "(") {
+      let depth = 0;
+      do {
+        if (prefix[index] === "(") depth += 1;
+        else if (prefix[index] === ")") depth -= 1;
+        index += 1;
+      } while (index < prefix.length && depth > 0);
+      continue;
+    }
+    const word = /^[A-Za-z-]+/.exec(prefix.slice(index))?.[0] ?? "";
+    if (!CONTEXT_WORD.test(word)) break;
+    index += word.length;
   }
   return { context: prefix.slice(0, index).trim(), selector: prefix.slice(index).trim() };
 }
 
 /**
- * Fixture keys keep the selector and its at-rule condition as written; both comparison directions
- * normalize the selector only, so `@scope (body#conversation)` never compares equal to `@scope (body)`.
+ * Both comparison directions build keys from structured parts: the context bytes as written
+ * (whitespace included) and the selector normalized, so `@scope (body#conversation)` never compares
+ * equal to `@scope (body)`.
  */
-function normalizeDeclarationKey(key: string): string {
-  const cut = key.lastIndexOf("|");
-  const { context, selector } = splitKeyPrefix(key.slice(0, cut));
-  return `${context} ${normalizeSelector(selector)}`.trim() + `|${key.slice(cut + 1)}`;
+function declarationKey(context: string, selector: string, property: string): string {
+  const normalized = normalizeSelector(selector);
+  return `${context.length === 0 ? normalized : `${context} ${normalized}`}|${property}`;
+}
+
+function splitFixtureKey(key: string): {
+  readonly context: string;
+  readonly selector: string;
+  readonly property: string;
+} {
+  const { selector, property } = splitDeclaration(key);
+  return { ...splitKeyPrefix(selector), property };
 }
 
 function readStyle(html: string): string {
@@ -279,8 +304,8 @@ function readImplementationCss(css: string): ImplementationCss {
         const matches = [...selector.matchAll(UNIT_SELECTOR)];
         const last = matches[matches.length - 1];
         if (last === undefined || last[1] === undefined) continue;
-        const key = `${context}${context.length > 0 ? " " : ""}${selector}|${property}`;
-        declarations.set(normalizeDeclarationKey(key), { value, selector: rawSelector, context });
+        const key = declarationKey(context, rawSelector, property);
+        declarations.set(key, { value, selector: rawSelector, context });
       }
     }
   };
@@ -775,11 +800,11 @@ export function compareParity(input: {
   for (const [unit, bucket] of Object.entries(fixture.styles)) {
     if (!productUnits.some((node) => node.name === unit)) continue;
     for (const [key, expectedRaw] of Object.entries(bucket)) {
-      const { property } = splitDeclaration(key);
+      const { context, selector: keySelector, property } = splitFixtureKey(key);
       // Phantom (README "Host placement"): the baseline is a standalone page; the implementation overlays the console.
       if (topLevel.has(unit) && HOST_PLACEMENT[property] === true) continue;
       declarationCount += 1;
-      const declaredKey = normalizeDeclarationKey(key);
+      const declaredKey = declarationKey(context, keySelector, property);
       const expected = normalizeValue(expectedRaw, fixture.tokens);
       const declared = css.declarations.get(declaredKey);
       if (declared === undefined) {
@@ -807,9 +832,10 @@ export function compareParity(input: {
   // even while its unconditional declaration stays correct.
   const baselineConditional = new Set(
     Object.values(fixture.styles).flatMap((bucket) =>
-      Object.keys(bucket)
-        .filter((key) => key.startsWith("@"))
-        .map(normalizeDeclarationKey),
+      Object.keys(bucket).flatMap((key) => {
+        const { context, selector, property } = splitFixtureKey(key);
+        return context.length === 0 ? [] : [declarationKey(context, selector, property)];
+      }),
     ),
   );
   for (const [key, declared] of css.declarations) {
