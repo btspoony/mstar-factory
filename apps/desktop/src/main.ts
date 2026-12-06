@@ -408,6 +408,7 @@ conversationNewReply.addEventListener("click", () => {
 
 installOwnerScrollAcknowledgement({
   surface: conversationHistory,
+  keySurface: conversationPanel,
   panelOpen: () => !conversationPanel.hidden,
   atBottom,
   acknowledge: () => conversationFlow.seen(),
