@@ -273,6 +273,27 @@ describe("resident episode", () => {
     await idle(episode);
   });
 
+  it("answers duplicate for a claimed turnId while that turn is still in flight", async () => {
+    const db = open(await newDir());
+    const held = deferred<PromptOutcome>();
+    const session = fakeSession(() => held.promise);
+    const { episode } = resident(db, { session });
+
+    expect(await episode.submit({ turnId: "turn-1", text: "first" })).toMatchObject({ status: "admitted" });
+    // The prompt is held: the replay finds the claim, never the busy marker.
+    expect(await episode.submit({ turnId: "turn-1", text: "first" })).toEqual({
+      status: "duplicate",
+      turnId: "turn-1",
+      humanSequence: rows(db, "human")[0]?.sequence,
+    });
+    expect(rows(db, "human")).toHaveLength(1);
+    expect(session.prompts).toHaveLength(1);
+
+    held.resolve(turned("done"));
+    await idle(episode);
+    expect(session.prompts).toHaveLength(1);
+  });
+
   it("an over-bound candidate is refused before claim with no row", async () => {
     const db = open(await newDir());
     const { episode, openCalls } = resident(db);

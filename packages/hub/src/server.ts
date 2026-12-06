@@ -510,6 +510,9 @@ async function handle(
     if (episodes === undefined || episodes.conversationState === undefined) {
       return reject(res, 503, "CONVERSATION_UNAVAILABLE", "no resident episode service");
     }
+    // The resident's first use runs restart accounting, so the read that triggers it must project
+    // after it: the turn-failed rows it writes belong to this answer.
+    const turn = episodes.conversationState(factory.id);
     const projected = projectConversation(listArchiveEntries(deps.db, factory.id));
     if (!projected.ok) {
       return reject(res, 503, "CONVERSATION_UNAVAILABLE", "the conversation could not be projected", {
@@ -519,7 +522,7 @@ async function handle(
     const snapshot: ConversationSnapshot = {
       factoryName: redact(factory.name),
       entries: projected.entries,
-      turn: episodes.conversationState(factory.id),
+      turn,
     };
     json(res, 200, snapshot);
     return;

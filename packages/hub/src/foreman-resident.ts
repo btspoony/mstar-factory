@@ -663,6 +663,12 @@ export function createResidentEpisode(deps: ResidentDeps): ResidentEpisode {
   };
 
   const submit = async (input: { readonly turnId: string; readonly text: string }): Promise<TurnAdmission> => {
+    // A claimed turnId's answer is its original sequence whatever the admission state: the row
+    // exists, so busy or a refusal would misdescribe it and invite a second prompt.
+    const existing = findHumanTurn(db, { factoryId, turnId: input.turnId });
+    if (existing !== undefined) {
+      return { status: "duplicate", turnId: input.turnId, humanSequence: existing.humanSequence };
+    }
     if (stopping) return refuse("hub-stopping");
     if (lease.latched) return refuse("latched");
     // One admission at a time: a lease wait or a rotation is part of the admission, so a second turn

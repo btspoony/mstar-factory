@@ -4,7 +4,8 @@
  */
 import type { ArchiveEntry } from "@mstar-factory/node";
 
-import { redact } from "./dsh/redact.js";
+// `.ts` specifiers keep `node cli.ts` runnable: type stripping does not map `./x.js` to `./x.ts`.
+import { redact } from "./dsh/redact.ts";
 import {
   EVENT_TEXT,
   OUTCOME_REFUSED,
@@ -13,7 +14,7 @@ import {
   OUTCOME_TURN_ABORTED,
   OUTCOME_UNSUCCESSFUL,
   SEAL_REASONS,
-} from "./foreman-episode.js";
+} from "./foreman-episode.ts";
 
 export type ConversationRole = "human" | "foreman" | "turn-failed";
 

@@ -13,9 +13,11 @@ import {
   appendArchiveEntry,
   appendEpisodeTransition,
   cellId,
+  claimHumanTurn,
   claimWake,
   factoryId,
   listArchiveEntries,
+  openEpisode,
   type ArchiveKind,
   type Cell,
   type Factory,
@@ -35,7 +37,8 @@ import {
   type WakeInput,
   type WakeResult,
 } from "./foreman-episode.js";
-import { createChildLease } from "./foreman-child-lease.js";
+import { createChildLease } from "./foreman-child-lease.ts";
+import { FOREMAN_STANDING } from "./dsh/working-set.ts";
 import { startServer, type HubDeps, type ServerHandle } from "./server.js";
 import { createResidentEpisode, type TurnAdmission } from "./foreman-resident.js";
 import { openManagedHome, resolveManagedHome, type ManagedHome } from "./dsh/managed-home.js";
@@ -2645,6 +2648,43 @@ ${body}
       ],
       turn: { inFlight: true, humanSequence: 1 },
     });
+  });
+
+  it("the first read after a restart includes the accounting's failed turn", async () => {
+    const db = await newDb();
+    const episodes = realService(db, () =>
+      Promise.resolve({ ok: false, code: "LAUNCH_FAILED", reclaim: { pgid: null, treeState: null } }),
+    );
+    const { base } = await startHub(0, db, { episodes });
+    const factory = await createFactory(base);
+    // A previous Hub left this turn claimed in an open episode: only restart accounting settles it.
+    const episodeId = "resident:earlier:1";
+    openEpisode(db, {
+      factoryId: factory.id,
+      episodeId,
+      snapshot: JSON.stringify({ standing: FOREMAN_STANDING }),
+    });
+    claimHumanTurn(db, {
+      factoryId: factory.id,
+      turnId: TURN_ID,
+      episodeId,
+      occurredAt: AT,
+      text: "unsettled",
+    });
+
+    const read = await send(base, "GET", "/foreman/conversation");
+
+    expect(read.status).toBe(200);
+    const body = record(read.body);
+    expect(body["entries"]).toEqual([
+      { sequence: 1, occurredAt: AT, role: "human", text: "unsettled" },
+      { sequence: 2, occurredAt: AT, role: "turn-failed", text: "" },
+    ]);
+    expect(body["turn"]).toEqual({ inFlight: false, humanSequence: null });
+    // The settlement is idempotent: a second read adds neither a row nor an entry.
+    const again = await send(base, "GET", "/foreman/conversation");
+    expect(record(again.body)["entries"]).toEqual(body["entries"]);
+    await episodes.stop();
   });
 
   it("GET fails 503 with the sequence on a malformed row", async () => {
