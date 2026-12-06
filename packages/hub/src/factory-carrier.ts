@@ -144,14 +144,15 @@ export async function awaitReadyReceipt(input: {
   const timeoutMs = input.timeoutMs ?? READINESS_WAIT_MS;
   const pollMs = input.pollMs ?? 50;
   const immediate = timeoutMs <= 0;
-  const deadline = Date.now() + Math.max(0, timeoutMs);
+  // `performance.now()` is monotonic: a wall-clock jump cannot extend the admission bound.
+  const deadline = performance.now() + Math.max(0, timeoutMs);
   for (;;) {
     if (input.signal?.aborted === true) return { ok: false, reason: "cancelled" };
     if (input.stop?.() === true) return { ok: false, reason: "stopped" };
-    if (!immediate && Date.now() >= deadline) return { ok: false, reason: "expired" };
+    if (!immediate && performance.now() >= deadline) return { ok: false, reason: "expired" };
     const verdict = acceptReadyReceipt(readReadyReceipt(input.readyDir), input.expected);
     if (verdict.ok || immediate) return verdict;
-    const remaining = deadline - Date.now();
+    const remaining = deadline - performance.now();
     if (remaining <= 0) return verdict;
     await new Promise((resolve) => setTimeout(resolve, Math.min(pollMs, remaining)));
   }

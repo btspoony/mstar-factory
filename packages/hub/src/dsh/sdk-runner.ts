@@ -519,7 +519,8 @@ export async function openSdkSession(target: SdkRunnerTarget, options: SdkOpenOp
   }
   // One launch-relative admission deadline spans `initialize` and the receipt wait: a slow start
   // spends the same budget the receipt wait would, so a miss cannot stack two separate timers.
-  const admissionDeadline = Date.now() + options.initializeTimeoutMs;
+  // The monotonic clock keeps a wall-clock jump from extending admission.
+  const admissionDeadline = performance.now() + options.initializeTimeoutMs;
   const wire = new ResidentWire(child, options.signal);
   const initialize = wire.send("initialize", { cwd: process.cwd() });
   const initTimer = wire.arm(options.initializeTimeoutMs, () => wire.fail("INIT_TIMEOUT"));
@@ -540,7 +541,7 @@ export async function openSdkSession(target: SdkRunnerTarget, options: SdkOpenOp
   // second half of the readiness proof, and no promptable session exists before both. The wait is
   // capped by what remains of the launch-relative admission deadline, never a fresh budget.
   if (target.carrier !== undefined) {
-    const remaining = admissionDeadline - Date.now();
+    const remaining = admissionDeadline - performance.now();
     const verdict =
       remaining <= 0
         ? ({ ok: false, reason: "expired" } as const)
