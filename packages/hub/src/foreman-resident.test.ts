@@ -589,6 +589,40 @@ describe("resident episode", () => {
     expect(rows(db, "human")).toHaveLength(1);
   });
 
+  it("joins a same turnId replay while its admission waits for the lease", async () => {
+    const db = open(await newDir());
+    const lease = createChildLease();
+    const blocker = await lease.acquire();
+    if (blocker === null) throw new Error("expected a hold");
+    const session = fakeSession();
+    const { episode } = resident(db, { lease, session });
+
+    const first = episode.submit({ turnId: "turn-1", text: "hello" });
+    // The episode is open and the lease is held elsewhere: the admission has claimed nothing yet.
+    expect(rows(db, "human")).toHaveLength(0);
+    // The reconnected owner resends the same draft and id: it joins the outstanding admission.
+    const replay = episode.submit({ turnId: "turn-1", text: "hello" });
+    expect(await Promise.race([replay, Promise.resolve("pending")])).toBe("pending");
+
+    blocker.release("gone");
+    const admitted = await first;
+    expect(admitted).toEqual({ status: "admitted", turnId: "turn-1", humanSequence: 1 });
+    expect(await replay).toEqual(admitted);
+    await idle(episode);
+
+    expect(rows(db, "human")).toHaveLength(1);
+    expect(session.prompts).toHaveLength(1);
+    // The pending entry is gone: the stored claim answers the replay and a new id is admitted.
+    expect(await episode.submit({ turnId: "turn-1", text: "hello" })).toEqual({
+      status: "duplicate",
+      turnId: "turn-1",
+      humanSequence: rows(db, "human")[0]?.sequence,
+    });
+    expect(await episode.submit({ turnId: "turn-2", text: "next" })).toMatchObject({ status: "admitted" });
+    await idle(episode);
+    expect(session.prompts).toHaveLength(2);
+  });
+
   it("a lease wait that ends latched reports an unproven outcome, never a reclaim", async () => {
     const db = open(await newDir());
     const lease = createChildLease();

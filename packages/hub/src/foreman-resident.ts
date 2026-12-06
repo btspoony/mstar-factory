@@ -274,6 +274,9 @@ export function createResidentEpisode(deps: ResidentDeps): ResidentEpisode {
   let episode: ResidentState | null = null;
   let inFlight = false;
   let admitting: Promise<TurnAdmission> | null = null;
+  // A turnId enters here before its admission awaits the lease or a rotation, so a replay of the same
+  // id joins the outstanding operation instead of answering busy while it is still unclaimed.
+  const pendingAdmissions = new Map<string, Promise<TurnAdmission>>();
   let stopping = false;
   let pendingSeal: SealReason | null = null;
   let turn: TurnHandle | null = null;
@@ -669,6 +672,10 @@ export function createResidentEpisode(deps: ResidentDeps): ResidentEpisode {
     if (existing !== undefined) {
       return { status: "duplicate", turnId: input.turnId, humanSequence: existing.humanSequence };
     }
+    // Before the claim there is no row to answer duplicate: the outstanding admission owns this id
+    // and its outcome is the replay's answer, whatever wait it is still in.
+    const pending = pendingAdmissions.get(input.turnId);
+    if (pending !== undefined) return pending;
     if (stopping) return refuse("hub-stopping");
     if (lease.latched) return refuse("latched");
     // One admission at a time: a lease wait or a rotation is part of the admission, so a second turn
@@ -677,9 +684,11 @@ export function createResidentEpisode(deps: ResidentDeps): ResidentEpisode {
     if (admitting !== null || inFlight || reclaiming !== null) return { status: "busy" };
     const admission = admit(input);
     admitting = admission;
+    pendingAdmissions.set(input.turnId, admission);
     try {
       return await admission;
     } finally {
+      pendingAdmissions.delete(input.turnId);
       admitting = null;
     }
   };
