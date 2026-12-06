@@ -2355,36 +2355,46 @@ describe("factory teardown order", () => {
       headlessArgs: ["--pid-file", pidFile],
     });
 
-    const wake = episodes.wake({ factoryId: factory, cellId: cellId("cell-1"), event: "cell.ready" });
-    await vi.waitFor(() => expect(existsSync(pidFile)).toBe(true), { timeout: 10_000 });
-    const pid = Number(readFileSync(pidFile, "utf8").trim());
-    expect(Number.isInteger(pid) && pid > 0).toBe(true);
-    // The child is genuinely running when the teardown starts, so the close-time check is meaningful.
-    expect(() => process.kill(pid, 0)).not.toThrow();
+    let wake: Promise<unknown> | undefined;
+    try {
+      wake = episodes.wake({ factoryId: factory, cellId: cellId("cell-1"), event: "cell.ready" });
+      await vi.waitFor(() => expect(existsSync(pidFile)).toBe(true), { timeout: 10_000 });
+      const pid = Number(readFileSync(pidFile, "utf8").trim());
+      expect(Number.isInteger(pid) && pid > 0).toBe(true);
+      // The child is genuinely running when the teardown starts, so the close-time check is meaningful.
+      expect(() => process.kill(pid, 0)).not.toThrow();
 
-    let aliveAtOwnerClose: boolean | undefined;
-    await stopFactoryEpisodes(
-      episodes,
-      [
-        {
-          close: () => {
-            // The fixed production order is children first: a live pid here would be the defect.
-            try {
-              process.kill(pid, 0);
-              aliveAtOwnerClose = true;
-            } catch {
-              aliveAtOwnerClose = false;
-            }
-            notepad.close();
+      let aliveAtOwnerClose: boolean | undefined;
+      await stopFactoryEpisodes(
+        episodes,
+        [
+          {
+            close: () => {
+              // The fixed production order is children first: a live pid here would be the defect.
+              try {
+                process.kill(pid, 0);
+                aliveAtOwnerClose = true;
+              } catch {
+                aliveAtOwnerClose = false;
+              }
+              notepad.close();
+            },
           },
-        },
-      ],
-      { close: () => home.close() },
-    );
-    await wake.catch(() => undefined);
+        ],
+        { close: () => home.close() },
+      );
+      await wake.catch(() => undefined);
 
-    expect(aliveAtOwnerClose).toBe(false);
-    expect(notepad.closed).toBe(true);
-    expect(existsSync(join(context.value.factoryDir, "notepad.sqlite"))).toBe(true);
+      expect(aliveAtOwnerClose).toBe(false);
+      expect(notepad.closed).toBe(true);
+      expect(existsSync(join(context.value.factoryDir, "notepad.sqlite"))).toBe(true);
+    } finally {
+      // A readiness timeout or failed assertion precedes the teardown call: stop the child first,
+      // then settle the wake and release the owner and home (each close is idempotent).
+      await episodes.stop().catch(() => undefined);
+      await wake?.catch(() => undefined);
+      if (!notepad.closed) notepad.close();
+      home.close();
+    }
   }, 20_000);
 });
