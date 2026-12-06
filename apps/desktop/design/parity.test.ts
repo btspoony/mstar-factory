@@ -455,6 +455,30 @@ describe("compareParity", () => {
     }
   });
 
+  it("appearance: equivalent selectors match in both comparison directions", () => {
+    const spaced =
+      '@media (prefers-reduced-motion: no-preference) [data-unit="thinking"] .thinking-dots i|animation';
+    const compact = '@media (prefers-reduced-motion: no-preference) [data-unit="thinking"] .thinking-dots>i|animation';
+    const styles = Object.fromEntries(
+      Object.entries(fixture.styles).map(([unit, bucket]) => [
+        unit,
+        Object.fromEntries(
+          Object.entries(bucket).map(([key, value]) => [key.replace(spaced, compact), value]),
+        ),
+      ]),
+    );
+    expect(Object.values(styles).some((bucket) => Object.hasOwn(bucket, compact))).toBe(true);
+    const compactHtml = indexHtml.replace(
+      'prefers-reduced-motion: no-preference) {\n        #conversation [data-unit="thinking"] .thinking-dots i {',
+      'prefers-reduced-motion: no-preference) {\n        #conversation [data-unit="thinking"] .thinking-dots>i {',
+    );
+    expect(compactHtml).not.toBe(indexHtml);
+    const report = compare({ fixture: { ...fixture, styles }, indexHtml: compactHtml });
+    console.log(formatParity(report));
+    expect(report.differences.filter((difference) => difference.layer === "appearance")).toEqual([]);
+    expect(report.ok).toBe(true);
+  });
+
   it("appearance: a pseudo-classed host rule cannot carry an inherited global", () => {
     const hovered = indexHtml
       .replace("        color: var(--ink);\n", "")

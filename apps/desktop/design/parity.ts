@@ -109,6 +109,12 @@ function normalizeSelector(selector: string): string {
     .trim();
 }
 
+/** Fixture keys keep the selector as written; both comparison directions normalize them the same way. */
+function normalizeDeclarationKey(key: string): string {
+  const cut = key.lastIndexOf("|");
+  return `${normalizeSelector(key.slice(0, cut))}|${key.slice(cut + 1)}`;
+}
+
 function readStyle(html: string): string {
   return /<style>([\s\S]*?)<\/style>/.exec(html)?.[1] ?? "";
 }
@@ -249,7 +255,7 @@ function readImplementationCss(css: string): ImplementationCss {
         const last = matches[matches.length - 1];
         if (last === undefined || last[1] === undefined) continue;
         const key = `${context}${context.length > 0 ? " " : ""}${selector}|${property}`;
-        declarations.set(key, { value, selector: rawSelector, context });
+        declarations.set(normalizeDeclarationKey(key), { value, selector: rawSelector, context });
       }
     }
   };
@@ -744,11 +750,11 @@ export function compareParity(input: {
   for (const [unit, bucket] of Object.entries(fixture.styles)) {
     if (!productUnits.some((node) => node.name === unit)) continue;
     for (const [key, expectedRaw] of Object.entries(bucket)) {
-      const { selector, property } = splitDeclaration(key);
+      const { property } = splitDeclaration(key);
       // Phantom (README "Host placement"): the baseline is a standalone page; the implementation overlays the console.
       if (topLevel.has(unit) && HOST_PLACEMENT[property] === true) continue;
       declarationCount += 1;
-      const declaredKey = `${normalizeSelector(selector)}|${property}`;
+      const declaredKey = normalizeDeclarationKey(key);
       const expected = normalizeValue(expectedRaw, fixture.tokens);
       const declared = css.declarations.get(declaredKey);
       if (declared === undefined) {
@@ -775,7 +781,11 @@ export function compareParity(input: {
   // Symmetric: a conditional declaration the baseline does not carry still changes the unit,
   // even while its unconditional declaration stays correct.
   const baselineConditional = new Set(
-    Object.values(fixture.styles).flatMap((bucket) => Object.keys(bucket).filter((key) => key.startsWith("@"))),
+    Object.values(fixture.styles).flatMap((bucket) =>
+      Object.keys(bucket)
+        .filter((key) => key.startsWith("@"))
+        .map(normalizeDeclarationKey),
+    ),
   );
   for (const [key, declared] of css.declarations) {
     if (declared.context.length === 0 || baselineConditional.has(key)) continue;
