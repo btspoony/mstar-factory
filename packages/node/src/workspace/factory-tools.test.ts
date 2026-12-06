@@ -420,4 +420,50 @@ describe("pending escalation reconciliation", () => {
     if (result.ok) throw new Error("a closed owner must not report an empty queue");
     expect(result.error.code).toBe("FACTORY_NOTEPAD_UNAVAILABLE");
   });
+
+  it("confirms an existing marker by read without starting a write transaction", () => {
+    const owner = open();
+    const crashed = unconfirmedCommit(owner, "req-confirmed");
+    expect(crashed.status).toBe("reconciliation_required");
+    const first = reconcile(owner);
+    expect(first).toHaveLength(1);
+    const alarmId = first[0]?.alarm?.alarmId;
+
+    // A second open only reads: with writes impossible, a write transaction would fail here.
+    owner.db.connection.exec("PRAGMA query_only = ON");
+    try {
+      const second = reconcile(owner);
+      expect(second).toHaveLength(1);
+      expect(second[0]?.alarm?.alarmId).toBe(alarmId);
+    } finally {
+      owner.db.connection.exec("PRAGMA query_only = OFF");
+    }
+    expect(alarms(owner)).toHaveLength(2);
+  });
+
+  it("reconciles a backlog larger than one batch in bounded keyset batches", () => {
+    const owner = open();
+    // Larger than the 50-row reconciliation batch, so the cursor must advance once.
+    const count = 60;
+    for (let index = 0; index < count; index += 1) {
+      const crashed = unconfirmedCommit(owner, `req-batch-${index}`);
+      if (crashed.status !== "reconciliation_required") {
+        throw new Error(`fixture ${index} did not reach the crash window`);
+      }
+    }
+
+    const discovered = reconcile(owner);
+    expect(discovered).toHaveLength(count);
+    expect(discovered.every((result) => result.status === "reconciliation_required")).toBe(true);
+    expect(discovered.every((result) => result.alarm?.code === "PENDING_TOOL_CALL")).toBe(true);
+    expect(rowCount(owner, "factory_alarm_log")).toBe(count * 2);
+
+    // The next pass reads every confirmed marker instead of writing one per escalation.
+    owner.db.connection.exec("PRAGMA query_only = ON");
+    try {
+      expect(reconcile(owner)).toHaveLength(count);
+    } finally {
+      owner.db.connection.exec("PRAGMA query_only = OFF");
+    }
+  });
 });

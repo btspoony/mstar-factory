@@ -207,13 +207,26 @@ export function recordIntent(
   }
 }
 
-export function listPendingIntents(db: FactoryNotepadDb): readonly IntentRecord[] {
+export function listPendingIntents(
+  db: FactoryNotepadDb,
+  options: {
+    readonly limit?: number;
+    readonly after?: { readonly createdAt: string; readonly intentId: string };
+  } = {},
+): readonly IntentRecord[] {
+  const { after, limit } = options;
+  const keyset =
+    after === undefined ? "" : "AND (created_at > ? OR (created_at = ? AND intent_id > ?))";
   const rows = db.connection
     .prepare(
       `SELECT ${COLUMNS} FROM factory_intent_log
-       WHERE state = 'pending' ORDER BY created_at, intent_id`,
+       WHERE state = 'pending' ${keyset}
+       ORDER BY created_at, intent_id${limit === undefined ? "" : " LIMIT ?"}`,
     )
-    .all() as unknown as IntentRow[];
+    .all(
+      ...(after === undefined ? [] : [after.createdAt, after.createdAt, after.intentId]),
+      ...(limit === undefined ? [] : [limit]),
+    ) as unknown as IntentRow[];
   return rows.map(toRecord);
 }
 

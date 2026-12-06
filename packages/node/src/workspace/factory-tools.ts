@@ -386,40 +386,59 @@ function escalationRequestId(intent: IntentRecord): string | null {
 /**
  * Restart discovery: every pending intent of this operation is reported as
  * `reconciliation_required` with one deduplicated `PENDING_TOOL_CALL` alarm. Nothing is replayed,
- * and the pending rows keep blocking sleep through `listPendingIntents`. A row another live process
- * is finishing is waited for and then reported as committed, never marked as abandoned. A discovery
- * read that fails is a controlled error, never an empty queue; the adapter must refuse admission
- * rather than continue as if nothing were pending.
+ * and the pending rows keep blocking sleep through `listPendingIntents`. The backlog is read in
+ * bounded keyset batches, and an already-confirmed marker is satisfied by a read, so reopening a
+ * notepad repeats no write. A row another live process is finishing is waited for and then
+ * reported as committed, never marked as abandoned. A discovery read that fails is a controlled
+ * error, never an empty queue; the adapter must refuse admission rather than continue as if
+ * nothing were pending.
  */
+const RECONCILE_BATCH = 50;
+
 export function reconcilePendingEscalations(
   owner: FactoryNotepadOwner,
 ): Result<readonly EscalationResult[]> {
   if (owner.closed) {
     return err("FACTORY_NOTEPAD_UNAVAILABLE", "The factory notepad owner is closed");
   }
-  let pending: readonly IntentRecord[];
   let db: FactoryNotepadDb;
+  const results: EscalationResult[] = [];
+  let after: { readonly createdAt: string; readonly intentId: string } | undefined;
   try {
     db = owner.db;
-    pending = listPendingIntents(db);
+    for (;;) {
+      const pending = listPendingIntents(db, {
+        limit: RECONCILE_BATCH,
+        ...(after === undefined ? {} : { after }),
+      });
+      for (const intent of pending) {
+        if (intent.intentType !== "tool_call") continue;
+        const requestId = escalationRequestId(intent);
+        if (requestId === null) continue;
+        // A confirmed matching marker is read-confirmed and never enters another write transaction.
+        const confirmed = findAlarm(db, owner.factoryId, "PENDING_TOOL_CALL", intent.intentId);
+        if (confirmed !== null) {
+          results.push(reconciliation(owner.factoryId, requestId, intent.intentId, confirmed));
+          continue;
+        }
+        const settled = settlePendingEscalation(db, owner.factoryId, intent.intentId);
+        if (settled.kind === "unconfirmed") {
+          return err(
+            "FACTORY_NOTEPAD_UNAVAILABLE",
+            "A pending escalation could not be given a durable reconciliation marker",
+          );
+        }
+        // A row that finished under another live owner, or was rolled back, no longer blocks anything.
+        if (settled.kind !== "marker") continue;
+        results.push(reconciliation(owner.factoryId, requestId, intent.intentId, settled.marker));
+      }
+      if (pending.length < RECONCILE_BATCH) break;
+      const last = pending[pending.length - 1];
+      if (last === undefined) break;
+      after = { createdAt: last.createdAt, intentId: last.intentId };
+    }
   } catch {
     return err("FACTORY_NOTEPAD_UNAVAILABLE", "The pending factory intents could not be read");
-  }
-  const results: EscalationResult[] = [];
-  for (const intent of pending) {
-    if (intent.intentType !== "tool_call") continue;
-    const requestId = escalationRequestId(intent);
-    if (requestId === null) continue;
-    const settled = settlePendingEscalation(db, owner.factoryId, intent.intentId);
-    if (settled.kind === "unconfirmed") {
-      return err(
-        "FACTORY_NOTEPAD_UNAVAILABLE",
-        "A pending escalation could not be given a durable reconciliation marker",
-      );
-    }
-    // A row that finished under another live owner, or was rolled back, no longer blocks anything.
-    if (settled.kind !== "marker") continue;
-    results.push(reconciliation(owner.factoryId, requestId, intent.intentId, settled.marker));
   }
   return ok(results);
 }

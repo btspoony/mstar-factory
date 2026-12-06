@@ -9,6 +9,7 @@ import {
   openFactoryNotepad,
   OPERATOR_ID_PATTERN,
   openLeaseDb,
+  readFactories,
   reconcilePendingEscalations,
   resolveFactoryRuntimeContext,
   type FactoryId,
@@ -298,7 +299,11 @@ function productionEpisodes(
   runtime: SigninRuntime,
   db: LeaseDb,
   stateDir: string,
-): { readonly service: ForemanEpisodeService; readonly alarms: AlarmAccess } | undefined {
+): {
+  readonly service: ForemanEpisodeService;
+  readonly alarms: AlarmAccess;
+  readonly prepare: () => Result<void>;
+} | undefined {
   const headlessPatch = PROFILE_PATCHES.headless;
   // A null patch names no overlay: the start behaves as when no runtime is handed over, and `null`
   // never reaches argv.
@@ -328,8 +333,8 @@ function productionEpisodes(
     let owner: FactoryNotepadOwner;
     try {
       owner = openFactoryNotepad(resolved.value);
-    } catch (cause) {
-      return err("FACTORY_NOTEPAD_UNAVAILABLE", `The factory notepad could not be opened: ${reason(cause)}`);
+    } catch {
+      return err("FACTORY_NOTEPAD_UNAVAILABLE", "The factory notepad could not be opened");
     }
     // The production startup boundary for this factory: a pending intent discovered after a restart
     // is reported with its PENDING_TOOL_CALL alarm before any admission, never replayed. Every
@@ -403,6 +408,18 @@ function productionEpisodes(
     onAlarm: residentAlarm,
     contextFor,
   });
+  // The startup gate: every hydrated registered factory is opened and reconciled before the
+  // listener exists, so a restart never advertises readiness over unmarked pending work. The
+  // failure names the factory id and its controlled code, never a path or OS diagnostic.
+  const prepare = (): Result<void> => {
+    for (const factory of readFactories(db)) {
+      const context = contextFor(factory.id);
+      if (!context.ok) {
+        return err(context.error.code, `${factory.id}: ${context.error.message}`);
+      }
+    }
+    return ok(undefined);
+  };
   return {
     service: {
       wake: (input) => service.wake(input),
@@ -414,6 +431,7 @@ function productionEpisodes(
       },
     },
     alarms,
+    prepare,
   };
 }
 
@@ -459,6 +477,7 @@ export async function startListener(
   let signin: SigninService | undefined;
   let episodes: ForemanEpisodeService | undefined;
   let alarms: AlarmAccess | undefined;
+  let prepare: (() => Result<void>) | undefined;
   try {
     if (seams?.runtime !== undefined) {
       const runtime = seams.runtime;
@@ -470,6 +489,7 @@ export async function startListener(
         const composed = productionEpisodes(runtime, db, state.dir);
         episodes = composed?.service;
         alarms = composed?.alarms;
+        prepare = composed?.prepare;
       }
     }
   } catch (cause) {
@@ -481,6 +501,24 @@ export async function startListener(
       // The build error is the one the caller reports.
     }
     throw cause;
+  }
+
+  // Readiness requires the hydrated registry to be fully prepared: any owner-open or unconfirmed
+  // reconciliation result aborts the start before the listener binds or a token is published.
+  if (prepare !== undefined) {
+    const prepared = prepare();
+    if (!prepared.ok) {
+      await stopEpisodes(episodes);
+      db.close();
+      try {
+        await signin?.stop(true);
+      } catch {
+        // The preparation failure is the one the caller reports.
+      }
+      throw new Error(
+        `HUB_FACTORY_PREPARE_FAILED: ${prepared.error.code}: ${prepared.error.message}`,
+      );
+    }
   }
 
   let server: ServerHandle;

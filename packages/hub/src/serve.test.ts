@@ -22,6 +22,7 @@ import {
   cellId,
   escalateToHuman,
   factoryId,
+  listAlarms,
   listPendingIntents,
   MAX_ALARM_READ_LIMIT,
   openFactoryNotepad,
@@ -1873,25 +1874,27 @@ describe("hub episode wiring", () => {
       trackingSeams({ runtime: handedOver, createSignin: () => stubSignin(), operatorId: "operator-a" }),
     );
     try {
-      // The first production owner open after restart reconciles before this factory is admitted.
-      const read = await callHub(hub, "GET", `/factories/${id}/alarms`);
-      expect(read.status).toBe(200);
-      const alarms = read.body["alarms"] as readonly Record<string, unknown>[];
-      expect(alarms).toHaveLength(2);
-      const action = alarms.find((alarm) => alarm["code"] === "HUMAN_ACTION_REQUIRED");
-      const pending = alarms.find((alarm) => alarm["code"] === "PENDING_TOOL_CALL");
-      expect(action?.["alarmId"]).toBe(crashed.alarm?.alarmId);
-      expect(action?.["reasonCode"]).toBe("ACTION_REQUIRED");
+      // Startup reconciliation ran before the listener reported ready: the durable marker is
+      // already there, before this factory's first HTTP request.
+      const live = openFactoryNotepad(context.value);
+      const startupAlarms = listAlarms(live.db, id).alarms;
+      expect(startupAlarms).toHaveLength(2);
+      const action = startupAlarms.find((alarm) => alarm.code === "HUMAN_ACTION_REQUIRED");
+      const pending = startupAlarms.find((alarm) => alarm.code === "PENDING_TOOL_CALL");
+      expect(action?.alarmId).toBe(crashed.alarm?.alarmId);
+      expect(action?.reasonCode).toBe("ACTION_REQUIRED");
       expect(pending).toMatchObject({
         reasonCode: "RECONCILIATION_REQUIRED",
         intentId: crashed.intentId,
         occurrenceId: crashed.intentId,
         state: "open",
       });
-
       // The production composition holds this owner: the intent is still pending, never replayed.
-      const live = openFactoryNotepad(context.value);
       expect(listPendingIntents(live.db).map((intent) => intent.intentId)).toEqual([crashed.intentId]);
+
+      const read = await callHub(hub, "GET", `/factories/${id}/alarms`);
+      expect(read.status).toBe(200);
+      expect(read.body["alarms"]).toHaveLength(2);
 
       const ack = await callHub(
         hub,
@@ -1915,7 +1918,7 @@ describe("hub episode wiring", () => {
     }
   }, 30_000);
 
-  it("refuses the factory surface when restart reconciliation cannot read the notepad", async () => {
+  it("refuses startup when restart reconciliation cannot read the notepad", async () => {
     const handedOver = await managedRuntime();
     const state = stateDir();
     vi.spyOn(console, "log").mockImplementation(() => undefined);
@@ -1944,21 +1947,19 @@ describe("hub episode wiring", () => {
     broken.db.connection.exec("CREATE TABLE factory_intent_log (junk TEXT)");
     broken.close();
 
-    const hub = await startListener(
-      { dir: state },
-      0,
-      trackingSeams({ runtime: handedOver, createSignin: () => stubSignin(), operatorId: "operator-a" }),
-    );
-    try {
-      const read = await callHub(hub, "GET", `/factories/${id}/alarms`);
-      expect(read.status).toBe(500);
-      expect((read.body["error"] as Record<string, unknown>)["code"]).toBe("FACTORY_NOTEPAD_UNAVAILABLE");
-    } finally {
-      await stop(hub.server, hub.db);
-    }
+    const before = readToken(state);
+    await expect(
+      startListener(
+        { dir: state },
+        0,
+        trackingSeams({ runtime: handedOver, createSignin: () => stubSignin(), operatorId: "operator-a" }),
+      ),
+    ).rejects.toThrow(/HUB_FACTORY_PREPARE_FAILED: FACTORY_NOTEPAD_UNAVAILABLE/);
+    // The refused start never bound a listener and left the previous token untouched.
+    expect(readToken(state)).toBe(before);
   }, 30_000);
 
-  it("refuses the factory surface when the restart marker cannot be written", async () => {
+  it("refuses startup when the restart marker cannot be written", async () => {
     const handedOver = await managedRuntime();
     const state = stateDir();
     vi.spyOn(console, "log").mockImplementation(() => undefined);
@@ -1993,20 +1994,79 @@ describe("hub episode wiring", () => {
     );
     unmarked.close();
 
+    const before = readToken(state);
+    await expect(
+      startListener(
+        { dir: state },
+        0,
+        trackingSeams({ runtime: handedOver, createSignin: () => stubSignin(), operatorId: "operator-a" }),
+      ),
+    ).rejects.toThrow(/HUB_FACTORY_PREPARE_FAILED: FACTORY_NOTEPAD_UNAVAILABLE/);
+    // The unmarked escalation keeps admission closed: no listener, no published token.
+    expect(readToken(state)).toBe(before);
+  }, 30_000);
+
+  it("projects resolver refusals over HTTP without paths or filesystem details", async () => {
+    const handedOver = await managedRuntime();
+    const state = stateDir();
+    vi.spyOn(console, "log").mockImplementation(() => undefined);
     const hub = await startListener(
       { dir: state },
       0,
-      trackingSeams({ runtime: handedOver, createSignin: () => stubSignin(), operatorId: "operator-a" }),
+      trackingSeams({ runtime: handedOver, createSignin: () => stubSignin() }),
     );
     try {
-      const refused = await callHub(hub, "GET", `/factories/${id}/alarms`);
-      expect(refused.status).toBe(500);
-      expect((refused.body["error"] as Record<string, unknown>)["code"]).toBe(
-        "FACTORY_NOTEPAD_UNAVAILABLE",
+      const created = await callHub(hub, "POST", "/factories", { name: "unsafe factory" });
+      expect(created.status).toBe(201);
+      const id = factoryId(created.body["id"] as string);
+      // A runtime-added factory is prepared on first use; a symlinked root is a controlled refusal.
+      mkdirSync(join(state, "factories"), { recursive: true, mode: 0o700 });
+      mkdirSync(join(state, "outside"), { mode: 0o700 });
+      symlinkSync(join(state, "outside"), join(state, "factories", id));
+
+      const read = await callHub(hub, "GET", `/factories/${id}/alarms`);
+      expect(read.status).toBe(400);
+      const error = read.body["error"] as Record<string, unknown>;
+      expect(error["code"]).toBe("FACTORY_ROOT_UNSAFE");
+      expect(error["message"]).toBe(
+        "The factory directory must be a real directory, not a symlink or file",
       );
-      // The refused owner is never cached: a retry repeats the controlled refusal.
-      const again = await callHub(hub, "GET", `/factories/${id}/alarms`);
-      expect(again.status).toBe(500);
+      expect(error["details"]).toEqual({});
+      const wire = JSON.stringify(read.body);
+      expect(wire).not.toContain(state);
+      expect(wire).not.toContain("factories");
+    } finally {
+      await stop(hub.server, hub.db);
+    }
+  }, 30_000);
+
+  it("projects notepad-open failures over HTTP without OS diagnostics", async () => {
+    const handedOver = await managedRuntime();
+    const state = stateDir();
+    vi.spyOn(console, "log").mockImplementation(() => undefined);
+    const hub = await startListener(
+      { dir: state },
+      0,
+      trackingSeams({ runtime: handedOver, createSignin: () => stubSignin() }),
+    );
+    try {
+      const created = await callHub(hub, "POST", "/factories", { name: "broken notepad factory" });
+      expect(created.status).toBe(201);
+      const id = factoryId(created.body["id"] as string);
+      const context = resolveFactoryRuntimeContext({ stateDir: state, factoryId: id });
+      if (!context.ok) throw new Error(context.error.message);
+      // A directory at the notepad path makes the owner open fail; SQLite's own error names paths.
+      mkdirSync(join(context.value.factoryDir, "notepad.sqlite"));
+
+      const read = await callHub(hub, "GET", `/factories/${id}/alarms`);
+      expect(read.status).toBe(500);
+      const error = read.body["error"] as Record<string, unknown>;
+      expect(error["code"]).toBe("FACTORY_NOTEPAD_UNAVAILABLE");
+      expect(error["message"]).toBe("The factory notepad could not be opened");
+      expect(error["details"]).toEqual({});
+      const wire = JSON.stringify(read.body);
+      expect(wire).not.toContain(state);
+      expect(wire).not.toContain(context.value.factoryDir);
     } finally {
       await stop(hub.server, hub.db);
     }

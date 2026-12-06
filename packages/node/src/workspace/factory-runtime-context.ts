@@ -12,12 +12,9 @@ export interface FactoryRuntimeContext {
 export const FACTORY_ID_ENV = "MSTAR_FACTORY_ID";
 export const FACTORY_DIR_ENV = "MSTAR_FACTORY_DIR";
 
-function messageOf(cause: unknown): string {
-  return cause instanceof Error ? cause.message : String(cause);
-}
-
-function unsafe(message: string, details: Record<string, unknown> = {}): DomainError {
-  return { code: "FACTORY_ROOT_UNSAFE", message, details };
+/** Public refusals carry fixed copy only: no path, canonical path, OS text, or other diagnostics. */
+function unsafe(message: string): DomainError {
+  return { code: "FACTORY_ROOT_UNSAFE", message, details: {} };
 }
 
 /**
@@ -30,26 +27,26 @@ function ensurePrivateDirectory(dir: string): DomainError | null {
     mkdirSync(dir, { mode: 0o700 });
   } catch (cause) {
     if ((cause as NodeJS.ErrnoException).code !== "EEXIST") {
-      return unsafe(`The factory directory could not be created: ${messageOf(cause)}`, { dir });
+      return unsafe("The factory directory could not be created");
     }
   }
   let stat: Stats;
   try {
     stat = lstatSync(dir);
-  } catch (cause) {
-    return unsafe(`The factory directory does not resolve: ${messageOf(cause)}`, { dir });
+  } catch {
+    return unsafe("The factory directory does not resolve");
   }
   if (stat.isSymbolicLink() || !stat.isDirectory()) {
-    return unsafe("The factory directory must be a real directory, not a symlink or file", { dir });
+    return unsafe("The factory directory must be a real directory, not a symlink or file");
   }
   let canonical: string;
   try {
     canonical = realpathSync(dir);
-  } catch (cause) {
-    return unsafe(`The factory directory does not resolve: ${messageOf(cause)}`, { dir });
+  } catch {
+    return unsafe("The factory directory does not resolve");
   }
   if (canonical !== dir) {
-    return unsafe("The factory directory is not its canonical path", { dir, canonical });
+    return unsafe("The factory directory is not its canonical path");
   }
   return null;
 }
@@ -69,17 +66,14 @@ export function resolveFactoryRuntimeContext(input: {
   let canonicalStateDir: string;
   try {
     canonicalStateDir = realpathSync(input.stateDir);
-  } catch (cause) {
-    return {
-      ok: false,
-      error: unsafe(`The Hub state directory does not resolve: ${messageOf(cause)}`),
-    };
+  } catch {
+    return { ok: false, error: unsafe("The Hub state directory does not resolve") };
   }
   let factoryId: string;
   try {
     factoryId = validSegment(input.factoryId, "factoryId");
-  } catch (cause) {
-    return { ok: false, error: unsafe(messageOf(cause)) };
+  } catch {
+    return { ok: false, error: unsafe("The factory id is not a valid segment") };
   }
 
   const factoriesDir = join(canonicalStateDir, "factories");
@@ -108,20 +102,20 @@ export function readFactoryRuntimeContextFromEnv(
   let factoryId: string;
   try {
     factoryId = validSegment(rawId, "factoryId");
-  } catch (cause) {
-    return { ok: false, error: unsafe(messageOf(cause)) };
+  } catch {
+    return { ok: false, error: unsafe("The factory id is not a valid segment") };
   }
   if (basename(rawDir) !== factoryId || basename(dirname(rawDir)) !== "factories") {
     return {
       ok: false,
-      error: unsafe(`The factory directory does not match ${FACTORY_ID_ENV}`, { factoryId }),
+      error: unsafe(`The factory directory does not match ${FACTORY_ID_ENV}`),
     };
   }
   let stat: Stats;
   try {
     stat = lstatSync(rawDir);
-  } catch (cause) {
-    return { ok: false, error: unsafe(`The factory directory does not resolve: ${messageOf(cause)}`) };
+  } catch {
+    return { ok: false, error: unsafe("The factory directory does not resolve") };
   }
   if (stat.isSymbolicLink() || !stat.isDirectory()) {
     return {
@@ -132,8 +126,8 @@ export function readFactoryRuntimeContextFromEnv(
   let canonical: string;
   try {
     canonical = realpathSync(rawDir);
-  } catch (cause) {
-    return { ok: false, error: unsafe(`The factory directory does not resolve: ${messageOf(cause)}`) };
+  } catch {
+    return { ok: false, error: unsafe("The factory directory does not resolve") };
   }
   if (canonical !== rawDir) {
     return { ok: false, error: unsafe("The factory directory is not its canonical path") };
