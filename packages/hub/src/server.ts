@@ -8,11 +8,14 @@ import {
   factoryId,
   landCell,
   listArchiveEntries,
+  MAX_ALARM_READ_LIMIT,
   ok,
+  type AlarmProjection,
   type Cell,
   type DomainError,
   type DomainErrorCode,
   type Factory,
+  type FactoryId,
   type FailedLanding,
   type LandInput,
   type LandResult,
@@ -66,6 +69,26 @@ export interface HubDeps {
   readonly signin?: SigninService;
   /** Absent when no managed runtime was handed over: a landing succeeds without waking an episode. */
   readonly episodes?: ForemanEpisodeService;
+  /**
+   * The operator alarm surface over the factory notepads. Absent under `pnpm dev`: the read and
+   * acknowledgement routes then answer `ALARMS_UNAVAILABLE` instead of inventing state.
+   */
+  readonly alarms?: AlarmAccess;
+}
+
+/**
+ * The Hub's only alarm capability: reads and acknowledgements inside one factory's own notepad.
+ * There is no create route and no model-visible tool; the factory-tools core writes alarms.
+ */
+export interface AlarmAccess {
+  list(
+    factoryId: FactoryId,
+    options?: { readonly limit?: number },
+  ): Result<readonly AlarmProjection[]>;
+  acknowledge(
+    factoryId: FactoryId,
+    input: { readonly alarmId: string; readonly actor: string },
+  ): Result<AlarmProjection>;
 }
 
 export interface ServerHandle {
@@ -91,6 +114,8 @@ const STATUS: Readonly<Record<DomainErrorCode, number>> = {
   SLEEP_PRECONDITION: 409,
   INTENT_INVALID: 400,
   INTENT_IDEMPOTENCY_CONFLICT: 409,
+  ALARM_INVALID: 400,
+  ALARM_IDENTITY_CONFLICT: 409,
   LEASE_REFUSED: 409,
   LANDING_FAILED: 409,
   PORT_FAILURE: 502,
@@ -365,6 +390,19 @@ function failLanding(
   });
 }
 
+/** `?limit=` is optional; a present value must be an integer inside the alarm read bound. */
+type AlarmLimit =
+  | { readonly kind: "default" }
+  | { readonly kind: "explicit"; readonly limit: number }
+  | { readonly kind: "invalid" };
+
+function alarmLimit(raw: string | null): AlarmLimit {
+  if (raw === null) return { kind: "default" };
+  const value = Number(raw);
+  if (!Number.isInteger(value) || value < 1 || value > MAX_ALARM_READ_LIMIT) return { kind: "invalid" };
+  return { kind: "explicit", limit: value };
+}
+
 /** The routed pathname, or `undefined` when the raw target cannot be parsed at all. */
 function requestPathname(raw: string | undefined): string | undefined {
   try {
@@ -605,6 +643,51 @@ async function handle(
     deps.store.putFactory(created.value);
     deps.bus.emit({ type: "factory.created", factory: created.value });
     json(res, 201, created.value);
+    return;
+  }
+
+  // GET /factories/:factoryId/alarms — the operator read; no model tool reaches it.
+  if (method === "GET" && segments.length === 3 && segments[0] === "factories" && segments[2] === "alarms") {
+    if (refused()) return;
+    const factory = findFactory(deps.store, segments[1] as string);
+    if (factory === undefined) {
+      return fail(res, { code: "NOT_FOUND", message: "factory not found", details: { factoryId: segments[1] } });
+    }
+    const alarms = deps.alarms;
+    if (alarms === undefined) return reject(res, 503, "ALARMS_UNAVAILABLE", "no factory alarm carrier");
+    const limit = alarmLimit(new URL(req.url ?? "/", "http://127.0.0.1").searchParams.get("limit"));
+    if (limit.kind === "invalid") {
+      return reject(res, 400, "BAD_REQUEST", `limit must be an integer between 1 and ${MAX_ALARM_READ_LIMIT}`);
+    }
+    const listed =
+      limit.kind === "explicit" ? alarms.list(factory.id, { limit: limit.limit }) : alarms.list(factory.id);
+    if (!listed.ok) return fail(res, listed.error);
+    json(res, 200, { alarms: listed.value });
+    return;
+  }
+
+  // POST /factories/:factoryId/alarms/:alarmId/acknowledge — operator-only seen state.
+  if (
+    method === "POST" &&
+    segments.length === 5 &&
+    segments[0] === "factories" &&
+    segments[2] === "alarms" &&
+    segments[4] === "acknowledge"
+  ) {
+    if (refused()) return;
+    const factory = findFactory(deps.store, segments[1] as string);
+    if (factory === undefined) {
+      return fail(res, { code: "NOT_FOUND", message: "factory not found", details: { factoryId: segments[1] } });
+    }
+    const alarms = deps.alarms;
+    if (alarms === undefined) return reject(res, 503, "ALARMS_UNAVAILABLE", "no factory alarm carrier");
+    const body = await readJson(req);
+    if (!body.ok) return fail(res, body.error);
+    const actor: unknown = body.value["actor"];
+    if (typeof actor !== "string") return reject(res, 400, "BAD_REQUEST", "actor must be a string");
+    const acknowledged = alarms.acknowledge(factory.id, { alarmId: segments[3] as string, actor });
+    if (!acknowledged.ok) return fail(res, acknowledged.error);
+    json(res, 200, { alarm: acknowledged.value });
     return;
   }
 
