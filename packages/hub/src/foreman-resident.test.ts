@@ -28,7 +28,6 @@ import {
   OUTCOME_ROTATED,
   OUTCOME_TURN_ABORTED,
   OUTCOME_UNSUCCESSFUL,
-  type SealReason,
 } from "./foreman-episode.ts";
 import { MCP_PROTOCOL_VERSION, MCP_SERVER_NAME, MCP_TOOL_NAME } from "./factory-mcp/readiness.ts";
 import type { FactoryCarrier } from "./factory-carrier.ts";
