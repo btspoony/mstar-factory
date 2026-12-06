@@ -443,6 +443,36 @@ function launchComposition(
   return merged;
 }
 
+/** One live overlay declaration: the row itself and whether dsh must insert it rather than patch it. */
+export interface OverlayRow {
+  readonly row: Record<string, NormalizedValue>;
+  readonly insert: boolean;
+}
+
+/**
+ * The raw row declarations of one overlay document. An `insert:` wrapper's rows keep their insert
+ * semantics: a row moved into a normal patch position is a different launch composition even when
+ * its fields are identical, because dsh would patch a row instead of adding it.
+ */
+export function overlayRows(overlay: NormalizedValue): OverlayRow[] | null {
+  if (!Array.isArray(overlay)) return null;
+  const rows: OverlayRow[] = [];
+  for (const entry of overlay) {
+    if (!isPlainObject(entry)) return null;
+    const insert = entry["insert"];
+    if (Array.isArray(insert)) {
+      for (const row of insert) {
+        if (!isPlainObject(row) || typeof row["id"] !== "string") return null;
+        rows.push({ row: row as Record<string, NormalizedValue>, insert: true });
+      }
+      continue;
+    }
+    if (typeof entry["id"] !== "string") return null;
+    rows.push({ row: entry as Record<string, NormalizedValue>, insert: false });
+  }
+  return rows;
+}
+
 /** Structural equality for normalized JSON data (key order does not matter). */
 function equalValue(left: NormalizedValue, right: NormalizedValue): boolean {
   if (Array.isArray(left) || Array.isArray(right)) {
@@ -469,19 +499,20 @@ function equalValue(left: NormalizedValue, right: NormalizedValue): boolean {
  * bundle *with the normative patch applied*, so it cannot stand in for the unpatched base: a row the
  * live patch drops would be silently restored by the snapshot. Rows the normative patch never
  * declares are unaffected by any patch, so the frozen state is their pinned base; every row it does
- * declare must be supplied by the live patch with the same field values, and the composition is
- * checked against the full contract. A live row may add fields, never drop or change a required one.
+ * declare must be supplied by the live patch with the same field values and the same insert
+ * semantics, and the composition is checked against the full contract. A live row may add fields,
+ * never drop or change a required one.
  */
 export function checkLaunchComposition(
   contract: ProfileContract,
   snapshot: NormalizedTree,
-  normativeRows: readonly NormalizedValue[],
-  liveRows: readonly NormalizedValue[],
+  normativeRows: readonly OverlayRow[],
+  liveRows: readonly OverlayRow[],
 ): RuleViolation[] {
-  const live = new Map(rawRows(liveRows).map((row) => [row["id"] as string, row]));
+  const live = new Map(liveRows.map((entry) => [entry.row["id"] as string, entry]));
   const problems: RuleViolation[] = [];
-  for (const required of rawRows(normativeRows)) {
-    const id = required["id"] as string;
+  for (const required of normativeRows) {
+    const id = required.row["id"] as string;
     const found = live.get(id);
     if (found === undefined) {
       problems.push({
@@ -491,9 +522,18 @@ export function checkLaunchComposition(
       });
       continue;
     }
-    for (const [field, value] of Object.entries(required)) {
+    if (required.insert !== found.insert) {
+      problems.push({
+        rule: "overlay-supplies-normative-rows",
+        row: id,
+        message: required.insert
+          ? `the launch overlay patches row ${id} instead of inserting it`
+          : `the launch overlay inserts row ${id} instead of patching it`,
+      });
+    }
+    for (const [field, value] of Object.entries(required.row)) {
       if (field === "id") continue;
-      const supplied = found[field];
+      const supplied = found.row[field];
       if (supplied === undefined) {
         problems.push({
           rule: "overlay-supplies-normative-rows",
@@ -509,7 +549,16 @@ export function checkLaunchComposition(
       }
     }
   }
-  return [...problems, ...checkContract(contract, launchComposition(snapshot, liveRows))];
+  return [
+    ...problems,
+    ...checkContract(
+      contract,
+      launchComposition(
+        snapshot,
+        liveRows.map((entry) => entry.row),
+      ),
+    ),
+  ];
 }
 
 const FOREMAN_RULES: readonly Rule[] = [

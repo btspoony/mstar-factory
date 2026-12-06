@@ -1750,6 +1750,20 @@ describe("hub episode wiring", () => {
     },
   );
 
+  /** Moves the carrier row out of its `insert:` wrapper into a normal patch position. */
+  function moveCarrierToPatch(text: string): string {
+    const start = text.indexOf("- insert:");
+    const end = text.indexOf("- id: mcp-resources");
+    if (start < 0 || end <= start) throw new Error("the carrier insert block is missing");
+    const moved = text
+      .slice(start, end)
+      .replace("- insert:\n", "")
+      .split("\n")
+      .map((line) => (line.startsWith("    ") ? line.slice(4) : line))
+      .join("\n");
+    return `${text.slice(0, start)}${text.slice(end)}${moved}`;
+  }
+
   it("refuses parseable overlays that break the full launch boundary", async () => {
     const headless = PROFILE_PATCHES.headless;
     const sdk = PROFILE_PATCHES.sdk;
@@ -1805,6 +1819,11 @@ describe("hub episode wiring", () => {
       },
       {
         profile: "headless" as const,
+        name: "carrier moved to patch position",
+        text: moveCarrierToPatch(headlessText),
+      },
+      {
+        profile: "headless" as const,
         name: "empty overlay",
         text: "[]\n",
       },
@@ -1850,6 +1869,11 @@ describe("hub episode wiring", () => {
         profile: "sdk" as const,
         name: "dropped carrier config field",
         text: sdkText.replace("        closeTimeoutMs: 5000\n", ""),
+      },
+      {
+        profile: "sdk" as const,
+        name: "carrier moved to patch position",
+        text: moveCarrierToPatch(sdkText),
       },
       {
         profile: "sdk" as const,

@@ -4,7 +4,9 @@ import {
   checkContract,
   checkLaunchComposition,
   contractsFor,
+  overlayRows as parseOverlayRows,
   STAGE1_CLOSED_ROWS,
+  type OverlayRow,
   type RuleViolation,
 } from "./contract.ts";
 import { DSH_PIN } from "./pin.ts";
@@ -547,19 +549,16 @@ describe("generation closure", () => {
   });
 });
 
-/** The rows a tracked overlay file carries, with `insert:` wrappers flattened. */
-function overlayRows(name: string): NormalizedValue[] {
+/** The row declarations a tracked overlay file carries, with `insert:` semantics preserved. */
+function overlayRows(name: string): OverlayRow[] {
   const overlay = loadOverlay(readFileSync(new URL(`./profiles/${name}`, import.meta.url), "utf8"));
-  if (!Array.isArray(overlay)) throw new Error(`${name} is not a row list`);
-  return overlay.flatMap((entry) => {
-    if (typeof entry !== "object" || entry === null || Array.isArray(entry)) return [entry];
-    const insert = (entry as Record<string, NormalizedValue>).insert;
-    return Array.isArray(insert) ? insert : [entry];
-  });
+  const rows = parseOverlayRows(overlay);
+  if (rows === null) throw new Error(`${name} is not a valid overlay`);
+  return rows;
 }
 
 describe("launch composition", () => {
-  const normative = (profile: "headless" | "sdk"): NormalizedValue[] => overlayRows(`foreman-${profile}.yml`);
+  const normative = (profile: "headless" | "sdk"): OverlayRow[] => overlayRows(`foreman-${profile}.yml`);
 
   it("passes the tracked overlays over the committed snapshots", () => {
     for (const profile of ["headless", "sdk"] as const) {
@@ -576,10 +575,8 @@ describe("launch composition", () => {
   });
 
   it("fails a native closure the overlay alone reopens", () => {
-    const rows = normative("headless").map((row) =>
-      typeof row === "object" && row !== null && "id" in row && row.id === "tool-bash"
-        ? { ...row, disabled: false }
-        : row,
+    const rows = normative("headless").map((entry) =>
+      entry.row["id"] === "tool-bash" ? { ...entry, row: { ...entry.row, disabled: false } } : entry,
     );
     expect(
       names(checkLaunchComposition(COMMITTED.headless, committedTree("headless"), normative("headless"), rows)),
@@ -587,19 +584,15 @@ describe("launch composition", () => {
   });
 
   it("fails a live patch that omits a normatively declared row", () => {
-    const rows = normative("headless").filter(
-      (row) => !(typeof row === "object" && row !== null && "id" in row && row.id === "tool-bash"),
-    );
+    const rows = normative("headless").filter((entry) => entry.row["id"] !== "tool-bash");
     expect(
       names(checkLaunchComposition(COMMITTED.headless, committedTree("headless"), normative("headless"), rows)),
     ).toContain("overlay-supplies-normative-rows:tool-bash");
   });
 
   it("fails a live patch that drops a required disabled flag", () => {
-    const rows = normative("headless").map((row) =>
-      typeof row === "object" && row !== null && "id" in row && row.id === "tool-bash"
-        ? { id: "tool-bash" }
-        : row,
+    const rows = normative("headless").map((entry) =>
+      entry.row["id"] === "tool-bash" ? { ...entry, row: { id: "tool-bash" } } : entry,
     );
     expect(
       names(checkLaunchComposition(COMMITTED.headless, committedTree("headless"), normative("headless"), rows)),
@@ -607,15 +600,33 @@ describe("launch composition", () => {
   });
 
   it("fails a live patch that drops a required carrier config field", () => {
-    const rows = normative("headless").map((row) => {
-      if (typeof row !== "object" || row === null || !("id" in row) || row.id !== "mcp-factory") return row;
-      const config = "config" in row && typeof row.config === "object" && row.config !== null ? { ...row.config } : {};
-      delete (config as Record<string, NormalizedValue>).toolCallTimeoutMs;
-      return { ...row, config };
+    const rows = normative("headless").map((entry) => {
+      if (entry.row["id"] !== "mcp-factory") return entry;
+      const config = { ...(entry.row["config"] as Record<string, NormalizedValue>) };
+      delete config["toolCallTimeoutMs"];
+      return { ...entry, row: { ...entry.row, config } };
     });
     expect(
       names(checkLaunchComposition(COMMITTED.headless, committedTree("headless"), normative("headless"), rows)),
     ).toContain("overlay-supplies-normative-rows:mcp-factory");
+  });
+
+  it("fails a normative insert row moved into a normal patch position", () => {
+    const rows = normative("headless").map((entry) =>
+      entry.row["id"] === "mcp-factory" ? { ...entry, insert: false } : entry,
+    );
+    expect(
+      names(checkLaunchComposition(COMMITTED.headless, committedTree("headless"), normative("headless"), rows)),
+    ).toContain("overlay-supplies-normative-rows:mcp-factory");
+  });
+
+  it("fails a normative patch row moved into an insert", () => {
+    const rows = normative("headless").map((entry) =>
+      entry.row["id"] === "tool-bash" ? { ...entry, insert: true } : entry,
+    );
+    expect(
+      names(checkLaunchComposition(COMMITTED.headless, committedTree("headless"), normative("headless"), rows)),
+    ).toContain("overlay-supplies-normative-rows:tool-bash");
   });
 
   it("fails an empty live patch on both profiles", () => {

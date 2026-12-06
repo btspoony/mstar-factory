@@ -23,7 +23,14 @@ import {
 } from "@mstar-factory/node";
 import { createBus, type Bus } from "./bus.ts";
 import { oneLine, violationLine } from "./dsh/cli.ts";
-import { checkContract, checkLaunchComposition, contractsFor, type ProfileContract } from "./dsh/contract.ts";
+import {
+  checkContract,
+  checkLaunchComposition,
+  contractsFor,
+  overlayRows as parseOverlayRows,
+  type OverlayRow,
+  type ProfileContract,
+} from "./dsh/contract.ts";
 import { assertDsh, redactReport, type DshTarget, type GuardReport, type GuardViolation } from "./dsh/guard.ts";
 import { ensureInstalled, type InstallResult } from "./dsh/installer.ts";
 import { ManagedHomeError, openManagedHome, resolveManagedHome, type ManagedHome } from "./dsh/managed-home.ts";
@@ -304,15 +311,12 @@ export function factoryAlarms(
  * degrading it to an episode-less Hub. The descriptor behind a built service is released by its
  * `stop()`, so it lives exactly as long as the service.
  */
-function isMapping(value: NormalizedValue | undefined): value is { readonly [key: string]: NormalizedValue } {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
 
 /**
- * The flat row list of one patch file, with `insert:` wrappers flattened; `null` when the file is
- * missing, unreadable, or not a row list.
+ * The row declarations of one patch file, keeping each row's `insert:` semantics; `null` when the
+ * file is missing, unreadable, or not a valid row list.
  */
-function overlayRows(path: string | null): NormalizedValue[] | null {
+function readOverlayRows(path: string | null): OverlayRow[] | null {
   if (path === null) return null;
   let overlay: NormalizedValue;
   try {
@@ -320,32 +324,24 @@ function overlayRows(path: string | null): NormalizedValue[] | null {
   } catch {
     return null;
   }
-  if (!Array.isArray(overlay)) return null;
-  const rows: NormalizedValue[] = [];
-  for (const entry of overlay) {
-    if (!isMapping(entry)) return null;
-    const insert = entry["insert"];
-    if (Array.isArray(insert)) rows.push(...insert);
-    else rows.push(entry);
-  }
-  return rows;
+  return parseOverlayRows(overlay);
 }
 
 /**
  * Loads the overlay file the channel will launch and requires the effective composition — the frozen
- * base profile plus the live patch, every normatively declared row supplied by that patch — to
- * satisfy the complete profile boundary, so a dropped or drifted row cannot reopen a native, shell,
- * permission, or carrier closure. Missing, unreadable, or invalid YAML is a pre-claim refusal, never
- * a post-claim child failure.
+ * base profile plus the live patch, every normatively declared row supplied by that patch with the
+ * same fields and insertion semantics — to satisfy the complete profile boundary, so a dropped,
+ * moved, or drifted row cannot reopen a native, shell, permission, or carrier closure. Missing,
+ * unreadable, or invalid YAML is a pre-claim refusal, never a post-claim child failure.
  */
 function profileOverlayValid(
   path: string | null,
   base: NormalizedTree,
   contract: ProfileContract,
-  normativeRows: readonly NormalizedValue[] | null,
+  normativeRows: readonly OverlayRow[] | null,
 ): boolean {
   if (normativeRows === null) return false;
-  const rows = overlayRows(path);
+  const rows = readOverlayRows(path);
   if (rows === null) return false;
   return checkLaunchComposition(contract, base, normativeRows, rows).length === 0;
 }
@@ -384,8 +380,8 @@ function productionEpisodes(
   const sdkPatch = profiles?.sdk ?? PROFILE_PATCHES.sdk;
   // The normative patch rows are what a live launch overlay must keep supplying: the frozen dump
   // already includes them, so a dropped row would otherwise be silently restored for validation.
-  const headlessNormative = overlayRows(contracts.headless.patch);
-  const sdkNormative = overlayRows(contracts.sdk.patch);
+  const headlessNormative = readOverlayRows(contracts.headless.patch);
+  const sdkNormative = readOverlayRows(contracts.sdk.patch);
   // Static YAML validation is per admission: the file that will launch must load and, composed over
   // the frozen base with the normatively declared rows supplied, satisfy the full boundary, so a
   // dropped or drifted closure refuses before any claim.
