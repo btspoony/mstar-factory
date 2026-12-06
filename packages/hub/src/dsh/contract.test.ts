@@ -1,9 +1,15 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
-import { checkContract, contractsFor, STAGE1_CLOSED_ROWS, type RuleViolation } from "./contract.ts";
+import {
+  checkContract,
+  contractsFor,
+  launchComposition,
+  STAGE1_CLOSED_ROWS,
+  type RuleViolation,
+} from "./contract.ts";
 import { DSH_PIN } from "./pin.ts";
 import type { SdkDisposition, SnapshotGeneration } from "./snapshot.ts";
-import type { NormalizedTree, NormalizedValue } from "./yaml.ts";
+import { loadOverlay, type NormalizedTree, type NormalizedValue } from "./yaml.ts";
 
 const HEADLESS_IDS = [
   "credentials",
@@ -538,5 +544,37 @@ describe("generation closure", () => {
 
   it("is pinned to DSH_PIN.version", () => {
     expect(closureFile().pin).toBe(DSH_PIN.version);
+  });
+});
+
+/** The rows a tracked overlay file carries, with `insert:` wrappers flattened. */
+function overlayRows(name: string): NormalizedValue[] {
+  const overlay = loadOverlay(readFileSync(new URL(`./profiles/${name}`, import.meta.url), "utf8"));
+  if (!Array.isArray(overlay)) throw new Error(`${name} is not a row list`);
+  return overlay.flatMap((entry) => {
+    if (typeof entry !== "object" || entry === null || Array.isArray(entry)) return [entry];
+    const insert = (entry as Record<string, NormalizedValue>).insert;
+    return Array.isArray(insert) ? insert : [entry];
+  });
+}
+
+describe("launch composition", () => {
+  it("passes the tracked overlays over the committed snapshots", () => {
+    for (const profile of ["headless", "sdk"] as const) {
+      const tree = launchComposition(committedTree(profile), overlayRows(`foreman-${profile}.yml`));
+      expect(names(checkContract(COMMITTED[profile], tree)), profile).toEqual([]);
+    }
+  });
+
+  it("fails a native closure the overlay alone reopens", () => {
+    const rows = overlayRows("foreman-headless.yml").map((row) =>
+      typeof row === "object" && row !== null && "id" in row && row.id === "tool-bash"
+        ? { ...row, disabled: false }
+        : row,
+    );
+    const tree = launchComposition(committedTree("headless"), rows);
+    expect(names(checkContract(COMMITTED.headless, tree))).toContain(
+      "l3-tool-rows-absent-or-disabled:tool-bash",
+    );
   });
 });

@@ -23,7 +23,7 @@ import {
 } from "@mstar-factory/node";
 import { createBus, type Bus } from "./bus.ts";
 import { oneLine, violationLine } from "./dsh/cli.ts";
-import { checkCarrierOverlay, checkContract, contractsFor } from "./dsh/contract.ts";
+import { checkContract, contractsFor, launchComposition, type ProfileContract } from "./dsh/contract.ts";
 import { assertDsh, redactReport, type DshTarget, type GuardReport, type GuardViolation } from "./dsh/guard.ts";
 import { ensureInstalled, type InstallResult } from "./dsh/installer.ts";
 import { ManagedHomeError, openManagedHome, resolveManagedHome, type ManagedHome } from "./dsh/managed-home.ts";
@@ -31,7 +31,7 @@ import { redact } from "./dsh/redact.ts";
 import { createRunner } from "./dsh/runner.ts";
 import { openSdkSession } from "./dsh/sdk-runner.ts";
 import { PROFILE_PATCHES, loadGeneration } from "./dsh/snapshot.ts";
-import { loadOverlay, type NormalizedValue } from "./dsh/yaml.ts";
+import { loadOverlay, type NormalizedTree, type NormalizedValue } from "./dsh/yaml.ts";
 import { createFactoryCarrier, type FactoryCarrier } from "./factory-carrier.ts";
 import { createChildLease } from "./foreman-child-lease.ts";
 import { createForemanEpisodeService, type ForemanEpisodeService } from "./foreman-episode.ts";
@@ -308,10 +308,16 @@ function isMapping(value: NormalizedValue | undefined): value is { readonly [key
 }
 
 /**
- * Loads the overlay file the channel will launch and requires its exact carrier composition.
- * Missing, unreadable, or invalid YAML is a pre-claim refusal, never a post-claim child failure.
+ * Loads the overlay file the channel will launch and requires the effective composition — the frozen
+ * base profile plus the overlay's own rows — to satisfy the complete profile boundary, so a
+ * parseable overlay cannot silently reopen a native, shell, permission, or carrier closure. Missing,
+ * unreadable, or invalid YAML is a pre-claim refusal, never a post-claim child failure.
  */
-function profileOverlayValid(path: string | null, profile: "headless" | "sdk"): boolean {
+function profileOverlayValid(
+  path: string | null,
+  base: NormalizedTree,
+  contract: ProfileContract,
+): boolean {
   if (path === null) return false;
   let overlay: NormalizedValue;
   try {
@@ -327,8 +333,7 @@ function profileOverlayValid(path: string | null, profile: "headless" | "sdk"): 
     if (Array.isArray(insert)) rows.push(...insert);
     else rows.push(entry);
   }
-  // The same carrier/closure contract the full profile is held to decides the overlay's own rows.
-  return checkCarrierOverlay(profile, rows).length === 0;
+  return checkContract(contract, launchComposition(base, rows)).length === 0;
 }
 
 function productionEpisodes(
@@ -363,10 +368,12 @@ function productionEpisodes(
   const headlessContractValid = checkContract(contracts.headless, generation.snapshots.headless).length === 0;
   const sdkContractValid = checkContract(contracts.sdk, generation.snapshots.sdk).length === 0;
   const sdkPatch = profiles?.sdk ?? PROFILE_PATCHES.sdk;
-  // Static YAML validation is per admission: the file that will launch must load and carry the
-  // exact carrier row, so a removed or malformed overlay refuses before any claim.
-  const headlessProfileValid = (): boolean => profileOverlayValid(headlessPatch, "headless");
-  const sdkProfileValid = (): boolean => profileOverlayValid(sdkPatch, "sdk");
+  // Static YAML validation is per admission: the file that will launch must load and, composed over
+  // the frozen base, satisfy the full boundary, so a drifted closure refuses before any claim.
+  const headlessProfileValid = (): boolean =>
+    profileOverlayValid(headlessPatch, generation.snapshots.headless, contracts.headless);
+  const sdkProfileValid = (): boolean =>
+    profileOverlayValid(sdkPatch, generation.snapshots.sdk, contracts.sdk);
   // Trusted tenancy: the resolver is the only factory-root authority, and its notepad owner is
   // opened once per factory before any claim. A resolution failure is a pre-admission refusal.
   const contexts = new Map<FactoryId, FactoryRuntimeContext>();

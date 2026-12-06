@@ -1,7 +1,7 @@
 import { rowsOf } from "./compare.ts";
 import type { ProfileId } from "./pin.ts";
 import { AGENT_PRESET_REGISTRY, CONSOLE_ROWS, CREDENTIAL_ROWS, PROFILE_PATCHES, type SdkDisposition, type SnapshotGeneration } from "./snapshot.ts";
-import type { NormalizedTree } from "./yaml.ts";
+import type { NormalizedTree, NormalizedValue } from "./yaml.ts";
 
 /** One failing assertion of a boundary rule; `checkContract` stamps the rule name. */
 export interface RuleCheck {
@@ -375,16 +375,6 @@ const mcpResourcesClosed: Rule = {
   },
 };
 
-/** The manager is not the readiness gate and must not be enabled on the launched SDK overlay. */
-const mcpManagerClosed: Rule = {
-  name: "mcp-manager-closed",
-  check: (tree) => {
-    const row = rowsOf(tree).find((candidate) => candidate.id === "mcp-manager");
-    if (row === undefined) return [{ row: "mcp-manager", message: "mcp-manager row is absent" }];
-    return row.disabled ? [] : [{ row: "mcp-manager", message: "mcp-manager row is enabled" }];
-  },
-};
-
 /** Exactly one model-visible MCP server: any other enabled `mcp-*` row would add a second roster. */
 const noOtherMcpRows: Rule = {
   name: "no-other-mcp-rows",
@@ -414,27 +404,44 @@ const sdkStartupWaitZero: Rule = {
   },
 };
 
-/**
- * The carrier/closure rules an overlay file alone can decide. The launched YAML is validated with
- * these same rules (not a weaker copy), so a parseable overlay cannot silently shrink the roster.
- */
-const CARRIER_OVERLAY_RULES: readonly Rule[] = [factoryCarrierRow, mcpResourcesClosed, noOtherMcpRows];
-const SDK_CARRIER_OVERLAY_RULES: readonly Rule[] = [
-  ...CARRIER_OVERLAY_RULES,
-  sdkStartupWaitZero,
-  mcpManagerClosed,
-];
-
-/** Applies the complete carrier/closure contract to the rows an overlay actually carries. */
-export function checkCarrierOverlay(profile: "headless" | "sdk", tree: NormalizedTree): RuleViolation[] {
-  return checkContract(
-    {
-      id: profile,
-      patch: PROFILE_PATCHES[profile],
-      rules: profile === "sdk" ? SDK_CARRIER_OVERLAY_RULES : CARRIER_OVERLAY_RULES,
-    },
-    tree,
+/** The raw row mappings of a dump or snapshot document; `rowsOf` drops the fields a merge must keep. */
+function rawRows(tree: NormalizedTree): Record<string, NormalizedValue>[] {
+  const list: readonly unknown[] = Array.isArray(tree)
+    ? tree
+    : isPlainObject(tree) && Array.isArray(tree["config"])
+      ? (tree["config"] as readonly unknown[])
+      : [];
+  return list.filter(
+    (row): row is Record<string, NormalizedValue> => isPlainObject(row) && typeof row["id"] === "string",
   );
+}
+
+/**
+ * The composition a launch actually produces: the frozen base profile plus the overlay's own rows.
+ * `--patch` replaces a row's whole `config`, so each row is merged shallowly by id and a new id is
+ * appended. Validating this tree against the profile contract checks every closure the launch can
+ * change, not only the rows the overlay happens to spell out alone.
+ */
+export function launchComposition(
+  base: NormalizedTree,
+  overlayRows: readonly NormalizedValue[],
+): NormalizedTree {
+  const rows = new Map<string, Record<string, NormalizedValue>>();
+  const order: string[] = [];
+  for (const row of rawRows(base)) {
+    const id = row["id"] as string;
+    if (!rows.has(id)) order.push(id);
+    rows.set(id, row);
+  }
+  for (const entry of overlayRows) {
+    if (!isPlainObject(entry) || typeof entry["id"] !== "string") continue;
+    const id = entry["id"];
+    if (!rows.has(id)) order.push(id);
+    rows.set(id, { ...rows.get(id), ...entry });
+  }
+  const merged: NormalizedValue[] = [];
+  for (const id of order) merged.push(rows.get(id) as Record<string, NormalizedValue>);
+  return merged;
 }
 
 const FOREMAN_RULES: readonly Rule[] = [

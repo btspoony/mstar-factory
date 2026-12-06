@@ -1750,7 +1750,7 @@ describe("hub episode wiring", () => {
     },
   );
 
-  it("refuses parseable overlays that break the carrier contract", async () => {
+  it("refuses parseable overlays that break the full launch boundary", async () => {
     const headless = PROFILE_PATCHES.headless;
     const sdk = PROFILE_PATCHES.sdk;
     if (headless === null || sdk === null) throw new Error("the tracked profiles are missing");
@@ -1779,6 +1779,19 @@ describe("hub episode wiring", () => {
         text: `${headlessText}\n- id: mcp-extra\n  name: '@deepseek-ai/dsh-mcp-extra'\n`,
       },
       {
+        profile: "headless" as const,
+        name: "re-enabled shell row",
+        text: headlessText.replace("- id: tool-bash\n  disabled: true", "- id: tool-bash\n  disabled: false"),
+      },
+      {
+        profile: "headless" as const,
+        name: "drifted permission default",
+        text: headlessText.replace(
+          "    defaultPreset: factory-workspace-write",
+          "    defaultPreset: workspace-write",
+        ),
+      },
+      {
         profile: "sdk" as const,
         name: "enabled manager",
         text: sdkText.replace("- id: mcp-manager\n  disabled: true", "- id: mcp-manager\n  disabled: false"),
@@ -1787,6 +1800,27 @@ describe("hub episode wiring", () => {
         profile: "sdk" as const,
         name: "wrong startup wait",
         text: sdkText.replace("startupWaitMs: 0", "startupWaitMs: 5000"),
+      },
+      {
+        profile: "sdk" as const,
+        name: "re-enabled native file row",
+        text: sdkText.replace("- id: tool-fs\n  disabled: true", "- id: tool-fs\n  disabled: false"),
+      },
+      {
+        profile: "sdk" as const,
+        name: "drifted approval policy",
+        text: sdkText.replace(
+          "- id: approval\n  config:\n    policy: never",
+          "- id: approval\n  config:\n    policy: ask",
+        ),
+      },
+      {
+        profile: "sdk" as const,
+        name: "reopened condensation row",
+        text: sdkText.replace(
+          "- id: compaction-basic\n  disabled: true",
+          "- id: compaction-basic\n  disabled: false",
+        ),
       },
     ];
     for (const item of cases) {
