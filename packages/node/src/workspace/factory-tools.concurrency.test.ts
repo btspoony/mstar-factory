@@ -1,4 +1,5 @@
 import { spawn } from "node:child_process";
+import { once } from "node:events";
 import { mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -12,6 +13,7 @@ import type { EscalationResult } from "./factory-tools.js";
 import { listPendingIntents, markIntentCommitted, recordIntent } from "./intent-log.js";
 
 const CHILD_PATH = fileURLToPath(new URL("./factory-tools.concurrency-child.ts", import.meta.url));
+const MIGRATION_CHILD_PATH = fileURLToPath(new URL("./intent-migration-child.ts", import.meta.url));
 
 const dirs: string[] = [];
 const owners: FactoryNotepadOwner[] = [];
@@ -55,6 +57,18 @@ function seedPreClaimNotepad(stateDir: string): void {
   if (!resolved.ok) throw new Error(resolved.error.message);
   const legacy = new DatabaseSync(join(resolved.value.factoryDir, "notepad.sqlite"));
   legacy.exec(PRE_CLAIM_SCHEMA);
+  legacy
+    .prepare(
+      `INSERT INTO factory_intent_log
+         (intent_id, cell_id, intent_type, resource_ref, idempotency_key, state, created_at)
+       VALUES (?, NULL, 'tool_call', ?, ?, 'pending', ?)`,
+    )
+    .run(
+      "legacy-intent",
+      "escalate_to_human:BLOCKED",
+      "escalate_to_human:req-legacy-pending",
+      "2026-01-01T00:00:00.000Z",
+    );
   legacy.close();
 }
 
@@ -230,7 +244,57 @@ describe("same-key escalation across processes", () => {
       }[]
     ).map((column) => column.name);
     expect(columns).toEqual(expect.arrayContaining(["claim_token", "claim_expires_at"]));
-    expect(listPendingIntents(owner.db)).toEqual([]);
+    // The migrated row is not claim-less: it keeps its grace period and is not taken over here.
+    const legacyClaim = owner.db.connection
+      .prepare(
+        "SELECT claim_token, claim_expires_at FROM factory_intent_log WHERE intent_id = 'legacy-intent'",
+      )
+      .get() as unknown as {
+      readonly claim_token: string | null;
+      readonly claim_expires_at: number | null;
+    };
+    expect(legacyClaim.claim_token).toEqual(expect.any(String));
+    expect(legacyClaim.claim_expires_at).toBeGreaterThan(Date.now());
+    expect(listPendingIntents(owner.db).map((intent) => intent.intentId)).toEqual(["legacy-intent"]);
     expect(codes(owner)).toEqual(["HUMAN_ACTION_REQUIRED", "HUMAN_ACTION_REQUIRED"]);
   }, 30_000);
+
+  it("does not re-claim a released row when a waiting opener finds the migrated schema", async () => {
+    const stateDir = newStateDir();
+    seedPreClaimNotepad(stateDir);
+    const resolved = resolveFactoryRuntimeContext({ stateDir, factoryId: "factory-1" });
+    if (!resolved.ok) throw new Error(resolved.error.message);
+
+    // The child's outer probe sees the pre-claim schema; at its lock request a rival commits the
+    // migration and releases the legacy claim, so its under-lock recheck finds a current schema.
+    const child = spawn(process.execPath, [MIGRATION_CHILD_PATH, resolved.value.factoryDir], {
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    let stdout = "";
+    let stderr = "";
+    child.stdout.setEncoding("utf8").on("data", (chunk: string) => {
+      stdout += chunk;
+    });
+    child.stderr.setEncoding("utf8").on("data", (chunk: string) => {
+      stderr += chunk;
+    });
+    const [code] = (await once(child, "close")) as [number | null];
+    expect(code, stderr).toBe(0);
+    expect(stdout).toContain("opened");
+
+    const check = new DatabaseSync(join(resolved.value.factoryDir, "notepad.sqlite"), {
+      readOnly: true,
+    });
+    try {
+      const row = check
+        .prepare(
+          "SELECT claim_token, claim_expires_at FROM factory_intent_log WHERE intent_id = 'legacy-intent'",
+        )
+        .get();
+      // Only the opener that added the columns may backfill; this one added none.
+      expect(row).toEqual({ claim_token: null, claim_expires_at: null });
+    } finally {
+      check.close();
+    }
+  }, 20_000);
 });
