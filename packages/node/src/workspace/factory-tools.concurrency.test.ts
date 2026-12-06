@@ -55,6 +55,18 @@ function seedPreClaimNotepad(stateDir: string): void {
   if (!resolved.ok) throw new Error(resolved.error.message);
   const legacy = new DatabaseSync(join(resolved.value.factoryDir, "notepad.sqlite"));
   legacy.exec(PRE_CLAIM_SCHEMA);
+  legacy
+    .prepare(
+      `INSERT INTO factory_intent_log
+         (intent_id, cell_id, intent_type, resource_ref, idempotency_key, state, created_at)
+       VALUES (?, NULL, 'tool_call', ?, ?, 'pending', ?)`,
+    )
+    .run(
+      "legacy-intent",
+      "escalate_to_human:BLOCKED",
+      "escalate_to_human:req-legacy-pending",
+      "2026-01-01T00:00:00.000Z",
+    );
   legacy.close();
 }
 
@@ -230,7 +242,18 @@ describe("same-key escalation across processes", () => {
       }[]
     ).map((column) => column.name);
     expect(columns).toEqual(expect.arrayContaining(["claim_token", "claim_expires_at"]));
-    expect(listPendingIntents(owner.db)).toEqual([]);
+    // The migrated row is not claim-less: it keeps its grace period and is not taken over here.
+    const legacyClaim = owner.db.connection
+      .prepare(
+        "SELECT claim_token, claim_expires_at FROM factory_intent_log WHERE intent_id = 'legacy-intent'",
+      )
+      .get() as unknown as {
+      readonly claim_token: string | null;
+      readonly claim_expires_at: number | null;
+    };
+    expect(legacyClaim.claim_token).toEqual(expect.any(String));
+    expect(legacyClaim.claim_expires_at).toBeGreaterThan(Date.now());
+    expect(listPendingIntents(owner.db).map((intent) => intent.intentId)).toEqual(["legacy-intent"]);
     expect(codes(owner)).toEqual(["HUMAN_ACTION_REQUIRED", "HUMAN_ACTION_REQUIRED"]);
   }, 30_000);
 });

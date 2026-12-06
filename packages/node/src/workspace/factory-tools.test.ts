@@ -589,21 +589,58 @@ describe("pending escalation reconciliation", () => {
     ).toEqual(["HUMAN_ACTION_REQUIRED", "PENDING_TOOL_CALL"]);
   });
 
-  it("upgrades a pre-claim notepad, reconciles its pending escalation, and accepts new work", () => {
+  it("migrates pre-claim pending rows with a live claim and settles them only after it lapses", () => {
     const { owner, context } = openLegacy();
     const columns = owner.db.connection
       .prepare("PRAGMA table_info('factory_intent_log')")
       .all() as unknown as { readonly name: string; readonly type: string }[];
     expect(columns.find((column) => column.name === "claim_token")?.type).toBe("TEXT");
     expect(columns.find((column) => column.name === "claim_expires_at")?.type).toBe("INTEGER");
-    // The pre-claim row survived and is readable through claim-aware readers.
+
+    // The migrated row keeps its claim grace: it is not takeover-eligible on arrival.
+    const readClaim = () =>
+      owner.db.connection
+        .prepare(
+          "SELECT claim_token, claim_expires_at FROM factory_intent_log WHERE intent_id = 'legacy-intent'",
+        )
+        .get() as unknown as {
+        readonly claim_token: string | null;
+        readonly claim_expires_at: number | null;
+      };
+    const migrated = readClaim();
+    expect(migrated.claim_token).toEqual(expect.any(String));
+    expect(migrated.claim_expires_at).toBeGreaterThan(Date.now());
     expect(listPendingIntents(owner.db).map((intent) => intent.intentId)).toEqual(["legacy-intent"]);
 
-    // Reconciliation takes over the claim-less row and marks it, without replaying the escalation.
-    const reconciled = reconcilePendingEscalations(owner);
-    expect(reconciled.ok).toBe(true);
-    if (!reconciled.ok) return;
-    expect(reconciled.value).toEqual({ confirmed: 1, written: 1 });
+    // A request path refuses instead of marking a live migrated claim.
+    const noSleep: EscalationClock = {
+      now: Date.now,
+      sleep: () => {
+        throw new Error("a request path must not wait on a migrated claim");
+      },
+    };
+    const refused = reconcilePendingEscalations(owner, "refuse", noSleep);
+    expect(refused.ok).toBe(false);
+    if (refused.ok) throw new Error("a live migrated claim must not be reconciled at once");
+    expect(refused.error.code).toBe("FACTORY_NOTEPAD_UNAVAILABLE");
+    expect(alarms(owner)).toEqual([]);
+
+    // Startup waits: the first wait lapses the injected claim, and only then is one marker written.
+    let sleeps = 0;
+    const clock: EscalationClock = {
+      now: Date.now,
+      sleep: () => {
+        sleeps += 1;
+        owner.db.connection.exec(
+          "UPDATE factory_intent_log SET claim_expires_at = 0 WHERE state = 'pending'",
+        );
+      },
+    };
+    const settled = reconcilePendingEscalations(owner, "wait", clock);
+    expect(settled.ok).toBe(true);
+    if (!settled.ok) return;
+    expect(settled.value).toEqual({ confirmed: 1, written: 1 });
+    expect(sleeps).toBeGreaterThan(0);
     expect(alarms(owner).map((alarm) => alarm.code)).toEqual(["PENDING_TOOL_CALL"]);
     expect(intentStates(owner)).toEqual(["pending"]);
 
