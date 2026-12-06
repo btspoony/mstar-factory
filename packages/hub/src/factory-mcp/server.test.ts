@@ -7,14 +7,21 @@ import {
   readdirSync,
   realpathSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { PassThrough } from "node:stream";
 import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
-import { ALARM_MESSAGES, CALLER_REASON_CODES, resolveFactoryRuntimeContext } from "@mstar-factory/node";
+import {
+  ALARM_MESSAGES,
+  CALLER_REASON_CODES,
+  escalateToHuman,
+  resolveFactoryRuntimeContext,
+} from "@mstar-factory/node";
 import {
   acceptReadyReceipt,
   createAttemptReadyDir,
@@ -23,6 +30,7 @@ import {
   MCP_TOOL_NAME,
   readyReceiptPath,
 } from "./readiness.js";
+import { activateFactoryMcpServer } from "./server.js";
 
 const SERVER_ENTRY = fileURLToPath(new URL("./server.ts", import.meta.url));
 // Real-timeout integration test: a child process cannot be driven by fake timers. Both bounds only
@@ -90,13 +98,18 @@ function counts(factoryDir: string): { readonly alarms: number; readonly intents
 }
 
 /** A minimal line-delimited JSON-RPC client over the real stdio transport. */
-function startServer(readyDir: string, factory: { factoryId: string; factoryDir: string }) {
+function startServer(
+  readyDir: string,
+  factory: { factoryId: string; factoryDir: string },
+  overrides: NodeJS.ProcessEnv = {},
+) {
   const child: ChildProcessWithoutNullStreams = spawn(process.execPath, [SERVER_ENTRY], {
     cwd: factory.factoryDir,
     env: {
       MSTAR_FACTORY_ID: factory.factoryId,
       MSTAR_FACTORY_DIR: factory.factoryDir,
       MSTAR_FACTORY_READY_DIR: readyDir,
+      ...overrides,
     },
     stdio: ["pipe", "pipe", "pipe"],
   });
@@ -196,6 +209,38 @@ function startServer(readyDir: string, factory: { factoryId: string; factoryDir:
   }
 
   return { initialize, listTools, rawCall, call, close, kill, exited, stderr: () => stderr };
+}
+
+interface FrameQueue {
+  readonly seen: Frame[];
+  next(): Promise<Frame>;
+}
+
+/** Parses server output frames; a frame nobody is waiting for stays in `seen`. */
+function frameQueue(output: PassThrough): FrameQueue {
+  let buffer = "";
+  const queued: Frame[] = [];
+  const waiters: ((frame: Frame) => void)[] = [];
+  output.setEncoding("utf8").on("data", (chunk: string) => {
+    buffer += chunk;
+    for (let index = buffer.indexOf("\n"); index >= 0; index = buffer.indexOf("\n")) {
+      const line = buffer.slice(0, index);
+      buffer = buffer.slice(index + 1);
+      if (line.trim().length === 0) continue;
+      const frame = JSON.parse(line) as Frame;
+      const waiter = waiters.shift();
+      if (waiter === undefined) queued.push(frame);
+      else waiter(frame);
+    }
+  });
+  return {
+    seen: queued,
+    next: () => {
+      const frame = queued.shift();
+      if (frame !== undefined) return Promise.resolve(frame);
+      return new Promise((resolve) => waiters.push(resolve));
+    },
+  };
 }
 
 const dirs: string[] = [];
@@ -407,4 +452,132 @@ describe("factory MCP stdio server", () => {
     expect(existsSync(readyReceiptPath(readyDir))).toBe(false);
     expect(await server.close()).toBe(0);
   });
+
+  it("registers the tool and returns a safe pre-open refusal when the context is invalid", async () => {
+    const factory = newFactory();
+    const readyDir = createAttemptReadyDir(factory.factoryDir, "pre-open:1");
+    const server = startServer(readyDir, factory, { MSTAR_FACTORY_ID: "../factory-1" });
+
+    await server.initialize();
+    expect(await server.listTools()).toHaveLength(1);
+    expect(existsSync(readyReceiptPath(readyDir))).toBe(false);
+
+    const receipt = await server.call({ requestId: "pre-1", reasonCode: "BLOCKED" });
+    expect(receipt).toMatchObject({
+      operation: "escalate_to_human",
+      status: "refused",
+      code: "FACTORY_ROOT_UNSAFE",
+      factoryId: "",
+      requestId: "pre-1",
+      intentId: null,
+      alarm: null,
+    });
+    expect(receipt.message).toBe("The escalation was refused. No new alarm was recorded.");
+    expect(existsSync(join(factory.factoryDir, "notepad.sqlite"))).toBe(false);
+    expect(readdirSync(factory.factoryDir)).toEqual(["runtime"]);
+    expect(await server.close()).toBe(0);
+  });
+
+  it("serves the tool and fails closed when the notepad cannot open", async () => {
+    const factory = newFactory();
+    mkdirSync(join(factory.factoryDir, "notepad.sqlite"));
+    const readyDir = createAttemptReadyDir(factory.factoryDir, "pre-open:2");
+    const server = startServer(readyDir, factory);
+
+    await server.initialize();
+    expect(await server.listTools()).toHaveLength(1);
+    expect(existsSync(readyReceiptPath(readyDir))).toBe(false);
+
+    const receipt = await server.call({ requestId: "pre-2", reasonCode: "ACTION_REQUIRED" });
+    expect(receipt).toMatchObject({
+      status: "failed",
+      code: "FACTORY_NOTEPAD_OPEN_FAILED",
+      factoryId: factory.factoryId,
+      requestId: "pre-2",
+      intentId: null,
+      alarm: null,
+    });
+    expect(receipt.message).toBe(
+      "The escalation could not be confirmed. Operator investigation is required.",
+    );
+    expect(readdirSync(factory.factoryDir).sort()).toEqual(["notepad.sqlite", "runtime"]);
+    expect(statSync(join(factory.factoryDir, "notepad.sqlite")).isDirectory()).toBe(true);
+    expect(await server.close()).toBe(0);
+  });
+
+  it("closes the owner and aborts an in-flight call on stdio EOF", async () => {
+    const factory = newFactory();
+    const readyDir = createAttemptReadyDir(factory.factoryDir, "in-flight:1");
+    const input = new PassThrough();
+    const output = new PassThrough();
+    const queue = frameQueue(output);
+
+    let release: () => void = () => {};
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let entered: () => void = () => {};
+    const started = new Promise<void>((resolve) => {
+      entered = resolve;
+    });
+    let stopped = 0;
+
+    const handle = await activateFactoryMcpServer({
+      env: {
+        MSTAR_FACTORY_ID: factory.factoryId,
+        MSTAR_FACTORY_DIR: factory.factoryDir,
+        MSTAR_FACTORY_READY_DIR: readyDir,
+      },
+      input,
+      output,
+      toolTimeoutMs: 0,
+      onStopped: () => {
+        stopped += 1;
+      },
+      escalate: async (owner, args) => {
+        entered();
+        await gate;
+        return escalateToHuman(owner, args);
+      },
+    });
+
+    let nextId = 0;
+    const send = (method: string, params?: unknown): number => {
+      const id = ++nextId;
+      input.write(`${JSON.stringify({ jsonrpc: "2.0", id, method, params })}\n`);
+      return id;
+    };
+    send("initialize", {
+      protocolVersion: MCP_PROTOCOL_VERSION,
+      capabilities: {},
+      clientInfo: { name: "factory-mcp-test", version: "0.0.0" },
+    });
+    expect((await queue.next()).id).toBe(1);
+    input.write(`${JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" })}\n`);
+
+    const callId = send("tools/call", {
+      name: MCP_TOOL_NAME,
+      arguments: { requestId: "in-flight-1", reasonCode: "BLOCKED" },
+    });
+    await started;
+    expect(handle.owner?.closed).toBe(false);
+
+    input.end();
+    await handle.closed;
+    expect(handle.owner?.closed).toBe(true);
+    expect(stopped).toBe(1);
+    expect(counts(factory.factoryDir)).toEqual({ alarms: 0, intents: 0 });
+    expect(queue.seen.filter((frame) => frame.id === callId)).toEqual([]);
+
+    try {
+      // The aborted call may still finish; a closed owner refuses it without creating state.
+      release();
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      expect(counts(factory.factoryDir)).toEqual({ alarms: 0, intents: 0 });
+      expect(queue.seen.filter((frame) => frame.id === callId)).toEqual([]);
+    } finally {
+      release();
+    }
+  });
 });
+
