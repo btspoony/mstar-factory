@@ -8,6 +8,8 @@ export type DomainErrorCode =
   | "LEASE_REFUSED"
   | "LANDING_FAILED"
   | "PORT_FAILURE"
+  | "FACTORY_ROOT_UNSAFE"
+  | "FACTORY_NOTEPAD_UNAVAILABLE"
   | "NOT_FOUND";
 
 export interface DomainError {

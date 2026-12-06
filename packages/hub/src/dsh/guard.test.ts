@@ -5,7 +5,8 @@ import { tmpdir } from "node:os";
 import { dirname, join, parse } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
-import { DshRunError, assertDsh, baselineViolations, checkTarget, generationViolation, productionRun, type GuardViolation } from "./guard.ts";
+import { factoryId } from "@mstar-factory/node";
+import { DshRunError, assertDsh, baselineViolations, checkTarget, generationViolation, guardedEnv, productionRun, type GuardViolation } from "./guard.ts";
 import { awaitTreeGone } from "./process.ts";
 import { DSH_PIN, type DshTarget, type ProfileId, type RunDsh } from "./pin.ts";
 import * as snapshot from "./snapshot.ts";
@@ -1718,4 +1719,28 @@ describe("console materializer", () => {
     },
     20_000,
   );
+});
+
+describe("guardedEnv", () => {
+  it("adds only the trusted factory context from the resolved value, never the Hub environment", () => {
+    process.env["MSTAR_FACTORY_ID"] = "forged";
+    process.env["MSTAR_FACTORY_DIR"] = "/forged";
+    try {
+      const env = guardedEnv("/home", { factoryId: factoryId("factory-1"), factoryDir: "/state/factories/factory-1" });
+
+      expect(env["MSTAR_FACTORY_ID"]).toBe("factory-1");
+      expect(env["MSTAR_FACTORY_DIR"]).toBe("/state/factories/factory-1");
+      expect(env["HOME"]).toBe("/home");
+    } finally {
+      delete process.env["MSTAR_FACTORY_ID"];
+      delete process.env["MSTAR_FACTORY_DIR"];
+    }
+  });
+
+  it("adds no factory keys when no context is supplied", () => {
+    const env = guardedEnv("/home");
+
+    expect(env["MSTAR_FACTORY_ID"]).toBeUndefined();
+    expect(env["MSTAR_FACTORY_DIR"]).toBeUndefined();
+  });
 });

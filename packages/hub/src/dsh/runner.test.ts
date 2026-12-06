@@ -3,6 +3,7 @@ import { getEventListeners } from "node:events";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { factoryId } from "@mstar-factory/node";
 import { guardedEnv } from "./guard.ts";
 import { openManagedHome, resolveManagedHome, type ManagedHome } from "./managed-home.ts";
 import { treeState } from "./process.ts";
@@ -90,6 +91,28 @@ process.stdin.on("end", () => {
     } finally {
       delete process.env["OPENAI_API_KEY"];
     }
+  });
+
+  it("carries the trusted factory context and cannot be overridden by the request env", async () => {
+    writeBin(`
+process.stdout.write(JSON.stringify({ env: process.env }));
+`);
+
+    const outcome = await runner.run({
+      args: ["--probe"],
+      deadlineMs: 10_000,
+      env: { MSTAR_FACTORY_ID: "forged", MSTAR_FACTORY_DIR: "/forged" },
+      factoryContext: {
+        factoryId: factoryId("factory-1"),
+        factoryDir: "/state/factories/factory-1",
+      },
+    });
+
+    expect(outcome.ok).toBe(true);
+    if (!outcome.ok) return;
+    const seen = JSON.parse(outcome.stdout) as { env: Record<string, string> };
+    expect(seen.env["MSTAR_FACTORY_ID"]).toBe("factory-1");
+    expect(seen.env["MSTAR_FACTORY_DIR"]).toBe("/state/factories/factory-1");
   });
 
   it("leaves stdin closed when the request has none", async () => {

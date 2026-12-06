@@ -1529,8 +1529,9 @@ describe("hub episode wiring", () => {
 
   it("builds the resident turn surface over the managed runtime", async () => {
     const handedOver = await managedRuntime();
+    const state = stateDir();
     const hub = await startListener(
-      { dir: stateDir() },
+      { dir: state },
       0,
       trackingSeams({ runtime: handedOver, createSignin: () => stubSignin() }),
     );
@@ -1559,6 +1560,8 @@ describe("hub episode wiring", () => {
         () => expect(hub.episodes?.conversationState?.(factory)).toEqual({ inFlight: false, humanSequence: 1 }),
         { timeout: 5_000 },
       );
+      // Production composition opened the factory's own notepad through the trusted resolver.
+      expect(existsSync(join(state, "factories", factory, "notepad.sqlite"))).toBe(true);
     } finally {
       await stop(hub.server, hub.db);
     }

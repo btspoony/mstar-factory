@@ -94,6 +94,8 @@ const STATUS: Readonly<Record<DomainErrorCode, number>> = {
   LEASE_REFUSED: 409,
   LANDING_FAILED: 409,
   PORT_FAILURE: 502,
+  FACTORY_ROOT_UNSAFE: 400,
+  FACTORY_NOTEPAD_UNAVAILABLE: 500,
 };
 
 const MAX_PORT = 65_535;
