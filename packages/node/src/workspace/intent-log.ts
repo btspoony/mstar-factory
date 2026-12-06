@@ -60,7 +60,8 @@ CREATE TABLE IF NOT EXISTS factory_intent_log (
   state            TEXT NOT NULL CHECK (
     state IN ('pending', 'committed', 'rolled_back')
   ) DEFAULT 'pending',
-  created_at       TEXT NOT NULL
+  created_at       TEXT NOT NULL,
+  CHECK (cell_id IS NOT NULL OR intent_type = 'tool_call')
 );
 
 CREATE INDEX IF NOT EXISTS factory_intent_log_pending
@@ -78,9 +79,15 @@ export function openFactoryNotepadDb(factoryDir: string): FactoryNotepadDb {
   mkdirSync(factoryDir, { recursive: true });
   const path = join(factoryDir, "notepad.sqlite");
   const connection = new DatabaseSync(path);
-  connection.exec("PRAGMA journal_mode = WAL");
-  connection.exec(`PRAGMA busy_timeout = ${BUSY_TIMEOUT_MS}`);
-  connection.exec(SCHEMA);
+  try {
+    connection.exec(`PRAGMA busy_timeout = ${BUSY_TIMEOUT_MS}`);
+    connection.exec("PRAGMA journal_mode = WAL");
+    connection.exec(SCHEMA);
+  } catch (cause) {
+    // The caller gets no handle, so it cannot close this connection itself.
+    connection.close();
+    throw cause;
+  }
   return { path, connection, close: () => connection.close() };
 }
 

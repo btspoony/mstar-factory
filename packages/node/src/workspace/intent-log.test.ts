@@ -1,8 +1,11 @@
 import { mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { createFactory } from "../domain/factory.js";
 import { cellId } from "../domain/ids.js";
+import { requestSleep } from "../domain/pipeline.js";
 import {
   listPendingIntents,
   markIntentCommitted,
@@ -226,5 +229,96 @@ describe("pending lifecycle", () => {
     expect(unknown.error.code).toBe("NOT_FOUND");
 
     expect(listPendingIntents(db)).toEqual([]);
+  });
+});
+
+describe("schema boundary", () => {
+  function insertDirect(
+    db: FactoryNotepadDb,
+    row: {
+      readonly intentId: string;
+      readonly cellId: string | null;
+      readonly intentType: IntentType;
+      readonly resourceRef: string;
+      readonly idempotencyKey: string;
+    },
+  ): void {
+    db.connection
+      .prepare(
+        `INSERT INTO factory_intent_log
+           (intent_id, cell_id, intent_type, resource_ref, idempotency_key, state, created_at)
+         VALUES (?, ?, ?, ?, ?, 'pending', '2026-01-01T00:00:00.000Z')`,
+      )
+      .run(row.intentId, row.cellId, row.intentType, row.resourceRef, row.idempotencyKey);
+  }
+
+  it("refuses a null cell for a domain intent in SQLite but allows a factory-level tool_call", async () => {
+    const db = open(await newFactoryDir());
+
+    expect(() =>
+      insertDirect(db, {
+        intentId: "raw-domain",
+        cellId: null,
+        intentType: "create_worktree",
+        resourceRef: "resource",
+        idempotencyKey: "raw-domain-key",
+      }),
+    ).toThrow(/CHECK constraint failed/);
+
+    insertDirect(db, {
+      intentId: "raw-tool",
+      cellId: null,
+      intentType: "tool_call",
+      resourceRef: "tool:read:abc",
+      idempotencyKey: "raw-tool-key",
+    });
+
+    expect(listPendingIntents(db).map((row) => row.intentId)).toEqual(["raw-tool"]);
+  });
+});
+
+describe("openFactoryNotepadDb setup failure", () => {
+  it("rethrows a conflicting schema and closes the failed connection", async () => {
+    const dir = await newFactoryDir();
+    const conflicting = new DatabaseSync(join(dir, "notepad.sqlite"));
+    conflicting.exec("CREATE TABLE factory_intent_log (id TEXT)");
+    conflicting.close();
+
+    expect(() => openFactoryNotepadDb(dir)).toThrow(/no such column: state/);
+    // A leaked connection would keep its WAL sidecars; a closed one removes them.
+    expect((await readdir(dir)).sort()).toEqual(["notepad.sqlite"]);
+  });
+});
+
+describe("sleep gate over persisted intents", () => {
+  it("blocks sleep on a replayed pending intent and permits it once finalized", async () => {
+    const dir = await newFactoryDir();
+    const writer = open(dir);
+    const recorded = recordIntent(writer, intent({ idempotencyKey: "sleep-key" }));
+    expect(recorded.ok).toBe(true);
+    if (!recorded.ok) return;
+    writer.close();
+
+    const reopened = open(dir);
+    const created = createFactory({ name: "alpha" });
+    expect(created.ok).toBe(true);
+    if (!created.ok) return;
+
+    const refused = requestSleep(created.value, [], listPendingIntents(reopened));
+    expect(refused.ok).toBe(false);
+    if (refused.ok) return;
+    expect(refused.error.code).toBe("SLEEP_PRECONDITION");
+    expect(refused.error.details).toMatchObject({
+      activeCells: [],
+      pendingIntentIds: [recorded.value.intent.intentId],
+    });
+
+    const finalized = markIntentCommitted(reopened, recorded.value.intent.intentId);
+    expect(finalized.ok).toBe(true);
+
+    const permitted = requestSleep(created.value, [], listPendingIntents(reopened));
+    expect(permitted.ok).toBe(true);
+    if (!permitted.ok) return;
+    expect(permitted.value.runState).toBe("sleeping");
   });
 });
