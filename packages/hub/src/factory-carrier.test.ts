@@ -187,4 +187,66 @@ describe("awaitReadyReceipt", () => {
     expect(verdict.ok).toBe(false);
     expect(Date.now() - started).toBeLessThan(1_000);
   });
+
+  it("refuses an exact receipt first observed after the deadline", async () => {
+    const attempt = carrier().attempt("episode-1:1");
+    vi.useFakeTimers();
+    try {
+      const waiting = awaitReadyReceipt({
+        readyDir: attempt.readyDir,
+        expected: attempt.expected,
+        timeoutMs: 1_000,
+        pollMs: 10,
+      });
+      // The receipt appears only once the bound has passed; the deadline check precedes the read.
+      vi.setSystemTime(Date.now() + 1_001);
+      writeFileSync(readyReceiptPath(attempt.readyDir), JSON.stringify(receipt("episode-1:1")));
+      await vi.advanceTimersByTimeAsync(10);
+      await expect(waiting).resolves.toEqual({ ok: false, reason: "expired" });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("refuses an exact receipt first observed after the channel stopped", async () => {
+    const attempt = carrier().attempt("episode-1:1");
+    vi.useFakeTimers();
+    try {
+      let stopped = false;
+      const waiting = awaitReadyReceipt({
+        readyDir: attempt.readyDir,
+        expected: attempt.expected,
+        timeoutMs: 1_000,
+        pollMs: 10,
+        stop: () => stopped,
+      });
+      stopped = true;
+      writeFileSync(readyReceiptPath(attempt.readyDir), JSON.stringify(receipt("episode-1:1")));
+      await vi.advanceTimersByTimeAsync(10);
+      await expect(waiting).resolves.toEqual({ ok: false, reason: "stopped" });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("refuses an exact receipt first observed after cancellation", async () => {
+    const attempt = carrier().attempt("episode-1:1");
+    const controller = new AbortController();
+    vi.useFakeTimers();
+    try {
+      const waiting = awaitReadyReceipt({
+        readyDir: attempt.readyDir,
+        expected: attempt.expected,
+        timeoutMs: 1_000,
+        pollMs: 10,
+        signal: controller.signal,
+      });
+      controller.abort();
+      writeFileSync(readyReceiptPath(attempt.readyDir), JSON.stringify(receipt("episode-1:1")));
+      await vi.advanceTimersByTimeAsync(10);
+      await expect(waiting).resolves.toEqual({ ok: false, reason: "cancelled" });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

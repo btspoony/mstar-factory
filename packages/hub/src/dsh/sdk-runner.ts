@@ -7,6 +7,7 @@ import { createInterface } from "node:readline";
 import { PassThrough } from "node:stream";
 import type { FactoryRuntimeContext } from "@mstar-factory/node";
 import { awaitReadyReceipt, type CarrierLaunch } from "../factory-carrier.ts";
+import { READINESS_WAIT_MS } from "../factory-mcp/readiness.ts";
 import { guardedEnv } from "./guard.ts";
 import type { ManagedHome } from "./managed-home.ts";
 import {
@@ -516,6 +517,9 @@ export async function openSdkSession(target: SdkRunnerTarget, options: SdkOpenOp
     const treeState = await terminateAndReclaim(child);
     return { ok: false, code: "LAUNCH_FAILED", reclaim: { pgid: child.pid, treeState } };
   }
+  // One launch-relative admission deadline spans `initialize` and the receipt wait: a slow start
+  // spends the same budget the receipt wait would, so a miss cannot stack two separate timers.
+  const admissionDeadline = Date.now() + options.initializeTimeoutMs;
   const wire = new ResidentWire(child, options.signal);
   const initialize = wire.send("initialize", { cwd: process.cwd() });
   const initTimer = wire.arm(options.initializeTimeoutMs, () => wire.fail("INIT_TIMEOUT"));
@@ -533,15 +537,20 @@ export async function openSdkSession(target: SdkRunnerTarget, options: SdkOpenOp
   }
 
   // `initialize` succeeding names the server, not its tool roster: the exact attempt receipt is the
-  // second half of the readiness proof, and no promptable session exists before both.
+  // second half of the readiness proof, and no promptable session exists before both. The wait is
+  // capped by what remains of the launch-relative admission deadline, never a fresh budget.
   if (target.carrier !== undefined) {
-    const verdict = await awaitReadyReceipt({
-      readyDir: target.carrier.readyDir,
-      expected: target.carrier.expected,
-      ...(options.readinessWaitMs === undefined ? {} : { timeoutMs: options.readinessWaitMs }),
-      ...(options.signal === undefined ? {} : { signal: options.signal }),
-      stop: () => wire.failure !== null,
-    });
+    const remaining = admissionDeadline - Date.now();
+    const verdict =
+      remaining <= 0
+        ? ({ ok: false, reason: "expired" } as const)
+        : await awaitReadyReceipt({
+            readyDir: target.carrier.readyDir,
+            expected: target.carrier.expected,
+            timeoutMs: Math.min(options.readinessWaitMs ?? READINESS_WAIT_MS, remaining),
+            ...(options.signal === undefined ? {} : { signal: options.signal }),
+            stop: () => wire.failure !== null,
+          });
     if (!verdict.ok) {
       const treeState = await wire.reclaim();
       const code =

@@ -127,7 +127,10 @@ export function carrierUnavailable(
 
 /**
  * Waits for the attempt's exact receipt. A stale attempt directory was reset by the Hub before
- * launch, so only this attempt's server can write the accepted file.
+ * launch, so only this attempt's server can write the accepted file. Cancellation, a dead channel,
+ * and the launch-relative deadline are terminal: a matching receipt first seen after any of them
+ * cannot reopen admission. `timeoutMs: 0` is an explicit single immediate check, used to read the
+ * current state without waiting.
  */
 export async function awaitReadyReceipt(input: {
   readonly readyDir: string;
@@ -140,11 +143,14 @@ export async function awaitReadyReceipt(input: {
 }): Promise<ReceiptVerdict> {
   const timeoutMs = input.timeoutMs ?? READINESS_WAIT_MS;
   const pollMs = input.pollMs ?? 50;
-  const deadline = Date.now() + timeoutMs;
+  const immediate = timeoutMs <= 0;
+  const deadline = Date.now() + Math.max(0, timeoutMs);
   for (;;) {
+    if (input.signal?.aborted === true) return { ok: false, reason: "cancelled" };
+    if (input.stop?.() === true) return { ok: false, reason: "stopped" };
+    if (!immediate && Date.now() >= deadline) return { ok: false, reason: "expired" };
     const verdict = acceptReadyReceipt(readReadyReceipt(input.readyDir), input.expected);
-    if (verdict.ok) return verdict;
-    if (input.signal?.aborted === true || input.stop?.() === true) return verdict;
+    if (verdict.ok || immediate) return verdict;
     const remaining = deadline - Date.now();
     if (remaining <= 0) return verdict;
     await new Promise((resolve) => setTimeout(resolve, Math.min(pollMs, remaining)));
