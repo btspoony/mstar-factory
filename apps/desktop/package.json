@@ -10,7 +10,7 @@
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "design:write": "node design/fixture.ts --write",
-    "design:check": "node design/fixture.ts --check"
+    "design:check": "node design/fixture.ts --check && node design/parity.ts --check"
   },
   "dependencies": {
     "@mstar-factory/hub": "workspace:*",

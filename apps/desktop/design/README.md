@@ -71,6 +71,13 @@ pnpm --filter @mstar-factory/desktop design:check
 `design:check` exits 1 on drift and on a missing baseline or fixture. A missing baseline reports the
 owed counts read from the tracked fixture; with neither file it reports `owed: unknown`.
 
+It also runs the strict comparator, `node design/parity.ts --check`, which compares the tracked
+fixture with `apps/desktop/index.html` and `DESIGN.dark.md` in three layers — structure (units,
+parent, order, tag), appearance (declarations, tokens, breakpoints, document colors) and behaviour
+(the eleven state rows and the lost variant) — and exits 1 on any difference. Every run prints the
+counts it compared; a difference that the comparison itself produced is recorded below as a phantom,
+never skipped silently.
+
 ## Decision record
 
 One block per seed row of the iteration spec's "Known baseline–spec differences" table. Decisions
@@ -209,4 +216,45 @@ reason:          the panel is a fixed-width overlay on the existing console; a s
                  mstar-design-md Level 1 "at least 2 responsive breakpoints" item; the achieved
                  level is MVP (Level 1) with that one exception, recorded in DESIGN.md. Rejected:
                  a fluid panel with an extra breakpoint.
+```
+
+### Panel and launcher host placement
+
+```
+unit:            panel, launcher
+baseline:        position: relative, inside a standalone page whose body centres the panel
+implementation:  position: fixed with inset: 0 and margin: auto, overlaying the console
+class:           phantom
+reason:          the host-placement phantom class. The baseline is a standalone page and its body
+                 supplies the centring; the implementation embeds the same units in the desktop
+                 console as an overlay (spec: opening never replaces the underlying console
+                 context). The comparison reads unit-local declarations, so host placement on the
+                 two top-level units is the host document's concern; their own box values still
+                 compare. Rejected: changing the panel to relative flow, which would place it in
+                 the console's scroll instead of overlaying it.
+```
+
+### Launcher hover
+
+```
+unit:            launcher
+baseline:        background #1d1f24 on hover
+implementation:  no hover background before the fix; the rule now declares #1d1f24
+class:           defect
+reason:          the baseline states the value explicitly and the implementation differed, so
+                 apps/desktop/index.html gained the hover rule. Rejected: dropping the hover from
+                 the baseline, which would answer a stated value by editing the authority.
+```
+
+### HTML boolean attributes
+
+```
+unit:            document
+baseline:        hidden="hidden" and disabled="disabled", the XHTML subset the fixture reader needs
+implementation:  bare hidden and disabled attributes, ordinary HTML
+class:           phantom
+reason:          the document-language phantom class: the units, their state and their placement are
+                 identical; only the attribute spelling differs. The comparator quotes a bare
+                 boolean attribute before it reads the implementation's unit declarations.
+                 Rejected: rewriting the application's HTML to the baseline's subset for a check.
 ```
