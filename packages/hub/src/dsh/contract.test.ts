@@ -327,6 +327,13 @@ describe("stage-1 roster", () => {
         expect(names(checkContract(contract, rows))).toEqual(["permission-preset:permission"]);
       });
 
+      it("fails a factory preset that widens the sandbox to danger-full-access", () => {
+        const config = permissionConfig();
+        config.presets[FACTORY_PRESET] = { approval: "never", sandbox: "danger-full-access" };
+        const rows = tree.map((row) => (row.id === "permission" ? { ...row, config } : row));
+        expect(names(checkContract(contract, rows))).toEqual(["permission-preset:permission"]);
+      });
+
       it("fails a permission table that loses a shipped preset", () => {
         const config = permissionConfig();
         delete config.presets["read-only"];
