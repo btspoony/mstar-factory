@@ -1,6 +1,6 @@
 # ADR: Arbitration carrier for slots and port slices
 
-Status: proposed — the carrier is built and the Hub opens it: one `leases` table in `hub-state.sqlite` for slots and port slices, `epoch` rising inside the grant transaction, refusals carrying `waiting_global_slot` / `waiting_port_slice`; strict round-robin with the per-factory cap, heartbeat expiry, pid/epoch recovery on Hub restart, `port_pool` validation and the `hub.toml` / `factory.toml` separation are not exercised, so the scheduling rule is decided but not standing
+Status: proposed — the carrier is built and the Hub opens it: one `leases` table in `hub-state.sqlite` for slots and port slices, `epoch` rising inside the grant transaction, refusals carrying `waiting_global_slot` / `waiting_port_slice`; strict round-robin with the per-factory cap, heartbeat expiry, pid/epoch recovery on Hub restart, `port_pool` validation and the `hub.toml` / `factory.toml` separation are not built, so the scheduling rule is decided but not standing
 Date: 2026-12-01
 
 ## Problem
