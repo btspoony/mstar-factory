@@ -16,6 +16,7 @@ import type { ConversationFixture } from "../design/fixture.ts";
 import {
   conversationModel,
   createConversationFlow,
+  focusRestoredDraft,
   type ConversationModel,
   type ConversationTextPart,
   type ConversationView,
@@ -263,16 +264,14 @@ function conversationNode(node: HistoryNode): Node {
 
 let conversationState: ConversationModel | null = null;
 let conversationPaint = "";
-/** The reply key whose arrival has been announced; a repaint must not announce it again. */
+/** The arrival keys already announced; a repaint must not announce them again. */
 let announcedReply: string | null = null;
-/** The reply key the owner has already seen at the bottom or by activating New reply. */
-let seenArrival: string | null = null;
 /** The turn whose restored draft already took focus, so later repaints leave focus alone. */
 let restoredDraftTurn: string | null = null;
 
 function arrivalKey(model: ConversationModel): string | null {
   if (model.announcement === null) return null;
-  return model.announcement.map((part) => part.text).join("\u0000");
+  return model.announcement.map((part) => part.key).join("\u0000");
 }
 
 function atBottom(): boolean {
@@ -280,15 +279,11 @@ function atBottom(): boolean {
 }
 
 function paintNewReply(): void {
-  const key = conversationState === null ? null : arrivalKey(conversationState);
   const bottom = atBottom();
-  if (key !== null && bottom) seenArrival = key;
+  // The owner reaching the bottom acknowledges the durable arrivals.
+  if (bottom) conversationFlow.seen();
   conversationNewReply.hidden =
-    conversationState === null ||
-    !conversationState.controls.newReplyVisible ||
-    key === null ||
-    bottom ||
-    key === seenArrival;
+    conversationState === null || !conversationState.controls.newReplyVisible || bottom;
 }
 
 function renderConversation(view: ConversationView): void {
@@ -300,12 +295,15 @@ function renderConversation(view: ConversationView): void {
   conversationPaint = paint;
   if (view.restoredDraft === null) {
     restoredDraftTurn = null;
-  } else if (view.restoredDraft.turnId !== restoredDraftTurn) {
+  } else {
+    const focus = focusRestoredDraft(view, restoredDraftTurn, conversationPanel.hidden);
     restoredDraftTurn = view.restoredDraft.turnId;
     conversationInput.value = view.restoredDraft.text;
-    // The one allowed focus move: validation returns focus and selection to the restored draft.
-    conversationInput.focus();
-    conversationInput.select();
+    // The one allowed focus move, but never into a panel a late settlement found closed.
+    if (focus) {
+      conversationInput.focus();
+      conversationInput.select();
+    }
   }
   conversationHeading.replaceChildren(...model.heading.map(conversationPartNode));
   conversationStatusLine.textContent = model.status?.text ?? "";
@@ -395,15 +393,15 @@ conversationRetry.addEventListener("click", () => {
 });
 
 conversationNewReply.addEventListener("click", () => {
+  conversationHistory.scrollTop = conversationHistory.scrollHeight;
+  conversationFlow.seen();
+  paintNewReply();
   const groups = conversationMessages.querySelectorAll<HTMLElement>('[data-unit="group-foreman"]');
   const last = groups[groups.length - 1];
-  conversationHistory.scrollTop = conversationHistory.scrollHeight;
   if (last !== undefined) {
     last.tabIndex = -1;
     last.focus();
   }
-  seenArrival = conversationState === null ? null : arrivalKey(conversationState);
-  paintNewReply();
 });
 
 conversationHistory.addEventListener("scroll", paintNewReply);

@@ -10,6 +10,7 @@ import {
   conversationState,
   conversationView,
   createConversationFlow,
+  focusRestoredDraft,
   POLL_INTERVAL_MS,
   sendingNode,
   type ConversationEvent,
@@ -68,6 +69,7 @@ const EMPTY: ConversationView = {
   hasLoaded: false,
   admissionGeneration: 0,
   arrived: [],
+  unseen: [],
   reconnected: false,
 };
 
@@ -474,6 +476,33 @@ describe("conversationModel fixture rows", () => {
     expect(model.controls.retryVisible).toBe(true);
     expect(model.controls.retryDisabled).toBe(false);
   });
+
+  it("idle keeps normal send eligibility and an editable composer without status copy", () => {
+    const shown = snapshot([human(3), foreman(4)]);
+    const reopened = drive([read(shown), opened, read(shown)]);
+    expect(conversationState(reopened)).toBe("idle");
+    const model = conversationModel(reopened, fixture, true);
+    expect(model.status).toBeNull();
+    expect(model.controls.sendDisabled).toBe(false);
+    expect(model.controls.composerEditable).toBe(true);
+    expect(model.controls.retryVisible).toBe(false);
+    expect(model.focus).toBe("none");
+  });
+
+  it("a success cleared by the next draft edit is idle and accepts a follow-up", () => {
+    const answered = snapshot([human(3), foreman(4)]);
+    const success = drive([
+      read(snapshot([human(3)], { inFlight: true, humanSequence: 3 })),
+      read(answered),
+    ]);
+    expect(conversationState(success)).toBe("success");
+    const followUp = conversationView(success, edited);
+    expect(conversationState(followUp)).toBe("idle");
+    const model = conversationModel(followUp, fixture, true);
+    expect(model.status).toBeNull();
+    expect(model.controls.sendDisabled).toBe(false);
+    expect(model.controls.composerEditable).toBe(true);
+  });
 });
 
 describe("conversationModel history", () => {
@@ -482,7 +511,9 @@ describe("conversationModel history", () => {
     const replied = snapshot([human(3), foreman(4, "the reply")]);
     const before = drive([read(shown)]);
     const arrived = conversationView(before, read(replied, before.admissionGeneration));
-    expect(conversationModel(arrived, fixture, true).announcement).toEqual([{ text: "the reply" }]);
+    expect(conversationModel(arrived, fixture, true).announcement).toEqual([
+      { key: "4", text: "the reply" },
+    ]);
     const reread = conversationView(arrived, read(replied, arrived.admissionGeneration));
     expect(reread.arrived).toEqual([]);
     expect(conversationModel(reread, fixture, true).announcement).toBeNull();
@@ -501,7 +532,41 @@ describe("conversationModel history", () => {
     expect(conversationModel(view, fixture, true).controls.newReplyVisible).toBe(false);
     const scrolledUp = conversationModel(view, fixture, false);
     expect(scrolledUp.controls.newReplyVisible).toBe(true);
-    expect(scrolledUp.announcement).toEqual([{ text: "the reply" }]);
+    expect(scrolledUp.announcement).toEqual([{ key: "4", text: "the reply" }]);
+  });
+
+  it("unseen arrivals survive unchanged polls until the owner acknowledges them", () => {
+    const shown = snapshot([human(3)]);
+    const replied = snapshot([human(3), foreman(4, "the reply")]);
+    const arrived = conversationView(drive([read(shown)]), read(replied, 0));
+    expect(arrived.unseen).toEqual([4]);
+    const replayed = conversationView(arrived, read(replied, 0));
+    expect(replayed.arrived).toEqual([]);
+    expect(replayed.unseen).toEqual([4]);
+    expect(conversationModel(replayed, fixture, false).controls.newReplyVisible).toBe(true);
+    // At the bottom the affordance hides, but the arrival waits for the owner's acknowledgement.
+    expect(conversationModel(replayed, fixture, true).controls.newReplyVisible).toBe(false);
+    const seen = conversationView(replayed, { type: "seen" });
+    expect(seen.unseen).toEqual([]);
+    expect(conversationModel(seen, fixture, false).controls.newReplyVisible).toBe(false);
+  });
+
+  it("identical consecutive replies are announced separately by entry sequence", () => {
+    const first = conversationView(
+      drive([read(snapshot([human(3)]))]),
+      read(snapshot([human(3), foreman(4, "same")]), 0),
+    );
+    const second = conversationView(
+      first,
+      read(snapshot([human(3), foreman(4, "same"), foreman(5, "same")]), 0),
+    );
+    expect(conversationModel(first, fixture, false).announcement).toEqual([
+      { key: "4", text: "same" },
+    ]);
+    expect(conversationModel(second, fixture, false).announcement).toEqual([
+      { key: "5", text: "same" },
+    ]);
+    expect(second.unseen).toEqual([4, 5]);
   });
 
   it("a turn-failed entry renders the post-failure copy and no fabricated reply", () => {
@@ -733,4 +798,112 @@ describe("conversation flow", () => {
       vi.useRealTimers();
     }
   });
+
+  it("a pending send is polled while its candidate is unsettled and never re-sent", async () => {
+    vi.useFakeTimers();
+    try {
+      const pending = deferred<MessageOutcome>();
+      const harness = flowHarness(async (command) =>
+        command === "send_foreman_message" ? pending.promise : snapshot([human(3)]),
+      );
+      await harness.flow.open();
+      const sending = harness.flow.send("hello", TURN);
+      expect(harness.flow.state().candidate?.phase).toBe("sending");
+      await vi.advanceTimersByTimeAsync(POLL_INTERVAL_MS);
+      expect(readCalls(harness.calls)).toBe(2);
+      expect(sendCalls(harness.calls)).toHaveLength(1);
+      expect(harness.flow.state().candidate?.phase).toBe("sending");
+      pending.resolve({ status: "busy" });
+      await sending;
+      expect(harness.flow.state().candidate).toBeNull();
+      expect(sendCalls(harness.calls)).toHaveLength(1);
+      harness.flow.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("Retry reconnects synchronously, blocks overlap and keeps the lost copy until reconciled", async () => {
+    const hold = deferred<ConversationSnapshot>();
+    let holding = false;
+    let sends = 0;
+    const harness = flowHarness(async (command) => {
+      if (command === "send_foreman_message") {
+        sends += 1;
+        if (sends === 1) throw new Error("CONVERSATION_UNAVAILABLE");
+        return { status: "duplicate", humanSequence: 3 } satisfies MessageOutcome;
+      }
+      return holding ? hold.promise : snapshot([human(3), foreman(4)]);
+    });
+    await harness.flow.open();
+    await harness.flow.send("hello", TURN);
+    expect(harness.flow.state().candidate?.phase).toBe("unknown");
+    holding = true;
+    const retried = harness.flow.retry();
+    const reconnecting = conversationModel(harness.flow.state(), fixture, true);
+    expect(harness.flow.state().connection).toBe("reconnecting");
+    expect(reconnecting.state).toBe("reconnect");
+    expect(reconnecting.status).toEqual({ text: fixture.copy["reconnecting"], lang: "en" });
+    expect(reconnecting.controls.retryDisabled).toBe(true);
+    expect(reconnecting.historyBusy).toBe(true);
+    const reads = readCalls(harness.calls);
+    await harness.flow.retry();
+    expect(readCalls(harness.calls)).toBe(reads);
+    hold.resolve(snapshot([human(3), foreman(4)]));
+    await retried;
+    const recovered = harness.published.find(
+      (view) =>
+        view.connection === "ready" && view.reconnected && view.candidate?.phase === "unknown",
+    );
+    expect(recovered).toBeDefined();
+    expect(conversationModel(recovered!, fixture, true).status).toEqual({
+      text: fixture.copy["lost"],
+      lang: "en",
+    });
+    expect(harness.flow.state().candidate).toBeNull();
+    harness.flow.dispose();
+  });
+
+  it("a failed retry leaves the lost candidate and an available Retry", async () => {
+    let reads = 0;
+    const harness = flowHarness(async (command) => {
+      if (command === "send_foreman_message") throw new Error("CONVERSATION_UNAVAILABLE");
+      reads += 1;
+      if (reads >= 3) throw new Error("CONVERSATION_UNAVAILABLE");
+      return snapshot([human(3), foreman(4)]);
+    });
+    await harness.flow.open();
+    await harness.flow.send("hello", TURN);
+    expect(harness.flow.state().candidate?.phase).toBe("unknown");
+    await harness.flow.retry();
+    expect(harness.flow.state().connection).toBe("stale");
+    expect(harness.flow.state().candidate?.phase).toBe("unknown");
+    const model = conversationModel(harness.flow.state(), fixture, true);
+    expect(model.controls.retryVisible).toBe(true);
+    expect(model.controls.retryDisabled).toBe(false);
+    expect(sendCalls(harness.calls)).toHaveLength(1);
+    harness.flow.dispose();
+  });
+
+  for (const outcome of [
+    { status: "refused", reason: "latched" },
+    { status: "busy" },
+  ] as const) {
+    it(`a ${outcome.status} that settles after close restores the draft without focusing the hidden panel`, async () => {
+      const pending = deferred<MessageOutcome>();
+      const harness = flowHarness(async (command) =>
+        command === "send_foreman_message" ? pending.promise : snapshot(),
+      );
+      await harness.flow.open();
+      const sending = harness.flow.send("keep this\n", TURN);
+      harness.flow.close();
+      pending.resolve(outcome);
+      await sending;
+      const view = harness.flow.state();
+      expect(view.restoredDraft).toEqual({ text: "keep this\n", turnId: TURN });
+      expect(focusRestoredDraft(view, null, true)).toBe(false);
+      expect(focusRestoredDraft(view, null, false)).toBe(true);
+      harness.flow.dispose();
+    });
+  }
 });
