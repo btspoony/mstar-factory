@@ -1958,6 +1958,60 @@ describe("hub episode wiring", () => {
     }
   }, 30_000);
 
+  it("refuses the factory surface when the restart marker cannot be written", async () => {
+    const handedOver = await managedRuntime();
+    const state = stateDir();
+    vi.spyOn(console, "log").mockImplementation(() => undefined);
+
+    const first = await startListener(
+      { dir: state },
+      0,
+      trackingSeams({ runtime: handedOver, createSignin: () => stubSignin(), operatorId: "operator-a" }),
+    );
+    let id: FactoryId | undefined;
+    try {
+      const created = await callHub(first, "POST", "/factories", { name: "unmarked factory" });
+      expect(created.status).toBe(201);
+      id = factoryId(created.body["id"] as string);
+    } finally {
+      await stop(first.server, first.db);
+    }
+    if (id === undefined) throw new Error("the factory was not created");
+
+    const context = resolveFactoryRuntimeContext({ stateDir: state, factoryId: id });
+    if (!context.ok) throw new Error(context.error.message);
+    const unmarked = openFactoryNotepad(context.value);
+    unmarked.db.connection.exec(
+      "CREATE TRIGGER block_commit BEFORE UPDATE ON factory_intent_log BEGIN SELECT RAISE(ABORT, 'commit blocked'); END",
+    );
+    const crashed = escalateToHuman(unmarked, { requestId: "unmarked-1", reasonCode: "ACTION_REQUIRED" });
+    unmarked.db.connection.exec("DROP TRIGGER block_commit");
+    expect(crashed.status).toBe("reconciliation_required");
+    // Every later alarm insert fails: the pending escalation has no durable marker at owner open.
+    unmarked.db.connection.exec(
+      "CREATE TRIGGER block_marker BEFORE INSERT ON factory_alarm_log BEGIN SELECT RAISE(ABORT, 'marker blocked'); END",
+    );
+    unmarked.close();
+
+    const hub = await startListener(
+      { dir: state },
+      0,
+      trackingSeams({ runtime: handedOver, createSignin: () => stubSignin(), operatorId: "operator-a" }),
+    );
+    try {
+      const refused = await callHub(hub, "GET", `/factories/${id}/alarms`);
+      expect(refused.status).toBe(500);
+      expect((refused.body["error"] as Record<string, unknown>)["code"]).toBe(
+        "FACTORY_NOTEPAD_UNAVAILABLE",
+      );
+      // The refused owner is never cached: a retry repeats the controlled refusal.
+      const again = await callHub(hub, "GET", `/factories/${id}/alarms`);
+      expect(again.status).toBe(500);
+    } finally {
+      await stop(hub.server, hub.db);
+    }
+  }, 30_000);
+
   it("refuses acknowledgement when the startup operator id is missing or invalid", async () => {
     for (const operatorId of [undefined, "invalid id", "operator/one"]) {
       const handedOver = await managedRuntime();
