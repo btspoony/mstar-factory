@@ -334,7 +334,7 @@ function productionEpisodes(
     try {
       owner = openFactoryNotepad(resolved.value);
     } catch {
-      return err("FACTORY_NOTEPAD_UNAVAILABLE", "The factory notepad could not be opened");
+      return err("FACTORY_NOTEPAD_OPEN_FAILED", "The factory notepad could not be opened");
     }
     // The production startup boundary for this factory: a pending intent discovered after a restart
     // is reported with its PENDING_TOOL_CALL alarm before any admission, never replayed. Every
@@ -345,7 +345,7 @@ function productionEpisodes(
     const reconciled = reconcilePendingEscalations(owner);
     if (!reconciled.ok) {
       owner.close();
-      return err("FACTORY_NOTEPAD_UNAVAILABLE", "The factory notepad could not be reconciled");
+      return err("FACTORY_NOTEPAD_OPEN_FAILED", "The factory notepad could not be reconciled");
     }
     notepads.push(owner);
     owners.set(factoryId, owner);
@@ -357,11 +357,11 @@ function productionEpisodes(
     const context = contextFor(factoryId);
     if (!context.ok) return context;
     const owner = owners.get(factoryId);
-    if (owner === undefined) return err("FACTORY_NOTEPAD_UNAVAILABLE", "The factory notepad is not open");
+    if (owner === undefined) return err("FACTORY_NOTEPAD_OPEN_FAILED", "The factory notepad is not open");
     try {
       return ok(owner.db);
     } catch {
-      return err("FACTORY_NOTEPAD_UNAVAILABLE", "The factory notepad is closed");
+      return err("FACTORY_NOTEPAD_OPEN_FAILED", "The factory notepad is closed");
     }
   });
   // One resident target per factory: its restart accounting runs at construction, before its first turn.
@@ -508,7 +508,7 @@ export async function startListener(
       prepared = prepare();
     } catch {
       // A hydration or preparation throw takes the same controlled refusal as a returned failure.
-      prepared = err("FACTORY_NOTEPAD_UNAVAILABLE", "The registered factories could not be prepared");
+      prepared = err("FACTORY_NOTEPAD_OPEN_FAILED", "The registered factories could not be prepared");
     }
     if (!prepared.ok) {
       await stopEpisodes(episodes);

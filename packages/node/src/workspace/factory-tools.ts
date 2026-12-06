@@ -1,4 +1,4 @@
-import { err, ok, type FactoryId, type Result } from "../domain/index.ts";
+import { err, ok, validSegment, type FactoryId, type Result } from "../domain/index.ts";
 import {
   CALLER_REASON_CODES,
   findAlarm,
@@ -42,7 +42,7 @@ export interface EscalationResult {
     | "PENDING_TOOL_CALL"
     | "FACTORY_NOT_REGISTERED"
     | "FACTORY_ROOT_UNSAFE"
-    | "FACTORY_NOTEPAD_UNAVAILABLE"
+    | "FACTORY_NOTEPAD_OPEN_FAILED"
     | null;
   readonly factoryId: FactoryId;
   readonly requestId: string;
@@ -472,6 +472,19 @@ export function escalateToHuman(
 }
 
 /**
+ * A raw operator selection is never echoed. This returns it only when it is a path-safe segment;
+ * anything else becomes the empty placeholder, which also reads as "invalid".
+ */
+export function publicFactoryId(value: unknown): string {
+  try {
+    validSegment(value, "factoryId");
+    return value as string;
+  } catch {
+    return "";
+  }
+}
+
+/**
  * The controlled receipt for an adapter that must refuse before the core runs. `args` is the raw
  * invocation, so an invalid request id is reported as `""` and never echoed. `factoryId` is the
  * operator-selected id: nothing was opened or created for it.
@@ -481,7 +494,7 @@ export function refusedEscalation(
   args: unknown,
   code: EscalationResult["code"] = null,
 ): EscalationResult {
-  return refused(factoryId as FactoryId, rawRequestId(args), code, COPY.refused);
+  return refused(publicFactoryId(factoryId) as FactoryId, rawRequestId(args), code, COPY.refused);
 }
 
 /** The controlled receipt for an adapter whose effect could not be confirmed before the core ran. */
@@ -490,7 +503,7 @@ export function failedEscalation(
   args: unknown,
   code: EscalationResult["code"] = null,
 ): EscalationResult {
-  return failed(factoryId as FactoryId, rawRequestId(args), null, code);
+  return failed(publicFactoryId(factoryId) as FactoryId, rawRequestId(args), null, code);
 }
 
 function escalationRequestId(intent: IntentRecord): string | null {

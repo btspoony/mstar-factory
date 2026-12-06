@@ -2007,7 +2007,7 @@ describe("hub episode wiring", () => {
         0,
         trackingSeams({ runtime: handedOver, createSignin: () => stubSignin(), operatorId: "operator-a" }),
       ),
-    ).rejects.toThrow(/HUB_FACTORY_PREPARE_FAILED: FACTORY_NOTEPAD_UNAVAILABLE/);
+    ).rejects.toThrow(/HUB_FACTORY_PREPARE_FAILED: FACTORY_NOTEPAD_OPEN_FAILED/);
     // The refused start never bound a listener and left the previous token untouched.
     expect(readToken(state)).toBe(before);
   }, 30_000);
@@ -2055,7 +2055,7 @@ describe("hub episode wiring", () => {
         0,
         trackingSeams({ runtime: handedOver, createSignin: () => stubSignin(), operatorId: "operator-a" }),
       ),
-    ).rejects.toThrow(/HUB_FACTORY_PREPARE_FAILED: FACTORY_NOTEPAD_UNAVAILABLE/);
+    ).rejects.toThrow(/HUB_FACTORY_PREPARE_FAILED: FACTORY_NOTEPAD_OPEN_FAILED/);
     // The unmarked escalation keeps admission closed: no listener, no published token.
     expect(readToken(state)).toBe(before);
   }, 30_000);
@@ -2109,7 +2109,7 @@ describe("hub episode wiring", () => {
         0,
         trackingSeams({ runtime: handedOver, createSignin: () => stubSignin(), operatorId: "operator-a" }),
       ),
-    ).rejects.toThrow(/HUB_FACTORY_PREPARE_FAILED: FACTORY_NOTEPAD_UNAVAILABLE/);
+    ).rejects.toThrow(/HUB_FACTORY_PREPARE_FAILED: FACTORY_NOTEPAD_OPEN_FAILED/);
     // A mismatched marker keeps admission closed and leaves the previous bearer untouched.
     expect(readToken(state)).toBe(before);
   }, 30_000);
@@ -2136,7 +2136,7 @@ describe("hub episode wiring", () => {
           },
         }),
       ),
-    ).rejects.toThrow(/HUB_FACTORY_PREPARE_FAILED: FACTORY_NOTEPAD_UNAVAILABLE/);
+    ).rejects.toThrow(/HUB_FACTORY_PREPARE_FAILED: FACTORY_NOTEPAD_OPEN_FAILED/);
     expect(readToken(state)).toBe(before);
     // The same cleanup path closes the lease handle the failed start opened.
     expect(opened.at(-1)?.connection.isOpen).toBe(false);
@@ -2197,7 +2197,7 @@ describe("hub episode wiring", () => {
       const read = await callHub(hub, "GET", `/factories/${id}/alarms`);
       expect(read.status).toBe(500);
       const error = read.body["error"] as Record<string, unknown>;
-      expect(error["code"]).toBe("FACTORY_NOTEPAD_UNAVAILABLE");
+      expect(error["code"]).toBe("FACTORY_NOTEPAD_OPEN_FAILED");
       expect(error["message"]).toBe("The factory notepad could not be opened");
       expect(error["details"]).toEqual({});
       const wire = JSON.stringify(read.body);

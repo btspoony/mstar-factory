@@ -8,6 +8,7 @@ import {
   escalateToHuman,
   escalationInput,
   failedEscalation,
+  publicFactoryId,
   refusedEscalation,
   type EscalationResult,
 } from "../workspace/factory-tools.ts";
@@ -78,6 +79,11 @@ export function cli(argv: readonly string[], out: Output): number {
   const input = escalationInput(args);
   if (input === null) return emit(out, refusedEscalation(factoryId, args));
 
+  // A path-shaped or otherwise unsafe selection is never looked up, and never echoed.
+  if (publicFactoryId(factoryId) === "") {
+    return emit(out, refusedEscalation(factoryId, input, "FACTORY_NOT_REGISTERED"));
+  }
+
   // Registry identity is the only authority for a factory: the CLI selects one, never creates one.
   const registered = isRegisteredFactory(stateDir, factoryId);
   if (!registered.ok) return emit(out, refusedEscalation(factoryId, input, "FACTORY_ROOT_UNSAFE"));
@@ -94,7 +100,7 @@ export function cli(argv: readonly string[], out: Output): number {
   try {
     owner = openFactoryNotepad(context);
   } catch {
-    return emit(out, failedEscalation(factoryId, input, "FACTORY_NOTEPAD_UNAVAILABLE"));
+    return emit(out, failedEscalation(factoryId, input, "FACTORY_NOTEPAD_OPEN_FAILED"));
   }
 
   let result: EscalationResult;

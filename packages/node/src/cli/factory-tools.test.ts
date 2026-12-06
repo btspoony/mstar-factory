@@ -293,13 +293,36 @@ describe("factory-tools cli", () => {
     expect(body).toEqual({
       operation: "escalate_to_human",
       status: "failed",
-      code: "FACTORY_NOTEPAD_UNAVAILABLE",
+      code: "FACTORY_NOTEPAD_OPEN_FAILED",
       factoryId: "factory-1",
       requestId: "req-bad-db",
       intentId: null,
       alarm: null,
       message: "The escalation could not be confirmed. Operator investigation is required.",
     });
+  });
+
+  it("refuses a path-shaped factory selection without echoing it", () => {
+    const stateDir = newStateDir();
+    registerFactory(stateDir);
+    const selection = join(stateDir, "factories", "factory-1");
+    const argv = argvFor(stateDir, "req-path", "ACTION_REQUIRED");
+    argv[3] = selection;
+
+    const { code, raw, body } = run(argv);
+    expect(code).toBe(1);
+    expect(body).toEqual({
+      operation: "escalate_to_human",
+      status: "refused",
+      code: "FACTORY_NOT_REGISTERED",
+      factoryId: "",
+      requestId: "req-path",
+      intentId: null,
+      alarm: null,
+      message: "The escalation was refused. No new alarm was recorded.",
+    });
+    expect(raw).not.toContain(stateDir);
+    expect(raw).not.toContain("factories");
   });
 });
 
