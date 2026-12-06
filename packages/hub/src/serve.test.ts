@@ -22,7 +22,9 @@ import {
   factoryId,
   openFactoryNotepad,
   openLeaseDb,
+  recordAlarm,
   resolveFactoryRuntimeContext,
+  type FactoryNotepadOwner,
   type LeaseDb,
 } from "@mstar-factory/node";
 import type { GuardReport } from "./dsh/guard.js";
@@ -1720,6 +1722,83 @@ describe("hub episode wiring", () => {
 
     expect(order).toEqual(["episodes.stop", "db.close"]);
   });
+
+  it("serves operator alarm reads and acknowledgements from the production notepad owner", async () => {
+    const handedOver = await managedRuntime();
+    const state = stateDir();
+    vi.spyOn(console, "log").mockImplementation(() => undefined);
+    const hub = await startListener(
+      { dir: state },
+      0,
+      trackingSeams({ runtime: handedOver, createSignin: () => stubSignin() }),
+    );
+    const call = async (method: "GET" | "POST", path: string, body?: unknown) => {
+      const response = await fetch(`http://127.0.0.1:${hub.port}${path}`, {
+        method,
+        headers: {
+          connection: "close",
+          authorization: `Bearer ${hub.token}`,
+          ...(body === undefined ? {} : { "content-type": "application/json" }),
+        },
+        ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+      });
+      return { status: response.status, body: (await response.json()) as Record<string, unknown> };
+    };
+    let notepad: FactoryNotepadOwner | undefined;
+    try {
+      const created = await call("POST", "/factories", { name: "alarm factory" });
+      expect(created.status).toBe(201);
+      const id = factoryId(created.body["id"] as string);
+      const context = resolveFactoryRuntimeContext({ stateDir: state, factoryId: id });
+      if (!context.ok) throw new Error(context.error.message);
+      notepad = openFactoryNotepad(context.value);
+      const secret = `sk-${"a".repeat(20)}`;
+      const recorded = recordAlarm(notepad.db, {
+        factoryId: id,
+        source: { code: "HUMAN_ACTION_REQUIRED", intentId: "intent-1" },
+        summary: `escalation for /Users/alice/private/notes.md ${secret}`,
+      });
+      if (!recorded.ok) throw new Error(recorded.error.message);
+      const alarm = recorded.value.alarm;
+
+      const read = await call("GET", `/factories/${id}/alarms`);
+      expect(read.status).toBe(200);
+      const alarms = read.body["alarms"] as readonly Record<string, unknown>[];
+      expect(alarms.map((entry) => entry["alarmId"])).toEqual([alarm.alarmId]);
+      expect(alarms[0]?.["factoryId"]).toBe(id);
+      expect(JSON.stringify(alarms)).not.toContain(secret);
+      expect(JSON.stringify(alarms)).not.toContain("alice");
+
+      const first = await call("POST", `/factories/${id}/alarms/${alarm.alarmId}/acknowledge`, {
+        actor: "operator-a",
+      });
+      const second = await call("POST", `/factories/${id}/alarms/${alarm.alarmId}/acknowledge`, {
+        actor: "operator-b",
+      });
+      expect(first.status).toBe(200);
+      expect(second.status).toBe(200);
+      const acknowledged = second.body["alarm"] as Record<string, unknown>;
+      expect(acknowledged["state"]).toBe("acknowledged");
+      expect(acknowledged["acknowledgedBy"]).toBe("operator-a");
+      expect(acknowledged["acknowledgedAt"]).toBe(
+        (first.body["alarm"] as Record<string, unknown>)["acknowledgedAt"],
+      );
+
+      // Another factory reads its own notepad only, and cannot acknowledge this alarm through it.
+      const other = await call("POST", "/factories", { name: "other factory" });
+      const otherId = other.body["id"] as string;
+      const otherRead = await call("GET", `/factories/${otherId}/alarms`);
+      expect(otherRead.status).toBe(200);
+      expect(otherRead.body["alarms"]).toEqual([]);
+      const crossAck = await call("POST", `/factories/${otherId}/alarms/${alarm.alarmId}/acknowledge`, {
+        actor: "operator-a",
+      });
+      expect(crossAck.status).toBe(404);
+    } finally {
+      await stop(hub.server, hub.db);
+      notepad?.close();
+    }
+  }, 30_000);
 });
 
 describe("factory teardown order", () => {

@@ -2,6 +2,7 @@ import { closeSync, constants, lstatSync, openSync, realpathSync } from "node:fs
 import { join } from "node:path";
 import type { FactoryId } from "../domain/index.ts";
 import type { FactoryRuntimeContext } from "./factory-runtime-context.ts";
+import { ensureAlarmLogSchema } from "./alarm-log.ts";
 import { openFactoryNotepadDb, type FactoryNotepadDb } from "./intent-log.ts";
 
 /**
@@ -62,6 +63,13 @@ export function openFactoryNotepad(context: FactoryRuntimeContext): FactoryNotep
   // The file guard runs before the opener; the opener itself still takes the factory root.
   prepareNotepadFile(context.factoryDir);
   const db = openFactoryNotepadDb(context.factoryDir);
+  try {
+    // Every process that holds the owner sees the alarm table beside the intent log.
+    ensureAlarmLogSchema(db);
+  } catch (cause) {
+    db.close();
+    throw cause;
+  }
   let closed = false;
   const owner: FactoryNotepadOwner = {
     factoryId: context.factoryId,
