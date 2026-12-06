@@ -1528,15 +1528,23 @@ describe("hub episode wiring", () => {
       // The runtime file does not exist, so the SDK open fails after the claim. The claim is
       // admission: the turn is admitted and its failure is durable, never reported as a refusal.
       expect(result).toEqual({ status: "admitted", turnId: "turn-1", humanSequence: 1 });
-      const rows = hub.db.connection
-        .prepare("SELECT kind, text FROM foreman_archive WHERE factory_id = ? ORDER BY sequence")
-        .all(factory) as unknown as { readonly kind: string; readonly text: string }[];
-      expect(rows.map((row) => row.kind)).toEqual(["human", "outcome", "outcome"]);
-      expect(rows.slice(1).map((row) => row.text)).toEqual([
+      const archiveRows = () =>
+        hub.db.connection
+          .prepare("SELECT kind, text FROM foreman_archive WHERE factory_id = ? ORDER BY sequence")
+          .all(factory) as unknown as { readonly kind: string; readonly text: string }[];
+      // Admission answers before the open settles: the failure's rows arrive on a later tick.
+      await vi.waitFor(
+        () => expect(archiveRows().map((row) => row.kind)).toEqual(["human", "outcome", "outcome"]),
+        { timeout: 5_000 },
+      );
+      expect(archiveRows().slice(1).map((row) => row.text)).toEqual([
         "human turn ended without a reply",
         "episode sealed (turn-failed), child reclaimed",
       ]);
-      expect(hub.episodes?.conversationState?.(factory)).toEqual({ inFlight: false, humanSequence: 1 });
+      await vi.waitFor(
+        () => expect(hub.episodes?.conversationState?.(factory)).toEqual({ inFlight: false, humanSequence: 1 }),
+        { timeout: 5_000 },
+      );
     } finally {
       await stop(hub.server, hub.db);
     }

@@ -274,6 +274,9 @@ export function createResidentEpisode(deps: ResidentDeps): ResidentEpisode {
   let episode: ResidentState | null = null;
   let inFlight = false;
   let admitting: Promise<TurnAdmission> | null = null;
+  // A turnId enters here before its admission awaits the lease or a rotation, so a replay of the same
+  // id joins the outstanding operation instead of answering busy while it is still unclaimed.
+  const pendingAdmissions = new Map<string, Promise<TurnAdmission>>();
   let stopping = false;
   let pendingSeal: SealReason | null = null;
   let turn: TurnHandle | null = null;
@@ -626,28 +629,53 @@ export function createResidentEpisode(deps: ResidentDeps): ResidentEpisode {
     const controller = new AbortController();
     turnAbort = controller;
 
-    let first = false;
-    if (current.session === null) {
-      const opened = await open(controller.signal, (pgid) => {
-        recordEpisodeProcess(db, { factoryId, episodeId: current.episodeId, pgid });
-      });
-      if (!opened.ok) {
-        const reason: SealReason = pendingSeal ?? "turn-failed";
-        writeAborted(current, turnHandle.ordinal, timestamp());
-        endTurn(turnHandle);
-        await ensureReclaim(reason, opened.reclaim.treeState ?? "gone");
-        // The claim is spent: the caller owns an admitted turn whose failure is durable.
-        return { status: "admitted", turnId: input.turnId, humanSequence: claimed.claim.humanSequence };
+    // The claim and the in-flight marker are durable: the caller owns the turn now. The SDK open
+    // and the prompt settle behind this response, never in front of it.
+    void (async () => {
+      try {
+        let live = current.session;
+        const first = live === null;
+        if (live === null) {
+          const opened = await open(controller.signal, (pgid) => {
+            recordEpisodeProcess(db, { factoryId, episodeId: current.episodeId, pgid });
+          });
+          if (!opened.ok) {
+            const reason: SealReason = pendingSeal ?? "turn-failed";
+            writeAborted(current, turnHandle.ordinal, timestamp());
+            endTurn(turnHandle);
+            // The claim is spent: the caller owns an admitted turn whose failure is durable.
+            await ensureReclaim(reason, opened.reclaim.treeState ?? "gone");
+            return;
+          }
+          live = opened.session;
+          current.session = live;
+        }
+        await runTurn(current, turnHandle, live, text, input.turnId, controller, first);
+      } catch {
+        // A throw before the turn settled still owes one controlled outcome and a seal; once the
+        // turn ended, its own path wrote the outcome and this only joins the reclaim.
+        if (turn === turnHandle) {
+          writeAborted(current, turnHandle.ordinal, timestamp());
+          endTurn(turnHandle);
+        }
+        void ensureReclaim(pendingSeal ?? "turn-failed").catch(() => alarm("resident turn settlement failed"));
       }
-      current.session = opened.session;
-      first = true;
-    }
+    })().catch(() => alarm("resident turn settlement failed"));
 
-    void runTurn(current, turnHandle, current.session, text, input.turnId, controller, first);
     return { status: "admitted", turnId: input.turnId, humanSequence: claimed.claim.humanSequence };
   };
 
   const submit = async (input: { readonly turnId: string; readonly text: string }): Promise<TurnAdmission> => {
+    // A claimed turnId's answer is its original sequence whatever the admission state: the row
+    // exists, so busy or a refusal would misdescribe it and invite a second prompt.
+    const existing = findHumanTurn(db, { factoryId, turnId: input.turnId });
+    if (existing !== undefined) {
+      return { status: "duplicate", turnId: input.turnId, humanSequence: existing.humanSequence };
+    }
+    // Before the claim there is no row to answer duplicate: the outstanding admission owns this id
+    // and its outcome is the replay's answer, whatever wait it is still in.
+    const pending = pendingAdmissions.get(input.turnId);
+    if (pending !== undefined) return pending;
     if (stopping) return refuse("hub-stopping");
     if (lease.latched) return refuse("latched");
     // One admission at a time: a lease wait or a rotation is part of the admission, so a second turn
@@ -656,9 +684,11 @@ export function createResidentEpisode(deps: ResidentDeps): ResidentEpisode {
     if (admitting !== null || inFlight || reclaiming !== null) return { status: "busy" };
     const admission = admit(input);
     admitting = admission;
+    pendingAdmissions.set(input.turnId, admission);
     try {
       return await admission;
     } finally {
+      pendingAdmissions.delete(input.turnId);
       admitting = null;
     }
   };

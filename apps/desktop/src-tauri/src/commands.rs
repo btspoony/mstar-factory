@@ -194,6 +194,7 @@ pub enum TimelineKind {
     Event,
     Reply,
     Outcome,
+    Human,
 }
 
 /// One record exactly as the presentation contract names it: four fields, never a fifth.
@@ -315,6 +316,198 @@ pub async fn read_foreman_timeline(
     let token = current_token(&cell);
     let (status, body) = hub::get_foreman_timeline(token.as_deref()).await?;
     timeline_result(status, &body)
+}
+
+/// The Hub's answer to an admission, minus the caller's own `turnId`: nothing
+/// the webview did not already hold crosses back.
+#[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(
+    tag = "status",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+pub enum MessageOutcome {
+    Admitted { human_sequence: u64 },
+    Duplicate { human_sequence: u64 },
+    Busy,
+    Refused { reason: RefusalReason },
+}
+
+/// `TurnRefusal` in `foreman-resident.ts`: the closed pre-admission list.
+#[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum RefusalReason {
+    Unmeasurable,
+    OverBound,
+    SdkUnavailable,
+    Latched,
+    HubStopping,
+}
+
+/// `ConversationRole` in `foreman-conversation.ts`, on the wire as `turn-failed`.
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub enum ConversationRole {
+    Human,
+    Foreman,
+    TurnFailed,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ConversationEntry {
+    pub sequence: u64,
+    pub occurred_at: String,
+    pub role: ConversationRole,
+    pub text: String,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct TurnState {
+    pub in_flight: bool,
+    pub human_sequence: Option<u64>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ConversationSnapshot {
+    pub factory_name: String,
+    pub entries: Vec<ConversationEntry>,
+    pub turn: TurnState,
+}
+
+/// The two 2xx admission bodies. `turnId` is the caller's own and is ignored;
+/// any other `status` is not an admission answer.
+#[derive(Deserialize)]
+#[serde(tag = "status", rename_all = "camelCase", rename_all_fields = "camelCase")]
+enum TurnAnswer {
+    Admitted { human_sequence: u64 },
+    Duplicate { human_sequence: u64 },
+}
+
+/// The 422 `TURN_REFUSED` envelope; only the closed reason is read.
+#[derive(Deserialize)]
+struct RefusalEnvelope {
+    error: RefusalError,
+}
+
+#[derive(Deserialize)]
+struct RefusalError {
+    details: RefusalDetails,
+}
+
+#[derive(Deserialize)]
+struct RefusalDetails {
+    reason: RefusalReason,
+}
+
+fn message_outcome(status: u16, body: &str) -> Result<MessageOutcome, ShellError> {
+    let unavailable = || {
+        ShellError::new(
+            "CONVERSATION_UNAVAILABLE",
+            "foreman message unavailable: CONVERSATION_UNAVAILABLE",
+        )
+    };
+    // 409 is decided before any claim or row, so its body carries nothing the
+    // panel may use: it is never parsed and its text never crosses IPC.
+    if status == 409 {
+        return Ok(MessageOutcome::Busy);
+    }
+    // A 422 is the closed pre-admission list; a reason outside it means the
+    // answer is another shape, not that the Hub is gone.
+    if status == 422 {
+        return match serde_json::from_str::<RefusalEnvelope>(body) {
+            Ok(refused) => Ok(MessageOutcome::Refused {
+                reason: refused.error.details.reason,
+            }),
+            Err(_) => Err(ShellError::new(
+                "HUB_BAD_RESPONSE",
+                "POST /foreman/messages returned 422 without a recognised refusal reason",
+            )),
+        };
+    }
+    let answer = match serde_json::from_str::<TurnAnswer>(body) {
+        Ok(answer) => answer,
+        Err(_) => return Err(unavailable()),
+    };
+    match (status, answer) {
+        (202, TurnAnswer::Admitted { human_sequence }) => Ok(MessageOutcome::Admitted {
+            human_sequence,
+        }),
+        (200, TurnAnswer::Duplicate { human_sequence }) => Ok(MessageOutcome::Duplicate {
+            human_sequence,
+        }),
+        // A body that names the other status is not an answer to this request,
+        // and every other status is one fixed refusal that interpolates nothing.
+        _ => Err(unavailable()),
+    }
+}
+
+fn conversation_result(status: u16, body: &str) -> Result<ConversationSnapshot, ShellError> {
+    if status / 100 != 2 {
+        // As for the timeline read: the body's text is untrusted and never
+        // crosses IPC, not even inside a message.
+        return Err(ShellError::new(
+            "CONVERSATION_UNAVAILABLE",
+            "foreman conversation unavailable: CONVERSATION_UNAVAILABLE",
+        ));
+    }
+    let Ok(snapshot) = serde_json::from_str::<ConversationSnapshot>(body) else {
+        return Err(ShellError::new(
+            "HUB_BAD_RESPONSE",
+            "GET /foreman/conversation returned 200 with a malformed conversation snapshot",
+        ));
+    };
+    // The panel renders in the archive's write order, so a sequence that repeats
+    // or reverses would reorder it silently.
+    if snapshot.factory_name.is_empty()
+        || !snapshot
+            .entries
+            .windows(2)
+            .all(|pair| pair[0].sequence < pair[1].sequence)
+    {
+        return Err(ShellError::new(
+            "HUB_BAD_RESPONSE",
+            "GET /foreman/conversation returned 200 with an empty factory name or an out-of-order sequence",
+        ));
+    }
+    // A shape-valid string that names no real instant would make the webview's
+    // `Date.parse` throw after it replaced its last-good entries.
+    if snapshot.entries.iter().any(|entry| {
+        !occurred_at_has_offset_shape(&entry.occurred_at)
+            || chrono::DateTime::parse_from_rfc3339(&entry.occurred_at).is_err()
+    }) {
+        return Err(ShellError::new(
+            "HUB_BAD_RESPONSE",
+            "GET /foreman/conversation returned 200 with a timestamp that is not a real instant",
+        ));
+    }
+    Ok(snapshot)
+}
+
+/// Ok carries the judged answer alone; the bearer stays in `hub::send`.
+#[tauri::command]
+pub async fn send_foreman_message(
+    cell: State<'_, TokenCell>,
+    turn_id: String,
+    text: String,
+) -> Result<MessageOutcome, ShellError> {
+    let token = current_token(&cell);
+    let body = serde_json::json!({ "turnId": turn_id, "text": text });
+    let (status, body) = hub::post_foreman_message(&body, token.as_deref()).await?;
+    message_outcome(status, &body)
+}
+
+/// Ok carries the snapshot alone; the bearer stays in `hub::send`.
+#[tauri::command]
+pub async fn read_foreman_conversation(
+    cell: State<'_, TokenCell>,
+) -> Result<ConversationSnapshot, ShellError> {
+    let token = current_token(&cell);
+    let (status, body) = hub::get_foreman_conversation(token.as_deref()).await?;
+    conversation_result(status, &body)
 }
 
 /// Thin IPC entry points for the sign-in state machine in `signin.rs`; the
@@ -631,6 +824,7 @@ mod tests {
             "factoryName": "acme",
             "records": [
                 { "sequence": 7, "occurred_at": "2026-01-02T03:04:05Z", "kind": "event", "summary": "foreman event" },
+                { "sequence": 8, "occurred_at": "2026-01-02T03:04:30Z", "kind": "human", "summary": "you wrote: \"hello\"" },
                 { "sequence": 9, "occurred_at": "2026-01-02T03:05:00Z", "kind": "outcome", "summary": "sealed" }
             ]
         });
@@ -755,4 +949,219 @@ mod tests {
         assert!(!serialized.contains(SECRET), "the bearer stays in Rust: {serialized}");
     }
 
+    /// The conversation commands' judging; `cargo test --lib foreman_conversation` selects this module.
+    mod foreman_conversation {
+        use super::*;
+
+        const TURN: &str = "turn-1234";
+        const SECRET_BODY: &str = "sk-abcdefghijklmnopqrst";
+
+        #[test]
+        fn send_foreman_message_judges_202_200_409_and_422_and_refuses_every_other_status_with_one_fixed_code()
+        {
+            assert_eq!(
+                message_outcome(
+                    202,
+                    &format!(r#"{{"status":"admitted","turnId":"{TURN}","humanSequence":7}}"#),
+                )
+                .unwrap(),
+                MessageOutcome::Admitted { human_sequence: 7 }
+            );
+            assert_eq!(
+                message_outcome(
+                    200,
+                    &format!(r#"{{"status":"duplicate","turnId":"{TURN}","humanSequence":3}}"#),
+                )
+                .unwrap(),
+                MessageOutcome::Duplicate { human_sequence: 3 }
+            );
+            // 409 is busy whatever the body holds: it is never parsed.
+            assert_eq!(message_outcome(409, "not json").unwrap(), MessageOutcome::Busy);
+
+            for (reason, expected) in [
+                ("unmeasurable", RefusalReason::Unmeasurable),
+                ("over-bound", RefusalReason::OverBound),
+                ("sdk-unavailable", RefusalReason::SdkUnavailable),
+                ("latched", RefusalReason::Latched),
+                ("hub-stopping", RefusalReason::HubStopping),
+            ] {
+                let body = format!(
+                    r#"{{"error":{{"code":"TURN_REFUSED","message":"m","details":{{"reason":"{reason}"}}}}}}"#
+                );
+                assert_eq!(
+                    message_outcome(422, &body).unwrap(),
+                    MessageOutcome::Refused { reason: expected },
+                    "{reason}"
+                );
+            }
+
+            // A 422 reason outside the closed list is a bad response, not an unavailable Hub.
+            let unknown = r#"{"error":{"code":"TURN_REFUSED","details":{"reason":"truncated"}}}"#;
+            assert_eq!(
+                message_outcome(422, unknown).unwrap_err().code,
+                "HUB_BAD_RESPONSE"
+            );
+
+            // Every other status is one fixed refusal, byte for byte; the body is never echoed.
+            for (status, body) in [
+                (400, r#"{"error":{"code":"BAD_REQUEST","message":"text must be a non-blank string"}}"#),
+                (401, r#"{"error":{"code":"UNAUTHORIZED"}}"#),
+                (403, r#"{"error":{"code":"ORIGIN_REFUSED"}}"#),
+                (404, r#"{"error":{"code":"NOT_FOUND"}}"#),
+                (500, r#"{"error":{"code":"INTERNAL"}}"#),
+                (503, r#"{"error":{"code":"SHUTTING_DOWN"}}"#),
+                (302, ""),
+            ] {
+                let error = message_outcome(status, body).unwrap_err();
+                assert_eq!(error.code, "CONVERSATION_UNAVAILABLE", "{status}");
+                assert_eq!(
+                    error.message, "foreman message unavailable: CONVERSATION_UNAVAILABLE",
+                    "{status}"
+                );
+            }
+
+            // A 202 or 200 whose body does not name its own status is that same fixed refusal.
+            for body in [
+                "not json",
+                r#"{"status":"admitted"}"#,
+                r#"{"status":"busy"}"#,
+                r#"{"status":"refused","reason":"latched"}"#,
+            ] {
+                let error = message_outcome(202, body).unwrap_err();
+                assert_eq!(error.code, "CONVERSATION_UNAVAILABLE", "{body}");
+                assert_eq!(
+                    error.message, "foreman message unavailable: CONVERSATION_UNAVAILABLE",
+                    "{body}"
+                );
+            }
+            assert_eq!(
+                message_outcome(200, r#"{"status":"admitted","humanSequence":7}"#)
+                    .unwrap_err()
+                    .code,
+                "CONVERSATION_UNAVAILABLE"
+            );
+        }
+
+        #[test]
+        fn the_refusal_body_never_crosses_ipc() {
+            let refusal = format!(
+                r#"{{"error":{{"code":"TURN_REFUSED","message":"bearer {SECRET} rejected; upstream said {SECRET_BODY}","details":{{"reason":"bearer {SECRET}"}}}}}}"#
+            );
+            let error = message_outcome(422, &refusal).unwrap_err();
+            assert_eq!(error.code, "HUB_BAD_RESPONSE");
+            let serialized = serde_json::to_string(&error).unwrap();
+            assert!(!serialized.contains(SECRET_BODY), "{serialized}");
+            assert!(!serialized.contains(SECRET), "{serialized}");
+
+            let unavailable =
+                format!(r#"{{"error":{{"code":"{SECRET_BODY}","message":"{SECRET_BODY}"}}}}"#);
+            let error = message_outcome(503, &unavailable).unwrap_err();
+            assert_eq!(error.code, "CONVERSATION_UNAVAILABLE");
+            let serialized = serde_json::to_string(&error).unwrap();
+            assert_eq!(
+                serialized,
+                r#"{"code":"CONVERSATION_UNAVAILABLE","message":"foreman message unavailable: CONVERSATION_UNAVAILABLE"}"#
+            );
+            assert!(!serialized.contains(SECRET_BODY), "{serialized}");
+            assert!(!serialized.contains(SECRET), "{serialized}");
+
+            // A white-listed refusal crosses as its own closed reason, never the body text.
+            let refused = message_outcome(
+                422,
+                r#"{"error":{"code":"TURN_REFUSED","message":"the turn was refused before admission","details":{"reason":"over-bound"}}}"#,
+            )
+            .unwrap();
+            assert_eq!(
+                serde_json::to_string(&refused).unwrap(),
+                r#"{"status":"refused","reason":"over-bound"}"#
+            );
+        }
+
+        #[test]
+        fn read_foreman_conversation_judges_the_snapshot_and_refuses_an_unknown_role_or_a_reversed_sequence()
+        {
+            let snapshot = serde_json::json!({
+                "factoryName": "acme",
+                "entries": [
+                    { "sequence": 1, "occurredAt": "2026-12-05T09:41:00Z", "role": "human", "text": "hello" },
+                    { "sequence": 2, "occurredAt": "2026-12-05T09:41:05.250Z", "role": "foreman", "text": "hi" },
+                    { "sequence": 3, "occurredAt": "2026-12-05T09:41:06+08:00", "role": "turn-failed", "text": "" }
+                ],
+                "turn": { "inFlight": true, "humanSequence": 1 }
+            });
+            let parsed = conversation_result(200, &snapshot.to_string()).unwrap();
+            assert_eq!(serde_json::to_value(&parsed).unwrap(), snapshot);
+
+            // A settled conversation is the same shape with no human sequence.
+            let settled = serde_json::json!({
+                "factoryName": "acme",
+                "entries": [],
+                "turn": { "inFlight": false, "humanSequence": null }
+            });
+            assert!(conversation_result(200, &settled.to_string()).is_ok());
+            // The field is optional: an absent `humanSequence` is no turn to name.
+            let absent = conversation_result(
+                200,
+                r#"{"factoryName":"acme","entries":[],"turn":{"inFlight":false}}"#,
+            )
+            .unwrap();
+            assert_eq!(absent.turn.human_sequence, None);
+
+            for body in [
+                // Unparseable body.
+                "not json",
+                // A role the contract does not name.
+                r#"{"factoryName":"acme","entries":[{"sequence":1,"occurredAt":"2026-12-05T09:41:00Z","role":"wake","text":"s"}],"turn":{"inFlight":false,"humanSequence":null}}"#,
+                // The role in the other case rule the Hub never sends.
+                r#"{"factoryName":"acme","entries":[{"sequence":1,"occurredAt":"2026-12-05T09:41:00Z","role":"turnFailed","text":"s"}],"turn":{"inFlight":false,"humanSequence":null}}"#,
+                // A sequence that repeats, then one that reverses.
+                r#"{"factoryName":"acme","entries":[
+                    {"sequence":2,"occurredAt":"2026-12-05T09:41:00Z","role":"human","text":"s"},
+                    {"sequence":2,"occurredAt":"2026-12-05T09:41:00Z","role":"foreman","text":"s"}
+                ],"turn":{"inFlight":false,"humanSequence":null}}"#,
+                r#"{"factoryName":"acme","entries":[
+                    {"sequence":2,"occurredAt":"2026-12-05T09:41:00Z","role":"human","text":"s"},
+                    {"sequence":1,"occurredAt":"2026-12-05T09:41:00Z","role":"foreman","text":"s"}
+                ],"turn":{"inFlight":false,"humanSequence":null}}"#,
+                // Empty factory name.
+                r#"{"factoryName":"","entries":[],"turn":{"inFlight":false,"humanSequence":null}}"#,
+                // A fifth entry field, a fourth turn field, a fourth top-level field.
+                r#"{"factoryName":"acme","entries":[{"sequence":1,"occurredAt":"2026-12-05T09:41:00Z","role":"human","text":"s","extra":1}],"turn":{"inFlight":false,"humanSequence":null}}"#,
+                r#"{"factoryName":"acme","entries":[],"turn":{"inFlight":false,"humanSequence":null,"extra":1}}"#,
+                r#"{"factoryName":"acme","entries":[],"turn":{"inFlight":false,"humanSequence":null},"extra":1}"#,
+                // Missing required fields.
+                r#"{"factoryName":"acme","entries":[],"turn":{"humanSequence":null}}"#,
+                r#"{"factoryName":"acme","entries":[]}"#,
+                // A timestamp outside the Hub's offset shape, then a leap second `Date.parse` rejects.
+                r#"{"factoryName":"acme","entries":[{"sequence":1,"occurredAt":"2026-12-05T09:41:00","role":"human","text":"s"}],"turn":{"inFlight":false,"humanSequence":null}}"#,
+                r#"{"factoryName":"acme","entries":[{"sequence":1,"occurredAt":"2026-12-05t09:41:00Z","role":"human","text":"s"}],"turn":{"inFlight":false,"humanSequence":null}}"#,
+                r#"{"factoryName":"acme","entries":[{"sequence":1,"occurredAt":"2026-12-05T09:41:60Z","role":"human","text":"s"}],"turn":{"inFlight":false,"humanSequence":null}}"#,
+                // A shape-valid string that names no real instant.
+                r#"{"factoryName":"acme","entries":[{"sequence":1,"occurredAt":"2026-02-30T09:41:00.000Z","role":"human","text":"s"}],"turn":{"inFlight":false,"humanSequence":null}}"#,
+            ] {
+                let error = conversation_result(200, body).unwrap_err();
+                assert_eq!(error.code, "HUB_BAD_RESPONSE", "{body}");
+            }
+
+            // Every non-2xx is one fixed refusal that interpolates nothing.
+            let refusal = format!(
+                r#"{{"error":{{"code":"CONVERSATION_UNAVAILABLE","message":"bearer {SECRET} rejected; upstream said {SECRET_BODY}"}}}}"#
+            );
+            for (status, body) in [
+                (401, refusal.as_str()),
+                (503, r#"{"error":{"code":"CONVERSATION_UNAVAILABLE","message":"the conversation could not be projected"}}"#),
+                (500, "not json"),
+            ] {
+                let error = conversation_result(status, body).unwrap_err();
+                assert_eq!(error.code, "CONVERSATION_UNAVAILABLE", "{status}");
+                assert_eq!(
+                    error.message, "foreman conversation unavailable: CONVERSATION_UNAVAILABLE",
+                    "{status}"
+                );
+                let serialized = serde_json::to_string(&error).unwrap();
+                assert!(!serialized.contains(SECRET_BODY), "{serialized}");
+                assert!(!serialized.contains(SECRET), "{serialized}");
+            }
+        }
+    }
 }

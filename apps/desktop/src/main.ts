@@ -11,6 +11,24 @@ import {
   type TimelineOutcome,
 } from "./status.ts";
 import { timelineModel, timelineView, type TimelineTextPart, type TimelineView } from "./timeline.ts";
+import fixtureJson from "../design/foreman-conversation.fixture.json" with { type: "json" };
+import type { ConversationFixture } from "../design/fixture.ts";
+import {
+  applyHistoryPlacement,
+  conversationModel,
+  conversationView,
+  createConversationFlow,
+  draftTurnId,
+  enterSends,
+  installOwnerScrollAcknowledgement,
+  newReplyVisible,
+  planHistoryPaint,
+  restoreDraftInto,
+  type ConversationModel,
+  type ConversationTextPart,
+  type ConversationView,
+  type HistoryNode,
+} from "./conversation.ts";
 import {
   canRetry,
   createSigninCard,
@@ -36,6 +54,20 @@ const timelineHeading = document.querySelector<HTMLElement>("#foreman-timeline-h
 const timelineStatusLine = document.querySelector<HTMLElement>("#foreman-timeline-status")!;
 const timelineRecords = document.querySelector<HTMLOListElement>("#foreman-timeline-records")!;
 const timelineAdditions = document.querySelector<HTMLElement>("#foreman-timeline-additions")!;
+const conversationLauncher = document.querySelector<HTMLButtonElement>("#foreman-conversation")!;
+const conversationPanel = document.querySelector<HTMLElement>("#conversation")!;
+const conversationHeading = document.querySelector<HTMLElement>("#conversation-heading")!;
+const conversationClose = document.querySelector<HTMLButtonElement>("#conversation-close")!;
+const conversationStatusLine = document.querySelector<HTMLElement>("#conversation-status")!;
+const conversationRetry = document.querySelector<HTMLButtonElement>("#conversation-retry")!;
+const conversationHistory = document.querySelector<HTMLElement>("#conversation-history")!;
+const conversationMessages = document.querySelector<HTMLOListElement>("#conversation-messages")!;
+const conversationAdditions = document.querySelector<HTMLElement>("#conversation-additions")!;
+const conversationNewReply = document.querySelector<HTMLButtonElement>("#conversation-new-reply")!;
+const conversationForm = document.querySelector<HTMLFormElement>("#conversation-form")!;
+const conversationInput = document.querySelector<HTMLTextAreaElement>("#conversation-input")!;
+const conversationSend = document.querySelector<HTMLButtonElement>("#conversation-send")!;
+const conversationFixture = fixtureJson as unknown as ConversationFixture;
 
 let rows: ProbeRow[] = [];
 
@@ -167,6 +199,250 @@ signinCancelButton.addEventListener("click", () => {
   void card.cancel().then(showActionError);
 });
 
+/** A heading, status or announcement part: controlled English carries its own language tag. */
+function conversationPartNode(part: ConversationTextPart): Node {
+  if (part.lang === undefined) return document.createTextNode(part.text);
+  const span = document.createElement("span");
+  span.lang = part.lang;
+  span.textContent = part.text;
+  return span;
+}
+
+function conversationUnit(name: string): HTMLElement {
+  const template = document.querySelector<HTMLTemplateElement>(`template[data-unit="${name}"]`);
+  const node = template?.content.firstElementChild;
+  if (node === null || node === undefined) throw new Error(`missing conversation template ${name}`);
+  return node.cloneNode(true) as HTMLElement;
+}
+
+/** Every text lands through `textContent`: archive and provider text is never parsed as markup. */
+function conversationNode(node: HistoryNode): Node {
+  switch (node.kind) {
+    case "date-separator": {
+      const li = conversationUnit("date-separator");
+      li.textContent = node.text;
+      return li;
+    }
+    case "time": {
+      const li = conversationUnit("time-separator");
+      const time = li.querySelector("time");
+      if (time !== null) {
+        time.dateTime = node.datetime;
+        time.lang = node.lang;
+        time.setAttribute("aria-label", node.accessible);
+        time.textContent = node.visible;
+      }
+      return li;
+    }
+    case "turn-failed": {
+      // The controlled outcome is a Foreman bubble; no fabricated reply follows it.
+      const li = conversationUnit("group-foreman");
+      const bubble = li.querySelector(".bubble");
+      if (bubble !== null) bubble.textContent = node.text;
+      return li;
+    }
+    case "group": {
+      const li = conversationUnit(`group-${node.from}`);
+      let bubbles = 0;
+      for (const item of node.items) {
+        if (item.kind === "bubble") {
+          if (bubbles === 0) {
+            const bubble = li.querySelector(".bubble");
+            if (bubble !== null) bubble.textContent = item.text;
+          } else {
+            const bubble = document.createElement("div");
+            bubble.className = "bubble";
+            bubble.textContent = item.text;
+            li.append(bubble);
+          }
+          bubbles += 1;
+        } else {
+          const marker = document.createElement("span");
+          marker.className = "send-state";
+          marker.lang = "en";
+          marker.textContent = item.text;
+          li.append(marker);
+        }
+      }
+      return li;
+    }
+  }
+}
+
+let conversationState: ConversationModel | null = null;
+let conversationPaint = "";
+/** The history the panel currently shows; the next paint decides from it and the live bottom. */
+let paintedHistory: Pick<ConversationView, "hasLoaded" | "entries"> = {
+  hasLoaded: false,
+  entries: [],
+};
+/** The arrival keys already announced; a repaint must not announce them again. */
+let announcedReply: string | null = null;
+/** The turn whose restored draft already took focus, so later repaints leave focus alone. */
+let restoredDraftTurn: string | null = null;
+
+function arrivalKey(model: ConversationModel): string | null {
+  if (model.announcement === null) return null;
+  return model.announcement.map((part) => part.key).join("\u0000");
+}
+
+function atBottom(): boolean {
+  return conversationHistory.scrollHeight - conversationHistory.scrollTop - conversationHistory.clientHeight <= 4;
+}
+
+function paintNewReply(): void {
+  // The affordance follows the durable unseen list; a hidden panel has no bottom to report.
+  conversationNewReply.hidden =
+    conversationPanel.hidden || !newReplyVisible(conversationFlow.state());
+}
+
+function renderConversation(view: ConversationView): void {
+  // A retained draft is back only when it lands in an empty composer. That write happens before
+  // any cached-model return, and only after it does the painter record the draft applied.
+  const restored = restoreDraftInto(
+    view,
+    conversationInput,
+    restoredDraftTurn,
+    conversationPanel.hidden,
+  );
+  if (restored) {
+    restoredDraftTurn = view.restoredDraft?.turnId ?? null;
+    conversationFlow.applied();
+  } else if (view.restoredDraft === null) {
+    restoredDraftTurn = null;
+  }
+  const shown = restored ? conversationView(view, { type: "draft-applied" }) : view;
+  const model = conversationModel(shown, conversationFixture);
+  conversationState = model;
+  const paint = JSON.stringify(model);
+  const visible = !conversationPanel.hidden;
+  const plan = planHistoryPaint(paintedHistory, view, atBottom(), visible);
+  // The restore may have enabled the send button while the model stays cached.
+  conversationSend.disabled =
+    model.controls.sendDisabled || conversationInput.value.trim().length === 0;
+  if (paint === conversationPaint) {
+    // A skipped repaint still spends the first placement the owner can actually see.
+    applyHistoryPlacement(conversationHistory, plan.placement);
+    paintedHistory = plan.painted;
+    paintNewReply();
+    return;
+  }
+  conversationPaint = paint;
+  conversationHeading.replaceChildren(...model.heading.map(conversationPartNode));
+  conversationStatusLine.textContent = model.status?.text ?? "";
+  conversationStatusLine.classList.toggle("attention", model.attention);
+  conversationRetry.hidden = !model.controls.retryVisible;
+  conversationRetry.disabled = model.controls.retryDisabled;
+  conversationHistory.setAttribute("aria-busy", model.historyBusy ? "true" : "false");
+  conversationInput.readOnly = !model.controls.composerEditable;
+  const nodes = model.nodes.map(conversationNode);
+  if (model.state === "thinking") {
+    const thinking = conversationUnit("thinking");
+    const text = thinking.querySelector<HTMLElement>(".thinking-text");
+    if (text !== null) {
+      text.lang = "en";
+      text.textContent = model.status?.text ?? "";
+    }
+    nodes.push(thinking);
+  }
+  // A visible bottom-follow keeps the latest reply in view and spends only this read's arrivals.
+  const followed =
+    visible && plan.placement === "newest" && paintedHistory.hasLoaded && view.arrived.length > 0;
+  // The owner's viewport intent is read before the replacement can clamp or grow the history.
+  ownerScroll.invalidate();
+  conversationMessages.replaceChildren(...nodes);
+  applyHistoryPlacement(conversationHistory, plan.placement);
+  paintedHistory = plan.painted;
+  if (followed) conversationFlow.followed();
+  const key = arrivalKey(model);
+  if (key !== null && key !== announcedReply) {
+    conversationAdditions.replaceChildren(...(model.announcement ?? []).map(conversationPartNode));
+    announcedReply = key;
+  }
+  paintNewReply();
+}
+
+const conversationFlow = createConversationFlow({
+  invoke: (command, args) => invoke(command, args),
+  publish: renderConversation,
+});
+
+function closeConversation(): void {
+  if (conversationPanel.hidden) return;
+  conversationPanel.hidden = true;
+  conversationLauncher.hidden = false;
+  conversationLauncher.focus();
+  conversationFlow.close();
+}
+
+function sendDraft(): void {
+  // Send follows the state row, and a whitespace-only draft is no send at all.
+  if (conversationState === null || conversationState.controls.sendDisabled) return;
+  if (conversationInput.readOnly) return;
+  const text = conversationInput.value;
+  if (text.trim().length === 0) return;
+  conversationInput.value = "";
+  conversationInput.focus();
+  void conversationFlow.send(text, draftTurnId(conversationFlow.state(), text, () => crypto.randomUUID()));
+}
+
+conversationLauncher.addEventListener("click", () => {
+  conversationLauncher.hidden = true;
+  conversationPanel.hidden = false;
+  conversationPanel.focus();
+  void conversationFlow.open();
+});
+
+conversationClose.addEventListener("click", closeConversation);
+
+document.addEventListener("keydown", (event) => {
+  if (event.key === "Escape" && !conversationPanel.hidden) closeConversation();
+});
+
+conversationForm.addEventListener("submit", (event) => {
+  event.preventDefault();
+  sendDraft();
+});
+
+conversationInput.addEventListener("keydown", (event) => {
+  // Enter sends; Shift+Enter keeps its newline and a composition-confirming Enter stays put.
+  if (!enterSends(event)) return;
+  event.preventDefault();
+  sendDraft();
+});
+
+conversationInput.addEventListener("input", () => {
+  conversationSend.disabled =
+    (conversationState?.controls.sendDisabled ?? true) || conversationInput.value.trim().length === 0;
+  // Emptying the composer is how a retained draft becomes recoverable without overwriting text.
+  if (conversationInput.value.trim().length === 0) conversationFlow.restore();
+  else conversationFlow.edited();
+});
+
+conversationRetry.addEventListener("click", () => {
+  void conversationFlow.retry();
+});
+
+conversationNewReply.addEventListener("click", () => {
+  // The press itself acknowledges the arrivals; this scroll is the owner's own move.
+  conversationHistory.scrollTop = conversationHistory.scrollHeight;
+  conversationFlow.seen();
+  const groups = conversationMessages.querySelectorAll<HTMLElement>('[data-unit="group-foreman"]');
+  const last = groups[groups.length - 1];
+  if (last !== undefined) {
+    last.tabIndex = -1;
+    last.focus();
+  }
+});
+
+const ownerScroll = installOwnerScrollAcknowledgement({
+  surface: conversationHistory,
+  keySurface: conversationPanel,
+  panelOpen: () => !conversationPanel.hidden,
+  atBottom,
+  acknowledge: () => conversationFlow.seen(),
+});
+
 const flow = createRefreshFlow({
   invoke: (command, args) => invoke(command, args),
   openChannel: (onFrame) =>
@@ -198,6 +474,7 @@ const flow = createRefreshFlow({
 });
 
 onLeave(window, () => void flow.dispose());
+onLeave(window, () => conversationFlow.dispose());
 
 refreshButton.addEventListener("click", () => {
   refreshButton.disabled = true;

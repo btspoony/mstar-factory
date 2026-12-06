@@ -306,6 +306,19 @@ describe("timelineModel", () => {
     expect(parts.map((part) => part.text).join("")).toBe(summary);
   });
 
+  it("wraps a human row in the human frame with the quoted text untagged", () => {
+    const summary = 'you wrote: "first line\nsecond line"';
+    const model = timelineModel(shown([record(1, "human", summary)]), UTC);
+    const parts = model.rows[0]!.parts;
+    expect(parts).toEqual([
+      { text: 'you wrote: "', presentation: "text", lang: "en" },
+      { text: "first line\nsecond line", presentation: "text" },
+      { text: '"', presentation: "text", lang: "en" },
+    ]);
+    // Presentational only: the parts rejoin to the stored summary byte for byte.
+    expect(parts.map((part) => part.text).join("")).toBe(summary);
+  });
+
   it("announces an appended row as its localized time and the row's tagged parts", () => {
     const first = record(1, "event", "cell.ready → episode opened");
     const added = record(2, "reply", 'foreman reply: "on it"');

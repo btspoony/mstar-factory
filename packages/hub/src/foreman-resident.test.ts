@@ -273,6 +273,27 @@ describe("resident episode", () => {
     await idle(episode);
   });
 
+  it("answers duplicate for a claimed turnId while that turn is still in flight", async () => {
+    const db = open(await newDir());
+    const held = deferred<PromptOutcome>();
+    const session = fakeSession(() => held.promise);
+    const { episode } = resident(db, { session });
+
+    expect(await episode.submit({ turnId: "turn-1", text: "first" })).toMatchObject({ status: "admitted" });
+    // The prompt is held: the replay finds the claim, never the busy marker.
+    expect(await episode.submit({ turnId: "turn-1", text: "first" })).toEqual({
+      status: "duplicate",
+      turnId: "turn-1",
+      humanSequence: rows(db, "human")[0]?.sequence,
+    });
+    expect(rows(db, "human")).toHaveLength(1);
+    expect(session.prompts).toHaveLength(1);
+
+    held.resolve(turned("done"));
+    await idle(episode);
+    expect(session.prompts).toHaveLength(1);
+  });
+
   it("an over-bound candidate is refused before claim with no row", async () => {
     const db = open(await newDir());
     const { episode, openCalls } = resident(db);
@@ -568,6 +589,40 @@ describe("resident episode", () => {
     expect(rows(db, "human")).toHaveLength(1);
   });
 
+  it("joins a same turnId replay while its admission waits for the lease", async () => {
+    const db = open(await newDir());
+    const lease = createChildLease();
+    const blocker = await lease.acquire();
+    if (blocker === null) throw new Error("expected a hold");
+    const session = fakeSession();
+    const { episode } = resident(db, { lease, session });
+
+    const first = episode.submit({ turnId: "turn-1", text: "hello" });
+    // The episode is open and the lease is held elsewhere: the admission has claimed nothing yet.
+    expect(rows(db, "human")).toHaveLength(0);
+    // The reconnected owner resends the same draft and id: it joins the outstanding admission.
+    const replay = episode.submit({ turnId: "turn-1", text: "hello" });
+    expect(await Promise.race([replay, Promise.resolve("pending")])).toBe("pending");
+
+    blocker.release("gone");
+    const admitted = await first;
+    expect(admitted).toEqual({ status: "admitted", turnId: "turn-1", humanSequence: 1 });
+    expect(await replay).toEqual(admitted);
+    await idle(episode);
+
+    expect(rows(db, "human")).toHaveLength(1);
+    expect(session.prompts).toHaveLength(1);
+    // The pending entry is gone: the stored claim answers the replay and a new id is admitted.
+    expect(await episode.submit({ turnId: "turn-1", text: "hello" })).toEqual({
+      status: "duplicate",
+      turnId: "turn-1",
+      humanSequence: rows(db, "human")[0]?.sequence,
+    });
+    expect(await episode.submit({ turnId: "turn-2", text: "next" })).toMatchObject({ status: "admitted" });
+    await idle(episode);
+    expect(session.prompts).toHaveLength(2);
+  });
+
   it("a lease wait that ends latched reports an unproven outcome, never a reclaim", async () => {
     const db = open(await newDir());
     const lease = createChildLease();
@@ -587,6 +642,34 @@ describe("resident episode", () => {
     expect(rows(db, "human")).toHaveLength(0);
     expect(episodeTransitions(db)).toEqual(["opened", "sealed"]);
     expect(rows(db, "outcome").map((row) => row.text)).toEqual([OUTCOME_UNSUCCESSFUL]);
+  });
+
+  it("answers admitted while the first open is still pending, with the claim durable", async () => {
+    const db = open(await newDir());
+    const opened = deferred<SdkOpenOutcome>();
+    const { episode } = resident(db, { open: () => opened.promise });
+
+    expect(await episode.submit({ turnId: "turn-1", text: "hello" })).toMatchObject({
+      status: "admitted",
+      turnId: "turn-1",
+      humanSequence: 1,
+    });
+    // The open has not settled: the response carries the durable claim and the in-flight marker.
+    expect(episode.state()).toEqual({ inFlight: true, humanSequence: 1 });
+    expect(rows(db, "human")).toHaveLength(1);
+    expect(rows(db, "reply")).toHaveLength(0);
+    expect(episodeTransitions(db)).toEqual(["opened"]);
+
+    opened.resolve({ ok: false, code: "LAUNCH_FAILED", reclaim: { pgid: null, treeState: null } });
+    for (let step = 0; step < 200 && episode.isOpen(); step += 1) await Promise.resolve();
+
+    // The post-claim failure still owes one controlled outcome and its seal.
+    expect(episode.state()).toEqual({ inFlight: false, humanSequence: 1 });
+    expect(rows(db, "outcome").map((row) => row.text)).toEqual([
+      OUTCOME_TURN_ABORTED,
+      OUTCOME_ROTATED["turn-failed"],
+    ]);
+    expect(episodeTransitions(db)).toEqual(["opened", "sealed", "reclaimed"]);
   });
 
   it("an open that failed after the claim settles the turn and its drain", async () => {
