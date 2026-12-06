@@ -1775,6 +1775,7 @@ describe("hub episode wiring", () => {
       const alarms = read.body["alarms"] as readonly Record<string, unknown>[];
       expect(alarms.map((entry) => entry["alarmId"])).toEqual([alarm.alarmId]);
       expect(alarms[0]?.["factoryId"]).toBe(id);
+      expect(alarms[0]?.["summary"]).toBe("[summary withheld: sensitive detail]");
       for (const leaked of [secret, "alice", "notes.txt", "password=short", "short"]) {
         expect(JSON.stringify(alarms)).not.toContain(leaked);
       }
