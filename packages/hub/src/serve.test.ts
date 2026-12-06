@@ -15,6 +15,7 @@ import {
 import { createServer, type Server } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   ALARM_MESSAGES,
@@ -1831,6 +1832,56 @@ describe("hub episode wiring", () => {
     } finally {
       await stop(hub.server, hub.db);
       notepad?.close();
+    }
+  }, 30_000);
+
+  it("reads and acknowledges an alarm a registered-factory CLI wrote", async () => {
+    const handedOver = await managedRuntime();
+    const state = stateDir();
+    vi.spyOn(console, "log").mockImplementation(() => undefined);
+    const hub = await startListener(
+      { dir: state },
+      0,
+      trackingSeams({ runtime: handedOver, createSignin: () => stubSignin(), operatorId: "operator-a" }),
+    );
+    try {
+      const created = await callHub(hub, "POST", "/factories", { name: "cli factory" });
+      expect(created.status).toBe(201);
+      const id = created.body["id"] as string;
+
+      // The operator CLI selects a registry id and expresses an opaque request id as a quoted value.
+      const cli = fileURLToPath(new URL("../../node/src/cli/factory-tools.ts", import.meta.url));
+      const run = spawnSync(
+        process.execPath,
+        [
+          cli,
+          "--state-dir",
+          state,
+          "--factory-id",
+          id,
+          "--request-id",
+          "--review-42",
+          "--reason-code",
+          "REVIEW_REQUIRED",
+        ],
+        { encoding: "utf8" },
+      );
+      expect(run.status).toBe(0);
+      const receipt = JSON.parse(run.stdout) as Record<string, unknown>;
+      expect(receipt).toMatchObject({ status: "escalated", requestId: "--review-42", factoryId: id });
+
+      const read = await callHub(hub, "GET", `/factories/${id}/alarms`);
+      expect(read.status).toBe(200);
+      const alarms = read.body["alarms"] as readonly Record<string, unknown>[];
+      expect(alarms).toHaveLength(1);
+      expect(alarms[0]).toMatchObject({ reasonCode: "REVIEW_REQUIRED", state: "open" });
+      const alarmId = String(alarms[0]?.["alarmId"]);
+
+      const ack = await callHub(hub, "POST", `/factories/${id}/alarms/${alarmId}/acknowledge`, {});
+      expect(ack.status).toBe(200);
+      expect(ack.body["alarm"]).toMatchObject({ state: "acknowledged", acknowledgedBy: "operator-a" });
+    } finally {
+      await stop(hub.server, hub.db);
     }
   }, 30_000);
 

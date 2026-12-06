@@ -1,4 +1,7 @@
-import type { Factory, FactoryId, FactoryRunState } from "../domain/index.ts";
+import { realpathSync } from "node:fs";
+import { isAbsolute, join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { err, ok, type Factory, type FactoryId, type FactoryRunState, type Result } from "../domain/index.ts";
 import type { LeaseDb } from "./lease.ts";
 
 /** Shared by the table's own DDL and the pre-`seq` upgrade, so the two shapes cannot drift. */
@@ -83,4 +86,38 @@ export function writeFactory(db: LeaseDb, factory: Factory): void {
          run_state = excluded.run_state`,
     )
     .run(factory.id, factory.name, factory.charterPath, factory.runState);
+}
+
+// shortcut: mirrors the lease DB filename because this plan must not edit `lease.ts`; move the
+// constant there when that constraint lifts.
+const HUB_STATE_DB = "hub-state.sqlite";
+
+/**
+ * Read-only registry membership for an adapter with no Hub DB write authority (the CLI). A missing
+ * database or table proves no registration; any other read failure gives the same answer, because
+ * an unreadable registry cannot prove the factory exists.
+ */
+export function isRegisteredFactory(stateDir: string, factoryId: string): Result<boolean> {
+  if (typeof stateDir !== "string" || stateDir === "" || !isAbsolute(stateDir)) {
+    return err("FACTORY_ROOT_UNSAFE", "The Hub state directory must be an absolute path");
+  }
+  let canonical: string;
+  try {
+    canonical = realpathSync(stateDir);
+  } catch {
+    return err("FACTORY_ROOT_UNSAFE", "The Hub state directory does not resolve");
+  }
+  let db: DatabaseSync;
+  try {
+    db = new DatabaseSync(join(canonical, HUB_STATE_DB), { readOnly: true, timeout: 5_000 });
+  } catch {
+    return ok(false);
+  }
+  try {
+    return ok(db.prepare("SELECT 1 FROM factories WHERE factory_id = ?").get(factoryId) !== undefined);
+  } catch {
+    return ok(false);
+  } finally {
+    db.close();
+  }
 }

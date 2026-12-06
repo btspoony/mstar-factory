@@ -33,7 +33,9 @@ export {
 export {
   escalateToHuman,
   escalationInput,
+  failedEscalation,
   reconcilePendingEscalations,
+  refusedEscalation,
   ESCALATE_OPERATION,
   type EscalationInput,
   type EscalationResult,

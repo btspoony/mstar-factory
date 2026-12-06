@@ -33,7 +33,13 @@ export type EscalationStatus =
 export interface EscalationResult {
   readonly operation: typeof ESCALATE_OPERATION;
   readonly status: EscalationStatus;
-  readonly code: "INTENT_IDEMPOTENCY_CONFLICT" | "PENDING_TOOL_CALL" | null;
+  readonly code:
+    | "INTENT_IDEMPOTENCY_CONFLICT"
+    | "PENDING_TOOL_CALL"
+    | "FACTORY_NOT_REGISTERED"
+    | "FACTORY_ROOT_UNSAFE"
+    | "FACTORY_NOTEPAD_UNAVAILABLE"
+    | null;
   readonly factoryId: FactoryId;
   readonly requestId: string;
   readonly intentId: string | null;
@@ -135,8 +141,9 @@ function failed(
   factoryId: FactoryId,
   requestId: string,
   intentId: string | null,
+  code: EscalationResult["code"] = null,
 ): EscalationResult {
-  return envelope(factoryId, "failed", requestId, null, intentId, null, COPY.failed);
+  return envelope(factoryId, "failed", requestId, code, intentId, null, COPY.failed);
 }
 
 function reconciliation(
@@ -400,6 +407,28 @@ export function escalateToHuman(
   } catch {
     return failed(factoryId, input.requestId, null);
   }
+}
+
+/**
+ * The controlled receipt for an adapter that must refuse before the core runs. `args` is the raw
+ * invocation, so an invalid request id is reported as `""` and never echoed. `factoryId` is the
+ * operator-selected id: nothing was opened or created for it.
+ */
+export function refusedEscalation(
+  factoryId: string,
+  args: unknown,
+  code: EscalationResult["code"] = null,
+): EscalationResult {
+  return refused(factoryId as FactoryId, rawRequestId(args), code, COPY.refused);
+}
+
+/** The controlled receipt for an adapter whose effect could not be confirmed before the core ran. */
+export function failedEscalation(
+  factoryId: string,
+  args: unknown,
+  code: EscalationResult["code"] = null,
+): EscalationResult {
+  return failed(factoryId as FactoryId, rawRequestId(args), null, code);
 }
 
 function escalationRequestId(intent: IntentRecord): string | null {

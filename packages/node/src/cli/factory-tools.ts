@@ -2,8 +2,15 @@
 import { realpathSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { openFactoryNotepad } from "../workspace/factory-notepad.ts";
+import { isRegisteredFactory } from "../workspace/factory-registry.ts";
 import { resolveFactoryRuntimeContext } from "../workspace/factory-runtime-context.ts";
-import { escalateToHuman, escalationInput, type EscalationResult } from "../workspace/factory-tools.ts";
+import {
+  escalateToHuman,
+  escalationInput,
+  failedEscalation,
+  refusedEscalation,
+  type EscalationResult,
+} from "../workspace/factory-tools.ts";
 
 export type Output = (text: string) => void;
 
@@ -15,18 +22,23 @@ const FLAGS = ["--state-dir", "--factory-id", "--request-id", "--reason-code"] a
 
 type Parsed = ReadonlyMap<(typeof FLAGS)[number], string>;
 
-/** Every flag is required exactly once and carries a value; positionals are refused. */
+/**
+ * Every flag is required exactly once and carries a value; positionals are refused. `--name=value`
+ * and `--name value` both work, and the separate value may begin with `--`, so an opaque id such as
+ * `--review-42` is representable.
+ */
 function parse(argv: readonly string[]): Parsed | undefined {
   const flags = new Map<(typeof FLAGS)[number], string>();
   for (let index = 0; index < argv.length; index += 1) {
     const arg = argv[index];
     if (arg === undefined) continue;
-    const name = FLAGS.find((flag) => flag === arg);
+    const separator = arg.indexOf("=");
+    const name = FLAGS.find((flag) => flag === (separator === -1 ? arg : arg.slice(0, separator)));
     if (name === undefined || flags.has(name)) return undefined;
-    const value = argv[index + 1];
-    if (value === undefined || value.startsWith("--")) return undefined;
+    const value = separator === -1 ? argv[index + 1] : arg.slice(separator + 1);
+    if (value === undefined) return undefined;
     flags.set(name, value);
-    index += 1;
+    if (separator === -1) index += 1;
   }
   return flags.size === FLAGS.length ? flags : undefined;
 }
@@ -36,9 +48,15 @@ function usage(out: Output): number {
   return 2;
 }
 
+function emit(out: Output, result: EscalationResult): number {
+  out(`${JSON.stringify(result)}\n`);
+  return result.status === "escalated" || result.status === "duplicate" ? 0 : 1;
+}
+
 /**
- * `factory-tools` — one JSON object on stdout: exit 0 when the escalation is recorded or was already
- * recorded, 1 for every refusal/reconciliation/failure, 2 for a usage error (nothing is opened).
+ * `factory-tools` — one JSON receipt on stdout: exit 0 when the escalation is recorded or was
+ * already recorded, 1 for every refusal/reconciliation/failure, 2 only for help and malformed flag
+ * syntax. A complete operation invocation never falls back to usage text.
  */
 export function cli(argv: readonly string[], out: Output): number {
   if (argv.length === 1 && argv[0] === "--help") {
@@ -54,34 +72,29 @@ export function cli(argv: readonly string[], out: Output): number {
   if (stateDir === undefined || factoryId === undefined || requestId === undefined || reasonCode === undefined) {
     return usage(out);
   }
+  const args = { requestId, reasonCode };
 
-  // The core's own closed-input rule runs before any directory or notepad access, so a bad value
-  // leaves a fresh state directory untouched.
-  const input = escalationInput({ requestId, reasonCode });
-  if (input === null) return usage(out);
+  // The core's own closed-input rule runs before any directory, registry, or notepad access.
+  const input = escalationInput(args);
+  if (input === null) return emit(out, refusedEscalation(factoryId, args));
+
+  // Registry identity is the only authority for a factory: the CLI selects one, never creates one.
+  const registered = isRegisteredFactory(stateDir, factoryId);
+  if (!registered.ok) return emit(out, refusedEscalation(factoryId, input, "FACTORY_ROOT_UNSAFE"));
+  if (!registered.value) {
+    return emit(out, refusedEscalation(factoryId, input, "FACTORY_NOT_REGISTERED"));
+  }
 
   // The canonical resolver is the only factory-root authority; there is no directory argument.
   const resolved = resolveFactoryRuntimeContext({ stateDir, factoryId });
-  if (!resolved.ok) {
-    out(`${JSON.stringify({ error: resolved.error })}\n`);
-    return 1;
-  }
+  if (!resolved.ok) return emit(out, refusedEscalation(factoryId, input, "FACTORY_ROOT_UNSAFE"));
   const context = resolved.value;
 
   let owner;
   try {
     owner = openFactoryNotepad(context);
   } catch {
-    out(
-      `${JSON.stringify({
-        error: {
-          code: "FACTORY_NOTEPAD_UNAVAILABLE",
-          message: "The factory notepad could not be opened",
-          details: {},
-        },
-      })}\n`,
-    );
-    return 1;
+    return emit(out, failedEscalation(factoryId, input, "FACTORY_NOTEPAD_UNAVAILABLE"));
   }
 
   let result: EscalationResult;
@@ -90,8 +103,7 @@ export function cli(argv: readonly string[], out: Output): number {
   } finally {
     owner.close();
   }
-  out(`${JSON.stringify(result)}\n`);
-  return result.status === "escalated" || result.status === "duplicate" ? 0 : 1;
+  return emit(out, result);
 }
 
 /** `argv[1]` keeps the invoked path while the module resolves to its real path. */
