@@ -17,6 +17,7 @@ import {
   historyPlacement,
   installOwnerScrollAcknowledgement,
   OWNER_INTENT_WINDOW_MS,
+  planHistoryPaint,
   POLL_INTERVAL_MS,
   restoredDraftText,
   sendingNode,
@@ -89,6 +90,8 @@ const read = (value: ConversationSnapshot, generation = 0): ConversationEvent =>
 const readFailed: ConversationEvent = { type: "read", generation: 0, outcome: { ok: false } };
 const opened: ConversationEvent = { type: "opened" };
 const edited: ConversationEvent = { type: "draft-edited" };
+const appliedDraft: ConversationEvent = { type: "draft-applied" };
+const followed: ConversationEvent = { type: "followed" };
 const started = (turnId = TURN, text = "hello"): ConversationEvent => ({
   type: "send-started",
   turnId,
@@ -125,6 +128,7 @@ const PROBES: Readonly<Record<string, readonly ConversationEvent[]>> = {
     read(snapshot()),
     started(),
     settled({ status: "refused", reason: "over-bound" }),
+    appliedDraft,
   ],
   "failure after admission": [
     read(snapshot([human(3), turnFailed(4)], { inFlight: false, humanSequence: 3 })),
@@ -264,16 +268,20 @@ describe("conversationView", () => {
     expect(conversationState(view)).toBe("idle");
   });
 
-  it("a refused send restores the exact draft and the same turnId", () => {
+  it("a refused send retains the exact draft until the painter restores it", () => {
     const text = "  keep this\n";
     const view = drive([
       read(snapshot()),
       started(TURN, text),
       settled({ status: "refused", reason: "unmeasurable" }),
     ]);
-    expect(view.restoredDraft).toEqual({ text, turnId: TURN });
+    expect(view.restoredDraft).toEqual({ text, turnId: TURN, applied: false });
     expect(view.candidate).toBeNull();
-    expect(conversationState(view)).toBe("failure before admission");
+    // Nothing claims the draft is back until it is actually in the composer.
+    expect(conversationState(view)).toBe("empty");
+    const applied = conversationView(view, appliedDraft);
+    expect(applied.restoredDraft).toEqual({ text, turnId: TURN, applied: true });
+    expect(conversationState(applied)).toBe("failure before admission");
   });
 
   it("whitespace-only text never starts a send", () => {
@@ -316,16 +324,36 @@ describe("conversationView", () => {
     expect(conversationState(view)).toBe("reconnect");
   });
 
-  it("a draft edit clears the restored draft and the stale outcome copy", () => {
+  it("a draft edit clears an applied draft and its stale outcome copy", () => {
     const refused = drive([
       read(snapshot()),
       started(),
       settled({ status: "refused", reason: "latched" }),
+      appliedDraft,
     ]);
     const view = conversationView(refused, edited);
     expect(view.restoredDraft).toBeNull();
     expect(view.lastOutcome).toBeNull();
     expect(conversationState(view)).toBe("empty");
+  });
+
+  it("a retained draft survives newer text and is recovered only when the composer empties", () => {
+    const refused = drive([
+      read(snapshot()),
+      started(TURN, "hello"),
+      settled({ status: "refused", reason: "over-bound" }),
+      edited,
+    ]);
+    // The owner typed a newer draft: the candidate is kept, but nothing claims a restoration.
+    expect(refused.restoredDraft).toEqual({ text: "hello", turnId: TURN, applied: false });
+    expect(conversationState(refused)).toBe("empty");
+    expect(restoredDraftText(refused, "follow-up")).toBeNull();
+    expect(restoredDraftText(refused, "")).toBe("hello");
+    // Only an applied, unedited restoration may reuse the refused submission id.
+    expect(draftTurnId(refused, "hello", () => "minted")).toBe("minted");
+    const applied = conversationView(refused, appliedDraft);
+    expect(draftTurnId(applied, "hello", () => "minted")).toBe(TURN);
+    expect(conversationState(applied)).toBe("failure before admission");
   });
 
   it("identical earlier text never clears a pending candidate", () => {
@@ -347,8 +375,8 @@ describe("conversationView", () => {
       settled({ status: "refused", reason: "over-bound" }),
     ]);
     expect(view.candidate).toBeNull();
-    expect(view.restoredDraft).toEqual({ text, turnId: TURN });
-    expect(conversationState(view)).toBe("failure before admission");
+    expect(view.restoredDraft).toEqual({ text, turnId: TURN, applied: false });
+    expect(conversationState(view)).toBe("idle");
   });
 
   it("identical earlier text never swallows a busy answer", () => {
@@ -359,7 +387,7 @@ describe("conversationView", () => {
       settled({ status: "busy" }),
     ]);
     expect(view.candidate).toBeNull();
-    expect(view.restoredDraft).toEqual({ text: "hello", turnId: TURN });
+    expect(view.restoredDraft).toEqual({ text: "hello", turnId: TURN, applied: false });
     expect(view.turn.inFlight).toBe(false);
   });
 
@@ -809,7 +837,11 @@ describe("conversation flow", () => {
     await harness.flow.send("  keep this\n", "turn-2");
     expect(sendCalls(harness.calls)).toHaveLength(1);
     expect(sendCalls(harness.calls)[0]?.args).toEqual({ turnId: "turn-2", text: "  keep this\n" });
-    expect(harness.flow.state().restoredDraft).toEqual({ text: "  keep this\n", turnId: "turn-2" });
+    expect(harness.flow.state().restoredDraft).toEqual({
+      text: "  keep this\n",
+      turnId: "turn-2",
+      applied: false,
+    });
     harness.flow.dispose();
   });
 
@@ -960,7 +992,7 @@ describe("conversation flow", () => {
       pending.resolve(outcome);
       await sending;
       const view = harness.flow.state();
-      expect(view.restoredDraft).toEqual({ text: "keep this\n", turnId: TURN });
+      expect(view.restoredDraft).toEqual({ text: "keep this\n", turnId: TURN, applied: false });
       expect(focusRestoredDraft(view, null, true)).toBe(false);
       expect(focusRestoredDraft(view, null, false)).toBe(true);
       harness.flow.dispose();
@@ -977,6 +1009,26 @@ describe("history viewport placement", () => {
     const history = surface(0, 900);
     applyHistoryPlacement(history, historyPlacement(EMPTY, view, false));
     expect(history.scrollTop).toBe(900);
+  });
+
+  it("spends the first placement on the first visible render, not on a hidden one", () => {
+    const view = drive([read(snapshot([human(1), foreman(2)]))]);
+    const hidden = planHistoryPaint(EMPTY, view, true, false);
+    expect(hidden.placement).toBe("keep");
+    expect(hidden.painted).toEqual(EMPTY);
+    const visible = planHistoryPaint(hidden.painted, view, true, true);
+    expect(visible.placement).toBe("newest");
+    expect(visible.painted).toEqual({ hasLoaded: view.hasLoaded, entries: view.entries });
+    const history = surface(0, 900);
+    applyHistoryPlacement(history, visible.placement);
+    expect(history.scrollTop).toBe(900);
+  });
+
+  it("keeps a same-history reopen where the owner left it", () => {
+    const view = drive([read(snapshot([human(1)]))]);
+    const first = planHistoryPaint(EMPTY, view, false, true);
+    expect(first.placement).toBe("newest");
+    expect(planHistoryPaint(first.painted, view, true, true).placement).toBe("keep");
   });
 
   it("leaves an empty first read and a repaint that added nothing where they are", () => {
@@ -999,6 +1051,37 @@ describe("history viewport placement", () => {
     applyHistoryPlacement(bottom, historyPlacement(before, after, true));
     expect(bottom.scrollTop).toBe(700);
   });
+
+  it("acknowledges only the arrival a visible bottom-follow saw", () => {
+    const before = drive([read(snapshot([human(1)]))]);
+    const arrived = conversationView(before, read(snapshot([human(1), foreman(2)]), 0));
+    const paintedBefore = { hasLoaded: before.hasLoaded, entries: before.entries };
+    expect(planHistoryPaint(paintedBefore, arrived, true, true).placement).toBe("newest");
+    const seen = conversationView(arrived, followed);
+    expect(seen.unseen).toEqual([]);
+    expect(conversationModel(seen, fixture).controls.newReplyVisible).toBe(false);
+    // Older history keeps its position and the arrival still needs the owner.
+    expect(planHistoryPaint(paintedBefore, arrived, false, true).placement).toBe("keep");
+    expect(conversationModel(arrived, fixture).controls.newReplyVisible).toBe(true);
+    // A hidden follow spends no placement and acknowledges nothing.
+    expect(planHistoryPaint(paintedBefore, arrived, true, false).placement).toBe("keep");
+    expect(arrived.unseen).toEqual([2]);
+  });
+
+  it("a bottom-follow never clears an older pending acknowledgement", () => {
+    const first = conversationView(
+      drive([read(snapshot([human(1)]))]),
+      read(snapshot([human(1), foreman(2)]), 0),
+    );
+    const second = conversationView(
+      first,
+      read(snapshot([human(1), foreman(2), foreman(3)]), 0),
+    );
+    expect(second.unseen).toEqual([2, 3]);
+    const seen = conversationView(second, followed);
+    expect(seen.unseen).toEqual([2]);
+    expect(conversationModel(seen, fixture).controls.newReplyVisible).toBe(true);
+  });
 });
 
 describe("draft dispatch", () => {
@@ -1008,9 +1091,12 @@ describe("draft dispatch", () => {
       started(TURN, text),
       settled({ status: "refused", reason: "sdk-unavailable" }),
     ]);
+  const restored = (text = "keep this"): ConversationView =>
+    conversationView(refused(text), appliedDraft);
 
-  it("reuses the refused turnId for an unchanged draft and mints an id for any other", () => {
-    const view = refused();
+  it("reuses the refused turnId only for an applied unchanged draft", () => {
+    expect(draftTurnId(refused(), "keep this", () => "minted")).toBe("minted");
+    const view = restored();
     expect(draftTurnId(view, "keep this", () => "minted")).toBe(TURN);
     expect(draftTurnId(view, "keep this!", () => "minted")).toBe("minted");
     expect(draftTurnId(conversationView(view, edited), "keep this", () => "minted")).toBe("minted");
@@ -1022,6 +1108,36 @@ describe("draft dispatch", () => {
     expect(restoredDraftText(view, "follow-up")).toBeNull();
     expect(restoredDraftText(view, "  ")).toBe("keep this");
     expect(restoredDraftText(EMPTY, "")).toBeNull();
+  });
+
+  it("restoring a retained draft publishes the pre-failure copy only once it is applied", async () => {
+    const harness = flowHarness(async (command) =>
+      command === "send_foreman_message"
+        ? ({ status: "refused", reason: "latched" } satisfies MessageOutcome)
+        : snapshot(),
+    );
+    await harness.flow.open();
+    await harness.flow.send("keep this", TURN);
+    expect(harness.flow.state().restoredDraft?.applied).toBe(false);
+    expect(conversationState(harness.flow.state())).toBe("empty");
+    harness.flow.edited();
+    expect(harness.flow.state().restoredDraft?.applied).toBe(false);
+    harness.flow.restore();
+    expect(harness.flow.state().restoredDraft?.applied).toBe(true);
+    expect(conversationState(harness.flow.state())).toBe("failure before admission");
+    harness.flow.dispose();
+  });
+
+  it("following a read clears only its arrivals", async () => {
+    let entries: ConversationEntry[] = [human(3)];
+    const harness = flowHarness(async () => snapshot(entries));
+    await harness.flow.open();
+    entries = [human(3), foreman(4)];
+    await harness.flow.retry();
+    expect(harness.flow.state().unseen).toEqual([4]);
+    harness.flow.followed();
+    expect(harness.flow.state().unseen).toEqual([]);
+    harness.flow.dispose();
   });
 
   it("a follow-up typed during reconnect survives a same-ID retry refusal", async () => {
@@ -1123,33 +1239,14 @@ describe("conversation flow lifecycle", () => {
   });
 });
 
-describe("shipped static control copy", () => {
+describe("shipped template language", () => {
   const html = readFileSync(new URL("../index.html", import.meta.url), "utf8");
-  const keys = ["open", "close", "retry", "newReply", "composerLabel", "send"] as const;
 
-  for (const key of keys) {
-    it(`marks the ${key} control with the fixture copy and English`, () => {
-      const pattern = new RegExp(
-        `<([a-z0-9-]+)[^>]*\\sdata-copy="${key}"[^>]*>([\\s\\S]*?)</\\1>`,
-        "i",
-      );
-      const match = pattern.exec(html);
-      if (match === null) throw new Error(`no marked ${key} control in index.html`);
-      const element = match[0];
-      const body = (match[2] ?? "").trim();
-      const label = /aria-label="([^"]*)"/.exec(element)?.[1];
-      expect(label ?? body).toBe(fixture.controls[key]);
-      expect(element.slice(0, element.indexOf(">")), key).toContain('lang="en"');
-    });
-  }
-
-  it("takes the composer placeholder from the fixture's composer label", () => {
-    expect(html).toContain(`placeholder="${fixture.controls.composerLabel}"`);
-  });
-
-  it("tags the template Foreman names and keeps the document's zh-CN root", () => {
-    expect(html.match(/<span class="name" lang="en">Foreman<\/span>/g) ?? []).toHaveLength(2);
-    expect(html).toContain('<html lang="zh-CN">');
+  // Static control copy, the composer placeholder, language and label are the strict comparator's contract.
+  it("tags both template Foreman names as English regardless of attribute order", () => {
+    const names = [...html.matchAll(/<span\b([^>]*)>Foreman<\/span>/g)].map((match) => match[1] ?? "");
+    expect(names).toHaveLength(2);
+    for (const attrs of names) expect(attrs.split(/\s+/)).toContain('lang="en"');
   });
 });
 

@@ -18,8 +18,9 @@ design history only; it is gitignored and is not a repository baseline.
   a `<template data-unit="…">` element and the script clones templates instead of building nodes.
   Each template's rendered root repeats the same `data-unit`, so a clone matches the rewritten
   `[data-unit=…]` selectors; the generator counts the template once, not the repeated marker. The
-  comparator reads the first element inside every product template, requiring the cloned root to
-  repeat the marker and keep the baseline's tag.
+  comparator reads the first element inside every product template (skipping any leading comment,
+  which the runtime clone also ignores), requiring the cloned root to repeat the marker and keep the
+  baseline's tag.
 - CSS selectors address units by attribute (`[data-unit="bubble"]`); the rule a declaration belongs
   to is the last `data-unit` in its selector. Declarations that belong to no unit — the universal
   box sizing, the `body` font and colours, `:focus-visible` and the keyframes — are recorded in the
@@ -29,7 +30,12 @@ design history only; it is gitignored and is not a repository baseline.
 - Static controls carry `data-copy` attributes, so their copy is read from the markup, not typed into
   the generator. The comparator matches each marked control's accessible value to the fixture's
   `controls` copy, requires `lang="en"` on it, and ties the composer placeholder to the composer-label
-  copy.
+  copy. It also requires that copy from the composer's own `lang="en"` textarea and from the `<label
+  for="…">` that actually names it, so a dropped language tag or a broken association fails.
+- A declaration reaches a product host only from its resting rule: the host ID alone or with its
+  `data-unit` attribute, outside any `@media` block. The `body` globals and the panel's custom
+  properties are checked under that rule, so moving either into `[hidden]`, a class, a pseudo-class
+  or an at-rule fails even though the value still exists on a rule.
 - The document follows an XHTML subset: double-quoted attributes only, every element explicitly
   closed, and no literal `<` or `>` in text or attribute values outside `script` and `style`. The
   generator refuses markup outside that subset.
@@ -80,9 +86,9 @@ owed counts read from the tracked fixture; with neither file it reports `owed: u
 It also runs the strict comparator, `node design/parity.ts --check`, which compares the tracked
 fixture with `apps/desktop/index.html` and `DESIGN.dark.md` in three layers — structure (units,
 parent, ordered children and product roots, tag, cloned template roots, static control copy and
-English tags), appearance (declarations in their host scope, tokens required on the unconditional
-host, breakpoints and every complete media condition, inherited `body` color/font on the product
-hosts, document colors) and behaviour (the eleven state rows and the lost variant) — and exits 1 on
+English tags), appearance (declarations in their resting host scope, tokens and inherited `body` color/font
+required on the unconditional host, breakpoints and every complete media condition, document
+colors) and behaviour (the eleven state rows and the lost variant) — and exits 1 on
 any difference. Every run prints the counts it compared; a difference that the comparison itself
 produced is recorded below as a phantom, never skipped silently.
 

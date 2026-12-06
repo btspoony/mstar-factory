@@ -54,7 +54,8 @@ export interface ConversationView {
   } | null;
   /** A draft edit cleared a success; only a new send may announce one again. */
   readonly dismissedSuccess: boolean;
-  readonly restoredDraft: { readonly text: string; readonly turnId: string } | null;
+  /** The refused candidate: `applied` once the painter put it back in an empty composer. */
+  readonly restoredDraft: { readonly text: string; readonly turnId: string; readonly applied: boolean } | null;
   readonly hasLoaded: boolean;
   /** Bumped by every admitted or duplicate settlement; a read carrying an older value is discarded. */
   readonly admissionGeneration: number;
@@ -81,7 +82,11 @@ export type ConversationEvent =
   | { readonly type: "send-failed"; readonly turnId: string; readonly text: string }
   | { readonly type: "retry-started" }
   | { readonly type: "seen" }
-  | { readonly type: "draft-edited" };
+  | { readonly type: "draft-edited" }
+  /** The painter restored the retained candidate: the copy may now claim it is back. */
+  | { readonly type: "draft-applied" }
+  /** The owner was at the visible bottom for this read: only its arrivals are seen, not older ones. */
+  | { readonly type: "followed" };
 
 /** Whether the recorded human turn `sequence` already has a Foreman reply after it. */
 function hasForemanReply(
@@ -179,7 +184,8 @@ export function conversationView(
         candidate: { turnId: event.turnId, text: event.text, phase: "sending" },
         lastOutcome: null,
         dismissedSuccess: false,
-        restoredDraft: null,
+        // A retained draft the owner never saw survives this send; an applied one is spent.
+        restoredDraft: previous.restoredDraft?.applied === true ? null : previous.restoredDraft,
         reconnected: false,
       };
     }
@@ -195,7 +201,7 @@ export function conversationView(
           candidate: null,
           lastOutcome:
             outcome.status === "refused" ? { kind: "pre-failure", sequence: null } : null,
-          restoredDraft: { text: candidate.text, turnId: candidate.turnId },
+          restoredDraft: { text: candidate.text, turnId: candidate.turnId, applied: false },
         };
       }
       const sequence = outcome.humanSequence;
@@ -206,7 +212,7 @@ export function conversationView(
           admissionGeneration: previous.admissionGeneration + 1,
           turn: { inFlight: true, humanSequence: sequence },
           lastOutcome: null,
-          restoredDraft: null,
+          restoredDraft: previous.restoredDraft?.applied === true ? null : previous.restoredDraft,
         };
       }
       // A duplicate is a turn already recorded: its reply, if any, is what keeps the success.
@@ -224,7 +230,7 @@ export function conversationView(
         admissionGeneration: previous.admissionGeneration + 1,
         turn: { inFlight: previous.turn.inFlight, humanSequence: sequence },
         lastOutcome: success,
-        restoredDraft: null,
+        restoredDraft: previous.restoredDraft?.applied === true ? null : previous.restoredDraft,
       };
     }
     case "send-failed": {
@@ -243,14 +249,33 @@ export function conversationView(
         : { ...previous, connection: "reconnecting" };
     case "seen":
       return previous.unseen.length === 0 ? previous : { ...previous, unseen: [] };
-    case "draft-edited":
+    case "draft-edited": {
+      // A retained draft the owner never saw stays recoverable; editing an applied one dismisses it.
+      const retained = previous.restoredDraft !== null && !previous.restoredDraft.applied;
       return {
         ...previous,
-        restoredDraft: null,
-        lastOutcome: null,
+        restoredDraft: retained ? previous.restoredDraft : null,
+        lastOutcome: retained ? previous.lastOutcome : null,
         dismissedSuccess: true,
         reconnected: false,
       };
+    }
+    case "draft-applied": {
+      const draft = previous.restoredDraft;
+      if (draft === null || draft.applied) return previous;
+      // Only now is "Your draft is back in the composer" true.
+      return {
+        ...previous,
+        restoredDraft: { ...draft, applied: true },
+        lastOutcome: { kind: "pre-failure", sequence: null },
+      };
+    }
+    case "followed": {
+      // The bottom-follow clears the arrival it followed, never an older pending acknowledgement.
+      const followed = new Set(previous.arrived.map((entry) => entry.sequence));
+      const unseen = previous.unseen.filter((sequence) => !followed.has(sequence));
+      return unseen.length === previous.unseen.length ? previous : { ...previous, unseen };
+    }
   }
 }
 
@@ -278,7 +303,7 @@ export function conversationState(view: ConversationView): ConversationState | "
   ) {
     return "failure after admission";
   }
-  if (view.lastOutcome?.kind === "pre-failure" && view.restoredDraft !== null) {
+  if (view.lastOutcome?.kind === "pre-failure" && view.restoredDraft?.applied === true) {
     return "failure before admission";
   }
   if (view.lastOutcome?.kind === "success") return "success";
@@ -457,6 +482,30 @@ export function applyHistoryPlacement(
   if (placement === "newest") surface.scrollTop = surface.scrollHeight;
 }
 
+/** What a paint does to the viewport, and how much history the owner has actually seen. */
+export interface HistoryPaint {
+  readonly placement: HistoryPlacement;
+  readonly painted: Pick<ConversationView, "hasLoaded" | "entries">;
+}
+
+/**
+ * A hidden paint has no layout and no owner: it keeps both the viewport and the painted history,
+ * so a history that first completed while closed still takes its placement on the first visible
+ * render. A visible paint spends the placement and records what the owner saw.
+ */
+export function planHistoryPaint(
+  painted: Pick<ConversationView, "hasLoaded" | "entries">,
+  next: Pick<ConversationView, "hasLoaded" | "entries">,
+  atBottom: boolean,
+  visible: boolean,
+): HistoryPaint {
+  if (!visible) return { placement: "keep", painted };
+  return {
+    placement: historyPlacement(painted, next, atBottom),
+    painted: { hasLoaded: next.hasLoaded, entries: next.entries },
+  };
+}
+
 /** Keys that scroll the history while focus is outside a text control, and which way. */
 const OWNER_SCROLL_KEYS: Record<string, -1 | 1> = {
   ArrowDown: 1,
@@ -615,9 +664,9 @@ export function restoredDraftText(view: ConversationView, current: string): stri
   return view.restoredDraft.text;
 }
 
-/** The submission id at dispatch: only an unedited restored draft keeps its refused candidate id. */
+/** The submission id at dispatch: only an applied, unedited restored draft keeps its candidate id. */
 export function draftTurnId(view: ConversationView, text: string, mint: () => string): string {
-  return view.restoredDraft !== null && view.restoredDraft.text === text
+  return view.restoredDraft !== null && view.restoredDraft.applied && view.restoredDraft.text === text
     ? view.restoredDraft.turnId
     : mint();
 }
@@ -656,6 +705,12 @@ export interface ConversationFlow {
   /** Clear the durable unseen arrivals; the owner reached the bottom or activated New reply. */
   readonly seen: () => void;
   readonly edited: () => void;
+  /** The owner emptied the composer: restore the retained candidate, if any. */
+  readonly restore: () => void;
+  /** The painter restored a retained draft; record it without a second paint. */
+  readonly applied: () => void;
+  /** A visible bottom-follow saw this read's arrivals; older pending ones still need the owner. */
+  readonly followed: () => void;
   readonly dispose: () => void;
 }
 
@@ -788,6 +843,17 @@ export function createConversationFlow(deps: ConversationFlowDeps): Conversation
     edited: () => {
       if (disposed) return;
       publish({ type: "draft-edited" });
+    },
+    restore: () => {
+      if (disposed) return;
+      publish({ type: "draft-edited" });
+      publish({ type: "draft-applied" });
+    },
+    applied: () => {
+      if (!disposed) update({ type: "draft-applied" });
+    },
+    followed: () => {
+      if (!disposed) update({ type: "followed" });
     },
     dispose: () => {
       disposed = true;

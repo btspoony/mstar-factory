@@ -16,13 +16,14 @@ import type { ConversationFixture } from "../design/fixture.ts";
 import {
   applyHistoryPlacement,
   conversationModel,
+  conversationView,
   createConversationFlow,
   draftTurnId,
   enterSends,
   focusRestoredDraft,
-  historyPlacement,
   installOwnerScrollAcknowledgement,
   newReplyVisible,
+  planHistoryPaint,
   restoredDraftText,
   type ConversationModel,
   type ConversationTextPart,
@@ -297,30 +298,34 @@ function paintNewReply(): void {
 }
 
 function renderConversation(view: ConversationView): void {
-  const model = conversationModel(view, conversationFixture);
+  // A retained draft is back only when it lands in an empty composer; the pre-failure copy follows that.
+  const restored = restoredDraftText(view, conversationInput.value);
+  const shown = restored === null ? view : conversationView(view, { type: "draft-applied" });
+  const model = conversationModel(shown, conversationFixture);
   conversationState = model;
   const paint = JSON.stringify(model);
+  const visible = !conversationPanel.hidden;
+  const plan = planHistoryPaint(paintedHistory, view, atBottom(), visible);
   if (paint === conversationPaint) {
-    // A skipped repaint still reopens the panel's pending New reply.
+    // A skipped repaint still spends the first placement the owner can actually see.
+    applyHistoryPlacement(conversationHistory, plan.placement);
+    paintedHistory = plan.painted;
     paintNewReply();
     return;
   }
   conversationPaint = paint;
-  if (view.restoredDraft === null) {
-    restoredDraftTurn = null;
-  } else {
-    // A draft typed while the send was pending outranks the recovered original text.
-    const text = restoredDraftText(view, conversationInput.value);
-    if (text !== null) {
-      const focus = focusRestoredDraft(view, restoredDraftTurn, conversationPanel.hidden);
-      restoredDraftTurn = view.restoredDraft.turnId;
-      conversationInput.value = text;
-      // The one allowed focus move, but never into a panel a late settlement found closed.
-      if (focus) {
-        conversationInput.focus();
-        conversationInput.select();
-      }
+  if (restored !== null) {
+    const focus = focusRestoredDraft(view, restoredDraftTurn, conversationPanel.hidden);
+    restoredDraftTurn = view.restoredDraft?.turnId ?? null;
+    conversationInput.value = restored;
+    // The one allowed focus move, but never into a panel a late settlement found closed.
+    if (focus) {
+      conversationInput.focus();
+      conversationInput.select();
     }
+    conversationFlow.applied();
+  } else if (view.restoredDraft === null) {
+    restoredDraftTurn = null;
   }
   conversationHeading.replaceChildren(...model.heading.map(conversationPartNode));
   conversationStatusLine.textContent = model.status?.text ?? "";
@@ -340,13 +345,15 @@ function renderConversation(view: ConversationView): void {
     }
     nodes.push(thinking);
   }
+  // A visible bottom-follow keeps the latest reply in view and spends only this read's arrivals.
+  const followed =
+    visible && plan.placement === "newest" && paintedHistory.hasLoaded && view.arrived.length > 0;
   // The owner's viewport intent is read before the replacement can clamp or grow the history.
-  const placement = historyPlacement(paintedHistory, view, atBottom());
-  // A replacement can clamp the history to a shorter bottom; that scroll is not the owner's.
   ownerScroll.invalidate();
   conversationMessages.replaceChildren(...nodes);
-  applyHistoryPlacement(conversationHistory, placement);
-  paintedHistory = { hasLoaded: view.hasLoaded, entries: view.entries };
+  applyHistoryPlacement(conversationHistory, plan.placement);
+  paintedHistory = plan.painted;
+  if (followed) conversationFlow.followed();
   const key = arrivalKey(model);
   if (key !== null && key !== announcedReply) {
     conversationAdditions.replaceChildren(...(model.announcement ?? []).map(conversationPartNode));
@@ -407,7 +414,9 @@ conversationInput.addEventListener("keydown", (event) => {
 conversationInput.addEventListener("input", () => {
   conversationSend.disabled =
     (conversationState?.controls.sendDisabled ?? true) || conversationInput.value.trim().length === 0;
-  conversationFlow.edited();
+  // Emptying the composer is how a retained draft becomes recoverable without overwriting text.
+  if (conversationInput.value.trim().length === 0) conversationFlow.restore();
+  else conversationFlow.edited();
 });
 
 conversationRetry.addEventListener("click", () => {

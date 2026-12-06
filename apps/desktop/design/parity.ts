@@ -229,12 +229,8 @@ function readImplementationCss(css: string): ImplementationCss {
       for (const part of head.split(",")) {
         const rawSelector = part.trim();
         const selector = normalizeSelector(rawSelector);
-        const compounds = selectorCompounds(rawSelector);
-        const host =
-          compounds.length === 1
-            ? /#(foreman-conversation|conversation)(?![A-Za-z0-9_-])/.exec(rawSelector)?.[0]
-            : undefined;
-        if (host !== undefined) hostDeclarations.set(`${host}|${property}`, value);
+        const host = restingHost(rawSelector);
+        if (host !== null) hostDeclarations.set(`${host}|${property}`, value);
         const matches = [...selector.matchAll(UNIT_SELECTOR)];
         const last = matches[matches.length - 1];
         if (last === undefined || last[1] === undefined) continue;
@@ -288,6 +284,26 @@ function readImplementationCss(css: string): ImplementationCss {
   return { declarations, tokens, tokenDeclarations, hostDeclarations, breakpoints };
 }
 
+/**
+ * The unit attribute each product host carries at rest. A declaration reaches the visible host
+ * only from a rule that applies to it unconditionally: the host ID alone or with this attribute.
+ */
+const RESTING_HOST_ATTRIBUTE: Readonly<Record<string, string>> = {
+  "#conversation": 'data-unit="panel"',
+  "#foreman-conversation": 'data-unit="launcher"',
+};
+
+/** The host a selector reaches at rest, or `null` for a conditional, classed or descendant placement. */
+function restingHost(selector: string): string | null {
+  const compounds = selectorCompounds(selector);
+  if (compounds.length !== 1) return null;
+  const compound = compounds[0] ?? "";
+  const host = /^#(foreman-conversation|conversation)(?![A-Za-z0-9_-])/.exec(compound)?.[0];
+  if (host === undefined) return null;
+  const rest = compound.slice(host.length);
+  return rest.length === 0 || rest === `[${RESTING_HOST_ATTRIBUTE[host]}]` ? host : null;
+}
+
 function splitDeclaration(key: string): { readonly selector: string; readonly property: string } {
   const cut = key.lastIndexOf("|");
   return { selector: key.slice(0, cut), property: key.slice(cut + 1) };
@@ -314,15 +330,16 @@ function fontFamily(value: string): string {
   return /^(?:[a-z-]+ )*\d[\d.]*[a-z%]*(?:\/[\d.]+)? (.*)$/i.exec(value)?.[1] ?? value;
 }
 
-/** A custom property reaches the visible panel only from a rule on the host itself, outside any condition. */
+/** A custom property reaches the visible panel only from a resting rule on the host itself. */
 function tokenScopeProblem(selector: string, context: string): string | null {
   if (context.length > 0) return `declared under ${context}`;
-  if (selectorCompounds(selector).length !== 1 || !/#conversation(?![A-Za-z0-9_-])/.test(selector)) {
-    return "not on the #conversation host itself";
-  }
-  const attributes = [...selector.matchAll(/\[([^\]]*)\]/g)].map((match) => match[1] ?? "");
-  const condition = attributes.find((attribute) => attribute !== 'data-unit="panel"');
-  return condition === undefined ? null : `declared with [${condition}]`;
+  if (restingHost(selector) === "#conversation") return null;
+  if (!/^#conversation(?![A-Za-z0-9_-])/.test(selector)) return "not on the #conversation host itself";
+  const compounds = selectorCompounds(selector);
+  const compound = compounds[0] ?? selector;
+  return compounds.length === 1
+    ? `declared with ${compound.slice("#conversation".length)}`
+    : "not on the #conversation host itself";
 }
 
 interface StaticControl {
@@ -345,12 +362,28 @@ function readStaticControls(html: string): ReadonlyMap<string, StaticControl> {
   return controls;
 }
 
-/** The composer placeholder is the fixture's composer-label copy, so it cannot drift separately. */
-function readPlaceholder(html: string): string | null {
+/** The composer: its own language and placeholder, plus the label that actually names it. */
+interface ComposerControl {
+  readonly lang: boolean;
+  readonly placeholder: string | null;
+  readonly label: string | null;
+}
+
+function readComposer(html: string): ComposerControl | null {
   for (const match of html.matchAll(/<textarea\b([^>]*)>/gi)) {
     const attrs = match[1] ?? "";
     if (!/\sdata-unit="input"/.test(attrs)) continue;
-    return /\splaceholder="([^"]*)"/.exec(attrs)?.[1] ?? null;
+    const id = /\sid="([^"]*)"/.exec(attrs)?.[1] ?? null;
+    let label: string | null = null;
+    for (const candidate of html.matchAll(/<label\b([^>]*)>([\s\S]*?)<\/label>/gi)) {
+      if (id === null || /\sfor="([^"]*)"/.exec(candidate[1] ?? "")?.[1] !== id) continue;
+      label = (candidate[2] ?? "").replace(/<[^>]*>/g, "").replace(/\s+/g, " ").trim();
+    }
+    return {
+      lang: /\slang="en"/.test(attrs),
+      placeholder: /\splaceholder="([^"]*)"/.exec(attrs)?.[1] ?? null,
+      label,
+    };
   }
   return null;
 }
@@ -366,7 +399,9 @@ function readTemplateRoots(html: string): ReadonlyMap<string, TemplateRoot> {
   for (const match of html.matchAll(/<template\b([^>]*)>([\s\S]*?)<\/template>/gi)) {
     const name = /\sdata-unit="([^"]+)"/.exec(match[1] ?? "")?.[1];
     if (name === undefined) continue;
-    const first = /^\s*<([a-z0-9-]+)\b([^>]*)>/i.exec(match[2] ?? "");
+    // A comment before the clone's root does not change the element the runtime clones.
+    const body = (match[2] ?? "").replace(/^\s*(?:<!--[\s\S]*?-->\s*)*/, "");
+    const first = /^<([a-z0-9-]+)\b([^>]*)>/i.exec(body);
     if (first === null) {
       roots.set(name, { tag: "", marker: null });
       continue;
@@ -447,6 +482,7 @@ function readEvent(value: ConversationSnapshot, generation = 0): ConversationEve
 
 const READ_FAILED: ConversationEvent = { type: "read", generation: 0, outcome: { ok: false } };
 const RETRY_STARTED: ConversationEvent = { type: "retry-started" };
+const RESTORED: ConversationEvent = { type: "draft-applied" };
 
 function started(turnId = PROBE_TURN, text = "hello"): ConversationEvent {
   return { type: "send-started", turnId, text };
@@ -475,6 +511,7 @@ export const PROBES: Readonly<Record<string, readonly ConversationEvent[]>> = {
     readEvent(snapshot()),
     started(),
     settled({ status: "refused", reason: "over-bound" }),
+    RESTORED,
   ],
   "failure after admission": [
     readEvent(snapshot([human(3), turnFailed(4)], { inFlight: false, humanSequence: 3 })),
@@ -649,13 +686,33 @@ export function compareParity(input: {
   }
   if (implementedByName.has("input")) {
     controlCount += 1;
-    const placeholder = readPlaceholder(indexHtml);
-    if (placeholder !== fixture.controls.composerLabel) {
+    const composer = readComposer(indexHtml);
+    if (composer === null) {
       differences.push({
         layer: "structure",
         unit: "control composerLabel",
-        detail: `placeholder: expected ${fixture.controls.composerLabel}, declared ${placeholder ?? "none"}`,
+        detail: 'missing: no data-unit="input" textarea',
       });
+    } else {
+      for (const [field, declared, expected] of [
+        ["placeholder", composer.placeholder, fixture.controls.composerLabel],
+        ["label", composer.label, fixture.controls.composerLabel],
+      ] as const) {
+        if (declared !== expected) {
+          differences.push({
+            layer: "structure",
+            unit: "control composerLabel",
+            detail: `${field}: expected ${expected}, declared ${declared ?? "none"}`,
+          });
+        }
+      }
+      if (!composer.lang) {
+        differences.push({
+          layer: "structure",
+          unit: "control composerLabel",
+          detail: 'lang: expected lang="en" on the textarea',
+        });
+      }
     }
   }
 

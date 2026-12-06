@@ -348,6 +348,68 @@ describe("compareParity", () => {
     ).toBe(true);
   });
 
+  it("appearance: a token declared only on a pseudo-classed host rule fails", () => {
+    const hovered = indexHtml
+      .replace("        --panel: #17181c;\n", "")
+      .replace(
+        '      #foreman-conversation[data-unit="launcher"]:hover {',
+        '      #conversation[data-unit="panel"]:hover {\n        --panel: #17181c;\n      }\n      #foreman-conversation[data-unit="launcher"]:hover {',
+      );
+    expect(hovered).not.toBe(indexHtml);
+    const report = compare({ indexHtml: hovered });
+    console.log(formatParity(report));
+    expect(report.ok).toBe(false);
+    expect(
+      report.differences.some(
+        (difference) =>
+          difference.layer === "appearance" &&
+          difference.detail.includes("token --panel") &&
+          difference.detail.includes("unconditional"),
+      ),
+    ).toBe(true);
+  });
+
+  it("appearance: inherited globals moved into a conditional host rule no longer reach the visible host", () => {
+    const declarations =
+      '        color: var(--ink);\n        font: 14.5px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", "Helvetica Neue", Arial, sans-serif;\n';
+    const conditional = indexHtml
+      .replace(declarations, "")
+      .replace(
+        '      #foreman-conversation[data-unit="launcher"][hidden] {\n        display: none;\n      }',
+        '      #foreman-conversation[data-unit="launcher"][hidden] {\n        display: none;\n      }\n      #conversation[data-unit="panel"][hidden] {\n        color: var(--ink);\n        font: 14.5px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", "Helvetica Neue", Arial, sans-serif;\n      }',
+      );
+    expect(conditional).not.toBe(indexHtml);
+    const report = compare({ indexHtml: conditional });
+    console.log(formatParity(report));
+    expect(report.ok).toBe(false);
+    for (const global of ["global body|color", "global body|font"]) {
+      expect(
+        report.differences.some(
+          (difference) => difference.layer === "appearance" && difference.detail.includes(global),
+        ),
+      ).toBe(true);
+    }
+  });
+
+  it("appearance: a pseudo-classed host rule cannot carry an inherited global", () => {
+    const hovered = indexHtml
+      .replace("        color: var(--ink);\n", "")
+      .replace(
+        '      #foreman-conversation[data-unit="launcher"]:hover {',
+        '      #conversation[data-unit="panel"]:hover {\n        color: var(--ink);\n      }\n      #foreman-conversation[data-unit="launcher"]:hover {',
+      );
+    expect(hovered).not.toBe(indexHtml);
+    const report = compare({ indexHtml: hovered });
+    console.log(formatParity(report));
+    expect(report.ok).toBe(false);
+    expect(
+      report.differences.some(
+        (difference) =>
+          difference.layer === "appearance" && difference.detail.includes("global body|color"),
+      ),
+    ).toBe(true);
+  });
+
   it("structure: static control copy, placeholder and English tags are enforced from the fixture", () => {
     const changed = indexHtml.replace(">Retry connection</button>", ">Retry now</button>");
     expect(changed).not.toBe(indexHtml);
@@ -391,6 +453,53 @@ describe("compareParity", () => {
     ).toBe(true);
   });
 
+  it("structure: the composer textarea carries its own English tag and a real label association", () => {
+    const untagged = indexHtml.replace(
+      'placeholder="Message Foreman" lang="en"',
+      'placeholder="Message Foreman"',
+    );
+    expect(untagged).not.toBe(indexHtml);
+    const langReport = compare({ indexHtml: untagged });
+    console.log(formatParity(langReport));
+    expect(
+      langReport.differences.some(
+        (difference) =>
+          difference.layer === "structure" &&
+          difference.unit === "control composerLabel" &&
+          difference.detail.includes("lang"),
+      ),
+    ).toBe(true);
+
+    const unlinked = indexHtml.replace('for="conversation-input"', 'for="message-input"');
+    expect(unlinked).not.toBe(indexHtml);
+    const labelReport = compare({ indexHtml: unlinked });
+    console.log(formatParity(labelReport));
+    expect(
+      labelReport.differences.some(
+        (difference) =>
+          difference.layer === "structure" &&
+          difference.unit === "control composerLabel" &&
+          difference.detail.includes("label"),
+      ),
+    ).toBe(true);
+
+    const relabeled = indexHtml.replace(
+      'for="conversation-input" class="sr-only" lang="en">Message Foreman</label>',
+      'for="conversation-input" class="sr-only" lang="en">Message</label>',
+    );
+    expect(relabeled).not.toBe(indexHtml);
+    const copyReport = compare({ indexHtml: relabeled });
+    console.log(formatParity(copyReport));
+    expect(
+      copyReport.differences.some(
+        (difference) =>
+          difference.layer === "structure" &&
+          difference.unit === "control composerLabel" &&
+          difference.detail.includes("label: expected"),
+      ),
+    ).toBe(true);
+  });
+
   it("structure: a cloned template root repeats the unit marker and keeps the baseline tag", () => {
     const unmarked = indexHtml.replace(
       '<template data-unit="group-human"><li data-unit="group-human">',
@@ -422,6 +531,29 @@ describe("compareParity", () => {
           difference.layer === "structure" &&
           difference.unit === "template group-human" &&
           difference.detail.includes("tag"),
+      ),
+    ).toBe(true);
+  });
+
+  it("structure: a leading comment does not change the cloned template root", () => {
+    const commented = indexHtml.replace(
+      '<template data-unit="group-human"><li data-unit="group-human">',
+      '<template data-unit="group-human"><!-- Group layout --><li data-unit="group-human">',
+    );
+    expect(commented).not.toBe(indexHtml);
+    const report = compare({ indexHtml: commented });
+    console.log(formatParity(report));
+    expect(report.differences.filter((difference) => difference.layer === "structure")).toEqual([]);
+
+    const unmarked = commented.replace('<li data-unit="group-human">', "<li>");
+    expect(unmarked).not.toBe(commented);
+    const markerReport = compare({ indexHtml: unmarked });
+    expect(
+      markerReport.differences.some(
+        (difference) =>
+          difference.layer === "structure" &&
+          difference.unit === "template group-human" &&
+          difference.detail.includes("data-unit"),
       ),
     ).toBe(true);
   });
