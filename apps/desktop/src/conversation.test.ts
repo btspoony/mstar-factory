@@ -11,6 +11,8 @@ import {
   conversationView,
   createConversationFlow,
   focusRestoredDraft,
+  newReplyVisible,
+  ownerAcknowledges,
   POLL_INTERVAL_MS,
   sendingNode,
   type ConversationEvent,
@@ -394,6 +396,31 @@ describe("conversationView", () => {
     expect(late).toBe(admitted);
     expect(late.connection).toBe("ready");
   });
+
+  it("an unreconciled send keeps the lost copy after a failed retry read", () => {
+    const view = drive([
+      read(snapshot([human(3)])),
+      started(TURN, "hello"),
+      lost(),
+      readFailed,
+    ]);
+    expect(view.connection).toBe("stale");
+    expect(view.candidate?.phase).toBe("unknown");
+    expect(conversationState(view)).toBe("reconnect");
+    const model = conversationModel(view, fixture, true);
+    expect(model.state).toBe("reconnect");
+    expect(model.status).toEqual({ text: fixture.copy["lost"], lang: "en" });
+    expect(model.attention).toBe(true);
+    expect(model.controls.retryVisible).toBe(true);
+    expect(model.controls.retryDisabled).toBe(false);
+    expect(model.controls.sendDisabled).toBe(true);
+    // Without an unreconciled candidate the ordinary connection copy still applies.
+    const ordinary = drive([read(snapshot([human(3)])), readFailed]);
+    expect(conversationModel(ordinary, fixture, true).status).toEqual({
+      text: fixture.copy["stale"],
+      lang: "en",
+    });
+  });
 });
 
 /** The one state row with a second copy-and-control case needs a probe without the variant. */
@@ -549,6 +576,28 @@ describe("conversationModel history", () => {
     const seen = conversationView(replayed, { type: "seen" });
     expect(seen.unseen).toEqual([]);
     expect(conversationModel(seen, fixture, false).controls.newReplyVisible).toBe(false);
+  });
+
+  it("a hidden arrival survives reopen and only an owner action acknowledges it", () => {
+    const shown = snapshot([human(3)]);
+    const replied = snapshot([human(3), foreman(4, "the reply")]);
+    const arrived = conversationView(drive([read(shown)]), read(replied, 0));
+    // A hidden panel has no layout box: its render reports the bottom without the owner.
+    expect(ownerAcknowledges("render", true, true)).toBe(false);
+    expect(ownerAcknowledges("render", false, true)).toBe(false);
+    expect(ownerAcknowledges("scroll", false, true)).toBe(false);
+    expect(ownerAcknowledges("new-reply", false, true)).toBe(false);
+    expect(ownerAcknowledges("scroll", true, false)).toBe(false);
+    expect(ownerAcknowledges("scroll", true, true)).toBe(true);
+    expect(ownerAcknowledges("new-reply", true, true)).toBe(true);
+    // The reopen and its unchanged read keep the arrival and its affordance.
+    const reopened = conversationView(arrived, opened);
+    const replayed = conversationView(reopened, read(replied, 0));
+    expect(replayed.unseen).toEqual([4]);
+    expect(newReplyVisible(replayed, false)).toBe(true);
+    expect(newReplyVisible(replayed, true)).toBe(false);
+    // Only the explicit acknowledgement clears it.
+    expect(conversationView(replayed, { type: "seen" }).unseen).toEqual([]);
   });
 
   it("identical consecutive replies are announced separately by entry sequence", () => {
@@ -856,10 +905,10 @@ describe("conversation flow", () => {
         view.connection === "ready" && view.reconnected && view.candidate?.phase === "unknown",
     );
     expect(recovered).toBeDefined();
-    expect(conversationModel(recovered!, fixture, true).status).toEqual({
-      text: fixture.copy["lost"],
-      lang: "en",
-    });
+    const recoveredModel = conversationModel(recovered!, fixture, true);
+    expect(recoveredModel.state).toBe("reconnect");
+    expect(recoveredModel.status).toEqual({ text: fixture.copy["lost"], lang: "en" });
+    expect(recoveredModel.attention).toBe(true);
     expect(harness.flow.state().candidate).toBeNull();
     harness.flow.dispose();
   });
@@ -879,8 +928,12 @@ describe("conversation flow", () => {
     expect(harness.flow.state().connection).toBe("stale");
     expect(harness.flow.state().candidate?.phase).toBe("unknown");
     const model = conversationModel(harness.flow.state(), fixture, true);
+    expect(model.state).toBe("reconnect");
+    expect(model.status).toEqual({ text: fixture.copy["lost"], lang: "en" });
+    expect(model.attention).toBe(true);
     expect(model.controls.retryVisible).toBe(true);
     expect(model.controls.retryDisabled).toBe(false);
+    expect(model.controls.sendDisabled).toBe(true);
     expect(sendCalls(harness.calls)).toHaveLength(1);
     harness.flow.dispose();
   });

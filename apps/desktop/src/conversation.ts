@@ -257,9 +257,10 @@ export function conversationView(
 export function conversationState(view: ConversationView): ConversationState | "idle" {
   if (!view.hasLoaded && view.connection === "unavailable") return "unavailable";
   if (view.connection === "reconnecting") return "reconnect";
+  // An unreconciled send outranks the connection copy: its lost warning stays until resolved.
+  if (view.candidate?.phase === "unknown") return "reconnect";
   if (view.connection === "stale") return "stale";
   if (view.connection === "unavailable") return "unavailable";
-  if (view.candidate?.phase === "unknown") return "reconnect";
   if (!view.hasLoaded) return "loading history";
   if (view.candidate?.phase === "sending") return "sending";
   const last = view.entries.at(-1);
@@ -413,13 +414,27 @@ export function conversationModel(
       retryVisible: retry !== "hidden",
       retryDisabled: retry === "disabled",
       composerEditable: ready?.composer === "editable",
-      newReplyVisible: !atBottom && view.unseen.length > 0,
+      newReplyVisible: newReplyVisible(view, atBottom),
     },
     focus: ready?.focus ?? "none",
     historyBusy: ready?.history === "loading",
     nodes,
     announcement,
   };
+}
+
+/** The New reply affordance: durable unseen arrivals, shown only away from the bottom. */
+export function newReplyVisible(view: ConversationView, atBottom: boolean): boolean {
+  return view.unseen.length > 0 && !atBottom;
+}
+
+/** Only the owner's scroll to the bottom or New reply press in the open panel marks arrivals seen. */
+export function ownerAcknowledges(
+  source: "render" | "scroll" | "new-reply",
+  panelOpen: boolean,
+  atBottom: boolean,
+): boolean {
+  return source !== "render" && panelOpen && atBottom;
 }
 
 /** A restored draft takes focus only in the open panel; a late settlement never reaches a closed one. */
