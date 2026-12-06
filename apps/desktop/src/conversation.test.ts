@@ -32,6 +32,12 @@ import {
 } from "./conversation.ts";
 import { timelineTime } from "./timeline.ts";
 
+// Rendering `conversationNode` in this DOM-free suite: the Tauri bridge must never run.
+vi.mock("@tauri-apps/api/core", () => ({
+  invoke: () => new Promise(() => {}),
+  Channel: class {},
+}));
+
 const fixture = JSON.parse(
   readFileSync(
     new URL("../design/foreman-conversation.fixture.json", import.meta.url),
@@ -691,13 +697,51 @@ describe("conversationModel history", () => {
     expect(second.unseen).toEqual([4, 5]);
   });
 
-  it("a turn-failed entry renders the post-failure copy and no fabricated reply", () => {
+  it("a turn-failed entry renders the post-failure copy and no fabricated reply", async () => {
     const view = drive([read(snapshot([human(3), turnFailed(4)]))]);
     const model = conversationModel(view, fixture);
     expect(model.state).toBe("failure after admission");
     const failed = model.nodes.filter((node) => node.kind === "turn-failed");
     expect(failed).toEqual([{ kind: "turn-failed", key: "4", text: fixture.copy["postFailure"] }]);
     expect(model.nodes.some((node) => node.kind === "group" && node.from === "foreman")).toBe(false);
+    // The controlled bubble renders the copy as English; an Archive bubble stays untagged.
+    const bubbleTemplate = () => {
+      const bubble = { lang: "", textContent: "" };
+      return {
+        content: {
+          firstElementChild: {
+            cloneNode: () => ({
+              querySelector: (selector: string) => (selector === ".bubble" ? bubble : null),
+            }),
+          },
+        },
+      };
+    };
+    vi.stubGlobal("document", {
+      querySelector: (selector: string) =>
+        selector.startsWith("template[") ? bubbleTemplate() : { addEventListener: () => {} },
+      createElement: () => ({ className: "", textContent: "", lang: "", append: () => {} }),
+      addEventListener: () => {},
+    });
+    vi.stubGlobal("window", { addEventListener: () => {} });
+    // The stubs must exist before main.ts boots, so a static import cannot work here.
+    const { conversationNode } = await import("./main.ts");
+    const postFailure = fixture.copy["postFailure"]!;
+    const controlled = conversationNode({
+      kind: "turn-failed",
+      key: "4",
+      text: postFailure,
+    }).querySelector<HTMLElement>(".bubble");
+    expect(controlled?.lang).toBe("en");
+    expect(controlled?.textContent).toBe(postFailure);
+    const archive = conversationNode({
+      kind: "group",
+      key: "3",
+      from: "human",
+      items: [{ kind: "bubble", text: "hello" }],
+    }).querySelector<HTMLElement>(".bubble");
+    expect(archive?.lang).toBe("");
+    expect(archive?.textContent).toBe("hello");
   });
 
   it("a human entry renders right and a foreman entry left with the name on the group", () => {

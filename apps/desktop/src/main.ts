@@ -218,7 +218,7 @@ function conversationUnit(name: string): HTMLElement {
 }
 
 /** Every text lands through `textContent`: archive and provider text is never parsed as markup. */
-function conversationNode(node: HistoryNode): Node {
+export function conversationNode(node: HistoryNode): HTMLElement {
   switch (node.kind) {
     case "date-separator": {
       const li = conversationUnit("date-separator");
@@ -239,8 +239,12 @@ function conversationNode(node: HistoryNode): Node {
     case "turn-failed": {
       // The controlled outcome is a Foreman bubble; no fabricated reply follows it.
       const li = conversationUnit("group-foreman");
-      const bubble = li.querySelector(".bubble");
-      if (bubble !== null) bubble.textContent = node.text;
+      const bubble = li.querySelector<HTMLElement>(".bubble");
+      if (bubble !== null) {
+        // The fixture copy is English inside the zh-CN document; Archive text is not.
+        bubble.lang = "en";
+        bubble.textContent = node.text;
+      }
       return li;
     }
     case "group": {
