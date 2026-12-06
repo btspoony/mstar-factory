@@ -243,7 +243,7 @@ const REAL_CLOCK: EscalationClock = { now: Date.now, sleep: sleepSync };
 
 type PendingOutcome =
   | { readonly kind: "duplicate"; readonly alarm: AlarmProjection }
-  | { readonly kind: "marker"; readonly marker: AlarmProjection }
+  | { readonly kind: "marker"; readonly marker: AlarmProjection; readonly inserted: boolean }
   | { readonly kind: "refused" }
   | { readonly kind: "unconfirmed" };
 
@@ -314,7 +314,11 @@ function settlePendingEscalation(
     }
     if (!recovered.ok) return { kind: "unconfirmed" };
     if (recovered.value.outcome === "marker") {
-      return { kind: "marker", marker: recovered.value.alarm };
+      return {
+        kind: "marker",
+        marker: recovered.value.alarm,
+        inserted: recovered.value.inserted,
+      };
     }
     if (recovered.value.outcome === "expired") return { kind: "unconfirmed" };
     // A live claim appeared, or another writer settled the row: the next probe decides.
@@ -538,7 +542,7 @@ const RECONCILE_BATCH = 50;
 export interface ReconciliationSummary {
   /** Pending escalations whose durable marker was confirmed in this pass. */
   readonly confirmed: number;
-  /** Markers this pass had to write; the rest were confirmed by a read. */
+  /** Markers this pass actually inserted; a marker found after takeover was read, not written. */
   readonly written: number;
 }
 
@@ -608,7 +612,7 @@ export function reconcilePendingEscalations(
           );
         }
         confirmed += 1;
-        written += 1;
+        if (settled.inserted) written += 1;
       }
       if (pending.length < RECONCILE_BATCH) break;
       const last = pending[pending.length - 1];

@@ -107,6 +107,51 @@ function manualClock(start = Date.now()): EscalationClock {
   return { now: () => time, sleep: (ms) => { time += ms; } };
 }
 
+/** The pre-claim notepad shape: claim columns absent, every other column and check preserved. */
+const PRE_CLAIM_SCHEMA = `
+CREATE TABLE factory_intent_log (
+  intent_id        TEXT PRIMARY KEY,
+  cell_id          TEXT,
+  intent_type      TEXT NOT NULL CHECK (
+    intent_type IN (
+      'tool_call', 'create_worktree', 'spawn_hc_session', 'mindcore_settle', 'teardown_cell'
+    )
+  ),
+  resource_ref     TEXT NOT NULL,
+  idempotency_key  TEXT NOT NULL UNIQUE,
+  state            TEXT NOT NULL CHECK (
+    state IN ('pending', 'committed', 'rolled_back')
+  ) DEFAULT 'pending',
+  created_at       TEXT NOT NULL,
+  CHECK (cell_id IS NOT NULL OR intent_type = 'tool_call')
+);
+`;
+
+/** Seeds an old-shape notepad with one pending escalation, then opens it through the owner. */
+function openLegacy() {
+  const stateDir = newDir();
+  const resolved = resolveFactoryRuntimeContext({ stateDir, factoryId: "factory-1" });
+  if (!resolved.ok) throw new Error(resolved.error.message);
+  const legacy = new DatabaseSync(join(resolved.value.factoryDir, "notepad.sqlite"));
+  legacy.exec(PRE_CLAIM_SCHEMA);
+  legacy
+    .prepare(
+      `INSERT INTO factory_intent_log
+         (intent_id, cell_id, intent_type, resource_ref, idempotency_key, state, created_at)
+       VALUES (?, NULL, 'tool_call', ?, ?, 'pending', ?)`,
+    )
+    .run(
+      "legacy-intent",
+      "escalate_to_human:BLOCKED",
+      "escalate_to_human:req-legacy",
+      "2026-01-01T00:00:00.000Z",
+    );
+  legacy.close();
+  const owner = openFactoryNotepad(resolved.value);
+  owners.push(owner);
+  return { owner, context: resolved.value };
+}
+
 function reconcile(owner: FactoryNotepadOwner): ReconciliationSummary {
   const result = reconcilePendingEscalations(owner);
   if (!result.ok) throw new Error(result.error.message);
@@ -542,6 +587,93 @@ describe("pending escalation reconciliation", () => {
         .map((alarm) => alarm.code)
         .sort(),
     ).toEqual(["HUMAN_ACTION_REQUIRED", "PENDING_TOOL_CALL"]);
+  });
+
+  it("upgrades a pre-claim notepad, reconciles its pending escalation, and accepts new work", () => {
+    const { owner, context } = openLegacy();
+    const columns = owner.db.connection
+      .prepare("PRAGMA table_info('factory_intent_log')")
+      .all() as unknown as { readonly name: string; readonly type: string }[];
+    expect(columns.find((column) => column.name === "claim_token")?.type).toBe("TEXT");
+    expect(columns.find((column) => column.name === "claim_expires_at")?.type).toBe("INTEGER");
+    // The pre-claim row survived and is readable through claim-aware readers.
+    expect(listPendingIntents(owner.db).map((intent) => intent.intentId)).toEqual(["legacy-intent"]);
+
+    // Reconciliation takes over the claim-less row and marks it, without replaying the escalation.
+    const reconciled = reconcilePendingEscalations(owner);
+    expect(reconciled.ok).toBe(true);
+    if (!reconciled.ok) return;
+    expect(reconciled.value).toEqual({ confirmed: 1, written: 1 });
+    expect(alarms(owner).map((alarm) => alarm.code)).toEqual(["PENDING_TOOL_CALL"]);
+    expect(intentStates(owner)).toEqual(["pending"]);
+
+    // The upgraded table accepts claim-bearing work and settles it normally.
+    const escalated = escalateToHuman(owner, { requestId: "req-after-upgrade", reasonCode: "BLOCKED" });
+    expect(escalated.status).toBe("escalated");
+    expect(alarms(owner).map((alarm) => alarm.code).sort()).toEqual([
+      "HUMAN_ACTION_REQUIRED",
+      "PENDING_TOOL_CALL",
+    ]);
+
+    // A later open finds the current shape and changes nothing.
+    owner.close();
+    const reopened = openFactoryNotepad(context);
+    owners.push(reopened);
+    const reopenedColumns = (
+      reopened.db.connection.prepare("PRAGMA table_info('factory_intent_log')").all() as unknown as {
+        readonly name: string;
+      }[]
+    ).map((column) => column.name);
+    expect(reopenedColumns).toHaveLength(9);
+    expect(reopenedColumns).toEqual(
+      expect.arrayContaining(["claim_token", "claim_expires_at", "intent_id", "idempotency_key"]),
+    );
+    expect(rowCount(reopened, "factory_intent_log")).toBe(2);
+    expect(rowCount(reopened, "factory_alarm_log")).toBe(2);
+  });
+
+  it("counts a marker written during the takeover as confirmed, not written", () => {
+    const owner = open();
+    const recorded = recordIntent(owner.db, {
+      cellId: null,
+      intentType: "tool_call",
+      resourceRef: "escalate_to_human:BLOCKED",
+      idempotencyKey: "escalate_to_human:req-raced-marker",
+    });
+    if (!recorded.ok || recorded.value.outcome !== "recorded") {
+      throw new Error("the pending intent was not recorded");
+    }
+    owner.db.connection
+      .prepare("UPDATE factory_intent_log SET claim_expires_at = 0 WHERE intent_id = ?")
+      .run(recorded.value.intent.intentId);
+
+    // A rival writes the marker between this pass's confirming read and its takeover. The trigger
+    // fires on the takeover fence itself, so the row exists before that transaction looks it up,
+    // exercising the "found after takeover" branch without timing.
+    owner.db.connection.exec(`
+      CREATE TRIGGER write_marker_during_takeover BEFORE UPDATE ON factory_intent_log
+      WHEN NEW.claim_token IS NOT NULL
+      BEGIN
+        INSERT INTO factory_alarm_log
+          (alarm_id, factory_id, alarm_type, code, occurrence_id, intent_id,
+           reason_code, state, created_at, acknowledged_at, acknowledged_by)
+        VALUES
+          ('raced-marker', '${owner.factoryId}', 'ESCALATE_ALARM', 'PENDING_TOOL_CALL',
+           NEW.intent_id, NEW.intent_id, 'RECONCILIATION_REQUIRED', 'open',
+           '2026-01-01T00:00:00.000Z', NULL, NULL);
+      END
+    `);
+    try {
+      const result = reconcilePendingEscalations(owner);
+      expect(result.ok).toBe(true);
+      if (!result.ok) return;
+      // The takeover's own write path found a marker already there: nothing was inserted this pass.
+      expect(result.value).toEqual({ confirmed: 1, written: 0 });
+    } finally {
+      owner.db.connection.exec("DROP TRIGGER write_marker_during_takeover");
+    }
+    expect(alarms(owner).map((alarm) => alarm.alarmId)).toEqual(["raced-marker"]);
+    expect(intentStates(owner)).toEqual(["pending"]);
   });
 
   it("refuses a live claim from the request path without sleeping, then settles it after expiry", () => {

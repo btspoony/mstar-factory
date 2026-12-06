@@ -76,6 +76,44 @@ const COLUMNS =
 
 const BUSY_TIMEOUT_MS = 5_000;
 
+/** Claim columns a notepad written before claims existed lacks; both are nullable additions. */
+const CLAIM_COLUMNS = [
+  ["claim_token", "TEXT"],
+  ["claim_expires_at", "INTEGER"],
+] as const;
+
+/** The current column names of `factory_intent_log`; empty only if the table is somehow absent. */
+function intentColumns(connection: DatabaseSync): ReadonlySet<string> {
+  const rows = connection.prepare("PRAGMA table_info('factory_intent_log')").all() as unknown as {
+    readonly name: string;
+  }[];
+  return new Set(rows.map((row) => row.name));
+}
+
+/**
+ * Adds the claim columns to an older notepad in place. Existing rows survive because both columns
+ * are nullable, so no rebuild is needed. The transaction and its under-lock recheck make concurrent
+ * first opens idempotent: a second process that waited on the writer lock re-reads the columns and
+ * adds nothing.
+ */
+function upgradeIntentClaims(connection: DatabaseSync): void {
+  const present = intentColumns(connection);
+  if (CLAIM_COLUMNS.every(([name]) => present.has(name))) return;
+  connection.exec("BEGIN IMMEDIATE");
+  try {
+    const locked = intentColumns(connection);
+    for (const [name, type] of CLAIM_COLUMNS) {
+      if (!locked.has(name)) {
+        connection.exec(`ALTER TABLE factory_intent_log ADD COLUMN ${name} ${type}`);
+      }
+    }
+    connection.exec("COMMIT");
+  } catch (cause) {
+    if (connection.isTransaction) connection.exec("ROLLBACK");
+    throw cause;
+  }
+}
+
 /**
  * Safety margin over one full busy-timeout wait: a stalled holder may spend the whole timeout on a
  * single protected write and still needs room to finish its remaining writes before it is fenced.
@@ -98,6 +136,7 @@ export function openFactoryNotepadDb(factoryDir: string): FactoryNotepadDb {
     connection.exec(`PRAGMA busy_timeout = ${BUSY_TIMEOUT_MS}`);
     connection.exec("PRAGMA journal_mode = WAL");
     connection.exec(SCHEMA);
+    upgradeIntentClaims(connection);
   } catch (cause) {
     // The caller gets no handle, so it cannot close this connection itself.
     connection.close();
