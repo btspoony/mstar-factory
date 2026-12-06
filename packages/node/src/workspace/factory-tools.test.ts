@@ -791,6 +791,55 @@ describe("claim lease timing", () => {
     expect(alarms(owner)).toEqual([]);
   });
 
+  it("fails a committed redelivery whose action alarm read crosses the deadline", () => {
+    const owner = open();
+    const recorded = recordIntent(owner.db, {
+      cellId: null,
+      intentType: "tool_call",
+      resourceRef: "escalate_to_human:BLOCKED",
+      idempotencyKey: "escalate_to_human:req-late-alarm",
+    });
+    if (!recorded.ok || recorded.value.outcome !== "recorded") {
+      throw new Error("the winner's intent was not recorded");
+    }
+    const { intent, claimToken } = recorded.value;
+    // The winner's action alarm is durable before the redelivery reads it.
+    const written = recordAlarm(owner.db, {
+      factoryId: owner.factoryId,
+      source: { code: "HUMAN_ACTION_REQUIRED", intentId: intent.intentId, reasonCode: "BLOCKED" },
+      claim: { intentId: intent.intentId, claimToken, resourceRef: "escalate_to_human:BLOCKED" },
+    });
+    if (!written.ok) throw new Error("the winner's action alarm was not recorded");
+    if (!markIntentCommitted(owner.db, intent.intentId, claimToken).ok) {
+      throw new Error("the winner's intent was not committed");
+    }
+    const before = alarms(owner);
+    const start = Date.now();
+    let samples = 0;
+    const clock: EscalationClock = {
+      // Deadline and redelivery entry are on time; the sample after the alarm read crosses it.
+      now: () => (samples++ < 2 ? start : start + 5_001),
+      sleep: () => {
+        throw new Error("a committed redelivery must not poll");
+      },
+    };
+    const duplicate = escalateToHuman(
+      owner,
+      { requestId: "req-late-alarm", reasonCode: "BLOCKED" },
+      clock,
+    );
+
+    expect(samples).toBe(3);
+    expect(duplicate.status).toBe("failed");
+    expect(duplicate.code).toBeNull();
+    expect(duplicate.intentId).toBe(intent.intentId);
+    expect(duplicate.alarm).toBeNull();
+    expect(intentStates(owner)).toEqual(["committed"]);
+    // The durable action alarm the late read found is untouched, not consumed or acknowledged.
+    expect(before.map((alarm) => alarm.code)).toEqual(["HUMAN_ACTION_REQUIRED"]);
+    expect(alarms(owner)).toEqual(before);
+  });
+
   it("fails a first-read miss that meets a committed rival under the lock at expiry", () => {
     const owner = open();
     const start = Date.now();
