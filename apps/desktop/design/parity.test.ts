@@ -624,6 +624,31 @@ describe("compareParity", () => {
     console.log(formatParity(escapedMatch));
     expect(escapedMatch.ok).toBe(true);
 
+    // An escaped quote or parenthesis outside a string is part of the condition, not a delimiter.
+    const tagQuote = '@supports selector(.tag\\")';
+    const tagParen = "@supports selector(.tag\\()";
+    const tagKey = (condition: string): string =>
+      `${condition} [data-unit="thinking"] .thinking-dots > i|animation`;
+    for (const condition of [tagQuote, tagParen]) {
+      const match = compare({
+        fixture: { ...fixture, styles: withDotKey(tagKey(condition)) },
+        indexHtml: indexHtml.replace(dotRule, scoped(condition)),
+      });
+      console.log(formatParity(match));
+      expect(match.ok, condition).toBe(true);
+    }
+
+    // Different escaped values are still different conditions.
+    const escapeReport = compare({
+      fixture: { ...fixture, styles: withDotKey(tagKey(tagQuote)) },
+      indexHtml: indexHtml.replace(dotRule, scoped(tagParen)),
+    });
+    console.log(formatParity(escapeReport));
+    expect(escapeReport.ok).toBe(false);
+    const escapeDetails = escapeReport.differences.map((difference) => difference.detail);
+    expect(escapeDetails).toContain(`${tagKey(tagQuote)}: expected blink 1.2s infinite, not declared`);
+    expect(escapeDetails).toContain(`${tagKey(tagParen)}: not in the baseline`);
+
     // A different quoted value is still a different condition.
     const other = '@supports selector([data-label=")"])';
     const otherKey = `${other} [data-unit="thinking"] .thinking-dots > i|animation`;

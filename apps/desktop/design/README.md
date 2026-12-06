@@ -41,8 +41,8 @@ design history only; it is gitignored and is not a repository baseline.
   override fails even while the unconditional declaration stays correct. Both directions build the
   key from the same structured halves: the at-rule context is consumed token by token — including a
   function-form prelude such as `selector(...)` — to the end of its balanced parentheses whatever the
-  whitespace around it, with parentheses inside quoted strings and escaped quotes ignored, and
-  compared verbatim, while only the selector is
+  whitespace around it, with parentheses inside quoted strings and backslash escapes consumed
+  before a quote or parenthesis is read, and compared verbatim, while only the selector is
   normalized, so `.thinking-dots>i` and `.thinking-dots > i` compare equal and
   `@scope (body#conversation)` never equals `@scope (body)` or `@scope  (body)`.
 - The document follows an XHTML subset: double-quoted attributes only, every element explicitly

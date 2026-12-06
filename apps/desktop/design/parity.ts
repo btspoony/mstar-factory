@@ -112,11 +112,16 @@ function normalizeSelector(selector: string): string {
 /** Words that continue an at-rule prelude; no selector in either document starts with one. */
 const CONTEXT_WORD = /^(?:and|or|not|only|to|all|print|screen|speech)$/i;
 
-/** The index just past the parentheses that open at `index`, nesting counted outside quoted strings. */
+/** The index just past the parentheses that open at `index`, nesting counted outside strings and escapes. */
 function skipParentheses(text: string, index: number): number {
   let depth = 0;
   while (index < text.length) {
     const character = text[index];
+    // An escape consumes the next character, so `\"` or `\(` inside an identifier is not a delimiter.
+    if (character === "\\") {
+      index += 2;
+      continue;
+    }
     if (character === '"' || character === "'") {
       index += 1;
       while (index < text.length && text[index] !== character) index += text[index] === "\\" ? 2 : 1;
