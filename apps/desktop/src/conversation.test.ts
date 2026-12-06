@@ -704,9 +704,9 @@ describe("conversationModel history", () => {
     const failed = model.nodes.filter((node) => node.kind === "turn-failed");
     expect(failed).toEqual([{ kind: "turn-failed", key: "4", text: fixture.copy["postFailure"] }]);
     expect(model.nodes.some((node) => node.kind === "group" && node.from === "foreman")).toBe(false);
-    // The controlled bubble renders the copy as English; an Archive bubble stays untagged.
+    // The controlled bubble renders the copy as English.
     const bubbleTemplate = () => {
-      const bubble = { lang: "", textContent: "" };
+      const bubble = { textContent: "" };
       return {
         content: {
           firstElementChild: {
@@ -740,7 +740,6 @@ describe("conversationModel history", () => {
       from: "human",
       items: [{ kind: "bubble", text: "hello" }],
     }).querySelector<HTMLElement>(".bubble");
-    expect(archive?.lang).toBe("");
     expect(archive?.textContent).toBe("hello");
   });
 

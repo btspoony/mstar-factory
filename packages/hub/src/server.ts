@@ -486,8 +486,9 @@ async function handle(
     const admission = await episodes.turn({ factoryId: factory.id, turnId, text });
     if (admission.status === "busy") return reject(res, 409, "BUSY", "another turn is in flight");
     if (admission.status === "refused") {
-      // A stopping Hub or a latched lease is transient: the desktop retries instead of resending.
-      if (admission.reason === "hub-stopping" || admission.reason === "latched") {
+      // A stopping Hub is transient, so the desktop retries; a latched lease is terminal until
+      // restart and falls through to TURN_REFUSED.
+      if (admission.reason === "hub-stopping") {
         return reject(res, 503, "CONVERSATION_UNAVAILABLE", "the conversation is unavailable", {
           reason: admission.reason,
         });

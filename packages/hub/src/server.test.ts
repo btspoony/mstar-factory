@@ -2630,8 +2630,9 @@ ${body}
     expect(JSON.stringify(sent.body)).not.toContain("hello there");
   });
 
-  it("keeps 422 for the unmeasurable and sdk-unavailable refusals", async () => {
-    for (const reason of ["unmeasurable", "sdk-unavailable"] as const) {
+  it("keeps 422 for the unmeasurable, sdk-unavailable and latched refusals", async () => {
+    // A latched lease is terminal until restart, so it is refused rather than retried.
+    for (const reason of ["unmeasurable", "sdk-unavailable", "latched"] as const) {
       const { service } = conversationEpisodes(() => ({ status: "refused", reason }));
       const { base } = await startHub(0, undefined, { episodes: service });
       await createFactory(base);
@@ -2643,20 +2644,18 @@ ${body}
     }
   });
 
-  it("answers 503 CONVERSATION_UNAVAILABLE for a stopping Hub or a latched lease", async () => {
-    for (const reason of ["hub-stopping", "latched"] as const) {
-      const { service } = conversationEpisodes(() => ({ status: "refused", reason }));
-      const { base } = await startHub(0, undefined, { episodes: service });
-      await createFactory(base);
+  it("answers 503 CONVERSATION_UNAVAILABLE while the Hub is stopping", async () => {
+    const { service } = conversationEpisodes(() => ({ status: "refused", reason: "hub-stopping" }));
+    const { base } = await startHub(0, undefined, { episodes: service });
+    await createFactory(base);
 
-      const sent = await send(base, "POST", "/foreman/messages", { turnId: TURN_ID, text: "hello there" });
+    const sent = await send(base, "POST", "/foreman/messages", { turnId: TURN_ID, text: "hello there" });
 
-      expect(sent.status).toBe(503);
-      expect(anErrorBody(sent.body)).toEqual({
-        code: "CONVERSATION_UNAVAILABLE",
-        details: { reason },
-      });
-    }
+    expect(sent.status).toBe(503);
+    expect(anErrorBody(sent.body)).toEqual({
+      code: "CONVERSATION_UNAVAILABLE",
+      details: { reason: "hub-stopping" },
+    });
   });
 
   it("GET /foreman/conversation answers the projection and the in-flight marker", async () => {
