@@ -93,10 +93,11 @@ function intentColumns(connection: DatabaseSync): ReadonlySet<string> {
 /**
  * Adds the claim columns to an older notepad in place and gives its pending rows a fresh claim.
  * Existing rows survive because both columns are nullable, so no rebuild is needed. The backfill
- * keeps a pre-claim pending row from being takeover-eligible the moment the columns appear: any
- * pre-upgrade owner keeps the normal claim grace period to finish its commit. The transaction and
- * its under-lock recheck make concurrent first opens idempotent: a second process that waited on
- * the writer lock re-reads the columns and changes nothing.
+ * runs only when this transaction actually adds a column: it keeps a pre-claim pending row from
+ * being takeover-eligible the moment the columns appear, while an opener that finds the current
+ * schema must not re-claim a row whose claim was released after migration. The transaction and its
+ * under-lock recheck make concurrent first opens idempotent: a second process that waited on the
+ * writer lock re-reads the columns and changes nothing.
  */
 function upgradeIntentClaims(connection: DatabaseSync): void {
   const present = intentColumns(connection);
@@ -104,18 +105,23 @@ function upgradeIntentClaims(connection: DatabaseSync): void {
   connection.exec("BEGIN IMMEDIATE");
   try {
     const locked = intentColumns(connection);
+    let added = false;
     for (const [name, type] of CLAIM_COLUMNS) {
       if (!locked.has(name)) {
         connection.exec(`ALTER TABLE factory_intent_log ADD COLUMN ${name} ${type}`);
+        added = true;
       }
     }
-    // Only rows the old shape could produce match: both claim columns absent, still pending.
-    connection
-      .prepare(
-        `UPDATE factory_intent_log SET claim_token = ?, claim_expires_at = ?
-          WHERE state = 'pending' AND claim_token IS NULL AND claim_expires_at IS NULL`,
-      )
-      .run(randomUUID(), Date.now() + INTENT_CLAIM_TTL_MS);
+    // Only the pre-claim -> current migration backfills; a later opener that finds the columns
+    // already present leaves released claims for the recovery path to take over normally.
+    if (added) {
+      connection
+        .prepare(
+          `UPDATE factory_intent_log SET claim_token = ?, claim_expires_at = ?
+            WHERE state = 'pending' AND claim_token IS NULL AND claim_expires_at IS NULL`,
+        )
+        .run(randomUUID(), Date.now() + INTENT_CLAIM_TTL_MS);
+    }
     connection.exec("COMMIT");
   } catch (cause) {
     if (connection.isTransaction) connection.exec("ROLLBACK");

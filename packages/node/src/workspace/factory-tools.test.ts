@@ -669,6 +669,24 @@ describe("pending escalation reconciliation", () => {
     expect(rowCount(reopened, "factory_alarm_log")).toBe(2);
   });
 
+  it("leaves a released pending claim alone when a current-shape notepad reopens", () => {
+    const { owner, context } = openLegacy();
+    // The migrated owner gives its claim back; a later open must not re-claim it for another TTL.
+    owner.db.connection.exec(
+      "UPDATE factory_intent_log SET claim_token = NULL, claim_expires_at = NULL WHERE intent_id = 'legacy-intent'",
+    );
+    owner.close();
+
+    const reopened = openFactoryNotepad(context);
+    owners.push(reopened);
+    const row = reopened.db.connection
+      .prepare(
+        "SELECT claim_token, claim_expires_at FROM factory_intent_log WHERE intent_id = 'legacy-intent'",
+      )
+      .get();
+    expect(row).toEqual({ claim_token: null, claim_expires_at: null });
+  });
+
   it("counts a marker written during the takeover as confirmed, not written", () => {
     const owner = open();
     const recorded = recordIntent(owner.db, {

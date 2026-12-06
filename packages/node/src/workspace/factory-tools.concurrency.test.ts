@@ -1,4 +1,5 @@
 import { spawn } from "node:child_process";
+import { once } from "node:events";
 import { mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -12,6 +13,7 @@ import type { EscalationResult } from "./factory-tools.js";
 import { listPendingIntents, markIntentCommitted, recordIntent } from "./intent-log.js";
 
 const CHILD_PATH = fileURLToPath(new URL("./factory-tools.concurrency-child.ts", import.meta.url));
+const MIGRATION_CHILD_PATH = fileURLToPath(new URL("./intent-migration-child.ts", import.meta.url));
 
 const dirs: string[] = [];
 const owners: FactoryNotepadOwner[] = [];
@@ -256,4 +258,43 @@ describe("same-key escalation across processes", () => {
     expect(listPendingIntents(owner.db).map((intent) => intent.intentId)).toEqual(["legacy-intent"]);
     expect(codes(owner)).toEqual(["HUMAN_ACTION_REQUIRED", "HUMAN_ACTION_REQUIRED"]);
   }, 30_000);
+
+  it("does not re-claim a released row when a waiting opener finds the migrated schema", async () => {
+    const stateDir = newStateDir();
+    seedPreClaimNotepad(stateDir);
+    const resolved = resolveFactoryRuntimeContext({ stateDir, factoryId: "factory-1" });
+    if (!resolved.ok) throw new Error(resolved.error.message);
+
+    // The child's outer probe sees the pre-claim schema; at its lock request a rival commits the
+    // migration and releases the legacy claim, so its under-lock recheck finds a current schema.
+    const child = spawn(process.execPath, [MIGRATION_CHILD_PATH, resolved.value.factoryDir], {
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    let stdout = "";
+    let stderr = "";
+    child.stdout.setEncoding("utf8").on("data", (chunk: string) => {
+      stdout += chunk;
+    });
+    child.stderr.setEncoding("utf8").on("data", (chunk: string) => {
+      stderr += chunk;
+    });
+    const [code] = (await once(child, "close")) as [number | null];
+    expect(code, stderr).toBe(0);
+    expect(stdout).toContain("opened");
+
+    const check = new DatabaseSync(join(resolved.value.factoryDir, "notepad.sqlite"), {
+      readOnly: true,
+    });
+    try {
+      const row = check
+        .prepare(
+          "SELECT claim_token, claim_expires_at FROM factory_intent_log WHERE intent_id = 'legacy-intent'",
+        )
+        .get();
+      // Only the opener that added the columns may backfill; this one added none.
+      expect(row).toEqual({ claim_token: null, claim_expires_at: null });
+    } finally {
+      check.close();
+    }
+  }, 20_000);
 });
