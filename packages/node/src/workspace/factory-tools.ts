@@ -1,4 +1,4 @@
-import type { FactoryId } from "../domain/index.ts";
+import { err, ok, type FactoryId, type Result } from "../domain/index.ts";
 import {
   CALLER_REASON_CODES,
   findAlarm,
@@ -57,7 +57,7 @@ const MAX_REQUEST_ID = 128;
 const CONTROL_CHARS = /[\u0000-\u001F\u007F]/;
 const IDENTITY_PREFIX = `${ESCALATE_OPERATION}:`;
 
-interface EscalateInput {
+export interface EscalationInput {
   readonly requestId: string;
   readonly reasonCode: CallerReasonCode;
 }
@@ -77,8 +77,11 @@ function callerReasonCode(value: unknown): value is CallerReasonCode {
   return typeof value === "string" && (CALLER_REASON_CODES as readonly string[]).includes(value);
 }
 
-/** The whole input is exactly `{requestId, reasonCode}`; any legacy or unknown field refuses. */
-function parseInput(args: unknown): EscalateInput | null {
+/**
+ * The whole input is exactly `{requestId, reasonCode}`; any legacy or unknown field refuses. Both
+ * adapters call this before touching a factory directory, so one validator decides the boundary.
+ */
+export function escalationInput(args: unknown): EscalationInput | null {
   if (args === null || typeof args !== "object" || Array.isArray(args)) return null;
   const keys = Object.keys(args);
   if (keys.length !== 2 || !keys.includes("requestId") || !keys.includes("reasonCode")) return null;
@@ -241,7 +244,7 @@ function existingIntent(
 function execute(
   db: FactoryNotepadDb,
   factoryId: FactoryId,
-  input: EscalateInput,
+  input: EscalationInput,
 ): EscalationResult {
   const recorded = recordIntent(db, {
     cellId: null,
@@ -282,7 +285,7 @@ function execute(
  */
 export function escalateToHuman(owner: FactoryNotepadOwner, args: unknown): EscalationResult {
   const factoryId = owner.factoryId;
-  const input = parseInput(args);
+  const input = escalationInput(args);
   if (input === null) return refused(factoryId, rawRequestId(args), null, COPY.refused);
   if (owner.closed) return refused(factoryId, input.requestId, null, COPY.refused);
   try {
@@ -301,19 +304,24 @@ function escalationRequestId(intent: IntentRecord): string | null {
 /**
  * Restart discovery: every pending intent of this operation is reported as
  * `reconciliation_required` with one deduplicated `PENDING_TOOL_CALL` alarm. Nothing is replayed,
- * and the pending rows keep blocking sleep through `listPendingIntents`.
+ * and the pending rows keep blocking sleep through `listPendingIntents`. A discovery read that fails
+ * is a controlled error, never an empty queue; the adapter must refuse admission rather than
+ * continue as if nothing were pending.
  */
 export function reconcilePendingEscalations(
   owner: FactoryNotepadOwner,
-): readonly EscalationResult[] {
-  if (owner.closed) return [];
-  let pending: readonly IntentRecord[];
-  try {
-    pending = listPendingIntents(owner.db);
-  } catch {
-    return [];
+): Result<readonly EscalationResult[]> {
+  if (owner.closed) {
+    return err("FACTORY_NOTEPAD_UNAVAILABLE", "The factory notepad owner is closed");
   }
-  const db = owner.db;
+  let pending: readonly IntentRecord[];
+  let db: FactoryNotepadDb;
+  try {
+    db = owner.db;
+    pending = listPendingIntents(db);
+  } catch {
+    return err("FACTORY_NOTEPAD_UNAVAILABLE", "The pending factory intents could not be read");
+  }
   const results: EscalationResult[] = [];
   for (const intent of pending) {
     if (intent.intentType !== "tool_call") continue;
@@ -321,5 +329,5 @@ export function reconcilePendingEscalations(
     if (requestId === null) continue;
     results.push(pendingReconciliation(db, owner.factoryId, requestId, intent.intentId));
   }
-  return results;
+  return ok(results);
 }

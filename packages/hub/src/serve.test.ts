@@ -19,10 +19,13 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   appendArchiveEntry,
   cellId,
+  escalateToHuman,
   factoryId,
+  listPendingIntents,
   openFactoryNotepad,
   openLeaseDb,
   resolveFactoryRuntimeContext,
+  type FactoryId,
   type LeaseDb,
 } from "@mstar-factory/node";
 import type { GuardReport } from "./dsh/guard.js";

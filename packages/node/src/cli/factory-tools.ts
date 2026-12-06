@@ -3,7 +3,7 @@ import { realpathSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { openFactoryNotepad } from "../workspace/factory-notepad.ts";
 import { resolveFactoryRuntimeContext } from "../workspace/factory-runtime-context.ts";
-import { escalateToHuman, type EscalationResult } from "../workspace/factory-tools.ts";
+import { escalateToHuman, escalationInput, type EscalationResult } from "../workspace/factory-tools.ts";
 
 export type Output = (text: string) => void;
 
@@ -55,6 +55,11 @@ export function cli(argv: readonly string[], out: Output): number {
     return usage(out);
   }
 
+  // The core's own closed-input rule runs before any directory or notepad access, so a bad value
+  // leaves a fresh state directory untouched.
+  const input = escalationInput({ requestId, reasonCode });
+  if (input === null) return usage(out);
+
   // The canonical resolver is the only factory-root authority; there is no directory argument.
   const resolved = resolveFactoryRuntimeContext({ stateDir, factoryId });
   if (!resolved.ok) {
@@ -81,7 +86,7 @@ export function cli(argv: readonly string[], out: Output): number {
 
   let result: EscalationResult;
   try {
-    result = escalateToHuman(owner, { requestId, reasonCode });
+    result = escalateToHuman(owner, input);
   } finally {
     owner.close();
   }
