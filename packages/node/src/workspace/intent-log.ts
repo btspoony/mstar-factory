@@ -144,12 +144,6 @@ export type RecordedIntent =
   | { readonly outcome: "recorded"; readonly intent: IntentRecord; readonly claimToken: string }
   | { readonly outcome: "duplicate"; readonly intent: IntentRecord };
 
-/** What a second caller learns when it tries to take over a pending intent. */
-export type IntentClaim =
-  | { readonly outcome: "claimed"; readonly intent: IntentRecord; readonly claimToken: string }
-  | { readonly outcome: "pending"; readonly intent: IntentRecord }
-  | { readonly outcome: "settled"; readonly intent: IntentRecord };
-
 /** The read-only state a waiting duplicate needs: no transaction, so no writer lock is taken. */
 export interface IntentProbe {
   readonly intent: IntentRecord;
@@ -301,48 +295,6 @@ export function listPendingIntents(
       ...(limit === undefined ? [] : [limit]),
     ) as unknown as IntentRow[];
   return rows.map(toRecord);
-}
-
-/**
- * Takes over a pending intent whose claim is absent or lapsed. The conditional update is the fence:
- * a live claim is never stolen, and the previous owner's terminal transition then fails.
- */
-export function claimPendingIntent(
-  db: FactoryNotepadDb,
-  intentId: string,
-  options: { readonly nowMs?: number } = {},
-): Result<IntentClaim> {
-  const now = options.nowMs ?? Date.now();
-  const claimToken = randomUUID();
-
-  db.connection.exec("BEGIN IMMEDIATE");
-  try {
-    const row = findById(db, intentId);
-    if (row === undefined) {
-      db.connection.exec("COMMIT");
-      return err("NOT_FOUND", "No intent with that id", { intentId });
-    }
-    const intent = toRecord(row);
-    if (intent.state !== "pending") {
-      db.connection.exec("COMMIT");
-      return ok({ outcome: "settled", intent });
-    }
-
-    const taken = db.connection
-      .prepare(
-        `UPDATE factory_intent_log SET claim_token = ?, claim_expires_at = ?
-          WHERE intent_id = ? AND state = 'pending'
-            AND (claim_expires_at IS NULL OR claim_expires_at <= ?)`,
-      )
-      .run(claimToken, now + INTENT_CLAIM_TTL_MS, intentId, now);
-    db.connection.exec("COMMIT");
-    return taken.changes === 0
-      ? ok({ outcome: "pending", intent })
-      : ok({ outcome: "claimed", intent, claimToken });
-  } catch (cause) {
-    if (db.connection.isTransaction) db.connection.exec("ROLLBACK");
-    throw cause;
-  }
 }
 
 /** Gives a pending intent back to the next observer; a failed release is covered by the expiry. */
