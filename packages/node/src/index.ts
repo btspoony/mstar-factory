@@ -14,10 +14,10 @@ export {
   acknowledgeAlarm,
   listAlarms,
   recordAlarm,
+  ALARM_MESSAGES,
   DEFAULT_ALARM_READ_LIMIT,
-  MAX_ACKNOWLEDGED_BY_CODE_POINTS,
   MAX_ALARM_READ_LIMIT,
-  MAX_ALARM_SUMMARY_CODE_POINTS,
+  OPERATOR_ID_PATTERN,
   type AlarmCode,
   type AlarmCursor,
   type AlarmPage,
@@ -25,6 +25,9 @@ export {
   type AlarmSource,
   type AlarmState,
   type AlarmType,
+  type CallerReasonCode,
+  type ReasonCode,
+  type SystemReasonCode,
 } from "./workspace/alarm-log.ts";
 export * from "./workspace/factory-runtime-context.ts";
 export * from "./workspace/factory-notepad.ts";

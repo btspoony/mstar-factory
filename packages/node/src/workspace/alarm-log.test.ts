@@ -5,11 +5,12 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   acknowledgeAlarm,
+  ALARM_MESSAGES,
   listAlarms,
   recordAlarm,
   MAX_ALARM_READ_LIMIT,
-  MAX_ALARM_SUMMARY_CODE_POINTS,
   type AlarmProjection,
+  type CallerReasonCode,
 } from "./alarm-log.js";
 import { factoryId } from "../domain/ids.js";
 import { resolveFactoryRuntimeContext } from "./factory-runtime-context.js";
@@ -38,11 +39,14 @@ function open(stateDir: string, id = "factory-1"): FactoryNotepadOwner {
   return owner;
 }
 
-function record(owner: FactoryNotepadOwner, intentId: string, summary = "Human action requested"): AlarmProjection {
+function record(
+  owner: FactoryNotepadOwner,
+  intentId: string,
+  reasonCode: CallerReasonCode = "ACTION_REQUIRED",
+): AlarmProjection {
   const result = recordAlarm(owner.db, {
     factoryId: owner.factoryId,
-    source: { code: "HUMAN_ACTION_REQUIRED", intentId },
-    summary,
+    source: { code: "HUMAN_ACTION_REQUIRED", intentId, reasonCode },
   });
   if (!result.ok) throw new Error(result.error.message);
   return result.value.alarm;
@@ -55,7 +59,7 @@ function rowCount(owner: FactoryNotepadOwner): number {
   return row.count;
 }
 
-/** The projection's exact key set; a field added to the read shape must be a deliberate change. */
+/** The projection's exact key set; a field added to the read shape must be deliberate. */
 const PROJECTION_KEYS = [
   "acknowledgedAt",
   "acknowledgedBy",
@@ -64,9 +68,10 @@ const PROJECTION_KEYS = [
   "createdAt",
   "factoryId",
   "intentId",
+  "message",
   "occurrenceId",
+  "reasonCode",
   "state",
-  "summary",
   "type",
 ];
 
@@ -130,34 +135,107 @@ afterEach(async () => {
 });
 
 describe("recordAlarm", () => {
-  it("maps each code to its source identity and returns the controlled projection", () => {
+  it("persists only the closed reason code and derives the fixed message", () => {
     const owner = open(newDir("mstar-alarm-"));
 
     const action = record(owner, "intent-1");
     const carrier = recordAlarm(owner.db, {
       factoryId: owner.factoryId,
       source: { code: "CARRIER_UNAVAILABLE", attemptId: "attempt-1" },
-      summary: "Factory action carrier unavailable before provider request",
     });
     const pending = recordAlarm(owner.db, {
       factoryId: owner.factoryId,
       source: { code: "PENDING_TOOL_CALL", intentId: "intent-2" },
-      summary: "A previous escalation is pending reconciliation",
     });
     if (!carrier.ok || !pending.ok) throw new Error("fixture alarm was refused");
 
     expect(action.type).toBe("ESCALATE_ALARM");
+    expect(action.code).toBe("HUMAN_ACTION_REQUIRED");
+    expect(action.reasonCode).toBe("ACTION_REQUIRED");
+    expect(action.message).toBe(ALARM_MESSAGES.ACTION_REQUIRED);
     expect(action.occurrenceId).toBe("intent-1");
     expect(action.intentId).toBe("intent-1");
-    expect(carrier.value.alarm.code).toBe("CARRIER_UNAVAILABLE");
+    expect(carrier.value.alarm.reasonCode).toBe("CARRIER_UNAVAILABLE");
+    expect(carrier.value.alarm.message).toBe(ALARM_MESSAGES.CARRIER_UNAVAILABLE);
     expect(carrier.value.alarm.occurrenceId).toBe("attempt-1");
     expect(carrier.value.alarm.intentId).toBeNull();
+    expect(pending.value.alarm.reasonCode).toBe("RECONCILIATION_REQUIRED");
+    expect(pending.value.alarm.message).toBe(ALARM_MESSAGES.RECONCILIATION_REQUIRED);
     expect(pending.value.alarm.occurrenceId).toBe("intent-2");
-    expect(pending.value.alarm.intentId).toBe("intent-2");
-    expect(action.state).toBe("open");
-    expect(action.acknowledgedAt).toBeNull();
-    expect(action.acknowledgedBy).toBeNull();
     expect(Object.keys(action).sort()).toEqual(PROJECTION_KEYS);
+
+    // The row persists the code only: no message, summary, or other derived text column.
+    const row = owner.db.connection
+      .prepare("SELECT * FROM factory_alarm_log WHERE alarm_id = ?")
+      .get(action.alarmId) as unknown as Record<string, unknown>;
+    expect(row["reason_code"]).toBe("ACTION_REQUIRED");
+    expect(Object.keys(row)).not.toContain("message");
+    expect(Object.keys(row)).not.toContain("summary");
+    expect(Object.values(row)).not.toContain(ALARM_MESSAGES.ACTION_REQUIRED);
+  });
+
+  it("accepts every caller-selectable reason code and derives each message", () => {
+    const owner = open(newDir("mstar-alarm-"));
+    const codes: readonly CallerReasonCode[] = [
+      "ACTION_REQUIRED",
+      "CLARIFICATION_REQUIRED",
+      "REVIEW_REQUIRED",
+      "BLOCKED",
+      "OTHER",
+    ];
+
+    for (const [index, code] of codes.entries()) {
+      const alarm = record(owner, `intent-${index}`, code);
+      expect(alarm.reasonCode, code).toBe(code);
+      expect(alarm.message, code).toBe(ALARM_MESSAGES[code]);
+    }
+  });
+
+  it("refuses unknown, alias, case-variant, and system-only reason codes before any row", () => {
+    const owner = open(newDir("mstar-alarm-"));
+    const invalid = [
+      "ACTION",
+      "action_required",
+      "ACTION-REQUIRED",
+      " action_required ",
+      "CARRIER_UNAVAILABLE",
+      "RECONCILIATION_REQUIRED",
+      "",
+    ];
+
+    for (const [index, reasonCode] of invalid.entries()) {
+      const result = recordAlarm(owner.db, {
+        factoryId: owner.factoryId,
+        source: {
+          code: "HUMAN_ACTION_REQUIRED",
+          intentId: `intent-${index}`,
+          reasonCode: reasonCode as CallerReasonCode,
+        },
+      });
+      expect(result.ok, reasonCode).toBe(false);
+      if (!result.ok) expect(result.error.code).toBe("ALARM_INVALID");
+    }
+    expect(rowCount(owner)).toBe(0);
+  });
+
+  it("refuses legacy summary/message/detail and unknown fields before any row", () => {
+    const owner = open(newDir("mstar-alarm-"));
+    const legacy = [
+      { factoryId: owner.factoryId, source: { code: "HUMAN_ACTION_REQUIRED", intentId: "i", reasonCode: "OTHER" }, summary: "free text" },
+      { factoryId: owner.factoryId, source: { code: "HUMAN_ACTION_REQUIRED", intentId: "i", reasonCode: "OTHER" }, message: "free text" },
+      { factoryId: owner.factoryId, source: { code: "HUMAN_ACTION_REQUIRED", intentId: "i", reasonCode: "OTHER" }, detail: "free text" },
+      { factoryId: owner.factoryId, source: { code: "HUMAN_ACTION_REQUIRED", intentId: "i", reasonCode: "OTHER" }, actor: "free text" },
+      { factoryId: owner.factoryId, source: { code: "HUMAN_ACTION_REQUIRED", intentId: "i", reasonCode: "OTHER", message: "free text" } },
+      { factoryId: owner.factoryId, source: { code: "HUMAN_ACTION_REQUIRED", intentId: "i", reasonCode: "OTHER", summary: "free text" } },
+      { factoryId: owner.factoryId, source: { code: "CARRIER_UNAVAILABLE", attemptId: "a", reasonCode: "CARRIER_UNAVAILABLE" } },
+    ];
+
+    for (const input of legacy) {
+      const result = recordAlarm(owner.db, input as unknown as Parameters<typeof recordAlarm>[1]);
+      expect(result.ok).toBe(false);
+      if (!result.ok) expect(result.error.code).toBe("ALARM_INVALID");
+    }
+    expect(rowCount(owner)).toBe(0);
   });
 
   it("records nothing on the console: the durable row is the authority", () => {
@@ -172,168 +250,30 @@ describe("recordAlarm", () => {
     expect(logs).not.toHaveBeenCalled();
   });
 
-  it("returns the original record on identical redelivery", () => {
+  it("returns the original record on identical redelivery and conflicts on a changed reason", () => {
     const owner = open(newDir("mstar-alarm-"));
+    const original = record(owner, "intent-1", "ACTION_REQUIRED");
 
-    const first = recordAlarm(owner.db, {
+    const duplicate = recordAlarm(owner.db, {
       factoryId: owner.factoryId,
-      source: { code: "HUMAN_ACTION_REQUIRED", intentId: "intent-1" },
-      summary: "Human action requested",
+      source: { code: "HUMAN_ACTION_REQUIRED", intentId: "intent-1", reasonCode: "ACTION_REQUIRED" },
     });
-    const second = recordAlarm(owner.db, {
-      factoryId: owner.factoryId,
-      source: { code: "HUMAN_ACTION_REQUIRED", intentId: "intent-1" },
-      summary: "Human action requested",
-    });
-    if (!first.ok || !second.ok) throw new Error("fixture alarm was refused");
-
-    expect(first.value.outcome).toBe("recorded");
-    expect(second.value.outcome).toBe("duplicate");
-    expect(second.value.alarm).toEqual(first.value.alarm);
-    expect(rowCount(owner)).toBe(1);
-  });
-
-  it("treats whitespace-equivalent plain summaries as duplicates", () => {
-    const owner = open(newDir("mstar-alarm-"));
-    const source = { code: "HUMAN_ACTION_REQUIRED", intentId: "intent-1" } as const;
-
-    const first = recordAlarm(owner.db, {
-      factoryId: owner.factoryId,
-      source,
-      summary: "Factory unavailable",
-    });
-    const second = recordAlarm(owner.db, {
-      factoryId: owner.factoryId,
-      source,
-      summary: "  Factory\t  unavailable \n",
-    });
-    if (!first.ok || !second.ok) throw new Error("fixture alarm was refused");
-
-    expect(first.value.outcome).toBe("recorded");
-    expect(second.value.outcome).toBe("duplicate");
-    expect(second.value.alarm).toEqual(first.value.alarm);
-    expect(second.value.alarm.summary).toBe("Factory unavailable");
-    expect(rowCount(owner)).toBe(1);
-  });
-
-  it("refuses a changed payload under the same key and preserves the original", () => {
-    const owner = open(newDir("mstar-alarm-"));
-    const original = record(owner, "intent-1", "First summary");
-
     const conflict = recordAlarm(owner.db, {
       factoryId: owner.factoryId,
-      source: { code: "HUMAN_ACTION_REQUIRED", intentId: "intent-1" },
-      summary: "Second summary",
+      source: { code: "HUMAN_ACTION_REQUIRED", intentId: "intent-1", reasonCode: "CLARIFICATION_REQUIRED" },
     });
+    if (!duplicate.ok) throw new Error(duplicate.error.message);
 
+    expect(duplicate.value.outcome).toBe("duplicate");
+    expect(duplicate.value.alarm).toEqual(original);
     expect(conflict.ok).toBe(false);
     if (conflict.ok) return;
     expect(conflict.error.code).toBe("ALARM_IDENTITY_CONFLICT");
     expect(conflict.error.details["alarmId"]).toBe(original.alarmId);
-    const listed = listAlarms(owner.db, owner.factoryId);
-    expect(listed.alarms.map((alarm) => alarm.summary)).toEqual(["First summary"]);
-    expect(rowCount(owner)).toBe(1);
-  });
-
-  it("conflicts on two different sensitive summaries under the same key", () => {
-    const owner = open(newDir("mstar-alarm-"));
-    const original = record(owner, "intent-1", "password=first-secret");
-    const duplicate = record(owner, "intent-1", "  password=first-secret \n");
-    const conflict = recordAlarm(owner.db, {
-      factoryId: owner.factoryId,
-      source: { code: "HUMAN_ACTION_REQUIRED", intentId: "intent-1" },
-      summary: "password=second-secret",
-    });
-
-    expect(original.summary).toBe("[summary withheld: sensitive detail]");
-    expect(duplicate.alarmId).toBe(original.alarmId);
-    expect(conflict.ok).toBe(false);
-    if (conflict.ok) return;
-    expect(conflict.error.code).toBe("ALARM_IDENTITY_CONFLICT");
-    // Both originals are gone from storage; only the withheld text and the row remain.
     const listed = listAlarms(owner.db, owner.factoryId).alarms;
-    expect(listed).toHaveLength(1);
-    expect(listed[0]?.summary).toBe("[summary withheld: sensitive detail]");
-    expect(JSON.stringify(listed)).not.toContain("first-secret");
-    expect(JSON.stringify(listed)).not.toContain("second-secret");
+    expect(listed.map((alarm) => alarm.reasonCode)).toEqual(["ACTION_REQUIRED"]);
+    expect(listed[0]?.message).toBe(ALARM_MESSAGES.ACTION_REQUIRED);
     expect(rowCount(owner)).toBe(1);
-  });
-
-  it("withholds the whole summary when any sensitive form appears, before SQL and node reads", () => {
-    const owner = open(newDir("mstar-alarm-"));
-    const cases = [
-      "/Users/alice/private financial report.txt",
-      "private/notes",
-      "carrier failed for /Users/alice/private notes.txt",
-      "password=short",
-      `sk-${"a".repeat(20)}`,
-      `Bearer ${"b".repeat(12)}`,
-      "https://api.provider.example/v1/chat",
-      "~/.ssh/alarm-key",
-      "C:\\Users\\alice\\private notes.txt",
-    ];
-
-    for (const [index, summary] of cases.entries()) {
-      const alarm = record(owner, `intent-${index}`, summary);
-      const stored = owner.db.connection
-        .prepare("SELECT summary FROM factory_alarm_log WHERE alarm_id = ?")
-        .get(alarm.alarmId) as unknown as { readonly summary: string };
-      const exposed = JSON.stringify(
-        listAlarms(owner.db, owner.factoryId, { limit: MAX_ALARM_READ_LIMIT }).alarms,
-      );
-
-      expect(alarm.summary).toBe("[summary withheld: sensitive detail]");
-      expect(stored.summary).toBe(alarm.summary);
-      for (const fragment of ["alice", "private", "notes", "financial", "short", "sk-", "provider", "ssh"]) {
-        expect(exposed).not.toContain(fragment);
-      }
-    }
-  });
-
-  it("keeps ordinary prose unchanged, including slash prose", () => {
-    const owner = open(newDir("mstar-alarm-"));
-
-    for (const [index, prose] of [
-      "ready/not ready and/or tokenizer untouched",
-      "Factory action carrier unavailable before provider request",
-      "alpha/beta",
-    ].entries()) {
-      const alarm = record(owner, `intent-${index}`, prose);
-      expect(alarm.summary, prose).toBe(prose);
-    }
-  });
-
-  it("bounds the summary by code points and refuses an empty one", () => {
-    const owner = open(newDir("mstar-alarm-"));
-    const source = { code: "HUMAN_ACTION_REQUIRED", intentId: "intent-1" } as const;
-    const rejected = ["", "   ", "a".repeat(MAX_ALARM_SUMMARY_CODE_POINTS + 1), "😀".repeat(MAX_ALARM_SUMMARY_CODE_POINTS + 1)];
-
-    for (const summary of rejected) {
-      const result = recordAlarm(owner.db, { factoryId: owner.factoryId, source, summary });
-      expect(result.ok, JSON.stringify(summary.slice(0, 12))).toBe(false);
-      if (!result.ok) expect(result.error.code).toBe("ALARM_INVALID");
-    }
-    // 500 code points of a surrogate pair is still inside the bound.
-    expect(
-      recordAlarm(owner.db, {
-        factoryId: owner.factoryId,
-        source,
-        summary: "😀".repeat(MAX_ALARM_SUMMARY_CODE_POINTS),
-      }).ok,
-    ).toBe(true);
-  });
-
-  it("refuses an invalid source identity", () => {
-    const owner = open(newDir("mstar-alarm-"));
-
-    const empty = recordAlarm(owner.db, {
-      factoryId: owner.factoryId,
-      source: { code: "PENDING_TOOL_CALL", intentId: "" },
-      summary: "A previous escalation is pending reconciliation",
-    });
-
-    expect(empty.ok).toBe(false);
-    if (!empty.ok) expect(empty.error.code).toBe("ALARM_INVALID");
   });
 
   it("keeps alarm rows across close and reopen", () => {
@@ -344,14 +284,16 @@ describe("recordAlarm", () => {
 
     const reopened = open(state);
 
-    expect(listAlarms(reopened.db, reopened.factoryId).alarms.map((row) => row.alarmId)).toEqual([alarm.alarmId]);
+    expect(listAlarms(reopened.db, reopened.factoryId).alarms.map((row) => row.alarmId)).toEqual([
+      alarm.alarmId,
+    ]);
   });
 });
 
 describe("listAlarms", () => {
   it("is factory-scoped, bounded, and stable by (createdAt, alarmId)", () => {
     const owner = open(newDir("mstar-alarm-"));
-    for (const intentId of ["intent-3", "intent-1", "intent-2"]) record(owner, intentId, `summary ${intentId}`);
+    for (const intentId of ["intent-3", "intent-1", "intent-2"]) record(owner, intentId);
 
     const all = listAlarms(owner.db, owner.factoryId).alarms;
     const sorted = [...all].sort((left, right) =>
@@ -386,7 +328,7 @@ describe("listAlarms", () => {
     const owner = open(newDir("mstar-alarm-"));
     const recorded: AlarmProjection[] = [];
     for (let index = 0; index < MAX_ALARM_READ_LIMIT + 5; index += 1) {
-      recorded.push(record(owner, `intent-${index}`, `summary ${index}`));
+      recorded.push(record(owner, `intent-${index}`));
     }
     const expected = [...recorded]
       .sort((left, right) =>
@@ -421,7 +363,7 @@ describe("listAlarms", () => {
     const acknowledged = acknowledgeAlarm(owner.db, {
       factoryId: owner.factoryId,
       alarmId: last?.alarmId ?? "",
-      actor: "operator-a",
+      operatorId: "operator-a",
     });
     expect(acknowledged.ok).toBe(true);
     if (!acknowledged.ok) return;
@@ -430,19 +372,19 @@ describe("listAlarms", () => {
 });
 
 describe("acknowledgeAlarm", () => {
-  it("transitions only open -> acknowledged and preserves the first actor and time", () => {
+  it("records the validated operator id and preserves the first actor and time", () => {
     const owner = open(newDir("mstar-alarm-"));
-    const original = record(owner, "intent-1", "First summary");
+    const original = record(owner, "intent-1");
 
     const first = acknowledgeAlarm(owner.db, {
       factoryId: owner.factoryId,
       alarmId: original.alarmId,
-      actor: "operator-a",
+      operatorId: "operator-a",
     });
     const second = acknowledgeAlarm(owner.db, {
       factoryId: owner.factoryId,
       alarmId: original.alarmId,
-      actor: "operator-b",
+      operatorId: "operator-b",
     });
     if (!first.ok || !second.ok) throw new Error("fixture acknowledgement was refused");
 
@@ -450,9 +392,46 @@ describe("acknowledgeAlarm", () => {
     expect(first.value.acknowledgedBy).toBe("operator-a");
     expect(first.value.acknowledgedAt).not.toBeNull();
     expect(second.value).toEqual(first.value);
-    // Nothing but the acknowledgement fields moved.
+    // Nothing but the acknowledgement fields moved, including the derived message.
     expect({ ...first.value, state: "open", acknowledgedAt: null, acknowledgedBy: null }).toEqual(original);
     expect(rowCount(owner)).toBe(1);
+  });
+
+  it("refuses a missing, invalid, or request-body operator identity before any state change", () => {
+    const owner = open(newDir("mstar-alarm-"));
+    const alarm = record(owner, "intent-1");
+    const invalid = [
+      undefined,
+      "",
+      " leading",
+      "trailing ",
+      "with space",
+      "/slash",
+      "back\\slash",
+      "-leading-dash",
+      "a".repeat(129),
+      "emoji🙂",
+    ];
+
+    for (const operatorId of invalid) {
+      const result = acknowledgeAlarm(owner.db, {
+        factoryId: owner.factoryId,
+        alarmId: alarm.alarmId,
+        operatorId: operatorId as unknown as string,
+      });
+      expect(result.ok, String(operatorId)).toBe(false);
+      if (!result.ok) expect(result.error.code).toBe("ALARM_INVALID");
+    }
+    // The request-body `actor` is not an accepted field at all.
+    const actor = acknowledgeAlarm(owner.db, {
+      factoryId: owner.factoryId,
+      alarmId: alarm.alarmId,
+      actor: "operator-a",
+    } as unknown as Parameters<typeof acknowledgeAlarm>[1]);
+    expect(actor.ok).toBe(false);
+    if (!actor.ok) expect(actor.error.code).toBe("ALARM_INVALID");
+
+    expect(listAlarms(owner.db, owner.factoryId).alarms[0]?.state).toBe("open");
   });
 
   it("changes no intent or pending state", () => {
@@ -464,14 +443,18 @@ describe("acknowledgeAlarm", () => {
       idempotencyKey: "factory-1:escalate_to_human:request-1",
     });
     if (!intent.ok) throw new Error(intent.error.message);
-    const alarm = record(owner, intent.value.intent.intentId);
+    const alarm = record(owner, intent.value.intent.intentId, "REVIEW_REQUIRED");
 
     const acknowledged = acknowledgeAlarm(owner.db, {
       factoryId: owner.factoryId,
       alarmId: alarm.alarmId,
-      actor: "operator-a",
+      operatorId: "operator-a",
     });
-    acknowledgeAlarm(owner.db, { factoryId: owner.factoryId, alarmId: alarm.alarmId, actor: "operator-a" });
+    acknowledgeAlarm(owner.db, {
+      factoryId: owner.factoryId,
+      alarmId: alarm.alarmId,
+      operatorId: "operator-a",
+    });
 
     expect(acknowledged.ok).toBe(true);
     const pending = listPendingIntents(owner.db);
@@ -489,12 +472,12 @@ describe("acknowledgeAlarm", () => {
     const unknown = acknowledgeAlarm(alpha.db, {
       factoryId: alpha.factoryId,
       alarmId: "no-such-alarm",
-      actor: "operator-a",
+      operatorId: "operator-a",
     });
     const crossFactory = acknowledgeAlarm(alpha.db, {
       factoryId: beta.factoryId,
       alarmId: alarm.alarmId,
-      actor: "operator-a",
+      operatorId: "operator-a",
     });
 
     expect(unknown.ok).toBe(false);
@@ -502,32 +485,6 @@ describe("acknowledgeAlarm", () => {
     expect(crossFactory.ok).toBe(false);
     if (!crossFactory.ok) expect(crossFactory.error.code).toBe("NOT_FOUND");
     expect(listAlarms(alpha.db, alpha.factoryId).alarms[0]?.state).toBe("open");
-  });
-
-  it("refuses an invalid actor and stores no credential-shaped identity", () => {
-    const owner = open(newDir("mstar-alarm-"));
-    const alarm = record(owner, "intent-1");
-    const secret = `sk-${"b".repeat(20)}`;
-
-    const empty = acknowledgeAlarm(owner.db, { factoryId: owner.factoryId, alarmId: alarm.alarmId, actor: "" });
-    const tooLong = acknowledgeAlarm(owner.db, {
-      factoryId: owner.factoryId,
-      alarmId: alarm.alarmId,
-      actor: "a".repeat(129),
-    });
-    const redacted = acknowledgeAlarm(owner.db, {
-      factoryId: owner.factoryId,
-      alarmId: alarm.alarmId,
-      actor: `operator ${secret}`,
-    });
-    if (!redacted.ok) throw new Error(redacted.error.message);
-
-    expect(empty.ok).toBe(false);
-    if (!empty.ok) expect(empty.error.code).toBe("ALARM_INVALID");
-    expect(tooLong.ok).toBe(false);
-    if (!tooLong.ok) expect(tooLong.error.code).toBe("ALARM_INVALID");
-    expect(redacted.value.acknowledgedBy).toBe("[withheld: sensitive detail]");
-    expect(JSON.stringify(redacted.value)).not.toContain(secret);
   });
 });
 
@@ -549,8 +506,7 @@ process.stdout.write("ready\\n");
 while (!existsSync(barrierPath)) await new Promise((resolve) => setTimeout(resolve, 5));
 const result = recordAlarm(owner.db, {
   factoryId: "factory-1",
-  source: { code: "HUMAN_ACTION_REQUIRED", intentId: "intent-shared" },
-  summary: "Human action requested",
+  source: { code: "HUMAN_ACTION_REQUIRED", intentId: "intent-shared", reasonCode: "OTHER" },
 });
 process.stdout.write("result: " + (result.ok ? result.value.outcome : result.error.code) + "\\n");
 owner.close();

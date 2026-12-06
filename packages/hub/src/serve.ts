@@ -7,6 +7,7 @@ import {
   listAlarms,
   ok,
   openFactoryNotepad,
+  OPERATOR_ID_PATTERN,
   openLeaseDb,
   resolveFactoryRuntimeContext,
   type FactoryId,
@@ -226,6 +227,11 @@ export interface ListenerSeams {
     db: LeaseDb,
     stateDir: string,
   ) => ForemanEpisodeService | undefined;
+  /**
+   * Raw `MSTAR_OPERATOR_ID` from the hub environment. Validated here, once, against the trusted
+   * operator shape; a missing or invalid value leaves acknowledgement unavailable.
+   */
+  readonly operatorId?: string;
 }
 
 /** Production service: the platform opener and the summary bus event, built from the runtime. */
@@ -273,7 +279,7 @@ export function factoryAlarms(
     acknowledge: (factoryId, input) => {
       const db = databaseFor(factoryId);
       if (!db.ok) return db;
-      return acknowledgeAlarm(db.value, { factoryId, alarmId: input.alarmId, actor: input.actor });
+      return acknowledgeAlarm(db.value, { factoryId, alarmId: input.alarmId, operatorId: input.operatorId });
     },
   };
 }
@@ -427,6 +433,11 @@ export async function startListener(
   }
 
   const bus = createBus();
+  // The operator audit identity is startup configuration, never a request value or a dsh env key.
+  const operatorId =
+    seams?.operatorId !== undefined && OPERATOR_ID_PATTERN.test(seams.operatorId)
+      ? seams.operatorId
+      : undefined;
   // Built before the listener so the routes receive it; construction spawns nothing. A refusal
   // here leaves no listener, no token and no handle behind.
   let signin: SigninService | undefined;
@@ -470,6 +481,7 @@ export async function startListener(
         ...(signin === undefined ? {} : { signin }),
         ...(episodes === undefined ? {} : { episodes }),
         ...(alarms === undefined ? {} : { alarms }),
+        ...(operatorId === undefined ? {} : { operatorId }),
       },
     });
   } catch (cause) {
@@ -737,6 +749,7 @@ export async function serveMain(options: ServeOptions): Promise<number> {
     hub = await (options.start ?? startListener)(state, port, {
       signal: startup.signal,
       ...(runtime === undefined ? {} : { runtime }),
+      ...(env.MSTAR_OPERATOR_ID === undefined ? {} : { operatorId: env.MSTAR_OPERATOR_ID }),
     });
   } catch (cause) {
     // A cancelled bind closed its own lease DB, listener and unpublished token before refusing.

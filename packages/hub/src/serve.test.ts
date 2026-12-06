@@ -17,6 +17,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
+  ALARM_MESSAGES,
   appendArchiveEntry,
   cellId,
   factoryId,
@@ -1467,7 +1468,11 @@ describe("hub sign-in hand-off", () => {
     try {
       const code = await serveMain({
         assertRuntime: true,
-        env: { MSTAR_HUB_STATE_DIR: stateDir(), MSTAR_DSH_HOME: "/managed" },
+        env: {
+          MSTAR_HUB_STATE_DIR: stateDir(),
+          MSTAR_DSH_HOME: "/managed",
+          MSTAR_OPERATOR_ID: "operator-a",
+        },
         exit: (value) => exits.push(value),
         ...runtimeSeams(calls, {
           start: async (_state, _port, seams) => {
@@ -1484,6 +1489,8 @@ describe("hub sign-in hand-off", () => {
         executable: "/managed/runtime/bin.js",
         dshHome: { path: "/managed", dev: 1, ino: 2 },
       });
+      // The raw startup value crosses only to the listener, which validates it once.
+      expect(received?.operatorId).toBe("operator-a");
     } finally {
       cleanup();
     }
@@ -1743,14 +1750,14 @@ describe("hub episode wiring", () => {
     expect(order).toEqual(["episodes.stop", "db.close"]);
   });
 
-  it("serves operator alarm reads and acknowledgements from the production notepad owner", async () => {
+  it("serves closed-reason alarm reads and operator acknowledgements from the production notepad owner", async () => {
     const handedOver = await managedRuntime();
     const state = stateDir();
     vi.spyOn(console, "log").mockImplementation(() => undefined);
     const hub = await startListener(
       { dir: state },
       0,
-      trackingSeams({ runtime: handedOver, createSignin: () => stubSignin() }),
+      trackingSeams({ runtime: handedOver, createSignin: () => stubSignin(), operatorId: "operator-a" }),
     );
     let notepad: FactoryNotepadOwner | undefined;
     try {
@@ -1760,11 +1767,9 @@ describe("hub episode wiring", () => {
       const context = resolveFactoryRuntimeContext({ stateDir: state, factoryId: id });
       if (!context.ok) throw new Error(context.error.message);
       notepad = openFactoryNotepad(context.value);
-      const secret = `sk-${"a".repeat(20)}`;
       const recorded = recordAlarm(notepad.db, {
         factoryId: id,
-        source: { code: "HUMAN_ACTION_REQUIRED", intentId: "intent-1" },
-        summary: `escalation for /Users/alice/private financial report.txt and private/notes with password=short ${secret}`,
+        source: { code: "HUMAN_ACTION_REQUIRED", intentId: "intent-1", reasonCode: "REVIEW_REQUIRED" },
       });
       if (!recorded.ok) throw new Error(recorded.error.message);
       const alarm = recorded.value.alarm;
@@ -1773,19 +1778,35 @@ describe("hub episode wiring", () => {
       expect(read.status).toBe(200);
       expect(read.body["next"]).toBeNull();
       const alarms = read.body["alarms"] as readonly Record<string, unknown>[];
-      expect(alarms.map((entry) => entry["alarmId"])).toEqual([alarm.alarmId]);
-      expect(alarms[0]?.["factoryId"]).toBe(id);
-      expect(alarms[0]?.["summary"]).toBe("[summary withheld: sensitive detail]");
-      for (const leaked of [secret, "alice", "financial", "report.txt", "notes", "password=short", "short"]) {
-        expect(JSON.stringify(alarms)).not.toContain(leaked);
-      }
+      expect(alarms).toEqual([
+        {
+          alarmId: alarm.alarmId,
+          factoryId: id,
+          type: "ESCALATE_ALARM",
+          code: "HUMAN_ACTION_REQUIRED",
+          reasonCode: "REVIEW_REQUIRED",
+          message: ALARM_MESSAGES.REVIEW_REQUIRED,
+          state: "open",
+          occurrenceId: "intent-1",
+          intentId: "intent-1",
+          createdAt: alarm.createdAt,
+          acknowledgedAt: null,
+          acknowledgedBy: null,
+        },
+      ]);
+      expect(Object.keys(alarms[0] ?? {})).not.toContain("summary");
+      expect(Object.keys(alarms[0] ?? {})).not.toContain("detail");
 
-      const first = await callHub(hub, "POST", `/factories/${id}/alarms/${alarm.alarmId}/acknowledge`, {
-        actor: "operator-a",
-      });
-      const second = await callHub(hub, "POST", `/factories/${id}/alarms/${alarm.alarmId}/acknowledge`, {
+      // A request-body actor is refused and changes nothing.
+      const forged = await callHub(hub, "POST", `/factories/${id}/alarms/${alarm.alarmId}/acknowledge`, {
         actor: "operator-b",
       });
+      expect(forged.status).toBe(400);
+      const afterForged = await callHub(hub, "GET", `/factories/${id}/alarms`);
+      expect(afterForged.body["alarms"]).toMatchObject([{ state: "open", acknowledgedBy: null }]);
+
+      const first = await callHub(hub, "POST", `/factories/${id}/alarms/${alarm.alarmId}/acknowledge`, {});
+      const second = await callHub(hub, "POST", `/factories/${id}/alarms/${alarm.alarmId}/acknowledge`, {});
       expect(first.status).toBe(200);
       expect(second.status).toBe(200);
       const acknowledged = second.body["alarm"] as Record<string, unknown>;
@@ -1801,13 +1822,37 @@ describe("hub episode wiring", () => {
       const otherRead = await callHub(hub, "GET", `/factories/${otherId}/alarms`);
       expect(otherRead.status).toBe(200);
       expect(otherRead.body["alarms"]).toEqual([]);
-      const crossAck = await callHub(hub, "POST", `/factories/${otherId}/alarms/${alarm.alarmId}/acknowledge`, {
-        actor: "operator-a",
-      });
+      const crossAck = await callHub(hub, "POST", `/factories/${otherId}/alarms/${alarm.alarmId}/acknowledge`, {});
       expect(crossAck.status).toBe(404);
     } finally {
       await stop(hub.server, hub.db);
       notepad?.close();
+    }
+  }, 30_000);
+
+  it("refuses acknowledgement when the startup operator id is missing or invalid", async () => {
+    for (const operatorId of [undefined, "invalid id", "operator/one"]) {
+      const handedOver = await managedRuntime();
+      const state = stateDir();
+      vi.spyOn(console, "log").mockImplementation(() => undefined);
+      const hub = await startListener(
+        { dir: state },
+        0,
+        trackingSeams({
+          runtime: handedOver,
+          createSignin: () => stubSignin(),
+          ...(operatorId === undefined ? {} : { operatorId }),
+        }),
+      );
+      try {
+        const created = await callHub(hub, "POST", "/factories", { name: "operator factory" });
+        const id = created.body["id"] as string;
+        const refused = await callHub(hub, "POST", `/factories/${id}/alarms/whatever/acknowledge`, {});
+        expect(refused.status, String(operatorId)).toBe(503);
+        expect((refused.body["error"] as Record<string, unknown>)["code"]).toBe("OPERATOR_UNAVAILABLE");
+      } finally {
+        await stop(hub.server, hub.db);
+      }
     }
   }, 30_000);
 
@@ -1818,7 +1863,7 @@ describe("hub episode wiring", () => {
     const hub = await startListener(
       { dir: state },
       0,
-      trackingSeams({ runtime: handedOver, createSignin: () => stubSignin() }),
+      trackingSeams({ runtime: handedOver, createSignin: () => stubSignin(), operatorId: "operator-a" }),
     );
     let notepad: FactoryNotepadOwner | undefined;
     try {
@@ -1833,7 +1878,6 @@ describe("hub episode wiring", () => {
         const recorded = recordAlarm(notepad.db, {
           factoryId: id,
           source: { code: "PENDING_TOOL_CALL", intentId: `intent-${index}` },
-          summary: `pending escalation ${index}`,
         });
         if (!recorded.ok) throw new Error(recorded.error.message);
         ids.push(recorded.value.alarm.alarmId);
@@ -1859,13 +1903,14 @@ describe("hub episode wiring", () => {
       const beyond = secondPage[0]?.["alarmId"] as string;
       expect(ids).toContain(beyond);
       expect(firstPage.map((entry) => entry["alarmId"])).not.toContain(beyond);
+      expect(secondPage[0]?.["reasonCode"]).toBe("RECONCILIATION_REQUIRED");
+      expect(secondPage[0]?.["message"]).toBe(ALARM_MESSAGES.RECONCILIATION_REQUIRED);
 
       // The row the first page could never reach is still acknowledgeable by its id.
-      const acknowledged = await callHub(hub, "POST", `/factories/${id}/alarms/${beyond}/acknowledge`, {
-        actor: "operator-a",
-      });
+      const acknowledged = await callHub(hub, "POST", `/factories/${id}/alarms/${beyond}/acknowledge`, {});
       expect(acknowledged.status).toBe(200);
       expect((acknowledged.body["alarm"] as Record<string, unknown>)["state"]).toBe("acknowledged");
+      expect((acknowledged.body["alarm"] as Record<string, unknown>)["acknowledgedBy"]).toBe("operator-a");
     } finally {
       await stop(hub.server, hub.db);
       notepad?.close();

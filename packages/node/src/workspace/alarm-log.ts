@@ -1,4 +1,4 @@
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import { err, ok, type FactoryId, type Result } from "../domain/index.ts";
 import type { FactoryNotepadDb } from "./intent-log.ts";
 
@@ -8,17 +8,53 @@ export type AlarmCode = "HUMAN_ACTION_REQUIRED" | "CARRIER_UNAVAILABLE" | "PENDI
 
 export type AlarmState = "open" | "acknowledged";
 
+/** The reason codes a model or CLI caller may select. */
+export type CallerReasonCode =
+  | "ACTION_REQUIRED"
+  | "CLARIFICATION_REQUIRED"
+  | "REVIEW_REQUIRED"
+  | "BLOCKED"
+  | "OTHER";
+
+/** The two reason codes only the system may produce. */
+export type SystemReasonCode = "CARRIER_UNAVAILABLE" | "RECONCILIATION_REQUIRED";
+
+export type ReasonCode = CallerReasonCode | SystemReasonCode;
+
+/** The canonical fixed copy. Derived for every projection; never accepted or persisted. */
+export const ALARM_MESSAGES: Readonly<Record<ReasonCode, string>> = {
+  ACTION_REQUIRED: "A human action is required before work can continue.",
+  CLARIFICATION_REQUIRED: "A human clarification is required before work can continue.",
+  REVIEW_REQUIRED: "A human review is required before work can continue.",
+  BLOCKED: "Work is blocked and requires human investigation.",
+  OTHER: "A human is requested to review this escalation.",
+  CARRIER_UNAVAILABLE: "The factory action carrier is unavailable.",
+  RECONCILIATION_REQUIRED: "A previous escalation requires operator reconciliation.",
+};
+
+const CALLER_REASON_CODES: Readonly<Record<string, true>> = {
+  ACTION_REQUIRED: true,
+  CLARIFICATION_REQUIRED: true,
+  REVIEW_REQUIRED: true,
+  BLOCKED: true,
+  OTHER: true,
+};
+
+/** The one trusted operator identity shape; the Hub validates its startup value once. */
+export const OPERATOR_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
+
 /**
- * The only alarm shape that crosses a boundary. The row keeps a digest and these fields; the
- * projection is what an operator read, a bus event, or a tool result may carry.
+ * The only alarm shape that crosses a boundary. `reasonCode` is the sole descriptive field; the
+ * `message` beside it is derived from `ALARM_MESSAGES` on every projection and never persisted.
  */
 export interface AlarmProjection {
   readonly alarmId: string;
   readonly factoryId: FactoryId;
   readonly type: AlarmType;
   readonly code: AlarmCode;
+  readonly reasonCode: ReasonCode;
+  readonly message: string;
   readonly state: AlarmState;
-  readonly summary: string;
   readonly occurrenceId: string;
   readonly intentId: string | null;
   readonly createdAt: string;
@@ -27,12 +63,18 @@ export interface AlarmProjection {
 }
 
 /**
- * The alarm's source identity decides its occurrence id: an action or pending alarm is keyed by
- * its intent id, a carrier alarm by the claimed episode attempt id. Alarm identity is still its
- * own `(factoryId, type, code, occurrenceId)` key, never the intent's state.
+ * The alarm's source identity decides its occurrence id and its reason code: an action alarm is
+ * keyed by its intent id and carries the caller's closed reason code; a pending-intent alarm is
+ * keyed by that intent id with the fixed reconciliation code; a carrier alarm is keyed by the
+ * claimed episode attempt id with the fixed carrier code. Alarm identity is its own key, never the
+ * intent's state.
  */
 export type AlarmSource =
-  | { readonly code: "HUMAN_ACTION_REQUIRED"; readonly intentId: string }
+  | {
+      readonly code: "HUMAN_ACTION_REQUIRED";
+      readonly intentId: string;
+      readonly reasonCode: CallerReasonCode;
+    }
   | { readonly code: "PENDING_TOOL_CALL"; readonly intentId: string }
   | { readonly code: "CARRIER_UNAVAILABLE"; readonly attemptId: string };
 
@@ -48,8 +90,6 @@ export interface AlarmPage {
   readonly next: AlarmCursor | null;
 }
 
-export const MAX_ALARM_SUMMARY_CODE_POINTS = 500;
-export const MAX_ACKNOWLEDGED_BY_CODE_POINTS = 128;
 export const DEFAULT_ALARM_READ_LIMIT = 50;
 export const MAX_ALARM_READ_LIMIT = 200;
 
@@ -61,9 +101,8 @@ interface AlarmRow {
   readonly code: AlarmCode;
   readonly occurrence_id: string;
   readonly intent_id: string | null;
-  readonly source_digest: string;
+  readonly reason_code: ReasonCode;
   readonly state: AlarmState;
-  readonly summary: string;
   readonly created_at: string;
   readonly acknowledged_at: string | null;
   readonly acknowledged_by: string | null;
@@ -79,15 +118,32 @@ CREATE TABLE IF NOT EXISTS factory_alarm_log (
   ),
   occurrence_id    TEXT NOT NULL,
   intent_id        TEXT,
-  source_digest    TEXT NOT NULL,
+  reason_code      TEXT NOT NULL CHECK (
+    reason_code IN (
+      'ACTION_REQUIRED',
+      'CLARIFICATION_REQUIRED',
+      'REVIEW_REQUIRED',
+      'BLOCKED',
+      'OTHER',
+      'CARRIER_UNAVAILABLE',
+      'RECONCILIATION_REQUIRED'
+    )
+  ),
   state            TEXT NOT NULL CHECK (
     state IN ('open', 'acknowledged')
   ) DEFAULT 'open',
-  summary          TEXT NOT NULL,
   created_at       TEXT NOT NULL,
   acknowledged_at  TEXT,
   acknowledged_by  TEXT,
   UNIQUE (factory_id, alarm_type, code, occurrence_id),
+  -- The alarm code fixes which reason-code family the row may carry.
+  CHECK (
+    (code = 'HUMAN_ACTION_REQUIRED' AND reason_code IN (
+      'ACTION_REQUIRED', 'CLARIFICATION_REQUIRED', 'REVIEW_REQUIRED', 'BLOCKED', 'OTHER'
+    ))
+    OR (code = 'CARRIER_UNAVAILABLE' AND reason_code = 'CARRIER_UNAVAILABLE')
+    OR (code = 'PENDING_TOOL_CALL' AND reason_code = 'RECONCILIATION_REQUIRED')
+  ),
   -- Only an action or pending alarm carries an intent; a carrier alarm has none.
   CHECK (code = 'CARRIER_UNAVAILABLE' OR intent_id IS NOT NULL),
   CHECK (code <> 'CARRIER_UNAVAILABLE' OR intent_id IS NULL),
@@ -102,88 +158,17 @@ ON factory_alarm_log(factory_id, created_at, alarm_id);
 `;
 
 const COLUMNS =
-  "alarm_id, factory_id, alarm_type, code, occurrence_id, intent_id, source_digest, state, summary, created_at, acknowledged_at, acknowledged_by";
+  "alarm_id, factory_id, alarm_type, code, occurrence_id, intent_id, reason_code, state, created_at, acknowledged_at, acknowledged_by";
 
-/** Credential and token shapes that never pass, whatever their position. */
-const CREDENTIAL_MARKERS: readonly RegExp[] = [
-  /\b(?:api[_-]?key|access[_-]?key|client[_-]?secret|token|secret|password|passwd|pwd)\b\s*["']?\s*[:=]/i,
-  /\bBearer\s+\S/,
-  /sk-[A-Za-z0-9_-]{16,}/,
-  /(?<![A-Za-z0-9_-])[A-Za-z0-9_-]{43}(?![A-Za-z0-9_-])/,
-  /-----BEGIN [A-Z ]*PRIVATE KEY-----/,
-];
-
-/** An absolute, drive-letter, or tilde path can never be safely partial. */
-const ABSOLUTE_PATH = /(?:^|[\s"'(=:])(?:\/(?!\/)|[A-Za-z]:[\\/]|~[\\/])/;
-
-const URL_MARKER = /\b[a-z][a-z0-9+.-]*:\/\//i;
-
-/**
- * Relative path segments that name a location by themselves. A token such as `and/or` or
- * `ready/not` is ordinary prose; one that touches this list, a file extension, a hidden file, or a
- * `./`/`../` marker is a path and withholds the whole field.
- */
-const COMMON_PATH_SEGMENTS = new Set([
-  "private",
-  "notes",
-  "src",
-  "docs",
-  "tmp",
-  "home",
-  "users",
-  "workspace",
-  "projects",
-  "files",
-  "logs",
-  "config",
-  "data",
-  "output",
-  "input",
-  "build",
-  "dist",
-  "node_modules",
-  ".git",
-  ".mstar",
-]);
-
-// A control character in an opaque id or a summary is untrusted input, not a regex mistake.
+// A control character in an opaque id is untrusted input, not a regex mistake.
 // oxlint-disable-next-line no-control-regex -- the boundary rejects exactly these code points
 const CONTROL_CHARS = /[\u0000-\u001F\u007F]/;
 
-/** The fixed replacements: a withheld field says nothing about the original text. */
-const SUMMARY_WITHHELD = "[summary withheld: sensitive detail]";
-const ACTOR_WITHHELD = "[withheld: sensitive detail]";
-
-/** One printable line; whitespace runs collapse so equivalent inputs compare equal. */
-function normalizedLine(text: string): string {
-  // oxlint-disable-next-line no-control-regex -- a persisted summary is one printable line
-  return text.replace(/[\u0000-\u001F\u007F]/g, " ").replace(/\s+/g, " ").trim();
-}
-
-/** True when a token names a path: extension, hidden file, common segment, or `./`/`../`. */
-function looksLikePathToken(token: string): boolean {
-  const trimmed = token.replace(/^["'([{]+/, "").replace(/[.,;:!?)\]}"']+$/, "");
-  if (trimmed.length > 1 && trimmed.startsWith(".") && !trimmed.startsWith("..")) return true;
-  if (!/[\\/]/.test(trimmed)) return false;
-  if (trimmed.includes("./")) return true;
-  const segments = trimmed.split(/[\\/]/).filter((segment) => segment !== "");
-  if (segments.length < 2) return false;
-  if (/\.[A-Za-z0-9]{1,8}$/.test(trimmed)) return true;
-  return segments.some((segment) => COMMON_PATH_SEGMENTS.has(segment.toLowerCase()));
-}
-
-/**
- * Fail closed on a sensitive form, but only path-shaped slash tokens: ordinary prose such as
- * `ready/not ready and/or tokenizer untouched` stays readable.
- */
-function hasSensitiveDetail(line: string): boolean {
-  if (CREDENTIAL_MARKERS.some((marker) => marker.test(line))) return true;
-  if (ABSOLUTE_PATH.test(line) || URL_MARKER.test(line)) return true;
-  return line.split(/\s+/).some(looksLikePathToken);
-}
-
-function digestOf(fields: readonly (string | null)[]): string {
-  return createHash("sha256").update(JSON.stringify(fields)).digest("hex");
+/** A closed input object: the exact keys are the whole contract, extra detail is refused. */
+function exactKeys(value: unknown, allowed: readonly string[]): boolean {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) return false;
+  const keys = Object.keys(value);
+  return keys.length === allowed.length && keys.every((key) => allowed.includes(key));
 }
 
 function opaqueId(value: unknown, field: string): Result<string> {
@@ -203,18 +188,61 @@ function sourceIdentity(source: AlarmSource): Result<{
   readonly code: AlarmCode;
   readonly occurrenceId: string;
   readonly intentId: string | null;
+  readonly reasonCode: ReasonCode;
 }> {
-  switch (source?.code) {
-    case "HUMAN_ACTION_REQUIRED":
-    case "PENDING_TOOL_CALL": {
+  if (source === null || typeof source !== "object") {
+    return err("ALARM_INVALID", "Unknown alarm source", { field: "source" });
+  }
+  switch (source.code) {
+    case "HUMAN_ACTION_REQUIRED": {
+      if (!exactKeys(source, ["code", "intentId", "reasonCode"])) {
+        return err("ALARM_INVALID", "An action alarm accepts code, intentId, and reasonCode only", {
+          field: "source",
+        });
+      }
       const intentId = opaqueId(source.intentId, "intentId");
       if (!intentId.ok) return intentId;
-      return ok({ code: source.code, occurrenceId: intentId.value, intentId: intentId.value });
+      if (typeof source.reasonCode !== "string" || !Object.hasOwn(CALLER_REASON_CODES, source.reasonCode)) {
+        return err("ALARM_INVALID", "reasonCode must be a caller-selectable reason code", {
+          field: "reasonCode",
+        });
+      }
+      return ok({
+        code: source.code,
+        occurrenceId: intentId.value,
+        intentId: intentId.value,
+        reasonCode: source.reasonCode as CallerReasonCode,
+      });
+    }
+    case "PENDING_TOOL_CALL": {
+      if (!exactKeys(source, ["code", "intentId"])) {
+        return err("ALARM_INVALID", "A pending alarm accepts code and intentId only", {
+          field: "source",
+        });
+      }
+      const intentId = opaqueId(source.intentId, "intentId");
+      if (!intentId.ok) return intentId;
+      return ok({
+        code: source.code,
+        occurrenceId: intentId.value,
+        intentId: intentId.value,
+        reasonCode: "RECONCILIATION_REQUIRED",
+      });
     }
     case "CARRIER_UNAVAILABLE": {
+      if (!exactKeys(source, ["code", "attemptId"])) {
+        return err("ALARM_INVALID", "A carrier alarm accepts code and attemptId only", {
+          field: "source",
+        });
+      }
       const attemptId = opaqueId(source.attemptId, "attemptId");
       if (!attemptId.ok) return attemptId;
-      return ok({ code: source.code, occurrenceId: attemptId.value, intentId: null });
+      return ok({
+        code: source.code,
+        occurrenceId: attemptId.value,
+        intentId: null,
+        reasonCode: "CARRIER_UNAVAILABLE",
+      });
     }
     default:
       return err("ALARM_INVALID", "Unknown alarm source", { field: "code" });
@@ -227,8 +255,9 @@ function toProjection(row: AlarmRow): AlarmProjection {
     factoryId: row.factory_id as FactoryId,
     type: row.alarm_type,
     code: row.code,
+    reasonCode: row.reason_code,
+    message: ALARM_MESSAGES[row.reason_code],
     state: row.state,
-    summary: row.summary,
     occurrenceId: row.occurrence_id,
     intentId: row.intent_id,
     createdAt: row.created_at,
@@ -261,43 +290,25 @@ export function ensureAlarmLogSchema(db: FactoryNotepadDb): void {
 
 /**
  * Appends one alarm and reports the row that owns its key. The duplicate check and the insert hold
- * the write lock together, so two processes racing one key record once; a changed payload under
- * that key is refused and the original row is untouched.
+ * the write lock together, so two processes racing one key record once; the same key with a
+ * different reason code is refused and the original row is untouched.
  */
 export function recordAlarm(
   db: FactoryNotepadDb,
   input: {
     readonly factoryId: FactoryId;
     readonly source: AlarmSource;
-    readonly summary: string;
   },
 ): Result<{ readonly outcome: "recorded" | "duplicate"; readonly alarm: AlarmProjection }> {
+  if (!exactKeys(input, ["factoryId", "source"])) {
+    return err("ALARM_INVALID", "The alarm input accepts factoryId and source only", { field: "input" });
+  }
   const factoryId = opaqueId(input.factoryId, "factoryId");
   if (!factoryId.ok) return factoryId;
   const source = sourceIdentity(input.source);
   if (!source.ok) return source;
-  if (typeof input.summary !== "string") {
-    return err("ALARM_INVALID", "summary must be a string", { field: "summary" });
-  }
-  const summary = normalizedLine(input.summary);
-  const sensitive = hasSensitiveDetail(summary);
-  const storedSummary = sensitive ? SUMMARY_WITHHELD : summary;
-  if (storedSummary.length === 0 || [...storedSummary].length > MAX_ALARM_SUMMARY_CODE_POINTS) {
-    return err(
-      "ALARM_INVALID",
-      `summary must be 1-${MAX_ALARM_SUMMARY_CODE_POINTS} code points after redaction`,
-      { field: "summary" },
-    );
-  }
 
-  const { code, occurrenceId, intentId } = source.value;
-  // A plain summary is identified by its normalized text, so whitespace variants are duplicates.
-  // A sensitive one is identified by the normalized original's hash (never stored), so different
-  // secrets under one key conflict even though both persist the same withheld text.
-  const identity = sensitive
-    ? `sensitive:${createHash("sha256").update(summary, "utf8").digest("hex")}`
-    : `plain:${summary}`;
-  const digest = digestOf(["ESCALATE_ALARM", code, occurrenceId, intentId, identity]);
+  const { code, occurrenceId, intentId, reasonCode } = source.value;
 
   db.connection.exec("BEGIN IMMEDIATE");
   try {
@@ -305,9 +316,9 @@ export function recordAlarm(
     if (existing !== undefined) {
       db.connection.exec("COMMIT");
       const alarm = toProjection(existing);
-      return existing.source_digest === digest
+      return existing.reason_code === reasonCode
         ? ok({ outcome: "duplicate", alarm })
-        : err("ALARM_IDENTITY_CONFLICT", "That alarm key belongs to a different alarm", {
+        : err("ALARM_IDENTITY_CONFLICT", "That alarm key belongs to a different reason code", {
             alarmId: alarm.alarmId,
             code: alarm.code,
             occurrenceId: alarm.occurrenceId,
@@ -319,8 +330,9 @@ export function recordAlarm(
       factoryId: factoryId.value as FactoryId,
       type: "ESCALATE_ALARM",
       code,
+      reasonCode,
+      message: ALARM_MESSAGES[reasonCode],
       state: "open",
-      summary: storedSummary,
       occurrenceId,
       intentId,
       createdAt: new Date().toISOString(),
@@ -328,7 +340,7 @@ export function recordAlarm(
       acknowledgedBy: null,
     };
     db.connection
-      .prepare(`INSERT INTO factory_alarm_log (${COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+      .prepare(`INSERT INTO factory_alarm_log (${COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
       .run(
         alarm.alarmId,
         alarm.factoryId,
@@ -336,9 +348,8 @@ export function recordAlarm(
         alarm.code,
         alarm.occurrenceId,
         alarm.intentId,
-        digest,
+        alarm.reasonCode,
         alarm.state,
-        alarm.summary,
         alarm.createdAt,
         alarm.acknowledgedAt,
         alarm.acknowledgedBy,
@@ -392,33 +403,33 @@ export function listAlarms(
 }
 
 /**
- * `open -> acknowledged`, operator-only and idempotent: the first acknowledgement fixes the actor
- * and time, and nothing else about the alarm, its intent, or any replay/sleep state changes.
+ * `open -> acknowledged`, operator-only and idempotent. `operatorId` is the Hub's already validated
+ * startup identity — never a request value — and the first acknowledgement fixes it and its time.
+ * Nothing about the alarm, its intent, or any replay/sleep state changes.
  */
 export function acknowledgeAlarm(
   db: FactoryNotepadDb,
   input: {
     readonly factoryId: FactoryId;
     readonly alarmId: string;
-    readonly actor: string;
+    readonly operatorId: string;
   },
 ): Result<AlarmProjection> {
+  if (!exactKeys(input, ["factoryId", "alarmId", "operatorId"])) {
+    return err("ALARM_INVALID", "The acknowledgement accepts factoryId, alarmId, and operatorId only", {
+      field: "input",
+    });
+  }
   const factoryId = opaqueId(input.factoryId, "factoryId");
   if (!factoryId.ok) return factoryId;
   const alarmId = opaqueId(input.alarmId, "alarmId");
   if (!alarmId.ok) return alarmId;
-  if (typeof input.actor !== "string") {
-    return err("ALARM_INVALID", "actor must be a string", { field: "actor" });
+  if (typeof input.operatorId !== "string" || !OPERATOR_ID_PATTERN.test(input.operatorId)) {
+    return err("ALARM_INVALID", "operatorId must be the validated Hub operator id", {
+      field: "operatorId",
+    });
   }
-  const actorLine = normalizedLine(input.actor);
-  const actor = hasSensitiveDetail(actorLine) ? ACTOR_WITHHELD : actorLine;
-  if (actor.length === 0 || [...actor].length > MAX_ACKNOWLEDGED_BY_CODE_POINTS) {
-    return err(
-      "ALARM_INVALID",
-      `actor must be 1-${MAX_ACKNOWLEDGED_BY_CODE_POINTS} code points after redaction`,
-      { field: "actor" },
-    );
-  }
+  const operatorId = input.operatorId;
 
   db.connection.exec("BEGIN IMMEDIATE");
   try {
@@ -443,9 +454,9 @@ export function acknowledgeAlarm(
          SET state = 'acknowledged', acknowledged_at = ?, acknowledged_by = ?
          WHERE alarm_id = ? AND factory_id = ? AND state = 'open'`,
       )
-      .run(acknowledgedAt, actor, alarmId.value, factoryId.value);
+      .run(acknowledgedAt, operatorId, alarmId.value, factoryId.value);
     db.connection.exec("COMMIT");
-    return ok({ ...alarm, state: "acknowledged", acknowledgedAt, acknowledgedBy: actor });
+    return ok({ ...alarm, state: "acknowledged", acknowledgedAt, acknowledgedBy: operatorId });
   } catch (cause) {
     if (db.connection.isTransaction) db.connection.exec("ROLLBACK");
     throw cause;
