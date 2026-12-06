@@ -253,9 +253,15 @@ const permissionPreset: Rule = {
     const problems: RuleCheck[] = [];
     for (const [name, spec] of Object.entries(PERMISSION_PRESETS)) {
       const bundle = presets[name];
-      const pair = isPlainObject(bundle) ? `${String(bundle["approval"])}/${String(bundle["sandbox"])}` : "no bundle";
-      if (pair !== `${spec.approval}/${spec.sandbox}`) {
-        problems.push({ row: "permission", message: `preset ${name} is ${pair}, expected ${spec.approval}/${spec.sandbox}` });
+      const approval = isPlainObject(bundle) ? bundle["approval"] : undefined;
+      const sandbox = isPlainObject(bundle) ? bundle["sandbox"] : undefined;
+      // The dumped tree is untrusted shape: a one-element sequence stringifies to its entry, so each
+      // field is compared as normalized data and only the diagnostic falls back to text.
+      if (approval !== spec.approval || sandbox !== spec.sandbox) {
+        problems.push({
+          row: "permission",
+          message: `preset ${name} is ${JSON.stringify(approval)}/${JSON.stringify(sandbox)}, expected ${spec.approval}/${spec.sandbox}`,
+        });
       }
     }
     const preset = isPlainObject(row.config) ? row.config["defaultPreset"] : undefined;

@@ -334,6 +334,15 @@ describe("stage-1 roster", () => {
         expect(names(checkContract(contract, rows))).toEqual(["permission-preset:permission"]);
       });
 
+      it("fails a factory preset whose field is a one-element sequence", () => {
+        for (const field of ["approval", "sandbox"] as const) {
+          const config = permissionConfig();
+          (config.presets as Record<string, Record<string, unknown>>)[FACTORY_PRESET]![field] = [config.presets[FACTORY_PRESET]![field]];
+          const rows = tree.map((row) => (row.id === "permission" ? { ...row, config } : row));
+          expect(names(checkContract(contract, rows))).toEqual(["permission-preset:permission"]);
+        }
+      });
+
       it("fails a permission table that loses a shipped preset", () => {
         const config = permissionConfig();
         delete config.presets["read-only"];
