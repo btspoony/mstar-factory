@@ -15,6 +15,7 @@ export type DomainErrorCode =
   | "FACTORY_ROOT_UNSAFE"
   | "FACTORY_NOTEPAD_OPEN_FAILED"
   | "FACTORY_NOTEPAD_UNAVAILABLE"
+  | "FACTORY_REGISTRY_UNAVAILABLE"
   | "NOT_FOUND";
 
 export interface DomainError {

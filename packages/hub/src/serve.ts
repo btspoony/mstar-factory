@@ -18,6 +18,7 @@ import {
   type FactoryRuntimeContext,
   type LeaseDb,
   type Result,
+  type SettlementMode,
 } from "@mstar-factory/node";
 import { createBus, type Bus } from "./bus.ts";
 import { oneLine, violationLine } from "./dsh/cli.ts";
@@ -325,7 +326,12 @@ function productionEpisodes(
   const contexts = new Map<FactoryId, FactoryRuntimeContext>();
   const notepads: FactoryNotepadOwner[] = [];
   const owners = new Map<FactoryId, FactoryNotepadOwner>();
-  const contextFor = (factoryId: FactoryId): Result<FactoryRuntimeContext> => {
+  // A request path reports a live claim at once instead of waiting out its lease; only the startup
+  // gate passes `wait`. Only success is cached, so a later request retries after the claim lapses.
+  const contextFor = (
+    factoryId: FactoryId,
+    settlement: SettlementMode = "refuse",
+  ): Result<FactoryRuntimeContext> => {
     const cached = contexts.get(factoryId);
     if (cached !== undefined) return { ok: true, value: cached };
     const resolved = resolveFactoryRuntimeContext({ stateDir, factoryId });
@@ -336,13 +342,12 @@ function productionEpisodes(
     } catch {
       return err("FACTORY_NOTEPAD_OPEN_FAILED", "The factory notepad could not be opened");
     }
-    // The production startup boundary for this factory: a pending intent discovered after a restart
-    // is reported with its PENDING_TOOL_CALL alarm before any admission, never replayed. Every
-    // discovered escalation must carry its durable marker, and a failed discovery refuses instead of
-    // continuing with an empty queue or unmarked results.
-    // Reconciliation returns only a bounded count after validating every marker against its own
-    // pending intent, so any mismatch or unconfirmed batch is already a failed result here.
-    const reconciled = reconcilePendingEscalations(owner);
+    // A pending intent discovered after a restart is reported with its PENDING_TOOL_CALL alarm
+    // before any admission, never replayed. Every discovered escalation must carry its durable
+    // marker, and a failed discovery refuses instead of continuing with an empty queue or unmarked
+    // results. Reconciliation returns only a bounded count after validating every marker against
+    // its own pending intent, so any mismatch or unconfirmed batch is already a failed result here.
+    const reconciled = reconcilePendingEscalations(owner, settlement);
     if (!reconciled.ok) {
       owner.close();
       return err("FACTORY_NOTEPAD_OPEN_FAILED", "The factory notepad could not be reconciled");
@@ -410,7 +415,7 @@ function productionEpisodes(
   // failure names the factory id and its controlled code, never a path or OS diagnostic.
   const prepare = (): Result<void> => {
     for (const factory of readFactories(db)) {
-      const context = contextFor(factory.id);
+      const context = contextFor(factory.id, "wait");
       if (!context.ok) {
         return err(context.error.code, `${factory.id}: ${context.error.message}`);
       }

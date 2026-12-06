@@ -1,4 +1,4 @@
-import { realpathSync } from "node:fs";
+import { existsSync, realpathSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { err, ok, type Factory, type FactoryId, type FactoryRunState, type Result } from "../domain/index.ts";
@@ -94,8 +94,8 @@ const HUB_STATE_DB = "hub-state.sqlite";
 
 /**
  * Read-only registry membership for an adapter with no Hub DB write authority (the CLI). A missing
- * database or table proves no registration; any other read failure gives the same answer, because
- * an unreadable registry cannot prove the factory exists.
+ * database, table or row proves no registration; any other read failure is reported as an
+ * unavailable registry, because "not registered" would send the operator to create a duplicate.
  */
 export function isRegisteredFactory(stateDir: string, factoryId: string): Result<boolean> {
   if (typeof stateDir !== "string" || stateDir === "" || !isAbsolute(stateDir)) {
@@ -107,16 +107,22 @@ export function isRegisteredFactory(stateDir: string, factoryId: string): Result
   } catch {
     return err("FACTORY_ROOT_UNSAFE", "The Hub state directory does not resolve");
   }
+  if (!existsSync(join(canonical, HUB_STATE_DB))) return ok(false);
   let db: DatabaseSync;
   try {
     db = new DatabaseSync(join(canonical, HUB_STATE_DB), { readOnly: true, timeout: 5_000 });
   } catch {
-    return ok(false);
+    return err("FACTORY_REGISTRY_UNAVAILABLE", "The Hub registry could not be opened");
   }
   try {
+    // No registry table: nothing was ever registered in this database.
+    const table = db
+      .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'factories'")
+      .get();
+    if (table === undefined) return ok(false);
     return ok(db.prepare("SELECT 1 FROM factories WHERE factory_id = ?").get(factoryId) !== undefined);
   } catch {
-    return ok(false);
+    return err("FACTORY_REGISTRY_UNAVAILABLE", "The Hub registry could not be read");
   } finally {
     db.close();
   }

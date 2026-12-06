@@ -10,6 +10,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { afterEach, describe, expect, it } from "vitest";
@@ -260,6 +261,32 @@ describe("factory-tools cli", () => {
     } finally {
       db.close();
     }
+  });
+
+  it("reports an unreadable registry as unavailable instead of unregistered", () => {
+    const stateDir = newStateDir();
+    const db = new DatabaseSync(join(stateDir, "hub-state.sqlite"));
+    db.exec("CREATE TABLE factories (junk TEXT)");
+    db.close();
+
+    const { code, body } = run(argvFor(stateDir, "req-unreadable", "ACTION_REQUIRED"));
+    expect(code).toBe(1);
+    expect(body).toEqual({
+      operation: "escalate_to_human",
+      status: "refused",
+      code: "FACTORY_REGISTRY_UNAVAILABLE",
+      factoryId: "factory-1",
+      requestId: "req-unreadable",
+      intentId: null,
+      alarm: null,
+      message:
+        "The factory registry could not be read. The escalation was refused and no new alarm was recorded.",
+    });
+    expect(existsSync(join(stateDir, "factories"))).toBe(false);
+
+    // No registry database at all still means nothing was registered, not that it is unreadable.
+    const absent = run(argvFor(newStateDir(), "req-absent", "ACTION_REQUIRED"));
+    expect(absent.body).toMatchObject({ status: "refused", code: "FACTORY_NOT_REGISTERED" });
   });
 
   it("refuses an unresolvable state dir and an unsafe registered factory root", () => {

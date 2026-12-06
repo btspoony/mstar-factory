@@ -42,6 +42,7 @@ export interface EscalationResult {
     | "PENDING_TOOL_CALL"
     | "FACTORY_NOT_REGISTERED"
     | "FACTORY_ROOT_UNSAFE"
+    | "FACTORY_REGISTRY_UNAVAILABLE"
     | "FACTORY_NOTEPAD_OPEN_FAILED"
     | null;
   readonly factoryId: FactoryId;
@@ -58,6 +59,8 @@ const COPY = {
   duplicate: (alarmId: string) =>
     `This escalation was already recorded as alarm ${alarmId}; no second alarm was created.`,
   refused: "The escalation was refused. No new alarm was recorded.",
+  registryUnavailable:
+    "The factory registry could not be read. The escalation was refused and no new alarm was recorded.",
   conflict: (requestId: string) =>
     `Request ${requestId} was already used for a different escalation. No new alarm was recorded.`,
   reconciliation:
@@ -230,6 +233,12 @@ export interface EscalationClock {
   readonly sleep: (ms: number) => void;
 }
 
+/**
+ * What a caller does with a live claim. `wait` polls until the caller's deadline (the startup gate);
+ * `refuse` reports the claim immediately, so a request path never blocks on another process.
+ */
+export type SettlementMode = "wait" | "refuse";
+
 const REAL_CLOCK: EscalationClock = { now: Date.now, sleep: sleepSync };
 
 type PendingOutcome =
@@ -240,11 +249,13 @@ type PendingOutcome =
 
 /**
  * Second-caller settlement for a pending intent under this operation's identity. A live claim
- * belongs to the winning process: a read-only probe waits up to the caller's deadline and reports
- * that process's original alarm, so a concurrent duplicate never takes a writer lock and never
- * marks a live escalation as abandoned. Only a lapsed claim is taken over, and the takeover and
- * its marker share one transaction whose lock wait and under-lock check stay inside the remaining
- * budget. No settlement is interpreted once the deadline has passed.
+ * belongs to the winning process: a read-only probe waits up to the caller's deadline in `wait`
+ * mode and reports that process's original alarm, so a concurrent duplicate never takes a writer
+ * lock and never marks a live escalation as abandoned. `refuse` mode reports the live claim at
+ * once instead, so a request path never blocks the thread waiting for another process. Only a
+ * lapsed claim is taken over, and the takeover and its marker share one transaction whose lock
+ * wait and under-lock check stay inside the remaining budget. No settlement is interpreted once
+ * the deadline has passed.
  */
 function settlePendingEscalation(
   db: FactoryNotepadDb,
@@ -252,6 +263,7 @@ function settlePendingEscalation(
   intentId: string,
   deadline: number,
   clock: EscalationClock,
+  mode: SettlementMode,
 ): PendingOutcome {
   for (;;) {
     // Checked before the read and before any write: a winner that settles after this caller's
@@ -283,7 +295,8 @@ function settlePendingEscalation(
     }
 
     if (claimExpiresAt !== null && claimExpiresAt > fresh) {
-      // A live owner holds the claim; wait read-only, never past this caller's deadline.
+      // A live owner holds the claim; a request path reports it now and never sleeps on it.
+      if (mode === "refuse") return { kind: "unconfirmed" };
       clock.sleep(Math.min(SETTLE_POLL_MS, deadline - fresh));
       continue;
     }
@@ -338,7 +351,7 @@ function existingIntent(
     // A rolled-back identity recorded no effect; the request id is not reusable.
     return refused(factoryId, requestId, null, COPY.refused);
   }
-  const settled = settlePendingEscalation(db, factoryId, intent.intentId, deadline, clock);
+  const settled = settlePendingEscalation(db, factoryId, intent.intentId, deadline, clock, "wait");
   if (settled.kind === "duplicate") {
     return envelope(
       factoryId,
@@ -489,7 +502,8 @@ export function refusedEscalation(
   args: unknown,
   code: EscalationResult["code"] = null,
 ): EscalationResult {
-  return refused(publicFactoryId(factoryId) as FactoryId, rawRequestId(args), code, COPY.refused);
+  const message = code === "FACTORY_REGISTRY_UNAVAILABLE" ? COPY.registryUnavailable : COPY.refused;
+  return refused(publicFactoryId(factoryId) as FactoryId, rawRequestId(args), code, message);
 }
 
 /** The controlled receipt for an adapter whose effect could not be confirmed before the core ran. */
@@ -513,9 +527,10 @@ function escalationRequestId(intent: IntentRecord): string | null {
  * and the pending rows keep blocking sleep through `listPendingIntents`. The backlog is read in
  * bounded keyset batches, and an already-confirmed marker is satisfied by a read, so reopening a
  * notepad repeats no write. A row another live process is finishing is waited for and then
- * reported as committed, never marked as abandoned. A discovery read that fails is a controlled
- * error, never an empty queue; the adapter must refuse admission rather than continue as if
- * nothing were pending.
+ * reported as committed, never marked as abandoned; a request-path pass (`refuse`) reports it at
+ * once instead, so the request is answered without blocking on the other process. A discovery read
+ * that fails is a controlled error, never an empty queue; the adapter must refuse admission rather
+ * than continue as if nothing were pending.
  */
 const RECONCILE_BATCH = 50;
 
@@ -536,6 +551,7 @@ function confirmsIntent(marker: AlarmProjection | null, intentId: string): boole
 
 export function reconcilePendingEscalations(
   owner: FactoryNotepadOwner,
+  settlement: SettlementMode = "wait",
   clock: EscalationClock = REAL_CLOCK,
 ): Result<ReconciliationSummary> {
   if (owner.closed) {
@@ -575,6 +591,7 @@ export function reconcilePendingEscalations(
           intent.intentId,
           clock.now() + RECOVERY_WAIT_MS,
           clock,
+          settlement,
         );
         if (settled.kind === "unconfirmed") {
           return err(

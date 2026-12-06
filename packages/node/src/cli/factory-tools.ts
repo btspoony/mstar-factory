@@ -86,7 +86,13 @@ export function cli(argv: readonly string[], out: Output): number {
 
   // Registry identity is the only authority for a factory: the CLI selects one, never creates one.
   const registered = isRegisteredFactory(stateDir, factoryId);
-  if (!registered.ok) return emit(out, refusedEscalation(factoryId, input, "FACTORY_ROOT_UNSAFE"));
+  if (!registered.ok) {
+    const code =
+      registered.error.code === "FACTORY_REGISTRY_UNAVAILABLE"
+        ? registered.error.code
+        : "FACTORY_ROOT_UNSAFE";
+    return emit(out, refusedEscalation(factoryId, input, code));
+  }
   if (!registered.value) {
     return emit(out, refusedEscalation(factoryId, input, "FACTORY_NOT_REGISTERED"));
   }

@@ -543,6 +543,82 @@ describe("pending escalation reconciliation", () => {
         .sort(),
     ).toEqual(["HUMAN_ACTION_REQUIRED", "PENDING_TOOL_CALL"]);
   });
+
+  it("refuses a live claim from the request path without sleeping, then settles it after expiry", () => {
+    const owner = open();
+    const recorded = recordIntent(owner.db, {
+      cellId: null,
+      intentType: "tool_call",
+      resourceRef: "escalate_to_human:BLOCKED",
+      idempotencyKey: "escalate_to_human:req-live-claim",
+    });
+    if (!recorded.ok || recorded.value.outcome !== "recorded") {
+      throw new Error("the live-claim intent was not recorded");
+    }
+    const noSleep: EscalationClock = {
+      now: Date.now,
+      sleep: () => {
+        throw new Error("a request path must not sleep on a live claim");
+      },
+    };
+
+    const refused = reconcilePendingEscalations(owner, "refuse", noSleep);
+    expect(refused.ok).toBe(false);
+    if (refused.ok) throw new Error("a live claim must not report reconciliation as done");
+    expect(refused.error.code).toBe("FACTORY_NOTEPAD_UNAVAILABLE");
+    expect(rowCount(owner, "factory_alarm_log")).toBe(0);
+    expect(intentStates(owner)).toEqual(["pending"]);
+
+    // The claim lapses; the same non-blocking path takes it over without replaying the escalation.
+    owner.db.connection.exec("UPDATE factory_intent_log SET claim_expires_at = 0");
+    const settled = reconcilePendingEscalations(owner, "refuse", noSleep);
+    expect(settled.ok).toBe(true);
+    if (!settled.ok) return;
+    expect(settled.value).toEqual({ confirmed: 1, written: 1 });
+    expect(intentStates(owner)).toEqual(["pending"]);
+
+    owner.db.connection.exec("PRAGMA query_only = ON");
+    try {
+      expect(reconcilePendingEscalations(owner, "refuse", noSleep)).toEqual({
+        ok: true,
+        value: { confirmed: 1, written: 0 },
+      });
+    } finally {
+      owner.db.connection.exec("PRAGMA query_only = OFF");
+    }
+  });
+
+  it("waits out a live claim at startup and settles it once the claim lapses", () => {
+    const owner = open();
+    const recorded = recordIntent(owner.db, {
+      cellId: null,
+      intentType: "tool_call",
+      resourceRef: "escalate_to_human:BLOCKED",
+      idempotencyKey: "escalate_to_human:req-startup-wait",
+    });
+    if (!recorded.ok || recorded.value.outcome !== "recorded") {
+      throw new Error("the live-claim intent was not recorded");
+    }
+    let time = Date.now();
+    let sleeps = 0;
+    const clock: EscalationClock = {
+      now: () => time,
+      sleep: (ms) => {
+        sleeps += 1;
+        time += ms;
+        // The crashed owner's claim lapses while this caller waits it out.
+        owner.db.connection.exec("UPDATE factory_intent_log SET claim_expires_at = 0");
+      },
+    };
+
+    const settled = reconcilePendingEscalations(owner, "wait", clock);
+    expect(settled.ok).toBe(true);
+    if (!settled.ok) return;
+    expect(settled.value).toEqual({ confirmed: 1, written: 1 });
+    expect(sleeps).toBe(1);
+    expect(intentStates(owner)).toEqual(["pending"]);
+    expect(alarms(owner).map((alarm) => alarm.code)).toEqual(["PENDING_TOOL_CALL"]);
+  });
 });
 
 describe("claim lease timing", () => {

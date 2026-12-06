@@ -29,6 +29,7 @@ import {
   openFactoryNotepad,
   openLeaseDb,
   recordAlarm,
+  recordIntent,
   resolveFactoryRuntimeContext,
   type FactoryId,
   type FactoryNotepadOwner,
@@ -1967,6 +1968,67 @@ describe("hub episode wiring", () => {
       // Acknowledgement neither replays the escalation nor clears the pending intent.
       expect(listPendingIntents(live.db).map((intent) => intent.intentId)).toEqual([crashed.intentId]);
     } finally {
+      await stop(hub.server, hub.db);
+    }
+  }, 30_000);
+
+  it("refuses a request-path reconciliation while a claim is live, then settles it after expiry", async () => {
+    const handedOver = await managedRuntime();
+    const state = stateDir();
+    vi.spyOn(console, "log").mockImplementation(() => undefined);
+    const hub = await startListener(
+      { dir: state },
+      0,
+      trackingSeams({ runtime: handedOver, createSignin: () => stubSignin(), operatorId: "operator-a" }),
+    );
+    let notepad: FactoryNotepadOwner | undefined;
+    try {
+      const created = await callHub(hub, "POST", "/factories", { name: "live claim factory" });
+      expect(created.status).toBe(201);
+      const id = factoryId(created.body["id"] as string);
+      const context = resolveFactoryRuntimeContext({ stateDir: state, factoryId: id });
+      if (!context.ok) throw new Error(context.error.message);
+
+      // Added at runtime, so this factory's first request is what finds the live claim.
+      notepad = openFactoryNotepad(context.value);
+      const recorded = recordIntent(notepad.db, {
+        cellId: null,
+        intentType: "tool_call",
+        resourceRef: "escalate_to_human:ACTION_REQUIRED",
+        idempotencyKey: "escalate_to_human:restart-live",
+      });
+      if (!recorded.ok || recorded.value.outcome !== "recorded") {
+        throw new Error("the live-claim intent was not recorded");
+      }
+      const intentId = recorded.value.intent.intentId;
+
+      // A live claim is reported at once: no request may stall the Hub for the claim TTL.
+      const started = Date.now();
+      const refused = await callHub(hub, "GET", `/factories/${id}/alarms`);
+      expect(Date.now() - started).toBeLessThan(5_000);
+      expect(refused.status).toBe(500);
+      expect((refused.body["error"] as Record<string, unknown>)["code"]).toBe(
+        "FACTORY_NOTEPAD_OPEN_FAILED",
+      );
+
+      // The refusal is not cached: once the claim lapses, the next request writes its marker.
+      // The refused request closed its owner, so this process reopens the same factory's notepad.
+      notepad = openFactoryNotepad(context.value);
+      notepad.db.connection.exec("UPDATE factory_intent_log SET claim_expires_at = 0");
+      const read = await callHub(hub, "GET", `/factories/${id}/alarms`);
+      expect(read.status).toBe(200);
+      const listed = read.body["alarms"] as readonly Record<string, unknown>[];
+      expect(listed).toHaveLength(1);
+      expect(listed[0]).toMatchObject({
+        code: "PENDING_TOOL_CALL",
+        reasonCode: "RECONCILIATION_REQUIRED",
+        intentId,
+        state: "open",
+      });
+      // Marker only: the escalation is still pending and was never replayed.
+      expect(listPendingIntents(notepad.db).map((intent) => intent.intentId)).toEqual([intentId]);
+    } finally {
+      notepad?.close();
       await stop(hub.server, hub.db);
     }
   }, 30_000);

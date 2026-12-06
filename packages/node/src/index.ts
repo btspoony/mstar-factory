@@ -41,6 +41,7 @@ export {
   type EscalationResult,
   type EscalationStatus,
   type ReconciliationSummary,
+  type SettlementMode,
 } from "./workspace/factory-tools.ts";
 export * from "./workspace/factory-runtime-context.ts";
 export * from "./workspace/factory-notepad.ts";
