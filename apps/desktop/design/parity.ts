@@ -109,10 +109,35 @@ function normalizeSelector(selector: string): string {
     .trim();
 }
 
-/** Fixture keys keep the selector as written; both comparison directions normalize them the same way. */
+/** Words that continue an at-rule prelude; no selector in either document starts with one. */
+const CONTEXT_WORD = /^(?:and|or|not|only|to|all|print|screen|speech)$/i;
+
+/** A key prefix joins the at-rule context to the selector with one space; the context starts at `@`. */
+function splitKeyPrefix(prefix: string): { readonly context: string; readonly selector: string } {
+  if (!prefix.startsWith("@")) return { context: "", selector: prefix };
+  let index = 0;
+  let depth = 0;
+  for (; index < prefix.length; index += 1) {
+    const character = prefix[index];
+    if (character === "(") depth += 1;
+    else if (character === ")") depth = Math.max(0, depth - 1);
+    if (depth > 0 || character !== " ") continue;
+    const rest = prefix.slice(index + 1);
+    const word = /^[A-Za-z-]+/.exec(rest)?.[0] ?? "";
+    if (rest.startsWith("@") || rest.startsWith("(") || CONTEXT_WORD.test(word)) continue;
+    break;
+  }
+  return { context: prefix.slice(0, index).trim(), selector: prefix.slice(index).trim() };
+}
+
+/**
+ * Fixture keys keep the selector and its at-rule condition as written; both comparison directions
+ * normalize the selector only, so `@scope (body#conversation)` never compares equal to `@scope (body)`.
+ */
 function normalizeDeclarationKey(key: string): string {
   const cut = key.lastIndexOf("|");
-  return `${normalizeSelector(key.slice(0, cut))}|${key.slice(cut + 1)}`;
+  const { context, selector } = splitKeyPrefix(key.slice(0, cut));
+  return `${context} ${normalizeSelector(selector)}`.trim() + `|${key.slice(cut + 1)}`;
 }
 
 function readStyle(html: string): string {
