@@ -300,10 +300,16 @@ function productionEpisodes(
       return err("FACTORY_NOTEPAD_UNAVAILABLE", `The factory notepad could not be opened: ${reason(cause)}`);
     }
     // The production startup boundary for this factory: a pending intent discovered after a restart
-    // is reported with its PENDING_TOOL_CALL alarm before any admission, never replayed, and a
-    // failed discovery refuses instead of continuing with an empty queue.
+    // is reported with its PENDING_TOOL_CALL alarm before any admission, never replayed. Every
+    // discovered escalation must carry its durable marker, and a failed discovery refuses instead of
+    // continuing with an empty queue or unmarked results.
     const reconciled = reconcilePendingEscalations(owner);
-    if (!reconciled.ok) {
+    if (
+      !reconciled.ok ||
+      reconciled.value.some(
+        (result) => result.code !== "PENDING_TOOL_CALL" || result.alarm?.code !== "PENDING_TOOL_CALL",
+      )
+    ) {
       owner.close();
       return err("FACTORY_NOTEPAD_UNAVAILABLE", "The factory notepad could not be reconciled");
     }

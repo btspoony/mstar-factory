@@ -1726,7 +1726,6 @@ describe("hub episode wiring", () => {
 
     expect(order).toEqual(["episodes.stop", "db.close"]);
   });
-
 });
 
 describe("factory teardown order", () => {

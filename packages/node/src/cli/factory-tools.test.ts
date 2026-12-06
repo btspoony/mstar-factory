@@ -1,5 +1,14 @@
 import { execFile } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -267,6 +276,41 @@ describe("cli and core parity", () => {
     expect(alarms(coreOwner).map((alarm) => [alarm.code, alarm.reasonCode, alarm.state])).toEqual(
       alarms(cliOwner).map((alarm) => [alarm.code, alarm.reasonCode, alarm.state]),
     );
+  });
+
+  it("runs through the package bin entry as an installed command", async () => {
+    const manifest = JSON.parse(
+      readFileSync(new URL("../../package.json", import.meta.url), "utf8"),
+    ) as { readonly bin?: Readonly<Record<string, string>> };
+    const target = manifest.bin?.["factory-tools"];
+    if (target === undefined) throw new Error("the package has no factory-tools bin entry");
+    expect(target).toBe("src/cli/factory-tools.ts");
+    const executable = fileURLToPath(new URL(`../../${target}`, import.meta.url));
+    expect(existsSync(executable)).toBe(true);
+    expect(statSync(executable).mode & 0o111).not.toBe(0);
+    expect(readFileSync(executable, "utf8").split("\n", 1)[0]).toBe("#!/usr/bin/env node");
+
+    // What a package manager installs: a bin-directory command that runs the file via its shebang.
+    const binDir = realpathSync(mkdtempSync(join(tmpdir(), "mstar-factory-tools-bin-")));
+    dirs.push(binDir);
+    const command = join(binDir, "factory-tools");
+    symlinkSync(executable, command);
+
+    const stateDir = newStateDir();
+    const invoked = (args: readonly string[]) => execFileAsync(command, args, { encoding: "utf8" });
+
+    const first = JSON.parse(
+      (await invoked(argvFor(stateDir, "bin-1", "CLARIFICATION_REQUIRED"))).stdout,
+    ) as EscalationResult;
+    expect(first.status).toBe("escalated");
+    const second = JSON.parse(
+      (await invoked(argvFor(stateDir, "bin-1", "CLARIFICATION_REQUIRED"))).stdout,
+    ) as EscalationResult;
+    expect(second.status).toBe("duplicate");
+    expect(second.intentId).toBe(first.intentId);
+
+    await expect(invoked(argvFor(stateDir, "bin-1", "BLOCKED"))).rejects.toMatchObject({ code: 1 });
+    await expect(invoked(["--summary", "legacy"])).rejects.toMatchObject({ code: 2 });
   });
 
   it("runs the real binary over the same core", async () => {

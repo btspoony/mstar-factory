@@ -374,6 +374,33 @@ describe("pending escalation reconciliation", () => {
     expect(listPendingIntents(owner.db)).toHaveLength(1);
   });
 
+  it("reports a controlled failure when the reconciliation marker cannot be written", () => {
+    const owner = open();
+    const crashed = unconfirmedCommit(owner, "req-unmarked");
+    expect(crashed.status).toBe("reconciliation_required");
+
+    owner.db.connection.exec(
+      "CREATE TRIGGER block_marker BEFORE INSERT ON factory_alarm_log BEGIN SELECT RAISE(ABORT, 'marker blocked'); END",
+    );
+    const redelivered = escalateToHuman(owner, { requestId: "req-unmarked", reasonCode: "BLOCKED" });
+    expect(redelivered.status).toBe("failed");
+    expect(redelivered.code).toBeNull();
+    expect(redelivered.intentId).toBe(crashed.intentId);
+    expect(redelivered.alarm).toBeNull();
+    expect(redelivered.message).toBe(
+      "The escalation could not be confirmed. Operator investigation is required.",
+    );
+
+    const discovered = reconcilePendingEscalations(owner);
+    expect(discovered.ok).toBe(false);
+    if (discovered.ok) throw new Error("a missing marker must not report reconciliation as done");
+    expect(discovered.error.code).toBe("FACTORY_NOTEPAD_UNAVAILABLE");
+
+    owner.db.connection.exec("DROP TRIGGER block_marker");
+    expect(alarms(owner)).toHaveLength(1);
+    expect(intentStates(owner)).toEqual(["pending"]);
+  });
+
   it("returns a controlled error when pending discovery cannot be read", () => {
     const owner = open();
     owner.db.connection.exec("ALTER TABLE factory_intent_log RENAME TO factory_intent_log_hidden");

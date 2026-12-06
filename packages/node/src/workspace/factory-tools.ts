@@ -184,29 +184,30 @@ function readAlarm(
 }
 
 /**
- * Reports a pending intent without replaying it, and records the one deduplicated
- * `PENDING_TOOL_CALL` alarm keyed by that intent. Acknowledgement never clears this.
+ * Reports a pending intent only when its reconciliation marker is durable. A marker write that
+ * fails or conflicts is not success: the caller reports a controlled failure (and the production
+ * owner open refuses this factory) rather than pretending a pending escalation is covered.
  */
 function pendingReconciliation(
   db: FactoryNotepadDb,
   factoryId: FactoryId,
   requestId: string,
   intentId: string,
-): EscalationResult {
-  const action = readAlarm(db, factoryId, intentId);
-  let pending: AlarmProjection | null = null;
+): EscalationResult | null {
+  let marker: AlarmProjection;
   try {
     const written = recordAlarm(db, {
       factoryId,
       source: { code: "PENDING_TOOL_CALL", intentId },
     });
-    if (written.ok) pending = written.value.alarm;
+    if (!written.ok) return null;
+    marker = written.value.alarm;
   } catch {
-    pending = null;
+    return null;
   }
-  // The pending alarm is the reconciliation marker for this result; the action alarm, if any, stays
+  // The reported alarm is the reconciliation marker itself; any original action alarm stays
   // untouched and discoverable through the operator read.
-  return reconciliation(factoryId, requestId, intentId, pending ?? action);
+  return reconciliation(factoryId, requestId, intentId, marker);
 }
 
 /** Redelivery under an existing `(factoryId, operation, requestId)` identity. */
@@ -217,7 +218,10 @@ function existingIntent(
   intent: IntentRecord,
 ): EscalationResult {
   if (intent.state === "pending") {
-    return pendingReconciliation(db, factoryId, requestId, intent.intentId);
+    return (
+      pendingReconciliation(db, factoryId, requestId, intent.intentId) ??
+      failed(factoryId, requestId, intent.intentId)
+    );
   }
   if (intent.state === "committed") {
     const alarm = readAlarm(db, factoryId, intent.intentId);
@@ -327,7 +331,14 @@ export function reconcilePendingEscalations(
     if (intent.intentType !== "tool_call") continue;
     const requestId = escalationRequestId(intent);
     if (requestId === null) continue;
-    results.push(pendingReconciliation(db, owner.factoryId, requestId, intent.intentId));
+    const reported = pendingReconciliation(db, owner.factoryId, requestId, intent.intentId);
+    if (reported === null) {
+      return err(
+        "FACTORY_NOTEPAD_UNAVAILABLE",
+        "A pending escalation could not be given a durable reconciliation marker",
+      );
+    }
+    results.push(reported);
   }
   return ok(results);
 }
