@@ -11,13 +11,15 @@ import {
   conversationView,
   createConversationFlow,
   focusRestoredDraft,
-  ownerAcknowledges,
+  installOwnerScrollAcknowledgement,
+  OWNER_INTENT_WINDOW_MS,
   POLL_INTERVAL_MS,
   sendingNode,
   type ConversationEvent,
   type ConversationFlow,
   type ConversationView,
   type MessageOutcome,
+  type ScrollSurface,
 } from "./conversation.ts";
 import { timelineTime } from "./timeline.ts";
 
@@ -580,15 +582,6 @@ describe("conversationModel history", () => {
     const shown = snapshot([human(3)]);
     const replied = snapshot([human(3), foreman(4, "the reply")]);
     const arrived = conversationView(drive([read(shown)]), read(replied, 0));
-    // A hidden panel reports its own zero-height bottom: that render acknowledges nothing.
-    expect(ownerAcknowledges("render", true, true)).toBe(false);
-    expect(ownerAcknowledges("render", false, true)).toBe(false);
-    expect(ownerAcknowledges("scroll", false, true)).toBe(false);
-    expect(ownerAcknowledges("new-reply", false, true)).toBe(false);
-    expect(ownerAcknowledges("scroll", true, false)).toBe(false);
-    expect(ownerAcknowledges("scroll", true, true)).toBe(true);
-    // A New reply press is the owner's acknowledgement even before its scroll settles.
-    expect(ownerAcknowledges("new-reply", true, false)).toBe(true);
     // The reopen at the bottom and its unchanged read keep the arrival and its affordance.
     const reopened = conversationView(arrived, opened);
     const replayed = conversationView(reopened, read(replied, 0));
@@ -603,10 +596,7 @@ describe("conversationModel history", () => {
     const replied = snapshot([human(3), foreman(4, "the reply")]);
     const arrived = conversationView(drive([read(shown)]), read(replied, 0));
     // The paint's own render at the bottom is not the owner reaching it.
-    expect(ownerAcknowledges("render", true, true)).toBe(false);
     expect(conversationModel(arrived, fixture).controls.newReplyVisible).toBe(true);
-    // The next owner scroll to the bottom clears the arrival; no stale paint flag eats it.
-    expect(ownerAcknowledges("scroll", true, true)).toBe(true);
     const seen = conversationView(arrived, { type: "seen" });
     expect(seen.unseen).toEqual([]);
     expect(conversationModel(seen, fixture).controls.newReplyVisible).toBe(false);
@@ -971,4 +961,146 @@ describe("conversation flow", () => {
       harness.flow.dispose();
     });
   }
+});
+
+/** The history's scroll surface with its own listener table, so the tests drive the installed path. */
+function scrollSurface(): {
+  surface: ScrollSurface;
+  emit: (
+    type: string,
+    event: { readonly isTrusted: boolean; readonly key?: string; readonly target?: unknown },
+  ) => void;
+} {
+  const listeners = new Map<string, ((event: Event) => void)[]>();
+  return {
+    surface: {
+      addEventListener(type, listener) {
+        listeners.set(type, [...(listeners.get(type) ?? []), listener]);
+      },
+    },
+    emit(type, event) {
+      for (const listener of listeners.get(type) ?? []) listener(event as Event);
+    },
+  };
+}
+
+describe("owner scroll acknowledgement at the installed listener", () => {
+  const div = { tagName: "DIV" };
+
+  function harness() {
+    const { surface, emit } = scrollSurface();
+    let panelOpen = true;
+    let bottom = true;
+    const acknowledge = vi.fn();
+    installOwnerScrollAcknowledgement({
+      surface,
+      panelOpen: () => panelOpen,
+      atBottom: () => bottom,
+      acknowledge,
+    });
+    return {
+      emit,
+      acknowledge,
+      hide: () => {
+        panelOpen = false;
+      },
+      show: () => {
+        panelOpen = true;
+      },
+      away: () => {
+        bottom = false;
+      },
+      back: () => {
+        bottom = true;
+      },
+    };
+  }
+
+  it("a trusted layout or script scroll at the bottom acknowledges nothing without owner input", () => {
+    const page = harness();
+    page.emit("scroll", { isTrusted: true });
+    page.emit("scroll", { isTrusted: true });
+    page.emit("scroll", { isTrusted: false });
+    expect(page.acknowledge).not.toHaveBeenCalled();
+  });
+
+  it("only a trusted scroll after owner input acknowledges", () => {
+    const page = harness();
+    page.emit("wheel", { isTrusted: false });
+    page.emit("scroll", { isTrusted: true });
+    expect(page.acknowledge).not.toHaveBeenCalled();
+    page.emit("wheel", { isTrusted: true });
+    page.emit("scroll", { isTrusted: false });
+    expect(page.acknowledge).not.toHaveBeenCalled();
+    page.emit("scroll", { isTrusted: true });
+    expect(page.acknowledge).toHaveBeenCalledTimes(1);
+  });
+
+  it("wheel, pointer, touch and scroll-key input each carry owner intent", () => {
+    const gestures = [
+      ["wheel", { isTrusted: true, target: div }],
+      ["pointerdown", { isTrusted: true, target: div }],
+      ["touchstart", { isTrusted: true, target: div }],
+      ["touchmove", { isTrusted: true, target: div }],
+      ["keydown", { isTrusted: true, key: "PageDown", target: div }],
+    ] as const;
+    for (const [type, input] of gestures) {
+      const page = harness();
+      page.emit(type, input);
+      page.emit("scroll", { isTrusted: true });
+      expect(page.acknowledge, type).toHaveBeenCalledTimes(1);
+    }
+  });
+
+  it("the owner may scroll away and back to the bottom inside the intent window", () => {
+    const page = harness();
+    page.emit("wheel", { isTrusted: true });
+    page.away();
+    page.emit("scroll", { isTrusted: true });
+    expect(page.acknowledge).not.toHaveBeenCalled();
+    page.back();
+    page.emit("scroll", { isTrusted: true });
+    expect(page.acknowledge).toHaveBeenCalledTimes(1);
+  });
+
+  it("expired owner intent no longer acknowledges a later bottom scroll", () => {
+    vi.useFakeTimers();
+    try {
+      const page = harness();
+      page.emit("wheel", { isTrusted: true });
+      vi.advanceTimersByTime(OWNER_INTENT_WINDOW_MS + 1);
+      page.emit("scroll", { isTrusted: true });
+      expect(page.acknowledge).not.toHaveBeenCalled();
+      page.emit("wheel", { isTrusted: true });
+      page.emit("scroll", { isTrusted: true });
+      expect(page.acknowledge).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("a hidden panel acknowledges nothing even while the owner's intent is recent", () => {
+    const page = harness();
+    page.emit("wheel", { isTrusted: true });
+    page.hide();
+    page.emit("scroll", { isTrusted: true });
+    expect(page.acknowledge).not.toHaveBeenCalled();
+    page.show();
+    page.emit("scroll", { isTrusted: true });
+    expect(page.acknowledge).toHaveBeenCalledTimes(1);
+  });
+
+  it("input inside a control or a non-scroll key is not owner scroll intent", () => {
+    const cases = [
+      ["keydown", { isTrusted: true, key: "PageDown", target: { tagName: "TEXTAREA" } }],
+      ["keydown", { isTrusted: true, key: "a", target: div }],
+      ["pointerdown", { isTrusted: true, target: { tagName: "BUTTON" } }],
+    ] as const;
+    for (const [type, input] of cases) {
+      const page = harness();
+      page.emit(type, input);
+      page.emit("scroll", { isTrusted: true });
+      expect(page.acknowledge, type).not.toHaveBeenCalled();
+    }
+  });
 });

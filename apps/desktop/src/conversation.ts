@@ -427,13 +427,83 @@ export function newReplyVisible(view: ConversationView): boolean {
   return view.unseen.length > 0;
 }
 
-/** Only the owner's scroll to the bottom or New reply press in the open panel marks arrivals seen. */
-export function ownerAcknowledges(
-  source: "render" | "scroll" | "new-reply",
-  panelOpen: boolean,
-  atBottom: boolean,
-): boolean {
-  return panelOpen && (source === "new-reply" || (source === "scroll" && atBottom));
+/** Keys that scroll the history while focus is outside a text control. */
+const OWNER_SCROLL_KEYS: Record<string, true> = {
+  ArrowDown: true,
+  ArrowUp: true,
+  End: true,
+  Home: true,
+  PageDown: true,
+  PageUp: true,
+  " ": true,
+};
+
+/** How recently the owner must have moved the history for a scroll event to be theirs. */
+export const OWNER_INTENT_WINDOW_MS = 1_000;
+
+/** The one listener call this acknowledgement needs, so a fake surface can stand in for history. */
+export interface ScrollSurface {
+  addEventListener(type: string, listener: (event: Event) => void): void;
+}
+
+export interface OwnerScrollDeps {
+  readonly surface: ScrollSurface;
+  readonly panelOpen: () => boolean;
+  readonly atBottom: () => boolean;
+  readonly acknowledge: () => void;
+}
+
+/** A press inside a control edits or activates it; it does not move the history. */
+function scrollGesture(event: Event): boolean {
+  const target = event.target as { tagName?: string; isContentEditable?: boolean } | null;
+  const tag = target?.tagName;
+  return (
+    tag !== "BUTTON" &&
+    tag !== "INPUT" &&
+    tag !== "SELECT" &&
+    tag !== "TEXTAREA" &&
+    target?.isContentEditable !== true
+  );
+}
+
+/**
+ * Acknowledge unseen replies only for a trusted scroll to the bottom of the open panel that
+ * follows the owner's own wheel, pointer, touch or scroll-key input. A layout or script scroll
+ * carries no such intent, and nothing here runs from a render or read.
+ */
+export function installOwnerScrollAcknowledgement(deps: OwnerScrollDeps): void {
+  let intentAt = Number.NEGATIVE_INFINITY;
+  const arm = (): void => {
+    intentAt = Date.now();
+  };
+  const wheel = (event: Event): void => {
+    if (event.isTrusted) arm();
+  };
+  const pointer = (event: Event): void => {
+    if (event.isTrusted && scrollGesture(event)) arm();
+  };
+  const key = (event: Event): void => {
+    const pressed = (event as KeyboardEvent).key;
+    if (event.isTrusted && scrollGesture(event) && OWNER_SCROLL_KEYS[pressed] === true) {
+      arm();
+    }
+  };
+  const scroll = (event: Event): void => {
+    if (
+      event.isTrusted &&
+      deps.panelOpen() &&
+      deps.atBottom() &&
+      Date.now() - intentAt <= OWNER_INTENT_WINDOW_MS
+    ) {
+      deps.acknowledge();
+    }
+  };
+  deps.surface.addEventListener("wheel", wheel);
+  deps.surface.addEventListener("pointerdown", pointer);
+  deps.surface.addEventListener("touchstart", pointer);
+  deps.surface.addEventListener("touchmove", pointer);
+  deps.surface.addEventListener("keydown", key);
+  deps.surface.addEventListener("scroll", scroll);
 }
 
 /** A restored draft takes focus only in the open panel; a late settlement never reaches a closed one. */

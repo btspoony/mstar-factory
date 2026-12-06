@@ -17,8 +17,8 @@ import {
   conversationModel,
   createConversationFlow,
   focusRestoredDraft,
+  installOwnerScrollAcknowledgement,
   newReplyVisible,
-  ownerAcknowledges,
   type ConversationModel,
   type ConversationTextPart,
   type ConversationView,
@@ -397,10 +397,7 @@ conversationRetry.addEventListener("click", () => {
 conversationNewReply.addEventListener("click", () => {
   // The press itself acknowledges the arrivals; this scroll is the owner's own move.
   conversationHistory.scrollTop = conversationHistory.scrollHeight;
-  if (ownerAcknowledges("new-reply", !conversationPanel.hidden, atBottom())) {
-    conversationFlow.seen();
-  }
-  paintNewReply();
+  conversationFlow.seen();
   const groups = conversationMessages.querySelectorAll<HTMLElement>('[data-unit="group-foreman"]');
   const last = groups[groups.length - 1];
   if (last !== undefined) {
@@ -409,11 +406,11 @@ conversationNewReply.addEventListener("click", () => {
   }
 });
 
-conversationHistory.addEventListener("scroll", () => {
-  if (ownerAcknowledges("scroll", !conversationPanel.hidden, atBottom())) {
-    conversationFlow.seen();
-  }
-  paintNewReply();
+installOwnerScrollAcknowledgement({
+  surface: conversationHistory,
+  panelOpen: () => !conversationPanel.hidden,
+  atBottom,
+  acknowledge: () => conversationFlow.seen(),
 });
 
 const flow = createRefreshFlow({
