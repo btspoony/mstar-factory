@@ -292,6 +292,12 @@ export function createResidentEpisode(deps: ResidentDeps): ResidentEpisode {
 
   const alarm = safeAlarm(onAlarm);
 
+  /** A caught failure's message crosses the redaction boundary before it reaches the alarm. */
+  const alarmFailure = (label: string, cause: unknown): void => {
+    const detail = cause instanceof Error ? cause.message : String(cause);
+    alarm(`${label}: ${redact(detail)}`);
+  };
+
   const refuse = (reason: TurnRefusal): TurnAdmission => ({ status: "refused", reason });
 
   const freshTail = (): readonly TailRow[] =>
@@ -651,16 +657,19 @@ export function createResidentEpisode(deps: ResidentDeps): ResidentEpisode {
           current.session = live;
         }
         await runTurn(current, turnHandle, live, text, input.turnId, controller, first);
-      } catch {
+      } catch (cause) {
         // A throw before the turn settled still owes one controlled outcome and a seal; once the
         // turn ended, its own path wrote the outcome and this only joins the reclaim.
         if (turn === turnHandle) {
           writeAborted(current, turnHandle.ordinal, timestamp());
           endTurn(turnHandle);
         }
-        void ensureReclaim(pendingSeal ?? "turn-failed").catch(() => alarm("resident turn settlement failed"));
+        alarmFailure("resident turn failed", cause);
+        void ensureReclaim(pendingSeal ?? "turn-failed").catch((settlement) =>
+          alarmFailure("resident turn settlement failed", settlement),
+        );
       }
-    })().catch(() => alarm("resident turn settlement failed"));
+    })().catch((cause) => alarmFailure("resident turn settlement failed", cause));
 
     return { status: "admitted", turnId: input.turnId, humanSequence: claimed.claim.humanSequence };
   };

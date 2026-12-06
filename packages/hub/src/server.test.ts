@@ -2630,6 +2630,35 @@ ${body}
     expect(JSON.stringify(sent.body)).not.toContain("hello there");
   });
 
+  it("keeps 422 for the unmeasurable and sdk-unavailable refusals", async () => {
+    for (const reason of ["unmeasurable", "sdk-unavailable"] as const) {
+      const { service } = conversationEpisodes(() => ({ status: "refused", reason }));
+      const { base } = await startHub(0, undefined, { episodes: service });
+      await createFactory(base);
+
+      const sent = await send(base, "POST", "/foreman/messages", { turnId: TURN_ID, text: "hello there" });
+
+      expect(sent.status).toBe(422);
+      expect(anErrorBody(sent.body)).toEqual({ code: "TURN_REFUSED", details: { reason } });
+    }
+  });
+
+  it("answers 503 CONVERSATION_UNAVAILABLE for a stopping Hub or a latched lease", async () => {
+    for (const reason of ["hub-stopping", "latched"] as const) {
+      const { service } = conversationEpisodes(() => ({ status: "refused", reason }));
+      const { base } = await startHub(0, undefined, { episodes: service });
+      await createFactory(base);
+
+      const sent = await send(base, "POST", "/foreman/messages", { turnId: TURN_ID, text: "hello there" });
+
+      expect(sent.status).toBe(503);
+      expect(anErrorBody(sent.body)).toEqual({
+        code: "CONVERSATION_UNAVAILABLE",
+        details: { reason },
+      });
+    }
+  });
+
   it("GET /foreman/conversation answers the projection and the in-flight marker", async () => {
     const { service } = conversationEpisodes(() => admitted(1), { inFlight: true, humanSequence: 1 });
     const { base, deps } = await startHub(0, undefined, { episodes: service });

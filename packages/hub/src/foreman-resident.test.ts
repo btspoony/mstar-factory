@@ -481,6 +481,29 @@ describe("resident episode", () => {
     expect(calls).toEqual([{ input_tokens: 7, cache_read_tokens: 1, cache_write_tokens: null, output_tokens: 2 }]);
   });
 
+  it("a deferred turn throw alarms its redacted cause and still settles the turn", async () => {
+    const db = open(await newDir());
+    const sentinel = `sk-${"c".repeat(32)}`;
+    const { episode, alarms } = resident(db, {
+      open: () => Promise.reject(new Error(`launch failed under /managed/home/${sentinel}/hub.db`)),
+    });
+
+    expect(await episode.submit({ turnId: "turn-1", text: "hello" })).toMatchObject({ status: "admitted" });
+    await idle(episode);
+
+    // The throw reaches the alarm redacted, never as the raw credential-shaped path segment.
+    expect(alarms).toHaveLength(1);
+    expect(alarms[0]).toContain("resident turn failed");
+    expect(alarms[0]).toContain("[redacted]");
+    expect(alarms.join("\n")).not.toContain(sentinel);
+    // The deferred failure still wrote its controlled outcome and reclaimed the episode.
+    expect(rows(db, "outcome").map((row) => row.text)).toEqual([
+      OUTCOME_TURN_ABORTED,
+      OUTCOME_ROTATED["turn-failed"],
+    ]);
+    expect(episode.isOpen()).toBe(false);
+  });
+
   it("a refused session is reclaimed and the next turn reaches a live session", async () => {
     const db = open(await newDir());
     const refused = fakeSession(() =>
