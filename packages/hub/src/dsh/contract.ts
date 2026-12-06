@@ -228,6 +228,50 @@ const approvalPolicyNever: Rule = {
   },
 };
 
+/** The stage-2 start every factory session pins: no approval prompt, writes confined to the workspace. */
+const FACTORY_PERMISSION_PRESET = "factory-workspace-write";
+
+/**
+ * The table the profiles own outright: `--patch` replaces a row's whole `config`, so each profile
+ * restates the shipped bundles; a dropped entry would silently shrink the selector.
+ */
+const PERMISSION_PRESETS: Readonly<Record<string, { readonly approval: string; readonly sandbox: string }>> = {
+  "read-only": { approval: "ask", sandbox: "read-only" },
+  "workspace-write": { approval: "ask", sandbox: "workspace-write" },
+  "danger-full-access": { approval: "never", sandbox: "danger-full-access" },
+  [FACTORY_PERMISSION_PRESET]: { approval: "never", sandbox: "workspace-write" },
+};
+
+const permissionPreset: Rule = {
+  name: "permission-preset",
+  check: (tree) => {
+    const row = rowsOf(tree).find((candidate) => candidate.id === "permission");
+    if (row === undefined) return [{ row: "permission", message: "permission row is absent" }];
+    if (row.disabled) return [{ row: "permission", message: "permission row is disabled" }];
+    const presets = isPlainObject(row.config) ? row.config["presets"] : undefined;
+    if (!isPlainObject(presets)) return [{ row: "permission", message: "permission row carries no preset table" }];
+    const problems: RuleCheck[] = [];
+    for (const [name, spec] of Object.entries(PERMISSION_PRESETS)) {
+      const bundle = presets[name];
+      const approval = isPlainObject(bundle) ? bundle["approval"] : undefined;
+      const sandbox = isPlainObject(bundle) ? bundle["sandbox"] : undefined;
+      // The dumped tree is untrusted shape: a one-element sequence stringifies to its entry, so each
+      // field is compared as normalized data and only the diagnostic falls back to text.
+      if (approval !== spec.approval || sandbox !== spec.sandbox) {
+        problems.push({
+          row: "permission",
+          message: `preset ${name} is ${JSON.stringify(approval)}/${JSON.stringify(sandbox)}, expected ${spec.approval}/${spec.sandbox}`,
+        });
+      }
+    }
+    const preset = isPlainObject(row.config) ? row.config["defaultPreset"] : undefined;
+    if (preset !== FACTORY_PERMISSION_PRESET) {
+      problems.push({ row: "permission", message: `default preset is ${String(preset)}, expected the literal ${FACTORY_PERMISSION_PRESET}` });
+    }
+    return problems;
+  },
+};
+
 /** The `jobs` row is enforced here, not through STAGE1_CLOSED_ROWS, so one regression yields one diagnostic. */
 const jobsUnmounted: Rule = {
   name: "jobs-unmounted",
@@ -259,6 +303,7 @@ const FOREMAN_RULES: readonly Rule[] = [
   condensationRowsClosed,
   personaPrefixLiteral,
   approvalPolicyNever,
+  permissionPreset,
   jobsUnmounted,
   stage1ClosedRows,
   toolRegistryMounted,

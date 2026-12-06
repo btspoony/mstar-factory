@@ -86,14 +86,22 @@ export function leaveTakeover(cell: Cell): Result<Cell> {
   return ok({ ...cell, takeover: "NONE" });
 }
 
-export function requestSleep(factory: Factory, cells: readonly Cell[]): Result<Factory> {
+export function requestSleep(
+  factory: Factory,
+  cells: readonly Cell[],
+  pendingIntents: readonly { readonly intentId: string }[],
+): Result<Factory> {
   const activeCells: CellId[] = [];
   for (const cell of cells) {
     if (cell.factoryId === factory.id && isActiveCell(cell)) activeCells.push(cell.id);
   }
+  const pendingIntentIds = pendingIntents.map((intent) => intent.intentId);
 
-  if (factory.runState !== "running" || activeCells.length > 0) {
-    return err("SLEEP_PRECONDITION", "Factory has active cells or is not running", { activeCells });
+  if (factory.runState !== "running" || activeCells.length > 0 || pendingIntentIds.length > 0) {
+    return err("SLEEP_PRECONDITION", "Factory has active cells, pending intents, or is not running", {
+      activeCells,
+      pendingIntentIds,
+    });
   }
   return ok({ ...factory, runState: "sleeping" });
 }

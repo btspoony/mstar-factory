@@ -1,6 +1,6 @@
 # ADR: A factory sleeps only on explicit request, with zero active cells
 
-Status: proposed — awaiting Phase 1 measurement of the wake path (Notepad read, `hc` subscription re-establishment, reconciliation)
+Status: proposed — the pending-intent gate is delivered: `requestSleep` requires the caller's pending-intent collection and refuses sleep for active cells or pending intents (`packages/node/src/domain/pipeline.ts:89-107`); the layered wake path and its L1/L2 measurements remain pending Phase 1
 Date: 2026-12-01
 
 ## Problem

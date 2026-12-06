@@ -352,20 +352,53 @@ describe("requestSleep", () => {
     const factory = runningFactory();
     const queued = cellIn("QUEUED", { id: cellId("cell-queued"), factoryId: factory.id });
 
-    const result = requestSleep(factory, [queued]);
+    const result = requestSleep(factory, [queued], []);
 
     expect(result.ok).toBe(false);
     if (result.ok) return;
     expect(result.error.code).toBe("SLEEP_PRECONDITION");
-    expect(result.error.details).toMatchObject({ activeCells: [queued.id] });
+    expect(result.error.details).toMatchObject({ activeCells: [queued.id], pendingIntentIds: [] });
+  });
+
+  it("refuses while pending intents exist even with no active cells", () => {
+    const factory = runningFactory();
+
+    const result = requestSleep(factory, [], [{ intentId: "intent-1" }, { intentId: "intent-2" }]);
+
+    expect(result.ok).toBe(false);
+    if (result.ok) return;
+    expect(result.error.code).toBe("SLEEP_PRECONDITION");
+    expect(result.error.details).toMatchObject({
+      activeCells: [],
+      pendingIntentIds: ["intent-1", "intent-2"],
+    });
+  });
+
+  it("reports active cells and pending intents together", () => {
+    const factory = runningFactory();
+    const queued = cellIn("QUEUED", { id: cellId("cell-queued"), factoryId: factory.id });
+
+    const result = requestSleep(factory, [queued], [{ intentId: "intent-1" }]);
+
+    expect(result.ok).toBe(false);
+    if (result.ok) return;
+    expect(result.error.code).toBe("SLEEP_PRECONDITION");
+    expect(result.error.details).toMatchObject({
+      activeCells: [queued.id],
+      pendingIntentIds: ["intent-1"],
+    });
   });
 
   it("sleeps when the target factory has no active cells", () => {
     const factory = runningFactory();
-    const result = requestSleep(factory, [
-      cellIn("SHIPPED", { id: cellId("cell-2"), factoryId: factory.id }),
-      cellIn("CELL_SETUP_FAILED", { id: cellId("cell-3"), factoryId: factory.id }),
-    ]);
+    const result = requestSleep(
+      factory,
+      [
+        cellIn("SHIPPED", { id: cellId("cell-2"), factoryId: factory.id }),
+        cellIn("CELL_SETUP_FAILED", { id: cellId("cell-3"), factoryId: factory.id }),
+      ],
+      [],
+    );
 
     expect(result.ok).toBe(true);
     if (!result.ok) return;
@@ -381,7 +414,7 @@ describe("requestSleep", () => {
     const foreignQueued = cellIn("QUEUED", { id: cellId("cell-foreign"), factoryId: otherFactory.id });
     const ownShipped = cellIn("SHIPPED", { id: cellId("cell-own"), factoryId: factory.id });
 
-    const result = requestSleep(factory, [foreignQueued, ownShipped]);
+    const result = requestSleep(factory, [foreignQueued, ownShipped], []);
 
     expect(result.ok).toBe(true);
     if (!result.ok) return;
@@ -395,7 +428,7 @@ describe("requestSleep", () => {
     const foreignQueued = cellIn("QUEUED", { id: cellId("cell-foreign"), factoryId: otherFactory.id });
     const ownReady = cellIn("READY", { id: cellId("cell-own"), factoryId: factory.id });
 
-    const result = requestSleep(factory, [foreignQueued, ownReady]);
+    const result = requestSleep(factory, [foreignQueued, ownReady], []);
 
     expect(result.ok).toBe(false);
     if (result.ok) return;
@@ -405,11 +438,11 @@ describe("requestSleep", () => {
 
   it("refuses when the factory is already asleep", () => {
     const factory = runningFactory();
-    const sleeping = requestSleep(factory, []);
+    const sleeping = requestSleep(factory, [], []);
     expect(sleeping.ok).toBe(true);
     if (!sleeping.ok) return;
 
-    const result = requestSleep(sleeping.value, []);
+    const result = requestSleep(sleeping.value, [], []);
     expect(result.ok).toBe(false);
     if (result.ok) return;
     expect(result.error.code).toBe("SLEEP_PRECONDITION");
@@ -438,7 +471,7 @@ describe("untyped input", () => {
 describe("wake", () => {
   it("wakes a sleeping factory", () => {
     const factory = runningFactory();
-    const sleeping = requestSleep(factory, []);
+    const sleeping = requestSleep(factory, [], []);
     expect(sleeping.ok).toBe(true);
     if (!sleeping.ok) return;
 

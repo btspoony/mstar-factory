@@ -10,6 +10,7 @@ const HEADLESS_IDS = [
   "authorization",
   "deepseek-account",
   "approval",
+  "permission",
   "agent-preset-registry",
   "tool-bash",
   "tool-jobs",
@@ -57,6 +58,27 @@ function closureFile(): { pin: string; rows: { id: string; disposition: SdkDispo
   return JSON.parse(readFileSync(new URL("./snapshots/sdk-closure.json", import.meta.url), "utf8")) as never;
 }
 
+const SHIPPED_PRESETS = {
+  "read-only": { approval: "ask", sandbox: "read-only" },
+  "workspace-write": { approval: "ask", sandbox: "workspace-write" },
+  "danger-full-access": { approval: "never", sandbox: "danger-full-access" },
+};
+
+/** The stage-2 default: no approval prompt, writes confined to the workspace. */
+const FACTORY_PRESET = "factory-workspace-write";
+
+type PermissionFixture = {
+  presets: Record<string, { approval: string; sandbox: string }>;
+  defaultPreset: string;
+};
+
+function permissionConfig(): PermissionFixture {
+  return {
+    presets: { ...structuredClone(SHIPPED_PRESETS), [FACTORY_PRESET]: { approval: "never", sandbox: "workspace-write" } },
+    defaultPreset: FACTORY_PRESET,
+  };
+}
+
 const HEADLESS_TREE = [
   { id: "credentials", name: "credentials" },
   { id: "authorization", name: "authorization" },
@@ -65,6 +87,7 @@ const HEADLESS_TREE = [
   { id: "tool-bash", disabled: true },
   { id: "tool-registry-native", name: "tool-registry-native" },
   { id: "approval", config: { policy: "never" } },
+  { id: "permission", config: permissionConfig() },
   { id: "system-prompt", config: { personaPrefix: "You are the factory foreman." } },
   { id: "session-title-llm", disabled: true },
 ];
@@ -295,6 +318,50 @@ describe("stage-1 roster", () => {
       it("fails an approval row whose policy is not the literal never", () => {
         const rows = tree.map((row) => (row.id === "approval" ? { ...row, config: { policy: "ask" } } : row));
         expect(names(checkContract(contract, rows))).toEqual(["approval-policy-never:approval"]);
+      });
+
+      it("fails a factory preset that drops back to an approval prompt", () => {
+        const config = permissionConfig();
+        config.presets[FACTORY_PRESET] = { approval: "ask", sandbox: "workspace-write" };
+        const rows = tree.map((row) => (row.id === "permission" ? { ...row, config } : row));
+        expect(names(checkContract(contract, rows))).toEqual(["permission-preset:permission"]);
+      });
+
+      it("fails a factory preset that widens the sandbox to danger-full-access", () => {
+        const config = permissionConfig();
+        config.presets[FACTORY_PRESET] = { approval: "never", sandbox: "danger-full-access" };
+        const rows = tree.map((row) => (row.id === "permission" ? { ...row, config } : row));
+        expect(names(checkContract(contract, rows))).toEqual(["permission-preset:permission"]);
+      });
+
+      it("fails a factory preset whose field is a one-element sequence", () => {
+        for (const field of ["approval", "sandbox"] as const) {
+          const config = permissionConfig();
+          (config.presets as Record<string, Record<string, unknown>>)[FACTORY_PRESET]![field] = [config.presets[FACTORY_PRESET]![field]];
+          const rows = tree.map((row) => (row.id === "permission" ? { ...row, config } : row));
+          expect(names(checkContract(contract, rows))).toEqual(["permission-preset:permission"]);
+        }
+      });
+
+      it("fails a permission table that loses a shipped preset", () => {
+        const config = permissionConfig();
+        delete config.presets["read-only"];
+        const rows = tree.map((row) => (row.id === "permission" ? { ...row, config } : row));
+        expect(names(checkContract(contract, rows))).toEqual(["permission-preset:permission"]);
+      });
+
+      it("fails a default preset other than the factory preset", () => {
+        const config = permissionConfig();
+        config.defaultPreset = "workspace-write";
+        const rows = tree.map((row) => (row.id === "permission" ? { ...row, config } : row));
+        expect(names(checkContract(contract, rows))).toEqual(["permission-preset:permission"]);
+      });
+
+      it("fails an absent or disabled permission row", () => {
+        const absent = tree.filter((row) => row.id !== "permission");
+        expect(names(checkContract(contract, absent))).toEqual(["permission-preset:permission"]);
+        const disabled = tree.map((row) => (row.id === "permission" ? { ...row, disabled: true } : row));
+        expect(names(checkContract(contract, disabled))).toEqual(["permission-preset:permission"]);
       });
 
       it("fails a disabled approval row", () => {
