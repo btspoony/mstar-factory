@@ -1,7 +1,24 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { openLeaseDb, type FactoryId, type LeaseDb } from "@mstar-factory/node";
+import {
+  acknowledgeAlarm,
+  err,
+  listAlarms,
+  ok,
+  openFactoryNotepad,
+  OPERATOR_ID_PATTERN,
+  openLeaseDb,
+  readFactories,
+  reconcilePendingEscalations,
+  resolveFactoryRuntimeContext,
+  type FactoryId,
+  type FactoryNotepadDb,
+  type FactoryNotepadOwner,
+  type FactoryRuntimeContext,
+  type LeaseDb,
+  type Result,
+} from "@mstar-factory/node";
 import { createBus, type Bus } from "./bus.ts";
 import { oneLine, violationLine } from "./dsh/cli.ts";
 import { checkContract, contractsFor } from "./dsh/contract.ts";
@@ -15,7 +32,7 @@ import { PROFILE_PATCHES, loadGeneration } from "./dsh/snapshot.ts";
 import { createChildLease } from "./foreman-child-lease.ts";
 import { createForemanEpisodeService, type ForemanEpisodeService } from "./foreman-episode.ts";
 import { EPISODE_BOUNDS, createResidentEpisode, type ResidentEpisode } from "./foreman-resident.ts";
-import { startServer, type ServerHandle } from "./server.ts";
+import { startServer, type AlarmAccess, type ServerHandle } from "./server.ts";
 import { createSigninService, platformOpenUrl, type SigninRuntime, type SigninService } from "./signin.ts";
 import { ensureStateDir, resolveStateDir } from "./state-dir.ts";
 import { createStore } from "./store.ts";
@@ -207,7 +224,16 @@ export interface ListenerSeams {
   /** Test seam for the service `runtime` builds; production is `createSigninService`. */
   readonly createSignin?: (runtime: SigninRuntime) => SigninService;
   /** Test seam for the service `runtime` builds; production is `productionEpisodes`. */
-  readonly createEpisodes?: (runtime: SigninRuntime, db: LeaseDb) => ForemanEpisodeService | undefined;
+  readonly createEpisodes?: (
+    runtime: SigninRuntime,
+    db: LeaseDb,
+    stateDir: string,
+  ) => ForemanEpisodeService | undefined;
+  /**
+   * Raw `MSTAR_OPERATOR_ID` from the hub environment. Validated here, once, against the trusted
+   * operator shape; a missing or invalid value leaves acknowledgement unavailable.
+   */
+  readonly operatorId?: string;
 }
 
 /** Production service: the platform opener and the summary bus event, built from the runtime. */
@@ -220,6 +246,47 @@ function productionSignin(runtime: SigninRuntime, bus: Bus): SigninService {
 }
 
 /**
+ * The fixed production teardown order: admissions and children stop before the factory notepad
+ * owners close, and the managed home closes last. A failed child stop still releases both.
+ */
+export async function stopFactoryEpisodes(
+  service: Pick<ForemanEpisodeService, "stop">,
+  notepads: readonly Pick<FactoryNotepadOwner, "close">[],
+  home: Pick<ManagedHome, "close">,
+): Promise<void> {
+  try {
+    await service.stop();
+  } finally {
+    try {
+      for (const owner of notepads) owner.close();
+    } finally {
+      home.close();
+    }
+  }
+}
+
+/**
+ * The operator alarm surface over one factory's own notepad. A failed resolution or a closed owner
+ * is a controlled refusal, so a route can never fall back to another factory's file.
+ */
+export function factoryAlarms(
+  databaseFor: (factoryId: FactoryId) => Result<FactoryNotepadDb>,
+): AlarmAccess {
+  return {
+    list: (factoryId, options) => {
+      const db = databaseFor(factoryId);
+      if (!db.ok) return db;
+      return ok(listAlarms(db.value, factoryId, options));
+    },
+    acknowledge: (factoryId, input) => {
+      const db = databaseFor(factoryId);
+      if (!db.ok) return db;
+      return acknowledgeAlarm(db.value, { factoryId, alarmId: input.alarmId, operatorId: input.operatorId });
+    },
+  };
+}
+
+/**
  * Production service: one runner inside the managed home the runtime was handed over with. The
  * runtime carries the approved identity and never a `ManagedHome`, so the home is re-opened from it:
  * `openManagedHome` proves the same device/inode through the held descriptor and requires the Hub's
@@ -228,7 +295,15 @@ function productionSignin(runtime: SigninRuntime, bus: Bus): SigninService {
  * degrading it to an episode-less Hub. The descriptor behind a built service is released by its
  * `stop()`, so it lives exactly as long as the service.
  */
-function productionEpisodes(runtime: SigninRuntime, db: LeaseDb): ForemanEpisodeService | undefined {
+function productionEpisodes(
+  runtime: SigninRuntime,
+  db: LeaseDb,
+  stateDir: string,
+): {
+  readonly service: ForemanEpisodeService;
+  readonly alarms: AlarmAccess;
+  readonly prepare: () => Result<void>;
+} | undefined {
   const headlessPatch = PROFILE_PATCHES.headless;
   // A null patch names no overlay: the start behaves as when no runtime is handed over, and `null`
   // never reaches argv.
@@ -245,6 +320,50 @@ function productionEpisodes(runtime: SigninRuntime, db: LeaseDb): ForemanEpisode
   const lease = createChildLease();
   const generation = loadGeneration();
   const sdkPatch = PROFILE_PATCHES.sdk;
+  // Trusted tenancy: the resolver is the only factory-root authority, and its notepad owner is
+  // opened once per factory before any claim. A resolution failure is a pre-admission refusal.
+  const contexts = new Map<FactoryId, FactoryRuntimeContext>();
+  const notepads: FactoryNotepadOwner[] = [];
+  const owners = new Map<FactoryId, FactoryNotepadOwner>();
+  const contextFor = (factoryId: FactoryId): Result<FactoryRuntimeContext> => {
+    const cached = contexts.get(factoryId);
+    if (cached !== undefined) return { ok: true, value: cached };
+    const resolved = resolveFactoryRuntimeContext({ stateDir, factoryId });
+    if (!resolved.ok) return resolved;
+    let owner: FactoryNotepadOwner;
+    try {
+      owner = openFactoryNotepad(resolved.value);
+    } catch {
+      return err("FACTORY_NOTEPAD_OPEN_FAILED", "The factory notepad could not be opened");
+    }
+    // The production startup boundary for this factory: a pending intent discovered after a restart
+    // is reported with its PENDING_TOOL_CALL alarm before any admission, never replayed. Every
+    // discovered escalation must carry its durable marker, and a failed discovery refuses instead of
+    // continuing with an empty queue or unmarked results.
+    // Reconciliation returns only a bounded count after validating every marker against its own
+    // pending intent, so any mismatch or unconfirmed batch is already a failed result here.
+    const reconciled = reconcilePendingEscalations(owner);
+    if (!reconciled.ok) {
+      owner.close();
+      return err("FACTORY_NOTEPAD_OPEN_FAILED", "The factory notepad could not be reconciled");
+    }
+    notepads.push(owner);
+    owners.set(factoryId, owner);
+    contexts.set(factoryId, resolved.value);
+    return resolved;
+  };
+  // The same owner the episodes hold: a Route can read or acknowledge, never open a second handle.
+  const alarms = factoryAlarms((factoryId) => {
+    const context = contextFor(factoryId);
+    if (!context.ok) return context;
+    const owner = owners.get(factoryId);
+    if (owner === undefined) return err("FACTORY_NOTEPAD_OPEN_FAILED", "The factory notepad is not open");
+    try {
+      return ok(owner.db);
+    } catch {
+      return err("FACTORY_NOTEPAD_OPEN_FAILED", "The factory notepad is closed");
+    }
+  });
   // One resident target per factory: its restart accounting runs at construction, before its first turn.
   const residents = new Map<FactoryId, ResidentEpisode>();
   const resident = (factoryId: FactoryId): ResidentEpisode => {
@@ -254,20 +373,24 @@ function productionEpisodes(runtime: SigninRuntime, db: LeaseDb): ForemanEpisode
       db,
       factoryId,
       lease,
-      open: (signal, onLaunched) =>
-        sdkPatch === null
-          ? Promise.resolve({ ok: false, code: "LAUNCH_FAILED", reclaim: { pgid: null, treeState: null } })
-          : openSdkSession(
-              { home, executable: runtime.executable, patch: sdkPatch },
-              {
-                initializeTimeoutMs: EPISODE_BOUNDS.initializeTimeoutMs,
-                promptTimeoutMs: EPISODE_BOUNDS.turnDeadlineMs,
-                processLifetimeMs: EPISODE_BOUNDS.processLifetimeMs,
-                signal,
-                onLaunched,
-              },
-            ),
-      assert: () => checkContract(contractsFor(generation).sdk, generation.snapshots.sdk).length === 0,
+      open: (signal, onLaunched) => {
+        const context = contextFor(factoryId);
+        if (!context.ok || sdkPatch === null) {
+          return Promise.resolve({ ok: false, code: "LAUNCH_FAILED", reclaim: { pgid: null, treeState: null } });
+        }
+        return openSdkSession(
+          { home, executable: runtime.executable, patch: sdkPatch, context: context.value },
+          {
+            initializeTimeoutMs: EPISODE_BOUNDS.initializeTimeoutMs,
+            promptTimeoutMs: EPISODE_BOUNDS.turnDeadlineMs,
+            processLifetimeMs: EPISODE_BOUNDS.processLifetimeMs,
+            signal,
+            onLaunched,
+          },
+        );
+      },
+      // The tenancy check rides the existing pre-episode assertion: it runs before the first claim.
+      assert: () => contextFor(factoryId).ok && checkContract(contractsFor(generation).sdk, generation.snapshots.sdk).length === 0,
       onAlarm: residentAlarm,
     });
     residents.set(factoryId, target);
@@ -280,19 +403,32 @@ function productionEpisodes(runtime: SigninRuntime, db: LeaseDb): ForemanEpisode
     lease,
     resident,
     onAlarm: residentAlarm,
+    contextFor,
   });
-  return {
-    wake: (input) => service.wake(input),
-    turn: (input) => service.turn!(input),
-    conversationState: (factoryId) => service.conversationState!(factoryId),
-    stop: async () => {
-      try {
-        await service.stop();
-      } finally {
-        // One home, one close: the residents and the headless runner share it.
-        home.close();
+  // The startup gate: every hydrated registered factory is opened and reconciled before the
+  // listener exists, so a restart never advertises readiness over unmarked pending work. The
+  // failure names the factory id and its controlled code, never a path or OS diagnostic.
+  const prepare = (): Result<void> => {
+    for (const factory of readFactories(db)) {
+      const context = contextFor(factory.id);
+      if (!context.ok) {
+        return err(context.error.code, `${factory.id}: ${context.error.message}`);
       }
+    }
+    return ok(undefined);
+  };
+  return {
+    service: {
+      wake: (input) => service.wake(input),
+      turn: (input) => service.turn!(input),
+      conversationState: (factoryId) => service.conversationState!(factoryId),
+      stop: async () => {
+        // Admissions and children stop first; the owners and the home are released after them.
+        await stopFactoryEpisodes(service, notepads.splice(0), home);
+      },
     },
+    alarms,
+    prepare,
   };
 }
 
@@ -328,20 +464,31 @@ export async function startListener(
   }
 
   const bus = createBus();
+  // The operator audit identity is startup configuration, never a request value or a dsh env key.
+  const operatorId =
+    seams?.operatorId !== undefined && OPERATOR_ID_PATTERN.test(seams.operatorId)
+      ? seams.operatorId
+      : undefined;
   // Built before the listener so the routes receive it; construction spawns nothing. A refusal
   // here leaves no listener, no token and no handle behind.
   let signin: SigninService | undefined;
   let episodes: ForemanEpisodeService | undefined;
+  let alarms: AlarmAccess | undefined;
+  let prepare: (() => Result<void>) | undefined;
   try {
-    signin =
-      seams?.runtime === undefined
-        ? undefined
-        : (seams.createSignin ??
-            ((runtime: SigninRuntime): SigninService => productionSignin(runtime, bus)))(seams.runtime);
-    episodes =
-      seams?.runtime === undefined
-        ? undefined
-        : (seams.createEpisodes ?? productionEpisodes)(seams.runtime, db);
+    if (seams?.runtime !== undefined) {
+      const runtime = seams.runtime;
+      signin = (seams.createSignin ??
+        ((target: SigninRuntime): SigninService => productionSignin(target, bus)))(runtime);
+      if (seams.createEpisodes !== undefined) {
+        episodes = seams.createEpisodes(runtime, db, state.dir);
+      } else {
+        const composed = productionEpisodes(runtime, db, state.dir);
+        episodes = composed?.service;
+        alarms = composed?.alarms;
+        prepare = composed?.prepare;
+      }
+    }
   } catch (cause) {
     db.close();
     // A built service pins its home descriptor; the refusal is why the caller never sees it.
@@ -351,6 +498,30 @@ export async function startListener(
       // The build error is the one the caller reports.
     }
     throw cause;
+  }
+
+  // Readiness requires the hydrated registry to be fully prepared: any owner-open or unconfirmed
+  // reconciliation result aborts the start before the listener binds or a token is published.
+  if (prepare !== undefined) {
+    let prepared: Result<void>;
+    try {
+      prepared = prepare();
+    } catch {
+      // A hydration or preparation throw takes the same controlled refusal as a returned failure.
+      prepared = err("FACTORY_NOTEPAD_OPEN_FAILED", "The registered factories could not be prepared");
+    }
+    if (!prepared.ok) {
+      await stopEpisodes(episodes);
+      db.close();
+      try {
+        await signin?.stop(true);
+      } catch {
+        // The preparation failure is the one the caller reports.
+      }
+      throw new Error(
+        `HUB_FACTORY_PREPARE_FAILED: ${prepared.error.code}: ${prepared.error.message}`,
+      );
+    }
   }
 
   let server: ServerHandle;
@@ -366,6 +537,8 @@ export async function startListener(
         ttlMs: 60_000,
         ...(signin === undefined ? {} : { signin }),
         ...(episodes === undefined ? {} : { episodes }),
+        ...(alarms === undefined ? {} : { alarms }),
+        ...(operatorId === undefined ? {} : { operatorId }),
       },
     });
   } catch (cause) {
@@ -633,6 +806,7 @@ export async function serveMain(options: ServeOptions): Promise<number> {
     hub = await (options.start ?? startListener)(state, port, {
       signal: startup.signal,
       ...(runtime === undefined ? {} : { runtime }),
+      ...(env.MSTAR_OPERATOR_ID === undefined ? {} : { operatorId: env.MSTAR_OPERATOR_ID }),
     });
   } catch (cause) {
     // A cancelled bind closed its own lease DB, listener and unpublished token before refusing.

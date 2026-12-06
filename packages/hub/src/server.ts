@@ -8,11 +8,15 @@ import {
   factoryId,
   landCell,
   listArchiveEntries,
+  MAX_ALARM_READ_LIMIT,
   ok,
+  type AlarmPage,
+  type AlarmProjection,
   type Cell,
   type DomainError,
   type DomainErrorCode,
   type Factory,
+  type FactoryId,
   type FailedLanding,
   type LandInput,
   type LandResult,
@@ -66,6 +70,31 @@ export interface HubDeps {
   readonly signin?: SigninService;
   /** Absent when no managed runtime was handed over: a landing succeeds without waking an episode. */
   readonly episodes?: ForemanEpisodeService;
+  /**
+   * The operator alarm surface over the factory notepads. Absent under `pnpm dev`: the read and
+   * acknowledgement routes then answer `ALARMS_UNAVAILABLE` instead of inventing state.
+   */
+  readonly alarms?: AlarmAccess;
+  /**
+   * The Hub startup `MSTAR_OPERATOR_ID`, already validated. Absent when missing or invalid, which
+   * refuses acknowledgement; it is never read from a request or forwarded to dsh/MCP/model.
+   */
+  readonly operatorId?: string;
+}
+
+/**
+ * The Hub's only alarm capability: reads and acknowledgements inside one factory's own notepad.
+ * There is no create route and no model-visible tool; the factory-tools core writes alarms.
+ */
+export interface AlarmAccess {
+  list(
+    factoryId: FactoryId,
+    options?: { readonly limit?: number; readonly after?: { readonly createdAt: string; readonly alarmId: string } },
+  ): Result<AlarmPage>;
+  acknowledge(
+    factoryId: FactoryId,
+    input: { readonly alarmId: string; readonly operatorId: string },
+  ): Result<AlarmProjection>;
 }
 
 export interface ServerHandle {
@@ -91,9 +120,16 @@ const STATUS: Readonly<Record<DomainErrorCode, number>> = {
   SLEEP_PRECONDITION: 409,
   INTENT_INVALID: 400,
   INTENT_IDEMPOTENCY_CONFLICT: 409,
+  DEADLINE_EXPIRED: 409,
+  CLAIM_LOST: 409,
+  ALARM_INVALID: 400,
+  ALARM_IDENTITY_CONFLICT: 409,
   LEASE_REFUSED: 409,
   LANDING_FAILED: 409,
   PORT_FAILURE: 502,
+  FACTORY_ROOT_UNSAFE: 400,
+  FACTORY_NOTEPAD_OPEN_FAILED: 500,
+  FACTORY_NOTEPAD_UNAVAILABLE: 500,
 };
 
 const MAX_PORT = 65_535;
@@ -363,6 +399,19 @@ function failLanding(
   });
 }
 
+/** `?limit=` is optional; a present value must be an integer inside the alarm read bound. */
+type AlarmLimit =
+  | { readonly kind: "default" }
+  | { readonly kind: "explicit"; readonly limit: number }
+  | { readonly kind: "invalid" };
+
+function alarmLimit(raw: string | null): AlarmLimit {
+  if (raw === null) return { kind: "default" };
+  const value = Number(raw);
+  if (!Number.isInteger(value) || value < 1 || value > MAX_ALARM_READ_LIMIT) return { kind: "invalid" };
+  return { kind: "explicit", limit: value };
+}
+
 /** The routed pathname, or `undefined` when the raw target cannot be parsed at all. */
 function requestPathname(raw: string | undefined): string | undefined {
   try {
@@ -603,6 +652,81 @@ async function handle(
     deps.store.putFactory(created.value);
     deps.bus.emit({ type: "factory.created", factory: created.value });
     json(res, 201, created.value);
+    return;
+  }
+
+  // GET /factories/:factoryId/alarms — the operator read; no model tool reaches it.
+  if (method === "GET" && segments.length === 3 && segments[0] === "factories" && segments[2] === "alarms") {
+    if (refused()) return;
+    const factory = findFactory(deps.store, segments[1] as string);
+    if (factory === undefined) {
+      return fail(res, { code: "NOT_FOUND", message: "factory not found", details: { factoryId: segments[1] } });
+    }
+    const alarms = deps.alarms;
+    if (alarms === undefined) return reject(res, 503, "ALARMS_UNAVAILABLE", "no factory alarm carrier");
+    const query = new URL(req.url ?? "/", "http://127.0.0.1").searchParams;
+    const limit = alarmLimit(query.get("limit"));
+    if (limit.kind === "invalid") {
+      return reject(res, 400, "BAD_REQUEST", `limit must be an integer between 1 and ${MAX_ALARM_READ_LIMIT}`);
+    }
+    // Both halves of the keyset cursor travel together; a lone or empty half names no page.
+    const afterCreatedAt = query.get("afterCreatedAt");
+    const afterAlarmId = query.get("afterAlarmId");
+    if (
+      (afterCreatedAt === null) !== (afterAlarmId === null) ||
+      afterCreatedAt === "" ||
+      afterAlarmId === ""
+    ) {
+      return reject(
+        res,
+        400,
+        "BAD_REQUEST",
+        "afterCreatedAt and afterAlarmId must be provided together and be non-empty",
+      );
+    }
+    const listed = alarms.list(factory.id, {
+      ...(limit.kind === "explicit" ? { limit: limit.limit } : {}),
+      ...(afterCreatedAt === null || afterAlarmId === null
+        ? {}
+        : { after: { createdAt: afterCreatedAt, alarmId: afterAlarmId } }),
+    });
+    if (!listed.ok) return fail(res, listed.error);
+    json(res, 200, { alarms: listed.value.alarms, next: listed.value.next });
+    return;
+  }
+
+  // POST /factories/:factoryId/alarms/:alarmId/acknowledge — operator-only seen state.
+  if (
+    method === "POST" &&
+    segments.length === 5 &&
+    segments[0] === "factories" &&
+    segments[2] === "alarms" &&
+    segments[4] === "acknowledge"
+  ) {
+    if (refused()) return;
+    const factory = findFactory(deps.store, segments[1] as string);
+    if (factory === undefined) {
+      return fail(res, { code: "NOT_FOUND", message: "factory not found", details: { factoryId: segments[1] } });
+    }
+    const alarms = deps.alarms;
+    if (alarms === undefined) return reject(res, 503, "ALARMS_UNAVAILABLE", "no factory alarm carrier");
+    // The audit identity is Hub startup configuration; a missing/invalid value has no fallback.
+    const operatorId = deps.operatorId;
+    if (operatorId === undefined) {
+      return reject(res, 503, "OPERATOR_UNAVAILABLE", "no validated operator identity");
+    }
+    const body = await readJson(req);
+    if (!body.ok) return fail(res, body.error);
+    // The request carries no actor and no other field: any supplied value is a forged identity.
+    if (Object.keys(body.value).length > 0) {
+      return reject(res, 400, "BAD_REQUEST", "the acknowledgement request accepts no fields");
+    }
+    const acknowledged = alarms.acknowledge(factory.id, {
+      alarmId: segments[3] as string,
+      operatorId,
+    });
+    if (!acknowledged.ok) return fail(res, acknowledged.error);
+    json(res, 200, { alarm: acknowledged.value });
     return;
   }
 

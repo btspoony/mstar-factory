@@ -2,6 +2,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, w
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { factoryId, type FactoryRuntimeContext } from "@mstar-factory/node";
 import { guardedEnv } from "./guard.ts";
 import { openManagedHome, resolveManagedHome, type ManagedHome } from "./managed-home.ts";
 import { treeState, type TreeState } from "./process.ts";
@@ -110,9 +111,13 @@ function trackTimers(): { count(ms: number): number; restore(): void } {
   };
 }
 
-async function open(executable: string, options: Partial<SdkOpenOptions> = {}) {
+async function open(
+  executable: string,
+  options: Partial<SdkOpenOptions> = {},
+  context?: FactoryRuntimeContext,
+) {
   return openSdkSession(
-    { home, executable, patch: join(home.identity.path, "sdk.yml") },
+    { home, executable, patch: join(home.identity.path, "sdk.yml"), ...(context === undefined ? {} : { context }) },
     {
       initializeTimeoutMs: options.initializeTimeoutMs ?? 5_000,
       promptTimeoutMs: options.promptTimeoutMs ?? 5_000,
@@ -589,6 +594,33 @@ on("initialize", (frame) => {
         else process.env[name] = value;
       }
     }
+  });
+
+  it("passes the trusted factory context to the spawned sdk child", async () => {
+    const executable = writeFake(
+      "factory-env",
+      `
+on("initialize", (frame) => {
+  record("env", process.env);
+  reply(frame.id, { serverInfo: { name: "fake", version: "0" } });
+});
+`,
+    );
+    const context: FactoryRuntimeContext = {
+      factoryId: factoryId("factory-1"),
+      factoryDir: "/state/factories/factory-1",
+    };
+
+    const opened = await open(executable, {}, context);
+
+    expect(opened.ok).toBe(true);
+    if (!opened.ok) return;
+    session = opened.session;
+    const observed = { ...(readRecord("env") as Record<string, string>) };
+    delete observed["__CF_USER_TEXT_ENCODING"];
+    expect(observed).toEqual(guardedEnv(home.identity.path, context));
+    expect(observed["MSTAR_FACTORY_ID"]).toBe("factory-1");
+    expect(observed["MSTAR_FACTORY_DIR"]).toBe("/state/factories/factory-1");
   });
 
   it("kills the tree when the signal aborts", async () => {

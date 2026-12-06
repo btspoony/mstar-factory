@@ -1,5 +1,6 @@
 import { existsSync, realpathSync, statSync, type Stats } from "node:fs";
 import { isAbsolute, join, parse, sep } from "node:path";
+import { factoryContextEnv, type FactoryRuntimeContext } from "@mstar-factory/node";
 import { compareSnapshot } from "./compare.ts";
 import { checkContract, contractsFor } from "./contract.ts";
 import { DSH_PIN, PROFILE_IDS, type DshTarget, type ProfileId, type RunDsh } from "./pin.ts";
@@ -99,9 +100,10 @@ export class DshRunError extends Error {
 
 /**
  * The allowlist: the child inherits no secret from the Hub's environment, and `HOME` is the isolated
- * home itself, so a tool that writes to `~` still writes inside it.
+ * home itself, so a tool that writes to `~` still writes inside it. The trusted factory context is
+ * the one addition a factory child receives, and it comes only from a resolved context.
  */
-export function guardedEnv(dshHome: string): NodeJS.ProcessEnv {
+export function guardedEnv(dshHome: string, context?: FactoryRuntimeContext): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = {
     PATH: "/usr/bin:/bin",
     HOME: dshHome,
@@ -110,6 +112,7 @@ export function guardedEnv(dshHome: string): NodeJS.ProcessEnv {
   };
   const tmp = process.env["TMPDIR"];
   if (tmp !== undefined) env["TMPDIR"] = tmp;
+  if (context !== undefined) Object.assign(env, factoryContextEnv(context));
   return env;
 }
 

@@ -5,6 +5,7 @@
  */
 import { createInterface } from "node:readline";
 import { PassThrough } from "node:stream";
+import type { FactoryRuntimeContext } from "@mstar-factory/node";
 import { guardedEnv } from "./guard.ts";
 import type { ManagedHome } from "./managed-home.ts";
 import {
@@ -84,6 +85,8 @@ export interface SdkRunnerTarget {
   readonly patch: string;
   /** Defaults to `process.execPath`. */
   readonly node?: string;
+  /** The trusted factory tenancy the child receives; absent only for a non-factory launch. */
+  readonly context?: FactoryRuntimeContext;
 }
 
 export interface SdkOpenOptions {
@@ -487,7 +490,7 @@ export async function openSdkSession(target: SdkRunnerTarget, options: SdkOpenOp
   let child: TreeChild;
   try {
     child = launchTree(target.node ?? process.execPath, [target.executable, "--profile", "sdk", "--patch", target.patch], {
-      env: guardedEnv(home.identity.path),
+      env: guardedEnv(home.identity.path, target.context),
       deadlineMs: options.processLifetimeMs,
       stdin: true,
       ...(options.signal === undefined ? {} : { signal: options.signal }),
