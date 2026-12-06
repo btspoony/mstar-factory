@@ -17,13 +17,19 @@ design history only; it is gitignored and is not a repository baseline.
 - Every compared element carries a `data-unit` attribute; every JavaScript-built unit is declared as
   a `<template data-unit="…">` element and the script clones templates instead of building nodes.
   Each template's rendered root repeats the same `data-unit`, so a clone matches the rewritten
-  `[data-unit=…]` selectors; the generator counts the template once, not the repeated marker.
+  `[data-unit=…]` selectors; the generator counts the template once, not the repeated marker. The
+  comparator reads the first element inside every product template, requiring the cloned root to
+  repeat the marker and keep the baseline's tag.
 - CSS selectors address units by attribute (`[data-unit="bubble"]`); the rule a declaration belongs
   to is the last `data-unit` in its selector. Declarations that belong to no unit — the universal
   box sizing, the `body` font and colours, `:focus-visible` and the keyframes — are recorded in the
-  fixture's `globals` map, so editing them drifts `design:check` too.
+  fixture's `globals` map, so editing them drifts `design:check` too. The comparator additionally
+  requires the `body`'s inherited `color` and `font` from that map on each product host, because the
+  overlay is not inside the baseline body.
 - Static controls carry `data-copy` attributes, so their copy is read from the markup, not typed into
-  the generator.
+  the generator. The comparator matches each marked control's accessible value to the fixture's
+  `controls` copy, requires `lang="en"` on it, and ties the composer placeholder to the composer-label
+  copy.
 - The document follows an XHTML subset: double-quoted attributes only, every element explicitly
   closed, and no literal `<` or `>` in text or attribute values outside `script` and `style`. The
   generator refuses markup outside that subset.
@@ -73,11 +79,12 @@ owed counts read from the tracked fixture; with neither file it reports `owed: u
 
 It also runs the strict comparator, `node design/parity.ts --check`, which compares the tracked
 fixture with `apps/desktop/index.html` and `DESIGN.dark.md` in three layers — structure (units,
-parent, ordered children and product roots, tag), appearance (declarations in their host scope,
-tokens, breakpoints and every complete media condition, document colors) and behaviour (the eleven
-state rows and the lost variant) — and exits 1 on any difference. Every run prints the counts it
-compared; a difference that the comparison itself produced is recorded below as a phantom, never
-skipped silently.
+parent, ordered children and product roots, tag, cloned template roots, static control copy and
+English tags), appearance (declarations in their host scope, tokens required on the unconditional
+host, breakpoints and every complete media condition, inherited `body` color/font on the product
+hosts, document colors) and behaviour (the eleven state rows and the lost variant) — and exits 1 on
+any difference. Every run prints the counts it compared; a difference that the comparison itself
+produced is recorded below as a phantom, never skipped silently.
 
 ## Decision record
 
@@ -258,4 +265,19 @@ reason:          the document-language phantom class: the units, their state and
                  identical; only the attribute spelling differs. The comparator quotes a bare
                  boolean attribute before it reads the implementation's unit declarations.
                  Rejected: rewriting the application's HTML to the baseline's subset for a check.
+```
+
+### Inherited document typography
+
+```
+unit:            document
+baseline:        the body supplies color and font to the panel and the launcher by inheritance
+implementation:  each product host declares the inherited color and font family itself
+class:           decision
+reason:          the overlay is not inside the baseline body, so inheritance must be re-established at
+                 each product root; the comparator enforces body|color and body|font from the
+                 fixture's globals map, and the launcher names the family while keeping the size and
+                 weight its own baseline rule sets. The body's layout, background and padding stay
+                 host-document concerns and are not compared. Rejected: styling the console body,
+                 which would restyle the whole application.
 ```

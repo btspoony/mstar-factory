@@ -30,12 +30,19 @@ export interface ParityDifference {
 }
 
 export interface ParityCounts {
-  readonly structure: { readonly units: number; readonly product: number; readonly fixtureOnly: number };
+  readonly structure: {
+    readonly units: number;
+    readonly product: number;
+    readonly fixtureOnly: number;
+    readonly controls: number;
+    readonly templates: number;
+  };
   readonly appearance: {
     readonly declarations: number;
     readonly tokens: number;
     readonly breakpoints: number;
     readonly documentTokens: number;
+    readonly globals: number;
   };
   readonly behaviour: { readonly states: number; readonly rules: number };
 }
@@ -169,6 +176,13 @@ interface ImplementationCss {
   /** `${context}${context ? " " : ""}${selector}|${property}` to the declared value and its raw selector. */
   readonly declarations: ReadonlyMap<string, { readonly value: string; readonly selector: string }>;
   readonly tokens: Readonly<Record<string, string>>;
+  /** Every custom-property declaration in source order, with the rule that carries it. */
+  readonly tokenDeclarations: ReadonlyMap<
+    string,
+    readonly { readonly selector: string; readonly context: string; readonly value: string }[]
+  >;
+  /** `${#host}|${property}` for a declaration on the host element itself, never a descendant or ancestor. */
+  readonly hostDeclarations: ReadonlyMap<string, string>;
   readonly breakpoints: readonly string[];
 }
 
@@ -176,6 +190,11 @@ function readImplementationCss(css: string): ImplementationCss {
   const source = css.replace(/\/\*[\s\S]*?\*\//g, "");
   const declarations = new Map<string, { readonly value: string; readonly selector: string }>();
   const tokens: Record<string, string> = {};
+  const tokenDeclarations = new Map<
+    string,
+    { readonly selector: string; readonly context: string; readonly value: string }[]
+  >();
+  const hostDeclarations = new Map<string, string>();
   const breakpoints: string[] = [];
   const contexts: string[] = [];
   let buffer = "";
@@ -196,16 +215,31 @@ function readImplementationCss(css: string): ImplementationCss {
       const value = trimmed.slice(colon + 1).trim();
       if (property.length === 0 || value.length === 0) continue;
       if (property.startsWith("--") && head.includes("#conversation")) {
-        tokens[property.slice(2)] = value;
+        const name = property.slice(2);
+        tokens[name] = value;
+        for (const part of head.split(",")) {
+          const selector = part.trim();
+          if (!selector.includes("#conversation")) continue;
+          const bucket = tokenDeclarations.get(name) ?? [];
+          bucket.push({ selector, context, value });
+          tokenDeclarations.set(name, bucket);
+        }
         continue;
       }
       for (const part of head.split(",")) {
-        const selector = normalizeSelector(part);
+        const rawSelector = part.trim();
+        const selector = normalizeSelector(rawSelector);
+        const compounds = selectorCompounds(rawSelector);
+        const host =
+          compounds.length === 1
+            ? /#(foreman-conversation|conversation)(?![A-Za-z0-9_-])/.exec(rawSelector)?.[0]
+            : undefined;
+        if (host !== undefined) hostDeclarations.set(`${host}|${property}`, value);
         const matches = [...selector.matchAll(UNIT_SELECTOR)];
         const last = matches[matches.length - 1];
         if (last === undefined || last[1] === undefined) continue;
         const key = `${context}${context.length > 0 ? " " : ""}${selector}|${property}`;
-        declarations.set(key, { value, selector: part.trim() });
+        declarations.set(key, { value, selector: rawSelector });
       }
     }
   };
@@ -251,12 +285,98 @@ function readImplementationCss(css: string): ImplementationCss {
     index += 1;
   }
 
-  return { declarations, tokens, breakpoints };
+  return { declarations, tokens, tokenDeclarations, hostDeclarations, breakpoints };
 }
 
 function splitDeclaration(key: string): { readonly selector: string; readonly property: string } {
   const cut = key.lastIndexOf("|");
   return { selector: key.slice(0, cut), property: key.slice(cut + 1) };
+}
+
+/**
+ * The baseline page's inherited declarations reach every unit through `body`; the implementation is
+ * an overlay inside the console, so each product host re-establishes them itself. The launcher names
+ * only the font family, because its own baseline rule already sets size and weight.
+ */
+const INHERITED_GLOBALS: Readonly<Record<string, readonly (readonly [string, string])[]>> = {
+  "body|color": [
+    ["#conversation", "color"],
+    ["#foreman-conversation", "color"],
+  ],
+  "body|font": [
+    ["#conversation", "font"],
+    ["#foreman-conversation", "font-family"],
+  ],
+};
+
+/** The family list of a `font` shorthand, after its optional style/weight/size prefix. */
+function fontFamily(value: string): string {
+  return /^(?:[a-z-]+ )*\d[\d.]*[a-z%]*(?:\/[\d.]+)? (.*)$/i.exec(value)?.[1] ?? value;
+}
+
+/** A custom property reaches the visible panel only from a rule on the host itself, outside any condition. */
+function tokenScopeProblem(selector: string, context: string): string | null {
+  if (context.length > 0) return `declared under ${context}`;
+  if (selectorCompounds(selector).length !== 1 || !/#conversation(?![A-Za-z0-9_-])/.test(selector)) {
+    return "not on the #conversation host itself";
+  }
+  const attributes = [...selector.matchAll(/\[([^\]]*)\]/g)].map((match) => match[1] ?? "");
+  const condition = attributes.find((attribute) => attribute !== 'data-unit="panel"');
+  return condition === undefined ? null : `declared with [${condition}]`;
+}
+
+interface StaticControl {
+  readonly label: string;
+  readonly english: boolean;
+}
+
+/** The implementation's `data-copy` controls, read the way the runtime paints them: aria-label or text. */
+function readStaticControls(html: string): ReadonlyMap<string, StaticControl> {
+  const controls = new Map<string, StaticControl>();
+  const pattern = /<([a-z0-9-]+)([^>]*\sdata-copy="([^"]+)"[^>]*)>([\s\S]*?)<\/\1>/gi;
+  for (const match of html.matchAll(pattern)) {
+    const key = match[3];
+    if (key === undefined) continue;
+    const attrs = match[2] ?? "";
+    const aria = /\saria-label="([^"]*)"/.exec(attrs)?.[1];
+    const text = (match[4] ?? "").replace(/<[^>]*>/g, "").replace(/\s+/g, " ").trim();
+    controls.set(key, { label: aria ?? text, english: /\slang="en"/.test(attrs) });
+  }
+  return controls;
+}
+
+/** The composer placeholder is the fixture's composer-label copy, so it cannot drift separately. */
+function readPlaceholder(html: string): string | null {
+  for (const match of html.matchAll(/<textarea\b([^>]*)>/gi)) {
+    const attrs = match[1] ?? "";
+    if (!/\sdata-unit="input"/.test(attrs)) continue;
+    return /\splaceholder="([^"]*)"/.exec(attrs)?.[1] ?? null;
+  }
+  return null;
+}
+
+interface TemplateRoot {
+  readonly tag: string;
+  readonly marker: string | null;
+}
+
+/** The first element inside each `<template data-unit>`, which is what the runtime clones. */
+function readTemplateRoots(html: string): ReadonlyMap<string, TemplateRoot> {
+  const roots = new Map<string, TemplateRoot>();
+  for (const match of html.matchAll(/<template\b([^>]*)>([\s\S]*?)<\/template>/gi)) {
+    const name = /\sdata-unit="([^"]+)"/.exec(match[1] ?? "")?.[1];
+    if (name === undefined) continue;
+    const first = /^\s*<([a-z0-9-]+)\b([^>]*)>/i.exec(match[2] ?? "");
+    if (first === null) {
+      roots.set(name, { tag: "", marker: null });
+      continue;
+    }
+    roots.set(name, {
+      tag: first[1] ?? "",
+      marker: /\sdata-unit="([^"]+)"/.exec(first[2] ?? "")?.[1] ?? null,
+    });
+  }
+  return roots;
 }
 
 function readDarkColors(markdown: string): Readonly<Record<string, string>> {
@@ -455,6 +575,32 @@ export function compareParity(input: {
       differences.push({ layer: "structure", unit: unit.name, detail: "extra: not in the fixture" });
     }
   }
+  // The runtime clones a template's first element, so that element must be the unit, not the wrapper.
+  const expectedTemplates = readTemplateRoots(baselineHtml);
+  const declaredTemplates = readTemplateRoots(indexHtml);
+  let templateCount = 0;
+  for (const unit of productUnits) {
+    const expected = expectedTemplates.get(unit.name);
+    if (expected === undefined) continue;
+    templateCount += 1;
+    const declared = declaredTemplates.get(unit.name);
+    // A missing template wrapper is already reported as a missing unit above.
+    if (declared === undefined) continue;
+    if (declared.marker !== unit.name) {
+      differences.push({
+        layer: "structure",
+        unit: `template ${unit.name}`,
+        detail: `cloned root: expected data-unit="${unit.name}", declared ${declared.marker === null ? "none" : `"${declared.marker}"`}`,
+      });
+    }
+    if (declared.tag !== expected.tag) {
+      differences.push({
+        layer: "structure",
+        unit: `template ${unit.name}`,
+        detail: `cloned root tag: expected ${expected.tag}, declared ${declared.tag}`,
+      });
+    }
+  }
   // Missing and extra units are reported above; compare the document order of the roots both sides carry.
   const productNames = new Set(productUnits.map((unit) => unit.name));
   const declaredRoots = implementedUnits
@@ -471,6 +617,46 @@ export function compareParity(input: {
       unit: firstOutOfOrder,
       detail: `root order: expected [${expectedRoots.join(", ")}], declared [${declaredRoots.join(", ")}]`,
     });
+  }
+
+  const controls = readStaticControls(indexHtml);
+  let controlCount = Object.keys(fixture.controls).length;
+  for (const [key, expected] of Object.entries(fixture.controls)) {
+    const declared = controls.get(key);
+    if (declared === undefined) {
+      differences.push({ layer: "structure", unit: `control ${key}`, detail: "missing: no data-copy marker" });
+      continue;
+    }
+    if (declared.label !== expected) {
+      differences.push({
+        layer: "structure",
+        unit: `control ${key}`,
+        detail: `copy: expected ${expected}, declared ${declared.label}`,
+      });
+    }
+    if (!declared.english) {
+      differences.push({
+        layer: "structure",
+        unit: `control ${key}`,
+        detail: 'lang: expected lang="en" on the control',
+      });
+    }
+  }
+  for (const key of controls.keys()) {
+    if (!Object.hasOwn(fixture.controls, key)) {
+      differences.push({ layer: "structure", unit: `control ${key}`, detail: "extra: not a fixture control" });
+    }
+  }
+  if (implementedByName.has("input")) {
+    controlCount += 1;
+    const placeholder = readPlaceholder(indexHtml);
+    if (placeholder !== fixture.controls.composerLabel) {
+      differences.push({
+        layer: "structure",
+        unit: "control composerLabel",
+        detail: `placeholder: expected ${fixture.controls.composerLabel}, declared ${placeholder ?? "none"}`,
+      });
+    }
   }
 
   const css = readImplementationCss(readStyle(indexHtml));
@@ -507,18 +693,30 @@ export function compareParity(input: {
   }
 
   for (const [name, expected] of Object.entries(fixture.tokens)) {
-    const declared = css.tokens[name];
-    if (declared === undefined) {
+    const declared = css.tokenDeclarations.get(name) ?? [];
+    const usableIndex = declared.findLastIndex(
+      (declaration) => tokenScopeProblem(declaration.selector, declaration.context) === null,
+    );
+    if (usableIndex === -1) {
+      const problems = declared
+        .map((declaration) => tokenScopeProblem(declaration.selector, declaration.context))
+        .filter((problem): problem is string => problem !== null);
       differences.push({
         layer: "appearance",
         unit: "panel",
-        detail: `token --${name}: expected ${expected}, not declared on #conversation`,
+        detail:
+          declared.length === 0
+            ? `token --${name}: expected ${expected}, not declared on #conversation`
+            : `token --${name}: expected ${expected}, not available on the unconditional #conversation host (${problems.join("; ")})`,
       });
-    } else if (normalizeValue(declared, {}) !== normalizeValue(expected, {})) {
+      continue;
+    }
+    const value = declared[usableIndex]?.value ?? "";
+    if (normalizeValue(value, {}) !== normalizeValue(expected, {})) {
       differences.push({
         layer: "appearance",
         unit: "panel",
-        detail: `token --${name}: expected ${expected}, declared ${declared}`,
+        detail: `token --${name}: expected ${expected}, declared ${value}`,
       });
     }
   }
@@ -529,6 +727,35 @@ export function compareParity(input: {
         unit: "panel",
         detail: `token --${name}: extra, the baseline does not carry it`,
       });
+    }
+  }
+
+  let globalCount = 0;
+  for (const [key, targets] of Object.entries(INHERITED_GLOBALS)) {
+    const expectedRaw = fixture.globals[key];
+    if (expectedRaw === undefined) continue;
+    const expected = normalizeValue(expectedRaw, fixture.tokens);
+    for (const [host, property] of targets) {
+      globalCount += 1;
+      const unit = host === "#foreman-conversation" ? "launcher" : "panel";
+      const declared = css.hostDeclarations.get(`${host}|${property}`);
+      const wanted = property === "font-family" ? fontFamily(expected) : expected;
+      if (declared === undefined) {
+        differences.push({
+          layer: "appearance",
+          unit,
+          detail: `global ${key} on ${host}: expected ${wanted}, not declared`,
+        });
+        continue;
+      }
+      const actual = property === "font-family" ? fontFamily(normalizeValue(declared, css.tokens)) : normalizeValue(declared, css.tokens);
+      if (actual !== wanted) {
+        differences.push({
+          layer: "appearance",
+          unit,
+          detail: `global ${key} on ${host}: expected ${wanted}, declared ${actual}`,
+        });
+      }
     }
   }
 
@@ -629,12 +856,15 @@ export function compareParity(input: {
       units: fixture.units.length,
       product: productUnits.length,
       fixtureOnly: fixtureOnlyUnits.length,
+      controls: controlCount,
+      templates: templateCount,
     },
     appearance: {
       declarations: declarationCount,
       tokens: Object.keys(fixture.tokens).length,
       breakpoints: fixture.breakpoints.length,
       documentTokens: documentPairs.length,
+      globals: globalCount,
     },
     behaviour: { states: fixture.states.length, rules: ruleCount },
   };
@@ -658,8 +888,8 @@ function summary(counts: ParityCounts, differences: readonly ParityDifference[])
   const appearance = differences.filter((difference) => difference.layer === "appearance").length;
   const behaviour = differences.filter((difference) => difference.layer === "behaviour").length;
   return [
-    `parity structure: compared ${counts.structure.units} units (${counts.structure.product} product, ${counts.structure.fixtureOnly} fixture-only), ${missing} missing, ${extra} extra`,
-    `parity appearance: compared ${counts.appearance.declarations} declarations, ${counts.appearance.tokens} tokens, ${counts.appearance.breakpoints} breakpoints, ${counts.appearance.documentTokens} document tokens, ${appearance} differences`,
+    `parity structure: compared ${counts.structure.units} units (${counts.structure.product} product, ${counts.structure.fixtureOnly} fixture-only), ${counts.structure.controls} static controls, ${counts.structure.templates} template roots, ${missing} missing, ${extra} extra`,
+    `parity appearance: compared ${counts.appearance.declarations} declarations, ${counts.appearance.tokens} tokens, ${counts.appearance.breakpoints} breakpoints, ${counts.appearance.documentTokens} document tokens, ${counts.appearance.globals} inherited globals, ${appearance} differences`,
     `parity behaviour: compared ${counts.behaviour.states} states, ${counts.behaviour.rules} rules, ${behaviour} differences`,
   ];
 }

@@ -298,6 +298,134 @@ describe("compareParity", () => {
     ).toBe(true);
   });
 
+  it("appearance: removing the panel's inherited color or font fails the fixture globals comparison", () => {
+    const comment = "        /* The baseline body's inherited foreground and typography, scoped to the panel. */\n";
+    const colorRemoved = indexHtml.replace(`${comment}        color: var(--ink);\n`, comment);
+    expect(colorRemoved).not.toBe(indexHtml);
+    const noColor = compare({ indexHtml: colorRemoved });
+    console.log(formatParity(noColor));
+    expect(noColor.ok).toBe(false);
+    expect(
+      noColor.differences.some(
+        (difference) =>
+          difference.layer === "appearance" && difference.detail.includes("global body|color"),
+      ),
+    ).toBe(true);
+
+    const fontRemoved = indexHtml.replace(
+      '        font: 14.5px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", "Helvetica Neue", Arial, sans-serif;\n',
+      "",
+    );
+    expect(fontRemoved).not.toBe(indexHtml);
+    const noFont = compare({ indexHtml: fontRemoved });
+    console.log(formatParity(noFont));
+    expect(
+      noFont.differences.some(
+        (difference) =>
+          difference.layer === "appearance" && difference.detail.includes("global body|font"),
+      ),
+    ).toBe(true);
+  });
+
+  it("appearance: a token moved to the hidden panel rule fails because it is unavailable on the visible panel", () => {
+    const moved = indexHtml
+      .replace("        --panel: #17181c;\n", "")
+      .replace(
+        '      #conversation[data-unit="panel"][hidden],\n      #foreman-conversation[data-unit="launcher"][hidden] {\n        display: none;\n      }',
+        '      #conversation[data-unit="panel"][hidden],\n      #foreman-conversation[data-unit="launcher"][hidden] {\n        display: none;\n        --panel: #17181c;\n      }',
+      );
+    expect(moved).not.toBe(indexHtml);
+    const report = compare({ indexHtml: moved });
+    console.log(formatParity(report));
+    expect(report.ok).toBe(false);
+    expect(
+      report.differences.some(
+        (difference) =>
+          difference.layer === "appearance" &&
+          difference.detail.includes("token --panel") &&
+          difference.detail.includes("unconditional"),
+      ),
+    ).toBe(true);
+  });
+
+  it("structure: static control copy, placeholder and English tags are enforced from the fixture", () => {
+    const changed = indexHtml.replace(">Retry connection</button>", ">Retry now</button>");
+    expect(changed).not.toBe(indexHtml);
+    const copyReport = compare({ indexHtml: changed });
+    console.log(formatParity(copyReport));
+    expect(copyReport.ok).toBe(false);
+    expect(
+      copyReport.differences.some(
+        (difference) =>
+          difference.layer === "structure" &&
+          difference.unit === "control retry" &&
+          difference.detail.includes("copy"),
+      ),
+    ).toBe(true);
+
+    const untagged = indexHtml.replace(
+      'data-copy="retry" type="button" hidden lang="en">',
+      'data-copy="retry" type="button" hidden>',
+    );
+    expect(untagged).not.toBe(indexHtml);
+    const langReport = compare({ indexHtml: untagged });
+    console.log(formatParity(langReport));
+    expect(
+      langReport.differences.some(
+        (difference) =>
+          difference.layer === "structure" &&
+          difference.unit === "control retry" &&
+          difference.detail.includes("lang"),
+      ),
+    ).toBe(true);
+
+    const placeholder = indexHtml.replace('placeholder="Message Foreman"', 'placeholder="Message"');
+    expect(placeholder).not.toBe(indexHtml);
+    const placeholderReport = compare({ indexHtml: placeholder });
+    console.log(formatParity(placeholderReport));
+    expect(
+      placeholderReport.differences.some(
+        (difference) =>
+          difference.layer === "structure" && difference.detail.includes("placeholder"),
+      ),
+    ).toBe(true);
+  });
+
+  it("structure: a cloned template root repeats the unit marker and keeps the baseline tag", () => {
+    const unmarked = indexHtml.replace(
+      '<template data-unit="group-human"><li data-unit="group-human">',
+      '<template data-unit="group-human"><li>',
+    );
+    expect(unmarked).not.toBe(indexHtml);
+    const markerReport = compare({ indexHtml: unmarked });
+    console.log(formatParity(markerReport));
+    expect(markerReport.ok).toBe(false);
+    expect(
+      markerReport.differences.some(
+        (difference) =>
+          difference.layer === "structure" &&
+          difference.unit === "template group-human" &&
+          difference.detail.includes("data-unit"),
+      ),
+    ).toBe(true);
+
+    const retagged = indexHtml.replace(
+      '<template data-unit="group-human"><li data-unit="group-human"><div class="bubble"></div></li></template>',
+      '<template data-unit="group-human"><section data-unit="group-human"><div class="bubble"></div></section></template>',
+    );
+    expect(retagged).not.toBe(indexHtml);
+    const tagReport = compare({ indexHtml: retagged });
+    console.log(formatParity(tagReport));
+    expect(
+      tagReport.differences.some(
+        (difference) =>
+          difference.layer === "structure" &&
+          difference.unit === "template group-human" &&
+          difference.detail.includes("tag"),
+      ),
+    ).toBe(true);
+  });
+
   it("the --check tail prints the three count lines and exits 1 on a difference or a missing baseline", () => {
     const root = copyTree();
     try {
