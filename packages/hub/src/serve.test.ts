@@ -16,11 +16,25 @@ import { createServer, type Server } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { appendArchiveEntry, factoryId, openLeaseDb, type LeaseDb } from "@mstar-factory/node";
+import {
+  appendArchiveEntry,
+  cellId,
+  factoryId,
+  openFactoryNotepad,
+  openLeaseDb,
+  resolveFactoryRuntimeContext,
+  type LeaseDb,
+} from "@mstar-factory/node";
 import type { GuardReport } from "./dsh/guard.js";
 import { openManagedHome, resolveManagedHome, type ManagedHome } from "./dsh/managed-home.js";
+import { createRunner } from "./dsh/runner.js";
 import { openHome } from "./dsh/snapshot.js";
-import { EVENT_TEXT, OUTCOME_SEALED, type ForemanEpisodeService } from "./foreman-episode.js";
+import {
+  createForemanEpisodeService,
+  EVENT_TEXT,
+  OUTCOME_SEALED,
+  type ForemanEpisodeService,
+} from "./foreman-episode.js";
 import { startServer, type ServerHandle } from "./server.js";
 import { createSigninService, type SigninRuntime, type SigninService } from "./signin.js";
 import {
@@ -1738,4 +1752,65 @@ describe("factory teardown order", () => {
 
     expect(order).toEqual(["notepad", "home"]);
   });
+
+  it("closes the notepad owner only after the real child has left the process table", async () => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "mstar-teardown-")));
+    dirs.push(root);
+    const state = join(root, "state");
+    mkdirSync(state);
+    const resolved = resolveManagedHome(join(root, "home"), state);
+    if (!resolved.ok) throw new Error(resolved.message);
+    const home = openManagedHome(resolved);
+    const pidFile = join(root, "child.pid");
+    const executable = join(home.identity.path, "bin", "slow.mjs");
+    mkdirSync(dirname(executable), { recursive: true });
+    writeFileSync(
+      executable,
+      `import { writeFileSync } from "node:fs";\nwriteFileSync(process.argv[3], String(process.pid));\nsetInterval(() => {}, 1_000);`,
+    );
+
+    const db = openLeaseDb(state);
+    opened.push(db);
+    const factory = factoryId("factory-1");
+    const context = resolveFactoryRuntimeContext({ stateDir: state, factoryId: factory });
+    if (!context.ok) throw new Error(context.error.message);
+    const notepad = openFactoryNotepad(context.value);
+    const episodes = createForemanEpisodeService({
+      db,
+      runner: createRunner({ home, executable }),
+      headlessArgs: ["--pid-file", pidFile],
+    });
+
+    const wake = episodes.wake({ factoryId: factory, cellId: cellId("cell-1"), event: "cell.ready" });
+    await vi.waitFor(() => expect(existsSync(pidFile)).toBe(true), { timeout: 10_000 });
+    const pid = Number(readFileSync(pidFile, "utf8").trim());
+    expect(Number.isInteger(pid) && pid > 0).toBe(true);
+    // The child is genuinely running when the teardown starts, so the close-time check is meaningful.
+    expect(() => process.kill(pid, 0)).not.toThrow();
+
+    let aliveAtOwnerClose: boolean | undefined;
+    await stopFactoryEpisodes(
+      episodes,
+      [
+        {
+          close: () => {
+            // The fixed production order is children first: a live pid here would be the defect.
+            try {
+              process.kill(pid, 0);
+              aliveAtOwnerClose = true;
+            } catch {
+              aliveAtOwnerClose = false;
+            }
+            notepad.close();
+          },
+        },
+      ],
+      { close: () => home.close() },
+    );
+    await wake.catch(() => undefined);
+
+    expect(aliveAtOwnerClose).toBe(false);
+    expect(notepad.closed).toBe(true);
+    expect(existsSync(join(context.value.factoryDir, "notepad.sqlite"))).toBe(true);
+  }, 20_000);
 });
