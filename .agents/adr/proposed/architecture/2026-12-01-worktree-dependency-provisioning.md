@@ -1,6 +1,6 @@
 # ADR: Worktree dependency provisioning — per-worktree install, fail-closed setup
 
-Status: proposed — decided, but the APFS-clone timing is unmeasured on the target repositories
+Status: proposed — the per-worktree offline install and the fail-closed setup are built, but the APFS-clone seed of `node_modules`, `.worktreeinclude` and `copy_files` are not, so the clone timing is unmeasured on the target repositories
 Date: 2026-12-01
 
 ## Problem

@@ -1,6 +1,6 @@
 # ADR: Repo mount exclusivity
 
-Status: proposed — the shared mount is decided and replaces the PRD's exclusive lock; the harness-side coordinator rule this record leans on is tracked with mstar-harness
+Status: proposed — the shared mount is built and replaces the PRD's exclusive lock: one `mounts` row per factory and repository with no exclusivity column, a second factory landing on the same repository without waiting, and a locked worktree per cell on a derived `factory/<factory_id>/<cell-id>` branch under `../<repo>.worktrees/factory/`; not built are the declared-path conflict warning (nothing compares two factories' `declared_paths`), the standalone `unmanaged` log, and an evidenced `mstar worktree cleanup` report on the factory subtree, and the namespace is enforced by deriving the branch rather than by the refusal this record describes; the harness-side coordinator rule this record leans on is tracked with mstar-harness
 Date: 2026-12-01
 Depends on: proposed/architecture/2026-12-01-factory-and-harness-lifecycle-authority.md
 
