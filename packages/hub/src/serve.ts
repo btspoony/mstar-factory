@@ -340,13 +340,10 @@ function productionEpisodes(
     // is reported with its PENDING_TOOL_CALL alarm before any admission, never replayed. Every
     // discovered escalation must carry its durable marker, and a failed discovery refuses instead of
     // continuing with an empty queue or unmarked results.
+    // Reconciliation returns only a bounded count after validating every marker against its own
+    // pending intent, so any mismatch or unconfirmed batch is already a failed result here.
     const reconciled = reconcilePendingEscalations(owner);
-    if (
-      !reconciled.ok ||
-      reconciled.value.some(
-        (result) => result.code !== "PENDING_TOOL_CALL" || result.alarm?.code !== "PENDING_TOOL_CALL",
-      )
-    ) {
+    if (!reconciled.ok) {
       owner.close();
       return err("FACTORY_NOTEPAD_UNAVAILABLE", "The factory notepad could not be reconciled");
     }
@@ -506,7 +503,13 @@ export async function startListener(
   // Readiness requires the hydrated registry to be fully prepared: any owner-open or unconfirmed
   // reconciliation result aborts the start before the listener binds or a token is published.
   if (prepare !== undefined) {
-    const prepared = prepare();
+    let prepared: Result<void>;
+    try {
+      prepared = prepare();
+    } catch {
+      // A hydration or preparation throw takes the same controlled refusal as a returned failure.
+      prepared = err("FACTORY_NOTEPAD_UNAVAILABLE", "The registered factories could not be prepared");
+    }
     if (!prepared.ok) {
       await stopEpisodes(episodes);
       db.close();

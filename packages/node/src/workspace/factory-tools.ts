@@ -511,19 +511,36 @@ function escalationRequestId(intent: IntentRecord): string | null {
  */
 const RECONCILE_BATCH = 50;
 
+/** The bounded result of a restart pass: counts only, never one receipt per pending intent. */
+export interface ReconciliationSummary {
+  /** Pending escalations whose durable marker was confirmed in this pass. */
+  readonly confirmed: number;
+  /** Markers this pass had to write; the rest were confirmed by a read. */
+  readonly written: number;
+}
+
+/** A stored marker confirms its intent only when its own source identity matches exactly. */
+function confirmsIntent(marker: AlarmProjection | null, intentId: string): boolean {
+  return (
+    marker !== null && marker.intentId === intentId && marker.reasonCode === "RECONCILIATION_REQUIRED"
+  );
+}
+
 export function reconcilePendingEscalations(
   owner: FactoryNotepadOwner,
   clock: EscalationClock = REAL_CLOCK,
-): Result<readonly EscalationResult[]> {
+): Result<ReconciliationSummary> {
   if (owner.closed) {
     return err("FACTORY_NOTEPAD_UNAVAILABLE", "The factory notepad owner is closed");
   }
   let db: FactoryNotepadDb;
-  const results: EscalationResult[] = [];
+  let confirmed = 0;
+  let written = 0;
   let after: { readonly createdAt: string; readonly intentId: string } | undefined;
   try {
     db = owner.db;
     for (;;) {
+      // Each batch is validated and counted as it arrives; no batch keeps its receipts.
       const pending = listPendingIntents(db, {
         limit: RECONCILE_BATCH,
         ...(after === undefined ? {} : { after }),
@@ -533,9 +550,15 @@ export function reconcilePendingEscalations(
         const requestId = escalationRequestId(intent);
         if (requestId === null) continue;
         // A confirmed matching marker is read-confirmed and never enters another write transaction.
-        const confirmed = findAlarm(db, owner.factoryId, "PENDING_TOOL_CALL", intent.intentId);
-        if (confirmed !== null) {
-          results.push(reconciliation(owner.factoryId, requestId, intent.intentId, confirmed));
+        const existing = findAlarm(db, owner.factoryId, "PENDING_TOOL_CALL", intent.intentId);
+        if (existing !== null) {
+          if (!confirmsIntent(existing, intent.intentId)) {
+            return err(
+              "FACTORY_NOTEPAD_UNAVAILABLE",
+              "A stored reconciliation marker does not match its pending intent",
+            );
+          }
+          confirmed += 1;
           continue;
         }
         const settled = settlePendingEscalation(
@@ -553,7 +576,14 @@ export function reconcilePendingEscalations(
         }
         // A row that finished under another live owner, or was rolled back, no longer blocks anything.
         if (settled.kind !== "marker") continue;
-        results.push(reconciliation(owner.factoryId, requestId, intent.intentId, settled.marker));
+        if (!confirmsIntent(settled.marker, intent.intentId)) {
+          return err(
+            "FACTORY_NOTEPAD_UNAVAILABLE",
+            "A stored reconciliation marker does not match its pending intent",
+          );
+        }
+        confirmed += 1;
+        written += 1;
       }
       if (pending.length < RECONCILE_BATCH) break;
       const last = pending[pending.length - 1];
@@ -563,5 +593,5 @@ export function reconcilePendingEscalations(
   } catch {
     return err("FACTORY_NOTEPAD_UNAVAILABLE", "The pending factory intents could not be read");
   }
-  return ok(results);
+  return ok({ confirmed, written });
 }

@@ -40,6 +40,7 @@ export {
   type EscalationInput,
   type EscalationResult,
   type EscalationStatus,
+  type ReconciliationSummary,
 } from "./workspace/factory-tools.ts";
 export * from "./workspace/factory-runtime-context.ts";
 export * from "./workspace/factory-notepad.ts";

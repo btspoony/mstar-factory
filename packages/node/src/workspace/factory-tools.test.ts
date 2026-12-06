@@ -19,6 +19,7 @@ import {
   reconcilePendingEscalations,
   type EscalationClock,
   type EscalationResult,
+  type ReconciliationSummary,
 } from "./factory-tools.js";
 import {
   INTENT_CLAIM_TTL_MS,
@@ -105,7 +106,7 @@ function manualClock(start = Date.now()): EscalationClock {
   return { now: () => time, sleep: (ms) => { time += ms; } };
 }
 
-function reconcile(owner: FactoryNotepadOwner): readonly EscalationResult[] {
+function reconcile(owner: FactoryNotepadOwner): ReconciliationSummary {
   const result = reconcilePendingEscalations(owner);
   if (!result.ok) throw new Error(result.error.message);
   return result.value;
@@ -318,12 +319,9 @@ describe("pending escalation reconciliation", () => {
     const originalAlarm = crashed.alarm;
     expect(originalAlarm).not.toBeNull();
 
-    const [reported] = reconcile(owner);
-    expect(reported?.status).toBe("reconciliation_required");
-    expect(reported?.code).toBe("PENDING_TOOL_CALL");
-    expect(reported?.message).toBe(RECONCILIATION_COPY);
-    expect(reported?.intentId).toBe(crashed.intentId);
-    expect(reported?.alarm).toMatchObject({
+    expect(reconcile(owner)).toEqual({ confirmed: 1, written: 1 });
+    const reported = alarms(owner).find((alarm) => alarm.code === "PENDING_TOOL_CALL");
+    expect(reported).toMatchObject({
       code: "PENDING_TOOL_CALL",
       reasonCode: "RECONCILIATION_REQUIRED",
       intentId: crashed.intentId,
@@ -331,15 +329,15 @@ describe("pending escalation reconciliation", () => {
     expect(alarms(owner)).toHaveLength(2);
     expect(alarms(owner).find((alarm) => alarm.alarmId === originalAlarm?.alarmId)).toEqual(originalAlarm);
 
-    const [again] = reconcile(owner);
-    expect(again?.alarm).toEqual(reported?.alarm);
+    // A second pass reads the same marker and never writes another one.
+    expect(reconcile(owner)).toEqual({ confirmed: 1, written: 0 });
     expect(alarms(owner)).toHaveLength(2);
 
     // A redelivery of the same request id is reported, never replayed into a second effect.
     const redelivered = escalateToHuman(owner, { requestId: "req-restart", reasonCode: "BLOCKED" });
     expect(redelivered.status).toBe("reconciliation_required");
     expect(redelivered.intentId).toBe(crashed.intentId);
-    expect(redelivered.alarm?.alarmId).toBe(reported?.alarm?.alarmId);
+    expect(redelivered.alarm?.alarmId).toBe(reported?.alarmId);
     expect(rowCount(owner, "factory_intent_log")).toBe(1);
     expect(rowCount(owner, "factory_alarm_log")).toBe(2);
     expect(intentStates(owner)).toEqual(["pending"]);
@@ -374,8 +372,7 @@ describe("pending escalation reconciliation", () => {
     expect(listPendingIntents(owner.db)).toHaveLength(1);
     expect(requestSleep(factory, [], listPendingIntents(owner.db)).ok).toBe(false);
 
-    const [reported] = reconcile(owner);
-    expect(reported?.status).toBe("reconciliation_required");
+    expect(reconcile(owner)).toEqual({ confirmed: 1, written: 0 });
     expect(alarms(owner)).toHaveLength(2);
   });
 
@@ -389,7 +386,7 @@ describe("pending escalation reconciliation", () => {
     });
     expect(other.ok).toBe(true);
 
-    expect(reconcile(owner)).toEqual([]);
+    expect(reconcile(owner)).toEqual({ confirmed: 0, written: 0 });
     expect(rowCount(owner, "factory_alarm_log")).toBe(0);
     expect(listPendingIntents(owner.db)).toHaveLength(1);
   });
@@ -445,19 +442,39 @@ describe("pending escalation reconciliation", () => {
     const owner = open();
     const crashed = unconfirmedCommit(owner, "req-confirmed");
     expect(crashed.status).toBe("reconciliation_required");
-    const first = reconcile(owner);
-    expect(first).toHaveLength(1);
-    const alarmId = first[0]?.alarm?.alarmId;
+    expect(reconcile(owner)).toEqual({ confirmed: 1, written: 1 });
+    const alarmId = alarms(owner).find((alarm) => alarm.code === "PENDING_TOOL_CALL")?.alarmId;
 
     // A second open only reads: with writes impossible, a write transaction would fail here.
     owner.db.connection.exec("PRAGMA query_only = ON");
     try {
-      const second = reconcile(owner);
-      expect(second).toHaveLength(1);
-      expect(second[0]?.alarm?.alarmId).toBe(alarmId);
+      expect(reconcile(owner)).toEqual({ confirmed: 1, written: 0 });
+      expect(alarms(owner).find((alarm) => alarm.code === "PENDING_TOOL_CALL")?.alarmId).toBe(alarmId);
     } finally {
       owner.db.connection.exec("PRAGMA query_only = OFF");
     }
+    expect(alarms(owner)).toHaveLength(2);
+  });
+
+  it("refuses a stored marker whose source does not match the pending intent", () => {
+    const owner = open();
+    const crashed = unconfirmedCommit(owner, "req-mismatch");
+    if (crashed.intentId === null) throw new Error("the escalation has no intent id");
+    // The marker key matches the pending intent, but the stored source names another intent.
+    owner.db.connection
+      .prepare(
+        `INSERT INTO factory_alarm_log
+           (alarm_id, factory_id, alarm_type, code, occurrence_id, intent_id, reason_code, state,
+            created_at, acknowledged_at, acknowledged_by)
+         VALUES (?, ?, 'ESCALATE_ALARM', 'PENDING_TOOL_CALL', ?, 'foreign-intent',
+                 'RECONCILIATION_REQUIRED', 'open', ?, NULL, NULL)`,
+      )
+      .run("alarm-mismatch", owner.factoryId, crashed.intentId, new Date().toISOString());
+
+    const result = reconcilePendingEscalations(owner);
+    expect(result.ok).toBe(false);
+    if (result.ok) throw new Error("a mismatched marker must not confirm reconciliation");
+    expect(result.error.code).toBe("FACTORY_NOTEPAD_UNAVAILABLE");
     expect(alarms(owner)).toHaveLength(2);
   });
 
@@ -472,16 +489,13 @@ describe("pending escalation reconciliation", () => {
       }
     }
 
-    const discovered = reconcile(owner);
-    expect(discovered).toHaveLength(count);
-    expect(discovered.every((result) => result.status === "reconciliation_required")).toBe(true);
-    expect(discovered.every((result) => result.alarm?.code === "PENDING_TOOL_CALL")).toBe(true);
+    expect(reconcile(owner)).toEqual({ confirmed: count, written: count });
     expect(rowCount(owner, "factory_alarm_log")).toBe(count * 2);
 
     // The next pass reads every confirmed marker instead of writing one per escalation.
     owner.db.connection.exec("PRAGMA query_only = ON");
     try {
-      expect(reconcile(owner)).toHaveLength(count);
+      expect(reconcile(owner)).toEqual({ confirmed: count, written: 0 });
     } finally {
       owner.db.connection.exec("PRAGMA query_only = OFF");
     }

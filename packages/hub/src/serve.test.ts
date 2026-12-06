@@ -2060,6 +2060,88 @@ describe("hub episode wiring", () => {
     expect(readToken(state)).toBe(before);
   }, 30_000);
 
+  it("refuses startup when a stored reconciliation marker names another intent", async () => {
+    const handedOver = await managedRuntime();
+    const state = stateDir();
+    vi.spyOn(console, "log").mockImplementation(() => undefined);
+
+    const first = await startListener(
+      { dir: state },
+      0,
+      trackingSeams({ runtime: handedOver, createSignin: () => stubSignin(), operatorId: "operator-a" }),
+    );
+    let id: FactoryId | undefined;
+    try {
+      const created = await callHub(first, "POST", "/factories", { name: "mismatched marker factory" });
+      expect(created.status).toBe(201);
+      id = factoryId(created.body["id"] as string);
+    } finally {
+      await stop(first.server, first.db);
+    }
+    if (id === undefined) throw new Error("the factory was not created");
+
+    const context = resolveFactoryRuntimeContext({ stateDir: state, factoryId: id });
+    if (!context.ok) throw new Error(context.error.message);
+    const crashedOwner = openFactoryNotepad(context.value);
+    crashedOwner.db.connection.exec(
+      "CREATE TRIGGER block_commit BEFORE UPDATE ON factory_intent_log BEGIN SELECT RAISE(ABORT, 'commit blocked'); END",
+    );
+    const crashed = escalateToHuman(crashedOwner, { requestId: "mismatch-1", reasonCode: "ACTION_REQUIRED" });
+    crashedOwner.db.connection.exec("DROP TRIGGER block_commit");
+    crashedOwner.db.connection.exec("UPDATE factory_intent_log SET claim_expires_at = 0");
+    if (crashed.intentId === null) throw new Error("the pending escalation has no intent id");
+    // The marker key matches the pending intent, but its stored source names another intent.
+    crashedOwner.db.connection
+      .prepare(
+        `INSERT INTO factory_alarm_log
+           (alarm_id, factory_id, alarm_type, code, occurrence_id, intent_id, reason_code, state,
+            created_at, acknowledged_at, acknowledged_by)
+         VALUES (?, ?, 'ESCALATE_ALARM', 'PENDING_TOOL_CALL', ?, 'foreign-intent',
+                 'RECONCILIATION_REQUIRED', 'open', ?, NULL, NULL)`,
+      )
+      .run("alarm-mismatch", id, crashed.intentId, new Date().toISOString());
+    crashedOwner.close();
+
+    const before = readToken(state);
+    await expect(
+      startListener(
+        { dir: state },
+        0,
+        trackingSeams({ runtime: handedOver, createSignin: () => stubSignin(), operatorId: "operator-a" }),
+      ),
+    ).rejects.toThrow(/HUB_FACTORY_PREPARE_FAILED: FACTORY_NOTEPAD_UNAVAILABLE/);
+    // A mismatched marker keeps admission closed and leaves the previous bearer untouched.
+    expect(readToken(state)).toBe(before);
+  }, 30_000);
+
+  it("closes the startup handle when registry hydration throws", async () => {
+    const handedOver = await managedRuntime();
+    const state = stateDir();
+    vi.spyOn(console, "log").mockImplementation(() => undefined);
+
+    const before = readToken(state);
+    await expect(
+      startListener(
+        { dir: state },
+        0,
+        trackingSeams({
+          runtime: handedOver,
+          createSignin: () => stubSignin(),
+          operatorId: "operator-a",
+          openDb: (dir) => {
+            const db = openLeaseDb(dir);
+            // A registry read that throws, rather than returning an empty list, must still refuse.
+            db.connection.exec("DROP TABLE factories; CREATE TABLE factories (junk TEXT)");
+            return db;
+          },
+        }),
+      ),
+    ).rejects.toThrow(/HUB_FACTORY_PREPARE_FAILED: FACTORY_NOTEPAD_UNAVAILABLE/);
+    expect(readToken(state)).toBe(before);
+    // The same cleanup path closes the lease handle the failed start opened.
+    expect(opened.at(-1)?.connection.isOpen).toBe(false);
+  }, 30_000);
+
   it("projects resolver refusals over HTTP without paths or filesystem details", async () => {
     const handedOver = await managedRuntime();
     const state = stateDir();
