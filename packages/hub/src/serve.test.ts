@@ -1764,7 +1764,7 @@ describe("hub episode wiring", () => {
       const recorded = recordAlarm(notepad.db, {
         factoryId: id,
         source: { code: "HUMAN_ACTION_REQUIRED", intentId: "intent-1" },
-        summary: `escalation for /Users/alice/private notes.txt and private/notes.txt with password=short ${secret}`,
+        summary: `escalation for /Users/alice/private financial report.txt and private/notes with password=short ${secret}`,
       });
       if (!recorded.ok) throw new Error(recorded.error.message);
       const alarm = recorded.value.alarm;
@@ -1776,7 +1776,7 @@ describe("hub episode wiring", () => {
       expect(alarms.map((entry) => entry["alarmId"])).toEqual([alarm.alarmId]);
       expect(alarms[0]?.["factoryId"]).toBe(id);
       expect(alarms[0]?.["summary"]).toBe("[summary withheld: sensitive detail]");
-      for (const leaked of [secret, "alice", "notes.txt", "password=short", "short"]) {
+      for (const leaked of [secret, "alice", "financial", "report.txt", "notes", "password=short", "short"]) {
         expect(JSON.stringify(alarms)).not.toContain(leaked);
       }
 

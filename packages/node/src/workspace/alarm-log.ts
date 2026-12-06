@@ -104,20 +104,47 @@ ON factory_alarm_log(factory_id, created_at, alarm_id);
 const COLUMNS =
   "alarm_id, factory_id, alarm_type, code, occurrence_id, intent_id, source_digest, state, summary, created_at, acknowledged_at, acknowledged_by";
 
-/**
- * One marker of sensitive detail: a credential key/value, a token shape, a private key, or any
- * slash/backslash/tilde path token (absolute, drive-letter, relative, or extensionless). Any match
- * withholds the whole free-text field, so no fragment of a path or secret can survive.
- */
-const SENSITIVE_MARKERS: readonly RegExp[] = [
+/** Credential and token shapes that never pass, whatever their position. */
+const CREDENTIAL_MARKERS: readonly RegExp[] = [
   /\b(?:api[_-]?key|access[_-]?key|client[_-]?secret|token|secret|password|passwd|pwd)\b\s*["']?\s*[:=]/i,
   /\bBearer\s+\S/,
   /sk-[A-Za-z0-9_-]{16,}/,
   /(?<![A-Za-z0-9_-])[A-Za-z0-9_-]{43}(?![A-Za-z0-9_-])/,
   /-----BEGIN [A-Z ]*PRIVATE KEY-----/,
-  /[/\\]/,
-  /(?:^|[\s"'(=:])~/,
 ];
+
+/** An absolute, drive-letter, or tilde path can never be safely partial. */
+const ABSOLUTE_PATH = /(?:^|[\s"'(=:])(?:\/(?!\/)|[A-Za-z]:[\\/]|~[\\/])/;
+
+const URL_MARKER = /\b[a-z][a-z0-9+.-]*:\/\//i;
+
+/**
+ * Relative path segments that name a location by themselves. A token such as `and/or` or
+ * `ready/not` is ordinary prose; one that touches this list, a file extension, a hidden file, or a
+ * `./`/`../` marker is a path and withholds the whole field.
+ */
+const COMMON_PATH_SEGMENTS = new Set([
+  "private",
+  "notes",
+  "src",
+  "docs",
+  "tmp",
+  "home",
+  "users",
+  "workspace",
+  "projects",
+  "files",
+  "logs",
+  "config",
+  "data",
+  "output",
+  "input",
+  "build",
+  "dist",
+  "node_modules",
+  ".git",
+  ".mstar",
+]);
 
 // A control character in an opaque id or a summary is untrusted input, not a regex mistake.
 // oxlint-disable-next-line no-control-regex -- the boundary rejects exactly these code points
@@ -127,14 +154,32 @@ const CONTROL_CHARS = /[\u0000-\u001F\u007F]/;
 const SUMMARY_WITHHELD = "[summary withheld: sensitive detail]";
 const ACTOR_WITHHELD = "[withheld: sensitive detail]";
 
-/**
- * Fail closed: one ASCII line, and one sensitive marker replaces the entire text. Ordinary prose
- * without a marker passes unchanged, so the operator copy stays readable when it is safe.
- */
-function redactAlarmText(text: string, withheld: string): string {
+/** One printable line; whitespace runs collapse so equivalent inputs compare equal. */
+function normalizedLine(text: string): string {
   // oxlint-disable-next-line no-control-regex -- a persisted summary is one printable line
-  const line = text.replace(/[\u0000-\u001F\u007F]/g, " ").replace(/\s+/g, " ").trim();
-  return SENSITIVE_MARKERS.some((marker) => marker.test(line)) ? withheld : line;
+  return text.replace(/[\u0000-\u001F\u007F]/g, " ").replace(/\s+/g, " ").trim();
+}
+
+/** True when a token names a path: extension, hidden file, common segment, or `./`/`../`. */
+function looksLikePathToken(token: string): boolean {
+  const trimmed = token.replace(/^["'([{]+/, "").replace(/[.,;:!?)\]}"']+$/, "");
+  if (trimmed.length > 1 && trimmed.startsWith(".") && !trimmed.startsWith("..")) return true;
+  if (!/[\\/]/.test(trimmed)) return false;
+  if (trimmed.includes("./")) return true;
+  const segments = trimmed.split(/[\\/]/).filter((segment) => segment !== "");
+  if (segments.length < 2) return false;
+  if (/\.[A-Za-z0-9]{1,8}$/.test(trimmed)) return true;
+  return segments.some((segment) => COMMON_PATH_SEGMENTS.has(segment.toLowerCase()));
+}
+
+/**
+ * Fail closed on a sensitive form, but only path-shaped slash tokens: ordinary prose such as
+ * `ready/not ready and/or tokenizer untouched` stays readable.
+ */
+function hasSensitiveDetail(line: string): boolean {
+  if (CREDENTIAL_MARKERS.some((marker) => marker.test(line))) return true;
+  if (ABSOLUTE_PATH.test(line) || URL_MARKER.test(line)) return true;
+  return line.split(/\s+/).some(looksLikePathToken);
 }
 
 function digestOf(fields: readonly (string | null)[]): string {
@@ -152,15 +197,6 @@ function opaqueId(value: unknown, field: string): Result<string> {
     return err("ALARM_INVALID", `${field} must be a non-empty opaque id`, { field });
   }
   return ok(value);
-}
-
-function boundedText(text: string, field: string, max: number, withheld: string): Result<string> {
-  const redacted = redactAlarmText(text, withheld);
-  const length = [...redacted].length;
-  if (length === 0 || length > max) {
-    return err("ALARM_INVALID", `${field} must be 1-${max} code points after redaction`, { field });
-  }
-  return ok(redacted);
 }
 
 function sourceIdentity(source: AlarmSource): Result<{
@@ -243,21 +279,25 @@ export function recordAlarm(
   if (typeof input.summary !== "string") {
     return err("ALARM_INVALID", "summary must be a string", { field: "summary" });
   }
-  const summary = boundedText(input.summary, "summary", MAX_ALARM_SUMMARY_CODE_POINTS, SUMMARY_WITHHELD);
-  if (!summary.ok) return summary;
+  const summary = normalizedLine(input.summary);
+  const sensitive = hasSensitiveDetail(summary);
+  const storedSummary = sensitive ? SUMMARY_WITHHELD : summary;
+  if (storedSummary.length === 0 || [...storedSummary].length > MAX_ALARM_SUMMARY_CODE_POINTS) {
+    return err(
+      "ALARM_INVALID",
+      `summary must be 1-${MAX_ALARM_SUMMARY_CODE_POINTS} code points after redaction`,
+      { field: "summary" },
+    );
+  }
 
   const { code, occurrenceId, intentId } = source.value;
-  // The original is hashed, never stored, so a different sensitive summary under one key conflicts
-  // even though both persist the same withheld text.
-  const rawSummaryHash = createHash("sha256").update(input.summary, "utf8").digest("hex");
-  const digest = digestOf([
-    "ESCALATE_ALARM",
-    code,
-    occurrenceId,
-    intentId,
-    rawSummaryHash,
-    summary.value,
-  ]);
+  // A plain summary is identified by its normalized text, so whitespace variants are duplicates.
+  // A sensitive one is identified by the normalized original's hash (never stored), so different
+  // secrets under one key conflict even though both persist the same withheld text.
+  const identity = sensitive
+    ? `sensitive:${createHash("sha256").update(summary, "utf8").digest("hex")}`
+    : `plain:${summary}`;
+  const digest = digestOf(["ESCALATE_ALARM", code, occurrenceId, intentId, identity]);
 
   db.connection.exec("BEGIN IMMEDIATE");
   try {
@@ -280,7 +320,7 @@ export function recordAlarm(
       type: "ESCALATE_ALARM",
       code,
       state: "open",
-      summary: summary.value,
+      summary: storedSummary,
       occurrenceId,
       intentId,
       createdAt: new Date().toISOString(),
@@ -370,8 +410,15 @@ export function acknowledgeAlarm(
   if (typeof input.actor !== "string") {
     return err("ALARM_INVALID", "actor must be a string", { field: "actor" });
   }
-  const actor = boundedText(input.actor, "actor", MAX_ACKNOWLEDGED_BY_CODE_POINTS, ACTOR_WITHHELD);
-  if (!actor.ok) return actor;
+  const actorLine = normalizedLine(input.actor);
+  const actor = hasSensitiveDetail(actorLine) ? ACTOR_WITHHELD : actorLine;
+  if (actor.length === 0 || [...actor].length > MAX_ACKNOWLEDGED_BY_CODE_POINTS) {
+    return err(
+      "ALARM_INVALID",
+      `actor must be 1-${MAX_ACKNOWLEDGED_BY_CODE_POINTS} code points after redaction`,
+      { field: "actor" },
+    );
+  }
 
   db.connection.exec("BEGIN IMMEDIATE");
   try {
@@ -396,9 +443,9 @@ export function acknowledgeAlarm(
          SET state = 'acknowledged', acknowledged_at = ?, acknowledged_by = ?
          WHERE alarm_id = ? AND factory_id = ? AND state = 'open'`,
       )
-      .run(acknowledgedAt, actor.value, alarmId.value, factoryId.value);
+      .run(acknowledgedAt, actor, alarmId.value, factoryId.value);
     db.connection.exec("COMMIT");
-    return ok({ ...alarm, state: "acknowledged", acknowledgedAt, acknowledgedBy: actor.value });
+    return ok({ ...alarm, state: "acknowledged", acknowledgedAt, acknowledgedBy: actor });
   } catch (cause) {
     if (db.connection.isTransaction) db.connection.exec("ROLLBACK");
     throw cause;

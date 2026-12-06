@@ -193,6 +193,29 @@ describe("recordAlarm", () => {
     expect(rowCount(owner)).toBe(1);
   });
 
+  it("treats whitespace-equivalent plain summaries as duplicates", () => {
+    const owner = open(newDir("mstar-alarm-"));
+    const source = { code: "HUMAN_ACTION_REQUIRED", intentId: "intent-1" } as const;
+
+    const first = recordAlarm(owner.db, {
+      factoryId: owner.factoryId,
+      source,
+      summary: "Factory unavailable",
+    });
+    const second = recordAlarm(owner.db, {
+      factoryId: owner.factoryId,
+      source,
+      summary: "  Factory\t  unavailable \n",
+    });
+    if (!first.ok || !second.ok) throw new Error("fixture alarm was refused");
+
+    expect(first.value.outcome).toBe("recorded");
+    expect(second.value.outcome).toBe("duplicate");
+    expect(second.value.alarm).toEqual(first.value.alarm);
+    expect(second.value.alarm.summary).toBe("Factory unavailable");
+    expect(rowCount(owner)).toBe(1);
+  });
+
   it("refuses a changed payload under the same key and preserves the original", () => {
     const owner = open(newDir("mstar-alarm-"));
     const original = record(owner, "intent-1", "First summary");
@@ -215,7 +238,7 @@ describe("recordAlarm", () => {
   it("conflicts on two different sensitive summaries under the same key", () => {
     const owner = open(newDir("mstar-alarm-"));
     const original = record(owner, "intent-1", "password=first-secret");
-    const duplicate = record(owner, "intent-1", "password=first-secret");
+    const duplicate = record(owner, "intent-1", "  password=first-secret \n");
     const conflict = recordAlarm(owner.db, {
       factoryId: owner.factoryId,
       source: { code: "HUMAN_ACTION_REQUIRED", intentId: "intent-1" },
@@ -267,13 +290,17 @@ describe("recordAlarm", () => {
     }
   });
 
-  it("keeps ordinary prose unchanged when no marker matches", () => {
+  it("keeps ordinary prose unchanged, including slash prose", () => {
     const owner = open(newDir("mstar-alarm-"));
-    const prose = "Factory action carrier unavailable before provider request";
 
-    const alarm = record(owner, "intent-1", prose);
-
-    expect(alarm.summary).toBe(prose);
+    for (const [index, prose] of [
+      "ready/not ready and/or tokenizer untouched",
+      "Factory action carrier unavailable before provider request",
+      "alpha/beta",
+    ].entries()) {
+      const alarm = record(owner, `intent-${index}`, prose);
+      expect(alarm.summary, prose).toBe(prose);
+    }
   });
 
   it("bounds the summary by code points and refuses an empty one", () => {
