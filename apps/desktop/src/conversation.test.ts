@@ -11,7 +11,6 @@ import {
   conversationView,
   createConversationFlow,
   focusRestoredDraft,
-  newReplyVisible,
   ownerAcknowledges,
   POLL_INTERVAL_MS,
   sendingNode,
@@ -407,7 +406,7 @@ describe("conversationView", () => {
     expect(view.connection).toBe("stale");
     expect(view.candidate?.phase).toBe("unknown");
     expect(conversationState(view)).toBe("reconnect");
-    const model = conversationModel(view, fixture, true);
+    const model = conversationModel(view, fixture);
     expect(model.state).toBe("reconnect");
     expect(model.status).toEqual({ text: fixture.copy["lost"], lang: "en" });
     expect(model.attention).toBe(true);
@@ -416,7 +415,7 @@ describe("conversationView", () => {
     expect(model.controls.sendDisabled).toBe(true);
     // Without an unreconciled candidate the ordinary connection copy still applies.
     const ordinary = drive([read(snapshot([human(3)])), readFailed]);
-    expect(conversationModel(ordinary, fixture, true).status).toEqual({
+    expect(conversationModel(ordinary, fixture).status).toEqual({
       text: fixture.copy["stale"],
       lang: "en",
     });
@@ -434,7 +433,7 @@ describe("conversationModel fixture rows", () => {
     it(`state ${row.name} takes its status, controls and focus rule from the fixture`, () => {
       const probe = matrixProbes[row.name];
       if (probe === undefined) throw new Error(`no probe for fixture row ${row.name}`);
-      const model = conversationModel(drive(probe), fixture, true);
+      const model = conversationModel(drive(probe), fixture);
       expect(model.state).toBe(row.name);
       expect(model.status).toEqual(
         row.status === null ? null : { text: fixture.copy[row.status], lang: "en" },
@@ -454,7 +453,7 @@ describe("conversationModel fixture rows", () => {
   it("every copy string the model emits is the fixture's", () => {
     const copy = new Set(Object.values(fixture.copy));
     for (const events of Object.values(PROBES)) {
-      const model = conversationModel(drive(events), fixture, true);
+      const model = conversationModel(drive(events), fixture);
       if (model.status !== null) {
         expect(copy.has(model.status.text)).toBe(true);
         expect(model.status.lang).toBe("en");
@@ -469,10 +468,10 @@ describe("conversationModel fixture rows", () => {
   });
 
   it("the heading is the fixture template around the name the read carried", () => {
-    const loaded = conversationModel(drive([read(snapshot())]), fixture, true);
+    const loaded = conversationModel(drive([read(snapshot())]), fixture);
     const [prefix] = fixture.heading.template.split("{factory_display_name}");
     expect(loaded.heading).toEqual([{ text: prefix, lang: "en" }, { text: "acme" }]);
-    const loading = conversationModel(drive([]), fixture, true);
+    const loading = conversationModel(drive([]), fixture);
     expect(loading.heading).toEqual([{ text: fixture.heading.foremanName, lang: "en" }]);
     expect(loading.state).toBe("loading history");
     expect(loading.status).toEqual({ text: fixture.copy["loading"], lang: "en" });
@@ -485,18 +484,18 @@ describe("conversationModel fixture rows", () => {
       readFailed,
       read(snapshot([human(3)]), 0),
     ]);
-    expect(conversationModel(recovered, fixture, true).status).toEqual({
+    expect(conversationModel(recovered, fixture).status).toEqual({
       text: fixture.copy["connected"],
       lang: "en",
     });
     const reread = conversationView(recovered, read(snapshot([human(3)]), 0));
-    expect(conversationModel(reread, fixture, true).status).toBeNull();
+    expect(conversationModel(reread, fixture).status).toBeNull();
     const edited = conversationView(recovered, { type: "draft-edited" });
-    expect(conversationModel(edited, fixture, true).status).toBeNull();
+    expect(conversationModel(edited, fixture).status).toBeNull();
   });
 
   it("an unknown settlement shows the fixture's lost copy and an available Retry", () => {
-    const model = conversationModel(drive(PROBES["reconnect"]!), fixture, true);
+    const model = conversationModel(drive(PROBES["reconnect"]!), fixture);
     expect(model.state).toBe("reconnect");
     expect(model.status).toEqual({ text: fixture.copy["lost"], lang: "en" });
     expect(model.attention).toBe(true);
@@ -508,7 +507,7 @@ describe("conversationModel fixture rows", () => {
     const shown = snapshot([human(3), foreman(4)]);
     const reopened = drive([read(shown), opened, read(shown)]);
     expect(conversationState(reopened)).toBe("idle");
-    const model = conversationModel(reopened, fixture, true);
+    const model = conversationModel(reopened, fixture);
     expect(model.status).toBeNull();
     expect(model.controls.sendDisabled).toBe(false);
     expect(model.controls.composerEditable).toBe(true);
@@ -525,7 +524,7 @@ describe("conversationModel fixture rows", () => {
     expect(conversationState(success)).toBe("success");
     const followUp = conversationView(success, edited);
     expect(conversationState(followUp)).toBe("idle");
-    const model = conversationModel(followUp, fixture, true);
+    const model = conversationModel(followUp, fixture);
     expect(model.status).toBeNull();
     expect(model.controls.sendDisabled).toBe(false);
     expect(model.controls.composerEditable).toBe(true);
@@ -538,28 +537,29 @@ describe("conversationModel history", () => {
     const replied = snapshot([human(3), foreman(4, "the reply")]);
     const before = drive([read(shown)]);
     const arrived = conversationView(before, read(replied, before.admissionGeneration));
-    expect(conversationModel(arrived, fixture, true).announcement).toEqual([
+    expect(conversationModel(arrived, fixture).announcement).toEqual([
       { key: "4", text: "the reply" },
     ]);
     const reread = conversationView(arrived, read(replied, arrived.admissionGeneration));
     expect(reread.arrived).toEqual([]);
-    expect(conversationModel(reread, fixture, true).announcement).toBeNull();
+    expect(conversationModel(reread, fixture).announcement).toBeNull();
   });
 
   it("the first read announces no restored history", () => {
     const view = drive([read(snapshot([human(3), foreman(4)]))]);
     expect(view.arrived).toEqual([]);
-    expect(conversationModel(view, fixture, true).announcement).toBeNull();
+    expect(conversationModel(view, fixture).announcement).toBeNull();
   });
 
-  it("arrival while scrolled up keeps the position and shows New reply", () => {
+  it("an arrival shows New reply whatever the scroll geometry until the owner acknowledges it", () => {
     const shown = snapshot([human(3)]);
     const replied = snapshot([human(3), foreman(4, "the reply")]);
     const view = conversationView(drive([read(shown)]), read(replied, 0));
-    expect(conversationModel(view, fixture, true).controls.newReplyVisible).toBe(false);
-    const scrolledUp = conversationModel(view, fixture, false);
-    expect(scrolledUp.controls.newReplyVisible).toBe(true);
-    expect(scrolledUp.announcement).toEqual([{ key: "4", text: "the reply" }]);
+    // Geometry is not an acknowledgement: the durable arrival keeps the affordance.
+    expect(conversationModel(view, fixture).controls.newReplyVisible).toBe(true);
+    expect(conversationModel(view, fixture).announcement).toEqual([
+      { key: "4", text: "the reply" },
+    ]);
   });
 
   it("unseen arrivals survive unchanged polls until the owner acknowledges them", () => {
@@ -570,34 +570,46 @@ describe("conversationModel history", () => {
     const replayed = conversationView(arrived, read(replied, 0));
     expect(replayed.arrived).toEqual([]);
     expect(replayed.unseen).toEqual([4]);
-    expect(conversationModel(replayed, fixture, false).controls.newReplyVisible).toBe(true);
-    // At the bottom the affordance hides, but the arrival waits for the owner's acknowledgement.
-    expect(conversationModel(replayed, fixture, true).controls.newReplyVisible).toBe(false);
+    expect(conversationModel(replayed, fixture).controls.newReplyVisible).toBe(true);
     const seen = conversationView(replayed, { type: "seen" });
     expect(seen.unseen).toEqual([]);
-    expect(conversationModel(seen, fixture, false).controls.newReplyVisible).toBe(false);
+    expect(conversationModel(seen, fixture).controls.newReplyVisible).toBe(false);
   });
 
   it("a hidden arrival survives reopen and only an owner action acknowledges it", () => {
     const shown = snapshot([human(3)]);
     const replied = snapshot([human(3), foreman(4, "the reply")]);
     const arrived = conversationView(drive([read(shown)]), read(replied, 0));
-    // A hidden panel has no layout box: its render reports the bottom without the owner.
+    // A hidden panel reports its own zero-height bottom: that render acknowledges nothing.
     expect(ownerAcknowledges("render", true, true)).toBe(false);
     expect(ownerAcknowledges("render", false, true)).toBe(false);
     expect(ownerAcknowledges("scroll", false, true)).toBe(false);
     expect(ownerAcknowledges("new-reply", false, true)).toBe(false);
     expect(ownerAcknowledges("scroll", true, false)).toBe(false);
     expect(ownerAcknowledges("scroll", true, true)).toBe(true);
-    expect(ownerAcknowledges("new-reply", true, true)).toBe(true);
-    // The reopen and its unchanged read keep the arrival and its affordance.
+    // A New reply press is the owner's acknowledgement even before its scroll settles.
+    expect(ownerAcknowledges("new-reply", true, false)).toBe(true);
+    // The reopen at the bottom and its unchanged read keep the arrival and its affordance.
     const reopened = conversationView(arrived, opened);
     const replayed = conversationView(reopened, read(replied, 0));
     expect(replayed.unseen).toEqual([4]);
-    expect(newReplyVisible(replayed, false)).toBe(true);
-    expect(newReplyVisible(replayed, true)).toBe(false);
+    expect(conversationModel(replayed, fixture).controls.newReplyVisible).toBe(true);
     // Only the explicit acknowledgement clears it.
     expect(conversationView(replayed, { type: "seen" }).unseen).toEqual([]);
+  });
+
+  it("a render at the bottom cannot consume the owner's later scroll acknowledgement", () => {
+    const shown = snapshot([human(3)]);
+    const replied = snapshot([human(3), foreman(4, "the reply")]);
+    const arrived = conversationView(drive([read(shown)]), read(replied, 0));
+    // The paint's own render at the bottom is not the owner reaching it.
+    expect(ownerAcknowledges("render", true, true)).toBe(false);
+    expect(conversationModel(arrived, fixture).controls.newReplyVisible).toBe(true);
+    // The next owner scroll to the bottom clears the arrival; no stale paint flag eats it.
+    expect(ownerAcknowledges("scroll", true, true)).toBe(true);
+    const seen = conversationView(arrived, { type: "seen" });
+    expect(seen.unseen).toEqual([]);
+    expect(conversationModel(seen, fixture).controls.newReplyVisible).toBe(false);
   });
 
   it("identical consecutive replies are announced separately by entry sequence", () => {
@@ -609,10 +621,10 @@ describe("conversationModel history", () => {
       first,
       read(snapshot([human(3), foreman(4, "same"), foreman(5, "same")]), 0),
     );
-    expect(conversationModel(first, fixture, false).announcement).toEqual([
+    expect(conversationModel(first, fixture).announcement).toEqual([
       { key: "4", text: "same" },
     ]);
-    expect(conversationModel(second, fixture, false).announcement).toEqual([
+    expect(conversationModel(second, fixture).announcement).toEqual([
       { key: "5", text: "same" },
     ]);
     expect(second.unseen).toEqual([4, 5]);
@@ -620,7 +632,7 @@ describe("conversationModel history", () => {
 
   it("a turn-failed entry renders the post-failure copy and no fabricated reply", () => {
     const view = drive([read(snapshot([human(3), turnFailed(4)]))]);
-    const model = conversationModel(view, fixture, true);
+    const model = conversationModel(view, fixture);
     expect(model.state).toBe("failure after admission");
     const failed = model.nodes.filter((node) => node.kind === "turn-failed");
     expect(failed).toEqual([{ kind: "turn-failed", key: "4", text: fixture.copy["postFailure"] }]);
@@ -629,7 +641,7 @@ describe("conversationModel history", () => {
 
   it("a human entry renders right and a foreman entry left with the name on the group", () => {
     const view = drive([read(snapshot([human(3, "one"), foreman(4, "two"), foreman(5, "three")]))]);
-    const groups = conversationModel(view, fixture, true).nodes.flatMap((node) =>
+    const groups = conversationModel(view, fixture).nodes.flatMap((node) =>
       node.kind === "group" ? [node] : [],
     );
     // One group per contiguous run: the Foreman name renders once for both of its bubbles.
@@ -651,7 +663,7 @@ describe("conversationModel history", () => {
       ),
     ]);
     const locale = { locale: "en-GB", timeZone: "UTC" };
-    const model = conversationModel(view, fixture, true, locale);
+    const model = conversationModel(view, fixture, locale);
     const kinds = model.nodes.map((node) => node.kind);
     expect(kinds.filter((kind) => kind === "date-separator")).toHaveLength(2);
     const times = model.nodes.flatMap((node) => (node.kind === "time" ? [node] : []));
@@ -676,7 +688,7 @@ describe("conversationModel history", () => {
       from: "human",
       items: [{ kind: "bubble", text: "  keep this\n" }],
     });
-    const model = conversationModel(view, fixture, true);
+    const model = conversationModel(view, fixture);
     expect(model.state).toBe("sending");
     expect(model.status).toEqual({ text: fixture.copy["sending"], lang: "en" });
     expect(model.nodes.at(-1)).toEqual({
@@ -731,7 +743,7 @@ describe("conversation flow", () => {
     await harness.flow.open();
     expect(readCalls(harness.calls)).toBe(1);
     expect(sendCalls(harness.calls)).toHaveLength(0);
-    expect(conversationModel(harness.flow.state(), fixture, true).focus).toBe("none");
+    expect(conversationModel(harness.flow.state(), fixture).focus).toBe("none");
     expect(harness.flow.state().entries).toEqual([human(3)]);
     harness.flow.dispose();
   });
@@ -779,7 +791,7 @@ describe("conversation flow", () => {
     await harness.flow.open();
     await harness.flow.send("hello", TURN);
     expect(harness.flow.state().candidate).toEqual({ turnId: TURN, text: "hello", phase: "unknown" });
-    expect(conversationModel(harness.flow.state(), fixture, true).status).toEqual({
+    expect(conversationModel(harness.flow.state(), fixture).status).toEqual({
       text: fixture.copy["lost"],
       lang: "en",
     });
@@ -839,7 +851,7 @@ describe("conversation flow", () => {
       expect(readCalls(harness.calls)).toBe(2);
       await vi.advanceTimersByTimeAsync(POLL_INTERVAL_MS);
       expect(readCalls(harness.calls)).toBe(3);
-      expect(conversationModel(harness.flow.state(), fixture, true).state).toBe("success");
+      expect(conversationModel(harness.flow.state(), fixture).state).toBe("success");
       await vi.advanceTimersByTimeAsync(POLL_INTERVAL_MS * 5);
       expect(readCalls(harness.calls)).toBe(3);
       harness.flow.dispose();
@@ -889,7 +901,7 @@ describe("conversation flow", () => {
     expect(harness.flow.state().candidate?.phase).toBe("unknown");
     holding = true;
     const retried = harness.flow.retry();
-    const reconnecting = conversationModel(harness.flow.state(), fixture, true);
+    const reconnecting = conversationModel(harness.flow.state(), fixture);
     expect(harness.flow.state().connection).toBe("reconnecting");
     expect(reconnecting.state).toBe("reconnect");
     expect(reconnecting.status).toEqual({ text: fixture.copy["reconnecting"], lang: "en" });
@@ -905,7 +917,7 @@ describe("conversation flow", () => {
         view.connection === "ready" && view.reconnected && view.candidate?.phase === "unknown",
     );
     expect(recovered).toBeDefined();
-    const recoveredModel = conversationModel(recovered!, fixture, true);
+    const recoveredModel = conversationModel(recovered!, fixture);
     expect(recoveredModel.state).toBe("reconnect");
     expect(recoveredModel.status).toEqual({ text: fixture.copy["lost"], lang: "en" });
     expect(recoveredModel.attention).toBe(true);
@@ -927,7 +939,7 @@ describe("conversation flow", () => {
     await harness.flow.retry();
     expect(harness.flow.state().connection).toBe("stale");
     expect(harness.flow.state().candidate?.phase).toBe("unknown");
-    const model = conversationModel(harness.flow.state(), fixture, true);
+    const model = conversationModel(harness.flow.state(), fixture);
     expect(model.state).toBe("reconnect");
     expect(model.status).toEqual({ text: fixture.copy["lost"], lang: "en" });
     expect(model.attention).toBe(true);

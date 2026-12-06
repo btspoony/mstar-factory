@@ -266,8 +266,6 @@ function conversationNode(node: HistoryNode): Node {
 
 let conversationState: ConversationModel | null = null;
 let conversationPaint = "";
-/** A paint's own pin raises a scroll event; only the owner's scroll may acknowledge arrivals. */
-let paintScrolled = false;
 /** The arrival keys already announced; a repaint must not announce them again. */
 let announcedReply: string | null = null;
 /** The turn whose restored draft already took focus, so later repaints leave focus alone. */
@@ -282,20 +280,14 @@ function atBottom(): boolean {
   return conversationHistory.scrollHeight - conversationHistory.scrollTop - conversationHistory.clientHeight <= 4;
 }
 
-function pinToBottom(): void {
-  paintScrolled = true;
-  conversationHistory.scrollTop = conversationHistory.scrollHeight;
-}
-
 function paintNewReply(): void {
   // The affordance follows the durable unseen list; a hidden panel has no bottom to report.
   conversationNewReply.hidden =
-    conversationPanel.hidden || !newReplyVisible(conversationFlow.state(), atBottom());
+    conversationPanel.hidden || !newReplyVisible(conversationFlow.state());
 }
 
 function renderConversation(view: ConversationView): void {
-  const stick = !conversationPanel.hidden && atBottom();
-  const model = conversationModel(view, conversationFixture, stick);
+  const model = conversationModel(view, conversationFixture);
   conversationState = model;
   const paint = JSON.stringify(model);
   if (paint === conversationPaint) {
@@ -341,7 +333,6 @@ function renderConversation(view: ConversationView): void {
     announcedReply = key;
   }
   paintNewReply();
-  if (stick) pinToBottom();
 }
 
 const conversationFlow = createConversationFlow({
@@ -404,8 +395,8 @@ conversationRetry.addEventListener("click", () => {
 });
 
 conversationNewReply.addEventListener("click", () => {
-  pinToBottom();
-  // Activation is the owner reaching the reply in the open panel.
+  // The press itself acknowledges the arrivals; this scroll is the owner's own move.
+  conversationHistory.scrollTop = conversationHistory.scrollHeight;
   if (ownerAcknowledges("new-reply", !conversationPanel.hidden, atBottom())) {
     conversationFlow.seen();
   }
@@ -419,11 +410,6 @@ conversationNewReply.addEventListener("click", () => {
 });
 
 conversationHistory.addEventListener("scroll", () => {
-  if (paintScrolled) {
-    // The paint's own pin is not the owner reaching the bottom.
-    paintScrolled = false;
-    return;
-  }
   if (ownerAcknowledges("scroll", !conversationPanel.hidden, atBottom())) {
     conversationFlow.seen();
   }

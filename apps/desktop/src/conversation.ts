@@ -371,7 +371,6 @@ function historyNodes(
 export function conversationModel(
   view: ConversationView,
   fixture: ConversationFixture,
-  atBottom: boolean,
   locale?: { readonly locale?: string; readonly timeZone?: string },
 ): ConversationModel {
   const state = conversationState(view);
@@ -414,7 +413,7 @@ export function conversationModel(
       retryVisible: retry !== "hidden",
       retryDisabled: retry === "disabled",
       composerEditable: ready?.composer === "editable",
-      newReplyVisible: newReplyVisible(view, atBottom),
+      newReplyVisible: newReplyVisible(view),
     },
     focus: ready?.focus ?? "none",
     historyBusy: ready?.history === "loading",
@@ -423,9 +422,9 @@ export function conversationModel(
   };
 }
 
-/** The New reply affordance: durable unseen arrivals, shown only away from the bottom. */
-export function newReplyVisible(view: ConversationView, atBottom: boolean): boolean {
-  return view.unseen.length > 0 && !atBottom;
+/** The New reply affordance follows durable unseen arrivals; render and geometry never hide it. */
+export function newReplyVisible(view: ConversationView): boolean {
+  return view.unseen.length > 0;
 }
 
 /** Only the owner's scroll to the bottom or New reply press in the open panel marks arrivals seen. */
@@ -434,7 +433,7 @@ export function ownerAcknowledges(
   panelOpen: boolean,
   atBottom: boolean,
 ): boolean {
-  return source !== "render" && panelOpen && atBottom;
+  return panelOpen && (source === "new-reply" || (source === "scroll" && atBottom));
 }
 
 /** A restored draft takes focus only in the open panel; a late settlement never reaches a closed one. */
