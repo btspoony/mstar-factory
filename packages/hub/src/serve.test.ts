@@ -20,6 +20,7 @@ import {
   appendArchiveEntry,
   cellId,
   factoryId,
+  MAX_ALARM_READ_LIMIT,
   openFactoryNotepad,
   openLeaseDb,
   recordAlarm,
@@ -88,6 +89,25 @@ async function boundPort(server: Server): Promise<number> {
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   const address = server.address();
   return typeof address === "object" && address !== null ? address.port : 0;
+}
+
+/** One authenticated Hub request: the caller asserts on the status and the raw projection. */
+async function callHub(
+  hub: RunningHub,
+  method: "GET" | "POST",
+  path: string,
+  body?: unknown,
+): Promise<{ status: number; body: Record<string, unknown> }> {
+  const response = await fetch(`http://127.0.0.1:${hub.port}${path}`, {
+    method,
+    headers: {
+      connection: "close",
+      authorization: `Bearer ${hub.token}`,
+      ...(body === undefined ? {} : { "content-type": "application/json" }),
+    },
+    ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+  });
+  return { status: response.status, body: (await response.json()) as Record<string, unknown> };
 }
 
 describe("hub startListener", () => {
@@ -1732,21 +1752,9 @@ describe("hub episode wiring", () => {
       0,
       trackingSeams({ runtime: handedOver, createSignin: () => stubSignin() }),
     );
-    const call = async (method: "GET" | "POST", path: string, body?: unknown) => {
-      const response = await fetch(`http://127.0.0.1:${hub.port}${path}`, {
-        method,
-        headers: {
-          connection: "close",
-          authorization: `Bearer ${hub.token}`,
-          ...(body === undefined ? {} : { "content-type": "application/json" }),
-        },
-        ...(body === undefined ? {} : { body: JSON.stringify(body) }),
-      });
-      return { status: response.status, body: (await response.json()) as Record<string, unknown> };
-    };
     let notepad: FactoryNotepadOwner | undefined;
     try {
-      const created = await call("POST", "/factories", { name: "alarm factory" });
+      const created = await callHub(hub, "POST", "/factories", { name: "alarm factory" });
       expect(created.status).toBe(201);
       const id = factoryId(created.body["id"] as string);
       const context = resolveFactoryRuntimeContext({ stateDir: state, factoryId: id });
@@ -1756,23 +1764,25 @@ describe("hub episode wiring", () => {
       const recorded = recordAlarm(notepad.db, {
         factoryId: id,
         source: { code: "HUMAN_ACTION_REQUIRED", intentId: "intent-1" },
-        summary: `escalation for /Users/alice/private/notes.md ${secret}`,
+        summary: `escalation for /Users/alice/private notes.txt and private/notes.txt with password=short ${secret}`,
       });
       if (!recorded.ok) throw new Error(recorded.error.message);
       const alarm = recorded.value.alarm;
 
-      const read = await call("GET", `/factories/${id}/alarms`);
+      const read = await callHub(hub, "GET", `/factories/${id}/alarms`);
       expect(read.status).toBe(200);
+      expect(read.body["next"]).toBeNull();
       const alarms = read.body["alarms"] as readonly Record<string, unknown>[];
       expect(alarms.map((entry) => entry["alarmId"])).toEqual([alarm.alarmId]);
       expect(alarms[0]?.["factoryId"]).toBe(id);
-      expect(JSON.stringify(alarms)).not.toContain(secret);
-      expect(JSON.stringify(alarms)).not.toContain("alice");
+      for (const leaked of [secret, "alice", "notes.txt", "password=short", "short"]) {
+        expect(JSON.stringify(alarms)).not.toContain(leaked);
+      }
 
-      const first = await call("POST", `/factories/${id}/alarms/${alarm.alarmId}/acknowledge`, {
+      const first = await callHub(hub, "POST", `/factories/${id}/alarms/${alarm.alarmId}/acknowledge`, {
         actor: "operator-a",
       });
-      const second = await call("POST", `/factories/${id}/alarms/${alarm.alarmId}/acknowledge`, {
+      const second = await callHub(hub, "POST", `/factories/${id}/alarms/${alarm.alarmId}/acknowledge`, {
         actor: "operator-b",
       });
       expect(first.status).toBe(200);
@@ -1785,15 +1795,76 @@ describe("hub episode wiring", () => {
       );
 
       // Another factory reads its own notepad only, and cannot acknowledge this alarm through it.
-      const other = await call("POST", "/factories", { name: "other factory" });
+      const other = await callHub(hub, "POST", "/factories", { name: "other factory" });
       const otherId = other.body["id"] as string;
-      const otherRead = await call("GET", `/factories/${otherId}/alarms`);
+      const otherRead = await callHub(hub, "GET", `/factories/${otherId}/alarms`);
       expect(otherRead.status).toBe(200);
       expect(otherRead.body["alarms"]).toEqual([]);
-      const crossAck = await call("POST", `/factories/${otherId}/alarms/${alarm.alarmId}/acknowledge`, {
+      const crossAck = await callHub(hub, "POST", `/factories/${otherId}/alarms/${alarm.alarmId}/acknowledge`, {
         actor: "operator-a",
       });
       expect(crossAck.status).toBe(404);
+    } finally {
+      await stop(hub.server, hub.db);
+      notepad?.close();
+    }
+  }, 30_000);
+
+  it("pages past the read bound and acknowledges the last alarm over HTTP", async () => {
+    const handedOver = await managedRuntime();
+    const state = stateDir();
+    vi.spyOn(console, "log").mockImplementation(() => undefined);
+    const hub = await startListener(
+      { dir: state },
+      0,
+      trackingSeams({ runtime: handedOver, createSignin: () => stubSignin() }),
+    );
+    let notepad: FactoryNotepadOwner | undefined;
+    try {
+      const created = await callHub(hub, "POST", "/factories", { name: "paged alarm factory" });
+      expect(created.status).toBe(201);
+      const id = factoryId(created.body["id"] as string);
+      const context = resolveFactoryRuntimeContext({ stateDir: state, factoryId: id });
+      if (!context.ok) throw new Error(context.error.message);
+      notepad = openFactoryNotepad(context.value);
+      const ids: string[] = [];
+      for (let index = 0; index < MAX_ALARM_READ_LIMIT + 1; index += 1) {
+        const recorded = recordAlarm(notepad.db, {
+          factoryId: id,
+          source: { code: "PENDING_TOOL_CALL", intentId: `intent-${index}` },
+          summary: `pending escalation ${index}`,
+        });
+        if (!recorded.ok) throw new Error(recorded.error.message);
+        ids.push(recorded.value.alarm.alarmId);
+      }
+
+      const first = await callHub(hub, "GET", `/factories/${id}/alarms?limit=${MAX_ALARM_READ_LIMIT}`);
+      expect(first.status).toBe(200);
+      const firstPage = first.body["alarms"] as readonly Record<string, unknown>[];
+      expect(firstPage).toHaveLength(MAX_ALARM_READ_LIMIT);
+      const next = first.body["next"] as { readonly createdAt: string; readonly alarmId: string } | null;
+      expect(next).not.toBeNull();
+      if (next === null) return;
+
+      const second = await callHub(
+        hub,
+        "GET",
+        `/factories/${id}/alarms?afterCreatedAt=${encodeURIComponent(next.createdAt)}&afterAlarmId=${encodeURIComponent(next.alarmId)}`,
+      );
+      expect(second.status).toBe(200);
+      expect(second.body["next"]).toBeNull();
+      const secondPage = second.body["alarms"] as readonly Record<string, unknown>[];
+      expect(secondPage).toHaveLength(1);
+      const beyond = secondPage[0]?.["alarmId"] as string;
+      expect(ids).toContain(beyond);
+      expect(firstPage.map((entry) => entry["alarmId"])).not.toContain(beyond);
+
+      // The row the first page could never reach is still acknowledgeable by its id.
+      const acknowledged = await callHub(hub, "POST", `/factories/${id}/alarms/${beyond}/acknowledge`, {
+        actor: "operator-a",
+      });
+      expect(acknowledged.status).toBe(200);
+      expect((acknowledged.body["alarm"] as Record<string, unknown>)["state"]).toBe("acknowledged");
     } finally {
       await stop(hub.server, hub.db);
       notepad?.close();

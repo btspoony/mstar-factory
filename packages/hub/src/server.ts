@@ -10,6 +10,7 @@ import {
   listArchiveEntries,
   MAX_ALARM_READ_LIMIT,
   ok,
+  type AlarmPage,
   type AlarmProjection,
   type Cell,
   type DomainError,
@@ -83,8 +84,8 @@ export interface HubDeps {
 export interface AlarmAccess {
   list(
     factoryId: FactoryId,
-    options?: { readonly limit?: number },
-  ): Result<readonly AlarmProjection[]>;
+    options?: { readonly limit?: number; readonly after?: { readonly createdAt: string; readonly alarmId: string } },
+  ): Result<AlarmPage>;
   acknowledge(
     factoryId: FactoryId,
     input: { readonly alarmId: string; readonly actor: string },
@@ -655,14 +656,34 @@ async function handle(
     }
     const alarms = deps.alarms;
     if (alarms === undefined) return reject(res, 503, "ALARMS_UNAVAILABLE", "no factory alarm carrier");
-    const limit = alarmLimit(new URL(req.url ?? "/", "http://127.0.0.1").searchParams.get("limit"));
+    const query = new URL(req.url ?? "/", "http://127.0.0.1").searchParams;
+    const limit = alarmLimit(query.get("limit"));
     if (limit.kind === "invalid") {
       return reject(res, 400, "BAD_REQUEST", `limit must be an integer between 1 and ${MAX_ALARM_READ_LIMIT}`);
     }
-    const listed =
-      limit.kind === "explicit" ? alarms.list(factory.id, { limit: limit.limit }) : alarms.list(factory.id);
+    // Both halves of the keyset cursor travel together; a lone or empty half names no page.
+    const afterCreatedAt = query.get("afterCreatedAt");
+    const afterAlarmId = query.get("afterAlarmId");
+    if (
+      (afterCreatedAt === null) !== (afterAlarmId === null) ||
+      afterCreatedAt === "" ||
+      afterAlarmId === ""
+    ) {
+      return reject(
+        res,
+        400,
+        "BAD_REQUEST",
+        "afterCreatedAt and afterAlarmId must be provided together and be non-empty",
+      );
+    }
+    const listed = alarms.list(factory.id, {
+      ...(limit.kind === "explicit" ? { limit: limit.limit } : {}),
+      ...(afterCreatedAt === null || afterAlarmId === null
+        ? {}
+        : { after: { createdAt: afterCreatedAt, alarmId: afterAlarmId } }),
+    });
     if (!listed.ok) return fail(res, listed.error);
-    json(res, 200, { alarms: listed.value });
+    json(res, 200, { alarms: listed.value.alarms, next: listed.value.next });
     return;
   }
 

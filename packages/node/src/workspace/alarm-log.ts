@@ -36,6 +36,18 @@ export type AlarmSource =
   | { readonly code: "PENDING_TOOL_CALL"; readonly intentId: string }
   | { readonly code: "CARRIER_UNAVAILABLE"; readonly attemptId: string };
 
+/** The last row of a page; the next read continues strictly after it. */
+export interface AlarmCursor {
+  readonly createdAt: string;
+  readonly alarmId: string;
+}
+
+/** One bounded page plus the cursor for the next, so every row stays discoverable. */
+export interface AlarmPage {
+  readonly alarms: readonly AlarmProjection[];
+  readonly next: AlarmCursor | null;
+}
+
 export const MAX_ALARM_SUMMARY_CODE_POINTS = 500;
 export const MAX_ACKNOWLEDGED_BY_CODE_POINTS = 128;
 export const DEFAULT_ALARM_READ_LIMIT = 50;
@@ -95,19 +107,25 @@ const COLUMNS =
 /** Credential shapes that must never persist in an alarm summary or actor. */
 const CREDENTIAL_SHAPES: readonly RegExp[] = [
   /sk-[A-Za-z0-9_-]{16,}/g,
-  /Bearer\s+\S{16,}/g,
+  /Bearer\s+\S+/g,
   /-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----/g,
   /(?<![A-Za-z0-9_-])[A-Za-z0-9_-]{43}(?![A-Za-z0-9_-])/g,
-  /\b(?:api[_-]?key|token|secret|password)\b\s*["']?\s*[:=]\s*["']?[^\s{[][^\s"']{7,}/gi,
 ];
 
-/** Filesystem paths and provider URLs never cross the alarm boundary. */
-const LOCATION_SHAPES: readonly RegExp[] = [
-  /\bhttps?:\/\/[^\s"'<>]+/g,
-  /[A-Za-z]:\\[^\s"'<>|]+/g,
-  /(?:^|[\s"'(=:])\/(?!\/)[^\s"'<>|]+/g,
-  /(?:^|[\s"'(=:])(?:[A-Za-z0-9_.-]+\/){2,}[A-Za-z0-9_.-]+/g,
-];
+/** `password=short` is a secret too: value length does not make a credential safe. */
+const SECRET_PAIR =
+  /(\b(?:api[_-]?key|access[_-]?key|client[_-]?secret|token|secret|password|passwd|pwd)\b\s*["']?\s*[:=]\s*["']?)([^\s"']+)/gi;
+
+const URL_SHAPE = /\bhttps?:\/\/[^\s"'<>]+/g;
+
+/**
+ * An absolute or drive-letter path, plus the whitespace-separated fragments that continue it
+ * (`/Users/alice/private notes.txt` is one path whose directory name contains a space).
+ */
+const ABSOLUTE_PATH = /(^|[\s"'(=:])((?:\/(?!\/)|[A-Za-z]:\\|\.{1,2}[\\/])\S*)((?:[ \t]+\S*[./\\]\S+)*)/g;
+
+/** A token that may be a relative path: one or more separators between path-like segments. */
+const RELATIVE_PATH = /(^|[\s"'(=:])(\S*[\\/]\S*)/g;
 
 // A control character in an opaque id or a summary is untrusted input, not a regex mistake.
 // oxlint-disable-next-line no-control-regex -- the boundary rejects exactly these code points
@@ -117,8 +135,19 @@ const CONTROL_CHARS = /[\u0000-\u001F\u007F]/;
 function redactAlarmText(text: string): string {
   // oxlint-disable-next-line no-control-regex -- a persisted summary is one printable line
   let result = text.replace(/[\u0000-\u001F\u007F]/g, " ");
+  result = result.replace(URL_SHAPE, "[redacted]");
+  result = result.replace(ABSOLUTE_PATH, "$1[redacted]");
+  result = result.replace(RELATIVE_PATH, (match, lead: string, token: string) => {
+    if (token.includes("://")) return match;
+    const segments = token.split(/[\\/]/);
+    const segmentsOk = segments.every((segment) => /^[A-Za-z0-9_.-]+$/.test(segment));
+    const separators = segments.length - 1;
+    const looksLikeFile = /\.[A-Za-z0-9]{1,8}[.,;:!?)\]]*$/.test(token);
+    // `and/or` stays prose; a path-like token, a dotted file, or an unusual segment never does.
+    return separators >= 2 || looksLikeFile || !segmentsOk ? `${lead}[redacted]` : match;
+  });
   for (const shape of CREDENTIAL_SHAPES) result = result.replace(shape, "[redacted]");
-  for (const shape of LOCATION_SHAPES) result = result.replace(shape, "[redacted]");
+  result = result.replace(SECRET_PAIR, "$1[redacted]");
   return result.replace(/\s+/g, " ").trim();
 }
 
@@ -286,24 +315,44 @@ export function recordAlarm(
   }
 }
 
-/** A bounded, `(createdAt, alarmId)`-stable read of one factory's alarms. */
+/**
+ * A bounded, `(createdAt, alarmId)`-stable page of one factory's alarms. `next` is the keyset cursor
+ * for the following page (or null at the end), so a read can cross the page bound without skipping
+ * a row; acknowledgement is by alarm id and never depends on the page position.
+ */
 export function listAlarms(
   db: FactoryNotepadDb,
   factoryId: FactoryId,
-  options: { readonly limit?: number } = {},
-): readonly AlarmProjection[] {
+  options: { readonly limit?: number; readonly after?: AlarmCursor } = {},
+): AlarmPage {
   const requested =
     options.limit === undefined || !Number.isFinite(options.limit)
       ? DEFAULT_ALARM_READ_LIMIT
       : Math.trunc(options.limit);
   const limit = Math.min(Math.max(1, requested), MAX_ALARM_READ_LIMIT);
-  const rows = db.connection
-    .prepare(
-      `SELECT ${COLUMNS} FROM factory_alarm_log
-       WHERE factory_id = ? ORDER BY created_at, alarm_id LIMIT ?`,
-    )
-    .all(factoryId, limit) as unknown as AlarmRow[];
-  return rows.map(toProjection);
+  const after = options.after;
+  const rows = (
+    after === undefined
+      ? db.connection
+          .prepare(
+            `SELECT ${COLUMNS} FROM factory_alarm_log
+             WHERE factory_id = ? ORDER BY created_at, alarm_id LIMIT ?`,
+          )
+          .all(factoryId, limit + 1)
+      : db.connection
+          .prepare(
+            `SELECT ${COLUMNS} FROM factory_alarm_log
+             WHERE factory_id = ? AND (created_at > ? OR (created_at = ? AND alarm_id > ?))
+             ORDER BY created_at, alarm_id LIMIT ?`,
+          )
+          .all(factoryId, after.createdAt, after.createdAt, after.alarmId, limit + 1)
+  ) as unknown as AlarmRow[];
+  const alarms = rows.slice(0, limit).map(toProjection);
+  const last = alarms[alarms.length - 1];
+  return {
+    alarms,
+    next: rows.length > limit && last !== undefined ? { createdAt: last.createdAt, alarmId: last.alarmId } : null,
+  };
 }
 
 /**

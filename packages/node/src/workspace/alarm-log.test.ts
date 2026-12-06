@@ -167,7 +167,7 @@ describe("recordAlarm", () => {
 
     record(owner, "intent-1");
 
-    expect(listAlarms(owner.db, owner.factoryId)).toHaveLength(1);
+    expect(listAlarms(owner.db, owner.factoryId).alarms).toHaveLength(1);
     expect(errors).not.toHaveBeenCalled();
     expect(logs).not.toHaveBeenCalled();
   });
@@ -208,30 +208,43 @@ describe("recordAlarm", () => {
     expect(conflict.error.code).toBe("ALARM_IDENTITY_CONFLICT");
     expect(conflict.error.details["alarmId"]).toBe(original.alarmId);
     const listed = listAlarms(owner.db, owner.factoryId);
-    expect(listed.map((alarm) => alarm.summary)).toEqual(["First summary"]);
+    expect(listed.alarms.map((alarm) => alarm.summary)).toEqual(["First summary"]);
     expect(rowCount(owner)).toBe(1);
   });
 
-  it("redacts credentials, paths, and provider URLs before persistence", () => {
+  it("redacts short credentials, spaced paths, and single-slash relative paths before persistence", () => {
     const owner = open(newDir("mstar-alarm-"));
     const secret = `sk-${"a".repeat(20)}`;
-    const path = "/Users/alice/private/escalation-notes.md";
+    const spacedPath = "/Users/alice/private notes.txt";
+    const relativePath = "private/notes.txt";
     const url = "https://api.provider.example/v1/chat";
+    const summary = `carrier failed for ${spacedPath} and ${relativePath} with password=short and ${secret} at ${url}`;
 
-    const alarm = record(owner, "intent-1", `carrier failed for ${path} using ${secret} at ${url}`);
+    const alarm = record(owner, "intent-1", summary);
     const stored = owner.db.connection
       .prepare("SELECT summary FROM factory_alarm_log")
       .get() as unknown as { readonly summary: string };
-    const exposed = JSON.stringify(listAlarms(owner.db, owner.factoryId));
+    const exposed = JSON.stringify(listAlarms(owner.db, owner.factoryId).alarms);
 
-    expect(alarm.summary).not.toContain(secret);
-    expect(alarm.summary).not.toContain(path);
-    expect(alarm.summary).not.toContain(url);
+    for (const text of [alarm.summary, stored.summary, exposed]) {
+      expect(text).not.toContain("sk-");
+      expect(text).not.toContain("alice");
+      expect(text).not.toContain("private");
+      expect(text).not.toContain("notes.txt");
+      expect(text).not.toContain("password=short");
+      expect(text).not.toContain("short");
+      expect(text).not.toContain("provider.example");
+    }
     expect(alarm.summary).toContain("[redacted]");
     expect(stored.summary).toBe(alarm.summary);
-    expect(exposed).not.toContain("sk-");
-    expect(exposed).not.toContain("alice");
-    expect(exposed).not.toContain("provider.example");
+  });
+
+  it("keeps prose that is not a credential or a path", () => {
+    const owner = open(newDir("mstar-alarm-"));
+
+    const alarm = record(owner, "intent-1", "ready/not ready and/or tokenizer untouched");
+
+    expect(alarm.summary).toBe("ready/not ready and/or tokenizer untouched");
   });
 
   it("bounds the summary by code points and refuses an empty one", () => {
@@ -275,7 +288,7 @@ describe("recordAlarm", () => {
 
     const reopened = open(state);
 
-    expect(listAlarms(reopened.db, reopened.factoryId).map((row) => row.alarmId)).toEqual([alarm.alarmId]);
+    expect(listAlarms(reopened.db, reopened.factoryId).alarms.map((row) => row.alarmId)).toEqual([alarm.alarmId]);
   });
 });
 
@@ -284,7 +297,7 @@ describe("listAlarms", () => {
     const owner = open(newDir("mstar-alarm-"));
     for (const intentId of ["intent-3", "intent-1", "intent-2"]) record(owner, intentId, `summary ${intentId}`);
 
-    const all = listAlarms(owner.db, owner.factoryId);
+    const all = listAlarms(owner.db, owner.factoryId).alarms;
     const sorted = [...all].sort((left, right) =>
       left.createdAt === right.createdAt
         ? left.alarmId < right.alarmId
@@ -299,17 +312,64 @@ describe("listAlarms", () => {
 
     expect(all).toHaveLength(3);
     expect(all).toEqual(sorted);
-    expect(listAlarms(owner.db, owner.factoryId, { limit: 2 })).toEqual(all.slice(0, 2));
-    expect(listAlarms(owner.db, owner.factoryId, { limit: 0 })).toEqual(all.slice(0, 1));
-    expect(listAlarms(owner.db, owner.factoryId, { limit: MAX_ALARM_READ_LIMIT + 10 })).toEqual(all);
+    expect(listAlarms(owner.db, owner.factoryId, { limit: 2 }).alarms).toEqual(all.slice(0, 2));
+    expect(listAlarms(owner.db, owner.factoryId, { limit: 0 }).alarms).toEqual(all.slice(0, 1));
+    expect(listAlarms(owner.db, owner.factoryId, { limit: MAX_ALARM_READ_LIMIT + 10 }).alarms).toEqual(all);
     // Another factory's identity on this handle sees nothing, so a route cannot widen its scope.
-    expect(listAlarms(owner.db, factoryId("factory-b"))).toEqual([]);
+    expect(listAlarms(owner.db, factoryId("factory-b")).alarms).toEqual([]);
   });
 
   it("reads an empty list when the notepad has no alarm rows", () => {
     const owner = open(newDir("mstar-alarm-"));
 
-    expect(listAlarms(owner.db, owner.factoryId)).toEqual([]);
+    expect(listAlarms(owner.db, owner.factoryId).alarms).toEqual([]);
+    expect(listAlarms(owner.db, owner.factoryId).next).toBeNull();
+  });
+
+  it("traverses past the read bound with a keyset cursor and acknowledges the last alarm", () => {
+    const owner = open(newDir("mstar-alarm-"));
+    const recorded: AlarmProjection[] = [];
+    for (let index = 0; index < MAX_ALARM_READ_LIMIT + 5; index += 1) {
+      recorded.push(record(owner, `intent-${index}`, `summary ${index}`));
+    }
+    const expected = [...recorded]
+      .sort((left, right) =>
+        left.createdAt === right.createdAt
+          ? left.alarmId < right.alarmId
+            ? -1
+            : left.alarmId > right.alarmId
+              ? 1
+              : 0
+          : left.createdAt < right.createdAt
+            ? -1
+            : 1,
+      )
+      .map((alarm) => alarm.alarmId);
+
+    const first = listAlarms(owner.db, owner.factoryId, { limit: MAX_ALARM_READ_LIMIT });
+    expect(first.alarms).toHaveLength(MAX_ALARM_READ_LIMIT);
+    expect(first.next).not.toBeNull();
+    const second = listAlarms(owner.db, owner.factoryId, {
+      limit: MAX_ALARM_READ_LIMIT,
+      ...(first.next === null ? {} : { after: first.next }),
+    });
+    expect(second.alarms).toHaveLength(5);
+    expect(second.next).toBeNull();
+
+    // The traversal is complete, ordered, and gap-free across the page bound.
+    expect([...first.alarms, ...second.alarms].map((alarm) => alarm.alarmId)).toEqual(expected);
+    const last = second.alarms[second.alarms.length - 1];
+    expect(last?.alarmId).toBe(expected[expected.length - 1]);
+
+    // The row beyond the old bound is discoverable and acknowledgeable by its durable id.
+    const acknowledged = acknowledgeAlarm(owner.db, {
+      factoryId: owner.factoryId,
+      alarmId: last?.alarmId ?? "",
+      actor: "operator-a",
+    });
+    expect(acknowledged.ok).toBe(true);
+    if (!acknowledged.ok) return;
+    expect(acknowledged.value.state).toBe("acknowledged");
   });
 });
 
@@ -385,7 +445,7 @@ describe("acknowledgeAlarm", () => {
     if (!unknown.ok) expect(unknown.error.code).toBe("NOT_FOUND");
     expect(crossFactory.ok).toBe(false);
     if (!crossFactory.ok) expect(crossFactory.error.code).toBe("NOT_FOUND");
-    expect(listAlarms(alpha.db, alpha.factoryId)[0]?.state).toBe("open");
+    expect(listAlarms(alpha.db, alpha.factoryId).alarms[0]?.state).toBe("open");
   });
 
   it("refuses an invalid actor and stores no credential-shaped identity", () => {
@@ -453,7 +513,7 @@ owner.close();
       expect(outcomes).toEqual(["duplicate", "recorded"]);
 
       const reopened = open(state);
-      expect(listAlarms(reopened.db, reopened.factoryId)).toHaveLength(1);
+      expect(listAlarms(reopened.db, reopened.factoryId).alarms).toHaveLength(1);
     },
     20_000,
   );
