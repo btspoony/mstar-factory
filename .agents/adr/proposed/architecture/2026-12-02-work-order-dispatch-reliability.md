@@ -1,6 +1,6 @@
 # ADR: Work-order dispatch reliability — the intent log as transactional outbox, dispatch attempts fenced by id
 
-Status: proposed — decided; accepted Task 2 report/review (head `a5cfae9`) delivers the generic factory-owned `notepad.sqlite` intent primitive, not the dispatch outbox: `dispatch_attempt`, the atomic attempt-plus-intents mint and replay remain unbuilt, and the fencing half remains Phase 1 with Fresh-Context Relay
+Status: proposed — decided; the generic factory-owned `notepad.sqlite` intent primitive is delivered, but the dispatch outbox is not: `dispatch_attempt`, the atomic attempt-plus-intents mint and replay remain unbuilt, and the fencing half remains Phase 1 with Fresh-Context Relay
 Date: 2026-12-02
 Depends on: proposed/architecture/2026-12-01-foreman-tool-carrier.md (A-7), proposed/architecture/2026-12-01-hc-session-isolation-model.md (A-8), proposed/architecture/2026-12-01-factory-sleep-semantics.md (A-18)
 Constrains: proposed/architecture/2026-12-01-task-leader-git-write-and-commit-ownership.md (A-13), proposed/process/2026-12-01-inspector-position-in-pipeline.md (A-17), proposed/architecture/2026-12-02-cell-session-continuity.md
@@ -19,7 +19,7 @@ Deterministic state comes only from a protocol message or a process exit code: w
 
 ## Proposal
 
-**Foundation delivered; dispatch outbox deferred.** The accepted Task 2 implementation provides `factory_intent_log` persistence, idempotent `recordIntent`, deterministic pending listing and terminal transitions in the factory-owned `notepad.sqlite` (`packages/node/src/workspace/intent-log.ts:45-85,110-179,222-227`; accepted `task-2-report.md` / `task-2-review.md`, head `a5cfae9`). It defines no `dispatch_attempt`, no `cell_provision_and_dispatch` transaction and no replay loop; the outbox and fence below remain proposed work.
+**Foundation delivered; dispatch outbox deferred.** The implementation provides `factory_intent_log` persistence, idempotent `recordIntent`, deterministic pending listing and terminal transitions in the factory-owned `notepad.sqlite` (`packages/node/src/workspace/intent-log.ts:45-85,110-179,222-227`). It defines no `dispatch_attempt`, no `cell_provision_and_dispatch` transaction and no replay loop; the outbox and fence below remain proposed work.
 
 **The intent log is the transactional outbox for cell dispatch.** `cell_provision_and_dispatch` commits, in one `notepad.sqlite` transaction, the state change the dispatch causes — the order's `OrderLifecycleStatus`, the new `cell_lineage` entry with `outcome: "active"`, the `active_cells` entry — and the dispatch itself: the `dispatch_attempt` row with its `dispatch_id`, and the two intent rows that attempt owns, one `create_worktree` and one `spawn_hc_session`, both `pending`, each with its own `idempotency_key`. Side effects run only after that commit. A background replay loop, part of the reflex arc the PRD already runs without a model, scans for `pending` dispatch intents and executes them, and runs once at every factory start before the reconciliation pass of A-18's wake level L2.
 
