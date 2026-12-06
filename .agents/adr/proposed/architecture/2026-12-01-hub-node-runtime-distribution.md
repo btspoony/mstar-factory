@@ -1,6 +1,6 @@
 # ADR: Hub and node runtime distribution form
 
-Status: proposed — the runtime is decided; no node process exists yet, so promotion waits on the first end-to-end Hub + node run on Node 24 that demonstrates the criteria below
+Status: proposed — the runtime is decided and the Hub half is built on it: `hub serve` opens `hub-state.sqlite` with `node:sqlite` behind one repository module and serves both WebSocket endpoints through `ws`; no node process exists yet, so promotion waits on the first end-to-end Hub + node run on Node 24 that demonstrates the remaining criteria below
 Date: 2026-12-01
 
 ## Problem

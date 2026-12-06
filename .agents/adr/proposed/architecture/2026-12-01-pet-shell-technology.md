@@ -1,6 +1,6 @@
 # ADR: Tauri 2 is the shell for the pet and the console, accepting the `macOSPrivateApi` transparency dependency
 
-Status: proposed — awaiting implementation; the Phase 0 pet spike builds on it and its RSS measurement is the first acceptance item
+Status: proposed — the Tauri 2 shell is built as one window whose Rust side reads the Hub token and carries the bearer; the pet window itself — always-on-top, transparency under `macOSPrivateApi`, the global hotkey, click-through, the hidden Dock icon — is not built, so the Phase 0 pet spike and its small-window RSS measurement remain the first acceptance item
 Date: 2026-12-01
 
 ## Problem

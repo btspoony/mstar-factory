@@ -1,6 +1,6 @@
 # ADR: Pipeline modeling: a three-value enum plus orthogonal switches
 
-Status: proposed — awaiting implementation; the charter schema is fixed now so the Phase 0 `quick-fix` charter already carries the switch fields and `spec-refactor` never becomes an enum member
+Status: proposed — the charter type is built: a three-value `pipeline` enum, the orthogonal switches with their `false` defaults, the `spec-refactor` preset that parsing refuses as a `pipeline` value, the inert `mindcore_review` field and a deterministic validator that refuses quick-fix with a required prototype; not built are the charter builder that expands the `spec-refactor` name, any schema-version field, and the validator's place on the landing path — a landed cell's charter file is still the text the caller supplied, so no exit code decides acceptance yet
 Date: 2026-12-01
 Depends on: proposed/architecture/2026-12-01-factory-mindcore-delivery-form.md (what `mindcore_review` can read, and when)
 
