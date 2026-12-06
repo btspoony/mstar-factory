@@ -293,10 +293,15 @@
     },
     {
       "config": {
+        "defaultPreset": "factory-workspace-write",
         "presets": {
           "danger-full-access": {
             "approval": "never",
             "sandbox": "danger-full-access"
+          },
+          "factory-workspace-write": {
+            "approval": "never",
+            "sandbox": "workspace-write"
           },
           "read-only": {
             "approval": "ask",

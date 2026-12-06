@@ -54,6 +54,26 @@
   config:
     policy: never
 
+# The shipped table restated whole: `--patch` replaces a row's `config`, so the three defaults would
+# vanish from the selector. `factory-workspace-write` is the explicit stage-2 start (I-000254): no
+# approval prompt, writes confined to the workspace.
+- id: permission
+  config:
+    presets:
+      read-only:
+        approval: ask
+        sandbox: read-only
+      workspace-write:
+        approval: ask
+        sandbox: workspace-write
+      danger-full-access:
+        approval: never
+        sandbox: danger-full-access
+      factory-workspace-write:
+        approval: never
+        sandbox: workspace-write
+    defaultPreset: factory-workspace-write
+
 - id: jobs
   disabled: true
 
