@@ -165,11 +165,11 @@ describe("foreman timeline projection", () => {
     });
   });
 
-  it("carries an explicit null alarm for the no-alarm copy", async () => {
+  it("carries an explicit null alarm for the no-alarm copy without a lookup", async () => {
     const db = await newDb();
     append(db, "outcome", OUTCOME_CARRIER_UNAVAILABLE_NO_ALARM);
 
-    const projected = projectTimeline(listArchiveEntries(db, FACTORY), () => null);
+    const projected = projectTimeline(listArchiveEntries(db, FACTORY));
 
     expect(projected).toEqual({
       ok: true,
@@ -190,6 +190,27 @@ describe("foreman timeline projection", () => {
         },
       ],
     });
+  });
+
+  it("distinguishes an unreadable alarm from a successful absence", async () => {
+    const db = await newDb();
+    append(db, "outcome", OUTCOME_CARRIER_UNAVAILABLE);
+    const entries = listArchiveEntries(db, FACTORY);
+
+    expect(projectTimeline(entries)).toEqual({
+      ok: false,
+      reason: "carrier-outcome-unavailable",
+      sequence: 1,
+    });
+    expect(projectTimeline(entries, () => undefined)).toEqual({
+      ok: false,
+      reason: "carrier-outcome-unavailable",
+      sequence: 1,
+    });
+
+    const absent = projectTimeline(entries, () => null);
+
+    expect(absent.ok && absent.records[0]?.carrierOutcome?.alarm).toBeNull();
   });
 
   it("carries sequence and occurred_at unchanged", async () => {

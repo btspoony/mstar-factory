@@ -38,6 +38,7 @@ import {
   createForemanEpisodeService,
   EVENT_TEXT,
   OUTCOME_CARRIER_UNAVAILABLE,
+  OUTCOME_CARRIER_UNAVAILABLE_NO_ALARM,
   OUTCOME_SEALED,
   type ForemanEpisodeService,
   type WakeInput,
@@ -2353,6 +2354,71 @@ describe("hub foreman timeline route", () => {
     });
     const withoutBearer = await send(base, "GET", "/foreman/timeline", undefined, { token: null });
     expect(withoutBearer.status).toBe(401);
+  });
+
+  it("refuses a retained alarm-claiming outcome when its lookup cannot be read", async () => {
+    const access: AlarmAccess = {
+      list: () => ok({ alarms: [], next: null }),
+      acknowledge: () => err("NOT_FOUND", "not used", {}),
+      findCarrier: () => err("FACTORY_NOTEPAD_OPEN_FAILED", "the notepad could not be opened", {}),
+    };
+    const { base, deps } = await startHub(0, undefined, { alarms: access });
+    const factory = await createFactory(base);
+    append(deps.db, factory, "outcome", OUTCOME_CARRIER_UNAVAILABLE);
+
+    const read = await send(base, "GET", "/foreman/timeline");
+
+    expect(read.status).toBe(503);
+    expect(anErrorBody(read.body)).toEqual({
+      code: "TIMELINE_UNAVAILABLE",
+      details: { sequence: 1, reason: "carrier-outcome-unavailable" },
+    });
+    expect(JSON.stringify(read.body)).not.toContain('"alarm":null');
+  });
+
+  it("projects a successful absence but refuses an absent lookup for the same retained row", async () => {
+    const absent: AlarmAccess = {
+      list: () => ok({ alarms: [], next: null }),
+      acknowledge: () => err("NOT_FOUND", "not used", {}),
+      findCarrier: () => ok(null),
+    };
+    const withLookup = await startHub(0, undefined, { alarms: absent });
+    const lookupFactory = await createFactory(withLookup.base);
+    append(withLookup.deps.db, lookupFactory, "outcome", OUTCOME_CARRIER_UNAVAILABLE);
+
+    const projected = await send(withLookup.base, "GET", "/foreman/timeline");
+
+    expect(projected.status).toBe(200);
+    expect(record(projected.body)).toMatchObject({
+      records: [{ carrierOutcome: { alarm: null, message: OUTCOME_CARRIER_UNAVAILABLE } }],
+    });
+
+    // The same retained row on a listener that has no alarm lookup is unknown, never null.
+    const withoutLookup = await startHub();
+    const bareFactory = await createFactory(withoutLookup.base);
+    append(withoutLookup.deps.db, bareFactory, "outcome", OUTCOME_CARRIER_UNAVAILABLE);
+
+    const refused = await send(withoutLookup.base, "GET", "/foreman/timeline");
+
+    expect(refused.status).toBe(503);
+    expect(anErrorBody(refused.body)).toEqual({
+      code: "TIMELINE_UNAVAILABLE",
+      details: { sequence: 1, reason: "carrier-outcome-unavailable" },
+    });
+    expect(JSON.stringify(refused.body)).not.toContain('"alarm":null');
+  });
+
+  it("projects the no-alarm copy as explicit null without any lookup", async () => {
+    const { base, deps } = await startHub();
+    const factory = await createFactory(base);
+    append(deps.db, factory, "outcome", OUTCOME_CARRIER_UNAVAILABLE_NO_ALARM);
+
+    const read = await send(base, "GET", "/foreman/timeline");
+
+    expect(read.status).toBe(200);
+    expect(record(read.body)).toMatchObject({
+      records: [{ carrierOutcome: { alarm: null, message: OUTCOME_CARRIER_UNAVAILABLE_NO_ALARM } }],
+    });
   });
 
   it("answers 503 TIMELINE_UNAVAILABLE over a malformed store, without the row text", async () => {

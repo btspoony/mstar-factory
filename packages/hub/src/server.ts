@@ -509,19 +509,25 @@ async function handle(
     }
     const alarms = deps.alarms;
     const findCarrier = alarms?.findCarrier;
-    // The outcome row's attempt is the alarm occurrence key; without a lookup the row stays prose.
+    // The outcome row's attempt is the alarm occurrence key. A read failure is unknown, not absent.
     const alarmFor =
       alarms === undefined || findCarrier === undefined
         ? undefined
-        : (attemptId: string): AlarmProjection | null => {
+        : (attemptId: string): AlarmProjection | null | undefined => {
             const found = findCarrier.call(alarms, factory.id, attemptId);
-            return found.ok ? found.value : null;
+            return found.ok ? found.value : undefined;
           };
     const projected = projectTimeline(listArchiveEntries(deps.db, factory.id), alarmFor);
     if (!projected.ok) {
-      return reject(res, 503, "TIMELINE_UNAVAILABLE", "the foreman timeline could not be projected", {
-        sequence: projected.sequence,
-      });
+      return reject(
+        res,
+        503,
+        "TIMELINE_UNAVAILABLE",
+        "the foreman timeline could not be projected",
+        projected.reason === "carrier-outcome-unavailable"
+          ? { sequence: projected.sequence, reason: projected.reason }
+          : { sequence: projected.sequence },
+      );
     }
     json(res, 200, { factoryName: redact(factory.name), records: projected.records });
     return;

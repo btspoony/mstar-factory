@@ -25,18 +25,28 @@ export interface TimelineSnapshot {
 
 export type TimelineProjection =
   | { readonly ok: true; readonly records: readonly TimelineRecord[] }
-  | { readonly ok: false; readonly reason: "malformed-store"; readonly sequence: number };
+  | { readonly ok: false; readonly reason: "malformed-store"; readonly sequence: number }
+  | { readonly ok: false; readonly reason: "carrier-outcome-unavailable"; readonly sequence: number };
+
+/**
+ * Resolves the attempt's durable alarm. `null` is a successful read that found no alarm; `undefined`
+ * means the fact could not be established. A missing lookup is the same unknown state.
+ */
+export type CarrierAlarmLookup = (attemptId: string) => AlarmProjection | null | undefined;
 
 /** Maps one factory's Archive rows, in ascending `sequence`, to timeline records; never rewrites a row. */
 export function projectTimeline(
   entries: readonly ArchiveEntry[],
-  alarmFor?: (attemptId: string) => AlarmProjection | null,
+  alarmFor?: CarrierAlarmLookup,
 ): TimelineProjection {
   const records: TimelineRecord[] = [];
   for (const entry of entries) {
     const summary = isInstant(entry.occurredAt) ? summarize(entry) : undefined;
     if (summary === undefined) return { ok: false, reason: "malformed-store", sequence: entry.sequence };
     const carrierOutcome = carrierOutcomeOf(entry, alarmFor);
+    if (carrierOutcome === "unavailable") {
+      return { ok: false, reason: "carrier-outcome-unavailable", sequence: entry.sequence };
+    }
     records.push({
       sequence: entry.sequence,
       occurred_at: entry.occurredAt,
@@ -51,24 +61,34 @@ export function projectTimeline(
 /**
  * The closed post-claim, pre-provider result the outcome row records. The row's attempt is the
  * alarm's occurrence key, so the operator sees exactly which durable alarm belongs to it, or null.
+ * The no-alarm copy is its own confirmed absence; an alarm-claiming row needs a live lookup, and an
+ * unreadable lookup is reported as unavailable rather than turned into a false absent.
  */
 function carrierOutcomeOf(
   entry: ArchiveEntry,
-  alarmFor: ((attemptId: string) => AlarmProjection | null) | undefined,
-): CarrierUnavailableOutcome | undefined {
-  if (
-    alarmFor === undefined ||
-    entry.kind !== "outcome" ||
-    (entry.text !== OUTCOME_CARRIER_UNAVAILABLE && entry.text !== OUTCOME_CARRIER_UNAVAILABLE_NO_ALARM)
-  ) {
-    return undefined;
+  alarmFor: CarrierAlarmLookup | undefined,
+): CarrierUnavailableOutcome | "unavailable" | undefined {
+  if (entry.kind !== "outcome") return undefined;
+  if (entry.text === OUTCOME_CARRIER_UNAVAILABLE_NO_ALARM) {
+    return {
+      outcome: "aborted",
+      reason: "carrier-unavailable",
+      actionTaken: false,
+      providerRequested: false,
+      alarm: null,
+      message: entry.text,
+    };
   }
+  if (entry.text !== OUTCOME_CARRIER_UNAVAILABLE) return undefined;
+  if (alarmFor === undefined) return "unavailable";
+  const alarm = alarmFor(`${entry.wakeId}:${entry.attempt}`);
+  if (alarm === undefined) return "unavailable";
   return {
     outcome: "aborted",
     reason: "carrier-unavailable",
     actionTaken: false,
     providerRequested: false,
-    alarm: alarmFor(`${entry.wakeId}:${entry.attempt}`),
+    alarm,
     message: entry.text,
   };
 }
