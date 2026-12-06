@@ -104,51 +104,37 @@ ON factory_alarm_log(factory_id, created_at, alarm_id);
 const COLUMNS =
   "alarm_id, factory_id, alarm_type, code, occurrence_id, intent_id, source_digest, state, summary, created_at, acknowledged_at, acknowledged_by";
 
-/** Credential shapes that must never persist in an alarm summary or actor. */
-const CREDENTIAL_SHAPES: readonly RegExp[] = [
-  /sk-[A-Za-z0-9_-]{16,}/g,
-  /Bearer\s+\S+/g,
-  /-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----/g,
-  /(?<![A-Za-z0-9_-])[A-Za-z0-9_-]{43}(?![A-Za-z0-9_-])/g,
-];
-
-/** `password=short` is a secret too: value length does not make a credential safe. */
-const SECRET_PAIR =
-  /(\b(?:api[_-]?key|access[_-]?key|client[_-]?secret|token|secret|password|passwd|pwd)\b\s*["']?\s*[:=]\s*["']?)([^\s"']+)/gi;
-
-const URL_SHAPE = /\bhttps?:\/\/[^\s"'<>]+/g;
-
 /**
- * An absolute or drive-letter path, plus the whitespace-separated fragments that continue it
- * (`/Users/alice/private notes.txt` is one path whose directory name contains a space).
+ * One marker of sensitive detail: a credential key/value, a token shape, a private key, or any
+ * slash/backslash/tilde path token (absolute, drive-letter, relative, or extensionless). Any match
+ * withholds the whole free-text field, so no fragment of a path or secret can survive.
  */
-const ABSOLUTE_PATH = /(^|[\s"'(=:])((?:\/(?!\/)|[A-Za-z]:\\|\.{1,2}[\\/])\S*)((?:[ \t]+\S*[./\\]\S+)*)/g;
-
-/** A token that may be a relative path: one or more separators between path-like segments. */
-const RELATIVE_PATH = /(^|[\s"'(=:])(\S*[\\/]\S*)/g;
+const SENSITIVE_MARKERS: readonly RegExp[] = [
+  /\b(?:api[_-]?key|access[_-]?key|client[_-]?secret|token|secret|password|passwd|pwd)\b\s*["']?\s*[:=]/i,
+  /\bBearer\s+\S/,
+  /sk-[A-Za-z0-9_-]{16,}/,
+  /(?<![A-Za-z0-9_-])[A-Za-z0-9_-]{43}(?![A-Za-z0-9_-])/,
+  /-----BEGIN [A-Z ]*PRIVATE KEY-----/,
+  /[/\\]/,
+  /(?:^|[\s"'(=:])~/,
+];
 
 // A control character in an opaque id or a summary is untrusted input, not a regex mistake.
 // oxlint-disable-next-line no-control-regex -- the boundary rejects exactly these code points
 const CONTROL_CHARS = /[\u0000-\u001F\u007F]/;
 
-/** One-line, shape-redacted text: the alarm boundary for every free-text field it persists. */
-function redactAlarmText(text: string): string {
+/** The fixed replacements: a withheld field says nothing about the original text. */
+const SUMMARY_WITHHELD = "[summary withheld: sensitive detail]";
+const ACTOR_WITHHELD = "[withheld: sensitive detail]";
+
+/**
+ * Fail closed: one ASCII line, and one sensitive marker replaces the entire text. Ordinary prose
+ * without a marker passes unchanged, so the operator copy stays readable when it is safe.
+ */
+function redactAlarmText(text: string, withheld: string): string {
   // oxlint-disable-next-line no-control-regex -- a persisted summary is one printable line
-  let result = text.replace(/[\u0000-\u001F\u007F]/g, " ");
-  result = result.replace(URL_SHAPE, "[redacted]");
-  result = result.replace(ABSOLUTE_PATH, "$1[redacted]");
-  result = result.replace(RELATIVE_PATH, (match, lead: string, token: string) => {
-    if (token.includes("://")) return match;
-    const segments = token.split(/[\\/]/);
-    const segmentsOk = segments.every((segment) => /^[A-Za-z0-9_.-]+$/.test(segment));
-    const separators = segments.length - 1;
-    const looksLikeFile = /\.[A-Za-z0-9]{1,8}[.,;:!?)\]]*$/.test(token);
-    // `and/or` stays prose; a path-like token, a dotted file, or an unusual segment never does.
-    return separators >= 2 || looksLikeFile || !segmentsOk ? `${lead}[redacted]` : match;
-  });
-  for (const shape of CREDENTIAL_SHAPES) result = result.replace(shape, "[redacted]");
-  result = result.replace(SECRET_PAIR, "$1[redacted]");
-  return result.replace(/\s+/g, " ").trim();
+  const line = text.replace(/[\u0000-\u001F\u007F]/g, " ").replace(/\s+/g, " ").trim();
+  return SENSITIVE_MARKERS.some((marker) => marker.test(line)) ? withheld : line;
 }
 
 function digestOf(fields: readonly (string | null)[]): string {
@@ -168,11 +154,8 @@ function opaqueId(value: unknown, field: string): Result<string> {
   return ok(value);
 }
 
-function boundedText(value: unknown, field: string, max: number): Result<string> {
-  if (typeof value !== "string") {
-    return err("ALARM_INVALID", `${field} must be a string`, { field });
-  }
-  const redacted = redactAlarmText(value);
+function boundedText(text: string, field: string, max: number, withheld: string): Result<string> {
+  const redacted = redactAlarmText(text, withheld);
   const length = [...redacted].length;
   if (length === 0 || length > max) {
     return err("ALARM_INVALID", `${field} must be 1-${max} code points after redaction`, { field });
@@ -257,11 +240,24 @@ export function recordAlarm(
   if (!factoryId.ok) return factoryId;
   const source = sourceIdentity(input.source);
   if (!source.ok) return source;
-  const summary = boundedText(input.summary, "summary", MAX_ALARM_SUMMARY_CODE_POINTS);
+  if (typeof input.summary !== "string") {
+    return err("ALARM_INVALID", "summary must be a string", { field: "summary" });
+  }
+  const summary = boundedText(input.summary, "summary", MAX_ALARM_SUMMARY_CODE_POINTS, SUMMARY_WITHHELD);
   if (!summary.ok) return summary;
 
   const { code, occurrenceId, intentId } = source.value;
-  const digest = digestOf(["ESCALATE_ALARM", code, occurrenceId, intentId, summary.value]);
+  // The original is hashed, never stored, so a different sensitive summary under one key conflicts
+  // even though both persist the same withheld text.
+  const rawSummaryHash = createHash("sha256").update(input.summary, "utf8").digest("hex");
+  const digest = digestOf([
+    "ESCALATE_ALARM",
+    code,
+    occurrenceId,
+    intentId,
+    rawSummaryHash,
+    summary.value,
+  ]);
 
   db.connection.exec("BEGIN IMMEDIATE");
   try {
@@ -371,7 +367,10 @@ export function acknowledgeAlarm(
   if (!factoryId.ok) return factoryId;
   const alarmId = opaqueId(input.alarmId, "alarmId");
   if (!alarmId.ok) return alarmId;
-  const actor = boundedText(input.actor, "actor", MAX_ACKNOWLEDGED_BY_CODE_POINTS);
+  if (typeof input.actor !== "string") {
+    return err("ALARM_INVALID", "actor must be a string", { field: "actor" });
+  }
+  const actor = boundedText(input.actor, "actor", MAX_ACKNOWLEDGED_BY_CODE_POINTS, ACTOR_WITHHELD);
   if (!actor.ok) return actor;
 
   db.connection.exec("BEGIN IMMEDIATE");

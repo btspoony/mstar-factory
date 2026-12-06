@@ -212,39 +212,68 @@ describe("recordAlarm", () => {
     expect(rowCount(owner)).toBe(1);
   });
 
-  it("redacts short credentials, spaced paths, and single-slash relative paths before persistence", () => {
+  it("conflicts on two different sensitive summaries under the same key", () => {
     const owner = open(newDir("mstar-alarm-"));
-    const secret = `sk-${"a".repeat(20)}`;
-    const spacedPath = "/Users/alice/private notes.txt";
-    const relativePath = "private/notes.txt";
-    const url = "https://api.provider.example/v1/chat";
-    const summary = `carrier failed for ${spacedPath} and ${relativePath} with password=short and ${secret} at ${url}`;
+    const original = record(owner, "intent-1", "password=first-secret");
+    const duplicate = record(owner, "intent-1", "password=first-secret");
+    const conflict = recordAlarm(owner.db, {
+      factoryId: owner.factoryId,
+      source: { code: "HUMAN_ACTION_REQUIRED", intentId: "intent-1" },
+      summary: "password=second-secret",
+    });
 
-    const alarm = record(owner, "intent-1", summary);
-    const stored = owner.db.connection
-      .prepare("SELECT summary FROM factory_alarm_log")
-      .get() as unknown as { readonly summary: string };
-    const exposed = JSON.stringify(listAlarms(owner.db, owner.factoryId).alarms);
-
-    for (const text of [alarm.summary, stored.summary, exposed]) {
-      expect(text).not.toContain("sk-");
-      expect(text).not.toContain("alice");
-      expect(text).not.toContain("private");
-      expect(text).not.toContain("notes.txt");
-      expect(text).not.toContain("password=short");
-      expect(text).not.toContain("short");
-      expect(text).not.toContain("provider.example");
-    }
-    expect(alarm.summary).toContain("[redacted]");
-    expect(stored.summary).toBe(alarm.summary);
+    expect(original.summary).toBe("[summary withheld: sensitive detail]");
+    expect(duplicate.alarmId).toBe(original.alarmId);
+    expect(conflict.ok).toBe(false);
+    if (conflict.ok) return;
+    expect(conflict.error.code).toBe("ALARM_IDENTITY_CONFLICT");
+    // Both originals are gone from storage; only the withheld text and the row remain.
+    const listed = listAlarms(owner.db, owner.factoryId).alarms;
+    expect(listed).toHaveLength(1);
+    expect(listed[0]?.summary).toBe("[summary withheld: sensitive detail]");
+    expect(JSON.stringify(listed)).not.toContain("first-secret");
+    expect(JSON.stringify(listed)).not.toContain("second-secret");
+    expect(rowCount(owner)).toBe(1);
   });
 
-  it("keeps prose that is not a credential or a path", () => {
+  it("withholds the whole summary when any sensitive form appears, before SQL and node reads", () => {
     const owner = open(newDir("mstar-alarm-"));
+    const cases = [
+      "/Users/alice/private financial report.txt",
+      "private/notes",
+      "carrier failed for /Users/alice/private notes.txt",
+      "password=short",
+      `sk-${"a".repeat(20)}`,
+      `Bearer ${"b".repeat(12)}`,
+      "https://api.provider.example/v1/chat",
+      "~/.ssh/alarm-key",
+      "C:\\Users\\alice\\private notes.txt",
+    ];
 
-    const alarm = record(owner, "intent-1", "ready/not ready and/or tokenizer untouched");
+    for (const [index, summary] of cases.entries()) {
+      const alarm = record(owner, `intent-${index}`, summary);
+      const stored = owner.db.connection
+        .prepare("SELECT summary FROM factory_alarm_log WHERE alarm_id = ?")
+        .get(alarm.alarmId) as unknown as { readonly summary: string };
+      const exposed = JSON.stringify(
+        listAlarms(owner.db, owner.factoryId, { limit: MAX_ALARM_READ_LIMIT }).alarms,
+      );
 
-    expect(alarm.summary).toBe("ready/not ready and/or tokenizer untouched");
+      expect(alarm.summary).toBe("[summary withheld: sensitive detail]");
+      expect(stored.summary).toBe(alarm.summary);
+      for (const fragment of ["alice", "private", "notes", "financial", "short", "sk-", "provider", "ssh"]) {
+        expect(exposed).not.toContain(fragment);
+      }
+    }
+  });
+
+  it("keeps ordinary prose unchanged when no marker matches", () => {
+    const owner = open(newDir("mstar-alarm-"));
+    const prose = "Factory action carrier unavailable before provider request";
+
+    const alarm = record(owner, "intent-1", prose);
+
+    expect(alarm.summary).toBe(prose);
   });
 
   it("bounds the summary by code points and refuses an empty one", () => {
@@ -470,7 +499,7 @@ describe("acknowledgeAlarm", () => {
     if (!empty.ok) expect(empty.error.code).toBe("ALARM_INVALID");
     expect(tooLong.ok).toBe(false);
     if (!tooLong.ok) expect(tooLong.error.code).toBe("ALARM_INVALID");
-    expect(redacted.value.acknowledgedBy).toBe("operator [redacted]");
+    expect(redacted.value.acknowledgedBy).toBe("[withheld: sensitive detail]");
     expect(JSON.stringify(redacted.value)).not.toContain(secret);
   });
 });
