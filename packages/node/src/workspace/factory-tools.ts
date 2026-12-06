@@ -268,16 +268,23 @@ function settlePendingEscalation(
     }
     if (!probe.ok) return { kind: "unconfirmed" };
 
+    // The probe is work: sample fresh time before interpreting its result, sleeping, or budgeting
+    // the takeover lock. A result observed after the deadline is unconfirmed, never a duplicate.
+    const fresh = clock.now();
+    if (fresh >= deadline) return { kind: "unconfirmed" };
+
     const { intent, claimExpiresAt } = probe.value;
     if (intent.state === "rolled_back") return { kind: "refused" };
     if (intent.state === "committed") {
       const alarm = readAlarm(db, factoryId, intentId);
+      // A duplicate may not be read from an alarm found after the caller's deadline.
+      if (clock.now() >= deadline) return { kind: "unconfirmed" };
       return alarm === null ? { kind: "unconfirmed" } : { kind: "duplicate", alarm };
     }
 
-    if (claimExpiresAt !== null && claimExpiresAt > now) {
+    if (claimExpiresAt !== null && claimExpiresAt > fresh) {
       // A live owner holds the claim; wait read-only, never past this caller's deadline.
-      clock.sleep(Math.min(SETTLE_POLL_MS, deadline - now));
+      clock.sleep(Math.min(SETTLE_POLL_MS, deadline - fresh));
       continue;
     }
 
@@ -285,7 +292,7 @@ function settlePendingEscalation(
     // budget, and the transaction re-checks the deadline under the lock before writing anything.
     let recovered: Result<RecoveryMarkerOutcome>;
     try {
-      recovered = withBusyTimeout(db, deadline - now, () =>
+      recovered = withBusyTimeout(db, deadline - fresh, () =>
         recordRecoveryMarker(db, { factoryId, intentId, deadlineMs: deadline }),
       );
     } catch {
@@ -310,8 +317,11 @@ function existingIntent(
   clock: EscalationClock,
   deadline: number,
 ): EscalationResult {
+  // A redelivery is settled only while its duplicate deadline is open; a later read is a failure.
+  if (clock.now() >= deadline) return failed(factoryId, requestId, intent.intentId);
   if (intent.state === "committed") {
     const alarm = readAlarm(db, factoryId, intent.intentId);
+    if (clock.now() >= deadline) return failed(factoryId, requestId, intent.intentId);
     return alarm === null
       ? failed(factoryId, requestId, intent.intentId)
       : envelope(
@@ -381,18 +391,26 @@ function execute(
     return existingIntent(db, factoryId, input.requestId, existing, clock, duplicateDeadline);
   }
   // The first same-key insert is a contended writer too, so its lock wait is charged to the same
-  // duplicate budget: a caller that misses the read must not start another full busy timeout.
+  // duplicate budget: a caller that misses the read must not start another full busy timeout. An
+  // already-spent budget refuses before the lock, and the insert re-checks the deadline under it.
+  const remaining = duplicateDeadline - clock.now();
+  if (remaining <= 0) return failed(factoryId, input.requestId, null);
   const recorded = recordIntent(db, {
     cellId: null,
     intentType: "tool_call",
     resourceRef,
     idempotencyKey,
-    busyTimeoutMs: duplicateDeadline - clock.now(),
+    busyTimeoutMs: remaining,
+    deadline: { at: duplicateDeadline, now: clock.now },
   });
   if (!recorded.ok) {
-    return recorded.error.code === "INTENT_IDEMPOTENCY_CONFLICT"
-      ? refused(factoryId, input.requestId, "INTENT_IDEMPOTENCY_CONFLICT", COPY.conflict(input.requestId))
-      : refused(factoryId, input.requestId, null, COPY.refused);
+    if (recorded.error.code === "INTENT_IDEMPOTENCY_CONFLICT") {
+      return refused(factoryId, input.requestId, "INTENT_IDEMPOTENCY_CONFLICT", COPY.conflict(input.requestId));
+    }
+    if (recorded.error.code === "DEADLINE_EXPIRED") {
+      return failed(factoryId, input.requestId, null);
+    }
+    return refused(factoryId, input.requestId, null, COPY.refused);
   }
   if (recorded.value.outcome === "duplicate") {
     return existingIntent(

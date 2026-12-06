@@ -652,10 +652,10 @@ describe("claim lease timing", () => {
     const blocker = new DatabaseSync(owner.db.path);
     blocker.exec("BEGIN IMMEDIATE");
     const started = Date.now();
-    // Each read advances 4.8 s, so the takeover sees ~200 ms of budget left when it must wait.
+    // Each read advances 1.6 s, so the takeover sees ~200 ms of budget left when it must wait.
     let virtual = 0;
     const clock: EscalationClock = {
-      now: () => (virtual += 4_800),
+      now: () => (virtual += 1_600),
       sleep: () => {
         throw new Error("an orphaned claim must be taken over or failed, never polled");
       },
@@ -718,6 +718,179 @@ describe("claim lease timing", () => {
     expect(alarms(owner)).toEqual([]);
   });
 
+  it("fails a pending settlement whose probe read crosses the deadline", () => {
+    const owner = open();
+    const recorded = recordIntent(owner.db, {
+      cellId: null,
+      intentType: "tool_call",
+      resourceRef: "escalate_to_human:BLOCKED",
+      idempotencyKey: "escalate_to_human:req-probe-expiry",
+    });
+    if (!recorded.ok || recorded.value.outcome !== "recorded") {
+      throw new Error("the winner's pending intent was not recorded");
+    }
+    const start = Date.now();
+    let reads = 0;
+    const clock: EscalationClock = {
+      // Deadline, redelivery entry, settle pre-read, then the post-probe sample crosses it.
+      now: () => {
+        reads += 1;
+        return reads === 4 ? start + 5_000 : start;
+      },
+      sleep: () => {
+        throw new Error("a settlement observed after the deadline must not poll");
+      },
+    };
+    const duplicate = escalateToHuman(
+      owner,
+      { requestId: "req-probe-expiry", reasonCode: "BLOCKED" },
+      clock,
+    );
+
+    expect(reads).toBe(4);
+    expect(duplicate.status).toBe("failed");
+    expect(duplicate.intentId).toBe(recorded.value.intent.intentId);
+    expect(duplicate.alarm).toBeNull();
+    expect(intentStates(owner)).toEqual(["pending"]);
+    expect(alarms(owner)).toEqual([]);
+  });
+
+  it("fails a committed redelivery read after the deadline", () => {
+    const owner = open();
+    const recorded = recordIntent(owner.db, {
+      cellId: null,
+      intentType: "tool_call",
+      resourceRef: "escalate_to_human:BLOCKED",
+      idempotencyKey: "escalate_to_human:req-late-direct",
+    });
+    if (!recorded.ok || recorded.value.outcome !== "recorded") {
+      throw new Error("the winner's intent was not recorded");
+    }
+    if (!markIntentCommitted(owner.db, recorded.value.intent.intentId, recorded.value.claimToken).ok) {
+      throw new Error("the winner's intent was not committed");
+    }
+    let samples = 0;
+    const clock: EscalationClock = {
+      // The deadline sample is on time; the redelivery entry sample lands past it.
+      now: () => (samples++ === 0 ? Date.now() : Date.now() + 5_001),
+      sleep: () => {
+        throw new Error("a committed redelivery must not poll");
+      },
+    };
+    const duplicate = escalateToHuman(
+      owner,
+      { requestId: "req-late-direct", reasonCode: "BLOCKED" },
+      clock,
+    );
+
+    expect(duplicate.status).toBe("failed");
+    expect(duplicate.code).toBeNull();
+    expect(duplicate.intentId).toBe(recorded.value.intent.intentId);
+    expect(duplicate.alarm).toBeNull();
+    expect(intentStates(owner)).toEqual(["committed"]);
+    expect(alarms(owner)).toEqual([]);
+  });
+
+  it("fails a first-read miss that meets a committed rival under the lock at expiry", () => {
+    const owner = open();
+    const start = Date.now();
+    let reads = 0;
+    const clock: EscalationClock = {
+      // The rival commits between the first read and the lock; the under-lock sample is at expiry.
+      now: () => {
+        reads += 1;
+        if (reads === 2) {
+          const rival = recordIntent(owner.db, {
+            cellId: null,
+            intentType: "tool_call",
+            resourceRef: "escalate_to_human:BLOCKED",
+            idempotencyKey: "escalate_to_human:req-rival-at-expiry",
+          });
+          if (!rival.ok || rival.value.outcome !== "recorded") {
+            throw new Error("the rival's intent was not recorded");
+          }
+          if (!markIntentCommitted(owner.db, rival.value.intent.intentId, rival.value.claimToken).ok) {
+            throw new Error("the rival's intent was not committed");
+          }
+          return start;
+        }
+        return reads === 3 ? start + 5_000 : start;
+      },
+      sleep: () => {
+        throw new Error("a first-read miss must not poll");
+      },
+    };
+    const duplicate = escalateToHuman(
+      owner,
+      { requestId: "req-rival-at-expiry", reasonCode: "BLOCKED" },
+      clock,
+    );
+
+    expect(reads).toBe(3);
+    expect(duplicate.status).toBe("failed");
+    expect(duplicate.code).toBeNull();
+    expect(duplicate.alarm).toBeNull();
+    // The committed rival is reported as a failure, not a late duplicate, and is left untouched.
+    expect(intentStates(owner)).toEqual(["committed"]);
+    expect(rowCount(owner, "factory_intent_log")).toBe(1);
+    expect(alarms(owner)).toEqual([]);
+  });
+
+  it("refuses an expired first-read miss before inserting a claim", () => {
+    const owner = open();
+    const start = Date.now();
+    let reads = 0;
+    const clock: EscalationClock = {
+      // Both pre-lock samples are on time; the fresh under-lock sample has spent the budget.
+      now: () => {
+        reads += 1;
+        return reads === 3 ? start + 5_000 : start;
+      },
+      sleep: () => {
+        throw new Error("a first-read miss must not poll");
+      },
+    };
+    const duplicate = escalateToHuman(
+      owner,
+      { requestId: "req-expired-first-miss", reasonCode: "BLOCKED" },
+      clock,
+    );
+
+    expect(reads).toBe(3);
+    expect(duplicate.status).toBe("failed");
+    expect(duplicate.code).toBeNull();
+    expect(duplicate.alarm).toBeNull();
+    expect(rowCount(owner, "factory_intent_log")).toBe(0);
+    expect(alarms(owner)).toEqual([]);
+  });
+
+  it("refuses a first-read miss whose budget is spent before the lock", () => {
+    const owner = open();
+    const start = Date.now();
+    let reads = 0;
+    const clock: EscalationClock = {
+      // The first read itself spends the budget; no writer attempt may follow on a zero remainder.
+      now: () => {
+        reads += 1;
+        return reads === 2 ? start + 5_000 : start;
+      },
+      sleep: () => {
+        throw new Error("a first-read miss must not poll");
+      },
+    };
+    const duplicate = escalateToHuman(
+      owner,
+      { requestId: "req-spent-before-lock", reasonCode: "BLOCKED" },
+      clock,
+    );
+
+    expect(reads).toBe(2);
+    expect(duplicate.status).toBe("failed");
+    expect(duplicate.code).toBeNull();
+    expect(rowCount(owner, "factory_intent_log")).toBe(0);
+    expect(alarms(owner)).toEqual([]);
+  });
+
   it("caps its last poll at the deadline and fails a settlement observed after it", () => {
     const owner = open();
     const recorded = recordIntent(owner.db, {
@@ -744,9 +917,10 @@ describe("claim lease timing", () => {
     const slept: number[] = [];
     let committed = false;
     const clock: EscalationClock = {
-      // The duplicate's budget read is followed by 4 990 ms of work before it settles.
+      // Deadline, redelivery entry, settle pre-read, then the post-probe sample leaves 10 ms.
       now: () => {
-        if (reads++ === 1) time = start + 4_990;
+        reads += 1;
+        if (reads === 4) time = start + 4_990;
         return time;
       },
       sleep: (ms) => {

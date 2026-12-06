@@ -201,6 +201,11 @@ export function recordIntent(
     readonly idempotencyKey: string;
     /** Caps this insertion's writer-lock wait; omitted means the configured per-write timeout. */
     readonly busyTimeoutMs?: number;
+    /**
+     * Absolute duplicate deadline, re-read under the writer lock: a caller whose wait consumed the
+     * remaining budget rolls back instead of inserting, claiming, or returning a late duplicate.
+     */
+    readonly deadline?: { readonly at: number; readonly now: () => number };
   },
 ): Result<RecordedIntent> {
   if (input.cellId === null && input.intentType !== "tool_call") {
@@ -212,6 +217,14 @@ export function recordIntent(
   const write = (): Result<RecordedIntent> => {
     db.connection.exec("BEGIN IMMEDIATE");
     try {
+      // Fresh time under the lock: the acquisition may itself have spent the caller's budget.
+      if (input.deadline !== undefined && input.deadline.now() >= input.deadline.at) {
+        db.connection.exec("ROLLBACK");
+        return err(
+          "DEADLINE_EXPIRED",
+          "The duplicate deadline passed before the intent could be recorded",
+        );
+      }
       const existing = findByKey(db, input.idempotencyKey);
       if (existing !== undefined) {
         db.connection.exec("COMMIT");
