@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs";
 
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 import type { ConversationEntry, ConversationSnapshot } from "@mstar-factory/hub";
 
@@ -9,8 +9,11 @@ import {
   conversationModel,
   conversationState,
   conversationView,
+  createConversationFlow,
+  POLL_INTERVAL_MS,
   sendingNode,
   type ConversationEvent,
+  type ConversationFlow,
   type ConversationView,
   type MessageOutcome,
 } from "./conversation.ts";
@@ -65,6 +68,7 @@ const EMPTY: ConversationView = {
   hasLoaded: false,
   admissionGeneration: 0,
   arrived: [],
+  reconnected: false,
 };
 
 const read = (value: ConversationSnapshot, generation = 0): ConversationEvent => ({
@@ -446,6 +450,22 @@ describe("conversationModel fixture rows", () => {
     expect(loading.historyBusy).toBe(true);
   });
 
+  it("a successful reconnect shows the connected copy until the next read or draft edit", () => {
+    const recovered = drive([
+      read(snapshot([human(3)])),
+      readFailed,
+      read(snapshot([human(3)]), 0),
+    ]);
+    expect(conversationModel(recovered, fixture, true).status).toEqual({
+      text: fixture.copy["connected"],
+      lang: "en",
+    });
+    const reread = conversationView(recovered, read(snapshot([human(3)]), 0));
+    expect(conversationModel(reread, fixture, true).status).toBeNull();
+    const edited = conversationView(recovered, { type: "draft-edited" });
+    expect(conversationModel(edited, fixture, true).status).toBeNull();
+  });
+
   it("an unknown settlement shows the fixture's lost copy and an available Retry", () => {
     const model = conversationModel(drive(PROBES["reconnect"]!), fixture, true);
     expect(model.state).toBe("reconnect");
@@ -555,5 +575,162 @@ describe("conversationModel history", () => {
       ],
     });
     expect(sendingNode(drive([read(snapshot())]))).toBeNull();
+  });
+});
+
+interface FlowCall {
+  readonly command: string;
+  readonly args?: Record<string, unknown>;
+}
+
+function deferred<T>(): { readonly promise: Promise<T>; readonly resolve: (value: T) => void } {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((done) => {
+    resolve = done;
+  });
+  return { promise, resolve };
+}
+
+function flowHarness(
+  respond: (command: string, args?: Record<string, unknown>) => Promise<unknown>,
+): { readonly flow: ConversationFlow; readonly calls: FlowCall[]; readonly published: ConversationView[] } {
+  const calls: FlowCall[] = [];
+  const published: ConversationView[] = [];
+  const flow = createConversationFlow({
+    invoke: (command, args) => {
+      calls.push(args === undefined ? { command } : { command, args });
+      return respond(command, args);
+    },
+    publish: (view) => published.push(view),
+  });
+  return { flow, calls, published };
+}
+
+const readCalls = (calls: readonly FlowCall[]): number =>
+  calls.filter((call) => call.command === "read_foreman_conversation").length;
+const sendCalls = (calls: readonly FlowCall[]): FlowCall[] =>
+  calls.filter((call) => call.command === "send_foreman_message");
+
+describe("conversation flow", () => {
+  it("opening reads once and does not focus the composer", async () => {
+    const harness = flowHarness(async () => snapshot([human(3)]));
+    await harness.flow.open();
+    expect(readCalls(harness.calls)).toBe(1);
+    expect(sendCalls(harness.calls)).toHaveLength(0);
+    expect(conversationModel(harness.flow.state(), fixture, true).focus).toBe("none");
+    expect(harness.flow.state().entries).toEqual([human(3)]);
+    harness.flow.dispose();
+  });
+
+  it("close and reopen render the same entries and send nothing", async () => {
+    const shown = [human(3), foreman(4)];
+    const harness = flowHarness(async () => snapshot(shown));
+    await harness.flow.open();
+    const opened = harness.flow.state();
+    harness.flow.close();
+    await harness.flow.open();
+    expect(readCalls(harness.calls)).toBe(2);
+    expect(sendCalls(harness.calls)).toHaveLength(0);
+    expect(harness.flow.state().entries).toEqual(opened.entries);
+    expect(harness.flow.state().entries).toEqual(shown);
+    harness.flow.dispose();
+  });
+
+  it("only the latest read publishes", async () => {
+    const first = deferred<ConversationSnapshot>();
+    const second = deferred<ConversationSnapshot>();
+    const queued = [first, second];
+    const harness = flowHarness(async () => (queued.shift() ?? second).promise);
+    const opened = harness.flow.open();
+    const retried = harness.flow.retry();
+    second.resolve(snapshot([human(7)]));
+    await retried;
+    first.resolve(snapshot([human(3)]));
+    await opened;
+    expect(harness.published.at(-1)?.entries).toEqual([human(7)]);
+    expect(harness.flow.state().entries).toEqual([human(7)]);
+    harness.flow.dispose();
+  });
+
+  it("a send whose answer is lost keeps its turnId and is re-sent once after a successful reconnect", async () => {
+    let answers = 0;
+    const harness = flowHarness(async (command) => {
+      if (command === "send_foreman_message") {
+        answers += 1;
+        if (answers === 1) throw new Error("CONVERSATION_UNAVAILABLE");
+        return { status: "duplicate", humanSequence: 3 } satisfies MessageOutcome;
+      }
+      return snapshot([human(3), foreman(4)]);
+    });
+    await harness.flow.open();
+    await harness.flow.send("hello", TURN);
+    expect(harness.flow.state().candidate).toEqual({ turnId: TURN, text: "hello", phase: "unknown" });
+    expect(conversationModel(harness.flow.state(), fixture, true).status).toEqual({
+      text: fixture.copy["lost"],
+      lang: "en",
+    });
+    await harness.flow.retry();
+    const sent = sendCalls(harness.calls);
+    expect(sent).toHaveLength(2);
+    expect(sent[0]?.args).toEqual({ turnId: TURN, text: "hello" });
+    expect(sent[1]?.args).toEqual({ turnId: TURN, text: "hello" });
+    expect(harness.flow.state().candidate).toBeNull();
+    harness.flow.dispose();
+  });
+
+  it("text is never trimmed and whitespace-only never sends", async () => {
+    const harness = flowHarness(async (command) =>
+      command === "send_foreman_message" ? { status: "busy" } : snapshot(),
+    );
+    await harness.flow.open();
+    await harness.flow.send("  \n\t ", TURN);
+    expect(sendCalls(harness.calls)).toHaveLength(0);
+    await harness.flow.send("  keep this\n", "turn-2");
+    expect(sendCalls(harness.calls)).toHaveLength(1);
+    expect(sendCalls(harness.calls)[0]?.args).toEqual({ turnId: "turn-2", text: "  keep this\n" });
+    expect(harness.flow.state().restoredDraft).toEqual({ text: "  keep this\n", turnId: "turn-2" });
+    harness.flow.dispose();
+  });
+
+  it("a settled send is followed by one read and then the turn poll", async () => {
+    vi.useFakeTimers();
+    try {
+      const harness = flowHarness(async (command) =>
+        command === "send_foreman_message"
+          ? ({ status: "admitted", humanSequence: 3 } satisfies MessageOutcome)
+          : snapshot([human(3)], { inFlight: true, humanSequence: 3 }),
+      );
+      await harness.flow.open();
+      await harness.flow.send("hello", TURN);
+      expect(readCalls(harness.calls)).toBe(2);
+      harness.flow.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("the poll runs only while a turn is in flight and stops on the settling read", async () => {
+    vi.useFakeTimers();
+    try {
+      const snapshots: ConversationSnapshot[] = [
+        snapshot([human(3)], { inFlight: true, humanSequence: 3 }),
+        snapshot([human(3)], { inFlight: true, humanSequence: 3 }),
+        snapshot([human(3), foreman(4)]),
+      ];
+      let index = 0;
+      const harness = flowHarness(async () => snapshots[Math.min(index++, snapshots.length - 1)]!);
+      await harness.flow.open();
+      expect(readCalls(harness.calls)).toBe(1);
+      await vi.advanceTimersByTimeAsync(POLL_INTERVAL_MS);
+      expect(readCalls(harness.calls)).toBe(2);
+      await vi.advanceTimersByTimeAsync(POLL_INTERVAL_MS);
+      expect(readCalls(harness.calls)).toBe(3);
+      expect(conversationModel(harness.flow.state(), fixture, true).state).toBe("success");
+      await vi.advanceTimersByTimeAsync(POLL_INTERVAL_MS * 5);
+      expect(readCalls(harness.calls)).toBe(3);
+      harness.flow.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

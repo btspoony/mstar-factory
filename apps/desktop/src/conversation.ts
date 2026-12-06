@@ -60,6 +60,8 @@ export interface ConversationView {
   readonly admissionGeneration: number;
   /** The Foreman entries the latest successful read added over the ones on screen. */
   readonly arrived: readonly ConversationEntry[];
+  /** A read that followed a failed connection; its `connected` copy holds until the next read or edit. */
+  readonly reconnected: boolean;
 }
 
 export type ConversationEvent =
@@ -121,7 +123,7 @@ export function conversationView(
       if (event.generation < previous.admissionGeneration) return previous;
       if (!event.outcome.ok) {
         // A failed first read has no last-good history to keep; a later one keeps all of it.
-        return { ...previous, connection: previous.hasLoaded ? "stale" : "unavailable" };
+        return { ...previous, connection: previous.hasLoaded ? "stale" : "unavailable", reconnected: false };
       }
       const snapshot = event.outcome.snapshot;
       const lastOutcome = settledOutcome(previous, snapshot);
@@ -140,6 +142,8 @@ export function conversationView(
             ? false
             : previous.dismissedSuccess,
         hasLoaded: true,
+        // The reconnect copy holds for exactly one successful read after the failure.
+        reconnected: previous.connection !== "ready",
         // Initial history loading restores the dialogue; only a later read announces what is new.
         arrived: previous.hasLoaded
           ? snapshot.entries.filter(
@@ -222,7 +226,13 @@ export function conversationView(
       };
     }
     case "draft-edited":
-      return { ...previous, restoredDraft: null, lastOutcome: null, dismissedSuccess: true };
+      return {
+        ...previous,
+        restoredDraft: null,
+        lastOutcome: null,
+        dismissedSuccess: true,
+        reconnected: false,
+      };
   }
 }
 
@@ -352,7 +362,7 @@ export function conversationModel(
     state === "reconnect" && view.connection !== "reconnecting" && view.candidate?.phase === "unknown"
       ? row?.variants?.[0]
       : undefined;
-  const statusKey = variant?.status ?? row?.status ?? null;
+  const statusKey = view.reconnected ? "connected" : variant?.status ?? row?.status ?? null;
   const statusText = statusKey === null ? undefined : fixture.copy[statusKey];
   const retry = variant?.retry ?? row?.retry ?? "hidden";
   const announcement =
@@ -370,7 +380,8 @@ export function conversationModel(
     state,
     status: statusText === undefined ? null : { text: statusText, lang: "en" },
     attention:
-      state === "failure before admission" || state === "failure after admission" || statusKey === "lost",
+      !view.reconnected &&
+      (state === "failure before admission" || state === "failure after admission" || statusKey === "lost"),
     controls: {
       sendDisabled: row?.send !== "text",
       retryVisible: retry !== "hidden",
@@ -382,5 +393,148 @@ export function conversationModel(
     historyBusy: row?.history === "loading",
     nodes,
     announcement,
+  };
+}
+
+export const POLL_INTERVAL_MS = 1_000;
+
+export interface ConversationFlowDeps {
+  readonly invoke: (
+    command: "read_foreman_conversation" | "send_foreman_message",
+    args?: Record<string, unknown>,
+  ) => Promise<unknown>;
+  readonly publish: (view: ConversationView) => void;
+}
+
+export interface ConversationFlow {
+  readonly state: () => ConversationView;
+  /** One read; the view keeps its entries, and no draft is focused. */
+  readonly open: () => Promise<void>;
+  readonly close: () => void;
+  readonly send: (text: string, turnId: string) => Promise<void>;
+  /** One read; an unknown settlement is re-sent once under its own id after a successful one. */
+  readonly retry: () => Promise<void>;
+  readonly edited: () => void;
+  readonly dispose: () => void;
+}
+
+const INITIAL_VIEW: ConversationView = {
+  factoryName: null,
+  entries: [],
+  connection: "ready",
+  turn: { inFlight: false, humanSequence: null },
+  candidate: null,
+  lastOutcome: null,
+  dismissedSuccess: false,
+  restoredDraft: null,
+  hasLoaded: false,
+  admissionGeneration: 0,
+  arrived: [],
+  reconnected: false,
+};
+
+export function createConversationFlow(deps: ConversationFlowDeps): ConversationFlow {
+  let state = INITIAL_VIEW;
+  let disposed = false;
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  /** Read generation: monotonically increasing, never reset, so only the latest read publishes. */
+  let reads = 0;
+
+  const stop = (): void => {
+    if (timer !== null) {
+      clearTimeout(timer);
+      timer = null;
+    }
+  };
+
+  const publish = (event: ConversationEvent): void => {
+    state = conversationView(state, event);
+    if (!disposed) deps.publish(state);
+  };
+
+  // A settlement without its own paint: the read that follows publishes it with the new history.
+  const update = (event: ConversationEvent): void => {
+    state = conversationView(state, event);
+  };
+
+  const schedule = (): void => {
+    if (disposed || timer !== null || state.connection !== "ready") return;
+    timer = setTimeout(() => {
+      timer = null;
+      void read();
+    }, POLL_INTERVAL_MS);
+  };
+
+  const readOnce = async (): Promise<{ readonly latest: boolean; readonly ok: boolean }> => {
+    stop();
+    const started = ++reads;
+    // Captured before the invoke: an admission that lands meanwhile must discard this read.
+    const generation = state.admissionGeneration;
+    try {
+      const snapshot = (await deps.invoke("read_foreman_conversation")) as ConversationSnapshot;
+      if (disposed || started !== reads) return { latest: false, ok: false };
+      publish({ type: "read", generation, outcome: { ok: true, snapshot } });
+      return { latest: true, ok: true };
+    } catch {
+      if (disposed || started !== reads) return { latest: false, ok: false };
+      publish({ type: "read", generation, outcome: { ok: false } });
+      return { latest: true, ok: false };
+    }
+  };
+
+  // Bounded to a live turn: the read that reports it settled is the post-settlement read and stops
+  // the timer. An unknown settlement waits for the owner's Retry; there is no automatic resend.
+  const read = async (): Promise<void> => {
+    const result = await readOnce();
+    if (result.latest && state.turn.inFlight) schedule();
+  };
+
+  const send = async (text: string, turnId: string): Promise<void> => {
+    if (disposed || text.trim().length === 0) return;
+    publish({ type: "send-started", turnId, text });
+    const candidate = state.candidate;
+    // A second activation while sending, or under another id, creates no turn.
+    if (candidate === null || candidate.turnId !== turnId || candidate.phase !== "sending") return;
+    stop();
+    try {
+      const outcome = (await deps.invoke("send_foreman_message", { turnId, text })) as MessageOutcome;
+      if (disposed) return;
+      update({ type: "send-settled", turnId, outcome });
+    } catch {
+      if (disposed) return;
+      update({ type: "send-failed", turnId, text });
+    }
+    await read();
+  };
+
+  return {
+    state: () => state,
+    open: async () => {
+      if (disposed) return;
+      publish({ type: "opened" });
+      await read();
+    },
+    close: stop,
+    send,
+    retry: async () => {
+      if (disposed) return;
+      const result = await readOnce();
+      if (!result.latest) return;
+      if (!result.ok) return;
+      const candidate = state.candidate;
+      if (candidate !== null && candidate.phase === "unknown") {
+        await send(candidate.text, candidate.turnId);
+        return;
+      }
+      if (state.turn.inFlight) schedule();
+    },
+    edited: () => {
+      if (disposed) return;
+      publish({ type: "draft-edited" });
+    },
+    dispose: () => {
+      disposed = true;
+      stop();
+    },
   };
 }
