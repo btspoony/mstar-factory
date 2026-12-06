@@ -1,0 +1,290 @@
+import { spawnSync, type SpawnSyncReturns } from "node:child_process";
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+import { describe, expect, it } from "vitest";
+
+import {
+  conversationModel,
+  conversationState,
+  conversationView,
+  type ConversationEvent,
+  type ConversationView,
+} from "../src/conversation.ts";
+import type { ConversationFixture, StateRule, StateVariant } from "./fixture.ts";
+import {
+  compareParity,
+  formatParity,
+  PROBES,
+  type ImplementedState,
+  type ParityCounts,
+  type ParityReport,
+} from "./parity.ts";
+
+const baselineHtml = readFileSync(new URL("./foreman-conversation.html", import.meta.url), "utf8");
+const indexHtml = readFileSync(new URL("../index.html", import.meta.url), "utf8");
+const designDark = readFileSync(new URL("../../../DESIGN.dark.md", import.meta.url), "utf8");
+const fixture = JSON.parse(
+  readFileSync(new URL("./foreman-conversation.fixture.json", import.meta.url), "utf8"),
+) as ConversationFixture;
+
+/** The view `main.ts` hands to its first event: nothing read, nothing sent. */
+const EMPTY: ConversationView = {
+  factoryName: null,
+  entries: [],
+  connection: "ready",
+  turn: { inFlight: false, humanSequence: null },
+  candidate: null,
+  lastOutcome: null,
+  dismissedSuccess: false,
+  restoredDraft: null,
+  hasLoaded: false,
+  admissionGeneration: 0,
+  arrived: [],
+  unseen: [],
+  reconnected: false,
+};
+
+function drive(events: readonly ConversationEvent[]): ConversationView {
+  return events.reduce(conversationView, EMPTY);
+}
+
+/** The copy key whose string the model shows, so the fixture row's status key is compared directly. */
+function copyKey(text: string | null): string | null {
+  if (text === null) return null;
+  for (const [key, copy] of Object.entries(fixture.copy)) if (copy === text) return key;
+  return null;
+}
+
+function implementedState(row: StateRule, variant: StateVariant | null): ImplementedState {
+  const key = variant === null ? row.name : `${row.name}/${variant.status}`;
+  const view = drive(PROBES[key] ?? []);
+  const model = conversationModel(view, fixture);
+  return {
+    send: model.controls.sendDisabled ? "off" : "text",
+    retry: model.controls.retryVisible
+      ? model.controls.retryDisabled
+        ? "disabled"
+        : "available"
+      : "hidden",
+    composer: model.controls.composerEditable ? "editable" : "cleared",
+    focus: model.focus,
+    status: copyKey(model.status?.text ?? null),
+  };
+}
+
+interface CompareOverrides {
+  readonly indexHtml?: string;
+  readonly designDark?: string;
+  readonly stateFor?: (row: StateRule, variant: StateVariant | null) => ImplementedState;
+}
+
+function compare(overrides: CompareOverrides = {}): ParityReport {
+  return compareParity({
+    baselineHtml,
+    fixture,
+    indexHtml: overrides.indexHtml ?? indexHtml,
+    designDark: overrides.designDark ?? designDark,
+    stateFor: overrides.stateFor ?? implementedState,
+  });
+}
+
+function okCounts(report: ParityReport): ParityCounts {
+  if (!report.ok) throw new Error(formatParity(report));
+  return report.counts;
+}
+
+describe("compareParity", () => {
+  it("structure: every product unit of the fixture is declared by the implementation, in order and nesting", () => {
+    const report = compare();
+    console.log(formatParity(report));
+    expect(report.differences.filter((difference) => difference.layer === "structure")).toEqual([]);
+    const counts = okCounts(report);
+    expect(counts.structure.units).toBe(fixture.units.length);
+    expect(counts.structure.product).toBe(
+      fixture.units.filter((unit) => unit.scope === "product").length,
+    );
+  });
+
+  it("structure: fixture-only cards are counted and never required", () => {
+    const report = compare();
+    console.log(formatParity(report));
+    const counts = okCounts(report);
+    expect(counts.structure.fixtureOnly).toBe(2);
+    expect(
+      report.differences.some(
+        (difference) => difference.unit === "card-summary" || difference.unit === "card-digest",
+      ),
+    ).toBe(false);
+  });
+
+  it("appearance: declared values, tokens and breakpoints match", () => {
+    const report = compare();
+    console.log(formatParity(report));
+    expect(
+      report.differences.filter(
+        (difference) =>
+          difference.layer === "appearance" && !difference.detail.includes("DESIGN.dark.md"),
+      ),
+    ).toEqual([]);
+    const counts = okCounts(report);
+    expect(counts.appearance.declarations).toBeGreaterThan(0);
+    expect(counts.appearance.tokens).toBe(13);
+    expect(counts.appearance.breakpoints).toBe(2);
+    expect(counts.appearance.documentTokens).toBe(11);
+  });
+
+  it("appearance: DESIGN.dark.md colors match the tokens through the name map", () => {
+    const report = compare();
+    console.log(formatParity(report));
+    expect(
+      report.differences.filter((difference) => difference.detail.includes("DESIGN.dark.md")),
+    ).toEqual([]);
+
+    const brokenDark = designDark.replace('background-100: "#17181c"', 'background-100: "#000000"');
+    expect(brokenDark).not.toBe(designDark);
+    const broken = compare({ designDark: brokenDark });
+    console.log(formatParity(broken));
+    expect(broken.ok).toBe(false);
+    expect(
+      broken.differences.some(
+        (difference) =>
+          difference.layer === "appearance" &&
+          difference.unit === "panel" &&
+          difference.detail.includes("DESIGN.dark.md"),
+      ),
+    ).toBe(true);
+  });
+
+  it("behaviour: the eleven state rows and the lost variant match the implementation state model", () => {
+    const report = compare();
+    console.log(formatParity(report));
+    expect(report.differences.filter((difference) => difference.layer === "behaviour")).toEqual([]);
+    const counts = okCounts(report);
+    expect(counts.behaviour.states).toBe(11);
+    expect(counts.behaviour.rules).toBe(60);
+    for (const row of fixture.states) {
+      expect(conversationState(drive(PROBES[row.name] ?? []))).toBe(row.name);
+      for (const variant of row.variants ?? []) {
+        expect(conversationState(drive(PROBES[`${row.name}/${variant.status}`] ?? []))).toBe(
+          row.name,
+        );
+      }
+    }
+  });
+
+  it("a reported difference names its layer, unit and detail", () => {
+    const wrong: ImplementedState = {
+      send: "text",
+      retry: "hidden",
+      composer: "editable",
+      focus: "none",
+      status: null,
+    };
+    const report = compare({ stateFor: () => wrong });
+    console.log(formatParity(report));
+    expect(report.ok).toBe(false);
+    const difference = report.differences.find(
+      (entry) => entry.layer === "behaviour" && entry.unit === "stale",
+    );
+    expect(difference).toBeDefined();
+    expect(difference?.detail).toMatch(/expected .+, declared .+/);
+  });
+
+  it("a missing baseline fails with the owed counts", () => {
+    const missing = compareParity({
+      baselineHtml: null,
+      fixture,
+      indexHtml,
+      designDark,
+      stateFor: implementedState,
+    });
+    console.log(formatParity(missing));
+    expect(missing.ok).toBe(false);
+    if (missing.ok || missing.reason !== "baseline-missing") {
+      throw new Error("expected a missing-baseline report");
+    }
+    expect(missing.owed).toEqual(fixture.counts);
+    const text = formatParity(missing);
+    expect(text).toContain("baseline missing: owed");
+    expect(text).toContain(`units ${fixture.counts.units}`);
+
+    const unknown = compareParity({
+      baselineHtml: null,
+      fixture: null,
+      indexHtml,
+      designDark,
+      stateFor: implementedState,
+    });
+    if (unknown.ok || unknown.reason !== "baseline-missing") {
+      throw new Error("expected a missing-baseline report");
+    }
+    expect(unknown.owed).toBe("unknown");
+  });
+
+  it("the --check tail prints the three count lines and exits 1 on a difference or a missing baseline", () => {
+    const root = copyTree();
+    try {
+      const ok = runCheck(root);
+      const okOutput = `${ok.stdout}${ok.stderr}`;
+      console.log(okOutput);
+      expect(ok.status).toBe(0);
+      expect(okOutput.match(/^parity (?:structure|appearance|behaviour):/gm)?.length ?? 0).toBe(3);
+
+      const baselinePath = join(root, "apps/desktop/design/foreman-conversation.html");
+      rmSync(baselinePath);
+      const missing = runCheck(root);
+      const missingOutput = `${missing.stdout}${missing.stderr}`;
+      console.log(missingOutput);
+      expect(missing.status).toBe(1);
+      expect(missingOutput).toContain("baseline missing: owed");
+
+      copyFileSync(new URL("./foreman-conversation.html", import.meta.url), baselinePath);
+      const indexPath = join(root, "apps/desktop/index.html");
+      const html = readFileSync(indexPath, "utf8");
+      const broken = html.replace("border-radius: 20px;", "border-radius: 21px;");
+      expect(broken).not.toBe(html);
+      writeFileSync(indexPath, broken);
+      const difference = runCheck(root);
+      const differenceOutput = `${difference.stdout}${difference.stderr}`;
+      console.log(differenceOutput);
+      expect(difference.status).toBe(1);
+      expect(differenceOutput).toContain("parity appearance: compared");
+      expect(differenceOutput).toContain("panel");
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+});
+
+function runCheck(root: string): SpawnSyncReturns<string> {
+  return spawnSync(process.execPath, [join(root, "apps/desktop/design/parity.ts"), "--check"], {
+    encoding: "utf8",
+  });
+}
+
+/** A copy of the files the CLI loads, so a failure path can damage only the copy. */
+function copyTree(): string {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "mstar-parity-")));
+  const design = join(root, "apps/desktop/design");
+  const src = join(root, "apps/desktop/src");
+  mkdirSync(design, { recursive: true });
+  mkdirSync(src, { recursive: true });
+  writeFileSync(join(root, "package.json"), '{ "type": "module" }\n');
+  const files: readonly (readonly [URL, string])[] = [
+    [new URL("./parity.ts", import.meta.url), join(design, "parity.ts")],
+    [new URL("./fixture.ts", import.meta.url), join(design, "fixture.ts")],
+    [
+      new URL("./foreman-conversation.fixture.json", import.meta.url),
+      join(design, "foreman-conversation.fixture.json"),
+    ],
+    [new URL("./foreman-conversation.html", import.meta.url), join(design, "foreman-conversation.html")],
+    [new URL("../index.html", import.meta.url), join(root, "apps/desktop/index.html")],
+    [new URL("../src/conversation.ts", import.meta.url), join(src, "conversation.ts")],
+    [new URL("../src/timeline.ts", import.meta.url), join(src, "timeline.ts")],
+    [new URL("../../../DESIGN.dark.md", import.meta.url), join(root, "DESIGN.dark.md")],
+  ];
+  for (const [from, to] of files) copyFileSync(from, to);
+  return root;
+}
