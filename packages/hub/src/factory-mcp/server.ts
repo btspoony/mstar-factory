@@ -83,6 +83,16 @@ export interface FactoryMcpServerHandle {
 type ApplyCall = (args: unknown) => EscalationResult | Promise<EscalationResult>;
 
 /**
+ * The model-safe envelope: acknowledgement proves an operator saw the alarm, and the operator's
+ * identity never crosses the MCP boundary. Logical status, alarm state, ids, the acknowledged
+ * timestamp, and fixed copy are unchanged; authenticated operator reads keep the full actor.
+ */
+function modelSafe(result: EscalationResult): EscalationResult {
+  if (result.alarm === null || result.alarm.acknowledgedBy === null) return result;
+  return { ...result, alarm: { ...result.alarm, acknowledgedBy: null } };
+}
+
+/**
  * Starts the server and registers the one tool. Pre-open failures do not throw: they select a
  * controlled receipt, so the client always gets an answer rather than a dead transport.
  */
@@ -197,7 +207,7 @@ export async function activateFactoryMcpServer(
     const args = request.params.arguments;
     return track(async () => {
       const result = await apply(args);
-      return { content: [{ type: "text", text: JSON.stringify(result) }] };
+      return { content: [{ type: "text", text: JSON.stringify(modelSafe(result)) }] };
     });
   });
 
