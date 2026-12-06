@@ -42,6 +42,7 @@ import { openHome } from "./dsh/snapshot.js";
 import {
   createForemanEpisodeService,
   EVENT_TEXT,
+  OUTCOME_CARRIER_UNAVAILABLE,
   OUTCOME_SEALED,
   type ForemanEpisodeService,
 } from "./foreman-episode.js";
@@ -1604,7 +1605,7 @@ describe("hub episode wiring", () => {
         { timeout: 5_000 },
       );
       expect(archiveRows().slice(1).map((row) => row.text)).toEqual([
-        "human turn ended without a reply",
+        OUTCOME_CARRIER_UNAVAILABLE,
         "episode sealed (turn-failed), child reclaimed",
       ]);
       await vi.waitFor(
@@ -1633,7 +1634,7 @@ describe("hub episode wiring", () => {
       const factory = factoryId("factory-1");
       const result = await hub.episodes!.turn!({ factoryId: factory, turnId: "turn-1", text: "hello" });
 
-      expect(result).toEqual({ status: "refused", reason: "sdk-unavailable" });
+      expect(result).toEqual({ status: "refused", reason: "carrier-unavailable" });
       const count = (table: string): number => {
         // node:sqlite returns an untyped row; the aggregate alias is fixed by this query.
         const row = hub.db.connection

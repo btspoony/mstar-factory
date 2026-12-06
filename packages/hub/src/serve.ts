@@ -1,6 +1,7 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import {
   acknowledgeAlarm,
   err,
@@ -30,6 +31,7 @@ import { redact } from "./dsh/redact.ts";
 import { createRunner } from "./dsh/runner.ts";
 import { openSdkSession } from "./dsh/sdk-runner.ts";
 import { PROFILE_PATCHES, loadGeneration } from "./dsh/snapshot.ts";
+import { createFactoryCarrier, type FactoryCarrier } from "./factory-carrier.ts";
 import { createChildLease } from "./foreman-child-lease.ts";
 import { createForemanEpisodeService, type ForemanEpisodeService } from "./foreman-episode.ts";
 import { EPISODE_BOUNDS, createResidentEpisode, type ResidentEpisode } from "./foreman-resident.ts";
@@ -357,6 +359,8 @@ function productionEpisodes(
     contexts.set(factoryId, resolved.value);
     return resolved;
   };
+  // The one Hub-owned MCP entrypoint the profile row launches with this process's Node.
+  const mcpEntry = fileURLToPath(new URL("./factory-mcp/server.ts", import.meta.url));
   // The same owner the episodes hold: a Route can read or acknowledge, never open a second handle.
   const alarms = factoryAlarms((factoryId) => {
     const context = contextFor(factoryId);
@@ -369,22 +373,37 @@ function productionEpisodes(
       return err("FACTORY_NOTEPAD_OPEN_FAILED", "The factory notepad is closed");
     }
   });
+  // Per-factory composition only: the context and owner already exist, so this opens nothing.
+  const carrierFor = (factoryId: FactoryId): FactoryCarrier | undefined => {
+    const context = contextFor(factoryId);
+    if (!context.ok) return undefined;
+    const owner = owners.get(factoryId);
+    if (owner === undefined) return undefined;
+    return createFactoryCarrier({ context: context.value, db: owner.db, mcpEntry });
+  };
   // One resident target per factory: its restart accounting runs at construction, before its first turn.
   const residents = new Map<FactoryId, ResidentEpisode>();
   const resident = (factoryId: FactoryId): ResidentEpisode => {
     const existing = residents.get(factoryId);
     if (existing !== undefined) return existing;
+    const carrier = carrierFor(factoryId);
     const target = createResidentEpisode({
       db,
       factoryId,
       lease,
-      open: (signal, onLaunched) => {
+      open: (signal, onLaunched, launch) => {
         const context = contextFor(factoryId);
         if (!context.ok || sdkPatch === null) {
           return Promise.resolve({ ok: false, code: "LAUNCH_FAILED", reclaim: { pgid: null, treeState: null } });
         }
         return openSdkSession(
-          { home, executable: runtime.executable, patch: sdkPatch, context: context.value },
+          {
+            home,
+            executable: runtime.executable,
+            patch: sdkPatch,
+            context: context.value,
+            ...(launch === undefined ? {} : { carrier: launch }),
+          },
           {
             initializeTimeoutMs: EPISODE_BOUNDS.initializeTimeoutMs,
             promptTimeoutMs: EPISODE_BOUNDS.turnDeadlineMs,
@@ -394,8 +413,13 @@ function productionEpisodes(
           },
         );
       },
+      ...(carrier === undefined ? {} : { carrier }),
       // The tenancy check rides the existing pre-episode assertion: it runs before the first claim.
-      assert: () => contextFor(factoryId).ok && checkContract(contractsFor(generation).sdk, generation.snapshots.sdk).length === 0,
+      // A resident built without its carrier never launches ungated.
+      assert: () =>
+        carrier !== undefined &&
+        contextFor(factoryId).ok &&
+        checkContract(contractsFor(generation).sdk, generation.snapshots.sdk).length === 0,
       onAlarm: residentAlarm,
     });
     residents.set(factoryId, target);
@@ -409,6 +433,7 @@ function productionEpisodes(
     resident,
     onAlarm: residentAlarm,
     contextFor,
+    carrierFor,
   });
   // The startup gate: every hydrated registered factory is opened and reconciled before the
   // listener exists, so a restart never advertises readiness over unmarked pending work. The

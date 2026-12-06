@@ -6,6 +6,7 @@
 import { createInterface } from "node:readline";
 import { PassThrough } from "node:stream";
 import type { FactoryRuntimeContext } from "@mstar-factory/node";
+import { awaitReadyReceipt, type CarrierLaunch } from "../factory-carrier.ts";
 import { guardedEnv } from "./guard.ts";
 import type { ManagedHome } from "./managed-home.ts";
 import {
@@ -28,6 +29,7 @@ export type SdkRunnerCode =
   | "BAD_FRAME"
   | "CHILD_EXITED"
   | "OUTPUT_BOUND"
+  | "CARRIER_UNAVAILABLE"
   | "CANCELLED";
 
 export interface SdkUsage {
@@ -87,6 +89,8 @@ export interface SdkRunnerTarget {
   readonly node?: string;
   /** The trusted factory tenancy the child receives; absent only for a non-factory launch. */
   readonly context?: FactoryRuntimeContext;
+  /** The attempt whose exact receipt must be accepted before the session is promptable. */
+  readonly carrier?: CarrierLaunch;
 }
 
 export interface SdkOpenOptions {
@@ -97,6 +101,8 @@ export interface SdkOpenOptions {
   readonly signal?: AbortSignal;
   /** Called synchronously once the tree exists, before `initialize` is written: the holder records the pgid here. */
   readonly onLaunched?: (pgid: number) => void;
+  /** The readiness deadline; defaults to the carrier's own 15 s budget. */
+  readonly readinessWaitMs?: number;
 }
 
 /** One session id per episode; the sdk wire has no create call (the Phase 0 smoke used a fixed id). */
@@ -490,7 +496,7 @@ export async function openSdkSession(target: SdkRunnerTarget, options: SdkOpenOp
   let child: TreeChild;
   try {
     child = launchTree(target.node ?? process.execPath, [target.executable, "--profile", "sdk", "--patch", target.patch], {
-      env: guardedEnv(home.identity.path, target.context),
+      env: guardedEnv(home.identity.path, target.context, target.carrier),
       deadlineMs: options.processLifetimeMs,
       stdin: true,
       ...(options.signal === undefined ? {} : { signal: options.signal }),
@@ -516,11 +522,32 @@ export async function openSdkSession(target: SdkRunnerTarget, options: SdkOpenOp
   const answer = await initialize.answered;
   wire.disarm(initTimer);
   if (answer.kind !== "result") {
-    const code = answer.kind === "error" ? "BAD_FRAME" : answer.code;
+    let code = answer.kind === "error" ? "BAD_FRAME" : answer.code;
     // An error response is not a recorded frame shape: the session fails and its tree is reclaimed.
     if (answer.kind === "error") wire.fail("BAD_FRAME");
+    // A carrier launch proves readiness only through `initialize` plus the exact receipt; a failed
+    // initialize on that path is the same post-claim pre-provider failure.
+    if (target.carrier !== undefined && code !== "CANCELLED") code = "CARRIER_UNAVAILABLE";
     const treeState = await wire.reclaim();
     return { ok: false, code, reclaim: { pgid: child.pid, treeState } };
+  }
+
+  // `initialize` succeeding names the server, not its tool roster: the exact attempt receipt is the
+  // second half of the readiness proof, and no promptable session exists before both.
+  if (target.carrier !== undefined) {
+    const verdict = await awaitReadyReceipt({
+      readyDir: target.carrier.readyDir,
+      expected: target.carrier.expected,
+      ...(options.readinessWaitMs === undefined ? {} : { timeoutMs: options.readinessWaitMs }),
+      ...(options.signal === undefined ? {} : { signal: options.signal }),
+      stop: () => wire.failure !== null,
+    });
+    if (!verdict.ok) {
+      const treeState = await wire.reclaim();
+      const code =
+        options.signal?.aborted === true || wire.failure === "CANCELLED" ? "CANCELLED" : "CARRIER_UNAVAILABLE";
+      return { ok: false, code, reclaim: { pgid: child.pid, treeState } };
+    }
   }
 
   const prompt = async (text: string, cancel?: AbortSignal): Promise<PromptOutcome> => {

@@ -23,7 +23,15 @@ import {
   measureEpisodeWorkingSet,
 } from "./dsh/working-set.ts";
 import { createChildLease, type ChildLease } from "./foreman-child-lease.ts";
-import { OUTCOME_ROTATED, OUTCOME_TURN_ABORTED, OUTCOME_UNSUCCESSFUL, type SealReason } from "./foreman-episode.ts";
+import {
+  OUTCOME_CARRIER_UNAVAILABLE_NO_ALARM,
+  OUTCOME_ROTATED,
+  OUTCOME_TURN_ABORTED,
+  OUTCOME_UNSUCCESSFUL,
+  type SealReason,
+} from "./foreman-episode.ts";
+import { MCP_PROTOCOL_VERSION, MCP_SERVER_NAME, MCP_TOOL_NAME } from "./factory-mcp/readiness.ts";
+import type { FactoryCarrier } from "./factory-carrier.ts";
 import {
   EPISODE_BOUNDS,
   createResidentEpisode,
@@ -135,6 +143,7 @@ function resident(
     readonly lease?: ChildLease;
     readonly now?: () => number;
     readonly session?: FakeSession;
+    readonly carrier?: FactoryCarrier;
   } = {},
 ): Rig {
   const lease = options.lease ?? createChildLease();
@@ -156,6 +165,7 @@ function resident(
     assert: options.assert ?? (() => true),
     now: options.now ?? (() => CLOCK),
     onAlarm: (reason) => alarms.push(reason),
+    ...(options.carrier === undefined ? {} : { carrier: options.carrier }),
   });
   return { episode, lease, openCalls, alarms };
 }
@@ -1254,3 +1264,91 @@ function deferred<T>(): { readonly promise: Promise<T>; readonly resolve: (value
   });
   return { promise, resolve };
 }
+
+describe("carrier readiness", () => {
+  function fakeCarrier(recorded: string[], attemptFails = false): FactoryCarrier {
+    return {
+      attempt: (attemptId) => {
+        if (attemptFails) throw new Error("attempt directory unavailable");
+        return {
+          attemptId,
+          mcpEntry: "/hub/factory-mcp/server.ts",
+          readyDir: `/ready/${attemptId}`,
+          expected: {
+            factoryId: FACTORY,
+            attemptId,
+            serverName: MCP_SERVER_NAME,
+            protocolVersion: MCP_PROTOCOL_VERSION,
+            tools: [MCP_TOOL_NAME],
+          },
+        };
+      },
+      unavailable: (attemptId) => {
+        recorded.push(attemptId);
+        return {
+          outcome: "aborted",
+          reason: "carrier-unavailable",
+          actionTaken: false,
+          providerRequested: false,
+          alarm: null,
+          message: OUTCOME_CARRIER_UNAVAILABLE_NO_ALARM,
+        };
+      },
+    };
+  }
+
+  it("refuses a static profile failure before the claim with carrier-unavailable", async () => {
+    const db = open(await newDir());
+    const rig = resident(db, { assert: () => false });
+
+    const result = await rig.episode.submit({ turnId: "turn-1", text: "hello" });
+
+    expect(result).toEqual({ status: "refused", reason: "carrier-unavailable" });
+    expect(db.connection.prepare("SELECT COUNT(*) AS count FROM foreman_turn_claims").get()).toEqual({ count: 0 });
+    expect(rows(db)).toEqual([]);
+  });
+
+  it("writes one carrier outcome after an unproven open and never prompts", async () => {
+    const db = open(await newDir());
+    const recorded: string[] = [];
+    const session = fakeSession();
+    const rig = resident(db, {
+      carrier: fakeCarrier(recorded),
+      open: (_signal, onLaunched) => {
+        onLaunched(4242);
+        return Promise.resolve({ ok: false, code: "CARRIER_UNAVAILABLE", reclaim: { pgid: 4242, treeState: "gone" } });
+      },
+    });
+
+    const result = await rig.episode.submit({ turnId: "turn-1", text: "hello" });
+
+    expect(result).toMatchObject({ status: "admitted", humanSequence: 1 });
+    await idle(rig.episode);
+    expect(session.prompts).toEqual([]);
+    expect(recorded).toHaveLength(1);
+    expect(recorded[0]).toMatch(/:1$/);
+    const outcome = rows(db, "outcome");
+    expect(outcome.map((row) => row.text)).toContain(OUTCOME_CARRIER_UNAVAILABLE_NO_ALARM);
+    expect(rig.episode.isOpen()).toBe(false);
+  });
+
+  it("records the alarm without opening when the attempt directory fails", async () => {
+    const db = open(await newDir());
+    const recorded: string[] = [];
+    let opened = 0;
+    const rig = resident(db, {
+      carrier: fakeCarrier(recorded, true),
+      open: () => {
+        opened += 1;
+        return Promise.resolve({ ok: false, code: "LAUNCH_FAILED", reclaim: { pgid: null, treeState: null } });
+      },
+    });
+
+    await rig.episode.submit({ turnId: "turn-1", text: "hello" });
+    await idle(rig.episode);
+
+    expect(opened).toBe(0);
+    expect(recorded).toHaveLength(1);
+    expect(rows(db, "outcome").map((row) => row.text)).toContain(OUTCOME_CARRIER_UNAVAILABLE_NO_ALARM);
+  });
+});

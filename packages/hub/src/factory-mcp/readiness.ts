@@ -69,6 +69,13 @@ export function attemptReadyDir(factoryDir: string, attemptId: string): string {
 export function createAttemptReadyDir(factoryDir: string, attemptId: string): string {
   const readyDir = attemptReadyDir(factoryDir, attemptId);
   mkdirSync(readyDir, { recursive: true, mode: 0o700 });
+  // A crashed attempt may have left its receipt in this directory: readiness is proven by the
+  // server this launch starts, never by a previous attempt's evidence.
+  try {
+    unlinkSync(readyReceiptPath(readyDir));
+  } catch {
+    // No receipt is the normal case.
+  }
   writeFileSync(join(readyDir, ATTEMPT_FILE), JSON.stringify({ attemptId }), { mode: 0o600 });
   return readyDir;
 }

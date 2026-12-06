@@ -101,6 +101,34 @@
 - id: user-questions
   disabled: true
 
+# Stage-2A carrier: one static stdio MCP client over the Plan 32 core. The base resource row is
+# closed, so the model-visible roster is exactly `mcp__factory__escalate_to_human`.
+- insert:
+    - id: mcp-factory
+      name: '@deepseek-ai/dsh-mcp-client'
+      config:
+        transport: stdio
+        serverName: factory
+        command: !!js process.execPath
+        args:
+          - !!js process.env.MSTAR_FACTORY_MCP_ENTRY
+        env:
+          MSTAR_FACTORY_ID: !!js process.env.MSTAR_FACTORY_ID
+          MSTAR_FACTORY_DIR: !!js process.env.MSTAR_FACTORY_DIR
+          MSTAR_FACTORY_READY_DIR: !!js process.env.MSTAR_FACTORY_READY_DIR
+        cwd: !!js process.env.MSTAR_FACTORY_DIR
+        startupTimeoutMs: 10000
+        toolCallTimeoutMs: 60000
+        closeTimeoutMs: 5000
+        failOnStartupError: true
+        reconnect:
+          enabled: false
+        toolLoading: eager
+        expandTemplates: false
+
+- id: mcp-resources
+  disabled: true
+
 # `--patch` replaces a row's whole `config`; the dumped config holds only this key.
 - id: system-prompt
   config:

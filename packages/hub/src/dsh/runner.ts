@@ -3,7 +3,8 @@
  * managed home with the guard's allowlisted environment and the P11 process-tree supervision.
  */
 import { factoryContextEnv, type FactoryRuntimeContext } from "@mstar-factory/node";
-import { guardedEnv } from "./guard.ts";
+import { awaitReadyReceipt, type CarrierLaunch } from "../factory-carrier.ts";
+import { carrierEnv, guardedEnv } from "./guard.ts";
 import type { ManagedHome } from "./managed-home.ts";
 import { collectTree, launchTree, OUTPUT_LIMIT_BYTES, type TreeChild } from "./process.ts";
 import { redact } from "./redact.ts";
@@ -29,6 +30,10 @@ export interface RunRequest {
   readonly env?: Readonly<Record<string, string>>;
   /** Trusted factory tenancy, applied last so no `env` key can replace it. */
   readonly factoryContext?: FactoryRuntimeContext;
+  /** The attempt this launch must prove before its task input is written. */
+  readonly carrier?: CarrierLaunch;
+  /** The readiness deadline; defaults to the carrier's own 15 s budget. */
+  readonly readinessWaitMs?: number;
 }
 
 export type RunnerCode =
@@ -40,6 +45,7 @@ export type RunnerCode =
   | "EXIT_NONZERO"
   | "BAD_OUTPUT"
   | "EXECUTABLE_MISSING"
+  | "CARRIER_UNAVAILABLE"
   | "DESCENDANTS_ALIVE"
   | "HOME_CHANGED";
 
@@ -115,10 +121,11 @@ export function createRunner(target: RunnerTarget): DshRunner {
           env: {
             ...guardedEnv(home.identity.path),
             ...request.env,
+            ...(request.carrier === undefined ? {} : carrierEnv(request.carrier)),
             ...(request.factoryContext === undefined ? {} : factoryContextEnv(request.factoryContext)),
           },
           deadlineMs: request.deadlineMs,
-          stdin: request.stdin !== undefined,
+          stdin: request.stdin !== undefined || request.carrier !== undefined,
           ...(cancel === undefined ? {} : { signal: cancel }),
         });
       } catch (error) {
@@ -130,10 +137,46 @@ export function createRunner(target: RunnerTarget): DshRunner {
         return failure(missing ? "EXECUTABLE_MISSING" : "LAUNCH_FAILED", redact(detail), "", "", undefined);
       }
 
+      const collectedPromise = collectTree(child, {
+        stdoutBytes: stdoutLimit,
+        stderrBytes: request.stderrLimitBytes ?? STDERR_LIMIT_BYTES,
+        stderrMode: "tail",
+      });
+
+      // The task input waits behind the attempt's exact receipt: no prompt or stdin write may
+      // reach dsh before the carrier has proved its one tool. A missing tree ends the wait early.
+      let carrierReady = true;
+      if (request.carrier !== undefined) {
+        let exited = false;
+        void child.exited.then(
+          () => {
+            exited = true;
+          },
+          () => {
+            exited = true;
+          },
+        );
+        const verdict = await awaitReadyReceipt({
+          readyDir: request.carrier.readyDir,
+          expected: request.carrier.expected,
+          ...(request.readinessWaitMs === undefined ? {} : { timeoutMs: request.readinessWaitMs }),
+          ...(cancel === undefined ? {} : { signal: cancel }),
+          stop: () => exited,
+        });
+        carrierReady = verdict.ok;
+        if (!carrierReady) child.terminate("SIGKILL");
+      }
+
       // Success requires the supplied stdin written in full and closed: a child that exits early
       // leaves a short write behind, and its clean exit code must not hide that.
       const stdinDone = new Promise<boolean>((resolve) => {
+        if (!carrierReady) {
+          resolve(true);
+          return;
+        }
         if (request.stdin === undefined || child.stdin === null) {
+          // A readiness-only launch has no task input; EOF is the whole input.
+          child.stdin?.end();
           resolve(true);
           return;
         }
@@ -150,14 +193,7 @@ export function createRunner(target: RunnerTarget): DshRunner {
         stdin.end(request.stdin);
       });
 
-      const [collected, stdinOk] = await Promise.all([
-        collectTree(child, {
-          stdoutBytes: stdoutLimit,
-          stderrBytes: request.stderrLimitBytes ?? STDERR_LIMIT_BYTES,
-          stderrMode: "tail",
-        }),
-        stdinDone,
-      ]);
+      const [collected, stdinOk] = await Promise.all([collectedPromise, stdinDone]);
 
       const stdout = collected.stdout;
       const stderr = collected.stderr;
@@ -174,8 +210,18 @@ export function createRunner(target: RunnerTarget): DshRunner {
       const exitDetail = cause === undefined ? undefined : tail.length === 0 ? cause : `${cause}: ${redact(tail)}`;
 
       // Precedence is deliberate: the operator's cancel outranks every verdict (a survivor stays in
-      // `descendants`), then the deadline and the child's own failure, then the stdin write.
+      // `descendants`), then an unproven carrier (no input was written), then the deadline and the
+      // child's own failure, then the stdin write.
       if (child.aborted) return failure("CANCELLED", "the run was cancelled", stdout, stderr, descendants);
+      if (!carrierReady) {
+        return failure(
+          "CARRIER_UNAVAILABLE",
+          "the factory carrier did not become ready before the task input",
+          stdout,
+          stderr,
+          descendants,
+        );
+      }
       if (collected.stdoutOversized) return failure("BAD_OUTPUT", `output exceeded the ${stdoutLimit} byte bound`, stdout, stderr, descendants);
       if (child.spawnError !== undefined) {
         const detail = redact(child.spawnError.message);
