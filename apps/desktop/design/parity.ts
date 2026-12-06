@@ -115,15 +115,46 @@ function readMediaConditions(css: string): readonly string[] {
 
 const HOST_SCOPE = /#(foreman-conversation|conversation)(?![A-Za-z0-9_-])/g;
 
+/** Split a selector at its top-level combinators, so the host's compound can be told from the unit's. */
+function selectorCompounds(selector: string): readonly string[] {
+  const compounds: string[] = [];
+  let depth = 0;
+  let current = "";
+  for (const character of selector) {
+    if (character === "[" || character === "(") depth += 1;
+    else if (character === "]" || character === ")") depth = Math.max(0, depth - 1);
+    if (depth === 0 && (character === ">" || character === "+" || character === "~" || /\s/.test(character))) {
+      if (current.trim().length > 0) compounds.push(current.trim());
+      current = "";
+      continue;
+    }
+    current += character;
+  }
+  if (current.trim().length > 0) compounds.push(current.trim());
+  return compounds;
+}
+
 /**
  * The baseline is a standalone page and its selectors carry no host ID; the implementation embeds
- * the same units under two hosts. A declaration under the other host no longer reaches the unit.
+ * the same units under two hosts. A declaration under the other host no longer reaches the unit,
+ * and neither does one that composes the host ID onto the unit itself instead of an ancestor
+ * (only the launcher and panel elements carry their host ID).
  */
 function scopeProblem(unit: string, selector: string): string | null {
   const required = unit === "launcher" ? "#foreman-conversation" : "#conversation";
   const hosts = [...selector.matchAll(HOST_SCOPE)].map((match) => match[0]);
-  if (hosts.includes(required) && hosts.every((host) => host === required)) return null;
-  return `scope: expected ${required}, declared ${hosts.length > 0 ? hosts.join(" ") : "none"}`;
+  if (!hosts.includes(required) || hosts.some((host) => host !== required)) {
+    return `scope: expected ${required}, declared ${hosts.length > 0 ? hosts.join(" ") : "none"}`;
+  }
+  const compounds = selectorCompounds(selector);
+  const unitIndex = compounds.findLastIndex((compound) => compound.includes(`[data-unit="${unit}"]`));
+  const hostIndexes = compounds.flatMap((compound, index) => (compound.match(HOST_SCOPE) === null ? [] : [index]));
+  if (unit === "launcher" || unit === "panel") {
+    return hostIndexes.includes(unitIndex) ? null : `scope: expected ${required} on the unit, declared as an ancestor`;
+  }
+  return hostIndexes.some((index) => index < unitIndex)
+    ? null
+    : `scope: expected ${required} as an ancestor, declared on the unit`;
 }
 
 /**

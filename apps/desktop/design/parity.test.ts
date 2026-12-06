@@ -262,6 +262,25 @@ describe("compareParity", () => {
     ).toBe(true);
   });
 
+  it("appearance: a host ID compounded onto a descendant unit fails the ancestor relationship", () => {
+    const sameElement = indexHtml.replace(
+      '#conversation [data-unit="panel-head"]',
+      '#conversation[data-unit="panel-head"]',
+    );
+    expect(sameElement).not.toBe(indexHtml);
+    const report = compare({ indexHtml: sameElement });
+    console.log(formatParity(report));
+    expect(report.ok).toBe(false);
+    expect(
+      report.differences.some(
+        (difference) =>
+          difference.layer === "appearance" &&
+          difference.unit === "panel-head" &&
+          difference.detail.includes("scope"),
+      ),
+    ).toBe(true);
+  });
+
   it("appearance: an added media condition fails even when the width and motion breakpoints still match", () => {
     const added = indexHtml.replace(
       "</style>",
