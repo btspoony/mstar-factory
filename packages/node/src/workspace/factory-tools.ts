@@ -12,10 +12,14 @@ import {
   claimPendingIntent,
   listPendingIntents,
   markIntentCommitted,
+  probePendingIntent,
+  readIntentByKey,
   recordIntent,
   releasePendingIntentClaim,
+  withBusyTimeout,
   type FactoryNotepadDb,
   type IntentClaim,
+  type IntentProbe,
   type IntentRecord,
 } from "./intent-log.ts";
 
@@ -169,11 +173,14 @@ function writeActionAlarm(
   factoryId: FactoryId,
   intentId: string,
   reasonCode: CallerReasonCode,
+  claimToken: string,
 ): AlarmProjection | null {
   try {
     const written = recordAlarm(db, {
       factoryId,
       source: { code: "HUMAN_ACTION_REQUIRED", intentId, reasonCode },
+      // The alarm's own transaction refuses a claim that is no longer current and unexpired.
+      claim: { intentId, claimToken, resourceRef: `${IDENTITY_PREFIX}${reasonCode}` },
     });
     return written.ok ? written.value.alarm : null;
   } catch {
@@ -250,41 +257,73 @@ type PendingOutcome =
 
 /**
  * Second-caller settlement for a pending intent under this operation's identity. A live claim
- * belongs to the winning process: this waits up to the caller's deadline and reports that process's
- * original alarm, so a concurrent duplicate never marks a live escalation as abandoned. Only a
- * lapsed claim is taken over, and the takeover fences the previous owner's commit.
+ * belongs to the winning process: a read-only probe waits up to the caller's deadline and reports
+ * that process's original alarm, so a concurrent duplicate never takes a writer lock and never
+ * marks a live escalation as abandoned. Only a lapsed claim is taken over, and the takeover's lock
+ * wait is capped by the remaining budget so the deadline cannot be overrun.
  */
 function settlePendingEscalation(
   db: FactoryNotepadDb,
   factoryId: FactoryId,
   intentId: string,
-  waitMs: number,
+  deadline: number,
   clock: EscalationClock,
 ): PendingOutcome {
-  const deadline = clock.now() + waitMs;
   for (;;) {
-    let claim: Result<IntentClaim>;
+    // A read-only probe: no writer lock, so a contended writer cannot consume this budget here.
+    let probe: Result<IntentProbe>;
     try {
-      claim = claimPendingIntent(db, intentId, { nowMs: clock.now() });
+      probe = probePendingIntent(db, intentId);
     } catch {
       return { kind: "unconfirmed" };
     }
-    if (!claim.ok) return { kind: "unconfirmed" };
+    if (!probe.ok) return { kind: "unconfirmed" };
 
-    if (claim.value.outcome === "claimed") {
-      const marker = writeMarker(db, factoryId, intentId);
-      releaseClaim(db, intentId, claim.value.claimToken);
-      return marker === null ? { kind: "unconfirmed" } : { kind: "marker", marker };
-    }
-    if (claim.value.outcome === "settled") {
-      const { intent } = claim.value;
-      if (intent.state === "rolled_back") return { kind: "refused" };
+    const { intent, claimExpiresAt } = probe.value;
+    if (intent.state === "rolled_back") return { kind: "refused" };
+    if (intent.state === "committed") {
       const alarm = readAlarm(db, factoryId, intentId);
       return alarm === null ? { kind: "unconfirmed" } : { kind: "duplicate", alarm };
     }
-    // A live owner holds the claim; a bounded wait keeps this caller from inventing a marker.
-    if (clock.now() >= deadline) return { kind: "unconfirmed" };
-    clock.sleep(SETTLE_POLL_MS);
+
+    const now = clock.now();
+    if (claimExpiresAt !== null && claimExpiresAt > now) {
+      // A live owner holds the claim; wait without any writer lock, never fence it.
+      if (now >= deadline) return { kind: "unconfirmed" };
+      clock.sleep(SETTLE_POLL_MS);
+      continue;
+    }
+
+    // Only an absent or lapsed claim may be taken over, and only inside the remaining budget.
+    const remaining = deadline - now;
+    if (remaining <= 0) return { kind: "unconfirmed" };
+    let claim: Result<IntentClaim>;
+    try {
+      claim = withBusyTimeout(db, remaining, () =>
+        claimPendingIntent(db, intentId, { nowMs: now }),
+      );
+    } catch {
+      // SQLITE_BUSY after the bounded wait is a controlled failure, not a marker.
+      return { kind: "unconfirmed" };
+    }
+    if (!claim.ok || claim.value.outcome !== "claimed") continue;
+    const { claimToken } = claim.value;
+
+    if (clock.now() >= deadline) {
+      // The lock wait spent the budget: leave neither a marker nor a recovery claim behind.
+      withBusyTimeout(db, 0, () => releaseClaim(db, intentId, claimToken));
+      return { kind: "unconfirmed" };
+    }
+    const marker = withBusyTimeout(db, deadline - clock.now(), () =>
+      writeMarker(db, factoryId, intentId),
+    );
+    if (marker === null) {
+      withBusyTimeout(db, 0, () => releaseClaim(db, intentId, claimToken));
+      return { kind: "unconfirmed" };
+    }
+    // The marker is durable; a release that cannot run at once is covered by the claim expiry.
+    withBusyTimeout(db, 0, () => releaseClaim(db, intentId, claimToken));
+    return { kind: "marker", marker };
   }
 }
 
@@ -295,6 +334,7 @@ function existingIntent(
   requestId: string,
   intent: IntentRecord,
   clock: EscalationClock,
+  deadline: number,
 ): EscalationResult {
   if (intent.state === "committed") {
     const alarm = readAlarm(db, factoryId, intent.intentId);
@@ -314,13 +354,7 @@ function existingIntent(
     // A rolled-back identity recorded no effect; the request id is not reusable.
     return refused(factoryId, requestId, null, COPY.refused);
   }
-  const settled = settlePendingEscalation(
-    db,
-    factoryId,
-    intent.intentId,
-    DUPLICATE_WAIT_MS,
-    clock,
-  );
+  const settled = settlePendingEscalation(db, factoryId, intent.intentId, deadline, clock);
   if (settled.kind === "duplicate") {
     return envelope(
       factoryId,
@@ -351,11 +385,32 @@ function execute(
   input: EscalationInput,
   clock: EscalationClock,
 ): EscalationResult {
+  // Measured before the first writer lock, so an initial same-key lock wait also counts.
+  const duplicateDeadline = clock.now() + DUPLICATE_WAIT_MS;
+  const idempotencyKey = `${IDENTITY_PREFIX}${input.requestId}`;
+  // A redelivery settles from a read-only probe; only a new identity enters a writer transaction.
+  const resourceRef = `${IDENTITY_PREFIX}${input.reasonCode}`;
+  const existing = readIntentByKey(db, idempotencyKey);
+  if (existing !== null) {
+    const same =
+      existing.intentType === "tool_call" &&
+      existing.cellId === null &&
+      existing.resourceRef === resourceRef;
+    if (!same) {
+      return refused(
+        factoryId,
+        input.requestId,
+        "INTENT_IDEMPOTENCY_CONFLICT",
+        COPY.conflict(input.requestId),
+      );
+    }
+    return existingIntent(db, factoryId, input.requestId, existing, clock, duplicateDeadline);
+  }
   const recorded = recordIntent(db, {
     cellId: null,
     intentType: "tool_call",
-    resourceRef: `${IDENTITY_PREFIX}${input.reasonCode}`,
-    idempotencyKey: `${IDENTITY_PREFIX}${input.requestId}`,
+    resourceRef,
+    idempotencyKey,
   });
   if (!recorded.ok) {
     return recorded.error.code === "INTENT_IDEMPOTENCY_CONFLICT"
@@ -363,11 +418,18 @@ function execute(
       : refused(factoryId, input.requestId, null, COPY.refused);
   }
   if (recorded.value.outcome === "duplicate") {
-    return existingIntent(db, factoryId, input.requestId, recorded.value.intent, clock);
+    return existingIntent(
+      db,
+      factoryId,
+      input.requestId,
+      recorded.value.intent,
+      clock,
+      duplicateDeadline,
+    );
   }
   const { intent, claimToken } = recorded.value;
 
-  const alarm = writeActionAlarm(db, factoryId, intent.intentId, input.reasonCode);
+  const alarm = writeActionAlarm(db, factoryId, intent.intentId, input.reasonCode, claimToken);
   if (alarm === null) {
     releaseClaim(db, intent.intentId, claimToken);
     return failed(factoryId, input.requestId, intent.intentId);
@@ -480,7 +542,7 @@ export function reconcilePendingEscalations(
           db,
           owner.factoryId,
           intent.intentId,
-          RECOVERY_WAIT_MS,
+          clock.now() + RECOVERY_WAIT_MS,
           clock,
         );
         if (settled.kind === "unconfirmed") {

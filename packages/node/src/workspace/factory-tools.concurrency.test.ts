@@ -29,13 +29,10 @@ function openOwner(stateDir: string): FactoryNotepadOwner {
   return owner;
 }
 
-function delay(ms: number): Promise<void> {
-  // Cross-process lease timing: fake timers cannot advance another process's clock.
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
 interface RunningEscalation {
   readonly done: Promise<EscalationResult>;
+  /** Resolves once the child announced it read the live pending claim and is waiting. */
+  readonly observed: Promise<void>;
   readonly running: () => boolean;
   stop(): void;
 }
@@ -49,11 +46,16 @@ function startEscalation(stateDir: string, requestId: string, reasonCode: string
   );
   let stdout = "";
   let stderr = "";
+  let resolveObserved: () => void = () => undefined;
+  const observed = new Promise<void>((resolve) => {
+    resolveObserved = resolve;
+  });
   child.stdout.setEncoding("utf8").on("data", (chunk: string) => {
     stdout += chunk;
   });
   child.stderr.setEncoding("utf8").on("data", (chunk: string) => {
     stderr += chunk;
+    if (stderr.includes("observed-pending")) resolveObserved();
   });
   const done = new Promise<EscalationResult>((resolve, reject) => {
     child.once("error", reject);
@@ -71,7 +73,12 @@ function startEscalation(stateDir: string, requestId: string, reasonCode: string
   });
   // A test that abandons the process must not turn its close into an unhandled rejection.
   void done.catch(() => undefined);
-  return { done, running: () => child.exitCode === null, stop: () => child.kill("SIGKILL") };
+  return {
+    done,
+    observed,
+    running: () => child.exitCode === null,
+    stop: () => child.kill("SIGKILL"),
+  };
 }
 
 function codes(owner: FactoryNotepadOwner): readonly string[] {
@@ -102,14 +109,19 @@ describe("same-key escalation across processes", () => {
 
     const duplicate = startEscalation(stateDir, "req-live", "BLOCKED");
     try {
-      await delay(400);
-      // The duplicate found a live claim and waits for it instead of marking the intent abandoned.
+      // The child announces its first wait only after its read-only probe saw the live claim.
+      await duplicate.observed;
       expect(duplicate.running()).toBe(true);
       expect(listAlarms(owner.db, owner.factoryId).alarms).toEqual([]);
 
       const written = recordAlarm(owner.db, {
         factoryId: owner.factoryId,
         source: { code: "HUMAN_ACTION_REQUIRED", intentId, reasonCode: "BLOCKED" },
+        claim: {
+          intentId,
+          claimToken: recorded.value.claimToken,
+          resourceRef: "escalate_to_human:BLOCKED",
+        },
       });
       if (!written.ok) throw new Error(written.error.message);
       const committed = markIntentCommitted(owner.db, intentId, recorded.value.claimToken);

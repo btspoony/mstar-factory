@@ -2,10 +2,14 @@
  * Test-only process entry for `factory-tools.concurrency.test.ts`: performs one real
  * `escalate_to_human` in its own OS process and prints the envelope, so same-key claim contention
  * is exercised across processes rather than within one.
+ *
+ * Its first settlement wait announces `observed-pending` on stderr. That wait only happens after
+ * the process read a live pending claim, so the test can hold the winner back until the duplicate
+ * has genuinely observed the pending row.
  */
 import { openFactoryNotepad } from "./factory-notepad.ts";
 import { resolveFactoryRuntimeContext } from "./factory-runtime-context.ts";
-import { escalateToHuman } from "./factory-tools.ts";
+import { escalateToHuman, type EscalationClock } from "./factory-tools.ts";
 
 const [stateDir, factoryId, requestId, reasonCode] = process.argv.slice(2);
 if (
@@ -24,9 +28,22 @@ if (!resolved.ok) {
   process.exit(2);
 }
 
+const SLEEP_BUFFER = new Int32Array(new SharedArrayBuffer(4));
+let announced = false;
+const clock: EscalationClock = {
+  now: Date.now,
+  sleep: (ms) => {
+    if (!announced) {
+      announced = true;
+      process.stderr.write("observed-pending\n");
+    }
+    Atomics.wait(SLEEP_BUFFER, 0, 0, ms);
+  },
+};
+
 const owner = openFactoryNotepad(resolved.value);
 try {
-  process.stdout.write(JSON.stringify(escalateToHuman(owner, { requestId, reasonCode })));
+  process.stdout.write(JSON.stringify(escalateToHuman(owner, { requestId, reasonCode }, clock)));
 } finally {
   owner.close();
 }

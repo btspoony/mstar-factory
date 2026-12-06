@@ -306,19 +306,36 @@ export function ensureAlarmLogSchema(db: FactoryNotepadDb): void {
 }
 
 /**
+ * The claim an action alarm must still own inside its own write transaction: the exact intent, the
+ * current token, and the pending row's resource. A fenced or stale owner creates no effect.
+ */
+export interface AlarmClaim {
+  readonly intentId: string;
+  readonly claimToken: string;
+  readonly resourceRef: string;
+}
+
+/**
  * Appends one alarm and reports the row that owns its key. The duplicate check and the insert hold
  * the write lock together, so two processes racing one key record once; the same key with a
- * different reason code is refused and the original row is untouched.
+ * different reason code is refused and the original row is untouched. With a `claim`, the same
+ * transaction re-verifies that the caller still owns the pending, unexpired intent.
  */
 export function recordAlarm(
   db: FactoryNotepadDb,
   input: {
     readonly factoryId: FactoryId;
     readonly source: AlarmSource;
+    readonly claim?: AlarmClaim;
   },
 ): Result<{ readonly outcome: "recorded" | "duplicate"; readonly alarm: AlarmProjection }> {
-  if (!exactKeys(input, ["factoryId", "source"])) {
-    return err("ALARM_INVALID", "The alarm input accepts factoryId and source only", { field: "input" });
+  if (
+    !exactKeys(
+      input,
+      input.claim === undefined ? ["factoryId", "source"] : ["factoryId", "source", "claim"],
+    )
+  ) {
+    return err("ALARM_INVALID", "The alarm input accepts factoryId, source, and claim only", { field: "input" });
   }
   const factoryId = opaqueId(input.factoryId, "factoryId");
   if (!factoryId.ok) return factoryId;
@@ -327,8 +344,60 @@ export function recordAlarm(
 
   const { code, occurrenceId, intentId, reasonCode } = source.value;
 
+  let claim: AlarmClaim | undefined;
+  if (input.claim !== undefined) {
+    if (!exactKeys(input.claim, ["intentId", "claimToken", "resourceRef"])) {
+      return err("ALARM_INVALID", "An alarm claim accepts intentId, claimToken, and resourceRef only", {
+        field: "claim",
+      });
+    }
+    const claimIntentId = opaqueId(input.claim.intentId, "claim.intentId");
+    if (!claimIntentId.ok) return claimIntentId;
+    const claimToken = opaqueId(input.claim.claimToken, "claim.claimToken");
+    if (!claimToken.ok) return claimToken;
+    const resourceRef = opaqueId(input.claim.resourceRef, "claim.resourceRef");
+    if (!resourceRef.ok) return resourceRef;
+    if (intentId === null || claimIntentId.value !== intentId) {
+      return err("ALARM_INVALID", "The claim must own the alarm's intent", { field: "claim" });
+    }
+    claim = {
+      intentId: claimIntentId.value,
+      claimToken: claimToken.value,
+      resourceRef: resourceRef.value,
+    };
+  }
+
   db.connection.exec("BEGIN IMMEDIATE");
   try {
+    if (claim !== undefined) {
+      const owner = db.connection
+        .prepare(
+          `SELECT state, claim_token, claim_expires_at, resource_ref
+             FROM factory_intent_log WHERE intent_id = ?`,
+        )
+        .get(claim.intentId) as unknown as
+        | {
+            readonly state: string;
+            readonly claim_token: string | null;
+            readonly claim_expires_at: number | null;
+            readonly resource_ref: string;
+          }
+        | undefined;
+      if (
+        owner === undefined ||
+        owner.state !== "pending" ||
+        owner.claim_token !== claim.claimToken ||
+        owner.claim_expires_at === null ||
+        owner.claim_expires_at <= Date.now() ||
+        owner.resource_ref !== claim.resourceRef
+      ) {
+        db.connection.exec("COMMIT");
+        return err("CLAIM_LOST", "The action alarm requires the current live claim", {
+          intentId: claim.intentId,
+        });
+      }
+    }
+
     const existing = findByKey(db, factoryId.value as FactoryId, code, occurrenceId);
     if (existing !== undefined) {
       db.connection.exec("COMMIT");

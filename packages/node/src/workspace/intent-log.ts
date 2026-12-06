@@ -130,6 +130,15 @@ function findById(db: FactoryNotepadDb, intentId: string): IntentRow | undefined
     .get(intentId) as unknown as IntentRow | undefined;
 }
 
+/** Read-only same-key lookup, so a duplicate settles without entering a writer transaction. */
+export function readIntentByKey(
+  db: FactoryNotepadDb,
+  idempotencyKey: string,
+): IntentRecord | null {
+  const row = findByKey(db, idempotencyKey);
+  return row === undefined ? null : toRecord(row);
+}
+
 /** A freshly recorded intent is owned by the recording caller until the claim lapses. */
 export type RecordedIntent =
   | { readonly outcome: "recorded"; readonly intent: IntentRecord; readonly claimToken: string }
@@ -140,6 +149,40 @@ export type IntentClaim =
   | { readonly outcome: "claimed"; readonly intent: IntentRecord; readonly claimToken: string }
   | { readonly outcome: "pending"; readonly intent: IntentRecord }
   | { readonly outcome: "settled"; readonly intent: IntentRecord };
+
+/** The read-only state a waiting duplicate needs: no transaction, so no writer lock is taken. */
+export interface IntentProbe {
+  readonly intent: IntentRecord;
+  readonly claimExpiresAt: number | null;
+}
+
+/** Reads one intent and its claim expiry without starting a transaction or taking a lock. */
+export function probePendingIntent(db: FactoryNotepadDb, intentId: string): Result<IntentProbe> {
+  const row = db.connection
+    .prepare(
+      `SELECT ${COLUMNS}, claim_expires_at FROM factory_intent_log WHERE intent_id = ?`,
+    )
+    .get(intentId) as unknown as (IntentRow & { readonly claim_expires_at: number | null }) | undefined;
+  if (row === undefined) return err("NOT_FOUND", "No intent with that id", { intentId });
+  return ok({ intent: toRecord(row), claimExpiresAt: row.claim_expires_at });
+}
+
+/**
+ * Runs one write under a caller-defined lock budget. A duplicate's remaining deadline caps how long
+ * SQLite may wait for the writer lock, so a contended acquisition cannot overrun that deadline.
+ */
+export function withBusyTimeout<T>(
+  db: FactoryNotepadDb,
+  busyTimeoutMs: number,
+  run: () => T,
+): T {
+  db.connection.exec(`PRAGMA busy_timeout = ${Math.max(0, Math.floor(busyTimeoutMs))}`);
+  try {
+    return run();
+  } finally {
+    db.connection.exec(`PRAGMA busy_timeout = ${BUSY_TIMEOUT_MS}`);
+  }
+}
 
 /**
  * Commits a `pending` row before returning; the caller performs the side effect only after this

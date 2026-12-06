@@ -1,6 +1,7 @@
 import { mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, it } from "vitest";
 import { requestSleep } from "../domain/pipeline.js";
 import type { Factory } from "../domain/factory.js";
@@ -8,6 +9,7 @@ import {
   acknowledgeAlarm,
   ALARM_MESSAGES,
   listAlarms,
+  recordAlarm,
   type AlarmProjection,
 } from "./alarm-log.js";
 import { openFactoryNotepad, type FactoryNotepadOwner } from "./factory-notepad.js";
@@ -484,6 +486,48 @@ describe("pending escalation reconciliation", () => {
       owner.db.connection.exec("PRAGMA query_only = OFF");
     }
   });
+
+  it("refuses the old owner's action alarm after recovery fenced its claim", () => {
+    const owner = open();
+    const recorded = recordIntent(owner.db, {
+      cellId: null,
+      intentType: "tool_call",
+      resourceRef: "escalate_to_human:BLOCKED",
+      idempotencyKey: "escalate_to_human:req-stale-owner",
+    });
+    if (!recorded.ok || recorded.value.outcome !== "recorded") {
+      throw new Error("the paused owner's pending intent was not recorded");
+    }
+    const { intent, claimToken } = recorded.value;
+    const action = {
+      factoryId: owner.factoryId,
+      source: { code: "HUMAN_ACTION_REQUIRED" as const, intentId: intent.intentId, reasonCode: "BLOCKED" as const },
+      claim: { intentId: intent.intentId, claimToken, resourceRef: "escalate_to_human:BLOCKED" },
+    };
+    // The original owner writes its action alarm, then pauses before the terminal commit.
+    expect(recordAlarm(owner.db, action).ok).toBe(true);
+
+    // Its lease lapses; a recovery duplicate fences the claim and writes the pending marker.
+    owner.db.connection
+      .prepare("UPDATE factory_intent_log SET claim_expires_at = 0 WHERE intent_id = ?")
+      .run(intent.intentId);
+    const recovered = escalateToHuman(owner, {
+      requestId: "req-stale-owner",
+      reasonCode: "BLOCKED",
+    });
+    expect(recovered.status).toBe("reconciliation_required");
+    expect(recovered.alarm?.code).toBe("PENDING_TOOL_CALL");
+
+    // The paused owner resumes: its alarm transaction must refuse the stale claim.
+    const stale = recordAlarm(owner.db, action);
+    expect(stale.ok).toBe(false);
+    if (!stale.ok) expect(stale.error.code).toBe("CLAIM_LOST");
+    expect(
+      alarms(owner)
+        .map((alarm) => alarm.code)
+        .sort(),
+    ).toEqual(["HUMAN_ACTION_REQUIRED", "PENDING_TOOL_CALL"]);
+  });
 });
 
 describe("claim lease timing", () => {
@@ -529,5 +573,101 @@ describe("claim lease timing", () => {
     // The stalled winner still holds the claim and can commit; no marker was written for it.
     const committed = markIntentCommitted(owner.db, intentId, recorded.value.claimToken);
     expect(committed.ok).toBe(true);
+  });
+
+  it("probes a live claim read-only while another writer holds the SQLite lock", () => {
+    const owner = open();
+    const recorded = recordIntent(owner.db, {
+      cellId: null,
+      intentType: "tool_call",
+      resourceRef: "escalate_to_human:BLOCKED",
+      idempotencyKey: "escalate_to_human:req-read-only-probe",
+    });
+    if (!recorded.ok || recorded.value.outcome !== "recorded") {
+      throw new Error("the winner's pending intent was not recorded");
+    }
+    const intentId = recorded.value.intent.intentId;
+
+    // A concurrent writer holds the lock for the whole duplicate wait. A probe that took
+    // `BEGIN IMMEDIATE` would block here for the full busy timeout on every poll.
+    const blocker = new DatabaseSync(owner.db.path);
+    blocker.exec("BEGIN IMMEDIATE");
+    const started = Date.now();
+    try {
+      const duplicate = escalateToHuman(
+        owner,
+        { requestId: "req-read-only-probe", reasonCode: "BLOCKED" },
+        manualClock(),
+      );
+      expect(duplicate.status).toBe("failed");
+      expect(Date.now() - started).toBeLessThan(2_000);
+    } finally {
+      blocker.exec("ROLLBACK");
+      blocker.close();
+    }
+
+    expect(alarms(owner)).toEqual([]);
+    const claim = owner.db.connection
+      .prepare("SELECT claim_token, claim_expires_at FROM factory_intent_log WHERE intent_id = ?")
+      .get(intentId) as unknown as {
+      readonly claim_token: string;
+      readonly claim_expires_at: number;
+    };
+    expect(claim.claim_token).toBe(recorded.value.claimToken);
+    expect(claim.claim_expires_at).toBeGreaterThan(Date.now());
+  });
+
+  it("caps a contended takeover at the remaining deadline without a marker", () => {
+    const owner = open();
+    const recorded = recordIntent(owner.db, {
+      cellId: null,
+      intentType: "tool_call",
+      resourceRef: "escalate_to_human:BLOCKED",
+      idempotencyKey: "escalate_to_human:req-lock-budget",
+    });
+    if (!recorded.ok || recorded.value.outcome !== "recorded") {
+      throw new Error("the lapsed intent was not recorded");
+    }
+    const intentId = recorded.value.intent.intentId;
+    // An orphaned claim is takeover-eligible; only the duplicate deadline may stop the takeover.
+    owner.db.connection
+      .prepare("UPDATE factory_intent_log SET claim_expires_at = 0 WHERE intent_id = ?")
+      .run(intentId);
+
+    const blocker = new DatabaseSync(owner.db.path);
+    blocker.exec("BEGIN IMMEDIATE");
+    const started = Date.now();
+    // Each read advances 4.8 s, so the takeover sees ~200 ms of budget left when it must wait.
+    let virtual = 0;
+    const clock: EscalationClock = {
+      now: () => (virtual += 4_800),
+      sleep: () => {
+        throw new Error("an orphaned claim must be taken over or failed, never polled");
+      },
+    };
+    try {
+      const duplicate = escalateToHuman(
+        owner,
+        { requestId: "req-lock-budget", reasonCode: "BLOCKED" },
+        clock,
+      );
+      expect(duplicate.status).toBe("failed");
+      expect(duplicate.code).toBeNull();
+      expect(Date.now() - started).toBeLessThan(2_000);
+    } finally {
+      blocker.exec("ROLLBACK");
+      blocker.close();
+    }
+
+    expect(alarms(owner)).toEqual([]);
+    const claim = owner.db.connection
+      .prepare("SELECT claim_token, claim_expires_at FROM factory_intent_log WHERE intent_id = ?")
+      .get(intentId) as unknown as {
+      readonly claim_token: string;
+      readonly claim_expires_at: number;
+    };
+    // The budget expired before the takeover committed: no marker, no claim consumption.
+    expect(claim.claim_token).toBe(recorded.value.claimToken);
+    expect(claim.claim_expires_at).toBe(0);
   });
 });

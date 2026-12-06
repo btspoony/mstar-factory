@@ -9,6 +9,7 @@ import {
   listAlarms,
   recordAlarm,
   MAX_ALARM_READ_LIMIT,
+  type AlarmClaim,
   type AlarmProjection,
   type CallerReasonCode,
 } from "./alarm-log.js";
@@ -273,6 +274,57 @@ describe("recordAlarm", () => {
     const listed = listAlarms(owner.db, owner.factoryId).alarms;
     expect(listed.map((alarm) => alarm.reasonCode)).toEqual(["ACTION_REQUIRED"]);
     expect(listed[0]?.message).toBe(ALARM_MESSAGES.ACTION_REQUIRED);
+    expect(rowCount(owner)).toBe(1);
+  });
+
+  it("records an action alarm only under the current unexpired claim of its intent", () => {
+    const owner = open(newDir("mstar-alarm-"));
+    const recorded = recordIntent(owner.db, {
+      cellId: null,
+      intentType: "tool_call",
+      resourceRef: "escalate_to_human:BLOCKED",
+      idempotencyKey: "escalate_to_human:req-claim",
+    });
+    if (!recorded.ok || recorded.value.outcome !== "recorded") {
+      throw new Error("the claim fixture was not recorded");
+    }
+    const { intent, claimToken } = recorded.value;
+    const claim = (overrides: Partial<AlarmClaim> = {}): AlarmClaim => ({
+      intentId: intent.intentId,
+      claimToken,
+      resourceRef: "escalate_to_human:BLOCKED",
+      ...overrides,
+    });
+    const input = (claimOverride: AlarmClaim = claim()) => ({
+      factoryId: owner.factoryId,
+      source: {
+        code: "HUMAN_ACTION_REQUIRED" as const,
+        intentId: intent.intentId,
+        reasonCode: "BLOCKED" as const,
+      },
+      claim: claimOverride,
+    });
+
+    // The live matching claim records the one action alarm.
+    expect(recordAlarm(owner.db, input()).ok).toBe(true);
+
+    // A replaced token and a changed intent resource both refuse inside the alarm transaction.
+    for (const stale of [
+      claim({ claimToken: "other-token" }),
+      claim({ resourceRef: "escalate_to_human:OTHER" }),
+    ]) {
+      const refused = recordAlarm(owner.db, input(stale));
+      expect(refused.ok).toBe(false);
+      if (!refused.ok) expect(refused.error.code).toBe("CLAIM_LOST");
+    }
+
+    // A lapsed expiry is equally fenced: no second row and no new effect.
+    owner.db.connection
+      .prepare("UPDATE factory_intent_log SET claim_expires_at = 0 WHERE intent_id = ?")
+      .run(intent.intentId);
+    const lapsed = recordAlarm(owner.db, input());
+    expect(lapsed.ok).toBe(false);
+    if (!lapsed.ok) expect(lapsed.error.code).toBe("CLAIM_LOST");
     expect(rowCount(owner)).toBe(1);
   });
 
