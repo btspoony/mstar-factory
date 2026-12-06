@@ -589,6 +589,55 @@ describe("compareParity", () => {
     expect(details).toContain(`${declaredKey}: not in the baseline`);
   });
 
+  it("appearance: a quoted parenthesis in a function-form condition keeps the context", () => {
+    const dotRule =
+      '      @media (prefers-reduced-motion: no-preference) {\n        #conversation [data-unit="thinking"] .thinking-dots i {\n          animation: blink 1.2s infinite;\n        }';
+    const dotKey = '@media (prefers-reduced-motion: no-preference) [data-unit="thinking"] .thinking-dots i|animation';
+    const scoped = (condition: string): string =>
+      `      ${condition} {\n        #conversation [data-unit="thinking"] .thinking-dots>i {\n          animation: blink 1.2s infinite;\n        }\n      }\n      @media (prefers-reduced-motion: no-preference) {`;
+    const withDotKey = (replacement: string): ConversationFixture["styles"] =>
+      Object.fromEntries(
+        Object.entries(fixture.styles).map(([unit, bucket]) => [
+          unit,
+          Object.fromEntries(
+            Object.entries(bucket).map(([name, value]) => [name === dotKey ? replacement : name, value]),
+          ),
+        ]),
+      );
+
+    // The same condition — a quoted parenthesis and an escaped quote — matches in both directions.
+    const quoted = '@supports selector([data-label="("])';
+    const quotedKey = `${quoted} [data-unit="thinking"] .thinking-dots > i|animation`;
+    const matched = compare({
+      fixture: { ...fixture, styles: withDotKey(quotedKey) },
+      indexHtml: indexHtml.replace(dotRule, scoped(quoted)),
+    });
+    console.log(formatParity(matched));
+    expect(matched.ok).toBe(true);
+
+    const escaped = '@supports selector([data-label="a\\"("])';
+    const escapedKey = `${escaped} [data-unit="thinking"] .thinking-dots > i|animation`;
+    const escapedMatch = compare({
+      fixture: { ...fixture, styles: withDotKey(escapedKey) },
+      indexHtml: indexHtml.replace(dotRule, scoped(escaped)),
+    });
+    console.log(formatParity(escapedMatch));
+    expect(escapedMatch.ok).toBe(true);
+
+    // A different quoted value is still a different condition.
+    const other = '@supports selector([data-label=")"])';
+    const otherKey = `${other} [data-unit="thinking"] .thinking-dots > i|animation`;
+    const report = compare({
+      fixture: { ...fixture, styles: withDotKey(quotedKey) },
+      indexHtml: indexHtml.replace(dotRule, scoped(other)),
+    });
+    console.log(formatParity(report));
+    expect(report.ok).toBe(false);
+    const details = report.differences.map((difference) => difference.detail);
+    expect(details).toContain(`${quotedKey}: expected blink 1.2s infinite, not declared`);
+    expect(details).toContain(`${otherKey}: not in the baseline`);
+  });
+
   it("appearance: a pseudo-classed host rule cannot carry an inherited global", () => {
     const hovered = indexHtml
       .replace("        color: var(--ink);\n", "")

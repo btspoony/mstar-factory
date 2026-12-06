@@ -112,14 +112,22 @@ function normalizeSelector(selector: string): string {
 /** Words that continue an at-rule prelude; no selector in either document starts with one. */
 const CONTEXT_WORD = /^(?:and|or|not|only|to|all|print|screen|speech)$/i;
 
-/** The index just past the parentheses that open at `index`, nesting counted. */
+/** The index just past the parentheses that open at `index`, nesting counted outside quoted strings. */
 function skipParentheses(text: string, index: number): number {
   let depth = 0;
-  do {
-    if (text[index] === "(") depth += 1;
-    else if (text[index] === ")") depth -= 1;
+  while (index < text.length) {
+    const character = text[index];
+    if (character === '"' || character === "'") {
+      index += 1;
+      while (index < text.length && text[index] !== character) index += text[index] === "\\" ? 2 : 1;
+      index += 1;
+      continue;
+    }
+    if (character === "(") depth += 1;
+    else if (character === ")") depth -= 1;
     index += 1;
-  } while (index < text.length && depth > 0);
+    if (depth === 0) break;
+  }
   return index;
 }
 
