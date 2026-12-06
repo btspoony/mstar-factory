@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, readdir, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -207,6 +207,18 @@ describe("registry membership", () => {
     const unopened = isRegisteredFactory(unopenable, "factory-1");
     expect(unopened.ok).toBe(false);
     if (!unopened.ok) expect(unopened.error.code).toBe("FACTORY_REGISTRY_UNAVAILABLE");
+
+    // A regular file as the state directory resolves, but probing its database fails with ENOTDIR:
+    // an access error, never proof that nothing is registered.
+    const notADirectory = await newStateDir();
+    const stateFile = join(notADirectory, "state-file");
+    await writeFile(stateFile, "");
+    const misdirected = isRegisteredFactory(stateFile, "factory-1");
+    expect(misdirected.ok).toBe(false);
+    if (!misdirected.ok) {
+      expect(misdirected.error.code).toBe("FACTORY_REGISTRY_UNAVAILABLE");
+      expect(misdirected.error.message).toBe("The Hub registry could not be read");
+    }
 
     // A table whose columns drifted from the registry schema fails the membership query.
     const unreadable = await newStateDir();

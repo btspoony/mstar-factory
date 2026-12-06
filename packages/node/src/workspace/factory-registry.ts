@@ -1,4 +1,4 @@
-import { existsSync, realpathSync } from "node:fs";
+import { realpathSync, statSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { err, ok, type Factory, type FactoryId, type FactoryRunState, type Result } from "../domain/index.ts";
@@ -107,7 +107,14 @@ export function isRegisteredFactory(stateDir: string, factoryId: string): Result
   } catch {
     return err("FACTORY_ROOT_UNSAFE", "The Hub state directory does not resolve");
   }
-  if (!existsSync(join(canonical, HUB_STATE_DB))) return ok(false);
+  // Only a genuinely absent database proves no registration; any other filesystem error (a regular
+  // file where the state dir should be, a permission failure) is an unreadable registry, not absence.
+  try {
+    statSync(join(canonical, HUB_STATE_DB));
+  } catch (cause) {
+    if ((cause as NodeJS.ErrnoException).code === "ENOENT") return ok(false);
+    return err("FACTORY_REGISTRY_UNAVAILABLE", "The Hub registry could not be read");
+  }
   let db: DatabaseSync;
   try {
     db = new DatabaseSync(join(canonical, HUB_STATE_DB), { readOnly: true, timeout: 5_000 });

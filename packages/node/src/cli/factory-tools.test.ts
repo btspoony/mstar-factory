@@ -7,6 +7,7 @@ import {
   realpathSync,
   rmSync,
   symlinkSync,
+  writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -287,6 +288,27 @@ describe("factory-tools cli", () => {
     // No registry database at all still means nothing was registered, not that it is unreadable.
     const absent = run(argvFor(newStateDir(), "req-absent", "ACTION_REQUIRED"));
     expect(absent.body).toMatchObject({ status: "refused", code: "FACTORY_NOT_REGISTERED" });
+  });
+
+  it("reports an inaccessible registry path as unavailable without a raw diagnostic", () => {
+    const stateFile = join(newStateDir(), "state-file");
+    writeFileSync(stateFile, "");
+
+    const { code, raw, body } = run(argvFor(stateFile, "req-file-state", "ACTION_REQUIRED"));
+    expect(code).toBe(1);
+    expect(body).toEqual({
+      operation: "escalate_to_human",
+      status: "refused",
+      code: "FACTORY_REGISTRY_UNAVAILABLE",
+      factoryId: "factory-1",
+      requestId: "req-file-state",
+      intentId: null,
+      alarm: null,
+      message:
+        "The factory registry could not be read. The escalation was refused and no new alarm was recorded.",
+    });
+    expect(raw).not.toContain(stateFile);
+    expect(raw).not.toContain("ENOTDIR");
   });
 
   it("refuses an unresolvable state dir and an unsafe registered factory root", () => {
