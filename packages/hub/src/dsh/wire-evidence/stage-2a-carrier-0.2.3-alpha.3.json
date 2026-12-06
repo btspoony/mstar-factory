@@ -1,0 +1,431 @@
+{
+  "pin": "0.2.3-alpha.3",
+  "stage": "2A",
+  "plan": "33-foreman-mcp-carrier-readiness",
+  "description": "Curated and redacted Stage-2A carrier evidence. Observed values come from the accepted Task 1 pinned spike; scripted values come from the accepted Task 2/3 focused tests. No live provider, device, cloud, or production-scale run is claimed.",
+  "source": {
+    "base": "d80c7a741b532dd5d1c42d2fc5c035018b853033",
+    "task1SpikeHead": "32e29a81dfb7bc6588e31245c6d3f86b25b97604",
+    "task2ReviewHead": "71351e5c01461de20cab68ecb92088135c3405a4",
+    "task3ReviewHead": "34b724f014a80667ad8651dc75a1b98ac1c4fcd8",
+    "spikeRunAt": "2026-12-06T21:33:17.714Z",
+    "task1Verdict": "conditional-go; scope: Task 2 implementation only",
+    "task1EvidenceDigest": "d002bfe0402980aed42f776a19f499fab76389c4a07d1d4d90c2d3ed4c148ce7",
+    "task1EvidenceDigestScope": "23 phase0 artifacts excluding phase0-report.json; integrity check only, not a signature or external timestamp",
+    "harnessEvidenceDir": ".mstar/sdd/33-foreman-mcp-carrier-readiness/phase0",
+    "reports": [
+      ".mstar/sdd/33-foreman-mcp-carrier-readiness/task-1-report.md",
+      ".mstar/sdd/33-foreman-mcp-carrier-readiness/task-2-report.md",
+      ".mstar/sdd/33-foreman-mcp-carrier-readiness/task-3-report.md",
+      ".mstar/sdd/33-foreman-mcp-carrier-readiness/task-4-report.md"
+    ]
+  },
+  "environment": {
+    "dsh": "0.2.3-alpha.3",
+    "node": "v24.22.3",
+    "mcpServer": "@modelcontextprotocol/server@2.2.0",
+    "pinnedClient": "@modelcontextprotocol/client@2.2.0",
+    "pinnedCore": "@modelcontextprotocol/core@2.2.0",
+    "negotiatedProtocolVersion": "2025-11-25",
+    "provider": "loopback mock OpenAI-completions; not a live provider"
+  },
+  "profileRows": {
+    "form": "one static insert in each overlay plus a disabled base resource row; --patch replaces a row's whole config",
+    "headless": {
+      "rowPresent": true,
+      "resourceRowDisabled": true,
+      "managerDisabled": null,
+      "managerNote": "the shipped headless bundle has no mcp-manager row",
+      "config": {
+        "transport": "stdio",
+        "serverName": "factory",
+        "command": "!!js process.execPath",
+        "args": ["!!js process.env.MSTAR_FACTORY_MCP_ENTRY"],
+        "env": {
+          "MSTAR_FACTORY_ID": "!!js process.env.MSTAR_FACTORY_ID",
+          "MSTAR_FACTORY_DIR": "!!js process.env.MSTAR_FACTORY_DIR",
+          "MSTAR_FACTORY_READY_DIR": "!!js process.env.MSTAR_FACTORY_READY_DIR"
+        },
+        "cwd": "!!js process.env.MSTAR_FACTORY_DIR",
+        "startupTimeoutMs": 10000,
+        "toolCallTimeoutMs": 60000,
+        "closeTimeoutMs": 5000,
+        "failOnStartupError": true,
+        "reconnect": { "enabled": false },
+        "toolLoading": "eager",
+        "expandTemplates": false
+      }
+    },
+    "sdk": {
+      "rowPresent": true,
+      "resourceRowDisabled": true,
+      "managerDisabled": true,
+      "startupWaitMs": 0,
+      "config": {
+        "transport": "stdio",
+        "serverName": "factory",
+        "command": "!!js process.execPath",
+        "args": ["!!js process.env.MSTAR_FACTORY_MCP_ENTRY"],
+        "env": {
+          "MSTAR_FACTORY_ID": "!!js process.env.MSTAR_FACTORY_ID",
+          "MSTAR_FACTORY_DIR": "!!js process.env.MSTAR_FACTORY_DIR",
+          "MSTAR_FACTORY_READY_DIR": "!!js process.env.MSTAR_FACTORY_READY_DIR"
+        },
+        "cwd": "!!js process.env.MSTAR_FACTORY_DIR",
+        "startupTimeoutMs": 10000,
+        "toolCallTimeoutMs": 60000,
+        "closeTimeoutMs": 5000,
+        "failOnStartupError": true,
+        "reconnect": { "enabled": false },
+        "toolLoading": "eager",
+        "expandTemplates": false
+      }
+    }
+  },
+  "roster": {
+    "defaultBeforeResourceClosure": [
+      "list_mcp_resource_templates",
+      "list_mcp_resources",
+      "mcp__factory__escalate_to_human",
+      "read_mcp_resource"
+    ],
+    "readyModelRoster": ["mcp__factory__escalate_to_human"],
+    "exactOne": true,
+    "observedRequests": 6,
+    "note": "the default roster is the Task 1 measured counter-example; the ready roster is what every recorded successful provider request advertised"
+  },
+  "tool": {
+    "name": "escalate_to_human",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "requestId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "reasonCode": {
+          "type": "string",
+          "enum": ["ACTION_REQUIRED", "CLARIFICATION_REQUIRED", "REVIEW_REQUIRED", "BLOCKED", "OTHER"]
+        }
+      },
+      "required": ["requestId", "reasonCode"],
+      "additionalProperties": false
+    },
+    "systemOnlyAlarmValues": ["CARRIER_UNAVAILABLE", "RECONCILIATION_REQUIRED"],
+    "closedInput": {
+      "cases": 16,
+      "refused": 16,
+      "shapes": [
+        "legacy summary",
+        "legacy message",
+        "legacy detail",
+        "unknown field",
+        "system-only CARRIER_UNAVAILABLE",
+        "system-only RECONCILIATION_REQUIRED",
+        "case variant",
+        "alias",
+        "empty requestId",
+        "oversized requestId",
+        "padded requestId",
+        "control-character requestId",
+        "numeric requestId",
+        "missing reasonCode",
+        "factoryId override",
+        "factoryDir override"
+      ],
+      "rowsBeforeAndAfter": { "alarms": 1, "intents": 1 }
+    },
+    "callSequence": {
+      "first": "escalated",
+      "identicalRedelivery": "duplicate with the original intentId and alarmId",
+      "changedReasonCode": "refused with INTENT_IDEMPOTENCY_CONFLICT and no new rows",
+      "transportIdNote": "JSON-RPC ids were reused while requestId stayed the idempotency key"
+    },
+    "twoProcessRace": {
+      "statuses": ["escalated", "duplicate"],
+      "actionAlarmsForRequest": 1,
+      "changedReasonUnderSameId": "refused with INTENT_IDEMPOTENCY_CONFLICT"
+    }
+  },
+  "readiness": {
+    "receiptPath": "<factoryDir>/runtime/<sha256(attemptId)>/mcp-ready.json",
+    "attemptFile": "<readyDir>/attempt.json",
+    "receiptFields": ["factoryId", "attemptId", "serverName", "protocolVersion", "tools", "readyAt"],
+    "receiptBeforeToolsList": false,
+    "receiptAfterToolsList": true,
+    "receiptWrite": "atomic tmp plus link; a different existing receipt is never replaced",
+    "directories": { "attemptDirectoryMode": "0700", "receiptFileMode": "0600" },
+    "acceptedCase": "factoryId, attemptId, serverName, protocolVersion 2025-11-25 and exactly [escalate_to_human] all match",
+    "refusedCases": [
+      "stale-attempt",
+      "malformed-missing-field",
+      "malformed-tools",
+      "wrong-factory",
+      "wrong-attempt",
+      "wrong-server",
+      "wrong-protocol",
+      "wrong-roster-extra",
+      "wrong-roster-empty",
+      "absent"
+    ],
+    "conflictingWriteProbe": {
+      "attemptFileReplaced": "conflict:2",
+      "storedReceiptAttempt": "conflict:1",
+      "unchanged": true,
+      "staleAttemptStillStored": true,
+      "refusalLogged": true
+    }
+  },
+  "channels": {
+    "headless": {
+      "ready": {
+        "gate": "accepted",
+        "waitedMs": 1033,
+        "stdinWrites": 1,
+        "stdinBytes": 39,
+        "receiptPresent": true,
+        "provider": "loopback mock"
+      },
+      "delayedServer": {
+        "gate": "absent",
+        "waitedMs": 15018,
+        "stdinWrites": 0,
+        "stdinBytes": 0,
+        "providerRequests": 0,
+        "receiptPresent": false,
+        "classifiedByStartupTimeout": true,
+        "groupGone": true
+      },
+      "failingOrWrongRoster": {
+        "source": "scripted Task 3 tests",
+        "tests": [
+          "packages/hub/src/dsh/runner.test.ts::writes no stdin when the receipt never arrives and kills the tree",
+          "packages/hub/src/dsh/runner.test.ts::refuses a wrong roster before any stdin",
+          "packages/hub/src/dsh/runner.test.ts::refuses a failing child before any stdin"
+        ]
+      }
+    },
+    "sdk": {
+      "ready": {
+        "gate": "accepted",
+        "waitedMs": 0,
+        "initializeMs": 997,
+        "providerRequestsDuring": 0,
+        "provider": "loopback mock"
+      },
+      "delayedServer": {
+        "gate": "absent",
+        "waitedMs": 12022,
+        "initializeSucceeded": true,
+        "initializeMs": 10718,
+        "providerRequestsDuring": 0,
+        "note": "initialize success alone is not readiness; fail-open pinned dsh continued without the tool"
+      },
+      "failingOrWrongRoster": {
+        "source": "scripted Task 3 tests",
+        "tests": [
+          "packages/hub/src/dsh/sdk-runner.test.ts::opens only after the exact receipt and then prompts",
+          "packages/hub/src/dsh/sdk-runner.test.ts::refuses a session whose receipt never arrives and kills the tree",
+          "packages/hub/src/dsh/sdk-runner.test.ts::refuses a wrong roster before any prompt",
+          "packages/hub/src/dsh/sdk-runner.test.ts::maps an initialize failure on the carrier path to CARRIER_UNAVAILABLE"
+        ]
+      }
+    }
+  },
+  "carrierUnavailable": {
+    "outcome": "aborted",
+    "reason": "carrier-unavailable",
+    "actionTaken": false,
+    "providerRequested": false,
+    "alarmCode": "CARRIER_UNAVAILABLE",
+    "alarmReasonCode": "CARRIER_UNAVAILABLE",
+    "alarmMessage": "The factory action carrier is unavailable.",
+    "outcomeMessage": "The factory action carrier is unavailable. No action was taken and no model request was sent. An operator alarm has been recorded.",
+    "noAlarmOutcomeSuffix": "The operator alarm could not be durably recorded.",
+    "dedupe": "a second record for the same attempt returns duplicate with the original alarm",
+    "alarmsForAttempt": 1,
+    "key": "claimed attempt id"
+  },
+  "projection": {
+    "sqlFocus": "all six persisted alarm rows for the caller-selectable codes",
+    "sqlColumns": [
+      "alarm_id",
+      "factory_id",
+      "alarm_type",
+      "code",
+      "occurrence_id",
+      "intent_id",
+      "reason_code",
+      "state",
+      "created_at",
+      "acknowledged_at",
+      "acknowledged_by"
+    ],
+    "messagePersisted": false,
+    "derivedMessageMatchesFixedCopy": true,
+    "readProjections": 6,
+    "mcpReceipts": 5,
+    "hostileInput": "a credential-shaped requestId canary appeared in no alarm row or alarm message"
+  },
+  "acknowledgement": {
+    "operatorIdSource": "Hub startup MSTAR_OPERATOR_ID only",
+    "validIdRecorded": true,
+    "secondAcknowledgementPreservedFirstActorAndTime": true,
+    "refusals": ["missing", "email-shaped", "display name with a space", "request-body actor field"],
+    "alarmAndIntentCountsUnchanged": { "alarms": 6, "intents": 6 },
+    "operatorInDshOrMcpEnv": false,
+    "operatorInSchema": false
+  },
+  "cost": {
+    "unit": "serialized MCP payload bytes, not full provider request bodies",
+    "budget": {
+      "zeroToolListBytes": 256,
+      "oneToolListBytes": 4096,
+      "futureRosterListBytes": 16384,
+      "toolCallArgumentsBytes": 512
+    },
+    "observed": {
+      "zeroToolListBytes": 12,
+      "oneToolListBytes": 333,
+      "futureRosterListBytes": 2936,
+      "toolCallArgumentsBytes": 62
+    },
+    "withinBudget": { "zero": true, "one": true, "future": true, "call": true },
+    "futureRosterNote": "nine synthetic cloned descriptors; not a real candidate roster and not a prompt-token measurement"
+  },
+  "process": {
+    "headlessGrouping": "kernel pgid of the MCP server equalled the dsh leader pgid while both were alive",
+    "sdkGrouping": "not kernel-measured; only the server's self-reported pgid exists, so not claimed",
+    "eof": "closing the pinned client's stdio exited the server within 5 s",
+    "channelKill": "SIGKILL to the dsh process group left no MCP descendant",
+    "hubStopStandIn": "group kill stand-in left no descendant; real Hub shutdown ordering is Task 3 code, not this probe",
+    "receiptLifetime": "a crashed attempt's receipt is refused for another attempt; attempt directories are unique and 0700",
+    "attemptDirectoriesObserved": 10
+  },
+  "invariants": [
+    {
+      "id": "startup-reconciliation",
+      "contract": "registered-factory startup owner-open and reconciliation, bounded per-batch validation/aggregation, exact marker intentId and reasonCode matching, no full pending receipt array",
+      "tests": [
+        "packages/node/src/workspace/factory-tools.test.ts::reconciles a backlog larger than one batch in bounded keyset batches",
+        "packages/node/src/workspace/factory-tools.test.ts::refuses a stored marker whose source does not match the pending intent",
+        "packages/node/src/workspace/factory-tools.test.ts::confirms an existing marker by read without starting a write transaction",
+        "packages/hub/src/serve.test.ts::refuses startup when a stored reconciliation marker names another intent",
+        "packages/hub/src/serve.test.ts::refuses startup when the restart marker cannot be written",
+        "packages/hub/src/serve.test.ts::refuses startup when restart reconciliation cannot read the notepad"
+      ],
+      "acceptedEvidence": "Plan 32 PM Acceptance Approve; Task 3 review Approved"
+    },
+    {
+      "id": "claim-and-fencing",
+      "contract": "durable same-key claim with opaque token, expiry above every protected busy timeout, fenced final commit, action-alarm transaction verifies the current unexpired claim",
+      "tests": [
+        "packages/node/src/workspace/factory-tools.test.ts::refuses the old owner's action alarm after recovery fenced its claim",
+        "packages/node/src/workspace/alarm-log.test.ts::records an action alarm only under the current unexpired claim of its intent",
+        "packages/node/src/workspace/factory-tools.concurrency.test.ts::waits for a live winner and returns its committed alarm without a marker",
+        "packages/node/src/workspace/factory-tools.concurrency.test.ts::takes over a crashed owner's lapsed claim without replaying the escalation",
+        "packages/node/src/workspace/factory-tools.test.ts::keeps startup recovery's writer wait at the 5 s bound"
+      ],
+      "acceptedEvidence": "Plan 32 PM Acceptance Approve; Task 1 re-observed through the focused tests"
+    },
+    {
+      "id": "duplicate-deadline-probes",
+      "contract": "read-only live/settled probe before any writer lock or takeover; busy timeout min(5 s, remaining budget); post-read fresh-time resampling; direct committed-hit fresh-time check; every poll sleep capped by the remaining budget",
+      "tests": [
+        "packages/node/src/workspace/factory-tools.test.ts::probes a live claim read-only while another writer holds the SQLite lock",
+        "packages/node/src/workspace/factory-tools.test.ts::fails a duplicate at its own deadline without fencing or consuming a live claim",
+        "packages/node/src/workspace/factory-tools.test.ts::caps a contended takeover at the remaining deadline without a marker",
+        "packages/node/src/workspace/factory-tools.test.ts::caps a first-read-miss insert at the remaining deadline",
+        "packages/node/src/workspace/factory-tools.test.ts::fails a pending settlement whose probe read crosses the deadline",
+        "packages/node/src/workspace/factory-tools.test.ts::fails a committed redelivery read after the deadline",
+        "packages/node/src/workspace/factory-tools.test.ts::fails a committed redelivery whose action alarm read crosses the deadline",
+        "packages/node/src/workspace/factory-tools.test.ts::caps its last poll at the deadline and fails a settlement observed after it"
+      ],
+      "acceptedEvidence": "Plan 32 PM Acceptance Approve"
+    },
+    {
+      "id": "first-read-miss-deadlines",
+      "contract": "absolute deadline checked before lock entry and again inside the recordIntent transaction after acquisition with rollback",
+      "tests": [
+        "packages/node/src/workspace/factory-tools.test.ts::fails a first-read miss that meets a committed rival under the lock at expiry",
+        "packages/node/src/workspace/factory-tools.test.ts::refuses an expired first-read miss before inserting a claim",
+        "packages/node/src/workspace/factory-tools.test.ts::refuses a first-read miss whose budget is spent before the lock"
+      ],
+      "acceptedEvidence": "Plan 32 PM Acceptance Approve"
+    },
+    {
+      "id": "expired-claim-takeover",
+      "contract": "expired-claim takeover and marker insertion in one transaction; lock-internal deadline rollback leaves no claim change, marker or recovery token; live winner never classified as abandoned",
+      "tests": [
+        "packages/node/src/workspace/factory-tools.test.ts::refuses an expired virtual deadline under the lock without a marker",
+        "packages/node/src/workspace/factory-tools.test.ts::counts a marker written during the takeover as confirmed, not written",
+        "packages/node/src/workspace/factory-tools.test.ts::refuses a live claim from the request path without sleeping, then settles it after expiry",
+        "packages/node/src/workspace/factory-tools.test.ts::waits out a live claim at startup and settles it once the claim lapses"
+      ],
+      "acceptedEvidence": "Plan 32 PM Acceptance Approve"
+    },
+    {
+      "id": "crash-windows",
+      "contract": "intent-before-effect; a durable alarm with an unconfirmed commit returns reconciliation_required; restart reports the pending intent and never replays it",
+      "tests": [
+        "packages/node/src/workspace/factory-tools.test.ts::records the pending intent before the alarm and returns the contract envelope",
+        "packages/node/src/workspace/factory-tools.test.ts::returns reconciliation_required when the alarm is durable but the commit is unconfirmed",
+        "packages/node/src/workspace/factory-tools.test.ts::reports the pending intent after restart without replaying it",
+        "packages/node/src/workspace/factory-tools.test.ts::keeps the intent pending when the alarm cannot be written"
+      ],
+      "acceptedEvidence": "Plan 32 PM Acceptance Approve"
+    },
+    {
+      "id": "controlled-diagnostics",
+      "contract": "public refusal/failure codes with no paths, filesystem details, raw invalid identity or raw diagnostics; FACTORY_NOTEPAD_OPEN_FAILED is the sole public notepad-open code",
+      "tests": [
+        "packages/hub/src/serve.test.ts::projects resolver refusals over HTTP without paths or filesystem details",
+        "packages/node/src/cli/factory-tools.test.ts::refuses a path-shaped factory selection without echoing it",
+        "packages/node/src/cli/factory-tools.test.ts::reports a notepad that cannot be opened as a controlled failure",
+        "packages/node/src/cli/factory-tools.test.ts::produces identical logical receipts and state transitions"
+      ],
+      "acceptedEvidence": "Plan 32 PM Acceptance Approve; Task 3 review Approved"
+    },
+    {
+      "id": "operator-identity",
+      "contract": "MSTAR_OPERATOR_ID is Hub-startup only, validated against ^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$, never forwarded to dsh/MCP/model, and acknowledgement never resolves or blocks sleep",
+      "tests": [
+        "packages/hub/src/serve.test.ts::refuses acknowledgement when the startup operator id is missing or invalid",
+        "packages/node/src/workspace/alarm-log.test.ts::refuses a missing, invalid, or request-body operator identity before any state change",
+        "packages/node/src/workspace/alarm-log.test.ts::records the validated operator id and preserves the first actor and time",
+        "packages/node/src/workspace/factory-tools.test.ts::keeps blocking sleep after the alarms are acknowledged"
+      ],
+      "acceptedEvidence": "Plan 32 PM Acceptance Approve; Task 1 Task-3 boundary evidence"
+    },
+    {
+      "id": "closed-result-parity",
+      "contract": "MCP and CLI preserve the same logical escalated | duplicate | refused | reconciliation_required | failed envelope and fixed copy",
+      "tests": [
+        "packages/hub/src/factory-mcp/server.test.ts::keeps requestId as the idempotency key and returns the core envelope unchanged",
+        "packages/node/src/cli/factory-tools.test.ts::produces identical logical receipts and state transitions",
+        "packages/node/src/workspace/alarm-log.test.ts::accepts every caller-selectable reason code and derives each message"
+      ],
+      "acceptedEvidence": "Task 2 review Approved; Task 3 review Approved"
+    },
+    {
+      "id": "channel-admission",
+      "contract": "no stdin write or prompt before the exact receipt; SDK also requires initialize success; post-claim pre-provider failure is one outcome plus one deduplicated alarm, never a retry",
+      "tests": [
+        "packages/hub/src/dsh/runner.test.ts::writes the task input once, after the exact receipt",
+        "packages/hub/src/dsh/sdk-runner.test.ts::opens only after the exact receipt and then prompts",
+        "packages/hub/src/factory-carrier.test.ts::records one deduplicated CARRIER_UNAVAILABLE alarm with the fixed copy",
+        "packages/hub/src/factory-carrier.test.ts::takes the no-alarm copy when persistence is unconfirmed",
+        "packages/hub/src/serve.test.ts::refuses both admissions before the claim when the MCP entrypoint is missing",
+        "packages/hub/src/serve.test.ts::refuses parseable overlays that break the carrier contract"
+      ],
+      "acceptedEvidence": "Task 3 review Approved"
+    }
+  ],
+  "limits": [
+    "No live pinned dsh/provider execution: the spike used a loopback mock provider, and Task 3 channel tests use scripted children.",
+    "No fresh live snapshot dump: the tracked headless/sdk snapshots were hand-published from the Phase 0 recorded composition, and contract tests judge that generation.",
+    "SDK process grouping was not kernel-measured; only the headless channel has a kernel pgid observation.",
+    "A real Hub shutdown ordering was not exercised; the probe is a process-group kill stand-in.",
+    "Failure after a provider request was not exercised; the carrier-unavailable copy is scoped to the pre-provider gate.",
+    "The future-roster cost is a synthetic descriptor set, not a prompt-token measurement.",
+    "Task and plan QC plus PM Acceptance have not run; nothing here is acceptance evidence.",
+    "No live provider, account, device, cloud, production-scale, or full stage-2 behavior is claimed."
+  ]
+}
