@@ -14,11 +14,16 @@ import { timelineModel, timelineView, type TimelineTextPart, type TimelineView }
 import fixtureJson from "../design/foreman-conversation.fixture.json" with { type: "json" };
 import type { ConversationFixture } from "../design/fixture.ts";
 import {
+  applyHistoryPlacement,
   conversationModel,
   createConversationFlow,
+  draftTurnId,
+  enterSends,
   focusRestoredDraft,
+  historyPlacement,
   installOwnerScrollAcknowledgement,
   newReplyVisible,
+  restoredDraftText,
   type ConversationModel,
   type ConversationTextPart,
   type ConversationView,
@@ -266,6 +271,11 @@ function conversationNode(node: HistoryNode): Node {
 
 let conversationState: ConversationModel | null = null;
 let conversationPaint = "";
+/** The history the panel currently shows; the next paint decides from it and the live bottom. */
+let paintedHistory: Pick<ConversationView, "hasLoaded" | "entries"> = {
+  hasLoaded: false,
+  entries: [],
+};
 /** The arrival keys already announced; a repaint must not announce them again. */
 let announcedReply: string | null = null;
 /** The turn whose restored draft already took focus, so later repaints leave focus alone. */
@@ -299,13 +309,17 @@ function renderConversation(view: ConversationView): void {
   if (view.restoredDraft === null) {
     restoredDraftTurn = null;
   } else {
-    const focus = focusRestoredDraft(view, restoredDraftTurn, conversationPanel.hidden);
-    restoredDraftTurn = view.restoredDraft.turnId;
-    conversationInput.value = view.restoredDraft.text;
-    // The one allowed focus move, but never into a panel a late settlement found closed.
-    if (focus) {
-      conversationInput.focus();
-      conversationInput.select();
+    // A draft typed while the send was pending outranks the recovered original text.
+    const text = restoredDraftText(view, conversationInput.value);
+    if (text !== null) {
+      const focus = focusRestoredDraft(view, restoredDraftTurn, conversationPanel.hidden);
+      restoredDraftTurn = view.restoredDraft.turnId;
+      conversationInput.value = text;
+      // The one allowed focus move, but never into a panel a late settlement found closed.
+      if (focus) {
+        conversationInput.focus();
+        conversationInput.select();
+      }
     }
   }
   conversationHeading.replaceChildren(...model.heading.map(conversationPartNode));
@@ -326,9 +340,13 @@ function renderConversation(view: ConversationView): void {
     }
     nodes.push(thinking);
   }
+  // The owner's viewport intent is read before the replacement can clamp or grow the history.
+  const placement = historyPlacement(paintedHistory, view, atBottom());
   // A replacement can clamp the history to a shorter bottom; that scroll is not the owner's.
   ownerScroll.invalidate();
   conversationMessages.replaceChildren(...nodes);
+  applyHistoryPlacement(conversationHistory, placement);
+  paintedHistory = { hasLoaded: view.hasLoaded, entries: view.entries };
   const key = arrivalKey(model);
   if (key !== null && key !== announcedReply) {
     conversationAdditions.replaceChildren(...(model.announcement ?? []).map(conversationPartNode));
@@ -358,7 +376,7 @@ function sendDraft(): void {
   if (text.trim().length === 0) return;
   conversationInput.value = "";
   conversationInput.focus();
-  void conversationFlow.send(text, crypto.randomUUID());
+  void conversationFlow.send(text, draftTurnId(conversationFlow.state(), text, () => crypto.randomUUID()));
 }
 
 conversationLauncher.addEventListener("click", () => {
@@ -380,8 +398,8 @@ conversationForm.addEventListener("submit", (event) => {
 });
 
 conversationInput.addEventListener("keydown", (event) => {
-  // Enter sends; Shift+Enter keeps its newline.
-  if (event.key !== "Enter" || event.shiftKey || event.isComposing) return;
+  // Enter sends; Shift+Enter keeps its newline and a composition-confirming Enter stays put.
+  if (!enterSends(event)) return;
   event.preventDefault();
   sendDraft();
 });

@@ -427,6 +427,36 @@ export function newReplyVisible(view: ConversationView): boolean {
   return view.unseen.length > 0;
 }
 
+/** Where a repaint leaves the history; anything but `newest` keeps the owner's position. */
+export type HistoryPlacement = "newest" | "keep";
+
+/**
+ * The first painted history opens at its newest row; a later append follows only for an owner
+ * already at the bottom. Older history keeps its place, and a repaint that added nothing moves nothing.
+ */
+export function historyPlacement(
+  previous: Pick<ConversationView, "hasLoaded" | "entries">,
+  next: Pick<ConversationView, "entries">,
+  atBottom: boolean,
+): HistoryPlacement {
+  if (!previous.hasLoaded) return next.entries.length > 0 ? "newest" : "keep";
+  return next.entries.length > previous.entries.length && atBottom ? "newest" : "keep";
+}
+
+/** The scrollable geometry a placement touches; a fake surface stands in for the element. */
+export interface HistoryScrollSurface {
+  scrollTop: number;
+  readonly scrollHeight: number;
+}
+
+/** Only the newest placement writes; `keep` leaves the owner's older-history position alone. */
+export function applyHistoryPlacement(
+  surface: HistoryScrollSurface,
+  placement: HistoryPlacement,
+): void {
+  if (placement === "newest") surface.scrollTop = surface.scrollHeight;
+}
+
 /** Keys that scroll the history while focus is outside a text control, and which way. */
 const OWNER_SCROLL_KEYS: Record<string, -1 | 1> = {
   ArrowDown: 1,
@@ -579,6 +609,32 @@ export function focusRestoredDraft(
   );
 }
 
+/** The text a repaint restores: a refused message refills an empty composer, never a newer draft. */
+export function restoredDraftText(view: ConversationView, current: string): string | null {
+  if (view.restoredDraft === null || current.trim().length > 0) return null;
+  return view.restoredDraft.text;
+}
+
+/** The submission id at dispatch: only an unedited restored draft keeps its refused candidate id. */
+export function draftTurnId(view: ConversationView, text: string, mint: () => string): string {
+  return view.restoredDraft !== null && view.restoredDraft.text === text
+    ? view.restoredDraft.turnId
+    : mint();
+}
+
+/** Enter sends, except Shift+Enter's newline and the Enter that only confirms an IME composition. */
+export function enterSends(
+  event: Pick<KeyboardEvent, "key" | "shiftKey" | "isComposing" | "keyCode">,
+): boolean {
+  return (
+    event.key === "Enter" &&
+    !event.shiftKey &&
+    !event.isComposing &&
+    // WebKit reports the composition-confirming Enter after `compositionend` with this code.
+    event.keyCode !== 229
+  );
+}
+
 export const POLL_INTERVAL_MS = 1_000;
 
 export interface ConversationFlowDeps {
@@ -622,6 +678,7 @@ const INITIAL_VIEW: ConversationView = {
 export function createConversationFlow(deps: ConversationFlowDeps): ConversationFlow {
   let state = INITIAL_VIEW;
   let disposed = false;
+  let open = false;
   let timer: ReturnType<typeof setTimeout> | null = null;
   /** Read generation: monotonically increasing, never reset, so only the latest read publishes. */
   let reads = 0;
@@ -646,7 +703,8 @@ export function createConversationFlow(deps: ConversationFlowDeps): Conversation
   const pollable = (): boolean => state.turn.inFlight || state.candidate !== null;
 
   const schedule = (): void => {
-    if (disposed || timer !== null || state.connection !== "ready" || !pollable()) return;
+    // A read or send that lands after close still reconciles, but only an open panel polls again.
+    if (disposed || !open || timer !== null || state.connection !== "ready" || !pollable()) return;
     timer = setTimeout(() => {
       timer = null;
       void read();
@@ -700,10 +758,14 @@ export function createConversationFlow(deps: ConversationFlowDeps): Conversation
     state: () => state,
     open: async () => {
       if (disposed) return;
+      open = true;
       publish({ type: "opened" });
       await read();
     },
-    close: stop,
+    close: () => {
+      open = false;
+      stop();
+    },
     send,
     retry: async () => {
       // Synchronous reconnecting also blocks a second click's read while this one is outstanding.
@@ -729,6 +791,7 @@ export function createConversationFlow(deps: ConversationFlowDeps): Conversation
     },
     dispose: () => {
       disposed = true;
+      open = false;
       stop();
     },
   };

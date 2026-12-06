@@ -6,14 +6,19 @@ import type { ConversationEntry, ConversationSnapshot } from "@mstar-factory/hub
 
 import type { ConversationFixture } from "../design/fixture.ts";
 import {
+  applyHistoryPlacement,
   conversationModel,
   conversationState,
   conversationView,
   createConversationFlow,
+  draftTurnId,
+  enterSends,
   focusRestoredDraft,
+  historyPlacement,
   installOwnerScrollAcknowledgement,
   OWNER_INTENT_WINDOW_MS,
   POLL_INTERVAL_MS,
+  restoredDraftText,
   sendingNode,
   type ConversationEvent,
   type ConversationFlow,
@@ -961,6 +966,191 @@ describe("conversation flow", () => {
       harness.flow.dispose();
     });
   }
+});
+
+describe("history viewport placement", () => {
+  const surface = (scrollTop: number, scrollHeight: number) => ({ scrollTop, scrollHeight });
+
+  it("pins the first painted history to its newest row", () => {
+    const view = drive([read(snapshot([human(1), foreman(2)]))]);
+    expect(historyPlacement(EMPTY, view, false)).toBe("newest");
+    const history = surface(0, 900);
+    applyHistoryPlacement(history, historyPlacement(EMPTY, view, false));
+    expect(history.scrollTop).toBe(900);
+  });
+
+  it("leaves an empty first read and a repaint that added nothing where they are", () => {
+    expect(historyPlacement(EMPTY, drive([read(snapshot())]), true)).toBe("keep");
+    const loaded = drive([read(snapshot([human(1)]))]);
+    const history = surface(120, 700);
+    applyHistoryPlacement(history, historyPlacement(loaded, loaded, true));
+    expect(history.scrollTop).toBe(120);
+  });
+
+  it("follows a bottom-pinned arrival and keeps an older-history position", () => {
+    const before = drive([read(snapshot([human(1)]))]);
+    const after = conversationView(before, read(snapshot([human(1), foreman(2)]), 0));
+    expect(historyPlacement(before, after, true)).toBe("newest");
+    expect(historyPlacement(before, after, false)).toBe("keep");
+    const older = surface(120, 700);
+    applyHistoryPlacement(older, historyPlacement(before, after, false));
+    expect(older.scrollTop).toBe(120);
+    const bottom = surface(480, 700);
+    applyHistoryPlacement(bottom, historyPlacement(before, after, true));
+    expect(bottom.scrollTop).toBe(700);
+  });
+});
+
+describe("draft dispatch", () => {
+  const refused = (text = "keep this"): ConversationView =>
+    drive([
+      read(snapshot()),
+      started(TURN, text),
+      settled({ status: "refused", reason: "sdk-unavailable" }),
+    ]);
+
+  it("reuses the refused turnId for an unchanged draft and mints an id for any other", () => {
+    const view = refused();
+    expect(draftTurnId(view, "keep this", () => "minted")).toBe(TURN);
+    expect(draftTurnId(view, "keep this!", () => "minted")).toBe("minted");
+    expect(draftTurnId(conversationView(view, edited), "keep this", () => "minted")).toBe("minted");
+    expect(draftTurnId(EMPTY, "keep this", () => "minted")).toBe("minted");
+  });
+
+  it("never replaces a newer draft with the recovered original text", () => {
+    const view = refused();
+    expect(restoredDraftText(view, "follow-up")).toBeNull();
+    expect(restoredDraftText(view, "  ")).toBe("keep this");
+    expect(restoredDraftText(EMPTY, "")).toBeNull();
+  });
+
+  it("a follow-up typed during reconnect survives a same-ID retry refusal", async () => {
+    let sends = 0;
+    const harness = flowHarness(async (command) => {
+      if (command === "send_foreman_message") {
+        sends += 1;
+        if (sends === 1) throw new Error("CONVERSATION_UNAVAILABLE");
+        return { status: "refused", reason: "over-bound" } satisfies MessageOutcome;
+      }
+      return snapshot();
+    });
+    await harness.flow.open();
+    await harness.flow.send("original", TURN);
+    harness.flow.edited();
+    await harness.flow.retry();
+    const view = harness.flow.state();
+    expect(sendCalls(harness.calls).map((call) => call.args)).toEqual([
+      { turnId: TURN, text: "original" },
+      { turnId: TURN, text: "original" },
+    ]);
+    expect(restoredDraftText(view, "follow-up")).toBeNull();
+    expect(restoredDraftText(view, "")).toBe("original");
+    harness.flow.dispose();
+  });
+});
+
+describe("composer Enter", () => {
+  const key = (
+    over: Partial<Pick<KeyboardEvent, "key" | "shiftKey" | "isComposing" | "keyCode">> = {},
+  ) => ({ key: "Enter", shiftKey: false, isComposing: false, keyCode: 13, ...over });
+
+  it("sends on Enter and keeps Shift+Enter's newline", () => {
+    expect(enterSends(key())).toBe(true);
+    expect(enterSends(key({ shiftKey: true }))).toBe(false);
+  });
+
+  it("ignores the Enter that only confirms an IME composition", () => {
+    expect(enterSends(key({ isComposing: true }))).toBe(false);
+    expect(enterSends(key({ keyCode: 229 }))).toBe(false);
+    expect(enterSends(key({ key: "a" }))).toBe(false);
+  });
+});
+
+describe("conversation flow lifecycle", () => {
+  it("a read that completes after close reconciles but cannot re-arm the poll until reopen", async () => {
+    vi.useFakeTimers();
+    try {
+      const pending = deferred<ConversationSnapshot>();
+      const live = snapshot([human(3)], { inFlight: true, humanSequence: 3 });
+      let first = true;
+      const harness = flowHarness(async () => {
+        if (first) {
+          first = false;
+          return pending.promise;
+        }
+        return live;
+      });
+      const opened = harness.flow.open();
+      harness.flow.close();
+      pending.resolve(live);
+      await opened;
+      expect(harness.flow.state().turn.inFlight).toBe(true);
+      expect(readCalls(harness.calls)).toBe(1);
+      await vi.advanceTimersByTimeAsync(POLL_INTERVAL_MS * 3);
+      expect(readCalls(harness.calls)).toBe(1);
+      await harness.flow.open();
+      expect(readCalls(harness.calls)).toBe(2);
+      await vi.advanceTimersByTimeAsync(POLL_INTERVAL_MS);
+      expect(readCalls(harness.calls)).toBe(3);
+      harness.flow.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("a send that settles after close reads once and starts no poll", async () => {
+    vi.useFakeTimers();
+    try {
+      const pending = deferred<MessageOutcome>();
+      const harness = flowHarness(async (command) =>
+        command === "send_foreman_message"
+          ? pending.promise
+          : snapshot([human(3)], { inFlight: true, humanSequence: 3 }),
+      );
+      await harness.flow.open();
+      const sending = harness.flow.send("hello", TURN);
+      harness.flow.close();
+      pending.resolve({ status: "admitted", humanSequence: 3 });
+      await sending;
+      expect(readCalls(harness.calls)).toBe(2);
+      await vi.advanceTimersByTimeAsync(POLL_INTERVAL_MS * 3);
+      expect(readCalls(harness.calls)).toBe(2);
+      expect(harness.flow.state().turn.inFlight).toBe(true);
+      harness.flow.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+
+describe("shipped static control copy", () => {
+  const html = readFileSync(new URL("../index.html", import.meta.url), "utf8");
+  const keys = ["open", "close", "retry", "newReply", "composerLabel", "send"] as const;
+
+  for (const key of keys) {
+    it(`marks the ${key} control with the fixture copy and English`, () => {
+      const pattern = new RegExp(
+        `<([a-z0-9-]+)[^>]*\\sdata-copy="${key}"[^>]*>([\\s\\S]*?)</\\1>`,
+        "i",
+      );
+      const match = pattern.exec(html);
+      if (match === null) throw new Error(`no marked ${key} control in index.html`);
+      const element = match[0];
+      const body = (match[2] ?? "").trim();
+      const label = /aria-label="([^"]*)"/.exec(element)?.[1];
+      expect(label ?? body).toBe(fixture.controls[key]);
+      expect(element.slice(0, element.indexOf(">")), key).toContain('lang="en"');
+    });
+  }
+
+  it("takes the composer placeholder from the fixture's composer label", () => {
+    expect(html).toContain(`placeholder="${fixture.controls.composerLabel}"`);
+  });
+
+  it("tags the template Foreman names and keeps the document's zh-CN root", () => {
+    expect(html.match(/<span class="name" lang="en">Foreman<\/span>/g) ?? []).toHaveLength(2);
+    expect(html).toContain('<html lang="zh-CN">');
+  });
 });
 
 interface FakeInput {
