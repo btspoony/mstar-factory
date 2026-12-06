@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   factoryId,
+  findAlarm,
   listAlarms,
   openFactoryNotepad,
   resolveFactoryRuntimeContext,
@@ -17,6 +18,8 @@ import {
   createFactoryCarrier,
   type FactoryCarrier,
 } from "./factory-carrier.ts";
+import { projectTimeline } from "./foreman-timeline.ts";
+import { OUTCOME_CARRIER_UNAVAILABLE } from "./foreman-episode.ts";
 import {
   acceptReadyReceipt,
   MCP_PROTOCOL_VERSION,
@@ -124,6 +127,25 @@ describe("createFactoryCarrier", () => {
     expect(outcome.alarm).toBeNull();
     expect(outcome.message).toBe(CARRIER_UNAVAILABLE_OUTCOME_NO_ALARM);
     expect(outcome.message.endsWith("The operator alarm could not be durably recorded.")).toBe(true);
+  });
+
+  it("projects the persisted alarm for the attempt's outcome row", () => {
+    const recorded = carrier().unavailable("wake-1:1");
+    const entry = {
+      factoryId: context.factoryId,
+      sequence: 1,
+      wakeId: "wake-1",
+      attempt: 1,
+      kind: "outcome" as const,
+      occurredAt: new Date().toISOString(),
+      text: OUTCOME_CARRIER_UNAVAILABLE,
+    };
+
+    const projected = projectTimeline([entry], (attemptId) =>
+      findAlarm(owner.db, context.factoryId, "CARRIER_UNAVAILABLE", attemptId),
+    );
+
+    expect(projected.ok && projected.records[0]?.carrierOutcome).toEqual(recorded);
   });
 });
 
