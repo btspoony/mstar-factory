@@ -35,7 +35,10 @@ design history only; it is gitignored and is not a repository baseline.
 - A declaration reaches a product host only from its resting rule: the host ID alone or with its
   `data-unit` attribute, outside any `@media` block. The `body` globals and the panel's custom
   properties are checked under that rule, so moving either into `[hidden]`, a class, a pseudo-class
-  or an at-rule fails even though the value still exists on a rule.
+  or an at-rule fails even though the value still exists on a rule. Conditional declarations are
+  compared symmetrically: every declaration the implementation places under an at-rule must also
+  exist in the baseline for the same unit, property and condition, so a conflicting narrow-window
+  override fails even while the unconditional declaration stays correct.
 - The document follows an XHTML subset: double-quoted attributes only, every element explicitly
   closed, and no literal `<` or `>` in text or attribute values outside `script` and `style`. The
   generator refuses markup outside that subset.
@@ -86,7 +89,8 @@ owed counts read from the tracked fixture; with neither file it reports `owed: u
 It also runs the strict comparator, `node design/parity.ts --check`, which compares the tracked
 fixture with `apps/desktop/index.html` and `DESIGN.dark.md` in three layers — structure (units,
 parent, ordered children and product roots, tag, cloned template roots, static control copy and
-English tags), appearance (declarations in their resting host scope, tokens and inherited `body` color/font
+English tags), appearance (declarations in their resting host scope, conditional declarations matched
+to the baseline under the same condition, tokens and inherited `body` color/font
 required on the unconditional host, breakpoints and every complete media condition, document
 colors) and behaviour (the eleven state rows and the lost variant) — and exits 1 on
 any difference. Every run prints the counts it compared; a difference that the comparison itself

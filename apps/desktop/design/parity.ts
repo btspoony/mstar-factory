@@ -173,8 +173,11 @@ function readImplementationUnits(html: string): readonly UnitNode[] {
 }
 
 interface ImplementationCss {
-  /** `${context}${context ? " " : ""}${selector}|${property}` to the declared value and its raw selector. */
-  readonly declarations: ReadonlyMap<string, { readonly value: string; readonly selector: string }>;
+  /** `${context}${context ? " " : ""}${selector}|${property}` to the declared value, its raw selector and at-rule context. */
+  readonly declarations: ReadonlyMap<
+    string,
+    { readonly value: string; readonly selector: string; readonly context: string }
+  >;
   readonly tokens: Readonly<Record<string, string>>;
   /** Every custom-property declaration in source order, with the rule that carries it. */
   readonly tokenDeclarations: ReadonlyMap<
@@ -191,7 +194,10 @@ interface ImplementationCss {
 
 function readImplementationCss(css: string): ImplementationCss {
   const source = css.replace(/\/\*[\s\S]*?\*\//g, "");
-  const declarations = new Map<string, { readonly value: string; readonly selector: string }>();
+  const declarations = new Map<
+    string,
+    { readonly value: string; readonly selector: string; readonly context: string }
+  >();
   const tokens: Record<string, string> = {};
   const tokenDeclarations = new Map<
     string,
@@ -243,7 +249,7 @@ function readImplementationCss(css: string): ImplementationCss {
         const last = matches[matches.length - 1];
         if (last === undefined || last[1] === undefined) continue;
         const key = `${context}${context.length > 0 ? " " : ""}${selector}|${property}`;
-        declarations.set(key, { value, selector: rawSelector });
+        declarations.set(key, { value, selector: rawSelector, context });
       }
     }
   };
@@ -766,6 +772,18 @@ export function compareParity(input: {
     }
   }
 
+  // Symmetric: a conditional declaration the baseline does not carry still changes the unit,
+  // even while its unconditional declaration stays correct.
+  const baselineConditional = new Set(
+    Object.values(fixture.styles).flatMap((bucket) => Object.keys(bucket).filter((key) => key.startsWith("@"))),
+  );
+  for (const [key, declared] of css.declarations) {
+    if (declared.context.length === 0 || baselineConditional.has(key)) continue;
+    const matches = [...key.matchAll(UNIT_SELECTOR)];
+    const unit = matches[matches.length - 1]?.[1] ?? "panel";
+    differences.push({ layer: "appearance", unit, detail: `${key}: not in the baseline` });
+  }
+
   for (const [name, expected] of Object.entries(fixture.tokens)) {
     const declared = css.tokenDeclarations.get(name) ?? [];
     const usableIndex = declared.findLastIndex(
@@ -836,6 +854,27 @@ export function compareParity(input: {
           layer: "appearance",
           unit,
           detail: `global ${key} on ${host}: expected ${wanted}, declared ${actual}`,
+        });
+      }
+      // A conditional override of the same host-global also changes the visible unit.
+      for (const conditional of declarations) {
+        if (conditional.context.length === 0) continue;
+        const value = property === "font-family" ? fontFamily(normalizeValue(conditional.value, css.tokens)) : normalizeValue(conditional.value, css.tokens);
+        const baseline = fixture.globals[`${conditional.context} ${key}`];
+        const allowed =
+          baseline === undefined
+            ? undefined
+            : property === "font-family"
+              ? fontFamily(normalizeValue(baseline, fixture.tokens))
+              : normalizeValue(baseline, fixture.tokens);
+        if (allowed === value) continue;
+        differences.push({
+          layer: "appearance",
+          unit,
+          detail:
+            allowed === undefined
+              ? `global ${key} on ${host}: ${value} is not in the baseline under ${conditional.context}`
+              : `global ${key} on ${host}: expected ${allowed} under ${conditional.context}, declared ${value}`,
         });
       }
     }

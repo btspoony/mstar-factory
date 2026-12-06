@@ -422,6 +422,39 @@ describe("compareParity", () => {
     }
   });
 
+  it("appearance: a conflicting conditional font override fails while the correct base font stays", () => {
+    const variants = [
+      {
+        name: "panel rule",
+        html: indexHtml.replace(
+          '      @media (max-width: 560px) {\n        #conversation[data-unit="panel"] {\n',
+          '      @media (max-width: 560px) {\n        #conversation[data-unit="panel"] {\n          font: 10px/1 monospace;\n',
+        ),
+      },
+      {
+        name: "bare host",
+        html: indexHtml.replace(
+          "      @media (max-width: 560px) {\n",
+          '      @media (max-width: 560px) {\n        #conversation {\n          font: 10px/1 monospace;\n        }\n',
+        ),
+      },
+    ];
+    for (const { name, html } of variants) {
+      expect(html, name).not.toBe(indexHtml);
+      const report = compare({ indexHtml: html });
+      console.log(formatParity(report));
+      expect(report.ok, name).toBe(false);
+      const difference = report.differences.find(
+        (entry) =>
+          entry.layer === "appearance" &&
+          entry.detail.includes("font") &&
+          entry.detail.includes("not in the baseline"),
+      );
+      expect(difference, name).toBeDefined();
+      expect(difference?.unit, name).toBe("panel");
+    }
+  });
+
   it("appearance: a pseudo-classed host rule cannot carry an inherited global", () => {
     const hovered = indexHtml
       .replace("        color: var(--ink);\n", "")
