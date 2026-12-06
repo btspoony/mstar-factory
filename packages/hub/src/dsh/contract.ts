@@ -443,13 +443,34 @@ function launchComposition(
   return merged;
 }
 
+/** Structural equality for normalized JSON data (key order does not matter). */
+function equalValue(left: NormalizedValue, right: NormalizedValue): boolean {
+  if (Array.isArray(left) || Array.isArray(right)) {
+    return (
+      Array.isArray(left) &&
+      Array.isArray(right) &&
+      left.length === right.length &&
+      left.every((item, index) => equalValue(item, right[index] as NormalizedValue))
+    );
+  }
+  if (isPlainObject(left) || isPlainObject(right)) {
+    if (!isPlainObject(left) || !isPlainObject(right)) return false;
+    const keys = Object.keys(left);
+    return (
+      keys.length === Object.keys(right).length &&
+      keys.every((key) => equalValue(left[key] as NormalizedValue, right[key] as NormalizedValue))
+    );
+  }
+  return Object.is(left, right);
+}
+
 /**
  * The complete profile boundary for one live launch. The frozen snapshot is a dump of the pinned
  * bundle *with the normative patch applied*, so it cannot stand in for the unpatched base: a row the
  * live patch drops would be silently restored by the snapshot. Rows the normative patch never
  * declares are unaffected by any patch, so the frozen state is their pinned base; every row it does
- * declare must be supplied by the live patch, and the composition is checked against the full
- * contract.
+ * declare must be supplied by the live patch with the same field values, and the composition is
+ * checked against the full contract. A live row may add fields, never drop or change a required one.
  */
 export function checkLaunchComposition(
   contract: ProfileContract,
@@ -457,16 +478,38 @@ export function checkLaunchComposition(
   normativeRows: readonly NormalizedValue[],
   liveRows: readonly NormalizedValue[],
 ): RuleViolation[] {
-  const live = new Set(rawRows(liveRows).map((row) => row["id"] as string));
-  const omitted: RuleViolation[] = rawRows(normativeRows)
-    .map((row) => row["id"] as string)
-    .filter((id) => !live.has(id))
-    .map((id) => ({
-      rule: "overlay-supplies-normative-rows",
-      row: id,
-      message: `the launch overlay omits row ${id}, so the pinned bundle state would apply`,
-    }));
-  return [...omitted, ...checkContract(contract, launchComposition(snapshot, liveRows))];
+  const live = new Map(rawRows(liveRows).map((row) => [row["id"] as string, row]));
+  const problems: RuleViolation[] = [];
+  for (const required of rawRows(normativeRows)) {
+    const id = required["id"] as string;
+    const found = live.get(id);
+    if (found === undefined) {
+      problems.push({
+        rule: "overlay-supplies-normative-rows",
+        row: id,
+        message: `the launch overlay omits row ${id}, so the pinned bundle state would apply`,
+      });
+      continue;
+    }
+    for (const [field, value] of Object.entries(required)) {
+      if (field === "id") continue;
+      const supplied = found[field];
+      if (supplied === undefined) {
+        problems.push({
+          rule: "overlay-supplies-normative-rows",
+          row: id,
+          message: `the launch overlay omits ${field} on row ${id}`,
+        });
+      } else if (!equalValue(value as NormalizedValue, supplied as NormalizedValue)) {
+        problems.push({
+          rule: "overlay-supplies-normative-rows",
+          row: id,
+          message: `the launch overlay changes ${field} on row ${id}`,
+        });
+      }
+    }
+  }
+  return [...problems, ...checkContract(contract, launchComposition(snapshot, liveRows))];
 }
 
 const FOREMAN_RULES: readonly Rule[] = [

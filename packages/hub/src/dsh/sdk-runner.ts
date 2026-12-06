@@ -113,18 +113,17 @@ export interface SdkOpenOptions {
 const SESSION_ID = "resident";
 
 /**
- * The one launch-relative factory admission window: `initialize` and the readiness receipt share it,
- * so a miss cannot stack two separate timers. A non-carrier launch keeps the general initialize
- * timeout unchanged.
+ * The one launch-relative factory admission window, anchored before any spawn or process-record
+ * work so setup time is spent from the same budget. `initialize` and the readiness receipt share it,
+ * so a miss cannot stack two separate timers; a non-carrier launch keeps the general timeouts.
  */
 export function admissionWindow(
   startedAt: number,
   carrier: boolean,
-  options: { readonly initializeTimeoutMs: number; readonly admissionTimeoutMs?: number },
-): { readonly deadline: number; readonly initializeMs: number } | null {
+  options: { readonly admissionTimeoutMs?: number },
+): { readonly deadline: number } | null {
   if (!carrier) return null;
-  const timeoutMs = options.admissionTimeoutMs ?? READINESS_WAIT_MS;
-  return { deadline: startedAt + timeoutMs, initializeMs: Math.min(options.initializeTimeoutMs, timeoutMs) };
+  return { deadline: startedAt + (options.admissionTimeoutMs ?? READINESS_WAIT_MS) };
 }
 
 /** After stdin EOF: how long the runtime may take to exit before SIGTERM. */
@@ -503,6 +502,9 @@ class ResidentWire {
 /** Launches one tree, then `initialize`. A failure reports what its reclaim proved; it never leaves an unproven tree unreported. */
 export async function openSdkSession(target: SdkRunnerTarget, options: SdkOpenOptions): Promise<SdkOpenOutcome> {
   const { home } = target;
+  // The one factory admission window starts here, before the home checks, spawn, and process
+  // record, so all setup time is spent from the same budget.
+  const admission = admissionWindow(performance.now(), target.carrier !== undefined, options);
   try {
     home.verify();
   } catch {
@@ -535,14 +537,13 @@ export async function openSdkSession(target: SdkRunnerTarget, options: SdkOpenOp
     const treeState = await terminateAndReclaim(child);
     return { ok: false, code: "LAUNCH_FAILED", reclaim: { pgid: child.pid, treeState } };
   }
-  // One launch-relative factory admission budget spans `initialize` and the receipt wait; a
-  // non-carrier launch keeps the general initialize timeout. The monotonic clock keeps a wall-clock
-  // jump from extending admission.
-  const admission = admissionWindow(performance.now(), target.carrier !== undefined, options);
   const wire = new ResidentWire(child, options.signal);
   const initialize = wire.send("initialize", { cwd: process.cwd() });
-  const initTimer = wire.arm(admission?.initializeMs ?? options.initializeTimeoutMs, () =>
-    wire.fail("INIT_TIMEOUT"),
+  const initTimer = wire.arm(
+    admission === null
+      ? options.initializeTimeoutMs
+      : Math.max(0, Math.min(options.initializeTimeoutMs, admission.deadline - performance.now())),
+    () => wire.fail("INIT_TIMEOUT"),
   );
   const answer = await initialize.answered;
   wire.disarm(initTimer);

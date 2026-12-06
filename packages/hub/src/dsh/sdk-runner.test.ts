@@ -1,7 +1,7 @@
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { factoryId, type FactoryRuntimeContext } from "@mstar-factory/node";
 import { guardedEnv } from "./guard.ts";
 import { openManagedHome, resolveManagedHome, type ManagedHome } from "./managed-home.ts";
@@ -89,7 +89,7 @@ async function awaitDead(pid: number): Promise<boolean> {
  * cleared (`clearTimeout`) is distinguishable from one that stays armed and would fire later.
  * Delegates to the real timer functions; restore() must run in a `finally`.
  */
-function trackTimers(): { count(ms: number): number; restore(): void } {
+function trackTimers(): { count(ms: number): number; delays(): number[]; restore(): void } {
   const realSetTimeout = globalThis.setTimeout;
   const realClearTimeout = globalThis.clearTimeout;
   const pending = new Map<NodeJS.Timeout, number>();
@@ -112,6 +112,7 @@ function trackTimers(): { count(ms: number): number; restore(): void } {
   }) as typeof globalThis.clearTimeout;
   return {
     count: (ms) => [...pending.values()].filter((value) => value === ms).length,
+    delays: () => [...pending.values()],
     restore: () => {
       globalThis.setTimeout = realSetTimeout;
       globalThis.clearTimeout = realClearTimeout;
@@ -1180,19 +1181,9 @@ on("session/prompt", (frame) => {
   }
 
   it("gives the carrier path one 15 s launch-relative admission budget", () => {
-    expect(admissionWindow(0, true, { initializeTimeoutMs: 60_000 })).toEqual({
-      deadline: 15_000,
-      initializeMs: 15_000,
-    });
-    expect(admissionWindow(0, false, { initializeTimeoutMs: 60_000 })).toBeNull();
-    expect(admissionWindow(0, true, { initializeTimeoutMs: 60_000, admissionTimeoutMs: 2_000 })).toEqual({
-      deadline: 2_000,
-      initializeMs: 2_000,
-    });
-    expect(admissionWindow(0, true, { initializeTimeoutMs: 1_000 })).toEqual({
-      deadline: 15_000,
-      initializeMs: 1_000,
-    });
+    expect(admissionWindow(0, true, {})).toEqual({ deadline: 15_000 });
+    expect(admissionWindow(1_000, true, { admissionTimeoutMs: 2_000 })).toEqual({ deadline: 3_000 });
+    expect(admissionWindow(0, false, {})).toBeNull();
   });
 
   it("caps the carrier initialize by the admission budget", async () => {
@@ -1211,6 +1202,45 @@ on("session/prompt", (frame) => {
     if (opened.ok) return;
     expect(opened.code).toBe("CARRIER_UNAVAILABLE");
     expect(opened.reclaim.treeState).toBe("gone");
+  });
+
+  it("spends slow launch/setup out of the carrier admission budget", async () => {
+    const executable = writeFake("carrier-slow-setup", `on("initialize", () => {});`);
+    const probe = trackTimers();
+    try {
+      const pending = openSdkSession(
+        {
+          home,
+          executable,
+          patch: join(home.identity.path, "sdk.yml"),
+          context: factoryContext(),
+          carrier: launch(),
+        },
+        {
+          initializeTimeoutMs: 60_000,
+          admissionTimeoutMs: 1_000,
+          promptTimeoutMs: 2_000,
+          processLifetimeMs: 10_000,
+          onLaunched: () => {
+            // Setup between spawn and the initialize timer spends the same budget.
+            const until = performance.now() + 400;
+            while (performance.now() < until) {
+              // Deliberate busy wait: this is the setup cost under test.
+            }
+          },
+        },
+      );
+      await vi.waitFor(
+        () => expect(probe.delays().some((delay) => delay > 300 && delay < 900)).toBe(true),
+        { timeout: 900 },
+      );
+      const opened = await pending;
+      expect(opened.ok).toBe(false);
+      if (opened.ok) return;
+      expect(opened.code).toBe("CARRIER_UNAVAILABLE");
+    } finally {
+      probe.restore();
+    }
   });
 
   it("opens only after the exact receipt and then prompts", async () => {

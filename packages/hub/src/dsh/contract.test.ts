@@ -595,6 +595,29 @@ describe("launch composition", () => {
     ).toContain("overlay-supplies-normative-rows:tool-bash");
   });
 
+  it("fails a live patch that drops a required disabled flag", () => {
+    const rows = normative("headless").map((row) =>
+      typeof row === "object" && row !== null && "id" in row && row.id === "tool-bash"
+        ? { id: "tool-bash" }
+        : row,
+    );
+    expect(
+      names(checkLaunchComposition(COMMITTED.headless, committedTree("headless"), normative("headless"), rows)),
+    ).toContain("overlay-supplies-normative-rows:tool-bash");
+  });
+
+  it("fails a live patch that drops a required carrier config field", () => {
+    const rows = normative("headless").map((row) => {
+      if (typeof row !== "object" || row === null || !("id" in row) || row.id !== "mcp-factory") return row;
+      const config = "config" in row && typeof row.config === "object" && row.config !== null ? { ...row.config } : {};
+      delete (config as Record<string, NormalizedValue>).toolCallTimeoutMs;
+      return { ...row, config };
+    });
+    expect(
+      names(checkLaunchComposition(COMMITTED.headless, committedTree("headless"), normative("headless"), rows)),
+    ).toContain("overlay-supplies-normative-rows:mcp-factory");
+  });
+
   it("fails an empty live patch on both profiles", () => {
     for (const profile of ["headless", "sdk"] as const) {
       const violations = checkLaunchComposition(

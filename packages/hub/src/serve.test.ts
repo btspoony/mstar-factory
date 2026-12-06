@@ -1795,6 +1795,16 @@ describe("hub episode wiring", () => {
       },
       {
         profile: "headless" as const,
+        name: "dropped shell disabled flag",
+        text: headlessText.replace("- id: tool-bash\n  disabled: true\n", "- id: tool-bash\n"),
+      },
+      {
+        profile: "headless" as const,
+        name: "dropped carrier config field",
+        text: headlessText.replace("        failOnStartupError: true\n", ""),
+      },
+      {
+        profile: "headless" as const,
         name: "empty overlay",
         text: "[]\n",
       },
@@ -1830,6 +1840,16 @@ describe("hub episode wiring", () => {
         profile: "sdk" as const,
         name: "removed carrier insert",
         text: sdkText.replace("- insert:", "- inserted:"),
+      },
+      {
+        profile: "sdk" as const,
+        name: "dropped native disabled flag",
+        text: sdkText.replace("- id: tool-fs\n  disabled: true\n", "- id: tool-fs\n"),
+      },
+      {
+        profile: "sdk" as const,
+        name: "dropped carrier config field",
+        text: sdkText.replace("        closeTimeoutMs: 5000\n", ""),
       },
       {
         profile: "sdk" as const,
