@@ -240,7 +240,12 @@
     "outcomeMessage": "The factory action carrier is unavailable. No action was taken and no model request was sent. An operator alarm has been recorded.",
     "noAlarmOutcomeSuffix": "The operator alarm could not be durably recorded.",
     "dedupe": "a second record for the same attempt returns duplicate with the original alarm",
-    "alarmsForAttempt": 1,
+    "alarmsForAttemptOnConfirmedPersistence": 1,
+    "persistenceQualification": "the one-alarm guarantee applies only when the alarm write is confirmed; an unconfirmed write returns alarm: null",
+    "noAlarmFallback": {
+      "alarm": null,
+      "messageSuffix": "The operator alarm could not be durably recorded."
+    },
     "key": "claimed attempt id"
   },
   "projection": {
@@ -406,7 +411,7 @@
     },
     {
       "id": "channel-admission",
-      "contract": "no stdin write or prompt before the exact receipt; SDK also requires initialize success; post-claim pre-provider failure is one outcome plus one deduplicated alarm, never a retry",
+      "contract": "no stdin write or prompt before the exact receipt; SDK also requires initialize success; post-claim pre-provider failure is one outcome plus one deduplicated alarm on confirmed persistence (alarm: null otherwise), never a retry",
       "tests": [
         "packages/hub/src/dsh/runner.test.ts::writes the task input once, after the exact receipt",
         "packages/hub/src/dsh/sdk-runner.test.ts::opens only after the exact receipt and then prompts",
@@ -425,7 +430,7 @@
     "A real Hub shutdown ordering was not exercised; the probe is a process-group kill stand-in.",
     "Failure after a provider request was not exercised; the carrier-unavailable copy is scoped to the pre-provider gate.",
     "The future-roster cost is a synthetic descriptor set, not a prompt-token measurement.",
-    "Task and plan QC plus PM Acceptance have not run; nothing here is acceptance evidence.",
+    "Task 1–3 L2 reviews are Approved; plan QC tri and PM Acceptance have not run, so nothing here is acceptance evidence.",
     "No live provider, account, device, cloud, production-scale, or full stage-2 behavior is claimed."
   ]
 }
