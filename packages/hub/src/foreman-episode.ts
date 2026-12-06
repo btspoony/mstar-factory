@@ -114,6 +114,11 @@ export interface ForemanEpisodeDeps {
   readonly resident?: (factoryId: FactoryId) => ResidentEpisode | undefined;
   /** The per-factory carrier composition: attempt directory, launch env, and the durable failure alarm. */
   readonly carrierFor?: (factoryId: FactoryId) => FactoryCarrier | undefined;
+  /**
+   * Static carrier prerequisites for a headless wake: the MCP entrypoint is accessible and the
+   * headless contract is valid. Evaluated before the claim, never cached.
+   */
+  readonly carrierReady?: () => boolean;
   /** The alarm observer the residents use; shared restart recovery reports a survivor through it. */
   readonly onAlarm?: (reason: string) => void;
   /**
@@ -211,7 +216,8 @@ interface DeferredWake extends QueuedWake {
 }
 
 export function createForemanEpisodeService(deps: ForemanEpisodeDeps): ForemanEpisodeService {
-  const { db, runner, headlessArgs, now = Date.now, emit, resident, onAlarm, contextFor, carrierFor } = deps;
+  const { db, runner, headlessArgs, now = Date.now, emit, resident, onAlarm, contextFor, carrierFor, carrierReady } =
+    deps;
   const lease = deps.lease ?? createChildLease();
   const deferralBoundMs = deps.deferralBoundMs ?? EPISODE_BOUNDS.deferralBoundMs;
   const setTimer =
@@ -229,19 +235,22 @@ export function createForemanEpisodeService(deps: ForemanEpisodeDeps): ForemanEp
     });
 
   /** One resident per factory, built on first use so its restart accounting runs before its first turn. */
-  const residents = new Map<FactoryId, ResidentEpisode | undefined>();
+  const residents = new Map<FactoryId, ResidentEpisode>();
   // One lease covers every factory, so its recovery runs once for all of them before any launch.
   const recover = createRestartRecovery(db, lease, now, onAlarm);
   const residentFor = (factoryId: FactoryId): ResidentEpisode | undefined => {
     if (resident === undefined) return undefined;
-    if (!residents.has(factoryId)) {
-      recover();
-      const target = resident(factoryId);
-      // The resident's other seals are the safe boundary a deferred wake waits for.
-      target?.onReclaimed(() => residentReclaimed(factoryId));
-      residents.set(factoryId, target);
-    }
-    return residents.get(factoryId);
+    const cached = residents.get(factoryId);
+    if (cached !== undefined) return cached;
+    recover();
+    const target = resident(factoryId);
+    // A refused composition (live claim, transient failure) is never cached: a later admission
+    // retries it after expiry or recovery instead of inheriting a permanent refusal.
+    if (target === undefined) return undefined;
+    // The resident's other seals are the safe boundary a deferred wake waits for.
+    target.onReclaimed(() => residentReclaimed(factoryId));
+    residents.set(factoryId, target);
+    return target;
   };
 
   const queue: QueuedWake[] = [];
@@ -576,6 +585,12 @@ export function createForemanEpisodeService(deps: ForemanEpisodeDeps): ForemanEp
         publish({ factoryId: input.factoryId, cellId: input.cellId, status: "unsuccessful", reason: "hub-stopping" });
         return Promise.resolve({ status: "unsuccessful", reason: "hub-stopping" });
       }
+      // Static carrier prerequisites are checked before the claim: a missing entrypoint or an
+      // invalid headless contract spends no claim and writes no row, child, or alarm.
+      if (carrierReady !== undefined && !carrierReady()) {
+        publish({ factoryId: input.factoryId, cellId: input.cellId, status: "refused", reason: "carrier-unavailable" });
+        return Promise.resolve({ status: "refused", reason: "carrier-unavailable" });
+      }
       // Trusted tenancy is resolved before the claim: a refusal spends no claim, writes no row and
       // starts no child or prompt.
       const resolved = contextFor?.(input.factoryId);
@@ -672,8 +687,10 @@ export function createForemanEpisodeService(deps: ForemanEpisodeDeps): ForemanEp
   if (resident !== undefined) {
     service.turn = async (input) => {
       if (stopped) return { status: "refused", reason: "hub-stopping" };
+      // No cached resident means its carrier composition is not available yet; a later admission
+      // retries composition after expiry or recovery.
       const target = residentFor(input.factoryId);
-      if (target === undefined) return { status: "refused", reason: "sdk-unavailable" };
+      if (target === undefined) return { status: "refused", reason: "carrier-unavailable" };
       admittingTurns.set(input.factoryId, (admittingTurns.get(input.factoryId) ?? 0) + 1);
       const admission = target.submit({ turnId: input.turnId, text: input.text });
       admissions.add(admission);

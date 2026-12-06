@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from "node:fs";
+import { accessSync, constants, mkdtempSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -237,6 +237,8 @@ export interface ListenerSeams {
    * operator shape; a missing or invalid value leaves acknowledgement unavailable.
    */
   readonly operatorId?: string;
+  /** Test seam for the Hub-owned MCP entrypoint; production is the packaged `factory-mcp/server.ts`. */
+  readonly mcpEntry?: string;
 }
 
 /** Production service: the platform opener and the summary bus event, built from the runtime. */
@@ -302,6 +304,7 @@ function productionEpisodes(
   runtime: SigninRuntime,
   db: LeaseDb,
   stateDir: string,
+  mcpEntryPath?: string,
 ): {
   readonly service: ForemanEpisodeService;
   readonly alarms: AlarmAccess;
@@ -322,6 +325,11 @@ function productionEpisodes(
   // two turn-capable children.
   const lease = createChildLease();
   const generation = loadGeneration();
+  const contracts = contractsFor(generation);
+  // Static carrier prerequisites are decided once per start; the entrypoint is re-probed per admission
+  // so a missing or unreadable file refuses before any claim instead of after one.
+  const headlessContractValid = checkContract(contracts.headless, generation.snapshots.headless).length === 0;
+  const sdkContractValid = checkContract(contracts.sdk, generation.snapshots.sdk).length === 0;
   const sdkPatch = PROFILE_PATCHES.sdk;
   // Trusted tenancy: the resolver is the only factory-root authority, and its notepad owner is
   // opened once per factory before any claim. A resolution failure is a pre-admission refusal.
@@ -360,7 +368,15 @@ function productionEpisodes(
     return resolved;
   };
   // The one Hub-owned MCP entrypoint the profile row launches with this process's Node.
-  const mcpEntry = fileURLToPath(new URL("./factory-mcp/server.ts", import.meta.url));
+  const mcpEntry = mcpEntryPath ?? fileURLToPath(new URL("./factory-mcp/server.ts", import.meta.url));
+  const carrierEntryReady = (): boolean => {
+    try {
+      accessSync(mcpEntry, constants.R_OK);
+      return statSync(mcpEntry).isFile();
+    } catch {
+      return false;
+    }
+  };
   // The same owner the episodes hold: a Route can read or acknowledge, never open a second handle.
   const alarms = factoryAlarms((factoryId) => {
     const context = contextFor(factoryId);
@@ -383,10 +399,13 @@ function productionEpisodes(
   };
   // One resident target per factory: its restart accounting runs at construction, before its first turn.
   const residents = new Map<FactoryId, ResidentEpisode>();
-  const resident = (factoryId: FactoryId): ResidentEpisode => {
+  const resident = (factoryId: FactoryId): ResidentEpisode | undefined => {
     const existing = residents.get(factoryId);
     if (existing !== undefined) return existing;
+    // A failed static prerequisite or carrier composition is not cached: the next admission retries.
+    if (!carrierEntryReady() || !sdkContractValid) return undefined;
     const carrier = carrierFor(factoryId);
+    if (carrier === undefined) return undefined;
     const target = createResidentEpisode({
       db,
       factoryId,
@@ -413,13 +432,10 @@ function productionEpisodes(
           },
         );
       },
-      ...(carrier === undefined ? {} : { carrier }),
-      // The tenancy check rides the existing pre-episode assertion: it runs before the first claim.
-      // A resident built without its carrier never launches ungated.
-      assert: () =>
-        carrier !== undefined &&
-        contextFor(factoryId).ok &&
-        checkContract(contractsFor(generation).sdk, generation.snapshots.sdk).length === 0,
+      carrier,
+      // The tenancy and entry checks ride the existing pre-episode assertion: they run before the
+      // first claim, so a later loss is a pre-claim refusal, never an ungated launch.
+      assert: () => carrierEntryReady() && contextFor(factoryId).ok,
       onAlarm: residentAlarm,
     });
     residents.set(factoryId, target);
@@ -434,6 +450,7 @@ function productionEpisodes(
     onAlarm: residentAlarm,
     contextFor,
     carrierFor,
+    carrierReady: () => carrierEntryReady() && headlessContractValid,
   });
   // The startup gate: every hydrated registered factory is opened and reconciled before the
   // listener exists, so a restart never advertises readiness over unmarked pending work. The
@@ -513,7 +530,7 @@ export async function startListener(
       if (seams.createEpisodes !== undefined) {
         episodes = seams.createEpisodes(runtime, db, state.dir);
       } else {
-        const composed = productionEpisodes(runtime, db, state.dir);
+        const composed = productionEpisodes(runtime, db, state.dir, seams?.mcpEntry);
         episodes = composed?.service;
         alarms = composed?.alarms;
         prepare = composed?.prepare;

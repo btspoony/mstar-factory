@@ -2241,6 +2241,53 @@ describe("resident facade", () => {
   });
 });
 
+describe("resident composition retry", () => {
+  it("retries a failed composition on a later admission instead of caching the refusal", async () => {
+    const db = open(await newDir());
+    const lease = createChildLease();
+    const { runner } = recorder();
+    let calls = 0;
+    const episodes = createForemanEpisodeService({
+      db,
+      runner,
+      headlessArgs: HEADLESS_ARGS,
+      now: () => NOW,
+      lease,
+      resident: (factory) => {
+        calls += 1;
+        if (calls === 1) return undefined;
+        return createResidentEpisode({
+          db,
+          factoryId: factory,
+          lease,
+          now: () => NOW,
+          assert: () => true,
+          open: (_signal, onLaunched) => {
+            onLaunched(2_000_777);
+            return Promise.resolve({ ok: true, session: session(() => Promise.resolve(answer("ok"))) });
+          },
+        });
+      },
+    });
+
+    const first = await episodes.turn!({ factoryId: FACTORY, turnId: "turn-1", text: "hello" });
+    expect(first).toEqual({ status: "refused", reason: "carrier-unavailable" });
+    const claims = (): number => {
+      const row = db.connection
+        .prepare("SELECT COUNT(*) AS count FROM foreman_turn_claims WHERE factory_id = ?")
+        .get(FACTORY) as unknown as { readonly count: number };
+      return row.count;
+    };
+    expect(claims()).toBe(0);
+
+    const second = await episodes.turn!({ factoryId: FACTORY, turnId: "turn-2", text: "hello" });
+    expect(second).toMatchObject({ status: "admitted", turnId: "turn-2" });
+    await idle(episodes);
+    expect(calls).toBe(2);
+    expect(claims()).toBe(1);
+  });
+});
+
 describe("trusted factory context", () => {
   it("refuses an unresolvable context before the claim, the child, or a prompt", async () => {
     const db = open(await newDir());
