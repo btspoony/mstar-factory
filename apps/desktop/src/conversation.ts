@@ -49,6 +49,8 @@ export interface ConversationView {
     readonly kind: "success" | "pre-failure" | "post-failure";
     readonly sequence: number | null;
   } | null;
+  /** A draft edit cleared a success; only a new send may announce one again. */
+  readonly dismissedSuccess: boolean;
   readonly restoredDraft: { readonly text: string; readonly turnId: string } | null;
   readonly hasLoaded: boolean;
   /** Bumped by every admitted or duplicate settlement; a read carrying an older value is discarded. */
@@ -144,6 +146,7 @@ export function conversationView(
         ...previous,
         candidate: { turnId: event.turnId, text: event.text, phase: "sending" },
         lastOutcome: null,
+        dismissedSuccess: false,
         restoredDraft: null,
       };
     }
@@ -175,8 +178,9 @@ export function conversationView(
       }
       // A duplicate is a turn already recorded: its reply, if any, is what keeps the success.
       const prior = previous.lastOutcome;
-      const success =
-        prior?.kind === "success" && prior.sequence === sequence
+      const success = previous.dismissedSuccess
+        ? null
+        : prior?.kind === "success" && prior.sequence === sequence
           ? prior
           : hasForemanReply(previous.entries, sequence)
             ? { kind: "success" as const, sequence }
@@ -200,7 +204,7 @@ export function conversationView(
       };
     }
     case "draft-edited":
-      return { ...previous, restoredDraft: null, lastOutcome: null };
+      return { ...previous, restoredDraft: null, lastOutcome: null, dismissedSuccess: true };
   }
 }
 

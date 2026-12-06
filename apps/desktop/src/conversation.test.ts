@@ -57,6 +57,7 @@ const EMPTY: ConversationView = {
   turn: { inFlight: false, humanSequence: null },
   candidate: null,
   lastOutcome: null,
+  dismissedSuccess: false,
   restoredDraft: null,
   hasLoaded: false,
   admissionGeneration: 0,
@@ -170,18 +171,46 @@ describe("conversationView", () => {
     expect(conversationState(reread)).toBe("success");
   });
 
-  it("a duplicate derives the success from a reply even after the outcome was cleared", () => {
+  it("a duplicate cannot resurrect a success dismissed by a draft edit", () => {
+    const answered = snapshot([human(3), foreman(4)]);
     const view = drive([
       read(snapshot()),
       started(TURN),
       lost(),
       read(snapshot([human(3)], { inFlight: true, humanSequence: 3 })),
-      read(snapshot([human(3), foreman(4)])),
+      read(answered),
       edited,
       started(TURN),
       settled({ status: "duplicate", humanSequence: 3 }),
     ]);
+    expect(view.lastOutcome).toBeNull();
+    expect(conversationState(view)).toBe("idle");
+    const reread = conversationView(view, read(answered, view.admissionGeneration));
+    expect(reread.lastOutcome).toBeNull();
+    expect(conversationState(reread)).toBe("idle");
+  });
+
+  it("a duplicate derives the success from an already observed reply", () => {
+    const view = drive([
+      read(snapshot([human(3), foreman(4)])),
+      started(),
+      settled({ status: "duplicate", humanSequence: 3 }),
+    ]);
     expect(view.lastOutcome).toEqual({ kind: "success", sequence: 3 });
+    expect(conversationState(view)).toBe("success");
+  });
+
+  it("a new send clears the dismissal so its own reply announces success", () => {
+    const view = drive(
+      [
+        started("turn-next", "again"),
+        settled({ status: "admitted", humanSequence: 5 }, "turn-next"),
+        read(snapshot([human(5)], { inFlight: true, humanSequence: 5 }), 1),
+        read(snapshot([human(5), foreman(6)]), 1),
+      ],
+      conversationView(EMPTY, edited),
+    );
+    expect(view.lastOutcome).toEqual({ kind: "success", sequence: 5 });
     expect(conversationState(view)).toBe("success");
   });
 
