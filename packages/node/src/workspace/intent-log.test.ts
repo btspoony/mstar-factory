@@ -7,11 +7,14 @@ import { createFactory } from "../domain/factory.js";
 import { cellId } from "../domain/ids.js";
 import { requestSleep } from "../domain/pipeline.js";
 import {
+  INTENT_CLAIM_TTL_MS,
+  claimPendingIntent,
   listPendingIntents,
   markIntentCommitted,
   markIntentRolledBack,
   openFactoryNotepadDb,
   recordIntent,
+  releasePendingIntentClaim,
   type FactoryNotepadDb,
   type IntentType,
 } from "./intent-log.js";
@@ -98,9 +101,9 @@ describe("recordIntent", () => {
     const db = open(await newFactoryDir());
     const first = recordIntent(db, intent());
     expect(first.ok).toBe(true);
-    if (!first.ok) return;
+    if (!first.ok || first.value.outcome !== "recorded") return;
 
-    const committed = markIntentCommitted(db, first.value.intent.intentId);
+    const committed = markIntentCommitted(db, first.value.intent.intentId, first.value.claimToken);
     expect(committed.ok).toBe(true);
 
     const duplicate = recordIntent(db, intent());
@@ -199,36 +202,113 @@ describe("pending lifecycle", () => {
     const toRollBack = recordIntent(db, intent({ idempotencyKey: "rollback" }));
     expect(toCommit.ok).toBe(true);
     expect(toRollBack.ok).toBe(true);
-    if (!toCommit.ok || !toRollBack.ok) return;
+    if (
+      !toCommit.ok ||
+      !toRollBack.ok ||
+      toCommit.value.outcome !== "recorded" ||
+      toRollBack.value.outcome !== "recorded"
+    ) {
+      return;
+    }
+    const commitToken = toCommit.value.claimToken;
+    const rollbackToken = toRollBack.value.claimToken;
 
-    const committed = markIntentCommitted(db, toCommit.value.intent.intentId);
+    const committed = markIntentCommitted(db, toCommit.value.intent.intentId, commitToken);
     expect(committed.ok).toBe(true);
     if (!committed.ok) return;
     expect(committed.value.state).toBe("committed");
 
-    const committedAgain = markIntentCommitted(db, toCommit.value.intent.intentId);
+    const committedAgain = markIntentCommitted(db, toCommit.value.intent.intentId, commitToken);
     expect(committedAgain.ok).toBe(true);
     if (!committedAgain.ok) return;
     expect(committedAgain.value).toEqual(committed.value);
 
-    const reversed = markIntentRolledBack(db, toCommit.value.intent.intentId);
+    const reversed = markIntentRolledBack(db, toCommit.value.intent.intentId, commitToken);
     expect(reversed.ok).toBe(false);
     if (reversed.ok) return;
     expect(reversed.error.code).toBe("INVALID_TRANSITION");
 
-    const rolledBack = markIntentRolledBack(db, toRollBack.value.intent.intentId);
+    const rolledBack = markIntentRolledBack(db, toRollBack.value.intent.intentId, rollbackToken);
     expect(rolledBack.ok).toBe(true);
     if (!rolledBack.ok) return;
     expect(rolledBack.value.state).toBe("rolled_back");
-    expect(markIntentRolledBack(db, toRollBack.value.intent.intentId).ok).toBe(true);
-    expect(markIntentCommitted(db, toRollBack.value.intent.intentId).ok).toBe(false);
+    expect(markIntentRolledBack(db, toRollBack.value.intent.intentId, rollbackToken).ok).toBe(true);
+    expect(markIntentCommitted(db, toRollBack.value.intent.intentId, rollbackToken).ok).toBe(false);
 
-    const unknown = markIntentCommitted(db, "missing-intent");
+    const unknown = markIntentCommitted(db, "missing-intent", "missing-claim");
     expect(unknown.ok).toBe(false);
     if (unknown.ok) return;
     expect(unknown.error.code).toBe("NOT_FOUND");
 
     expect(listPendingIntents(db)).toEqual([]);
+  });
+});
+
+describe("claim fencing", () => {
+  it("withholds a live claim from a second caller and leaves the owner's commit intact", async () => {
+    const db = open(await newFactoryDir());
+    const recorded = recordIntent(db, intent());
+    expect(recorded.ok).toBe(true);
+    if (!recorded.ok || recorded.value.outcome !== "recorded") return;
+
+    const stolen = claimPendingIntent(db, recorded.value.intent.intentId);
+    expect(stolen.ok).toBe(true);
+    if (!stolen.ok) return;
+    expect(stolen.value.outcome).toBe("pending");
+
+    const committed = markIntentCommitted(
+      db,
+      recorded.value.intent.intentId,
+      recorded.value.claimToken,
+    );
+    expect(committed.ok).toBe(true);
+  });
+
+  it("fences an expired claim and refuses the previous owner's commit", async () => {
+    const db = open(await newFactoryDir());
+    const recorded = recordIntent(db, intent());
+    expect(recorded.ok).toBe(true);
+    if (!recorded.ok || recorded.value.outcome !== "recorded") return;
+    const intentId = recorded.value.intent.intentId;
+
+    const recovered = claimPendingIntent(db, intentId, {
+      nowMs: Date.now() + INTENT_CLAIM_TTL_MS + 1,
+    });
+    expect(recovered.ok).toBe(true);
+    if (!recovered.ok || recovered.value.outcome !== "claimed") return;
+
+    const fenced = markIntentCommitted(db, intentId, recorded.value.claimToken);
+    expect(fenced.ok).toBe(false);
+    if (fenced.ok) return;
+    expect(fenced.error.code).toBe("CLAIM_LOST");
+    expect(listPendingIntents(db).map((row) => row.intentId)).toEqual([intentId]);
+
+    const claimed = markIntentCommitted(db, intentId, recovered.value.claimToken);
+    expect(claimed.ok).toBe(true);
+
+    const settled = claimPendingIntent(db, intentId);
+    expect(settled.ok).toBe(true);
+    if (!settled.ok) return;
+    expect(settled.value.outcome).toBe("settled");
+    expect(settled.value.intent.state).toBe("committed");
+  });
+
+  it("hands a pending intent back so the next caller can take it over at once", async () => {
+    const db = open(await newFactoryDir());
+    const recorded = recordIntent(db, intent());
+    expect(recorded.ok).toBe(true);
+    if (!recorded.ok || recorded.value.outcome !== "recorded") return;
+    const intentId = recorded.value.intent.intentId;
+
+    releasePendingIntentClaim(db, intentId, recorded.value.claimToken);
+
+    const taken = claimPendingIntent(db, intentId);
+    expect(taken.ok).toBe(true);
+    if (!taken.ok) return;
+    expect(taken.value.outcome).toBe("claimed");
+
+    const lost = markIntentCommitted(db, intentId, recorded.value.claimToken);
+    expect(lost.ok).toBe(false);
   });
 });
 
@@ -313,7 +393,11 @@ describe("sleep gate over persisted intents", () => {
       pendingIntentIds: [recorded.value.intent.intentId],
     });
 
-    const finalized = markIntentCommitted(reopened, recorded.value.intent.intentId);
+    const finalized = markIntentCommitted(
+      reopened,
+      recorded.value.intent.intentId,
+      recorded.value.outcome === "recorded" ? recorded.value.claimToken : "",
+    );
     expect(finalized.ok).toBe(true);
 
     const permitted = requestSleep(created.value, [], listPendingIntents(reopened));

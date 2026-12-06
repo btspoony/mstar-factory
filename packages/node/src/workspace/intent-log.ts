@@ -46,6 +46,8 @@ const SCHEMA = `
 CREATE TABLE IF NOT EXISTS factory_intent_log (
   intent_id        TEXT PRIMARY KEY,
   cell_id          TEXT,
+  claim_token      TEXT,
+  claim_expires_at INTEGER,
   intent_type      TEXT NOT NULL CHECK (
     intent_type IN (
       'tool_call',
@@ -73,6 +75,12 @@ const COLUMNS =
   "intent_id, cell_id, intent_type, resource_ref, idempotency_key, state, created_at";
 
 const BUSY_TIMEOUT_MS = 5_000;
+
+/**
+ * How long a pending claim stays valid. The holder performs only short local transactions inside
+ * this window; once it lapses, another process may fence the claim and reconcile the intent.
+ */
+export const INTENT_CLAIM_TTL_MS = 2_000;
 
 /** Creates `<factoryDir>/notepad.sqlite`; the Hub-owned `hub-state.sqlite` is never touched. */
 export function openFactoryNotepadDb(factoryDir: string): FactoryNotepadDb {
@@ -109,10 +117,28 @@ function findByKey(db: FactoryNotepadDb, idempotencyKey: string): IntentRow | un
     .get(idempotencyKey) as unknown as IntentRow | undefined;
 }
 
+function findById(db: FactoryNotepadDb, intentId: string): IntentRow | undefined {
+  return db.connection
+    .prepare(`SELECT ${COLUMNS} FROM factory_intent_log WHERE intent_id = ?`)
+    .get(intentId) as unknown as IntentRow | undefined;
+}
+
+/** A freshly recorded intent is owned by the recording caller until the claim lapses. */
+export type RecordedIntent =
+  | { readonly outcome: "recorded"; readonly intent: IntentRecord; readonly claimToken: string }
+  | { readonly outcome: "duplicate"; readonly intent: IntentRecord };
+
+/** What a second caller learns when it tries to take over a pending intent. */
+export type IntentClaim =
+  | { readonly outcome: "claimed"; readonly intent: IntentRecord; readonly claimToken: string }
+  | { readonly outcome: "pending"; readonly intent: IntentRecord }
+  | { readonly outcome: "settled"; readonly intent: IntentRecord };
+
 /**
  * Commits a `pending` row before returning; the caller performs the side effect only after this
  * succeeds. The transaction holds the write lock, so the duplicate check and the insert cannot
- * interleave with another writer.
+ * interleave with another writer. The new row carries the caller's claim, so a concurrent same-key
+ * caller can tell a live owner from an abandoned one.
  */
 export function recordIntent(
   db: FactoryNotepadDb,
@@ -122,7 +148,7 @@ export function recordIntent(
     readonly resourceRef: string;
     readonly idempotencyKey: string;
   },
-): Result<{ readonly outcome: "recorded" | "duplicate"; readonly intent: IntentRecord }> {
+): Result<RecordedIntent> {
   if (input.cellId === null && input.intentType !== "tool_call") {
     return err("INTENT_INVALID", "Only a factory-level tool_call may omit a cell", {
       intentType: input.intentType,
@@ -156,8 +182,12 @@ export function recordIntent(
       state: "pending",
       createdAt: new Date().toISOString(),
     };
+    const claimToken = randomUUID();
     db.connection
-      .prepare(`INSERT INTO factory_intent_log (${COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?)`)
+      .prepare(
+        `INSERT INTO factory_intent_log (${COLUMNS}, claim_token, claim_expires_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
       .run(
         intent.intentId,
         intent.cellId,
@@ -166,9 +196,11 @@ export function recordIntent(
         intent.idempotencyKey,
         intent.state,
         intent.createdAt,
+        claimToken,
+        Date.now() + INTENT_CLAIM_TTL_MS,
       );
     db.connection.exec("COMMIT");
-    return ok({ outcome: "recorded", intent });
+    return ok({ outcome: "recorded", intent, claimToken });
   } catch (cause) {
     if (db.connection.isTransaction) db.connection.exec("ROLLBACK");
     throw cause;
@@ -185,16 +217,76 @@ export function listPendingIntents(db: FactoryNotepadDb): readonly IntentRecord[
   return rows.map(toRecord);
 }
 
+/**
+ * Takes over a pending intent whose claim is absent or lapsed. The conditional update is the fence:
+ * a live claim is never stolen, and the previous owner's terminal transition then fails.
+ */
+export function claimPendingIntent(
+  db: FactoryNotepadDb,
+  intentId: string,
+  options: { readonly nowMs?: number } = {},
+): Result<IntentClaim> {
+  const now = options.nowMs ?? Date.now();
+  const claimToken = randomUUID();
+
+  db.connection.exec("BEGIN IMMEDIATE");
+  try {
+    const row = findById(db, intentId);
+    if (row === undefined) {
+      db.connection.exec("COMMIT");
+      return err("NOT_FOUND", "No intent with that id", { intentId });
+    }
+    const intent = toRecord(row);
+    if (intent.state !== "pending") {
+      db.connection.exec("COMMIT");
+      return ok({ outcome: "settled", intent });
+    }
+
+    const taken = db.connection
+      .prepare(
+        `UPDATE factory_intent_log SET claim_token = ?, claim_expires_at = ?
+          WHERE intent_id = ? AND state = 'pending'
+            AND (claim_expires_at IS NULL OR claim_expires_at <= ?)`,
+      )
+      .run(claimToken, now + INTENT_CLAIM_TTL_MS, intentId, now);
+    db.connection.exec("COMMIT");
+    return taken.changes === 0
+      ? ok({ outcome: "pending", intent })
+      : ok({ outcome: "claimed", intent, claimToken });
+  } catch (cause) {
+    if (db.connection.isTransaction) db.connection.exec("ROLLBACK");
+    throw cause;
+  }
+}
+
+/** Gives a pending intent back to the next observer; a failed release is covered by the expiry. */
+export function releasePendingIntentClaim(
+  db: FactoryNotepadDb,
+  intentId: string,
+  claimToken: string,
+): void {
+  db.connection
+    .prepare(
+      `UPDATE factory_intent_log SET claim_token = NULL, claim_expires_at = NULL
+        WHERE intent_id = ? AND state = 'pending' AND claim_token = ?`,
+    )
+    .run(intentId, claimToken);
+}
+
+/**
+ * Only the claim holder may finalize a pending row, and only while its claim is live. The token and
+ * expiry check and the state change are one transaction, so a fenced owner cannot commit success
+ * and the claim is consumed by the same write.
+ */
 function transition(
   db: FactoryNotepadDb,
   intentId: string,
   to: "committed" | "rolled_back",
+  claimToken: string,
 ): Result<IntentRecord> {
   db.connection.exec("BEGIN IMMEDIATE");
   try {
-    const row = db.connection
-      .prepare(`SELECT ${COLUMNS} FROM factory_intent_log WHERE intent_id = ?`)
-      .get(intentId) as unknown as IntentRow | undefined;
+    const row = findById(db, intentId);
     if (row === undefined) {
       db.connection.exec("COMMIT");
       return err("NOT_FOUND", "No intent with that id", { intentId });
@@ -215,9 +307,17 @@ function transition(
       });
     }
 
-    db.connection
-      .prepare("UPDATE factory_intent_log SET state = ? WHERE intent_id = ?")
-      .run(to, intentId);
+    const written = db.connection
+      .prepare(
+        `UPDATE factory_intent_log
+            SET state = ?, claim_token = NULL, claim_expires_at = NULL
+          WHERE intent_id = ? AND state = 'pending' AND claim_token = ? AND claim_expires_at > ?`,
+      )
+      .run(to, intentId, claimToken, Date.now());
+    if (written.changes === 0) {
+      db.connection.exec("COMMIT");
+      return err("CLAIM_LOST", "The pending claim for this intent is no longer held", { intentId });
+    }
     db.connection.exec("COMMIT");
     return ok({ ...intent, state: to });
   } catch (cause) {
@@ -226,10 +326,18 @@ function transition(
   }
 }
 
-export function markIntentCommitted(db: FactoryNotepadDb, intentId: string): Result<IntentRecord> {
-  return transition(db, intentId, "committed");
+export function markIntentCommitted(
+  db: FactoryNotepadDb,
+  intentId: string,
+  claimToken: string,
+): Result<IntentRecord> {
+  return transition(db, intentId, "committed", claimToken);
 }
 
-export function markIntentRolledBack(db: FactoryNotepadDb, intentId: string): Result<IntentRecord> {
-  return transition(db, intentId, "rolled_back");
+export function markIntentRolledBack(
+  db: FactoryNotepadDb,
+  intentId: string,
+  claimToken: string,
+): Result<IntentRecord> {
+  return transition(db, intentId, "rolled_back", claimToken);
 }

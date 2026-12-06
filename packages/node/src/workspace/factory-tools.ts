@@ -8,10 +8,14 @@ import {
 } from "./alarm-log.ts";
 import type { FactoryNotepadOwner } from "./factory-notepad.ts";
 import {
+  INTENT_CLAIM_TTL_MS,
+  claimPendingIntent,
   listPendingIntents,
   markIntentCommitted,
   recordIntent,
+  releasePendingIntentClaim,
   type FactoryNotepadDb,
+  type IntentClaim,
   type IntentRecord,
 } from "./intent-log.ts";
 
@@ -52,6 +56,10 @@ const COPY = {
 } as const;
 
 const MAX_REQUEST_ID = 128;
+// A duplicate waits past one full claim lease, so a live winner always commits first and a
+// crashed owner always becomes reclaimable inside the wait.
+const SETTLE_WAIT_MS = INTENT_CLAIM_TTL_MS + 500;
+const SETTLE_POLL_MS = 50;
 // A control character in a request id is untrusted input, not a regex mistake.
 // oxlint-disable-next-line no-control-regex -- the boundary rejects exactly these code points
 const CONTROL_CHARS = /[\u0000-\u001F\u007F]/;
@@ -163,11 +171,20 @@ function writeActionAlarm(
   }
 }
 
-function commitIntent(db: FactoryNotepadDb, intentId: string): boolean {
+function commitIntent(db: FactoryNotepadDb, intentId: string, claimToken: string): boolean {
   try {
-    return markIntentCommitted(db, intentId).ok;
+    return markIntentCommitted(db, intentId, claimToken).ok;
   } catch {
     return false;
+  }
+}
+
+/** Best effort: a release that fails is covered by the claim expiry. */
+function releaseClaim(db: FactoryNotepadDb, intentId: string, claimToken: string): void {
+  try {
+    releasePendingIntentClaim(db, intentId, claimToken);
+  } catch {
+    // The claim lapses on its own; nothing here is worth failing the caller over.
   }
 }
 
@@ -183,31 +200,72 @@ function readAlarm(
   }
 }
 
-/**
- * Reports a pending intent only when its reconciliation marker is durable. A marker write that
- * fails or conflicts is not success: the caller reports a controlled failure (and the production
- * owner open refuses this factory) rather than pretending a pending escalation is covered.
- */
-function pendingReconciliation(
+/** The deduplicated reconciliation marker; `null` when no durable marker could be returned. */
+function writeMarker(
   db: FactoryNotepadDb,
   factoryId: FactoryId,
-  requestId: string,
   intentId: string,
-): EscalationResult | null {
-  let marker: AlarmProjection;
+): AlarmProjection | null {
   try {
     const written = recordAlarm(db, {
       factoryId,
       source: { code: "PENDING_TOOL_CALL", intentId },
     });
-    if (!written.ok) return null;
-    marker = written.value.alarm;
+    return written.ok ? written.value.alarm : null;
   } catch {
     return null;
   }
-  // The reported alarm is the reconciliation marker itself; any original action alarm stays
-  // untouched and discoverable through the operator read.
-  return reconciliation(factoryId, requestId, intentId, marker);
+}
+
+const SLEEP_BUFFER = new Int32Array(new SharedArrayBuffer(4));
+
+/** The core is synchronous (`node:sqlite`); this is how a caller waits on another process. */
+function sleepSync(ms: number): void {
+  Atomics.wait(SLEEP_BUFFER, 0, 0, ms);
+}
+
+type PendingOutcome =
+  | { readonly kind: "duplicate"; readonly alarm: AlarmProjection }
+  | { readonly kind: "marker"; readonly marker: AlarmProjection }
+  | { readonly kind: "refused" }
+  | { readonly kind: "unconfirmed" };
+
+/**
+ * Second-caller settlement for a pending intent under this operation's identity. A live claim
+ * belongs to the winning process: this waits for its commit and reports that process's original
+ * alarm, so a concurrent duplicate never marks a live escalation as abandoned. Only a lapsed claim
+ * is taken over, and the takeover fences the previous owner's commit.
+ */
+function settlePendingEscalation(
+  db: FactoryNotepadDb,
+  factoryId: FactoryId,
+  intentId: string,
+): PendingOutcome {
+  const deadline = Date.now() + SETTLE_WAIT_MS;
+  for (;;) {
+    let claim: Result<IntentClaim>;
+    try {
+      claim = claimPendingIntent(db, intentId);
+    } catch {
+      return { kind: "unconfirmed" };
+    }
+    if (!claim.ok) return { kind: "unconfirmed" };
+
+    if (claim.value.outcome === "claimed") {
+      const marker = writeMarker(db, factoryId, intentId);
+      releaseClaim(db, intentId, claim.value.claimToken);
+      return marker === null ? { kind: "unconfirmed" } : { kind: "marker", marker };
+    }
+    if (claim.value.outcome === "settled") {
+      const { intent } = claim.value;
+      if (intent.state === "rolled_back") return { kind: "refused" };
+      const alarm = readAlarm(db, factoryId, intentId);
+      return alarm === null ? { kind: "unconfirmed" } : { kind: "duplicate", alarm };
+    }
+    // A live owner holds the claim; a bounded wait keeps this caller from inventing a marker.
+    if (Date.now() >= deadline) return { kind: "unconfirmed" };
+    sleepSync(SETTLE_POLL_MS);
+  }
 }
 
 /** Redelivery under an existing `(factoryId, operation, requestId)` identity. */
@@ -217,12 +275,6 @@ function existingIntent(
   requestId: string,
   intent: IntentRecord,
 ): EscalationResult {
-  if (intent.state === "pending") {
-    return (
-      pendingReconciliation(db, factoryId, requestId, intent.intentId) ??
-      failed(factoryId, requestId, intent.intentId)
-    );
-  }
   if (intent.state === "committed") {
     const alarm = readAlarm(db, factoryId, intent.intentId);
     return alarm === null
@@ -237,13 +289,34 @@ function existingIntent(
           COPY.duplicate(alarm.alarmId),
         );
   }
-  // A rolled-back identity recorded no effect; the request id is not reusable.
-  return refused(factoryId, requestId, null, COPY.refused);
+  if (intent.state === "rolled_back") {
+    // A rolled-back identity recorded no effect; the request id is not reusable.
+    return refused(factoryId, requestId, null, COPY.refused);
+  }
+  const settled = settlePendingEscalation(db, factoryId, intent.intentId);
+  if (settled.kind === "duplicate") {
+    return envelope(
+      factoryId,
+      "duplicate",
+      requestId,
+      null,
+      intent.intentId,
+      settled.alarm,
+      COPY.duplicate(settled.alarm.alarmId),
+    );
+  }
+  if (settled.kind === "marker") {
+    // The reported alarm is the reconciliation marker itself; any original action alarm stays
+    // untouched and discoverable through the operator read.
+    return reconciliation(factoryId, requestId, intent.intentId, settled.marker);
+  }
+  if (settled.kind === "refused") return refused(factoryId, requestId, null, COPY.refused);
+  return failed(factoryId, requestId, intent.intentId);
 }
 
 /**
- * Intent-before-effect: the pending `tool_call` intent is durable before the alarm write, and
- * success is returned only after the alarm is durable and the intent commit is confirmed.
+ * Intent-before-effect: the pending `tool_call` intent and its claim are durable before the alarm
+ * write, and success is returned only after the alarm is durable and the fenced commit is confirmed.
  */
 function execute(
   db: FactoryNotepadDb,
@@ -261,14 +334,19 @@ function execute(
       ? refused(factoryId, input.requestId, "INTENT_IDEMPOTENCY_CONFLICT", COPY.conflict(input.requestId))
       : refused(factoryId, input.requestId, null, COPY.refused);
   }
-  const { outcome, intent } = recorded.value;
-  if (outcome === "duplicate") {
-    return existingIntent(db, factoryId, input.requestId, intent);
+  if (recorded.value.outcome === "duplicate") {
+    return existingIntent(db, factoryId, input.requestId, recorded.value.intent);
   }
+  const { intent, claimToken } = recorded.value;
 
   const alarm = writeActionAlarm(db, factoryId, intent.intentId, input.reasonCode);
-  if (alarm === null) return failed(factoryId, input.requestId, intent.intentId);
-  if (!commitIntent(db, intent.intentId)) {
+  if (alarm === null) {
+    releaseClaim(db, intent.intentId, claimToken);
+    return failed(factoryId, input.requestId, intent.intentId);
+  }
+  if (!commitIntent(db, intent.intentId, claimToken)) {
+    // Either this owner's claim lapsed or another process holds it: never report success here.
+    releaseClaim(db, intent.intentId, claimToken);
     return reconciliation(factoryId, input.requestId, intent.intentId, alarm);
   }
   return envelope(
@@ -308,9 +386,10 @@ function escalationRequestId(intent: IntentRecord): string | null {
 /**
  * Restart discovery: every pending intent of this operation is reported as
  * `reconciliation_required` with one deduplicated `PENDING_TOOL_CALL` alarm. Nothing is replayed,
- * and the pending rows keep blocking sleep through `listPendingIntents`. A discovery read that fails
- * is a controlled error, never an empty queue; the adapter must refuse admission rather than
- * continue as if nothing were pending.
+ * and the pending rows keep blocking sleep through `listPendingIntents`. A row another live process
+ * is finishing is waited for and then reported as committed, never marked as abandoned. A discovery
+ * read that fails is a controlled error, never an empty queue; the adapter must refuse admission
+ * rather than continue as if nothing were pending.
  */
 export function reconcilePendingEscalations(
   owner: FactoryNotepadOwner,
@@ -331,14 +410,16 @@ export function reconcilePendingEscalations(
     if (intent.intentType !== "tool_call") continue;
     const requestId = escalationRequestId(intent);
     if (requestId === null) continue;
-    const reported = pendingReconciliation(db, owner.factoryId, requestId, intent.intentId);
-    if (reported === null) {
+    const settled = settlePendingEscalation(db, owner.factoryId, intent.intentId);
+    if (settled.kind === "unconfirmed") {
       return err(
         "FACTORY_NOTEPAD_UNAVAILABLE",
         "A pending escalation could not be given a durable reconciliation marker",
       );
     }
-    results.push(reported);
+    // A row that finished under another live owner, or was rolled back, no longer blocks anything.
+    if (settled.kind !== "marker") continue;
+    results.push(reconciliation(owner.factoryId, requestId, intent.intentId, settled.marker));
   }
   return ok(results);
 }
