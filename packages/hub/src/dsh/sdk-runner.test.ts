@@ -14,6 +14,7 @@ import {
 } from "../factory-mcp/readiness.ts";
 import type { CarrierLaunch } from "../factory-carrier.ts";
 import {
+  admissionWindow,
   openSdkSession,
   type PromptOutcome,
   type PromptResult,
@@ -138,7 +139,7 @@ async function open(
       processLifetimeMs: options.processLifetimeMs ?? 60_000,
       ...(options.signal === undefined ? {} : { signal: options.signal }),
       ...(options.onLaunched === undefined ? {} : { onLaunched: options.onLaunched }),
-      ...(options.readinessWaitMs === undefined ? {} : { readinessWaitMs: options.readinessWaitMs }),
+      ...(options.admissionTimeoutMs === undefined ? {} : { admissionTimeoutMs: options.admissionTimeoutMs }),
     },
   );
 }
@@ -1178,6 +1179,40 @@ on("session/prompt", (frame) => {
 `;
   }
 
+  it("gives the carrier path one 15 s launch-relative admission budget", () => {
+    expect(admissionWindow(0, true, { initializeTimeoutMs: 60_000 })).toEqual({
+      deadline: 15_000,
+      initializeMs: 15_000,
+    });
+    expect(admissionWindow(0, false, { initializeTimeoutMs: 60_000 })).toBeNull();
+    expect(admissionWindow(0, true, { initializeTimeoutMs: 60_000, admissionTimeoutMs: 2_000 })).toEqual({
+      deadline: 2_000,
+      initializeMs: 2_000,
+    });
+    expect(admissionWindow(0, true, { initializeTimeoutMs: 1_000 })).toEqual({
+      deadline: 15_000,
+      initializeMs: 1_000,
+    });
+  });
+
+  it("caps the carrier initialize by the admission budget", async () => {
+    const executable = writeFake("carrier-init-hang", `on("initialize", () => {});`);
+    const started = performance.now();
+
+    const opened = await open(
+      executable,
+      { initializeTimeoutMs: 60_000, admissionTimeoutMs: 300 },
+      factoryContext(),
+      launch(),
+    );
+
+    expect(performance.now() - started).toBeLessThan(5_000);
+    expect(opened.ok).toBe(false);
+    if (opened.ok) return;
+    expect(opened.code).toBe("CARRIER_UNAVAILABLE");
+    expect(opened.reclaim.treeState).toBe("gone");
+  });
+
   it("opens only after the exact receipt and then prompts", async () => {
     const carrier = launch();
     const opened = await open(writeFake("carrier-ready", writeReceiptBody([MCP_TOOL_NAME])), {}, factoryContext(), carrier);
@@ -1195,7 +1230,7 @@ on("session/prompt", (frame) => {
   it("refuses a session whose receipt never arrives and kills the tree", async () => {
     const opened = await openSdkSession(
       { home, executable: writeFake("carrier-absent"), patch: join(home.identity.path, "sdk.yml"), context: factoryContext(), carrier: launch() },
-      { initializeTimeoutMs: 2_000, promptTimeoutMs: 2_000, processLifetimeMs: 10_000, readinessWaitMs: 200 },
+      { initializeTimeoutMs: 2_000, promptTimeoutMs: 2_000, processLifetimeMs: 10_000, admissionTimeoutMs: 200 },
     );
 
     expect(opened.ok).toBe(false);
@@ -1209,7 +1244,7 @@ on("session/prompt", (frame) => {
   it("refuses a wrong roster before any prompt", async () => {
     const opened = await open(
       writeFake("carrier-wrong-roster", writeReceiptBody(["other_tool"])),
-      { readinessWaitMs: 200 },
+      { admissionTimeoutMs: 200 },
       factoryContext(),
       launch(),
     );
@@ -1232,7 +1267,7 @@ on("session/prompt", (frame) => {
         context: factoryContext(),
         carrier: launch(),
       },
-      { initializeTimeoutMs: 2_000, promptTimeoutMs: 2_000, processLifetimeMs: 10_000, readinessWaitMs: 200 },
+      { initializeTimeoutMs: 2_000, promptTimeoutMs: 2_000, processLifetimeMs: 10_000, admissionTimeoutMs: 200 },
     );
 
     expect(opened.ok).toBe(false);

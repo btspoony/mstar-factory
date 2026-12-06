@@ -1785,6 +1785,21 @@ describe("hub episode wiring", () => {
       },
       {
         profile: "headless" as const,
+        name: "removed shell closure",
+        text: headlessText.replace("- id: tool-bash\n  disabled: true\n", ""),
+      },
+      {
+        profile: "headless" as const,
+        name: "removed carrier insert",
+        text: headlessText.replace("- insert:", "- inserted:"),
+      },
+      {
+        profile: "headless" as const,
+        name: "empty overlay",
+        text: "[]\n",
+      },
+      {
+        profile: "headless" as const,
         name: "drifted permission default",
         text: headlessText.replace(
           "    defaultPreset: factory-workspace-write",
@@ -1805,6 +1820,21 @@ describe("hub episode wiring", () => {
         profile: "sdk" as const,
         name: "re-enabled native file row",
         text: sdkText.replace("- id: tool-fs\n  disabled: true", "- id: tool-fs\n  disabled: false"),
+      },
+      {
+        profile: "sdk" as const,
+        name: "removed native closure",
+        text: sdkText.replace("- id: tool-fs\n  disabled: true\n", ""),
+      },
+      {
+        profile: "sdk" as const,
+        name: "removed carrier insert",
+        text: sdkText.replace("- insert:", "- inserted:"),
+      },
+      {
+        profile: "sdk" as const,
+        name: "empty overlay",
+        text: "[]\n",
       },
       {
         profile: "sdk" as const,
@@ -1866,6 +1896,8 @@ describe("hub episode wiring", () => {
         expect(count("foreman_archive"), item.name).toBe(0);
         expect(count("foreman_episode_transitions"), item.name).toBe(0);
         expect(existsSync(join(state, "factories", factory, "notepad.sqlite")), item.name).toBe(false);
+        // No attempt directory exists, so no child, prompt, or carrier alarm path was reached.
+        expect(existsSync(join(state, "factories", factory, "runtime")), item.name).toBe(false);
       } finally {
         await stop(hub.server, hub.db);
       }

@@ -2,8 +2,8 @@ import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import {
   checkContract,
+  checkLaunchComposition,
   contractsFor,
-  launchComposition,
   STAGE1_CLOSED_ROWS,
   type RuleViolation,
 } from "./contract.ts";
@@ -559,22 +559,51 @@ function overlayRows(name: string): NormalizedValue[] {
 }
 
 describe("launch composition", () => {
+  const normative = (profile: "headless" | "sdk"): NormalizedValue[] => overlayRows(`foreman-${profile}.yml`);
+
   it("passes the tracked overlays over the committed snapshots", () => {
     for (const profile of ["headless", "sdk"] as const) {
-      const tree = launchComposition(committedTree(profile), overlayRows(`foreman-${profile}.yml`));
-      expect(names(checkContract(COMMITTED[profile], tree)), profile).toEqual([]);
+      const rows = normative(profile);
+      expect(
+        names(checkContract(COMMITTED[profile], committedTree(profile))),
+        profile,
+      ).toEqual([]);
+      expect(
+        names(checkLaunchComposition(COMMITTED[profile], committedTree(profile), rows, rows)),
+        profile,
+      ).toEqual([]);
     }
   });
 
   it("fails a native closure the overlay alone reopens", () => {
-    const rows = overlayRows("foreman-headless.yml").map((row) =>
+    const rows = normative("headless").map((row) =>
       typeof row === "object" && row !== null && "id" in row && row.id === "tool-bash"
         ? { ...row, disabled: false }
         : row,
     );
-    const tree = launchComposition(committedTree("headless"), rows);
-    expect(names(checkContract(COMMITTED.headless, tree))).toContain(
-      "l3-tool-rows-absent-or-disabled:tool-bash",
+    expect(
+      names(checkLaunchComposition(COMMITTED.headless, committedTree("headless"), normative("headless"), rows)),
+    ).toContain("l3-tool-rows-absent-or-disabled:tool-bash");
+  });
+
+  it("fails a live patch that omits a normatively declared row", () => {
+    const rows = normative("headless").filter(
+      (row) => !(typeof row === "object" && row !== null && "id" in row && row.id === "tool-bash"),
     );
+    expect(
+      names(checkLaunchComposition(COMMITTED.headless, committedTree("headless"), normative("headless"), rows)),
+    ).toContain("overlay-supplies-normative-rows:tool-bash");
+  });
+
+  it("fails an empty live patch on both profiles", () => {
+    for (const profile of ["headless", "sdk"] as const) {
+      const violations = checkLaunchComposition(
+        COMMITTED[profile],
+        committedTree(profile),
+        normative(profile),
+        [],
+      );
+      expect(names(violations), profile).toContain("overlay-supplies-normative-rows:mcp-factory");
+    }
   });
 });

@@ -23,7 +23,7 @@ import {
 } from "@mstar-factory/node";
 import { createBus, type Bus } from "./bus.ts";
 import { oneLine, violationLine } from "./dsh/cli.ts";
-import { checkContract, contractsFor, launchComposition, type ProfileContract } from "./dsh/contract.ts";
+import { checkContract, checkLaunchComposition, contractsFor, type ProfileContract } from "./dsh/contract.ts";
 import { assertDsh, redactReport, type DshTarget, type GuardReport, type GuardViolation } from "./dsh/guard.ts";
 import { ensureInstalled, type InstallResult } from "./dsh/installer.ts";
 import { ManagedHomeError, openManagedHome, resolveManagedHome, type ManagedHome } from "./dsh/managed-home.ts";
@@ -33,6 +33,7 @@ import { openSdkSession } from "./dsh/sdk-runner.ts";
 import { PROFILE_PATCHES, loadGeneration } from "./dsh/snapshot.ts";
 import { loadOverlay, type NormalizedTree, type NormalizedValue } from "./dsh/yaml.ts";
 import { createFactoryCarrier, type FactoryCarrier } from "./factory-carrier.ts";
+import { READINESS_WAIT_MS } from "./factory-mcp/readiness.ts";
 import { createChildLease } from "./foreman-child-lease.ts";
 import { createForemanEpisodeService, type ForemanEpisodeService } from "./foreman-episode.ts";
 import { EPISODE_BOUNDS, createResidentEpisode, type ResidentEpisode } from "./foreman-resident.ts";
@@ -308,32 +309,45 @@ function isMapping(value: NormalizedValue | undefined): value is { readonly [key
 }
 
 /**
+ * The flat row list of one patch file, with `insert:` wrappers flattened; `null` when the file is
+ * missing, unreadable, or not a row list.
+ */
+function overlayRows(path: string | null): NormalizedValue[] | null {
+  if (path === null) return null;
+  let overlay: NormalizedValue;
+  try {
+    overlay = loadOverlay(readFileSync(path, "utf8"));
+  } catch {
+    return null;
+  }
+  if (!Array.isArray(overlay)) return null;
+  const rows: NormalizedValue[] = [];
+  for (const entry of overlay) {
+    if (!isMapping(entry)) return null;
+    const insert = entry["insert"];
+    if (Array.isArray(insert)) rows.push(...insert);
+    else rows.push(entry);
+  }
+  return rows;
+}
+
+/**
  * Loads the overlay file the channel will launch and requires the effective composition — the frozen
- * base profile plus the overlay's own rows — to satisfy the complete profile boundary, so a
- * parseable overlay cannot silently reopen a native, shell, permission, or carrier closure. Missing,
- * unreadable, or invalid YAML is a pre-claim refusal, never a post-claim child failure.
+ * base profile plus the live patch, every normatively declared row supplied by that patch — to
+ * satisfy the complete profile boundary, so a dropped or drifted row cannot reopen a native, shell,
+ * permission, or carrier closure. Missing, unreadable, or invalid YAML is a pre-claim refusal, never
+ * a post-claim child failure.
  */
 function profileOverlayValid(
   path: string | null,
   base: NormalizedTree,
   contract: ProfileContract,
+  normativeRows: readonly NormalizedValue[] | null,
 ): boolean {
-  if (path === null) return false;
-  let overlay: NormalizedValue;
-  try {
-    overlay = loadOverlay(readFileSync(path, "utf8"));
-  } catch {
-    return false;
-  }
-  if (!Array.isArray(overlay)) return false;
-  const rows: NormalizedValue[] = [];
-  for (const entry of overlay) {
-    if (!isMapping(entry)) return false;
-    const insert = entry["insert"];
-    if (Array.isArray(insert)) rows.push(...insert);
-    else rows.push(entry);
-  }
-  return checkContract(contract, launchComposition(base, rows)).length === 0;
+  if (normativeRows === null) return false;
+  const rows = overlayRows(path);
+  if (rows === null) return false;
+  return checkLaunchComposition(contract, base, normativeRows, rows).length === 0;
 }
 
 function productionEpisodes(
@@ -368,12 +382,17 @@ function productionEpisodes(
   const headlessContractValid = checkContract(contracts.headless, generation.snapshots.headless).length === 0;
   const sdkContractValid = checkContract(contracts.sdk, generation.snapshots.sdk).length === 0;
   const sdkPatch = profiles?.sdk ?? PROFILE_PATCHES.sdk;
+  // The normative patch rows are what a live launch overlay must keep supplying: the frozen dump
+  // already includes them, so a dropped row would otherwise be silently restored for validation.
+  const headlessNormative = overlayRows(contracts.headless.patch);
+  const sdkNormative = overlayRows(contracts.sdk.patch);
   // Static YAML validation is per admission: the file that will launch must load and, composed over
-  // the frozen base, satisfy the full boundary, so a drifted closure refuses before any claim.
+  // the frozen base with the normatively declared rows supplied, satisfy the full boundary, so a
+  // dropped or drifted closure refuses before any claim.
   const headlessProfileValid = (): boolean =>
-    profileOverlayValid(headlessPatch, generation.snapshots.headless, contracts.headless);
+    profileOverlayValid(headlessPatch, generation.snapshots.headless, contracts.headless, headlessNormative);
   const sdkProfileValid = (): boolean =>
-    profileOverlayValid(sdkPatch, generation.snapshots.sdk, contracts.sdk);
+    profileOverlayValid(sdkPatch, generation.snapshots.sdk, contracts.sdk, sdkNormative);
   // Trusted tenancy: the resolver is the only factory-root authority, and its notepad owner is
   // opened once per factory before any claim. A resolution failure is a pre-admission refusal.
   const contexts = new Map<FactoryId, FactoryRuntimeContext>();
@@ -468,6 +487,7 @@ function productionEpisodes(
           },
           {
             initializeTimeoutMs: EPISODE_BOUNDS.initializeTimeoutMs,
+            admissionTimeoutMs: READINESS_WAIT_MS,
             promptTimeoutMs: EPISODE_BOUNDS.turnDeadlineMs,
             processLifetimeMs: EPISODE_BOUNDS.processLifetimeMs,
             signal,

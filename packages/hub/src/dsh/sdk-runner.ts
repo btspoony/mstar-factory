@@ -102,12 +102,30 @@ export interface SdkOpenOptions {
   readonly signal?: AbortSignal;
   /** Called synchronously once the tree exists, before `initialize` is written: the holder records the pgid here. */
   readonly onLaunched?: (pgid: number) => void;
-  /** The readiness deadline; defaults to the carrier's own 15 s budget. */
-  readonly readinessWaitMs?: number;
+  /**
+   * The one launch-relative factory admission budget: `initialize` and the readiness receipt share
+   * it, so a miss cannot stack two separate timers. Defaults to the 15 s factory budget.
+   */
+  readonly admissionTimeoutMs?: number;
 }
 
 /** One session id per episode; the sdk wire has no create call (the Phase 0 smoke used a fixed id). */
 const SESSION_ID = "resident";
+
+/**
+ * The one launch-relative factory admission window: `initialize` and the readiness receipt share it,
+ * so a miss cannot stack two separate timers. A non-carrier launch keeps the general initialize
+ * timeout unchanged.
+ */
+export function admissionWindow(
+  startedAt: number,
+  carrier: boolean,
+  options: { readonly initializeTimeoutMs: number; readonly admissionTimeoutMs?: number },
+): { readonly deadline: number; readonly initializeMs: number } | null {
+  if (!carrier) return null;
+  const timeoutMs = options.admissionTimeoutMs ?? READINESS_WAIT_MS;
+  return { deadline: startedAt + timeoutMs, initializeMs: Math.min(options.initializeTimeoutMs, timeoutMs) };
+}
 
 /** After stdin EOF: how long the runtime may take to exit before SIGTERM. */
 const CLOSE_EXIT_MS = 3_000;
@@ -517,13 +535,15 @@ export async function openSdkSession(target: SdkRunnerTarget, options: SdkOpenOp
     const treeState = await terminateAndReclaim(child);
     return { ok: false, code: "LAUNCH_FAILED", reclaim: { pgid: child.pid, treeState } };
   }
-  // One launch-relative admission deadline spans `initialize` and the receipt wait: a slow start
-  // spends the same budget the receipt wait would, so a miss cannot stack two separate timers.
-  // The monotonic clock keeps a wall-clock jump from extending admission.
-  const admissionDeadline = performance.now() + options.initializeTimeoutMs;
+  // One launch-relative factory admission budget spans `initialize` and the receipt wait; a
+  // non-carrier launch keeps the general initialize timeout. The monotonic clock keeps a wall-clock
+  // jump from extending admission.
+  const admission = admissionWindow(performance.now(), target.carrier !== undefined, options);
   const wire = new ResidentWire(child, options.signal);
   const initialize = wire.send("initialize", { cwd: process.cwd() });
-  const initTimer = wire.arm(options.initializeTimeoutMs, () => wire.fail("INIT_TIMEOUT"));
+  const initTimer = wire.arm(admission?.initializeMs ?? options.initializeTimeoutMs, () =>
+    wire.fail("INIT_TIMEOUT"),
+  );
   const answer = await initialize.answered;
   wire.disarm(initTimer);
   if (answer.kind !== "result") {
@@ -538,17 +558,17 @@ export async function openSdkSession(target: SdkRunnerTarget, options: SdkOpenOp
   }
 
   // `initialize` succeeding names the server, not its tool roster: the exact attempt receipt is the
-  // second half of the readiness proof, and no promptable session exists before both. The wait is
-  // capped by what remains of the launch-relative admission deadline, never a fresh budget.
-  if (target.carrier !== undefined) {
-    const remaining = admissionDeadline - performance.now();
+  // second half of the readiness proof, and no promptable session exists before both. The wait gets
+  // only what remains of the one launch-relative factory admission budget.
+  if (target.carrier !== undefined && admission !== null) {
+    const remaining = admission.deadline - performance.now();
     const verdict =
       remaining <= 0
         ? ({ ok: false, reason: "expired" } as const)
         : await awaitReadyReceipt({
             readyDir: target.carrier.readyDir,
             expected: target.carrier.expected,
-            timeoutMs: Math.min(options.readinessWaitMs ?? READINESS_WAIT_MS, remaining),
+            timeoutMs: remaining,
             ...(options.signal === undefined ? {} : { signal: options.signal }),
             stop: () => wire.failure !== null,
           });

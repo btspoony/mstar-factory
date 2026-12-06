@@ -417,12 +417,11 @@ function rawRows(tree: NormalizedTree): Record<string, NormalizedValue>[] {
 }
 
 /**
- * The composition a launch actually produces: the frozen base profile plus the overlay's own rows.
+ * The composition a launch actually produces: the frozen base profile plus the live overlay's rows.
  * `--patch` replaces a row's whole `config`, so each row is merged shallowly by id and a new id is
- * appended. Validating this tree against the profile contract checks every closure the launch can
- * change, not only the rows the overlay happens to spell out alone.
+ * appended.
  */
-export function launchComposition(
+function launchComposition(
   base: NormalizedTree,
   overlayRows: readonly NormalizedValue[],
 ): NormalizedTree {
@@ -442,6 +441,32 @@ export function launchComposition(
   const merged: NormalizedValue[] = [];
   for (const id of order) merged.push(rows.get(id) as Record<string, NormalizedValue>);
   return merged;
+}
+
+/**
+ * The complete profile boundary for one live launch. The frozen snapshot is a dump of the pinned
+ * bundle *with the normative patch applied*, so it cannot stand in for the unpatched base: a row the
+ * live patch drops would be silently restored by the snapshot. Rows the normative patch never
+ * declares are unaffected by any patch, so the frozen state is their pinned base; every row it does
+ * declare must be supplied by the live patch, and the composition is checked against the full
+ * contract.
+ */
+export function checkLaunchComposition(
+  contract: ProfileContract,
+  snapshot: NormalizedTree,
+  normativeRows: readonly NormalizedValue[],
+  liveRows: readonly NormalizedValue[],
+): RuleViolation[] {
+  const live = new Set(rawRows(liveRows).map((row) => row["id"] as string));
+  const omitted: RuleViolation[] = rawRows(normativeRows)
+    .map((row) => row["id"] as string)
+    .filter((id) => !live.has(id))
+    .map((id) => ({
+      rule: "overlay-supplies-normative-rows",
+      row: id,
+      message: `the launch overlay omits row ${id}, so the pinned bundle state would apply`,
+    }));
+  return [...omitted, ...checkContract(contract, launchComposition(snapshot, liveRows))];
 }
 
 const FOREMAN_RULES: readonly Rule[] = [
