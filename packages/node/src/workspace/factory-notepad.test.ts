@@ -1,10 +1,12 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import {
   existsSync,
+  mkdirSync,
   mkdtempSync,
   readdirSync,
   realpathSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -142,6 +144,30 @@ describe("openFactoryNotepad", () => {
     owner.close();
     expect(existsSync(join(context.factoryDir, "notepad.sqlite"))).toBe(true);
     expect(readdirSync(context.factoryDir).sort()).toEqual(["notepad.sqlite"]);
+  });
+
+  it("refuses a notepad file symlinked into another factory", () => {
+    const stateDir = newDir("mstar-notepad-");
+    const alpha = contextFor(stateDir, "factory-a");
+    const beta = contextFor(stateDir, "factory-b");
+    const betaOwner = open(beta);
+    expect(recordIntent(betaOwner.db, toolIntent("beta-key")).ok).toBe(true);
+    betaOwner.close();
+
+    symlinkSync(join(beta.factoryDir, "notepad.sqlite"), join(alpha.factoryDir, "notepad.sqlite"));
+
+    expect(() => openFactoryNotepad(alpha)).toThrow(/FACTORY_NOTEPAD_UNSAFE/);
+
+    // The redirect target keeps only its own record: nothing was opened through alpha.
+    const reopened = open(beta);
+    expect(listPendingIntents(reopened.db).map((row) => row.idempotencyKey)).toEqual(["beta-key"]);
+  });
+
+  it("refuses a directory at the notepad path", () => {
+    const context = contextFor(newDir("mstar-notepad-"));
+    mkdirSync(join(context.factoryDir, "notepad.sqlite"));
+
+    expect(() => openFactoryNotepad(context)).toThrow(/FACTORY_NOTEPAD_UNSAFE/);
   });
 
   it("refuses a closed owner and reopens the same file as a new owner", () => {

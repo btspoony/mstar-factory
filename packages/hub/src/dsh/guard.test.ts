@@ -1723,6 +1723,8 @@ describe("console materializer", () => {
 
 describe("guardedEnv", () => {
   it("adds only the trusted factory context from the resolved value, never the Hub environment", () => {
+    const previousId = process.env["MSTAR_FACTORY_ID"];
+    const previousDir = process.env["MSTAR_FACTORY_DIR"];
     process.env["MSTAR_FACTORY_ID"] = "forged";
     process.env["MSTAR_FACTORY_DIR"] = "/forged";
     try {
@@ -1732,8 +1734,10 @@ describe("guardedEnv", () => {
       expect(env["MSTAR_FACTORY_DIR"]).toBe("/state/factories/factory-1");
       expect(env["HOME"]).toBe("/home");
     } finally {
-      delete process.env["MSTAR_FACTORY_ID"];
-      delete process.env["MSTAR_FACTORY_DIR"];
+      if (previousId === undefined) delete process.env["MSTAR_FACTORY_ID"];
+      else process.env["MSTAR_FACTORY_ID"] = previousId;
+      if (previousDir === undefined) delete process.env["MSTAR_FACTORY_DIR"];
+      else process.env["MSTAR_FACTORY_DIR"] = previousDir;
     }
   });
 

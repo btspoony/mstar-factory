@@ -9,6 +9,7 @@ import {
   realpathSync,
   rmSync,
   statSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { createServer, type Server } from "node:net";
@@ -27,6 +28,7 @@ import {
   serveMain,
   startListener,
   stop,
+  stopFactoryEpisodes,
   type ListenerSeams,
   type RunningHub,
   type ServeOptions,
@@ -1567,6 +1569,37 @@ describe("hub episode wiring", () => {
     }
   });
 
+  it("refuses a resident turn before the claim when the factory context is unsafe", async () => {
+    const handedOver = await managedRuntime();
+    const state = stateDir();
+    // A symlinked `factories` parent is a root-safety refusal the resolver reports, so the
+    // resident path must refuse before the turn claim instead of launching a child.
+    symlinkSync(stateDir(), join(state, "factories"));
+    const hub = await startListener(
+      { dir: state },
+      0,
+      trackingSeams({ runtime: handedOver, createSignin: () => stubSignin() }),
+    );
+    try {
+      const factory = factoryId("factory-1");
+      const result = await hub.episodes!.turn!({ factoryId: factory, turnId: "turn-1", text: "hello" });
+
+      expect(result).toEqual({ status: "refused", reason: "sdk-unavailable" });
+      const count = (table: string): number => {
+        // node:sqlite returns an untyped row; the aggregate alias is fixed by this query.
+        const row = hub.db.connection
+          .prepare(`SELECT COUNT(*) AS count FROM ${table} WHERE factory_id = ?`)
+          .get(factory) as unknown as { readonly count: number };
+        return row.count;
+      };
+      expect(count("foreman_turn_claims")).toBe(0);
+      expect(count("foreman_archive")).toBe(0);
+      expect(count("foreman_episode_transitions")).toBe(0);
+    } finally {
+      await stop(hub.server, hub.db);
+    }
+  });
+
   it("passes the episode service to the server when a runtime is handed over", async () => {
     const handedOver = await managedRuntime();
     let received: ForemanEpisodeService | undefined;
@@ -1672,5 +1705,37 @@ describe("hub episode wiring", () => {
     }
 
     expect(order).toEqual(["episodes.stop", "db.close"]);
+  });
+});
+
+describe("factory teardown order", () => {
+  it("awaits child reclamation before closing notepad owners and the home", async () => {
+    const order: string[] = [];
+
+    await stopFactoryEpisodes(
+      {
+        stop: async () => {
+          order.push("children");
+        },
+      },
+      [{ close: () => order.push("notepad") }],
+      { close: () => order.push("home") },
+    );
+
+    expect(order).toEqual(["children", "notepad", "home"]);
+  });
+
+  it("still releases notepad owners and the home when child reclamation fails", async () => {
+    const order: string[] = [];
+
+    await expect(
+      stopFactoryEpisodes(
+        { stop: () => Promise.reject(new Error("CHILD_STUCK")) },
+        [{ close: () => order.push("notepad") }],
+        { close: () => order.push("home") },
+      ),
+    ).rejects.toThrow("CHILD_STUCK");
+
+    expect(order).toEqual(["notepad", "home"]);
   });
 });

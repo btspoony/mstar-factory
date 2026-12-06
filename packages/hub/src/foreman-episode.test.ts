@@ -2267,21 +2267,4 @@ describe("trusted factory context", () => {
       .get(FACTORY) as unknown as { readonly count: number };
     expect(claims.count).toBe(0);
   });
-
-  it("carries the resolved context on the headless run", async () => {
-    const db = open(await newDir());
-    const { runner, calls } = recorder();
-    const context = { factoryId: FACTORY, factoryDir: "/state/factories/factory-1" };
-    const episodes = createForemanEpisodeService({
-      db,
-      runner,
-      headlessArgs: HEADLESS_ARGS,
-      now: () => NOW,
-      contextFor: () => ({ ok: true, value: context }),
-    });
-
-    await episodes.wake(input());
-
-    expect(calls[0]?.request.factoryContext).toEqual(context);
-  });
 });

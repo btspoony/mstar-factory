@@ -234,6 +234,26 @@ function productionSignin(runtime: SigninRuntime, bus: Bus): SigninService {
 }
 
 /**
+ * The fixed production teardown order: admissions and children stop before the factory notepad
+ * owners close, and the managed home closes last. A failed child stop still releases both.
+ */
+export async function stopFactoryEpisodes(
+  service: Pick<ForemanEpisodeService, "stop">,
+  notepads: readonly Pick<FactoryNotepadOwner, "close">[],
+  home: Pick<ManagedHome, "close">,
+): Promise<void> {
+  try {
+    await service.stop();
+  } finally {
+    try {
+      for (const owner of notepads) owner.close();
+    } finally {
+      home.close();
+    }
+  }
+}
+
+/**
  * Production service: one runner inside the managed home the runtime was handed over with. The
  * runtime carries the approved identity and never a `ManagedHome`, so the home is re-opened from it:
  * `openManagedHome` proves the same device/inode through the held descriptor and requires the Hub's
@@ -327,16 +347,7 @@ function productionEpisodes(
     conversationState: (factoryId) => service.conversationState!(factoryId),
     stop: async () => {
       // Admissions and children stop first; the owners and the home are released after them.
-      try {
-        await service.stop();
-      } finally {
-        try {
-          for (const owner of notepads.splice(0)) owner.close();
-        } finally {
-          // One home, one close: the residents and the headless runner share it.
-          home.close();
-        }
-      }
+      await stopFactoryEpisodes(service, notepads.splice(0), home);
     },
   };
 }

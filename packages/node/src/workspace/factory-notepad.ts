@@ -1,3 +1,5 @@
+import { closeSync, constants, lstatSync, openSync, realpathSync } from "node:fs";
+import { join } from "node:path";
 import type { FactoryId } from "../domain/index.ts";
 import type { FactoryRuntimeContext } from "./factory-runtime-context.ts";
 import { openFactoryNotepadDb, type FactoryNotepadDb } from "./intent-log.ts";
@@ -20,6 +22,35 @@ export interface FactoryNotepadOwner {
 const owners = new Map<string, FactoryNotepadOwner>();
 
 /**
+ * `notepad.sqlite` must be a regular file inside this factory root. The owner creates it itself with
+ * `O_EXCL | O_NOFOLLOW`, so a symlink cannot redirect one factory's notepad into another's, and an
+ * existing file must not be a symlink or resolve elsewhere.
+ */
+function prepareNotepadFile(factoryDir: string): string {
+  const path = join(factoryDir, "notepad.sqlite");
+  try {
+    closeSync(
+      openSync(path, constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW | constants.O_RDWR, 0o600),
+    );
+    return path;
+  } catch (cause) {
+    if ((cause as NodeJS.ErrnoException).code !== "EEXIST") throw cause;
+  }
+  const stat = lstatSync(path);
+  if (stat.isSymbolicLink() || !stat.isFile()) {
+    throw new Error(
+      "FACTORY_NOTEPAD_UNSAFE: notepad.sqlite must be a regular file inside the factory root",
+    );
+  }
+  // shortcut: a same-user swap between this check and the SQLite open is not re-checked; upgrade if
+  // the factory directory stops being owner-only (0700).
+  if (realpathSync(path) !== path) {
+    throw new Error("FACTORY_NOTEPAD_UNSAFE: notepad.sqlite is not its canonical path");
+  }
+  return path;
+}
+
+/**
  * Returns this process's owner for the factory, opening `notepad.sqlite` only on the first call.
  * The context must come from `resolveFactoryRuntimeContext` or `readFactoryRuntimeContextFromEnv`;
  * no other module may open the file, so open/close lifetime has exactly one authority.
@@ -28,6 +59,8 @@ export function openFactoryNotepad(context: FactoryRuntimeContext): FactoryNotep
   const existing = owners.get(context.factoryDir);
   if (existing !== undefined) return existing;
 
+  // The file guard runs before the opener; the opener itself still takes the factory root.
+  prepareNotepadFile(context.factoryDir);
   const db = openFactoryNotepadDb(context.factoryDir);
   let closed = false;
   const owner: FactoryNotepadOwner = {
