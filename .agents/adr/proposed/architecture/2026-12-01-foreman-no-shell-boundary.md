@@ -46,10 +46,10 @@ The assertion runs **once per profile**: `--dump-config` of `foreman-headless` a
 
 ## Stage-2A readiness amendment (2026-12-07)
 
-The Stage-2A carrier makes the readiness gate operative. This tracked restatement keeps the contract reviewable without the iteration workspace:
+This restates the locked Stage-2A readiness contract for the tracked tree. It states future requirements only: the readiness receipt gate is not implemented or verified, and Plan 33 remains unbuilt.
 
-- SDK `sdk-jsonrpc-server.startupWaitMs` is `0` and is not the readiness gate; `mcp-manager` stays disabled.
-- Readiness is an attempt-scoped receipt the factory MCP server writes after `tools/list`, accepted only when factory id, attempt id, server name, protocol version and the exact tool set all match. Stale or mismatched receipts are rejected.
-- Neither channel admits a first turn before the receipt is accepted, and SDK `initialize` succeeded where applicable.
-- A server delayed strictly beyond the 10 s startup budget fails closed after claim: no SDK prompt, no headless stdin write, no provider request, and one deduplicated `CARRIER_UNAVAILABLE` alarm.
-- This restates the locked contract in `.mstar/iterations/iter-8/specs/stage-2a-runtime-context-and-mcp-readiness.md`; it is not acceptance evidence and the gate process remains unbuilt.
+- The Stage-2A carrier must set SDK `sdk-jsonrpc-server.startupWaitMs` to `0`; that value must not be the readiness gate, and `mcp-manager` must stay disabled.
+- Readiness must be an attempt-scoped receipt the factory MCP server will write after `tools/list`, accepted only when factory id, attempt id, server name, protocol version and the exact tool set all match. Stale or mismatched receipts must be rejected.
+- Neither channel may admit a first turn before the receipt is accepted, and SDK `initialize` succeeded where applicable.
+- A server delayed strictly beyond the 10 s startup budget must fail closed after claim: no SDK prompt, no headless stdin write, no provider request, and one deduplicated `CARRIER_UNAVAILABLE` alarm.
+- Source of the locked contract: `.mstar/iterations/iter-8/specs/stage-2a-runtime-context-and-mcp-readiness.md`. No implementation, receipt write, or runtime verification is claimed.
