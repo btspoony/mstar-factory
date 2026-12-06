@@ -75,6 +75,7 @@ function implementedState(row: StateRule, variant: StateVariant | null): Impleme
 }
 
 interface CompareOverrides {
+  readonly fixture?: ConversationFixture;
   readonly indexHtml?: string;
   readonly designDark?: string;
   readonly stateFor?: (row: StateRule, variant: StateVariant | null) => ImplementedState;
@@ -83,7 +84,7 @@ interface CompareOverrides {
 function compare(overrides: CompareOverrides = {}): ParityReport {
   return compareParity({
     baselineHtml,
-    fixture,
+    fixture: overrides.fixture ?? fixture,
     indexHtml: overrides.indexHtml ?? indexHtml,
     designDark: overrides.designDark ?? designDark,
     stateFor: overrides.stateFor ?? implementedState,
@@ -221,6 +222,61 @@ describe("compareParity", () => {
       throw new Error("expected a missing-baseline report");
     }
     expect(unknown.owed).toBe("unknown");
+  });
+
+  it("structure: the ordered product roots are compared, so swapping the launcher and panel roots fails", () => {
+    const units = [...fixture.units];
+    const [first, second] = units;
+    if (first === undefined || second === undefined) throw new Error("the fixture has fewer than two roots");
+    units[0] = second;
+    units[1] = first;
+    const report = compare({ fixture: { ...fixture, units } });
+    console.log(formatParity(report));
+    expect(report.ok).toBe(false);
+    expect(
+      report.differences.some(
+        (difference) =>
+          difference.layer === "structure" &&
+          difference.unit === "panel" &&
+          difference.detail.includes("root order"),
+      ),
+    ).toBe(true);
+  });
+
+  it("appearance: a declaration moved to the other host fails even when selector and value normalize the same", () => {
+    const wrongScope = indexHtml.replaceAll(
+      '#conversation [data-unit="panel-head"]',
+      '#foreman-conversation [data-unit="panel-head"]',
+    );
+    expect(wrongScope).not.toBe(indexHtml);
+    const report = compare({ indexHtml: wrongScope });
+    console.log(formatParity(report));
+    expect(report.ok).toBe(false);
+    expect(
+      report.differences.some(
+        (difference) =>
+          difference.layer === "appearance" &&
+          difference.unit === "panel-head" &&
+          difference.detail.includes("scope"),
+      ),
+    ).toBe(true);
+  });
+
+  it("appearance: an added media condition fails even when the width and motion breakpoints still match", () => {
+    const added = indexHtml.replace(
+      "</style>",
+      '      @media (orientation: landscape) {\n        #conversation[data-unit="panel"] { height: 100px; }\n      }\n    </style>',
+    );
+    expect(added).not.toBe(indexHtml);
+    const report = compare({ indexHtml: added });
+    console.log(formatParity(report));
+    expect(report.ok).toBe(false);
+    expect(
+      report.differences.some(
+        (difference) =>
+          difference.layer === "appearance" && difference.detail.includes("orientation: landscape"),
+      ),
+    ).toBe(true);
   });
 
   it("the --check tail prints the three count lines and exits 1 on a difference or a missing baseline", () => {

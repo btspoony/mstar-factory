@@ -73,10 +73,11 @@ owed counts read from the tracked fixture; with neither file it reports `owed: u
 
 It also runs the strict comparator, `node design/parity.ts --check`, which compares the tracked
 fixture with `apps/desktop/index.html` and `DESIGN.dark.md` in three layers — structure (units,
-parent, order, tag), appearance (declarations, tokens, breakpoints, document colors) and behaviour
-(the eleven state rows and the lost variant) — and exits 1 on any difference. Every run prints the
-counts it compared; a difference that the comparison itself produced is recorded below as a phantom,
-never skipped silently.
+parent, ordered children and product roots, tag), appearance (declarations in their host scope,
+tokens, breakpoints and every complete media condition, document colors) and behaviour (the eleven
+state rows and the lost variant) — and exits 1 on any difference. Every run prints the counts it
+compared; a difference that the comparison itself produced is recorded below as a phantom, never
+skipped silently.
 
 ## Decision record
 

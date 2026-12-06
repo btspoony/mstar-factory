@@ -106,6 +106,26 @@ function readStyle(html: string): string {
   return /<style>([\s\S]*?)<\/style>/.exec(html)?.[1] ?? "";
 }
 
+/** Every `@media` prelude as written, so unrecognized features and operators compare too. */
+function readMediaConditions(css: string): readonly string[] {
+  return [...css.replace(/\/\*[\s\S]*?\*\//g, "").matchAll(/@media([^{]*)\{/g)]
+    .map((match) => (match[1] ?? "").replace(/\s+/g, " ").trim())
+    .filter((condition) => condition.length > 0);
+}
+
+const HOST_SCOPE = /#(foreman-conversation|conversation)(?![A-Za-z0-9_-])/g;
+
+/**
+ * The baseline is a standalone page and its selectors carry no host ID; the implementation embeds
+ * the same units under two hosts. A declaration under the other host no longer reaches the unit.
+ */
+function scopeProblem(unit: string, selector: string): string | null {
+  const required = unit === "launcher" ? "#foreman-conversation" : "#conversation";
+  const hosts = [...selector.matchAll(HOST_SCOPE)].map((match) => match[0]);
+  if (hosts.includes(required) && hosts.every((host) => host === required)) return null;
+  return `scope: expected ${required}, declared ${hosts.length > 0 ? hosts.join(" ") : "none"}`;
+}
+
 /**
  * The fixture reader requires the baseline's XHTML subset; the implementation is ordinary HTML.
  * Quoting a bare boolean attribute is a document-language phantom, not a difference.
@@ -115,15 +135,15 @@ function readImplementationUnits(html: string): readonly UnitNode[] {
 }
 
 interface ImplementationCss {
-  /** `${context}${context ? " " : ""}${selector}|${property}` to the declared value. */
-  readonly declarations: ReadonlyMap<string, string>;
+  /** `${context}${context ? " " : ""}${selector}|${property}` to the declared value and its raw selector. */
+  readonly declarations: ReadonlyMap<string, { readonly value: string; readonly selector: string }>;
   readonly tokens: Readonly<Record<string, string>>;
   readonly breakpoints: readonly string[];
 }
 
 function readImplementationCss(css: string): ImplementationCss {
   const source = css.replace(/\/\*[\s\S]*?\*\//g, "");
-  const declarations = new Map<string, string>();
+  const declarations = new Map<string, { readonly value: string; readonly selector: string }>();
   const tokens: Record<string, string> = {};
   const breakpoints: string[] = [];
   const contexts: string[] = [];
@@ -154,7 +174,7 @@ function readImplementationCss(css: string): ImplementationCss {
         const last = matches[matches.length - 1];
         if (last === undefined || last[1] === undefined) continue;
         const key = `${context}${context.length > 0 ? " " : ""}${selector}|${property}`;
-        declarations.set(key, value);
+        declarations.set(key, { value, selector: part.trim() });
       }
     }
   };
@@ -404,6 +424,23 @@ export function compareParity(input: {
       differences.push({ layer: "structure", unit: unit.name, detail: "extra: not in the fixture" });
     }
   }
+  // Missing and extra units are reported above; compare the document order of the roots both sides carry.
+  const productNames = new Set(productUnits.map((unit) => unit.name));
+  const declaredRoots = implementedUnits
+    .filter((unit) => unit.parent === null && productNames.has(unit.name))
+    .map((unit) => unit.name);
+  const declaredRootNames = new Set(declaredRoots);
+  const expectedRoots = productUnits
+    .filter((unit) => unit.parent === null && declaredRootNames.has(unit.name))
+    .map((unit) => unit.name);
+  const firstOutOfOrder = expectedRoots.find((name, index) => declaredRoots[index] !== name);
+  if (firstOutOfOrder !== undefined) {
+    differences.push({
+      layer: "structure",
+      unit: firstOutOfOrder,
+      detail: `root order: expected [${expectedRoots.join(", ")}], declared [${declaredRoots.join(", ")}]`,
+    });
+  }
 
   const css = readImplementationCss(readStyle(indexHtml));
   let declarationCount = 0;
@@ -423,12 +460,17 @@ export function compareParity(input: {
           unit,
           detail: `${declaredKey}: expected ${expected}, not declared`,
         });
-      } else if (normalizeValue(declared, css.tokens) !== expected) {
-        differences.push({
-          layer: "appearance",
-          unit,
-          detail: `${declaredKey}: expected ${expected}, declared ${normalizeValue(declared, css.tokens)}`,
-        });
+      } else {
+        const problem = scopeProblem(unit, declared.selector);
+        if (problem !== null) {
+          differences.push({ layer: "appearance", unit, detail: `${declaredKey}: ${problem}` });
+        } else if (normalizeValue(declared.value, css.tokens) !== expected) {
+          differences.push({
+            layer: "appearance",
+            unit,
+            detail: `${declaredKey}: expected ${expected}, declared ${normalizeValue(declared.value, css.tokens)}`,
+          });
+        }
       }
     }
   }
@@ -468,6 +510,19 @@ export function compareParity(input: {
   for (const key of css.breakpoints) {
     if (!expectedBreakpoints.has(key)) {
       differences.push({ layer: "appearance", unit: "panel", detail: `breakpoint ${key}: not in the baseline` });
+    }
+  }
+
+  const expectedMedia = readMediaConditions(readStyle(baselineHtml));
+  const declaredMedia = readMediaConditions(readStyle(indexHtml));
+  for (const condition of expectedMedia) {
+    if (!declaredMedia.includes(condition)) {
+      differences.push({ layer: "appearance", unit: "panel", detail: `media ${condition}: not declared` });
+    }
+  }
+  for (const condition of declaredMedia) {
+    if (!expectedMedia.includes(condition)) {
+      differences.push({ layer: "appearance", unit: "panel", detail: `media ${condition}: not in the baseline` });
     }
   }
 
