@@ -19,6 +19,7 @@ import {
   OWNER_INTENT_WINDOW_MS,
   planHistoryPaint,
   POLL_INTERVAL_MS,
+  restoreDraftInto,
   restoredDraftText,
   sendingNode,
   type ConversationEvent,
@@ -78,16 +79,18 @@ const EMPTY: ConversationView = {
   hasLoaded: false,
   admissionGeneration: 0,
   arrived: [],
+  arrivalsVisible: false,
   unseen: [],
   reconnected: false,
 };
 
-const read = (value: ConversationSnapshot, generation = 0): ConversationEvent => ({
+const read = (value: ConversationSnapshot, generation = 0, visible = true): ConversationEvent => ({
   type: "read",
   generation,
+  visible,
   outcome: { ok: true, snapshot: value },
 });
-const readFailed: ConversationEvent = { type: "read", generation: 0, outcome: { ok: false } };
+const readFailed: ConversationEvent = { type: "read", generation: 0, visible: true, outcome: { ok: false } };
 const opened: ConversationEvent = { type: "opened" };
 const edited: ConversationEvent = { type: "draft-edited" };
 const appliedDraft: ConversationEvent = { type: "draft-applied" };
@@ -1110,7 +1113,7 @@ describe("draft dispatch", () => {
     expect(restoredDraftText(EMPTY, "")).toBeNull();
   });
 
-  it("restoring a retained draft publishes the pre-failure copy only once it is applied", async () => {
+  it("restoring a retained draft marks it applied only after the painter writes the textarea", async () => {
     const harness = flowHarness(async (command) =>
       command === "send_foreman_message"
         ? ({ status: "refused", reason: "latched" } satisfies MessageOutcome)
@@ -1123,9 +1126,35 @@ describe("draft dispatch", () => {
     harness.flow.edited();
     expect(harness.flow.state().restoredDraft?.applied).toBe(false);
     harness.flow.restore();
+    // No textarea write has happened yet, so the draft stays unapplied and recoverable.
+    expect(harness.flow.state().restoredDraft?.applied).toBe(false);
+    expect(conversationState(harness.flow.state())).toBe("empty");
+    // The painter emits this only after it assigns the textarea value.
+    harness.flow.applied();
     expect(harness.flow.state().restoredDraft?.applied).toBe(true);
     expect(conversationState(harness.flow.state())).toBe("failure before admission");
     harness.flow.dispose();
+  });
+
+  it("a cached painter still writes the retained draft before it records it applied", () => {
+    const history = drive([
+      read(snapshot([human(3), turnFailed(4)], { inFlight: false, humanSequence: 3 })),
+      started(TURN, "original"),
+      settled({ status: "refused", reason: "latched" }),
+    ]);
+    // The post-failure state outranks the pre-failure copy, so applying the draft changes no model.
+    const cached = JSON.stringify(conversationModel(history, fixture));
+    expect(JSON.stringify(conversationModel(conversationView(history, appliedDraft), fixture))).toBe(
+      cached,
+    );
+    const composer = { value: "", focus: vi.fn(), select: vi.fn() };
+    expect(restoreDraftInto(history, composer, null, false)).toBe(true);
+    expect(composer.value).toBe("original");
+    expect(composer.focus).toHaveBeenCalledTimes(1);
+    const appliedView = conversationView(history, appliedDraft);
+    expect(appliedView.restoredDraft).toEqual({ text: "original", turnId: TURN, applied: true });
+    expect(draftTurnId(appliedView, "original", () => "minted")).toBe(TURN);
+    expect(restoreDraftInto(appliedView, composer, TURN, false)).toBe(false);
   });
 
   it("following a read clears only its arrivals", async () => {
@@ -1137,6 +1166,32 @@ describe("draft dispatch", () => {
     expect(harness.flow.state().unseen).toEqual([4]);
     harness.flow.followed();
     expect(harness.flow.state().unseen).toEqual([]);
+    harness.flow.dispose();
+  });
+
+  it("a reply that arrived while the panel was closed survives the reopening follow", async () => {
+    let entries: ConversationEntry[] = [human(3)];
+    let offline = false;
+    const harness = flowHarness(async () => {
+      if (offline) throw new Error("CONVERSATION_UNAVAILABLE");
+      return snapshot(entries);
+    });
+    await harness.flow.open();
+    harness.flow.close();
+    entries = [human(3), foreman(4)];
+    await harness.flow.retry();
+    expect(harness.flow.state().arrivalsVisible).toBe(false);
+    expect(harness.flow.state().unseen).toEqual([4]);
+    offline = true;
+    await harness.flow.retry();
+    expect(harness.flow.state().connection).toBe("stale");
+    const reopening = harness.flow.open();
+    // The reopen paint runs before its own read completes: it cannot spend the hidden arrival.
+    harness.flow.followed();
+    expect(harness.flow.state().unseen).toEqual([4]);
+    await reopening;
+    expect(harness.flow.state().unseen).toEqual([4]);
+    expect(conversationModel(harness.flow.state(), fixture).controls.newReplyVisible).toBe(true);
     harness.flow.dispose();
   });
 

@@ -42,6 +42,7 @@ const EMPTY: ConversationView = {
   hasLoaded: false,
   admissionGeneration: 0,
   arrived: [],
+  arrivalsVisible: false,
   unseen: [],
   reconnected: false,
 };
@@ -391,6 +392,36 @@ describe("compareParity", () => {
     }
   });
 
+  it("appearance: inherited globals placed inside an at-rule do not reach the visible host", () => {
+    const font =
+      '        font: 14.5px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", "Helvetica Neue", Arial, sans-serif;\n';
+    const moved = indexHtml.replace(font, "");
+    expect(moved).not.toBe(indexHtml);
+
+    const inMedia = moved.replace(
+      '      @media (max-width: 560px) {\n        #conversation[data-unit="panel"] {\n          height: min(600px, 86vh);',
+      `      @media (max-width: 560px) {\n        #conversation[data-unit="panel"] {\n${font}          height: min(600px, 86vh);`,
+    );
+    const inSupports = moved.replace(
+      "</style>",
+      `      @supports not (display: block) {\n        #conversation[data-unit="panel"] {\n${font}        }\n      }\n    </style>`,
+    );
+    for (const [name, html] of [
+      ["media", inMedia],
+      ["supports", inSupports],
+    ] as const) {
+      expect(html, name).not.toBe(indexHtml);
+      const report = compare({ indexHtml: html });
+      console.log(formatParity(report));
+      expect(report.ok, name).toBe(false);
+      const difference = report.differences.find(
+        (entry) => entry.layer === "appearance" && entry.detail.includes("global body|font"),
+      );
+      expect(difference, name).toBeDefined();
+      expect(difference?.detail, name).toContain("unconditionally");
+    }
+  });
+
   it("appearance: a pseudo-classed host rule cannot carry an inherited global", () => {
     const hovered = indexHtml
       .replace("        color: var(--ink);\n", "")
@@ -492,6 +523,28 @@ describe("compareParity", () => {
     console.log(formatParity(copyReport));
     expect(
       copyReport.differences.some(
+        (difference) =>
+          difference.layer === "structure" &&
+          difference.unit === "control composerLabel" &&
+          difference.detail.includes("label: expected"),
+      ),
+    ).toBe(true);
+  });
+
+  it("structure: an inert commented label cannot satisfy the composer association", () => {
+    const comment = '          <!-- <label for="conversation-input">Message Foreman</label> -->\n';
+    const commented = indexHtml
+      .replace('for="conversation-input"', 'for="message-input"')
+      .replace(
+        '          <label data-unit="composer-label"',
+        `${comment}          <label data-unit="composer-label"`,
+      );
+    expect(commented).not.toBe(indexHtml);
+    const report = compare({ indexHtml: commented });
+    console.log(formatParity(report));
+    expect(report.ok).toBe(false);
+    expect(
+      report.differences.some(
         (difference) =>
           difference.layer === "structure" &&
           difference.unit === "control composerLabel" &&

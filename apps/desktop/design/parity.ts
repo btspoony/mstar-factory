@@ -181,8 +181,11 @@ interface ImplementationCss {
     string,
     readonly { readonly selector: string; readonly context: string; readonly value: string }[]
   >;
-  /** `${#host}|${property}` for a declaration on the host element itself, never a descendant or ancestor. */
-  readonly hostDeclarations: ReadonlyMap<string, string>;
+  /** `${#host}|${property}` to every declaration on the host itself, with its at-rule context. */
+  readonly hostDeclarations: ReadonlyMap<
+    string,
+    readonly { readonly context: string; readonly value: string }[]
+  >;
   readonly breakpoints: readonly string[];
 }
 
@@ -194,7 +197,7 @@ function readImplementationCss(css: string): ImplementationCss {
     string,
     { readonly selector: string; readonly context: string; readonly value: string }[]
   >();
-  const hostDeclarations = new Map<string, string>();
+  const hostDeclarations = new Map<string, { readonly context: string; readonly value: string }[]>();
   const breakpoints: string[] = [];
   const contexts: string[] = [];
   let buffer = "";
@@ -230,7 +233,12 @@ function readImplementationCss(css: string): ImplementationCss {
         const rawSelector = part.trim();
         const selector = normalizeSelector(rawSelector);
         const host = restingHost(rawSelector);
-        if (host !== null) hostDeclarations.set(`${host}|${property}`, value);
+        if (host !== null) {
+          const key = `${host}|${property}`;
+          const bucket = hostDeclarations.get(key) ?? [];
+          bucket.push({ context, value });
+          hostDeclarations.set(key, bucket);
+        }
         const matches = [...selector.matchAll(UNIT_SELECTOR)];
         const last = matches[matches.length - 1];
         if (last === undefined || last[1] === undefined) continue;
@@ -369,13 +377,21 @@ interface ComposerControl {
   readonly label: string | null;
 }
 
+/** Comments and template bodies are inert: neither can associate a label with the composer. */
+function activeMarkup(html: string): string {
+  return html
+    .replace(/<!--[\s\S]*?-->/g, "")
+    .replace(/<template\b[^>]*>[\s\S]*?<\/template>/gi, "");
+}
+
 function readComposer(html: string): ComposerControl | null {
-  for (const match of html.matchAll(/<textarea\b([^>]*)>/gi)) {
+  const markup = activeMarkup(html);
+  for (const match of markup.matchAll(/<textarea\b([^>]*)>/gi)) {
     const attrs = match[1] ?? "";
     if (!/\sdata-unit="input"/.test(attrs)) continue;
     const id = /\sid="([^"]*)"/.exec(attrs)?.[1] ?? null;
     let label: string | null = null;
-    for (const candidate of html.matchAll(/<label\b([^>]*)>([\s\S]*?)<\/label>/gi)) {
+    for (const candidate of markup.matchAll(/<label\b([^>]*)>([\s\S]*?)<\/label>/gi)) {
       if (id === null || /\sfor="([^"]*)"/.exec(candidate[1] ?? "")?.[1] !== id) continue;
       label = (candidate[2] ?? "").replace(/<[^>]*>/g, "").replace(/\s+/g, " ").trim();
     }
@@ -450,6 +466,7 @@ const EMPTY_VIEW: ConversationView = {
   hasLoaded: false,
   admissionGeneration: 0,
   arrived: [],
+  arrivalsVisible: false,
   unseen: [],
   reconnected: false,
 };
@@ -476,11 +493,11 @@ function snapshot(
   return { factoryName: "acme", entries, turn };
 }
 
-function readEvent(value: ConversationSnapshot, generation = 0): ConversationEvent {
-  return { type: "read", generation, outcome: { ok: true, snapshot: value } };
+function readEvent(value: ConversationSnapshot, generation = 0, visible = true): ConversationEvent {
+  return { type: "read", generation, visible, outcome: { ok: true, snapshot: value } };
 }
 
-const READ_FAILED: ConversationEvent = { type: "read", generation: 0, outcome: { ok: false } };
+const READ_FAILED: ConversationEvent = { type: "read", generation: 0, visible: true, outcome: { ok: false } };
 const RETRY_STARTED: ConversationEvent = { type: "retry-started" };
 const RESTORED: ConversationEvent = { type: "draft-applied" };
 
@@ -795,13 +812,21 @@ export function compareParity(input: {
     for (const [host, property] of targets) {
       globalCount += 1;
       const unit = host === "#foreman-conversation" ? "launcher" : "panel";
-      const declared = css.hostDeclarations.get(`${host}|${property}`);
+      const declarations = css.hostDeclarations.get(`${host}|${property}`) ?? [];
+      // A declaration inside any at-rule does not apply to the host unconditionally.
+      const declared = declarations.findLast((declaration) => declaration.context.length === 0)?.value;
       const wanted = property === "font-family" ? fontFamily(expected) : expected;
       if (declared === undefined) {
+        const contexts = declarations
+          .map((declaration) => declaration.context)
+          .filter((context) => context.length > 0);
         differences.push({
           layer: "appearance",
           unit,
-          detail: `global ${key} on ${host}: expected ${wanted}, not declared`,
+          detail:
+            contexts.length === 0
+              ? `global ${key} on ${host}: expected ${wanted}, not declared`
+              : `global ${key} on ${host}: expected ${wanted}, not available unconditionally (declared under ${contexts.join("; ")})`,
         });
         continue;
       }

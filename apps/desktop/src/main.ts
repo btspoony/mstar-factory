@@ -20,11 +20,10 @@ import {
   createConversationFlow,
   draftTurnId,
   enterSends,
-  focusRestoredDraft,
   installOwnerScrollAcknowledgement,
   newReplyVisible,
   planHistoryPaint,
-  restoredDraftText,
+  restoreDraftInto,
   type ConversationModel,
   type ConversationTextPart,
   type ConversationView,
@@ -298,14 +297,29 @@ function paintNewReply(): void {
 }
 
 function renderConversation(view: ConversationView): void {
-  // A retained draft is back only when it lands in an empty composer; the pre-failure copy follows that.
-  const restored = restoredDraftText(view, conversationInput.value);
-  const shown = restored === null ? view : conversationView(view, { type: "draft-applied" });
+  // A retained draft is back only when it lands in an empty composer. That write happens before
+  // any cached-model return, and only after it does the painter record the draft applied.
+  const restored = restoreDraftInto(
+    view,
+    conversationInput,
+    restoredDraftTurn,
+    conversationPanel.hidden,
+  );
+  if (restored) {
+    restoredDraftTurn = view.restoredDraft?.turnId ?? null;
+    conversationFlow.applied();
+  } else if (view.restoredDraft === null) {
+    restoredDraftTurn = null;
+  }
+  const shown = restored ? conversationView(view, { type: "draft-applied" }) : view;
   const model = conversationModel(shown, conversationFixture);
   conversationState = model;
   const paint = JSON.stringify(model);
   const visible = !conversationPanel.hidden;
   const plan = planHistoryPaint(paintedHistory, view, atBottom(), visible);
+  // The restore may have enabled the send button while the model stays cached.
+  conversationSend.disabled =
+    model.controls.sendDisabled || conversationInput.value.trim().length === 0;
   if (paint === conversationPaint) {
     // A skipped repaint still spends the first placement the owner can actually see.
     applyHistoryPlacement(conversationHistory, plan.placement);
@@ -314,19 +328,6 @@ function renderConversation(view: ConversationView): void {
     return;
   }
   conversationPaint = paint;
-  if (restored !== null) {
-    const focus = focusRestoredDraft(view, restoredDraftTurn, conversationPanel.hidden);
-    restoredDraftTurn = view.restoredDraft?.turnId ?? null;
-    conversationInput.value = restored;
-    // The one allowed focus move, but never into a panel a late settlement found closed.
-    if (focus) {
-      conversationInput.focus();
-      conversationInput.select();
-    }
-    conversationFlow.applied();
-  } else if (view.restoredDraft === null) {
-    restoredDraftTurn = null;
-  }
   conversationHeading.replaceChildren(...model.heading.map(conversationPartNode));
   conversationStatusLine.textContent = model.status?.text ?? "";
   conversationStatusLine.classList.toggle("attention", model.attention);
@@ -334,7 +335,6 @@ function renderConversation(view: ConversationView): void {
   conversationRetry.disabled = model.controls.retryDisabled;
   conversationHistory.setAttribute("aria-busy", model.historyBusy ? "true" : "false");
   conversationInput.readOnly = !model.controls.composerEditable;
-  conversationSend.disabled = model.controls.sendDisabled || conversationInput.value.trim().length === 0;
   const nodes = model.nodes.map(conversationNode);
   if (model.state === "thinking") {
     const thinking = conversationUnit("thinking");

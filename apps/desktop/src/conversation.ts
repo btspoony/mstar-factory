@@ -61,6 +61,8 @@ export interface ConversationView {
   readonly admissionGeneration: number;
   /** The Foreman entries the latest successful read added over the ones on screen. */
   readonly arrived: readonly ConversationEntry[];
+  /** Whether the latest successful read completed while the panel was open. */
+  readonly arrivalsVisible: boolean;
   /** Sequences of Foreman entries the owner has not reached or acknowledged; survives unchanged polls. */
   readonly unseen: readonly number[];
   /** A read that followed a failed connection; its `connected` copy holds until the next read or edit. */
@@ -73,6 +75,8 @@ export type ConversationEvent =
       readonly type: "read";
       /** The view's `admissionGeneration`, captured when the read started. */
       readonly generation: number;
+      /** The panel was open when this read completed. */
+      readonly visible: boolean;
       readonly outcome:
         | { readonly ok: true; readonly snapshot: ConversationSnapshot }
         | { readonly ok: false };
@@ -160,6 +164,7 @@ export function conversationView(
         // The reconnect copy holds for exactly one successful read after the failure.
         reconnected: previous.connection !== "ready",
         arrived: fresh,
+        arrivalsVisible: event.visible,
         // The New reply affordance is durable: only an unchanged read or the owner clears it.
         unseen: previous.hasLoaded
           ? [...previous.unseen, ...fresh.map((entry) => entry.sequence)]
@@ -271,6 +276,8 @@ export function conversationView(
       };
     }
     case "followed": {
+      // A hidden read's arrivals were never painted for the owner: the reopen cannot spend them.
+      if (!previous.arrivalsVisible) return previous;
       // The bottom-follow clears the arrival it followed, never an older pending acknowledgement.
       const followed = new Set(previous.arrived.map((entry) => entry.sequence));
       const unseen = previous.unseen.filter((sequence) => !followed.has(sequence));
@@ -664,6 +671,31 @@ export function restoredDraftText(view: ConversationView, current: string): stri
   return view.restoredDraft.text;
 }
 
+/** The textarea a repaint writes before it compares its cached model. */
+export interface ComposerSurface {
+  value: string;
+  focus(): void;
+  select(): void;
+}
+
+/** The recovery write lands before the cached-model return, so it reports whether it actually wrote. */
+export function restoreDraftInto(
+  view: ConversationView,
+  composer: ComposerSurface,
+  appliedTurn: string | null,
+  panelHidden: boolean,
+): boolean {
+  const text = restoredDraftText(view, composer.value);
+  if (text === null) return false;
+  const focus = focusRestoredDraft(view, appliedTurn, panelHidden);
+  composer.value = text;
+  if (focus) {
+    composer.focus();
+    composer.select();
+  }
+  return true;
+}
+
 /** The submission id at dispatch: only an applied, unedited restored draft keeps its candidate id. */
 export function draftTurnId(view: ConversationView, text: string, mint: () => string): string {
   return view.restoredDraft !== null && view.restoredDraft.applied && view.restoredDraft.text === text
@@ -726,6 +758,7 @@ const INITIAL_VIEW: ConversationView = {
   hasLoaded: false,
   admissionGeneration: 0,
   arrived: [],
+  arrivalsVisible: false,
   unseen: [],
   reconnected: false,
 };
@@ -774,11 +807,11 @@ export function createConversationFlow(deps: ConversationFlowDeps): Conversation
     try {
       const snapshot = (await deps.invoke("read_foreman_conversation")) as ConversationSnapshot;
       if (disposed || started !== reads) return { latest: false, ok: false };
-      publish({ type: "read", generation, outcome: { ok: true, snapshot } });
+      publish({ type: "read", generation, visible: open, outcome: { ok: true, snapshot } });
       return { latest: true, ok: true };
     } catch {
       if (disposed || started !== reads) return { latest: false, ok: false };
-      publish({ type: "read", generation, outcome: { ok: false } });
+      publish({ type: "read", generation, visible: open, outcome: { ok: false } });
       return { latest: true, ok: false };
     }
   };
@@ -846,8 +879,8 @@ export function createConversationFlow(deps: ConversationFlowDeps): Conversation
     },
     restore: () => {
       if (disposed) return;
+      // The painter writes the textarea; only then does it record the draft applied.
       publish({ type: "draft-edited" });
-      publish({ type: "draft-applied" });
     },
     applied: () => {
       if (!disposed) update({ type: "draft-applied" });
