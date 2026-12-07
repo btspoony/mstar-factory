@@ -1683,15 +1683,19 @@ describe("hub episode wiring", () => {
     );
     try {
       const factory = factoryId("factory-1");
-      // Replace the package with a symlink pointing outside the home: `createRequire` still resolves
-      // it (package.json is readable) but `realpathSync` lands outside, so the recheck refuses.
-      const outside = join(state, "outside-client");
+      // Replace the package with a readable symlink out of the home: `createRequire` resolves it,
+      // `realpathSync` lands outside, and the containment recheck refuses before the claim.
+      const outside = join(stateDir(), "outside-client");
       mkdirSync(join(outside, "lib"), { recursive: true });
       writeFileSync(join(outside, "lib", "index.js"), "export class McpClientHost {}\n");
-      writeFileSync(join(outside, "package.json"), JSON.stringify({ name: "@deepseek-ai/dsh-mcp-client", main: "lib/index.js" }));
+      writeFileSync(
+        join(outside, "package.json"),
+        JSON.stringify({ name: "@deepseek-ai/dsh-mcp-client", main: "lib/index.js" }),
+      );
       const pkg = dirname(entry);
       rmSync(pkg, { recursive: true, force: true });
-      symlinkSync(outside, pkg);
+      symlinkSync(outside, pkg, "dir");
+      expect(readFileSync(join(pkg, "package.json"), "utf8")).toContain("dsh-mcp-client");
 
       const turn = await hub.episodes!.turn!({ factoryId: factory, turnId: "turn-1", text: "hello" });
       expect(turn).toEqual({ status: "refused", reason: "carrier-unavailable" });

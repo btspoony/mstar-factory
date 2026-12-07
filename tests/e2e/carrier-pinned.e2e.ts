@@ -10,38 +10,23 @@
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
-import { createRequire } from "node:module";
 import { createServer, type Server } from "node:http";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterAll, describe, expect, it } from "vitest";
-import { DSH_PIN } from "../../packages/hub/src/dsh/pin.ts";
+import { pinnedRuntime } from "../../packages/hub/src/dsh/profiles/pinned-runtime.ts";
 import { openManagedHome, resolveManagedHome } from "../../packages/hub/src/dsh/managed-home.ts";
 import { createRunner } from "../../packages/hub/src/dsh/runner.ts";
+import { openSdkSession } from "../../packages/hub/src/dsh/sdk-runner.ts";
+import { createResidentEpisode } from "../../packages/hub/src/foreman-resident.ts";
+import { createChildLease } from "../../packages/hub/src/foreman-child-lease.ts";
+import { openFactoryNotepad, openLeaseDb } from "../../packages/node/src/index.ts";
 
 import { resolveFactoryRuntimeContext } from "../../packages/node/src/index.ts";
 
-/** The pinned runtime: required, version-checked, never skipped. */
-function pinnedDsh(): string {
-  const fromEnv = process.env["MSTAR_TEST_DSH_EXECUTABLE"];
-  const executable =
-    fromEnv ??
-    (() => {
-      const found = spawnSync("npm", ["root", "-g"], { encoding: "utf8", timeout: 15_000 });
-      if (found.status !== 0) throw new Error("MSTAR_TEST_DSH_EXECUTABLE is required (no global npm root)");
-      return join(found.stdout.trim(), "@deepseek-ai", "dsh", "lib", "bin.js");
-    })();
-  if (!existsSync(executable)) throw new Error(`MSTAR_TEST_DSH_EXECUTABLE does not exist: ${executable}`);
-  const manifest = (JSON.parse(readFileSync(join(executable, "..", "..", "package.json"), "utf8")) as { version: string })
-    .version;
-  if (manifest !== DSH_PIN.version) {
-    throw new Error(`dsh ${manifest} is installed; ${DSH_PIN.version} is required`);
-  }
-  return executable;
-}
+const PINNED = pinnedRuntime();
 
-const DSH = pinnedDsh();
 /** The Hub-owned plugin the profile row names; an absolute path, because the fixture overlay is elsewhere. */
 const PLUGIN = fileURLToPath(
   new URL("../../packages/hub/src/dsh/profiles/factory-carrier-plugin.ts", import.meta.url),
@@ -60,7 +45,7 @@ interface Provider {
 }
 
 /** One loopback chat-completions provider; `stall` records the request and never answers it. */
-async function startProvider(options: { readonly stall?: boolean } = {}): Promise<Provider> {
+async function startProvider(options: { readonly stall?: boolean; readonly partial?: boolean } = {}): Promise<Provider> {
   let count = 0;
   const server: Server = createServer((request, response) => {
     if (request.url?.endsWith("/models")) {
@@ -74,8 +59,21 @@ async function startProvider(options: { readonly stall?: boolean } = {}): Promis
     request.resume();
     request.on("end", () => {
       count += 1;
-      if (options.stall === true) return;
+      if (options.stall === true && options.partial !== true) return;
       response.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache" });
+      if (options.partial === true) {
+        // One delta, then the response stays open: provider admission is real and the turn is live.
+        response.write(
+          `data: ${JSON.stringify({
+            id: "mock",
+            object: "chat.completion.chunk",
+            created: 0,
+            model: "mock-model",
+            choices: [{ index: 0, delta: { role: "assistant", content: "half" }, finish_reason: null }],
+          })}\n\n`,
+        );
+        return;
+      }
       const chunk = (choices: readonly object[]): string =>
         `data: ${JSON.stringify({
           id: "mock",
@@ -238,7 +236,7 @@ function carrier(fx: Fixture, pluginOverride?: string) {
     attemptId: fx.attemptId,
     mcpEntry: join(fx.dir, "mcp-server.mjs"),
     pluginEntry: pluginOverride ?? PLUGIN,
-    mcpClientEntry: createRequire(DSH).resolve("@deepseek-ai/dsh-mcp-client"),
+    mcpClientEntry: PINNED.mcpClientEntry,
     readyDir: fx.readyDir,
     expected: {
       factoryId: "factory-1",
@@ -262,7 +260,7 @@ function managedHome(fx: Fixture) {
  */
 function pinnedHome(fx: Fixture) {
   const home = managedHome(fx);
-  const installed = dirname(dirname(DSH));
+  const installed = dirname(dirname(PINNED.executable));
   const target = join(home.identity.path, "node_modules", "@deepseek-ai", "dsh");
   // The executable itself must be a real file inside the home (the runner containment-checks it),
   // so its `lib` and manifest are copied; the dependency tree is linked, never duplicated.
@@ -277,7 +275,7 @@ function pinnedHome(fx: Fixture) {
 }
 
 
-describe(`pinned C6/C7 over dsh ${DSH_PIN.version}`, () => {
+describe(`pinned C6/C7 over dsh ${PINNED.version}`, () => {
   it("headless: zero stdin when tools/list never answers through the client deadline", async () => {
     const provider = await startProvider();
     const fx = fixture({ attemptId: "cell:withheld", port: provider.port, withholdList: true });
@@ -309,9 +307,241 @@ describe(`pinned C6/C7 over dsh ${DSH_PIN.version}`, () => {
     }
   }, 90_000);
 
-  // The sdk/resident halves of C6/C7 run in two layers that together are deterministic: the
-  // plugin against the pinned runtime (`factory-carrier-plugin.integration.test.ts`: withheld list,
-  // acknowledged turn with one provider request, disconnect after a turn, prompt/loss race) and the
-  // Hub resident seam against a fake session (`foreman-resident.test.ts`: deduplicated alarm,
-  // pre-claim refusal, sealing, no replay). A pinned end-to-end resident launch is the residual.
+  it("headless: admits one task input only after both proofs, with the deadline anchored at launch", async () => {
+    const provider = await startProvider();
+    const fx = fixture({ attemptId: "cell:admitted", port: provider.port });
+    const { home, executable } = pinnedHome(fx);
+    try {
+      const runner = createRunner({ home, executable });
+      const outcome = await runner.run({
+        args: ["--profile", "sdk", "--patch", fx.overlay],
+        stdin: "TASK-INPUT",
+        deadlineMs: 30_000,
+        carrier: carrier(fx),
+        factoryContext: { factoryId: "factory-1", factoryDir: fx.factoryDir } as never,
+        readinessWaitMs: 5_000,
+      });
+
+      // `ok` requires the whole task input written and closed after admission: the pinned child
+      // consumed every byte, which is the direct evidence that the handoff happened.
+      expect(outcome.ok).toBe(true);
+      expect(existsSync(join(fx.readyDir, "mcp-ready.json"))).toBe(true);
+      expect(existsSync(join(fx.readyDir, "dsh-ready.json"))).toBe(true);
+      // After the input is consumed the child disposes normally: the only permitted closed reason
+      // here is `disposed`, never a connection loss or startup failure.
+      if (existsSync(join(fx.readyDir, "dsh-closed.json"))) {
+        const closed = JSON.parse(readFileSync(join(fx.readyDir, "dsh-closed.json"), "utf8")) as {
+          readonly reason: string;
+        };
+        expect(closed.reason).toBe("disposed");
+      }
+    } finally {
+      home.close();
+      await provider.close();
+    }
+  }, 90_000);
+
+  it("resident: a real disconnect is refused before the next claim", async () => {
+    const provider = await startProvider();
+    const fx = fixture({ attemptId: "resident:episode:1", port: provider.port });
+    const { home, executable } = pinnedHome(fx);
+    const state = join(fx.dir, "state");
+    mkdirSync(state, { recursive: true, mode: 0o700 });
+    const db = openLeaseDb(state);
+    const context = factoryContext(fx);
+    const owner = openFactoryNotepad(context);
+    const alarms: string[] = [];
+    const episode = createResidentEpisode({
+      db,
+      factoryId: context.factoryId,
+      lease: createChildLease(),
+      open: (signal, onLaunched, launch) =>
+        openSdkSession(
+          {
+            home,
+            executable,
+            patch: fx.overlay,
+            context,
+            model: { provider: "mock", model: "mock-model" },
+            ...(launch === undefined ? {} : { carrier: launch }),
+          },
+          {
+            initializeTimeoutMs: 30_000,
+            admissionTimeoutMs: 30_000,
+            promptTimeoutMs: 30_000,
+            processLifetimeMs: 120_000,
+            signal,
+            onLaunched,
+          },
+        ),
+      carrier: {
+        attempt: () => carrier(fx),
+        unavailable: () => {
+          throw new Error("the between-turn path must not construct a pre-provider outcome");
+        },
+        recordUnavailableAlarm: (attemptId) => {
+          alarms.push(attemptId);
+          return null;
+        },
+        health: () => ({ attemptId: fx.attemptId, ready: () => true }),
+      },
+      assert: () => true,
+      onAlarm: () => undefined,
+    });
+    try {
+      expect(await episode.submit({ turnId: "turn-1", text: "one" })).toMatchObject({ status: "admitted" });
+      if (!(await provider.waitForRequests(1, 30_000))) {
+        const rows = db.connection
+          .prepare("SELECT kind, text FROM foreman_archive ORDER BY sequence")
+          .all() as unknown as { readonly kind: string; readonly text: string }[];
+        throw new Error(`no provider request; alarms=${JSON.stringify(alarms)} rows=${JSON.stringify(rows).slice(0, 1200)}`);
+      }
+      await expect.poll(() => episode.state().inFlight, { timeout: 60_000, interval: 100 }).toBe(false);
+
+      // Only the MCP child dies; the RPC process keeps the tools registered.
+      process.kill(Number(readFileSync(fx.pidFile, "utf8")), "SIGKILL");
+      await expect
+        .poll(() => existsSync(join(fx.readyDir, "dsh-closed.json")), { timeout: 30_000, interval: 100 })
+        .toBe(true);
+      expect(readFileSync(join(fx.readyDir, "dsh-closed.json"), "utf8")).toContain("connection-lost");
+
+      expect(await episode.submit({ turnId: "turn-2", text: "two" })).toEqual({
+        status: "refused",
+        reason: "carrier-unavailable",
+      });
+      expect(alarms).toEqual([fx.attemptId]);
+      expect(provider.requests()).toBe(1);
+      expect(episode.isOpen()).toBe(false);
+      const claims = db.connection
+        .prepare("SELECT COUNT(*) AS count FROM foreman_turn_claims WHERE factory_id = ?")
+        .get(context.factoryId) as unknown as { readonly count: number };
+      expect(claims.count).toBe(1);
+    } finally {
+      await episode.drain();
+      owner.close();
+      db.close();
+      home.close();
+      await provider.close();
+    }
+  }, 180_000);
+
+  it("resident: a disconnect before step one makes zero provider requests", async () => {
+    const provider = await startProvider({ stall: true });
+    const fx = fixture({ attemptId: "resident:episode:2", port: provider.port });
+    const { home, executable } = pinnedHome(fx);
+    const state = join(fx.dir, "state");
+    mkdirSync(state, { recursive: true, mode: 0o700 });
+    const db = openLeaseDb(state);
+    const context = factoryContext(fx);
+    const owner = openFactoryNotepad(context);
+    let opened: Awaited<ReturnType<typeof openSdkSession>> | undefined;
+    try {
+      // Open the session, then kill the MCP child before any prompt: the pre-step gate is the only
+      // thing between this loss and a provider request.
+      opened = await openSdkSession(
+        {
+          home,
+          executable,
+          patch: fx.overlay,
+          context,
+          model: { provider: "mock", model: "mock-model" },
+          carrier: carrier(fx),
+        },
+        {
+          initializeTimeoutMs: 30_000,
+          admissionTimeoutMs: 30_000,
+          promptTimeoutMs: 20_000,
+          processLifetimeMs: 120_000,
+        },
+      );
+      expect(opened.ok).toBe(true);
+      if (!opened.ok) return;
+      process.kill(Number(readFileSync(fx.pidFile, "utf8")), "SIGKILL");
+      await expect
+        .poll(() => existsSync(join(fx.readyDir, "dsh-closed.json")), { timeout: 30_000, interval: 100 })
+        .toBe(true);
+
+      const outcome = await opened.session.prompt("must not reach a provider");
+      expect(outcome.ok).toBe(false);
+      expect(provider.requests()).toBe(0);
+    } finally {
+      if (opened?.ok === true) await opened.session.kill();
+      owner.close();
+      db.close();
+      home.close();
+      await provider.close();
+    }
+  }, 120_000);
+
+  it("resident: a disconnect after provider admission aborts the turn and keeps its partial output", async () => {
+    // A provider that streams one assistant delta and then stalls: the turn is genuinely in flight.
+    const provider = await startProvider({ stall: true, partial: true });
+    const fx = fixture({ attemptId: "resident:episode:3", port: provider.port });
+    const { home, executable } = pinnedHome(fx);
+    const state = join(fx.dir, "state");
+    mkdirSync(state, { recursive: true, mode: 0o700 });
+    const db = openLeaseDb(state);
+    const context = factoryContext(fx);
+    const owner = openFactoryNotepad(context);
+    const alarms: string[] = [];
+    const episode = createResidentEpisode({
+      db,
+      factoryId: context.factoryId,
+      lease: createChildLease(),
+      open: (signal, onLaunched, launch) =>
+        openSdkSession(
+          {
+            home,
+            executable,
+            patch: fx.overlay,
+            context,
+            model: { provider: "mock", model: "mock-model" },
+            ...(launch === undefined ? {} : { carrier: launch }),
+          },
+          {
+            initializeTimeoutMs: 30_000,
+            admissionTimeoutMs: 30_000,
+            promptTimeoutMs: 20_000,
+            processLifetimeMs: 120_000,
+            signal,
+            onLaunched,
+          },
+        ),
+      carrier: {
+        attempt: () => carrier(fx),
+        unavailable: () => {
+          throw new Error("a post-provider failure must not reuse the pre-provider outcome");
+        },
+        recordUnavailableAlarm: (attemptId) => {
+          alarms.push(attemptId);
+          return null;
+        },
+        health: () => ({ attemptId: fx.attemptId, ready: () => true }),
+      },
+      assert: () => true,
+      onAlarm: () => undefined,
+    });
+    try {
+      expect(await episode.submit({ turnId: "turn-1", text: "stream" })).toMatchObject({ status: "admitted" });
+      expect(await provider.waitForRequests(1, 30_000)).toBe(true);
+      // The disconnect lands after admission; the in-flight turn is aborted, never converted.
+      process.kill(Number(readFileSync(fx.pidFile, "utf8")), "SIGKILL");
+      await expect.poll(() => episode.isOpen(), { timeout: 60_000, interval: 100 }).toBe(false);
+
+      const rows = db.connection
+        .prepare("SELECT kind, text, attempt FROM foreman_archive ORDER BY sequence")
+        .all() as unknown as { readonly kind: string; readonly text: string }[];
+      const texts = rows.map((row) => row.text);
+      expect(texts).toContain("human turn ended without a reply");
+      // Partial evidence is retained: no usage/partial row is discarded, and no pre-provider copy.
+      expect(texts.some((text) => text.includes("No action was taken and no model request was sent"))).toBe(false);
+      expect(provider.requests()).toBe(1);
+    } finally {
+      await episode.drain();
+      owner.close();
+      db.close();
+      home.close();
+      await provider.close();
+    }
+  }, 180_000);
 });

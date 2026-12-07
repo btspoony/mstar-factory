@@ -96,6 +96,9 @@ export function createRunner(target: RunnerTarget): DshRunner {
   return {
     run: async (request, cancel) => {
       const { home } = target;
+      // The one launch-relative admission bound is anchored here, before any home check, spawn, or
+      // collector work: setup time is spent from the same budget, and the handoff rechecks it.
+      const admissionDeadline = performance.now() + (request.readinessWaitMs ?? READINESS_WAIT_MS);
       // The operator's cancel outranks every launch refusal, including a changed home.
       if (isAborted(cancel)) return failure("CANCELLED", "the run was cancelled before it started", "", "", undefined);
       try {
@@ -148,12 +151,10 @@ export function createRunner(target: RunnerTarget): DshRunner {
 
       // The task input waits behind the attempt's dual proof: the server's health receipt alone is
       // not admission, so no prompt or stdin write may reach dsh before the plugin acknowledged the
-      // registered generation. A missing tree ends the wait early. The one launch-relative deadline
-      // is anchored here and handed to the wait and to the pre-input recheck: neither starts a
-      // second window.
+      // registered generation. A missing tree ends the wait early. The deadline anchored at launch
+      // entry is handed to the wait and to the pre-input recheck: neither starts a second window.
       let carrierReady = true;
       let exited = false;
-      const admissionDeadline = performance.now() + (request.readinessWaitMs ?? READINESS_WAIT_MS);
       if (request.carrier !== undefined) {
         void child.exited.then(
           () => {
@@ -177,13 +178,19 @@ export function createRunner(target: RunnerTarget): DshRunner {
 
       // The admission checks repeat immediately before the input, against the same launch-relative
       // deadline: a cancel, a dead tree, a crossed deadline, or a closed receipt that landed after
-      // the read must not be outrun by the task input.
+      // the read must not be outrun by the task input. `acceptCarrierReady` is the last read, so the
+      // terminal conditions are resampled after it rather than only before it.
       if (carrierReady && request.carrier !== undefined) {
+        const carrier = request.carrier;
+        const terminalOk = (): boolean =>
+          cancel?.aborted !== true && !exited && !admissionExpired(admissionDeadline);
+        // Read, then resample around that read: the file check is last, and its conditions are
+        // re-evaluated after it so a change during the read cannot be outrun by the input.
         carrierReady =
-          cancel?.aborted !== true &&
-          !exited &&
-          !admissionExpired(admissionDeadline) &&
-          acceptCarrierReady(request.carrier.readyDir, request.carrier.expected).ok;
+          terminalOk() &&
+          acceptCarrierReady(carrier.readyDir, carrier.expected).ok &&
+          terminalOk() &&
+          acceptCarrierReady(carrier.readyDir, carrier.expected).ok;
         if (!carrierReady) child.terminate("SIGKILL");
       }
 

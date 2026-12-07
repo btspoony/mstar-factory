@@ -330,6 +330,34 @@ describe("factory carrier plugin closed-write failure", () => {
   });
 });
 
+describe("factory carrier plugin disposal during activation", () => {
+  it("disposes the instance and writes no closed receipt when discarded before readiness", async () => {
+    const host = startPlugin();
+    // Dispose before `activate`: the mount exists but the generation never became ready.
+    await host.mountedAt;
+    await host.dispose();
+
+    expect(host.disposed).toBe(1);
+    expect(host.exits).toEqual([]);
+    // No readiness was ever published, so there is nothing to invalidate and no receipt to write.
+    expect(existsSync(receiptPath("dsh-ready.json"))).toBe(false);
+    expect(existsSync(receiptPath("dsh-closed.json"))).toBe(false);
+    // A discarded generation can never admit a step.
+    expect(await host.preStep()).toEqual({ kind: "reject" });
+  });
+
+  it("does not acknowledge a generation that resolves after disposal", async () => {
+    const host = startPlugin();
+    await host.mountedAt;
+    await host.dispose();
+    // The activation settles after disposal: it must not publish readiness for a dead fiber.
+    await host.activate();
+
+    expect(existsSync(receiptPath("dsh-ready.json"))).toBe(false);
+    expect(await host.preStep()).toEqual({ kind: "reject" });
+  });
+});
+
 describe("factory carrier plugin pre-step gate", () => {
   it("rejects every step until readiness, then delegates", async () => {
     const host = startPlugin();

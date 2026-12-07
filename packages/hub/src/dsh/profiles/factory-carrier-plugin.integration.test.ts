@@ -7,48 +7,22 @@
  * pinned client's startup deadline, its post-disconnect registry behaviour, and dsh's own
  * `agent/pre-step` dispatch before a provider request.
  */
-import { spawn, spawnSync, type ChildProcess } from "node:child_process";
+import { spawn, type ChildProcess } from "node:child_process";
 import { createHash } from "node:crypto";
 import { createServer, type Server } from "node:http";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createInterface } from "node:readline";
 import { PassThrough } from "node:stream";
 import { afterAll, describe, expect, it } from "vitest";
 import { DSH_PIN } from "../pin.ts";
+import { pinnedRuntime } from "./pinned-runtime.ts";
 import { MCP_PROTOCOL_VERSION, MCP_TOOL_NAME } from "../../factory-mcp/receipts.ts";
 
-/** The installed pinned runtime this suite drives; absent on a machine without it. */
-const DSH_BIN = process.env["MSTAR_TEST_DSH_EXECUTABLE"] ?? installedDsh();
+const PINNED = pinnedRuntime();
 
-/**
- * The pinned executable installed for this account. `npm root -g` is the authority: a global
- * install may live under nvm, Homebrew, or a prefix, and the package's own pin is checked below.
- */
-function installedDsh(): string | null {
-  const root = spawnSync("npm", ["root", "-g"], { encoding: "utf8", timeout: 10_000 });
-  if (root.status !== 0) return null;
-  const bin = join(root.stdout.trim(), "@deepseek-ai", "dsh", "lib", "bin.js");
-  if (!existsSync(bin)) return null;
-  let version: string;
-  try {
-    version = (JSON.parse(readFileSync(join(dirname(bin), "..", "package.json"), "utf8")) as { version: string })
-      .version;
-  } catch {
-    return null;
-  }
-  return version === DSH_PIN.version ? bin : null;
-}
-
-if (DSH_BIN === null || !existsSync(DSH_BIN)) {
-  throw new Error(
-    "MSTAR_TEST_DSH_EXECUTABLE must point at the installed @deepseek-ai/dsh " +
-      `${DSH_PIN.version} lib/bin.js; this suite does not skip a missing pinned runtime`,
-  );
-}
 const dirs: string[] = [];
 const children: ChildProcess[] = [];
 
@@ -59,7 +33,7 @@ afterAll(() => {
 
 /** The MCP client package root inside the same installation as the executable. */
 function clientEntry(): string {
-  return createRequire(DSH_BIN as string).resolve("@deepseek-ai/dsh-mcp-client");
+  return PINNED.mcpClientEntry;
 }
 
 interface Provider {
@@ -231,7 +205,7 @@ async function startRig(options: {
     .replace(/- id: sdk-jsonrpc-server[\s\S]*?startupWaitMs: 0\n/u, "");
   writeFileSync(overlay, `${baseWithoutCarrier}\n${factoryRow}`);
 
-  const child = spawn(process.execPath, [DSH_BIN as string, "--profile", "sdk", "--patch", overlay], {
+  const child = spawn(process.execPath, [PINNED.executable, "--profile", "sdk", "--patch", overlay], {
     cwd: dir,
     env: {
       PATH: "/usr/bin:/bin",

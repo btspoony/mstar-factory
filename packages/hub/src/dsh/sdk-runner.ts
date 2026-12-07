@@ -98,6 +98,11 @@ export interface SdkRunnerTarget {
   readonly context?: FactoryRuntimeContext;
   /** The attempt whose exact receipt must be accepted before the session is promptable. */
   readonly carrier?: CarrierLaunch;
+  /**
+   * An explicit provider/model for `initialize`; production resolves it from the profile's default
+   * model row, and a local fixture names its mock route here.
+   */
+  readonly model?: { readonly provider: string; readonly model: string };
 }
 
 export interface SdkOpenOptions {
@@ -546,7 +551,10 @@ export async function openSdkSession(target: SdkRunnerTarget, options: SdkOpenOp
     return { ok: false, code: "LAUNCH_FAILED", reclaim: { pgid: child.pid, treeState } };
   }
   const wire = new ResidentWire(child, options.signal);
-  const initialize = wire.send("initialize", { cwd: process.cwd() });
+  const initialize = wire.send("initialize", {
+    cwd: process.cwd(),
+    ...(target.model === undefined ? {} : { provider: target.model.provider, model: target.model.model }),
+  });
   const initTimer = wire.arm(
     admission === null
       ? options.initializeTimeoutMs
