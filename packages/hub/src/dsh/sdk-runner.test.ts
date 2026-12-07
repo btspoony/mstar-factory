@@ -1353,7 +1353,11 @@ on("initialize", (frame) => {
       }),
     );
 
-    await expect(session.prompt("turn two")).resolves.toMatchObject({ ok: false, code: "CARRIER_UNAVAILABLE" });
+    await expect(session.prompt("turn two")).resolves.toMatchObject({
+      ok: false,
+      code: "CARRIER_UNAVAILABLE",
+      preWriteCarrierRefusal: true,
+    });
     // No second frame reached the tree, so no second provider request could happen.
     expect(readRecord("prompts")).toHaveLength(1);
   });

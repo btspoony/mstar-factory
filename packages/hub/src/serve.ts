@@ -335,7 +335,12 @@ export function factoryAlarms(
     findCarrier: (factoryId, attemptId) => {
       const db = databaseFor(factoryId);
       if (!db.ok) return db;
-      return ok(findAlarm(db.value, factoryId, "CARRIER_UNAVAILABLE", attemptId));
+      try {
+        return ok(findAlarm(db.value, factoryId, "CARRIER_UNAVAILABLE", attemptId));
+      } catch {
+        // An unreadable correlation is unknown, never absent: the route refuses instead of a 500.
+        return err("FACTORY_NOTEPAD_UNAVAILABLE", "The factory alarm lookup could not be read");
+      }
     },
   };
 }
