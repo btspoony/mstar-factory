@@ -224,7 +224,7 @@
           "packages/hub/src/dsh/sdk-runner.test.ts::opens only after the exact receipt and then prompts",
           "packages/hub/src/dsh/sdk-runner.test.ts::refuses a session whose receipt never arrives and kills the tree",
           "packages/hub/src/dsh/sdk-runner.test.ts::refuses a wrong roster before any prompt",
-          "packages/hub/src/dsh/sdk-runner.test.ts::maps an initialize failure on the carrier path to CARRIER_UNAVAILABLE"
+          "packages/hub/src/dsh/sdk-runner.test.ts::keeps the frame-failure code when initialize is refused on the carrier path"
         ]
       }
     }
@@ -374,7 +374,7 @@
     },
     {
       "id": "controlled-diagnostics",
-      "contract": "public refusal/failure codes with no paths, filesystem details, raw invalid identity or raw diagnostics; FACTORY_NOTEPAD_OPEN_FAILED is the sole public notepad-open code",
+      "contract": "public refusal/failure codes carry no paths, filesystem details, raw invalid identity or raw diagnostics in any model-visible result; the operator-only CLI receipt may carry the opener's own cause on a notepad-open failure, and FACTORY_NOTEPAD_OPEN_FAILED is the sole public notepad-open code",
       "tests": [
         "packages/hub/src/serve.test.ts::projects resolver refusals over HTTP without paths or filesystem details",
         "packages/node/src/cli/factory-tools.test.ts::refuses a path-shaped factory selection without echoing it",
