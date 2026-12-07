@@ -9,7 +9,7 @@
  */
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer, type Server } from "node:http";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -287,6 +287,31 @@ function managedHome(fx: Fixture) {
 }
 
 /**
+ * Link the installed package's dependencies into the managed home. pnpm keeps a package-local
+ * `node_modules`; an npm global install hoists them beside the package's scope directory. The
+ * layout is read from the installation instead of assumed, and only the absent link is skipped.
+ */
+function linkInstalledDependencies(installed: string, nodeModules: string): void {
+  const nested = join(installed, "node_modules");
+  if (existsSync(nested)) {
+    symlinkSync(nested, join(nodeModules, "@deepseek-ai", "dsh", "node_modules"), "dir");
+    return;
+  }
+  // npm global: dependencies are hoisted beside the package's scope directory, so the root is the
+  // `node_modules` that holds both the scope and the package's dependencies.
+  const root = dirname(dirname(installed));
+  for (const entry of readdirSync(root, { withFileTypes: true })) {
+    if (entry.name === "@deepseek-ai") continue;
+    symlinkSync(join(root, entry.name), join(nodeModules, entry.name), entry.isDirectory() ? "dir" : "file");
+  }
+  const scope = join(root, "@deepseek-ai");
+  for (const entry of readdirSync(scope, { withFileTypes: true })) {
+    if (entry.name === "dsh") continue;
+    symlinkSync(join(scope, entry.name), join(nodeModules, "@deepseek-ai", entry.name), entry.isDirectory() ? "dir" : "file");
+  }
+}
+
+/**
  * The managed home the pinned executable is mirrored into: the runner containment-checks the
  * executable against the home it launches from, so the real installation is linked in.
  */
@@ -296,16 +321,41 @@ function pinnedHome(fx: Fixture) {
   const target = join(home.identity.path, "node_modules", "@deepseek-ai", "dsh");
   // The executable itself must be a real file inside the home (the runner containment-checks it),
   // so the shipped `lib`, `src` and manifest (its `files` field lists all three) are copied, and
-  // the package's own nested `node_modules` tree is linked, never duplicated.
+  // the dependencies are linked from wherever this installation actually keeps them.
   mkdirSync(join(target, "lib"), { recursive: true });
   // `cp <src> <dst-dir>`: the directory itself must exist first, or `cp` nests it one level deeper.
   for (const entry of ["lib", "src", "package.json"]) {
     const copied = spawnSync("cp", ["-R", join(installed, entry), target], { encoding: "utf8" });
     if (copied.status !== 0) throw new Error(`could not mirror ${entry}: ${copied.stderr}`);
   }
-  symlinkSync(join(installed, "node_modules"), join(target, "node_modules"), "dir");
+  linkInstalledDependencies(installed, join(home.identity.path, "node_modules"));
   return { home, executable: join(target, "lib", "bin.js") };
 }
+
+describe("pinned fixture layout", () => {
+  it("links a hoisted npm-global install with no package node_modules", () => {
+    const root = mkdtempSync(join(tmpdir(), "mstar-hoisted-"));
+    dirs.push(root);
+    const modules = join(root, "prefix", "node_modules");
+    const installed = join(modules, "@deepseek-ai", "dsh");
+    mkdirSync(join(installed, "lib"), { recursive: true });
+    mkdirSync(join(modules, "dep-a"), { recursive: true });
+    mkdirSync(join(modules, "@deepseek-ai", "dsh-shared"), { recursive: true });
+    const nodeModules = join(root, "home", "node_modules");
+    mkdirSync(join(nodeModules, "@deepseek-ai", "dsh"), { recursive: true });
+
+    linkInstalledDependencies(installed, nodeModules);
+
+    // Hoisted dependencies resolve from the mirrored home, and the mirrored dsh stays the real,
+    // containment-checked copy rather than a link to the installation.
+    expect(readlinkSync(join(nodeModules, "dep-a"))).toBe(join(modules, "dep-a"));
+    expect(readlinkSync(join(nodeModules, "@deepseek-ai", "dsh-shared"))).toBe(
+      join(modules, "@deepseek-ai", "dsh-shared"),
+    );
+    expect(lstatSync(join(nodeModules, "@deepseek-ai", "dsh")).isSymbolicLink()).toBe(false);
+    expect(existsSync(join(nodeModules, "@deepseek-ai", "dsh", "node_modules"))).toBe(false);
+  });
+});
 
 
 describe(`pinned C6/C7 over dsh ${PINNED.version}`, () => {

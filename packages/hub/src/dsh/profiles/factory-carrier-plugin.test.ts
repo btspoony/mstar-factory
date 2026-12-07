@@ -322,6 +322,27 @@ describe("factory carrier plugin server proof", () => {
   });
 });
 
+describe("factory carrier plugin live startup failure", () => {
+  it.each([
+    ["a registration mismatch", { registered: false }],
+    ["a missing server proof", { serverProof: false }],
+    ["a refused client receipt", null],
+  ] as const)("disposes the mount without an appExit after %s", async (_label, activation) => {
+    // A foreign receipt is what makes the client write refuse instead of land.
+    if (activation === null) {
+      writeFileSync(receiptPath("dsh-ready.json"), JSON.stringify({ factoryId: "other" }));
+    }
+    const host = startPlugin({ appExit: false });
+    await host.activate(activation ?? {});
+
+    expect(host.disposed).toBe(1);
+    expect(host.exits).toEqual([]);
+    expect(JSON.parse(readFileSync(receiptPath("dsh-closed.json"), "utf8"))).toMatchObject({
+      reason: "startup-failed",
+    });
+  });
+});
+
 describe("factory carrier plugin closed-write failure", () => {
   it("still requests exit and disposes when the closed write throws at staging", async () => {
     const host = startPlugin();

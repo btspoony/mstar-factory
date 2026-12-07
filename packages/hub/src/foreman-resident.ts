@@ -537,6 +537,9 @@ export function createResidentEpisode(deps: ResidentDeps): ResidentEpisode {
         if (health.ready()) return;
         if (watcher !== null) clearInterval(watcher);
         watcher = null;
+        // The in-flight loss is the same evidence as the idle and pre-claim paths: record it once,
+        // for this generation's attempt, before aborting the turn.
+        alarmDead(health.attemptId);
         controller.abort();
         void session.kill();
       }, CARRIER_WATCH_MS);

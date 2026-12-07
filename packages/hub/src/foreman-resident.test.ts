@@ -1637,6 +1637,7 @@ describe("carrier readiness", () => {
 
   it("aborts the turn when the carrier is lost in flight, and never replays it", async () => {
     const db = open(await newDir());
+    const recorded: string[] = [];
     let healthy = true;
     // The turn stays open until its own abort settles the promise, as a stalled provider would.
     let settle!: (outcome: PromptOutcome) => void;
@@ -1648,7 +1649,7 @@ describe("carrier readiness", () => {
       session.prompts.push(text);
       return pending;
     };
-    const rig = resident(db, { carrier: fakeCarrier([]), session });
+    const rig = resident(db, { carrier: fakeCarrier(recorded), session });
     vi.useFakeTimers();
     try {
       const outcome = await rig.episode.submit({ turnId: "turn-1", text: "hello" });
@@ -1659,6 +1660,10 @@ describe("carrier readiness", () => {
       healthy = false;
       await vi.advanceTimersByTimeAsync(300);
 
+      // The loss is recorded once, for this generation, before the turn is aborted.
+      expect(recorded).toEqual(["resident:1:1"]);
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(recorded).toEqual(["resident:1:1"]);
       expect(session.killCalls).toBe(1);
       settle({ ok: false, code: "CANCELLED", partial: null });
       await vi.advanceTimersByTimeAsync(0);

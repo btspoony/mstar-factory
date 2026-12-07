@@ -231,6 +231,9 @@ export function apply(ctx: FactoryCarrierPluginContext, config: PluginConfig = {
           return;
         }
         process.stderr.write(`factory-carrier: ${message(cause)}\n`);
+        // The exit request may have no listener, so the already-mounted instance is disposed here
+        // instead of being left running behind a closed generation.
+        disposeInstance();
         close("startup-failed");
       }
     })();
