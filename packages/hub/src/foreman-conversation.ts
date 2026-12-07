@@ -6,7 +6,12 @@ import type { ArchiveEntry } from "@mstar-factory/node";
 
 // `.ts` specifiers keep `node cli.ts` runnable: type stripping does not map `./x.js` to `./x.ts`.
 import { redact } from "./dsh/redact.ts";
-import { EVENT_TEXT, OUTCOME_TURN_ABORTED } from "./foreman-episode.ts";
+import {
+  EVENT_TEXT,
+  OUTCOME_CARRIER_UNAVAILABLE,
+  OUTCOME_CARRIER_UNAVAILABLE_NO_ALARM,
+  OUTCOME_TURN_ABORTED,
+} from "./foreman-episode.ts";
 import { isInstant, OUTCOMES } from "./foreman-projection.ts";
 
 export type ConversationRole = "human" | "foreman" | "turn-failed";
@@ -62,6 +67,14 @@ export function projectConversation(entries: readonly ArchiveEntry[]): Conversat
       case "outcome":
         if (entry.text === OUTCOME_TURN_ABORTED) {
           if (!humans.has(turnOf(entry))) return malformed(entry);
+          projected.push(entryOf(entry, "turn-failed", ""));
+          break;
+        }
+        if (
+          (entry.text === OUTCOME_CARRIER_UNAVAILABLE || entry.text === OUTCOME_CARRIER_UNAVAILABLE_NO_ALARM) &&
+          humans.has(turnOf(entry))
+        ) {
+          // A resident turn's carrier failure renders as a failed turn; a wake episode has no human row.
           projected.push(entryOf(entry, "turn-failed", ""));
           break;
         }

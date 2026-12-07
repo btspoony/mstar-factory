@@ -341,6 +341,7 @@ pub enum RefusalReason {
     Unmeasurable,
     OverBound,
     SdkUnavailable,
+    CarrierUnavailable,
     Latched,
     HubStopping,
 }
@@ -982,6 +983,7 @@ mod tests {
                 ("unmeasurable", RefusalReason::Unmeasurable),
                 ("over-bound", RefusalReason::OverBound),
                 ("sdk-unavailable", RefusalReason::SdkUnavailable),
+                ("carrier-unavailable", RefusalReason::CarrierUnavailable),
                 ("latched", RefusalReason::Latched),
                 ("hub-stopping", RefusalReason::HubStopping),
             ] {

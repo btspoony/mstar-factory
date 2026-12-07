@@ -15,7 +15,6 @@ import {
   openEpisode,
   recordEpisodeProcess,
   type FactoryId,
-  type HumanTurnClaim,
   type LeaseDb,
 } from "@mstar-factory/node";
 import { neutralizeMarkers } from "./dsh/framing.ts";
@@ -23,6 +22,12 @@ import { composeFirstInput } from "./dsh/layout.ts";
 import { treeState, type TreeState } from "./dsh/process.ts";
 import { redact } from "./dsh/redact.ts";
 import type { PromptOutcome, PromptResult, SdkOpenOutcome, SdkSession } from "./dsh/sdk-runner.ts";
+import {
+  carrierUnavailable,
+  type CarrierLaunch,
+  type CarrierUnavailableOutcome,
+  type FactoryCarrier,
+} from "./factory-carrier.ts";
 import {
   EPISODE_GROWTH_BOUND_BYTES,
   EPISODE_RESERVED_MARGIN_BYTES,
@@ -70,7 +75,13 @@ export function sealDecision(input: SealInput): SealReason | null {
   return null;
 }
 
-export type TurnRefusal = "unmeasurable" | "over-bound" | "sdk-unavailable" | "latched" | "hub-stopping";
+export type TurnRefusal =
+  | "unmeasurable"
+  | "over-bound"
+  | "sdk-unavailable"
+  | "carrier-unavailable"
+  | "latched"
+  | "hub-stopping";
 
 export type TurnAdmission =
   | { readonly status: "admitted"; readonly turnId: string; readonly humanSequence: number }
@@ -83,7 +94,13 @@ export interface ResidentDeps {
   readonly factoryId: FactoryId;
   readonly lease: ChildLease;
   /** Launches and initializes one session; a refused open carries its reclaim proof and never throws. The holder passes `onLaunched` to record the pgid. */
-  readonly open: (signal: AbortSignal, onLaunched: (pgid: number) => void) => Promise<SdkOpenOutcome>;
+  readonly open: (
+    signal: AbortSignal,
+    onLaunched: (pgid: number) => void,
+    launch?: CarrierLaunch,
+  ) => Promise<SdkOpenOutcome>;
+  /** The factory's carrier composition; its attempt receipt gates the first prompt. */
+  readonly carrier?: FactoryCarrier;
   /** The `sdk` start assertion, run before an episode is opened. */
   readonly assert: () => boolean;
   /** Timestamp seam; production is `Date.now`. */
@@ -269,7 +286,7 @@ export function createRestartRecovery(
 
 /** Builds the holder and settles restart accounting once, before the first `submit`. */
 export function createResidentEpisode(deps: ResidentDeps): ResidentEpisode {
-  const { db, factoryId, lease, open, assert, now = Date.now, onAlarm } = deps;
+  const { db, factoryId, lease, open, assert, carrier, now = Date.now, onAlarm } = deps;
 
   let episode: ResidentState | null = null;
   let inFlight = false;
@@ -527,12 +544,13 @@ export function createResidentEpisode(deps: ResidentDeps): ResidentEpisode {
       if (assert()) return true;
       if (!unavailableAlarmed) {
         unavailableAlarmed = true;
-        alarm("sdk-unavailable");
+        alarm("carrier-unavailable");
       }
       return false;
     };
 
-    if (episode === null && !ensureSdk()) return refuse("sdk-unavailable");
+    // A static profile/context refusal stays pre-claim: no intent, child, prompt, or carrier alarm.
+    if (episode === null && !ensureSdk()) return refuse("carrier-unavailable");
 
     const existing = findHumanTurn(db, { factoryId, turnId: input.turnId });
     if (existing !== undefined) {
@@ -546,7 +564,7 @@ export function createResidentEpisode(deps: ResidentDeps): ResidentEpisode {
       tail = freshTail();
       measurement = measure(tail, [], candidate);
       if (!measurement.ok) return refuse(measurement.refusal);
-      if (!ensureSdk()) return refuse("sdk-unavailable");
+      if (!ensureSdk()) return refuse("carrier-unavailable");
     }
 
     if (episode !== null) {
@@ -564,6 +582,10 @@ export function createResidentEpisode(deps: ResidentDeps): ResidentEpisode {
         if (!measurement.ok) return refuse(measurement.refusal);
       }
     }
+
+    // A rotation sealed the old episode: the replacement must prove the carrier prerequisites
+    // again before it opens, claims, or launches anything.
+    if (episode === null && !ensureSdk()) return refuse("carrier-unavailable");
 
     const text = neutralizeMarkers(redact(input.text));
 
@@ -642,15 +664,50 @@ export function createResidentEpisode(deps: ResidentDeps): ResidentEpisode {
         let live = current.session;
         const first = live === null;
         if (live === null) {
-          const opened = await open(controller.signal, (pgid) => {
-            recordEpisodeProcess(db, { factoryId, episodeId: current.episodeId, pgid });
-          });
-          if (!opened.ok) {
+          // `<episodeId>:<ordinal>` is the claimed attempt; its receipt is the only prompt authority.
+          const attemptId = `${current.episodeId}:${turnHandle.ordinal}`;
+          let launch: CarrierLaunch | undefined;
+          let unready: CarrierUnavailableOutcome | undefined;
+          if (carrier !== undefined) {
+            try {
+              launch = carrier.attempt(attemptId);
+            } catch {
+              unready = carrierUnavailable(carrier, attemptId);
+            }
+          }
+          const opened =
+            unready === undefined
+              ? await open(
+                  controller.signal,
+                  (pgid) => {
+                    recordEpisodeProcess(db, { factoryId, episodeId: current.episodeId, pgid });
+                  },
+                  launch,
+                )
+              : undefined;
+          if (opened === undefined || !opened.ok) {
             const reason: SealReason = pendingSeal ?? "turn-failed";
-            writeAborted(current, turnHandle.ordinal, timestamp());
+            const failure =
+              unready ??
+              (opened !== undefined && opened.code === "CARRIER_UNAVAILABLE"
+                ? carrierUnavailable(carrier, attemptId)
+                : undefined);
+            if (failure !== undefined) {
+              // The carrier outcome is the turn's product-visible failure; the rotation row below is the seal.
+              appendArchiveEntry(db, {
+                factoryId,
+                wakeId: current.episodeId,
+                attempt: turnHandle.ordinal,
+                kind: "outcome",
+                occurredAt: timestamp(),
+                text: failure.message,
+              });
+            } else {
+              writeAborted(current, turnHandle.ordinal, timestamp());
+            }
             endTurn(turnHandle);
             // The claim is spent: the caller owns an admitted turn whose failure is durable.
-            await ensureReclaim(reason, opened.reclaim.treeState ?? "gone");
+            await ensureReclaim(reason, opened?.reclaim.treeState ?? "gone");
             return;
           }
           live = opened.session;

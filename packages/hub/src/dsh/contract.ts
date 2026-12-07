@@ -40,7 +40,12 @@ export function contractsFor(generation: SnapshotGeneration): Readonly<Record<Pr
     sdk: {
       id: "sdk",
       patch: PROFILE_PATCHES.sdk,
-      rules: [...FOREMAN_RULES, sdkAdditionsClosed(generation.closure), sdkOnlyRowsClassified(headless, generation.closure)],
+      rules: [
+        ...FOREMAN_RULES,
+        sdkAdditionsClosed(generation.closure),
+        sdkOnlyRowsClassified(headless, generation.closure),
+        sdkStartupWaitZero,
+      ],
     },
     console: { id: "console", patch: PROFILE_PATCHES.console, rules: [consoleExactFive, consoleNoTurnRows, consoleLoopbackHost] },
   };
@@ -295,6 +300,143 @@ const toolRegistryMounted: Rule = {
   check: (tree) => enabledProblems(tree, [STAGE1_REGISTRY_ROW], "tool-registry"),
 };
 
+/** The one static carrier row both profiles mount; `--patch` replaces a row's whole config. */
+export const FACTORY_CARRIER_ROW = "mcp-factory";
+export const FACTORY_CARRIER_PACKAGE = "@deepseek-ai/dsh-mcp-client";
+const FACTORY_CARRIER_FIELDS: Readonly<Record<string, unknown>> = {
+  transport: "stdio",
+  serverName: "factory",
+  startupTimeoutMs: 10_000,
+  toolCallTimeoutMs: 60_000,
+  closeTimeoutMs: 5_000,
+  failOnStartupError: true,
+  toolLoading: "eager",
+  expandTemplates: false,
+};
+const CARRIER_ENV = ["MSTAR_FACTORY_ID", "MSTAR_FACTORY_DIR", "MSTAR_FACTORY_READY_DIR"] as const;
+
+function isJsExpression(value: unknown, expression: string): boolean {
+  return isPlainObject(value) && Object.keys(value).length === 1 && value["__jsExpr"] === expression;
+}
+
+const factoryCarrierRow: Rule = {
+  name: "factory-carrier-row",
+  check: (tree) => {
+    const row = rowsOf(tree).find((candidate) => candidate.id === FACTORY_CARRIER_ROW);
+    if (row === undefined) return [{ row: FACTORY_CARRIER_ROW, message: `${FACTORY_CARRIER_ROW} row is absent` }];
+    const problems: RuleCheck[] = [];
+    if (row.disabled) problems.push({ row: row.id, message: "the factory carrier row is disabled" });
+    if (row.name !== FACTORY_CARRIER_PACKAGE) {
+      problems.push({ row: row.id, message: `name is ${row.name}, expected ${FACTORY_CARRIER_PACKAGE}` });
+    }
+    const config = isPlainObject(row.config) ? row.config : undefined;
+    if (config === undefined) {
+      problems.push({ row: row.id, message: "the factory carrier row carries no config" });
+      return problems;
+    }
+    for (const [field, value] of Object.entries(FACTORY_CARRIER_FIELDS)) {
+      if (config[field] !== value) {
+        problems.push({ row: row.id, message: `${field} is ${JSON.stringify(config[field])}, expected ${JSON.stringify(value)}` });
+      }
+    }
+    if (!isJsExpression(config["command"], "process.execPath")) {
+      problems.push({ row: row.id, message: "command is not the deferred process.execPath" });
+    }
+    const args = config["args"];
+    if (!Array.isArray(args) || args.length !== 1 || !isJsExpression(args[0], "process.env.MSTAR_FACTORY_MCP_ENTRY")) {
+      problems.push({ row: row.id, message: "args is not the one deferred MSTAR_FACTORY_MCP_ENTRY" });
+    }
+    const env = isPlainObject(config["env"]) ? config["env"] : undefined;
+    if (
+      env === undefined ||
+      Object.keys(env).length !== CARRIER_ENV.length ||
+      !CARRIER_ENV.every((name) => isJsExpression(env[name], `process.env.${name}`))
+    ) {
+      problems.push({ row: row.id, message: "env is not the exact three deferred factory values" });
+    }
+    if (!isJsExpression(config["cwd"], "process.env.MSTAR_FACTORY_DIR")) {
+      problems.push({ row: row.id, message: "cwd is not the deferred factory directory" });
+    }
+    const reconnect = isPlainObject(config["reconnect"]) ? config["reconnect"] : undefined;
+    if (reconnect === undefined || Object.keys(reconnect).length !== 1 || reconnect["enabled"] !== false) {
+      problems.push({ row: row.id, message: "reconnect is not exactly disabled" });
+    }
+    return problems;
+  },
+};
+
+/** The base resource row's three helper tools would join the model-visible roster. */
+const mcpResourcesClosed: Rule = {
+  name: "mcp-resources-closed",
+  check: (tree) => {
+    const row = rowsOf(tree).find((candidate) => candidate.id === "mcp-resources");
+    if (row === undefined) return [{ row: "mcp-resources", message: "mcp-resources row is absent" }];
+    return row.disabled ? [] : [{ row: "mcp-resources", message: "mcp-resources row is enabled" }];
+  },
+};
+
+/** The manager is not the readiness gate and must not be enabled on the launched SDK overlay. */
+const mcpManagerClosed: Rule = {
+  name: "mcp-manager-closed",
+  check: (tree) => {
+    const row = rowsOf(tree).find((candidate) => candidate.id === "mcp-manager");
+    if (row === undefined) return [{ row: "mcp-manager", message: "mcp-manager row is absent" }];
+    return row.disabled ? [] : [{ row: "mcp-manager", message: "mcp-manager row is enabled" }];
+  },
+};
+
+/** Exactly one model-visible MCP server: any other enabled `mcp-*` row would add a second roster. */
+const noOtherMcpRows: Rule = {
+  name: "no-other-mcp-rows",
+  check: (tree) =>
+    rowsOf(tree)
+      .filter(
+        (row) =>
+          row.id.startsWith("mcp-") &&
+          row.id !== FACTORY_CARRIER_ROW &&
+          row.id !== "mcp-resources" &&
+          !row.disabled,
+      )
+      .map((row) => ({ row: row.id, message: `row ${row.id} is enabled; only ${FACTORY_CARRIER_ROW} provides tools` })),
+};
+
+/** The receipt gate is the readiness authority; the post-settlement manager wait is not. */
+const sdkStartupWaitZero: Rule = {
+  name: "sdk-startup-wait-zero",
+  check: (tree) => {
+    const row = rowsOf(tree).find((candidate) => candidate.id === "sdk-jsonrpc-server");
+    if (row === undefined) return [{ row: "sdk-jsonrpc-server", message: "sdk-jsonrpc-server row is absent" }];
+    if (row.disabled) return [{ row: row.id, message: "sdk-jsonrpc-server row is disabled" }];
+    const config = isPlainObject(row.config) ? row.config : undefined;
+    return config?.["startupWaitMs"] === 0
+      ? []
+      : [{ row: row.id, message: `startupWaitMs is ${String(config?.["startupWaitMs"])}, expected 0` }];
+  },
+};
+
+/**
+ * The carrier/closure rules an overlay file alone can decide. The launched YAML is validated with
+ * these same rules (not a weaker copy), so a parseable overlay cannot silently shrink the roster.
+ */
+const CARRIER_OVERLAY_RULES: readonly Rule[] = [factoryCarrierRow, mcpResourcesClosed, noOtherMcpRows];
+const SDK_CARRIER_OVERLAY_RULES: readonly Rule[] = [
+  ...CARRIER_OVERLAY_RULES,
+  sdkStartupWaitZero,
+  mcpManagerClosed,
+];
+
+/** Applies the complete carrier/closure contract to the rows an overlay actually carries. */
+export function checkCarrierOverlay(profile: "headless" | "sdk", tree: NormalizedTree): RuleViolation[] {
+  return checkContract(
+    {
+      id: profile,
+      patch: PROFILE_PATCHES[profile],
+      rules: profile === "sdk" ? SDK_CARRIER_OVERLAY_RULES : CARRIER_OVERLAY_RULES,
+    },
+    tree,
+  );
+}
+
 const FOREMAN_RULES: readonly Rule[] = [
   l3ToolRows,
   agentPresetRegistry,
@@ -307,6 +449,9 @@ const FOREMAN_RULES: readonly Rule[] = [
   jobsUnmounted,
   stage1ClosedRows,
   toolRegistryMounted,
+  factoryCarrierRow,
+  mcpResourcesClosed,
+  noOtherMcpRows,
 ];
 
 function enabledProblems(tree: NormalizedTree, ids: readonly string[], kind: string): RuleCheck[] {

@@ -1,6 +1,7 @@
-import { mkdtempSync, rmSync } from "node:fs";
+import { accessSync, constants, mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import {
   acknowledgeAlarm,
   err,
@@ -22,7 +23,7 @@ import {
 } from "@mstar-factory/node";
 import { createBus, type Bus } from "./bus.ts";
 import { oneLine, violationLine } from "./dsh/cli.ts";
-import { checkContract, contractsFor } from "./dsh/contract.ts";
+import { checkCarrierOverlay, checkContract, contractsFor } from "./dsh/contract.ts";
 import { assertDsh, redactReport, type DshTarget, type GuardReport, type GuardViolation } from "./dsh/guard.ts";
 import { ensureInstalled, type InstallResult } from "./dsh/installer.ts";
 import { ManagedHomeError, openManagedHome, resolveManagedHome, type ManagedHome } from "./dsh/managed-home.ts";
@@ -30,6 +31,8 @@ import { redact } from "./dsh/redact.ts";
 import { createRunner } from "./dsh/runner.ts";
 import { openSdkSession } from "./dsh/sdk-runner.ts";
 import { PROFILE_PATCHES, loadGeneration } from "./dsh/snapshot.ts";
+import { loadOverlay, type NormalizedValue } from "./dsh/yaml.ts";
+import { createFactoryCarrier, type FactoryCarrier } from "./factory-carrier.ts";
 import { createChildLease } from "./foreman-child-lease.ts";
 import { createForemanEpisodeService, type ForemanEpisodeService } from "./foreman-episode.ts";
 import { EPISODE_BOUNDS, createResidentEpisode, type ResidentEpisode } from "./foreman-resident.ts";
@@ -236,6 +239,10 @@ export interface ListenerSeams {
    * a missing or invalid value leaves acknowledgement unavailable.
    */
   readonly operatorId?: string;
+  /** Test seam for the Hub-owned MCP entrypoint; production is the packaged `factory-mcp/server.ts`. */
+  readonly mcpEntry?: string;
+  /** Test seam for the launched profile overlays; production is the tracked `dsh/profiles/*.yml`. */
+  readonly profiles?: { readonly headless: string | null; readonly sdk: string | null };
 }
 
 /** Production service: the platform opener and the summary bus event, built from the runtime. */
@@ -322,16 +329,46 @@ export function factoryAlarms(
  * degrading it to an episode-less Hub. The descriptor behind a built service is released by its
  * `stop()`, so it lives exactly as long as the service.
  */
+function isMapping(value: NormalizedValue | undefined): value is { readonly [key: string]: NormalizedValue } {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/**
+ * Loads the overlay file the channel will launch and requires its exact carrier composition.
+ * Missing, unreadable, or invalid YAML is a pre-claim refusal, never a post-claim child failure.
+ */
+function profileOverlayValid(path: string | null, profile: "headless" | "sdk"): boolean {
+  if (path === null) return false;
+  let overlay: NormalizedValue;
+  try {
+    overlay = loadOverlay(readFileSync(path, "utf8"));
+  } catch {
+    return false;
+  }
+  if (!Array.isArray(overlay)) return false;
+  const rows: NormalizedValue[] = [];
+  for (const entry of overlay) {
+    if (!isMapping(entry)) return false;
+    const insert = entry["insert"];
+    if (Array.isArray(insert)) rows.push(...insert);
+    else rows.push(entry);
+  }
+  // The same carrier/closure contract the full profile is held to decides the overlay's own rows.
+  return checkCarrierOverlay(profile, rows).length === 0;
+}
+
 function productionEpisodes(
   runtime: SigninRuntime,
   db: LeaseDb,
   stateDir: string,
+  mcpEntryPath?: string,
+  profiles?: ListenerSeams["profiles"],
 ): {
   readonly service: ForemanEpisodeService;
   readonly alarms: AlarmAccess;
   readonly prepare: () => Result<void>;
 } | undefined {
-  const headlessPatch = PROFILE_PATCHES.headless;
+  const headlessPatch = profiles?.headless ?? PROFILE_PATCHES.headless;
   // A null patch names no overlay: the start behaves as when no runtime is handed over, and `null`
   // never reaches argv.
   if (headlessPatch === null) return undefined;
@@ -346,7 +383,16 @@ function productionEpisodes(
   // two turn-capable children.
   const lease = createChildLease();
   const generation = loadGeneration();
-  const sdkPatch = PROFILE_PATCHES.sdk;
+  const contracts = contractsFor(generation);
+  // Static carrier prerequisites are decided once per start; the entrypoint is re-probed per admission
+  // so a missing or unreadable file refuses before any claim instead of after one.
+  const headlessContractValid = checkContract(contracts.headless, generation.snapshots.headless).length === 0;
+  const sdkContractValid = checkContract(contracts.sdk, generation.snapshots.sdk).length === 0;
+  const sdkPatch = profiles?.sdk ?? PROFILE_PATCHES.sdk;
+  // Static YAML validation is per admission: the file that will launch must load and carry the
+  // exact carrier row, so a removed or malformed overlay refuses before any claim.
+  const headlessProfileValid = (): boolean => profileOverlayValid(headlessPatch, "headless");
+  const sdkProfileValid = (): boolean => profileOverlayValid(sdkPatch, "sdk");
   // Trusted tenancy: the resolver is the only factory-root authority, and its notepad owner is
   // opened once per factory before any claim. A resolution failure is a pre-admission refusal.
   // One registry carries both halves, so a route and an episode can never disagree about which
@@ -394,6 +440,16 @@ function productionEpisodes(
     const entry = openFor(factoryId, settlement);
     return entry.ok ? { ok: true, value: entry.value.context } : entry;
   };
+  // The one Hub-owned MCP entrypoint the profile row launches with this process's Node.
+  const mcpEntry = mcpEntryPath ?? fileURLToPath(new URL("./factory-mcp/server.ts", import.meta.url));
+  const carrierEntryReady = (): boolean => {
+    try {
+      accessSync(mcpEntry, constants.R_OK);
+      return statSync(mcpEntry).isFile();
+    } catch {
+      return false;
+    }
+  };
   // The same owner the episodes hold: a Route can read or acknowledge, never open a second handle.
   const alarms = factoryAlarms((factoryId) => {
     const entry = openFor(factoryId);
@@ -404,22 +460,38 @@ function productionEpisodes(
       return err("FACTORY_NOTEPAD_OPEN_FAILED", "The factory notepad is closed");
     }
   });
+  // Per-factory composition only: the context and owner already exist, so this opens nothing.
+  const carrierFor = (factoryId: FactoryId): FactoryCarrier | undefined => {
+    const entry = openFor(factoryId);
+    if (!entry.ok) return undefined;
+    return createFactoryCarrier({ context: entry.value.context, db: entry.value.owner.db, mcpEntry });
+  };
   // One resident target per factory: its restart accounting runs at construction, before its first turn.
   const residents = new Map<FactoryId, ResidentEpisode>();
-  const resident = (factoryId: FactoryId): ResidentEpisode => {
+  const resident = (factoryId: FactoryId): ResidentEpisode | undefined => {
     const existing = residents.get(factoryId);
     if (existing !== undefined) return existing;
+    // A failed static prerequisite or carrier composition is not cached: the next admission retries.
+    if (!carrierEntryReady() || !sdkContractValid || !sdkProfileValid()) return undefined;
+    const carrier = carrierFor(factoryId);
+    if (carrier === undefined) return undefined;
     const target = createResidentEpisode({
       db,
       factoryId,
       lease,
-      open: (signal, onLaunched) => {
+      open: (signal, onLaunched, launch) => {
         const context = contextFor(factoryId);
         if (!context.ok || sdkPatch === null) {
           return Promise.resolve({ ok: false, code: "LAUNCH_FAILED", reclaim: { pgid: null, treeState: null } });
         }
         return openSdkSession(
-          { home, executable: runtime.executable, patch: sdkPatch, context: context.value },
+          {
+            home,
+            executable: runtime.executable,
+            patch: sdkPatch,
+            context: context.value,
+            ...(launch === undefined ? {} : { carrier: launch }),
+          },
           {
             initializeTimeoutMs: EPISODE_BOUNDS.initializeTimeoutMs,
             promptTimeoutMs: EPISODE_BOUNDS.turnDeadlineMs,
@@ -429,8 +501,10 @@ function productionEpisodes(
           },
         );
       },
-      // The tenancy check rides the existing pre-episode assertion: it runs before the first claim.
-      assert: () => contextFor(factoryId).ok && checkContract(contractsFor(generation).sdk, generation.snapshots.sdk).length === 0,
+      carrier,
+      // The tenancy and entry checks ride the existing pre-episode assertion: they run before the
+      // first claim, so a later loss is a pre-claim refusal, never an ungated launch.
+      assert: () => carrierEntryReady() && sdkProfileValid() && contextFor(factoryId).ok,
       onAlarm: residentAlarm,
     });
     residents.set(factoryId, target);
@@ -444,6 +518,8 @@ function productionEpisodes(
     resident,
     onAlarm: residentAlarm,
     contextFor,
+    carrierFor,
+    carrierReady: () => carrierEntryReady() && headlessContractValid && headlessProfileValid(),
   });
   // The startup gate: every hydrated registered factory is opened and reconciled before the
   // listener exists, so a restart never advertises readiness over unmarked pending work. The
@@ -523,7 +599,7 @@ export async function startListener(
       if (seams.createEpisodes !== undefined) {
         episodes = seams.createEpisodes(runtime, db, state.dir);
       } else {
-        const composed = productionEpisodes(runtime, db, state.dir);
+        const composed = productionEpisodes(runtime, db, state.dir, seams?.mcpEntry, seams?.profiles);
         episodes = composed?.service;
         alarms = composed?.alarms;
         prepare = composed?.prepare;

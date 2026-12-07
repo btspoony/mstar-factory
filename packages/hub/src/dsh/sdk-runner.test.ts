@@ -7,6 +7,13 @@ import { guardedEnv } from "./guard.ts";
 import { openManagedHome, resolveManagedHome, type ManagedHome } from "./managed-home.ts";
 import { treeState, type TreeState } from "./process.ts";
 import {
+  createAttemptReadyDir,
+  MCP_PROTOCOL_VERSION,
+  MCP_SERVER_NAME,
+  MCP_TOOL_NAME,
+} from "../factory-mcp/readiness.ts";
+import type { CarrierLaunch } from "../factory-carrier.ts";
+import {
   openSdkSession,
   type PromptOutcome,
   type PromptResult,
@@ -115,15 +122,23 @@ async function open(
   executable: string,
   options: Partial<SdkOpenOptions> = {},
   context?: FactoryRuntimeContext,
+  carrier?: CarrierLaunch,
 ) {
   return openSdkSession(
-    { home, executable, patch: join(home.identity.path, "sdk.yml"), ...(context === undefined ? {} : { context }) },
+    {
+      home,
+      executable,
+      patch: join(home.identity.path, "sdk.yml"),
+      ...(context === undefined ? {} : { context }),
+      ...(carrier === undefined ? {} : { carrier }),
+    },
     {
       initializeTimeoutMs: options.initializeTimeoutMs ?? 5_000,
       promptTimeoutMs: options.promptTimeoutMs ?? 5_000,
       processLifetimeMs: options.processLifetimeMs ?? 60_000,
       ...(options.signal === undefined ? {} : { signal: options.signal }),
       ...(options.onLaunched === undefined ? {} : { onLaunched: options.onLaunched }),
+      ...(options.readinessWaitMs === undefined ? {} : { readinessWaitMs: options.readinessWaitMs }),
     },
   );
 }
@@ -1113,5 +1128,116 @@ setInterval(() => undefined, 1_000);
     const opened = await open(join(home.identity.path, "bin", "gone.mjs"));
 
     expect(opened).toEqual({ ok: false, code: "HOME_CHANGED", reclaim: { pgid: null, treeState: null } });
+  });
+});
+
+describe("carrier readiness gate", () => {
+  const ATTEMPT = "resident:episode:1";
+  const factoryContext = () => ({ factoryId: factoryId("factory-1"), factoryDir: join(base, "factory") });
+
+  function launch(tools: readonly string[] = [MCP_TOOL_NAME]): CarrierLaunch {
+    const context = factoryContext();
+    const readyDir = createAttemptReadyDir(context.factoryDir, ATTEMPT);
+    return {
+      mcpEntry: "/hub/factory-mcp/server.ts",
+      readyDir,
+      expected: {
+        factoryId: context.factoryId,
+        attemptId: ATTEMPT,
+        serverName: MCP_SERVER_NAME,
+        protocolVersion: MCP_PROTOCOL_VERSION,
+        tools,
+      },
+    };
+  }
+
+  /** The fake writes the receipt from the trusted environment, exactly as the MCP server would. */
+  function writeReceiptBody(tools: readonly string[]): string {
+    return `
+import { readFileSync } from "node:fs";
+on("initialize", (frame) => {
+  const dir = process.env.MSTAR_FACTORY_READY_DIR;
+  const attemptId = JSON.parse(readFileSync(dir + "/attempt.json", "utf8")).attemptId;
+  writeFileSync(dir + "/mcp-ready.json", JSON.stringify({
+    factoryId: process.env.MSTAR_FACTORY_ID,
+    attemptId,
+    serverName: "factory",
+    protocolVersion: "2025-11-25",
+    tools: ${JSON.stringify(tools)},
+    readyAt: new Date().toISOString(),
+  }));
+  reply(frame.id, { serverInfo: { name: "fake", version: "0" } });
+});
+const prompts = [];
+on("session/prompt", (frame) => {
+  prompts.push(frame.params);
+  record("prompts", prompts);
+  reply(frame.id, { messageId: "m1" });
+  event("turn/end", { reason: { kind: "completed" } });
+});
+`;
+  }
+
+  it("opens only after the exact receipt and then prompts", async () => {
+    const carrier = launch();
+    const opened = await open(writeFake("carrier-ready", writeReceiptBody([MCP_TOOL_NAME])), {}, factoryContext(), carrier);
+
+    expect(opened.ok).toBe(true);
+    if (!opened.ok) return;
+    session = opened.session;
+    await expect(session.prompt("ping")).resolves.toMatchObject({ ok: true, result: { endKind: "completed" } });
+    expect(readRecord("prompts")).toEqual([
+      { sessionId: "resident", contentBlocks: [{ type: "text", text: "ping" }] },
+    ]);
+    await expect(session.close()).resolves.toBe("gone");
+  });
+
+  it("refuses a session whose receipt never arrives and kills the tree", async () => {
+    const opened = await openSdkSession(
+      { home, executable: writeFake("carrier-absent"), patch: join(home.identity.path, "sdk.yml"), context: factoryContext(), carrier: launch() },
+      { initializeTimeoutMs: 2_000, promptTimeoutMs: 2_000, processLifetimeMs: 10_000, readinessWaitMs: 200 },
+    );
+
+    expect(opened.ok).toBe(false);
+    if (opened.ok) return;
+    expect(opened.code).toBe("CARRIER_UNAVAILABLE");
+    expect(opened.reclaim.treeState).toBe("gone");
+    if (opened.reclaim.pgid !== null) expect(await awaitDead(opened.reclaim.pgid)).toBe(true);
+    expect(() => readRecord("prompts")).toThrow();
+  });
+
+  it("refuses a wrong roster before any prompt", async () => {
+    const opened = await open(
+      writeFake("carrier-wrong-roster", writeReceiptBody(["other_tool"])),
+      { readinessWaitMs: 200 },
+      factoryContext(),
+      launch(),
+    );
+
+    expect(opened.ok).toBe(false);
+    if (opened.ok) return;
+    expect(opened.code).toBe("CARRIER_UNAVAILABLE");
+    expect(() => readRecord("prompts")).toThrow();
+  });
+
+  it("maps an initialize failure on the carrier path to CARRIER_UNAVAILABLE", async () => {
+    const opened = await openSdkSession(
+      {
+        home,
+        executable: writeFake(
+          "carrier-init-error",
+          `on("initialize", (frame) => send({ jsonrpc: "2.0", id: frame.id, error: { code: -1 } }));`,
+        ),
+        patch: join(home.identity.path, "sdk.yml"),
+        context: factoryContext(),
+        carrier: launch(),
+      },
+      { initializeTimeoutMs: 2_000, promptTimeoutMs: 2_000, processLifetimeMs: 10_000, readinessWaitMs: 200 },
+    );
+
+    expect(opened.ok).toBe(false);
+    if (opened.ok) return;
+    expect(opened.code).toBe("CARRIER_UNAVAILABLE");
+    expect(opened.reclaim.treeState).toBe("gone");
   });
 });

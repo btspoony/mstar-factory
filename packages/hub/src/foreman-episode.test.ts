@@ -25,6 +25,7 @@ import {
   createForemanEpisodeService,
   EPISODE_DEADLINE_MS,
   EVENT_TEXT,
+  OUTCOME_CARRIER_UNAVAILABLE_NO_ALARM,
   OUTCOME_REFUSED,
   OUTCOME_ROTATED,
   OUTCOME_SEALED,
@@ -2240,6 +2241,53 @@ describe("resident facade", () => {
   });
 });
 
+describe("resident composition retry", () => {
+  it("retries a failed composition on a later admission instead of caching the refusal", async () => {
+    const db = open(await newDir());
+    const lease = createChildLease();
+    const { runner } = recorder();
+    let calls = 0;
+    const episodes = createForemanEpisodeService({
+      db,
+      runner,
+      headlessArgs: HEADLESS_ARGS,
+      now: () => NOW,
+      lease,
+      resident: (factory) => {
+        calls += 1;
+        if (calls === 1) return undefined;
+        return createResidentEpisode({
+          db,
+          factoryId: factory,
+          lease,
+          now: () => NOW,
+          assert: () => true,
+          open: (_signal, onLaunched) => {
+            onLaunched(2_000_777);
+            return Promise.resolve({ ok: true, session: session(() => Promise.resolve(answer("ok"))) });
+          },
+        });
+      },
+    });
+
+    const first = await episodes.turn!({ factoryId: FACTORY, turnId: "turn-1", text: "hello" });
+    expect(first).toEqual({ status: "refused", reason: "carrier-unavailable" });
+    const claims = (): number => {
+      const row = db.connection
+        .prepare("SELECT COUNT(*) AS count FROM foreman_turn_claims WHERE factory_id = ?")
+        .get(FACTORY) as unknown as { readonly count: number };
+      return row.count;
+    };
+    expect(claims()).toBe(0);
+
+    const second = await episodes.turn!({ factoryId: FACTORY, turnId: "turn-2", text: "hello" });
+    expect(second).toMatchObject({ status: "admitted", turnId: "turn-2" });
+    await idle(episodes);
+    expect(calls).toBe(2);
+    expect(claims()).toBe(1);
+  });
+});
+
 describe("trusted factory context", () => {
   it("refuses an unresolvable context before the claim, the child, or a prompt", async () => {
     const db = open(await newDir());
@@ -2266,5 +2314,101 @@ describe("trusted factory context", () => {
       .prepare("SELECT COUNT(*) AS count FROM foreman_wake_claims WHERE factory_id = ?")
       .get(FACTORY) as unknown as { readonly count: number };
     expect(claims.count).toBe(0);
+  });
+});
+
+describe("carrier readiness after claim", () => {
+  const ATTEMPT = "cell.ready:cell-1:1";
+
+  function carrier(recorded: string[], options: { readonly attemptFails?: boolean } = {}) {
+    return {
+      attempt: (attemptId: string) => {
+        if (options.attemptFails === true) throw new Error("attempt directory unavailable");
+        return {
+          attemptId,
+          mcpEntry: "/hub/factory-mcp/server.ts",
+          readyDir: `/ready/${attemptId}`,
+          expected: {
+            factoryId: FACTORY,
+            attemptId,
+            serverName: "factory",
+            protocolVersion: "2025-11-25",
+            tools: ["escalate_to_human"],
+          },
+        };
+      },
+      unavailable: (attemptId: string) => {
+        recorded.push(attemptId);
+        return {
+          outcome: "aborted" as const,
+          reason: "carrier-unavailable" as const,
+          actionTaken: false as const,
+          providerRequested: false as const,
+          alarm: null,
+          message: OUTCOME_CARRIER_UNAVAILABLE_NO_ALARM,
+        };
+      },
+    };
+  }
+
+  it("writes one aborted outcome after an unproven carrier and never a reply", async () => {
+    const db = open(await newDir());
+    const { runner, calls } = recorder(() =>
+      Promise.resolve({
+        ok: false as const,
+        code: "CARRIER_UNAVAILABLE" as const,
+        message: "CARRIER_UNAVAILABLE: task input withheld",
+        stdout: "",
+        stderr: "",
+        descendants: undefined,
+      }),
+    );
+    const events: ForemanEpisodeEvent[] = [];
+    const recorded: string[] = [];
+    const episodes = createForemanEpisodeService({
+      db,
+      runner,
+      headlessArgs: HEADLESS_ARGS,
+      now: () => NOW,
+      emit: (event) => events.push(event),
+      carrierFor: () => carrier(recorded),
+    });
+
+    const result = await episodes.wake(input());
+
+    expect(result).toEqual({ status: "aborted", reason: "carrier-unavailable" });
+    expect(calls).toHaveLength(1);
+    expect(calls[0]?.request.carrier?.expected.attemptId).toBe(ATTEMPT);
+    expect(recorded).toEqual([ATTEMPT]);
+    expect(events).toContainEqual({
+      factoryId: FACTORY,
+      cellId: cellId("cell-1"),
+      status: "aborted",
+      reason: "carrier-unavailable",
+    });
+    const archive = forWake(db, "cell-1");
+    expect(archive.map((row) => row.kind)).toEqual(["event", "outcome"]);
+    expect(archive.map((row) => row.text)).toContain(OUTCOME_CARRIER_UNAVAILABLE_NO_ALARM);
+    expect(transitions(db, "cell-1")).toEqual(["opened", "admitted", "sealed", "reclaimed"]);
+  });
+
+  it("records the alarm without launching when the attempt directory cannot be created", async () => {
+    const db = open(await newDir());
+    const { runner, calls } = recorder();
+    const recorded: string[] = [];
+    const episodes = createForemanEpisodeService({
+      db,
+      runner,
+      headlessArgs: HEADLESS_ARGS,
+      now: () => NOW,
+      carrierFor: () => carrier(recorded, { attemptFails: true }),
+    });
+
+    const result = await episodes.wake(input());
+
+    expect(result).toEqual({ status: "aborted", reason: "carrier-unavailable" });
+    expect(calls).toEqual([]);
+    expect(recorded).toEqual([ATTEMPT]);
+    expect(forWake(db, "cell-1").map((row) => row.text)).toContain(OUTCOME_CARRIER_UNAVAILABLE_NO_ALARM);
   });
 });

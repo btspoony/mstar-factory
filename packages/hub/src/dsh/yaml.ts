@@ -19,6 +19,12 @@ const JS_EXPRESSION = defineScalarTag<{ readonly __jsExpr: string }>("tag:yaml.o
 
 const SCHEMA = JSON_SCHEMA.withTags(JS_EXPRESSION);
 
+/** Parses a profile overlay with the same `!!js` schema; throws when the YAML is missing or invalid. */
+export function loadOverlay(yamlText: string): NormalizedValue {
+  // js-yaml has no generic result type; the schema above fixes the parsed shape.
+  return load(yamlText, { schema: SCHEMA }) as NormalizedValue;
+}
+
 /** Parses a `--dump-config` dump: `!!js` expressions kept as data, keys sorted, this home's paths made relative. */
 export function normalizeDump(yamlText: string, dshHome: string): NormalizedTree {
   return normalize(load(yamlText, { schema: SCHEMA }), dshHome.replace(/\/+$/, ""));

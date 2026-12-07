@@ -8,6 +8,14 @@ import { guardedEnv } from "./guard.ts";
 import { openManagedHome, resolveManagedHome, type ManagedHome } from "./managed-home.ts";
 import { treeState } from "./process.ts";
 import { createRunner, type DshRunner } from "./runner.ts";
+import {
+  createAttemptReadyDir,
+  MCP_PROTOCOL_VERSION,
+  MCP_SERVER_NAME,
+  MCP_TOOL_NAME,
+  type ReceiptExpectation,
+} from "../factory-mcp/readiness.ts";
+import type { CarrierLaunch } from "../factory-carrier.ts";
 
 const RUNTIME_PATH = "runtime/node_modules/@deepseek-ai/dsh/lib/bin.js";
 
@@ -395,5 +403,133 @@ process.stderr.write("leader-signaled", () => process.kill(process.pid, "SIGTERM
     expect(outcome.message).toContain("SIGTERM");
     expect(outcome.message).toContain("leader-signaled");
     expect(await awaitDead(sleeperPid)).toBe(true);
+  });
+});
+
+describe("carrier readiness gate", () => {
+  const ATTEMPT = "cell.ready:cell-1:1";
+  const factoryContext = () => ({ factoryId: factoryId("factory-1"), factoryDir: join(base, "factory") });
+
+  function launch(attemptId = ATTEMPT): CarrierLaunch {
+    const readyDir = createAttemptReadyDir(join(base, "factory"), attemptId);
+    const expected: ReceiptExpectation = {
+      factoryId: factoryId("factory-1"),
+      attemptId,
+      serverName: MCP_SERVER_NAME,
+      protocolVersion: MCP_PROTOCOL_VERSION,
+      tools: [MCP_TOOL_NAME],
+    };
+    return { mcpEntry: "/hub/factory-mcp/server.ts", readyDir, expected };
+  }
+
+  /** The fake dsh proves ordering itself: any stdin before its own receipt write is a violation. */
+  function writeReadinessBin(options: { readonly delayMs: number; readonly tools?: readonly string[] }): void {
+    writeBin(`
+const { existsSync, readFileSync, writeFileSync } = require("node:fs");
+const dir = process.env.MSTAR_FACTORY_READY_DIR;
+const attemptId = JSON.parse(readFileSync(dir + "/attempt.json", "utf8")).attemptId;
+process.stderr.write(String(process.pid));
+let ready = false;
+let input = "";
+process.stdin.setEncoding("utf8");
+process.stdin.on("data", (chunk) => {
+  if (!ready) writeFileSync(dir + "/violation", "stdin before ready");
+  input += chunk;
+});
+${options.delayMs < 0 ? "" : `setTimeout(() => { ready = true; writeFileSync(dir + "/mcp-ready.json", JSON.stringify({
+  factoryId: process.env.MSTAR_FACTORY_ID,
+  attemptId,
+  serverName: "factory",
+  protocolVersion: "2025-11-25",
+  tools: ${JSON.stringify(options.tools ?? ["escalate_to_human"])},
+  readyAt: new Date().toISOString(),
+})); }, ${options.delayMs});`}
+process.stdin.on("end", () => {
+  process.stdout.write(JSON.stringify({ input, violation: existsSync(dir + "/violation") }));
+});
+`);
+  }
+
+  it("writes the task input once, after the exact receipt", async () => {
+    writeReadinessBin({ delayMs: 50 });
+    const carrier = launch();
+
+    const outcome = await runner.run({
+      args: [],
+      stdin: "task input",
+      deadlineMs: 10_000,
+      carrier,
+      factoryContext: factoryContext(),
+      readinessWaitMs: 2_000,
+    });
+
+    expect(outcome.ok).toBe(true);
+    if (!outcome.ok) return;
+    expect(JSON.parse(outcome.stdout)).toEqual({ input: "task input", violation: false });
+  });
+
+  it("writes no stdin when the receipt never arrives and kills the tree", async () => {
+    writeReadinessBin({ delayMs: -1 });
+    const carrier = launch();
+
+    const outcome = await runner.run({
+      args: [],
+      stdin: "task input",
+      deadlineMs: 10_000,
+      carrier,
+      factoryContext: factoryContext(),
+      readinessWaitMs: 200,
+    });
+    const pid = pidOf({ stderr: outcome.stderr });
+
+    expect(outcome.ok).toBe(false);
+    if (outcome.ok) return;
+    expect(outcome.code).toBe("CARRIER_UNAVAILABLE");
+    expect(existsSync(join(carrier.readyDir, "violation"))).toBe(false);
+    expect(await awaitDead(pid)).toBe(true);
+  });
+
+  it("refuses a wrong roster before any stdin", async () => {
+    writeReadinessBin({ delayMs: 0, tools: ["other_tool"] });
+    const carrier = launch();
+
+    const outcome = await runner.run({
+      args: [],
+      stdin: "task input",
+      deadlineMs: 10_000,
+      carrier,
+      factoryContext: factoryContext(),
+      readinessWaitMs: 200,
+    });
+
+    expect(outcome.ok).toBe(false);
+    if (outcome.ok) return;
+    expect(outcome.code).toBe("CARRIER_UNAVAILABLE");
+    expect(existsSync(join(carrier.readyDir, "violation"))).toBe(false);
+  });
+
+  it("refuses a failing child before any stdin", async () => {
+    writeBin(`
+const { writeFileSync } = require("node:fs");
+const dir = process.env.MSTAR_FACTORY_READY_DIR;
+let input = "";
+process.stdin.on("data", (chunk) => { input += chunk; writeFileSync(dir + "/violation", input); });
+process.exit(2);
+`);
+    const carrier = launch();
+
+    const outcome = await runner.run({
+      args: [],
+      stdin: "task input",
+      deadlineMs: 10_000,
+      carrier,
+      factoryContext: factoryContext(),
+      readinessWaitMs: 200,
+    });
+
+    expect(outcome.ok).toBe(false);
+    if (outcome.ok) return;
+    expect(outcome.code).toBe("CARRIER_UNAVAILABLE");
+    expect(existsSync(join(carrier.readyDir, "violation"))).toBe(false);
   });
 });

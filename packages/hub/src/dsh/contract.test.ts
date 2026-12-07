@@ -3,7 +3,7 @@ import { describe, expect, it } from "vitest";
 import { checkContract, contractsFor, STAGE1_CLOSED_ROWS, type RuleViolation } from "./contract.ts";
 import { DSH_PIN } from "./pin.ts";
 import type { SdkDisposition, SnapshotGeneration } from "./snapshot.ts";
-import type { NormalizedTree } from "./yaml.ts";
+import type { NormalizedTree, NormalizedValue } from "./yaml.ts";
 
 const HEADLESS_IDS = [
   "credentials",
@@ -22,11 +22,17 @@ const HEADLESS_IDS = [
   "command-compact",
   "tool-result-pruner",
   "image-offload",
+  "mcp-factory",
+  "mcp-resources",
 ];
-const SDK_ONLY: Readonly<Record<string, SdkDisposition>> = { "sdk-app-startup": "required-enabled", "action-cards": "closed" };
+const SDK_ONLY: Readonly<Record<string, SdkDisposition>> = {
+  "sdk-app-startup": "required-enabled",
+  "action-cards": "closed",
+  "sdk-jsonrpc-server": "required-enabled",
+};
 
 function generation(options: { readonly closure?: Readonly<Record<string, SdkDisposition>>; readonly headless?: readonly string[] } = {}): SnapshotGeneration {
-  const closure = options.closure ?? SDK_ONLY;
+  const closure = { ...SDK_ONLY, ...options.closure };
   const headless = options.headless ?? HEADLESS_IDS;
   return {
     snapshots: {
@@ -79,6 +85,49 @@ function permissionConfig(): PermissionFixture {
   };
 }
 
+function jsExpr(expression: string): { readonly __jsExpr: string } {
+  return { __jsExpr: expression };
+}
+
+/** Rewrites the carrier row's config for one negative case; other rows are untouched. */
+function withCarrierConfig(
+  tree: readonly NormalizedTree[],
+  change: (config: Record<string, NormalizedValue>) => Record<string, NormalizedValue>,
+): NormalizedTree[] {
+  return tree.map((row) => {
+    if (typeof row !== "object" || row === null || !("id" in row) || row.id !== "mcp-factory") return row;
+    const config = "config" in row ? row.config : undefined;
+    if (typeof config !== "object" || config === null || "length" in config) return row;
+    // Narrowed to a plain JSON object by the guard above.
+    const current = config as Record<string, NormalizedValue>;
+    return { ...row, config: change({ ...current }) };
+  });
+}
+
+const CARRIER_ROW = {
+  id: "mcp-factory",
+  name: "@deepseek-ai/dsh-mcp-client",
+  config: {
+    transport: "stdio",
+    serverName: "factory",
+    command: jsExpr("process.execPath"),
+    args: [jsExpr("process.env.MSTAR_FACTORY_MCP_ENTRY")],
+    env: {
+      MSTAR_FACTORY_ID: jsExpr("process.env.MSTAR_FACTORY_ID"),
+      MSTAR_FACTORY_DIR: jsExpr("process.env.MSTAR_FACTORY_DIR"),
+      MSTAR_FACTORY_READY_DIR: jsExpr("process.env.MSTAR_FACTORY_READY_DIR"),
+    },
+    cwd: jsExpr("process.env.MSTAR_FACTORY_DIR"),
+    startupTimeoutMs: 10000,
+    toolCallTimeoutMs: 60000,
+    closeTimeoutMs: 5000,
+    failOnStartupError: true,
+    reconnect: { enabled: false },
+    toolLoading: "eager",
+    expandTemplates: false,
+  },
+};
+
 const HEADLESS_TREE = [
   { id: "credentials", name: "credentials" },
   { id: "authorization", name: "authorization" },
@@ -90,9 +139,24 @@ const HEADLESS_TREE = [
   { id: "permission", config: permissionConfig() },
   { id: "system-prompt", config: { personaPrefix: "You are the factory foreman." } },
   { id: "session-title-llm", disabled: true },
+  CARRIER_ROW,
+  { disabled: true, id: "mcp-resources", name: "@deepseek-ai/dsh-mcp-resources" },
 ];
 
-const SDK_TREE = [...HEADLESS_TREE, { id: "sdk-app-startup" }, { id: "action-cards", disabled: true }];
+const SDK_TREE = [
+  ...HEADLESS_TREE,
+  { id: "sdk-app-startup" },
+  { id: "action-cards", disabled: true },
+  {
+    config: {
+      maxTokensAsSuccess: jsExpr(
+        "process.env.DSH_MAX_TOKENS_AS_SUCCESS === undefined ? true : JSON.parse(process.env.DSH_MAX_TOKENS_AS_SUCCESS)",
+      ),
+      startupWaitMs: 0,
+    },
+    id: "sdk-jsonrpc-server",
+  },
+];
 
 const CONSOLE = [
   { id: "credentials", name: "credentials" },
@@ -250,7 +314,12 @@ describe("sdk contract", () => {
   });
 
   it("binds the closure table and headless baseline to the supplied generation", () => {
-    const enabled = [...HEADLESS_TREE, { id: "action-cards" }];
+    const enabled = [
+      ...HEADLESS_TREE,
+      { id: "sdk-app-startup" },
+      { id: "sdk-jsonrpc-server", config: { startupWaitMs: 0 } },
+      { id: "action-cards" },
+    ];
     expect(checkContract(contractsFor(generation({ closure: { "action-cards": "required-enabled" } })).sdk, enabled)).toEqual([]);
     expect(names(checkContract(contractsFor(generation({ closure: { "action-cards": "closed" } })).sdk, enabled))).toEqual([
       "sdk-additions-closed:action-cards",
@@ -304,6 +373,61 @@ describe("console contract", () => {
     expect(checkContract(CONTRACTS.console, tree)).toEqual([
       { rule: "console-loopback-host", row: "webserver", message: "webserver port is 8080, expected 0" },
     ]);
+  });
+});
+
+describe("factory carrier contract", () => {
+  const foremen = [
+    ["headless", CONTRACTS.headless, HEADLESS_TREE],
+    ["sdk", CONTRACTS.sdk, SDK_TREE],
+  ] as const;
+
+  for (const [profile, contract, tree] of foremen) {
+    describe(profile, () => {
+      it("fails an absent carrier row naming it", () => {
+        const rows = tree.filter((row) => row.id !== "mcp-factory");
+        expect(names(checkContract(contract, rows))).toEqual(["factory-carrier-row:mcp-factory"]);
+      });
+
+      it("fails a carrier row with a different startup bound", () => {
+        const rows = withCarrierConfig(tree, (config) => ({ ...config, startupTimeoutMs: 5000 }));
+        expect(names(checkContract(contract, rows))).toEqual(["factory-carrier-row:mcp-factory"]);
+      });
+
+      it("fails a carrier row whose env is not the exact three values", () => {
+        const rows = withCarrierConfig(tree, (config) => ({
+          ...config,
+          env: { MSTAR_FACTORY_ID: jsExpr("process.env.MSTAR_FACTORY_ID") },
+        }));
+        expect(names(checkContract(contract, rows))).toEqual(["factory-carrier-row:mcp-factory"]);
+      });
+
+      it("fails a carrier row that reconnects", () => {
+        const rows = withCarrierConfig(tree, (config) => ({ ...config, reconnect: { enabled: true } }));
+        expect(names(checkContract(contract, rows))).toEqual(["factory-carrier-row:mcp-factory"]);
+      });
+
+      it("fails an enabled mcp-resources row", () => {
+        const rows = tree.map((row) => (row.id === "mcp-resources" ? { ...row, disabled: false } : row));
+        expect(names(checkContract(contract, rows))).toEqual(["mcp-resources-closed:mcp-resources"]);
+      });
+
+      it("fails a second enabled MCP server", () => {
+        expect(names(checkContract(contract, [...tree, { id: "mcp-manager" }]))).toContain("no-other-mcp-rows:mcp-manager");
+      });
+
+      it("passes the committed snapshot", () => {
+        const committed = profile === "headless" ? COMMITTED.headless : COMMITTED.sdk;
+        expect(checkContract(committed, committedTree(profile))).toEqual([]);
+      });
+    });
+  }
+
+  it("requires the sdk manager wait to stay 0", () => {
+    const rows = SDK_TREE.map((row) =>
+      row.id === "sdk-jsonrpc-server" ? { ...row, config: { startupWaitMs: 5000 } } : row,
+    );
+    expect(names(checkContract(CONTRACTS.sdk, rows))).toEqual(["sdk-startup-wait-zero:sdk-jsonrpc-server"]);
   });
 });
 

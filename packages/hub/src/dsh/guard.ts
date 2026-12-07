@@ -1,6 +1,7 @@
 import { existsSync, realpathSync, statSync, type Stats } from "node:fs";
 import { isAbsolute, join, parse, sep } from "node:path";
 import { factoryContextEnv, type FactoryRuntimeContext } from "@mstar-factory/node";
+import { FACTORY_READY_DIR_ENV } from "../factory-mcp/readiness.ts";
 import { compareSnapshot } from "./compare.ts";
 import { checkContract, contractsFor } from "./contract.ts";
 import { DSH_PIN, PROFILE_IDS, type DshTarget, type ProfileId, type RunDsh } from "./pin.ts";
@@ -98,12 +99,33 @@ export class DshRunError extends Error {
   }
 }
 
+/** The attempt-scoped carrier values a factory child receives; nothing else joins the allowlist. */
+export interface FactoryCarrierEnv {
+  readonly mcpEntry: string;
+  readonly readyDir: string;
+}
+
+/** `MSTAR_FACTORY_MCP_ENTRY`: the Hub-owned server the profile row's args name. */
+export const FACTORY_MCP_ENTRY_ENV = "MSTAR_FACTORY_MCP_ENTRY";
+
+export function carrierEnv(carrier: FactoryCarrierEnv): Readonly<Record<string, string>> {
+  return {
+    [FACTORY_MCP_ENTRY_ENV]: carrier.mcpEntry,
+    [FACTORY_READY_DIR_ENV]: carrier.readyDir,
+  };
+}
+
 /**
  * The allowlist: the child inherits no secret from the Hub's environment, and `HOME` is the isolated
- * home itself, so a tool that writes to `~` still writes inside it. The trusted factory context is
- * the one addition a factory child receives, and it comes only from a resolved context.
+ * home itself, so a tool that writes to `~` still writes inside it. The trusted factory context and
+ * the attempt-scoped carrier values are the only additions a factory child receives, and they come
+ * only from a resolved context and the Hub-created attempt directory.
  */
-export function guardedEnv(dshHome: string, context?: FactoryRuntimeContext): NodeJS.ProcessEnv {
+export function guardedEnv(
+  dshHome: string,
+  context?: FactoryRuntimeContext,
+  carrier?: FactoryCarrierEnv,
+): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = {
     PATH: "/usr/bin:/bin",
     HOME: dshHome,
@@ -113,6 +135,7 @@ export function guardedEnv(dshHome: string, context?: FactoryRuntimeContext): No
   const tmp = process.env["TMPDIR"];
   if (tmp !== undefined) env["TMPDIR"] = tmp;
   if (context !== undefined) Object.assign(env, factoryContextEnv(context));
+  if (carrier !== undefined) Object.assign(env, carrierEnv(carrier));
   return env;
 }
 
