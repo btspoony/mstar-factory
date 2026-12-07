@@ -1,7 +1,20 @@
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import type * as TimersPromises from "node:timers/promises";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+// The wait polls through `node:timers/promises`, which the global fake timers do not intercept, so a
+// controlled clock would otherwise race the real poll: route it through the fakeable global timer.
+vi.mock("node:timers/promises", async (importOriginal) => {
+  const actual = await importOriginal<typeof TimersPromises>();
+  return {
+    ...actual,
+    // The repo's lib target predates `Promise.withResolvers`.
+    setTimeout: (delayMs: number) => new Promise<void>((resolve) => setTimeout(resolve, delayMs)),
+  };
+});
+
 import {
   factoryId,
   findAlarm,
