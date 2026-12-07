@@ -51,7 +51,8 @@ This restates the locked Stage-2A readiness contract for the tracked tree. Plan 
 - The Stage-2A carrier sets SDK `sdk-jsonrpc-server.startupWaitMs` to `0`; that value is not the readiness gate, and `mcp-manager` stays disabled.
 - Readiness is the dual proof: `mcp-ready.json` (server health) and `dsh-ready.json` (client registration) must both match factory id, attempt id, server name, protocol version and the exact tool set, with a monotonic `dsh-closed.json` overriding both. Loader settlement alone is not registration proof.
 - Neither channel may admit a first turn before the dual proof (and SDK `initialize`) inside one launch-relative 15 s budget, and terminal state is resampled after the final proof read and immediately before input.
-- A server delayed strictly beyond the 10 s startup budget, a missing client acknowledgement, or a connection loss fails closed after claim: no SDK prompt, no headless stdin write, no provider request, and the carrier alarm when persistence is confirmed.
+- A server delayed strictly beyond the 10 s startup budget, a missing client acknowledgement, or a connection loss **before any provider request** fails closed after claim: no SDK prompt, no headless stdin write, no provider request, and the carrier alarm when persistence is confirmed.
+- A connection loss **after provider admission** (including in flight) aborts the turn with the observed partial evidence and durable invalidation, seals/reclaims the resident, and never replays. It does not claim zero provider requests and never reuses the pre-provider `providerRequested: false` copy.
 - Source of the locked contract: `.mstar/iterations/iter-8/specs/stage-2a-runtime-context-and-mcp-readiness.md`. No live runtime verification or live Stage-2A foreman turn is claimed.
 
 ## Stage-2A delivery amendment (2026-12-07)
