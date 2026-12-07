@@ -5,7 +5,9 @@
  *
  * The four scenarios are the ones a fake host cannot prove: the pinned Loader's registration, the
  * pinned client's startup deadline, its post-disconnect registry behaviour, and dsh's own
- * `agent/pre-step` dispatch before a provider request.
+ * `agent/pre-step` dispatch before a provider request. It lives under `tests/e2e` because it needs
+ * the installed runtime, so no package's `pnpm test` picks it up; the run fails, never skips, when
+ * `MSTAR_TEST_DSH_EXECUTABLE` is missing or points at another version.
  */
 import { spawn, type ChildProcess } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -17,9 +19,9 @@ import { fileURLToPath } from "node:url";
 import { createInterface } from "node:readline";
 import { PassThrough } from "node:stream";
 import { afterAll, describe, expect, it } from "vitest";
-import { DSH_PIN } from "../pin.ts";
-import { pinnedRuntime } from "./pinned-runtime.ts";
-import { MCP_PROTOCOL_VERSION, MCP_TOOL_NAME } from "../../factory-mcp/receipts.ts";
+import { DSH_PIN } from "../../packages/hub/src/dsh/pin.ts";
+import { pinnedRuntime } from "../../packages/hub/src/dsh/profiles/pinned-runtime.ts";
+import { MCP_PROTOCOL_VERSION, MCP_TOOL_NAME } from "../../packages/hub/src/factory-mcp/receipts.ts";
 
 const PINNED = pinnedRuntime();
 
@@ -223,10 +225,15 @@ async function startRig(options: {
   // The overlay restates the factory row (with a short client deadline for the withheld case) and
   // adds the loopback model route; the plugin file is the one the Hub ships.
   const overlay = join(dir, "sdk-overlay.yml");
-  const base = readFileSync(fileURLToPath(new URL("./foreman-sdk.yml", import.meta.url)), "utf8");
+  const base = readFileSync(
+    fileURLToPath(new URL("../../packages/hub/src/dsh/profiles/foreman-sdk.yml", import.meta.url)),
+    "utf8",
+  );
   // The overlay lives in a temp dir, so the plugin is named absolutely (production names it
   // relatively because it ships beside the real overlay).
-  const plugin = fileURLToPath(new URL("./factory-carrier-plugin.ts", import.meta.url));
+  const plugin = fileURLToPath(
+    new URL("../../packages/hub/src/dsh/profiles/factory-carrier-plugin.ts", import.meta.url),
+  );
   const factoryRow = `
 - insert:
     - id: mcp-factory

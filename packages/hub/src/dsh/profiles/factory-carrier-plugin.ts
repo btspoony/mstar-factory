@@ -141,6 +141,18 @@ export function apply(ctx: FactoryCarrierPluginContext, config: PluginConfig = {
     let disposed = false;
     let unsubscribe: (() => void) | null = null;
     let instance: McpServerInstance | null = null;
+    let disposal: Promise<unknown> | null = null;
+    /**
+     * Dispose the mounted instance exactly once. A fiber discarded while the client import is
+     * still pending sees `instance === null` in the cleanup, so the resumed body must be able to
+     * dispose what it mounts afterwards; the reverse order must not dispose twice.
+     */
+    const disposeInstance = (): void => {
+      if (disposal !== null || instance === null) return;
+      disposal = instance.dispose().catch(() => {
+        // The runtime's own shutdown bound owns the cleanup proof.
+      });
+    };
     void (async () => {
       try {
         if (readyDir === undefined || factoryId === undefined || clientEntry === undefined) {
@@ -169,8 +181,17 @@ export function apply(ctx: FactoryCarrierPluginContext, config: PluginConfig = {
           ["mcp-factory"],
         );
         instance = host.mount(resolved);
+        // A fiber discarded while the client import was pending never saw this mount: dispose it
+        // here rather than waiting for a readiness the replacement does not own.
+        if (disposed) {
+          disposeInstance();
+          return;
+        }
         const status = await instance.ready;
-        if (disposed) return;
+        if (disposed) {
+          disposeInstance();
+          return;
+        }
         // Observe before publishing readiness: a loss between the check and the receipt is delivered.
         unsubscribe = status.onChange((next) => {
           if (next.state === "connected" || next.state === "connecting" || next.state === "reconnecting") return;
@@ -203,8 +224,12 @@ export function apply(ctx: FactoryCarrierPluginContext, config: PluginConfig = {
         open = true;
       } catch (cause) {
         // A rejection that arrives after this fiber was discarded is not this attempt's failure: the
-        // replacement owns the attempt, and a late `startup-failed` would poison it.
-        if (disposed) return;
+        // replacement owns the attempt, and a late `startup-failed` would poison it. The mounted
+        // instance is still ours, though, and must not be orphaned.
+        if (disposed) {
+          disposeInstance();
+          return;
+        }
         process.stderr.write(`factory-carrier: ${message(cause)}\n`);
         close("startup-failed");
       }
@@ -218,15 +243,11 @@ export function apply(ctx: FactoryCarrierPluginContext, config: PluginConfig = {
       open = false;
       unsubscribe?.();
       if (sealed === null && !ready) {
-        void instance?.dispose().catch(() => {
-          // The runtime's own shutdown bound owns the cleanup proof.
-        });
+        disposeInstance();
         return;
       }
       close("disposed");
-      void instance?.dispose().catch(() => {
-        // The runtime's own shutdown bound owns the cleanup proof.
-      });
+      disposeInstance();
     };
   }, "factory-carrier.mount");
 }

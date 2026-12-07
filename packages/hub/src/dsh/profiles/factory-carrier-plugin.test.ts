@@ -355,6 +355,22 @@ describe("factory carrier plugin disposal during activation", () => {
     expect(await host.preStep()).toEqual({ kind: "reject" });
   });
 
+  it("disposes an instance mounted after the fiber was discarded during the import", async () => {
+    const host = startPlugin();
+    // Discard before the client import resolves: the cleanup ran with no instance to dispose.
+    await host.dispose();
+    // The resumed body still mounts; that instance belongs to a dead fiber and must be disposed.
+    expect(await host.mountedAt.then(() => true)).toBe(true);
+    await until(() => host.mounted.length === 1);
+    await until(() => host.disposed === 1);
+
+    expect(host.disposed).toBe(1);
+    expect(host.exits).toEqual([]);
+    expect(existsSync(receiptPath("dsh-ready.json"))).toBe(false);
+    expect(existsSync(receiptPath("dsh-closed.json"))).toBe(false);
+    expect(await host.preStep()).toEqual({ kind: "reject" });
+  });
+
   it("does not acknowledge a generation that resolves after disposal", async () => {
     const host = startPlugin();
     await host.mountedAt;
@@ -362,6 +378,7 @@ describe("factory carrier plugin disposal during activation", () => {
     // The activation settles after disposal: it must not publish readiness for a dead fiber.
     await host.activate();
 
+    expect(host.disposed).toBe(1);
     expect(existsSync(receiptPath("dsh-ready.json"))).toBe(false);
     expect(await host.preStep()).toEqual({ kind: "reject" });
   });
@@ -375,6 +392,7 @@ describe("factory carrier plugin late rejection", () => {
     // The fiber is gone; the activation rejection arrives with nowhere to publish.
     await host.rejectActivation(new Error("activation failed after disposal"));
 
+    expect(host.disposed).toBe(1);
     expect(existsSync(receiptPath("dsh-ready.json"))).toBe(false);
     expect(existsSync(receiptPath("dsh-closed.json"))).toBe(false);
     expect(host.exits).toEqual([]);
