@@ -7,6 +7,7 @@ import {
   appendArchiveEntry,
   cellId,
   claimHumanTurn,
+  err,
   factoryId,
   listArchiveEntries,
   openEpisode,
@@ -2236,5 +2237,34 @@ describe("resident facade", () => {
 
     expect(episodes.turn).toBeUndefined();
     expect(episodes.conversationState).toBeUndefined();
+  });
+});
+
+describe("trusted factory context", () => {
+  it("refuses an unresolvable context before the claim, the child, or a prompt", async () => {
+    const db = open(await newDir());
+    const { runner, calls } = recorder();
+    const events: ForemanEpisodeEvent[] = [];
+    const episodes = createForemanEpisodeService({
+      db,
+      runner,
+      headlessArgs: HEADLESS_ARGS,
+      now: () => NOW,
+      emit: (event) => events.push(event),
+      contextFor: () => err("FACTORY_ROOT_UNSAFE", "unsafe factory root"),
+    });
+
+    const result = await episodes.wake(input());
+
+    expect(result).toEqual({ status: "refused", reason: "carrier-unavailable" });
+    expect(events).toEqual([
+      { factoryId: FACTORY, cellId: cellId("cell-1"), status: "refused", reason: "carrier-unavailable" },
+    ]);
+    expect(calls).toEqual([]);
+    expect(listArchiveEntries(db, FACTORY)).toEqual([]);
+    const claims = db.connection
+      .prepare("SELECT COUNT(*) AS count FROM foreman_wake_claims WHERE factory_id = ?")
+      .get(FACTORY) as unknown as { readonly count: number };
+    expect(claims.count).toBe(0);
   });
 });

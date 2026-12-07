@@ -9,7 +9,9 @@ import {
   replayProjection,
   type CellId,
   type FactoryId,
+  type FactoryRuntimeContext,
   type LeaseDb,
+  type Result,
   type WakeClaim,
 } from "@mstar-factory/node";
 import { neutralizeMarkers } from "./dsh/framing.ts";
@@ -57,7 +59,7 @@ export const OUTCOME_ROTATED: Readonly<Record<SealReason, string>> = {
   restart: "episode sealed (restart), child reclaimed",
 };
 
-export type WakeRefusal = "unmeasurable" | "over-bound";
+export type WakeRefusal = "unmeasurable" | "over-bound" | "carrier-unavailable";
 export type EpisodeReason =
   | "completed" // runner ok, final frame present, reason.kind === "completed"
   | "no-final" // runner ok but the stdout carries no final frame
@@ -98,6 +100,11 @@ export interface ForemanEpisodeDeps {
   readonly resident?: (factoryId: FactoryId) => ResidentEpisode | undefined;
   /** The alarm observer the residents use; shared restart recovery reports a survivor through it. */
   readonly onAlarm?: (reason: string) => void;
+  /**
+   * Resolves the trusted factory context before any claim. A refusal is pre-admission: no claim,
+   * transition, Archive row, child launch, or prompt follows.
+   */
+  readonly contextFor?: (factoryId: FactoryId) => Result<FactoryRuntimeContext>;
   /** How long a wake defers behind an open resident episode; defaults to the measured seed. */
   readonly deferralBoundMs?: number;
   /** Timer seams; production leaves both unset and uses `setTimeout`/`clearTimeout`. */
@@ -174,6 +181,8 @@ interface QueuedWake {
   readonly claim: WakeClaim;
   /** The opening event's sequence: the replay cutoff for this episode's input. */
   readonly openingSequence: number;
+  /** Resolved before the claim; the child receives exactly this tenancy. */
+  readonly context?: FactoryRuntimeContext;
   readonly settle: (result: WakeResult) => void;
   readonly reject: (cause: unknown) => void;
 }
@@ -184,7 +193,7 @@ interface DeferredWake extends QueuedWake {
 }
 
 export function createForemanEpisodeService(deps: ForemanEpisodeDeps): ForemanEpisodeService {
-  const { db, runner, headlessArgs, now = Date.now, emit, resident, onAlarm } = deps;
+  const { db, runner, headlessArgs, now = Date.now, emit, resident, onAlarm, contextFor } = deps;
   const lease = deps.lease ?? createChildLease();
   const deferralBoundMs = deps.deferralBoundMs ?? EPISODE_BOUNDS.deferralBoundMs;
   const setTimer =
@@ -272,7 +281,7 @@ export function createForemanEpisodeService(deps: ForemanEpisodeDeps): ForemanEp
       occurredAt: at,
       text: OUTCOME_REFUSED,
     });
-    if (reason === "unmeasurable" || reason === "over-bound") {
+    if (reason === "unmeasurable" || reason === "over-bound" || reason === "carrier-unavailable") {
       publish({ factoryId, cellId, status: "refused", reason });
       return { status: "refused", reason };
     }
@@ -328,7 +337,12 @@ export function createForemanEpisodeService(deps: ForemanEpisodeDeps): ForemanEp
     let outcome: RunOutcome;
     try {
       outcome = await runner.run(
-        { args: headlessArgs, stdin: measure.firstInput, deadlineMs: EPISODE_DEADLINE_MS },
+        {
+          args: headlessArgs,
+          stdin: measure.firstInput,
+          deadlineMs: EPISODE_DEADLINE_MS,
+          ...(item.context === undefined ? {} : { factoryContext: item.context }),
+        },
         controller.signal,
       );
     } catch (cause) {
@@ -497,6 +511,13 @@ export function createForemanEpisodeService(deps: ForemanEpisodeDeps): ForemanEp
         publish({ factoryId: input.factoryId, cellId: input.cellId, status: "unsuccessful", reason: "hub-stopping" });
         return Promise.resolve({ status: "unsuccessful", reason: "hub-stopping" });
       }
+      // Trusted tenancy is resolved before the claim: a refusal spends no claim, writes no row and
+      // starts no child or prompt.
+      const resolved = contextFor?.(input.factoryId);
+      if (resolved !== undefined && !resolved.ok) {
+        publish({ factoryId: input.factoryId, cellId: input.cellId, status: "refused", reason: "carrier-unavailable" });
+        return Promise.resolve({ status: "refused", reason: "carrier-unavailable" });
+      }
       const wakeId = `cell.ready:${input.cellId}`;
       const claimed = claimWake(db, {
         factoryId: input.factoryId,
@@ -525,7 +546,14 @@ export function createForemanEpisodeService(deps: ForemanEpisodeDeps): ForemanEp
         text: EVENT_TEXT,
       });
       return new Promise<WakeResult>((settle, reject) => {
-        const item: QueuedWake = { input, claim: claimed.claim, openingSequence: opening.sequence, settle, reject };
+        const item: QueuedWake = {
+          input,
+          claim: claimed.claim,
+          openingSequence: opening.sequence,
+          ...(resolved === undefined ? {} : { context: resolved.value }),
+          settle,
+          reject,
+        };
         // An open resident owns the one child slot. So does a factory with older deferred wakes
         // still waiting for a human admission to settle: without an open episode in the gap after
         // its reclaim, a later wake would drain ahead of them and reverse the claim order.

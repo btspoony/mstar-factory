@@ -9,17 +9,32 @@ import {
   realpathSync,
   rmSync,
   statSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { createServer, type Server } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { appendArchiveEntry, factoryId, openLeaseDb, type LeaseDb } from "@mstar-factory/node";
+import {
+  appendArchiveEntry,
+  cellId,
+  factoryId,
+  openFactoryNotepad,
+  openLeaseDb,
+  resolveFactoryRuntimeContext,
+  type LeaseDb,
+} from "@mstar-factory/node";
 import type { GuardReport } from "./dsh/guard.js";
 import { openManagedHome, resolveManagedHome, type ManagedHome } from "./dsh/managed-home.js";
+import { createRunner } from "./dsh/runner.js";
 import { openHome } from "./dsh/snapshot.js";
-import { EVENT_TEXT, OUTCOME_SEALED, type ForemanEpisodeService } from "./foreman-episode.js";
+import {
+  createForemanEpisodeService,
+  EVENT_TEXT,
+  OUTCOME_SEALED,
+  type ForemanEpisodeService,
+} from "./foreman-episode.js";
 import { startServer, type ServerHandle } from "./server.js";
 import { createSigninService, type SigninRuntime, type SigninService } from "./signin.js";
 import {
@@ -27,6 +42,7 @@ import {
   serveMain,
   startListener,
   stop,
+  stopFactoryEpisodes,
   type ListenerSeams,
   type RunningHub,
   type ServeOptions,
@@ -1529,8 +1545,9 @@ describe("hub episode wiring", () => {
 
   it("builds the resident turn surface over the managed runtime", async () => {
     const handedOver = await managedRuntime();
+    const state = stateDir();
     const hub = await startListener(
-      { dir: stateDir() },
+      { dir: state },
       0,
       trackingSeams({ runtime: handedOver, createSignin: () => stubSignin() }),
     );
@@ -1559,6 +1576,39 @@ describe("hub episode wiring", () => {
         () => expect(hub.episodes?.conversationState?.(factory)).toEqual({ inFlight: false, humanSequence: 1 }),
         { timeout: 5_000 },
       );
+      // Production composition opened the factory's own notepad through the trusted resolver.
+      expect(existsSync(join(state, "factories", factory, "notepad.sqlite"))).toBe(true);
+    } finally {
+      await stop(hub.server, hub.db);
+    }
+  });
+
+  it("refuses a resident turn before the claim when the factory context is unsafe", async () => {
+    const handedOver = await managedRuntime();
+    const state = stateDir();
+    // A symlinked `factories` parent is a root-safety refusal the resolver reports, so the
+    // resident path must refuse before the turn claim instead of launching a child.
+    symlinkSync(stateDir(), join(state, "factories"));
+    const hub = await startListener(
+      { dir: state },
+      0,
+      trackingSeams({ runtime: handedOver, createSignin: () => stubSignin() }),
+    );
+    try {
+      const factory = factoryId("factory-1");
+      const result = await hub.episodes!.turn!({ factoryId: factory, turnId: "turn-1", text: "hello" });
+
+      expect(result).toEqual({ status: "refused", reason: "sdk-unavailable" });
+      const count = (table: string): number => {
+        // node:sqlite returns an untyped row; the aggregate alias is fixed by this query.
+        const row = hub.db.connection
+          .prepare(`SELECT COUNT(*) AS count FROM ${table} WHERE factory_id = ?`)
+          .get(factory) as unknown as { readonly count: number };
+        return row.count;
+      };
+      expect(count("foreman_turn_claims")).toBe(0);
+      expect(count("foreman_archive")).toBe(0);
+      expect(count("foreman_episode_transitions")).toBe(0);
     } finally {
       await stop(hub.server, hub.db);
     }
@@ -1670,4 +1720,97 @@ describe("hub episode wiring", () => {
 
     expect(order).toEqual(["episodes.stop", "db.close"]);
   });
+});
+
+describe("factory teardown order", () => {
+  it("awaits child reclamation before closing notepad owners and the home", async () => {
+    const order: string[] = [];
+
+    await stopFactoryEpisodes(
+      {
+        stop: async () => {
+          order.push("children");
+        },
+      },
+      [{ close: () => order.push("notepad") }],
+      { close: () => order.push("home") },
+    );
+
+    expect(order).toEqual(["children", "notepad", "home"]);
+  });
+
+  it("still releases notepad owners and the home when child reclamation fails", async () => {
+    const order: string[] = [];
+
+    await expect(
+      stopFactoryEpisodes(
+        { stop: () => Promise.reject(new Error("CHILD_STUCK")) },
+        [{ close: () => order.push("notepad") }],
+        { close: () => order.push("home") },
+      ),
+    ).rejects.toThrow("CHILD_STUCK");
+
+    expect(order).toEqual(["notepad", "home"]);
+  });
+
+  it("closes the notepad owner only after the real child has left the process table", async () => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "mstar-teardown-")));
+    dirs.push(root);
+    const state = join(root, "state");
+    mkdirSync(state);
+    const resolved = resolveManagedHome(join(root, "home"), state);
+    if (!resolved.ok) throw new Error(resolved.message);
+    const home = openManagedHome(resolved);
+    const pidFile = join(root, "child.pid");
+    const executable = join(home.identity.path, "bin", "slow.mjs");
+    mkdirSync(dirname(executable), { recursive: true });
+    writeFileSync(
+      executable,
+      `import { writeFileSync } from "node:fs";\nwriteFileSync(process.argv[3], String(process.pid));\nsetInterval(() => {}, 1_000);`,
+    );
+
+    const db = openLeaseDb(state);
+    opened.push(db);
+    const factory = factoryId("factory-1");
+    const context = resolveFactoryRuntimeContext({ stateDir: state, factoryId: factory });
+    if (!context.ok) throw new Error(context.error.message);
+    const notepad = openFactoryNotepad(context.value);
+    const episodes = createForemanEpisodeService({
+      db,
+      runner: createRunner({ home, executable }),
+      headlessArgs: ["--pid-file", pidFile],
+    });
+
+    const wake = episodes.wake({ factoryId: factory, cellId: cellId("cell-1"), event: "cell.ready" });
+    await vi.waitFor(() => expect(existsSync(pidFile)).toBe(true), { timeout: 10_000 });
+    const pid = Number(readFileSync(pidFile, "utf8").trim());
+    expect(Number.isInteger(pid) && pid > 0).toBe(true);
+    // The child is genuinely running when the teardown starts, so the close-time check is meaningful.
+    expect(() => process.kill(pid, 0)).not.toThrow();
+
+    let aliveAtOwnerClose: boolean | undefined;
+    await stopFactoryEpisodes(
+      episodes,
+      [
+        {
+          close: () => {
+            // The fixed production order is children first: a live pid here would be the defect.
+            try {
+              process.kill(pid, 0);
+              aliveAtOwnerClose = true;
+            } catch {
+              aliveAtOwnerClose = false;
+            }
+            notepad.close();
+          },
+        },
+      ],
+      { close: () => home.close() },
+    );
+    await wake.catch(() => undefined);
+
+    expect(aliveAtOwnerClose).toBe(false);
+    expect(notepad.closed).toBe(true);
+    expect(existsSync(join(context.value.factoryDir, "notepad.sqlite"))).toBe(true);
+  }, 20_000);
 });

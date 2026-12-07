@@ -1,7 +1,17 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { openLeaseDb, type FactoryId, type LeaseDb } from "@mstar-factory/node";
+import {
+  err,
+  openFactoryNotepad,
+  openLeaseDb,
+  resolveFactoryRuntimeContext,
+  type FactoryId,
+  type FactoryNotepadOwner,
+  type FactoryRuntimeContext,
+  type LeaseDb,
+  type Result,
+} from "@mstar-factory/node";
 import { createBus, type Bus } from "./bus.ts";
 import { oneLine, violationLine } from "./dsh/cli.ts";
 import { checkContract, contractsFor } from "./dsh/contract.ts";
@@ -207,7 +217,11 @@ export interface ListenerSeams {
   /** Test seam for the service `runtime` builds; production is `createSigninService`. */
   readonly createSignin?: (runtime: SigninRuntime) => SigninService;
   /** Test seam for the service `runtime` builds; production is `productionEpisodes`. */
-  readonly createEpisodes?: (runtime: SigninRuntime, db: LeaseDb) => ForemanEpisodeService | undefined;
+  readonly createEpisodes?: (
+    runtime: SigninRuntime,
+    db: LeaseDb,
+    stateDir: string,
+  ) => ForemanEpisodeService | undefined;
 }
 
 /** Production service: the platform opener and the summary bus event, built from the runtime. */
@@ -220,6 +234,26 @@ function productionSignin(runtime: SigninRuntime, bus: Bus): SigninService {
 }
 
 /**
+ * The fixed production teardown order: admissions and children stop before the factory notepad
+ * owners close, and the managed home closes last. A failed child stop still releases both.
+ */
+export async function stopFactoryEpisodes(
+  service: Pick<ForemanEpisodeService, "stop">,
+  notepads: readonly Pick<FactoryNotepadOwner, "close">[],
+  home: Pick<ManagedHome, "close">,
+): Promise<void> {
+  try {
+    await service.stop();
+  } finally {
+    try {
+      for (const owner of notepads) owner.close();
+    } finally {
+      home.close();
+    }
+  }
+}
+
+/**
  * Production service: one runner inside the managed home the runtime was handed over with. The
  * runtime carries the approved identity and never a `ManagedHome`, so the home is re-opened from it:
  * `openManagedHome` proves the same device/inode through the held descriptor and requires the Hub's
@@ -228,7 +262,11 @@ function productionSignin(runtime: SigninRuntime, bus: Bus): SigninService {
  * degrading it to an episode-less Hub. The descriptor behind a built service is released by its
  * `stop()`, so it lives exactly as long as the service.
  */
-function productionEpisodes(runtime: SigninRuntime, db: LeaseDb): ForemanEpisodeService | undefined {
+function productionEpisodes(
+  runtime: SigninRuntime,
+  db: LeaseDb,
+  stateDir: string,
+): ForemanEpisodeService | undefined {
   const headlessPatch = PROFILE_PATCHES.headless;
   // A null patch names no overlay: the start behaves as when no runtime is handed over, and `null`
   // never reaches argv.
@@ -245,6 +283,23 @@ function productionEpisodes(runtime: SigninRuntime, db: LeaseDb): ForemanEpisode
   const lease = createChildLease();
   const generation = loadGeneration();
   const sdkPatch = PROFILE_PATCHES.sdk;
+  // Trusted tenancy: the resolver is the only factory-root authority, and its notepad owner is
+  // opened once per factory before any claim. A resolution failure is a pre-admission refusal.
+  const contexts = new Map<FactoryId, FactoryRuntimeContext>();
+  const notepads: FactoryNotepadOwner[] = [];
+  const contextFor = (factoryId: FactoryId): Result<FactoryRuntimeContext> => {
+    const cached = contexts.get(factoryId);
+    if (cached !== undefined) return { ok: true, value: cached };
+    const resolved = resolveFactoryRuntimeContext({ stateDir, factoryId });
+    if (!resolved.ok) return resolved;
+    try {
+      notepads.push(openFactoryNotepad(resolved.value));
+    } catch (cause) {
+      return err("FACTORY_NOTEPAD_UNAVAILABLE", `The factory notepad could not be opened: ${reason(cause)}`);
+    }
+    contexts.set(factoryId, resolved.value);
+    return resolved;
+  };
   // One resident target per factory: its restart accounting runs at construction, before its first turn.
   const residents = new Map<FactoryId, ResidentEpisode>();
   const resident = (factoryId: FactoryId): ResidentEpisode => {
@@ -254,20 +309,24 @@ function productionEpisodes(runtime: SigninRuntime, db: LeaseDb): ForemanEpisode
       db,
       factoryId,
       lease,
-      open: (signal, onLaunched) =>
-        sdkPatch === null
-          ? Promise.resolve({ ok: false, code: "LAUNCH_FAILED", reclaim: { pgid: null, treeState: null } })
-          : openSdkSession(
-              { home, executable: runtime.executable, patch: sdkPatch },
-              {
-                initializeTimeoutMs: EPISODE_BOUNDS.initializeTimeoutMs,
-                promptTimeoutMs: EPISODE_BOUNDS.turnDeadlineMs,
-                processLifetimeMs: EPISODE_BOUNDS.processLifetimeMs,
-                signal,
-                onLaunched,
-              },
-            ),
-      assert: () => checkContract(contractsFor(generation).sdk, generation.snapshots.sdk).length === 0,
+      open: (signal, onLaunched) => {
+        const context = contextFor(factoryId);
+        if (!context.ok || sdkPatch === null) {
+          return Promise.resolve({ ok: false, code: "LAUNCH_FAILED", reclaim: { pgid: null, treeState: null } });
+        }
+        return openSdkSession(
+          { home, executable: runtime.executable, patch: sdkPatch, context: context.value },
+          {
+            initializeTimeoutMs: EPISODE_BOUNDS.initializeTimeoutMs,
+            promptTimeoutMs: EPISODE_BOUNDS.turnDeadlineMs,
+            processLifetimeMs: EPISODE_BOUNDS.processLifetimeMs,
+            signal,
+            onLaunched,
+          },
+        );
+      },
+      // The tenancy check rides the existing pre-episode assertion: it runs before the first claim.
+      assert: () => contextFor(factoryId).ok && checkContract(contractsFor(generation).sdk, generation.snapshots.sdk).length === 0,
       onAlarm: residentAlarm,
     });
     residents.set(factoryId, target);
@@ -280,18 +339,15 @@ function productionEpisodes(runtime: SigninRuntime, db: LeaseDb): ForemanEpisode
     lease,
     resident,
     onAlarm: residentAlarm,
+    contextFor,
   });
   return {
     wake: (input) => service.wake(input),
     turn: (input) => service.turn!(input),
     conversationState: (factoryId) => service.conversationState!(factoryId),
     stop: async () => {
-      try {
-        await service.stop();
-      } finally {
-        // One home, one close: the residents and the headless runner share it.
-        home.close();
-      }
+      // Admissions and children stop first; the owners and the home are released after them.
+      await stopFactoryEpisodes(service, notepads.splice(0), home);
     },
   };
 }
@@ -341,7 +397,7 @@ export async function startListener(
     episodes =
       seams?.runtime === undefined
         ? undefined
-        : (seams.createEpisodes ?? productionEpisodes)(seams.runtime, db);
+        : (seams.createEpisodes ?? productionEpisodes)(seams.runtime, db, state.dir);
   } catch (cause) {
     db.close();
     // A built service pins its home descriptor; the refusal is why the caller never sees it.

@@ -2,6 +2,7 @@
  * The production supervised run: one dsh child per request, launched only from inside the bound
  * managed home with the guard's allowlisted environment and the P11 process-tree supervision.
  */
+import { factoryContextEnv, type FactoryRuntimeContext } from "@mstar-factory/node";
 import { guardedEnv } from "./guard.ts";
 import type { ManagedHome } from "./managed-home.ts";
 import { collectTree, launchTree, OUTPUT_LIMIT_BYTES, type TreeChild } from "./process.ts";
@@ -26,6 +27,8 @@ export interface RunRequest {
   readonly stderrLimitBytes?: number;
   /** Explicit extra keys, merged over `guardedEnv`. */
   readonly env?: Readonly<Record<string, string>>;
+  /** Trusted factory tenancy, applied last so no `env` key can replace it. */
+  readonly factoryContext?: FactoryRuntimeContext;
 }
 
 export type RunnerCode =
@@ -109,7 +112,11 @@ export function createRunner(target: RunnerTarget): DshRunner {
       let child: TreeChild;
       try {
         child = launchTree(node, [target.executable, ...request.args], {
-          env: { ...guardedEnv(home.identity.path), ...request.env },
+          env: {
+            ...guardedEnv(home.identity.path),
+            ...request.env,
+            ...(request.factoryContext === undefined ? {} : factoryContextEnv(request.factoryContext)),
+          },
           deadlineMs: request.deadlineMs,
           stdin: request.stdin !== undefined,
           ...(cancel === undefined ? {} : { signal: cancel }),
