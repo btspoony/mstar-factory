@@ -3003,23 +3003,62 @@ describe("hub alarm routes", () => {
     ]);
   });
 
-  it("refuses a malformed read bound, an unknown factory, and a missing carrier", async () => {
+  it("refuses a malformed read bound and cursor, an unknown factory, and a missing carrier", async () => {
+    let reads = 0;
     const { base } = await startHub(0, undefined, {
-      alarms: { list: () => ok({ alarms: [], next: null }), acknowledge: unreachable },
+      alarms: {
+        list: () => {
+          reads += 1;
+          return ok({ alarms: [], next: null });
+        },
+        acknowledge: unreachable,
+      },
     });
     const factory = await createFactory(base);
 
-    for (const query of ["?limit=0", "?limit=201", "?limit=abc"]) {
-      const refused = await send(base, "GET", `/factories/${factory.id}/alarms${query}`);
-      expect(refused.status).toBe(400);
+    // Only canonical decimal text names a bound; every other spelling is a 400, not a coercion.
+    const spellings = ["0", "201", "abc", "1e1", "0x10", "2.0", " 2 ", "+5", "-1", "1.5", ""];
+    for (const query of spellings) {
+      const refused = await send(
+        base,
+        "GET",
+        `/factories/${factory.id}/alarms?limit=${encodeURIComponent(query)}`,
+      );
+      expect(refused.status, String(query)).toBe(400);
       expect(anErrorBody(refused.body).code).toBe("BAD_REQUEST");
     }
 
+    // Both halves travel together, and neither may be empty.
     for (const query of ["?afterCreatedAt=2026-12-06T00:00:00.000Z", "?afterAlarmId=alarm-1", "?afterCreatedAt=&afterAlarmId="]) {
       const refused = await send(base, "GET", `/factories/${factory.id}/alarms${query}`);
       expect(refused.status).toBe(400);
       expect(anErrorBody(refused.body).code).toBe("BAD_REQUEST");
     }
+
+    // A cursor half must be the shape the page carries; a malformed one refuses before the read.
+    const readable = "2026-12-06T00:00:00.000Z";
+    const malformed = [
+      ["2026-12-06", "alarm-1"],
+      ["2026-12-06T00:00:00Z", "alarm-1"],
+      ["2026-12-06T00:00:00.000+00:00", "alarm-1"],
+      ["2026-02-30T00:00:00.000Z", "alarm-1"],
+      ["not-a-time", "alarm-1"],
+      [readable, " alarm-1"],
+      [readable, "alarm-1 "],
+      [readable, "alarm\u0000-1"],
+      [readable, "x".repeat(201)],
+    ] as const;
+    for (const [cursor, alarmId] of malformed) {
+      const refused = await send(
+        base,
+        "GET",
+        `/factories/${factory.id}/alarms?afterCreatedAt=${encodeURIComponent(cursor)}&afterAlarmId=${encodeURIComponent(alarmId)}`,
+      );
+      expect(refused.status, `${cursor} / ${alarmId}`).toBe(400);
+      expect(anErrorBody(refused.body).code).toBe("BAD_REQUEST");
+    }
+    // No malformed cursor reached the carrier.
+    expect(reads).toBe(0);
 
     const missing = await send(base, "GET", "/factories/not-a-factory/alarms");
     expect(missing.status).toBe(404);

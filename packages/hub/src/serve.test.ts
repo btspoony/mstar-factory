@@ -24,6 +24,7 @@ import {
   factoryId,
   listPendingIntents,
   MAX_ALARM_READ_LIMIT,
+  ok,
   openFactoryNotepad,
   openLeaseDb,
   recordAlarm,
@@ -45,6 +46,7 @@ import {
 import { startServer, type ServerHandle } from "./server.js";
 import { createSigninService, type SigninRuntime, type SigninService } from "./signin.js";
 import {
+  factoryAlarms,
   residentAlarm,
   serveMain,
   startListener,
@@ -53,6 +55,7 @@ import {
   type ListenerSeams,
   type RunningHub,
   type ServeOptions,
+  validatedOperatorId,
 } from "./serve.js";
 import { readToken } from "./token.js";
 
@@ -2251,4 +2254,111 @@ describe("factory teardown order", () => {
     expect(notepad.closed).toBe(true);
     expect(existsSync(join(context.value.factoryDir, "notepad.sqlite"))).toBe(true);
   }, 20_000);
+});
+
+describe("operator identity", () => {
+  it("validates the startup operator id through the one helper the routes receive", () => {
+    expect(validatedOperatorId("operator-a")).toBe("operator-a");
+    // Absent is the intentional no-operator Hub; a malformed value is refused, not coerced.
+    expect(validatedOperatorId(undefined)).toBeUndefined();
+    for (const raw of ["", "invalid id", " operator-a", "operator/one", "operator-a\n"]) {
+      expect(validatedOperatorId(raw), JSON.stringify(raw)).toBeUndefined();
+    }
+  });
+});
+
+describe("operability diagnostics", () => {
+  it("warns once at startup when MSTAR_OPERATOR_ID is present but invalid", async () => {
+    const error = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    vi.spyOn(console, "log").mockImplementation(() => undefined);
+    const cleanup = ownSignals();
+    try {
+      for (const operatorId of ["invalid id", "operator/one"]) {
+        error.mockClear();
+        const code = await serveMain({
+          assertRuntime: false,
+          env: { MSTAR_HUB_STATE_DIR: stateDir(), MSTAR_OPERATOR_ID: operatorId },
+          exit: () => undefined,
+          ...runtimeSeams([]),
+        });
+        expect(code).toBe(0);
+        const lines = error.mock.calls.map((call) => String(call[0]));
+        expect(lines.some((line) => line.includes("MSTAR_OPERATOR_ID"))).toBe(true);
+      }
+
+      error.mockClear();
+      await serveMain({
+        assertRuntime: false,
+        env: { MSTAR_HUB_STATE_DIR: stateDir() },
+        exit: () => undefined,
+        ...runtimeSeams([]),
+      });
+      // Absent stays the intentional no-operator Hub: no warning names the key.
+      expect(error.mock.calls.map((call) => String(call[0])).some((line) => line.includes("MSTAR_OPERATOR_ID"))).toBe(
+        false,
+      );
+    } finally {
+      cleanup();
+    }
+  });
+});
+
+describe("factoryAlarms", () => {
+  it("turns a throw from either core call into the controlled notepad refusal with its cause", () => {
+    const resolved = resolveFactoryRuntimeContext({ stateDir: realpathSync(stateDir()), factoryId: "factory-1" });
+    if (!resolved.ok) throw new Error(resolved.error.message);
+    const owner = openFactoryNotepad(resolved.value);
+    const db = owner.db;
+    const alarms = factoryAlarms(() => ok(db));
+    expect(alarms.list(owner.factoryId).ok).toBe(true);
+    expect(alarms.acknowledge(owner.factoryId, { alarmId: "alarm-1", operatorId: "operator-a" }).ok).toBe(false);
+
+    // The owner closes after resolution (Hub shutdown), so both calls over the held handle throw.
+    owner.close();
+    for (const [label, call] of [
+      ["list", () => alarms.list(owner.factoryId)],
+      [
+        "acknowledge",
+        () => alarms.acknowledge(owner.factoryId, { alarmId: "alarm-1", operatorId: "operator-a" }),
+      ],
+    ] as const) {
+      const refused = call();
+      expect(refused.ok, label).toBe(false);
+      if (refused.ok) throw new Error(`${label} over a closed notepad must not report a result`);
+      expect(refused.error.code, label).toBe("FACTORY_NOTEPAD_UNAVAILABLE");
+      // The core's own cause crosses; every failure does not collapse into one "closed" message.
+      expect(refused.error.message, label).toContain("database is not open");
+    }
+  });
+
+  it("turns a throw from the notepad carrier itself into the same controlled refusal", () => {
+    const alarms = factoryAlarms(() => {
+      throw new Error("owner registry unavailable");
+    });
+    for (const [label, call] of [
+      ["list", () => alarms.list(factoryId("factory-1"))],
+      ["acknowledge", () => alarms.acknowledge(factoryId("factory-1"), { alarmId: "a", operatorId: "op" })],
+    ] as const) {
+      const refused = call();
+      expect(refused.ok, label).toBe(false);
+      if (refused.ok) throw new Error(`${label} must not report a result when the carrier throws`);
+      expect(refused.error.code, label).toBe("FACTORY_NOTEPAD_UNAVAILABLE");
+      expect(refused.error.message, label).toContain("owner registry unavailable");
+    }
+  });
+
+  it("keeps a distinct message for a throw that is not a closed handle", () => {
+    const resolved = resolveFactoryRuntimeContext({ stateDir: realpathSync(stateDir()), factoryId: "factory-1" });
+    if (!resolved.ok) throw new Error(resolved.error.message);
+    const owner = openFactoryNotepad(resolved.value);
+    const alarms = factoryAlarms(() => ({ ok: true, value: owner.db }));
+
+    owner.db.connection.exec("ALTER TABLE factory_alarm_log RENAME TO factory_alarm_log_hidden");
+    const listed = alarms.list(owner.factoryId);
+    expect(listed.ok).toBe(false);
+    if (listed.ok) throw new Error("an unreadable alarm log must not report a page");
+    expect(listed.error.code).toBe("FACTORY_NOTEPAD_UNAVAILABLE");
+    expect(listed.error.message).toContain("no such table");
+    expect(listed.error.message).not.toBe("The factory notepad is closed");
+  });
 });

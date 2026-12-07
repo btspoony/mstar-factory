@@ -3,7 +3,12 @@ import { realpathSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { openFactoryNotepad } from "../workspace/factory-notepad.ts";
 import { resolveFactoryRuntimeContext } from "../workspace/factory-runtime-context.ts";
-import { escalateToHuman, escalationInput, type EscalationResult } from "../workspace/factory-tools.ts";
+import {
+  escalateToHuman,
+  escalationInput,
+  reconcilePendingEscalations,
+  type EscalationResult,
+} from "../workspace/factory-tools.ts";
 
 export type Output = (text: string) => void;
 
@@ -38,6 +43,16 @@ function usage(out: Output): number {
   return 2;
 }
 
+/** One controlled notepad refusal on stdout; the cause is the core's own message. */
+function notepadUnavailable(out: Output, message: string): number {
+  out(
+    `${JSON.stringify({
+      error: { code: "FACTORY_NOTEPAD_UNAVAILABLE", message, details: {} },
+    })}\n`,
+  );
+  return 1;
+}
+
 /**
  * `factory-tools` — one JSON object on stdout: exit 0 when the escalation is recorded or was already
  * recorded, 1 for every refusal/reconciliation/failure, 2 for a usage error (nothing is opened).
@@ -63,7 +78,10 @@ export function cli(argv: readonly string[], out: Output): number {
   if (input === null) return usage(out);
 
   // The canonical resolver is the only factory-root authority; there is no directory argument.
-  const resolved = resolveFactoryRuntimeContext({ stateDir, factoryId });
+  // Escalation requires an existing factory root, so a mistyped id refuses instead of materializing
+  // a fresh one. A root on disk is the precondition, not registry membership: the CLI reads no
+  // registry, and an unlisted root that exists still accepts the escalation.
+  const resolved = resolveFactoryRuntimeContext({ stateDir, factoryId, requireExisting: true });
   if (!resolved.ok) {
     out(`${JSON.stringify({ error: resolved.error })}\n`);
     return 1;
@@ -73,17 +91,22 @@ export function cli(argv: readonly string[], out: Output): number {
   let owner;
   try {
     owner = openFactoryNotepad(context);
-  } catch {
-    out(
-      `${JSON.stringify({
-        error: {
-          code: "FACTORY_NOTEPAD_UNAVAILABLE",
-          message: "The factory notepad could not be opened",
-          details: {},
-        },
-      })}\n`,
+  } catch (cause) {
+    // The opener's own cause crosses: an unusable file and a missing root read differently.
+    return notepadUnavailable(
+      out,
+      `The factory notepad could not be opened: ${cause instanceof Error ? cause.message : String(cause)}`,
     );
-    return 1;
+  }
+
+  // The restart-discovery precondition, not the Hub's full boundary: a failed discovery refuses here
+  // exactly as it does at Hub owner open, so this call never runs against an unread state. The
+  // discovered escalations themselves stay for the Hub's operator surface to report — the CLI has no
+  // operator read of its own, so it neither inspects nor echoes them.
+  const reconciled = reconcilePendingEscalations(owner);
+  if (!reconciled.ok) {
+    owner.close();
+    return notepadUnavailable(out, `The factory notepad could not be reconciled: ${reconciled.error.message}`);
   }
 
   let result: EscalationResult;

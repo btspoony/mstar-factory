@@ -33,6 +33,12 @@ function newStateDir(): string {
   return dir;
 }
 
+/** Creates the factory root the CLI now requires: it refuses an id whose root is not on disk. */
+function seedFactory(stateDir: string, factoryId = "factory-1"): void {
+  const resolved = resolveFactoryRuntimeContext({ stateDir, factoryId });
+  if (!resolved.ok) throw new Error(resolved.error.message);
+}
+
 function openOwner(stateDir: string, factoryId = "factory-1"): FactoryNotepadOwner {
   const resolved = resolveFactoryRuntimeContext({ stateDir, factoryId });
   if (!resolved.ok) throw new Error(resolved.error.message);
@@ -82,11 +88,15 @@ function count(owner: FactoryNotepadOwner, table: "factory_intent_log" | "factor
   return row.count;
 }
 
+/**
+ * The intent states as a multiset. Two rows written in the same millisecond share a `created_at`, so
+ * neither row order nor `ORDER BY created_at` names a stable sequence; only membership is asserted.
+ */
 function intentStates(owner: FactoryNotepadOwner): readonly string[] {
   const rows = owner.db.connection
-    .prepare("SELECT state FROM factory_intent_log ORDER BY created_at")
+    .prepare("SELECT state FROM factory_intent_log")
     .all() as unknown as { readonly state: string }[];
-  return rows.map((row) => row.state);
+  return rows.map((row) => row.state).sort();
 }
 
 function alarms(owner: FactoryNotepadOwner): readonly AlarmProjection[] {
@@ -172,6 +182,7 @@ describe("factory-tools cli", () => {
 
   it("accepts a request id that starts with -- because the core owns the value boundary", () => {
     const stateDir = newStateDir();
+    seedFactory(stateDir);
     const { code, body } = run(argvFor(stateDir, "--req-1", "ACTION_REQUIRED"));
     expect(code).toBe(0);
     expect(body.status).toBe("escalated");
@@ -189,6 +200,7 @@ describe("factory-tools cli", () => {
 
   it("escalates once, reports the duplicate, and refuses a changed reason code", () => {
     const stateDir = newStateDir();
+    seedFactory(stateDir);
     const first = run(argvFor(stateDir, "req-cli", "ACTION_REQUIRED"));
     expect(first.code).toBe(0);
     expect(first.body.status).toBe("escalated");
@@ -221,6 +233,68 @@ describe("factory-tools cli", () => {
     expect(alarms(owner)[0]?.alarmId).toBe(alarm.alarmId);
   });
 
+  it("refuses a factory id with no existing root without creating one", () => {
+    const stateDir = newStateDir();
+    const { code, body } = run(argvFor(stateDir, "req-unknown", "ACTION_REQUIRED"));
+    expect(code).toBe(1);
+    const error = body.error as { readonly code: string };
+    expect(error.code).toBe("FACTORY_ROOT_UNSAFE");
+    expect(existsSync(join(stateDir, "factories"))).toBe(false);
+    expect(body.status).toBeUndefined();
+  });
+
+  it("reconciles a crashed escalation before recording a new one", () => {
+    const stateDir = newStateDir();
+    const owner = openOwner(stateDir);
+    // The reachable crash window: a pending escalate_to_human intent with its durable alarm, uncommitted.
+    owner.db.connection.exec(
+      "CREATE TRIGGER block_commit BEFORE UPDATE ON factory_intent_log BEGIN SELECT RAISE(ABORT, 'commit blocked'); END",
+    );
+    const crashed = escalateToHuman(owner, { requestId: "req-crash", reasonCode: "BLOCKED" });
+    owner.db.connection.exec("DROP TRIGGER block_commit");
+    expect(crashed.status).toBe("reconciliation_required");
+    owner.close();
+
+    const result = run(argvFor(stateDir, "req-after-crash", "ACTION_REQUIRED"));
+    expect(result.code).toBe(0);
+    expect(result.body.status).toBe("escalated");
+
+    const reopened = openOwner(stateDir);
+    // The prior pending escalation now carries its deduplicated PENDING_TOOL_CALL marker.
+    const codes = alarms(reopened).map((alarm) => [alarm.code, alarm.state]);
+    expect(codes).toContainEqual(["PENDING_TOOL_CALL", "open"]);
+    expect(codes).toContainEqual(["HUMAN_ACTION_REQUIRED", "open"]);
+    expect(intentStates(reopened)).toEqual(["committed", "pending"]);
+  });
+
+  it("refuses and closes the owner when restart reconciliation fails", () => {
+    const stateDir = newStateDir();
+    const owner = openOwner(stateDir);
+    owner.db.connection.exec(
+      "CREATE TRIGGER block_commit BEFORE UPDATE ON factory_intent_log BEGIN SELECT RAISE(ABORT, 'commit blocked'); END",
+    );
+    escalateToHuman(owner, { requestId: "req-crash", reasonCode: "BLOCKED" });
+    owner.db.connection.exec("DROP TRIGGER block_commit");
+    // Every later alarm insert fails, so the pending escalation cannot be given its marker.
+    owner.db.connection.exec(
+      "CREATE TRIGGER block_marker BEFORE INSERT ON factory_alarm_log BEGIN SELECT RAISE(ABORT, 'marker blocked'); END",
+    );
+    owner.close();
+
+    const result = run(argvFor(stateDir, "req-blocked", "ACTION_REQUIRED"));
+    expect(result.code).toBe(1);
+    const error = result.body.error as { readonly code: string; readonly message: string };
+    expect(error.code).toBe("FACTORY_NOTEPAD_UNAVAILABLE");
+    expect(error.message).toContain("could not be reconciled");
+    expect(result.body.status).toBeUndefined();
+
+    const reopened = openOwner(stateDir);
+    expect(intentStates(reopened)).toEqual(["pending"]);
+    // The refused call wrote no new intent or alarm.
+    expect(count(reopened, "factory_intent_log")).toBe(1);
+    expect(count(reopened, "factory_alarm_log")).toBe(1);
+  });
+
   it("refuses before opening a notepad when the state dir or factory id is unsafe", () => {
     const stateDir = newStateDir();
     const relative = run(argvFor("relative/state", "req-rel", "ACTION_REQUIRED"));
@@ -247,7 +321,9 @@ describe("factory-tools cli", () => {
     expect(code).toBe(1);
     const error = body.error as { readonly code: string; readonly message: string };
     expect(error.code).toBe("FACTORY_NOTEPAD_UNAVAILABLE");
-    expect(error.message).toBe("The factory notepad could not be opened");
+    // The opener's own cause crosses, so an unusable notepad is not one opaque message.
+    expect(error.message).toContain("The factory notepad could not be opened: ");
+    expect(error.message).toContain("notepad.sqlite");
   });
 });
 
@@ -255,6 +331,7 @@ describe("cli and core parity", () => {
   it("produces identical logical receipts and state transitions", () => {
     const coreStateDir = newStateDir();
     const cliStateDir = newStateDir();
+    seedFactory(cliStateDir);
     const coreOwner = openOwner(coreStateDir);
 
     const coreFirst = escalateToHuman(coreOwner, {
@@ -307,6 +384,7 @@ describe("cli and core parity", () => {
     symlinkSync(executable, command);
 
     const stateDir = newStateDir();
+    seedFactory(stateDir);
     const invoked = (args: readonly string[]) => execFileAsync(command, args, { encoding: "utf8" });
 
     const first = JSON.parse(
@@ -325,6 +403,7 @@ describe("cli and core parity", () => {
 
   it("runs the real binary over the same core", async () => {
     const stateDir = newStateDir();
+    seedFactory(stateDir);
     const argv = argvFor(stateDir, "req-smoke", "REVIEW_REQUIRED");
 
     const first = await execFileAsync(process.execPath, [CLI_PATH, ...argv], { encoding: "utf8" });

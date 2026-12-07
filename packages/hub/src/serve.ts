@@ -229,8 +229,9 @@ export interface ListenerSeams {
     stateDir: string,
   ) => ForemanEpisodeService | undefined;
   /**
-   * Raw `MSTAR_OPERATOR_ID` from the hub environment. Validated here, once, against the trusted
-   * operator shape; a missing or invalid value leaves acknowledgement unavailable.
+   * Raw `MSTAR_OPERATOR_ID`. Every consumer validates it through `validatedOperatorId`, the same
+   * helper `serveMain` warns through, so the value the routes audit with is the one that was checked;
+   * a missing or invalid value leaves acknowledgement unavailable.
    */
   readonly operatorId?: string;
 }
@@ -265,6 +266,35 @@ export async function stopFactoryEpisodes(
 }
 
 /**
+ * The one validation of a raw `MSTAR_OPERATOR_ID`. The value it returns is exactly the value the
+ * acknowledgement route audits with: absent is the intentional no-operator Hub, and a present value
+ * that fails the trusted shape also yields `undefined` — `serveMain` names that case in a warning.
+ */
+export function validatedOperatorId(raw: string | undefined): string | undefined {
+  return raw !== undefined && OPERATOR_ID_PATTERN.test(raw) ? raw : undefined;
+}
+
+/**
+ * One core call over a resolved notepad. Resolution and the query both sit inside the guard: the
+ * owner can close between them (Hub shutdown does exactly that), and a carrier is free to throw.
+ * A controlled `Result` error passes through untouched; a throw becomes this surface's refusal with
+ * the core's own cause — a closed handle and an unreadable log must not share one fixed message.
+ */
+function withNotepad<T>(
+  databaseFor: (factoryId: FactoryId) => Result<FactoryNotepadDb>,
+  factoryId: FactoryId,
+  run: (db: FactoryNotepadDb) => Result<T>,
+): Result<T> {
+  try {
+    const db = databaseFor(factoryId);
+    if (!db.ok) return db;
+    return run(db.value);
+  } catch (cause) {
+    return err("FACTORY_NOTEPAD_UNAVAILABLE", `The factory notepad is unavailable: ${reason(cause)}`);
+  }
+}
+
+/**
  * The operator alarm surface over one factory's own notepad. A failed resolution or a closed owner
  * is a controlled refusal, so a route can never fall back to another factory's file.
  */
@@ -272,16 +302,12 @@ export function factoryAlarms(
   databaseFor: (factoryId: FactoryId) => Result<FactoryNotepadDb>,
 ): AlarmAccess {
   return {
-    list: (factoryId, options) => {
-      const db = databaseFor(factoryId);
-      if (!db.ok) return db;
-      return ok(listAlarms(db.value, factoryId, options));
-    },
-    acknowledge: (factoryId, input) => {
-      const db = databaseFor(factoryId);
-      if (!db.ok) return db;
-      return acknowledgeAlarm(db.value, { factoryId, alarmId: input.alarmId, operatorId: input.operatorId });
-    },
+    list: (factoryId, options) =>
+      withNotepad(databaseFor, factoryId, (db) => ok(listAlarms(db, factoryId, options))),
+    acknowledge: (factoryId, input) =>
+      withNotepad(databaseFor, factoryId, (db) =>
+        acknowledgeAlarm(db, { factoryId, alarmId: input.alarmId, operatorId: input.operatorId }),
+      ),
   };
 }
 
@@ -464,10 +490,7 @@ export async function startListener(
 
   const bus = createBus();
   // The operator audit identity is startup configuration, never a request value or a dsh env key.
-  const operatorId =
-    seams?.operatorId !== undefined && OPERATOR_ID_PATTERN.test(seams.operatorId)
-      ? seams.operatorId
-      : undefined;
+  const operatorId = validatedOperatorId(seams?.operatorId);
   // Built before the listener so the routes receive it; construction spawns nothing. A refusal
   // here leaves no listener, no token and no handle behind.
   let signin: SigninService | undefined;
@@ -774,12 +797,20 @@ export async function serveMain(options: ServeOptions): Promise<number> {
   }
 
   // 6–8: the listener publishes its token only after the bind; `startListener` prints the ready line.
+  // An absent operator id is the intentional no-operator Hub; a present-but-invalid one is a typo
+  // that would otherwise only surface as a permanent 503 on the acknowledgement route.
+  const operatorId = validatedOperatorId(env.MSTAR_OPERATOR_ID);
+  if (env.MSTAR_OPERATOR_ID !== undefined && operatorId === undefined) {
+    console.error(
+      "hub: MSTAR_OPERATOR_ID is not a valid operator id, so acknowledgement will be unavailable",
+    );
+  }
   let hub: RunningHub;
   try {
     hub = await (options.start ?? startListener)(state, port, {
       signal: startup.signal,
       ...(runtime === undefined ? {} : { runtime }),
-      ...(env.MSTAR_OPERATOR_ID === undefined ? {} : { operatorId: env.MSTAR_OPERATOR_ID }),
+      ...(operatorId === undefined ? {} : { operatorId }),
     });
   } catch (cause) {
     // A cancelled bind closed its own lease DB, listener and unpublished token before refusing.
