@@ -12,7 +12,7 @@ Caller-selectable reason codes are `ACTION_REQUIRED`, `CLARIFICATION_REQUIRED`, 
 
 Acknowledgement is operator-only. The Hub reads `MSTAR_OPERATOR_ID` at startup, validates it against `^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$`, and refuses acknowledgement when the identity is missing or invalid. Request-body actors and fallback identities are refused. The first actor and time are preserved, and acknowledgement never resolves an intent, unblocks sleep, or replays an action.
 
-`escalate_to_human` returns one logical `escalated | duplicate | refused | reconciliation_required | failed` envelope through MCP and CLI. MCP uses a model-safe alarm projection that omits the private `acknowledgedBy` actor; CLI and authenticated operator reads retain the full audit projection. Status, ids, alarm state, and fixed copy remain identical.
+`escalate_to_human` returns one logical `escalated | duplicate | refused | reconciliation_required | failed` envelope through MCP and CLI. MCP uses a model-safe alarm projection that sets the private `acknowledgedBy` actor to `null`; CLI and authenticated operator reads retain the full audit projection. Status, ids, alarm state, and fixed copy remain identical.
 
 A pre-provider carrier failure returns `carrier-unavailable` with `actionTaken: false`, `providerRequested: false`, and the fixed no-request copy. The outcome claims one `CARRIER_UNAVAILABLE` alarm only when persistence is confirmed. If persistence cannot be confirmed, `alarm` is `null` and the fixed fallback states that the operator alarm could not be durably recorded. First-prompt pre-write refusal uses this path; cancellation and post-provider loss remain distinct and never reuse the no-request copy.
 

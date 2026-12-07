@@ -12,9 +12,9 @@ The notepad has one owner per process and factory. Open, contention, migration, 
 
 The MCP server exposes exactly `escalate_to_human` with the closed `{requestId, reasonCode}` schema and five caller-selectable values. It uses protocol `2025-11-25`. The Hub writes `<readyDir>/attempt.json`; the server writes `mcp-ready.json` after `tools/list` as server-health evidence.
 
-Each Foreman profile mounts one static factory-owned supervision plugin row named `./factory-carrier-plugin.ts`. The plugin uses the pinned public `McpClientHost` API, executes no tool semantics, and writes `dsh-ready.json` only after the exact public tool definition is registered. It writes monotonic `dsh-closed.json` on startup failure, connection loss, or disposal. The base `mcp-resources` row is disabled, SDK `mcp-manager` remains disabled, and `startupWaitMs` is `0`.
+Each Foreman profile mounts one static factory-owned supervision plugin row named `./factory-carrier-plugin.ts`. The plugin uses the pinned public `McpClientHost` API, executes no tool semantics, and writes `dsh-ready.json` only after the exact public tool definition is registered. It writes monotonic `dsh-closed.json` on startup failure or connection loss, and on disposal only after the generation opened; pre-readiness disposal writes no closed receipt. The base `mcp-resources` row is disabled, SDK `mcp-manager` remains disabled, and `startupWaitMs` is `0`.
 
-The plugin installs an `agent/pre-step` listener before its first await. The listener rejects until registration is proved and after closure. Unexpected connection loss requests bounded dsh exit; normal disposal closes the generation without requesting exit.
+The plugin installs an `agent/pre-step` listener before its first await. The listener rejects until registration is proved and after closure. Unexpected connection loss requests bounded dsh exit; normal disposal of an opened generation closes it without requesting exit, while pre-readiness disposal writes no closed receipt.
 
 No SDK prompt or headless task input is written until both ready proofs match exactly, no closed proof exists, and SDK `initialize` succeeds. Terminal state, cancellation, child stop, closed state, and the deadline are resampled after the final proof read and immediately before hand-off.
 
