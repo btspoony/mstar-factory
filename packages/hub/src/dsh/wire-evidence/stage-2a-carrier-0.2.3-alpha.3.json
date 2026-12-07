@@ -422,15 +422,16 @@
     "operatorProjection": "the authenticated timeline exposes the closed carrierOutcome with the correlated alarm, or explicit null for the no-alarm copy; an alarm-claiming outcome whose lookup fails or is unavailable returns 503 TIMELINE_UNAVAILABLE (carrier-outcome-unavailable) instead of fabricating absence",
     "modelBoundary": "carrierOutcome is an operator API field; it is not a model capability and no desktop alarm UI is added",
     "firstPrompt": {
-      "freshSession": "a first resident prompt refused before any session/prompt frame records the shared carrier-unavailable outcome, providerRequested: false, fixed copy, and the deduplicated attempt-keyed alarm",
-      "reusedSession": "a session that already prompted records only the deduplicated alarm and keeps the aborted-turn copy; providerRequested: false is never emitted after a provider admission",
+      "freshSession": "a first resident prompt refused before any session/prompt frame records the shared carrier-unavailable outcome and providerRequested: false; when the alarm write is confirmed it records the deduplicated attempt-keyed CARRIER_UNAVAILABLE alarm, otherwise carrierOutcome.alarm is null and the fixed fallback states the alarm could not be durably recorded.",
+      "reusedSession": "a session that already prompted records only the deduplicated alarm when confirmed (same alarm:null fallback otherwise) and keeps the aborted-turn copy; providerRequested: false is never emitted after a provider admission.",
       "cancellation": "an already-aborted operator signal outranks the carrier refusal: CANCELLED, no pre-write marker, no carrier outcome or alarm",
       "tests": [
         "packages/hub/src/foreman-resident.test.ts::records the shared outcome and durable alarm for a first prompt refused before its frame",
         "packages/hub/src/foreman-resident.test.ts::keeps the aborted copy and one alarm when a reused session refuses before its frame",
         "packages/hub/src/foreman-resident.test.ts::keeps a cancelled prompt out of the carrier outcome while the carrier is dead",
         "packages/hub/src/dsh/sdk-runner.test.ts::keeps an already-aborted prompt a cancellation when the carrier is also dead"
-      ]
+      ],
+      "persistenceQualification": "the one-alarm claim in both first-prompt paths applies only when the alarm write is confirmed; an unconfirmed write yields carrierOutcome.alarm: null with the fixed 'could not be durably recorded' copy"
     },
     "thrownLookup": "a thrown production alarm lookup maps to controlled 503 TIMELINE_UNAVAILABLE (carrier-outcome-unavailable), not a 500 or a fabricated null"
   },
@@ -538,7 +539,7 @@
   "invariants": [
     {
       "id": "immutable-launch-materialization",
-      "contract": "admission and launch share one validated composition materialized in the attempt directory; SDK provider/model comes from that composition; a post-claim materialization failure takes the carrier outcome with no child",
+      "contract": "admission and launch share one validated composition materialized in the attempt directory; SDK provider/model comes from that composition; a post-claim materialization failure takes the carrier outcome with no child, with one deduplicated attempt-keyed alarm on confirmed persistence or carrierOutcome.alarm: null otherwise",
       "tests": [
         "packages/hub/src/foreman-episode.test.ts::launches the overlay admission read, not the replacement written while the lease is held",
         "packages/hub/src/foreman-episode.test.ts::routes a materialization failure through the post-claim carrier outcome without a child",
@@ -576,7 +577,7 @@
     },
     {
       "id": "first-prompt-prewrite-outcome",
-      "contract": "a first prompt refused before its frame records the shared outcome/alarm on a fresh session, only the deduplicated alarm plus aborted copy on a reused session, and stays CANCELLED when the operator signal is already aborted",
+      "contract": "a first prompt refused before its frame records the shared outcome on a fresh session and, on confirmed persistence, one deduplicated attempt-keyed alarm (carrierOutcome.alarm: null otherwise); a reused session records only the deduplicated alarm plus the aborted copy; an already-aborted operator signal stays CANCELLED with no carrier outcome or alarm",
       "tests": [
         "packages/hub/src/foreman-resident.test.ts::records the shared outcome and durable alarm for a first prompt refused before its frame",
         "packages/hub/src/foreman-resident.test.ts::keeps the aborted copy and one alarm when a reused session refuses before its frame",
@@ -817,7 +818,7 @@
     "flow": "validateOverlay reads and validates the live overlay once and returns its exact bytes, plugin, and resolved model; materializeOverlay writes the bytes to <readyDir>/overlay.yml and symlinks basename(pluginEntry) beside it; overlayArgs replaces the --patch argument with that path",
     "binding": "headless carries the validated composition on the queued wake and materializes after the shared lease; the resident captures it in assert before the claim and materializes in open; both launch the materialized path, never the mutable live profile path",
     "sdkModel": "the provider/model passed to initialize comes from defaultModelOf(launchComposition(snapshot, rows)) over the same validated composition, not a later re-read",
-    "failure": "a post-claim write or plugin-link failure routes through carrierUnavailable/abortCarrier: one deduplicated CARRIER_UNAVAILABLE alarm keyed by the attempt, the fixed product copy, sealed/reclaimed transitions, and no child launch",
+    "failure": "a post-claim write or plugin-link failure routes through carrierUnavailable/abortCarrier with no child launch: when the alarm write is confirmed it records one deduplicated attempt-keyed CARRIER_UNAVAILABLE alarm and the fixed product copy; when persistence cannot be confirmed, carrierOutcome.alarm is null and the fixed fallback states the alarm could not be durably recorded. sealed/reclaimed transitions remain.",
     "retention": "the attempt ready directory owns overlay.yml and the plugin link; retention/cleanup remains I-000273",
     "tests": [
       "packages/hub/src/foreman-episode.test.ts::launches the overlay admission read, not the replacement written while the lease is held",
