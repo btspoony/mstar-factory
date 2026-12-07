@@ -174,7 +174,11 @@ function exactKeys(value: unknown, allowed: readonly string[]): boolean {
   return keys.length === allowed.length && keys.every((key) => allowed.includes(key));
 }
 
-/** The one closed opaque-id rule: adapters that re-certify an id the core emitted reuse this. */
+/**
+ * The closed opaque-id rule for the alarm and intent ids this log writes, and for an alarm cursor a
+ * reader re-certifies: 1–200 characters with no surrounding whitespace and no control characters.
+ * The Hub's alarm route reuses it for `afterAlarmId`.
+ */
 export function isOpaqueId(value: unknown): value is string {
   return (
     typeof value === "string" &&
