@@ -158,4 +158,4 @@ const projection = replayProjection(db, {
 | --- | --- | --- | --- | --- |
 | 2026-12-05T03:54:27Z | writing-specialist | opencode-go/deepseek-v4.1-flash | iter-6 / 18-foreman-archive-identity | initial capture of the append-only trigger set, the same-key insert guard and the claim-time Identity freeze (observed attribution time; the exact edit time was not observed) |
 | 2026-12-05T06:05:00Z | writing-specialist | opencode-go/deepseek-v4.1-flash | iter-6 / 19-foreman-headless-episode | replay is now bounded on both ends: `throughSequence` is required and returns only `archive_after < sequence <= throughSequence` (observed attribution time; the exact edit time was not observed) |
-| 2026-12-06T20:49:10Z | project-manager | stepfun-cn/step-5 | iter-8 / 32-factory-tools-core-and-context | distinguish wake claims from durable action claims and cross-link the action-claim pattern |
+| 2026-12-07T04:49:10+08:00 | project-manager | stepfun-cn/step-5 | iter-8 / 32-factory-tools-core-and-context | distinguish wake claims from durable action claims and cross-link the action-claim pattern |

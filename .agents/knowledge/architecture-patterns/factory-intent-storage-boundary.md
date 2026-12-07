@@ -82,4 +82,4 @@ The behavioral regression records a pending intent, reopens the factory notepad,
 
 | Time (ISO-8601) | Seat | Model | Iteration | Scope |
 | --- | --- | --- | --- | --- |
-| 2026-12-06T20:49:10Z | project-manager | stepfun-cn/step-5 | iter-8 / 32-factory-tools-core-and-context | cross-link to durable action claim/fencing guidance |
+| 2026-12-07T04:49:10+08:00 | project-manager | stepfun-cn/step-5 | iter-8 / 32-factory-tools-core-and-context | cross-link to durable action claim/fencing guidance |

@@ -7,9 +7,9 @@
  * the process read a live pending claim, so the test can hold the winner back until the duplicate
  * has genuinely observed the pending row.
  */
-import { openFactoryNotepad } from "./factory-notepad.ts";
-import { resolveFactoryRuntimeContext } from "./factory-runtime-context.ts";
-import { escalateToHuman, type EscalationClock } from "./factory-tools.ts";
+import { openFactoryNotepad } from "../../src/workspace/factory-notepad.ts";
+import { resolveFactoryRuntimeContext } from "../../src/workspace/factory-runtime-context.ts";
+import { escalateToHuman, type EscalationClock } from "../../src/workspace/factory-tools.ts";
 
 const [stateDir, factoryId, requestId, reasonCode] = process.argv.slice(2);
 if (

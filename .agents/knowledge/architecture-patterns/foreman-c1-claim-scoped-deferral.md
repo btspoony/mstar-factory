@@ -97,4 +97,4 @@ if (expiredClaims.get(item.input.factoryId) === item.claim.wakeId) {
 | Time (ISO-8601) | Seat | Model | Iteration | Scope |
 | --- | --- | --- | --- | --- |
 | 2026-12-06T06:40:13+08:00 | project-manager | stepfun-cn/step-5 | iter-7 / 22-foreman-resident-episode | initial capture of claim-scoped C1 expiry lifetime and contention regression discipline |
-| 2026-12-06T20:49:10Z | project-manager | stepfun-cn/step-5 | iter-8 / 32-factory-tools-core-and-context | distinguish queue-preemption markers from durable action claims and cross-link the action-claim pattern |
+| 2026-12-07T04:49:10+08:00 | project-manager | stepfun-cn/step-5 | iter-8 / 32-factory-tools-core-and-context | distinguish queue-preemption markers from durable action claims and cross-link the action-claim pattern |

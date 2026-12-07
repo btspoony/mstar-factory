@@ -12,8 +12,8 @@ import { resolveFactoryRuntimeContext } from "./factory-runtime-context.js";
 import type { EscalationResult } from "./factory-tools.js";
 import { listPendingIntents, markIntentCommitted, recordIntent } from "./intent-log.js";
 
-const CHILD_PATH = fileURLToPath(new URL("./factory-tools.concurrency-child.ts", import.meta.url));
-const MIGRATION_CHILD_PATH = fileURLToPath(new URL("./intent-migration-child.ts", import.meta.url));
+const CHILD_PATH = fileURLToPath(new URL("../../test/fixtures/factory-tools.concurrency-child.ts", import.meta.url));
+const MIGRATION_CHILD_PATH = fileURLToPath(new URL("../../test/fixtures/intent-migration-child.ts", import.meta.url));
 
 const dirs: string[] = [];
 const owners: FactoryNotepadOwner[] = [];

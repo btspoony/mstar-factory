@@ -78,50 +78,76 @@ Local regex redaction and separate best-effort cleanup are not substitutes for t
 
 ## Examples
 
+Both blocks are schematic: every symbol is a real export of the modules named above and the
+argument shapes match those exports, but validation, error mapping, and the surrounding envelope
+construction are elided.
+
 ### Before
 
 ```ts
-// The intent is durable, but ownership is not.
-recordPendingIntent(input);
-writeActionAlarm(input);       // A resumed stale owner can still write this.
-markIntentCommitted(input);    // A different transaction can fail after the effect exists.
+// The intent is durable, but ownership is not: no write is fenced by a claim.
+recordIntent(db, { cellId: null, intentType: "tool_call", resourceRef, idempotencyKey });
+// A resumed stale owner can still write this alarm.
+recordAlarm(db, { factoryId, source: { code: "HUMAN_ACTION_REQUIRED", intentId, reasonCode } });
+// A different transaction can fail after the effect exists.
+markIntentCommitted(db, intentId, claimToken);
 
 // A duplicate sees pending and assumes the winner is gone.
-if (readIntent(input).state === "pending") {
-  writePendingMarker(input);   // A live winner can commit immediately afterward.
+if (readIntentByKey(db, idempotencyKey)?.state === "pending") {
+  // A live winner can commit immediately afterward.
+  recordRecoveryMarker(db, { factoryId, intentId, deadlineMs });
 }
 ```
 
 ### After
 
 ```ts
-// Claim and pending intent publish together.
-const claim = acquireClaimWithIntent(input, deadline);
+// Claim and pending intent publish together; the returned row carries the claim token.
+const recorded = recordIntent(db, {
+  cellId: null,
+  intentType: "tool_call",
+  resourceRef,
+  idempotencyKey,
+  deadline: { at: deadline, now: clock.now },
+});
+// Not `recorded` (a duplicate or a refused insertion) settles from the existing row.
+if (!recorded.ok || recorded.value.outcome !== "recorded") return settleDuplicate(recorded);
+const claimToken = recorded.value.claimToken;
 
-// The effect transaction verifies the same current claim.
-writeActionAlarmFenced(input, claim);
+// The alarm transaction re-checks pending state, current token, and expected resource.
+const alarm = recordAlarm(db, {
+  factoryId,
+  source: { code: "HUMAN_ACTION_REQUIRED", intentId, reasonCode },
+  claim: { intentId, claimToken, resourceRef },
+});
 
-// Final commit consumes the claim only if it is still current.
-const result = commitIntentFenced(input, claim);
+// The final commit consumes the claim only while it is still current.
+markIntentCommitted(db, intentId, claimToken);
 
-// A duplicate probes without a writer lock and resamples after the read.
-const observed = probeIntent(input);
-const now = clock.now();
-if (now >= deadline) return failed();
-if (observed.state === "committed") return duplicate(observed);
+// A duplicate probes without a writer lock and resamples the clock after the read.
+const probe = probePendingIntent(db, intentId);
+const fresh = clock.now();
+if (fresh >= deadline) return failed();
+if (!probe.ok) return unconfirmed();
+if (probe.value.intent.state === "committed") return duplicate(probe.value);
 
 // Recovery takeover and marker insertion share one deadline-checked transaction.
-recoverExpiredClaimAndMarker(input, deadline);
+withBusyTimeout(db, deadline - fresh, () =>
+  recordRecoveryMarker(db, { factoryId, intentId, deadlineMs: deadline }, clock.now),
+);
 ```
+
+`settleDuplicate`, `failed`, `unconfirmed`, and `duplicate` stand for the adapter's own result
+mapping; they are not exports.
 
 ## Evidence and Limits
 
 The implementation is exercised by real two-process interleavings, injected-clock deadline boundaries, held-writer lock tests, crash/reopen fixtures, marker-mismatch cases, and CLI/core parity tests. Process isolation and teardown discipline follow `.agents/knowledge/testing-patterns/process-e2e-isolation.md`.
 
-This pattern does not provide a production sleep route, an MCP transport, live-provider validation, or a schema migration for discarded pre-release notepads. The same-user file-replacement window in `factory-notepad.ts` and the registry filename mirror in `factory-registry.ts` remain documented shortcuts; they are not claim-lifecycle guarantees.
+This pattern does not provide a production sleep route, an MCP transport, or live-provider validation. Existing notepads are upgraded in place: `openFactoryNotepadDb` checks the schema on every open, but `upgradeIntentClaims` adds the `claim_token` / `claim_expires_at` columns and backfills a fresh claim onto pre-claim `pending` rows only when it finds those columns missing; an open that already sees the current schema changes nothing, so a claim released after migration is never re-backfilled and stays for the normal recovery path. No notepad needs discarding. Notepads already discarded from pre-release releases are not restored. The same-user file-replacement window in `factory-notepad.ts` and the registry filename mirror in `factory-registry.ts` remain documented shortcuts; they are not claim-lifecycle guarantees.
 
 ## Edit history
 
 | Time (ISO-8601) | Seat | Model | Iteration | Scope |
 | --- | --- | --- | --- | --- |
-| 2026-12-06T20:49:10Z | project-manager | stepfun-cn/step-5 | iter-8 / 32-factory-tools-core-and-context | initial capture of durable action claims, fenced effects, duplicate deadlines, atomic recovery, startup reconciliation, and thin adapters |
+| 2026-12-07T04:49:10+08:00 | project-manager | stepfun-cn/step-5 | iter-8 / 32-factory-tools-core-and-context | initial capture of durable action claims, fenced effects, duplicate deadlines, atomic recovery, startup reconciliation, and thin adapters |

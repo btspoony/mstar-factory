@@ -5,7 +5,7 @@
  * re-reads the schema under the lock, so the test can prove a second opener adds no claim of its own.
  */
 import { DatabaseSync } from "node:sqlite";
-import { openFactoryNotepadDb } from "./intent-log.ts";
+import { openFactoryNotepadDb } from "../../src/workspace/intent-log.ts";
 
 const [factoryDir] = process.argv.slice(2);
 if (factoryDir === undefined) {
