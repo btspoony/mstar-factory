@@ -588,9 +588,13 @@ describe("awaitCarrierReceipt", () => {
     }
   });
 
-  it("refuses a proof landed after the deadline when the anchor sample pauses after the start", async () => {
+  it("expires the wait at the explicit deadline after an anchor sample pause", async () => {
     // The wait's start sample and its proof anchor are two clock reads. A pause between them shifts
-    // the proof window unless the cutoff comes from the performance sample taken beside the anchor.
+    // the proof window unless the cutoff comes from the performance sample taken beside the anchor:
+    // the pause consumes that window and the following polls then expire at the explicit deadline.
+    // The anchor sample itself does not cross the deadline, and this case does not evaluate a late
+    // landing — "refuses a receipt landed after the budget even when it is observed at the bound"
+    // covers that through the read seam and fails if the landing bound is broken.
     const attempt = anchored(5_000_000_000n);
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance", "Date"] });
     try {
