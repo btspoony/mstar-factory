@@ -295,7 +295,11 @@ describe("factory MCP stdio server", () => {
       protocolVersion: "2025-11-25",
       tools: ["escalate_to_human"],
     })).toEqual({ ok: true });
-    expect(readdirSync(readyDir).sort()).toEqual(["attempt.json", "mcp-ready.json"]);
+    expect(readdirSync(readyDir).sort()).toEqual([
+      "attempt.json",
+      "mcp-landed.json",
+      "mcp-ready.json",
+    ]);
 
     expect(await server.close()).toBe(0);
   });

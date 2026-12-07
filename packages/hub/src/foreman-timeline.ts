@@ -41,12 +41,15 @@ export function projectTimeline(
 ): TimelineProjection {
   const records: TimelineRecord[] = [];
   for (const entry of entries) {
-    const summary = isInstant(entry.occurredAt) ? summarize(entry) : undefined;
-    if (summary === undefined) return { ok: false, reason: "malformed-store", sequence: entry.sequence };
+    if (!isInstant(entry.occurredAt)) return { ok: false, reason: "malformed-store", sequence: entry.sequence };
     const carrierOutcome = carrierOutcomeOf(entry, alarmFor);
     if (carrierOutcome === "unavailable") {
       return { ok: false, reason: "carrier-outcome-unavailable", sequence: entry.sequence };
     }
+    // The outcome row's visible copy is the resolved state, so a confirmed absence never shows the
+    // alarm-claiming text; `summarize` still validates every other row's shape.
+    const summary = carrierOutcome?.message ?? summarize(entry);
+    if (summary === undefined) return { ok: false, reason: "malformed-store", sequence: entry.sequence };
     records.push({
       sequence: entry.sequence,
       occurred_at: entry.occurredAt,

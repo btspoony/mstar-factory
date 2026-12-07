@@ -210,6 +210,8 @@ describe("foreman timeline projection", () => {
 
     const absent = projectTimeline(entries, () => null);
 
+    // The visible row copy follows the resolved state: a confirmed absence never claims an alarm.
+    expect(absent.ok && absent.records[0]?.summary).toBe(OUTCOME_CARRIER_UNAVAILABLE_NO_ALARM);
     expect(absent.ok && absent.records[0]?.carrierOutcome).toMatchObject({
       alarm: null,
       message: OUTCOME_CARRIER_UNAVAILABLE_NO_ALARM,

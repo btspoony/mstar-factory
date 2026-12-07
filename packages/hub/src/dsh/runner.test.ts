@@ -454,6 +454,13 @@ ${options.delayMs < 0 ? "" : `setTimeout(() => { ready = true; writeFileSync(dir
   protocolVersion: "2025-11-25",
   tools: ${JSON.stringify(options.tools ?? ["escalate_to_human"])},
   readyAt: new Date().toISOString(),
+}));
+writeFileSync(dir + "/mcp-landed.json", JSON.stringify({
+  factoryId: process.env.MSTAR_FACTORY_ID,
+  attemptId,
+  serverName: "factory",
+  protocolVersion: "2025-11-25",
+  landedNs: process.hrtime.bigint().toString(),
 })); }, ${options.delayMs});`}
 process.stdin.on("end", () => {
   process.stdout.write(JSON.stringify({ input, violation: existsSync(dir + "/violation") }));

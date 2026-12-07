@@ -2390,7 +2390,12 @@ describe("hub foreman timeline route", () => {
 
     expect(projected.status).toBe(200);
     expect(record(projected.body)).toMatchObject({
-      records: [{ carrierOutcome: { alarm: null, message: OUTCOME_CARRIER_UNAVAILABLE_NO_ALARM } }],
+      records: [
+        {
+          summary: OUTCOME_CARRIER_UNAVAILABLE_NO_ALARM,
+          carrierOutcome: { alarm: null, message: OUTCOME_CARRIER_UNAVAILABLE_NO_ALARM },
+        },
+      ],
     });
 
     // The same retained row on a listener that has no alarm lookup is unknown, never null.

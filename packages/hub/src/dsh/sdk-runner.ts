@@ -127,6 +127,22 @@ export function admissionWindow(
   return { deadline: startedAt + (options.admissionTimeoutMs ?? READINESS_WAIT_MS) };
 }
 
+/**
+ * The receipt wait's two clocks. The stop is the shared window's absolute deadline, so `initialize`
+ * cannot buy a second budget; the landing proof is measured against the whole factory budget from
+ * the attempt's launch anchor, so a receipt written inside that budget is not refused because the
+ * wait started late.
+ */
+export function readinessWait(
+  admission: { readonly deadline: number },
+  options: { readonly admissionTimeoutMs?: number },
+): { readonly deadlineAt: number; readonly budgetMs: number } {
+  return {
+    deadlineAt: admission.deadline,
+    budgetMs: options.admissionTimeoutMs ?? READINESS_WAIT_MS,
+  };
+}
+
 /** After stdin EOF: how long the runtime may take to exit before SIGTERM. */
 const CLOSE_EXIT_MS = 3_000;
 /** After SIGTERM: how long before SIGKILL. */
@@ -566,13 +582,16 @@ export async function openSdkSession(target: SdkRunnerTarget, options: SdkOpenOp
   // only what remains of the one launch-relative factory admission budget.
   if (target.carrier !== undefined && admission !== null) {
     const remaining = admission.deadline - performance.now();
+    // The wait's stop is what remains of the shared window, but the landing proof is measured
+    // against the whole factory budget from the attempt's launch anchor: `initialize` already
+    // spent part of it, and a receipt in time for the anchor is still in time.
     const verdict =
       remaining <= 0
         ? ({ ok: false, reason: "expired" } as const)
         : await awaitReadyReceipt({
             readyDir: target.carrier.readyDir,
             expected: target.carrier.expected,
-            timeoutMs: remaining,
+            ...readinessWait(admission, options),
             ...(options.signal === undefined ? {} : { signal: options.signal }),
             stop: () => wire.failure !== null,
           });
