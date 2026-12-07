@@ -442,6 +442,30 @@ describe("dual-proof admission", () => {
     }
   });
 
+  it("refuses a proof that lands inside a relative window outliving the absolute deadline", async () => {
+    const attempt = carrier().attempt("episode-1:1");
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
+    try {
+      // `timeoutMs` alone would keep waiting for 500 ms; the caller's absolute launch bound is 100 ms.
+      const waiting = awaitCarrierReceipt({
+        readyDir: attempt.readyDir,
+        expected: attempt.expected,
+        timeoutMs: 500,
+        deadline: performance.now() + 100,
+        pollMs: 10,
+      });
+      await vi.advanceTimersByTimeAsync(200);
+      writeServer(attempt.readyDir, "episode-1:1");
+      writeClient(attempt.readyDir, "episode-1:1");
+      await vi.advanceTimersByTimeAsync(10);
+      // The proofs are real and inside the relative window, yet the absolute bound refuses them.
+      expect(acceptCarrierReady(attempt.readyDir, attempt.expected)).toEqual({ ok: true });
+      await expect(waiting).resolves.toEqual({ ok: false, reason: "expired" });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("writes the closed receipt once and refuses to replace it with another reason", () => {
     const attempt = carrier().attempt("episode-1:1");
 

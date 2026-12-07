@@ -1271,6 +1271,43 @@ on("session/prompt", (frame) => {
     await expect(session.close()).resolves.toBe("gone");
   });
 
+  it("refuses proofs a re-anchored relative window would still accept", async () => {
+    // The fake publishes both proofs on `initialize`, before the caller reads its remainder. That
+    // sample stays real (a positive remainder), and every later sample is 10 s ahead: re-anchoring
+    // the remainder would place the bound ~10 s in the future and accept these proofs, while the
+    // original launch bound refuses them.
+    const carrier = launch();
+    const realNow = performance.now.bind(performance);
+    const clientProof = join(carrier.readyDir, "dsh-ready.json");
+    let withProof = 0;
+    const spy = vi.spyOn(performance, "now").mockImplementation(() => {
+      const real = realNow();
+      if (!existsSync(clientProof)) return real;
+      return withProof++ === 0 ? real : real + 10_000;
+    });
+    try {
+      const opened = await open(
+        writeFake("carrier-late-proof", writeReceiptBody([MCP_TOOL_NAME])),
+        { admissionTimeoutMs: 300 },
+        factoryContext(),
+        carrier,
+      );
+
+      expect(opened.ok).toBe(false);
+      if (opened.ok) return;
+      expect(opened.code).toBe("CARRIER_UNAVAILABLE");
+      expect(opened.reclaim.treeState).toBe("gone");
+      if (opened.reclaim.pgid !== null) expect(await awaitDead(opened.reclaim.pgid)).toBe(true);
+      // Both proofs were published by the child: the refusal is the crossed bound, not a missing proof.
+      expect(existsSync(join(carrier.readyDir, "mcp-ready.json"))).toBe(true);
+      expect(existsSync(clientProof)).toBe(true);
+      // No frame reached the tree, so no provider request could happen.
+      expect(() => readRecord("prompts")).toThrow();
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
   it("refuses the first prompt once the launch-relative deadline has passed", async () => {
     const opened = await open(
       writeFake("carrier-deadline", writeReceiptBody([MCP_TOOL_NAME])),
