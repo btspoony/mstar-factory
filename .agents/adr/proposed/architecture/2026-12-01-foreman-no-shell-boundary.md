@@ -61,4 +61,4 @@ Plan 33 Tasks 1–3 deliver the exact-one carrier this decision's layer 3 names.
 - The model-visible surface is exactly `mcp__factory__escalate_to_human`; both profiles still close every shell, file-writer, terminal, subagent and workflow row, and disable `mcp-resources`.
 - The `escalate_to_human` operation provides the layer-3 answer for this slice. The CLI that calls the same core is operator/deterministic only and is not model-visible; no shell or filesystem row was enabled.
 - The external gate process that performs merge and push, the `setWorkingDirectory` static check, and the prompt-token and approval-chain measurements remain unbuilt or unverified.
-- No live pinned dsh/provider execution, fresh live snapshot dump, or Stage-2A foreman turn has run; evidence is the accepted Task 1 pinned spike plus Task 2/3 focused tests.
+- No live pinned dsh/provider execution, fresh live snapshot dump, or Stage-2A foreman turn has run; evidence is the recorded `conditional-go; scope: Task 2 implementation only` pinned spike plus Task 2/3 focused tests.
