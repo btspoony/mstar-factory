@@ -89,21 +89,28 @@ async function awaitDead(pid: number): Promise<boolean> {
  * cleared (`clearTimeout`) is distinguishable from one that stays armed and would fire later.
  * Delegates to the real timer functions; restore() must run in a `finally`.
  */
-function trackTimers(): { count(ms: number): number; delays(): number[]; restore(): void } {
+interface TimerTracker {
+  count(ms: number): number;
+  arms(): { at: number; ms: number }[];
+  restore(): void;
+}
+
+function trackTimers(): TimerTracker {
   const realSetTimeout = globalThis.setTimeout;
   const realClearTimeout = globalThis.clearTimeout;
-  const pending = new Map<NodeJS.Timeout, number>();
+  const pending = new Map<NodeJS.Timeout, { at: number; ms: number }>();
   globalThis.setTimeout = ((
     handler: (...args: unknown[]) => void,
     timeout?: number,
     ...args: unknown[]
   ): NodeJS.Timeout => {
+    const at = performance.now();
     let handle: NodeJS.Timeout;
     handle = realSetTimeout((...inner: unknown[]) => {
       pending.delete(handle);
       handler(...inner, ...args);
     }, timeout);
-    pending.set(handle, timeout ?? 0);
+    pending.set(handle, { at, ms: timeout ?? 0 });
     return handle;
   }) as unknown as typeof globalThis.setTimeout;
   globalThis.clearTimeout = ((handle: NodeJS.Timeout | undefined) => {
@@ -111,8 +118,8 @@ function trackTimers(): { count(ms: number): number; delays(): number[]; restore
     realClearTimeout(handle);
   }) as typeof globalThis.clearTimeout;
   return {
-    count: (ms) => [...pending.values()].filter((value) => value === ms).length,
-    delays: () => [...pending.values()],
+    count: (ms) => [...pending.values()].filter((arm) => arm.ms === ms).length,
+    arms: () => [...pending.values()],
     restore: () => {
       globalThis.setTimeout = realSetTimeout;
       globalThis.clearTimeout = realClearTimeout;
@@ -1208,10 +1215,23 @@ on("session/prompt", (frame) => {
     expect(opened.reclaim.treeState).toBe("gone");
   });
 
+  /** The admission timer is the one arm short enough to belong to the 1 s carrier budget. */
+  function admissionArm(probe: TimerTracker): { at: number; ms: number } {
+    const arms = probe.arms().filter((arm) => arm.ms <= 1_000);
+    expect(arms).toHaveLength(1);
+    const [arm] = arms;
+    if (arm === undefined) throw new Error("the admission timer was never armed");
+    return arm;
+  }
+
   it("spends slow launch/setup out of the carrier admission budget", async () => {
     const executable = writeFake("carrier-slow-setup", `on("initialize", () => {});`);
+    // A fully controlled clock: every `performance.now()` the admission arithmetic reads moves
+    // only when this test advances it, so the assertion is an exact relationship, not a band.
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
     const probe = trackTimers();
     try {
+      const started = performance.now();
       const pending = openSdkSession(
         {
           home,
@@ -1226,24 +1246,67 @@ on("session/prompt", (frame) => {
           promptTimeoutMs: 2_000,
           processLifetimeMs: 10_000,
           onLaunched: () => {
-            // Setup between spawn and the initialize timer spends the same budget.
-            const until = performance.now() + 400;
-            while (performance.now() < until) {
-              // Deliberate busy wait: this is the setup cost under test.
-            }
+            // 400 ms of launch/setup between spawn and the initialize timer, spent from the
+            // same launch-relative budget.
+            vi.advanceTimersByTime(400);
           },
         },
       );
-      await vi.waitFor(
-        () => expect(probe.delays().some((delay) => delay > 300 && delay < 900)).toBe(true),
-        { timeout: 900 },
-      );
+      // Arm time plus delay is the launch-relative deadline exactly: 400 ms of setup leaves the
+      // initialize timer the remaining 600 ms, never a fresh 1 s from the arm point.
+      const initArm = admissionArm(probe);
+      expect(initArm.at - started).toBe(400);
+      expect(initArm.ms).toBe(600);
+      expect(initArm.at + initArm.ms - started).toBe(1_000);
+      await vi.advanceTimersByTimeAsync(600);
       const opened = await pending;
       expect(opened.ok).toBe(false);
       if (opened.ok) return;
       expect(opened.code).toBe("CARRIER_UNAVAILABLE");
     } finally {
       probe.restore();
+      vi.useRealTimers();
+    }
+  });
+
+  it("arms an exhausted admission budget as the product's zero-delay timeout", async () => {
+    const executable = writeFake("carrier-exhausted", `on("initialize", () => {});`);
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
+    const probe = trackTimers();
+    try {
+      const started = performance.now();
+      const pending = openSdkSession(
+        {
+          home,
+          executable,
+          patch: join(home.identity.path, "sdk.yml"),
+          context: factoryContext(),
+          carrier: launch(),
+        },
+        {
+          initializeTimeoutMs: 60_000,
+          admissionTimeoutMs: 1_000,
+          promptTimeoutMs: 2_000,
+          processLifetimeMs: 10_000,
+          onLaunched: () => {
+            // Setup outruns the whole budget: the arm must clamp to the product's zero-delay
+            // timeout, and the clock itself must never be the thing that fails the test.
+            vi.advanceTimersByTime(1_200);
+          },
+        },
+      );
+      const initArm = admissionArm(probe);
+      expect(initArm.at - started).toBe(1_200);
+      expect(initArm.ms).toBe(0);
+      await vi.advanceTimersByTimeAsync(0);
+      const opened = await pending;
+      expect(opened.ok).toBe(false);
+      if (opened.ok) return;
+      expect(opened.code).toBe("CARRIER_UNAVAILABLE");
+      expect(opened.reclaim.treeState).toBe("gone");
+    } finally {
+      probe.restore();
+      vi.useRealTimers();
     }
   });
 
