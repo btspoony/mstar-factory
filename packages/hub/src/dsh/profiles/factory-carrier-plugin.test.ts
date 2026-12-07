@@ -394,6 +394,18 @@ describe("factory carrier plugin late rejection", () => {
   });
 });
 
+describe("factory carrier plugin waterfall boundary", () => {
+  it("records reject after forced loss, and enter while ready (the control)", async () => {
+    const host = startPlugin();
+    await host.activate();
+    // The recorded value is what an outer waterfall listener receives from `next()`, which is the
+    // factory listener's own decision. A delegating or missing listener records `enter` instead.
+    expect(await host.preStep()).toEqual({ kind: "enter", messages: [] });
+    host.publish({ state: "failed", reason: "reconnect-disabled" });
+    expect(await host.preStep()).toEqual({ kind: "reject" });
+  });
+});
+
 describe("factory carrier plugin pre-step gate", () => {
   it("rejects every step until readiness, then delegates", async () => {
     const host = startPlugin();

@@ -1685,9 +1685,11 @@ describe("hub episode wiring", () => {
     );
     try {
       const factory = factoryId("factory-1");
-      // The prerequisite holds before the change: the production resolver admits the in-home entry.
+      // The prerequisite holds before the change: the production admission path accepts the in-home
+      // entry (a refused turn would prove nothing about containment later).
       const home = realpathSync(handedOver.dshHome.path);
       expect(realpathSync(entry).startsWith(`${home}${sep}`)).toBe(true);
+      expect(hub.episodes?.turn).toBeTypeOf("function");
 
       // Replace `lib` with a link to an out-of-home directory that exposes that same file name.
       const outside = join(stateDir(), "outside-client");

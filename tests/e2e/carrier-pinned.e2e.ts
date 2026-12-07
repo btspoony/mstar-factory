@@ -515,7 +515,14 @@ export function apply(ctx) {
         if (Date.now() >= deadline) throw new Error("the carrier never observed the forced loss");
         await new Promise((resolve) => setTimeout(resolve, 10));
       }
-      // No reject here: the plugin's own listener makes that decision after this barrier returns.
+      // The barrier never decides: it returns whatever the rest of the waterfall (the factory
+      // carrier listener) decides, and records that exact value as the boundary evidence.
+      const decision = await next();
+      appendFileSync(
+        ${JSON.stringify(join(fx.dir, "decision.log"))},
+        JSON.stringify(decision) + String.fromCharCode(10),
+      );
+      return decision;
     }
     return next();
   });
@@ -560,6 +567,13 @@ ${overlayText}`,
       // provider admission happened for this turn.
       expect(provider.requests()).toBe(0);
       expect(existsSync(join(fx.dir, "barrier.log"))).toBe(true);
+      // The recorded value is the factory carrier listener's real downstream decision.
+      const decisions = readFileSync(join(fx.dir, "decision.log"), "utf8")
+        .split(String.fromCharCode(10))
+        .filter((line) => line.length > 0)
+        .map((line) => JSON.parse(line) as { readonly kind: string });
+      expect(decisions).toHaveLength(1);
+      expect(decisions[0]).toEqual({ kind: "reject" });
       if (outcome.ok) return;
       // Absence of a provider request is the gate proof; the settlement code is only the bound.
       expect(outcome.partial?.text ?? "").toBe("");

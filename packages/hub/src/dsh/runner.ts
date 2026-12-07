@@ -47,8 +47,9 @@ export interface RunRequest {
    */
   readonly admissionProbe?: () => void;
   /**
-   * Test seam: runs after the closed-marker file is read and before its value is evaluated, so a
-   * test can make the read itself the slow step and observe the post-read resample.
+   * Test seam: runs after `readJson` has returned the raw closed-marker value and before the
+   * post-read deadline evaluation, so a test can make that step the slow one and observe the
+   * resample after it. It is not inside the filesystem read itself.
    */
   readonly closedReadProbe?: () => void;
 }

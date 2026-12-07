@@ -1558,7 +1558,8 @@ describe("carrier readiness", () => {
 
   it("stops watching the carrier when the turn succeeds", async () => {
     const db = open(await newDir());
-    const session = carrierSession(() => true);
+    let healthy = true;
+    const session = carrierSession(() => healthy);
     const rig = resident(db, { carrier: fakeCarrier([]), session });
     vi.useFakeTimers();
     try {
@@ -1567,7 +1568,9 @@ describe("carrier readiness", () => {
       expect(session.prompts).toHaveLength(1);
       await vi.advanceTimersByTimeAsync(0);
       expect(rig.episode.state().inFlight).toBe(false);
-      // A cleared watch never fires: advancing past its interval leaves the healthy turn alone.
+      // A leaked watch would read the carrier again after the turn: flipping health and advancing
+      // past its interval would then kill the tree. Nothing may happen.
+      healthy = false;
       await vi.advanceTimersByTimeAsync(1_000);
       expect(session.killCalls).toBe(0);
       expect(session.prompts).toHaveLength(1);
