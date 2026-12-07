@@ -17,10 +17,14 @@ import { PassThrough } from "node:stream";
 import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
 import {
+  acknowledgeAlarm,
   ALARM_MESSAGES,
   CALLER_REASON_CODES,
   escalateToHuman,
+  listAlarms,
+  openFactoryNotepad,
   resolveFactoryRuntimeContext,
+  type FactoryId,
 } from "@mstar-factory/node";
 import {
   acceptReadyReceipt,
@@ -51,6 +55,8 @@ interface Envelope {
     readonly reasonCode: string;
     readonly message: string;
     readonly state: string;
+    readonly acknowledgedAt?: string | null;
+    readonly acknowledgedBy?: string | null;
   } | null;
   readonly message: string;
 }
@@ -78,7 +84,7 @@ interface Pending {
   readonly timer: NodeJS.Timeout;
 }
 
-function newFactory(): { readonly factoryId: string; readonly factoryDir: string } {
+function newFactory(): { readonly factoryId: FactoryId; readonly factoryDir: string } {
   const stateDir = realpathSync(mkdtempSync(join(tmpdir(), "mstar-factory-mcp-")));
   dirs.push(stateDir);
   const resolved = resolveFactoryRuntimeContext({ stateDir, factoryId: "factory-1" });
@@ -338,6 +344,44 @@ describe("factory MCP stdio server", () => {
     expect(second.status).toBe("escalated");
     expect(second.requestId).toBe("req-2");
     expect(counts(factory.factoryDir)).toEqual({ alarms: 2, intents: 2 });
+
+    expect(await server.close()).toBe(0);
+  });
+
+  it("keeps the operator identity off the model-visible redelivery after acknowledgement", async () => {
+    const factory = newFactory();
+    const readyDir = createAttemptReadyDir(factory.factoryDir, "episode-1:1");
+    const server = startServer(readyDir, factory);
+    await server.initialize();
+
+    const first = await server.call({ requestId: "req-ack", reasonCode: "BLOCKED" });
+    expect(first.status).toBe("escalated");
+    const alarmId = first.alarm?.alarmId;
+    if (alarmId === undefined) throw new Error("the escalation recorded no alarm id");
+
+    // The authenticated operator acknowledges through the same core the Hub route uses; that read
+    // keeps the audit actor.
+    const owner = openFactoryNotepad(factory);
+    try {
+      const acknowledged = acknowledgeAlarm(owner.db, {
+        factoryId: factory.factoryId,
+        alarmId,
+        operatorId: "operator-a",
+      });
+      expect(acknowledged.ok).toBe(true);
+      if (!acknowledged.ok) return;
+      expect(acknowledged.value.state).toBe("acknowledged");
+      expect(acknowledged.value.acknowledgedBy).toBe("operator-a");
+      expect(listAlarms(owner.db, factory.factoryId).alarms[0]?.acknowledgedBy).toBe("operator-a");
+    } finally {
+      owner.close();
+    }
+
+    const duplicate = await server.call({ requestId: "req-ack", reasonCode: "BLOCKED" });
+    expect(duplicate.status).toBe("duplicate");
+    expect(duplicate.alarm).toMatchObject({ alarmId, state: "acknowledged", acknowledgedBy: null });
+    expect(duplicate.alarm?.acknowledgedAt).not.toBeNull();
+    expect(counts(factory.factoryDir)).toEqual({ alarms: 1, intents: 1 });
 
     expect(await server.close()).toBe(0);
   });

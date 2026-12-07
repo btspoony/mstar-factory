@@ -1,9 +1,17 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
-import { checkContract, contractsFor, STAGE1_CLOSED_ROWS, type RuleViolation } from "./contract.ts";
+import {
+  checkContract,
+  checkLaunchComposition,
+  contractsFor,
+  overlayRows as parseOverlayRows,
+  STAGE1_CLOSED_ROWS,
+  type OverlayRow,
+  type RuleViolation,
+} from "./contract.ts";
 import { DSH_PIN } from "./pin.ts";
 import type { SdkDisposition, SnapshotGeneration } from "./snapshot.ts";
-import type { NormalizedTree, NormalizedValue } from "./yaml.ts";
+import { loadOverlay, type NormalizedTree, type NormalizedValue } from "./yaml.ts";
 
 const HEADLESS_IDS = [
   "credentials",
@@ -538,5 +546,195 @@ describe("generation closure", () => {
 
   it("is pinned to DSH_PIN.version", () => {
     expect(closureFile().pin).toBe(DSH_PIN.version);
+  });
+});
+
+/** The row declarations a tracked overlay file carries, with `insert:` semantics preserved. */
+function overlayRows(name: string): OverlayRow[] {
+  const overlay = loadOverlay(readFileSync(new URL(`./profiles/${name}`, import.meta.url), "utf8"));
+  const rows = parseOverlayRows(overlay);
+  if (rows === null) throw new Error(`${name} is not a valid overlay`);
+  return rows;
+}
+
+describe("launch composition", () => {
+  const normative = (profile: "headless" | "sdk"): OverlayRow[] => overlayRows(`foreman-${profile}.yml`);
+
+  it("passes the tracked overlays over the committed snapshots", () => {
+    for (const profile of ["headless", "sdk"] as const) {
+      const rows = normative(profile);
+      expect(
+        names(checkContract(COMMITTED[profile], committedTree(profile))),
+        profile,
+      ).toEqual([]);
+      expect(
+        names(checkLaunchComposition(COMMITTED[profile], committedTree(profile), rows, rows)),
+        profile,
+      ).toEqual([]);
+    }
+  });
+
+  it("fails a native closure the overlay alone reopens", () => {
+    const rows = normative("headless").map((entry) =>
+      entry.row["id"] === "tool-bash" ? { ...entry, row: { ...entry.row, disabled: false } } : entry,
+    );
+    expect(
+      names(checkLaunchComposition(COMMITTED.headless, committedTree("headless"), normative("headless"), rows)),
+    ).toContain("l3-tool-rows-absent-or-disabled:tool-bash");
+  });
+
+  it("fails a live patch that omits a normatively declared row", () => {
+    const rows = normative("headless").filter((entry) => entry.row["id"] !== "tool-bash");
+    expect(
+      names(checkLaunchComposition(COMMITTED.headless, committedTree("headless"), normative("headless"), rows)),
+    ).toContain("overlay-supplies-normative-rows:tool-bash");
+  });
+
+  it("fails a live patch that drops a required disabled flag", () => {
+    const rows = normative("headless").map((entry) =>
+      entry.row["id"] === "tool-bash" ? { ...entry, row: { id: "tool-bash" } } : entry,
+    );
+    expect(
+      names(checkLaunchComposition(COMMITTED.headless, committedTree("headless"), normative("headless"), rows)),
+    ).toContain("overlay-supplies-normative-rows:tool-bash");
+  });
+
+  it("fails a live patch that drops a required carrier config field", () => {
+    const rows = normative("headless").map((entry) => {
+      if (entry.row["id"] !== "mcp-factory") return entry;
+      const config = { ...(entry.row["config"] as Record<string, NormalizedValue>) };
+      delete config["toolCallTimeoutMs"];
+      return { ...entry, row: { ...entry.row, config } };
+    });
+    expect(
+      names(checkLaunchComposition(COMMITTED.headless, committedTree("headless"), normative("headless"), rows)),
+    ).toContain("overlay-supplies-normative-rows:mcp-factory");
+  });
+
+  it("fails a normative insert row moved into a normal patch position", () => {
+    const rows = normative("headless").map((entry) =>
+      entry.row["id"] === "mcp-factory" ? { ...entry, insert: null } : entry,
+    );
+    expect(
+      names(checkLaunchComposition(COMMITTED.headless, committedTree("headless"), normative("headless"), rows)),
+    ).toContain("overlay-supplies-normative-rows:mcp-factory");
+  });
+
+  it("fails a normative patch row moved into an insert", () => {
+    const rows = normative("headless").map((entry) =>
+      entry.row["id"] === "tool-bash" ? { ...entry, insert: { targetId: null } } : entry,
+    );
+    expect(
+      names(checkLaunchComposition(COMMITTED.headless, committedTree("headless"), normative("headless"), rows)),
+    ).toContain("overlay-supplies-normative-rows:tool-bash");
+  });
+
+  it("fails a retargeted insert", () => {
+    const rows = normative("headless").map((entry) =>
+      entry.row["id"] === "mcp-factory" ? { ...entry, insert: { targetId: "mcp-resources" } } : entry,
+    );
+    expect(
+      names(checkLaunchComposition(COMMITTED.headless, committedTree("headless"), normative("headless"), rows)),
+    ).toContain("overlay-supplies-normative-rows:mcp-factory");
+  });
+
+  it("fails an insert target that does not resolve to a group", () => {
+    const rows = normative("headless").map((entry) =>
+      entry.row["id"] === "mcp-factory" ? { ...entry, insert: { targetId: "missing-group" } } : entry,
+    );
+    const violations = checkLaunchComposition(
+      COMMITTED.headless,
+      committedTree("headless"),
+      rows,
+      rows,
+    );
+    expect(
+      violations.some(
+        (violation) =>
+          violation.rule === "overlay-well-formed" &&
+          violation.row === "mcp-factory" &&
+          violation.message.includes("does not resolve to a group"),
+      ),
+    ).toBe(true);
+  });
+
+  it("accepts a well-formed extra root insert", () => {
+    const rows = [
+      ...normative("headless"),
+      { row: { id: "extra-row", disabled: true }, insert: { targetId: null } },
+    ];
+    expect(
+      names(checkLaunchComposition(COMMITTED.headless, committedTree("headless"), normative("headless"), rows)),
+    ).toEqual([]);
+  });
+
+  it("fails an extra live insert with a missing target", () => {
+    const rows = [
+      ...normative("headless"),
+      { row: { id: "extra-row", disabled: true }, insert: { targetId: "missing-group" } },
+    ];
+    expect(
+      names(checkLaunchComposition(COMMITTED.headless, committedTree("headless"), normative("headless"), rows)),
+    ).toContain("overlay-well-formed:extra-row");
+  });
+
+  it("fails an extra live insert whose target is not a group", () => {
+    const rows = [
+      ...normative("headless"),
+      { row: { id: "extra-row", disabled: true }, insert: { targetId: "mcp-resources" } },
+    ];
+    expect(
+      names(checkLaunchComposition(COMMITTED.headless, committedTree("headless"), normative("headless"), rows)),
+    ).toContain("overlay-well-formed:extra-row");
+  });
+
+  it("fails an extra live patch naming a row the base does not carry", () => {
+    const rows = [...normative("headless"), { row: { id: "ghost-row", disabled: true }, insert: null }];
+    expect(
+      names(checkLaunchComposition(COMMITTED.headless, committedTree("headless"), normative("headless"), rows)),
+    ).toContain("overlay-well-formed:ghost-row");
+  });
+
+  it("fails a live row declared twice", () => {
+    const carrier = normative("headless").find((entry) => entry.row["id"] === "mcp-factory");
+    if (carrier === undefined) throw new Error("the tracked overlay carries no carrier row");
+    const rows = [...normative("headless"), carrier];
+    expect(
+      names(checkLaunchComposition(COMMITTED.headless, committedTree("headless"), normative("headless"), rows)),
+    ).toContain("overlay-well-formed:mcp-factory");
+  });
+
+  it("fails an insert that targets a group declared later in the same patch", () => {
+    const rows = [
+      ...normative("headless"),
+      { row: { id: "early-row", disabled: true }, insert: { targetId: "late-group" } },
+      { row: { id: "late-group", group: true, config: [] }, insert: { targetId: null } },
+    ];
+    expect(
+      names(checkLaunchComposition(COMMITTED.headless, committedTree("headless"), normative("headless"), rows)),
+    ).toContain("overlay-well-formed:early-row");
+  });
+
+  it("accepts an insert that targets a group declared earlier in the same patch", () => {
+    const rows = [
+      ...normative("headless"),
+      { row: { id: "late-group", group: true, config: [] }, insert: { targetId: null } },
+      { row: { id: "early-row", disabled: true }, insert: { targetId: "late-group" } },
+    ];
+    expect(
+      names(checkLaunchComposition(COMMITTED.headless, committedTree("headless"), normative("headless"), rows)),
+    ).toEqual([]);
+  });
+
+  it("fails an empty live patch on both profiles", () => {
+    for (const profile of ["headless", "sdk"] as const) {
+      const violations = checkLaunchComposition(
+        COMMITTED[profile],
+        committedTree(profile),
+        normative(profile),
+        [],
+      );
+      expect(names(violations), profile).toContain("overlay-supplies-normative-rows:mcp-factory");
+    }
   });
 });

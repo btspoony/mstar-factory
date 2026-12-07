@@ -1750,7 +1750,21 @@ describe("hub episode wiring", () => {
     },
   );
 
-  it("refuses parseable overlays that break the carrier contract", async () => {
+  /** Moves the carrier row out of its `insert:` wrapper into a normal patch position. */
+  function moveCarrierToPatch(text: string): string {
+    const start = text.indexOf("- insert:");
+    const end = text.indexOf("- id: mcp-resources");
+    if (start < 0 || end <= start) throw new Error("the carrier insert block is missing");
+    const moved = text
+      .slice(start, end)
+      .replace("- insert:\n", "")
+      .split("\n")
+      .map((line) => (line.startsWith("    ") ? line.slice(4) : line))
+      .join("\n");
+    return `${text.slice(0, start)}${text.slice(end)}${moved}`;
+  }
+
+  it("refuses parseable overlays that break the full launch boundary", async () => {
     const headless = PROFILE_PATCHES.headless;
     const sdk = PROFILE_PATCHES.sdk;
     if (headless === null || sdk === null) throw new Error("the tracked profiles are missing");
@@ -1779,6 +1793,74 @@ describe("hub episode wiring", () => {
         text: `${headlessText}\n- id: mcp-extra\n  name: '@deepseek-ai/dsh-mcp-extra'\n`,
       },
       {
+        profile: "headless" as const,
+        name: "re-enabled shell row",
+        text: headlessText.replace("- id: tool-bash\n  disabled: true", "- id: tool-bash\n  disabled: false"),
+      },
+      {
+        profile: "headless" as const,
+        name: "removed shell closure",
+        text: headlessText.replace("- id: tool-bash\n  disabled: true\n", ""),
+      },
+      {
+        profile: "headless" as const,
+        name: "removed carrier insert",
+        text: headlessText.replace("- insert:", "- inserted:"),
+      },
+      {
+        profile: "headless" as const,
+        name: "dropped shell disabled flag",
+        text: headlessText.replace("- id: tool-bash\n  disabled: true\n", "- id: tool-bash\n"),
+      },
+      {
+        profile: "headless" as const,
+        name: "dropped carrier config field",
+        text: headlessText.replace("        failOnStartupError: true\n", ""),
+      },
+      {
+        profile: "headless" as const,
+        name: "carrier moved to patch position",
+        text: moveCarrierToPatch(headlessText),
+      },
+      {
+        profile: "headless" as const,
+        name: "nonexistent insert target",
+        text: headlessText.replace("- insert:\n", "- id: missing-group\n  insert:\n"),
+      },
+      {
+        profile: "headless" as const,
+        name: "mismatched insert target",
+        text: headlessText.replace("- insert:\n", "- id: mcp-resources\n  insert:\n"),
+      },
+      {
+        profile: "headless" as const,
+        name: "extra insert with a missing target",
+        text: `${headlessText}\n- id: missing-group\n  insert:\n    - id: extra-row\n      name: '@deepseek-ai/dsh-extra'\n`,
+      },
+      {
+        profile: "headless" as const,
+        name: "extra insert with a non-group target",
+        text: `${headlessText}\n- id: mcp-resources\n  insert:\n    - id: extra-row\n      name: '@deepseek-ai/dsh-extra'\n`,
+      },
+      {
+        profile: "headless" as const,
+        name: "forward-referenced insert target",
+        text: `${headlessText}\n- id: late-group\n  insert:\n    - id: forward-row\n      name: '@deepseek-ai/dsh-forward'\n\n- insert:\n    - id: late-group\n      group: true\n      config: []\n`,
+      },
+      {
+        profile: "headless" as const,
+        name: "empty overlay",
+        text: "[]\n",
+      },
+      {
+        profile: "headless" as const,
+        name: "drifted permission default",
+        text: headlessText.replace(
+          "    defaultPreset: factory-workspace-write",
+          "    defaultPreset: workspace-write",
+        ),
+      },
+      {
         profile: "sdk" as const,
         name: "enabled manager",
         text: sdkText.replace("- id: mcp-manager\n  disabled: true", "- id: mcp-manager\n  disabled: false"),
@@ -1787,6 +1869,82 @@ describe("hub episode wiring", () => {
         profile: "sdk" as const,
         name: "wrong startup wait",
         text: sdkText.replace("startupWaitMs: 0", "startupWaitMs: 5000"),
+      },
+      {
+        profile: "sdk" as const,
+        name: "re-enabled native file row",
+        text: sdkText.replace("- id: tool-fs\n  disabled: true", "- id: tool-fs\n  disabled: false"),
+      },
+      {
+        profile: "sdk" as const,
+        name: "removed native closure",
+        text: sdkText.replace("- id: tool-fs\n  disabled: true\n", ""),
+      },
+      {
+        profile: "sdk" as const,
+        name: "removed carrier insert",
+        text: sdkText.replace("- insert:", "- inserted:"),
+      },
+      {
+        profile: "sdk" as const,
+        name: "dropped native disabled flag",
+        text: sdkText.replace("- id: tool-fs\n  disabled: true\n", "- id: tool-fs\n"),
+      },
+      {
+        profile: "sdk" as const,
+        name: "dropped carrier config field",
+        text: sdkText.replace("        closeTimeoutMs: 5000\n", ""),
+      },
+      {
+        profile: "sdk" as const,
+        name: "carrier moved to patch position",
+        text: moveCarrierToPatch(sdkText),
+      },
+      {
+        profile: "sdk" as const,
+        name: "nonexistent insert target",
+        text: sdkText.replace("- insert:\n", "- id: missing-group\n  insert:\n"),
+      },
+      {
+        profile: "sdk" as const,
+        name: "mismatched insert target",
+        text: sdkText.replace("- insert:\n", "- id: mcp-resources\n  insert:\n"),
+      },
+      {
+        profile: "sdk" as const,
+        name: "extra insert with a missing target",
+        text: `${sdkText}\n- id: missing-group\n  insert:\n    - id: extra-row\n      name: '@deepseek-ai/dsh-extra'\n`,
+      },
+      {
+        profile: "sdk" as const,
+        name: "extra insert with a non-group target",
+        text: `${sdkText}\n- id: mcp-resources\n  insert:\n    - id: extra-row\n      name: '@deepseek-ai/dsh-extra'\n`,
+      },
+      {
+        profile: "sdk" as const,
+        name: "forward-referenced insert target",
+        text: `${sdkText}\n- id: late-group\n  insert:\n    - id: forward-row\n      name: '@deepseek-ai/dsh-forward'\n\n- insert:\n    - id: late-group\n      group: true\n      config: []\n`,
+      },
+      {
+        profile: "sdk" as const,
+        name: "empty overlay",
+        text: "[]\n",
+      },
+      {
+        profile: "sdk" as const,
+        name: "drifted approval policy",
+        text: sdkText.replace(
+          "- id: approval\n  config:\n    policy: never",
+          "- id: approval\n  config:\n    policy: ask",
+        ),
+      },
+      {
+        profile: "sdk" as const,
+        name: "reopened condensation row",
+        text: sdkText.replace(
+          "- id: compaction-basic\n  disabled: true",
+          "- id: compaction-basic\n  disabled: false",
+        ),
       },
     ];
     for (const item of cases) {
@@ -1832,6 +1990,8 @@ describe("hub episode wiring", () => {
         expect(count("foreman_archive"), item.name).toBe(0);
         expect(count("foreman_episode_transitions"), item.name).toBe(0);
         expect(existsSync(join(state, "factories", factory, "notepad.sqlite")), item.name).toBe(false);
+        // No attempt directory exists, so no child, prompt, or carrier alarm path was reached.
+        expect(existsSync(join(state, "factories", factory, "runtime")), item.name).toBe(false);
       } finally {
         await stop(hub.server, hub.db);
       }

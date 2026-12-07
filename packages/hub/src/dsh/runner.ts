@@ -172,7 +172,8 @@ export function createRunner(target: RunnerTarget): DshRunner {
       // Success requires the supplied stdin written in full and closed: a child that exits early
       // leaves a short write behind, and its clean exit code must not hide that.
       const stdinDone = new Promise<boolean>((resolve) => {
-        if (!carrierReady) {
+        // A cancel observed here still owns the tree: the task input is never written after it.
+        if (!carrierReady || cancel?.aborted === true) {
           resolve(true);
           return;
         }

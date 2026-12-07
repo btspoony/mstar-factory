@@ -24,7 +24,14 @@ import {
 } from "@mstar-factory/node";
 import { createBus, type Bus } from "./bus.ts";
 import { oneLine, violationLine } from "./dsh/cli.ts";
-import { checkCarrierOverlay, checkContract, contractsFor } from "./dsh/contract.ts";
+import {
+  checkContract,
+  checkLaunchComposition,
+  contractsFor,
+  overlayRows as parseOverlayRows,
+  type OverlayRow,
+  type ProfileContract,
+} from "./dsh/contract.ts";
 import { assertDsh, redactReport, type DshTarget, type GuardReport, type GuardViolation } from "./dsh/guard.ts";
 import { ensureInstalled, type InstallResult } from "./dsh/installer.ts";
 import { ManagedHomeError, openManagedHome, resolveManagedHome, type ManagedHome } from "./dsh/managed-home.ts";
@@ -32,8 +39,9 @@ import { redact } from "./dsh/redact.ts";
 import { createRunner } from "./dsh/runner.ts";
 import { openSdkSession } from "./dsh/sdk-runner.ts";
 import { PROFILE_PATCHES, loadGeneration } from "./dsh/snapshot.ts";
-import { loadOverlay, type NormalizedValue } from "./dsh/yaml.ts";
+import { loadOverlay, type NormalizedTree, type NormalizedValue } from "./dsh/yaml.ts";
 import { createFactoryCarrier, type FactoryCarrier } from "./factory-carrier.ts";
+import { READINESS_WAIT_MS } from "./factory-mcp/readiness.ts";
 import { createChildLease } from "./foreman-child-lease.ts";
 import { createForemanEpisodeService, type ForemanEpisodeService } from "./foreman-episode.ts";
 import { EPISODE_BOUNDS, createResidentEpisode, type ResidentEpisode } from "./foreman-resident.ts";
@@ -309,32 +317,39 @@ export function factoryAlarms(
  * degrading it to an episode-less Hub. The descriptor behind a built service is released by its
  * `stop()`, so it lives exactly as long as the service.
  */
-function isMapping(value: NormalizedValue | undefined): value is { readonly [key: string]: NormalizedValue } {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
 
 /**
- * Loads the overlay file the channel will launch and requires its exact carrier composition.
- * Missing, unreadable, or invalid YAML is a pre-claim refusal, never a post-claim child failure.
+ * The row declarations of one patch file, keeping each row's `insert:` semantics; `null` when the
+ * file is missing, unreadable, or not a valid row list.
  */
-function profileOverlayValid(path: string | null, profile: "headless" | "sdk"): boolean {
-  if (path === null) return false;
+function readOverlayRows(path: string | null): OverlayRow[] | null {
+  if (path === null) return null;
   let overlay: NormalizedValue;
   try {
     overlay = loadOverlay(readFileSync(path, "utf8"));
   } catch {
-    return false;
+    return null;
   }
-  if (!Array.isArray(overlay)) return false;
-  const rows: NormalizedValue[] = [];
-  for (const entry of overlay) {
-    if (!isMapping(entry)) return false;
-    const insert = entry["insert"];
-    if (Array.isArray(insert)) rows.push(...insert);
-    else rows.push(entry);
-  }
-  // The same carrier/closure contract the full profile is held to decides the overlay's own rows.
-  return checkCarrierOverlay(profile, rows).length === 0;
+  return parseOverlayRows(overlay);
+}
+
+/**
+ * Loads the overlay file the channel will launch and requires the effective composition — the frozen
+ * base profile plus the live patch, every normatively declared row supplied by that patch with the
+ * same fields and insertion semantics — to satisfy the complete profile boundary, so a dropped,
+ * moved, or drifted row cannot reopen a native, shell, permission, or carrier closure. Missing,
+ * unreadable, or invalid YAML is a pre-claim refusal, never a post-claim child failure.
+ */
+function profileOverlayValid(
+  path: string | null,
+  base: NormalizedTree,
+  contract: ProfileContract,
+  normativeRows: readonly OverlayRow[] | null,
+): boolean {
+  if (normativeRows === null) return false;
+  const rows = readOverlayRows(path);
+  if (rows === null) return false;
+  return checkLaunchComposition(contract, base, normativeRows, rows).length === 0;
 }
 
 function productionEpisodes(
@@ -369,10 +384,17 @@ function productionEpisodes(
   const headlessContractValid = checkContract(contracts.headless, generation.snapshots.headless).length === 0;
   const sdkContractValid = checkContract(contracts.sdk, generation.snapshots.sdk).length === 0;
   const sdkPatch = profiles?.sdk ?? PROFILE_PATCHES.sdk;
-  // Static YAML validation is per admission: the file that will launch must load and carry the
-  // exact carrier row, so a removed or malformed overlay refuses before any claim.
-  const headlessProfileValid = (): boolean => profileOverlayValid(headlessPatch, "headless");
-  const sdkProfileValid = (): boolean => profileOverlayValid(sdkPatch, "sdk");
+  // The normative patch rows are what a live launch overlay must keep supplying: the frozen dump
+  // already includes them, so a dropped row would otherwise be silently restored for validation.
+  const headlessNormative = readOverlayRows(contracts.headless.patch);
+  const sdkNormative = readOverlayRows(contracts.sdk.patch);
+  // Static YAML validation is per admission: the file that will launch must load and, composed over
+  // the frozen base with the normatively declared rows supplied, satisfy the full boundary, so a
+  // dropped or drifted closure refuses before any claim.
+  const headlessProfileValid = (): boolean =>
+    profileOverlayValid(headlessPatch, generation.snapshots.headless, contracts.headless, headlessNormative);
+  const sdkProfileValid = (): boolean =>
+    profileOverlayValid(sdkPatch, generation.snapshots.sdk, contracts.sdk, sdkNormative);
   // Trusted tenancy: the resolver is the only factory-root authority, and its notepad owner is
   // opened once per factory before any claim. A resolution failure is a pre-admission refusal.
   const contexts = new Map<FactoryId, FactoryRuntimeContext>();
@@ -467,6 +489,7 @@ function productionEpisodes(
           },
           {
             initializeTimeoutMs: EPISODE_BOUNDS.initializeTimeoutMs,
+            admissionTimeoutMs: READINESS_WAIT_MS,
             promptTimeoutMs: EPISODE_BOUNDS.turnDeadlineMs,
             processLifetimeMs: EPISODE_BOUNDS.processLifetimeMs,
             signal,
