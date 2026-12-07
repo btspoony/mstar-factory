@@ -24,6 +24,7 @@ export type RefusalReason =
   | "unmeasurable"
   | "over-bound"
   | "sdk-unavailable"
+  | "carrier-unavailable"
   | "latched"
   | "hub-stopping";
 

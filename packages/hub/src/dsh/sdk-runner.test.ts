@@ -1,12 +1,20 @@
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { factoryId, type FactoryRuntimeContext } from "@mstar-factory/node";
 import { guardedEnv } from "./guard.ts";
 import { openManagedHome, resolveManagedHome, type ManagedHome } from "./managed-home.ts";
 import { treeState, type TreeState } from "./process.ts";
 import {
+  createAttemptReadyDir,
+  MCP_PROTOCOL_VERSION,
+  MCP_SERVER_NAME,
+  MCP_TOOL_NAME,
+} from "../factory-mcp/readiness.ts";
+import type { CarrierLaunch } from "../factory-carrier.ts";
+import {
+  admissionWindow,
   openSdkSession,
   type PromptOutcome,
   type PromptResult,
@@ -81,7 +89,7 @@ async function awaitDead(pid: number): Promise<boolean> {
  * cleared (`clearTimeout`) is distinguishable from one that stays armed and would fire later.
  * Delegates to the real timer functions; restore() must run in a `finally`.
  */
-function trackTimers(): { count(ms: number): number; restore(): void } {
+function trackTimers(): { count(ms: number): number; delays(): number[]; restore(): void } {
   const realSetTimeout = globalThis.setTimeout;
   const realClearTimeout = globalThis.clearTimeout;
   const pending = new Map<NodeJS.Timeout, number>();
@@ -104,6 +112,7 @@ function trackTimers(): { count(ms: number): number; restore(): void } {
   }) as typeof globalThis.clearTimeout;
   return {
     count: (ms) => [...pending.values()].filter((value) => value === ms).length,
+    delays: () => [...pending.values()],
     restore: () => {
       globalThis.setTimeout = realSetTimeout;
       globalThis.clearTimeout = realClearTimeout;
@@ -115,15 +124,25 @@ async function open(
   executable: string,
   options: Partial<SdkOpenOptions> = {},
   context?: FactoryRuntimeContext,
+  carrier?: CarrierLaunch,
 ) {
   return openSdkSession(
-    { home, executable, patch: join(home.identity.path, "sdk.yml"), ...(context === undefined ? {} : { context }) },
+    {
+      home,
+      executable,
+      patch: join(home.identity.path, "sdk.yml"),
+      ...(context === undefined ? {} : { context }),
+      ...(carrier === undefined ? {} : { carrier }),
+    },
     {
       initializeTimeoutMs: options.initializeTimeoutMs ?? 5_000,
       promptTimeoutMs: options.promptTimeoutMs ?? 5_000,
       processLifetimeMs: options.processLifetimeMs ?? 60_000,
       ...(options.signal === undefined ? {} : { signal: options.signal }),
       ...(options.onLaunched === undefined ? {} : { onLaunched: options.onLaunched }),
+      ...(options.admissionTimeoutMs === undefined ? {} : { admissionTimeoutMs: options.admissionTimeoutMs }),
+      ...(options.admissionProbe === undefined ? {} : { admissionProbe: options.admissionProbe }),
+      ...(options.closedReadProbe === undefined ? {} : { closedReadProbe: options.closedReadProbe }),
     },
   );
 }
@@ -1113,5 +1132,424 @@ setInterval(() => undefined, 1_000);
     const opened = await open(join(home.identity.path, "bin", "gone.mjs"));
 
     expect(opened).toEqual({ ok: false, code: "HOME_CHANGED", reclaim: { pgid: null, treeState: null } });
+
+    const cancelled = await open(join(home.identity.path, "bin", "gone.mjs"), { signal: AbortSignal.abort() });
+
+    expect(cancelled).toEqual({ ok: false, code: "CANCELLED", reclaim: { pgid: null, treeState: null } });
+  });
+});
+
+describe("carrier readiness gate", () => {
+  const ATTEMPT = "resident:episode:1";
+  const factoryContext = () => ({ factoryId: factoryId("factory-1"), factoryDir: join(base, "factory") });
+
+  function launch(tools: readonly string[] = [MCP_TOOL_NAME]): CarrierLaunch {
+    const context = factoryContext();
+    const readyDir = createAttemptReadyDir(context.factoryDir, ATTEMPT);
+    return {
+      attemptId: ATTEMPT,
+      mcpEntry: "/hub/factory-mcp/server.ts",
+      pluginEntry: "/hub/dsh/profiles/factory-carrier-plugin.ts",
+      mcpClientEntry: "/managed/runtime/node_modules/@deepseek-ai/dsh-mcp-client/lib/index.js",
+      readyDir,
+      expected: {
+        factoryId: context.factoryId,
+        attemptId: ATTEMPT,
+        serverName: MCP_SERVER_NAME,
+        protocolVersion: MCP_PROTOCOL_VERSION,
+        tools,
+      },
+    };
+  }
+
+  /**
+   * The fake writes both proofs from the trusted environment: the server's health receipt and the
+   * client's registration acknowledgement, exactly as the real server and plugin would.
+   */
+  function writeReceiptBody(tools: readonly string[]): string {
+    return `
+import { readFileSync } from "node:fs";
+on("initialize", (frame) => {
+  const dir = process.env.MSTAR_FACTORY_READY_DIR;
+  const attemptId = JSON.parse(readFileSync(dir + "/attempt.json", "utf8")).attemptId;
+  const receipt = JSON.stringify({
+    factoryId: process.env.MSTAR_FACTORY_ID,
+    attemptId,
+    serverName: "factory",
+    protocolVersion: "2025-11-25",
+    tools: ${JSON.stringify(tools)},
+    readyAt: new Date().toISOString(),
+  });
+  writeFileSync(dir + "/mcp-ready.json", receipt);
+  writeFileSync(dir + "/dsh-ready.json", receipt);
+  reply(frame.id, { serverInfo: { name: "fake", version: "0" } });
+});
+const prompts = [];
+on("session/prompt", (frame) => {
+  prompts.push(frame.params);
+  record("prompts", prompts);
+  reply(frame.id, { messageId: "m1" });
+  event("turn/end", { reason: { kind: "completed" } });
+});
+`;
+  }
+
+  it("gives the carrier path one 15 s launch-relative admission budget", () => {
+    expect(admissionWindow(0, true, {})).toEqual({ deadline: 15_000 });
+    expect(admissionWindow(1_000, true, { admissionTimeoutMs: 2_000 })).toEqual({ deadline: 3_000 });
+    expect(admissionWindow(0, false, {})).toBeNull();
+  });
+
+  it("caps the carrier initialize by the admission budget", async () => {
+    const executable = writeFake("carrier-init-hang", `on("initialize", () => {});`);
+    const started = performance.now();
+
+    const opened = await open(
+      executable,
+      { initializeTimeoutMs: 60_000, admissionTimeoutMs: 300 },
+      factoryContext(),
+      launch(),
+    );
+
+    expect(performance.now() - started).toBeLessThan(5_000);
+    expect(opened.ok).toBe(false);
+    if (opened.ok) return;
+    expect(opened.code).toBe("CARRIER_UNAVAILABLE");
+    expect(opened.reclaim.treeState).toBe("gone");
+  });
+
+  it("spends slow launch/setup out of the carrier admission budget", async () => {
+    const executable = writeFake("carrier-slow-setup", `on("initialize", () => {});`);
+    const probe = trackTimers();
+    try {
+      const pending = openSdkSession(
+        {
+          home,
+          executable,
+          patch: join(home.identity.path, "sdk.yml"),
+          context: factoryContext(),
+          carrier: launch(),
+        },
+        {
+          initializeTimeoutMs: 60_000,
+          admissionTimeoutMs: 1_000,
+          promptTimeoutMs: 2_000,
+          processLifetimeMs: 10_000,
+          onLaunched: () => {
+            // Setup between spawn and the initialize timer spends the same budget.
+            const until = performance.now() + 400;
+            while (performance.now() < until) {
+              // Deliberate busy wait: this is the setup cost under test.
+            }
+          },
+        },
+      );
+      await vi.waitFor(
+        () => expect(probe.delays().some((delay) => delay > 300 && delay < 900)).toBe(true),
+        { timeout: 900 },
+      );
+      const opened = await pending;
+      expect(opened.ok).toBe(false);
+      if (opened.ok) return;
+      expect(opened.code).toBe("CARRIER_UNAVAILABLE");
+    } finally {
+      probe.restore();
+    }
+  });
+
+  it("opens only after the exact receipt and then prompts", async () => {
+    const carrier = launch();
+    const opened = await open(writeFake("carrier-ready", writeReceiptBody([MCP_TOOL_NAME])), {}, factoryContext(), carrier);
+
+    expect(opened.ok).toBe(true);
+    if (!opened.ok) return;
+    session = opened.session;
+    await expect(session.prompt("ping")).resolves.toMatchObject({ ok: true, result: { endKind: "completed" } });
+    expect(readRecord("prompts")).toEqual([
+      { sessionId: "resident", contentBlocks: [{ type: "text", text: "ping" }] },
+    ]);
+    await expect(session.close()).resolves.toBe("gone");
+  });
+
+  it("refuses proofs a re-anchored relative window would still accept", async () => {
+    // The fake publishes both proofs on `initialize`, before the caller reads its remainder. That
+    // sample stays real (a positive remainder), and every later sample is 10 s ahead: re-anchoring
+    // the remainder would place the bound ~10 s in the future and accept these proofs, while the
+    // original launch bound refuses them.
+    const carrier = launch();
+    const realNow = performance.now.bind(performance);
+    const clientProof = join(carrier.readyDir, "dsh-ready.json");
+    let withProof = 0;
+    const spy = vi.spyOn(performance, "now").mockImplementation(() => {
+      const real = realNow();
+      if (!existsSync(clientProof)) return real;
+      return withProof++ === 0 ? real : real + 10_000;
+    });
+    try {
+      const opened = await open(
+        writeFake("carrier-late-proof", writeReceiptBody([MCP_TOOL_NAME])),
+        { admissionTimeoutMs: 300 },
+        factoryContext(),
+        carrier,
+      );
+
+      expect(opened.ok).toBe(false);
+      if (opened.ok) return;
+      expect(opened.code).toBe("CARRIER_UNAVAILABLE");
+      expect(opened.reclaim.treeState).toBe("gone");
+      if (opened.reclaim.pgid !== null) expect(await awaitDead(opened.reclaim.pgid)).toBe(true);
+      // Both proofs were published by the child: the refusal is the crossed bound, not a missing proof.
+      expect(existsSync(join(carrier.readyDir, "mcp-ready.json"))).toBe(true);
+      expect(existsSync(clientProof)).toBe(true);
+      // No frame reached the tree, so no provider request could happen.
+      expect(() => readRecord("prompts")).toThrow();
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it("refuses the first prompt once the launch-relative deadline has passed", async () => {
+    const opened = await open(
+      writeFake("carrier-deadline", writeReceiptBody([MCP_TOOL_NAME])),
+      { admissionTimeoutMs: 300 },
+      factoryContext(),
+      launch(),
+    );
+
+    expect(opened.ok).toBe(true);
+    if (!opened.ok) return;
+    session = opened.session;
+    const until = performance.now() + 350;
+    while (performance.now() < until) {
+      // Deliberate busy wait: the admission budget expires after the session opened.
+    }
+
+    await expect(session.prompt("ping")).resolves.toMatchObject({ ok: false, code: "CARRIER_UNAVAILABLE" });
+    // No frame reached the tree, so no provider request could happen.
+    expect(() => readRecord("prompts")).toThrow();
+    expect(await awaitDead(session.pgid)).toBe(true);
+  });
+
+  it("refuses the first prompt when the deadline crosses inside the final proof read", async () => {
+    const opened = await open(
+      writeFake("carrier-slow-handoff", writeReceiptBody([MCP_TOOL_NAME])),
+      {
+        admissionTimeoutMs: 400,
+        admissionProbe: () => {
+          const until = performance.now() + 500;
+          while (performance.now() < until) {
+            // Deliberate busy wait: the proof read is the step that spends the budget.
+          }
+        },
+      },
+      factoryContext(),
+      launch(),
+    );
+
+    expect(opened.ok).toBe(true);
+    if (!opened.ok) return;
+    session = opened.session;
+    await expect(session.prompt("ping")).resolves.toMatchObject({ ok: false, code: "CARRIER_UNAVAILABLE" });
+    expect(() => readRecord("prompts")).toThrow();
+    expect(await awaitDead(session.pgid)).toBe(true);
+  });
+
+  it("refuses the first prompt when the invalidation is published inside the final proof read", async () => {
+    const carrier = launch();
+    const opened = await open(
+      writeFake("carrier-close-in-handoff", writeReceiptBody([MCP_TOOL_NAME])),
+      {
+        admissionProbe: () => {
+          // Both proofs exist; the loss lands between the accepted read and its resample.
+          writeFileSync(
+            join(carrier.readyDir, "dsh-closed.json"),
+            JSON.stringify({
+              factoryId: carrier.expected.factoryId,
+              attemptId: carrier.expected.attemptId,
+              serverName: carrier.expected.serverName,
+              state: "closed",
+              reason: "connection-lost",
+              closedAt: new Date().toISOString(),
+            }),
+          );
+        },
+      },
+      factoryContext(),
+      carrier,
+    );
+
+    expect(opened.ok).toBe(true);
+    if (!opened.ok) return;
+    session = opened.session;
+    await expect(session.prompt("ping")).resolves.toMatchObject({ ok: false, code: "CARRIER_UNAVAILABLE" });
+    expect(() => readRecord("prompts")).toThrow();
+    expect(await awaitDead(session.pgid)).toBe(true);
+  });
+
+  it("keeps the launch deadline out of later turns", async () => {
+    const opened = await open(
+      writeFake("carrier-later-turns", writeReceiptBody([MCP_TOOL_NAME])),
+      { admissionTimeoutMs: 300 },
+      factoryContext(),
+      launch(),
+    );
+
+    expect(opened.ok).toBe(true);
+    if (!opened.ok) return;
+    session = opened.session;
+    await expect(session.prompt("one")).resolves.toMatchObject({ ok: true });
+    const until = performance.now() + 350;
+    while (performance.now() < until) {
+      // Deliberate busy wait: the startup budget is past, the turn budget is not.
+    }
+    await expect(session.prompt("two")).resolves.toMatchObject({ ok: true });
+    expect(readRecord("prompts")).toHaveLength(2);
+  });
+
+  it("refuses a session whose receipt never arrives and kills the tree", async () => {
+    const opened = await openSdkSession(
+      { home, executable: writeFake("carrier-absent"), patch: join(home.identity.path, "sdk.yml"), context: factoryContext(), carrier: launch() },
+      { initializeTimeoutMs: 2_000, promptTimeoutMs: 2_000, processLifetimeMs: 10_000, admissionTimeoutMs: 200 },
+    );
+
+    expect(opened.ok).toBe(false);
+    if (opened.ok) return;
+    expect(opened.code).toBe("CARRIER_UNAVAILABLE");
+    expect(opened.reclaim.treeState).toBe("gone");
+    if (opened.reclaim.pgid !== null) expect(await awaitDead(opened.reclaim.pgid)).toBe(true);
+    expect(() => readRecord("prompts")).toThrow();
+  });
+
+  it("refuses a wrong roster before any prompt", async () => {
+    const opened = await open(
+      writeFake("carrier-wrong-roster", writeReceiptBody(["other_tool"])),
+      { admissionTimeoutMs: 200 },
+      factoryContext(),
+      launch(),
+    );
+
+    expect(opened.ok).toBe(false);
+    if (opened.ok) return;
+    expect(opened.code).toBe("CARRIER_UNAVAILABLE");
+    expect(() => readRecord("prompts")).toThrow();
+  });
+
+  it("refuses a session whose client acknowledgement never arrives", async () => {
+    // The server wrote its health receipt; the client never registered, so no session is promptable.
+    const opened = await open(
+      writeFake(
+        "carrier-server-only",
+        `
+import { readFileSync } from "node:fs";
+on("initialize", (frame) => {
+  const dir = process.env.MSTAR_FACTORY_READY_DIR;
+  const attemptId = JSON.parse(readFileSync(dir + "/attempt.json", "utf8")).attemptId;
+  writeFileSync(dir + "/mcp-ready.json", JSON.stringify({
+    factoryId: process.env.MSTAR_FACTORY_ID,
+    attemptId,
+    serverName: "factory",
+    protocolVersion: "2025-11-25",
+    tools: ${JSON.stringify(["escalate_to_human"])},
+    readyAt: new Date().toISOString(),
+  }));
+  reply(frame.id, { serverInfo: { name: "fake", version: "0" } });
+});
+`,
+      ),
+      { admissionTimeoutMs: 200 },
+      factoryContext(),
+      launch(),
+    );
+
+    expect(opened.ok).toBe(false);
+    if (opened.ok) return;
+    expect(opened.code).toBe("CARRIER_UNAVAILABLE");
+    expect(() => readRecord("prompts")).toThrow();
+  });
+
+  it("refuses a cached session prompt after the attempt's connection is lost", async () => {
+    const carrier = launch();
+    const opened = await open(writeFake("carrier-drop", writeReceiptBody([MCP_TOOL_NAME])), {}, factoryContext(), carrier);
+    expect(opened.ok).toBe(true);
+    if (!opened.ok) return;
+    session = opened.session;
+
+    await expect(session.prompt("turn one")).resolves.toMatchObject({ ok: true });
+    expect(readRecord("prompts")).toHaveLength(1);
+
+    // The plugin's monotonic invalidation: the registered tools stay present, only the proof changes.
+    writeFileSync(
+      join(carrier.readyDir, "dsh-closed.json"),
+      JSON.stringify({
+        factoryId: factoryContext().factoryId,
+        attemptId: ATTEMPT,
+        serverName: MCP_SERVER_NAME,
+        state: "closed",
+        reason: "connection-lost",
+        closedAt: new Date().toISOString(),
+      }),
+    );
+
+    await expect(session.prompt("turn two")).resolves.toMatchObject({
+      ok: false,
+      code: "CARRIER_UNAVAILABLE",
+      preWriteCarrierRefusal: true,
+    });
+    // No second frame reached the tree, so no second provider request could happen.
+    expect(readRecord("prompts")).toHaveLength(1);
+  });
+
+  it("keeps an already-aborted prompt a cancellation when the carrier is also dead", async () => {
+    const carrier = launch();
+    const opened = await open(
+      writeFake("carrier-dead-cancel", writeReceiptBody([MCP_TOOL_NAME])),
+      {},
+      factoryContext(),
+      carrier,
+    );
+    expect(opened.ok).toBe(true);
+    if (!opened.ok) return;
+    session = opened.session;
+    // The generation is dead before the prompt, exactly as the cached-session check would see it.
+    writeFileSync(
+      join(carrier.readyDir, "dsh-closed.json"),
+      JSON.stringify({
+        factoryId: factoryContext().factoryId,
+        attemptId: ATTEMPT,
+        serverName: MCP_SERVER_NAME,
+        state: "closed",
+        reason: "connection-lost",
+        closedAt: new Date().toISOString(),
+      }),
+    );
+
+    const cancel = new AbortController();
+    cancel.abort();
+    const outcome = await session.prompt("never sent", cancel.signal);
+
+    // Cancellation outranks the carrier readiness refusal: no carrier classification and no frame.
+    expect(outcome).toEqual({ ok: false, code: "CANCELLED", partial: null });
+    expect(() => readRecord("prompts")).toThrow();
+  });
+
+  it("maps an initialize failure on the carrier path to CARRIER_UNAVAILABLE", async () => {
+    const opened = await openSdkSession(
+      {
+        home,
+        executable: writeFake(
+          "carrier-init-error",
+          `on("initialize", (frame) => send({ jsonrpc: "2.0", id: frame.id, error: { code: -1 } }));`,
+        ),
+        patch: join(home.identity.path, "sdk.yml"),
+        context: factoryContext(),
+        carrier: launch(),
+      },
+      { initializeTimeoutMs: 2_000, promptTimeoutMs: 2_000, processLifetimeMs: 10_000, admissionTimeoutMs: 200 },
+    );
+
+    expect(opened.ok).toBe(false);
+    if (opened.ok) return;
+    expect(opened.code).toBe("CARRIER_UNAVAILABLE");
+    expect(opened.reclaim.treeState).toBe("gone");
   });
 });

@@ -598,6 +598,7 @@
       "name": "@deepseek-ai/dsh-tool-web"
     },
     {
+      "disabled": true,
       "id": "mcp-resources",
       "name": "@deepseek-ai/dsh-mcp-resources"
     },
@@ -661,6 +662,45 @@
         "headlessStartup"
       ],
       "name": "@deepseek-ai/dsh-headless"
+    },
+    {
+      "config": {
+        "args": [
+          {
+            "__jsExpr": "process.env.MSTAR_FACTORY_MCP_ENTRY"
+          }
+        ],
+        "closeTimeoutMs": 5000,
+        "command": {
+          "__jsExpr": "process.execPath"
+        },
+        "cwd": {
+          "__jsExpr": "process.env.MSTAR_FACTORY_DIR"
+        },
+        "env": {
+          "MSTAR_FACTORY_DIR": {
+            "__jsExpr": "process.env.MSTAR_FACTORY_DIR"
+          },
+          "MSTAR_FACTORY_ID": {
+            "__jsExpr": "process.env.MSTAR_FACTORY_ID"
+          },
+          "MSTAR_FACTORY_READY_DIR": {
+            "__jsExpr": "process.env.MSTAR_FACTORY_READY_DIR"
+          }
+        },
+        "expandTemplates": false,
+        "failOnStartupError": true,
+        "reconnect": {
+          "enabled": false
+        },
+        "serverName": "factory",
+        "startupTimeoutMs": 10000,
+        "toolCallTimeoutMs": 60000,
+        "toolLoading": "eager",
+        "transport": "stdio"
+      },
+      "id": "mcp-factory",
+      "name": "./factory-carrier-plugin.ts"
     }
   ]
 }

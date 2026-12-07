@@ -3,6 +3,7 @@
  * turns, the seal rule and restart accounting. The Hub service wires it; the route never does.
  */
 import {
+  appendArchiveEntries,
   appendArchiveEntry,
   appendEpisodeTransition,
   appendModelCall,
@@ -15,7 +16,6 @@ import {
   openEpisode,
   recordEpisodeProcess,
   type FactoryId,
-  type HumanTurnClaim,
   type LeaseDb,
 } from "@mstar-factory/node";
 import { neutralizeMarkers } from "./dsh/framing.ts";
@@ -23,6 +23,13 @@ import { composeFirstInput } from "./dsh/layout.ts";
 import { treeState, type TreeState } from "./dsh/process.ts";
 import { redact } from "./dsh/redact.ts";
 import type { PromptOutcome, PromptResult, SdkOpenOutcome, SdkSession } from "./dsh/sdk-runner.ts";
+import {
+  carrierUnavailable,
+  type CarrierHealth,
+  type CarrierLaunch,
+  type CarrierUnavailableOutcome,
+  type FactoryCarrier,
+} from "./factory-carrier.ts";
 import {
   EPISODE_GROWTH_BOUND_BYTES,
   EPISODE_RESERVED_MARGIN_BYTES,
@@ -51,6 +58,9 @@ export const EPISODE_BOUNDS = {
   initializeTimeoutMs: 60_000,
 } as const;
 
+/** How often an in-flight turn re-checks its carrier while a session exposes one. */
+const CARRIER_WATCH_MS = 250;
+
 /** The seal rule's whole input. No usage or cache field, by type: the list below is checked at compile time. */
 export interface SealInput {
   readonly now: number;
@@ -70,7 +80,13 @@ export function sealDecision(input: SealInput): SealReason | null {
   return null;
 }
 
-export type TurnRefusal = "unmeasurable" | "over-bound" | "sdk-unavailable" | "latched" | "hub-stopping";
+export type TurnRefusal =
+  | "unmeasurable"
+  | "over-bound"
+  | "sdk-unavailable"
+  | "carrier-unavailable"
+  | "latched"
+  | "hub-stopping";
 
 export type TurnAdmission =
   | { readonly status: "admitted"; readonly turnId: string; readonly humanSequence: number }
@@ -83,7 +99,13 @@ export interface ResidentDeps {
   readonly factoryId: FactoryId;
   readonly lease: ChildLease;
   /** Launches and initializes one session; a refused open carries its reclaim proof and never throws. The holder passes `onLaunched` to record the pgid. */
-  readonly open: (signal: AbortSignal, onLaunched: (pgid: number) => void) => Promise<SdkOpenOutcome>;
+  readonly open: (
+    signal: AbortSignal,
+    onLaunched: (pgid: number) => void,
+    launch?: CarrierLaunch,
+  ) => Promise<SdkOpenOutcome>;
+  /** The factory's carrier composition; its attempt receipt gates the first prompt. */
+  readonly carrier?: FactoryCarrier;
   /** The `sdk` start assertion, run before an episode is opened. */
   readonly assert: () => boolean;
   /** Timestamp seam; production is `Date.now`. */
@@ -269,7 +291,7 @@ export function createRestartRecovery(
 
 /** Builds the holder and settles restart accounting once, before the first `submit`. */
 export function createResidentEpisode(deps: ResidentDeps): ResidentEpisode {
-  const { db, factoryId, lease, open, assert, now = Date.now, onAlarm } = deps;
+  const { db, factoryId, lease, open, assert, carrier, now = Date.now, onAlarm } = deps;
 
   let episode: ResidentState | null = null;
   let inFlight = false;
@@ -407,12 +429,35 @@ export function createResidentEpisode(deps: ResidentDeps): ResidentEpisode {
     await ensureReclaim(pendingSeal ?? reason);
   };
 
+  /**
+   * The cached generation's carrier proof, or `undefined` when there is no cached session. The
+   * pinned client keeps its tools registered after a disconnect, so this pair is the only evidence.
+   */
+  const cachedHealth = (): CarrierHealth | undefined => episode?.session?.carrier;
+
+  /** One deduplicated alarm for a generation the probe already proved dead. */
+  const alarmDead = (attemptId: string): void => {
+    try {
+      carrier?.recordUnavailableAlarm(attemptId);
+    } catch {
+      // Unconfirmed alarm persistence still refuses: the turn must not reach a dead carrier.
+    }
+  };
+
   const armIdle = (): void => {
     clearIdle();
     if (stopping || episode === null) return;
     const timer = setTimeout(() => {
       idleTimer = null;
       if (stopping || episode === null || admitting !== null || inFlight) return;
+      // A dead carrier is not an idle episode: sealing it as idle-bound would discard the evidence
+      // and leave a generation whose loss was never recorded. Record the alarm, seal, and reclaim.
+      const health = cachedHealth();
+      if (health !== undefined && !health.ready()) {
+        alarmDead(health.attemptId);
+        void seal("turn-failed").catch(() => alarm("resident idle seal failed"));
+        return;
+      }
       void seal("idle-bound").catch(() => alarm("resident idle seal failed"));
     }, EPISODE_BOUNDS.idleBoundMs);
     timer.unref?.();
@@ -447,8 +492,18 @@ export function createResidentEpisode(deps: ResidentDeps): ResidentEpisode {
     session: SdkSession,
     reason: SealReason,
     at: string,
+    partial: PromptResult | null = null,
+    outcomeText: string = OUTCOME_TURN_ABORTED,
   ): Promise<void> => {
-    writeAborted(state, handle.ordinal, at);
+    // A failed turn keeps whatever it had already streamed. The partial reply and its aborted
+    // outcome are written in one transaction, so recovery can never see an orphan reply row and
+    // read it as a completed answer.
+    const observed = partial === null ? "" : neutralizeMarkers(redact(partial.text));
+    const base = { factoryId, wakeId: state.episodeId, attempt: handle.ordinal, occurredAt: at };
+    appendArchiveEntries(db, [
+      ...(observed.length === 0 ? [] : [{ ...base, kind: "reply" as const, text: observed }]),
+      { ...base, kind: "outcome" as const, text: outcomeText },
+    ]);
     let proof: TreeState = "unverified";
     try {
       proof = await session.kill();
@@ -472,6 +527,20 @@ export function createResidentEpisode(deps: ResidentDeps): ResidentEpisode {
       controller.abort();
       void session.kill();
     }, EPISODE_BOUNDS.turnDeadlineMs);
+    // A carrier that dies after provider admission aborts the in-flight turn: the pinned runtime's
+    // own shutdown can outlast the disconnect, so the observation has to be made here.
+    const health = session.carrier;
+    let watcher: NodeJS.Timeout | null = null;
+    if (health !== undefined) {
+      watcher = setInterval(() => {
+        if (health.ready()) return;
+        if (watcher !== null) clearInterval(watcher);
+        watcher = null;
+        controller.abort();
+        void session.kill();
+      }, CARRIER_WATCH_MS);
+      watcher.unref?.();
+    }
     let outcome: PromptOutcome;
     try {
       outcome = await session.prompt(
@@ -482,6 +551,7 @@ export function createResidentEpisode(deps: ResidentDeps): ResidentEpisode {
       outcome = { ok: false, code: "CANCELLED", partial: null };
     } finally {
       clearTimeout(timer);
+      if (watcher !== null) clearInterval(watcher);
     }
     const result = outcome.ok ? outcome.result : outcome.partial;
     if (result !== null) recordUsage(turnId, state.episodeId, result);
@@ -507,7 +577,17 @@ export function createResidentEpisode(deps: ResidentDeps): ResidentEpisode {
 
     // Any non-completed turn leaves a session the driver no longer trusts (a refusal reclaims its
     // tree): the proof comes from the reclaim ladder and the episode never reuses the session.
-    await failTurn(state, handle, session, pendingSeal ?? "turn-failed", timestamp());
+    // A carrier refusal that wrote no frame is pre-provider only while this session has prompted
+    // nothing: it takes the shared outcome and alarm, never the generic abort. A session that already
+    // prompted stays on the aborted copy and records only the deduplicated alarm.
+    if (!outcome.ok && outcome.preWriteCarrierRefusal === true) {
+      const attemptId = `${state.episodeId}:${handle.ordinal}`;
+      const failure = first ? carrierUnavailable(carrier, attemptId) : undefined;
+      if (failure === undefined) alarmDead(attemptId);
+      await failTurn(state, handle, session, pendingSeal ?? "turn-failed", timestamp(), result, failure?.message);
+      return;
+    }
+    await failTurn(state, handle, session, pendingSeal ?? "turn-failed", timestamp(), result);
   };
 
   // Restart accounting: an episode whose process outlived the Hub is closed, never adopted.
@@ -527,16 +607,29 @@ export function createResidentEpisode(deps: ResidentDeps): ResidentEpisode {
       if (assert()) return true;
       if (!unavailableAlarmed) {
         unavailableAlarmed = true;
-        alarm("sdk-unavailable");
+        alarm("carrier-unavailable");
       }
       return false;
     };
 
-    if (episode === null && !ensureSdk()) return refuse("sdk-unavailable");
+    // A static profile/context refusal stays pre-claim: no intent, child, prompt, or carrier alarm.
+    if (episode === null && !ensureSdk()) return refuse("carrier-unavailable");
 
     const existing = findHumanTurn(db, { factoryId, turnId: input.turnId });
     if (existing !== undefined) {
       return { status: "duplicate", turnId: input.turnId, humanSequence: existing.humanSequence };
+    }
+
+    // A cached generation whose carrier died is refused before any rotation or idle seal: rotating
+    // first would spend a fresh claim and a replacement launch over a dead generation. The pinned
+    // client keeps its tools registered after a disconnect, so only the receipt pair proves liveness.
+    // One deduplicated alarm is recorded and the pre-provider `providerRequested: false` copy is not
+    // reused: this episode already performed a provider request.
+    const health = cachedHealth();
+    if (health !== undefined && !health.ready()) {
+      alarmDead(health.attemptId);
+      await seal("turn-failed");
+      return refuse("carrier-unavailable");
     }
 
     if (!measurement.ok) {
@@ -546,7 +639,7 @@ export function createResidentEpisode(deps: ResidentDeps): ResidentEpisode {
       tail = freshTail();
       measurement = measure(tail, [], candidate);
       if (!measurement.ok) return refuse(measurement.refusal);
-      if (!ensureSdk()) return refuse("sdk-unavailable");
+      if (!ensureSdk()) return refuse("carrier-unavailable");
     }
 
     if (episode !== null) {
@@ -564,6 +657,10 @@ export function createResidentEpisode(deps: ResidentDeps): ResidentEpisode {
         if (!measurement.ok) return refuse(measurement.refusal);
       }
     }
+
+    // A rotation sealed the old episode: the replacement must prove the carrier prerequisites
+    // again before it opens, claims, or launches anything.
+    if (episode === null && !ensureSdk()) return refuse("carrier-unavailable");
 
     const text = neutralizeMarkers(redact(input.text));
 
@@ -642,15 +739,55 @@ export function createResidentEpisode(deps: ResidentDeps): ResidentEpisode {
         let live = current.session;
         const first = live === null;
         if (live === null) {
-          const opened = await open(controller.signal, (pgid) => {
-            recordEpisodeProcess(db, { factoryId, episodeId: current.episodeId, pgid });
-          });
-          if (!opened.ok) {
+          // `<episodeId>:<ordinal>` is the claimed attempt; its receipt is the only prompt authority.
+          const attemptId = `${current.episodeId}:${turnHandle.ordinal}`;
+          let launch: CarrierLaunch | undefined;
+          let unready: CarrierUnavailableOutcome | undefined;
+          if (carrier !== undefined) {
+            try {
+              launch = carrier.attempt(attemptId);
+            } catch {
+              unready = carrierUnavailable(carrier, attemptId);
+            }
+          }
+          const opened =
+            unready === undefined
+              ? await open(
+                  controller.signal,
+                  (pgid) => {
+                    recordEpisodeProcess(db, { factoryId, episodeId: current.episodeId, pgid });
+                  },
+                  launch,
+                )
+              : undefined;
+          if (opened === undefined || !opened.ok) {
             const reason: SealReason = pendingSeal ?? "turn-failed";
-            writeAborted(current, turnHandle.ordinal, timestamp());
+            // A carrier launch that definitely failed before any prompt is the shared carrier
+            // outcome, not an ordinary aborted turn; cancellation and post-request failures stay distinct.
+            const preProvider =
+              opened !== undefined &&
+              launch !== undefined &&
+              (opened.code === "CARRIER_UNAVAILABLE" ||
+                opened.code === "HOME_CHANGED" ||
+                opened.code === "LAUNCH_FAILED");
+            const failure =
+              unready ?? (preProvider ? carrierUnavailable(carrier, attemptId) : undefined);
+            if (failure !== undefined) {
+              // The carrier outcome is the turn's product-visible failure; the rotation row below is the seal.
+              appendArchiveEntry(db, {
+                factoryId,
+                wakeId: current.episodeId,
+                attempt: turnHandle.ordinal,
+                kind: "outcome",
+                occurredAt: timestamp(),
+                text: failure.message,
+              });
+            } else {
+              writeAborted(current, turnHandle.ordinal, timestamp());
+            }
             endTurn(turnHandle);
             // The claim is spent: the caller owns an admitted turn whose failure is durable.
-            await ensureReclaim(reason, opened.reclaim.treeState ?? "gone");
+            await ensureReclaim(reason, opened?.reclaim.treeState ?? "gone");
             return;
           }
           live = opened.session;

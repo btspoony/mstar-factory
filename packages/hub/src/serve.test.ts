@@ -14,7 +14,7 @@ import {
 } from "node:fs";
 import { createServer, type Server } from "node:net";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
@@ -38,10 +38,11 @@ import {
 import type { GuardReport } from "./dsh/guard.js";
 import { openManagedHome, resolveManagedHome, type ManagedHome } from "./dsh/managed-home.js";
 import { createRunner } from "./dsh/runner.js";
-import { openHome } from "./dsh/snapshot.js";
+import { openHome, PROFILE_PATCHES } from "./dsh/snapshot.js";
 import {
   createForemanEpisodeService,
   EVENT_TEXT,
+  OUTCOME_CARRIER_UNAVAILABLE,
   OUTCOME_SEALED,
   type ForemanEpisodeService,
 } from "./foreman-episode.js";
@@ -1578,13 +1579,30 @@ describe("hub episode wiring", () => {
     }
   }
 
+  /**
+   * The pinned client entry the managed runtime provides. The plugin cannot be proven without it, so
+   * a fixture home gets the one readable file the Hub resolves and containment-checks.
+   */
+  function fakeMcpClientEntry(runtime: SigninRuntime): string {
+    // A resolvable package entry inside the home that handed the runtime over.
+    const dir = join(runtime.dshHome.path, "node_modules", "@deepseek-ai", "dsh-mcp-client");
+    mkdirSync(join(dir, "lib"), { recursive: true });
+    writeFileSync(join(dir, "package.json"), JSON.stringify({ name: "@deepseek-ai/dsh-mcp-client", main: "lib/index.js" }));
+    writeFileSync(join(dir, "lib", "index.js"), "export class McpClientHost {}\n");
+    return join(dir, "lib", "index.js");
+  }
+
   it("builds the resident turn surface over the managed runtime", async () => {
     const handedOver = await managedRuntime();
     const state = stateDir();
     const hub = await startListener(
       { dir: state },
       0,
-      trackingSeams({ runtime: handedOver, createSignin: () => stubSignin() }),
+      trackingSeams({
+        runtime: handedOver,
+        createSignin: () => stubSignin(),
+        mcpClientEntry: fakeMcpClientEntry(handedOver),
+      }),
     );
     try {
       expect(hub.episodes?.turn).toBeTypeOf("function");
@@ -1604,7 +1622,7 @@ describe("hub episode wiring", () => {
         { timeout: 5_000 },
       );
       expect(archiveRows().slice(1).map((row) => row.text)).toEqual([
-        "human turn ended without a reply",
+        OUTCOME_CARRIER_UNAVAILABLE,
         "episode sealed (turn-failed), child reclaimed",
       ]);
       await vi.waitFor(
@@ -1627,13 +1645,17 @@ describe("hub episode wiring", () => {
     const hub = await startListener(
       { dir: state },
       0,
-      trackingSeams({ runtime: handedOver, createSignin: () => stubSignin() }),
+      trackingSeams({
+        runtime: handedOver,
+        createSignin: () => stubSignin(),
+        mcpClientEntry: fakeMcpClientEntry(handedOver),
+      }),
     );
     try {
       const factory = factoryId("factory-1");
       const result = await hub.episodes!.turn!({ factoryId: factory, turnId: "turn-1", text: "hello" });
 
-      expect(result).toEqual({ status: "refused", reason: "sdk-unavailable" });
+      expect(result).toEqual({ status: "refused", reason: "carrier-unavailable" });
       const count = (table: string): number => {
         // node:sqlite returns an untyped row; the aggregate alias is fixed by this query.
         const row = hub.db.connection
@@ -1646,6 +1668,433 @@ describe("hub episode wiring", () => {
       expect(count("foreman_episode_transitions")).toBe(0);
     } finally {
       await stop(hub.server, hub.db);
+    }
+  });
+
+  it("refuses admission when the managed client target moves out of the home after construction", async () => {
+    const handedOver = await managedRuntime();
+    const state = stateDir();
+    const entry = fakeMcpClientEntry(handedOver);
+    // `entry` is `<package>/lib/index.js`; `dirname(entry)` is the `lib` directory.
+    expect(entry.endsWith(join("lib", "index.js"))).toBe(true);
+    // No `mcpClientEntry` seam: the production resolver is the code under test.
+    const hub = await startListener(
+      { dir: state },
+      0,
+      trackingSeams({ runtime: handedOver, createSignin: () => stubSignin() }),
+    );
+    try {
+      const factory = factoryId("factory-1");
+      const home = realpathSync(handedOver.dshHome.path);
+      expect(realpathSync(entry).startsWith(`${home}${sep}`)).toBe(true);
+      const claims = (): number =>
+        (
+          hub.db.connection
+            .prepare("SELECT COUNT(*) AS count FROM foreman_turn_claims WHERE factory_id = ?")
+            .get(factory) as unknown as { readonly count: number }
+        ).count;
+
+      // Positive control through the same production path: with the in-home entry intact, admission
+      // passes and the turn is claimed before any launch is attempted.
+      const first = await hub.episodes!.turn!({ factoryId: factory, turnId: "turn-0", text: "hello" });
+      expect(first).toEqual({ status: "admitted", turnId: "turn-0", humanSequence: 1 });
+      expect(claims()).toBe(1);
+      // The launch then fails (the fixture runtime has no executable); let the episode settle first.
+      await vi.waitFor(() => expect(hub.episodes?.conversationState?.(factory)?.inFlight).toBe(false), {
+        timeout: 10_000,
+      });
+
+      // Replace `lib` with a link to an out-of-home directory that exposes that same file name.
+      const outside = join(stateDir(), "outside-client");
+      mkdirSync(outside, { recursive: true });
+      writeFileSync(join(outside, "index.js"), "export class McpClientHost {}\n");
+      const lib = dirname(entry);
+      rmSync(lib, { recursive: true, force: true });
+      symlinkSync(outside, lib, "dir");
+      // The real entry is now the outside file, still readable through the link.
+      const linked = join(lib, "index.js");
+      expect(readFileSync(linked, "utf8")).toContain("McpClientHost");
+      expect(realpathSync(linked).startsWith(`${home}${sep}`)).toBe(false);
+
+      // The same admission path now refuses before a claim: no new claim row exists.
+      const turn = await hub.episodes!.turn!({ factoryId: factory, turnId: "turn-1", text: "hello" });
+      expect(turn).toEqual({ status: "refused", reason: "carrier-unavailable" });
+      expect(claims()).toBe(1);
+    } finally {
+      await stop(hub.server, hub.db);
+    }
+  });
+
+  it("refuses both admissions before the claim when the MCP entrypoint is missing", async () => {
+    const handedOver = await managedRuntime();
+    const state = stateDir();
+    const hub = await startListener(
+      { dir: state },
+      0,
+      trackingSeams({
+        runtime: handedOver,
+        createSignin: () => stubSignin(),
+        mcpEntry: join(state, "missing-factory-mcp.ts"),
+      }),
+    );
+    try {
+      const factory = factoryId("factory-1");
+      const wake = await hub.episodes!.wake!({
+        factoryId: factory,
+        cellId: cellId("cell-1"),
+        event: "cell.ready",
+      });
+      expect(wake).toEqual({ status: "refused", reason: "carrier-unavailable" });
+
+      const turn = await hub.episodes!.turn!({ factoryId: factory, turnId: "turn-1", text: "hello" });
+      expect(turn).toEqual({ status: "refused", reason: "carrier-unavailable" });
+
+      const count = (table: string): number => {
+        const row = hub.db.connection
+          .prepare(`SELECT COUNT(*) AS count FROM ${table} WHERE factory_id = ?`)
+          .get(factory) as unknown as { readonly count: number };
+        return row.count;
+      };
+      expect(count("foreman_wake_claims")).toBe(0);
+      expect(count("foreman_turn_claims")).toBe(0);
+      expect(count("foreman_archive")).toBe(0);
+      expect(count("foreman_episode_transitions")).toBe(0);
+      // The prerequisite refused before tenancy resolution: no factory state was created.
+      expect(existsSync(join(state, "factories", factory, "notepad.sqlite"))).toBe(false);
+    } finally {
+      await stop(hub.server, hub.db);
+    }
+  });
+
+  it.each([
+    ["headless", "missing"],
+    ["headless", "invalid"],
+    ["sdk", "missing"],
+    ["sdk", "invalid"],
+  ] as const)(
+    "refuses %s admission before the claim when the %s YAML profile cannot load",
+    async (profile, kind) => {
+      const handedOver = await managedRuntime();
+      const state = stateDir();
+      const broken =
+        kind === "missing"
+          ? join(state, `missing-${profile}.yml`)
+          : join(state, `invalid-${profile}.yml`);
+      if (kind === "invalid") writeFileSync(broken, "- id: [\n");
+      const profiles =
+        profile === "headless"
+          ? { headless: broken, sdk: PROFILE_PATCHES.sdk }
+          : { headless: PROFILE_PATCHES.headless, sdk: broken };
+      const hub = await startListener(
+        { dir: state },
+        0,
+        trackingSeams({
+          runtime: handedOver,
+          createSignin: () => stubSignin(),
+          profiles,
+        }),
+      );
+      try {
+        const factory = factoryId("factory-1");
+        if (profile === "headless") {
+          const wake = await hub.episodes!.wake!({
+            factoryId: factory,
+            cellId: cellId("cell-1"),
+            event: "cell.ready",
+          });
+          expect(wake).toEqual({ status: "refused", reason: "carrier-unavailable" });
+        } else {
+          const turn = await hub.episodes!.turn!({ factoryId: factory, turnId: "turn-1", text: "hello" });
+          expect(turn).toEqual({ status: "refused", reason: "carrier-unavailable" });
+        }
+
+        const count = (table: string): number => {
+          const row = hub.db.connection
+            .prepare(`SELECT COUNT(*) AS count FROM ${table} WHERE factory_id = ?`)
+            .get(factory) as unknown as { readonly count: number };
+          return row.count;
+        };
+        expect(count("foreman_wake_claims")).toBe(0);
+        expect(count("foreman_turn_claims")).toBe(0);
+        expect(count("foreman_archive")).toBe(0);
+        expect(count("foreman_episode_transitions")).toBe(0);
+        expect(existsSync(join(state, "factories", factory, "notepad.sqlite"))).toBe(false);
+      } finally {
+        await stop(hub.server, hub.db);
+      }
+    },
+  );
+
+  /** Moves the carrier row out of its `insert:` wrapper into a normal patch position. */
+  function moveCarrierToPatch(text: string): string {
+    const start = text.indexOf("- insert:");
+    const end = text.indexOf("- id: mcp-resources");
+    if (start < 0 || end <= start) throw new Error("the carrier insert block is missing");
+    const moved = text
+      .slice(start, end)
+      .replace("- insert:\n", "")
+      .split("\n")
+      .map((line) => (line.startsWith("    ") ? line.slice(4) : line))
+      .join("\n");
+    return `${text.slice(0, start)}${text.slice(end)}${moved}`;
+  }
+
+  it("refuses parseable overlays that break the full launch boundary", async () => {
+    const headless = PROFILE_PATCHES.headless;
+    const sdk = PROFILE_PATCHES.sdk;
+    if (headless === null || sdk === null) throw new Error("the tracked profiles are missing");
+    const headlessText = readFileSync(headless, "utf8");
+    const sdkText = readFileSync(sdk, "utf8");
+    const cases = [
+      {
+        profile: "headless" as const,
+        name: "missing args",
+        text: headlessText.replace(
+          "        args:\n          - !!js process.env.MSTAR_FACTORY_MCP_ENTRY\n",
+          "",
+        ),
+      },
+      {
+        profile: "headless" as const,
+        name: "disabled carrier row",
+        text: headlessText.replace(
+          "    - id: mcp-factory\n",
+          "    - id: mcp-factory\n      disabled: true\n",
+        ),
+      },
+      {
+        profile: "headless" as const,
+        name: "extra enabled MCP row",
+        text: `${headlessText}\n- id: mcp-extra\n  name: '@deepseek-ai/dsh-mcp-extra'\n`,
+      },
+      {
+        profile: "headless" as const,
+        name: "re-enabled shell row",
+        text: headlessText.replace("- id: tool-bash\n  disabled: true", "- id: tool-bash\n  disabled: false"),
+      },
+      {
+        profile: "headless" as const,
+        name: "removed shell closure",
+        text: headlessText.replace("- id: tool-bash\n  disabled: true\n", ""),
+      },
+      {
+        profile: "headless" as const,
+        name: "removed carrier insert",
+        text: headlessText.replace("- insert:", "- inserted:"),
+      },
+      {
+        profile: "headless" as const,
+        name: "dropped shell disabled flag",
+        text: headlessText.replace("- id: tool-bash\n  disabled: true\n", "- id: tool-bash\n"),
+      },
+      {
+        profile: "headless" as const,
+        name: "dropped carrier config field",
+        text: headlessText.replace("        failOnStartupError: true\n", ""),
+      },
+      {
+        profile: "headless" as const,
+        name: "carrier moved to patch position",
+        text: moveCarrierToPatch(headlessText),
+      },
+      {
+        profile: "headless" as const,
+        name: "nonexistent insert target",
+        text: headlessText.replace("- insert:\n", "- id: missing-group\n  insert:\n"),
+      },
+      {
+        profile: "headless" as const,
+        name: "mismatched insert target",
+        text: headlessText.replace("- insert:\n", "- id: mcp-resources\n  insert:\n"),
+      },
+      {
+        profile: "headless" as const,
+        name: "extra insert with a missing target",
+        text: `${headlessText}\n- id: missing-group\n  insert:\n    - id: extra-row\n      name: '@deepseek-ai/dsh-extra'\n`,
+      },
+      {
+        profile: "headless" as const,
+        name: "extra insert with a non-group target",
+        text: `${headlessText}\n- id: mcp-resources\n  insert:\n    - id: extra-row\n      name: '@deepseek-ai/dsh-extra'\n`,
+      },
+      {
+        profile: "headless" as const,
+        name: "forward-referenced insert target",
+        text: `${headlessText}\n- id: late-group\n  insert:\n    - id: forward-row\n      name: '@deepseek-ai/dsh-forward'\n\n- insert:\n    - id: late-group\n      group: true\n      config: []\n`,
+      },
+      {
+        profile: "headless" as const,
+        name: "empty overlay",
+        text: "[]\n",
+      },
+      {
+        profile: "headless" as const,
+        name: "drifted permission default",
+        text: headlessText.replace(
+          "    defaultPreset: factory-workspace-write",
+          "    defaultPreset: workspace-write",
+        ),
+      },
+      {
+        profile: "sdk" as const,
+        name: "enabled manager",
+        text: sdkText.replace("- id: mcp-manager\n  disabled: true", "- id: mcp-manager\n  disabled: false"),
+      },
+      {
+        profile: "sdk" as const,
+        name: "wrong startup wait",
+        text: sdkText.replace("startupWaitMs: 0", "startupWaitMs: 5000"),
+      },
+      {
+        profile: "sdk" as const,
+        name: "re-enabled native file row",
+        text: sdkText.replace("- id: tool-fs\n  disabled: true", "- id: tool-fs\n  disabled: false"),
+      },
+      {
+        profile: "sdk" as const,
+        name: "removed native closure",
+        text: sdkText.replace("- id: tool-fs\n  disabled: true\n", ""),
+      },
+      {
+        profile: "sdk" as const,
+        name: "removed carrier insert",
+        text: sdkText.replace("- insert:", "- inserted:"),
+      },
+      {
+        profile: "sdk" as const,
+        name: "dropped native disabled flag",
+        text: sdkText.replace("- id: tool-fs\n  disabled: true\n", "- id: tool-fs\n"),
+      },
+      {
+        profile: "sdk" as const,
+        name: "dropped carrier config field",
+        text: sdkText.replace("        closeTimeoutMs: 5000\n", ""),
+      },
+      {
+        profile: "sdk" as const,
+        name: "carrier moved to patch position",
+        text: moveCarrierToPatch(sdkText),
+      },
+      {
+        profile: "sdk" as const,
+        name: "nonexistent insert target",
+        text: sdkText.replace("- insert:\n", "- id: missing-group\n  insert:\n"),
+      },
+      {
+        profile: "sdk" as const,
+        name: "mismatched insert target",
+        text: sdkText.replace("- insert:\n", "- id: mcp-resources\n  insert:\n"),
+      },
+      {
+        profile: "sdk" as const,
+        name: "extra insert with a missing target",
+        text: `${sdkText}\n- id: missing-group\n  insert:\n    - id: extra-row\n      name: '@deepseek-ai/dsh-extra'\n`,
+      },
+      {
+        profile: "sdk" as const,
+        name: "extra insert with a non-group target",
+        text: `${sdkText}\n- id: mcp-resources\n  insert:\n    - id: extra-row\n      name: '@deepseek-ai/dsh-extra'\n`,
+      },
+      {
+        profile: "sdk" as const,
+        name: "forward-referenced insert target",
+        text: `${sdkText}\n- id: late-group\n  insert:\n    - id: forward-row\n      name: '@deepseek-ai/dsh-forward'\n\n- insert:\n    - id: late-group\n      group: true\n      config: []\n`,
+      },
+      {
+        profile: "sdk" as const,
+        name: "empty overlay",
+        text: "[]\n",
+      },
+      {
+        profile: "sdk" as const,
+        name: "drifted approval policy",
+        text: sdkText.replace(
+          "- id: approval\n  config:\n    policy: never",
+          "- id: approval\n  config:\n    policy: ask",
+        ),
+      },
+      {
+        profile: "sdk" as const,
+        name: "reopened condensation row",
+        text: sdkText.replace(
+          "- id: compaction-basic\n  disabled: true",
+          "- id: compaction-basic\n  disabled: false",
+        ),
+      },
+      {
+        profile: "headless" as const,
+        name: "enabled insert outside the pinned boundary",
+        text: `${headlessText}\n- insert:\n    - id: plugin-extra\n      name: '@deepseek-ai/dsh-extra'\n`,
+      },
+      {
+        profile: "headless" as const,
+        name: "field added to a normative row",
+        text: headlessText.replace("- id: system-prompt\n  config:", "- id: system-prompt\n  disabled: false\n  config:"),
+      },
+      {
+        profile: "sdk" as const,
+        name: "enabled row outside the pinned boundary",
+        text: `${sdkText}\n- id: timer\n  config:\n    tickMs: 1\n`,
+      },
+      {
+        profile: "headless" as const,
+        name: "model row names another plugin",
+        text: `${headlessText}\n- id: llm-pi-ai\n  name: '@deepseek-ai/dsh-extra'\n`,
+      },
+      {
+        profile: "sdk" as const,
+        name: "model row names another plugin",
+        text: `${sdkText}\n- id: llm-pi-ai\n  name: '@deepseek-ai/dsh-extra'\n`,
+      },
+    ];
+    for (const item of cases) {
+      const source = item.profile === "headless" ? headlessText : sdkText;
+      expect(item.text, item.name).not.toBe(source);
+    }
+
+    for (const item of cases) {
+      const handedOver = await managedRuntime();
+      const state = stateDir();
+      const broken = join(state, `broken-${item.profile}-${item.name.replaceAll(" ", "-")}.yml`);
+      writeFileSync(broken, item.text);
+      const profiles =
+        item.profile === "headless"
+          ? { headless: broken, sdk }
+          : { headless, sdk: broken };
+      const hub = await startListener(
+        { dir: state },
+        0,
+        trackingSeams({ runtime: handedOver, createSignin: () => stubSignin(), profiles }),
+      );
+      try {
+        const factory = factoryId("factory-1");
+        if (item.profile === "headless") {
+          const wake = await hub.episodes!.wake!({
+            factoryId: factory,
+            cellId: cellId("cell-1"),
+            event: "cell.ready",
+          });
+          expect(wake, item.name).toEqual({ status: "refused", reason: "carrier-unavailable" });
+        } else {
+          const turn = await hub.episodes!.turn!({ factoryId: factory, turnId: "turn-1", text: "hello" });
+          expect(turn, item.name).toEqual({ status: "refused", reason: "carrier-unavailable" });
+        }
+        const count = (table: string): number => {
+          const row = hub.db.connection
+            .prepare(`SELECT COUNT(*) AS count FROM ${table} WHERE factory_id = ?`)
+            .get(factory) as unknown as { readonly count: number };
+          return row.count;
+        };
+        expect(count("foreman_wake_claims"), item.name).toBe(0);
+        expect(count("foreman_turn_claims"), item.name).toBe(0);
+        expect(count("foreman_archive"), item.name).toBe(0);
+        expect(count("foreman_episode_transitions"), item.name).toBe(0);
+        expect(existsSync(join(state, "factories", factory, "notepad.sqlite")), item.name).toBe(false);
+        // No attempt directory exists, so no child, prompt, or carrier alarm path was reached.
+        expect(existsSync(join(state, "factories", factory, "runtime")), item.name).toBe(false);
+      } finally {
+        await stop(hub.server, hub.db);
+      }
     }
   });
 
@@ -2211,7 +2660,11 @@ describe("hub episode wiring", () => {
     const hub = await startListener(
       { dir: state },
       0,
-      trackingSeams({ runtime: handedOver, createSignin: () => stubSignin() }),
+      trackingSeams({
+        runtime: handedOver,
+        createSignin: () => stubSignin(),
+        mcpClientEntry: fakeMcpClientEntry(handedOver),
+      }),
     );
     try {
       const created = await callHub(hub, "POST", "/factories", { name: "unsafe factory" });
@@ -2245,7 +2698,11 @@ describe("hub episode wiring", () => {
     const hub = await startListener(
       { dir: state },
       0,
-      trackingSeams({ runtime: handedOver, createSignin: () => stubSignin() }),
+      trackingSeams({
+        runtime: handedOver,
+        createSignin: () => stubSignin(),
+        mcpClientEntry: fakeMcpClientEntry(handedOver),
+      }),
     );
     try {
       const created = await callHub(hub, "POST", "/factories", { name: "broken notepad factory" });

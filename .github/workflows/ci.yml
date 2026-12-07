@@ -18,6 +18,10 @@ jobs:
           node-version: 24.22.3
           cache: pnpm
       - run: pnpm install --frozen-lockfile
+      - name: Install the pinned dsh runtime
+        run: |
+          npm install --global @deepseek-ai/dsh@0.2.3-alpha.3
+          echo "MSTAR_TEST_DSH_EXECUTABLE=$(npm root -g)/@deepseek-ai/dsh/lib/bin.js" >> "$GITHUB_ENV"
       - run: pnpm --filter @mstar-factory/desktop design:check
       - run: pnpm typecheck
       - run: pnpm test
@@ -36,4 +40,8 @@ jobs:
           node-version: 24.22.3
           cache: pnpm
       - run: pnpm install --frozen-lockfile
+      - name: Install the pinned dsh runtime
+        run: |
+          npm install --global @deepseek-ai/dsh@0.2.3-alpha.3
+          echo "MSTAR_TEST_DSH_EXECUTABLE=$(npm root -g)/@deepseek-ai/dsh/lib/bin.js" >> "$GITHUB_ENV"
       - run: pnpm e2e

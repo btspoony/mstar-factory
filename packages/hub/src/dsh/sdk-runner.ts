@@ -6,10 +6,14 @@
 import { createInterface } from "node:readline";
 import { PassThrough } from "node:stream";
 import type { FactoryRuntimeContext } from "@mstar-factory/node";
+import { awaitCarrierReceipt, type CarrierLaunch, type CarrierHealth } from "../factory-carrier.ts";
+import { acceptCarrierReady, admissionExpired, READINESS_WAIT_MS } from "../factory-mcp/readiness.ts";
+import { acceptClosedReceipt, readClosedReceiptFile } from "../factory-mcp/receipts.ts";
 import { guardedEnv } from "./guard.ts";
 import type { ManagedHome } from "./managed-home.ts";
 import {
   awaitTreeGone,
+  isAborted,
   launchTree,
   OUTPUT_LIMIT_BYTES,
   terminateAndReclaim,
@@ -28,6 +32,7 @@ export type SdkRunnerCode =
   | "BAD_FRAME"
   | "CHILD_EXITED"
   | "OUTPUT_BOUND"
+  | "CARRIER_UNAVAILABLE"
   | "CANCELLED";
 
 export interface SdkUsage {
@@ -53,7 +58,13 @@ export interface PromptResult {
 
 export type PromptOutcome =
   | { readonly ok: true; readonly result: PromptResult }
-  | { readonly ok: false; readonly code: SdkRunnerCode; readonly partial: PromptResult | null };
+  | {
+      readonly ok: false;
+      readonly code: SdkRunnerCode;
+      readonly partial: PromptResult | null;
+      /** No `session/prompt` frame was written: the carrier readiness check refused before the write. */
+      readonly preWriteCarrierRefusal?: true;
+    };
 
 /** What a failed open or a closed session proved about the tree it launched. */
 export interface ReclaimProof {
@@ -66,6 +77,11 @@ export interface ReclaimProof {
 export interface SdkSession {
   /** The process-group id of the launched tree: the key of every proof and record. */
   readonly pgid: number;
+  /**
+   * The factory path's carrier health; absent on a non-factory launch. A cached resident re-checks
+   * it before every prompt, because the pinned client keeps its tools registered after a disconnect.
+   */
+  readonly carrier?: CarrierHealth;
   /** One prompt turn; a second prompt is never sent while one is in flight (the caller serializes). */
   prompt(text: string, cancel?: AbortSignal): Promise<PromptOutcome>;
   /** Protocol `shutdown`, then stdin EOF, SIGTERM, SIGKILL; resolves once the tree is proven gone. */
@@ -87,6 +103,13 @@ export interface SdkRunnerTarget {
   readonly node?: string;
   /** The trusted factory tenancy the child receives; absent only for a non-factory launch. */
   readonly context?: FactoryRuntimeContext;
+  /** The attempt whose exact receipt must be accepted before the session is promptable. */
+  readonly carrier?: CarrierLaunch;
+  /**
+   * An explicit provider/model for `initialize`; production resolves it from the profile's default
+   * model row, and a local fixture names its mock route here.
+   */
+  readonly model?: { readonly provider: string; readonly model: string };
 }
 
 export interface SdkOpenOptions {
@@ -97,10 +120,37 @@ export interface SdkOpenOptions {
   readonly signal?: AbortSignal;
   /** Called synchronously once the tree exists, before `initialize` is written: the holder records the pgid here. */
   readonly onLaunched?: (pgid: number) => void;
+  /**
+   * The one launch-relative factory admission budget: `initialize`, the readiness receipt, and the
+   * first `session/prompt` share it, so a miss cannot stack two separate timers. Defaults to the
+   * 15 s factory budget.
+   */
+  readonly admissionTimeoutMs?: number;
+  /**
+   * Runs after the accepted dual-proof read and before the closed-marker read: the interleaving seam
+   * for a proof that lands inside the final first-prompt handoff read.
+   */
+  readonly admissionProbe?: () => void;
+  /** Runs between the closed-marker read and its evaluation: a slow read must not outrun the bound. */
+  readonly closedReadProbe?: () => void;
 }
 
 /** One session id per episode; the sdk wire has no create call (the Phase 0 smoke used a fixed id). */
 const SESSION_ID = "resident";
+
+/**
+ * The one launch-relative factory admission window, anchored before any spawn or process-record
+ * work so setup time is spent from the same budget. `initialize` and the readiness receipt share it,
+ * so a miss cannot stack two separate timers; a non-carrier launch keeps the general timeouts.
+ */
+export function admissionWindow(
+  startedAt: number,
+  carrier: boolean,
+  options: { readonly admissionTimeoutMs?: number },
+): { readonly deadline: number } | null {
+  if (!carrier) return null;
+  return { deadline: startedAt + (options.admissionTimeoutMs ?? READINESS_WAIT_MS) };
+}
 
 /** After stdin EOF: how long the runtime may take to exit before SIGTERM. */
 const CLOSE_EXIT_MS = 3_000;
@@ -478,6 +528,11 @@ class ResidentWire {
 /** Launches one tree, then `initialize`. A failure reports what its reclaim proved; it never leaves an unproven tree unreported. */
 export async function openSdkSession(target: SdkRunnerTarget, options: SdkOpenOptions): Promise<SdkOpenOutcome> {
   const { home } = target;
+  // The operator's cancel outranks every launch refusal, including a changed home.
+  if (isAborted(options.signal)) return { ok: false, code: "CANCELLED", reclaim: NO_PROCESS };
+  // The one factory admission window starts here, before the home checks, spawn, and process
+  // record, so all setup time is spent from the same budget.
+  const admission = admissionWindow(performance.now(), target.carrier !== undefined, options);
   try {
     home.verify();
   } catch {
@@ -490,7 +545,7 @@ export async function openSdkSession(target: SdkRunnerTarget, options: SdkOpenOp
   let child: TreeChild;
   try {
     child = launchTree(target.node ?? process.execPath, [target.executable, "--profile", "sdk", "--patch", target.patch], {
-      env: guardedEnv(home.identity.path, target.context),
+      env: guardedEnv(home.identity.path, target.context, target.carrier),
       deadlineMs: options.processLifetimeMs,
       stdin: true,
       ...(options.signal === undefined ? {} : { signal: options.signal }),
@@ -511,26 +566,116 @@ export async function openSdkSession(target: SdkRunnerTarget, options: SdkOpenOp
     return { ok: false, code: "LAUNCH_FAILED", reclaim: { pgid: child.pid, treeState } };
   }
   const wire = new ResidentWire(child, options.signal);
-  const initialize = wire.send("initialize", { cwd: process.cwd() });
-  const initTimer = wire.arm(options.initializeTimeoutMs, () => wire.fail("INIT_TIMEOUT"));
+  const initialize = wire.send("initialize", {
+    cwd: process.cwd(),
+    ...(target.model === undefined ? {} : { provider: target.model.provider, model: target.model.model }),
+  });
+  const initTimer = wire.arm(
+    admission === null
+      ? options.initializeTimeoutMs
+      : Math.max(0, Math.min(options.initializeTimeoutMs, admission.deadline - performance.now())),
+    () => wire.fail("INIT_TIMEOUT"),
+  );
   const answer = await initialize.answered;
   wire.disarm(initTimer);
   if (answer.kind !== "result") {
-    const code = answer.kind === "error" ? "BAD_FRAME" : answer.code;
+    let code = answer.kind === "error" ? "BAD_FRAME" : answer.code;
     // An error response is not a recorded frame shape: the session fails and its tree is reclaimed.
     if (answer.kind === "error") wire.fail("BAD_FRAME");
+    // A carrier launch proves readiness only through `initialize` plus the exact receipt; a failed
+    // initialize on that path is the same post-claim pre-provider failure.
+    if (target.carrier !== undefined && code !== "CANCELLED") code = "CARRIER_UNAVAILABLE";
     const treeState = await wire.reclaim();
     return { ok: false, code, reclaim: { pgid: child.pid, treeState } };
   }
 
+  // `initialize` succeeding names the server, not its tool roster: the plugin's acknowledgement
+  // that the client registered the exact generation is the second half of the proof, and no
+  // promptable session exists before both. The wait keeps the one absolute launch-relative factory
+  // admission bound: a relative remainder handed to the waiter would be re-anchored from a later
+  // clock sample, letting a late proof be accepted after the original cutoff.
+  if (target.carrier !== undefined && admission !== null) {
+    const verdict = await awaitCarrierReceipt({
+      readyDir: target.carrier.readyDir,
+      expected: target.carrier.expected,
+      deadline: admission.deadline,
+      ...(options.signal === undefined ? {} : { signal: options.signal }),
+      stop: () => wire.failure !== null,
+    });
+    if (!verdict.ok) {
+      const treeState = await wire.reclaim();
+      const code =
+        options.signal?.aborted === true || wire.failure === "CANCELLED" ? "CANCELLED" : "CARRIER_UNAVAILABLE";
+      return { ok: false, code, reclaim: { pgid: child.pid, treeState } };
+    }
+  }
+
+  // The health of the generation this session was admitted on: both ready proofs, no closed receipt.
+  const launched = target.carrier;
+  const carrier: CarrierHealth | undefined =
+    launched === undefined
+      ? undefined
+      : {
+          attemptId: launched.attemptId,
+          ready: () => acceptCarrierReady(launched.readyDir, launched.expected).ok,
+        };
+  // The first prompt is the launch handoff: it keeps the admission budget and the exact receipt
+  // pair. Every later turn is bounded by its own prompt timeout instead.
+  let handoff = admission !== null;
+
   const prompt = async (text: string, cancel?: AbortSignal): Promise<PromptOutcome> => {
-    const failure = wire.failure;
-    if (failure !== null) return { ok: false, code: failure, partial: null };
-    // A signal already aborted writes no frame; cancellation still owns the tree.
+    // An operator cancel outranks the carrier readiness refusal, as it outranks every launch
+    // refusal: an already-aborted signal writes no frame and stays a cancellation, never a
+    // pre-provider carrier outcome. Cancellation still owns the tree.
     if (cancel?.aborted === true) {
       wire.fail("CANCELLED");
       await wire.reclaiming;
       return { ok: false, code: "CANCELLED", partial: null };
+    }
+    const failure = wire.failure;
+    if (failure !== null) {
+      return {
+        ok: false,
+        code: failure,
+        partial: null,
+        ...(failure === "CARRIER_UNAVAILABLE" ? { preWriteCarrierRefusal: true as const } : {}),
+      };
+    }
+    const first = handoff;
+    handoff = false;
+    if (first && admission !== null && launched !== undefined) {
+      // Terminal conditions are resampled around the final proof read, never only before it: a
+      // cancellation, a latched wire, a closed marker, or a crossed deadline may land inside it.
+      const blocked = (): boolean =>
+        cancel?.aborted === true ||
+        options.signal?.aborted === true ||
+        wire.failure !== null ||
+        admissionExpired(admission.deadline);
+      // A cancellation stays a cancellation; every other pre-frame refusal is the pre-provider
+      // carrier outcome. Neither writes a `session/prompt` frame.
+      const refuse = async (): Promise<PromptOutcome> => {
+        if (cancel?.aborted === true || options.signal?.aborted === true) {
+          wire.fail("CANCELLED");
+          await wire.reclaiming;
+          return { ok: false, code: "CANCELLED", partial: null };
+        }
+        wire.fail("CARRIER_UNAVAILABLE");
+        await wire.reclaiming;
+        return { ok: false, code: "CARRIER_UNAVAILABLE", partial: null, preWriteCarrierRefusal: true };
+      };
+      if (blocked() || !acceptCarrierReady(launched.readyDir, launched.expected).ok) return refuse();
+      options.admissionProbe?.();
+      const closed = acceptClosedReceipt(
+        readClosedReceiptFile(launched.readyDir, options.closedReadProbe),
+        launched.expected,
+      ).ok;
+      if (closed || blocked()) return refuse();
+    } else if (carrier !== undefined && !carrier.ready()) {
+      // A disconnect between turns leaves the tools registered, so the receipt pair is the only proof
+      // the carrier is still alive. The check sits immediately before the frame is written.
+      wire.fail("CARRIER_UNAVAILABLE");
+      await wire.reclaiming;
+      return { ok: false, code: "CARRIER_UNAVAILABLE", partial: null, preWriteCarrierRefusal: true };
     }
     const turn = wire.beginTurn();
     // The caller serializes; a second in-flight prompt is refused, never queued.
@@ -559,6 +704,7 @@ export async function openSdkSession(target: SdkRunnerTarget, options: SdkOpenOp
 
   const session: SdkSession = {
     pgid: wire.pgid,
+    ...(carrier === undefined ? {} : { carrier }),
     prompt,
     close: () => wire.close(),
     kill: () => wire.kill(),

@@ -12,6 +12,7 @@ export {
 } from "./workspace/intent-log.ts";
 export {
   acknowledgeAlarm,
+  findAlarm,
   listAlarms,
   recordAlarm,
   ALARM_MESSAGES,
