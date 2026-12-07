@@ -379,12 +379,12 @@ describe(`pinned C6/C7 over dsh ${PINNED.version}`, () => {
       expect(existsSync(join(fx.readyDir, "dsh-ready.json"))).toBe(true);
       // After the input is consumed the child disposes normally: the only permitted closed reason
       // here is `disposed`, never a connection loss or startup failure.
-      if (existsSync(join(fx.readyDir, "dsh-closed.json"))) {
-        const closed = JSON.parse(readFileSync(join(fx.readyDir, "dsh-closed.json"), "utf8")) as {
-          readonly reason: string;
-        };
-        expect(closed.reason).toBe("disposed");
-      }
+      // The proof must exist: a child that stops writing it fails here instead of skipping.
+      expect(await waitForFile(join(fx.readyDir, "dsh-closed.json"), 30_000)).toBe(true);
+      const closed = JSON.parse(readFileSync(join(fx.readyDir, "dsh-closed.json"), "utf8")) as {
+        readonly reason: string;
+      };
+      expect(closed.reason).toBe("disposed");
     } finally {
       home.close();
       await provider.close();

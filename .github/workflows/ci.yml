@@ -31,7 +31,9 @@ jobs:
 
   e2e:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    # The suite's six cells declare 780 s of allowances before install and teardown; a job cap
+    # below that turns a slow-but-passing run into a job timeout with no failing-test diagnostic.
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - uses: pnpm/action-setup@v4

@@ -31,6 +31,58 @@ afterAll(() => {
   for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
 });
 
+/**
+ * Split YAML lines into one block per `- ` item at `indent`. A blank or comment run before an item
+ * travels with that item, so removing a block removes its prose too.
+ */
+function yamlItems(lines: readonly string[], indent: number): string[][] {
+  const prefix = `${" ".repeat(indent)}- `;
+  const blocks: string[][] = [];
+  for (const line of lines) {
+    if (line.startsWith(prefix) || blocks.length === 0) blocks.push([line]);
+    else blocks[blocks.length - 1]!.push(line);
+  }
+  for (let index = 0; index < blocks.length - 1; index += 1) {
+    const block = blocks[index]!;
+    let cut = block.length;
+    while (cut > 0 && /^\s*(?:#.*)?$/u.test(block[cut - 1]!)) cut -= 1;
+    blocks[index + 1]!.unshift(...block.splice(cut));
+  }
+  return blocks.filter((block) => block.some((line) => line.trim() !== ""));
+}
+
+/**
+ * Remove rows by identity from a profile overlay: a top-level `- id: <wanted>` row, and a row
+ * nested under `- insert:` (the block is dropped with it when it empties). Row order and unrelated
+ * rows are untouched, so the stripped overlay is the shipped profile minus exactly those rows.
+ */
+function stripRows(yaml: string, ids: readonly string[]): string {
+  const wanted = new Set(ids);
+  const kept: string[][] = [];
+  for (const block of yamlItems(yaml.split("\n"), 0)) {
+    const head = block.findIndex((line) => line.startsWith("- "));
+    const headLine = head === -1 ? "" : block[head]!;
+    const topId = /^- id: (\S+)$/u.exec(headLine);
+    if (topId !== null) {
+      if (!wanted.has(topId[1]!)) kept.push(block);
+      continue;
+    }
+    if (headLine !== "- insert:") {
+      kept.push(block);
+      continue;
+    }
+    const nested = yamlItems(block.slice(head + 1), 4).filter((sub) => {
+      // A blank or comment run detached from the previous row lands on this one, so the id can sit
+      // below it; match the item heading, never the block's first line.
+      const subHead = sub.findIndex((line) => line.startsWith("    - "));
+      const subId = /^\s*- id: (\S+)$/u.exec(subHead === -1 ? "" : sub[subHead]!);
+      return subId === null || !wanted.has(subId[1]!);
+    });
+    if (nested.length > 0) kept.push([...block.slice(0, head + 1), ...nested.flat()]);
+  }
+  return kept.map((block) => block.join("\n")).join("\n");
+}
+
 /** The MCP client package root inside the same installation as the executable. */
 function clientEntry(): string {
   return PINNED.mcpClientEntry;
@@ -208,11 +260,11 @@ async function startRig(options: {
         models:
           - id: mock-model
 `;
-  // Drop the base carrier row: this overlay inserts its own with the local server.
-  const baseWithoutCarrier = base
-    .replace(/- insert:\n(?: {4}.*\n| {6}.*\n| {8}.*\n| {10}.*\n)+/u, "")
-    .replace(/- id: sdk-jsonrpc-server[\s\S]*?startupWaitMs: 0\n/u, "");
-  writeFileSync(overlay, `${baseWithoutCarrier}\n${factoryRow}`);
+  // Drop the shipped carrier rows by identity: the overlay inserts its own `mcp-factory` row for
+  // the local server, and the readiness wait comes from the receipt gate, not `startupWaitMs`.
+  const overlayText = `${stripRows(base, ["mcp-factory", "sdk-jsonrpc-server"])}\n${factoryRow}`;
+  expect(overlayText.match(/^\s*- id: mcp-factory$/gmu) ?? []).toHaveLength(1);
+  writeFileSync(overlay, overlayText);
 
   // The child's stdin transport boundary: every writer crosses this stream before the child pipe,
   // so the prompt count observes the frames actually sent rather than the helper's accounting.
@@ -382,6 +434,33 @@ describe(`factory carrier over pinned dsh ${DSH_PIN.version}`, () => {
       await rig.provider.close();
     }
   }, 60_000);
+
+  it("matches insert rows by their heading, past a detached comment run", () => {
+    // Another insert row, then a blank line and a comment before the shipped carrier: the comment
+    // run lands on the carrier's block, so a first-line check would read it as an unnamed row.
+    const profile = [
+      "- insert:",
+      "    - id: mcp-extra",
+      "      name: ./extra.ts",
+      "",
+      "    # the shipped carrier row follows",
+      "    - id: mcp-factory",
+      "      name: ./factory-carrier-plugin.ts",
+      "",
+      "- id: sdk-jsonrpc-server",
+      "  config:",
+      "    startupWaitMs: 0",
+    ].join("\n");
+    const localRow = "\n- insert:\n    - id: mcp-factory\n      name: /local/plugin.ts\n";
+    const overlay = `${stripRows(profile, ["mcp-factory", "sdk-jsonrpc-server"])}\n${localRow}`;
+    // The shipped carrier and its comment are gone; the unrelated insert row and the local row stay.
+    expect(overlay).not.toContain("./factory-carrier-plugin.ts");
+    expect(overlay).not.toContain("shipped carrier row follows");
+    expect(overlay).not.toContain("sdk-jsonrpc-server");
+    expect(overlay).toContain("- id: mcp-extra");
+    expect(overlay.match(/^\s*- id: mcp-factory$/gmu) ?? []).toHaveLength(1);
+    expect(overlay).toContain("name: /local/plugin.ts");
+  });
 
   it("rejects a step that races the loss before any provider request", async () => {
     const rig = await startRig({ stallProvider: true });
