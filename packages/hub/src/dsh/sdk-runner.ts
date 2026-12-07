@@ -591,20 +591,17 @@ export async function openSdkSession(target: SdkRunnerTarget, options: SdkOpenOp
 
   // `initialize` succeeding names the server, not its tool roster: the plugin's acknowledgement
   // that the client registered the exact generation is the second half of the proof, and no
-  // promptable session exists before both. The wait gets only what remains of the one
-  // launch-relative factory admission budget.
+  // promptable session exists before both. The wait keeps the one absolute launch-relative factory
+  // admission bound: a relative remainder handed to the waiter would be re-anchored from a later
+  // clock sample, letting a late proof be accepted after the original cutoff.
   if (target.carrier !== undefined && admission !== null) {
-    const remaining = admission.deadline - performance.now();
-    const verdict =
-      remaining <= 0
-        ? ({ ok: false, reason: "expired" } as const)
-        : await awaitCarrierReceipt({
-            readyDir: target.carrier.readyDir,
-            expected: target.carrier.expected,
-            timeoutMs: remaining,
-            ...(options.signal === undefined ? {} : { signal: options.signal }),
-            stop: () => wire.failure !== null,
-          });
+    const verdict = await awaitCarrierReceipt({
+      readyDir: target.carrier.readyDir,
+      expected: target.carrier.expected,
+      deadline: admission.deadline,
+      ...(options.signal === undefined ? {} : { signal: options.signal }),
+      stop: () => wire.failure !== null,
+    });
     if (!verdict.ok) {
       const treeState = await wire.reclaim();
       const code =

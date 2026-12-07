@@ -442,6 +442,59 @@ describe("dual-proof admission", () => {
     }
   });
 
+  it("refuses valid proofs when the explicit deadline has expired, even at timeoutMs 0", async () => {
+    const attempt = carrier().attempt("episode-1:1");
+    writeServer(attempt.readyDir, "episode-1:1");
+    writeClient(attempt.readyDir, "episode-1:1");
+
+    // A zero or negative timeout cannot turn an expired absolute bound into an immediate accept.
+    for (const timeoutMs of [0, -1]) {
+      await expect(
+        awaitCarrierReceipt({
+          readyDir: attempt.readyDir,
+          expected: attempt.expected,
+          timeoutMs,
+          deadline: performance.now() - 1,
+        }),
+      ).resolves.toEqual({ ok: false, reason: "expired" });
+    }
+    // The proofs themselves are valid: only the bound refused them.
+    expect(acceptCarrierReady(attempt.readyDir, attempt.expected)).toEqual({ ok: true });
+    // A timeout-only immediate check keeps its meaning; no deadline is supplied here.
+    await expect(
+      awaitCarrierReceipt({ readyDir: attempt.readyDir, expected: attempt.expected, timeoutMs: 0 }),
+    ).resolves.toEqual({ ok: true });
+  });
+
+  it("rejects valid proofs first read across the absolute deadline", async () => {
+    const attempt = carrier().attempt("episode-1:1");
+    writeServer(attempt.readyDir, "episode-1:1");
+    writeClient(attempt.readyDir, "episode-1:1");
+    const deadline = performance.now() + 1_000;
+    let samples = 0;
+    // The entry sample sees a live bound; the sample taken after the proof read sees it crossed, so
+    // the accepted read must be rejected by the resample rather than returned as readiness.
+    const spy = vi.spyOn(performance, "now").mockImplementation(() => {
+      samples += 1;
+      return samples === 1 ? deadline - 1 : deadline;
+    });
+    try {
+      await expect(
+        awaitCarrierReceipt({
+          readyDir: attempt.readyDir,
+          expected: attempt.expected,
+          timeoutMs: 500,
+          deadline,
+          pollMs: 10,
+        }),
+      ).resolves.toEqual({ ok: false, reason: "expired" });
+    } finally {
+      spy.mockRestore();
+    }
+    expect(samples).toBeGreaterThanOrEqual(2);
+    expect(acceptCarrierReady(attempt.readyDir, attempt.expected)).toEqual({ ok: true });
+  });
+
   it("writes the closed receipt once and refuses to replace it with another reason", () => {
     const attempt = carrier().attempt("episode-1:1");
 
