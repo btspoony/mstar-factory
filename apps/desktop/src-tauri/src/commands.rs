@@ -962,7 +962,7 @@ mod tests {
         }
 
         // A carrier outcome outside the closed shape is refused, not forwarded.
-        let malformed = r#"{"factoryName":"acme","records":[{"sequence":1,"occurred_at":"t","kind":"outcome","summary":"s","carrierOutcome":{"outcome":"aborted","reason":"carrier-unavailable","actionTaken":false,"providerRequested":false,"alarm":null,"message":"s","extra":1}}]}"#;
+        let malformed = r#"{"factoryName":"acme","records":[{"sequence":1,"occurred_at":"2026-01-02T03:04:05Z","kind":"outcome","summary":"s","carrierOutcome":{"outcome":"aborted","reason":"carrier-unavailable","actionTaken":false,"providerRequested":false,"alarm":null,"message":"s","extra":1}}]}"#;
         assert_eq!(
             timeline_result(200, malformed).unwrap_err().code,
             "HUB_BAD_RESPONSE"

@@ -83,13 +83,15 @@ function carrierOutcomeOf(
   if (alarmFor === undefined) return "unavailable";
   const alarm = alarmFor(`${entry.wakeId}:${entry.attempt}`);
   if (alarm === undefined) return "unavailable";
+  // A confirmed absence carries the no-alarm copy: the alarm-claiming row text would otherwise
+  // assert an alarm the operator cannot see.
   return {
     outcome: "aborted",
     reason: "carrier-unavailable",
     actionTaken: false,
     providerRequested: false,
     alarm,
-    message: entry.text,
+    message: alarm === null ? OUTCOME_CARRIER_UNAVAILABLE_NO_ALARM : entry.text,
   };
 }
 

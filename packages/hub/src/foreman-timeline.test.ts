@@ -210,7 +210,10 @@ describe("foreman timeline projection", () => {
 
     const absent = projectTimeline(entries, () => null);
 
-    expect(absent.ok && absent.records[0]?.carrierOutcome?.alarm).toBeNull();
+    expect(absent.ok && absent.records[0]?.carrierOutcome).toMatchObject({
+      alarm: null,
+      message: OUTCOME_CARRIER_UNAVAILABLE_NO_ALARM,
+    });
   });
 
   it("carries sequence and occurred_at unchanged", async () => {
