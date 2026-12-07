@@ -20,7 +20,9 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - name: Install the pinned dsh runtime
         run: |
-          npm install --global @deepseek-ai/dsh@0.2.3-alpha.3
+          # The pin has one source: packages/hub/src/dsh/pin.ts.
+          DSH_VERSION=$(node --input-type=module -e "const { DSH_PIN } = await import('./packages/hub/src/dsh/pin.ts'); console.log(DSH_PIN.version)")
+          npm install --global "@deepseek-ai/dsh@$DSH_VERSION"
           echo "MSTAR_TEST_DSH_EXECUTABLE=$(npm root -g)/@deepseek-ai/dsh/lib/bin.js" >> "$GITHUB_ENV"
       - run: pnpm --filter @mstar-factory/desktop design:check
       - run: pnpm typecheck
@@ -42,6 +44,8 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - name: Install the pinned dsh runtime
         run: |
-          npm install --global @deepseek-ai/dsh@0.2.3-alpha.3
+          # The pin has one source: packages/hub/src/dsh/pin.ts.
+          DSH_VERSION=$(node --input-type=module -e "const { DSH_PIN } = await import('./packages/hub/src/dsh/pin.ts'); console.log(DSH_PIN.version)")
+          npm install --global "@deepseek-ai/dsh@$DSH_VERSION"
           echo "MSTAR_TEST_DSH_EXECUTABLE=$(npm root -g)/@deepseek-ai/dsh/lib/bin.js" >> "$GITHUB_ENV"
       - run: pnpm e2e

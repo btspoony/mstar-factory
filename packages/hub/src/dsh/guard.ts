@@ -1,6 +1,7 @@
 import { existsSync, realpathSync, statSync, type Stats } from "node:fs";
 import { isAbsolute, join, parse, sep } from "node:path";
 import { factoryContextEnv, type FactoryRuntimeContext } from "@mstar-factory/node";
+import type { FactoryCarrierEnv } from "../factory-carrier.ts";
 import { FACTORY_READY_DIR_ENV } from "../factory-mcp/readiness.ts";
 import { compareSnapshot } from "./compare.ts";
 import { checkContract, contractsFor } from "./contract.ts";
@@ -99,26 +100,16 @@ export class DshRunError extends Error {
   }
 }
 
-/** The attempt-scoped carrier values a factory child receives; nothing else joins the allowlist. */
-export interface FactoryCarrierEnv {
-  readonly mcpEntry: string;
-  readonly pluginEntry: string;
-  readonly mcpClientEntry: string;
-  readonly readyDir: string;
-}
-
 /** `MSTAR_FACTORY_MCP_ENTRY`: the Hub-owned server the profile row's args name. */
 export const FACTORY_MCP_ENTRY_ENV = "MSTAR_FACTORY_MCP_ENTRY";
-/** `MSTAR_FACTORY_DSH_PLUGIN_ENTRY`: the Hub-owned plugin the profile row names. */
-export const FACTORY_DSH_PLUGIN_ENTRY_ENV = "MSTAR_FACTORY_DSH_PLUGIN_ENTRY";
 /** `MSTAR_FACTORY_DSH_MCP_CLIENT_ENTRY`: the pinned MCP client root the plugin imports. */
 export const FACTORY_DSH_MCP_CLIENT_ENTRY_ENV = "MSTAR_FACTORY_DSH_MCP_CLIENT_ENTRY";
 
+/** The env vars a factory child reads; the plugin entry travels as the profile row's name. */
 export function carrierEnv(carrier: FactoryCarrierEnv): Readonly<Record<string, string>> {
   return {
     [FACTORY_MCP_ENTRY_ENV]: carrier.mcpEntry,
     [FACTORY_READY_DIR_ENV]: carrier.readyDir,
-    [FACTORY_DSH_PLUGIN_ENTRY_ENV]: carrier.pluginEntry,
     [FACTORY_DSH_MCP_CLIENT_ENTRY_ENV]: carrier.mcpClientEntry,
   };
 }
