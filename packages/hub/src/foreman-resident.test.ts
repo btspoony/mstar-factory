@@ -120,8 +120,9 @@ function fakeSession(
 function carrierSession(
   healthy: () => boolean,
   attemptId = "resident:1:1",
+  respond?: (text: string, signal?: AbortSignal) => Promise<PromptOutcome>,
 ): FakeSession & { readonly carrier: { readonly attemptId: string; ready: () => boolean } } {
-  const session = fakeSession() as FakeSession & {
+  const session = (respond === undefined ? fakeSession() : fakeSession(respond)) as FakeSession & {
     carrier: { attemptId: string; ready: () => boolean };
   };
   session.carrier = { attemptId, ready: healthy };
@@ -1507,6 +1508,33 @@ describe("carrier readiness", () => {
     } finally {
       notepad.close();
     }
+  });
+
+  it("keeps a cancelled prompt out of the carrier outcome while the carrier is dead", async () => {
+    const db = open(await newDir());
+    const recorded: string[] = [];
+    let healthy = true;
+    const session = carrierSession(
+      () => healthy,
+      "resident:1:1",
+      () => {
+        // The SDK checks the aborted signal first, so this is its result for an aborted signal plus
+        // a dead carrier: cancellation, never a pre-write carrier refusal.
+        healthy = false;
+        return Promise.resolve({ ok: false, code: "CANCELLED", partial: null });
+      },
+    );
+    const rig = resident(db, { carrier: fakeCarrier(recorded), session });
+
+    await rig.episode.submit({ turnId: "turn-1", text: "hello" });
+    await idle(rig.episode);
+
+    // No carrier alarm and no carrier outcome copy: the turn stays an ordinary aborted turn.
+    expect(recorded).toEqual([]);
+    const outcome = rows(db, "outcome").filter((entry) => entry.attempt === 1);
+    expect(outcome.map((entry) => entry.text)).toEqual([OUTCOME_TURN_ABORTED]);
+    expect(rows(db, "outcome").map((entry) => entry.text)).not.toContain(OUTCOME_CARRIER_UNAVAILABLE);
+    expect(rig.episode.isOpen()).toBe(false);
   });
 
   it("refuses the next turn before the claim when the carrier died between turns", async () => {

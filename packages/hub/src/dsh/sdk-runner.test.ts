@@ -1362,6 +1362,39 @@ on("initialize", (frame) => {
     expect(readRecord("prompts")).toHaveLength(1);
   });
 
+  it("keeps an already-aborted prompt a cancellation when the carrier is also dead", async () => {
+    const carrier = launch();
+    const opened = await open(
+      writeFake("carrier-dead-cancel", writeReceiptBody([MCP_TOOL_NAME])),
+      {},
+      factoryContext(),
+      carrier,
+    );
+    expect(opened.ok).toBe(true);
+    if (!opened.ok) return;
+    session = opened.session;
+    // The generation is dead before the prompt, exactly as the cached-session check would see it.
+    writeFileSync(
+      join(carrier.readyDir, "dsh-closed.json"),
+      JSON.stringify({
+        factoryId: factoryContext().factoryId,
+        attemptId: ATTEMPT,
+        serverName: MCP_SERVER_NAME,
+        state: "closed",
+        reason: "connection-lost",
+        closedAt: new Date().toISOString(),
+      }),
+    );
+
+    const cancel = new AbortController();
+    cancel.abort();
+    const outcome = await session.prompt("never sent", cancel.signal);
+
+    // Cancellation outranks the carrier readiness refusal: no carrier classification and no frame.
+    expect(outcome).toEqual({ ok: false, code: "CANCELLED", partial: null });
+    expect(() => readRecord("prompts")).toThrow();
+  });
+
   it("maps an initialize failure on the carrier path to CARRIER_UNAVAILABLE", async () => {
     const opened = await openSdkSession(
       {

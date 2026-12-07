@@ -605,6 +605,14 @@ export async function openSdkSession(target: SdkRunnerTarget, options: SdkOpenOp
   }
 
   const prompt = async (text: string, cancel?: AbortSignal): Promise<PromptOutcome> => {
+    // An operator cancel outranks the carrier readiness refusal, as it outranks every launch
+    // refusal: an already-aborted signal writes no frame and stays a cancellation, never a
+    // pre-provider carrier outcome. Cancellation still owns the tree.
+    if (cancel?.aborted === true) {
+      wire.fail("CANCELLED");
+      await wire.reclaiming;
+      return { ok: false, code: "CANCELLED", partial: null };
+    }
     const failure = wire.failure;
     if (failure !== null) {
       return {
@@ -620,12 +628,6 @@ export async function openSdkSession(target: SdkRunnerTarget, options: SdkOpenOp
       wire.fail("CARRIER_UNAVAILABLE");
       await wire.reclaiming;
       return { ok: false, code: "CARRIER_UNAVAILABLE", partial: null, preWriteCarrierRefusal: true };
-    }
-    // A signal already aborted writes no frame; cancellation still owns the tree.
-    if (cancel?.aborted === true) {
-      wire.fail("CANCELLED");
-      await wire.reclaiming;
-      return { ok: false, code: "CANCELLED", partial: null };
     }
     const turn = wire.beginTurn();
     // The caller serializes; a second in-flight prompt is refused, never queued.
