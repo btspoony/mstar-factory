@@ -172,8 +172,9 @@ export function carrierUnavailable(
  * Waits for the attempt's dual ready proof. A stale attempt directory was reset by the Hub before
  * launch, so only this attempt's own processes can write the accepted files. Cancellation, a dead
  * channel, the launch-relative deadline, and a closed receipt are terminal; a proof first observed at
- * the bound is admitted only by its post-link landing proof. The caller passes the whole factory
- * budget when it already spent part of it before waiting.
+ * the bound is admitted only by its post-link landing proof, and that verdict carries
+ * `admittedAfterDeadline` so the caller does not discard it by rechecking the same bound. The caller
+ * passes the whole factory budget when it already spent part of it before waiting.
  */
 export async function awaitCarrierReceipt(input: {
   readonly readyDir: string;

@@ -124,7 +124,12 @@ export type ReceiptRefusal =
   | "cancelled";
 
 export type ReceiptVerdict =
-  | { readonly ok: true }
+  /**
+   * `admittedAfterDeadline` is set only when the first observation fell at or past the bound and the
+   * post-link landing proofs admitted it: the caller that rechecks the same bound at handoff must let
+   * that verdict through, while an in-window admission keeps the plain shape.
+   */
+  | { readonly ok: true; readonly admittedAfterDeadline?: true }
   | { readonly ok: false; readonly reason: ReceiptRefusal };
 
 /**

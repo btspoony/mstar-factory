@@ -628,6 +628,7 @@ export async function openSdkSession(target: SdkRunnerTarget, options: SdkOpenOp
   // promptable session exists before both. The wait keeps the one absolute launch-relative factory
   // admission bound: a relative remainder handed to the waiter would be re-anchored from a later
   // clock sample, letting a late proof be accepted after the original cutoff.
+  let proofAdmitted = false;
   if (target.carrier !== undefined && admission !== null) {
     // The wait's stop is the shared absolute deadline, so `initialize` cannot buy a second budget;
     // the landing proof is measured against the whole factory budget from the attempt's launch
@@ -639,10 +640,12 @@ export async function openSdkSession(target: SdkRunnerTarget, options: SdkOpenOp
       ...(options.signal === undefined ? {} : { signal: options.signal }),
       stop: () => wire.failure !== null,
     });
-    if (!verdict.ok || admissionExpired(admission.deadline)) {
-      // A proof that landed inside the budget admits the wait even after the bound, but the first
-      // prompt rechecks the same absolute bound: a session opened past it could only refuse its
-      // first turn, so the tree is reclaimed instead of handing back an unusable session.
+    // A verdict the landing proof admitted past the bound is the one case the handoff honors: its
+    // admission already spent the shared deadline, so the first prompt may only recheck the proofs.
+    proofAdmitted = verdict.ok && verdict.admittedAfterDeadline === true;
+    if (!verdict.ok || (!proofAdmitted && admissionExpired(admission.deadline))) {
+      // Every other session opened past the bound could only refuse its first turn, so the tree is
+      // reclaimed instead of handing back an unusable session.
       const treeState = await wire.reclaim();
       const code =
         options.signal?.aborted === true || wire.failure === "CANCELLED" ? "CANCELLED" : "CARRIER_UNAVAILABLE";
@@ -686,11 +689,13 @@ export async function openSdkSession(target: SdkRunnerTarget, options: SdkOpenOp
     if (first && admission !== null && launched !== undefined) {
       // Terminal conditions are resampled around the final proof read, never only before it: a
       // cancellation, a latched wire, a closed marker, or a crossed deadline may land inside it.
+      // The deadline is already satisfied for a proof-admitted session, so only its proofs and the
+      // terminal conditions are rechecked here.
       const blocked = (): boolean =>
         cancel?.aborted === true ||
         options.signal?.aborted === true ||
         wire.failure !== null ||
-        admissionExpired(admission.deadline);
+        (!proofAdmitted && admissionExpired(admission.deadline));
       // A cancellation stays a cancellation; every other pre-frame refusal is the pre-provider
       // carrier outcome. Neither writes a `session/prompt` frame.
       const refuse = async (): Promise<PromptOutcome> => {

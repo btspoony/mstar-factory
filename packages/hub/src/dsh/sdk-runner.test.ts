@@ -1489,11 +1489,11 @@ on("initialize", (frame) => {
     await expect(session.close()).resolves.toBe("gone");
   });
 
-  it("refuses proofs a re-anchored relative window would still accept", async () => {
+  it("opens and prompts a receipt whose landing proof admits it past the bound", async () => {
     // The fake publishes both proofs on `initialize`; every later observation is 10 s ahead, so the
-    // first post-publication sample already lies past the 3 s launch bound. A proof that landed in
-    // the budget may satisfy the wait, but the first prompt rechecks the same absolute bound, so the
-    // open reclaims instead of returning a session whose first turn could only be refused.
+    // first post-publication sample already lies past the 3 s launch bound. The landing proofs were
+    // sampled inside the budget, so the wait returns the proof-admitted verdict, the open honors it,
+    // and the first prompt rechecks only the dual proof and the terminal conditions.
     const carrier = launch();
     const realNow = performance.now.bind(performance);
     const clientProof = join(carrier.readyDir, "dsh-ready.json");
@@ -1511,16 +1511,14 @@ on("initialize", (frame) => {
         carrier,
       );
 
-      expect(opened.ok).toBe(false);
-      if (opened.ok) return;
-      expect(opened.code).toBe("CARRIER_UNAVAILABLE");
-      expect(opened.reclaim.treeState).toBe("gone");
-      if (opened.reclaim.pgid !== null) expect(await awaitDead(opened.reclaim.pgid)).toBe(true);
-      // Both proofs were published by the child: the refusal is the crossed bound, not a missing proof.
-      expect(existsSync(join(carrier.readyDir, "mcp-ready.json"))).toBe(true);
-      expect(existsSync(clientProof)).toBe(true);
-      // No frame reached the tree, so no provider request could happen.
-      expect(() => readRecord("prompts")).toThrow();
+      expect(opened.ok).toBe(true);
+      if (!opened.ok) return;
+      session = opened.session;
+      await expect(session.prompt("ping")).resolves.toMatchObject({ ok: true });
+      expect(readRecord("prompts")).toEqual([
+        { sessionId: "resident", contentBlocks: [{ type: "text", text: "ping" }] },
+      ]);
+      await expect(session.close()).resolves.toBe("gone");
     } finally {
       spy.mockRestore();
     }
