@@ -6,7 +6,7 @@ This page covers trusted factory context, notepad ownership, the exact-one MCP s
 
 ## Current state
 
-The Hub resolves the canonical factory root before claim and passes trusted context to each dsh child through the guarded environment: `MSTAR_FACTORY_ID`, `MSTAR_FACTORY_DIR`, `MSTAR_FACTORY_MCP_ENTRY`, `MSTAR_FACTORY_READY_DIR`, `MSTAR_FACTORY_DSH_PLUGIN_ENTRY`, and `MSTAR_FACTORY_DSH_MCP_CLIENT_ENTRY`. Tool arguments cannot override these values.
+The Hub resolves the canonical factory root before claim and passes trusted context to each dsh child through the guarded environment: `MSTAR_FACTORY_ID`, `MSTAR_FACTORY_DIR`, `MSTAR_FACTORY_MCP_ENTRY`, `MSTAR_FACTORY_READY_DIR`, and `MSTAR_FACTORY_DSH_MCP_CLIENT_ENTRY`; the plugin entry is not a child env var and travels as the profile row's relative `name`, validated by the Hub before claim. Tool arguments cannot override these values.
 
 The notepad has one owner per process and factory. Open, contention, migration, and shutdown behavior is bounded and deterministic. Startup opens and reconciles every registered factory before listener readiness; request paths refuse a live claim without sleeping and allow expiry/takeover on a later request.
 
