@@ -8,7 +8,7 @@
     "task1SpikeHead": "32e29a81dfb7bc6588e31245c6d3f86b25b97604",
     "task2ReviewHead": "71351e5c01461de20cab68ecb92088135c3405a4",
     "task3ReviewHead": "34b724f014a80667ad8651dc75a1b98ac1c4fcd8",
-    "finalIntegratedHead": "4d3e6fcb2608fa53c84408a4e5143bd148d0cdca",
+    "finalIntegratedHead": "20a2fad8cc17b62856b786c479c8ff945744e531",
     "fixCommits": {
       "boundary": "fe7053b7053e2a3839bf449a3f8d92bf4424cf8c",
       "boundaryIntegrated": "54d8c83528e7bec0e108a0854b0a54d3da3f8955",
@@ -30,10 +30,13 @@
       ".mstar/sdd/33-foreman-mcp-carrier-readiness/review/qc-boundary-fix-report.md",
       ".mstar/sdd/33-foreman-mcp-carrier-readiness/review/qc-outcome-fix-report.md",
       ".mstar/sdd/33-foreman-mcp-carrier-readiness/review/qc-client-fix-report.md",
-      ".mstar/sdd/33-foreman-mcp-carrier-readiness/review/qc-consolidated.md"
+      ".mstar/sdd/33-foreman-mcp-carrier-readiness/review/qc-consolidated.md",
+      ".mstar/sdd/33-foreman-mcp-carrier-readiness/review/qc3-deadline-fix-report.md",
+      ".mstar/sdd/33-foreman-mcp-carrier-readiness/review/qc3-deadline-fix-review.md"
     ],
     "reportedFinalCounts": {
-      "source": "Main dispatch 2026-12-07 for integrated 4d3e6fc; not re-run in this Task 4 round",
+      "source": "Main dispatch 2026-12-07 for the full focused suites at integrated 4d3e6fc; not re-run in this Task 4 round",
+      "head": "4d3e6fcb2608fa53c84408a4e5143bd148d0cdca",
       "hub": 575,
       "serverTimeline": 14,
       "node": 109,
@@ -64,7 +67,16 @@
         ".mstar/sdd/33-foreman-mcp-carrier-readiness/review/qc2-admission-fix-review.md",
         ".mstar/sdd/33-foreman-mcp-carrier-readiness/review/qc2-outcome-fix-report.md",
         ".mstar/sdd/33-foreman-mcp-carrier-readiness/review/qc2-outcome-fix-review.md"
-      ]
+      ],
+      "c3": {
+        "base": "49cca7af21c4688d8b9f9b050791ce285f5ebebf",
+        "fixHead": "ae5fc9b21794c8e00318023b737b1b9c7ef8fb0a",
+        "integratedHead": "20a2fad8cc17b62856b786c479c8ff945744e531",
+        "reports": [
+          ".mstar/sdd/33-foreman-mcp-carrier-readiness/review/qc3-deadline-fix-report.md",
+          ".mstar/sdd/33-foreman-mcp-carrier-readiness/review/qc3-deadline-fix-review.md"
+        ]
+      }
     }
   },
   "environment": {
@@ -622,7 +634,7 @@
     },
     {
       "id": "terminal-first-launch-relative-admission",
-      "contract": "one 15 s budget is anchored at launch entry before setup; terminal state is checked before acceptance and resampled after every proof read and at handoff",
+      "contract": "one launch-relative admission bound is anchored at launch entry before setup; a supplied absolute deadline is authoritative over timeoutMs in every mode and is checked at entry and after every proof read; terminal state is resampled at handoff; the SDK passes the original deadline through initialize, dual-proof acceptance and the first prompt",
       "tests": [
         "packages/hub/src/factory-carrier.test.ts::refuses a proof read at the deadline boundary",
         "packages/hub/src/dsh/runner.test.ts::writes no stdin when the deadline expires inside the final receipt read",
@@ -630,9 +642,12 @@
         "packages/hub/src/dsh/runner.test.ts::writes no stdin when the invalidation is published inside the final receipt read",
         "packages/hub/src/dsh/sdk-runner.test.ts::gives the carrier path one 15 s budget from the attempt's launch anchor",
         "packages/hub/src/dsh/sdk-runner.test.ts::caps the carrier initialize by the admission budget",
-        "packages/hub/src/dsh/sdk-runner.test.ts::spends launch/setup before the driver starts out of the carrier admission budget"
+        "packages/hub/src/dsh/sdk-runner.test.ts::spends launch/setup before the driver starts out of the carrier admission budget",
+        "packages/hub/src/dsh/sdk-runner.test.ts::refuses proofs a re-anchored relative window would still accept",
+        "packages/hub/src/factory-carrier.test.ts::refuses valid proofs when the explicit deadline has expired, even at timeoutMs 0",
+        "packages/hub/src/factory-carrier.test.ts::rejects valid proofs first read across the absolute deadline"
       ],
-      "acceptedEvidence": "C3 Approved and integrated at 54d8c83"
+      "acceptedEvidence": "C3 Approved at ae5fc9b, integrated at 20a2fad"
     },
     {
       "id": "structured-operator-outcome",
@@ -860,5 +875,28 @@
       "packages/hub/src/server.test.ts::refuses a retained alarm-claiming outcome when its lookup cannot be read",
       "packages/hub/src/foreman-timeline.test.ts::distinguishes an unreadable alarm from a successful absence"
     ]
+  },
+  "c3Deadline": {
+    "waiterAuthority": "a supplied absolute deadline (performance.now units) is authoritative over any timeoutMs-derived bound in every mode; timeoutMs 0/negative cannot turn an expired deadline into an immediate accept; the bound is checked at entry and after every successful proof read, and a proof accepted past it returns {ok:false, reason:'expired'}",
+    "immediateMode": "timeoutMs <= 0 is a single immediate check only when no deadline is supplied; timeoutMs without a deadline remains a supported derived-bound form for timeout-only checks and relative waits (I-000268 residual R1)",
+    "sdkBinding": "openSdkSession passes the original admission.deadline to awaitCarrierReceipt, not a relative remainder; initialize, dual-proof acceptance and the first session/prompt handoff all evaluate that one launch-derived value",
+    "regressions": [
+      "packages/hub/src/dsh/sdk-runner.test.ts::refuses proofs a re-anchored relative window would still accept",
+      "packages/hub/src/factory-carrier.test.ts::refuses valid proofs when the explicit deadline has expired, even at timeoutMs 0",
+      "packages/hub/src/factory-carrier.test.ts::rejects valid proofs first read across the absolute deadline"
+    ],
+    "validation": {
+      "head": "ae5fc9b21794c8e00318023b737b1b9c7ef8fb0a (integrated at 20a2fad8cc17b62856b786c479c8ff945744e531; corpus commit 16ac69d)",
+      "focusedHub": 126,
+      "pinnedE2e": 6,
+      "typechecks": [
+        "node",
+        "hub"
+      ],
+      "oxlint": "exit 0, no output",
+      "diffCheck": "clean",
+      "source": "qc3-deadline-fix-report and Approved qc3-deadline-fix-review at ae5fc9b; no full suite ran at 20a2fad"
+    },
+    "fullSuiteNote": "the 575/14/109/6/81/5 full verification belongs to 4d3e6fc; the C3 runs are the 126 focused Hub tests plus 6 pinned e2e and node/Hub typechecks"
   }
 }
