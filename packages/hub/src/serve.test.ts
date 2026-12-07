@@ -1844,6 +1844,11 @@ describe("hub episode wiring", () => {
       },
       {
         profile: "headless" as const,
+        name: "forward-referenced insert target",
+        text: `${headlessText}\n- id: late-group\n  insert:\n    - id: forward-row\n      name: '@deepseek-ai/dsh-forward'\n\n- insert:\n    - id: late-group\n      group: true\n      config: []\n`,
+      },
+      {
+        profile: "headless" as const,
         name: "empty overlay",
         text: "[]\n",
       },
@@ -1914,6 +1919,11 @@ describe("hub episode wiring", () => {
         profile: "sdk" as const,
         name: "extra insert with a non-group target",
         text: `${sdkText}\n- id: mcp-resources\n  insert:\n    - id: extra-row\n      name: '@deepseek-ai/dsh-extra'\n`,
+      },
+      {
+        profile: "sdk" as const,
+        name: "forward-referenced insert target",
+        text: `${sdkText}\n- id: late-group\n  insert:\n    - id: forward-row\n      name: '@deepseek-ai/dsh-forward'\n\n- insert:\n    - id: late-group\n      group: true\n      config: []\n`,
       },
       {
         profile: "sdk" as const,

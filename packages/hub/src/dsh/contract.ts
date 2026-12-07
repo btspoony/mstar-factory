@@ -503,18 +503,23 @@ function equalValue(left: NormalizedValue, right: NormalizedValue): boolean {
   return Object.is(left, right);
 }
 
+/** dsh inserts into a target only when the tree already has that group with a row list. */
+function isGroupRow(row: Record<string, NormalizedValue>): boolean {
+  return row["group"] === true && Array.isArray(row["config"]);
+}
+
 /**
  * Structural problems in the live patch itself, including declarations the normative set does not
  * name: a duplicate row id, a normal patch whose target row the pinned base does not carry, and an
- * insert whose target is not a group with a row list (dsh warns and skips all three).
+ * insert whose target is not a group with a row list. dsh applies declarations sequentially, so a
+ * target is resolved against the base plus the declarations before it — never against the final
+ * composition, where a group declared later would falsely satisfy an earlier insert.
  */
-function liveProblems(
-  base: NormalizedTree,
-  rows: readonly OverlayRow[],
-  groups: ReadonlySet<string>,
-): RuleViolation[] {
+function liveProblems(base: NormalizedTree, rows: readonly OverlayRow[]): RuleViolation[] {
   const problems: RuleViolation[] = [];
-  const known = new Set(rawRows(base).map((row) => row["id"] as string));
+  const baseRows = rawRows(base);
+  const known = new Set(baseRows.map((row) => row["id"] as string));
+  const groups = new Set(baseRows.filter(isGroupRow).map((row) => row["id"] as string));
   const seen = new Set<string>();
   for (const entry of rows) {
     const id = entry.row["id"] as string;
@@ -536,14 +541,15 @@ function liveProblems(
       }
       continue;
     }
-    known.add(id);
     if (entry.insert.targetId !== null && !groups.has(entry.insert.targetId)) {
       problems.push({
         rule: "overlay-well-formed",
         row: id,
-        message: `the insert target ${entry.insert.targetId} for row ${id} does not resolve to a group with a row list`,
+        message: `the insert target ${entry.insert.targetId} for row ${id} does not resolve to a group with a row list before this declaration`,
       });
     }
+    known.add(id);
+    if (isGroupRow(entry.row)) groups.add(id);
   }
   return problems;
 }
@@ -564,14 +570,8 @@ export function checkLaunchComposition(
   liveRows: readonly OverlayRow[],
 ): RuleViolation[] {
   const composition = launchComposition(snapshot, liveRows);
-  // dsh inserts into a target only when the composed tree has that group with a row list.
-  const groups = new Set(
-    rawRows(composition)
-      .filter((row) => row["group"] === true && Array.isArray(row["config"]))
-      .map((row) => row["id"] as string),
-  );
   const live = new Map(liveRows.map((entry) => [entry.row["id"] as string, entry]));
-  const problems: RuleViolation[] = liveProblems(snapshot, liveRows, groups);
+  const problems: RuleViolation[] = liveProblems(snapshot, liveRows);
   for (const required of normativeRows) {
     const id = required.row["id"] as string;
     const found = live.get(id);

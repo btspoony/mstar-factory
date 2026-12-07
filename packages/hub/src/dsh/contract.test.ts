@@ -704,6 +704,28 @@ describe("launch composition", () => {
     ).toContain("overlay-well-formed:mcp-factory");
   });
 
+  it("fails an insert that targets a group declared later in the same patch", () => {
+    const rows = [
+      ...normative("headless"),
+      { row: { id: "early-row", disabled: true }, insert: { targetId: "late-group" } },
+      { row: { id: "late-group", group: true, config: [] }, insert: { targetId: null } },
+    ];
+    expect(
+      names(checkLaunchComposition(COMMITTED.headless, committedTree("headless"), normative("headless"), rows)),
+    ).toContain("overlay-well-formed:early-row");
+  });
+
+  it("accepts an insert that targets a group declared earlier in the same patch", () => {
+    const rows = [
+      ...normative("headless"),
+      { row: { id: "late-group", group: true, config: [] }, insert: { targetId: null } },
+      { row: { id: "early-row", disabled: true }, insert: { targetId: "late-group" } },
+    ];
+    expect(
+      names(checkLaunchComposition(COMMITTED.headless, committedTree("headless"), normative("headless"), rows)),
+    ).toEqual([]);
+  });
+
   it("fails an empty live patch on both profiles", () => {
     for (const profile of ["headless", "sdk"] as const) {
       const violations = checkLaunchComposition(
