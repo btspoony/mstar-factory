@@ -19,7 +19,8 @@ import {
 import { contractsFor, overlayRows as parseOverlayRows } from "./dsh/contract.ts";
 import { createResidentLaunch, validateOverlay, type ResidentLaunchInput } from "./dsh/launch-overlay.ts";
 import type { PromptOutcome, PromptResult, SdkOpenOutcome, SdkSession, SdkUsage } from "./dsh/sdk-runner.ts";
-import { PROFILE_PATCHES, loadGeneration } from "./dsh/snapshot.ts";
+import { PROFILE_PATCHES } from "./dsh/snapshot.ts";
+import { isolatedGeneration } from "./dsh/test-snapshots.ts";
 import { loadOverlay } from "./dsh/yaml.ts";
 import type { TreeState } from "./dsh/process.ts";
 import {
@@ -1728,7 +1729,7 @@ describe("resident launch handoff", () => {
     const overlay = join(dir, "foreman-sdk.yml");
     writeFileSync(overlay, captured);
 
-    const generation = loadGeneration();
+    const generation = isolatedGeneration(dir);
     const contracts = contractsFor(generation);
     const normative = parseOverlayRows(loadOverlay(base));
     const plugin = fileURLToPath(new URL("./dsh/profiles/factory-carrier-plugin.ts", import.meta.url));

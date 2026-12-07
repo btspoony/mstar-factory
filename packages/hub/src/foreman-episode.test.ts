@@ -23,7 +23,8 @@ import { validateOverlay } from "./dsh/launch-overlay.ts";
 import { CREDENTIAL_SHAPES } from "./dsh/redact.ts";
 import type { TreeState } from "./dsh/process.ts";
 import type { DshRunner, RunOutcome, RunRequest } from "./dsh/runner.ts";
-import { PROFILE_PATCHES, loadGeneration } from "./dsh/snapshot.ts";
+import { PROFILE_PATCHES } from "./dsh/snapshot.ts";
+import { isolatedGeneration } from "./dsh/test-snapshots.ts";
 import { FOREMAN_STANDING } from "./dsh/working-set.ts";
 import { loadOverlay } from "./dsh/yaml.ts";
 import { createChildLease, type ChildLease, type ChildLeaseHold } from "./foreman-child-lease.ts";
@@ -2508,7 +2509,7 @@ describe("validated launch composition", () => {
     const overlay = join(dir, "foreman-headless.yml");
     writeFileSync(overlay, validated);
 
-    const generation = loadGeneration();
+    const generation = isolatedGeneration(dir);
     const contracts = contractsFor(generation);
     const normative = parseOverlayRows(loadOverlay(validated));
     const plugin = fileURLToPath(new URL("./dsh/profiles/factory-carrier-plugin.ts", import.meta.url));
@@ -2588,7 +2589,7 @@ describe("validated launch composition", () => {
     const validated = readFileSync(tracked, "utf8");
     const overlay = join(dir, "foreman-headless.yml");
     writeFileSync(overlay, validated);
-    const generation = loadGeneration();
+    const generation = isolatedGeneration(dir);
     const contracts = contractsFor(generation);
     const normative = parseOverlayRows(loadOverlay(validated));
     const plugin = fileURLToPath(new URL("./dsh/profiles/factory-carrier-plugin.ts", import.meta.url));
