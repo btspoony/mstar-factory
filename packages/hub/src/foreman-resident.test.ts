@@ -1332,6 +1332,61 @@ describe("carrier readiness", () => {
     expect(rig.episode.isOpen()).toBe(false);
   });
 
+  for (const code of ["INIT_TIMEOUT", "BAD_FRAME"] as const) {
+    it(`writes one carrier outcome and one alarm when the launch fails with ${code}`, async () => {
+      const db = open(await newDir());
+      const recorded: string[] = [];
+      const session = fakeSession();
+      let launches = 0;
+      const rig = resident(db, {
+        carrier: fakeCarrier(recorded),
+        session,
+        open: (_signal, onLaunched) => {
+          launches += 1;
+          onLaunched(4242);
+          return Promise.resolve({ ok: false, code, reclaim: { pgid: 4242, treeState: "gone" } });
+        },
+      });
+
+      const result = await rig.episode.submit({ turnId: "turn-1", text: "hello" });
+
+      expect(result).toMatchObject({ status: "admitted", humanSequence: 1 });
+      await idle(rig.episode);
+      // The initialize failure keeps its own code, yet the turn still owns exactly one carrier
+      // outcome: one launch, no prompt, and one dedicated alarm for the attempt.
+      expect(launches).toBe(1);
+      expect(session.prompts).toEqual([]);
+      expect(recorded).toHaveLength(1);
+      expect(recorded[0]).toMatch(/:1$/);
+      expect(rows(db, "outcome").map((row) => row.text)).toContain(OUTCOME_CARRIER_UNAVAILABLE_NO_ALARM);
+      expect(rig.episode.isOpen()).toBe(false);
+    });
+  }
+
+  it("keeps the abort copy when a failed initialize leaves an unproven tree", async () => {
+    const db = open(await newDir());
+    const recorded: string[] = [];
+    const rig = resident(db, {
+      carrier: fakeCarrier(recorded),
+      open: (_signal, onLaunched) => {
+        onLaunched(4242);
+        return Promise.resolve({
+          ok: false,
+          code: "INIT_TIMEOUT",
+          reclaim: { pgid: 4242, treeState: "unverified" },
+        });
+      },
+    });
+
+    const result = await rig.episode.submit({ turnId: "turn-1", text: "hello" });
+
+    expect(result).toMatchObject({ status: "admitted", humanSequence: 1 });
+    await idle(rig.episode);
+    // A survivor is not a clean pre-provider failure: no carrier outcome and no alarm.
+    expect(recorded).toEqual([]);
+    expect(rows(db, "outcome").map((row) => row.text)).not.toContain(OUTCOME_CARRIER_UNAVAILABLE_NO_ALARM);
+  });
+
   it("re-runs carrier prerequisites after a rotation seals the open episode", async () => {
     const db = open(await newDir());
     const entry = join(await newDir(), "factory-mcp-server.ts");

@@ -689,11 +689,21 @@ export function createResidentEpisode(deps: ResidentDeps): ResidentEpisode {
               : undefined;
           if (opened === undefined || !opened.ok) {
             const reason: SealReason = pendingSeal ?? "turn-failed";
-            const failure =
-              unready ??
-              (opened !== undefined && opened.code === "CARRIER_UNAVAILABLE"
-                ? carrierUnavailable(carrier, attemptId)
-                : undefined);
+            // A carrier launch that definitely failed before any prompt is the shared carrier
+            // outcome, not an ordinary aborted turn; cancellation and post-request failures stay
+            // distinct. A tree this launch could not prove gone is a survivor, never a clean
+            // pre-provider failure, so it keeps the abort copy like the headless classifier does.
+            // `INIT_TIMEOUT` and `BAD_FRAME` are the runner's own initialize-failure codes: the
+            // child never reached the receipt gate, so this turn owns the gate's single alarm.
+            const reclaimed = opened?.reclaim.treeState;
+            const preProvider =
+              opened !== undefined &&
+              launch !== undefined &&
+              (reclaimed === null || reclaimed === "gone") &&
+              (opened.code === "CARRIER_UNAVAILABLE" ||
+                opened.code === "INIT_TIMEOUT" ||
+                opened.code === "BAD_FRAME");
+            const failure = unready ?? (preProvider ? carrierUnavailable(carrier, attemptId) : undefined);
             if (failure !== undefined) {
               // The carrier outcome is the turn's product-visible failure; the rotation row below is the seal.
               appendArchiveEntry(db, {

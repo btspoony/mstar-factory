@@ -1220,7 +1220,7 @@ on("session/prompt", (frame) => {
     expect(() => readRecord("prompts")).toThrow();
   });
 
-  it("maps an initialize failure on the carrier path to CARRIER_UNAVAILABLE", async () => {
+  it("keeps BAD_FRAME when initialize answers an error on the carrier path", async () => {
     const opened = await openSdkSession(
       {
         home,
@@ -1237,7 +1237,27 @@ on("session/prompt", (frame) => {
 
     expect(opened.ok).toBe(false);
     if (opened.ok) return;
-    expect(opened.code).toBe("CARRIER_UNAVAILABLE");
+    // The initialize outcome keeps its code; the caller decides what a carrier launch failure means.
+    expect(opened.code).toBe("BAD_FRAME");
+    expect(opened.reclaim.treeState).toBe("gone");
+  });
+
+  it("keeps INIT_TIMEOUT when initialize never answers on the carrier path", async () => {
+    const opened = await openSdkSession(
+      {
+        home,
+        executable: writeFake("carrier-init-timeout", `on("initialize", () => {});`),
+        patch: join(home.identity.path, "sdk.yml"),
+        context: factoryContext(),
+        carrier: launch(),
+      },
+      // No readiness wait: the initialize never answers, so the open fails before the gate runs.
+      { initializeTimeoutMs: 150, promptTimeoutMs: 2_000, processLifetimeMs: 10_000 },
+    );
+
+    expect(opened.ok).toBe(false);
+    if (opened.ok) return;
+    expect(opened.code).toBe("INIT_TIMEOUT");
     expect(opened.reclaim.treeState).toBe("gone");
   });
 });

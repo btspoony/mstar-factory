@@ -522,12 +522,12 @@ export async function openSdkSession(target: SdkRunnerTarget, options: SdkOpenOp
   const answer = await initialize.answered;
   wire.disarm(initTimer);
   if (answer.kind !== "result") {
-    let code = answer.kind === "error" ? "BAD_FRAME" : answer.code;
     // An error response is not a recorded frame shape: the session fails and its tree is reclaimed.
     if (answer.kind === "error") wire.fail("BAD_FRAME");
-    // A carrier launch proves readiness only through `initialize` plus the exact receipt; a failed
-    // initialize on that path is the same post-claim pre-provider failure.
-    if (target.carrier !== undefined && code !== "CANCELLED") code = "CARRIER_UNAVAILABLE";
+    // The initialize outcome keeps its own code: `INIT_TIMEOUT` and `BAD_FRAME` name a session that
+    // failed to start, not the receipt gate's readiness failure. The caller maps a carrier launch
+    // that never reached the gate to the shared carrier outcome.
+    const code = answer.kind === "error" ? "BAD_FRAME" : answer.code;
     const treeState = await wire.reclaim();
     return { ok: false, code, reclaim: { pgid: child.pid, treeState } };
   }
