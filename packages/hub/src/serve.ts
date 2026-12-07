@@ -1,14 +1,17 @@
-import { mkdtempSync, rmSync } from "node:fs";
+import { accessSync, constants, mkdtempSync, readFileSync, realpathSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, sep } from "node:path";
+import { fileURLToPath } from "node:url";
 import {
   acknowledgeAlarm,
   err,
+  findAlarm,
   listAlarms,
   ok,
   openFactoryNotepad,
   OPERATOR_ID_PATTERN,
   openLeaseDb,
+  readFactories,
   reconcilePendingEscalations,
   resolveFactoryRuntimeContext,
   type FactoryId,
@@ -17,17 +20,28 @@ import {
   type FactoryRuntimeContext,
   type LeaseDb,
   type Result,
+  type SettlementMode,
 } from "@mstar-factory/node";
 import { createBus, type Bus } from "./bus.ts";
 import { oneLine, violationLine } from "./dsh/cli.ts";
-import { checkContract, contractsFor } from "./dsh/contract.ts";
+import {
+  checkContract,
+  contractsFor,
+  overlayRows as parseOverlayRows,
+  type OverlayRow,
+} from "./dsh/contract.ts";
 import { assertDsh, redactReport, type DshTarget, type GuardReport, type GuardViolation } from "./dsh/guard.ts";
 import { ensureInstalled, type InstallResult } from "./dsh/installer.ts";
+import { createResidentLaunch, validateOverlay, type LaunchComposition } from "./dsh/launch-overlay.ts";
 import { ManagedHomeError, openManagedHome, resolveManagedHome, type ManagedHome } from "./dsh/managed-home.ts";
+import { resolveMcpClientEntry } from "./dsh/mcp-client-entry.ts";
 import { redact } from "./dsh/redact.ts";
 import { createRunner } from "./dsh/runner.ts";
 import { openSdkSession } from "./dsh/sdk-runner.ts";
 import { PROFILE_PATCHES, loadGeneration } from "./dsh/snapshot.ts";
+import { loadOverlay, type NormalizedValue } from "./dsh/yaml.ts";
+import { createFactoryCarrier, type FactoryCarrier } from "./factory-carrier.ts";
+import { READINESS_WAIT_MS } from "./factory-mcp/readiness.ts";
 import { createChildLease } from "./foreman-child-lease.ts";
 import { createForemanEpisodeService, type ForemanEpisodeService } from "./foreman-episode.ts";
 import { EPISODE_BOUNDS, createResidentEpisode, type ResidentEpisode } from "./foreman-resident.ts";
@@ -36,6 +50,28 @@ import { createSigninService, platformOpenUrl, type SigninRuntime, type SigninSe
 import { ensureStateDir, resolveStateDir } from "./state-dir.ts";
 import { createStore } from "./store.ts";
 import { generateToken, publishToken } from "./token.ts";
+
+/** This module's own directory: the packaged entrypoints resolve beside it. */
+const HERE = fileURLToPath(new URL(".", import.meta.url));
+
+/**
+ * The exact MCP client root entry the managed runtime itself would load: resolved from the managed
+ * executable so the plugin cannot pick up a second Hub copy, then required to be a readable file
+ * inside the managed home. Anything unresolvable, unreadable, or outside is a pre-claim refusal.
+ * Called again at every admission, so a target that moved or changed after construction refuses.
+ */
+function managedMcpClientEntry(executable: string, home: string): string | null {
+  try {
+    const root = realpathSync(home);
+    const entry = realpathSync(resolveMcpClientEntry(executable));
+    const prefix = root.endsWith(sep) ? root : `${root}${sep}`;
+    if (entry !== root && !entry.startsWith(prefix)) return null;
+    accessSync(entry, constants.R_OK);
+    return statSync(entry).isFile() ? entry : null;
+  } catch {
+    return null;
+  }
+}
 
 const DEFAULT_PORT = 4270;
 const MAX_PORT = 65_535;
@@ -234,6 +270,14 @@ export interface ListenerSeams {
    * a missing or invalid value leaves acknowledgement unavailable.
    */
   readonly operatorId?: string;
+  /** Test seam for the Hub-owned MCP entrypoint; production is the packaged `factory-mcp/server.ts`. */
+  readonly mcpEntry?: string;
+  /** Test seam for the Hub-owned DSH plugin entrypoint; production ships beside the profile overlays. */
+  readonly pluginEntry?: string;
+  /** Test seam for the pinned MCP client root entry; production resolves it from the managed runtime. */
+  readonly mcpClientEntry?: string;
+  /** Test seam for the launched profile overlays; production is the tracked `dsh/profiles/*.yml`. */
+  readonly profiles?: { readonly headless: string | null; readonly sdk: string | null };
 }
 
 /** Production service: the platform opener and the summary bus event, built from the runtime. */
@@ -308,6 +352,11 @@ export function factoryAlarms(
       withNotepad(databaseFor, factoryId, (db) =>
         acknowledgeAlarm(db, { factoryId, alarmId: input.alarmId, operatorId: input.operatorId }),
       ),
+    // An unreadable correlation is unknown, never absent: the route refuses instead of a 500.
+    findCarrier: (factoryId, attemptId) =>
+      withNotepad(databaseFor, factoryId, (db) =>
+        ok(findAlarm(db, factoryId, "CARRIER_UNAVAILABLE", attemptId)),
+      ),
   };
 }
 
@@ -320,12 +369,37 @@ export function factoryAlarms(
  * degrading it to an episode-less Hub. The descriptor behind a built service is released by its
  * `stop()`, so it lives exactly as long as the service.
  */
+
+/**
+ * The row declarations of one patch file, keeping each row's `insert:` semantics; `null` when the
+ * file is missing, unreadable, or not a valid row list.
+ */
+function readOverlayRows(path: string | null): OverlayRow[] | null {
+  if (path === null) return null;
+  let overlay: NormalizedValue;
+  try {
+    overlay = loadOverlay(readFileSync(path, "utf8"));
+  } catch {
+    return null;
+  }
+  return parseOverlayRows(overlay);
+}
+
 function productionEpisodes(
   runtime: SigninRuntime,
   db: LeaseDb,
   stateDir: string,
-): { readonly service: ForemanEpisodeService; readonly alarms: AlarmAccess } | undefined {
-  const headlessPatch = PROFILE_PATCHES.headless;
+  mcpEntryPath?: string,
+  profiles?: ListenerSeams["profiles"],
+  pluginEntryPath?: string,
+  mcpClientEntryPath?: string,
+): {
+  readonly service: ForemanEpisodeService;
+  readonly alarms: AlarmAccess;
+  readonly prepare: () => Result<void>;
+} | undefined {
+  // `undefined` names the tracked default; an explicit `null` names no overlay at all.
+  const headlessPatch = profiles === undefined ? PROFILE_PATCHES.headless : profiles.headless;
   // A null patch names no overlay: the start behaves as when no runtime is handed over, and `null`
   // never reaches argv.
   if (headlessPatch === null) return undefined;
@@ -340,13 +414,28 @@ function productionEpisodes(
   // two turn-capable children.
   const lease = createChildLease();
   const generation = loadGeneration();
-  const sdkPatch = PROFILE_PATCHES.sdk;
+  const contracts = contractsFor(generation);
+  // Static carrier prerequisites are decided once per start; the entrypoint is re-probed per admission
+  // so a missing or unreadable file refuses before any claim instead of after one.
+  const headlessContractValid = checkContract(contracts.headless, generation.snapshots.headless).length === 0;
+  const sdkContractValid = checkContract(contracts.sdk, generation.snapshots.sdk).length === 0;
+  // Same seam rule as the headless patch: `null` disables the channel instead of falling back.
+  const sdkPatch = profiles === undefined ? PROFILE_PATCHES.sdk : profiles.sdk;
+  // The normative patch rows are what a live launch overlay must keep supplying: the frozen dump
+  // already includes them, so a dropped row would otherwise be silently restored for validation.
+  const headlessNormative = readOverlayRows(contracts.headless.patch);
+  const sdkNormative = readOverlayRows(contracts.sdk.patch);
   // Trusted tenancy: the resolver is the only factory-root authority, and its notepad owner is
   // opened once per factory before any claim. A resolution failure is a pre-admission refusal.
   // One registry carries both halves, so a route and an episode can never disagree about which
   // owner belongs to a factory or open a second handle.
   const registry = new Map<FactoryId, { readonly context: FactoryRuntimeContext; readonly owner: FactoryNotepadOwner }>();
-  const openFor = (factoryId: FactoryId): Result<{ readonly context: FactoryRuntimeContext; readonly owner: FactoryNotepadOwner }> => {
+  // A request path reports a live claim at once instead of waiting out its lease; only the startup
+  // gate passes `wait`. Only success is cached, so a later request retries after the claim lapses.
+  const openFor = (
+    factoryId: FactoryId,
+    settlement: SettlementMode = "refuse",
+  ): Result<{ readonly context: FactoryRuntimeContext; readonly owner: FactoryNotepadOwner }> => {
     const cached = registry.get(factoryId);
     if (cached !== undefined) return { ok: true, value: cached };
     const resolved = resolveFactoryRuntimeContext({ stateDir, factoryId });
@@ -354,40 +443,58 @@ function productionEpisodes(
     let owner: FactoryNotepadOwner;
     try {
       owner = openFactoryNotepad(resolved.value);
-    } catch (cause) {
-      return err("FACTORY_NOTEPAD_UNAVAILABLE", `The factory notepad could not be opened: ${reason(cause)}`);
+    } catch {
+      return err("FACTORY_NOTEPAD_OPEN_FAILED", "The factory notepad could not be opened");
     }
-    // The production startup boundary for this factory: a pending intent discovered after a restart
-    // is reported with its PENDING_TOOL_CALL alarm before any admission, never replayed. Every
-    // discovered escalation must carry its durable marker, and a failed discovery refuses instead of
-    // continuing with an empty queue or unmarked results.
-    const reconciled = reconcilePendingEscalations(owner);
+    // A pending intent discovered after a restart is reported with its PENDING_TOOL_CALL alarm
+    // before any admission, never replayed. Every discovered escalation must carry its durable
+    // marker, and a failed discovery refuses instead of continuing with an empty queue or unmarked
+    // results. Reconciliation returns only a bounded count after validating every marker against
+    // its own pending intent, so any mismatch or unconfirmed batch is already a failed result here.
+    const reconciled = reconcilePendingEscalations(owner, settlement);
     if (!reconciled.ok) {
       owner.close();
       // The core's own reason tells an unreadable log from a blocked marker from a closed owner;
       // this refusal is the only diagnostic an operator gets, so the cause crosses.
       return err(
-        "FACTORY_NOTEPAD_UNAVAILABLE",
+        "FACTORY_NOTEPAD_OPEN_FAILED",
         `The factory notepad could not be reconciled: ${reconciled.error.message}`,
       );
-    }
-    if (
-      reconciled.value.some(
-        (result) => result.code !== "PENDING_TOOL_CALL" || result.alarm?.code !== "PENDING_TOOL_CALL",
-      )
-    ) {
-      // A successful discovery that still reports an unmarked escalation is a core bug, not one of
-      // the core's named failures; the fixed copy stands in for a cause that has no operator meaning.
-      owner.close();
-      return err("FACTORY_NOTEPAD_UNAVAILABLE", "The factory notepad could not be reconciled");
     }
     const entry = { context: resolved.value, owner };
     registry.set(factoryId, entry);
     return { ok: true, value: entry };
   };
-  const contextFor = (factoryId: FactoryId): Result<FactoryRuntimeContext> => {
-    const entry = openFor(factoryId);
+  const contextFor = (
+    factoryId: FactoryId,
+    settlement: SettlementMode = "refuse",
+  ): Result<FactoryRuntimeContext> => {
+    const entry = openFor(factoryId, settlement);
     return entry.ok ? { ok: true, value: entry.value.context } : entry;
+  };
+  // The one Hub-owned MCP entrypoint the profile row launches with this process's Node.
+  const mcpEntry = mcpEntryPath ?? fileURLToPath(new URL("./factory-mcp/server.ts", import.meta.url));
+  // The row names this file relatively, so it must live beside the tracked profile overlays.
+  const pluginEntry = pluginEntryPath ?? join(HERE, "dsh", "profiles", "factory-carrier-plugin.ts");
+  // The plugin imports exactly one client copy: the one inside the managed runtime the Hub launches.
+  const mcpClientEntry = mcpClientEntryPath ?? managedMcpClientEntry(runtime.executable, runtime.dshHome.path);
+  const readableFile = (path: string): boolean => {
+    try {
+      accessSync(path, constants.R_OK);
+      return statSync(path).isFile();
+    } catch {
+      return false;
+    }
+  };
+  /**
+   * Admission-time prerequisites. The client target is re-resolved and containment-checked on every
+   * call: a package that moved, became a link out of the home, or disappeared after construction
+   * refuses before the claim, never after a launched plugin resolved something else.
+   */
+  const carrierEntryReady = (): boolean => {
+    if (!readableFile(mcpEntry) || !readableFile(pluginEntry)) return false;
+    const current = mcpClientEntryPath ?? managedMcpClientEntry(runtime.executable, runtime.dshHome.path);
+    return current !== null && current === mcpClientEntry && readableFile(current);
   };
   // The same owner the episodes hold: a Route can read or acknowledge, never open a second handle.
   const alarms = factoryAlarms((factoryId) => {
@@ -396,36 +503,91 @@ function productionEpisodes(
     try {
       return ok(entry.value.owner.db);
     } catch {
-      return err("FACTORY_NOTEPAD_UNAVAILABLE", "The factory notepad is closed");
+      return err("FACTORY_NOTEPAD_OPEN_FAILED", "The factory notepad is closed");
     }
   });
+  // Per-factory composition only: the context and owner already exist, so this opens nothing.
+  const carrierFor = (factoryId: FactoryId): FactoryCarrier | undefined => {
+    const entry = openFor(factoryId);
+    if (!entry.ok) return undefined;
+    // The attempt's env carries the exact entry resolved at this composition, and admission
+    // re-proves that same target before every launch.
+    return mcpClientEntry === null
+      ? undefined
+      : createFactoryCarrier({
+          context: entry.value.context,
+          db: entry.value.owner.db,
+          mcpEntry,
+          pluginEntry,
+          mcpClientEntry,
+        });
+  };
   // One resident target per factory: its restart accounting runs at construction, before its first turn.
   const residents = new Map<FactoryId, ResidentEpisode>();
-  const resident = (factoryId: FactoryId): ResidentEpisode => {
+  /**
+   * The headless composition admission validated: the exact bytes the launch must load. Re-read on
+   * every admission, so a drifted or unclassified row refuses before any claim.
+   */
+  const headlessLaunch = (): LaunchComposition | undefined =>
+    carrierEntryReady() && headlessContractValid
+      ? (validateOverlay(
+          headlessPatch,
+          generation.snapshots.headless,
+          contracts.headless,
+          headlessNormative,
+          pluginEntry,
+        ) ?? undefined)
+      : undefined;
+  /** The same composition check for the resident's `sdk` channel; `null` refuses the admission. */
+  const validatedSdk = (): LaunchComposition | null =>
+    carrierEntryReady() && sdkContractValid
+      ? validateOverlay(sdkPatch, generation.snapshots.sdk, contracts.sdk, sdkNormative, pluginEntry)
+      : null;
+  const resident = (factoryId: FactoryId): ResidentEpisode | undefined => {
     const existing = residents.get(factoryId);
     if (existing !== undefined) return existing;
+    // A failed static prerequisite or carrier composition is not cached: the next admission retries.
+    if (validatedSdk() === null) return undefined;
+    const carrier = carrierFor(factoryId);
+    if (carrier === undefined) return undefined;
+    // The capture runs before the claim and the open launches exactly those bytes, so the live
+    // overlay is never read again after admission.
+    const handoff = createResidentLaunch({
+      validate: validatedSdk,
+      open: (launchInput) => {
+        const context = contextFor(factoryId);
+        if (!context.ok) {
+          return Promise.resolve({ ok: false, code: "LAUNCH_FAILED", reclaim: { pgid: null, treeState: null } });
+        }
+        return openSdkSession(
+          {
+            home,
+            executable: runtime.executable,
+            patch: launchInput.patch,
+            context: context.value,
+            model: launchInput.model,
+            carrier: launchInput.carrier,
+          },
+          {
+            initializeTimeoutMs: EPISODE_BOUNDS.initializeTimeoutMs,
+            admissionTimeoutMs: READINESS_WAIT_MS,
+            promptTimeoutMs: EPISODE_BOUNDS.turnDeadlineMs,
+            processLifetimeMs: EPISODE_BOUNDS.processLifetimeMs,
+            signal: launchInput.signal,
+            onLaunched: launchInput.onLaunched,
+          },
+        );
+      },
+    });
     const target = createResidentEpisode({
       db,
       factoryId,
       lease,
-      open: (signal, onLaunched) => {
-        const context = contextFor(factoryId);
-        if (!context.ok || sdkPatch === null) {
-          return Promise.resolve({ ok: false, code: "LAUNCH_FAILED", reclaim: { pgid: null, treeState: null } });
-        }
-        return openSdkSession(
-          { home, executable: runtime.executable, patch: sdkPatch, context: context.value },
-          {
-            initializeTimeoutMs: EPISODE_BOUNDS.initializeTimeoutMs,
-            promptTimeoutMs: EPISODE_BOUNDS.turnDeadlineMs,
-            processLifetimeMs: EPISODE_BOUNDS.processLifetimeMs,
-            signal,
-            onLaunched,
-          },
-        );
-      },
-      // The tenancy check rides the existing pre-episode assertion: it runs before the first claim.
-      assert: () => contextFor(factoryId).ok && checkContract(contractsFor(generation).sdk, generation.snapshots.sdk).length === 0,
+      open: handoff.open,
+      carrier,
+      // The tenancy and entry checks ride the existing pre-episode assertion: they run before the
+      // first claim, so a later loss is a pre-claim refusal, never an ungated launch.
+      assert: () => handoff.assert() && contextFor(factoryId).ok,
       onAlarm: residentAlarm,
     });
     residents.set(factoryId, target);
@@ -439,7 +601,21 @@ function productionEpisodes(
     resident,
     onAlarm: residentAlarm,
     contextFor,
+    carrierFor,
+    headlessLaunch,
   });
+  // The startup gate: every hydrated registered factory is opened and reconciled before the
+  // listener exists, so a restart never advertises readiness over unmarked pending work. The
+  // failure names the factory id and its controlled code, never a path or OS diagnostic.
+  const prepare = (): Result<void> => {
+    for (const factory of readFactories(db)) {
+      const context = contextFor(factory.id, "wait");
+      if (!context.ok) {
+        return err(context.error.code, `${factory.id}: ${context.error.message}`);
+      }
+    }
+    return ok(undefined);
+  };
   return {
     service: {
       wake: (input) => service.wake(input),
@@ -454,6 +630,7 @@ function productionEpisodes(
       },
     },
     alarms,
+    prepare,
   };
 }
 
@@ -496,6 +673,7 @@ export async function startListener(
   let signin: SigninService | undefined;
   let episodes: ForemanEpisodeService | undefined;
   let alarms: AlarmAccess | undefined;
+  let prepare: (() => Result<void>) | undefined;
   try {
     if (seams?.runtime !== undefined) {
       const runtime = seams.runtime;
@@ -504,9 +682,18 @@ export async function startListener(
       if (seams.createEpisodes !== undefined) {
         episodes = seams.createEpisodes(runtime, db, state.dir);
       } else {
-        const composed = productionEpisodes(runtime, db, state.dir);
+        const composed = productionEpisodes(
+          runtime,
+          db,
+          state.dir,
+          seams?.mcpEntry,
+          seams?.profiles,
+          seams?.pluginEntry,
+          seams?.mcpClientEntry,
+        );
         episodes = composed?.service;
         alarms = composed?.alarms;
+        prepare = composed?.prepare;
       }
     }
   } catch (cause) {
@@ -518,6 +705,30 @@ export async function startListener(
       // The build error is the one the caller reports.
     }
     throw cause;
+  }
+
+  // Readiness requires the hydrated registry to be fully prepared: any owner-open or unconfirmed
+  // reconciliation result aborts the start before the listener binds or a token is published.
+  if (prepare !== undefined) {
+    let prepared: Result<void>;
+    try {
+      prepared = prepare();
+    } catch {
+      // A hydration or preparation throw takes the same controlled refusal as a returned failure.
+      prepared = err("FACTORY_NOTEPAD_OPEN_FAILED", "The registered factories could not be prepared");
+    }
+    if (!prepared.ok) {
+      await stopEpisodes(episodes);
+      db.close();
+      try {
+        await signin?.stop(true);
+      } catch {
+        // The preparation failure is the one the caller reports.
+      }
+      throw new Error(
+        `HUB_FACTORY_PREPARE_FAILED: ${prepared.error.code}: ${prepared.error.message}`,
+      );
+    }
   }
 
   let server: ServerHandle;

@@ -3,6 +3,8 @@
  * and one closed outcome set, so the conversation and the timeline cannot disagree about a row.
  */
 import {
+  OUTCOME_CARRIER_UNAVAILABLE,
+  OUTCOME_CARRIER_UNAVAILABLE_NO_ALARM,
   OUTCOME_REFUSED,
   OUTCOME_ROTATED,
   OUTCOME_SEALED,
@@ -35,11 +37,13 @@ function monthDays(year: number, month: number): number | undefined {
   return MONTH_DAYS[month - 1];
 }
 
-/** The three wake copies, the aborted-turn copy and the seven rotation copies; nothing else is a row. */
+/** The three wake copies, the aborted-turn copies, and the seven rotation copies; nothing else is a row. */
 export const OUTCOMES: readonly string[] = [
   OUTCOME_SEALED,
   OUTCOME_REFUSED,
   OUTCOME_UNSUCCESSFUL,
   OUTCOME_TURN_ABORTED,
+  OUTCOME_CARRIER_UNAVAILABLE,
+  OUTCOME_CARRIER_UNAVAILABLE_NO_ALARM,
   ...SEAL_REASONS.map((reason) => OUTCOME_ROTATED[reason]),
 ];

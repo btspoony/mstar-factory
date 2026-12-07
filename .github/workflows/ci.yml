@@ -25,7 +25,9 @@ jobs:
 
   e2e:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    # The suite's six cells declare 780 s of allowances before install and teardown; a job cap
+    # below that turns a slow-but-passing run into a job timeout with no failing-test diagnostic.
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - uses: pnpm/action-setup@v4
@@ -36,4 +38,10 @@ jobs:
           node-version: 24.22.3
           cache: pnpm
       - run: pnpm install --frozen-lockfile
+      - name: Install the pinned dsh runtime
+        run: |
+          # The pin has one source: packages/hub/src/dsh/pin.ts.
+          DSH_VERSION=$(node --input-type=module -e "const { DSH_PIN } = await import('./packages/hub/src/dsh/pin.ts'); console.log(DSH_PIN.version)")
+          npm install --global "@deepseek-ai/dsh@$DSH_VERSION"
+          echo "MSTAR_TEST_DSH_EXECUTABLE=$(npm root -g)/@deepseek-ai/dsh/lib/bin.js" >> "$GITHUB_ENV"
       - run: pnpm e2e

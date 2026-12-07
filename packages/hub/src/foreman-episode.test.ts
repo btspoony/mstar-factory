@@ -1,6 +1,8 @@
 import { mkdtemp, rm } from "node:fs/promises";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
 import { spawn, type ChildProcess } from "node:child_process";
 import {
@@ -16,15 +18,21 @@ import {
   type FactoryId,
   type LeaseDb,
 } from "@mstar-factory/node";
+import { contractsFor, overlayRows as parseOverlayRows } from "./dsh/contract.ts";
+import { validateOverlay } from "./dsh/launch-overlay.ts";
 import { CREDENTIAL_SHAPES } from "./dsh/redact.ts";
 import type { TreeState } from "./dsh/process.ts";
 import type { DshRunner, RunOutcome, RunRequest } from "./dsh/runner.ts";
+import { PROFILE_PATCHES } from "./dsh/snapshot.ts";
+import { isolatedGeneration } from "./dsh/test-snapshots.ts";
 import { FOREMAN_STANDING } from "./dsh/working-set.ts";
+import { loadOverlay } from "./dsh/yaml.ts";
 import { createChildLease, type ChildLease, type ChildLeaseHold } from "./foreman-child-lease.ts";
 import {
   createForemanEpisodeService,
   EPISODE_DEADLINE_MS,
   EVENT_TEXT,
+  OUTCOME_CARRIER_UNAVAILABLE_NO_ALARM,
   OUTCOME_REFUSED,
   OUTCOME_ROTATED,
   OUTCOME_SEALED,
@@ -2240,6 +2248,53 @@ describe("resident facade", () => {
   });
 });
 
+describe("resident composition retry", () => {
+  it("retries a failed composition on a later admission instead of caching the refusal", async () => {
+    const db = open(await newDir());
+    const lease = createChildLease();
+    const { runner } = recorder();
+    let calls = 0;
+    const episodes = createForemanEpisodeService({
+      db,
+      runner,
+      headlessArgs: HEADLESS_ARGS,
+      now: () => NOW,
+      lease,
+      resident: (factory) => {
+        calls += 1;
+        if (calls === 1) return undefined;
+        return createResidentEpisode({
+          db,
+          factoryId: factory,
+          lease,
+          now: () => NOW,
+          assert: () => true,
+          open: (_signal, onLaunched) => {
+            onLaunched(2_000_777);
+            return Promise.resolve({ ok: true, session: session(() => Promise.resolve(answer("ok"))) });
+          },
+        });
+      },
+    });
+
+    const first = await episodes.turn!({ factoryId: FACTORY, turnId: "turn-1", text: "hello" });
+    expect(first).toEqual({ status: "refused", reason: "carrier-unavailable" });
+    const claims = (): number => {
+      const row = db.connection
+        .prepare("SELECT COUNT(*) AS count FROM foreman_turn_claims WHERE factory_id = ?")
+        .get(FACTORY) as unknown as { readonly count: number };
+      return row.count;
+    };
+    expect(claims()).toBe(0);
+
+    const second = await episodes.turn!({ factoryId: FACTORY, turnId: "turn-2", text: "hello" });
+    expect(second).toMatchObject({ status: "admitted", turnId: "turn-2" });
+    await idle(episodes);
+    expect(calls).toBe(2);
+    expect(claims()).toBe(1);
+  });
+});
+
 describe("trusted factory context", () => {
   it("refuses an unresolvable context before the claim, the child, or a prompt", async () => {
     const db = open(await newDir());
@@ -2266,5 +2321,370 @@ describe("trusted factory context", () => {
       .prepare("SELECT COUNT(*) AS count FROM foreman_wake_claims WHERE factory_id = ?")
       .get(FACTORY) as unknown as { readonly count: number };
     expect(claims.count).toBe(0);
+  });
+});
+
+describe("carrier readiness after claim", () => {
+  const ATTEMPT = "cell.ready:cell-1:1";
+
+  function carrier(recorded: string[], options: { readonly attemptFails?: boolean } = {}) {
+    return {
+      attempt: (attemptId: string) => {
+        if (options.attemptFails === true) throw new Error("attempt directory unavailable");
+        return {
+          attemptId,
+          mcpEntry: "/hub/factory-mcp/server.ts",
+          pluginEntry: "/hub/dsh/profiles/factory-carrier-plugin.ts",
+          mcpClientEntry: "/managed/runtime/node_modules/@deepseek-ai/dsh-mcp-client/lib/index.js",
+          readyDir: `/ready/${attemptId}`,
+          expected: {
+            factoryId: FACTORY,
+            attemptId,
+            serverName: "factory",
+            protocolVersion: "2025-11-25",
+            tools: ["escalate_to_human"],
+          },
+        };
+      },
+      unavailable: (attemptId: string) => {
+        recorded.push(attemptId);
+        return {
+          outcome: "aborted" as const,
+          reason: "carrier-unavailable" as const,
+          actionTaken: false as const,
+          providerRequested: false as const,
+          alarm: null,
+          message: OUTCOME_CARRIER_UNAVAILABLE_NO_ALARM,
+        };
+      },
+      recordUnavailableAlarm: (attemptId: string) => {
+        recorded.push(attemptId);
+        return null;
+      },
+      health: (attemptId: string) => ({ attemptId, ready: () => true }),
+    };
+  }
+
+  it("writes one aborted outcome after an unproven carrier and never a reply", async () => {
+    const db = open(await newDir());
+    const { runner, calls } = recorder(() =>
+      Promise.resolve({
+        ok: false as const,
+        code: "CARRIER_UNAVAILABLE" as const,
+        message: "CARRIER_UNAVAILABLE: task input withheld",
+        stdout: "",
+        stderr: "",
+        descendants: undefined,
+      }),
+    );
+    const events: ForemanEpisodeEvent[] = [];
+    const recorded: string[] = [];
+    const episodes = createForemanEpisodeService({
+      db,
+      runner,
+      headlessArgs: HEADLESS_ARGS,
+      now: () => NOW,
+      emit: (event) => events.push(event),
+      carrierFor: () => carrier(recorded),
+    });
+
+    const result = await episodes.wake(input());
+
+    expect(result).toEqual({ status: "aborted", reason: "carrier-unavailable" });
+    expect(calls).toHaveLength(1);
+    expect(calls[0]?.request.carrier?.expected.attemptId).toBe(ATTEMPT);
+    expect(recorded).toEqual([ATTEMPT]);
+    expect(events).toContainEqual({
+      factoryId: FACTORY,
+      cellId: cellId("cell-1"),
+      status: "aborted",
+      reason: "carrier-unavailable",
+    });
+    const archive = forWake(db, "cell-1");
+    expect(archive.map((row) => row.kind)).toEqual(["event", "outcome"]);
+    expect(archive.map((row) => row.text)).toContain(OUTCOME_CARRIER_UNAVAILABLE_NO_ALARM);
+    expect(transitions(db, "cell-1")).toEqual(["opened", "admitted", "sealed", "reclaimed"]);
+  });
+
+  it("records the alarm without launching when the attempt directory cannot be created", async () => {
+    const db = open(await newDir());
+    const { runner, calls } = recorder();
+    const recorded: string[] = [];
+    const episodes = createForemanEpisodeService({
+      db,
+      runner,
+      headlessArgs: HEADLESS_ARGS,
+      now: () => NOW,
+      carrierFor: () => carrier(recorded, { attemptFails: true }),
+    });
+
+    const result = await episodes.wake(input());
+
+    expect(result).toEqual({ status: "aborted", reason: "carrier-unavailable" });
+    expect(calls).toEqual([]);
+    expect(recorded).toEqual([ATTEMPT]);
+    expect(forWake(db, "cell-1").map((row) => row.text)).toContain(OUTCOME_CARRIER_UNAVAILABLE_NO_ALARM);
+  });
+
+  it.each(["HOME_CHANGED", "LAUNCH_FAILED"] as const)(
+    "routes a post-claim %s launch refusal through the carrier outcome",
+    async (code) => {
+      const db = open(await newDir());
+      const { runner } = recorder(() =>
+        Promise.resolve({
+          ok: false as const,
+          code,
+          message: `${code}: the launch was refused`,
+          stdout: "",
+          stderr: "",
+          descendants: undefined,
+        }),
+      );
+      const events: ForemanEpisodeEvent[] = [];
+      const recorded: string[] = [];
+      const episodes = createForemanEpisodeService({
+        db,
+        runner,
+        headlessArgs: HEADLESS_ARGS,
+        now: () => NOW,
+        emit: (event) => events.push(event),
+        carrierFor: () => carrier(recorded),
+      });
+
+      const result = await episodes.wake(input());
+
+      expect(result).toEqual({ status: "aborted", reason: "carrier-unavailable" });
+      expect(recorded).toEqual([ATTEMPT]);
+      expect(events).toContainEqual({
+        factoryId: FACTORY,
+        cellId: cellId("cell-1"),
+        status: "aborted",
+        reason: "carrier-unavailable",
+      });
+      expect(forWake(db, "cell-1").map((row) => row.text)).toContain(OUTCOME_CARRIER_UNAVAILABLE_NO_ALARM);
+    },
+  );
+
+  it("keeps a missing interpreter out of the carrier outcome", async () => {
+    const db = open(await newDir());
+    const { runner } = recorder(() =>
+      Promise.resolve({
+        ok: false as const,
+        code: "EXECUTABLE_MISSING",
+        message: "EXECUTABLE_MISSING: no dsh executable",
+        stdout: "",
+        stderr: "",
+        descendants: undefined,
+      }),
+    );
+    const recorded: string[] = [];
+    const episodes = createForemanEpisodeService({
+      db,
+      runner,
+      headlessArgs: HEADLESS_ARGS,
+      now: () => NOW,
+      carrierFor: () => carrier(recorded),
+    });
+
+    const result = await episodes.wake(input());
+
+    // A missing interpreter is a broken installation, not a readiness failure to alarm on.
+    expect(result).toEqual({ status: "unsuccessful", reason: "runner-failed" });
+    expect(recorded).toEqual([]);
+    expect(forWake(db, "cell-1").map((row) => row.text)).not.toContain(OUTCOME_CARRIER_UNAVAILABLE_NO_ALARM);
+  });
+
+  it("keeps cancellation and a survivor out of the carrier outcome", async () => {
+    for (const [code, descendants] of [
+      ["CANCELLED", undefined],
+      ["DESCENDANTS_ALIVE", "alive"],
+    ] as const) {
+      const db = open(await newDir());
+      const { runner } = recorder(() =>
+        Promise.resolve({
+          ok: false as const,
+          code,
+          message: `${code}: not a carrier failure`,
+          stdout: "",
+          stderr: "",
+          descendants,
+        }),
+      );
+      const recorded: string[] = [];
+      const episodes = createForemanEpisodeService({
+        db,
+        runner,
+        headlessArgs: HEADLESS_ARGS,
+        now: () => NOW,
+        carrierFor: () => carrier(recorded),
+      });
+
+      const result = await episodes.wake(input());
+
+      expect(result.status).toBe("unsuccessful");
+      expect(recorded).toEqual([]);
+      expect(forWake(db, "cell-1").map((row) => row.text)).not.toContain(OUTCOME_CARRIER_UNAVAILABLE_NO_ALARM);
+    }
+  });
+});
+
+describe("validated launch composition", () => {
+  it("launches the overlay admission read, not the replacement written while the lease is held", async () => {
+    const db = open(await newDir());
+    const dir = await newDir();
+    const tracked = PROFILE_PATCHES.headless;
+    if (tracked === null) throw new Error("the tracked headless profile is missing");
+    const validated = readFileSync(tracked, "utf8");
+    const overlay = join(dir, "foreman-headless.yml");
+    writeFileSync(overlay, validated);
+
+    const generation = isolatedGeneration(dir);
+    const contracts = contractsFor(generation);
+    const normative = parseOverlayRows(loadOverlay(validated));
+    const plugin = fileURLToPath(new URL("./dsh/profiles/factory-carrier-plugin.ts", import.meta.url));
+    const composition = () =>
+      validateOverlay(overlay, generation.snapshots.headless, contracts.headless, normative, plugin);
+    expect(composition()).not.toBeNull();
+
+    // The attempt directory is the composition's owner: admission writes the validated bytes there.
+    const readyDir = join(dir, "ready");
+    mkdirSync(readyDir, { recursive: true, mode: 0o700 });
+    const lease = createChildLease();
+    const hold = await acquired(lease);
+    const { runner, calls } = recorder();
+    const episodes = createForemanEpisodeService({
+      db,
+      runner,
+      headlessArgs: ["--profile", "headless", "--patch", overlay, "--json", "-"],
+      now: () => NOW,
+      lease,
+      headlessLaunch: () => composition() ?? undefined,
+      carrierFor: () => ({
+        attempt: (attemptId: string) => ({
+          attemptId,
+          mcpEntry: "/hub/factory-mcp/server.ts",
+          pluginEntry: plugin,
+          mcpClientEntry: "/managed/runtime/node_modules/@deepseek-ai/dsh-mcp-client/lib/index.js",
+          readyDir,
+          expected: {
+            factoryId: FACTORY,
+            attemptId,
+            serverName: "factory",
+            protocolVersion: "2025-11-25",
+            tools: ["escalate_to_human"],
+          },
+        }),
+        unavailable: () => ({
+          outcome: "aborted" as const,
+          reason: "carrier-unavailable" as const,
+          actionTaken: false as const,
+          providerRequested: false as const,
+          alarm: null,
+          message: OUTCOME_CARRIER_UNAVAILABLE_NO_ALARM,
+        }),
+        recordUnavailableAlarm: () => null,
+        health: (attemptId: string) => ({ attemptId, ready: () => true }),
+      }),
+    });
+
+    // The lease is held, so the wake validates the live overlay and then waits for it.
+    const pending = episodes.wake(input());
+    // The native closure is reopened on disk after admission read the composition.
+    writeFileSync(
+      overlay,
+      validated.replace("- id: tool-bash\n  disabled: true", "- id: tool-bash\n  disabled: false"),
+    );
+    expect(composition()).toBeNull();
+
+    hold.release("gone");
+    await expect(pending).resolves.toEqual({ status: "sealed" });
+
+    const args = calls[0]?.request.args ?? [];
+    const index = args.indexOf("--patch");
+    const launched = index < 0 ? undefined : args[index + 1];
+    // The child loads the attempt's own copy of the bytes admission validated, not the live path.
+    expect(launched).toBe(join(readyDir, "overlay.yml"));
+    expect(readFileSync(launched as string, "utf8")).toBe(validated);
+    expect(readFileSync(overlay, "utf8")).toContain("- id: tool-bash\n  disabled: false");
+    // The profile's relative plugin name resolves in that directory.
+    expect(existsSync(join(readyDir, "factory-carrier-plugin.ts"))).toBe(true);
+  });
+
+  it("routes a materialization failure through the post-claim carrier outcome without a child", async () => {
+    const db = open(await newDir());
+    const dir = await newDir();
+    const tracked = PROFILE_PATCHES.headless;
+    if (tracked === null) throw new Error("the tracked headless profile is missing");
+    const validated = readFileSync(tracked, "utf8");
+    const overlay = join(dir, "foreman-headless.yml");
+    writeFileSync(overlay, validated);
+    const generation = isolatedGeneration(dir);
+    const contracts = contractsFor(generation);
+    const normative = parseOverlayRows(loadOverlay(validated));
+    const plugin = fileURLToPath(new URL("./dsh/profiles/factory-carrier-plugin.ts", import.meta.url));
+    // A regular file where the attempt directory must be: the overlay write cannot succeed.
+    const readyDir = join(dir, "ready");
+    writeFileSync(readyDir, "not a directory");
+
+    const { runner, calls } = recorder();
+    const recorded: string[] = [];
+    const events: ForemanEpisodeEvent[] = [];
+    const episodes = createForemanEpisodeService({
+      db,
+      runner,
+      headlessArgs: ["--profile", "headless", "--patch", overlay, "--json", "-"],
+      now: () => NOW,
+      emit: (event) => events.push(event),
+      headlessLaunch: () =>
+        validateOverlay(overlay, generation.snapshots.headless, contracts.headless, normative, plugin) ?? undefined,
+      carrierFor: () => ({
+        attempt: (attemptId: string) => ({
+          attemptId,
+          mcpEntry: "/hub/factory-mcp/server.ts",
+          pluginEntry: plugin,
+          mcpClientEntry: "/managed/runtime/node_modules/@deepseek-ai/dsh-mcp-client/lib/index.js",
+          readyDir,
+          expected: {
+            factoryId: FACTORY,
+            attemptId,
+            serverName: "factory",
+            protocolVersion: "2025-11-25",
+            tools: ["escalate_to_human"],
+          },
+        }),
+        unavailable: (attemptId: string) => {
+          recorded.push(attemptId);
+          return {
+            outcome: "aborted" as const,
+            reason: "carrier-unavailable" as const,
+            actionTaken: false as const,
+            providerRequested: false as const,
+            alarm: null,
+            message: OUTCOME_CARRIER_UNAVAILABLE_NO_ALARM,
+          };
+        },
+        recordUnavailableAlarm: (attemptId: string) => {
+          recorded.push(attemptId);
+          return null;
+        },
+        health: (attemptId: string) => ({ attemptId, ready: () => true }),
+      }),
+    });
+
+    const result = await episodes.wake(input());
+
+    expect(result).toEqual({ status: "aborted", reason: "carrier-unavailable" });
+    // No child was launched: the failure is post-claim and pre-provider.
+    expect(calls).toEqual([]);
+    expect(recorded).toEqual(["cell.ready:cell-1:1"]);
+    expect(events).toContainEqual({
+      factoryId: FACTORY,
+      cellId: cellId("cell-1"),
+      status: "aborted",
+      reason: "carrier-unavailable",
+    });
+    expect(forWake(db, "cell-1").map((row) => row.kind)).toEqual(["event", "outcome"]);
+    expect(forWake(db, "cell-1").map((row) => row.text)).toContain(OUTCOME_CARRIER_UNAVAILABLE_NO_ALARM);
+    expect(transitions(db, "cell-1")).toEqual(["opened", "admitted", "sealed", "reclaimed"]);
   });
 });

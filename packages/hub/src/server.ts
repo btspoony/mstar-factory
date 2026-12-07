@@ -95,6 +95,8 @@ export interface AlarmAccess {
     factoryId: FactoryId,
     input: { readonly alarmId: string; readonly operatorId: string },
   ): Result<AlarmProjection>;
+  /** The attempt's durable `CARRIER_UNAVAILABLE` alarm, or null; absent when no lookup exists. */
+  findCarrier?(factoryId: FactoryId, attemptId: string): Result<AlarmProjection | null>;
 }
 
 export interface ServerHandle {
@@ -120,13 +122,17 @@ const STATUS: Readonly<Record<DomainErrorCode, number>> = {
   SLEEP_PRECONDITION: 409,
   INTENT_INVALID: 400,
   INTENT_IDEMPOTENCY_CONFLICT: 409,
+  DEADLINE_EXPIRED: 409,
+  CLAIM_LOST: 409,
   ALARM_INVALID: 400,
   ALARM_IDENTITY_CONFLICT: 409,
   LEASE_REFUSED: 409,
   LANDING_FAILED: 409,
   PORT_FAILURE: 502,
   FACTORY_ROOT_UNSAFE: 400,
+  FACTORY_NOTEPAD_OPEN_FAILED: 500,
   FACTORY_NOTEPAD_UNAVAILABLE: 500,
+  FACTORY_REGISTRY_UNAVAILABLE: 500,
 };
 
 const MAX_PORT = 65_535;
@@ -498,11 +504,27 @@ async function handle(
     if (factory === undefined) {
       return fail(res, { code: "NOT_FOUND", message: "no factory", details: {} });
     }
-    const projected = projectTimeline(listArchiveEntries(deps.db, factory.id));
+    const alarms = deps.alarms;
+    const findCarrier = alarms?.findCarrier;
+    // The outcome row's attempt is the alarm occurrence key. A read failure is unknown, not absent.
+    const alarmFor =
+      alarms === undefined || findCarrier === undefined
+        ? undefined
+        : (attemptId: string): AlarmProjection | null | undefined => {
+            const found = findCarrier.call(alarms, factory.id, attemptId);
+            return found.ok ? found.value : undefined;
+          };
+    const projected = projectTimeline(listArchiveEntries(deps.db, factory.id), alarmFor);
     if (!projected.ok) {
-      return reject(res, 503, "TIMELINE_UNAVAILABLE", "the foreman timeline could not be projected", {
-        sequence: projected.sequence,
-      });
+      return reject(
+        res,
+        503,
+        "TIMELINE_UNAVAILABLE",
+        "the foreman timeline could not be projected",
+        projected.reason === "carrier-outcome-unavailable"
+          ? { sequence: projected.sequence, reason: projected.reason }
+          : { sequence: projected.sequence },
+      );
     }
     json(res, 200, { factoryName: redact(factory.name), records: projected.records });
     return;

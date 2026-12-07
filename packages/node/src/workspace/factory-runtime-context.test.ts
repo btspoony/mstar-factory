@@ -76,6 +76,10 @@ describe("resolveFactoryRuntimeContext", () => {
     expect(result.ok).toBe(false);
     if (result.ok) return;
     expect(result.error.code).toBe("FACTORY_ROOT_UNSAFE");
+    // Public refusal copy: no OS text, no path, no details object carrying either.
+    expect(result.error.message).toBe("The Hub state directory does not resolve");
+    expect(result.error.details).toEqual({});
+    expect(JSON.stringify(result.error)).not.toContain(stateDir);
   });
 
   it("refuses id segments that could move the factory root", () => {
@@ -101,7 +105,12 @@ describe("resolveFactoryRuntimeContext", () => {
 
     expect(result.ok).toBe(false);
     if (result.ok) return;
-    expect(result.error.code).toBe("FACTORY_ROOT_UNSAFE");
+    expect(result.error).toEqual({
+      code: "FACTORY_ROOT_UNSAFE",
+      message: "The factory directory must be a real directory, not a symlink or file",
+      details: {},
+    });
+    expect(JSON.stringify(result.error)).not.toContain(stateDir);
   });
 
   it("refuses a symlinked factories parent", () => {

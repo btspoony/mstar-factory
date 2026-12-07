@@ -5,6 +5,7 @@ import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, it } from "vitest";
 import { factoryId } from "../domain/index.js";
 import {
+  appendArchiveEntries,
   appendArchiveEntry,
   appendEpisodeTransition,
   appendModelCall,
@@ -193,6 +194,25 @@ describe("foreman archive append", () => {
     expect(a.map((entry) => entry.sequence)).toEqual([1, 2, 3]);
     expect(b.map((entry) => entry.sequence)).toEqual([1, 2]);
     expect(a[2]).toMatchObject(entryFor("factory-a", 3));
+  });
+
+  it("commits no row when the second insert of one batch fails", async () => {
+    const db = await newDb();
+    // A trigger aborts the second row of the batch: the first must not survive with it.
+    db.connection.exec(`
+      CREATE TRIGGER refuse_second BEFORE INSERT ON foreman_archive
+      WHEN NEW.text = 'second'
+      BEGIN SELECT RAISE(ABORT, 'refused'); END;
+    `);
+
+    expect(() =>
+      appendArchiveEntries(db, [
+        { ...entryFor("factory-a", 1), text: "first" },
+        { ...entryFor("factory-a", 2), text: "second" },
+      ]),
+    ).toThrow(/refused/);
+    expect(listArchiveEntries(db, factoryId("factory-a"))).toEqual([]);
+    expect(db.connection.isTransaction).toBe(false);
   });
 
   it("inserts a human row", async () => {

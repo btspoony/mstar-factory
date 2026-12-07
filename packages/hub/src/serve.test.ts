@@ -14,7 +14,8 @@ import {
 } from "node:fs";
 import { createServer, type Server } from "node:net";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, sep } from "node:path";
+import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   ALARM_MESSAGES,
@@ -22,12 +23,14 @@ import {
   cellId,
   escalateToHuman,
   factoryId,
+  listAlarms,
   listPendingIntents,
   MAX_ALARM_READ_LIMIT,
   ok,
   openFactoryNotepad,
   openLeaseDb,
   recordAlarm,
+  recordIntent,
   resolveFactoryRuntimeContext,
   type FactoryId,
   type FactoryNotepadOwner,
@@ -36,10 +39,11 @@ import {
 import type { GuardReport } from "./dsh/guard.js";
 import { openManagedHome, resolveManagedHome, type ManagedHome } from "./dsh/managed-home.js";
 import { createRunner } from "./dsh/runner.js";
-import { openHome } from "./dsh/snapshot.js";
+import { openHome, PROFILE_PATCHES } from "./dsh/snapshot.js";
 import {
   createForemanEpisodeService,
   EVENT_TEXT,
+  OUTCOME_CARRIER_UNAVAILABLE,
   OUTCOME_SEALED,
   type ForemanEpisodeService,
 } from "./foreman-episode.js";
@@ -1578,13 +1582,30 @@ describe("hub episode wiring", () => {
     }
   }
 
+  /**
+   * The pinned client entry the managed runtime provides. The plugin cannot be proven without it, so
+   * a fixture home gets the one readable file the Hub resolves and containment-checks.
+   */
+  function fakeMcpClientEntry(runtime: SigninRuntime): string {
+    // A resolvable package entry inside the home that handed the runtime over.
+    const dir = join(runtime.dshHome.path, "node_modules", "@deepseek-ai", "dsh-mcp-client");
+    mkdirSync(join(dir, "lib"), { recursive: true });
+    writeFileSync(join(dir, "package.json"), JSON.stringify({ name: "@deepseek-ai/dsh-mcp-client", main: "lib/index.js" }));
+    writeFileSync(join(dir, "lib", "index.js"), "export class McpClientHost {}\n");
+    return join(dir, "lib", "index.js");
+  }
+
   it("builds the resident turn surface over the managed runtime", async () => {
     const handedOver = await managedRuntime();
     const state = stateDir();
     const hub = await startListener(
       { dir: state },
       0,
-      trackingSeams({ runtime: handedOver, createSignin: () => stubSignin() }),
+      trackingSeams({
+        runtime: handedOver,
+        createSignin: () => stubSignin(),
+        mcpClientEntry: fakeMcpClientEntry(handedOver),
+      }),
     );
     try {
       expect(hub.episodes?.turn).toBeTypeOf("function");
@@ -1604,7 +1625,7 @@ describe("hub episode wiring", () => {
         { timeout: 5_000 },
       );
       expect(archiveRows().slice(1).map((row) => row.text)).toEqual([
-        "human turn ended without a reply",
+        OUTCOME_CARRIER_UNAVAILABLE,
         "episode sealed (turn-failed), child reclaimed",
       ]);
       await vi.waitFor(
@@ -1627,13 +1648,17 @@ describe("hub episode wiring", () => {
     const hub = await startListener(
       { dir: state },
       0,
-      trackingSeams({ runtime: handedOver, createSignin: () => stubSignin() }),
+      trackingSeams({
+        runtime: handedOver,
+        createSignin: () => stubSignin(),
+        mcpClientEntry: fakeMcpClientEntry(handedOver),
+      }),
     );
     try {
       const factory = factoryId("factory-1");
       const result = await hub.episodes!.turn!({ factoryId: factory, turnId: "turn-1", text: "hello" });
 
-      expect(result).toEqual({ status: "refused", reason: "sdk-unavailable" });
+      expect(result).toEqual({ status: "refused", reason: "carrier-unavailable" });
       const count = (table: string): number => {
         // node:sqlite returns an untyped row; the aggregate alias is fixed by this query.
         const row = hub.db.connection
@@ -1648,6 +1673,514 @@ describe("hub episode wiring", () => {
       await stop(hub.server, hub.db);
     }
   });
+
+  it("refuses admission when the managed client target moves out of the home after construction", async () => {
+    const handedOver = await managedRuntime();
+    const state = stateDir();
+    const entry = fakeMcpClientEntry(handedOver);
+    // `entry` is `<package>/lib/index.js`; `dirname(entry)` is the `lib` directory.
+    expect(entry.endsWith(join("lib", "index.js"))).toBe(true);
+    // No `mcpClientEntry` seam: the production resolver is the code under test.
+    const hub = await startListener(
+      { dir: state },
+      0,
+      trackingSeams({ runtime: handedOver, createSignin: () => stubSignin() }),
+    );
+    try {
+      const factory = factoryId("factory-1");
+      const home = realpathSync(handedOver.dshHome.path);
+      expect(realpathSync(entry).startsWith(`${home}${sep}`)).toBe(true);
+      const claims = (): number =>
+        (
+          hub.db.connection
+            .prepare("SELECT COUNT(*) AS count FROM foreman_turn_claims WHERE factory_id = ?")
+            .get(factory) as unknown as { readonly count: number }
+        ).count;
+
+      // Positive control through the same production path: with the in-home entry intact, admission
+      // passes and the turn is claimed before any launch is attempted.
+      const first = await hub.episodes!.turn!({ factoryId: factory, turnId: "turn-0", text: "hello" });
+      expect(first).toEqual({ status: "admitted", turnId: "turn-0", humanSequence: 1 });
+      expect(claims()).toBe(1);
+      // The launch then fails (the fixture runtime has no executable); let the episode settle first.
+      await vi.waitFor(() => expect(hub.episodes?.conversationState?.(factory)?.inFlight).toBe(false), {
+        timeout: 10_000,
+      });
+
+      // Replace `lib` with a link to an out-of-home directory that exposes that same file name.
+      const outside = join(stateDir(), "outside-client");
+      mkdirSync(outside, { recursive: true });
+      writeFileSync(join(outside, "index.js"), "export class McpClientHost {}\n");
+      const lib = dirname(entry);
+      rmSync(lib, { recursive: true, force: true });
+      symlinkSync(outside, lib, "dir");
+      // The real entry is now the outside file, still readable through the link.
+      const linked = join(lib, "index.js");
+      expect(readFileSync(linked, "utf8")).toContain("McpClientHost");
+      expect(realpathSync(linked).startsWith(`${home}${sep}`)).toBe(false);
+
+      // The same admission path now refuses before a claim: no new claim row exists.
+      const turn = await hub.episodes!.turn!({ factoryId: factory, turnId: "turn-1", text: "hello" });
+      expect(turn).toEqual({ status: "refused", reason: "carrier-unavailable" });
+      expect(claims()).toBe(1);
+    } finally {
+      await stop(hub.server, hub.db);
+    }
+  });
+
+  it("refuses both admissions before the claim when the MCP entrypoint is missing", async () => {
+    const handedOver = await managedRuntime();
+    const state = stateDir();
+    const hub = await startListener(
+      { dir: state },
+      0,
+      trackingSeams({
+        runtime: handedOver,
+        createSignin: () => stubSignin(),
+        mcpEntry: join(state, "missing-factory-mcp.ts"),
+      }),
+    );
+    try {
+      const factory = factoryId("factory-1");
+      const wake = await hub.episodes!.wake!({
+        factoryId: factory,
+        cellId: cellId("cell-1"),
+        event: "cell.ready",
+      });
+      expect(wake).toEqual({ status: "refused", reason: "carrier-unavailable" });
+
+      const turn = await hub.episodes!.turn!({ factoryId: factory, turnId: "turn-1", text: "hello" });
+      expect(turn).toEqual({ status: "refused", reason: "carrier-unavailable" });
+
+      const count = (table: string): number => {
+        const row = hub.db.connection
+          .prepare(`SELECT COUNT(*) AS count FROM ${table} WHERE factory_id = ?`)
+          .get(factory) as unknown as { readonly count: number };
+        return row.count;
+      };
+      expect(count("foreman_wake_claims")).toBe(0);
+      expect(count("foreman_turn_claims")).toBe(0);
+      expect(count("foreman_archive")).toBe(0);
+      expect(count("foreman_episode_transitions")).toBe(0);
+      // The prerequisite refused before tenancy resolution: no factory state was created.
+      expect(existsSync(join(state, "factories", factory, "notepad.sqlite"))).toBe(false);
+    } finally {
+      await stop(hub.server, hub.db);
+    }
+  });
+
+  it.each([
+    ["headless", "missing"],
+    ["headless", "invalid"],
+    ["sdk", "missing"],
+    ["sdk", "invalid"],
+  ] as const)(
+    "refuses %s admission before the claim when the %s YAML profile cannot load",
+    async (profile, kind) => {
+      const handedOver = await managedRuntime();
+      const state = stateDir();
+      const broken =
+        kind === "missing"
+          ? join(state, `missing-${profile}.yml`)
+          : join(state, `invalid-${profile}.yml`);
+      if (kind === "invalid") writeFileSync(broken, "- id: [\n");
+      const profiles =
+        profile === "headless"
+          ? { headless: broken, sdk: PROFILE_PATCHES.sdk }
+          : { headless: PROFILE_PATCHES.headless, sdk: broken };
+      const hub = await startListener(
+        { dir: state },
+        0,
+        trackingSeams({
+          runtime: handedOver,
+          createSignin: () => stubSignin(),
+          profiles,
+        }),
+      );
+      try {
+        const factory = factoryId("factory-1");
+        if (profile === "headless") {
+          const wake = await hub.episodes!.wake!({
+            factoryId: factory,
+            cellId: cellId("cell-1"),
+            event: "cell.ready",
+          });
+          expect(wake).toEqual({ status: "refused", reason: "carrier-unavailable" });
+        } else {
+          const turn = await hub.episodes!.turn!({ factoryId: factory, turnId: "turn-1", text: "hello" });
+          expect(turn).toEqual({ status: "refused", reason: "carrier-unavailable" });
+        }
+
+        const count = (table: string): number => {
+          const row = hub.db.connection
+            .prepare(`SELECT COUNT(*) AS count FROM ${table} WHERE factory_id = ?`)
+            .get(factory) as unknown as { readonly count: number };
+          return row.count;
+        };
+        expect(count("foreman_wake_claims")).toBe(0);
+        expect(count("foreman_turn_claims")).toBe(0);
+        expect(count("foreman_archive")).toBe(0);
+        expect(count("foreman_episode_transitions")).toBe(0);
+        expect(existsSync(join(state, "factories", factory, "notepad.sqlite"))).toBe(false);
+      } finally {
+        await stop(hub.server, hub.db);
+      }
+    },
+  );
+
+  it("treats an explicit null overlay as no overlay, not as the tracked default", async () => {
+    const headless = PROFILE_PATCHES.headless;
+    const sdk = PROFILE_PATCHES.sdk;
+    if (headless === null || sdk === null) throw new Error("the tracked profiles are missing");
+    const handedOver = await managedRuntime();
+    const state = stateDir();
+    // A null headless seam names "no overlay": no episode service is built at all, so the tracked
+    // `foreman-headless.yml` can never be substituted behind the caller's back.
+    const hub = await startListener(
+      { dir: state },
+      0,
+      trackingSeams({
+        runtime: handedOver,
+        createSignin: () => stubSignin(),
+        profiles: { headless: null, sdk },
+      }),
+    );
+    try {
+      expect(hub.episodes).toBeUndefined();
+    } finally {
+      await stop(hub.server, hub.db);
+    }
+
+    // A null SDK seam keeps the service but disables its channel: every turn refuses pre-claim
+    // instead of launching the tracked `foreman-sdk.yml`.
+    const sdkDisabled = await startListener(
+      { dir: stateDir() },
+      0,
+      trackingSeams({
+        runtime: handedOver,
+        createSignin: () => stubSignin(),
+        profiles: { headless, sdk: null },
+      }),
+    );
+    try {
+      const turn = await sdkDisabled.episodes!.turn!({
+        factoryId: factoryId("factory-2"),
+        turnId: "turn-1",
+        text: "hello",
+      });
+      expect(turn).toEqual({ status: "refused", reason: "carrier-unavailable" });
+    } finally {
+      await stop(sdkDisabled.server, sdkDisabled.db);
+    }
+  });
+
+  /** Moves the carrier row out of its `insert:` wrapper into a normal patch position. */
+  function moveCarrierToPatch(text: string): string {
+    const start = text.indexOf("- insert:");
+    const end = text.indexOf("- id: mcp-resources");
+    if (start < 0 || end <= start) throw new Error("the carrier insert block is missing");
+    const moved = text
+      .slice(start, end)
+      .replace("- insert:\n", "")
+      .split("\n")
+      .map((line) => (line.startsWith("    ") ? line.slice(4) : line))
+      .join("\n");
+    return `${text.slice(0, start)}${text.slice(end)}${moved}`;
+  }
+
+  it("refuses parseable overlays that break the full launch boundary", async () => {
+    const headless = PROFILE_PATCHES.headless;
+    const sdk = PROFILE_PATCHES.sdk;
+    if (headless === null || sdk === null) throw new Error("the tracked profiles are missing");
+    const headlessText = readFileSync(headless, "utf8");
+    const sdkText = readFileSync(sdk, "utf8");
+    const cases = [
+      {
+        profile: "headless" as const,
+        name: "missing args",
+        text: headlessText.replace(
+          "        args:\n          - !!js process.env.MSTAR_FACTORY_MCP_ENTRY\n",
+          "",
+        ),
+      },
+      {
+        profile: "headless" as const,
+        name: "disabled carrier row",
+        text: headlessText.replace(
+          "    - id: mcp-factory\n",
+          "    - id: mcp-factory\n      disabled: true\n",
+        ),
+      },
+      {
+        profile: "headless" as const,
+        name: "extra enabled MCP row",
+        text: `${headlessText}\n- id: mcp-extra\n  name: '@deepseek-ai/dsh-mcp-extra'\n`,
+      },
+      {
+        profile: "headless" as const,
+        name: "re-enabled shell row",
+        text: headlessText.replace("- id: tool-bash\n  disabled: true", "- id: tool-bash\n  disabled: false"),
+      },
+      {
+        profile: "headless" as const,
+        name: "removed shell closure",
+        text: headlessText.replace("- id: tool-bash\n  disabled: true\n", ""),
+      },
+      {
+        profile: "headless" as const,
+        name: "removed carrier insert",
+        text: headlessText.replace("- insert:", "- inserted:"),
+      },
+      {
+        profile: "headless" as const,
+        name: "dropped shell disabled flag",
+        text: headlessText.replace("- id: tool-bash\n  disabled: true\n", "- id: tool-bash\n"),
+      },
+      {
+        profile: "headless" as const,
+        name: "dropped carrier config field",
+        text: headlessText.replace("        failOnStartupError: true\n", ""),
+      },
+      {
+        profile: "headless" as const,
+        name: "carrier moved to patch position",
+        text: moveCarrierToPatch(headlessText),
+      },
+      {
+        profile: "headless" as const,
+        name: "nonexistent insert target",
+        text: headlessText.replace("- insert:\n", "- id: missing-group\n  insert:\n"),
+      },
+      {
+        profile: "headless" as const,
+        name: "mismatched insert target",
+        text: headlessText.replace("- insert:\n", "- id: mcp-resources\n  insert:\n"),
+      },
+      {
+        profile: "headless" as const,
+        name: "extra insert with a missing target",
+        text: `${headlessText}\n- id: missing-group\n  insert:\n    - id: extra-row\n      name: '@deepseek-ai/dsh-extra'\n`,
+      },
+      {
+        profile: "headless" as const,
+        name: "extra insert with a non-group target",
+        text: `${headlessText}\n- id: mcp-resources\n  insert:\n    - id: extra-row\n      name: '@deepseek-ai/dsh-extra'\n`,
+      },
+      {
+        profile: "headless" as const,
+        name: "forward-referenced insert target",
+        text: `${headlessText}\n- id: late-group\n  insert:\n    - id: forward-row\n      name: '@deepseek-ai/dsh-forward'\n\n- insert:\n    - id: late-group\n      group: true\n      config: []\n`,
+      },
+      {
+        profile: "headless" as const,
+        name: "empty overlay",
+        text: "[]\n",
+      },
+      {
+        profile: "headless" as const,
+        name: "drifted permission default",
+        text: headlessText.replace(
+          "    defaultPreset: factory-workspace-write",
+          "    defaultPreset: workspace-write",
+        ),
+      },
+      {
+        profile: "sdk" as const,
+        name: "enabled manager",
+        text: sdkText.replace("- id: mcp-manager\n  disabled: true", "- id: mcp-manager\n  disabled: false"),
+      },
+      {
+        profile: "sdk" as const,
+        name: "wrong startup wait",
+        text: sdkText.replace("startupWaitMs: 0", "startupWaitMs: 5000"),
+      },
+      {
+        profile: "sdk" as const,
+        name: "re-enabled native file row",
+        text: sdkText.replace("- id: tool-fs\n  disabled: true", "- id: tool-fs\n  disabled: false"),
+      },
+      {
+        profile: "sdk" as const,
+        name: "removed native closure",
+        text: sdkText.replace("- id: tool-fs\n  disabled: true\n", ""),
+      },
+      {
+        profile: "sdk" as const,
+        name: "removed carrier insert",
+        text: sdkText.replace("- insert:", "- inserted:"),
+      },
+      {
+        profile: "sdk" as const,
+        name: "dropped native disabled flag",
+        text: sdkText.replace("- id: tool-fs\n  disabled: true\n", "- id: tool-fs\n"),
+      },
+      {
+        profile: "sdk" as const,
+        name: "dropped carrier config field",
+        text: sdkText.replace("        closeTimeoutMs: 5000\n", ""),
+      },
+      {
+        profile: "sdk" as const,
+        name: "carrier moved to patch position",
+        text: moveCarrierToPatch(sdkText),
+      },
+      {
+        profile: "sdk" as const,
+        name: "nonexistent insert target",
+        text: sdkText.replace("- insert:\n", "- id: missing-group\n  insert:\n"),
+      },
+      {
+        profile: "sdk" as const,
+        name: "mismatched insert target",
+        text: sdkText.replace("- insert:\n", "- id: mcp-resources\n  insert:\n"),
+      },
+      {
+        profile: "sdk" as const,
+        name: "extra insert with a missing target",
+        text: `${sdkText}\n- id: missing-group\n  insert:\n    - id: extra-row\n      name: '@deepseek-ai/dsh-extra'\n`,
+      },
+      {
+        profile: "sdk" as const,
+        name: "extra insert with a non-group target",
+        text: `${sdkText}\n- id: mcp-resources\n  insert:\n    - id: extra-row\n      name: '@deepseek-ai/dsh-extra'\n`,
+      },
+      {
+        profile: "sdk" as const,
+        name: "forward-referenced insert target",
+        text: `${sdkText}\n- id: late-group\n  insert:\n    - id: forward-row\n      name: '@deepseek-ai/dsh-forward'\n\n- insert:\n    - id: late-group\n      group: true\n      config: []\n`,
+      },
+      {
+        profile: "sdk" as const,
+        name: "empty overlay",
+        text: "[]\n",
+      },
+      {
+        profile: "sdk" as const,
+        name: "drifted approval policy",
+        text: sdkText.replace(
+          "- id: approval\n  config:\n    policy: never",
+          "- id: approval\n  config:\n    policy: ask",
+        ),
+      },
+      {
+        profile: "sdk" as const,
+        name: "reopened condensation row",
+        text: sdkText.replace(
+          "- id: compaction-basic\n  disabled: true",
+          "- id: compaction-basic\n  disabled: false",
+        ),
+      },
+      {
+        profile: "headless" as const,
+        name: "enabled insert outside the pinned boundary",
+        text: `${headlessText}\n- insert:\n    - id: plugin-extra\n      name: '@deepseek-ai/dsh-extra'\n`,
+      },
+      {
+        profile: "headless" as const,
+        name: "field added to a normative row",
+        text: headlessText.replace("- id: system-prompt\n  config:", "- id: system-prompt\n  disabled: false\n  config:"),
+      },
+      {
+        profile: "sdk" as const,
+        name: "enabled row outside the pinned boundary",
+        text: `${sdkText}\n- id: timer\n  config:\n    tickMs: 1\n`,
+      },
+      {
+        profile: "headless" as const,
+        name: "model row names another plugin",
+        text: `${headlessText}\n- id: llm-pi-ai\n  name: '@deepseek-ai/dsh-extra'\n`,
+      },
+      {
+        profile: "sdk" as const,
+        name: "model row names another plugin",
+        text: `${sdkText}\n- id: llm-pi-ai\n  name: '@deepseek-ai/dsh-extra'\n`,
+      },
+    ];
+    for (const item of cases) {
+      const source = item.profile === "headless" ? headlessText : sdkText;
+      expect(item.text, item.name).not.toBe(source);
+    }
+
+    for (const item of cases) {
+      const handedOver = await managedRuntime();
+      const state = stateDir();
+      const broken = join(state, `broken-${item.profile}-${item.name.replaceAll(" ", "-")}.yml`);
+      writeFileSync(broken, item.text);
+      const profiles =
+        item.profile === "headless"
+          ? { headless: broken, sdk }
+          : { headless, sdk: broken };
+      const hub = await startListener(
+        { dir: state },
+        0,
+        trackingSeams({
+          runtime: handedOver,
+          createSignin: () => stubSignin(),
+          profiles,
+          // Without a resolvable client entry readiness fails first and the overlay guard would
+          // never be reached; the rejection below must be the overlay, not readiness.
+          mcpClientEntry: fakeMcpClientEntry(handedOver),
+        }),
+      );
+      try {
+        const factory = factoryId("factory-1");
+        if (item.profile === "headless") {
+          const wake = await hub.episodes!.wake!({
+            factoryId: factory,
+            cellId: cellId("cell-1"),
+            event: "cell.ready",
+          });
+          expect(wake, item.name).toEqual({ status: "refused", reason: "carrier-unavailable" });
+        } else {
+          const turn = await hub.episodes!.turn!({ factoryId: factory, turnId: "turn-1", text: "hello" });
+          expect(turn, item.name).toEqual({ status: "refused", reason: "carrier-unavailable" });
+        }
+        const count = (table: string): number => {
+          const row = hub.db.connection
+            .prepare(`SELECT COUNT(*) AS count FROM ${table} WHERE factory_id = ?`)
+            .get(factory) as unknown as { readonly count: number };
+          return row.count;
+        };
+        expect(count("foreman_wake_claims"), item.name).toBe(0);
+        expect(count("foreman_turn_claims"), item.name).toBe(0);
+        expect(count("foreman_archive"), item.name).toBe(0);
+        expect(count("foreman_episode_transitions"), item.name).toBe(0);
+        expect(existsSync(join(state, "factories", factory, "notepad.sqlite")), item.name).toBe(false);
+        // No attempt directory exists, so no child, prompt, or carrier alarm path was reached.
+        expect(existsSync(join(state, "factories", factory, "runtime")), item.name).toBe(false);
+      } finally {
+        await stop(hub.server, hub.db);
+      }
+    }
+  });
+
+  it("admits a claim under the same seams when the overlay is valid", async () => {
+    // Positive control for the rejection cases above: identical seams, valid profiles. If readiness
+    // were the refusing stage, this would refuse too; a claim proves the overlay guard is the
+    // discriminator there and that the valid composition still admits.
+    const handedOver = await managedRuntime();
+    const state = stateDir();
+    const hub = await startListener(
+      { dir: state },
+      0,
+      trackingSeams({
+        runtime: handedOver,
+        createSignin: () => stubSignin(),
+        mcpClientEntry: fakeMcpClientEntry(handedOver),
+      }),
+    );
+    try {
+      const factory = factoryId("factory-1");
+      const turn = await hub.episodes!.turn!({ factoryId: factory, turnId: "turn-1", text: "hello" });
+      expect(turn.status).toBe("admitted");
+      const claims = hub.db.connection
+        .prepare("SELECT COUNT(*) AS count FROM foreman_turn_claims WHERE factory_id = ?")
+        .get(factory) as unknown as { readonly count: number };
+      expect(claims.count).toBe(1);
+    } finally {
+      await stop(hub.server, hub.db);
+    }
+  }, 30_000);
 
   it("passes the episode service to the server when a runtime is handed over", async () => {
     const handedOver = await managedRuntime();
@@ -1836,6 +2369,59 @@ describe("hub episode wiring", () => {
     }
   }, 30_000);
 
+  it("reads and acknowledges an alarm a registered-factory CLI wrote", async () => {
+    const handedOver = await managedRuntime();
+    const state = stateDir();
+    vi.spyOn(console, "log").mockImplementation(() => undefined);
+    const hub = await startListener(
+      { dir: state },
+      0,
+      trackingSeams({ runtime: handedOver, createSignin: () => stubSignin(), operatorId: "operator-a" }),
+    );
+    try {
+      const created = await callHub(hub, "POST", "/factories", { name: "cli factory" });
+      expect(created.status).toBe(201);
+      const id = created.body["id"] as string;
+      // The CLI refuses a registered id whose root is not on disk, so the root exists before it runs.
+      const prepared = resolveFactoryRuntimeContext({ stateDir: state, factoryId: id });
+      expect(prepared.ok).toBe(true);
+
+      // The operator CLI selects a registry id and expresses an opaque request id as a quoted value.
+      const cli = fileURLToPath(new URL("../../node/src/cli/factory-tools.ts", import.meta.url));
+      const run = spawnSync(
+        process.execPath,
+        [
+          cli,
+          "--state-dir",
+          state,
+          "--factory-id",
+          id,
+          "--request-id",
+          "--review-42",
+          "--reason-code",
+          "REVIEW_REQUIRED",
+        ],
+        { encoding: "utf8" },
+      );
+      expect(run.status).toBe(0);
+      const receipt = JSON.parse(run.stdout) as Record<string, unknown>;
+      expect(receipt).toMatchObject({ status: "escalated", requestId: "--review-42", factoryId: id });
+
+      const read = await callHub(hub, "GET", `/factories/${id}/alarms`);
+      expect(read.status).toBe(200);
+      const alarms = read.body["alarms"] as readonly Record<string, unknown>[];
+      expect(alarms).toHaveLength(1);
+      expect(alarms[0]).toMatchObject({ reasonCode: "REVIEW_REQUIRED", state: "open" });
+      const alarmId = String(alarms[0]?.["alarmId"]);
+
+      const ack = await callHub(hub, "POST", `/factories/${id}/alarms/${alarmId}/acknowledge`, {});
+      expect(ack.status).toBe(200);
+      expect(ack.body["alarm"]).toMatchObject({ state: "acknowledged", acknowledgedBy: "operator-a" });
+    } finally {
+      await stop(hub.server, hub.db);
+    }
+  }, 30_000);
+
   it("serves a successful escalation to the operator read and acknowledgement routes", async () => {
     const handedOver = await managedRuntime();
     const state = stateDir();
@@ -1919,6 +2505,8 @@ describe("hub episode wiring", () => {
     );
     const crashed = escalateToHuman(crashedOwner, { requestId: "restart-1", reasonCode: "ACTION_REQUIRED" });
     crashedOwner.db.connection.exec("DROP TRIGGER block_commit");
+    // Injected expiry: startup reconciliation must not wait a real crashed-owner lease.
+    crashedOwner.db.connection.exec("UPDATE factory_intent_log SET claim_expires_at = 0");
     crashedOwner.close();
     expect(crashed.status).toBe("reconciliation_required");
 
@@ -1928,25 +2516,27 @@ describe("hub episode wiring", () => {
       trackingSeams({ runtime: handedOver, createSignin: () => stubSignin(), operatorId: "operator-a" }),
     );
     try {
-      // The first production owner open after restart reconciles before this factory is admitted.
-      const read = await callHub(hub, "GET", `/factories/${id}/alarms`);
-      expect(read.status).toBe(200);
-      const alarms = read.body["alarms"] as readonly Record<string, unknown>[];
-      expect(alarms).toHaveLength(2);
-      const action = alarms.find((alarm) => alarm["code"] === "HUMAN_ACTION_REQUIRED");
-      const pending = alarms.find((alarm) => alarm["code"] === "PENDING_TOOL_CALL");
-      expect(action?.["alarmId"]).toBe(crashed.alarm?.alarmId);
-      expect(action?.["reasonCode"]).toBe("ACTION_REQUIRED");
+      // Startup reconciliation ran before the listener reported ready: the durable marker is
+      // already there, before this factory's first HTTP request.
+      const live = openFactoryNotepad(context.value);
+      const startupAlarms = listAlarms(live.db, id).alarms;
+      expect(startupAlarms).toHaveLength(2);
+      const action = startupAlarms.find((alarm) => alarm.code === "HUMAN_ACTION_REQUIRED");
+      const pending = startupAlarms.find((alarm) => alarm.code === "PENDING_TOOL_CALL");
+      expect(action?.alarmId).toBe(crashed.alarm?.alarmId);
+      expect(action?.reasonCode).toBe("ACTION_REQUIRED");
       expect(pending).toMatchObject({
         reasonCode: "RECONCILIATION_REQUIRED",
         intentId: crashed.intentId,
         occurrenceId: crashed.intentId,
         state: "open",
       });
-
       // The production composition holds this owner: the intent is still pending, never replayed.
-      const live = openFactoryNotepad(context.value);
       expect(listPendingIntents(live.db).map((intent) => intent.intentId)).toEqual([crashed.intentId]);
+
+      const read = await callHub(hub, "GET", `/factories/${id}/alarms`);
+      expect(read.status).toBe(200);
+      expect(read.body["alarms"]).toHaveLength(2);
 
       const ack = await callHub(
         hub,
@@ -1970,7 +2560,68 @@ describe("hub episode wiring", () => {
     }
   }, 30_000);
 
-  it("refuses the factory surface when restart reconciliation cannot read the notepad", async () => {
+  it("refuses a request-path reconciliation while a claim is live, then settles it after expiry", async () => {
+    const handedOver = await managedRuntime();
+    const state = stateDir();
+    vi.spyOn(console, "log").mockImplementation(() => undefined);
+    const hub = await startListener(
+      { dir: state },
+      0,
+      trackingSeams({ runtime: handedOver, createSignin: () => stubSignin(), operatorId: "operator-a" }),
+    );
+    let notepad: FactoryNotepadOwner | undefined;
+    try {
+      const created = await callHub(hub, "POST", "/factories", { name: "live claim factory" });
+      expect(created.status).toBe(201);
+      const id = factoryId(created.body["id"] as string);
+      const context = resolveFactoryRuntimeContext({ stateDir: state, factoryId: id });
+      if (!context.ok) throw new Error(context.error.message);
+
+      // Added at runtime, so this factory's first request is what finds the live claim.
+      notepad = openFactoryNotepad(context.value);
+      const recorded = recordIntent(notepad.db, {
+        cellId: null,
+        intentType: "tool_call",
+        resourceRef: "escalate_to_human:ACTION_REQUIRED",
+        idempotencyKey: "escalate_to_human:restart-live",
+      });
+      if (!recorded.ok || recorded.value.outcome !== "recorded") {
+        throw new Error("the live-claim intent was not recorded");
+      }
+      const intentId = recorded.value.intent.intentId;
+
+      // A live claim is reported at once: no request may stall the Hub for the claim TTL.
+      const started = Date.now();
+      const refused = await callHub(hub, "GET", `/factories/${id}/alarms`);
+      expect(Date.now() - started).toBeLessThan(5_000);
+      expect(refused.status).toBe(500);
+      expect((refused.body["error"] as Record<string, unknown>)["code"]).toBe(
+        "FACTORY_NOTEPAD_OPEN_FAILED",
+      );
+
+      // The refusal is not cached: once the claim lapses, the next request writes its marker.
+      // The refused request closed its owner, so this process reopens the same factory's notepad.
+      notepad = openFactoryNotepad(context.value);
+      notepad.db.connection.exec("UPDATE factory_intent_log SET claim_expires_at = 0");
+      const read = await callHub(hub, "GET", `/factories/${id}/alarms`);
+      expect(read.status).toBe(200);
+      const listed = read.body["alarms"] as readonly Record<string, unknown>[];
+      expect(listed).toHaveLength(1);
+      expect(listed[0]).toMatchObject({
+        code: "PENDING_TOOL_CALL",
+        reasonCode: "RECONCILIATION_REQUIRED",
+        intentId,
+        state: "open",
+      });
+      // Marker only: the escalation is still pending and was never replayed.
+      expect(listPendingIntents(notepad.db).map((intent) => intent.intentId)).toEqual([intentId]);
+    } finally {
+      notepad?.close();
+      await stop(hub.server, hub.db);
+    }
+  }, 30_000);
+
+  it("refuses startup when restart reconciliation cannot read the notepad", async () => {
     const handedOver = await managedRuntime();
     const state = stateDir();
     vi.spyOn(console, "log").mockImplementation(() => undefined);
@@ -1999,26 +2650,21 @@ describe("hub episode wiring", () => {
     broken.db.connection.exec("CREATE TABLE factory_intent_log (junk TEXT)");
     broken.close();
 
-    const hub = await startListener(
-      { dir: state },
-      0,
-      trackingSeams({ runtime: handedOver, createSignin: () => stubSignin(), operatorId: "operator-a" }),
+    const before = readToken(state);
+    await expect(
+      startListener(
+        { dir: state },
+        0,
+        trackingSeams({ runtime: handedOver, createSignin: () => stubSignin(), operatorId: "operator-a" }),
+      ),
+    ).rejects.toThrow(
+      /HUB_FACTORY_PREPARE_FAILED: FACTORY_NOTEPAD_OPEN_FAILED: .*: The factory notepad could not be opened/,
     );
-    try {
-      const read = await callHub(hub, "GET", `/factories/${id}/alarms`);
-      expect(read.status).toBe(500);
-      const error = read.body["error"] as Record<string, unknown>;
-      expect(error["code"]).toBe("FACTORY_NOTEPAD_UNAVAILABLE");
-      // The refusal carries the core's own cause, not one opaque message for every failure.
-      expect(error["message"]).toBe(
-        "The factory notepad could not be reconciled: The pending factory intents could not be read",
-      );
-    } finally {
-      await stop(hub.server, hub.db);
-    }
+    // The refused start never bound a listener and left the previous token untouched.
+    expect(readToken(state)).toBe(before);
   }, 30_000);
 
-  it("refuses the factory surface when the restart marker cannot be written", async () => {
+  it("refuses startup when the restart marker cannot be written", async () => {
     const handedOver = await managedRuntime();
     const state = stateDir();
     vi.spyOn(console, "log").mockImplementation(() => undefined);
@@ -2046,6 +2692,7 @@ describe("hub episode wiring", () => {
     );
     const crashed = escalateToHuman(unmarked, { requestId: "unmarked-1", reasonCode: "ACTION_REQUIRED" });
     unmarked.db.connection.exec("DROP TRIGGER block_commit");
+    unmarked.db.connection.exec("UPDATE factory_intent_log SET claim_expires_at = 0");
     expect(crashed.status).toBe("reconciliation_required");
     // Every later alarm insert fails: the pending escalation has no durable marker at owner open.
     unmarked.db.connection.exec(
@@ -2053,23 +2700,171 @@ describe("hub episode wiring", () => {
     );
     unmarked.close();
 
-    const hub = await startListener(
+    const before = readToken(state);
+    await expect(
+      startListener(
+        { dir: state },
+        0,
+        trackingSeams({ runtime: handedOver, createSignin: () => stubSignin(), operatorId: "operator-a" }),
+      ),
+    ).rejects.toThrow(
+      /HUB_FACTORY_PREPARE_FAILED: FACTORY_NOTEPAD_OPEN_FAILED: .*: The factory notepad could not be reconciled: A pending escalation could not be given a durable reconciliation marker/,
+    );
+    // The unmarked escalation keeps admission closed: no listener, no published token.
+    expect(readToken(state)).toBe(before);
+  }, 30_000);
+
+  it("refuses startup when a stored reconciliation marker names another intent", async () => {
+    const handedOver = await managedRuntime();
+    const state = stateDir();
+    vi.spyOn(console, "log").mockImplementation(() => undefined);
+
+    const first = await startListener(
       { dir: state },
       0,
       trackingSeams({ runtime: handedOver, createSignin: () => stubSignin(), operatorId: "operator-a" }),
     );
+    let id: FactoryId | undefined;
     try {
-      const refused = await callHub(hub, "GET", `/factories/${id}/alarms`);
-      expect(refused.status).toBe(500);
-      const error = refused.body["error"] as Record<string, unknown>;
-      expect(error["code"]).toBe("FACTORY_NOTEPAD_UNAVAILABLE");
-      // A blocked marker write reads differently from an unreadable intent log.
+      const created = await callHub(first, "POST", "/factories", { name: "mismatched marker factory" });
+      expect(created.status).toBe(201);
+      id = factoryId(created.body["id"] as string);
+    } finally {
+      await stop(first.server, first.db);
+    }
+    if (id === undefined) throw new Error("the factory was not created");
+
+    const context = resolveFactoryRuntimeContext({ stateDir: state, factoryId: id });
+    if (!context.ok) throw new Error(context.error.message);
+    const crashedOwner = openFactoryNotepad(context.value);
+    crashedOwner.db.connection.exec(
+      "CREATE TRIGGER block_commit BEFORE UPDATE ON factory_intent_log BEGIN SELECT RAISE(ABORT, 'commit blocked'); END",
+    );
+    const crashed = escalateToHuman(crashedOwner, { requestId: "mismatch-1", reasonCode: "ACTION_REQUIRED" });
+    crashedOwner.db.connection.exec("DROP TRIGGER block_commit");
+    crashedOwner.db.connection.exec("UPDATE factory_intent_log SET claim_expires_at = 0");
+    if (crashed.intentId === null) throw new Error("the pending escalation has no intent id");
+    // The marker key matches the pending intent, but its stored source names another intent.
+    crashedOwner.db.connection
+      .prepare(
+        `INSERT INTO factory_alarm_log
+           (alarm_id, factory_id, alarm_type, code, occurrence_id, intent_id, reason_code, state,
+            created_at, acknowledged_at, acknowledged_by)
+         VALUES (?, ?, 'ESCALATE_ALARM', 'PENDING_TOOL_CALL', ?, 'foreign-intent',
+                 'RECONCILIATION_REQUIRED', 'open', ?, NULL, NULL)`,
+      )
+      .run("alarm-mismatch", id, crashed.intentId, new Date().toISOString());
+    crashedOwner.close();
+
+    const before = readToken(state);
+    await expect(
+      startListener(
+        { dir: state },
+        0,
+        trackingSeams({ runtime: handedOver, createSignin: () => stubSignin(), operatorId: "operator-a" }),
+      ),
+    ).rejects.toThrow(/HUB_FACTORY_PREPARE_FAILED: FACTORY_NOTEPAD_OPEN_FAILED/);
+    // A mismatched marker keeps admission closed and leaves the previous bearer untouched.
+    expect(readToken(state)).toBe(before);
+  }, 30_000);
+
+  it("closes the startup handle when registry hydration throws", async () => {
+    const handedOver = await managedRuntime();
+    const state = stateDir();
+    vi.spyOn(console, "log").mockImplementation(() => undefined);
+
+    const before = readToken(state);
+    await expect(
+      startListener(
+        { dir: state },
+        0,
+        trackingSeams({
+          runtime: handedOver,
+          createSignin: () => stubSignin(),
+          operatorId: "operator-a",
+          openDb: (dir) => {
+            const db = openLeaseDb(dir);
+            // A registry read that throws, rather than returning an empty list, must still refuse.
+            db.connection.exec("DROP TABLE factories; CREATE TABLE factories (junk TEXT)");
+            return db;
+          },
+        }),
+      ),
+    ).rejects.toThrow(/HUB_FACTORY_PREPARE_FAILED: FACTORY_NOTEPAD_OPEN_FAILED/);
+    expect(readToken(state)).toBe(before);
+    // The same cleanup path closes the lease handle the failed start opened.
+    expect(opened.at(-1)?.connection.isOpen).toBe(false);
+  }, 30_000);
+
+  it("projects resolver refusals over HTTP without paths or filesystem details", async () => {
+    const handedOver = await managedRuntime();
+    const state = stateDir();
+    vi.spyOn(console, "log").mockImplementation(() => undefined);
+    const hub = await startListener(
+      { dir: state },
+      0,
+      trackingSeams({
+        runtime: handedOver,
+        createSignin: () => stubSignin(),
+        mcpClientEntry: fakeMcpClientEntry(handedOver),
+      }),
+    );
+    try {
+      const created = await callHub(hub, "POST", "/factories", { name: "unsafe factory" });
+      expect(created.status).toBe(201);
+      const id = factoryId(created.body["id"] as string);
+      // A runtime-added factory is prepared on first use; a symlinked root is a controlled refusal.
+      mkdirSync(join(state, "factories"), { recursive: true, mode: 0o700 });
+      mkdirSync(join(state, "outside"), { mode: 0o700 });
+      symlinkSync(join(state, "outside"), join(state, "factories", id));
+
+      const read = await callHub(hub, "GET", `/factories/${id}/alarms`);
+      expect(read.status).toBe(400);
+      const error = read.body["error"] as Record<string, unknown>;
+      expect(error["code"]).toBe("FACTORY_ROOT_UNSAFE");
       expect(error["message"]).toBe(
-        "The factory notepad could not be reconciled: A pending escalation could not be given a durable reconciliation marker",
+        "The factory directory must be a real directory, not a symlink or file",
       );
-      // The refused owner is never cached: a retry repeats the controlled refusal.
-      const again = await callHub(hub, "GET", `/factories/${id}/alarms`);
-      expect(again.status).toBe(500);
+      expect(error["details"]).toEqual({});
+      const wire = JSON.stringify(read.body);
+      expect(wire).not.toContain(state);
+      expect(wire).not.toContain("factories");
+    } finally {
+      await stop(hub.server, hub.db);
+    }
+  }, 30_000);
+
+  it("projects notepad-open failures over HTTP without OS diagnostics", async () => {
+    const handedOver = await managedRuntime();
+    const state = stateDir();
+    vi.spyOn(console, "log").mockImplementation(() => undefined);
+    const hub = await startListener(
+      { dir: state },
+      0,
+      trackingSeams({
+        runtime: handedOver,
+        createSignin: () => stubSignin(),
+        mcpClientEntry: fakeMcpClientEntry(handedOver),
+      }),
+    );
+    try {
+      const created = await callHub(hub, "POST", "/factories", { name: "broken notepad factory" });
+      expect(created.status).toBe(201);
+      const id = factoryId(created.body["id"] as string);
+      const context = resolveFactoryRuntimeContext({ stateDir: state, factoryId: id });
+      if (!context.ok) throw new Error(context.error.message);
+      // A directory at the notepad path makes the owner open fail; SQLite's own error names paths.
+      mkdirSync(join(context.value.factoryDir, "notepad.sqlite"));
+
+      const read = await callHub(hub, "GET", `/factories/${id}/alarms`);
+      expect(read.status).toBe(500);
+      const error = read.body["error"] as Record<string, unknown>;
+      expect(error["code"]).toBe("FACTORY_NOTEPAD_OPEN_FAILED");
+      expect(error["message"]).toBe("The factory notepad could not be opened");
+      expect(error["details"]).toEqual({});
+      const wire = JSON.stringify(read.body);
+      expect(wire).not.toContain(state);
+      expect(wire).not.toContain(context.value.factoryDir);
     } finally {
       await stop(hub.server, hub.db);
     }
@@ -2222,37 +3017,47 @@ describe("factory teardown order", () => {
       headlessArgs: ["--pid-file", pidFile],
     });
 
-    const wake = episodes.wake({ factoryId: factory, cellId: cellId("cell-1"), event: "cell.ready" });
-    await vi.waitFor(() => expect(existsSync(pidFile)).toBe(true), { timeout: 10_000 });
-    const pid = Number(readFileSync(pidFile, "utf8").trim());
-    expect(Number.isInteger(pid) && pid > 0).toBe(true);
-    // The child is genuinely running when the teardown starts, so the close-time check is meaningful.
-    expect(() => process.kill(pid, 0)).not.toThrow();
+    let wake: Promise<unknown> | undefined;
+    try {
+      wake = episodes.wake({ factoryId: factory, cellId: cellId("cell-1"), event: "cell.ready" });
+      await vi.waitFor(() => expect(existsSync(pidFile)).toBe(true), { timeout: 10_000 });
+      const pid = Number(readFileSync(pidFile, "utf8").trim());
+      expect(Number.isInteger(pid) && pid > 0).toBe(true);
+      // The child is genuinely running when the teardown starts, so the close-time check is meaningful.
+      expect(() => process.kill(pid, 0)).not.toThrow();
 
-    let aliveAtOwnerClose: boolean | undefined;
-    await stopFactoryEpisodes(
-      episodes,
-      [
-        {
-          close: () => {
-            // The fixed production order is children first: a live pid here would be the defect.
-            try {
-              process.kill(pid, 0);
-              aliveAtOwnerClose = true;
-            } catch {
-              aliveAtOwnerClose = false;
-            }
-            notepad.close();
+      let aliveAtOwnerClose: boolean | undefined;
+      await stopFactoryEpisodes(
+        episodes,
+        [
+          {
+            close: () => {
+              // The fixed production order is children first: a live pid here would be the defect.
+              try {
+                process.kill(pid, 0);
+                aliveAtOwnerClose = true;
+              } catch {
+                aliveAtOwnerClose = false;
+              }
+              notepad.close();
+            },
           },
-        },
-      ],
-      { close: () => home.close() },
-    );
-    await wake.catch(() => undefined);
+        ],
+        { close: () => home.close() },
+      );
+      await wake.catch(() => undefined);
 
-    expect(aliveAtOwnerClose).toBe(false);
-    expect(notepad.closed).toBe(true);
-    expect(existsSync(join(context.value.factoryDir, "notepad.sqlite"))).toBe(true);
+      expect(aliveAtOwnerClose).toBe(false);
+      expect(notepad.closed).toBe(true);
+      expect(existsSync(join(context.value.factoryDir, "notepad.sqlite"))).toBe(true);
+    } finally {
+      // A readiness timeout or failed assertion precedes the teardown call: stop the child first,
+      // then settle the wake and release the owner and home (each close is idempotent).
+      await episodes.stop().catch(() => undefined);
+      await wake?.catch(() => undefined);
+      if (!notepad.closed) notepad.close();
+      home.close();
+    }
   }, 20_000);
 });
 

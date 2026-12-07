@@ -1,6 +1,7 @@
 ---
 module: packages/hub/src/foreman-episode.ts
 date: 2026-12-06
+last_updated: 2026-12-07
 problem_type: architecture_pattern
 category: architecture-patterns
 severity: high
@@ -43,6 +44,8 @@ The durable invariant is claim-owned: an expired wake keeps its preemption until
 5. **Keep the marker across replacement reclaims.** Admission cleanup may arm the first-boundary seal, but it must not delete the marker. A rival wake can receive the lease at that reclaim, and a later human can queue before the overdue wake reaches the drain.
 6. **Test the handoff, not only the timer.** Use the real shared lease and a gated runner. Cover an older same-factory wake in the drain, a younger overdue wake, a rival factory wake at the first reclaim, and a later human admission. Assert the overdue wake settles without a manual seal and without a reusable replacement retaining the lease.
 7. **Keep unexpired human priority explicit.** The claim-scoped marker is created only when the deferral bound expires. Before expiry, the existing reclaim guard gives a waiting human the first position and leaves the wake deferred.
+
+This marker governs queue preemption, not durable action execution. Action claim ownership, effect fencing, duplicate deadlines, and atomic recovery follow [factory-action-claim-and-fenced-effect.md](factory-action-claim-and-fenced-effect.md).
 
 ## Why This Matters
 
@@ -94,3 +97,4 @@ if (expiredClaims.get(item.input.factoryId) === item.claim.wakeId) {
 | Time (ISO-8601) | Seat | Model | Iteration | Scope |
 | --- | --- | --- | --- | --- |
 | 2026-12-06T06:40:13+08:00 | project-manager | stepfun-cn/step-5 | iter-7 / 22-foreman-resident-episode | initial capture of claim-scoped C1 expiry lifetime and contention regression discipline |
+| 2026-12-07T04:49:10+08:00 | project-manager | stepfun-cn/step-5 | iter-8 / 32-factory-tools-core-and-context | distinguish queue-preemption markers from durable action claims and cross-link the action-claim pattern |

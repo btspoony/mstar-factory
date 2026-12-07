@@ -26,6 +26,7 @@ import {
   type Cell,
   type Factory,
   type FactoryId,
+  type FactoryNotepadDb,
 } from "@mstar-factory/node";
 import { acquireLease, listLeases, openLeaseDb, type LeaseDb } from "@mstar-factory/node/src/workspace/lease.js";
 import { worktreePathFor } from "@mstar-factory/node/src/workspace/worktree.js";
@@ -37,6 +38,8 @@ import type { ProbeReport } from "./env-probe.js";
 import {
   createForemanEpisodeService,
   EVENT_TEXT,
+  OUTCOME_CARRIER_UNAVAILABLE,
+  OUTCOME_CARRIER_UNAVAILABLE_NO_ALARM,
   OUTCOME_SEALED,
   type ForemanEpisodeService,
   type WakeInput,
@@ -45,6 +48,7 @@ import {
 import { createChildLease } from "./foreman-child-lease.ts";
 import { FOREMAN_STANDING } from "./dsh/working-set.ts";
 import { startServer, type AlarmAccess, type HubDeps, type ServerHandle } from "./server.js";
+import { factoryAlarms } from "./serve.js";
 import { createResidentEpisode, type TurnAdmission } from "./foreman-resident.js";
 import { openManagedHome, resolveManagedHome, type ManagedHome } from "./dsh/managed-home.js";
 import { openSdkSession, type SdkOpenOutcome } from "./dsh/sdk-runner.js";
@@ -2303,6 +2307,152 @@ describe("hub foreman timeline route", () => {
     expect(record(read.body)).toEqual({ factoryName: factory.name, records: [] });
   });
 
+  it("carries the closed carrier outcome and its alarm on the authenticated read", async () => {
+    const alarm: AlarmProjection = {
+      alarmId: "alarm-1",
+      factoryId: factoryId("placeholder"),
+      type: "ESCALATE_ALARM",
+      code: "CARRIER_UNAVAILABLE",
+      reasonCode: "CARRIER_UNAVAILABLE",
+      message: "The factory action carrier is unavailable.",
+      state: "open",
+      occurrenceId: "wake-1:1",
+      intentId: null,
+      createdAt: AT,
+      acknowledgedAt: null,
+      acknowledgedBy: null,
+    };
+    const access: AlarmAccess = {
+      list: () => ok({ alarms: [], next: null }),
+      acknowledge: () => err("NOT_FOUND", "not used", {}),
+      findCarrier: (_factoryId, attemptId) =>
+        ok(attemptId === "wake-1:1" ? { ...alarm, factoryId: _factoryId } : null),
+    };
+    const { base, deps } = await startHub(0, undefined, { alarms: access });
+    const factory = await createFactory(base);
+    append(deps.db, factory, "outcome", OUTCOME_CARRIER_UNAVAILABLE);
+
+    const read = await send(base, "GET", "/foreman/timeline");
+
+    expect(read.status).toBe(200);
+    expect(record(read.body)).toEqual({
+      factoryName: factory.name,
+      records: [
+        {
+          sequence: 1,
+          occurred_at: AT,
+          kind: "outcome",
+          summary: OUTCOME_CARRIER_UNAVAILABLE,
+          carrierOutcome: {
+            outcome: "aborted",
+            reason: "carrier-unavailable",
+            actionTaken: false,
+            providerRequested: false,
+            alarm: { ...alarm, factoryId: factory.id },
+            message: OUTCOME_CARRIER_UNAVAILABLE,
+          },
+        },
+      ],
+    });
+    const withoutBearer = await send(base, "GET", "/foreman/timeline", undefined, { token: null });
+    expect(withoutBearer.status).toBe(401);
+  });
+
+  it("refuses a retained alarm-claiming outcome when its lookup cannot be read", async () => {
+    const access: AlarmAccess = {
+      list: () => ok({ alarms: [], next: null }),
+      acknowledge: () => err("NOT_FOUND", "not used", {}),
+      findCarrier: () => err("FACTORY_NOTEPAD_OPEN_FAILED", "the notepad could not be opened", {}),
+    };
+    const { base, deps } = await startHub(0, undefined, { alarms: access });
+    const factory = await createFactory(base);
+    append(deps.db, factory, "outcome", OUTCOME_CARRIER_UNAVAILABLE);
+
+    const read = await send(base, "GET", "/foreman/timeline");
+
+    expect(read.status).toBe(503);
+    expect(anErrorBody(read.body)).toEqual({
+      code: "TIMELINE_UNAVAILABLE",
+      details: { sequence: 1, reason: "carrier-outcome-unavailable" },
+    });
+    expect(JSON.stringify(read.body)).not.toContain('"alarm":null');
+  });
+
+  it("refuses a retained alarm-claiming outcome when the correlation read throws", async () => {
+    // The production adapter over a store whose read throws: unknown, never generic 500.
+    const broken = {
+      path: ":memory:",
+      connection: {
+        prepare: () => {
+          throw new Error("SQLITE_IOERR: disk I/O error");
+        },
+      },
+      close: () => undefined,
+    } as unknown as FactoryNotepadDb;
+    const { base, deps } = await startHub(0, undefined, { alarms: factoryAlarms(() => ok(broken)) });
+    const factory = await createFactory(base);
+    append(deps.db, factory, "outcome", OUTCOME_CARRIER_UNAVAILABLE);
+
+    const read = await send(base, "GET", "/foreman/timeline");
+
+    expect(read.status).toBe(503);
+    expect(anErrorBody(read.body)).toEqual({
+      code: "TIMELINE_UNAVAILABLE",
+      details: { sequence: 1, reason: "carrier-outcome-unavailable" },
+    });
+    expect(JSON.stringify(read.body)).not.toContain("SQLITE_IOERR");
+  });
+
+  it("projects a successful absence but refuses an absent lookup for the same retained row", async () => {
+    const absent: AlarmAccess = {
+      list: () => ok({ alarms: [], next: null }),
+      acknowledge: () => err("NOT_FOUND", "not used", {}),
+      findCarrier: () => ok(null),
+    };
+    const withLookup = await startHub(0, undefined, { alarms: absent });
+    const lookupFactory = await createFactory(withLookup.base);
+    append(withLookup.deps.db, lookupFactory, "outcome", OUTCOME_CARRIER_UNAVAILABLE);
+
+    const projected = await send(withLookup.base, "GET", "/foreman/timeline");
+
+    expect(projected.status).toBe(200);
+    expect(record(projected.body)).toMatchObject({
+      records: [
+        {
+          summary: OUTCOME_CARRIER_UNAVAILABLE_NO_ALARM,
+          carrierOutcome: { alarm: null, message: OUTCOME_CARRIER_UNAVAILABLE_NO_ALARM },
+        },
+      ],
+    });
+
+    // The same retained row on a listener that has no alarm lookup is unknown, never null.
+    const withoutLookup = await startHub();
+    const bareFactory = await createFactory(withoutLookup.base);
+    append(withoutLookup.deps.db, bareFactory, "outcome", OUTCOME_CARRIER_UNAVAILABLE);
+
+    const refused = await send(withoutLookup.base, "GET", "/foreman/timeline");
+
+    expect(refused.status).toBe(503);
+    expect(anErrorBody(refused.body)).toEqual({
+      code: "TIMELINE_UNAVAILABLE",
+      details: { sequence: 1, reason: "carrier-outcome-unavailable" },
+    });
+    expect(JSON.stringify(refused.body)).not.toContain('"alarm":null');
+  });
+
+  it("projects the no-alarm copy as explicit null without any lookup", async () => {
+    const { base, deps } = await startHub();
+    const factory = await createFactory(base);
+    append(deps.db, factory, "outcome", OUTCOME_CARRIER_UNAVAILABLE_NO_ALARM);
+
+    const read = await send(base, "GET", "/foreman/timeline");
+
+    expect(read.status).toBe(200);
+    expect(record(read.body)).toMatchObject({
+      records: [{ carrierOutcome: { alarm: null, message: OUTCOME_CARRIER_UNAVAILABLE_NO_ALARM } }],
+    });
+  });
+
   it("answers 503 TIMELINE_UNAVAILABLE over a malformed store, without the row text", async () => {
     const { base, deps } = await startHub();
     const factory = await createFactory(base);
@@ -2637,6 +2787,8 @@ ${body}
 
   it("keeps 422 for the unmeasurable, sdk-unavailable and latched refusals", async () => {
     // A latched lease is terminal until restart, so it is refused rather than retried.
+    // `sdk-unavailable` is retained for older Hubs and has no current producer: the fixture fabricates
+    // it to prove the wire still decodes that reason, not that this Hub can emit it.
     for (const reason of ["unmeasurable", "sdk-unavailable", "latched"] as const) {
       const { service } = conversationEpisodes(() => ({ status: "refused", reason }));
       const { base } = await startHub(0, undefined, { episodes: service });

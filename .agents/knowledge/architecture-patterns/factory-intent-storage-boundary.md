@@ -1,6 +1,7 @@
 ---
 module: factory-runtime
 date: 2026-12-06
+last_updated: 2026-12-07
 problem_type: architecture_pattern
 category: architecture-patterns
 severity: high
@@ -36,6 +37,7 @@ A convenience refactor that adds factory tables to the Hub schema chain removes 
 - Compare normalized configuration values as data. A one-element YAML sequence stringifies to its only entry, so `String(value) === "never"` can accept the wrong shape. Compare the normalized field directly and stringify only for diagnostics.
 - Acquire a SQLite handle with its lock-wait policy before journal setup, and close it if any initialization statement fails. The caller cannot close a handle that was never returned.
 - Test the composition that consumers use. A persisted pending-intent list feeding `requestSleep` is one behavior; testing the query and the pure sleep decision separately does not protect their handoff.
+- Controlled actions add claim ownership, fenced effects, duplicate deadlines, and atomic recovery on top of this storage boundary; see [factory-action-claim-and-fenced-effect.md](factory-action-claim-and-fenced-effect.md).
 
 ## Why This Matters
 
@@ -75,3 +77,9 @@ if (approval !== "never") refuse(JSON.stringify(approval));
 ```
 
 The behavioral regression records a pending intent, reopens the factory notepad, passes the real pending query to the sleep decision, and verifies both refusal and later eligibility.
+
+## Edit history
+
+| Time (ISO-8601) | Seat | Model | Iteration | Scope |
+| --- | --- | --- | --- | --- |
+| 2026-12-07T04:49:10+08:00 | project-manager | stepfun-cn/step-5 | iter-8 / 32-factory-tools-core-and-context | cross-link to durable action claim/fencing guidance |

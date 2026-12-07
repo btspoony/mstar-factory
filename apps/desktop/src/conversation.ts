@@ -23,7 +23,10 @@ export type Connection = "ready" | "stale" | "unavailable" | "reconnecting";
 export type RefusalReason =
   | "unmeasurable"
   | "over-bound"
+  // Retained for older Hubs: no current Hub emits `sdk-unavailable`; carrier gaps are
+  // `carrier-unavailable`.
   | "sdk-unavailable"
+  | "carrier-unavailable"
   | "latched"
   | "hub-stopping";
 

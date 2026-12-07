@@ -1,12 +1,21 @@
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { factoryId, type FactoryRuntimeContext } from "@mstar-factory/node";
 import { guardedEnv } from "./guard.ts";
 import { openManagedHome, resolveManagedHome, type ManagedHome } from "./managed-home.ts";
 import { treeState, type TreeState } from "./process.ts";
 import {
+  createAttemptReadyDir,
+  MCP_PROTOCOL_VERSION,
+  MCP_SERVER_NAME,
+  MCP_TOOL_NAME,
+} from "../factory-mcp/readiness.ts";
+import type { CarrierLaunch } from "../factory-carrier.ts";
+import {
+  admissionWindow,
+  readinessWait,
   openSdkSession,
   type PromptOutcome,
   type PromptResult,
@@ -81,21 +90,28 @@ async function awaitDead(pid: number): Promise<boolean> {
  * cleared (`clearTimeout`) is distinguishable from one that stays armed and would fire later.
  * Delegates to the real timer functions; restore() must run in a `finally`.
  */
-function trackTimers(): { count(ms: number): number; restore(): void } {
+interface TimerTracker {
+  count(ms: number): number;
+  arms(): { at: number; ms: number }[];
+  restore(): void;
+}
+
+function trackTimers(): TimerTracker {
   const realSetTimeout = globalThis.setTimeout;
   const realClearTimeout = globalThis.clearTimeout;
-  const pending = new Map<NodeJS.Timeout, number>();
+  const pending = new Map<NodeJS.Timeout, { at: number; ms: number }>();
   globalThis.setTimeout = ((
     handler: (...args: unknown[]) => void,
     timeout?: number,
     ...args: unknown[]
   ): NodeJS.Timeout => {
+    const at = performance.now();
     let handle: NodeJS.Timeout;
     handle = realSetTimeout((...inner: unknown[]) => {
       pending.delete(handle);
       handler(...inner, ...args);
     }, timeout);
-    pending.set(handle, timeout ?? 0);
+    pending.set(handle, { at, ms: timeout ?? 0 });
     return handle;
   }) as unknown as typeof globalThis.setTimeout;
   globalThis.clearTimeout = ((handle: NodeJS.Timeout | undefined) => {
@@ -103,7 +119,8 @@ function trackTimers(): { count(ms: number): number; restore(): void } {
     realClearTimeout(handle);
   }) as typeof globalThis.clearTimeout;
   return {
-    count: (ms) => [...pending.values()].filter((value) => value === ms).length,
+    count: (ms) => [...pending.values()].filter((arm) => arm.ms === ms).length,
+    arms: () => [...pending.values()],
     restore: () => {
       globalThis.setTimeout = realSetTimeout;
       globalThis.clearTimeout = realClearTimeout;
@@ -111,19 +128,44 @@ function trackTimers(): { count(ms: number): number; restore(): void } {
   };
 }
 
+/**
+ * A controlled admission clock: `expire()` makes every later deadline check read past any budget,
+ * so expiry is proven without sleeping across, or racing, a real-time window.
+ */
+function expiringClock(): { expire: () => void; restore: () => void } {
+  const now = vi.spyOn(performance, "now");
+  return {
+    expire: () => now.mockReturnValue(Number.MAX_SAFE_INTEGER),
+    restore: () => now.mockRestore(),
+  };
+}
+
+/** The `open` helper's default turn bound; a leaked turn timer would stay armed at this delay. */
+const TEST_PROMPT_TIMEOUT_MS = 5_000;
+
 async function open(
   executable: string,
   options: Partial<SdkOpenOptions> = {},
   context?: FactoryRuntimeContext,
+  carrier?: CarrierLaunch,
 ) {
   return openSdkSession(
-    { home, executable, patch: join(home.identity.path, "sdk.yml"), ...(context === undefined ? {} : { context }) },
+    {
+      home,
+      executable,
+      patch: join(home.identity.path, "sdk.yml"),
+      ...(context === undefined ? {} : { context }),
+      ...(carrier === undefined ? {} : { carrier }),
+    },
     {
       initializeTimeoutMs: options.initializeTimeoutMs ?? 5_000,
       promptTimeoutMs: options.promptTimeoutMs ?? 5_000,
       processLifetimeMs: options.processLifetimeMs ?? 60_000,
       ...(options.signal === undefined ? {} : { signal: options.signal }),
       ...(options.onLaunched === undefined ? {} : { onLaunched: options.onLaunched }),
+      ...(options.admissionTimeoutMs === undefined ? {} : { admissionTimeoutMs: options.admissionTimeoutMs }),
+      ...(options.admissionProbe === undefined ? {} : { admissionProbe: options.admissionProbe }),
+      ...(options.closedReadProbe === undefined ? {} : { closedReadProbe: options.closedReadProbe }),
     },
   );
 }
@@ -538,28 +580,50 @@ on("session/prompt", (frame) => {
         `
 on("session/prompt", (frame) => {
   reply(frame.id, { messageId: "m" });
+  // "in-flight" is accepted but never ends its turn: only a close can settle it.
+  if (frame.params.contentBlocks[0].text === "in-flight") return;
   event("assistant/message", { message: { content: [{ type: "text", text: "ok" }], source: { replayState: { response: { stopReason: "stop" } } } } });
   event("turn/end", { reason: { kind: "completed" } });
 });
 `,
       );
 
-      // The initialize bound settled; its timer must not fire into the live session.
-      const opened = await open(executable, { initializeTimeoutMs: 150 });
-      expect(opened.ok).toBe(true);
-      if (!opened.ok) return;
-      session = opened.session;
-      await new Promise((resolve) => setTimeout(resolve, 250));
-      await expect(session.prompt("after-init")).resolves.toMatchObject({ ok: true, result: { text: "ok" } });
+      // The bound is generous because this test watches the timer registry, not a wall-clock race
+      // against child spawn: a tight bound makes spawn contention look like a product timer leak.
+      const probe = trackTimers();
+      try {
+        const opened = await open(executable, { initializeTimeoutMs: 2_000 });
+        expect(opened.ok).toBe(true);
+        if (!opened.ok) return;
+        session = opened.session;
+        // The answered initialize disarmed its own timer instead of leaving it to fire later.
+        expect(probe.count(2_000)).toBe(0);
 
-      // The turn ended inside its bound; the next turn must not be timed out by a leak.
-      await new Promise((resolve) => setTimeout(resolve, 250));
-      await expect(session.prompt("after-turn")).resolves.toMatchObject({ ok: true, result: { text: "ok" } });
-      await expect(session.close()).resolves.toBe("gone");
+        // The baseline is taken before any turn: a leak on the first turn must not become it.
+        const beforeAnyTurn = probe.count(TEST_PROMPT_TIMEOUT_MS);
+        await expect(session.prompt("after-init")).resolves.toMatchObject({ ok: true, result: { text: "ok" } });
+        // The finished turn disarmed its own prompt timer rather than leaving one armed.
+        expect(probe.count(TEST_PROMPT_TIMEOUT_MS)).toBe(beforeAnyTurn);
 
-      // A close with a turn in flight clears that turn's timer and owns the outcome.
-      await new Promise((resolve) => setTimeout(resolve, 250));
-      await expect(session.prompt("after-close")).resolves.toEqual({ ok: false, code: "CHILD_EXITED", partial: null });
+        await expect(session.prompt("after-turn")).resolves.toMatchObject({ ok: true, result: { text: "ok" } });
+        expect(probe.count(TEST_PROMPT_TIMEOUT_MS)).toBe(beforeAnyTurn);
+
+        // A prompt still in flight when the session closes: the driver writes the frame, its timer is
+        // armed, and nothing settles it until the close ladder latches the tree. This child accepts
+        // the prompt but never writes `turn/end`, so only close can own the outcome.
+        const pending = session.prompt("in-flight");
+        await vi.waitFor(() => expect(probe.count(TEST_PROMPT_TIMEOUT_MS)).toBe(beforeAnyTurn + 1));
+        // Close is the only thing that can settle it, and the latched tree clears its timer with it.
+        await expect(session.close()).resolves.toBe("gone");
+        await expect(pending).resolves.toMatchObject({ ok: false, code: "CHILD_EXITED" });
+        expect(probe.count(TEST_PROMPT_TIMEOUT_MS)).toBe(beforeAnyTurn);
+
+        // A closed session refuses the next prompt before any frame or timer.
+        await expect(session.prompt("after-close")).resolves.toEqual({ ok: false, code: "CHILD_EXITED", partial: null });
+        expect(probe.count(TEST_PROMPT_TIMEOUT_MS)).toBe(beforeAnyTurn);
+      } finally {
+        probe.restore();
+      }
     },
     30_000,
   );
@@ -1113,5 +1177,584 @@ setInterval(() => undefined, 1_000);
     const opened = await open(join(home.identity.path, "bin", "gone.mjs"));
 
     expect(opened).toEqual({ ok: false, code: "HOME_CHANGED", reclaim: { pgid: null, treeState: null } });
+
+    const cancelled = await open(join(home.identity.path, "bin", "gone.mjs"), { signal: AbortSignal.abort() });
+
+    expect(cancelled).toEqual({ ok: false, code: "CANCELLED", reclaim: { pgid: null, treeState: null } });
+  });
+});
+
+describe("carrier readiness gate", () => {
+  const ATTEMPT = "resident:episode:1";
+  const factoryContext = () => ({ factoryId: factoryId("factory-1"), factoryDir: join(base, "factory") });
+
+  function launch(tools: readonly string[] = [MCP_TOOL_NAME]): CarrierLaunch {
+    const context = factoryContext();
+    const readyDir = createAttemptReadyDir(context.factoryDir, ATTEMPT);
+    return {
+      attemptId: ATTEMPT,
+      mcpEntry: "/hub/factory-mcp/server.ts",
+      pluginEntry: "/hub/dsh/profiles/factory-carrier-plugin.ts",
+      mcpClientEntry: "/managed/runtime/node_modules/@deepseek-ai/dsh-mcp-client/lib/index.js",
+      readyDir,
+      expected: {
+        factoryId: context.factoryId,
+        attemptId: ATTEMPT,
+        serverName: MCP_SERVER_NAME,
+        protocolVersion: MCP_PROTOCOL_VERSION,
+        tools,
+      },
+    };
+  }
+
+  /**
+   * The fake writes both proofs from the trusted environment: the server's health receipt and the
+   * client's registration acknowledgement, exactly as the real server and plugin would.
+   */
+  function writeReceiptBody(tools: readonly string[]): string {
+    return `
+import { readFileSync } from "node:fs";
+on("initialize", (frame) => {
+  const dir = process.env.MSTAR_FACTORY_READY_DIR;
+  const attemptId = JSON.parse(readFileSync(dir + "/attempt.json", "utf8")).attemptId;
+  const receipt = JSON.stringify({
+    factoryId: process.env.MSTAR_FACTORY_ID,
+    attemptId,
+    serverName: "factory",
+    protocolVersion: "2025-11-25",
+    tools: ${JSON.stringify(tools)},
+    readyAt: new Date().toISOString(),
+  });
+  writeFileSync(dir + "/mcp-ready.json", receipt);
+  writeFileSync(dir + "/mcp-landed.json", JSON.stringify({
+    factoryId: process.env.MSTAR_FACTORY_ID,
+    attemptId,
+    serverName: "factory",
+    protocolVersion: "2025-11-25",
+    landedNs: process.hrtime.bigint().toString(),
+  }));
+  writeFileSync(dir + "/dsh-ready.json", receipt);
+  writeFileSync(dir + "/dsh-landed.json", JSON.stringify({
+    factoryId: process.env.MSTAR_FACTORY_ID,
+    attemptId,
+    serverName: "factory",
+    protocolVersion: "2025-11-25",
+    landedNs: process.hrtime.bigint().toString(),
+  }));
+  reply(frame.id, { serverInfo: { name: "fake", version: "0" } });
+});
+const prompts = [];
+on("session/prompt", (frame) => {
+  prompts.push(frame.params);
+  record("prompts", prompts);
+  reply(frame.id, { messageId: "m1" });
+  event("turn/end", { reason: { kind: "completed" } });
+});
+`;
+  }
+
+  it("gives the carrier path one 15 s budget from the attempt's launch anchor", () => {
+    vi.useFakeTimers({ toFake: ["performance", "hrtime"] });
+    try {
+      // Both readings start at 0, so a launch anchor of `a` ns is `a / 1e6` ms behind `now`.
+      expect(admissionWindow(0, null, true, {})).toEqual({ deadline: 15_000 });
+      expect(admissionWindow(1_000, null, true, { admissionTimeoutMs: 2_000 })).toEqual({ deadline: 3_000 });
+      expect(admissionWindow(1_000, 0n, true, { admissionTimeoutMs: 2_000 })).toEqual({ deadline: 3_000 });
+      // 400 ms of setup before this call is spent from the budget, not added to it.
+      expect(admissionWindow(1_000, -400_000_000n, true, { admissionTimeoutMs: 2_000 })).toEqual({
+        deadline: 2_600,
+      });
+      expect(admissionWindow(0, null, false, {})).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("stops the receipt wait at the shared deadline but proves against the full budget", () => {
+    expect(readinessWait({ deadline: 15_000 }, {})).toEqual({ deadline: 15_000, budgetMs: 15_000 });
+    expect(readinessWait({ deadline: 9_000 }, { admissionTimeoutMs: 30_000 })).toEqual({
+      deadline: 9_000,
+      budgetMs: 30_000,
+    });
+  });
+
+  it("caps the carrier initialize by the admission budget", async () => {
+    const executable = writeFake("carrier-init-hang", `on("initialize", () => {});`);
+    const started = performance.now();
+
+    const opened = await open(
+      executable,
+      { initializeTimeoutMs: 60_000, admissionTimeoutMs: 2_000 },
+      factoryContext(),
+      launch(),
+    );
+
+    expect(performance.now() - started).toBeLessThan(5_000);
+    expect(opened.ok).toBe(false);
+    if (opened.ok) return;
+    // The admission budget caps the initialize bound; the session reports that bound's timeout.
+    expect(opened.code).toBe("INIT_TIMEOUT");
+    expect(opened.reclaim.treeState).toBe("gone");
+  });
+
+  /**
+   * The one timer whose delay was chosen by the admission arithmetic: the receipt poll also arms a
+   * bounded timer, so arms are matched by their requested delay, not merely by being short.
+   */
+  function admissionArm(probe: TimerTracker, expectedMs: number): { at: number; ms: number } {
+    const arms = probe.arms().filter((arm) => arm.ms === expectedMs);
+    expect(arms).toHaveLength(1);
+    const [arm] = arms;
+    if (arm === undefined) throw new Error("the admission timer was never armed");
+    return arm;
+  }
+
+  it("spends launch/setup before the driver starts out of the carrier admission budget", async () => {
+    const executable = writeFake("carrier-slow-setup", `on("initialize", () => {});`);
+    // A fully controlled clock: every reading the admission arithmetic takes moves only when this
+    // test advances it, so the assertion is an exact relationship, not a band.
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance", "hrtime"] });
+    const probe = trackTimers();
+    try {
+      // 400 ms of setup between the attempt's launch anchor and this call are already spent from
+      // the budget, which is what makes the stop and the landing proof share one instant.
+      vi.advanceTimersByTime(400);
+      const carrier = launch();
+      writeFileSync(
+        join(carrier.readyDir, "attempt.json"),
+        JSON.stringify({ attemptId: ATTEMPT, anchorNs: "0" }),
+      );
+      const started = performance.now();
+      const pending = openSdkSession(
+        {
+          home,
+          executable,
+          patch: join(home.identity.path, "sdk.yml"),
+          context: factoryContext(),
+          carrier,
+        },
+        {
+          initializeTimeoutMs: 60_000,
+          admissionTimeoutMs: 1_000,
+          promptTimeoutMs: 2_000,
+          processLifetimeMs: 10_000,
+        },
+      );
+      // `initialize` is capped by what the launch left of the 1 s budget: 600 ms, never a fresh 1 s.
+      const initArm = admissionArm(probe, 600);
+      expect(initArm.at - started).toBe(0);
+      expect(initArm.at + initArm.ms - started).toBe(600);
+      await vi.advanceTimersByTimeAsync(600);
+      const opened = await pending;
+      expect(opened.ok).toBe(false);
+      if (opened.ok) return;
+      // The admission timer fired before any answer: the session never started.
+      expect(opened.code).toBe("INIT_TIMEOUT");
+    } finally {
+      probe.restore();
+      vi.useRealTimers();
+    }
+  });
+
+  it("arms an exhausted admission budget as the product's zero-delay timeout", async () => {
+    const executable = writeFake("carrier-exhausted", `on("initialize", () => {});`);
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance", "hrtime"] });
+    const probe = trackTimers();
+    try {
+      const started = performance.now();
+      const pending = openSdkSession(
+        {
+          home,
+          executable,
+          patch: join(home.identity.path, "sdk.yml"),
+          context: factoryContext(),
+          carrier: launch(),
+        },
+        {
+          initializeTimeoutMs: 60_000,
+          admissionTimeoutMs: 1_000,
+          promptTimeoutMs: 2_000,
+          processLifetimeMs: 10_000,
+          onLaunched: () => {
+            // Setup outruns the whole budget: the arm must clamp to the product's zero-delay
+            // timeout, and the clock itself must never be the thing that fails the test.
+            vi.advanceTimersByTime(1_200);
+          },
+        },
+      );
+      const initArm = admissionArm(probe, 0);
+      expect(initArm.at - started).toBe(1_200);
+      expect(initArm.ms).toBe(0);
+      await vi.advanceTimersByTimeAsync(0);
+      const opened = await pending;
+      expect(opened.ok).toBe(false);
+      if (opened.ok) return;
+      // The budget was spent before any answer arrived, so the failure is the initialize timeout.
+      expect(opened.code).toBe("INIT_TIMEOUT");
+      expect(opened.reclaim.treeState).toBe("gone");
+    } finally {
+      probe.restore();
+      vi.useRealTimers();
+    }
+  });
+
+  it("opens only after the exact receipt and then prompts", async () => {
+    const carrier = launch();
+    const opened = await open(writeFake("carrier-ready", writeReceiptBody([MCP_TOOL_NAME])), {}, factoryContext(), carrier);
+
+    expect(opened.ok).toBe(true);
+    if (!opened.ok) return;
+    session = opened.session;
+    await expect(session.prompt("ping")).resolves.toMatchObject({ ok: true, result: { endKind: "completed" } });
+    expect(readRecord("prompts")).toEqual([
+      { sessionId: "resident", contentBlocks: [{ type: "text", text: "ping" }] },
+    ]);
+    await expect(session.close()).resolves.toBe("gone");
+  });
+
+  it("maps the shared deadline and the whole budget onto the receipt wait", () => {
+    // No child, no timers: the mapping itself is the contract. The wait stops at the shared deadline
+    // and proves against the whole budget; a remainder passed as the budget differs by 1200 ms.
+    vi.useFakeTimers({ toFake: ["performance"] });
+    try {
+      const startedAt = performance.now();
+      const admission = { deadline: startedAt + 2_000 };
+      vi.advanceTimersByTime(1_200);
+      const wait = readinessWait(admission, { admissionTimeoutMs: 2_000 });
+
+      expect(wait).toEqual({ deadline: startedAt + 2_000, budgetMs: 2_000 });
+      expect(wait.deadline - performance.now()).toBe(800);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  /** A fake whose `initialize` is slow: it spends part of the shared budget before the receipt. */
+  function writeSlowInitializeBody(delayMs: number, tools: readonly string[]): string {
+    return `
+import { readFileSync } from "node:fs";
+on("initialize", (frame) => {
+  const dir = process.env.MSTAR_FACTORY_READY_DIR;
+  const attemptId = JSON.parse(readFileSync(dir + "/attempt.json", "utf8")).attemptId;
+  setTimeout(() => {
+    writeFileSync(dir + "/mcp-ready.json", JSON.stringify({
+      factoryId: process.env.MSTAR_FACTORY_ID,
+      attemptId,
+      serverName: "factory",
+      protocolVersion: "2025-11-25",
+      tools: ${JSON.stringify(tools)},
+      readyAt: new Date().toISOString(),
+    }));
+    writeFileSync(dir + "/mcp-landed.json", JSON.stringify({
+      factoryId: process.env.MSTAR_FACTORY_ID,
+      attemptId,
+      serverName: "factory",
+      protocolVersion: "2025-11-25",
+      landedNs: process.hrtime.bigint().toString(),
+    }));
+    writeFileSync(dir + "/dsh-ready.json", JSON.stringify({
+      factoryId: process.env.MSTAR_FACTORY_ID,
+      attemptId,
+      serverName: "factory",
+      protocolVersion: "2025-11-25",
+      tools: ${JSON.stringify(tools)},
+      readyAt: new Date().toISOString(),
+    }));
+    writeFileSync(dir + "/dsh-landed.json", JSON.stringify({
+      factoryId: process.env.MSTAR_FACTORY_ID,
+      attemptId,
+      serverName: "factory",
+      protocolVersion: "2025-11-25",
+      landedNs: process.hrtime.bigint().toString(),
+    }));
+    reply(frame.id, { serverInfo: { name: "fake", version: "0" } });
+  }, ${delayMs});
+});
+`;
+  }
+
+  it("keeps a receipt that lands inside the budget after initialize spent part of it", async () => {
+    // The receipt lands ~520 ms after the launch anchor of a 2 s budget, so `initialize` spent part
+    // of that budget before the wait began and the landing is still accepted end to end.
+    const opened = await open(
+      writeFake("carrier-slow-init", writeSlowInitializeBody(520, [MCP_TOOL_NAME])),
+      { initializeTimeoutMs: 10_000, admissionTimeoutMs: 2_000 },
+      factoryContext(),
+      launch(),
+    );
+
+    expect(opened.ok).toBe(true);
+    if (!opened.ok) return;
+    session = opened.session;
+    await expect(session.close()).resolves.toBe("gone");
+  });
+
+  it("refuses the first prompt once the launch-relative deadline has passed", async () => {
+    const opened = await open(
+      writeFake("carrier-deadline", writeReceiptBody([MCP_TOOL_NAME])),
+      { admissionTimeoutMs: 2_000 },
+      factoryContext(),
+      launch(),
+    );
+
+    expect(opened.ok).toBe(true);
+    if (!opened.ok) return;
+    session = opened.session;
+    // The generous budget expires on the controlled clock, not by sleeping past a real-time window.
+    const clock = expiringClock();
+    try {
+      clock.expire();
+      await expect(session.prompt("ping")).resolves.toMatchObject({ ok: false, code: "CARRIER_UNAVAILABLE" });
+    } finally {
+      clock.restore();
+    }
+    // No frame reached the tree, so no provider request could happen.
+    expect(() => readRecord("prompts")).toThrow();
+    expect(await awaitDead(session.pgid)).toBe(true);
+  });
+
+  it("refuses the first prompt when the deadline crosses inside the final proof read", async () => {
+    const clock = expiringClock();
+    try {
+      const opened = await open(
+        writeFake("carrier-slow-handoff", writeReceiptBody([MCP_TOOL_NAME])),
+        {
+          admissionTimeoutMs: 2_000,
+          // The budget ends inside the final proof read: the resample after it must refuse.
+          admissionProbe: clock.expire,
+        },
+        factoryContext(),
+        launch(),
+      );
+
+      expect(opened.ok).toBe(true);
+      if (!opened.ok) return;
+      session = opened.session;
+      await expect(session.prompt("ping")).resolves.toMatchObject({ ok: false, code: "CARRIER_UNAVAILABLE" });
+      expect(() => readRecord("prompts")).toThrow();
+      expect(await awaitDead(session.pgid)).toBe(true);
+    } finally {
+      clock.restore();
+    }
+  });
+
+  it("refuses the first prompt when the invalidation is published inside the final proof read", async () => {
+    const carrier = launch();
+    const opened = await open(
+      writeFake("carrier-close-in-handoff", writeReceiptBody([MCP_TOOL_NAME])),
+      {
+        admissionProbe: () => {
+          // Both proofs exist; the loss lands between the accepted read and its resample.
+          writeFileSync(
+            join(carrier.readyDir, "dsh-closed.json"),
+            JSON.stringify({
+              factoryId: carrier.expected.factoryId,
+              attemptId: carrier.expected.attemptId,
+              serverName: carrier.expected.serverName,
+              state: "closed",
+              reason: "connection-lost",
+              closedAt: new Date().toISOString(),
+            }),
+          );
+        },
+      },
+      factoryContext(),
+      carrier,
+    );
+
+    expect(opened.ok).toBe(true);
+    if (!opened.ok) return;
+    session = opened.session;
+    await expect(session.prompt("ping")).resolves.toMatchObject({ ok: false, code: "CARRIER_UNAVAILABLE" });
+    expect(() => readRecord("prompts")).toThrow();
+    expect(await awaitDead(session.pgid)).toBe(true);
+  });
+
+  it("keeps the launch deadline out of later turns", async () => {
+    const opened = await open(
+      writeFake("carrier-later-turns", writeReceiptBody([MCP_TOOL_NAME])),
+      { admissionTimeoutMs: 2_000 },
+      factoryContext(),
+      launch(),
+    );
+
+    expect(opened.ok).toBe(true);
+    if (!opened.ok) return;
+    session = opened.session;
+    await expect(session.prompt("one")).resolves.toMatchObject({ ok: true });
+    // The launch budget is past on the controlled clock; a later turn keeps its own prompt bound.
+    const clock = expiringClock();
+    try {
+      clock.expire();
+      await expect(session.prompt("two")).resolves.toMatchObject({ ok: true });
+    } finally {
+      clock.restore();
+    }
+    expect(readRecord("prompts")).toHaveLength(2);
+  });
+
+  it("refuses a session whose receipt never arrives and kills the tree", async () => {
+    const opened = await openSdkSession(
+      { home, executable: writeFake("carrier-absent"), patch: join(home.identity.path, "sdk.yml"), context: factoryContext(), carrier: launch() },
+      { initializeTimeoutMs: 2_000, promptTimeoutMs: 2_000, processLifetimeMs: 10_000, admissionTimeoutMs: 2_000 },
+    );
+
+    expect(opened.ok).toBe(false);
+    if (opened.ok) return;
+    expect(opened.code).toBe("CARRIER_UNAVAILABLE");
+    expect(opened.reclaim.treeState).toBe("gone");
+    if (opened.reclaim.pgid !== null) expect(await awaitDead(opened.reclaim.pgid)).toBe(true);
+    expect(() => readRecord("prompts")).toThrow();
+  });
+
+  it("refuses a wrong roster before any prompt", async () => {
+    const opened = await open(
+      writeFake("carrier-wrong-roster", writeReceiptBody(["other_tool"])),
+      { admissionTimeoutMs: 2_000 },
+      factoryContext(),
+      launch(),
+    );
+
+    expect(opened.ok).toBe(false);
+    if (opened.ok) return;
+    expect(opened.code).toBe("CARRIER_UNAVAILABLE");
+    expect(() => readRecord("prompts")).toThrow();
+  });
+
+  it("refuses a session whose client acknowledgement never arrives", async () => {
+    // The server wrote its health receipt; the client never registered, so no session is promptable.
+    const opened = await open(
+      writeFake(
+        "carrier-server-only",
+        `
+import { readFileSync } from "node:fs";
+on("initialize", (frame) => {
+  const dir = process.env.MSTAR_FACTORY_READY_DIR;
+  const attemptId = JSON.parse(readFileSync(dir + "/attempt.json", "utf8")).attemptId;
+  writeFileSync(dir + "/mcp-ready.json", JSON.stringify({
+    factoryId: process.env.MSTAR_FACTORY_ID,
+    attemptId,
+    serverName: "factory",
+    protocolVersion: "2025-11-25",
+    tools: ${JSON.stringify(["escalate_to_human"])},
+    readyAt: new Date().toISOString(),
+  }));
+  reply(frame.id, { serverInfo: { name: "fake", version: "0" } });
+});
+`,
+      ),
+      { admissionTimeoutMs: 2_000 },
+      factoryContext(),
+      launch(),
+    );
+
+    expect(opened.ok).toBe(false);
+    if (opened.ok) return;
+    expect(opened.code).toBe("CARRIER_UNAVAILABLE");
+    expect(() => readRecord("prompts")).toThrow();
+  });
+
+  it("refuses a cached session prompt after the attempt's connection is lost", async () => {
+    const carrier = launch();
+    const opened = await open(writeFake("carrier-drop", writeReceiptBody([MCP_TOOL_NAME])), {}, factoryContext(), carrier);
+    expect(opened.ok).toBe(true);
+    if (!opened.ok) return;
+    session = opened.session;
+
+    await expect(session.prompt("turn one")).resolves.toMatchObject({ ok: true });
+    expect(readRecord("prompts")).toHaveLength(1);
+
+    // The plugin's monotonic invalidation: the registered tools stay present, only the proof changes.
+    writeFileSync(
+      join(carrier.readyDir, "dsh-closed.json"),
+      JSON.stringify({
+        factoryId: factoryContext().factoryId,
+        attemptId: ATTEMPT,
+        serverName: MCP_SERVER_NAME,
+        state: "closed",
+        reason: "connection-lost",
+        closedAt: new Date().toISOString(),
+      }),
+    );
+
+    await expect(session.prompt("turn two")).resolves.toMatchObject({
+      ok: false,
+      code: "CARRIER_UNAVAILABLE",
+      preWriteCarrierRefusal: true,
+    });
+    // No second frame reached the tree, so no second provider request could happen.
+    expect(readRecord("prompts")).toHaveLength(1);
+  });
+
+  it("keeps an already-aborted prompt a cancellation when the carrier is also dead", async () => {
+    const carrier = launch();
+    const opened = await open(
+      writeFake("carrier-dead-cancel", writeReceiptBody([MCP_TOOL_NAME])),
+      {},
+      factoryContext(),
+      carrier,
+    );
+    expect(opened.ok).toBe(true);
+    if (!opened.ok) return;
+    session = opened.session;
+    // The generation is dead before the prompt, exactly as the cached-session check would see it.
+    writeFileSync(
+      join(carrier.readyDir, "dsh-closed.json"),
+      JSON.stringify({
+        factoryId: factoryContext().factoryId,
+        attemptId: ATTEMPT,
+        serverName: MCP_SERVER_NAME,
+        state: "closed",
+        reason: "connection-lost",
+        closedAt: new Date().toISOString(),
+      }),
+    );
+
+    const cancel = new AbortController();
+    cancel.abort();
+    const outcome = await session.prompt("never sent", cancel.signal);
+
+    // Cancellation outranks the carrier readiness refusal: no carrier classification and no frame.
+    expect(outcome).toEqual({ ok: false, code: "CANCELLED", partial: null });
+    expect(() => readRecord("prompts")).toThrow();
+  });
+
+  it("keeps the frame-failure code when initialize is refused on the carrier path", async () => {
+    const opened = await openSdkSession(
+      {
+        home,
+        executable: writeFake(
+          "carrier-init-error",
+          `on("initialize", (frame) => send({ jsonrpc: "2.0", id: frame.id, error: { code: -1 } }));`,
+        ),
+        patch: join(home.identity.path, "sdk.yml"),
+        context: factoryContext(),
+        carrier: launch(),
+      },
+      { initializeTimeoutMs: 2_000, promptTimeoutMs: 2_000, processLifetimeMs: 10_000, admissionTimeoutMs: 2_000 },
+    );
+
+    expect(opened.ok).toBe(false);
+    if (opened.ok) return;
+    expect(opened.code).toBe("BAD_FRAME");
+    expect(opened.reclaim.treeState).toBe("gone");
+  });
+
+  it("keeps the initialize timeout on the carrier path", async () => {
+    const opened = await openSdkSession(
+      {
+        home,
+        executable: writeFake("carrier-init-timeout", `on("initialize", () => {});`),
+        patch: join(home.identity.path, "sdk.yml"),
+        context: factoryContext(),
+        carrier: launch(),
+      },
+      { initializeTimeoutMs: 200, promptTimeoutMs: 2_000, processLifetimeMs: 10_000 },
+    );
+
+    expect(opened.ok).toBe(false);
+    if (opened.ok) return;
+    expect(opened.code).toBe("INIT_TIMEOUT");
+    expect(opened.reclaim.treeState).toBe("gone");
   });
 });

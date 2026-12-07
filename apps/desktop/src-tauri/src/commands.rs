@@ -197,7 +197,69 @@ pub enum TimelineKind {
     Human,
 }
 
-/// One record exactly as the presentation contract names it: four fields, never a fifth.
+/// The one outcome the carrier failure result may carry; the Hub never emits another.
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CarrierOutcomeKind {
+    Aborted,
+}
+
+/// The one reason the carrier failure result may carry.
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum CarrierOutcomeReason {
+    CarrierUnavailable,
+}
+
+/// The closed carrier failure result; the Hub supplies these fields, never free-form text. Every
+/// literal is part of the closed shape: the whole point of the outcome is to testify that no action
+/// was taken and no model request was sent, so a response claiming otherwise is malformed.
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CarrierOutcome {
+    pub outcome: CarrierOutcomeKind,
+    pub reason: CarrierOutcomeReason,
+    /// Always `false`: the outcome exists to report that nothing ran.
+    #[serde(deserialize_with = "deserialize_false")]
+    pub action_taken: bool,
+    #[serde(deserialize_with = "deserialize_false")]
+    pub provider_requested: bool,
+    pub alarm: Option<CarrierAlarm>,
+    pub message: String,
+}
+
+/// Accepts only the JSON literal `false`, so `actionTaken: true` cannot deserialise.
+fn deserialize_false<'de, D>(deserializer: D) -> Result<bool, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    match bool::deserialize(deserializer)? {
+        false => Ok(false),
+        true => Err(serde::de::Error::custom("the carrier outcome never takes an action")),
+    }
+}
+
+/// The operator alarm read projection inside a carrier outcome.
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CarrierAlarm {
+    pub alarm_id: String,
+    pub factory_id: String,
+    #[serde(rename = "type")]
+    pub alarm_type: String,
+    pub code: String,
+    pub reason_code: String,
+    pub message: String,
+    pub state: String,
+    pub occurrence_id: String,
+    pub intent_id: Option<String>,
+    pub created_at: String,
+    pub acknowledged_at: Option<String>,
+    pub acknowledged_by: Option<String>,
+}
+
+/// One record exactly as the presentation contract names it, plus the closed carrier result on the
+/// one outcome row that carries it. The webview renders the summary; the result stays structured.
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct TimelineRecord {
@@ -205,6 +267,12 @@ pub struct TimelineRecord {
     pub occurred_at: String,
     pub kind: TimelineKind,
     pub summary: String,
+    #[serde(
+        default,
+        rename = "carrierOutcome",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub carrier_outcome: Option<CarrierOutcome>,
 }
 
 /// The webview's whole timeline payload. `TimelineRecord` keeps its own field names,
@@ -340,7 +408,10 @@ pub enum MessageOutcome {
 pub enum RefusalReason {
     Unmeasurable,
     OverBound,
+    /// Retained for older Hubs: no current Hub emits `sdk-unavailable`; carrier gaps are
+    /// `carrier-unavailable`.
     SdkUnavailable,
+    CarrierUnavailable,
     Latched,
     HubStopping,
 }
@@ -878,6 +949,71 @@ mod tests {
         }
     }
 
+    // I-000270: the operator projection carries the closed carrier result and the
+    // alarm it belongs to, or an explicit null, without becoming free-form text.
+    #[test]
+    fn timeline_carries_the_closed_carrier_outcome() {
+        let record = |alarm: serde_json::Value| {
+            serde_json::json!({
+                "factoryName": "acme",
+                "records": [{
+                    "sequence": 1,
+                    "occurred_at": "2026-01-02T03:04:05Z",
+                    "kind": "outcome",
+                    "summary": "The factory action carrier is unavailable.",
+                    "carrierOutcome": {
+                        "outcome": "aborted",
+                        "reason": "carrier-unavailable",
+                        "actionTaken": false,
+                        "providerRequested": false,
+                        "alarm": alarm,
+                        "message": "The factory action carrier is unavailable."
+                    }
+                }]
+            })
+        };
+        let alarm = serde_json::json!({
+            "alarmId": "alarm-1",
+            "factoryId": "factory-1",
+            "type": "ESCALATE_ALARM",
+            "code": "CARRIER_UNAVAILABLE",
+            "reasonCode": "CARRIER_UNAVAILABLE",
+            "message": "The factory action carrier is unavailable.",
+            "state": "open",
+            "occurrenceId": "wake-1:1",
+            "intentId": null,
+            "createdAt": "2026-01-02T03:04:05Z",
+            "acknowledgedAt": null,
+            "acknowledgedBy": null
+        });
+        for snapshot in [record(alarm), record(serde_json::Value::Null)] {
+            let parsed = timeline_result(200, &snapshot.to_string()).unwrap();
+            assert_eq!(serde_json::to_value(&parsed).unwrap(), snapshot);
+        }
+
+        // A carrier outcome outside the closed shape is refused, not forwarded.
+        let malformed = r#"{"factoryName":"acme","records":[{"sequence":1,"occurred_at":"2026-01-02T03:04:05Z","kind":"outcome","summary":"s","carrierOutcome":{"outcome":"aborted","reason":"carrier-unavailable","actionTaken":false,"providerRequested":false,"alarm":null,"message":"s","extra":1}}]}"#;
+        assert_eq!(
+            timeline_result(200, malformed).unwrap_err().code,
+            "HUB_BAD_RESPONSE"
+        );
+
+        // The fixed literals are part of the contract: the outcome exists to testify that nothing
+        // ran, so a response claiming an action, a provider request, another outcome or another
+        // reason is malformed even though every field name is right.
+        let honest = record(serde_json::Value::Null).to_string();
+        for (from, to) in [
+            (r#""actionTaken":false"#, r#""actionTaken":true"#),
+            (r#""providerRequested":false"#, r#""providerRequested":true"#),
+            (r#""outcome":"aborted""#, r#""outcome":"ok""#),
+            (r#""reason":"carrier-unavailable""#, r#""reason":"other""#),
+        ] {
+            let body = honest.replacen(from, to, 1);
+            assert_ne!(body, honest, "{from}");
+            assert_eq!(timeline_result(200, &body).unwrap_err().code, "HUB_BAD_RESPONSE", "{to}");
+        }
+    }
+
     // QC3-02: a shape-valid timestamp that names no real instant must not reach
     // the webview, where `Date.parse` would throw after the last-good records
     // were already replaced.
@@ -982,6 +1118,7 @@ mod tests {
                 ("unmeasurable", RefusalReason::Unmeasurable),
                 ("over-bound", RefusalReason::OverBound),
                 ("sdk-unavailable", RefusalReason::SdkUnavailable),
+                ("carrier-unavailable", RefusalReason::CarrierUnavailable),
                 ("latched", RefusalReason::Latched),
                 ("hub-stopping", RefusalReason::HubStopping),
             ] {

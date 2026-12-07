@@ -1,0 +1,640 @@
+{
+  "pin": "0.2.3-alpha.3",
+  "stage": "2A",
+  "plan": "33-foreman-mcp-carrier-readiness",
+  "description": "Curated and redacted Stage-2A carrier evidence after the plan-QC C1–C7 fixes. Observed values come from the Task 1 pinned spike, the final local pinned dsh 0.2.3-alpha.3 runs, and the accepted focused tests. The provider is a loopback mock; no live provider, device, cloud, or production-scale run is claimed.",
+  "source": {
+    "base": "d80c7a741b532dd5d1c42d2fc5c035018b853033",
+    "task1SpikeHead": "32e29a81dfb7bc6588e31245c6d3f86b25b97604",
+    "task2ReviewHead": "71351e5c01461de20cab68ecb92088135c3405a4",
+    "task3ReviewHead": "34b724f014a80667ad8651dc75a1b98ac1c4fcd8",
+    "finalIntegratedHead": "324d9f38289e67a926f6f1a8da0bfe9b2206e5f3",
+    "fixCommits": {
+      "boundary": "fe7053b7053e2a3839bf449a3f8d92bf4424cf8c",
+      "boundaryIntegrated": "54d8c83528e7bec0e108a0854b0a54d3da3f8955",
+      "outcome": "67cbc6a6fe4b4e9b91248a66f2c0e3df1f26dbee",
+      "outcomeIntegrated": "37ff3ab",
+      "client": "a371c0b7891646959e65cd7b4d8a47d958b50e9d",
+      "clientIntegrated": "324d9f38289e67a926f6f1a8da0bfe9b2206e5f3"
+    },
+    "spikeRunAt": "2026-12-06T21:33:17.714Z",
+    "task1Verdict": "conditional-go; scope: Task 2 implementation only",
+    "task1EvidenceDigest": "d002bfe0402980aed42f776a19f499fab76389c4a07d1d4d90c2d3ed4c148ce7",
+    "task1EvidenceDigestScope": "23 phase0 artifacts excluding phase0-report.json; integrity check only, not a signature or external timestamp",
+    "harnessEvidenceDir": ".mstar/sdd/33-foreman-mcp-carrier-readiness/phase0",
+    "reports": [
+      ".mstar/sdd/33-foreman-mcp-carrier-readiness/task-1-report.md",
+      ".mstar/sdd/33-foreman-mcp-carrier-readiness/task-2-report.md",
+      ".mstar/sdd/33-foreman-mcp-carrier-readiness/task-3-report.md",
+      ".mstar/sdd/33-foreman-mcp-carrier-readiness/task-4-report.md",
+      ".mstar/sdd/33-foreman-mcp-carrier-readiness/review/qc-boundary-fix-report.md",
+      ".mstar/sdd/33-foreman-mcp-carrier-readiness/review/qc-outcome-fix-report.md",
+      ".mstar/sdd/33-foreman-mcp-carrier-readiness/review/qc-client-fix-report.md",
+      ".mstar/sdd/33-foreman-mcp-carrier-readiness/review/qc-consolidated.md"
+    ],
+    "reportedFinalCounts": {
+      "source": "Main dispatch 2026-12-07 for integrated 324d9f3; not re-run in this Task 4 round",
+      "hub": 556,
+      "node": 109,
+      "pinnedE2e": 6,
+      "desktop": 81,
+      "rust": 5
+    }
+  },
+  "environment": {
+    "dsh": "0.2.3-alpha.3",
+    "node": "v24.22.3",
+    "mcpServer": "@modelcontextprotocol/server@2.2.0",
+    "pinnedClient": "@modelcontextprotocol/client@2.2.0",
+    "pinnedCore": "@modelcontextprotocol/core@2.2.0",
+    "negotiatedProtocolVersion": "2025-11-25",
+    "execution": "local pinned dsh 0.2.3-alpha.3, local stdio MCP child, loopback mock provider",
+    "ciProvisioning": ".github/workflows/ci.yml installs @deepseek-ai/dsh@0.2.3-alpha.3 globally in the e2e job only and exports MSTAR_TEST_DSH_EXECUTABLE=$(npm root -g)/@deepseek-ai/dsh/lib/bin.js; the verify job does not install it, and pinned-runtime.ts verifies the manifest version even for an override",
+    "provider": "loopback mock OpenAI-completions; not a live provider"
+  },
+  "profileRows": {
+    "form": "one static insert in each overlay plus a disabled base resource row; the inserted name is a literal relative plugin path, and --patch replaces a row's whole config",
+    "rowName": "./factory-carrier-plugin.ts",
+    "rowNameConstraint": "the pinned Loader requires name to be a literal string and anchors a relative name against the patch file's directory; the Hub resolves the plugin entry from that profile-row relative name and no plugin-entry environment variable exists",
+    "plugin": "factory-owned lifecycle-only DSH supervision plugin; mounts one pinned McpClientHost instance, proves registration, writes client/closed receipts, and gates agent/pre-step; executes no tool semantics and registers no model-visible tool of its own",
+    "trustedEnv": [
+      "MSTAR_FACTORY_ID",
+      "MSTAR_FACTORY_DIR",
+      "MSTAR_FACTORY_READY_DIR",
+      "MSTAR_FACTORY_MCP_ENTRY",
+      "MSTAR_FACTORY_DSH_MCP_CLIENT_ENTRY"
+    ],
+    "headless": {
+      "rowPresent": true,
+      "resourceRowDisabled": true,
+      "managerDisabled": null,
+      "managerNote": "the shipped headless bundle has no mcp-manager row",
+      "config": {
+        "transport": "stdio",
+        "serverName": "factory",
+        "command": "!!js process.execPath",
+        "args": ["!!js process.env.MSTAR_FACTORY_MCP_ENTRY"],
+        "env": {
+          "MSTAR_FACTORY_ID": "!!js process.env.MSTAR_FACTORY_ID",
+          "MSTAR_FACTORY_DIR": "!!js process.env.MSTAR_FACTORY_DIR",
+          "MSTAR_FACTORY_READY_DIR": "!!js process.env.MSTAR_FACTORY_READY_DIR"
+        },
+        "cwd": "!!js process.env.MSTAR_FACTORY_DIR",
+        "startupTimeoutMs": 10000,
+        "toolCallTimeoutMs": 60000,
+        "closeTimeoutMs": 5000,
+        "failOnStartupError": true,
+        "reconnect": { "enabled": false },
+        "toolLoading": "eager",
+        "expandTemplates": false
+      }
+    },
+    "sdk": {
+      "rowPresent": true,
+      "resourceRowDisabled": true,
+      "managerDisabled": true,
+      "startupWaitMs": 0,
+      "config": {
+        "transport": "stdio",
+        "serverName": "factory",
+        "command": "!!js process.execPath",
+        "args": ["!!js process.env.MSTAR_FACTORY_MCP_ENTRY"],
+        "env": {
+          "MSTAR_FACTORY_ID": "!!js process.env.MSTAR_FACTORY_ID",
+          "MSTAR_FACTORY_DIR": "!!js process.env.MSTAR_FACTORY_DIR",
+          "MSTAR_FACTORY_READY_DIR": "!!js process.env.MSTAR_FACTORY_READY_DIR"
+        },
+        "cwd": "!!js process.env.MSTAR_FACTORY_DIR",
+        "startupTimeoutMs": 10000,
+        "toolCallTimeoutMs": 60000,
+        "closeTimeoutMs": 5000,
+        "failOnStartupError": true,
+        "reconnect": { "enabled": false },
+        "toolLoading": "eager",
+        "expandTemplates": false
+      }
+    }
+  },
+  "overlayValidation": {
+    "authority": "packages/hub/src/serve.ts validates the actual launched overlay against the complete ProfileContract before every claim",
+    "composition": "packages/hub/src/dsh/contract.ts launchComposition + checkLaunchComposition compose the frozen base with the live declarations in declaration order",
+    "checks": [
+      "every normatively declared row is supplied by the live patch",
+      "every field value is structurally equal, so a dropped disabled flag or carrier field cannot be restored from the patched snapshot",
+      "the insert operation is preserved: a normative insert moved to an ordinary patch, or a patch moved into an insert, is refused",
+      "an insert target must already resolve to a group with a row list at its declaration point; a later group does not satisfy an earlier insert",
+      "additional live rows are checked too: duplicate ids, missing patch targets, and unresolved/non-group insert targets refuse",
+      "the composed tree must satisfy the complete Foreman closure contract (native/shell/permission/condensation/MCP)"
+    ],
+    "failure": "controlled pre-claim carrier-unavailable refusal with no notepad, claim, child, prompt, or alarm"
+  },
+  "roster": {
+    "defaultBeforeResourceClosure": [
+      "list_mcp_resource_templates",
+      "list_mcp_resources",
+      "mcp__factory__escalate_to_human",
+      "read_mcp_resource"
+    ],
+    "readyModelRoster": ["mcp__factory__escalate_to_human"],
+    "exactOne": true,
+    "observedRequests": 6,
+    "note": "the default roster is the Task 1 measured counter-example; the ready roster is what every recorded successful provider request advertised"
+  },
+  "tool": {
+    "name": "escalate_to_human",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "requestId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "reasonCode": {
+          "type": "string",
+          "enum": ["ACTION_REQUIRED", "CLARIFICATION_REQUIRED", "REVIEW_REQUIRED", "BLOCKED", "OTHER"]
+        }
+      },
+      "required": ["requestId", "reasonCode"],
+      "additionalProperties": false
+    },
+    "systemOnlyAlarmValues": ["CARRIER_UNAVAILABLE", "RECONCILIATION_REQUIRED"],
+    "closedInput": {
+      "cases": 16,
+      "refused": 16,
+      "shapes": [
+        "legacy summary",
+        "legacy message",
+        "legacy detail",
+        "unknown field",
+        "system-only CARRIER_UNAVAILABLE",
+        "system-only RECONCILIATION_REQUIRED",
+        "case variant",
+        "alias",
+        "empty requestId",
+        "oversized requestId",
+        "padded requestId",
+        "control-character requestId",
+        "numeric requestId",
+        "missing reasonCode",
+        "factoryId override",
+        "factoryDir override"
+      ],
+      "rowsBeforeAndAfter": { "alarms": 1, "intents": 1 }
+    },
+    "callSequence": {
+      "first": "escalated",
+      "identicalRedelivery": "duplicate with the original intentId and alarmId",
+      "changedReasonCode": "refused with INTENT_IDEMPOTENCY_CONFLICT and no new rows",
+      "transportIdNote": "JSON-RPC ids were reused while requestId stayed the idempotency key"
+    },
+    "twoProcessRace": {
+      "statuses": ["escalated", "duplicate"],
+      "actionAlarmsForRequest": 1,
+      "changedReasonUnderSameId": "refused with INTENT_IDEMPOTENCY_CONFLICT"
+    }
+  },
+  "readiness": {
+    "mode": "dual ready proof plus monotonic closed invalidation; neither proof alone is admission authority and Loader settlement is not registration proof",
+    "receipts": {
+      "attempt": { "file": "<readyDir>/attempt.json", "writer": "Hub before launch", "content": "exact claimed attempt id" },
+      "server": {
+        "file": "<readyDir>/mcp-ready.json",
+        "writer": "MCP server after tools/list",
+        "proves": "server health and the advertised one-tool roster only",
+        "fields": ["factoryId", "attemptId", "serverName", "protocolVersion", "tools", "readyAt"]
+      },
+      "client": {
+        "file": "<readyDir>/dsh-ready.json",
+        "writer": "factory DSH plugin after activation",
+        "proves": "the pinned client registered the exact tool generation and the matching server health receipt exists; readyAt means the plugin observed registration",
+        "fields": ["factoryId", "attemptId", "serverName", "protocolVersion", "tools", "readyAt"]
+      },
+      "closed": {
+        "file": "<readyDir>/dsh-closed.json",
+        "writer": "factory DSH plugin",
+        "proves": "monotonic invalidation that overrides both ready files",
+        "fields": ["factoryId", "attemptId", "serverName", "state", "reason", "closedAt"],
+        "reasons": ["startup-failed", "connection-lost", "disposed"],
+        "noRawDiagnostics": true
+      }
+    },
+    "acceptanceOrder": "matching closed receipt refuses first, then the exact server proof, then the exact client proof",
+    "receiptBeforeToolsList": false,
+    "receiptAfterToolsList": true,
+    "receiptWrite": "atomic tmp plus link; a different existing receipt is never replaced; a matching closed receipt blocks a later client acknowledgement",
+    "directories": { "attemptDirectoryMode": "0700", "receiptFileMode": "0600" },
+    "terminalFirst": "cancellation, dead channel, closed receipt, and the launch-relative deadline are checked before a proof is accepted and resampled after every successful read; a proof crossing the deadline or a marker published inside the final read never admits input",
+    "launchRelativeAdmissionMs": 15000,
+    "startupSubBudgetMs": 10000,
+    "acceptedCase": "factoryId, attemptId, serverName, protocolVersion 2025-11-25 and exactly [escalate_to_human] all match in both ready files, with no matching closed file",
+    "refusedCases": [
+      "absent-server",
+      "absent-client",
+      "malformed-missing-field",
+      "malformed-tools",
+      "wrong-factory",
+      "wrong-attempt",
+      "wrong-server",
+      "wrong-protocol",
+      "wrong-roster-extra",
+      "wrong-roster-empty",
+      "closed",
+      "expired",
+      "stopped",
+      "cancelled"
+    ],
+    "conflictingWriteProbe": {
+      "attemptFileReplaced": "conflict:2",
+      "storedReceiptAttempt": "conflict:1",
+      "unchanged": true,
+      "staleAttemptStillStored": true,
+      "refusalLogged": true
+    }
+  },
+  "channels": {
+    "headless": {
+      "task1Ready": {
+        "gate": "accepted",
+        "waitedMs": 1033,
+        "stdinWrites": 1,
+        "stdinBytes": 39,
+        "receiptPresent": true,
+        "provider": "loopback mock"
+      },
+      "task1DelayedServer": {
+        "gate": "absent",
+        "waitedMs": 15018,
+        "stdinWrites": 0,
+        "stdinBytes": 0,
+        "providerRequests": 0,
+        "receiptPresent": false,
+        "classifiedByStartupTimeout": true,
+        "groupGone": true
+      },
+      "pinnedE2e": {
+        "cases": 6,
+        "zeroStdinWhenToolsListWithheld": true,
+        "admitsAfterBothProofs": true,
+        "stdinObservation": "RunOutcome.stdinWritten counts bytes submitted by the runner; zero on the guarded branch proves no task input was submitted, while a positive count is not child-consumption proof",
+        "wrongRosterRefusal": "scripted wrong-roster and failing-child cases refuse before any stdin"
+      }
+    },
+    "sdk": {
+      "task1Ready": {
+        "gate": "accepted",
+        "waitedMs": 0,
+        "initializeMs": 997,
+        "providerRequestsDuring": 0,
+        "provider": "loopback mock"
+      },
+      "task1DelayedServer": {
+        "gate": "absent",
+        "waitedMs": 12022,
+        "initializeSucceeded": true,
+        "initializeMs": 10718,
+        "providerRequestsDuring": 0,
+        "note": "initialize success alone is not readiness; fail-open pinned dsh continued without the tool"
+      },
+      "pinnedE2e": {
+        "residentBetweenTurnRefusal": "after a real MCP-child kill, the next turn refuses before the claim, records exactly one alarm, keeps one claim, and seals/reclaims without replay",
+        "preStepRace": "a real barrier forces loss immediately before pre-step; the recorded downstream decision is exactly {kind:'reject'} with zero provider requests",
+        "postProviderDisconnect": "an in-flight disconnect aborts in ~1.3 s against a 20 s prompt bound, retains observed evidence, and never replays",
+        "barrierSettlement": "the blocked step emits no turn/end, so Hub-side bounded settlement is the prompt budget; it is recorded separately from the listener's reject decision"
+      },
+      "failingOrWrongRoster": {
+        "source": "scripted Task 3 and C1–C7 tests",
+        "tests": [
+          "packages/hub/src/dsh/sdk-runner.test.ts::opens only after the exact receipt and then prompts",
+          "packages/hub/src/dsh/sdk-runner.test.ts::refuses a session whose receipt never arrives and kills the tree",
+          "packages/hub/src/dsh/sdk-runner.test.ts::refuses a wrong roster before any prompt",
+          "packages/hub/src/dsh/sdk-runner.test.ts::refuses a session whose client acknowledgement never arrives",
+          "packages/hub/src/dsh/sdk-runner.test.ts::keeps the frame-failure code when initialize is refused on the carrier path"
+        ]
+      }
+    }
+  },
+  "carrierUnavailable": {
+    "outcome": "aborted",
+    "reason": "carrier-unavailable",
+    "actionTaken": false,
+    "providerRequested": false,
+    "alarmCode": "CARRIER_UNAVAILABLE",
+    "alarmReasonCode": "CARRIER_UNAVAILABLE",
+    "alarmMessage": "The factory action carrier is unavailable.",
+    "outcomeMessage": "The factory action carrier is unavailable. No action was taken and no model request was sent. An operator alarm has been recorded.",
+    "noAlarmOutcomeSuffix": "The operator alarm could not be durably recorded.",
+    "dedupe": "a second record for the same attempt returns duplicate with the original alarm",
+    "alarmsForAttemptOnConfirmedPersistence": 1,
+    "persistenceQualification": "the one-alarm guarantee applies only when the alarm write is confirmed; an unconfirmed write returns alarm: null",
+    "noAlarmFallback": {
+      "alarm": null,
+      "messageSuffix": "The operator alarm could not be durably recorded."
+    },
+    "key": "claimed attempt id",
+    "operatorProjection": "the authenticated timeline exposes the closed carrierOutcome with the correlated alarm, or explicit null for the no-alarm copy; an alarm-claiming outcome whose lookup fails or is unavailable returns 503 TIMELINE_UNAVAILABLE (carrier-outcome-unavailable) instead of fabricating absence",
+    "modelBoundary": "carrierOutcome is an operator API field; it is not a model capability and no desktop alarm UI is added"
+  },
+  "disconnect": {
+    "betweenTurns": "a cached resident checks synchronous carrier health before every claim and before growth/idle rotation; a dead generation records one deduplicated alarm, seals, and refuses without spending a replacement claim or reusing the pre-provider copy",
+    "inFlight": "a turn already in flight re-checks health every 250 ms and aborts and kills the tree on loss; it never replays",
+    "promptRace": "the plugin installs its rejecting agent/pre-step listener before the first await; after closure it rejects, so a racing prompt cannot reach the provider",
+    "postProvider": "a disconnect after provider admission is an aborted turn; no path converts it into the pre-provider carrier-unavailable outcome"
+  },
+  "plugin": {
+    "apply": "synchronous; activation runs inside a ctx.effect",
+    "loaderSettlement": "not registration proof: the pinned Loader does not await a namespace plugin's returned Promise, so Hub admission waits for dsh-ready.json inside the same launch-relative budget after SDK initialize",
+    "registrationProof": "connected state with toolCount === 1, ctx.tools.get('mcp__factory__escalate_to_human') present, status.registers(definition) true, and the exact matching server health receipt",
+    "lifecycle": "normal disposal writes reason disposed and requests no exit; unexpected loss writes reason connection-lost and requests bounded exit; a ready generation's closed receipt is monotonic",
+    "serverReceiptWriteFailure": "an unsuccessful closed-receipt publication still requests the unexpected-loss exit and allows cleanup; it is never reported as durable"
+  },
+  "productionModel": {
+    "authority": "packages/hub/src/dsh/contract.ts defaultModelOf over the effective composition (frozen snapshot plus live overlay)",
+    "disabledRow": "a disabled agent-default-model row supplies no model",
+    "refusal": "a profile with no default model refuses before the claim instead of guessing",
+    "initialize": "openSdkSession receives the resolved provider/model from the production caller; the test seam only names a fixture route"
+  },
+  "archive": {
+    "partialAndAborted": "a non-empty partial reply and OUTCOME_TURN_ABORTED are written in one BEGIN IMMEDIATE transaction, so restart cannot read the reply as a completed answer",
+    "rollback": "a failed batch commits neither row and leaves no open transaction",
+    "recovery": "an open orphan episode recovers the aborted outcome idempotently"
+  },
+  "projection": {
+    "sqlFocus": "all six persisted alarm rows for the caller-selectable codes",
+    "sqlColumns": [
+      "alarm_id",
+      "factory_id",
+      "alarm_type",
+      "code",
+      "occurrence_id",
+      "intent_id",
+      "reason_code",
+      "state",
+      "created_at",
+      "acknowledged_at",
+      "acknowledged_by"
+    ],
+    "messagePersisted": false,
+    "derivedMessageMatchesFixedCopy": true,
+    "readProjections": 6,
+    "mcpReceipts": 5,
+    "mcpAfterAcknowledgement": "acknowledgedBy is null in the model-visible MCP envelope while state, ids, acknowledgedAt, reasonCode, and fixed copy are unchanged; authenticated operator reads keep the actor",
+    "hostileInput": "a credential-shaped requestId canary appeared in no alarm row or alarm message"
+  },
+  "acknowledgement": {
+    "operatorIdSource": "Hub startup MSTAR_OPERATOR_ID only",
+    "validIdRecorded": true,
+    "secondAcknowledgementPreservedFirstActorAndTime": true,
+    "refusals": ["missing", "email-shaped", "display name with a space", "request-body actor field"],
+    "alarmAndIntentCountsUnchanged": { "alarms": 6, "intents": 6 },
+    "operatorInDshOrMcpEnv": false,
+    "operatorInSchema": false
+  },
+  "cost": {
+    "unit": "serialized MCP payload bytes, not full provider request bodies",
+    "budget": {
+      "zeroToolListBytes": 256,
+      "oneToolListBytes": 4096,
+      "futureRosterListBytes": 16384,
+      "toolCallArgumentsBytes": 512
+    },
+    "observed": {
+      "zeroToolListBytes": 12,
+      "oneToolListBytes": 333,
+      "futureRosterListBytes": 2936,
+      "toolCallArgumentsBytes": 62
+    },
+    "withinBudget": { "zero": true, "one": true, "future": true, "call": true },
+    "futureRosterNote": "nine synthetic cloned descriptors; not a real candidate roster and not a prompt-token measurement"
+  },
+  "process": {
+    "headlessGrouping": "kernel pgid of the MCP server equalled the dsh leader pgid while both were alive",
+    "sdkGrouping": "not kernel-measured; only the server's self-reported pgid exists, so not claimed",
+    "eof": "closing the pinned client's stdio exited the server within 5 s",
+    "channelKill": "SIGKILL to the dsh process group left no MCP descendant",
+    "hubStopStandIn": "group kill stand-in left no descendant; real Hub shutdown ordering is product code, not this probe",
+    "receiptLifetime": "a crashed attempt's receipts are reset before a new launch and are never reused as readiness proof; attempt directories are unique and 0700",
+    "attemptDirectoriesObserved": 10,
+    "retention": "attempt directories are retained; cleanup remains the disclosed I-000273 residual",
+    "pinnedBarrier": {
+      "settlement": "Hub-bound: the pinned loop emits no turn/end for a blocked step, so the barrier case is bounded by the Hub prompt budget (observed about 21 s), not by a listener settlement",
+      "recordedReject": "the barrier kills the MCP child, waits for the real dsh-closed.json, then calls next(); the recorded downstream decision is exactly {kind:'reject'} with zero provider requests",
+      "fakeHostControl": "factory-carrier-plugin.test.ts records enter while ready and reject after forced loss, so a delegating or removed listener would fail that control",
+      "notClaimed": "the pinned settlement and the listener reject are separate observations; the passing case does not prove they share a mechanism"
+    }
+  },
+  "invariants": [
+    {
+      "id": "model-safe-mcp-projection",
+      "contract": "the model-visible MCP envelope never carries the private operator id; authenticated operator reads keep the audit actor",
+      "tests": [
+        "packages/hub/src/factory-mcp/server.test.ts::keeps the operator identity off the model-visible redelivery after acknowledgement"
+      ],
+      "acceptedEvidence": "C1 Approved and integrated at 54d8c83"
+    },
+    {
+      "id": "full-live-overlay-validation",
+      "contract": "the actual launched overlay supplies every normative row with the same fields and insert operation/target/order, and additional declarations are well formed, before any claim",
+      "tests": [
+        "packages/hub/src/dsh/contract.test.ts::passes the tracked overlays over the committed snapshots",
+        "packages/hub/src/dsh/contract.test.ts::fails a native closure the overlay alone reopens",
+        "packages/hub/src/dsh/contract.test.ts::fails a live patch that drops a required disabled flag",
+        "packages/hub/src/dsh/contract.test.ts::fails a live patch that drops a required carrier config field",
+        "packages/hub/src/dsh/contract.test.ts::fails a normative insert row moved into a normal patch position",
+        "packages/hub/src/dsh/contract.test.ts::fails a retargeted insert",
+        "packages/hub/src/dsh/contract.test.ts::fails an extra live insert with a missing target",
+        "packages/hub/src/dsh/contract.test.ts::fails an insert that targets a group declared later in the same patch",
+        "packages/hub/src/serve.test.ts::refuses parseable overlays that break the full launch boundary"
+      ],
+      "acceptedEvidence": "C2 Approved after five targeted re-review rounds; integrated at 54d8c83"
+    },
+    {
+      "id": "terminal-first-launch-relative-admission",
+      "contract": "one 15 s budget is anchored at launch entry before setup; terminal state is checked before acceptance and resampled after every proof read and at handoff",
+      "tests": [
+        "packages/hub/src/factory-carrier.test.ts::refuses a proof read at the deadline boundary",
+        "packages/hub/src/dsh/runner.test.ts::writes no stdin when the deadline expires inside the final receipt read",
+        "packages/hub/src/dsh/runner.test.ts::writes no stdin when a slow final closed-marker read crosses the deadline",
+        "packages/hub/src/dsh/runner.test.ts::writes no stdin when the invalidation is published inside the final receipt read",
+        "packages/hub/src/dsh/sdk-runner.test.ts::gives the carrier path one 15 s budget from the attempt's launch anchor",
+        "packages/hub/src/dsh/sdk-runner.test.ts::caps the carrier initialize by the admission budget",
+        "packages/hub/src/dsh/sdk-runner.test.ts::spends launch/setup before the driver starts out of the carrier admission budget"
+      ],
+      "acceptedEvidence": "C3 Approved and integrated at 54d8c83"
+    },
+    {
+      "id": "structured-operator-outcome",
+      "contract": "the closed carrierOutcome survives to the authenticated timeline with its correlated alarm or explicit null; an unreadable lookup is 503, never fabricated absence",
+      "tests": [
+        "packages/hub/src/foreman-timeline.test.ts::carries the closed carrier outcome with its durable alarm",
+        "packages/hub/src/foreman-timeline.test.ts::carries an explicit null alarm for the no-alarm copy without a lookup",
+        "packages/hub/src/foreman-timeline.test.ts::distinguishes an unreadable alarm from a successful absence",
+        "packages/hub/src/server.test.ts::answers 503 TIMELINE_UNAVAILABLE over a malformed store, without the row text"
+      ],
+      "acceptedEvidence": "C4/C5 Approved and integrated at 37ff3ab"
+    },
+    {
+      "id": "dual-proof-registration",
+      "contract": "server health and client registration must both match, no closed receipt may exist, and Loader settlement is not registration proof",
+      "tests": [
+        "packages/hub/src/factory-mcp/readiness.test.ts::keeps the server and client proofs distinct and requires both for admission",
+        "packages/hub/src/factory-mcp/readiness.test.ts::refuses both proofs once the attempt is closed",
+        "packages/hub/src/dsh/profiles/factory-carrier-plugin.test.ts::acknowledges only after activation proves the exact registered generation",
+        "packages/hub/src/dsh/profiles/factory-carrier-plugin.test.ts::refuses to acknowledge without the server health receipt",
+        "packages/hub/src/dsh/profiles/factory-carrier-plugin.test.ts::makes an attempt ready exactly once: a replacement in the same attempt cannot republish"
+      ],
+      "acceptedEvidence": "C6 Approved and integrated at 324d9f3"
+    },
+    {
+      "id": "pre-step-backstop",
+      "contract": "the plugin's agent/pre-step gate rejects until registration and after closure, so a prompt racing disconnect never reaches the provider",
+      "tests": [
+        "packages/hub/src/dsh/profiles/factory-carrier-plugin.test.ts::rejects every step until readiness, then delegates",
+        "packages/hub/src/dsh/profiles/factory-carrier-plugin.test.ts::rejects a step that races the loss, requests one bounded exit, and never reopens",
+        "packages/hub/src/dsh/profiles/factory-carrier-plugin.test.ts::records reject after forced loss, and enter while ready (the control)"
+      ],
+      "acceptedEvidence": "C6/C7 Approved and integrated at 324d9f3; pinned e2e records the real downstream reject"
+    },
+    {
+      "id": "resident-disconnect-invalidation",
+      "contract": "a cached resident is invalidated on carrier loss before the next claim, including growth/idle rotation and the real idle timer, and an in-flight loss aborts without replay",
+      "tests": [
+        "packages/hub/src/foreman-resident.test.ts::refuses the next turn before the claim when the carrier died between turns",
+        "packages/hub/src/foreman-resident.test.ts::refuses a dead generation before a growth rotation spends a replacement claim",
+        "packages/hub/src/foreman-resident.test.ts::refuses a dead generation instead of idle-sealing and reopening it",
+        "packages/hub/src/foreman-resident.test.ts::records the loss and reclaims instead of idle-sealing when the carrier died",
+        "packages/hub/src/foreman-resident.test.ts::aborts the turn when the carrier is lost in flight, and never replays it",
+        "packages/hub/src/foreman-resident.test.ts::stops watching the carrier when the turn succeeds"
+      ],
+      "acceptedEvidence": "C7 Approved and integrated at 324d9f3"
+    },
+    {
+      "id": "production-default-model",
+      "contract": "initialize names the effective agent-default-model provider/model from the same composition admission validates; a disabled or missing default refuses before the claim",
+      "tests": [
+        "packages/hub/src/dsh/contract.test.ts::reads the effective agent-default-model row of the committed sdk profile",
+        "packages/hub/src/dsh/contract.test.ts::takes an overlay replacement, and refuses a profile that carries none",
+        "packages/hub/src/dsh/contract.test.ts::ignores a disabled agent-default-model row",
+        "tests/e2e/carrier-pinned.e2e.ts::resident: a real disconnect is refused before the next claim"
+      ],
+      "acceptedEvidence": "C7 follow-up at aced1e7, integrated at 324d9f3"
+    },
+    {
+      "id": "atomic-partial-aborted-archive",
+      "contract": "a non-empty partial reply and its aborted outcome commit together or not at all; restart never reads the reply as a completed answer",
+      "tests": [
+        "packages/hub/src/foreman-resident.test.ts::writes a non-empty partial reply and its aborted outcome in one atomic pair",
+        "packages/hub/src/foreman-resident.test.ts::recovers an orphaned episode with an unanswered turn as an aborted outcome"
+      ],
+      "acceptedEvidence": "C4/C5 follow-up; integrated at 324d9f3"
+    },
+    {
+      "id": "claim-and-fencing",
+      "contract": "durable same-key claim with opaque token, expiry above every protected busy timeout, fenced final commit, and an action-alarm transaction that verifies the current unexpired claim",
+      "tests": [
+        "packages/node/src/workspace/factory-tools.test.ts::refuses the old owner's action alarm after recovery fenced its claim",
+        "packages/node/src/workspace/alarm-log.test.ts::records an action alarm only under the current unexpired claim of its intent",
+        "packages/node/src/workspace/factory-tools.concurrency.test.ts::waits for a live winner and returns its committed alarm without a marker",
+        "packages/node/src/workspace/factory-tools.concurrency.test.ts::takes over a crashed owner's lapsed claim without replaying the escalation"
+      ],
+      "acceptedEvidence": "Plan 32 PM Acceptance Approve"
+    },
+    {
+      "id": "duplicate-deadline-probes",
+      "contract": "read-only live/settled probe before any writer lock or takeover; busy timeout min(5 s, remaining budget); post-read fresh-time resampling; direct committed-hit fresh-time check; every poll sleep capped by the remaining budget",
+      "tests": [
+        "packages/node/src/workspace/factory-tools.test.ts::probes a live claim read-only while another writer holds the SQLite lock",
+        "packages/node/src/workspace/factory-tools.test.ts::fails a duplicate at its own deadline without fencing or consuming a live claim",
+        "packages/node/src/workspace/factory-tools.test.ts::caps a contended takeover at the remaining deadline without a marker",
+        "packages/node/src/workspace/factory-tools.test.ts::caps a first-read-miss insert at the remaining deadline",
+        "packages/node/src/workspace/factory-tools.test.ts::fails a pending settlement whose probe read crosses the deadline",
+        "packages/node/src/workspace/factory-tools.test.ts::fails a committed redelivery read after the deadline",
+        "packages/node/src/workspace/factory-tools.test.ts::fails a committed redelivery whose action alarm read crosses the deadline",
+        "packages/node/src/workspace/factory-tools.test.ts::caps its last poll at the deadline and fails a settlement observed after it"
+      ],
+      "acceptedEvidence": "Plan 32 PM Acceptance Approve"
+    },
+    {
+      "id": "first-read-miss-deadlines",
+      "contract": "absolute deadline checked before lock entry and again inside the recordIntent transaction after acquisition with rollback",
+      "tests": [
+        "packages/node/src/workspace/factory-tools.test.ts::fails a first-read miss that meets a committed rival under the lock at expiry",
+        "packages/node/src/workspace/factory-tools.test.ts::refuses an expired first-read miss before inserting a claim",
+        "packages/node/src/workspace/factory-tools.test.ts::refuses a first-read miss whose budget is spent before the lock"
+      ],
+      "acceptedEvidence": "Plan 32 PM Acceptance Approve"
+    },
+    {
+      "id": "expired-claim-takeover",
+      "contract": "expired-claim takeover and marker insertion in one transaction; lock-internal deadline rollback leaves no claim change, marker or recovery token; live winner never classified as abandoned",
+      "tests": [
+        "packages/node/src/workspace/factory-tools.test.ts::refuses an expired virtual deadline under the lock without a marker",
+        "packages/node/src/workspace/factory-tools.test.ts::counts a marker written during the takeover as confirmed, not written",
+        "packages/node/src/workspace/factory-tools.test.ts::refuses a live claim from the request path without sleeping, then settles it after expiry"
+      ],
+      "acceptedEvidence": "Plan 32 PM Acceptance Approve"
+    },
+    {
+      "id": "startup-reconciliation",
+      "contract": "registered-factory startup owner-open and reconciliation, bounded per-batch validation/aggregation, exact marker intentId and reasonCode matching, no full pending receipt array",
+      "tests": [
+        "packages/node/src/workspace/factory-tools.test.ts::reconciles a backlog larger than one batch in bounded keyset batches",
+        "packages/node/src/workspace/factory-tools.test.ts::refuses a stored marker whose source does not match the pending intent",
+        "packages/node/src/workspace/factory-tools.test.ts::confirms an existing marker by read without starting a write transaction",
+        "packages/hub/src/serve.test.ts::refuses startup when a stored reconciliation marker names another intent"
+      ],
+      "acceptedEvidence": "Plan 32 PM Acceptance Approve; Task 3 review Approved"
+    },
+    {
+      "id": "controlled-diagnostics",
+      "contract": "public refusal/failure codes carry no paths, filesystem details, raw invalid identity or raw diagnostics in any model-visible result; the operator-only CLI receipt may carry the opener's own cause on a notepad-open failure, and FACTORY_NOTEPAD_OPEN_FAILED is the sole public notepad-open code",
+      "tests": [
+        "packages/hub/src/serve.test.ts::projects resolver refusals over HTTP without paths or filesystem details",
+        "packages/hub/src/serve.test.ts::projects notepad-open failures over HTTP without OS diagnostics",
+        "packages/node/src/cli/factory-tools.test.ts::reports a notepad that cannot be opened as a controlled failure"
+      ],
+      "acceptedEvidence": "Plan 32 PM Acceptance Approve; Task 3 review Approved"
+    },
+    {
+      "id": "operator-identity",
+      "contract": "MSTAR_OPERATOR_ID is Hub-startup only, validated, never forwarded to dsh/MCP/model, and acknowledgement never resolves or blocks sleep",
+      "tests": [
+        "packages/hub/src/serve.test.ts::refuses acknowledgement when the startup operator id is missing or invalid",
+        "packages/node/src/workspace/alarm-log.test.ts::refuses a missing, invalid, or request-body operator identity before any state change",
+        "packages/node/src/workspace/alarm-log.test.ts::records the validated operator id and preserves the first actor and time",
+        "packages/node/src/workspace/factory-tools.test.ts::keeps blocking sleep after the alarms are acknowledged"
+      ],
+      "acceptedEvidence": "Plan 32 PM Acceptance Approve"
+    },
+    {
+      "id": "closed-result-parity",
+      "contract": "MCP and CLI preserve the same logical escalated | duplicate | refused | reconciliation_required | failed envelope and fixed copy",
+      "tests": [
+        "packages/hub/src/factory-mcp/server.test.ts::keeps requestId as the idempotency key and returns the core envelope unchanged",
+        "packages/node/src/cli/factory-tools.test.ts::produces identical logical receipts and state transitions",
+        "packages/node/src/workspace/alarm-log.test.ts::accepts every caller-selectable reason code and derives each message"
+      ],
+      "acceptedEvidence": "Task 2 review Approved; Task 3 review Approved"
+    },
+    {
+      "id": "channel-admission",
+      "contract": "no stdin write or prompt before the dual ready proof; SDK also requires initialize success; post-claim pre-provider failure is one outcome plus one deduplicated alarm on confirmed persistence (alarm: null otherwise), never a retry",
+      "tests": [
+        "packages/hub/src/dsh/runner.test.ts::writes the task input once, after the exact receipt",
+        "packages/hub/src/dsh/sdk-runner.test.ts::opens only after the exact receipt and then prompts",
+        "packages/hub/src/factory-carrier.test.ts::records one deduplicated CARRIER_UNAVAILABLE alarm with the fixed copy",
+        "packages/hub/src/factory-carrier.test.ts::takes the no-alarm copy when persistence is unconfirmed",
+        "packages/hub/src/serve.test.ts::refuses both admissions before the claim when the MCP entrypoint is missing"
+      ],
+      "acceptedEvidence": "Task 3 review Approved; C3/C4 Approved"
+    }
+  ],
+  "limits": [
+    "Pinned dsh execution is local: dsh 0.2.3-alpha.3 with a loopback mock provider and local stdio. No live provider, account, device, cloud, or production deployment was exercised.",
+    "No fresh live snapshot dump: the tracked headless/sdk snapshots were generated from the pinned composition and contract tests judge that generation; a live re-dump is not claimed.",
+    "SDK process grouping was not kernel-measured; only the headless channel has a kernel pgid observation.",
+    "A real Hub shutdown ordering was not exercised; the probe is a process-group kill stand-in.",
+    "The carrier-unavailable copy is scoped to a pre-provider failure; post-provider behavior is an aborted turn with retained evidence.",
+    "The future-roster cost is a synthetic descriptor set, not a prompt-token measurement.",
+    "The pinned barrier's Hub-bound settlement is separate from the recorded listener reject; the passing case does not prove a shared mechanism.",
+    "Task 1–4 L2 reviews and the C1–C7 targeted fix reviews are Approved; Plan 33 plan QC tri returned Request Changes, and its targeted re-review plus PM Acceptance have not completed, so the task-level reviews cited above are not plan acceptance.",
+    "Attempt directories are retained; cleanup remains the disclosed I-000273 low residual.",
+    "No full stage-2 roster, Mindcore, shell, desktop alarm UI, or production-scale behavior is claimed."
+  ]
+}
