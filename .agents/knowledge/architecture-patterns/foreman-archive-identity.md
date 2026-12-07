@@ -1,7 +1,7 @@
 ---
 module: packages/node/src/workspace
 date: 2026-12-05
-last_updated: 2026-12-05
+last_updated: 2026-12-07
 problem_type: architecture_pattern
 category: architecture-patterns
 severity: high
@@ -51,6 +51,8 @@ Callers can be wrong — a correction, a retried write, a future module. Immutab
 7. **Make the claim the transaction that freezes Identity.** `claimWake` opens `BEGIN IMMEDIATE`; when `(factory_id, wake_id)` already exists it rolls back and returns `{ outcome: "duplicate", claim }` with the stored row. Otherwise it inserts `MAX(version) + 1` with `archive_after = MAX(sequence)`, the caller's snapshot, and one instant used for both `created_at` and `claimed_at`, then commits. `duplicate` is a terminal successful result, not an error: it adds no domain error code, and it tells the caller not to start another attempt.
 
 8. **Keep replay a pure read over stored rows, bounded on both ends.** `replayProjection` requires the caller's `throughSequence` and returns one Identity version plus that factory's Archive rows with `archive_after < sequence <= throughSequence` in ascending order; an unknown version returns `NOT_FOUND`. The lower bound is the claim's own mark; the upper bound belongs to the caller — an episode passes the `sequence` of the opening `event` row it appended when it claimed the wake. Nothing on the read path writes, so the projection is identical before and after reopening the store, and a row appended later cannot enter a replay that was already bounded.
+
+Wake claims freeze replay identity. Durable action claims use a different lifecycle for effect fencing, duplicate deadlines, and recovery; see [factory-action-claim-and-fenced-effect.md](factory-action-claim-and-fenced-effect.md).
 
 ## Why This Matters
 
@@ -156,3 +158,4 @@ const projection = replayProjection(db, {
 | --- | --- | --- | --- | --- |
 | 2026-12-05T03:54:27Z | writing-specialist | opencode-go/deepseek-v4.1-flash | iter-6 / 18-foreman-archive-identity | initial capture of the append-only trigger set, the same-key insert guard and the claim-time Identity freeze (observed attribution time; the exact edit time was not observed) |
 | 2026-12-05T06:05:00Z | writing-specialist | opencode-go/deepseek-v4.1-flash | iter-6 / 19-foreman-headless-episode | replay is now bounded on both ends: `throughSequence` is required and returns only `archive_after < sequence <= throughSequence` (observed attribution time; the exact edit time was not observed) |
+| 2026-12-06T20:49:10Z | project-manager | stepfun-cn/step-5 | iter-8 / 32-factory-tools-core-and-context | distinguish wake claims from durable action claims and cross-link the action-claim pattern |

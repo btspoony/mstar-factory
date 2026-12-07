@@ -1,4 +1,7 @@
-import type { Factory, FactoryId, FactoryRunState } from "../domain/index.ts";
+import { realpathSync, statSync } from "node:fs";
+import { isAbsolute, join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { err, ok, type Factory, type FactoryId, type FactoryRunState, type Result } from "../domain/index.ts";
 import type { LeaseDb } from "./lease.ts";
 
 /** Shared by the table's own DDL and the pre-`seq` upgrade, so the two shapes cannot drift. */
@@ -83,4 +86,51 @@ export function writeFactory(db: LeaseDb, factory: Factory): void {
          run_state = excluded.run_state`,
     )
     .run(factory.id, factory.name, factory.charterPath, factory.runState);
+}
+
+// shortcut: mirrors the lease DB filename because this plan must not edit `lease.ts`; move the
+// constant there when that constraint lifts.
+const HUB_STATE_DB = "hub-state.sqlite";
+
+/**
+ * Read-only registry membership for an adapter with no Hub DB write authority (the CLI). A missing
+ * database, table or row proves no registration; any other read failure is reported as an
+ * unavailable registry, because "not registered" would send the operator to create a duplicate.
+ */
+export function isRegisteredFactory(stateDir: string, factoryId: string): Result<boolean> {
+  if (typeof stateDir !== "string" || stateDir === "" || !isAbsolute(stateDir)) {
+    return err("FACTORY_ROOT_UNSAFE", "The Hub state directory must be an absolute path");
+  }
+  let canonical: string;
+  try {
+    canonical = realpathSync(stateDir);
+  } catch {
+    return err("FACTORY_ROOT_UNSAFE", "The Hub state directory does not resolve");
+  }
+  // Only a genuinely absent database proves no registration; any other filesystem error (a regular
+  // file where the state dir should be, a permission failure) is an unreadable registry, not absence.
+  try {
+    statSync(join(canonical, HUB_STATE_DB));
+  } catch (cause) {
+    if ((cause as NodeJS.ErrnoException).code === "ENOENT") return ok(false);
+    return err("FACTORY_REGISTRY_UNAVAILABLE", "The Hub registry could not be read");
+  }
+  let db: DatabaseSync;
+  try {
+    db = new DatabaseSync(join(canonical, HUB_STATE_DB), { readOnly: true, timeout: 5_000 });
+  } catch {
+    return err("FACTORY_REGISTRY_UNAVAILABLE", "The Hub registry could not be opened");
+  }
+  try {
+    // No registry table: nothing was ever registered in this database.
+    const table = db
+      .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'factories'")
+      .get();
+    if (table === undefined) return ok(false);
+    return ok(db.prepare("SELECT 1 FROM factories WHERE factory_id = ?").get(factoryId) !== undefined);
+  } catch {
+    return err("FACTORY_REGISTRY_UNAVAILABLE", "The Hub registry could not be read");
+  } finally {
+    db.close();
+  }
 }

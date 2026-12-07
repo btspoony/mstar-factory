@@ -1,10 +1,10 @@
-import { mkdtemp, readdir, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, it } from "vitest";
 import { factoryId, type Factory } from "../domain/index.js";
-import { readFactories, writeFactory } from "./factory-registry.js";
+import { isRegisteredFactory, readFactories, writeFactory } from "./factory-registry.js";
 import { openLeaseDb, type LeaseDb } from "./lease.js";
 
 const dirs: string[] = [];
@@ -180,5 +180,53 @@ describe("factory registry", () => {
       { id: "factory-2", name: "Cell Two", charterPath: null, runState: "running" },
       { id: "factory-3", name: "Cell Three", charterPath: null, runState: "running" },
     ]);
+  });
+});
+
+describe("registry membership", () => {
+  it("reads a missing database, table or row as unregistered", async () => {
+    const dir = await newStateDir();
+    expect(isRegisteredFactory(dir, "factory-1")).toEqual({ ok: true, value: false });
+
+    const unshaped = new DatabaseSync(join(dir, "hub-state.sqlite"));
+    unshaped.exec("CREATE TABLE other (x TEXT)");
+    unshaped.close();
+
+    const db = open(dir);
+    expect(isRegisteredFactory(dir, "factory-1")).toEqual({ ok: true, value: false });
+    writeFactory(db, factory());
+    db.close();
+
+    expect(isRegisteredFactory(dir, "factory-1")).toEqual({ ok: true, value: true });
+    expect(isRegisteredFactory(dir, "factory-2")).toEqual({ ok: true, value: false });
+  });
+
+  it("reports a registry that cannot be opened or read as unavailable", async () => {
+    const unopenable = await newStateDir();
+    await mkdir(join(unopenable, "hub-state.sqlite"));
+    const unopened = isRegisteredFactory(unopenable, "factory-1");
+    expect(unopened.ok).toBe(false);
+    if (!unopened.ok) expect(unopened.error.code).toBe("FACTORY_REGISTRY_UNAVAILABLE");
+
+    // A regular file as the state directory resolves, but probing its database fails with ENOTDIR:
+    // an access error, never proof that nothing is registered.
+    const notADirectory = await newStateDir();
+    const stateFile = join(notADirectory, "state-file");
+    await writeFile(stateFile, "");
+    const misdirected = isRegisteredFactory(stateFile, "factory-1");
+    expect(misdirected.ok).toBe(false);
+    if (!misdirected.ok) {
+      expect(misdirected.error.code).toBe("FACTORY_REGISTRY_UNAVAILABLE");
+      expect(misdirected.error.message).toBe("The Hub registry could not be read");
+    }
+
+    // A table whose columns drifted from the registry schema fails the membership query.
+    const unreadable = await newStateDir();
+    const drifted = new DatabaseSync(join(unreadable, "hub-state.sqlite"));
+    drifted.exec("CREATE TABLE factories (junk TEXT)");
+    drifted.close();
+    const unread = isRegisteredFactory(unreadable, "factory-1");
+    expect(unread.ok).toBe(false);
+    if (!unread.ok) expect(unread.error.code).toBe("FACTORY_REGISTRY_UNAVAILABLE");
   });
 });

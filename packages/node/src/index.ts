@@ -33,11 +33,15 @@ export {
 export {
   escalateToHuman,
   escalationInput,
+  failedEscalation,
   reconcilePendingEscalations,
+  refusedEscalation,
   ESCALATE_OPERATION,
   type EscalationInput,
   type EscalationResult,
   type EscalationStatus,
+  type ReconciliationSummary,
+  type SettlementMode,
 } from "./workspace/factory-tools.ts";
 export * from "./workspace/factory-runtime-context.ts";
 export * from "./workspace/factory-notepad.ts";

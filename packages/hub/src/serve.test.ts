@@ -15,6 +15,7 @@ import {
 import { createServer, type Server } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   ALARM_MESSAGES,
@@ -22,12 +23,14 @@ import {
   cellId,
   escalateToHuman,
   factoryId,
+  listAlarms,
   listPendingIntents,
   MAX_ALARM_READ_LIMIT,
   ok,
   openFactoryNotepad,
   openLeaseDb,
   recordAlarm,
+  recordIntent,
   resolveFactoryRuntimeContext,
   type FactoryId,
   type FactoryNotepadOwner,
@@ -1836,6 +1839,59 @@ describe("hub episode wiring", () => {
     }
   }, 30_000);
 
+  it("reads and acknowledges an alarm a registered-factory CLI wrote", async () => {
+    const handedOver = await managedRuntime();
+    const state = stateDir();
+    vi.spyOn(console, "log").mockImplementation(() => undefined);
+    const hub = await startListener(
+      { dir: state },
+      0,
+      trackingSeams({ runtime: handedOver, createSignin: () => stubSignin(), operatorId: "operator-a" }),
+    );
+    try {
+      const created = await callHub(hub, "POST", "/factories", { name: "cli factory" });
+      expect(created.status).toBe(201);
+      const id = created.body["id"] as string;
+      // The CLI refuses a registered id whose root is not on disk, so the root exists before it runs.
+      const prepared = resolveFactoryRuntimeContext({ stateDir: state, factoryId: id });
+      expect(prepared.ok).toBe(true);
+
+      // The operator CLI selects a registry id and expresses an opaque request id as a quoted value.
+      const cli = fileURLToPath(new URL("../../node/src/cli/factory-tools.ts", import.meta.url));
+      const run = spawnSync(
+        process.execPath,
+        [
+          cli,
+          "--state-dir",
+          state,
+          "--factory-id",
+          id,
+          "--request-id",
+          "--review-42",
+          "--reason-code",
+          "REVIEW_REQUIRED",
+        ],
+        { encoding: "utf8" },
+      );
+      expect(run.status).toBe(0);
+      const receipt = JSON.parse(run.stdout) as Record<string, unknown>;
+      expect(receipt).toMatchObject({ status: "escalated", requestId: "--review-42", factoryId: id });
+
+      const read = await callHub(hub, "GET", `/factories/${id}/alarms`);
+      expect(read.status).toBe(200);
+      const alarms = read.body["alarms"] as readonly Record<string, unknown>[];
+      expect(alarms).toHaveLength(1);
+      expect(alarms[0]).toMatchObject({ reasonCode: "REVIEW_REQUIRED", state: "open" });
+      const alarmId = String(alarms[0]?.["alarmId"]);
+
+      const ack = await callHub(hub, "POST", `/factories/${id}/alarms/${alarmId}/acknowledge`, {});
+      expect(ack.status).toBe(200);
+      expect(ack.body["alarm"]).toMatchObject({ state: "acknowledged", acknowledgedBy: "operator-a" });
+    } finally {
+      await stop(hub.server, hub.db);
+    }
+  }, 30_000);
+
   it("serves a successful escalation to the operator read and acknowledgement routes", async () => {
     const handedOver = await managedRuntime();
     const state = stateDir();
@@ -1919,6 +1975,8 @@ describe("hub episode wiring", () => {
     );
     const crashed = escalateToHuman(crashedOwner, { requestId: "restart-1", reasonCode: "ACTION_REQUIRED" });
     crashedOwner.db.connection.exec("DROP TRIGGER block_commit");
+    // Injected expiry: startup reconciliation must not wait a real crashed-owner lease.
+    crashedOwner.db.connection.exec("UPDATE factory_intent_log SET claim_expires_at = 0");
     crashedOwner.close();
     expect(crashed.status).toBe("reconciliation_required");
 
@@ -1928,25 +1986,27 @@ describe("hub episode wiring", () => {
       trackingSeams({ runtime: handedOver, createSignin: () => stubSignin(), operatorId: "operator-a" }),
     );
     try {
-      // The first production owner open after restart reconciles before this factory is admitted.
-      const read = await callHub(hub, "GET", `/factories/${id}/alarms`);
-      expect(read.status).toBe(200);
-      const alarms = read.body["alarms"] as readonly Record<string, unknown>[];
-      expect(alarms).toHaveLength(2);
-      const action = alarms.find((alarm) => alarm["code"] === "HUMAN_ACTION_REQUIRED");
-      const pending = alarms.find((alarm) => alarm["code"] === "PENDING_TOOL_CALL");
-      expect(action?.["alarmId"]).toBe(crashed.alarm?.alarmId);
-      expect(action?.["reasonCode"]).toBe("ACTION_REQUIRED");
+      // Startup reconciliation ran before the listener reported ready: the durable marker is
+      // already there, before this factory's first HTTP request.
+      const live = openFactoryNotepad(context.value);
+      const startupAlarms = listAlarms(live.db, id).alarms;
+      expect(startupAlarms).toHaveLength(2);
+      const action = startupAlarms.find((alarm) => alarm.code === "HUMAN_ACTION_REQUIRED");
+      const pending = startupAlarms.find((alarm) => alarm.code === "PENDING_TOOL_CALL");
+      expect(action?.alarmId).toBe(crashed.alarm?.alarmId);
+      expect(action?.reasonCode).toBe("ACTION_REQUIRED");
       expect(pending).toMatchObject({
         reasonCode: "RECONCILIATION_REQUIRED",
         intentId: crashed.intentId,
         occurrenceId: crashed.intentId,
         state: "open",
       });
-
       // The production composition holds this owner: the intent is still pending, never replayed.
-      const live = openFactoryNotepad(context.value);
       expect(listPendingIntents(live.db).map((intent) => intent.intentId)).toEqual([crashed.intentId]);
+
+      const read = await callHub(hub, "GET", `/factories/${id}/alarms`);
+      expect(read.status).toBe(200);
+      expect(read.body["alarms"]).toHaveLength(2);
 
       const ack = await callHub(
         hub,
@@ -1970,7 +2030,68 @@ describe("hub episode wiring", () => {
     }
   }, 30_000);
 
-  it("refuses the factory surface when restart reconciliation cannot read the notepad", async () => {
+  it("refuses a request-path reconciliation while a claim is live, then settles it after expiry", async () => {
+    const handedOver = await managedRuntime();
+    const state = stateDir();
+    vi.spyOn(console, "log").mockImplementation(() => undefined);
+    const hub = await startListener(
+      { dir: state },
+      0,
+      trackingSeams({ runtime: handedOver, createSignin: () => stubSignin(), operatorId: "operator-a" }),
+    );
+    let notepad: FactoryNotepadOwner | undefined;
+    try {
+      const created = await callHub(hub, "POST", "/factories", { name: "live claim factory" });
+      expect(created.status).toBe(201);
+      const id = factoryId(created.body["id"] as string);
+      const context = resolveFactoryRuntimeContext({ stateDir: state, factoryId: id });
+      if (!context.ok) throw new Error(context.error.message);
+
+      // Added at runtime, so this factory's first request is what finds the live claim.
+      notepad = openFactoryNotepad(context.value);
+      const recorded = recordIntent(notepad.db, {
+        cellId: null,
+        intentType: "tool_call",
+        resourceRef: "escalate_to_human:ACTION_REQUIRED",
+        idempotencyKey: "escalate_to_human:restart-live",
+      });
+      if (!recorded.ok || recorded.value.outcome !== "recorded") {
+        throw new Error("the live-claim intent was not recorded");
+      }
+      const intentId = recorded.value.intent.intentId;
+
+      // A live claim is reported at once: no request may stall the Hub for the claim TTL.
+      const started = Date.now();
+      const refused = await callHub(hub, "GET", `/factories/${id}/alarms`);
+      expect(Date.now() - started).toBeLessThan(5_000);
+      expect(refused.status).toBe(500);
+      expect((refused.body["error"] as Record<string, unknown>)["code"]).toBe(
+        "FACTORY_NOTEPAD_OPEN_FAILED",
+      );
+
+      // The refusal is not cached: once the claim lapses, the next request writes its marker.
+      // The refused request closed its owner, so this process reopens the same factory's notepad.
+      notepad = openFactoryNotepad(context.value);
+      notepad.db.connection.exec("UPDATE factory_intent_log SET claim_expires_at = 0");
+      const read = await callHub(hub, "GET", `/factories/${id}/alarms`);
+      expect(read.status).toBe(200);
+      const listed = read.body["alarms"] as readonly Record<string, unknown>[];
+      expect(listed).toHaveLength(1);
+      expect(listed[0]).toMatchObject({
+        code: "PENDING_TOOL_CALL",
+        reasonCode: "RECONCILIATION_REQUIRED",
+        intentId,
+        state: "open",
+      });
+      // Marker only: the escalation is still pending and was never replayed.
+      expect(listPendingIntents(notepad.db).map((intent) => intent.intentId)).toEqual([intentId]);
+    } finally {
+      notepad?.close();
+      await stop(hub.server, hub.db);
+    }
+  }, 30_000);
+
+  it("refuses startup when restart reconciliation cannot read the notepad", async () => {
     const handedOver = await managedRuntime();
     const state = stateDir();
     vi.spyOn(console, "log").mockImplementation(() => undefined);
@@ -1999,26 +2120,21 @@ describe("hub episode wiring", () => {
     broken.db.connection.exec("CREATE TABLE factory_intent_log (junk TEXT)");
     broken.close();
 
-    const hub = await startListener(
-      { dir: state },
-      0,
-      trackingSeams({ runtime: handedOver, createSignin: () => stubSignin(), operatorId: "operator-a" }),
+    const before = readToken(state);
+    await expect(
+      startListener(
+        { dir: state },
+        0,
+        trackingSeams({ runtime: handedOver, createSignin: () => stubSignin(), operatorId: "operator-a" }),
+      ),
+    ).rejects.toThrow(
+      /HUB_FACTORY_PREPARE_FAILED: FACTORY_NOTEPAD_OPEN_FAILED: .*: The factory notepad could not be opened/,
     );
-    try {
-      const read = await callHub(hub, "GET", `/factories/${id}/alarms`);
-      expect(read.status).toBe(500);
-      const error = read.body["error"] as Record<string, unknown>;
-      expect(error["code"]).toBe("FACTORY_NOTEPAD_UNAVAILABLE");
-      // The refusal carries the core's own cause, not one opaque message for every failure.
-      expect(error["message"]).toBe(
-        "The factory notepad could not be reconciled: The pending factory intents could not be read",
-      );
-    } finally {
-      await stop(hub.server, hub.db);
-    }
+    // The refused start never bound a listener and left the previous token untouched.
+    expect(readToken(state)).toBe(before);
   }, 30_000);
 
-  it("refuses the factory surface when the restart marker cannot be written", async () => {
+  it("refuses startup when the restart marker cannot be written", async () => {
     const handedOver = await managedRuntime();
     const state = stateDir();
     vi.spyOn(console, "log").mockImplementation(() => undefined);
@@ -2046,6 +2162,7 @@ describe("hub episode wiring", () => {
     );
     const crashed = escalateToHuman(unmarked, { requestId: "unmarked-1", reasonCode: "ACTION_REQUIRED" });
     unmarked.db.connection.exec("DROP TRIGGER block_commit");
+    unmarked.db.connection.exec("UPDATE factory_intent_log SET claim_expires_at = 0");
     expect(crashed.status).toBe("reconciliation_required");
     // Every later alarm insert fails: the pending escalation has no durable marker at owner open.
     unmarked.db.connection.exec(
@@ -2053,23 +2170,163 @@ describe("hub episode wiring", () => {
     );
     unmarked.close();
 
-    const hub = await startListener(
+    const before = readToken(state);
+    await expect(
+      startListener(
+        { dir: state },
+        0,
+        trackingSeams({ runtime: handedOver, createSignin: () => stubSignin(), operatorId: "operator-a" }),
+      ),
+    ).rejects.toThrow(
+      /HUB_FACTORY_PREPARE_FAILED: FACTORY_NOTEPAD_OPEN_FAILED: .*: The factory notepad could not be reconciled: A pending escalation could not be given a durable reconciliation marker/,
+    );
+    // The unmarked escalation keeps admission closed: no listener, no published token.
+    expect(readToken(state)).toBe(before);
+  }, 30_000);
+
+  it("refuses startup when a stored reconciliation marker names another intent", async () => {
+    const handedOver = await managedRuntime();
+    const state = stateDir();
+    vi.spyOn(console, "log").mockImplementation(() => undefined);
+
+    const first = await startListener(
       { dir: state },
       0,
       trackingSeams({ runtime: handedOver, createSignin: () => stubSignin(), operatorId: "operator-a" }),
     );
+    let id: FactoryId | undefined;
     try {
-      const refused = await callHub(hub, "GET", `/factories/${id}/alarms`);
-      expect(refused.status).toBe(500);
-      const error = refused.body["error"] as Record<string, unknown>;
-      expect(error["code"]).toBe("FACTORY_NOTEPAD_UNAVAILABLE");
-      // A blocked marker write reads differently from an unreadable intent log.
+      const created = await callHub(first, "POST", "/factories", { name: "mismatched marker factory" });
+      expect(created.status).toBe(201);
+      id = factoryId(created.body["id"] as string);
+    } finally {
+      await stop(first.server, first.db);
+    }
+    if (id === undefined) throw new Error("the factory was not created");
+
+    const context = resolveFactoryRuntimeContext({ stateDir: state, factoryId: id });
+    if (!context.ok) throw new Error(context.error.message);
+    const crashedOwner = openFactoryNotepad(context.value);
+    crashedOwner.db.connection.exec(
+      "CREATE TRIGGER block_commit BEFORE UPDATE ON factory_intent_log BEGIN SELECT RAISE(ABORT, 'commit blocked'); END",
+    );
+    const crashed = escalateToHuman(crashedOwner, { requestId: "mismatch-1", reasonCode: "ACTION_REQUIRED" });
+    crashedOwner.db.connection.exec("DROP TRIGGER block_commit");
+    crashedOwner.db.connection.exec("UPDATE factory_intent_log SET claim_expires_at = 0");
+    if (crashed.intentId === null) throw new Error("the pending escalation has no intent id");
+    // The marker key matches the pending intent, but its stored source names another intent.
+    crashedOwner.db.connection
+      .prepare(
+        `INSERT INTO factory_alarm_log
+           (alarm_id, factory_id, alarm_type, code, occurrence_id, intent_id, reason_code, state,
+            created_at, acknowledged_at, acknowledged_by)
+         VALUES (?, ?, 'ESCALATE_ALARM', 'PENDING_TOOL_CALL', ?, 'foreign-intent',
+                 'RECONCILIATION_REQUIRED', 'open', ?, NULL, NULL)`,
+      )
+      .run("alarm-mismatch", id, crashed.intentId, new Date().toISOString());
+    crashedOwner.close();
+
+    const before = readToken(state);
+    await expect(
+      startListener(
+        { dir: state },
+        0,
+        trackingSeams({ runtime: handedOver, createSignin: () => stubSignin(), operatorId: "operator-a" }),
+      ),
+    ).rejects.toThrow(/HUB_FACTORY_PREPARE_FAILED: FACTORY_NOTEPAD_OPEN_FAILED/);
+    // A mismatched marker keeps admission closed and leaves the previous bearer untouched.
+    expect(readToken(state)).toBe(before);
+  }, 30_000);
+
+  it("closes the startup handle when registry hydration throws", async () => {
+    const handedOver = await managedRuntime();
+    const state = stateDir();
+    vi.spyOn(console, "log").mockImplementation(() => undefined);
+
+    const before = readToken(state);
+    await expect(
+      startListener(
+        { dir: state },
+        0,
+        trackingSeams({
+          runtime: handedOver,
+          createSignin: () => stubSignin(),
+          operatorId: "operator-a",
+          openDb: (dir) => {
+            const db = openLeaseDb(dir);
+            // A registry read that throws, rather than returning an empty list, must still refuse.
+            db.connection.exec("DROP TABLE factories; CREATE TABLE factories (junk TEXT)");
+            return db;
+          },
+        }),
+      ),
+    ).rejects.toThrow(/HUB_FACTORY_PREPARE_FAILED: FACTORY_NOTEPAD_OPEN_FAILED/);
+    expect(readToken(state)).toBe(before);
+    // The same cleanup path closes the lease handle the failed start opened.
+    expect(opened.at(-1)?.connection.isOpen).toBe(false);
+  }, 30_000);
+
+  it("projects resolver refusals over HTTP without paths or filesystem details", async () => {
+    const handedOver = await managedRuntime();
+    const state = stateDir();
+    vi.spyOn(console, "log").mockImplementation(() => undefined);
+    const hub = await startListener(
+      { dir: state },
+      0,
+      trackingSeams({ runtime: handedOver, createSignin: () => stubSignin() }),
+    );
+    try {
+      const created = await callHub(hub, "POST", "/factories", { name: "unsafe factory" });
+      expect(created.status).toBe(201);
+      const id = factoryId(created.body["id"] as string);
+      // A runtime-added factory is prepared on first use; a symlinked root is a controlled refusal.
+      mkdirSync(join(state, "factories"), { recursive: true, mode: 0o700 });
+      mkdirSync(join(state, "outside"), { mode: 0o700 });
+      symlinkSync(join(state, "outside"), join(state, "factories", id));
+
+      const read = await callHub(hub, "GET", `/factories/${id}/alarms`);
+      expect(read.status).toBe(400);
+      const error = read.body["error"] as Record<string, unknown>;
+      expect(error["code"]).toBe("FACTORY_ROOT_UNSAFE");
       expect(error["message"]).toBe(
-        "The factory notepad could not be reconciled: A pending escalation could not be given a durable reconciliation marker",
+        "The factory directory must be a real directory, not a symlink or file",
       );
-      // The refused owner is never cached: a retry repeats the controlled refusal.
-      const again = await callHub(hub, "GET", `/factories/${id}/alarms`);
-      expect(again.status).toBe(500);
+      expect(error["details"]).toEqual({});
+      const wire = JSON.stringify(read.body);
+      expect(wire).not.toContain(state);
+      expect(wire).not.toContain("factories");
+    } finally {
+      await stop(hub.server, hub.db);
+    }
+  }, 30_000);
+
+  it("projects notepad-open failures over HTTP without OS diagnostics", async () => {
+    const handedOver = await managedRuntime();
+    const state = stateDir();
+    vi.spyOn(console, "log").mockImplementation(() => undefined);
+    const hub = await startListener(
+      { dir: state },
+      0,
+      trackingSeams({ runtime: handedOver, createSignin: () => stubSignin() }),
+    );
+    try {
+      const created = await callHub(hub, "POST", "/factories", { name: "broken notepad factory" });
+      expect(created.status).toBe(201);
+      const id = factoryId(created.body["id"] as string);
+      const context = resolveFactoryRuntimeContext({ stateDir: state, factoryId: id });
+      if (!context.ok) throw new Error(context.error.message);
+      // A directory at the notepad path makes the owner open fail; SQLite's own error names paths.
+      mkdirSync(join(context.value.factoryDir, "notepad.sqlite"));
+
+      const read = await callHub(hub, "GET", `/factories/${id}/alarms`);
+      expect(read.status).toBe(500);
+      const error = read.body["error"] as Record<string, unknown>;
+      expect(error["code"]).toBe("FACTORY_NOTEPAD_OPEN_FAILED");
+      expect(error["message"]).toBe("The factory notepad could not be opened");
+      expect(error["details"]).toEqual({});
+      const wire = JSON.stringify(read.body);
+      expect(wire).not.toContain(state);
+      expect(wire).not.toContain(context.value.factoryDir);
     } finally {
       await stop(hub.server, hub.db);
     }
@@ -2222,37 +2479,47 @@ describe("factory teardown order", () => {
       headlessArgs: ["--pid-file", pidFile],
     });
 
-    const wake = episodes.wake({ factoryId: factory, cellId: cellId("cell-1"), event: "cell.ready" });
-    await vi.waitFor(() => expect(existsSync(pidFile)).toBe(true), { timeout: 10_000 });
-    const pid = Number(readFileSync(pidFile, "utf8").trim());
-    expect(Number.isInteger(pid) && pid > 0).toBe(true);
-    // The child is genuinely running when the teardown starts, so the close-time check is meaningful.
-    expect(() => process.kill(pid, 0)).not.toThrow();
+    let wake: Promise<unknown> | undefined;
+    try {
+      wake = episodes.wake({ factoryId: factory, cellId: cellId("cell-1"), event: "cell.ready" });
+      await vi.waitFor(() => expect(existsSync(pidFile)).toBe(true), { timeout: 10_000 });
+      const pid = Number(readFileSync(pidFile, "utf8").trim());
+      expect(Number.isInteger(pid) && pid > 0).toBe(true);
+      // The child is genuinely running when the teardown starts, so the close-time check is meaningful.
+      expect(() => process.kill(pid, 0)).not.toThrow();
 
-    let aliveAtOwnerClose: boolean | undefined;
-    await stopFactoryEpisodes(
-      episodes,
-      [
-        {
-          close: () => {
-            // The fixed production order is children first: a live pid here would be the defect.
-            try {
-              process.kill(pid, 0);
-              aliveAtOwnerClose = true;
-            } catch {
-              aliveAtOwnerClose = false;
-            }
-            notepad.close();
+      let aliveAtOwnerClose: boolean | undefined;
+      await stopFactoryEpisodes(
+        episodes,
+        [
+          {
+            close: () => {
+              // The fixed production order is children first: a live pid here would be the defect.
+              try {
+                process.kill(pid, 0);
+                aliveAtOwnerClose = true;
+              } catch {
+                aliveAtOwnerClose = false;
+              }
+              notepad.close();
+            },
           },
-        },
-      ],
-      { close: () => home.close() },
-    );
-    await wake.catch(() => undefined);
+        ],
+        { close: () => home.close() },
+      );
+      await wake.catch(() => undefined);
 
-    expect(aliveAtOwnerClose).toBe(false);
-    expect(notepad.closed).toBe(true);
-    expect(existsSync(join(context.value.factoryDir, "notepad.sqlite"))).toBe(true);
+      expect(aliveAtOwnerClose).toBe(false);
+      expect(notepad.closed).toBe(true);
+      expect(existsSync(join(context.value.factoryDir, "notepad.sqlite"))).toBe(true);
+    } finally {
+      // A readiness timeout or failed assertion precedes the teardown call: stop the child first,
+      // then settle the wake and release the owner and home (each close is idempotent).
+      await episodes.stop().catch(() => undefined);
+      await wake?.catch(() => undefined);
+      if (!notepad.closed) notepad.close();
+      home.close();
+    }
   }, 20_000);
 });
 

@@ -12,6 +12,7 @@ import {
   markIntentRolledBack,
   openFactoryNotepadDb,
   recordIntent,
+  withBusyTimeout,
   type FactoryNotepadDb,
   type IntentType,
 } from "./intent-log.js";
@@ -98,9 +99,9 @@ describe("recordIntent", () => {
     const db = open(await newFactoryDir());
     const first = recordIntent(db, intent());
     expect(first.ok).toBe(true);
-    if (!first.ok) return;
+    if (!first.ok || first.value.outcome !== "recorded") return;
 
-    const committed = markIntentCommitted(db, first.value.intent.intentId);
+    const committed = markIntentCommitted(db, first.value.intent.intentId, first.value.claimToken);
     expect(committed.ok).toBe(true);
 
     const duplicate = recordIntent(db, intent());
@@ -199,31 +200,40 @@ describe("pending lifecycle", () => {
     const toRollBack = recordIntent(db, intent({ idempotencyKey: "rollback" }));
     expect(toCommit.ok).toBe(true);
     expect(toRollBack.ok).toBe(true);
-    if (!toCommit.ok || !toRollBack.ok) return;
+    if (
+      !toCommit.ok ||
+      !toRollBack.ok ||
+      toCommit.value.outcome !== "recorded" ||
+      toRollBack.value.outcome !== "recorded"
+    ) {
+      return;
+    }
+    const commitToken = toCommit.value.claimToken;
+    const rollbackToken = toRollBack.value.claimToken;
 
-    const committed = markIntentCommitted(db, toCommit.value.intent.intentId);
+    const committed = markIntentCommitted(db, toCommit.value.intent.intentId, commitToken);
     expect(committed.ok).toBe(true);
     if (!committed.ok) return;
     expect(committed.value.state).toBe("committed");
 
-    const committedAgain = markIntentCommitted(db, toCommit.value.intent.intentId);
+    const committedAgain = markIntentCommitted(db, toCommit.value.intent.intentId, commitToken);
     expect(committedAgain.ok).toBe(true);
     if (!committedAgain.ok) return;
     expect(committedAgain.value).toEqual(committed.value);
 
-    const reversed = markIntentRolledBack(db, toCommit.value.intent.intentId);
+    const reversed = markIntentRolledBack(db, toCommit.value.intent.intentId, commitToken);
     expect(reversed.ok).toBe(false);
     if (reversed.ok) return;
     expect(reversed.error.code).toBe("INVALID_TRANSITION");
 
-    const rolledBack = markIntentRolledBack(db, toRollBack.value.intent.intentId);
+    const rolledBack = markIntentRolledBack(db, toRollBack.value.intent.intentId, rollbackToken);
     expect(rolledBack.ok).toBe(true);
     if (!rolledBack.ok) return;
     expect(rolledBack.value.state).toBe("rolled_back");
-    expect(markIntentRolledBack(db, toRollBack.value.intent.intentId).ok).toBe(true);
-    expect(markIntentCommitted(db, toRollBack.value.intent.intentId).ok).toBe(false);
+    expect(markIntentRolledBack(db, toRollBack.value.intent.intentId, rollbackToken).ok).toBe(true);
+    expect(markIntentCommitted(db, toRollBack.value.intent.intentId, rollbackToken).ok).toBe(false);
 
-    const unknown = markIntentCommitted(db, "missing-intent");
+    const unknown = markIntentCommitted(db, "missing-intent", "missing-claim");
     expect(unknown.ok).toBe(false);
     if (unknown.ok) return;
     expect(unknown.error.code).toBe("NOT_FOUND");
@@ -290,6 +300,25 @@ describe("openFactoryNotepadDb setup failure", () => {
   });
 });
 
+describe("writer lock budget", () => {
+  it("never raises SQLite's per-write timeout above the configured 5 s", async () => {
+    const db = open(await newFactoryDir());
+    const read = (): unknown => {
+      const row = db.connection.prepare("PRAGMA busy_timeout").get() as unknown as {
+        readonly timeout: number;
+      };
+      return row.timeout;
+    };
+
+    // Startup recovery passes its ~30.5 s window; one write may still wait only the 5 s bound.
+    expect(withBusyTimeout(db, 30_500, read)).toBe(5_000);
+    expect(read()).toBe(5_000);
+    // A tighter remaining budget is honored, and the configured value is restored afterwards.
+    expect(withBusyTimeout(db, 120, read)).toBe(120);
+    expect(read()).toBe(5_000);
+  });
+});
+
 describe("sleep gate over persisted intents", () => {
   it("blocks sleep on a replayed pending intent and permits it once finalized", async () => {
     const dir = await newFactoryDir();
@@ -313,7 +342,11 @@ describe("sleep gate over persisted intents", () => {
       pendingIntentIds: [recorded.value.intent.intentId],
     });
 
-    const finalized = markIntentCommitted(reopened, recorded.value.intent.intentId);
+    const finalized = markIntentCommitted(
+      reopened,
+      recorded.value.intent.intentId,
+      recorded.value.outcome === "recorded" ? recorded.value.claimToken : "",
+    );
     expect(finalized.ok).toBe(true);
 
     const permitted = requestSleep(created.value, [], listPendingIntents(reopened));

@@ -6,19 +6,23 @@ import {
   readFileSync,
   realpathSync,
   rmSync,
-  statSync,
   symlinkSync,
+  writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { afterEach, describe, expect, it } from "vitest";
+import { factoryId } from "../domain/index.js";
 import { listAlarms, type AlarmProjection } from "../workspace/alarm-log.js";
 import { openFactoryNotepad, type FactoryNotepadOwner } from "../workspace/factory-notepad.js";
+import { readFactories, writeFactory } from "../workspace/factory-registry.js";
 import { resolveFactoryRuntimeContext } from "../workspace/factory-runtime-context.js";
 import { escalateToHuman, type EscalationResult } from "../workspace/factory-tools.js";
 import { listPendingIntents } from "../workspace/intent-log.js";
+import { openLeaseDb } from "../workspace/lease.js";
 import { cli } from "./factory-tools.js";
 
 const execFileAsync = promisify(execFile);
@@ -33,8 +37,9 @@ function newStateDir(): string {
   return dir;
 }
 
-/** Creates the factory root the CLI now requires: it refuses an id whose root is not on disk. */
+/** A factory the CLI admits: the registry entry it reads and the root on disk it requires. */
 function seedFactory(stateDir: string, factoryId = "factory-1"): void {
+  registerFactory(stateDir, factoryId);
   const resolved = resolveFactoryRuntimeContext({ stateDir, factoryId });
   if (!resolved.ok) throw new Error(resolved.error.message);
 }
@@ -45,6 +50,16 @@ function openOwner(stateDir: string, factoryId = "factory-1"): FactoryNotepadOwn
   const owner = openFactoryNotepad(resolved.value);
   owners.push(owner);
   return owner;
+}
+
+/** The Hub's durable registry entry; the CLI only reads this file. */
+function registerFactory(stateDir: string, id = "factory-1"): void {
+  const db = openLeaseDb(stateDir);
+  try {
+    writeFactory(db, { id: factoryId(id), name: "Cell One", charterPath: null, runState: "running" });
+  } finally {
+    db.close();
+  }
 }
 
 function argvFor(stateDir: string, requestId: string, reasonCode: string): string[] {
@@ -162,20 +177,29 @@ describe("factory-tools cli", () => {
     expect(existsSync(join(stateDir, "factories"))).toBe(false);
   });
 
-  it("applies the core input rule before creating any factory state", () => {
+  it("refuses invalid operation input with the shared receipt before creating any factory state", () => {
     const stateDir = newStateDir();
-    const cases: readonly (readonly string[])[] = [
-      argvFor(stateDir, "req-fresh", "CARRIER_UNAVAILABLE"),
-      argvFor(stateDir, "req-fresh", "RECONCILIATION_REQUIRED"),
-      argvFor(stateDir, "req-fresh", "action_required"),
-      argvFor(stateDir, "req-fresh", "ACTION_REQUIRED "),
-      argvFor(stateDir, "x".repeat(129), "ACTION_REQUIRED"),
-      argvFor(stateDir, " req-fresh", "ACTION_REQUIRED"),
+    const cases: readonly (readonly [string, string])[] = [
+      ["req-fresh", "CARRIER_UNAVAILABLE"],
+      ["req-fresh", "RECONCILIATION_REQUIRED"],
+      ["req-fresh", "action_required"],
+      ["req-fresh", "ACTION_REQUIRED "],
+      ["x".repeat(129), "ACTION_REQUIRED"],
+      [" req-fresh", "ACTION_REQUIRED"],
     ];
-    for (const argv of cases) {
-      const { code, raw } = run(argv);
-      expect(code, JSON.stringify(argv)).toBe(2);
-      expect(raw).toContain("usage: factory-tools");
+    for (const [requestId, reasonCode] of cases) {
+      const { code, body } = run(argvFor(stateDir, requestId, reasonCode));
+      expect(code, `${requestId}/${reasonCode}`).toBe(1);
+      expect(body).toEqual({
+        operation: "escalate_to_human",
+        status: "refused",
+        code: null,
+        factoryId: "factory-1",
+        requestId: requestId.length <= 128 && requestId === requestId.trim() ? requestId : "",
+        intentId: null,
+        alarm: null,
+        message: "The escalation was refused. No new alarm was recorded.",
+      });
     }
     expect(existsSync(join(stateDir, "factories"))).toBe(false);
   });
@@ -223,8 +247,9 @@ describe("factory-tools cli", () => {
     );
 
     const invalid = run(argvFor(stateDir, "req-cli-2", "CARRIER_UNAVAILABLE"));
-    expect(invalid.code).toBe(2);
-    expect(invalid.raw).toContain("usage: factory-tools");
+    expect(invalid.code).toBe(1);
+    expect(invalid.body.status).toBe("refused");
+    expect(invalid.body.code).toBeNull();
 
     const owner = openOwner(stateDir);
     expect(count(owner, "factory_intent_log")).toBe(1);
@@ -233,18 +258,47 @@ describe("factory-tools cli", () => {
     expect(alarms(owner)[0]?.alarmId).toBe(alarm.alarmId);
   });
 
-  it("refuses a factory id with no existing root without creating one", () => {
+  it("refuses an unregistered factory id before creating any state", () => {
     const stateDir = newStateDir();
+    registerFactory(stateDir, "factory-1");
+    const argv = argvFor(stateDir, "req-unknown", "ACTION_REQUIRED");
+    argv[3] = "factory-2";
+
+    const { code, body } = run(argv);
+    expect(code).toBe(1);
+    expect(body).toEqual({
+      operation: "escalate_to_human",
+      status: "refused",
+      code: "FACTORY_NOT_REGISTERED",
+      factoryId: "factory-2",
+      requestId: "req-unknown",
+      intentId: null,
+      alarm: null,
+      message: "The escalation was refused. No new alarm was recorded.",
+    });
+    // The CLI read the registry; it did not create the factory or write the Hub database.
+    expect(existsSync(join(stateDir, "factories"))).toBe(false);
+    const db = openLeaseDb(stateDir);
+    try {
+      expect(readFactories(db).map((factory) => factory.id)).toEqual(["factory-1"]);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("refuses a registered factory id with no existing root without creating one", () => {
+    const stateDir = newStateDir();
+    registerFactory(stateDir);
     const { code, body } = run(argvFor(stateDir, "req-unknown", "ACTION_REQUIRED"));
     expect(code).toBe(1);
-    const error = body.error as { readonly code: string };
-    expect(error.code).toBe("FACTORY_ROOT_UNSAFE");
+    // The root check runs after the registry read and refuses before either component exists.
+    expect(body).toMatchObject({ status: "refused", code: "FACTORY_ROOT_UNSAFE" });
     expect(existsSync(join(stateDir, "factories"))).toBe(false);
-    expect(body.status).toBeUndefined();
   });
 
   it("reconciles a crashed escalation before recording a new one", () => {
     const stateDir = newStateDir();
+    registerFactory(stateDir);
     const owner = openOwner(stateDir);
     // The reachable crash window: a pending escalate_to_human intent with its durable alarm, uncommitted.
     owner.db.connection.exec(
@@ -252,6 +306,8 @@ describe("factory-tools cli", () => {
     );
     const crashed = escalateToHuman(owner, { requestId: "req-crash", reasonCode: "BLOCKED" });
     owner.db.connection.exec("DROP TRIGGER block_commit");
+    // The lapsed lease is injected, so the CLI's restart pass settles at once instead of waiting.
+    owner.db.connection.exec("UPDATE factory_intent_log SET claim_expires_at = 0");
     expect(crashed.status).toBe("reconciliation_required");
     owner.close();
 
@@ -269,12 +325,14 @@ describe("factory-tools cli", () => {
 
   it("refuses and closes the owner when restart reconciliation fails", () => {
     const stateDir = newStateDir();
+    registerFactory(stateDir);
     const owner = openOwner(stateDir);
     owner.db.connection.exec(
       "CREATE TRIGGER block_commit BEFORE UPDATE ON factory_intent_log BEGIN SELECT RAISE(ABORT, 'commit blocked'); END",
     );
     escalateToHuman(owner, { requestId: "req-crash", reasonCode: "BLOCKED" });
     owner.db.connection.exec("DROP TRIGGER block_commit");
+    owner.db.connection.exec("UPDATE factory_intent_log SET claim_expires_at = 0");
     // Every later alarm insert fails, so the pending escalation cannot be given its marker.
     owner.db.connection.exec(
       "CREATE TRIGGER block_marker BEFORE INSERT ON factory_alarm_log BEGIN SELECT RAISE(ABORT, 'marker blocked'); END",
@@ -283,10 +341,9 @@ describe("factory-tools cli", () => {
 
     const result = run(argvFor(stateDir, "req-blocked", "ACTION_REQUIRED"));
     expect(result.code).toBe(1);
-    const error = result.body.error as { readonly code: string; readonly message: string };
-    expect(error.code).toBe("FACTORY_NOTEPAD_UNAVAILABLE");
-    expect(error.message).toContain("could not be reconciled");
-    expect(result.body.status).toBeUndefined();
+    // The refusal names the notepad surface, not the pending escalation: nothing was attempted.
+    expect(result.body).toMatchObject({ status: "refused", code: "FACTORY_NOTEPAD_OPEN_FAILED" });
+    expect(result.body.message).toContain("could not be reconciled");
 
     const reopened = openOwner(stateDir);
     expect(intentStates(reopened)).toEqual(["pending"]);
@@ -295,35 +352,109 @@ describe("factory-tools cli", () => {
     expect(count(reopened, "factory_alarm_log")).toBe(1);
   });
 
-  it("refuses before opening a notepad when the state dir or factory id is unsafe", () => {
+  it("reports an unreadable registry as unavailable instead of unregistered", () => {
     const stateDir = newStateDir();
+    const db = new DatabaseSync(join(stateDir, "hub-state.sqlite"));
+    db.exec("CREATE TABLE factories (junk TEXT)");
+    db.close();
+
+    const { code, body } = run(argvFor(stateDir, "req-unreadable", "ACTION_REQUIRED"));
+    expect(code).toBe(1);
+    expect(body).toEqual({
+      operation: "escalate_to_human",
+      status: "refused",
+      code: "FACTORY_REGISTRY_UNAVAILABLE",
+      factoryId: "factory-1",
+      requestId: "req-unreadable",
+      intentId: null,
+      alarm: null,
+      message:
+        "The factory registry could not be read. The escalation was refused and no new alarm was recorded.",
+    });
+    expect(existsSync(join(stateDir, "factories"))).toBe(false);
+
+    // No registry database at all still means nothing was registered, not that it is unreadable.
+    const absent = run(argvFor(newStateDir(), "req-absent", "ACTION_REQUIRED"));
+    expect(absent.body).toMatchObject({ status: "refused", code: "FACTORY_NOT_REGISTERED" });
+  });
+
+  it("reports an inaccessible registry path as unavailable without a raw diagnostic", () => {
+    const stateFile = join(newStateDir(), "state-file");
+    writeFileSync(stateFile, "");
+
+    const { code, raw, body } = run(argvFor(stateFile, "req-file-state", "ACTION_REQUIRED"));
+    expect(code).toBe(1);
+    expect(body).toEqual({
+      operation: "escalate_to_human",
+      status: "refused",
+      code: "FACTORY_REGISTRY_UNAVAILABLE",
+      factoryId: "factory-1",
+      requestId: "req-file-state",
+      intentId: null,
+      alarm: null,
+      message:
+        "The factory registry could not be read. The escalation was refused and no new alarm was recorded.",
+    });
+    expect(raw).not.toContain(stateFile);
+    expect(raw).not.toContain("ENOTDIR");
+  });
+
+  it("refuses an unresolvable state dir and an unsafe registered factory root", () => {
     const relative = run(argvFor("relative/state", "req-rel", "ACTION_REQUIRED"));
     expect(relative.code).toBe(1);
-    const relativeError = relative.body.error as { readonly code: string };
-    expect(relativeError.code).toBe("FACTORY_ROOT_UNSAFE");
+    expect(relative.body).toMatchObject({ status: "refused", code: "FACTORY_ROOT_UNSAFE" });
+    expect(relative.body).not.toHaveProperty("error");
+    expect(relative.body).not.toHaveProperty("details");
 
-    const base = argvFor(stateDir, "req-id", "ACTION_REQUIRED");
-    base[3] = "..";
-    const invalidId = run(base);
-    expect(invalidId.code).toBe(1);
-    const idError = invalidId.body.error as { readonly code: string };
-    expect(idError.code).toBe("FACTORY_ROOT_UNSAFE");
-    expect(existsSync(join(stateDir, "factories"))).toBe(false);
+    const stateDir = newStateDir();
+    registerFactory(stateDir);
+    mkdirSync(join(stateDir, "elsewhere"), { recursive: true });
+    mkdirSync(join(stateDir, "factories"), { recursive: true });
+    symlinkSync(join(stateDir, "elsewhere"), join(stateDir, "factories", "factory-1"));
+
+    const unsafe = run(argvFor(stateDir, "req-id", "ACTION_REQUIRED"));
+    expect(unsafe.code).toBe(1);
+    expect(unsafe.body).toMatchObject({ status: "refused", code: "FACTORY_ROOT_UNSAFE" });
+    expect(existsSync(join(stateDir, "factories", "factory-1", "notepad.sqlite"))).toBe(false);
   });
 
   it("reports a notepad that cannot be opened as a controlled failure", () => {
     const stateDir = newStateDir();
+    registerFactory(stateDir);
     const resolved = resolveFactoryRuntimeContext({ stateDir, factoryId: "factory-1" });
     if (!resolved.ok) throw new Error(resolved.error.message);
     mkdirSync(join(resolved.value.factoryDir, "notepad.sqlite"));
 
     const { code, body } = run(argvFor(stateDir, "req-bad-db", "ACTION_REQUIRED"));
     expect(code).toBe(1);
-    const error = body.error as { readonly code: string; readonly message: string };
-    expect(error.code).toBe("FACTORY_NOTEPAD_UNAVAILABLE");
-    // The opener's own cause crosses, so an unusable notepad is not one opaque message.
-    expect(error.message).toContain("The factory notepad could not be opened: ");
-    expect(error.message).toContain("notepad.sqlite");
+    // The receipt names the notepad surface and still carries the opener's own cause.
+    expect(body).toMatchObject({ status: "failed", code: "FACTORY_NOTEPAD_OPEN_FAILED" });
+    expect(body.error).toBeUndefined();
+    expect(body.message).toContain("The factory notepad could not be opened: ");
+    expect(body.message).toContain("notepad.sqlite");
+  });
+
+  it("refuses a path-shaped factory selection without echoing it", () => {
+    const stateDir = newStateDir();
+    registerFactory(stateDir);
+    const selection = join(stateDir, "factories", "factory-1");
+    const argv = argvFor(stateDir, "req-path", "ACTION_REQUIRED");
+    argv[3] = selection;
+
+    const { code, raw, body } = run(argv);
+    expect(code).toBe(1);
+    expect(body).toEqual({
+      operation: "escalate_to_human",
+      status: "refused",
+      code: "FACTORY_NOT_REGISTERED",
+      factoryId: "",
+      requestId: "req-path",
+      intentId: null,
+      alarm: null,
+      message: "The escalation was refused. No new alarm was recorded.",
+    });
+    expect(raw).not.toContain(stateDir);
+    expect(raw).not.toContain("factories");
   });
 });
 
@@ -365,19 +496,45 @@ describe("cli and core parity", () => {
     );
   });
 
+  it("represents an opaque request id through both flag forms", () => {
+    const stateDir = newStateDir();
+    seedFactory(stateDir);
+
+    const equalForm = run([
+      `--state-dir=${stateDir}`,
+      "--factory-id=factory-1",
+      "--request-id=--review-42",
+      "--reason-code=ACTION_REQUIRED",
+    ]);
+    expect(equalForm.code).toBe(0);
+    expect(equalForm.body.status).toBe("escalated");
+    expect(equalForm.body.requestId).toBe("--review-42");
+
+    const quotedValue = run([
+      "--state-dir",
+      stateDir,
+      "--factory-id",
+      "factory-1",
+      "--request-id",
+      "--review-42",
+      "--reason-code",
+      "ACTION_REQUIRED",
+    ]);
+    expect(quotedValue.code).toBe(0);
+    expect(quotedValue.body.status).toBe("duplicate");
+    expect(quotedValue.body.intentId).toBe(equalForm.body.intentId);
+    expect(quotedValue.body.alarm).toEqual(equalForm.body.alarm);
+  });
+
   it("runs through the package bin entry as an installed command", async () => {
     const manifest = JSON.parse(
       readFileSync(new URL("../../package.json", import.meta.url), "utf8"),
     ) as { readonly bin?: Readonly<Record<string, string>> };
     const target = manifest.bin?.["factory-tools"];
     if (target === undefined) throw new Error("the package has no factory-tools bin entry");
-    expect(target).toBe("src/cli/factory-tools.ts");
-    const executable = fileURLToPath(new URL(`../../${target}`, import.meta.url));
-    expect(existsSync(executable)).toBe(true);
-    expect(statSync(executable).mode & 0o111).not.toBe(0);
-    expect(readFileSync(executable, "utf8").split("\n", 1)[0]).toBe("#!/usr/bin/env node");
 
-    // What a package manager installs: a bin-directory command that runs the file via its shebang.
+    // What a package manager installs: a bin-directory command that runs the manifest's target.
+    const executable = fileURLToPath(new URL(`../../${target}`, import.meta.url));
     const binDir = realpathSync(mkdtempSync(join(tmpdir(), "mstar-factory-tools-bin-")));
     dirs.push(binDir);
     const command = join(binDir, "factory-tools");

@@ -9,6 +9,7 @@ import {
   openFactoryNotepad,
   OPERATOR_ID_PATTERN,
   openLeaseDb,
+  readFactories,
   reconcilePendingEscalations,
   resolveFactoryRuntimeContext,
   type FactoryId,
@@ -17,6 +18,7 @@ import {
   type FactoryRuntimeContext,
   type LeaseDb,
   type Result,
+  type SettlementMode,
 } from "@mstar-factory/node";
 import { createBus, type Bus } from "./bus.ts";
 import { oneLine, violationLine } from "./dsh/cli.ts";
@@ -324,7 +326,11 @@ function productionEpisodes(
   runtime: SigninRuntime,
   db: LeaseDb,
   stateDir: string,
-): { readonly service: ForemanEpisodeService; readonly alarms: AlarmAccess } | undefined {
+): {
+  readonly service: ForemanEpisodeService;
+  readonly alarms: AlarmAccess;
+  readonly prepare: () => Result<void>;
+} | undefined {
   const headlessPatch = PROFILE_PATCHES.headless;
   // A null patch names no overlay: the start behaves as when no runtime is handed over, and `null`
   // never reaches argv.
@@ -346,7 +352,12 @@ function productionEpisodes(
   // One registry carries both halves, so a route and an episode can never disagree about which
   // owner belongs to a factory or open a second handle.
   const registry = new Map<FactoryId, { readonly context: FactoryRuntimeContext; readonly owner: FactoryNotepadOwner }>();
-  const openFor = (factoryId: FactoryId): Result<{ readonly context: FactoryRuntimeContext; readonly owner: FactoryNotepadOwner }> => {
+  // A request path reports a live claim at once instead of waiting out its lease; only the startup
+  // gate passes `wait`. Only success is cached, so a later request retries after the claim lapses.
+  const openFor = (
+    factoryId: FactoryId,
+    settlement: SettlementMode = "refuse",
+  ): Result<{ readonly context: FactoryRuntimeContext; readonly owner: FactoryNotepadOwner }> => {
     const cached = registry.get(factoryId);
     if (cached !== undefined) return { ok: true, value: cached };
     const resolved = resolveFactoryRuntimeContext({ stateDir, factoryId });
@@ -354,39 +365,33 @@ function productionEpisodes(
     let owner: FactoryNotepadOwner;
     try {
       owner = openFactoryNotepad(resolved.value);
-    } catch (cause) {
-      return err("FACTORY_NOTEPAD_UNAVAILABLE", `The factory notepad could not be opened: ${reason(cause)}`);
+    } catch {
+      return err("FACTORY_NOTEPAD_OPEN_FAILED", "The factory notepad could not be opened");
     }
-    // The production startup boundary for this factory: a pending intent discovered after a restart
-    // is reported with its PENDING_TOOL_CALL alarm before any admission, never replayed. Every
-    // discovered escalation must carry its durable marker, and a failed discovery refuses instead of
-    // continuing with an empty queue or unmarked results.
-    const reconciled = reconcilePendingEscalations(owner);
+    // A pending intent discovered after a restart is reported with its PENDING_TOOL_CALL alarm
+    // before any admission, never replayed. Every discovered escalation must carry its durable
+    // marker, and a failed discovery refuses instead of continuing with an empty queue or unmarked
+    // results. Reconciliation returns only a bounded count after validating every marker against
+    // its own pending intent, so any mismatch or unconfirmed batch is already a failed result here.
+    const reconciled = reconcilePendingEscalations(owner, settlement);
     if (!reconciled.ok) {
       owner.close();
       // The core's own reason tells an unreadable log from a blocked marker from a closed owner;
       // this refusal is the only diagnostic an operator gets, so the cause crosses.
       return err(
-        "FACTORY_NOTEPAD_UNAVAILABLE",
+        "FACTORY_NOTEPAD_OPEN_FAILED",
         `The factory notepad could not be reconciled: ${reconciled.error.message}`,
       );
-    }
-    if (
-      reconciled.value.some(
-        (result) => result.code !== "PENDING_TOOL_CALL" || result.alarm?.code !== "PENDING_TOOL_CALL",
-      )
-    ) {
-      // A successful discovery that still reports an unmarked escalation is a core bug, not one of
-      // the core's named failures; the fixed copy stands in for a cause that has no operator meaning.
-      owner.close();
-      return err("FACTORY_NOTEPAD_UNAVAILABLE", "The factory notepad could not be reconciled");
     }
     const entry = { context: resolved.value, owner };
     registry.set(factoryId, entry);
     return { ok: true, value: entry };
   };
-  const contextFor = (factoryId: FactoryId): Result<FactoryRuntimeContext> => {
-    const entry = openFor(factoryId);
+  const contextFor = (
+    factoryId: FactoryId,
+    settlement: SettlementMode = "refuse",
+  ): Result<FactoryRuntimeContext> => {
+    const entry = openFor(factoryId, settlement);
     return entry.ok ? { ok: true, value: entry.value.context } : entry;
   };
   // The same owner the episodes hold: a Route can read or acknowledge, never open a second handle.
@@ -396,7 +401,7 @@ function productionEpisodes(
     try {
       return ok(entry.value.owner.db);
     } catch {
-      return err("FACTORY_NOTEPAD_UNAVAILABLE", "The factory notepad is closed");
+      return err("FACTORY_NOTEPAD_OPEN_FAILED", "The factory notepad is closed");
     }
   });
   // One resident target per factory: its restart accounting runs at construction, before its first turn.
@@ -440,6 +445,18 @@ function productionEpisodes(
     onAlarm: residentAlarm,
     contextFor,
   });
+  // The startup gate: every hydrated registered factory is opened and reconciled before the
+  // listener exists, so a restart never advertises readiness over unmarked pending work. The
+  // failure names the factory id and its controlled code, never a path or OS diagnostic.
+  const prepare = (): Result<void> => {
+    for (const factory of readFactories(db)) {
+      const context = contextFor(factory.id, "wait");
+      if (!context.ok) {
+        return err(context.error.code, `${factory.id}: ${context.error.message}`);
+      }
+    }
+    return ok(undefined);
+  };
   return {
     service: {
       wake: (input) => service.wake(input),
@@ -454,6 +471,7 @@ function productionEpisodes(
       },
     },
     alarms,
+    prepare,
   };
 }
 
@@ -496,6 +514,7 @@ export async function startListener(
   let signin: SigninService | undefined;
   let episodes: ForemanEpisodeService | undefined;
   let alarms: AlarmAccess | undefined;
+  let prepare: (() => Result<void>) | undefined;
   try {
     if (seams?.runtime !== undefined) {
       const runtime = seams.runtime;
@@ -507,6 +526,7 @@ export async function startListener(
         const composed = productionEpisodes(runtime, db, state.dir);
         episodes = composed?.service;
         alarms = composed?.alarms;
+        prepare = composed?.prepare;
       }
     }
   } catch (cause) {
@@ -518,6 +538,30 @@ export async function startListener(
       // The build error is the one the caller reports.
     }
     throw cause;
+  }
+
+  // Readiness requires the hydrated registry to be fully prepared: any owner-open or unconfirmed
+  // reconciliation result aborts the start before the listener binds or a token is published.
+  if (prepare !== undefined) {
+    let prepared: Result<void>;
+    try {
+      prepared = prepare();
+    } catch {
+      // A hydration or preparation throw takes the same controlled refusal as a returned failure.
+      prepared = err("FACTORY_NOTEPAD_OPEN_FAILED", "The registered factories could not be prepared");
+    }
+    if (!prepared.ok) {
+      await stopEpisodes(episodes);
+      db.close();
+      try {
+        await signin?.stop(true);
+      } catch {
+        // The preparation failure is the one the caller reports.
+      }
+      throw new Error(
+        `HUB_FACTORY_PREPARE_FAILED: ${prepared.error.code}: ${prepared.error.message}`,
+      );
+    }
   }
 
   let server: ServerHandle;
