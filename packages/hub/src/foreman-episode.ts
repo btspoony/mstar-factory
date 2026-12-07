@@ -16,7 +16,7 @@ import {
 } from "@mstar-factory/node";
 import { neutralizeMarkers } from "./dsh/framing.ts";
 import { redact } from "./dsh/redact.ts";
-import type { DshRunner, RunOutcome } from "./dsh/runner.ts";
+import type { DshRunner, RunOutcome, RunnerCode } from "./dsh/runner.ts";
 import { FOREMAN_STANDING, measureWorkingSet } from "./dsh/working-set.ts";
 import {
   carrierUnavailable,
@@ -147,6 +147,13 @@ type Verdict =
   | { readonly completed: true; readonly replyText: string }
   | { readonly completed: false; readonly reason: EpisodeReason };
 
+/** The launch refusals that are definitive before any task input exists. Cancellation is not one. */
+const PRE_PROVIDER_LAUNCH_FAILURES: Readonly<Partial<Record<RunnerCode, true>>> = {
+  HOME_CHANGED: true,
+  LAUNCH_FAILED: true,
+  EXECUTABLE_MISSING: true,
+};
+
 /** The last `final` event of a `--json` run; null when the stream never closed (phase0's rule). */
 function finalFrame(stdout: string): Record<string, unknown> | null {
   let final: Record<string, unknown> | null = null;
@@ -167,10 +174,14 @@ function finalFrame(stdout: string): Record<string, unknown> | null {
 }
 
 /** Protocol evidence decides the outcome; the runner's own diagnostics never take part. */
-function classify(outcome: RunOutcome): Verdict {
+function classify(outcome: RunOutcome, carrierAttempt: boolean): Verdict {
   if (!outcome.ok) {
-    // No task input was written, so this is the post-claim pre-provider carrier failure, not a run failure.
+    // No task input was written, so a carrier launch refusal is the post-claim pre-provider
+    // carrier failure, not a run failure. A launched tree that survived stays child-unreclaimed.
     if (outcome.code === "CARRIER_UNAVAILABLE") return { completed: false, reason: "carrier-unavailable" };
+    if (carrierAttempt && outcome.descendants === undefined && PRE_PROVIDER_LAUNCH_FAILURES[outcome.code] === true) {
+      return { completed: false, reason: "carrier-unavailable" };
+    }
     return {
       completed: false,
       reason: outcome.descendants === undefined ? "runner-failed" : "child-unreclaimed",
@@ -420,7 +431,7 @@ export function createForemanEpisodeService(deps: ForemanEpisodeDeps): ForemanEp
     }
     hold.release(outcome.ok || outcome.descendants === undefined ? "gone" : outcome.descendants);
 
-    const verdict = classify(outcome);
+    const verdict = classify(outcome, attempt !== undefined);
     const carrierFailure =
       !verdict.completed && verdict.reason === "carrier-unavailable"
         ? carrierUnavailable(carrier, attemptId)

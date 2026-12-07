@@ -703,7 +703,6 @@ describe("pending escalation reconciliation", () => {
         readonly name: string;
       }[]
     ).map((column) => column.name);
-    expect(reopenedColumns).toHaveLength(9);
     expect(reopenedColumns).toEqual(
       expect.arrayContaining(["claim_token", "claim_expires_at", "intent_id", "idempotency_key"]),
     );

@@ -6,7 +6,7 @@ import { factoryContextEnv, type FactoryRuntimeContext } from "@mstar-factory/no
 import { awaitReadyReceipt, type CarrierLaunch } from "../factory-carrier.ts";
 import { carrierEnv, guardedEnv } from "./guard.ts";
 import type { ManagedHome } from "./managed-home.ts";
-import { collectTree, launchTree, OUTPUT_LIMIT_BYTES, type TreeChild } from "./process.ts";
+import { collectTree, isAborted, launchTree, OUTPUT_LIMIT_BYTES, type TreeChild } from "./process.ts";
 import { redact } from "./redact.ts";
 import { containedDestinations } from "./snapshot.ts";
 
@@ -95,6 +95,8 @@ export function createRunner(target: RunnerTarget): DshRunner {
   return {
     run: async (request, cancel) => {
       const { home } = target;
+      // The operator's cancel outranks every launch refusal, including a changed home.
+      if (isAborted(cancel)) return failure("CANCELLED", "the run was cancelled before it started", "", "", undefined);
       try {
         home.verify();
       } catch (error) {
@@ -170,7 +172,8 @@ export function createRunner(target: RunnerTarget): DshRunner {
       // Success requires the supplied stdin written in full and closed: a child that exits early
       // leaves a short write behind, and its clean exit code must not hide that.
       const stdinDone = new Promise<boolean>((resolve) => {
-        if (!carrierReady) {
+        // A cancel observed here still owns the tree: the task input is never written after it.
+        if (!carrierReady || cancel?.aborted === true) {
           resolve(true);
           return;
         }

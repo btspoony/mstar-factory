@@ -702,7 +702,9 @@ export function createResidentEpisode(deps: ResidentDeps): ResidentEpisode {
               (reclaimed === null || reclaimed === "gone") &&
               (opened.code === "CARRIER_UNAVAILABLE" ||
                 opened.code === "INIT_TIMEOUT" ||
-                opened.code === "BAD_FRAME");
+                opened.code === "BAD_FRAME" ||
+                opened.code === "HOME_CHANGED" ||
+                opened.code === "LAUNCH_FAILED");
             const failure = unready ?? (preProvider ? carrierUnavailable(carrier, attemptId) : undefined);
             if (failure !== undefined) {
               // The carrier outcome is the turn's product-visible failure; the rotation row below is the seal.

@@ -52,7 +52,13 @@ export type ReceiptRefusal =
   | "wrong-attempt"
   | "wrong-server"
   | "wrong-protocol"
-  | "wrong-roster";
+  | "wrong-roster"
+  /** The launch-relative deadline passed before an exact receipt was accepted. */
+  | "expired"
+  /** The channel was already dead (child exited, wire latched) before acceptance. */
+  | "stopped"
+  /** The caller cancelled before acceptance. */
+  | "cancelled";
 
 export type ReceiptVerdict =
   | { readonly ok: true }

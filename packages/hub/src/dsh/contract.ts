@@ -1,7 +1,7 @@
 import { rowsOf } from "./compare.ts";
 import type { ProfileId } from "./pin.ts";
 import { AGENT_PRESET_REGISTRY, CONSOLE_ROWS, CREDENTIAL_ROWS, PROFILE_PATCHES, type SdkDisposition, type SnapshotGeneration } from "./snapshot.ts";
-import type { NormalizedTree } from "./yaml.ts";
+import type { NormalizedTree, NormalizedValue } from "./yaml.ts";
 
 /** One failing assertion of a boundary rule; `checkContract` stamps the rule name. */
 export interface RuleCheck {
@@ -389,16 +389,6 @@ const mcpResourcesClosed: Rule = {
   },
 };
 
-/** The manager is not the readiness gate and must not be enabled on the launched SDK overlay. */
-const mcpManagerClosed: Rule = {
-  name: "mcp-manager-closed",
-  check: (tree) => {
-    const row = rowsOf(tree).find((candidate) => candidate.id === "mcp-manager");
-    if (row === undefined) return [{ row: "mcp-manager", message: "mcp-manager row is absent" }];
-    return row.disabled ? [] : [{ row: "mcp-manager", message: "mcp-manager row is enabled" }];
-  },
-};
-
 /** Exactly one model-visible MCP server: any other enabled `mcp-*` row would add a second roster. */
 const noOtherMcpRows: Rule = {
   name: "no-other-mcp-rows",
@@ -428,27 +418,215 @@ const sdkStartupWaitZero: Rule = {
   },
 };
 
-/**
- * The carrier/closure rules an overlay file alone can decide. The launched YAML is validated with
- * these same rules (not a weaker copy), so a parseable overlay cannot silently shrink the roster.
- */
-const CARRIER_OVERLAY_RULES: readonly Rule[] = [factoryCarrierRow, mcpResourcesClosed, noOtherMcpRows];
-const SDK_CARRIER_OVERLAY_RULES: readonly Rule[] = [
-  ...CARRIER_OVERLAY_RULES,
-  sdkStartupWaitZero,
-  mcpManagerClosed,
-];
-
-/** Applies the complete carrier/closure contract to the rows an overlay actually carries. */
-export function checkCarrierOverlay(profile: "headless" | "sdk", tree: NormalizedTree): RuleViolation[] {
-  return checkContract(
-    {
-      id: profile,
-      patch: PROFILE_PATCHES[profile],
-      rules: profile === "sdk" ? SDK_CARRIER_OVERLAY_RULES : CARRIER_OVERLAY_RULES,
-    },
-    tree,
+/** The raw row mappings of a dump or snapshot document; `rowsOf` drops the fields a merge must keep. */
+function rawRows(tree: NormalizedTree): Record<string, NormalizedValue>[] {
+  const list: readonly unknown[] = Array.isArray(tree)
+    ? tree
+    : isPlainObject(tree) && Array.isArray(tree["config"])
+      ? (tree["config"] as readonly unknown[])
+      : [];
+  return list.filter(
+    (row): row is Record<string, NormalizedValue> => isPlainObject(row) && typeof row["id"] === "string",
   );
+}
+
+/**
+ * The composition a launch actually produces: the frozen base profile plus the live overlay's
+ * declarations. An insert appends (or overrides an id the base already dumps), a normal patch
+ * replaces fields only on an existing row, and — matching dsh — a patch naming a missing row is
+ * skipped rather than added.
+ */
+function launchComposition(base: NormalizedTree, overlayRows: readonly OverlayRow[]): NormalizedTree {
+  const rows = new Map<string, Record<string, NormalizedValue>>();
+  const order: string[] = [];
+  for (const row of rawRows(base)) {
+    const id = row["id"] as string;
+    if (!rows.has(id)) order.push(id);
+    rows.set(id, row);
+  }
+  for (const entry of overlayRows) {
+    const id = entry.row["id"] as string;
+    const existing = rows.get(id);
+    if (existing === undefined && entry.insert === null) continue;
+    if (existing === undefined) order.push(id);
+    rows.set(id, { ...existing, ...entry.row });
+  }
+  const merged: NormalizedValue[] = [];
+  for (const id of order) merged.push(rows.get(id) as Record<string, NormalizedValue>);
+  return merged;
+}
+
+/** Where an overlay declaration inserts its rows: `null` means a normal patch position. */
+export interface InsertDeclaration {
+  /** The wrapper's target group id, or `null` for a root insert (dsh appends to the tree). */
+  readonly targetId: string | null;
+}
+
+/** One live overlay declaration: the row itself and its insertion target, if any. */
+export interface OverlayRow {
+  readonly row: Record<string, NormalizedValue>;
+  readonly insert: InsertDeclaration | null;
+}
+
+/**
+ * The raw row declarations of one overlay document. An `insert:` wrapper's target and rows are
+ * kept: a row moved into a normal patch position, an insert retargeted at another group, or a
+ * target dsh cannot resolve are different launch compositions even when the row's fields are
+ * identical, because dsh would patch a row or skip the insertion instead of adding it.
+ */
+export function overlayRows(overlay: NormalizedValue): OverlayRow[] | null {
+  if (!Array.isArray(overlay)) return null;
+  const rows: OverlayRow[] = [];
+  for (const entry of overlay) {
+    if (!isPlainObject(entry)) return null;
+    const insert = entry["insert"];
+    if (Array.isArray(insert)) {
+      const target = entry["id"];
+      if (target !== undefined && (typeof target !== "string" || target.length === 0)) return null;
+      const declaration: InsertDeclaration = { targetId: typeof target === "string" ? target : null };
+      for (const row of insert) {
+        if (!isPlainObject(row) || typeof row["id"] !== "string") return null;
+        rows.push({ row: row as Record<string, NormalizedValue>, insert: declaration });
+      }
+      continue;
+    }
+    if (typeof entry["id"] !== "string") return null;
+    rows.push({ row: entry as Record<string, NormalizedValue>, insert: null });
+  }
+  return rows;
+}
+
+/** Structural equality for normalized JSON data (key order does not matter). */
+function equalValue(left: NormalizedValue, right: NormalizedValue): boolean {
+  if (Array.isArray(left) || Array.isArray(right)) {
+    return (
+      Array.isArray(left) &&
+      Array.isArray(right) &&
+      left.length === right.length &&
+      left.every((item, index) => equalValue(item, right[index] as NormalizedValue))
+    );
+  }
+  if (isPlainObject(left) || isPlainObject(right)) {
+    if (!isPlainObject(left) || !isPlainObject(right)) return false;
+    const keys = Object.keys(left);
+    return (
+      keys.length === Object.keys(right).length &&
+      keys.every((key) => equalValue(left[key] as NormalizedValue, right[key] as NormalizedValue))
+    );
+  }
+  return Object.is(left, right);
+}
+
+/** dsh inserts into a target only when the tree already has that group with a row list. */
+function isGroupRow(row: Record<string, NormalizedValue>): boolean {
+  return row["group"] === true && Array.isArray(row["config"]);
+}
+
+/**
+ * Structural problems in the live patch itself, including declarations the normative set does not
+ * name: a duplicate row id, a normal patch whose target row the pinned base does not carry, and an
+ * insert whose target is not a group with a row list. dsh applies declarations sequentially, so a
+ * target is resolved against the base plus the declarations before it — never against the final
+ * composition, where a group declared later would falsely satisfy an earlier insert.
+ */
+function liveProblems(base: NormalizedTree, rows: readonly OverlayRow[]): RuleViolation[] {
+  const problems: RuleViolation[] = [];
+  const baseRows = rawRows(base);
+  const known = new Set(baseRows.map((row) => row["id"] as string));
+  const groups = new Set(baseRows.filter(isGroupRow).map((row) => row["id"] as string));
+  const seen = new Set<string>();
+  for (const entry of rows) {
+    const id = entry.row["id"] as string;
+    if (seen.has(id)) {
+      problems.push({
+        rule: "overlay-well-formed",
+        row: id,
+        message: `the launch overlay declares row ${id} more than once`,
+      });
+    }
+    seen.add(id);
+    if (entry.insert === null) {
+      if (!known.has(id)) {
+        problems.push({
+          rule: "overlay-well-formed",
+          row: id,
+          message: `the launch overlay patches row ${id}, which the pinned base does not carry`,
+        });
+      }
+      continue;
+    }
+    if (entry.insert.targetId !== null && !groups.has(entry.insert.targetId)) {
+      problems.push({
+        rule: "overlay-well-formed",
+        row: id,
+        message: `the insert target ${entry.insert.targetId} for row ${id} does not resolve to a group with a row list before this declaration`,
+      });
+    }
+    known.add(id);
+    if (isGroupRow(entry.row)) groups.add(id);
+  }
+  return problems;
+}
+
+/**
+ * The complete profile boundary for one live launch. The frozen snapshot is a dump of the pinned
+ * bundle *with the normative patch applied*, so it cannot stand in for the unpatched base: a row the
+ * live patch drops would be silently restored by the snapshot. Rows the normative patch never
+ * declares are unaffected by any patch, so the frozen state is their pinned base; every row it does
+ * declare must be supplied by the live patch with the same field values and the same insert
+ * declaration. Every live declaration is also checked for well-formedness, including extras the
+ * normative set does not name, and the composition is checked against the full contract.
+ */
+export function checkLaunchComposition(
+  contract: ProfileContract,
+  snapshot: NormalizedTree,
+  normativeRows: readonly OverlayRow[],
+  liveRows: readonly OverlayRow[],
+): RuleViolation[] {
+  const composition = launchComposition(snapshot, liveRows);
+  const live = new Map(liveRows.map((entry) => [entry.row["id"] as string, entry]));
+  const problems: RuleViolation[] = liveProblems(snapshot, liveRows);
+  for (const required of normativeRows) {
+    const id = required.row["id"] as string;
+    const found = live.get(id);
+    if (found === undefined) {
+      problems.push({
+        rule: "overlay-supplies-normative-rows",
+        row: id,
+        message: `the launch overlay omits row ${id}, so the pinned bundle state would apply`,
+      });
+      continue;
+    }
+    const message =
+      required.insert === null && found.insert !== null
+        ? `the launch overlay inserts row ${id} instead of patching it`
+        : required.insert !== null && found.insert === null
+          ? `the launch overlay patches row ${id} instead of inserting it`
+          : required.insert !== null &&
+              found.insert !== null &&
+              required.insert.targetId !== found.insert.targetId
+            ? `the launch overlay inserts row ${id} at a different target`
+            : null;
+    if (message !== null) problems.push({ rule: "overlay-supplies-normative-rows", row: id, message });
+    for (const [field, value] of Object.entries(required.row)) {
+      if (field === "id") continue;
+      const supplied = found.row[field];
+      if (supplied === undefined) {
+        problems.push({
+          rule: "overlay-supplies-normative-rows",
+          row: id,
+          message: `the launch overlay omits ${field} on row ${id}`,
+        });
+      } else if (!equalValue(value as NormalizedValue, supplied as NormalizedValue)) {
+        problems.push({
+          rule: "overlay-supplies-normative-rows",
+          row: id,
+          message: `the launch overlay changes ${field} on row ${id}`,
+        });
+      }
+    }
+  }
+  return [...problems, ...checkContract(contract, composition)];
 }
 
 const FOREMAN_RULES: readonly Rule[] = [

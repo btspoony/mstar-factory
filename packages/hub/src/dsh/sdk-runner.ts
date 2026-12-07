@@ -7,10 +7,12 @@ import { createInterface } from "node:readline";
 import { PassThrough } from "node:stream";
 import type { FactoryRuntimeContext } from "@mstar-factory/node";
 import { awaitReadyReceipt, type CarrierLaunch } from "../factory-carrier.ts";
+import { READINESS_WAIT_MS } from "../factory-mcp/readiness.ts";
 import { guardedEnv } from "./guard.ts";
 import type { ManagedHome } from "./managed-home.ts";
 import {
   awaitTreeGone,
+  isAborted,
   launchTree,
   OUTPUT_LIMIT_BYTES,
   terminateAndReclaim,
@@ -101,12 +103,29 @@ export interface SdkOpenOptions {
   readonly signal?: AbortSignal;
   /** Called synchronously once the tree exists, before `initialize` is written: the holder records the pgid here. */
   readonly onLaunched?: (pgid: number) => void;
-  /** The readiness deadline; defaults to the carrier's own 15 s budget. */
-  readonly readinessWaitMs?: number;
+  /**
+   * The one launch-relative factory admission budget: `initialize` and the readiness receipt share
+   * it, so a miss cannot stack two separate timers. Defaults to the 15 s factory budget.
+   */
+  readonly admissionTimeoutMs?: number;
 }
 
 /** One session id per episode; the sdk wire has no create call (the Phase 0 smoke used a fixed id). */
 const SESSION_ID = "resident";
+
+/**
+ * The one launch-relative factory admission window, anchored before any spawn or process-record
+ * work so setup time is spent from the same budget. `initialize` and the readiness receipt share it,
+ * so a miss cannot stack two separate timers; a non-carrier launch keeps the general timeouts.
+ */
+export function admissionWindow(
+  startedAt: number,
+  carrier: boolean,
+  options: { readonly admissionTimeoutMs?: number },
+): { readonly deadline: number } | null {
+  if (!carrier) return null;
+  return { deadline: startedAt + (options.admissionTimeoutMs ?? READINESS_WAIT_MS) };
+}
 
 /** After stdin EOF: how long the runtime may take to exit before SIGTERM. */
 const CLOSE_EXIT_MS = 3_000;
@@ -484,6 +503,11 @@ class ResidentWire {
 /** Launches one tree, then `initialize`. A failure reports what its reclaim proved; it never leaves an unproven tree unreported. */
 export async function openSdkSession(target: SdkRunnerTarget, options: SdkOpenOptions): Promise<SdkOpenOutcome> {
   const { home } = target;
+  // The operator's cancel outranks every launch refusal, including a changed home.
+  if (isAborted(options.signal)) return { ok: false, code: "CANCELLED", reclaim: NO_PROCESS };
+  // The one factory admission window starts here, before the home checks, spawn, and process
+  // record, so all setup time is spent from the same budget.
+  const admission = admissionWindow(performance.now(), target.carrier !== undefined, options);
   try {
     home.verify();
   } catch {
@@ -518,7 +542,12 @@ export async function openSdkSession(target: SdkRunnerTarget, options: SdkOpenOp
   }
   const wire = new ResidentWire(child, options.signal);
   const initialize = wire.send("initialize", { cwd: process.cwd() });
-  const initTimer = wire.arm(options.initializeTimeoutMs, () => wire.fail("INIT_TIMEOUT"));
+  const initTimer = wire.arm(
+    admission === null
+      ? options.initializeTimeoutMs
+      : Math.max(0, Math.min(options.initializeTimeoutMs, admission.deadline - performance.now())),
+    () => wire.fail("INIT_TIMEOUT"),
+  );
   const answer = await initialize.answered;
   wire.disarm(initTimer);
   if (answer.kind !== "result") {
@@ -533,15 +562,20 @@ export async function openSdkSession(target: SdkRunnerTarget, options: SdkOpenOp
   }
 
   // `initialize` succeeding names the server, not its tool roster: the exact attempt receipt is the
-  // second half of the readiness proof, and no promptable session exists before both.
-  if (target.carrier !== undefined) {
-    const verdict = await awaitReadyReceipt({
-      readyDir: target.carrier.readyDir,
-      expected: target.carrier.expected,
-      ...(options.readinessWaitMs === undefined ? {} : { timeoutMs: options.readinessWaitMs }),
-      ...(options.signal === undefined ? {} : { signal: options.signal }),
-      stop: () => wire.failure !== null,
-    });
+  // second half of the readiness proof, and no promptable session exists before both. The wait gets
+  // only what remains of the one launch-relative factory admission budget.
+  if (target.carrier !== undefined && admission !== null) {
+    const remaining = admission.deadline - performance.now();
+    const verdict =
+      remaining <= 0
+        ? ({ ok: false, reason: "expired" } as const)
+        : await awaitReadyReceipt({
+            readyDir: target.carrier.readyDir,
+            expected: target.carrier.expected,
+            timeoutMs: remaining,
+            ...(options.signal === undefined ? {} : { signal: options.signal }),
+            stop: () => wire.failure !== null,
+          });
     if (!verdict.ok) {
       const treeState = await wire.reclaim();
       const code =

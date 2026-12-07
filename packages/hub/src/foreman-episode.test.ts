@@ -2411,4 +2411,76 @@ describe("carrier readiness after claim", () => {
     expect(recorded).toEqual([ATTEMPT]);
     expect(forWake(db, "cell-1").map((row) => row.text)).toContain(OUTCOME_CARRIER_UNAVAILABLE_NO_ALARM);
   });
+
+  it.each(["HOME_CHANGED", "LAUNCH_FAILED"] as const)(
+    "routes a post-claim %s launch refusal through the carrier outcome",
+    async (code) => {
+      const db = open(await newDir());
+      const { runner } = recorder(() =>
+        Promise.resolve({
+          ok: false as const,
+          code,
+          message: `${code}: the launch was refused`,
+          stdout: "",
+          stderr: "",
+          descendants: undefined,
+        }),
+      );
+      const events: ForemanEpisodeEvent[] = [];
+      const recorded: string[] = [];
+      const episodes = createForemanEpisodeService({
+        db,
+        runner,
+        headlessArgs: HEADLESS_ARGS,
+        now: () => NOW,
+        emit: (event) => events.push(event),
+        carrierFor: () => carrier(recorded),
+      });
+
+      const result = await episodes.wake(input());
+
+      expect(result).toEqual({ status: "aborted", reason: "carrier-unavailable" });
+      expect(recorded).toEqual([ATTEMPT]);
+      expect(events).toContainEqual({
+        factoryId: FACTORY,
+        cellId: cellId("cell-1"),
+        status: "aborted",
+        reason: "carrier-unavailable",
+      });
+      expect(forWake(db, "cell-1").map((row) => row.text)).toContain(OUTCOME_CARRIER_UNAVAILABLE_NO_ALARM);
+    },
+  );
+
+  it("keeps cancellation and a survivor out of the carrier outcome", async () => {
+    for (const [code, descendants] of [
+      ["CANCELLED", undefined],
+      ["DESCENDANTS_ALIVE", "alive"],
+    ] as const) {
+      const db = open(await newDir());
+      const { runner } = recorder(() =>
+        Promise.resolve({
+          ok: false as const,
+          code,
+          message: `${code}: not a carrier failure`,
+          stdout: "",
+          stderr: "",
+          descendants,
+        }),
+      );
+      const recorded: string[] = [];
+      const episodes = createForemanEpisodeService({
+        db,
+        runner,
+        headlessArgs: HEADLESS_ARGS,
+        now: () => NOW,
+        carrierFor: () => carrier(recorded),
+      });
+
+      const result = await episodes.wake(input());
+
+      expect(result.status).toBe("unsuccessful");
+      expect(recorded).toEqual([]);
+      expect(forWake(db, "cell-1").map((row) => row.text)).not.toContain(OUTCOME_CARRIER_UNAVAILABLE_NO_ALARM);
+    }
+  });
 });
