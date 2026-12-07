@@ -15,7 +15,6 @@ import {
 import type { CarrierLaunch } from "../factory-carrier.ts";
 import {
   admissionWindow,
-  readinessWait,
   openSdkSession,
   type PromptOutcome,
   type PromptResult,
@@ -1153,7 +1152,10 @@ describe("carrier readiness gate", () => {
     const context = factoryContext();
     const readyDir = createAttemptReadyDir(context.factoryDir, ATTEMPT);
     return {
+      attemptId: ATTEMPT,
       mcpEntry: "/hub/factory-mcp/server.ts",
+      pluginEntry: "/hub/dsh/profiles/factory-carrier-plugin.ts",
+      mcpClientEntry: "/managed/runtime/node_modules/@deepseek-ai/dsh-mcp-client/lib/index.js",
       readyDir,
       expected: {
         factoryId: context.factoryId,
@@ -1165,28 +1167,26 @@ describe("carrier readiness gate", () => {
     };
   }
 
-  /** The fake writes the receipt from the trusted environment, exactly as the MCP server would. */
+  /**
+   * The fake writes both proofs from the trusted environment: the server's health receipt and the
+   * client's registration acknowledgement, exactly as the real server and plugin would.
+   */
   function writeReceiptBody(tools: readonly string[]): string {
     return `
 import { readFileSync } from "node:fs";
 on("initialize", (frame) => {
   const dir = process.env.MSTAR_FACTORY_READY_DIR;
   const attemptId = JSON.parse(readFileSync(dir + "/attempt.json", "utf8")).attemptId;
-  writeFileSync(dir + "/mcp-ready.json", JSON.stringify({
+  const receipt = JSON.stringify({
     factoryId: process.env.MSTAR_FACTORY_ID,
     attemptId,
     serverName: "factory",
     protocolVersion: "2025-11-25",
     tools: ${JSON.stringify(tools)},
     readyAt: new Date().toISOString(),
-  }));
-  writeFileSync(dir + "/mcp-landed.json", JSON.stringify({
-    factoryId: process.env.MSTAR_FACTORY_ID,
-    attemptId,
-    serverName: "factory",
-    protocolVersion: "2025-11-25",
-    landedNs: process.hrtime.bigint().toString(),
-  }));
+  });
+  writeFileSync(dir + "/mcp-ready.json", receipt);
+  writeFileSync(dir + "/dsh-ready.json", receipt);
   reply(frame.id, { serverInfo: { name: "fake", version: "0" } });
 });
 const prompts = [];
@@ -1214,14 +1214,6 @@ on("session/prompt", (frame) => {
     } finally {
       vi.useRealTimers();
     }
-  });
-
-  it("stops the receipt wait at the shared deadline but proves against the full budget", () => {
-    expect(readinessWait({ deadline: 15_000 }, {})).toEqual({ deadlineAt: 15_000, budgetMs: 15_000 });
-    expect(readinessWait({ deadline: 9_000 }, { admissionTimeoutMs: 30_000 })).toEqual({
-      deadlineAt: 9_000,
-      budgetMs: 30_000,
-    });
   });
 
   it("caps the carrier initialize by the admission budget", async () => {
@@ -1358,166 +1350,6 @@ on("session/prompt", (frame) => {
     await expect(session.close()).resolves.toBe("gone");
   });
 
-  it("maps the shared deadline and the whole budget onto the receipt wait", () => {
-    // No child, no timers: the mapping itself is the contract. The wait stops at the shared deadline
-    // and proves against the whole budget; a remainder passed as the budget differs by 1200 ms.
-    vi.useFakeTimers({ toFake: ["performance"] });
-    try {
-      const startedAt = performance.now();
-      const admission = { deadline: startedAt + 2_000 };
-      vi.advanceTimersByTime(1_200);
-      const wait = readinessWait(admission, { admissionTimeoutMs: 2_000 });
-
-      expect(wait).toEqual({ deadlineAt: startedAt + 2_000, budgetMs: 2_000 });
-      expect(wait.deadlineAt - performance.now()).toBe(800);
-    } finally {
-      vi.useRealTimers();
-    }
-  });
-
-  /** A fake whose `initialize` is slow: it spends part of the shared budget before the receipt. */
-  function writeSlowInitializeBody(delayMs: number, tools: readonly string[]): string {
-    return `
-import { readFileSync } from "node:fs";
-on("initialize", (frame) => {
-  const dir = process.env.MSTAR_FACTORY_READY_DIR;
-  const attemptId = JSON.parse(readFileSync(dir + "/attempt.json", "utf8")).attemptId;
-  setTimeout(() => {
-    writeFileSync(dir + "/mcp-ready.json", JSON.stringify({
-      factoryId: process.env.MSTAR_FACTORY_ID,
-      attemptId,
-      serverName: "factory",
-      protocolVersion: "2025-11-25",
-      tools: ${JSON.stringify(tools)},
-      readyAt: new Date().toISOString(),
-    }));
-    writeFileSync(dir + "/mcp-landed.json", JSON.stringify({
-      factoryId: process.env.MSTAR_FACTORY_ID,
-      attemptId,
-      serverName: "factory",
-      protocolVersion: "2025-11-25",
-      landedNs: process.hrtime.bigint().toString(),
-    }));
-    reply(frame.id, { serverInfo: { name: "fake", version: "0" } });
-  }, ${delayMs});
-});
-`;
-  }
-
-  it("keeps a receipt that lands inside the budget after initialize spent part of it", async () => {
-    // The receipt lands ~520 ms after the launch anchor of a 2 s budget, so `initialize` spent part
-    // of that budget before the wait began and the landing is still accepted end to end.
-    const opened = await open(
-      writeFake("carrier-slow-init", writeSlowInitializeBody(520, [MCP_TOOL_NAME])),
-      { initializeTimeoutMs: 10_000, admissionTimeoutMs: 2_000 },
-      factoryContext(),
-      launch(),
-    );
-
-    expect(opened.ok).toBe(true);
-    if (!opened.ok) return;
-    session = opened.session;
-    await expect(session.close()).resolves.toBe("gone");
-  });
-
-  /**
-   * A fake that publishes the receipt and its landing proof, then answers `initialize`. The proof
-   * is stamped relative to the attempt's launch anchor, exactly as the server stamps it, so
-   * `landedOffsetMs` alone decides the verdict.
-   */
-  function writeLandingBody(landedOffsetMs: number): string {
-    return `
-import { readFileSync } from "node:fs";
-on("initialize", (frame) => {
-  const dir = process.env.MSTAR_FACTORY_READY_DIR;
-  const attemptId = JSON.parse(readFileSync(dir + "/attempt.json", "utf8")).attemptId;
-  writeFileSync(dir + "/mcp-ready.json", JSON.stringify({
-    factoryId: process.env.MSTAR_FACTORY_ID,
-    attemptId,
-    serverName: "factory",
-    protocolVersion: "2025-11-25",
-    tools: ${JSON.stringify([MCP_TOOL_NAME])},
-    readyAt: new Date().toISOString(),
-  }));
-  const anchorNs = BigInt(JSON.parse(readFileSync(dir + "/attempt.json", "utf8")).anchorNs);
-  writeFileSync(dir + "/mcp-landed.json", JSON.stringify({
-    factoryId: process.env.MSTAR_FACTORY_ID,
-    attemptId,
-    serverName: "factory",
-    protocolVersion: "2025-11-25",
-    landedNs: (anchorNs + ${landedOffsetMs}n * 1_000_000n).toString(),
-  }));
-  reply(frame.id, { serverInfo: { name: "fake", version: "0" } });
-});
-`;
-  }
-
-  /**
-   * A launch whose attempt anchor is the current reading. Only the parent's clock is controlled
-   * (`performance` + `hrtime`), so the fake child keeps running in real time while the harness
-   * moves its own admission arithmetic past the stop.
-   */
-  function anchoredLaunch(): CarrierLaunch {
-    const carrier = launch();
-    writeFileSync(
-      join(carrier.readyDir, "attempt.json"),
-      JSON.stringify({ attemptId: ATTEMPT, anchorNs: process.hrtime.bigint().toString() }),
-    );
-    return carrier;
-  }
-
-  it("admits a receipt first observed after the stop when its landing proof is in budget", async () => {
-    vi.useFakeTimers({ toFake: ["performance", "hrtime"] });
-    try {
-      const pending = openSdkSession(
-        {
-          home,
-          executable: writeFake("carrier-late-init", writeLandingBody(900)),
-          patch: join(home.identity.path, "sdk.yml"),
-          context: factoryContext(),
-          carrier: anchoredLaunch(),
-        },
-        { initializeTimeoutMs: 60_000, admissionTimeoutMs: 1_000, promptTimeoutMs: 4_000, processLifetimeMs: 10_000 },
-      );
-      // The window is closed before the receipt is even read, so the observation is a late one;
-      // only the landing proof can admit it, and the removed short-circuit would refuse it unread.
-      vi.advanceTimersByTime(1_500);
-      const opened = await pending;
-
-      expect(opened.ok).toBe(true);
-      if (!opened.ok) return;
-      session = opened.session;
-      await expect(session.close()).resolves.toBe("gone");
-    } finally {
-      vi.useRealTimers();
-    }
-  });
-
-  it("refuses the same late observation when the landing proof is past the budget", async () => {
-    vi.useFakeTimers({ toFake: ["performance", "hrtime"] });
-    try {
-      const pending = openSdkSession(
-        {
-          home,
-          executable: writeFake("carrier-late-landed", writeLandingBody(1_200)),
-          patch: join(home.identity.path, "sdk.yml"),
-          context: factoryContext(),
-          carrier: anchoredLaunch(),
-        },
-        { initializeTimeoutMs: 60_000, admissionTimeoutMs: 1_000, promptTimeoutMs: 4_000, processLifetimeMs: 10_000 },
-      );
-      vi.advanceTimersByTime(1_500);
-      const opened = await pending;
-
-      expect(opened.ok).toBe(false);
-      if (opened.ok) return;
-      expect(opened.code).toBe("CARRIER_UNAVAILABLE");
-      expect(opened.reclaim.treeState).toBe("gone");
-    } finally {
-      vi.useRealTimers();
-    }
-  });
-
   it("refuses a session whose receipt never arrives and kills the tree", async () => {
     const opened = await openSdkSession(
       { home, executable: writeFake("carrier-absent"), patch: join(home.identity.path, "sdk.yml"), context: factoryContext(), carrier: launch() },
@@ -1544,6 +1376,67 @@ on("initialize", (frame) => {
     if (opened.ok) return;
     expect(opened.code).toBe("CARRIER_UNAVAILABLE");
     expect(() => readRecord("prompts")).toThrow();
+  });
+
+  it("refuses a session whose client acknowledgement never arrives", async () => {
+    // The server wrote its health receipt; the client never registered, so no session is promptable.
+    const opened = await open(
+      writeFake(
+        "carrier-server-only",
+        `
+import { readFileSync } from "node:fs";
+on("initialize", (frame) => {
+  const dir = process.env.MSTAR_FACTORY_READY_DIR;
+  const attemptId = JSON.parse(readFileSync(dir + "/attempt.json", "utf8")).attemptId;
+  writeFileSync(dir + "/mcp-ready.json", JSON.stringify({
+    factoryId: process.env.MSTAR_FACTORY_ID,
+    attemptId,
+    serverName: "factory",
+    protocolVersion: "2025-11-25",
+    tools: ${JSON.stringify(["escalate_to_human"])},
+    readyAt: new Date().toISOString(),
+  }));
+  reply(frame.id, { serverInfo: { name: "fake", version: "0" } });
+});
+`,
+      ),
+      { admissionTimeoutMs: 200 },
+      factoryContext(),
+      launch(),
+    );
+
+    expect(opened.ok).toBe(false);
+    if (opened.ok) return;
+    expect(opened.code).toBe("CARRIER_UNAVAILABLE");
+    expect(() => readRecord("prompts")).toThrow();
+  });
+
+  it("refuses a cached session prompt after the attempt's connection is lost", async () => {
+    const carrier = launch();
+    const opened = await open(writeFake("carrier-drop", writeReceiptBody([MCP_TOOL_NAME])), {}, factoryContext(), carrier);
+    expect(opened.ok).toBe(true);
+    if (!opened.ok) return;
+    session = opened.session;
+
+    await expect(session.prompt("turn one")).resolves.toMatchObject({ ok: true });
+    expect(readRecord("prompts")).toHaveLength(1);
+
+    // The plugin's monotonic invalidation: the registered tools stay present, only the proof changes.
+    writeFileSync(
+      join(carrier.readyDir, "dsh-closed.json"),
+      JSON.stringify({
+        factoryId: factoryContext().factoryId,
+        attemptId: ATTEMPT,
+        serverName: MCP_SERVER_NAME,
+        state: "closed",
+        reason: "connection-lost",
+        closedAt: new Date().toISOString(),
+      }),
+    );
+
+    await expect(session.prompt("turn two")).resolves.toMatchObject({ ok: false, code: "CARRIER_UNAVAILABLE" });
+    // No second frame reached the tree, so no second provider request could happen.
+    expect(readRecord("prompts")).toHaveLength(1);
   });
 
   it("keeps the frame-failure code when initialize is refused on the carrier path", async () => {

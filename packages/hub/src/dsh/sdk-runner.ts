@@ -6,8 +6,13 @@
 import { createInterface } from "node:readline";
 import { PassThrough } from "node:stream";
 import type { FactoryRuntimeContext } from "@mstar-factory/node";
-import { awaitReadyReceipt, type CarrierLaunch } from "../factory-carrier.ts";
-import { READINESS_WAIT_MS, monotonicNs, readAttemptAnchorNs } from "../factory-mcp/readiness.ts";
+import { awaitCarrierReceipt, type CarrierLaunch, type CarrierHealth } from "../factory-carrier.ts";
+import {
+  acceptCarrierReady,
+  monotonicNs,
+  readAttemptAnchorNs,
+  READINESS_WAIT_MS,
+} from "../factory-mcp/readiness.ts";
 import { guardedEnv } from "./guard.ts";
 import type { ManagedHome } from "./managed-home.ts";
 import {
@@ -70,6 +75,11 @@ export interface ReclaimProof {
 export interface SdkSession {
   /** The process-group id of the launched tree: the key of every proof and record. */
   readonly pgid: number;
+  /**
+   * The factory path's carrier health; absent on a non-factory launch. A cached resident re-checks
+   * it before every prompt, because the pinned client keeps its tools registered after a disconnect.
+   */
+  readonly carrier?: CarrierHealth;
   /** One prompt turn; a second prompt is never sent while one is in flight (the caller serializes). */
   prompt(text: string, cancel?: AbortSignal): Promise<PromptOutcome>;
   /** Protocol `shutdown`, then stdin EOF, SIGTERM, SIGKILL; resolves once the tree is proven gone. */
@@ -93,6 +103,11 @@ export interface SdkRunnerTarget {
   readonly context?: FactoryRuntimeContext;
   /** The attempt whose exact receipt must be accepted before the session is promptable. */
   readonly carrier?: CarrierLaunch;
+  /**
+   * An explicit provider/model for `initialize`; production resolves it from the profile's default
+   * model row, and a local fixture names its mock route here.
+   */
+  readonly model?: { readonly provider: string; readonly model: string };
 }
 
 export interface SdkOpenOptions {
@@ -570,7 +585,10 @@ export async function openSdkSession(target: SdkRunnerTarget, options: SdkOpenOp
     return { ok: false, code: "LAUNCH_FAILED", reclaim: { pgid: child.pid, treeState } };
   }
   const wire = new ResidentWire(child, options.signal);
-  const initialize = wire.send("initialize", { cwd: process.cwd() });
+  const initialize = wire.send("initialize", {
+    cwd: process.cwd(),
+    ...(target.model === undefined ? {} : { provider: target.model.provider, model: target.model.model }),
+  });
   const initTimer = wire.arm(
     admission === null
       ? options.initializeTimeoutMs
@@ -589,12 +607,13 @@ export async function openSdkSession(target: SdkRunnerTarget, options: SdkOpenOp
     return { ok: false, code, reclaim: { pgid: child.pid, treeState } };
   }
 
-  // `initialize` succeeding names the server, not its tool roster: the exact attempt receipt is the
-  // second half of the readiness proof, and no promptable session exists before both. The wait gets
-  // only what remains of the one launch-relative factory admission budget, and it always reads the
-  // receipt: an observation at or past the stop is still admitted on an in-budget landing proof.
+  // `initialize` succeeding names the server, not its tool roster: the plugin's acknowledgement
+  // that the client registered the exact generation is the second half of the proof, and no
+  // promptable session exists before both. The wait gets only what remains of the one
+  // launch-relative factory admission budget, and it always reads the receipt: an observation at or
+  // past the stop is still admitted on an in-budget landing proof.
   if (target.carrier !== undefined && admission !== null) {
-    const verdict = await awaitReadyReceipt({
+    const verdict = await awaitCarrierReceipt({
       readyDir: target.carrier.readyDir,
       expected: target.carrier.expected,
       ...readinessWait(admission, options),
@@ -612,6 +631,13 @@ export async function openSdkSession(target: SdkRunnerTarget, options: SdkOpenOp
   const prompt = async (text: string, cancel?: AbortSignal): Promise<PromptOutcome> => {
     const failure = wire.failure;
     if (failure !== null) return { ok: false, code: failure, partial: null };
+    // A disconnect between turns leaves the tools registered, so the receipt pair is the only proof
+    // the carrier is still alive. The check sits immediately before the frame is written.
+    if (carrier !== undefined && !carrier.ready()) {
+      wire.fail("CARRIER_UNAVAILABLE");
+      await wire.reclaiming;
+      return { ok: false, code: "CARRIER_UNAVAILABLE", partial: null };
+    }
     // A signal already aborted writes no frame; cancellation still owns the tree.
     if (cancel?.aborted === true) {
       wire.fail("CANCELLED");
@@ -643,8 +669,19 @@ export async function openSdkSession(target: SdkRunnerTarget, options: SdkOpenOp
     }
   };
 
+  // The health of the generation this session was admitted on: both ready proofs, no closed receipt.
+  const launched = target.carrier;
+  const carrier: CarrierHealth | undefined =
+    launched === undefined
+      ? undefined
+      : {
+          attemptId: launched.attemptId,
+          ready: () => acceptCarrierReady(launched.readyDir, launched.expected).ok,
+        };
+
   const session: SdkSession = {
     pgid: wire.pgid,
+    ...(carrier === undefined ? {} : { carrier }),
     prompt,
     close: () => wire.close(),
     kill: () => wire.kill(),

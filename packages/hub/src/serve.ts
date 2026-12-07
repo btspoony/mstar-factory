@@ -1,6 +1,7 @@
-import { accessSync, constants, mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
+import { accessSync, constants, mkdtempSync, readFileSync, realpathSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { createRequire } from "node:module";
+import { join, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   acknowledgeAlarm,
@@ -28,6 +29,8 @@ import {
   checkContract,
   checkLaunchComposition,
   contractsFor,
+  defaultModelOf,
+  launchComposition,
   overlayRows as parseOverlayRows,
   type OverlayRow,
   type ProfileContract,
@@ -50,6 +53,31 @@ import { createSigninService, platformOpenUrl, type SigninRuntime, type SigninSe
 import { ensureStateDir, resolveStateDir } from "./state-dir.ts";
 import { createStore } from "./store.ts";
 import { generateToken, publishToken } from "./token.ts";
+
+/** This module's own directory: the packaged entrypoints resolve beside it. */
+const HERE = fileURLToPath(new URL(".", import.meta.url));
+
+/** The MCP client root the factory carrier plugin imports; the pin's own installation provides it. */
+const DSH_MCP_CLIENT_PACKAGE = "@deepseek-ai/dsh-mcp-client";
+
+/**
+ * The exact MCP client root entry the managed runtime itself would load: resolved from the managed
+ * executable so the plugin cannot pick up a second Hub copy, then required to be a readable file
+ * inside the managed home. Anything unresolvable, unreadable, or outside is a pre-claim refusal.
+ * Called again at every admission, so a target that moved or changed after construction refuses.
+ */
+function managedMcpClientEntry(executable: string, home: string): string | null {
+  try {
+    const root = realpathSync(home);
+    const entry = realpathSync(createRequire(executable).resolve(DSH_MCP_CLIENT_PACKAGE));
+    const prefix = root.endsWith(sep) ? root : `${root}${sep}`;
+    if (entry !== root && !entry.startsWith(prefix)) return null;
+    accessSync(entry, constants.R_OK);
+    return statSync(entry).isFile() ? entry : null;
+  } catch {
+    return null;
+  }
+}
 
 const DEFAULT_PORT = 4270;
 const MAX_PORT = 65_535;
@@ -250,6 +278,10 @@ export interface ListenerSeams {
   readonly operatorId?: string;
   /** Test seam for the Hub-owned MCP entrypoint; production is the packaged `factory-mcp/server.ts`. */
   readonly mcpEntry?: string;
+  /** Test seam for the Hub-owned DSH plugin entrypoint; production ships beside the profile overlays. */
+  readonly pluginEntry?: string;
+  /** Test seam for the pinned MCP client root entry; production resolves it from the managed runtime. */
+  readonly mcpClientEntry?: string;
   /** Test seam for the launched profile overlays; production is the tracked `dsh/profiles/*.yml`. */
   readonly profiles?: { readonly headless: string | null; readonly sdk: string | null };
 }
@@ -383,6 +415,8 @@ function productionEpisodes(
   stateDir: string,
   mcpEntryPath?: string,
   profiles?: ListenerSeams["profiles"],
+  pluginEntryPath?: string,
+  mcpClientEntryPath?: string,
 ): {
   readonly service: ForemanEpisodeService;
   readonly alarms: AlarmAccess;
@@ -422,6 +456,15 @@ function productionEpisodes(
     profileOverlayValid(headlessPatch, generation.snapshots.headless, contracts.headless, headlessNormative);
   const sdkProfileValid = (): boolean =>
     profileOverlayValid(sdkPatch, generation.snapshots.sdk, contracts.sdk, sdkNormative);
+  /**
+   * The default model `initialize` must name: the effective `agent-default-model` row, read from the
+   * same composition admission validates. A profile that carries none refuses instead of guessing.
+   */
+  const sdkDefaultModel = (): { readonly provider: string; readonly model: string } | null => {
+    const rows = readOverlayRows(sdkPatch);
+    if (rows === null) return null;
+    return defaultModelOf(launchComposition(generation.snapshots.sdk, rows));
+  };
   // Trusted tenancy: the resolver is the only factory-root authority, and its notepad owner is
   // opened once per factory before any claim. A resolution failure is a pre-admission refusal.
   // One registry carries both halves, so a route and an episode can never disagree about which
@@ -471,13 +514,27 @@ function productionEpisodes(
   };
   // The one Hub-owned MCP entrypoint the profile row launches with this process's Node.
   const mcpEntry = mcpEntryPath ?? fileURLToPath(new URL("./factory-mcp/server.ts", import.meta.url));
-  const carrierEntryReady = (): boolean => {
+  // The row names this file relatively, so it must live beside the tracked profile overlays.
+  const pluginEntry = pluginEntryPath ?? join(HERE, "dsh", "profiles", "factory-carrier-plugin.ts");
+  // The plugin imports exactly one client copy: the one inside the managed runtime the Hub launches.
+  const mcpClientEntry = mcpClientEntryPath ?? managedMcpClientEntry(runtime.executable, runtime.dshHome.path);
+  const readableFile = (path: string): boolean => {
     try {
-      accessSync(mcpEntry, constants.R_OK);
-      return statSync(mcpEntry).isFile();
+      accessSync(path, constants.R_OK);
+      return statSync(path).isFile();
     } catch {
       return false;
     }
+  };
+  /**
+   * Admission-time prerequisites. The client target is re-resolved and containment-checked on every
+   * call: a package that moved, became a link out of the home, or disappeared after construction
+   * refuses before the claim, never after a launched plugin resolved something else.
+   */
+  const carrierEntryReady = (): boolean => {
+    if (!readableFile(mcpEntry) || !readableFile(pluginEntry)) return false;
+    const current = mcpClientEntryPath ?? managedMcpClientEntry(runtime.executable, runtime.dshHome.path);
+    return current !== null && current === mcpClientEntry && readableFile(current);
   };
   // The same owner the episodes hold: a Route can read or acknowledge, never open a second handle.
   const alarms = factoryAlarms((factoryId) => {
@@ -493,7 +550,17 @@ function productionEpisodes(
   const carrierFor = (factoryId: FactoryId): FactoryCarrier | undefined => {
     const entry = openFor(factoryId);
     if (!entry.ok) return undefined;
-    return createFactoryCarrier({ context: entry.value.context, db: entry.value.owner.db, mcpEntry });
+    // The attempt's env carries the exact entry resolved at this composition, and admission
+    // re-proves that same target before every launch.
+    return mcpClientEntry === null
+      ? undefined
+      : createFactoryCarrier({
+          context: entry.value.context,
+          db: entry.value.owner.db,
+          mcpEntry,
+          pluginEntry,
+          mcpClientEntry,
+        });
   };
   // One resident target per factory: its restart accounting runs at construction, before its first turn.
   const residents = new Map<FactoryId, ResidentEpisode>();
@@ -510,7 +577,8 @@ function productionEpisodes(
       lease,
       open: (signal, onLaunched, launch) => {
         const context = contextFor(factoryId);
-        if (!context.ok || sdkPatch === null) {
+        const model = sdkDefaultModel();
+        if (!context.ok || sdkPatch === null || model === null) {
           return Promise.resolve({ ok: false, code: "LAUNCH_FAILED", reclaim: { pgid: null, treeState: null } });
         }
         return openSdkSession(
@@ -519,6 +587,7 @@ function productionEpisodes(
             executable: runtime.executable,
             patch: sdkPatch,
             context: context.value,
+            model,
             ...(launch === undefined ? {} : { carrier: launch }),
           },
           {
@@ -534,7 +603,7 @@ function productionEpisodes(
       carrier,
       // The tenancy and entry checks ride the existing pre-episode assertion: they run before the
       // first claim, so a later loss is a pre-claim refusal, never an ungated launch.
-      assert: () => carrierEntryReady() && sdkProfileValid() && contextFor(factoryId).ok,
+      assert: () => carrierEntryReady() && sdkProfileValid() && sdkDefaultModel() !== null && contextFor(factoryId).ok,
       onAlarm: residentAlarm,
     });
     residents.set(factoryId, target);
@@ -629,7 +698,15 @@ export async function startListener(
       if (seams.createEpisodes !== undefined) {
         episodes = seams.createEpisodes(runtime, db, state.dir);
       } else {
-        const composed = productionEpisodes(runtime, db, state.dir, seams?.mcpEntry, seams?.profiles);
+        const composed = productionEpisodes(
+          runtime,
+          db,
+          state.dir,
+          seams?.mcpEntry,
+          seams?.profiles,
+          seams?.pluginEntry,
+          seams?.mcpClientEntry,
+        );
         episodes = composed?.service;
         alarms = composed?.alarms;
         prepare = composed?.prepare;

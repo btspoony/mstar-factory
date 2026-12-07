@@ -2327,6 +2327,8 @@ describe("carrier readiness after claim", () => {
         return {
           attemptId,
           mcpEntry: "/hub/factory-mcp/server.ts",
+          pluginEntry: "/hub/dsh/profiles/factory-carrier-plugin.ts",
+          mcpClientEntry: "/managed/runtime/node_modules/@deepseek-ai/dsh-mcp-client/lib/index.js",
           readyDir: `/ready/${attemptId}`,
           expected: {
             factoryId: FACTORY,
@@ -2348,6 +2350,11 @@ describe("carrier readiness after claim", () => {
           message: OUTCOME_CARRIER_UNAVAILABLE_NO_ALARM,
         };
       },
+      recordUnavailableAlarm: (attemptId: string) => {
+        recorded.push(attemptId);
+        return null;
+      },
+      health: (attemptId: string) => ({ attemptId, ready: () => true }),
     };
   }
 

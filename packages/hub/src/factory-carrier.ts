@@ -1,7 +1,8 @@
 /**
  * Per-factory composition of the MCP carrier: the attempt-scoped ready directory and launch
- * environment, the readiness gate, and the one durable carrier-unavailable outcome. Tool business
- * logic stays in the Plan 32 core; this module only composes the channel.
+ * environment, the dual-proof readiness gate, the cached-resident health check, and the one durable
+ * carrier-unavailable outcome. Tool business logic stays in the Plan 32 core; this module only
+ * composes the channel.
  */
 import {
   recordAlarm,
@@ -10,16 +11,13 @@ import {
   type FactoryRuntimeContext,
 } from "@mstar-factory/node";
 import {
+  acceptCarrierReady,
+  awaitCarrierReady,
+  attemptReadyDir,
   createAttemptReadyDir,
   MCP_PROTOCOL_VERSION,
   MCP_SERVER_NAME,
   MCP_TOOL_NAME,
-  READINESS_WAIT_MS,
-  acceptReadyReceipt,
-  monotonicNs,
-  readAttemptAnchorNs,
-  readLandingNs,
-  readReadyReceipt,
   type ReceiptExpectation,
   type ReceiptVerdict,
 } from "./factory-mcp/readiness.ts";
@@ -31,15 +29,33 @@ export const CARRIER_UNAVAILABLE_OUTCOME =
 export const CARRIER_UNAVAILABLE_OUTCOME_NO_ALARM =
   "The factory action carrier is unavailable. No action was taken and no model request was sent. The operator alarm could not be durably recorded.";
 
-/** What one launch needs: the exact entrypoint, the attempt directory, and the receipt it must produce. */
-export interface CarrierLaunch {
+/** The trusted paths one factory's DSH child receives; the profile row's name and args come from here. */
+export interface FactoryCarrierEnv {
+  /** The Hub-owned MCP server entrypoint the stdio row launches. */
   readonly mcpEntry: string;
+  /** The Hub-owned DSH plugin entrypoint the profile row names. */
+  readonly pluginEntry: string;
+  /** The pinned `@deepseek-ai/dsh-mcp-client` root entry the plugin imports. */
+  readonly mcpClientEntry: string;
+  /** The attempt-scoped readiness directory. */
   readonly readyDir: string;
+}
+
+/** What one launch needs: the trusted paths, the attempt directory, and the receipts it must produce. */
+export interface CarrierLaunch extends FactoryCarrierEnv {
+  readonly attemptId: string;
   readonly expected: ReceiptExpectation;
 }
 
 export interface CarrierAttempt extends CarrierLaunch {
   readonly attemptId: string;
+}
+
+/** Synchronous carrier health of one cached resident: both proofs valid and no closed receipt. */
+export interface CarrierHealth {
+  readonly attemptId: string;
+  /** False when either ready proof is absent/mismatched or a matching closed receipt exists. */
+  ready(): boolean;
 }
 
 /** The product-visible outcome of a post-claim, pre-provider readiness failure. */
@@ -53,10 +69,17 @@ export interface CarrierUnavailableOutcome {
 }
 
 export interface FactoryCarrier {
-  /** Creates the attempt directory and its `attempt.json`; a failure is the caller's readiness failure. */
+  /** Creates the attempt directory and resets every receipt; a failure is the caller's readiness failure. */
   attempt(attemptId: string): CarrierAttempt;
   /** Records one deduplicated `CARRIER_UNAVAILABLE` alarm for the attempt. */
   unavailable(attemptId: string): CarrierUnavailableOutcome;
+  /**
+   * Records the same deduplicated alarm without constructing a pre-provider outcome: the
+   * between-turn disconnect already spent a provider request, so its refusal copy must not be reused.
+   */
+  recordUnavailableAlarm(attemptId: string): AlarmProjection | null;
+  /** Reads both ready proofs and the closed receipt; used to gate a cached resident before a claim. */
+  health(attemptId: string): CarrierHealth;
 }
 
 export interface FactoryCarrierOptions {
@@ -64,10 +87,14 @@ export interface FactoryCarrierOptions {
   readonly db: FactoryNotepadDb;
   /** Absolute path to the Hub-owned MCP server entrypoint. */
   readonly mcpEntry: string;
+  /** Absolute path to the Hub-owned DSH plugin entrypoint. */
+  readonly pluginEntry: string;
+  /** Absolute path to the pinned MCP client root entrypoint. */
+  readonly mcpClientEntry: string;
 }
 
 export function createFactoryCarrier(options: FactoryCarrierOptions): FactoryCarrier {
-  const { context, db, mcpEntry } = options;
+  const { context, db, mcpEntry, pluginEntry, mcpClientEntry } = options;
   const expected = (attemptId: string): ReceiptExpectation => ({
     factoryId: context.factoryId,
     attemptId,
@@ -75,35 +102,48 @@ export function createFactoryCarrier(options: FactoryCarrierOptions): FactoryCar
     protocolVersion: MCP_PROTOCOL_VERSION,
     tools: [MCP_TOOL_NAME],
   });
+  const alarm = (attemptId: string): AlarmProjection | null => {
+    try {
+      const recorded = recordAlarm(db, {
+        factoryId: context.factoryId,
+        source: { code: "CARRIER_UNAVAILABLE", attemptId },
+      });
+      return recorded.ok ? recorded.value.alarm : null;
+    } catch {
+      return null;
+    }
+  };
   return {
     attempt(attemptId) {
       return {
         attemptId,
         mcpEntry,
+        pluginEntry,
+        mcpClientEntry,
         readyDir: createAttemptReadyDir(context.factoryDir, attemptId),
         expected: expected(attemptId),
       };
     },
     unavailable(attemptId) {
-      try {
-        const recorded = recordAlarm(db, {
-          factoryId: context.factoryId,
-          source: { code: "CARRIER_UNAVAILABLE", attemptId },
-        });
-        if (recorded.ok) {
-          return {
-            outcome: "aborted",
-            reason: "carrier-unavailable",
-            actionTaken: false,
-            providerRequested: false,
-            alarm: recorded.value.alarm,
-            message: CARRIER_UNAVAILABLE_OUTCOME,
-          };
-        }
-      } catch {
-        // Unconfirmed persistence takes the no-alarm copy below.
-      }
-      return noAlarmOutcome();
+      const recorded = alarm(attemptId);
+      if (recorded === null) return noAlarmOutcome();
+      return {
+        outcome: "aborted",
+        reason: "carrier-unavailable",
+        actionTaken: false,
+        providerRequested: false,
+        alarm: recorded,
+        message: CARRIER_UNAVAILABLE_OUTCOME,
+      };
+    },
+    recordUnavailableAlarm: (attemptId) => alarm(attemptId),
+    health(attemptId) {
+      const receiptExpected = expected(attemptId);
+      return {
+        attemptId,
+        // Read-only: health must never reset or create the attempt directory.
+        ready: () => acceptCarrierReady(attemptReadyDir(context.factoryDir, attemptId), receiptExpected).ok,
+      };
     },
   };
 }
@@ -129,74 +169,20 @@ export function carrierUnavailable(
 }
 
 /**
- * Waits for the attempt's exact receipt. A stale attempt directory was reset by the Hub before
- * launch, so only this attempt's server can write the accepted file. Cancellation, a dead channel,
- * and the launch-relative deadline are terminal: a matching receipt first seen after any of them
- * cannot reopen admission. `timeoutMs: 0` is an explicit single immediate check, used to read the
- * current state without waiting.
- *
- * A receipt first observed at the bound is still admitted when it proves timely arrival: the
- * writer's landing proof (`mcp-landed.json`, sampled from `process.hrtime` on the same host only
- * after the atomic link published the receipt) must fall inside the budget. The budget and its
- * anchor are the caller's: `budgetMs` measures the whole factory budget from the attempt's launch
- * anchor in `attempt.json` (the SDK channel, where `initialize` spends the same budget), while its
- * absence measures this wait from its own monotonic start (the headless channel). Neither the wall
- * clock nor a filesystem timestamp takes part, so a stepped clock cannot change the verdict, and a
- * missing, partial or foreign proof fails closed.
+ * Waits for the attempt's dual ready proof. A stale attempt directory was reset by the Hub before
+ * launch, so only this attempt's own processes can write the accepted files. Cancellation, a dead
+ * channel, the launch-relative deadline, and a closed receipt are terminal.
  */
-export async function awaitReadyReceipt(input: {
+export async function awaitCarrierReceipt(input: {
   readonly readyDir: string;
   readonly expected: ReceiptExpectation;
   readonly timeoutMs?: number;
-  /**
-   * The absolute local deadline in `performance.now()` units. A channel that already spent part of
-   * its budget before waiting passes the shared deadline instead of a fresh timeout.
-   */
-  readonly deadlineAt?: number;
-  /**
-   * The whole factory budget the landing proof is measured against, from the attempt's launch
-   * anchor. Omitted, the proof is measured from this wait's own monotonic start.
-   */
-  readonly budgetMs?: number;
   readonly pollMs?: number;
   readonly signal?: AbortSignal;
-  /** The channel died (child exited or the wire latched): stop waiting on a receipt that cannot come. */
+  /** The channel died (child exited or the wire latched): stop waiting on a proof that cannot come. */
   readonly stop?: () => boolean;
-  /** The receipt read; the controlled-clock seam defaults to the file read. */
-  readonly readReceipt?: (readyDir: string) => unknown;
-  /** The proof clock; the controlled-clock seam defaults to the host's `process.hrtime`. */
-  readonly nowNs?: () => bigint;
+  /** The one launch-relative admission bound the caller will also recheck at handoff. */
+  readonly deadline?: number;
 }): Promise<ReceiptVerdict> {
-  const timeoutMs = input.timeoutMs ?? READINESS_WAIT_MS;
-  const pollMs = input.pollMs ?? 50;
-  const readReceipt = input.readReceipt ?? readReadyReceipt;
-  const immediate = input.deadlineAt === undefined && timeoutMs <= 0;
-  // `performance.now()` is monotonic: a wall-clock jump cannot extend the admission bound.
-  const deadline = input.deadlineAt ?? performance.now() + Math.max(0, timeoutMs);
-  // Sub-millisecond remainders from the caller's own budget are floored, never rounded up.
-  const budgetNs = BigInt(Math.max(0, Math.floor(input.budgetMs ?? timeoutMs))) * 1_000_000n;
-  // A local wait is anchored where it starts; a launch-wide budget is anchored in `attempt.json`.
-  const localAnchorNs = input.budgetMs === undefined ? (input.nowNs ?? monotonicNs)() : null;
-  for (;;) {
-    if (input.signal?.aborted === true) return { ok: false, reason: "cancelled" };
-    if (input.stop?.() === true) return { ok: false, reason: "stopped" };
-    const verdict = acceptReadyReceipt(readReceipt(input.readyDir), input.expected);
-    // Sampled after the read: a read that stalls past the bound must not be judged by an earlier
-    // sample, or a receipt linked after the deadline would still look timely.
-    const seenAt = performance.now();
-    if (verdict.ok) {
-      // Observed inside the window: the observation itself proves timely arrival.
-      if (immediate || seenAt < deadline) return verdict;
-      // First observed at or past the bound: only the post-link landing proof admits it, and only
-      // when that landing falls inside the caller's budget counted from that budget's own anchor.
-      const anchorNs = localAnchorNs ?? readAttemptAnchorNs(input.readyDir);
-      const landedNs = readLandingNs(input.readyDir, input.expected);
-      const landedInBudget =
-        anchorNs !== null && landedNs !== null && landedNs >= anchorNs && landedNs - anchorNs <= budgetNs;
-      return landedInBudget ? verdict : { ok: false, reason: "expired" };
-    }
-    if (immediate) return verdict;
-    if (seenAt >= deadline) return { ok: false, reason: "expired" };
-    await new Promise((resolve) => setTimeout(resolve, Math.min(pollMs, deadline - seenAt)));
-  }
+  return awaitCarrierReady(input);
 }

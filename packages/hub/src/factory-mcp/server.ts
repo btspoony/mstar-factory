@@ -31,7 +31,7 @@ import {
   FACTORY_READY_DIR_ENV,
   MCP_SERVER_NAME,
   MCP_TOOL_NAME,
-  writeReadyReceipt,
+  writeServerReadyReceipt,
 } from "./readiness.ts";
 
 /** The profile row's `toolCallTimeoutMs`: how long EOF waits for an in-flight call before abort. */
@@ -187,25 +187,15 @@ export async function activateFactoryMcpServer(
     // never writes a receipt, so the Hub gate refuses instead of accepting a false proof.
     const protocolVersion = server.getNegotiatedProtocolVersion();
     if (owner !== null && protocolVersion !== undefined) {
-      try {
-        const written = writeReadyReceipt({
-          readyDir,
-          factoryId: owner.factoryId,
-          protocolVersion,
-          tools: [MCP_TOOL_NAME],
-        });
-        if (written === "refused") {
-          process.stderr.write("factory-mcp: the readiness receipt was not written\n");
-        } else if (written === "unproven") {
-          // The receipt is on disk and can admit the turn; only its landing time is missing.
-          process.stderr.write(
-            "factory-mcp: the readiness receipt was written, but its landing proof could not be\n",
-          );
-        }
-      } catch {
-        // An I/O fault (ENOENT/EACCES/ENOSPC) must not reject the one request that proves
-        // readiness; the gate still refuses, so the answer and the diagnostic stay controlled.
-        process.stderr.write("factory-mcp: the readiness receipt write failed\n");
+      // Server-health evidence only: the client's registration acknowledgement is what admits input.
+      const written = writeServerReadyReceipt({
+        readyDir,
+        factoryId: owner.factoryId,
+        protocolVersion,
+        tools: [MCP_TOOL_NAME],
+      });
+      if (written === "refused") {
+        process.stderr.write("factory-mcp: the readiness receipt was not written\n");
       }
     }
     return { tools: [TOOL] };

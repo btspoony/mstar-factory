@@ -1,6 +1,5 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import {
-  chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -33,9 +32,7 @@ import {
   MCP_PROTOCOL_VERSION,
   MCP_SERVER_NAME,
   MCP_TOOL_NAME,
-  readReadyReceipt,
-  readyLandingPath,
-  readyReceiptPath,
+  serverReadyReceiptPath,
 } from "./readiness.js";
 import { activateFactoryMcpServer } from "./server.js";
 
@@ -254,8 +251,6 @@ function frameQueue(output: PassThrough): FrameQueue {
 
 const dirs: string[] = [];
 const servers: ChildProcessWithoutNullStreams[] = [];
-// A root read-only bit still permits the write, so the fault cannot be provoked there.
-const isRoot = typeof process.getuid === "function" && process.getuid() === 0;
 
 afterEach(async () => {
   for (const child of servers.splice(0)) {
@@ -270,11 +265,11 @@ describe("factory MCP stdio server", () => {
     const readyDir = createAttemptReadyDir(factory.factoryDir, "episode-1:1");
     const server = startServer(readyDir, factory);
 
-    expect(existsSync(readyReceiptPath(readyDir))).toBe(false);
+    expect(existsSync(serverReadyReceiptPath(readyDir))).toBe(false);
     const initialized = await server.initialize();
     expect(initialized.protocolVersion).toBe("2025-11-25");
     expect(initialized.serverInfo?.name).toBe(MCP_SERVER_NAME);
-    expect(existsSync(readyReceiptPath(readyDir))).toBe(false);
+    expect(existsSync(serverReadyReceiptPath(readyDir))).toBe(false);
 
     const tools = await server.listTools();
     expect(tools).toHaveLength(1);
@@ -289,7 +284,7 @@ describe("factory MCP stdio server", () => {
       additionalProperties: false,
     });
 
-    const receipt = JSON.parse(readFileSync(readyReceiptPath(readyDir), "utf8")) as unknown;
+    const receipt = JSON.parse(readFileSync(serverReadyReceiptPath(readyDir), "utf8")) as unknown;
     expect(acceptReadyReceipt(receipt, {
       factoryId: factory.factoryId,
       attemptId: "episode-1:1",
@@ -482,60 +477,22 @@ describe("factory MCP stdio server", () => {
     expect(await second.close()).toBe(0);
   });
 
-  it("logs the published receipt when only its landing proof could not be written", async () => {
-    const factory = newFactory();
-    const readyDir = createAttemptReadyDir(factory.factoryDir, "unproven:1");
-    // A directory at the proof's path makes the link fail after the receipt is already published.
-    mkdirSync(readyLandingPath(readyDir));
-    const server = startServer(readyDir, factory);
-    await server.initialize();
-
-    expect(await server.listTools()).toHaveLength(1);
-    expect(readReadyReceipt(readyDir)).not.toBeNull();
-    expect(server.stderr()).toContain("the readiness receipt was written");
-    expect(server.stderr()).not.toContain("the readiness receipt was not written");
-    expect(await server.close()).toBe(0);
-  });
-
   it("never overwrites another attempt's receipt and exits on stdio EOF", async () => {
     const factory = newFactory();
     const readyDir = createAttemptReadyDir(factory.factoryDir, "conflict:1");
     const firstServer = startServer(readyDir, factory);
     await firstServer.initialize();
     await firstServer.listTools();
-    const stored = readFileSync(readyReceiptPath(readyDir), "utf8");
+    const stored = readFileSync(serverReadyReceiptPath(readyDir), "utf8");
     expect(await firstServer.close()).toBe(0);
 
     writeFileSync(join(readyDir, "attempt.json"), JSON.stringify({ attemptId: "conflict:2" }));
     const secondServer = startServer(readyDir, factory);
     await secondServer.initialize();
     expect(await secondServer.listTools()).toHaveLength(1);
-    expect(readFileSync(readyReceiptPath(readyDir), "utf8")).toBe(stored);
+    expect(readFileSync(serverReadyReceiptPath(readyDir), "utf8")).toBe(stored);
     expect(secondServer.stderr()).toContain("readiness receipt was not written");
     expect(await secondServer.close()).toBe(0);
-  });
-
-  it.skipIf(isRoot)("answers tools/list and logs a controlled refusal when the receipt write fails", async () => {
-    const factory = newFactory();
-    const readyDir = createAttemptReadyDir(factory.factoryDir, "unwritable:1");
-    const server = startServer(readyDir, factory);
-    await server.initialize();
-    // The attempt file stays readable; only the receipt write can fail.
-    chmodSync(readyDir, 0o500);
-    try {
-      expect(await server.listTools()).toHaveLength(1);
-      expect(existsSync(readyReceiptPath(readyDir))).toBe(false);
-      // stderr arrives on its own pipe, so the diagnostic is awaited rather than assumed ordered.
-      for (let waited = 0; waited < 1_000 && !server.stderr().includes("readiness receipt write failed"); waited += 20) {
-        await new Promise<void>((resolve) => setTimeout(resolve, 20));
-      }
-      expect(server.stderr()).toContain("factory-mcp: the readiness receipt write failed");
-      // The fault stayed a request-level diagnostic: the session still serves the one tool.
-      expect((await server.call({ requestId: "no-receipt", reasonCode: "BLOCKED" })).status).toBe("escalated");
-    } finally {
-      chmodSync(readyDir, 0o700);
-    }
-    expect(await server.close()).toBe(0);
   });
 
   it("serves the tool but writes no receipt when the attempt id is absent", async () => {
@@ -546,7 +503,7 @@ describe("factory MCP stdio server", () => {
     await server.initialize();
 
     expect(await server.listTools()).toHaveLength(1);
-    expect(existsSync(readyReceiptPath(readyDir))).toBe(false);
+    expect(existsSync(serverReadyReceiptPath(readyDir))).toBe(false);
     expect(await server.close()).toBe(0);
   });
 
@@ -557,7 +514,7 @@ describe("factory MCP stdio server", () => {
 
     await server.initialize();
     expect(await server.listTools()).toHaveLength(1);
-    expect(existsSync(readyReceiptPath(readyDir))).toBe(false);
+    expect(existsSync(serverReadyReceiptPath(readyDir))).toBe(false);
 
     const invalid: readonly [string, unknown][] = [
       ["summary", { requestId: "bad", reasonCode: "BLOCKED", summary: "legacy summary" }],
@@ -587,7 +544,7 @@ describe("factory MCP stdio server", () => {
     }
     expect((await server.call({ requestId: "bad", reasonCode: "BLOCKED", summary: "x" })).requestId).toBe("bad");
     expect((await server.call({ requestId: "", reasonCode: "BLOCKED" })).requestId).toBe("");
-    expect(existsSync(readyReceiptPath(readyDir))).toBe(false);
+    expect(existsSync(serverReadyReceiptPath(readyDir))).toBe(false);
     expect(existsSync(join(factory.factoryDir, "notepad.sqlite"))).toBe(false);
     expect(readdirSync(factory.factoryDir)).toEqual(["runtime"]);
 
@@ -615,7 +572,7 @@ describe("factory MCP stdio server", () => {
 
     await server.initialize();
     expect(await server.listTools()).toHaveLength(1);
-    expect(existsSync(readyReceiptPath(readyDir))).toBe(false);
+    expect(existsSync(serverReadyReceiptPath(readyDir))).toBe(false);
 
     const invalid: readonly [string, unknown][] = [
       ["summary", { requestId: "bad", reasonCode: "BLOCKED", summary: "legacy summary" }],
@@ -643,7 +600,7 @@ describe("factory MCP stdio server", () => {
       expect(refused.alarm, name).toBeNull();
       expect(refused.message, name).toBe("The escalation was refused. No new alarm was recorded.");
     }
-    expect(existsSync(readyReceiptPath(readyDir))).toBe(false);
+    expect(existsSync(serverReadyReceiptPath(readyDir))).toBe(false);
     expect(readdirSync(factory.factoryDir).sort()).toEqual(["notepad.sqlite", "runtime"]);
 
     const receipt = await server.call({ requestId: "pre-2", reasonCode: "ACTION_REQUIRED" });
