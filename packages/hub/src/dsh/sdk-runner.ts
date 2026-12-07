@@ -57,7 +57,13 @@ export interface PromptResult {
 
 export type PromptOutcome =
   | { readonly ok: true; readonly result: PromptResult }
-  | { readonly ok: false; readonly code: SdkRunnerCode; readonly partial: PromptResult | null };
+  | {
+      readonly ok: false;
+      readonly code: SdkRunnerCode;
+      readonly partial: PromptResult | null;
+      /** No `session/prompt` frame was written: the carrier readiness check refused before the write. */
+      readonly preWriteCarrierRefusal?: true;
+    };
 
 /** What a failed open or a closed session proved about the tree it launched. */
 export interface ReclaimProof {
@@ -599,20 +605,29 @@ export async function openSdkSession(target: SdkRunnerTarget, options: SdkOpenOp
   }
 
   const prompt = async (text: string, cancel?: AbortSignal): Promise<PromptOutcome> => {
+    // An operator cancel outranks the carrier readiness refusal, as it outranks every launch
+    // refusal: an already-aborted signal writes no frame and stays a cancellation, never a
+    // pre-provider carrier outcome. Cancellation still owns the tree.
+    if (cancel?.aborted === true) {
+      wire.fail("CANCELLED");
+      await wire.reclaiming;
+      return { ok: false, code: "CANCELLED", partial: null };
+    }
     const failure = wire.failure;
-    if (failure !== null) return { ok: false, code: failure, partial: null };
+    if (failure !== null) {
+      return {
+        ok: false,
+        code: failure,
+        partial: null,
+        ...(failure === "CARRIER_UNAVAILABLE" ? { preWriteCarrierRefusal: true as const } : {}),
+      };
+    }
     // A disconnect between turns leaves the tools registered, so the receipt pair is the only proof
     // the carrier is still alive. The check sits immediately before the frame is written.
     if (carrier !== undefined && !carrier.ready()) {
       wire.fail("CARRIER_UNAVAILABLE");
       await wire.reclaiming;
-      return { ok: false, code: "CARRIER_UNAVAILABLE", partial: null };
-    }
-    // A signal already aborted writes no frame; cancellation still owns the tree.
-    if (cancel?.aborted === true) {
-      wire.fail("CANCELLED");
-      await wire.reclaiming;
-      return { ok: false, code: "CANCELLED", partial: null };
+      return { ok: false, code: "CARRIER_UNAVAILABLE", partial: null, preWriteCarrierRefusal: true };
     }
     const turn = wire.beginTurn();
     // The caller serializes; a second in-flight prompt is refused, never queued.

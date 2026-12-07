@@ -493,6 +493,7 @@ export function createResidentEpisode(deps: ResidentDeps): ResidentEpisode {
     reason: SealReason,
     at: string,
     partial: PromptResult | null = null,
+    outcomeText: string = OUTCOME_TURN_ABORTED,
   ): Promise<void> => {
     // A failed turn keeps whatever it had already streamed. The partial reply and its aborted
     // outcome are written in one transaction, so recovery can never see an orphan reply row and
@@ -501,7 +502,7 @@ export function createResidentEpisode(deps: ResidentDeps): ResidentEpisode {
     const base = { factoryId, wakeId: state.episodeId, attempt: handle.ordinal, occurredAt: at };
     appendArchiveEntries(db, [
       ...(observed.length === 0 ? [] : [{ ...base, kind: "reply" as const, text: observed }]),
-      { ...base, kind: "outcome" as const, text: OUTCOME_TURN_ABORTED },
+      { ...base, kind: "outcome" as const, text: outcomeText },
     ]);
     let proof: TreeState = "unverified";
     try {
@@ -576,6 +577,16 @@ export function createResidentEpisode(deps: ResidentDeps): ResidentEpisode {
 
     // Any non-completed turn leaves a session the driver no longer trusts (a refusal reclaims its
     // tree): the proof comes from the reclaim ladder and the episode never reuses the session.
+    // A carrier refusal that wrote no frame is pre-provider only while this session has prompted
+    // nothing: it takes the shared outcome and alarm, never the generic abort. A session that already
+    // prompted stays on the aborted copy and records only the deduplicated alarm.
+    if (!outcome.ok && outcome.preWriteCarrierRefusal === true) {
+      const attemptId = `${state.episodeId}:${handle.ordinal}`;
+      const failure = first ? carrierUnavailable(carrier, attemptId) : undefined;
+      if (failure === undefined) alarmDead(attemptId);
+      await failTurn(state, handle, session, pendingSeal ?? "turn-failed", timestamp(), result, failure?.message);
+      return;
+    }
     await failTurn(state, handle, session, pendingSeal ?? "turn-failed", timestamp(), result);
   };
 
