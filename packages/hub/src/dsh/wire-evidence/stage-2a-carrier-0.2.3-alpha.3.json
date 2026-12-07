@@ -634,7 +634,7 @@
     },
     {
       "id": "terminal-first-launch-relative-admission",
-      "contract": "one launch-relative admission bound is anchored at launch entry before setup; a supplied absolute deadline is authoritative over timeoutMs in every mode and is checked at entry and after every proof read; terminal state is resampled at handoff; the SDK passes the original deadline through initialize, dual-proof acceptance and the first prompt",
+      "contract": "one launch-relative admission bound is anchored at launch entry before setup; a supplied absolute deadline is authoritative over timeoutMs in every mode, and the waiter samples the clock after each proof read so a stalled read is not judged by an earlier sample; a proof first observed at or past the bound is admitted only when both post-link landing proofs fall inside the budget from the attempt's launch anchor; terminal state is resampled at handoff; the SDK passes the original deadline through initialize, dual-proof acceptance and the first prompt, and the caller enforces it unless the waiter returned the explicit proof-admitted verdict",
       "tests": [
         "packages/hub/src/factory-carrier.test.ts::refuses a proof read at the deadline boundary",
         "packages/hub/src/dsh/runner.test.ts::writes no stdin when the deadline expires inside the final receipt read",
@@ -643,7 +643,7 @@
         "packages/hub/src/dsh/sdk-runner.test.ts::gives the carrier path one 15 s budget from the attempt's launch anchor",
         "packages/hub/src/dsh/sdk-runner.test.ts::caps the carrier initialize by the admission budget",
         "packages/hub/src/dsh/sdk-runner.test.ts::spends launch/setup before the driver starts out of the carrier admission budget",
-        "packages/hub/src/dsh/sdk-runner.test.ts::refuses proofs a re-anchored relative window would still accept",
+        "packages/hub/src/dsh/sdk-runner.test.ts::opens and prompts a receipt whose landing proof admits it past the bound",
         "packages/hub/src/factory-carrier.test.ts::refuses valid proofs when the explicit deadline has expired, even at timeoutMs 0",
         "packages/hub/src/factory-carrier.test.ts::rejects valid proofs first read across the absolute deadline"
       ],
@@ -877,16 +877,17 @@
     ]
   },
   "c3Deadline": {
-    "waiterAuthority": "a supplied absolute deadline (performance.now units) is authoritative over any timeoutMs-derived bound in every mode; timeoutMs 0/negative cannot turn an expired deadline into an immediate accept; the bound is checked at entry and after every successful proof read, and a proof accepted past it returns {ok:false, reason:'expired'}",
+    "waiterAuthority": "a supplied absolute deadline (performance.now units) is authoritative over any timeoutMs-derived bound in every mode; timeoutMs 0/negative cannot turn an expired deadline into an immediate accept; the waiter samples the clock after every proof read and may admit a proof first observed after the bound when both post-link landing proofs fall inside the budget from the attempt's launch anchor; the SDK caller enforces the deadline at handoff and the first prompt unless the wait returned the explicit proof-admitted verdict (admittedAfterDeadline)",
     "immediateMode": "timeoutMs <= 0 is a single immediate check only when no deadline is supplied; timeoutMs without a deadline remains a supported derived-bound form for timeout-only checks and relative waits (I-000268 residual R1)",
     "sdkBinding": "openSdkSession passes the original admission.deadline to awaitCarrierReceipt, not a relative remainder; initialize, dual-proof acceptance and the first session/prompt handoff all evaluate that one launch-derived value",
     "regressions": [
-      "packages/hub/src/dsh/sdk-runner.test.ts::refuses proofs a re-anchored relative window would still accept",
+      "packages/hub/src/dsh/sdk-runner.test.ts::opens and prompts a receipt whose landing proof admits it past the bound",
       "packages/hub/src/factory-carrier.test.ts::refuses valid proofs when the explicit deadline has expired, even at timeoutMs 0",
       "packages/hub/src/factory-carrier.test.ts::rejects valid proofs first read across the absolute deadline"
     ],
     "validation": {
-      "head": "ae5fc9b21794c8e00318023b737b1b9c7ef8fb0a (integrated at 20a2fad8cc17b62856b786c479c8ff945744e531; corpus commit 16ac69d)",
+      "head": "ae5fc9b21794c8e00318023b737b1b9c7ef8fb0a",
+      "note": "integrated at 20a2fad8cc17b62856b786c479c8ff945744e531; corpus commit 16ac69d",
       "focusedHub": 126,
       "pinnedE2e": 6,
       "typechecks": [
@@ -895,8 +896,8 @@
       ],
       "oxlint": "exit 0, no output",
       "diffCheck": "clean",
-      "source": "qc3-deadline-fix-report and Approved qc3-deadline-fix-review at ae5fc9b; no full suite ran at 20a2fad"
+      "source": "qc3-deadline-fix-report and Approved qc3-deadline-fix-review at ae5fc9b; the 126 focused Hub tests and 6 pinned e2e are that head's pre-proof-admission historical record, not evidence for the proof-admitted verdict or its new sdk-runner test; no full suite ran at 20a2fad"
     },
-    "fullSuiteNote": "the 575/14/109/6/81/5 full verification belongs to 4d3e6fc; the C3 runs are the 126 focused Hub tests plus 6 pinned e2e and node/Hub typechecks"
+    "fullSuiteNote": "the 575/14/109/6/81/5 full verification belongs to 4d3e6fc; the C3 runs at ae5fc9b remain the pre-proof-admission record of 126 focused Hub tests plus 6 pinned e2e and node/Hub typechecks"
   }
 }
