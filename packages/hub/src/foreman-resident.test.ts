@@ -1412,6 +1412,55 @@ describe("carrier readiness", () => {
     expect(rows(db, "outcome").map((row) => row.text)).not.toContain(OUTCOME_CARRIER_UNAVAILABLE_NO_ALARM);
   });
 
+  it("refuses a dead generation before a growth rotation spends a replacement claim", async () => {
+    const db = open(await newDir());
+    const recorded: string[] = [];
+    let healthy = true;
+    const session = carrierSession(() => healthy, "resident:1:1");
+    const rig = resident(db, { carrier: fakeCarrier(recorded), session });
+
+    await rig.episode.submit({ turnId: "turn-1", text: "hello" });
+    await idle(rig.episode);
+    // A huge second turn would rotate on the growth bound; the dead carrier refuses first.
+    healthy = false;
+    recorded.length = 0;
+    const result = await rig.episode.submit({ turnId: "turn-2", text: "b".repeat(300 * 1024) });
+    await idle(rig.episode);
+
+    expect(result).toEqual({ status: "refused", reason: "carrier-unavailable" });
+    expect(recorded).toEqual(["resident:1:1"]);
+    expect(session.prompts).toHaveLength(1);
+    expect(rig.openCalls).toHaveLength(1);
+    expect(rig.episode.isOpen()).toBe(false);
+    const claims = db.connection
+      .prepare("SELECT COUNT(*) AS count FROM foreman_turn_claims WHERE factory_id = ?")
+      .get(FACTORY) as unknown as { readonly count: number };
+    expect(claims.count).toBe(1);
+  });
+
+  it("refuses a dead generation instead of idle-sealing and reopening it", async () => {
+    let clock = CLOCK;
+    const db = open(await newDir());
+    const recorded: string[] = [];
+    let healthy = true;
+    const session = carrierSession(() => healthy, "resident:1:1");
+    const rig = resident(db, { carrier: fakeCarrier(recorded), session, now: () => clock });
+
+    await rig.episode.submit({ turnId: "turn-1", text: "hello" });
+    await idle(rig.episode);
+    // Past the idle bound the seal rule would rotate; the dead carrier must refuse before it.
+    healthy = false;
+    recorded.length = 0;
+    clock = CLOCK + 900_000;
+    const result = await rig.episode.submit({ turnId: "turn-2", text: "again" });
+    await idle(rig.episode);
+
+    expect(result).toEqual({ status: "refused", reason: "carrier-unavailable" });
+    expect(recorded).toEqual(["resident:1:1"]);
+    expect(rig.episode.isOpen()).toBe(false);
+    expect(episodeTransitions(db)).toEqual(["opened", "sealed", "reclaimed"]);
+  });
+
   it("records the alarm without opening when the attempt directory fails", async () => {
     const db = open(await newDir());
     const recorded: string[] = [];

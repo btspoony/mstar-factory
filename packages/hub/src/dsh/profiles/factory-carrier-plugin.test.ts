@@ -5,6 +5,7 @@
  * here is deterministic and no child process, provider, or device is involved.
  */
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { dirname } from "node:path";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -59,12 +60,19 @@ function fakeClientEntry(): string {
   return file;
 }
 
+interface Activation {
+  readonly status?: Status;
+  readonly registered?: boolean;
+  readonly definition?: boolean;
+  readonly serverProof?: boolean;
+}
+
 interface FakeHost {
   readonly ctx: FactoryCarrierPluginContext;
   /** Invoke the registered pre-step listener the way dsh's waterfall does. */
   preStep(): Promise<Decision>;
   /** Resolve the mount's `ready` with the given status; registration is decided by `registered`. */
-  activate(options?: { readonly status?: Status; readonly registered?: boolean; readonly definition?: boolean }): Promise<void>;
+  activate(options?: Activation): Promise<void>;
   /** Publish a status transition through every observer. */
   publish(status: Status): void;
   /** Run the effect disposer the plugin registered. */
@@ -141,9 +149,11 @@ function startPlugin(options: {
     ctx,
     preStep: () => listeners[0]?.({ signal: new AbortController().signal }, async () => ({ kind: "enter", messages: [] })) ??
       Promise.resolve({ kind: "reject" }),
-    activate: async (activation = {}) => {
+    activate: async (activation: Activation = {}) => {
       // The plugin mounts from inside its effect, after the dynamic import resolves.
       await mountGate;
+      // Activation proves the client generation; the server's health proof must already exist.
+      if (activation.serverProof !== false) writeServerProof();
       current = activation.status ?? { state: "connected", toolCount: 1 };
       registered = activation.registered ?? true;
       if (activation.definition === false) {
@@ -174,6 +184,21 @@ type FakeStatusHandle = unknown;
 
 function receiptPath(name: string): string {
   return join(readyDir, name);
+}
+
+/** A valid server health proof: the other half of admission the plugin must see before acknowledging. */
+function writeServerProof(): void {
+  writeFileSync(
+    receiptPath("mcp-ready.json"),
+    JSON.stringify({
+      factoryId: "factory-1",
+      attemptId: "episode-1:1",
+      serverName: MCP_SERVER_NAME,
+      protocolVersion: MCP_PROTOCOL_VERSION,
+      tools: [MCP_TOOL_NAME],
+      readyAt: new Date().toISOString(),
+    }),
+  );
 }
 
 /** Bounded poll for an asynchronous plugin step; the assertion still decides the outcome. */
@@ -247,6 +272,59 @@ describe("factory carrier plugin acknowledgement", () => {
       reason: "startup-failed",
     });
     expect(host.exits).toEqual([1]);
+  });
+});
+
+describe("factory carrier plugin server proof", () => {
+  it("refuses to acknowledge without the server health receipt", async () => {
+    const host = startPlugin();
+    await host.activate({ serverProof: false });
+
+    expect(existsSync(receiptPath("dsh-ready.json"))).toBe(false);
+    expect(JSON.parse(readFileSync(receiptPath("dsh-closed.json"), "utf8"))).toMatchObject({
+      reason: "startup-failed",
+    });
+    expect(host.exits).toEqual([1]);
+    expect(await host.preStep()).toEqual({ kind: "reject" });
+  });
+
+  it("refuses to acknowledge a mismatched server health receipt", async () => {
+    const host = startPlugin();
+    await host.activate({ serverProof: false });
+    await host.mountedAt;
+    // A server proof for another attempt is not this attempt's health evidence.
+    writeFileSync(
+      receiptPath("mcp-ready.json"),
+      JSON.stringify({
+        factoryId: "factory-1",
+        attemptId: "episode-1:2",
+        serverName: MCP_SERVER_NAME,
+        protocolVersion: MCP_PROTOCOL_VERSION,
+        tools: [MCP_TOOL_NAME],
+        readyAt: new Date().toISOString(),
+      }),
+    );
+    // The plugin already decided; a fresh attempt is the only recovery.
+    expect(existsSync(receiptPath("dsh-ready.json"))).toBe(false);
+  });
+});
+
+describe("factory carrier plugin closed-write failure", () => {
+  it("still requests exit and disposes when the closed receipt cannot be written", async () => {
+    const host = startPlugin();
+    await host.activate();
+    // Replace the attempt directory with a file: every later write under it fails.
+    const parent = dirname(readyDir);
+    rmSync(readyDir, { recursive: true, force: true });
+    writeFileSync(readyDir, "not a directory");
+
+    host.publish({ state: "failed", reason: "reconnect-disabled" });
+    await host.dispose();
+
+    // The exit is not suppressed by the failed evidence write, and cleanup still ran.
+    expect(host.exits).toEqual([1]);
+    expect(host.disposed).toBe(1);
+    expect(existsSync(join(parent, "dsh-closed.json"))).toBe(false);
   });
 });
 

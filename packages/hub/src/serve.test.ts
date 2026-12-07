@@ -1671,6 +1671,31 @@ describe("hub episode wiring", () => {
     }
   });
 
+  it("refuses admission when the managed client target moved after construction", async () => {
+    const handedOver = await managedRuntime();
+    const state = stateDir();
+    const entry = fakeMcpClientEntry(handedOver);
+    const hub = await startListener(
+      { dir: state },
+      0,
+      trackingSeams({
+        runtime: handedOver,
+        createSignin: () => stubSignin(),
+        mcpClientEntry: entry,
+      }),
+    );
+    try {
+      const factory = factoryId("factory-1");
+      // Replace the resolved target with a non-file: the per-admission recheck must refuse.
+      rmSync(entry);
+      mkdirSync(entry);
+      const turn = await hub.episodes!.turn!({ factoryId: factory, turnId: "turn-1", text: "hello" });
+      expect(turn).toEqual({ status: "refused", reason: "carrier-unavailable" });
+    } finally {
+      await stop(hub.server, hub.db);
+    }
+  });
+
   it("refuses both admissions before the claim when the MCP entrypoint is missing", async () => {
     const handedOver = await managedRuntime();
     const state = stateDir();

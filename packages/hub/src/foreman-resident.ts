@@ -557,6 +557,22 @@ export function createResidentEpisode(deps: ResidentDeps): ResidentEpisode {
       return { status: "duplicate", turnId: input.turnId, humanSequence: existing.humanSequence };
     }
 
+    // A cached generation whose carrier died is refused before any rotation or idle seal: rotating
+    // first would spend a fresh claim and a replacement launch over a dead generation. The pinned
+    // client keeps its tools registered after a disconnect, so only the receipt pair proves liveness.
+    // One deduplicated alarm is recorded and the pre-provider `providerRequested: false` copy is not
+    // reused: this episode already performed a provider request.
+    const health = episode?.session?.carrier;
+    if (health !== undefined && !health.ready()) {
+      try {
+        carrier?.recordUnavailableAlarm(health.attemptId);
+      } catch {
+        // Unconfirmed alarm persistence still refuses: the turn must not reach a dead carrier.
+      }
+      await seal("turn-failed");
+      return refuse("carrier-unavailable");
+    }
+
     if (!measurement.ok) {
       await seal("growth-bound");
       // A drain that won during the rotation must not spend a new claim or launch a child.
@@ -586,21 +602,6 @@ export function createResidentEpisode(deps: ResidentDeps): ResidentEpisode {
     // A rotation sealed the old episode: the replacement must prove the carrier prerequisites
     // again before it opens, claims, or launches anything.
     if (episode === null && !ensureSdk()) return refuse("carrier-unavailable");
-
-    // A cached resident whose carrier died between turns is refused before the claim: the pinned
-    // client keeps its tools registered after a disconnect, so only the receipt pair proves liveness.
-    // The alarm is recorded once per generation, the resident is sealed, and no prompt is written;
-    // the pre-provider `providerRequested: false` copy is deliberately not reused for this episode.
-    const health = episode?.session?.carrier;
-    if (health !== undefined && !health.ready()) {
-      try {
-        carrier?.recordUnavailableAlarm(health.attemptId);
-      } catch {
-        // Unconfirmed alarm persistence still refuses: the turn must not reach a dead carrier.
-      }
-      await seal("turn-failed");
-      return refuse("carrier-unavailable");
-    }
 
     const text = neutralizeMarkers(redact(input.text));
 

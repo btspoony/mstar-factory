@@ -537,6 +537,57 @@ process.stdin.on("end", () => {
     expect(outcome.stderr).not.toContain('"violation":true');
   });
 
+  it("writes no stdin when the invalidation lands after the proofs", async () => {
+    // The child writes both proofs, then its own closed receipt before the pre-input recheck.
+    writeBin(`
+const { readFileSync, writeFileSync } = require("node:fs");
+const dir = process.env.MSTAR_FACTORY_READY_DIR;
+const attemptId = JSON.parse(readFileSync(dir + "/attempt.json", "utf8")).attemptId;
+process.stderr.write(String(process.pid));
+let input = "";
+process.stdin.setEncoding("utf8");
+process.stdin.on("data", (chunk) => { input += chunk; });
+setTimeout(() => {
+  const receipt = JSON.stringify({
+    factoryId: process.env.MSTAR_FACTORY_ID,
+    attemptId,
+    serverName: "factory",
+    protocolVersion: "2025-11-25",
+    tools: ["escalate_to_human"],
+    readyAt: new Date().toISOString(),
+  });
+  writeFileSync(dir + "/mcp-ready.json", receipt);
+  writeFileSync(dir + "/dsh-ready.json", receipt);
+  writeFileSync(dir + "/dsh-closed.json", JSON.stringify({
+    factoryId: process.env.MSTAR_FACTORY_ID,
+    attemptId,
+    serverName: "factory",
+    state: "closed",
+    reason: "connection-lost",
+    closedAt: new Date().toISOString(),
+  }));
+}, 20);
+process.stdin.on("end", () => {
+  process.stdout.write(JSON.stringify({ input }));
+});
+`);
+    const carrier = launch();
+
+    const outcome = await runner.run({
+      args: [],
+      stdin: "task input",
+      deadlineMs: 10_000,
+      carrier,
+      factoryContext: factoryContext(),
+      readinessWaitMs: 2_000,
+    });
+
+    expect(outcome.ok).toBe(false);
+    if (outcome.ok) return;
+    expect(outcome.code).toBe("CARRIER_UNAVAILABLE");
+    expect(outcome.stdout).not.toContain("task input");
+  });
+
   it("refuses a wrong roster before any stdin", async () => {
     writeReadinessBin({ delayMs: 0, tools: ["other_tool"] });
     const carrier = launch();

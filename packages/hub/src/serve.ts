@@ -62,11 +62,12 @@ const DSH_MCP_CLIENT_PACKAGE = "@deepseek-ai/dsh-mcp-client";
  * The exact MCP client root entry the managed runtime itself would load: resolved from the managed
  * executable so the plugin cannot pick up a second Hub copy, then required to be a readable file
  * inside the managed home. Anything unresolvable, unreadable, or outside is a pre-claim refusal.
+ * Called again at every admission, so a target that moved or changed after construction refuses.
  */
 function managedMcpClientEntry(executable: string, home: string): string | null {
   try {
-    const entry = realpathSync(createRequire(executable).resolve(DSH_MCP_CLIENT_PACKAGE));
     const root = realpathSync(home);
+    const entry = realpathSync(createRequire(executable).resolve(DSH_MCP_CLIENT_PACKAGE));
     const prefix = root.endsWith(sep) ? root : `${root}${sep}`;
     if (entry !== root && !entry.startsWith(prefix)) return null;
     accessSync(entry, constants.R_OK);
@@ -476,11 +477,16 @@ function productionEpisodes(
       return false;
     }
   };
-  const carrierEntryReady = (): boolean =>
-    readableFile(mcpEntry) &&
-    readableFile(pluginEntry) &&
-    mcpClientEntry !== null &&
-    readableFile(mcpClientEntry);
+  /**
+   * Admission-time prerequisites. The client target is re-resolved and containment-checked on every
+   * call: a package that moved, became a link out of the home, or disappeared after construction
+   * refuses before the claim, never after a launched plugin resolved something else.
+   */
+  const carrierEntryReady = (): boolean => {
+    if (!readableFile(mcpEntry) || !readableFile(pluginEntry)) return false;
+    const current = mcpClientEntryPath ?? managedMcpClientEntry(runtime.executable, runtime.dshHome.path);
+    return current !== null && current === mcpClientEntry && readableFile(current);
+  };
   // The same owner the episodes hold: a Route can read or acknowledge, never open a second handle.
   const alarms = factoryAlarms((factoryId) => {
     const context = contextFor(factoryId);
@@ -499,6 +505,8 @@ function productionEpisodes(
     if (!context.ok) return undefined;
     const owner = owners.get(factoryId);
     if (owner === undefined) return undefined;
+    // The attempt's env carries the exact entry resolved at this composition, and admission
+    // re-proves that same target before every launch.
     return mcpClientEntry === null
       ? undefined
       : createFactoryCarrier({

@@ -399,6 +399,49 @@ describe("dual-proof admission", () => {
     expect(acceptCarrierReady(attempt.readyDir, attempt.expected)).toEqual({ ok: false, reason: "closed" });
   });
 
+  it("refuses a proof whose closed marker lands during the receipt read", async () => {
+    const attempt = carrier().attempt("episode-1:1");
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
+    try {
+      const waiting = awaitCarrierReceipt({
+        readyDir: attempt.readyDir,
+        expected: attempt.expected,
+        timeoutMs: 10_000,
+        pollMs: 10,
+      });
+      // Both proofs and the invalidation are written between two polls: the poll that reads the
+      // proofs must resample and see the closed marker instead of returning success.
+      writeServer(attempt.readyDir, "episode-1:1");
+      writeClient(attempt.readyDir, "episode-1:1");
+      writeClosed(attempt.readyDir);
+      await vi.advanceTimersByTimeAsync(10);
+      await expect(waiting).resolves.toEqual({ ok: false, reason: "closed" });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("refuses a proof read at the deadline boundary", async () => {
+    const attempt = carrier().attempt("episode-1:1");
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
+    try {
+      const waiting = awaitCarrierReceipt({
+        readyDir: attempt.readyDir,
+        expected: attempt.expected,
+        timeoutMs: 1_000,
+        pollMs: 10,
+      });
+      // Both proofs appear inside the last poll interval; the deadline outranks the read.
+      await vi.advanceTimersByTimeAsync(1_000);
+      writeServer(attempt.readyDir, "episode-1:1");
+      writeClient(attempt.readyDir, "episode-1:1");
+      await vi.advanceTimersByTimeAsync(0);
+      await expect(waiting).resolves.toEqual({ ok: false, reason: "expired" });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("writes the closed receipt once and refuses to replace it with another reason", () => {
     const attempt = carrier().attempt("episode-1:1");
 

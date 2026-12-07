@@ -4,6 +4,7 @@
  */
 import { factoryContextEnv, type FactoryRuntimeContext } from "@mstar-factory/node";
 import { awaitCarrierReceipt, type CarrierLaunch } from "../factory-carrier.ts";
+import { acceptCarrierReady } from "../factory-mcp/readiness.ts";
 import { carrierEnv, guardedEnv } from "./guard.ts";
 import type { ManagedHome } from "./managed-home.ts";
 import { collectTree, isAborted, launchTree, OUTPUT_LIMIT_BYTES, type TreeChild } from "./process.ts";
@@ -149,8 +150,8 @@ export function createRunner(target: RunnerTarget): DshRunner {
       // not admission, so no prompt or stdin write may reach dsh before the plugin acknowledged the
       // registered generation. A missing tree ends the wait early.
       let carrierReady = true;
+      let exited = false;
       if (request.carrier !== undefined) {
-        let exited = false;
         void child.exited.then(
           () => {
             exited = true;
@@ -167,6 +168,16 @@ export function createRunner(target: RunnerTarget): DshRunner {
           stop: () => exited,
         });
         carrierReady = verdict.ok;
+        if (!carrierReady) child.terminate("SIGKILL");
+      }
+
+      // The admission checks repeat immediately before the input: a cancel, a dead tree, or a
+      // closed receipt that landed after the read must not be outrun by the task input.
+      if (carrierReady && request.carrier !== undefined) {
+        carrierReady =
+          cancel?.aborted !== true &&
+          !exited &&
+          acceptCarrierReady(request.carrier.readyDir, request.carrier.expected).ok;
         if (!carrierReady) child.terminate("SIGKILL");
       }
 

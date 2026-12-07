@@ -15,6 +15,9 @@ import {
   MCP_PROTOCOL_VERSION,
   MCP_SERVER_NAME,
   MCP_TOOL_NAME,
+  acceptReadyReceipt,
+  readAttemptId as attemptIdOf,
+  readServerReadyReceipt,
   writeClientReadyReceipt,
   writeClosedReceipt,
   type ClosedReason,
@@ -112,14 +115,24 @@ export function apply(ctx: FactoryCarrierPluginContext, config: PluginConfig = {
   const clientEntry = envValue(DSH_MCP_CLIENT_ENTRY_ENV);
   const attemptAvailable = readyDir !== undefined && factoryId !== undefined;
 
-  /** One closed receipt per attempt, and one bounded exit request only for an unexpected loss. */
+  /**
+   * One closed receipt per attempt, and one bounded exit request only for an unexpected loss. The
+   * receipt write can fail (a vanished attempt directory, a full disk); that failure must never
+   * suppress the exit or the cleanup that follows, and `sealed` records only what was written.
+   */
   let sealed: ClosedReason | null = null;
   const close = (reason: ClosedReason): void => {
     open = false;
     if (sealed !== null) return;
-    sealed = reason;
-    if (attemptAvailable) writeClosedReceipt({ readyDir, factoryId, reason });
-    if (reason !== "disposed") exit?.(1);
+    try {
+      if (attemptAvailable && writeClosedReceipt({ readyDir, factoryId, reason }) !== "refused") {
+        sealed = reason;
+      }
+    } catch {
+      // The receipt is evidence, not the failure itself: the exit below still runs.
+    } finally {
+      if (reason !== "disposed") exit?.(1);
+    }
   };
 
   ctx.effect(() => {
@@ -143,9 +156,9 @@ export function apply(ctx: FactoryCarrierPluginContext, config: PluginConfig = {
             args: config.args ?? [],
             env: config.env ?? {},
             cwd: config.cwd ?? process.cwd(),
-            startupTimeoutMs: config.startupTimeoutMs,
-            toolCallTimeoutMs: config.toolCallTimeoutMs,
-            closeTimeoutMs: config.closeTimeoutMs,
+            startupTimeoutMs: config.startupTimeoutMs ?? 10_000,
+            toolCallTimeoutMs: config.toolCallTimeoutMs ?? 60_000,
+            closeTimeoutMs: config.closeTimeoutMs ?? 5_000,
             failOnStartupError: config.failOnStartupError ?? true,
             reconnect: config.reconnect ?? { enabled: false },
             toolLoading: config.toolLoading ?? "eager",
@@ -164,6 +177,18 @@ export function apply(ctx: FactoryCarrierPluginContext, config: PluginConfig = {
         });
         if (!registrationExact(ctx, status)) {
           throw new Error("the mounted client did not register the exact factory tool generation");
+        }
+        // The server's health proof is the other half of admission: without it the client's
+        // registration must not be acknowledged or admitted, even though the tools are live.
+        const serverProof = acceptReadyReceipt(readServerReadyReceipt(readyDir), {
+          factoryId,
+          attemptId: attemptIdOf(readyDir) ?? "",
+          serverName: MCP_SERVER_NAME,
+          protocolVersion: MCP_PROTOCOL_VERSION,
+          tools: [MCP_TOOL_NAME],
+        });
+        if (!serverProof.ok) {
+          throw new Error(`the server health receipt is not the exact one (${serverProof.reason})`);
         }
         const written = writeClientReadyReceipt({
           readyDir,

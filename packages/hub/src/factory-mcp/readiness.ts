@@ -45,7 +45,16 @@ export async function awaitCarrierReady(input: {
     if (terminal !== null) return { ok: false, reason: terminal };
     if (!immediate && performance.now() >= deadline) return { ok: false, reason: "expired" };
     const verdict = acceptCarrierReady(input.readyDir, input.expected);
-    if (verdict.ok || immediate) return verdict;
+    if (verdict.ok) {
+      // Resample after the read: a cancellation, dead channel, closed marker, or the deadline can
+      // land between observing the files and returning, and none of them may be outrun by a proof
+      // this function already saw.
+      const after = terminalRefusal(input);
+      if (after !== null) return { ok: false, reason: after };
+      if (!immediate && performance.now() >= deadline) return { ok: false, reason: "expired" };
+      return verdict;
+    }
+    if (immediate) return verdict;
     const remaining = deadline - performance.now();
     if (remaining <= 0) return verdict;
     await delay(Math.min(pollMs, remaining));
