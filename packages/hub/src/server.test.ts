@@ -10,22 +10,17 @@ import { promisify } from "node:util";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { WebSocket } from "ws";
 import {
-  ALARM_MESSAGES,
   appendArchiveEntry,
   appendEpisodeTransition,
   cellId,
   claimHumanTurn,
   claimWake,
-  err,
   factoryId,
   listArchiveEntries,
-  ok,
   openEpisode,
-  type AlarmProjection,
   type ArchiveKind,
   type Cell,
   type Factory,
-  type FactoryId,
 } from "@mstar-factory/node";
 import { acquireLease, listLeases, openLeaseDb, type LeaseDb } from "@mstar-factory/node/src/workspace/lease.js";
 import { worktreePathFor } from "@mstar-factory/node/src/workspace/worktree.js";
@@ -44,7 +39,7 @@ import {
 } from "./foreman-episode.js";
 import { createChildLease } from "./foreman-child-lease.ts";
 import { FOREMAN_STANDING } from "./dsh/working-set.ts";
-import { startServer, type AlarmAccess, type HubDeps, type ServerHandle } from "./server.js";
+import { startServer, type HubDeps, type ServerHandle } from "./server.js";
 import { createResidentEpisode, type TurnAdmission } from "./foreman-resident.js";
 import { openManagedHome, resolveManagedHome, type ManagedHome } from "./dsh/managed-home.js";
 import { openSdkSession, type SdkOpenOutcome } from "./dsh/sdk-runner.js";
@@ -2903,189 +2898,5 @@ on("session/prompt", (frame) => {
       for (const spy of spies) spy.mockRestore();
       await episodes.stop();
     }
-  });
-});
-
-describe("hub alarm routes", () => {
-  const AT = "2026-12-06T00:00:00.000Z";
-
-  function projection(factory: FactoryId, alarmId: string): AlarmProjection {
-    return {
-      alarmId,
-      factoryId: factory,
-      type: "ESCALATE_ALARM",
-      code: "HUMAN_ACTION_REQUIRED",
-      reasonCode: "ACTION_REQUIRED",
-      message: ALARM_MESSAGES.ACTION_REQUIRED,
-      state: "open",
-      occurrenceId: "intent-1",
-      intentId: "intent-1",
-      createdAt: AT,
-      acknowledgedAt: null,
-      acknowledgedBy: null,
-    };
-  }
-
-  /** A route that reaches this access at the wrong moment is the bug under test. */
-  function unreachable(): never {
-    throw new Error("the route must not call this");
-  }
-
-  it("refuses reads and acknowledgements without the bearer", async () => {
-    const calls: string[] = [];
-    const access: AlarmAccess = {
-      list: () => {
-        calls.push("list");
-        return ok({ alarms: [], next: null });
-      },
-      acknowledge: () => {
-        calls.push("acknowledge");
-        return err("NOT_FOUND", "No alarm with that id", {});
-      },
-    };
-    const { base } = await startHub(0, undefined, { alarms: access });
-    const factory = await createFactory(base);
-
-    const read = await send(base, "GET", `/factories/${factory.id}/alarms`, undefined, { token: null });
-    const ack = await send(
-      base,
-      "POST",
-      `/factories/${factory.id}/alarms/alarm-1/acknowledge`,
-      { actor: "operator" },
-      { token: null },
-    );
-
-    expect(read.status).toBe(401);
-    expect(anErrorBody(read.body)).toEqual({ code: "UNAUTHORIZED", details: {} });
-    expect(ack.status).toBe(401);
-    expect(calls).toEqual([]);
-  });
-
-  it("answers the factory's alarms and passes an explicit read bound", async () => {
-    const calls: {
-      readonly factoryId: FactoryId;
-      readonly limit?: number;
-      readonly after?: { readonly createdAt: string; readonly alarmId: string };
-    }[] = [];
-    let alarm: AlarmProjection | undefined;
-    const access: AlarmAccess = {
-      list: (factoryIdValue, options) => {
-        calls.push({
-          factoryId: factoryIdValue,
-          ...(options?.limit === undefined ? {} : { limit: options.limit }),
-          ...(options?.after === undefined ? {} : { after: options.after }),
-        });
-        return ok({ alarms: alarm === undefined ? [] : [alarm], next: null });
-      },
-      acknowledge: unreachable,
-    };
-    const { base } = await startHub(0, undefined, { alarms: access });
-    const factory = await createFactory(base);
-    alarm = projection(factory.id, "alarm-1");
-
-    const bounded = await send(base, "GET", `/factories/${factory.id}/alarms?limit=2`);
-    const defaults = await send(base, "GET", `/factories/${factory.id}/alarms`);
-    const cursor = "2026-12-06T00:00:00.000Z";
-    const paged = await send(
-      base,
-      "GET",
-      `/factories/${factory.id}/alarms?limit=1&afterCreatedAt=${encodeURIComponent(cursor)}&afterAlarmId=alarm-1`,
-    );
-
-    expect(bounded.status).toBe(200);
-    expect(record(bounded.body)).toEqual({ alarms: [alarm], next: null });
-    expect(defaults.status).toBe(200);
-    expect(paged.status).toBe(200);
-    expect(calls).toEqual([
-      { factoryId: factory.id, limit: 2 },
-      { factoryId: factory.id },
-      { factoryId: factory.id, limit: 1, after: { createdAt: cursor, alarmId: "alarm-1" } },
-    ]);
-  });
-
-  it("refuses a malformed read bound, an unknown factory, and a missing carrier", async () => {
-    const { base } = await startHub(0, undefined, {
-      alarms: { list: () => ok({ alarms: [], next: null }), acknowledge: unreachable },
-    });
-    const factory = await createFactory(base);
-
-    for (const query of ["?limit=0", "?limit=201", "?limit=abc"]) {
-      const refused = await send(base, "GET", `/factories/${factory.id}/alarms${query}`);
-      expect(refused.status).toBe(400);
-      expect(anErrorBody(refused.body).code).toBe("BAD_REQUEST");
-    }
-
-    for (const query of ["?afterCreatedAt=2026-12-06T00:00:00.000Z", "?afterAlarmId=alarm-1", "?afterCreatedAt=&afterAlarmId="]) {
-      const refused = await send(base, "GET", `/factories/${factory.id}/alarms${query}`);
-      expect(refused.status).toBe(400);
-      expect(anErrorBody(refused.body).code).toBe("BAD_REQUEST");
-    }
-
-    const missing = await send(base, "GET", "/factories/not-a-factory/alarms");
-    expect(missing.status).toBe(404);
-
-    const bare = await startHub();
-    const bareFactory = await createFactory(bare.base);
-    const unavailable = await send(bare.base, "GET", `/factories/${bareFactory.id}/alarms`);
-    expect(unavailable.status).toBe(503);
-    expect(anErrorBody(unavailable.body).code).toBe("ALARMS_UNAVAILABLE");
-  });
-
-  it("acknowledges with the startup operator id, refuses a body actor, and maps a missing alarm", async () => {
-    const calls: { readonly alarmId: string; readonly operatorId: string }[] = [];
-    let alarm: AlarmProjection | undefined;
-    const access: AlarmAccess = {
-      list: () => ok({ alarms: [], next: null }),
-      acknowledge: (_factoryIdValue, input) => {
-        calls.push(input);
-        if (alarm === undefined) return err("NOT_FOUND", "No alarm with that id", { alarmId: input.alarmId });
-        return ok({ ...alarm, state: "acknowledged", acknowledgedAt: AT, acknowledgedBy: input.operatorId });
-      },
-    };
-    const { base } = await startHub(0, undefined, { alarms: access, operatorId: "operator-a" });
-    const factory = await createFactory(base);
-
-    const missing = await send(base, "POST", `/factories/${factory.id}/alarms/not-there/acknowledge`, {});
-    expect(missing.status).toBe(404);
-
-    // The request body names no identity: a supplied actor is refused before the access is called.
-    const forged = await send(base, "POST", `/factories/${factory.id}/alarms/alarm-1/acknowledge`, {
-      actor: "operator-b",
-    });
-    expect(forged.status).toBe(400);
-    expect(anErrorBody(forged.body).code).toBe("BAD_REQUEST");
-
-    alarm = projection(factory.id, "alarm-1");
-    const acknowledged = await send(base, "POST", `/factories/${factory.id}/alarms/alarm-1/acknowledge`, {});
-    expect(acknowledged.status).toBe(200);
-    expect(record(acknowledged.body)["alarm"]).toEqual({
-      ...alarm,
-      state: "acknowledged",
-      acknowledgedAt: AT,
-      acknowledgedBy: "operator-a",
-    });
-    expect(calls).toEqual([
-      { alarmId: "not-there", operatorId: "operator-a" },
-      { alarmId: "alarm-1", operatorId: "operator-a" },
-    ]);
-  });
-
-  it("refuses acknowledgement when the hub has no validated operator identity", async () => {
-    const calls: string[] = [];
-    const access: AlarmAccess = {
-      list: () => ok({ alarms: [], next: null }),
-      acknowledge: () => {
-        calls.push("acknowledge");
-        return err("NOT_FOUND", "No alarm with that id", {});
-      },
-    };
-    const { base } = await startHub(0, undefined, { alarms: access });
-    const factory = await createFactory(base);
-
-    const refused = await send(base, "POST", `/factories/${factory.id}/alarms/alarm-1/acknowledge`, {});
-
-    expect(refused.status).toBe(503);
-    expect(anErrorBody(refused.body).code).toBe("OPERATOR_UNAVAILABLE");
-    expect(calls).toEqual([]);
   });
 });

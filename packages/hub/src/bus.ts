@@ -1,11 +1,9 @@
-import type { AlarmProjection, Cell, Factory } from "@mstar-factory/node";
+import type { Cell, Factory } from "@mstar-factory/node";
 import type { SigninAttempt } from "./signin.ts";
 
 export type BusEvent =
   | { readonly type: "factory.created"; readonly factory: Factory }
   | { readonly type: "cell.created"; readonly cell: Cell }
-  // The carrier emits only the durable, already-redacted projection; the bus is never the authority.
-  | { readonly type: "alarm.created"; readonly alarm: AlarmProjection }
   | ({ readonly type: "signin.attempt" } & SigninAttempt);
 
 export type BusEventType = BusEvent["type"];

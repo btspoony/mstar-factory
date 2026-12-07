@@ -2,16 +2,11 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
-  acknowledgeAlarm,
   err,
-  listAlarms,
-  ok,
   openFactoryNotepad,
-  OPERATOR_ID_PATTERN,
   openLeaseDb,
   resolveFactoryRuntimeContext,
   type FactoryId,
-  type FactoryNotepadDb,
   type FactoryNotepadOwner,
   type FactoryRuntimeContext,
   type LeaseDb,
@@ -30,7 +25,7 @@ import { PROFILE_PATCHES, loadGeneration } from "./dsh/snapshot.ts";
 import { createChildLease } from "./foreman-child-lease.ts";
 import { createForemanEpisodeService, type ForemanEpisodeService } from "./foreman-episode.ts";
 import { EPISODE_BOUNDS, createResidentEpisode, type ResidentEpisode } from "./foreman-resident.ts";
-import { startServer, type AlarmAccess, type ServerHandle } from "./server.ts";
+import { startServer, type ServerHandle } from "./server.ts";
 import { createSigninService, platformOpenUrl, type SigninRuntime, type SigninService } from "./signin.ts";
 import { ensureStateDir, resolveStateDir } from "./state-dir.ts";
 import { createStore } from "./store.ts";
@@ -227,11 +222,6 @@ export interface ListenerSeams {
     db: LeaseDb,
     stateDir: string,
   ) => ForemanEpisodeService | undefined;
-  /**
-   * Raw `MSTAR_OPERATOR_ID` from the hub environment. Validated here, once, against the trusted
-   * operator shape; a missing or invalid value leaves acknowledgement unavailable.
-   */
-  readonly operatorId?: string;
 }
 
 /** Production service: the platform opener and the summary bus event, built from the runtime. */
@@ -264,27 +254,6 @@ export async function stopFactoryEpisodes(
 }
 
 /**
- * The operator alarm surface over one factory's own notepad. A failed resolution or a closed owner
- * is a controlled refusal, so a route can never fall back to another factory's file.
- */
-export function factoryAlarms(
-  databaseFor: (factoryId: FactoryId) => Result<FactoryNotepadDb>,
-): AlarmAccess {
-  return {
-    list: (factoryId, options) => {
-      const db = databaseFor(factoryId);
-      if (!db.ok) return db;
-      return ok(listAlarms(db.value, factoryId, options));
-    },
-    acknowledge: (factoryId, input) => {
-      const db = databaseFor(factoryId);
-      if (!db.ok) return db;
-      return acknowledgeAlarm(db.value, { factoryId, alarmId: input.alarmId, operatorId: input.operatorId });
-    },
-  };
-}
-
-/**
  * Production service: one runner inside the managed home the runtime was handed over with. The
  * runtime carries the approved identity and never a `ManagedHome`, so the home is re-opened from it:
  * `openManagedHome` proves the same device/inode through the held descriptor and requires the Hub's
@@ -297,7 +266,7 @@ function productionEpisodes(
   runtime: SigninRuntime,
   db: LeaseDb,
   stateDir: string,
-): { readonly service: ForemanEpisodeService; readonly alarms: AlarmAccess } | undefined {
+): ForemanEpisodeService | undefined {
   const headlessPatch = PROFILE_PATCHES.headless;
   // A null patch names no overlay: the start behaves as when no runtime is handed over, and `null`
   // never reaches argv.
@@ -318,34 +287,19 @@ function productionEpisodes(
   // opened once per factory before any claim. A resolution failure is a pre-admission refusal.
   const contexts = new Map<FactoryId, FactoryRuntimeContext>();
   const notepads: FactoryNotepadOwner[] = [];
-  const owners = new Map<FactoryId, FactoryNotepadOwner>();
   const contextFor = (factoryId: FactoryId): Result<FactoryRuntimeContext> => {
     const cached = contexts.get(factoryId);
     if (cached !== undefined) return { ok: true, value: cached };
     const resolved = resolveFactoryRuntimeContext({ stateDir, factoryId });
     if (!resolved.ok) return resolved;
     try {
-      const owner = openFactoryNotepad(resolved.value);
-      notepads.push(owner);
-      owners.set(factoryId, owner);
+      notepads.push(openFactoryNotepad(resolved.value));
     } catch (cause) {
       return err("FACTORY_NOTEPAD_UNAVAILABLE", `The factory notepad could not be opened: ${reason(cause)}`);
     }
     contexts.set(factoryId, resolved.value);
     return resolved;
   };
-  // The same owner the episodes hold: a Route can read or acknowledge, never open a second handle.
-  const alarms = factoryAlarms((factoryId) => {
-    const context = contextFor(factoryId);
-    if (!context.ok) return context;
-    const owner = owners.get(factoryId);
-    if (owner === undefined) return err("FACTORY_NOTEPAD_UNAVAILABLE", "The factory notepad is not open");
-    try {
-      return ok(owner.db);
-    } catch {
-      return err("FACTORY_NOTEPAD_UNAVAILABLE", "The factory notepad is closed");
-    }
-  });
   // One resident target per factory: its restart accounting runs at construction, before its first turn.
   const residents = new Map<FactoryId, ResidentEpisode>();
   const resident = (factoryId: FactoryId): ResidentEpisode => {
@@ -388,16 +342,13 @@ function productionEpisodes(
     contextFor,
   });
   return {
-    service: {
-      wake: (input) => service.wake(input),
-      turn: (input) => service.turn!(input),
-      conversationState: (factoryId) => service.conversationState!(factoryId),
-      stop: async () => {
-        // Admissions and children stop first; the owners and the home are released after them.
-        await stopFactoryEpisodes(service, notepads.splice(0), home);
-      },
+    wake: (input) => service.wake(input),
+    turn: (input) => service.turn!(input),
+    conversationState: (factoryId) => service.conversationState!(factoryId),
+    stop: async () => {
+      // Admissions and children stop first; the owners and the home are released after them.
+      await stopFactoryEpisodes(service, notepads.splice(0), home);
     },
-    alarms,
   };
 }
 
@@ -433,28 +384,19 @@ export async function startListener(
   }
 
   const bus = createBus();
-  // The operator audit identity is startup configuration, never a request value or a dsh env key.
-  const operatorId =
-    seams?.operatorId !== undefined && OPERATOR_ID_PATTERN.test(seams.operatorId)
-      ? seams.operatorId
-      : undefined;
   // Built before the listener so the routes receive it; construction spawns nothing. A refusal
   // here leaves no listener, no token and no handle behind.
   let signin: SigninService | undefined;
   let episodes: ForemanEpisodeService | undefined;
-  let alarms: AlarmAccess | undefined;
   try {
     if (seams?.runtime !== undefined) {
       const runtime = seams.runtime;
       signin = (seams.createSignin ??
         ((target: SigninRuntime): SigninService => productionSignin(target, bus)))(runtime);
-      if (seams.createEpisodes !== undefined) {
-        episodes = seams.createEpisodes(runtime, db, state.dir);
-      } else {
-        const composed = productionEpisodes(runtime, db, state.dir);
-        episodes = composed?.service;
-        alarms = composed?.alarms;
-      }
+      episodes =
+        seams.createEpisodes !== undefined
+          ? seams.createEpisodes(runtime, db, state.dir)
+          : productionEpisodes(runtime, db, state.dir);
     }
   } catch (cause) {
     db.close();
@@ -480,8 +422,6 @@ export async function startListener(
         ttlMs: 60_000,
         ...(signin === undefined ? {} : { signin }),
         ...(episodes === undefined ? {} : { episodes }),
-        ...(alarms === undefined ? {} : { alarms }),
-        ...(operatorId === undefined ? {} : { operatorId }),
       },
     });
   } catch (cause) {
@@ -749,7 +689,6 @@ export async function serveMain(options: ServeOptions): Promise<number> {
     hub = await (options.start ?? startListener)(state, port, {
       signal: startup.signal,
       ...(runtime === undefined ? {} : { runtime }),
-      ...(env.MSTAR_OPERATOR_ID === undefined ? {} : { operatorId: env.MSTAR_OPERATOR_ID }),
     });
   } catch (cause) {
     // A cancelled bind closed its own lease DB, listener and unpublished token before refusing.

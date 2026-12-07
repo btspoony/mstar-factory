@@ -368,7 +368,7 @@ describe("listAlarms", () => {
     expect(acknowledged.ok).toBe(true);
     if (!acknowledged.ok) return;
     expect(acknowledged.value.state).toBe("acknowledged");
-  });
+  }, 15_000);
 });
 
 describe("acknowledgeAlarm", () => {

@@ -17,16 +17,12 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
-  ALARM_MESSAGES,
   appendArchiveEntry,
   cellId,
   factoryId,
-  MAX_ALARM_READ_LIMIT,
   openFactoryNotepad,
   openLeaseDb,
-  recordAlarm,
   resolveFactoryRuntimeContext,
-  type FactoryNotepadOwner,
   type LeaseDb,
 } from "@mstar-factory/node";
 import type { GuardReport } from "./dsh/guard.js";
@@ -1471,7 +1467,6 @@ describe("hub sign-in hand-off", () => {
         env: {
           MSTAR_HUB_STATE_DIR: stateDir(),
           MSTAR_DSH_HOME: "/managed",
-          MSTAR_OPERATOR_ID: "operator-a",
         },
         exit: (value) => exits.push(value),
         ...runtimeSeams(calls, {
@@ -1489,8 +1484,6 @@ describe("hub sign-in hand-off", () => {
         executable: "/managed/runtime/bin.js",
         dshHome: { path: "/managed", dev: 1, ino: 2 },
       });
-      // The raw startup value crosses only to the listener, which validates it once.
-      expect(received?.operatorId).toBe("operator-a");
     } finally {
       cleanup();
     }
@@ -1750,172 +1743,6 @@ describe("hub episode wiring", () => {
     expect(order).toEqual(["episodes.stop", "db.close"]);
   });
 
-  it("serves closed-reason alarm reads and operator acknowledgements from the production notepad owner", async () => {
-    const handedOver = await managedRuntime();
-    const state = stateDir();
-    vi.spyOn(console, "log").mockImplementation(() => undefined);
-    const hub = await startListener(
-      { dir: state },
-      0,
-      trackingSeams({ runtime: handedOver, createSignin: () => stubSignin(), operatorId: "operator-a" }),
-    );
-    let notepad: FactoryNotepadOwner | undefined;
-    try {
-      const created = await callHub(hub, "POST", "/factories", { name: "alarm factory" });
-      expect(created.status).toBe(201);
-      const id = factoryId(created.body["id"] as string);
-      const context = resolveFactoryRuntimeContext({ stateDir: state, factoryId: id });
-      if (!context.ok) throw new Error(context.error.message);
-      notepad = openFactoryNotepad(context.value);
-      const recorded = recordAlarm(notepad.db, {
-        factoryId: id,
-        source: { code: "HUMAN_ACTION_REQUIRED", intentId: "intent-1", reasonCode: "REVIEW_REQUIRED" },
-      });
-      if (!recorded.ok) throw new Error(recorded.error.message);
-      const alarm = recorded.value.alarm;
-
-      const read = await callHub(hub, "GET", `/factories/${id}/alarms`);
-      expect(read.status).toBe(200);
-      expect(read.body["next"]).toBeNull();
-      const alarms = read.body["alarms"] as readonly Record<string, unknown>[];
-      expect(alarms).toEqual([
-        {
-          alarmId: alarm.alarmId,
-          factoryId: id,
-          type: "ESCALATE_ALARM",
-          code: "HUMAN_ACTION_REQUIRED",
-          reasonCode: "REVIEW_REQUIRED",
-          message: ALARM_MESSAGES.REVIEW_REQUIRED,
-          state: "open",
-          occurrenceId: "intent-1",
-          intentId: "intent-1",
-          createdAt: alarm.createdAt,
-          acknowledgedAt: null,
-          acknowledgedBy: null,
-        },
-      ]);
-      expect(Object.keys(alarms[0] ?? {})).not.toContain("summary");
-      expect(Object.keys(alarms[0] ?? {})).not.toContain("detail");
-
-      // A request-body actor is refused and changes nothing.
-      const forged = await callHub(hub, "POST", `/factories/${id}/alarms/${alarm.alarmId}/acknowledge`, {
-        actor: "operator-b",
-      });
-      expect(forged.status).toBe(400);
-      const afterForged = await callHub(hub, "GET", `/factories/${id}/alarms`);
-      expect(afterForged.body["alarms"]).toMatchObject([{ state: "open", acknowledgedBy: null }]);
-
-      const first = await callHub(hub, "POST", `/factories/${id}/alarms/${alarm.alarmId}/acknowledge`, {});
-      const second = await callHub(hub, "POST", `/factories/${id}/alarms/${alarm.alarmId}/acknowledge`, {});
-      expect(first.status).toBe(200);
-      expect(second.status).toBe(200);
-      const acknowledged = second.body["alarm"] as Record<string, unknown>;
-      expect(acknowledged["state"]).toBe("acknowledged");
-      expect(acknowledged["acknowledgedBy"]).toBe("operator-a");
-      expect(acknowledged["acknowledgedAt"]).toBe(
-        (first.body["alarm"] as Record<string, unknown>)["acknowledgedAt"],
-      );
-
-      // Another factory reads its own notepad only, and cannot acknowledge this alarm through it.
-      const other = await callHub(hub, "POST", "/factories", { name: "other factory" });
-      const otherId = other.body["id"] as string;
-      const otherRead = await callHub(hub, "GET", `/factories/${otherId}/alarms`);
-      expect(otherRead.status).toBe(200);
-      expect(otherRead.body["alarms"]).toEqual([]);
-      const crossAck = await callHub(hub, "POST", `/factories/${otherId}/alarms/${alarm.alarmId}/acknowledge`, {});
-      expect(crossAck.status).toBe(404);
-    } finally {
-      await stop(hub.server, hub.db);
-      notepad?.close();
-    }
-  }, 30_000);
-
-  it("refuses acknowledgement when the startup operator id is missing or invalid", async () => {
-    for (const operatorId of [undefined, "invalid id", "operator/one"]) {
-      const handedOver = await managedRuntime();
-      const state = stateDir();
-      vi.spyOn(console, "log").mockImplementation(() => undefined);
-      const hub = await startListener(
-        { dir: state },
-        0,
-        trackingSeams({
-          runtime: handedOver,
-          createSignin: () => stubSignin(),
-          ...(operatorId === undefined ? {} : { operatorId }),
-        }),
-      );
-      try {
-        const created = await callHub(hub, "POST", "/factories", { name: "operator factory" });
-        const id = created.body["id"] as string;
-        const refused = await callHub(hub, "POST", `/factories/${id}/alarms/whatever/acknowledge`, {});
-        expect(refused.status, String(operatorId)).toBe(503);
-        expect((refused.body["error"] as Record<string, unknown>)["code"]).toBe("OPERATOR_UNAVAILABLE");
-      } finally {
-        await stop(hub.server, hub.db);
-      }
-    }
-  }, 30_000);
-
-  it("pages past the read bound and acknowledges the last alarm over HTTP", async () => {
-    const handedOver = await managedRuntime();
-    const state = stateDir();
-    vi.spyOn(console, "log").mockImplementation(() => undefined);
-    const hub = await startListener(
-      { dir: state },
-      0,
-      trackingSeams({ runtime: handedOver, createSignin: () => stubSignin(), operatorId: "operator-a" }),
-    );
-    let notepad: FactoryNotepadOwner | undefined;
-    try {
-      const created = await callHub(hub, "POST", "/factories", { name: "paged alarm factory" });
-      expect(created.status).toBe(201);
-      const id = factoryId(created.body["id"] as string);
-      const context = resolveFactoryRuntimeContext({ stateDir: state, factoryId: id });
-      if (!context.ok) throw new Error(context.error.message);
-      notepad = openFactoryNotepad(context.value);
-      const ids: string[] = [];
-      for (let index = 0; index < MAX_ALARM_READ_LIMIT + 1; index += 1) {
-        const recorded = recordAlarm(notepad.db, {
-          factoryId: id,
-          source: { code: "PENDING_TOOL_CALL", intentId: `intent-${index}` },
-        });
-        if (!recorded.ok) throw new Error(recorded.error.message);
-        ids.push(recorded.value.alarm.alarmId);
-      }
-
-      const first = await callHub(hub, "GET", `/factories/${id}/alarms?limit=${MAX_ALARM_READ_LIMIT}`);
-      expect(first.status).toBe(200);
-      const firstPage = first.body["alarms"] as readonly Record<string, unknown>[];
-      expect(firstPage).toHaveLength(MAX_ALARM_READ_LIMIT);
-      const next = first.body["next"] as { readonly createdAt: string; readonly alarmId: string } | null;
-      expect(next).not.toBeNull();
-      if (next === null) return;
-
-      const second = await callHub(
-        hub,
-        "GET",
-        `/factories/${id}/alarms?afterCreatedAt=${encodeURIComponent(next.createdAt)}&afterAlarmId=${encodeURIComponent(next.alarmId)}`,
-      );
-      expect(second.status).toBe(200);
-      expect(second.body["next"]).toBeNull();
-      const secondPage = second.body["alarms"] as readonly Record<string, unknown>[];
-      expect(secondPage).toHaveLength(1);
-      const beyond = secondPage[0]?.["alarmId"] as string;
-      expect(ids).toContain(beyond);
-      expect(firstPage.map((entry) => entry["alarmId"])).not.toContain(beyond);
-      expect(secondPage[0]?.["reasonCode"]).toBe("RECONCILIATION_REQUIRED");
-      expect(secondPage[0]?.["message"]).toBe(ALARM_MESSAGES.RECONCILIATION_REQUIRED);
-
-      // The row the first page could never reach is still acknowledgeable by its id.
-      const acknowledged = await callHub(hub, "POST", `/factories/${id}/alarms/${beyond}/acknowledge`, {});
-      expect(acknowledged.status).toBe(200);
-      expect((acknowledged.body["alarm"] as Record<string, unknown>)["state"]).toBe("acknowledged");
-      expect((acknowledged.body["alarm"] as Record<string, unknown>)["acknowledgedBy"]).toBe("operator-a");
-    } finally {
-      await stop(hub.server, hub.db);
-      notepad?.close();
-    }
-  }, 30_000);
 });
 
 describe("factory teardown order", () => {
