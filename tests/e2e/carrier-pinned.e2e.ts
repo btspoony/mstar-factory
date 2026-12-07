@@ -5,7 +5,9 @@
  * per-prompt health), and `createResidentEpisode` (between-turn invalidation) run against the
  * installed `@deepseek-ai/dsh` at exactly the pin, one local stdio MCP server, and one loopback
  * provider. The file lives under `tests/e2e` because it needs that installation; the run fails,
- * never skips, when `MSTAR_TEST_DSH_EXECUTABLE` is missing or points at another version.
+ * never skips. `pinnedRuntime()` resolves it in that order: an explicit `MSTAR_TEST_DSH_EXECUTABLE`
+ * wins, otherwise the global install found through `npm root -g` is used, and either way the
+ * executable must exist and its own manifest must carry the pinned version.
  */
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -139,17 +141,27 @@ function fixture(options: {
   mkdirSync(factoryDir, { recursive: true });
   const readyDir = join(factoryDir, "runtime", createHash("sha256").update(options.attemptId).digest("hex"));
   mkdirSync(readyDir, { recursive: true, mode: 0o700 });
-  writeFileSync(join(readyDir, "attempt.json"), JSON.stringify({ attemptId: options.attemptId }), { mode: 0o600 });
+  writeFileSync(
+    join(readyDir, "attempt.json"),
+    JSON.stringify({ attemptId: options.attemptId, anchorNs: process.hrtime.bigint().toString() }),
+    { mode: 0o600 },
+  );
 
   const pidFile = join(dir, "mcp.pid");
   const serverFile = join(dir, "mcp-server.mjs");
   writeFileSync(
     serverFile,
     `
-import { readFileSync, writeFileSync } from "node:fs";
+import { linkSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { createInterface } from "node:readline";
 const send = (frame) => process.stdout.write(JSON.stringify(frame) + "\\n");
 const dir = process.env.MSTAR_FACTORY_READY_DIR;
+const publish = (path, body) => {
+  const staging = path + "." + process.pid + ".tmp";
+  writeFileSync(staging, body, { mode: 0o600 });
+  try { linkSync(staging, path); } catch (cause) { if (cause.code !== "EEXIST") throw cause; }
+  try { unlinkSync(staging); } catch {}
+};
 const attemptId = JSON.parse(readFileSync(dir + "/attempt.json", "utf8")).attemptId;
 writeFileSync(${JSON.stringify(pidFile)}, String(process.pid));
 const health = () => JSON.stringify({
@@ -170,9 +182,16 @@ createInterface({ input: process.stdin }).on("line", (line) => {
     } });
   }
   if (frame.method === "tools/list") {
-    // The real server proof is written before the response is withheld, exactly as the production
-    // server writes it inside the list handler.
-    writeFileSync(dir + "/mcp-ready.json", health());
+    // Mirror the production codec: publish the health proof atomically, then sample the shared
+    // monotonic clock for the landing proof after that link.
+    publish(dir + "/mcp-ready.json", health());
+    publish(dir + "/mcp-landed.json", JSON.stringify({
+      factoryId: process.env.MSTAR_FACTORY_ID,
+      attemptId,
+      serverName: "factory",
+      protocolVersion: "2025-11-25",
+      landedNs: process.hrtime.bigint().toString(),
+    }));
     ${options.withholdList === true ? "return;" : `return send({ jsonrpc: "2.0", id: frame.id, result: { tools: [{ name: "escalate_to_human", description: "d", inputSchema: { type: "object" } }] } });`}
   }
   send({ jsonrpc: "2.0", id: frame.id, result: {} });
@@ -390,6 +409,9 @@ describe(`pinned C6/C7 over dsh ${PINNED.version}`, () => {
       // The server writes its proof inside the list handler; withholding the answer then leaves the
       // client without registration, and the plugin records the startup failure.
       expect(await waitForFile(join(fx.readyDir, "mcp-ready.json"), 25_000)).toBe(true);
+      // The ready link and the landing link are two publishes: wait for the second instead of
+      // sampling once between them.
+      expect(await waitForFile(join(fx.readyDir, "mcp-landed.json"), 25_000)).toBe(true);
       expect(await waitForFile(join(fx.readyDir, "dsh-closed.json"), 30_000)).toBe(true);
       expect(JSON.parse(readFileSync(join(fx.readyDir, "dsh-closed.json"), "utf8"))).toMatchObject({
         reason: "startup-failed",
@@ -426,7 +448,9 @@ describe(`pinned C6/C7 over dsh ${PINNED.version}`, () => {
       expect(outcome.ok).toBe(true);
       expect(outcome.stdinWritten).toBe(Buffer.byteLength("TASK-INPUT"));
       expect(existsSync(join(fx.readyDir, "mcp-ready.json"))).toBe(true);
+      expect(await waitForFile(join(fx.readyDir, "mcp-landed.json"), 5_000)).toBe(true);
       expect(existsSync(join(fx.readyDir, "dsh-ready.json"))).toBe(true);
+      expect(await waitForFile(join(fx.readyDir, "dsh-landed.json"), 5_000)).toBe(true);
       // After the input is consumed the child disposes normally: the only permitted closed reason
       // here is `disposed`, never a connection loss or startup failure.
       // The proof must exist: a child that stops writing it fails here instead of skipping.

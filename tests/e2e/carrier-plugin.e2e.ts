@@ -6,8 +6,10 @@
  * The four scenarios are the ones a fake host cannot prove: the pinned Loader's registration, the
  * pinned client's startup deadline, its post-disconnect registry behaviour, and dsh's own
  * `agent/pre-step` dispatch before a provider request. It lives under `tests/e2e` because it needs
- * the installed runtime, so no package's `pnpm test` picks it up; the run fails, never skips, when
- * `MSTAR_TEST_DSH_EXECUTABLE` is missing or points at another version.
+ * the installed runtime, so no package's `pnpm test` picks it up; the run fails, never skips.
+ * `pinnedRuntime()` resolves it in that order: an explicit `MSTAR_TEST_DSH_EXECUTABLE` wins,
+ * otherwise the global install found through `npm root -g` is used, and either way the executable
+ * must exist and its own manifest must carry the pinned version.
  */
 import { spawn, type ChildProcess } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -148,9 +150,15 @@ function writeMcpServer(dir: string, options: { readonly withholdList?: boolean 
     file,
     `
 import { createInterface } from "node:readline";
-import { readFileSync, writeFileSync } from "node:fs";
+import { linkSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 const send = (frame) => process.stdout.write(JSON.stringify(frame) + "\\n");
 const dir = process.env.MSTAR_FACTORY_READY_DIR;
+const publish = (path, body) => {
+  const staging = path + "." + process.pid + ".tmp";
+  writeFileSync(staging, body, { mode: 0o600 });
+  try { linkSync(staging, path); } catch (cause) { if (cause.code !== "EEXIST") throw cause; }
+  try { unlinkSync(staging); } catch {}
+};
 const attemptId = JSON.parse(readFileSync(dir + "/attempt.json", "utf8")).attemptId;
 writeFileSync(${JSON.stringify(pidFile)}, String(process.pid));
 createInterface({ input: process.stdin }).on("line", (line) => {
@@ -163,13 +171,20 @@ createInterface({ input: process.stdin }).on("line", (line) => {
     } });
   }
   if (frame.method === "tools/list") {
-    writeFileSync(dir + "/mcp-ready.json", JSON.stringify({
+    publish(dir + "/mcp-ready.json", JSON.stringify({
       factoryId: process.env.MSTAR_FACTORY_ID,
       attemptId,
       serverName: "factory",
       protocolVersion: ${JSON.stringify(MCP_PROTOCOL_VERSION)},
       tools: [${JSON.stringify(MCP_TOOL_NAME)}],
       readyAt: new Date().toISOString(),
+    }));
+    publish(dir + "/mcp-landed.json", JSON.stringify({
+      factoryId: process.env.MSTAR_FACTORY_ID,
+      attemptId,
+      serverName: "factory",
+      protocolVersion: ${JSON.stringify(MCP_PROTOCOL_VERSION)},
+      landedNs: process.hrtime.bigint().toString(),
     }));
     if (${options.withholdList === true ? "true" : "false"}) return;
     return send({ jsonrpc: "2.0", id: frame.id, result: { tools: [{ name: ${JSON.stringify(MCP_TOOL_NAME)}, description: "d", inputSchema: { type: "object" } }] } });
@@ -218,7 +233,11 @@ async function startRig(options: {
   const attemptId = "resident:episode:1";
   const readyDir = join(factoryDir, "runtime", createHash("sha256").update(attemptId).digest("hex"));
   mkdirSync(readyDir, { recursive: true, mode: 0o700 });
-  writeFileSync(join(readyDir, "attempt.json"), JSON.stringify({ attemptId }), { mode: 0o600 });
+  writeFileSync(
+    join(readyDir, "attempt.json"),
+    JSON.stringify({ attemptId, anchorNs: process.hrtime.bigint().toString() }),
+    { mode: 0o600 },
+  );
 
   const server = writeMcpServer(dir, { withholdList: options.withholdList === true });
   const provider = await startProvider(options.stallProvider === true ? { stall: true } : {});

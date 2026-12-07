@@ -49,7 +49,7 @@
     "pinnedCore": "@modelcontextprotocol/core@2.2.0",
     "negotiatedProtocolVersion": "2025-11-25",
     "execution": "local pinned dsh 0.2.3-alpha.3, local stdio MCP child, loopback mock provider",
-    "ciProvisioning": ".github/workflows/ci.yml installs @deepseek-ai/dsh@0.2.3-alpha.3 globally in both verify and e2e and exports MSTAR_TEST_DSH_EXECUTABLE=$(npm root -g)/@deepseek-ai/dsh/lib/bin.js; pinned-runtime.ts verifies the manifest version even for an override",
+    "ciProvisioning": ".github/workflows/ci.yml installs @deepseek-ai/dsh@0.2.3-alpha.3 globally in the e2e job only and exports MSTAR_TEST_DSH_EXECUTABLE=$(npm root -g)/@deepseek-ai/dsh/lib/bin.js; the verify job does not install it, and pinned-runtime.ts verifies the manifest version even for an override",
     "provider": "loopback mock OpenAI-completions; not a live provider"
   },
   "profileRows": {

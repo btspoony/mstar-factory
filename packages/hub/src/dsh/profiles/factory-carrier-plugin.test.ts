@@ -13,6 +13,9 @@ import { apply, type FactoryCarrierPluginContext } from "./factory-carrier-plugi
 
 const TOOL = `mcp__${MCP_SERVER_NAME}__${MCP_TOOL_NAME}`;
 
+/** The one definition this fake host exports for the factory tool. */
+const EXPORTED_DEFINITION = { name: TOOL, definition: true };
+
 type Status = { state: string; toolCount?: number; reason?: string; attempt?: number; maxAttempts?: number; nextRetryAtMs?: number; lastError?: string };
 type Decision = { kind: "reject" } | { kind: "enter"; messages: readonly unknown[] };
 
@@ -112,7 +115,8 @@ function startPlugin(options: {
         if (index >= 0) observers.splice(index, 1);
       };
     },
-    registers: () => registered,
+    // The host acknowledges exactly the definition the tool registry exports, never another object.
+    registers: (definition: unknown) => registered && definition === EXPORTED_DEFINITION,
   };
 
   (globalThis as Record<string, unknown>)["__fakeMount"] = () => {
@@ -134,7 +138,7 @@ function startPlugin(options: {
   const listeners: ((payload: { signal: AbortSignal }, next: () => Promise<Decision>) => Promise<Decision>)[] = [];
   let effectCleanup: (() => void) | undefined;
   const ctx: FactoryCarrierPluginContext = {
-    tools: { get: (name: string) => (name === TOOL && registered ? { name: TOOL, definition: true } : undefined) },
+    tools: { get: (name: string) => (name === TOOL && registered ? EXPORTED_DEFINITION : undefined) },
     get: (name) => (name === "appExit" && options.appExit !== false ? (code: number) => exits.push(code) : undefined),
     on: (name, listener) => {
       if (name === "agent/pre-step") listeners.push(listener);
