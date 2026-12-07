@@ -88,25 +88,6 @@ async function boundPort(server: Server): Promise<number> {
   return typeof address === "object" && address !== null ? address.port : 0;
 }
 
-/** One authenticated Hub request: the caller asserts on the status and the raw projection. */
-async function callHub(
-  hub: RunningHub,
-  method: "GET" | "POST",
-  path: string,
-  body?: unknown,
-): Promise<{ status: number; body: Record<string, unknown> }> {
-  const response = await fetch(`http://127.0.0.1:${hub.port}${path}`, {
-    method,
-    headers: {
-      connection: "close",
-      authorization: `Bearer ${hub.token}`,
-      ...(body === undefined ? {} : { "content-type": "application/json" }),
-    },
-    ...(body === undefined ? {} : { body: JSON.stringify(body) }),
-  });
-  return { status: response.status, body: (await response.json()) as Record<string, unknown> };
-}
-
 describe("hub startListener", () => {
   it("binds a free port, publishes the token after the bind and prints the ready line", async () => {
     const dir = stateDir();
