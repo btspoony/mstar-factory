@@ -10,6 +10,25 @@ export {
   type IntentState,
   type IntentType,
 } from "./workspace/intent-log.ts";
+export {
+  acknowledgeAlarm,
+  listAlarms,
+  recordAlarm,
+  ALARM_MESSAGES,
+  DEFAULT_ALARM_READ_LIMIT,
+  MAX_ALARM_READ_LIMIT,
+  OPERATOR_ID_PATTERN,
+  type AlarmCode,
+  type AlarmCursor,
+  type AlarmPage,
+  type AlarmProjection,
+  type AlarmSource,
+  type AlarmState,
+  type AlarmType,
+  type CallerReasonCode,
+  type ReasonCode,
+  type SystemReasonCode,
+} from "./workspace/alarm-log.ts";
 export * from "./workspace/factory-runtime-context.ts";
 export * from "./workspace/factory-notepad.ts";
 export * from "./workspace/factory-registry.ts";

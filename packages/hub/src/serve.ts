@@ -389,15 +389,15 @@ export async function startListener(
   let signin: SigninService | undefined;
   let episodes: ForemanEpisodeService | undefined;
   try {
-    signin =
-      seams?.runtime === undefined
-        ? undefined
-        : (seams.createSignin ??
-            ((runtime: SigninRuntime): SigninService => productionSignin(runtime, bus)))(seams.runtime);
-    episodes =
-      seams?.runtime === undefined
-        ? undefined
-        : (seams.createEpisodes ?? productionEpisodes)(seams.runtime, db, state.dir);
+    if (seams?.runtime !== undefined) {
+      const runtime = seams.runtime;
+      signin = (seams.createSignin ??
+        ((target: SigninRuntime): SigninService => productionSignin(target, bus)))(runtime);
+      episodes =
+        seams.createEpisodes !== undefined
+          ? seams.createEpisodes(runtime, db, state.dir)
+          : productionEpisodes(runtime, db, state.dir);
+    }
   } catch (cause) {
     db.close();
     // A built service pins its home descriptor; the refusal is why the caller never sees it.

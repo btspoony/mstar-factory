@@ -1445,7 +1445,10 @@ describe("hub sign-in hand-off", () => {
     try {
       const code = await serveMain({
         assertRuntime: true,
-        env: { MSTAR_HUB_STATE_DIR: stateDir(), MSTAR_DSH_HOME: "/managed" },
+        env: {
+          MSTAR_HUB_STATE_DIR: stateDir(),
+          MSTAR_DSH_HOME: "/managed",
+        },
         exit: (value) => exits.push(value),
         ...runtimeSeams(calls, {
           start: async (_state, _port, seams) => {
@@ -1720,6 +1723,7 @@ describe("hub episode wiring", () => {
 
     expect(order).toEqual(["episodes.stop", "db.close"]);
   });
+
 });
 
 describe("factory teardown order", () => {
