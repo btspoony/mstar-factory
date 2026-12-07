@@ -35,7 +35,8 @@
       ".mstar/sdd/33-foreman-mcp-carrier-readiness/review/qc3-deadline-fix-review.md"
     ],
     "reportedFinalCounts": {
-      "source": "Main dispatch 2026-12-07 for integrated 4d3e6fc; not re-run in this Task 4 round",
+      "source": "Main dispatch 2026-12-07 for the full focused suites at integrated 4d3e6fc; not re-run in this Task 4 round",
+      "head": "4d3e6fcb2608fa53c84408a4e5143bd148d0cdca",
       "hub": 575,
       "serverTimeline": 14,
       "node": 109,
@@ -885,6 +886,7 @@
       "packages/hub/src/factory-carrier.test.ts::rejects valid proofs first read across the absolute deadline"
     ],
     "validation": {
+      "head": "ae5fc9b21794c8e00318023b737b1b9c7ef8fb0a (integrated at 20a2fad8cc17b62856b786c479c8ff945744e531; corpus commit 16ac69d)",
       "focusedHub": 126,
       "pinnedE2e": 6,
       "typechecks": [
@@ -893,7 +895,8 @@
       ],
       "oxlint": "exit 0, no output",
       "diffCheck": "clean",
-      "source": "qc3-deadline-fix-report and Approved qc3-deadline-fix-review at ae5fc9b; integrated at 20a2fad"
-    }
+      "source": "qc3-deadline-fix-report and Approved qc3-deadline-fix-review at ae5fc9b; no full suite ran at 20a2fad"
+    },
+    "fullSuiteNote": "the 575/14/109/6/81/5 full verification belongs to 4d3e6fc; the C3 runs are the 126 focused Hub tests plus 6 pinned e2e and node/Hub typechecks"
   }
 }
