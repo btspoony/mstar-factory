@@ -39,7 +39,9 @@ export { READINESS_WAIT_MS };
  * anchor in `attempt.json` (the SDK channel, where `initialize` spends the same budget), while its
  * absence measures this wait from its own monotonic start (the headless channel). Neither the wall
  * clock nor a filesystem timestamp takes part, so a stepped clock cannot change the verdict, and a
- * missing, partial or foreign proof fails closed.
+ * missing, partial or foreign proof fails closed. That admission returns
+ * `admittedAfterDeadline: true`, because the caller's own bound check would otherwise discard a proof
+ * the landing time just admitted.
  */
 export async function awaitCarrierReady(input: {
   readonly readyDir: string;
@@ -103,7 +105,7 @@ export async function awaitCarrierReady(input: {
       // when every accepted receipt landed inside the budget counted from that budget's anchor.
       const anchorNs = localAnchorNs ?? readAttemptAnchorNs(input.readyDir);
       return landedInBudget(input.readyDir, input.expected, anchorNs, budgetNs)
-        ? verdict
+        ? { ok: true, admittedAfterDeadline: true }
         : { ok: false, reason: "expired" };
     }
     if (immediate) return verdict;

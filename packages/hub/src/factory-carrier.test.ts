@@ -316,7 +316,7 @@ describe("awaitCarrierReceipt", () => {
       await vi.advanceTimersByTimeAsync(990);
       land(attempt, anchorNs + 990_000_000n);
       await vi.advanceTimersByTimeAsync(10);
-      await expect(waiting).resolves.toEqual({ ok: true });
+      await expect(waiting).resolves.toEqual({ ok: true, admittedAfterDeadline: true });
     } finally {
       vi.useRealTimers();
     }
@@ -425,7 +425,7 @@ describe("awaitCarrierReceipt", () => {
       vi.setSystemTime(started - 30_000);
       land(attempt, anchorNs + 990_000_000n);
       await vi.advanceTimersByTimeAsync(10);
-      await expect(waiting).resolves.toEqual({ ok: true });
+      await expect(waiting).resolves.toEqual({ ok: true, admittedAfterDeadline: true });
     } finally {
       vi.useRealTimers();
     }
@@ -535,7 +535,7 @@ describe("awaitCarrierReceipt", () => {
       await vi.advanceTimersByTimeAsync(990);
       land(attempt, 5_990_000_000n);
       await vi.advanceTimersByTimeAsync(10);
-      await expect(waiting).resolves.toEqual({ ok: true });
+      await expect(waiting).resolves.toEqual({ ok: true, admittedAfterDeadline: true });
     } finally {
       vi.useRealTimers();
     }
@@ -582,7 +582,7 @@ describe("awaitCarrierReceipt", () => {
       // 6.9 s after the anchored start: inside the handed 7 s window.
       land(attempt, 11_900_000_000n);
       await vi.advanceTimersByTimeAsync(10);
-      await expect(waiting).resolves.toEqual({ ok: true });
+      await expect(waiting).resolves.toEqual({ ok: true, admittedAfterDeadline: true });
     } finally {
       vi.useRealTimers();
     }
@@ -739,7 +739,7 @@ describe("awaitCarrierReceipt", () => {
       // A wait anchored budget (the remaining 7 s, or the ~10 ms left) would refuse it.
       land(attempt, anchorNs + 14_000_000_000n);
       await vi.advanceTimersByTimeAsync(10);
-      await expect(waiting).resolves.toEqual({ ok: true });
+      await expect(waiting).resolves.toEqual({ ok: true, admittedAfterDeadline: true });
     } finally {
       vi.useRealTimers();
     }
@@ -776,7 +776,7 @@ describe("awaitCarrierReceipt", () => {
       expect(readLandingNs(clientLandingPath(attempt.readyDir), attempt.expected)).toBe(5_700_000_000n);
       // The only poll left falls due exactly at the shared deadline, so the verdict is the proof.
       await vi.advanceTimersByTimeAsync(10);
-      await expect(waiting).resolves.toEqual({ ok: true });
+      await expect(waiting).resolves.toEqual({ ok: true, admittedAfterDeadline: true });
     } finally {
       clock.mockRestore();
       vi.useRealTimers();
