@@ -30,6 +30,8 @@ import {
   readyReceiptPath,
   writeReadyReceipt,
   type ReadyReceipt,
+  readReadyReceipt,
+  readLandingNs,
 } from "./factory-mcp/readiness.ts";
 
 let base: string;
@@ -268,18 +270,29 @@ describe("awaitReadyReceipt", () => {
     const attempt = anchored(anchorNs);
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance", "Date"] });
     try {
+      let landedAtBound = false;
       const waiting = awaitReadyReceipt({
         readyDir: attempt.readyDir,
         expected: attempt.expected,
         timeoutMs: 1_000,
         pollMs: 10,
         nowNs: () => anchorNs,
+        readReceipt: (readyDir) => {
+          // Publish the late proof inside the first read at or past the bound, so the verdict the
+          // waiter judges is the real receipt verdict and never an absent receipt.
+          if (!landedAtBound && performance.now() >= 1_000) {
+            landedAtBound = true;
+            land(attempt, anchorNs + 1_001_000_000n);
+          }
+          return readReadyReceipt(readyDir);
+        },
       });
-      await vi.advanceTimersByTimeAsync(990);
-      // 1 ms past the budget: the landing time, not the observation, is decisive.
-      land(attempt, anchorNs + 1_001_000_000n);
-      await vi.advanceTimersByTimeAsync(10);
+      await vi.advanceTimersByTimeAsync(1_000);
       await expect(waiting).resolves.toEqual({ ok: false, reason: "expired" });
+      // The bound read happened and both the receipt and its landing proof were actually read.
+      expect(landedAtBound).toBe(true);
+      expect(readReadyReceipt(attempt.readyDir)).not.toBeNull();
+      expect(readLandingNs(attempt.readyDir, attempt.expected)).not.toBeNull();
     } finally {
       vi.useRealTimers();
     }
