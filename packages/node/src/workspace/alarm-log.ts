@@ -174,14 +174,19 @@ function exactKeys(value: unknown, allowed: readonly string[]): boolean {
   return keys.length === allowed.length && keys.every((key) => allowed.includes(key));
 }
 
+/** The one closed opaque-id rule: adapters that re-certify an id the core emitted reuse this. */
+export function isOpaqueId(value: unknown): value is string {
+  return (
+    typeof value === "string" &&
+    value.length > 0 &&
+    value.length <= 200 &&
+    value === value.trim() &&
+    !CONTROL_CHARS.test(value)
+  );
+}
+
 function opaqueId(value: unknown, field: string): Result<string> {
-  if (
-    typeof value !== "string" ||
-    value.length === 0 ||
-    value.length > 200 ||
-    value !== value.trim() ||
-    CONTROL_CHARS.test(value)
-  ) {
+  if (!isOpaqueId(value)) {
     return err("ALARM_INVALID", `${field} must be a non-empty opaque id`, { field });
   }
   return ok(value);
