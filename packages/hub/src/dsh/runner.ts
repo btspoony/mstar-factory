@@ -46,6 +46,8 @@ export interface RunRequest {
    * so a test can force a deadline crossing or a closed publication inside that read.
    */
   readonly admissionProbe?: () => void;
+  /** Test seam: runs inside the closed-marker read, before that value is evaluated. */
+  readonly closedReadProbe?: () => void;
 }
 
 export type RunnerCode =
@@ -70,7 +72,7 @@ export type RunOutcome =
       readonly stdout: string;
       readonly stderr: string;
       readonly descendants: "alive" | "unverified" | undefined;
-      /** Bytes actually written to the child's stdin: the direct observation of the handoff. */
+      /** Bytes submitted to the child's stdin by this run: zero whenever the handoff was withheld. */
       readonly stdinWritten?: number;
     };
 
@@ -212,7 +214,10 @@ export function createRunner(target: RunnerTarget): DshRunner {
           // after, so a deadline crossing or a closed marker published inside this read refuses.
           const accepted = acceptCarrierReady(carrier.readyDir, carrier.expected).ok;
           request.admissionProbe?.();
-          const closed = acceptClosedReceipt(readClosedReceipt(carrier.readyDir), carrier.expected).ok;
+          // The closed-marker read itself is probed too: a test can make that read the slow step.
+          const closedRaw = readClosedReceipt(carrier.readyDir);
+          request.closedReadProbe?.();
+          const closed = acceptClosedReceipt(closedRaw, carrier.expected).ok;
           // The deadline is resampled once more after the closed-marker read itself: reading that
           // file costs time, and the bound must hold after it too.
           carrierReady = accepted && !blocked() && !closed && !blocked();
@@ -222,7 +227,7 @@ export function createRunner(target: RunnerTarget): DshRunner {
 
       // Success requires the supplied stdin written in full and closed: a child that exits early
       // leaves a short write behind, and its clean exit code must not hide that. The count of bytes
-      // handed to the child is recorded, so "no input" is observed rather than inferred.
+      // submitted to the child is recorded, so "no input" is observed rather than inferred.
       let stdinWritten = 0;
       const stdinDone = new Promise<boolean>((resolve) => {
         // A cancel observed here still owns the tree: the task input is never written after it.

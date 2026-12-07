@@ -575,12 +575,12 @@ process.stdin.on("end", () => {
       carrier,
       factoryContext: factoryContext(),
       readinessWaitMs: 400,
-      admissionProbe: () => {
-        // The probe spends more than the whole budget, so the closed-marker read and the resample
-        // after it both land past the bound.
-        const until = performance.now() + 600;
+      closedReadProbe: () => {
+        // The closed-marker read itself is the slow step: it spends the whole budget, so only the
+        // resample after it can catch the crossing.
+        const until = performance.now() + 500;
         while (performance.now() < until) {
-          // Deliberate busy wait: the final closed-marker read is the slow step under test.
+          // Deliberate busy wait: this is the read under test.
         }
       },
     });

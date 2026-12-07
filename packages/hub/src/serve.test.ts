@@ -1685,19 +1685,21 @@ describe("hub episode wiring", () => {
       const factory = factoryId("factory-1");
       // Replace the package with a readable symlink out of the home: `createRequire` resolves it,
       // `realpathSync` lands outside, and the containment recheck refuses before the claim.
+      // The link target is `.../outside-client`; its `lib/index.js` is the exact file the linked
+      // package exposes, and it stays readable, so the refusal is containment.
       const outside = join(stateDir(), "outside-client");
-      // Kept readable through the link so the refusal is containment, not an unreadable entry.
       mkdirSync(join(outside, "lib"), { recursive: true });
       writeFileSync(join(outside, "lib", "index.js"), "export class McpClientHost {}\n");
       writeFileSync(
         join(outside, "package.json"),
         JSON.stringify({ name: "@deepseek-ai/dsh-mcp-client", main: "lib/index.js" }),
       );
+      // The production prerequisite holds before the change: the in-home package resolves.
+      expect(existsSync(entry)).toBe(true);
       const pkg = dirname(entry);
       rmSync(pkg, { recursive: true, force: true });
       symlinkSync(outside, pkg, "dir");
-      // The link itself must read: a real `index.js` at the linked target proves the refusal is
-      // containment, not an unreadable package.
+      // The link itself reads, through the exact file the linked `lib` exposes.
       expect(readFileSync(join(pkg, "lib", "index.js"), "utf8")).toContain("McpClientHost");
 
       const turn = await hub.episodes!.turn!({ factoryId: factory, turnId: "turn-1", text: "hello" });

@@ -58,6 +58,9 @@ export const EPISODE_BOUNDS = {
   initializeTimeoutMs: 60_000,
 } as const;
 
+/** How often an in-flight turn re-checks its carrier while a session exposes one. */
+const CARRIER_WATCH_MS = 250;
+
 /** The seal rule's whole input. No usage or cache field, by type: the list below is checked at compile time. */
 export interface SealInput {
   readonly now: number;
@@ -523,6 +526,20 @@ export function createResidentEpisode(deps: ResidentDeps): ResidentEpisode {
       controller.abort();
       void session.kill();
     }, EPISODE_BOUNDS.turnDeadlineMs);
+    // A carrier that dies after provider admission aborts the in-flight turn: the pinned runtime's
+    // own shutdown can outlast the disconnect, so the observation has to be made here.
+    const health = session.carrier;
+    let watcher: NodeJS.Timeout | null = null;
+    if (health !== undefined) {
+      watcher = setInterval(() => {
+        if (health.ready()) return;
+        if (watcher !== null) clearInterval(watcher);
+        watcher = null;
+        controller.abort();
+        void session.kill();
+      }, CARRIER_WATCH_MS);
+      watcher.unref?.();
+    }
     let outcome: PromptOutcome;
     try {
       outcome = await session.prompt(
@@ -533,6 +550,7 @@ export function createResidentEpisode(deps: ResidentDeps): ResidentEpisode {
       outcome = { ok: false, code: "CANCELLED", partial: null };
     } finally {
       clearTimeout(timer);
+      if (watcher !== null) clearInterval(watcher);
     }
     const result = outcome.ok ? outcome.result : outcome.partial;
     if (result !== null) recordUsage(turnId, state.episodeId, result);

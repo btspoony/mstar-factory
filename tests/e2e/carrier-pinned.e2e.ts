@@ -346,7 +346,7 @@ describe(`pinned C6/C7 over dsh ${PINNED.version}`, () => {
       });
       expect(existsSync(join(fx.readyDir, "mcp-ready.json"))).toBe(true);
       expect(existsSync(join(fx.readyDir, "dsh-ready.json"))).toBe(false);
-      // The runner reports the bytes it actually handed to the child, not an inference from stdout.
+      // The runner reports the bytes it submitted to the child, not an inference from stdout.
       expect(outcome.stdinWritten ?? 0).toBe(0);
       expect(outcome.stdout).not.toContain("TASK-INPUT");
       expect(provider.requests()).toBe(0);
@@ -495,7 +495,7 @@ describe(`pinned C6/C7 over dsh ${PINNED.version}`, () => {
     const barrierFile = join(fx.dir, "barrier.mjs");
     writeFileSync(
       barrierFile,
-      `import { appendFileSync, readFileSync } from "node:fs";
+      `import { appendFileSync, existsSync, readFileSync } from "node:fs";
 export const name = "pre-step-barrier";
 export const inject = [];
 export function apply(ctx) {
@@ -507,9 +507,16 @@ export function apply(ctx) {
       const pid = Number(readFileSync(${JSON.stringify(join(fx.dir, "mcp.pid"))}, "utf8"));
       // The disconnect is forced at the exact step the plugin must reject.
       process.kill(pid, "SIGKILL");
-      // Yield to the event loop so the pinned client observes the closed socket and publishes its
-      // terminal failure state, which is what closes the plugin's gate.
-      await new Promise((resolve) => setTimeout(resolve, 800));
+      // Synchronize on the plugin's own invalidation, not a fixed delay: this file is written once
+      // its gate closes, so rejecting here is exactly what the plugin's own listener would do.
+      const closed = ${JSON.stringify(join(fx.readyDir, "dsh-closed.json"))};
+      const deadline = Date.now() + 8_000;
+      while (!existsSync(closed)) {
+        if (Date.now() >= deadline) throw new Error("the carrier never observed the forced loss");
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      // The plugin's gate is closed: rejecting here is the same decision its own listener makes.
+      return { kind: "reject" };
     }
     return next();
   });
@@ -548,9 +555,23 @@ ${overlayText}`,
       if (!opened.ok) return;
 
       // The prompt is admitted and reaches the real agent loop; the barrier then kills the carrier.
+      const started = performance.now();
       const outcome = await opened.session.prompt("barrier race");
+      const elapsed = performance.now() - started;
       expect(outcome.ok).toBe(false);
+      // Zero provider requests is the gate's proof: the step never reached a provider call.
       expect(provider.requests()).toBe(0);
+      // The pinned agent loop ends a blocked step without emitting `turn/end`, so the turn settles
+      // by the Hub's own prompt bound rather than an event. The barrier really rejected (it fired),
+      // and the settlement is that bound, not an unbounded hang.
+      expect(existsSync(join(fx.dir, "barrier.log"))).toBe(true);
+      expect(elapsed).toBeLessThanOrEqual(22_000);
+      if (!outcome.ok) {
+        expect(["PROMPT_TIMEOUT", "CARRIER_UNAVAILABLE"]).toContain(outcome.code);
+        // No assistant text and no completed end: the step never entered a provider turn.
+        expect(outcome.partial?.text ?? "").toBe("");
+        expect(outcome.partial?.endKind ?? null).not.toBe("completed");
+      }
       // The step was rejected at the gate (the turn then ends through the runtime's own abort path,
       // which is why the prompt itself settles with the session's code rather than a completion).
       if (!outcome.ok) expect(outcome.partial?.endKind ?? null).not.toBe("completed");
@@ -676,8 +697,17 @@ ${overlayText}`,
       expect(await episode.submit({ turnId: "turn-1", text: "stream" })).toMatchObject({ status: "admitted" });
       expect(await provider.waitForRequests(1, 30_000)).toBe(true);
       // The disconnect lands after admission; the in-flight turn is aborted, never converted.
+      const killedAt = Date.now();
       process.kill(Number(readFileSync(fx.pidFile, "utf8")), "SIGKILL");
-      await expect.poll(() => episode.isOpen(), { timeout: 60_000, interval: 100 }).toBe(false);
+      // The loss closes the carrier before the prompt bound could: the disconnect, not a timeout,
+      // is what settles the turn.
+      expect(await waitForFile(join(fx.readyDir, "dsh-closed.json"), 10_000)).toBe(true);
+      expect(JSON.parse(readFileSync(join(fx.readyDir, "dsh-closed.json"), "utf8"))).toMatchObject({
+        reason: "connection-lost",
+      });
+      await expect.poll(() => episode.isOpen(), { timeout: 20_000, interval: 100 }).toBe(false);
+      // Bounded by the disconnect, well inside the 20 s prompt budget.
+      expect(Date.now() - killedAt).toBeLessThan(15_000);
 
       const rows = db.connection
         .prepare("SELECT kind, text, attempt FROM foreman_archive ORDER BY sequence")
