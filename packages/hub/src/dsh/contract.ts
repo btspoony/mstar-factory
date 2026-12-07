@@ -300,9 +300,14 @@ const toolRegistryMounted: Rule = {
   check: (tree) => enabledProblems(tree, [STAGE1_REGISTRY_ROW], "tool-registry"),
 };
 
-/** The one static carrier row both profiles mount; `--patch` replaces a row's whole config. */
+/** The one supervision row both profiles mount; `--patch` replaces a row's whole config. */
 export const FACTORY_CARRIER_ROW = "mcp-factory";
-export const FACTORY_CARRIER_PACKAGE = "@deepseek-ai/dsh-mcp-client";
+/**
+ * The row names the Hub-owned plugin, not the client package: the pinned Loader requires a literal
+ * name and anchors a relative one against the patch file's directory, so this file ships beside the
+ * profile overlays. The plugin is the only thing that mounts the pinned MCP client.
+ */
+export const FACTORY_CARRIER_PLUGIN = "./factory-carrier-plugin.ts";
 const FACTORY_CARRIER_FIELDS: Readonly<Record<string, unknown>> = {
   transport: "stdio",
   serverName: "factory",
@@ -326,8 +331,8 @@ const factoryCarrierRow: Rule = {
     if (row === undefined) return [{ row: FACTORY_CARRIER_ROW, message: `${FACTORY_CARRIER_ROW} row is absent` }];
     const problems: RuleCheck[] = [];
     if (row.disabled) problems.push({ row: row.id, message: "the factory carrier row is disabled" });
-    if (row.name !== FACTORY_CARRIER_PACKAGE) {
-      problems.push({ row: row.id, message: `name is ${row.name}, expected ${FACTORY_CARRIER_PACKAGE}` });
+    if (row.name !== FACTORY_CARRIER_PLUGIN) {
+      problems.push({ row: row.id, message: `name is ${row.name}, expected ${FACTORY_CARRIER_PLUGIN}` });
     }
     const config = isPlainObject(row.config) ? row.config : undefined;
     if (config === undefined) {

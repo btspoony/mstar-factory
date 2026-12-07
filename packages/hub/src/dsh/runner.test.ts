@@ -430,11 +430,25 @@ describe("carrier readiness gate", () => {
       protocolVersion: MCP_PROTOCOL_VERSION,
       tools: [MCP_TOOL_NAME],
     };
-    return { mcpEntry: "/hub/factory-mcp/server.ts", readyDir, expected };
+    return {
+      attemptId,
+      mcpEntry: "/hub/factory-mcp/server.ts",
+      pluginEntry: "/hub/dsh/profiles/factory-carrier-plugin.ts",
+      mcpClientEntry: "/managed/runtime/node_modules/@deepseek-ai/dsh-mcp-client/lib/index.js",
+      readyDir,
+      expected,
+    };
   }
 
-  /** The fake dsh proves ordering itself: any stdin before its own receipt write is a violation. */
-  function writeReadinessBin(options: { readonly delayMs: number; readonly tools?: readonly string[] }): void {
+  /**
+   * The fake dsh proves ordering itself: any stdin before both proofs is a violation. `ack` chooses
+   * whether the client acknowledgement is written at all, which is the withheld-tools-list case.
+   */
+  function writeReadinessBin(options: {
+    readonly delayMs: number;
+    readonly tools?: readonly string[];
+    readonly ack?: "client" | "none";
+  }): void {
     writeBin(`
 const { existsSync, readFileSync, writeFileSync } = require("node:fs");
 const dir = process.env.MSTAR_FACTORY_READY_DIR;
@@ -447,14 +461,14 @@ process.stdin.on("data", (chunk) => {
   if (!ready) writeFileSync(dir + "/violation", "stdin before ready");
   input += chunk;
 });
-${options.delayMs < 0 ? "" : `setTimeout(() => { ready = true; writeFileSync(dir + "/mcp-ready.json", JSON.stringify({
+${options.delayMs < 0 ? "" : `setTimeout(() => { ready = true; const receipt = JSON.stringify({
   factoryId: process.env.MSTAR_FACTORY_ID,
   attemptId,
   serverName: "factory",
   protocolVersion: "2025-11-25",
   tools: ${JSON.stringify(options.tools ?? ["escalate_to_human"])},
   readyAt: new Date().toISOString(),
-})); }, ${options.delayMs});`}
+}); writeFileSync(dir + "/mcp-ready.json", receipt); ${options.ack === "none" ? "" : `writeFileSync(dir + "/dsh-ready.json", receipt);`} }, ${options.delayMs});`}
 process.stdin.on("end", () => {
   process.stdout.write(JSON.stringify({ input, violation: existsSync(dir + "/violation") }));
 });
@@ -498,6 +512,29 @@ process.stdin.on("end", () => {
     expect(outcome.code).toBe("CARRIER_UNAVAILABLE");
     expect(existsSync(join(carrier.readyDir, "violation"))).toBe(false);
     expect(await awaitDead(pid)).toBe(true);
+  });
+
+  it("writes no stdin when only the server health receipt arrives", async () => {
+    writeReadinessBin({ delayMs: 20, ack: "none" });
+    const carrier = launch();
+
+    const outcome = await runner.run({
+      args: [],
+      stdin: "task input",
+      deadlineMs: 10_000,
+      carrier,
+      factoryContext: factoryContext(),
+      readinessWaitMs: 200,
+    });
+
+    expect(outcome.ok).toBe(false);
+    if (outcome.ok) return;
+    expect(outcome.code).toBe("CARRIER_UNAVAILABLE");
+    // The server wrote its health proof; the client never acknowledged, so nothing was admitted.
+    expect(existsSync(join(carrier.readyDir, "mcp-ready.json"))).toBe(true);
+    expect(existsSync(join(carrier.readyDir, "dsh-ready.json"))).toBe(false);
+    // The unadmitted child was killed before its stdin handler could see any byte.
+    expect(outcome.stderr).not.toContain('"violation":true');
   });
 
   it("refuses a wrong roster before any stdin", async () => {

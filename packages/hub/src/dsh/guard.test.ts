@@ -1747,4 +1747,27 @@ describe("guardedEnv", () => {
     expect(env["MSTAR_FACTORY_ID"]).toBeUndefined();
     expect(env["MSTAR_FACTORY_DIR"]).toBeUndefined();
   });
+
+  it("passes the four trusted carrier values and never the operator id", () => {
+    const env = guardedEnv("/home", undefined, {
+      mcpEntry: "/hub/factory-mcp/server.ts",
+      pluginEntry: "/hub/dsh/profiles/factory-carrier-plugin.ts",
+      mcpClientEntry: "/managed/runtime/node_modules/@deepseek-ai/dsh-mcp-client/lib/index.js",
+      readyDir: "/state/factories/factory-1/runtime/abc",
+    });
+
+    expect(env["MSTAR_FACTORY_MCP_ENTRY"]).toBe("/hub/factory-mcp/server.ts");
+    expect(env["MSTAR_FACTORY_DSH_PLUGIN_ENTRY"]).toBe("/hub/dsh/profiles/factory-carrier-plugin.ts");
+    expect(env["MSTAR_FACTORY_DSH_MCP_CLIENT_ENTRY"]).toBe(
+      "/managed/runtime/node_modules/@deepseek-ai/dsh-mcp-client/lib/index.js",
+    );
+    expect(env["MSTAR_FACTORY_READY_DIR"]).toBe("/state/factories/factory-1/runtime/abc");
+    expect(env["MSTAR_OPERATOR_ID"]).toBeUndefined();
+    expect(Object.keys(env).filter((key) => key.startsWith("MSTAR_FACTORY_")).sort()).toEqual([
+      "MSTAR_FACTORY_DSH_MCP_CLIENT_ENTRY",
+      "MSTAR_FACTORY_DSH_PLUGIN_ENTRY",
+      "MSTAR_FACTORY_MCP_ENTRY",
+      "MSTAR_FACTORY_READY_DIR",
+    ]);
+  });
 });

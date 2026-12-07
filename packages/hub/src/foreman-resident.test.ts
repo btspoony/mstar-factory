@@ -111,6 +111,17 @@ function fakeSession(
   return session as FakeSession;
 }
 
+/** A session whose carrier health the test drives, for the between-turn invalidation cases. */
+function carrierSession(
+  healthy: () => boolean,
+  attemptId = "resident:1:1",
+): FakeSession & { readonly health: { readonly attemptId: string; ready: () => boolean } } {
+  const session = fakeSession() as FakeSession & { health: { attemptId: string; ready: () => boolean } };
+  (session as { carrier?: unknown }).carrier = { attemptId, ready: healthy };
+  (session as { health: unknown }).health = { attemptId, ready: healthy };
+  return session;
+}
+
 interface Opener {
   readonly calls: AbortSignal[];
   readonly open: (signal: AbortSignal, onLaunched: (pgid: number) => void) => Promise<SdkOpenOutcome>;
@@ -1273,6 +1284,8 @@ describe("carrier readiness", () => {
         return {
           attemptId,
           mcpEntry: "/hub/factory-mcp/server.ts",
+          pluginEntry: "/hub/dsh/profiles/factory-carrier-plugin.ts",
+          mcpClientEntry: "/managed/runtime/node_modules/@deepseek-ai/dsh-mcp-client/lib/index.js",
           readyDir: `/ready/${attemptId}`,
           expected: {
             factoryId: FACTORY,
@@ -1294,6 +1307,11 @@ describe("carrier readiness", () => {
           message: OUTCOME_CARRIER_UNAVAILABLE_NO_ALARM,
         };
       },
+      recordUnavailableAlarm: (attemptId) => {
+        recorded.push(attemptId);
+        return null;
+      },
+      health: (attemptId) => ({ attemptId, ready: () => true }),
     };
   }
 
@@ -1361,6 +1379,37 @@ describe("carrier readiness", () => {
     expect(claims.count).toBe(1);
     expect(rig.openCalls).toHaveLength(1);
     expect(recorded).toEqual([]);
+  });
+
+  it("refuses the next turn before the claim when the carrier died between turns", async () => {
+    const db = open(await newDir());
+    const recorded: string[] = [];
+    let healthy = true;
+    const session = carrierSession(() => healthy, "resident:1:1");
+    const rig = resident(db, { carrier: fakeCarrier(recorded), session });
+
+    const first = await rig.episode.submit({ turnId: "turn-1", text: "hello" });
+    await idle(rig.episode);
+    expect(first).toMatchObject({ status: "admitted", humanSequence: 1 });
+    expect(session.prompts).toHaveLength(1);
+
+    // The connection is lost between turns: only the receipt pair knows, so the cached resident must check.
+    healthy = false;
+    recorded.length = 0;
+    const second = await rig.episode.submit({ turnId: "turn-2", text: "again" });
+    await idle(rig.episode);
+
+    expect(second).toEqual({ status: "refused", reason: "carrier-unavailable" });
+    // One deduplicated alarm for the failed generation, and no second prompt.
+    expect(recorded).toEqual(["resident:1:1"]);
+    expect(session.prompts).toHaveLength(1);
+    expect(rig.episode.isOpen()).toBe(false);
+    const claims = db.connection
+      .prepare("SELECT COUNT(*) AS count FROM foreman_turn_claims WHERE factory_id = ?")
+      .get(FACTORY) as unknown as { readonly count: number };
+    expect(claims.count).toBe(1);
+    // The pre-provider no-request copy is not emitted for a post-provider episode.
+    expect(rows(db, "outcome").map((row) => row.text)).not.toContain(OUTCOME_CARRIER_UNAVAILABLE_NO_ALARM);
   });
 
   it("records the alarm without opening when the attempt directory fails", async () => {

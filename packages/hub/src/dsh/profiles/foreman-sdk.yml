@@ -172,7 +172,9 @@
 # closed, so the model-visible roster is exactly `mcp__factory__escalate_to_human`.
 - insert:
     - id: mcp-factory
-      name: '@deepseek-ai/dsh-mcp-client'
+      # A row name must be a literal string the Loader can anchor; the pinned runtime resolves a
+      # relative name against this patch file's directory, so the Hub-owned plugin ships beside it.
+      name: ./factory-carrier-plugin.ts
       config:
         transport: stdio
         serverName: factory

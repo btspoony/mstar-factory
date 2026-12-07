@@ -114,7 +114,7 @@ function withCarrierConfig(
 
 const CARRIER_ROW = {
   id: "mcp-factory",
-  name: "@deepseek-ai/dsh-mcp-client",
+  name: "./factory-carrier-plugin.ts",
   config: {
     transport: "stdio",
     serverName: "factory",

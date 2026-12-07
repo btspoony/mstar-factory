@@ -1,0 +1,205 @@
+/**
+ * The factory carrier supervision plugin: lifecycle evidence and admission only.
+ *
+ * It mounts one stdio MCP client through the pinned runtime's public `McpClientHost`, proves the
+ * exact tool generation is registered, writes `dsh-ready.json`, and rejects every `agent/pre-step`
+ * until that succeeds and after the connection is lost. It executes no tool semantics: the stdio
+ * MCP server and the Plan 32 core remain the only action implementation.
+ *
+ * It must load without a Hub dependency: DSH imports this file from the managed runtime, whose module
+ * graph is the pinned installation. Only Node builtins and the receipt codec are imported at load
+ * time; the MCP client itself is a dynamic import of the exact pinned entry the Hub resolved.
+ */
+import { pathToFileURL } from "node:url";
+import {
+  MCP_PROTOCOL_VERSION,
+  MCP_SERVER_NAME,
+  MCP_TOOL_NAME,
+  writeClientReadyReceipt,
+  writeClosedReceipt,
+  type ClosedReason,
+} from "../../factory-mcp/receipts.ts";
+
+/** The pinned MCP client root entrypoint the Hub resolved from the managed executable. */
+export const DSH_MCP_CLIENT_ENTRY_ENV = "MSTAR_FACTORY_DSH_MCP_CLIENT_ENTRY";
+
+/** The registration must be this exact generation: one tool, under this one public name. */
+const PUBLIC_TOOL_NAME = `mcp__${MCP_SERVER_NAME}__${MCP_TOOL_NAME}`;
+
+/** Cordis only evaluates this entry once the tool registry it reads is available. */
+export const inject = ["tools"];
+
+export const name = "factory-carrier";
+
+/** The parts of the pinned client's public API this plugin uses, structurally. */
+interface McpConnectionStatus {
+  readonly state: "closed" | "waiting-credentials" | "waiting-authorization" | "connecting" | "connected" | "reconnecting" | "failed";
+  readonly toolCount?: number;
+  readonly reason?: string;
+}
+
+interface McpConnectionStatusHandle {
+  current(): McpConnectionStatus;
+  onChange(callback: (status: McpConnectionStatus) => void | Promise<void>): () => void;
+  registers(definition: unknown): boolean;
+}
+
+interface McpServerInstance {
+  readonly ready: Promise<McpConnectionStatusHandle>;
+  dispose(): Promise<unknown>;
+}
+
+interface McpClientHostLike {
+  validate(input: Record<string, unknown>, path: readonly string[]): unknown;
+  mount(config: unknown): McpServerInstance;
+}
+
+interface PreStepPayload {
+  readonly signal: AbortSignal;
+}
+
+type PreStepDecision = { readonly kind: "reject" } | { readonly kind: "enter"; readonly messages: readonly unknown[] };
+
+/** The Cordis context this plugin needs; the runtime object is passed through, never reconstructed. */
+export interface FactoryCarrierPluginContext {
+  readonly tools: { get(name: string): unknown };
+  get(name: "appExit"): ((code: number) => void) | undefined;
+  on(
+    name: "agent/pre-step",
+    listener: (payload: PreStepPayload, next: () => Promise<PreStepDecision>) => Promise<PreStepDecision>,
+  ): () => void;
+  effect(effect: () => void, label: string): unknown;
+}
+
+/** The row config the profile declares; the plugin validates it through the host before mounting. */
+interface PluginConfig {
+  readonly transport?: string;
+  readonly serverName?: string;
+  readonly command?: string;
+  readonly args?: readonly string[];
+  readonly env?: Record<string, string>;
+  readonly cwd?: string;
+  readonly startupTimeoutMs?: number;
+  readonly toolCallTimeoutMs?: number;
+  readonly closeTimeoutMs?: number;
+  readonly failOnStartupError?: boolean;
+  readonly reconnect?: { readonly enabled?: boolean };
+  readonly toolLoading?: string;
+  readonly expandTemplates?: boolean;
+}
+
+function envValue(name: string): string | undefined {
+  const value = process.env[name];
+  return value !== undefined && value.length > 0 ? value : undefined;
+}
+
+function message(cause: unknown): string {
+  return cause instanceof Error ? cause.message : String(cause);
+}
+
+export function apply(ctx: FactoryCarrierPluginContext, config: PluginConfig = {}): void {
+  // The gate is installed before the first await: a prompt may arrive before activation settles.
+  let open = false;
+  const gate = async (
+    _payload: PreStepPayload,
+    next: () => Promise<PreStepDecision>,
+  ): Promise<PreStepDecision> => (open ? next() : { kind: "reject" });
+  ctx.on("agent/pre-step", gate);
+
+  const exit = ctx.get("appExit");
+  const readyDir = envValue("MSTAR_FACTORY_READY_DIR");
+  const factoryId = envValue("MSTAR_FACTORY_ID");
+  const clientEntry = envValue(DSH_MCP_CLIENT_ENTRY_ENV);
+  const attemptAvailable = readyDir !== undefined && factoryId !== undefined;
+
+  /** One closed receipt per attempt, and one bounded exit request only for an unexpected loss. */
+  let sealed: ClosedReason | null = null;
+  const close = (reason: ClosedReason): void => {
+    open = false;
+    if (sealed !== null) return;
+    sealed = reason;
+    if (attemptAvailable) writeClosedReceipt({ readyDir, factoryId, reason });
+    if (reason !== "disposed") exit?.(1);
+  };
+
+  ctx.effect(() => {
+    let disposed = false;
+    let unsubscribe: (() => void) | null = null;
+    let instance: McpServerInstance | null = null;
+    void (async () => {
+      try {
+        if (readyDir === undefined || factoryId === undefined || clientEntry === undefined) {
+          throw new Error("the carrier environment is incomplete");
+        }
+        const { McpClientHost } = (await import(pathToFileURL(clientEntry).href)) as {
+          McpClientHost: new (ctx: unknown) => McpClientHostLike;
+        };
+        const host = new McpClientHost(ctx);
+        const resolved = host.validate(
+          {
+            transport: "stdio",
+            serverName: MCP_SERVER_NAME,
+            command: config.command ?? process.execPath,
+            args: config.args ?? [],
+            env: config.env ?? {},
+            cwd: config.cwd ?? process.cwd(),
+            startupTimeoutMs: config.startupTimeoutMs,
+            toolCallTimeoutMs: config.toolCallTimeoutMs,
+            closeTimeoutMs: config.closeTimeoutMs,
+            failOnStartupError: config.failOnStartupError ?? true,
+            reconnect: config.reconnect ?? { enabled: false },
+            toolLoading: config.toolLoading ?? "eager",
+            expandTemplates: config.expandTemplates ?? false,
+          },
+          ["mcp-factory"],
+        );
+        instance = host.mount(resolved);
+        const status = await instance.ready;
+        if (disposed) return;
+        // Observe before publishing readiness: a loss between the check and the receipt is delivered.
+        unsubscribe = status.onChange((next) => {
+          if (next.state === "connected" || next.state === "connecting" || next.state === "reconnecting") return;
+          if (next.state === "closed") close("disposed");
+          else close("connection-lost");
+        });
+        if (!registrationExact(ctx, status)) {
+          throw new Error("the mounted client did not register the exact factory tool generation");
+        }
+        const written = writeClientReadyReceipt({
+          readyDir,
+          factoryId,
+          protocolVersion: MCP_PROTOCOL_VERSION,
+          tools: [MCP_TOOL_NAME],
+        });
+        if (written === "refused") throw new Error("the client readiness receipt was not written");
+        open = true;
+      } catch (cause) {
+        process.stderr.write(`factory-carrier: ${message(cause)}\n`);
+        close("startup-failed");
+      }
+    })();
+
+    return () => {
+      // Normal disposal is not a failure: it records no connection loss and requests no exit.
+      disposed = true;
+      unsubscribe?.();
+      close("disposed");
+      void instance?.dispose().catch(() => {
+        // The runtime's own shutdown bound owns the cleanup proof.
+      });
+    };
+  }, "factory-carrier.mount");
+}
+
+/** Both halves: one connected generation with one tool, and that exact definition registered. */
+function registrationExact(ctx: FactoryCarrierPluginContext, status: McpConnectionStatusHandle): boolean {
+  const current = status.current();
+  if (current.state !== "connected" || current.toolCount !== 1) return false;
+  let definition: unknown;
+  try {
+    definition = ctx.tools.get(PUBLIC_TOOL_NAME);
+  } catch {
+    return false;
+  }
+  return definition !== undefined && status.registers(definition);
+}

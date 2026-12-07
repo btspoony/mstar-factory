@@ -1,6 +1,7 @@
-import { accessSync, constants, mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
+import { accessSync, constants, mkdtempSync, readFileSync, realpathSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { createRequire } from "node:module";
+import { join, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   acknowledgeAlarm,
@@ -50,6 +51,30 @@ import { createSigninService, platformOpenUrl, type SigninRuntime, type SigninSe
 import { ensureStateDir, resolveStateDir } from "./state-dir.ts";
 import { createStore } from "./store.ts";
 import { generateToken, publishToken } from "./token.ts";
+
+/** This module's own directory: the packaged entrypoints resolve beside it. */
+const HERE = fileURLToPath(new URL(".", import.meta.url));
+
+/** The MCP client root the factory carrier plugin imports; the pin's own installation provides it. */
+const DSH_MCP_CLIENT_PACKAGE = "@deepseek-ai/dsh-mcp-client";
+
+/**
+ * The exact MCP client root entry the managed runtime itself would load: resolved from the managed
+ * executable so the plugin cannot pick up a second Hub copy, then required to be a readable file
+ * inside the managed home. Anything unresolvable, unreadable, or outside is a pre-claim refusal.
+ */
+function managedMcpClientEntry(executable: string, home: string): string | null {
+  try {
+    const entry = realpathSync(createRequire(executable).resolve(DSH_MCP_CLIENT_PACKAGE));
+    const root = realpathSync(home);
+    const prefix = root.endsWith(sep) ? root : `${root}${sep}`;
+    if (entry !== root && !entry.startsWith(prefix)) return null;
+    accessSync(entry, constants.R_OK);
+    return statSync(entry).isFile() ? entry : null;
+  } catch {
+    return null;
+  }
+}
 
 const DEFAULT_PORT = 4270;
 const MAX_PORT = 65_535;
@@ -249,6 +274,10 @@ export interface ListenerSeams {
   readonly operatorId?: string;
   /** Test seam for the Hub-owned MCP entrypoint; production is the packaged `factory-mcp/server.ts`. */
   readonly mcpEntry?: string;
+  /** Test seam for the Hub-owned DSH plugin entrypoint; production ships beside the profile overlays. */
+  readonly pluginEntry?: string;
+  /** Test seam for the pinned MCP client root entry; production resolves it from the managed runtime. */
+  readonly mcpClientEntry?: string;
   /** Test seam for the launched profile overlays; production is the tracked `dsh/profiles/*.yml`. */
   readonly profiles?: { readonly headless: string | null; readonly sdk: string | null };
 }
@@ -358,6 +387,8 @@ function productionEpisodes(
   stateDir: string,
   mcpEntryPath?: string,
   profiles?: ListenerSeams["profiles"],
+  pluginEntryPath?: string,
+  mcpClientEntryPath?: string,
 ): {
   readonly service: ForemanEpisodeService;
   readonly alarms: AlarmAccess;
@@ -433,14 +464,23 @@ function productionEpisodes(
   };
   // The one Hub-owned MCP entrypoint the profile row launches with this process's Node.
   const mcpEntry = mcpEntryPath ?? fileURLToPath(new URL("./factory-mcp/server.ts", import.meta.url));
-  const carrierEntryReady = (): boolean => {
+  // The row names this file relatively, so it must live beside the tracked profile overlays.
+  const pluginEntry = pluginEntryPath ?? join(HERE, "dsh", "profiles", "factory-carrier-plugin.ts");
+  // The plugin imports exactly one client copy: the one inside the managed runtime the Hub launches.
+  const mcpClientEntry = mcpClientEntryPath ?? managedMcpClientEntry(runtime.executable, runtime.dshHome.path);
+  const readableFile = (path: string): boolean => {
     try {
-      accessSync(mcpEntry, constants.R_OK);
-      return statSync(mcpEntry).isFile();
+      accessSync(path, constants.R_OK);
+      return statSync(path).isFile();
     } catch {
       return false;
     }
   };
+  const carrierEntryReady = (): boolean =>
+    readableFile(mcpEntry) &&
+    readableFile(pluginEntry) &&
+    mcpClientEntry !== null &&
+    readableFile(mcpClientEntry);
   // The same owner the episodes hold: a Route can read or acknowledge, never open a second handle.
   const alarms = factoryAlarms((factoryId) => {
     const context = contextFor(factoryId);
@@ -459,7 +499,15 @@ function productionEpisodes(
     if (!context.ok) return undefined;
     const owner = owners.get(factoryId);
     if (owner === undefined) return undefined;
-    return createFactoryCarrier({ context: context.value, db: owner.db, mcpEntry });
+    return mcpClientEntry === null
+      ? undefined
+      : createFactoryCarrier({
+          context: context.value,
+          db: owner.db,
+          mcpEntry,
+          pluginEntry,
+          mcpClientEntry,
+        });
   };
   // One resident target per factory: its restart accounting runs at construction, before its first turn.
   const residents = new Map<FactoryId, ResidentEpisode>();
@@ -595,7 +643,15 @@ export async function startListener(
       if (seams.createEpisodes !== undefined) {
         episodes = seams.createEpisodes(runtime, db, state.dir);
       } else {
-        const composed = productionEpisodes(runtime, db, state.dir, seams?.mcpEntry, seams?.profiles);
+        const composed = productionEpisodes(
+          runtime,
+          db,
+          state.dir,
+          seams?.mcpEntry,
+          seams?.profiles,
+          seams?.pluginEntry,
+          seams?.mcpClientEntry,
+        );
         episodes = composed?.service;
         alarms = composed?.alarms;
         prepare = composed?.prepare;

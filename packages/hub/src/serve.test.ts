@@ -1579,13 +1579,30 @@ describe("hub episode wiring", () => {
     }
   }
 
+  /**
+   * The pinned client entry the managed runtime provides. The plugin cannot be proven without it, so
+   * a fixture home gets the one readable file the Hub resolves and containment-checks.
+   */
+  function fakeMcpClientEntry(runtime: SigninRuntime): string {
+    // A resolvable package entry inside the home that handed the runtime over.
+    const dir = join(runtime.dshHome.path, "node_modules", "@deepseek-ai", "dsh-mcp-client");
+    mkdirSync(join(dir, "lib"), { recursive: true });
+    writeFileSync(join(dir, "package.json"), JSON.stringify({ name: "@deepseek-ai/dsh-mcp-client", main: "lib/index.js" }));
+    writeFileSync(join(dir, "lib", "index.js"), "export class McpClientHost {}\n");
+    return join(dir, "lib", "index.js");
+  }
+
   it("builds the resident turn surface over the managed runtime", async () => {
     const handedOver = await managedRuntime();
     const state = stateDir();
     const hub = await startListener(
       { dir: state },
       0,
-      trackingSeams({ runtime: handedOver, createSignin: () => stubSignin() }),
+      trackingSeams({
+        runtime: handedOver,
+        createSignin: () => stubSignin(),
+        mcpClientEntry: fakeMcpClientEntry(handedOver),
+      }),
     );
     try {
       expect(hub.episodes?.turn).toBeTypeOf("function");
@@ -1628,7 +1645,11 @@ describe("hub episode wiring", () => {
     const hub = await startListener(
       { dir: state },
       0,
-      trackingSeams({ runtime: handedOver, createSignin: () => stubSignin() }),
+      trackingSeams({
+        runtime: handedOver,
+        createSignin: () => stubSignin(),
+        mcpClientEntry: fakeMcpClientEntry(handedOver),
+      }),
     );
     try {
       const factory = factoryId("factory-1");
@@ -2560,7 +2581,11 @@ describe("hub episode wiring", () => {
     const hub = await startListener(
       { dir: state },
       0,
-      trackingSeams({ runtime: handedOver, createSignin: () => stubSignin() }),
+      trackingSeams({
+        runtime: handedOver,
+        createSignin: () => stubSignin(),
+        mcpClientEntry: fakeMcpClientEntry(handedOver),
+      }),
     );
     try {
       const created = await callHub(hub, "POST", "/factories", { name: "unsafe factory" });
@@ -2594,7 +2619,11 @@ describe("hub episode wiring", () => {
     const hub = await startListener(
       { dir: state },
       0,
-      trackingSeams({ runtime: handedOver, createSignin: () => stubSignin() }),
+      trackingSeams({
+        runtime: handedOver,
+        createSignin: () => stubSignin(),
+        mcpClientEntry: fakeMcpClientEntry(handedOver),
+      }),
     );
     try {
       const created = await callHub(hub, "POST", "/factories", { name: "broken notepad factory" });

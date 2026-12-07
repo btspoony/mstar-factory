@@ -587,6 +587,21 @@ export function createResidentEpisode(deps: ResidentDeps): ResidentEpisode {
     // again before it opens, claims, or launches anything.
     if (episode === null && !ensureSdk()) return refuse("carrier-unavailable");
 
+    // A cached resident whose carrier died between turns is refused before the claim: the pinned
+    // client keeps its tools registered after a disconnect, so only the receipt pair proves liveness.
+    // The alarm is recorded once per generation, the resident is sealed, and no prompt is written;
+    // the pre-provider `providerRequested: false` copy is deliberately not reused for this episode.
+    const health = episode?.session?.carrier;
+    if (health !== undefined && !health.ready()) {
+      try {
+        carrier?.recordUnavailableAlarm(health.attemptId);
+      } catch {
+        // Unconfirmed alarm persistence still refuses: the turn must not reach a dead carrier.
+      }
+      await seal("turn-failed");
+      return refuse("carrier-unavailable");
+    }
+
     const text = neutralizeMarkers(redact(input.text));
 
     if (episode === null) {

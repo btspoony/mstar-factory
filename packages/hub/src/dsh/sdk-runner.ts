@@ -6,8 +6,8 @@
 import { createInterface } from "node:readline";
 import { PassThrough } from "node:stream";
 import type { FactoryRuntimeContext } from "@mstar-factory/node";
-import { awaitReadyReceipt, type CarrierLaunch } from "../factory-carrier.ts";
-import { READINESS_WAIT_MS } from "../factory-mcp/readiness.ts";
+import { awaitCarrierReceipt, type CarrierLaunch, type CarrierHealth } from "../factory-carrier.ts";
+import { acceptCarrierReady, READINESS_WAIT_MS } from "../factory-mcp/readiness.ts";
 import { guardedEnv } from "./guard.ts";
 import type { ManagedHome } from "./managed-home.ts";
 import {
@@ -70,6 +70,11 @@ export interface ReclaimProof {
 export interface SdkSession {
   /** The process-group id of the launched tree: the key of every proof and record. */
   readonly pgid: number;
+  /**
+   * The factory path's carrier health; absent on a non-factory launch. A cached resident re-checks
+   * it before every prompt, because the pinned client keeps its tools registered after a disconnect.
+   */
+  readonly carrier?: CarrierHealth;
   /** One prompt turn; a second prompt is never sent while one is in flight (the caller serializes). */
   prompt(text: string, cancel?: AbortSignal): Promise<PromptOutcome>;
   /** Protocol `shutdown`, then stdin EOF, SIGTERM, SIGKILL; resolves once the tree is proven gone. */
@@ -561,15 +566,16 @@ export async function openSdkSession(target: SdkRunnerTarget, options: SdkOpenOp
     return { ok: false, code, reclaim: { pgid: child.pid, treeState } };
   }
 
-  // `initialize` succeeding names the server, not its tool roster: the exact attempt receipt is the
-  // second half of the readiness proof, and no promptable session exists before both. The wait gets
-  // only what remains of the one launch-relative factory admission budget.
+  // `initialize` succeeding names the server, not its tool roster: the plugin's acknowledgement
+  // that the client registered the exact generation is the second half of the proof, and no
+  // promptable session exists before both. The wait gets only what remains of the one
+  // launch-relative factory admission budget.
   if (target.carrier !== undefined && admission !== null) {
     const remaining = admission.deadline - performance.now();
     const verdict =
       remaining <= 0
         ? ({ ok: false, reason: "expired" } as const)
-        : await awaitReadyReceipt({
+        : await awaitCarrierReceipt({
             readyDir: target.carrier.readyDir,
             expected: target.carrier.expected,
             timeoutMs: remaining,
@@ -587,6 +593,13 @@ export async function openSdkSession(target: SdkRunnerTarget, options: SdkOpenOp
   const prompt = async (text: string, cancel?: AbortSignal): Promise<PromptOutcome> => {
     const failure = wire.failure;
     if (failure !== null) return { ok: false, code: failure, partial: null };
+    // A disconnect between turns leaves the tools registered, so the receipt pair is the only proof
+    // the carrier is still alive. The check sits immediately before the frame is written.
+    if (carrier !== undefined && !carrier.ready()) {
+      wire.fail("CARRIER_UNAVAILABLE");
+      await wire.reclaiming;
+      return { ok: false, code: "CARRIER_UNAVAILABLE", partial: null };
+    }
     // A signal already aborted writes no frame; cancellation still owns the tree.
     if (cancel?.aborted === true) {
       wire.fail("CANCELLED");
@@ -618,8 +631,19 @@ export async function openSdkSession(target: SdkRunnerTarget, options: SdkOpenOp
     }
   };
 
+  // The health of the generation this session was admitted on: both ready proofs, no closed receipt.
+  const launched = target.carrier;
+  const carrier: CarrierHealth | undefined =
+    launched === undefined
+      ? undefined
+      : {
+          attemptId: launched.attemptId,
+          ready: () => acceptCarrierReady(launched.readyDir, launched.expected).ok,
+        };
+
   const session: SdkSession = {
     pgid: wire.pgid,
+    ...(carrier === undefined ? {} : { carrier }),
     prompt,
     close: () => wire.close(),
     kill: () => wire.kill(),

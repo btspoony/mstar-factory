@@ -32,7 +32,7 @@ import {
   MCP_PROTOCOL_VERSION,
   MCP_SERVER_NAME,
   MCP_TOOL_NAME,
-  readyReceiptPath,
+  serverReadyReceiptPath,
 } from "./readiness.js";
 import { activateFactoryMcpServer } from "./server.js";
 
@@ -265,11 +265,11 @@ describe("factory MCP stdio server", () => {
     const readyDir = createAttemptReadyDir(factory.factoryDir, "episode-1:1");
     const server = startServer(readyDir, factory);
 
-    expect(existsSync(readyReceiptPath(readyDir))).toBe(false);
+    expect(existsSync(serverReadyReceiptPath(readyDir))).toBe(false);
     const initialized = await server.initialize();
     expect(initialized.protocolVersion).toBe("2025-11-25");
     expect(initialized.serverInfo?.name).toBe(MCP_SERVER_NAME);
-    expect(existsSync(readyReceiptPath(readyDir))).toBe(false);
+    expect(existsSync(serverReadyReceiptPath(readyDir))).toBe(false);
 
     const tools = await server.listTools();
     expect(tools).toHaveLength(1);
@@ -284,7 +284,7 @@ describe("factory MCP stdio server", () => {
       additionalProperties: false,
     });
 
-    const receipt = JSON.parse(readFileSync(readyReceiptPath(readyDir), "utf8")) as unknown;
+    const receipt = JSON.parse(readFileSync(serverReadyReceiptPath(readyDir), "utf8")) as unknown;
     expect(acceptReadyReceipt(receipt, {
       factoryId: factory.factoryId,
       attemptId: "episode-1:1",
@@ -479,14 +479,14 @@ describe("factory MCP stdio server", () => {
     const firstServer = startServer(readyDir, factory);
     await firstServer.initialize();
     await firstServer.listTools();
-    const stored = readFileSync(readyReceiptPath(readyDir), "utf8");
+    const stored = readFileSync(serverReadyReceiptPath(readyDir), "utf8");
     expect(await firstServer.close()).toBe(0);
 
     writeFileSync(join(readyDir, "attempt.json"), JSON.stringify({ attemptId: "conflict:2" }));
     const secondServer = startServer(readyDir, factory);
     await secondServer.initialize();
     expect(await secondServer.listTools()).toHaveLength(1);
-    expect(readFileSync(readyReceiptPath(readyDir), "utf8")).toBe(stored);
+    expect(readFileSync(serverReadyReceiptPath(readyDir), "utf8")).toBe(stored);
     expect(secondServer.stderr()).toContain("readiness receipt was not written");
     expect(await secondServer.close()).toBe(0);
   });
@@ -499,7 +499,7 @@ describe("factory MCP stdio server", () => {
     await server.initialize();
 
     expect(await server.listTools()).toHaveLength(1);
-    expect(existsSync(readyReceiptPath(readyDir))).toBe(false);
+    expect(existsSync(serverReadyReceiptPath(readyDir))).toBe(false);
     expect(await server.close()).toBe(0);
   });
 
@@ -510,7 +510,7 @@ describe("factory MCP stdio server", () => {
 
     await server.initialize();
     expect(await server.listTools()).toHaveLength(1);
-    expect(existsSync(readyReceiptPath(readyDir))).toBe(false);
+    expect(existsSync(serverReadyReceiptPath(readyDir))).toBe(false);
 
     const invalid: readonly [string, unknown][] = [
       ["summary", { requestId: "bad", reasonCode: "BLOCKED", summary: "legacy summary" }],
@@ -540,7 +540,7 @@ describe("factory MCP stdio server", () => {
     }
     expect((await server.call({ requestId: "bad", reasonCode: "BLOCKED", summary: "x" })).requestId).toBe("bad");
     expect((await server.call({ requestId: "", reasonCode: "BLOCKED" })).requestId).toBe("");
-    expect(existsSync(readyReceiptPath(readyDir))).toBe(false);
+    expect(existsSync(serverReadyReceiptPath(readyDir))).toBe(false);
     expect(existsSync(join(factory.factoryDir, "notepad.sqlite"))).toBe(false);
     expect(readdirSync(factory.factoryDir)).toEqual(["runtime"]);
 
@@ -568,7 +568,7 @@ describe("factory MCP stdio server", () => {
 
     await server.initialize();
     expect(await server.listTools()).toHaveLength(1);
-    expect(existsSync(readyReceiptPath(readyDir))).toBe(false);
+    expect(existsSync(serverReadyReceiptPath(readyDir))).toBe(false);
 
     const invalid: readonly [string, unknown][] = [
       ["summary", { requestId: "bad", reasonCode: "BLOCKED", summary: "legacy summary" }],
@@ -596,7 +596,7 @@ describe("factory MCP stdio server", () => {
       expect(refused.alarm, name).toBeNull();
       expect(refused.message, name).toBe("The escalation was refused. No new alarm was recorded.");
     }
-    expect(existsSync(readyReceiptPath(readyDir))).toBe(false);
+    expect(existsSync(serverReadyReceiptPath(readyDir))).toBe(false);
     expect(readdirSync(factory.factoryDir).sort()).toEqual(["notepad.sqlite", "runtime"]);
 
     const receipt = await server.call({ requestId: "pre-2", reasonCode: "ACTION_REQUIRED" });

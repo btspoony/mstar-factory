@@ -31,7 +31,7 @@ import {
   FACTORY_READY_DIR_ENV,
   MCP_SERVER_NAME,
   MCP_TOOL_NAME,
-  writeReadyReceipt,
+  writeServerReadyReceipt,
 } from "./readiness.ts";
 
 /** The profile row's `toolCallTimeoutMs`: how long EOF waits for an in-flight call before abort. */
@@ -187,7 +187,8 @@ export async function activateFactoryMcpServer(
     // never writes a receipt, so the Hub gate refuses instead of accepting a false proof.
     const protocolVersion = server.getNegotiatedProtocolVersion();
     if (owner !== null && protocolVersion !== undefined) {
-      const written = writeReadyReceipt({
+      // Server-health evidence only: the client's registration acknowledgement is what admits input.
+      const written = writeServerReadyReceipt({
         readyDir,
         factoryId: owner.factoryId,
         protocolVersion,

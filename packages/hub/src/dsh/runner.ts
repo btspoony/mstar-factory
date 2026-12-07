@@ -3,7 +3,7 @@
  * managed home with the guard's allowlisted environment and the P11 process-tree supervision.
  */
 import { factoryContextEnv, type FactoryRuntimeContext } from "@mstar-factory/node";
-import { awaitReadyReceipt, type CarrierLaunch } from "../factory-carrier.ts";
+import { awaitCarrierReceipt, type CarrierLaunch } from "../factory-carrier.ts";
 import { carrierEnv, guardedEnv } from "./guard.ts";
 import type { ManagedHome } from "./managed-home.ts";
 import { collectTree, isAborted, launchTree, OUTPUT_LIMIT_BYTES, type TreeChild } from "./process.ts";
@@ -145,8 +145,9 @@ export function createRunner(target: RunnerTarget): DshRunner {
         stderrMode: "tail",
       });
 
-      // The task input waits behind the attempt's exact receipt: no prompt or stdin write may
-      // reach dsh before the carrier has proved its one tool. A missing tree ends the wait early.
+      // The task input waits behind the attempt's dual proof: the server's health receipt alone is
+      // not admission, so no prompt or stdin write may reach dsh before the plugin acknowledged the
+      // registered generation. A missing tree ends the wait early.
       let carrierReady = true;
       if (request.carrier !== undefined) {
         let exited = false;
@@ -158,7 +159,7 @@ export function createRunner(target: RunnerTarget): DshRunner {
             exited = true;
           },
         );
-        const verdict = await awaitReadyReceipt({
+        const verdict = await awaitCarrierReceipt({
           readyDir: request.carrier.readyDir,
           expected: request.carrier.expected,
           ...(request.readinessWaitMs === undefined ? {} : { timeoutMs: request.readinessWaitMs }),
@@ -219,7 +220,7 @@ export function createRunner(target: RunnerTarget): DshRunner {
       if (!carrierReady) {
         return failure(
           "CARRIER_UNAVAILABLE",
-          "the factory carrier did not become ready before the task input",
+          "the factory carrier did not prove its exact tool generation before the task input",
           stdout,
           stderr,
           descendants,
