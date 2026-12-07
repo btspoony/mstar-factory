@@ -26,6 +26,7 @@ import {
   type Cell,
   type Factory,
   type FactoryId,
+  type FactoryNotepadDb,
 } from "@mstar-factory/node";
 import { acquireLease, listLeases, openLeaseDb, type LeaseDb } from "@mstar-factory/node/src/workspace/lease.js";
 import { worktreePathFor } from "@mstar-factory/node/src/workspace/worktree.js";
@@ -47,6 +48,7 @@ import {
 import { createChildLease } from "./foreman-child-lease.ts";
 import { FOREMAN_STANDING } from "./dsh/working-set.ts";
 import { startServer, type AlarmAccess, type HubDeps, type ServerHandle } from "./server.js";
+import { factoryAlarms } from "./serve.js";
 import { createResidentEpisode, type TurnAdmission } from "./foreman-resident.js";
 import { openManagedHome, resolveManagedHome, type ManagedHome } from "./dsh/managed-home.js";
 import { openSdkSession, type SdkOpenOutcome } from "./dsh/sdk-runner.js";
@@ -2374,6 +2376,31 @@ describe("hub foreman timeline route", () => {
       details: { sequence: 1, reason: "carrier-outcome-unavailable" },
     });
     expect(JSON.stringify(read.body)).not.toContain('"alarm":null');
+  });
+
+  it("refuses a retained alarm-claiming outcome when the correlation read throws", async () => {
+    // The production adapter over a store whose read throws: unknown, never generic 500.
+    const broken = {
+      path: ":memory:",
+      connection: {
+        prepare: () => {
+          throw new Error("SQLITE_IOERR: disk I/O error");
+        },
+      },
+      close: () => undefined,
+    } as unknown as FactoryNotepadDb;
+    const { base, deps } = await startHub(0, undefined, { alarms: factoryAlarms(() => ok(broken)) });
+    const factory = await createFactory(base);
+    append(deps.db, factory, "outcome", OUTCOME_CARRIER_UNAVAILABLE);
+
+    const read = await send(base, "GET", "/foreman/timeline");
+
+    expect(read.status).toBe(503);
+    expect(anErrorBody(read.body)).toEqual({
+      code: "TIMELINE_UNAVAILABLE",
+      details: { sequence: 1, reason: "carrier-outcome-unavailable" },
+    });
+    expect(JSON.stringify(read.body)).not.toContain("SQLITE_IOERR");
   });
 
   it("projects a successful absence but refuses an absent lookup for the same retained row", async () => {

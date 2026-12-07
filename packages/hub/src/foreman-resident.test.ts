@@ -1,21 +1,30 @@
-import { existsSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { spawn, type ChildProcess } from "node:child_process";
 import {
   appendArchiveEntry,
   claimHumanTurn,
   factoryId,
+  findAlarm,
   listArchiveEntries,
   listArchiveTail,
   openEpisode,
+  openFactoryNotepad,
   openLeaseDb,
   recordEpisodeProcess,
+  resolveFactoryRuntimeContext,
   type LeaseDb,
 } from "@mstar-factory/node";
+import { contractsFor, overlayRows as parseOverlayRows } from "./dsh/contract.ts";
+import { createResidentLaunch, validateOverlay, type ResidentLaunchInput } from "./dsh/launch-overlay.ts";
 import type { PromptOutcome, PromptResult, SdkOpenOutcome, SdkSession, SdkUsage } from "./dsh/sdk-runner.ts";
+import { PROFILE_PATCHES } from "./dsh/snapshot.ts";
+import { isolatedGeneration } from "./dsh/test-snapshots.ts";
+import { loadOverlay } from "./dsh/yaml.ts";
 import type { TreeState } from "./dsh/process.ts";
 import {
   EPISODE_WORKING_SET_LIMIT_BYTES,
@@ -25,13 +34,14 @@ import {
 } from "./dsh/working-set.ts";
 import { createChildLease, type ChildLease } from "./foreman-child-lease.ts";
 import {
+  OUTCOME_CARRIER_UNAVAILABLE,
   OUTCOME_CARRIER_UNAVAILABLE_NO_ALARM,
   OUTCOME_ROTATED,
   OUTCOME_TURN_ABORTED,
   OUTCOME_UNSUCCESSFUL,
 } from "./foreman-episode.ts";
 import { MCP_PROTOCOL_VERSION, MCP_SERVER_NAME, MCP_TOOL_NAME } from "./factory-mcp/readiness.ts";
-import type { FactoryCarrier } from "./factory-carrier.ts";
+import { createFactoryCarrier, type FactoryCarrier } from "./factory-carrier.ts";
 import {
   EPISODE_BOUNDS,
   createResidentEpisode,
@@ -116,8 +126,9 @@ function fakeSession(
 function carrierSession(
   healthy: () => boolean,
   attemptId = "resident:1:1",
+  respond?: (text: string, signal?: AbortSignal) => Promise<PromptOutcome>,
 ): FakeSession & { readonly carrier: { readonly attemptId: string; ready: () => boolean } } {
-  const session = fakeSession() as FakeSession & {
+  const session = (respond === undefined ? fakeSession() : fakeSession(respond)) as FakeSession & {
     carrier: { attemptId: string; ready: () => boolean };
   };
   session.carrier = { attemptId, ready: healthy };
@@ -1475,6 +1486,118 @@ describe("carrier readiness", () => {
     expect(rig.episode.isOpen()).toBe(false);
   });
 
+  it("records the shared outcome and durable alarm for a first prompt refused before its frame", async () => {
+    const db = open(await newDir());
+    const resolved = resolveFactoryRuntimeContext({ stateDir: await newDir(), factoryId: "factory-1" });
+    if (!resolved.ok) throw new Error(resolved.error.message);
+    const notepad = openFactoryNotepad(resolved.value);
+    try {
+      const carrier = createFactoryCarrier({
+        context: resolved.value,
+        db: notepad.db,
+        mcpEntry: "/hub/factory-mcp/server.ts",
+        pluginEntry: "/hub/dsh/profiles/factory-carrier-plugin.ts",
+        mcpClientEntry: "/managed/runtime/node_modules/@deepseek-ai/dsh-mcp-client/lib/index.js",
+      });
+      const session = fakeSession(() =>
+        Promise.resolve({
+          ok: false,
+          code: "CARRIER_UNAVAILABLE",
+          partial: null,
+          preWriteCarrierRefusal: true,
+        }),
+      );
+      const rig = resident(db, { carrier, session });
+
+      await rig.episode.submit({ turnId: "turn-1", text: "hello" });
+      await idle(rig.episode);
+
+      expect(session.prompts).toHaveLength(1);
+      const outcome = rows(db, "outcome").filter((entry) => entry.attempt === 1);
+      // The pre-provider copy reaches the Archive row; the generic aborted copy does not.
+      expect(outcome.map((entry) => entry.text)).toEqual([OUTCOME_CARRIER_UNAVAILABLE]);
+      const attemptId = `${outcome[0]!.wakeId}:1`;
+      const alarm = findAlarm(notepad.db, FACTORY, "CARRIER_UNAVAILABLE", attemptId);
+      expect(alarm?.occurrenceId).toBe(attemptId);
+      expect(rig.episode.isOpen()).toBe(false);
+      expect(session.killCalls).toBe(1);
+    } finally {
+      notepad.close();
+    }
+  });
+
+  it("keeps the aborted copy and one alarm when a reused session refuses before its frame", async () => {
+    const db = open(await newDir());
+    const resolved = resolveFactoryRuntimeContext({ stateDir: await newDir(), factoryId: "factory-1" });
+    if (!resolved.ok) throw new Error(resolved.error.message);
+    const notepad = openFactoryNotepad(resolved.value);
+    try {
+      const carrier = createFactoryCarrier({
+        context: resolved.value,
+        db: notepad.db,
+        mcpEntry: "/hub/factory-mcp/server.ts",
+        pluginEntry: "/hub/dsh/profiles/factory-carrier-plugin.ts",
+        mcpClientEntry: "/managed/runtime/node_modules/@deepseek-ai/dsh-mcp-client/lib/index.js",
+      });
+      let calls = 0;
+      const session = fakeSession(() => {
+        calls += 1;
+        return calls === 1
+          ? Promise.resolve(turned("first reply"))
+          : Promise.resolve({
+              ok: false,
+              code: "CARRIER_UNAVAILABLE",
+              partial: null,
+              preWriteCarrierRefusal: true,
+            });
+      });
+      const rig = resident(db, { carrier, session });
+
+      await rig.episode.submit({ turnId: "turn-1", text: "hello" });
+      await idle(rig.episode);
+      // This session already performed a provider request, so the refusal must not claim none was sent.
+      await rig.episode.submit({ turnId: "turn-2", text: "again" });
+      await idle(rig.episode);
+
+      expect(session.prompts).toHaveLength(2);
+      const second = rows(db, "outcome").filter((entry) => entry.attempt === 2);
+      expect(second.map((entry) => entry.text)).toEqual([OUTCOME_TURN_ABORTED]);
+      expect(rows(db, "outcome").map((entry) => entry.text)).not.toContain(OUTCOME_CARRIER_UNAVAILABLE);
+      const attemptId = `${second[0]!.wakeId}:2`;
+      expect(findAlarm(notepad.db, FACTORY, "CARRIER_UNAVAILABLE", attemptId)).not.toBeNull();
+      expect(rig.episode.isOpen()).toBe(false);
+    } finally {
+      notepad.close();
+    }
+  });
+
+  it("keeps a cancelled prompt out of the carrier outcome while the carrier is dead", async () => {
+    const db = open(await newDir());
+    const recorded: string[] = [];
+    let healthy = true;
+    const session = carrierSession(
+      () => healthy,
+      "resident:1:1",
+      () => {
+        // The SDK checks the aborted signal first, so this is its result for an aborted signal plus
+        // a dead carrier: cancellation, never a pre-write carrier refusal.
+        healthy = false;
+        return Promise.resolve({ ok: false, code: "CANCELLED", partial: null });
+      },
+    );
+    const rig = resident(db, { carrier: fakeCarrier(recorded), session });
+
+    await rig.episode.submit({ turnId: "turn-1", text: "hello" });
+    await idle(rig.episode);
+
+    // No carrier alarm and no carrier outcome copy: the turn stays an ordinary aborted turn.
+    expect(recorded).toEqual([]);
+    const outcome = rows(db, "outcome").filter((entry) => entry.attempt === 1);
+    expect(outcome.map((entry) => entry.text)).toEqual([OUTCOME_TURN_ABORTED]);
+    expect(rows(db, "outcome").map((entry) => entry.text)).not.toContain(OUTCOME_CARRIER_UNAVAILABLE);
+    expect(rig.episode.isOpen()).toBe(false);
+  });
+
   it("refuses the next turn before the claim when the carrier died between turns", async () => {
     const db = open(await newDir());
     const recorded: string[] = [];
@@ -1738,6 +1861,47 @@ describe("carrier readiness", () => {
     expect(rows(db, "outcome").map((row) => row.text)).not.toContain(OUTCOME_CARRIER_UNAVAILABLE_NO_ALARM);
   });
 
+  it("reports a gone child-exit on a carrier launch as the pre-provider carrier failure", async () => {
+    // #39 keeps `CHILD_EXITED` on the runner; a tree proven gone before any prompt is still the
+    // carrier failure, so the operator gets the one deduplicated alarm and the carrier copy.
+    const db = open(await newDir());
+    const recorded: string[] = [];
+    const rig = resident(db, {
+      carrier: fakeCarrier(recorded),
+      open: () => Promise.resolve({ ok: false, code: "CHILD_EXITED", reclaim: { pgid: 4242, treeState: "gone" } }),
+    });
+
+    await rig.episode.submit({ turnId: "turn-1", text: "hello" });
+    await idle(rig.episode);
+
+    expect(recorded).toHaveLength(1);
+    const outcomes = rows(db, "outcome").map((row) => row.text);
+    // The fake carrier records its one deduplicated alarm and returns the no-alarm copy.
+    expect(outcomes).toContain(OUTCOME_CARRIER_UNAVAILABLE_NO_ALARM);
+    expect(outcomes).not.toContain(OUTCOME_TURN_ABORTED);
+  });
+
+  it.each(["alive", "unverified"] as const)(
+    "keeps a %s child-exit tree out of the carrier outcome",
+    async (treeState) => {
+      const db = open(await newDir());
+      const recorded: string[] = [];
+      const rig = resident(db, {
+        carrier: fakeCarrier(recorded),
+        open: () =>
+          Promise.resolve({ ok: false, code: "CHILD_EXITED", reclaim: { pgid: 4242, treeState } }),
+      });
+
+      await rig.episode.submit({ turnId: "turn-1", text: "hello" });
+      await idle(rig.episode);
+
+      expect(recorded).toEqual([]);
+      const outcomes = rows(db, "outcome").map((row) => row.text);
+      expect(outcomes).toContain(OUTCOME_TURN_ABORTED);
+      expect(outcomes).not.toContain(OUTCOME_CARRIER_UNAVAILABLE);
+    },
+  );
+
   it.each(["alive", "unverified"] as const)(
     "keeps a %s tree out of the carrier outcome",
     async (treeState) => {
@@ -1759,4 +1923,93 @@ describe("carrier readiness", () => {
       expect(outcomes).not.toContain(OUTCOME_CARRIER_UNAVAILABLE_NO_ALARM);
     },
   );
+});
+
+describe("resident launch handoff", () => {
+  function carrierFixture(readyDir: string): FactoryCarrier {
+    return {
+      attempt: (attemptId: string) => ({
+        attemptId,
+        mcpEntry: "/hub/factory-mcp/server.ts",
+        pluginEntry: "/hub/dsh/profiles/factory-carrier-plugin.ts",
+        mcpClientEntry: "/managed/runtime/node_modules/@deepseek-ai/dsh-mcp-client/lib/index.js",
+        readyDir,
+        expected: {
+          factoryId: FACTORY,
+          attemptId,
+          serverName: MCP_SERVER_NAME,
+          protocolVersion: MCP_PROTOCOL_VERSION,
+          tools: [MCP_TOOL_NAME],
+        },
+      }),
+      unavailable: () => ({
+        outcome: "aborted" as const,
+        reason: "carrier-unavailable" as const,
+        actionTaken: false as const,
+        providerRequested: false as const,
+        alarm: null,
+        message: OUTCOME_CARRIER_UNAVAILABLE_NO_ALARM,
+      }),
+      recordUnavailableAlarm: () => null,
+      health: (attemptId: string) => ({ attemptId, ready: () => true }),
+    };
+  }
+
+  it("launches the composition captured before the lease wait, with its model", async () => {
+    const db = open(await newDir());
+    const dir = await newDir();
+    const tracked = PROFILE_PATCHES.sdk;
+    if (tracked === null) throw new Error("the tracked sdk profile is missing");
+    const base = readFileSync(tracked, "utf8");
+    const captured = `${base.endsWith("\n") ? base : `${base}\n`}- id: agent-default-model
+  config:
+    provider: mock
+    model: capture-model
+`;
+    const overlay = join(dir, "foreman-sdk.yml");
+    writeFileSync(overlay, captured);
+
+    const generation = isolatedGeneration(dir);
+    const contracts = contractsFor(generation);
+    const normative = parseOverlayRows(loadOverlay(base));
+    const plugin = fileURLToPath(new URL("./dsh/profiles/factory-carrier-plugin.ts", import.meta.url));
+    const composition = () => validateOverlay(overlay, generation.snapshots.sdk, contracts.sdk, normative, plugin);
+    expect(composition()?.model).toEqual({ provider: "mock", model: "capture-model" });
+
+    const readyDir = join(dir, "ready");
+    mkdirSync(readyDir, { recursive: true, mode: 0o700 });
+    const launched: ResidentLaunchInput[] = [];
+    const handoff = createResidentLaunch({
+      validate: composition,
+      open: (input) => {
+        launched.push(input);
+        return Promise.resolve({ ok: false, code: "LAUNCH_FAILED", reclaim: { pgid: null, treeState: null } });
+      },
+    });
+
+    const lease = createChildLease();
+    const hold = await lease.acquire();
+    if (hold === null) throw new Error("expected a hold");
+    const { episode } = resident(db, {
+      lease,
+      assert: handoff.assert,
+      open: handoff.open,
+      carrier: carrierFixture(readyDir),
+    });
+
+    const pending = episode.submit({ turnId: "turn-1", text: "hello foreman" });
+    // The capture ran before the lease; the replacement model lands while the admission waits.
+    writeFileSync(overlay, captured.replace("capture-model", "replacement-model"));
+    expect(composition()?.model).toEqual({ provider: "mock", model: "replacement-model" });
+    hold.release("gone");
+
+    await expect(pending).resolves.toMatchObject({ status: "admitted" });
+    await idle(episode);
+
+    expect(launched).toHaveLength(1);
+    // The launch loads the captured bytes and names the captured provider/model.
+    expect(launched[0]?.model).toEqual({ provider: "mock", model: "capture-model" });
+    expect(readFileSync(launched[0]?.patch as string, "utf8")).toBe(captured);
+    expect(existsSync(join(readyDir, "factory-carrier-plugin.ts"))).toBe(true);
+  });
 });

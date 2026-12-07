@@ -26,23 +26,20 @@ import { createBus, type Bus } from "./bus.ts";
 import { oneLine, violationLine } from "./dsh/cli.ts";
 import {
   checkContract,
-  checkLaunchComposition,
   contractsFor,
-  defaultModelOf,
-  launchComposition,
   overlayRows as parseOverlayRows,
   type OverlayRow,
-  type ProfileContract,
 } from "./dsh/contract.ts";
 import { assertDsh, redactReport, type DshTarget, type GuardReport, type GuardViolation } from "./dsh/guard.ts";
 import { ensureInstalled, type InstallResult } from "./dsh/installer.ts";
+import { createResidentLaunch, validateOverlay, type LaunchComposition } from "./dsh/launch-overlay.ts";
 import { ManagedHomeError, openManagedHome, resolveManagedHome, type ManagedHome } from "./dsh/managed-home.ts";
 import { resolveMcpClientEntry } from "./dsh/mcp-client-entry.ts";
 import { redact } from "./dsh/redact.ts";
 import { createRunner } from "./dsh/runner.ts";
 import { openSdkSession } from "./dsh/sdk-runner.ts";
 import { PROFILE_PATCHES, loadGeneration } from "./dsh/snapshot.ts";
-import { loadOverlay, type NormalizedTree, type NormalizedValue } from "./dsh/yaml.ts";
+import { loadOverlay, type NormalizedValue } from "./dsh/yaml.ts";
 import { createFactoryCarrier, type FactoryCarrier } from "./factory-carrier.ts";
 import { READINESS_WAIT_MS } from "./factory-mcp/readiness.ts";
 import { createChildLease } from "./foreman-child-lease.ts";
@@ -355,6 +352,7 @@ export function factoryAlarms(
       withNotepad(databaseFor, factoryId, (db) =>
         acknowledgeAlarm(db, { factoryId, alarmId: input.alarmId, operatorId: input.operatorId }),
       ),
+    // An unreadable correlation is unknown, never absent: the route refuses instead of a 500.
     findCarrier: (factoryId, attemptId) =>
       withNotepad(databaseFor, factoryId, (db) =>
         ok(findAlarm(db, factoryId, "CARRIER_UNAVAILABLE", attemptId)),
@@ -385,25 +383,6 @@ function readOverlayRows(path: string | null): OverlayRow[] | null {
     return null;
   }
   return parseOverlayRows(overlay);
-}
-
-/**
- * Loads the overlay file the channel will launch and requires the effective composition — the frozen
- * base profile plus the live patch, every normatively declared row supplied by that patch with the
- * same fields and insertion semantics — to satisfy the complete profile boundary, so a dropped,
- * moved, or drifted row cannot reopen a native, shell, permission, or carrier closure. Missing,
- * unreadable, or invalid YAML is a pre-claim refusal, never a post-claim child failure.
- */
-function profileOverlayValid(
-  path: string | null,
-  base: NormalizedTree,
-  contract: ProfileContract,
-  normativeRows: readonly OverlayRow[] | null,
-): boolean {
-  if (normativeRows === null) return false;
-  const rows = readOverlayRows(path);
-  if (rows === null) return false;
-  return checkLaunchComposition(contract, base, normativeRows, rows).length === 0;
 }
 
 function productionEpisodes(
@@ -446,22 +425,6 @@ function productionEpisodes(
   // already includes them, so a dropped row would otherwise be silently restored for validation.
   const headlessNormative = readOverlayRows(contracts.headless.patch);
   const sdkNormative = readOverlayRows(contracts.sdk.patch);
-  // Static YAML validation is per admission: the file that will launch must load and, composed over
-  // the frozen base with the normatively declared rows supplied, satisfy the full boundary, so a
-  // dropped or drifted closure refuses before any claim.
-  const headlessProfileValid = (): boolean =>
-    profileOverlayValid(headlessPatch, generation.snapshots.headless, contracts.headless, headlessNormative);
-  const sdkProfileValid = (): boolean =>
-    profileOverlayValid(sdkPatch, generation.snapshots.sdk, contracts.sdk, sdkNormative);
-  /**
-   * The default model `initialize` must name: the effective `agent-default-model` row, read from the
-   * same composition admission validates. A profile that carries none refuses instead of guessing.
-   */
-  const sdkDefaultModel = (): { readonly provider: string; readonly model: string } | null => {
-    const rows = readOverlayRows(sdkPatch);
-    if (rows === null) return null;
-    return defaultModelOf(launchComposition(generation.snapshots.sdk, rows));
-  };
   // Trusted tenancy: the resolver is the only factory-root authority, and its notepad owner is
   // opened once per factory before any claim. A resolution failure is a pre-admission refusal.
   // One registry carries both halves, so a route and an episode can never disagree about which
@@ -561,46 +524,70 @@ function productionEpisodes(
   };
   // One resident target per factory: its restart accounting runs at construction, before its first turn.
   const residents = new Map<FactoryId, ResidentEpisode>();
+  /**
+   * The headless composition admission validated: the exact bytes the launch must load. Re-read on
+   * every admission, so a drifted or unclassified row refuses before any claim.
+   */
+  const headlessLaunch = (): LaunchComposition | undefined =>
+    carrierEntryReady() && headlessContractValid
+      ? (validateOverlay(
+          headlessPatch,
+          generation.snapshots.headless,
+          contracts.headless,
+          headlessNormative,
+          pluginEntry,
+        ) ?? undefined)
+      : undefined;
+  /** The same composition check for the resident's `sdk` channel; `null` refuses the admission. */
+  const validatedSdk = (): LaunchComposition | null =>
+    carrierEntryReady() && sdkContractValid
+      ? validateOverlay(sdkPatch, generation.snapshots.sdk, contracts.sdk, sdkNormative, pluginEntry)
+      : null;
   const resident = (factoryId: FactoryId): ResidentEpisode | undefined => {
     const existing = residents.get(factoryId);
     if (existing !== undefined) return existing;
     // A failed static prerequisite or carrier composition is not cached: the next admission retries.
-    if (!carrierEntryReady() || !sdkContractValid || !sdkProfileValid()) return undefined;
+    if (validatedSdk() === null) return undefined;
     const carrier = carrierFor(factoryId);
     if (carrier === undefined) return undefined;
-    const target = createResidentEpisode({
-      db,
-      factoryId,
-      lease,
-      open: (signal, onLaunched, launch) => {
+    // The capture runs before the claim and the open launches exactly those bytes, so the live
+    // overlay is never read again after admission.
+    const handoff = createResidentLaunch({
+      validate: validatedSdk,
+      open: (launchInput) => {
         const context = contextFor(factoryId);
-        const model = sdkDefaultModel();
-        if (!context.ok || sdkPatch === null || model === null) {
+        if (!context.ok) {
           return Promise.resolve({ ok: false, code: "LAUNCH_FAILED", reclaim: { pgid: null, treeState: null } });
         }
         return openSdkSession(
           {
             home,
             executable: runtime.executable,
-            patch: sdkPatch,
+            patch: launchInput.patch,
             context: context.value,
-            model,
-            ...(launch === undefined ? {} : { carrier: launch }),
+            model: launchInput.model,
+            carrier: launchInput.carrier,
           },
           {
             initializeTimeoutMs: EPISODE_BOUNDS.initializeTimeoutMs,
             admissionTimeoutMs: READINESS_WAIT_MS,
             promptTimeoutMs: EPISODE_BOUNDS.turnDeadlineMs,
             processLifetimeMs: EPISODE_BOUNDS.processLifetimeMs,
-            signal,
-            onLaunched,
+            signal: launchInput.signal,
+            onLaunched: launchInput.onLaunched,
           },
         );
       },
+    });
+    const target = createResidentEpisode({
+      db,
+      factoryId,
+      lease,
+      open: handoff.open,
       carrier,
       // The tenancy and entry checks ride the existing pre-episode assertion: they run before the
       // first claim, so a later loss is a pre-claim refusal, never an ungated launch.
-      assert: () => carrierEntryReady() && sdkProfileValid() && sdkDefaultModel() !== null && contextFor(factoryId).ok,
+      assert: () => handoff.assert() && contextFor(factoryId).ok,
       onAlarm: residentAlarm,
     });
     residents.set(factoryId, target);
@@ -615,7 +602,7 @@ function productionEpisodes(
     onAlarm: residentAlarm,
     contextFor,
     carrierFor,
-    carrierReady: () => carrierEntryReady() && headlessContractValid && headlessProfileValid(),
+    headlessLaunch,
   });
   // The startup gate: every hydrated registered factory is opened and reconciled before the
   // listener exists, so a restart never advertises readiness over unmarked pending work. The

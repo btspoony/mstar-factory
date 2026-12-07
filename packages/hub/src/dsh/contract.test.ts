@@ -752,7 +752,7 @@ describe("launch composition", () => {
   it("accepts an insert that targets a group declared earlier in the same patch", () => {
     const rows = [
       ...normative("headless"),
-      { row: { id: "late-group", group: true, config: [] }, insert: { targetId: null } },
+      { row: { id: "late-group", group: true, config: [], disabled: true }, insert: { targetId: null } },
       { row: { id: "early-row", disabled: true }, insert: { targetId: "late-group" } },
     ];
     expect(
@@ -768,9 +768,13 @@ describe("launch composition", () => {
       { row: { id: "settings", group: true, config: [] }, insert: null },
       { row: { id: "converted-child", disabled: true }, insert: { targetId: "settings" } },
     ];
-    expect(
-      names(checkLaunchComposition(COMMITTED.headless, committedTree("headless"), normative("headless"), rows)),
-    ).toEqual([]);
+    const violations = names(
+      checkLaunchComposition(COMMITTED.headless, committedTree("headless"), normative("headless"), rows),
+    );
+    // The classification rule separately refuses reconfiguring a pinned row this profile never
+    // patches; the sequential check still resolves the insert against the group the patch leaves.
+    expect(violations).toContain("overlay-classified-rows:settings");
+    expect(violations).not.toContain("overlay-well-formed:converted-child");
   });
 
   it("refuses an insert into a row a later normal patch stops being a group", () => {
@@ -801,6 +805,103 @@ describe("launch composition", () => {
     expect(
       names(checkLaunchComposition(COMMITTED.headless, committedTree("headless"), normative("headless"), rows)),
     ).toContain("overlay-well-formed:after-config");
+  });
+
+  it("fails an enabled extra plugin row on both profiles", () => {
+    for (const profile of ["headless", "sdk"] as const) {
+      const rows = [
+        ...normative(profile),
+        { row: { id: "mcp-extra", name: "@deepseek-ai/dsh-mcp-extra" }, insert: { targetId: null } },
+      ];
+      expect(
+        names(checkLaunchComposition(COMMITTED[profile], committedTree(profile), normative(profile), rows)),
+        profile,
+      ).toContain("overlay-classified-rows:mcp-extra");
+    }
+  });
+
+  it("fails an enabled insert of a new id outside the plugin boundary", () => {
+    const rows = [
+      ...normative("headless"),
+      { row: { id: "plugin-extra", name: "@deepseek-ai/dsh-extra" }, insert: { targetId: null } },
+    ];
+    expect(
+      names(checkLaunchComposition(COMMITTED.headless, committedTree("headless"), normative("headless"), rows)),
+    ).toContain("overlay-classified-rows:plugin-extra");
+  });
+
+  it("fails an enabled reconfigure of a pinned row the profile does not patch", () => {
+    const rows = [...normative("sdk"), { row: { id: "timer", config: { tickMs: 1 } }, insert: null }];
+    expect(
+      names(checkLaunchComposition(COMMITTED.sdk, committedTree("sdk"), normative("sdk"), rows)),
+    ).toContain("overlay-classified-rows:timer");
+  });
+
+  it("fails a field added to a normative row", () => {
+    const rows = normative("headless").map((entry) =>
+      entry.row["id"] === "system-prompt" ? { ...entry, row: { ...entry.row, disabled: false } } : entry,
+    );
+    expect(
+      names(checkLaunchComposition(COMMITTED.headless, committedTree("headless"), normative("headless"), rows)),
+    ).toContain("overlay-supplies-normative-rows:system-prompt");
+  });
+
+  it("accepts permitted model changes and disabled extra rows on both profiles", () => {
+    for (const profile of ["headless", "sdk"] as const) {
+      const rows = [
+        ...normative(profile),
+        { row: { id: "agent-default-model", config: { provider: "mock", model: "mock-model" } }, insert: null },
+        { row: { id: "unused-extra", disabled: true }, insert: { targetId: null } },
+      ];
+      expect(
+        names(checkLaunchComposition(COMMITTED[profile], committedTree(profile), normative(profile), rows)),
+        profile,
+      ).toEqual([]);
+    }
+    // The provider surface stays configurable on the model row the pinned base already carries.
+    const providers = [
+      ...normative("sdk"),
+      { row: { id: "llm-pi-ai", config: { providers: { mock: { api: "openai-completions" } } } }, insert: null },
+    ];
+    expect(
+      names(checkLaunchComposition(COMMITTED.sdk, committedTree("sdk"), normative("sdk"), providers)),
+    ).toEqual([]);
+  });
+
+  it("fails a model row that names another plugin", () => {
+    for (const profile of ["headless", "sdk"] as const) {
+      const rows = [
+        ...normative(profile),
+        { row: { id: "llm-pi-ai", name: "@deepseek-ai/dsh-extra" }, insert: null },
+      ];
+      expect(
+        names(checkLaunchComposition(COMMITTED[profile], committedTree(profile), normative(profile), rows)),
+        profile,
+      ).toContain("overlay-classified-rows:llm-pi-ai");
+    }
+  });
+
+  it("fails an inserted llm row the pinned base does not carry", () => {
+    const rows = [
+      ...normative("headless"),
+      { row: { id: "llm-rogue", name: "@deepseek-ai/dsh-extra" }, insert: { targetId: null } },
+    ];
+    expect(
+      names(checkLaunchComposition(COMMITTED.headless, committedTree("headless"), normative("headless"), rows)),
+    ).toContain("overlay-classified-rows:llm-rogue");
+  });
+
+  it("fails a default-model row that carries another config key", () => {
+    const rows = [
+      ...normative("sdk"),
+      {
+        row: { id: "agent-default-model", config: { provider: "mock", model: "mock-model", temperature: 0 } },
+        insert: null,
+      },
+    ];
+    expect(
+      names(checkLaunchComposition(COMMITTED.sdk, committedTree("sdk"), normative("sdk"), rows)),
+    ).toContain("overlay-classified-rows:agent-default-model");
   });
 
   it("fails an empty live patch on both profiles", () => {

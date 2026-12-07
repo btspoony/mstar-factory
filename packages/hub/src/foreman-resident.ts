@@ -495,6 +495,7 @@ export function createResidentEpisode(deps: ResidentDeps): ResidentEpisode {
     reason: SealReason,
     at: string,
     partial: PromptResult | null = null,
+    outcomeText: string = OUTCOME_TURN_ABORTED,
   ): Promise<void> => {
     // A failed turn keeps whatever it had already streamed. The partial reply and its aborted
     // outcome are written in one transaction, so recovery can never see an orphan reply row and
@@ -503,7 +504,7 @@ export function createResidentEpisode(deps: ResidentDeps): ResidentEpisode {
     const base = { factoryId, wakeId: state.episodeId, attempt: handle.ordinal, occurredAt: at };
     appendArchiveEntries(db, [
       ...(observed.length === 0 ? [] : [{ ...base, kind: "reply" as const, text: observed }]),
-      { ...base, kind: "outcome" as const, text: OUTCOME_TURN_ABORTED },
+      { ...base, kind: "outcome" as const, text: outcomeText },
     ]);
     let proof: TreeState = "unverified";
     try {
@@ -581,6 +582,16 @@ export function createResidentEpisode(deps: ResidentDeps): ResidentEpisode {
 
     // Any non-completed turn leaves a session the driver no longer trusts (a refusal reclaims its
     // tree): the proof comes from the reclaim ladder and the episode never reuses the session.
+    // A carrier refusal that wrote no frame is pre-provider only while this session has prompted
+    // nothing: it takes the shared outcome and alarm, never the generic abort. A session that already
+    // prompted stays on the aborted copy and records only the deduplicated alarm.
+    if (!outcome.ok && outcome.preWriteCarrierRefusal === true) {
+      const attemptId = `${state.episodeId}:${handle.ordinal}`;
+      const failure = first ? carrierUnavailable(carrier, attemptId) : undefined;
+      if (failure === undefined) alarmDead(attemptId);
+      await failTurn(state, handle, session, pendingSeal ?? "turn-failed", timestamp(), result, failure?.message);
+      return;
+    }
     await failTurn(state, handle, session, pendingSeal ?? "turn-failed", timestamp(), result);
   };
 
@@ -763,6 +774,12 @@ export function createResidentEpisode(deps: ResidentDeps): ResidentEpisode {
             // `INIT_TIMEOUT` and `BAD_FRAME` are the runner's own initialize-failure codes: the
             // child never reached the receipt gate, so this turn owns the gate's single alarm.
             const reclaimed = opened?.reclaim.treeState;
+            // A carrier launch that definitely failed before any prompt is the shared carrier
+            // outcome, not an ordinary aborted turn; cancellation and post-request failures stay
+            // distinct. A tree this launch could not prove gone is a survivor, never a clean
+            // pre-provider failure, so it keeps the abort copy like the headless classifier does.
+            // An `SdkOpenOutcome` failure has no partial reply by type: this branch is reached only
+            // before a prompt exists, so nothing was observed and no provider request was made.
             const preProvider =
               opened !== undefined &&
               launch !== undefined &&
@@ -771,8 +788,13 @@ export function createResidentEpisode(deps: ResidentDeps): ResidentEpisode {
                 opened.code === "INIT_TIMEOUT" ||
                 opened.code === "BAD_FRAME" ||
                 opened.code === "HOME_CHANGED" ||
-                opened.code === "LAUNCH_FAILED");
-            const failure = unready ?? (preProvider ? carrierUnavailable(carrier, attemptId) : undefined);
+                opened.code === "LAUNCH_FAILED" ||
+                // #39 keeps the runner's own initialize-failure code on the carrier path. A child
+                // that exited before the receipt gate ran is still a pre-provider carrier failure
+                // here, and the gate never raised the alarm it owns.
+                opened.code === "CHILD_EXITED");
+            const failure =
+              unready ?? (preProvider ? carrierUnavailable(carrier, attemptId) : undefined);
             if (failure !== undefined) {
               // The carrier outcome is the turn's product-visible failure; the rotation row below is the seal.
               appendArchiveEntry(db, {

@@ -15,6 +15,7 @@ import {
   type WakeClaim,
 } from "@mstar-factory/node";
 import { neutralizeMarkers } from "./dsh/framing.ts";
+import { materializeOverlay, overlayArgs, type LaunchComposition } from "./dsh/launch-overlay.ts";
 import { redact } from "./dsh/redact.ts";
 import type { DshRunner, RunOutcome, RunnerCode } from "./dsh/runner.ts";
 import { FOREMAN_STANDING, measureWorkingSet } from "./dsh/working-set.ts";
@@ -115,10 +116,11 @@ export interface ForemanEpisodeDeps {
   /** The per-factory carrier composition: attempt directory, launch env, and the durable failure alarm. */
   readonly carrierFor?: (factoryId: FactoryId) => FactoryCarrier | undefined;
   /**
-   * Static carrier prerequisites for a headless wake: the MCP entrypoint is accessible and the
-   * headless contract is valid. Evaluated before the claim, never cached.
+   * Static carrier prerequisites for a headless wake and the composition admission validated for
+   * it: the MCP entrypoint is accessible and the headless contract is valid. Evaluated before the
+   * claim, never cached, and the returned bytes are the ones the launch loads.
    */
-  readonly carrierReady?: () => boolean;
+  readonly headlessLaunch?: () => LaunchComposition | undefined;
   /** The alarm observer the residents use; shared restart recovery reports a survivor through it. */
   readonly onAlarm?: (reason: string) => void;
   /**
@@ -216,6 +218,8 @@ interface QueuedWake {
   readonly openingSequence: number;
   /** Resolved before the claim; the child receives exactly this tenancy. */
   readonly context?: FactoryRuntimeContext;
+  /** The composition admission validated before the claim; the launch loads exactly these bytes. */
+  readonly launch?: LaunchComposition;
   readonly settle: (result: WakeResult) => void;
   readonly reject: (cause: unknown) => void;
 }
@@ -226,7 +230,7 @@ interface DeferredWake extends QueuedWake {
 }
 
 export function createForemanEpisodeService(deps: ForemanEpisodeDeps): ForemanEpisodeService {
-  const { db, runner, headlessArgs, now = Date.now, emit, resident, onAlarm, contextFor, carrierFor, carrierReady } =
+  const { db, runner, headlessArgs, now = Date.now, emit, resident, onAlarm, contextFor, carrierFor, headlessLaunch } =
     deps;
   const lease = deps.lease ?? createChildLease();
   const deferralBoundMs = deps.deferralBoundMs ?? EPISODE_BOUNDS.deferralBoundMs;
@@ -407,13 +411,30 @@ export function createForemanEpisodeService(deps: ForemanEpisodeDeps): ForemanEp
       return abortCarrier(unready);
     }
 
+    // The launch loads the bytes admission validated, never the live path: a replacement written
+    // while this wake waited for the lease must not become the child's composition. The attempt
+    // directory owns the materialized file and its plugin link.
+    let args: readonly string[] = headlessArgs;
+    if (item.launch !== undefined) {
+      const materialized = attempt === undefined ? null : materializeOverlay(item.launch, attempt.readyDir);
+      const bound = materialized === null ? null : overlayArgs(headlessArgs, materialized.patch);
+      if (bound === null) {
+        // Without a bound composition the live overlay would launch unchecked. This is the same
+        // post-claim, pre-provider failure as an unproven carrier: no child, one durable outcome,
+        // one alarm keyed by the attempt, and a seal/reclaim.
+        hold.release("gone");
+        return abortCarrier(carrierUnavailable(carrier, attemptId));
+      }
+      args = bound;
+    }
+
     const controller = new AbortController();
     active = controller;
     let outcome: RunOutcome;
     try {
       outcome = await runner.run(
         {
-          args: headlessArgs,
+          args,
           stdin: measure.firstInput,
           deadlineMs: EPISODE_DEADLINE_MS,
           ...(attempt === undefined ? {} : { carrier: attempt }),
@@ -595,9 +616,11 @@ export function createForemanEpisodeService(deps: ForemanEpisodeDeps): ForemanEp
         publish({ factoryId: input.factoryId, cellId: input.cellId, status: "unsuccessful", reason: "hub-stopping" });
         return Promise.resolve({ status: "unsuccessful", reason: "hub-stopping" });
       }
-      // Static carrier prerequisites are checked before the claim: a missing entrypoint or an
-      // invalid headless contract spends no claim and writes no row, child, or alarm.
-      if (carrierReady !== undefined && !carrierReady()) {
+      // Static carrier prerequisites and the launch composition are decided before the claim: a
+      // missing entrypoint, an invalid contract, or a drifted overlay spends no claim and writes no
+      // row, child, or alarm. The validated bytes travel with the wake into the launch.
+      const launch = headlessLaunch?.();
+      if (headlessLaunch !== undefined && launch === undefined) {
         publish({ factoryId: input.factoryId, cellId: input.cellId, status: "refused", reason: "carrier-unavailable" });
         return Promise.resolve({ status: "refused", reason: "carrier-unavailable" });
       }
@@ -641,6 +664,7 @@ export function createForemanEpisodeService(deps: ForemanEpisodeDeps): ForemanEp
           claim: claimed.claim,
           openingSequence: opening.sequence,
           ...(resolved === undefined ? {} : { context: resolved.value }),
+          ...(launch === undefined ? {} : { launch }),
           settle,
           reject,
         };
