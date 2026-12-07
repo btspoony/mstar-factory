@@ -20,7 +20,7 @@ Without a decision, L3 — "the foreman acts only through ten controlled tools" 
 
 Carry the ten tools in one factory-owned MCP server over `stdio`, mounted by one `mcp-client` row in both foreman profiles, and make readiness an explicit gate rather than a hope.
 
-- Both foreman profiles mount the same `mcp-client` row with `serverName: factory`, `failOnStartupError: true` and an explicit `startupTimeoutMs`.
+- Both foreman profiles mount the same `mcp-client` row with `serverName: factory`, `failOnStartupError: true` and a pinned `startupTimeoutMs: 10000`.
 - **Tools arrive on time or the turn does not start.** *(Superseded 2026-12-07 by the Stage-2A contract cited in Status: `startupWaitMs: 0`, `mcp-manager` disabled, and an attempt-scoped `tools/list` receipt, not `health()` or a raised wait, are the readiness authority; the remainder of this bullet is the original proposal.)* Late tools are not allowed on any channel. The `sdk` profile raises `sdk-jsonrpc-server.startupWaitMs` above the server's `startupTimeoutMs`, so `initialize` cannot succeed before the factory's tools are discoverable; `health()` asserts tool readiness, not process liveness, before the channel enters the routing table.
 - Every tool call is a message the factory process receives, so the intent log (`factory_intent_log`) is written by the server before any side effect, in every channel.
 - `deterministic` exposes the same ten operations as in-process functions from the same module: the factory translates the model's JSON decision into a function call. Each action's side effects exist exactly once.
@@ -40,8 +40,8 @@ Approval policy is `never` on both dsh profiles, which removes the open question
 - (stage 2) A foreman turn in either dsh channel sees exactly `mcp__factory__*` and nothing else; `--dump-config` of both profiles shows the closed rows (`proposed/architecture/2026-12-01-foreman-no-shell-boundary.md`).
 - (stage 1) A foreman turn in either dsh channel sees no model-visible tool at all (Phase 0 evidence: omitted `tools` or `tools: []` on the first request of each channel).
 - (stage 2) Under `startupWaitMs: 0`, neither channel admits a first turn before an attempt-scoped `tools/list` receipt matches factory id, attempt id, server name, protocol version and the exact tool set; the admitted turn's tool table is exactly `mcp__factory__*` (Phase 0 test: clean startup; first turn's tool table inspected).
-- (stage 2) A factory MCP server delayed strictly beyond the 10 s startup budget fails closed after claim: no SDK prompt, no headless stdin write, no provider request, and one deduplicated `CARRIER_UNAVAILABLE` alarm (Phase 0 test: server connects after more than 10 s; provider-request count and alarm inspected).
-- An MCP server that fails to start blocks the channel (`failOnStartupError`) and raises `ESCALATE_ALARM`; no turn runs without the tool surface.
+- (stage 2) A factory MCP server delayed strictly beyond the row's pinned `startupTimeoutMs: 10000` startup budget fails closed after claim — the durable attempt-claim step, after which a refused turn is observable: no SDK prompt, no headless stdin write, no provider request, and, only when alarm persistence is confirmed, one deduplicated `ESCALATE_ALARM` with `code: CARRIER_UNAVAILABLE`. If that alarm cannot be durably recorded, the outcome carries `alarm: null` and the fixed copy ending `The operator alarm could not be durably recorded.`, and no alarm is claimed (Phase 0 test: server connects after more than 10000 ms; provider-request count, alarm, and the persistence-failure fallback inspected).
+- An MCP server that fails to start blocks the channel (`failOnStartupError`) and, once alarm persistence is confirmed, raises one deduplicated `ESCALATE_ALARM` whose `code` is `CARRIER_UNAVAILABLE`; an unconfirmed persistence returns `alarm: null` with the fixed copy stating the alarm could not be durably recorded, and a pre-claim context/profile refusal creates no carrier alarm. No turn runs without the tool surface. *(Alarm naming superseded 2026-12-07: `ESCALATE_ALARM` is the durable alarm type and `CARRIER_UNAVAILABLE` its code, so this criterion and the delayed-server criterion above specify one alarm record, not two competing codes.)*
 - The ten tool implementations exist once; the MCP server and the `deterministic` adapter call the same functions.
 - An action tool writes its intent to `factory_intent_log` before any side effect in every channel, and "the tool ran" is read from the server's own record, never from the model's text.
 - A dsh upgrade within the pinned version that changes no tool row requires no change to the MCP server.
@@ -49,7 +49,7 @@ Approval policy is `never` on both dsh profiles, which removes the open question
 
 ## Risks
 
-- `failOnStartupError: true` turns a slow factory MCP server into a boot failure. Intended: a tool-less foreman is worse than an alarm. The startup budget must exceed the factory's own cold path.
+- `failOnStartupError: true` turns a slow factory MCP server into a boot failure. Intended: a tool-less foreman is worse than an alarm. The pinned startup budget (`startupTimeoutMs: 10000`) must exceed the factory's own cold path.
 - One MCP handshake per `headless` turn, and per `sdk` turn when degradation routes single-turn wakes there; unmeasured (Phase 0 must-test).
 - MCP tools register "as if native"; whether the approval chain covers them identically is unverified. Moot under `never`, which is one more reason to pin it.
 - `--patch` replaces a targeted row's whole `config` rather than merging, so a patch that touches the `mcp-client` row must carry its full config.
