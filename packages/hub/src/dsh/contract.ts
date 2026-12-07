@@ -417,14 +417,12 @@ function rawRows(tree: NormalizedTree): Record<string, NormalizedValue>[] {
 }
 
 /**
- * The composition a launch actually produces: the frozen base profile plus the live overlay's rows.
- * `--patch` replaces a row's whole `config`, so each row is merged shallowly by id and a new id is
- * appended.
+ * The composition a launch actually produces: the frozen base profile plus the live overlay's
+ * declarations. An insert appends (or overrides an id the base already dumps), a normal patch
+ * replaces fields only on an existing row, and — matching dsh — a patch naming a missing row is
+ * skipped rather than added.
  */
-function launchComposition(
-  base: NormalizedTree,
-  overlayRows: readonly NormalizedValue[],
-): NormalizedTree {
+function launchComposition(base: NormalizedTree, overlayRows: readonly OverlayRow[]): NormalizedTree {
   const rows = new Map<string, Record<string, NormalizedValue>>();
   const order: string[] = [];
   for (const row of rawRows(base)) {
@@ -433,10 +431,11 @@ function launchComposition(
     rows.set(id, row);
   }
   for (const entry of overlayRows) {
-    if (!isPlainObject(entry) || typeof entry["id"] !== "string") continue;
-    const id = entry["id"];
-    if (!rows.has(id)) order.push(id);
-    rows.set(id, { ...rows.get(id), ...entry });
+    const id = entry.row["id"] as string;
+    const existing = rows.get(id);
+    if (existing === undefined && entry.insert === null) continue;
+    if (existing === undefined) order.push(id);
+    rows.set(id, { ...existing, ...entry.row });
   }
   const merged: NormalizedValue[] = [];
   for (const id of order) merged.push(rows.get(id) as Record<string, NormalizedValue>);
@@ -505,13 +504,58 @@ function equalValue(left: NormalizedValue, right: NormalizedValue): boolean {
 }
 
 /**
+ * Structural problems in the live patch itself, including declarations the normative set does not
+ * name: a duplicate row id, a normal patch whose target row the pinned base does not carry, and an
+ * insert whose target is not a group with a row list (dsh warns and skips all three).
+ */
+function liveProblems(
+  base: NormalizedTree,
+  rows: readonly OverlayRow[],
+  groups: ReadonlySet<string>,
+): RuleViolation[] {
+  const problems: RuleViolation[] = [];
+  const known = new Set(rawRows(base).map((row) => row["id"] as string));
+  const seen = new Set<string>();
+  for (const entry of rows) {
+    const id = entry.row["id"] as string;
+    if (seen.has(id)) {
+      problems.push({
+        rule: "overlay-well-formed",
+        row: id,
+        message: `the launch overlay declares row ${id} more than once`,
+      });
+    }
+    seen.add(id);
+    if (entry.insert === null) {
+      if (!known.has(id)) {
+        problems.push({
+          rule: "overlay-well-formed",
+          row: id,
+          message: `the launch overlay patches row ${id}, which the pinned base does not carry`,
+        });
+      }
+      continue;
+    }
+    known.add(id);
+    if (entry.insert.targetId !== null && !groups.has(entry.insert.targetId)) {
+      problems.push({
+        rule: "overlay-well-formed",
+        row: id,
+        message: `the insert target ${entry.insert.targetId} for row ${id} does not resolve to a group with a row list`,
+      });
+    }
+  }
+  return problems;
+}
+
+/**
  * The complete profile boundary for one live launch. The frozen snapshot is a dump of the pinned
  * bundle *with the normative patch applied*, so it cannot stand in for the unpatched base: a row the
  * live patch drops would be silently restored by the snapshot. Rows the normative patch never
  * declares are unaffected by any patch, so the frozen state is their pinned base; every row it does
  * declare must be supplied by the live patch with the same field values and the same insert
- * semantics, and the composition is checked against the full contract. A live row may add fields,
- * never drop or change a required one.
+ * declaration. Every live declaration is also checked for well-formedness, including extras the
+ * normative set does not name, and the composition is checked against the full contract.
  */
 export function checkLaunchComposition(
   contract: ProfileContract,
@@ -519,10 +563,7 @@ export function checkLaunchComposition(
   normativeRows: readonly OverlayRow[],
   liveRows: readonly OverlayRow[],
 ): RuleViolation[] {
-  const composition = launchComposition(
-    snapshot,
-    liveRows.map((entry) => entry.row),
-  );
+  const composition = launchComposition(snapshot, liveRows);
   // dsh inserts into a target only when the composed tree has that group with a row list.
   const groups = new Set(
     rawRows(composition)
@@ -530,7 +571,7 @@ export function checkLaunchComposition(
       .map((row) => row["id"] as string),
   );
   const live = new Map(liveRows.map((entry) => [entry.row["id"] as string, entry]));
-  const problems: RuleViolation[] = [];
+  const problems: RuleViolation[] = liveProblems(snapshot, liveRows, groups);
   for (const required of normativeRows) {
     const id = required.row["id"] as string;
     const found = live.get(id);
@@ -553,17 +594,6 @@ export function checkLaunchComposition(
             ? `the launch overlay inserts row ${id} at a different target`
             : null;
     if (message !== null) problems.push({ rule: "overlay-supplies-normative-rows", row: id, message });
-    if (
-      required.insert !== null &&
-      required.insert.targetId !== null &&
-      !groups.has(required.insert.targetId)
-    ) {
-      problems.push({
-        rule: "overlay-supplies-normative-rows",
-        row: id,
-        message: `the insert target ${required.insert.targetId} for row ${id} does not resolve to a group`,
-      });
-    }
     for (const [field, value] of Object.entries(required.row)) {
       if (field === "id") continue;
       const supplied = found.row[field];

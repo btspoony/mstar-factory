@@ -651,11 +651,57 @@ describe("launch composition", () => {
     expect(
       violations.some(
         (violation) =>
-          violation.rule === "overlay-supplies-normative-rows" &&
+          violation.rule === "overlay-well-formed" &&
           violation.row === "mcp-factory" &&
           violation.message.includes("does not resolve to a group"),
       ),
     ).toBe(true);
+  });
+
+  it("accepts a well-formed extra root insert", () => {
+    const rows = [
+      ...normative("headless"),
+      { row: { id: "extra-row", disabled: true }, insert: { targetId: null } },
+    ];
+    expect(
+      names(checkLaunchComposition(COMMITTED.headless, committedTree("headless"), normative("headless"), rows)),
+    ).toEqual([]);
+  });
+
+  it("fails an extra live insert with a missing target", () => {
+    const rows = [
+      ...normative("headless"),
+      { row: { id: "extra-row", disabled: true }, insert: { targetId: "missing-group" } },
+    ];
+    expect(
+      names(checkLaunchComposition(COMMITTED.headless, committedTree("headless"), normative("headless"), rows)),
+    ).toContain("overlay-well-formed:extra-row");
+  });
+
+  it("fails an extra live insert whose target is not a group", () => {
+    const rows = [
+      ...normative("headless"),
+      { row: { id: "extra-row", disabled: true }, insert: { targetId: "mcp-resources" } },
+    ];
+    expect(
+      names(checkLaunchComposition(COMMITTED.headless, committedTree("headless"), normative("headless"), rows)),
+    ).toContain("overlay-well-formed:extra-row");
+  });
+
+  it("fails an extra live patch naming a row the base does not carry", () => {
+    const rows = [...normative("headless"), { row: { id: "ghost-row", disabled: true }, insert: null }];
+    expect(
+      names(checkLaunchComposition(COMMITTED.headless, committedTree("headless"), normative("headless"), rows)),
+    ).toContain("overlay-well-formed:ghost-row");
+  });
+
+  it("fails a live row declared twice", () => {
+    const carrier = normative("headless").find((entry) => entry.row["id"] === "mcp-factory");
+    if (carrier === undefined) throw new Error("the tracked overlay carries no carrier row");
+    const rows = [...normative("headless"), carrier];
+    expect(
+      names(checkLaunchComposition(COMMITTED.headless, committedTree("headless"), normative("headless"), rows)),
+    ).toContain("overlay-well-formed:mcp-factory");
   });
 
   it("fails an empty live patch on both profiles", () => {

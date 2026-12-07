@@ -1834,6 +1834,16 @@ describe("hub episode wiring", () => {
       },
       {
         profile: "headless" as const,
+        name: "extra insert with a missing target",
+        text: `${headlessText}\n- id: missing-group\n  insert:\n    - id: extra-row\n      name: '@deepseek-ai/dsh-extra'\n`,
+      },
+      {
+        profile: "headless" as const,
+        name: "extra insert with a non-group target",
+        text: `${headlessText}\n- id: mcp-resources\n  insert:\n    - id: extra-row\n      name: '@deepseek-ai/dsh-extra'\n`,
+      },
+      {
+        profile: "headless" as const,
         name: "empty overlay",
         text: "[]\n",
       },
@@ -1894,6 +1904,16 @@ describe("hub episode wiring", () => {
         profile: "sdk" as const,
         name: "mismatched insert target",
         text: sdkText.replace("- insert:\n", "- id: mcp-resources\n  insert:\n"),
+      },
+      {
+        profile: "sdk" as const,
+        name: "extra insert with a missing target",
+        text: `${sdkText}\n- id: missing-group\n  insert:\n    - id: extra-row\n      name: '@deepseek-ai/dsh-extra'\n`,
+      },
+      {
+        profile: "sdk" as const,
+        name: "extra insert with a non-group target",
+        text: `${sdkText}\n- id: mcp-resources\n  insert:\n    - id: extra-row\n      name: '@deepseek-ai/dsh-extra'\n`,
       },
       {
         profile: "sdk" as const,
