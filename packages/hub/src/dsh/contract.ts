@@ -138,7 +138,8 @@ function sdkOnlyRowsClassified(headless: ReadonlySet<string>, closure: Readonly<
     name: "sdk-only-rows-classified",
     check: (tree) =>
       rowsOf(tree)
-        .filter((row) => !headless.has(row.id) && !Object.hasOwn(closure, row.id))
+        // A disabled row renders nothing, so it is an extra the boundary permits on both profiles.
+        .filter((row) => !row.disabled && !headless.has(row.id) && !Object.hasOwn(closure, row.id))
         .map((row) => ({ row: row.id, message: `sdk-only row ${row.id} is not classified in sdk-closure.json` })),
   };
 }
@@ -575,14 +576,78 @@ function liveProblems(base: NormalizedTree, rows: readonly OverlayRow[]): RuleVi
   return problems;
 }
 
+/** The model rows of one pinned base that a live overlay may reconfigure: the default and `llm` rows. */
+const MODEL_ROW = /^agent-default-model$|^llm(-|$)/;
+/** A model row may only supply these top-level fields: `name` names the executable plugin. */
+const MODEL_ROW_FIELDS: Readonly<Record<string, true>> = { id: true, config: true, disabled: true };
+/** The default-model row selects a route: its config carries exactly the provider and model. */
+const DEFAULT_MODEL_FIELDS: Readonly<Record<string, true>> = { provider: true, model: true };
+
+/**
+ * A live declaration outside the normative set must be a disabled extra row, or the permitted config
+ * surface of a model row the pinned base already carries. Every other enabled id — an added plugin, a
+ * reconfigured pinned row — could mount a capability the boundary never reviewed. A model row may not
+ * carry another field, and the default-model row may not carry another config key.
+ */
+function unclassifiedRows(
+  base: NormalizedTree,
+  normativeRows: readonly OverlayRow[],
+  liveRows: readonly OverlayRow[],
+): RuleViolation[] {
+  const pinned = new Set(rawRows(base).map((row) => row["id"] as string));
+  const normative = new Set(normativeRows.map((entry) => entry.row["id"] as string));
+  return liveRows.flatMap((entry) => {
+    const id = entry.row["id"] as string;
+    if (normative.has(id) || entry.row["disabled"] === true) return [];
+    if (!pinned.has(id)) {
+      return [
+        {
+          rule: "overlay-classified-rows",
+          row: id,
+          message: `the launch overlay enables row ${id}, which no pinned profile row declares`,
+        },
+      ];
+    }
+    if (!MODEL_ROW.test(id)) {
+      return [
+        {
+          rule: "overlay-classified-rows",
+          row: id,
+          message: `the launch overlay reconfigures row ${id}, which the pinned profile does not patch`,
+        },
+      ];
+    }
+    const problems: RuleViolation[] = [];
+    for (const field of Object.keys(entry.row)) {
+      if (Object.hasOwn(MODEL_ROW_FIELDS, field)) continue;
+      problems.push({
+        rule: "overlay-classified-rows",
+        row: id,
+        message: `the launch overlay sets ${field} on model row ${id}`,
+      });
+    }
+    if (id === "agent-default-model" && isPlainObject(entry.row["config"])) {
+      for (const key of Object.keys(entry.row["config"])) {
+        if (Object.hasOwn(DEFAULT_MODEL_FIELDS, key)) continue;
+        problems.push({
+          rule: "overlay-classified-rows",
+          row: id,
+          message: `the launch overlay sets ${key} on the default model row`,
+        });
+      }
+    }
+    return problems;
+  });
+}
+
 /**
  * The complete profile boundary for one live launch. The frozen snapshot is a dump of the pinned
  * bundle *with the normative patch applied*, so it cannot stand in for the unpatched base: a row the
  * live patch drops would be silently restored by the snapshot. Rows the normative patch never
  * declares are unaffected by any patch, so the frozen state is their pinned base; every row it does
- * declare must be supplied by the live patch with the same field values and the same insert
- * declaration. Every live declaration is also checked for well-formedness, including extras the
- * normative set does not name, and the composition is checked against the full contract.
+ * declare must be supplied by the live patch with the same field values, no added fields, and the
+ * same insert declaration. Every live declaration is also checked for well-formedness and for being
+ * on the pinned or normative boundary, and the composition is checked against the full contract.
  */
 export function checkLaunchComposition(
   contract: ProfileContract,
@@ -632,8 +697,18 @@ export function checkLaunchComposition(
         });
       }
     }
+    // A field the normative row does not declare is a capability the boundary never reviewed; the
+    // values it does declare are compared structurally, so a nested addition is caught above.
+    for (const field of Object.keys(found.row)) {
+      if (field === "id" || Object.hasOwn(required.row, field)) continue;
+      problems.push({
+        rule: "overlay-supplies-normative-rows",
+        row: id,
+        message: `the launch overlay adds ${field} to row ${id}`,
+      });
+    }
   }
-  return [...problems, ...checkContract(contract, composition)];
+  return [...problems, ...unclassifiedRows(snapshot, normativeRows, liveRows), ...checkContract(contract, composition)];
 }
 
 const FOREMAN_RULES: readonly Rule[] = [

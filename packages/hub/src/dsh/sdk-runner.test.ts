@@ -141,6 +141,8 @@ async function open(
       ...(options.signal === undefined ? {} : { signal: options.signal }),
       ...(options.onLaunched === undefined ? {} : { onLaunched: options.onLaunched }),
       ...(options.admissionTimeoutMs === undefined ? {} : { admissionTimeoutMs: options.admissionTimeoutMs }),
+      ...(options.admissionProbe === undefined ? {} : { admissionProbe: options.admissionProbe }),
+      ...(options.closedReadProbe === undefined ? {} : { closedReadProbe: options.closedReadProbe }),
     },
   );
 }
@@ -1267,6 +1269,104 @@ on("session/prompt", (frame) => {
       { sessionId: "resident", contentBlocks: [{ type: "text", text: "ping" }] },
     ]);
     await expect(session.close()).resolves.toBe("gone");
+  });
+
+  it("refuses the first prompt once the launch-relative deadline has passed", async () => {
+    const opened = await open(
+      writeFake("carrier-deadline", writeReceiptBody([MCP_TOOL_NAME])),
+      { admissionTimeoutMs: 300 },
+      factoryContext(),
+      launch(),
+    );
+
+    expect(opened.ok).toBe(true);
+    if (!opened.ok) return;
+    session = opened.session;
+    const until = performance.now() + 350;
+    while (performance.now() < until) {
+      // Deliberate busy wait: the admission budget expires after the session opened.
+    }
+
+    await expect(session.prompt("ping")).resolves.toMatchObject({ ok: false, code: "CARRIER_UNAVAILABLE" });
+    // No frame reached the tree, so no provider request could happen.
+    expect(() => readRecord("prompts")).toThrow();
+    expect(await awaitDead(session.pgid)).toBe(true);
+  });
+
+  it("refuses the first prompt when the deadline crosses inside the final proof read", async () => {
+    const opened = await open(
+      writeFake("carrier-slow-handoff", writeReceiptBody([MCP_TOOL_NAME])),
+      {
+        admissionTimeoutMs: 400,
+        admissionProbe: () => {
+          const until = performance.now() + 500;
+          while (performance.now() < until) {
+            // Deliberate busy wait: the proof read is the step that spends the budget.
+          }
+        },
+      },
+      factoryContext(),
+      launch(),
+    );
+
+    expect(opened.ok).toBe(true);
+    if (!opened.ok) return;
+    session = opened.session;
+    await expect(session.prompt("ping")).resolves.toMatchObject({ ok: false, code: "CARRIER_UNAVAILABLE" });
+    expect(() => readRecord("prompts")).toThrow();
+    expect(await awaitDead(session.pgid)).toBe(true);
+  });
+
+  it("refuses the first prompt when the invalidation is published inside the final proof read", async () => {
+    const carrier = launch();
+    const opened = await open(
+      writeFake("carrier-close-in-handoff", writeReceiptBody([MCP_TOOL_NAME])),
+      {
+        admissionProbe: () => {
+          // Both proofs exist; the loss lands between the accepted read and its resample.
+          writeFileSync(
+            join(carrier.readyDir, "dsh-closed.json"),
+            JSON.stringify({
+              factoryId: carrier.expected.factoryId,
+              attemptId: carrier.expected.attemptId,
+              serverName: carrier.expected.serverName,
+              state: "closed",
+              reason: "connection-lost",
+              closedAt: new Date().toISOString(),
+            }),
+          );
+        },
+      },
+      factoryContext(),
+      carrier,
+    );
+
+    expect(opened.ok).toBe(true);
+    if (!opened.ok) return;
+    session = opened.session;
+    await expect(session.prompt("ping")).resolves.toMatchObject({ ok: false, code: "CARRIER_UNAVAILABLE" });
+    expect(() => readRecord("prompts")).toThrow();
+    expect(await awaitDead(session.pgid)).toBe(true);
+  });
+
+  it("keeps the launch deadline out of later turns", async () => {
+    const opened = await open(
+      writeFake("carrier-later-turns", writeReceiptBody([MCP_TOOL_NAME])),
+      { admissionTimeoutMs: 300 },
+      factoryContext(),
+      launch(),
+    );
+
+    expect(opened.ok).toBe(true);
+    if (!opened.ok) return;
+    session = opened.session;
+    await expect(session.prompt("one")).resolves.toMatchObject({ ok: true });
+    const until = performance.now() + 350;
+    while (performance.now() < until) {
+      // Deliberate busy wait: the startup budget is past, the turn budget is not.
+    }
+    await expect(session.prompt("two")).resolves.toMatchObject({ ok: true });
+    expect(readRecord("prompts")).toHaveLength(2);
   });
 
   it("refuses a session whose receipt never arrives and kills the tree", async () => {
