@@ -196,6 +196,11 @@ export async function activateFactoryMcpServer(
       });
       if (written === "refused") {
         process.stderr.write("factory-mcp: the readiness receipt was not written\n");
+      } else if (written === "unproven") {
+        // The receipt is on disk and can admit the turn; only its landing time is missing.
+        process.stderr.write(
+          "factory-mcp: the readiness receipt was written, but its landing proof could not be\n",
+        );
       }
     }
     return { tools: [TOOL] };

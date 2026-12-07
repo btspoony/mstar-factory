@@ -159,9 +159,9 @@ export function admissionWindow(
 export function readinessWait(
   admission: { readonly deadline: number },
   options: { readonly admissionTimeoutMs?: number },
-): { readonly deadlineAt: number; readonly budgetMs: number } {
+): { readonly deadline: number; readonly budgetMs: number } {
   return {
-    deadlineAt: admission.deadline,
+    deadline: admission.deadline,
     budgetMs: options.admissionTimeoutMs ?? READINESS_WAIT_MS,
   };
 }

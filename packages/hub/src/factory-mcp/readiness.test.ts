@@ -23,7 +23,9 @@ import {
   readAttemptId,
   readClientReadyReceipt,
   readClosedReceipt,
+  readLandingNs,
   readServerReadyReceipt,
+  serverLandingPath,
   serverReadyReceiptPath,
   writeClientReadyReceipt,
   writeClosedReceipt,
@@ -51,7 +53,7 @@ function factory(): { readonly factoryId: string; readonly factoryDir: string } 
   return resolved.value;
 }
 
-function writeReceipt(readyDir: string): "written" | "kept" | "refused" {
+function writeReceipt(readyDir: string): ReceiptWrite {
   return writeServerReadyReceipt({
     readyDir,
     factoryId: "factory-1",
@@ -144,6 +146,75 @@ describe("writeServerReadyReceipt", () => {
     writeFileSync(serverReadyReceiptPath(readyDir), JSON.stringify(receipt));
     expect(writeReceipt(readyDir)).toBe("refused");
     expect(readServerReadyReceipt(readyDir)).toEqual(receipt);
+  });
+
+  it("publishes the landing proof only after the receipt", () => {
+    const { factoryDir } = factory();
+    const readyDir = createAttemptReadyDir(factoryDir, "episode-1:1");
+    expect(existsSync(serverLandingPath(readyDir))).toBe(false);
+
+    expect(writeReceipt(readyDir)).toBe("written");
+
+    const proof = JSON.parse(readFileSync(serverLandingPath(readyDir), "utf8")) as Record<string, unknown>;
+    expect(proof).toEqual({
+      factoryId: "factory-1",
+      attemptId: "episode-1:1",
+      serverName: MCP_SERVER_NAME,
+      protocolVersion: MCP_PROTOCOL_VERSION,
+      landedNs: expect.stringMatching(/^[0-9]+$/),
+    });
+    expect(statSync(serverLandingPath(readyDir)).mode & 0o777).toBe(0o600);
+    expect(readLandingNs(serverLandingPath(readyDir), EXPECTED)).toBe(BigInt(proof.landedNs as string));
+  });
+
+  it("refuses a landing proof that is absent, partial, or another attempt's", () => {
+    const { factoryDir } = factory();
+    const readyDir = createAttemptReadyDir(factoryDir, "episode-1:1");
+    expect(readLandingNs(serverLandingPath(readyDir), EXPECTED)).toBeNull();
+
+    writeFileSync(serverLandingPath(readyDir), JSON.stringify({ landedNs: "1" }));
+    expect(readLandingNs(serverLandingPath(readyDir), EXPECTED)).toBeNull();
+
+    writeFileSync(
+      serverLandingPath(readyDir),
+      JSON.stringify({
+        factoryId: "factory-1",
+        attemptId: "episode-1:2",
+        serverName: MCP_SERVER_NAME,
+        protocolVersion: MCP_PROTOCOL_VERSION,
+        landedNs: "1",
+      }),
+    );
+    expect(readLandingNs(serverLandingPath(readyDir), EXPECTED)).toBeNull();
+
+    writeFileSync(serverLandingPath(readyDir), "{not json");
+    expect(readLandingNs(serverLandingPath(readyDir), EXPECTED)).toBeNull();
+  });
+
+  it("reports a published receipt whose landing proof failed as unproven, never as unwritten", () => {
+    const { factoryDir } = factory();
+    const readyDir = createAttemptReadyDir(factoryDir, "episode-1:1");
+    // A directory at the proof's path makes its link fail after the receipt is already published.
+    mkdirSync(serverLandingPath(readyDir));
+
+    expect(writeReceipt(readyDir)).toBe("unproven");
+    expect(acceptReadyReceipt(readServerReadyReceipt(readyDir), EXPECTED)).toEqual({ ok: true });
+    expect(readLandingNs(serverLandingPath(readyDir), EXPECTED)).toBeNull();
+
+    // The same attempt again keeps the receipt and still reports only the missing proof.
+    expect(writeReceipt(readyDir)).toBe("unproven");
+  });
+
+  it("reports unproven when the landing proof's staging file cannot be written", () => {
+    const { factoryDir } = factory();
+    const readyDir = createAttemptReadyDir(factoryDir, "episode-1:1");
+    // A directory where the staging file goes makes `writeFileSync` fail (EISDIR/ENOTDIR/EACCES)
+    // after the receipt is published, exactly like a full or read-only filesystem.
+    mkdirSync(`${serverLandingPath(readyDir)}.${process.pid}.tmp`, { recursive: true });
+
+    expect(writeReceipt(readyDir)).toBe("unproven");
+    expect(acceptReadyReceipt(readServerReadyReceipt(readyDir), EXPECTED)).toEqual({ ok: true });
+    expect(readLandingNs(serverLandingPath(readyDir), EXPECTED)).toBeNull();
   });
 
   it("writes no receipt without an attempt id or an absolute ready directory", () => {

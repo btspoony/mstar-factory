@@ -1,9 +1,11 @@
 /**
- * The attempt-scoped receipt codec: the three files one attempt owns.
+ * The attempt-scoped receipt codec: the files one attempt owns.
  *
  * `mcp-ready.json` is the server's health proof at `tools/list` time; `dsh-ready.json` is the DSH
  * plugin's proof that the pinned client registered the exact tool generation; `dsh-closed.json` is
- * the monotonic invalidation that outranks both. Nothing here imports the Hub package, so the
+ * the monotonic invalidation that outranks both. Each ready receipt carries a landing proof beside
+ * it, sampled after its own atomic link, so a receipt first observed at the deadline can still be
+ * shown to have been published inside the budget. Nothing here imports the Hub package, so the
  * DSH-side plugin can load this module from the pinned runtime.
  */
 import { createHash } from "node:crypto";
@@ -24,7 +26,9 @@ export const FACTORY_READY_DIR_ENV = "MSTAR_FACTORY_READY_DIR";
 
 const ATTEMPT_FILE = "attempt.json";
 const SERVER_RECEIPT_FILE = "mcp-ready.json";
+const SERVER_LANDED_FILE = "mcp-landed.json";
 const CLIENT_RECEIPT_FILE = "dsh-ready.json";
+const CLIENT_LANDED_FILE = "dsh-landed.json";
 const CLOSED_RECEIPT_FILE = "dsh-closed.json";
 
 const RECEIPT_KEYS = [
@@ -35,6 +39,22 @@ const RECEIPT_KEYS = [
   "tools",
   "readyAt",
 ] as const;
+
+const LANDED_KEYS = ["factoryId", "attemptId", "serverName", "protocolVersion", "landedNs"] as const;
+
+/**
+ * `process.hrtime.bigint()` reads the host's monotonic clock, which every process on the same host
+ * shares. The Hub records the launch anchor and each writer records its own landing time in the same
+ * units, so "written within the deadline" is comparable across processes without a wall clock.
+ */
+export function monotonicNs(): bigint {
+  return process.hrtime.bigint();
+}
+
+/** A canonical decimal nanosecond count; JSON has no integer type, so the value crosses as text. */
+function isNsText(value: unknown): value is string {
+  return typeof value === "string" && /^[0-9]+$/.test(value);
+}
 
 const CLOSED_KEYS = ["factoryId", "attemptId", "serverName", "state", "reason", "closedAt"] as const;
 
@@ -61,6 +81,20 @@ export interface ClosedReceipt {
   readonly state: "closed";
   readonly reason: ClosedReason;
   readonly closedAt: string;
+}
+
+/**
+ * The proof that a ready receipt is actually published: the writer samples the shared monotonic clock
+ * immediately after its atomic link, so a process paused after sampling still records the later
+ * landing time and is refused rather than admitted. It is written beside the receipt, never inside
+ * it: a time stamped before the link could only prove intent.
+ */
+export interface LandingProof {
+  readonly factoryId: string;
+  readonly attemptId: string;
+  readonly serverName: string;
+  readonly protocolVersion: string;
+  readonly landedNs: string;
 }
 
 /** What the Hub knows about the attempt it launched; a receipt must match all of it. */
@@ -93,7 +127,11 @@ export type ReceiptVerdict =
   | { readonly ok: true }
   | { readonly ok: false; readonly reason: ReceiptRefusal };
 
-export type ReceiptWrite = "written" | "kept" | "refused";
+/**
+ * `written`/`kept` name how the receipt came to be on disk; `unproven` means it is published but the
+ * landing proof could not be, and `refused` means no receipt was written at all.
+ */
+export type ReceiptWrite = "written" | "kept" | "unproven" | "refused";
 
 /** `<factoryDir>/runtime/<sha256(attemptId)>`: the one directory an attempt owns. */
 export function attemptReadyDir(factoryDir: string, attemptId: string): string {
@@ -107,13 +145,20 @@ export function attemptReadyDir(factoryDir: string, attemptId: string): string {
 export function createAttemptReadyDir(factoryDir: string, attemptId: string): string {
   const readyDir = attemptReadyDir(factoryDir, attemptId);
   mkdirSync(readyDir, { recursive: true, mode: 0o700 });
-  for (const target of [serverReadyReceiptPath(readyDir), clientReadyReceiptPath(readyDir), closedReceiptPath(readyDir)]) {
+  for (const target of [
+    serverReadyReceiptPath(readyDir),
+    serverLandingPath(readyDir),
+    clientReadyReceiptPath(readyDir),
+    clientLandingPath(readyDir),
+    closedReceiptPath(readyDir),
+  ]) {
     try {
       unlinkSync(target);
     } catch {
       // No receipt is the normal case.
     }
   }
+  // The anchor is the launch-relative start every landing proof is measured against.
   writeFileSync(
     join(readyDir, ATTEMPT_FILE),
     JSON.stringify({ attemptId, anchorNs: monotonicNs().toString() }),
@@ -126,8 +171,16 @@ export function serverReadyReceiptPath(readyDir: string): string {
   return join(readyDir, SERVER_RECEIPT_FILE);
 }
 
+export function serverLandingPath(readyDir: string): string {
+  return join(readyDir, SERVER_LANDED_FILE);
+}
+
 export function clientReadyReceiptPath(readyDir: string): string {
   return join(readyDir, CLIENT_RECEIPT_FILE);
+}
+
+export function clientLandingPath(readyDir: string): string {
+  return join(readyDir, CLIENT_LANDED_FILE);
 }
 
 export function closedReceiptPath(readyDir: string): string {
@@ -146,28 +199,9 @@ export function readAttemptId(readyDir: string): string | null {
   }
 }
 
-function readJson(path: string): unknown {
-  try {
-    return JSON.parse(readFileSync(path, "utf8")) as unknown;
-  } catch {
-    return null;
-  }
-}
-
-/** The raw stored server receipt, or `null` when it is absent or not JSON. */
-/** `process.hrtime.bigint()`: the host monotonic clock every process here shares. */
-export function monotonicNs(): bigint {
-  return process.hrtime.bigint();
-}
-
-/** A canonical decimal nanosecond count; JSON has no integer type, so the value crosses as text. */
-function isNsText(value: unknown): value is string {
-  return typeof value === "string" && /^[0-9]+$/.test(value);
-}
-
 /**
  * The launch anchor the Hub wrote before starting the channel. A missing or malformed anchor means
- * the Hub cannot prove when a receipt was written, so a bound-time observation cannot be accepted.
+ * the Hub cannot prove when a receipt was published, so a bound-time observation cannot be accepted.
  */
 export function readAttemptAnchorNs(readyDir: string): bigint | null {
   try {
@@ -180,6 +214,15 @@ export function readAttemptAnchorNs(readyDir: string): bigint | null {
   }
 }
 
+function readJson(path: string): unknown {
+  try {
+    return JSON.parse(readFileSync(path, "utf8")) as unknown;
+  } catch {
+    return null;
+  }
+}
+
+/** The raw stored server receipt, or `null` when it is absent or not JSON. */
 export function readServerReadyReceipt(readyDir: string): unknown {
   return readJson(serverReadyReceiptPath(readyDir));
 }
@@ -269,6 +312,27 @@ export function acceptCarrierReady(readyDir: string, expected: ReceiptExpectatio
   return acceptReadyReceipt(readClientReadyReceipt(readyDir), expected);
 }
 
+/**
+ * The receipt's landing time in the host's monotonic units, or `null` when the proof is absent,
+ * partial, or belongs to another attempt. Every doubt is a refusal: the Hub may then only deny.
+ */
+export function readLandingNs(landedPath: string, expected: ReceiptExpectation): bigint | null {
+  const value = readJson(landedPath);
+  if (typeof value !== "object" || value === null) return null;
+  const proof = value as Record<string, unknown>;
+  const keys = Object.keys(proof);
+  if (keys.length !== LANDED_KEYS.length || !LANDED_KEYS.every((key) => keys.includes(key))) return null;
+  if (
+    proof.factoryId !== expected.factoryId ||
+    proof.attemptId !== expected.attemptId ||
+    proof.serverName !== expected.serverName ||
+    proof.protocolVersion !== expected.protocolVersion
+  ) {
+    return null;
+  }
+  return isNsText(proof.landedNs) ? BigInt(proof.landedNs) : null;
+}
+
 function identity(receipt: ReadyReceipt): string {
   return JSON.stringify([
     receipt.factoryId,
@@ -290,11 +354,17 @@ function sameReceipt(value: unknown, expected: ReadyReceipt): boolean {
 
 /**
  * Writes one readiness receipt atomically (`tmp` + `link`, mode `0600`) and never replaces a
- * different one: an existing receipt with the same identity is kept, anything else is refused. No
- * attempt id means no receipt, so a missing `attempt.json` stays a failure rather than a false proof.
+ * different one: an existing receipt with the same identity is kept, anything else is refused, and
+ * either way its landing proof is sampled after the receipt is published. No attempt id means no
+ * receipt, so a missing `attempt.json` stays a failure rather than a false proof.
  */
-function writeReadyReceipt(target: string, expected: ReadyReceipt): ReceiptWrite {
-  if (existsSync(target)) return sameReceipt(readJson(target), expected) ? "kept" : "refused";
+function writeReadyReceipt(target: string, landedPath: string, expected: ReadyReceipt): ReceiptWrite {
+  if (existsSync(target)) {
+    if (!sameReceipt(readJson(target), expected)) return "refused";
+    // An earlier writer published this receipt without its landing time; the proof sampled now is
+    // still a post-link moment, so readiness stays provable instead of failing closed.
+    return writeLandingProof(landedPath, expected) === "refused" ? "unproven" : "kept";
+  }
 
   const staging = `${target}.${process.pid}.tmp`;
   writeFileSync(staging, JSON.stringify(expected), { mode: 0o600 });
@@ -303,9 +373,50 @@ function writeReadyReceipt(target: string, expected: ReadyReceipt): ReceiptWrite
     linkSync(staging, target);
   } catch (cause) {
     if ((cause as NodeJS.ErrnoException).code === "EEXIST") {
-      return sameReceipt(readJson(target), expected) ? "kept" : "refused";
+      if (!sameReceipt(readJson(target), expected)) return "refused";
+      return writeLandingProof(landedPath, expected) === "refused" ? "unproven" : "kept";
     }
     return "refused";
+  } finally {
+    try {
+      unlinkSync(staging);
+    } catch {
+      // The staging file is already gone when the link never happened on some filesystems.
+    }
+  }
+  // Sampled only now: the receipt is published, so this is the moment admission could have seen it.
+  // A failed proof leaves the receipt in place, so the outcome is unproven, never unwritten.
+  return writeLandingProof(landedPath, expected) === "refused" ? "unproven" : "written";
+}
+
+/**
+ * Publishes the landing proof for an already published receipt. A failed or lost proof is a refusal
+ * even though the receipt stays: readiness without a landing time cannot be shown to be timely. An
+ * un-writable staging file (`ENOSPC`, `EACCES`) is the same refusal, never an escaping error.
+ */
+function writeLandingProof(
+  landedPath: string,
+  expected: ReadyReceipt,
+): "written" | "kept" | "refused" {
+  const proof: LandingProof = {
+    factoryId: expected.factoryId,
+    attemptId: expected.attemptId,
+    serverName: expected.serverName,
+    protocolVersion: expected.protocolVersion,
+    landedNs: monotonicNs().toString(),
+  };
+  const staging = `${landedPath}.${process.pid}.tmp`;
+  try {
+    writeFileSync(staging, JSON.stringify(proof), { mode: 0o600 });
+  } catch {
+    return "refused";
+  }
+  try {
+    linkSync(staging, landedPath);
+  } catch (cause) {
+    if ((cause as NodeJS.ErrnoException).code !== "EEXIST") return "refused";
+    // Another writer landed the same receipt first; its proof is the one that counts.
+    return readLandingNs(landedPath, expected) === null ? "refused" : "kept";
   } finally {
     try {
       unlinkSync(staging);
@@ -344,7 +455,11 @@ export function writeServerReadyReceipt(input: {
 }): ReceiptWrite {
   const composed = composeReady(input);
   if (composed === null) return "refused";
-  return writeReadyReceipt(serverReadyReceiptPath(input.readyDir), composed);
+  return writeReadyReceipt(
+    serverReadyReceiptPath(input.readyDir),
+    serverLandingPath(input.readyDir),
+    composed,
+  );
 }
 
 /**
@@ -362,7 +477,11 @@ export function writeClientReadyReceipt(input: {
   if (composed === null) return "refused";
   // Monotonic: any closed receipt, including a normal disposal, ends this attempt's readiness.
   if (readClosedReceipt(input.readyDir) !== null) return "refused";
-  return writeReadyReceipt(clientReadyReceiptPath(input.readyDir), composed);
+  return writeReadyReceipt(
+    clientReadyReceiptPath(input.readyDir),
+    clientLandingPath(input.readyDir),
+    composed,
+  );
 }
 
 /**

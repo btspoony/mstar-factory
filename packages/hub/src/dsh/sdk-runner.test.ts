@@ -15,6 +15,7 @@ import {
 import type { CarrierLaunch } from "../factory-carrier.ts";
 import {
   admissionWindow,
+  readinessWait,
   openSdkSession,
   type PromptOutcome,
   type PromptResult,
@@ -1186,7 +1187,21 @@ on("initialize", (frame) => {
     readyAt: new Date().toISOString(),
   });
   writeFileSync(dir + "/mcp-ready.json", receipt);
+  writeFileSync(dir + "/mcp-landed.json", JSON.stringify({
+    factoryId: process.env.MSTAR_FACTORY_ID,
+    attemptId,
+    serverName: "factory",
+    protocolVersion: "2025-11-25",
+    landedNs: process.hrtime.bigint().toString(),
+  }));
   writeFileSync(dir + "/dsh-ready.json", receipt);
+  writeFileSync(dir + "/dsh-landed.json", JSON.stringify({
+    factoryId: process.env.MSTAR_FACTORY_ID,
+    attemptId,
+    serverName: "factory",
+    protocolVersion: "2025-11-25",
+    landedNs: process.hrtime.bigint().toString(),
+  }));
   reply(frame.id, { serverInfo: { name: "fake", version: "0" } });
 });
 const prompts = [];
@@ -1214,6 +1229,14 @@ on("session/prompt", (frame) => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it("stops the receipt wait at the shared deadline but proves against the full budget", () => {
+    expect(readinessWait({ deadline: 15_000 }, {})).toEqual({ deadline: 15_000, budgetMs: 15_000 });
+    expect(readinessWait({ deadline: 9_000 }, { admissionTimeoutMs: 30_000 })).toEqual({
+      deadline: 9_000,
+      budgetMs: 30_000,
+    });
   });
 
   it("caps the carrier initialize by the admission budget", async () => {
@@ -1347,6 +1370,83 @@ on("session/prompt", (frame) => {
     expect(readRecord("prompts")).toEqual([
       { sessionId: "resident", contentBlocks: [{ type: "text", text: "ping" }] },
     ]);
+    await expect(session.close()).resolves.toBe("gone");
+  });
+
+  it("maps the shared deadline and the whole budget onto the receipt wait", () => {
+    // No child, no timers: the mapping itself is the contract. The wait stops at the shared deadline
+    // and proves against the whole budget; a remainder passed as the budget differs by 1200 ms.
+    vi.useFakeTimers({ toFake: ["performance"] });
+    try {
+      const startedAt = performance.now();
+      const admission = { deadline: startedAt + 2_000 };
+      vi.advanceTimersByTime(1_200);
+      const wait = readinessWait(admission, { admissionTimeoutMs: 2_000 });
+
+      expect(wait).toEqual({ deadline: startedAt + 2_000, budgetMs: 2_000 });
+      expect(wait.deadline - performance.now()).toBe(800);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  /** A fake whose `initialize` is slow: it spends part of the shared budget before the receipt. */
+  function writeSlowInitializeBody(delayMs: number, tools: readonly string[]): string {
+    return `
+import { readFileSync } from "node:fs";
+on("initialize", (frame) => {
+  const dir = process.env.MSTAR_FACTORY_READY_DIR;
+  const attemptId = JSON.parse(readFileSync(dir + "/attempt.json", "utf8")).attemptId;
+  setTimeout(() => {
+    writeFileSync(dir + "/mcp-ready.json", JSON.stringify({
+      factoryId: process.env.MSTAR_FACTORY_ID,
+      attemptId,
+      serverName: "factory",
+      protocolVersion: "2025-11-25",
+      tools: ${JSON.stringify(tools)},
+      readyAt: new Date().toISOString(),
+    }));
+    writeFileSync(dir + "/mcp-landed.json", JSON.stringify({
+      factoryId: process.env.MSTAR_FACTORY_ID,
+      attemptId,
+      serverName: "factory",
+      protocolVersion: "2025-11-25",
+      landedNs: process.hrtime.bigint().toString(),
+    }));
+    writeFileSync(dir + "/dsh-ready.json", JSON.stringify({
+      factoryId: process.env.MSTAR_FACTORY_ID,
+      attemptId,
+      serverName: "factory",
+      protocolVersion: "2025-11-25",
+      tools: ${JSON.stringify(tools)},
+      readyAt: new Date().toISOString(),
+    }));
+    writeFileSync(dir + "/dsh-landed.json", JSON.stringify({
+      factoryId: process.env.MSTAR_FACTORY_ID,
+      attemptId,
+      serverName: "factory",
+      protocolVersion: "2025-11-25",
+      landedNs: process.hrtime.bigint().toString(),
+    }));
+    reply(frame.id, { serverInfo: { name: "fake", version: "0" } });
+  }, ${delayMs});
+});
+`;
+  }
+
+  it("keeps a receipt that lands inside the budget after initialize spent part of it", async () => {
+    // The receipt lands ~520 ms after the launch anchor of a 2 s budget, so `initialize` spent part
+    // of that budget before the wait began and the landing is still accepted end to end.
+    const opened = await open(
+      writeFake("carrier-slow-init", writeSlowInitializeBody(520, [MCP_TOOL_NAME])),
+      { initializeTimeoutMs: 10_000, admissionTimeoutMs: 2_000 },
+      factoryContext(),
+      launch(),
+    );
+
+    expect(opened.ok).toBe(true);
+    if (!opened.ok) return;
+    session = opened.session;
     await expect(session.close()).resolves.toBe("gone");
   });
 
