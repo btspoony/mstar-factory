@@ -310,7 +310,7 @@
       "attemptDirectoryMode": "0700",
       "receiptFileMode": "0600"
     },
-    "terminalFirst": "cancellation, dead channel, closed receipt, and the launch-relative deadline are checked before a proof is accepted and resampled after every successful read; a proof crossing the deadline or a marker published inside the final read never admits input",
+    "terminalFirst": "cancellation, dead channel, closed receipt, and the launch-relative deadline are checked before a proof is accepted and resampled after every successful read; a proof first observed at or past the deadline is admitted only by its post-link landing proofs inside the budget, and a proof-admitted verdict skips only the deadline recheck its admission already satisfied at handoff while cancellation, dead channel, a matching closed receipt refused if present, and the dual-proof read are still resampled; a marker published inside the final read never admits input; later turns keep their own bound",
     "launchRelativeAdmissionMs": 15000,
     "startupSubBudgetMs": 10000,
     "acceptedCase": "factoryId, attemptId, serverName, protocolVersion 2025-11-25 and exactly [escalate_to_human] all match in both ready files, with no matching closed file",
@@ -565,12 +565,13 @@
     },
     {
       "id": "sdk-first-prompt-deadline",
-      "contract": "the first session/prompt keeps the absolute launch-relative deadline and resamples cancellation, wire stop, matching closed receipt, and deadline after the final dual-proof read; later turns keep their own bound",
+      "contract": "the first session/prompt keeps the absolute launch-relative deadline and resamples cancellation, wire stop, matching closed receipt, and deadline after the final dual-proof read; a session the receipt wait admitted past that bound by its timely post-link landing proofs skips only the deadline recheck the admission already satisfied, and still resamples cancellation, wire stop, and a matching closed receipt; later turns keep their own bound",
       "tests": [
         "packages/hub/src/dsh/sdk-runner.test.ts::refuses the first prompt once the launch-relative deadline has passed",
         "packages/hub/src/dsh/sdk-runner.test.ts::refuses the first prompt when the deadline crosses inside the final proof read",
         "packages/hub/src/dsh/sdk-runner.test.ts::refuses the first prompt when the invalidation is published inside the final proof read",
-        "packages/hub/src/dsh/sdk-runner.test.ts::keeps the launch deadline out of later turns"
+        "packages/hub/src/dsh/sdk-runner.test.ts::keeps the launch deadline out of later turns",
+        "packages/hub/src/dsh/sdk-runner.test.ts::opens and prompts a receipt whose landing proof admits it past the bound"
       ],
       "acceptedEvidence": "C3 revalidation Approved at 8587115, integrated at 4d3e6fc"
     },
@@ -790,7 +791,7 @@
     },
     {
       "id": "channel-admission",
-      "contract": "no stdin write or prompt before the dual ready proof; SDK also requires initialize success; post-claim pre-provider failure is one outcome plus one deduplicated alarm on confirmed persistence (alarm: null otherwise), never a retry; the first SDK prompt resamples the absolute deadline and closed proof after the final dual-proof read",
+      "contract": "no stdin write or prompt before the dual ready proof; SDK also requires initialize success; post-claim pre-provider failure is one outcome plus one deduplicated alarm on confirmed persistence (alarm: null otherwise), never a retry; after the final dual-proof read the first SDK prompt and the headless handoff recheck and refuse a matching closed receipt and resample the absolute deadline, except that a proof-admitted verdict, whose timely post-link landing proofs already satisfied the deadline, skips only that deadline recheck and still requires the dual proof, refuses a matching closed receipt, and resamples its terminal conditions; later turns keep their own bound",
       "tests": [
         "packages/hub/src/dsh/runner.test.ts::writes the task input once, after the exact receipt",
         "packages/hub/src/dsh/sdk-runner.test.ts::opens only after the exact receipt and then prompts",
