@@ -588,7 +588,9 @@ export function createResidentEpisode(deps: ResidentDeps): ResidentEpisode {
     if (!outcome.ok && outcome.preWriteCarrierRefusal === true) {
       const attemptId = `${state.episodeId}:${handle.ordinal}`;
       const failure = first ? carrierUnavailable(carrier, attemptId) : undefined;
-      if (failure === undefined) alarmDead(attemptId);
+      // A reused generation keeps the attempt its carrier was launched for: the alarm names that
+      // generation, not the current turn's ordinal.
+      if (failure === undefined) alarmDead(session.carrier?.attemptId ?? attemptId);
       await failTurn(state, handle, session, pendingSeal ?? "turn-failed", timestamp(), result, failure?.message);
       return;
     }

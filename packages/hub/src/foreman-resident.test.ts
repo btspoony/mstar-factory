@@ -1540,17 +1540,22 @@ describe("carrier readiness", () => {
         mcpClientEntry: "/managed/runtime/node_modules/@deepseek-ai/dsh-mcp-client/lib/index.js",
       });
       let calls = 0;
-      const session = fakeSession(() => {
-        calls += 1;
-        return calls === 1
-          ? Promise.resolve(turned("first reply"))
-          : Promise.resolve({
-              ok: false,
-              code: "CARRIER_UNAVAILABLE",
-              partial: null,
-              preWriteCarrierRefusal: true,
-            });
-      });
+      // The generation's carrier keeps the attempt id it was launched for across every turn.
+      const session = carrierSession(
+        () => true,
+        `resident:${CLOCK}:1:1`,
+        () => {
+          calls += 1;
+          return calls === 1
+            ? Promise.resolve(turned("first reply"))
+            : Promise.resolve({
+                ok: false,
+                code: "CARRIER_UNAVAILABLE",
+                partial: null,
+                preWriteCarrierRefusal: true,
+              });
+        },
+      );
       const rig = resident(db, { carrier, session });
 
       await rig.episode.submit({ turnId: "turn-1", text: "hello" });
@@ -1563,8 +1568,10 @@ describe("carrier readiness", () => {
       const second = rows(db, "outcome").filter((entry) => entry.attempt === 2);
       expect(second.map((entry) => entry.text)).toEqual([OUTCOME_TURN_ABORTED]);
       expect(rows(db, "outcome").map((entry) => entry.text)).not.toContain(OUTCOME_CARRIER_UNAVAILABLE);
-      const attemptId = `${second[0]!.wakeId}:2`;
+      const attemptId = `${second[0]!.wakeId}:1`;
       expect(findAlarm(notepad.db, FACTORY, "CARRIER_UNAVAILABLE", attemptId)).not.toBeNull();
+      // The deduplicated alarm never names this turn's ordinal: one alarm, on the generation.
+      expect(findAlarm(notepad.db, FACTORY, "CARRIER_UNAVAILABLE", `${second[0]!.wakeId}:2`)).toBeNull();
       expect(rig.episode.isOpen()).toBe(false);
     } finally {
       notepad.close();
