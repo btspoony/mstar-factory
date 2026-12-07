@@ -443,16 +443,23 @@ function launchComposition(
   return merged;
 }
 
-/** One live overlay declaration: the row itself and whether dsh must insert it rather than patch it. */
+/** Where an overlay declaration inserts its rows: `null` means a normal patch position. */
+export interface InsertDeclaration {
+  /** The wrapper's target group id, or `null` for a root insert (dsh appends to the tree). */
+  readonly targetId: string | null;
+}
+
+/** One live overlay declaration: the row itself and its insertion target, if any. */
 export interface OverlayRow {
   readonly row: Record<string, NormalizedValue>;
-  readonly insert: boolean;
+  readonly insert: InsertDeclaration | null;
 }
 
 /**
- * The raw row declarations of one overlay document. An `insert:` wrapper's rows keep their insert
- * semantics: a row moved into a normal patch position is a different launch composition even when
- * its fields are identical, because dsh would patch a row instead of adding it.
+ * The raw row declarations of one overlay document. An `insert:` wrapper's target and rows are
+ * kept: a row moved into a normal patch position, an insert retargeted at another group, or a
+ * target dsh cannot resolve are different launch compositions even when the row's fields are
+ * identical, because dsh would patch a row or skip the insertion instead of adding it.
  */
 export function overlayRows(overlay: NormalizedValue): OverlayRow[] | null {
   if (!Array.isArray(overlay)) return null;
@@ -461,14 +468,17 @@ export function overlayRows(overlay: NormalizedValue): OverlayRow[] | null {
     if (!isPlainObject(entry)) return null;
     const insert = entry["insert"];
     if (Array.isArray(insert)) {
+      const target = entry["id"];
+      if (target !== undefined && (typeof target !== "string" || target.length === 0)) return null;
+      const declaration: InsertDeclaration = { targetId: typeof target === "string" ? target : null };
       for (const row of insert) {
         if (!isPlainObject(row) || typeof row["id"] !== "string") return null;
-        rows.push({ row: row as Record<string, NormalizedValue>, insert: true });
+        rows.push({ row: row as Record<string, NormalizedValue>, insert: declaration });
       }
       continue;
     }
     if (typeof entry["id"] !== "string") return null;
-    rows.push({ row: entry as Record<string, NormalizedValue>, insert: false });
+    rows.push({ row: entry as Record<string, NormalizedValue>, insert: null });
   }
   return rows;
 }
@@ -509,6 +519,16 @@ export function checkLaunchComposition(
   normativeRows: readonly OverlayRow[],
   liveRows: readonly OverlayRow[],
 ): RuleViolation[] {
+  const composition = launchComposition(
+    snapshot,
+    liveRows.map((entry) => entry.row),
+  );
+  // dsh inserts into a target only when the composed tree has that group with a row list.
+  const groups = new Set(
+    rawRows(composition)
+      .filter((row) => row["group"] === true && Array.isArray(row["config"]))
+      .map((row) => row["id"] as string),
+  );
   const live = new Map(liveRows.map((entry) => [entry.row["id"] as string, entry]));
   const problems: RuleViolation[] = [];
   for (const required of normativeRows) {
@@ -522,13 +542,26 @@ export function checkLaunchComposition(
       });
       continue;
     }
-    if (required.insert !== found.insert) {
+    const message =
+      required.insert === null && found.insert !== null
+        ? `the launch overlay inserts row ${id} instead of patching it`
+        : required.insert !== null && found.insert === null
+          ? `the launch overlay patches row ${id} instead of inserting it`
+          : required.insert !== null &&
+              found.insert !== null &&
+              required.insert.targetId !== found.insert.targetId
+            ? `the launch overlay inserts row ${id} at a different target`
+            : null;
+    if (message !== null) problems.push({ rule: "overlay-supplies-normative-rows", row: id, message });
+    if (
+      required.insert !== null &&
+      required.insert.targetId !== null &&
+      !groups.has(required.insert.targetId)
+    ) {
       problems.push({
         rule: "overlay-supplies-normative-rows",
         row: id,
-        message: required.insert
-          ? `the launch overlay patches row ${id} instead of inserting it`
-          : `the launch overlay inserts row ${id} instead of patching it`,
+        message: `the insert target ${required.insert.targetId} for row ${id} does not resolve to a group`,
       });
     }
     for (const [field, value] of Object.entries(required.row)) {
@@ -549,16 +582,7 @@ export function checkLaunchComposition(
       }
     }
   }
-  return [
-    ...problems,
-    ...checkContract(
-      contract,
-      launchComposition(
-        snapshot,
-        liveRows.map((entry) => entry.row),
-      ),
-    ),
-  ];
+  return [...problems, ...checkContract(contract, composition)];
 }
 
 const FOREMAN_RULES: readonly Rule[] = [

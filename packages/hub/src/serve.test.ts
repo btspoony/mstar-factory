@@ -1824,6 +1824,16 @@ describe("hub episode wiring", () => {
       },
       {
         profile: "headless" as const,
+        name: "nonexistent insert target",
+        text: headlessText.replace("- insert:\n", "- id: missing-group\n  insert:\n"),
+      },
+      {
+        profile: "headless" as const,
+        name: "mismatched insert target",
+        text: headlessText.replace("- insert:\n", "- id: mcp-resources\n  insert:\n"),
+      },
+      {
+        profile: "headless" as const,
         name: "empty overlay",
         text: "[]\n",
       },
@@ -1874,6 +1884,16 @@ describe("hub episode wiring", () => {
         profile: "sdk" as const,
         name: "carrier moved to patch position",
         text: moveCarrierToPatch(sdkText),
+      },
+      {
+        profile: "sdk" as const,
+        name: "nonexistent insert target",
+        text: sdkText.replace("- insert:\n", "- id: missing-group\n  insert:\n"),
+      },
+      {
+        profile: "sdk" as const,
+        name: "mismatched insert target",
+        text: sdkText.replace("- insert:\n", "- id: mcp-resources\n  insert:\n"),
       },
       {
         profile: "sdk" as const,

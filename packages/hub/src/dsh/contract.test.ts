@@ -613,7 +613,7 @@ describe("launch composition", () => {
 
   it("fails a normative insert row moved into a normal patch position", () => {
     const rows = normative("headless").map((entry) =>
-      entry.row["id"] === "mcp-factory" ? { ...entry, insert: false } : entry,
+      entry.row["id"] === "mcp-factory" ? { ...entry, insert: null } : entry,
     );
     expect(
       names(checkLaunchComposition(COMMITTED.headless, committedTree("headless"), normative("headless"), rows)),
@@ -622,11 +622,40 @@ describe("launch composition", () => {
 
   it("fails a normative patch row moved into an insert", () => {
     const rows = normative("headless").map((entry) =>
-      entry.row["id"] === "tool-bash" ? { ...entry, insert: true } : entry,
+      entry.row["id"] === "tool-bash" ? { ...entry, insert: { targetId: null } } : entry,
     );
     expect(
       names(checkLaunchComposition(COMMITTED.headless, committedTree("headless"), normative("headless"), rows)),
     ).toContain("overlay-supplies-normative-rows:tool-bash");
+  });
+
+  it("fails a retargeted insert", () => {
+    const rows = normative("headless").map((entry) =>
+      entry.row["id"] === "mcp-factory" ? { ...entry, insert: { targetId: "mcp-resources" } } : entry,
+    );
+    expect(
+      names(checkLaunchComposition(COMMITTED.headless, committedTree("headless"), normative("headless"), rows)),
+    ).toContain("overlay-supplies-normative-rows:mcp-factory");
+  });
+
+  it("fails an insert target that does not resolve to a group", () => {
+    const rows = normative("headless").map((entry) =>
+      entry.row["id"] === "mcp-factory" ? { ...entry, insert: { targetId: "missing-group" } } : entry,
+    );
+    const violations = checkLaunchComposition(
+      COMMITTED.headless,
+      committedTree("headless"),
+      rows,
+      rows,
+    );
+    expect(
+      violations.some(
+        (violation) =>
+          violation.rule === "overlay-supplies-normative-rows" &&
+          violation.row === "mcp-factory" &&
+          violation.message.includes("does not resolve to a group"),
+      ),
+    ).toBe(true);
   });
 
   it("fails an empty live patch on both profiles", () => {
