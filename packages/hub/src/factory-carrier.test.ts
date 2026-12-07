@@ -541,6 +541,53 @@ describe("awaitCarrierReceipt", () => {
     }
   });
 
+  it("refuses a proof landed past the absolute deadline a late-starting wait was handed", async () => {
+    // The headless channel hands its own absolute deadline and no launch-wide budget. The wait
+    // starts 8 s in, so it must bound the proof by what is left of its own window, never by a fresh
+    // `timeoutMs` re-anchored at this start.
+    const attempt = anchored(5_000_000_000n);
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance", "Date"] });
+    try {
+      await vi.advanceTimersByTimeAsync(8_000);
+      const waiting = awaitCarrierReceipt({
+        readyDir: attempt.readyDir,
+        expected: attempt.expected,
+        deadline: performance.now() + 7_000,
+        pollMs: 10,
+        nowNs: () => 5_000_000_000n,
+      });
+      await vi.advanceTimersByTimeAsync(6_990);
+      // 7.5 s after the anchored start: past the 7 s the handed deadline allows.
+      land(attempt, 12_500_000_000n);
+      await vi.advanceTimersByTimeAsync(10);
+      await expect(waiting).resolves.toEqual({ ok: false, reason: "expired" });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("admits a proof landed inside the absolute deadline a late-starting wait was handed", async () => {
+    const attempt = anchored(5_000_000_000n);
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance", "Date"] });
+    try {
+      await vi.advanceTimersByTimeAsync(8_000);
+      const waiting = awaitCarrierReceipt({
+        readyDir: attempt.readyDir,
+        expected: attempt.expected,
+        deadline: performance.now() + 7_000,
+        pollMs: 10,
+        nowNs: () => 5_000_000_000n,
+      });
+      await vi.advanceTimersByTimeAsync(6_990);
+      // 6.9 s after the anchored start: inside the handed 7 s window.
+      land(attempt, 11_900_000_000n);
+      await vi.advanceTimersByTimeAsync(10);
+      await expect(waiting).resolves.toEqual({ ok: true });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("judges a stalled read by when it finishes, not by the sample before it", async () => {
     const anchorNs = 5_000_000_000n;
     const attempt = anchored(anchorNs);
