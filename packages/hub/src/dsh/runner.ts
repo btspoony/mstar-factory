@@ -191,6 +191,9 @@ export function createRunner(target: RunnerTarget): DshRunner {
       // registered generation. A missing tree ends the wait early. The deadline anchored at launch
       // entry is handed to the wait and to the pre-input recheck: neither starts a second window.
       let carrierReady = true;
+      // A verdict the post-link landing proof admitted past the bound already spent the deadline:
+      // the handoff may recheck its proofs and the terminal conditions, never that same bound.
+      let proofAdmitted = false;
       let exited = false;
       if (request.carrier !== undefined) {
         void child.exited.then(
@@ -210,17 +213,21 @@ export function createRunner(target: RunnerTarget): DshRunner {
           stop: () => exited,
         });
         carrierReady = verdict.ok;
+        proofAdmitted = verdict.ok && verdict.admittedAfterDeadline === true;
         if (!carrierReady) child.terminate("SIGKILL");
       }
 
       // The admission checks repeat immediately before the input, against the same launch-relative
       // deadline: a cancel, a dead tree, a crossed deadline, or a closed receipt that landed after
       // the read must not be outrun by the task input. `acceptCarrierReady` is the last read, so the
-      // terminal conditions are resampled after it rather than only before it.
+      // terminal conditions are resampled after it rather than only before it. A proof-admitted
+      // verdict already satisfied that deadline, so only its proofs and terminal conditions hold.
       if (carrierReady && request.carrier !== undefined) {
         const carrier = request.carrier;
         const blocked = (): boolean =>
-          cancel?.aborted === true || exited || admissionExpired(admissionDeadline);
+          cancel?.aborted === true ||
+          exited ||
+          (!proofAdmitted && admissionExpired(admissionDeadline));
         carrierReady = false;
         if (!blocked()) {
           // The final receipt read. Everything that can invalidate it is resampled immediately
