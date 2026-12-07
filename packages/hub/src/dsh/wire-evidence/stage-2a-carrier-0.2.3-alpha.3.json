@@ -634,7 +634,7 @@
     },
     {
       "id": "terminal-first-launch-relative-admission",
-      "contract": "one launch-relative admission bound is anchored at launch entry before setup; a supplied absolute deadline is authoritative over timeoutMs in every mode, and the waiter samples the clock after each proof read so a stalled read is not judged by an earlier sample; a proof first observed at or past the bound is admitted only when both post-link landing proofs fall inside the budget from the attempt's launch anchor; terminal state is resampled at handoff; the SDK passes the original deadline through initialize, dual-proof acceptance and the first prompt, and the caller enforces it unless the waiter returned the explicit proof-admitted verdict",
+      "contract": "one launch-relative admission bound is anchored at launch entry before setup; a supplied absolute deadline is authoritative over timeoutMs in every mode, and the waiter samples the clock after each proof read so a stalled read is not judged by an earlier sample; a proof first observed at or past the bound is admitted only when both post-link landing proofs fall inside the budget counted from the channel's own anchor — the attempt's launch anchor when the caller supplies the whole factory budget (the SDK channel), and this wait's own entry sample when it supplies only the deadline (the headless channel); terminal state is resampled at handoff; the SDK passes the original deadline through initialize, dual-proof acceptance and the first prompt, and the caller enforces it unless the waiter returned the explicit proof-admitted verdict",
       "tests": [
         "packages/hub/src/factory-carrier.test.ts::refuses a proof read at the deadline boundary",
         "packages/hub/src/dsh/runner.test.ts::writes no stdin when the deadline expires inside the final receipt read",
@@ -647,7 +647,7 @@
         "packages/hub/src/factory-carrier.test.ts::refuses valid proofs when the explicit deadline has expired, even at timeoutMs 0",
         "packages/hub/src/factory-carrier.test.ts::rejects valid proofs first read across the absolute deadline"
       ],
-      "acceptedEvidence": "C3 Approved at ae5fc9b, integrated at 20a2fad"
+      "acceptedEvidence": "C3 Approved at ae5fc9b and integrated at 20a2fad for the pre-proof-admission version of this contract only; its 126 focused / 6 pinned runs are that historical record, so for the proof-admitted verdict and the proof-admission cases listed above they are expected coverage at ae5fc9b, not a run. Those cases were validated in the post-fifth round at the propagated head (factory-carrier.test.ts + sdk-runner.test.ts, 2 files 106 tests; review/pr-post-fifth-propagation.md), not at ae5fc9b"
     },
     {
       "id": "structured-operator-outcome",
@@ -877,7 +877,7 @@
     ]
   },
   "c3Deadline": {
-    "waiterAuthority": "a supplied absolute deadline (performance.now units) is authoritative over any timeoutMs-derived bound in every mode; timeoutMs 0/negative cannot turn an expired deadline into an immediate accept; the waiter samples the clock after every proof read and may admit a proof first observed after the bound when both post-link landing proofs fall inside the budget from the attempt's launch anchor; the SDK caller enforces the deadline at handoff and the first prompt unless the wait returned the explicit proof-admitted verdict (admittedAfterDeadline)",
+    "waiterAuthority": "a supplied absolute deadline (performance.now units) is authoritative over any timeoutMs-derived bound in every mode; timeoutMs 0/negative cannot turn an expired deadline into an immediate accept; the waiter samples the clock after every proof read and may admit a proof first observed after the bound when both post-link landing proofs fall inside the budget counted from that channel's anchor: the SDK path passes the whole factory budget (budgetMs), so its proofs are measured from the attempt's launch anchor in attempt.json; the headless path passes only the deadline, so its proofs are measured from this wait's own monotonic entry sample, with the budget taken as what the deadline leaves at that instant, i.e. the landing window is [wait entry, deadline) and a landing before wait entry is not admitted on this path; the SDK caller enforces the deadline at handoff and the first prompt unless the wait returned the explicit proof-admitted verdict (admittedAfterDeadline)",
     "immediateMode": "timeoutMs <= 0 is a single immediate check only when no deadline is supplied; timeoutMs without a deadline remains a supported derived-bound form for timeout-only checks and relative waits (I-000268 residual R1)",
     "sdkBinding": "openSdkSession passes the original admission.deadline to awaitCarrierReceipt, not a relative remainder; initialize, dual-proof acceptance and the first session/prompt handoff all evaluate that one launch-derived value",
     "regressions": [
