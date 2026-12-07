@@ -639,7 +639,10 @@ export async function openSdkSession(target: SdkRunnerTarget, options: SdkOpenOp
       ...(options.signal === undefined ? {} : { signal: options.signal }),
       stop: () => wire.failure !== null,
     });
-    if (!verdict.ok) {
+    if (!verdict.ok || admissionExpired(admission.deadline)) {
+      // A proof that landed inside the budget admits the wait even after the bound, but the first
+      // prompt rechecks the same absolute bound: a session opened past it could only refuse its
+      // first turn, so the tree is reclaimed instead of handing back an unusable session.
       const treeState = await wire.reclaim();
       const code =
         options.signal?.aborted === true || wire.failure === "CANCELLED" ? "CANCELLED" : "CARRIER_UNAVAILABLE";

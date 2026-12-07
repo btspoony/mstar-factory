@@ -71,10 +71,18 @@ export async function awaitCarrierReady(input: {
   // An explicit absolute bound is authoritative: `timeoutMs` can neither bypass it nor extend it,
   // so only a timeout-only immediate request (no deadline) may skip the bound checks.
   const immediate = input.deadline === undefined && timeoutMs <= 0;
+  // Sampled once: a supplied absolute deadline and the local proof budget derived from it must be
+  // measured from the same instant.
+  const startedAt = performance.now();
   // `performance.now()` is monotonic: a wall-clock jump cannot extend the admission bound.
-  const deadline = input.deadline ?? performance.now() + Math.max(0, timeoutMs);
+  const deadline = input.deadline ?? startedAt + Math.max(0, timeoutMs);
+  // A launch-wide budget is the caller's whole budget from the attempt anchor. A wait that owns its
+  // own bound gets only that bound: either its `timeoutMs`, or what an absolute deadline leaves of
+  // the window from this start, so a late-starting wait cannot re-anchor the proof to itself.
+  const budgetMs =
+    input.budgetMs ?? (input.deadline === undefined ? timeoutMs : Math.max(0, deadline - startedAt));
   // Sub-millisecond remainders from the caller's own budget are floored, never rounded up.
-  const budgetNs = BigInt(Math.max(0, Math.floor(input.budgetMs ?? timeoutMs))) * 1_000_000n;
+  const budgetNs = BigInt(Math.max(0, Math.floor(budgetMs))) * 1_000_000n;
   // A local wait is anchored where it starts; a launch-wide budget is anchored in `attempt.json`.
   const localAnchorNs = input.budgetMs === undefined ? (input.nowNs ?? monotonicNs)() : null;
   for (;;) {
