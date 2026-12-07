@@ -1,6 +1,5 @@
 import { accessSync, constants, mkdtempSync, readFileSync, realpathSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { createRequire } from "node:module";
 import { join, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
@@ -38,6 +37,7 @@ import {
 import { assertDsh, redactReport, type DshTarget, type GuardReport, type GuardViolation } from "./dsh/guard.ts";
 import { ensureInstalled, type InstallResult } from "./dsh/installer.ts";
 import { ManagedHomeError, openManagedHome, resolveManagedHome, type ManagedHome } from "./dsh/managed-home.ts";
+import { resolveMcpClientEntry } from "./dsh/mcp-client-entry.ts";
 import { redact } from "./dsh/redact.ts";
 import { createRunner } from "./dsh/runner.ts";
 import { openSdkSession } from "./dsh/sdk-runner.ts";
@@ -57,9 +57,6 @@ import { generateToken, publishToken } from "./token.ts";
 /** This module's own directory: the packaged entrypoints resolve beside it. */
 const HERE = fileURLToPath(new URL(".", import.meta.url));
 
-/** The MCP client root the factory carrier plugin imports; the pin's own installation provides it. */
-const DSH_MCP_CLIENT_PACKAGE = "@deepseek-ai/dsh-mcp-client";
-
 /**
  * The exact MCP client root entry the managed runtime itself would load: resolved from the managed
  * executable so the plugin cannot pick up a second Hub copy, then required to be a readable file
@@ -69,7 +66,7 @@ const DSH_MCP_CLIENT_PACKAGE = "@deepseek-ai/dsh-mcp-client";
 function managedMcpClientEntry(executable: string, home: string): string | null {
   try {
     const root = realpathSync(home);
-    const entry = realpathSync(createRequire(executable).resolve(DSH_MCP_CLIENT_PACKAGE));
+    const entry = realpathSync(resolveMcpClientEntry(executable));
     const prefix = root.endsWith(sep) ? root : `${root}${sep}`;
     if (entry !== root && !entry.startsWith(prefix)) return null;
     accessSync(entry, constants.R_OK);

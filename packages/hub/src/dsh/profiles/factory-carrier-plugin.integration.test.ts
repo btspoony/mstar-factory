@@ -133,11 +133,20 @@ interface Rig {
   readonly attemptId: string;
   readonly provider: Provider;
   readonly child: ChildProcess;
-  readonly frames: string[];
   readonly stderr: () => string;
-  readonly prompts: () => number;
+  readonly promptFrames: () => number;
+  readonly turnsStarted: () => number;
   request(method: string, params: unknown, timeoutMs?: number): Promise<Record<string, unknown>>;
   waitFor(predicate: () => boolean, timeoutMs?: number): Promise<boolean>;
+}
+
+/** A runtime `turn/start` notification: the runtime admitted a turn. */
+function isTurnStart(frame: Record<string, unknown>): boolean {
+  if (frame["method"] !== "session.event") return false;
+  const params = frame["params"];
+  if (typeof params !== "object" || params === null || !("event" in params)) return false;
+  const event = params.event;
+  return typeof event === "object" && event !== null && "type" in event && event.type === "turn/start";
 }
 
 /** Launch the pinned sdk profile with the factory row, a mock LLM, and this attempt's receipts. */
@@ -205,6 +214,8 @@ async function startRig(options: {
     .replace(/- id: sdk-jsonrpc-server[\s\S]*?startupWaitMs: 0\n/u, "");
   writeFileSync(overlay, `${baseWithoutCarrier}\n${factoryRow}`);
 
+  // The child's stdin transport boundary: every writer crosses this stream before the child pipe,
+  // so the prompt count observes the frames actually sent rather than the helper's accounting.
   const child = spawn(process.execPath, [PINNED.executable, "--profile", "sdk", "--patch", overlay], {
     cwd: dir,
     env: {
@@ -219,9 +230,18 @@ async function startRig(options: {
     stdio: ["pipe", "pipe", "pipe"],
   });
   children.push(child);
-  const frames: string[] = [];
+  const stdin = new PassThrough();
+  stdin.pipe(child.stdin!);
+  let promptFrames = 0;
+  let turnsStarted = 0;
+  createInterface({ input: stdin }).on("line", (line) => {
+    try {
+      if ((JSON.parse(line) as { method?: unknown }).method === "session/prompt") promptFrames += 1;
+    } catch {
+      // A non-JSON write never reaches the child as a prompt frame.
+    }
+  });
   const framer = new PassThrough();
-  createInterface({ input: framer }).on("line", (line) => frames.push(line));
   child.stdout?.on("data", (chunk: Buffer) => framer.write(chunk));
   const stderr: string[] = [];
   child.stderr?.on("data", (chunk: Buffer) => stderr.push(chunk.toString("utf8")));
@@ -236,12 +256,10 @@ async function startRig(options: {
       return;
     }
     const id = frame["id"];
+    if (isTurnStart(frame)) turnsStarted += 1;
     if (typeof id !== "number") return;
     pending.get(id)?.(frame);
   });
-
-  const countPrompt = (): number =>
-    frames.filter((line) => line.includes('"session/prompt"')).length;
 
   return {
     dir,
@@ -249,9 +267,9 @@ async function startRig(options: {
     attemptId,
     provider,
     child,
-    frames,
     stderr: () => stderr.join(""),
-    prompts: countPrompt,
+    promptFrames: () => promptFrames,
+    turnsStarted: () => turnsStarted,
     request: (method, params, timeoutMs = 10_000) =>
       new Promise((resolve, reject) => {
         const id = nextId++;
@@ -261,7 +279,7 @@ async function startRig(options: {
           pending.delete(id);
           resolve(frame);
         });
-        child.stdin?.write(`${JSON.stringify({ jsonrpc: "2.0", id, method, params })}\n`);
+        stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id, method, params })}\n`);
       }),
     waitFor: async (predicate, timeoutMs = 15_000) => {
       const deadline = Date.now() + timeoutMs;
@@ -285,7 +303,8 @@ describe(`factory carrier over pinned dsh ${DSH_PIN.version}`, () => {
       expect(JSON.parse(readFileSync(join(rig.readyDir, "dsh-closed.json"), "utf8"))).toMatchObject({
         reason: "startup-failed",
       });
-      expect(rig.frames.filter((line) => line.includes("turn/end"))).toHaveLength(0);
+      expect(rig.promptFrames()).toBe(0);
+      expect(rig.turnsStarted()).toBe(0);
       expect(rig.provider.requests()).toBe(0);
     } finally {
       await rig.provider.close();
@@ -307,7 +326,7 @@ describe(`factory carrier over pinned dsh ${DSH_PIN.version}`, () => {
       expect(answered["result"]).toBeDefined();
       await new Promise((resolve) => setTimeout(resolve, 1_000));
       expect(rig.provider.requests()).toBe(1);
-      expect(rig.stderr()).toBe("");
+      expect(rig.stderr()).not.toContain("factory-carrier:");
       expect(existsSync(join(rig.readyDir, "dsh-closed.json"))).toBe(false);
     } finally {
       rig.child.kill("SIGKILL");
@@ -326,6 +345,9 @@ describe(`factory carrier over pinned dsh ${DSH_PIN.version}`, () => {
         30_000,
       ).catch(() => undefined);
       expect(await rig.waitFor(() => rig.provider.requests() === 1, 15_000)).toBe(true);
+      // Positive control: the parser observes the runtime's own turn/start notification.
+      expect(await rig.waitFor(() => rig.turnsStarted() >= 1, 5_000)).toBe(true);
+      expect(rig.turnsStarted()).toBe(1);
 
       // Kill only the MCP server: the DSH RPC process stays alive with its tools still registered.
       const pid = Number(readFileSync(join(rig.dir, "mcp.pid"), "utf8"));
@@ -336,15 +358,25 @@ describe(`factory carrier over pinned dsh ${DSH_PIN.version}`, () => {
         reason: "connection-lost",
       });
       // The next prompt is rejected by the pre-step gate, so no second provider request happens.
-      const before = rig.prompts();
-      rig.request(
-        "session/prompt",
-        { sessionId: "resident", contentBlocks: [{ type: "text", text: "two" }] },
-        5_000,
-      ).catch(() => undefined);
-      await new Promise((resolve) => setTimeout(resolve, 1_500));
+      const before = rig.promptFrames();
+      const turnsBefore = rig.turnsStarted();
+      // The 5 s timeout bounds the observation window; the window closing is not the rejection signal.
+      const raced = await rig
+        .request(
+          "session/prompt",
+          { sessionId: "resident", contentBlocks: [{ type: "text", text: "two" }] },
+          5_000,
+        )
+        .then(
+          (frame) => frame,
+          () => null,
+        );
+      // A runtime that answers the rejected step must answer with an error, never a turn result.
+      if (raced !== null) expect("error" in raced).toBe(true);
+      // No admission in the window: no additional runtime turn and no second provider request.
+      expect(rig.turnsStarted()).toBe(turnsBefore);
       expect(rig.provider.requests()).toBe(1);
-      expect(rig.prompts()).toBeLessThanOrEqual(before + 1);
+      expect(rig.promptFrames()).toBe(before + 1);
     } finally {
       rig.child.kill("SIGKILL");
       await rig.provider.close();

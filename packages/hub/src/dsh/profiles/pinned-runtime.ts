@@ -6,6 +6,7 @@
 import { spawnSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
+import { MCP_CLIENT_PACKAGE, resolveMcpClientEntry } from "../mcp-client-entry.ts";
 import { DSH_PIN } from "../pin.ts";
 
 export interface PinnedRuntime {
@@ -22,25 +23,14 @@ function versionOf(executable: string): string {
   return (JSON.parse(readFileSync(manifest, "utf8")) as { version: string }).version;
 }
 
-/** The client entry the pinned installation ships, resolved through the same prefix. */
+/** The client entry the pinned installation resolves, by the same algorithm production uses. */
 export function mcpClientEntryOf(executable: string): string {
-  const root = join(dirname(dirname(executable)), "node_modules", "@deepseek-ai", "dsh-mcp-client");
-  const manifest = JSON.parse(readFileSync(join(root, "package.json"), "utf8")) as {
-    main?: string;
-    exports?: Record<string, unknown> | string;
-  };
-  const exported = manifest.exports;
-  const subpath =
-    typeof exported === "string"
-      ? exported
-      : exported === undefined
-        ? (manifest.main ?? "lib/index.js")
-        : typeof exported["."] === "string"
-          ? exported["."]
-          : typeof exported["."] === "object" && exported["."] !== null && "default" in exported["."]
-            ? String((exported["."] as Record<string, unknown>)["default"])
-            : (manifest.main ?? "lib/index.js");
-  return join(root, subpath);
+  try {
+    return resolveMcpClientEntry(executable);
+  } catch (cause) {
+    const reason = cause instanceof Error ? cause.message : String(cause);
+    throw new Error(`the pinned runtime at ${executable} does not ship ${MCP_CLIENT_PACKAGE}: ${reason}`);
+  }
 }
 
 function globalDsh(): string | null {
