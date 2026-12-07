@@ -155,7 +155,8 @@ The status window contains one section headed `Foreman timeline — {factory_dis
 
 #### Record fields and row copy
 
-Each projected timeline record has exactly these fields:
+Each projected timeline record has four required fields, plus one optional field that only the
+outcome row recording a post-claim carrier failure carries:
 
 | Field | Required product contract |
 |---|---|
@@ -163,6 +164,7 @@ Each projected timeline record has exactly these fields:
 | `occurred_at` | ISO 8601 timestamp with an explicit offset; rendered as local 24-hour `HH:mm` and exposed to assistive technology as the full localized date, time and zone. |
 | `kind` | One of `event`, `reply`, `outcome` or `human`; selects the controlled summary form below. |
 | `summary` | Complete secret-screened plain-text row copy, excluding the timestamp. Raw Archive payloads, internal error text, credentials and tool/provider payloads are never supplied as substitutes. |
+| `carrierOutcome` | Optional. Present only on the one `outcome` row that records a post-claim, pre-provider carrier failure: the closed `{outcome: "aborted", reason: "carrier-unavailable", actionTaken: false, providerRequested: false, alarm, message}` result, with the correlated `alarm` or an explicit `null` and the resolved no-alarm copy. Its `summary` is the paired fixed copy above, and the field is absent from every other row and kind. |
 
 The `summary` forms are exact:
 
@@ -175,9 +177,11 @@ The `summary` forms are exact:
 | `outcome` — admission refused before process start | `episode refused before process start` |
 | `outcome` — a human turn admitted and ended without a reply | `human turn ended without a reply` |
 | `outcome` — a resident episode sealed by a named cause | `episode sealed ({reason}), child reclaimed` when the tree is proven gone, `{reason}` one of `growth-bound`, `idle-bound`, `drain`, `assertion-failed`, `turn-failed`, `deferral-expired`, `restart`; otherwise `episode ended without a clean seal/reclaim outcome` |
+| `outcome` — a post-claim, pre-provider carrier failure whose alarm is recorded | `The factory action carrier is unavailable. No action was taken and no model request was sent. An operator alarm has been recorded.` |
+| `outcome` — the same failure whose alarm persistence was not confirmed | `The factory action carrier is unavailable. No action was taken and no model request was sent. The operator alarm could not be durably recorded.` |
 | `outcome` — every other unsuccessful terminal result | `episode ended without a clean seal/reclaim outcome` |
 
-A record missing any required field, or a response with an invalid field value, is not partially rendered. The read is treated as failed and enters `unavailable` or `stale-read` according to whether last-good records exist.
+A record missing a required field, carrying a genuinely extra or unknown field, or holding an invalid field value is not partially rendered. The Hub's projection attaches `carrierOutcome` only to the outcome row whose `summary` is one of the two carrier copies above; another kind carrying that copy is not treated as a carrier outcome, and an `event` row with any other text fails the read. The read is treated as failed and enters `unavailable` or `stale-read` according to whether last-good records exist.
 
 #### View states and exact copy
 
@@ -213,7 +217,7 @@ A record missing any required field, or a response with an invalid field value, 
 
 **Selected factory.** The route takes no factory id: it projects the first entry of the Hub's factory list, the durable registry hydrated at startup, so the projected factory is the earliest-registered one and the same after a restart. The factory name is redacted before it crosses the wire, so a credential-shaped name never reaches the webview; a readable factory still answers 200, and a name that redacts to nothing fails the read as `HUB_BAD_RESPONSE` on the desktop side.
 
-**Projection.** `projectTimeline` in `packages/hub/src/foreman-timeline.ts` maps `listArchiveEntries` of that factory, in ascending `sequence`, to records with exactly `sequence`, `occurred_at`, `kind` and `summary`. It never rewrites a row; the first row that breaks a rule fails the whole read. `projectTimeline`, `redact`, `TimelineRecord` and `TimelineSnapshot` are exported from `@mstar-factory/hub`, so a desktop fixture test can run the production functions.
+**Projection.** `projectTimeline` in `packages/hub/src/foreman-timeline.ts` maps `listArchiveEntries` of that factory, in ascending `sequence`, to records with the four required fields `sequence`, `occurred_at`, `kind` and `summary`, plus the optional `carrierOutcome` on the one outcome row that records the closed carrier result. It never rewrites a row; the first row that breaks a rule fails the whole read. `projectTimeline`, `redact`, `TimelineRecord` and `TimelineSnapshot` are exported from `@mstar-factory/hub`, so a desktop fixture test can run the production functions.
 
 | `kind` | `summary` | Refused when |
 |---|---|---|
@@ -224,7 +228,7 @@ A record missing any required field, or a response with an invalid field value, 
 
 A row whose `occurred_at` is not an ISO 8601 timestamp with an explicit offset is refused the same way, whatever its `kind`. So is a value that matches that shape without naming a real instant: an out-of-range month, hour, minute or second, or a calendar day that does not exist (30 February, 31 April, 29 February outside a leap year). The Hub is the first value-validation boundary; the desktop shell repeats the check before IPC.
 
-**Desktop command.** `read_foreman_timeline` takes no argument from the webview. The Rust shell sends one loopback GET with the bearer `read_hub_token` cached; the bearer, the raw body and the row text of a refusal never cross IPC. The shell judges the answer the way `probe_result` judges `/env`: every non-2xx answer is `TIMELINE_UNAVAILABLE` with one fixed message, `foreman timeline unavailable: TIMELINE_UNAVAILABLE` — the refusal body is neither parsed nor interpolated — and a 2xx answer is `HUB_BAD_RESPONSE` when it is not a four-field snapshot (a missing, extra or unknown field, an unknown `kind`, an empty factory name or a non-ascending `sequence`) or when a record's `occurred_at` passes the Hub's offset shape but does not parse as a real RFC 3339 instant. Each `occurred_at` is checked twice on the shell side: the offset shape, then `chrono` `DateTime::parse_from_rfc3339` — `chrono` is a direct dependency of the desktop crate at the locked `0.4.45` with `default-features = false`. The Hub is the first boundary, the shell the second. The webview receives `{ factoryName, records }` and nothing else, and TypeScript performs no second shape check.
+**Desktop command.** `read_foreman_timeline` takes no argument from the webview. The Rust shell sends one loopback GET with the bearer `read_hub_token` cached; the bearer, the raw body and the row text of a refusal never cross IPC. The shell judges the answer the way `probe_result` judges `/env`: every non-2xx answer is `TIMELINE_UNAVAILABLE` with one fixed message, `foreman timeline unavailable: TIMELINE_UNAVAILABLE` — the refusal body is neither parsed nor interpolated — and a 2xx answer is `HUB_BAD_RESPONSE` when it is not a snapshot whose records carry the four required fields plus the optional `carrierOutcome` field (a missing required field, a genuinely extra or unknown field, an unknown `kind`, an empty factory name or a non-ascending `sequence`) or when a record's `occurred_at` passes the Hub's offset shape but does not parse as a real RFC 3339 instant. Each `occurred_at` is checked twice on the shell side: the offset shape, then `chrono` `DateTime::parse_from_rfc3339` — `chrono` is a direct dependency of the desktop crate at the locked `0.4.45` with `default-features = false`. The Hub is the first boundary, the shell the second. The webview receives `{ factoryName, records }` and nothing else, and TypeScript performs no second shape check. The shell validates `carrierOutcome` only as an optional field of the shape above; which row may carry it, and which summary form belongs to which kind, is the Hub projection's rule, not a second desktop check.
 
 **Refresh and state mapping.** The console refresh reads the timeline once, between the sign-in reconciliation and the environment probe: on the initial load, the refresh button and a refresh after `hub.disconnected`. There is no timeline event, bus type or subscription. A read that fails, is refused or is malformed is one failed read: with rows from a last successful read on screen it is `stale-read` and every row stays; otherwise it is `unavailable` and no row is shown. A failed refresh after a successful empty read is `unavailable`. While a read is pending the section is `aria-busy` and rows already on screen stay instead of a loading-only view. The heading reads `Foreman timeline` until a successful read names the factory. Each read takes the next number of a monotonically increasing read generation, and only the latest read may publish its pending or settled outcome: an older response never clears `aria-busy` and never overwrites newer records. Once a successful read has named the factory, every later view keeps that name — a failed empty read shows `unavailable` under the same heading — and the next successful read announces the rows the view did not have. The order is the same for every read outcome — timeline read, state publish, environment probe: an invalid timestamp is rejected at IPC and published as a normal failed read, never thrown during rendering.
 
@@ -259,7 +263,7 @@ A row whose `occurred_at` is not an ISO 8601 timestamp with an explicit offset i
 - Unmeasurable or over-bound Working Sets are refused before model admission.
 - Headless process exit seals the episode; final outcome requires protocol evidence and clean reclaim.
 - No cache field participates in routing, sealing, acceptance or escalation.
-- Timeline rows contain only `sequence`, `occurred_at`, `kind` and `summary`, appear in ascending `sequence` order and use the exact controlled copy in the presentation contract.
+- Timeline rows contain the four required fields `sequence`, `occurred_at`, `kind` and `summary` — plus the optional `carrierOutcome`, carried only by the one outcome row that records a closed carrier failure — appear in ascending `sequence` order and use the exact controlled copy in the presentation contract.
 - The timeline exposes the labelled section, ordered list, machine-readable timestamps, per-fragment language tags, polite status announcements and focus-stable updates defined above; replies remain full plain text and state meaning is not color-only.
 - Factory identity and display metadata survive a restart: the rehydrated registry answers with the same `id`, `name`, `charterPath` and `runState`, and that factory's Archive rows read back through the timeline route.
 - The read-only timeline survives window reload without changing Archive, Identity or episode state and exposes no credential, token or raw tool secret.

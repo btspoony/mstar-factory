@@ -2451,6 +2451,35 @@ describe("carrier readiness after claim", () => {
     },
   );
 
+  it("keeps a missing interpreter out of the carrier outcome", async () => {
+    const db = open(await newDir());
+    const { runner } = recorder(() =>
+      Promise.resolve({
+        ok: false as const,
+        code: "EXECUTABLE_MISSING",
+        message: "EXECUTABLE_MISSING: no dsh executable",
+        stdout: "",
+        stderr: "",
+        descendants: undefined,
+      }),
+    );
+    const recorded: string[] = [];
+    const episodes = createForemanEpisodeService({
+      db,
+      runner,
+      headlessArgs: HEADLESS_ARGS,
+      now: () => NOW,
+      carrierFor: () => carrier(recorded),
+    });
+
+    const result = await episodes.wake(input());
+
+    // A missing interpreter is a broken installation, not a readiness failure to alarm on.
+    expect(result).toEqual({ status: "unsuccessful", reason: "runner-failed" });
+    expect(recorded).toEqual([]);
+    expect(forWake(db, "cell-1").map((row) => row.text)).not.toContain(OUTCOME_CARRIER_UNAVAILABLE_NO_ALARM);
+  });
+
   it("keeps cancellation and a survivor out of the carrier outcome", async () => {
     for (const [code, descendants] of [
       ["CANCELLED", undefined],

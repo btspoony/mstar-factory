@@ -151,7 +151,6 @@ type Verdict =
 const PRE_PROVIDER_LAUNCH_FAILURES: Readonly<Partial<Record<RunnerCode, true>>> = {
   HOME_CHANGED: true,
   LAUNCH_FAILED: true,
-  EXECUTABLE_MISSING: true,
 };
 
 /** The last `final` event of a `--json` run; null when the stream never closed (phase0's rule). */
