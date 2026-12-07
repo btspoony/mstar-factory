@@ -1,6 +1,6 @@
 # ADR: Enforcing "the foreman never merges main" with three layers
 
-Status: proposed — layer 1 is confirmed on the pinned dsh version: both committed foreman snapshots hold the L3 tool rows absent or disabled and every `sdk-app` addition at its frozen disposition, asserted by `FOREMAN_RULES` and the sdk closure rules on each guard run, as is the evidence writable-root rule of layer 2; the controlled-tool carrier, the gate process, the `setWorkingDirectory` static check and the `escalate_to_human` model-visible answer to a merge request are not built (the operation exists but no model can reach it), and no production foreman turn has run; amended 2026-12-07 for Stage-2A Plan 32: the `escalate_to_human` operation now exists as a core plus an operator-only CLI that no model can reach, no shell, filesystem, terminal or subagent row was enabled, and the model-visible tool and its MCP carrier remain unbuilt in Plan 33, as do the external gate process, the `setWorkingDirectory` static check and the prompt-token/approval-chain measurements; no Stage-2A foreman turn has run
+Status: proposed — layer 1 is confirmed on the pinned dsh version: both committed foreman snapshots hold the L3 tool rows absent or disabled and every `sdk-app` addition at its frozen disposition, asserted by `FOREMAN_RULES` and the sdk closure rules on each guard run, as is the evidence writable-root rule of layer 2; the full controlled-tool carrier, the gate process, the `setWorkingDirectory` static check and a full `escalate_to_human` answer path are not built, and no production foreman turn has run; amended 2026-12-07 for Stage-2A Plan 32: the `escalate_to_human` operation now exists as a core plus an operator-only CLI that no model can reach, no shell, filesystem, terminal or subagent row was enabled, and the model-visible tool and its MCP carrier remained unbuilt at Plan 32 close, as did the external gate process, the `setWorkingDirectory` static check and the prompt-token/approval-chain measurements; amended 2026-12-07 for Stage-2A Plan 33: the exact-one model-visible `escalate_to_human` tool and its factory MCP stdio carrier are now implemented in both Foreman profiles, the CLI remains operator-only, and no shell, filesystem, terminal, subagent, workflow or other model-visible file-writer row was enabled, while the external gate process, the `setWorkingDirectory` static check, the prompt-token and approval-chain measurements, and any live Stage-2A foreman turn remain unbuilt or unverified
 Depends on: proposed/architecture/2026-12-01-foreman-tool-carrier.md
 Date: 2026-12-01
 
@@ -46,10 +46,19 @@ The assertion runs **once per profile**: `--dump-config` of `foreman-headless` a
 
 ## Stage-2A readiness amendment (2026-12-07)
 
-This restates the locked Stage-2A readiness contract for the tracked tree. It states future requirements only: the readiness receipt gate is not implemented or verified, and Plan 33 remains unbuilt.
+This restates the locked Stage-2A readiness contract for the tracked tree. Plan 33 Tasks 1–3 implement the receipt gate and both profile rows; live pinned dsh/provider execution and a fresh live snapshot dump were not performed, so runtime verification is not claimed.
 
 - The Stage-2A carrier must set SDK `sdk-jsonrpc-server.startupWaitMs` to `0`; that value must not be the readiness gate, and `mcp-manager` must stay disabled.
 - Readiness must be an attempt-scoped receipt the factory MCP server will write after `tools/list`, accepted only when factory id, attempt id, server name, protocol version and the exact tool set all match. Stale or mismatched receipts must be rejected.
 - Neither channel may admit a first turn before the receipt is accepted, and SDK `initialize` must have succeeded where applicable.
 - A server delayed strictly beyond the `startupTimeoutMs: 10000` startup budget must fail closed after claim — the durable attempt-claim step, after which a refused turn is observable: no SDK prompt, no headless stdin write, no provider request, and, only when alarm persistence is confirmed, one deduplicated `CARRIER_UNAVAILABLE` alarm. If persistence fails the outcome carries `alarm: null` with the fixed copy stating the alarm could not be durably recorded, and a refusal before claim creates no carrier alarm.
 - Source of the locked contract: the local, gitignored harness workspace file `.mstar/iterations/iter-8/specs/stage-2a-runtime-context-and-mcp-readiness.md`; it is not resolvable from the tracked tree. No implementation, receipt write, or runtime verification is claimed.
+
+## Stage-2A delivery amendment (2026-12-07)
+
+Plan 33 Tasks 1–3 deliver the exact-one carrier this decision's layer 3 names. Layer 1 and layer 2 keep their proven scope.
+
+- The model-visible surface is exactly `mcp__factory__escalate_to_human`; both profiles still close every shell, file-writer, terminal, subagent and workflow row, and disable `mcp-resources`.
+- The `escalate_to_human` operation provides the layer-3 answer for this slice. The CLI that calls the same core is operator/deterministic only and is not model-visible; no shell or filesystem row was enabled.
+- The external gate process that performs merge and push, the `setWorkingDirectory` static check, and the prompt-token and approval-chain measurements remain unbuilt or unverified.
+- No live pinned dsh/provider execution, fresh live snapshot dump, or Stage-2A foreman turn has run; evidence is the accepted Task 1 pinned spike plus Task 2/3 focused tests.
