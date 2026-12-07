@@ -39,7 +39,11 @@ export interface RunRequest {
   readonly factoryContext?: FactoryRuntimeContext;
   /** The attempt this launch must prove before its task input is written. */
   readonly carrier?: CarrierLaunch;
-  /** The readiness deadline; defaults to the carrier's own 15 s budget. */
+  /**
+   * The carrier readiness bound in milliseconds: a finite positive number, defaulting to the
+   * carrier's own 15 s budget. A non-positive or non-finite value is refused as `INVALID_REQUEST`
+   * before any spawn, because the deadline is measured from launch entry and cannot be zero.
+   */
   readonly readinessWaitMs?: number;
   /**
    * Test seam: runs immediately after the final receipt read and before the invalidation resample,
@@ -124,11 +128,17 @@ export function createRunner(target: RunnerTarget): DshRunner {
   return {
     run: async (request, cancel) => {
       const { home } = target;
-      // The one launch-relative admission bound is anchored here, before any home check, spawn, or
-      // collector work: setup time is spent from the same budget, and the handoff rechecks it.
-      const admissionDeadline = performance.now() + (request.readinessWaitMs ?? READINESS_WAIT_MS);
       // The operator's cancel outranks every launch refusal, including a changed home.
       if (isAborted(cancel)) return failure("CANCELLED", "the run was cancelled before it started", "", "", undefined);
+      // The readiness bound is launch-relative, so a non-positive wait could only expire before the
+      // first check: it is a caller error, refused before any spawn rather than a silent refusal.
+      const wait = request.readinessWaitMs;
+      if (wait !== undefined && (!Number.isFinite(wait) || wait <= 0)) {
+        return failure("INVALID_REQUEST", "readinessWaitMs must be a finite positive number", "", "", undefined);
+      }
+      // The one launch-relative admission bound is anchored here, before any home check, spawn, or
+      // collector work: setup time is spent from the same budget, and the handoff rechecks it.
+      const admissionDeadline = performance.now() + (wait ?? READINESS_WAIT_MS);
       try {
         home.verify();
       } catch (error) {
@@ -147,7 +157,6 @@ export function createRunner(target: RunnerTarget): DshRunner {
       }
       const invalid = invalidLimit(request);
       if (invalid !== undefined) return failure("INVALID_REQUEST", invalid, "", "", undefined);
-
       const stdoutLimit = request.stdoutLimitBytes ?? OUTPUT_LIMIT_BYTES;
       let child: TreeChild;
       try {

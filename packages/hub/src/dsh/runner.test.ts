@@ -505,6 +505,28 @@ process.stdin.on("end", () => {
     expect(JSON.parse(outcome.stdout)).toEqual({ input: "task input", violation: false });
   });
 
+  it("refuses a non-positive readiness bound before spawning", async () => {
+    // The bound is launch-relative: zero or negative can only expire before the first check, so it
+    // is a caller error rather than a proof that is refused after the child already exists.
+    const marker = join(base, "spawned-for-invalid-wait");
+    writeBin(`require("node:fs").writeFileSync(${JSON.stringify(marker)}, "1");`);
+
+    for (const readinessWaitMs of [0, -1, Number.NaN, Number.POSITIVE_INFINITY]) {
+      const outcome = await runner.run({
+        args: [],
+        deadlineMs: 10_000,
+        carrier: launch(),
+        factoryContext: factoryContext(),
+        readinessWaitMs,
+      });
+      expect(outcome.ok, String(readinessWaitMs)).toBe(false);
+      if (outcome.ok) return;
+      expect(outcome.code, String(readinessWaitMs)).toBe("INVALID_REQUEST");
+      expect(outcome.message).toContain("readinessWaitMs");
+    }
+    expect(existsSync(marker)).toBe(false);
+  });
+
   it("writes no stdin when the receipt never arrives and kills the tree", async () => {
     writeReadinessBin({ delayMs: -1 });
     const carrier = launch();
