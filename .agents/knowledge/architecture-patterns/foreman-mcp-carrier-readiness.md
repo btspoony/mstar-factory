@@ -38,7 +38,7 @@ The same boundary has a second lifetime: a resident SDK process can stay healthy
 1. **Separate server health, client registration, and closure.**
    - `mcp-ready.json` is written after `tools/list` and proves server health only.
    - `dsh-ready.json` is written by a lifecycle-only DSH plugin after `McpClientHost.mount()` resolves and the exact public tool definition is present in the client registry.
-   - `dsh-closed.json` is monotonic invalidation written on startup failure, connection loss, or disposal. It overrides both ready proofs.
+   - `dsh-closed.json` is monotonic invalidation written on startup failure, connection loss, or disposal of an opened generation; a generation disposed before readiness writes no closed receipt, so a reloading fiber cannot poison its replacement attempt. It overrides both ready proofs.
 
 2. **Keep the DSH plugin lifecycle-only.** The plugin executes no tool semantics. It dynamically imports the pinned MCP client from the managed runtime, uses the public host/status/pre-step APIs, and requests bounded exit on unexpected connection loss. Normal disposal closes the generation without requesting exit.
 
