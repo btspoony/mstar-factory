@@ -55,14 +55,13 @@
   "profileRows": {
     "form": "one static insert in each overlay plus a disabled base resource row; the inserted name is a literal relative plugin path, and --patch replaces a row's whole config",
     "rowName": "./factory-carrier-plugin.ts",
-    "rowNameConstraint": "the pinned Loader requires name to be a literal string and anchors a relative name against the patch file's directory; the Hub still validates the absolute MSTAR_FACTORY_DSH_PLUGIN_ENTRY before a claim",
+    "rowNameConstraint": "the pinned Loader requires name to be a literal string and anchors a relative name against the patch file's directory; the Hub resolves the plugin entry from that profile-row relative name and no plugin-entry environment variable exists",
     "plugin": "factory-owned lifecycle-only DSH supervision plugin; mounts one pinned McpClientHost instance, proves registration, writes client/closed receipts, and gates agent/pre-step; executes no tool semantics and registers no model-visible tool of its own",
     "trustedEnv": [
       "MSTAR_FACTORY_ID",
       "MSTAR_FACTORY_DIR",
       "MSTAR_FACTORY_READY_DIR",
       "MSTAR_FACTORY_MCP_ENTRY",
-      "MSTAR_FACTORY_DSH_PLUGIN_ENTRY",
       "MSTAR_FACTORY_DSH_MCP_CLIENT_ENTRY"
     ],
     "headless": {
@@ -453,9 +452,9 @@
         "packages/hub/src/dsh/runner.test.ts::writes no stdin when the deadline expires inside the final receipt read",
         "packages/hub/src/dsh/runner.test.ts::writes no stdin when a slow final closed-marker read crosses the deadline",
         "packages/hub/src/dsh/runner.test.ts::writes no stdin when the invalidation is published inside the final receipt read",
-        "packages/hub/src/dsh/sdk-runner.test.ts::gives the carrier path one 15 s launch-relative admission budget",
+        "packages/hub/src/dsh/sdk-runner.test.ts::gives the carrier path one 15 s budget from the attempt's launch anchor",
         "packages/hub/src/dsh/sdk-runner.test.ts::caps the carrier initialize by the admission budget",
-        "packages/hub/src/dsh/sdk-runner.test.ts::spends slow launch/setup out of the carrier admission budget"
+        "packages/hub/src/dsh/sdk-runner.test.ts::spends launch/setup before the driver starts out of the carrier admission budget"
       ],
       "acceptedEvidence": "C3 Approved and integrated at 54d8c83"
     },

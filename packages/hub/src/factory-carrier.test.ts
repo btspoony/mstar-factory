@@ -345,6 +345,9 @@ describe("awaitCarrierReceipt", () => {
         },
       });
       await vi.advanceTimersByTimeAsync(1_000);
+      expect(performance.now()).toBeGreaterThanOrEqual(1_000);
+      // The seam publishes the late landing inside the first read at the bound, so no poll can
+      // observe it while `seenAt < deadline`; the case stays deterministic under load.
       await expect(waiting).resolves.toEqual({ ok: false, reason: "expired" });
       // The bound read happened, and both receipts and their landing proofs were actually read.
       expect(landedAtBound).toBe(true);

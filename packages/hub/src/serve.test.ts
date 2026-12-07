@@ -2113,7 +2113,14 @@ describe("hub episode wiring", () => {
       const hub = await startListener(
         { dir: state },
         0,
-        trackingSeams({ runtime: handedOver, createSignin: () => stubSignin(), profiles }),
+        trackingSeams({
+          runtime: handedOver,
+          createSignin: () => stubSignin(),
+          profiles,
+          // Without a resolvable client entry readiness fails first and the overlay guard would
+          // never be reached; the rejection below must be the overlay, not readiness.
+          mcpClientEntry: fakeMcpClientEntry(handedOver),
+        }),
       );
       try {
         const factory = factoryId("factory-1");
@@ -2146,6 +2153,34 @@ describe("hub episode wiring", () => {
       }
     }
   });
+
+  it("admits a claim under the same seams when the overlay is valid", async () => {
+    // Positive control for the rejection cases above: identical seams, valid profiles. If readiness
+    // were the refusing stage, this would refuse too; a claim proves the overlay guard is the
+    // discriminator there and that the valid composition still admits.
+    const handedOver = await managedRuntime();
+    const state = stateDir();
+    const hub = await startListener(
+      { dir: state },
+      0,
+      trackingSeams({
+        runtime: handedOver,
+        createSignin: () => stubSignin(),
+        mcpClientEntry: fakeMcpClientEntry(handedOver),
+      }),
+    );
+    try {
+      const factory = factoryId("factory-1");
+      const turn = await hub.episodes!.turn!({ factoryId: factory, turnId: "turn-1", text: "hello" });
+      expect(turn.status).toBe("admitted");
+      const claims = hub.db.connection
+        .prepare("SELECT COUNT(*) AS count FROM foreman_turn_claims WHERE factory_id = ?")
+        .get(factory) as unknown as { readonly count: number };
+      expect(claims.count).toBe(1);
+    } finally {
+      await stop(hub.server, hub.db);
+    }
+  }, 30_000);
 
   it("passes the episode service to the server when a runtime is handed over", async () => {
     const handedOver = await managedRuntime();
