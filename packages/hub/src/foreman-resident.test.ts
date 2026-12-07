@@ -112,6 +112,18 @@ function fakeSession(
   return session as FakeSession;
 }
 
+/** A session whose carrier health the test drives, for the carrier-loss cases. */
+function carrierSession(
+  healthy: () => boolean,
+  attemptId = "resident:1:1",
+): FakeSession & { readonly carrier: { readonly attemptId: string; ready: () => boolean } } {
+  const session = fakeSession() as FakeSession & {
+    carrier: { attemptId: string; ready: () => boolean };
+  };
+  session.carrier = { attemptId, ready: healthy };
+  return session;
+}
+
 interface Opener {
   readonly calls: AbortSignal[];
   readonly open: (signal: AbortSignal, onLaunched: (pgid: number) => void) => Promise<SdkOpenOutcome>;
@@ -1408,6 +1420,86 @@ describe("carrier readiness", () => {
     expect(rig.episode.isOpen()).toBe(false);
   });
 
+  it("refuses the next turn before the claim when the carrier died between turns", async () => {
+    const db = open(await newDir());
+    const recorded: string[] = [];
+    let healthy = true;
+    const session = carrierSession(() => healthy, "resident:1:1");
+    const rig = resident(db, { carrier: fakeCarrier(recorded), session });
+
+    const first = await rig.episode.submit({ turnId: "turn-1", text: "hello" });
+    await idle(rig.episode);
+    expect(first).toMatchObject({ status: "admitted", humanSequence: 1 });
+    expect(session.prompts).toHaveLength(1);
+
+    // The connection is lost between turns: only the receipt pair knows, so the cached resident must check.
+    healthy = false;
+    recorded.length = 0;
+    const second = await rig.episode.submit({ turnId: "turn-2", text: "again" });
+    await idle(rig.episode);
+
+    expect(second).toEqual({ status: "refused", reason: "carrier-unavailable" });
+    // One deduplicated alarm for the failed generation, and no second prompt.
+    expect(recorded).toEqual(["resident:1:1"]);
+    expect(session.prompts).toHaveLength(1);
+    expect(rig.episode.isOpen()).toBe(false);
+    const claims = db.connection
+      .prepare("SELECT COUNT(*) AS count FROM foreman_turn_claims WHERE factory_id = ?")
+      .get(FACTORY) as unknown as { readonly count: number };
+    expect(claims.count).toBe(1);
+    // The pre-provider no-request copy is not emitted for a post-provider episode.
+    expect(rows(db, "outcome").map((row) => row.text)).not.toContain(OUTCOME_CARRIER_UNAVAILABLE_NO_ALARM);
+  });
+
+  it("refuses a dead generation before a growth rotation spends a replacement claim", async () => {
+    const db = open(await newDir());
+    const recorded: string[] = [];
+    let healthy = true;
+    const session = carrierSession(() => healthy, "resident:1:1");
+    const rig = resident(db, { carrier: fakeCarrier(recorded), session });
+
+    await rig.episode.submit({ turnId: "turn-1", text: "hello" });
+    await idle(rig.episode);
+    // A huge second turn would rotate on the growth bound; the dead carrier refuses first.
+    healthy = false;
+    recorded.length = 0;
+    const result = await rig.episode.submit({ turnId: "turn-2", text: "b".repeat(300 * 1024) });
+    await idle(rig.episode);
+
+    expect(result).toEqual({ status: "refused", reason: "carrier-unavailable" });
+    expect(recorded).toEqual(["resident:1:1"]);
+    expect(session.prompts).toHaveLength(1);
+    expect(rig.openCalls).toHaveLength(1);
+    expect(rig.episode.isOpen()).toBe(false);
+    const claims = db.connection
+      .prepare("SELECT COUNT(*) AS count FROM foreman_turn_claims WHERE factory_id = ?")
+      .get(FACTORY) as unknown as { readonly count: number };
+    expect(claims.count).toBe(1);
+  });
+
+  it("refuses a dead generation instead of idle-sealing and reopening it", async () => {
+    let clock = CLOCK;
+    const db = open(await newDir());
+    const recorded: string[] = [];
+    let healthy = true;
+    const session = carrierSession(() => healthy, "resident:1:1");
+    const rig = resident(db, { carrier: fakeCarrier(recorded), session, now: () => clock });
+
+    await rig.episode.submit({ turnId: "turn-1", text: "hello" });
+    await idle(rig.episode);
+    // Past the idle bound the seal rule would rotate; the dead carrier must refuse before it.
+    healthy = false;
+    recorded.length = 0;
+    clock = CLOCK + 900_000;
+    const result = await rig.episode.submit({ turnId: "turn-2", text: "again" });
+    await idle(rig.episode);
+
+    expect(result).toEqual({ status: "refused", reason: "carrier-unavailable" });
+    expect(recorded).toEqual(["resident:1:1"]);
+    expect(rig.episode.isOpen()).toBe(false);
+    expect(episodeTransitions(db)).toEqual(["opened", "sealed", "reclaimed"]);
+  });
+
   it("recovers an orphaned episode with an unanswered turn as an aborted outcome", async () => {
     const db = open(await newDir());
     // A previous Hub left this episode open with one unanswered human row and no outcome.
@@ -1423,13 +1515,107 @@ describe("carrier readiness", () => {
 
     settleOrphanedEpisodes(db, FACTORY, createChildLease());
 
-    const texts = rows(db, "outcome").map((row) => row.text);
-    expect(texts).toContain(OUTCOME_TURN_ABORTED);
+    expect(rows(db, "outcome").map((row) => row.text)).toContain(OUTCOME_TURN_ABORTED);
     expect(episodeTransitions(db)).toEqual(["opened", "sealed", "reclaimed"]);
     // A replay of recovery writes nothing new: the settlement marker is the attempt-0 outcome.
     const before = rows(db).length;
     settleOrphanedEpisodes(db, FACTORY, createChildLease());
     expect(rows(db)).toHaveLength(before);
+  });
+
+  it("records the loss and reclaims instead of idle-sealing when the carrier died", async () => {
+    const db = open(await newDir());
+    const recorded: string[] = [];
+    let healthy = true;
+    const session = carrierSession(() => healthy, "resident:1:1");
+    let episode!: ResidentEpisode;
+    vi.useFakeTimers();
+    try {
+      episode = resident(db, { carrier: fakeCarrier(recorded), session }).episode;
+      await episode.submit({ turnId: "turn-1", text: "hello" });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(episode.state().inFlight).toBe(false);
+
+      // The connection dies with no submit in flight: the real idle callback must not discard it.
+      healthy = false;
+      await vi.advanceTimersByTimeAsync(EPISODE_BOUNDS.idleBoundMs);
+
+      expect(recorded).toEqual(["resident:1:1"]);
+      expect(session.closeCalls).toBe(1);
+      expect(episode.isOpen()).toBe(false);
+      expect(episodeTransitions(db)).toEqual(["opened", "sealed", "reclaimed"]);
+      // A dead carrier is a recorded failure, never an idle rotation.
+      expect(rows(db, "outcome").map((row) => row.text)).toEqual([OUTCOME_ROTATED["turn-failed"]]);
+      expect(rows(db, "outcome").map((row) => row.text)).not.toContain(OUTCOME_ROTATED["idle-bound"]);
+    } finally {
+      vi.useRealTimers();
+    }
+    // A replay of recovery writes nothing new: the settlement marker is the attempt-0 outcome.
+    const before = rows(db).length;
+    settleOrphanedEpisodes(db, FACTORY, createChildLease());
+    expect(rows(db)).toHaveLength(before);
+  });
+
+  it("stops watching the carrier when the turn succeeds", async () => {
+    const db = open(await newDir());
+    const session = carrierSession(() => true);
+    const rig = resident(db, { carrier: fakeCarrier([]), session });
+    vi.useFakeTimers();
+    try {
+      const outcome = await rig.episode.submit({ turnId: "turn-1", text: "hello" });
+      expect(outcome).toMatchObject({ status: "admitted" });
+      expect(session.prompts).toHaveLength(1);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(rig.episode.state().inFlight).toBe(false);
+      // A cleared watch never fires: advancing past its interval leaves the healthy turn alone.
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(session.killCalls).toBe(0);
+      expect(session.prompts).toHaveLength(1);
+      expect(rig.episode.isOpen()).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("aborts the turn when the carrier is lost in flight, and never replays it", async () => {
+    const db = open(await newDir());
+    let healthy = true;
+    // The turn stays open until its own abort settles the promise, as a stalled provider would.
+    let settle!: (outcome: PromptOutcome) => void;
+    const pending = new Promise<PromptOutcome>((resolve) => {
+      settle = resolve;
+    });
+    const session = carrierSession(() => healthy);
+    session.prompt = (text: string) => {
+      session.prompts.push(text);
+      return pending;
+    };
+    const rig = resident(db, { carrier: fakeCarrier([]), session });
+    vi.useFakeTimers();
+    try {
+      const outcome = await rig.episode.submit({ turnId: "turn-1", text: "hello" });
+      expect(outcome).toMatchObject({ status: "admitted" });
+      expect(session.prompts).toHaveLength(1);
+
+      // The connection dies while the turn is genuinely in flight.
+      healthy = false;
+      await vi.advanceTimersByTimeAsync(300);
+
+      expect(session.killCalls).toBe(1);
+      settle({ ok: false, code: "CANCELLED", partial: null });
+      await vi.advanceTimersByTimeAsync(0);
+      await idle(rig.episode);
+      expect(rig.episode.isOpen()).toBe(false);
+      // One prompt wrote one provider request; the loss never replays it.
+      expect(session.prompts).toHaveLength(1);
+      expect(rows(db, "outcome").map((row) => row.text)).toContain(OUTCOME_TURN_ABORTED);
+      const claims = db.connection
+        .prepare("SELECT COUNT(*) AS count FROM foreman_turn_claims WHERE factory_id = ?")
+        .get(FACTORY) as unknown as { readonly count: number };
+      expect(claims.count).toBe(1);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("records the alarm without opening when the attempt directory fails", async () => {

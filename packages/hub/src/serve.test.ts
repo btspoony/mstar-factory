@@ -14,7 +14,7 @@ import {
 } from "node:fs";
 import { createServer, type Server } from "node:net";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
@@ -1675,6 +1675,8 @@ describe("hub episode wiring", () => {
     const handedOver = await managedRuntime();
     const state = stateDir();
     const entry = fakeMcpClientEntry(handedOver);
+    // `entry` is `<package>/lib/index.js`; `dirname(entry)` is the `lib` directory.
+    expect(entry.endsWith(join("lib", "index.js"))).toBe(true);
     // No `mcpClientEntry` seam: the production resolver is the code under test.
     const hub = await startListener(
       { dir: state },
@@ -1683,24 +1685,21 @@ describe("hub episode wiring", () => {
     );
     try {
       const factory = factoryId("factory-1");
-      // Replace the package with a readable symlink out of the home: `createRequire` resolves it,
-      // `realpathSync` lands outside, and the containment recheck refuses before the claim.
-      // The link target is `.../outside-client`; its `lib/index.js` is the exact file the linked
-      // package exposes, and it stays readable, so the refusal is containment.
+      // The prerequisite holds before the change: the production resolver admits the in-home entry.
+      const home = realpathSync(handedOver.dshHome.path);
+      expect(realpathSync(entry).startsWith(`${home}${sep}`)).toBe(true);
+
+      // Replace `lib` with a link to an out-of-home directory that exposes that same file name.
       const outside = join(stateDir(), "outside-client");
-      mkdirSync(join(outside, "lib"), { recursive: true });
-      writeFileSync(join(outside, "lib", "index.js"), "export class McpClientHost {}\n");
-      writeFileSync(
-        join(outside, "package.json"),
-        JSON.stringify({ name: "@deepseek-ai/dsh-mcp-client", main: "lib/index.js" }),
-      );
-      // The production prerequisite holds before the change: the in-home package resolves.
-      expect(existsSync(entry)).toBe(true);
-      const pkg = dirname(entry);
-      rmSync(pkg, { recursive: true, force: true });
-      symlinkSync(outside, pkg, "dir");
-      // The link itself reads, through the exact file the linked `lib` exposes.
-      expect(readFileSync(join(pkg, "lib", "index.js"), "utf8")).toContain("McpClientHost");
+      mkdirSync(outside, { recursive: true });
+      writeFileSync(join(outside, "index.js"), "export class McpClientHost {}\n");
+      const lib = dirname(entry);
+      rmSync(lib, { recursive: true, force: true });
+      symlinkSync(outside, lib, "dir");
+      // The real entry is now the outside file, still readable through the link.
+      const linked = join(lib, "index.js");
+      expect(readFileSync(linked, "utf8")).toContain("McpClientHost");
+      expect(realpathSync(linked).startsWith(`${home}${sep}`)).toBe(false);
 
       const turn = await hub.episodes!.turn!({ factoryId: factory, turnId: "turn-1", text: "hello" });
       expect(turn).toEqual({ status: "refused", reason: "carrier-unavailable" });

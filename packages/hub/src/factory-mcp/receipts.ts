@@ -165,6 +165,13 @@ export function readClosedReceipt(readyDir: string): unknown {
   return readJson(closedReceiptPath(readyDir));
 }
 
+/** The raw closed receipt with an in-read seam: `during` runs after the read, before evaluation. */
+export function readClosedReceiptFile(readyDir: string, during?: () => void): unknown {
+  const raw = readJson(closedReceiptPath(readyDir));
+  during?.();
+  return raw;
+}
+
 /**
  * The exact-match gate: the field set, `readyAt`, and every identity field must match the attempt,
  * and the raw tool list must be exactly the expected one in order.

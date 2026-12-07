@@ -8,7 +8,7 @@ import {
   acceptCarrierReady,
   acceptClosedReceipt,
   admissionExpired,
-  readClosedReceipt,
+  readClosedReceiptFile,
   READINESS_WAIT_MS,
 } from "../factory-mcp/readiness.ts";
 import { carrierEnv, guardedEnv } from "./guard.ts";
@@ -46,7 +46,10 @@ export interface RunRequest {
    * so a test can force a deadline crossing or a closed publication inside that read.
    */
   readonly admissionProbe?: () => void;
-  /** Test seam: runs inside the closed-marker read, before that value is evaluated. */
+  /**
+   * Test seam: runs after the closed-marker file is read and before its value is evaluated, so a
+   * test can make the read itself the slow step and observe the post-read resample.
+   */
   readonly closedReadProbe?: () => void;
 }
 
@@ -214,9 +217,9 @@ export function createRunner(target: RunnerTarget): DshRunner {
           // after, so a deadline crossing or a closed marker published inside this read refuses.
           const accepted = acceptCarrierReady(carrier.readyDir, carrier.expected).ok;
           request.admissionProbe?.();
-          // The closed-marker read itself is probed too: a test can make that read the slow step.
-          const closedRaw = readClosedReceipt(carrier.readyDir);
-          request.closedReadProbe?.();
+          // The probe sits inside the read: the raw file is read, the probe runs, then the value is
+          // evaluated, so a slow probe is exactly a slow closed-marker read.
+          const closedRaw = readClosedReceiptFile(carrier.readyDir, request.closedReadProbe);
           const closed = acceptClosedReceipt(closedRaw, carrier.expected).ok;
           // The deadline is resampled once more after the closed-marker read itself: reading that
           // file costs time, and the bound must hold after it too.

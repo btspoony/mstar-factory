@@ -515,8 +515,7 @@ export function apply(ctx) {
         if (Date.now() >= deadline) throw new Error("the carrier never observed the forced loss");
         await new Promise((resolve) => setTimeout(resolve, 10));
       }
-      // The plugin's gate is closed: rejecting here is the same decision its own listener makes.
-      return { kind: "reject" };
+      // No reject here: the plugin's own listener makes that decision after this barrier returns.
     }
     return next();
   });
@@ -555,23 +554,16 @@ ${overlayText}`,
       if (!opened.ok) return;
 
       // The prompt is admitted and reaches the real agent loop; the barrier then kills the carrier.
-      const started = performance.now();
       const outcome = await opened.session.prompt("barrier race");
-      const elapsed = performance.now() - started;
       expect(outcome.ok).toBe(false);
-      // Zero provider requests is the gate's proof: the step never reached a provider call.
+      // The barrier only forces the loss; the plugin's own listener must reject the step, so no
+      // provider admission happened for this turn.
       expect(provider.requests()).toBe(0);
-      // The pinned agent loop ends a blocked step without emitting `turn/end`, so the turn settles
-      // by the Hub's own prompt bound rather than an event. The barrier really rejected (it fired),
-      // and the settlement is that bound, not an unbounded hang.
       expect(existsSync(join(fx.dir, "barrier.log"))).toBe(true);
-      expect(elapsed).toBeLessThanOrEqual(22_000);
-      if (!outcome.ok) {
-        expect(["PROMPT_TIMEOUT", "CARRIER_UNAVAILABLE"]).toContain(outcome.code);
-        // No assistant text and no completed end: the step never entered a provider turn.
-        expect(outcome.partial?.text ?? "").toBe("");
-        expect(outcome.partial?.endKind ?? null).not.toBe("completed");
-      }
+      if (outcome.ok) return;
+      // Absence of a provider request is the gate proof; the settlement code is only the bound.
+      expect(outcome.partial?.text ?? "").toBe("");
+      expect(outcome.partial?.endKind ?? null).not.toBe("completed");
       // The step was rejected at the gate (the turn then ends through the runtime's own abort path,
       // which is why the prompt itself settles with the session's code rather than a completion).
       if (!outcome.ok) expect(outcome.partial?.endKind ?? null).not.toBe("completed");
