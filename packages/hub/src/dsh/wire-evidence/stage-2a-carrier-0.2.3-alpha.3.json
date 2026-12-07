@@ -145,7 +145,7 @@
     }
   },
   "readiness": {
-    "receiptPath": "<factoryDir>/runtime/<sha256(attemptId)>/mcp-ready.json",
+    "receiptPath": "<readyDir>/mcp-ready.json",
     "attemptFile": "<readyDir>/attempt.json",
     "receiptFields": ["factoryId", "attemptId", "serverName", "protocolVersion", "tools", "readyAt"],
     "receiptBeforeToolsList": false,
@@ -425,7 +425,7 @@
     "A real Hub shutdown ordering was not exercised; the probe is a process-group kill stand-in.",
     "Failure after a provider request was not exercised; the carrier-unavailable copy is scoped to the pre-provider gate.",
     "The future-roster cost is a synthetic descriptor set, not a prompt-token measurement.",
-    "Task and plan QC plus PM Acceptance have not run; nothing here is acceptance evidence.",
+    "Plan 33 plan QC and PM Acceptance have not run; the task-level reviews cited above are not plan acceptance.",
     "No live provider, account, device, cloud, production-scale, or full stage-2 behavior is claimed."
   ]
 }
