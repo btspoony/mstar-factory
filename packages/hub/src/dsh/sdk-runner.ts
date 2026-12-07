@@ -7,7 +7,7 @@ import { createInterface } from "node:readline";
 import { PassThrough } from "node:stream";
 import type { FactoryRuntimeContext } from "@mstar-factory/node";
 import { awaitReadyReceipt, type CarrierLaunch } from "../factory-carrier.ts";
-import { READINESS_WAIT_MS } from "../factory-mcp/readiness.ts";
+import { READINESS_WAIT_MS, monotonicNs, readAttemptAnchorNs } from "../factory-mcp/readiness.ts";
 import { guardedEnv } from "./guard.ts";
 import type { ManagedHome } from "./managed-home.ts";
 import {
@@ -114,17 +114,25 @@ export interface SdkOpenOptions {
 const SESSION_ID = "resident";
 
 /**
- * The one launch-relative factory admission window, anchored before any spawn or process-record
- * work so setup time is spent from the same budget. `initialize` and the readiness receipt share it,
- * so a miss cannot stack two separate timers; a non-carrier launch keeps the general timeouts.
+ * The one launch-relative factory admission window, anchored at the attempt's launch instant so the
+ * stop and the landing proof are measured from the same point. `initialize` and the readiness receipt
+ * share it, so a miss cannot stack two separate timers; a non-carrier launch keeps the general
+ * timeouts.
  */
 export function admissionWindow(
-  startedAt: number,
+  now: number,
+  anchorNs: bigint | null,
   carrier: boolean,
   options: { readonly admissionTimeoutMs?: number },
 ): { readonly deadline: number } | null {
   if (!carrier) return null;
-  return { deadline: startedAt + (options.admissionTimeoutMs ?? READINESS_WAIT_MS) };
+  const budgetMs = options.admissionTimeoutMs ?? READINESS_WAIT_MS;
+  // `now` is a `performance.now()` instant and `anchorNs` a `process.hrtime.bigint()` one; both are
+  // monotonic readings of the same host clock, so one subtraction converts the anchor into `now`'s
+  // units. A missing anchor cannot prove either side of the budget, so setup is spent from zero and
+  // the deadline is the latest admissible one; the landing proof then has no anchor and fails closed.
+  const elapsedMs = anchorNs === null ? 0 : Number(monotonicNs() - anchorNs) / 1_000_000;
+  return { deadline: now - elapsedMs + budgetMs };
 }
 
 /**
@@ -521,9 +529,14 @@ export async function openSdkSession(target: SdkRunnerTarget, options: SdkOpenOp
   const { home } = target;
   // The operator's cancel outranks every launch refusal, including a changed home.
   if (isAborted(options.signal)) return { ok: false, code: "CANCELLED", reclaim: NO_PROCESS };
-  // The one factory admission window starts here, before the home checks, spawn, and process
-  // record, so all setup time is spent from the same budget.
-  const admission = admissionWindow(performance.now(), target.carrier !== undefined, options);
+  // The one factory admission window is measured from the attempt's launch anchor, the same instant
+  // the landing proof is judged against, so the setup gap cannot widen admission.
+  const admission = admissionWindow(
+    performance.now(),
+    target.carrier === undefined ? null : readAttemptAnchorNs(target.carrier.readyDir),
+    target.carrier !== undefined,
+    options,
+  );
   try {
     home.verify();
   } catch {
@@ -567,11 +580,10 @@ export async function openSdkSession(target: SdkRunnerTarget, options: SdkOpenOp
   const answer = await initialize.answered;
   wire.disarm(initTimer);
   if (answer.kind !== "result") {
+    // The initialize outcome keeps its own code: `INIT_TIMEOUT` and `BAD_FRAME` name a session that
+    // failed to start, which is not the carrier-readiness failure the receipt gate reports.
     // An error response is not a recorded frame shape: the session fails and its tree is reclaimed.
     if (answer.kind === "error") wire.fail("BAD_FRAME");
-    // The initialize outcome keeps its own code: `INIT_TIMEOUT` and `BAD_FRAME` name a session that
-    // failed to start, not the receipt gate's readiness failure. The caller maps a carrier launch
-    // that never reached the gate to the shared carrier outcome.
     const code = answer.kind === "error" ? "BAD_FRAME" : answer.code;
     const treeState = await wire.reclaim();
     return { ok: false, code, reclaim: { pgid: child.pid, treeState } };
@@ -579,22 +591,16 @@ export async function openSdkSession(target: SdkRunnerTarget, options: SdkOpenOp
 
   // `initialize` succeeding names the server, not its tool roster: the exact attempt receipt is the
   // second half of the readiness proof, and no promptable session exists before both. The wait gets
-  // only what remains of the one launch-relative factory admission budget.
+  // only what remains of the one launch-relative factory admission budget, and it always reads the
+  // receipt: an observation at or past the stop is still admitted on an in-budget landing proof.
   if (target.carrier !== undefined && admission !== null) {
-    const remaining = admission.deadline - performance.now();
-    // The wait's stop is what remains of the shared window, but the landing proof is measured
-    // against the whole factory budget from the attempt's launch anchor: `initialize` already
-    // spent part of it, and a receipt in time for the anchor is still in time.
-    const verdict =
-      remaining <= 0
-        ? ({ ok: false, reason: "expired" } as const)
-        : await awaitReadyReceipt({
-            readyDir: target.carrier.readyDir,
-            expected: target.carrier.expected,
-            ...readinessWait(admission, options),
-            ...(options.signal === undefined ? {} : { signal: options.signal }),
-            stop: () => wire.failure !== null,
-          });
+    const verdict = await awaitReadyReceipt({
+      readyDir: target.carrier.readyDir,
+      expected: target.carrier.expected,
+      ...readinessWait(admission, options),
+      ...(options.signal === undefined ? {} : { signal: options.signal }),
+      stop: () => wire.failure !== null,
+    });
     if (!verdict.ok) {
       const treeState = await wire.reclaim();
       const code =

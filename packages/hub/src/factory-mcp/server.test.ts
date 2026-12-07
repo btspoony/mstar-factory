@@ -33,6 +33,8 @@ import {
   MCP_PROTOCOL_VERSION,
   MCP_SERVER_NAME,
   MCP_TOOL_NAME,
+  readReadyReceipt,
+  readyLandingPath,
   readyReceiptPath,
 } from "./readiness.js";
 import { activateFactoryMcpServer } from "./server.js";
@@ -478,6 +480,21 @@ describe("factory MCP stdio server", () => {
 
     expect(await first.close()).toBe(0);
     expect(await second.close()).toBe(0);
+  });
+
+  it("logs the published receipt when only its landing proof could not be written", async () => {
+    const factory = newFactory();
+    const readyDir = createAttemptReadyDir(factory.factoryDir, "unproven:1");
+    // A directory at the proof's path makes the link fail after the receipt is already published.
+    mkdirSync(readyLandingPath(readyDir));
+    const server = startServer(readyDir, factory);
+    await server.initialize();
+
+    expect(await server.listTools()).toHaveLength(1);
+    expect(readReadyReceipt(readyDir)).not.toBeNull();
+    expect(server.stderr()).toContain("the readiness receipt was written");
+    expect(server.stderr()).not.toContain("the readiness receipt was not written");
+    expect(await server.close()).toBe(0);
   });
 
   it("never overwrites another attempt's receipt and exits on stdio EOF", async () => {

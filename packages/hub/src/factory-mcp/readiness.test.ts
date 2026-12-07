@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import {
   existsSync,
+  mkdirSync,
   mkdtempSync,
   readFileSync,
   realpathSync,
@@ -26,6 +27,7 @@ import {
   readyReceiptPath,
   writeReadyReceipt,
   type ReceiptExpectation,
+  type ReceiptWrite,
 } from "./readiness.js";
 
 const dirs: string[] = [];
@@ -42,7 +44,7 @@ function factory(): { readonly factoryId: string; readonly factoryDir: string } 
   return resolved.value;
 }
 
-function writeReceipt(readyDir: string): "written" | "kept" | "refused" {
+function writeReceipt(readyDir: string): ReceiptWrite {
   return writeReadyReceipt({
     readyDir,
     factoryId: "factory-1",
@@ -177,6 +179,32 @@ describe("writeReadyReceipt", () => {
     expect(readLandingNs(readyDir, EXPECTED)).toBeNull();
 
     writeFileSync(readyLandingPath(readyDir), "{not json");
+    expect(readLandingNs(readyDir, EXPECTED)).toBeNull();
+  });
+
+  it("reports a published receipt whose landing proof failed as unproven, never as unwritten", () => {
+    const { factoryDir } = factory();
+    const readyDir = createAttemptReadyDir(factoryDir, "episode-1:1");
+    // A directory at the proof's path makes its link fail after the receipt is already published.
+    mkdirSync(readyLandingPath(readyDir));
+
+    expect(writeReceipt(readyDir)).toBe("unproven");
+    expect(acceptReadyReceipt(readReadyReceipt(readyDir), EXPECTED)).toEqual({ ok: true });
+    expect(readLandingNs(readyDir, EXPECTED)).toBeNull();
+
+    // The same attempt again keeps the receipt and still reports only the missing proof.
+    expect(writeReceipt(readyDir)).toBe("unproven");
+  });
+
+  it("reports unproven when the landing proof's staging file cannot be written", () => {
+    const { factoryDir } = factory();
+    const readyDir = createAttemptReadyDir(factoryDir, "episode-1:1");
+    // A directory where the staging file goes makes `writeFileSync` fail (EISDIR/ENOTDIR/EACCES)
+    // after the receipt is published, exactly like a full or read-only filesystem.
+    mkdirSync(`${readyLandingPath(readyDir)}.${process.pid}.tmp`, { recursive: true });
+
+    expect(writeReceipt(readyDir)).toBe("unproven");
+    expect(acceptReadyReceipt(readReadyReceipt(readyDir), EXPECTED)).toEqual({ ok: true });
     expect(readLandingNs(readyDir, EXPECTED)).toBeNull();
   });
 

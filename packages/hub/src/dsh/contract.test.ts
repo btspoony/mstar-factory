@@ -731,6 +731,49 @@ describe("launch composition", () => {
     ).toEqual([]);
   });
 
+  it("accepts an insert into a base row a normal patch turned into a group", () => {
+    // `settings` is a base row the normative overlay never declares, so a live patch converts it in
+    // place; that patch must register it, or the insert below is refused for a target dsh resolves.
+    const rows = [
+      ...normative("headless"),
+      { row: { id: "settings", group: true, config: [] }, insert: null },
+      { row: { id: "converted-child", disabled: true }, insert: { targetId: "settings" } },
+    ];
+    expect(
+      names(checkLaunchComposition(COMMITTED.headless, committedTree("headless"), normative("headless"), rows)),
+    ).toEqual([]);
+  });
+
+  it("refuses an insert into a row a later normal patch stops being a group", () => {
+    // Sequential application: the insert is judged against the declarations before it only, so a
+    // patch that demotes the row afterwards cannot make an earlier insert resolve.
+    const rows = [
+      ...normative("headless"),
+      { row: { id: "demoted-group", group: true, config: [] }, insert: { targetId: null } },
+      { row: { id: "demoted-group", group: false }, insert: null },
+      { row: { id: "after-demotion", disabled: true }, insert: { targetId: "demoted-group" } },
+    ];
+    const violations = names(
+      checkLaunchComposition(COMMITTED.headless, committedTree("headless"), normative("headless"), rows),
+    );
+    // The row is declared twice, and the insert after the demotion is unresolvable.
+    expect(violations).toContain("overlay-well-formed:demoted-group");
+    expect(violations).toContain("overlay-well-formed:after-demotion");
+  });
+
+  it("refuses an insert into a patched row whose row list is no longer an array", () => {
+    // `config` replaced by a non-array is not a group with a row list, whatever the flag says.
+    const rows = [
+      ...normative("headless"),
+      { row: { id: "settings", group: true, config: [] }, insert: null },
+      { row: { id: "settings", config: { rows: [] } }, insert: null },
+      { row: { id: "after-config", disabled: true }, insert: { targetId: "settings" } },
+    ];
+    expect(
+      names(checkLaunchComposition(COMMITTED.headless, committedTree("headless"), normative("headless"), rows)),
+    ).toContain("overlay-well-formed:after-config");
+  });
+
   it("fails an empty live patch on both profiles", () => {
     for (const profile of ["headless", "sdk"] as const) {
       const violations = checkLaunchComposition(

@@ -534,6 +534,9 @@ function liveProblems(base: NormalizedTree, rows: readonly OverlayRow[]): RuleVi
   const baseRows = rawRows(base);
   const known = new Set(baseRows.map((row) => row["id"] as string));
   const groups = new Set(baseRows.filter(isGroupRow).map((row) => row["id"] as string));
+  // The row each declaration leaves behind: a patch merges onto the base row or onto the earlier
+  // declaration of the same id, so a later insert sees the shape dsh would apply.
+  const shapes = new Map(baseRows.map((row) => [row["id"] as string, row]));
   const seen = new Set<string>();
   for (const entry of rows) {
     const id = entry.row["id"] as string;
@@ -553,6 +556,12 @@ function liveProblems(base: NormalizedTree, rows: readonly OverlayRow[]): RuleVi
           message: `the launch overlay patches row ${id}, which the pinned base does not carry`,
         });
       }
+      const merged = { ...shapes.get(id), ...entry.row };
+      shapes.set(id, merged);
+      // The patch decides the row's shape for later inserts: it can start being a group, stop being
+      // one, or lose its row list, and the sequential check must follow all three.
+      if (isGroupRow(merged)) groups.add(id);
+      else groups.delete(id);
       continue;
     }
     if (entry.insert.targetId !== null && !groups.has(entry.insert.targetId)) {
@@ -563,6 +572,7 @@ function liveProblems(base: NormalizedTree, rows: readonly OverlayRow[]): RuleVi
       });
     }
     known.add(id);
+    shapes.set(id, entry.row);
     if (isGroupRow(entry.row)) groups.add(id);
   }
   return problems;

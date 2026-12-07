@@ -1474,4 +1474,26 @@ describe("carrier readiness", () => {
     expect(rows(db, "outcome").map((row) => row.text)).toContain(OUTCOME_TURN_ABORTED);
     expect(rows(db, "outcome").map((row) => row.text)).not.toContain(OUTCOME_CARRIER_UNAVAILABLE_NO_ALARM);
   });
+
+  it.each(["alive", "unverified"] as const)(
+    "keeps a %s tree out of the carrier outcome",
+    async (treeState) => {
+      // A recorder failure after spawn returns LAUNCH_FAILED with a real reclaim proof; a tree the
+      // reclaim could not prove gone is a survivor, never a clean pre-provider carrier failure.
+      const db = open(await newDir());
+      const recorded: string[] = [];
+      const rig = resident(db, {
+        carrier: fakeCarrier(recorded),
+        open: () => Promise.resolve({ ok: false, code: "LAUNCH_FAILED", reclaim: { pgid: 4242, treeState } }),
+      });
+
+      await rig.episode.submit({ turnId: "turn-1", text: "hello" });
+      await idle(rig.episode);
+
+      expect(recorded).toEqual([]);
+      const outcomes = rows(db, "outcome").map((row) => row.text);
+      expect(outcomes).toContain(OUTCOME_TURN_ABORTED);
+      expect(outcomes).not.toContain(OUTCOME_CARRIER_UNAVAILABLE_NO_ALARM);
+    },
+  );
 });

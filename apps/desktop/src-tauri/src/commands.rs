@@ -197,16 +197,46 @@ pub enum TimelineKind {
     Human,
 }
 
-/// The closed carrier failure result; the Hub supplies these fields, never free-form text.
+/// The one outcome the carrier failure result may carry; the Hub never emits another.
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CarrierOutcomeKind {
+    Aborted,
+}
+
+/// The one reason the carrier failure result may carry.
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum CarrierOutcomeReason {
+    CarrierUnavailable,
+}
+
+/// The closed carrier failure result; the Hub supplies these fields, never free-form text. Every
+/// literal is part of the closed shape: the whole point of the outcome is to testify that no action
+/// was taken and no model request was sent, so a response claiming otherwise is malformed.
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct CarrierOutcome {
-    pub outcome: String,
-    pub reason: String,
+    pub outcome: CarrierOutcomeKind,
+    pub reason: CarrierOutcomeReason,
+    /// Always `false`: the outcome exists to report that nothing ran.
+    #[serde(deserialize_with = "deserialize_false")]
     pub action_taken: bool,
+    #[serde(deserialize_with = "deserialize_false")]
     pub provider_requested: bool,
     pub alarm: Option<CarrierAlarm>,
     pub message: String,
+}
+
+/// Accepts only the JSON literal `false`, so `actionTaken: true` cannot deserialise.
+fn deserialize_false<'de, D>(deserializer: D) -> Result<bool, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    match bool::deserialize(deserializer)? {
+        false => Ok(false),
+        true => Err(serde::de::Error::custom("the carrier outcome never takes an action")),
+    }
 }
 
 /// The operator alarm read projection inside a carrier outcome.
@@ -967,6 +997,21 @@ mod tests {
             timeline_result(200, malformed).unwrap_err().code,
             "HUB_BAD_RESPONSE"
         );
+
+        // The fixed literals are part of the contract: the outcome exists to testify that nothing
+        // ran, so a response claiming an action, a provider request, another outcome or another
+        // reason is malformed even though every field name is right.
+        let honest = record(serde_json::Value::Null).to_string();
+        for (from, to) in [
+            (r#""actionTaken":false"#, r#""actionTaken":true"#),
+            (r#""providerRequested":false"#, r#""providerRequested":true"#),
+            (r#""outcome":"aborted""#, r#""outcome":"ok""#),
+            (r#""reason":"carrier-unavailable""#, r#""reason":"other""#),
+        ] {
+            let body = honest.replacen(from, to, 1);
+            assert_ne!(body, honest, "{from}");
+            assert_eq!(timeline_result(200, &body).unwrap_err().code, "HUB_BAD_RESPONSE", "{to}");
+        }
     }
 
     // QC3-02: a shape-valid timestamp that names no real instant must not reach

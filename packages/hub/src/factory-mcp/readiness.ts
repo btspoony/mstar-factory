@@ -94,7 +94,11 @@ export type ReceiptVerdict =
   | { readonly ok: true }
   | { readonly ok: false; readonly reason: ReceiptRefusal };
 
-export type ReceiptWrite = "written" | "kept" | "refused";
+/**
+ * `written`/`kept` name how the receipt came to be on disk; `unproven` means it is published but the
+ * landing proof could not be, and `refused` means no receipt was written at all.
+ */
+export type ReceiptWrite = "written" | "kept" | "unproven" | "refused";
 
 /** `<factoryDir>/runtime/<sha256(attemptId)>`: the one directory an attempt owns. */
 export function attemptReadyDir(factoryDir: string, attemptId: string): string {
@@ -274,7 +278,7 @@ export function writeReadyReceipt(input: {
     if (!sameReceipt(readReadyReceipt(input.readyDir), receipt)) return "refused";
     // An earlier writer published this receipt but not its landing time; the proof is sampled now,
     // which is still a post-link moment, so readiness stays provable instead of failing closed.
-    return writeLandingProof(input.readyDir, receipt) === "refused" ? "refused" : "kept";
+    return writeLandingProof(input.readyDir, receipt) === "refused" ? "unproven" : "kept";
   }
 
   const staging = `${target}.${process.pid}.tmp`;
@@ -285,7 +289,7 @@ export function writeReadyReceipt(input: {
   } catch (cause) {
     if ((cause as NodeJS.ErrnoException).code === "EEXIST") {
       if (!sameReceipt(readReadyReceipt(input.readyDir), receipt)) return "refused";
-      return writeLandingProof(input.readyDir, receipt) === "refused" ? "refused" : "kept";
+      return writeLandingProof(input.readyDir, receipt) === "refused" ? "unproven" : "kept";
     }
     return "refused";
   } finally {
@@ -296,14 +300,16 @@ export function writeReadyReceipt(input: {
     }
   }
   // Sampled only now: the receipt is published, so this is the moment admission could have seen it.
-  return writeLandingProof(input.readyDir, receipt) === "refused" ? "refused" : "written";
+  // A failed proof leaves the receipt in place, so the outcome is unproven, never unwritten.
+  return writeLandingProof(input.readyDir, receipt) === "refused" ? "unproven" : "written";
 }
 
 /**
  * Publishes the landing proof for an already published receipt. A failed or lost proof is a refusal
- * even though the receipt stays: readiness without a landing time cannot be shown to be timely.
+ * even though the receipt stays: readiness without a landing time cannot be shown to be timely. An
+ * un-writable staging file (`ENOSPC`, `EACCES`) is the same refusal, never an escaping error.
  */
-function writeLandingProof(readyDir: string, receipt: ReadyReceipt): ReceiptWrite {
+function writeLandingProof(readyDir: string, receipt: ReadyReceipt): "written" | "kept" | "refused" {
   const proof: LandingProof = {
     factoryId: receipt.factoryId,
     attemptId: receipt.attemptId,
@@ -313,7 +319,11 @@ function writeLandingProof(readyDir: string, receipt: ReadyReceipt): ReceiptWrit
   };
   const target = readyLandingPath(readyDir);
   const staging = `${target}.${process.pid}.tmp`;
-  writeFileSync(staging, JSON.stringify(proof), { mode: 0o600 });
+  try {
+    writeFileSync(staging, JSON.stringify(proof), { mode: 0o600 });
+  } catch {
+    return "refused";
+  }
   try {
     linkSync(staging, target);
   } catch (cause) {
