@@ -128,6 +128,18 @@ function trackTimers(): TimerTracker {
   };
 }
 
+/**
+ * A controlled admission clock: `expire()` makes every later deadline check read past any budget,
+ * so expiry is proven without sleeping across, or racing, a real-time window.
+ */
+function expiringClock(): { expire: () => void; restore: () => void } {
+  const now = vi.spyOn(performance, "now");
+  return {
+    expire: () => now.mockReturnValue(Number.MAX_SAFE_INTEGER),
+    restore: () => now.mockRestore(),
+  };
+}
+
 /** The `open` helper's default turn bound; a leaked turn timer would stay armed at this delay. */
 const TEST_PROMPT_TIMEOUT_MS = 5_000;
 
@@ -1272,7 +1284,7 @@ on("session/prompt", (frame) => {
 
     const opened = await open(
       executable,
-      { initializeTimeoutMs: 60_000, admissionTimeoutMs: 300 },
+      { initializeTimeoutMs: 60_000, admissionTimeoutMs: 2_000 },
       factoryContext(),
       launch(),
     );
@@ -1480,7 +1492,7 @@ on("initialize", (frame) => {
   it("refuses the first prompt once the launch-relative deadline has passed", async () => {
     const opened = await open(
       writeFake("carrier-deadline", writeReceiptBody([MCP_TOOL_NAME])),
-      { admissionTimeoutMs: 300 },
+      { admissionTimeoutMs: 2_000 },
       factoryContext(),
       launch(),
     );
@@ -1488,39 +1500,42 @@ on("initialize", (frame) => {
     expect(opened.ok).toBe(true);
     if (!opened.ok) return;
     session = opened.session;
-    const until = performance.now() + 350;
-    while (performance.now() < until) {
-      // Deliberate busy wait: the admission budget expires after the session opened.
+    // The generous budget expires on the controlled clock, not by sleeping past a real-time window.
+    const clock = expiringClock();
+    try {
+      clock.expire();
+      await expect(session.prompt("ping")).resolves.toMatchObject({ ok: false, code: "CARRIER_UNAVAILABLE" });
+    } finally {
+      clock.restore();
     }
-
-    await expect(session.prompt("ping")).resolves.toMatchObject({ ok: false, code: "CARRIER_UNAVAILABLE" });
     // No frame reached the tree, so no provider request could happen.
     expect(() => readRecord("prompts")).toThrow();
     expect(await awaitDead(session.pgid)).toBe(true);
   });
 
   it("refuses the first prompt when the deadline crosses inside the final proof read", async () => {
-    const opened = await open(
-      writeFake("carrier-slow-handoff", writeReceiptBody([MCP_TOOL_NAME])),
-      {
-        admissionTimeoutMs: 400,
-        admissionProbe: () => {
-          const until = performance.now() + 500;
-          while (performance.now() < until) {
-            // Deliberate busy wait: the proof read is the step that spends the budget.
-          }
+    const clock = expiringClock();
+    try {
+      const opened = await open(
+        writeFake("carrier-slow-handoff", writeReceiptBody([MCP_TOOL_NAME])),
+        {
+          admissionTimeoutMs: 2_000,
+          // The budget ends inside the final proof read: the resample after it must refuse.
+          admissionProbe: clock.expire,
         },
-      },
-      factoryContext(),
-      launch(),
-    );
+        factoryContext(),
+        launch(),
+      );
 
-    expect(opened.ok).toBe(true);
-    if (!opened.ok) return;
-    session = opened.session;
-    await expect(session.prompt("ping")).resolves.toMatchObject({ ok: false, code: "CARRIER_UNAVAILABLE" });
-    expect(() => readRecord("prompts")).toThrow();
-    expect(await awaitDead(session.pgid)).toBe(true);
+      expect(opened.ok).toBe(true);
+      if (!opened.ok) return;
+      session = opened.session;
+      await expect(session.prompt("ping")).resolves.toMatchObject({ ok: false, code: "CARRIER_UNAVAILABLE" });
+      expect(() => readRecord("prompts")).toThrow();
+      expect(await awaitDead(session.pgid)).toBe(true);
+    } finally {
+      clock.restore();
+    }
   });
 
   it("refuses the first prompt when the invalidation is published inside the final proof read", async () => {
@@ -1558,7 +1573,7 @@ on("initialize", (frame) => {
   it("keeps the launch deadline out of later turns", async () => {
     const opened = await open(
       writeFake("carrier-later-turns", writeReceiptBody([MCP_TOOL_NAME])),
-      { admissionTimeoutMs: 300 },
+      { admissionTimeoutMs: 2_000 },
       factoryContext(),
       launch(),
     );
@@ -1567,18 +1582,21 @@ on("initialize", (frame) => {
     if (!opened.ok) return;
     session = opened.session;
     await expect(session.prompt("one")).resolves.toMatchObject({ ok: true });
-    const until = performance.now() + 350;
-    while (performance.now() < until) {
-      // Deliberate busy wait: the startup budget is past, the turn budget is not.
+    // The launch budget is past on the controlled clock; a later turn keeps its own prompt bound.
+    const clock = expiringClock();
+    try {
+      clock.expire();
+      await expect(session.prompt("two")).resolves.toMatchObject({ ok: true });
+    } finally {
+      clock.restore();
     }
-    await expect(session.prompt("two")).resolves.toMatchObject({ ok: true });
     expect(readRecord("prompts")).toHaveLength(2);
   });
 
   it("refuses a session whose receipt never arrives and kills the tree", async () => {
     const opened = await openSdkSession(
       { home, executable: writeFake("carrier-absent"), patch: join(home.identity.path, "sdk.yml"), context: factoryContext(), carrier: launch() },
-      { initializeTimeoutMs: 2_000, promptTimeoutMs: 2_000, processLifetimeMs: 10_000, admissionTimeoutMs: 200 },
+      { initializeTimeoutMs: 2_000, promptTimeoutMs: 2_000, processLifetimeMs: 10_000, admissionTimeoutMs: 2_000 },
     );
 
     expect(opened.ok).toBe(false);
@@ -1592,7 +1610,7 @@ on("initialize", (frame) => {
   it("refuses a wrong roster before any prompt", async () => {
     const opened = await open(
       writeFake("carrier-wrong-roster", writeReceiptBody(["other_tool"])),
-      { admissionTimeoutMs: 200 },
+      { admissionTimeoutMs: 2_000 },
       factoryContext(),
       launch(),
     );
@@ -1625,7 +1643,7 @@ on("initialize", (frame) => {
 });
 `,
       ),
-      { admissionTimeoutMs: 200 },
+      { admissionTimeoutMs: 2_000 },
       factoryContext(),
       launch(),
     );
@@ -1713,7 +1731,7 @@ on("initialize", (frame) => {
         context: factoryContext(),
         carrier: launch(),
       },
-      { initializeTimeoutMs: 2_000, promptTimeoutMs: 2_000, processLifetimeMs: 10_000, admissionTimeoutMs: 200 },
+      { initializeTimeoutMs: 2_000, promptTimeoutMs: 2_000, processLifetimeMs: 10_000, admissionTimeoutMs: 2_000 },
     );
 
     expect(opened.ok).toBe(false);
