@@ -193,6 +193,16 @@ describe("default model authority", () => {
     ]);
     expect(defaultModelOf(without)).toBeNull();
   });
+
+  it("ignores a disabled agent-default-model row", () => {
+    const disabled = launchComposition(committedTree("sdk"), [
+      {
+        row: { id: "agent-default-model", disabled: true, config: { provider: "mock", model: "mock-model" } },
+        insert: null,
+      },
+    ]);
+    expect(defaultModelOf(disabled)).toBeNull();
+  });
 });
 
 describe("headless contract", () => {

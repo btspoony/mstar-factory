@@ -37,6 +37,7 @@ import {
   createResidentEpisode,
   createRestartRecovery,
   sealDecision,
+  settleOrphanedEpisodes,
   type ResidentEpisode,
   type SealInput,
 } from "./foreman-resident.ts";
@@ -1379,6 +1380,54 @@ describe("carrier readiness", () => {
     expect(claims.count).toBe(1);
     expect(rig.openCalls).toHaveLength(1);
     expect(recorded).toEqual([]);
+  });
+
+  it("writes a non-empty partial reply and its aborted outcome in one atomic pair", async () => {
+    const db = open(await newDir());
+    const recorded: string[] = [];
+    const session = fakeSession((text) =>
+      Promise.resolve({
+        ok: false,
+        code: "CARRIER_UNAVAILABLE",
+        // Observed before the abort: redacted at the archive boundary, never as a completed answer.
+        partial: { endKind: null, finalSeen: false, text: `half of ${text} sk-​secret`, usage: [], rpc: "unanswered" },
+      }),
+    );
+    const rig = resident(db, { carrier: fakeCarrier(recorded), session });
+
+    await rig.episode.submit({ turnId: "turn-1", text: "hello" });
+    await idle(rig.episode);
+
+    const written = rows(db);
+    const reply = written.find((row) => row.kind === "reply");
+    const outcome = written.find((row) => row.kind === "outcome");
+    // The first turn carries the composed standing prefix, so only the partial's own tail is asserted.
+    expect(reply?.text.startsWith("half of ")).toBe(true);
+    expect(reply?.text.endsWith("sk-​secret")).toBe(true);
+    // The outcome follows the reply and says the turn did not complete.
+    expect(outcome?.text).toBe(OUTCOME_TURN_ABORTED);
+    expect((reply?.sequence ?? 0) < (outcome?.sequence ?? 0)).toBe(true);
+    expect(rig.episode.isOpen()).toBe(false);
+  });
+
+  it("does not let a partial reply survive without its aborted outcome", async () => {
+    const db = open(await newDir());
+    const session = fakeSession(() =>
+      Promise.resolve({
+        ok: false,
+        code: "CARRIER_UNAVAILABLE",
+        partial: { endKind: null, finalSeen: false, text: "only partial", usage: [], rpc: "unanswered" },
+      }),
+    );
+    const rig = resident(db, { carrier: fakeCarrier([]), session });
+    await rig.episode.submit({ turnId: "turn-1", text: "hello" });
+    await idle(rig.episode);
+
+    // A restart settlement sees the outcome row and never rewrites the reply as an answer.
+    settleOrphanedEpisodes(db, FACTORY, rig.lease);
+    const rowsAfter = rows(db);
+    expect(rowsAfter.filter((row) => row.kind === "reply")).toHaveLength(1);
+    expect(rowsAfter.filter((row) => row.kind === "outcome").map((row) => row.text)).toContain(OUTCOME_TURN_ABORTED);
   });
 
   it("refuses the next turn before the claim when the carrier died between turns", async () => {

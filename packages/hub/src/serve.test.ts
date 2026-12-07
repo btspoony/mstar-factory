@@ -1696,7 +1696,9 @@ describe("hub episode wiring", () => {
       const pkg = dirname(entry);
       rmSync(pkg, { recursive: true, force: true });
       symlinkSync(outside, pkg, "dir");
-      expect(readFileSync(join(pkg, "package.json"), "utf8")).toContain("dsh-mcp-client");
+      // The link itself must read: a real `index.js` at the linked target proves the refusal is
+      // containment, not an unreadable package.
+      expect(readFileSync(join(pkg, "lib", "index.js"), "utf8")).toContain("McpClientHost");
 
       const turn = await hub.episodes!.turn!({ factoryId: factory, turnId: "turn-1", text: "hello" });
       expect(turn).toEqual({ status: "refused", reason: "carrier-unavailable" });

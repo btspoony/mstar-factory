@@ -129,6 +129,7 @@ function fixture(options: {
   readonly attemptId: string;
   readonly port: number;
   readonly withholdList?: boolean;
+  readonly profile?: "headless" | "sdk";
 }): Fixture {
   const dir = mkdtempSync(join(tmpdir(), "mstar-c67-"));
   dirs.push(dir);
@@ -169,6 +170,8 @@ createInterface({ input: process.stdin }).on("line", (line) => {
     } });
   }
   if (frame.method === "tools/list") {
+    // The real server proof is written before the response is withheld, exactly as the production
+    // server writes it inside the list handler.
     writeFileSync(dir + "/mcp-ready.json", health());
     ${options.withholdList === true ? "return;" : `return send({ jsonrpc: "2.0", id: frame.id, result: { tools: [{ name: "escalate_to_human", description: "d", inputSchema: { type: "object" } }] } });`}
   }
@@ -178,12 +181,15 @@ createInterface({ input: process.stdin }).on("line", (line) => {
   );
   const plugin = PLUGIN;
   // The tracked overlay supplies the boundary (mcp-manager closed, the shipped rows); its carrier
-  // insert is dropped and replaced with the fixture's own row below.
+  // insert is dropped and replaced with the fixture's own row below. Headless gets its own overlay.
+  const profile = options.profile ?? "sdk";
   const shipped = readFileSync(
-    fileURLToPath(new URL("../../packages/hub/src/dsh/profiles/foreman-sdk.yml", import.meta.url)),
+    fileURLToPath(
+      new URL(`../../packages/hub/src/dsh/profiles/foreman-${profile}.yml`, import.meta.url),
+    ),
     "utf8",
   ).replace(/- insert:\n(?: {4}.*\n| {6}.*\n| {8}.*\n| {10}.*\n)+/u, "");
-  const overlay = join(dir, "sdk.yml");
+  const overlay = join(dir, `${profile}.yml`);
 
   writeFileSync(
     overlay,
@@ -202,7 +208,7 @@ createInterface({ input: process.stdin }).on("line", (line) => {
           MSTAR_FACTORY_DIR: ${JSON.stringify(factoryDir)}
           MSTAR_FACTORY_READY_DIR: ${JSON.stringify(readyDir)}
         cwd: ${JSON.stringify(dir)}
-        startupTimeoutMs: ${String(options.withholdList === true ? 300 : 10_000)}
+        startupTimeoutMs: ${String(options.withholdList === true ? 3_000 : 10_000)}
         toolCallTimeoutMs: 60000
         closeTimeoutMs: 5000
         failOnStartupError: true
@@ -265,6 +271,16 @@ function carrier(fx: Fixture, pluginOverride?: string) {
   };
 }
 
+/** Bounded poll for a file a child process creates. */
+async function waitForFile(path: string, timeoutMs: number): Promise<boolean> {
+  const deadline = Date.now() + timeoutMs;
+  while (!existsSync(path)) {
+    if (Date.now() >= deadline) return false;
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+  return true;
+}
+
 function managedHome(fx: Fixture) {
   const resolved = resolveManagedHome(fx.home, join(fx.dir, "state"));
   if (!resolved.ok) throw new Error(resolved.message);
@@ -295,27 +311,43 @@ function pinnedHome(fx: Fixture) {
 describe(`pinned C6/C7 over dsh ${PINNED.version}`, () => {
   it("headless: zero stdin when tools/list never answers through the client deadline", async () => {
     const provider = await startProvider();
-    const fx = fixture({ attemptId: "cell:withheld", port: provider.port, withholdList: true });
+    const fx = fixture({
+      attemptId: "cell:withheld",
+      port: provider.port,
+      withholdList: true,
+      profile: "headless",
+    });
     const { home, executable } = pinnedHome(fx);
     try {
+      // Wait for the real server proof before withholding: the server writes it, the client's list
+      // answer never arrives, and the child's own stdin reader records whatever it receives.
       const runner = createRunner({ home, executable });
-      // The pinned headless profile needs its own overlay; the sdk one is close enough for a gate test.
       const outcome = await runner.run({
-        args: ["--profile", "sdk", "--patch", fx.overlay],
+        args: ["--profile", "headless", "--patch", fx.overlay, "--json", "-"],
         stdin: "TASK-INPUT",
         deadlineMs: 30_000,
         carrier: carrier(fx),
         factoryContext: factoryContext(fx),
-
-        readinessWaitMs: 3_000,
+        readinessWaitMs: 20_000,
       });
 
       expect(outcome.ok).toBe(false);
       if (outcome.ok) return;
       expect(outcome.code).toBe("CARRIER_UNAVAILABLE");
       // The server wrote its health proof; the client never registered, so the handoff withheld input.
+      // The bounded budget is the Hub's readiness wait, not a shortened client timeout: the server
+      // proof appears, then the withheld list answer is what runs the client's own deadline out.
+      // The server writes its proof inside the list handler; withholding the answer then leaves the
+      // client without registration, and the plugin records the startup failure.
+      expect(await waitForFile(join(fx.readyDir, "mcp-ready.json"), 25_000)).toBe(true);
+      expect(await waitForFile(join(fx.readyDir, "dsh-closed.json"), 30_000)).toBe(true);
+      expect(JSON.parse(readFileSync(join(fx.readyDir, "dsh-closed.json"), "utf8"))).toMatchObject({
+        reason: "startup-failed",
+      });
       expect(existsSync(join(fx.readyDir, "mcp-ready.json"))).toBe(true);
       expect(existsSync(join(fx.readyDir, "dsh-ready.json"))).toBe(false);
+      // The runner reports the bytes it actually handed to the child, not an inference from stdout.
+      expect(outcome.stdinWritten ?? 0).toBe(0);
       expect(outcome.stdout).not.toContain("TASK-INPUT");
       expect(provider.requests()).toBe(0);
     } finally {
@@ -326,22 +358,23 @@ describe(`pinned C6/C7 over dsh ${PINNED.version}`, () => {
 
   it("headless: admits one task input only after both proofs, with the deadline anchored at launch", async () => {
     const provider = await startProvider();
-    const fx = fixture({ attemptId: "cell:admitted", port: provider.port });
+    const fx = fixture({ attemptId: "cell:admitted", port: provider.port, profile: "headless" });
     const { home, executable } = pinnedHome(fx);
     try {
       const runner = createRunner({ home, executable });
       const outcome = await runner.run({
-        args: ["--profile", "sdk", "--patch", fx.overlay],
+        args: ["--profile", "headless", "--patch", fx.overlay, "--json", "-"],
         stdin: "TASK-INPUT",
         deadlineMs: 30_000,
         carrier: carrier(fx),
-        factoryContext: { factoryId: "factory-1", factoryDir: fx.factoryDir } as never,
-        readinessWaitMs: 5_000,
+        factoryContext: factoryContext(fx),
+        readinessWaitMs: 20_000,
       });
 
       // `ok` requires the whole task input written and closed after admission: the pinned child
       // consumed every byte, which is the direct evidence that the handoff happened.
       expect(outcome.ok).toBe(true);
+      expect(outcome.stdinWritten).toBe(Buffer.byteLength("TASK-INPUT"));
       expect(existsSync(join(fx.readyDir, "mcp-ready.json"))).toBe(true);
       expect(existsSync(join(fx.readyDir, "dsh-ready.json"))).toBe(true);
       // After the input is consumed the child disposes normally: the only permitted closed reason
@@ -446,6 +479,98 @@ describe(`pinned C6/C7 over dsh ${PINNED.version}`, () => {
       await provider.close();
     }
   }, 180_000);
+
+  it("resident: a barrier kills the MCP child immediately before the real pre-step listener", async () => {
+    // A provider that would answer immediately: only the pre-step gate can keep it from a request.
+    const provider = await startProvider();
+    const fx = fixture({ attemptId: "resident:episode:4", port: provider.port });
+    const { home, executable } = pinnedHome(fx);
+    const state = join(fx.dir, "state");
+    mkdirSync(state, { recursive: true, mode: 0o700 });
+    const db = openLeaseDb(state);
+    const context = factoryContext(fx);
+    const owner = openFactoryNotepad(context);
+    // The overlay is extended with a barrier row that mounts ahead of the carrier plugin and kills
+    // the MCP child on the first `agent/pre-step`, so the loss lands inside the gate, not before it.
+    const barrierFile = join(fx.dir, "barrier.mjs");
+    writeFileSync(
+      barrierFile,
+      `import { appendFileSync, readFileSync } from "node:fs";
+export const name = "pre-step-barrier";
+export const inject = [];
+export function apply(ctx) {
+  let fired = false;
+  ctx.on("agent/pre-step", async (_payload, next) => {
+    if (!fired) {
+      fired = true;
+      appendFileSync(${JSON.stringify(join(fx.dir, "barrier.log"))}, "fired" + String.fromCharCode(10));
+      const pid = Number(readFileSync(${JSON.stringify(join(fx.dir, "mcp.pid"))}, "utf8"));
+      // The disconnect is forced at the exact step the plugin must reject.
+      process.kill(pid, "SIGKILL");
+      // Yield to the event loop so the pinned client observes the closed socket and publishes its
+      // terminal failure state, which is what closes the plugin's gate.
+      await new Promise((resolve) => setTimeout(resolve, 800));
+    }
+    return next();
+  });
+}
+`,
+    );
+    // Registration order is dispatch order: the barrier is declared before the carrier row so it
+    // runs before the plugin's own gate.
+    const overlayText = readFileSync(fx.overlay, "utf8");
+    writeFileSync(
+      fx.overlay,
+      `- insert:
+    - id: pre-step-barrier
+      name: ${JSON.stringify(barrierFile)}
+${overlayText}`,
+    );
+    let opened: Awaited<ReturnType<typeof openSdkSession>> | undefined;
+    try {
+      opened = await openSdkSession(
+        {
+          home,
+          executable,
+          patch: fx.overlay,
+          context,
+          model: defaultModel(fx),
+          carrier: carrier(fx),
+        },
+        {
+          initializeTimeoutMs: 30_000,
+          admissionTimeoutMs: 30_000,
+          promptTimeoutMs: 20_000,
+          processLifetimeMs: 120_000,
+        },
+      );
+      expect(opened.ok).toBe(true);
+      if (!opened.ok) return;
+
+      // The prompt is admitted and reaches the real agent loop; the barrier then kills the carrier.
+      const outcome = await opened.session.prompt("barrier race");
+      expect(outcome.ok).toBe(false);
+      expect(provider.requests()).toBe(0);
+      // The step was rejected at the gate (the turn then ends through the runtime's own abort path,
+      // which is why the prompt itself settles with the session's code rather than a completion).
+      if (!outcome.ok) expect(outcome.partial?.endKind ?? null).not.toBe("completed");
+      // The barrier really ran at the step, and the carrier observed the loss it forced.
+      expect(existsSync(join(fx.dir, "barrier.log"))).toBe(true);
+      expect(await waitForFile(join(fx.readyDir, "dsh-closed.json"), 20_000)).toBe(true);
+      expect(JSON.parse(readFileSync(join(fx.readyDir, "dsh-closed.json"), "utf8"))).toMatchObject({
+        reason: "connection-lost",
+      });
+      await expect
+        .poll(() => existsSync(join(fx.readyDir, "dsh-closed.json")), { timeout: 20_000, interval: 100 })
+        .toBe(true);
+    } finally {
+      if (opened?.ok === true) await opened.session.kill();
+      owner.close();
+      db.close();
+      home.close();
+      await provider.close();
+    }
+  }, 120_000);
 
   it("resident: a disconnect before step one makes zero provider requests", async () => {
     const provider = await startProvider({ stall: true });

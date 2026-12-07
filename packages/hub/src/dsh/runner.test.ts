@@ -564,6 +564,33 @@ process.stdin.on("end", () => {
     expect(existsSync(join(carrier.readyDir, "dsh-ready.json"))).toBe(true);
   });
 
+  it("writes no stdin when a slow final closed-marker read crosses the deadline", async () => {
+    writeReadinessBin({ delayMs: 0 });
+    const carrier = launch();
+
+    const outcome = await runner.run({
+      args: [],
+      stdin: "task input",
+      deadlineMs: 30_000,
+      carrier,
+      factoryContext: factoryContext(),
+      readinessWaitMs: 400,
+      admissionProbe: () => {
+        // The probe spends more than the whole budget, so the closed-marker read and the resample
+        // after it both land past the bound.
+        const until = performance.now() + 600;
+        while (performance.now() < until) {
+          // Deliberate busy wait: the final closed-marker read is the slow step under test.
+        }
+      },
+    });
+
+    expect(outcome.ok).toBe(false);
+    if (outcome.ok) return;
+    expect(outcome.code).toBe("CARRIER_UNAVAILABLE");
+    expect(outcome.stdout).not.toContain("task input");
+  });
+
   it("writes no stdin when the invalidation is published inside the final receipt read", async () => {
     writeReadinessBin({ delayMs: 0 });
     const carrier = launch();

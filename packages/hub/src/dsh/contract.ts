@@ -24,8 +24,9 @@ export interface RuleViolation extends RuleCheck {
  * effective composition rather than assuming one.
  */
 export function defaultModelOf(tree: NormalizedTree): { readonly provider: string; readonly model: string } | null {
+  // A disabled row supplies no default: the runtime would not read its model, so neither may admission.
   const row = rowsOf(tree).find((candidate) => candidate.id === "agent-default-model");
-  const config = row === undefined || !isPlainObject(row.config) ? undefined : row.config;
+  const config = row === undefined || row.disabled || !isPlainObject(row.config) ? undefined : row.config;
   const provider = config?.["provider"];
   const model = config?.["model"];
   if (typeof provider !== "string" || provider.length === 0) return null;

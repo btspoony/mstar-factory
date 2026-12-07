@@ -62,7 +62,7 @@ export type RunnerCode =
   | "HOME_CHANGED";
 
 export type RunOutcome =
-  | { readonly ok: true; readonly stdout: string; readonly stderr: string }
+  | { readonly ok: true; readonly stdout: string; readonly stderr: string; readonly stdinWritten?: number }
   | {
       readonly ok: false;
       readonly code: RunnerCode;
@@ -70,6 +70,8 @@ export type RunOutcome =
       readonly stdout: string;
       readonly stderr: string;
       readonly descendants: "alive" | "unverified" | undefined;
+      /** Bytes actually written to the child's stdin: the direct observation of the handoff. */
+      readonly stdinWritten?: number;
     };
 
 export interface DshRunner {
@@ -85,8 +87,17 @@ function failure(
   stdout: string,
   stderr: string,
   descendants: "alive" | "unverified" | undefined,
+  stdinWritten?: number,
 ): RunOutcome {
-  return { ok: false, code, message: `${code}: ${message}`, stdout, stderr, descendants };
+  return {
+    ok: false,
+    code,
+    message: `${code}: ${message}`,
+    stdout,
+    stderr,
+    descendants,
+    ...(stdinWritten === undefined ? {} : { stdinWritten }),
+  };
 }
 
 /** Spawn-time limits feed spawn deadlines and byte comparisons, so they must be finite and non-negative. */
@@ -201,16 +212,18 @@ export function createRunner(target: RunnerTarget): DshRunner {
           // after, so a deadline crossing or a closed marker published inside this read refuses.
           const accepted = acceptCarrierReady(carrier.readyDir, carrier.expected).ok;
           request.admissionProbe?.();
-          carrierReady =
-            accepted &&
-            !blocked() &&
-            !acceptClosedReceipt(readClosedReceipt(carrier.readyDir), carrier.expected).ok;
+          const closed = acceptClosedReceipt(readClosedReceipt(carrier.readyDir), carrier.expected).ok;
+          // The deadline is resampled once more after the closed-marker read itself: reading that
+          // file costs time, and the bound must hold after it too.
+          carrierReady = accepted && !blocked() && !closed && !blocked();
         }
         if (!carrierReady) child.terminate("SIGKILL");
       }
 
       // Success requires the supplied stdin written in full and closed: a child that exits early
-      // leaves a short write behind, and its clean exit code must not hide that.
+      // leaves a short write behind, and its clean exit code must not hide that. The count of bytes
+      // handed to the child is recorded, so "no input" is observed rather than inferred.
+      let stdinWritten = 0;
       const stdinDone = new Promise<boolean>((resolve) => {
         // A cancel observed here still owns the tree: the task input is never written after it.
         if (!carrierReady || cancel?.aborted === true) {
@@ -233,6 +246,7 @@ export function createRunner(target: RunnerTarget): DshRunner {
         stdin.once("finish", () => settle(true));
         stdin.once("error", () => settle(false));
         stdin.once("close", () => settle(false));
+        stdinWritten = Buffer.byteLength(request.stdin);
         stdin.end(request.stdin);
       });
 
@@ -255,7 +269,7 @@ export function createRunner(target: RunnerTarget): DshRunner {
       // Precedence is deliberate: the operator's cancel outranks every verdict (a survivor stays in
       // `descendants`), then an unproven carrier (no input was written), then the deadline and the
       // child's own failure, then the stdin write.
-      if (child.aborted) return failure("CANCELLED", "the run was cancelled", stdout, stderr, descendants);
+      if (child.aborted) return failure("CANCELLED", "the run was cancelled", stdout, stderr, descendants, stdinWritten);
       if (!carrierReady) {
         return failure(
           "CARRIER_UNAVAILABLE",
@@ -263,16 +277,28 @@ export function createRunner(target: RunnerTarget): DshRunner {
           stdout,
           stderr,
           descendants,
+          stdinWritten,
         );
       }
-      if (collected.stdoutOversized) return failure("BAD_OUTPUT", `output exceeded the ${stdoutLimit} byte bound`, stdout, stderr, descendants);
+      if (collected.stdoutOversized) {
+        return failure("BAD_OUTPUT", `output exceeded the ${stdoutLimit} byte bound`, stdout, stderr, descendants, stdinWritten);
+      }
       if (child.spawnError !== undefined) {
         const detail = redact(child.spawnError.message);
-        if (child.spawnError.code === "ENOENT") return failure("EXECUTABLE_MISSING", detail, stdout, stderr, descendants);
-        return failure("EXIT_NONZERO", detail, stdout, stderr, descendants);
+        if (child.spawnError.code === "ENOENT") {
+          return failure("EXECUTABLE_MISSING", detail, stdout, stderr, descendants, stdinWritten);
+        }
+        return failure("EXIT_NONZERO", detail, stdout, stderr, descendants, stdinWritten);
       }
       if (child.deadline.expired) {
-        return failure("TIMEOUT", `the run did not finish within ${request.deadlineMs} ms`, stdout, stderr, descendants);
+        return failure(
+          "TIMEOUT",
+          `the run did not finish within ${request.deadlineMs} ms`,
+          stdout,
+          stderr,
+          descendants,
+          stdinWritten,
+        );
       }
       // An observed survivor outranks the leader's own exit code, but never hides its diagnostic.
       if (descendants !== undefined) {
@@ -283,13 +309,18 @@ export function createRunner(target: RunnerTarget): DshRunner {
           stdout,
           stderr,
           descendants,
+          stdinWritten,
         );
       }
-      if (exitDetail !== undefined) return failure("EXIT_NONZERO", exitDetail, stdout, stderr, descendants);
+      if (exitDetail !== undefined) {
+        return failure("EXIT_NONZERO", exitDetail, stdout, stderr, descendants, stdinWritten);
+      }
       // A close that needed the bound may have discarded trailing output: never approve the prefix.
-      if (collected.forced) return failure("BAD_OUTPUT", "output closed before EOF", stdout, stderr, descendants);
-      if (!stdinOk) return failure("STDIN_FAILED", "the child closed stdin before it was written in full", stdout, stderr, descendants);
-      return { ok: true, stdout, stderr };
+      if (collected.forced) return failure("BAD_OUTPUT", "output closed before EOF", stdout, stderr, descendants, stdinWritten);
+      if (!stdinOk) {
+        return failure("STDIN_FAILED", "the child closed stdin before it was written in full", stdout, stderr, descendants, stdinWritten);
+      }
+      return { ok: true, stdout, stderr, ...(request.stdin === undefined ? {} : { stdinWritten }) };
     },
   };
 }

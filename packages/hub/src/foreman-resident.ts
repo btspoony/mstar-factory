@@ -3,6 +3,7 @@
  * turns, the seal rule and restart accounting. The Hub service wires it; the route never does.
  */
 import {
+  appendArchiveEntries,
   appendArchiveEntry,
   appendEpisodeTransition,
   appendModelCall,
@@ -490,20 +491,15 @@ export function createResidentEpisode(deps: ResidentDeps): ResidentEpisode {
     at: string,
     partial: PromptResult | null = null,
   ): Promise<void> => {
-    // A failed turn keeps whatever it had already streamed: the observed text is evidence, and the
-    // outcome row below records that the turn did not complete.
+    // A failed turn keeps whatever it had already streamed. The partial reply and its aborted
+    // outcome are written in one transaction, so recovery can never see an orphan reply row and
+    // read it as a completed answer.
     const observed = partial === null ? "" : neutralizeMarkers(redact(partial.text));
-    if (observed.length > 0) {
-      appendArchiveEntry(db, {
-        factoryId,
-        wakeId: state.episodeId,
-        attempt: handle.ordinal,
-        kind: "reply",
-        occurredAt: at,
-        text: observed,
-      });
-    }
-    writeAborted(state, handle.ordinal, at);
+    const base = { factoryId, wakeId: state.episodeId, attempt: handle.ordinal, occurredAt: at };
+    appendArchiveEntries(db, [
+      ...(observed.length === 0 ? [] : [{ ...base, kind: "reply" as const, text: observed }]),
+      { ...base, kind: "outcome" as const, text: OUTCOME_TURN_ABORTED },
+    ]);
     let proof: TreeState = "unverified";
     try {
       proof = await session.kill();

@@ -301,6 +301,53 @@ export function appendArchiveEntry(
   }
 }
 
+/**
+ * Writes several rows for one attempt in a single transaction, in the given order: a partial reply
+ * and the aborted outcome it explains become durable together, so a crash cannot leave a reply row
+ * that reads as a completed answer.
+ */
+export function appendArchiveEntries(
+  db: LeaseDb,
+  inputs: readonly {
+    readonly factoryId: FactoryId;
+    readonly wakeId: string;
+    readonly attempt: number;
+    readonly kind: ArchiveKind;
+    readonly occurredAt: string;
+    readonly text: string;
+  }[],
+): readonly ArchiveEntry[] {
+  if (inputs.length === 0) return [];
+  db.connection.exec("BEGIN IMMEDIATE");
+  try {
+    const written: ArchiveEntry[] = [];
+    for (const input of inputs) {
+      const row = db.connection
+        .prepare(
+          "SELECT COALESCE(MAX(sequence), 0) + 1 AS next FROM foreman_archive WHERE factory_id = ?",
+        )
+        .get(input.factoryId) as unknown as NextSequenceRow;
+      db.connection
+        .prepare(`INSERT INTO foreman_archive (${COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?)`)
+        .run(input.factoryId, row.next, input.wakeId, input.attempt, input.kind, input.occurredAt, input.text);
+      written.push({
+        factoryId: input.factoryId,
+        sequence: row.next,
+        wakeId: input.wakeId,
+        attempt: input.attempt,
+        kind: input.kind,
+        occurredAt: input.occurredAt,
+        text: input.text,
+      });
+    }
+    db.connection.exec("COMMIT");
+    return written;
+  } catch (cause) {
+    if (db.connection.isTransaction) db.connection.exec("ROLLBACK");
+    throw cause;
+  }
+}
+
 export function listArchiveEntries(db: LeaseDb, factoryId: FactoryId): readonly ArchiveEntry[] {
   const rows = db.connection
     .prepare(`SELECT ${COLUMNS} FROM foreman_archive WHERE factory_id = ? ORDER BY sequence`)
