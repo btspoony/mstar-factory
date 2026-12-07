@@ -2579,4 +2579,82 @@ describe("validated launch composition", () => {
     // The profile's relative plugin name resolves in that directory.
     expect(existsSync(join(readyDir, "factory-carrier-plugin.ts"))).toBe(true);
   });
+
+  it("routes a materialization failure through the post-claim carrier outcome without a child", async () => {
+    const db = open(await newDir());
+    const dir = await newDir();
+    const tracked = PROFILE_PATCHES.headless;
+    if (tracked === null) throw new Error("the tracked headless profile is missing");
+    const validated = readFileSync(tracked, "utf8");
+    const overlay = join(dir, "foreman-headless.yml");
+    writeFileSync(overlay, validated);
+    const generation = loadGeneration();
+    const contracts = contractsFor(generation);
+    const normative = parseOverlayRows(loadOverlay(validated));
+    const plugin = fileURLToPath(new URL("./dsh/profiles/factory-carrier-plugin.ts", import.meta.url));
+    // A regular file where the attempt directory must be: the overlay write cannot succeed.
+    const readyDir = join(dir, "ready");
+    writeFileSync(readyDir, "not a directory");
+
+    const { runner, calls } = recorder();
+    const recorded: string[] = [];
+    const events: ForemanEpisodeEvent[] = [];
+    const episodes = createForemanEpisodeService({
+      db,
+      runner,
+      headlessArgs: ["--profile", "headless", "--patch", overlay, "--json", "-"],
+      now: () => NOW,
+      emit: (event) => events.push(event),
+      headlessLaunch: () =>
+        validateOverlay(overlay, generation.snapshots.headless, contracts.headless, normative, plugin) ?? undefined,
+      carrierFor: () => ({
+        attempt: (attemptId: string) => ({
+          attemptId,
+          mcpEntry: "/hub/factory-mcp/server.ts",
+          pluginEntry: plugin,
+          mcpClientEntry: "/managed/runtime/node_modules/@deepseek-ai/dsh-mcp-client/lib/index.js",
+          readyDir,
+          expected: {
+            factoryId: FACTORY,
+            attemptId,
+            serverName: "factory",
+            protocolVersion: "2025-11-25",
+            tools: ["escalate_to_human"],
+          },
+        }),
+        unavailable: (attemptId: string) => {
+          recorded.push(attemptId);
+          return {
+            outcome: "aborted" as const,
+            reason: "carrier-unavailable" as const,
+            actionTaken: false as const,
+            providerRequested: false as const,
+            alarm: null,
+            message: OUTCOME_CARRIER_UNAVAILABLE_NO_ALARM,
+          };
+        },
+        recordUnavailableAlarm: (attemptId: string) => {
+          recorded.push(attemptId);
+          return null;
+        },
+        health: (attemptId: string) => ({ attemptId, ready: () => true }),
+      }),
+    });
+
+    const result = await episodes.wake(input());
+
+    expect(result).toEqual({ status: "aborted", reason: "carrier-unavailable" });
+    // No child was launched: the failure is post-claim and pre-provider.
+    expect(calls).toEqual([]);
+    expect(recorded).toEqual(["cell.ready:cell-1:1"]);
+    expect(events).toContainEqual({
+      factoryId: FACTORY,
+      cellId: cellId("cell-1"),
+      status: "aborted",
+      reason: "carrier-unavailable",
+    });
+    expect(forWake(db, "cell-1").map((row) => row.kind)).toEqual(["event", "outcome"]);
+    expect(forWake(db, "cell-1").map((row) => row.text)).toContain(OUTCOME_CARRIER_UNAVAILABLE_NO_ALARM);
+    expect(transitions(db, "cell-1")).toEqual(["opened", "admitted", "sealed", "reclaimed"]);
+  });
 });

@@ -33,7 +33,7 @@ import {
 } from "./dsh/contract.ts";
 import { assertDsh, redactReport, type DshTarget, type GuardReport, type GuardViolation } from "./dsh/guard.ts";
 import { ensureInstalled, type InstallResult } from "./dsh/installer.ts";
-import { materializeOverlay, validateOverlay, type LaunchComposition } from "./dsh/launch-overlay.ts";
+import { createResidentLaunch, validateOverlay, type LaunchComposition } from "./dsh/launch-overlay.ts";
 import { ManagedHomeError, openManagedHome, resolveManagedHome, type ManagedHome } from "./dsh/managed-home.ts";
 import { redact } from "./dsh/redact.ts";
 import { createRunner } from "./dsh/runner.ts";
@@ -518,51 +518,44 @@ function productionEpisodes(
     if (validatedSdk() === null) return undefined;
     const carrier = carrierFor(factoryId);
     if (carrier === undefined) return undefined;
-    // The composition `assert` validated for this admission; `open` launches exactly those bytes.
-    let prepared: LaunchComposition | null = null;
-    const target = createResidentEpisode({
-      db,
-      factoryId,
-      lease,
-      open: (signal, onLaunched, launch) => {
+    // The capture runs before the claim and the open launches exactly those bytes, so the live
+    // overlay is never read again after admission.
+    const handoff = createResidentLaunch({
+      validate: validatedSdk,
+      open: (launchInput) => {
         const context = contextFor(factoryId);
-        const validated = prepared;
-        prepared = null;
-        if (launch === undefined) {
-          return Promise.resolve({ ok: false, code: "LAUNCH_FAILED", reclaim: { pgid: null, treeState: null } });
-        }
-        const materialized = validated === null ? null : materializeOverlay(validated, launch.readyDir);
-        if (!context.ok || validated === null || validated.model === null || materialized === null) {
+        if (!context.ok) {
           return Promise.resolve({ ok: false, code: "LAUNCH_FAILED", reclaim: { pgid: null, treeState: null } });
         }
         return openSdkSession(
           {
             home,
             executable: runtime.executable,
-            patch: materialized.patch,
+            patch: launchInput.patch,
             context: context.value,
-            model: validated.model,
-            carrier: launch,
+            model: launchInput.model,
+            carrier: launchInput.carrier,
           },
           {
             initializeTimeoutMs: EPISODE_BOUNDS.initializeTimeoutMs,
             admissionTimeoutMs: READINESS_WAIT_MS,
             promptTimeoutMs: EPISODE_BOUNDS.turnDeadlineMs,
             processLifetimeMs: EPISODE_BOUNDS.processLifetimeMs,
-            signal,
-            onLaunched,
+            signal: launchInput.signal,
+            onLaunched: launchInput.onLaunched,
           },
         );
       },
+    });
+    const target = createResidentEpisode({
+      db,
+      factoryId,
+      lease,
+      open: handoff.open,
       carrier,
       // The tenancy and entry checks ride the existing pre-episode assertion: they run before the
-      // first claim, so a later loss is a pre-claim refusal, never an ungated launch. The validated
-      // composition is kept for the launch, which never re-reads the live overlay.
-      assert: () => {
-        const validated = validatedSdk();
-        prepared = validated !== null && validated.model !== null ? validated : null;
-        return prepared !== null && contextFor(factoryId).ok;
-      },
+      // first claim, so a later loss is a pre-claim refusal, never an ungated launch.
+      assert: () => handoff.assert() && contextFor(factoryId).ok,
       onAlarm: residentAlarm,
     });
     residents.set(factoryId, target);

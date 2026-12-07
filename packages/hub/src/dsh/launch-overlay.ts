@@ -5,6 +5,7 @@
  */
 import { readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
+import type { CarrierLaunch } from "../factory-carrier.ts";
 import {
   checkLaunchComposition,
   defaultModelOf,
@@ -13,6 +14,7 @@ import {
   type OverlayRow,
   type ProfileContract,
 } from "./contract.ts";
+import type { SdkOpenOutcome } from "./sdk-runner.ts";
 import { loadOverlay, type NormalizedTree, type NormalizedValue } from "./yaml.ts";
 
 /** The provider/model `initialize` must name, read from the composition admission validated. */
@@ -88,4 +90,53 @@ export function overlayArgs(args: readonly string[], patch: string): string[] | 
   const next = [...args];
   next[index + 1] = patch;
   return next;
+}
+
+/** The launch facts a resident admission hands from its pre-claim capture to its post-claim open. */
+export interface ResidentLaunchInput {
+  readonly patch: string;
+  readonly model: LaunchModel;
+  readonly carrier: CarrierLaunch;
+  readonly signal: AbortSignal;
+  readonly onLaunched: (pgid: number) => void;
+}
+
+/**
+ * The resident's `sdk` launch handoff: `assert` validates the live overlay before the claim and keeps
+ * the composition; `open` materializes exactly those bytes into the attempt directory and launches
+ * with that patch and its model, so a replacement written during the lease wait never reaches the child.
+ */
+export function createResidentLaunch(input: {
+  readonly validate: () => LaunchComposition | null;
+  readonly open: (launch: ResidentLaunchInput) => Promise<SdkOpenOutcome>;
+}): {
+  assert(): boolean;
+  open(signal: AbortSignal, onLaunched: (pgid: number) => void, carrier?: CarrierLaunch): Promise<SdkOpenOutcome>;
+} {
+  let prepared: LaunchComposition | null = null;
+  return {
+    assert: () => {
+      const validated = input.validate();
+      prepared = validated !== null && validated.model !== null ? validated : null;
+      return prepared !== null;
+    },
+    open: (signal, onLaunched, carrier) => {
+      const validated = prepared;
+      prepared = null;
+      if (validated === null || validated.model === null || carrier === undefined) {
+        return Promise.resolve({ ok: false, code: "LAUNCH_FAILED", reclaim: { pgid: null, treeState: null } });
+      }
+      const materialized = materializeOverlay(validated, carrier.readyDir);
+      if (materialized === null) {
+        return Promise.resolve({ ok: false, code: "LAUNCH_FAILED", reclaim: { pgid: null, treeState: null } });
+      }
+      return input.open({
+        patch: materialized.patch,
+        model: validated.model,
+        carrier,
+        signal,
+        onLaunched,
+      });
+    },
+  };
 }

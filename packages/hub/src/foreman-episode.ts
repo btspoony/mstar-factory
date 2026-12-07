@@ -420,9 +420,11 @@ export function createForemanEpisodeService(deps: ForemanEpisodeDeps): ForemanEp
       const materialized = attempt === undefined ? null : materializeOverlay(item.launch, attempt.readyDir);
       const bound = materialized === null ? null : overlayArgs(headlessArgs, materialized.patch);
       if (bound === null) {
-        // Without a bound composition the live overlay would launch unchecked: refuse instead.
+        // Without a bound composition the live overlay would launch unchecked. This is the same
+        // post-claim, pre-provider failure as an unproven carrier: no child, one durable outcome,
+        // one alarm keyed by the attempt, and a seal/reclaim.
         hold.release("gone");
-        return refuse(item, "carrier-unavailable");
+        return abortCarrier(carrierUnavailable(carrier, attemptId));
       }
       args = bound;
     }

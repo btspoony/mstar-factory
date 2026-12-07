@@ -1,7 +1,8 @@
-import { existsSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { spawn, type ChildProcess } from "node:child_process";
 import {
@@ -15,7 +16,11 @@ import {
   recordEpisodeProcess,
   type LeaseDb,
 } from "@mstar-factory/node";
+import { contractsFor, overlayRows as parseOverlayRows } from "./dsh/contract.ts";
+import { createResidentLaunch, validateOverlay, type ResidentLaunchInput } from "./dsh/launch-overlay.ts";
 import type { PromptOutcome, PromptResult, SdkOpenOutcome, SdkSession, SdkUsage } from "./dsh/sdk-runner.ts";
+import { PROFILE_PATCHES, loadGeneration } from "./dsh/snapshot.ts";
+import { loadOverlay } from "./dsh/yaml.ts";
 import type { TreeState } from "./dsh/process.ts";
 import {
   EPISODE_WORKING_SET_LIMIT_BYTES,
@@ -1676,5 +1681,94 @@ describe("carrier readiness", () => {
     expect(recorded).toEqual([]);
     expect(rows(db, "outcome").map((row) => row.text)).toContain(OUTCOME_TURN_ABORTED);
     expect(rows(db, "outcome").map((row) => row.text)).not.toContain(OUTCOME_CARRIER_UNAVAILABLE_NO_ALARM);
+  });
+});
+
+describe("resident launch handoff", () => {
+  function carrierFixture(readyDir: string): FactoryCarrier {
+    return {
+      attempt: (attemptId: string) => ({
+        attemptId,
+        mcpEntry: "/hub/factory-mcp/server.ts",
+        pluginEntry: "/hub/dsh/profiles/factory-carrier-plugin.ts",
+        mcpClientEntry: "/managed/runtime/node_modules/@deepseek-ai/dsh-mcp-client/lib/index.js",
+        readyDir,
+        expected: {
+          factoryId: FACTORY,
+          attemptId,
+          serverName: MCP_SERVER_NAME,
+          protocolVersion: MCP_PROTOCOL_VERSION,
+          tools: [MCP_TOOL_NAME],
+        },
+      }),
+      unavailable: () => ({
+        outcome: "aborted" as const,
+        reason: "carrier-unavailable" as const,
+        actionTaken: false as const,
+        providerRequested: false as const,
+        alarm: null,
+        message: OUTCOME_CARRIER_UNAVAILABLE_NO_ALARM,
+      }),
+      recordUnavailableAlarm: () => null,
+      health: (attemptId: string) => ({ attemptId, ready: () => true }),
+    };
+  }
+
+  it("launches the composition captured before the lease wait, with its model", async () => {
+    const db = open(await newDir());
+    const dir = await newDir();
+    const tracked = PROFILE_PATCHES.sdk;
+    if (tracked === null) throw new Error("the tracked sdk profile is missing");
+    const base = readFileSync(tracked, "utf8");
+    const captured = `${base.endsWith("\n") ? base : `${base}\n`}- id: agent-default-model
+  config:
+    provider: mock
+    model: capture-model
+`;
+    const overlay = join(dir, "foreman-sdk.yml");
+    writeFileSync(overlay, captured);
+
+    const generation = loadGeneration();
+    const contracts = contractsFor(generation);
+    const normative = parseOverlayRows(loadOverlay(base));
+    const plugin = fileURLToPath(new URL("./dsh/profiles/factory-carrier-plugin.ts", import.meta.url));
+    const composition = () => validateOverlay(overlay, generation.snapshots.sdk, contracts.sdk, normative, plugin);
+    expect(composition()?.model).toEqual({ provider: "mock", model: "capture-model" });
+
+    const readyDir = join(dir, "ready");
+    mkdirSync(readyDir, { recursive: true, mode: 0o700 });
+    const launched: ResidentLaunchInput[] = [];
+    const handoff = createResidentLaunch({
+      validate: composition,
+      open: (input) => {
+        launched.push(input);
+        return Promise.resolve({ ok: false, code: "LAUNCH_FAILED", reclaim: { pgid: null, treeState: null } });
+      },
+    });
+
+    const lease = createChildLease();
+    const hold = await lease.acquire();
+    if (hold === null) throw new Error("expected a hold");
+    const { episode } = resident(db, {
+      lease,
+      assert: handoff.assert,
+      open: handoff.open,
+      carrier: carrierFixture(readyDir),
+    });
+
+    const pending = episode.submit({ turnId: "turn-1", text: "hello foreman" });
+    // The capture ran before the lease; the replacement model lands while the admission waits.
+    writeFileSync(overlay, captured.replace("capture-model", "replacement-model"));
+    expect(composition()?.model).toEqual({ provider: "mock", model: "replacement-model" });
+    hold.release("gone");
+
+    await expect(pending).resolves.toMatchObject({ status: "admitted" });
+    await idle(episode);
+
+    expect(launched).toHaveLength(1);
+    // The launch loads the captured bytes and names the captured provider/model.
+    expect(launched[0]?.model).toEqual({ provider: "mock", model: "capture-model" });
+    expect(readFileSync(launched[0]?.patch as string, "utf8")).toBe(captured);
+    expect(existsSync(join(readyDir, "factory-carrier-plugin.ts"))).toBe(true);
   });
 });

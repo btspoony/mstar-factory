@@ -138,7 +138,8 @@ function sdkOnlyRowsClassified(headless: ReadonlySet<string>, closure: Readonly<
     name: "sdk-only-rows-classified",
     check: (tree) =>
       rowsOf(tree)
-        .filter((row) => !headless.has(row.id) && !Object.hasOwn(closure, row.id))
+        // A disabled row renders nothing, so it is an extra the boundary permits on both profiles.
+        .filter((row) => !row.disabled && !headless.has(row.id) && !Object.hasOwn(closure, row.id))
         .map((row) => ({ row: row.id, message: `sdk-only row ${row.id} is not classified in sdk-closure.json` })),
   };
 }
@@ -575,13 +576,18 @@ function liveProblems(base: NormalizedTree, rows: readonly OverlayRow[]): RuleVi
   return problems;
 }
 
-/** The model surface a live overlay may reconfigure: `agent-default-model` and the `llm` provider rows. */
-const LIVE_MODEL_SURFACE = /^agent-default-model$|^llm(-|$)/;
+/** The model rows of one pinned base that a live overlay may reconfigure: the default and `llm` rows. */
+const MODEL_ROW = /^agent-default-model$|^llm(-|$)/;
+/** A model row may only supply these top-level fields: `name` names the executable plugin. */
+const MODEL_ROW_FIELDS: Readonly<Record<string, true>> = { id: true, config: true, disabled: true };
+/** The default-model row selects a route: its config carries exactly the provider and model. */
+const DEFAULT_MODEL_FIELDS: Readonly<Record<string, true>> = { provider: true, model: true };
 
 /**
- * A live declaration outside the normative set must be a disabled extra row or part of the model
- * surface: an extra enabled id, or a reconfigured pinned row the profile never patches, could mount a
- * capability the boundary never reviewed.
+ * A live declaration outside the normative set must be a disabled extra row, or the permitted config
+ * surface of a model row the pinned base already carries. Every other enabled id — an added plugin, a
+ * reconfigured pinned row — could mount a capability the boundary never reviewed. A model row may not
+ * carry another field, and the default-model row may not carry another config key.
  */
 function unclassifiedRows(
   base: NormalizedTree,
@@ -592,16 +598,45 @@ function unclassifiedRows(
   const normative = new Set(normativeRows.map((entry) => entry.row["id"] as string));
   return liveRows.flatMap((entry) => {
     const id = entry.row["id"] as string;
-    if (normative.has(id) || LIVE_MODEL_SURFACE.test(id) || entry.row["disabled"] === true) return [];
-    return [
-      {
+    if (normative.has(id) || entry.row["disabled"] === true) return [];
+    if (!pinned.has(id)) {
+      return [
+        {
+          rule: "overlay-classified-rows",
+          row: id,
+          message: `the launch overlay enables row ${id}, which no pinned profile row declares`,
+        },
+      ];
+    }
+    if (!MODEL_ROW.test(id)) {
+      return [
+        {
+          rule: "overlay-classified-rows",
+          row: id,
+          message: `the launch overlay reconfigures row ${id}, which the pinned profile does not patch`,
+        },
+      ];
+    }
+    const problems: RuleViolation[] = [];
+    for (const field of Object.keys(entry.row)) {
+      if (Object.hasOwn(MODEL_ROW_FIELDS, field)) continue;
+      problems.push({
         rule: "overlay-classified-rows",
         row: id,
-        message: pinned.has(id)
-          ? `the launch overlay reconfigures row ${id}, which the pinned profile does not patch`
-          : `the launch overlay enables row ${id}, which no pinned profile row declares`,
-      },
-    ];
+        message: `the launch overlay sets ${field} on model row ${id}`,
+      });
+    }
+    if (id === "agent-default-model" && isPlainObject(entry.row["config"])) {
+      for (const key of Object.keys(entry.row["config"])) {
+        if (Object.hasOwn(DEFAULT_MODEL_FIELDS, key)) continue;
+        problems.push({
+          rule: "overlay-classified-rows",
+          row: id,
+          message: `the launch overlay sets ${key} on the default model row`,
+        });
+      }
+    }
+    return problems;
   });
 }
 

@@ -2036,6 +2036,16 @@ describe("hub episode wiring", () => {
         name: "enabled row outside the pinned boundary",
         text: `${sdkText}\n- id: timer\n  config:\n    tickMs: 1\n`,
       },
+      {
+        profile: "headless" as const,
+        name: "model row names another plugin",
+        text: `${headlessText}\n- id: llm-pi-ai\n  name: '@deepseek-ai/dsh-extra'\n`,
+      },
+      {
+        profile: "sdk" as const,
+        name: "model row names another plugin",
+        text: `${sdkText}\n- id: llm-pi-ai\n  name: '@deepseek-ai/dsh-extra'\n`,
+      },
     ];
     for (const item of cases) {
       const source = item.profile === "headless" ? headlessText : sdkText;
