@@ -2,7 +2,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, w
 import { getEventListeners } from "node:events";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { factoryId } from "@mstar-factory/node";
 import { guardedEnv } from "./guard.ts";
 import { openManagedHome, resolveManagedHome, type ManagedHome } from "./managed-home.ts";
@@ -535,6 +535,38 @@ process.stdin.on("end", () => {
     expect(existsSync(join(carrier.readyDir, "dsh-ready.json"))).toBe(false);
     // The unadmitted child was killed before its stdin handler could see any byte.
     expect(outcome.stderr).not.toContain('"violation":true');
+  });
+
+  it("writes no stdin when the deadline crosses during the read", async () => {
+    writeReadinessBin({ delayMs: 0 });
+    const carrier = launch();
+    const realNow = performance.now.bind(performance);
+    // The clock jumps past the admission bound the moment both proofs exist: the read succeeded,
+    // but the handoff recheck must see the crossed launch-relative deadline.
+    let crossed = false;
+    const spy = vi.spyOn(performance, "now").mockImplementation(() => {
+      if (!crossed && existsSync(join(carrier.readyDir, "dsh-ready.json"))) crossed = true;
+      return realNow() + (crossed ? 10_000 : 0);
+    });
+    try {
+      const outcome = await runner.run({
+        args: [],
+        stdin: "task input",
+        deadlineMs: 30_000,
+        carrier,
+        factoryContext: factoryContext(),
+        readinessWaitMs: 1_000,
+      });
+
+      expect(outcome.ok).toBe(false);
+      if (outcome.ok) return;
+      expect(outcome.code).toBe("CARRIER_UNAVAILABLE");
+      expect(outcome.stdout).not.toContain("task input");
+      // Both proofs were written by the child: the refusal is the crossed deadline, not a missing proof.
+      expect(existsSync(join(carrier.readyDir, "dsh-ready.json"))).toBe(true);
+    } finally {
+      spy.mockRestore();
+    }
   });
 
   it("writes no stdin when the invalidation lands after the proofs", async () => {

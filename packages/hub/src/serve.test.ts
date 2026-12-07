@@ -1671,24 +1671,28 @@ describe("hub episode wiring", () => {
     }
   });
 
-  it("refuses admission when the managed client target moved after construction", async () => {
+  it("refuses admission when the managed client target moves out of the home after construction", async () => {
     const handedOver = await managedRuntime();
     const state = stateDir();
     const entry = fakeMcpClientEntry(handedOver);
+    // No `mcpClientEntry` seam: the production resolver is the code under test.
     const hub = await startListener(
       { dir: state },
       0,
-      trackingSeams({
-        runtime: handedOver,
-        createSignin: () => stubSignin(),
-        mcpClientEntry: entry,
-      }),
+      trackingSeams({ runtime: handedOver, createSignin: () => stubSignin() }),
     );
     try {
       const factory = factoryId("factory-1");
-      // Replace the resolved target with a non-file: the per-admission recheck must refuse.
-      rmSync(entry);
-      mkdirSync(entry);
+      // Replace the package with a symlink pointing outside the home: `createRequire` still resolves
+      // it (package.json is readable) but `realpathSync` lands outside, so the recheck refuses.
+      const outside = join(state, "outside-client");
+      mkdirSync(join(outside, "lib"), { recursive: true });
+      writeFileSync(join(outside, "lib", "index.js"), "export class McpClientHost {}\n");
+      writeFileSync(join(outside, "package.json"), JSON.stringify({ name: "@deepseek-ai/dsh-mcp-client", main: "lib/index.js" }));
+      const pkg = dirname(entry);
+      rmSync(pkg, { recursive: true, force: true });
+      symlinkSync(outside, pkg);
+
       const turn = await hub.episodes!.turn!({ factoryId: factory, turnId: "turn-1", text: "hello" });
       expect(turn).toEqual({ status: "refused", reason: "carrier-unavailable" });
     } finally {

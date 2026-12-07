@@ -1461,6 +1461,35 @@ describe("carrier readiness", () => {
     expect(episodeTransitions(db)).toEqual(["opened", "sealed", "reclaimed"]);
   });
 
+  it("records the loss and reclaims instead of idle-sealing when the carrier died", async () => {
+    const db = open(await newDir());
+    const recorded: string[] = [];
+    let healthy = true;
+    const session = carrierSession(() => healthy, "resident:1:1");
+    let episode!: ResidentEpisode;
+    vi.useFakeTimers();
+    try {
+      episode = resident(db, { carrier: fakeCarrier(recorded), session }).episode;
+      await episode.submit({ turnId: "turn-1", text: "hello" });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(episode.state().inFlight).toBe(false);
+
+      // The connection dies with no submit in flight: the real idle callback must not discard it.
+      healthy = false;
+      await vi.advanceTimersByTimeAsync(EPISODE_BOUNDS.idleBoundMs);
+
+      expect(recorded).toEqual(["resident:1:1"]);
+      expect(session.closeCalls).toBe(1);
+      expect(episode.isOpen()).toBe(false);
+      expect(episodeTransitions(db)).toEqual(["opened", "sealed", "reclaimed"]);
+      // A dead carrier is a recorded failure, never an idle rotation.
+      expect(rows(db, "outcome").map((row) => row.text)).toEqual([OUTCOME_ROTATED["turn-failed"]]);
+      expect(rows(db, "outcome").map((row) => row.text)).not.toContain(OUTCOME_ROTATED["idle-bound"]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("records the alarm without opening when the attempt directory fails", async () => {
     const db = open(await newDir());
     const recorded: string[] = [];

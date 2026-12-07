@@ -43,7 +43,12 @@ function installedDsh(): string | null {
   return version === DSH_PIN.version ? bin : null;
 }
 
-const PINNED = DSH_BIN !== null && existsSync(DSH_BIN);
+if (DSH_BIN === null || !existsSync(DSH_BIN)) {
+  throw new Error(
+    "MSTAR_TEST_DSH_EXECUTABLE must point at the installed @deepseek-ai/dsh " +
+      `${DSH_PIN.version} lib/bin.js; this suite does not skip a missing pinned runtime`,
+  );
+}
 const dirs: string[] = [];
 const children: ChildProcess[] = [];
 
@@ -295,7 +300,7 @@ async function startRig(options: {
   };
 }
 
-describe.skipIf(!PINNED)(`factory carrier over pinned dsh ${DSH_PIN.version}`, () => {
+describe(`factory carrier over pinned dsh ${DSH_PIN.version}`, () => {
   it("withholds admission when tools/list never answers through the client deadline", async () => {
     const rig = await startRig({ withholdList: true });
     try {

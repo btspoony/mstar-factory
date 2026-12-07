@@ -4,7 +4,7 @@
  */
 import { factoryContextEnv, type FactoryRuntimeContext } from "@mstar-factory/node";
 import { awaitCarrierReceipt, type CarrierLaunch } from "../factory-carrier.ts";
-import { acceptCarrierReady } from "../factory-mcp/readiness.ts";
+import { acceptCarrierReady, admissionExpired, READINESS_WAIT_MS } from "../factory-mcp/readiness.ts";
 import { carrierEnv, guardedEnv } from "./guard.ts";
 import type { ManagedHome } from "./managed-home.ts";
 import { collectTree, isAborted, launchTree, OUTPUT_LIMIT_BYTES, type TreeChild } from "./process.ts";
@@ -148,9 +148,12 @@ export function createRunner(target: RunnerTarget): DshRunner {
 
       // The task input waits behind the attempt's dual proof: the server's health receipt alone is
       // not admission, so no prompt or stdin write may reach dsh before the plugin acknowledged the
-      // registered generation. A missing tree ends the wait early.
+      // registered generation. A missing tree ends the wait early. The one launch-relative deadline
+      // is anchored here and handed to the wait and to the pre-input recheck: neither starts a
+      // second window.
       let carrierReady = true;
       let exited = false;
+      const admissionDeadline = performance.now() + (request.readinessWaitMs ?? READINESS_WAIT_MS);
       if (request.carrier !== undefined) {
         void child.exited.then(
           () => {
@@ -165,18 +168,21 @@ export function createRunner(target: RunnerTarget): DshRunner {
           expected: request.carrier.expected,
           ...(request.readinessWaitMs === undefined ? {} : { timeoutMs: request.readinessWaitMs }),
           ...(cancel === undefined ? {} : { signal: cancel }),
+          deadline: admissionDeadline,
           stop: () => exited,
         });
         carrierReady = verdict.ok;
         if (!carrierReady) child.terminate("SIGKILL");
       }
 
-      // The admission checks repeat immediately before the input: a cancel, a dead tree, or a
-      // closed receipt that landed after the read must not be outrun by the task input.
+      // The admission checks repeat immediately before the input, against the same launch-relative
+      // deadline: a cancel, a dead tree, a crossed deadline, or a closed receipt that landed after
+      // the read must not be outrun by the task input.
       if (carrierReady && request.carrier !== undefined) {
         carrierReady =
           cancel?.aborted !== true &&
           !exited &&
+          !admissionExpired(admissionDeadline) &&
           acceptCarrierReady(request.carrier.readyDir, request.carrier.expected).ok;
         if (!carrierReady) child.terminate("SIGKILL");
       }

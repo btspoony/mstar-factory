@@ -4,8 +4,7 @@
  * pinned host's shape (`ready`, `current()`, `onChange()`, `registers()`, `dispose()`), so every case
  * here is deterministic and no child process, provider, or device is involved.
  */
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { dirname } from "node:path";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -289,10 +288,7 @@ describe("factory carrier plugin server proof", () => {
   });
 
   it("refuses to acknowledge a mismatched server health receipt", async () => {
-    const host = startPlugin();
-    await host.activate({ serverProof: false });
-    await host.mountedAt;
-    // A server proof for another attempt is not this attempt's health evidence.
+    // A server proof for another attempt is written first; activation then proves the client.
     writeFileSync(
       receiptPath("mcp-ready.json"),
       JSON.stringify({
@@ -304,27 +300,33 @@ describe("factory carrier plugin server proof", () => {
         readyAt: new Date().toISOString(),
       }),
     );
-    // The plugin already decided; a fresh attempt is the only recovery.
+    const host = startPlugin();
+    await host.activate({ serverProof: false });
+
+    // The plugin saw a server proof, but not this attempt's: no acknowledgement, closed, exit.
     expect(existsSync(receiptPath("dsh-ready.json"))).toBe(false);
+    expect(JSON.parse(readFileSync(receiptPath("dsh-closed.json"), "utf8"))).toMatchObject({
+      reason: "startup-failed",
+    });
+    expect(host.exits).toEqual([1]);
+    expect(await host.preStep()).toEqual({ kind: "reject" });
   });
 });
 
 describe("factory carrier plugin closed-write failure", () => {
-  it("still requests exit and disposes when the closed receipt cannot be written", async () => {
+  it("still requests exit and disposes when the closed write throws at staging", async () => {
     const host = startPlugin();
     await host.activate();
-    // Replace the attempt directory with a file: every later write under it fails.
-    const parent = dirname(readyDir);
-    rmSync(readyDir, { recursive: true, force: true });
-    writeFileSync(readyDir, "not a directory");
-
+    // The codec stages at `<target>.<pid>.tmp`; a directory there makes that write throw (EISDIR),
+    // so the failure is a real exception, not the "refused" branch.
+    mkdirSync(`${receiptPath("dsh-closed.json")}.${process.pid}.tmp`);
     host.publish({ state: "failed", reason: "reconnect-disabled" });
     await host.dispose();
 
-    // The exit is not suppressed by the failed evidence write, and cleanup still ran.
+    // The exit is not suppressed by the thrown evidence write, and cleanup still ran.
     expect(host.exits).toEqual([1]);
     expect(host.disposed).toBe(1);
-    expect(existsSync(join(parent, "dsh-closed.json"))).toBe(false);
+    expect(existsSync(receiptPath("dsh-closed.json"))).toBe(false);
   });
 });
 

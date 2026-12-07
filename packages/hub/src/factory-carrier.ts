@@ -181,6 +181,8 @@ export async function awaitCarrierReceipt(input: {
   readonly signal?: AbortSignal;
   /** The channel died (child exited or the wire latched): stop waiting on a proof that cannot come. */
   readonly stop?: () => boolean;
+  /** The one launch-relative admission bound the caller will also recheck at handoff. */
+  readonly deadline?: number;
 }): Promise<ReceiptVerdict> {
   return awaitCarrierReady(input);
 }

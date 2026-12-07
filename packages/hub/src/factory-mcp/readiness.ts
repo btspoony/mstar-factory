@@ -34,12 +34,17 @@ export async function awaitCarrierReady(input: {
   readonly signal?: AbortSignal;
   /** The channel died (child exited or the wire latched): stop waiting on a proof that cannot come. */
   readonly stop?: () => boolean;
+  /**
+   * The one launch-relative admission bound, in `performance.now()` units. The caller that must
+   * recheck at handoff passes the same value, so a second read cannot start a second window.
+   */
+  readonly deadline?: number;
 }): Promise<ReceiptVerdict> {
   const timeoutMs = input.timeoutMs ?? READINESS_WAIT_MS;
   const pollMs = input.pollMs ?? 50;
   const immediate = timeoutMs <= 0;
   // `performance.now()` is monotonic: a wall-clock jump cannot extend the admission bound.
-  const deadline = performance.now() + Math.max(0, timeoutMs);
+  const deadline = input.deadline ?? performance.now() + Math.max(0, timeoutMs);
   for (;;) {
     const terminal = terminalRefusal(input);
     if (terminal !== null) return { ok: false, reason: terminal };
@@ -59,6 +64,11 @@ export async function awaitCarrierReady(input: {
     if (remaining <= 0) return verdict;
     await delay(Math.min(pollMs, remaining));
   }
+}
+
+/** Whether the launch-relative admission bound has already passed at `now`. */
+export function admissionExpired(deadline: number, now = performance.now()): boolean {
+  return now >= deadline;
 }
 
 function terminalRefusal(input: {

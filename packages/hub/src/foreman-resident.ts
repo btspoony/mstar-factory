@@ -24,6 +24,7 @@ import { redact } from "./dsh/redact.ts";
 import type { PromptOutcome, PromptResult, SdkOpenOutcome, SdkSession } from "./dsh/sdk-runner.ts";
 import {
   carrierUnavailable,
+  type CarrierHealth,
   type CarrierLaunch,
   type CarrierUnavailableOutcome,
   type FactoryCarrier,
@@ -424,12 +425,35 @@ export function createResidentEpisode(deps: ResidentDeps): ResidentEpisode {
     await ensureReclaim(pendingSeal ?? reason);
   };
 
+  /**
+   * The cached generation's carrier proof, or `undefined` when there is no cached session. The
+   * pinned client keeps its tools registered after a disconnect, so this pair is the only evidence.
+   */
+  const cachedHealth = (): CarrierHealth | undefined => episode?.session?.carrier;
+
+  /** One deduplicated alarm for a generation the probe already proved dead. */
+  const alarmDead = (attemptId: string): void => {
+    try {
+      carrier?.recordUnavailableAlarm(attemptId);
+    } catch {
+      // Unconfirmed alarm persistence still refuses: the turn must not reach a dead carrier.
+    }
+  };
+
   const armIdle = (): void => {
     clearIdle();
     if (stopping || episode === null) return;
     const timer = setTimeout(() => {
       idleTimer = null;
       if (stopping || episode === null || admitting !== null || inFlight) return;
+      // A dead carrier is not an idle episode: sealing it as idle-bound would discard the evidence
+      // and leave a generation whose loss was never recorded. Record the alarm, seal, and reclaim.
+      const health = cachedHealth();
+      if (health !== undefined && !health.ready()) {
+        alarmDead(health.attemptId);
+        void seal("turn-failed").catch(() => alarm("resident idle seal failed"));
+        return;
+      }
       void seal("idle-bound").catch(() => alarm("resident idle seal failed"));
     }, EPISODE_BOUNDS.idleBoundMs);
     timer.unref?.();
@@ -562,13 +586,9 @@ export function createResidentEpisode(deps: ResidentDeps): ResidentEpisode {
     // client keeps its tools registered after a disconnect, so only the receipt pair proves liveness.
     // One deduplicated alarm is recorded and the pre-provider `providerRequested: false` copy is not
     // reused: this episode already performed a provider request.
-    const health = episode?.session?.carrier;
+    const health = cachedHealth();
     if (health !== undefined && !health.ready()) {
-      try {
-        carrier?.recordUnavailableAlarm(health.attemptId);
-      } catch {
-        // Unconfirmed alarm persistence still refuses: the turn must not reach a dead carrier.
-      }
+      alarmDead(health.attemptId);
       await seal("turn-failed");
       return refuse("carrier-unavailable");
     }

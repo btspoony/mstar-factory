@@ -121,6 +121,8 @@ export function apply(ctx: FactoryCarrierPluginContext, config: PluginConfig = {
    * suppress the exit or the cleanup that follows, and `sealed` records only what was written.
    */
   let sealed: ClosedReason | null = null;
+  /** Whether this generation published its acknowledgement; only then is `disposed` meaningful. */
+  let ready = false;
   const close = (reason: ClosedReason): void => {
     open = false;
     if (sealed !== null) return;
@@ -197,6 +199,7 @@ export function apply(ctx: FactoryCarrierPluginContext, config: PluginConfig = {
           tools: [MCP_TOOL_NAME],
         });
         if (written === "refused") throw new Error("the client readiness receipt was not written");
+        ready = true;
         open = true;
       } catch (cause) {
         process.stderr.write(`factory-carrier: ${message(cause)}\n`);
@@ -205,9 +208,18 @@ export function apply(ctx: FactoryCarrierPluginContext, config: PluginConfig = {
     })();
 
     return () => {
-      // Normal disposal is not a failure: it records no connection loss and requests no exit.
+      // Normal disposal of a generation that never opened is not evidence about this attempt: a
+      // fiber that reloads before readiness must not write a closed receipt the replacement would
+      // then refuse. Only a ready generation leaves the monotonic `disposed` marker behind.
       disposed = true;
+      open = false;
       unsubscribe?.();
+      if (sealed === null && !ready) {
+        void instance?.dispose().catch(() => {
+          // The runtime's own shutdown bound owns the cleanup proof.
+        });
+        return;
+      }
       close("disposed");
       void instance?.dispose().catch(() => {
         // The runtime's own shutdown bound owns the cleanup proof.
