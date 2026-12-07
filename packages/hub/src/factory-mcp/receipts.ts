@@ -367,7 +367,12 @@ function writeReadyReceipt(target: string, landedPath: string, expected: ReadyRe
   }
 
   const staging = `${target}.${process.pid}.tmp`;
-  writeFileSync(staging, JSON.stringify(expected), { mode: 0o600 });
+  try {
+    writeFileSync(staging, JSON.stringify(expected), { mode: 0o600 });
+  } catch {
+    // ENOSPC/EACCES/ENOENT on the staging file publishes nothing; never an escaping error.
+    return "refused";
+  }
   try {
     // A hard link refuses to replace a receipt another process created between the check and here.
     linkSync(staging, target);
@@ -519,7 +524,11 @@ export function writeClosedReceipt(input: {
   };
   if (existsSync(target)) return same() ? "kept" : "refused";
   const staging = `${target}.${process.pid}.tmp`;
-  writeFileSync(staging, JSON.stringify(receipt), { mode: 0o600 });
+  try {
+    writeFileSync(staging, JSON.stringify(receipt), { mode: 0o600 });
+  } catch {
+    return "refused";
+  }
   try {
     linkSync(staging, target);
   } catch (cause) {

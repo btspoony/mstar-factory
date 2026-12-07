@@ -188,12 +188,19 @@ export async function activateFactoryMcpServer(
     const protocolVersion = server.getNegotiatedProtocolVersion();
     if (owner !== null && protocolVersion !== undefined) {
       // Server-health evidence only: the client's registration acknowledgement is what admits input.
-      const written = writeServerReadyReceipt({
-        readyDir,
-        factoryId: owner.factoryId,
-        protocolVersion,
-        tools: [MCP_TOOL_NAME],
-      });
+      // A staging write that throws (ENOSPC/EACCES/ENOENT) must not reject the one request that
+      // proves readiness: the receipt is simply not written and the gate refuses as before.
+      let written: ReturnType<typeof writeServerReadyReceipt>;
+      try {
+        written = writeServerReadyReceipt({
+          readyDir,
+          factoryId: owner.factoryId,
+          protocolVersion,
+          tools: [MCP_TOOL_NAME],
+        });
+      } catch {
+        written = "refused";
+      }
       if (written === "refused") {
         process.stderr.write("factory-mcp: the readiness receipt was not written\n");
       } else if (written === "unproven") {
