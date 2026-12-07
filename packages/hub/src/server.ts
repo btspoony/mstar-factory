@@ -9,6 +9,8 @@ import {
   landCell,
   listArchiveEntries,
   ok,
+  type AlarmPage,
+  type AlarmProjection,
   type Cell,
   type DomainError,
   type DomainErrorCode,
@@ -20,6 +22,7 @@ import {
   type LeaseDb,
   type Result,
 } from "@mstar-factory/node";
+import { handleAlarmRoute } from "./alarms-routes.ts";
 import { authorize } from "./auth.ts";
 import type { Bus } from "./bus.ts";
 import { redact } from "./dsh/redact.ts";
@@ -67,6 +70,31 @@ export interface HubDeps {
   readonly signin?: SigninService;
   /** Absent when no managed runtime was handed over: a landing succeeds without waking an episode. */
   readonly episodes?: ForemanEpisodeService;
+  /**
+   * The operator alarm surface over the factory notepads. Absent under `pnpm dev`: the read and
+   * acknowledgement routes then answer `ALARMS_UNAVAILABLE` instead of inventing state.
+   */
+  readonly alarms?: AlarmAccess;
+  /**
+   * The Hub startup `MSTAR_OPERATOR_ID`, already validated. Absent when missing or invalid, which
+   * refuses acknowledgement; it is never read from a request or forwarded to dsh/MCP/model.
+   */
+  readonly operatorId?: string;
+}
+
+/**
+ * The Hub's only alarm capability: reads and acknowledgements inside one factory's own notepad.
+ * There is no create route and no model-visible tool; the factory-tools core writes alarms.
+ */
+export interface AlarmAccess {
+  list(
+    factoryId: FactoryId,
+    options?: { readonly limit?: number; readonly after?: { readonly createdAt: string; readonly alarmId: string } },
+  ): Result<AlarmPage>;
+  acknowledge(
+    factoryId: FactoryId,
+    input: { readonly alarmId: string; readonly operatorId: string },
+  ): Result<AlarmProjection>;
 }
 
 export interface ServerHandle {
@@ -134,7 +162,7 @@ function pendingKey(factoryIdValue: string, cellIdValue: string): string {
   return `${factoryIdValue}/${cellIdValue}`;
 }
 
-function json(res: ServerResponse, status: number, body: unknown): void {
+export function json(res: ServerResponse, status: number, body: unknown): void {
   const payload = JSON.stringify(body);
   res.writeHead(status, {
     "content-type": "application/json",
@@ -147,7 +175,7 @@ function fail(res: ServerResponse, error: DomainError): void {
   json(res, STATUS[error.code], { error });
 }
 
-function reject(
+export function reject(
   res: ServerResponse,
   status: number,
   code: string,
@@ -161,7 +189,11 @@ function reject(
 const MAX_BODY_BYTES = 1024 * 1024;
 
 /** The body is JSON or it is refused; an object is the only shape a route reads. */
-function readJson(request: IncomingMessage): Promise<Result<Record<string, unknown>>> {
+function readJson(
+  request: IncomingMessage,
+  // A fieldless route declares the body itself optional; every other route requires one.
+  options: { readonly emptyAsEmptyObject?: boolean } = {},
+): Promise<Result<Record<string, unknown>>> {
   return new Promise((settle) => {
     const chunks: Buffer[] = [];
     let size = 0;
@@ -185,9 +217,15 @@ function readJson(request: IncomingMessage): Promise<Result<Record<string, unkno
       settle(err("CHARTER_INVALID", "the request body was not received", {})),
     );
     request.on("end", () => {
+      const raw = Buffer.concat(chunks).toString("utf8");
+      // No body at all is the empty field set, so "no fields" and "no body" agree on those routes.
+      if (options.emptyAsEmptyObject === true && raw === "") {
+        settle(ok({}));
+        return;
+      }
       let body: unknown;
       try {
-        body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+        body = JSON.parse(raw);
       } catch {
         settle(err("CHARTER_INVALID", "the request body is not JSON", {}));
         return;
@@ -608,6 +646,27 @@ async function handle(
     deps.store.putFactory(created.value);
     deps.bus.emit({ type: "factory.created", factory: created.value });
     json(res, 201, created.value);
+    return;
+  }
+
+  // The two operator alarm routes live in their own module; one dispatch answers both.
+  if (
+    await handleAlarmRoute(
+      {
+        store: deps.store,
+        ...(deps.alarms === undefined ? {} : { alarms: deps.alarms }),
+        ...(deps.operatorId === undefined ? {} : { operatorId: deps.operatorId }),
+        refuse: refused,
+        fail: (error) => fail(res, error),
+        findFactory,
+        readJson,
+      },
+      req,
+      res,
+      method,
+      segments,
+    )
+  ) {
     return;
   }
 

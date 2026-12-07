@@ -1,0 +1,429 @@
+import { execFile } from "node:child_process";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
+import { afterEach, describe, expect, it } from "vitest";
+import { listAlarms, type AlarmProjection } from "../workspace/alarm-log.js";
+import { openFactoryNotepad, type FactoryNotepadOwner } from "../workspace/factory-notepad.js";
+import { resolveFactoryRuntimeContext } from "../workspace/factory-runtime-context.js";
+import { escalateToHuman, type EscalationResult } from "../workspace/factory-tools.js";
+import { listPendingIntents } from "../workspace/intent-log.js";
+import { cli } from "./factory-tools.js";
+
+const execFileAsync = promisify(execFile);
+const CLI_PATH = fileURLToPath(new URL("./factory-tools.ts", import.meta.url));
+
+const dirs: string[] = [];
+const owners: FactoryNotepadOwner[] = [];
+
+function newStateDir(): string {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), "mstar-factory-tools-cli-")));
+  dirs.push(dir);
+  return dir;
+}
+
+/** Creates the factory root the CLI now requires: it refuses an id whose root is not on disk. */
+function seedFactory(stateDir: string, factoryId = "factory-1"): void {
+  const resolved = resolveFactoryRuntimeContext({ stateDir, factoryId });
+  if (!resolved.ok) throw new Error(resolved.error.message);
+}
+
+function openOwner(stateDir: string, factoryId = "factory-1"): FactoryNotepadOwner {
+  const resolved = resolveFactoryRuntimeContext({ stateDir, factoryId });
+  if (!resolved.ok) throw new Error(resolved.error.message);
+  const owner = openFactoryNotepad(resolved.value);
+  owners.push(owner);
+  return owner;
+}
+
+function argvFor(stateDir: string, requestId: string, reasonCode: string): string[] {
+  return [
+    "--state-dir",
+    stateDir,
+    "--factory-id",
+    "factory-1",
+    "--request-id",
+    requestId,
+    "--reason-code",
+    reasonCode,
+  ];
+}
+
+interface Run {
+  readonly code: number;
+  readonly raw: string;
+  readonly body: Record<string, unknown>;
+}
+
+function run(argv: readonly string[]): Run {
+  let raw = "";
+  const code = cli(argv, (text) => {
+    raw += text;
+  });
+  return {
+    code,
+    raw,
+    // Usage output is not JSON; reading the body on a usage run is a test bug, not a CLI state.
+    get body(): Record<string, unknown> {
+      return JSON.parse(raw) as Record<string, unknown>;
+    },
+  };
+}
+
+function count(owner: FactoryNotepadOwner, table: "factory_intent_log" | "factory_alarm_log"): number {
+  const row = owner.db.connection
+    .prepare(`SELECT COUNT(*) AS count FROM ${table}`)
+    .get() as unknown as { readonly count: number };
+  return row.count;
+}
+
+/**
+ * The intent states as a multiset. Two rows written in the same millisecond share a `created_at`, so
+ * neither row order nor `ORDER BY created_at` names a stable sequence; only membership is asserted.
+ */
+function intentStates(owner: FactoryNotepadOwner): readonly string[] {
+  const rows = owner.db.connection
+    .prepare("SELECT state FROM factory_intent_log")
+    .all() as unknown as { readonly state: string }[];
+  return rows.map((row) => row.state).sort();
+}
+
+function alarms(owner: FactoryNotepadOwner): readonly AlarmProjection[] {
+  return listAlarms(owner.db, owner.factoryId).alarms;
+}
+
+/** The receipt shape both adapters must share; ids/timestamps stay per record. */
+function logical(result: EscalationResult): Record<string, unknown> {
+  return {
+    operation: result.operation,
+    status: result.status,
+    code: result.code,
+    factoryId: result.factoryId,
+    requestId: result.requestId,
+    hasIntent: result.intentId !== null,
+    alarm:
+      result.alarm === null
+        ? null
+        : {
+            type: result.alarm.type,
+            code: result.alarm.code,
+            reasonCode: result.alarm.reasonCode,
+            message: result.alarm.message,
+            state: result.alarm.state,
+            intentBound: result.alarm.intentId === result.intentId,
+            occurrenceBound: result.alarm.occurrenceId === result.intentId,
+          },
+  };
+}
+
+/** The copy with its durable id replaced, so two records can be compared as one receipt. */
+function withoutAlarmId(result: EscalationResult): string {
+  return result.alarm === null ? result.message : result.message.replace(result.alarm.alarmId, "{alarmId}");
+}
+
+afterEach(() => {
+  for (const owner of owners.splice(0)) owner.close();
+  for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
+});
+
+describe("factory-tools cli", () => {
+  it("accepts exactly the four operator flags and nothing else", () => {
+    const stateDir = newStateDir();
+    const base = argvFor(stateDir, "req-usage", "ACTION_REQUIRED");
+    const usageCases: readonly (readonly string[])[] = [
+      [],
+      base.slice(0, -1),
+      [...base, "--summary", "legacy"],
+      [...base, "--message", "legacy"],
+      [...base, "--detail", "legacy"],
+      [...base, "--factory-dir", "/tmp/elsewhere"],
+      [...base, "--reason-code", "BLOCKED"],
+      // A known flag where a value belongs is a missing value, not a value.
+      ["--state-dir", "--factory-id", ...base],
+      ["positional", ...base],
+      ["--help", ...base],
+    ];
+    for (const argv of usageCases) {
+      const { code, raw } = run(argv);
+      expect(code, JSON.stringify(argv)).toBe(2);
+      expect(raw).toContain("usage: factory-tools");
+    }
+    expect(existsSync(join(stateDir, "factories"))).toBe(false);
+  });
+
+  it("applies the core input rule before creating any factory state", () => {
+    const stateDir = newStateDir();
+    const cases: readonly (readonly string[])[] = [
+      argvFor(stateDir, "req-fresh", "CARRIER_UNAVAILABLE"),
+      argvFor(stateDir, "req-fresh", "RECONCILIATION_REQUIRED"),
+      argvFor(stateDir, "req-fresh", "action_required"),
+      argvFor(stateDir, "req-fresh", "ACTION_REQUIRED "),
+      argvFor(stateDir, "x".repeat(129), "ACTION_REQUIRED"),
+      argvFor(stateDir, " req-fresh", "ACTION_REQUIRED"),
+    ];
+    for (const argv of cases) {
+      const { code, raw } = run(argv);
+      expect(code, JSON.stringify(argv)).toBe(2);
+      expect(raw).toContain("usage: factory-tools");
+    }
+    expect(existsSync(join(stateDir, "factories"))).toBe(false);
+  });
+
+  it("accepts a request id that starts with -- because the core owns the value boundary", () => {
+    const stateDir = newStateDir();
+    seedFactory(stateDir);
+    const { code, body } = run(argvFor(stateDir, "--req-1", "ACTION_REQUIRED"));
+    expect(code).toBe(0);
+    expect(body.status).toBe("escalated");
+    expect(body.requestId).toBe("--req-1");
+    expect(count(openOwner(stateDir), "factory_alarm_log")).toBe(1);
+  });
+
+  it("prints the usage for --help and writes nothing", () => {
+    const { code, raw } = run(["--help"]);
+    expect(code).toBe(0);
+    expect(raw.trim()).toBe(
+      "usage: factory-tools --state-dir <dir> --factory-id <id> --request-id <id> --reason-code <code>",
+    );
+  });
+
+  it("escalates once, reports the duplicate, and refuses a changed reason code", () => {
+    const stateDir = newStateDir();
+    seedFactory(stateDir);
+    const first = run(argvFor(stateDir, "req-cli", "ACTION_REQUIRED"));
+    expect(first.code).toBe(0);
+    expect(first.body.status).toBe("escalated");
+    expect(first.body.factoryId).toBe("factory-1");
+    expect(first.body.requestId).toBe("req-cli");
+    const alarm = first.body.alarm as AlarmProjection;
+
+    const second = run(argvFor(stateDir, "req-cli", "ACTION_REQUIRED"));
+    expect(second.code).toBe(0);
+    expect(second.body.status).toBe("duplicate");
+    expect(second.body.intentId).toBe(first.body.intentId);
+    expect(second.body.alarm).toEqual(first.body.alarm);
+
+    const conflict = run(argvFor(stateDir, "req-cli", "BLOCKED"));
+    expect(conflict.code).toBe(1);
+    expect(conflict.body.status).toBe("refused");
+    expect(conflict.body.code).toBe("INTENT_IDEMPOTENCY_CONFLICT");
+    expect(conflict.body.message).toBe(
+      "Request req-cli was already used for a different escalation. No new alarm was recorded.",
+    );
+
+    const invalid = run(argvFor(stateDir, "req-cli-2", "CARRIER_UNAVAILABLE"));
+    expect(invalid.code).toBe(2);
+    expect(invalid.raw).toContain("usage: factory-tools");
+
+    const owner = openOwner(stateDir);
+    expect(count(owner, "factory_intent_log")).toBe(1);
+    expect(count(owner, "factory_alarm_log")).toBe(1);
+    expect(listPendingIntents(owner.db)).toEqual([]);
+    expect(alarms(owner)[0]?.alarmId).toBe(alarm.alarmId);
+  });
+
+  it("refuses a factory id with no existing root without creating one", () => {
+    const stateDir = newStateDir();
+    const { code, body } = run(argvFor(stateDir, "req-unknown", "ACTION_REQUIRED"));
+    expect(code).toBe(1);
+    const error = body.error as { readonly code: string };
+    expect(error.code).toBe("FACTORY_ROOT_UNSAFE");
+    expect(existsSync(join(stateDir, "factories"))).toBe(false);
+    expect(body.status).toBeUndefined();
+  });
+
+  it("reconciles a crashed escalation before recording a new one", () => {
+    const stateDir = newStateDir();
+    const owner = openOwner(stateDir);
+    // The reachable crash window: a pending escalate_to_human intent with its durable alarm, uncommitted.
+    owner.db.connection.exec(
+      "CREATE TRIGGER block_commit BEFORE UPDATE ON factory_intent_log BEGIN SELECT RAISE(ABORT, 'commit blocked'); END",
+    );
+    const crashed = escalateToHuman(owner, { requestId: "req-crash", reasonCode: "BLOCKED" });
+    owner.db.connection.exec("DROP TRIGGER block_commit");
+    expect(crashed.status).toBe("reconciliation_required");
+    owner.close();
+
+    const result = run(argvFor(stateDir, "req-after-crash", "ACTION_REQUIRED"));
+    expect(result.code).toBe(0);
+    expect(result.body.status).toBe("escalated");
+
+    const reopened = openOwner(stateDir);
+    // The prior pending escalation now carries its deduplicated PENDING_TOOL_CALL marker.
+    const codes = alarms(reopened).map((alarm) => [alarm.code, alarm.state]);
+    expect(codes).toContainEqual(["PENDING_TOOL_CALL", "open"]);
+    expect(codes).toContainEqual(["HUMAN_ACTION_REQUIRED", "open"]);
+    expect(intentStates(reopened)).toEqual(["committed", "pending"]);
+  });
+
+  it("refuses and closes the owner when restart reconciliation fails", () => {
+    const stateDir = newStateDir();
+    const owner = openOwner(stateDir);
+    owner.db.connection.exec(
+      "CREATE TRIGGER block_commit BEFORE UPDATE ON factory_intent_log BEGIN SELECT RAISE(ABORT, 'commit blocked'); END",
+    );
+    escalateToHuman(owner, { requestId: "req-crash", reasonCode: "BLOCKED" });
+    owner.db.connection.exec("DROP TRIGGER block_commit");
+    // Every later alarm insert fails, so the pending escalation cannot be given its marker.
+    owner.db.connection.exec(
+      "CREATE TRIGGER block_marker BEFORE INSERT ON factory_alarm_log BEGIN SELECT RAISE(ABORT, 'marker blocked'); END",
+    );
+    owner.close();
+
+    const result = run(argvFor(stateDir, "req-blocked", "ACTION_REQUIRED"));
+    expect(result.code).toBe(1);
+    const error = result.body.error as { readonly code: string; readonly message: string };
+    expect(error.code).toBe("FACTORY_NOTEPAD_UNAVAILABLE");
+    expect(error.message).toContain("could not be reconciled");
+    expect(result.body.status).toBeUndefined();
+
+    const reopened = openOwner(stateDir);
+    expect(intentStates(reopened)).toEqual(["pending"]);
+    // The refused call wrote no new intent or alarm.
+    expect(count(reopened, "factory_intent_log")).toBe(1);
+    expect(count(reopened, "factory_alarm_log")).toBe(1);
+  });
+
+  it("refuses before opening a notepad when the state dir or factory id is unsafe", () => {
+    const stateDir = newStateDir();
+    const relative = run(argvFor("relative/state", "req-rel", "ACTION_REQUIRED"));
+    expect(relative.code).toBe(1);
+    const relativeError = relative.body.error as { readonly code: string };
+    expect(relativeError.code).toBe("FACTORY_ROOT_UNSAFE");
+
+    const base = argvFor(stateDir, "req-id", "ACTION_REQUIRED");
+    base[3] = "..";
+    const invalidId = run(base);
+    expect(invalidId.code).toBe(1);
+    const idError = invalidId.body.error as { readonly code: string };
+    expect(idError.code).toBe("FACTORY_ROOT_UNSAFE");
+    expect(existsSync(join(stateDir, "factories"))).toBe(false);
+  });
+
+  it("reports a notepad that cannot be opened as a controlled failure", () => {
+    const stateDir = newStateDir();
+    const resolved = resolveFactoryRuntimeContext({ stateDir, factoryId: "factory-1" });
+    if (!resolved.ok) throw new Error(resolved.error.message);
+    mkdirSync(join(resolved.value.factoryDir, "notepad.sqlite"));
+
+    const { code, body } = run(argvFor(stateDir, "req-bad-db", "ACTION_REQUIRED"));
+    expect(code).toBe(1);
+    const error = body.error as { readonly code: string; readonly message: string };
+    expect(error.code).toBe("FACTORY_NOTEPAD_UNAVAILABLE");
+    // The opener's own cause crosses, so an unusable notepad is not one opaque message.
+    expect(error.message).toContain("The factory notepad could not be opened: ");
+    expect(error.message).toContain("notepad.sqlite");
+  });
+});
+
+describe("cli and core parity", () => {
+  it("produces identical logical receipts and state transitions", () => {
+    const coreStateDir = newStateDir();
+    const cliStateDir = newStateDir();
+    seedFactory(cliStateDir);
+    const coreOwner = openOwner(coreStateDir);
+
+    const coreFirst = escalateToHuman(coreOwner, {
+      requestId: "parity-1",
+      reasonCode: "CLARIFICATION_REQUIRED",
+    });
+    const coreSecond = escalateToHuman(coreOwner, {
+      requestId: "parity-1",
+      reasonCode: "CLARIFICATION_REQUIRED",
+    });
+
+    const cliFirstRun = run(argvFor(cliStateDir, "parity-1", "CLARIFICATION_REQUIRED"));
+    const cliSecondRun = run(argvFor(cliStateDir, "parity-1", "CLARIFICATION_REQUIRED"));
+    const cliFirst = cliFirstRun.body as unknown as EscalationResult;
+    const cliSecond = cliSecondRun.body as unknown as EscalationResult;
+
+    expect([cliFirstRun.code, cliSecondRun.code]).toEqual([0, 0]);
+    expect(logical(coreFirst)).toEqual(logical(cliFirst));
+    expect(logical(coreSecond)).toEqual(logical(cliSecond));
+    expect(coreFirst.status).toBe("escalated");
+    expect(coreSecond.status).toBe("duplicate");
+    expect(withoutAlarmId(coreFirst)).toBe(withoutAlarmId(cliFirst));
+    expect(withoutAlarmId(coreSecond)).toBe(withoutAlarmId(cliSecond));
+
+    const cliOwner = openOwner(cliStateDir);
+    expect(count(coreOwner, "factory_intent_log")).toBe(count(cliOwner, "factory_intent_log"));
+    expect(count(coreOwner, "factory_alarm_log")).toBe(count(cliOwner, "factory_alarm_log"));
+    expect(intentStates(coreOwner)).toEqual(intentStates(cliOwner));
+    expect(alarms(coreOwner).map((alarm) => [alarm.code, alarm.reasonCode, alarm.state])).toEqual(
+      alarms(cliOwner).map((alarm) => [alarm.code, alarm.reasonCode, alarm.state]),
+    );
+  });
+
+  it("runs through the package bin entry as an installed command", async () => {
+    const manifest = JSON.parse(
+      readFileSync(new URL("../../package.json", import.meta.url), "utf8"),
+    ) as { readonly bin?: Readonly<Record<string, string>> };
+    const target = manifest.bin?.["factory-tools"];
+    if (target === undefined) throw new Error("the package has no factory-tools bin entry");
+    expect(target).toBe("src/cli/factory-tools.ts");
+    const executable = fileURLToPath(new URL(`../../${target}`, import.meta.url));
+    expect(existsSync(executable)).toBe(true);
+    expect(statSync(executable).mode & 0o111).not.toBe(0);
+    expect(readFileSync(executable, "utf8").split("\n", 1)[0]).toBe("#!/usr/bin/env node");
+
+    // What a package manager installs: a bin-directory command that runs the file via its shebang.
+    const binDir = realpathSync(mkdtempSync(join(tmpdir(), "mstar-factory-tools-bin-")));
+    dirs.push(binDir);
+    const command = join(binDir, "factory-tools");
+    symlinkSync(executable, command);
+
+    const stateDir = newStateDir();
+    seedFactory(stateDir);
+    const invoked = (args: readonly string[]) => execFileAsync(command, args, { encoding: "utf8" });
+
+    const first = JSON.parse(
+      (await invoked(argvFor(stateDir, "bin-1", "CLARIFICATION_REQUIRED"))).stdout,
+    ) as EscalationResult;
+    expect(first.status).toBe("escalated");
+    const second = JSON.parse(
+      (await invoked(argvFor(stateDir, "bin-1", "CLARIFICATION_REQUIRED"))).stdout,
+    ) as EscalationResult;
+    expect(second.status).toBe("duplicate");
+    expect(second.intentId).toBe(first.intentId);
+
+    await expect(invoked(argvFor(stateDir, "bin-1", "BLOCKED"))).rejects.toMatchObject({ code: 1 });
+    await expect(invoked(["--summary", "legacy"])).rejects.toMatchObject({ code: 2 });
+  });
+
+  it("runs the real binary over the same core", async () => {
+    const stateDir = newStateDir();
+    seedFactory(stateDir);
+    const argv = argvFor(stateDir, "req-smoke", "REVIEW_REQUIRED");
+
+    const first = await execFileAsync(process.execPath, [CLI_PATH, ...argv], { encoding: "utf8" });
+    const firstBody = JSON.parse(first.stdout) as EscalationResult;
+    expect(firstBody.status).toBe("escalated");
+    expect(firstBody.alarm?.reasonCode).toBe("REVIEW_REQUIRED");
+
+    const second = await execFileAsync(process.execPath, [CLI_PATH, ...argv], { encoding: "utf8" });
+    const secondBody = JSON.parse(second.stdout) as EscalationResult;
+    expect(secondBody.status).toBe("duplicate");
+    expect(secondBody.intentId).toBe(firstBody.intentId);
+
+    const owner = openOwner(stateDir);
+    expect(count(owner, "factory_alarm_log")).toBe(1);
+    expect(count(owner, "factory_intent_log")).toBe(1);
+
+    await expect(
+      execFileAsync(process.execPath, [CLI_PATH, ...argv, "--summary", "legacy"], {
+        encoding: "utf8",
+      }),
+    ).rejects.toMatchObject({ code: 2 });
+  });
+});

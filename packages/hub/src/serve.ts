@@ -2,11 +2,17 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+  acknowledgeAlarm,
   err,
+  listAlarms,
+  ok,
   openFactoryNotepad,
+  OPERATOR_ID_PATTERN,
   openLeaseDb,
+  reconcilePendingEscalations,
   resolveFactoryRuntimeContext,
   type FactoryId,
+  type FactoryNotepadDb,
   type FactoryNotepadOwner,
   type FactoryRuntimeContext,
   type LeaseDb,
@@ -25,7 +31,7 @@ import { PROFILE_PATCHES, loadGeneration } from "./dsh/snapshot.ts";
 import { createChildLease } from "./foreman-child-lease.ts";
 import { createForemanEpisodeService, type ForemanEpisodeService } from "./foreman-episode.ts";
 import { EPISODE_BOUNDS, createResidentEpisode, type ResidentEpisode } from "./foreman-resident.ts";
-import { startServer, type ServerHandle } from "./server.ts";
+import { startServer, type AlarmAccess, type ServerHandle } from "./server.ts";
 import { createSigninService, platformOpenUrl, type SigninRuntime, type SigninService } from "./signin.ts";
 import { ensureStateDir, resolveStateDir } from "./state-dir.ts";
 import { createStore } from "./store.ts";
@@ -222,6 +228,12 @@ export interface ListenerSeams {
     db: LeaseDb,
     stateDir: string,
   ) => ForemanEpisodeService | undefined;
+  /**
+   * Raw `MSTAR_OPERATOR_ID`. Every consumer validates it through `validatedOperatorId`, the same
+   * helper `serveMain` warns through, so the value the routes audit with is the one that was checked;
+   * a missing or invalid value leaves acknowledgement unavailable.
+   */
+  readonly operatorId?: string;
 }
 
 /** Production service: the platform opener and the summary bus event, built from the runtime. */
@@ -254,6 +266,52 @@ export async function stopFactoryEpisodes(
 }
 
 /**
+ * The one validation of a raw `MSTAR_OPERATOR_ID`. The value it returns is exactly the value the
+ * acknowledgement route audits with: absent is the intentional no-operator Hub, and a present value
+ * that fails the trusted shape also yields `undefined` — `serveMain` names that case in a warning.
+ */
+export function validatedOperatorId(raw: string | undefined): string | undefined {
+  return raw !== undefined && OPERATOR_ID_PATTERN.test(raw) ? raw : undefined;
+}
+
+/**
+ * One core call over a resolved notepad. Resolution and the query both sit inside the guard: the
+ * owner can close between them (Hub shutdown does exactly that), and a carrier is free to throw.
+ * A controlled `Result` error passes through untouched; a throw becomes this surface's refusal with
+ * the core's own cause — a closed handle and an unreadable log must not share one fixed message.
+ */
+function withNotepad<T>(
+  databaseFor: (factoryId: FactoryId) => Result<FactoryNotepadDb>,
+  factoryId: FactoryId,
+  run: (db: FactoryNotepadDb) => Result<T>,
+): Result<T> {
+  try {
+    const db = databaseFor(factoryId);
+    if (!db.ok) return db;
+    return run(db.value);
+  } catch (cause) {
+    return err("FACTORY_NOTEPAD_UNAVAILABLE", `The factory notepad is unavailable: ${reason(cause)}`);
+  }
+}
+
+/**
+ * The operator alarm surface over one factory's own notepad. A failed resolution or a closed owner
+ * is a controlled refusal, so a route can never fall back to another factory's file.
+ */
+export function factoryAlarms(
+  databaseFor: (factoryId: FactoryId) => Result<FactoryNotepadDb>,
+): AlarmAccess {
+  return {
+    list: (factoryId, options) =>
+      withNotepad(databaseFor, factoryId, (db) => ok(listAlarms(db, factoryId, options))),
+    acknowledge: (factoryId, input) =>
+      withNotepad(databaseFor, factoryId, (db) =>
+        acknowledgeAlarm(db, { factoryId, alarmId: input.alarmId, operatorId: input.operatorId }),
+      ),
+  };
+}
+
+/**
  * Production service: one runner inside the managed home the runtime was handed over with. The
  * runtime carries the approved identity and never a `ManagedHome`, so the home is re-opened from it:
  * `openManagedHome` proves the same device/inode through the held descriptor and requires the Hub's
@@ -266,7 +324,7 @@ function productionEpisodes(
   runtime: SigninRuntime,
   db: LeaseDb,
   stateDir: string,
-): ForemanEpisodeService | undefined {
+): { readonly service: ForemanEpisodeService; readonly alarms: AlarmAccess } | undefined {
   const headlessPatch = PROFILE_PATCHES.headless;
   // A null patch names no overlay: the start behaves as when no runtime is handed over, and `null`
   // never reaches argv.
@@ -285,21 +343,62 @@ function productionEpisodes(
   const sdkPatch = PROFILE_PATCHES.sdk;
   // Trusted tenancy: the resolver is the only factory-root authority, and its notepad owner is
   // opened once per factory before any claim. A resolution failure is a pre-admission refusal.
-  const contexts = new Map<FactoryId, FactoryRuntimeContext>();
-  const notepads: FactoryNotepadOwner[] = [];
-  const contextFor = (factoryId: FactoryId): Result<FactoryRuntimeContext> => {
-    const cached = contexts.get(factoryId);
+  // One registry carries both halves, so a route and an episode can never disagree about which
+  // owner belongs to a factory or open a second handle.
+  const registry = new Map<FactoryId, { readonly context: FactoryRuntimeContext; readonly owner: FactoryNotepadOwner }>();
+  const openFor = (factoryId: FactoryId): Result<{ readonly context: FactoryRuntimeContext; readonly owner: FactoryNotepadOwner }> => {
+    const cached = registry.get(factoryId);
     if (cached !== undefined) return { ok: true, value: cached };
     const resolved = resolveFactoryRuntimeContext({ stateDir, factoryId });
     if (!resolved.ok) return resolved;
+    let owner: FactoryNotepadOwner;
     try {
-      notepads.push(openFactoryNotepad(resolved.value));
+      owner = openFactoryNotepad(resolved.value);
     } catch (cause) {
       return err("FACTORY_NOTEPAD_UNAVAILABLE", `The factory notepad could not be opened: ${reason(cause)}`);
     }
-    contexts.set(factoryId, resolved.value);
-    return resolved;
+    // The production startup boundary for this factory: a pending intent discovered after a restart
+    // is reported with its PENDING_TOOL_CALL alarm before any admission, never replayed. Every
+    // discovered escalation must carry its durable marker, and a failed discovery refuses instead of
+    // continuing with an empty queue or unmarked results.
+    const reconciled = reconcilePendingEscalations(owner);
+    if (!reconciled.ok) {
+      owner.close();
+      // The core's own reason tells an unreadable log from a blocked marker from a closed owner;
+      // this refusal is the only diagnostic an operator gets, so the cause crosses.
+      return err(
+        "FACTORY_NOTEPAD_UNAVAILABLE",
+        `The factory notepad could not be reconciled: ${reconciled.error.message}`,
+      );
+    }
+    if (
+      reconciled.value.some(
+        (result) => result.code !== "PENDING_TOOL_CALL" || result.alarm?.code !== "PENDING_TOOL_CALL",
+      )
+    ) {
+      // A successful discovery that still reports an unmarked escalation is a core bug, not one of
+      // the core's named failures; the fixed copy stands in for a cause that has no operator meaning.
+      owner.close();
+      return err("FACTORY_NOTEPAD_UNAVAILABLE", "The factory notepad could not be reconciled");
+    }
+    const entry = { context: resolved.value, owner };
+    registry.set(factoryId, entry);
+    return { ok: true, value: entry };
   };
+  const contextFor = (factoryId: FactoryId): Result<FactoryRuntimeContext> => {
+    const entry = openFor(factoryId);
+    return entry.ok ? { ok: true, value: entry.value.context } : entry;
+  };
+  // The same owner the episodes hold: a Route can read or acknowledge, never open a second handle.
+  const alarms = factoryAlarms((factoryId) => {
+    const entry = openFor(factoryId);
+    if (!entry.ok) return entry;
+    try {
+      return ok(entry.value.owner.db);
+    } catch {
+      return err("FACTORY_NOTEPAD_UNAVAILABLE", "The factory notepad is closed");
+    }
+  });
   // One resident target per factory: its restart accounting runs at construction, before its first turn.
   const residents = new Map<FactoryId, ResidentEpisode>();
   const resident = (factoryId: FactoryId): ResidentEpisode => {
@@ -342,13 +441,19 @@ function productionEpisodes(
     contextFor,
   });
   return {
-    wake: (input) => service.wake(input),
-    turn: (input) => service.turn!(input),
-    conversationState: (factoryId) => service.conversationState!(factoryId),
-    stop: async () => {
-      // Admissions and children stop first; the owners and the home are released after them.
-      await stopFactoryEpisodes(service, notepads.splice(0), home);
+    service: {
+      wake: (input) => service.wake(input),
+      turn: (input) => service.turn!(input),
+      conversationState: (factoryId) => service.conversationState!(factoryId),
+      stop: async () => {
+        // Admissions and children stop first; the owners and the home are released after them. The
+        // registry is the only owner list, so a factory can never be released twice.
+        const released = [...registry.values()].map((entry) => entry.owner);
+        registry.clear();
+        await stopFactoryEpisodes(service, released, home);
+      },
     },
+    alarms,
   };
 }
 
@@ -384,19 +489,25 @@ export async function startListener(
   }
 
   const bus = createBus();
+  // The operator audit identity is startup configuration, never a request value or a dsh env key.
+  const operatorId = validatedOperatorId(seams?.operatorId);
   // Built before the listener so the routes receive it; construction spawns nothing. A refusal
   // here leaves no listener, no token and no handle behind.
   let signin: SigninService | undefined;
   let episodes: ForemanEpisodeService | undefined;
+  let alarms: AlarmAccess | undefined;
   try {
     if (seams?.runtime !== undefined) {
       const runtime = seams.runtime;
       signin = (seams.createSignin ??
         ((target: SigninRuntime): SigninService => productionSignin(target, bus)))(runtime);
-      episodes =
-        seams.createEpisodes !== undefined
-          ? seams.createEpisodes(runtime, db, state.dir)
-          : productionEpisodes(runtime, db, state.dir);
+      if (seams.createEpisodes !== undefined) {
+        episodes = seams.createEpisodes(runtime, db, state.dir);
+      } else {
+        const composed = productionEpisodes(runtime, db, state.dir);
+        episodes = composed?.service;
+        alarms = composed?.alarms;
+      }
     }
   } catch (cause) {
     db.close();
@@ -422,6 +533,8 @@ export async function startListener(
         ttlMs: 60_000,
         ...(signin === undefined ? {} : { signin }),
         ...(episodes === undefined ? {} : { episodes }),
+        ...(alarms === undefined ? {} : { alarms }),
+        ...(operatorId === undefined ? {} : { operatorId }),
       },
     });
   } catch (cause) {
@@ -684,11 +797,20 @@ export async function serveMain(options: ServeOptions): Promise<number> {
   }
 
   // 6–8: the listener publishes its token only after the bind; `startListener` prints the ready line.
+  // An absent operator id is the intentional no-operator Hub; a present-but-invalid one is a typo
+  // that would otherwise only surface as a permanent 503 on the acknowledgement route.
+  const operatorId = validatedOperatorId(env.MSTAR_OPERATOR_ID);
+  if (env.MSTAR_OPERATOR_ID !== undefined && operatorId === undefined) {
+    console.error(
+      "hub: MSTAR_OPERATOR_ID is not a valid operator id, so acknowledgement will be unavailable",
+    );
+  }
   let hub: RunningHub;
   try {
     hub = await (options.start ?? startListener)(state, port, {
       signal: startup.signal,
       ...(runtime === undefined ? {} : { runtime }),
+      ...(operatorId === undefined ? {} : { operatorId }),
     });
   } catch (cause) {
     // A cancelled bind closed its own lease DB, listener and unpublished token before refusing.

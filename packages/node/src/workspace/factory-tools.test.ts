@@ -1,0 +1,465 @@
+import { mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
+import { requestSleep } from "../domain/pipeline.js";
+import type { Factory } from "../domain/factory.js";
+import {
+  acknowledgeAlarm,
+  ALARM_MESSAGES,
+  listAlarms,
+  type AlarmProjection,
+} from "./alarm-log.js";
+import { openFactoryNotepad, type FactoryNotepadOwner } from "./factory-notepad.js";
+import { resolveFactoryRuntimeContext } from "./factory-runtime-context.js";
+import {
+  escalateToHuman,
+  reconcilePendingEscalations,
+  type EscalationResult,
+} from "./factory-tools.js";
+import { listPendingIntents, recordIntent } from "./intent-log.js";
+
+const dirs: string[] = [];
+const owners: FactoryNotepadOwner[] = [];
+
+function newDir(): string {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), "mstar-factory-tools-")));
+  dirs.push(dir);
+  return dir;
+}
+
+function open(): FactoryNotepadOwner {
+  const resolved = resolveFactoryRuntimeContext({ stateDir: newDir(), factoryId: "factory-1" });
+  if (!resolved.ok) throw new Error(resolved.error.message);
+  const owner = openFactoryNotepad(resolved.value);
+  owners.push(owner);
+  return owner;
+}
+
+function rowCount(owner: FactoryNotepadOwner, table: "factory_intent_log" | "factory_alarm_log"): number {
+  const row = owner.db.connection
+    .prepare(`SELECT COUNT(*) AS count FROM ${table}`)
+    .get() as unknown as { readonly count: number };
+  return row.count;
+}
+
+function intentStates(owner: FactoryNotepadOwner): readonly string[] {
+  const rows = owner.db.connection
+    .prepare("SELECT state FROM factory_intent_log ORDER BY created_at")
+    .all() as unknown as { readonly state: string }[];
+  return rows.map((row) => row.state);
+}
+
+function alarms(owner: FactoryNotepadOwner): readonly AlarmProjection[] {
+  return listAlarms(owner.db, owner.factoryId).alarms;
+}
+
+const ENVELOPE_KEYS = [
+  "operation",
+  "status",
+  "code",
+  "factoryId",
+  "requestId",
+  "intentId",
+  "alarm",
+  "message",
+];
+
+const REFUSED_COPY = "The escalation was refused. No new alarm was recorded.";
+const RECONCILIATION_COPY =
+  "A previous escalation is pending reconciliation. It was not replayed and still blocks sleep.";
+
+/**
+ * Produces the crash window this core must reconcile: the intent is pending and the action alarm is
+ * durable, but the commit cannot complete. The trigger is the only fault injection; no hook exists
+ * in production code.
+ */
+function unconfirmedCommit(owner: FactoryNotepadOwner, requestId: string): EscalationResult {
+  owner.db.connection.exec(
+    "CREATE TRIGGER block_commit BEFORE UPDATE ON factory_intent_log BEGIN SELECT RAISE(ABORT, 'commit blocked'); END",
+  );
+  try {
+    return escalateToHuman(owner, { requestId, reasonCode: "BLOCKED" });
+  } finally {
+    owner.db.connection.exec("DROP TRIGGER block_commit");
+  }
+}
+
+function reconcile(owner: FactoryNotepadOwner): readonly EscalationResult[] {
+  const result = reconcilePendingEscalations(owner);
+  if (!result.ok) throw new Error(result.error.message);
+  return result.value;
+}
+
+afterEach(() => {
+  for (const owner of owners.splice(0)) owner.close();
+  for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
+});
+
+describe("escalateToHuman", () => {
+  it("records the pending intent before the alarm and returns the contract envelope", () => {
+    const owner = open();
+    const result = escalateToHuman(owner, { requestId: "req-1", reasonCode: "ACTION_REQUIRED" });
+
+    expect(Object.keys(result).sort()).toEqual([...ENVELOPE_KEYS].sort());
+    expect(result.operation).toBe("escalate_to_human");
+    expect(result.status).toBe("escalated");
+    expect(result.code).toBeNull();
+    expect(result.factoryId).toBe(owner.factoryId);
+    expect(result.requestId).toBe("req-1");
+    expect(result.intentId).not.toBeNull();
+    expect(result.alarm).toMatchObject({
+      factoryId: owner.factoryId,
+      type: "ESCALATE_ALARM",
+      code: "HUMAN_ACTION_REQUIRED",
+      reasonCode: "ACTION_REQUIRED",
+      message: ALARM_MESSAGES.ACTION_REQUIRED,
+      state: "open",
+      occurrenceId: result.intentId,
+      intentId: result.intentId,
+    });
+    expect(result.message).toBe(
+      `Human action requested. Alarm ${result.alarm?.alarmId} is open; acknowledgement is not resolution.`,
+    );
+
+    const intent = owner.db.connection
+      .prepare(
+        "SELECT intent_type, cell_id, idempotency_key, resource_ref, state FROM factory_intent_log",
+      )
+      .get() as unknown as Record<string, unknown>;
+    expect(intent).toMatchObject({
+      intent_type: "tool_call",
+      cell_id: null,
+      idempotency_key: "escalate_to_human:req-1",
+      resource_ref: "escalate_to_human:ACTION_REQUIRED",
+      state: "committed",
+    });
+    expect(rowCount(owner, "factory_alarm_log")).toBe(1);
+    expect(listPendingIntents(owner.db)).toEqual([]);
+  });
+
+  it("returns the original ids and current alarm state on identical redelivery", () => {
+    const owner = open();
+    const first = escalateToHuman(owner, { requestId: "req-2", reasonCode: "OTHER" });
+    const second = escalateToHuman(owner, { requestId: "req-2", reasonCode: "OTHER" });
+
+    expect(second.status).toBe("duplicate");
+    expect(second.code).toBeNull();
+    expect(second.intentId).toBe(first.intentId);
+    expect(second.alarm).toEqual(first.alarm);
+    expect(second.message).toBe(
+      `This escalation was already recorded as alarm ${first.alarm?.alarmId}; no second alarm was created.`,
+    );
+    expect(rowCount(owner, "factory_intent_log")).toBe(1);
+    expect(rowCount(owner, "factory_alarm_log")).toBe(1);
+
+    const acknowledged = acknowledgeAlarm(owner.db, {
+      factoryId: owner.factoryId,
+      alarmId: first.alarm?.alarmId ?? "",
+      operatorId: "operator-a",
+    });
+    expect(acknowledged.ok).toBe(true);
+
+    const third = escalateToHuman(owner, { requestId: "req-2", reasonCode: "OTHER" });
+    expect(third.status).toBe("duplicate");
+    expect(third.alarm).toMatchObject({ state: "acknowledged", acknowledgedBy: "operator-a" });
+    expect(third.intentId).toBe(first.intentId);
+    expect(third.alarm?.createdAt).toBe(first.alarm?.createdAt);
+    expect(rowCount(owner, "factory_alarm_log")).toBe(1);
+  });
+
+  it("refuses a changed reason code under the same request id and writes nothing", () => {
+    const owner = open();
+    const first = escalateToHuman(owner, { requestId: "req-3", reasonCode: "ACTION_REQUIRED" });
+    const conflict = escalateToHuman(owner, { requestId: "req-3", reasonCode: "BLOCKED" });
+
+    expect(conflict.status).toBe("refused");
+    expect(conflict.code).toBe("INTENT_IDEMPOTENCY_CONFLICT");
+    expect(conflict.requestId).toBe("req-3");
+    expect(conflict.intentId).toBeNull();
+    expect(conflict.alarm).toBeNull();
+    expect(conflict.message).toBe(
+      "Request req-3 was already used for a different escalation. No new alarm was recorded.",
+    );
+    expect(rowCount(owner, "factory_intent_log")).toBe(1);
+    expect(rowCount(owner, "factory_alarm_log")).toBe(1);
+    expect(alarms(owner)).toEqual([first.alarm]);
+  });
+
+  it("refuses legacy, unknown, system-only, alias, and case-variant input before any write", () => {
+    const owner = open();
+    const invalid: readonly unknown[] = [
+      {},
+      { requestId: "req-invalid" },
+      { reasonCode: "ACTION_REQUIRED" },
+      { requestId: "req-invalid", reasonCode: "ACTION_REQUIRED", summary: "legacy summary" },
+      { requestId: "req-invalid", reasonCode: "ACTION_REQUIRED", message: "caller message" },
+      { requestId: "req-invalid", reasonCode: "ACTION_REQUIRED", detail: "caller detail" },
+      { requestId: "req-invalid", reasonCode: "ACTION_REQUIRED", factoryId: "factory-2" },
+      { requestId: "req-invalid", reasonCode: "ACTION_REQUIRED", factoryDir: "/tmp/other" },
+      { requestId: "req-invalid", reasonCode: "ACTION_REQUIRED", reason_code: "BLOCKED" },
+      { requestId: "req-invalid", reasonCode: "CARRIER_UNAVAILABLE" },
+      { requestId: "req-invalid", reasonCode: "RECONCILIATION_REQUIRED" },
+      { requestId: "req-invalid", reasonCode: "action_required" },
+      { requestId: "req-invalid", reasonCode: " ACTION_REQUIRED" },
+      { requestId: "req-invalid", reasonCode: "ACTION_REQUIRED " },
+      { requestId: "req-invalid", reasonCode: "UNKNOWN" },
+      { requestId: "req-invalid", reasonCode: 7 },
+      { requestId: 7, reasonCode: "ACTION_REQUIRED" },
+      null,
+      [],
+      "ACTION_REQUIRED",
+    ];
+
+    for (const args of invalid) {
+      const result = escalateToHuman(owner, args);
+      expect(result.status, JSON.stringify(args)).toBe("refused");
+      expect(result.code, JSON.stringify(args)).toBeNull();
+      expect(result.intentId, JSON.stringify(args)).toBeNull();
+      expect(result.alarm, JSON.stringify(args)).toBeNull();
+      expect(result.message, JSON.stringify(args)).toBe(REFUSED_COPY);
+    }
+    expect(rowCount(owner, "factory_intent_log")).toBe(0);
+    expect(rowCount(owner, "factory_alarm_log")).toBe(0);
+  });
+
+  it("accepts only a 1-128 character opaque request id", () => {
+    const owner = open();
+    const invalid = ["", " req", "req ", "a\u0000b", "a\nb", "x".repeat(129), 123, null];
+    for (const requestId of invalid) {
+      const result = escalateToHuman(owner, { requestId, reasonCode: "REVIEW_REQUIRED" });
+      expect(result.status).toBe("refused");
+      expect(result.requestId).toBe("");
+      expect(result.message).toBe(REFUSED_COPY);
+    }
+    expect(rowCount(owner, "factory_alarm_log")).toBe(0);
+
+    const accepted = escalateToHuman(owner, {
+      requestId: "x".repeat(128),
+      reasonCode: "REVIEW_REQUIRED",
+    });
+    expect(accepted.status).toBe("escalated");
+    expect(rowCount(owner, "factory_alarm_log")).toBe(1);
+  });
+
+  it("refuses after its owner is closed without opening a second handle", () => {
+    const owner = open();
+    owner.close();
+    const result = escalateToHuman(owner, { requestId: "req-closed", reasonCode: "OTHER" });
+    expect(result.status).toBe("refused");
+    expect(result.message).toBe(REFUSED_COPY);
+    expect(result.intentId).toBeNull();
+    expect(result.alarm).toBeNull();
+  });
+
+  it("rolls the intent back when the alarm cannot be written", () => {
+    const owner = open();
+    // The intent write precedes the alarm write: with the alarm table absent the intent is already
+    // durable and pending, but no action was performed, so the terminal write failure rolls it back
+    // instead of leaving an unreconcilable pending row that blocks sleep.
+    owner.db.connection.exec("ALTER TABLE factory_alarm_log RENAME TO factory_alarm_log_hidden");
+    const result = escalateToHuman(owner, { requestId: "req-order", reasonCode: "BLOCKED" });
+    expect(result.status).toBe("failed");
+    expect(result.intentId).toBeNull();
+    expect(result.alarm).toBeNull();
+    expect(result.message).toBe(
+      "The escalation could not be confirmed. Operator investigation is required.",
+    );
+    expect(intentStates(owner)).toEqual(["rolled_back"]);
+    expect(listPendingIntents(owner.db)).toEqual([]);
+    const hidden = owner.db.connection
+      .prepare("SELECT COUNT(*) AS count FROM factory_alarm_log_hidden")
+      .get() as unknown as { readonly count: number };
+    expect(hidden.count).toBe(0);
+    owner.db.connection.exec("ALTER TABLE factory_alarm_log_hidden RENAME TO factory_alarm_log");
+
+    // The identity recorded no effect, so a redelivery is refused rather than reported as pending.
+    const redelivered = escalateToHuman(owner, { requestId: "req-order", reasonCode: "BLOCKED" });
+    expect(redelivered.status).toBe("refused");
+    expect(redelivered.intentId).toBeNull();
+    expect(redelivered.message).toBe(REFUSED_COPY);
+    expect(intentStates(owner)).toEqual(["rolled_back"]);
+    expect(rowCount(owner, "factory_alarm_log")).toBe(0);
+  });
+
+  it("retries a transient alarm write and records exactly one action alarm", () => {
+    const owner = open();
+    // The first insert aborts only; the durable state is untouched, so the in-attempt retry lands
+    // one alarm and the escalation succeeds.
+    let inserts = 0;
+    owner.db.connection.function("fail_first_insert", () => {
+      inserts += 1;
+      return inserts === 1 ? 1 : 0;
+    });
+    owner.db.connection.exec(
+      "CREATE TRIGGER fail_first_alarm BEFORE INSERT ON factory_alarm_log WHEN fail_first_insert() = 1 BEGIN SELECT RAISE(ABORT, 'transient'); END",
+    );
+    try {
+      const result = escalateToHuman(owner, { requestId: "req-transient", reasonCode: "BLOCKED" });
+      expect(result.status).toBe("escalated");
+      expect(result.intentId).not.toBeNull();
+      expect(result.alarm).toMatchObject({
+        code: "HUMAN_ACTION_REQUIRED",
+        reasonCode: "BLOCKED",
+        intentId: result.intentId,
+      });
+    } finally {
+      owner.db.connection.exec("DROP TRIGGER fail_first_alarm");
+    }
+    expect(inserts).toBe(2);
+    const recorded = alarms(owner).filter((alarm) => alarm.code === "HUMAN_ACTION_REQUIRED");
+    expect(recorded).toHaveLength(1);
+    expect(rowCount(owner, "factory_intent_log")).toBe(1);
+    expect(intentStates(owner)).toEqual(["committed"]);
+    expect(listPendingIntents(owner.db)).toEqual([]);
+  });
+});
+
+describe("pending escalation reconciliation", () => {
+  it("returns reconciliation_required when the alarm is durable but the commit is unconfirmed", () => {
+    const owner = open();
+    const result = unconfirmedCommit(owner, "req-crash");
+
+    expect(result.status).toBe("reconciliation_required");
+    expect(result.code).toBe("PENDING_TOOL_CALL");
+    expect(result.message).toBe(RECONCILIATION_COPY);
+    expect(result.intentId).not.toBeNull();
+    expect(result.alarm).toMatchObject({
+      code: "HUMAN_ACTION_REQUIRED",
+      reasonCode: "BLOCKED",
+      intentId: result.intentId,
+    });
+    expect(intentStates(owner)).toEqual(["pending"]);
+    expect(alarms(owner)).toHaveLength(1);
+    expect(listPendingIntents(owner.db)[0]?.intentId).toBe(result.intentId);
+  });
+
+  it("reports the pending intent after restart without replaying it", () => {
+    const owner = open();
+    const crashed = unconfirmedCommit(owner, "req-restart");
+    const originalAlarm = crashed.alarm;
+    expect(originalAlarm).not.toBeNull();
+
+    const [reported] = reconcile(owner);
+    expect(reported?.status).toBe("reconciliation_required");
+    expect(reported?.code).toBe("PENDING_TOOL_CALL");
+    expect(reported?.message).toBe(RECONCILIATION_COPY);
+    expect(reported?.intentId).toBe(crashed.intentId);
+    expect(reported?.alarm).toMatchObject({
+      code: "PENDING_TOOL_CALL",
+      reasonCode: "RECONCILIATION_REQUIRED",
+      intentId: crashed.intentId,
+    });
+    expect(alarms(owner)).toHaveLength(2);
+    expect(alarms(owner).find((alarm) => alarm.alarmId === originalAlarm?.alarmId)).toEqual(originalAlarm);
+
+    const [again] = reconcile(owner);
+    expect(again?.alarm).toEqual(reported?.alarm);
+    expect(alarms(owner)).toHaveLength(2);
+
+    // A redelivery of the same request id is reported, never replayed into a second effect.
+    const redelivered = escalateToHuman(owner, { requestId: "req-restart", reasonCode: "BLOCKED" });
+    expect(redelivered.status).toBe("reconciliation_required");
+    expect(redelivered.intentId).toBe(crashed.intentId);
+    expect(redelivered.alarm?.alarmId).toBe(reported?.alarm?.alarmId);
+    expect(rowCount(owner, "factory_intent_log")).toBe(1);
+    expect(rowCount(owner, "factory_alarm_log")).toBe(2);
+    expect(intentStates(owner)).toEqual(["pending"]);
+  });
+
+  it("keeps blocking sleep after the alarms are acknowledged", () => {
+    const owner = open();
+    const crashed = unconfirmedCommit(owner, "req-sleep");
+    reconcile(owner);
+
+    const factory: Factory = {
+      id: owner.factoryId,
+      name: "factory-1",
+      charterPath: null,
+      runState: "running",
+    };
+    const blocked = requestSleep(factory, [], listPendingIntents(owner.db));
+    expect(blocked.ok).toBe(false);
+    if (blocked.ok) throw new Error("sleep must be blocked while an intent is pending");
+    expect(blocked.error.code).toBe("SLEEP_PRECONDITION");
+    expect(blocked.error.details.pendingIntentIds).toEqual([crashed.intentId]);
+
+    for (const alarm of alarms(owner)) {
+      const acknowledged = acknowledgeAlarm(owner.db, {
+        factoryId: owner.factoryId,
+        alarmId: alarm.alarmId,
+        operatorId: "operator-a",
+      });
+      expect(acknowledged.ok).toBe(true);
+    }
+    expect(intentStates(owner)).toEqual(["pending"]);
+    expect(listPendingIntents(owner.db)).toHaveLength(1);
+    expect(requestSleep(factory, [], listPendingIntents(owner.db)).ok).toBe(false);
+
+    const [reported] = reconcile(owner);
+    expect(reported?.status).toBe("reconciliation_required");
+    expect(alarms(owner)).toHaveLength(2);
+  });
+
+  it("leaves pending intents of other operations to their own owners", () => {
+    const owner = open();
+    const other = recordIntent(owner.db, {
+      cellId: null,
+      intentType: "tool_call",
+      resourceRef: "other:fixture",
+      idempotencyKey: "other-key",
+    });
+    expect(other.ok).toBe(true);
+
+    expect(reconcile(owner)).toEqual([]);
+    expect(rowCount(owner, "factory_alarm_log")).toBe(0);
+    expect(listPendingIntents(owner.db)).toHaveLength(1);
+  });
+
+  it("reports a controlled failure when the reconciliation marker cannot be written", () => {
+    const owner = open();
+    const crashed = unconfirmedCommit(owner, "req-unmarked");
+    expect(crashed.status).toBe("reconciliation_required");
+
+    owner.db.connection.exec(
+      "CREATE TRIGGER block_marker BEFORE INSERT ON factory_alarm_log BEGIN SELECT RAISE(ABORT, 'marker blocked'); END",
+    );
+    const redelivered = escalateToHuman(owner, { requestId: "req-unmarked", reasonCode: "BLOCKED" });
+    expect(redelivered.status).toBe("failed");
+    expect(redelivered.code).toBeNull();
+    expect(redelivered.intentId).toBe(crashed.intentId);
+    expect(redelivered.alarm).toBeNull();
+    expect(redelivered.message).toBe(
+      "The escalation could not be confirmed. Operator investigation is required.",
+    );
+
+    const discovered = reconcilePendingEscalations(owner);
+    expect(discovered.ok).toBe(false);
+    if (discovered.ok) throw new Error("a missing marker must not report reconciliation as done");
+    expect(discovered.error.code).toBe("FACTORY_NOTEPAD_UNAVAILABLE");
+
+    owner.db.connection.exec("DROP TRIGGER block_marker");
+    expect(alarms(owner)).toHaveLength(1);
+    expect(intentStates(owner)).toEqual(["pending"]);
+  });
+
+  it("returns a controlled error when pending discovery cannot be read", () => {
+    const owner = open();
+    owner.db.connection.exec("ALTER TABLE factory_intent_log RENAME TO factory_intent_log_hidden");
+    const failed = reconcilePendingEscalations(owner);
+    expect(failed.ok).toBe(false);
+    if (failed.ok) throw new Error("an unreadable intent set must not report an empty queue");
+    expect(failed.error.code).toBe("FACTORY_NOTEPAD_UNAVAILABLE");
+    expect(rowCount(owner, "factory_alarm_log")).toBe(0);
+    owner.db.connection.exec("ALTER TABLE factory_intent_log_hidden RENAME TO factory_intent_log");
+  });
+
+  it("returns a controlled error once the owner is closed", () => {
+    const owner = open();
+    owner.close();
+    const result = reconcilePendingEscalations(owner);
+    expect(result.ok).toBe(false);
+    if (result.ok) throw new Error("a closed owner must not report an empty queue");
+    expect(result.error.code).toBe("FACTORY_NOTEPAD_UNAVAILABLE");
+  });
+});

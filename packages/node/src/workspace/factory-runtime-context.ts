@@ -1,4 +1,4 @@
-import { lstatSync, mkdirSync, realpathSync, type Stats } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, realpathSync, type Stats } from "node:fs";
 import { basename, dirname, isAbsolute, join } from "node:path";
 import { ok, validSegment, type DomainError, type FactoryId, type Result } from "../domain/index.ts";
 
@@ -56,12 +56,18 @@ function ensurePrivateDirectory(dir: string): DomainError | null {
 
 /**
  * The only factory-root authority: `<canonicalStateDir>/factories/<factoryId>`. `stateDir` must be
- * the already validated absolute `MSTAR_HUB_STATE_DIR`, the id is the trusted registry id, and no
- * caller-supplied directory or cwd is consulted — extra properties on the input are ignored.
+ * the already validated absolute `MSTAR_HUB_STATE_DIR`, and no caller-supplied directory or cwd is
+ * consulted — extra properties on the input are ignored. The id is trusted from the registry on the
+ * caller's word: this resolver derives a root from it and reads no registry.
+ *
+ * `requireExisting` refuses a root that is not already on disk instead of creating it, so a caller
+ * holding an untrusted id cannot materialize one. This is a directory check only: it does not read
+ * the factory registry, so an existing root a registry does not list still resolves.
  */
 export function resolveFactoryRuntimeContext(input: {
   readonly stateDir: string;
   readonly factoryId: string;
+  readonly requireExisting?: boolean;
 }): Result<FactoryRuntimeContext> {
   if (typeof input.stateDir !== "string" || input.stateDir === "" || !isAbsolute(input.stateDir)) {
     return { ok: false, error: unsafe("The Hub state directory must be an absolute path") };
@@ -84,6 +90,10 @@ export function resolveFactoryRuntimeContext(input: {
 
   const factoriesDir = join(canonicalStateDir, "factories");
   const factoryDir = join(factoriesDir, factoryId);
+  // A missing root is refused before either component is created.
+  if (input.requireExisting === true && !existsSync(factoryDir)) {
+    return { ok: false, error: unsafe("The factory directory does not exist", { dir: factoryDir }) };
+  }
   const problem = ensurePrivateDirectory(factoriesDir) ?? ensurePrivateDirectory(factoryDir);
   if (problem !== null) return { ok: false, error: problem };
   return ok({ factoryId: factoryId as FactoryId, factoryDir });

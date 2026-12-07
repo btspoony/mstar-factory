@@ -32,13 +32,16 @@ export const ALARM_MESSAGES: Readonly<Record<ReasonCode, string>> = {
   RECONCILIATION_REQUIRED: "A previous escalation requires operator reconciliation.",
 };
 
-const CALLER_REASON_CODES: Readonly<Record<string, true>> = {
-  ACTION_REQUIRED: true,
-  CLARIFICATION_REQUIRED: true,
-  REVIEW_REQUIRED: true,
-  BLOCKED: true,
-  OTHER: true,
-};
+/** The five codes a model or operator CLI may select, in contract order. */
+export const CALLER_REASON_CODES = [
+  "ACTION_REQUIRED",
+  "CLARIFICATION_REQUIRED",
+  "REVIEW_REQUIRED",
+  "BLOCKED",
+  "OTHER",
+] as const satisfies readonly CallerReasonCode[];
+
+const CALLER_REASON_CODE_SET: ReadonlySet<string> = new Set(CALLER_REASON_CODES);
 
 /** The one trusted operator identity shape; the Hub validates its startup value once. */
 export const OPERATOR_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
@@ -202,7 +205,7 @@ function sourceIdentity(source: AlarmSource): Result<{
       }
       const intentId = opaqueId(source.intentId, "intentId");
       if (!intentId.ok) return intentId;
-      if (typeof source.reasonCode !== "string" || !Object.hasOwn(CALLER_REASON_CODES, source.reasonCode)) {
+      if (typeof source.reasonCode !== "string" || !CALLER_REASON_CODE_SET.has(source.reasonCode)) {
         return err("ALARM_INVALID", "reasonCode must be a caller-selectable reason code", {
           field: "reasonCode",
         });
@@ -278,6 +281,20 @@ function findByKey(
        WHERE factory_id = ? AND alarm_type = 'ESCALATE_ALARM' AND code = ? AND occurrence_id = ?`,
     )
     .get(factoryId, code, occurrenceId) as unknown as AlarmRow | undefined;
+}
+
+/**
+ * Reads the row one alarm key owns, without writing; the escalation core uses it to report a
+ * redelivery or a pending intent from the durable record instead of replaying the write.
+ */
+export function findAlarm(
+  db: FactoryNotepadDb,
+  factoryId: FactoryId,
+  code: AlarmCode,
+  occurrenceId: string,
+): AlarmProjection | null {
+  const row = findByKey(db, factoryId, code, occurrenceId);
+  return row === undefined ? null : toProjection(row);
 }
 
 /**

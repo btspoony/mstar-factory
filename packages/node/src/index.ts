@@ -15,6 +15,7 @@ export {
   listAlarms,
   recordAlarm,
   ALARM_MESSAGES,
+  CALLER_REASON_CODES,
   DEFAULT_ALARM_READ_LIMIT,
   MAX_ALARM_READ_LIMIT,
   OPERATOR_ID_PATTERN,
@@ -29,6 +30,15 @@ export {
   type ReasonCode,
   type SystemReasonCode,
 } from "./workspace/alarm-log.ts";
+export {
+  escalateToHuman,
+  escalationInput,
+  reconcilePendingEscalations,
+  ESCALATE_OPERATION,
+  type EscalationInput,
+  type EscalationResult,
+  type EscalationStatus,
+} from "./workspace/factory-tools.ts";
 export * from "./workspace/factory-runtime-context.ts";
 export * from "./workspace/factory-notepad.ts";
 export * from "./workspace/factory-registry.ts";
