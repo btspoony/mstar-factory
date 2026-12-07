@@ -1145,7 +1145,10 @@ describe("carrier readiness gate", () => {
     const context = factoryContext();
     const readyDir = createAttemptReadyDir(context.factoryDir, ATTEMPT);
     return {
+      attemptId: ATTEMPT,
       mcpEntry: "/hub/factory-mcp/server.ts",
+      pluginEntry: "/hub/dsh/profiles/factory-carrier-plugin.ts",
+      mcpClientEntry: "/managed/runtime/node_modules/@deepseek-ai/dsh-mcp-client/lib/index.js",
       readyDir,
       expected: {
         factoryId: context.factoryId,
@@ -1157,21 +1160,26 @@ describe("carrier readiness gate", () => {
     };
   }
 
-  /** The fake writes the receipt from the trusted environment, exactly as the MCP server would. */
+  /**
+   * The fake writes both proofs from the trusted environment: the server's health receipt and the
+   * client's registration acknowledgement, exactly as the real server and plugin would.
+   */
   function writeReceiptBody(tools: readonly string[]): string {
     return `
 import { readFileSync } from "node:fs";
 on("initialize", (frame) => {
   const dir = process.env.MSTAR_FACTORY_READY_DIR;
   const attemptId = JSON.parse(readFileSync(dir + "/attempt.json", "utf8")).attemptId;
-  writeFileSync(dir + "/mcp-ready.json", JSON.stringify({
+  const receipt = JSON.stringify({
     factoryId: process.env.MSTAR_FACTORY_ID,
     attemptId,
     serverName: "factory",
     protocolVersion: "2025-11-25",
     tools: ${JSON.stringify(tools)},
     readyAt: new Date().toISOString(),
-  }));
+  });
+  writeFileSync(dir + "/mcp-ready.json", receipt);
+  writeFileSync(dir + "/dsh-ready.json", receipt);
   reply(frame.id, { serverInfo: { name: "fake", version: "0" } });
 });
 const prompts = [];
@@ -1287,6 +1295,67 @@ on("session/prompt", (frame) => {
     if (opened.ok) return;
     expect(opened.code).toBe("CARRIER_UNAVAILABLE");
     expect(() => readRecord("prompts")).toThrow();
+  });
+
+  it("refuses a session whose client acknowledgement never arrives", async () => {
+    // The server wrote its health receipt; the client never registered, so no session is promptable.
+    const opened = await open(
+      writeFake(
+        "carrier-server-only",
+        `
+import { readFileSync } from "node:fs";
+on("initialize", (frame) => {
+  const dir = process.env.MSTAR_FACTORY_READY_DIR;
+  const attemptId = JSON.parse(readFileSync(dir + "/attempt.json", "utf8")).attemptId;
+  writeFileSync(dir + "/mcp-ready.json", JSON.stringify({
+    factoryId: process.env.MSTAR_FACTORY_ID,
+    attemptId,
+    serverName: "factory",
+    protocolVersion: "2025-11-25",
+    tools: ${JSON.stringify(["escalate_to_human"])},
+    readyAt: new Date().toISOString(),
+  }));
+  reply(frame.id, { serverInfo: { name: "fake", version: "0" } });
+});
+`,
+      ),
+      { admissionTimeoutMs: 200 },
+      factoryContext(),
+      launch(),
+    );
+
+    expect(opened.ok).toBe(false);
+    if (opened.ok) return;
+    expect(opened.code).toBe("CARRIER_UNAVAILABLE");
+    expect(() => readRecord("prompts")).toThrow();
+  });
+
+  it("refuses a cached session prompt after the attempt's connection is lost", async () => {
+    const carrier = launch();
+    const opened = await open(writeFake("carrier-drop", writeReceiptBody([MCP_TOOL_NAME])), {}, factoryContext(), carrier);
+    expect(opened.ok).toBe(true);
+    if (!opened.ok) return;
+    session = opened.session;
+
+    await expect(session.prompt("turn one")).resolves.toMatchObject({ ok: true });
+    expect(readRecord("prompts")).toHaveLength(1);
+
+    // The plugin's monotonic invalidation: the registered tools stay present, only the proof changes.
+    writeFileSync(
+      join(carrier.readyDir, "dsh-closed.json"),
+      JSON.stringify({
+        factoryId: factoryContext().factoryId,
+        attemptId: ATTEMPT,
+        serverName: MCP_SERVER_NAME,
+        state: "closed",
+        reason: "connection-lost",
+        closedAt: new Date().toISOString(),
+      }),
+    );
+
+    await expect(session.prompt("turn two")).resolves.toMatchObject({ ok: false, code: "CARRIER_UNAVAILABLE" });
+    // No second frame reached the tree, so no second provider request could happen.
+    expect(readRecord("prompts")).toHaveLength(1);
   });
 
   it("maps an initialize failure on the carrier path to CARRIER_UNAVAILABLE", async () => {

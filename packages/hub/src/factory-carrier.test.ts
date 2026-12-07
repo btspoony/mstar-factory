@@ -1,4 +1,4 @@
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -12,7 +12,7 @@ import {
   type FactoryRuntimeContext,
 } from "@mstar-factory/node";
 import {
-  awaitReadyReceipt,
+  awaitCarrierReceipt,
   CARRIER_UNAVAILABLE_OUTCOME,
   CARRIER_UNAVAILABLE_OUTCOME_NO_ALARM,
   createFactoryCarrier,
@@ -21,11 +21,18 @@ import {
 import { projectTimeline } from "./foreman-timeline.ts";
 import { OUTCOME_CARRIER_UNAVAILABLE } from "./foreman-episode.ts";
 import {
+  acceptCarrierReady,
+  acceptClosedReceipt,
   acceptReadyReceipt,
+  clientReadyReceiptPath,
+  closedReceiptPath,
   MCP_PROTOCOL_VERSION,
   MCP_SERVER_NAME,
   MCP_TOOL_NAME,
-  readyReceiptPath,
+  serverReadyReceiptPath,
+  writeClientReadyReceipt,
+  writeClosedReceipt,
+  type ClosedReason,
   type ReadyReceipt,
 } from "./factory-mcp/readiness.ts";
 
@@ -50,8 +57,32 @@ afterEach(() => {
   rmSync(base, { recursive: true, force: true });
 });
 
+const MCP_ENTRY = "/hub/factory-mcp/server.ts";
+const PLUGIN_ENTRY = "/hub/dsh/profiles/factory-carrier-plugin.ts";
+const MCP_CLIENT_ENTRY = "/managed/runtime/node_modules/@deepseek-ai/dsh-mcp-client/lib/index.js";
+
 function carrier(): FactoryCarrier {
-  return createFactoryCarrier({ context, db: owner.db, mcpEntry: "/hub/factory-mcp/server.ts" });
+  return createFactoryCarrier({
+    context,
+    db: owner.db,
+    mcpEntry: MCP_ENTRY,
+    pluginEntry: PLUGIN_ENTRY,
+    mcpClientEntry: MCP_CLIENT_ENTRY,
+  });
+}
+
+/** The client receipt the plugin writes; the server receipt alone is never admission. */
+function writeClient(readyDir: string, attemptId: string, overrides: Partial<ReadyReceipt> = {}): void {
+  writeFileSync(clientReadyReceiptPath(readyDir), JSON.stringify(receipt(attemptId, overrides)));
+}
+
+function writeServer(readyDir: string, attemptId: string, overrides: Partial<ReadyReceipt> = {}): void {
+  writeFileSync(serverReadyReceiptPath(readyDir), JSON.stringify(receipt(attemptId, overrides)));
+}
+
+function writeClosed(readyDir: string, reason: ClosedReason = "connection-lost"): void {
+  const written = writeClosedReceipt({ readyDir, factoryId: context.factoryId, reason });
+  expect(written).toBe("written");
 }
 
 function receipt(attemptId: string, overrides: Partial<ReadyReceipt> = {}): ReadyReceipt {
@@ -80,18 +111,25 @@ describe("createFactoryCarrier", () => {
       protocolVersion: MCP_PROTOCOL_VERSION,
       tools: [MCP_TOOL_NAME],
     });
-    expect(attempt.mcpEntry).toBe("/hub/factory-mcp/server.ts");
-    expect(() => readFileSync(readyReceiptPath(attempt.readyDir), "utf8")).toThrow();
+    expect(attempt.mcpEntry).toBe(MCP_ENTRY);
+    expect(attempt.pluginEntry).toBe(PLUGIN_ENTRY);
+    expect(attempt.mcpClientEntry).toBe(MCP_CLIENT_ENTRY);
+    expect(() => readFileSync(serverReadyReceiptPath(attempt.readyDir), "utf8")).toThrow();
+    expect(() => readFileSync(clientReadyReceiptPath(attempt.readyDir), "utf8")).toThrow();
   });
 
   it("resets a crashed attempt's receipt before a new launch", () => {
     const stale = carrier().attempt("episode-1:1");
-    writeFileSync(readyReceiptPath(stale.readyDir), JSON.stringify(receipt("episode-1:1")));
+    writeFileSync(serverReadyReceiptPath(stale.readyDir), JSON.stringify(receipt("episode-1:1")));
+    writeFileSync(clientReadyReceiptPath(stale.readyDir), JSON.stringify(receipt("episode-1:1")));
+    writeFileSync(closedReceiptPath(stale.readyDir), JSON.stringify({ stale: true }));
 
     const fresh = carrier().attempt("episode-1:1");
 
     expect(readFileSync(join(fresh.readyDir, "attempt.json"), "utf8")).toContain("episode-1:1");
-    expect(() => readFileSync(readyReceiptPath(fresh.readyDir), "utf8")).toThrow();
+    expect(() => readFileSync(serverReadyReceiptPath(fresh.readyDir), "utf8")).toThrow();
+    expect(() => readFileSync(clientReadyReceiptPath(fresh.readyDir), "utf8")).toThrow();
+    expect(() => readFileSync(closedReceiptPath(fresh.readyDir), "utf8")).toThrow();
   });
 
   it("records one deduplicated CARRIER_UNAVAILABLE alarm with the fixed copy", () => {
@@ -149,13 +187,14 @@ describe("createFactoryCarrier", () => {
   });
 });
 
-describe("awaitReadyReceipt", () => {
+describe("awaitCarrierReceipt", () => {
   it("accepts only the exact attempt, protocol, and roster", async () => {
     const attempt = carrier().attempt("episode-1:1");
-    writeFileSync(readyReceiptPath(attempt.readyDir), JSON.stringify(receipt("episode-1:1")));
+    writeServer(attempt.readyDir, "episode-1:1");
+    writeClient(attempt.readyDir, "episode-1:1");
 
     await expect(
-      awaitReadyReceipt({ readyDir: attempt.readyDir, expected: attempt.expected, timeoutMs: 0 }),
+      awaitCarrierReceipt({ readyDir: attempt.readyDir, expected: attempt.expected, timeoutMs: 0 }),
     ).resolves.toEqual({ ok: true });
   });
 
@@ -167,9 +206,10 @@ describe("awaitReadyReceipt", () => {
   ])("refuses a %s receipt", async (_label, overrides: Partial<ReadyReceipt>) => {
     const attempt = carrier().attempt("episode-1:1");
     const value = receipt("episode-1:1", overrides);
-    writeFileSync(readyReceiptPath(attempt.readyDir), JSON.stringify(value));
+    writeServer(attempt.readyDir, "episode-1:1", overrides);
+    writeClient(attempt.readyDir, "episode-1:1", overrides);
 
-    const verdict = await awaitReadyReceipt({ readyDir: attempt.readyDir, expected: attempt.expected, timeoutMs: 0 });
+    const verdict = await awaitCarrierReceipt({ readyDir: attempt.readyDir, expected: attempt.expected, timeoutMs: 0 });
 
     expect(verdict.ok).toBe(false);
     if (!verdict.ok) expect(acceptReadyReceipt(value, attempt.expected)).toEqual(verdict);
@@ -180,13 +220,14 @@ describe("awaitReadyReceipt", () => {
     // Fake time drives the poll loop; the receipt is written between polls.
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
     try {
-      const waiting = awaitReadyReceipt({
+      const waiting = awaitCarrierReceipt({
         readyDir: attempt.readyDir,
         expected: attempt.expected,
         timeoutMs: 2_000,
         pollMs: 10,
       });
-      writeFileSync(readyReceiptPath(attempt.readyDir), JSON.stringify(receipt("episode-1:1")));
+      writeServer(attempt.readyDir, "episode-1:1");
+      writeClient(attempt.readyDir, "episode-1:1");
       await vi.advanceTimersByTimeAsync(10);
       await expect(waiting).resolves.toEqual({ ok: true });
     } finally {
@@ -198,7 +239,7 @@ describe("awaitReadyReceipt", () => {
     const attempt = carrier().attempt("episode-1:1");
     const started = Date.now();
 
-    const verdict = await awaitReadyReceipt({
+    const verdict = await awaitCarrierReceipt({
       readyDir: attempt.readyDir,
       expected: attempt.expected,
       timeoutMs: 10_000,
@@ -214,7 +255,7 @@ describe("awaitReadyReceipt", () => {
     const attempt = carrier().attempt("episode-1:1");
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
     try {
-      const waiting = awaitReadyReceipt({
+      const waiting = awaitCarrierReceipt({
         readyDir: attempt.readyDir,
         expected: attempt.expected,
         timeoutMs: 1_000,
@@ -223,7 +264,8 @@ describe("awaitReadyReceipt", () => {
       // The receipt appears inside the final poll interval, so the first poll that can observe it
       // is the one at the bound; the deadline check wins over that exact receipt.
       await vi.advanceTimersByTimeAsync(990);
-      writeFileSync(readyReceiptPath(attempt.readyDir), JSON.stringify(receipt("episode-1:1")));
+      writeServer(attempt.readyDir, "episode-1:1");
+      writeClient(attempt.readyDir, "episode-1:1");
       await vi.advanceTimersByTimeAsync(10);
       await expect(waiting).resolves.toEqual({ ok: false, reason: "expired" });
     } finally {
@@ -236,7 +278,7 @@ describe("awaitReadyReceipt", () => {
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
     try {
       let stopped = false;
-      const waiting = awaitReadyReceipt({
+      const waiting = awaitCarrierReceipt({
         readyDir: attempt.readyDir,
         expected: attempt.expected,
         timeoutMs: 1_000,
@@ -244,7 +286,8 @@ describe("awaitReadyReceipt", () => {
         stop: () => stopped,
       });
       stopped = true;
-      writeFileSync(readyReceiptPath(attempt.readyDir), JSON.stringify(receipt("episode-1:1")));
+      writeServer(attempt.readyDir, "episode-1:1");
+      writeClient(attempt.readyDir, "episode-1:1");
       await vi.advanceTimersByTimeAsync(10);
       await expect(waiting).resolves.toEqual({ ok: false, reason: "stopped" });
     } finally {
@@ -257,7 +300,7 @@ describe("awaitReadyReceipt", () => {
     const controller = new AbortController();
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
     try {
-      const waiting = awaitReadyReceipt({
+      const waiting = awaitCarrierReceipt({
         readyDir: attempt.readyDir,
         expected: attempt.expected,
         timeoutMs: 1_000,
@@ -265,11 +308,212 @@ describe("awaitReadyReceipt", () => {
         signal: controller.signal,
       });
       controller.abort();
-      writeFileSync(readyReceiptPath(attempt.readyDir), JSON.stringify(receipt("episode-1:1")));
+      writeServer(attempt.readyDir, "episode-1:1");
+      writeClient(attempt.readyDir, "episode-1:1");
       await vi.advanceTimersByTimeAsync(10);
       await expect(waiting).resolves.toEqual({ ok: false, reason: "cancelled" });
     } finally {
       vi.useRealTimers();
     }
+  });
+});
+
+describe("dual-proof admission", () => {
+  it("refuses the server health receipt alone and accepts only with the client acknowledgement", async () => {
+    const attempt = carrier().attempt("episode-1:1");
+    writeServer(attempt.readyDir, "episode-1:1");
+
+    expect(acceptCarrierReady(attempt.readyDir, attempt.expected)).toEqual({ ok: false, reason: "absent" });
+    await expect(
+      awaitCarrierReceipt({ readyDir: attempt.readyDir, expected: attempt.expected, timeoutMs: 0 }),
+    ).resolves.toEqual({ ok: false, reason: "absent" });
+
+    writeClient(attempt.readyDir, "episode-1:1");
+
+    expect(acceptCarrierReady(attempt.readyDir, attempt.expected)).toEqual({ ok: true });
+    await expect(
+      awaitCarrierReceipt({ readyDir: attempt.readyDir, expected: attempt.expected, timeoutMs: 0 }),
+    ).resolves.toEqual({ ok: true });
+  });
+
+  it("refuses the client acknowledgement alone", () => {
+    const attempt = carrier().attempt("episode-1:1");
+    writeClient(attempt.readyDir, "episode-1:1");
+
+    expect(acceptCarrierReady(attempt.readyDir, attempt.expected)).toEqual({ ok: false, reason: "absent" });
+  });
+
+  it("refuses a mismatched client acknowledgement even when the server proof is exact", () => {
+    const attempt = carrier().attempt("episode-1:1");
+    writeServer(attempt.readyDir, "episode-1:1");
+    writeClient(attempt.readyDir, "episode-1:1", { tools: ["other_tool"] });
+
+    expect(acceptCarrierReady(attempt.readyDir, attempt.expected)).toEqual({ ok: false, reason: "wrong-roster" });
+    expect(carrier().health("episode-1:1").ready()).toBe(false);
+  });
+
+  it("refuses both ready proofs once a matching closed receipt exists", async () => {
+    const attempt = carrier().attempt("episode-1:1");
+    writeServer(attempt.readyDir, "episode-1:1");
+    writeClient(attempt.readyDir, "episode-1:1");
+    writeClosed(attempt.readyDir);
+
+    expect(acceptCarrierReady(attempt.readyDir, attempt.expected)).toEqual({ ok: false, reason: "closed" });
+    await expect(
+      awaitCarrierReceipt({ readyDir: attempt.readyDir, expected: attempt.expected, timeoutMs: 0 }),
+    ).resolves.toEqual({ ok: false, reason: "closed" });
+    expect(carrier().health("episode-1:1").ready()).toBe(false);
+  });
+
+  it("stops a wait on the closed receipt before the deadline", async () => {
+    const attempt = carrier().attempt("episode-1:1");
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
+    try {
+      const waiting = awaitCarrierReceipt({
+        readyDir: attempt.readyDir,
+        expected: attempt.expected,
+        timeoutMs: 10_000,
+        pollMs: 10,
+      });
+      writeClosed(attempt.readyDir);
+      await vi.advanceTimersByTimeAsync(10);
+      await expect(waiting).resolves.toEqual({ ok: false, reason: "closed" });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("never reopens an attempt after its closed receipt, even when a later plugin writes ready", () => {
+    const attempt = carrier().attempt("episode-1:1");
+    writeClosed(attempt.readyDir, "startup-failed");
+
+    // A replacement plugin in the same attempt must not publish a client acknowledgement.
+    expect(
+      writeClientReadyReceipt({
+        readyDir: attempt.readyDir,
+        factoryId: context.factoryId,
+        protocolVersion: MCP_PROTOCOL_VERSION,
+        tools: [MCP_TOOL_NAME],
+      }),
+    ).toBe("refused");
+    expect(acceptCarrierReady(attempt.readyDir, attempt.expected)).toEqual({ ok: false, reason: "closed" });
+  });
+
+  it("refuses a proof whose closed marker lands during the receipt read", async () => {
+    const attempt = carrier().attempt("episode-1:1");
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
+    try {
+      const waiting = awaitCarrierReceipt({
+        readyDir: attempt.readyDir,
+        expected: attempt.expected,
+        timeoutMs: 10_000,
+        pollMs: 10,
+      });
+      // Both proofs and the invalidation are written between two polls: the poll that reads the
+      // proofs must resample and see the closed marker instead of returning success.
+      writeServer(attempt.readyDir, "episode-1:1");
+      writeClient(attempt.readyDir, "episode-1:1");
+      writeClosed(attempt.readyDir);
+      await vi.advanceTimersByTimeAsync(10);
+      await expect(waiting).resolves.toEqual({ ok: false, reason: "closed" });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("refuses a proof read at the deadline boundary", async () => {
+    const attempt = carrier().attempt("episode-1:1");
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
+    try {
+      const waiting = awaitCarrierReceipt({
+        readyDir: attempt.readyDir,
+        expected: attempt.expected,
+        timeoutMs: 1_000,
+        pollMs: 10,
+      });
+      // Both proofs appear inside the last poll interval; the deadline outranks the read.
+      await vi.advanceTimersByTimeAsync(1_000);
+      writeServer(attempt.readyDir, "episode-1:1");
+      writeClient(attempt.readyDir, "episode-1:1");
+      await vi.advanceTimersByTimeAsync(0);
+      await expect(waiting).resolves.toEqual({ ok: false, reason: "expired" });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("writes the closed receipt once and refuses to replace it with another reason", () => {
+    const attempt = carrier().attempt("episode-1:1");
+
+    writeClosed(attempt.readyDir, "connection-lost");
+    const first = readFileSync(closedReceiptPath(attempt.readyDir), "utf8");
+
+    expect(writeClosedReceipt({ readyDir: attempt.readyDir, factoryId: context.factoryId, reason: "disposed" })).toBe(
+      "refused",
+    );
+    expect(writeClosedReceipt({ readyDir: attempt.readyDir, factoryId: context.factoryId, reason: "connection-lost" })).toBe(
+      "kept",
+    );
+    expect(readFileSync(closedReceiptPath(attempt.readyDir), "utf8")).toBe(first);
+    expect(statSync(closedReceiptPath(attempt.readyDir)).mode & 0o777).toBe(0o600);
+  });
+
+  it("carries no error text, path, or credential in the closed receipt", () => {
+    const attempt = carrier().attempt("episode-1:1");
+    writeClosed(attempt.readyDir, "connection-lost");
+
+    const raw = readFileSync(closedReceiptPath(attempt.readyDir), "utf8");
+    expect(JSON.parse(raw)).toEqual({
+      factoryId: context.factoryId,
+      attemptId: "episode-1:1",
+      serverName: MCP_SERVER_NAME,
+      state: "closed",
+      reason: "connection-lost",
+      closedAt: expect.any(String),
+    });
+    expect(raw).not.toContain("/");
+  });
+
+  it("accepts only the three closed reasons and never a foreign attempt", () => {
+    const expected = carrier().attempt("episode-1:1").expected;
+    const valid = {
+      factoryId: context.factoryId,
+      attemptId: "episode-1:1",
+      serverName: MCP_SERVER_NAME,
+      state: "closed",
+      reason: "connection-lost",
+      closedAt: new Date().toISOString(),
+    };
+
+    expect(acceptClosedReceipt(valid, expected)).toEqual({ ok: true });
+    expect(acceptClosedReceipt({ ...valid, reason: "boom" }, expected)).toEqual({ ok: false, reason: "malformed" });
+    expect(acceptClosedReceipt({ ...valid, state: "open" }, expected)).toEqual({ ok: false, reason: "malformed" });
+    expect(acceptClosedReceipt({ ...valid, attemptId: "episode-1:2" }, expected)).toEqual({
+      ok: false,
+      reason: "wrong-attempt",
+    });
+    expect(acceptClosedReceipt(null, expected)).toEqual({ ok: false, reason: "absent" });
+  });
+});
+
+describe("between-turn invalidation alarm", () => {
+  it("records one deduplicated alarm without constructing a pre-provider outcome", () => {
+    const composed = carrier();
+
+    const first = composed.recordUnavailableAlarm("episode-1:1");
+    const second = composed.recordUnavailableAlarm("episode-1:1");
+
+    expect(first).not.toBeNull();
+    expect(second?.alarmId).toBe(first?.alarmId);
+    expect(listAlarms(owner.db, context.factoryId).alarms).toHaveLength(1);
+  });
+
+  it("reports null when the alarm cannot be persisted instead of fabricating one", () => {
+    const composed = carrier();
+    owner.close();
+
+    expect(composed.recordUnavailableAlarm("episode-1:1")).toBeNull();
+    // The pre-provider outcome copy is never produced by this path.
+    expect(composed.recordUnavailableAlarm("episode-1:1")).toBeNull();
   });
 });

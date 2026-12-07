@@ -14,7 +14,7 @@ import {
 } from "node:fs";
 import { createServer, type Server } from "node:net";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
@@ -1579,13 +1579,30 @@ describe("hub episode wiring", () => {
     }
   }
 
+  /**
+   * The pinned client entry the managed runtime provides. The plugin cannot be proven without it, so
+   * a fixture home gets the one readable file the Hub resolves and containment-checks.
+   */
+  function fakeMcpClientEntry(runtime: SigninRuntime): string {
+    // A resolvable package entry inside the home that handed the runtime over.
+    const dir = join(runtime.dshHome.path, "node_modules", "@deepseek-ai", "dsh-mcp-client");
+    mkdirSync(join(dir, "lib"), { recursive: true });
+    writeFileSync(join(dir, "package.json"), JSON.stringify({ name: "@deepseek-ai/dsh-mcp-client", main: "lib/index.js" }));
+    writeFileSync(join(dir, "lib", "index.js"), "export class McpClientHost {}\n");
+    return join(dir, "lib", "index.js");
+  }
+
   it("builds the resident turn surface over the managed runtime", async () => {
     const handedOver = await managedRuntime();
     const state = stateDir();
     const hub = await startListener(
       { dir: state },
       0,
-      trackingSeams({ runtime: handedOver, createSignin: () => stubSignin() }),
+      trackingSeams({
+        runtime: handedOver,
+        createSignin: () => stubSignin(),
+        mcpClientEntry: fakeMcpClientEntry(handedOver),
+      }),
     );
     try {
       expect(hub.episodes?.turn).toBeTypeOf("function");
@@ -1628,7 +1645,11 @@ describe("hub episode wiring", () => {
     const hub = await startListener(
       { dir: state },
       0,
-      trackingSeams({ runtime: handedOver, createSignin: () => stubSignin() }),
+      trackingSeams({
+        runtime: handedOver,
+        createSignin: () => stubSignin(),
+        mcpClientEntry: fakeMcpClientEntry(handedOver),
+      }),
     );
     try {
       const factory = factoryId("factory-1");
@@ -1645,6 +1666,60 @@ describe("hub episode wiring", () => {
       expect(count("foreman_turn_claims")).toBe(0);
       expect(count("foreman_archive")).toBe(0);
       expect(count("foreman_episode_transitions")).toBe(0);
+    } finally {
+      await stop(hub.server, hub.db);
+    }
+  });
+
+  it("refuses admission when the managed client target moves out of the home after construction", async () => {
+    const handedOver = await managedRuntime();
+    const state = stateDir();
+    const entry = fakeMcpClientEntry(handedOver);
+    // `entry` is `<package>/lib/index.js`; `dirname(entry)` is the `lib` directory.
+    expect(entry.endsWith(join("lib", "index.js"))).toBe(true);
+    // No `mcpClientEntry` seam: the production resolver is the code under test.
+    const hub = await startListener(
+      { dir: state },
+      0,
+      trackingSeams({ runtime: handedOver, createSignin: () => stubSignin() }),
+    );
+    try {
+      const factory = factoryId("factory-1");
+      const home = realpathSync(handedOver.dshHome.path);
+      expect(realpathSync(entry).startsWith(`${home}${sep}`)).toBe(true);
+      const claims = (): number =>
+        (
+          hub.db.connection
+            .prepare("SELECT COUNT(*) AS count FROM foreman_turn_claims WHERE factory_id = ?")
+            .get(factory) as unknown as { readonly count: number }
+        ).count;
+
+      // Positive control through the same production path: with the in-home entry intact, admission
+      // passes and the turn is claimed before any launch is attempted.
+      const first = await hub.episodes!.turn!({ factoryId: factory, turnId: "turn-0", text: "hello" });
+      expect(first).toEqual({ status: "admitted", turnId: "turn-0", humanSequence: 1 });
+      expect(claims()).toBe(1);
+      // The launch then fails (the fixture runtime has no executable); let the episode settle first.
+      await vi.waitFor(() => expect(hub.episodes?.conversationState?.(factory)?.inFlight).toBe(false), {
+        timeout: 10_000,
+      });
+
+      // Replace `lib` with a link to an out-of-home directory that exposes that same file name.
+      const outside = join(stateDir(), "outside-client");
+      mkdirSync(outside, { recursive: true });
+      writeFileSync(join(outside, "index.js"), "export class McpClientHost {}\n");
+      const lib = dirname(entry);
+      rmSync(lib, { recursive: true, force: true });
+      symlinkSync(outside, lib, "dir");
+      // The real entry is now the outside file, still readable through the link.
+      const linked = join(lib, "index.js");
+      expect(readFileSync(linked, "utf8")).toContain("McpClientHost");
+      expect(realpathSync(linked).startsWith(`${home}${sep}`)).toBe(false);
+
+      // The same admission path now refuses before a claim: no new claim row exists.
+      const turn = await hub.episodes!.turn!({ factoryId: factory, turnId: "turn-1", text: "hello" });
+      expect(turn).toEqual({ status: "refused", reason: "carrier-unavailable" });
+      expect(claims()).toBe(1);
     } finally {
       await stop(hub.server, hub.db);
     }
@@ -2560,7 +2635,11 @@ describe("hub episode wiring", () => {
     const hub = await startListener(
       { dir: state },
       0,
-      trackingSeams({ runtime: handedOver, createSignin: () => stubSignin() }),
+      trackingSeams({
+        runtime: handedOver,
+        createSignin: () => stubSignin(),
+        mcpClientEntry: fakeMcpClientEntry(handedOver),
+      }),
     );
     try {
       const created = await callHub(hub, "POST", "/factories", { name: "unsafe factory" });
@@ -2594,7 +2673,11 @@ describe("hub episode wiring", () => {
     const hub = await startListener(
       { dir: state },
       0,
-      trackingSeams({ runtime: handedOver, createSignin: () => stubSignin() }),
+      trackingSeams({
+        runtime: handedOver,
+        createSignin: () => stubSignin(),
+        mcpClientEntry: fakeMcpClientEntry(handedOver),
+      }),
     );
     try {
       const created = await callHub(hub, "POST", "/factories", { name: "broken notepad factory" });

@@ -3,6 +3,7 @@
  * turns, the seal rule and restart accounting. The Hub service wires it; the route never does.
  */
 import {
+  appendArchiveEntries,
   appendArchiveEntry,
   appendEpisodeTransition,
   appendModelCall,
@@ -24,6 +25,7 @@ import { redact } from "./dsh/redact.ts";
 import type { PromptOutcome, PromptResult, SdkOpenOutcome, SdkSession } from "./dsh/sdk-runner.ts";
 import {
   carrierUnavailable,
+  type CarrierHealth,
   type CarrierLaunch,
   type CarrierUnavailableOutcome,
   type FactoryCarrier,
@@ -55,6 +57,9 @@ export const EPISODE_BOUNDS = {
   processLifetimeMs: 86_400_000,
   initializeTimeoutMs: 60_000,
 } as const;
+
+/** How often an in-flight turn re-checks its carrier while a session exposes one. */
+const CARRIER_WATCH_MS = 250;
 
 /** The seal rule's whole input. No usage or cache field, by type: the list below is checked at compile time. */
 export interface SealInput {
@@ -424,12 +429,35 @@ export function createResidentEpisode(deps: ResidentDeps): ResidentEpisode {
     await ensureReclaim(pendingSeal ?? reason);
   };
 
+  /**
+   * The cached generation's carrier proof, or `undefined` when there is no cached session. The
+   * pinned client keeps its tools registered after a disconnect, so this pair is the only evidence.
+   */
+  const cachedHealth = (): CarrierHealth | undefined => episode?.session?.carrier;
+
+  /** One deduplicated alarm for a generation the probe already proved dead. */
+  const alarmDead = (attemptId: string): void => {
+    try {
+      carrier?.recordUnavailableAlarm(attemptId);
+    } catch {
+      // Unconfirmed alarm persistence still refuses: the turn must not reach a dead carrier.
+    }
+  };
+
   const armIdle = (): void => {
     clearIdle();
     if (stopping || episode === null) return;
     const timer = setTimeout(() => {
       idleTimer = null;
       if (stopping || episode === null || admitting !== null || inFlight) return;
+      // A dead carrier is not an idle episode: sealing it as idle-bound would discard the evidence
+      // and leave a generation whose loss was never recorded. Record the alarm, seal, and reclaim.
+      const health = cachedHealth();
+      if (health !== undefined && !health.ready()) {
+        alarmDead(health.attemptId);
+        void seal("turn-failed").catch(() => alarm("resident idle seal failed"));
+        return;
+      }
       void seal("idle-bound").catch(() => alarm("resident idle seal failed"));
     }, EPISODE_BOUNDS.idleBoundMs);
     timer.unref?.();
@@ -464,8 +492,17 @@ export function createResidentEpisode(deps: ResidentDeps): ResidentEpisode {
     session: SdkSession,
     reason: SealReason,
     at: string,
+    partial: PromptResult | null = null,
   ): Promise<void> => {
-    writeAborted(state, handle.ordinal, at);
+    // A failed turn keeps whatever it had already streamed. The partial reply and its aborted
+    // outcome are written in one transaction, so recovery can never see an orphan reply row and
+    // read it as a completed answer.
+    const observed = partial === null ? "" : neutralizeMarkers(redact(partial.text));
+    const base = { factoryId, wakeId: state.episodeId, attempt: handle.ordinal, occurredAt: at };
+    appendArchiveEntries(db, [
+      ...(observed.length === 0 ? [] : [{ ...base, kind: "reply" as const, text: observed }]),
+      { ...base, kind: "outcome" as const, text: OUTCOME_TURN_ABORTED },
+    ]);
     let proof: TreeState = "unverified";
     try {
       proof = await session.kill();
@@ -489,6 +526,20 @@ export function createResidentEpisode(deps: ResidentDeps): ResidentEpisode {
       controller.abort();
       void session.kill();
     }, EPISODE_BOUNDS.turnDeadlineMs);
+    // A carrier that dies after provider admission aborts the in-flight turn: the pinned runtime's
+    // own shutdown can outlast the disconnect, so the observation has to be made here.
+    const health = session.carrier;
+    let watcher: NodeJS.Timeout | null = null;
+    if (health !== undefined) {
+      watcher = setInterval(() => {
+        if (health.ready()) return;
+        if (watcher !== null) clearInterval(watcher);
+        watcher = null;
+        controller.abort();
+        void session.kill();
+      }, CARRIER_WATCH_MS);
+      watcher.unref?.();
+    }
     let outcome: PromptOutcome;
     try {
       outcome = await session.prompt(
@@ -499,6 +550,7 @@ export function createResidentEpisode(deps: ResidentDeps): ResidentEpisode {
       outcome = { ok: false, code: "CANCELLED", partial: null };
     } finally {
       clearTimeout(timer);
+      if (watcher !== null) clearInterval(watcher);
     }
     const result = outcome.ok ? outcome.result : outcome.partial;
     if (result !== null) recordUsage(turnId, state.episodeId, result);
@@ -524,7 +576,7 @@ export function createResidentEpisode(deps: ResidentDeps): ResidentEpisode {
 
     // Any non-completed turn leaves a session the driver no longer trusts (a refusal reclaims its
     // tree): the proof comes from the reclaim ladder and the episode never reuses the session.
-    await failTurn(state, handle, session, pendingSeal ?? "turn-failed", timestamp());
+    await failTurn(state, handle, session, pendingSeal ?? "turn-failed", timestamp(), result);
   };
 
   // Restart accounting: an episode whose process outlived the Hub is closed, never adopted.
@@ -555,6 +607,18 @@ export function createResidentEpisode(deps: ResidentDeps): ResidentEpisode {
     const existing = findHumanTurn(db, { factoryId, turnId: input.turnId });
     if (existing !== undefined) {
       return { status: "duplicate", turnId: input.turnId, humanSequence: existing.humanSequence };
+    }
+
+    // A cached generation whose carrier died is refused before any rotation or idle seal: rotating
+    // first would spend a fresh claim and a replacement launch over a dead generation. The pinned
+    // client keeps its tools registered after a disconnect, so only the receipt pair proves liveness.
+    // One deduplicated alarm is recorded and the pre-provider `providerRequested: false` copy is not
+    // reused: this episode already performed a provider request.
+    const health = cachedHealth();
+    if (health !== undefined && !health.ready()) {
+      alarmDead(health.attemptId);
+      await seal("turn-failed");
+      return refuse("carrier-unavailable");
     }
 
     if (!measurement.ok) {

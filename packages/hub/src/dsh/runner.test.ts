@@ -2,7 +2,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, w
 import { getEventListeners } from "node:events";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { factoryId } from "@mstar-factory/node";
 import { guardedEnv } from "./guard.ts";
 import { openManagedHome, resolveManagedHome, type ManagedHome } from "./managed-home.ts";
@@ -430,11 +430,25 @@ describe("carrier readiness gate", () => {
       protocolVersion: MCP_PROTOCOL_VERSION,
       tools: [MCP_TOOL_NAME],
     };
-    return { mcpEntry: "/hub/factory-mcp/server.ts", readyDir, expected };
+    return {
+      attemptId,
+      mcpEntry: "/hub/factory-mcp/server.ts",
+      pluginEntry: "/hub/dsh/profiles/factory-carrier-plugin.ts",
+      mcpClientEntry: "/managed/runtime/node_modules/@deepseek-ai/dsh-mcp-client/lib/index.js",
+      readyDir,
+      expected,
+    };
   }
 
-  /** The fake dsh proves ordering itself: any stdin before its own receipt write is a violation. */
-  function writeReadinessBin(options: { readonly delayMs: number; readonly tools?: readonly string[] }): void {
+  /**
+   * The fake dsh proves ordering itself: any stdin before both proofs is a violation. `ack` chooses
+   * whether the client acknowledgement is written at all, which is the withheld-tools-list case.
+   */
+  function writeReadinessBin(options: {
+    readonly delayMs: number;
+    readonly tools?: readonly string[];
+    readonly ack?: "client" | "none";
+  }): void {
     writeBin(`
 const { existsSync, readFileSync, writeFileSync } = require("node:fs");
 const dir = process.env.MSTAR_FACTORY_READY_DIR;
@@ -447,14 +461,14 @@ process.stdin.on("data", (chunk) => {
   if (!ready) writeFileSync(dir + "/violation", "stdin before ready");
   input += chunk;
 });
-${options.delayMs < 0 ? "" : `setTimeout(() => { ready = true; writeFileSync(dir + "/mcp-ready.json", JSON.stringify({
+${options.delayMs < 0 ? "" : `setTimeout(() => { ready = true; const receipt = JSON.stringify({
   factoryId: process.env.MSTAR_FACTORY_ID,
   attemptId,
   serverName: "factory",
   protocolVersion: "2025-11-25",
   tools: ${JSON.stringify(options.tools ?? ["escalate_to_human"])},
   readyAt: new Date().toISOString(),
-})); }, ${options.delayMs});`}
+}); writeFileSync(dir + "/mcp-ready.json", receipt); ${options.ack === "none" ? "" : `writeFileSync(dir + "/dsh-ready.json", receipt);`} }, ${options.delayMs});`}
 process.stdin.on("end", () => {
   process.stdout.write(JSON.stringify({ input, violation: existsSync(dir + "/violation") }));
 });
@@ -498,6 +512,199 @@ process.stdin.on("end", () => {
     expect(outcome.code).toBe("CARRIER_UNAVAILABLE");
     expect(existsSync(join(carrier.readyDir, "violation"))).toBe(false);
     expect(await awaitDead(pid)).toBe(true);
+  });
+
+  it("writes no stdin when only the server health receipt arrives", async () => {
+    writeReadinessBin({ delayMs: 20, ack: "none" });
+    const carrier = launch();
+
+    const outcome = await runner.run({
+      args: [],
+      stdin: "task input",
+      deadlineMs: 10_000,
+      carrier,
+      factoryContext: factoryContext(),
+      readinessWaitMs: 200,
+    });
+
+    expect(outcome.ok).toBe(false);
+    if (outcome.ok) return;
+    expect(outcome.code).toBe("CARRIER_UNAVAILABLE");
+    // The server wrote its health proof; the client never acknowledged, so nothing was admitted.
+    expect(existsSync(join(carrier.readyDir, "mcp-ready.json"))).toBe(true);
+    expect(existsSync(join(carrier.readyDir, "dsh-ready.json"))).toBe(false);
+    // The unadmitted child was killed before its stdin handler could see any byte.
+    expect(outcome.stderr).not.toContain('"violation":true');
+  });
+
+  it("writes no stdin when the deadline expires inside the final receipt read", async () => {
+    writeReadinessBin({ delayMs: 0 });
+    const carrier = launch();
+
+    const outcome = await runner.run({
+      args: [],
+      stdin: "task input",
+      deadlineMs: 30_000,
+      carrier,
+      factoryContext: factoryContext(),
+      readinessWaitMs: 500,
+      // The callback runs after the last accepted read and before the resample.
+      admissionProbe: () => {
+        const until = performance.now() + 600;
+        while (performance.now() < until) {
+          // Deliberate busy wait: the admission bound crosses inside the last read.
+        }
+      },
+    });
+
+    expect(outcome.ok).toBe(false);
+    if (outcome.ok) return;
+    expect(outcome.code).toBe("CARRIER_UNAVAILABLE");
+    expect(outcome.stdout).not.toContain("task input");
+    expect(existsSync(join(carrier.readyDir, "dsh-ready.json"))).toBe(true);
+  });
+
+  it("writes no stdin when a slow final closed-marker read crosses the deadline", async () => {
+    writeReadinessBin({ delayMs: 0 });
+    const carrier = launch();
+
+    const outcome = await runner.run({
+      args: [],
+      stdin: "task input",
+      deadlineMs: 30_000,
+      carrier,
+      factoryContext: factoryContext(),
+      readinessWaitMs: 400,
+      closedReadProbe: () => {
+        // The closed-marker read itself is the slow step: it spends the whole budget, so only the
+        // resample after it can catch the crossing.
+        const until = performance.now() + 500;
+        while (performance.now() < until) {
+          // Deliberate busy wait: this is the read under test.
+        }
+      },
+    });
+
+    expect(outcome.ok).toBe(false);
+    if (outcome.ok) return;
+    expect(outcome.code).toBe("CARRIER_UNAVAILABLE");
+    expect(outcome.stdout).not.toContain("task input");
+  });
+
+  it("writes no stdin when the invalidation is published inside the final receipt read", async () => {
+    writeReadinessBin({ delayMs: 0 });
+    const carrier = launch();
+
+    const outcome = await runner.run({
+      args: [],
+      stdin: "task input",
+      deadlineMs: 30_000,
+      carrier,
+      factoryContext: factoryContext(),
+      readinessWaitMs: 2_000,
+      admissionProbe: () => {
+        // Both proofs exist; the loss lands between the accepted read and its resample.
+        writeFileSync(
+          join(carrier.readyDir, "dsh-closed.json"),
+          JSON.stringify({
+            factoryId: carrier.expected.factoryId,
+            attemptId: carrier.expected.attemptId,
+            serverName: carrier.expected.serverName,
+            state: "closed",
+            reason: "connection-lost",
+            closedAt: new Date().toISOString(),
+          }),
+        );
+      },
+    });
+
+    expect(outcome.ok).toBe(false);
+    if (outcome.ok) return;
+    expect(outcome.code).toBe("CARRIER_UNAVAILABLE");
+    expect(outcome.stdout).not.toContain("task input");
+  });
+
+  it("writes no stdin when the deadline crosses during the read", async () => {
+    writeReadinessBin({ delayMs: 0 });
+    const carrier = launch();
+    const realNow = performance.now.bind(performance);
+    // The clock jumps past the admission bound the moment both proofs exist: the read succeeded,
+    // but the handoff recheck must see the crossed launch-relative deadline.
+    let crossed = false;
+    const spy = vi.spyOn(performance, "now").mockImplementation(() => {
+      if (!crossed && existsSync(join(carrier.readyDir, "dsh-ready.json"))) crossed = true;
+      return realNow() + (crossed ? 10_000 : 0);
+    });
+    try {
+      const outcome = await runner.run({
+        args: [],
+        stdin: "task input",
+        deadlineMs: 30_000,
+        carrier,
+        factoryContext: factoryContext(),
+        readinessWaitMs: 1_000,
+      });
+
+      expect(outcome.ok).toBe(false);
+      if (outcome.ok) return;
+      expect(outcome.code).toBe("CARRIER_UNAVAILABLE");
+      expect(outcome.stdout).not.toContain("task input");
+      // Both proofs were written by the child: the refusal is the crossed deadline, not a missing proof.
+      expect(existsSync(join(carrier.readyDir, "dsh-ready.json"))).toBe(true);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it("writes no stdin when the invalidation lands after the proofs", async () => {
+    // The child writes both proofs, then its own closed receipt before the pre-input recheck.
+    writeBin(`
+const { readFileSync, writeFileSync } = require("node:fs");
+const dir = process.env.MSTAR_FACTORY_READY_DIR;
+const attemptId = JSON.parse(readFileSync(dir + "/attempt.json", "utf8")).attemptId;
+process.stderr.write(String(process.pid));
+let input = "";
+process.stdin.setEncoding("utf8");
+process.stdin.on("data", (chunk) => { input += chunk; });
+setTimeout(() => {
+  const receipt = JSON.stringify({
+    factoryId: process.env.MSTAR_FACTORY_ID,
+    attemptId,
+    serverName: "factory",
+    protocolVersion: "2025-11-25",
+    tools: ["escalate_to_human"],
+    readyAt: new Date().toISOString(),
+  });
+  writeFileSync(dir + "/mcp-ready.json", receipt);
+  writeFileSync(dir + "/dsh-ready.json", receipt);
+  writeFileSync(dir + "/dsh-closed.json", JSON.stringify({
+    factoryId: process.env.MSTAR_FACTORY_ID,
+    attemptId,
+    serverName: "factory",
+    state: "closed",
+    reason: "connection-lost",
+    closedAt: new Date().toISOString(),
+  }));
+}, 20);
+process.stdin.on("end", () => {
+  process.stdout.write(JSON.stringify({ input }));
+});
+`);
+    const carrier = launch();
+
+    const outcome = await runner.run({
+      args: [],
+      stdin: "task input",
+      deadlineMs: 10_000,
+      carrier,
+      factoryContext: factoryContext(),
+      readinessWaitMs: 2_000,
+    });
+
+    expect(outcome.ok).toBe(false);
+    if (outcome.ok) return;
+    expect(outcome.code).toBe("CARRIER_UNAVAILABLE");
+    expect(outcome.stdout).not.toContain("task input");
   });
 
   it("refuses a wrong roster before any stdin", async () => {

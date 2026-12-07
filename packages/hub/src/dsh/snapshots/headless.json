@@ -700,7 +700,7 @@
         "transport": "stdio"
       },
       "id": "mcp-factory",
-      "name": "@deepseek-ai/dsh-mcp-client"
+      "name": "./factory-carrier-plugin.ts"
     }
   ]
 }

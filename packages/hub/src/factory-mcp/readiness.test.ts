@@ -20,9 +20,18 @@ import {
   MCP_SERVER_NAME,
   MCP_TOOL_NAME,
   readAttemptId,
-  readReadyReceipt,
-  readyReceiptPath,
-  writeReadyReceipt,
+  readClientReadyReceipt,
+  readClosedReceipt,
+  readServerReadyReceipt,
+  serverReadyReceiptPath,
+  writeClientReadyReceipt,
+  writeClosedReceipt,
+  writeServerReadyReceipt,
+  acceptCarrierReady,
+  acceptClosedReceipt,
+  awaitCarrierReady,
+  clientReadyReceiptPath,
+  closedReceiptPath,
   type ReceiptExpectation,
 } from "./readiness.js";
 
@@ -41,7 +50,7 @@ function factory(): { readonly factoryId: string; readonly factoryDir: string } 
 }
 
 function writeReceipt(readyDir: string): "written" | "kept" | "refused" {
-  return writeReadyReceipt({
+  return writeServerReadyReceipt({
     readyDir,
     factoryId: "factory-1",
     protocolVersion: MCP_PROTOCOL_VERSION,
@@ -81,13 +90,13 @@ describe("attempt readiness directory", () => {
   });
 });
 
-describe("writeReadyReceipt", () => {
+describe("writeServerReadyReceipt", () => {
   it("writes the exact attempt receipt once, mode 0600", () => {
     const { factoryDir } = factory();
     const readyDir = createAttemptReadyDir(factoryDir, "episode-1:1");
 
     expect(writeReceipt(readyDir)).toBe("written");
-    const receipt = readReadyReceipt(readyDir);
+    const receipt = readServerReadyReceipt(readyDir);
     expect(receipt).toMatchObject({
       factoryId: "factory-1",
       attemptId: "episode-1:1",
@@ -97,29 +106,29 @@ describe("writeReadyReceipt", () => {
       readyAt: expect.any(String),
     });
     expect(acceptReadyReceipt(receipt, EXPECTED)).toEqual({ ok: true });
-    expect(statSync(readyReceiptPath(readyDir)).mode & 0o777).toBe(0o600);
+    expect(statSync(serverReadyReceiptPath(readyDir)).mode & 0o777).toBe(0o600);
   });
 
   it("keeps an identical receipt and never replaces a different one", () => {
     const { factoryDir } = factory();
     const readyDir = createAttemptReadyDir(factoryDir, "episode-1:1");
     expect(writeReceipt(readyDir)).toBe("written");
-    const first = readFileSync(readyReceiptPath(readyDir), "utf8");
+    const first = readFileSync(serverReadyReceiptPath(readyDir), "utf8");
 
     expect(writeReceipt(readyDir)).toBe("kept");
-    expect(readFileSync(readyReceiptPath(readyDir), "utf8")).toBe(first);
+    expect(readFileSync(serverReadyReceiptPath(readyDir), "utf8")).toBe(first);
 
     writeFileSync(join(readyDir, "attempt.json"), JSON.stringify({ attemptId: "episode-1:2" }));
     expect(writeReceipt(readyDir)).toBe("refused");
-    expect(readFileSync(readyReceiptPath(readyDir), "utf8")).toBe(first);
+    expect(readFileSync(serverReadyReceiptPath(readyDir), "utf8")).toBe(first);
   });
 
   it("never overwrites a malformed or extended receipt", () => {
     const { factoryDir } = factory();
     const readyDir = createAttemptReadyDir(factoryDir, "episode-1:1");
-    writeFileSync(readyReceiptPath(readyDir), "{not json");
+    writeFileSync(serverReadyReceiptPath(readyDir), "{not json");
     expect(writeReceipt(readyDir)).toBe("refused");
-    expect(readFileSync(readyReceiptPath(readyDir), "utf8")).toBe("{not json");
+    expect(readFileSync(serverReadyReceiptPath(readyDir), "utf8")).toBe("{not json");
 
     const receipt = {
       factoryId: "factory-1",
@@ -130,18 +139,18 @@ describe("writeReadyReceipt", () => {
       readyAt: new Date().toISOString(),
       extra: true,
     };
-    writeFileSync(readyReceiptPath(readyDir), JSON.stringify(receipt));
+    writeFileSync(serverReadyReceiptPath(readyDir), JSON.stringify(receipt));
     expect(writeReceipt(readyDir)).toBe("refused");
-    expect(readReadyReceipt(readyDir)).toEqual(receipt);
+    expect(readServerReadyReceipt(readyDir)).toEqual(receipt);
   });
 
   it("writes no receipt without an attempt id or an absolute ready directory", () => {
     const { factoryDir } = factory();
     const readyDir = attemptReadyDir(factoryDir, "episode-1:1");
     expect(writeReceipt(readyDir)).toBe("refused");
-    expect(existsSync(readyReceiptPath(readyDir))).toBe(false);
+    expect(existsSync(serverReadyReceiptPath(readyDir))).toBe(false);
 
-    expect(writeReadyReceipt({
+    expect(writeServerReadyReceipt({
       readyDir: "relative/ready",
       factoryId: "factory-1",
       protocolVersion: MCP_PROTOCOL_VERSION,
@@ -183,5 +192,41 @@ describe("acceptReadyReceipt", () => {
         expect(verdict, name).toEqual({ ok: false, reason });
       }
     }
+  });
+});
+
+describe("three-receipt codec", () => {
+  it("keeps the server and client proofs distinct and requires both for admission", async () => {
+    const { factoryDir } = factory();
+    const readyDir = createAttemptReadyDir(factoryDir, "episode-1:1");
+    const input = { readyDir, factoryId: "factory-1", protocolVersion: MCP_PROTOCOL_VERSION, tools: [MCP_TOOL_NAME] };
+
+    expect(writeServerReadyReceipt(input)).toBe("written");
+    expect(readServerReadyReceipt(readyDir)).not.toBeNull();
+    // The two producers write different files; one proof never stands in for the other.
+    expect(readClientReadyReceipt(readyDir)).toBeNull();
+    expect(acceptCarrierReady(readyDir, EXPECTED)).toEqual({ ok: false, reason: "absent" });
+    await expect(awaitCarrierReady({ readyDir, expected: EXPECTED, timeoutMs: 0 })).resolves.toEqual({
+      ok: false,
+      reason: "absent",
+    });
+
+    expect(writeClientReadyReceipt(input)).toBe("written");
+    expect(acceptCarrierReady(readyDir, EXPECTED)).toEqual({ ok: true });
+  });
+
+  it("refuses both proofs once the attempt is closed", async () => {
+    const { factoryDir } = factory();
+    const readyDir = createAttemptReadyDir(factoryDir, "episode-1:1");
+    const input = { readyDir, factoryId: "factory-1", protocolVersion: MCP_PROTOCOL_VERSION, tools: [MCP_TOOL_NAME] };
+    writeServerReadyReceipt(input);
+    writeClientReadyReceipt(input);
+
+    expect(writeClosedReceipt({ readyDir, factoryId: "factory-1", reason: "connection-lost" })).toBe("written");
+    expect(readClosedReceipt(readyDir)).toMatchObject({ state: "closed", reason: "connection-lost" });
+    expect(acceptClosedReceipt(readClosedReceipt(readyDir), EXPECTED)).toEqual({ ok: true });
+    expect(acceptCarrierReady(readyDir, EXPECTED)).toEqual({ ok: false, reason: "closed" });
+    expect(readAttemptId(readyDir)).toBe("episode-1:1");
+    expect(clientReadyReceiptPath(readyDir)).not.toBe(closedReceiptPath(readyDir));
   });
 });
