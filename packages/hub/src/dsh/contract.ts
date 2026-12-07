@@ -314,6 +314,15 @@ const FACTORY_CARRIER_FIELDS: Readonly<Record<string, unknown>> = {
   expandTemplates: false,
 };
 const CARRIER_ENV = ["MSTAR_FACTORY_ID", "MSTAR_FACTORY_DIR", "MSTAR_FACTORY_READY_DIR"] as const;
+/** Every key the carrier row may carry; anything else could change the one-tool roster. */
+const CARRIER_CONFIG_KEYS: ReadonlySet<string> = new Set([
+  ...Object.keys(FACTORY_CARRIER_FIELDS),
+  "command",
+  "args",
+  "env",
+  "cwd",
+  "reconnect",
+]);
 
 function isJsExpression(value: unknown, expression: string): boolean {
   return isPlainObject(value) && Object.keys(value).length === 1 && value["__jsExpr"] === expression;
@@ -333,6 +342,11 @@ const factoryCarrierRow: Rule = {
     if (config === undefined) {
       problems.push({ row: row.id, message: "the factory carrier row carries no config" });
       return problems;
+    }
+    for (const key of Object.keys(config)) {
+      if (!CARRIER_CONFIG_KEYS.has(key)) {
+        problems.push({ row: row.id, message: `config carries the unknown key ${key}` });
+      }
     }
     for (const [field, value] of Object.entries(FACTORY_CARRIER_FIELDS)) {
       if (config[field] !== value) {

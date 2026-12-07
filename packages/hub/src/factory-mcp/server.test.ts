@@ -1,5 +1,6 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import {
+  chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -245,6 +246,8 @@ function frameQueue(output: PassThrough): FrameQueue {
 
 const dirs: string[] = [];
 const servers: ChildProcessWithoutNullStreams[] = [];
+// A root read-only bit still permits the write, so the fault cannot be provoked there.
+const isRoot = typeof process.getuid === "function" && process.getuid() === 0;
 
 afterEach(async () => {
   for (const child of servers.splice(0)) {
@@ -445,6 +448,29 @@ describe("factory MCP stdio server", () => {
     expect(readFileSync(readyReceiptPath(readyDir), "utf8")).toBe(stored);
     expect(secondServer.stderr()).toContain("readiness receipt was not written");
     expect(await secondServer.close()).toBe(0);
+  });
+
+  it.skipIf(isRoot)("answers tools/list and logs a controlled refusal when the receipt write fails", async () => {
+    const factory = newFactory();
+    const readyDir = createAttemptReadyDir(factory.factoryDir, "unwritable:1");
+    const server = startServer(readyDir, factory);
+    await server.initialize();
+    // The attempt file stays readable; only the receipt write can fail.
+    chmodSync(readyDir, 0o500);
+    try {
+      expect(await server.listTools()).toHaveLength(1);
+      expect(existsSync(readyReceiptPath(readyDir))).toBe(false);
+      // stderr arrives on its own pipe, so the diagnostic is awaited rather than assumed ordered.
+      for (let waited = 0; waited < 1_000 && !server.stderr().includes("readiness receipt write failed"); waited += 20) {
+        await new Promise<void>((resolve) => setTimeout(resolve, 20));
+      }
+      expect(server.stderr()).toContain("factory-mcp: the readiness receipt write failed");
+      // The fault stayed a request-level diagnostic: the session still serves the one tool.
+      expect((await server.call({ requestId: "no-receipt", reasonCode: "BLOCKED" })).status).toBe("escalated");
+    } finally {
+      chmodSync(readyDir, 0o700);
+    }
+    expect(await server.close()).toBe(0);
   });
 
   it("serves the tool but writes no receipt when the attempt id is absent", async () => {

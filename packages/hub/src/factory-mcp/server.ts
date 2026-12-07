@@ -177,14 +177,20 @@ export async function activateFactoryMcpServer(
     // never writes a receipt, so the Hub gate refuses instead of accepting a false proof.
     const protocolVersion = server.getNegotiatedProtocolVersion();
     if (owner !== null && protocolVersion !== undefined) {
-      const written = writeReadyReceipt({
-        readyDir,
-        factoryId: owner.factoryId,
-        protocolVersion,
-        tools: [MCP_TOOL_NAME],
-      });
-      if (written === "refused") {
-        process.stderr.write("factory-mcp: the readiness receipt was not written\n");
+      try {
+        const written = writeReadyReceipt({
+          readyDir,
+          factoryId: owner.factoryId,
+          protocolVersion,
+          tools: [MCP_TOOL_NAME],
+        });
+        if (written === "refused") {
+          process.stderr.write("factory-mcp: the readiness receipt was not written\n");
+        }
+      } catch {
+        // An I/O fault (ENOENT/EACCES/ENOSPC) must not reject the one request that proves
+        // readiness; the gate still refuses, so the answer and the diagnostic stay controlled.
+        process.stderr.write("factory-mcp: the readiness receipt write failed\n");
       }
     }
     return { tools: [TOOL] };

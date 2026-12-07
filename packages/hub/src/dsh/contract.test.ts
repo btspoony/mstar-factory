@@ -407,6 +407,11 @@ describe("factory carrier contract", () => {
         expect(names(checkContract(contract, rows))).toEqual(["factory-carrier-row:mcp-factory"]);
       });
 
+      it("fails a carrier row carrying an unknown config key", () => {
+        const rows = withCarrierConfig(tree, (config) => ({ ...config, toolLoadingMode: "lazy" }));
+        expect(names(checkContract(contract, rows))).toEqual(["factory-carrier-row:mcp-factory"]);
+      });
+
       it("fails an enabled mcp-resources row", () => {
         const rows = tree.map((row) => (row.id === "mcp-resources" ? { ...row, disabled: false } : row));
         expect(names(checkContract(contract, rows))).toEqual(["mcp-resources-closed:mcp-resources"]);
