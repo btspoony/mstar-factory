@@ -24,7 +24,9 @@ function parse(argv: readonly string[]): Parsed | undefined {
     const name = FLAGS.find((flag) => flag === arg);
     if (name === undefined || flags.has(name)) return undefined;
     const value = argv[index + 1];
-    if (value === undefined || value.startsWith("--")) return undefined;
+    // Only a known flag in value position is a missing value: a `--`-prefixed token is a legal
+    // opaque request id, and the shared validator owns what a value may contain.
+    if (value === undefined || FLAGS.some((flag) => flag === value)) return undefined;
     flags.set(name, value);
     index += 1;
   }

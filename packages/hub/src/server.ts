@@ -189,7 +189,11 @@ function reject(
 const MAX_BODY_BYTES = 1024 * 1024;
 
 /** The body is JSON or it is refused; an object is the only shape a route reads. */
-function readJson(request: IncomingMessage): Promise<Result<Record<string, unknown>>> {
+function readJson(
+  request: IncomingMessage,
+  // A fieldless route declares the body itself optional; every other route requires one.
+  options: { readonly emptyAsEmptyObject?: boolean } = {},
+): Promise<Result<Record<string, unknown>>> {
   return new Promise((settle) => {
     const chunks: Buffer[] = [];
     let size = 0;
@@ -213,9 +217,15 @@ function readJson(request: IncomingMessage): Promise<Result<Record<string, unkno
       settle(err("CHARTER_INVALID", "the request body was not received", {})),
     );
     request.on("end", () => {
+      const raw = Buffer.concat(chunks).toString("utf8");
+      // No body at all is the empty field set, so "no fields" and "no body" agree on those routes.
+      if (options.emptyAsEmptyObject === true && raw === "") {
+        settle(ok({}));
+        return;
+      }
       let body: unknown;
       try {
-        body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+        body = JSON.parse(raw);
       } catch {
         settle(err("CHARTER_INVALID", "the request body is not JSON", {}));
         return;
@@ -712,7 +722,7 @@ async function handle(
     if (operatorId === undefined) {
       return reject(res, 503, "OPERATOR_UNAVAILABLE", "no validated operator identity");
     }
-    const body = await readJson(req);
+    const body = await readJson(req, { emptyAsEmptyObject: true });
     if (!body.ok) return fail(res, body.error);
     // The request carries no actor and no other field: any supplied value is a forged identity.
     if (Object.keys(body.value).length > 0) {

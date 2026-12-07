@@ -139,6 +139,8 @@ describe("factory-tools cli", () => {
       [...base, "--detail", "legacy"],
       [...base, "--factory-dir", "/tmp/elsewhere"],
       [...base, "--reason-code", "BLOCKED"],
+      // A known flag where a value belongs is a missing value, not a value.
+      ["--state-dir", "--factory-id", ...base],
       ["positional", ...base],
       ["--help", ...base],
     ];
@@ -166,6 +168,15 @@ describe("factory-tools cli", () => {
       expect(raw).toContain("usage: factory-tools");
     }
     expect(existsSync(join(stateDir, "factories"))).toBe(false);
+  });
+
+  it("accepts a request id that starts with -- because the core owns the value boundary", () => {
+    const stateDir = newStateDir();
+    const { code, body } = run(argvFor(stateDir, "--req-1", "ACTION_REQUIRED"));
+    expect(code).toBe(0);
+    expect(body.status).toBe("escalated");
+    expect(body.requestId).toBe("--req-1");
+    expect(count(openOwner(stateDir), "factory_alarm_log")).toBe(1);
   });
 
   it("prints the usage for --help and writes nothing", () => {

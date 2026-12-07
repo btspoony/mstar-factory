@@ -3056,6 +3056,9 @@ describe("hub alarm routes", () => {
     expect(anErrorBody(forged.body).code).toBe("BAD_REQUEST");
 
     alarm = projection(factory.id, "alarm-1");
+    // The route declares a fieldless request, so a client that sends no body at all is accepted.
+    const bodyless = await send(base, "POST", `/factories/${factory.id}/alarms/alarm-1/acknowledge`);
+    expect(bodyless.status).toBe(200);
     const acknowledged = await send(base, "POST", `/factories/${factory.id}/alarms/alarm-1/acknowledge`, {});
     expect(acknowledged.status).toBe(200);
     expect(record(acknowledged.body)["alarm"]).toEqual({
@@ -3066,6 +3069,7 @@ describe("hub alarm routes", () => {
     });
     expect(calls).toEqual([
       { alarmId: "not-there", operatorId: "operator-a" },
+      { alarmId: "alarm-1", operatorId: "operator-a" },
       { alarmId: "alarm-1", operatorId: "operator-a" },
     ]);
   });
