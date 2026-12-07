@@ -1,5 +1,11 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
-import { MAX_ALARM_READ_LIMIT, type DomainError, type Factory, type Result } from "@mstar-factory/node";
+import {
+  isOpaqueId,
+  MAX_ALARM_READ_LIMIT,
+  type DomainError,
+  type Factory,
+  type Result,
+} from "@mstar-factory/node";
 import { json, reject, type AlarmAccess } from "./server.ts";
 import type { Store } from "./store.ts";
 
@@ -29,16 +35,6 @@ function canonicalTimestamp(raw: string): boolean {
   if (!ISO_TIMESTAMP.test(raw)) return false;
   const parsed = Date.parse(raw);
   return Number.isFinite(parsed) && new Date(parsed).toISOString() === raw;
-}
-
-/** The core's alarm-id rule, mirrored so a malformed cursor half refuses before any read. */
-function opaqueAlarmId(raw: string): boolean {
-  if (raw.length === 0 || raw.length > 200 || raw.trim() !== raw) return false;
-  for (const character of raw) {
-    const code = character.codePointAt(0) ?? 0;
-    if (code < 0x20 || code === 0x7f) return false;
-  }
-  return true;
 }
 
 /** What the alarm routes need from the listener; every generic helper is the listener's own. */
@@ -112,7 +108,7 @@ export async function handleAlarmRoute(
       );
       return true;
     }
-    if (afterAlarmId !== null && !opaqueAlarmId(afterAlarmId)) {
+    if (afterAlarmId !== null && !isOpaqueId(afterAlarmId)) {
       reject(res, 400, "BAD_REQUEST", "afterAlarmId must be a non-empty opaque id");
       return true;
     }

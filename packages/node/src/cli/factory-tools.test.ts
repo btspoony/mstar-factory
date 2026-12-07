@@ -164,7 +164,8 @@ describe("factory-tools cli", () => {
       [...base, "--detail", "legacy"],
       [...base, "--factory-dir", "/tmp/elsewhere"],
       [...base, "--reason-code", "BLOCKED"],
-      // A known flag where a value belongs is a missing value, not a value.
+      // A known flag in value position is a value, so this is refused only because `--state-dir`
+      // then appears twice and the four-flag set can no longer be completed.
       ["--state-dir", "--factory-id", ...base],
       ["positional", ...base],
       ["--help", ...base],
@@ -212,6 +213,19 @@ describe("factory-tools cli", () => {
     expect(body.status).toBe("escalated");
     expect(body.requestId).toBe("--req-1");
     expect(count(openOwner(stateDir), "factory_alarm_log")).toBe(1);
+  });
+
+  it("accepts a request id equal to a flag literal and still refuses a truly missing value", () => {
+    const stateDir = newStateDir();
+    seedFactory(stateDir);
+    // `--reason-code` is a core-valid opaque request id; only an absent value is a missing value.
+    const { code, body } = run(argvFor(stateDir, "--reason-code", "ACTION_REQUIRED"));
+    expect(code).toBe(0);
+    expect(body.status).toBe("escalated");
+    expect(body.requestId).toBe("--reason-code");
+
+    // A value position with no following token stays a usage error.
+    expect(run(["--state-dir", stateDir, "--factory-id", "factory-1", "--request-id"]).code).toBe(2);
   });
 
   it("prints the usage for --help and writes nothing", () => {
