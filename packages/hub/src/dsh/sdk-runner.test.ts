@@ -1489,6 +1489,40 @@ on("initialize", (frame) => {
     await expect(session.close()).resolves.toBe("gone");
   });
 
+  it("admits proofs observed past the launch bound when their landing is inside the budget", async () => {
+    // The fake publishes both proofs on `initialize`; every later observation is 10 s ahead, so the
+    // first post-publication sample already lies past the 3 s launch bound. The landing proof is the
+    // decisive clock, and the receipts really landed inside the budget, so the session is admitted
+    // rather than judged by when the wait happened to look.
+    const carrier = launch();
+    const realNow = performance.now.bind(performance);
+    const clientProof = join(carrier.readyDir, "dsh-ready.json");
+    let withProof = 0;
+    const spy = vi.spyOn(performance, "now").mockImplementation(() => {
+      const real = realNow();
+      if (!existsSync(clientProof)) return real;
+      return withProof++ === 0 ? real : real + 10_000;
+    });
+    try {
+      const opened = await open(
+        writeFake("carrier-late-proof", writeReceiptBody([MCP_TOOL_NAME])),
+        { admissionTimeoutMs: 3_000 },
+        factoryContext(),
+        carrier,
+      );
+
+      // Both proofs really landed inside the budget, so the crossing observation cannot refuse them.
+      expect(existsSync(join(carrier.readyDir, "mcp-ready.json"))).toBe(true);
+      expect(existsSync(clientProof)).toBe(true);
+      expect(opened.ok).toBe(true);
+      if (!opened.ok) return;
+      session = opened.session;
+      await expect(session.close()).resolves.toBe("gone");
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
   it("refuses the first prompt once the launch-relative deadline has passed", async () => {
     const opened = await open(
       writeFake("carrier-deadline", writeReceiptBody([MCP_TOOL_NAME])),
