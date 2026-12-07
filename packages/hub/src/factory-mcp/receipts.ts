@@ -165,7 +165,10 @@ export function readClosedReceipt(readyDir: string): unknown {
   return readJson(closedReceiptPath(readyDir));
 }
 
-/** The raw closed receipt with an in-read seam: `during` runs after the read, before evaluation. */
+/**
+ * The raw closed receipt with a probe between the read and its evaluation: `during` runs after
+ * `readJson` returns, never inside the filesystem read, and before any caller interprets the value.
+ */
 export function readClosedReceiptFile(readyDir: string, during?: () => void): unknown {
   const raw = readJson(closedReceiptPath(readyDir));
   during?.();

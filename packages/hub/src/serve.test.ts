@@ -1685,11 +1685,24 @@ describe("hub episode wiring", () => {
     );
     try {
       const factory = factoryId("factory-1");
-      // The prerequisite holds before the change: the production admission path accepts the in-home
-      // entry (a refused turn would prove nothing about containment later).
       const home = realpathSync(handedOver.dshHome.path);
       expect(realpathSync(entry).startsWith(`${home}${sep}`)).toBe(true);
-      expect(hub.episodes?.turn).toBeTypeOf("function");
+      const claims = (): number =>
+        (
+          hub.db.connection
+            .prepare("SELECT COUNT(*) AS count FROM foreman_turn_claims WHERE factory_id = ?")
+            .get(factory) as unknown as { readonly count: number }
+        ).count;
+
+      // Positive control through the same production path: with the in-home entry intact, admission
+      // passes and the turn is claimed before any launch is attempted.
+      const first = await hub.episodes!.turn!({ factoryId: factory, turnId: "turn-0", text: "hello" });
+      expect(first).toEqual({ status: "admitted", turnId: "turn-0", humanSequence: 1 });
+      expect(claims()).toBe(1);
+      // The launch then fails (the fixture runtime has no executable); let the episode settle first.
+      await vi.waitFor(() => expect(hub.episodes?.conversationState?.(factory)?.inFlight).toBe(false), {
+        timeout: 10_000,
+      });
 
       // Replace `lib` with a link to an out-of-home directory that exposes that same file name.
       const outside = join(stateDir(), "outside-client");
@@ -1703,8 +1716,10 @@ describe("hub episode wiring", () => {
       expect(readFileSync(linked, "utf8")).toContain("McpClientHost");
       expect(realpathSync(linked).startsWith(`${home}${sep}`)).toBe(false);
 
+      // The same admission path now refuses before a claim: no new claim row exists.
       const turn = await hub.episodes!.turn!({ factoryId: factory, turnId: "turn-1", text: "hello" });
       expect(turn).toEqual({ status: "refused", reason: "carrier-unavailable" });
+      expect(claims()).toBe(1);
     } finally {
       await stop(hub.server, hub.db);
     }
