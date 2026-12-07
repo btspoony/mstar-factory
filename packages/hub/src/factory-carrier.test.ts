@@ -588,6 +588,84 @@ describe("awaitCarrierReceipt", () => {
     }
   });
 
+  it("refuses a proof landed after the deadline when the anchor sample pauses after the start", async () => {
+    // The wait's start sample and its proof anchor are two clock reads. A pause between them shifts
+    // the proof window unless the cutoff comes from the performance sample taken beside the anchor.
+    const attempt = anchored(5_000_000_000n);
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance", "Date"] });
+    try {
+      await vi.advanceTimersByTimeAsync(8_000);
+      const nowNs = (): bigint => {
+        vi.advanceTimersByTime(2_000);
+        return 5_000_000_000n;
+      };
+      const waiting = awaitCarrierReceipt({
+        readyDir: attempt.readyDir,
+        expected: attempt.expected,
+        deadline: performance.now() + 7_000,
+        pollMs: 10,
+        nowNs,
+      });
+      await vi.advanceTimersByTimeAsync(4_990);
+      // 5.5 s after the anchor: inside the un-adjusted 7 s window, past the 5 s the deadline leaves
+      // once the 2 s pause is charged to the proof window.
+      land(attempt, 10_500_000_000n);
+      await vi.advanceTimersByTimeAsync(10);
+      await expect(waiting).resolves.toEqual({ ok: false, reason: "expired" });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("fails closed when the anchor sample itself lands past the handed deadline", async () => {
+    const attempt = anchored(5_000_000_000n);
+    land(attempt, 6_000_000_000n);
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance", "Date"] });
+    try {
+      await vi.advanceTimersByTimeAsync(8_000);
+      const nowNs = (): bigint => {
+        // The 9 s pause exceeds the 7 s the deadline allows: no proof window is left at all.
+        vi.advanceTimersByTime(9_000);
+        return 5_000_000_000n;
+      };
+      const waiting = awaitCarrierReceipt({
+        readyDir: attempt.readyDir,
+        expected: attempt.expected,
+        deadline: performance.now() + 7_000,
+        pollMs: 10,
+        nowNs,
+      });
+      await expect(waiting).resolves.toEqual({ ok: false, reason: "expired" });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("refuses a zero-window landing at the anchor once the anchor sample crossed the deadline", async () => {
+    const attempt = anchored(5_000_000_000n);
+    land(attempt, 5_000_000_000n);
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance", "Date"] });
+    try {
+      await vi.advanceTimersByTimeAsync(8_000);
+      const nowNs = (): bigint => {
+        // The 9 s pause leaves nothing of the 7 s deadline, so the window is zero.
+        vi.advanceTimersByTime(9_000);
+        return 5_000_000_000n;
+      };
+      const waiting = awaitCarrierReceipt({
+        readyDir: attempt.readyDir,
+        expected: attempt.expected,
+        deadline: performance.now() + 7_000,
+        pollMs: 10,
+        nowNs,
+      });
+      // Nothing is left of the window, so even a landing exactly at the anchor is not inside it.
+      await expect(waiting).resolves.toEqual({ ok: false, reason: "expired" });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("judges a stalled read by when it finishes, not by the sample before it", async () => {
     const anchorNs = 5_000_000_000n;
     const attempt = anchored(anchorNs);
