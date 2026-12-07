@@ -8,7 +8,7 @@ This page covers the durable `ESCALATE_ALARM` contract, the `escalate_to_human` 
 
 The alarm identity is `(factoryId, "ESCALATE_ALARM", code, occurrenceId)`. Action alarms use the intent id, carrier-failure alarms use the episode attempt id, and pending-intent alarms use the pending intent id. The persisted descriptive detail is a closed `reasonCode`; operator `message` is derived from fixed copy and is never accepted from a caller or persisted.
 
-Caller-selectable reason codes are `ACTION_REQUIRED`, `CLARIFICATION_REQUIRED`, `REVIEW_REQUIRED`, `BLOCKED`, and `OTHER`. System-only codes are `CARRIER_UNAVAILABLE` and `RECONCILIATION_REQUIRED`; alarm codes are `HUMAN_ACTION_REQUIRED` and `PENDING_TOOL_CALL`. Invalid tokens, aliases, case variants, legacy free-text fields, and unknown fields are rejected before any intent or alarm write.
+Caller-selectable reason codes are `ACTION_REQUIRED`, `CLARIFICATION_REQUIRED`, `REVIEW_REQUIRED`, `BLOCKED`, and `OTHER`. System-only reason codes are `CARRIER_UNAVAILABLE` and `RECONCILIATION_REQUIRED`; alarm codes are `HUMAN_ACTION_REQUIRED`, `CARRIER_UNAVAILABLE`, and `PENDING_TOOL_CALL`. Invalid tokens, aliases, case variants, legacy free-text fields, and unknown fields are rejected before any intent or alarm write.
 
 Acknowledgement is operator-only. The Hub reads `MSTAR_OPERATOR_ID` at startup, validates it against `^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$`, and refuses acknowledgement when the identity is missing or invalid. Request-body actors and fallback identities are refused. The first actor and time are preserved, and acknowledgement never resolves an intent, unblocks sleep, or replays an action.
 
