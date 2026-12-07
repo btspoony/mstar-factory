@@ -10,6 +10,7 @@ import type { FactoryNotepadOwner } from "./factory-notepad.ts";
 import {
   listPendingIntents,
   markIntentCommitted,
+  markIntentRolledBack,
   recordIntent,
   type FactoryNotepadDb,
   type IntentRecord,
@@ -145,6 +146,9 @@ function reconciliation(
   );
 }
 
+/** One in-attempt retry of the alarm write; a later failure is the terminal one. */
+const ACTION_ALARM_ATTEMPTS = 2;
+
 /** Writes the action alarm, or reports that no durable alarm could be returned. */
 function writeActionAlarm(
   db: FactoryNotepadDb,
@@ -160,6 +164,33 @@ function writeActionAlarm(
     return written.ok ? written.value.alarm : null;
   } catch {
     return null;
+  }
+}
+
+/**
+ * The action alarm with one retry inside the same no-effect attempt: a transient insert failure
+ * (busy past the timeout, a concurrent writer) is recoverable because no effect has landed yet.
+ * `recordAlarm` dedupes on `(factoryId, code, occurrenceId)` with the same reason code, so a retry
+ * after a successful insert can never produce a second alarm; a durable alarm is never replayed.
+ */
+function writeActionAlarmWithRetry(
+  db: FactoryNotepadDb,
+  factoryId: FactoryId,
+  intentId: string,
+  reasonCode: CallerReasonCode,
+): AlarmProjection | null {
+  for (let attempt = 0; attempt < ACTION_ALARM_ATTEMPTS; attempt += 1) {
+    const alarm = writeActionAlarm(db, factoryId, intentId, reasonCode);
+    if (alarm !== null) return alarm;
+  }
+  return null;
+}
+
+function rollbackIntent(db: FactoryNotepadDb, intentId: string): boolean {
+  try {
+    return markIntentRolledBack(db, intentId).ok;
+  } catch {
+    return false;
   }
 }
 
@@ -266,8 +297,14 @@ function execute(
     return existingIntent(db, factoryId, input.requestId, intent);
   }
 
-  const alarm = writeActionAlarm(db, factoryId, intent.intentId, input.reasonCode);
-  if (alarm === null) return failed(factoryId, input.requestId, intent.intentId);
+  const alarm = writeActionAlarmWithRetry(db, factoryId, intent.intentId, input.reasonCode);
+  if (alarm === null) {
+    // No action alarm is durable, so nothing was performed: the row must not masquerade as a
+    // reconcilable intent, block sleep, or make a redelivery report `reconciliation_required`.
+    // A rollback that itself fails leaves the pending row as the only handle, so it is reported.
+    const rolledBack = rollbackIntent(db, intent.intentId);
+    return failed(factoryId, input.requestId, rolledBack ? null : intent.intentId);
+  }
   if (!commitIntent(db, intent.intentId)) {
     return reconciliation(factoryId, input.requestId, intent.intentId, alarm);
   }

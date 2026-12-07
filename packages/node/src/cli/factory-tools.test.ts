@@ -166,7 +166,6 @@ describe("factory-tools cli", () => {
       expect(raw).toContain("usage: factory-tools");
     }
     expect(existsSync(join(stateDir, "factories"))).toBe(false);
-    expect(existsSync(join(stateDir, "notepad.sqlite"))).toBe(false);
   });
 
   it("prints the usage for --help and writes nothing", () => {

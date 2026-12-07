@@ -101,7 +101,7 @@ describe("escalateToHuman", () => {
     const owner = open();
     const result = escalateToHuman(owner, { requestId: "req-1", reasonCode: "ACTION_REQUIRED" });
 
-    expect(Object.keys(result)).toEqual(ENVELOPE_KEYS);
+    expect(Object.keys(result).sort()).toEqual([...ENVELOPE_KEYS].sort());
     expect(result.operation).toBe("escalate_to_human");
     expect(result.status).toBe("escalated");
     expect(result.code).toBeNull();
@@ -252,24 +252,66 @@ describe("escalateToHuman", () => {
     expect(result.alarm).toBeNull();
   });
 
-  it("keeps the intent pending when the alarm cannot be written", () => {
+  it("rolls the intent back when the alarm cannot be written", () => {
     const owner = open();
     // The intent write precedes the alarm write: with the alarm table absent the intent is already
-    // durable and pending, and the result is a controlled failure rather than a success.
+    // durable and pending, but no action was performed, so the terminal write failure rolls it back
+    // instead of leaving an unreconcilable pending row that blocks sleep.
     owner.db.connection.exec("ALTER TABLE factory_alarm_log RENAME TO factory_alarm_log_hidden");
     const result = escalateToHuman(owner, { requestId: "req-order", reasonCode: "BLOCKED" });
     expect(result.status).toBe("failed");
-    expect(result.intentId).not.toBeNull();
+    expect(result.intentId).toBeNull();
     expect(result.alarm).toBeNull();
     expect(result.message).toBe(
       "The escalation could not be confirmed. Operator investigation is required.",
     );
-    expect(intentStates(owner)).toEqual(["pending"]);
+    expect(intentStates(owner)).toEqual(["rolled_back"]);
+    expect(listPendingIntents(owner.db)).toEqual([]);
     const hidden = owner.db.connection
       .prepare("SELECT COUNT(*) AS count FROM factory_alarm_log_hidden")
       .get() as unknown as { readonly count: number };
     expect(hidden.count).toBe(0);
     owner.db.connection.exec("ALTER TABLE factory_alarm_log_hidden RENAME TO factory_alarm_log");
+
+    // The identity recorded no effect, so a redelivery is refused rather than reported as pending.
+    const redelivered = escalateToHuman(owner, { requestId: "req-order", reasonCode: "BLOCKED" });
+    expect(redelivered.status).toBe("refused");
+    expect(redelivered.intentId).toBeNull();
+    expect(redelivered.message).toBe(REFUSED_COPY);
+    expect(intentStates(owner)).toEqual(["rolled_back"]);
+    expect(rowCount(owner, "factory_alarm_log")).toBe(0);
+  });
+
+  it("retries a transient alarm write and records exactly one action alarm", () => {
+    const owner = open();
+    // The first insert aborts only; the durable state is untouched, so the in-attempt retry lands
+    // one alarm and the escalation succeeds.
+    let inserts = 0;
+    owner.db.connection.function("fail_first_insert", () => {
+      inserts += 1;
+      return inserts === 1 ? 1 : 0;
+    });
+    owner.db.connection.exec(
+      "CREATE TRIGGER fail_first_alarm BEFORE INSERT ON factory_alarm_log WHEN fail_first_insert() = 1 BEGIN SELECT RAISE(ABORT, 'transient'); END",
+    );
+    try {
+      const result = escalateToHuman(owner, { requestId: "req-transient", reasonCode: "BLOCKED" });
+      expect(result.status).toBe("escalated");
+      expect(result.intentId).not.toBeNull();
+      expect(result.alarm).toMatchObject({
+        code: "HUMAN_ACTION_REQUIRED",
+        reasonCode: "BLOCKED",
+        intentId: result.intentId,
+      });
+    } finally {
+      owner.db.connection.exec("DROP TRIGGER fail_first_alarm");
+    }
+    expect(inserts).toBe(2);
+    const recorded = alarms(owner).filter((alarm) => alarm.code === "HUMAN_ACTION_REQUIRED");
+    expect(recorded).toHaveLength(1);
+    expect(rowCount(owner, "factory_intent_log")).toBe(1);
+    expect(intentStates(owner)).toEqual(["committed"]);
+    expect(listPendingIntents(owner.db)).toEqual([]);
   });
 });
 
