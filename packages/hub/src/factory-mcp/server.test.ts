@@ -673,4 +673,3 @@ describe("factory MCP stdio server", () => {
     }
   });
 });
-
