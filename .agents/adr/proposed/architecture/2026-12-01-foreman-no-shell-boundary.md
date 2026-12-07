@@ -52,4 +52,4 @@ This restates the locked Stage-2A readiness contract for the tracked tree. It st
 - Readiness must be an attempt-scoped receipt the factory MCP server will write after `tools/list`, accepted only when factory id, attempt id, server name, protocol version and the exact tool set all match. Stale or mismatched receipts must be rejected.
 - Neither channel may admit a first turn before the receipt is accepted, and SDK `initialize` must have succeeded where applicable.
 - A server delayed strictly beyond the 10 s startup budget must fail closed after claim: no SDK prompt, no headless stdin write, no provider request, and one deduplicated `CARRIER_UNAVAILABLE` alarm.
-- Source of the locked contract: `.mstar/iterations/iter-8/specs/stage-2a-runtime-context-and-mcp-readiness.md`. No implementation, receipt write, or runtime verification is claimed.
+- Source of the locked contract: the local, gitignored harness workspace file `.mstar/iterations/iter-8/specs/stage-2a-runtime-context-and-mcp-readiness.md`; it is not resolvable from the tracked tree. No implementation, receipt write, or runtime verification is claimed.
