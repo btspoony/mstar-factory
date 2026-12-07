@@ -423,7 +423,7 @@
     "modelBoundary": "carrierOutcome is an operator API field; it is not a model capability and no desktop alarm UI is added",
     "firstPrompt": {
       "freshSession": "a first resident prompt refused before any session/prompt frame records the shared carrier-unavailable outcome and providerRequested: false; when the alarm write is confirmed it records the deduplicated attempt-keyed CARRIER_UNAVAILABLE alarm, otherwise carrierOutcome.alarm is null and the fixed fallback states the alarm could not be durably recorded.",
-      "reusedSession": "a session that already prompted records only the deduplicated alarm when confirmed (same alarm:null fallback otherwise) and keeps the aborted-turn copy; providerRequested: false is never emitted after a provider admission.",
+      "reusedSession": "a session that already prompted keeps OUTCOME_TURN_ABORTED; it records the deduplicated alarm only when persistence succeeds, and on persistence failure records no alarm and does not claim the pre-provider carrierOutcome/alarm:null fallback or the no-request copy; providerRequested: false is never emitted after a provider admission.",
       "cancellation": "an already-aborted operator signal outranks the carrier refusal: CANCELLED, no pre-write marker, no carrier outcome or alarm",
       "tests": [
         "packages/hub/src/foreman-resident.test.ts::records the shared outcome and durable alarm for a first prompt refused before its frame",
@@ -431,7 +431,7 @@
         "packages/hub/src/foreman-resident.test.ts::keeps a cancelled prompt out of the carrier outcome while the carrier is dead",
         "packages/hub/src/dsh/sdk-runner.test.ts::keeps an already-aborted prompt a cancellation when the carrier is also dead"
       ],
-      "persistenceQualification": "the one-alarm claim in both first-prompt paths applies only when the alarm write is confirmed; an unconfirmed write yields carrierOutcome.alarm: null with the fixed 'could not be durably recorded' copy"
+      "persistenceQualification": "the one-alarm claim and carrierOutcome.alarm:null fallback apply to fresh-session first-prompt refusals and materialization failures; a reused session keeps the aborted copy and never claims the pre-provider fallback or no-request copy"
     },
     "thrownLookup": "a thrown production alarm lookup maps to controlled 503 TIMELINE_UNAVAILABLE (carrier-outcome-unavailable), not a 500 or a fabricated null"
   },
@@ -577,7 +577,7 @@
     },
     {
       "id": "first-prompt-prewrite-outcome",
-      "contract": "a first prompt refused before its frame records the shared outcome on a fresh session and, on confirmed persistence, one deduplicated attempt-keyed alarm (carrierOutcome.alarm: null otherwise); a reused session records only the deduplicated alarm plus the aborted copy; an already-aborted operator signal stays CANCELLED with no carrier outcome or alarm",
+      "contract": "a first prompt refused before its frame on a fresh session records the shared outcome and, on confirmed persistence, one deduplicated attempt-keyed alarm (carrierOutcome.alarm:null otherwise); a reused session keeps OUTCOME_TURN_ABORTED and records one deduplicated attempt-keyed alarm only on confirmed persistence, never the pre-provider carrierOutcome/alarm:null fallback or the no-request copy; an already-aborted operator signal stays CANCELLED with no carrier outcome or alarm",
       "tests": [
         "packages/hub/src/foreman-resident.test.ts::records the shared outcome and durable alarm for a first prompt refused before its frame",
         "packages/hub/src/foreman-resident.test.ts::keeps the aborted copy and one alarm when a reused session refuses before its frame",
