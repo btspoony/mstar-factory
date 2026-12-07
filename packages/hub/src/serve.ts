@@ -368,7 +368,8 @@ function productionEpisodes(
   readonly alarms: AlarmAccess;
   readonly prepare: () => Result<void>;
 } | undefined {
-  const headlessPatch = profiles?.headless ?? PROFILE_PATCHES.headless;
+  // `undefined` names the tracked default; an explicit `null` names no overlay at all.
+  const headlessPatch = profiles === undefined ? PROFILE_PATCHES.headless : profiles.headless;
   // A null patch names no overlay: the start behaves as when no runtime is handed over, and `null`
   // never reaches argv.
   if (headlessPatch === null) return undefined;
@@ -388,7 +389,8 @@ function productionEpisodes(
   // so a missing or unreadable file refuses before any claim instead of after one.
   const headlessContractValid = checkContract(contracts.headless, generation.snapshots.headless).length === 0;
   const sdkContractValid = checkContract(contracts.sdk, generation.snapshots.sdk).length === 0;
-  const sdkPatch = profiles?.sdk ?? PROFILE_PATCHES.sdk;
+  // Same seam rule as the headless patch: `null` disables the channel instead of falling back.
+  const sdkPatch = profiles === undefined ? PROFILE_PATCHES.sdk : profiles.sdk;
   // Static YAML validation is per admission: the file that will launch must load and carry the
   // exact carrier row, so a removed or malformed overlay refuses before any claim.
   const headlessProfileValid = (): boolean => profileOverlayValid(headlessPatch, "headless");

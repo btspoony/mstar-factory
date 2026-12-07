@@ -78,6 +78,8 @@ export function sealDecision(input: SealInput): SealReason | null {
 export type TurnRefusal =
   | "unmeasurable"
   | "over-bound"
+  // Retained for older Hubs: no current producer emits `sdk-unavailable`; carrier gaps refuse
+  // `carrier-unavailable` instead.
   | "sdk-unavailable"
   | "carrier-unavailable"
   | "latched"

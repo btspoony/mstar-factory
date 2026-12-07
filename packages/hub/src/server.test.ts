@@ -2637,6 +2637,8 @@ ${body}
 
   it("keeps 422 for the unmeasurable, sdk-unavailable and latched refusals", async () => {
     // A latched lease is terminal until restart, so it is refused rather than retried.
+    // `sdk-unavailable` is retained for older Hubs and has no current producer: the fixture fabricates
+    // it to prove the wire still decodes that reason, not that this Hub can emit it.
     for (const reason of ["unmeasurable", "sdk-unavailable", "latched"] as const) {
       const { service } = conversationEpisodes(() => ({ status: "refused", reason }));
       const { base } = await startHub(0, undefined, { episodes: service });

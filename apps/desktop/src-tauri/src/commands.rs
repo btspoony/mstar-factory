@@ -340,6 +340,8 @@ pub enum MessageOutcome {
 pub enum RefusalReason {
     Unmeasurable,
     OverBound,
+    /// Retained for older Hubs: no current Hub emits `sdk-unavailable`; carrier gaps are
+    /// `carrier-unavailable`.
     SdkUnavailable,
     CarrierUnavailable,
     Latched,

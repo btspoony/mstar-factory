@@ -1753,6 +1753,52 @@ describe("hub episode wiring", () => {
     },
   );
 
+  it("treats an explicit null overlay as no overlay, not as the tracked default", async () => {
+    const headless = PROFILE_PATCHES.headless;
+    const sdk = PROFILE_PATCHES.sdk;
+    if (headless === null || sdk === null) throw new Error("the tracked profiles are missing");
+    const handedOver = await managedRuntime();
+    const state = stateDir();
+    // A null headless seam names "no overlay": no episode service is built at all, so the tracked
+    // `foreman-headless.yml` can never be substituted behind the caller's back.
+    const hub = await startListener(
+      { dir: state },
+      0,
+      trackingSeams({
+        runtime: handedOver,
+        createSignin: () => stubSignin(),
+        profiles: { headless: null, sdk },
+      }),
+    );
+    try {
+      expect(hub.episodes).toBeUndefined();
+    } finally {
+      await stop(hub.server, hub.db);
+    }
+
+    // A null SDK seam keeps the service but disables its channel: every turn refuses pre-claim
+    // instead of launching the tracked `foreman-sdk.yml`.
+    const sdkDisabled = await startListener(
+      { dir: stateDir() },
+      0,
+      trackingSeams({
+        runtime: handedOver,
+        createSignin: () => stubSignin(),
+        profiles: { headless, sdk: null },
+      }),
+    );
+    try {
+      const turn = await sdkDisabled.episodes!.turn!({
+        factoryId: factoryId("factory-2"),
+        turnId: "turn-1",
+        text: "hello",
+      });
+      expect(turn).toEqual({ status: "refused", reason: "carrier-unavailable" });
+    } finally {
+      await stop(sdkDisabled.server, sdkDisabled.db);
+    }
+  });
+
   it("refuses parseable overlays that break the carrier contract", async () => {
     const headless = PROFILE_PATCHES.headless;
     const sdk = PROFILE_PATCHES.sdk;
