@@ -128,6 +128,9 @@ function trackTimers(): TimerTracker {
   };
 }
 
+/** The `open` helper's default turn bound; a leaked turn timer would stay armed at this delay. */
+const TEST_PROMPT_TIMEOUT_MS = 5_000;
+
 async function open(
   executable: string,
   options: Partial<SdkOpenOptions> = {},
@@ -565,28 +568,50 @@ on("session/prompt", (frame) => {
         `
 on("session/prompt", (frame) => {
   reply(frame.id, { messageId: "m" });
+  // "in-flight" is accepted but never ends its turn: only a close can settle it.
+  if (frame.params.contentBlocks[0].text === "in-flight") return;
   event("assistant/message", { message: { content: [{ type: "text", text: "ok" }], source: { replayState: { response: { stopReason: "stop" } } } } });
   event("turn/end", { reason: { kind: "completed" } });
 });
 `,
       );
 
-      // The initialize bound settled; its timer must not fire into the live session.
-      const opened = await open(executable, { initializeTimeoutMs: 150 });
-      expect(opened.ok).toBe(true);
-      if (!opened.ok) return;
-      session = opened.session;
-      await new Promise((resolve) => setTimeout(resolve, 250));
-      await expect(session.prompt("after-init")).resolves.toMatchObject({ ok: true, result: { text: "ok" } });
+      // The bound is generous because this test watches the timer registry, not a wall-clock race
+      // against child spawn: a tight bound makes spawn contention look like a product timer leak.
+      const probe = trackTimers();
+      try {
+        const opened = await open(executable, { initializeTimeoutMs: 2_000 });
+        expect(opened.ok).toBe(true);
+        if (!opened.ok) return;
+        session = opened.session;
+        // The answered initialize disarmed its own timer instead of leaving it to fire later.
+        expect(probe.count(2_000)).toBe(0);
 
-      // The turn ended inside its bound; the next turn must not be timed out by a leak.
-      await new Promise((resolve) => setTimeout(resolve, 250));
-      await expect(session.prompt("after-turn")).resolves.toMatchObject({ ok: true, result: { text: "ok" } });
-      await expect(session.close()).resolves.toBe("gone");
+        // The baseline is taken before any turn: a leak on the first turn must not become it.
+        const beforeAnyTurn = probe.count(TEST_PROMPT_TIMEOUT_MS);
+        await expect(session.prompt("after-init")).resolves.toMatchObject({ ok: true, result: { text: "ok" } });
+        // The finished turn disarmed its own prompt timer rather than leaving one armed.
+        expect(probe.count(TEST_PROMPT_TIMEOUT_MS)).toBe(beforeAnyTurn);
 
-      // A close with a turn in flight clears that turn's timer and owns the outcome.
-      await new Promise((resolve) => setTimeout(resolve, 250));
-      await expect(session.prompt("after-close")).resolves.toEqual({ ok: false, code: "CHILD_EXITED", partial: null });
+        await expect(session.prompt("after-turn")).resolves.toMatchObject({ ok: true, result: { text: "ok" } });
+        expect(probe.count(TEST_PROMPT_TIMEOUT_MS)).toBe(beforeAnyTurn);
+
+        // A prompt still in flight when the session closes: the driver writes the frame, its timer is
+        // armed, and nothing settles it until the close ladder latches the tree. This child accepts
+        // the prompt but never writes `turn/end`, so only close can own the outcome.
+        const pending = session.prompt("in-flight");
+        await vi.waitFor(() => expect(probe.count(TEST_PROMPT_TIMEOUT_MS)).toBe(beforeAnyTurn + 1));
+        // Close is the only thing that can settle it, and the latched tree clears its timer with it.
+        await expect(session.close()).resolves.toBe("gone");
+        await expect(pending).resolves.toMatchObject({ ok: false, code: "CHILD_EXITED" });
+        expect(probe.count(TEST_PROMPT_TIMEOUT_MS)).toBe(beforeAnyTurn);
+
+        // A closed session refuses the next prompt before any frame or timer.
+        await expect(session.prompt("after-close")).resolves.toEqual({ ok: false, code: "CHILD_EXITED", partial: null });
+        expect(probe.count(TEST_PROMPT_TIMEOUT_MS)).toBe(beforeAnyTurn);
+      } finally {
+        probe.restore();
+      }
     },
     30_000,
   );
