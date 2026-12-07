@@ -133,7 +133,9 @@ export function apply(ctx: FactoryCarrierPluginContext, config: PluginConfig = {
     } catch {
       // The receipt is evidence, not the failure itself: the exit below still runs.
     } finally {
-      if (reason !== "disposed") exit?.(1);
+      // Resolve lazily: the host may register `appExit` after this entry is evaluated, and a load-time
+      // capture would make the bounded exit a silent no-op.
+      if (reason !== "disposed") (exit ?? ctx.get("appExit"))?.(1);
     }
   };
 
@@ -193,10 +195,11 @@ export function apply(ctx: FactoryCarrierPluginContext, config: PluginConfig = {
           return;
         }
         // Observe before publishing readiness: a loss between the check and the receipt is delivered.
+        // The listener is unsubscribed before this generation's own disposal, so any terminal state
+        // observed here is an unexpected loss, never a normal `disposed` shutdown.
         unsubscribe = status.onChange((next) => {
           if (next.state === "connected" || next.state === "connecting" || next.state === "reconnecting") return;
-          if (next.state === "closed") close("disposed");
-          else close("connection-lost");
+          close("connection-lost");
         });
         if (!registrationExact(ctx, status)) {
           throw new Error("the mounted client did not register the exact factory tool generation");

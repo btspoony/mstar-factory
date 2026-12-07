@@ -5,7 +5,6 @@ import {
   mkdtempSync,
   readFileSync,
   readdirSync,
-  chmodSync,
   realpathSync,
   rmSync,
   statSync,
@@ -498,16 +497,15 @@ describe("factory MCP stdio server", () => {
   it("answers tools/list when the receipt staging write fails on a real filesystem fault", async () => {
     const factory = newFactory();
     const readyDir = createAttemptReadyDir(factory.factoryDir, "staging-eacces:1");
-    // A read-only attempt directory makes the staging write fail with EACCES, the same class as
-    // ENOSPC/ENOENT; the one request that proves readiness must still answer with its tool list.
-    chmodSync(readyDir, 0o500);
+    // A directory at the receipt path makes the publish refuse the same way a real write fault
+    // would, without depending on the uid: root would write through a read-only bit.
+    mkdirSync(serverReadyReceiptPath(readyDir));
     const server = startServer(readyDir, factory);
     try {
       await server.initialize();
       expect(await server.listTools()).toHaveLength(1);
       expect(server.stderr()).toContain("the readiness receipt was not written");
     } finally {
-      chmodSync(readyDir, 0o700);
       await server.close();
     }
   });

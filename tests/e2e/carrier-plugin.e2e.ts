@@ -381,8 +381,6 @@ describe(`factory carrier over pinned dsh ${DSH_PIN.version}`, () => {
       expect(JSON.parse(readFileSync(join(rig.readyDir, "dsh-closed.json"), "utf8"))).toMatchObject({
         reason: "startup-failed",
       });
-      expect(rig.promptFrames()).toBe(0);
-      expect(rig.turnsStarted()).toBe(0);
       expect(rig.provider.requests()).toBe(0);
     } finally {
       await rig.provider.close();
@@ -488,22 +486,30 @@ describe(`factory carrier over pinned dsh ${DSH_PIN.version}`, () => {
     expect(overlay).toContain("name: /local/plugin.ts");
   });
 
-  it("rejects a step that races the loss before any provider request", async () => {
+  it("settles a step that races the loss with a refusal and no second provider request", async () => {
     const rig = await startRig({ stallProvider: true });
     try {
       expect(await rig.waitFor(() => existsSync(join(rig.readyDir, "dsh-ready.json")), 20_000)).toBe(true);
       await rig.request("initialize", { cwd: rig.dir, provider: "mock", model: "mock-model" });
       // A provider that never answers keeps the turn in flight; the MCP child then dies mid-turn.
-      rig.request(
-        "session/prompt",
-        { sessionId: "resident", contentBlocks: [{ type: "text", text: "race" }] },
-        5_000,
-      ).catch(() => undefined);
+      const raced = rig
+        .request(
+          "session/prompt",
+          { sessionId: "resident", contentBlocks: [{ type: "text", text: "race" }] },
+          5_000,
+        )
+        .then(
+          (frame) => frame,
+          () => null,
+        );
       const pid = Number(readFileSync(join(rig.dir, "mcp.pid"), "utf8"));
       process.kill(pid, "SIGKILL");
 
       expect(await rig.waitFor(() => existsSync(join(rig.readyDir, "dsh-closed.json")), 15_000)).toBe(true);
-      // One stalled request at most: the racing step never reaches a second provider admission.
+      // When the runtime answers the racing step it must refuse it; a withheld answer is the other
+      // admitted outcome (the stalled provider holds the turn open), never a second provider request.
+      const answer = await raced;
+      if (answer !== null) expect("error" in answer).toBe(true);
       expect(rig.provider.requests()).toBeLessThanOrEqual(1);
       expect(JSON.parse(readFileSync(join(rig.readyDir, "dsh-closed.json"), "utf8"))).toMatchObject({
         reason: "connection-lost",

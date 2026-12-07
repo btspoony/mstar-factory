@@ -773,28 +773,24 @@ export function createResidentEpisode(deps: ResidentDeps): ResidentEpisode {
             // outcome, not an ordinary aborted turn; cancellation and post-request failures stay
             // distinct. A tree this launch could not prove gone is a survivor, never a clean
             // pre-provider failure, so it keeps the abort copy like the headless classifier does.
-            // `INIT_TIMEOUT` and `BAD_FRAME` are the runner's own initialize-failure codes: the
-            // child never reached the receipt gate, so this turn owns the gate's single alarm.
-            const reclaimed = opened?.reclaim.treeState;
-            // A carrier launch that definitely failed before any prompt is the shared carrier
-            // outcome, not an ordinary aborted turn; cancellation and post-request failures stay
-            // distinct. A tree this launch could not prove gone is a survivor, never a clean
-            // pre-provider failure, so it keeps the abort copy like the headless classifier does.
             // An `SdkOpenOutcome` failure has no partial reply by type: this branch is reached only
             // before a prompt exists, so nothing was observed and no provider request was made.
+            const reclaimed = opened?.reclaim.treeState;
             const preProvider =
               opened !== undefined &&
               launch !== undefined &&
               (reclaimed === null || reclaimed === "gone") &&
               (opened.code === "CARRIER_UNAVAILABLE" ||
+                // The runner's own initialize-failure codes: the child never reached the receipt
+                // gate, so this turn owns the gate's single alarm. `CHILD_EXITED` is a child that
+                // exited before the gate ran; `OUTPUT_BOUND` is a handshake that exceeded the byte
+                // bound before the gate answered.
                 opened.code === "INIT_TIMEOUT" ||
                 opened.code === "BAD_FRAME" ||
+                opened.code === "CHILD_EXITED" ||
+                opened.code === "OUTPUT_BOUND" ||
                 opened.code === "HOME_CHANGED" ||
-                opened.code === "LAUNCH_FAILED" ||
-                // #39 keeps the runner's own initialize-failure code on the carrier path. A child
-                // that exited before the receipt gate ran is still a pre-provider carrier failure
-                // here, and the gate never raised the alarm it owns.
-                opened.code === "CHILD_EXITED");
+                opened.code === "LAUNCH_FAILED");
             const failure =
               unready ?? (preProvider ? carrierUnavailable(carrier, attemptId) : undefined);
             if (failure !== undefined) {
