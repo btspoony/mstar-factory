@@ -29,7 +29,8 @@ export { READINESS_WAIT_MS };
  * Waits for both ready proofs and no closed receipt. A stale attempt directory was reset by the Hub
  * before launch, so only this attempt's own processes can write the accepted files. Cancellation, a
  * dead channel, and the launch-relative deadline are terminal: a matching proof first seen after any
- * of them cannot reopen admission. `timeoutMs: 0` is an explicit single immediate check.
+ * of them cannot reopen admission. `timeoutMs: 0` is an explicit single immediate check only when no
+ * absolute `deadline` is supplied; an explicitly supplied deadline always bounds the read.
  *
  * A proof first observed at the bound is still admitted when it proves timely arrival: the writer's
  * landing proof (`mcp-landed.json`, `dsh-landed.json`; sampled from `process.hrtime` on the same host
@@ -67,6 +68,8 @@ export async function awaitCarrierReady(input: {
   const pollMs = input.pollMs ?? 50;
   const readCarrier =
     input.readCarrier ?? (() => acceptCarrierReady(input.readyDir, input.expected));
+  // An explicit absolute bound is authoritative: `timeoutMs` can neither bypass it nor extend it,
+  // so only a timeout-only immediate request (no deadline) may skip the bound checks.
   const immediate = input.deadline === undefined && timeoutMs <= 0;
   // `performance.now()` is monotonic: a wall-clock jump cannot extend the admission bound.
   const deadline = input.deadline ?? performance.now() + Math.max(0, timeoutMs);

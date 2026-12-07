@@ -560,8 +560,8 @@ export async function openSdkSession(target: SdkRunnerTarget, options: SdkOpenOp
   const { home } = target;
   // The operator's cancel outranks every launch refusal, including a changed home.
   if (isAborted(options.signal)) return { ok: false, code: "CANCELLED", reclaim: NO_PROCESS };
-  // The one factory admission window is measured from the attempt's launch anchor, the same instant
-  // the landing proof is judged against, so the setup gap cannot widen admission.
+  // The one factory admission window starts here, before the home checks, spawn, and process
+  // record, so all setup time is spent from the same budget.
   const admission = admissionWindow(
     performance.now(),
     target.carrier === undefined ? null : readAttemptAnchorNs(target.carrier.readyDir),
@@ -625,10 +625,13 @@ export async function openSdkSession(target: SdkRunnerTarget, options: SdkOpenOp
 
   // `initialize` succeeding names the server, not its tool roster: the plugin's acknowledgement
   // that the client registered the exact generation is the second half of the proof, and no
-  // promptable session exists before both. The wait gets only what remains of the one
-  // launch-relative factory admission budget, and it always reads the receipt: an observation at or
-  // past the stop is still admitted on an in-budget landing proof.
+  // promptable session exists before both. The wait keeps the one absolute launch-relative factory
+  // admission bound: a relative remainder handed to the waiter would be re-anchored from a later
+  // clock sample, letting a late proof be accepted after the original cutoff.
   if (target.carrier !== undefined && admission !== null) {
+    // The wait's stop is the shared absolute deadline, so `initialize` cannot buy a second budget;
+    // the landing proof is measured against the whole factory budget from the attempt's launch
+    // anchor, so a receipt in time for the anchor is still in time when `initialize` spent part of it.
     const verdict = await awaitCarrierReceipt({
       readyDir: target.carrier.readyDir,
       expected: target.carrier.expected,
