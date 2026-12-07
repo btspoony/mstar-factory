@@ -4,7 +4,13 @@
  */
 import { factoryContextEnv, type FactoryRuntimeContext } from "@mstar-factory/node";
 import { awaitCarrierReceipt, type CarrierLaunch } from "../factory-carrier.ts";
-import { acceptCarrierReady, admissionExpired, READINESS_WAIT_MS } from "../factory-mcp/readiness.ts";
+import {
+  acceptCarrierReady,
+  acceptClosedReceipt,
+  admissionExpired,
+  readClosedReceipt,
+  READINESS_WAIT_MS,
+} from "../factory-mcp/readiness.ts";
 import { carrierEnv, guardedEnv } from "./guard.ts";
 import type { ManagedHome } from "./managed-home.ts";
 import { collectTree, isAborted, launchTree, OUTPUT_LIMIT_BYTES, type TreeChild } from "./process.ts";
@@ -35,6 +41,11 @@ export interface RunRequest {
   readonly carrier?: CarrierLaunch;
   /** The readiness deadline; defaults to the carrier's own 15 s budget. */
   readonly readinessWaitMs?: number;
+  /**
+   * Test seam: runs immediately after the final receipt read and before the invalidation resample,
+   * so a test can force a deadline crossing or a closed publication inside that read.
+   */
+  readonly admissionProbe?: () => void;
 }
 
 export type RunnerCode =
@@ -182,15 +193,19 @@ export function createRunner(target: RunnerTarget): DshRunner {
       // terminal conditions are resampled after it rather than only before it.
       if (carrierReady && request.carrier !== undefined) {
         const carrier = request.carrier;
-        const terminalOk = (): boolean =>
-          cancel?.aborted !== true && !exited && !admissionExpired(admissionDeadline);
-        // Read, then resample around that read: the file check is last, and its conditions are
-        // re-evaluated after it so a change during the read cannot be outrun by the input.
-        carrierReady =
-          terminalOk() &&
-          acceptCarrierReady(carrier.readyDir, carrier.expected).ok &&
-          terminalOk() &&
-          acceptCarrierReady(carrier.readyDir, carrier.expected).ok;
+        const blocked = (): boolean =>
+          cancel?.aborted === true || exited || admissionExpired(admissionDeadline);
+        carrierReady = false;
+        if (!blocked()) {
+          // The final receipt read. Everything that can invalidate it is resampled immediately
+          // after, so a deadline crossing or a closed marker published inside this read refuses.
+          const accepted = acceptCarrierReady(carrier.readyDir, carrier.expected).ok;
+          request.admissionProbe?.();
+          carrierReady =
+            accepted &&
+            !blocked() &&
+            !acceptClosedReceipt(readClosedReceipt(carrier.readyDir), carrier.expected).ok;
+        }
         if (!carrierReady) child.terminate("SIGKILL");
       }
 

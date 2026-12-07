@@ -29,6 +29,8 @@ import {
   checkContract,
   checkLaunchComposition,
   contractsFor,
+  defaultModelOf,
+  launchComposition,
   overlayRows as parseOverlayRows,
   type OverlayRow,
   type ProfileContract,
@@ -427,6 +429,15 @@ function productionEpisodes(
     profileOverlayValid(headlessPatch, generation.snapshots.headless, contracts.headless, headlessNormative);
   const sdkProfileValid = (): boolean =>
     profileOverlayValid(sdkPatch, generation.snapshots.sdk, contracts.sdk, sdkNormative);
+  /**
+   * The default model `initialize` must name: the effective `agent-default-model` row, read from the
+   * same composition admission validates. A profile that carries none refuses instead of guessing.
+   */
+  const sdkDefaultModel = (): { readonly provider: string; readonly model: string } | null => {
+    const rows = readOverlayRows(sdkPatch);
+    if (rows === null) return null;
+    return defaultModelOf(launchComposition(generation.snapshots.sdk, rows));
+  };
   // Trusted tenancy: the resolver is the only factory-root authority, and its notepad owner is
   // opened once per factory before any claim. A resolution failure is a pre-admission refusal.
   const contexts = new Map<FactoryId, FactoryRuntimeContext>();
@@ -532,7 +543,8 @@ function productionEpisodes(
       lease,
       open: (signal, onLaunched, launch) => {
         const context = contextFor(factoryId);
-        if (!context.ok || sdkPatch === null) {
+        const model = sdkDefaultModel();
+        if (!context.ok || sdkPatch === null || model === null) {
           return Promise.resolve({ ok: false, code: "LAUNCH_FAILED", reclaim: { pgid: null, treeState: null } });
         }
         return openSdkSession(
@@ -541,6 +553,7 @@ function productionEpisodes(
             executable: runtime.executable,
             patch: sdkPatch,
             context: context.value,
+            model,
             ...(launch === undefined ? {} : { carrier: launch }),
           },
           {
@@ -556,7 +569,7 @@ function productionEpisodes(
       carrier,
       // The tenancy and entry checks ride the existing pre-episode assertion: they run before the
       // first claim, so a later loss is a pre-claim refusal, never an ungated launch.
-      assert: () => carrierEntryReady() && sdkProfileValid() && contextFor(factoryId).ok,
+      assert: () => carrierEntryReady() && sdkProfileValid() && sdkDefaultModel() !== null && contextFor(factoryId).ok,
       onAlarm: residentAlarm,
     });
     residents.set(factoryId, target);

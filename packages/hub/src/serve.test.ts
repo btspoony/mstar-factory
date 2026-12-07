@@ -1686,6 +1686,7 @@ describe("hub episode wiring", () => {
       // Replace the package with a readable symlink out of the home: `createRequire` resolves it,
       // `realpathSync` lands outside, and the containment recheck refuses before the claim.
       const outside = join(stateDir(), "outside-client");
+      // Kept readable through the link so the refusal is containment, not an unreadable entry.
       mkdirSync(join(outside, "lib"), { recursive: true });
       writeFileSync(join(outside, "lib", "index.js"), "export class McpClientHost {}\n");
       writeFileSync(

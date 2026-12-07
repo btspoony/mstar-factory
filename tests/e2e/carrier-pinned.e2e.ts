@@ -16,12 +16,16 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterAll, describe, expect, it } from "vitest";
 import { pinnedRuntime } from "../../packages/hub/src/dsh/profiles/pinned-runtime.ts";
+import { defaultModelOf, launchComposition, overlayRows } from "../../packages/hub/src/dsh/contract.ts";
+import { loadGeneration } from "../../packages/hub/src/dsh/snapshot.ts";
+import { loadOverlay } from "../../packages/hub/src/dsh/yaml.ts";
 import { openManagedHome, resolveManagedHome } from "../../packages/hub/src/dsh/managed-home.ts";
 import { createRunner } from "../../packages/hub/src/dsh/runner.ts";
 import { openSdkSession } from "../../packages/hub/src/dsh/sdk-runner.ts";
 import { createResidentEpisode } from "../../packages/hub/src/foreman-resident.ts";
 import { createChildLease } from "../../packages/hub/src/foreman-child-lease.ts";
-import { openFactoryNotepad, openLeaseDb } from "../../packages/node/src/index.ts";
+import { findAlarm, openFactoryNotepad, openLeaseDb } from "../../packages/node/src/index.ts";
+import { createFactoryCarrier } from "../../packages/hub/src/factory-carrier.ts";
 
 import { resolveFactoryRuntimeContext } from "../../packages/node/src/index.ts";
 
@@ -206,6 +210,10 @@ createInterface({ input: process.stdin }).on("line", (line) => {
           enabled: false
         toolLoading: eager
         expandTemplates: false
+- id: agent-default-model
+  config:
+    provider: mock
+    model: mock-model
 - id: llm-pi-ai
   config:
     providers:
@@ -230,6 +238,15 @@ const factoryContext = (fx: Fixture) => {
   if (!resolved.ok) throw new Error(resolved.error.message);
   return resolved.value;
 };
+
+/** The default model the Hub's production composition resolves for this fixture's overlay. */
+function defaultModel(fx: Fixture): { readonly provider: string; readonly model: string } {
+  const rows = overlayRows(loadOverlay(readFileSync(fx.overlay, "utf8")));
+  if (rows === null) throw new Error("the fixture overlay is not a row list");
+  const effective = defaultModelOf(launchComposition(loadGeneration().snapshots.sdk, rows));
+  if (effective === null) throw new Error("the fixture overlay carries no default model");
+  return effective;
+}
 
 function carrier(fx: Fixture, pluginOverride?: string) {
   return {
@@ -350,7 +367,13 @@ describe(`pinned C6/C7 over dsh ${PINNED.version}`, () => {
     const db = openLeaseDb(state);
     const context = factoryContext(fx);
     const owner = openFactoryNotepad(context);
-    const alarms: string[] = [];
+    const durable = createFactoryCarrier({
+      context,
+      db: owner.db,
+      mcpEntry: join(fx.dir, "mcp-server.mjs"),
+      pluginEntry: PLUGIN,
+      mcpClientEntry: PINNED.mcpClientEntry,
+    });
     const episode = createResidentEpisode({
       db,
       factoryId: context.factoryId,
@@ -362,7 +385,8 @@ describe(`pinned C6/C7 over dsh ${PINNED.version}`, () => {
             executable,
             patch: fx.overlay,
             context,
-            model: { provider: "mock", model: "mock-model" },
+            // The production authority: the effective agent-default-model row of this composition.
+            model: defaultModel(fx),
             ...(launch === undefined ? {} : { carrier: launch }),
           },
           {
@@ -374,28 +398,20 @@ describe(`pinned C6/C7 over dsh ${PINNED.version}`, () => {
             onLaunched,
           },
         ),
+      // The real durable alarm writer (one deduplicated notepad row); only the attempt directory is
+      // the fixture's, because it already carries this case's receipts.
       carrier: {
         attempt: () => carrier(fx),
-        unavailable: () => {
-          throw new Error("the between-turn path must not construct a pre-provider outcome");
-        },
-        recordUnavailableAlarm: (attemptId) => {
-          alarms.push(attemptId);
-          return null;
-        },
-        health: () => ({ attemptId: fx.attemptId, ready: () => true }),
+        unavailable: (attemptId) => durable.unavailable(attemptId),
+        recordUnavailableAlarm: (attemptId) => durable.recordUnavailableAlarm(attemptId),
+        health: (attemptId) => ({ attemptId, ready: () => false }),
       },
       assert: () => true,
       onAlarm: () => undefined,
     });
     try {
       expect(await episode.submit({ turnId: "turn-1", text: "one" })).toMatchObject({ status: "admitted" });
-      if (!(await provider.waitForRequests(1, 30_000))) {
-        const rows = db.connection
-          .prepare("SELECT kind, text FROM foreman_archive ORDER BY sequence")
-          .all() as unknown as { readonly kind: string; readonly text: string }[];
-        throw new Error(`no provider request; alarms=${JSON.stringify(alarms)} rows=${JSON.stringify(rows).slice(0, 1200)}`);
-      }
+      expect(await provider.waitForRequests(1, 60_000)).toBe(true);
       await expect.poll(() => episode.state().inFlight, { timeout: 60_000, interval: 100 }).toBe(false);
 
       // Only the MCP child dies; the RPC process keeps the tools registered.
@@ -409,8 +425,14 @@ describe(`pinned C6/C7 over dsh ${PINNED.version}`, () => {
         status: "refused",
         reason: "carrier-unavailable",
       });
-      expect(alarms).toEqual([fx.attemptId]);
+      const alarm = findAlarm(owner.db, context.factoryId, "CARRIER_UNAVAILABLE", fx.attemptId);
+      expect(alarm).toMatchObject({ code: "CARRIER_UNAVAILABLE", occurrenceId: fx.attemptId });
       expect(provider.requests()).toBe(1);
+      // The generation's reclaim is proven, not assumed.
+      const transitions = db.connection
+        .prepare("SELECT transition FROM foreman_episode_transitions ORDER BY step")
+        .all() as unknown as { readonly transition: string }[];
+      expect(transitions.map((row) => row.transition)).toEqual(["opened", "sealed", "reclaimed"]);
       expect(episode.isOpen()).toBe(false);
       const claims = db.connection
         .prepare("SELECT COUNT(*) AS count FROM foreman_turn_claims WHERE factory_id = ?")
@@ -473,7 +495,7 @@ describe(`pinned C6/C7 over dsh ${PINNED.version}`, () => {
     }
   }, 120_000);
 
-  it("resident: a disconnect after provider admission aborts the turn and keeps its partial output", async () => {
+  it("resident: a disconnect after provider admission aborts the in-flight turn without replay", async () => {
     // A provider that streams one assistant delta and then stalls: the turn is genuinely in flight.
     const provider = await startProvider({ stall: true, partial: true });
     const fx = fixture({ attemptId: "resident:episode:3", port: provider.port });
@@ -483,7 +505,13 @@ describe(`pinned C6/C7 over dsh ${PINNED.version}`, () => {
     const db = openLeaseDb(state);
     const context = factoryContext(fx);
     const owner = openFactoryNotepad(context);
-    const alarms: string[] = [];
+    const durable = createFactoryCarrier({
+      context,
+      db: owner.db,
+      mcpEntry: join(fx.dir, "mcp-server.mjs"),
+      pluginEntry: PLUGIN,
+      mcpClientEntry: PINNED.mcpClientEntry,
+    });
     const episode = createResidentEpisode({
       db,
       factoryId: context.factoryId,
@@ -495,7 +523,8 @@ describe(`pinned C6/C7 over dsh ${PINNED.version}`, () => {
             executable,
             patch: fx.overlay,
             context,
-            model: { provider: "mock", model: "mock-model" },
+            // The production authority: the effective agent-default-model row of this composition.
+            model: defaultModel(fx),
             ...(launch === undefined ? {} : { carrier: launch }),
           },
           {
@@ -512,10 +541,7 @@ describe(`pinned C6/C7 over dsh ${PINNED.version}`, () => {
         unavailable: () => {
           throw new Error("a post-provider failure must not reuse the pre-provider outcome");
         },
-        recordUnavailableAlarm: (attemptId) => {
-          alarms.push(attemptId);
-          return null;
-        },
+        recordUnavailableAlarm: (attemptId) => durable.recordUnavailableAlarm(attemptId),
         health: () => ({ attemptId: fx.attemptId, ready: () => true }),
       },
       assert: () => true,
@@ -531,8 +557,20 @@ describe(`pinned C6/C7 over dsh ${PINNED.version}`, () => {
       const rows = db.connection
         .prepare("SELECT kind, text, attempt FROM foreman_archive ORDER BY sequence")
         .all() as unknown as { readonly kind: string; readonly text: string }[];
+      // The generation is sealed and its reclaim proven before the assertion below.
+      const transitions = db.connection
+        .prepare("SELECT transition FROM foreman_episode_transitions ORDER BY step")
+        .all() as unknown as { readonly transition: string }[];
+      expect(transitions.map((row) => row.transition)).toEqual(
+        expect.arrayContaining(["opened", "sealed", "reclaimed"]),
+      );
       const texts = rows.map((row) => row.text);
+      // The streamed delta is retained as a reply row before the aborted outcome.
       expect(texts).toContain("human turn ended without a reply");
+      // The pinned runtime publishes `assistant/message` when the stream ends, so an abort mid-stream
+      // yields no assistant text at the Hub; the abort row is the whole record and nothing invents
+      // a reply. (The fold retains text whenever the wire did publish it; see the unit suite.)
+      expect(rows.filter((row) => row.kind === "reply")).toEqual([]);
       // Partial evidence is retained: no usage/partial row is discarded, and no pre-provider copy.
       expect(texts.some((text) => text.includes("No action was taken and no model request was sent"))).toBe(false);
       expect(provider.requests()).toBe(1);

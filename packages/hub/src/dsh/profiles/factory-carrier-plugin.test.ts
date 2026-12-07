@@ -76,6 +76,8 @@ interface FakeHost {
   publish(status: Status): void;
   /** Run the effect disposer the plugin registered. */
   dispose(): Promise<void>;
+  /** Reject the pending activation, as a failed mount/ready would. */
+  rejectActivation(error: Error): Promise<void>;
   readonly exits: number[];
   readonly mounted: unknown[];
   readonly disposed: number;
@@ -95,6 +97,7 @@ function startPlugin(options: {
     openMountGate = resolve;
   });
   let resolveReady!: (status: FakeStatusHandle) => void;
+  let rejectReady!: (error: Error) => void;
   const observers: ((status: Status) => void | Promise<void>)[] = [];
   let current: Status = { state: "connected", toolCount: 1 };
   let registered = true;
@@ -114,8 +117,9 @@ function startPlugin(options: {
 
   (globalThis as Record<string, unknown>)["__fakeMount"] = () => {
     const instance = {
-      ready: new Promise<FakeStatusHandle>((resolve) => {
+      ready: new Promise<FakeStatusHandle>((resolve, reject) => {
         resolveReady = resolve;
+        rejectReady = reject;
       }),
       dispose: async () => {
         disposed += 1;
@@ -168,6 +172,11 @@ function startPlugin(options: {
     },
     dispose: async () => {
       effectCleanup?.();
+      await new Promise((resolve) => setImmediate(resolve));
+    },
+    rejectActivation: async (error: Error) => {
+      await mountGate;
+      rejectReady(error);
       await new Promise((resolve) => setImmediate(resolve));
     },
     exits,
@@ -355,6 +364,33 @@ describe("factory carrier plugin disposal during activation", () => {
 
     expect(existsSync(receiptPath("dsh-ready.json"))).toBe(false);
     expect(await host.preStep()).toEqual({ kind: "reject" });
+  });
+});
+
+describe("factory carrier plugin late rejection", () => {
+  it("writes no receipt and requests no exit when activation rejects after disposal", async () => {
+    const host = startPlugin();
+    await host.mountedAt;
+    await host.dispose();
+    // The fiber is gone; the activation rejection arrives with nowhere to publish.
+    await host.rejectActivation(new Error("activation failed after disposal"));
+
+    expect(existsSync(receiptPath("dsh-ready.json"))).toBe(false);
+    expect(existsSync(receiptPath("dsh-closed.json"))).toBe(false);
+    expect(host.exits).toEqual([]);
+    expect(await host.preStep()).toEqual({ kind: "reject" });
+  });
+
+  it("still fails closed when activation rejects while the fiber is live", async () => {
+    const host = startPlugin();
+    await host.mountedAt;
+    await host.rejectActivation(new Error("activation failed while live"));
+
+    expect(existsSync(receiptPath("dsh-ready.json"))).toBe(false);
+    expect(JSON.parse(readFileSync(receiptPath("dsh-closed.json"), "utf8"))).toMatchObject({
+      reason: "startup-failed",
+    });
+    expect(host.exits).toEqual([1]);
   });
 });
 

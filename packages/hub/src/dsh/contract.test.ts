@@ -1,3 +1,4 @@
+import { defaultModelOf, launchComposition } from "./contract.ts";
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import {
@@ -175,6 +176,24 @@ const CONSOLE = [
 ];
 
 const names = (violations: RuleViolation[]): string[] => violations.map((violation) => `${violation.rule}:${violation.row ?? ""}`);
+
+describe("default model authority", () => {
+  it("reads the effective agent-default-model row of the committed sdk profile", () => {
+    expect(defaultModelOf(committedTree("sdk"))).toEqual({ provider: "deepseek-official", model: "deepseek-flash" });
+  });
+
+  it("takes an overlay replacement, and refuses a profile that carries none", () => {
+    const replaced = launchComposition(committedTree("sdk"), [
+      { row: { id: "agent-default-model", config: { provider: "mock", model: "mock-model" } }, insert: null },
+    ]);
+    expect(defaultModelOf(replaced)).toEqual({ provider: "mock", model: "mock-model" });
+
+    const without = launchComposition(committedTree("sdk"), [
+      { row: { id: "agent-default-model", config: { model: "only-a-model" } }, insert: null },
+    ]);
+    expect(defaultModelOf(without)).toBeNull();
+  });
+});
 
 describe("headless contract", () => {
   it("passes a minimal compliant tree", () => {

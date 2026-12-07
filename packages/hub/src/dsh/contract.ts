@@ -18,6 +18,21 @@ export interface RuleViolation extends RuleCheck {
   readonly rule: string;
 }
 
+/**
+ * The profile's established default model: the `agent-default-model` row's `provider`/`model`.
+ * `initialize` must name the same pair the runtime would resolve, so the Hub reads it from the
+ * effective composition rather than assuming one.
+ */
+export function defaultModelOf(tree: NormalizedTree): { readonly provider: string; readonly model: string } | null {
+  const row = rowsOf(tree).find((candidate) => candidate.id === "agent-default-model");
+  const config = row === undefined || !isPlainObject(row.config) ? undefined : row.config;
+  const provider = config?.["provider"];
+  const model = config?.["model"];
+  if (typeof provider !== "string" || provider.length === 0) return null;
+  if (typeof model !== "string" || model.length === 0) return null;
+  return { provider, model };
+}
+
 /** One profile's boundary contract: the patch it dumps with and the rules its tree must satisfy. */
 export interface ProfileContract {
   readonly id: ProfileId;
@@ -427,7 +442,7 @@ function rawRows(tree: NormalizedTree): Record<string, NormalizedValue>[] {
  * replaces fields only on an existing row, and — matching dsh — a patch naming a missing row is
  * skipped rather than added.
  */
-function launchComposition(base: NormalizedTree, overlayRows: readonly OverlayRow[]): NormalizedTree {
+export function launchComposition(base: NormalizedTree, overlayRows: readonly OverlayRow[]): NormalizedTree {
   const rows = new Map<string, Record<string, NormalizedValue>>();
   const order: string[] = [];
   for (const row of rawRows(base)) {

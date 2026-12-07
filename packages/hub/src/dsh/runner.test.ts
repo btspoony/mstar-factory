@@ -537,6 +537,66 @@ process.stdin.on("end", () => {
     expect(outcome.stderr).not.toContain('"violation":true');
   });
 
+  it("writes no stdin when the deadline expires inside the final receipt read", async () => {
+    writeReadinessBin({ delayMs: 0 });
+    const carrier = launch();
+
+    const outcome = await runner.run({
+      args: [],
+      stdin: "task input",
+      deadlineMs: 30_000,
+      carrier,
+      factoryContext: factoryContext(),
+      readinessWaitMs: 500,
+      // The callback runs after the last accepted read and before the resample.
+      admissionProbe: () => {
+        const until = performance.now() + 600;
+        while (performance.now() < until) {
+          // Deliberate busy wait: the admission bound crosses inside the last read.
+        }
+      },
+    });
+
+    expect(outcome.ok).toBe(false);
+    if (outcome.ok) return;
+    expect(outcome.code).toBe("CARRIER_UNAVAILABLE");
+    expect(outcome.stdout).not.toContain("task input");
+    expect(existsSync(join(carrier.readyDir, "dsh-ready.json"))).toBe(true);
+  });
+
+  it("writes no stdin when the invalidation is published inside the final receipt read", async () => {
+    writeReadinessBin({ delayMs: 0 });
+    const carrier = launch();
+
+    const outcome = await runner.run({
+      args: [],
+      stdin: "task input",
+      deadlineMs: 30_000,
+      carrier,
+      factoryContext: factoryContext(),
+      readinessWaitMs: 2_000,
+      admissionProbe: () => {
+        // Both proofs exist; the loss lands between the accepted read and its resample.
+        writeFileSync(
+          join(carrier.readyDir, "dsh-closed.json"),
+          JSON.stringify({
+            factoryId: carrier.expected.factoryId,
+            attemptId: carrier.expected.attemptId,
+            serverName: carrier.expected.serverName,
+            state: "closed",
+            reason: "connection-lost",
+            closedAt: new Date().toISOString(),
+          }),
+        );
+      },
+    });
+
+    expect(outcome.ok).toBe(false);
+    if (outcome.ok) return;
+    expect(outcome.code).toBe("CARRIER_UNAVAILABLE");
+    expect(outcome.stdout).not.toContain("task input");
+  });
+
   it("writes no stdin when the deadline crosses during the read", async () => {
     writeReadinessBin({ delayMs: 0 });
     const carrier = launch();

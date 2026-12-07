@@ -202,6 +202,9 @@ export function apply(ctx: FactoryCarrierPluginContext, config: PluginConfig = {
         ready = true;
         open = true;
       } catch (cause) {
+        // A rejection that arrives after this fiber was discarded is not this attempt's failure: the
+        // replacement owns the attempt, and a late `startup-failed` would poison it.
+        if (disposed) return;
         process.stderr.write(`factory-carrier: ${message(cause)}\n`);
         close("startup-failed");
       }

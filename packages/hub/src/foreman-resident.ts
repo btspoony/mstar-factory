@@ -488,7 +488,21 @@ export function createResidentEpisode(deps: ResidentDeps): ResidentEpisode {
     session: SdkSession,
     reason: SealReason,
     at: string,
+    partial: PromptResult | null = null,
   ): Promise<void> => {
+    // A failed turn keeps whatever it had already streamed: the observed text is evidence, and the
+    // outcome row below records that the turn did not complete.
+    const observed = partial === null ? "" : neutralizeMarkers(redact(partial.text));
+    if (observed.length > 0) {
+      appendArchiveEntry(db, {
+        factoryId,
+        wakeId: state.episodeId,
+        attempt: handle.ordinal,
+        kind: "reply",
+        occurredAt: at,
+        text: observed,
+      });
+    }
     writeAborted(state, handle.ordinal, at);
     let proof: TreeState = "unverified";
     try {
@@ -548,7 +562,7 @@ export function createResidentEpisode(deps: ResidentDeps): ResidentEpisode {
 
     // Any non-completed turn leaves a session the driver no longer trusts (a refusal reclaims its
     // tree): the proof comes from the reclaim ladder and the episode never reuses the session.
-    await failTurn(state, handle, session, pendingSeal ?? "turn-failed", timestamp());
+    await failTurn(state, handle, session, pendingSeal ?? "turn-failed", timestamp(), result);
   };
 
   // Restart accounting: an episode whose process outlived the Hub is closed, never adopted.
