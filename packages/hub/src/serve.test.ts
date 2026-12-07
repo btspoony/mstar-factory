@@ -2021,6 +2021,21 @@ describe("hub episode wiring", () => {
           "- id: compaction-basic\n  disabled: false",
         ),
       },
+      {
+        profile: "headless" as const,
+        name: "enabled insert outside the pinned boundary",
+        text: `${headlessText}\n- insert:\n    - id: plugin-extra\n      name: '@deepseek-ai/dsh-extra'\n`,
+      },
+      {
+        profile: "headless" as const,
+        name: "field added to a normative row",
+        text: headlessText.replace("- id: system-prompt\n  config:", "- id: system-prompt\n  disabled: false\n  config:"),
+      },
+      {
+        profile: "sdk" as const,
+        name: "enabled row outside the pinned boundary",
+        text: `${sdkText}\n- id: timer\n  config:\n    tickMs: 1\n`,
+      },
     ];
     for (const item of cases) {
       const source = item.profile === "headless" ? headlessText : sdkText;

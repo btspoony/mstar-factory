@@ -7,7 +7,8 @@ import { createInterface } from "node:readline";
 import { PassThrough } from "node:stream";
 import type { FactoryRuntimeContext } from "@mstar-factory/node";
 import { awaitCarrierReceipt, type CarrierLaunch, type CarrierHealth } from "../factory-carrier.ts";
-import { acceptCarrierReady, READINESS_WAIT_MS } from "../factory-mcp/readiness.ts";
+import { acceptCarrierReady, admissionExpired, READINESS_WAIT_MS } from "../factory-mcp/readiness.ts";
+import { acceptClosedReceipt, readClosedReceiptFile } from "../factory-mcp/receipts.ts";
 import { guardedEnv } from "./guard.ts";
 import type { ManagedHome } from "./managed-home.ts";
 import {
@@ -114,10 +115,18 @@ export interface SdkOpenOptions {
   /** Called synchronously once the tree exists, before `initialize` is written: the holder records the pgid here. */
   readonly onLaunched?: (pgid: number) => void;
   /**
-   * The one launch-relative factory admission budget: `initialize` and the readiness receipt share
-   * it, so a miss cannot stack two separate timers. Defaults to the 15 s factory budget.
+   * The one launch-relative factory admission budget: `initialize`, the readiness receipt, and the
+   * first `session/prompt` share it, so a miss cannot stack two separate timers. Defaults to the
+   * 15 s factory budget.
    */
   readonly admissionTimeoutMs?: number;
+  /**
+   * Runs after the accepted dual-proof read and before the closed-marker read: the interleaving seam
+   * for a proof that lands inside the final first-prompt handoff read.
+   */
+  readonly admissionProbe?: () => void;
+  /** Runs between the closed-marker read and its evaluation: a slow read must not outrun the bound. */
+  readonly closedReadProbe?: () => void;
 }
 
 /** One session id per episode; the sdk wire has no create call (the Phase 0 smoke used a fixed id). */
@@ -598,21 +607,60 @@ export async function openSdkSession(target: SdkRunnerTarget, options: SdkOpenOp
     }
   }
 
+  // The health of the generation this session was admitted on: both ready proofs, no closed receipt.
+  const launched = target.carrier;
+  const carrier: CarrierHealth | undefined =
+    launched === undefined
+      ? undefined
+      : {
+          attemptId: launched.attemptId,
+          ready: () => acceptCarrierReady(launched.readyDir, launched.expected).ok,
+        };
+  // The first prompt is the launch handoff: it keeps the admission budget and the exact receipt
+  // pair. Every later turn is bounded by its own prompt timeout instead.
+  let handoff = admission !== null;
+
   const prompt = async (text: string, cancel?: AbortSignal): Promise<PromptOutcome> => {
     const failure = wire.failure;
     if (failure !== null) return { ok: false, code: failure, partial: null };
-    // A disconnect between turns leaves the tools registered, so the receipt pair is the only proof
-    // the carrier is still alive. The check sits immediately before the frame is written.
-    if (carrier !== undefined && !carrier.ready()) {
-      wire.fail("CARRIER_UNAVAILABLE");
-      await wire.reclaiming;
-      return { ok: false, code: "CARRIER_UNAVAILABLE", partial: null };
-    }
-    // A signal already aborted writes no frame; cancellation still owns the tree.
-    if (cancel?.aborted === true) {
-      wire.fail("CANCELLED");
-      await wire.reclaiming;
-      return { ok: false, code: "CANCELLED", partial: null };
+    const first = handoff;
+    handoff = false;
+    if (first && admission !== null && launched !== undefined) {
+      // Terminal conditions are resampled around the final proof read, never only before it: a
+      // cancellation, a latched wire, a closed marker, or a crossed deadline may land inside it.
+      const blocked = (): boolean =>
+        cancel?.aborted === true ||
+        options.signal?.aborted === true ||
+        wire.failure !== null ||
+        admissionExpired(admission.deadline);
+      const refuse = async (): Promise<PromptOutcome> => {
+        const code: SdkRunnerCode =
+          cancel?.aborted === true || options.signal?.aborted === true ? "CANCELLED" : "CARRIER_UNAVAILABLE";
+        wire.fail(code);
+        await wire.reclaiming;
+        return { ok: false, code, partial: null };
+      };
+      if (blocked() || !acceptCarrierReady(launched.readyDir, launched.expected).ok) return refuse();
+      options.admissionProbe?.();
+      const closed = acceptClosedReceipt(
+        readClosedReceiptFile(launched.readyDir, options.closedReadProbe),
+        launched.expected,
+      ).ok;
+      if (closed || blocked()) return refuse();
+    } else {
+      // A disconnect between turns leaves the tools registered, so the receipt pair is the only
+      // proof the carrier is still alive. The check sits immediately before the frame is written.
+      if (carrier !== undefined && !carrier.ready()) {
+        wire.fail("CARRIER_UNAVAILABLE");
+        await wire.reclaiming;
+        return { ok: false, code: "CARRIER_UNAVAILABLE", partial: null };
+      }
+      // A signal already aborted writes no frame; cancellation still owns the tree.
+      if (cancel?.aborted === true) {
+        wire.fail("CANCELLED");
+        await wire.reclaiming;
+        return { ok: false, code: "CANCELLED", partial: null };
+      }
     }
     const turn = wire.beginTurn();
     // The caller serializes; a second in-flight prompt is refused, never queued.
@@ -638,16 +686,6 @@ export async function openSdkSession(target: SdkRunnerTarget, options: SdkOpenOp
       cancel?.removeEventListener("abort", onCancel);
     }
   };
-
-  // The health of the generation this session was admitted on: both ready proofs, no closed receipt.
-  const launched = target.carrier;
-  const carrier: CarrierHealth | undefined =
-    launched === undefined
-      ? undefined
-      : {
-          attemptId: launched.attemptId,
-          ready: () => acceptCarrierReady(launched.readyDir, launched.expected).ok,
-        };
 
   const session: SdkSession = {
     pgid: wire.pgid,

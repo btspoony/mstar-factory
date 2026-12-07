@@ -747,11 +747,68 @@ describe("launch composition", () => {
   it("accepts an insert that targets a group declared earlier in the same patch", () => {
     const rows = [
       ...normative("headless"),
-      { row: { id: "late-group", group: true, config: [] }, insert: { targetId: null } },
+      { row: { id: "late-group", group: true, config: [], disabled: true }, insert: { targetId: null } },
       { row: { id: "early-row", disabled: true }, insert: { targetId: "late-group" } },
     ];
     expect(
       names(checkLaunchComposition(COMMITTED.headless, committedTree("headless"), normative("headless"), rows)),
+    ).toEqual([]);
+  });
+
+  it("fails an enabled extra plugin row on both profiles", () => {
+    for (const profile of ["headless", "sdk"] as const) {
+      const rows = [
+        ...normative(profile),
+        { row: { id: "mcp-extra", name: "@deepseek-ai/dsh-mcp-extra" }, insert: { targetId: null } },
+      ];
+      expect(
+        names(checkLaunchComposition(COMMITTED[profile], committedTree(profile), normative(profile), rows)),
+        profile,
+      ).toContain("overlay-classified-rows:mcp-extra");
+    }
+  });
+
+  it("fails an enabled insert of a new id outside the plugin boundary", () => {
+    const rows = [
+      ...normative("headless"),
+      { row: { id: "plugin-extra", name: "@deepseek-ai/dsh-extra" }, insert: { targetId: null } },
+    ];
+    expect(
+      names(checkLaunchComposition(COMMITTED.headless, committedTree("headless"), normative("headless"), rows)),
+    ).toContain("overlay-classified-rows:plugin-extra");
+  });
+
+  it("fails an enabled reconfigure of a pinned row the profile does not patch", () => {
+    const rows = [...normative("sdk"), { row: { id: "timer", config: { tickMs: 1 } }, insert: null }];
+    expect(
+      names(checkLaunchComposition(COMMITTED.sdk, committedTree("sdk"), normative("sdk"), rows)),
+    ).toContain("overlay-classified-rows:timer");
+  });
+
+  it("fails a field added to a normative row", () => {
+    const rows = normative("headless").map((entry) =>
+      entry.row["id"] === "system-prompt" ? { ...entry, row: { ...entry.row, disabled: false } } : entry,
+    );
+    expect(
+      names(checkLaunchComposition(COMMITTED.headless, committedTree("headless"), normative("headless"), rows)),
+    ).toContain("overlay-supplies-normative-rows:system-prompt");
+  });
+
+  it("accepts permitted model changes and disabled extra rows", () => {
+    const modelRows = [
+      ...normative("sdk"),
+      { row: { id: "agent-default-model", config: { provider: "mock", model: "mock-model" } }, insert: null },
+      { row: { id: "llm-pi-ai", config: { providers: { mock: { api: "openai-completions" } } } }, insert: null },
+    ];
+    expect(
+      names(checkLaunchComposition(COMMITTED.sdk, committedTree("sdk"), normative("sdk"), modelRows)),
+    ).toEqual([]);
+    const extraRows = [
+      ...normative("headless"),
+      { row: { id: "unused-extra", disabled: true }, insert: { targetId: null } },
+    ];
+    expect(
+      names(checkLaunchComposition(COMMITTED.headless, committedTree("headless"), normative("headless"), extraRows)),
     ).toEqual([]);
   });
 

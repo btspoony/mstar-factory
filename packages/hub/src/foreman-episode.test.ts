@@ -1,6 +1,8 @@
 import { mkdtemp, rm } from "node:fs/promises";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
 import { spawn, type ChildProcess } from "node:child_process";
 import {
@@ -16,10 +18,14 @@ import {
   type FactoryId,
   type LeaseDb,
 } from "@mstar-factory/node";
+import { contractsFor, overlayRows as parseOverlayRows } from "./dsh/contract.ts";
+import { validateOverlay } from "./dsh/launch-overlay.ts";
 import { CREDENTIAL_SHAPES } from "./dsh/redact.ts";
 import type { TreeState } from "./dsh/process.ts";
 import type { DshRunner, RunOutcome, RunRequest } from "./dsh/runner.ts";
+import { PROFILE_PATCHES, loadGeneration } from "./dsh/snapshot.ts";
 import { FOREMAN_STANDING } from "./dsh/working-set.ts";
+import { loadOverlay } from "./dsh/yaml.ts";
 import { createChildLease, type ChildLease, type ChildLeaseHold } from "./foreman-child-lease.ts";
 import {
   createForemanEpisodeService,
@@ -2489,5 +2495,88 @@ describe("carrier readiness after claim", () => {
       expect(recorded).toEqual([]);
       expect(forWake(db, "cell-1").map((row) => row.text)).not.toContain(OUTCOME_CARRIER_UNAVAILABLE_NO_ALARM);
     }
+  });
+});
+
+describe("validated launch composition", () => {
+  it("launches the overlay admission read, not the replacement written while the lease is held", async () => {
+    const db = open(await newDir());
+    const dir = await newDir();
+    const tracked = PROFILE_PATCHES.headless;
+    if (tracked === null) throw new Error("the tracked headless profile is missing");
+    const validated = readFileSync(tracked, "utf8");
+    const overlay = join(dir, "foreman-headless.yml");
+    writeFileSync(overlay, validated);
+
+    const generation = loadGeneration();
+    const contracts = contractsFor(generation);
+    const normative = parseOverlayRows(loadOverlay(validated));
+    const plugin = fileURLToPath(new URL("./dsh/profiles/factory-carrier-plugin.ts", import.meta.url));
+    const composition = () =>
+      validateOverlay(overlay, generation.snapshots.headless, contracts.headless, normative, plugin);
+    expect(composition()).not.toBeNull();
+
+    // The attempt directory is the composition's owner: admission writes the validated bytes there.
+    const readyDir = join(dir, "ready");
+    mkdirSync(readyDir, { recursive: true, mode: 0o700 });
+    const lease = createChildLease();
+    const hold = await acquired(lease);
+    const { runner, calls } = recorder();
+    const episodes = createForemanEpisodeService({
+      db,
+      runner,
+      headlessArgs: ["--profile", "headless", "--patch", overlay, "--json", "-"],
+      now: () => NOW,
+      lease,
+      headlessLaunch: () => composition() ?? undefined,
+      carrierFor: () => ({
+        attempt: (attemptId: string) => ({
+          attemptId,
+          mcpEntry: "/hub/factory-mcp/server.ts",
+          pluginEntry: plugin,
+          mcpClientEntry: "/managed/runtime/node_modules/@deepseek-ai/dsh-mcp-client/lib/index.js",
+          readyDir,
+          expected: {
+            factoryId: FACTORY,
+            attemptId,
+            serverName: "factory",
+            protocolVersion: "2025-11-25",
+            tools: ["escalate_to_human"],
+          },
+        }),
+        unavailable: () => ({
+          outcome: "aborted" as const,
+          reason: "carrier-unavailable" as const,
+          actionTaken: false as const,
+          providerRequested: false as const,
+          alarm: null,
+          message: OUTCOME_CARRIER_UNAVAILABLE_NO_ALARM,
+        }),
+        recordUnavailableAlarm: () => null,
+        health: (attemptId: string) => ({ attemptId, ready: () => true }),
+      }),
+    });
+
+    // The lease is held, so the wake validates the live overlay and then waits for it.
+    const pending = episodes.wake(input());
+    // The native closure is reopened on disk after admission read the composition.
+    writeFileSync(
+      overlay,
+      validated.replace("- id: tool-bash\n  disabled: true", "- id: tool-bash\n  disabled: false"),
+    );
+    expect(composition()).toBeNull();
+
+    hold.release("gone");
+    await expect(pending).resolves.toEqual({ status: "sealed" });
+
+    const args = calls[0]?.request.args ?? [];
+    const index = args.indexOf("--patch");
+    const launched = index < 0 ? undefined : args[index + 1];
+    // The child loads the attempt's own copy of the bytes admission validated, not the live path.
+    expect(launched).toBe(join(readyDir, "overlay.yml"));
+    expect(readFileSync(launched as string, "utf8")).toBe(validated);
+    expect(readFileSync(overlay, "utf8")).toContain("- id: tool-bash\n  disabled: false");
+    // The profile's relative plugin name resolves in that directory.
+    expect(existsSync(join(readyDir, "factory-carrier-plugin.ts"))).toBe(true);
   });
 });
