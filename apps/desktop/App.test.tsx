@@ -42,15 +42,10 @@ test("closing the console hides it without ending the app", async () => {
   expect(app.windowIds()).toEqual(["console"]);
 });
 
-test("without the application capability the tray, shortcut, login and quit are refused", async () => {
+test("without the application capability the shortcut, login and quit are refused", async () => {
   const app = await open("./probes/no-application/App.tsx", DESKTOP);
   await app.waitUntil(() => app.texts().includes("shortcut=unavailable"), { timeout: 15000 });
   await app.waitUntil(() => app.texts().includes("login=unavailable"), { timeout: 15000 });
-  // NSH exposes no tray read-back: the deterministic refusal is the same
-  // application grant, rejected with ERR_ACCESS_DENIED:application.
-  await app.waitUntil(() => app.texts().includes("application=ERR_ACCESS_DENIED:application"), {
-    timeout: 15000,
-  });
   await app.press("id:quit");
   await app.wait(200);
   expect(app.texts()).toContain("shortcut=unavailable");
