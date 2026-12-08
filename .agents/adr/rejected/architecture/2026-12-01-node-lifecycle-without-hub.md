@@ -1,7 +1,8 @@
 # ADR: Factory process lifecycle when the Hub crashes
 
-Status: proposed — the survival rule is kept as a hard constraint, but no reconnect, fencing or standalone path has been built; promotion follows the lease table and the sleep model this record depends on
+Status: rejected — a factory node is a task inside the application's process, so it cannot outlive the Hub and there is nothing to reconnect, fence or re-adopt; the standalone mode this record defines has no Hub-less process left to run in
 Date: 2026-12-01
+Superseded by: proposed/architecture/2026-12-08-single-process-factory-runtime.md
 Depends on: proposed/architecture/2026-12-01-slot-and-port-lease-carrier.md, proposed/architecture/2026-12-01-factory-sleep-semantics.md
 
 ## Problem

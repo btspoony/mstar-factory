@@ -1,6 +1,6 @@
 # ADR: Arbitration carrier for slots and port slices
 
-Status: proposed — the carrier is built and the Hub opens it: one `leases` table in `hub-state.sqlite` for slots and port slices, `epoch` rising inside the grant transaction, refusals carrying `waiting_global_slot` / `waiting_port_slice`; strict round-robin with the per-factory cap, heartbeat expiry, pid/epoch recovery on Hub restart, `port_pool` validation and the `hub.toml` / `factory.toml` separation are not built, so the scheduling rule is decided but not standing
+Status: proposed — the carrier is built and the Hub opens it: one `leases` table in `hub-state.sqlite` for slots and port slices, `epoch` rising inside the grant transaction, refusals carrying `waiting_global_slot` / `waiting_port_slice`; strict round-robin with the per-factory cap, heartbeat expiry, pid/epoch recovery on Hub restart, `port_pool` validation and the `hub.toml` / `factory.toml` separation are not built, so the scheduling rule is decided but not standing; the pid/epoch recovery on Hub restart and the standalone mode it lists as unbuilt rest on the node process model that `rejected/architecture/2026-12-01-node-lifecycle-without-hub.md` decided and `proposed/architecture/2026-12-08-single-process-factory-runtime.md` replaces, so both are dropped rather than built.
 Date: 2026-12-01
 
 ## Problem
@@ -19,7 +19,7 @@ Recovery has one more constraint: the Hub may rebuild its state after a crash on
 
 **Lease record.** `{lease_id, kind: slot | port_slice, factory_id, cell_id, pid, epoch, expires_at, last_heartbeat}`. The holder heartbeats over IPC; `expires_at` is the TTL deadline. Every grant increments a persisted, monotonic epoch counter.
 
-**Recovery and fencing.** On restart the Hub reads the table and keeps a lease whose pid is alive and whose epoch equals the current counter for that lease; every other lease expires at its `expires_at`. A grant made after recovery carries a higher epoch, and a holder acting on a lower one is refused by its own node (`proposed/architecture/2026-12-01-node-lifecycle-without-hub.md`).
+**Recovery and fencing.** On restart the Hub reads the table and keeps a lease whose pid is alive and whose epoch equals the current counter for that lease; every other lease expires at its `expires_at`. A grant made after recovery carries a higher epoch. With one writer in one process there is no second process left to fence, so the refusal is the application's own ownership check (`proposed/architecture/2026-12-08-single-process-factory-runtime.md`).
 
 **Slots.** The unit is one active Task Cell — not a worktree, which is a directory that consumes nothing. Inside a factory, requests are FIFO. Across factories, granting is strict round-robin, capped by each factory's `max_local_concurrent_cells` and by the global cap. A hotline interrupt is queued inside its own factory and does not reorder the global sequence. A denied request parks the work order with reason `waiting_global_slot`.
 
@@ -27,7 +27,7 @@ Recovery has one more constraint: the Hub may rebuild its state after a crash on
 
 **Mounts.** Repository mounts are a registry, not a lease — `proposed/architecture/2026-12-01-repo-mount-exclusivity.md`.
 
-**Standalone.** With no Hub there is no carrier; the node's behaviour is defined in `proposed/architecture/2026-12-01-node-lifecycle-without-hub.md`.
+**Standalone.** With no Hub there is no carrier, and under the single-process runtime there is no Hub-less process to run in, so this mode is not built (`proposed/architecture/2026-12-08-single-process-factory-runtime.md`).
 
 ## Alternatives considered
 
@@ -50,7 +50,7 @@ Recovery has one more constraint: the Hub may rebuild its state after a crash on
 
 ## Risks
 
-- Hub restart downtime pauses all grants; nodes keep running cells and queue new work (`proposed/architecture/2026-12-01-node-lifecycle-without-hub.md`).
+- Application restart pauses all grants; cells running in the user's `hc` core survive it and are re-attached by label (`proposed/architecture/2026-12-08-single-process-factory-runtime.md`).
 - The port probe-to-bind race cannot be eliminated; the post-bind check bounds it to a wrong preview URL that is corrected, not a silent failure.
 - Round-robin plus a per-factory cap can leave a slot idle while the only requester sits at its cap. Accepted: the cap is the user's explicit setting, and `waiting_global_slot` on a factory blocked by its own cap would be a lie.
 - A corrupted `hub-state.sqlite` means a cold Hub with no leases: every node reconnects and re-requests, and stale holders are fenced by the fresh epochs.

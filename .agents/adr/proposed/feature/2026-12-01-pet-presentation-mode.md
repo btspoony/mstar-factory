@@ -1,8 +1,8 @@
 # ADR: The pet is one aggregated dock from Phase 0; standalone edge-docked pets are a later client preference
 
-Status: proposed — awaiting implementation; the Phase 0 single window is built to this skeleton so Phase 1 adds factories without rebuilding the window
+Status: proposed — awaiting implementation; the Phase 0 single window is built to this skeleton so Phase 1 adds factories without rebuilding the window; the single window built to this skeleton is a webview of the shell being replaced, so it is rebuilt rather than extended.
 Date: 2026-12-01
-Depends on: proposed/architecture/2026-12-01-pet-shell-technology.md (every window of the chosen shell is one WebContent process)
+Depends on: proposed/architecture/2026-12-08-nsh-shell-and-runtime-ownership.md (the pet is an overlay window of an application that links no JavaScript VM)
 
 ## Problem
 
@@ -28,10 +28,10 @@ Phase 0's single window is built as the aggregated dock skeleton: one floating, 
 - A single factory renders in the dock; adding a second factory adds a badge without a window-management change.
 - No per-factory file carries a window-mode key; the `factory.toml` schema refuses `pet_window_mode`.
 - Dock RSS is measured in the Phase 0 shell spike and recorded.
-- The dock's factory state comes from the Hub's event bus (`implemented/architecture/2026-12-01-local-gateway-topology.md`), never from screen text or an agent's relay.
+- The dock's factory state comes from the Hub's event bus (`proposed/architecture/2026-12-08-single-process-factory-runtime.md`), never from screen text or an agent's relay.
 - Discipline: the dock is the only pet window. Nothing in the shell enforces that; it is carried by the window-creation code having exactly one pet window constructor.
 
 ## Risks
 
-- **Dock-only loses the "pet in the screen corner" feel.** Mitigation: the dock is itself a floating always-on-top window (`proposed/architecture/2026-12-01-pet-shell-technology.md`), so the entry point survives; only the per-factory placement is deferred.
+- **Dock-only loses the "pet in the screen corner" feel.** Mitigation: the dock is itself a floating always-on-top window (`proposed/architecture/2026-12-08-nsh-shell-and-runtime-ownership.md`), so the entry point survives; only the per-factory placement is deferred.
 - **The badge switcher is built before a second factory exists.** Kept deliberately: the skeleton is one badge in Phase 0 and costs less than rebuilding the window in Phase 1.

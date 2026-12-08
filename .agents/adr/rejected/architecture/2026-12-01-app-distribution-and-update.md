@@ -1,8 +1,9 @@
 # ADR: The application ships its own Node runtime, installs a pinned dsh on demand, uses the user's `hc` core, and updates as one signed bundle
 
-Status: proposed — decided ahead of the first installer; promotion waits on the first onboarding from a clean machine and on the first updater run that restarts the Hub and passes both start assertions
+Status: rejected — Node is installed by the application into its data directory instead of travelling as a signed sidecar, and the whole-bundle updater is Native Shell's; the pinned dsh install, the `hc` policy and the version-lock model this record decided are carried forward by the record that replaces it
 Date: 2026-12-01
-Depends on: `proposed/architecture/2026-12-01-hub-node-runtime-distribution.md` (A-21), `proposed/architecture/2026-12-01-pet-shell-technology.md` (A-26), `implemented/process/2026-12-01-dsh-version-pin-and-composition-assert.md` (A-11), `proposed/architecture/2026-12-01-onboarding-foreman-account-sign-in.md` (A-27), `proposed/architecture/2026-12-01-hc-session-isolation-model.md` (A-8), `proposed/architecture/2026-12-01-factory-sleep-semantics.md` (A-18)
+Superseded by: proposed/architecture/2026-12-08-nsh-shell-and-runtime-ownership.md
+Depends on: `rejected/architecture/2026-12-01-hub-node-runtime-distribution.md` (A-21), `rejected/architecture/2026-12-01-pet-shell-technology.md` (A-26), `implemented/process/2026-12-01-dsh-version-pin-and-composition-assert.md` (A-11), `proposed/architecture/2026-12-01-onboarding-foreman-account-sign-in.md` (A-27), `proposed/architecture/2026-12-01-hc-session-isolation-model.md` (A-8), `proposed/architecture/2026-12-01-factory-sleep-semantics.md` (A-18)
 
 ## Problem
 
@@ -39,7 +40,7 @@ One premise this decision rests on was verified in source: herdr-app connects to
 - **Rely on a dsh the user installed.** No installer work at all. Lost because A-11 pins an exact version and asserts a composition tree against it; a user's dsh is whichever version their package manager resolved, on whichever Node, under a `~/.dsh` the factory does not own. Rejected.
 - **Bundle `hc` as a sidecar and isolate it with `HC_SESSION`.** Full control over the `hc` version and a core the factory owns. Lost because it defeats the purpose of sharing a core with herdr-app: the takeover window would have to switch sessions, and the aggregated "every factory in one view" would be the factory's own work (the same loss `proposed/architecture/2026-12-01-hc-session-isolation-model.md` records for per-factory sessions). It also brings two costs herdr-core's own layout imposes: the socket path has an OS length limit that a long `HC_SESSION` under `~/Library/Application Support/<bundle>/…` can exceed (`crates/herdr-core/src/paths.rs:41-46`), and `hc`'s built-in updater would fight the app's update policy over the same binary. Rejected.
 - **Rely on the user's `hc` but run an isolated instance.** Keeps the user's binary, gives up the shared window. Same loss as above without even owning the version. Rejected.
-- **Electron, so the bundled Node comes for free.** Electron `45.5.0` ships Node `24.22.3` (https://releases.electronjs.org, 2026-11-24), inside dsh's engines window, and would remove the sidecar. Already rejected in `proposed/architecture/2026-12-01-pet-shell-technology.md` for engine size and multi-process memory in a window that is on screen all day; this record takes Tauri's sidecar cost instead.
+- **Electron, so the bundled Node comes for free.** Electron `45.5.0` ships Node `24.22.3` (https://releases.electronjs.org, 2026-11-24), inside dsh's engines window, and would remove the sidecar. Already rejected in `rejected/architecture/2026-12-01-pet-shell-technology.md` for engine size and multi-process memory in a window that is on screen all day; this record takes Tauri's sidecar cost instead.
 
 ## Acceptance criteria
 
@@ -60,5 +61,5 @@ One premise this decision rests on was verified in source: herdr-app connects to
 - **A dsh re-install loses the owner's grant.** Mitigated by preserving `.credentials.yaml` explicitly; asserted by the acceptance criterion above.
 - **Node upgrades and dsh's engines window.** A Node bump outside `^24.22.3 || >=26.13.1` is refused by npm at install time; the bundled Node and the locked dsh move together in the app-version mapping, and CI installs the lock with the bundled Node before shipping.
 - **macOS signing and notarization.** A bundled Node sidecar must be signed with the same identity as the app or Gatekeeper rejects the first launch; the sidecar is signed in CI with the release identity.
-- **launchd plist installation and upgrade.** The plist names the bundled Node by absolute path (`proposed/architecture/2026-12-01-hub-node-runtime-distribution.md`); the updater installs or rewrites it on every update and reloads the job.
+- **launchd plist installation and upgrade.** The plist names the bundled Node by absolute path (`rejected/architecture/2026-12-01-hub-node-runtime-distribution.md`); the updater installs or rewrites it on every update and reloads the job.
 - **Whole-bundle update size.** Every update re-downloads the Node runtime even when only the Hub's JavaScript changed. Borne as the price of one reproducible runtime; a differential updater is out of scope.

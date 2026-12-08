@@ -1,8 +1,8 @@
 # ADR: Factory access to Mindcore: pure TypeScript binding with TS-side orchestration
 
-Status: proposed — the four binding API gaps and the addon's publication this decision relies on are filed as one change request against Mindcore and are not implemented; until they land, Phase 1 is cut to the binding's current surface
+Status: proposed — the four binding API gaps and the addon's publication this decision relies on are filed as one change request against Mindcore and are not implemented; until they land, Phase 1 is cut to the binding's current surface; the Node runtime it assumes is no longer the Hub's: under `proposed/architecture/2026-12-08-nsh-shell-and-runtime-ownership.md` Node exists for dsh, so this record must now say where its TypeScript binding runs.
 Date: 2026-12-01
-Depends on: proposed/architecture/2026-12-01-hub-node-runtime-distribution.md (Node 24 is the runtime; the binding is best-effort on Bun)
+Depends on: proposed/architecture/2026-12-08-nsh-shell-and-runtime-ownership.md (Node is installed by the application for dsh; where this TypeScript binding runs is this record's open question)
 Change request: https://github.com/42ch-dev/mindcore/issues/87
 
 ## Problem

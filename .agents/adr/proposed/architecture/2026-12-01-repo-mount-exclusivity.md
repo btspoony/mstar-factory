@@ -1,6 +1,6 @@
 # ADR: Repo mount exclusivity
 
-Status: proposed — the shared mount is built and replaces the PRD's exclusive lock: one `mounts` row per factory and repository with no exclusivity column, a second factory landing on the same repository without waiting, and a locked worktree per cell on a derived `factory/<factory_id>/<cell-id>` branch under `../<repo>.worktrees/factory/`; not built are the declared-path conflict warning (nothing compares two factories' `declared_paths`), the standalone `unmanaged` log, and an evidenced `mstar worktree cleanup` report on the factory subtree, and the namespace is enforced by deriving the branch rather than by the refusal this record describes; the harness-side coordinator rule this record leans on is tracked with mstar-harness
+Status: proposed — the shared mount is built and replaces the PRD's exclusive lock: one `mounts` row per factory and repository with no exclusivity column, a second factory landing on the same repository without waiting, and a locked worktree per cell on a derived `factory/<factory_id>/<cell-id>` branch under `../<repo>.worktrees/factory/`; not built are the declared-path conflict warning (nothing compares two factories' `declared_paths`), the standalone `unmanaged` log, and an evidenced `mstar worktree cleanup` report on the factory subtree, and the namespace is enforced by deriving the branch rather than by the refusal this record describes; the harness-side coordinator rule this record leans on is tracked with mstar-harness; the standalone `unmanaged` log it lists as unbuilt has no Hub-less process to run in under `proposed/architecture/2026-12-08-single-process-factory-runtime.md`, so it is dropped rather than built.
 Date: 2026-12-01
 Depends on: proposed/architecture/2026-12-01-factory-and-harness-lifecycle-authority.md
 
@@ -26,7 +26,7 @@ Finally, nothing in git refuses a branch named outside a namespace; enforcement 
 
 **Harness root unchanged.** The harness root stays `<git main worktree root>/.mstar`. Each cell's session chooses `lead` or `direct` and registers itself; the factory neither reads nor writes `.mstar/store.db` (`proposed/architecture/2026-12-01-factory-and-harness-lifecycle-authority.md`). The mount registry does not elect a harness coordinator.
 
-**Standalone.** With no Hub there is no registry; the node treats the repository as its own and logs `unmanaged`, while namespace and lock still apply (`proposed/architecture/2026-12-01-node-lifecycle-without-hub.md`).
+**Standalone.** With no Hub there is no registry; under the single-process runtime there is no Hub-less process, so the `unmanaged` log is not built and namespace and lock are the whole rule (`proposed/architecture/2026-12-08-single-process-factory-runtime.md`).
 
 ## Alternatives considered
 

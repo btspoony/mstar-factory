@@ -12,14 +12,14 @@ Without a decision, the Phase 1 exit criterion "two factories in parallel" has n
 
 ## Proposal
 
-- All factories share one default `hc` core — the user's own core, the one their herdr-app window is attached to. There is no per-factory `HC_SESSION`, and the application sets no `HC_SESSION` or `HC_SOCKET` at all, so a factory terminal and a herdr-app pane are terminals of the same core (`proposed/architecture/2026-12-01-app-distribution-and-update.md`).
+- All factories share one default `hc` core — the user's own core, the one their herdr-app window is attached to. There is no per-factory `HC_SESSION`, and the application sets no `HC_SESSION` or `HC_SOCKET` at all, so a factory terminal and a herdr-app pane are terminals of the same core (`proposed/architecture/2026-12-08-nsh-shell-and-runtime-ownership.md`).
 - Every factory-created terminal carries the full label set at creation time inside the `terminal.run` call, so there is no create-then-label window in which an unlabelled terminal exists. One of the keys is `factory_id`.
 - Factory-owned label keys never use the `herdr.` prefix. `herdr.space` is written only by the takeover path described in `proposed/process/2026-12-01-human-takeover-as-factory-state.md`.
 - Reconciliation is a double check: `terminal.list{labels:{factory_id}}` intersected with the addresses recorded in the factory's intent log. A terminal is the factory's only if both agree.
 - The symmetric difference is reported, never acted on: a terminal that carries the label but is absent from the intent log, or that is in the intent log but no longer carries the label, raises `ESCALATE_ALARM`. The factory does not kill it.
 - Opening a cell records the parent/child relationship explicitly (which pane spawned which terminals) so that a cascade from `terminal.kill` is bounded to the factory's own subtree.
 - A sleeping factory (per `proposed/architecture/2026-12-01-factory-sleep-semantics.md`) has no running terminals to reconcile; its reconciliation set is empty and that is the expected state, not an alarm.
-- `hc` is the user's install, not bundled. Onboarding checks that `hc` is present and at least the minimum version (`0.1.22`, the release whose schema carries every method and `labels` parameter this record names) and guides the owner to the official installer when it is not; the Hub repeats the version check at every start and creates no terminal until it passes (`proposed/architecture/2026-12-01-app-distribution-and-update.md`).
+- `hc` is the user's install, not bundled. Onboarding checks that `hc` is present and at least the minimum version (`0.1.22`, the release whose schema carries every method and `labels` parameter this record names) and guides the owner to the official installer when it is not; the Hub repeats the version check at every start and creates no terminal until it passes (`proposed/architecture/2026-12-08-nsh-shell-and-runtime-ownership.md`).
 
 ## Alternatives considered
 
