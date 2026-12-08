@@ -13,13 +13,13 @@ The product has to be light, in use and in development, and the current shape is
 
 **The pet window is a webview.** One window is one WebContent process, measured on the development machine at a 93.3 MiB mean (n = 9), for a window that stays on screen all day. Transparency on macOS needed `macOSPrivateApi`, a private API a future release may break, and a non-activating panel needed a hand-written `ns_window()` bridge because it is not a first-class API. Click-through is whole-window only, so an expanded pet would need a second window. The pet itself is still unbuilt, so its first acceptance item is a spike.
 
-**Development carries four toolchains.** A contributor builds TypeScript for the Hub and the nodes, a Vite front-end, a Tauri Rust shell and a Node runtime to run any of it.
+**Development carries four toolchains.** A contributor builds TypeScript for the Hub and the nodes, a Vite front-end, a Tauri Rust shell and a Node runtime to run any of it. One application with one build command and one language pair replaces the four.
 
 dsh needs Node and that is not negotiable: it declares `engines.node` `^24.22.3 || >=26.13.1`, its `bin` is `lib/bin.js` behind a `#!/usr/bin/env node` shebang, and it runs only with its whole dependency tree — 96 top-level packages on the pinned checkout, including native modules such as `node-pty`, `sharp`, `koffi` and `sherpa-onnx`, measured at ≥ 1.4 GB. So Node cannot be removed. The question is only who owns it, and whether it travels inside the application.
 
 ## Proposal
 
-**The shell is a Native Shell application written in Rust.** The pet and the console are windows of one application, and a Rust application links no JavaScript VM.
+**The shell is a Native Shell application: TypeScript for the interface and the domain, Rust where the platform is needed.** The pet and the console are windows of one application. The interface and the factory's domain logic are written in the shell's own TypeScript; what needs the platform — the state store, the supervision of dsh children, git and worktree operations, `hc` calls, Mindcore — lives in Rust module crates of the application. The application carries the shell's small script runtime and no system webview, so there is no WebContent process per window, which is where the weight was.
 
 - The pet is an `overlay` window: transparent, pointer pass-through, never focused, above the Dock, on every workspace. Transparency is a documented public option rather than a private API, and the overlay kind is a first-class window kind rather than a hand-written style-mask bridge.
 - Click-through is per-view: `pointerEvents: "box-none"` lets the pet's own views take clicks while its empty area passes them through, so an expanded state needs no second window.
@@ -68,4 +68,5 @@ dsh needs Node and that is not negotiable: it declares `engines.node` `^24.22.3 
 - **Linux and Wayland are unverified.** The global shortcut is routed through the desktop portal, where the keystroke is a preference the user may have to confirm or rebind, and always-on-top on Wayland is a compositor decision.
 - **A Node in the user's data directory sits outside the application's signature envelope.** Borne by the application downloading and verifying it itself rather than asking the user to fetch it, and by the checksum refusal above.
 - **The front-end moves from the DOM to the shell's own component model.** The design-parity harness is built on DOM fixtures and must be re-established; its contract survives, its mechanism does not.
+- **The application's script runtime is not Node.** The domain code reaches for `node:sqlite`, `child_process`, `process`, `fs` and `Buffer`, none of which exist there. An import the bundler cannot resolve fails the build naming the file that imports it, so a missed call site surfaces at build time rather than at run time — but every one of them is a Rust module to write.
 - **Onboarding needs the network** for the Node download, the dsh install and the sign-in. The dsh install already had an offline source; the Node download needs the same one, and the acceptance criteria should not assume a machine that is offline at first run.

@@ -37,5 +37,5 @@ Scheduling follows demand: no implementation until a named consumer exists — a
 ## Risks
 
 - **Copies go stale.** A consumer may act on a revision the source has superseded. Mitigation: the factory console surfaces the adoption anchor's source revision and age.
-- **No substrate yet.** `knowledge.adopt` is served only by a configured surface and is not in the TypeScript binding; the Mindcore stages it depends on are proposed (`2026-11-27-full-lifecycle-delivery-and-evaluation.md`, S4 and S5). When the consumer is named, exposing adoption to a Node host becomes a Mindcore dependency filed at that time — it is not one of the four gaps of `proposed/architecture/2026-12-01-factory-mindcore-delivery-form.md`.
+- **No substrate yet.** `knowledge.adopt` is served only by a configured surface and is not in the TypeScript binding; the Mindcore stages it depends on are proposed (`2026-11-27-full-lifecycle-delivery-and-evaluation.md`, S4 and S5). When the consumer is named, exposing adoption to a Node host becomes a Mindcore dependency filed at that time — it is not one of the four gaps of `rejected/architecture/2026-12-01-factory-mindcore-delivery-form.md`.
 - **Scheduling on demand means the feature may never ship.** Accepted: an endpoint and an adoption path with nobody to verify against cannot be accepted anyway.

@@ -1,8 +1,8 @@
 # ADR: Debugging experience reaches Knowledge documents only through the public write entry, after the owner confirms
 
-Status: proposed — awaiting Mindcore binding changes; the document write entry is proposed in Mindcore and unreleased through the TypeScript binding, so the factory's write path is fixed now and built when gap 4 lands
+Status: proposed — awaiting Mindcore binding changes; the document write entry is proposed in Mindcore and unreleased through the TypeScript binding, so the factory's write path is fixed now and built when gap 4 lands; the writer it defers to is decided by `proposed/architecture/2026-12-08-mindcore-delivery-as-an-nshm.md`, whose Rust facade reaches the Knowledge write path the TypeScript binding does not.
 Date: 2026-12-01
-Depends on: proposed/architecture/2026-12-01-factory-mindcore-delivery-form.md (who performs the write), proposed/architecture/2026-12-01-factory-as-mindcore-tenant.md (where the document lives)
+Depends on: rejected/architecture/2026-12-01-factory-mindcore-delivery-form.md (who performs the write), proposed/architecture/2026-12-01-factory-as-mindcore-tenant.md (where the document lives)
 
 ## Problem
 
@@ -18,7 +18,7 @@ After the owner confirms, the factory submits a canonical-grammar document throu
 
 `order_id` goes into `tags`, lower-cased (`wo-20261130-001`); the original `WO-…` text goes in the document body. A single-document write is atomic; multi-document writes are sequenced, not all-or-none (Mindcore ADR `2026-11-27-per-document-versioning.md`).
 
-**The write capability is a Mindcore dependency.** Today the only write the TypeScript binding offers is `knowledgePut`, which reaches the SQLite row writer with "no format validation" (`2026-11-27-machine-owned-knowledge-writes.md:12`, `crates/mindcore-runtime/src/mind.rs:348`, `crates/mindcore-sqlite/src/knowledge.rs:1703`), not the controlled document gate that Mindcore has proposed (`machine-owned-knowledge-writes.md:20-28`; stage S4 of `2026-11-27-full-lifecycle-delivery-and-evaluation.md`), and `port.knowledge.*` is unreleased through the binding (`native-binding.md:19-21`). Until Mindcore lands the document write entry and exposes it to a Node host (gap 4 of `proposed/architecture/2026-12-01-factory-mindcore-delivery-form.md`), nothing is written to `knowledge.git`: `bounded_observation` records stay in SQLite as memory records through `capture` and `review`.
+**The write capability is a Mindcore dependency.** Today the only write the TypeScript binding offers is `knowledgePut`, which reaches the SQLite row writer with "no format validation" (`2026-11-27-machine-owned-knowledge-writes.md:12`, `crates/mindcore-runtime/src/mind.rs:348`, `crates/mindcore-sqlite/src/knowledge.rs:1703`), not the controlled document gate that Mindcore has proposed (`machine-owned-knowledge-writes.md:20-28`; stage S4 of `2026-11-27-full-lifecycle-delivery-and-evaluation.md`), and `port.knowledge.*` is unreleased through the binding (`native-binding.md:19-21`). Until Mindcore lands the document write entry and exposes it to a Node host (gap 4 of `rejected/architecture/2026-12-01-factory-mindcore-delivery-form.md`), nothing is written to `knowledge.git`: `bounded_observation` records stay in SQLite as memory records through `capture` and `review`.
 
 ## Alternatives considered
 
