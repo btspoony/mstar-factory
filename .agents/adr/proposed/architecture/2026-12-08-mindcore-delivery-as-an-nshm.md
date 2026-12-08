@@ -1,6 +1,6 @@
 # ADR: Factory access to Mindcore: Mindcore delivers an nshm, and the factory consumes no other form
 
-Status: proposed — the delivery form is decided and specified below; the factory carries no Mindcore integration, and nothing in this record is built
+Status: proposed — the delivery form is decided and specified below; the factory carries exactly one Mindcore adapter module, and nothing in this record is built
 Date: 2026-12-08
 Depends on: `proposed/architecture/2026-12-08-nsh-shell-and-runtime-ownership.md`, `proposed/architecture/2026-12-08-single-process-factory-runtime.md`
 Supersedes: `rejected/architecture/2026-12-01-factory-mindcore-delivery-form.md`
@@ -84,7 +84,7 @@ So the question is not which binding to publish. It is what shape Mindcore takes
 
 ## Risks
 
-- **It asks Mindcore for a contract, not a package.** The nshm's shape — one registration entry, a versioned export surface, async cancellable providers, idempotency, migration, confinement — is a real ask on their side. This record states it; the change request carries it.
+- **It asks Mindcore for a package whose shape is the contract.** The nshm's shape — one registration entry, a versioned export surface, async cancellable providers, idempotency, migration, confinement — is a real ask on their side. This record states it; the change request carries it.
 - **Provider injection is a Rust-side seam.** Anything that needs a `Reasoner` is called from the application's Rust code and its result crosses into the interface; a design that expects the interface to reason through Mindcore does not work.
 - **A provider that crosses a process boundary makes `deliberate` slow and failure-prone.** The deadline and cancellation in the contract are what keep a hung model from stalling a resident application.
 - **An in-process library shares the application's blast radius and its permissions.** Confinement to the store root and the no-network, no-credential boundary are the mitigations, and they are assertions the factory makes about a crate it links.

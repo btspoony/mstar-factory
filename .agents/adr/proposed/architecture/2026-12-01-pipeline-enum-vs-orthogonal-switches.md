@@ -2,7 +2,7 @@
 
 Status: proposed — the charter type is built: a three-value `pipeline` enum, the orthogonal switches (`require_prototype` and the inert `mindcore_review` default to `false`, while `verify_profile` is required as `"fast" | "full"`), the `spec-refactor` preset that parsing refuses as a `pipeline` value, the inert `mindcore_review` field and a deterministic validator that refuses quick-fix with a required prototype; not built are the charter builder that expands the `spec-refactor` name, any schema-version field, and the validator's place on the landing path — a landed cell's charter file is still the text the caller supplied, so no exit code decides acceptance yet; the premise that the TypeScript binding has no path to its review input is reversed by `proposed/architecture/2026-12-08-mindcore-delivery-as-an-nshm.md`, so the field's landing no longer waits on that binding.
 Date: 2026-12-01
-Depends on: rejected/architecture/2026-12-01-factory-mindcore-delivery-form.md (what `mindcore_review` can read, and when)
+Depends on: proposed/architecture/2026-12-08-mindcore-delivery-as-an-nshm.md (what `mindcore_review` can read, and when)
 
 ## Problem
 
@@ -16,7 +16,7 @@ Every new combination therefore means a new enum value with a hard-coded flow, o
 
 `spec-refactor` is folded, not removed: it is not an enum member but the preset `standard-feature` + `require_prototype: true` + `verify_profile: "full"`. The charter builder expands the preset; the schema never sees `spec-refactor` as a `pipeline` value.
 
-The charter schema allows a `mindcore_review` field. It is inert: optional, validated, defaulted to `false`, and read by no code path until the Mindcore dependency in `rejected/architecture/2026-12-01-factory-mindcore-delivery-form.md` lands. The field exists now so that landing does not force a second schema-version bump.
+The charter schema allows a `mindcore_review` field. It is inert: optional, validated, defaulted to `false`, and read by no code path until the Mindcore read layer in `proposed/architecture/2026-12-08-mindcore-delivery-as-an-nshm.md` lands. The field exists now so that landing does not force a second schema-version bump.
 
 ## Alternatives considered
 
@@ -34,5 +34,5 @@ The charter schema allows a `mindcore_review` field. It is inert: optional, vali
 
 ## Risks
 
-- **`mindcore_review` depends on a Mindcore read layer that is proposed and not in the TypeScript binding.** The field must stay inert until then; the no-reader scan in the acceptance criteria is what stops an early wiring.
+- **`mindcore_review` depends on a Mindcore read layer that is proposed and not yet delivered.** The field must stay inert until the nshm's read surface lands; the no-reader scan in the acceptance criteria is what stops an early wiring.
 - **The schema bump breaks any existing charter.** None exists before Phase 0 ships, so the break is free now and would not be later — which is why the inert field is added in the same bump.

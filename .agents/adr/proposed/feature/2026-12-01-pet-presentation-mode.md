@@ -20,7 +20,7 @@ Phase 0's single window is the aggregated dock skeleton: one floating, always-on
 
 ## Alternatives considered
 
-- **Ship both modes in Phase 1 as the PRD states.** Roughly doubles window management, click routing and state sync, and memory grows with the factory count. Lost because no user has asked for standalone pets and the dock covers the single-factory case identically.
+- **Ship both modes in Phase 1 as the PRD states.** Roughly doubles window management, click routing and state sync, and N pets are N always-on-top windows the user must place, dismiss and keep clear of their work. Lost because no user has asked for standalone pets and the dock covers the single-factory case identically.
 - **Phase 0 standalone floating window, dock in Phase 1.** Under one factory the two look the same on screen; the difference is the skeleton. A floating-pet window built first has the badge switcher bolted on in Phase 1 — the rebuild this record avoids. Lost on that cost alone.
 
 ## Acceptance criteria

@@ -18,12 +18,12 @@ Mode B and the factory SPOKE endpoint are deferred until `mstar-orchestrator` ha
 
 `remote_connect_url` leaves the `factory.toml` schema now; a factory config that carries the key is refused at validation. The PRD's §3 table header, "the external interface is 100% consistent with the SPOKE contract", is rewritten to "shared authorization rule and storage kernel; API surface differs by delivery form" — Mindcore states that what the three forms share is one admission rule and one kernel, not one API (`three-delivery-forms.md:22`; `README.md:45-47`).
 
-**If the endpoint returns, its shape is fixed now.** The address is a libp2p multiaddr or `unix://<socket_path>`, never `ws://` or `http://`. Its host is a Mindcore serving host, never factory TypeScript: the `mindcore-daemon` binary for `unix://`, or a host that assembles `connect_responder` for a libp2p multiaddr (`docs/serving.md:163-171`). Which of the two is dictated by the named consumer's SPOKE client transport, not chosen by the factory. The daemon's missing providers are not a blocker for the factory on that path: the factory needs the endpoint to be read by a peer, not to deliberate.
+**If the endpoint returns, its shape is fixed now.** The address is a libp2p multiaddr or `unix://<socket_path>`, never `ws://` or `http://`. Its host is Rust and never a JavaScript host: the `mindcore-daemon` binary for `unix://`, a host that assembles `connect_responder` for a libp2p multiaddr (`docs/serving.md:163-171`), or the application's own crate when the consumer's client needs a surface neither provides. Which one is dictated by the named consumer's SPOKE client transport, not chosen by the factory in advance. The daemon's missing providers are not a blocker for the factory on that path: the factory needs the endpoint to be read by a peer, not to deliberate.
 
 ## Alternatives considered
 
 - **Build a libp2p `ConnectResponder` now.** Interoperates with `@42ch/spoke-connect` and the orchestrator, one endpoint for Phase 2 items 2 and 3. Lost because there is no consumer to verify against, because wire compatibility between the npm client and the pinned `spoke-connect 0.19.1` crate is unverified, and because it would build an endpoint before the consumer that would call it exists.
-- **A Rust dialer to the daemon over `UnixSocketTransport`.** Reuses the daemon; but the dialer is factory Rust, which the delivery-form record excludes, and `deliberate` is dead on this path.
+- **A Rust dialer to the daemon over `UnixSocketTransport`.** Reuses the daemon, and factory Rust is no longer excluded. Lost because `unix://` is already served by `mindcore-daemon` — a dialer would be a second path to the same surface — and because the transport belongs to the named consumer, not to the factory.
 - **Keep `ws://` and stand up an HTTP/WebSocket bridge in the factory.** Rejected: Mindcore rejects an HTTP API as a second operation surface with its own request types and admission (`three-delivery-forms.md:43`); a bridge is exactly that surface, moved into the factory.
 - **Drop mode B permanently.** Viable, and simpler. Not chosen because `mstar-orchestrator` is a named sister product whose need to bring factory Minds under its management is real but unscheduled; deferral keeps the option at the cost of one config key removed now.
 
@@ -32,11 +32,11 @@ Mode B and the factory SPOKE endpoint are deferred until `mstar-orchestrator` ha
 - The `factory.toml` schema has no `remote_connect_url`; a config carrying it is refused at validation, not ignored.
 - The PRD §3 table header reads "shared authorization rule and storage kernel; API surface differs by delivery form".
 - No factory code path opens a SPOKE Connect listener or dials a `mindcore-daemon` socket before the named-consumer trigger is met; a static check for `connect_responder`, `UnixSocketTransport` and `spoke-connect` in factory code finds nothing.
-- If and when the endpoint is built: its address is a libp2p multiaddr or `unix://<path>`; a value with scheme `ws://` or `http://` is refused at validation; the host is a Mindcore serving host, not factory code.
+- If and when the endpoint is built: its address is a libp2p multiaddr or `unix://<path>`; a value with scheme `ws://` or `http://` is refused at validation; the host is Rust and not a JavaScript host.
 - Discipline: "deferred" is not enforced by any dependency; it is carried by the schema refusal and the static check above.
 
 ## Risks
 
 - **Phase 2 exit criterion 3 stays unmet on paper.** The PRD §8 must be rewritten to say "deferred until a named consumer", not merely left in place.
-- **The returning host is a new cost.** The endpoint's host is Rust and the factory is Rust, so the host can be the application's own crate rather than a Mindcore dependency — which makes it factory code to write and to keep current with Mindcore's serving surface.
+- **The returning host is a new cost.** The host is Rust either way, so choosing the application's own crate over a Mindcore serving host is a cost decision, not an exclusion: it is factory code to write and to keep current with Mindcore's serving surface.
 - **Choosing the transport early risks wire incompatibility** between `@42ch/spoke-connect` and the pinned crate; deferral moves that verification to when a consumer can run it.
