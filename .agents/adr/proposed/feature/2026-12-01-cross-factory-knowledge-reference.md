@@ -10,7 +10,7 @@ In Mindcore, shared Knowledge is tenant-scoped and "no cross-tenant read will be
 
 The PRD's Phase 2 exit criterion 2 promises "controlled cross-factory read-only knowledge reference (SPOKE Read-Only Grant)" with no mechanism, stating a property as if the dependency provided it; the dependency provides neither an implicit cross-tenant read nor a composite read-only grant. Without a decision the feature is built as an implicit cross-tenant read — the exact thing Mindcore forbids — or dropped silently.
 
-One substrate fact narrows the options: `knowledge.adopt` is served only where a host configures an adoption source (`docs/serving.md:105`, capability `spoke-knowledge-adoption`), it needs one live grant in the adopting Mind's space covering both `knowledge_write` and `knowledge_read` (`docs/migrating-from-tools-adopt.md:39-41`), and it is unreleased through the TypeScript binding (`native-binding.md:19-21`).
+One substrate fact narrows the options: `knowledge.adopt` is served only where a host configures an adoption source (`docs/serving.md:105`, capability `spoke-knowledge-adoption`), it needs one live grant in the adopting Mind's space covering both `knowledge_write` and `knowledge_read` (`docs/migrating-from-tools-adopt.md:39-41`), and the nshm contract's construction surface takes only `storePath`, `callerId` and `journalDir`, so it configures no adoption source (`proposed/architecture/2026-12-08-mindcore-delivery-as-an-nshm.md`).
 
 ## Proposal
 
