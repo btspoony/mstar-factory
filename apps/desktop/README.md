@@ -37,11 +37,13 @@ Run from this directory; install the latest stable NSH first
 | `nsh package --target macos` | builds `.nsh/out/Morning Star Factory.app`; CI inspects it before uploading |
 
 The local package is the acceptance artifact: `Contents/Info.plist` must keep
-`LSMinimumSystemVersion` 14.0 and `LSUIElement`, the packaged `capabilities.json` must
-declare only the application and normal/overlay window grants, and the bundle must hold
-one Mach-O — the app itself, with no Node, dsh or `hc` binary. The `package` job in
-`.github/workflows/ci.yml` runs those checks; `docs/research/native-shell-host.md` records
-the measured host, tray, residency and package evidence.
+`LSMinimumSystemVersion` 14.0, `LSUIElement` and bundle id `com.mstar-factory.desktop`; the
+bundle must hold exactly one Mach-O; and the packaged `capabilities.json` must keep the
+`application` grant with normal/overlay windows while the filesystem, process and network
+grants stay empty. The `package` job in `.github/workflows/ci.yml` asserts exactly those
+things. The Node/dsh/`hc` name and content scan is local evidence in
+`docs/research/native-shell-host.md`, not a CI step; that document also records the measured
+host, tray, residency and quit evidence.
 
 The readiness hull is the current console. The remaining runtime services, updater, pet,
 sign-in and Node/dsh/hc installation are owned by their listed issues; this host does not

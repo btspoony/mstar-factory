@@ -13,6 +13,10 @@ The console stills and the tray recording were taken from the package of this he
 `✓ packaged .nsh/out/Morning Star Factory.app (106ms)`). The source under `apps/desktop`
 is identical in both builds.
 
+Verification round fix 1 narrows two claims: the recording does not show the hide→reopen
+transition or the `打开控制台` selection, and the per-capture metadata in §2.0 was not
+recorded.
+
 ## 1. Host under test
 
 | Field | Value |
@@ -25,23 +29,35 @@ is identical in both builds.
 
 ## 2. Visual scenarios
 
-All captures are window-scoped: the console window at 2× (1440×1184 px) or the status-item
-menu. No desktop, wallpaper, other windows, credentials or personal data are in frame.
+All captures are window-scoped: 1440×1184 px images of the 720×560 console window at 2×,
+which includes the title bar/chrome (AX bounds 720×592), or the 194×138 status-item menu.
+No desktop, wallpaper, other windows, credentials or personal data are in frame.
 
 | # | Scenario | Artifact | URL | Outcome |
 | --- | --- | --- | --- | --- |
 | 1 | Readiness console, light | `t7-console-light.png` | https://github.com/user-attachments/assets/4875bfe3-947e-4699-9723-faf2f9e5d643 | PASS |
 | 2 | Readiness console, dark | `t7-console-dark.png` | https://github.com/user-attachments/assets/1c5cdf19-4c24-409f-b31b-b8868aa7562a | PASS |
-| 3 | Console reopened after hide | `t7-console-reopened.png` | https://github.com/user-attachments/assets/5be44232-4f7d-4c1b-b111-31327041936c | PASS |
+| 3 | Console after-state | `t7-console-reopened.png` | https://github.com/user-attachments/assets/5be44232-4f7d-4c1b-b111-31327041936c | NOT PROVEN (after-state still only) |
 | 4 | Tray menu: Open Console / Quit | `t7-tray-menu.png` | https://github.com/user-attachments/assets/1e5be331-4742-4bb6-9727-bf58b3a00e79 | PASS |
-| 5 | Tray open flow (5.8 s) | `t7-tray-open.mov` | https://github.com/user-attachments/assets/0e738964-58fa-44ef-9ba2-e75d45dab653 | PASS |
+| 5 | Tray menu over console (5.8 s) | `t7-tray-open.mov` | https://github.com/user-attachments/assets/0e738964-58fa-44ef-9ba2-e75d45dab653 | NOT PROVEN (menu shown; open selection not shown) |
+
+### 2.0 Capture provenance and gaps
+
+| Field | Recorded | Not recorded |
+| --- | --- | --- |
+| Artifact times | local mtimes 2026-12-09 00:39–00:47 | per-capture timestamps inside the run |
+| Tools | `computer.win.screenshot()` for the console stills and tray menu; macOS `screencapture` 26.6.2 for the video | the exact computer-use host build and `screencapture` binary version |
+| Warm-up | — | the known-color warm-up assertion required before each capture session; Screen Recording/TCC reachability is therefore unverified and the stills are treated as visual evidence only |
+| Commands | §1 launch | per-capture command lines, theme-switch steps and window coordinates; light/dark is identified from the rendered pixels |
+| Viewport | 1440×1184 px including chrome (720×560 content at 2×); tray menu 194×138 px | — |
+| Session identity | background host pid 79495 in `evidence/t7-host-run.pid` for the recorded run (process gone) | the pid that served each individual screenshot |
 
 ### 2.1 Console readiness, light
 
 - **Build / ref:** §1 (`fc9f8ad`, packaged host).
 - **Command:** launch from §1; system appearance light.
 - **Tool:** `computer.win.screenshot()` (window-scoped).
-- **Viewport / theme:** 720×560 logical, 2×, light.
+- **Viewport / theme:** 720×560 content at 2×; the 1440×1184 image includes the title bar/chrome; light.
 - **Expected:** `Host ready` / `主机:NSH 已就绪`, `快捷键 mod+alt+m`, registered shortcut, `开机启动:已关闭`, and every unmigrated runtime slice with its issue and a `Not migrated` marker.
 - **Actual:** all of that is rendered; the list is `node-runtime I-000294`, `updater I-000295`, `pet I-000296`, `in-process-bus I-000297`, `terminal-adapter I-000298`, `panic-isolation I-000299`, `mindcore I-000300`, `sign-in I-000301`.
 - **Outcome:** PASS; artifact 1.
@@ -52,12 +68,12 @@ menu. No desktop, wallpaper, other windows, credentials or personal data are in 
 - **Expected / actual:** the same readiness content in the dark theme from `DESIGN.dark.md`; both `隐藏控制台` and `退出` remain visible.
 - **Outcome:** PASS; artifact 2.
 
-### 2.3 Console reopened after hide
+### 2.3 Console after-state
 
-- **Command:** packaged host; console hidden with `隐藏控制台` (the window close button hides it too, `onClosePress`), then reopened from the tray's `打开控制台`.
-- **Expected:** the console reappears with the same readiness state and the process never restarted.
-- **Actual:** identical content to 2.2; the same host process served the reopened window.
-- **Outcome:** PASS; artifact 3.
+- **Command / tool:** not recorded per capture; the still is an after-state image of the console (window-scoped `computer.win.screenshot()`).
+- **Expected:** after `隐藏控制台` the console reappears from the tray's `打开控制台` with the same readiness state and the process never restarted.
+- **Actual:** the still shows the same readiness content as 2.2. It does not show the hide or the reopen action, and a second launch would look identical, so the transition is unproven.
+- **Outcome:** NOT PROVEN — evidence only; artifact 3.
 
 ### 2.4 Tray menu
 
@@ -66,12 +82,12 @@ menu. No desktop, wallpaper, other windows, credentials or personal data are in 
 - **Actual:** exactly those two items and the separator.
 - **Outcome:** PASS; artifact 4.
 
-### 2.5 Tray open flow
+### 2.5 Tray menu over the console
 
-- **Tool:** macOS `screencapture` (window region), 1440×1184, 188 frames, 5.8 s.
-- **Expected:** the status-item menu opens over the console and the console is brought forward.
-- **Actual:** the recording shows the console, the tray menu opened over it at ~4 s and the console focused.
-- **Outcome:** PASS; artifact 5.
+- **Tool:** macOS `screencapture` (window region; binary version unrecorded), 1440×1184 including chrome, 188 frames, 5.8 s.
+- **Expected:** the status-item menu opens over the console and selecting `打开控制台` brings the console forward.
+- **Actual:** frames 0–3 s show the console; the tray menu (`打开控制台`, `退出`) is visible over it at ~4 s. The clip ends at 5.8 s without showing the selection, a hidden→visible transition, or the console focused afterwards.
+- **Outcome:** NOT PROVEN for the open flow; the clip proves only that the tray menu renders. Evidence only; artifact 5.
 
 ## 3. Packaged identity
 
@@ -114,7 +130,7 @@ Packaged `Contents/Resources/nsh/capabilities.json`:
 | Launch | `open -n ".nsh/out/Morning Star Factory.app"`; `pgrep -fl MorningStarFactory` | pid 27321 at 2026-12-08T16:54:43Z |
 | Last window closed | window close button via accessibility (`button "close"`); `computer.windows()` for the pid | no host window remained from 2026-12-08T16:54:55Z |
 | Ten-minute windowless survival | `ps -p 27321 -o pid=,etime=,state=,comm=` at 2026-12-08T17:05:42Z | `27321 11:01 S MorningStarFact` — 10 min 47 s with no window, still running |
-| Tray Quit | status-item menu opened through System Events (items `打开控制台`, separator, `退出`); `退出` selected at 2026-12-08T17:05:52Z | process gone within 1 s: `ps -p 27321` empty and `pgrep -fl MorningStarFactory` exit 1 at 2026-12-08T17:05:56Z |
+| Tray Quit | status-item menu opened through System Events (items `打开控制台`, separator, `退出`); `退出` selected at 2026-12-08T17:05:52Z | process gone at the 17:05:56Z check — ≤4 s after the selection: `ps -p 27321` empty and `pgrep -fl MorningStarFactory` exit 1 |
 
 ## 5. Start at login
 
