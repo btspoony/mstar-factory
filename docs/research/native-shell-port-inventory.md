@@ -4,7 +4,7 @@
 - **Base:** `7220183d5c1dfe6163d9c76491185c3068b17b4a`, worktree `native-shell-i292-i293`, branch `feature/native-shell-i292-i293`
 - **Date:** 2026-12-08
 - **Kind:** read-only inventory. No production code, dependency, ADR status or configuration was changed.
-- **Verdict:** the port is feasible. 982 classified rows over 46 files — 824 have no TSX counterpart and need Rust, 43 are bounded TSX edits, 38 are `Buffer` and need nothing, 47 name an API without using one, 20 run inside dsh's Node, 10 are deleted transport. Three Rust module crates (`mstar-fs`, `mstar-store`, `mstar-proc`) carry the Rust half; the Rust/TSX line falls where the synchronous store, the synchronous filesystem and process supervision are, not where the domain logic is.
+- **Verdict:** the port is feasible. 994 classified rows over 46 files — 836 have no TSX counterpart and need Rust, 43 are bounded TSX edits, 38 are `Buffer` uses and need nothing, 47 name an API without using one, 20 run inside dsh's Node, 10 are deleted transport. Three Rust module crates (`mstar-fs`, `mstar-store`, `mstar-proc`) carry the Rust half; the Rust/TSX line falls where the synchronous store, the synchronous filesystem and process supervision are, not where the domain logic is.
 
 ## 1. Scope and method
 
@@ -37,30 +37,31 @@ That is **241 matches on 230 lines across 46 files**. On its own it is a *file* 
 
 **Level 2 — the bound call sites.** This is the inventory. For every file that imports one of the four importable families (`node:fs`, `node:fs/promises`, `node:sqlite`, `node:child_process`, `ws`) the statement is parsed — including `as` aliases (none exist today) — and **every use of each imported binding in that file becomes a row**, whether or not the line matches the level-1 pattern. `Buffer` and `process` are globals, so every use in a production file becomes a row. A line that *names* an API without using it — a comment, a `"./process.ts"` specifier, a dsh config string literal — becomes an `artifact` row.
 
-Result: **982 classified rows over 134 symbol keys**.
+Result: **994 classified rows over 135 symbol keys**.
 
 | Kind | Rows | What it is |
 |---|---:|---|
 | `import` | 154 | one per bound name, located on the statement's `from "…"` line |
 | `use` | 532 | one per occurrence of a bound name or a global, on a line that is not the import statement |
-| `stmt` | 249 | one per SQLite statement operation, with the handle it runs on (§3.5) |
+| `stmt` | 261 | one per SQLite statement operation, with the handle it runs on (§3.5) |
 | `artifact` | 47 | the named non-API hits: 33 comments, 9 module specifiers, 5 dsh config string literals |
 
 | Context | Rows | Meaning |
 |---|---:|---|
-| `nsh` | 959 | code that must run in the NSH application |
+| `nsh` | 971 | code that must run in the NSH application |
 | `dsh-hosted` | 23 | code that runs inside dsh's Node process (§3.3), class `H` |
 
 | Class | Rows | Meaning |
 |---|---:|---|
-| `R` | 824 | No TSX API can do it; a Rust nshm must own it |
+| `R` | 836 | No TSX API can do it; a Rust nshm must own it |
 | `A` | 43 | A standard module has the API with a different name, value or option; bounded TSX edit |
 | `N` | 47 | Scan hit that is not an API use |
 | `D` | 38 | `Buffer`, a global in NSH with the same API |
 | `H` | 20 | Runs inside dsh's Node; not NSH code |
 | `X` | 10 | Deleted transport |
+| `U` | 0 | A declared key for a SQLite statement on a receiver the derivation cannot resolve (§3.5); no site needs it today |
 
-Every count here is the checker's, not hand arithmetic: §13 re-derives all 982 rows from the sources and fails on any difference.
+Every count here is the checker's, not hand arithmetic: §13 re-derives all 994 rows from the sources and fails on any difference.
 
 ### 1.3 Row grammar and legend
 
@@ -68,15 +69,15 @@ Every count here is the checker's, not hand arithmetic: §13 re-derives all 982 
 - **Symbol** — the imported name (or global member) the row is about: `realpathSync`, `rm`, `spawn`, `DatabaseSync`, `process.execPath`, `Buffer.alloc`. On an import row, the name as the statement binds it; on a use row, that same name, whatever local alias it was bound under.
 - **Kind** — `import` (one per bound name), `use` (one per occurrence), `artifact` (a scan hit that names an API without using one).
 - **Context** — `nsh`, or `dsh-hosted` for the three files in §3.3.
-- **Class** — the six codes above.
+- **Class** — the seven codes above (`U` is declared with zero rows).
 - **Replacement** — the NSH module or Rust method that owns the row, or `—` for `N`/`H`.
 - **Effort bands:** `S` ≤ 0.5 agent session, `M` 1–2, `L` 3–5, per crate or batch.
 - **Confidence:** counts, paths and lines are *measured*; NSH behaviour is *documented* (not executed); crate boundaries, effort and batch order are *proposed*.
 
 ## 2. Headline findings
 
-1. **The port touches almost everything.** 46 files hold 154 imported bindings, 532 uses of those bindings plus the two globals, and 249 SQLite statement operations, giving **982 classified rows over 134 symbol keys**: 824 need Rust, 43 are one-line TSX edits, 38 are `Buffer` and need nothing, 47 name an API without using one, 20 run inside dsh's Node, 10 vanish with the gateway.
-2. **`node:sqlite` has no counterpart.** The eleven standard modules are `buffer`, `crypto`, `path`, `url`, `zlib`, `os`, `console`, `fs/promises`, `process`, `net`, `websocket`. There is no SQLite module, so all three store owners are Rust (`rusqlite` in `mstar-store`), and the 249 statement operations in §3.5 name the exact handle each one runs on. This validates the shell ADR's "state store in Rust" and contradicts its "domain logic in the shell's own TypeScript" for everything that reads a store synchronously: `packages/node/src/workspace/*` is synchronous by construction (`DatabaseSync`), and its callers depend on that (`settlePendingEscalation`, the `Atomics.wait` sleep in `workspace/factory-tools.ts:259-262`).
+1. **The port touches almost everything.** 46 files hold 154 imported bindings, 532 uses of those bindings plus the two globals, and 261 SQLite statement operations, giving **994 classified rows over 135 symbol keys**: 836 need Rust, 43 are one-line TSX edits, 38 are `Buffer` uses and need nothing, 47 name an API without using one, 20 run inside dsh's Node, 10 vanish with the gateway.
+2. **`node:sqlite` has no counterpart.** The eleven standard modules are `buffer`, `crypto`, `path`, `url`, `zlib`, `os`, `console`, `fs/promises`, `process`, `net`, `websocket`. There is no SQLite module, so all three store owners are Rust (`rusqlite` in `mstar-store`), and the 261 statement operations in §3.5 name the exact handle each one runs on. This validates the shell ADR's "state store in Rust" and contradicts its "domain logic in the shell's own TypeScript" for everything that reads a store synchronously: `packages/node/src/workspace/*` is synchronous by construction (`DatabaseSync`), and its callers depend on that (`settlePendingEscalation`, the `Atomics.wait` sleep in `workspace/factory-tools.ts:259-262`).
 3. **Synchronous filesystem access is unavailable, not merely different.** NSH exposes `fs/promises` only; there is no `fs` module. 23 files import `node:fs`, and the binding-plus-use inventory counts **483 synchronous rows in NSH code** (plus 4 in hosted files).
 4. **`fs/promises` is a strict subset, and `rm` is missing.** The module exports `readFile`, `writeFile`, `readdir`, `exists`, `mkdir`, `rename`, `unlink`, `rmdir`, `stat`, `lstat`, `readlink`. `packages/node/src/workspace/worktree.ts:3` binds `rm`, and both uses — `worktree.ts:498` and `worktree.ts:528`, each `{ recursive: true, force: true }` — remove a worktree tree. That binding has **no** NSH counterpart and needs `mstar-fs.removeTree` (§5.1, §9). The other promise symbols (`readFile` 5 rows, `writeFile` 2, `readdir` 2, `mkdir` 2) port directly.
 5. **`process.execPath` is the most consequential unsupported API.** 11 uses in 7 NSH files (one more in a hosted file, plus 5 doc comments that name it) use it as *the Node interpreter* to relaunch Node programs — dsh itself, the MCP stdio entry, the console materializer, the SDK runner. NSH has no "the current Node binary": the code in the VM is not Node. Every one of those launches stays a child process (dsh is Node and cannot be removed), so the interpreter becomes the path of the Node that onboarding installed (I-000294), and the launcher is Rust. *Whether that path could instead be named in a static `process.execute` grant is unproven — see §9.*
@@ -84,7 +85,7 @@ Every count here is the checker's, not hand arithmetic: §13 re-derives all 982 
 7. **NSH does end a child's whole tree — but not within this contract's bounds.** NSH documents that `kill`, a timeout, the owner's cleanup and the VM's teardown end the child's whole process tree (on Unix the group gets `SIGTERM`, then `SIGKILL` after 250 ms), so "no descendant survives" is NSH behaviour, not a custom requirement. `spawn` returns a child that can be ended on demand (`kill`); `run` returns a promise and exposes no handle until it resolves. What NSH does not offer: the 64 MiB per-stream capture bound (`process.run` caps at 8 MiB, `lines` caps a line at 8 MiB), more than 32 children per VM, or an observable post-teardown tree state. `treeState` (`gone`/`alive`/`unverified`) is how an unconfirmed writer is kept as recovery evidence rather than deleted, and it is the reason the crate owns launch rather than the capture alone.
 8. **`process.platform` ports as an adaptation.** NSH reports `macos`, `windows`, `linux`, `ios`, `android` (Rust's `std::env::consts::OS`), not Node's `darwin`/`win32`. 13 rows compare against Node spellings, and `NodeJS.Platform` appears in five exported signatures.
 9. **`ws` is client-only in NSH.** The global `WebSocket` and the `websocket` module's `connect` are clients. `WebSocketServer` has no counterpart, and with `node:http`'s `createServer` it forms the gateway — `server.ts`, `ws.ts`, `token.ts`, `serve.ts` — that the single-process ADR deletes rather than ports.
-10. **`Buffer` is a free port.** It is a global in NSH (LLRT) with `alloc`, `allocUnsafe`, `from`, `concat`, `byteLength`, `subarray` and `toString`, bounded by the VM heap (or 1 GiB). 39 uses across 12 files need no change, not even a specifier.
+10. **`Buffer` is a free port.** It is a global in NSH (LLRT) with `alloc`, `allocUnsafe`, `from`, `concat`, `byteLength`, `subarray` and `toString`, bounded by the VM heap (or 1 GiB). 38 uses across 12 files need no change, not even a specifier; the 39th `Buffer` row is a comment.
 11. **23 rows in three files are not this port's business.** `dsh/profiles/factory-carrier-plugin.ts` (4), `dsh/profiles/factory-console-signin/index.js` (6) and `factory-mcp/server.ts` (13) execute inside dsh's Node process, launched from dsh's own composition tree, so their runtime rows are class `H`, not `R`/`A` (§3.3). They stay JavaScript; what they need is the app-owned Node of I-000294.
 12. **The Windows half of the supervisor is dead weight under a macOS-only plan** — the `taskkill` call site, the `win32` path namespace in `installer.ts`, the `where` probe in `env-probe.ts`, and the Windows branch of the process-group decision.
 
@@ -102,14 +103,14 @@ Classified rows per family and context. `R` and `A` are work, `D` and `N` are no
 | `fs` | nsh | 495 | `A` 11, `N` 1, `R` 483 |
 | `process` | dsh-hosted | 19 | `H` 16, `N` 3 |
 | `process` | nsh | 128 | `A` 32, `N` 36, `R` 60 |
-| `sqlite` | nsh | 266 | `N` 6, `R` 260 |
+| `sqlite` | nsh | 278 | `N` 6, `R` 272 |
 | `ws` | nsh | 10 | `X` 10 |
 
 The sub-surfaces behind those counts, and where each goes:
 
 | Family sub-surface | Classified rows | Class | Counterpart |
 |---|---:|---|---|
-| `sqlite` `DatabaseSync` (3 bindings, 8 type uses, 249 statement sites) | 266 | `R` 260, `N` 6 | none in NSH → `mstar-store` (rusqlite) |
+| `sqlite` `DatabaseSync` (3 bindings, 8 type uses, 261 statement sites) | 278 | `R` 272, `N` 6 | none in NSH → `mstar-store` (rusqlite) |
 | `child_process` `spawn` (2 bindings, 2 uses) | 4 | `R` | `process.spawn` exists; see §9 for the gaps |
 | `child_process` `execFile`, `execFileSync`, `spawnSync` | 17 | `R` | `process.run` exists; see §9 |
 | `fs` synchronous API (`node:fs`) | 483 | `R` | none: there is no `fs` module |
@@ -254,14 +255,15 @@ Rows and files are counts the checker re-derives from the sources.
 | `nsh` | `process` | `process.ts` | artifact | N | — | 9 | 9 |
 | `nsh` | `sqlite` | `DatabaseSync` | import | R | `mstar-store` (rusqlite) | 3 | 3 |
 | `nsh` | `sqlite` | `DatabaseSync` | use | R | `mstar-store` (rusqlite) | 8 | 3 |
-| `nsh` | `sqlite` | `all` | stmt | R | `mstar-store.all` | 13 | 6 |
+| `nsh` | `sqlite` | `all` | stmt | R | `mstar-store.all` | 14 | 6 |
 | `nsh` | `sqlite` | `close` | stmt | R | `mstar-store.close` | 15 | 5 |
-| `nsh` | `sqlite` | `exec` | stmt | R | `mstar-store.exec` | 79 | 5 |
-| `nsh` | `sqlite` | `get` | stmt | R | `mstar-store.get` | 32 | 6 |
+| `nsh` | `sqlite` | `exec` | stmt | R | `mstar-store.exec` | 88 | 6 |
+| `nsh` | `sqlite` | `get` | stmt | R | `mstar-store.get` | 33 | 6 |
 | `nsh` | `sqlite` | `iterate` | stmt | R | `mstar-store.iterate` | 1 | 1 |
 | `nsh` | `sqlite` | `node:sqlite` | artifact | N | — | 6 | 6 |
 | `nsh` | `sqlite` | `prepare` | stmt | R | `mstar-store.prepare` | 79 | 6 |
-| `nsh` | `sqlite` | `run` | stmt | R | `mstar-store.run` | 30 | 6 |
+| `nsh` | `sqlite` | `run` | stmt | R | `mstar-store.run` | 31 | 6 |
+| `nsh` | `sqlite` | `unresolved` | stmt | U | — (unresolved handle) | 0 | 0 |
 | `nsh` | `ws` | `WebSocket` | import | X | deleted (no NSH server) | 1 | 1 |
 | `nsh` | `ws` | `WebSocket` | use | X | deleted (no NSH server) | 7 | 1 |
 | `nsh` | `ws` | `WebSocketServer` | import | X | deleted (no NSH server) | 1 | 1 |
@@ -305,26 +307,27 @@ Four more files both consume a ported module and own Node APIs, so they are alre
 
 ### 3.5 SQLite statement sites
 
-`node:sqlite` has no NSH counterpart, so the exact statements matter: `mstar-store` must carry each one. The derivation resolves them in four steps, per file:
+`node:sqlite` has no NSH counterpart, so the exact statements matter: `mstar-store` must carry each one. The derivation resolves them in five steps, per file:
 
-1. **Handles** — a name declared `: LeaseDb`, `: FactoryNotepadDb` or `: DatabaseSync` (parameter, field or local), and a local assigned `new DatabaseSync(…)`.
+1. **Handles** — a name declared `: LeaseDb`, `: FactoryNotepadDb` or `: DatabaseSync` (parameter, field or local), a local assigned `new DatabaseSync(…)`, and an **alias** of a handle's connection property (`const connection = db.connection` — 3 files, 12 sites).
 2. **Statement handles** — a name assigned from a `prepare(…)` call on a handle, in the same statement.
-3. **Sites** — every `prepare`, `exec`, `close`, `run`, `get`, `all` or `iterate` whose receiver is a handle or statement handle. Chained calls carry the handle across lines (`db.connection` at the end of a line, then `.prepare(…)`, `.get(…)`), which is how most `prepare` sites are written.
-4. **Unresolved** — a call on a receiver this cannot resolve (a computed member, `this.…`, an indexed access) becomes an explicit `unresolved` row with that receiver, never a silent omission. **There are none in these trees**; the rule exists so that a dynamic handle cannot enter the inventory unclassified.
+3. **Sites** — every `prepare`, `exec`, `close`, `run`, `get`, `all` or `iterate` whose receiver is a handle or statement handle. Two forms are resolved: a chained call whose handle sits at the end of an earlier line (`db.connection` → `.prepare(…)` → `.get(…)`, 150 of the 261 sites), and a same-line chain after the call's closing parenthesis (`factory-registry.ts:130`, `intent-log.ts:87`, `lease.ts:285` — 3 sites).
+4. **Unresolved** — a call on a receiver this cannot resolve (a computed member, `this.…`, an indexed access) becomes an explicit `unresolved` row carrying that receiver, never a silent omission. **There are none in these trees**; the rule exists so a dynamic handle cannot enter the inventory unclassified. The check accepts such a row when the receiver on the cited line really is computed, and rejects one when the receiver is a declared handle.
+5. **Verification** — §13.4 re-extracts the `factory-registry.ts` sites with a method-only scan and compares them to the rows here, independently of the derivation.
 
-Result: **249 statement sites** over four handle expressions (`db.connection` 215, `connection` 20, `db` 13, `statement` 1) in eight files, plus 3 `DatabaseSync` bindings and 8 type uses.
+Result: **261 statement sites** over four handle expressions in eight files — `db.connection` 216, `connection` 30, `db` 14, `statement` 1 — plus 3 `DatabaseSync` bindings and 8 type uses.
 
 | File | `prepare` | `exec` | `close` | `run` | `get` | `all` | `iterate` | Handles |
 |---|---:|---:|---:|---:|---:|---:|---:|---|
 | `packages/hub/src/serve.ts` | — | — | 7 | — | — | — | — | `db` |
 | `packages/node/src/workspace/alarm-log.ts` | 11 | 20 | — | 5 | 4 | 2 | — | `db.connection` |
 | `packages/node/src/workspace/factory-notepad.ts` | — | — | 2 | — | — | — | — | `db` |
-| `packages/node/src/workspace/factory-registry.ts` | 5 | — | 1 | 1 | 1 | 2 | — | `db`, `db.connection` |
-| `packages/node/src/workspace/foreman-archive.ts` | 32 | 20 | — | 11 | 15 | 5 | 1 | `db.connection`, `statement` |
-| `packages/node/src/workspace/intent-log.ts` | 9 | 21 | 2 | 4 | 3 | 1 | — | `connection`, `db.connection` |
-| `packages/node/src/workspace/lease.ts` | 9 | 15 | 3 | 2 | 5 | 1 | — | `connection`, `db.connection` |
+| `packages/node/src/workspace/factory-registry.ts` | 5 | 4 | 1 | 1 | 2 | 2 | — | `connection`, `db`, `db.connection` |
+| `packages/node/src/workspace/foreman-archive.ts` | 32 | 25 | — | 11 | 15 | 5 | 1 | `connection`, `db.connection`, `statement` |
+| `packages/node/src/workspace/intent-log.ts` | 9 | 21 | 2 | 4 | 3 | 2 | — | `connection`, `db.connection` |
+| `packages/node/src/workspace/lease.ts` | 9 | 15 | 3 | 3 | 5 | 1 | — | `connection`, `db.connection` |
 | `packages/node/src/workspace/mount.ts` | 13 | 3 | — | 7 | 4 | 2 | — | `db.connection` |
-| **Total** | **79** | **79** | **15** | **30** | **32** | **13** | **1** | |
+| **Total** | **79** | **88** | **15** | **31** | **33** | **14** | **1** | |
 
 Every site is a row in Appendix A with its `path:line`, handle, method, class and replacement (`mstar-store.prepare`, `.exec`, `.close`, `.run`, `.get`, `.all`, `.iterate`). The table above is a rollup, not the inventory.
 
@@ -381,14 +384,14 @@ One row per file with the count of each symbol bound or used there. Appendix A h
 | `packages/node/src/workspace/alarm-log.ts` | nsh | `sqlite`: all×2, exec×20, get×4, node:sqlite×1, prepare×11, run×5 | NR |
 | `packages/node/src/workspace/charter.ts` | nsh | `child_process`: execFile×2; `fs`: mkdir×2, writeFile×2 | AR |
 | `packages/node/src/workspace/factory-notepad.ts` | nsh | `fs`: closeSync×2, constants×2, lstatSync×2, openSync×2, realpathSync×2; `sqlite`: close×2 | R |
-| `packages/node/src/workspace/factory-registry.ts` | nsh | `fs`: realpathSync×2, statSync×2; `sqlite`: DatabaseSync×3, all×2, close×1, get×1, node:sqlite×1, prepare×5, run×1 | NR |
+| `packages/node/src/workspace/factory-registry.ts` | nsh | `fs`: realpathSync×2, statSync×2; `sqlite`: DatabaseSync×3, all×2, close×1, exec×4, get×2, node:sqlite×1, prepare×5, run×1 | NR |
 | `packages/node/src/workspace/factory-runtime-context.ts` | nsh | `fs`: Stats×3, existsSync×2, lstatSync×3, mkdirSync×2, realpathSync×4; `process`: process.env×1 | AR |
 | `packages/node/src/workspace/factory-tools.ts` | nsh | `process`: process.×4; `sqlite`: node:sqlite×1 | N |
-| `packages/node/src/workspace/foreman-archive.ts` | nsh | `buffer`: Buffer.byteLength×1; `sqlite`: all×5, exec×20, get×15, iterate×1, node:sqlite×1, prepare×32, run×11 | DNR |
+| `packages/node/src/workspace/foreman-archive.ts` | nsh | `buffer`: Buffer.byteLength×1; `sqlite`: all×5, exec×25, get×15, iterate×1, node:sqlite×1, prepare×32, run×11 | DNR |
 | `packages/node/src/workspace/install.ts` | nsh | `child_process`: execFile×2; `process`: process.env×1 | AR |
-| `packages/node/src/workspace/intent-log.ts` | nsh | `fs`: mkdirSync×2; `sqlite`: DatabaseSync×5, all×1, close×2, exec×21, get×3, node:sqlite×1, prepare×9, run×4 | NR |
+| `packages/node/src/workspace/intent-log.ts` | nsh | `fs`: mkdirSync×2; `sqlite`: DatabaseSync×5, all×2, close×2, exec×21, get×3, node:sqlite×1, prepare×9, run×4 | NR |
 | `packages/node/src/workspace/land.ts` | nsh | `process`: process.pid×2 | R |
-| `packages/node/src/workspace/lease.ts` | nsh | `fs`: mkdirSync×2; `sqlite`: DatabaseSync×3, all×1, close×3, exec×15, get×5, node:sqlite×1, prepare×9, run×2 | NR |
+| `packages/node/src/workspace/lease.ts` | nsh | `fs`: mkdirSync×2; `sqlite`: DatabaseSync×3, all×1, close×3, exec×15, get×5, node:sqlite×1, prepare×9, run×3 | NR |
 | `packages/node/src/workspace/mount.ts` | nsh | `sqlite`: all×2, exec×3, get×4, prepare×13, run×7 | R |
 | `packages/node/src/workspace/worktree.ts` | nsh | `child_process`: execFile×2; `fs`: lstatSync×2, readFile×2, readdir×2, realpathSync×2, rm×3, statSync×2 | AR |
 
@@ -614,8 +617,8 @@ Two findings the ADRs do not mention:
 ### 13.1 Result
 
 - The level-1 scan finds 241 matches on 230 lines across 46 files.
-- The level-2 derivation yields **982 classified rows over 134 symbol keys** — 154 `import`, 532 `use`, 249 `stmt`, 47 `artifact`; 959 `nsh` and 23 `dsh-hosted`; `R` 824, `A` 43, `N` 47, `D` 38, `H` 20, `X` 10.
-- The report's per-file map (§4), symbol contract (§3.2) and Appendix A are re-derived from the sources by the check below: 0 unexplained differences.
+- The level-2 derivation yields **994 classified rows over 135 symbol keys** — 154 `import`, 532 `use`, 261 `stmt`, 47 `artifact`; 971 `nsh` and 23 `dsh-hosted`; `R` 836, `A` 43, `N` 47, `D` 38, `H` 20, `X` 10, `U` 0.
+- The report's per-file map (§4), symbol contract (§3.2) and Appendix A are re-derived from the sources by the check below: 0 unexplained differences. §13.4 adds a second, independent cross-check of one file.
 - Every cited path and line in the prose resolves, including short forms (`workspace/factory-tools.ts:259-262`, `node/src/index.ts:2`), comma lists (`installer.ts:148,206`) and ranges (`lease.ts:77-114`).
 
 ### 13.2 The reproducible check
@@ -628,7 +631,7 @@ Run from the worktree root. It re-derives the inventory from the sources, parses
 - a contract row that is unused, or whose row/file count has drifted;
 - any cited path:line, path:line-line or path:line,line that does not resolve.
 
-Dependencies: `rg`, `awk`. Output on success: `OK 982 classified rows, 134 symbol keys, 73 citations, 0 differences`.
+Dependencies: `rg`, `awk`. Output on success: `OK 994 classified rows, 135 symbol keys, 82 citations, 0 differences`.
 
 ```bash
 cd "$(git rev-parse --show-toplevel)"
@@ -766,6 +769,12 @@ END {
       SQLPEND = substr(c, RSTART, RLENGTH); sub(/[ \t=]*$/, "", SQLPEND); sub(/^(const|let|var)[ \t]+/, "", SQLPEND)
     }
     if (SQLPEND != "" && c ~ /\.prepare\(/) { SQLH[p SUBSEP SQLPEND] = 1 }
+    if (match(c, /(const|let|var)[ \t]+[A-Za-z_$][A-Za-z0-9_$]*[ \t]*=[ \t]*[A-Za-z_$][A-Za-z0-9_$.]*\.connection[ \t]*;/)) {
+      alias = substr(c, RSTART, RLENGTH); sub(/^[ \t]*(const|let|var)[ \t]+/, "", alias); sub(/[ \t]*=.*$/, "", alias)
+      rhs = substr(c, RSTART, RLENGTH); sub(/^.*=[ \t]*/, "", rhs); sub(/[ \t]*;.*$/, "", rhs)
+      rroot = rhs; sub(/\..*$/, "", rroot)
+      if ((p SUBSEP rroot) in SQLH) SQLH[p SUBSEP alias] = 1
+    }
     tail = ""
     if (match(c, /[A-Za-z_$][A-Za-z0-9_$]*(\.[A-Za-z_$][A-Za-z0-9_$]*)*[ \t]*$/)) {
       tail = substr(c, RSTART, RLENGTH); gsub(/[ \t]+$/, "", tail)
@@ -811,6 +820,7 @@ END {
       }
       bare = stripstr(c); emitted = 0
       if (f == "sqlite" && hassql) {
+        lineChain = ""
         sq = c
         while (match(sq, /[A-Za-z_$][A-Za-z0-9_$.]*\[[^]]*\][A-Za-z0-9_$.]*\.(prepare|exec|close|run|get|all|iterate)\(/)) {
           call = substr(sq, RSTART, RLENGTH); sq = substr(sq, RSTART + RLENGTH)
@@ -824,14 +834,15 @@ END {
           recv = call; sub(/\.(prepare|exec|close|run|get|all|iterate)\($/, "", recv)
           meth = call; gsub(/[ \t]/, "", meth); sub(/\($/, "", meth); sub(/^.*\./, "", meth)
           root = recv; sub(/\..*$/, "", root)
-          if ((p SUBSEP root) in SQLH) see(P[i] ":" N[i], ctxof(p), f, meth, "stmt", recv)
+          if ((p SUBSEP root) in SQLH) { see(P[i] ":" N[i], ctxof(p), f, meth, "stmt", recv); if (lineChain == "") lineChain = recv }
           else if (recv ~ /\[/ || recv ~ /^this\./) see(P[i] ":" N[i], ctxof(p), f, "unresolved", "stmt", recv)
         }
         sq = c
         while (match(sq, /(^|[^A-Za-z0-9_$.])\.(prepare|exec|close|run|get|all|iterate)\(/)) {
           frag = substr(sq, RSTART, RLENGTH); sq = substr(sq, RSTART + RLENGTH)
           meth = frag; gsub(/[ \t]/, "", meth); sub(/\($/, "", meth); sub(/^.*\./, "", meth)
-          if (SQLCHAIN != "") see(P[i] ":" N[i], ctxof(p), f, meth, "stmt", SQLCHAIN)
+          chain = (SQLCHAIN != "") ? SQLCHAIN : lineChain
+          if (chain != "") see(P[i] ":" N[i], ctxof(p), f, meth, "stmt", chain)
         }
         emitted = 1
       } else if (f == "buffer") {
@@ -862,7 +873,14 @@ END {
     if (ACLS[key] != CCLS[ck]) fail("class mismatch " site " " s ": table " ACLS[key] " vs contract " CCLS[ck])
     if (AREP[key] != CREP[ck]) fail("replacement mismatch " site " " s)
     content = SITE[site]
-    if (kind == "stmt") {
+    if (kind == "stmt" && s == "unresolved") {
+      if (index(content, hnd) == 0) fail("unresolved receiver not on its cited line: " site " " hnd)
+      else {
+        uroot = hnd; sub(/[\[.].*$/, "", uroot); upath = substr(site, 1, index(site, ":") - 1)
+        if (hnd !~ /\[/ && hnd !~ /^this\./) fail("fabricated unresolved row (receiver is not computed): " site " " hnd)
+        else if (hnd !~ /\[/ && (upath SUBSEP uroot) in SQLH) fail("fabricated unresolved row (receiver is a handle): " site " " hnd)
+      }
+    } else if (kind == "stmt") {
       if (index(content, "." s "(") == 0) fail("statement call not on cited line: " site " " hnd "." s)
       else if (s != "unresolved") {
         hroot = hnd; sub(/\..*$/, "", hroot); hpath = substr(site, 1, index(site, ":") - 1)
@@ -878,7 +896,10 @@ END {
   }
   for (key in AROWS) if (!(key in SEEN)) fail("appendix row not in sources: " key)
   for (ck in CCLS) {
-    if (!(ck in cnt)) { fail("contract row unused: " ck); continue }
+    if (!(ck in cnt)) {
+      if (ck != "nsh" SUBSEP "sqlite" SUBSEP "unresolved" SUBSEP "stmt") fail("contract row unused: " ck)
+      continue
+    }
     if (CROWS[ck] != cnt[ck]) fail("row count drift " ck ": " CROWS[ck] " vs " cnt[ck])
     nfiles = 0
     for (fk in FILE_SEEN) { split(fk, q4, SUBSEP); if (q4[1] SUBSEP q4[2] SUBSEP q4[3] SUBSEP q4[4] == ck) nfiles++ }
@@ -944,20 +965,47 @@ awk -v report="$REPORT" -f "$WORK/check.awk" "$REPORT" "$WORK/lines.txt"
 
 ### 13.3 Negative controls
 
-The check is not vacuous. Eight controls were run, each on a copy of this report (or of its input stream); every one failed and exited 1.
+The check is not vacuous. Eleven controls were run, each on a copy of this report (or of its input stream). Ten failed with exit 1; the seventh is a positive control that must pass.
 
-| Control | Mutation | Observed |
-|---|---|---|
-| buffer prefix | added `Buffer.alloc` next to the `Buffer.allocUnsafe` row at `installer.ts:299` | `FAIL appendix row not in sources: … Buffer.alloc …`, 1 difference — the derivation no longer emits `alloc` for `allocUnsafe` |
-| missing row | the `worktree.ts:498` `rm` use row deleted | `FAIL missing classified row: … fs rm (use, handle —)`, 1 difference |
-| statement handle | `lease.ts:144` `connection.exec` → handle `db` | `FAIL missing classified row … (stmt, handle connection)` + `FAIL appendix row not in sources`, 2 differences |
-| unresolved | the source line rewritten as `connection[mode(SCHEMA)].exec(SCHEMA)` | `FAIL missing classified row … sqlite unresolved (stmt, handle connection[mode(SCHEMA)])`, 3 differences |
-| class | `hub/src/cli.ts:2` `realpathSync` flipped `R`→`A` | `FAIL class mismatch … table A vs contract R` + replacement mismatch, 2 differences |
-| hosted context | `factory-mcp/server.ts` removed from §3.3 | 55 differences |
-| contract count | `sqlite` `exec` rows `79`→`78` | `FAIL row count drift nshsqliteexecstmt: 78 vs 79`, 1 difference |
-| short citation | `workspace/factory-tools.ts:259-262` → `:9999` | `FAIL citation past EOF …` ×5, 5 differences |
+| # | Control | Mutation | Observed |
+|---|---|---|---|
+| 1 | buffer prefix | `Buffer.alloc` added next to the `allocUnsafe` row at `installer.ts:299` | `FAIL appendix row not in sources … Buffer.alloc …`, 1 difference |
+| 2 | missing row | `worktree.ts:498` `rm` use row deleted | `FAIL missing classified row … fs rm (use, handle —)`, 1 difference |
+| 3 | statement handle | `lease.ts:144` `connection.exec` handle → `db` | 2 differences (missing row + unknown row) |
+| 4 | alias sites | the four `connection.exec` rows at `factory-registry.ts:43,45,52,56` deleted | 4 differences, each `FAIL missing classified row … (stmt, handle connection)` |
+| 5 | same-line chain | `factory-registry.ts:130` `get` row deleted | `FAIL missing classified row … sqlite get (stmt, handle db)`, 1 difference |
+| 6 | unresolved, accepted | source line rewritten as `connection[mode(SCHEMA)].exec(SCHEMA)`, report row changed to `unresolved` with receiver `connection[mode(SCHEMA)]`, aggregates updated | **passes** — `OK 994 classified rows, 135 symbol keys, 82 citations, 0 differences`; an accurate computed-receiver row is accepted |
+| 7 | unresolved, fabricated | an `unresolved` row added for a receiver that is a declared handle | 2 differences (the real `exec` row is missing and the `unresolved` row is not derived) |
+| 8 | class | `hub/src/cli.ts:2` `realpathSync` `R`→`A` | class + replacement mismatch, 2 differences |
+| 9 | hosted context | `factory-mcp/server.ts` removed from §3.3 | 55 differences |
+| 10 | contract count | `sqlite` `exec` rows `88`→`87` | `FAIL row count drift nshsqliteexecstmt: 87 vs 88`, 1 difference |
+| 11 | short citation | `workspace/factory-tools.ts:259-262` → `:9999` | `FAIL citation past EOF …` ×5, 5 differences |
 
-The unmodified report prints `OK 982 classified rows, 134 symbol keys, 73 citations, 0 differences` and exits 0.
+Controls 4 and 5 are the two cases this round added: a handle alias (`const connection = db.connection`) and a same-line chain (`db.prepare(…).get(…)`). Controls 6 and 7 pin the unresolved contract in both directions.
+
+The unmodified report prints `OK 994 classified rows, 135 symbol keys, 82 citations, 0 differences` and exits 0.
+
+### 13.4 Independent cross-check of one file
+
+The main check derives rows and compares them to the report from the same rules, so a systematic rule error would agree with itself. This second check extracts one file's SQLite call sites by a different method — a method-only scan with no handle tracking — and compares that set with the rows the report carries for the file.
+
+```bash
+FILE=packages/node/src/workspace/factory-registry.ts
+rg -n -o -H '\.(prepare|exec|close|run|get|all|iterate)\(' "$FILE" \
+  | sed -E 's|^.*:([0-9]+):\.([a-z]+)\($|\1:\2|' | sort -n > /tmp/indep.txt
+awk -F'|' '$2 ~ /factory-registry\.ts:/ && $6 ~ /stmt/ {
+    gsub(/[ `]/, "", $2); gsub(/[ `]/, "", $5); split($2, p, ":"); print p[2] ":" $5
+  }' docs/research/native-shell-port-inventory.md | sort -n > /tmp/report-sites.txt
+diff /tmp/indep.txt /tmp/report-sites.txt && echo "OK $(wc -l < /tmp/indep.txt | tr -d ' ') sites"
+```
+
+Observed:
+
+```
+OK 15 sites
+```
+
+Both sides list the same fifteen sites: `38:prepare`, `39:all`, `43:exec`, `45:exec`, `52:exec`, `56:exec`, `68:prepare`, `69:all`, `81:prepare`, `88:run`, `127:prepare`, `128:get`, `130:prepare`, `130:get`, `134:close`. The four transaction `exec` calls are on the alias `connection` (`factory-registry.ts:42`), and `130` carries both `prepare` and `get`.
 
 ## 14. Residual risk
 
@@ -970,7 +1018,7 @@ The unmodified report prints `OK 982 classified rows, 134 symbol keys, 73 citati
 
 ## Appendix A — classified call-site inventory
 
-One row per (site, context, family, symbol, kind, handle): 982 rows, generated from the sources and validated by §13.2. The class and replacement of every row are fixed by §3.2; the handle column names the SQLite handle a statement operation runs on, and `—` everywhere else.
+One row per (site, context, family, symbol, kind, handle): 994 rows, generated from the sources and validated by §13.2. The class and replacement of every row are fixed by §3.2; the handle column names the SQLite handle a statement operation runs on, and `—` everywhere else.
 
 <!-- BEGIN CLASSIFIED ROWS -->
 | Site | Ctx | Family | Symbol | Kind | Handle | Class | Replacement |
@@ -1703,12 +1751,17 @@ One row per (site, context, family, symbol, kind, handle): 982 rows, generated f
 | `packages/node/src/workspace/factory-registry.ts:120` | nsh | `sqlite` | `DatabaseSync` | use | `—` | R | `mstar-store` (rusqlite) |
 | `packages/node/src/workspace/factory-registry.ts:127` | nsh | `sqlite` | `prepare` | stmt | `db` | R | `mstar-store.prepare` |
 | `packages/node/src/workspace/factory-registry.ts:128` | nsh | `sqlite` | `get` | stmt | `db` | R | `mstar-store.get` |
+| `packages/node/src/workspace/factory-registry.ts:130` | nsh | `sqlite` | `get` | stmt | `db` | R | `mstar-store.get` |
 | `packages/node/src/workspace/factory-registry.ts:130` | nsh | `sqlite` | `prepare` | stmt | `db` | R | `mstar-store.prepare` |
 | `packages/node/src/workspace/factory-registry.ts:134` | nsh | `sqlite` | `close` | stmt | `db` | R | `mstar-store.close` |
 | `packages/node/src/workspace/factory-registry.ts:21` | nsh | `sqlite` | `node:sqlite` | artifact | `—` | N | — |
 | `packages/node/src/workspace/factory-registry.ts:3` | nsh | `sqlite` | `DatabaseSync` | import | `—` | R | `mstar-store` (rusqlite) |
 | `packages/node/src/workspace/factory-registry.ts:38` | nsh | `sqlite` | `prepare` | stmt | `db.connection` | R | `mstar-store.prepare` |
 | `packages/node/src/workspace/factory-registry.ts:39` | nsh | `sqlite` | `all` | stmt | `db.connection` | R | `mstar-store.all` |
+| `packages/node/src/workspace/factory-registry.ts:43` | nsh | `sqlite` | `exec` | stmt | `connection` | R | `mstar-store.exec` |
+| `packages/node/src/workspace/factory-registry.ts:45` | nsh | `sqlite` | `exec` | stmt | `connection` | R | `mstar-store.exec` |
+| `packages/node/src/workspace/factory-registry.ts:52` | nsh | `sqlite` | `exec` | stmt | `connection` | R | `mstar-store.exec` |
+| `packages/node/src/workspace/factory-registry.ts:56` | nsh | `sqlite` | `exec` | stmt | `connection` | R | `mstar-store.exec` |
 | `packages/node/src/workspace/factory-registry.ts:68` | nsh | `sqlite` | `prepare` | stmt | `db.connection` | R | `mstar-store.prepare` |
 | `packages/node/src/workspace/factory-registry.ts:69` | nsh | `sqlite` | `all` | stmt | `db.connection` | R | `mstar-store.all` |
 | `packages/node/src/workspace/factory-registry.ts:81` | nsh | `sqlite` | `prepare` | stmt | `db.connection` | R | `mstar-store.prepare` |
@@ -1735,6 +1788,11 @@ One row per (site, context, family, symbol, kind, handle): 982 rows, generated f
 | `packages/node/src/workspace/factory-tools.ts:577` | nsh | `process` | `process.` | artifact | `—` | N | — |
 | `packages/node/src/workspace/foreman-archive.ts:218` | nsh | `sqlite` | `prepare` | stmt | `db.connection` | R | `mstar-store.prepare` |
 | `packages/node/src/workspace/foreman-archive.ts:219` | nsh | `sqlite` | `get` | stmt | `db.connection` | R | `mstar-store.get` |
+| `packages/node/src/workspace/foreman-archive.ts:223` | nsh | `sqlite` | `exec` | stmt | `connection` | R | `mstar-store.exec` |
+| `packages/node/src/workspace/foreman-archive.ts:225` | nsh | `sqlite` | `exec` | stmt | `connection` | R | `mstar-store.exec` |
+| `packages/node/src/workspace/foreman-archive.ts:233` | nsh | `sqlite` | `exec` | stmt | `connection` | R | `mstar-store.exec` |
+| `packages/node/src/workspace/foreman-archive.ts:234` | nsh | `sqlite` | `exec` | stmt | `connection` | R | `mstar-store.exec` |
+| `packages/node/src/workspace/foreman-archive.ts:236` | nsh | `sqlite` | `exec` | stmt | `connection` | R | `mstar-store.exec` |
 | `packages/node/src/workspace/foreman-archive.ts:268` | nsh | `sqlite` | `exec` | stmt | `db.connection` | R | `mstar-store.exec` |
 | `packages/node/src/workspace/foreman-archive.ts:271` | nsh | `sqlite` | `prepare` | stmt | `db.connection` | R | `mstar-store.prepare` |
 | `packages/node/src/workspace/foreman-archive.ts:274` | nsh | `sqlite` | `get` | stmt | `db.connection` | R | `mstar-store.get` |
@@ -1869,6 +1927,7 @@ One row per (site, context, family, symbol, kind, handle): 982 rows, generated f
 | `packages/node/src/workspace/intent-log.ts:413` | nsh | `sqlite` | `exec` | stmt | `db.connection` | R | `mstar-store.exec` |
 | `packages/node/src/workspace/intent-log.ts:416` | nsh | `sqlite` | `exec` | stmt | `db.connection` | R | `mstar-store.exec` |
 | `packages/node/src/workspace/intent-log.ts:86` | nsh | `sqlite` | `DatabaseSync` | use | `—` | R | `mstar-store` (rusqlite) |
+| `packages/node/src/workspace/intent-log.ts:87` | nsh | `sqlite` | `all` | stmt | `connection` | R | `mstar-store.all` |
 | `packages/node/src/workspace/intent-log.ts:87` | nsh | `sqlite` | `prepare` | stmt | `connection` | R | `mstar-store.prepare` |
 | `packages/node/src/workspace/land.ts:227` | nsh | `process` | `process.pid` | use | `—` | R | `mstar-proc.pid` |
 | `packages/node/src/workspace/land.ts:245` | nsh | `process` | `process.pid` | use | `—` | R | `mstar-proc.pid` |
@@ -1898,6 +1957,7 @@ One row per (site, context, family, symbol, kind, handle): 982 rows, generated f
 | `packages/node/src/workspace/lease.ts:267` | nsh | `sqlite` | `run` | stmt | `db.connection` | R | `mstar-store.run` |
 | `packages/node/src/workspace/lease.ts:279` | nsh | `sqlite` | `exec` | stmt | `db.connection` | R | `mstar-store.exec` |
 | `packages/node/src/workspace/lease.ts:285` | nsh | `sqlite` | `prepare` | stmt | `db.connection` | R | `mstar-store.prepare` |
+| `packages/node/src/workspace/lease.ts:285` | nsh | `sqlite` | `run` | stmt | `db.connection` | R | `mstar-store.run` |
 | `packages/node/src/workspace/lease.ts:305` | nsh | `sqlite` | `exec` | stmt | `db.connection` | R | `mstar-store.exec` |
 | `packages/node/src/workspace/lease.ts:317` | nsh | `sqlite` | `prepare` | stmt | `db.connection` | R | `mstar-store.prepare` |
 | `packages/node/src/workspace/lease.ts:318` | nsh | `sqlite` | `run` | stmt | `db.connection` | R | `mstar-store.run` |
