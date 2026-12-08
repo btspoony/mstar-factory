@@ -134,7 +134,8 @@ Token values are defined in the frontmatter `typography:` map. The one font stac
 - `label-12` is the 12px Foreman name and status metadata at 600 weight.
 - `button-12` is the 12px control label at 600 weight.
 
-The conversation presentation contract's copy strings are the voice authority; typography changes never change them.
+Current readiness-console copy is owned by `apps/desktop/src/components/ReadinessHull.tsx`;
+future conversation copy belongs to I-000301. Typography changes do not determine copy.
 
 ## Spacing & Layout
 
