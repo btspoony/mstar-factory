@@ -1,9 +1,13 @@
 import { Text, View, type Accessor } from "nsh";
 import type { LoginState } from "../login";
-import { hostReadiness } from "../readiness";
+import { hostReadiness, type HostState } from "../readiness";
 import { shortcutState, type ShortcutState } from "../shortcut";
 
 const TITLE = "Morning Star Factory";
+
+const HOST_TEXT: Record<HostState, { badge: string; detail: string }> = {
+  ready: { badge: "Host ready", detail: "主机:NSH 已就绪" },
+};
 
 const SHORTCUT_TEXT: Record<ShortcutState, string> = {
   pending: "快捷键:正在向系统注册",
@@ -38,10 +42,10 @@ export function ReadinessHull(props: ReadinessHullProps) {
       <View class="flex-row items-center gap-2">
         <View class="rounded-(--radius-full) bg-bubble px-2 py-1">
           <Text testID="host-state" class="text-(length:--text-label) font-semibold text-ink">
-            Host ready
+            {HOST_TEXT[readiness.host].badge}
           </Text>
         </View>
-        <Text class="text-(length:--text-copy) text-ink-dim">主机:NSH 已就绪</Text>
+        <Text class="text-(length:--text-copy) text-ink-dim">{HOST_TEXT[readiness.host].detail}</Text>
       </View>
       <Text class="text-(length:--text-label) text-ink-faint">{`快捷键 ${props.shortcut}`}</Text>
       <View class="rounded-(--radius-md) border border-edge bg-surface-raised p-3">

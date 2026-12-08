@@ -135,7 +135,8 @@ Token values are defined in the frontmatter `typography:` map. The one font stac
 - `button-12` is the 12px control label at 600 weight.
 
 Current readiness-console copy is owned by `apps/desktop/src/components/ReadinessHull.tsx`;
-future conversation copy belongs to I-000301. Typography changes do not determine copy.
+future conversation copy belongs to the conversation migration (I-000294–I-000301). Typography
+changes do not determine copy.
 
 ## Spacing & Layout
 

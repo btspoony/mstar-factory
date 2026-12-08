@@ -17,12 +17,7 @@ jobs:
         with:
           node-version: 24.22.3
           cache: pnpm
-      - name: Install NSH (latest stable)
-        run: |
-          curl -fsSL https://nsh.dev/install.sh | sh
-          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
-      - name: Record NSH version
-        run: nsh -V
+      - uses: ./.github/actions/install-nsh
       - run: pnpm install --frozen-lockfile
       - name: Generate NSH declarations and typecheck the host
         run: pnpm --filter @mstar-factory/desktop typecheck
@@ -30,19 +25,21 @@ jobs:
         run: pnpm --filter @mstar-factory/desktop design:check
       - name: Desktop readiness tests
         run: cd apps/desktop && nsh test src/readiness.test.ts
-      - name: Desktop headless lifecycle and shortcut tests
+      - name: Desktop headless tests
         run: |
           cd apps/desktop
           nsh test App.lifecycle.test.ts
           nsh test src/shortcut.test.ts
           nsh test src/login.test.ts
       - run: pnpm typecheck
-      # The desktop's lifecycle tests open platform windows; the macOS job runs them.
+      # The desktop package is skipped here: its headless files ran above, and `nsh test` also
+      # covers App.test.tsx, which the `macos` job runs on the macOS development host with the real
+      # system shortcut and login.
       - run: pnpm -r --filter '!@mstar-factory/desktop' test
       - run: pnpm lint
 
   macos:
-    runs-on: macos-14
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
       - uses: pnpm/action-setup@v4
@@ -52,26 +49,16 @@ jobs:
         with:
           node-version: 24.22.3
           cache: pnpm
-      - name: Install NSH (latest stable)
-        run: |
-          curl -fsSL https://nsh.dev/install.sh | sh
-          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
-      - name: Record NSH version
-        run: nsh -V
+      - uses: ./.github/actions/install-nsh
       - run: pnpm install --frozen-lockfile
-      - name: Desktop lifecycle tests
+      - name: Desktop app tests on the macOS development host
         run: cd apps/desktop && nsh test App.test.tsx --target macos
 
   package:
-    runs-on: macos-14
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
-      - name: Install NSH (latest stable)
-        run: |
-          curl -fsSL https://nsh.dev/install.sh | sh
-          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
-      - name: Record NSH version
-        run: nsh -V
+      - uses: ./.github/actions/install-nsh
       - name: Package the local macOS app
         run: cd apps/desktop && nsh package --target macos
       - name: Inspect the packaged host

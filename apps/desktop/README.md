@@ -31,9 +31,9 @@ Run from this directory; install the latest stable NSH first
 |---------|--------------|
 | `pnpm dev` | `nsh dev`: the app with hot reload |
 | `pnpm typecheck` | `nsh check`; also generates the ignored `.nsh/` declarations |
-| `pnpm test` | `nsh test`: headless tests for readiness, shortcut state and app lifecycle |
+| `pnpm test` | `nsh test`: the whole desktop suite headless (`App.test.tsx`, `App.lifecycle.test.ts`, readiness, shortcut and login state) |
 | `pnpm design:check` | checks `theme.json`, the hull's token classes and `DESIGN.md`/`DESIGN.dark.md` |
-| `nsh test App.test.tsx --target macos` | the lifecycle tests on the macOS development host |
+| `nsh test App.test.tsx --target macos` | the app suite on the macOS development host, with the real system shortcut and login |
 | `nsh package --target macos` | builds `.nsh/out/Morning Star Factory.app`; CI inspects it before uploading |
 
 The local package is the acceptance artifact: `Contents/Info.plist` must keep
