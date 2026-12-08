@@ -34,6 +34,14 @@ Run from this directory; install the latest stable NSH first
 | `pnpm test` | `nsh test`: headless tests for readiness, shortcut state and app lifecycle |
 | `pnpm design:check` | checks `theme.json`, the hull's token classes and `DESIGN.md`/`DESIGN.dark.md` |
 | `nsh test App.test.tsx --target macos` | the lifecycle tests on the macOS development host |
+| `nsh package --target macos` | builds `.nsh/out/Morning Star Factory.app`; CI inspects it before uploading |
+
+The local package is the acceptance artifact: `Contents/Info.plist` must keep
+`LSMinimumSystemVersion` 14.0 and `LSUIElement`, the packaged `capabilities.json` must
+declare only the application and normal/overlay window grants, and the bundle must hold
+one Mach-O — the app itself, with no Node, dsh or `hc` binary. The `package` job in
+`.github/workflows/ci.yml` runs those checks; `docs/research/native-shell-host.md` records
+the measured host, tray, residency and package evidence.
 
 The readiness hull is the current console. The remaining runtime services, updater, pet,
 sign-in and Node/dsh/hc installation are owned by their listed issues; this host does not

@@ -73,6 +73,26 @@ jobs:
         run: nsh -V
       - name: Package the local macOS app
         run: cd apps/desktop && nsh package --target macos
+      - name: Inspect the packaged host
+        run: |
+          set -euo pipefail
+          APP="apps/desktop/.nsh/out/Morning Star Factory.app"
+          PLIST="$APP/Contents/Info.plist"
+          test "$(plutil -extract LSUIElement raw "$PLIST")" = "true"
+          test "$(plutil -extract LSMinimumSystemVersion raw "$PLIST")" = "14.0"
+          test "$(plutil -extract CFBundleIdentifier raw "$PLIST")" = "com.mstar-factory.desktop"
+          # One Mach-O, the app itself: no Node, dsh or hc binary rides along.
+          test "$(find "$APP" -type f -exec file {} \; | grep -c 'Mach-O')" -eq 1
+          python3 - "$APP/Contents/Resources/nsh/capabilities.json" <<'PY'
+          import json, sys
+          caps = json.load(open(sys.argv[1]))
+          assert caps["application"] is True, caps
+          assert caps["windows"]["kinds"] == ["normal", "overlay"], caps["windows"]
+          assert caps["windows"]["overlay"] is True, caps["windows"]
+          assert caps["process"] == {"execute": [], "exit": False, "env": []}, caps["process"]
+          assert caps["fs"] == {"read": [], "write": []}, caps["fs"]
+          assert caps["network"] == {"hosts": [], "http": []}, caps["network"]
+          PY
       - uses: actions/upload-artifact@v4
         with:
           name: mstar-desktop-macos
