@@ -29,6 +29,11 @@ jobs:
       - run: pnpm --filter @mstar-factory/desktop design:check
       - name: Desktop readiness tests
         run: cd apps/desktop && nsh test src/readiness.test.ts
+      - name: Desktop headless lifecycle and shortcut tests
+        run: |
+          cd apps/desktop
+          nsh test App.lifecycle.test.ts
+          nsh test src/shortcut.test.ts
       - run: pnpm typecheck
       # The desktop's lifecycle tests open platform windows; the macOS job runs them.
       - run: pnpm -r --filter '!@mstar-factory/desktop' test
@@ -54,6 +59,24 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - name: Desktop lifecycle tests
         run: cd apps/desktop && nsh test App.test.tsx --target macos
+
+  package:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install NSH (latest stable)
+        run: |
+          curl -fsSL https://nsh.dev/install.sh | sh
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - name: Record NSH version
+        run: nsh -V
+      - name: Package the local macOS app
+        run: cd apps/desktop && nsh package --target macos
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mstar-desktop-macos
+          path: apps/desktop/.nsh/out
+          if-no-files-found: error
 
   e2e:
     runs-on: ubuntu-latest

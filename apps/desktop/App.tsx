@@ -34,7 +34,7 @@ function toggleLogin() {
 const SHORTCUT_TEXT: Record<ShortcutState, string> = {
   pending: "快捷键:正在向系统注册",
   registered: "快捷键:已注册",
-  unavailable: "快捷键:不可用(系统拒绝或未授权)",
+  unavailable: "快捷键:不可用(系统拒绝或超时未响应)",
 };
 
 const LOGIN_TEXT: Record<LoginState, string> = {

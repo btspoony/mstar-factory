@@ -21,7 +21,7 @@ test("the shortcut shows what the system answered, never a bare claim", async ()
     { timeout: 15000 },
   );
   const line = app.texts().find((text) => text.startsWith("快捷键:")) ?? "";
-  expect(["快捷键:已注册", "快捷键:不可用(系统拒绝或未授权)"]).toContain(line);
+  expect(["快捷键:已注册", "快捷键:不可用(系统拒绝或超时未响应)"]).toContain(line);
 });
 
 test("the login state is read from the system", async () => {
@@ -42,10 +42,15 @@ test("closing the console hides it without ending the app", async () => {
   expect(app.windowIds()).toEqual(["console"]);
 });
 
-test("without the application capability the shortcut, login and quit are refused", async () => {
+test("without the application capability the tray, shortcut, login and quit are refused", async () => {
   const app = await open("./probes/no-application/App.tsx", DESKTOP);
   await app.waitUntil(() => app.texts().includes("shortcut=unavailable"), { timeout: 15000 });
   await app.waitUntil(() => app.texts().includes("login=unavailable"), { timeout: 15000 });
+  // NSH exposes no tray read-back: the deterministic refusal is the same
+  // application grant, rejected with ERR_ACCESS_DENIED:application.
+  await app.waitUntil(() => app.texts().includes("application=ERR_ACCESS_DENIED:application"), {
+    timeout: 15000,
+  });
   await app.press("id:quit");
   await app.wait(200);
   expect(app.texts()).toContain("shortcut=unavailable");

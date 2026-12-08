@@ -1,10 +1,12 @@
 import { signal, type Accessor } from "nsh";
 import { GlobalShortcut } from "nsh/desktop";
 
-/** What the system made of the console shortcut. */
+/** What the system made of the console shortcut. `unavailable` is provisional
+ * when nothing answered in time, and final when the system refused it. */
 export type ShortcutState = "pending" | "registered" | "unavailable";
 
-/** A system that never answers must not leave the hull pending forever. */
+/** How long the hull waits for the system's answer before reporting that it
+ * has not answered; a late answer still replaces that provisional report. */
 export const REGISTER_SETTLE_MS = 3000;
 
 type Register = (shortcut: string, onPress: () => void) => Promise<boolean>;
@@ -28,7 +30,9 @@ const state = signal<ShortcutState>("pending");
 export const shortcutState: Accessor<ShortcutState> = state;
 
 /** Asks the system for `keystroke` and records the answer: `registered` when
- * it took it, `unavailable` when it refused it or did not answer in time. */
+ * it took it, `unavailable` when it refused it or did not answer in time. A
+ * system that answers after the timeout replaces the provisional
+ * `unavailable` with its real answer. */
 export function registerShortcut(
   keystroke: string,
   onPress: () => void,
@@ -40,6 +44,7 @@ export function registerShortcut(
   const cancel = settle(() => state.set("unavailable"), settleMs);
   register(keystroke, onPress)
     .then((taken) => {
+      // Also runs after the timeout fired: the answer is still the truth.
       cancel();
       state.set(taken ? "registered" : "unavailable");
     })
