@@ -158,7 +158,8 @@ A refusal appends the `refused` transition and the outcome row `episode refused 
 > native-shell cutover. The historical paragraphs below describe only the removed desktop view,
 > its view states and its accessibility behavior; they are preserved for their return with the
 > runtime migration tracked by I-000294–I-000301 (sign-in: I-000301; in-process bus: I-000297). The Hub
-> route, projection and the record fields and row-copy contract below remain current.
+> route, projection and the record fields and summary forms restated under **Timeline read contract**
+> below remain current.
 
 **Historical desktop view (removed by I-000293).** The status window contained one section headed `Foreman timeline — {factory_display_name}` for the selected factory. It rendered records in ascending Archive `sequence` order, the order the factory admitted them. There was no cross-factory aggregation, pagination, composer, retry control, tool output renderer or second window.
 
