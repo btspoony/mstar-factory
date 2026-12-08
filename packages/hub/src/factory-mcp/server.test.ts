@@ -5,7 +5,6 @@ import {
   mkdtempSync,
   readFileSync,
   readdirSync,
-  chmodSync,
   realpathSync,
   rmSync,
   statSync,
@@ -36,6 +35,7 @@ import {
   readServerReadyReceipt,
   serverLandingPath,
   serverReadyReceiptPath,
+  writeServerReadyReceipt,
 } from "./readiness.js";
 import { activateFactoryMcpServer } from "./server.js";
 
@@ -495,21 +495,38 @@ describe("factory MCP stdio server", () => {
     expect(await server.close()).toBe(0);
   });
 
-  it("answers tools/list when the receipt staging write fails on a real filesystem fault", async () => {
+  it("answers tools/list when an existing different receipt refuses the publish", async () => {
     const factory = newFactory();
-    const readyDir = createAttemptReadyDir(factory.factoryDir, "staging-eacces:1");
-    // A read-only attempt directory makes the staging write fail with EACCES, the same class as
-    // ENOSPC/ENOENT; the one request that proves readiness must still answer with its tool list.
-    chmodSync(readyDir, 0o500);
+    const readyDir = createAttemptReadyDir(factory.factoryDir, "receipt-refused:1");
+    // A directory where the receipt belongs is an unreadable existing receipt: the publish refuses
+    // rather than replacing it, uid-independently, and the request still answers.
+    mkdirSync(serverReadyReceiptPath(readyDir));
     const server = startServer(readyDir, factory);
     try {
       await server.initialize();
       expect(await server.listTools()).toHaveLength(1);
       expect(server.stderr()).toContain("the readiness receipt was not written");
     } finally {
-      chmodSync(readyDir, 0o700);
       await server.close();
     }
+  });
+
+  it("refuses to publish when the staging file cannot be written", () => {
+    const factory = newFactory();
+    const readyDir = createAttemptReadyDir(factory.factoryDir, "staging-eisdir:1");
+    // A directory at the in-process staging path makes the staging write throw, the same branch a
+    // real ENOSPC/EACCES fault takes; the publish reports `refused` and leaves no receipt behind.
+    mkdirSync(`${serverReadyReceiptPath(readyDir)}.${process.pid}.tmp`);
+
+    expect(
+      writeServerReadyReceipt({
+        readyDir,
+        factoryId: factory.factoryId,
+        protocolVersion: MCP_PROTOCOL_VERSION,
+        tools: [MCP_TOOL_NAME],
+      }),
+    ).toBe("refused");
+    expect(readServerReadyReceipt(readyDir)).toBeNull();
   });
 
   it("never overwrites another attempt's receipt and exits on stdio EOF", async () => {

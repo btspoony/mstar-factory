@@ -602,7 +602,7 @@ function liveProblems(base: NormalizedTree, rows: readonly OverlayRow[]): RuleVi
 
 /** The model rows of one pinned base that a live overlay may reconfigure: the default and `llm` rows. */
 const MODEL_ROW = /^agent-default-model$|^llm(-|$)/;
-/** A model row may only supply these top-level fields: `name` names the executable plugin. */
+/** A model row may supply only these top-level fields; `name` (the executable plugin) is refused. */
 const MODEL_ROW_FIELDS: Readonly<Record<string, true>> = { id: true, config: true, disabled: true };
 /** The default-model row selects a route: its config carries exactly the provider and model. */
 const DEFAULT_MODEL_FIELDS: Readonly<Record<string, true>> = { provider: true, model: true };

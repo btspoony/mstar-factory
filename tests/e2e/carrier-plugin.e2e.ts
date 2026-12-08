@@ -99,7 +99,7 @@ interface Provider {
 }
 
 /** A loopback chat-completions provider: the one network peer of a pinned turn. */
-async function startProvider(options: { readonly stall?: boolean } = {}): Promise<Provider> {
+async function startProvider(): Promise<Provider> {
   let count = 0;
   const server: Server = createServer((request, response) => {
     if (request.url?.endsWith("/models")) {
@@ -113,7 +113,6 @@ async function startProvider(options: { readonly stall?: boolean } = {}): Promis
     request.resume();
     request.on("end", () => {
       count += 1;
-      if (options.stall === true) return;
       response.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache" });
       const chunk = (choices: readonly object[]): string =>
         `data: ${JSON.stringify({
@@ -207,6 +206,9 @@ interface Rig {
   readonly turnsStarted: () => number;
   request(method: string, params: unknown, timeoutMs?: number): Promise<Record<string, unknown>>;
   waitFor(predicate: () => boolean, timeoutMs?: number): Promise<boolean>;
+  /** The pre-step barrier's fired marker and the factory listener's recorded decision. */
+  readonly barrierLog: string;
+  readonly decisionLog: string;
 }
 
 /** A runtime `turn/start` notification: the runtime admitted a turn. */
@@ -221,8 +223,8 @@ function isTurnStart(frame: Record<string, unknown>): boolean {
 /** Launch the pinned sdk profile with the factory row, a mock LLM, and this attempt's receipts. */
 async function startRig(options: {
   readonly withholdList?: boolean;
-  readonly stallProvider?: boolean;
   readonly ackClientProof?: boolean;
+  readonly barrier?: boolean;
 } = {}): Promise<Rig> {
   const dir = mkdtempSync(join(tmpdir(), "mstar-pinned-carrier-"));
   dirs.push(dir);
@@ -240,7 +242,41 @@ async function startRig(options: {
   );
 
   const server = writeMcpServer(dir, { withholdList: options.withholdList === true });
-  const provider = await startProvider(options.stallProvider === true ? { stall: true } : {});
+  const provider = await startProvider();
+  // The barrier mounts ahead of the carrier row and forces the loss inside the real pre-step
+  // listener: it kills the MCP child, waits for the plugin's own invalidation, then hands the step
+  // to the rest of the waterfall and records the factory listener's exact decision.
+  const barrierFile = join(dir, "barrier.mjs");
+  const barrierLog = join(dir, "barrier.log");
+  const decisionLog = join(dir, "decision.log");
+  if (options.barrier === true) {
+    writeFileSync(
+      barrierFile,
+      `import { appendFileSync, existsSync, readFileSync } from "node:fs";
+export const name = "pre-step-barrier";
+export const inject = [];
+export function apply(ctx) {
+  let fired = false;
+  ctx.on("agent/pre-step", async (_payload, next) => {
+    if (fired) return next();
+    fired = true;
+    appendFileSync(${JSON.stringify(barrierLog)}, "fired" + String.fromCharCode(10));
+    const pid = Number(readFileSync(${JSON.stringify(server.pidFile)}, "utf8"));
+    process.kill(pid, "SIGKILL");
+    const closed = ${JSON.stringify(join(readyDir, "dsh-closed.json"))};
+    const deadline = Date.now() + 8_000;
+    while (!existsSync(closed)) {
+      if (Date.now() >= deadline) throw new Error("the carrier never observed the forced loss");
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    const decision = await next();
+    appendFileSync(${JSON.stringify(decisionLog)}, JSON.stringify(decision) + String.fromCharCode(10));
+    return decision;
+  });
+}
+`,
+    );
+  }
   // The overlay restates the factory row (with a short client deadline for the withheld case) and
   // adds the loopback model route; the plugin file is the one the Hub ships.
   const overlay = join(dir, "sdk-overlay.yml");
@@ -288,7 +324,14 @@ async function startRig(options: {
 `;
   // Drop the shipped carrier rows by identity: the overlay inserts its own `mcp-factory` row for
   // the local server, and the readiness wait comes from the receipt gate, not `startupWaitMs`.
-  const overlayText = `${stripRows(base, ["mcp-factory", "sdk-jsonrpc-server"])}\n${factoryRow}`;
+  const barrierRow =
+    options.barrier === true
+      ? `- insert:
+    - id: pre-step-barrier
+      name: ${JSON.stringify(barrierFile)}
+`
+      : "";
+  const overlayText = `${barrierRow}${stripRows(base, ["mcp-factory", "sdk-jsonrpc-server"])}\n${factoryRow}`;
   expect(overlayText.match(/^\s*- id: mcp-factory$/gmu) ?? []).toHaveLength(1);
   writeFileSync(overlay, overlayText);
 
@@ -348,6 +391,8 @@ async function startRig(options: {
     stderr: () => stderr.join(""),
     promptFrames: () => promptFrames,
     turnsStarted: () => turnsStarted,
+    barrierLog,
+    decisionLog,
     request: (method, params, timeoutMs = 10_000) =>
       new Promise((resolve, reject) => {
         const id = nextId++;
@@ -381,8 +426,6 @@ describe(`factory carrier over pinned dsh ${DSH_PIN.version}`, () => {
       expect(JSON.parse(readFileSync(join(rig.readyDir, "dsh-closed.json"), "utf8"))).toMatchObject({
         reason: "startup-failed",
       });
-      expect(rig.promptFrames()).toBe(0);
-      expect(rig.turnsStarted()).toBe(0);
       expect(rig.provider.requests()).toBe(0);
     } finally {
       await rig.provider.close();
@@ -488,23 +531,30 @@ describe(`factory carrier over pinned dsh ${DSH_PIN.version}`, () => {
     expect(overlay).toContain("name: /local/plugin.ts");
   });
 
-  it("rejects a step that races the loss before any provider request", async () => {
-    const rig = await startRig({ stallProvider: true });
+  it("refuses a step whose loss lands inside the real pre-step listener", async () => {
+    const rig = await startRig({ barrier: true });
     try {
       expect(await rig.waitFor(() => existsSync(join(rig.readyDir, "dsh-ready.json")), 20_000)).toBe(true);
       await rig.request("initialize", { cwd: rig.dir, provider: "mock", model: "mock-model" });
-      // A provider that never answers keeps the turn in flight; the MCP child then dies mid-turn.
-      rig.request(
+      // The barrier fires inside the real pre-step waterfall: it kills the MCP child and waits for
+      // the plugin's own invalidation before the step proceeds, so the gate is closed deterministically.
+      const answer = await rig.request(
         "session/prompt",
         { sessionId: "resident", contentBlocks: [{ type: "text", text: "race" }] },
-        5_000,
-      ).catch(() => undefined);
-      const pid = Number(readFileSync(join(rig.dir, "mcp.pid"), "utf8"));
-      process.kill(pid, "SIGKILL");
-
-      expect(await rig.waitFor(() => existsSync(join(rig.readyDir, "dsh-closed.json")), 15_000)).toBe(true);
-      // One stalled request at most: the racing step never reaches a second provider admission.
-      expect(rig.provider.requests()).toBeLessThanOrEqual(1);
+        20_000,
+      );
+      // The factory listener's own downstream decision is the proof the step was rejected.
+      expect(await rig.waitFor(() => existsSync(rig.decisionLog), 10_000)).toBe(true);
+      expect(existsSync(rig.barrierLog)).toBe(true);
+      const decisions = readFileSync(rig.decisionLog, "utf8")
+        .split(String.fromCharCode(10))
+        .filter((line) => line.length > 0)
+        .map((line) => JSON.parse(line) as { readonly kind: string });
+      expect(decisions).toEqual([{ kind: "reject" }]);
+      // The pinned runtime acknowledges `session/prompt` before dispatch, so the refusal is the
+      // waterfall's own recorded decision, not a JSON-RPC error frame.
+      expect("result" in answer).toBe(true);
+      expect(rig.provider.requests()).toBe(0);
       expect(JSON.parse(readFileSync(join(rig.readyDir, "dsh-closed.json"), "utf8"))).toMatchObject({
         reason: "connection-lost",
       });

@@ -86,12 +86,15 @@ interface FakeHost {
   readonly disposed: number;
   /** Resolves once the plugin's effect has imported the client and called `mount`. */
   readonly mountedAt: Promise<void>;
+  /** Register `appExit` after the plugin was evaluated, as a later host service would. */
+  registerExit(): void;
 }
 
 /** Build the fake host, install its `mount`, then apply the plugin. */
 function startPlugin(options: {
   readonly config?: Record<string, unknown>;
   readonly appExit?: boolean;
+  readonly lateAppExit?: boolean;
 } = {}): FakeHost {
   const exits: number[] = [];
   const mounted: unknown[] = [];
@@ -105,6 +108,7 @@ function startPlugin(options: {
   let current: Status = { state: "connected", toolCount: 1 };
   let registered = true;
   let disposed = 0;
+  let exitRegistered = options.lateAppExit !== true;
 
   const statusHandle = {
     current: () => current,
@@ -139,7 +143,10 @@ function startPlugin(options: {
   let effectCleanup: (() => void) | undefined;
   const ctx: FactoryCarrierPluginContext = {
     tools: { get: (name: string) => (name === TOOL && registered ? EXPORTED_DEFINITION : undefined) },
-    get: (name) => (name === "appExit" && options.appExit !== false ? (code: number) => exits.push(code) : undefined),
+    get: (name) =>
+      name === "appExit" && options.appExit !== false && exitRegistered
+        ? (code: number) => exits.push(code)
+        : undefined,
     on: (name, listener) => {
       if (name === "agent/pre-step") listeners.push(listener);
       return () => undefined;
@@ -186,6 +193,9 @@ function startPlugin(options: {
     exits,
     mounted,
     mountedAt: mountGate,
+    registerExit: () => {
+      exitRegistered = true;
+    },
     get disposed() {
       return disposed;
     },
@@ -520,5 +530,33 @@ describe("factory carrier plugin pre-step gate", () => {
 
     host.publish({ state: "failed", reason: "reconnect-disabled" });
     expect(host.exits).toEqual([1]);
+  });
+
+  it("records a spontaneous closed status as a loss, not as disposal", async () => {
+    const host = startPlugin();
+    await host.activate();
+
+    // The listener is unsubscribed before this generation's own disposal, so a closed status
+    // observed here is the server going away: the terminal evidence and the exit must say so.
+    host.publish({ state: "closed" });
+
+    expect(host.exits).toEqual([1]);
+    expect(JSON.parse(readFileSync(receiptPath("dsh-closed.json"), "utf8"))).toMatchObject({
+      reason: "connection-lost",
+    });
+    expect(await host.preStep()).toEqual({ kind: "reject" });
+  });
+
+  it("requests exit from an appExit service registered after this entry was evaluated", async () => {
+    const host = startPlugin({ lateAppExit: true });
+    await host.activate();
+
+    host.registerExit();
+    host.publish({ state: "failed", reason: "reconnect-disabled" });
+
+    expect(host.exits).toEqual([1]);
+    expect(JSON.parse(readFileSync(receiptPath("dsh-closed.json"), "utf8"))).toMatchObject({
+      reason: "connection-lost",
+    });
   });
 });

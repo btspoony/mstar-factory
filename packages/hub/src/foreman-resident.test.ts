@@ -1363,7 +1363,7 @@ describe("carrier readiness", () => {
     expect(rig.episode.isOpen()).toBe(false);
   });
 
-  for (const code of ["INIT_TIMEOUT", "BAD_FRAME"] as const) {
+  for (const code of ["INIT_TIMEOUT", "BAD_FRAME", "CHILD_EXITED", "OUTPUT_BOUND"] as const) {
     it(`writes one carrier outcome and one alarm when the launch fails with ${code}`, async () => {
       const db = open(await newDir());
       const recorded: string[] = [];
@@ -1413,9 +1413,12 @@ describe("carrier readiness", () => {
 
     expect(result).toMatchObject({ status: "admitted", humanSequence: 1 });
     await idle(rig.episode);
-    // A survivor is not a clean pre-provider failure: no carrier outcome and no alarm.
+    // A survivor is not a clean pre-provider failure: no carrier outcome and no alarm, and the
+    // ordinary abort copy is what the turn owns.
     expect(recorded).toEqual([]);
-    expect(rows(db, "outcome").map((row) => row.text)).not.toContain(OUTCOME_CARRIER_UNAVAILABLE_NO_ALARM);
+    const outcomes = rows(db, "outcome").map((row) => row.text);
+    expect(outcomes).toContain(OUTCOME_TURN_ABORTED);
+    expect(outcomes).not.toContain(OUTCOME_CARRIER_UNAVAILABLE_NO_ALARM);
   });
 
   it("re-runs carrier prerequisites after a rotation seals the open episode", async () => {

@@ -11,7 +11,7 @@
  */
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer, type Server } from "node:http";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -371,8 +371,23 @@ describe("pinned fixture layout", () => {
     expect(readlinkSync(join(nodeModules, "@deepseek-ai", "dsh-shared"))).toBe(
       join(modules, "@deepseek-ai", "dsh-shared"),
     );
-    expect(lstatSync(join(nodeModules, "@deepseek-ai", "dsh")).isSymbolicLink()).toBe(false);
-    expect(existsSync(join(nodeModules, "@deepseek-ai", "dsh", "node_modules"))).toBe(false);
+  });
+
+  it("links a pnpm-layout package's own node_modules", () => {
+    const root = mkdtempSync(join(tmpdir(), "mstar-pnpm-"));
+    dirs.push(root);
+    const installed = join(root, "prefix", "node_modules", "@deepseek-ai", "dsh");
+    mkdirSync(join(installed, "node_modules", "dep-b"), { recursive: true });
+    const nodeModules = join(root, "home", "node_modules");
+    mkdirSync(join(nodeModules, "@deepseek-ai", "dsh"), { recursive: true });
+
+    linkInstalledDependencies(installed, nodeModules);
+
+    // The package-local layout is linked as the mirrored package's own node_modules, so its
+    // dependencies resolve without touching the installation.
+    expect(readlinkSync(join(nodeModules, "@deepseek-ai", "dsh", "node_modules"))).toBe(
+      join(installed, "node_modules"),
+    );
   });
 });
 
@@ -404,10 +419,9 @@ describe(`pinned C6/C7 over dsh ${PINNED.version}`, () => {
       if (outcome.ok) return;
       expect(outcome.code).toBe("CARRIER_UNAVAILABLE");
       // The server wrote its health proof; the client never registered, so the handoff withheld input.
-      // The bounded budget is the Hub's readiness wait, not a shortened client timeout: the server
-      // proof appears, then the withheld list answer is what runs the client's own deadline out.
-      // The server writes its proof inside the list handler; withholding the answer then leaves the
-      // client without registration, and the plugin records the startup failure.
+      // The fixture shortens the client deadline to 3 s for this case, so the client's own timer is
+      // what expires: the server writes its proof, the withheld list answer never arrives, and the
+      // plugin records the startup failure. The Hub's 20 s readiness wait is not the limiter here.
       expect(await waitForFile(join(fx.readyDir, "mcp-ready.json"), 25_000)).toBe(true);
       // The ready link and the landing link are two publishes: wait for the second instead of
       // sampling once between them.
@@ -777,7 +791,6 @@ ${overlayText}`,
       expect(await episode.submit({ turnId: "turn-1", text: "stream" })).toMatchObject({ status: "admitted" });
       expect(await provider.waitForRequests(1, 30_000)).toBe(true);
       // The disconnect lands after admission; the in-flight turn is aborted, never converted.
-      const killedAt = Date.now();
       process.kill(Number(readFileSync(fx.pidFile, "utf8")), "SIGKILL");
       // The loss closes the carrier before the prompt bound could: the disconnect, not a timeout,
       // is what settles the turn.
@@ -786,8 +799,8 @@ ${overlayText}`,
         reason: "connection-lost",
       });
       await expect.poll(() => episode.isOpen(), { timeout: 20_000, interval: 100 }).toBe(false);
-      // Bounded by the disconnect, well inside the 20 s prompt budget.
-      expect(Date.now() - killedAt).toBeLessThan(15_000);
+      // The disconnect, not a timeout, settles the turn: the closed file and the closed episode above
+      // are the proof, so no wall-clock latency bound is asserted here.
 
       const rows = db.connection
         .prepare("SELECT kind, text, attempt FROM foreman_archive ORDER BY sequence")

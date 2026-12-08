@@ -8,7 +8,7 @@
     "task1SpikeHead": "32e29a81dfb7bc6588e31245c6d3f86b25b97604",
     "task2ReviewHead": "71351e5c01461de20cab68ecb92088135c3405a4",
     "task3ReviewHead": "34b724f014a80667ad8651dc75a1b98ac1c4fcd8",
-    "finalIntegratedHead": "4d3e6fcb2608fa53c84408a4e5143bd148d0cdca",
+    "finalIntegratedHead": "20a2fad8cc17b62856b786c479c8ff945744e531",
     "fixCommits": {
       "boundary": "fe7053b7053e2a3839bf449a3f8d92bf4424cf8c",
       "boundaryIntegrated": "54d8c83528e7bec0e108a0854b0a54d3da3f8955",
@@ -30,10 +30,14 @@
       ".mstar/sdd/33-foreman-mcp-carrier-readiness/review/qc-boundary-fix-report.md",
       ".mstar/sdd/33-foreman-mcp-carrier-readiness/review/qc-outcome-fix-report.md",
       ".mstar/sdd/33-foreman-mcp-carrier-readiness/review/qc-client-fix-report.md",
-      ".mstar/sdd/33-foreman-mcp-carrier-readiness/review/qc-consolidated.md"
+      ".mstar/sdd/33-foreman-mcp-carrier-readiness/review/qc-consolidated.md",
+      ".mstar/sdd/33-foreman-mcp-carrier-readiness/review/qc3-deadline-fix-report.md",
+      ".mstar/sdd/33-foreman-mcp-carrier-readiness/review/qc3-deadline-fix-review.md",
+      ".mstar/sdd/33-foreman-mcp-carrier-readiness/review/pr-post-fifth-propagation.md"
     ],
     "reportedFinalCounts": {
-      "source": "Main dispatch 2026-12-07 for integrated 4d3e6fc; not re-run in this Task 4 round",
+      "source": "Main dispatch 2026-12-07 for the full focused suites at integrated 4d3e6fc; not re-run in this Task 4 round",
+      "head": "4d3e6fcb2608fa53c84408a4e5143bd148d0cdca",
       "hub": 575,
       "serverTimeline": 14,
       "node": 109,
@@ -64,7 +68,16 @@
         ".mstar/sdd/33-foreman-mcp-carrier-readiness/review/qc2-admission-fix-review.md",
         ".mstar/sdd/33-foreman-mcp-carrier-readiness/review/qc2-outcome-fix-report.md",
         ".mstar/sdd/33-foreman-mcp-carrier-readiness/review/qc2-outcome-fix-review.md"
-      ]
+      ],
+      "c3": {
+        "base": "49cca7af21c4688d8b9f9b050791ce285f5ebebf",
+        "fixHead": "ae5fc9b21794c8e00318023b737b1b9c7ef8fb0a",
+        "integratedHead": "20a2fad8cc17b62856b786c479c8ff945744e531",
+        "reports": [
+          ".mstar/sdd/33-foreman-mcp-carrier-readiness/review/qc3-deadline-fix-report.md",
+          ".mstar/sdd/33-foreman-mcp-carrier-readiness/review/qc3-deadline-fix-review.md"
+        ]
+      }
     }
   },
   "environment": {
@@ -318,7 +331,7 @@
       "absent-server",
       "absent-client",
       "malformed-missing-field",
-      "malformed-tools",
+      "wrong-roster-non-array",
       "wrong-factory",
       "wrong-attempt",
       "wrong-server",
@@ -622,7 +635,7 @@
     },
     {
       "id": "terminal-first-launch-relative-admission",
-      "contract": "one 15 s budget is anchored at launch entry before setup; terminal state is checked before acceptance and resampled after every proof read and at handoff",
+      "contract": "one launch-relative admission bound is anchored at launch entry before setup; a supplied absolute deadline is authoritative over timeoutMs in every mode, and the waiter samples the clock after each proof read so a stalled read is not judged by an earlier sample; a proof first observed at or past the bound is admitted only when both post-link landing proofs fall inside the budget counted from the channel's own anchor — the attempt's launch anchor when the caller supplies the whole factory budget (the SDK channel), and this wait's own entry sample when it supplies only the deadline (the headless channel); terminal state is resampled at handoff; the SDK passes the original deadline through initialize, dual-proof acceptance and the first prompt, and the caller enforces it unless the waiter returned the explicit proof-admitted verdict",
       "tests": [
         "packages/hub/src/factory-carrier.test.ts::refuses a proof read at the deadline boundary",
         "packages/hub/src/dsh/runner.test.ts::writes no stdin when the deadline expires inside the final receipt read",
@@ -630,9 +643,12 @@
         "packages/hub/src/dsh/runner.test.ts::writes no stdin when the invalidation is published inside the final receipt read",
         "packages/hub/src/dsh/sdk-runner.test.ts::gives the carrier path one 15 s budget from the attempt's launch anchor",
         "packages/hub/src/dsh/sdk-runner.test.ts::caps the carrier initialize by the admission budget",
-        "packages/hub/src/dsh/sdk-runner.test.ts::spends launch/setup before the driver starts out of the carrier admission budget"
+        "packages/hub/src/dsh/sdk-runner.test.ts::spends launch/setup before the driver starts out of the carrier admission budget",
+        "packages/hub/src/dsh/sdk-runner.test.ts::opens and prompts a receipt whose landing proof admits it past the bound",
+        "packages/hub/src/factory-carrier.test.ts::refuses valid proofs when the explicit deadline has expired, even at timeoutMs 0",
+        "packages/hub/src/factory-carrier.test.ts::rejects valid proofs first read across the absolute deadline"
       ],
-      "acceptedEvidence": "C3 Approved and integrated at 54d8c83"
+      "acceptedEvidence": "C3 Approved at ae5fc9b and integrated at 20a2fad for the pre-proof-admission version of this contract only; its 126 focused / 6 pinned runs are that historical record, so for the proof-admitted verdict and the proof-admission cases listed above they are expected coverage at ae5fc9b, not a run. Those cases were validated in the post-fifth round at the propagated head c697585ba7f2b818415a2775aba030dd358d1234 (factory-carrier.test.ts + sdk-runner.test.ts, 2 files 106 focused tests, .mstar/sdd/33-foreman-mcp-carrier-readiness/review/pr-post-fifth-propagation.md); no pinned e2e ran at that head"
     },
     {
       "id": "structured-operator-outcome",
@@ -860,5 +876,37 @@
       "packages/hub/src/server.test.ts::refuses a retained alarm-claiming outcome when its lookup cannot be read",
       "packages/hub/src/foreman-timeline.test.ts::distinguishes an unreadable alarm from a successful absence"
     ]
+  },
+  "c3Deadline": {
+    "waiterAuthority": "a supplied absolute deadline (performance.now units) is authoritative over any timeoutMs-derived bound in every mode; timeoutMs 0/negative cannot turn an expired deadline into an immediate accept; the waiter samples the clock after every proof read and may admit a proof first observed after the bound when both post-link landing proofs fall inside the budget counted from that channel's anchor: the SDK path passes the whole factory budget (budgetMs), so its proofs are measured from the attempt's launch anchor in attempt.json; the headless path passes only the deadline, so its proofs are measured from this wait's own monotonic entry sample, with the budget taken as what the deadline leaves at that instant, i.e. the landing window is [wait entry, deadline) and a landing before wait entry is not admitted on this path; the SDK caller enforces the deadline at handoff and the first prompt unless the wait returned the explicit proof-admitted verdict (admittedAfterDeadline)",
+    "immediateMode": "timeoutMs <= 0 is a single immediate check only when no deadline is supplied; timeoutMs without a deadline remains a supported derived-bound form for timeout-only checks and relative waits (I-000268 residual R1)",
+    "sdkBinding": "openSdkSession passes the original admission.deadline to awaitCarrierReceipt, not a relative remainder; initialize, dual-proof acceptance and the first session/prompt handoff all evaluate that one launch-derived value",
+    "regressions": [
+      "packages/hub/src/dsh/sdk-runner.test.ts::opens and prompts a receipt whose landing proof admits it past the bound",
+      "packages/hub/src/factory-carrier.test.ts::refuses valid proofs when the explicit deadline has expired, even at timeoutMs 0",
+      "packages/hub/src/factory-carrier.test.ts::rejects valid proofs first read across the absolute deadline"
+    ],
+    "validation": {
+      "head": "c697585ba7f2b818415a2775aba030dd358d1234",
+      "note": "post-fifth propagation head (rebuild6/iter-8/s13) carrying the proof-admitted verdict",
+      "focusedHub": 106,
+      "pinnedE2e": null,
+      "typechecks": [
+        "node",
+        "hub",
+        "tests/e2e"
+      ],
+      "oxlint": "exit 0, no output",
+      "diffCheck": "clean",
+      "source": ".mstar/sdd/33-foreman-mcp-carrier-readiness/review/pr-post-fifth-propagation.md",
+      "historicalPreProofAdmission": {
+        "head": "ae5fc9b21794c8e00318023b737b1b9c7ef8fb0a",
+        "integratedAt": "20a2fad8cc17b62856b786c479c8ff945744e531",
+        "focusedHub": 126,
+        "pinnedE2e": 6,
+        "note": "corpus commit 16ac69d; not evidence for the proof-admitted verdict or its new sdk-runner test, and no full suite ran at 20a2fad"
+      }
+    },
+    "fullSuiteNote": "the 575/14/109/6/81/5 full verification belongs to 4d3e6fc; the C3 runs at ae5fc9b remain the pre-proof-admission record of 126 focused Hub tests plus 6 pinned e2e and node/Hub typechecks"
   }
 }

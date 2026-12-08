@@ -174,14 +174,23 @@ function exactKeys(value: unknown, allowed: readonly string[]): boolean {
   return keys.length === allowed.length && keys.every((key) => allowed.includes(key));
 }
 
+/**
+ * The closed opaque-id rule for the alarm and intent ids this log writes, and for an alarm cursor a
+ * reader re-certifies: 1–200 characters with no surrounding whitespace and no control characters.
+ * The Hub's alarm route reuses it for `afterAlarmId`.
+ */
+export function isOpaqueId(value: unknown): value is string {
+  return (
+    typeof value === "string" &&
+    value.length > 0 &&
+    value.length <= 200 &&
+    value === value.trim() &&
+    !CONTROL_CHARS.test(value)
+  );
+}
+
 function opaqueId(value: unknown, field: string): Result<string> {
-  if (
-    typeof value !== "string" ||
-    value.length === 0 ||
-    value.length > 200 ||
-    value !== value.trim() ||
-    CONTROL_CHARS.test(value)
-  ) {
+  if (!isOpaqueId(value)) {
     return err("ALARM_INVALID", `${field} must be a non-empty opaque id`, { field });
   }
   return ok(value);
