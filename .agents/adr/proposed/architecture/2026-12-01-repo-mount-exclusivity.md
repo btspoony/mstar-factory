@@ -1,6 +1,6 @@
 # ADR: Repo mount exclusivity
 
-Status: proposed — the shared mount is built and replaces the PRD's exclusive lock: one `mounts` row per factory and repository with no exclusivity column, a second factory landing on the same repository without waiting, and a locked worktree per cell on a derived `factory/<factory_id>/<cell-id>` branch under `../<repo>.worktrees/factory/`; not built are the declared-path conflict warning (nothing compares two factories' `declared_paths`), the standalone `unmanaged` log, and an evidenced `mstar worktree cleanup` report on the factory subtree, and the namespace is enforced by deriving the branch rather than by the refusal this record describes; the harness-side coordinator rule this record leans on is tracked with mstar-harness; the standalone `unmanaged` log it lists as unbuilt has no Hub-less process to run in under `proposed/architecture/2026-12-08-single-process-factory-runtime.md`, so it is dropped rather than built.
+Status: proposed — the shared mount is built and replaces the PRD's exclusive lock: one `mounts` row per factory and repository with no exclusivity column, a second factory landing on the same repository without waiting, and a locked worktree per cell on a derived `factory/<factory_id>/<cell-id>` branch under `../<repo>.worktrees/factory/`; not built are the declared-path conflict warning (nothing compares two factories' `declared_paths`), the standalone `unmanaged` log, and an evidenced `mstar worktree cleanup` report on the factory subtree, and the namespace is enforced by deriving the branch rather than by the refusal this record describes; the harness-side coordinator rule this record leans on is tracked with mstar-harness; that `unmanaged` log has no Hub-less process to run in under `proposed/architecture/2026-12-08-single-process-factory-runtime.md`, so it is dropped rather than built
 Date: 2026-12-01
 Depends on: proposed/architecture/2026-12-01-factory-and-harness-lifecycle-authority.md
 
@@ -44,7 +44,7 @@ Finally, nothing in git refuses a branch named outside a namespace; enforcement 
 - Every factory worktree lives under `../<repo>.worktrees/factory/<factory_id>/`, and `mstar worktree cleanup` run on the repository reports the factory subtree rather than ignoring it.
 - A second factory mounting the same repository succeeds without waiting, and the registry row count equals the number of mounts.
 - Two factories declaring the same path both receive a conflict warning and both proceed.
-- A standalone node creates a locked, namespaced worktree without a registry and logs `unmanaged`.
+- The branch namespace and the per-cell worktree lock hold for every mount, with or without a registry row.
 
 ## Risks
 

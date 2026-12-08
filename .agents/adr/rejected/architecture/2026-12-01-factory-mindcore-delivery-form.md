@@ -3,7 +3,7 @@
 Status: rejected — the application is a Rust application, so the constraint that made the TypeScript binding the only form — no Rust crate, no `Cargo.toml`, no binding of the factory's own — no longer holds; the Rust facade reaches `deliberate`, provider injection, a `DomainLens` and cell grants that the binding does not export, and the unpublished addon stops being a supply blocker
 Date: 2026-12-01
 Superseded by: proposed/architecture/2026-12-08-mindcore-delivery-as-an-nshm.md
-Depends on: proposed/architecture/2026-12-08-nsh-shell-and-runtime-ownership.md (Node is installed by the application for dsh; where this TypeScript binding runs is this record's open question)
+Depends on: rejected/architecture/2026-12-01-hub-node-runtime-distribution.md (Node 24 is the runtime; the binding is best-effort on Bun)
 Change request: https://github.com/42ch-dev/mindcore/issues/87
 
 ## Problem
