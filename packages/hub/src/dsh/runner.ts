@@ -39,7 +39,11 @@ export interface RunRequest {
   readonly factoryContext?: FactoryRuntimeContext;
   /** The attempt this launch must prove before its task input is written. */
   readonly carrier?: CarrierLaunch;
-  /** The readiness deadline; defaults to the carrier's own 15 s budget. */
+  /**
+   * The carrier readiness bound in milliseconds: a finite positive number, defaulting to the
+   * carrier's own 15 s budget. A non-positive or non-finite value is refused as `INVALID_REQUEST`
+   * before any spawn, because the deadline is measured from launch entry and cannot be zero.
+   */
   readonly readinessWaitMs?: number;
   /**
    * Test seam: runs immediately after the final receipt read and before the invalidation resample,
@@ -124,11 +128,17 @@ export function createRunner(target: RunnerTarget): DshRunner {
   return {
     run: async (request, cancel) => {
       const { home } = target;
-      // The one launch-relative admission bound is anchored here, before any home check, spawn, or
-      // collector work: setup time is spent from the same budget, and the handoff rechecks it.
-      const admissionDeadline = performance.now() + (request.readinessWaitMs ?? READINESS_WAIT_MS);
       // The operator's cancel outranks every launch refusal, including a changed home.
       if (isAborted(cancel)) return failure("CANCELLED", "the run was cancelled before it started", "", "", undefined);
+      // The readiness bound is launch-relative, so a non-positive wait could only expire before the
+      // first check: it is a caller error, refused before any spawn rather than a silent refusal.
+      const wait = request.readinessWaitMs;
+      if (wait !== undefined && (!Number.isFinite(wait) || wait <= 0)) {
+        return failure("INVALID_REQUEST", "readinessWaitMs must be a finite positive number", "", "", undefined);
+      }
+      // The one launch-relative admission bound is anchored here, before any home check, spawn, or
+      // collector work: setup time is spent from the same budget, and the handoff rechecks it.
+      const admissionDeadline = performance.now() + (wait ?? READINESS_WAIT_MS);
       try {
         home.verify();
       } catch (error) {
@@ -147,7 +157,6 @@ export function createRunner(target: RunnerTarget): DshRunner {
       }
       const invalid = invalidLimit(request);
       if (invalid !== undefined) return failure("INVALID_REQUEST", invalid, "", "", undefined);
-
       const stdoutLimit = request.stdoutLimitBytes ?? OUTPUT_LIMIT_BYTES;
       let child: TreeChild;
       try {
@@ -182,6 +191,9 @@ export function createRunner(target: RunnerTarget): DshRunner {
       // registered generation. A missing tree ends the wait early. The deadline anchored at launch
       // entry is handed to the wait and to the pre-input recheck: neither starts a second window.
       let carrierReady = true;
+      // A verdict the post-link landing proof admitted past the bound already spent the deadline:
+      // the handoff may recheck its proofs and the terminal conditions, never that same bound.
+      let proofAdmitted = false;
       let exited = false;
       if (request.carrier !== undefined) {
         void child.exited.then(
@@ -201,17 +213,21 @@ export function createRunner(target: RunnerTarget): DshRunner {
           stop: () => exited,
         });
         carrierReady = verdict.ok;
+        proofAdmitted = verdict.ok && verdict.admittedAfterDeadline === true;
         if (!carrierReady) child.terminate("SIGKILL");
       }
 
       // The admission checks repeat immediately before the input, against the same launch-relative
       // deadline: a cancel, a dead tree, a crossed deadline, or a closed receipt that landed after
       // the read must not be outrun by the task input. `acceptCarrierReady` is the last read, so the
-      // terminal conditions are resampled after it rather than only before it.
+      // terminal conditions are resampled after it rather than only before it. A proof-admitted
+      // verdict already satisfied that deadline, so only its proofs and terminal conditions hold.
       if (carrierReady && request.carrier !== undefined) {
         const carrier = request.carrier;
         const blocked = (): boolean =>
-          cancel?.aborted === true || exited || admissionExpired(admissionDeadline);
+          cancel?.aborted === true ||
+          exited ||
+          (!proofAdmitted && admissionExpired(admissionDeadline));
         carrierReady = false;
         if (!blocked()) {
           // The final receipt read. Everything that can invalidate it is resampled immediately

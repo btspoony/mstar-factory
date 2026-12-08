@@ -29,7 +29,8 @@ export { READINESS_WAIT_MS };
  * Waits for both ready proofs and no closed receipt. A stale attempt directory was reset by the Hub
  * before launch, so only this attempt's own processes can write the accepted files. Cancellation, a
  * dead channel, and the launch-relative deadline are terminal: a matching proof first seen after any
- * of them cannot reopen admission. `timeoutMs: 0` is an explicit single immediate check.
+ * of them cannot reopen admission. `timeoutMs: 0` is an explicit single immediate check only when no
+ * absolute `deadline` is supplied; an explicitly supplied deadline always bounds the read.
  *
  * A proof first observed at the bound is still admitted when it proves timely arrival: the writer's
  * landing proof (`mcp-landed.json`, `dsh-landed.json`; sampled from `process.hrtime` on the same host
@@ -38,7 +39,9 @@ export { READINESS_WAIT_MS };
  * anchor in `attempt.json` (the SDK channel, where `initialize` spends the same budget), while its
  * absence measures this wait from its own monotonic start (the headless channel). Neither the wall
  * clock nor a filesystem timestamp takes part, so a stepped clock cannot change the verdict, and a
- * missing, partial or foreign proof fails closed.
+ * missing, partial or foreign proof fails closed. That admission returns
+ * `admittedAfterDeadline: true`, because the caller's own bound check would otherwise discard a proof
+ * the landing time just admitted.
  */
 export async function awaitCarrierReady(input: {
   readonly readyDir: string;
@@ -67,13 +70,23 @@ export async function awaitCarrierReady(input: {
   const pollMs = input.pollMs ?? 50;
   const readCarrier =
     input.readCarrier ?? (() => acceptCarrierReady(input.readyDir, input.expected));
+  // An explicit absolute bound is authoritative: `timeoutMs` can neither bypass it nor extend it,
+  // so only a timeout-only immediate request (no deadline) may skip the bound checks.
   const immediate = input.deadline === undefined && timeoutMs <= 0;
   // `performance.now()` is monotonic: a wall-clock jump cannot extend the admission bound.
-  const deadline = input.deadline ?? performance.now() + Math.max(0, timeoutMs);
-  // Sub-millisecond remainders from the caller's own budget are floored, never rounded up.
-  const budgetNs = BigInt(Math.max(0, Math.floor(input.budgetMs ?? timeoutMs))) * 1_000_000n;
-  // A local wait is anchored where it starts; a launch-wide budget is anchored in `attempt.json`.
+  const startedAt = performance.now();
+  const deadline = input.deadline ?? startedAt + Math.max(0, timeoutMs);
+  // A local wait anchors its proof on the monotonic clock, so the cut-off is derived from a
+  // `performance.now()` sample taken beside that anchor — never from a separate earlier one: a pause
+  // between two samples would shift the proof window. The sample after the anchor can only shorten
+  // the window, and a partly consumed or already crossed bound leaves less of it, so both fail closed.
   const localAnchorNs = input.budgetMs === undefined ? (input.nowNs ?? monotonicNs)() : null;
+  const anchoredAt = localAnchorNs === null ? 0 : performance.now();
+  // A launch-wide budget is the caller's whole budget from the attempt anchor; a local wait owns only
+  // what its own bound leaves at the anchored instant.
+  const budgetMs = input.budgetMs ?? Math.max(0, deadline - anchoredAt);
+  // Sub-millisecond remainders from the caller's own budget are floored, never rounded up.
+  const budgetNs = BigInt(Math.max(0, Math.floor(budgetMs))) * 1_000_000n;
   for (;;) {
     const terminal = terminalRefusal(input);
     if (terminal !== null) return { ok: false, reason: terminal };
@@ -92,7 +105,7 @@ export async function awaitCarrierReady(input: {
       // when every accepted receipt landed inside the budget counted from that budget's anchor.
       const anchorNs = localAnchorNs ?? readAttemptAnchorNs(input.readyDir);
       return landedInBudget(input.readyDir, input.expected, anchorNs, budgetNs)
-        ? verdict
+        ? { ok: true, admittedAfterDeadline: true }
         : { ok: false, reason: "expired" };
     }
     if (immediate) return verdict;
@@ -112,10 +125,14 @@ function landedInBudget(
   anchorNs: bigint | null,
   budgetNs: bigint,
 ): boolean {
-  if (anchorNs === null) return false;
+  // A zero window proves nothing: a landing exactly at the anchor is not evidence that the proof was
+  // published inside a window, so an already-exhausted budget refuses every bound-time proof.
+  if (anchorNs === null || budgetNs <= 0n) return false;
   for (const landedPath of [serverLandingPath(readyDir), clientLandingPath(readyDir)]) {
     const landedNs = readLandingNs(landedPath, expected);
-    if (landedNs === null || landedNs < anchorNs || landedNs - anchorNs > budgetNs) return false;
+    // Strictly after the anchor and strictly before the cutoff: the budget is what is left of the
+    // window, so a landing at either edge is not inside it.
+    if (landedNs === null || landedNs <= anchorNs || landedNs - anchorNs >= budgetNs) return false;
   }
   return true;
 }

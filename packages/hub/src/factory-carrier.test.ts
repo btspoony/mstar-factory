@@ -316,7 +316,7 @@ describe("awaitCarrierReceipt", () => {
       await vi.advanceTimersByTimeAsync(990);
       land(attempt, anchorNs + 990_000_000n);
       await vi.advanceTimersByTimeAsync(10);
-      await expect(waiting).resolves.toEqual({ ok: true });
+      await expect(waiting).resolves.toEqual({ ok: true, admittedAfterDeadline: true });
     } finally {
       vi.useRealTimers();
     }
@@ -425,7 +425,7 @@ describe("awaitCarrierReceipt", () => {
       vi.setSystemTime(started - 30_000);
       land(attempt, anchorNs + 990_000_000n);
       await vi.advanceTimersByTimeAsync(10);
-      await expect(waiting).resolves.toEqual({ ok: true });
+      await expect(waiting).resolves.toEqual({ ok: true, admittedAfterDeadline: true });
     } finally {
       vi.useRealTimers();
     }
@@ -535,7 +535,136 @@ describe("awaitCarrierReceipt", () => {
       await vi.advanceTimersByTimeAsync(990);
       land(attempt, 5_990_000_000n);
       await vi.advanceTimersByTimeAsync(10);
-      await expect(waiting).resolves.toEqual({ ok: true });
+      await expect(waiting).resolves.toEqual({ ok: true, admittedAfterDeadline: true });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("refuses a proof landed past the absolute deadline a late-starting wait was handed", async () => {
+    // The headless channel hands its own absolute deadline and no launch-wide budget. The wait
+    // starts 8 s in, so it must bound the proof by what is left of its own window, never by a fresh
+    // `timeoutMs` re-anchored at this start.
+    const attempt = anchored(5_000_000_000n);
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance", "Date"] });
+    try {
+      await vi.advanceTimersByTimeAsync(8_000);
+      const waiting = awaitCarrierReceipt({
+        readyDir: attempt.readyDir,
+        expected: attempt.expected,
+        deadline: performance.now() + 7_000,
+        pollMs: 10,
+        nowNs: () => 5_000_000_000n,
+      });
+      await vi.advanceTimersByTimeAsync(6_990);
+      // 7.5 s after the anchored start: past the 7 s the handed deadline allows.
+      land(attempt, 12_500_000_000n);
+      await vi.advanceTimersByTimeAsync(10);
+      await expect(waiting).resolves.toEqual({ ok: false, reason: "expired" });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("admits a proof landed inside the absolute deadline a late-starting wait was handed", async () => {
+    const attempt = anchored(5_000_000_000n);
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance", "Date"] });
+    try {
+      await vi.advanceTimersByTimeAsync(8_000);
+      const waiting = awaitCarrierReceipt({
+        readyDir: attempt.readyDir,
+        expected: attempt.expected,
+        deadline: performance.now() + 7_000,
+        pollMs: 10,
+        nowNs: () => 5_000_000_000n,
+      });
+      await vi.advanceTimersByTimeAsync(6_990);
+      // 6.9 s after the anchored start: inside the handed 7 s window.
+      land(attempt, 11_900_000_000n);
+      await vi.advanceTimersByTimeAsync(10);
+      await expect(waiting).resolves.toEqual({ ok: true, admittedAfterDeadline: true });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("expires the wait at the explicit deadline after an anchor sample pause", async () => {
+    // The wait's start sample and its proof anchor are two clock reads. A pause between them shifts
+    // the proof window unless the cutoff comes from the performance sample taken beside the anchor:
+    // the pause consumes that window and the following polls then expire at the explicit deadline.
+    // The anchor sample itself does not cross the deadline, and this case does not evaluate a late
+    // landing — "refuses a receipt landed after the budget even when it is observed at the bound"
+    // covers that through the read seam and fails if the landing bound is broken.
+    const attempt = anchored(5_000_000_000n);
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance", "Date"] });
+    try {
+      await vi.advanceTimersByTimeAsync(8_000);
+      const nowNs = (): bigint => {
+        vi.advanceTimersByTime(2_000);
+        return 5_000_000_000n;
+      };
+      const waiting = awaitCarrierReceipt({
+        readyDir: attempt.readyDir,
+        expected: attempt.expected,
+        deadline: performance.now() + 7_000,
+        pollMs: 10,
+        nowNs,
+      });
+      await vi.advanceTimersByTimeAsync(4_990);
+      // 5.5 s after the anchor: inside the un-adjusted 7 s window, past the 5 s the deadline leaves
+      // once the 2 s pause is charged to the proof window.
+      land(attempt, 10_500_000_000n);
+      await vi.advanceTimersByTimeAsync(10);
+      await expect(waiting).resolves.toEqual({ ok: false, reason: "expired" });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("fails closed when the anchor sample itself lands past the handed deadline", async () => {
+    const attempt = anchored(5_000_000_000n);
+    land(attempt, 6_000_000_000n);
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance", "Date"] });
+    try {
+      await vi.advanceTimersByTimeAsync(8_000);
+      const nowNs = (): bigint => {
+        // The 9 s pause exceeds the 7 s the deadline allows: no proof window is left at all.
+        vi.advanceTimersByTime(9_000);
+        return 5_000_000_000n;
+      };
+      const waiting = awaitCarrierReceipt({
+        readyDir: attempt.readyDir,
+        expected: attempt.expected,
+        deadline: performance.now() + 7_000,
+        pollMs: 10,
+        nowNs,
+      });
+      await expect(waiting).resolves.toEqual({ ok: false, reason: "expired" });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("refuses a zero-window landing at the anchor once the anchor sample crossed the deadline", async () => {
+    const attempt = anchored(5_000_000_000n);
+    land(attempt, 5_000_000_000n);
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance", "Date"] });
+    try {
+      await vi.advanceTimersByTimeAsync(8_000);
+      const nowNs = (): bigint => {
+        // The 9 s pause leaves nothing of the 7 s deadline, so the window is zero.
+        vi.advanceTimersByTime(9_000);
+        return 5_000_000_000n;
+      };
+      const waiting = awaitCarrierReceipt({
+        readyDir: attempt.readyDir,
+        expected: attempt.expected,
+        deadline: performance.now() + 7_000,
+        pollMs: 10,
+        nowNs,
+      });
+      // Nothing is left of the window, so even a landing exactly at the anchor is not inside it.
+      await expect(waiting).resolves.toEqual({ ok: false, reason: "expired" });
     } finally {
       vi.useRealTimers();
     }
@@ -614,7 +743,7 @@ describe("awaitCarrierReceipt", () => {
       // A wait anchored budget (the remaining 7 s, or the ~10 ms left) would refuse it.
       land(attempt, anchorNs + 14_000_000_000n);
       await vi.advanceTimersByTimeAsync(10);
-      await expect(waiting).resolves.toEqual({ ok: true });
+      await expect(waiting).resolves.toEqual({ ok: true, admittedAfterDeadline: true });
     } finally {
       vi.useRealTimers();
     }
@@ -651,7 +780,7 @@ describe("awaitCarrierReceipt", () => {
       expect(readLandingNs(clientLandingPath(attempt.readyDir), attempt.expected)).toBe(5_700_000_000n);
       // The only poll left falls due exactly at the shared deadline, so the verdict is the proof.
       await vi.advanceTimersByTimeAsync(10);
-      await expect(waiting).resolves.toEqual({ ok: true });
+      await expect(waiting).resolves.toEqual({ ok: true, admittedAfterDeadline: true });
     } finally {
       clock.mockRestore();
       vi.useRealTimers();
@@ -848,6 +977,59 @@ describe("dual-proof admission", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it("refuses valid proofs when the explicit deadline has expired, even at timeoutMs 0", async () => {
+    const attempt = carrier().attempt("episode-1:1");
+    writeServer(attempt.readyDir, "episode-1:1");
+    writeClient(attempt.readyDir, "episode-1:1");
+
+    // A zero or negative timeout cannot turn an expired absolute bound into an immediate accept.
+    for (const timeoutMs of [0, -1]) {
+      await expect(
+        awaitCarrierReceipt({
+          readyDir: attempt.readyDir,
+          expected: attempt.expected,
+          timeoutMs,
+          deadline: performance.now() - 1,
+        }),
+      ).resolves.toEqual({ ok: false, reason: "expired" });
+    }
+    // The proofs themselves are valid: only the bound refused them.
+    expect(acceptCarrierReady(attempt.readyDir, attempt.expected)).toEqual({ ok: true });
+    // A timeout-only immediate check keeps its meaning; no deadline is supplied here.
+    await expect(
+      awaitCarrierReceipt({ readyDir: attempt.readyDir, expected: attempt.expected, timeoutMs: 0 }),
+    ).resolves.toEqual({ ok: true });
+  });
+
+  it("rejects valid proofs first read across the absolute deadline", async () => {
+    const attempt = carrier().attempt("episode-1:1");
+    writeServer(attempt.readyDir, "episode-1:1");
+    writeClient(attempt.readyDir, "episode-1:1");
+    const deadline = performance.now() + 1_000;
+    let samples = 0;
+    // Every sample reads the bound as crossed, so the accepted read must be rejected by the resample
+    // rather than returned as readiness; the writers recorded no landing proof to admit it.
+    const spy = vi.spyOn(performance, "now").mockImplementation(() => {
+      samples += 1;
+      return deadline;
+    });
+    try {
+      await expect(
+        awaitCarrierReceipt({
+          readyDir: attempt.readyDir,
+          expected: attempt.expected,
+          timeoutMs: 500,
+          deadline,
+          pollMs: 10,
+        }),
+      ).resolves.toEqual({ ok: false, reason: "expired" });
+    } finally {
+      spy.mockRestore();
+    }
+    expect(samples).toBeGreaterThanOrEqual(1);
+    expect(acceptCarrierReady(attempt.readyDir, attempt.expected)).toEqual({ ok: true });
   });
 
   it("writes the closed receipt once and refuses to replace it with another reason", () => {

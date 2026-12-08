@@ -443,12 +443,27 @@ describe("carrier readiness gate", () => {
   /**
    * The fake dsh proves ordering itself: any stdin before both proofs is a violation. `ack` chooses
    * whether the client acknowledgement is written at all, which is the withheld-tools-list case.
+   * `land` chooses when the landing proofs appear: after the receipt they prove, as production does;
+   * before the client receipt, so a test cannot observe a complete receipt pair without them; or
+   * never, which is the proof a bound-time observation may not fall back on.
    */
   function writeReadinessBin(options: {
     readonly delayMs: number;
     readonly tools?: readonly string[];
     readonly ack?: "client" | "none";
+    readonly land?: "after" | "before" | "none";
   }): void {
+    const land = options.land ?? "after";
+    const serverReceipt = `writeFileSync(dir + "/mcp-ready.json", receipt);`;
+    const clientReceipt = options.ack === "none" ? "" : `writeFileSync(dir + "/dsh-ready.json", receipt);`;
+    const serverLanding = `writeFileSync(dir + "/mcp-landed.json", landing());`;
+    const clientLanding = options.ack === "none" ? "" : `writeFileSync(dir + "/dsh-landed.json", landing());`;
+    const writes =
+      land === "none"
+        ? [serverReceipt, clientReceipt]
+        : land === "before"
+          ? [serverLanding, clientLanding, serverReceipt, clientReceipt]
+          : [serverReceipt, serverLanding, clientReceipt, clientLanding];
     writeBin(`
 const { existsSync, readFileSync, writeFileSync } = require("node:fs");
 const dir = process.env.MSTAR_FACTORY_READY_DIR;
@@ -461,26 +476,25 @@ process.stdin.on("data", (chunk) => {
   if (!ready) writeFileSync(dir + "/violation", "stdin before ready");
   input += chunk;
 });
-${options.delayMs < 0 ? "" : `setTimeout(() => { ready = true; const receipt = JSON.stringify({
-  factoryId: process.env.MSTAR_FACTORY_ID,
-  attemptId,
-  serverName: "factory",
-  protocolVersion: "2025-11-25",
-  tools: ${JSON.stringify(options.tools ?? ["escalate_to_human"])},
-  readyAt: new Date().toISOString(),
-}); writeFileSync(dir + "/mcp-ready.json", receipt); writeFileSync(dir + "/mcp-landed.json", JSON.stringify({
-  factoryId: process.env.MSTAR_FACTORY_ID,
-  attemptId,
-  serverName: "factory",
-  protocolVersion: "2025-11-25",
-  landedNs: process.hrtime.bigint().toString(),
-})); ${options.ack === "none" ? "" : `writeFileSync(dir + "/dsh-ready.json", receipt); writeFileSync(dir + "/dsh-landed.json", JSON.stringify({
-  factoryId: process.env.MSTAR_FACTORY_ID,
-  attemptId,
-  serverName: "factory",
-  protocolVersion: "2025-11-25",
-  landedNs: process.hrtime.bigint().toString(),
-}));`} }, ${options.delayMs});`}
+${options.delayMs < 0 ? "" : `setTimeout(() => {
+  ready = true;
+  const receipt = JSON.stringify({
+    factoryId: process.env.MSTAR_FACTORY_ID,
+    attemptId,
+    serverName: "factory",
+    protocolVersion: "2025-11-25",
+    tools: ${JSON.stringify(options.tools ?? ["escalate_to_human"])},
+    readyAt: new Date().toISOString(),
+  });
+  const landing = () => JSON.stringify({
+    factoryId: process.env.MSTAR_FACTORY_ID,
+    attemptId,
+    serverName: "factory",
+    protocolVersion: "2025-11-25",
+    landedNs: process.hrtime.bigint().toString(),
+  });
+  ${writes.join("\n  ")}
+}, ${options.delayMs});`}
 process.stdin.on("end", () => {
   process.stdout.write(JSON.stringify({ input, violation: existsSync(dir + "/violation") }));
 });
@@ -503,6 +517,61 @@ process.stdin.on("end", () => {
     expect(outcome.ok).toBe(true);
     if (!outcome.ok) return;
     expect(JSON.parse(outcome.stdout)).toEqual({ input: "task input", violation: false });
+  });
+
+  it("refuses a non-positive readiness bound before spawning", async () => {
+    // The bound is launch-relative: zero or negative can only expire before the first check, so it
+    // is a caller error rather than a proof that is refused after the child already exists.
+    const marker = join(base, "spawned-for-invalid-wait");
+    writeBin(`require("node:fs").writeFileSync(${JSON.stringify(marker)}, "1");`);
+
+    for (const readinessWaitMs of [0, -1, Number.NaN, Number.POSITIVE_INFINITY]) {
+      const outcome = await runner.run({
+        args: [],
+        deadlineMs: 10_000,
+        carrier: launch(),
+        factoryContext: factoryContext(),
+        readinessWaitMs,
+      });
+      expect(outcome.ok, String(readinessWaitMs)).toBe(false);
+      if (outcome.ok) return;
+      expect(outcome.code, String(readinessWaitMs)).toBe("INVALID_REQUEST");
+      expect(outcome.message).toContain("readinessWaitMs");
+    }
+    expect(existsSync(marker)).toBe(false);
+  });
+
+  it("writes the task input when a landing proof admits a receipt first observed at the bound", async () => {
+    // Both landing proofs are published before the receipts they prove, so the pair is never
+    // observable without them. Every clock sample taken after that pair is 10 s ahead, so the first
+    // observation of it already lies past the 4 s launch bound; the landings were sampled inside the
+    // budget, so the wait admits the proof and the handoff, which may not recheck the bound that
+    // verdict already satisfied, writes the input.
+    writeReadinessBin({ delayMs: 20, land: "before" });
+    const carrier = launch();
+    const realNow = performance.now.bind(performance);
+    const clientProof = join(carrier.readyDir, "dsh-ready.json");
+    const spy = vi.spyOn(performance, "now").mockImplementation(() => {
+      const real = realNow();
+      return existsSync(clientProof) ? real + 10_000 : real;
+    });
+    try {
+      const outcome = await runner.run({
+        args: [],
+        stdin: "task input",
+        deadlineMs: 10_000,
+        carrier,
+        factoryContext: factoryContext(),
+        readinessWaitMs: 4_000,
+      });
+
+      expect(outcome.ok).toBe(true);
+      if (!outcome.ok) return;
+      expect(JSON.parse(outcome.stdout)).toEqual({ input: "task input", violation: false });
+      expect(outcome.stdinWritten).toBe("task input".length);
+    } finally {
+      spy.mockRestore();
+    }
   });
 
   it("writes no stdin when the receipt never arrives and kills the tree", async () => {
@@ -636,12 +705,13 @@ process.stdin.on("end", () => {
     expect(outcome.stdout).not.toContain("task input");
   });
 
-  it("writes no stdin when the deadline crosses during the read", async () => {
-    writeReadinessBin({ delayMs: 0 });
+  it("writes no stdin when the deadline crosses during the read without a landing proof", async () => {
+    // The receipts appear without their post-link landing proofs, and the clock jumps past the
+    // admission bound the moment the pair exists: the read succeeded, but nothing proves the pair
+    // timely, so the at-bound observation is refused instead of admitted.
+    writeReadinessBin({ delayMs: 0, land: "none" });
     const carrier = launch();
     const realNow = performance.now.bind(performance);
-    // The clock jumps past the admission bound the moment both proofs exist: the read succeeded,
-    // but the handoff recheck must see the crossed launch-relative deadline.
     let crossed = false;
     const spy = vi.spyOn(performance, "now").mockImplementation(() => {
       if (!crossed && existsSync(join(carrier.readyDir, "dsh-ready.json"))) crossed = true;
