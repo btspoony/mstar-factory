@@ -1,6 +1,6 @@
 # ADR: Onboarding sign-in through dsh's own account service, hosted by a dedicated sign-in profile
 
-Status: proposed — the dsh profile/plug-in, Hub bridge and desktop sign-in/manual-retry slice are implemented and evidenced; automatic credential-rejection recovery, a production Foreman turn and an end-to-end onboarding/first-turn proof remain unimplemented, so the broader decision is not yet standing; the implemented Hub bridge and desktop sign-in slice are built on the gateway and the shell this branch replaces, so they are re-homed rather than extended
+Status: proposed — the dsh profile/plug-in, Hub bridge and desktop sign-in/manual-retry slice are implemented and evidenced; automatic credential-rejection recovery, a production Foreman turn and an end-to-end onboarding/first-turn proof remain unimplemented, so the broader decision is not yet standing; the implemented Hub bridge and desktop sign-in slice are built on the gateway and the shell that `proposed/architecture/2026-12-08-single-process-factory-runtime.md` and `proposed/architecture/2026-12-08-nsh-shell-and-runtime-ownership.md` replace, so they are re-homed rather than extended
 Date: 2026-12-01
 Depends on: proposed/architecture/2026-12-01-foreman-dsh-embedding-channel.md, implemented/process/2026-12-01-dsh-version-pin-and-composition-assert.md, proposed/architecture/2026-12-08-single-process-factory-runtime.md, proposed/architecture/2026-12-08-nsh-shell-and-runtime-ownership.md
 

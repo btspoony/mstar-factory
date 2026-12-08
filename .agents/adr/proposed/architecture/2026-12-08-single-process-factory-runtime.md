@@ -21,7 +21,7 @@ The weight is not only runtime. A contributor working on the factory today build
 
 **One process.** The application owns the Hub's services — the durable state store, the alarm log, the factory registry and the event bus — and every factory node as a task inside it. The pet and the console are windows of the same process and read the bus directly.
 
-**No local gateway, and a bus that stays open to one.** The event bus is an interface with an in-process implementation: windows and factory tasks call it directly. Nothing listens, and there is no bearer, no origin allowlist, no `hub.token` and no fixed port — the archived gateway was one transport, chosen for one client. A consumer outside the process reaches the same interface through a transport adapter that adds no change to the bus and none to factory logic; no adapter ships in this change. Which transports exist — a local web service, SPOKE Connect, a command-line client over a local IPC channel — is decided with the consumer that needs one, and every adapter carries its own admission rule, because a caller from outside the process is not a trusted caller.
+**No local gateway, and a bus that stays open to one.** The event bus is an interface with an in-process implementation: windows and factory tasks call it directly. Nothing listens, and there is no bearer, no origin allowlist, no `hub.token` and no fixed port — the archived gateway was one transport, chosen for one client. A consumer outside the process reaches the same interface through a transport adapter that adds no change to the bus and none to factory logic; the application ships no adapter and opens no listener. Which transports exist — a local web service, SPOKE Connect, a command-line client over a local IPC channel — is decided with the consumer that needs one, and every adapter carries its own admission rule, because a caller from outside the process is not a trusted caller.
 
 **No node channel and no re-adoption.** A node is a task. It cannot outlive the process, so there is no `detached` process group, no `node.sock`, no reconnect handshake, no pid/epoch recovery of a surviving node, and no standalone Hub-less mode. What the Hub arbitrates it arbitrates in memory and records in its own store.
 
@@ -47,7 +47,7 @@ The weight is not only runtime. A contributor working on the factory today build
 
 - A running park shows one application process plus its dsh children; there is no Hub process, no node process, and nothing listening on `127.0.0.1:4270`.
 - A repository-wide search finds no `hub.token`, no `ws://127.0.0.1:4270`, no `node.sock`, no launchd plist and no systemd unit.
-- The bus is an interface a transport adapter can bind to without changing the bus or any factory logic; no adapter and no listener ship in this change, and adding one later is a change to the adapter alone.
+- The bus is an interface a transport adapter can bind to without changing the bus or any factory logic; the application ships no adapter and opens no listener, and adding one later is a change to the adapter alone.
 - The console and the pet read factory state through in-process calls; no socket, no token file and no `Authorization` header exists in the source.
 - Closing every window leaves the process running and the factories continue; quitting from the tray ends it.
 - Killing the application leaves the cell terminals in the user's `hc` core alive; on restart the application re-attaches to them by `cell_id` label, and no terminal is created twice.
