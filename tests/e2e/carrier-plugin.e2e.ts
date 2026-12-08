@@ -99,7 +99,7 @@ interface Provider {
 }
 
 /** A loopback chat-completions provider: the one network peer of a pinned turn. */
-async function startProvider(options: { readonly stall?: boolean } = {}): Promise<Provider> {
+async function startProvider(): Promise<Provider> {
   let count = 0;
   const server: Server = createServer((request, response) => {
     if (request.url?.endsWith("/models")) {
@@ -113,7 +113,6 @@ async function startProvider(options: { readonly stall?: boolean } = {}): Promis
     request.resume();
     request.on("end", () => {
       count += 1;
-      if (options.stall === true) return;
       response.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache" });
       const chunk = (choices: readonly object[]): string =>
         `data: ${JSON.stringify({
@@ -224,7 +223,6 @@ function isTurnStart(frame: Record<string, unknown>): boolean {
 /** Launch the pinned sdk profile with the factory row, a mock LLM, and this attempt's receipts. */
 async function startRig(options: {
   readonly withholdList?: boolean;
-  readonly stallProvider?: boolean;
   readonly ackClientProof?: boolean;
   readonly barrier?: boolean;
 } = {}): Promise<Rig> {
@@ -244,7 +242,7 @@ async function startRig(options: {
   );
 
   const server = writeMcpServer(dir, { withholdList: options.withholdList === true });
-  const provider = await startProvider(options.stallProvider === true ? { stall: true } : {});
+  const provider = await startProvider();
   // The barrier mounts ahead of the carrier row and forces the loss inside the real pre-step
   // listener: it kills the MCP child, waits for the plugin's own invalidation, then hands the step
   // to the rest of the waterfall and records the factory listener's exact decision.
@@ -556,7 +554,7 @@ describe(`factory carrier over pinned dsh ${DSH_PIN.version}`, () => {
       // The pinned runtime acknowledges `session/prompt` before dispatch, so the refusal is the
       // waterfall's own recorded decision, not a JSON-RPC error frame.
       expect("result" in answer).toBe(true);
-      expect(rig.provider.requests()).toBeLessThanOrEqual(1);
+      expect(rig.provider.requests()).toBe(0);
       expect(JSON.parse(readFileSync(join(rig.readyDir, "dsh-closed.json"), "utf8"))).toMatchObject({
         reason: "connection-lost",
       });
