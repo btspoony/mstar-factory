@@ -4,7 +4,7 @@
 - **Base:** `7220183d5c1dfe6163d9c76491185c3068b17b4a`, worktree `native-shell-i292-i293`, branch `feature/native-shell-i292-i293`
 - **Date:** 2026-12-08
 - **Kind:** read-only inventory. No production code, dependency, ADR status or configuration was changed.
-- **Verdict:** the port is feasible. 734 classified rows over 46 files — 575 have no TSX counterpart and need Rust, 43 are bounded TSX edits, 39 are `Buffer` and need nothing, 47 name an API without using one, 20 run inside dsh's Node, 10 are deleted transport. Three Rust module crates (`mstar-fs`, `mstar-store`, `mstar-proc`) carry the Rust half; the Rust/TSX line falls where the synchronous store, the synchronous filesystem and process supervision are, not where the domain logic is.
+- **Verdict:** the port is feasible. 982 classified rows over 46 files — 824 have no TSX counterpart and need Rust, 43 are bounded TSX edits, 38 are `Buffer` and need nothing, 47 name an API without using one, 20 run inside dsh's Node, 10 are deleted transport. Three Rust module crates (`mstar-fs`, `mstar-store`, `mstar-proc`) carry the Rust half; the Rust/TSX line falls where the synchronous store, the synchronous filesystem and process supervision are, not where the domain logic is.
 
 ## 1. Scope and method
 
@@ -37,29 +37,30 @@ That is **241 matches on 230 lines across 46 files**. On its own it is a *file* 
 
 **Level 2 — the bound call sites.** This is the inventory. For every file that imports one of the four importable families (`node:fs`, `node:fs/promises`, `node:sqlite`, `node:child_process`, `ws`) the statement is parsed — including `as` aliases (none exist today) — and **every use of each imported binding in that file becomes a row**, whether or not the line matches the level-1 pattern. `Buffer` and `process` are globals, so every use in a production file becomes a row. A line that *names* an API without using it — a comment, a `"./process.ts"` specifier, a dsh config string literal — becomes an `artifact` row.
 
-Result: **734 classified rows over 127 symbol keys**.
+Result: **982 classified rows over 134 symbol keys**.
 
 | Kind | Rows | What it is |
 |---|---:|---|
 | `import` | 154 | one per bound name, located on the statement's `from "…"` line |
-| `use` | 533 | one per occurrence of a bound name or a global, on a line that is not the import statement |
+| `use` | 532 | one per occurrence of a bound name or a global, on a line that is not the import statement |
+| `stmt` | 249 | one per SQLite statement operation, with the handle it runs on (§3.5) |
 | `artifact` | 47 | the named non-API hits: 33 comments, 9 module specifiers, 5 dsh config string literals |
 
 | Context | Rows | Meaning |
 |---|---:|---|
-| `nsh` | 711 | code that must run in the NSH application |
+| `nsh` | 959 | code that must run in the NSH application |
 | `dsh-hosted` | 23 | code that runs inside dsh's Node process (§3.3), class `H` |
 
 | Class | Rows | Meaning |
 |---|---:|---|
-| `R` | 575 | No TSX API can do it; a Rust nshm must own it |
+| `R` | 824 | No TSX API can do it; a Rust nshm must own it |
 | `A` | 43 | A standard module has the API with a different name, value or option; bounded TSX edit |
 | `N` | 47 | Scan hit that is not an API use |
-| `D` | 39 | `Buffer`, a global in NSH with the same API |
+| `D` | 38 | `Buffer`, a global in NSH with the same API |
 | `H` | 20 | Runs inside dsh's Node; not NSH code |
 | `X` | 10 | Deleted transport |
 
-Every count here is the checker's, not hand arithmetic: §13 re-derives all 734 rows from the sources and fails on any difference.
+Every count here is the checker's, not hand arithmetic: §13 re-derives all 982 rows from the sources and fails on any difference.
 
 ### 1.3 Row grammar and legend
 
@@ -74,13 +75,13 @@ Every count here is the checker's, not hand arithmetic: §13 re-derives all 734 
 
 ## 2. Headline findings
 
-1. **The port touches almost everything.** 46 files hold 154 imported bindings and 533 uses of those bindings plus the two globals, giving **734 classified rows over 127 symbol keys**: 575 need Rust, 43 are one-line TSX edits, 39 are `Buffer` and need nothing, 47 name an API without using one, 20 run inside dsh's Node, 10 vanish with the gateway.
-2. **`node:sqlite` has no counterpart.** The eleven standard modules are `buffer`, `crypto`, `path`, `url`, `zlib`, `os`, `console`, `fs/promises`, `process`, `net`, `websocket`. There is no SQLite module, so all three store owners are Rust (`rusqlite` in `mstar-store`). This validates the shell ADR's "state store in Rust" and contradicts its "domain logic in the shell's own TypeScript" for everything that reads a store synchronously: `packages/node/src/workspace/*` is synchronous by construction (`DatabaseSync`), and its callers depend on that (`settlePendingEscalation`, the `Atomics.wait` sleep in `workspace/factory-tools.ts:259-262`).
+1. **The port touches almost everything.** 46 files hold 154 imported bindings, 532 uses of those bindings plus the two globals, and 249 SQLite statement operations, giving **982 classified rows over 134 symbol keys**: 824 need Rust, 43 are one-line TSX edits, 38 are `Buffer` and need nothing, 47 name an API without using one, 20 run inside dsh's Node, 10 vanish with the gateway.
+2. **`node:sqlite` has no counterpart.** The eleven standard modules are `buffer`, `crypto`, `path`, `url`, `zlib`, `os`, `console`, `fs/promises`, `process`, `net`, `websocket`. There is no SQLite module, so all three store owners are Rust (`rusqlite` in `mstar-store`), and the 249 statement operations in §3.5 name the exact handle each one runs on. This validates the shell ADR's "state store in Rust" and contradicts its "domain logic in the shell's own TypeScript" for everything that reads a store synchronously: `packages/node/src/workspace/*` is synchronous by construction (`DatabaseSync`), and its callers depend on that (`settlePendingEscalation`, the `Atomics.wait` sleep in `workspace/factory-tools.ts:259-262`).
 3. **Synchronous filesystem access is unavailable, not merely different.** NSH exposes `fs/promises` only; there is no `fs` module. 23 files import `node:fs`, and the binding-plus-use inventory counts **483 synchronous rows in NSH code** (plus 4 in hosted files).
 4. **`fs/promises` is a strict subset, and `rm` is missing.** The module exports `readFile`, `writeFile`, `readdir`, `exists`, `mkdir`, `rename`, `unlink`, `rmdir`, `stat`, `lstat`, `readlink`. `packages/node/src/workspace/worktree.ts:3` binds `rm`, and both uses — `worktree.ts:498` and `worktree.ts:528`, each `{ recursive: true, force: true }` — remove a worktree tree. That binding has **no** NSH counterpart and needs `mstar-fs.removeTree` (§5.1, §9). The other promise symbols (`readFile` 5 rows, `writeFile` 2, `readdir` 2, `mkdir` 2) port directly.
 5. **`process.execPath` is the most consequential unsupported API.** 11 uses in 7 NSH files (one more in a hosted file, plus 5 doc comments that name it) use it as *the Node interpreter* to relaunch Node programs — dsh itself, the MCP stdio entry, the console materializer, the SDK runner. NSH has no "the current Node binary": the code in the VM is not Node. Every one of those launches stays a child process (dsh is Node and cannot be removed), so the interpreter becomes the path of the Node that onboarding installed (I-000294), and the launcher is Rust. *Whether that path could instead be named in a static `process.execute` grant is unproven — see §9.*
 6. **The rest of `process` is absent rather than different.** In NSH code the absent members account for 42 uses — `pid` 14, `argv` 4, `exitCode` 5, `stdout` 2, `stderr` 2, `hrtime` 1, `on`/`off`/`removeListener` 11, `kill` 2, `cwd` 1 — and 11 more in the three hosted files, where they are ordinary Node. `process.exit` (11 NSH uses) exists but means "close the app surface" behind a `"exit": true` grant, which is not a process exit and must not be reachable from a request path.
-7. **NSH does end a child's whole tree — but not within this contract's bounds.** NSH documents that `kill`, a timeout, the owner's cleanup and the VM's teardown end the child's whole process tree (on Unix the group gets `SIGTERM`, then `SIGKILL` after 250 ms), so "no descendant survives" is NSH behaviour, not a custom requirement. What NSH does not offer: the 64 MiB per-stream capture bound (`process.run` caps at 8 MiB, `lines` caps a line at 8 MiB), more than 32 children per VM, or an observable post-teardown tree state. `treeState` (`gone`/`alive`/`unverified`) is how an unconfirmed writer is kept as recovery evidence rather than deleted, and it is the reason the crate owns launch rather than the capture alone.
+7. **NSH does end a child's whole tree — but not within this contract's bounds.** NSH documents that `kill`, a timeout, the owner's cleanup and the VM's teardown end the child's whole process tree (on Unix the group gets `SIGTERM`, then `SIGKILL` after 250 ms), so "no descendant survives" is NSH behaviour, not a custom requirement. `spawn` returns a child that can be ended on demand (`kill`); `run` returns a promise and exposes no handle until it resolves. What NSH does not offer: the 64 MiB per-stream capture bound (`process.run` caps at 8 MiB, `lines` caps a line at 8 MiB), more than 32 children per VM, or an observable post-teardown tree state. `treeState` (`gone`/`alive`/`unverified`) is how an unconfirmed writer is kept as recovery evidence rather than deleted, and it is the reason the crate owns launch rather than the capture alone.
 8. **`process.platform` ports as an adaptation.** NSH reports `macos`, `windows`, `linux`, `ios`, `android` (Rust's `std::env::consts::OS`), not Node's `darwin`/`win32`. 13 rows compare against Node spellings, and `NodeJS.Platform` appears in five exported signatures.
 9. **`ws` is client-only in NSH.** The global `WebSocket` and the `websocket` module's `connect` are clients. `WebSocketServer` has no counterpart, and with `node:http`'s `createServer` it forms the gateway — `server.ts`, `ws.ts`, `token.ts`, `serve.ts` — that the single-process ADR deletes rather than ports.
 10. **`Buffer` is a free port.** It is a global in NSH (LLRT) with `alloc`, `allocUnsafe`, `from`, `concat`, `byteLength`, `subarray` and `toString`, bounded by the VM heap (or 1 GiB). 39 uses across 12 files need no change, not even a specifier.
@@ -95,27 +96,27 @@ Classified rows per family and context. `R` and `A` are work, `D` and `N` are no
 
 | Family | Context | Classified rows | Classes |
 |---|---|---:|---|
-| `buffer` | nsh | 40 | `D` 39, `N` 1 |
+| `buffer` | nsh | 39 | `D` 38, `N` 1 |
 | `child_process` | nsh | 21 | `R` 21 |
 | `fs` | dsh-hosted | 4 | `H` 4 |
 | `fs` | nsh | 495 | `A` 11, `N` 1, `R` 483 |
 | `process` | dsh-hosted | 19 | `H` 16, `N` 3 |
 | `process` | nsh | 128 | `A` 32, `N` 36, `R` 60 |
-| `sqlite` | nsh | 17 | `N` 6, `R` 11 |
+| `sqlite` | nsh | 266 | `N` 6, `R` 260 |
 | `ws` | nsh | 10 | `X` 10 |
 
 The sub-surfaces behind those counts, and where each goes:
 
 | Family sub-surface | Classified rows | Class | Counterpart |
 |---|---:|---|---|
-| `sqlite` `DatabaseSync` (3 bindings, 8 uses) | 11 | `R` | none in NSH → `mstar-store` (rusqlite) |
+| `sqlite` `DatabaseSync` (3 bindings, 8 type uses, 249 statement sites) | 266 | `R` 260, `N` 6 | none in NSH → `mstar-store` (rusqlite) |
 | `child_process` `spawn` (2 bindings, 2 uses) | 4 | `R` | `process.spawn` exists; see §9 for the gaps |
 | `child_process` `execFile`, `execFileSync`, `spawnSync` | 17 | `R` | `process.run` exists; see §9 |
 | `fs` synchronous API (`node:fs`) | 483 | `R` | none: there is no `fs` module |
 | `fs` `readFile`, `writeFile`, `readdir`, `mkdir` | 11 | `A` | `fs/promises`, direct |
 | `fs` `rm` (1 binding, 2 uses) | 3 | `R` | absent from `fs/promises` → `mstar-fs.removeTree` |
 | `ws` `WebSocket`, `WebSocketServer` | 10 | `X` | client only; the gateway is deleted |
-| `buffer` | 39 | `D` | global `Buffer` (LLRT) |
+| `buffer` | 38 | `D` | global `Buffer` (LLRT) |
 | `process` runtime, nsh | 92 | `R` 60, `A` 32 | `process.*` subset → `mstar-proc` |
 | `process` runtime, dsh-hosted | 16 | `H` | runs in dsh's Node |
 | mentions, specifiers, config literals | 47 | `N` | — |
@@ -149,7 +150,7 @@ Rows and files are counts the checker re-derives from the sources.
 | `dsh-hosted` | `process` | `process.stdout` | use | H | — (runs in dsh Node) | 1 | 1 |
 | `nsh` | `buffer` | `Buffer` | artifact | N | — | 1 | 1 |
 | `nsh` | `buffer` | `Buffer` | use | D | `Buffer` (NSH global) | 20 | 5 |
-| `nsh` | `buffer` | `Buffer.alloc` | use | D | `Buffer` (NSH global) | 5 | 5 |
+| `nsh` | `buffer` | `Buffer.alloc` | use | D | `Buffer` (NSH global) | 4 | 4 |
 | `nsh` | `buffer` | `Buffer.allocUnsafe` | use | D | `Buffer` (NSH global) | 1 | 1 |
 | `nsh` | `buffer` | `Buffer.byteLength` | use | D | `Buffer` (NSH global) | 6 | 5 |
 | `nsh` | `buffer` | `Buffer.concat` | use | D | `Buffer` (NSH global) | 4 | 3 |
@@ -253,7 +254,14 @@ Rows and files are counts the checker re-derives from the sources.
 | `nsh` | `process` | `process.ts` | artifact | N | — | 9 | 9 |
 | `nsh` | `sqlite` | `DatabaseSync` | import | R | `mstar-store` (rusqlite) | 3 | 3 |
 | `nsh` | `sqlite` | `DatabaseSync` | use | R | `mstar-store` (rusqlite) | 8 | 3 |
+| `nsh` | `sqlite` | `all` | stmt | R | `mstar-store.all` | 13 | 6 |
+| `nsh` | `sqlite` | `close` | stmt | R | `mstar-store.close` | 15 | 5 |
+| `nsh` | `sqlite` | `exec` | stmt | R | `mstar-store.exec` | 79 | 5 |
+| `nsh` | `sqlite` | `get` | stmt | R | `mstar-store.get` | 32 | 6 |
+| `nsh` | `sqlite` | `iterate` | stmt | R | `mstar-store.iterate` | 1 | 1 |
 | `nsh` | `sqlite` | `node:sqlite` | artifact | N | — | 6 | 6 |
+| `nsh` | `sqlite` | `prepare` | stmt | R | `mstar-store.prepare` | 79 | 6 |
+| `nsh` | `sqlite` | `run` | stmt | R | `mstar-store.run` | 30 | 6 |
 | `nsh` | `ws` | `WebSocket` | import | X | deleted (no NSH server) | 1 | 1 |
 | `nsh` | `ws` | `WebSocket` | use | X | deleted (no NSH server) | 7 | 1 |
 | `nsh` | `ws` | `WebSocketServer` | import | X | deleted (no NSH server) | 1 | 1 |
@@ -295,20 +303,30 @@ Files whose migration is forced by a ported module even though they import no No
 
 Four more files both consume a ported module and own Node APIs, so they are already in Appendix A: `signin.ts:17` and `land.ts:10,11,18,20` (consumer side) and `install.ts:4`, `factory-notepad.ts:5,6` (both sides).
 
-### 3.5 SQLite use surface
+### 3.5 SQLite statement sites
 
-The handle type is `DatabaseSync` (11 rows: 3 bindings and 8 uses, all in Appendix A); its methods are the real surface. Measured counts of `.method(` lines per store file, production only:
+`node:sqlite` has no NSH counterpart, so the exact statements matter: `mstar-store` must carry each one. The derivation resolves them in four steps, per file:
 
-| File | `.prepare(` | `.exec(` | `.close(` | `.run(` | `.get(` | `.all(` |
-|---|---:|---:|---:|---:|---:|---:|
-| `packages/node/src/workspace/lease.ts` | 9 | 15 | 3 | 3 | 5 | 1 |
-| `packages/node/src/workspace/intent-log.ts` | 9 | 21 | 2 | 4 | 3 | 2 |
-| `packages/node/src/workspace/alarm-log.ts` | 11 | 20 | 0 | 5 | 4 | 2 |
-| `packages/node/src/workspace/factory-registry.ts` | 5 | 4 | 1 | 1 | 2 | 2 |
-| `packages/node/src/workspace/foreman-archive.ts` | 32 | 25 | 0 | 11 | 15 | 5 |
-| `packages/node/src/workspace/factory-notepad.ts` | 0 | 0 | 2 | 0 | 1 | 0 |
+1. **Handles** — a name declared `: LeaseDb`, `: FactoryNotepadDb` or `: DatabaseSync` (parameter, field or local), and a local assigned `new DatabaseSync(…)`.
+2. **Statement handles** — a name assigned from a `prepare(…)` call on a handle, in the same statement.
+3. **Sites** — every `prepare`, `exec`, `close`, `run`, `get`, `all` or `iterate` whose receiver is a handle or statement handle. Chained calls carry the handle across lines (`db.connection` at the end of a line, then `.prepare(…)`, `.get(…)`), which is how most `prepare` sites are written.
+4. **Unresolved** — a call on a receiver this cannot resolve (a computed member, `this.…`, an indexed access) becomes an explicit `unresolved` row with that receiver, never a silent omission. **There are none in these trees**; the rule exists so that a dynamic handle cannot enter the inventory unclassified.
 
-All of them are `R`: `mstar-store` exposes `open`, `exec`, `prepare`-equivalent statements, `close` and typed row projection. The `.exec(` counts include schema creation and `PRAGMA` statements.
+Result: **249 statement sites** over four handle expressions (`db.connection` 215, `connection` 20, `db` 13, `statement` 1) in eight files, plus 3 `DatabaseSync` bindings and 8 type uses.
+
+| File | `prepare` | `exec` | `close` | `run` | `get` | `all` | `iterate` | Handles |
+|---|---:|---:|---:|---:|---:|---:|---:|---|
+| `packages/hub/src/serve.ts` | — | — | 7 | — | — | — | — | `db` |
+| `packages/node/src/workspace/alarm-log.ts` | 11 | 20 | — | 5 | 4 | 2 | — | `db.connection` |
+| `packages/node/src/workspace/factory-notepad.ts` | — | — | 2 | — | — | — | — | `db` |
+| `packages/node/src/workspace/factory-registry.ts` | 5 | — | 1 | 1 | 1 | 2 | — | `db`, `db.connection` |
+| `packages/node/src/workspace/foreman-archive.ts` | 32 | 20 | — | 11 | 15 | 5 | 1 | `db.connection`, `statement` |
+| `packages/node/src/workspace/intent-log.ts` | 9 | 21 | 2 | 4 | 3 | 1 | — | `connection`, `db.connection` |
+| `packages/node/src/workspace/lease.ts` | 9 | 15 | 3 | 2 | 5 | 1 | — | `connection`, `db.connection` |
+| `packages/node/src/workspace/mount.ts` | 13 | 3 | — | 7 | 4 | 2 | — | `db.connection` |
+| **Total** | **79** | **79** | **15** | **30** | **32** | **13** | **1** | |
+
+Every site is a row in Appendix A with its `path:line`, handle, method, class and replacement (`mstar-store.prepare`, `.exec`, `.close`, `.run`, `.get`, `.all`, `.iterate`). The table above is a rollup, not the inventory.
 
 ### 3.6 Supplementary families outside the scan pattern
 
@@ -331,7 +349,7 @@ One row per file with the count of each symbol bound or used there. Appendix A h
 | `packages/hub/src/dsh/cli.ts` | nsh | `process`: process.env×2 | A |
 | `packages/hub/src/dsh/contract.ts` | nsh | `process`: process.env×3, process.execPath×2 | N |
 | `packages/hub/src/dsh/guard.ts` | nsh | `fs`: Stats×2, existsSync×4, realpathSync×5, statSync×2; `process`: process.env×1, process.execPath×2, process.ts×1 | ANR |
-| `packages/hub/src/dsh/installer.ts` | nsh | `buffer`: Buffer.alloc×1, Buffer.allocUnsafe×1, Buffer.from×1; `fs`: Stats×4, closeSync×4, constants×2, copyFileSync×2, existsSync×8, fstatSync×2, lstatSync×9, mkdirSync×2, openSync×3, readFileSync×2, readSync×2, readdirSync×4, realpathSync×2, renameSync×2, rmSync×5, writeFileSync×4; `process`: process.×1, process.env×1, process.execPath×3, process.pid×2, process.platform×2, process.ts×1 | ADNR |
+| `packages/hub/src/dsh/installer.ts` | nsh | `buffer`: Buffer.allocUnsafe×1, Buffer.from×1; `fs`: Stats×4, closeSync×4, constants×2, copyFileSync×2, existsSync×8, fstatSync×2, lstatSync×9, mkdirSync×2, openSync×3, readFileSync×2, readSync×2, readdirSync×4, realpathSync×2, renameSync×2, rmSync×5, writeFileSync×4; `process`: process.×1, process.env×1, process.execPath×3, process.pid×2, process.platform×2, process.ts×1 | ADNR |
 | `packages/hub/src/dsh/launch-overlay.ts` | nsh | `fs`: readFileSync×2, rmSync×2, symlinkSync×2, writeFileSync×2 | R |
 | `packages/hub/src/dsh/managed-home.ts` | nsh | `buffer`: Buffer×1, Buffer.alloc×1, Buffer.byteLength×1; `fs`: Dir×2, Stats×4, closeSync×2, fchmodSync×2, fstatSync×3, linkSync×2, lstatSync×4, mkdirSync×2, mkdtempSync×2, openSync×2, opendirSync×2, readSync×2, realpathSync×2, renameSync×2, rmSync×2, statSync×2, writeFileSync×2; `process`: process.pid×1 | DR |
 | `packages/hub/src/dsh/materialize-console.mjs` | nsh | `buffer`: Buffer.alloc×1; `fs`: closeSync×5, constants×4, existsSync×3, fstatSync×4, linkSync×3, lstatSync×3, mkdirSync×4, openSync×5, readFileSync×6, readSync×3, readdirSync×4, realpathSync×3, renameSync×4, rmSync×6, statSync×3, unlinkSync×3, writeFileSync×6; `process`: process.argv×1, process.env×3, process.exitCode×1, process.on×1, process.pid×2, process.stderr×2 | ADR |
@@ -353,24 +371,25 @@ One row per file with the count of each symbol bound or used there. Appendix A h
 | `packages/hub/src/factory-mcp/server.ts` | dsh-hosted | `fs`: realpathSync×2; `process`: process.argv×1, process.env×2, process.exit×2, process.exitCode×1, process.stderr×5 | HN |
 | `packages/hub/src/foreman-child-lease.ts` | nsh | `process`: process.ts×1 | N |
 | `packages/hub/src/foreman-resident.ts` | nsh | `process`: process.ts×1 | N |
-| `packages/hub/src/serve.ts` | nsh | `fs`: accessSync×3, constants×3, mkdtempSync×2, readFileSync×2, realpathSync×3, rmSync×2, statSync×3; `process`: process.×1, process.env×2, process.execPath×1, process.exit×4, process.on×5, process.removeListener×2 | ANR |
+| `packages/hub/src/serve.ts` | nsh | `fs`: accessSync×3, constants×3, mkdtempSync×2, readFileSync×2, realpathSync×3, rmSync×2, statSync×3; `process`: process.×1, process.env×2, process.execPath×1, process.exit×4, process.on×5, process.removeListener×2; `sqlite`: close×7 | ANR |
 | `packages/hub/src/server.ts` | nsh | `buffer`: Buffer×2, Buffer.byteLength×1, Buffer.concat×1 | D |
 | `packages/hub/src/signin.ts` | nsh | `child_process`: spawn×2; `process`: process.execPath×2, process.platform×1, process.ts×1 | ANR |
 | `packages/hub/src/state-dir.ts` | nsh | `fs`: chmodSync×2, mkdirSync×2; `process`: process.×1 | NR |
 | `packages/hub/src/token.ts` | nsh | `buffer`: Buffer.from×2; `fs`: closeSync×3, fchmodSync×3, fsyncSync×3, openSync×3, readFileSync×3, renameSync×3, rmSync×3, unlinkSync×3, writeSync×3; `process`: process.pid×1 | DR |
 | `packages/hub/src/ws.ts` | nsh | `process`: process.×1; `ws`: WebSocket×8, WebSocketServer×2 | NX |
 | `packages/node/src/cli/factory-tools.ts` | nsh | `fs`: realpathSync×2; `process`: process.argv×1, process.exitCode×1 | R |
-| `packages/node/src/workspace/alarm-log.ts` | nsh | `sqlite`: node:sqlite×1 | N |
+| `packages/node/src/workspace/alarm-log.ts` | nsh | `sqlite`: all×2, exec×20, get×4, node:sqlite×1, prepare×11, run×5 | NR |
 | `packages/node/src/workspace/charter.ts` | nsh | `child_process`: execFile×2; `fs`: mkdir×2, writeFile×2 | AR |
-| `packages/node/src/workspace/factory-notepad.ts` | nsh | `fs`: closeSync×2, constants×2, lstatSync×2, openSync×2, realpathSync×2 | R |
-| `packages/node/src/workspace/factory-registry.ts` | nsh | `fs`: realpathSync×2, statSync×2; `sqlite`: DatabaseSync×3, node:sqlite×1 | NR |
+| `packages/node/src/workspace/factory-notepad.ts` | nsh | `fs`: closeSync×2, constants×2, lstatSync×2, openSync×2, realpathSync×2; `sqlite`: close×2 | R |
+| `packages/node/src/workspace/factory-registry.ts` | nsh | `fs`: realpathSync×2, statSync×2; `sqlite`: DatabaseSync×3, all×2, close×1, get×1, node:sqlite×1, prepare×5, run×1 | NR |
 | `packages/node/src/workspace/factory-runtime-context.ts` | nsh | `fs`: Stats×3, existsSync×2, lstatSync×3, mkdirSync×2, realpathSync×4; `process`: process.env×1 | AR |
 | `packages/node/src/workspace/factory-tools.ts` | nsh | `process`: process.×4; `sqlite`: node:sqlite×1 | N |
-| `packages/node/src/workspace/foreman-archive.ts` | nsh | `buffer`: Buffer.byteLength×1; `sqlite`: node:sqlite×1 | DN |
+| `packages/node/src/workspace/foreman-archive.ts` | nsh | `buffer`: Buffer.byteLength×1; `sqlite`: all×5, exec×20, get×15, iterate×1, node:sqlite×1, prepare×32, run×11 | DNR |
 | `packages/node/src/workspace/install.ts` | nsh | `child_process`: execFile×2; `process`: process.env×1 | AR |
-| `packages/node/src/workspace/intent-log.ts` | nsh | `fs`: mkdirSync×2; `sqlite`: DatabaseSync×5, node:sqlite×1 | NR |
+| `packages/node/src/workspace/intent-log.ts` | nsh | `fs`: mkdirSync×2; `sqlite`: DatabaseSync×5, all×1, close×2, exec×21, get×3, node:sqlite×1, prepare×9, run×4 | NR |
 | `packages/node/src/workspace/land.ts` | nsh | `process`: process.pid×2 | R |
-| `packages/node/src/workspace/lease.ts` | nsh | `fs`: mkdirSync×2; `sqlite`: DatabaseSync×3, node:sqlite×1 | NR |
+| `packages/node/src/workspace/lease.ts` | nsh | `fs`: mkdirSync×2; `sqlite`: DatabaseSync×3, all×1, close×3, exec×15, get×5, node:sqlite×1, prepare×9, run×2 | NR |
+| `packages/node/src/workspace/mount.ts` | nsh | `sqlite`: all×2, exec×3, get×4, prepare×13, run×7 | R |
 | `packages/node/src/workspace/worktree.ts` | nsh | `child_process`: execFile×2; `fs`: lstatSync×2, readFile×2, readdir×2, realpathSync×2, rm×3, statSync×2 | AR |
 
 ## 5. Proposed Rust module boundaries
@@ -424,7 +443,7 @@ Replaces `dsh/process.ts` (the only module that spawns today, 513 lines), the se
 
 | Method | Replaces | Contract it must keep |
 |---|---|---|
-| `launch(command, args, {env, cwd, stdin, deadlineMs, signal}) → child` | `launchTree` (`process.ts:89`) | **the dsh child leads its own process group** (`process.ts:97`, `detached` on POSIX). NSH also ends a killed or timed-out child's whole group, so the group is not the gap: the gaps are the 64 MiB capture bound, more than 32 children per VM, on-demand termination of one run mid-flight, and the observable `gone`/`alive`/`unverified` state after teardown |
+| `launch(command, args, {env, cwd, stdin, deadlineMs, signal}) → child` | `launchTree` (`process.ts:89`) | **the dsh child leads its own process group** (`process.ts:97`, `detached` on POSIX). NSH also ends a killed or timed-out child's whole group (`spawn`'s child has `kill`; `run` has no handle), so the group and mid-flight kill are not the gaps: the gaps are the 64 MiB capture bound, more than 32 children per VM, and the observable `gone`/`alive`/`unverified` state after teardown |
 | `terminate(pid, signal)` | `terminateTree`, `process.kill` | `killpg(SIGKILL)`; on macOS the group, not just the leader |
 | `children()` / `treeState(pid)` | `collectTree`, `awaitTreeGone`, `treeState` | `gone` / `alive` / `unverified`, so cleanup reports an unconfirmed survivor instead of deleting it |
 | `exec(command, args, {env, cwd, deadlineMs})` | `execFile`, `execFileSync`, `spawnSync` | git, `sh -c 'command -v dsh'`, `npm root -g` |
@@ -539,7 +558,7 @@ Limits that matter: `readFile` ≤ 64 MiB, `writeFile` ≤ 8 MiB, `readdir` ≤ 
 2. a stable absolute install path outside the data directory that the grant can name — excluded by the *plan's* constraint that no Node is bundled in the package, not by NSH;
 3. a granted wrapper executable that re-executes the owned Node — no documented rule forbids it, and none guarantees it.
 
-What is proven is narrower and sufficient: TSX `process.spawn`/`run` caps capture at 8 MiB per stream, caps a VM at 32 children and bounds pending stdin at 1 MiB; while it *does* end a child's whole tree on kill, timeout, owner cleanup and VM teardown, it offers no on-demand termination of one run mid-flight and no way to ask whether the tree is gone afterwards. The current contract needs 64 MiB capture, mid-flight termination, and `treeState` for recovery evidence. **The Rust launcher is proposed on those grounds; the grant-path question is deferred to plan Task 2 as a measured question.**
+What is proven is narrower and sufficient: TSX `process.spawn`/`run` caps capture at 8 MiB per stream, caps a VM at 32 children and bounds pending stdin at 1 MiB; while it *does* end a child's whole tree on kill, timeout, owner cleanup and VM teardown — `spawn`'s child has an on-demand `kill`, `run`'s promise does not — and has no way to ask whether the tree is gone afterwards. The current contract needs 64 MiB capture and `treeState` for recovery evidence; for mid-flight termination it needs `spawn`'s `kill`, which NSH provides. **The Rust launcher is proposed on those grounds; the grant-path question is deferred to plan Task 2 as a measured question.**
 
 ## 10. Migration batches
 
@@ -576,7 +595,7 @@ Against the shell ADR (`2026-12-08-nsh-shell-and-runtime-ownership.md`) and the 
 |---|---|---|
 | "What needs the platform — the state store, the supervision of dsh children, git and worktree operations, `hc` calls, Mindcore — lives in Rust module crates" | **Validated, and the list is longer** | No TSX API exists for the store (11 `DatabaseSync` rows plus its method surface), the synchronous filesystem (483 NSH rows), or `pid`/`hrtime`/`kill`/`cwd`/signal handling (29 NSH rows) |
 | "The interface and the factory's domain logic are written in the shell's own TypeScript" | **Contradicted in part** | The node workspace is synchronous by construction and its callers depend on that (`Atomics.wait` polling, immediate claim refusal); only the schema-agnostic domain types (`packages/node/src/domain/**`) port unchanged |
-| "dsh is launched as `<installed node> <DSH_HOME>/…/lib/bin.js`, bypassing its shebang, under an allowlisted environment" | **Validated as the launch contract; the launcher is Rust** | The environment allowlist is expressible (`capabilities.process.env`), but the 64 MiB capture bound, the 32-child cap, mid-flight termination and the post-teardown tree state are not (§9). NSH terminates the group on kill/timeout/teardown; the crate adds the bounds and the observation |
+| "dsh is launched as `<installed node> <DSH_HOME>/…/lib/bin.js`, bypassing its shebang, under an allowlisted environment" | **Validated as the launch contract; the launcher is Rust** | The environment allowlist is expressible (`capabilities.process.env`) and `spawn`'s `kill` covers mid-flight termination, but the 64 MiB capture bound, the 32-child cap and the post-teardown tree state are not (§9). NSH ends the group on kill/timeout/teardown; the crate adds the bounds and the observation |
 | "Never probes the user's environment for a Node and never reuses one" | **Validated — and it names 3 files to delete** | `env-probe.ts`, `dsh/profiles/pinned-runtime.ts` (`npm root -g`), `dsh/phase0.ts` (`sh -c 'command -v dsh'`) |
 | "No local gateway … no bearer, no origin allowlist, no `hub.token`, no fixed port" | **Validated exactly** | `server.ts` (its `node:http` listener and 4 `Buffer` rows), `ws.ts` (1 `ws` row), `token.ts` (4 rows), `serve.ts` (16 rows); nothing else depends on the listener |
 | "No node channel and no re-adoption … no `detached` process group, no `node.sock`, no pid/epoch recovery of a surviving node" | **Validated for the factory node; it does not touch dsh children** | No node supervisor, socket or re-adoption exists in these trees; the residue is `process.pid` in staging names and land/lease records (14 rows) and the lease epoch column. The `detached` group at `process.ts:97` belongs to the **supervised dsh child**, which the same ADR retains — it moves to `mstar-proc` unchanged |
@@ -595,7 +614,7 @@ Two findings the ADRs do not mention:
 ### 13.1 Result
 
 - The level-1 scan finds 241 matches on 230 lines across 46 files.
-- The level-2 derivation yields **734 classified rows over 127 symbol keys** — 154 `import`, 533 `use`, 47 `artifact`; 711 `nsh` and 23 `dsh-hosted`; `R` 575, `A` 43, `N` 47, `D` 39, `H` 20, `X` 10.
+- The level-2 derivation yields **982 classified rows over 134 symbol keys** — 154 `import`, 532 `use`, 249 `stmt`, 47 `artifact`; 959 `nsh` and 23 `dsh-hosted`; `R` 824, `A` 43, `N` 47, `D` 38, `H` 20, `X` 10.
 - The report's per-file map (§4), symbol contract (§3.2) and Appendix A are re-derived from the sources by the check below: 0 unexplained differences.
 - Every cited path and line in the prose resolves, including short forms (`workspace/factory-tools.ts:259-262`, `node/src/index.ts:2`), comma lists (`installer.ts:148,206`) and ranges (`lease.ts:77-114`).
 
@@ -609,7 +628,7 @@ Run from the worktree root. It re-derives the inventory from the sources, parses
 - a contract row that is unused, or whose row/file count has drifted;
 - any cited path:line, path:line-line or path:line,line that does not resolve.
 
-Dependencies: `rg`, `awk`. Output on success: `OK 734 classified rows, 127 symbol keys, <n> citations, 0 differences`.
+Dependencies: `rg`, `awk`. Output on success: `OK 982 classified rows, 134 symbol keys, 73 citations, 0 differences`.
 
 ```bash
 cd "$(git rev-parse --show-toplevel)"
@@ -651,10 +670,10 @@ FILENAME == report {
   }
   if (sect == "rows" && $0 ~ /^\| `packages\//) {
     site = unq(cell($0,1)); ctx = unq(cell($0,2)); fam = unq(cell($0,3))
-    sym = unq(cell($0,4)); kind = unq(cell($0,5))
-    ACLS[site SUBSEP ctx SUBSEP fam SUBSEP sym SUBSEP kind] = unq(cell($0,6))
-    AREP[site SUBSEP ctx SUBSEP fam SUBSEP sym SUBSEP kind] = unq(cell($0,7))
-    AROWS[site SUBSEP ctx SUBSEP fam SUBSEP sym SUBSEP kind] = 1
+    sym = unq(cell($0,4)); kind = unq(cell($0,5)); hnd = unq(cell($0,6))
+    ACLS[site SUBSEP ctx SUBSEP fam SUBSEP sym SUBSEP kind SUBSEP hnd] = unq(cell($0,7))
+    AREP[site SUBSEP ctx SUBSEP fam SUBSEP sym SUBSEP kind SUBSEP hnd] = unq(cell($0,8))
+    AROWS[site SUBSEP ctx SUBSEP fam SUBSEP sym SUBSEP kind SUBSEP hnd] = 1
     nappendix++
   }
   next
@@ -680,13 +699,14 @@ function stripstr(c) {
 }
 function standalone(c, s) { return c ~ ("(^|[^A-Za-z0-9_$.])" s "([^A-Za-z0-9_$]|$)") }
 function ctxof(p) { return (p in HOSTED) ? "dsh-hosted" : "nsh" }
-function see(site, ctx, f, s, k,   key) {
-  key = site SUBSEP ctx SUBSEP f SUBSEP s SUBSEP k
+function see(site, ctx, f, s, k, handle,   key) {
+  if (handle == "") handle = "—"
+  key = site SUBSEP ctx SUBSEP f SUBSEP s SUBSEP k SUBSEP handle
   if (!(key in SEEN)) {
     SEEN[key] = 1; DROWS++
     cnt[ctx SUBSEP f SUBSEP s SUBSEP k]++
     FILE_SEEN[ctx SUBSEP f SUBSEP s SUBSEP k SUBSEP substr(site, 1, index(site, ":") - 1)] = 1
-    if (mode == "emit") printf "%s\t%s\t%s\t%s\t%s\n", site, ctx, f, s, k
+    if (mode == "emit") printf "%s\t%s\t%s\t%s\t%s\t%s\n", site, ctx, f, s, k, handle
   }
 }
 function art(f, c) {
@@ -735,6 +755,32 @@ END {
   # ---- rows ----
   for (i = 1; i <= total; i++) {
     c = L[i]; p = P[i]
+    # --- sqlite handle tracking (per file, in line order) ---
+    if (p != SQLFILE) { SQLFILE = p; SQLCHAIN = ""; SQLPEND = "" }
+    sqltmp = c
+    while (match(sqltmp, /[A-Za-z_$][A-Za-z0-9_$]*[ \t]*:[ \t]*(LeaseDb|FactoryNotepadDb|DatabaseSync)/)) {
+      hn = substr(sqltmp, RSTART, RLENGTH); sub(/[ \t]*:.*/, "", hn)
+      SQLH[p SUBSEP hn] = 1; sqltmp = substr(sqltmp, RSTART + RLENGTH)
+    }
+    if (match(c, /(const|let|var)[ \t]+[A-Za-z_$][A-Za-z0-9_$]*[ \t]*=/)) {
+      SQLPEND = substr(c, RSTART, RLENGTH); sub(/[ \t=]*$/, "", SQLPEND); sub(/^(const|let|var)[ \t]+/, "", SQLPEND)
+    }
+    if (SQLPEND != "" && c ~ /\.prepare\(/) { SQLH[p SUBSEP SQLPEND] = 1 }
+    tail = ""
+    if (match(c, /[A-Za-z_$][A-Za-z0-9_$]*(\.[A-Za-z_$][A-Za-z0-9_$]*)*[ \t]*$/)) {
+      tail = substr(c, RSTART, RLENGTH); gsub(/[ \t]+$/, "", tail)
+      troot = tail; sub(/\..*$/, "", troot)
+      if ((p SUBSEP troot) in SQLH) SQLCHAIN = tail
+    }
+    hassql = 0
+    sqt = c
+    while (match(sqt, /[A-Za-z_$][A-Za-z0-9_$.]*\.(prepare|exec|close|run|get|all|iterate)\(/)) {
+      rr = substr(sqt, RSTART, RLENGTH); sqt = substr(sqt, RSTART + RLENGTH)
+      sub(/\.(prepare|exec|close|run|get|all|iterate)\($/, "", rr); sub(/\..*$/, "", rr)
+      if ((p SUBSEP rr) in SQLH) hassql = 1
+    }
+    if (match(c, /(^|[^A-Za-z0-9_$.])\.(prepare|exec|close|run|get|all|iterate)\(/) && SQLCHAIN != "") hassql = 1
+    if (match(c, /[A-Za-z_$][A-Za-z0-9_$.]*\[[^]]*\][A-Za-z0-9_$.]*\.(prepare|exec|close|run|get|all|iterate)\(/)) hassql = 1
     comment = (c ~ /^[ \t]*(\/\/|\*|\/\*)/)
     modpath = (c ~ /["'][^"']*process\.ts["']/)
     configlit = (p == "packages/hub/src/dsh/contract.ts")
@@ -746,6 +792,7 @@ END {
     if (c ~ /from ["']ws["']/) fams = fams " ws"
     if (c ~ /(^|[^A-Za-z0-9_])Buffer([^A-Za-z0-9_]|$)/) fams = fams " buffer"
     if (c ~ /process\./) fams = fams " process"
+    if (hassql && index(fams, " sqlite ") == 0) fams = fams " sqlite"
     if (!comment && !((p SUBSEP i) in IMPORTSTATEMENT)) {
       bare0 = stripstr(c)
       for (a in ALIAS) { split(a, q2, SUBSEP); if (q2[1] == p && standalone(bare0, q2[3]) && index(fams, " " q2[2] " ") == 0) fams = fams " " q2[2] }
@@ -763,9 +810,33 @@ END {
         see(P[i] ":" N[i], ctxof(p), f, art(f, c), "artifact"); continue
       }
       bare = stripstr(c); emitted = 0
-      if (f == "buffer") {
+      if (f == "sqlite" && hassql) {
+        sq = c
+        while (match(sq, /[A-Za-z_$][A-Za-z0-9_$.]*\[[^]]*\][A-Za-z0-9_$.]*\.(prepare|exec|close|run|get|all|iterate)\(/)) {
+          call = substr(sq, RSTART, RLENGTH); sq = substr(sq, RSTART + RLENGTH)
+          recv = call; sub(/\.(prepare|exec|close|run|get|all|iterate)\($/, "", recv)
+          meth = call; gsub(/[ \t]/, "", meth); sub(/\($/, "", meth); sub(/^.*\./, "", meth)
+          see(P[i] ":" N[i], ctxof(p), f, "unresolved", "stmt", recv)
+        }
+        sq = c
+        while (match(sq, /[A-Za-z_$][A-Za-z0-9_$.]*\.(prepare|exec|close|run|get|all|iterate)\(/)) {
+          call = substr(sq, RSTART, RLENGTH); sq = substr(sq, RSTART + RLENGTH)
+          recv = call; sub(/\.(prepare|exec|close|run|get|all|iterate)\($/, "", recv)
+          meth = call; gsub(/[ \t]/, "", meth); sub(/\($/, "", meth); sub(/^.*\./, "", meth)
+          root = recv; sub(/\..*$/, "", root)
+          if ((p SUBSEP root) in SQLH) see(P[i] ":" N[i], ctxof(p), f, meth, "stmt", recv)
+          else if (recv ~ /\[/ || recv ~ /^this\./) see(P[i] ":" N[i], ctxof(p), f, "unresolved", "stmt", recv)
+        }
+        sq = c
+        while (match(sq, /(^|[^A-Za-z0-9_$.])\.(prepare|exec|close|run|get|all|iterate)\(/)) {
+          frag = substr(sq, RSTART, RLENGTH); sq = substr(sq, RSTART + RLENGTH)
+          meth = frag; gsub(/[ \t]/, "", meth); sub(/\($/, "", meth); sub(/^.*\./, "", meth)
+          if (SQLCHAIN != "") see(P[i] ":" N[i], ctxof(p), f, meth, "stmt", SQLCHAIN)
+        }
+        emitted = 1
+      } else if (f == "buffer") {
         dotted = 0
-        for (k = 1; k <= nb; k++) { s = "Buffer." BUFM[k]; if (index(c, s)) { see(P[i] ":" N[i], ctxof(p), f, s, "use"); dotted = 1; emitted = 1 } }
+        for (k = 1; k <= nb; k++) { s = "Buffer." BUFM[k]; if (c ~ ("Buffer\\." BUFM[k] "([^A-Za-z0-9_$]|$)")) { see(P[i] ":" N[i], ctxof(p), f, s, "use"); dotted = 1; emitted = 1 } }
         if (!dotted && standalone(c, "Buffer")) { see(P[i] ":" N[i], ctxof(p), f, "Buffer", "use"); emitted = 1 }
       } else if (f == "process") {
         if (match(c, /process\.[A-Za-z_]+/)) { see(P[i] ":" N[i], ctxof(p), f, substr(c, RSTART, RLENGTH), "use"); emitted = 1 }
@@ -778,19 +849,26 @@ END {
       }
       if (!emitted && scanned) see(P[i] ":" N[i], ctxof(p), f, art(f, c), "artifact")
     }
+    if (c ~ /;[ \t]*$/) { SQLCHAIN = ""; SQLPEND = "" }
   }
   if (mode == "emit") exit 0
   # ---- validation ----
   for (key in SEEN) {
     split(key, part, SUBSEP)
-    site = part[1]; ctx = part[2]; f = part[3]; s = part[4]; kind = part[5]
+    site = part[1]; ctx = part[2]; f = part[3]; s = part[4]; kind = part[5]; hnd = part[6]
     ck = ctx SUBSEP f SUBSEP s SUBSEP kind
-    if (!(key in ACLS)) { fail("missing classified row: " site " " f " " s " (" kind ")"); continue }
+    if (!(key in ACLS)) { fail("missing classified row: " site " " f " " s " (" kind ", handle " hnd ")"); continue }
     if (!(ck in CCLS)) { fail("symbol not in contract: " ctx " " f " " s " (" kind ")"); continue }
     if (ACLS[key] != CCLS[ck]) fail("class mismatch " site " " s ": table " ACLS[key] " vs contract " CCLS[ck])
     if (AREP[key] != CREP[ck]) fail("replacement mismatch " site " " s)
     content = SITE[site]
-    if (kind == "import") {
+    if (kind == "stmt") {
+      if (index(content, "." s "(") == 0) fail("statement call not on cited line: " site " " hnd "." s)
+      else if (s != "unresolved") {
+        hroot = hnd; sub(/\..*$/, "", hroot); hpath = substr(site, 1, index(site, ":") - 1)
+        if (!((hpath SUBSEP hroot) in SQLH)) fail("handle not declared in file: " site " " hnd)
+      }
+    } else if (kind == "import") {
       if (ALIAS[substr(site, 1, index(site, ":") - 1) SUBSEP f SUBSEP s] == "" && !importedHere(site, f, s)) fail("import binding not found on statement ending at " site " for " s)
     } else if (kind == "use") {
       if (!usedHere(site, f, s)) fail("symbol not used on cited line: " site " " s)
@@ -866,18 +944,20 @@ awk -v report="$REPORT" -f "$WORK/check.awk" "$REPORT" "$WORK/lines.txt"
 
 ### 13.3 Negative controls
 
-The check is not vacuous. Six controls were run, each on a copy of this report; every one failed and exited 1.
+The check is not vacuous. Eight controls were run, each on a copy of this report (or of its input stream); every one failed and exited 1.
 
 | Control | Mutation | Observed |
 |---|---|---|
+| buffer prefix | added `Buffer.alloc` next to the `Buffer.allocUnsafe` row at `installer.ts:299` | `FAIL appendix row not in sources: … Buffer.alloc …`, 1 difference — the derivation no longer emits `alloc` for `allocUnsafe` |
+| missing row | the `worktree.ts:498` `rm` use row deleted | `FAIL missing classified row: … fs rm (use, handle —)`, 1 difference |
+| statement handle | `lease.ts:144` `connection.exec` → handle `db` | `FAIL missing classified row … (stmt, handle connection)` + `FAIL appendix row not in sources`, 2 differences |
+| unresolved | the source line rewritten as `connection[mode(SCHEMA)].exec(SCHEMA)` | `FAIL missing classified row … sqlite unresolved (stmt, handle connection[mode(SCHEMA)])`, 3 differences |
 | class | `hub/src/cli.ts:2` `realpathSync` flipped `R`→`A` | `FAIL class mismatch … table A vs contract R` + replacement mismatch, 2 differences |
-| missing row | the `ws.ts:3` `WebSocketServer` row deleted | `FAIL missing classified row: packages/hub/src/ws.ts:3 WebSocketServer (import)`, 1 difference |
-| use site | `worktree.ts:498` symbol changed `rm`→`rmSync` | `FAIL missing classified row … fs rm (use)` + `FAIL appendix row not in sources …`, 2 differences |
-| short citation | `workspace/factory-tools.ts:259-262` → `:9999` | `FAIL citation past EOF: workspace/factory-tools.ts:9999` ×4, 4 differences |
-| hosted context | the `factory-mcp/server.ts` line removed from §3.3 | 55 differences (its rows no longer match the `H` contract entries) |
-| contract count | `realpathSync` import rows `13`→`12` | `FAIL row count drift nshfsrealpathSyncimport: 12 vs 13`, 1 difference |
+| hosted context | `factory-mcp/server.ts` removed from §3.3 | 55 differences |
+| contract count | `sqlite` `exec` rows `79`→`78` | `FAIL row count drift nshsqliteexecstmt: 78 vs 79`, 1 difference |
+| short citation | `workspace/factory-tools.ts:259-262` → `:9999` | `FAIL citation past EOF …` ×5, 5 differences |
 
-The unmodified report prints `OK 734 classified rows, 127 symbol keys, 68 citations, 0 differences` and exits 0.
+The unmodified report prints `OK 982 classified rows, 134 symbol keys, 73 citations, 0 differences` and exits 0.
 
 ## 14. Residual risk
 
@@ -890,744 +970,991 @@ The unmodified report prints `OK 734 classified rows, 127 symbol keys, 68 citati
 
 ## Appendix A — classified call-site inventory
 
-One row per (site, component, family, symbol, kind): 734 rows, generated from the sources and validated by §13.2. The class and replacement of every row are fixed by §3.2.
+One row per (site, context, family, symbol, kind, handle): 982 rows, generated from the sources and validated by §13.2. The class and replacement of every row are fixed by §3.2; the handle column names the SQLite handle a statement operation runs on, and `—` everywhere else.
 
 <!-- BEGIN CLASSIFIED ROWS -->
-| Site | Ctx | Family | Symbol | Kind | Class | Replacement |
-|---|---|---|---|---|---|---|
-|---|---|---|---|---|---|---|
-| `packages/hub/src/cli.ts:166` | nsh | `process` | `process.env` | use | A | `process.env` + `capabilities.process.env` |
-| `packages/hub/src/cli.ts:2` | nsh | `fs` | `realpathSync` | import | R | `mstar-fs.realpath` |
-| `packages/hub/src/cli.ts:241` | nsh | `process` | `process.stdout` | use | A | `console.log` |
-| `packages/hub/src/cli.ts:295` | nsh | `fs` | `readFile` | use | A | `fs/promises.readFile` |
-| `packages/hub/src/cli.ts:3` | nsh | `fs` | `readFile` | import | A | `fs/promises.readFile` |
-| `packages/hub/src/cli.ts:324` | nsh | `fs` | `readFile` | use | A | `fs/promises.readFile` |
-| `packages/hub/src/cli.ts:358` | nsh | `process` | `process.argv` | use | R | `mstar-proc.argv` |
-| `packages/hub/src/cli.ts:362` | nsh | `fs` | `realpathSync` | use | R | `mstar-fs.realpath` |
-| `packages/hub/src/cli.ts:369` | nsh | `process` | `process.exitCode` | use | R | `mstar-proc.exit` |
-| `packages/hub/src/dev.ts:6` | nsh | `process` | `process.exitCode` | use | R | `mstar-proc.exit` |
-| `packages/hub/src/dsh/cli.ts:274` | nsh | `process` | `process.env` | use | A | `process.env` + `capabilities.process.env` |
-| `packages/hub/src/dsh/cli.ts:277` | nsh | `process` | `process.env` | use | A | `process.env` + `capabilities.process.env` |
-| `packages/hub/src/dsh/contract.ts:378` | nsh | `process` | `process.execPath` | artifact | N | — |
-| `packages/hub/src/dsh/contract.ts:379` | nsh | `process` | `process.execPath` | artifact | N | — |
-| `packages/hub/src/dsh/contract.ts:382` | nsh | `process` | `process.env` | artifact | N | — |
-| `packages/hub/src/dsh/contract.ts:389` | nsh | `process` | `process.env` | artifact | N | — |
-| `packages/hub/src/dsh/contract.ts:393` | nsh | `process` | `process.env` | artifact | N | — |
-| `packages/hub/src/dsh/guard.ts:1` | nsh | `fs` | `Stats` | import | R | `mstar-fs.stat` |
-| `packages/hub/src/dsh/guard.ts:1` | nsh | `fs` | `existsSync` | import | R | `mstar-fs.exists` |
-| `packages/hub/src/dsh/guard.ts:1` | nsh | `fs` | `realpathSync` | import | R | `mstar-fs.realpath` |
-| `packages/hub/src/dsh/guard.ts:1` | nsh | `fs` | `statSync` | import | R | `mstar-fs.stat` |
-| `packages/hub/src/dsh/guard.ts:134` | nsh | `process` | `process.env` | use | A | `process.env` + `capabilities.process.env` |
-| `packages/hub/src/dsh/guard.ts:150` | nsh | `process` | `process.execPath` | use | R | `mstar-proc.launch` + owned Node (I-000294) |
-| `packages/hub/src/dsh/guard.ts:461` | nsh | `process` | `process.execPath` | use | R | `mstar-proc.launch` + owned Node (I-000294) |
-| `packages/hub/src/dsh/guard.ts:472` | nsh | `fs` | `realpathSync` | use | R | `mstar-fs.realpath` |
-| `packages/hub/src/dsh/guard.ts:479` | nsh | `fs` | `Stats` | use | R | `mstar-fs.stat` |
-| `packages/hub/src/dsh/guard.ts:481` | nsh | `fs` | `existsSync` | use | R | `mstar-fs.exists` |
-| `packages/hub/src/dsh/guard.ts:482` | nsh | `fs` | `existsSync` | use | R | `mstar-fs.exists` |
-| `packages/hub/src/dsh/guard.ts:483` | nsh | `fs` | `realpathSync` | use | R | `mstar-fs.realpath` |
-| `packages/hub/src/dsh/guard.ts:484` | nsh | `fs` | `realpathSync` | use | R | `mstar-fs.realpath` |
-| `packages/hub/src/dsh/guard.ts:487` | nsh | `fs` | `statSync` | use | R | `mstar-fs.stat` |
-| `packages/hub/src/dsh/guard.ts:500` | nsh | `fs` | `existsSync` | use | R | `mstar-fs.exists` |
-| `packages/hub/src/dsh/guard.ts:500` | nsh | `fs` | `realpathSync` | use | R | `mstar-fs.realpath` |
-| `packages/hub/src/dsh/guard.ts:9` | nsh | `process` | `process.ts` | artifact | N | — |
-| `packages/hub/src/dsh/installer.ts:147` | nsh | `process` | `process.execPath` | use | R | `mstar-proc.launch` + owned Node (I-000294) |
-| `packages/hub/src/dsh/installer.ts:148` | nsh | `process` | `process.platform` | use | A | `process.platform` (`macos`) |
-| `packages/hub/src/dsh/installer.ts:149` | nsh | `fs` | `realpathSync` | use | R | `mstar-fs.realpath` |
-| `packages/hub/src/dsh/installer.ts:164` | nsh | `fs` | `rmSync` | use | R | `mstar-fs.removeTree` |
-| `packages/hub/src/dsh/installer.ts:167` | nsh | `fs` | `readdirSync` | use | R | `mstar-fs.readdirEntries` |
-| `packages/hub/src/dsh/installer.ts:172` | nsh | `fs` | `existsSync` | use | R | `mstar-fs.exists` |
-| `packages/hub/src/dsh/installer.ts:2` | nsh | `fs` | `Stats` | import | R | `mstar-fs.stat` |
-| `packages/hub/src/dsh/installer.ts:2` | nsh | `fs` | `closeSync` | import | R | `mstar-fs.close` |
-| `packages/hub/src/dsh/installer.ts:2` | nsh | `fs` | `constants` | import | R | `mstar-fs.constants` |
-| `packages/hub/src/dsh/installer.ts:2` | nsh | `fs` | `copyFileSync` | import | R | `mstar-fs.copyFile` |
-| `packages/hub/src/dsh/installer.ts:2` | nsh | `fs` | `existsSync` | import | R | `mstar-fs.exists` |
-| `packages/hub/src/dsh/installer.ts:2` | nsh | `fs` | `fstatSync` | import | R | `mstar-fs.stat` |
-| `packages/hub/src/dsh/installer.ts:2` | nsh | `fs` | `lstatSync` | import | R | `mstar-fs.lstat` |
-| `packages/hub/src/dsh/installer.ts:2` | nsh | `fs` | `mkdirSync` | import | R | `mstar-fs.mkdirp` |
-| `packages/hub/src/dsh/installer.ts:2` | nsh | `fs` | `openSync` | import | R | `mstar-fs.open` |
-| `packages/hub/src/dsh/installer.ts:2` | nsh | `fs` | `readFileSync` | import | R | `mstar-fs.readText` |
-| `packages/hub/src/dsh/installer.ts:2` | nsh | `fs` | `readSync` | import | R | `mstar-fs.readAt` |
-| `packages/hub/src/dsh/installer.ts:2` | nsh | `fs` | `readdirSync` | import | R | `mstar-fs.readdirEntries` |
-| `packages/hub/src/dsh/installer.ts:2` | nsh | `fs` | `realpathSync` | import | R | `mstar-fs.realpath` |
-| `packages/hub/src/dsh/installer.ts:2` | nsh | `fs` | `renameSync` | import | R | `mstar-fs.writeAtomic` |
-| `packages/hub/src/dsh/installer.ts:2` | nsh | `fs` | `rmSync` | import | R | `mstar-fs.removeTree` |
-| `packages/hub/src/dsh/installer.ts:2` | nsh | `fs` | `writeFileSync` | import | R | `mstar-fs.writeAtomic` |
-| `packages/hub/src/dsh/installer.ts:206` | nsh | `process` | `process.platform` | use | A | `process.platform` (`macos`) |
-| `packages/hub/src/dsh/installer.ts:225` | nsh | `fs` | `readdirSync` | use | R | `mstar-fs.readdirEntries` |
-| `packages/hub/src/dsh/installer.ts:229` | nsh | `process` | `process.execPath` | use | R | `mstar-proc.launch` + owned Node (I-000294) |
-| `packages/hub/src/dsh/installer.ts:270` | nsh | `fs` | `lstatSync` | use | R | `mstar-fs.lstat` |
-| `packages/hub/src/dsh/installer.ts:283` | nsh | `fs` | `lstatSync` | use | R | `mstar-fs.lstat` |
-| `packages/hub/src/dsh/installer.ts:297` | nsh | `fs` | `openSync` | use | R | `mstar-fs.open` |
-| `packages/hub/src/dsh/installer.ts:299` | nsh | `buffer` | `Buffer.alloc` | use | D | `Buffer` (NSH global) |
-| `packages/hub/src/dsh/installer.ts:299` | nsh | `buffer` | `Buffer.allocUnsafe` | use | D | `Buffer` (NSH global) |
-| `packages/hub/src/dsh/installer.ts:301` | nsh | `fs` | `readSync` | use | R | `mstar-fs.readAt` |
-| `packages/hub/src/dsh/installer.ts:303` | nsh | `fs` | `closeSync` | use | R | `mstar-fs.close` |
-| `packages/hub/src/dsh/installer.ts:327` | nsh | `fs` | `Stats` | use | R | `mstar-fs.stat` |
-| `packages/hub/src/dsh/installer.ts:329` | nsh | `fs` | `lstatSync` | use | R | `mstar-fs.lstat` |
-| `packages/hub/src/dsh/installer.ts:376` | nsh | `fs` | `writeFileSync` | use | R | `mstar-fs.writeAtomic` |
-| `packages/hub/src/dsh/installer.ts:382` | nsh | `fs` | `openSync` | use | R | `mstar-fs.open` |
-| `packages/hub/src/dsh/installer.ts:393` | nsh | `fs` | `Stats` | use | R | `mstar-fs.stat` |
-| `packages/hub/src/dsh/installer.ts:395` | nsh | `fs` | `fstatSync` | use | R | `mstar-fs.stat` |
-| `packages/hub/src/dsh/installer.ts:397` | nsh | `fs` | `closeSync` | use | R | `mstar-fs.close` |
-| `packages/hub/src/dsh/installer.ts:400` | nsh | `fs` | `closeSync` | use | R | `mstar-fs.close` |
-| `packages/hub/src/dsh/installer.ts:408` | nsh | `fs` | `lstatSync` | use | R | `mstar-fs.lstat` |
-| `packages/hub/src/dsh/installer.ts:434` | nsh | `fs` | `readFileSync` | use | R | `mstar-fs.readText` |
-| `packages/hub/src/dsh/installer.ts:467` | nsh | `fs` | `rmSync` | use | R | `mstar-fs.removeTree` |
-| `packages/hub/src/dsh/installer.ts:472` | nsh | `fs` | `lstatSync` | use | R | `mstar-fs.lstat` |
-| `packages/hub/src/dsh/installer.ts:501` | nsh | `fs` | `writeFileSync` | use | R | `mstar-fs.writeAtomic` |
-| `packages/hub/src/dsh/installer.ts:542` | nsh | `process` | `process.pid` | use | R | `mstar-proc.pid` |
-| `packages/hub/src/dsh/installer.ts:543` | nsh | `fs` | `mkdirSync` | use | R | `mstar-fs.mkdirp` |
-| `packages/hub/src/dsh/installer.ts:545` | nsh | `fs` | `lstatSync` | use | R | `mstar-fs.lstat` |
-| `packages/hub/src/dsh/installer.ts:550` | nsh | `fs` | `existsSync` | use | R | `mstar-fs.exists` |
-| `packages/hub/src/dsh/installer.ts:551` | nsh | `fs` | `writeFileSync` | use | R | `mstar-fs.writeAtomic` |
-| `packages/hub/src/dsh/installer.ts:559` | nsh | `process` | `process.env` | use | A | `process.env` + `capabilities.process.env` |
-| `packages/hub/src/dsh/installer.ts:609` | nsh | `fs` | `existsSync` | use | R | `mstar-fs.exists` |
-| `packages/hub/src/dsh/installer.ts:659` | nsh | `fs` | `existsSync` | use | R | `mstar-fs.exists` |
-| `packages/hub/src/dsh/installer.ts:662` | nsh | `fs` | `lstatSync` | use | R | `mstar-fs.lstat` |
-| `packages/hub/src/dsh/installer.ts:666` | nsh | `fs` | `rmSync` | use | R | `mstar-fs.removeTree` |
-| `packages/hub/src/dsh/installer.ts:671` | nsh | `fs` | `constants` | use | R | `mstar-fs.constants` |
-| `packages/hub/src/dsh/installer.ts:671` | nsh | `fs` | `copyFileSync` | use | R | `mstar-fs.copyFile` |
-| `packages/hub/src/dsh/installer.ts:7` | nsh | `process` | `process.ts` | artifact | N | — |
-| `packages/hub/src/dsh/installer.ts:714` | nsh | `process` | `process.` | artifact | N | — |
-| `packages/hub/src/dsh/installer.ts:718` | nsh | `process` | `process.execPath` | use | R | `mstar-proc.launch` + owned Node (I-000294) |
-| `packages/hub/src/dsh/installer.ts:764` | nsh | `buffer` | `Buffer.from` | use | D | `Buffer` (NSH global) |
-| `packages/hub/src/dsh/installer.ts:782` | nsh | `fs` | `rmSync` | use | R | `mstar-fs.removeTree` |
-| `packages/hub/src/dsh/installer.ts:783` | nsh | `fs` | `renameSync` | use | R | `mstar-fs.writeAtomic` |
-| `packages/hub/src/dsh/installer.ts:784` | nsh | `fs` | `readdirSync` | use | R | `mstar-fs.readdirEntries` |
-| `packages/hub/src/dsh/installer.ts:815` | nsh | `fs` | `Stats` | use | R | `mstar-fs.stat` |
-| `packages/hub/src/dsh/installer.ts:817` | nsh | `fs` | `lstatSync` | use | R | `mstar-fs.lstat` |
-| `packages/hub/src/dsh/installer.ts:854` | nsh | `fs` | `existsSync` | use | R | `mstar-fs.exists` |
-| `packages/hub/src/dsh/installer.ts:887` | nsh | `fs` | `existsSync` | use | R | `mstar-fs.exists` |
-| `packages/hub/src/dsh/installer.ts:971` | nsh | `process` | `process.pid` | use | R | `mstar-proc.pid` |
-| `packages/hub/src/dsh/installer.ts:973` | nsh | `fs` | `existsSync` | use | R | `mstar-fs.exists` |
-| `packages/hub/src/dsh/launch-overlay.ts:6` | nsh | `fs` | `readFileSync` | import | R | `mstar-fs.readText` |
-| `packages/hub/src/dsh/launch-overlay.ts:6` | nsh | `fs` | `rmSync` | import | R | `mstar-fs.removeTree` |
-| `packages/hub/src/dsh/launch-overlay.ts:6` | nsh | `fs` | `symlinkSync` | import | R | `mstar-fs.symlink` |
-| `packages/hub/src/dsh/launch-overlay.ts:6` | nsh | `fs` | `writeFileSync` | import | R | `mstar-fs.writeAtomic` |
-| `packages/hub/src/dsh/launch-overlay.ts:61` | nsh | `fs` | `readFileSync` | use | R | `mstar-fs.readText` |
-| `packages/hub/src/dsh/launch-overlay.ts:87` | nsh | `fs` | `writeFileSync` | use | R | `mstar-fs.writeAtomic` |
-| `packages/hub/src/dsh/launch-overlay.ts:90` | nsh | `fs` | `rmSync` | use | R | `mstar-fs.removeTree` |
-| `packages/hub/src/dsh/launch-overlay.ts:91` | nsh | `fs` | `symlinkSync` | use | R | `mstar-fs.symlink` |
-| `packages/hub/src/dsh/managed-home.ts:104` | nsh | `fs` | `statSync` | use | R | `mstar-fs.stat` |
-| `packages/hub/src/dsh/managed-home.ts:186` | nsh | `fs` | `realpathSync` | use | R | `mstar-fs.realpath` |
-| `packages/hub/src/dsh/managed-home.ts:2` | nsh | `fs` | `Dir` | import | R | `mstar-fs.readdirEntries` |
-| `packages/hub/src/dsh/managed-home.ts:2` | nsh | `fs` | `Stats` | import | R | `mstar-fs.stat` |
-| `packages/hub/src/dsh/managed-home.ts:2` | nsh | `fs` | `closeSync` | import | R | `mstar-fs.close` |
-| `packages/hub/src/dsh/managed-home.ts:2` | nsh | `fs` | `fchmodSync` | import | R | `mstar-fs.chmod` |
-| `packages/hub/src/dsh/managed-home.ts:2` | nsh | `fs` | `fstatSync` | import | R | `mstar-fs.stat` |
-| `packages/hub/src/dsh/managed-home.ts:2` | nsh | `fs` | `linkSync` | import | R | `mstar-fs.link` |
-| `packages/hub/src/dsh/managed-home.ts:2` | nsh | `fs` | `lstatSync` | import | R | `mstar-fs.lstat` |
-| `packages/hub/src/dsh/managed-home.ts:2` | nsh | `fs` | `mkdirSync` | import | R | `mstar-fs.mkdirp` |
-| `packages/hub/src/dsh/managed-home.ts:2` | nsh | `fs` | `mkdtempSync` | import | R | `mstar-fs.mkdtemp` |
-| `packages/hub/src/dsh/managed-home.ts:2` | nsh | `fs` | `openSync` | import | R | `mstar-fs.open` |
-| `packages/hub/src/dsh/managed-home.ts:2` | nsh | `fs` | `opendirSync` | import | R | `mstar-fs.readdirEntries` |
-| `packages/hub/src/dsh/managed-home.ts:2` | nsh | `fs` | `readSync` | import | R | `mstar-fs.readAt` |
-| `packages/hub/src/dsh/managed-home.ts:2` | nsh | `fs` | `realpathSync` | import | R | `mstar-fs.realpath` |
-| `packages/hub/src/dsh/managed-home.ts:2` | nsh | `fs` | `renameSync` | import | R | `mstar-fs.writeAtomic` |
-| `packages/hub/src/dsh/managed-home.ts:2` | nsh | `fs` | `rmSync` | import | R | `mstar-fs.removeTree` |
-| `packages/hub/src/dsh/managed-home.ts:2` | nsh | `fs` | `statSync` | import | R | `mstar-fs.stat` |
-| `packages/hub/src/dsh/managed-home.ts:2` | nsh | `fs` | `writeFileSync` | import | R | `mstar-fs.writeAtomic` |
-| `packages/hub/src/dsh/managed-home.ts:235` | nsh | `fs` | `Stats` | use | R | `mstar-fs.stat` |
-| `packages/hub/src/dsh/managed-home.ts:237` | nsh | `fs` | `lstatSync` | use | R | `mstar-fs.lstat` |
-| `packages/hub/src/dsh/managed-home.ts:308` | nsh | `fs` | `Dir` | use | R | `mstar-fs.readdirEntries` |
-| `packages/hub/src/dsh/managed-home.ts:310` | nsh | `fs` | `Stats` | use | R | `mstar-fs.stat` |
-| `packages/hub/src/dsh/managed-home.ts:314` | nsh | `buffer` | `Buffer` | use | D | `Buffer` (NSH global) |
-| `packages/hub/src/dsh/managed-home.ts:361` | nsh | `fs` | `rmSync` | use | R | `mstar-fs.removeTree` |
-| `packages/hub/src/dsh/managed-home.ts:372` | nsh | `process` | `process.pid` | use | R | `mstar-proc.pid` |
-| `packages/hub/src/dsh/managed-home.ts:375` | nsh | `fs` | `writeFileSync` | use | R | `mstar-fs.writeAtomic` |
-| `packages/hub/src/dsh/managed-home.ts:376` | nsh | `fs` | `linkSync` | use | R | `mstar-fs.link` |
-| `packages/hub/src/dsh/managed-home.ts:389` | nsh | `fs` | `lstatSync` | use | R | `mstar-fs.lstat` |
-| `packages/hub/src/dsh/managed-home.ts:404` | nsh | `fs` | `mkdirSync` | use | R | `mstar-fs.mkdirp` |
-| `packages/hub/src/dsh/managed-home.ts:405` | nsh | `fs` | `mkdtempSync` | use | R | `mstar-fs.mkdtemp` |
-| `packages/hub/src/dsh/managed-home.ts:429` | nsh | `fs` | `renameSync` | use | R | `mstar-fs.writeAtomic` |
-| `packages/hub/src/dsh/managed-home.ts:454` | nsh | `fs` | `fstatSync` | use | R | `mstar-fs.stat` |
-| `packages/hub/src/dsh/managed-home.ts:532` | nsh | `fs` | `fchmodSync` | use | R | `mstar-fs.chmod` |
-| `packages/hub/src/dsh/managed-home.ts:54` | nsh | `buffer` | `Buffer.byteLength` | use | D | `Buffer` (NSH global) |
-| `packages/hub/src/dsh/managed-home.ts:541` | nsh | `fs` | `fstatSync` | use | R | `mstar-fs.stat` |
-| `packages/hub/src/dsh/managed-home.ts:65` | nsh | `fs` | `Stats` | use | R | `mstar-fs.stat` |
-| `packages/hub/src/dsh/managed-home.ts:67` | nsh | `fs` | `lstatSync` | use | R | `mstar-fs.lstat` |
-| `packages/hub/src/dsh/managed-home.ts:76` | nsh | `fs` | `openSync` | use | R | `mstar-fs.open` |
-| `packages/hub/src/dsh/managed-home.ts:83` | nsh | `buffer` | `Buffer.alloc` | use | D | `Buffer` (NSH global) |
-| `packages/hub/src/dsh/managed-home.ts:84` | nsh | `fs` | `readSync` | use | R | `mstar-fs.readAt` |
-| `packages/hub/src/dsh/managed-home.ts:87` | nsh | `fs` | `closeSync` | use | R | `mstar-fs.close` |
-| `packages/hub/src/dsh/managed-home.ts:93` | nsh | `fs` | `opendirSync` | use | R | `mstar-fs.readdirEntries` |
-| `packages/hub/src/dsh/materialize-console.mjs:13` | nsh | `fs` | `closeSync` | use | R | `mstar-fs.close` |
-| `packages/hub/src/dsh/materialize-console.mjs:14` | nsh | `fs` | `constants` | use | R | `mstar-fs.constants` |
-| `packages/hub/src/dsh/materialize-console.mjs:149` | nsh | `fs` | `constants` | use | R | `mstar-fs.constants` |
-| `packages/hub/src/dsh/materialize-console.mjs:15` | nsh | `fs` | `existsSync` | use | R | `mstar-fs.exists` |
-| `packages/hub/src/dsh/materialize-console.mjs:154` | nsh | `fs` | `closeSync` | use | R | `mstar-fs.close` |
-| `packages/hub/src/dsh/materialize-console.mjs:16` | nsh | `fs` | `fstatSync` | use | R | `mstar-fs.stat` |
-| `packages/hub/src/dsh/materialize-console.mjs:165` | nsh | `fs` | `openSync` | use | R | `mstar-fs.open` |
-| `packages/hub/src/dsh/materialize-console.mjs:166` | nsh | `fs` | `fstatSync` | use | R | `mstar-fs.stat` |
-| `packages/hub/src/dsh/materialize-console.mjs:17` | nsh | `fs` | `linkSync` | use | R | `mstar-fs.link` |
-| `packages/hub/src/dsh/materialize-console.mjs:18` | nsh | `fs` | `lstatSync` | use | R | `mstar-fs.lstat` |
-| `packages/hub/src/dsh/materialize-console.mjs:181` | nsh | `fs` | `statSync` | use | R | `mstar-fs.stat` |
-| `packages/hub/src/dsh/materialize-console.mjs:19` | nsh | `fs` | `mkdirSync` | use | R | `mstar-fs.mkdirp` |
-| `packages/hub/src/dsh/materialize-console.mjs:190` | nsh | `fs` | `realpathSync` | use | R | `mstar-fs.realpath` |
-| `packages/hub/src/dsh/materialize-console.mjs:20` | nsh | `fs` | `openSync` | use | R | `mstar-fs.open` |
-| `packages/hub/src/dsh/materialize-console.mjs:200` | nsh | `fs` | `lstatSync` | use | R | `mstar-fs.lstat` |
-| `packages/hub/src/dsh/materialize-console.mjs:21` | nsh | `fs` | `readdirSync` | use | R | `mstar-fs.readdirEntries` |
-| `packages/hub/src/dsh/materialize-console.mjs:212` | nsh | `fs` | `mkdirSync` | use | R | `mstar-fs.mkdirp` |
-| `packages/hub/src/dsh/materialize-console.mjs:22` | nsh | `fs` | `readFileSync` | use | R | `mstar-fs.readText` |
-| `packages/hub/src/dsh/materialize-console.mjs:227` | nsh | `fs` | `openSync` | use | R | `mstar-fs.open` |
-| `packages/hub/src/dsh/materialize-console.mjs:23` | nsh | `fs` | `readSync` | use | R | `mstar-fs.readAt` |
-| `packages/hub/src/dsh/materialize-console.mjs:230` | nsh | `fs` | `writeFileSync` | use | R | `mstar-fs.writeAtomic` |
-| `packages/hub/src/dsh/materialize-console.mjs:233` | nsh | `fs` | `closeSync` | use | R | `mstar-fs.close` |
-| `packages/hub/src/dsh/materialize-console.mjs:235` | nsh | `fs` | `renameSync` | use | R | `mstar-fs.writeAtomic` |
-| `packages/hub/src/dsh/materialize-console.mjs:239` | nsh | `fs` | `rmSync` | use | R | `mstar-fs.removeTree` |
-| `packages/hub/src/dsh/materialize-console.mjs:24` | nsh | `fs` | `realpathSync` | use | R | `mstar-fs.realpath` |
-| `packages/hub/src/dsh/materialize-console.mjs:246` | nsh | `fs` | `mkdirSync` | use | R | `mstar-fs.mkdirp` |
-| `packages/hub/src/dsh/materialize-console.mjs:25` | nsh | `fs` | `renameSync` | use | R | `mstar-fs.writeAtomic` |
-| `packages/hub/src/dsh/materialize-console.mjs:256` | nsh | `fs` | `writeFileSync` | use | R | `mstar-fs.writeAtomic` |
-| `packages/hub/src/dsh/materialize-console.mjs:26` | nsh | `fs` | `rmSync` | use | R | `mstar-fs.removeTree` |
-| `packages/hub/src/dsh/materialize-console.mjs:260` | nsh | `fs` | `rmSync` | use | R | `mstar-fs.removeTree` |
-| `packages/hub/src/dsh/materialize-console.mjs:27` | nsh | `fs` | `statSync` | use | R | `mstar-fs.stat` |
-| `packages/hub/src/dsh/materialize-console.mjs:276` | nsh | `fs` | `writeFileSync` | use | R | `mstar-fs.writeAtomic` |
-| `packages/hub/src/dsh/materialize-console.mjs:28` | nsh | `fs` | `unlinkSync` | use | R | `mstar-fs.unlink` |
-| `packages/hub/src/dsh/materialize-console.mjs:285` | nsh | `fs` | `linkSync` | use | R | `mstar-fs.link` |
-| `packages/hub/src/dsh/materialize-console.mjs:29` | nsh | `fs` | `writeFileSync` | use | R | `mstar-fs.writeAtomic` |
-| `packages/hub/src/dsh/materialize-console.mjs:295` | nsh | `fs` | `rmSync` | use | R | `mstar-fs.removeTree` |
-| `packages/hub/src/dsh/materialize-console.mjs:30` | nsh | `fs` | `closeSync` | import | R | `mstar-fs.close` |
-| `packages/hub/src/dsh/materialize-console.mjs:30` | nsh | `fs` | `constants` | import | R | `mstar-fs.constants` |
-| `packages/hub/src/dsh/materialize-console.mjs:30` | nsh | `fs` | `existsSync` | import | R | `mstar-fs.exists` |
-| `packages/hub/src/dsh/materialize-console.mjs:30` | nsh | `fs` | `fstatSync` | import | R | `mstar-fs.stat` |
-| `packages/hub/src/dsh/materialize-console.mjs:30` | nsh | `fs` | `linkSync` | import | R | `mstar-fs.link` |
-| `packages/hub/src/dsh/materialize-console.mjs:30` | nsh | `fs` | `lstatSync` | import | R | `mstar-fs.lstat` |
-| `packages/hub/src/dsh/materialize-console.mjs:30` | nsh | `fs` | `mkdirSync` | import | R | `mstar-fs.mkdirp` |
-| `packages/hub/src/dsh/materialize-console.mjs:30` | nsh | `fs` | `openSync` | import | R | `mstar-fs.open` |
-| `packages/hub/src/dsh/materialize-console.mjs:30` | nsh | `fs` | `readFileSync` | import | R | `mstar-fs.readText` |
-| `packages/hub/src/dsh/materialize-console.mjs:30` | nsh | `fs` | `readSync` | import | R | `mstar-fs.readAt` |
-| `packages/hub/src/dsh/materialize-console.mjs:30` | nsh | `fs` | `readdirSync` | import | R | `mstar-fs.readdirEntries` |
-| `packages/hub/src/dsh/materialize-console.mjs:30` | nsh | `fs` | `realpathSync` | import | R | `mstar-fs.realpath` |
-| `packages/hub/src/dsh/materialize-console.mjs:30` | nsh | `fs` | `renameSync` | import | R | `mstar-fs.writeAtomic` |
-| `packages/hub/src/dsh/materialize-console.mjs:30` | nsh | `fs` | `rmSync` | import | R | `mstar-fs.removeTree` |
-| `packages/hub/src/dsh/materialize-console.mjs:30` | nsh | `fs` | `statSync` | import | R | `mstar-fs.stat` |
-| `packages/hub/src/dsh/materialize-console.mjs:30` | nsh | `fs` | `unlinkSync` | import | R | `mstar-fs.unlink` |
-| `packages/hub/src/dsh/materialize-console.mjs:30` | nsh | `fs` | `writeFileSync` | import | R | `mstar-fs.writeAtomic` |
-| `packages/hub/src/dsh/materialize-console.mjs:310` | nsh | `fs` | `constants` | use | R | `mstar-fs.constants` |
-| `packages/hub/src/dsh/materialize-console.mjs:310` | nsh | `fs` | `openSync` | use | R | `mstar-fs.open` |
-| `packages/hub/src/dsh/materialize-console.mjs:311` | nsh | `fs` | `fstatSync` | use | R | `mstar-fs.stat` |
-| `packages/hub/src/dsh/materialize-console.mjs:312` | nsh | `buffer` | `Buffer.alloc` | use | D | `Buffer` (NSH global) |
-| `packages/hub/src/dsh/materialize-console.mjs:313` | nsh | `fs` | `readSync` | use | R | `mstar-fs.readAt` |
-| `packages/hub/src/dsh/materialize-console.mjs:322` | nsh | `fs` | `closeSync` | use | R | `mstar-fs.close` |
-| `packages/hub/src/dsh/materialize-console.mjs:330` | nsh | `fs` | `unlinkSync` | use | R | `mstar-fs.unlink` |
-| `packages/hub/src/dsh/materialize-console.mjs:34` | nsh | `process` | `process.argv` | use | R | `mstar-proc.argv` |
-| `packages/hub/src/dsh/materialize-console.mjs:345` | nsh | `fs` | `readdirSync` | use | R | `mstar-fs.readdirEntries` |
-| `packages/hub/src/dsh/materialize-console.mjs:365` | nsh | `fs` | `readFileSync` | use | R | `mstar-fs.readText` |
-| `packages/hub/src/dsh/materialize-console.mjs:372` | nsh | `fs` | `readFileSync` | use | R | `mstar-fs.readText` |
-| `packages/hub/src/dsh/materialize-console.mjs:382` | nsh | `fs` | `readdirSync` | use | R | `mstar-fs.readdirEntries` |
-| `packages/hub/src/dsh/materialize-console.mjs:39` | nsh | `process` | `process.env` | use | A | `process.env` + `capabilities.process.env` |
-| `packages/hub/src/dsh/materialize-console.mjs:420` | nsh | `fs` | `readFileSync` | use | R | `mstar-fs.readText` |
-| `packages/hub/src/dsh/materialize-console.mjs:432` | nsh | `process` | `process.pid` | use | R | `mstar-proc.pid` |
-| `packages/hub/src/dsh/materialize-console.mjs:433` | nsh | `fs` | `writeFileSync` | use | R | `mstar-fs.writeAtomic` |
-| `packages/hub/src/dsh/materialize-console.mjs:433` | nsh | `process` | `process.pid` | use | R | `mstar-proc.pid` |
-| `packages/hub/src/dsh/materialize-console.mjs:434` | nsh | `fs` | `renameSync` | use | R | `mstar-fs.writeAtomic` |
-| `packages/hub/src/dsh/materialize-console.mjs:437` | nsh | `fs` | `existsSync` | use | R | `mstar-fs.exists` |
-| `packages/hub/src/dsh/materialize-console.mjs:457` | nsh | `fs` | `readFileSync` | use | R | `mstar-fs.readText` |
-| `packages/hub/src/dsh/materialize-console.mjs:46` | nsh | `process` | `process.env` | use | A | `process.env` + `capabilities.process.env` |
-| `packages/hub/src/dsh/materialize-console.mjs:469` | nsh | `fs` | `rmSync` | use | R | `mstar-fs.removeTree` |
-| `packages/hub/src/dsh/materialize-console.mjs:48` | nsh | `process` | `process.env` | use | A | `process.env` + `capabilities.process.env` |
-| `packages/hub/src/dsh/materialize-console.mjs:485` | nsh | `process` | `process.stderr` | use | A | `console.error` |
-| `packages/hub/src/dsh/materialize-console.mjs:486` | nsh | `process` | `process.stderr` | use | A | `console.error` |
-| `packages/hub/src/dsh/materialize-console.mjs:487` | nsh | `process` | `process.exitCode` | use | R | `mstar-proc.exit` |
-| `packages/hub/src/dsh/materialize-console.mjs:53` | nsh | `process` | `process.on` | use | R | `mstar-proc.onSignal` |
-| `packages/hub/src/dsh/phase0.ts:1054` | nsh | `fs` | `writeFileSync` | use | R | `mstar-fs.writeAtomic` |
-| `packages/hub/src/dsh/phase0.ts:1055` | nsh | `fs` | `writeFileSync` | use | R | `mstar-fs.writeAtomic` |
-| `packages/hub/src/dsh/phase0.ts:1056` | nsh | `fs` | `writeFileSync` | use | R | `mstar-fs.writeAtomic` |
-| `packages/hub/src/dsh/phase0.ts:1070` | nsh | `fs` | `readFileSync` | use | R | `mstar-fs.readText` |
-| `packages/hub/src/dsh/phase0.ts:1091` | nsh | `process` | `process.` | artifact | N | — |
-| `packages/hub/src/dsh/phase0.ts:1105` | nsh | `fs` | `writeFileSync` | use | R | `mstar-fs.writeAtomic` |
-| `packages/hub/src/dsh/phase0.ts:1157` | nsh | `fs` | `writeFileSync` | use | R | `mstar-fs.writeAtomic` |
-| `packages/hub/src/dsh/phase0.ts:1162` | nsh | `fs` | `writeFileSync` | use | R | `mstar-fs.writeAtomic` |
-| `packages/hub/src/dsh/phase0.ts:1163` | nsh | `fs` | `writeFileSync` | use | R | `mstar-fs.writeAtomic` |
-| `packages/hub/src/dsh/phase0.ts:1231` | nsh | `fs` | `writeFileSync` | use | R | `mstar-fs.writeAtomic` |
-| `packages/hub/src/dsh/phase0.ts:1235` | nsh | `fs` | `writeFileSync` | use | R | `mstar-fs.writeAtomic` |
-| `packages/hub/src/dsh/phase0.ts:1235` | nsh | `process` | `process.stdout` | use | A | `console.log` |
-| `packages/hub/src/dsh/phase0.ts:1238` | nsh | `fs` | `realpathSync` | use | R | `mstar-fs.realpath` |
-| `packages/hub/src/dsh/phase0.ts:1257` | nsh | `fs` | `rmSync` | use | R | `mstar-fs.removeTree` |
-| `packages/hub/src/dsh/phase0.ts:1258` | nsh | `fs` | `mkdirSync` | use | R | `mstar-fs.mkdirp` |
-| `packages/hub/src/dsh/phase0.ts:1260` | nsh | `fs` | `readdirSync` | use | R | `mstar-fs.readdirEntries` |
-| `packages/hub/src/dsh/phase0.ts:1358` | nsh | `fs` | `mkdtempSync` | use | R | `mstar-fs.mkdtemp` |
-| `packages/hub/src/dsh/phase0.ts:1361` | nsh | `fs` | `mkdirSync` | use | R | `mstar-fs.mkdirp` |
-| `packages/hub/src/dsh/phase0.ts:1362` | nsh | `fs` | `mkdirSync` | use | R | `mstar-fs.mkdirp` |
-| `packages/hub/src/dsh/phase0.ts:1390` | nsh | `fs` | `writeFileSync` | use | R | `mstar-fs.writeAtomic` |
-| `packages/hub/src/dsh/phase0.ts:14` | nsh | `child_process` | `execFileSync` | import | R | `mstar-proc.exec` |
-| `packages/hub/src/dsh/phase0.ts:1402` | nsh | `process` | `process.off` | use | R | `mstar-proc.onSignal` |
-| `packages/hub/src/dsh/phase0.ts:1403` | nsh | `process` | `process.off` | use | R | `mstar-proc.onSignal` |
-| `packages/hub/src/dsh/phase0.ts:1420` | nsh | `fs` | `existsSync` | use | R | `mstar-fs.exists` |
-| `packages/hub/src/dsh/phase0.ts:1448` | nsh | `process` | `process.exitCode` | use | R | `mstar-proc.exit` |
-| `packages/hub/src/dsh/phase0.ts:16` | nsh | `fs` | `existsSync` | use | R | `mstar-fs.exists` |
-| `packages/hub/src/dsh/phase0.ts:17` | nsh | `fs` | `lstatSync` | use | R | `mstar-fs.lstat` |
-| `packages/hub/src/dsh/phase0.ts:18` | nsh | `fs` | `mkdirSync` | use | R | `mstar-fs.mkdirp` |
-| `packages/hub/src/dsh/phase0.ts:19` | nsh | `fs` | `mkdtempSync` | use | R | `mstar-fs.mkdtemp` |
-| `packages/hub/src/dsh/phase0.ts:20` | nsh | `fs` | `readdirSync` | use | R | `mstar-fs.readdirEntries` |
-| `packages/hub/src/dsh/phase0.ts:21` | nsh | `fs` | `readFileSync` | use | R | `mstar-fs.readText` |
-| `packages/hub/src/dsh/phase0.ts:22` | nsh | `fs` | `realpathSync` | use | R | `mstar-fs.realpath` |
-| `packages/hub/src/dsh/phase0.ts:23` | nsh | `fs` | `renameSync` | use | R | `mstar-fs.writeAtomic` |
-| `packages/hub/src/dsh/phase0.ts:24` | nsh | `fs` | `rmSync` | use | R | `mstar-fs.removeTree` |
-| `packages/hub/src/dsh/phase0.ts:25` | nsh | `fs` | `writeFileSync` | use | R | `mstar-fs.writeAtomic` |
-| `packages/hub/src/dsh/phase0.ts:26` | nsh | `fs` | `existsSync` | import | R | `mstar-fs.exists` |
-| `packages/hub/src/dsh/phase0.ts:26` | nsh | `fs` | `lstatSync` | import | R | `mstar-fs.lstat` |
-| `packages/hub/src/dsh/phase0.ts:26` | nsh | `fs` | `mkdirSync` | import | R | `mstar-fs.mkdirp` |
-| `packages/hub/src/dsh/phase0.ts:26` | nsh | `fs` | `mkdtempSync` | import | R | `mstar-fs.mkdtemp` |
-| `packages/hub/src/dsh/phase0.ts:26` | nsh | `fs` | `readFileSync` | import | R | `mstar-fs.readText` |
-| `packages/hub/src/dsh/phase0.ts:26` | nsh | `fs` | `readdirSync` | import | R | `mstar-fs.readdirEntries` |
-| `packages/hub/src/dsh/phase0.ts:26` | nsh | `fs` | `realpathSync` | import | R | `mstar-fs.realpath` |
-| `packages/hub/src/dsh/phase0.ts:26` | nsh | `fs` | `renameSync` | import | R | `mstar-fs.writeAtomic` |
-| `packages/hub/src/dsh/phase0.ts:26` | nsh | `fs` | `rmSync` | import | R | `mstar-fs.removeTree` |
-| `packages/hub/src/dsh/phase0.ts:26` | nsh | `fs` | `writeFileSync` | import | R | `mstar-fs.writeAtomic` |
-| `packages/hub/src/dsh/phase0.ts:273` | nsh | `process` | `process.exit` | use | R | `mstar-proc.exit` |
-| `packages/hub/src/dsh/phase0.ts:278` | nsh | `process` | `process.env` | use | A | `process.env` + `capabilities.process.env` |
-| `packages/hub/src/dsh/phase0.ts:283` | nsh | `process` | `process.env` | use | A | `process.env` + `capabilities.process.env` |
-| `packages/hub/src/dsh/phase0.ts:287` | nsh | `process` | `process.argv` | use | R | `mstar-proc.argv` |
-| `packages/hub/src/dsh/phase0.ts:290` | nsh | `process` | `process.exit` | use | R | `mstar-proc.exit` |
-| `packages/hub/src/dsh/phase0.ts:295` | nsh | `process` | `process.exit` | use | R | `mstar-proc.exit` |
-| `packages/hub/src/dsh/phase0.ts:302` | nsh | `process` | `process.exit` | use | R | `mstar-proc.exit` |
-| `packages/hub/src/dsh/phase0.ts:306` | nsh | `process` | `process.on` | use | R | `mstar-proc.onSignal` |
-| `packages/hub/src/dsh/phase0.ts:307` | nsh | `process` | `process.on` | use | R | `mstar-proc.onSignal` |
-| `packages/hub/src/dsh/phase0.ts:313` | nsh | `process` | `process.exit` | use | R | `mstar-proc.exit` |
-| `packages/hub/src/dsh/phase0.ts:318` | nsh | `process` | `process.exit` | use | R | `mstar-proc.exit` |
-| `packages/hub/src/dsh/phase0.ts:326` | nsh | `process` | `process.exit` | use | R | `mstar-proc.exit` |
-| `packages/hub/src/dsh/phase0.ts:335` | nsh | `process` | `process.exit` | use | R | `mstar-proc.exit` |
-| `packages/hub/src/dsh/phase0.ts:337` | nsh | `fs` | `mkdirSync` | use | R | `mstar-fs.mkdirp` |
-| `packages/hub/src/dsh/phase0.ts:345` | nsh | `process` | `process.exit` | use | R | `mstar-proc.exit` |
-| `packages/hub/src/dsh/phase0.ts:384` | nsh | `buffer` | `Buffer` | use | D | `Buffer` (NSH global) |
-| `packages/hub/src/dsh/phase0.ts:395` | nsh | `buffer` | `Buffer` | use | D | `Buffer` (NSH global) |
-| `packages/hub/src/dsh/phase0.ts:396` | nsh | `buffer` | `Buffer` | use | D | `Buffer` (NSH global) |
-| `packages/hub/src/dsh/phase0.ts:450` | nsh | `fs` | `writeFileSync` | use | R | `mstar-fs.writeAtomic` |
-| `packages/hub/src/dsh/phase0.ts:451` | nsh | `fs` | `writeFileSync` | use | R | `mstar-fs.writeAtomic` |
-| `packages/hub/src/dsh/phase0.ts:454` | nsh | `fs` | `writeFileSync` | use | R | `mstar-fs.writeAtomic` |
-| `packages/hub/src/dsh/phase0.ts:464` | nsh | `process` | `process.` | artifact | N | — |
-| `packages/hub/src/dsh/phase0.ts:466` | nsh | `child_process` | `execFileSync` | use | R | `mstar-proc.exec` |
-| `packages/hub/src/dsh/phase0.ts:468` | nsh | `fs` | `realpathSync` | use | R | `mstar-fs.realpath` |
-| `packages/hub/src/dsh/phase0.ts:47` | nsh | `process` | `process.ts` | artifact | N | — |
-| `packages/hub/src/dsh/phase0.ts:477` | nsh | `fs` | `readdirSync` | use | R | `mstar-fs.readdirEntries` |
-| `packages/hub/src/dsh/phase0.ts:485` | nsh | `fs` | `lstatSync` | use | R | `mstar-fs.lstat` |
-| `packages/hub/src/dsh/phase0.ts:492` | nsh | `fs` | `existsSync` | use | R | `mstar-fs.exists` |
-| `packages/hub/src/dsh/phase0.ts:504` | nsh | `fs` | `existsSync` | use | R | `mstar-fs.exists` |
-| `packages/hub/src/dsh/phase0.ts:506` | nsh | `fs` | `renameSync` | use | R | `mstar-fs.writeAtomic` |
-| `packages/hub/src/dsh/phase0.ts:560` | nsh | `fs` | `readdirSync` | use | R | `mstar-fs.readdirEntries` |
-| `packages/hub/src/dsh/phase0.ts:581` | nsh | `fs` | `readFileSync` | use | R | `mstar-fs.readText` |
-| `packages/hub/src/dsh/phase0.ts:599` | nsh | `fs` | `readdirSync` | use | R | `mstar-fs.readdirEntries` |
-| `packages/hub/src/dsh/phase0.ts:608` | nsh | `fs` | `lstatSync` | use | R | `mstar-fs.lstat` |
-| `packages/hub/src/dsh/phase0.ts:624` | nsh | `fs` | `readFileSync` | use | R | `mstar-fs.readText` |
-| `packages/hub/src/dsh/phase0.ts:650` | nsh | `buffer` | `Buffer` | use | D | `Buffer` (NSH global) |
-| `packages/hub/src/dsh/phase0.ts:653` | nsh | `buffer` | `Buffer` | use | D | `Buffer` (NSH global) |
-| `packages/hub/src/dsh/phase0.ts:665` | nsh | `buffer` | `Buffer.concat` | use | D | `Buffer` (NSH global) |
-| `packages/hub/src/dsh/phase0.ts:721` | nsh | `fs` | `writeFileSync` | use | R | `mstar-fs.writeAtomic` |
-| `packages/hub/src/dsh/phase0.ts:723` | nsh | `fs` | `readFileSync` | use | R | `mstar-fs.readText` |
-| `packages/hub/src/dsh/phase0.ts:767` | nsh | `buffer` | `Buffer` | use | D | `Buffer` (NSH global) |
-| `packages/hub/src/dsh/phase0.ts:772` | nsh | `buffer` | `Buffer` | use | D | `Buffer` (NSH global) |
-| `packages/hub/src/dsh/phase0.ts:781` | nsh | `buffer` | `Buffer` | use | D | `Buffer` (NSH global) |
-| `packages/hub/src/dsh/phase0.ts:938` | nsh | `fs` | `writeFileSync` | use | R | `mstar-fs.writeAtomic` |
-| `packages/hub/src/dsh/phase0.ts:940` | nsh | `fs` | `readFileSync` | use | R | `mstar-fs.readText` |
-| `packages/hub/src/dsh/pin.ts:62` | nsh | `process` | `process.execPath` | artifact | N | — |
-| `packages/hub/src/dsh/process.ts:223` | nsh | `buffer` | `Buffer` | use | D | `Buffer` (NSH global) |
-| `packages/hub/src/dsh/process.ts:226` | nsh | `buffer` | `Buffer.concat` | use | D | `Buffer` (NSH global) |
-| `packages/hub/src/dsh/process.ts:233` | nsh | `buffer` | `Buffer` | use | D | `Buffer` (NSH global) |
-| `packages/hub/src/dsh/process.ts:269` | nsh | `buffer` | `Buffer` | use | D | `Buffer` (NSH global) |
-| `packages/hub/src/dsh/process.ts:270` | nsh | `buffer` | `Buffer` | use | D | `Buffer` (NSH global) |
-| `packages/hub/src/dsh/process.ts:271` | nsh | `buffer` | `Buffer.alloc` | use | D | `Buffer` (NSH global) |
-| `packages/hub/src/dsh/process.ts:281` | nsh | `buffer` | `Buffer` | use | D | `Buffer` (NSH global) |
-| `packages/hub/src/dsh/process.ts:294` | nsh | `buffer` | `Buffer` | use | D | `Buffer` (NSH global) |
-| `packages/hub/src/dsh/process.ts:304` | nsh | `buffer` | `Buffer.concat` | use | D | `Buffer` (NSH global) |
-| `packages/hub/src/dsh/process.ts:374` | nsh | `process` | `process.platform` | use | A | `process.platform` (`macos`) |
-| `packages/hub/src/dsh/process.ts:380` | nsh | `child_process` | `execFileSync` | use | R | `mstar-proc.exec` |
-| `packages/hub/src/dsh/process.ts:389` | nsh | `process` | `process.kill` | use | R | `mstar-proc.terminate` |
-| `packages/hub/src/dsh/process.ts:407` | nsh | `process` | `process.platform` | use | A | `process.platform` (`macos`) |
-| `packages/hub/src/dsh/process.ts:408` | nsh | `process` | `process.kill` | use | R | `mstar-proc.terminate` |
-| `packages/hub/src/dsh/process.ts:6` | nsh | `child_process` | `execFileSync` | import | R | `mstar-proc.exec` |
-| `packages/hub/src/dsh/process.ts:6` | nsh | `child_process` | `spawn` | import | R | `mstar-proc.launch` |
-| `packages/hub/src/dsh/process.ts:92` | nsh | `process` | `process.platform` | use | A | `process.platform` (`macos`) |
-| `packages/hub/src/dsh/process.ts:93` | nsh | `child_process` | `spawn` | use | R | `mstar-proc.launch` |
-| `packages/hub/src/dsh/profiles/factory-carrier-plugin.ts:171` | dsh-hosted | `process` | `process.execPath` | use | H | — (runs in dsh Node) |
-| `packages/hub/src/dsh/profiles/factory-carrier-plugin.ts:174` | dsh-hosted | `process` | `process.cwd` | use | H | — (runs in dsh Node) |
-| `packages/hub/src/dsh/profiles/factory-carrier-plugin.ts:236` | dsh-hosted | `process` | `process.stderr` | use | H | — (runs in dsh Node) |
-| `packages/hub/src/dsh/profiles/factory-carrier-plugin.ts:95` | dsh-hosted | `process` | `process.env` | use | H | — (runs in dsh Node) |
-| `packages/hub/src/dsh/profiles/factory-console-signin/index.js:14` | dsh-hosted | `process` | `process.` | artifact | N | — |
-| `packages/hub/src/dsh/profiles/factory-console-signin/index.js:16` | dsh-hosted | `process` | `process.stdin` | use | H | — (runs in dsh Node) |
-| `packages/hub/src/dsh/profiles/factory-console-signin/index.js:17` | dsh-hosted | `process` | `process.stdout` | use | H | — (runs in dsh Node) |
-| `packages/hub/src/dsh/profiles/factory-console-signin/index.js:18` | dsh-hosted | `process` | `process.stderr` | use | H | — (runs in dsh Node) |
-| `packages/hub/src/dsh/profiles/factory-console-signin/index.js:3` | dsh-hosted | `fs` | `readFileSync` | import | H | — (runs in dsh Node) |
-| `packages/hub/src/dsh/profiles/factory-console-signin/index.js:5` | dsh-hosted | `fs` | `readFileSync` | use | H | — (runs in dsh Node) |
-| `packages/hub/src/dsh/profiles/pinned-runtime.ts:23` | nsh | `fs` | `readFileSync` | use | R | `mstar-fs.readText` |
-| `packages/hub/src/dsh/profiles/pinned-runtime.ts:37` | nsh | `child_process` | `spawnSync` | use | R | `mstar-proc.exec` |
-| `packages/hub/src/dsh/profiles/pinned-runtime.ts:47` | nsh | `process` | `process.env` | use | A | `process.env` + `capabilities.process.env` |
-| `packages/hub/src/dsh/profiles/pinned-runtime.ts:53` | nsh | `fs` | `existsSync` | use | R | `mstar-fs.exists` |
-| `packages/hub/src/dsh/profiles/pinned-runtime.ts:6` | nsh | `child_process` | `spawnSync` | import | R | `mstar-proc.exec` |
-| `packages/hub/src/dsh/profiles/pinned-runtime.ts:7` | nsh | `fs` | `existsSync` | import | R | `mstar-fs.exists` |
-| `packages/hub/src/dsh/profiles/pinned-runtime.ts:7` | nsh | `fs` | `readFileSync` | import | R | `mstar-fs.readText` |
-| `packages/hub/src/dsh/runner.ts:127` | nsh | `process` | `process.execPath` | use | R | `mstar-proc.launch` + owned Node (I-000294) |
-| `packages/hub/src/dsh/runner.ts:16` | nsh | `process` | `process.ts` | artifact | N | — |
-| `packages/hub/src/dsh/runner.ts:23` | nsh | `process` | `process.execPath` | artifact | N | — |
-| `packages/hub/src/dsh/runner.ts:274` | nsh | `buffer` | `Buffer.byteLength` | use | D | `Buffer` (NSH global) |
-| `packages/hub/src/dsh/sdk-runner.ts:108` | nsh | `process` | `process.execPath` | artifact | N | — |
-| `packages/hub/src/dsh/sdk-runner.ts:161` | nsh | `process` | `process.hrtime` | artifact | N | — |
-| `packages/hub/src/dsh/sdk-runner.ts:29` | nsh | `process` | `process.ts` | artifact | N | — |
-| `packages/hub/src/dsh/sdk-runner.ts:325` | nsh | `buffer` | `Buffer` | use | D | `Buffer` (NSH global) |
-| `packages/hub/src/dsh/sdk-runner.ts:333` | nsh | `buffer` | `Buffer` | use | D | `Buffer` (NSH global) |
-| `packages/hub/src/dsh/sdk-runner.ts:494` | nsh | `buffer` | `Buffer` | use | D | `Buffer` (NSH global) |
-| `packages/hub/src/dsh/sdk-runner.ts:582` | nsh | `process` | `process.execPath` | use | R | `mstar-proc.launch` + owned Node (I-000294) |
-| `packages/hub/src/dsh/sdk-runner.ts:605` | nsh | `process` | `process.cwd` | use | R | `mstar-proc.cwd` |
-| `packages/hub/src/dsh/snapshot.ts:10` | nsh | `fs` | `openSync` | use | R | `mstar-fs.open` |
-| `packages/hub/src/dsh/snapshot.ts:1000` | nsh | `fs` | `renameSync` | use | R | `mstar-fs.writeAtomic` |
-| `packages/hub/src/dsh/snapshot.ts:1005` | nsh | `fs` | `rmSync` | use | R | `mstar-fs.removeTree` |
-| `packages/hub/src/dsh/snapshot.ts:1075` | nsh | `fs` | `mkdirSync` | use | R | `mstar-fs.mkdirp` |
-| `packages/hub/src/dsh/snapshot.ts:1086` | nsh | `process` | `process.pid` | use | R | `mstar-proc.pid` |
-| `packages/hub/src/dsh/snapshot.ts:1087` | nsh | `fs` | `writeFileSync` | use | R | `mstar-fs.writeAtomic` |
-| `packages/hub/src/dsh/snapshot.ts:1091` | nsh | `fs` | `openSync` | use | R | `mstar-fs.open` |
-| `packages/hub/src/dsh/snapshot.ts:1095` | nsh | `fs` | `closeSync` | use | R | `mstar-fs.close` |
-| `packages/hub/src/dsh/snapshot.ts:11` | nsh | `fs` | `readdirSync` | use | R | `mstar-fs.readdirEntries` |
-| `packages/hub/src/dsh/snapshot.ts:1101` | nsh | `fs` | `closeSync` | use | R | `mstar-fs.close` |
-| `packages/hub/src/dsh/snapshot.ts:1121` | nsh | `fs` | `readFileSync` | use | R | `mstar-fs.readText` |
-| `packages/hub/src/dsh/snapshot.ts:1122` | nsh | `fs` | `rmSync` | use | R | `mstar-fs.removeTree` |
-| `packages/hub/src/dsh/snapshot.ts:1123` | nsh | `fs` | `renameSync` | use | R | `mstar-fs.writeAtomic` |
-| `packages/hub/src/dsh/snapshot.ts:1124` | nsh | `fs` | `linkSync` | use | R | `mstar-fs.link` |
-| `packages/hub/src/dsh/snapshot.ts:1134` | nsh | `fs` | `existsSync` | use | R | `mstar-fs.exists` |
-| `packages/hub/src/dsh/snapshot.ts:1145` | nsh | `fs` | `existsSync` | use | R | `mstar-fs.exists` |
-| `packages/hub/src/dsh/snapshot.ts:117` | nsh | `fs` | `lstatSync` | use | R | `mstar-fs.lstat` |
-| `packages/hub/src/dsh/snapshot.ts:12` | nsh | `fs` | `readFileSync` | use | R | `mstar-fs.readText` |
-| `packages/hub/src/dsh/snapshot.ts:1213` | nsh | `fs` | `lstatSync` | use | R | `mstar-fs.lstat` |
-| `packages/hub/src/dsh/snapshot.ts:1222` | nsh | `fs` | `readdirSync` | use | R | `mstar-fs.readdirEntries` |
-| `packages/hub/src/dsh/snapshot.ts:1230` | nsh | `fs` | `lstatSync` | use | R | `mstar-fs.lstat` |
-| `packages/hub/src/dsh/snapshot.ts:1251` | nsh | `fs` | `rmSync` | use | R | `mstar-fs.removeTree` |
-| `packages/hub/src/dsh/snapshot.ts:1252` | nsh | `fs` | `readdirSync` | use | R | `mstar-fs.readdirEntries` |
-| `packages/hub/src/dsh/snapshot.ts:126` | nsh | `fs` | `realpathSync` | use | R | `mstar-fs.realpath` |
-| `packages/hub/src/dsh/snapshot.ts:1273` | nsh | `process` | `process.pid` | use | R | `mstar-proc.pid` |
-| `packages/hub/src/dsh/snapshot.ts:1278` | nsh | `fs` | `rmSync` | use | R | `mstar-fs.removeTree` |
-| `packages/hub/src/dsh/snapshot.ts:1282` | nsh | `fs` | `existsSync` | use | R | `mstar-fs.exists` |
-| `packages/hub/src/dsh/snapshot.ts:1282` | nsh | `fs` | `readdirSync` | use | R | `mstar-fs.readdirEntries` |
-| `packages/hub/src/dsh/snapshot.ts:13` | nsh | `fs` | `readSync` | use | R | `mstar-fs.readAt` |
-| `packages/hub/src/dsh/snapshot.ts:1315` | nsh | `fs` | `existsSync` | use | R | `mstar-fs.exists` |
-| `packages/hub/src/dsh/snapshot.ts:1316` | nsh | `fs` | `existsSync` | use | R | `mstar-fs.exists` |
-| `packages/hub/src/dsh/snapshot.ts:1316` | nsh | `fs` | `renameSync` | use | R | `mstar-fs.writeAtomic` |
-| `packages/hub/src/dsh/snapshot.ts:1317` | nsh | `fs` | `existsSync` | use | R | `mstar-fs.exists` |
-| `packages/hub/src/dsh/snapshot.ts:1318` | nsh | `fs` | `renameSync` | use | R | `mstar-fs.writeAtomic` |
-| `packages/hub/src/dsh/snapshot.ts:1319` | nsh | `fs` | `rmSync` | use | R | `mstar-fs.removeTree` |
-| `packages/hub/src/dsh/snapshot.ts:1322` | nsh | `fs` | `existsSync` | use | R | `mstar-fs.exists` |
-| `packages/hub/src/dsh/snapshot.ts:1322` | nsh | `fs` | `rmSync` | use | R | `mstar-fs.removeTree` |
-| `packages/hub/src/dsh/snapshot.ts:1323` | nsh | `fs` | `existsSync` | use | R | `mstar-fs.exists` |
-| `packages/hub/src/dsh/snapshot.ts:1323` | nsh | `fs` | `rmSync` | use | R | `mstar-fs.removeTree` |
-| `packages/hub/src/dsh/snapshot.ts:1359` | nsh | `fs` | `existsSync` | use | R | `mstar-fs.exists` |
-| `packages/hub/src/dsh/snapshot.ts:1371` | nsh | `fs` | `existsSync` | use | R | `mstar-fs.exists` |
-| `packages/hub/src/dsh/snapshot.ts:1385` | nsh | `fs` | `existsSync` | use | R | `mstar-fs.exists` |
-| `packages/hub/src/dsh/snapshot.ts:14` | nsh | `fs` | `realpathSync` | use | R | `mstar-fs.realpath` |
-| `packages/hub/src/dsh/snapshot.ts:1444` | nsh | `fs` | `existsSync` | use | R | `mstar-fs.exists` |
-| `packages/hub/src/dsh/snapshot.ts:1453` | nsh | `fs` | `existsSync` | use | R | `mstar-fs.exists` |
-| `packages/hub/src/dsh/snapshot.ts:1456` | nsh | `fs` | `existsSync` | use | R | `mstar-fs.exists` |
-| `packages/hub/src/dsh/snapshot.ts:1459` | nsh | `fs` | `existsSync` | use | R | `mstar-fs.exists` |
-| `packages/hub/src/dsh/snapshot.ts:146` | nsh | `process` | `process.platform` | use | A | `process.platform` (`macos`) |
-| `packages/hub/src/dsh/snapshot.ts:1462` | nsh | `fs` | `existsSync` | use | R | `mstar-fs.exists` |
-| `packages/hub/src/dsh/snapshot.ts:1468` | nsh | `fs` | `readFileSync` | use | R | `mstar-fs.readText` |
-| `packages/hub/src/dsh/snapshot.ts:1478` | nsh | `fs` | `existsSync` | use | R | `mstar-fs.exists` |
-| `packages/hub/src/dsh/snapshot.ts:1478` | nsh | `fs` | `readdirSync` | use | R | `mstar-fs.readdirEntries` |
-| `packages/hub/src/dsh/snapshot.ts:15` | nsh | `fs` | `renameSync` | use | R | `mstar-fs.writeAtomic` |
-| `packages/hub/src/dsh/snapshot.ts:1555` | nsh | `fs` | `rmSync` | use | R | `mstar-fs.removeTree` |
-| `packages/hub/src/dsh/snapshot.ts:16` | nsh | `fs` | `rmSync` | use | R | `mstar-fs.removeTree` |
-| `packages/hub/src/dsh/snapshot.ts:169` | nsh | `fs` | `lstatSync` | use | R | `mstar-fs.lstat` |
-| `packages/hub/src/dsh/snapshot.ts:17` | nsh | `fs` | `statSync` | use | R | `mstar-fs.stat` |
-| `packages/hub/src/dsh/snapshot.ts:18` | nsh | `fs` | `writeFileSync` | use | R | `mstar-fs.writeAtomic` |
-| `packages/hub/src/dsh/snapshot.ts:19` | nsh | `fs` | `closeSync` | import | R | `mstar-fs.close` |
-| `packages/hub/src/dsh/snapshot.ts:19` | nsh | `fs` | `constants` | import | R | `mstar-fs.constants` |
-| `packages/hub/src/dsh/snapshot.ts:19` | nsh | `fs` | `existsSync` | import | R | `mstar-fs.exists` |
-| `packages/hub/src/dsh/snapshot.ts:19` | nsh | `fs` | `fstatSync` | import | R | `mstar-fs.stat` |
-| `packages/hub/src/dsh/snapshot.ts:19` | nsh | `fs` | `linkSync` | import | R | `mstar-fs.link` |
-| `packages/hub/src/dsh/snapshot.ts:19` | nsh | `fs` | `lstatSync` | import | R | `mstar-fs.lstat` |
-| `packages/hub/src/dsh/snapshot.ts:19` | nsh | `fs` | `mkdirSync` | import | R | `mstar-fs.mkdirp` |
-| `packages/hub/src/dsh/snapshot.ts:19` | nsh | `fs` | `openSync` | import | R | `mstar-fs.open` |
-| `packages/hub/src/dsh/snapshot.ts:19` | nsh | `fs` | `readFileSync` | import | R | `mstar-fs.readText` |
-| `packages/hub/src/dsh/snapshot.ts:19` | nsh | `fs` | `readSync` | import | R | `mstar-fs.readAt` |
-| `packages/hub/src/dsh/snapshot.ts:19` | nsh | `fs` | `readdirSync` | import | R | `mstar-fs.readdirEntries` |
-| `packages/hub/src/dsh/snapshot.ts:19` | nsh | `fs` | `realpathSync` | import | R | `mstar-fs.realpath` |
-| `packages/hub/src/dsh/snapshot.ts:19` | nsh | `fs` | `renameSync` | import | R | `mstar-fs.writeAtomic` |
-| `packages/hub/src/dsh/snapshot.ts:19` | nsh | `fs` | `rmSync` | import | R | `mstar-fs.removeTree` |
-| `packages/hub/src/dsh/snapshot.ts:19` | nsh | `fs` | `statSync` | import | R | `mstar-fs.stat` |
-| `packages/hub/src/dsh/snapshot.ts:19` | nsh | `fs` | `writeFileSync` | import | R | `mstar-fs.writeAtomic` |
-| `packages/hub/src/dsh/snapshot.ts:221` | nsh | `fs` | `constants` | use | R | `mstar-fs.constants` |
-| `packages/hub/src/dsh/snapshot.ts:233` | nsh | `fs` | `statSync` | use | R | `mstar-fs.stat` |
-| `packages/hub/src/dsh/snapshot.ts:249` | nsh | `fs` | `realpathSync` | use | R | `mstar-fs.realpath` |
-| `packages/hub/src/dsh/snapshot.ts:25` | nsh | `process` | `process.ts` | artifact | N | — |
-| `packages/hub/src/dsh/snapshot.ts:250` | nsh | `fs` | `statSync` | use | R | `mstar-fs.stat` |
-| `packages/hub/src/dsh/snapshot.ts:283` | nsh | `fs` | `openSync` | use | R | `mstar-fs.open` |
-| `packages/hub/src/dsh/snapshot.ts:295` | nsh | `fs` | `fstatSync` | use | R | `mstar-fs.stat` |
-| `packages/hub/src/dsh/snapshot.ts:3` | nsh | `fs` | `closeSync` | use | R | `mstar-fs.close` |
-| `packages/hub/src/dsh/snapshot.ts:300` | nsh | `fs` | `closeSync` | use | R | `mstar-fs.close` |
-| `packages/hub/src/dsh/snapshot.ts:310` | nsh | `fs` | `closeSync` | use | R | `mstar-fs.close` |
-| `packages/hub/src/dsh/snapshot.ts:366` | nsh | `fs` | `closeSync` | use | R | `mstar-fs.close` |
-| `packages/hub/src/dsh/snapshot.ts:371` | nsh | `fs` | `constants` | use | R | `mstar-fs.constants` |
-| `packages/hub/src/dsh/snapshot.ts:371` | nsh | `fs` | `openSync` | use | R | `mstar-fs.open` |
-| `packages/hub/src/dsh/snapshot.ts:372` | nsh | `fs` | `fstatSync` | use | R | `mstar-fs.stat` |
-| `packages/hub/src/dsh/snapshot.ts:374` | nsh | `buffer` | `Buffer.alloc` | use | D | `Buffer` (NSH global) |
-| `packages/hub/src/dsh/snapshot.ts:375` | nsh | `fs` | `readSync` | use | R | `mstar-fs.readAt` |
-| `packages/hub/src/dsh/snapshot.ts:4` | nsh | `fs` | `constants` | use | R | `mstar-fs.constants` |
-| `packages/hub/src/dsh/snapshot.ts:418` | nsh | `fs` | `rmSync` | use | R | `mstar-fs.removeTree` |
-| `packages/hub/src/dsh/snapshot.ts:437` | nsh | `fs` | `lstatSync` | use | R | `mstar-fs.lstat` |
-| `packages/hub/src/dsh/snapshot.ts:486` | nsh | `process` | `process.execPath` | use | R | `mstar-proc.launch` + owned Node (I-000294) |
-| `packages/hub/src/dsh/snapshot.ts:5` | nsh | `fs` | `existsSync` | use | R | `mstar-fs.exists` |
-| `packages/hub/src/dsh/snapshot.ts:6` | nsh | `fs` | `fstatSync` | use | R | `mstar-fs.stat` |
-| `packages/hub/src/dsh/snapshot.ts:678` | nsh | `process` | `process.env` | use | A | `process.env` + `capabilities.process.env` |
-| `packages/hub/src/dsh/snapshot.ts:698` | nsh | `fs` | `realpathSync` | use | R | `mstar-fs.realpath` |
-| `packages/hub/src/dsh/snapshot.ts:7` | nsh | `fs` | `linkSync` | use | R | `mstar-fs.link` |
-| `packages/hub/src/dsh/snapshot.ts:720` | nsh | `fs` | `openSync` | use | R | `mstar-fs.open` |
-| `packages/hub/src/dsh/snapshot.ts:721` | nsh | `fs` | `writeFileSync` | use | R | `mstar-fs.writeAtomic` |
-| `packages/hub/src/dsh/snapshot.ts:722` | nsh | `fs` | `closeSync` | use | R | `mstar-fs.close` |
-| `packages/hub/src/dsh/snapshot.ts:723` | nsh | `fs` | `mkdirSync` | use | R | `mstar-fs.mkdirp` |
-| `packages/hub/src/dsh/snapshot.ts:732` | nsh | `process` | `process.pid` | use | R | `mstar-proc.pid` |
-| `packages/hub/src/dsh/snapshot.ts:750` | nsh | `fs` | `readFileSync` | use | R | `mstar-fs.readText` |
-| `packages/hub/src/dsh/snapshot.ts:751` | nsh | `fs` | `rmSync` | use | R | `mstar-fs.removeTree` |
-| `packages/hub/src/dsh/snapshot.ts:752` | nsh | `fs` | `renameSync` | use | R | `mstar-fs.writeAtomic` |
-| `packages/hub/src/dsh/snapshot.ts:753` | nsh | `fs` | `linkSync` | use | R | `mstar-fs.link` |
-| `packages/hub/src/dsh/snapshot.ts:764` | nsh | `fs` | `existsSync` | use | R | `mstar-fs.exists` |
-| `packages/hub/src/dsh/snapshot.ts:772` | nsh | `fs` | `existsSync` | use | R | `mstar-fs.exists` |
-| `packages/hub/src/dsh/snapshot.ts:798` | nsh | `fs` | `readFileSync` | use | R | `mstar-fs.readText` |
-| `packages/hub/src/dsh/snapshot.ts:8` | nsh | `fs` | `lstatSync` | use | R | `mstar-fs.lstat` |
-| `packages/hub/src/dsh/snapshot.ts:9` | nsh | `fs` | `mkdirSync` | use | R | `mstar-fs.mkdirp` |
-| `packages/hub/src/dsh/snapshot.ts:944` | nsh | `fs` | `node:fs` | artifact | N | — |
-| `packages/hub/src/dsh/snapshot.ts:955` | nsh | `fs` | `renameSync` | use | R | `mstar-fs.writeAtomic` |
-| `packages/hub/src/dsh/snapshot.ts:956` | nsh | `fs` | `rmSync` | use | R | `mstar-fs.removeTree` |
-| `packages/hub/src/dsh/snapshot.ts:957` | nsh | `fs` | `mkdirSync` | use | R | `mstar-fs.mkdirp` |
-| `packages/hub/src/dsh/snapshot.ts:958` | nsh | `fs` | `existsSync` | use | R | `mstar-fs.exists` |
-| `packages/hub/src/dsh/snapshot.ts:958` | nsh | `fs` | `readdirSync` | use | R | `mstar-fs.readdirEntries` |
-| `packages/hub/src/dsh/snapshot.ts:960` | nsh | `fs` | `readFileSync` | use | R | `mstar-fs.readText` |
-| `packages/hub/src/dsh/snapshot.ts:993` | nsh | `fs` | `openSync` | use | R | `mstar-fs.open` |
-| `packages/hub/src/dsh/snapshot.ts:996` | nsh | `fs` | `writeFileSync` | use | R | `mstar-fs.writeAtomic` |
-| `packages/hub/src/dsh/snapshot.ts:998` | nsh | `fs` | `closeSync` | use | R | `mstar-fs.close` |
-| `packages/hub/src/dsh/test-snapshots.ts:18` | nsh | `fs` | `mkdirSync` | use | R | `mstar-fs.mkdirp` |
-| `packages/hub/src/dsh/test-snapshots.ts:19` | nsh | `fs` | `copyFileSync` | use | R | `mstar-fs.copyFile` |
-| `packages/hub/src/dsh/test-snapshots.ts:8` | nsh | `fs` | `copyFileSync` | import | R | `mstar-fs.copyFile` |
-| `packages/hub/src/dsh/test-snapshots.ts:8` | nsh | `fs` | `mkdirSync` | import | R | `mstar-fs.mkdirp` |
-| `packages/hub/src/dsh/working-set.ts:107` | nsh | `buffer` | `Buffer.byteLength` | use | D | `Buffer` (NSH global) |
-| `packages/hub/src/dsh/working-set.ts:34` | nsh | `buffer` | `Buffer` | artifact | N | — |
-| `packages/hub/src/dsh/working-set.ts:62` | nsh | `buffer` | `Buffer.byteLength` | use | D | `Buffer` (NSH global) |
-| `packages/hub/src/env-probe.ts:1` | nsh | `child_process` | `execFile` | import | R | `mstar-proc.exec` |
-| `packages/hub/src/env-probe.ts:1` | nsh | `child_process` | `execFileSync` | import | R | `mstar-proc.exec` |
-| `packages/hub/src/env-probe.ts:104` | nsh | `child_process` | `execFileSync` | use | R | `mstar-proc.exec` |
-| `packages/hub/src/env-probe.ts:104` | nsh | `process` | `process.platform` | use | A | `process.platform` (`macos`) |
-| `packages/hub/src/env-probe.ts:106` | nsh | `child_process` | `execFile` | use | R | `mstar-proc.exec` |
-| `packages/hub/src/env-probe.ts:149` | nsh | `child_process` | `execFileSync` | use | R | `mstar-proc.exec` |
-| `packages/hub/src/env-probe.ts:174` | nsh | `process` | `process.platform` | use | A | `process.platform` (`macos`) |
-| `packages/hub/src/env-probe.ts:405` | nsh | `process` | `process.platform` | use | A | `process.platform` (`macos`) |
-| `packages/hub/src/env-probe.ts:406` | nsh | `process` | `process.platform` | use | A | `process.platform` (`macos`) |
-| `packages/hub/src/env-probe.ts:418` | nsh | `process` | `process.platform` | use | A | `process.platform` (`macos`) |
-| `packages/hub/src/env-probe.ts:419` | nsh | `process` | `process.platform` | use | A | `process.platform` (`macos`) |
-| `packages/hub/src/factory-carrier.ts:194` | nsh | `process` | `process.hrtime` | artifact | N | — |
-| `packages/hub/src/factory-mcp/readiness.ts:36` | nsh | `process` | `process.hrtime` | artifact | N | — |
-| `packages/hub/src/factory-mcp/readiness.ts:64` | nsh | `process` | `process.hrtime` | artifact | N | — |
-| `packages/hub/src/factory-mcp/receipts.ts:12` | nsh | `fs` | `existsSync` | import | R | `mstar-fs.exists` |
-| `packages/hub/src/factory-mcp/receipts.ts:12` | nsh | `fs` | `linkSync` | import | R | `mstar-fs.link` |
-| `packages/hub/src/factory-mcp/receipts.ts:12` | nsh | `fs` | `mkdirSync` | import | R | `mstar-fs.mkdirp` |
-| `packages/hub/src/factory-mcp/receipts.ts:12` | nsh | `fs` | `readFileSync` | import | R | `mstar-fs.readText` |
-| `packages/hub/src/factory-mcp/receipts.ts:12` | nsh | `fs` | `unlinkSync` | import | R | `mstar-fs.unlink` |
-| `packages/hub/src/factory-mcp/receipts.ts:12` | nsh | `fs` | `writeFileSync` | import | R | `mstar-fs.writeAtomic` |
-| `packages/hub/src/factory-mcp/receipts.ts:152` | nsh | `fs` | `mkdirSync` | use | R | `mstar-fs.mkdirp` |
-| `packages/hub/src/factory-mcp/receipts.ts:161` | nsh | `fs` | `unlinkSync` | use | R | `mstar-fs.unlink` |
-| `packages/hub/src/factory-mcp/receipts.ts:167` | nsh | `fs` | `writeFileSync` | use | R | `mstar-fs.writeAtomic` |
-| `packages/hub/src/factory-mcp/receipts.ts:198` | nsh | `fs` | `readFileSync` | use | R | `mstar-fs.readText` |
-| `packages/hub/src/factory-mcp/receipts.ts:213` | nsh | `fs` | `readFileSync` | use | R | `mstar-fs.readText` |
-| `packages/hub/src/factory-mcp/receipts.ts:224` | nsh | `fs` | `readFileSync` | use | R | `mstar-fs.readText` |
-| `packages/hub/src/factory-mcp/receipts.ts:367` | nsh | `fs` | `existsSync` | use | R | `mstar-fs.exists` |
-| `packages/hub/src/factory-mcp/receipts.ts:374` | nsh | `process` | `process.pid` | use | R | `mstar-proc.pid` |
-| `packages/hub/src/factory-mcp/receipts.ts:376` | nsh | `fs` | `writeFileSync` | use | R | `mstar-fs.writeAtomic` |
-| `packages/hub/src/factory-mcp/receipts.ts:383` | nsh | `fs` | `linkSync` | use | R | `mstar-fs.link` |
-| `packages/hub/src/factory-mcp/receipts.ts:392` | nsh | `fs` | `unlinkSync` | use | R | `mstar-fs.unlink` |
-| `packages/hub/src/factory-mcp/receipts.ts:418` | nsh | `process` | `process.pid` | use | R | `mstar-proc.pid` |
-| `packages/hub/src/factory-mcp/receipts.ts:420` | nsh | `fs` | `writeFileSync` | use | R | `mstar-fs.writeAtomic` |
-| `packages/hub/src/factory-mcp/receipts.ts:425` | nsh | `fs` | `linkSync` | use | R | `mstar-fs.link` |
-| `packages/hub/src/factory-mcp/receipts.ts:432` | nsh | `fs` | `unlinkSync` | use | R | `mstar-fs.unlink` |
-| `packages/hub/src/factory-mcp/receipts.ts:46` | nsh | `process` | `process.hrtime` | artifact | N | — |
-| `packages/hub/src/factory-mcp/receipts.ts:51` | nsh | `process` | `process.hrtime` | use | R | `mstar-proc.nowNs` |
-| `packages/hub/src/factory-mcp/receipts.ts:530` | nsh | `fs` | `existsSync` | use | R | `mstar-fs.exists` |
-| `packages/hub/src/factory-mcp/receipts.ts:531` | nsh | `process` | `process.pid` | use | R | `mstar-proc.pid` |
-| `packages/hub/src/factory-mcp/receipts.ts:533` | nsh | `fs` | `writeFileSync` | use | R | `mstar-fs.writeAtomic` |
-| `packages/hub/src/factory-mcp/receipts.ts:538` | nsh | `fs` | `linkSync` | use | R | `mstar-fs.link` |
-| `packages/hub/src/factory-mcp/receipts.ts:544` | nsh | `fs` | `unlinkSync` | use | R | `mstar-fs.unlink` |
-| `packages/hub/src/factory-mcp/server.ts:102` | dsh-hosted | `process` | `process.env` | use | H | — (runs in dsh Node) |
-| `packages/hub/src/factory-mcp/server.ts:120` | dsh-hosted | `process` | `process.stderr` | use | H | — (runs in dsh Node) |
-| `packages/hub/src/factory-mcp/server.ts:13` | dsh-hosted | `fs` | `realpathSync` | import | H | — (runs in dsh Node) |
-| `packages/hub/src/factory-mcp/server.ts:132` | dsh-hosted | `process` | `process.stderr` | use | H | — (runs in dsh Node) |
-| `packages/hub/src/factory-mcp/server.ts:205` | dsh-hosted | `process` | `process.stderr` | use | H | — (runs in dsh Node) |
-| `packages/hub/src/factory-mcp/server.ts:208` | dsh-hosted | `process` | `process.stderr` | use | H | — (runs in dsh Node) |
-| `packages/hub/src/factory-mcp/server.ts:237` | dsh-hosted | `process` | `process.exit` | use | H | — (runs in dsh Node) |
-| `packages/hub/src/factory-mcp/server.ts:242` | dsh-hosted | `process` | `process.argv` | use | H | — (runs in dsh Node) |
-| `packages/hub/src/factory-mcp/server.ts:246` | dsh-hosted | `fs` | `realpathSync` | use | H | — (runs in dsh Node) |
-| `packages/hub/src/factory-mcp/server.ts:256` | dsh-hosted | `process` | `process.stderr` | use | H | — (runs in dsh Node) |
-| `packages/hub/src/factory-mcp/server.ts:257` | dsh-hosted | `process` | `process.exitCode` | use | H | — (runs in dsh Node) |
-| `packages/hub/src/factory-mcp/server.ts:62` | dsh-hosted | `process` | `process.env` | artifact | N | — |
-| `packages/hub/src/factory-mcp/server.ts:71` | dsh-hosted | `process` | `process.exit` | artifact | N | — |
-| `packages/hub/src/foreman-child-lease.ts:5` | nsh | `process` | `process.ts` | artifact | N | — |
-| `packages/hub/src/foreman-resident.ts:23` | nsh | `process` | `process.ts` | artifact | N | — |
-| `packages/hub/src/serve.ts:1` | nsh | `fs` | `accessSync` | import | R | `mstar-fs.access` |
-| `packages/hub/src/serve.ts:1` | nsh | `fs` | `constants` | import | R | `mstar-fs.constants` |
-| `packages/hub/src/serve.ts:1` | nsh | `fs` | `mkdtempSync` | import | R | `mstar-fs.mkdtemp` |
-| `packages/hub/src/serve.ts:1` | nsh | `fs` | `readFileSync` | import | R | `mstar-fs.readText` |
-| `packages/hub/src/serve.ts:1` | nsh | `fs` | `realpathSync` | import | R | `mstar-fs.realpath` |
-| `packages/hub/src/serve.ts:1` | nsh | `fs` | `rmSync` | import | R | `mstar-fs.removeTree` |
-| `packages/hub/src/serve.ts:1` | nsh | `fs` | `statSync` | import | R | `mstar-fs.stat` |
-| `packages/hub/src/serve.ts:1000` | nsh | `process` | `process.` | artifact | N | — |
-| `packages/hub/src/serve.ts:187` | nsh | `process` | `process.on` | artifact | N | — |
-| `packages/hub/src/serve.ts:194` | nsh | `process` | `process.exit` | use | R | `mstar-proc.exit` |
-| `packages/hub/src/serve.ts:225` | nsh | `process` | `process.on` | use | R | `mstar-proc.onSignal` |
-| `packages/hub/src/serve.ts:226` | nsh | `process` | `process.on` | use | R | `mstar-proc.onSignal` |
-| `packages/hub/src/serve.ts:381` | nsh | `fs` | `readFileSync` | use | R | `mstar-fs.readText` |
-| `packages/hub/src/serve.ts:483` | nsh | `fs` | `accessSync` | use | R | `mstar-fs.access` |
-| `packages/hub/src/serve.ts:483` | nsh | `fs` | `constants` | use | R | `mstar-fs.constants` |
-| `packages/hub/src/serve.ts:484` | nsh | `fs` | `statSync` | use | R | `mstar-fs.stat` |
-| `packages/hub/src/serve.ts:65` | nsh | `fs` | `realpathSync` | use | R | `mstar-fs.realpath` |
-| `packages/hub/src/serve.ts:66` | nsh | `fs` | `realpathSync` | use | R | `mstar-fs.realpath` |
-| `packages/hub/src/serve.ts:69` | nsh | `fs` | `accessSync` | use | R | `mstar-fs.access` |
-| `packages/hub/src/serve.ts:69` | nsh | `fs` | `constants` | use | R | `mstar-fs.constants` |
-| `packages/hub/src/serve.ts:70` | nsh | `fs` | `statSync` | use | R | `mstar-fs.stat` |
-| `packages/hub/src/serve.ts:802` | nsh | `process` | `process.env` | artifact | N | — |
-| `packages/hub/src/serve.ts:804` | nsh | `process` | `process.exit` | artifact | N | — |
-| `packages/hub/src/serve.ts:863` | nsh | `fs` | `mkdtempSync` | use | R | `mstar-fs.mkdtemp` |
-| `packages/hub/src/serve.ts:873` | nsh | `process` | `process.execPath` | use | R | `mstar-proc.launch` + owned Node (I-000294) |
-| `packages/hub/src/serve.ts:882` | nsh | `fs` | `rmSync` | use | R | `mstar-fs.removeTree` |
-| `packages/hub/src/serve.ts:901` | nsh | `process` | `process.env` | use | A | `process.env` + `capabilities.process.env` |
-| `packages/hub/src/serve.ts:902` | nsh | `process` | `process.exit` | use | R | `mstar-proc.exit` |
-| `packages/hub/src/serve.ts:908` | nsh | `process` | `process.on` | use | R | `mstar-proc.onSignal` |
-| `packages/hub/src/serve.ts:909` | nsh | `process` | `process.on` | use | R | `mstar-proc.onSignal` |
-| `packages/hub/src/serve.ts:911` | nsh | `process` | `process.removeListener` | use | R | `mstar-proc.onSignal` |
-| `packages/hub/src/serve.ts:912` | nsh | `process` | `process.removeListener` | use | R | `mstar-proc.onSignal` |
-| `packages/hub/src/serve.ts:987` | nsh | `process` | `process.exit` | artifact | N | — |
-| `packages/hub/src/server.ts:175` | nsh | `buffer` | `Buffer.byteLength` | use | D | `Buffer` (NSH global) |
-| `packages/hub/src/server.ts:204` | nsh | `buffer` | `Buffer` | use | D | `Buffer` (NSH global) |
-| `packages/hub/src/server.ts:206` | nsh | `buffer` | `Buffer` | use | D | `Buffer` (NSH global) |
-| `packages/hub/src/server.ts:226` | nsh | `buffer` | `Buffer.concat` | use | D | `Buffer` (NSH global) |
-| `packages/hub/src/signin.ts:17` | nsh | `process` | `process.ts` | artifact | N | — |
-| `packages/hub/src/signin.ts:50` | nsh | `child_process` | `spawn` | use | R | `mstar-proc.launch` |
-| `packages/hub/src/signin.ts:51` | nsh | `process` | `process.platform` | use | A | `process.platform` (`macos`) |
-| `packages/hub/src/signin.ts:536` | nsh | `process` | `process.execPath` | use | R | `mstar-proc.launch` + owned Node (I-000294) |
-| `packages/hub/src/signin.ts:560` | nsh | `process` | `process.execPath` | use | R | `mstar-proc.launch` + owned Node (I-000294) |
-| `packages/hub/src/signin.ts:6` | nsh | `child_process` | `spawn` | import | R | `mstar-proc.launch` |
-| `packages/hub/src/state-dir.ts:1` | nsh | `fs` | `chmodSync` | import | R | `mstar-fs.chmod` |
-| `packages/hub/src/state-dir.ts:1` | nsh | `fs` | `mkdirSync` | import | R | `mstar-fs.mkdirp` |
-| `packages/hub/src/state-dir.ts:14` | nsh | `process` | `process.` | artifact | N | — |
-| `packages/hub/src/state-dir.ts:33` | nsh | `fs` | `mkdirSync` | use | R | `mstar-fs.mkdirp` |
-| `packages/hub/src/state-dir.ts:34` | nsh | `fs` | `chmodSync` | use | R | `mstar-fs.chmod` |
-| `packages/hub/src/token.ts:10` | nsh | `fs` | `unlinkSync` | use | R | `mstar-fs.unlink` |
-| `packages/hub/src/token.ts:11` | nsh | `fs` | `writeSync` | use | R | `mstar-fs.writeAt` |
-| `packages/hub/src/token.ts:12` | nsh | `fs` | `closeSync` | import | R | `mstar-fs.close` |
-| `packages/hub/src/token.ts:12` | nsh | `fs` | `fchmodSync` | import | R | `mstar-fs.chmod` |
-| `packages/hub/src/token.ts:12` | nsh | `fs` | `fsyncSync` | import | R | `mstar-fs.fsync` |
-| `packages/hub/src/token.ts:12` | nsh | `fs` | `openSync` | import | R | `mstar-fs.open` |
-| `packages/hub/src/token.ts:12` | nsh | `fs` | `readFileSync` | import | R | `mstar-fs.readText` |
-| `packages/hub/src/token.ts:12` | nsh | `fs` | `renameSync` | import | R | `mstar-fs.writeAtomic` |
-| `packages/hub/src/token.ts:12` | nsh | `fs` | `rmSync` | import | R | `mstar-fs.removeTree` |
-| `packages/hub/src/token.ts:12` | nsh | `fs` | `unlinkSync` | import | R | `mstar-fs.unlink` |
-| `packages/hub/src/token.ts:12` | nsh | `fs` | `writeSync` | import | R | `mstar-fs.writeAt` |
-| `packages/hub/src/token.ts:3` | nsh | `fs` | `closeSync` | use | R | `mstar-fs.close` |
-| `packages/hub/src/token.ts:39` | nsh | `fs` | `writeSync` | use | R | `mstar-fs.writeAt` |
-| `packages/hub/src/token.ts:4` | nsh | `fs` | `fchmodSync` | use | R | `mstar-fs.chmod` |
-| `packages/hub/src/token.ts:40` | nsh | `fs` | `fsyncSync` | use | R | `mstar-fs.fsync` |
-| `packages/hub/src/token.ts:41` | nsh | `fs` | `closeSync` | use | R | `mstar-fs.close` |
-| `packages/hub/src/token.ts:42` | nsh | `fs` | `renameSync` | use | R | `mstar-fs.writeAtomic` |
-| `packages/hub/src/token.ts:43` | nsh | `fs` | `unlinkSync` | use | R | `mstar-fs.unlink` |
-| `packages/hub/src/token.ts:44` | nsh | `process` | `process.pid` | use | R | `mstar-proc.pid` |
-| `packages/hub/src/token.ts:47` | nsh | `fs` | `rmSync` | use | R | `mstar-fs.removeTree` |
-| `packages/hub/src/token.ts:48` | nsh | `fs` | `openSync` | use | R | `mstar-fs.open` |
-| `packages/hub/src/token.ts:5` | nsh | `fs` | `fsyncSync` | use | R | `mstar-fs.fsync` |
-| `packages/hub/src/token.ts:50` | nsh | `fs` | `fchmodSync` | use | R | `mstar-fs.chmod` |
-| `packages/hub/src/token.ts:6` | nsh | `fs` | `openSync` | use | R | `mstar-fs.open` |
-| `packages/hub/src/token.ts:7` | nsh | `fs` | `readFileSync` | use | R | `mstar-fs.readText` |
-| `packages/hub/src/token.ts:79` | nsh | `fs` | `readFileSync` | use | R | `mstar-fs.readText` |
-| `packages/hub/src/token.ts:8` | nsh | `fs` | `renameSync` | use | R | `mstar-fs.writeAtomic` |
-| `packages/hub/src/token.ts:9` | nsh | `fs` | `rmSync` | use | R | `mstar-fs.removeTree` |
-| `packages/hub/src/token.ts:95` | nsh | `buffer` | `Buffer.from` | use | D | `Buffer` (NSH global) |
-| `packages/hub/src/token.ts:96` | nsh | `buffer` | `Buffer.from` | use | D | `Buffer` (NSH global) |
-| `packages/hub/src/ws.ts:101` | nsh | `ws` | `WebSocket` | use | X | deleted (no NSH server) |
-| `packages/hub/src/ws.ts:102` | nsh | `ws` | `WebSocket` | use | X | deleted (no NSH server) |
-| `packages/hub/src/ws.ts:113` | nsh | `ws` | `WebSocket` | use | X | deleted (no NSH server) |
-| `packages/hub/src/ws.ts:114` | nsh | `ws` | `WebSocket` | use | X | deleted (no NSH server) |
-| `packages/hub/src/ws.ts:132` | nsh | `ws` | `WebSocketServer` | use | X | deleted (no NSH server) |
-| `packages/hub/src/ws.ts:135` | nsh | `ws` | `WebSocket` | use | X | deleted (no NSH server) |
-| `packages/hub/src/ws.ts:147` | nsh | `ws` | `WebSocket` | use | X | deleted (no NSH server) |
-| `packages/hub/src/ws.ts:180` | nsh | `process` | `process.` | artifact | N | — |
-| `packages/hub/src/ws.ts:3` | nsh | `ws` | `WebSocket` | import | X | deleted (no NSH server) |
-| `packages/hub/src/ws.ts:3` | nsh | `ws` | `WebSocketServer` | import | X | deleted (no NSH server) |
-| `packages/hub/src/ws.ts:9` | nsh | `ws` | `WebSocket` | use | X | deleted (no NSH server) |
-| `packages/node/src/cli/factory-tools.ts:155` | nsh | `process` | `process.argv` | use | R | `mstar-proc.argv` |
-| `packages/node/src/cli/factory-tools.ts:159` | nsh | `fs` | `realpathSync` | use | R | `mstar-fs.realpath` |
-| `packages/node/src/cli/factory-tools.ts:166` | nsh | `process` | `process.exitCode` | use | R | `mstar-proc.exit` |
-| `packages/node/src/cli/factory-tools.ts:2` | nsh | `fs` | `realpathSync` | import | R | `mstar-fs.realpath` |
-| `packages/node/src/workspace/alarm-log.ts:99` | nsh | `sqlite` | `node:sqlite` | artifact | N | — |
-| `packages/node/src/workspace/charter.ts:1` | nsh | `child_process` | `execFile` | import | R | `mstar-proc.exec` |
-| `packages/node/src/workspace/charter.ts:14` | nsh | `child_process` | `execFile` | use | R | `mstar-proc.exec` |
-| `packages/node/src/workspace/charter.ts:2` | nsh | `fs` | `mkdir` | import | A | `fs/promises.mkdir` |
-| `packages/node/src/workspace/charter.ts:2` | nsh | `fs` | `writeFile` | import | A | `fs/promises.writeFile` |
-| `packages/node/src/workspace/charter.ts:43` | nsh | `fs` | `mkdir` | use | A | `fs/promises.mkdir` |
-| `packages/node/src/workspace/charter.ts:44` | nsh | `fs` | `writeFile` | use | A | `fs/promises.writeFile` |
-| `packages/node/src/workspace/factory-notepad.ts:1` | nsh | `fs` | `closeSync` | import | R | `mstar-fs.close` |
-| `packages/node/src/workspace/factory-notepad.ts:1` | nsh | `fs` | `constants` | import | R | `mstar-fs.constants` |
-| `packages/node/src/workspace/factory-notepad.ts:1` | nsh | `fs` | `lstatSync` | import | R | `mstar-fs.lstat` |
-| `packages/node/src/workspace/factory-notepad.ts:1` | nsh | `fs` | `openSync` | import | R | `mstar-fs.open` |
-| `packages/node/src/workspace/factory-notepad.ts:1` | nsh | `fs` | `realpathSync` | import | R | `mstar-fs.realpath` |
-| `packages/node/src/workspace/factory-notepad.ts:33` | nsh | `fs` | `closeSync` | use | R | `mstar-fs.close` |
-| `packages/node/src/workspace/factory-notepad.ts:34` | nsh | `fs` | `constants` | use | R | `mstar-fs.constants` |
-| `packages/node/src/workspace/factory-notepad.ts:34` | nsh | `fs` | `openSync` | use | R | `mstar-fs.open` |
-| `packages/node/src/workspace/factory-notepad.ts:40` | nsh | `fs` | `lstatSync` | use | R | `mstar-fs.lstat` |
-| `packages/node/src/workspace/factory-notepad.ts:48` | nsh | `fs` | `realpathSync` | use | R | `mstar-fs.realpath` |
-| `packages/node/src/workspace/factory-registry.ts:1` | nsh | `fs` | `realpathSync` | import | R | `mstar-fs.realpath` |
-| `packages/node/src/workspace/factory-registry.ts:1` | nsh | `fs` | `statSync` | import | R | `mstar-fs.stat` |
-| `packages/node/src/workspace/factory-registry.ts:106` | nsh | `fs` | `realpathSync` | use | R | `mstar-fs.realpath` |
-| `packages/node/src/workspace/factory-registry.ts:113` | nsh | `fs` | `statSync` | use | R | `mstar-fs.stat` |
-| `packages/node/src/workspace/factory-registry.ts:118` | nsh | `sqlite` | `DatabaseSync` | use | R | `mstar-store` (rusqlite) |
-| `packages/node/src/workspace/factory-registry.ts:120` | nsh | `sqlite` | `DatabaseSync` | use | R | `mstar-store` (rusqlite) |
-| `packages/node/src/workspace/factory-registry.ts:21` | nsh | `sqlite` | `node:sqlite` | artifact | N | — |
-| `packages/node/src/workspace/factory-registry.ts:3` | nsh | `sqlite` | `DatabaseSync` | import | R | `mstar-store` (rusqlite) |
-| `packages/node/src/workspace/factory-runtime-context.ts:1` | nsh | `fs` | `Stats` | import | R | `mstar-fs.stat` |
-| `packages/node/src/workspace/factory-runtime-context.ts:1` | nsh | `fs` | `existsSync` | import | R | `mstar-fs.exists` |
-| `packages/node/src/workspace/factory-runtime-context.ts:1` | nsh | `fs` | `lstatSync` | import | R | `mstar-fs.lstat` |
-| `packages/node/src/workspace/factory-runtime-context.ts:1` | nsh | `fs` | `mkdirSync` | import | R | `mstar-fs.mkdirp` |
-| `packages/node/src/workspace/factory-runtime-context.ts:1` | nsh | `fs` | `realpathSync` | import | R | `mstar-fs.realpath` |
-| `packages/node/src/workspace/factory-runtime-context.ts:102` | nsh | `process` | `process.env` | use | A | `process.env` + `capabilities.process.env` |
-| `packages/node/src/workspace/factory-runtime-context.ts:124` | nsh | `fs` | `Stats` | use | R | `mstar-fs.stat` |
-| `packages/node/src/workspace/factory-runtime-context.ts:126` | nsh | `fs` | `lstatSync` | use | R | `mstar-fs.lstat` |
-| `packages/node/src/workspace/factory-runtime-context.ts:138` | nsh | `fs` | `realpathSync` | use | R | `mstar-fs.realpath` |
-| `packages/node/src/workspace/factory-runtime-context.ts:27` | nsh | `fs` | `mkdirSync` | use | R | `mstar-fs.mkdirp` |
-| `packages/node/src/workspace/factory-runtime-context.ts:33` | nsh | `fs` | `Stats` | use | R | `mstar-fs.stat` |
-| `packages/node/src/workspace/factory-runtime-context.ts:35` | nsh | `fs` | `lstatSync` | use | R | `mstar-fs.lstat` |
-| `packages/node/src/workspace/factory-runtime-context.ts:44` | nsh | `fs` | `realpathSync` | use | R | `mstar-fs.realpath` |
-| `packages/node/src/workspace/factory-runtime-context.ts:74` | nsh | `fs` | `realpathSync` | use | R | `mstar-fs.realpath` |
-| `packages/node/src/workspace/factory-runtime-context.ts:88` | nsh | `fs` | `existsSync` | use | R | `mstar-fs.exists` |
-| `packages/node/src/workspace/factory-tools.ts:260` | nsh | `process` | `process.` | artifact | N | — |
-| `packages/node/src/workspace/factory-tools.ts:260` | nsh | `sqlite` | `node:sqlite` | artifact | N | — |
-| `packages/node/src/workspace/factory-tools.ts:273` | nsh | `process` | `process.` | artifact | N | — |
-| `packages/node/src/workspace/factory-tools.ts:290` | nsh | `process` | `process.` | artifact | N | — |
-| `packages/node/src/workspace/factory-tools.ts:577` | nsh | `process` | `process.` | artifact | N | — |
-| `packages/node/src/workspace/foreman-archive.ts:67` | nsh | `sqlite` | `node:sqlite` | artifact | N | — |
-| `packages/node/src/workspace/foreman-archive.ts:786` | nsh | `buffer` | `Buffer.byteLength` | use | D | `Buffer` (NSH global) |
-| `packages/node/src/workspace/install.ts:1` | nsh | `child_process` | `execFile` | import | R | `mstar-proc.exec` |
-| `packages/node/src/workspace/install.ts:32` | nsh | `process` | `process.env` | use | A | `process.env` + `capabilities.process.env` |
-| `packages/node/src/workspace/install.ts:74` | nsh | `child_process` | `execFile` | use | R | `mstar-proc.exec` |
-| `packages/node/src/workspace/intent-log.ts:102` | nsh | `sqlite` | `DatabaseSync` | use | R | `mstar-store` (rusqlite) |
-| `packages/node/src/workspace/intent-log.ts:147` | nsh | `fs` | `mkdirSync` | use | R | `mstar-fs.mkdirp` |
-| `packages/node/src/workspace/intent-log.ts:149` | nsh | `sqlite` | `DatabaseSync` | use | R | `mstar-store` (rusqlite) |
-| `packages/node/src/workspace/intent-log.ts:2` | nsh | `fs` | `mkdirSync` | import | R | `mstar-fs.mkdirp` |
-| `packages/node/src/workspace/intent-log.ts:30` | nsh | `sqlite` | `DatabaseSync` | use | R | `mstar-store` (rusqlite) |
-| `packages/node/src/workspace/intent-log.ts:34` | nsh | `sqlite` | `node:sqlite` | artifact | N | — |
-| `packages/node/src/workspace/intent-log.ts:4` | nsh | `sqlite` | `DatabaseSync` | import | R | `mstar-store` (rusqlite) |
-| `packages/node/src/workspace/intent-log.ts:86` | nsh | `sqlite` | `DatabaseSync` | use | R | `mstar-store` (rusqlite) |
-| `packages/node/src/workspace/land.ts:227` | nsh | `process` | `process.pid` | use | R | `mstar-proc.pid` |
-| `packages/node/src/workspace/land.ts:245` | nsh | `process` | `process.pid` | use | R | `mstar-proc.pid` |
-| `packages/node/src/workspace/lease.ts:13` | nsh | `sqlite` | `DatabaseSync` | use | R | `mstar-store` (rusqlite) |
-| `packages/node/src/workspace/lease.ts:139` | nsh | `fs` | `mkdirSync` | use | R | `mstar-fs.mkdirp` |
-| `packages/node/src/workspace/lease.ts:141` | nsh | `sqlite` | `DatabaseSync` | use | R | `mstar-store` (rusqlite) |
-| `packages/node/src/workspace/lease.ts:2` | nsh | `fs` | `mkdirSync` | import | R | `mstar-fs.mkdirp` |
-| `packages/node/src/workspace/lease.ts:4` | nsh | `sqlite` | `DatabaseSync` | import | R | `mstar-store` (rusqlite) |
-| `packages/node/src/workspace/lease.ts:52` | nsh | `sqlite` | `node:sqlite` | artifact | N | — |
-| `packages/node/src/workspace/worktree.ts:1` | nsh | `child_process` | `execFile` | import | R | `mstar-proc.exec` |
-| `packages/node/src/workspace/worktree.ts:110` | nsh | `fs` | `realpathSync` | use | R | `mstar-fs.realpath` |
-| `packages/node/src/workspace/worktree.ts:16` | nsh | `child_process` | `execFile` | use | R | `mstar-proc.exec` |
-| `packages/node/src/workspace/worktree.ts:176` | nsh | `fs` | `readdir` | use | A | `fs/promises.readdir` |
-| `packages/node/src/workspace/worktree.ts:191` | nsh | `fs` | `readFile` | use | A | `fs/promises.readFile` |
-| `packages/node/src/workspace/worktree.ts:2` | nsh | `fs` | `lstatSync` | import | R | `mstar-fs.lstat` |
-| `packages/node/src/workspace/worktree.ts:2` | nsh | `fs` | `realpathSync` | import | R | `mstar-fs.realpath` |
-| `packages/node/src/workspace/worktree.ts:2` | nsh | `fs` | `statSync` | import | R | `mstar-fs.stat` |
-| `packages/node/src/workspace/worktree.ts:216` | nsh | `fs` | `lstatSync` | use | R | `mstar-fs.lstat` |
-| `packages/node/src/workspace/worktree.ts:235` | nsh | `fs` | `statSync` | use | R | `mstar-fs.stat` |
-| `packages/node/src/workspace/worktree.ts:3` | nsh | `fs` | `readFile` | import | A | `fs/promises.readFile` |
-| `packages/node/src/workspace/worktree.ts:3` | nsh | `fs` | `readdir` | import | A | `fs/promises.readdir` |
-| `packages/node/src/workspace/worktree.ts:3` | nsh | `fs` | `rm` | import | R | `mstar-fs.removeTree` |
-| `packages/node/src/workspace/worktree.ts:498` | nsh | `fs` | `rm` | use | R | `mstar-fs.removeTree` |
-| `packages/node/src/workspace/worktree.ts:528` | nsh | `fs` | `rm` | use | R | `mstar-fs.removeTree` |
+| Site | Ctx | Family | Symbol | Kind | Handle | Class | Replacement |
+|---|---|---|---|---|---|---|---|
+| `packages/hub/src/cli.ts:166` | nsh | `process` | `process.env` | use | `—` | A | `process.env` + `capabilities.process.env` |
+| `packages/hub/src/cli.ts:2` | nsh | `fs` | `realpathSync` | import | `—` | R | `mstar-fs.realpath` |
+| `packages/hub/src/cli.ts:241` | nsh | `process` | `process.stdout` | use | `—` | A | `console.log` |
+| `packages/hub/src/cli.ts:295` | nsh | `fs` | `readFile` | use | `—` | A | `fs/promises.readFile` |
+| `packages/hub/src/cli.ts:3` | nsh | `fs` | `readFile` | import | `—` | A | `fs/promises.readFile` |
+| `packages/hub/src/cli.ts:324` | nsh | `fs` | `readFile` | use | `—` | A | `fs/promises.readFile` |
+| `packages/hub/src/cli.ts:358` | nsh | `process` | `process.argv` | use | `—` | R | `mstar-proc.argv` |
+| `packages/hub/src/cli.ts:362` | nsh | `fs` | `realpathSync` | use | `—` | R | `mstar-fs.realpath` |
+| `packages/hub/src/cli.ts:369` | nsh | `process` | `process.exitCode` | use | `—` | R | `mstar-proc.exit` |
+| `packages/hub/src/dev.ts:6` | nsh | `process` | `process.exitCode` | use | `—` | R | `mstar-proc.exit` |
+| `packages/hub/src/dsh/cli.ts:274` | nsh | `process` | `process.env` | use | `—` | A | `process.env` + `capabilities.process.env` |
+| `packages/hub/src/dsh/cli.ts:277` | nsh | `process` | `process.env` | use | `—` | A | `process.env` + `capabilities.process.env` |
+| `packages/hub/src/dsh/contract.ts:378` | nsh | `process` | `process.execPath` | artifact | `—` | N | — |
+| `packages/hub/src/dsh/contract.ts:379` | nsh | `process` | `process.execPath` | artifact | `—` | N | — |
+| `packages/hub/src/dsh/contract.ts:382` | nsh | `process` | `process.env` | artifact | `—` | N | — |
+| `packages/hub/src/dsh/contract.ts:389` | nsh | `process` | `process.env` | artifact | `—` | N | — |
+| `packages/hub/src/dsh/contract.ts:393` | nsh | `process` | `process.env` | artifact | `—` | N | — |
+| `packages/hub/src/dsh/guard.ts:1` | nsh | `fs` | `Stats` | import | `—` | R | `mstar-fs.stat` |
+| `packages/hub/src/dsh/guard.ts:1` | nsh | `fs` | `existsSync` | import | `—` | R | `mstar-fs.exists` |
+| `packages/hub/src/dsh/guard.ts:1` | nsh | `fs` | `realpathSync` | import | `—` | R | `mstar-fs.realpath` |
+| `packages/hub/src/dsh/guard.ts:1` | nsh | `fs` | `statSync` | import | `—` | R | `mstar-fs.stat` |
+| `packages/hub/src/dsh/guard.ts:134` | nsh | `process` | `process.env` | use | `—` | A | `process.env` + `capabilities.process.env` |
+| `packages/hub/src/dsh/guard.ts:150` | nsh | `process` | `process.execPath` | use | `—` | R | `mstar-proc.launch` + owned Node (I-000294) |
+| `packages/hub/src/dsh/guard.ts:461` | nsh | `process` | `process.execPath` | use | `—` | R | `mstar-proc.launch` + owned Node (I-000294) |
+| `packages/hub/src/dsh/guard.ts:472` | nsh | `fs` | `realpathSync` | use | `—` | R | `mstar-fs.realpath` |
+| `packages/hub/src/dsh/guard.ts:479` | nsh | `fs` | `Stats` | use | `—` | R | `mstar-fs.stat` |
+| `packages/hub/src/dsh/guard.ts:481` | nsh | `fs` | `existsSync` | use | `—` | R | `mstar-fs.exists` |
+| `packages/hub/src/dsh/guard.ts:482` | nsh | `fs` | `existsSync` | use | `—` | R | `mstar-fs.exists` |
+| `packages/hub/src/dsh/guard.ts:483` | nsh | `fs` | `realpathSync` | use | `—` | R | `mstar-fs.realpath` |
+| `packages/hub/src/dsh/guard.ts:484` | nsh | `fs` | `realpathSync` | use | `—` | R | `mstar-fs.realpath` |
+| `packages/hub/src/dsh/guard.ts:487` | nsh | `fs` | `statSync` | use | `—` | R | `mstar-fs.stat` |
+| `packages/hub/src/dsh/guard.ts:500` | nsh | `fs` | `existsSync` | use | `—` | R | `mstar-fs.exists` |
+| `packages/hub/src/dsh/guard.ts:500` | nsh | `fs` | `realpathSync` | use | `—` | R | `mstar-fs.realpath` |
+| `packages/hub/src/dsh/guard.ts:9` | nsh | `process` | `process.ts` | artifact | `—` | N | — |
+| `packages/hub/src/dsh/installer.ts:147` | nsh | `process` | `process.execPath` | use | `—` | R | `mstar-proc.launch` + owned Node (I-000294) |
+| `packages/hub/src/dsh/installer.ts:148` | nsh | `process` | `process.platform` | use | `—` | A | `process.platform` (`macos`) |
+| `packages/hub/src/dsh/installer.ts:149` | nsh | `fs` | `realpathSync` | use | `—` | R | `mstar-fs.realpath` |
+| `packages/hub/src/dsh/installer.ts:164` | nsh | `fs` | `rmSync` | use | `—` | R | `mstar-fs.removeTree` |
+| `packages/hub/src/dsh/installer.ts:167` | nsh | `fs` | `readdirSync` | use | `—` | R | `mstar-fs.readdirEntries` |
+| `packages/hub/src/dsh/installer.ts:172` | nsh | `fs` | `existsSync` | use | `—` | R | `mstar-fs.exists` |
+| `packages/hub/src/dsh/installer.ts:2` | nsh | `fs` | `Stats` | import | `—` | R | `mstar-fs.stat` |
+| `packages/hub/src/dsh/installer.ts:2` | nsh | `fs` | `closeSync` | import | `—` | R | `mstar-fs.close` |
+| `packages/hub/src/dsh/installer.ts:2` | nsh | `fs` | `constants` | import | `—` | R | `mstar-fs.constants` |
+| `packages/hub/src/dsh/installer.ts:2` | nsh | `fs` | `copyFileSync` | import | `—` | R | `mstar-fs.copyFile` |
+| `packages/hub/src/dsh/installer.ts:2` | nsh | `fs` | `existsSync` | import | `—` | R | `mstar-fs.exists` |
+| `packages/hub/src/dsh/installer.ts:2` | nsh | `fs` | `fstatSync` | import | `—` | R | `mstar-fs.stat` |
+| `packages/hub/src/dsh/installer.ts:2` | nsh | `fs` | `lstatSync` | import | `—` | R | `mstar-fs.lstat` |
+| `packages/hub/src/dsh/installer.ts:2` | nsh | `fs` | `mkdirSync` | import | `—` | R | `mstar-fs.mkdirp` |
+| `packages/hub/src/dsh/installer.ts:2` | nsh | `fs` | `openSync` | import | `—` | R | `mstar-fs.open` |
+| `packages/hub/src/dsh/installer.ts:2` | nsh | `fs` | `readFileSync` | import | `—` | R | `mstar-fs.readText` |
+| `packages/hub/src/dsh/installer.ts:2` | nsh | `fs` | `readSync` | import | `—` | R | `mstar-fs.readAt` |
+| `packages/hub/src/dsh/installer.ts:2` | nsh | `fs` | `readdirSync` | import | `—` | R | `mstar-fs.readdirEntries` |
+| `packages/hub/src/dsh/installer.ts:2` | nsh | `fs` | `realpathSync` | import | `—` | R | `mstar-fs.realpath` |
+| `packages/hub/src/dsh/installer.ts:2` | nsh | `fs` | `renameSync` | import | `—` | R | `mstar-fs.writeAtomic` |
+| `packages/hub/src/dsh/installer.ts:2` | nsh | `fs` | `rmSync` | import | `—` | R | `mstar-fs.removeTree` |
+| `packages/hub/src/dsh/installer.ts:2` | nsh | `fs` | `writeFileSync` | import | `—` | R | `mstar-fs.writeAtomic` |
+| `packages/hub/src/dsh/installer.ts:206` | nsh | `process` | `process.platform` | use | `—` | A | `process.platform` (`macos`) |
+| `packages/hub/src/dsh/installer.ts:225` | nsh | `fs` | `readdirSync` | use | `—` | R | `mstar-fs.readdirEntries` |
+| `packages/hub/src/dsh/installer.ts:229` | nsh | `process` | `process.execPath` | use | `—` | R | `mstar-proc.launch` + owned Node (I-000294) |
+| `packages/hub/src/dsh/installer.ts:270` | nsh | `fs` | `lstatSync` | use | `—` | R | `mstar-fs.lstat` |
+| `packages/hub/src/dsh/installer.ts:283` | nsh | `fs` | `lstatSync` | use | `—` | R | `mstar-fs.lstat` |
+| `packages/hub/src/dsh/installer.ts:297` | nsh | `fs` | `openSync` | use | `—` | R | `mstar-fs.open` |
+| `packages/hub/src/dsh/installer.ts:299` | nsh | `buffer` | `Buffer.allocUnsafe` | use | `—` | D | `Buffer` (NSH global) |
+| `packages/hub/src/dsh/installer.ts:301` | nsh | `fs` | `readSync` | use | `—` | R | `mstar-fs.readAt` |
+| `packages/hub/src/dsh/installer.ts:303` | nsh | `fs` | `closeSync` | use | `—` | R | `mstar-fs.close` |
+| `packages/hub/src/dsh/installer.ts:327` | nsh | `fs` | `Stats` | use | `—` | R | `mstar-fs.stat` |
+| `packages/hub/src/dsh/installer.ts:329` | nsh | `fs` | `lstatSync` | use | `—` | R | `mstar-fs.lstat` |
+| `packages/hub/src/dsh/installer.ts:376` | nsh | `fs` | `writeFileSync` | use | `—` | R | `mstar-fs.writeAtomic` |
+| `packages/hub/src/dsh/installer.ts:382` | nsh | `fs` | `openSync` | use | `—` | R | `mstar-fs.open` |
+| `packages/hub/src/dsh/installer.ts:393` | nsh | `fs` | `Stats` | use | `—` | R | `mstar-fs.stat` |
+| `packages/hub/src/dsh/installer.ts:395` | nsh | `fs` | `fstatSync` | use | `—` | R | `mstar-fs.stat` |
+| `packages/hub/src/dsh/installer.ts:397` | nsh | `fs` | `closeSync` | use | `—` | R | `mstar-fs.close` |
+| `packages/hub/src/dsh/installer.ts:400` | nsh | `fs` | `closeSync` | use | `—` | R | `mstar-fs.close` |
+| `packages/hub/src/dsh/installer.ts:408` | nsh | `fs` | `lstatSync` | use | `—` | R | `mstar-fs.lstat` |
+| `packages/hub/src/dsh/installer.ts:434` | nsh | `fs` | `readFileSync` | use | `—` | R | `mstar-fs.readText` |
+| `packages/hub/src/dsh/installer.ts:467` | nsh | `fs` | `rmSync` | use | `—` | R | `mstar-fs.removeTree` |
+| `packages/hub/src/dsh/installer.ts:472` | nsh | `fs` | `lstatSync` | use | `—` | R | `mstar-fs.lstat` |
+| `packages/hub/src/dsh/installer.ts:501` | nsh | `fs` | `writeFileSync` | use | `—` | R | `mstar-fs.writeAtomic` |
+| `packages/hub/src/dsh/installer.ts:542` | nsh | `process` | `process.pid` | use | `—` | R | `mstar-proc.pid` |
+| `packages/hub/src/dsh/installer.ts:543` | nsh | `fs` | `mkdirSync` | use | `—` | R | `mstar-fs.mkdirp` |
+| `packages/hub/src/dsh/installer.ts:545` | nsh | `fs` | `lstatSync` | use | `—` | R | `mstar-fs.lstat` |
+| `packages/hub/src/dsh/installer.ts:550` | nsh | `fs` | `existsSync` | use | `—` | R | `mstar-fs.exists` |
+| `packages/hub/src/dsh/installer.ts:551` | nsh | `fs` | `writeFileSync` | use | `—` | R | `mstar-fs.writeAtomic` |
+| `packages/hub/src/dsh/installer.ts:559` | nsh | `process` | `process.env` | use | `—` | A | `process.env` + `capabilities.process.env` |
+| `packages/hub/src/dsh/installer.ts:609` | nsh | `fs` | `existsSync` | use | `—` | R | `mstar-fs.exists` |
+| `packages/hub/src/dsh/installer.ts:659` | nsh | `fs` | `existsSync` | use | `—` | R | `mstar-fs.exists` |
+| `packages/hub/src/dsh/installer.ts:662` | nsh | `fs` | `lstatSync` | use | `—` | R | `mstar-fs.lstat` |
+| `packages/hub/src/dsh/installer.ts:666` | nsh | `fs` | `rmSync` | use | `—` | R | `mstar-fs.removeTree` |
+| `packages/hub/src/dsh/installer.ts:671` | nsh | `fs` | `constants` | use | `—` | R | `mstar-fs.constants` |
+| `packages/hub/src/dsh/installer.ts:671` | nsh | `fs` | `copyFileSync` | use | `—` | R | `mstar-fs.copyFile` |
+| `packages/hub/src/dsh/installer.ts:7` | nsh | `process` | `process.ts` | artifact | `—` | N | — |
+| `packages/hub/src/dsh/installer.ts:714` | nsh | `process` | `process.` | artifact | `—` | N | — |
+| `packages/hub/src/dsh/installer.ts:718` | nsh | `process` | `process.execPath` | use | `—` | R | `mstar-proc.launch` + owned Node (I-000294) |
+| `packages/hub/src/dsh/installer.ts:764` | nsh | `buffer` | `Buffer.from` | use | `—` | D | `Buffer` (NSH global) |
+| `packages/hub/src/dsh/installer.ts:782` | nsh | `fs` | `rmSync` | use | `—` | R | `mstar-fs.removeTree` |
+| `packages/hub/src/dsh/installer.ts:783` | nsh | `fs` | `renameSync` | use | `—` | R | `mstar-fs.writeAtomic` |
+| `packages/hub/src/dsh/installer.ts:784` | nsh | `fs` | `readdirSync` | use | `—` | R | `mstar-fs.readdirEntries` |
+| `packages/hub/src/dsh/installer.ts:815` | nsh | `fs` | `Stats` | use | `—` | R | `mstar-fs.stat` |
+| `packages/hub/src/dsh/installer.ts:817` | nsh | `fs` | `lstatSync` | use | `—` | R | `mstar-fs.lstat` |
+| `packages/hub/src/dsh/installer.ts:854` | nsh | `fs` | `existsSync` | use | `—` | R | `mstar-fs.exists` |
+| `packages/hub/src/dsh/installer.ts:887` | nsh | `fs` | `existsSync` | use | `—` | R | `mstar-fs.exists` |
+| `packages/hub/src/dsh/installer.ts:971` | nsh | `process` | `process.pid` | use | `—` | R | `mstar-proc.pid` |
+| `packages/hub/src/dsh/installer.ts:973` | nsh | `fs` | `existsSync` | use | `—` | R | `mstar-fs.exists` |
+| `packages/hub/src/dsh/launch-overlay.ts:6` | nsh | `fs` | `readFileSync` | import | `—` | R | `mstar-fs.readText` |
+| `packages/hub/src/dsh/launch-overlay.ts:6` | nsh | `fs` | `rmSync` | import | `—` | R | `mstar-fs.removeTree` |
+| `packages/hub/src/dsh/launch-overlay.ts:6` | nsh | `fs` | `symlinkSync` | import | `—` | R | `mstar-fs.symlink` |
+| `packages/hub/src/dsh/launch-overlay.ts:6` | nsh | `fs` | `writeFileSync` | import | `—` | R | `mstar-fs.writeAtomic` |
+| `packages/hub/src/dsh/launch-overlay.ts:61` | nsh | `fs` | `readFileSync` | use | `—` | R | `mstar-fs.readText` |
+| `packages/hub/src/dsh/launch-overlay.ts:87` | nsh | `fs` | `writeFileSync` | use | `—` | R | `mstar-fs.writeAtomic` |
+| `packages/hub/src/dsh/launch-overlay.ts:90` | nsh | `fs` | `rmSync` | use | `—` | R | `mstar-fs.removeTree` |
+| `packages/hub/src/dsh/launch-overlay.ts:91` | nsh | `fs` | `symlinkSync` | use | `—` | R | `mstar-fs.symlink` |
+| `packages/hub/src/dsh/managed-home.ts:104` | nsh | `fs` | `statSync` | use | `—` | R | `mstar-fs.stat` |
+| `packages/hub/src/dsh/managed-home.ts:186` | nsh | `fs` | `realpathSync` | use | `—` | R | `mstar-fs.realpath` |
+| `packages/hub/src/dsh/managed-home.ts:2` | nsh | `fs` | `Dir` | import | `—` | R | `mstar-fs.readdirEntries` |
+| `packages/hub/src/dsh/managed-home.ts:2` | nsh | `fs` | `Stats` | import | `—` | R | `mstar-fs.stat` |
+| `packages/hub/src/dsh/managed-home.ts:2` | nsh | `fs` | `closeSync` | import | `—` | R | `mstar-fs.close` |
+| `packages/hub/src/dsh/managed-home.ts:2` | nsh | `fs` | `fchmodSync` | import | `—` | R | `mstar-fs.chmod` |
+| `packages/hub/src/dsh/managed-home.ts:2` | nsh | `fs` | `fstatSync` | import | `—` | R | `mstar-fs.stat` |
+| `packages/hub/src/dsh/managed-home.ts:2` | nsh | `fs` | `linkSync` | import | `—` | R | `mstar-fs.link` |
+| `packages/hub/src/dsh/managed-home.ts:2` | nsh | `fs` | `lstatSync` | import | `—` | R | `mstar-fs.lstat` |
+| `packages/hub/src/dsh/managed-home.ts:2` | nsh | `fs` | `mkdirSync` | import | `—` | R | `mstar-fs.mkdirp` |
+| `packages/hub/src/dsh/managed-home.ts:2` | nsh | `fs` | `mkdtempSync` | import | `—` | R | `mstar-fs.mkdtemp` |
+| `packages/hub/src/dsh/managed-home.ts:2` | nsh | `fs` | `openSync` | import | `—` | R | `mstar-fs.open` |
+| `packages/hub/src/dsh/managed-home.ts:2` | nsh | `fs` | `opendirSync` | import | `—` | R | `mstar-fs.readdirEntries` |
+| `packages/hub/src/dsh/managed-home.ts:2` | nsh | `fs` | `readSync` | import | `—` | R | `mstar-fs.readAt` |
+| `packages/hub/src/dsh/managed-home.ts:2` | nsh | `fs` | `realpathSync` | import | `—` | R | `mstar-fs.realpath` |
+| `packages/hub/src/dsh/managed-home.ts:2` | nsh | `fs` | `renameSync` | import | `—` | R | `mstar-fs.writeAtomic` |
+| `packages/hub/src/dsh/managed-home.ts:2` | nsh | `fs` | `rmSync` | import | `—` | R | `mstar-fs.removeTree` |
+| `packages/hub/src/dsh/managed-home.ts:2` | nsh | `fs` | `statSync` | import | `—` | R | `mstar-fs.stat` |
+| `packages/hub/src/dsh/managed-home.ts:2` | nsh | `fs` | `writeFileSync` | import | `—` | R | `mstar-fs.writeAtomic` |
+| `packages/hub/src/dsh/managed-home.ts:235` | nsh | `fs` | `Stats` | use | `—` | R | `mstar-fs.stat` |
+| `packages/hub/src/dsh/managed-home.ts:237` | nsh | `fs` | `lstatSync` | use | `—` | R | `mstar-fs.lstat` |
+| `packages/hub/src/dsh/managed-home.ts:308` | nsh | `fs` | `Dir` | use | `—` | R | `mstar-fs.readdirEntries` |
+| `packages/hub/src/dsh/managed-home.ts:310` | nsh | `fs` | `Stats` | use | `—` | R | `mstar-fs.stat` |
+| `packages/hub/src/dsh/managed-home.ts:314` | nsh | `buffer` | `Buffer` | use | `—` | D | `Buffer` (NSH global) |
+| `packages/hub/src/dsh/managed-home.ts:361` | nsh | `fs` | `rmSync` | use | `—` | R | `mstar-fs.removeTree` |
+| `packages/hub/src/dsh/managed-home.ts:372` | nsh | `process` | `process.pid` | use | `—` | R | `mstar-proc.pid` |
+| `packages/hub/src/dsh/managed-home.ts:375` | nsh | `fs` | `writeFileSync` | use | `—` | R | `mstar-fs.writeAtomic` |
+| `packages/hub/src/dsh/managed-home.ts:376` | nsh | `fs` | `linkSync` | use | `—` | R | `mstar-fs.link` |
+| `packages/hub/src/dsh/managed-home.ts:389` | nsh | `fs` | `lstatSync` | use | `—` | R | `mstar-fs.lstat` |
+| `packages/hub/src/dsh/managed-home.ts:404` | nsh | `fs` | `mkdirSync` | use | `—` | R | `mstar-fs.mkdirp` |
+| `packages/hub/src/dsh/managed-home.ts:405` | nsh | `fs` | `mkdtempSync` | use | `—` | R | `mstar-fs.mkdtemp` |
+| `packages/hub/src/dsh/managed-home.ts:429` | nsh | `fs` | `renameSync` | use | `—` | R | `mstar-fs.writeAtomic` |
+| `packages/hub/src/dsh/managed-home.ts:454` | nsh | `fs` | `fstatSync` | use | `—` | R | `mstar-fs.stat` |
+| `packages/hub/src/dsh/managed-home.ts:532` | nsh | `fs` | `fchmodSync` | use | `—` | R | `mstar-fs.chmod` |
+| `packages/hub/src/dsh/managed-home.ts:54` | nsh | `buffer` | `Buffer.byteLength` | use | `—` | D | `Buffer` (NSH global) |
+| `packages/hub/src/dsh/managed-home.ts:541` | nsh | `fs` | `fstatSync` | use | `—` | R | `mstar-fs.stat` |
+| `packages/hub/src/dsh/managed-home.ts:65` | nsh | `fs` | `Stats` | use | `—` | R | `mstar-fs.stat` |
+| `packages/hub/src/dsh/managed-home.ts:67` | nsh | `fs` | `lstatSync` | use | `—` | R | `mstar-fs.lstat` |
+| `packages/hub/src/dsh/managed-home.ts:76` | nsh | `fs` | `openSync` | use | `—` | R | `mstar-fs.open` |
+| `packages/hub/src/dsh/managed-home.ts:83` | nsh | `buffer` | `Buffer.alloc` | use | `—` | D | `Buffer` (NSH global) |
+| `packages/hub/src/dsh/managed-home.ts:84` | nsh | `fs` | `readSync` | use | `—` | R | `mstar-fs.readAt` |
+| `packages/hub/src/dsh/managed-home.ts:87` | nsh | `fs` | `closeSync` | use | `—` | R | `mstar-fs.close` |
+| `packages/hub/src/dsh/managed-home.ts:93` | nsh | `fs` | `opendirSync` | use | `—` | R | `mstar-fs.readdirEntries` |
+| `packages/hub/src/dsh/materialize-console.mjs:13` | nsh | `fs` | `closeSync` | use | `—` | R | `mstar-fs.close` |
+| `packages/hub/src/dsh/materialize-console.mjs:14` | nsh | `fs` | `constants` | use | `—` | R | `mstar-fs.constants` |
+| `packages/hub/src/dsh/materialize-console.mjs:149` | nsh | `fs` | `constants` | use | `—` | R | `mstar-fs.constants` |
+| `packages/hub/src/dsh/materialize-console.mjs:15` | nsh | `fs` | `existsSync` | use | `—` | R | `mstar-fs.exists` |
+| `packages/hub/src/dsh/materialize-console.mjs:154` | nsh | `fs` | `closeSync` | use | `—` | R | `mstar-fs.close` |
+| `packages/hub/src/dsh/materialize-console.mjs:16` | nsh | `fs` | `fstatSync` | use | `—` | R | `mstar-fs.stat` |
+| `packages/hub/src/dsh/materialize-console.mjs:165` | nsh | `fs` | `openSync` | use | `—` | R | `mstar-fs.open` |
+| `packages/hub/src/dsh/materialize-console.mjs:166` | nsh | `fs` | `fstatSync` | use | `—` | R | `mstar-fs.stat` |
+| `packages/hub/src/dsh/materialize-console.mjs:17` | nsh | `fs` | `linkSync` | use | `—` | R | `mstar-fs.link` |
+| `packages/hub/src/dsh/materialize-console.mjs:18` | nsh | `fs` | `lstatSync` | use | `—` | R | `mstar-fs.lstat` |
+| `packages/hub/src/dsh/materialize-console.mjs:181` | nsh | `fs` | `statSync` | use | `—` | R | `mstar-fs.stat` |
+| `packages/hub/src/dsh/materialize-console.mjs:19` | nsh | `fs` | `mkdirSync` | use | `—` | R | `mstar-fs.mkdirp` |
+| `packages/hub/src/dsh/materialize-console.mjs:190` | nsh | `fs` | `realpathSync` | use | `—` | R | `mstar-fs.realpath` |
+| `packages/hub/src/dsh/materialize-console.mjs:20` | nsh | `fs` | `openSync` | use | `—` | R | `mstar-fs.open` |
+| `packages/hub/src/dsh/materialize-console.mjs:200` | nsh | `fs` | `lstatSync` | use | `—` | R | `mstar-fs.lstat` |
+| `packages/hub/src/dsh/materialize-console.mjs:21` | nsh | `fs` | `readdirSync` | use | `—` | R | `mstar-fs.readdirEntries` |
+| `packages/hub/src/dsh/materialize-console.mjs:212` | nsh | `fs` | `mkdirSync` | use | `—` | R | `mstar-fs.mkdirp` |
+| `packages/hub/src/dsh/materialize-console.mjs:22` | nsh | `fs` | `readFileSync` | use | `—` | R | `mstar-fs.readText` |
+| `packages/hub/src/dsh/materialize-console.mjs:227` | nsh | `fs` | `openSync` | use | `—` | R | `mstar-fs.open` |
+| `packages/hub/src/dsh/materialize-console.mjs:23` | nsh | `fs` | `readSync` | use | `—` | R | `mstar-fs.readAt` |
+| `packages/hub/src/dsh/materialize-console.mjs:230` | nsh | `fs` | `writeFileSync` | use | `—` | R | `mstar-fs.writeAtomic` |
+| `packages/hub/src/dsh/materialize-console.mjs:233` | nsh | `fs` | `closeSync` | use | `—` | R | `mstar-fs.close` |
+| `packages/hub/src/dsh/materialize-console.mjs:235` | nsh | `fs` | `renameSync` | use | `—` | R | `mstar-fs.writeAtomic` |
+| `packages/hub/src/dsh/materialize-console.mjs:239` | nsh | `fs` | `rmSync` | use | `—` | R | `mstar-fs.removeTree` |
+| `packages/hub/src/dsh/materialize-console.mjs:24` | nsh | `fs` | `realpathSync` | use | `—` | R | `mstar-fs.realpath` |
+| `packages/hub/src/dsh/materialize-console.mjs:246` | nsh | `fs` | `mkdirSync` | use | `—` | R | `mstar-fs.mkdirp` |
+| `packages/hub/src/dsh/materialize-console.mjs:25` | nsh | `fs` | `renameSync` | use | `—` | R | `mstar-fs.writeAtomic` |
+| `packages/hub/src/dsh/materialize-console.mjs:256` | nsh | `fs` | `writeFileSync` | use | `—` | R | `mstar-fs.writeAtomic` |
+| `packages/hub/src/dsh/materialize-console.mjs:26` | nsh | `fs` | `rmSync` | use | `—` | R | `mstar-fs.removeTree` |
+| `packages/hub/src/dsh/materialize-console.mjs:260` | nsh | `fs` | `rmSync` | use | `—` | R | `mstar-fs.removeTree` |
+| `packages/hub/src/dsh/materialize-console.mjs:27` | nsh | `fs` | `statSync` | use | `—` | R | `mstar-fs.stat` |
+| `packages/hub/src/dsh/materialize-console.mjs:276` | nsh | `fs` | `writeFileSync` | use | `—` | R | `mstar-fs.writeAtomic` |
+| `packages/hub/src/dsh/materialize-console.mjs:28` | nsh | `fs` | `unlinkSync` | use | `—` | R | `mstar-fs.unlink` |
+| `packages/hub/src/dsh/materialize-console.mjs:285` | nsh | `fs` | `linkSync` | use | `—` | R | `mstar-fs.link` |
+| `packages/hub/src/dsh/materialize-console.mjs:29` | nsh | `fs` | `writeFileSync` | use | `—` | R | `mstar-fs.writeAtomic` |
+| `packages/hub/src/dsh/materialize-console.mjs:295` | nsh | `fs` | `rmSync` | use | `—` | R | `mstar-fs.removeTree` |
+| `packages/hub/src/dsh/materialize-console.mjs:30` | nsh | `fs` | `closeSync` | import | `—` | R | `mstar-fs.close` |
+| `packages/hub/src/dsh/materialize-console.mjs:30` | nsh | `fs` | `constants` | import | `—` | R | `mstar-fs.constants` |
+| `packages/hub/src/dsh/materialize-console.mjs:30` | nsh | `fs` | `existsSync` | import | `—` | R | `mstar-fs.exists` |
+| `packages/hub/src/dsh/materialize-console.mjs:30` | nsh | `fs` | `fstatSync` | import | `—` | R | `mstar-fs.stat` |
+| `packages/hub/src/dsh/materialize-console.mjs:30` | nsh | `fs` | `linkSync` | import | `—` | R | `mstar-fs.link` |
+| `packages/hub/src/dsh/materialize-console.mjs:30` | nsh | `fs` | `lstatSync` | import | `—` | R | `mstar-fs.lstat` |
+| `packages/hub/src/dsh/materialize-console.mjs:30` | nsh | `fs` | `mkdirSync` | import | `—` | R | `mstar-fs.mkdirp` |
+| `packages/hub/src/dsh/materialize-console.mjs:30` | nsh | `fs` | `openSync` | import | `—` | R | `mstar-fs.open` |
+| `packages/hub/src/dsh/materialize-console.mjs:30` | nsh | `fs` | `readFileSync` | import | `—` | R | `mstar-fs.readText` |
+| `packages/hub/src/dsh/materialize-console.mjs:30` | nsh | `fs` | `readSync` | import | `—` | R | `mstar-fs.readAt` |
+| `packages/hub/src/dsh/materialize-console.mjs:30` | nsh | `fs` | `readdirSync` | import | `—` | R | `mstar-fs.readdirEntries` |
+| `packages/hub/src/dsh/materialize-console.mjs:30` | nsh | `fs` | `realpathSync` | import | `—` | R | `mstar-fs.realpath` |
+| `packages/hub/src/dsh/materialize-console.mjs:30` | nsh | `fs` | `renameSync` | import | `—` | R | `mstar-fs.writeAtomic` |
+| `packages/hub/src/dsh/materialize-console.mjs:30` | nsh | `fs` | `rmSync` | import | `—` | R | `mstar-fs.removeTree` |
+| `packages/hub/src/dsh/materialize-console.mjs:30` | nsh | `fs` | `statSync` | import | `—` | R | `mstar-fs.stat` |
+| `packages/hub/src/dsh/materialize-console.mjs:30` | nsh | `fs` | `unlinkSync` | import | `—` | R | `mstar-fs.unlink` |
+| `packages/hub/src/dsh/materialize-console.mjs:30` | nsh | `fs` | `writeFileSync` | import | `—` | R | `mstar-fs.writeAtomic` |
+| `packages/hub/src/dsh/materialize-console.mjs:310` | nsh | `fs` | `constants` | use | `—` | R | `mstar-fs.constants` |
+| `packages/hub/src/dsh/materialize-console.mjs:310` | nsh | `fs` | `openSync` | use | `—` | R | `mstar-fs.open` |
+| `packages/hub/src/dsh/materialize-console.mjs:311` | nsh | `fs` | `fstatSync` | use | `—` | R | `mstar-fs.stat` |
+| `packages/hub/src/dsh/materialize-console.mjs:312` | nsh | `buffer` | `Buffer.alloc` | use | `—` | D | `Buffer` (NSH global) |
+| `packages/hub/src/dsh/materialize-console.mjs:313` | nsh | `fs` | `readSync` | use | `—` | R | `mstar-fs.readAt` |
+| `packages/hub/src/dsh/materialize-console.mjs:322` | nsh | `fs` | `closeSync` | use | `—` | R | `mstar-fs.close` |
+| `packages/hub/src/dsh/materialize-console.mjs:330` | nsh | `fs` | `unlinkSync` | use | `—` | R | `mstar-fs.unlink` |
+| `packages/hub/src/dsh/materialize-console.mjs:34` | nsh | `process` | `process.argv` | use | `—` | R | `mstar-proc.argv` |
+| `packages/hub/src/dsh/materialize-console.mjs:345` | nsh | `fs` | `readdirSync` | use | `—` | R | `mstar-fs.readdirEntries` |
+| `packages/hub/src/dsh/materialize-console.mjs:365` | nsh | `fs` | `readFileSync` | use | `—` | R | `mstar-fs.readText` |
+| `packages/hub/src/dsh/materialize-console.mjs:372` | nsh | `fs` | `readFileSync` | use | `—` | R | `mstar-fs.readText` |
+| `packages/hub/src/dsh/materialize-console.mjs:382` | nsh | `fs` | `readdirSync` | use | `—` | R | `mstar-fs.readdirEntries` |
+| `packages/hub/src/dsh/materialize-console.mjs:39` | nsh | `process` | `process.env` | use | `—` | A | `process.env` + `capabilities.process.env` |
+| `packages/hub/src/dsh/materialize-console.mjs:420` | nsh | `fs` | `readFileSync` | use | `—` | R | `mstar-fs.readText` |
+| `packages/hub/src/dsh/materialize-console.mjs:432` | nsh | `process` | `process.pid` | use | `—` | R | `mstar-proc.pid` |
+| `packages/hub/src/dsh/materialize-console.mjs:433` | nsh | `fs` | `writeFileSync` | use | `—` | R | `mstar-fs.writeAtomic` |
+| `packages/hub/src/dsh/materialize-console.mjs:433` | nsh | `process` | `process.pid` | use | `—` | R | `mstar-proc.pid` |
+| `packages/hub/src/dsh/materialize-console.mjs:434` | nsh | `fs` | `renameSync` | use | `—` | R | `mstar-fs.writeAtomic` |
+| `packages/hub/src/dsh/materialize-console.mjs:437` | nsh | `fs` | `existsSync` | use | `—` | R | `mstar-fs.exists` |
+| `packages/hub/src/dsh/materialize-console.mjs:457` | nsh | `fs` | `readFileSync` | use | `—` | R | `mstar-fs.readText` |
+| `packages/hub/src/dsh/materialize-console.mjs:46` | nsh | `process` | `process.env` | use | `—` | A | `process.env` + `capabilities.process.env` |
+| `packages/hub/src/dsh/materialize-console.mjs:469` | nsh | `fs` | `rmSync` | use | `—` | R | `mstar-fs.removeTree` |
+| `packages/hub/src/dsh/materialize-console.mjs:48` | nsh | `process` | `process.env` | use | `—` | A | `process.env` + `capabilities.process.env` |
+| `packages/hub/src/dsh/materialize-console.mjs:485` | nsh | `process` | `process.stderr` | use | `—` | A | `console.error` |
+| `packages/hub/src/dsh/materialize-console.mjs:486` | nsh | `process` | `process.stderr` | use | `—` | A | `console.error` |
+| `packages/hub/src/dsh/materialize-console.mjs:487` | nsh | `process` | `process.exitCode` | use | `—` | R | `mstar-proc.exit` |
+| `packages/hub/src/dsh/materialize-console.mjs:53` | nsh | `process` | `process.on` | use | `—` | R | `mstar-proc.onSignal` |
+| `packages/hub/src/dsh/phase0.ts:1054` | nsh | `fs` | `writeFileSync` | use | `—` | R | `mstar-fs.writeAtomic` |
+| `packages/hub/src/dsh/phase0.ts:1055` | nsh | `fs` | `writeFileSync` | use | `—` | R | `mstar-fs.writeAtomic` |
+| `packages/hub/src/dsh/phase0.ts:1056` | nsh | `fs` | `writeFileSync` | use | `—` | R | `mstar-fs.writeAtomic` |
+| `packages/hub/src/dsh/phase0.ts:1070` | nsh | `fs` | `readFileSync` | use | `—` | R | `mstar-fs.readText` |
+| `packages/hub/src/dsh/phase0.ts:1091` | nsh | `process` | `process.` | artifact | `—` | N | — |
+| `packages/hub/src/dsh/phase0.ts:1105` | nsh | `fs` | `writeFileSync` | use | `—` | R | `mstar-fs.writeAtomic` |
+| `packages/hub/src/dsh/phase0.ts:1157` | nsh | `fs` | `writeFileSync` | use | `—` | R | `mstar-fs.writeAtomic` |
+| `packages/hub/src/dsh/phase0.ts:1162` | nsh | `fs` | `writeFileSync` | use | `—` | R | `mstar-fs.writeAtomic` |
+| `packages/hub/src/dsh/phase0.ts:1163` | nsh | `fs` | `writeFileSync` | use | `—` | R | `mstar-fs.writeAtomic` |
+| `packages/hub/src/dsh/phase0.ts:1231` | nsh | `fs` | `writeFileSync` | use | `—` | R | `mstar-fs.writeAtomic` |
+| `packages/hub/src/dsh/phase0.ts:1235` | nsh | `fs` | `writeFileSync` | use | `—` | R | `mstar-fs.writeAtomic` |
+| `packages/hub/src/dsh/phase0.ts:1235` | nsh | `process` | `process.stdout` | use | `—` | A | `console.log` |
+| `packages/hub/src/dsh/phase0.ts:1238` | nsh | `fs` | `realpathSync` | use | `—` | R | `mstar-fs.realpath` |
+| `packages/hub/src/dsh/phase0.ts:1257` | nsh | `fs` | `rmSync` | use | `—` | R | `mstar-fs.removeTree` |
+| `packages/hub/src/dsh/phase0.ts:1258` | nsh | `fs` | `mkdirSync` | use | `—` | R | `mstar-fs.mkdirp` |
+| `packages/hub/src/dsh/phase0.ts:1260` | nsh | `fs` | `readdirSync` | use | `—` | R | `mstar-fs.readdirEntries` |
+| `packages/hub/src/dsh/phase0.ts:1358` | nsh | `fs` | `mkdtempSync` | use | `—` | R | `mstar-fs.mkdtemp` |
+| `packages/hub/src/dsh/phase0.ts:1361` | nsh | `fs` | `mkdirSync` | use | `—` | R | `mstar-fs.mkdirp` |
+| `packages/hub/src/dsh/phase0.ts:1362` | nsh | `fs` | `mkdirSync` | use | `—` | R | `mstar-fs.mkdirp` |
+| `packages/hub/src/dsh/phase0.ts:1390` | nsh | `fs` | `writeFileSync` | use | `—` | R | `mstar-fs.writeAtomic` |
+| `packages/hub/src/dsh/phase0.ts:14` | nsh | `child_process` | `execFileSync` | import | `—` | R | `mstar-proc.exec` |
+| `packages/hub/src/dsh/phase0.ts:1402` | nsh | `process` | `process.off` | use | `—` | R | `mstar-proc.onSignal` |
+| `packages/hub/src/dsh/phase0.ts:1403` | nsh | `process` | `process.off` | use | `—` | R | `mstar-proc.onSignal` |
+| `packages/hub/src/dsh/phase0.ts:1420` | nsh | `fs` | `existsSync` | use | `—` | R | `mstar-fs.exists` |
+| `packages/hub/src/dsh/phase0.ts:1448` | nsh | `process` | `process.exitCode` | use | `—` | R | `mstar-proc.exit` |
+| `packages/hub/src/dsh/phase0.ts:16` | nsh | `fs` | `existsSync` | use | `—` | R | `mstar-fs.exists` |
+| `packages/hub/src/dsh/phase0.ts:17` | nsh | `fs` | `lstatSync` | use | `—` | R | `mstar-fs.lstat` |
+| `packages/hub/src/dsh/phase0.ts:18` | nsh | `fs` | `mkdirSync` | use | `—` | R | `mstar-fs.mkdirp` |
+| `packages/hub/src/dsh/phase0.ts:19` | nsh | `fs` | `mkdtempSync` | use | `—` | R | `mstar-fs.mkdtemp` |
+| `packages/hub/src/dsh/phase0.ts:20` | nsh | `fs` | `readdirSync` | use | `—` | R | `mstar-fs.readdirEntries` |
+| `packages/hub/src/dsh/phase0.ts:21` | nsh | `fs` | `readFileSync` | use | `—` | R | `mstar-fs.readText` |
+| `packages/hub/src/dsh/phase0.ts:22` | nsh | `fs` | `realpathSync` | use | `—` | R | `mstar-fs.realpath` |
+| `packages/hub/src/dsh/phase0.ts:23` | nsh | `fs` | `renameSync` | use | `—` | R | `mstar-fs.writeAtomic` |
+| `packages/hub/src/dsh/phase0.ts:24` | nsh | `fs` | `rmSync` | use | `—` | R | `mstar-fs.removeTree` |
+| `packages/hub/src/dsh/phase0.ts:25` | nsh | `fs` | `writeFileSync` | use | `—` | R | `mstar-fs.writeAtomic` |
+| `packages/hub/src/dsh/phase0.ts:26` | nsh | `fs` | `existsSync` | import | `—` | R | `mstar-fs.exists` |
+| `packages/hub/src/dsh/phase0.ts:26` | nsh | `fs` | `lstatSync` | import | `—` | R | `mstar-fs.lstat` |
+| `packages/hub/src/dsh/phase0.ts:26` | nsh | `fs` | `mkdirSync` | import | `—` | R | `mstar-fs.mkdirp` |
+| `packages/hub/src/dsh/phase0.ts:26` | nsh | `fs` | `mkdtempSync` | import | `—` | R | `mstar-fs.mkdtemp` |
+| `packages/hub/src/dsh/phase0.ts:26` | nsh | `fs` | `readFileSync` | import | `—` | R | `mstar-fs.readText` |
+| `packages/hub/src/dsh/phase0.ts:26` | nsh | `fs` | `readdirSync` | import | `—` | R | `mstar-fs.readdirEntries` |
+| `packages/hub/src/dsh/phase0.ts:26` | nsh | `fs` | `realpathSync` | import | `—` | R | `mstar-fs.realpath` |
+| `packages/hub/src/dsh/phase0.ts:26` | nsh | `fs` | `renameSync` | import | `—` | R | `mstar-fs.writeAtomic` |
+| `packages/hub/src/dsh/phase0.ts:26` | nsh | `fs` | `rmSync` | import | `—` | R | `mstar-fs.removeTree` |
+| `packages/hub/src/dsh/phase0.ts:26` | nsh | `fs` | `writeFileSync` | import | `—` | R | `mstar-fs.writeAtomic` |
+| `packages/hub/src/dsh/phase0.ts:273` | nsh | `process` | `process.exit` | use | `—` | R | `mstar-proc.exit` |
+| `packages/hub/src/dsh/phase0.ts:278` | nsh | `process` | `process.env` | use | `—` | A | `process.env` + `capabilities.process.env` |
+| `packages/hub/src/dsh/phase0.ts:283` | nsh | `process` | `process.env` | use | `—` | A | `process.env` + `capabilities.process.env` |
+| `packages/hub/src/dsh/phase0.ts:287` | nsh | `process` | `process.argv` | use | `—` | R | `mstar-proc.argv` |
+| `packages/hub/src/dsh/phase0.ts:290` | nsh | `process` | `process.exit` | use | `—` | R | `mstar-proc.exit` |
+| `packages/hub/src/dsh/phase0.ts:295` | nsh | `process` | `process.exit` | use | `—` | R | `mstar-proc.exit` |
+| `packages/hub/src/dsh/phase0.ts:302` | nsh | `process` | `process.exit` | use | `—` | R | `mstar-proc.exit` |
+| `packages/hub/src/dsh/phase0.ts:306` | nsh | `process` | `process.on` | use | `—` | R | `mstar-proc.onSignal` |
+| `packages/hub/src/dsh/phase0.ts:307` | nsh | `process` | `process.on` | use | `—` | R | `mstar-proc.onSignal` |
+| `packages/hub/src/dsh/phase0.ts:313` | nsh | `process` | `process.exit` | use | `—` | R | `mstar-proc.exit` |
+| `packages/hub/src/dsh/phase0.ts:318` | nsh | `process` | `process.exit` | use | `—` | R | `mstar-proc.exit` |
+| `packages/hub/src/dsh/phase0.ts:326` | nsh | `process` | `process.exit` | use | `—` | R | `mstar-proc.exit` |
+| `packages/hub/src/dsh/phase0.ts:335` | nsh | `process` | `process.exit` | use | `—` | R | `mstar-proc.exit` |
+| `packages/hub/src/dsh/phase0.ts:337` | nsh | `fs` | `mkdirSync` | use | `—` | R | `mstar-fs.mkdirp` |
+| `packages/hub/src/dsh/phase0.ts:345` | nsh | `process` | `process.exit` | use | `—` | R | `mstar-proc.exit` |
+| `packages/hub/src/dsh/phase0.ts:384` | nsh | `buffer` | `Buffer` | use | `—` | D | `Buffer` (NSH global) |
+| `packages/hub/src/dsh/phase0.ts:395` | nsh | `buffer` | `Buffer` | use | `—` | D | `Buffer` (NSH global) |
+| `packages/hub/src/dsh/phase0.ts:396` | nsh | `buffer` | `Buffer` | use | `—` | D | `Buffer` (NSH global) |
+| `packages/hub/src/dsh/phase0.ts:450` | nsh | `fs` | `writeFileSync` | use | `—` | R | `mstar-fs.writeAtomic` |
+| `packages/hub/src/dsh/phase0.ts:451` | nsh | `fs` | `writeFileSync` | use | `—` | R | `mstar-fs.writeAtomic` |
+| `packages/hub/src/dsh/phase0.ts:454` | nsh | `fs` | `writeFileSync` | use | `—` | R | `mstar-fs.writeAtomic` |
+| `packages/hub/src/dsh/phase0.ts:464` | nsh | `process` | `process.` | artifact | `—` | N | — |
+| `packages/hub/src/dsh/phase0.ts:466` | nsh | `child_process` | `execFileSync` | use | `—` | R | `mstar-proc.exec` |
+| `packages/hub/src/dsh/phase0.ts:468` | nsh | `fs` | `realpathSync` | use | `—` | R | `mstar-fs.realpath` |
+| `packages/hub/src/dsh/phase0.ts:47` | nsh | `process` | `process.ts` | artifact | `—` | N | — |
+| `packages/hub/src/dsh/phase0.ts:477` | nsh | `fs` | `readdirSync` | use | `—` | R | `mstar-fs.readdirEntries` |
+| `packages/hub/src/dsh/phase0.ts:485` | nsh | `fs` | `lstatSync` | use | `—` | R | `mstar-fs.lstat` |
+| `packages/hub/src/dsh/phase0.ts:492` | nsh | `fs` | `existsSync` | use | `—` | R | `mstar-fs.exists` |
+| `packages/hub/src/dsh/phase0.ts:504` | nsh | `fs` | `existsSync` | use | `—` | R | `mstar-fs.exists` |
+| `packages/hub/src/dsh/phase0.ts:506` | nsh | `fs` | `renameSync` | use | `—` | R | `mstar-fs.writeAtomic` |
+| `packages/hub/src/dsh/phase0.ts:560` | nsh | `fs` | `readdirSync` | use | `—` | R | `mstar-fs.readdirEntries` |
+| `packages/hub/src/dsh/phase0.ts:581` | nsh | `fs` | `readFileSync` | use | `—` | R | `mstar-fs.readText` |
+| `packages/hub/src/dsh/phase0.ts:599` | nsh | `fs` | `readdirSync` | use | `—` | R | `mstar-fs.readdirEntries` |
+| `packages/hub/src/dsh/phase0.ts:608` | nsh | `fs` | `lstatSync` | use | `—` | R | `mstar-fs.lstat` |
+| `packages/hub/src/dsh/phase0.ts:624` | nsh | `fs` | `readFileSync` | use | `—` | R | `mstar-fs.readText` |
+| `packages/hub/src/dsh/phase0.ts:650` | nsh | `buffer` | `Buffer` | use | `—` | D | `Buffer` (NSH global) |
+| `packages/hub/src/dsh/phase0.ts:653` | nsh | `buffer` | `Buffer` | use | `—` | D | `Buffer` (NSH global) |
+| `packages/hub/src/dsh/phase0.ts:665` | nsh | `buffer` | `Buffer.concat` | use | `—` | D | `Buffer` (NSH global) |
+| `packages/hub/src/dsh/phase0.ts:721` | nsh | `fs` | `writeFileSync` | use | `—` | R | `mstar-fs.writeAtomic` |
+| `packages/hub/src/dsh/phase0.ts:723` | nsh | `fs` | `readFileSync` | use | `—` | R | `mstar-fs.readText` |
+| `packages/hub/src/dsh/phase0.ts:767` | nsh | `buffer` | `Buffer` | use | `—` | D | `Buffer` (NSH global) |
+| `packages/hub/src/dsh/phase0.ts:772` | nsh | `buffer` | `Buffer` | use | `—` | D | `Buffer` (NSH global) |
+| `packages/hub/src/dsh/phase0.ts:781` | nsh | `buffer` | `Buffer` | use | `—` | D | `Buffer` (NSH global) |
+| `packages/hub/src/dsh/phase0.ts:938` | nsh | `fs` | `writeFileSync` | use | `—` | R | `mstar-fs.writeAtomic` |
+| `packages/hub/src/dsh/phase0.ts:940` | nsh | `fs` | `readFileSync` | use | `—` | R | `mstar-fs.readText` |
+| `packages/hub/src/dsh/pin.ts:62` | nsh | `process` | `process.execPath` | artifact | `—` | N | — |
+| `packages/hub/src/dsh/process.ts:223` | nsh | `buffer` | `Buffer` | use | `—` | D | `Buffer` (NSH global) |
+| `packages/hub/src/dsh/process.ts:226` | nsh | `buffer` | `Buffer.concat` | use | `—` | D | `Buffer` (NSH global) |
+| `packages/hub/src/dsh/process.ts:233` | nsh | `buffer` | `Buffer` | use | `—` | D | `Buffer` (NSH global) |
+| `packages/hub/src/dsh/process.ts:269` | nsh | `buffer` | `Buffer` | use | `—` | D | `Buffer` (NSH global) |
+| `packages/hub/src/dsh/process.ts:270` | nsh | `buffer` | `Buffer` | use | `—` | D | `Buffer` (NSH global) |
+| `packages/hub/src/dsh/process.ts:271` | nsh | `buffer` | `Buffer.alloc` | use | `—` | D | `Buffer` (NSH global) |
+| `packages/hub/src/dsh/process.ts:281` | nsh | `buffer` | `Buffer` | use | `—` | D | `Buffer` (NSH global) |
+| `packages/hub/src/dsh/process.ts:294` | nsh | `buffer` | `Buffer` | use | `—` | D | `Buffer` (NSH global) |
+| `packages/hub/src/dsh/process.ts:304` | nsh | `buffer` | `Buffer.concat` | use | `—` | D | `Buffer` (NSH global) |
+| `packages/hub/src/dsh/process.ts:374` | nsh | `process` | `process.platform` | use | `—` | A | `process.platform` (`macos`) |
+| `packages/hub/src/dsh/process.ts:380` | nsh | `child_process` | `execFileSync` | use | `—` | R | `mstar-proc.exec` |
+| `packages/hub/src/dsh/process.ts:389` | nsh | `process` | `process.kill` | use | `—` | R | `mstar-proc.terminate` |
+| `packages/hub/src/dsh/process.ts:407` | nsh | `process` | `process.platform` | use | `—` | A | `process.platform` (`macos`) |
+| `packages/hub/src/dsh/process.ts:408` | nsh | `process` | `process.kill` | use | `—` | R | `mstar-proc.terminate` |
+| `packages/hub/src/dsh/process.ts:6` | nsh | `child_process` | `execFileSync` | import | `—` | R | `mstar-proc.exec` |
+| `packages/hub/src/dsh/process.ts:6` | nsh | `child_process` | `spawn` | import | `—` | R | `mstar-proc.launch` |
+| `packages/hub/src/dsh/process.ts:92` | nsh | `process` | `process.platform` | use | `—` | A | `process.platform` (`macos`) |
+| `packages/hub/src/dsh/process.ts:93` | nsh | `child_process` | `spawn` | use | `—` | R | `mstar-proc.launch` |
+| `packages/hub/src/dsh/profiles/factory-carrier-plugin.ts:171` | dsh-hosted | `process` | `process.execPath` | use | `—` | H | — (runs in dsh Node) |
+| `packages/hub/src/dsh/profiles/factory-carrier-plugin.ts:174` | dsh-hosted | `process` | `process.cwd` | use | `—` | H | — (runs in dsh Node) |
+| `packages/hub/src/dsh/profiles/factory-carrier-plugin.ts:236` | dsh-hosted | `process` | `process.stderr` | use | `—` | H | — (runs in dsh Node) |
+| `packages/hub/src/dsh/profiles/factory-carrier-plugin.ts:95` | dsh-hosted | `process` | `process.env` | use | `—` | H | — (runs in dsh Node) |
+| `packages/hub/src/dsh/profiles/factory-console-signin/index.js:14` | dsh-hosted | `process` | `process.` | artifact | `—` | N | — |
+| `packages/hub/src/dsh/profiles/factory-console-signin/index.js:16` | dsh-hosted | `process` | `process.stdin` | use | `—` | H | — (runs in dsh Node) |
+| `packages/hub/src/dsh/profiles/factory-console-signin/index.js:17` | dsh-hosted | `process` | `process.stdout` | use | `—` | H | — (runs in dsh Node) |
+| `packages/hub/src/dsh/profiles/factory-console-signin/index.js:18` | dsh-hosted | `process` | `process.stderr` | use | `—` | H | — (runs in dsh Node) |
+| `packages/hub/src/dsh/profiles/factory-console-signin/index.js:3` | dsh-hosted | `fs` | `readFileSync` | import | `—` | H | — (runs in dsh Node) |
+| `packages/hub/src/dsh/profiles/factory-console-signin/index.js:5` | dsh-hosted | `fs` | `readFileSync` | use | `—` | H | — (runs in dsh Node) |
+| `packages/hub/src/dsh/profiles/pinned-runtime.ts:23` | nsh | `fs` | `readFileSync` | use | `—` | R | `mstar-fs.readText` |
+| `packages/hub/src/dsh/profiles/pinned-runtime.ts:37` | nsh | `child_process` | `spawnSync` | use | `—` | R | `mstar-proc.exec` |
+| `packages/hub/src/dsh/profiles/pinned-runtime.ts:47` | nsh | `process` | `process.env` | use | `—` | A | `process.env` + `capabilities.process.env` |
+| `packages/hub/src/dsh/profiles/pinned-runtime.ts:53` | nsh | `fs` | `existsSync` | use | `—` | R | `mstar-fs.exists` |
+| `packages/hub/src/dsh/profiles/pinned-runtime.ts:6` | nsh | `child_process` | `spawnSync` | import | `—` | R | `mstar-proc.exec` |
+| `packages/hub/src/dsh/profiles/pinned-runtime.ts:7` | nsh | `fs` | `existsSync` | import | `—` | R | `mstar-fs.exists` |
+| `packages/hub/src/dsh/profiles/pinned-runtime.ts:7` | nsh | `fs` | `readFileSync` | import | `—` | R | `mstar-fs.readText` |
+| `packages/hub/src/dsh/runner.ts:127` | nsh | `process` | `process.execPath` | use | `—` | R | `mstar-proc.launch` + owned Node (I-000294) |
+| `packages/hub/src/dsh/runner.ts:16` | nsh | `process` | `process.ts` | artifact | `—` | N | — |
+| `packages/hub/src/dsh/runner.ts:23` | nsh | `process` | `process.execPath` | artifact | `—` | N | — |
+| `packages/hub/src/dsh/runner.ts:274` | nsh | `buffer` | `Buffer.byteLength` | use | `—` | D | `Buffer` (NSH global) |
+| `packages/hub/src/dsh/sdk-runner.ts:108` | nsh | `process` | `process.execPath` | artifact | `—` | N | — |
+| `packages/hub/src/dsh/sdk-runner.ts:161` | nsh | `process` | `process.hrtime` | artifact | `—` | N | — |
+| `packages/hub/src/dsh/sdk-runner.ts:29` | nsh | `process` | `process.ts` | artifact | `—` | N | — |
+| `packages/hub/src/dsh/sdk-runner.ts:325` | nsh | `buffer` | `Buffer` | use | `—` | D | `Buffer` (NSH global) |
+| `packages/hub/src/dsh/sdk-runner.ts:333` | nsh | `buffer` | `Buffer` | use | `—` | D | `Buffer` (NSH global) |
+| `packages/hub/src/dsh/sdk-runner.ts:494` | nsh | `buffer` | `Buffer` | use | `—` | D | `Buffer` (NSH global) |
+| `packages/hub/src/dsh/sdk-runner.ts:582` | nsh | `process` | `process.execPath` | use | `—` | R | `mstar-proc.launch` + owned Node (I-000294) |
+| `packages/hub/src/dsh/sdk-runner.ts:605` | nsh | `process` | `process.cwd` | use | `—` | R | `mstar-proc.cwd` |
+| `packages/hub/src/dsh/snapshot.ts:10` | nsh | `fs` | `openSync` | use | `—` | R | `mstar-fs.open` |
+| `packages/hub/src/dsh/snapshot.ts:1000` | nsh | `fs` | `renameSync` | use | `—` | R | `mstar-fs.writeAtomic` |
+| `packages/hub/src/dsh/snapshot.ts:1005` | nsh | `fs` | `rmSync` | use | `—` | R | `mstar-fs.removeTree` |
+| `packages/hub/src/dsh/snapshot.ts:1075` | nsh | `fs` | `mkdirSync` | use | `—` | R | `mstar-fs.mkdirp` |
+| `packages/hub/src/dsh/snapshot.ts:1086` | nsh | `process` | `process.pid` | use | `—` | R | `mstar-proc.pid` |
+| `packages/hub/src/dsh/snapshot.ts:1087` | nsh | `fs` | `writeFileSync` | use | `—` | R | `mstar-fs.writeAtomic` |
+| `packages/hub/src/dsh/snapshot.ts:1091` | nsh | `fs` | `openSync` | use | `—` | R | `mstar-fs.open` |
+| `packages/hub/src/dsh/snapshot.ts:1095` | nsh | `fs` | `closeSync` | use | `—` | R | `mstar-fs.close` |
+| `packages/hub/src/dsh/snapshot.ts:11` | nsh | `fs` | `readdirSync` | use | `—` | R | `mstar-fs.readdirEntries` |
+| `packages/hub/src/dsh/snapshot.ts:1101` | nsh | `fs` | `closeSync` | use | `—` | R | `mstar-fs.close` |
+| `packages/hub/src/dsh/snapshot.ts:1121` | nsh | `fs` | `readFileSync` | use | `—` | R | `mstar-fs.readText` |
+| `packages/hub/src/dsh/snapshot.ts:1122` | nsh | `fs` | `rmSync` | use | `—` | R | `mstar-fs.removeTree` |
+| `packages/hub/src/dsh/snapshot.ts:1123` | nsh | `fs` | `renameSync` | use | `—` | R | `mstar-fs.writeAtomic` |
+| `packages/hub/src/dsh/snapshot.ts:1124` | nsh | `fs` | `linkSync` | use | `—` | R | `mstar-fs.link` |
+| `packages/hub/src/dsh/snapshot.ts:1134` | nsh | `fs` | `existsSync` | use | `—` | R | `mstar-fs.exists` |
+| `packages/hub/src/dsh/snapshot.ts:1145` | nsh | `fs` | `existsSync` | use | `—` | R | `mstar-fs.exists` |
+| `packages/hub/src/dsh/snapshot.ts:117` | nsh | `fs` | `lstatSync` | use | `—` | R | `mstar-fs.lstat` |
+| `packages/hub/src/dsh/snapshot.ts:12` | nsh | `fs` | `readFileSync` | use | `—` | R | `mstar-fs.readText` |
+| `packages/hub/src/dsh/snapshot.ts:1213` | nsh | `fs` | `lstatSync` | use | `—` | R | `mstar-fs.lstat` |
+| `packages/hub/src/dsh/snapshot.ts:1222` | nsh | `fs` | `readdirSync` | use | `—` | R | `mstar-fs.readdirEntries` |
+| `packages/hub/src/dsh/snapshot.ts:1230` | nsh | `fs` | `lstatSync` | use | `—` | R | `mstar-fs.lstat` |
+| `packages/hub/src/dsh/snapshot.ts:1251` | nsh | `fs` | `rmSync` | use | `—` | R | `mstar-fs.removeTree` |
+| `packages/hub/src/dsh/snapshot.ts:1252` | nsh | `fs` | `readdirSync` | use | `—` | R | `mstar-fs.readdirEntries` |
+| `packages/hub/src/dsh/snapshot.ts:126` | nsh | `fs` | `realpathSync` | use | `—` | R | `mstar-fs.realpath` |
+| `packages/hub/src/dsh/snapshot.ts:1273` | nsh | `process` | `process.pid` | use | `—` | R | `mstar-proc.pid` |
+| `packages/hub/src/dsh/snapshot.ts:1278` | nsh | `fs` | `rmSync` | use | `—` | R | `mstar-fs.removeTree` |
+| `packages/hub/src/dsh/snapshot.ts:1282` | nsh | `fs` | `existsSync` | use | `—` | R | `mstar-fs.exists` |
+| `packages/hub/src/dsh/snapshot.ts:1282` | nsh | `fs` | `readdirSync` | use | `—` | R | `mstar-fs.readdirEntries` |
+| `packages/hub/src/dsh/snapshot.ts:13` | nsh | `fs` | `readSync` | use | `—` | R | `mstar-fs.readAt` |
+| `packages/hub/src/dsh/snapshot.ts:1315` | nsh | `fs` | `existsSync` | use | `—` | R | `mstar-fs.exists` |
+| `packages/hub/src/dsh/snapshot.ts:1316` | nsh | `fs` | `existsSync` | use | `—` | R | `mstar-fs.exists` |
+| `packages/hub/src/dsh/snapshot.ts:1316` | nsh | `fs` | `renameSync` | use | `—` | R | `mstar-fs.writeAtomic` |
+| `packages/hub/src/dsh/snapshot.ts:1317` | nsh | `fs` | `existsSync` | use | `—` | R | `mstar-fs.exists` |
+| `packages/hub/src/dsh/snapshot.ts:1318` | nsh | `fs` | `renameSync` | use | `—` | R | `mstar-fs.writeAtomic` |
+| `packages/hub/src/dsh/snapshot.ts:1319` | nsh | `fs` | `rmSync` | use | `—` | R | `mstar-fs.removeTree` |
+| `packages/hub/src/dsh/snapshot.ts:1322` | nsh | `fs` | `existsSync` | use | `—` | R | `mstar-fs.exists` |
+| `packages/hub/src/dsh/snapshot.ts:1322` | nsh | `fs` | `rmSync` | use | `—` | R | `mstar-fs.removeTree` |
+| `packages/hub/src/dsh/snapshot.ts:1323` | nsh | `fs` | `existsSync` | use | `—` | R | `mstar-fs.exists` |
+| `packages/hub/src/dsh/snapshot.ts:1323` | nsh | `fs` | `rmSync` | use | `—` | R | `mstar-fs.removeTree` |
+| `packages/hub/src/dsh/snapshot.ts:1359` | nsh | `fs` | `existsSync` | use | `—` | R | `mstar-fs.exists` |
+| `packages/hub/src/dsh/snapshot.ts:1371` | nsh | `fs` | `existsSync` | use | `—` | R | `mstar-fs.exists` |
+| `packages/hub/src/dsh/snapshot.ts:1385` | nsh | `fs` | `existsSync` | use | `—` | R | `mstar-fs.exists` |
+| `packages/hub/src/dsh/snapshot.ts:14` | nsh | `fs` | `realpathSync` | use | `—` | R | `mstar-fs.realpath` |
+| `packages/hub/src/dsh/snapshot.ts:1444` | nsh | `fs` | `existsSync` | use | `—` | R | `mstar-fs.exists` |
+| `packages/hub/src/dsh/snapshot.ts:1453` | nsh | `fs` | `existsSync` | use | `—` | R | `mstar-fs.exists` |
+| `packages/hub/src/dsh/snapshot.ts:1456` | nsh | `fs` | `existsSync` | use | `—` | R | `mstar-fs.exists` |
+| `packages/hub/src/dsh/snapshot.ts:1459` | nsh | `fs` | `existsSync` | use | `—` | R | `mstar-fs.exists` |
+| `packages/hub/src/dsh/snapshot.ts:146` | nsh | `process` | `process.platform` | use | `—` | A | `process.platform` (`macos`) |
+| `packages/hub/src/dsh/snapshot.ts:1462` | nsh | `fs` | `existsSync` | use | `—` | R | `mstar-fs.exists` |
+| `packages/hub/src/dsh/snapshot.ts:1468` | nsh | `fs` | `readFileSync` | use | `—` | R | `mstar-fs.readText` |
+| `packages/hub/src/dsh/snapshot.ts:1478` | nsh | `fs` | `existsSync` | use | `—` | R | `mstar-fs.exists` |
+| `packages/hub/src/dsh/snapshot.ts:1478` | nsh | `fs` | `readdirSync` | use | `—` | R | `mstar-fs.readdirEntries` |
+| `packages/hub/src/dsh/snapshot.ts:15` | nsh | `fs` | `renameSync` | use | `—` | R | `mstar-fs.writeAtomic` |
+| `packages/hub/src/dsh/snapshot.ts:1555` | nsh | `fs` | `rmSync` | use | `—` | R | `mstar-fs.removeTree` |
+| `packages/hub/src/dsh/snapshot.ts:16` | nsh | `fs` | `rmSync` | use | `—` | R | `mstar-fs.removeTree` |
+| `packages/hub/src/dsh/snapshot.ts:169` | nsh | `fs` | `lstatSync` | use | `—` | R | `mstar-fs.lstat` |
+| `packages/hub/src/dsh/snapshot.ts:17` | nsh | `fs` | `statSync` | use | `—` | R | `mstar-fs.stat` |
+| `packages/hub/src/dsh/snapshot.ts:18` | nsh | `fs` | `writeFileSync` | use | `—` | R | `mstar-fs.writeAtomic` |
+| `packages/hub/src/dsh/snapshot.ts:19` | nsh | `fs` | `closeSync` | import | `—` | R | `mstar-fs.close` |
+| `packages/hub/src/dsh/snapshot.ts:19` | nsh | `fs` | `constants` | import | `—` | R | `mstar-fs.constants` |
+| `packages/hub/src/dsh/snapshot.ts:19` | nsh | `fs` | `existsSync` | import | `—` | R | `mstar-fs.exists` |
+| `packages/hub/src/dsh/snapshot.ts:19` | nsh | `fs` | `fstatSync` | import | `—` | R | `mstar-fs.stat` |
+| `packages/hub/src/dsh/snapshot.ts:19` | nsh | `fs` | `linkSync` | import | `—` | R | `mstar-fs.link` |
+| `packages/hub/src/dsh/snapshot.ts:19` | nsh | `fs` | `lstatSync` | import | `—` | R | `mstar-fs.lstat` |
+| `packages/hub/src/dsh/snapshot.ts:19` | nsh | `fs` | `mkdirSync` | import | `—` | R | `mstar-fs.mkdirp` |
+| `packages/hub/src/dsh/snapshot.ts:19` | nsh | `fs` | `openSync` | import | `—` | R | `mstar-fs.open` |
+| `packages/hub/src/dsh/snapshot.ts:19` | nsh | `fs` | `readFileSync` | import | `—` | R | `mstar-fs.readText` |
+| `packages/hub/src/dsh/snapshot.ts:19` | nsh | `fs` | `readSync` | import | `—` | R | `mstar-fs.readAt` |
+| `packages/hub/src/dsh/snapshot.ts:19` | nsh | `fs` | `readdirSync` | import | `—` | R | `mstar-fs.readdirEntries` |
+| `packages/hub/src/dsh/snapshot.ts:19` | nsh | `fs` | `realpathSync` | import | `—` | R | `mstar-fs.realpath` |
+| `packages/hub/src/dsh/snapshot.ts:19` | nsh | `fs` | `renameSync` | import | `—` | R | `mstar-fs.writeAtomic` |
+| `packages/hub/src/dsh/snapshot.ts:19` | nsh | `fs` | `rmSync` | import | `—` | R | `mstar-fs.removeTree` |
+| `packages/hub/src/dsh/snapshot.ts:19` | nsh | `fs` | `statSync` | import | `—` | R | `mstar-fs.stat` |
+| `packages/hub/src/dsh/snapshot.ts:19` | nsh | `fs` | `writeFileSync` | import | `—` | R | `mstar-fs.writeAtomic` |
+| `packages/hub/src/dsh/snapshot.ts:221` | nsh | `fs` | `constants` | use | `—` | R | `mstar-fs.constants` |
+| `packages/hub/src/dsh/snapshot.ts:233` | nsh | `fs` | `statSync` | use | `—` | R | `mstar-fs.stat` |
+| `packages/hub/src/dsh/snapshot.ts:249` | nsh | `fs` | `realpathSync` | use | `—` | R | `mstar-fs.realpath` |
+| `packages/hub/src/dsh/snapshot.ts:25` | nsh | `process` | `process.ts` | artifact | `—` | N | — |
+| `packages/hub/src/dsh/snapshot.ts:250` | nsh | `fs` | `statSync` | use | `—` | R | `mstar-fs.stat` |
+| `packages/hub/src/dsh/snapshot.ts:283` | nsh | `fs` | `openSync` | use | `—` | R | `mstar-fs.open` |
+| `packages/hub/src/dsh/snapshot.ts:295` | nsh | `fs` | `fstatSync` | use | `—` | R | `mstar-fs.stat` |
+| `packages/hub/src/dsh/snapshot.ts:3` | nsh | `fs` | `closeSync` | use | `—` | R | `mstar-fs.close` |
+| `packages/hub/src/dsh/snapshot.ts:300` | nsh | `fs` | `closeSync` | use | `—` | R | `mstar-fs.close` |
+| `packages/hub/src/dsh/snapshot.ts:310` | nsh | `fs` | `closeSync` | use | `—` | R | `mstar-fs.close` |
+| `packages/hub/src/dsh/snapshot.ts:366` | nsh | `fs` | `closeSync` | use | `—` | R | `mstar-fs.close` |
+| `packages/hub/src/dsh/snapshot.ts:371` | nsh | `fs` | `constants` | use | `—` | R | `mstar-fs.constants` |
+| `packages/hub/src/dsh/snapshot.ts:371` | nsh | `fs` | `openSync` | use | `—` | R | `mstar-fs.open` |
+| `packages/hub/src/dsh/snapshot.ts:372` | nsh | `fs` | `fstatSync` | use | `—` | R | `mstar-fs.stat` |
+| `packages/hub/src/dsh/snapshot.ts:374` | nsh | `buffer` | `Buffer.alloc` | use | `—` | D | `Buffer` (NSH global) |
+| `packages/hub/src/dsh/snapshot.ts:375` | nsh | `fs` | `readSync` | use | `—` | R | `mstar-fs.readAt` |
+| `packages/hub/src/dsh/snapshot.ts:4` | nsh | `fs` | `constants` | use | `—` | R | `mstar-fs.constants` |
+| `packages/hub/src/dsh/snapshot.ts:418` | nsh | `fs` | `rmSync` | use | `—` | R | `mstar-fs.removeTree` |
+| `packages/hub/src/dsh/snapshot.ts:437` | nsh | `fs` | `lstatSync` | use | `—` | R | `mstar-fs.lstat` |
+| `packages/hub/src/dsh/snapshot.ts:486` | nsh | `process` | `process.execPath` | use | `—` | R | `mstar-proc.launch` + owned Node (I-000294) |
+| `packages/hub/src/dsh/snapshot.ts:5` | nsh | `fs` | `existsSync` | use | `—` | R | `mstar-fs.exists` |
+| `packages/hub/src/dsh/snapshot.ts:6` | nsh | `fs` | `fstatSync` | use | `—` | R | `mstar-fs.stat` |
+| `packages/hub/src/dsh/snapshot.ts:678` | nsh | `process` | `process.env` | use | `—` | A | `process.env` + `capabilities.process.env` |
+| `packages/hub/src/dsh/snapshot.ts:698` | nsh | `fs` | `realpathSync` | use | `—` | R | `mstar-fs.realpath` |
+| `packages/hub/src/dsh/snapshot.ts:7` | nsh | `fs` | `linkSync` | use | `—` | R | `mstar-fs.link` |
+| `packages/hub/src/dsh/snapshot.ts:720` | nsh | `fs` | `openSync` | use | `—` | R | `mstar-fs.open` |
+| `packages/hub/src/dsh/snapshot.ts:721` | nsh | `fs` | `writeFileSync` | use | `—` | R | `mstar-fs.writeAtomic` |
+| `packages/hub/src/dsh/snapshot.ts:722` | nsh | `fs` | `closeSync` | use | `—` | R | `mstar-fs.close` |
+| `packages/hub/src/dsh/snapshot.ts:723` | nsh | `fs` | `mkdirSync` | use | `—` | R | `mstar-fs.mkdirp` |
+| `packages/hub/src/dsh/snapshot.ts:732` | nsh | `process` | `process.pid` | use | `—` | R | `mstar-proc.pid` |
+| `packages/hub/src/dsh/snapshot.ts:750` | nsh | `fs` | `readFileSync` | use | `—` | R | `mstar-fs.readText` |
+| `packages/hub/src/dsh/snapshot.ts:751` | nsh | `fs` | `rmSync` | use | `—` | R | `mstar-fs.removeTree` |
+| `packages/hub/src/dsh/snapshot.ts:752` | nsh | `fs` | `renameSync` | use | `—` | R | `mstar-fs.writeAtomic` |
+| `packages/hub/src/dsh/snapshot.ts:753` | nsh | `fs` | `linkSync` | use | `—` | R | `mstar-fs.link` |
+| `packages/hub/src/dsh/snapshot.ts:764` | nsh | `fs` | `existsSync` | use | `—` | R | `mstar-fs.exists` |
+| `packages/hub/src/dsh/snapshot.ts:772` | nsh | `fs` | `existsSync` | use | `—` | R | `mstar-fs.exists` |
+| `packages/hub/src/dsh/snapshot.ts:798` | nsh | `fs` | `readFileSync` | use | `—` | R | `mstar-fs.readText` |
+| `packages/hub/src/dsh/snapshot.ts:8` | nsh | `fs` | `lstatSync` | use | `—` | R | `mstar-fs.lstat` |
+| `packages/hub/src/dsh/snapshot.ts:9` | nsh | `fs` | `mkdirSync` | use | `—` | R | `mstar-fs.mkdirp` |
+| `packages/hub/src/dsh/snapshot.ts:944` | nsh | `fs` | `node:fs` | artifact | `—` | N | — |
+| `packages/hub/src/dsh/snapshot.ts:955` | nsh | `fs` | `renameSync` | use | `—` | R | `mstar-fs.writeAtomic` |
+| `packages/hub/src/dsh/snapshot.ts:956` | nsh | `fs` | `rmSync` | use | `—` | R | `mstar-fs.removeTree` |
+| `packages/hub/src/dsh/snapshot.ts:957` | nsh | `fs` | `mkdirSync` | use | `—` | R | `mstar-fs.mkdirp` |
+| `packages/hub/src/dsh/snapshot.ts:958` | nsh | `fs` | `existsSync` | use | `—` | R | `mstar-fs.exists` |
+| `packages/hub/src/dsh/snapshot.ts:958` | nsh | `fs` | `readdirSync` | use | `—` | R | `mstar-fs.readdirEntries` |
+| `packages/hub/src/dsh/snapshot.ts:960` | nsh | `fs` | `readFileSync` | use | `—` | R | `mstar-fs.readText` |
+| `packages/hub/src/dsh/snapshot.ts:993` | nsh | `fs` | `openSync` | use | `—` | R | `mstar-fs.open` |
+| `packages/hub/src/dsh/snapshot.ts:996` | nsh | `fs` | `writeFileSync` | use | `—` | R | `mstar-fs.writeAtomic` |
+| `packages/hub/src/dsh/snapshot.ts:998` | nsh | `fs` | `closeSync` | use | `—` | R | `mstar-fs.close` |
+| `packages/hub/src/dsh/test-snapshots.ts:18` | nsh | `fs` | `mkdirSync` | use | `—` | R | `mstar-fs.mkdirp` |
+| `packages/hub/src/dsh/test-snapshots.ts:19` | nsh | `fs` | `copyFileSync` | use | `—` | R | `mstar-fs.copyFile` |
+| `packages/hub/src/dsh/test-snapshots.ts:8` | nsh | `fs` | `copyFileSync` | import | `—` | R | `mstar-fs.copyFile` |
+| `packages/hub/src/dsh/test-snapshots.ts:8` | nsh | `fs` | `mkdirSync` | import | `—` | R | `mstar-fs.mkdirp` |
+| `packages/hub/src/dsh/working-set.ts:107` | nsh | `buffer` | `Buffer.byteLength` | use | `—` | D | `Buffer` (NSH global) |
+| `packages/hub/src/dsh/working-set.ts:34` | nsh | `buffer` | `Buffer` | artifact | `—` | N | — |
+| `packages/hub/src/dsh/working-set.ts:62` | nsh | `buffer` | `Buffer.byteLength` | use | `—` | D | `Buffer` (NSH global) |
+| `packages/hub/src/env-probe.ts:1` | nsh | `child_process` | `execFile` | import | `—` | R | `mstar-proc.exec` |
+| `packages/hub/src/env-probe.ts:1` | nsh | `child_process` | `execFileSync` | import | `—` | R | `mstar-proc.exec` |
+| `packages/hub/src/env-probe.ts:104` | nsh | `child_process` | `execFileSync` | use | `—` | R | `mstar-proc.exec` |
+| `packages/hub/src/env-probe.ts:104` | nsh | `process` | `process.platform` | use | `—` | A | `process.platform` (`macos`) |
+| `packages/hub/src/env-probe.ts:106` | nsh | `child_process` | `execFile` | use | `—` | R | `mstar-proc.exec` |
+| `packages/hub/src/env-probe.ts:149` | nsh | `child_process` | `execFileSync` | use | `—` | R | `mstar-proc.exec` |
+| `packages/hub/src/env-probe.ts:174` | nsh | `process` | `process.platform` | use | `—` | A | `process.platform` (`macos`) |
+| `packages/hub/src/env-probe.ts:405` | nsh | `process` | `process.platform` | use | `—` | A | `process.platform` (`macos`) |
+| `packages/hub/src/env-probe.ts:406` | nsh | `process` | `process.platform` | use | `—` | A | `process.platform` (`macos`) |
+| `packages/hub/src/env-probe.ts:418` | nsh | `process` | `process.platform` | use | `—` | A | `process.platform` (`macos`) |
+| `packages/hub/src/env-probe.ts:419` | nsh | `process` | `process.platform` | use | `—` | A | `process.platform` (`macos`) |
+| `packages/hub/src/factory-carrier.ts:194` | nsh | `process` | `process.hrtime` | artifact | `—` | N | — |
+| `packages/hub/src/factory-mcp/readiness.ts:36` | nsh | `process` | `process.hrtime` | artifact | `—` | N | — |
+| `packages/hub/src/factory-mcp/readiness.ts:64` | nsh | `process` | `process.hrtime` | artifact | `—` | N | — |
+| `packages/hub/src/factory-mcp/receipts.ts:12` | nsh | `fs` | `existsSync` | import | `—` | R | `mstar-fs.exists` |
+| `packages/hub/src/factory-mcp/receipts.ts:12` | nsh | `fs` | `linkSync` | import | `—` | R | `mstar-fs.link` |
+| `packages/hub/src/factory-mcp/receipts.ts:12` | nsh | `fs` | `mkdirSync` | import | `—` | R | `mstar-fs.mkdirp` |
+| `packages/hub/src/factory-mcp/receipts.ts:12` | nsh | `fs` | `readFileSync` | import | `—` | R | `mstar-fs.readText` |
+| `packages/hub/src/factory-mcp/receipts.ts:12` | nsh | `fs` | `unlinkSync` | import | `—` | R | `mstar-fs.unlink` |
+| `packages/hub/src/factory-mcp/receipts.ts:12` | nsh | `fs` | `writeFileSync` | import | `—` | R | `mstar-fs.writeAtomic` |
+| `packages/hub/src/factory-mcp/receipts.ts:152` | nsh | `fs` | `mkdirSync` | use | `—` | R | `mstar-fs.mkdirp` |
+| `packages/hub/src/factory-mcp/receipts.ts:161` | nsh | `fs` | `unlinkSync` | use | `—` | R | `mstar-fs.unlink` |
+| `packages/hub/src/factory-mcp/receipts.ts:167` | nsh | `fs` | `writeFileSync` | use | `—` | R | `mstar-fs.writeAtomic` |
+| `packages/hub/src/factory-mcp/receipts.ts:198` | nsh | `fs` | `readFileSync` | use | `—` | R | `mstar-fs.readText` |
+| `packages/hub/src/factory-mcp/receipts.ts:213` | nsh | `fs` | `readFileSync` | use | `—` | R | `mstar-fs.readText` |
+| `packages/hub/src/factory-mcp/receipts.ts:224` | nsh | `fs` | `readFileSync` | use | `—` | R | `mstar-fs.readText` |
+| `packages/hub/src/factory-mcp/receipts.ts:367` | nsh | `fs` | `existsSync` | use | `—` | R | `mstar-fs.exists` |
+| `packages/hub/src/factory-mcp/receipts.ts:374` | nsh | `process` | `process.pid` | use | `—` | R | `mstar-proc.pid` |
+| `packages/hub/src/factory-mcp/receipts.ts:376` | nsh | `fs` | `writeFileSync` | use | `—` | R | `mstar-fs.writeAtomic` |
+| `packages/hub/src/factory-mcp/receipts.ts:383` | nsh | `fs` | `linkSync` | use | `—` | R | `mstar-fs.link` |
+| `packages/hub/src/factory-mcp/receipts.ts:392` | nsh | `fs` | `unlinkSync` | use | `—` | R | `mstar-fs.unlink` |
+| `packages/hub/src/factory-mcp/receipts.ts:418` | nsh | `process` | `process.pid` | use | `—` | R | `mstar-proc.pid` |
+| `packages/hub/src/factory-mcp/receipts.ts:420` | nsh | `fs` | `writeFileSync` | use | `—` | R | `mstar-fs.writeAtomic` |
+| `packages/hub/src/factory-mcp/receipts.ts:425` | nsh | `fs` | `linkSync` | use | `—` | R | `mstar-fs.link` |
+| `packages/hub/src/factory-mcp/receipts.ts:432` | nsh | `fs` | `unlinkSync` | use | `—` | R | `mstar-fs.unlink` |
+| `packages/hub/src/factory-mcp/receipts.ts:46` | nsh | `process` | `process.hrtime` | artifact | `—` | N | — |
+| `packages/hub/src/factory-mcp/receipts.ts:51` | nsh | `process` | `process.hrtime` | use | `—` | R | `mstar-proc.nowNs` |
+| `packages/hub/src/factory-mcp/receipts.ts:530` | nsh | `fs` | `existsSync` | use | `—` | R | `mstar-fs.exists` |
+| `packages/hub/src/factory-mcp/receipts.ts:531` | nsh | `process` | `process.pid` | use | `—` | R | `mstar-proc.pid` |
+| `packages/hub/src/factory-mcp/receipts.ts:533` | nsh | `fs` | `writeFileSync` | use | `—` | R | `mstar-fs.writeAtomic` |
+| `packages/hub/src/factory-mcp/receipts.ts:538` | nsh | `fs` | `linkSync` | use | `—` | R | `mstar-fs.link` |
+| `packages/hub/src/factory-mcp/receipts.ts:544` | nsh | `fs` | `unlinkSync` | use | `—` | R | `mstar-fs.unlink` |
+| `packages/hub/src/factory-mcp/server.ts:102` | dsh-hosted | `process` | `process.env` | use | `—` | H | — (runs in dsh Node) |
+| `packages/hub/src/factory-mcp/server.ts:120` | dsh-hosted | `process` | `process.stderr` | use | `—` | H | — (runs in dsh Node) |
+| `packages/hub/src/factory-mcp/server.ts:13` | dsh-hosted | `fs` | `realpathSync` | import | `—` | H | — (runs in dsh Node) |
+| `packages/hub/src/factory-mcp/server.ts:132` | dsh-hosted | `process` | `process.stderr` | use | `—` | H | — (runs in dsh Node) |
+| `packages/hub/src/factory-mcp/server.ts:205` | dsh-hosted | `process` | `process.stderr` | use | `—` | H | — (runs in dsh Node) |
+| `packages/hub/src/factory-mcp/server.ts:208` | dsh-hosted | `process` | `process.stderr` | use | `—` | H | — (runs in dsh Node) |
+| `packages/hub/src/factory-mcp/server.ts:237` | dsh-hosted | `process` | `process.exit` | use | `—` | H | — (runs in dsh Node) |
+| `packages/hub/src/factory-mcp/server.ts:242` | dsh-hosted | `process` | `process.argv` | use | `—` | H | — (runs in dsh Node) |
+| `packages/hub/src/factory-mcp/server.ts:246` | dsh-hosted | `fs` | `realpathSync` | use | `—` | H | — (runs in dsh Node) |
+| `packages/hub/src/factory-mcp/server.ts:256` | dsh-hosted | `process` | `process.stderr` | use | `—` | H | — (runs in dsh Node) |
+| `packages/hub/src/factory-mcp/server.ts:257` | dsh-hosted | `process` | `process.exitCode` | use | `—` | H | — (runs in dsh Node) |
+| `packages/hub/src/factory-mcp/server.ts:62` | dsh-hosted | `process` | `process.env` | artifact | `—` | N | — |
+| `packages/hub/src/factory-mcp/server.ts:71` | dsh-hosted | `process` | `process.exit` | artifact | `—` | N | — |
+| `packages/hub/src/foreman-child-lease.ts:5` | nsh | `process` | `process.ts` | artifact | `—` | N | — |
+| `packages/hub/src/foreman-resident.ts:23` | nsh | `process` | `process.ts` | artifact | `—` | N | — |
+| `packages/hub/src/serve.ts:1` | nsh | `fs` | `accessSync` | import | `—` | R | `mstar-fs.access` |
+| `packages/hub/src/serve.ts:1` | nsh | `fs` | `constants` | import | `—` | R | `mstar-fs.constants` |
+| `packages/hub/src/serve.ts:1` | nsh | `fs` | `mkdtempSync` | import | `—` | R | `mstar-fs.mkdtemp` |
+| `packages/hub/src/serve.ts:1` | nsh | `fs` | `readFileSync` | import | `—` | R | `mstar-fs.readText` |
+| `packages/hub/src/serve.ts:1` | nsh | `fs` | `realpathSync` | import | `—` | R | `mstar-fs.realpath` |
+| `packages/hub/src/serve.ts:1` | nsh | `fs` | `rmSync` | import | `—` | R | `mstar-fs.removeTree` |
+| `packages/hub/src/serve.ts:1` | nsh | `fs` | `statSync` | import | `—` | R | `mstar-fs.stat` |
+| `packages/hub/src/serve.ts:1000` | nsh | `process` | `process.` | artifact | `—` | N | — |
+| `packages/hub/src/serve.ts:187` | nsh | `process` | `process.on` | artifact | `—` | N | — |
+| `packages/hub/src/serve.ts:194` | nsh | `process` | `process.exit` | use | `—` | R | `mstar-proc.exit` |
+| `packages/hub/src/serve.ts:225` | nsh | `process` | `process.on` | use | `—` | R | `mstar-proc.onSignal` |
+| `packages/hub/src/serve.ts:226` | nsh | `process` | `process.on` | use | `—` | R | `mstar-proc.onSignal` |
+| `packages/hub/src/serve.ts:381` | nsh | `fs` | `readFileSync` | use | `—` | R | `mstar-fs.readText` |
+| `packages/hub/src/serve.ts:483` | nsh | `fs` | `accessSync` | use | `—` | R | `mstar-fs.access` |
+| `packages/hub/src/serve.ts:483` | nsh | `fs` | `constants` | use | `—` | R | `mstar-fs.constants` |
+| `packages/hub/src/serve.ts:484` | nsh | `fs` | `statSync` | use | `—` | R | `mstar-fs.stat` |
+| `packages/hub/src/serve.ts:65` | nsh | `fs` | `realpathSync` | use | `—` | R | `mstar-fs.realpath` |
+| `packages/hub/src/serve.ts:66` | nsh | `fs` | `realpathSync` | use | `—` | R | `mstar-fs.realpath` |
+| `packages/hub/src/serve.ts:660` | nsh | `sqlite` | `close` | stmt | `db` | R | `mstar-store.close` |
+| `packages/hub/src/serve.ts:664` | nsh | `sqlite` | `close` | stmt | `db` | R | `mstar-store.close` |
+| `packages/hub/src/serve.ts:69` | nsh | `fs` | `accessSync` | use | `—` | R | `mstar-fs.access` |
+| `packages/hub/src/serve.ts:69` | nsh | `fs` | `constants` | use | `—` | R | `mstar-fs.constants` |
+| `packages/hub/src/serve.ts:70` | nsh | `fs` | `statSync` | use | `—` | R | `mstar-fs.stat` |
+| `packages/hub/src/serve.ts:700` | nsh | `sqlite` | `close` | stmt | `db` | R | `mstar-store.close` |
+| `packages/hub/src/serve.ts:722` | nsh | `sqlite` | `close` | stmt | `db` | R | `mstar-store.close` |
+| `packages/hub/src/serve.ts:755` | nsh | `sqlite` | `close` | stmt | `db` | R | `mstar-store.close` |
+| `packages/hub/src/serve.ts:769` | nsh | `sqlite` | `close` | stmt | `db` | R | `mstar-store.close` |
+| `packages/hub/src/serve.ts:780` | nsh | `sqlite` | `close` | stmt | `db` | R | `mstar-store.close` |
+| `packages/hub/src/serve.ts:802` | nsh | `process` | `process.env` | artifact | `—` | N | — |
+| `packages/hub/src/serve.ts:804` | nsh | `process` | `process.exit` | artifact | `—` | N | — |
+| `packages/hub/src/serve.ts:863` | nsh | `fs` | `mkdtempSync` | use | `—` | R | `mstar-fs.mkdtemp` |
+| `packages/hub/src/serve.ts:873` | nsh | `process` | `process.execPath` | use | `—` | R | `mstar-proc.launch` + owned Node (I-000294) |
+| `packages/hub/src/serve.ts:882` | nsh | `fs` | `rmSync` | use | `—` | R | `mstar-fs.removeTree` |
+| `packages/hub/src/serve.ts:901` | nsh | `process` | `process.env` | use | `—` | A | `process.env` + `capabilities.process.env` |
+| `packages/hub/src/serve.ts:902` | nsh | `process` | `process.exit` | use | `—` | R | `mstar-proc.exit` |
+| `packages/hub/src/serve.ts:908` | nsh | `process` | `process.on` | use | `—` | R | `mstar-proc.onSignal` |
+| `packages/hub/src/serve.ts:909` | nsh | `process` | `process.on` | use | `—` | R | `mstar-proc.onSignal` |
+| `packages/hub/src/serve.ts:911` | nsh | `process` | `process.removeListener` | use | `—` | R | `mstar-proc.onSignal` |
+| `packages/hub/src/serve.ts:912` | nsh | `process` | `process.removeListener` | use | `—` | R | `mstar-proc.onSignal` |
+| `packages/hub/src/serve.ts:987` | nsh | `process` | `process.exit` | artifact | `—` | N | — |
+| `packages/hub/src/server.ts:175` | nsh | `buffer` | `Buffer.byteLength` | use | `—` | D | `Buffer` (NSH global) |
+| `packages/hub/src/server.ts:204` | nsh | `buffer` | `Buffer` | use | `—` | D | `Buffer` (NSH global) |
+| `packages/hub/src/server.ts:206` | nsh | `buffer` | `Buffer` | use | `—` | D | `Buffer` (NSH global) |
+| `packages/hub/src/server.ts:226` | nsh | `buffer` | `Buffer.concat` | use | `—` | D | `Buffer` (NSH global) |
+| `packages/hub/src/signin.ts:17` | nsh | `process` | `process.ts` | artifact | `—` | N | — |
+| `packages/hub/src/signin.ts:50` | nsh | `child_process` | `spawn` | use | `—` | R | `mstar-proc.launch` |
+| `packages/hub/src/signin.ts:51` | nsh | `process` | `process.platform` | use | `—` | A | `process.platform` (`macos`) |
+| `packages/hub/src/signin.ts:536` | nsh | `process` | `process.execPath` | use | `—` | R | `mstar-proc.launch` + owned Node (I-000294) |
+| `packages/hub/src/signin.ts:560` | nsh | `process` | `process.execPath` | use | `—` | R | `mstar-proc.launch` + owned Node (I-000294) |
+| `packages/hub/src/signin.ts:6` | nsh | `child_process` | `spawn` | import | `—` | R | `mstar-proc.launch` |
+| `packages/hub/src/state-dir.ts:1` | nsh | `fs` | `chmodSync` | import | `—` | R | `mstar-fs.chmod` |
+| `packages/hub/src/state-dir.ts:1` | nsh | `fs` | `mkdirSync` | import | `—` | R | `mstar-fs.mkdirp` |
+| `packages/hub/src/state-dir.ts:14` | nsh | `process` | `process.` | artifact | `—` | N | — |
+| `packages/hub/src/state-dir.ts:33` | nsh | `fs` | `mkdirSync` | use | `—` | R | `mstar-fs.mkdirp` |
+| `packages/hub/src/state-dir.ts:34` | nsh | `fs` | `chmodSync` | use | `—` | R | `mstar-fs.chmod` |
+| `packages/hub/src/token.ts:10` | nsh | `fs` | `unlinkSync` | use | `—` | R | `mstar-fs.unlink` |
+| `packages/hub/src/token.ts:11` | nsh | `fs` | `writeSync` | use | `—` | R | `mstar-fs.writeAt` |
+| `packages/hub/src/token.ts:12` | nsh | `fs` | `closeSync` | import | `—` | R | `mstar-fs.close` |
+| `packages/hub/src/token.ts:12` | nsh | `fs` | `fchmodSync` | import | `—` | R | `mstar-fs.chmod` |
+| `packages/hub/src/token.ts:12` | nsh | `fs` | `fsyncSync` | import | `—` | R | `mstar-fs.fsync` |
+| `packages/hub/src/token.ts:12` | nsh | `fs` | `openSync` | import | `—` | R | `mstar-fs.open` |
+| `packages/hub/src/token.ts:12` | nsh | `fs` | `readFileSync` | import | `—` | R | `mstar-fs.readText` |
+| `packages/hub/src/token.ts:12` | nsh | `fs` | `renameSync` | import | `—` | R | `mstar-fs.writeAtomic` |
+| `packages/hub/src/token.ts:12` | nsh | `fs` | `rmSync` | import | `—` | R | `mstar-fs.removeTree` |
+| `packages/hub/src/token.ts:12` | nsh | `fs` | `unlinkSync` | import | `—` | R | `mstar-fs.unlink` |
+| `packages/hub/src/token.ts:12` | nsh | `fs` | `writeSync` | import | `—` | R | `mstar-fs.writeAt` |
+| `packages/hub/src/token.ts:3` | nsh | `fs` | `closeSync` | use | `—` | R | `mstar-fs.close` |
+| `packages/hub/src/token.ts:39` | nsh | `fs` | `writeSync` | use | `—` | R | `mstar-fs.writeAt` |
+| `packages/hub/src/token.ts:4` | nsh | `fs` | `fchmodSync` | use | `—` | R | `mstar-fs.chmod` |
+| `packages/hub/src/token.ts:40` | nsh | `fs` | `fsyncSync` | use | `—` | R | `mstar-fs.fsync` |
+| `packages/hub/src/token.ts:41` | nsh | `fs` | `closeSync` | use | `—` | R | `mstar-fs.close` |
+| `packages/hub/src/token.ts:42` | nsh | `fs` | `renameSync` | use | `—` | R | `mstar-fs.writeAtomic` |
+| `packages/hub/src/token.ts:43` | nsh | `fs` | `unlinkSync` | use | `—` | R | `mstar-fs.unlink` |
+| `packages/hub/src/token.ts:44` | nsh | `process` | `process.pid` | use | `—` | R | `mstar-proc.pid` |
+| `packages/hub/src/token.ts:47` | nsh | `fs` | `rmSync` | use | `—` | R | `mstar-fs.removeTree` |
+| `packages/hub/src/token.ts:48` | nsh | `fs` | `openSync` | use | `—` | R | `mstar-fs.open` |
+| `packages/hub/src/token.ts:5` | nsh | `fs` | `fsyncSync` | use | `—` | R | `mstar-fs.fsync` |
+| `packages/hub/src/token.ts:50` | nsh | `fs` | `fchmodSync` | use | `—` | R | `mstar-fs.chmod` |
+| `packages/hub/src/token.ts:6` | nsh | `fs` | `openSync` | use | `—` | R | `mstar-fs.open` |
+| `packages/hub/src/token.ts:7` | nsh | `fs` | `readFileSync` | use | `—` | R | `mstar-fs.readText` |
+| `packages/hub/src/token.ts:79` | nsh | `fs` | `readFileSync` | use | `—` | R | `mstar-fs.readText` |
+| `packages/hub/src/token.ts:8` | nsh | `fs` | `renameSync` | use | `—` | R | `mstar-fs.writeAtomic` |
+| `packages/hub/src/token.ts:9` | nsh | `fs` | `rmSync` | use | `—` | R | `mstar-fs.removeTree` |
+| `packages/hub/src/token.ts:95` | nsh | `buffer` | `Buffer.from` | use | `—` | D | `Buffer` (NSH global) |
+| `packages/hub/src/token.ts:96` | nsh | `buffer` | `Buffer.from` | use | `—` | D | `Buffer` (NSH global) |
+| `packages/hub/src/ws.ts:101` | nsh | `ws` | `WebSocket` | use | `—` | X | deleted (no NSH server) |
+| `packages/hub/src/ws.ts:102` | nsh | `ws` | `WebSocket` | use | `—` | X | deleted (no NSH server) |
+| `packages/hub/src/ws.ts:113` | nsh | `ws` | `WebSocket` | use | `—` | X | deleted (no NSH server) |
+| `packages/hub/src/ws.ts:114` | nsh | `ws` | `WebSocket` | use | `—` | X | deleted (no NSH server) |
+| `packages/hub/src/ws.ts:132` | nsh | `ws` | `WebSocketServer` | use | `—` | X | deleted (no NSH server) |
+| `packages/hub/src/ws.ts:135` | nsh | `ws` | `WebSocket` | use | `—` | X | deleted (no NSH server) |
+| `packages/hub/src/ws.ts:147` | nsh | `ws` | `WebSocket` | use | `—` | X | deleted (no NSH server) |
+| `packages/hub/src/ws.ts:180` | nsh | `process` | `process.` | artifact | `—` | N | — |
+| `packages/hub/src/ws.ts:3` | nsh | `ws` | `WebSocket` | import | `—` | X | deleted (no NSH server) |
+| `packages/hub/src/ws.ts:3` | nsh | `ws` | `WebSocketServer` | import | `—` | X | deleted (no NSH server) |
+| `packages/hub/src/ws.ts:9` | nsh | `ws` | `WebSocket` | use | `—` | X | deleted (no NSH server) |
+| `packages/node/src/cli/factory-tools.ts:155` | nsh | `process` | `process.argv` | use | `—` | R | `mstar-proc.argv` |
+| `packages/node/src/cli/factory-tools.ts:159` | nsh | `fs` | `realpathSync` | use | `—` | R | `mstar-fs.realpath` |
+| `packages/node/src/cli/factory-tools.ts:166` | nsh | `process` | `process.exitCode` | use | `—` | R | `mstar-proc.exit` |
+| `packages/node/src/cli/factory-tools.ts:2` | nsh | `fs` | `realpathSync` | import | `—` | R | `mstar-fs.realpath` |
+| `packages/node/src/workspace/alarm-log.ts:288` | nsh | `sqlite` | `prepare` | stmt | `db.connection` | R | `mstar-store.prepare` |
+| `packages/node/src/workspace/alarm-log.ts:292` | nsh | `sqlite` | `get` | stmt | `db.connection` | R | `mstar-store.get` |
+| `packages/node/src/workspace/alarm-log.ts:314` | nsh | `sqlite` | `exec` | stmt | `db.connection` | R | `mstar-store.exec` |
+| `packages/node/src/workspace/alarm-log.ts:379` | nsh | `sqlite` | `exec` | stmt | `db.connection` | R | `mstar-store.exec` |
+| `packages/node/src/workspace/alarm-log.ts:383` | nsh | `sqlite` | `prepare` | stmt | `db.connection` | R | `mstar-store.prepare` |
+| `packages/node/src/workspace/alarm-log.ts:387` | nsh | `sqlite` | `get` | stmt | `db.connection` | R | `mstar-store.get` |
+| `packages/node/src/workspace/alarm-log.ts:403` | nsh | `sqlite` | `exec` | stmt | `db.connection` | R | `mstar-store.exec` |
+| `packages/node/src/workspace/alarm-log.ts:412` | nsh | `sqlite` | `exec` | stmt | `db.connection` | R | `mstar-store.exec` |
+| `packages/node/src/workspace/alarm-log.ts:438` | nsh | `sqlite` | `prepare` | stmt | `db.connection` | R | `mstar-store.prepare` |
+| `packages/node/src/workspace/alarm-log.ts:439` | nsh | `sqlite` | `run` | stmt | `db.connection` | R | `mstar-store.run` |
+| `packages/node/src/workspace/alarm-log.ts:452` | nsh | `sqlite` | `exec` | stmt | `db.connection` | R | `mstar-store.exec` |
+| `packages/node/src/workspace/alarm-log.ts:455` | nsh | `sqlite` | `exec` | stmt | `db.connection` | R | `mstar-store.exec` |
+| `packages/node/src/workspace/alarm-log.ts:483` | nsh | `sqlite` | `exec` | stmt | `db.connection` | R | `mstar-store.exec` |
+| `packages/node/src/workspace/alarm-log.ts:487` | nsh | `sqlite` | `exec` | stmt | `db.connection` | R | `mstar-store.exec` |
+| `packages/node/src/workspace/alarm-log.ts:492` | nsh | `sqlite` | `prepare` | stmt | `db.connection` | R | `mstar-store.prepare` |
+| `packages/node/src/workspace/alarm-log.ts:493` | nsh | `sqlite` | `get` | stmt | `db.connection` | R | `mstar-store.get` |
+| `packages/node/src/workspace/alarm-log.ts:497` | nsh | `sqlite` | `exec` | stmt | `db.connection` | R | `mstar-store.exec` |
+| `packages/node/src/workspace/alarm-log.ts:501` | nsh | `sqlite` | `exec` | stmt | `db.connection` | R | `mstar-store.exec` |
+| `packages/node/src/workspace/alarm-log.ts:505` | nsh | `sqlite` | `exec` | stmt | `db.connection` | R | `mstar-store.exec` |
+| `packages/node/src/workspace/alarm-log.ts:512` | nsh | `sqlite` | `prepare` | stmt | `db.connection` | R | `mstar-store.prepare` |
+| `packages/node/src/workspace/alarm-log.ts:517` | nsh | `sqlite` | `run` | stmt | `db.connection` | R | `mstar-store.run` |
+| `packages/node/src/workspace/alarm-log.ts:519` | nsh | `sqlite` | `exec` | stmt | `db.connection` | R | `mstar-store.exec` |
+| `packages/node/src/workspace/alarm-log.ts:528` | nsh | `sqlite` | `exec` | stmt | `db.connection` | R | `mstar-store.exec` |
+| `packages/node/src/workspace/alarm-log.ts:550` | nsh | `sqlite` | `prepare` | stmt | `db.connection` | R | `mstar-store.prepare` |
+| `packages/node/src/workspace/alarm-log.ts:551` | nsh | `sqlite` | `run` | stmt | `db.connection` | R | `mstar-store.run` |
+| `packages/node/src/workspace/alarm-log.ts:568` | nsh | `sqlite` | `prepare` | stmt | `db.connection` | R | `mstar-store.prepare` |
+| `packages/node/src/workspace/alarm-log.ts:572` | nsh | `sqlite` | `run` | stmt | `db.connection` | R | `mstar-store.run` |
+| `packages/node/src/workspace/alarm-log.ts:573` | nsh | `sqlite` | `exec` | stmt | `db.connection` | R | `mstar-store.exec` |
+| `packages/node/src/workspace/alarm-log.ts:576` | nsh | `sqlite` | `exec` | stmt | `db.connection` | R | `mstar-store.exec` |
+| `packages/node/src/workspace/alarm-log.ts:600` | nsh | `sqlite` | `prepare` | stmt | `db.connection` | R | `mstar-store.prepare` |
+| `packages/node/src/workspace/alarm-log.ts:604` | nsh | `sqlite` | `all` | stmt | `db.connection` | R | `mstar-store.all` |
+| `packages/node/src/workspace/alarm-log.ts:606` | nsh | `sqlite` | `prepare` | stmt | `db.connection` | R | `mstar-store.prepare` |
+| `packages/node/src/workspace/alarm-log.ts:611` | nsh | `sqlite` | `all` | stmt | `db.connection` | R | `mstar-store.all` |
+| `packages/node/src/workspace/alarm-log.ts:650` | nsh | `sqlite` | `exec` | stmt | `db.connection` | R | `mstar-store.exec` |
+| `packages/node/src/workspace/alarm-log.ts:653` | nsh | `sqlite` | `prepare` | stmt | `db.connection` | R | `mstar-store.prepare` |
+| `packages/node/src/workspace/alarm-log.ts:654` | nsh | `sqlite` | `get` | stmt | `db.connection` | R | `mstar-store.get` |
+| `packages/node/src/workspace/alarm-log.ts:656` | nsh | `sqlite` | `exec` | stmt | `db.connection` | R | `mstar-store.exec` |
+| `packages/node/src/workspace/alarm-log.ts:662` | nsh | `sqlite` | `exec` | stmt | `db.connection` | R | `mstar-store.exec` |
+| `packages/node/src/workspace/alarm-log.ts:668` | nsh | `sqlite` | `prepare` | stmt | `db.connection` | R | `mstar-store.prepare` |
+| `packages/node/src/workspace/alarm-log.ts:673` | nsh | `sqlite` | `run` | stmt | `db.connection` | R | `mstar-store.run` |
+| `packages/node/src/workspace/alarm-log.ts:674` | nsh | `sqlite` | `exec` | stmt | `db.connection` | R | `mstar-store.exec` |
+| `packages/node/src/workspace/alarm-log.ts:677` | nsh | `sqlite` | `exec` | stmt | `db.connection` | R | `mstar-store.exec` |
+| `packages/node/src/workspace/alarm-log.ts:99` | nsh | `sqlite` | `node:sqlite` | artifact | `—` | N | — |
+| `packages/node/src/workspace/charter.ts:1` | nsh | `child_process` | `execFile` | import | `—` | R | `mstar-proc.exec` |
+| `packages/node/src/workspace/charter.ts:14` | nsh | `child_process` | `execFile` | use | `—` | R | `mstar-proc.exec` |
+| `packages/node/src/workspace/charter.ts:2` | nsh | `fs` | `mkdir` | import | `—` | A | `fs/promises.mkdir` |
+| `packages/node/src/workspace/charter.ts:2` | nsh | `fs` | `writeFile` | import | `—` | A | `fs/promises.writeFile` |
+| `packages/node/src/workspace/charter.ts:43` | nsh | `fs` | `mkdir` | use | `—` | A | `fs/promises.mkdir` |
+| `packages/node/src/workspace/charter.ts:44` | nsh | `fs` | `writeFile` | use | `—` | A | `fs/promises.writeFile` |
+| `packages/node/src/workspace/factory-notepad.ts:1` | nsh | `fs` | `closeSync` | import | `—` | R | `mstar-fs.close` |
+| `packages/node/src/workspace/factory-notepad.ts:1` | nsh | `fs` | `constants` | import | `—` | R | `mstar-fs.constants` |
+| `packages/node/src/workspace/factory-notepad.ts:1` | nsh | `fs` | `lstatSync` | import | `—` | R | `mstar-fs.lstat` |
+| `packages/node/src/workspace/factory-notepad.ts:1` | nsh | `fs` | `openSync` | import | `—` | R | `mstar-fs.open` |
+| `packages/node/src/workspace/factory-notepad.ts:1` | nsh | `fs` | `realpathSync` | import | `—` | R | `mstar-fs.realpath` |
+| `packages/node/src/workspace/factory-notepad.ts:33` | nsh | `fs` | `closeSync` | use | `—` | R | `mstar-fs.close` |
+| `packages/node/src/workspace/factory-notepad.ts:34` | nsh | `fs` | `constants` | use | `—` | R | `mstar-fs.constants` |
+| `packages/node/src/workspace/factory-notepad.ts:34` | nsh | `fs` | `openSync` | use | `—` | R | `mstar-fs.open` |
+| `packages/node/src/workspace/factory-notepad.ts:40` | nsh | `fs` | `lstatSync` | use | `—` | R | `mstar-fs.lstat` |
+| `packages/node/src/workspace/factory-notepad.ts:48` | nsh | `fs` | `realpathSync` | use | `—` | R | `mstar-fs.realpath` |
+| `packages/node/src/workspace/factory-notepad.ts:70` | nsh | `sqlite` | `close` | stmt | `db` | R | `mstar-store.close` |
+| `packages/node/src/workspace/factory-notepad.ts:89` | nsh | `sqlite` | `close` | stmt | `db` | R | `mstar-store.close` |
+| `packages/node/src/workspace/factory-registry.ts:1` | nsh | `fs` | `realpathSync` | import | `—` | R | `mstar-fs.realpath` |
+| `packages/node/src/workspace/factory-registry.ts:1` | nsh | `fs` | `statSync` | import | `—` | R | `mstar-fs.stat` |
+| `packages/node/src/workspace/factory-registry.ts:106` | nsh | `fs` | `realpathSync` | use | `—` | R | `mstar-fs.realpath` |
+| `packages/node/src/workspace/factory-registry.ts:113` | nsh | `fs` | `statSync` | use | `—` | R | `mstar-fs.stat` |
+| `packages/node/src/workspace/factory-registry.ts:118` | nsh | `sqlite` | `DatabaseSync` | use | `—` | R | `mstar-store` (rusqlite) |
+| `packages/node/src/workspace/factory-registry.ts:120` | nsh | `sqlite` | `DatabaseSync` | use | `—` | R | `mstar-store` (rusqlite) |
+| `packages/node/src/workspace/factory-registry.ts:127` | nsh | `sqlite` | `prepare` | stmt | `db` | R | `mstar-store.prepare` |
+| `packages/node/src/workspace/factory-registry.ts:128` | nsh | `sqlite` | `get` | stmt | `db` | R | `mstar-store.get` |
+| `packages/node/src/workspace/factory-registry.ts:130` | nsh | `sqlite` | `prepare` | stmt | `db` | R | `mstar-store.prepare` |
+| `packages/node/src/workspace/factory-registry.ts:134` | nsh | `sqlite` | `close` | stmt | `db` | R | `mstar-store.close` |
+| `packages/node/src/workspace/factory-registry.ts:21` | nsh | `sqlite` | `node:sqlite` | artifact | `—` | N | — |
+| `packages/node/src/workspace/factory-registry.ts:3` | nsh | `sqlite` | `DatabaseSync` | import | `—` | R | `mstar-store` (rusqlite) |
+| `packages/node/src/workspace/factory-registry.ts:38` | nsh | `sqlite` | `prepare` | stmt | `db.connection` | R | `mstar-store.prepare` |
+| `packages/node/src/workspace/factory-registry.ts:39` | nsh | `sqlite` | `all` | stmt | `db.connection` | R | `mstar-store.all` |
+| `packages/node/src/workspace/factory-registry.ts:68` | nsh | `sqlite` | `prepare` | stmt | `db.connection` | R | `mstar-store.prepare` |
+| `packages/node/src/workspace/factory-registry.ts:69` | nsh | `sqlite` | `all` | stmt | `db.connection` | R | `mstar-store.all` |
+| `packages/node/src/workspace/factory-registry.ts:81` | nsh | `sqlite` | `prepare` | stmt | `db.connection` | R | `mstar-store.prepare` |
+| `packages/node/src/workspace/factory-registry.ts:88` | nsh | `sqlite` | `run` | stmt | `db.connection` | R | `mstar-store.run` |
+| `packages/node/src/workspace/factory-runtime-context.ts:1` | nsh | `fs` | `Stats` | import | `—` | R | `mstar-fs.stat` |
+| `packages/node/src/workspace/factory-runtime-context.ts:1` | nsh | `fs` | `existsSync` | import | `—` | R | `mstar-fs.exists` |
+| `packages/node/src/workspace/factory-runtime-context.ts:1` | nsh | `fs` | `lstatSync` | import | `—` | R | `mstar-fs.lstat` |
+| `packages/node/src/workspace/factory-runtime-context.ts:1` | nsh | `fs` | `mkdirSync` | import | `—` | R | `mstar-fs.mkdirp` |
+| `packages/node/src/workspace/factory-runtime-context.ts:1` | nsh | `fs` | `realpathSync` | import | `—` | R | `mstar-fs.realpath` |
+| `packages/node/src/workspace/factory-runtime-context.ts:102` | nsh | `process` | `process.env` | use | `—` | A | `process.env` + `capabilities.process.env` |
+| `packages/node/src/workspace/factory-runtime-context.ts:124` | nsh | `fs` | `Stats` | use | `—` | R | `mstar-fs.stat` |
+| `packages/node/src/workspace/factory-runtime-context.ts:126` | nsh | `fs` | `lstatSync` | use | `—` | R | `mstar-fs.lstat` |
+| `packages/node/src/workspace/factory-runtime-context.ts:138` | nsh | `fs` | `realpathSync` | use | `—` | R | `mstar-fs.realpath` |
+| `packages/node/src/workspace/factory-runtime-context.ts:27` | nsh | `fs` | `mkdirSync` | use | `—` | R | `mstar-fs.mkdirp` |
+| `packages/node/src/workspace/factory-runtime-context.ts:33` | nsh | `fs` | `Stats` | use | `—` | R | `mstar-fs.stat` |
+| `packages/node/src/workspace/factory-runtime-context.ts:35` | nsh | `fs` | `lstatSync` | use | `—` | R | `mstar-fs.lstat` |
+| `packages/node/src/workspace/factory-runtime-context.ts:44` | nsh | `fs` | `realpathSync` | use | `—` | R | `mstar-fs.realpath` |
+| `packages/node/src/workspace/factory-runtime-context.ts:74` | nsh | `fs` | `realpathSync` | use | `—` | R | `mstar-fs.realpath` |
+| `packages/node/src/workspace/factory-runtime-context.ts:88` | nsh | `fs` | `existsSync` | use | `—` | R | `mstar-fs.exists` |
+| `packages/node/src/workspace/factory-tools.ts:260` | nsh | `process` | `process.` | artifact | `—` | N | — |
+| `packages/node/src/workspace/factory-tools.ts:260` | nsh | `sqlite` | `node:sqlite` | artifact | `—` | N | — |
+| `packages/node/src/workspace/factory-tools.ts:273` | nsh | `process` | `process.` | artifact | `—` | N | — |
+| `packages/node/src/workspace/factory-tools.ts:290` | nsh | `process` | `process.` | artifact | `—` | N | — |
+| `packages/node/src/workspace/factory-tools.ts:577` | nsh | `process` | `process.` | artifact | `—` | N | — |
+| `packages/node/src/workspace/foreman-archive.ts:218` | nsh | `sqlite` | `prepare` | stmt | `db.connection` | R | `mstar-store.prepare` |
+| `packages/node/src/workspace/foreman-archive.ts:219` | nsh | `sqlite` | `get` | stmt | `db.connection` | R | `mstar-store.get` |
+| `packages/node/src/workspace/foreman-archive.ts:268` | nsh | `sqlite` | `exec` | stmt | `db.connection` | R | `mstar-store.exec` |
+| `packages/node/src/workspace/foreman-archive.ts:271` | nsh | `sqlite` | `prepare` | stmt | `db.connection` | R | `mstar-store.prepare` |
+| `packages/node/src/workspace/foreman-archive.ts:274` | nsh | `sqlite` | `get` | stmt | `db.connection` | R | `mstar-store.get` |
+| `packages/node/src/workspace/foreman-archive.ts:277` | nsh | `sqlite` | `prepare` | stmt | `db.connection` | R | `mstar-store.prepare` |
+| `packages/node/src/workspace/foreman-archive.ts:278` | nsh | `sqlite` | `run` | stmt | `db.connection` | R | `mstar-store.run` |
+| `packages/node/src/workspace/foreman-archive.ts:287` | nsh | `sqlite` | `exec` | stmt | `db.connection` | R | `mstar-store.exec` |
+| `packages/node/src/workspace/foreman-archive.ts:299` | nsh | `sqlite` | `exec` | stmt | `db.connection` | R | `mstar-store.exec` |
+| `packages/node/src/workspace/foreman-archive.ts:321` | nsh | `sqlite` | `exec` | stmt | `db.connection` | R | `mstar-store.exec` |
+| `packages/node/src/workspace/foreman-archive.ts:326` | nsh | `sqlite` | `prepare` | stmt | `db.connection` | R | `mstar-store.prepare` |
+| `packages/node/src/workspace/foreman-archive.ts:329` | nsh | `sqlite` | `get` | stmt | `db.connection` | R | `mstar-store.get` |
+| `packages/node/src/workspace/foreman-archive.ts:331` | nsh | `sqlite` | `prepare` | stmt | `db.connection` | R | `mstar-store.prepare` |
+| `packages/node/src/workspace/foreman-archive.ts:332` | nsh | `sqlite` | `run` | stmt | `db.connection` | R | `mstar-store.run` |
+| `packages/node/src/workspace/foreman-archive.ts:343` | nsh | `sqlite` | `exec` | stmt | `db.connection` | R | `mstar-store.exec` |
+| `packages/node/src/workspace/foreman-archive.ts:346` | nsh | `sqlite` | `exec` | stmt | `db.connection` | R | `mstar-store.exec` |
+| `packages/node/src/workspace/foreman-archive.ts:353` | nsh | `sqlite` | `prepare` | stmt | `db.connection` | R | `mstar-store.prepare` |
+| `packages/node/src/workspace/foreman-archive.ts:354` | nsh | `sqlite` | `all` | stmt | `db.connection` | R | `mstar-store.all` |
+| `packages/node/src/workspace/foreman-archive.ts:365` | nsh | `sqlite` | `prepare` | stmt | `db.connection` | R | `mstar-store.prepare` |
+| `packages/node/src/workspace/foreman-archive.ts:369` | nsh | `sqlite` | `all` | stmt | `db.connection` | R | `mstar-store.all` |
+| `packages/node/src/workspace/foreman-archive.ts:381` | nsh | `sqlite` | `exec` | stmt | `db.connection` | R | `mstar-store.exec` |
+| `packages/node/src/workspace/foreman-archive.ts:384` | nsh | `sqlite` | `prepare` | stmt | `db.connection` | R | `mstar-store.prepare` |
+| `packages/node/src/workspace/foreman-archive.ts:391` | nsh | `sqlite` | `get` | stmt | `db.connection` | R | `mstar-store.get` |
+| `packages/node/src/workspace/foreman-archive.ts:394` | nsh | `sqlite` | `exec` | stmt | `db.connection` | R | `mstar-store.exec` |
+| `packages/node/src/workspace/foreman-archive.ts:408` | nsh | `sqlite` | `prepare` | stmt | `db.connection` | R | `mstar-store.prepare` |
+| `packages/node/src/workspace/foreman-archive.ts:411` | nsh | `sqlite` | `get` | stmt | `db.connection` | R | `mstar-store.get` |
+| `packages/node/src/workspace/foreman-archive.ts:413` | nsh | `sqlite` | `prepare` | stmt | `db.connection` | R | `mstar-store.prepare` |
+| `packages/node/src/workspace/foreman-archive.ts:414` | nsh | `sqlite` | `get` | stmt | `db.connection` | R | `mstar-store.get` |
+| `packages/node/src/workspace/foreman-archive.ts:418` | nsh | `sqlite` | `prepare` | stmt | `db.connection` | R | `mstar-store.prepare` |
+| `packages/node/src/workspace/foreman-archive.ts:421` | nsh | `sqlite` | `run` | stmt | `db.connection` | R | `mstar-store.run` |
+| `packages/node/src/workspace/foreman-archive.ts:423` | nsh | `sqlite` | `prepare` | stmt | `db.connection` | R | `mstar-store.prepare` |
+| `packages/node/src/workspace/foreman-archive.ts:426` | nsh | `sqlite` | `run` | stmt | `db.connection` | R | `mstar-store.run` |
+| `packages/node/src/workspace/foreman-archive.ts:427` | nsh | `sqlite` | `exec` | stmt | `db.connection` | R | `mstar-store.exec` |
+| `packages/node/src/workspace/foreman-archive.ts:440` | nsh | `sqlite` | `exec` | stmt | `db.connection` | R | `mstar-store.exec` |
+| `packages/node/src/workspace/foreman-archive.ts:455` | nsh | `sqlite` | `exec` | stmt | `db.connection` | R | `mstar-store.exec` |
+| `packages/node/src/workspace/foreman-archive.ts:458` | nsh | `sqlite` | `prepare` | stmt | `db.connection` | R | `mstar-store.prepare` |
+| `packages/node/src/workspace/foreman-archive.ts:461` | nsh | `sqlite` | `get` | stmt | `db.connection` | R | `mstar-store.get` |
+| `packages/node/src/workspace/foreman-archive.ts:464` | nsh | `sqlite` | `prepare` | stmt | `db.connection` | R | `mstar-store.prepare` |
+| `packages/node/src/workspace/foreman-archive.ts:467` | nsh | `sqlite` | `run` | stmt | `db.connection` | R | `mstar-store.run` |
+| `packages/node/src/workspace/foreman-archive.ts:468` | nsh | `sqlite` | `exec` | stmt | `db.connection` | R | `mstar-store.exec` |
+| `packages/node/src/workspace/foreman-archive.ts:472` | nsh | `sqlite` | `exec` | stmt | `db.connection` | R | `mstar-store.exec` |
+| `packages/node/src/workspace/foreman-archive.ts:486` | nsh | `sqlite` | `prepare` | stmt | `db.connection` | R | `mstar-store.prepare` |
+| `packages/node/src/workspace/foreman-archive.ts:489` | nsh | `sqlite` | `get` | stmt | `db.connection` | R | `mstar-store.get` |
+| `packages/node/src/workspace/foreman-archive.ts:500` | nsh | `sqlite` | `prepare` | stmt | `db.connection` | R | `mstar-store.prepare` |
+| `packages/node/src/workspace/foreman-archive.ts:503` | nsh | `sqlite` | `all` | stmt | `db.connection` | R | `mstar-store.all` |
+| `packages/node/src/workspace/foreman-archive.ts:543` | nsh | `sqlite` | `exec` | stmt | `db.connection` | R | `mstar-store.exec` |
+| `packages/node/src/workspace/foreman-archive.ts:546` | nsh | `sqlite` | `prepare` | stmt | `db.connection` | R | `mstar-store.prepare` |
+| `packages/node/src/workspace/foreman-archive.ts:552` | nsh | `sqlite` | `get` | stmt | `db.connection` | R | `mstar-store.get` |
+| `packages/node/src/workspace/foreman-archive.ts:555` | nsh | `sqlite` | `exec` | stmt | `db.connection` | R | `mstar-store.exec` |
+| `packages/node/src/workspace/foreman-archive.ts:560` | nsh | `sqlite` | `prepare` | stmt | `db.connection` | R | `mstar-store.prepare` |
+| `packages/node/src/workspace/foreman-archive.ts:563` | nsh | `sqlite` | `get` | stmt | `db.connection` | R | `mstar-store.get` |
+| `packages/node/src/workspace/foreman-archive.ts:566` | nsh | `sqlite` | `prepare` | stmt | `db.connection` | R | `mstar-store.prepare` |
+| `packages/node/src/workspace/foreman-archive.ts:569` | nsh | `sqlite` | `get` | stmt | `db.connection` | R | `mstar-store.get` |
+| `packages/node/src/workspace/foreman-archive.ts:572` | nsh | `sqlite` | `prepare` | stmt | `db.connection` | R | `mstar-store.prepare` |
+| `packages/node/src/workspace/foreman-archive.ts:575` | nsh | `sqlite` | `run` | stmt | `db.connection` | R | `mstar-store.run` |
+| `packages/node/src/workspace/foreman-archive.ts:584` | nsh | `sqlite` | `prepare` | stmt | `db.connection` | R | `mstar-store.prepare` |
+| `packages/node/src/workspace/foreman-archive.ts:587` | nsh | `sqlite` | `run` | stmt | `db.connection` | R | `mstar-store.run` |
+| `packages/node/src/workspace/foreman-archive.ts:588` | nsh | `sqlite` | `exec` | stmt | `db.connection` | R | `mstar-store.exec` |
+| `packages/node/src/workspace/foreman-archive.ts:602` | nsh | `sqlite` | `exec` | stmt | `db.connection` | R | `mstar-store.exec` |
+| `packages/node/src/workspace/foreman-archive.ts:612` | nsh | `sqlite` | `prepare` | stmt | `db.connection` | R | `mstar-store.prepare` |
+| `packages/node/src/workspace/foreman-archive.ts:618` | nsh | `sqlite` | `get` | stmt | `db.connection` | R | `mstar-store.get` |
+| `packages/node/src/workspace/foreman-archive.ts:628` | nsh | `sqlite` | `prepare` | stmt | `db.connection` | R | `mstar-store.prepare` |
+| `packages/node/src/workspace/foreman-archive.ts:631` | nsh | `sqlite` | `get` | stmt | `db.connection` | R | `mstar-store.get` |
+| `packages/node/src/workspace/foreman-archive.ts:640` | nsh | `sqlite` | `exec` | stmt | `db.connection` | R | `mstar-store.exec` |
+| `packages/node/src/workspace/foreman-archive.ts:643` | nsh | `sqlite` | `prepare` | stmt | `db.connection` | R | `mstar-store.prepare` |
+| `packages/node/src/workspace/foreman-archive.ts:646` | nsh | `sqlite` | `get` | stmt | `db.connection` | R | `mstar-store.get` |
+| `packages/node/src/workspace/foreman-archive.ts:648` | nsh | `sqlite` | `prepare` | stmt | `db.connection` | R | `mstar-store.prepare` |
+| `packages/node/src/workspace/foreman-archive.ts:649` | nsh | `sqlite` | `get` | stmt | `db.connection` | R | `mstar-store.get` |
+| `packages/node/src/workspace/foreman-archive.ts:653` | nsh | `sqlite` | `prepare` | stmt | `db.connection` | R | `mstar-store.prepare` |
+| `packages/node/src/workspace/foreman-archive.ts:656` | nsh | `sqlite` | `run` | stmt | `db.connection` | R | `mstar-store.run` |
+| `packages/node/src/workspace/foreman-archive.ts:658` | nsh | `sqlite` | `prepare` | stmt | `db.connection` | R | `mstar-store.prepare` |
+| `packages/node/src/workspace/foreman-archive.ts:661` | nsh | `sqlite` | `run` | stmt | `db.connection` | R | `mstar-store.run` |
+| `packages/node/src/workspace/foreman-archive.ts:662` | nsh | `sqlite` | `exec` | stmt | `db.connection` | R | `mstar-store.exec` |
+| `packages/node/src/workspace/foreman-archive.ts:67` | nsh | `sqlite` | `node:sqlite` | artifact | `—` | N | — |
+| `packages/node/src/workspace/foreman-archive.ts:672` | nsh | `sqlite` | `exec` | stmt | `db.connection` | R | `mstar-store.exec` |
+| `packages/node/src/workspace/foreman-archive.ts:683` | nsh | `sqlite` | `prepare` | stmt | `db.connection` | R | `mstar-store.prepare` |
+| `packages/node/src/workspace/foreman-archive.ts:686` | nsh | `sqlite` | `run` | stmt | `db.connection` | R | `mstar-store.run` |
+| `packages/node/src/workspace/foreman-archive.ts:692` | nsh | `sqlite` | `prepare` | stmt | `db.connection` | R | `mstar-store.prepare` |
+| `packages/node/src/workspace/foreman-archive.ts:693` | nsh | `sqlite` | `all` | stmt | `db.connection` | R | `mstar-store.all` |
+| `packages/node/src/workspace/foreman-archive.ts:703` | nsh | `sqlite` | `prepare` | stmt | `db.connection` | R | `mstar-store.prepare` |
+| `packages/node/src/workspace/foreman-archive.ts:722` | nsh | `sqlite` | `all` | stmt | `db.connection` | R | `mstar-store.all` |
+| `packages/node/src/workspace/foreman-archive.ts:748` | nsh | `sqlite` | `prepare` | stmt | `db.connection` | R | `mstar-store.prepare` |
+| `packages/node/src/workspace/foreman-archive.ts:754` | nsh | `sqlite` | `run` | stmt | `db.connection` | R | `mstar-store.run` |
+| `packages/node/src/workspace/foreman-archive.ts:772` | nsh | `sqlite` | `prepare` | stmt | `db.connection` | R | `mstar-store.prepare` |
+| `packages/node/src/workspace/foreman-archive.ts:776` | nsh | `sqlite` | `iterate` | stmt | `statement` | R | `mstar-store.iterate` |
+| `packages/node/src/workspace/foreman-archive.ts:786` | nsh | `buffer` | `Buffer.byteLength` | use | `—` | D | `Buffer` (NSH global) |
+| `packages/node/src/workspace/install.ts:1` | nsh | `child_process` | `execFile` | import | `—` | R | `mstar-proc.exec` |
+| `packages/node/src/workspace/install.ts:32` | nsh | `process` | `process.env` | use | `—` | A | `process.env` + `capabilities.process.env` |
+| `packages/node/src/workspace/install.ts:74` | nsh | `child_process` | `execFile` | use | `—` | R | `mstar-proc.exec` |
+| `packages/node/src/workspace/intent-log.ts:102` | nsh | `sqlite` | `DatabaseSync` | use | `—` | R | `mstar-store` (rusqlite) |
+| `packages/node/src/workspace/intent-log.ts:105` | nsh | `sqlite` | `exec` | stmt | `connection` | R | `mstar-store.exec` |
+| `packages/node/src/workspace/intent-log.ts:111` | nsh | `sqlite` | `exec` | stmt | `connection` | R | `mstar-store.exec` |
+| `packages/node/src/workspace/intent-log.ts:119` | nsh | `sqlite` | `prepare` | stmt | `connection` | R | `mstar-store.prepare` |
+| `packages/node/src/workspace/intent-log.ts:123` | nsh | `sqlite` | `run` | stmt | `connection` | R | `mstar-store.run` |
+| `packages/node/src/workspace/intent-log.ts:125` | nsh | `sqlite` | `exec` | stmt | `connection` | R | `mstar-store.exec` |
+| `packages/node/src/workspace/intent-log.ts:127` | nsh | `sqlite` | `exec` | stmt | `connection` | R | `mstar-store.exec` |
+| `packages/node/src/workspace/intent-log.ts:147` | nsh | `fs` | `mkdirSync` | use | `—` | R | `mstar-fs.mkdirp` |
+| `packages/node/src/workspace/intent-log.ts:149` | nsh | `sqlite` | `DatabaseSync` | use | `—` | R | `mstar-store` (rusqlite) |
+| `packages/node/src/workspace/intent-log.ts:151` | nsh | `sqlite` | `exec` | stmt | `connection` | R | `mstar-store.exec` |
+| `packages/node/src/workspace/intent-log.ts:152` | nsh | `sqlite` | `exec` | stmt | `connection` | R | `mstar-store.exec` |
+| `packages/node/src/workspace/intent-log.ts:153` | nsh | `sqlite` | `exec` | stmt | `connection` | R | `mstar-store.exec` |
+| `packages/node/src/workspace/intent-log.ts:157` | nsh | `sqlite` | `close` | stmt | `connection` | R | `mstar-store.close` |
+| `packages/node/src/workspace/intent-log.ts:160` | nsh | `sqlite` | `close` | stmt | `connection` | R | `mstar-store.close` |
+| `packages/node/src/workspace/intent-log.ts:177` | nsh | `sqlite` | `prepare` | stmt | `db.connection` | R | `mstar-store.prepare` |
+| `packages/node/src/workspace/intent-log.ts:178` | nsh | `sqlite` | `get` | stmt | `db.connection` | R | `mstar-store.get` |
+| `packages/node/src/workspace/intent-log.ts:183` | nsh | `sqlite` | `prepare` | stmt | `db.connection` | R | `mstar-store.prepare` |
+| `packages/node/src/workspace/intent-log.ts:184` | nsh | `sqlite` | `get` | stmt | `db.connection` | R | `mstar-store.get` |
+| `packages/node/src/workspace/intent-log.ts:2` | nsh | `fs` | `mkdirSync` | import | `—` | R | `mstar-fs.mkdirp` |
+| `packages/node/src/workspace/intent-log.ts:210` | nsh | `sqlite` | `prepare` | stmt | `db.connection` | R | `mstar-store.prepare` |
+| `packages/node/src/workspace/intent-log.ts:213` | nsh | `sqlite` | `get` | stmt | `db.connection` | R | `mstar-store.get` |
+| `packages/node/src/workspace/intent-log.ts:229` | nsh | `sqlite` | `exec` | stmt | `db.connection` | R | `mstar-store.exec` |
+| `packages/node/src/workspace/intent-log.ts:233` | nsh | `sqlite` | `exec` | stmt | `db.connection` | R | `mstar-store.exec` |
+| `packages/node/src/workspace/intent-log.ts:266` | nsh | `sqlite` | `exec` | stmt | `db.connection` | R | `mstar-store.exec` |
+| `packages/node/src/workspace/intent-log.ts:270` | nsh | `sqlite` | `exec` | stmt | `db.connection` | R | `mstar-store.exec` |
+| `packages/node/src/workspace/intent-log.ts:278` | nsh | `sqlite` | `exec` | stmt | `db.connection` | R | `mstar-store.exec` |
+| `packages/node/src/workspace/intent-log.ts:30` | nsh | `sqlite` | `DatabaseSync` | use | `—` | R | `mstar-store` (rusqlite) |
+| `packages/node/src/workspace/intent-log.ts:303` | nsh | `sqlite` | `prepare` | stmt | `db.connection` | R | `mstar-store.prepare` |
+| `packages/node/src/workspace/intent-log.ts:307` | nsh | `sqlite` | `run` | stmt | `db.connection` | R | `mstar-store.run` |
+| `packages/node/src/workspace/intent-log.ts:318` | nsh | `sqlite` | `exec` | stmt | `db.connection` | R | `mstar-store.exec` |
+| `packages/node/src/workspace/intent-log.ts:321` | nsh | `sqlite` | `exec` | stmt | `db.connection` | R | `mstar-store.exec` |
+| `packages/node/src/workspace/intent-log.ts:34` | nsh | `sqlite` | `node:sqlite` | artifact | `—` | N | — |
+| `packages/node/src/workspace/intent-log.ts:342` | nsh | `sqlite` | `prepare` | stmt | `db.connection` | R | `mstar-store.prepare` |
+| `packages/node/src/workspace/intent-log.ts:347` | nsh | `sqlite` | `all` | stmt | `db.connection` | R | `mstar-store.all` |
+| `packages/node/src/workspace/intent-log.ts:361` | nsh | `sqlite` | `prepare` | stmt | `db.connection` | R | `mstar-store.prepare` |
+| `packages/node/src/workspace/intent-log.ts:365` | nsh | `sqlite` | `run` | stmt | `db.connection` | R | `mstar-store.run` |
+| `packages/node/src/workspace/intent-log.ts:379` | nsh | `sqlite` | `exec` | stmt | `db.connection` | R | `mstar-store.exec` |
+| `packages/node/src/workspace/intent-log.ts:383` | nsh | `sqlite` | `exec` | stmt | `db.connection` | R | `mstar-store.exec` |
+| `packages/node/src/workspace/intent-log.ts:390` | nsh | `sqlite` | `exec` | stmt | `db.connection` | R | `mstar-store.exec` |
+| `packages/node/src/workspace/intent-log.ts:394` | nsh | `sqlite` | `exec` | stmt | `db.connection` | R | `mstar-store.exec` |
+| `packages/node/src/workspace/intent-log.ts:4` | nsh | `sqlite` | `DatabaseSync` | import | `—` | R | `mstar-store` (rusqlite) |
+| `packages/node/src/workspace/intent-log.ts:403` | nsh | `sqlite` | `prepare` | stmt | `db.connection` | R | `mstar-store.prepare` |
+| `packages/node/src/workspace/intent-log.ts:408` | nsh | `sqlite` | `run` | stmt | `db.connection` | R | `mstar-store.run` |
+| `packages/node/src/workspace/intent-log.ts:410` | nsh | `sqlite` | `exec` | stmt | `db.connection` | R | `mstar-store.exec` |
+| `packages/node/src/workspace/intent-log.ts:413` | nsh | `sqlite` | `exec` | stmt | `db.connection` | R | `mstar-store.exec` |
+| `packages/node/src/workspace/intent-log.ts:416` | nsh | `sqlite` | `exec` | stmt | `db.connection` | R | `mstar-store.exec` |
+| `packages/node/src/workspace/intent-log.ts:86` | nsh | `sqlite` | `DatabaseSync` | use | `—` | R | `mstar-store` (rusqlite) |
+| `packages/node/src/workspace/intent-log.ts:87` | nsh | `sqlite` | `prepare` | stmt | `connection` | R | `mstar-store.prepare` |
+| `packages/node/src/workspace/land.ts:227` | nsh | `process` | `process.pid` | use | `—` | R | `mstar-proc.pid` |
+| `packages/node/src/workspace/land.ts:245` | nsh | `process` | `process.pid` | use | `—` | R | `mstar-proc.pid` |
+| `packages/node/src/workspace/lease.ts:13` | nsh | `sqlite` | `DatabaseSync` | use | `—` | R | `mstar-store` (rusqlite) |
+| `packages/node/src/workspace/lease.ts:139` | nsh | `fs` | `mkdirSync` | use | `—` | R | `mstar-fs.mkdirp` |
+| `packages/node/src/workspace/lease.ts:141` | nsh | `sqlite` | `DatabaseSync` | use | `—` | R | `mstar-store` (rusqlite) |
+| `packages/node/src/workspace/lease.ts:142` | nsh | `sqlite` | `exec` | stmt | `connection` | R | `mstar-store.exec` |
+| `packages/node/src/workspace/lease.ts:143` | nsh | `sqlite` | `exec` | stmt | `connection` | R | `mstar-store.exec` |
+| `packages/node/src/workspace/lease.ts:144` | nsh | `sqlite` | `exec` | stmt | `connection` | R | `mstar-store.exec` |
+| `packages/node/src/workspace/lease.ts:145` | nsh | `sqlite` | `close` | stmt | `connection` | R | `mstar-store.close` |
+| `packages/node/src/workspace/lease.ts:146` | nsh | `sqlite` | `exec` | stmt | `connection` | R | `mstar-store.exec` |
+| `packages/node/src/workspace/lease.ts:152` | nsh | `sqlite` | `close` | stmt | `connection` | R | `mstar-store.close` |
+| `packages/node/src/workspace/lease.ts:155` | nsh | `sqlite` | `exec` | stmt | `connection` | R | `mstar-store.exec` |
+| `packages/node/src/workspace/lease.ts:160` | nsh | `sqlite` | `close` | stmt | `connection` | R | `mstar-store.close` |
+| `packages/node/src/workspace/lease.ts:2` | nsh | `fs` | `mkdirSync` | import | `—` | R | `mstar-fs.mkdirp` |
+| `packages/node/src/workspace/lease.ts:208` | nsh | `sqlite` | `exec` | stmt | `db.connection` | R | `mstar-store.exec` |
+| `packages/node/src/workspace/lease.ts:229` | nsh | `sqlite` | `prepare` | stmt | `db.connection` | R | `mstar-store.prepare` |
+| `packages/node/src/workspace/lease.ts:230` | nsh | `sqlite` | `get` | stmt | `db.connection` | R | `mstar-store.get` |
+| `packages/node/src/workspace/lease.ts:232` | nsh | `sqlite` | `prepare` | stmt | `db.connection` | R | `mstar-store.prepare` |
+| `packages/node/src/workspace/lease.ts:237` | nsh | `sqlite` | `get` | stmt | `db.connection` | R | `mstar-store.get` |
+| `packages/node/src/workspace/lease.ts:242` | nsh | `sqlite` | `exec` | stmt | `db.connection` | R | `mstar-store.exec` |
+| `packages/node/src/workspace/lease.ts:246` | nsh | `sqlite` | `exec` | stmt | `db.connection` | R | `mstar-store.exec` |
+| `packages/node/src/workspace/lease.ts:251` | nsh | `sqlite` | `prepare` | stmt | `db.connection` | R | `mstar-store.prepare` |
+| `packages/node/src/workspace/lease.ts:252` | nsh | `sqlite` | `get` | stmt | `db.connection` | R | `mstar-store.get` |
+| `packages/node/src/workspace/lease.ts:258` | nsh | `sqlite` | `exec` | stmt | `db.connection` | R | `mstar-store.exec` |
+| `packages/node/src/workspace/lease.ts:266` | nsh | `sqlite` | `prepare` | stmt | `db.connection` | R | `mstar-store.prepare` |
+| `packages/node/src/workspace/lease.ts:267` | nsh | `sqlite` | `run` | stmt | `db.connection` | R | `mstar-store.run` |
+| `packages/node/src/workspace/lease.ts:279` | nsh | `sqlite` | `exec` | stmt | `db.connection` | R | `mstar-store.exec` |
+| `packages/node/src/workspace/lease.ts:285` | nsh | `sqlite` | `prepare` | stmt | `db.connection` | R | `mstar-store.prepare` |
+| `packages/node/src/workspace/lease.ts:305` | nsh | `sqlite` | `exec` | stmt | `db.connection` | R | `mstar-store.exec` |
+| `packages/node/src/workspace/lease.ts:317` | nsh | `sqlite` | `prepare` | stmt | `db.connection` | R | `mstar-store.prepare` |
+| `packages/node/src/workspace/lease.ts:318` | nsh | `sqlite` | `run` | stmt | `db.connection` | R | `mstar-store.run` |
+| `packages/node/src/workspace/lease.ts:348` | nsh | `sqlite` | `exec` | stmt | `db.connection` | R | `mstar-store.exec` |
+| `packages/node/src/workspace/lease.ts:357` | nsh | `sqlite` | `prepare` | stmt | `db.connection` | R | `mstar-store.prepare` |
+| `packages/node/src/workspace/lease.ts:358` | nsh | `sqlite` | `get` | stmt | `db.connection` | R | `mstar-store.get` |
+| `packages/node/src/workspace/lease.ts:368` | nsh | `sqlite` | `exec` | stmt | `db.connection` | R | `mstar-store.exec` |
+| `packages/node/src/workspace/lease.ts:372` | nsh | `sqlite` | `exec` | stmt | `db.connection` | R | `mstar-store.exec` |
+| `packages/node/src/workspace/lease.ts:380` | nsh | `sqlite` | `exec` | stmt | `db.connection` | R | `mstar-store.exec` |
+| `packages/node/src/workspace/lease.ts:387` | nsh | `sqlite` | `prepare` | stmt | `db.connection` | R | `mstar-store.prepare` |
+| `packages/node/src/workspace/lease.ts:388` | nsh | `sqlite` | `get` | stmt | `db.connection` | R | `mstar-store.get` |
+| `packages/node/src/workspace/lease.ts:394` | nsh | `sqlite` | `prepare` | stmt | `db.connection` | R | `mstar-store.prepare` |
+| `packages/node/src/workspace/lease.ts:395` | nsh | `sqlite` | `all` | stmt | `db.connection` | R | `mstar-store.all` |
+| `packages/node/src/workspace/lease.ts:4` | nsh | `sqlite` | `DatabaseSync` | import | `—` | R | `mstar-store` (rusqlite) |
+| `packages/node/src/workspace/lease.ts:52` | nsh | `sqlite` | `node:sqlite` | artifact | `—` | N | — |
+| `packages/node/src/workspace/mount.ts:104` | nsh | `sqlite` | `prepare` | stmt | `db.connection` | R | `mstar-store.prepare` |
+| `packages/node/src/workspace/mount.ts:105` | nsh | `sqlite` | `get` | stmt | `db.connection` | R | `mstar-store.get` |
+| `packages/node/src/workspace/mount.ts:112` | nsh | `sqlite` | `prepare` | stmt | `db.connection` | R | `mstar-store.prepare` |
+| `packages/node/src/workspace/mount.ts:113` | nsh | `sqlite` | `get` | stmt | `db.connection` | R | `mstar-store.get` |
+| `packages/node/src/workspace/mount.ts:146` | nsh | `sqlite` | `prepare` | stmt | `db.connection` | R | `mstar-store.prepare` |
+| `packages/node/src/workspace/mount.ts:147` | nsh | `sqlite` | `run` | stmt | `db.connection` | R | `mstar-store.run` |
+| `packages/node/src/workspace/mount.ts:174` | nsh | `sqlite` | `prepare` | stmt | `db.connection` | R | `mstar-store.prepare` |
+| `packages/node/src/workspace/mount.ts:178` | nsh | `sqlite` | `run` | stmt | `db.connection` | R | `mstar-store.run` |
+| `packages/node/src/workspace/mount.ts:194` | nsh | `sqlite` | `prepare` | stmt | `db.connection` | R | `mstar-store.prepare` |
+| `packages/node/src/workspace/mount.ts:197` | nsh | `sqlite` | `run` | stmt | `db.connection` | R | `mstar-store.run` |
+| `packages/node/src/workspace/mount.ts:205` | nsh | `sqlite` | `prepare` | stmt | `db.connection` | R | `mstar-store.prepare` |
+| `packages/node/src/workspace/mount.ts:206` | nsh | `sqlite` | `run` | stmt | `db.connection` | R | `mstar-store.run` |
+| `packages/node/src/workspace/mount.ts:225` | nsh | `sqlite` | `prepare` | stmt | `db.connection` | R | `mstar-store.prepare` |
+| `packages/node/src/workspace/mount.ts:228` | nsh | `sqlite` | `all` | stmt | `db.connection` | R | `mstar-store.all` |
+| `packages/node/src/workspace/mount.ts:237` | nsh | `sqlite` | `prepare` | stmt | `db.connection` | R | `mstar-store.prepare` |
+| `packages/node/src/workspace/mount.ts:238` | nsh | `sqlite` | `run` | stmt | `db.connection` | R | `mstar-store.run` |
+| `packages/node/src/workspace/mount.ts:240` | nsh | `sqlite` | `prepare` | stmt | `db.connection` | R | `mstar-store.prepare` |
+| `packages/node/src/workspace/mount.ts:241` | nsh | `sqlite` | `run` | stmt | `db.connection` | R | `mstar-store.run` |
+| `packages/node/src/workspace/mount.ts:249` | nsh | `sqlite` | `prepare` | stmt | `db.connection` | R | `mstar-store.prepare` |
+| `packages/node/src/workspace/mount.ts:250` | nsh | `sqlite` | `all` | stmt | `db.connection` | R | `mstar-store.all` |
+| `packages/node/src/workspace/mount.ts:54` | nsh | `sqlite` | `exec` | stmt | `db.connection` | R | `mstar-store.exec` |
+| `packages/node/src/workspace/mount.ts:63` | nsh | `sqlite` | `exec` | stmt | `db.connection` | R | `mstar-store.exec` |
+| `packages/node/src/workspace/mount.ts:66` | nsh | `sqlite` | `exec` | stmt | `db.connection` | R | `mstar-store.exec` |
+| `packages/node/src/workspace/mount.ts:76` | nsh | `sqlite` | `prepare` | stmt | `db.connection` | R | `mstar-store.prepare` |
+| `packages/node/src/workspace/mount.ts:77` | nsh | `sqlite` | `get` | stmt | `db.connection` | R | `mstar-store.get` |
+| `packages/node/src/workspace/mount.ts:83` | nsh | `sqlite` | `prepare` | stmt | `db.connection` | R | `mstar-store.prepare` |
+| `packages/node/src/workspace/mount.ts:84` | nsh | `sqlite` | `run` | stmt | `db.connection` | R | `mstar-store.run` |
+| `packages/node/src/workspace/mount.ts:94` | nsh | `sqlite` | `prepare` | stmt | `db.connection` | R | `mstar-store.prepare` |
+| `packages/node/src/workspace/mount.ts:97` | nsh | `sqlite` | `get` | stmt | `db.connection` | R | `mstar-store.get` |
+| `packages/node/src/workspace/worktree.ts:1` | nsh | `child_process` | `execFile` | import | `—` | R | `mstar-proc.exec` |
+| `packages/node/src/workspace/worktree.ts:110` | nsh | `fs` | `realpathSync` | use | `—` | R | `mstar-fs.realpath` |
+| `packages/node/src/workspace/worktree.ts:16` | nsh | `child_process` | `execFile` | use | `—` | R | `mstar-proc.exec` |
+| `packages/node/src/workspace/worktree.ts:176` | nsh | `fs` | `readdir` | use | `—` | A | `fs/promises.readdir` |
+| `packages/node/src/workspace/worktree.ts:191` | nsh | `fs` | `readFile` | use | `—` | A | `fs/promises.readFile` |
+| `packages/node/src/workspace/worktree.ts:2` | nsh | `fs` | `lstatSync` | import | `—` | R | `mstar-fs.lstat` |
+| `packages/node/src/workspace/worktree.ts:2` | nsh | `fs` | `realpathSync` | import | `—` | R | `mstar-fs.realpath` |
+| `packages/node/src/workspace/worktree.ts:2` | nsh | `fs` | `statSync` | import | `—` | R | `mstar-fs.stat` |
+| `packages/node/src/workspace/worktree.ts:216` | nsh | `fs` | `lstatSync` | use | `—` | R | `mstar-fs.lstat` |
+| `packages/node/src/workspace/worktree.ts:235` | nsh | `fs` | `statSync` | use | `—` | R | `mstar-fs.stat` |
+| `packages/node/src/workspace/worktree.ts:3` | nsh | `fs` | `readFile` | import | `—` | A | `fs/promises.readFile` |
+| `packages/node/src/workspace/worktree.ts:3` | nsh | `fs` | `readdir` | import | `—` | A | `fs/promises.readdir` |
+| `packages/node/src/workspace/worktree.ts:3` | nsh | `fs` | `rm` | import | `—` | R | `mstar-fs.removeTree` |
+| `packages/node/src/workspace/worktree.ts:498` | nsh | `fs` | `rm` | use | `—` | R | `mstar-fs.removeTree` |
+| `packages/node/src/workspace/worktree.ts:528` | nsh | `fs` | `rm` | use | `—` | R | `mstar-fs.removeTree` |
 <!-- END CLASSIFIED ROWS -->
