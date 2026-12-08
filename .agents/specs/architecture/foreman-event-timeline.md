@@ -16,7 +16,9 @@ Two ADRs stay `proposed`; this page describes the named subset of them that is i
 - `ForemanPort` is a port declaration with no production adapter; the headless episode service is the production Foreman path.
 - The factory owns Archive, Identity and factory-registry state in the Hub's lease database, runs at most one dsh child at a time through one child lease, and serves one read-only timeline route.
 - A bounded resident `sdk` episode carries human turns: `foreman-resident.ts` holds the baseline, the admitted history, the bounds and restart accounting; `foreman-episode.ts` exposes the `turn` and `conversationState` entries beside the headless `wake`.
-- The desktop console renders Hub status, sign-in state and the selected factory's Foreman timeline.
+- The desktop console is the NSH readiness hull (I-000293): it renders host readiness, the real
+  shortcut state and the unmigrated runtime slices. It renders no Hub status, sign-in state or
+  Foreman timeline; those return with the runtime migration tracked by I-000294–I-000301.
 
 ### Factory registry
 
@@ -150,6 +152,12 @@ A refusal appends the `refused` transition and the outcome row `episode refused 
 **Headless profile and snapshots.** `packages/hub/src/dsh/profiles/foreman-headless.yml` disables the `session-title-llm` row, and the headless contract in `packages/hub/src/dsh/contract.ts` requires that row to exist and be disabled. The request-count evidence is the Phase 0 `COUNT headless-1 1` and `COUNT headless-2 1` lines of `layout-result.txt`. Because the profile dump changes, the snapshot generation in `packages/hub/src/dsh/snapshots/` is regenerated and published by the Phase 0 procedure's `--publish` mode, the only writer of the current generation; the JSON files are never edited by hand.
 
 ### Timeline presentation contract
+
+> **Superseded desktop implementation (I-000293).** The DOM console, `apps/desktop/src/status.ts`,
+> `apps/desktop/src/timeline.ts` and the Tauri `read_foreman_timeline` IPC were removed with the
+> native-shell cutover. The Hub route, projection and record contract below remain current; the
+> desktop view, its copy/accessibility contract and its IPC return with the runtime migration
+> tracked by I-000294–I-000301 (sign-in: I-000301; in-process bus: I-000297).
 
 The status window contains one section headed `Foreman timeline — {factory_display_name}` for the selected factory. It renders records in ascending Archive `sequence` order, the order the factory admitted them. There is no cross-factory aggregation, pagination, composer, retry control, tool output renderer or second window.
 
@@ -285,19 +293,23 @@ A row whose `occurred_at` is not an ISO 8601 timestamp with an explicit offset i
 | Reply redaction | `packages/hub/src/dsh/redact.ts` |
 | Hub routes, including `GET /foreman/timeline` | `packages/hub/src/server.ts` |
 | Timeline projection | `packages/hub/src/foreman-timeline.ts` |
-| Loopback HTTP and WebSocket client | `apps/desktop/src-tauri/src/hub.rs` |
-| IPC commands and answer judging | `apps/desktop/src-tauri/src/commands.rs` |
-| RFC 3339 validation of `occurred_at` on the shell side | `chrono` (`apps/desktop/src-tauri/Cargo.toml`, `default-features = false`), used in `apps/desktop/src-tauri/src/commands.rs` |
-| Timeline view state and row model | `apps/desktop/src/timeline.ts` |
-| Console refresh flow | `apps/desktop/src/status.ts` |
-| Console document and DOM wiring | `apps/desktop/index.html`, `apps/desktop/src/main.ts` |
+| Loopback HTTP and WebSocket client | removed by I-000293; in-process replacement stays with I-000297 |
+| IPC commands and answer judging | removed by I-000293; sign-in re-homing stays with I-000301 |
+| RFC 3339 validation of `occurred_at` on the shell side | removed by I-000293 |
+| Timeline view state and row model | removed by I-000293; returns with I-000294–I-000301 |
+| Console refresh flow | removed by I-000293 |
+| Console document and DOM wiring | `apps/desktop/App.tsx`, `apps/desktop/src/components/ReadinessHull.tsx` (readiness hull; no timeline rendering) |
 
 ## Change obligations
+
+The desktop timeline view, DOM console and Tauri IPC obligations below were removed by I-000293;
+the Hub route, projection and record contract obligations remain current.
 
 - A change to the Archive `text` rules, the controlled outcome copies or the event copy updates the projection's refusal rules and the presentation contract's row copy in the same change.
 - A new Archive `kind`, record field or timestamp format updates `foreman-timeline.ts`, the Rust snapshot types and `timeline.ts` together; a field reaches the webview only by being named in all three.
 - A change to `authorize`, to the console refresh sequence or to `TokenCell` custody re-checks the timeline route gate and the `read_foreman_timeline` command.
 - A change to the `replayProjection` cutoff, or to where the `opened` transition and the `event` row are written, updates `foreman-archive.test.ts`, `foreman-episode.test.ts` and the Working Set serialization together.
+- A change to the removed desktop timeline view or IPC waits for I-000294–I-000301; this page does not describe a current desktop timeline implementation.
 - A change to the `factories` table shape, `putFactory`'s write-before-publish order or the startup hydration in `createStore` updates `factory-registry.test.ts`, the restart case in `serve.test.ts` and the first-factory sentence in the timeline read contract together.
 - A change to a view state, its entry condition or its copy updates the presentation contract and the fixture tests that assert it.
 - A factory picker or a timeline change notification is a design change: it reopens this read contract before any code lands.

@@ -3,6 +3,8 @@
   "id": "com.mstar-factory.desktop",
   "version": "0.0.0",
   "build": 1,
+  "theme": "theme.json",
+  "appearance": "system",
   "macos": {
     "activationPolicy": "accessory",
     "infoPlist": {

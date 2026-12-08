@@ -26,6 +26,11 @@ Event wakes use bounded deferral while a resident episode is open. A deferred wa
 
 ### Desktop IPC and state model
 
+> **Superseded by the native-shell cutover (I-000293).** The Tauri shell, its IPC commands and
+> `apps/desktop/src/conversation.ts` were removed with the readiness-console cutover. The
+> conversation surface returns with the runtime migration tracked by I-000294–I-000301; no Hub
+> bridge or token custody is current.
+
 The Tauri shell exposes `send_foreman_message` and `read_foreman_conversation`. The Hub bearer stays in the shell. Non-2xx responses collapse to one fixed non-interpolating error; raw refusal/provider bodies do not cross IPC.
 
 `apps/desktop/src/conversation.ts` is DOM-free. It owns candidate settlement, admission/read generations, restored-draft state, unseen arrivals and the render plan. Reads capture the admission generation before invocation; only the latest read publishes. Same-ID replays join pending admission rather than racing it.
@@ -34,6 +39,10 @@ The panel polls every second while a turn is in flight or a local candidate is u
 
 ### Panel states and accessibility
 
+> **Superseded by the native-shell cutover (I-000293).** The DOM panel and its `index.html` markup
+> were removed. The current console is the NSH readiness hull; this state and accessibility
+> contract returns with the conversation migration under I-000294–I-000301 (sign-in: I-000301).
+
 The compact dark panel implements eleven states: empty, loading history, sending, thinking, busy, success, failure before admission, failure after admission, stale, unavailable and reconnect. Copy, control availability, composer editability and focus rules come from the generated fixture.
 
 The panel uses a semantic heading, ordered message list, machine-readable `time` elements, per-fragment language tags, one polite atomic status region, `aria-busy` during load/reconnect and a reduced-motion-safe thinking indicator. Controlled English fragments use `lang="en"`; Archive text is not retagged.
@@ -41,6 +50,12 @@ The panel uses a semantic heading, ordered message list, machine-readable `time`
 First visible history is placed at the newest message. A visible bottom-follow arrival stays at the bottom; older-history position is preserved. Hidden arrivals remain unseen until owner acknowledgement. New reply is cleared only by an owner scroll-to-bottom gesture or explicit activation in the open panel.
 
 ### Verifiable design chain
+
+> **Superseded by the native-shell cutover (I-000293).** The tracked HTML baseline, the fixture
+> generator, `parity.ts` and the DOM `index.html` were deleted with the DOM subject. The current
+> gate is `apps/desktop/src/design-contract.ts`; it compares the runtime `theme.json`, the hull's
+> token classes and `DESIGN.md`/`DESIGN.dark.md`, retains no second theme authority and promotes no
+> proposed ADR.
 
 `apps/desktop/design/foreman-conversation.html` is the tracked, redacted r2 baseline. `fixture.ts` derives copy, controls, states, units, tokens, declarations and breakpoints into `foreman-conversation.fixture.json`. The fixture is never hand-edited.
 
@@ -54,14 +69,15 @@ The comparator preserves at-rule condition text and normalizes only selector tex
 - Archive order is authoritative; human, reply and outcome rows are append-only.
 - Duplicate or out-of-order delivery cannot create duplicate history or overwrite newer state.
 - Raw reasoning, provider bodies, credentials and diagnostics never cross IPC or enter the DOM.
-- The panel copy and eleven-state matrix are fixture-owned and byte-exact.
+- The current console hull claims only host readiness, the real shortcut state and issue-owned
+  unmigrated runtime slices; it claims no Hub connectivity.
+- The runtime `theme.json` and the hull's token classes match `DESIGN.md`/`DESIGN.dark.md`; the
+  design-contract check fails closed on drift.
 - First slice replies are plain text; result cards remain fixture-only.
-- Polling is bounded to unsettled work and stops when the panel closes.
 - A lost-answer candidate keeps its `turnId` until authoritative settlement or same-ID retry.
 - A refused draft is restored only into an empty composer; newer text is never overwritten.
 - Hidden arrivals remain unseen until owner acknowledgement.
-- The generated fixture is derived from the tracked baseline and never hand-edited.
-- Strict parity reports nonzero coverage and fails closed on drift or missing baseline.
+- The generated fixture and strict parity were removed with the DOM subject (I-000293).
 - Development evidence uses isolated fixtures, fakes and scoped checks; live provider/account/browser/device behavior is not implied.
 
 ## Where it lives
@@ -70,16 +86,19 @@ The comparator preserves at-rule condition text and normalizes only selector tex
 |---|---|
 | Conversation projection and routes | `packages/hub/src/foreman-conversation.ts`, `packages/hub/src/server.ts` |
 | Resident episode and Archive | `packages/hub/src/foreman-resident.ts`, `packages/hub/src/foreman-episode.ts`, `packages/node/src/workspace/foreman-archive.ts` |
-| Desktop IPC | `apps/desktop/src-tauri/src/commands.rs`, `apps/desktop/src-tauri/src/hub.rs` |
-| Conversation state model | `apps/desktop/src/conversation.ts` |
-| Panel wiring and markup | `apps/desktop/src/main.ts`, `apps/desktop/index.html` |
-| Timeline human kind | `apps/desktop/src/timeline.ts`, `apps/desktop/src-tauri/src/commands.rs` |
-| Design baseline and fixture | `apps/desktop/design/foreman-conversation.html`, `apps/desktop/design/fixture.ts`, `apps/desktop/design/foreman-conversation.fixture.json` |
+| Desktop IPC | removed by I-000293; sign-in re-homing stays with I-000301 |
+| Conversation state model | removed by I-000293; no current consumer |
+| Console hull | `apps/desktop/App.tsx`, `apps/desktop/src/components/ReadinessHull.tsx` |
+| Timeline human kind | removed by I-000293; returns with I-000294–I-000301 |
+| Design baseline and fixture | removed by I-000293 with the DOM subject |
 | Design contract | `DESIGN.md`, `DESIGN.dark.md` |
-| Strict parity | `apps/desktop/design/parity.ts`, `apps/desktop/design/parity.test.ts` |
+| Runtime theme and design gate | `apps/desktop/theme.json`, `apps/desktop/src/design-contract.ts`, `apps/desktop/src/design-contract.test.ts` |
 | CI gate | `.github/workflows/ci.yml` |
 
 ## Change obligations
+
+The tracked-baseline, fixture and strict-parity obligations were removed with the DOM subject
+(I-000293); the design-contract check in `apps/desktop/src/design-contract.ts` is the current gate.
 
 - Route, projection, IPC or state-machine changes must update this specification in the same change.
 - Copy, control, state, focus, accessibility or viewport changes must update the tracked baseline, regenerate the fixture, update the DESIGN documents and run strict parity.

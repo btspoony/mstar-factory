@@ -6,6 +6,9 @@
     "src/readiness.ts",
     "src/readiness.test.ts",
     "src/shortcut.ts",
+    "src/shortcut.test.ts",
+    "src/design-contract.ts",
+    "src/components/ReadinessHull.tsx",
     "probes/**/*.tsx"
   ]
 }

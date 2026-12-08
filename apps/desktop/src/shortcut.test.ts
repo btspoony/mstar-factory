@@ -30,9 +30,12 @@ test("records accepted and refused registrations and clears their timer", async 
 test("reports a timeout, then adopts a late answer and clears its timer", async () => {
   let fire = () => {};
   let cancelled = false;
-  const late = Promise.withResolvers<boolean>();
+  let resolveLate = (_taken: boolean) => {};
+  const late = new Promise<boolean>((resolve) => {
+    resolveLate = resolve;
+  });
   registerShortcut("mod+alt+m", noop, {
-    register: () => late.promise,
+    register: () => late,
     schedule: (onSettle) => {
       fire = onSettle;
       return () => {
@@ -45,7 +48,7 @@ test("reports a timeout, then adopts a late answer and clears its timer", async 
   expect(shortcutState()).toBe("unavailable");
   expect(cancelled).toBe(false);
 
-  late.resolve(true);
+  resolveLate(true);
   await Promise.resolve();
   await Promise.resolve();
   expect(shortcutState()).toBe("registered");

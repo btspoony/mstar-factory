@@ -3,14 +3,17 @@ import { expect, open, test } from "nsh/test";
 // A desktop app headless, so the same lifecycle assertions hold on `nsh test`
 // and on `nsh test App.test.tsx --target macos`.
 const DESKTOP = { platform: "macos" } as const;
+const NOT_MIGRATED = " 未迁移 / Not migrated";
 
-test("the console reports a ready host and names every unmigrated runtime slice", async () => {
+test("the hull reports a ready host and names every unmigrated runtime slice", async () => {
   const app = await open("./App.tsx", DESKTOP);
   const texts = app.texts();
+  expect(texts).toContain("Host ready");
   expect(texts).toContain("主机:NSH 已就绪");
-  expect(texts).toContain("node-runtime I-000294 未迁移");
-  expect(texts).toContain("sign-in I-000301 未迁移");
-  expect(texts.filter((text) => text.endsWith(" 未迁移"))).toHaveLength(8);
+  expect(texts).toContain("运行期迁移未完成 (Runtime migration incomplete)");
+  expect(texts).toContain("node-runtime I-000294" + NOT_MIGRATED);
+  expect(texts).toContain("sign-in I-000301" + NOT_MIGRATED);
+  expect(texts.filter((text) => text.endsWith(NOT_MIGRATED))).toHaveLength(8);
   expect(texts.join("\n")).not.toMatch(/hub|connect|online/i);
 });
 

@@ -26,7 +26,8 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - name: Generate NSH declarations and typecheck the host
         run: pnpm --filter @mstar-factory/desktop typecheck
-      - run: pnpm --filter @mstar-factory/desktop design:check
+      - name: Design contract (runtime theme, hull tokens, DESIGN)
+        run: pnpm --filter @mstar-factory/desktop design:check
       - name: Desktop readiness tests
         run: cd apps/desktop && nsh test src/readiness.test.ts
       - name: Desktop headless lifecycle and shortcut tests
