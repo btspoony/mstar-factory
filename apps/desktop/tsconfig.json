@@ -1,10 +1,11 @@
 {
-  "extends": "../../tsconfig.base.json",
-  "compilerOptions": {
-    "noEmit": true,
-    "allowImportingTsExtensions": true,
-    "resolveJsonModule": true,
-    "lib": ["ES2023", "DOM"]
-  },
-  "include": ["src", "design"]
+  "extends": "./.nsh/tsconfig.json",
+  "include": [
+    "App.tsx",
+    "App.test.tsx",
+    "src/readiness.ts",
+    "src/readiness.test.ts",
+    "src/shortcut.ts",
+    "probes/**/*.tsx"
+  ]
 }

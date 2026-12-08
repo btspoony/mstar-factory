@@ -1,0 +1,24 @@
+{
+  "name": "Morning Star Factory",
+  "id": "com.mstar-factory.desktop",
+  "version": "0.0.0",
+  "build": 1,
+  "macos": {
+    "activationPolicy": "accessory",
+    "infoPlist": {
+      "LSMinimumSystemVersion": "14.0"
+    }
+  },
+  "application": {
+    "quitMode": "explicit"
+  },
+  "capabilities": {
+    "application": true,
+    "windows": {
+      "kinds": ["normal", "overlay"],
+      "levels": ["normal", "aboveDock"],
+      "overlay": true,
+      "max": 2
+    }
+  }
+}

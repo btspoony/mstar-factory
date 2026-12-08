@@ -17,11 +17,43 @@ jobs:
         with:
           node-version: 24.22.3
           cache: pnpm
+      - name: Install NSH (latest stable)
+        run: |
+          curl -fsSL https://nsh.dev/install.sh | sh
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - name: Record NSH version
+        run: nsh -V
       - run: pnpm install --frozen-lockfile
+      - name: Generate NSH declarations and typecheck the host
+        run: pnpm --filter @mstar-factory/desktop typecheck
       - run: pnpm --filter @mstar-factory/desktop design:check
+      - name: Desktop readiness tests
+        run: cd apps/desktop && nsh test src/readiness.test.ts
       - run: pnpm typecheck
-      - run: pnpm test
+      # The desktop's lifecycle tests open platform windows; the macOS job runs them.
+      - run: pnpm -r --filter '!@mstar-factory/desktop' test
       - run: pnpm lint
+
+  macos:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 12.21.0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24.22.3
+          cache: pnpm
+      - name: Install NSH (latest stable)
+        run: |
+          curl -fsSL https://nsh.dev/install.sh | sh
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - name: Record NSH version
+        run: nsh -V
+      - run: pnpm install --frozen-lockfile
+      - name: Desktop lifecycle tests
+        run: cd apps/desktop && nsh test App.test.tsx --target macos
 
   e2e:
     runs-on: ubuntu-latest
