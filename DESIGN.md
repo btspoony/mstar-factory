@@ -1,7 +1,7 @@
 ---
 version: 0.1.0
 name: "Foreman Conversation"
-description: "Foreman Conversation is a compact, dark-first conversation panel design system for the mstar-factory desktop shell. This is the Light theme; the tracked baseline defines a dark surface only, so every light value below is a recorded decision. The Dark theme lives at /DESIGN.dark.md with the same token names."
+description: "Foreman Conversation is a compact, dark-first conversation panel design system for the mstar-factory desktop shell. This is the Light theme; every light value below is a recorded decision. The Dark theme lives at /DESIGN.dark.md with the same token names. The runtime theme is apps/desktop/theme.json, checked against both files by apps/desktop/src/design-contract.ts."
 colors:
   background-100: "#ffffff"
   background-200: "#f5f6f8"
@@ -75,18 +75,20 @@ rather than dividers. The panel is small by design; it is an overlay on the exis
 context, not a dashboard.
 
 All concrete token values live in the YAML frontmatter above. The Dark theme uses the same token
-names with the baseline's values and lives at `/DESIGN.dark.md`.
+names with the approved dark values and lives at `/DESIGN.dark.md`. The current runtime theme is
+`apps/desktop/theme.json`: `apps/desktop/src/design-contract.ts` checks its light and dark values,
+the hull's token classes and both DESIGN files, and fails closed on drift. No HTML baseline or
+fixture is a current authority.
 
-The tracked baseline defines a dark surface only. The light values above are **decisions** for the
-light theme, not values read from the baseline; the dark file is the one the baseline and the
-comparator establish.
+The light values above are **decisions** recorded for the light theme; the dark file carries the
+approved dark values.
 
 ## Colors
 
-Token values are defined in the frontmatter `colors:` map. The baseline tokens map to the color
-names as follows, through `apps/desktop/design/foreman-conversation.html`:
+Token values are defined in the frontmatter `colors:` map. The design roles map to the color
+names, and `apps/desktop/theme.json` carries them as runtime tokens:
 
-| Baseline token | Color token |
+| Design role | Color token |
 |---|---|
 | `--panel` | `background-100` |
 | `--card` | `background-200` |
@@ -99,16 +101,16 @@ names as follows, through `apps/desktop/design/foreman-conversation.html`:
 | `--bubble-user` | `blue-700` |
 | `--danger` | `amber-700` and `red-700` |
 
-`background-100` is the panel surface, `background-200` the fixture card surface and
+`background-100` is the panel surface, `background-200` the raised card surface and
 `background-300` the Foreman bubble surface. `gray-400` and `gray-500` are the two border weights.
 `gray-800` is quiet metadata, `gray-900` secondary text and `gray-1000` primary text. `blue-700` is
-the human voice and the single accent. `amber-700` and `red-700` carry the same baseline `--danger`
+the human voice and the single accent. `amber-700` and `red-700` carry the same approved danger
 value in the dark theme and are kept as separate semantic names; the light theme gives them
 accessible dark-on-light values.
 
-Light-theme decisions (the baseline is silent; the dark file carries the baseline values):
+Light-theme decisions (the dark file carries the approved dark values):
 
-| Token | Baseline (dark) | Light decision | Reason |
+| Token | Approved dark | Light decision | Reason |
 |---|---|---|---|
 | `background-100` | `#17181c` | `#ffffff` | white page and panel surface |
 | `background-200` | `#1e2026` | `#f5f6f8` | one neutral step above the page |
@@ -124,7 +126,7 @@ Light-theme decisions (the baseline is silent; the dark file carries the baselin
 
 ## Typography
 
-Token values are defined in the frontmatter `typography:` map. The baseline's one font stack is
+Token values are defined in the frontmatter `typography:` map. The one font stack is
 `-apple-system, BlinkMacSystemFont, "Segoe UI", "Helvetica Neue", Arial, sans-serif`.
 
 - `copy-15` is the 14.5px body and bubble copy at a 1.5 line height.
@@ -132,7 +134,7 @@ Token values are defined in the frontmatter `typography:` map. The baseline's on
 - `label-12` is the 12px Foreman name and status metadata at 600 weight.
 - `button-12` is the 12px control label at 600 weight.
 
-The fixture's copy strings are the voice authority; typography changes never change them.
+The conversation presentation contract's copy strings are the voice authority; typography changes never change them.
 
 ## Spacing & Layout
 
@@ -141,7 +143,7 @@ the scale is `1: 4px`, `2: 8px`, `3: 12px`, `4: 16px`, `6: 24px`, `8: 32px`.
 
 Keep a three-step rhythm: a small step inside a group (icon plus label), the medium step between
 related groups, and the large step between sections. The panel's measured paddings are the
-baseline's literal values, recorded per unit in the tracked fixture; they are not rounded to the
+approved literal values, recorded as design decisions; they are not rounded to the
 scale.
 
 Radii: `sm` 14px for cards, `md` 16px for bubbles, `lg` 20px for the panel and `full` 9999px for
@@ -149,20 +151,20 @@ pills and the round controls.
 
 ### Breakpoints
 
-- `sm: 560px` — the one width breakpoint the baseline defines; below it the panel height drops from
+- `sm: 560px` — the one width breakpoint the approved design defines; below it the panel height drops from
   `min(660px, 82vh)` to `min(600px, 86vh)`.
 - `prefers-reduced-motion: no-preference` — the only motion condition; under reduced motion the
   thinking dots stop and the static `Foreman is thinking…` text remains sufficient.
 
-Decision: the baseline defines one width breakpoint. The panel is a fixed-width overlay on the
+Decision: the approved design defines one width breakpoint. The panel is a fixed-width overlay on the
 console, so there is no second responsive breakpoint; none is invented to satisfy a two-breakpoint
 checklist item. A second width breakpoint returns to prototype review if the panel ever becomes
 fluid.
 
 **Approved scoped exception — Level 1 breakpoint item.** The project manager approved on 2026-12-06
-(P23 Task 1 fix round) that this baseline's single responsive width breakpoint is an explicit,
+(P23 Task 1 fix round) that this design's single responsive width breakpoint is an explicit,
 scoped exception to the `mstar-design-md` Level 1 checklist item "Breakpoints — at least 2
-responsive breakpoints documented in body". The approved r2 baseline has exactly one; adding a
+responsive breakpoints documented in body". The approved r2 design has exactly one; adding a
 second would change the approved design, so none is added. Achieved level: **MVP (Level 1) with
 this one exception** — every other Level 1 item passes, this item does not, and the completeness
 audit reports `breakpoints-2` as failed. The exception covers that item only; any other Level 1 gap
@@ -179,7 +181,7 @@ Hierarchy comes from tonal surfaces and borders first; shadows are few and quiet
 | Panel | `0 24px 70px rgba(0, 0, 0, 0.55)` |
 | New reply | `0 6px 20px rgba(0, 0, 0, 0.45)` |
 
-Decision: the composer carries a 1px border, not a shadow. The baseline is silent on composer
+Decision: the composer carries a 1px border, not a shadow. The approved design is silent on composer
 elevation, so no shadow is invented for it; the border is its only separation from the panel.
 
 ## Motion
@@ -201,10 +203,10 @@ on whole multiples of `spacing.base`, and secondary actions revealed with their 
 
 ## Voice & Content
 
-Every panel string is the tracked fixture's. The `COPY` object in the baseline and the static
-controls marked with `data-copy` are the copy authority; this document does not restate them.
-Errors state what happened and what to do next; in-progress states use the ellipsis character; the
-panel never claims a live tool result.
+Every panel string comes from the conversation presentation contract in
+`.agents/specs/architecture/foreman-conversation.md`; this document does not restate them. Errors
+state what happened and what to do next; in-progress states use the ellipsis character; the panel
+never claims a live tool result.
 
 ## Do's and Don'ts
 

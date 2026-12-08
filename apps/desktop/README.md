@@ -13,7 +13,7 @@ mounts no overlay.
 `theme.json` carries the `DESIGN.md`/`DESIGN.dark.md` colors and measured tokens under
 runtime token names, because Tailwind's palette would win over a same-named theme color.
 `src/design-contract.ts` checks that theme, the hull's token classes and both DESIGN files
-agree; `src/design-contract.test.ts` runs it with nonzero coverage.
+agree; `src/design-contract.test.mjs` runs it with nonzero coverage.
 
 `src/components/ReadinessHull.tsx` renders the console: `Host ready`, the real shortcut
 registration state, the start-at-login state and every runtime slice the native-shell

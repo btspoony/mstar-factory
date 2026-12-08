@@ -8,6 +8,11 @@ The decision record (still `proposed`) is in `.agents/adr/proposed/architecture/
 
 ## Current state
 
+> **Superseded desktop custody (I-000293; re-homing owned by I-000301).** The Tauri shell,
+> `TokenCell`, `apps/desktop/src/signin.ts`/`main.ts`/`status.ts` and the desktop IPC commands were
+> removed with the native-shell cutover. The Hub profile, bridge, routes, event and shutdown
+> contracts below remain current; desktop sign-in and token custody return with I-000301.
+
 - The `factory-console` profile composes exactly five enabled rows: `credentials`, `authorization`, loopback `webserver`, `deepseek-account` and `factory-console-signin`. It mounts no agent, tool, persistence, sandbox or turn-capable row.
 - The factory plug-in reads LF-terminated `start` and `cancel <dshAttemptId>` triggers, calls dsh's `startSignIn`/`cancelSignIn`, and writes each `AccountUpdate` as one JSON line. Partial trailing frames are not dispatched. Unknown input exits 5 after claiming the failure and flushing already-enqueued stdout. Exit codes distinguish success, cancellation, expiry, failure and protocol end.
 - The callback listener is loopback-only, accepts only `GET /oauth/callback`, compares `Host` with the registered origin, requires exactly one `state` and `code`, and compares state with `timingSafeEqual`. The PKCE verifier remains inside dsh.
@@ -39,8 +44,7 @@ The decision record (still `proposed`) is in `.agents/adr/proposed/architecture/
 - `packages/hub/src/dsh/profiles/factory-console-signin/`
 - `packages/hub/src/dsh/materialize-console.mjs`, `snapshot.ts`, `process.ts`, `guard.ts`
 - `packages/hub/src/signin.ts`, `server.ts`, `serve.ts`, `bus.ts`, `ws.ts`
-- `apps/desktop/src/signin.ts`, `main.ts`, `status.ts`
-- `apps/desktop/src-tauri/src/commands.rs`, `hub.rs`, `lib.rs`, `subscriptions.rs`
+- removed by I-000293 (desktop sign-in and IPC); re-homing stays with I-000301
 - `.agents/knowledge/architecture-patterns/foreman-console-signin-profile.md`
 - `.agents/knowledge/architecture-patterns/hub-signin-bridge-lifecycle.md`
 - `.agents/knowledge/architecture-patterns/desktop-signin-lifecycle-handoff.md`
@@ -49,5 +53,5 @@ The decision record (still `proposed`) is in `.agents/adr/proposed/architecture/
 
 - A protocol, callback, profile-row or exit-code change updates this spec and the plug-in/profile knowledge in the same change.
 - A managed-home identity, assertion, spawn, collection, cancellation, opener, event or shutdown change updates this spec and the Hub bridge knowledge in the same change.
-- A desktop IPC, state-reduction, retry, subscription-readiness, generation-handoff or close/exit change updates this spec and the desktop lifecycle knowledge in the same change.
-- A change to credential custody or token flow updates the ADR when the decision itself changes; routine implementation drift updates this spec without creating a second ADR.
+- A desktop sign-in, IPC or token-custody change is owned by I-000301; this page keeps only the current Hub contracts.
+- A change to Hub-side credential custody or the removed desktop token flow updates the ADR when the decision itself changes; routine implementation drift updates this spec without creating a second ADR.

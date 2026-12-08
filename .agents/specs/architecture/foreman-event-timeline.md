@@ -225,7 +225,7 @@ A record missing a required field, carrying a genuinely extra or unknown field, 
 
 **Selected factory.** The route takes no factory id: it projects the first entry of the Hub's factory list, the durable registry hydrated at startup, so the projected factory is the earliest-registered one and the same after a restart. The factory name is redacted before it crosses the wire, so a credential-shaped name never reaches the webview; a readable factory still answers 200, and a name that redacts to nothing fails the read as `HUB_BAD_RESPONSE` on the desktop side.
 
-**Projection.** `projectTimeline` in `packages/hub/src/foreman-timeline.ts` maps `listArchiveEntries` of that factory, in ascending `sequence`, to records with the four required fields `sequence`, `occurred_at`, `kind` and `summary`, plus the optional `carrierOutcome` on the one outcome row that records the closed carrier result. It never rewrites a row; the first row that breaks a rule fails the whole read. `projectTimeline`, `redact`, `TimelineRecord` and `TimelineSnapshot` are exported from `@mstar-factory/hub`, so a desktop fixture test can run the production functions.
+**Projection.** `projectTimeline` in `packages/hub/src/foreman-timeline.ts` maps `listArchiveEntries` of that factory, in ascending `sequence`, to records with the four required fields `sequence`, `occurred_at`, `kind` and `summary`, plus the optional `carrierOutcome` on the one outcome row that records the closed carrier result. It never rewrites a row; the first row that breaks a rule fails the whole read. `projectTimeline`, `redact`, `TimelineRecord` and `TimelineSnapshot` are exported from `@mstar-factory/hub`, so Hub tests can run the production functions.
 
 | `kind` | `summary` | Refused when |
 |---|---|---|
@@ -306,12 +306,12 @@ The desktop timeline view, DOM console and Tauri IPC obligations below were remo
 the Hub route, projection and record contract obligations remain current.
 
 - A change to the Archive `text` rules, the controlled outcome copies or the event copy updates the projection's refusal rules and the presentation contract's row copy in the same change.
-- A new Archive `kind`, record field or timestamp format updates `foreman-timeline.ts`, the Rust snapshot types and `timeline.ts` together; a field reaches the webview only by being named in all three.
-- A change to `authorize`, to the console refresh sequence or to `TokenCell` custody re-checks the timeline route gate and the `read_foreman_timeline` command.
+- A new Archive `kind`, record field or timestamp format updates `foreman-timeline.ts`; the removed desktop Rust/TS projection returns with I-000294–I-000301.
+- A change to `authorize` or the Hub timeline route gate updates this specification and its route tests.
 - A change to the `replayProjection` cutoff, or to where the `opened` transition and the `event` row are written, updates `foreman-archive.test.ts`, `foreman-episode.test.ts` and the Working Set serialization together.
 - A change to the removed desktop timeline view or IPC waits for I-000294–I-000301; this page does not describe a current desktop timeline implementation.
 - A change to the `factories` table shape, `putFactory`'s write-before-publish order or the startup hydration in `createStore` updates `factory-registry.test.ts`, the restart case in `serve.test.ts` and the first-factory sentence in the timeline read contract together.
-- A change to a view state, its entry condition or its copy updates the presentation contract and the fixture tests that assert it.
+- A change to a view state, its entry condition or its copy updates the presentation contract; the DOM fixture was removed by I-000293.
 - A factory picker or a timeline change notification is a design change: it reopens this read contract before any code lands.
 
 ## Non-goals

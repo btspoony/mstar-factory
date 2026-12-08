@@ -17,14 +17,16 @@ const sources = () => [
   { path: "App.tsx", text: read("App.tsx") },
   { path: "src/components/ReadinessHull.tsx", text: read("src/components/ReadinessHull.tsx") },
 ];
+const reportWith = ({ theme = JSON.parse(read("theme.json")), designDark = parseDesign(read("../../DESIGN.dark.md")), source = sources() } = {}) =>
+  checkDesignContract({
+    theme,
+    designLight: parseDesign(read("../../DESIGN.md")),
+    designDark,
+    sources: source,
+  });
 
 test("the runtime theme, the hull's token usage and both DESIGN files agree", () => {
-  const report = checkDesignContract({
-    theme: JSON.parse(read("theme.json")),
-    designLight: parseDesign(read("../../DESIGN.md")),
-    designDark: parseDesign(read("../../DESIGN.dark.md")),
-    sources: sources(),
-  });
+  const report = reportWith();
   console.log(formatReport(report));
   assert.deepEqual(report.differences, []);
   assert.equal(report.colors, COLOR_TOKENS.length);
@@ -37,13 +39,40 @@ test("a drifted value, an unnamed token and a raw color are differences", () => 
   const theme = JSON.parse(read("theme.json"));
   theme.cssVars.dark.surface = "#000000";
   const hull = sources()[1].text.replace(/text-accent/g, "text-ink").replace(/ring-accent/g, "ring-ink");
-  const report = checkDesignContract({
+  const report = reportWith({
     theme,
-    designLight: parseDesign(read("../../DESIGN.md")),
-    designDark: parseDesign(read("../../DESIGN.dark.md")),
-    sources: [{ path: "src/components/ReadinessHull.tsx", text: `${hull}\n// #ffffff` }],
+    source: [{ path: "src/components/ReadinessHull.tsx", text: `${hull}\n// #ffffff` }],
   });
   assert.ok(report.differences.some((difference) => difference.includes("theme dark surface is #000000")));
   assert.ok(report.differences.some((difference) => difference.includes("runtime color token accent")));
   assert.ok(report.differences.some((difference) => difference.includes("raw color #ffffff")));
+});
+
+test("an unmatched color utility is rejected while non-color utilities pass", () => {
+  const hull = sources()[1].text.replace('class="flex-1', 'class="bg-red-500 text-sm ring-2 bg-cover flex-1');
+  const report = reportWith({ source: [{ path: "src/components/ReadinessHull.tsx", text: hull }] });
+  assert.ok(report.differences.some((difference) => difference.includes("unmatched color utility bg-red-500")));
+  assert.ok(!report.differences.some((difference) => difference.includes("text-sm")));
+  assert.ok(!report.differences.some((difference) => difference.includes("ring-2")));
+  assert.ok(!report.differences.some((difference) => difference.includes("bg-cover")));
+});
+
+test("a color present in one appearance only is a difference in both directions", () => {
+  const theme = JSON.parse(read("theme.json"));
+  theme.cssVars.dark.surface = "#17181c";
+  theme.cssVars.dark.extra = "#123456";
+  const extra = reportWith({ theme });
+  assert.ok(extra.differences.some((difference) => difference.includes("theme dark color extra")));
+  assert.ok(extra.differences.some((difference) => difference.includes("theme light is missing color extra")));
+
+  delete theme.cssVars.dark.ink;
+  const missing = reportWith({ theme });
+  assert.ok(missing.differences.some((difference) => difference.includes("theme dark is missing color ink")));
+});
+
+test("a scalar missing from DESIGN.dark.md is a difference", () => {
+  const designDark = parseDesign(read("../../DESIGN.dark.md"));
+  delete designDark.rounded.sm;
+  const report = reportWith({ designDark });
+  assert.ok(report.differences.some((difference) => difference.includes("DESIGN.dark.md token rounded.sm is missing")));
 });

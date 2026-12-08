@@ -1,7 +1,7 @@
 ---
 version: 0.1.0
 name: "Foreman Conversation"
-description: "Foreman Conversation is a compact, dark-first conversation panel design system for the mstar-factory desktop shell. This is the Dark theme and carries the tracked baseline's values. The Light theme uses the same token names with different values and lives at /DESIGN.md."
+description: "Foreman Conversation is a compact, dark-first conversation panel design system for the mstar-factory desktop shell. This is the Dark theme and carries the approved dark values. The Light theme uses the same token names with different values and lives at /DESIGN.md. The runtime theme is apps/desktop/theme.json, checked against both files by apps/desktop/src/design-contract.ts."
 colors:
   background-100: "#17181c"
   background-200: "#1e2026"
@@ -69,15 +69,15 @@ Foreman Conversation Dark is the dark theme companion to `/DESIGN.md`. Token nam
 the light file; only the values change. Every active token in the YAML frontmatter above has a
 corresponding entry in `DESIGN.md`.
 
-This file carries the tracked baseline's values. The baseline
-(`apps/desktop/design/foreman-conversation.html`) defines a dark surface only, so it is authoritative
-for this theme; the light file records its values as decisions.
+This file carries the approved dark values. `apps/desktop/theme.json` is the current runtime theme:
+`apps/desktop/src/design-contract.ts` checks both DESIGN files and the hull's token classes against
+it, and fails closed on drift. No HTML baseline or fixture is a current authority.
 
 ## Colors
 
-Token values are defined in the frontmatter `colors:` map. The baseline tokens map as follows:
+Token values are defined in the frontmatter `colors:` map. The design roles map as follows:
 
-| Baseline token | Value | Color token |
+| Design role | Value | Color token |
 |---|---|---|
 | `--panel` | `#17181c` | `background-100` |
 | `--card` | `#1e2026` | `background-200` |
@@ -90,10 +90,10 @@ Token values are defined in the frontmatter `colors:` map. The baseline tokens m
 | `--bubble-user` | `#2b7fff` | `blue-700` |
 | `--danger` | `#e8a33d` | `amber-700` and `red-700` |
 
-`background-100` is the panel surface, `background-200` the fixture card surface and
+`background-100` is the panel surface, `background-200` the raised card surface and
 `background-300` the Foreman bubble surface. `gray-400` and `gray-500` are the two border weights,
 `gray-800` quiet metadata, `gray-900` secondary text and `gray-1000` primary text. `blue-700` is the
-human voice and the only accent. `amber-700` and `red-700` both carry the baseline `--danger` value
+human voice and the only accent. `amber-700` and `red-700` both carry the approved danger value
 and stay separate semantic names.
 
 ## Typography
@@ -139,7 +139,7 @@ revealed with their context.
 
 ## Voice & Content
 
-Every panel string is the tracked fixture's. The baseline `COPY` object and the `data-copy` static
-controls are the copy authority; this document does not restate them. Errors state what happened
-and what to do next, in-progress states use the ellipsis character, and no live tool result is
-claimed.
+Every panel string comes from the conversation presentation contract in
+`.agents/specs/architecture/foreman-conversation.md`; this document does not restate them. Errors
+state what happened and what to do next, in-progress states use the ellipsis character, and no live
+tool result is claimed.

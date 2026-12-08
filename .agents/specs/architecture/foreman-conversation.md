@@ -2,7 +2,7 @@
 
 ## Scope
 
-This specification covers the lightweight Foreman conversation surface: the Hub conversation snapshot and message command, desktop IPC, the DOM-free conversation state model, the compact panel, and the tracked design-baseline/fixture/comparator chain.
+This specification covers the lightweight Foreman conversation surface: the Hub conversation snapshot and message command, the current NSH readiness console, and the runtime theme/design-contract chain. The removed Tauri IPC and DOM panel are marked superseded below.
 
 The first slice is plain text. Live result cards, attachments, voice, screen sharing, model switching, new chat, feedback/regeneration, task mode, controlled tools, token streaming and degraded headless continuation are outside this scope.
 
@@ -43,7 +43,7 @@ The panel polls every second while a turn is in flight or a local candidate is u
 > were removed. The current console is the NSH readiness hull; this state and accessibility
 > contract returns with the conversation migration under I-000294–I-000301 (sign-in: I-000301).
 
-The compact dark panel implements eleven states: empty, loading history, sending, thinking, busy, success, failure before admission, failure after admission, stale, unavailable and reconnect. Copy, control availability, composer editability and focus rules come from the generated fixture.
+The compact dark panel implements eleven states: empty, loading history, sending, thinking, busy, success, failure before admission, failure after admission, stale, unavailable and reconnect. Copy, control availability, composer editability and focus rules come from the conversation presentation contract; the DOM panel and its fixture were removed by I-000293.
 
 The panel uses a semantic heading, ordered message list, machine-readable `time` elements, per-fragment language tags, one polite atomic status region, `aria-busy` during load/reconnect and a reduced-motion-safe thinking indicator. Controlled English fragments use `lang="en"`; Archive text is not retagged.
 
@@ -57,11 +57,7 @@ First visible history is placed at the newest message. A visible bottom-follow a
 > token classes and `DESIGN.md`/`DESIGN.dark.md`, retains no second theme authority and promotes no
 > proposed ADR.
 
-`apps/desktop/design/foreman-conversation.html` is the tracked, redacted r2 baseline. `fixture.ts` derives copy, controls, states, units, tokens, declarations and breakpoints into `foreman-conversation.fixture.json`. The fixture is never hand-edited.
-
-`DESIGN.md` and `DESIGN.dark.md` summarize the same baseline with matching token names and theme-specific values. `parity.ts` compares structure, appearance and behaviour, prints nonzero counts, and fails on drift or a missing baseline with owed counts. `design:check` runs fixture drift and strict parity; CI invokes the same command.
-
-The comparator preserves at-rule condition text and normalizes only selector text. Conditional comparison is symmetric: implementation declarations absent from the baseline are differences. Host globals and tokens must be available on the unconditional resting host.
+`apps/desktop/theme.json` is the runtime theme derived from `DESIGN.md` and `DESIGN.dark.md`. `apps/desktop/src/design-contract.ts` compares the theme, the hull's token classes and both DESIGN files, prints nonzero counts, rejects unmatched color utilities, raw colors, one-appearance colors and missing dark scalar values, and fails closed on drift. `design:check` runs it; CI invokes the same command. The HTML baseline, fixture and `parity.ts` were deleted with the DOM subject.
 
 ## Invariants
 
@@ -92,7 +88,7 @@ The comparator preserves at-rule condition text and normalizes only selector tex
 | Timeline human kind | removed by I-000293; returns with I-000294–I-000301 |
 | Design baseline and fixture | removed by I-000293 with the DOM subject |
 | Design contract | `DESIGN.md`, `DESIGN.dark.md` |
-| Runtime theme and design gate | `apps/desktop/theme.json`, `apps/desktop/src/design-contract.ts`, `apps/desktop/src/design-contract.test.ts` |
+| Runtime theme and design gate | `apps/desktop/theme.json`, `apps/desktop/src/design-contract.ts`, `apps/desktop/src/design-contract.test.mjs` |
 | CI gate | `.github/workflows/ci.yml` |
 
 ## Change obligations
@@ -101,7 +97,7 @@ The tracked-baseline, fixture and strict-parity obligations were removed with th
 (I-000293); the design-contract check in `apps/desktop/src/design-contract.ts` is the current gate.
 
 - Route, projection, IPC or state-machine changes must update this specification in the same change.
-- Copy, control, state, focus, accessibility or viewport changes must update the tracked baseline, regenerate the fixture, update the DESIGN documents and run strict parity.
-- New conditional CSS must preserve condition/selector boundaries and remain covered by symmetric parity tests.
+- Copy, control, state, focus, accessibility or viewport changes must update the conversation presentation contract; the DOM baseline and fixture no longer exist.
+- Console hull, readiness or token changes must update `ReadinessHull.tsx`, `App.test.tsx` and the design-contract check together.
 - Archive or resident lifecycle changes must preserve one-child, append-only, duplicate/restart and controlled-outcome invariants.
 - A changed architectural route requires a new or superseding ADR; this specification records only the resulting current state.

@@ -145,6 +145,10 @@ export function checkDesignContract(input: ContractInput): ContractReport {
       }
     }
   }
+  for (const name of new Set([...Object.keys(light), ...Object.keys(dark)])) {
+    if (!(name in light)) differences.push(`theme light is missing color ${name}`);
+    if (!(name in dark)) differences.push(`theme dark is missing color ${name}`);
+  }
   for (const name of Object.keys(light)) {
     if (!runtimeColors.has(name)) differences.push(`theme light color ${name} is not a DESIGN token`);
   }
@@ -179,7 +183,9 @@ export function checkDesignContract(input: ContractInput): ContractReport {
         : spec.key
           ? designDark.typography[spec.name]?.[spec.key]
           : undefined;
-    if (darkExpected !== undefined && darkExpected !== expected) {
+    if (darkExpected === undefined) {
+      differences.push(`DESIGN.dark.md token ${spec.group}.${spec.name} is missing`);
+    } else if (darkExpected !== expected) {
       differences.push(
         `DESIGN.dark.md token ${spec.group}.${spec.name} is ${darkExpected}, DESIGN.md has ${expected}`,
       );
@@ -188,6 +194,8 @@ export function checkDesignContract(input: ContractInput): ContractReport {
 
   const used: Set<string> = new Set();
   let references = 0;
+  const NON_COLOR_UTILITY =
+    /^(?:text-(?:sm|md|lg|xl|left|center|right|justify|start|end|wrap|nowrap|balance|pretty|clip|ellipsis)|bg-(?:fixed|local|scroll|cover|contain|auto|none|no-repeat|repeat|repeat-x|repeat-y|clip-[a-z]+|origin-[a-z]+|linear-[a-z-]+|radial-[a-z-]+|conic-[a-z-]+)|border-(?:solid|dashed|dotted|double|hidden|none|collapse|separate|[xytrblse])|ring-(?:inset|offset-\d+))$/;
   for (const source of input.sources) {
     if (source.text.includes("font-sans")) {
       used.add("font-sans");
@@ -196,10 +204,13 @@ export function checkDesignContract(input: ContractInput): ContractReport {
     for (const match of source.text.matchAll(/#[0-9a-fA-F]{3,8}\b/g)) {
       differences.push(`raw color ${match[0]} in ${source.path}`);
     }
-    for (const match of source.text.matchAll(/\b(?:bg|text|border|ring|from|via|to)-([a-z][a-z0-9-]*)/g)) {
-      if (!runtimeColors.has(match[1])) continue;
-      used.add(match[1]);
-      references += 1;
+    for (const match of source.text.matchAll(/(?<![\w-])(?:bg|text|border|ring|from|via|to)-([a-z][a-z0-9-]*)/g)) {
+      if (runtimeColors.has(match[1])) {
+        used.add(match[1]);
+        references += 1;
+      } else if (!NON_COLOR_UTILITY.test(match[0])) {
+        differences.push(`unmatched color utility ${match[0]} in ${source.path}`);
+      }
     }
     for (const match of source.text.matchAll(/--([a-z][a-z0-9-]*)/g)) {
       if (!SCALAR_TOKENS.some((spec) => spec.token === match[1])) {
