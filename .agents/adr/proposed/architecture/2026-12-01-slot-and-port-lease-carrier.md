@@ -1,13 +1,13 @@
 # ADR: Arbitration carrier for slots and port slices
 
-Status: proposed — the carrier is built and the Hub opens it: one `leases` table in `hub-state.sqlite` for slots and port slices, `epoch` rising inside the grant transaction, refusals carrying `waiting_global_slot` / `waiting_port_slice`; strict round-robin with the per-factory cap, heartbeat expiry, pid/epoch recovery on Hub restart, `port_pool` validation and the `hub.toml` / `factory.toml` separation are not built, so the scheduling rule is decided but not standing
+Status: proposed — the carrier is built and the application opens it: one `leases` table in `hub-state.sqlite` for slots and port slices, `epoch` rising inside the grant transaction, refusals carrying `waiting_global_slot` / `waiting_port_slice`; strict round-robin with the per-factory cap, heartbeat expiry, `port_pool` validation and the `hub.toml` / `factory.toml` separation are not built, so the scheduling rule is decided but not standing; the pid/epoch recovery on Hub restart and the standalone mode it also lists as unbuilt rest on the node process model that `rejected/architecture/2026-12-01-node-lifecycle-without-hub.md` decided and `proposed/architecture/2026-12-08-single-process-factory-runtime.md` replaces, so both are dropped rather than built.
 Date: 2026-12-01
 
 ## Problem
 
 Three cross-process resources need mutual exclusion and crash recovery: compute slots, port slices and repository mounts. The PRD names no carrier for any of them, defines `hub.lock` as "a lock" in one place and as "the active lease table" in another, mixes a factory index into `hub.toml`, and writes `status` into `factory.toml` — configuration and state in the same files, written by both Hub and node. A file lock is written as if it carried lease semantics; it does not: `proper-lockfile` is a boolean mutex on `mkdir`, its `stale` window (10 s by default) is the only recovery it has, and with `stale: 0` "any crash or process kill ... will leave the lock active forever". A file lock also cannot count — the PRD's own global cap ("for example 4") is a counting semaphore with a queue behind it.
 
-Slot fairness is undefined: no global order, no per-factory share, no answer to whether a hotline interrupt jumps the queue. Without a decision every Hub restart window produces double holders, and the first multi-factory run is a starvation test.
+Slot fairness is undefined: no global order, no per-factory share, no answer to whether a hotline interrupt jumps the queue. Without a decision the first multi-factory run is a starvation test.
 
 Recovery has one more constraint: the Hub may rebuild its state after a crash only from persisted protocol state and process liveness, never from what a node says it holds.
 
@@ -15,11 +15,11 @@ Recovery has one more constraint: the Hub may rebuild its state after a crash on
 
 **Carrier.** The Hub's in-memory state is authoritative while it runs; it is backed by one SQLite file, `hub-state.sqlite`, holding the lease table (slots and port slices in one table) and the mount registry. The `hub.lock` file lock is removed — nothing is mutually exclusive about reading a lease table, and the Hub is a single process.
 
-**Configuration and state are separate files with separate writers.** `hub.toml` is pure configuration: global slot cap, `port_pool`, `slice_size`, backoff bound, `Origin` allowlist. `factory.toml` carries a factory's desired state only — including its host-routing preferences and `max_local_concurrent_cells` — and never a `status`. Observed status and the factory index live in `hub-state.sqlite`. Only the Hub opens `hub-state.sqlite` for write; nodes reach it through IPC.
+**Configuration and state are separate files with separate writers.** `hub.toml` is pure configuration: global slot cap, `port_pool`, `slice_size`, backoff bound, `Origin` allowlist. `factory.toml` carries a factory's desired state only — including its host-routing preferences and `max_local_concurrent_cells` — and never a `status`. Observed status and the factory index live in `hub-state.sqlite`. Only the application's state-store module opens `hub-state.sqlite` for write; a factory's tasks reach it in-process.
 
-**Lease record.** `{lease_id, kind: slot | port_slice, factory_id, cell_id, pid, epoch, expires_at, last_heartbeat}`. The holder heartbeats over IPC; `expires_at` is the TTL deadline. Every grant increments a persisted, monotonic epoch counter.
+**Lease record.** `{lease_id, kind: slot | port_slice, factory_id, cell_id, pid, epoch, expires_at, last_heartbeat}`. The holder renews in-process; `expires_at` is the TTL deadline. Every grant increments a persisted, monotonic epoch counter, which orders grants; with one writer it no longer fences a second process.
 
-**Recovery and fencing.** On restart the Hub reads the table and keeps a lease whose pid is alive and whose epoch equals the current counter for that lease; every other lease expires at its `expires_at`. A grant made after recovery carries a higher epoch, and a holder acting on a lower one is refused by its own node (`proposed/architecture/2026-12-01-node-lifecycle-without-hub.md`).
+**Recovery.** On start the application reads the table and keeps a lease whose `expires_at` has not passed; every other lease expires. With one writer in one process there is no second process left to fence, so the refusal is the application's own ownership check, and a grant the table no longer holds is not honoured (`proposed/architecture/2026-12-08-single-process-factory-runtime.md`).
 
 **Slots.** The unit is one active Task Cell — not a worktree, which is a directory that consumes nothing. Inside a factory, requests are FIFO. Across factories, granting is strict round-robin, capped by each factory's `max_local_concurrent_cells` and by the global cap. A hotline interrupt is queued inside its own factory and does not reorder the global sequence. A denied request parks the work order with reason `waiting_global_slot`.
 
@@ -27,7 +27,7 @@ Recovery has one more constraint: the Hub may rebuild its state after a crash on
 
 **Mounts.** Repository mounts are a registry, not a lease — `proposed/architecture/2026-12-01-repo-mount-exclusivity.md`.
 
-**Standalone.** With no Hub there is no carrier; the node's behaviour is defined in `proposed/architecture/2026-12-01-node-lifecycle-without-hub.md`.
+**Standalone.** With no Hub there is no carrier, and under the single-process runtime there is no Hub-less process to run in, so this mode is not built (`proposed/architecture/2026-12-08-single-process-factory-runtime.md`).
 
 ## Alternatives considered
 
@@ -40,17 +40,17 @@ Recovery has one more constraint: the Hub may rebuild its state after a crash on
 
 ## Acceptance criteria
 
-- Restart the Hub mid-run: leases whose pid is alive and epoch matches are kept; the others expire by TTL; no slot or port is granted twice.
+- Restart the application mid-run: leases whose `expires_at` has not passed are kept and the others expire by TTL; no slot or port is granted twice.
 - Two factories ask for the last slot: the second gets `waiting_global_slot` and is served before the first asks again (round-robin observed); a hotline interrupt in the first factory during that wait does not change the order.
 - A dev server bound outside the factory's slice is refused by the provisioner; a dev server that drifts to a neighbouring port inside the slice has the drifted port written back as the preview URL.
 - `hub.toml` contains no lease, status or factory-index key and `factory.toml` contains no `status` key; a schema test refuses both. *(Discipline: config/state separation — no dependency enforces it; the two schemas are the carrier.)*
-- Only the Hub writes `hub-state.sqlite`: an acceptance run that inspects every node process's open files finds none holding it. *(Discipline: single writer — the node's only path to the table is IPC.)*
-- Every lease row carries a non-null `epoch`, and the epoch column is strictly increasing across grants after a Hub restart.
+- Only the application's state-store module writes `hub-state.sqlite`: a repository-wide search finds no other write path. *(Discipline: single writer — no dependency enforces it; the module boundary is the carrier.)*
+- Every lease row carries a non-null `epoch`, and the epoch column is strictly increasing across grants after an application restart.
 - A Hub started with a `port_pool` that overlaps the ephemeral range or 4270 / 4290 / 7501, or is narrower than `max factories × slice_size`, exits with a named error.
 
 ## Risks
 
-- Hub restart downtime pauses all grants; nodes keep running cells and queue new work (`proposed/architecture/2026-12-01-node-lifecycle-without-hub.md`).
+- Application restart pauses all grants; cells running in the user's `hc` core survive it and are re-attached by label (`proposed/architecture/2026-12-08-single-process-factory-runtime.md`).
 - The port probe-to-bind race cannot be eliminated; the post-bind check bounds it to a wrong preview URL that is corrected, not a silent failure.
 - Round-robin plus a per-factory cap can leave a slot idle while the only requester sits at its cap. Accepted: the cap is the user's explicit setting, and `waiting_global_slot` on a factory blocked by its own cap would be a lie.
-- A corrupted `hub-state.sqlite` means a cold Hub with no leases: every node reconnects and re-requests, and stale holders are fenced by the fresh epochs.
+- A corrupted `hub-state.sqlite` means a cold start with no leases: every factory re-requests what it needs, and a grant the table no longer holds is not honoured.

@@ -22,3 +22,5 @@ Every record here is one decision made **among real alternatives**, filed so a r
 ## Lifecycle
 
 Three moves exist, each landed as one change — move, rewrite and header together: `proposed → implemented`, `proposed → rejected`, `implemented → archived`. The first line of a record is `# ADR: <title>`; the header also carries `Status: <state> — <why>`. For `proposed/`, `implemented/` and `rejected/` the state equals the containing bucket; an archived record keeps `Status: implemented — <why>` and carries an additional `Archived: yyyy-mm-dd — <reason>` line below it. An archive records a reversal of the decision, not a fourth status.
+
+A record that replaces another's decision names it in `Supersedes:`, and the replaced record answers with `Superseded by:`. The bucket still carries the fate; the two lines only say where the decision went. Every pointer is written with the bucket its target is in, so it keeps resolving when a record moves.

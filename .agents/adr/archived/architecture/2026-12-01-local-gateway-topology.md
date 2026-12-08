@@ -1,8 +1,10 @@
 # ADR: Local gateway topology
 
 Status: implemented — the Hub now terminates the authenticated event bus and the Rust shell uses header-based token transport; browser token transport remains deferred
+Archived: 2026-12-08 — the console and the pet read the bus inside the application's own process, so there is no listener, no bearer and no origin allowlist left to protect
 Date: 2026-12-01
-Depends on: proposed/architecture/2026-12-01-factory-sleep-semantics.md, proposed/architecture/2026-12-01-hub-node-runtime-distribution.md
+Superseded by: proposed/architecture/2026-12-08-single-process-factory-runtime.md
+Depends on: proposed/architecture/2026-12-01-factory-sleep-semantics.md, rejected/architecture/2026-12-01-hub-node-runtime-distribution.md
 
 ## Problem
 
@@ -27,7 +29,7 @@ The shell owns one socket task per webview window, bound to a generation and a p
 - **Loopback only, no token (the `hc` model).** Leaves the port open to any web page the user visits while Chrome's LNA gap stands. Rejected.
 - **Dynamic port as the secret.** A port is scannable, and CSP cannot pin it. Rejected for the fixed port plus a token file.
 - **Token in a custom header only.** The shell can set the header, but a future browser client cannot. Header transport is implemented now; browser sub-path/first-frame transport remains a separate deferred decision rather than an unimplemented promise.
-- **Hub holds provider credentials and injects them per factory (PRD §5.3).** Makes the gateway a secret broker and any gateway bug a key leak. Rejected by the credential decision in `proposed/architecture/2026-12-01-hub-node-runtime-distribution.md`.
+- **Hub holds provider credentials and injects them per factory (PRD §5.3).** Makes the gateway a secret broker and any gateway bug a key leak. Rejected by the credential decision in `rejected/architecture/2026-12-01-hub-node-runtime-distribution.md`.
 
 ## Consequences
 
