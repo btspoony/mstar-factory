@@ -155,9 +155,14 @@ export function checkDesignContract(input: ContractInput): ContractReport {
   for (const name of Object.keys(dark)) {
     if (!runtimeColors.has(name)) differences.push(`theme dark color ${name} is not a DESIGN token`);
   }
-  for (const name of Object.keys(designLight.colors)) {
-    if (!COLOR_TOKENS.some(([design]) => design === name)) {
-      differences.push(`DESIGN.md color ${name} has no runtime token`);
+  for (const [file, doc] of [
+    ["DESIGN.md", designLight],
+    ["DESIGN.dark.md", designDark],
+  ] as const) {
+    for (const name of Object.keys(doc.colors)) {
+      if (!COLOR_TOKENS.some(([design]) => design === name)) {
+        differences.push(`${file} color ${name} has no runtime token`);
+      }
     }
   }
 

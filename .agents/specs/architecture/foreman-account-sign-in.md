@@ -2,7 +2,7 @@
 
 ## Scope
 
-Covers the factory-owned account sign-in vertical slice: the five-row dsh console profile and plug-in protocol, the Hub's supervised single-attempt bridge, and the existing desktop console's sign-in, cancellation and manual retry/re-sign-in lifecycle. It excludes production Foreman turns, automatic credential-rejection recovery, desktop distribution and live provider/account operations.
+Covers the factory-owned account sign-in vertical slice: the five-row dsh console profile and plug-in protocol, the Hub's supervised single-attempt bridge, and the desktop sign-in, cancellation and manual retry/re-sign-in lifecycle removed with the native-shell cutover and owned by I-000301. It excludes production Foreman turns, automatic credential-rejection recovery, desktop distribution and live provider/account operations.
 
 The decision record (still `proposed`) is in `.agents/adr/proposed/architecture/2026-12-01-onboarding-foreman-account-sign-in.md`. Managed-runtime installation, home identity and process supervision are specified in `managed-dsh-runtime.md`.
 

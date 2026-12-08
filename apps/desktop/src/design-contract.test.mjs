@@ -70,6 +70,15 @@ test("a color present in one appearance only is a difference in both directions"
   assert.ok(missing.differences.some((difference) => difference.includes("theme dark is missing color ink")));
 });
 
+test("an extra color in DESIGN.dark.md alone is a difference", () => {
+  const designDark = parseDesign(read("../../DESIGN.dark.md"));
+  designDark.colors.extra = "#123456";
+  const report = reportWith({ designDark });
+  assert.ok(
+    report.differences.some((difference) => difference.includes("DESIGN.dark.md color extra has no runtime token")),
+  );
+});
+
 test("a scalar missing from DESIGN.dark.md is a difference", () => {
   const designDark = parseDesign(read("../../DESIGN.dark.md"));
   delete designDark.rounded.sm;
