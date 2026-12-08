@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
 import {
@@ -17,7 +18,9 @@ const sources = () => [
   { path: "App.tsx", text: read("App.tsx") },
   { path: "src/components/ReadinessHull.tsx", text: read("src/components/ReadinessHull.tsx") },
 ];
-const reportWith = ({ theme = JSON.parse(read("theme.json")), designDark = parseDesign(read("../../DESIGN.dark.md")), source = sources() } = {}) =>
+const manifest = () => JSON.parse(read("nsh.json"));
+const loadTheme = (path) => JSON.parse(readFileSync(resolve(app, path), "utf8"));
+const reportWith = ({ config = manifest(), theme = loadTheme(config.theme), designDark = parseDesign(read("../../DESIGN.dark.md")), source = sources() } = {}) =>
   checkDesignContract({
     theme,
     designLight: parseDesign(read("../../DESIGN.md")),
@@ -25,14 +28,61 @@ const reportWith = ({ theme = JSON.parse(read("theme.json")), designDark = parse
     sources: source,
   });
 
+function checkManifest(config) {
+  assert.equal(config.appearance, "system", "nsh.json appearance must follow the system");
+  return reportWith({ config });
+}
+
 test("the runtime theme, the hull's token usage and both DESIGN files agree", () => {
-  const report = reportWith();
+  const report = checkManifest(manifest());
   console.log(formatReport(report));
   assert.deepEqual(report.differences, []);
   assert.equal(report.colors, COLOR_TOKENS.length);
   assert.equal(report.values, COLOR_TOKENS.length * 2);
   assert.equal(report.tokens, SCALAR_TOKENS.length);
   assert.ok(report.references >= report.colors + report.tokens);
+});
+
+test("fixed appearance and a different configured theme are checked", () => {
+  const config = manifest();
+  assert.throws(() => checkManifest({ ...config, appearance: "dark" }), /appearance/);
+  const directory = mkdtempSync(join(tmpdir(), "nsh-theme-"));
+  try {
+    const alternate = join(directory, "theme.json");
+    const theme = loadTheme(config.theme);
+    theme.cssVars.light.surface = "#000000";
+    writeFileSync(alternate, JSON.stringify(theme));
+    const report = checkManifest({ ...config, theme: alternate });
+    assert.ok(report.differences.some((difference) => difference.includes("theme light surface is #000000")));
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("rendered badge and migration headings meet normal-text contrast in both themes", () => {
+  const theme = loadTheme(manifest().theme);
+  const hull = sources()[1].text;
+  const luminance = (hex) => {
+    assert.match(hex, /^#[0-9a-f]{6}$/i);
+    const channels = hex.slice(1).match(/../g).map((part) => {
+      const value = parseInt(part, 16) / 255;
+      return value <= 0.04045 ? value / 12.92 : ((value + 0.055) / 1.055) ** 2.4;
+    });
+    return channels[0] * 0.2126 + channels[1] * 0.7152 + channels[2] * 0.0722;
+  };
+  for (const id of ["host-state", "migration"]) {
+    const section = hull.match(new RegExp(`<View class=\"([^\"]*bg-[^\"]*)\">\\s*<Text testID=\"${id}\" class=\"([^\"]*)\"`));
+    assert.ok(section, `missing rendered colors for ${id}`);
+    const background = section[1].match(/\bbg-([\w-]+)/)?.[1];
+    const foreground = section[2].match(/(?:^|\s)text-([a-z][\w-]*)/)?.[1];
+    assert.ok(background && foreground, `missing token for ${id}`);
+    for (const appearance of ["light", "dark"]) {
+      const colors = theme.cssVars[appearance];
+      const values = [luminance(colors[foreground]), luminance(colors[background])].sort((a, b) => a - b);
+      const ratio = (values[1] + 0.05) / (values[0] + 0.05);
+      assert.ok(ratio >= 4.5, `${id} ${appearance}: ${ratio.toFixed(2)}:1`);
+    }
+  }
 });
 
 test("a drifted value, an unnamed token and a raw color are differences", () => {

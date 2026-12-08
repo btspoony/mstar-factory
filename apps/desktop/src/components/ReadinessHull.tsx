@@ -1,12 +1,9 @@
 import { Text, View, type Accessor } from "nsh";
+import type { LoginState } from "../login";
 import { hostReadiness } from "../readiness";
 import { shortcutState, type ShortcutState } from "../shortcut";
 
 const TITLE = "Morning Star Factory";
-const CONSOLE_SHORTCUT = "mod+alt+m";
-
-/** The user's start-at-login state, as the system reported it. */
-export type LoginState = "pending" | "on" | "off" | "unavailable";
 
 const SHORTCUT_TEXT: Record<ShortcutState, string> = {
   pending: "快捷键:正在向系统注册",
@@ -16,6 +13,7 @@ const SHORTCUT_TEXT: Record<ShortcutState, string> = {
 
 const LOGIN_TEXT: Record<LoginState, string> = {
   pending: "开机启动:读取中",
+  applying: "开机启动:正在应用",
   on: "开机启动:已开启",
   off: "开机启动:已关闭",
   unavailable: "开机启动:不可用",
@@ -23,6 +21,7 @@ const LOGIN_TEXT: Record<LoginState, string> = {
 
 export interface ReadinessHullProps {
   readonly login: Accessor<LoginState>;
+  readonly shortcut: string;
   readonly onToggleLogin: () => void;
   readonly onHide: () => void;
   readonly onQuit: () => void;
@@ -38,13 +37,13 @@ export function ReadinessHull(props: ReadinessHullProps) {
       <Text class="text-(length:--text-heading) font-semibold text-ink">{TITLE}</Text>
       <View class="flex-row items-center gap-2">
         <View class="rounded-(--radius-full) bg-bubble px-2 py-1">
-          <Text testID="host-state" class="text-(length:--text-label) font-semibold text-accent">
+          <Text testID="host-state" class="text-(length:--text-label) font-semibold text-ink">
             Host ready
           </Text>
         </View>
         <Text class="text-(length:--text-copy) text-ink-dim">主机:NSH 已就绪</Text>
       </View>
-      <Text class="text-(length:--text-label) text-ink-faint">{`快捷键 ${CONSOLE_SHORTCUT}`}</Text>
+      <Text class="text-(length:--text-label) text-ink-faint">{`快捷键 ${props.shortcut}`}</Text>
       <View class="rounded-(--radius-md) border border-edge bg-surface-raised p-3">
         <Text
           testID="shortcut"
@@ -56,6 +55,7 @@ export function ReadinessHull(props: ReadinessHullProps) {
           testID="login"
           role="button"
           accessibilityLabel="开机启动"
+          disabled={props.login() !== "on" && props.login() !== "off"}
           onPress={props.onToggleLogin}
           class="mt-2 self-start rounded-(--radius-sm) border border-edge-strong px-3 py-2 focus-visible:ring-2 focus-visible:ring-accent"
         >
@@ -65,7 +65,7 @@ export function ReadinessHull(props: ReadinessHullProps) {
         </View>
       </View>
       <View class="rounded-(--radius-lg) border border-warn bg-bubble p-3">
-        <Text testID="migration" class="text-(length:--text-label) font-semibold text-warn">
+        <Text testID="migration" class="text-(length:--text-label) font-semibold text-ink">
           运行期迁移未完成 (Runtime migration incomplete)
         </Text>
         <Text class="text-(length:--text-copy) text-ink-dim">运行期未迁移(迁移完成后消失):</Text>

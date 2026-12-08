@@ -3,6 +3,9 @@
   "include": [
     "App.tsx",
     "App.test.tsx",
+    "App.lifecycle.test.ts",
+    "src/login.ts",
+    "src/login.test.ts",
     "src/readiness.ts",
     "src/readiness.test.ts",
     "src/shortcut.ts",

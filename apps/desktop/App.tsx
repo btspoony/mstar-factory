@@ -1,30 +1,25 @@
-import { effect, mount, signal } from "nsh";
+import { effect, mount } from "nsh";
 import { Application, Tray, Window, type WindowRef } from "nsh/desktop";
-import { ReadinessHull, type LoginState } from "./src/components/ReadinessHull";
+import { ReadinessHull } from "./src/components/ReadinessHull";
+import { createLoginControl } from "./src/login";
 import { registerShortcut } from "./src/shortcut";
 
 const TITLE = "Morning Star Factory";
 const CONSOLE = "console";
 const CONSOLE_SHORTCUT = "mod+alt+m";
 
-const login = signal<LoginState>("pending");
+const login = createLoginControl(Application);
 
 let consoleWindow: WindowRef | null = null;
 
 /** Brings the console to the front: the tray's Open Console and the system's
  * reopen both go through here. */
 function openConsole() {
+  void login.refresh();
   consoleWindow?.show();
   consoleWindow?.focus();
 }
 
-/** The user's own start-at-login switch; the system may refuse it. */
-function toggleLogin() {
-  const next = login() !== "on";
-  Application.setLaunchAtLogin(next)
-    .then(() => login.set(next ? "on" : "off"))
-    .catch(() => login.set("unavailable"));
-}
 
 function Shell() {
   effect(() => {
@@ -38,9 +33,7 @@ function Shell() {
     });
     Application.on("reopen", openConsole);
     registerShortcut(CONSOLE_SHORTCUT, openConsole);
-    Application.launchAtLogin()
-      .then((on) => login.set(on ? "on" : "off"))
-      .catch(() => login.set("unavailable"));
+    void login.refresh();
   });
   return null;
 }
@@ -60,8 +53,9 @@ mount(() => (
       onClosePress={() => consoleWindow?.hide()}
     >
       <ReadinessHull
-        login={login}
-        onToggleLogin={toggleLogin}
+        login={login.state}
+        shortcut={CONSOLE_SHORTCUT}
+        onToggleLogin={login.toggle}
         onHide={() => consoleWindow?.hide()}
         onQuit={() => Application.quit()}
       />

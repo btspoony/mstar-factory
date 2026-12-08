@@ -139,7 +139,5 @@ revealed with their context.
 
 ## Voice & Content
 
-Every panel string comes from the conversation presentation contract in
-`.agents/specs/architecture/foreman-conversation.md`; this document does not restate them. Errors
-state what happened and what to do next, in-progress states use the ellipsis character, and no live
-tool result is claimed.
+The current readiness console owns its displayed copy. Errors state what happened and what to do
+next; in-progress states use the ellipsis character; no live tool result is claimed.

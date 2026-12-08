@@ -35,6 +35,7 @@ jobs:
           cd apps/desktop
           nsh test App.lifecycle.test.ts
           nsh test src/shortcut.test.ts
+          nsh test src/login.test.ts
       - run: pnpm typecheck
       # The desktop's lifecycle tests open platform windows; the macOS job runs them.
       - run: pnpm -r --filter '!@mstar-factory/desktop' test
@@ -93,10 +94,21 @@ jobs:
           assert caps["fs"] == {"read": [], "write": []}, caps["fs"]
           assert caps["network"] == {"hosts": [], "http": []}, caps["network"]
           PY
+      - name: Archive and verify the local ad-hoc signed app
+        run: |
+          set -euo pipefail
+          APP="apps/desktop/.nsh/out/Morning Star Factory.app"
+          ARCHIVE="apps/desktop/.nsh/out/mstar-desktop-macos.zip"
+          EXECUTABLE="$(plutil -extract CFBundleExecutable raw "$APP/Contents/Info.plist")"
+          test -x "$APP/Contents/MacOS/$EXECUTABLE"
+          ditto -c -k --sequesterRsrc --keepParent "$APP" "$ARCHIVE"
+          mkdir -p "$RUNNER_TEMP/mstar-desktop-extracted"
+          ditto -x -k "$ARCHIVE" "$RUNNER_TEMP/mstar-desktop-extracted"
+          test -x "$RUNNER_TEMP/mstar-desktop-extracted/$(basename "$APP")/Contents/MacOS/$EXECUTABLE"
       - uses: actions/upload-artifact@v4
         with:
           name: mstar-desktop-macos
-          path: apps/desktop/.nsh/out
+          path: apps/desktop/.nsh/out/mstar-desktop-macos.zip
           if-no-files-found: error
 
   e2e:
