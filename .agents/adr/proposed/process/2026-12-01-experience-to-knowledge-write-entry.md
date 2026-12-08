@@ -1,6 +1,6 @@
 # ADR: Debugging experience reaches Knowledge documents only through the public write entry, after the owner confirms
 
-Status: proposed — awaiting Mindcore binding changes; the document write entry is proposed in Mindcore and unreleased through the TypeScript binding, so the factory's write path is fixed now and built when gap 4 lands; the writer it defers to is decided by `proposed/architecture/2026-12-08-mindcore-delivery-as-an-nshm.md`, whose Rust facade reaches the Knowledge write path the TypeScript binding does not.
+Status: proposed — awaiting Mindcore binding changes; the document write entry is proposed in Mindcore and unreleased through the TypeScript binding, so the factory's write path is fixed now and built when gap 4 lands; the writer it defers to is decided by `proposed/architecture/2026-12-08-mindcore-delivery-as-an-nshm.md`, whose export list includes the Knowledge document write path.
 Date: 2026-12-01
 Depends on: rejected/architecture/2026-12-01-factory-mindcore-delivery-form.md (who performs the write), proposed/architecture/2026-12-01-factory-as-mindcore-tenant.md (where the document lives)
 
