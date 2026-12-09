@@ -1064,6 +1064,121 @@ describe("owned Node runtime", () => {
     expect(readdirSync(join(stateDir, "runtime", "releases"))).toEqual([releaseName]);
   });
 
+  /**
+   * The child environment's caller-derived keys. The child shell exports `PWD` and `SHLVL` itself and
+   * the macOS runtime adds `__CF_USER_TEXT_ENCODING` when a process starts, so those three carry no
+   * caller value and are left out of the comparison.
+   */
+  function childEnvironmentKeys(env: Record<string, string>): string[] {
+    const own = new Set(["PWD", "SHLVL", "__CF_USER_TEXT_ENCODING"]);
+    return Object.keys(env)
+      .filter((key) => !own.has(key))
+      .sort();
+  }
+
+  it("starts the CLI with only the state directory and the caller's own path settings", { timeout: 60_000 }, async () => {
+    const root = fixtureRoot("child-env-root");
+    const stateDir = join(base, "child-env-state");
+    await installOwnedNode(stateDir);
+    const record = join(base, "child-env.json");
+    // The verified fast path execs this file: it records the argv and the environment it was started
+    // with, so the handoff's child environment is observed, not assumed.
+    writeFileSync(
+      join(root, "src", "cli.ts"),
+      [
+        'import { writeFileSync } from "node:fs";',
+        `writeFileSync(${JSON.stringify(record)}, JSON.stringify({ argv: process.argv.slice(2), env: process.env }));`,
+        "",
+      ].join("\n"),
+    );
+    const home = join(base, "child-env-home");
+    const tarMarker = join(base, "child-env-tar-ran");
+    const result = await runShell(
+      root,
+      ["status", "--json"],
+      shellEnv(stateDir, {
+        TMPDIR: base,
+        HOME: home,
+        // Everything a caller may have exported: tool controls, interpreter hooks, loader paths and
+        // one value the product never reads. None of it may reach the CLI.
+        TAR_OPTIONS: `--checkpoint=1 --checkpoint-action=exec=/usr/bin/touch ${tarMarker}`,
+        NODE_OPTIONS: "--require /nonexistent/hook.js",
+        PERL5OPT: "-Mnonexistent",
+        LD_PRELOAD: "/nonexistent/lib.so",
+        BASH_ENV: "/nonexistent/env.sh",
+        UNRELATED_CALLER_VALUE: "must not reach the child",
+      }),
+      60_000,
+    );
+    expect(result.stderr).toBe("");
+    expect(result.code).toBe(0);
+
+    const recorded = JSON.parse(readFileSync(record, "utf8")) as { argv: string[]; env: Record<string, string> };
+    // The caller's own argv arrives untouched.
+    expect(recorded.argv).toEqual(["status", "--json"]);
+    // Only the state directory, the fixed PATH and the caller's own home and temporary directory
+    // reach the CLI. No optional Hub setting was exported, so none appears — not even empty.
+    expect(childEnvironmentKeys(recorded.env)).toEqual(["HOME", "MSTAR_HUB_STATE_DIR", "PATH", "TMPDIR"]);
+    expect(recorded.env.MSTAR_HUB_STATE_DIR).toBe(stateDir);
+    expect(recorded.env.PATH).toBe("/usr/bin:/bin");
+    expect(recorded.env.HOME).toBe(home);
+    expect(recorded.env.TMPDIR).toBe(base);
+    expect(existsSync(tarMarker)).toBe(false);
+    expect(decoyRuns()).toEqual([]);
+
+    // The optional Hub settings do cross, and only when the caller set them.
+    const lockDir = join(base, "child-env-lock");
+    const forwarded = await runShell(
+      root,
+      ["status", "--json"],
+      shellEnv(stateDir, {
+        TMPDIR: base,
+        HOME: home,
+        MSTAR_DSH_HOME: join(base, "child-env-dsh"),
+        MSTAR_HUB_PORT: "0",
+        MSTAR_LOCK_DIR: lockDir,
+      }),
+      60_000,
+    );
+    expect(forwarded.code).toBe(0);
+    const settings = JSON.parse(readFileSync(record, "utf8")) as { env: Record<string, string> };
+    expect(childEnvironmentKeys(settings.env)).toEqual([
+      "HOME",
+      "MSTAR_DSH_HOME",
+      "MSTAR_HUB_PORT",
+      "MSTAR_HUB_STATE_DIR",
+      "MSTAR_LOCK_DIR",
+      "PATH",
+      "TMPDIR",
+    ]);
+    expect(settings.env.MSTAR_DSH_HOME).toBe(join(base, "child-env-dsh"));
+    expect(settings.env.MSTAR_HUB_PORT).toBe("0");
+    expect(settings.env.MSTAR_LOCK_DIR).toBe(lockDir);
+  });
+
+  // GNU tar honors `TAR_OPTIONS`; the extraction tools must never see it. bsdtar ignores the
+  // variable, so the case runs where the control is effective.
+  it.runIf(process.platform === "linux")("drops caller tar controls from the extraction tools", { timeout: 300_000 }, async () => {
+    const root = fixtureRoot("tar-control-root");
+    const stateDir = join(base, "tar-control-state");
+    const marker = join(base, "tar-control-ran");
+    const result = await runShell(
+      root,
+      ["runtime", "install", "--json"],
+      shellEnv(stateDir, {
+        TMPDIR: base,
+        TAR_OPTIONS: `--checkpoint=1 --checkpoint-action=exec=/usr/bin/touch ${marker}`,
+      }),
+      300_000,
+    );
+
+    expect(result.stderr).toBe("");
+    expect(result.code).toBe(0);
+    expect((JSON.parse(result.stdout) as InstallOutput).status).toBe("satisfied");
+    // The action never ran: the archive was listed and extracted without the caller's tar options.
+    expect(existsSync(marker)).toBe(false);
+  });
+
   it("refuses a checksum mismatch before any candidate byte executes", async () => {
     const root = fixtureRoot("mismatch-root");
     const stateDir = join(base, "shell-mismatch-state");

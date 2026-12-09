@@ -28,14 +28,21 @@ hub serve                       # install/verify, then run the full startup
 - The launcher pins its tool environment before any external command: `PATH=/usr/bin:/bin` is
   assigned and exported, so the downloader (`/usr/bin/curl`, 10 s connect / 300 s total), the digest
   tool, `tar`, `perl`, `id` and `chflags` are fixed system binaries and never one the caller's
-  `PATH` puts first. It also unsets the inherited interpreter/loader controls — `NODE_OPTIONS`,
-  `NODE_PATH`, `PERL5OPT`, `PERL5LIB`, `LD_PRELOAD`, `LD_LIBRARY_PATH`, `DYLD_INSERT_LIBRARIES`,
-  `DYLD_LIBRARY_PATH`, `BASH_ENV` and `ENV` — before starting any child, so no verification tool or
-  Node child inherits them. The already-started shell cannot sanitize its own loader; the guarantee
-  is about the children it starts. It downloads `https://nodejs.org/dist/v24.23.0/...` into a work
-  directory the downloader knows, copies that file once into a private spool directory created
-  only after the download, and seals the copy read-only (`0400`, plus `chflags uchg` on macOS, where
-  a failure to set the flag refuses the run).
+  `PATH` puts first. Every one of those tools starts through `tool` — `/usr/bin/env -i` carrying
+  only the fixed `PATH`, `HOME` and `TMPDIR` — so nothing the caller exported (a `TAR_OPTIONS`
+  action, an interpreter hook, a loader path) reaches a verification, extraction or settlement
+  tool. `/usr/bin/curl` is the one transport command and keeps the caller's proxy variables. The
+  owned Node child starts the same way: `run_cli` empties the environment and passes only `PATH`,
+  `HOME`, `TMPDIR`, `MSTAR_HUB_STATE_DIR` and — when the caller set them — `MSTAR_DSH_HOME`,
+  `MSTAR_HUB_PORT` and `MSTAR_LOCK_DIR`, then execs `src/cli.ts` with the caller's argv. The
+  interpreter/loader controls (`NODE_OPTIONS`, `NODE_PATH`, `PERL5OPT`, `PERL5LIB`, `LD_PRELOAD`,
+  `LD_LIBRARY_PATH`, `DYLD_INSERT_LIBRARIES`, `DYLD_LIBRARY_PATH`, `BASH_ENV`, `ENV`) and the
+  shell's own `CDPATH` are also unset outright, so neither a started child nor a `cd` this launcher
+  runs can be redirected by the caller; the guarantee is about the children the launcher starts, not
+  about sanitizing the loader of the shell that already runs. It downloads
+  `https://nodejs.org/dist/v24.23.0/...` into a work directory the downloader knows, copies that
+  file once into a private spool directory created only after the download, and seals the copy
+  read-only (`0400`, plus `chflags uchg` on macOS, where a failure to set the flag refuses the run).
 - The download is never what runs: the launcher opens the **sealed copy** once and works from that
   single descriptor — hashes it, compares the digest, rewinds, lists the archive, rewinds again and
   extracts with the system `tar`. Verification comes **first**; nothing is listed, extracted or
@@ -120,7 +127,9 @@ hub serve                       # install/verify, then run the full startup
 
 `tests/e2e/owned-runtime.e2e.ts` proves the entry and the launch chain in two layers, and
 `src/launcher.test.ts` asserts statically that the shipped script pins `PATH=/usr/bin:/bin`, has no
-`command -v`, runs only the absolute `/usr/bin/curl`, and reads no test archive/URL variable.
+`command -v`, runs only the absolute `/usr/bin/curl`, reads no test archive/URL variable, starts
+every external command through the one `tool` wrapper and both interpreter handoffs through
+`run_cli`.
 
 - **Shipped package (`packages/hub/bin/hub` directly):** `--help`, the selection admission, the
   startup-control sanitization and the refusals. The test builds an installer-shaped state from the exact local Node distribution — the
@@ -147,7 +156,12 @@ hub serve                       # install/verify, then run the full startup
   repair: a damaged selection (tampered or symlinked interpreter) is refused and rebuilt from the
   local archive into a new verified generation, the damaged release is preserved and reported as
   `recovery:`, and a repeat run reuses the generation without another download. `PERL5OPT`/
-  `PERL5LIB` pointing at a marker module prove the bootstrap's perl runs sanitized, and a
+  `PERL5LIB` pointing at a marker module prove the bootstrap's perl runs sanitized, a fixture
+  `src/cli.ts` records the handoff's child environment (with `TAR_OPTIONS`, `NODE_OPTIONS`,
+  `PERL5OPT`, `LD_PRELOAD`, `BASH_ENV` and an unrelated value exported, the CLI sees only `HOME`,
+  `MSTAR_HUB_STATE_DIR`, `PATH`, `TMPDIR` and the optional Hub settings, with its argv untouched),
+  and on Linux an install run with a `--checkpoint-action=exec` in `TAR_OPTIONS` proves the
+  extraction tools never see it (bsdtar ignores the variable, so that case is Linux-only), and a
   self-consistent forged selection (marker digest matching its own malicious executable) is
   rejected and rebuilt through `reuse: false` without ever running the stand-in. It also covers an
   extracted interpreter that is not the committed executable, a sealed copy changed after its hash,

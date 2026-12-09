@@ -14,31 +14,56 @@ export PATH
 # The shell is already running, so it cannot sanitize its own loader; every verification tool and
 # every Node child it starts is started without these interpreter/loader injection controls.
 for injected in NODE_OPTIONS NODE_PATH PERL5OPT PERL5LIB LD_PRELOAD LD_LIBRARY_PATH \
-  DYLD_INSERT_LIBRARIES DYLD_LIBRARY_PATH BASH_ENV ENV; do
+  DYLD_INSERT_LIBRARIES DYLD_LIBRARY_PATH BASH_ENV ENV CDPATH; do
   unset "$injected"
 done
+
+# Every verification, extraction and settlement tool runs in a minimal, fixed environment: only the
+# system PATH, the caller's home and the temporary directory. Nothing a caller exported — tar
+# actions, interpreter hooks, loader paths — can reach these tools.
+tool() {
+  /usr/bin/env -i PATH=/usr/bin:/bin HOME="${HOME:-/}" TMPDIR="${TMPDIR:-/tmp}" "$@"
+}
+
+# The final CLI starts in the same minimal environment: only the state directory and the optional Hub
+# settings reach it, and the owned Node runs cli.ts with the caller's own argv.
+run_cli() {
+  run_node=$1
+  shift
+  exec /usr/bin/env -i PATH=/usr/bin:/bin HOME="${HOME:-/}" TMPDIR="${TMPDIR:-/tmp}" \
+    MSTAR_HUB_STATE_DIR="$state" \
+    MSTAR_DSH_HOME="${MSTAR_DSH_HOME:-}" \
+    MSTAR_HUB_PORT="${MSTAR_HUB_PORT:-}" \
+    MSTAR_LOCK_DIR="${MSTAR_LOCK_DIR:-}" \
+    /bin/sh -c '
+      [ -n "$MSTAR_DSH_HOME" ] || unset MSTAR_DSH_HOME
+      [ -n "$MSTAR_HUB_PORT" ] || unset MSTAR_HUB_PORT
+      [ -n "$MSTAR_LOCK_DIR" ] || unset MSTAR_LOCK_DIR
+      exec "$@"
+    ' sh "$run_node" "$root/src/cli.ts" "$@"
+}
 
 # The package root, through any symlink in the invoked bin path.
 self=$0
 while [ -L "$self" ]; do
-  linked=$(readlink "$self")
+  linked=$(tool readlink "$self")
   case $linked in
     /*) self=$linked ;;
-    *) self=$(dirname "$self")/$linked ;;
+    *) self=$(tool dirname "$self")/$linked ;;
   esac
 done
-root=$(cd "$(dirname "$self")/.." && pwd -P)
+root=$(cd "$(tool dirname "$self")/.." && pwd -P)
 
 usage_file=$root/src/cli-usage.txt
 manifest=$root/src/node-runtime-release.txt
 
 # `--help` and the bare invocation are answered from the one usage text, before any interpreter.
 if [ "$#" -eq 0 ]; then
-  cat "$usage_file"
+  tool cat "$usage_file"
   exit 2
 fi
 if [ "$#" -eq 1 ] && [ "$1" = "--help" ]; then
-  cat "$usage_file"
+  tool cat "$usage_file"
   exit 0
 fi
 
@@ -74,17 +99,17 @@ case $state in
 esac
 
 platform=
-case $(uname -s) in
+case $(tool uname -s) in
   Darwin) platform=darwin ;;
   Linux) platform=linux ;;
 esac
 arch=
-case $(uname -m) in
+case $(tool uname -m) in
   arm64 | aarch64) arch=arm64 ;;
   x86_64 | amd64) arch=x64 ;;
 esac
 if [ -z "$platform" ] || [ -z "$arch" ]; then
-  printf '%s\n' "hub: NODE_RUNTIME_PLATFORM_UNSUPPORTED: no Node build is committed for $(uname -s)-$(uname -m)" >&2
+  printf '%s\n' "hub: NODE_RUNTIME_PLATFORM_UNSUPPORTED: no Node build is committed for $(tool uname -s)-$(tool uname -m)" >&2
   exit 1
 fi
 target=$platform-$arch
@@ -129,17 +154,17 @@ if [ ! -x /usr/bin/perl ]; then
   exit 1
 fi
 
-own_uid=$(/usr/bin/id -u)
+own_uid=$(tool /usr/bin/id -u)
 
 # The streaming SHA-256 of one file, or a failure status.
 sha256_of() {
-  if ! line=$($sha_command $sha_options "$1" 2>/dev/null); then return 1; fi
+  if ! line=$(tool "$sha_command" $sha_options "$1" 2>/dev/null); then return 1; fi
   printf '%s' "${line%% *}"
 }
 
 # "<mode> <owner uid>" for one path, inspected without following a symbolic link.
 path_identity() {
-  listing=$(ls -lnd "$1" 2>/dev/null || true)
+  listing=$(tool ls -lnd "$1" 2>/dev/null || true)
   if [ -z "$listing" ]; then
     return 1
   fi
@@ -179,7 +204,7 @@ owned_file() {
 # `bin/node` must be the regular executable whose digest that record holds. A selection that fails
 # any check is repaired from the verified archive, never executed to find out what it is.
 name=
-linked=$(readlink "$state/runtime/node" 2>/dev/null || true)
+linked=$(tool readlink "$state/runtime/node" 2>/dev/null || true)
 case $linked in
   releases/*) candidate=${linked#releases/} ;;
   *) candidate= ;;
@@ -205,8 +230,8 @@ if [ -n "$name" ] && [ "$linked" = "releases/$name" ]; then
     owned_dir "$release/lib" && owned_dir "$release/lib/node_modules" &&
     owned_dir "$release/lib/node_modules/npm" && owned_dir "$release/lib/node_modules/npm/bin" &&
     owned_file "$node" && [ -x "$node" ] && owned_file "$marker" && owned_file "$npm_cli"; then
-    marker_text=$(cat "$marker" 2>/dev/null || true)
-    executable_sha256=$(printf '%s' "$marker_text" | sed -n 's/.*"executableSha256":"\([0-9a-f]\{64\}\)".*/\1/p' || true)
+    marker_text=$(tool cat "$marker" 2>/dev/null || true)
+    executable_sha256=$(printf '%s' "$marker_text" | tool sed -n 's/.*"executableSha256":"\([0-9a-f]\{64\}\)".*/\1/p' || true)
     # The installer writes this exact one-line record, and the interpreter digest it holds must be
     # the committed official one: a reordered, repeated, partial or forged marker is not a selection
     # this launcher trusts, and falling back to the archive is always safe.
@@ -226,9 +251,9 @@ if [ -n "$name" ] && [ "$linked" = "releases/$name" ]; then
       fi
       if [ -n "$canonical_node" ] && [ -f "$canonical_node" ] && [ ! -L "$canonical_node" ] &&
         computed=$(sha256_of "$canonical_node") && [ "$computed" = "$executable_sha256" ]; then
-        found=$("$canonical_node" --version 2>/dev/null || true)
+        found=$(tool "$canonical_node" --version 2>/dev/null || true)
         if [ "$found" = "v$pinned" ]; then
-          exec "$canonical_node" "$root/src/cli.ts" "$@"
+          run_cli "$canonical_node" "$@"
         fi
       fi
     fi
@@ -242,10 +267,10 @@ fi
 # know, and the extracted interpreter itself must hash to the committed official executable digest
 # before anything runs it. Settlement removes an entry only while it is still the very entry this
 # run created, non-recursively, and reports anything else.
-work=$(mktemp -d "${TMPDIR:-/tmp}/mstar-hub-node.XXXXXX")
-work_inode=$(ls -di "$work")
+work=$(tool mktemp -d "${TMPDIR:-/tmp}/mstar-hub-node.XXXXXX")
+work_inode=$(tool ls -di "$work")
 work_inode=${work_inode%% *}
-work_parent=$(cd "$(dirname "$work")" && pwd -P)
+work_parent=$(cd "$(tool dirname "$work")" && pwd -P)
 download=$work/node-v$pinned-$target.tar.gz
 download_inode=
 spool=
@@ -267,7 +292,7 @@ extract_parent=
 
 # The inode of one path, or a failure status when it cannot be read.
 inode_of() {
-  listing=$(ls -di "$1" 2>/dev/null || true)
+  listing=$(tool ls -di "$1" 2>/dev/null || true)
   if [ -z "$listing" ]; then
     return 1
   fi
@@ -281,15 +306,15 @@ still_anchored() {
   [ -d "$1" ] && [ ! -L "$1" ] || return 1
   current=$(inode_of "$1") || return 1
   [ "$current" = "$2" ] || return 1
-  [ "$(cd "$(dirname "$1")" 2>/dev/null && pwd -P || true)" = "$3" ]
+  [ "$(cd "$(tool dirname "$1")" 2>/dev/null && pwd -P || true)" = "$3" ]
 }
 
 # "<inode> <path>" for every entry under one root, in one bulk read.
 record_identities() {
   if [ "$platform" = "darwin" ]; then
-    /usr/bin/find "$1" -exec /usr/bin/stat -f '%i %N' {} + 2>/dev/null
+    tool /usr/bin/find "$1" -exec /usr/bin/stat -f '%i %N' {} + 2>/dev/null
   else
-    /usr/bin/find "$1" -exec /usr/bin/stat -c '%i %n' {} + 2>/dev/null
+    tool /usr/bin/find "$1" -exec /usr/bin/stat -c '%i %n' {} + 2>/dev/null
   fi
 }
 
@@ -307,7 +332,7 @@ remove_owned_file() {
     printf '%s\n' "hub: recovery: $1 (not the file this run created; preserved for review)" >&2
     return 0
   fi
-  if ! rm -f -- "$1" 2>/dev/null; then
+  if ! tool rm -f -- "$1" 2>/dev/null; then
     printf '%s\n' "hub: cleanup: $1 (could not be removed)" >&2
   fi
 }
@@ -332,8 +357,8 @@ settle_extraction() {
     return 0
   fi
   paths_inode=$(inode_of "$paths_file") || paths_inode=
-  if ! /usr/bin/sort "$identities_file" "$current_file" | /usr/bin/uniq -d |
-    /usr/bin/sed -n 's/^[0-9][0-9]* //p' | /usr/bin/sort -r >>"$paths_file" 2>/dev/null; then
+  if ! tool /usr/bin/sort "$identities_file" "$current_file" | tool /usr/bin/uniq -d |
+    tool /usr/bin/sed -n 's/^[0-9][0-9]* //p' | tool /usr/bin/sort -r >>"$paths_file" 2>/dev/null; then
     printf '%s\n' "hub: recovery: $extract (its entry identities could not be compared; preserved for review)" >&2
     return 0
   fi
@@ -343,26 +368,26 @@ settle_extraction() {
     if [ -L "$path" ] || [ -f "$path" ]; then
       set -- "$@" "$path"
       if [ "$#" -ge 100 ]; then
-        rm -f -- "$@" 2>/dev/null || :
+        tool rm -f -- "$@" 2>/dev/null || :
         set --
       fi
     fi
   done <"$paths_file"
   if [ "$#" -gt 0 ]; then
-    rm -f -- "$@" 2>/dev/null || :
+    tool rm -f -- "$@" 2>/dev/null || :
   fi
   set --
   while IFS= read -r path; do
     if [ -d "$path" ] && [ ! -L "$path" ]; then
       set -- "$@" "$path"
       if [ "$#" -ge 100 ]; then
-        rmdir -- "$@" 2>/dev/null || :
+        tool rmdir -- "$@" 2>/dev/null || :
         set --
       fi
     fi
   done <"$paths_file"
   if [ "$#" -gt 0 ]; then
-    rmdir -- "$@" 2>/dev/null || :
+    tool rmdir -- "$@" 2>/dev/null || :
   fi
 }
 
@@ -371,7 +396,7 @@ settle() {
   if [ -n "${extract:-}" ]; then
     if still_anchored "$extract" "$extract_inode" "$extract_parent"; then
       settle_extraction
-      if ! rmdir -- "$extract" 2>/dev/null && { [ -e "$extract" ] || [ -L "$extract" ]; }; then
+      if ! tool rmdir -- "$extract" 2>/dev/null && { [ -e "$extract" ] || [ -L "$extract" ]; }; then
         printf '%s\n' "hub: recovery: $extract (entries this run did not create were preserved; remove them after review)" >&2
       fi
     else
@@ -382,14 +407,14 @@ settle() {
   if [ -n "${spool:-}" ]; then
     if still_anchored "$spool" "$spool_inode" "$spool_parent"; then
       if [ "$platform" = "darwin" ] && [ -e "$sealed" ]; then
-        /usr/bin/chflags nouchg "$sealed" 2>/dev/null || :
+        tool /usr/bin/chflags nouchg "$sealed" 2>/dev/null || :
       fi
       remove_owned_file "$sealed" "$sealed_inode"
       remove_owned_file "$entries_file" "$entries_inode"
       remove_owned_file "$identities_file" "$identities_inode"
       remove_owned_file "$current_file" "$current_inode"
       remove_owned_file "$paths_file" "$paths_inode"
-      if ! rmdir -- "$spool" 2>/dev/null; then
+      if ! tool rmdir -- "$spool" 2>/dev/null; then
         printf '%s\n' "hub: recovery: $spool (entries this run did not create were preserved; remove them after review)" >&2
       fi
     else
@@ -400,7 +425,7 @@ settle() {
   if [ -n "${work:-}" ]; then
     if still_anchored "$work" "$work_inode" "$work_parent"; then
       remove_owned_file "$download" "$download_inode"
-      if ! rmdir -- "$work" 2>/dev/null; then
+      if ! tool rmdir -- "$work" 2>/dev/null; then
         printf '%s\n' "hub: recovery: $work (entries this run did not create were preserved; remove them after review)" >&2
       fi
     else
@@ -435,27 +460,27 @@ fi
 
 # The authenticated copy: a private directory created only now, so the downloader never learns it,
 # and a read-only copy created exclusively.
-spool=$(mktemp -d "${TMPDIR:-/tmp}/mstar-hub-spool.XXXXXX")
-spool_inode=$(ls -di "$spool")
+spool=$(tool mktemp -d "${TMPDIR:-/tmp}/mstar-hub-spool.XXXXXX")
+spool_inode=$(tool ls -di "$spool")
 spool_inode=${spool_inode%% *}
-spool_parent=$(cd "$(dirname "$spool")" && pwd -P)
+spool_parent=$(cd "$(tool dirname "$spool")" && pwd -P)
 sealed=$spool/node-v$pinned-$target.tar.gz
 entries_file=$spool/entries.txt
 identities_file=$spool/identities.txt
 current_file=$spool/current.txt
 paths_file=$spool/paths.txt
-if ! (set -C && cat "$download" >"$sealed") 2>/dev/null; then
+if ! (set -C && tool cat "$download" >"$sealed") 2>/dev/null; then
   printf '%s\n' "hub: NODE_RUNTIME_DOWNLOAD_FAILED: $download could not be spooled" >&2
   exit 1
 fi
-if ! chmod 400 "$sealed" || ! owned_file "$sealed"; then
+if ! tool chmod 400 "$sealed" || ! owned_file "$sealed"; then
   printf '%s\n' "hub: NODE_RUNTIME_DOWNLOAD_FAILED: $sealed could not be sealed" >&2
   exit 1
 fi
 if [ "$platform" = "darwin" ]; then
   # The user-immutable flag stops an accidental in-place write; it is a speed bump, not a
   # same-user boundary, so it must be set or the run refuses.
-  if ! /usr/bin/chflags uchg "$sealed" 2>/dev/null; then
+  if ! tool /usr/bin/chflags uchg "$sealed" 2>/dev/null; then
     printf '%s\n' "hub: NODE_RUNTIME_FAILED: $sealed could not be made immutable" >&2
     exit 1
   fi
@@ -463,11 +488,11 @@ fi
 sealed_inode=$(inode_of "$sealed") || sealed_inode=
 
 # The extraction root: empty, private, and created after the download finished.
-extract=$(mktemp -d "${TMPDIR:-/tmp}/mstar-hub-extract.XXXXXX")
-extract_inode=$(ls -di "$extract")
+extract=$(tool mktemp -d "${TMPDIR:-/tmp}/mstar-hub-extract.XXXXXX")
+extract_inode=$(tool ls -di "$extract")
 extract_inode=${extract_inode%% *}
-extract_parent=$(cd "$(dirname "$extract")" && pwd -P)
-if [ -n "$(ls -A "$extract")" ]; then
+extract_parent=$(cd "$(tool dirname "$extract")" && pwd -P)
+if [ -n "$(tool ls -A "$extract")" ]; then
   printf '%s\n' "hub: NODE_RUNTIME_PATH_UNSAFE: $extract is not empty" >&2
   exit 1
 fi
@@ -479,7 +504,7 @@ fi
 # One descriptor on the sealed copy: hash it, compare, then rewind and extract from the same
 # descriptor. Verification precedes listing and extraction, and nothing runs before it matches.
 exec 3<"$sealed"
-if ! computed=$($sha_command $sha_options <&3 2>/dev/null); then
+if ! computed=$(tool "$sha_command" $sha_options <&3 2>/dev/null); then
   printf '%s\n' "hub: NODE_RUNTIME_FAILED: $sealed could not be hashed" >&2
   exit 1
 fi
@@ -488,7 +513,7 @@ if [ "$computed" != "$digest" ]; then
   printf '%s\n' "hub: NODE_RUNTIME_CHECKSUM_MISMATCH: expected $digest, downloaded $computed" >&2
   exit 1
 fi
-if ! /usr/bin/perl -e 'seek(STDIN, 0, 0) or exit 1' <&3; then
+if ! tool /usr/bin/perl -e 'seek(STDIN, 0, 0) or exit 1' <&3; then
   printf '%s\n' "hub: NODE_RUNTIME_FAILED: $sealed could not be rewound" >&2
   exit 1
 fi
@@ -497,7 +522,7 @@ if ! (set -C && : >"$entries_file") 2>/dev/null; then
   exit 1
 fi
 entries_inode=$(inode_of "$entries_file") || entries_inode=
-if ! /usr/bin/tar -tzf /dev/fd/3 >>"$entries_file" 2>/dev/null; then
+if ! tool /usr/bin/tar -tzf /dev/fd/3 >>"$entries_file" 2>/dev/null; then
   printf '%s\n' "hub: NODE_RUNTIME_ARCHIVE_UNSAFE: $release_url is not a readable Node archive" >&2
   exit 1
 fi
@@ -505,11 +530,11 @@ if ! still_anchored "$extract" "$extract_inode" "$extract_parent"; then
   printf '%s\n' "hub: NODE_RUNTIME_PATH_UNSAFE: $extract was replaced before extraction" >&2
   exit 1
 fi
-if ! /usr/bin/perl -e 'seek(STDIN, 0, 0) or exit 1' <&3; then
+if ! tool /usr/bin/perl -e 'seek(STDIN, 0, 0) or exit 1' <&3; then
   printf '%s\n' "hub: NODE_RUNTIME_FAILED: $sealed could not be rewound" >&2
   exit 1
 fi
-if ! /usr/bin/tar -xzf /dev/fd/3 -C "$extract"; then
+if ! tool /usr/bin/tar -xzf /dev/fd/3 -C "$extract"; then
   printf '%s\n' "hub: NODE_RUNTIME_ARCHIVE_UNSAFE: $release_url could not be extracted" >&2
   exit 1
 fi
@@ -545,7 +570,7 @@ if [ ! -x "$temporary_node" ]; then
   printf '%s\n' "hub: NODE_RUNTIME_INCOMPLETE: $temporary_node is not executable" >&2
   exit 1
 fi
-found=$("$temporary_node" --version 2>/dev/null || true)
+found=$(tool "$temporary_node" --version 2>/dev/null || true)
 if [ "$found" != "v$pinned" ]; then
   printf '%s\n' "hub: NODE_RUNTIME_VERSION_MISMATCH: expected v$pinned, found '${found}'" >&2
   exit 1
@@ -555,19 +580,19 @@ fi
 # authenticated, so the fixed-port lease, safe extraction and atomic publication are the owned code.
 # The installer hashes its own descriptor and refuses a changed archive before it executes anything,
 # and it is told not to reuse a selection this launcher already rejected.
-if ! installed=$("$temporary_node" "$root/src/runtime/bootstrap-install.ts" "$state" "$sealed" "$digest" "$platform" "$arch"); then
+if ! installed=$(tool "$temporary_node" "$root/src/runtime/bootstrap-install.ts" "$state" "$sealed" "$digest" "$platform" "$arch"); then
   exit 1
 fi
 
 # The handoff is bound to the one canonical executable the installer published: an absolute path
 # under this state's anchored releases directory, never the retargetable `runtime/node` link.
 published_root=$(cd "$state/runtime/releases" 2>/dev/null && pwd -P) || published_root=
-published_dir=$(cd "$(dirname "$installed")" 2>/dev/null && pwd -P) || published_dir=
+published_dir=$(cd "$(tool dirname "$installed")" 2>/dev/null && pwd -P) || published_dir=
 if [ -z "$published_root" ] || [ -z "$published_dir" ] || [ -z "$installed" ]; then
   printf '%s\n' "hub: NODE_RUNTIME_INCOMPLETE: the install did not report a readable release: '${installed}'" >&2
   exit 1
 fi
-published=$published_dir/$(basename "$installed")
+published=$published_dir/$(tool basename "$installed")
 case $published in
   "$published_root"/*) ;;
   *)
@@ -583,4 +608,4 @@ fi
 exec 3<&-
 settle
 trap - EXIT HUP INT TERM
-exec "$published" "$root/src/cli.ts" "$@"
+run_cli "$published" "$@"
