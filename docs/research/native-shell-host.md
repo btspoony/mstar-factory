@@ -62,6 +62,12 @@ No desktop, wallpaper, other windows, credentials or personal data are in frame.
 - **Actual:** all of that is rendered; the list is `node-runtime I-000294`, `updater I-000295`, `pet I-000296`, `in-process-bus I-000297`, `terminal-adapter I-000298`, `panic-isolation I-000299`, `mindcore I-000300`, `sign-in I-000301`.
 - **Outcome:** PASS; artifact 1.
 
+> **Later runtime boundary (plan 35, Task 3).** The capture above predates the owned Node
+> runtime. `apps/desktop/src/readiness.ts` now renders `node-runtime` as `Host pending`
+> instead of `Not migrated`: the CLI Hub installs and launches its own Node, while the
+> in-app installation/onboarding entry is owned by I-000301. The other seven slices stay
+> `Not migrated`, so the console shows seven of those markers plus the one host-pending line.
+
 ### 2.2 Console readiness, dark
 
 - **Command / tool / viewport:** as 2.1 with the system appearance dark.

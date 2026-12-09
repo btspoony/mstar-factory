@@ -653,12 +653,10 @@ function viteNodeBin(): string {
 /**
  * The spawned driver: the same `vite-node --script src/dev.ts` that `pnpm dev` runs, so the real
  * entry (`openLeaseDb` → `startServer` → `installShutdown`) is what the test kills and restarts.
- *
- * `options.path` replaces `PATH`, which is how the `GET /env` case runs without a toolchain.
  */
 export async function startHub(
   stateDir: string,
-  options: { readonly path?: string; readonly port?: number } = {},
+  options: { readonly port?: number } = {},
 ): Promise<SpawnedHub> {
   const child = spawn(process.execPath, [viteNodeBin(), "--script", "src/dev.ts"], {
     cwd: HUB_DIR,
@@ -666,7 +664,6 @@ export async function startHub(
       ...process.env,
       MSTAR_HUB_STATE_DIR: stateDir,
       MSTAR_HUB_PORT: String(options.port ?? 0),
-      ...(options.path === undefined ? {} : { PATH: options.path }),
     },
     stdio: ["ignore", "pipe", "pipe"],
   });

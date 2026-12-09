@@ -1,6 +1,6 @@
 import { Text, View, type Accessor } from "nsh";
 import type { LoginState } from "../login";
-import { hostReadiness, type HostState } from "../readiness";
+import { hostReadiness, type HostState, type RuntimeSlice } from "../readiness";
 import { shortcutState, type ShortcutState } from "../shortcut";
 
 const TITLE = "Morning Star Factory";
@@ -21,6 +21,11 @@ const LOGIN_TEXT: Record<LoginState, string> = {
   on: "开机启动:已开启",
   off: "开机启动:已关闭",
   unavailable: "开机启动:不可用",
+};
+
+const SLICE_STATE: Record<RuntimeSlice["state"], string> = {
+  "not-migrated": "未迁移 / Not migrated",
+  "host-pending": "待宿主接入 / Host pending",
 };
 
 export interface ReadinessHullProps {
@@ -77,7 +82,9 @@ export function ReadinessHull(props: ReadinessHullProps) {
       <View class="gap-1">
         {readiness.slices.map((slice) => (
           <Text class="text-(length:--text-copy) text-ink-dim">
-            {`${slice.id} ${slice.issue} 未迁移 / Not migrated`}
+            {`${slice.id} ${slice.issue} ${SLICE_STATE[slice.state]}${
+              slice.state === "host-pending" ? `:${slice.detail}` : ""
+            }`}
           </Text>
         ))}
       </View>

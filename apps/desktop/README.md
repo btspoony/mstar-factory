@@ -17,7 +17,9 @@ agree; `src/design-contract.test.mjs` runs it with nonzero coverage.
 
 `src/components/ReadinessHull.tsx` renders the console: `Host ready`, the real shortcut
 registration state, the start-at-login state and every runtime slice the native-shell
-migration has not carried over, each with its issue and a visible `Not migrated` marker.
+migration still owes, each with its issue and a visible marker. Seven slices with no host
+implementation say `Not migrated`; `node-runtime` says `Host pending` because its CLI runtime
+is ready while the in-app installation/onboarding entry belongs to I-000301.
 `src/readiness.ts` is the deterministic readiness report; `src/shortcut.ts` holds the
 shortcut's real registration state (`pending`, `registered`, `unavailable`). Neither
 reports Hub connectivity or a service that does not exist.
@@ -46,5 +48,7 @@ things. The Node/dsh/`hc` name and content scan is local evidence in
 host, tray, residency and quit evidence.
 
 The readiness hull is the current console. The remaining runtime services, updater, pet,
-sign-in and Node/dsh/hc installation are owned by their listed issues; this host does not
-claim or bridge them.
+sign-in and the in-app installation/onboarding entry for the owned Node are owned by their
+listed issues (I-000301 for that Node entry); this host does not claim or bridge them. The
+CLI Hub already installs and launches its own Node runtime, and no application code resolves
+Node or dsh from PATH.

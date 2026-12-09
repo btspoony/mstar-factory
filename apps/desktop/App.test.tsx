@@ -4,16 +4,20 @@ import { expect, open, test } from "nsh/test";
 // and on `nsh test App.test.tsx --target macos`.
 const DESKTOP = { platform: "macos" } as const;
 const NOT_MIGRATED = " 未迁移 / Not migrated";
+const HOST_PENDING = " 待宿主接入 / Host pending:";
+const NODE_RUNTIME_DETAIL =
+  "CLI 运行期已就绪;应用内安装/引导待接入 / CLI runtime ready; in-app install/onboarding pending";
 
-test("the hull reports a ready host and names every unmigrated runtime slice", async () => {
+test("the hull reports a ready host and names every pending runtime slice", async () => {
   const app = await open("./App.tsx", DESKTOP);
   const texts = app.texts();
   expect(texts).toContain("Host ready");
   expect(texts).toContain("主机:NSH 已就绪");
   expect(texts).toContain("运行期迁移未完成 (Runtime migration incomplete)");
-  expect(texts).toContain("node-runtime I-000294" + NOT_MIGRATED);
+  expect(texts).toContain("node-runtime I-000301" + HOST_PENDING + NODE_RUNTIME_DETAIL);
   expect(texts).toContain("sign-in I-000301" + NOT_MIGRATED);
-  expect(texts.filter((text) => text.endsWith(NOT_MIGRATED))).toHaveLength(8);
+  expect(texts.filter((text) => text.endsWith(NOT_MIGRATED))).toHaveLength(7);
+  expect(texts.filter((text) => text.includes(HOST_PENDING))).toHaveLength(1);
   expect(texts.join("\n")).not.toMatch(/hub|connect|online/i);
 });
 

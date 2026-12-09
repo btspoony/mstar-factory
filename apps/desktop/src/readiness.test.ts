@@ -1,11 +1,11 @@
 import { expect, test } from "nsh/test";
 import { hostReadiness } from "./readiness";
 
-test("the host is ready and every unmigrated slice carries its issue", () => {
+test("the host is ready and every pending slice carries its issue", () => {
   const report = hostReadiness();
   expect(report.host).toBe("ready");
   expect(report.slices.map((slice) => slice.issue)).toEqual([
-    "I-000294",
+    "I-000301",
     "I-000295",
     "I-000296",
     "I-000297",
@@ -24,7 +24,23 @@ test("the host is ready and every unmigrated slice carries its issue", () => {
     "mindcore",
     "sign-in",
   ]);
-  for (const slice of report.slices) expect(slice.state).toBe("not-migrated");
+  // The CLI runtime is delivered; only its in-app entry is still owed.
+  const node = report.slices.find((slice) => slice.id === "node-runtime");
+  expect(node?.state).toBe("host-pending");
+  if (node?.state !== "host-pending") throw new Error("node-runtime must be host-pending");
+  expect(node.issue).toBe("I-000301");
+  expect(node.detail.includes("CLI runtime ready")).toBe(true);
+  expect(node.detail.includes("in-app install/onboarding pending")).toBe(true);
+  const unmigrated = report.slices.filter((slice) => slice.state === "not-migrated");
+  expect(unmigrated.map((slice) => slice.id)).toEqual([
+    "updater",
+    "pet",
+    "in-process-bus",
+    "terminal-adapter",
+    "panic-isolation",
+    "mindcore",
+    "sign-in",
+  ]);
 });
 
 test("the report is deterministic and claims no connectivity", () => {
