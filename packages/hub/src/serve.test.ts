@@ -1143,7 +1143,7 @@ process.exit(9);
     expect(error).toHaveBeenCalledWith(expect.stringContaining("HUB_STATE_DIR_INVALID"));
   });
 
-  it("refuses a linked state directory in production without touching its referent", async () => {
+  it("refuses a linked state directory, including a trailing separator, without touching its referent", async () => {
     const calls: string[] = [];
     const exits: number[] = [];
     const error = vi.spyOn(console, "error").mockImplementation(() => undefined);
@@ -1154,24 +1154,46 @@ process.exit(9);
     symlinkSync(referent, linked);
 
     try {
-      const code = await serveMain({
-        assertRuntime: true,
-        env: { MSTAR_HUB_STATE_DIR: linked, MSTAR_DSH_HOME: "/managed" },
-        exit: (value) => exits.push(value),
-        ...runtimeSeams(calls, { installNode: (options) => installNodeRuntime(options) }),
-      });
+      // Both spellings name the same entry: normalization must not change which one is refused.
+      for (const spelling of [linked, `${linked}${sep}`]) {
+        calls.length = 0;
+        const code = await serveMain({
+          assertRuntime: true,
+          env: { MSTAR_HUB_STATE_DIR: spelling, MSTAR_DSH_HOME: "/managed" },
+          exit: (value) => exits.push(value),
+          ...runtimeSeams(calls, { installNode: (options) => installNodeRuntime(options) }),
+        });
 
-      expect(code).toBe(1);
-      expect(exits).toEqual([1]);
-      // The owned installer, not `ensureStateDir`, owns production state preparation.
-      expect(error).toHaveBeenCalledWith(expect.stringContaining("NODE_RUNTIME_PATH_UNSAFE"));
-      expect(statSync(referent).mode & 0o777).toBe(0o755);
-      expect(readdirSync(referent)).toEqual([]);
-      // The refusal precedes every later dsh step.
-      expect(calls).toEqual(["resolveHome"]);
+        expect(code).toBe(1);
+        // The owned installer, not `ensureStateDir`, owns production state preparation.
+        expect(error).toHaveBeenCalledWith(expect.stringContaining("NODE_RUNTIME_PATH_UNSAFE"));
+        expect(statSync(referent).mode & 0o777).toBe(0o755);
+        expect(readdirSync(referent)).toEqual([]);
+        // The refusal precedes every later dsh step.
+        expect(calls).toEqual(["resolveHome"]);
+      }
+      expect(exits).toEqual([1, 1]);
     } finally {
       cleanup();
     }
+  });
+
+  it("rejects the filesystem root as the state directory before any runtime step", async () => {
+    const calls: string[] = [];
+    const exits: number[] = [];
+    const error = vi.spyOn(console, "error").mockImplementation(() => undefined);
+
+    const code = await serveMain({
+      assertRuntime: true,
+      env: { MSTAR_HUB_STATE_DIR: "/tmp/..", MSTAR_DSH_HOME: "/managed" },
+      exit: (value) => exits.push(value),
+      ...runtimeSeams(calls),
+    });
+
+    expect(code).toBe(1);
+    expect(exits).toEqual([1]);
+    expect(calls).toEqual([]);
+    expect(error).toHaveBeenCalledWith(expect.stringContaining("HUB_STATE_DIR_INVALID"));
   });
 
   it("exits 1 before opening anything when MSTAR_DSH_HOME is missing", async () => {

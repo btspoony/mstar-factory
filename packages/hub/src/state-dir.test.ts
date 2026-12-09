@@ -25,6 +25,20 @@ describe("hub state dir", () => {
     expect(resolveStateDir("/var/lib/mstar/hub")).toEqual({ ok: true, dir: "/var/lib/mstar/hub" });
   });
 
+  it("normalizes equivalent spellings to the same absolute path", () => {
+    expect(resolveStateDir("/var/lib/mstar/hub/")).toEqual({ ok: true, dir: "/var/lib/mstar/hub" });
+    expect(resolveStateDir("/var/lib/mstar/./hub/../hub")).toEqual({ ok: true, dir: "/var/lib/mstar/hub" });
+  });
+
+  it("refuses the filesystem root", () => {
+    const resolved = resolveStateDir("/tmp/..");
+
+    expect(resolved.ok).toBe(false);
+    if (resolved.ok) return;
+    expect(resolved.code).toBe("HUB_STATE_DIR_INVALID");
+    expect(resolved.message).toContain("below the filesystem root");
+  });
+
   it.each([undefined, "", "relative/dir", "."])(
     "refuses %s with HUB_STATE_DIR_INVALID",
     (value) => {

@@ -22,7 +22,7 @@ import {
 } from "node:fs";
 import { createServer, type Server } from "node:net";
 import { createGunzip } from "node:zlib";
-import { isAbsolute, join, relative, sep } from "node:path";
+import { isAbsolute, join, parse, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { collectTree, isAborted, launchTree, OUTPUT_LIMIT_BYTES, type TreeChild } from "./dsh/process.ts";
 import { redact } from "./dsh/redact.ts";
@@ -255,6 +255,11 @@ export interface NodeRuntimeOptions {
   readonly probeDeadlineMs?: number;
   /** Tests only: one total archive deadline instead of the production constant. */
   readonly downloadDeadlineMs?: number;
+  /**
+   * Internal: `false` skips reuse of the selected release entirely and rebuilds from the verified
+   * archive, for a caller whose own admission has already rejected that selection.
+   */
+  readonly reuse?: boolean;
 }
 
 const PROBE_DEADLINE_MS = 5_000;
@@ -384,12 +389,18 @@ interface Parents {
 
 /** `<state dir>`, `<state dir>/runtime` and `<state dir>/runtime/releases`, all anchored and private. */
 function prepareParents(stateDir: string): Parents | NodeRuntimeRefusal {
-  try {
-    mkdirSync(stateDir, { recursive: true, mode: 0o700 });
-  } catch (error) {
-    return refuse("NODE_RUNTIME_FAILED", `creating the state directory ${stateDir} failed: ${causeOf(error)}`);
+  // A direct caller may pass any spelling: normalize before the first filesystem mutation, and never
+  // treat the filesystem root as an owned private directory, whose entries are not this installer's.
+  const normalized = resolve(stateDir);
+  if (normalized === parse(normalized).root) {
+    return refuse("NODE_RUNTIME_PATH_UNSAFE", `the state directory may not be the filesystem root: ${normalized}`);
   }
-  const state = anchorDirectory(stateDir, "state directory");
+  try {
+    mkdirSync(normalized, { recursive: true, mode: 0o700 });
+  } catch (error) {
+    return refuse("NODE_RUNTIME_FAILED", `creating the state directory ${normalized} failed: ${causeOf(error)}`);
+  }
+  const state = anchorDirectory(normalized, "state directory");
   if ("ok" in state) return state;
   const runtimePath = join(state.path, NODE_RUNTIME_DIR);
   const runtime = anchorDirectory(runtimePath, "runtime parent");
@@ -1259,7 +1270,7 @@ async function installUnderLease(
   const expectedSha256 = options.expectedSha256 ?? NODE_RUNTIME_PIN.archives[target];
   const runtimeParent = parents.runtime.path;
   const releasesParent = parents.releases.path;
-  const currentPath = nodeRuntimeRoot(options.stateDir);
+  const currentPath = nodeRuntimeRoot(parents.state.path);
   // The transaction identity names this publication's own staging tree and switch link. It never
   // authorizes deletion: a pre-existing entry under these names is reported, not cleared or reused.
   const transaction = randomUUID();
@@ -1348,8 +1359,9 @@ async function installUnderLease(
 
     // Idempotence reads only the release the public link names. An unselected generation is never
     // probed, hashed or executed, however healthy its marker claims to be: the selected release's
-    // content is the whole reuse decision, and an incomplete one is rebuilt, never replaced.
-    const selected = selectedReleaseName(current, expectedSha256);
+    // content is the whole reuse decision, and an incomplete one is rebuilt, never replaced. A caller
+    // whose own admission already rejected the selection passes `reuse: false`, so nothing of it runs.
+    const selected = options.reuse === false ? undefined : selectedReleaseName(current, expectedSha256);
     if (selected !== undefined) {
       const selectedPath = join(releasesParent, selected);
       const published = await publishedState(selectedPath, target, expectedSha256, deadlineMs, options.signal);

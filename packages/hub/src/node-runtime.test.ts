@@ -304,6 +304,47 @@ describe("installNodeRuntime", () => {
     expect(result.recovery).toEqual(expect.arrayContaining([selected, decoy]));
   });
 
+  it("rebuilds without probing the selected release when reuse is disabled", async () => {
+    const dir = tempDir();
+    const archive = tarGzip(nodeFixtureEntries(interpreterScript()));
+    expect((await install(dir, archive)).ok).toBe(true);
+    const selected = releasePath(dir, archive);
+    const executed = join(dir, "selection-executed");
+    // A self-consistent selection whose interpreter prints the pin and marks its own execution:
+    // without the option, the reuse path would accept and run it.
+    const script = interpreterScript(NODE_RUNTIME_PIN.version, executed);
+    writeFileSync(join(selected, "bin", "node"), script);
+    chmodSync(join(selected, "bin", "node"), 0o755);
+    writeFileSync(
+      join(selected, NODE_MARKER),
+      `${JSON.stringify({
+        version: NODE_RUNTIME_PIN.version,
+        target: "darwin-arm64",
+        archiveSha256: digestOf(archive),
+        executableSha256: digestOf(Buffer.from(script)),
+      })}\n`,
+    );
+
+    const fetch = archiveSource(archive);
+    const result = await installNodeRuntime({
+      stateDir: dir,
+      platform: "darwin",
+      arch: "arm64",
+      expectedSha256: digestOf(archive),
+      fetchArchive: fetch.fetchArchive,
+      reuse: false,
+    });
+
+    // The rejected selection is never probed; the verified archive publishes a new generation.
+    expect(result.ok && result.status).toBe("installed");
+    expect(fetch.calls()).toBe(1);
+    expect(existsSync(executed)).toBe(false);
+    const name = `${NODE_RUNTIME_PIN.version}-${digestOf(archive)}`;
+    expect(readlinkSync(nodeRuntimeRoot(dir))).toBe(join(NODE_RELEASES_DIR, `${name}-g1`));
+    if (!result.ok) return;
+    expect(result.recovery).toContain(selected);
+  });
+
   it("refuses a checksum mismatch before running candidate bytes and publishes nothing", async () => {
     const dir = tempDir();
     const marker = join(dir, "executed");
@@ -641,6 +682,49 @@ describe("installNodeRuntime", () => {
     mkdirSync(join(symlinkedReleases, "elsewhere"));
     symlinkSync(join(symlinkedReleases, "elsewhere"), releasesDir(symlinkedReleases));
     refusal(await install(symlinkedReleases, tarGzip(nodeFixtureEntries(interpreterScript()))), "NODE_RUNTIME_PATH_UNSAFE");
+  });
+
+  it("normalizes an equivalent state path spelling before touching the filesystem", async () => {
+    const dir = tempDir();
+    const archive = tarGzip(nodeFixtureEntries(interpreterScript()));
+
+    const result = await installNodeRuntime({
+      // The lexical `nested/..` segment names the same directory and must never be created.
+      stateDir: `${dir}/./nested/..`,
+      platform: "darwin",
+      arch: "arm64",
+      expectedSha256: digestOf(archive),
+      fetchArchive: archiveSource(archive).fetchArchive,
+    });
+
+    expect(result.ok).toBe(true);
+    expect(existsSync(join(dir, "nested"))).toBe(false);
+    expect(readlinkSync(nodeRuntimeRoot(dir))).toBe(
+      join(NODE_RELEASES_DIR, `${NODE_RUNTIME_PIN.version}-${digestOf(archive)}`),
+    );
+    if (!result.ok) return;
+    expect(result.runtime.root).toBe(realpathSync(releasePath(dir, archive)));
+  });
+
+  it("refuses the filesystem root as the state directory", async () => {
+    const archive = tarGzip(nodeFixtureEntries(interpreterScript()));
+    const fetch = archiveSource(archive);
+
+    const result = await installNodeRuntime({
+      // `/tmp/..` normalizes to the filesystem root without any filesystem access.
+      stateDir: "/tmp/..",
+      platform: "darwin",
+      arch: "arm64",
+      expectedSha256: digestOf(archive),
+      fetchArchive: fetch.fetchArchive,
+    });
+
+    refusal(result, "NODE_RUNTIME_PATH_UNSAFE");
+    if (!result.ok) expect(result.message).toContain("filesystem root");
+    expect(fetch.calls()).toBe(0);
+    // The refusal happened under the lease, which is free for the next install.
+    const later = await install(tempDir(), archive);
+    expect(later.ok).toBe(true);
   });
 
   it("tightens the owned parents to 0700", async () => {
