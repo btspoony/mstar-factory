@@ -16,7 +16,9 @@
 import { execFileSync, spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
+  accessSync,
   chmodSync,
+  constants,
   copyFileSync,
   cpSync,
   existsSync,
@@ -68,17 +70,24 @@ const URL_BASE = "https://nodejs.org/dist";
 const ARCHIVE_PATH = `/dist/v${PIN}/node-v${PIN}-${TARGET}.tar.gz`;
 
 /**
- * A C compiler for the Linux loader-boundary case, or `null` when this host has none. The loader
- * variables are a Linux (glibc) mechanism, so the probe runs there only.
+ * The absolute path of a C compiler for the Linux loader-boundary case, or `null` when this host has
+ * none. The loader variables are a Linux (glibc) mechanism, so the probe runs there only. The path is
+ * resolved once, here, because later cases change `PATH` for their own children and a bare name
+ * would stop resolving in this process.
  */
 const C_COMPILER = (() => {
   if (process.platform !== "linux") return null;
-  for (const candidate of ["cc", "gcc", "clang"]) {
-    try {
-      execFileSync(candidate, ["--version"], { stdio: "ignore" });
-      return candidate;
-    } catch {
-      // Try the next candidate; a host without any of them skips the case.
+  const directories = (process.env.PATH ?? "").split(":").filter((entry) => entry.startsWith("/"));
+  for (const directory of directories) {
+    for (const name of ["cc", "gcc", "clang"]) {
+      const candidate = join(directory, name);
+      try {
+        accessSync(candidate, constants.X_OK);
+        execFileSync(candidate, ["--version"], { stdio: "ignore" });
+        return candidate;
+      } catch {
+        // Not this entry: try the next name or directory.
+      }
     }
   }
   return null;
@@ -1301,6 +1310,7 @@ describe("owned Node runtime", () => {
       const marker = join(base, "audit-ran");
       const source = join(base, "audit.c");
       const library = join(base, "libaudit.so");
+      if (C_COMPILER === null) throw new Error("the C compiler probe skipped this case");
       writeFileSync(
         source,
         [
@@ -1327,7 +1337,7 @@ describe("owned Node runtime", () => {
           "",
         ].join("\n"),
       );
-      execFileSync(C_COMPILER ?? "cc", [
+      execFileSync(C_COMPILER, [
         "-shared",
         "-fPIC",
         "-O1",
@@ -1366,7 +1376,10 @@ describe("owned Node runtime", () => {
     const stateDir = join(base, "shell-mismatch-state");
     const candidateMarker = join(base, "mismatch-candidate-ran");
     const bogus = join(base, "mismatch-archive.tar.gz");
-    writeFileSync(bogus, tarGzip(nodeFixtureEntries(interpreterScript(PIN, candidateMarker))));
+    writeFileSync(
+      bogus,
+      tarGzip(nodeFixtureEntries(interpreterScript(PIN, candidateMarker), `node-v${PIN}-${TARGET}`)),
+    );
 
     loopback().setArchive(readFileSync(bogus));
     let result: Awaited<ReturnType<typeof runShell>>;
@@ -1726,7 +1739,9 @@ describe("owned Node runtime", () => {
     const stateDir = join(base, "executable-state");
     const candidateMarker = join(base, "executable-candidate-ran");
     const payload = join(base, "executable-payload.tar.gz");
-    const bytes = tarGzip(nodeFixtureEntries(interpreterScript(PIN, candidateMarker)));
+    const bytes = tarGzip(
+      nodeFixtureEntries(interpreterScript(PIN, candidateMarker), `node-v${PIN}-${TARGET}`),
+    );
     writeFileSync(payload, bytes);
     // The fixture manifest accepts this archive by digest but commits the local distribution's
     // interpreter digest, so only the executable rule can refuse what extraction produced.
@@ -1758,7 +1773,10 @@ describe("owned Node runtime", () => {
     const candidateMarker = join(base, "sealed-candidate-ran");
     const mutationLog = join(base, "sealed-mutation.log");
     const payload = join(base, "sealed-payload.tar.gz");
-    writeFileSync(payload, tarGzip(nodeFixtureEntries(interpreterScript(PIN, candidateMarker))));
+    writeFileSync(
+      payload,
+      tarGzip(nodeFixtureEntries(interpreterScript(PIN, candidateMarker), `node-v${PIN}-${TARGET}`)),
+    );
 
     const writer = startWriter("mutate-sealed", { payload, log: mutationLog, stateDir });
     let result: Awaited<ReturnType<typeof runShell>>;
@@ -1880,7 +1898,10 @@ describe("owned Node runtime", () => {
     const mutationLog = join(base, "late-mutation.log");
     const candidateMarker = join(base, "late-candidate-ran");
     const payload = join(base, "late-mutation.tar.gz");
-    writeFileSync(payload, tarGzip(nodeFixtureEntries(interpreterScript(PIN, candidateMarker))));
+    writeFileSync(
+      payload,
+      tarGzip(nodeFixtureEntries(interpreterScript(PIN, candidateMarker), `node-v${PIN}-${TARGET}`)),
+    );
 
     const writer = startWriter("mutate-late", { payload, log: mutationLog, stateDir });
     let result: Awaited<ReturnType<typeof runShell>>;

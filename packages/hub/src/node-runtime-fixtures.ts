@@ -86,19 +86,24 @@ export function interpreterScript(version: string = NODE_RUNTIME_PIN.version, ma
   return `#!/bin/sh\n${touch}printf 'v${version}\\n'\n`;
 }
 
-export function nodeFixtureEntries(script: string): readonly TarFixtureEntry[] {
+/**
+ * The entries of one fixture archive, under `root` — the archive's single top-level directory. The
+ * default is the committed fixture target the focused tests use; an e2e archive passes the root the
+ * build it stands in for really has, `node-v<version>-<target>` for the host it runs on.
+ */
+export function nodeFixtureEntries(script: string, root: string = FIXTURE_ROOT): readonly TarFixtureEntry[] {
   return [
-    { name: `${FIXTURE_ROOT}/`, type: "5", mode: 0o755 },
-    { name: `${FIXTURE_ROOT}/bin/`, type: "5", mode: 0o755 },
-    { name: `${FIXTURE_ROOT}/bin/node`, mode: 0o755, data: script },
-    { name: `${FIXTURE_ROOT}/LICENSE`, mode: 0o644, data: "fixture license\n" },
+    { name: `${root}/`, type: "5", mode: 0o755 },
+    { name: `${root}/bin/`, type: "5", mode: 0o755 },
+    { name: `${root}/bin/node`, mode: 0o755, data: script },
+    { name: `${root}/LICENSE`, mode: 0o644, data: "fixture license\n" },
     {
-      name: `${FIXTURE_ROOT}/lib/node_modules/npm/bin/npm-cli.js`,
+      name: `${root}/lib/node_modules/npm/bin/npm-cli.js`,
       mode: 0o644,
       data: "// fixture npm\n",
     },
     {
-      name: `${FIXTURE_ROOT}/lib/node_modules/example/lib/deeply/nested/path/that/exceeds/one/hundred/characters/module.js`,
+      name: `${root}/lib/node_modules/example/lib/deeply/nested/path/that/exceeds/one/hundred/characters/module.js`,
       mode: 0o644,
       data: "export {};\n",
     },
