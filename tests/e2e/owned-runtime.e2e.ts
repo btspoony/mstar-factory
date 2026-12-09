@@ -733,12 +733,40 @@ function selectedState(name: string, options: { readonly generation?: number } =
 }
 
 /** The shipped launcher against a selected state: any bootstrap would fail at once, offline. */
-function shippedEnv(stateDir: string): NodeJS.ProcessEnv {
+function shippedEnv(stateDir: string, extra: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv {
   return shellEnv(stateDir, {
     TMPDIR: base,
     https_proxy: "http://127.0.0.1:1",
     HTTPS_PROXY: "http://127.0.0.1:1",
+    ...extra,
   });
+}
+
+/**
+ * A selection that is internally consistent but forged: its marker digest matches the malicious
+ * executable it points at, and that stand-in even reports the pin. Only the committed executable
+ * digest can tell it apart from a real installer publication.
+ */
+function forgedSelection(stateDir: string, markerPath: string): { readonly release: string } {
+  const runtime = join(stateDir, "runtime");
+  const releases = join(runtime, "releases");
+  const archiveSha256 = installedArchive().sha256;
+  const release = join(releases, `${PIN}-${archiveSha256}`);
+  const node = join(release, "bin", "node");
+  const npmCli = join(release, "lib", "node_modules", "npm", "bin", "npm-cli.js");
+  mkdirSync(join(release, "bin"), { recursive: true });
+  mkdirSync(dirname(npmCli), { recursive: true });
+  writeFileSync(node, `#!/bin/sh\necho "$0" >> ${JSON.stringify(markerPath)}\necho v${PIN}\n`, { mode: 0o755 });
+  writeFileSync(npmCli, "fixture npm cli\n");
+  const executableSha256 = digestOf(readFileSync(node));
+  writeFileSync(
+    join(release, ".mstar-node-runtime.json"),
+    `{"version":"${PIN}","target":"${TARGET}","archiveSha256":"${archiveSha256}","executableSha256":"${executableSha256}"}\n`,
+    { mode: 0o600 },
+  );
+  symlinkSync(join("releases", `${PIN}-${archiveSha256}`), join(runtime, "node"));
+  for (const directory of [stateDir, runtime, releases]) chmodSync(directory, 0o700);
+  return { release };
 }
 
 function stagingResidue(directory: string): string[] {
@@ -1123,6 +1151,92 @@ describe("owned Node runtime", () => {
     expect(result.stderr).toContain("NODE_RUNTIME_DOWNLOAD_FAILED");
     expect(statSync(state.releases).mode & 0o777).toBe(0o755);
     expect(digestOf(readFileSync(state.node))).toBe(state.executableSha256);
+    expect(decoyRuns()).toEqual([]);
+  });
+
+  it("does not load NODE_OPTIONS into the owned interpreter", { timeout: 60_000 }, async () => {
+    const state = selectedState("node-options-state");
+    const marker = join(base, "node-options-executed");
+    const preload = join(base, "inject.cjs");
+    writeFileSync(preload, `require("node:fs").writeFileSync(${JSON.stringify(marker)}, "loaded\\n");\n`);
+    const downloadBefore = downloads().length;
+
+    const result = await runShell(HUB_PACKAGE, ["status", "--port", "1"], shippedEnv(state.stateDir, {
+      NODE_OPTIONS: `--require ${preload}`,
+    }));
+
+    expect(result.stdout).toContain("HUB_UNREACHABLE");
+    // The launcher strips the inherited startup control, so the owned interpreter never loads it.
+    expect(existsSync(marker)).toBe(false);
+    expect(downloads()).toHaveLength(downloadBefore);
+    expect(decoyRuns()).toEqual([]);
+  });
+
+  it("does not load PERL5OPT or PERL5LIB into the verification tools", { timeout: 300_000 }, async () => {
+    const root = fixtureRoot("perl-injection-root");
+    const stateDir = join(base, "perl-injection-state");
+    const moduleDir = join(base, "perl-modules");
+    const marker = join(base, "perl-module-loaded");
+    mkdirSync(moduleDir);
+    writeFileSync(
+      join(moduleDir, "Injected.pm"),
+      `package Injected;\nopen(my $fh, ">", ${JSON.stringify(marker)}) or die;\nprint $fh "loaded\\n";\nclose $fh;\n1;\n`,
+    );
+
+    const result = await runShell(root, ["runtime", "install", "--json"], shellEnv(stateDir, {
+      TMPDIR: base,
+      PERL5LIB: moduleDir,
+      PERL5OPT: "-MInjected",
+    }), 300_000);
+
+    expect(result.code).toBe(0);
+    expect((JSON.parse(result.stdout) as InstallOutput).status).toBe("satisfied");
+    // The bootstrap's perl rewind ran without the inherited module search path or startup option.
+    expect(existsSync(marker)).toBe(false);
+  });
+
+  it("rejects a self-consistent forged selection and rebuilds without running it", { timeout: 300_000 }, async () => {
+    const root = fixtureRoot("forged-root");
+    const stateDir = join(base, "forged-state");
+    const marker = join(base, "forged-executed");
+    const forged = forgedSelection(stateDir, marker);
+    const downloadBefore = downloads().length;
+
+    const result = await runShell(root, ["runtime", "install", "--json"], shellEnv(stateDir, { TMPDIR: base }), 300_000);
+
+    expect(result.code).toBe(0);
+    const installed = JSON.parse(result.stdout) as InstallOutput;
+    // Neither the shell nor the installer probes the forged selection: its stand-in never runs, and
+    // `reuse: false` publishes a new verified generation while the forged release is preserved.
+    expect(existsSync(marker)).toBe(false);
+    expect(downloads()).toHaveLength(downloadBefore + 1);
+    expect(realpathSync(installed.runtime.root)).not.toBe(realpathSync(forged.release));
+    expect(installed.recovery).toContain(join(stateDir, "runtime", "releases", basename(forged.release)));
+    expect(
+      execFileSync(installed.runtime.executable, ["--version"], { env: { PATH: "/usr/bin:/bin" }, encoding: "utf8" }).trim(),
+    ).toBe(`v${PIN}`);
+    expect(existsSync(marker)).toBe(false);
+  });
+
+  it("refuses a trailing-separator symlinked state path without executing the selection", { timeout: 60_000 }, async () => {
+    // A perfectly valid selected state, reached through a symlink spelled with a trailing separator:
+    // without normalization the trailing slash makes the link look like a directory and the selection
+    // would be executed; with normalization the link is what it is and nothing runs.
+    const state = selectedState("link-target-state");
+    const link = join(base, "link-state");
+    symlinkSync(state.stateDir, link);
+    writeFileSync(join(state.stateDir, "sentinel"), "untouched\n");
+
+    const result = await runShell(HUB_PACKAGE, ["runtime", "install", "--json"], shippedEnv(`${link}/`));
+
+    expect(result.code).toBe(1);
+    expect(result.stderr).toContain("NODE_RUNTIME_DOWNLOAD_FAILED");
+    // No selection was executed: the CLI never reported a runtime.
+    expect(result.stdout).not.toContain('"satisfied"');
+    expect(readlinkSync(link)).toBe(state.stateDir);
+    expect(readFileSync(join(state.stateDir, "sentinel"), "utf8")).toBe("untouched\n");
+    expect(digestOf(readFileSync(state.node))).toBe(state.executableSha256);
+    expect(statSync(state.stateDir).mode & 0o777).toBe(0o700);
     expect(decoyRuns()).toEqual([]);
   });
 

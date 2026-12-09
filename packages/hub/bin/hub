@@ -11,6 +11,13 @@ set -eu
 PATH=/usr/bin:/bin
 export PATH
 
+# The shell is already running, so it cannot sanitize its own loader; every verification tool and
+# every Node child it starts is started without these interpreter/loader injection controls.
+for injected in NODE_OPTIONS NODE_PATH PERL5OPT PERL5LIB LD_PRELOAD LD_LIBRARY_PATH \
+  DYLD_INSERT_LIBRARIES DYLD_LIBRARY_PATH BASH_ENV ENV; do
+  unset "$injected"
+done
+
 # The package root, through any symlink in the invoked bin path.
 self=$0
 while [ -L "$self" ]; do
@@ -36,12 +43,32 @@ if [ "$#" -eq 1 ] && [ "$1" = "--help" ]; then
 fi
 
 # Every other command needs the state directory first: it names both the owned runtime and, later,
-# the Hub's own state. It is never guessed from the cwd or the home directory.
+# the Hub's own state. It is never guessed from the cwd or the home directory, and its spelling is
+# normalized before any filesystem check: trailing separators are stripped, and the filesystem root
+# or any `.`/`..` segment is refused rather than resolved through a link. The TypeScript installer
+# remains the authoritative anchored check; this only decides what this shell reads.
 state=${MSTAR_HUB_STATE_DIR:-}
 case $state in
   /*) ;;
   *)
     printf '%s\n' "hub: HUB_STATE_DIR_INVALID: MSTAR_HUB_STATE_DIR must be an absolute path, got '${state}'" >&2
+    exit 1
+    ;;
+esac
+while : ; do
+  trimmed=${state%/}
+  if [ "$trimmed" = "$state" ]; then
+    break
+  fi
+  state=$trimmed
+done
+if [ -z "$state" ]; then
+  printf '%s\n' "hub: HUB_STATE_DIR_INVALID: MSTAR_HUB_STATE_DIR may not be the filesystem root" >&2
+  exit 1
+fi
+case $state in
+  */./* | */../* | */. | */..)
+    printf '%s\n' "hub: HUB_STATE_DIR_INVALID: MSTAR_HUB_STATE_DIR may not contain '.' or '..' segments: ${state}" >&2
     exit 1
     ;;
 esac
@@ -514,18 +541,34 @@ fi
 
 # The install runs under the temporary interpreter and streams the sealed copy this launcher already
 # authenticated, so the fixed-port lease, safe extraction and atomic publication are the owned code.
-# The installer hashes its own descriptor and refuses a changed archive before it executes anything.
-if ! "$temporary_node" "$root/src/runtime/bootstrap-install.ts" "$state" "$sealed" "$digest" "$platform" "$arch"; then
+# The installer hashes its own descriptor and refuses a changed archive before it executes anything,
+# and it is told not to reuse a selection this launcher already rejected.
+if ! installed=$("$temporary_node" "$root/src/runtime/bootstrap-install.ts" "$state" "$sealed" "$digest" "$platform" "$arch"); then
   exit 1
 fi
 
-owned=$state/runtime/node/bin/node
-if [ ! -x "$owned" ]; then
-  printf '%s\n' "hub: NODE_RUNTIME_INCOMPLETE: $owned is not executable after the install" >&2
+# The handoff is bound to the one canonical executable the installer published: an absolute path
+# under this state's anchored releases directory, never the retargetable `runtime/node` link.
+published_root=$(cd "$state/runtime/releases" 2>/dev/null && pwd -P) || published_root=
+published_dir=$(cd "$(dirname "$installed")" 2>/dev/null && pwd -P) || published_dir=
+if [ -z "$published_root" ] || [ -z "$published_dir" ] || [ -z "$installed" ]; then
+  printf '%s\n' "hub: NODE_RUNTIME_INCOMPLETE: the install did not report a readable release: '${installed}'" >&2
+  exit 1
+fi
+published=$published_dir/$(basename "$installed")
+case $published in
+  "$published_root"/*) ;;
+  *)
+    printf '%s\n' "hub: NODE_RUNTIME_INCOMPLETE: the install reported $installed, outside $published_root" >&2
+    exit 1
+    ;;
+esac
+if [ -L "$installed" ] || [ ! -f "$published" ] || [ ! -x "$published" ]; then
+  printf '%s\n' "hub: NODE_RUNTIME_INCOMPLETE: $published is not the published interpreter" >&2
   exit 1
 fi
 # The extracted tree, the sealed copy and this run's own files are settled; the descriptor is free.
 exec 3<&-
 settle
 trap - EXIT HUP INT TERM
-exec "$owned" "$root/src/cli.ts" "$@"
+exec "$published" "$root/src/cli.ts" "$@"

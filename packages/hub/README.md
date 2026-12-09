@@ -28,10 +28,14 @@ hub serve                       # install/verify, then run the full startup
 - The launcher pins its tool environment before any external command: `PATH=/usr/bin:/bin` is
   assigned and exported, so the downloader (`/usr/bin/curl`, 10 s connect / 300 s total), the digest
   tool, `tar`, `perl`, `id` and `chflags` are fixed system binaries and never one the caller's
-  `PATH` puts first. It downloads `https://nodejs.org/dist/v24.23.0/...` into a work directory the
-  downloader knows, copies that file once into a private spool directory created only after the
-  download, and seals the copy read-only (`0400`, plus `chflags uchg` on macOS, where a failure to
-  set the flag refuses the run).
+  `PATH` puts first. It also unsets the inherited interpreter/loader controls — `NODE_OPTIONS`,
+  `NODE_PATH`, `PERL5OPT`, `PERL5LIB`, `LD_PRELOAD`, `LD_LIBRARY_PATH`, `DYLD_INSERT_LIBRARIES`,
+  `DYLD_LIBRARY_PATH`, `BASH_ENV` and `ENV` — before starting any child, so no verification tool or
+  Node child inherits them. The already-started shell cannot sanitize its own loader; the guarantee
+  is about the children it starts. It downloads `https://nodejs.org/dist/v24.23.0/...` into a work
+  directory the downloader knows, copies that file once into a private spool directory created
+  only after the download, and seals the copy read-only (`0400`, plus `chflags uchg` on macOS, where
+  a failure to set the flag refuses the run).
 - The download is never what runs: the launcher opens the **sealed copy** once and works from that
   single descriptor — hashes it, compares the digest, rewinds, lists the archive, rewinds again and
   extracts with the system `tar`. Verification comes **first**; nothing is listed, extracted or
@@ -40,8 +44,12 @@ hub serve                       # install/verify, then run the full startup
   Extraction happens in a third, empty `mktemp -d` root created after the download, so an entry that
   already exists in the download directory — even one shaped like an archive path — is never
   overwritten by extraction and is reported as `recovery:` instead. The install then runs through
-  `src/runtime/bootstrap-install.ts`, which re-verifies and streams that same sealed copy, before the
-  launcher execs the published `<state>/runtime/node/bin/node` on `src/cli.ts`.
+  `src/runtime/bootstrap-install.ts` with `reuse: false` — a selection the launcher already rejected
+  is never probed or reused — which re-verifies and streams that same sealed copy and reports the
+  one canonical executable path. The launcher validates that path as absolute under the anchored
+  `<state>/runtime/releases/`, requires a regular executable, and execs **that** path on
+  `src/cli.ts`; the public `runtime/node` link is only the selection source and is never executed
+  after a bootstrap.
 - What this bootstrap holds: fixed system tools, the official archive digest before extraction, the
   committed interpreter digest before any execution, and the installer's own re-verification before
   it publishes. An arbitrary same-UID process that can already write this checkout or the state
@@ -71,6 +79,10 @@ hub serve                       # install/verify, then run the full startup
   unselected release is rebuilt from the same archive under a free name, and an already published
   tree is never removed or reused as someone else's. Only the release the public link selects is
   ever probed or hashed.
+- The state path is normalized before any filesystem check: `MSTAR_HUB_STATE_DIR` must be absolute,
+  trailing separators are stripped, and the filesystem root or any `/./` or `/../` segment is
+  refused rather than resolved through a link. The TypeScript installer remains the authoritative
+  anchored check; the shell normalization only decides what the shell reads.
 - The launcher repeats those checks before it executes a selection at all: `<state>`, `runtime` and
   `releases` must be this user's own `0700` directories, the release and its `bin`/`lib` chain must
   be real directories of this user, `runtime/node` must name exactly
@@ -110,8 +122,8 @@ hub serve                       # install/verify, then run the full startup
 `src/launcher.test.ts` asserts statically that the shipped script pins `PATH=/usr/bin:/bin`, has no
 `command -v`, runs only the absolute `/usr/bin/curl`, and reads no test archive/URL variable.
 
-- **Shipped package (`packages/hub/bin/hub` directly):** `--help`, the selection admission and the
-  refusals. The test builds an installer-shaped state from the exact local Node distribution — the
+- **Shipped package (`packages/hub/bin/hub` directly):** `--help`, the selection admission, the
+  startup-control sanitization and the refusals. The test builds an installer-shaped state from the exact local Node distribution — the
   real `bin/node` (asserted to hash to the committed `<target>.node` digest), a contained npm CLI,
   the installer's exact marker with the official archive digest, the public switch, and `0700`
   state/runtime/releases — and runs the shipped launcher on it. A valid selection (canonical and a
@@ -119,7 +131,10 @@ hub serve                       # install/verify, then run the full startup
   `HUB_UNREACHABLE`) with no archive request. A tampered interpreter, a symlinked interpreter and a
   widened release parent are refused before the stand-in executes, and the launcher's own bootstrap
   is pointed at a dead proxy (`https_proxy`) so it fails as `NODE_RUNTIME_DOWNLOAD_FAILED` without
-  any network. Repair from a local archive is **fixture-copy** coverage, below.
+  any network. The shipped cases also prove that `NODE_OPTIONS=--require <marker>` never loads into
+  the owned interpreter, and that a trailing-separator spelling of a symlinked state path is
+  normalized and refused without executing the selection or touching its referent. Repair from a
+  local archive is **fixture-copy** coverage, below.
 - **Fixture package root:** the shipped launcher with exactly two changes — the official download
   **base** points at a loopback HTTP server, and `src/node-runtime-release.txt` names the digests of
   an archive built from an exact `24.23.0` distribution already on the host (`MSTAR_E2E_NODE_DIST`,
@@ -129,7 +144,10 @@ hub serve                       # install/verify, then run the full startup
   and the checksum-mismatch cases exercise the real download path end to end. The same copy covers
   repair: a damaged selection (tampered or symlinked interpreter) is refused and rebuilt from the
   local archive into a new verified generation, the damaged release is preserved and reported as
-  `recovery:`, and a repeat run reuses the generation without another download. It also covers an
+  `recovery:`, and a repeat run reuses the generation without another download. `PERL5OPT`/
+  `PERL5LIB` pointing at a marker module prove the bootstrap's perl runs sanitized, and a
+  self-consistent forged selection (marker digest matching its own malicious executable) is
+  rejected and rebuilt through `reuse: false` without ever running the stand-in. It also covers an
   extracted interpreter that is not the committed executable, a sealed copy changed after its hash,
   a replaced extracted entry, the settlement of download-directory entries the run never created,
   and a guarded `serve`. `PATH` holds runnable decoy `node`/`dsh` executables first and the
