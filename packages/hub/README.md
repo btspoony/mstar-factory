@@ -25,28 +25,30 @@ hub serve                       # install/verify, then run the full startup
   `src/node-runtime-release.txt` (one `version` line, one `<target> <sha256>` archive line and one
   `<target>.node <sha256>` interpreter line per target), so the launcher and `NODE_RUNTIME_PIN`
   cannot pin different builds.
-- With no verified selection, the launcher downloads `https://nodejs.org/dist/v24.23.0/...` with
-  the **absolute** `/usr/bin/curl` (10 s connect / 300 s total) into a work directory the downloader
-  knows, then copies that file once into a private spool directory created only after the download
-  and seals the copy read-only. Nothing is resolved from `PATH`: the downloader, the digest tool,
-  `tar`, `perl`, `id` and `chflags` are absolute system binaries. On macOS the sealed copy also gets
-  the user-immutable flag (`chflags uchg`) and the run fails closed when it cannot be set; on Linux
-  the boundary is the trusted absolute downloader plus the executable digest below — the private
-  `0700` spool and the `0400` copy are hygiene, not same-user immutability. The download is never
-  what runs: the launcher opens the **sealed copy** once and works from that single descriptor —
-  hashes it, compares the digest, rewinds, lists the archive, rewinds again and extracts with the
-  system `tar`. Verification therefore comes **first**; nothing is
-  listed, extracted or executed before the archive digest matches. The sealed copy is a snapshot,
-  not an immutable boundary against a same-user process that finds it, so the launcher does not rely
-  on it alone: after extraction it hashes the temporary `bin/node` and requires the committed
-  `<target>.node` digest before `--version` or `bootstrap-install.ts` runs, so no interpreter
-  executes unless its bytes are the official build. Extraction happens in a third, empty `mktemp -d`
-  root created after the download, so an entry that already exists in the download directory — even
-  one shaped like an archive path — is never overwritten by extraction and is reported as
-  `recovery:` instead. Only then does the launcher run the install through
-  `src/runtime/bootstrap-install.ts`, which re-verifies and streams that same sealed copy, before
-  execing the published `<state>/runtime/node/bin/node` on `src/cli.ts`. Nothing here — not the
-  downloader, not an interpreter — is resolved from `PATH`.
+- The launcher pins its tool environment before any external command: `PATH=/usr/bin:/bin` is
+  assigned and exported, so the downloader (`/usr/bin/curl`, 10 s connect / 300 s total), the digest
+  tool, `tar`, `perl`, `id` and `chflags` are fixed system binaries and never one the caller's
+  `PATH` puts first. It downloads `https://nodejs.org/dist/v24.23.0/...` into a work directory the
+  downloader knows, copies that file once into a private spool directory created only after the
+  download, and seals the copy read-only (`0400`, plus `chflags uchg` on macOS, where a failure to
+  set the flag refuses the run).
+- The download is never what runs: the launcher opens the **sealed copy** once and works from that
+  single descriptor — hashes it, compares the digest, rewinds, lists the archive, rewinds again and
+  extracts with the system `tar`. Verification comes **first**; nothing is listed, extracted or
+  executed before the archive digest matches, and after extraction the temporary `bin/node` must
+  hash to the committed `<target>.node` digest before `--version` or `bootstrap-install.ts` runs.
+  Extraction happens in a third, empty `mktemp -d` root created after the download, so an entry that
+  already exists in the download directory — even one shaped like an archive path — is never
+  overwritten by extraction and is reported as `recovery:` instead. The install then runs through
+  `src/runtime/bootstrap-install.ts`, which re-verifies and streams that same sealed copy, before the
+  launcher execs the published `<state>/runtime/node/bin/node` on `src/cli.ts`.
+- What this bootstrap holds: fixed system tools, the official archive digest before extraction, the
+  committed interpreter digest before any execution, and the installer's own re-verification before
+  it publishes. An arbitrary same-UID process that can already write this checkout or the state
+  directory is **outside** that boundary — it can change the launcher, the manifest or the state it
+  owns. The `0700` spool, the `0400` copy and the macOS user-immutable flag reduce accidental
+  damage; they are not a security boundary against the same user, and this README does not claim
+  otherwise.
 - The launcher never deletes recursively, and it settles by identity, not by name. Each of its
   three directories — the download work directory, the sealed spool and the extraction root — is
   settled only while it is still the directory that run created (inode and parent re-checked, and
@@ -105,25 +107,24 @@ hub serve                       # install/verify, then run the full startup
   `DSH_TELEMETRY_DISABLED=1`. Provider keys and Hub state paths are never inherited.
 
 `tests/e2e/owned-runtime.e2e.ts` proves the entry and the launch chain, and
-`src/launcher.test.ts` asserts statically that the shipped script has no `PATH` lookup and no
-test archive/URL variable. A fixture package root — the shipped launcher with only its one
-`/usr/bin/curl` download command replaced by a local copy of an archive built from an exact
-`24.23.0` distribution already on the host
-(`MSTAR_E2E_NODE_DIST`, else `~/.nvm/versions/node/v24.23.0`,
-`/usr/local/n/versions/node/v24.23.0`, or the running interpreter's prefix): `bin/node --version`
-must print `v24.23.0` and npm must be bundled. The test runs `bin/hub --help`, the checksum
-refusal, an archive the fixture curl changed after its download, a writer that changes the mutable
-download after the sealed copy and the trusted hash, and readiness/teardown failures from the
-shipped package, and `runtime install`, a tampered selection, a symlinked selection, a non-private
-state, the reuse of the repaired `-gN` generation, an extracted interpreter that is not the
-committed executable, a sealed copy changed after its hash, a replaced extracted entry, the
-settlement of download-directory entries the run never created, and a guarded `serve` from a
-fixture package root that is byte-for-byte this
-launcher and CLI with only the release manifest's digest line replaced for the local archive.
-`PATH` holds runnable decoy `node`/`dsh` executables first and the test asserts they never ran;
-nothing is downloaded from a network. The SDK turn is a **separate** real-subprocess proof through
-`openSdkSession` — the test admits it directly, not through a Hub-owned episode. The CI `e2e` job
-runs on that exact build and exports `MSTAR_E2E_NODE_DIST`.
+`src/launcher.test.ts` asserts statically that the shipped script pins `PATH=/usr/bin:/bin`, has no
+`command -v`, runs only the absolute `/usr/bin/curl`, and reads no test archive/URL variable. The
+fixture package root changes exactly two things: the launcher's official download **base** points
+at a loopback HTTP server, and `src/node-runtime-release.txt` names the digests of an archive built
+from an exact `24.23.0` distribution already on the host (`MSTAR_E2E_NODE_DIST`, else
+`~/.nvm/versions/node/v24.23.0`, `/usr/local/n/versions/node/v24.23.0`, or the running
+interpreter's prefix; `bin/node --version` must print `v24.23.0` and npm must be bundled). The
+launcher's `/usr/bin/curl` download step is unmodified and the loopback answers it, so the
+successful install and the checksum-mismatch cases exercise the real download path end to end.
+`bin/hub --help`, the static assertions and the selection cases run the shipped package, and the
+fixture copy also covers `runtime install`, a tampered selection, a symlinked selection, a
+non-private state, the reuse of the repaired `-gN` generation, an extracted interpreter that is not
+the committed executable, a sealed copy changed after its hash, a replaced extracted entry, the
+settlement of download-directory entries the run never created, and a guarded `serve`. `PATH` holds
+runnable decoy `node`/`dsh` executables first and the test asserts they never ran; the only network
+is the loopback. The SDK turn is a **separate** real-subprocess proof through `openSdkSession` — the
+test admits it directly, not through a Hub-owned episode. The CI `e2e` job runs on that exact build
+and exports `MSTAR_E2E_NODE_DIST`.
 
 ## `hub dsh assert`
 

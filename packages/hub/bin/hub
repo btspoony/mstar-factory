@@ -6,6 +6,11 @@
 # or the freshly extracted build.
 set -eu
 
+# A fixed tool environment: every external command below is a system binary from these two
+# directories, never one the caller's PATH puts first.
+PATH=/usr/bin:/bin
+export PATH
+
 # The package root, through any symlink in the invoked bin path.
 self=$0
 while [ -L "$self" ]; do

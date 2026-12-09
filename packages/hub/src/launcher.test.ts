@@ -6,11 +6,17 @@ import { describe, expect, it } from "vitest";
 const LAUNCHER = readFileSync(fileURLToPath(new URL("../bin/hub", import.meta.url)), "utf8");
 
 describe("shipped launcher", () => {
-  it("uses only absolute system tools and never looks anything up on PATH", () => {
+  it("pins one fixed tool environment before any external command", () => {
     const executable = LAUNCHER.split("\n").filter((line) => line.trim() !== "" && !line.trimStart().startsWith("#"));
 
-    // No PATH resolution of any kind, so neither the downloader nor an interpreter can be swapped in.
+    // Exactly one PATH, the system directories, exported before the script resolves anything.
+    expect(executable.filter((line) => /^PATH=/.test(line))).toEqual(["PATH=/usr/bin:/bin"]);
+    expect(executable).toContain("export PATH");
+    expect(executable.indexOf("PATH=/usr/bin:/bin")).toBeLessThan(executable.indexOf("export PATH"));
+    expect(executable.indexOf("export PATH")).toBeLessThan(executable.indexOf("self=$0"));
+    // The caller's PATH is never consulted: no `command -v`, no `$PATH` reference, no `env` shebang.
     expect(executable.filter((line) => line.includes("command -v"))).toEqual([]);
+    expect(executable.filter((line) => line.includes("$PATH") || line.includes("${PATH"))).toEqual([]);
     expect(LAUNCHER).not.toMatch(/^#!.*env /m);
 
     // Every mention of curl outside a comment is the absolute system binary.

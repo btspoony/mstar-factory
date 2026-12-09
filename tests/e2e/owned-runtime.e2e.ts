@@ -62,9 +62,10 @@ const PIN = NODE_RUNTIME_PIN.version;
 const TARGET = resolveNodeTarget(process.platform, process.arch);
 const DSH_EXECUTABLE = join("runtime", "node_modules", "@deepseek-ai", "dsh", "lib", "bin.js");
 const HUB_PACKAGE = fileURLToPath(new URL("../../packages/hub/", import.meta.url));
-/** The shipped launcher's one download command, which the fixture copy replaces with a local copy. */
-const DOWNLOAD_LINE =
-  '  /usr/bin/curl --fail --silent --show-error --location --connect-timeout 10 --max-time 300 --output "$1" "$release_url"';
+/** The shipped launcher's official download base; the fixture copy points it at the loopback. */
+const URL_BASE = "https://nodejs.org/dist";
+/** The archive's path on the loopback server, with the shipped URL's own version and target. */
+const ARCHIVE_PATH = `/dist/v${PIN}/node-v${PIN}-${TARGET}.tar.gz`;
 
 interface LoopbackRecord {
   readonly path: string;
@@ -77,7 +78,12 @@ interface Loopback {
   readonly records: LoopbackRecord[];
   /** Every registry request, so a repeat start can prove dsh was never installed again. */
   readonly npmRequests: string[];
+  /** The base the fixture launcher names instead of the official dist URL. */
+  readonly distBase: string;
+  /** Every archive request the launcher's own `/usr/bin/curl` made, in order. */
+  readonly archiveRequests: string[];
   readonly setTarball: (bytes: Buffer) => void;
+  readonly setArchive: (bytes: Buffer) => void;
   readonly close: () => Promise<void>;
 }
 
@@ -109,8 +115,6 @@ interface ShellHub {
 let base: string;
 let decoyDir: string;
 let decoyMarker: string;
-let downloadLog: string;
-let archivePath: string;
 let originalPath: string | undefined;
 let archive: { readonly bytes: Buffer; readonly sha256: string };
 let fixture: Loopback | undefined;
@@ -270,121 +274,106 @@ function decoyProgram(output: string): string {
 }
 
 /**
- * The fixture downloader's extra behaviour, appended inside the fixture copy's `download_archive`
- * after the local archive has been copied into the run's work directory. The shipped launcher has
- * none of it: the byte copy differs only in that one download command.
+ * A detached process that mutates one artifact of a running case, standing in for a process that
+ * shares this user's UID. The test starts it; the shipped launcher never reads a test knob.
  */
-function fixtureWriters(): string {
-  return `printf 'download\\n' >>"\${MSTAR_E2E_DOWNLOAD_LOG:-/dev/null}"
-# A rewrite of the archive this downloader just wrote: the launcher must verify before extracting.
-if [ -n "\${MSTAR_E2E_MUTATE:-}" ]; then
-  dd if="$MSTAR_E2E_MUTATE" of="$1" bs=1024 count=64 conv=notrunc 2>/dev/null
-fi
-# Entries this run never created, including would-be bookkeeping names in the directory the
-# downloader knows; the launcher's own bookkeeping lives in its post-download spool.
-if [ -n "\${MSTAR_E2E_FOREIGN:-}" ]; then
-  printf 'fixture foreign entry\\n' >"\${1%/*}/foreign-entry"
-  mkdir -p "\${1%/*}/node-v${PIN}-${TARGET}/bin"
-  printf 'fixture pre-created entry\\n' >"\${1%/*}/node-v${PIN}-${TARGET}/bin/node"
-  printf 'fixture pre-created bookkeeping\\n' >"\${1%/*}/entries.txt"
-  printf 'fixture pre-created bookkeeping\\n' >"\${1%/*}/paths.txt"
-fi
-# A writer for the mutable download that fires only after the authenticated copy and the trusted
-# hash: the bytes that must still be extracted are the sealed ones.
-if [ -n "\${MSTAR_E2E_MUTATE_LATE:-}" ]; then
-  (
-    i=0
-    while [ "$i" -lt 400 ]; do
-      for marker in "\${TMPDIR:-/tmp}"/mstar-hub-*/entries.txt; do
-        if [ -f "$marker" ]; then
-          dd if="$MSTAR_E2E_MUTATE_LATE" of="$1" bs=1024 count=64 conv=notrunc 2>/dev/null
-          printf 'late-mutation\\n' >>"\${MSTAR_E2E_MUTATE_LOG:-/dev/null}"
+type WriterKind = "foreign" | "mutate-late" | "mutate-sealed" | "replace-extracted";
+
+function writerScript(kind: WriterKind, payload: string, log: string): string {
+  const quotedLog = JSON.stringify(log);
+  const loop = (body: string, limit = 600): string => `i=0
+while [ "$i" -lt ${limit} ]; do
+${body}
+  i=$((i + 1))
+  sleep 0.01
+done`;
+  const work = `for work in "\${TMPDIR:-/tmp}"/mstar-hub-node.*; do
+  if [ -d "$work" ]; then`;
+  const spool = `for spool in "\${TMPDIR:-/tmp}"/mstar-hub-spool.*; do
+  if [ -f "$spool/entries.txt" ]; then`;
+  if (kind === "foreign") {
+    return loop(`  ${work}
+    printf 'fixture foreign entry\\n' >"$work/foreign-entry"
+    mkdir -p "$work/node-v${PIN}-${TARGET}/bin"
+    printf 'fixture pre-created entry\\n' >"$work/node-v${PIN}-${TARGET}/bin/node"
+    printf 'fixture pre-created bookkeeping\\n' >"$work/entries.txt"
+    printf 'fixture pre-created bookkeeping\\n' >"$work/paths.txt"
+    printf 'foreign\\n' >>${quotedLog}
+    exit 0
+  fi
+done`);
+  }
+  if (kind === "mutate-late") {
+    return loop(`  for marker in "\${TMPDIR:-/tmp}"/mstar-hub-*/entries.txt; do
+    if [ -f "$marker" ]; then
+      for download in "\${TMPDIR:-/tmp}"/mstar-hub-node.*/node-v*.tar.gz; do
+        if [ -f "$download" ]; then
+          dd if=${JSON.stringify(payload)} of="$download" bs=1024 count=64 conv=notrunc 2>/dev/null
+          printf 'late-mutation\\n' >>${quotedLog}
           exit 0
         fi
       done
-      i=$((i + 1))
-      sleep 0.01
-    done
-  ) >/dev/null 2>&1 &
-  printf '%s\\n' $! >"\${MSTAR_E2E_WRITER_PID:-/dev/null}"
-fi
-# Replaces the sealed archive after its hash: whatever extraction reads then is not what was hashed.
-if [ -n "\${MSTAR_E2E_MUTATE_SPOOL:-}" ]; then
-  (
-    i=0
-    while [ "$i" -lt 400 ]; do
-      for spool in "\${TMPDIR:-/tmp}"/mstar-hub-spool.*; do
-        if [ -f "$spool/entries.txt" ]; then
-          for sealed in "$spool"/node-v*.tar.gz; do
-            if [ -f "$sealed" ]; then
-              /usr/bin/chflags nouchg "$sealed" 2>/dev/null || :
-              chmod u+w "$sealed" 2>/dev/null || :
-              : >"$sealed" 2>/dev/null
-              cat "$MSTAR_E2E_MUTATE_SPOOL" >"$sealed" 2>/dev/null
-              printf 'spool-mutation\\n' >>"\${MSTAR_E2E_MUTATE_LOG:-/dev/null}"
-              exit 0
-            fi
-          done
-        fi
-      done
-      i=$((i + 1))
-      sleep 0.001
-    done
-  ) >/dev/null 2>&1 &
-  printf '%s\\n' $! >"\${MSTAR_E2E_WRITER_PID:-/dev/null}"
-fi
-# Replaces one archive-listed entry after extraction: settlement must keep it and report it.
-if [ -n "\${MSTAR_E2E_REPLACE_EXTRACTED:-}" ]; then
-  (
-    i=0
-    while [ "$i" -lt 600 ]; do
-      # The installer creates the state directory after the extraction is recorded: replacing the
-      # entry only then makes it a genuine post-recording replacement.
-      if [ -d "\${MSTAR_HUB_STATE_DIR:-/nonexistent}" ]; then
-        for candidate in "\${TMPDIR:-/tmp}"/mstar-hub-extract.*/node-v${PIN}-${TARGET}/LICENSE; do
-          if [ -f "$candidate" ]; then
-            printf 'fixture replacement\\n' >"$candidate.new"
-            mv -f "$candidate.new" "$candidate"
-            printf 'replacement\\n' >>"\${MSTAR_E2E_MUTATE_LOG:-/dev/null}"
-            exit 0
-          fi
-        done
-      fi
-      i=$((i + 1))
-      sleep 0.01
-    done
-  ) >/dev/null 2>&1 &
-  printf '%s\\n' $! >"\${MSTAR_E2E_WRITER_PID:-/dev/null}"
-fi
-return 0
-`;
-}
-
-/** The one-line download command and the fixture replacement for it. */
-function fixtureLauncherPatch(): { readonly downloadLine: string; readonly replacement: string } {
-  return {
-    downloadLine: DOWNLOAD_LINE,
-    replacement: `  cp -- "$MSTAR_E2E_ARCHIVE" "$1"\n${fixtureWriters()}`,
-  };
-}
-
-/** Stops a fixture writer the curl left polling, so it cannot touch a later case's artifacts. */
-function stopWriter(pidFile: string): void {
-  try {
-    const pid = Number.parseInt(readFileSync(pidFile, "utf8").trim(), 10);
-    if (Number.isInteger(pid) && pid > 0) process.kill(pid, "SIGKILL");
-  } catch {
-    // already gone
+    fi
+  done`);
   }
+  if (kind === "mutate-sealed") {
+    return loop(`  ${spool}
+    for sealed in "$spool"/node-v*.tar.gz; do
+      if [ -f "$sealed" ]; then
+        /usr/bin/chflags nouchg "$sealed" 2>/dev/null || :
+        chmod u+w "$sealed" 2>/dev/null || :
+        : >"$sealed" 2>/dev/null
+        cat ${JSON.stringify(payload)} >"$sealed" 2>/dev/null
+        printf 'spool-mutation\\n' >>${quotedLog}
+        exit 0
+      fi
+    done
+  fi
+done`, 400);
+  }
+  return loop(`  if [ -d "\${MSTAR_HUB_STATE_DIR:-/nonexistent}" ]; then
+    for candidate in "\${TMPDIR:-/tmp}"/mstar-hub-extract.*/node-v${PIN}-${TARGET}/LICENSE; do
+      if [ -f "$candidate" ]; then
+        printf 'fixture replacement\\n' >"$candidate.new"
+        mv -f "$candidate.new" "$candidate"
+        printf 'replacement\\n' >>${quotedLog}
+        exit 0
+      fi
+    done
+  fi`);
+}
+
+/** Starts a writer process and returns the handle a case stops in `finally`. */
+function startWriter(
+  kind: WriterKind,
+  options: { readonly payload?: string; readonly log: string; readonly stateDir: string },
+): { readonly stop: () => void } {
+  const child = spawn("/bin/sh", ["-c", writerScript(kind, options.payload ?? "", options.log)], {
+    env: {
+      PATH: "/usr/bin:/bin",
+      TMPDIR: base,
+      MSTAR_HUB_STATE_DIR: options.stateDir,
+    },
+    stdio: "ignore",
+  });
+  return {
+    stop: () => {
+      try {
+        if (child.pid !== undefined) process.kill(child.pid, "SIGKILL");
+      } catch {
+        // already gone
+      }
+    },
+  };
 }
 
 function decoyRuns(): readonly string[] {
   return existsSync(decoyMarker) ? readFileSync(decoyMarker, "utf8").split("\n").filter((line) => line !== "") : [];
 }
 
-/** Every run of the fixture download command. */
+/** Every archive request the launcher's own download step made. */
 function downloads(): readonly string[] {
-  return existsSync(downloadLog) ? readFileSync(downloadLog, "utf8").split("\n").filter((line) => line !== "") : [];
+  return [...loopback().archiveRequests];
 }
 
 function packument(url: string, tarball: Buffer): Record<string, unknown> {
@@ -537,7 +526,9 @@ function fakeDshTarball(url: string, guardLogPath: string): Buffer {
 async function startLoopback(): Promise<Loopback> {
   const records: LoopbackRecord[] = [];
   const npmRequests: string[] = [];
+  const archiveRequests: string[] = [];
   let tarball: Buffer | undefined;
+  let served: Buffer | undefined;
   let baseUrl = "";
   const server: Server = createServer((request, response) => {
     const chunks: Buffer[] = [];
@@ -561,6 +552,20 @@ async function startLoopback(): Promise<Loopback> {
           id: body["id"],
           result: { content: [{ type: "text", text: `echo:${params?.arguments?.text ?? ""}` }] },
         });
+        return;
+      }
+      if (request.method === "GET" && pathname === ARCHIVE_PATH) {
+        // The launcher's own `/usr/bin/curl` download, answered here instead of nodejs.org.
+        if (served === undefined) {
+          response.writeHead(503).end();
+          return;
+        }
+        archiveRequests.push(pathname);
+        response.writeHead(200, {
+          "content-type": "application/octet-stream",
+          "content-length": String(served.length),
+        });
+        response.end(served);
         return;
       }
       if (request.method === "GET") {
@@ -591,8 +596,13 @@ async function startLoopback(): Promise<Loopback> {
     url: baseUrl,
     records,
     npmRequests,
+    distBase: `${baseUrl}/dist`,
+    archiveRequests,
     setTarball: (bytes) => {
       tarball = bytes;
+    },
+    setArchive: (bytes) => {
+      served = bytes;
     },
     close: () => closeBounded(server, "loopback").then(() => undefined),
   };
@@ -600,37 +610,50 @@ async function startLoopback(): Promise<Loopback> {
 
 /**
  * The environment a shell case spawns into: only the decoy bin and the system directories on `PATH`,
- * so a `node`/`dsh` lookup finds the decoy, a `curl` lookup finds the fixture, and an absolute system
- * tool still works.
+ * so any `node`/`dsh` lookup finds the decoy while the launcher's own fixed tools still work.
  */
 function shellEnv(stateDir: string | undefined, extra: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv {
   return {
     PATH: `${decoyDir}:/usr/bin:/bin`,
     ...(stateDir === undefined ? {} : { MSTAR_HUB_STATE_DIR: stateDir }),
-    // The fixture copy's downloader records each run; the shipped launcher never reads this.
-    MSTAR_E2E_DOWNLOAD_LOG: downloadLog,
     ...extra,
   };
 }
 
-/** One finite shell case: the launcher as a subprocess, its exit and both captured streams. */
-function runShell(
+/**
+ * One finite shell case: the launcher as a subprocess, its exit and both captured streams. It is
+ * asynchronous because the loopback download server has to answer the launcher's own curl.
+ */
+async function runShell(
   root: string,
   args: readonly string[],
   env: NodeJS.ProcessEnv,
   timeoutMs = 120_000,
-): { readonly code: number | null; readonly stdout: string; readonly stderr: string } {
-  const result = spawnSync(join(root, "bin", "hub"), args, { env, encoding: "utf8", timeout: timeoutMs });
-  if (result.error !== undefined) throw result.error;
-  return { code: result.status, stdout: result.stdout ?? "", stderr: result.stderr ?? "" };
+): Promise<{ readonly code: number | null; readonly stdout: string; readonly stderr: string }> {
+  const child = spawn(join(root, "bin", "hub"), args, { env, stdio: ["ignore", "pipe", "pipe"] });
+  let stdout = "";
+  let stderr = "";
+  child.stdout?.setEncoding("utf8");
+  child.stderr?.setEncoding("utf8");
+  child.stdout?.on("data", (chunk: string) => {
+    stdout += chunk;
+  });
+  child.stderr?.on("data", (chunk: string) => {
+    stderr += chunk;
+  });
+  const killer = setTimeout(() => child.kill("SIGKILL"), timeoutMs);
+  const code = await new Promise<number | null>((settle) => {
+    child.once("close", (exitCode) => settle(exitCode));
+  });
+  clearTimeout(killer);
+  return { code, stdout, stderr };
 }
 
 /**
- * A package root that runs the shipped launcher against one fixture release manifest: the launcher,
- * the usage text and every CLI module are byte copies of `packages/hub`, and the only edited file is
- * `src/node-runtime-release.txt`, whose line for this host's target carries the digest of the
- * locally built archive. The fixture manifest is the single seam; the product has no URL/registry
- * knob.
+ * A package root that runs the shipped launcher against one fixture release manifest. Exactly two
+ * things differ from `packages/hub`: the launcher's official download base points at the loopback
+ * server (the download command itself is untouched), and `src/node-runtime-release.txt` names the
+ * locally built archive and interpreter digests. The product has no test URL or digest knob.
  */
 function fixtureRoot(
   name: string,
@@ -640,10 +663,9 @@ function fixtureRoot(
   mkdirSync(join(root, "bin"), { recursive: true });
   cpSync(join(HUB_PACKAGE, "src"), join(root, "src"), { recursive: true });
   copyFileSync(join(HUB_PACKAGE, "package.json"), join(root, "package.json"));
-  const patch = fixtureLauncherPatch();
   const launcher = readFileSync(join(HUB_PACKAGE, "bin", "hub"), "utf8");
-  if (!launcher.includes(patch.downloadLine)) throw new Error("the shipped launcher no longer exposes its download step");
-  writeFileSync(join(root, "bin", "hub"), launcher.replace(patch.downloadLine, patch.replacement));
+  if (!launcher.includes(URL_BASE)) throw new Error("the shipped launcher no longer names the official download base");
+  writeFileSync(join(root, "bin", "hub"), launcher.replace(URL_BASE, loopback().distBase));
   chmodSync(join(root, "bin", "hub"), 0o755);
   symlinkSync(join(HUB_PACKAGE, "node_modules"), join(root, "node_modules"));
   // Both committed digests for this target come from the fixture: the locally built archive and the
@@ -837,7 +859,6 @@ beforeAll(async () => {
   try {
     decoyDir = join(base, "ambient-bin");
     decoyMarker = join(base, "decoy-runs.log");
-    downloadLog = join(base, "downloads.log");
     mkdirSync(decoyDir);
     const nodeDecoy = join(decoyDir, "node");
     const dshDecoy = join(decoyDir, "dsh");
@@ -848,12 +869,11 @@ beforeAll(async () => {
     if (TARGET === undefined) throw new Error(`no committed Node ${PIN} archive for ${process.platform}-${process.arch}`);
     const bytes = distributionArchive(TARGET);
     archive = { bytes, sha256: digestOf(bytes) };
-    archivePath = join(base, "node-fixture.tar.gz");
-    writeFileSync(archivePath, bytes);
 
     guardLog = join(base, "guard-invocations.log");
     fixture = await startLoopback();
     fixture.setTarball(fakeDshTarball(fixture.url, guardLog));
+    fixture.setArchive(archive.bytes);
     process.env["PATH"] = decoyDir;
   } catch (error) {
     if (originalPath === undefined) delete process.env["PATH"];
@@ -879,9 +899,9 @@ afterAll(async () => {
 });
 
 describe("owned Node runtime", () => {
-  it("answers --help from the shipped launcher without Node or a state directory", () => {
+  it("answers --help from the shipped launcher without Node or a state directory", async () => {
     const usage = readFileSync(join(HUB_PACKAGE, "src", "cli-usage.txt"), "utf8");
-    const direct = runShell(HUB_PACKAGE, ["--help"], shellEnv(undefined, { TMPDIR: base }));
+    const direct = await runShell(HUB_PACKAGE, ["--help"], shellEnv(undefined, { TMPDIR: base }));
     expect(direct.code).toBe(0);
     expect(direct.stdout).toBe(usage);
     expect(direct.stdout).toContain("hub runtime install");
@@ -901,18 +921,17 @@ describe("owned Node runtime", () => {
     expect(decoyRuns()).toEqual([]);
   });
 
-  it("installs the exact build through the shipped shell entry and reuses it on repeat", { timeout: 300_000 }, () => {
+  it("installs the exact build through the shipped shell entry and reuses it on repeat", { timeout: 300_000 }, async () => {
     const root = fixtureRoot("install-root");
-    // The fixture copy is the shipped launcher byte for byte except for the one download command.
-    const patch = fixtureLauncherPatch();
-    expect(readFileSync(join(root, "bin", "hub"), "utf8").replace(patch.replacement, patch.downloadLine)).toBe(
+    // The fixture copy is the shipped launcher byte for byte except for the download base.
+    expect(readFileSync(join(root, "bin", "hub"), "utf8").replace(loopback().distBase, URL_BASE)).toBe(
       readFileSync(join(HUB_PACKAGE, "bin", "hub"), "utf8"),
     );
 
     const stateDir = join(base, "shell-install-state");
-    const env = shellEnv(stateDir, { MSTAR_E2E_ARCHIVE: archivePath, TMPDIR: base });
+    const env = shellEnv(stateDir, { TMPDIR: base });
 
-    const first = runShell(root, ["runtime", "install", "--json"], env, 300_000);
+    const first = await runShell(root, ["runtime", "install", "--json"], env, 300_000);
     expect(first.stderr).toBe("");
     expect(first.code).toBe(0);
     const installed = JSON.parse(first.stdout) as InstallOutput;
@@ -931,15 +950,16 @@ describe("owned Node runtime", () => {
     expect(execFileSync(installed.runtime.executable, ["--version"], { env: { PATH: "/usr/bin:/bin" }, encoding: "utf8" }).trim()).toBe(
       `v${PIN}`,
     );
-    // One download through the fixture seam, and neither decoy was ever executed.
-    expect(downloads()).toHaveLength(1);
+    // The launcher's own `/usr/bin/curl` fetched the shipped URL path over the loopback, once, and
+    // neither decoy was ever executed.
+    expect(downloads()).toEqual([ARCHIVE_PATH]);
     expect(decoyRuns()).toEqual([]);
     expect(stagingResidue(join(stateDir, "runtime", "releases"))).toEqual([]);
     // The launcher's private staging directory is gone too.
     expect(readdirSync(base).filter((name) => name.startsWith("mstar-hub-node."))).toEqual([]);
 
     // Repeat: the verified selection is executed directly, so nothing is downloaded again.
-    const repeat = runShell(root, ["runtime", "install", "--json"], env, 300_000);
+    const repeat = await runShell(root, ["runtime", "install", "--json"], env, 300_000);
     expect(repeat.code).toBe(0);
     expect((JSON.parse(repeat.stdout) as InstallOutput).status).toBe("satisfied");
     expect(downloads()).toHaveLength(1);
@@ -947,20 +967,26 @@ describe("owned Node runtime", () => {
     expect(readdirSync(join(stateDir, "runtime", "releases"))).toEqual([releaseName]);
   });
 
-  it("refuses a checksum mismatch before any candidate byte executes", () => {
+  it("refuses a checksum mismatch before any candidate byte executes", async () => {
     const root = fixtureRoot("mismatch-root");
     const stateDir = join(base, "shell-mismatch-state");
     const candidateMarker = join(base, "mismatch-candidate-ran");
     const bogus = join(base, "mismatch-archive.tar.gz");
     writeFileSync(bogus, tarGzip(nodeFixtureEntries(interpreterScript(PIN, candidateMarker))));
 
-    const result = runShell(root, ["runtime", "install", "--json"], shellEnv(stateDir, {
-      MSTAR_E2E_ARCHIVE: bogus,
-      TMPDIR: base,
-    }));
+    loopback().setArchive(readFileSync(bogus));
+    let result: Awaited<ReturnType<typeof runShell>>;
+    try {
+      result = await runShell(root, ["runtime", "install", "--json"], shellEnv(stateDir, { TMPDIR: base }));
+    } finally {
+      loopback().setArchive(installedArchive().bytes);
+    }
 
     expect(result.code).toBe(1);
     expect(result.stderr).toContain("NODE_RUNTIME_CHECKSUM_MISMATCH");
+    // The launcher's own download step made the request, and the bytes it fetched are what the
+    // committed digest rejected.
+    expect(downloads().at(-1)).toBe(ARCHIVE_PATH);
     // The refusal precedes extraction: the archive's interpreter never ran and no runtime was made.
     expect(existsSync(candidateMarker)).toBe(false);
     expect(existsSync(stateDir)).toBe(false);
@@ -982,8 +1008,7 @@ describe("owned Node runtime", () => {
     writeFileSync(tampered, `#!/bin/sh\necho "$0" >> ${JSON.stringify(tamperMarker)}\necho v${PIN}\n`, { mode: 0o755 });
     const downloadBefore = downloads().length;
 
-    const result = runShell(root, ["runtime", "install", "--json"], shellEnv(stateDir, {
-      MSTAR_E2E_ARCHIVE: archivePath,
+    const result = await runShell(root, ["runtime", "install", "--json"], shellEnv(stateDir, {
       TMPDIR: base,
     }), 300_000);
 
@@ -1007,8 +1032,7 @@ describe("owned Node runtime", () => {
     expect(repairedLink).not.toBe(selected);
     expect(repairedLink).toMatch(/^releases\/.*-g[0-9]+$/);
     const downloadAfterRepair = downloads().length;
-    const repeat = runShell(root, ["runtime", "install", "--json"], shellEnv(stateDir, {
-      MSTAR_E2E_ARCHIVE: archivePath,
+    const repeat = await runShell(root, ["runtime", "install", "--json"], shellEnv(stateDir, {
       TMPDIR: base,
     }), 300_000);
     expect(repeat.code).toBe(0);
@@ -1034,8 +1058,7 @@ describe("owned Node runtime", () => {
     symlinkSync(outside, tampered);
     const downloadBefore = downloads().length;
 
-    const result = runShell(root, ["runtime", "install", "--json"], shellEnv(stateDir, {
-      MSTAR_E2E_ARCHIVE: archivePath,
+    const result = await runShell(root, ["runtime", "install", "--json"], shellEnv(stateDir, {
       TMPDIR: base,
     }), 300_000);
 
@@ -1060,8 +1083,7 @@ describe("owned Node runtime", () => {
     chmodSync(releases, 0o755);
     const downloadBefore = downloads().length;
 
-    const result = runShell(root, ["runtime", "install", "--json"], shellEnv(stateDir, {
-      MSTAR_E2E_ARCHIVE: archivePath,
+    const result = await runShell(root, ["runtime", "install", "--json"], shellEnv(stateDir, {
       TMPDIR: base,
     }), 300_000);
 
@@ -1076,54 +1098,18 @@ describe("owned Node runtime", () => {
     expect(decoyRuns()).toEqual([]);
   });
 
-  it("refuses an archive changed after the download, without extracting it or running a candidate", () => {
-    const root = fixtureRoot("mutation-root");
-    const stateDir = join(base, "mutation-state");
-    const candidateMarker = join(base, "mutation-candidate-ran");
-    // The replacement payload is a valid archive whose interpreter writes the marker if it runs.
-    const payload = join(base, "mutation-payload.tar.gz");
-    writeFileSync(payload, tarGzip(nodeFixtureEntries(interpreterScript(PIN, candidateMarker))));
-
-    const result = runShell(root, ["runtime", "install", "--json"], shellEnv(stateDir, {
-      MSTAR_E2E_ARCHIVE: archivePath,
-      MSTAR_E2E_MUTATE: payload,
-      MSTAR_E2E_FOREIGN: "1",
-      TMPDIR: base,
-    }));
-
-    expect(result.code).toBe(1);
-    // Verification precedes extraction: the changed bytes fail the committed digest by name, and the
-    // interpreter inside them never runs.
-    expect(result.stderr).toContain("NODE_RUNTIME_CHECKSUM_MISMATCH");
-    expect(existsSync(candidateMarker)).toBe(false);
-    expect(existsSync(stateDir)).toBe(false);
-    expect(decoyRuns()).toEqual([]);
-    // The work directory is settled by ownership: the unlisted entry survives and is reported, and
-    // its contents prove no archive entry was ever extracted into it.
-    const residue = readdirSync(base).filter((name) => name.startsWith("mstar-hub-node."));
-    expect(residue).toHaveLength(1);
-    const work = join(base, residue[0] ?? "");
-    expect(readdirSync(work).sort()).toEqual([
-      "entries.txt",
-      "foreign-entry",
-      `node-v${PIN}-${TARGET}`,
-      "paths.txt",
-    ]);
-    expect(readFileSync(join(work, `node-v${PIN}-${TARGET}`, "bin", "node"), "utf8")).toBe("fixture pre-created entry\n");
-    expect(result.stderr).toContain(`hub: recovery: ${work}`);
-    rmSync(work, { recursive: true, force: true });
-  });
-
-  it("settles only the entries it created and reports the rest as recovery", { timeout: 300_000 }, () => {
+  it("settles only the entries it created and reports the rest as recovery", { timeout: 300_000 }, async () => {
     const root = fixtureRoot("settle-root");
     const stateDir = join(base, "settle-state");
     const downloadBefore = downloads().length;
 
-    const result = runShell(root, ["runtime", "install", "--json"], shellEnv(stateDir, {
-      MSTAR_E2E_ARCHIVE: archivePath,
-      MSTAR_E2E_FOREIGN: "1",
-      TMPDIR: base,
-    }), 300_000);
+    const foreigner = startWriter("foreign", { log: join(base, "settle-foreign.log"), stateDir });
+    let result: Awaited<ReturnType<typeof runShell>>;
+    try {
+      result = await runShell(root, ["runtime", "install", "--json"], shellEnv(stateDir, { TMPDIR: base }), 300_000);
+    } finally {
+      foreigner.stop();
+    }
 
     expect(result.code).toBe(0);
     expect((JSON.parse(result.stdout) as InstallOutput).status).toBe("satisfied");
@@ -1151,7 +1137,7 @@ describe("owned Node runtime", () => {
     rmSync(work, { recursive: true, force: true });
   });
 
-  it("refuses an extracted interpreter that is not the committed executable", { timeout: 300_000 }, () => {
+  it("refuses an extracted interpreter that is not the committed executable", { timeout: 300_000 }, async () => {
     const stateDir = join(base, "executable-state");
     const candidateMarker = join(base, "executable-candidate-ran");
     const payload = join(base, "executable-payload.tar.gz");
@@ -1164,10 +1150,13 @@ describe("owned Node runtime", () => {
       executableSha256: fixtureNodeSha256(),
     });
 
-    const result = runShell(root, ["runtime", "install", "--json"], shellEnv(stateDir, {
-      MSTAR_E2E_ARCHIVE: payload,
-      TMPDIR: base,
-    }), 300_000);
+    loopback().setArchive(bytes);
+    let result: Awaited<ReturnType<typeof runShell>>;
+    try {
+      result = await runShell(root, ["runtime", "install", "--json"], shellEnv(stateDir, { TMPDIR: base }), 300_000);
+    } finally {
+      loopback().setArchive(installedArchive().bytes);
+    }
 
     expect(result.code).toBe(1);
     expect(result.stderr).toContain("NODE_RUNTIME_EXECUTABLE_MISMATCH");
@@ -1178,7 +1167,7 @@ describe("owned Node runtime", () => {
     expect(decoyRuns()).toEqual([]);
   });
 
-  it("does not run a candidate when the sealed archive changes after its hash", { timeout: 300_000 }, () => {
+  it("does not run a candidate when the sealed archive changes after its hash", { timeout: 300_000 }, async () => {
     const root = fixtureRoot("sealed-mutation-root");
     const stateDir = join(base, "sealed-mutation-state");
     const candidateMarker = join(base, "sealed-candidate-ran");
@@ -1186,18 +1175,12 @@ describe("owned Node runtime", () => {
     const payload = join(base, "sealed-payload.tar.gz");
     writeFileSync(payload, tarGzip(nodeFixtureEntries(interpreterScript(PIN, candidateMarker))));
 
-    const writerPid = join(base, "sealed-mutation.writer.pid");
-    let result: ReturnType<typeof runShell>;
+    const writer = startWriter("mutate-sealed", { payload, log: mutationLog, stateDir });
+    let result: Awaited<ReturnType<typeof runShell>>;
     try {
-      result = runShell(root, ["runtime", "install", "--json"], shellEnv(stateDir, {
-        MSTAR_E2E_ARCHIVE: archivePath,
-        MSTAR_E2E_MUTATE_SPOOL: payload,
-        MSTAR_E2E_MUTATE_LOG: mutationLog,
-        MSTAR_E2E_WRITER_PID: writerPid,
-        TMPDIR: base,
-      }), 300_000);
+      result = await runShell(root, ["runtime", "install", "--json"], shellEnv(stateDir, { TMPDIR: base }), 300_000);
     } finally {
-      stopWriter(writerPid);
+      writer.stop();
     }
 
     // The writer reached the sealed copy after the archive hash; whatever extraction then read, no
@@ -1212,23 +1195,17 @@ describe("owned Node runtime", () => {
     expect(decoyRuns()).toEqual([]);
   });
 
-  it("preserves and reports an extracted entry that was replaced after extraction", { timeout: 300_000 }, () => {
+  it("preserves and reports an extracted entry that was replaced after extraction", { timeout: 300_000 }, async () => {
     const root = fixtureRoot("replace-root");
     const stateDir = join(base, "replace-state");
     const replaceLog = join(base, "replace.log");
 
-    const writerPid = join(base, "replace.writer.pid");
-    let result: ReturnType<typeof runShell>;
+    const writer = startWriter("replace-extracted", { log: replaceLog, stateDir });
+    let result: Awaited<ReturnType<typeof runShell>>;
     try {
-      result = runShell(root, ["runtime", "install", "--json"], shellEnv(stateDir, {
-        MSTAR_E2E_ARCHIVE: archivePath,
-        MSTAR_E2E_REPLACE_EXTRACTED: "1",
-        MSTAR_E2E_MUTATE_LOG: replaceLog,
-        MSTAR_E2E_WRITER_PID: writerPid,
-        TMPDIR: base,
-      }), 300_000);
+      result = await runShell(root, ["runtime", "install", "--json"], shellEnv(stateDir, { TMPDIR: base }), 300_000);
     } finally {
-      stopWriter(writerPid);
+      writer.stop();
     }
 
     expect(existsSync(replaceLog)).toBe(true);
@@ -1312,7 +1289,7 @@ describe("owned Node runtime", () => {
     socket.destroy();
   });
 
-  it("authenticates the sealed copy when the original download changes after it", { timeout: 300_000 }, () => {
+  it("authenticates the sealed copy when the original download changes after it", { timeout: 300_000 }, async () => {
     const root = fixtureRoot("spool-root");
     const stateDir = join(base, "spool-state");
     const mutationLog = join(base, "late-mutation.log");
@@ -1320,18 +1297,12 @@ describe("owned Node runtime", () => {
     const payload = join(base, "late-mutation.tar.gz");
     writeFileSync(payload, tarGzip(nodeFixtureEntries(interpreterScript(PIN, candidateMarker))));
 
-    const writerPid = join(base, "late-mutation.writer.pid");
-    let result: ReturnType<typeof runShell>;
+    const writer = startWriter("mutate-late", { payload, log: mutationLog, stateDir });
+    let result: Awaited<ReturnType<typeof runShell>>;
     try {
-      result = runShell(root, ["runtime", "install", "--json"], shellEnv(stateDir, {
-        MSTAR_E2E_ARCHIVE: archivePath,
-        MSTAR_E2E_MUTATE_LATE: payload,
-        MSTAR_E2E_MUTATE_LOG: mutationLog,
-        MSTAR_E2E_WRITER_PID: writerPid,
-        TMPDIR: base,
-      }), 300_000);
+      result = await runShell(root, ["runtime", "install", "--json"], shellEnv(stateDir, { TMPDIR: base }), 300_000);
     } finally {
-      stopWriter(writerPid);
+      writer.stop();
     }
 
     // The writer reached the mutable download after the sealed copy and the trusted hash, and the
