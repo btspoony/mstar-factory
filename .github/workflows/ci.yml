@@ -100,18 +100,32 @@ jobs:
 
   e2e:
     runs-on: ubuntu-latest
-    # Files run serially (one Node install lease per user), so the cap covers the sum of every file's
-    # declared per-test ceilings, not the longest file. Files, tests and ceilings (a test that
-    # declares no `timeout` gets the config's 30 s `testTimeout`):
-    #   owned-runtime 30 / 4 800 s, startup 42 / 1 260 s, cli-auth 23 / 690 s,
-    #   carrier-pinned 8 / 240 s, fixtures 7 / 210 s, carrier-plugin 5 / 150 s,
-    #   land-lease 4 / 120 s, shutdown 3 / 90 s, git-env 1 / 30 s, http 1 / 30 s,
-    #   recovery 1 / 30 s — 125 tests, 7 650 s ≈ 128 min, plus checkout, dependency install and the
-    # pinned dsh install. A cap below that sum turns a slow-but-passing run into a job timeout with
-    # no failing-test diagnostic; the actual run stays far below these ceilings. One job rather than
-    # a shard matrix: the dominant file's own ceiling already sets the floor at 80 min, and a matrix
-    # would repeat the whole setup per shard.
-    timeout-minutes: 135
+    # The bound is the sum of the real per-test declarations: each test's own `timeout`, or the
+    # config's 30 s `testTimeout` when it declares none. Files run serially inside a shard (one Node
+    # install lease per user). One file dominates the total, so the job is split in two; each cap is
+    # its shard's ceiling plus ~8 min for checkout, dependency install, the pinned dsh install and
+    # teardown:
+    #   runtime — owned-runtime 30 tests (28 explicit, 5 160 s) → 5 220 s ≈ 87 min → 95
+    #   suite   — startup 44 (default) 1 320 s, cli-auth 23 (default) 690 s,
+    #             carrier-pinned 8 (6 explicit, 780 s) 840 s, fixtures 7 (default) 210 s,
+    #             carrier-plugin 5 (4 explicit, 240 s) 270 s, land-lease 4 (default) 120 s,
+    #             shutdown 3 (default) 90 s, git-env 1 (default) 30 s, http 1 (default) 30 s,
+    #             recovery 1 (default) 30 s — 97 tests → 3 630 s ≈ 61 min → 70
+    # 127 tests, 8 850 s ≈ 148 min in one job. A cap below its shard's sum turns a slow-but-passing
+    # run into a job timeout with no failing-test diagnostic; a real run stays far below it. The
+    # suite shard excludes the one runtime file, so a new e2e file runs without touching this list.
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - shard: runtime
+            args: tests/e2e/owned-runtime.e2e.ts
+            cap: 95
+          - shard: suite
+            args: --exclude tests/e2e/owned-runtime.e2e.ts
+            cap: 70
+    name: e2e (${{ matrix.shard }})
+    timeout-minutes: ${{ matrix.cap }}
     steps:
       - uses: actions/checkout@v4
       - uses: pnpm/action-setup@v4
@@ -132,4 +146,4 @@ jobs:
           DSH_VERSION=$(node --input-type=module -e "const { DSH_PIN } = await import('./packages/hub/src/dsh/pin.ts'); console.log(DSH_PIN.version)")
           npm install --global "@deepseek-ai/dsh@$DSH_VERSION"
           echo "MSTAR_TEST_DSH_EXECUTABLE=$(npm root -g)/@deepseek-ai/dsh/lib/bin.js" >> "$GITHUB_ENV"
-      - run: pnpm e2e
+      - run: pnpm e2e ${{ matrix.args }}
