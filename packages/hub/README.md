@@ -25,25 +25,30 @@ hub serve                       # install/verify, then run the full startup
   `src/node-runtime-release.txt` (one `version` line, one `<target> <sha256>` archive line and one
   `<target>.node <sha256>` interpreter line per target), so the launcher and `NODE_RUNTIME_PIN`
   cannot pin different builds.
-- The launcher pins its tool environment before any external command: `PATH=/usr/bin:/bin` is
-  assigned and exported, so the downloader (`/usr/bin/curl`, 10 s connect / 300 s total), the digest
-  tool, `tar`, `perl`, `id` and `chflags` are fixed system binaries and never one the caller's
-  `PATH` puts first. Every one of those tools starts through `tool` — `/usr/bin/env -i` carrying
-  only the fixed `PATH`, `HOME` and `TMPDIR` — so nothing the caller exported (a `TAR_OPTIONS`
-  action, an interpreter hook, a loader path) reaches a verification, extraction or settlement
-  tool. `/usr/bin/curl` is the one transport command and keeps the caller's proxy variables. The
-  owned Node child starts the same way: `run_cli` empties the environment and passes only `PATH`,
-  `HOME`, `TMPDIR`, `MSTAR_HUB_STATE_DIR` and — when the caller set them — `MSTAR_DSH_HOME`,
-  `MSTAR_HUB_PORT` and `MSTAR_LOCK_DIR`, then execs `src/cli.ts` with the caller's argv. The
-  interpreter/loader controls (`LD_AUDIT`, `LD_PRELOAD`, `LD_LIBRARY_PATH`, `NODE_OPTIONS`,
-  `NODE_PATH`, `PERL5OPT`, `PERL5LIB`, `DYLD_INSERT_LIBRARIES`, `DYLD_LIBRARY_PATH`, `BASH_ENV`,
-  `ENV`) and the
-  shell's own `CDPATH` are also unset outright, so neither a started child nor a `cd` this launcher
-  runs can be redirected by the caller; the guarantee is about the children the launcher starts, not
-  about sanitizing the loader of the shell that already runs. It downloads
-  `https://nodejs.org/dist/v24.23.0/...` into a work directory the downloader knows, copies that
-  file once into a private spool directory created only after the download, and seals the copy
-  read-only (`0400`, plus `chflags uchg` on macOS, where a failure to set the flag refuses the run).
+- The launcher's environment boundary is an **allowlist**, not a blacklist. Before the first
+  external command it fixes `PATH=/usr/bin:/bin`, `HOME`, `TMPDIR` and `LC_ALL=C`, switches
+  allexport off (`set +a`), reads `export -p` back through a here-document — no pipeline, so the
+  `unset` runs in the launcher shell — and unsets every exported name outside: the four fixed values,
+  `PWD`, `MSTAR_HUB_STATE_DIR`, the optional `MSTAR_DSH_HOME`/`MSTAR_HUB_PORT`/`MSTAR_LOCK_DIR`, the
+  proxy variables (`http_proxy`, `https_proxy`, `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`,
+  `all_proxy`, `NO_PROXY`, `no_proxy`) and the CA variables (`SSL_CERT_FILE`, `CURL_CA_BUNDLE`,
+  `NODE_EXTRA_CA_CERTS`). That clears present and future loader/tool controls — `LD_PROFILE`,
+  `LD_AUDIT`, `LD_PRELOAD`, `TAR_OPTIONS`, interpreter hooks — before `/usr/bin/env` or curl starts,
+  including controls this script has never heard of; the explicit list
+  (`LD_PROFILE`, `LD_AUDIT`, `LD_PRELOAD`, `LD_LIBRARY_PATH`, `NODE_OPTIONS`, `NODE_PATH`,
+  `PERL5OPT`, `PERL5LIB`, `DYLD_INSERT_LIBRARIES`, `DYLD_LIBRARY_PATH`, `BASH_ENV`, `ENV`,
+  `CDPATH`) is the readable statement of the same boundary and names `LD_PROFILE`/`LD_AUDIT` because
+  the loader acts on the tool process itself. Behind it, defense in depth: every tool starts through
+  `tool` — `/usr/bin/env -i` carrying only `PATH`, `HOME` and `TMPDIR` — and the owned Node starts
+  through `run_cli`, which passes only `PATH`, `HOME`, `TMPDIR`, `MSTAR_HUB_STATE_DIR` and the
+  optional Hub settings, then execs `src/cli.ts` with the caller's argv. `/usr/bin/curl` is the one
+  transport command, started with `-q` so a caller's `~/.curlrc` cannot affect it, and it keeps the
+  caller's proxy and CA variables. The guarantee is about the children the launcher starts, not about
+  sanitizing the loader of the shell that already runs. The download goes to
+  `https://nodejs.org/dist/v24.23.0/...` into a work directory the downloader knows; the launcher
+  copies that file once into a private spool directory created only after the download, and seals
+  the copy read-only (`0400`, plus `chflags uchg` on macOS, where a failure to set the flag refuses
+  the run).
 - The download is never what runs: the launcher opens the **sealed copy** once and works from that
   single descriptor — hashes it, compares the digest, rewinds, lists the archive, rewinds again and
   extracts with the system `tar`. Verification comes **first**; nothing is listed, extracted or
@@ -158,11 +163,15 @@ every external command through the one `tool` wrapper and both interpreter hando
   local archive into a new verified generation, the damaged release is preserved and reported as
   `recovery:`, and a repeat run reuses the generation without another download. `PERL5OPT`/
   `PERL5LIB` pointing at a marker module prove the bootstrap's perl runs sanitized, a fixture
-  `src/cli.ts` records the handoff's child environment (with `TAR_OPTIONS`, `NODE_OPTIONS`,
-  `PERL5OPT`, `LD_PRELOAD`, `BASH_ENV` and an unrelated value exported, the CLI sees only `HOME`,
-  `MSTAR_HUB_STATE_DIR`, `PATH`, `TMPDIR` and the optional Hub settings, with its argv untouched),
-  and on Linux an install run with a `--checkpoint-action=exec` in `TAR_OPTIONS` proves the
-  extraction tools never see it (bsdtar ignores the variable, so that case is Linux-only), and a
+  `src/cli.ts` records the handoff's child environment (with `LD_PRELOAD`/`LD_AUDIT`/`LD_PROFILE`
+  naming absent paths, `TAR_OPTIONS`, `NODE_OPTIONS`, `PERL5OPT`, `BASH_ENV` and an unrelated value
+  exported, the CLI sees only `HOME`, `MSTAR_HUB_STATE_DIR`, `PATH`, `TMPDIR` and the optional Hub
+  settings, none of the injected names, with its argv untouched; the loader diagnostic the
+  already-started shell prints for an absent preload library is outside the guarantee). On Linux an
+  install run with a `--checkpoint-action=exec` in `TAR_OPTIONS` proves the extraction tools never
+  see it (bsdtar ignores the variable, so that case is Linux-only); a compiled
+  `LD_AUDIT` library that records the name of every audited process proves only the launcher's own
+  interpreter is audited, never `env`, a tool or the owned Node; and a
   self-consistent forged selection (marker digest matching its own malicious executable) is
   rejected and rebuilt through `reuse: false` without ever running the stand-in. It also covers an
   extracted interpreter that is not the committed executable, a sealed copy changed after its hash,

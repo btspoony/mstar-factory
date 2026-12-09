@@ -6,23 +6,61 @@
 # or the freshly extracted build.
 set -eu
 
-# A fixed tool environment: every external command below is a system binary from these two
-# directories, never one the caller's PATH puts first.
+# The environment boundary: every process this script starts sees a known environment and nothing
+# else. The four values the launcher and its transport need are fixed first, whatever the caller
+# exported; `set +a` stops a caller-enabled allexport from exporting every later assignment.
+set +a
 PATH=/usr/bin:/bin
-export PATH
+HOME=${HOME:-/}
+TMPDIR=${TMPDIR:-/tmp}
+LC_ALL=C
+export PATH HOME TMPDIR LC_ALL
 
-# The shell is already running, so it cannot sanitize its own loader; every verification tool and
-# every Node child it starts is started without these interpreter/loader injection controls. The
-# loader variables go first because the dynamic loader acts on the tool process itself — the
-# `/usr/bin/env` in `tool` included — before `env -i` can empty anything it is given.
-for injected in LD_AUDIT LD_PRELOAD LD_LIBRARY_PATH NODE_OPTIONS NODE_PATH PERL5OPT PERL5LIB \
-  DYLD_INSERT_LIBRARIES DYLD_LIBRARY_PATH BASH_ENV ENV CDPATH; do
-  unset "$injected"
+# The boundary is an allowlist, not a blacklist: every exported name outside the lists below is
+# unset before the first external command runs, so a caller's loader, tool or interpreter control
+# cannot reach `/usr/bin/env`, the downloader or any tool — including controls this script has never
+# heard of. `export -p` is read back through a here-document, not a pipeline, so the `unset` runs in
+# this shell. Only the fixed values, `PWD`, the state directory and its optional Hub settings, the
+# proxy variables and the CA variables survive.
+exported=$(export -p)
+while IFS= read -r line; do
+  name=${line#export }
+  name=${name#declare -x }
+  name=${name%%=*}
+  case $name in
+    "" | *[!A-Za-z0-9_]* | [0-9]*) continue ;;
+  esac
+  case $name in
+    PATH | HOME | TMPDIR | LC_ALL | PWD) continue ;;
+  esac
+  case $name in
+    MSTAR_HUB_STATE_DIR | MSTAR_DSH_HOME | MSTAR_HUB_PORT | MSTAR_LOCK_DIR) continue ;;
+  esac
+  case $name in
+    http_proxy | https_proxy | HTTP_PROXY | HTTPS_PROXY) continue ;;
+  esac
+  case $name in
+    ALL_PROXY | all_proxy | NO_PROXY | no_proxy) continue ;;
+  esac
+  case $name in
+    SSL_CERT_FILE | CURL_CA_BUNDLE | NODE_EXTRA_CA_CERTS) continue ;;
+  esac
+  unset "$name" 2>/dev/null || :
+done <<EOF
+$exported
+EOF
+
+# The explicit subset the launcher documents, dropped again so the names are stated where a reader
+# looks for them — and so a shell whose `export -p` form differs still loses them. `LD_PROFILE` and
+# `LD_AUDIT` are here because the loader acts on the tool process itself, `/usr/bin/env` included.
+for injected in LD_PROFILE LD_AUDIT LD_PRELOAD LD_LIBRARY_PATH NODE_OPTIONS NODE_PATH PERL5OPT \
+  PERL5LIB DYLD_INSERT_LIBRARIES DYLD_LIBRARY_PATH BASH_ENV ENV CDPATH; do
+  unset "$injected" 2>/dev/null || :
 done
 
-# Every verification, extraction and settlement tool runs in a minimal, fixed environment: only the
-# system PATH, the caller's home and the temporary directory. Nothing a caller exported — tar
-# actions, interpreter hooks, loader paths — can reach these tools.
+# Behind the allowlist, every verification, extraction and settlement tool also runs in a minimal,
+# fixed environment of its own: only the system PATH, the caller's home and the temporary directory.
+# Nothing a caller exported — tar actions, interpreter hooks, loader paths — can reach these tools.
 tool() {
   /usr/bin/env -i PATH=/usr/bin:/bin HOME="${HOME:-/}" TMPDIR="${TMPDIR:-/tmp}" "$@"
 }
@@ -446,7 +484,7 @@ if [ ! -x /usr/bin/curl ]; then
 fi
 release_url=https://nodejs.org/dist/v$pinned/node-v$pinned-$target.tar.gz
 download_archive() {
-  /usr/bin/curl --fail --silent --show-error --location --connect-timeout 10 --max-time 300 --output "$1" "$release_url"
+  /usr/bin/curl -q --fail --silent --show-error --location --connect-timeout 10 --max-time 300 --output "$1" "$release_url"
 }
 if ! download_archive "$download"; then
   # Even a failed download may have left a partial file in this run's own work directory.

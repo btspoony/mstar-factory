@@ -1122,12 +1122,17 @@ describe("owned Node runtime", () => {
         NODE_OPTIONS: "--require /nonexistent/hook.js",
         PERL5OPT: "-Mnonexistent",
         LD_PRELOAD: "/nonexistent/lib.so",
+        LD_AUDIT: "/nonexistent/audit.so",
+        LD_PROFILE: "/nonexistent/profile.so",
         BASH_ENV: "/nonexistent/env.sh",
         UNRELATED_CALLER_VALUE: "must not reach the child",
       }),
       60_000,
     );
-    expect(result.stderr).toBe("");
+    // No stderr assertion: the launcher's interpreter is started by this test with the loader
+    // variables already set, so on Linux the loader reports an absent preload or audit library
+    // before the script runs. That diagnostic is outside the guarantee, which starts with the
+    // children the launcher starts.
     expect(result.code).toBe(0);
 
     const recorded = JSON.parse(readFileSync(record, "utf8")) as { argv: string[]; env: Record<string, string> };
@@ -1136,6 +1141,20 @@ describe("owned Node runtime", () => {
     // Only the state directory, the fixed PATH and the caller's own home and temporary directory
     // reach the CLI. No optional Hub setting was exported, so none appears — not even empty.
     expect(childEnvironmentKeys(recorded.env)).toEqual(["HOME", "MSTAR_HUB_STATE_DIR", "PATH", "TMPDIR"]);
+    // The allowlist boundary holds for the loader and tool controls, and for a value the product has
+    // never heard of.
+    for (const injected of [
+      "LD_PRELOAD",
+      "LD_AUDIT",
+      "LD_PROFILE",
+      "TAR_OPTIONS",
+      "NODE_OPTIONS",
+      "PERL5OPT",
+      "BASH_ENV",
+      "UNRELATED_CALLER_VALUE",
+    ]) {
+      expect(recorded.env).not.toHaveProperty(injected);
+    }
     expect(recorded.env.MSTAR_HUB_STATE_DIR).toBe(stateDir);
     expect(recorded.env.PATH).toBe("/usr/bin:/bin");
     expect(recorded.env.HOME).toBe(home);
@@ -1171,6 +1190,30 @@ describe("owned Node runtime", () => {
     expect(settings.env.MSTAR_DSH_HOME).toBe(join(base, "child-env-dsh"));
     expect(settings.env.MSTAR_HUB_PORT).toBe("0");
     expect(settings.env.MSTAR_LOCK_DIR).toBe(lockDir);
+  });
+
+  it("does not read a caller curl config for the transport", { timeout: 300_000 }, async () => {
+    const root = fixtureRoot("curlrc-root");
+    const stateDir = join(base, "curlrc-state");
+    const home = join(base, "curlrc-home");
+    mkdirSync(home);
+    const downloadBefore = downloads().length;
+    // A caller's curl config would send the download through a dead proxy; `-q` is the first curl
+    // option, so the transport reads no config file at all.
+    writeFileSync(join(home, ".curlrc"), 'proxy = "http://127.0.0.1:1"\n');
+
+    const result = await runShell(
+      root,
+      ["runtime", "install", "--json"],
+      shellEnv(stateDir, { TMPDIR: base, HOME: home }),
+      300_000,
+    );
+
+    expect(result.stderr).toBe("");
+    expect(result.code).toBe(0);
+    expect((JSON.parse(result.stdout) as InstallOutput).status).toBe("satisfied");
+    expect(downloads().slice(downloadBefore)).toEqual([ARCHIVE_PATH]);
+    expect(decoyRuns()).toEqual([]);
   });
 
   // GNU tar honors `TAR_OPTIONS`; the extraction tools must never see it. bsdtar ignores the

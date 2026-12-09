@@ -40,7 +40,7 @@ const executableLines = LAUNCHER.split("\n").filter(
 const DIRECT_LINES = [
   /^\s*(?:if|elif) \[ (?:! )?-x \/usr\/bin\/(?:shasum|sha256sum|perl|curl) \]; then$/, // presence probes
   /^\s*sha_command=\/usr\/bin\/sha(?:sum|256sum)$/, // the digest command, started through `tool`
-  /^\s*\/usr\/bin\/curl --fail /, // the one transport command: keeps the caller's proxy settings
+  /^\s*\/usr\/bin\/curl -q --fail /, // the one transport command: keeps the caller's proxy settings
 ];
 
 /** The line without its quoted words, so paths and messages never read as a command. */
@@ -66,11 +66,16 @@ function unrouted(line: string): string[] {
 
 describe("shipped launcher", () => {
   it("pins one fixed tool environment before any external command", () => {
-    // Exactly one PATH, the system directories, exported before the script resolves anything.
+    // Exactly one PATH, the system directories, exported with the other fixed values before the
+    // script resolves anything.
     expect(executableLines.filter((line) => /^PATH=/.test(line))).toEqual(["PATH=/usr/bin:/bin"]);
-    expect(executableLines).toContain("export PATH");
-    expect(executableLines.indexOf("PATH=/usr/bin:/bin")).toBeLessThan(executableLines.indexOf("export PATH"));
-    expect(executableLines.indexOf("export PATH")).toBeLessThan(executableLines.indexOf("self=$0"));
+    expect(executableLines).toContain("export PATH HOME TMPDIR LC_ALL");
+    expect(executableLines.indexOf("PATH=/usr/bin:/bin")).toBeLessThan(
+      executableLines.indexOf("export PATH HOME TMPDIR LC_ALL"),
+    );
+    expect(executableLines.indexOf("export PATH HOME TMPDIR LC_ALL")).toBeLessThan(
+      executableLines.indexOf("self=$0"),
+    );
     // The caller's PATH is never consulted: no `command -v`, no `$PATH` reference, no `env` shebang.
     expect(executableLines.filter((line) => line.includes("command -v"))).toEqual([]);
     expect(executableLines.filter((line) => line.includes("$PATH") || line.includes("${PATH"))).toEqual([]);
@@ -84,6 +89,55 @@ describe("shipped launcher", () => {
     // The download is the official URL, and the interpreter gate stays in the script.
     expect(LAUNCHER).toContain("https://nodejs.org/dist/v");
     expect(LAUNCHER).toContain("NODE_RUNTIME_EXECUTABLE_MISMATCH");
+    // `-q` is the first curl option, so a caller's `~/.curlrc` cannot affect the transport.
+    expect(LAUNCHER).toMatch(/\/usr\/bin\/curl -q --fail /);
+    expect(LAUNCHER).not.toMatch(/\/usr\/bin\/curl --fail/);
+  });
+
+  it("clears every exported name outside the allowlist before the first external command", () => {
+    // The boundary is an allowlist, not a blacklist: `export -p` is read back through a here-document
+    // so the `unset` runs in this shell, and a caller-enabled allexport is switched off first.
+    expect(LAUNCHER).toContain("set +a");
+    expect(LAUNCHER).toContain("exported=$(export -p)");
+    expect(LAUNCHER).toContain("while IFS= read -r line; do");
+    expect(LAUNCHER).toMatch(/done <<EOF\n\$exported\nEOF\n/);
+    expect(LAUNCHER).toContain('unset "$name" 2>/dev/null || :');
+    // A pipeline would run the loop in a subshell and unset nothing in this one.
+    expect(LAUNCHER).not.toMatch(/export -p\s*\|/);
+    // The clear runs before any tool can start and long before the download.
+    expect(LAUNCHER.indexOf("exported=$(export -p)")).toBeLessThan(LAUNCHER.indexOf("tool() {"));
+    expect(LAUNCHER.indexOf("exported=$(export -p)")).toBeLessThan(LAUNCHER.indexOf("/usr/bin/curl -q"));
+
+    const block = /exported=\$\(export -p\)[\s\S]*?done <<EOF/.exec(LAUNCHER)?.[0] ?? "";
+    expect(block).not.toBe("");
+    // Only these survive: the fixed values, the path variables the shell owns, the state directory
+    // and its optional Hub settings, the proxy variables and the CA variables.
+    for (const allowed of [
+      "PATH",
+      "HOME",
+      "TMPDIR",
+      "LC_ALL",
+      "PWD",
+      "MSTAR_HUB_STATE_DIR",
+      "MSTAR_DSH_HOME",
+      "MSTAR_HUB_PORT",
+      "MSTAR_LOCK_DIR",
+      "http_proxy",
+      "https_proxy",
+      "HTTP_PROXY",
+      "HTTPS_PROXY",
+      "ALL_PROXY",
+      "all_proxy",
+      "NO_PROXY",
+      "no_proxy",
+      "SSL_CERT_FILE",
+      "CURL_CA_BUNDLE",
+      "NODE_EXTRA_CA_CERTS",
+    ]) {
+      expect(block).toMatch(new RegExp(`\\b${allowed}\\b`));
+    }
+    // An exported name that is not one of them is unset, never passed through.
+    expect(block).toContain('unset "$name"');
   });
 
   it("starts every external tool in one minimal environment", () => {
@@ -131,10 +185,13 @@ describe("shipped launcher", () => {
   });
 
   it("strips inherited interpreter and loader controls before starting a child", () => {
-    const block = /for injected in ([\s\S]*?); do\n\s*unset "\$injected"\n\s*done/.exec(LAUNCHER);
+    const block = /for injected in ([\s\S]*?); do\n\s*unset "\$injected"(?: 2>\/dev\/null \|\| :)?\n\s*done/.exec(
+      LAUNCHER,
+    );
     expect(block).not.toBeNull();
     const listed = block?.[1] ?? "";
     for (const control of [
+      "LD_PROFILE",
       "LD_AUDIT",
       "NODE_OPTIONS",
       "NODE_PATH",
