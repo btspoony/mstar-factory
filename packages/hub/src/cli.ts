@@ -1,5 +1,4 @@
-#!/usr/bin/env node
-import { realpathSync } from "node:fs";
+import { readFileSync, realpathSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { isAbsolute, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -13,16 +12,8 @@ import { readToken } from "./token.ts";
 
 const DEFAULT_PORT = 4270;
 
-const USAGE = [
-  "usage: hub factory create <name> [--charter <file>] [--state-dir <dir>] [--port <n>]",
-  "       hub cell create <factoryId> --repo <path> --charter <file> [--base-port <n> --port-count <n>] [--state-dir <dir>] [--port <n>]",
-  "       hub status [--port <n>]",
-  "       hub serve",
-  "       hub dsh assert --executable <path> --dsh-home <path> --node <path> [--profile <id>] [--json]",
-  "       hub dsh home [--state-dir <dir>] [--json]",
-  "       hub runtime install [--json]",
-  "       hub --help",
-].join("\n");
+/** `bin/hub` answers `--help` from this same file, so the launcher and the CLI cannot drift. */
+const USAGE = readFileSync(new URL("./cli-usage.txt", import.meta.url), "utf8").trimEnd();
 
 /** The flags each subcommand accepts; a known flag on the wrong command is a usage error. */
 const COMMAND_FLAGS: Readonly<Record<string, readonly string[]>> = {

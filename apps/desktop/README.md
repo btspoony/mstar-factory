@@ -16,10 +16,11 @@ runtime token names, because Tailwind's palette would win over a same-named them
 agree; `src/design-contract.test.mjs` runs it with nonzero coverage.
 
 `src/components/ReadinessHull.tsx` renders the console: `Host ready`, the real shortcut
-registration state, the start-at-login state and every runtime slice the native-shell
-migration still owes, each with its issue and a visible marker. Seven slices with no host
-implementation say `Not migrated`; `node-runtime` says `Host pending` because its CLI runtime
-is ready while the in-app installation/onboarding entry belongs to I-000301.
+registration state, the start-at-login state and every runtime slice whose host integration is
+still owed — never calling the shipped CLI runtime unmigrated — each with its issue and a visible
+marker. Seven slices with no host implementation say `Not migrated`; `node-runtime` says
+`Host pending` because its CLI runtime is ready while the in-app installation/onboarding entry
+belongs to I-000301.
 `src/readiness.ts` is the deterministic readiness report; `src/shortcut.ts` holds the
 shortcut's real registration state (`pending`, `registered`, `unavailable`). Neither
 reports Hub connectivity or a service that does not exist.

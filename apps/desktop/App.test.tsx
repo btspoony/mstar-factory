@@ -13,7 +13,7 @@ test("the hull reports a ready host and names every pending runtime slice", asyn
   const texts = app.texts();
   expect(texts).toContain("Host ready");
   expect(texts).toContain("主机:NSH 已就绪");
-  expect(texts).toContain("运行期迁移未完成 (Runtime migration incomplete)");
+  expect(texts).toContain("宿主接入未完成 (Host integration incomplete)");
   expect(texts).toContain("node-runtime I-000301" + HOST_PENDING + NODE_RUNTIME_DETAIL);
   expect(texts).toContain("sign-in I-000301" + NOT_MIGRATED);
   expect(texts.filter((text) => text.endsWith(NOT_MIGRATED))).toHaveLength(7);

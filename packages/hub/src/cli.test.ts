@@ -640,4 +640,18 @@ describe("hub serve", () => {
     expect(await cli(["--help"], (text) => out.push(text))).toBe(0);
     expect(out.join("")).toContain("hub serve");
   });
+
+  it("answers the removed `env probe` as usage and sends nothing", async () => {
+    const fetchSpy = vi.spyOn(globalThis, "fetch");
+    const out: string[] = [];
+
+    try {
+      expect(await cli(["env", "probe"], (text) => out.push(text))).toBe(2);
+      expect(fetchSpy).not.toHaveBeenCalled();
+    } finally {
+      fetchSpy.mockRestore();
+    }
+
+    expect(out.join("")).toContain("usage: hub factory create");
+  });
 });

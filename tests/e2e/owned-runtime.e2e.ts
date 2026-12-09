@@ -1,18 +1,40 @@
 /**
- * Clean-environment onboarding and one SDK turn under the application-owned Node.
+ * The shipped shell entry and one SDK turn under the application-owned Node.
  *
- * Every launch here is a real process. The exact Node archive is built from a distribution already
- * on this host, the pinned dsh is a fake npm package served by a loopback registry, and `PATH` holds
- * only decoy `node`/`dsh` executables that record their own execution: any resolution through `PATH`
- * leaves a marker and fails the test. The fake answers `--version` and dumps the committed snapshot
- * trees, so onboarding runs the real `assertDsh` over all three profiles before the listener.
+ * Every launch here is a real process. `bin/hub` is invoked as a subprocess with `PATH` holding a
+ * runnable decoy `node`/`dsh` first, so any lookup of either leaves a marker and fails the test; the
+ * launcher must instead select or bootstrap the owned build. The exact Node archive is built from a
+ * distribution already on this host, and a fixture `curl` first on `PATH` copies it in place of the
+ * official URL, so no network is used. The pinned dsh is a fake npm package served by a loopback
+ * registry and must answer the committed snapshot trees, so onboarding runs the real `assertDsh`
+ * guard over all three profiles before the listener.
+ *
+ * Two proofs, never one: the shell entry covers `--help`, the checksum refusal, `runtime install`
+ * and a guarded `serve` from a prepared state/home; the SDK turn is a separate real subprocess of
+ * the owned interpreter, admitted directly rather than through a Hub-owned episode.
  */
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  copyFileSync,
+  cpSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  readlinkSync,
+  realpathSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { createServer, type Server } from "node:http";
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { DSH_PACKAGE, ensureInstalled } from "../../packages/hub/src/dsh/installer.js";
 import { DSH_PIN } from "../../packages/hub/src/dsh/pin.js";
@@ -20,7 +42,6 @@ import { openManagedHome, resolveManagedHome } from "../../packages/hub/src/dsh/
 import { openSdkSession } from "../../packages/hub/src/dsh/sdk-runner.js";
 import {
   installNodeRuntime,
-  nodeRuntimeExecutable,
   nodeRuntimeRoot,
   NODE_RELEASES_DIR,
   NODE_RUNTIME_PIN,
@@ -35,12 +56,13 @@ import {
   tarGzip,
   type TarFixtureEntry,
 } from "../../packages/hub/src/node-runtime-fixtures.js";
-import { runtimeInstallCommand } from "../../packages/hub/src/runtime/install-cli.js";
-import { serveMain, startListener, stop, type RunningHub } from "../../packages/hub/src/serve.js";
 
 const PIN = NODE_RUNTIME_PIN.version;
 const TARGET = resolveNodeTarget(process.platform, process.arch);
 const DSH_EXECUTABLE = join("runtime", "node_modules", "@deepseek-ai", "dsh", "lib", "bin.js");
+const HUB_PACKAGE = fileURLToPath(new URL("../../packages/hub/", import.meta.url));
+const ARCHIVE_URL =
+  TARGET === undefined ? "" : `https://nodejs.org/dist/v${PIN}/node-v${PIN}-${TARGET}.tar.gz`;
 
 interface LoopbackRecord {
   readonly path: string;
@@ -51,24 +73,43 @@ interface LoopbackRecord {
 interface Loopback {
   readonly url: string;
   readonly records: LoopbackRecord[];
+  /** Every registry request, so a repeat start can prove dsh was never installed again. */
   readonly npmRequests: string[];
-  setTarball(bytes: Buffer): void;
-  close(): Promise<void>;
+  readonly setTarball: (bytes: Buffer) => void;
+  readonly close: () => Promise<void>;
 }
 
 interface InstallOutput {
-  readonly status: string;
+  readonly status: "installed" | "satisfied";
   readonly runtime: {
-    readonly executable: string;
     readonly version: string;
-    readonly archiveSha256: string;
     readonly target: string;
+    readonly root: string;
+    readonly executable: string;
+    readonly archiveSha256: string;
   };
+  readonly cleanup?: readonly string[];
+  readonly recovery?: readonly string[];
+}
+
+interface StopReceipt {
+  readonly code: number | null;
+  readonly signal: NodeJS.Signals | null;
+  readonly forced: boolean;
+}
+
+/** A running `bin/hub serve`: its listener port, its whole output and a graceful stop. */
+interface ShellHub {
+  readonly port: number;
+  readonly output: () => string;
+  readonly stop: () => Promise<StopReceipt>;
 }
 
 let base: string;
 let decoyDir: string;
 let decoyMarker: string;
+let curlLog: string;
+let archivePath: string;
 let originalPath: string | undefined;
 let archive: { readonly bytes: Buffer; readonly sha256: string };
 let fixture: Loopback | undefined;
@@ -149,8 +190,39 @@ function decoyProgram(output: string): string {
   return `#!/bin/sh\necho "$0" >> ${JSON.stringify(decoyMarker)}\necho ${JSON.stringify(output)}\n`;
 }
 
+/**
+ * The test's `curl`: records the requested URL, then copies the archive the test selected. It is
+ * the only export knob a shell case uses; the launcher still names the official URL and verifies the
+ * digest it copied.
+ */
+function fakeCurlProgram(): string {
+  return `#!/bin/sh
+output=
+url=
+next_is_output=0
+for arg in "$@"; do
+  if [ "$next_is_output" = 1 ]; then output=$arg; next_is_output=0; continue; fi
+  case $arg in
+    --output | -o) next_is_output=1 ;;
+    -*) ;;
+    *) url=$arg ;;
+  esac
+done
+printf '%s\\n' "$url" >> ${JSON.stringify(curlLog)}
+if [ -z "$output" ] || [ -z "\${MSTAR_E2E_ARCHIVE:-}" ]; then
+  echo "fixture curl: missing --output or MSTAR_E2E_ARCHIVE" >&2
+  exit 1
+fi
+cp "$MSTAR_E2E_ARCHIVE" "$output"
+`;
+}
+
 function decoyRuns(): readonly string[] {
   return existsSync(decoyMarker) ? readFileSync(decoyMarker, "utf8").split("\n").filter((line) => line !== "") : [];
+}
+
+function curlRequests(): readonly string[] {
+  return existsSync(curlLog) ? readFileSync(curlLog, "utf8").split("\n").filter((line) => line !== "") : [];
 }
 
 function packument(url: string, tarball: Buffer): Record<string, unknown> {
@@ -364,20 +436,52 @@ async function startLoopback(): Promise<Loopback> {
   };
 }
 
-/** The state directory and a clean environment whose PATH resolves nothing but the two decoys. */
-function stateEnv(stateDir: string, home?: string): NodeJS.ProcessEnv {
+/**
+ * The environment a shell case spawns into: only the decoy bin and the system directories on `PATH`,
+ * so a `node`/`dsh` lookup finds the decoy, a `curl` lookup finds the fixture, and an absolute system
+ * tool still works.
+ */
+function shellEnv(stateDir: string | undefined, extra: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv {
   return {
-    PATH: decoyDir,
-    MSTAR_HUB_STATE_DIR: stateDir,
-    // One ephemeral port per start: repeated onboarding never contends for the default one.
-    MSTAR_HUB_PORT: "0",
-    ...(home === undefined ? {} : { MSTAR_DSH_HOME: home }),
-    ...(process.env["TMPDIR"] === undefined ? {} : { TMPDIR: process.env["TMPDIR"] }),
+    PATH: `${decoyDir}:/usr/bin:/bin`,
+    ...(stateDir === undefined ? {} : { MSTAR_HUB_STATE_DIR: stateDir }),
+    ...extra,
   };
 }
 
-function parseInstall(lines: readonly string[]): InstallOutput {
-  return JSON.parse(lines.join("")) as InstallOutput;
+/** One finite shell case: the launcher as a subprocess, its exit and both captured streams. */
+function runShell(
+  root: string,
+  args: readonly string[],
+  env: NodeJS.ProcessEnv,
+  timeoutMs = 120_000,
+): { readonly code: number | null; readonly stdout: string; readonly stderr: string } {
+  const result = spawnSync(join(root, "bin", "hub"), args, { env, encoding: "utf8", timeout: timeoutMs });
+  if (result.error !== undefined) throw result.error;
+  return { code: result.status, stdout: result.stdout ?? "", stderr: result.stderr ?? "" };
+}
+
+/**
+ * A package root that runs the shipped launcher against one fixture release manifest: the launcher,
+ * the usage text and every CLI module are byte copies of `packages/hub`, and the only edited file is
+ * `src/node-runtime-release.txt`, whose line for this host's target carries the digest of the
+ * locally built archive. The fixture manifest is the single seam; the product has no URL/registry
+ * knob.
+ */
+function fixtureRoot(name: string): string {
+  const root = join(base, name);
+  mkdirSync(join(root, "bin"), { recursive: true });
+  cpSync(join(HUB_PACKAGE, "src"), join(root, "src"), { recursive: true });
+  copyFileSync(join(HUB_PACKAGE, "package.json"), join(root, "package.json"));
+  copyFileSync(join(HUB_PACKAGE, "bin", "hub"), join(root, "bin", "hub"));
+  chmodSync(join(root, "bin", "hub"), 0o755);
+  symlinkSync(join(HUB_PACKAGE, "node_modules"), join(root, "node_modules"));
+  const manifest = readFileSync(join(root, "src", "node-runtime-release.txt"), "utf8")
+    .split("\n")
+    .map((line) => (line.startsWith(`${TARGET ?? ""} `) ? `${TARGET} ${installedArchive().sha256}` : line))
+    .join("\n");
+  writeFileSync(join(root, "src", "node-runtime-release.txt"), manifest);
+  return root;
 }
 
 function stagingResidue(directory: string): string[] {
@@ -400,7 +504,7 @@ interface GuardInvocation {
  * probe directory; a guard stage always runs inside a fresh `mstar-dsh-assert-*` validation home.
  */
 function guardInvocations(): readonly GuardInvocation[] {
-  if (!existsSync(guardLog)) throw new Error("the fixture dsh was never launched");
+  if (!existsSync(guardLog)) return [];
   return readFileSync(guardLog, "utf8")
     .split("\n")
     .filter((line) => line !== "")
@@ -437,23 +541,112 @@ function expectGuardRun(invocations: readonly GuardInvocation[], owned: string, 
   expect(existsSync(invocations[0]!.dshHome)).toBe(false);
 }
 
+/** The state directory as this host's own installer accepts it, from the locally built archive. */
+async function installOwnedNode(stateDir: string): Promise<string> {
+  const source = archiveSource(installedArchive().bytes);
+  const result = await installNodeRuntime({
+    stateDir,
+    fetchArchive: source.fetchArchive,
+    expectedSha256: installedArchive().sha256,
+  });
+  if (!result.ok) throw new Error(`the fixture install refused: ${result.message}`);
+  return result.runtime.executable;
+}
+
+/** The managed home with the fake pinned dsh already published, using the existing registry seam. */
+async function prepareHome(homeDir: string, stateDir: string, owned: string): Promise<string> {
+  const resolved = resolveManagedHome(homeDir, stateDir);
+  if (!resolved.ok) throw new Error(resolved.message);
+  const home = openManagedHome(resolved);
+  try {
+    const installed = await ensureInstalled(home, { node: owned, registry: loopback().url });
+    if (!installed.ok) throw new Error(`the dsh fixture install refused: ${installed.message}`);
+  } finally {
+    home.close();
+  }
+  return join(home.identity.path, DSH_EXECUTABLE);
+}
+
+/**
+ * `bin/hub serve` as an operator runs it: the launcher selects the owned interpreter, execs the CLI
+ * and reports its listener on stdout. The returned stop receipt is what teardown checks, so a Hub
+ * that ignores SIGTERM is reported instead of silently leaked.
+ */
+async function startShellHub(root: string, env: NodeJS.ProcessEnv): Promise<ShellHub> {
+  const child = spawn(join(root, "bin", "hub"), ["serve"], { env, stdio: ["ignore", "pipe", "pipe"] });
+  let text = "";
+  const ready = new Promise<number>((settle, fail) => {
+    const deadline = setTimeout(
+      () => fail(new Error(`the shell entry never reported a listener:\n${text.slice(-2_000)}`)),
+      120_000,
+    );
+    const listen = (chunk: Buffer): void => {
+      text += chunk.toString("utf8");
+      const match = /hub: listening on http:\/\/127\.0\.0\.1:(\d+)/.exec(text);
+      if (match === null) return;
+      clearTimeout(deadline);
+      settle(Number(match[1]));
+    };
+    child.stdout?.on("data", listen);
+    child.stderr?.on("data", (chunk: Buffer) => {
+      text += chunk.toString("utf8");
+    });
+    child.once("error", (error) => {
+      clearTimeout(deadline);
+      fail(error);
+    });
+    child.once("exit", (code, signal) => {
+      clearTimeout(deadline);
+      fail(new Error(`the shell entry exited before listening (${String(code)}/${String(signal)}):\n${text.slice(-2_000)}`));
+    });
+  });
+  const port = await ready;
+  return {
+    port,
+    output: () => text,
+    stop: () => stopShell(child),
+  };
+}
+
+/** SIGTERM first, SIGKILL only after the bound: the receipt says which one ended the Hub. */
+async function stopShell(child: ChildProcess): Promise<StopReceipt> {
+  if (child.exitCode !== null || child.signalCode !== null) {
+    return { code: child.exitCode, signal: child.signalCode, forced: false };
+  }
+  const closed = new Promise<{ readonly code: number | null; readonly signal: NodeJS.Signals | null }>((settle) => {
+    child.once("close", (code, signal) => settle({ code, signal }));
+  });
+  const expiry = new Promise<true>((settle) => {
+    setTimeout(() => settle(true), 10_000);
+  });
+  child.kill("SIGTERM");
+  const forced = await Promise.race([closed.then(() => false), expiry]);
+  if (forced) child.kill("SIGKILL");
+  const exit = await closed;
+  return { ...exit, forced };
+}
+
 beforeAll(async () => {
   base = mkdtempSync(join(tmpdir(), "mstar-owned-runtime-"));
   decoyDir = join(base, "ambient-bin");
   decoyMarker = join(base, "decoy-runs.log");
+  curlLog = join(base, "curl-requests.log");
   mkdirSync(decoyDir);
   const nodeDecoy = join(decoyDir, "node");
   const dshDecoy = join(decoyDir, "dsh");
+  const curlDecoy = join(decoyDir, "curl");
   writeFileSync(nodeDecoy, decoyProgram(`v${PIN}`));
   writeFileSync(dshDecoy, decoyProgram(DSH_PIN.version));
-  chmodSync(nodeDecoy, 0o755);
-  chmodSync(dshDecoy, 0o755);
+  writeFileSync(curlDecoy, fakeCurlProgram());
+  for (const path of [nodeDecoy, dshDecoy, curlDecoy]) chmodSync(path, 0o755);
   originalPath = process.env["PATH"];
   process.env["PATH"] = decoyDir;
 
   if (TARGET === undefined) throw new Error(`no committed Node ${PIN} archive for ${process.platform}-${process.arch}`);
   const bytes = distributionArchive(TARGET);
   archive = { bytes, sha256: digestOf(bytes) };
+  archivePath = join(base, "node-fixture.tar.gz");
+  writeFileSync(archivePath, bytes);
 
   guardLog = join(base, "guard-invocations.log");
   fixture = await startLoopback();
@@ -468,246 +661,218 @@ afterAll(async () => {
 });
 
 describe("owned Node runtime", () => {
-  it("installs the exact build from a local archive and keeps it on repeat", { timeout: 180_000 }, async () => {
-    const stateDir = join(base, "install-state");
-    const source = archiveSource(installedArchive().bytes);
-    const lines: string[] = [];
-    const code = await runtimeInstallCommand(["--json"], (text) => lines.push(text), {
-      env: stateEnv(stateDir),
-      fetchArchive: source.fetchArchive,
-      expectedSha256: installedArchive().sha256,
-    });
+  it("answers --help from the shipped launcher without Node or a state directory", () => {
+    const usage = readFileSync(join(HUB_PACKAGE, "src", "cli-usage.txt"), "utf8");
+    const direct = runShell(HUB_PACKAGE, ["--help"], shellEnv(undefined, { TMPDIR: base }));
+    expect(direct.code).toBe(0);
+    expect(direct.stdout).toBe(usage);
+    expect(direct.stdout).toContain("hub runtime install");
 
-    expect(code).toBe(0);
-    const installed = parseInstall(lines);
-    expect(installed.status).toBe("installed");
+    // A symlinked bin path is the real install shape: the launcher resolves it to the package root.
+    const linkedDir = join(base, "linked-bin");
+    mkdirSync(linkedDir);
+    const linked = join(linkedDir, "hub");
+    symlinkSync(join(HUB_PACKAGE, "bin", "hub"), linked);
+    const throughLink = spawnSync(linked, ["--help"], {
+      env: shellEnv(undefined, { TMPDIR: base }),
+      encoding: "utf8",
+    });
+    expect(throughLink.status).toBe(0);
+    expect(throughLink.stdout).toBe(usage);
+    // Neither invocation reached the decoy Node the clean PATH resolves first.
+    expect(decoyRuns()).toEqual([]);
+  });
+
+  it("installs the exact build through the shipped shell entry and reuses it on repeat", { timeout: 300_000 }, () => {
+    const root = fixtureRoot("install-root");
+    // The fixture root is the shipped launcher byte for byte; only the release manifest differs.
+    expect(readFileSync(join(root, "bin", "hub"), "utf8")).toBe(readFileSync(join(HUB_PACKAGE, "bin", "hub"), "utf8"));
+
+    const stateDir = join(base, "shell-install-state");
+    const env = shellEnv(stateDir, { MSTAR_E2E_ARCHIVE: archivePath, TMPDIR: base });
+
+    const first = runShell(root, ["runtime", "install", "--json"], env, 300_000);
+    expect(first.stderr).toBe("");
+    expect(first.code).toBe(0);
+    const installed = JSON.parse(first.stdout) as InstallOutput;
+    // The launcher bootstrapped the state; the CLI then verified and reused exactly that release.
+    expect(installed.status).toBe("satisfied");
     expect(installed.runtime.version).toBe(PIN);
     expect(installed.runtime.target).toBe(TARGET);
     expect(installed.runtime.archiveSha256).toBe(installedArchive().sha256);
-    expect(installed.runtime.executable).toBe(nodeRuntimeExecutable(stateDir));
-
-    // Both decoys are runnable and this process's PATH resolves nothing else.
-    for (const name of ["node", "dsh"]) {
-      expect(statSync(join(decoyDir, name)).mode & 0o111).not.toBe(0);
-    }
-    expect(process.env["PATH"]).toBe(decoyDir);
-
-    const owned = nodeRuntimeExecutable(stateDir);
-    expect(execFileSync(owned, ["--version"], { env: { PATH: "/usr/bin:/bin" }, encoding: "utf8" }).trim()).toBe(`v${PIN}`);
 
     const releaseName = `${PIN}-${installedArchive().sha256}`;
-    const releaseLink = readlinkSync(nodeRuntimeRoot(stateDir));
-    expect(releaseLink).toBe(join(NODE_RELEASES_DIR, releaseName));
-    const release = join(stateDir, "runtime", releaseLink);
-    expect(existsSync(join(release, "LICENSE"))).toBe(true);
-    expect(readdirSync(join(stateDir, "runtime", "releases"))).toEqual([releaseName]);
-    expect(stagingResidue(join(stateDir, "runtime", "releases"))).toEqual([]);
+    expect(readlinkSync(nodeRuntimeRoot(stateDir))).toBe(join(NODE_RELEASES_DIR, releaseName));
+    const release = realpathSync(join(stateDir, "runtime", NODE_RELEASES_DIR, releaseName));
+    expect(installed.runtime.root).toBe(release);
+    expect(installed.runtime.executable).toBe(join(release, "bin", "node"));
+    expect(statSync(installed.runtime.executable).mode & 0o111).not.toBe(0);
+    expect(execFileSync(installed.runtime.executable, ["--version"], { env: { PATH: "/usr/bin:/bin" }, encoding: "utf8" }).trim()).toBe(
+      `v${PIN}`,
+    );
+    // One download from the committed URL, and neither decoy was ever executed.
+    expect(curlRequests()).toEqual([ARCHIVE_URL]);
     expect(decoyRuns()).toEqual([]);
+    expect(stagingResidue(join(stateDir, "runtime", "releases"))).toEqual([]);
+    // The launcher's private staging directory is gone too.
+    expect(readdirSync(base).filter((name) => name.startsWith("mstar-hub-node."))).toEqual([]);
 
-    const repeat: string[] = [];
-    const repeated = await runtimeInstallCommand(["--json"], (text) => repeat.push(text), {
-      env: stateEnv(stateDir),
-      fetchArchive: source.fetchArchive,
-      expectedSha256: installedArchive().sha256,
-    });
-    expect(repeated).toBe(0);
-    expect(parseInstall(repeat).status).toBe("satisfied");
-    // A verified selection is never downloaded again.
-    expect(source.calls()).toBe(1);
-    expect(readdirSync(join(stateDir, "runtime", "releases"))).toEqual([releaseName]);
-    expect(readlinkSync(nodeRuntimeRoot(stateDir))).toBe(releaseLink);
-    expect(stagingResidue(join(stateDir, "runtime", "releases"))).toEqual([]);
+    // Repeat: the verified selection is executed directly, so nothing is downloaded again.
+    const repeat = runShell(root, ["runtime", "install", "--json"], env, 300_000);
+    expect(repeat.code).toBe(0);
+    expect((JSON.parse(repeat.stdout) as InstallOutput).status).toBe("satisfied");
+    expect(curlRequests()).toEqual([ARCHIVE_URL]);
     expect(decoyRuns()).toEqual([]);
+    expect(readdirSync(join(stateDir, "runtime", "releases"))).toEqual([releaseName]);
   });
 
-  it("refuses a checksum mismatch by name and never executes the candidate", { timeout: 60_000 }, async () => {
-    const stateDir = join(base, "mismatch-state");
+  it("refuses a checksum mismatch before any candidate byte executes", () => {
+    const stateDir = join(base, "shell-mismatch-state");
     const candidateMarker = join(base, "mismatch-candidate-ran");
-    const lines: string[] = [];
-    const code = await runtimeInstallCommand(["--json"], (text) => lines.push(text), {
-      env: stateEnv(stateDir),
-      fetchArchive: archiveSource(tarGzip(nodeFixtureEntries(interpreterScript(PIN, candidateMarker)))).fetchArchive,
-      // The archive does not match the digest this install was told to expect.
-      expectedSha256: installedArchive().sha256,
-    });
+    const bogus = join(base, "mismatch-archive.tar.gz");
+    writeFileSync(bogus, tarGzip(nodeFixtureEntries(interpreterScript(PIN, candidateMarker))));
 
-    expect(code).toBe(1);
-    const refusal = JSON.parse(lines.join("")) as { error: { code: string; details: { recovery?: string[] } } };
-    expect(refusal.error.code).toBe("NODE_RUNTIME_CHECKSUM_MISMATCH");
+    const result = runShell(HUB_PACKAGE, ["runtime", "install", "--json"], shellEnv(stateDir, {
+      MSTAR_E2E_ARCHIVE: bogus,
+      TMPDIR: base,
+    }));
+
+    expect(result.code).toBe(1);
+    expect(result.stderr).toContain("NODE_RUNTIME_CHECKSUM_MISMATCH");
+    // The refusal precedes extraction: the archive's interpreter never ran and no runtime was made.
     expect(existsSync(candidateMarker)).toBe(false);
-
-    const releases = join(stateDir, "runtime", "releases");
-    const names = readdirSync(releases);
-    expect(names.filter((name) => !name.startsWith(".node-staging-"))).toEqual([]);
-    for (const name of names.filter((entry) => entry.startsWith(".node-staging-"))) {
-      // The staged tree is retained as recovery evidence, and holds no extracted interpreter.
-      expect(existsSync(join(releases, name, "bin", "node"))).toBe(false);
-      expect(refusal.error.details.recovery?.some((path: string) => path.endsWith(name))).toBe(true);
-    }
+    expect(existsSync(stateDir)).toBe(false);
+    expect(readdirSync(base).filter((name) => name.startsWith("mstar-hub-node."))).toEqual([]);
+    expect(decoyRuns()).toEqual([]);
   });
 
-  it("onboards a clean state and home, then completes one SDK turn under the owned interpreter", { timeout: 180_000 }, async () => {
-    const stateDir = join(base, "serve-state");
-    const homeDir = join(base, "serve-home");
-    const env = stateEnv(stateDir, homeDir);
-    const source = archiveSource(installedArchive().bytes);
-    const baseline = { int: process.listeners("SIGINT"), term: process.listeners("SIGTERM") };
-    const hubs: RunningHub[] = [];
+  it("onboards a prepared state and home through the shipped shell entry, then keeps the credentials on repeat", async () => {
+    const root = fixtureRoot("serve-root");
+    const stateDir = join(base, "shell-serve-state");
+    const homeDir = join(base, "shell-serve-home");
+    const assertTmp = join(base, "shell-serve-tmp");
+    mkdirSync(assertTmp);
+
+    // The state's release is published by the same installer from the fixture archive; the shell
+    // below selects it and the real preflight re-verifies it against the fixture manifest, so this
+    // proof needs no download. The dsh home is prepared with the existing in-process registry seam.
+    const owned = await installOwnedNode(stateDir);
+    const executable = await prepareHome(homeDir, stateDir, owned);
+    const env = shellEnv(stateDir, { MSTAR_DSH_HOME: homeDir, MSTAR_HUB_PORT: "0", TMPDIR: assertTmp });
+
+    const curlBefore = curlRequests().length;
+    const npmBefore = loopback().npmRequests.length;
+    const releases = readdirSync(join(stateDir, "runtime", "releases"));
+
+    const first = await startShellHub(root, env);
+    let stop1: StopReceipt | undefined;
     try {
-      let captured: RunningHub | undefined;
-      const code = await serveMain({
-        assertRuntime: true,
-        env,
-        exit: () => undefined,
-        installNode: (options) =>
-          installNodeRuntime({
-            ...options,
-            fetchArchive: source.fetchArchive,
-            expectedSha256: installedArchive().sha256,
-          }),
-        install: (home, options) => ensureInstalled(home, { ...options, registry: loopback().url }),
-        start: async (state, port, seams) => {
-          const hub = await startListener(state, port, seams);
-          captured = hub;
-          hubs.push(hub);
-          return hub;
-        },
-      });
-
-      expect(code).toBe(0);
-
-      const resolved = resolveManagedHome(env["MSTAR_DSH_HOME"], stateDir);
-      if (!resolved.ok) throw new Error(resolved.message);
-      const homePath = resolved.path;
-      const executable = join(homePath, DSH_EXECUTABLE);
-      const owned = nodeRuntimeExecutable(stateDir);
-
-      // The real guard ran its version probe and every profile dump before the bind, in one fresh
-      // validation home it disposed of itself.
-      expectGuardRun(guardInvocations(), owned, executable);
-
-      if (captured === undefined) throw new Error("onboarding returned without a listener");
-      const health = await fetch(`http://127.0.0.1:${captured.port}/health`);
+      const health = await fetch(`http://127.0.0.1:${first.port}/health`);
       expect(health.status).toBe(200);
       expect(await health.json()).toEqual({ ok: true });
-
-      expect(existsSync(join(homePath, "runtime", "LICENSE"))).toBe(true);
-      expect(existsSync(join(homePath, "runtime", "THIRD_PARTY_NOTICES.md"))).toBe(true);
-      expect(stagingResidue(homePath)).toEqual([]);
-      expect(stagingResidue(join(homePath, "runtime"))).toEqual([]);
-      expect(decoyRuns()).toEqual([]);
-
-      const home = openManagedHome(resolved);
-      try {
-        const opened = await openSdkSession(
-          { home, node: owned, executable, patch: join(homePath, "sdk.yml") },
-          { initializeTimeoutMs: 10_000, promptTimeoutMs: 10_000, processLifetimeMs: 30_000 },
-        );
-        if (!opened.ok) throw new Error(`the SDK session refused: ${opened.code}`);
-        const session = opened.session;
-        try {
-          const outcome = await session.prompt("ping");
-          expect(outcome).toEqual({
-            ok: true,
-            result: {
-              endKind: "completed",
-              finalSeen: true,
-              text: "provider:ping|echo:provider:ping",
-              usage: [{ inputTokens: 1, cacheReadTokens: null, cacheWriteTokens: null, outputTokens: 2 }],
-              rpc: "result",
-            },
-          });
-
-          const provider = loopback().records.find((record) => record.path === "/provider");
-          const mcp = loopback().records.find((record) => record.path === "/mcp");
-          expect(provider).toBeDefined();
-          expect(mcp).toBeDefined();
-          if (provider === undefined || mcp === undefined) return;
-
-          // The observed child is the owned interpreter, launched from the managed home.
-          expect(provider.body["execPath"]).toBe(realpathSync(owned));
-          expect(provider.body["node"]).toBe(PIN);
-          const argv = provider.body["argv"] as string[];
-          expect(argv.slice(1)).toEqual([executable, "--profile", "sdk", "--patch", join(homePath, "sdk.yml")]);
-          expect(mcp.body["params"]).toEqual({ name: "fixture.echo", arguments: { text: "provider:ping" } });
-
-          // The child env is the guard's allowlist and nothing else.
-          const childEnv = provider.body["env"] as Record<string, string>;
-          const allowed = new Set(["PATH", "HOME", "DSH_HOME", "DSH_TELEMETRY_DISABLED", "TMPDIR"]);
-          // CoreFoundation adds its text encoding to every child it spawns on darwin; no other key
-          // may reach the child, and neither Hub path is inherited.
-          const injected = new Set(["__CF_USER_TEXT_ENCODING"]);
-          expect(Object.keys(childEnv).filter((key) => !allowed.has(key) && !injected.has(key))).toEqual([]);
-          expect(childEnv["MSTAR_HUB_STATE_DIR"]).toBeUndefined();
-          expect(childEnv["MSTAR_DSH_HOME"]).toBeUndefined();
-          expect(childEnv["PATH"]).toBe("/usr/bin:/bin");
-          expect(childEnv["HOME"]).toBe(home.identity.path);
-          expect(childEnv["DSH_HOME"]).toBe(home.identity.path);
-          expect(childEnv["DSH_TELEMETRY_DISABLED"]).toBe("1");
-
-          expect(await session.close()).toBe("gone");
-        } finally {
-          await session.kill();
-        }
-      } finally {
-        home.close();
-      }
-
-      // Repeat install: the same state and home stay selected, and nothing on disk is rebuilt.
-      const credentials = join(homePath, "credentials.json");
-      writeFileSync(credentials, '{"account":"fixture-account"}\n');
-      const installedDigest = createHash("sha256").update(readFileSync(executable)).digest("hex");
-      const releases = readdirSync(join(stateDir, "runtime", "releases"));
-      const fetchCalls = source.calls();
-      const npmCalls = loopback().npmRequests.length;
-
-      const repeat: string[] = [];
-      const codeAgain = await runtimeInstallCommand(["--json"], (text) => repeat.push(text), {
-        env,
-        fetchArchive: source.fetchArchive,
-        expectedSha256: installedArchive().sha256,
-      });
-      expect(codeAgain).toBe(0);
-      expect(parseInstall(repeat).status).toBe("satisfied");
-      expect(source.calls()).toBe(fetchCalls);
-
-      const invocationsBeforeSecondStart = guardInvocations().length;
-      const second = await serveMain({
-        assertRuntime: true,
-        env,
-        exit: () => undefined,
-        installNode: (options) =>
-          installNodeRuntime({
-            ...options,
-            fetchArchive: source.fetchArchive,
-            expectedSha256: installedArchive().sha256,
-          }),
-        install: (home, options) => ensureInstalled(home, { ...options, registry: loopback().url }),
-        start: async (state, port, seams) => {
-          const hub = await startListener(state, port, seams);
-          hubs.push(hub);
-          return hub;
-        },
-      });
-      expect(second).toBe(0);
-      // The second start ran the same real guard over all three profiles in a new validation home.
-      expectGuardRun(guardInvocations().slice(invocationsBeforeSecondStart), owned, executable);
-      // A published runtime is verified, never reinstalled: no package request reaches the registry.
-      expect(loopback().npmRequests.length).toBe(npmCalls);
-      expect(readdirSync(join(stateDir, "runtime", "releases"))).toEqual(releases);
-      expect(createHash("sha256").update(readFileSync(executable)).digest("hex")).toBe(installedDigest);
-      expect(readFileSync(credentials, "utf8")).toBe('{"account":"fixture-account"}\n');
-      expect(stagingResidue(homePath)).toEqual([]);
+      // The real guard ran its version probe and every profile dump before the bind, in one fresh
+      // validation home it disposed of itself, all under the owned interpreter.
+      expectGuardRun(guardInvocations(), owned, executable);
+      expect(existsSync(join(homeDir, "runtime", "LICENSE"))).toBe(true);
+      expect(existsSync(join(homeDir, "runtime", "THIRD_PARTY_NOTICES.md"))).toBe(true);
+      expect(stagingResidue(homeDir)).toEqual([]);
+      expect(stagingResidue(join(homeDir, "runtime"))).toEqual([]);
       expect(decoyRuns()).toEqual([]);
     } finally {
-      for (const hub of hubs) await stop(hub.server, hub.db, true);
-      // `serveMain` registers process signal handlers for its listener; this test owns them.
-      for (const listener of process.listeners("SIGINT")) {
-        if (!baseline.int.includes(listener)) process.removeListener("SIGINT", listener);
-      }
-      for (const listener of process.listeners("SIGTERM")) {
-        if (!baseline.term.includes(listener)) process.removeListener("SIGTERM", listener);
-      }
+      stop1 = await first.stop();
     }
-  });
+    // A graceful stop, not a forced one: the Hub joined its own shutdown.
+    expect(stop1).toEqual({ code: 0, signal: null, forced: false });
+    expect(curlRequests()).toHaveLength(curlBefore);
+    expect(readdirSync(assertTmp)).toEqual([]);
+
+    // Repeat start: the credentials the product preserves are the sentinel, and nothing re-installs.
+    const credentials = join(homeDir, ".credentials.yaml");
+    writeFileSync(credentials, "account: fixture-account\n", { mode: 0o600 });
+    const guardBefore = guardInvocations().length;
+
+    const second = await startShellHub(root, env);
+    let stop2: StopReceipt | undefined;
+    try {
+      const health = await fetch(`http://127.0.0.1:${second.port}/health`);
+      expect(health.status).toBe(200);
+      expect(readFileSync(credentials, "utf8")).toBe("account: fixture-account\n");
+    } finally {
+      stop2 = await second.stop();
+    }
+    expect(stop2).toEqual({ code: 0, signal: null, forced: false });
+    // The same state and home stay selected: no download, no package request, no rebuilt release.
+    expect(curlRequests()).toHaveLength(curlBefore);
+    expect(loopback().npmRequests).toHaveLength(npmBefore);
+    expect(readdirSync(join(stateDir, "runtime", "releases"))).toEqual(releases);
+    // The guard still ran, in its own fresh validation home, through the same interpreter.
+    expectGuardRun(guardInvocations().slice(guardBefore), owned, executable);
+    expect(readdirSync(assertTmp)).toEqual([]);
+    expect(decoyRuns()).toEqual([]);
+  }, 300_000);
+
+  it("completes one SDK turn under the owned interpreter (separate SDK-subprocess proof)", async () => {
+    const stateDir = join(base, "sdk-state");
+    const owned = await installOwnedNode(stateDir);
+    const homeDir = join(base, "sdk-home");
+    const executable = await prepareHome(homeDir, stateDir, owned);
+    const resolved = resolveManagedHome(homeDir, stateDir);
+    if (!resolved.ok) throw new Error(resolved.message);
+    const home = openManagedHome(resolved);
+    try {
+      const opened = await openSdkSession(
+        { home, node: owned, executable, patch: join(home.identity.path, "sdk.yml") },
+        { initializeTimeoutMs: 10_000, promptTimeoutMs: 10_000, processLifetimeMs: 30_000 },
+      );
+      if (!opened.ok) throw new Error(`the SDK session refused: ${opened.code}`);
+      const session = opened.session;
+      try {
+        const outcome = await session.prompt("ping");
+        expect(outcome).toEqual({
+          ok: true,
+          result: {
+            endKind: "completed",
+            finalSeen: true,
+            text: "provider:ping|echo:provider:ping",
+            usage: [{ inputTokens: 1, cacheReadTokens: null, cacheWriteTokens: null, outputTokens: 2 }],
+            rpc: "result",
+          },
+        });
+
+        const provider = loopback().records.find((record) => record.path === "/provider");
+        const mcp = loopback().records.find((record) => record.path === "/mcp");
+        expect(provider).toBeDefined();
+        expect(mcp).toBeDefined();
+        if (provider === undefined || mcp === undefined) return;
+
+        // The observed child is the owned interpreter, launched from the managed home.
+        expect(provider.body["execPath"]).toBe(realpathSync(owned));
+        expect(provider.body["node"]).toBe(PIN);
+        const argv = provider.body["argv"] as string[];
+        expect(argv.slice(1)).toEqual([executable, "--profile", "sdk", "--patch", join(home.identity.path, "sdk.yml")]);
+        expect(mcp.body["params"]).toEqual({ name: "fixture.echo", arguments: { text: "provider:ping" } });
+
+        // The child env is the guard's allowlist and nothing else.
+        const childEnv = provider.body["env"] as Record<string, string>;
+        const allowed = new Set(["PATH", "HOME", "DSH_HOME", "DSH_TELEMETRY_DISABLED", "TMPDIR"]);
+        // CoreFoundation adds its text encoding to every child it spawns on darwin; no other key
+        // may reach the child, and neither Hub path is inherited.
+        const injected = new Set(["__CF_USER_TEXT_ENCODING"]);
+        expect(Object.keys(childEnv).filter((key) => !allowed.has(key) && !injected.has(key))).toEqual([]);
+        expect(childEnv["MSTAR_HUB_STATE_DIR"]).toBeUndefined();
+        expect(childEnv["MSTAR_DSH_HOME"]).toBeUndefined();
+        expect(childEnv["PATH"]).toBe("/usr/bin:/bin");
+        expect(childEnv["HOME"]).toBe(home.identity.path);
+        expect(childEnv["DSH_HOME"]).toBe(home.identity.path);
+        expect(childEnv["DSH_TELEMETRY_DISABLED"]).toBe("1");
+
+        expect(await session.close()).toBe("gone");
+      } finally {
+        await session.kill();
+      }
+    } finally {
+      home.close();
+    }
+    expect(decoyRuns()).toEqual([]);
+  }, 180_000);
 });

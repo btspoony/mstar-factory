@@ -34,6 +34,7 @@ import {
   nodeArchiveUrl,
   nodeRuntimeExecutable,
   nodeRuntimeRoot,
+  parseReleaseManifest,
   resolveNodeTarget,
   type ArchiveFetch,
   type NodeRuntimeOptions,
@@ -138,6 +139,20 @@ describe("exact Node release manifest", () => {
     expect(nodeArchiveUrl("darwin-arm64")).toBe(
       "https://nodejs.org/dist/v24.23.0/node-v24.23.0-darwin-arm64.tar.gz",
     );
+  });
+
+  it("refuses a manifest with a malformed, repeated or missing entry", () => {
+    const valid = readFileSync(new URL("./node-runtime-release.txt", import.meta.url), "utf8");
+    expect(parseReleaseManifest(valid).archives).toEqual(NODE_RUNTIME_PIN.archives);
+
+    expect(() => parseReleaseManifest(valid.replace("version 24.23.0\n", ""), "manifest")).toThrow("no version line");
+    expect(() => parseReleaseManifest(`${valid}darwin-arm64 ${"0".repeat(64)}\n`, "manifest")).toThrow("second line for darwin-arm64");
+    expect(() => parseReleaseManifest(`${valid}${"plan9-x64"} ${"0".repeat(64)}\n`, "manifest")).toThrow("not a committed target");
+    expect(() => parseReleaseManifest(valid.replace(/^linux-x64 .*$/m, `linux-x64 ${"Z".repeat(64)}`), "manifest")).toThrow(
+      "not 64 lowercase hex characters",
+    );
+    expect(() => parseReleaseManifest(valid.replace(/^darwin-x64 .*\n/m, ""), "manifest")).toThrow("no line for darwin-x64");
+    expect(() => parseReleaseManifest(valid.replace("version 24.23.0", "version 24.23"), "manifest")).toThrow("not an x.y.z version");
   });
 
   it("resolves only committed platform/arch pairs", () => {

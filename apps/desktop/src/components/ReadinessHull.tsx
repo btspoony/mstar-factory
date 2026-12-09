@@ -75,9 +75,9 @@ export function ReadinessHull(props: ReadinessHullProps) {
       </View>
       <View class="rounded-(--radius-lg) border border-warn bg-bubble p-3">
         <Text testID="migration" class="text-(length:--text-label) font-semibold text-ink">
-          运行期迁移未完成 (Runtime migration incomplete)
+          宿主接入未完成 (Host integration incomplete)
         </Text>
-        <Text class="text-(length:--text-copy) text-ink-dim">运行期未迁移(迁移完成后消失):</Text>
+        <Text class="text-(length:--text-copy) text-ink-dim">运行期未迁移或待宿主接入(接入完成后消失):</Text>
       </View>
       <View class="gap-1">
         {readiness.slices.map((slice) => (

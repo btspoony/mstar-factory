@@ -23,27 +23,67 @@ import {
 import { createServer, type Server } from "node:net";
 import { createGunzip } from "node:zlib";
 import { isAbsolute, join, relative, sep } from "node:path";
+import { fileURLToPath } from "node:url";
 import { collectTree, isAborted, launchTree, OUTPUT_LIMIT_BYTES, type TreeChild } from "./dsh/process.ts";
 import { redact } from "./dsh/redact.ts";
 
+/** The one shared release manifest; `bin/hub` reads the same file, so launcher and installer agree. */
+const NODE_RUNTIME_RELEASE = new URL("./node-runtime-release.txt", import.meta.url);
+
+/** The targets a committed manifest may name. A different host is unsupported, never a fallback. */
+const NODE_RUNTIME_TARGET_NAMES = ["darwin-arm64", "darwin-x64", "linux-arm64", "linux-x64"] as const;
+
+export type NodeRuntimeTarget = (typeof NODE_RUNTIME_TARGET_NAMES)[number];
+
+export const NODE_RUNTIME_TARGETS: readonly NodeRuntimeTarget[] = NODE_RUNTIME_TARGET_NAMES;
+
+export interface NodeRuntimeManifest {
+  readonly version: string;
+  readonly archives: Readonly<Record<NodeRuntimeTarget, string>>;
+}
+
 /**
- * The one exact Node release the Hub installs and runs. Version and SHA-256 values were read from
- * nodejs.org's official `SHASUMS256.txt` for v24.23.0 on 2026-12-09; a different build is a manifest
- * edit, never a fallback to whatever a host happens to provide.
+ * Parses the one exact Node release: a `version <x.y.z>` line and one `<target> <sha256>` line per
+ * committed target. An unknown or repeated target, a digest that is not 64 lowercase hex characters
+ * and a missing line are defects that stop the module, so a half-read pin can never stand in for
+ * the committed release. Exported because the launcher and the installer must read this one file.
  */
-export const NODE_RUNTIME_PIN = {
-  version: "24.23.0",
-  archives: {
-    "darwin-arm64": "fceeebf57c1f4f18aa6aa92114e60e3a55fa8a31210fffac52a2886b24a957c6",
-    "darwin-x64": "fea7684ed898b204119a840a8283e7062eb61c5a185c1965996d2ebfc36ef666",
-    "linux-arm64": "bf65da170e4379961830989f2ae8e56cc537797ff836568da955ea66a267a7fd",
-    "linux-x64": "87245483164e626bcc267117435d5642609c53df37a26cc51d9545cc9956b49a",
-  },
-} as const;
+export function parseReleaseManifest(text: string, source = "node-runtime-release.txt"): NodeRuntimeManifest {
+  let version: string | undefined;
+  const archives = new Map<NodeRuntimeTarget, string>();
+  for (const [index, raw] of text.split("\n").entries()) {
+    const line = raw.trim();
+    if (line === "" || line.startsWith("#")) continue;
+    const [name, value, ...extra] = line.split(/\s+/);
+    const where = `${source}:${index + 1}`;
+    if (name === undefined || value === undefined || extra.length > 0) {
+      throw new Error(`${where}: expected "<name> <value>"`);
+    }
+    if (name === "version") {
+      if (version !== undefined) throw new Error(`${where}: a second version line`);
+      if (!/^\d+\.\d+\.\d+$/.test(value)) throw new Error(`${where}: ${JSON.stringify(value)} is not an x.y.z version`);
+      version = value;
+      continue;
+    }
+    if (!(NODE_RUNTIME_TARGET_NAMES as readonly string[]).includes(name)) {
+      throw new Error(`${where}: ${JSON.stringify(name)} is not a committed target`);
+    }
+    const target = name as NodeRuntimeTarget;
+    if (archives.has(target)) throw new Error(`${where}: a second line for ${target}`);
+    if (!/^[0-9a-f]{64}$/.test(value)) throw new Error(`${where}: ${target} digest is not 64 lowercase hex characters`);
+    archives.set(target, value);
+  }
+  if (version === undefined) throw new Error(`${source}: no version line`);
+  for (const target of NODE_RUNTIME_TARGET_NAMES) {
+    if (!archives.has(target)) throw new Error(`${source}: no line for ${target}`);
+  }
+  return { version, archives: Object.fromEntries(archives) as Record<NodeRuntimeTarget, string> };
+}
 
-export type NodeRuntimeTarget = keyof typeof NODE_RUNTIME_PIN.archives;
-
-export const NODE_RUNTIME_TARGETS = Object.keys(NODE_RUNTIME_PIN.archives) as readonly NodeRuntimeTarget[];
+/** The one exact Node release the Hub installs and runs, parsed from the shared manifest. */
+export const NODE_RUNTIME_PIN: NodeRuntimeManifest = parseReleaseManifest(
+  readFileSync(fileURLToPath(NODE_RUNTIME_RELEASE), "utf8"),
+);
 
 const NODE_DIST_BASE = `https://nodejs.org/dist/v${NODE_RUNTIME_PIN.version}`;
 

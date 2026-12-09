@@ -10,7 +10,7 @@ import { awaitTreeGone, treeState, type TreeState } from "../../packages/hub/src
 import { createRunner } from "../../packages/hub/src/dsh/runner.js";
 import { generateToken, tokenMatches } from "../../packages/hub/src/token.js";
 import { authedRequest } from "./fixtures/http.js";
-import { cleanupHubs, parseSupervisedSingle, parseSupervisedTree, readSinglePid, readToken, readTree, reclaimDetached, runCli, runServeToExit, settleLeaderOnly, settleSupervisedTree, startHub, writeFakeRuntime, type Settlement, type SettlementPrior, type SupervisedTree } from "./fixtures/process.js";
+import { cleanupHubs, parseSupervisedSingle, parseSupervisedTree, readSinglePid, readToken, readTree, reclaimDetached, runCli, runServeToExit, SERVE_DRIVER, settleLeaderOnly, settleSupervisedTree, startHub, writeFakeRuntime, type Settlement, type SettlementPrior, type SupervisedTree } from "./fixtures/process.js";
 import { makeRepo, type TempRepo } from "./fixtures/repo.js";
 
 /** The token shape only: a captured output that matches it printed a bearer. */
@@ -3109,6 +3109,7 @@ describe("startup", () => {
       },
       {
         timeoutMs: 1_500,
+        entry: SERVE_DRIVER,
         supervisedTree: () => tree,
         onSpawn: async () => {
           tree = await publishedPids(pids, nonce);

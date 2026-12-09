@@ -1,0 +1,8 @@
+usage: hub factory create <name> [--charter <file>] [--state-dir <dir>] [--port <n>]
+       hub cell create <factoryId> --repo <path> --charter <file> [--base-port <n> --port-count <n>] [--state-dir <dir>] [--port <n>]
+       hub status [--port <n>]
+       hub serve
+       hub dsh assert --executable <path> --dsh-home <path> --node <path> [--profile <id>] [--json]
+       hub dsh home [--state-dir <dir>] [--json]
+       hub runtime install [--json]
+       hub --help

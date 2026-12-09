@@ -1356,6 +1356,15 @@ describe("hub http auth", () => {
     }
   });
 
+  it("has no /env route and never reports the host's environment", async () => {
+    const { base } = await startHub();
+
+    const response = await send(base, "GET", "/env", undefined, { token: null });
+
+    expect(response.status).toBe(404);
+    expect(anErrorBody(response.body).code).toBe("NOT_FOUND");
+  });
+
   it("refuses an unauthenticated POST before it reads the body or touches the store", async () => {
     const { base, deps } = await startHub();
 
