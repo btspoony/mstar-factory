@@ -213,10 +213,22 @@ if [ -n "$name" ] && [ "$linked" = "releases/$name" ]; then
     expected_marker=$(printf '{"version":"%s","target":"%s","archiveSha256":"%s","executableSha256":"%s"}' \
       "$pinned" "$target" "$digest" "$executable_sha256")
     if [ "$marker_text" = "$expected_marker" ] && [ "$executable_sha256" = "$executable_digest" ]; then
-      if computed=$(sha256_of "$node") && [ "$computed" = "$executable_sha256" ]; then
-        found=$("$node" --version 2>/dev/null || true)
+      # The admission was made through the caller's spelling; the run is bound to the canonical
+      # release directory, never to a path a symlinked ancestor could redirect between the checks
+      # and the exec.
+      canonical_releases=$(cd "$state/runtime/releases" 2>/dev/null && pwd -P) || canonical_releases=
+      canonical_release=$(cd "$release" 2>/dev/null && pwd -P) || canonical_release=
+      canonical_node=
+      if [ -n "$canonical_releases" ] && [ -n "$canonical_release" ]; then
+        case $canonical_release in
+          "$canonical_releases"/*) canonical_node=$canonical_release/bin/node ;;
+        esac
+      fi
+      if [ -n "$canonical_node" ] && [ -f "$canonical_node" ] && [ ! -L "$canonical_node" ] &&
+        computed=$(sha256_of "$canonical_node") && [ "$computed" = "$executable_sha256" ]; then
+        found=$("$canonical_node" --version 2>/dev/null || true)
         if [ "$found" = "v$pinned" ]; then
-          exec "$node" "$root/src/cli.ts" "$@"
+          exec "$canonical_node" "$root/src/cli.ts" "$@"
         fi
       fi
     fi

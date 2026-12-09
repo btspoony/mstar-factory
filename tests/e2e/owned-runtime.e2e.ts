@@ -1240,6 +1240,57 @@ describe("owned Node runtime", () => {
     expect(decoyRuns()).toEqual([]);
   });
 
+  it("execs the canonical release path through a symlinked state ancestor", { timeout: 60_000 }, async () => {
+    const state = selectedState("canonical-state");
+    const alias = join(base, "canonical-alias");
+    symlinkSync(base, alias);
+    const spelled = join(alias, "canonical-state");
+    const downloadBefore = downloads().length;
+
+    // A server that accepts the CLI's status request and never answers keeps the owned node alive
+    // long enough to inspect the process image it was exec'd as.
+    const hang = createServer(() => undefined);
+    await new Promise<void>((settle) => {
+      hang.listen(0, "127.0.0.1", () => settle());
+    });
+    const address = hang.address();
+    const port = typeof address === "object" && address !== null ? address.port : 0;
+    const accepted = new Promise<void>((settle) => {
+      hang.once("connection", () => settle());
+    });
+
+    const child = spawn(join(HUB_PACKAGE, "bin", "hub"), ["status", "--port", String(port)], {
+      env: shippedEnv(spelled),
+      stdio: "ignore",
+    });
+    trackShellChild(child);
+    let comm = "";
+    try {
+      await accepted;
+      const pid = child.pid;
+      if (pid === undefined) throw new Error("the shipped launcher did not spawn");
+      // The launcher execs the owned Node in place, so this pid is the image that ran.
+      comm = execFileSync("/bin/ps", ["-p", String(pid), "-o", "comm="], { encoding: "utf8" }).trim();
+    } finally {
+      await stopShell(child);
+      await closeBounded(hang, "status hang");
+    }
+
+    const canonical = join(
+      realpathSync(state.stateDir),
+      "runtime",
+      "releases",
+      basename(readlinkSync(nodeRuntimeRoot(state.stateDir))),
+      "bin",
+      "node",
+    );
+    // The admitted spelling went through the symlinked alias; the executed image did not.
+    expect(comm).toBe(canonical);
+    expect(comm).not.toContain("/canonical-alias/");
+    expect(downloads()).toHaveLength(downloadBefore);
+    expect(decoyRuns()).toEqual([]);
+  });
+
   it("repairs a tampered selected interpreter into a new verified generation", { timeout: 300_000 }, async () => {
     const root = fixtureRoot("repair-tamper-root");
     const stateDir = join(base, "repair-tamper-state");

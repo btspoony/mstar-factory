@@ -132,9 +132,11 @@ hub serve                       # install/verify, then run the full startup
   widened release parent are refused before the stand-in executes, and the launcher's own bootstrap
   is pointed at a dead proxy (`https_proxy`) so it fails as `NODE_RUNTIME_DOWNLOAD_FAILED` without
   any network. The shipped cases also prove that `NODE_OPTIONS=--require <marker>` never loads into
-  the owned interpreter, and that a trailing-separator spelling of a symlinked state path is
-  normalized and refused without executing the selection or touching its referent. Repair from a
-  local archive is **fixture-copy** coverage, below.
+  the owned interpreter, that a trailing-separator spelling of a symlinked state path is normalized
+  and refused without executing the selection or touching its referent, and — with a state reached
+  through a symlinked ancestor and a status server that accepts but never answers — that the
+  process image (`ps -o comm=`) is the canonical release executable, not the admitted spelling.
+  Repair from a local archive is **fixture-copy** coverage, below.
 - **Fixture package root:** the shipped launcher with exactly two changes — the official download
   **base** points at a loopback HTTP server, and `src/node-runtime-release.txt` names the digests of
   an archive built from an exact `24.23.0` distribution already on the host (`MSTAR_E2E_NODE_DIST`,
