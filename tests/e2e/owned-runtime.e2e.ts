@@ -186,6 +186,14 @@ async function closeBounded(server: Server, label: string, boundMs = CLOSE_BOUND
   return settled;
 }
 
+let fixtureNode: string | undefined;
+
+/** The digest of the local distribution's interpreter: what a fixture-manifest target commits. */
+function fixtureNodeSha256(): string {
+  fixtureNode ??= digestOf(readFileSync(join(distributionRoot(), "bin", "node")));
+  return fixtureNode;
+}
+
 function installedArchive(): { readonly bytes: Buffer; readonly sha256: string } {
   if (archive === undefined) throw new Error("the local Node archive was not built");
   return archive;
@@ -311,8 +319,66 @@ if [ -n "\${MSTAR_E2E_MUTATE_LATE:-}" ]; then
       sleep 0.01
     done
   ) >/dev/null 2>&1 &
+  printf '%s\n' $! >"\${MSTAR_E2E_WRITER_PID:-/dev/null}"
+fi
+# Replaces the sealed archive after its hash: whatever extraction reads then is not what was hashed.
+if [ -n "\${MSTAR_E2E_MUTATE_SPOOL:-}" ]; then
+  (
+    i=0
+    while [ "$i" -lt 400 ]; do
+      for spool in "\${TMPDIR:-/tmp}"/mstar-hub-spool.*; do
+        if [ -f "$spool/entries.txt" ]; then
+          for sealed in "$spool"/node-v*.tar.gz; do
+            if [ -f "$sealed" ]; then
+              chmod u+w "$sealed" 2>/dev/null
+              : >"$sealed" 2>/dev/null
+              cat "$MSTAR_E2E_MUTATE_SPOOL" >"$sealed" 2>/dev/null
+              printf 'spool-mutation\n' >>"\${MSTAR_E2E_MUTATE_LOG:-/dev/null}"
+              exit 0
+            fi
+          done
+        fi
+      done
+      i=$((i + 1))
+      sleep 0.001
+    done
+  ) >/dev/null 2>&1 &
+  printf '%s\n' $! >"\${MSTAR_E2E_WRITER_PID:-/dev/null}"
+fi
+# Replaces one archive-listed entry after extraction: settlement must keep it and report it.
+if [ -n "\${MSTAR_E2E_REPLACE_EXTRACTED:-}" ]; then
+  (
+    i=0
+    while [ "$i" -lt 600 ]; do
+      # The installer creates the state directory after the extraction is recorded: replacing the
+      # entry only then makes it a genuine post-recording replacement.
+      if [ -d "\${MSTAR_HUB_STATE_DIR:-/nonexistent}" ]; then
+        for candidate in "\${TMPDIR:-/tmp}"/mstar-hub-extract.*/node-v${PIN}-${TARGET}/LICENSE; do
+          if [ -f "$candidate" ]; then
+            printf 'fixture replacement\n' >"$candidate.new"
+            mv -f "$candidate.new" "$candidate"
+            printf 'replacement\n' >>"\${MSTAR_E2E_MUTATE_LOG:-/dev/null}"
+            exit 0
+          fi
+        done
+      fi
+      i=$((i + 1))
+      sleep 0.01
+    done
+  ) >/dev/null 2>&1 &
+  printf '%s\n' $! >"\${MSTAR_E2E_WRITER_PID:-/dev/null}"
 fi
 `;
+}
+
+/** Stops a fixture writer the curl left polling, so it cannot touch a later case's artifacts. */
+function stopWriter(pidFile: string): void {
+  try {
+    const pid = Number.parseInt(readFileSync(pidFile, "utf8").trim(), 10);
+    if (Number.isInteger(pid) && pid > 0) process.kill(pid, "SIGKILL");
+  } catch {
+    // already gone
+  }
 }
 
 function decoyRuns(): readonly string[] {
@@ -566,7 +632,10 @@ function runShell(
  * locally built archive. The fixture manifest is the single seam; the product has no URL/registry
  * knob.
  */
-function fixtureRoot(name: string): string {
+function fixtureRoot(
+  name: string,
+  overrides: { readonly archiveSha256?: string; readonly executableSha256?: string } = {},
+): string {
   const root = join(base, name);
   mkdirSync(join(root, "bin"), { recursive: true });
   cpSync(join(HUB_PACKAGE, "src"), join(root, "src"), { recursive: true });
@@ -574,9 +643,19 @@ function fixtureRoot(name: string): string {
   copyFileSync(join(HUB_PACKAGE, "bin", "hub"), join(root, "bin", "hub"));
   chmodSync(join(root, "bin", "hub"), 0o755);
   symlinkSync(join(HUB_PACKAGE, "node_modules"), join(root, "node_modules"));
+  // Both committed digests for this target come from the fixture: the locally built archive and the
+  // interpreter inside the local distribution it was built from.
+  const archiveDigest = overrides.archiveSha256 ?? installedArchive().sha256;
+  const executableDigest = overrides.executableSha256 ?? fixtureNodeSha256();
   const manifest = readFileSync(join(root, "src", "node-runtime-release.txt"), "utf8")
     .split("\n")
-    .map((line) => (line.startsWith(`${TARGET ?? ""} `) ? `${TARGET} ${installedArchive().sha256}` : line))
+    .map((line) =>
+      line.startsWith(`${TARGET ?? ""}.node `)
+        ? `${TARGET}.node ${executableDigest}`
+        : line.startsWith(`${TARGET ?? ""} `)
+          ? `${TARGET} ${archiveDigest}`
+          : line,
+    )
     .join("\n");
   writeFileSync(join(root, "src", "node-runtime-release.txt"), manifest);
   return root;
@@ -1053,6 +1132,104 @@ describe("owned Node runtime", () => {
     rmSync(work, { recursive: true, force: true });
   });
 
+  it("refuses an extracted interpreter that is not the committed executable", { timeout: 300_000 }, () => {
+    const stateDir = join(base, "executable-state");
+    const candidateMarker = join(base, "executable-candidate-ran");
+    const payload = join(base, "executable-payload.tar.gz");
+    const bytes = tarGzip(nodeFixtureEntries(interpreterScript(PIN, candidateMarker)));
+    writeFileSync(payload, bytes);
+    // The fixture manifest accepts this archive by digest but commits the local distribution's
+    // interpreter digest, so only the executable rule can refuse what extraction produced.
+    const root = fixtureRoot("executable-root", {
+      archiveSha256: digestOf(bytes),
+      executableSha256: fixtureNodeSha256(),
+    });
+
+    const result = runShell(root, ["runtime", "install", "--json"], shellEnv(stateDir, {
+      MSTAR_E2E_ARCHIVE: payload,
+      TMPDIR: base,
+    }), 300_000);
+
+    expect(result.code).toBe(1);
+    expect(result.stderr).toContain("NODE_RUNTIME_EXECUTABLE_MISMATCH");
+    // The stand-in interpreter never ran and nothing was installed.
+    expect(existsSync(candidateMarker)).toBe(false);
+    expect(existsSync(stateDir)).toBe(false);
+    expect(readdirSync(base).filter((name) => name.startsWith("mstar-hub-"))).toEqual([]);
+    expect(decoyRuns()).toEqual([]);
+  });
+
+  it("does not run a candidate when the sealed archive changes after its hash", { timeout: 300_000 }, () => {
+    const root = fixtureRoot("sealed-mutation-root");
+    const stateDir = join(base, "sealed-mutation-state");
+    const candidateMarker = join(base, "sealed-candidate-ran");
+    const mutationLog = join(base, "sealed-mutation.log");
+    const payload = join(base, "sealed-payload.tar.gz");
+    writeFileSync(payload, tarGzip(nodeFixtureEntries(interpreterScript(PIN, candidateMarker))));
+
+    const writerPid = join(base, "sealed-mutation.writer.pid");
+    let result: ReturnType<typeof runShell>;
+    try {
+      result = runShell(root, ["runtime", "install", "--json"], shellEnv(stateDir, {
+        MSTAR_E2E_ARCHIVE: archivePath,
+        MSTAR_E2E_MUTATE_SPOOL: payload,
+        MSTAR_E2E_MUTATE_LOG: mutationLog,
+        MSTAR_E2E_WRITER_PID: writerPid,
+        TMPDIR: base,
+      }), 300_000);
+    } finally {
+      stopWriter(writerPid);
+    }
+
+    // The writer reached the sealed copy after the archive hash; whatever extraction then read, no
+    // stand-in interpreter ran and nothing was installed.
+    expect(existsSync(mutationLog)).toBe(true);
+    expect(result.code).toBe(1);
+    expect(`${result.stdout}${result.stderr}`).toMatch(
+      /NODE_RUNTIME_(EXECUTABLE_MISMATCH|ARCHIVE_UNSAFE|CHECKSUM_MISMATCH|VERSION_MISMATCH)/,
+    );
+    expect(existsSync(candidateMarker)).toBe(false);
+    expect(existsSync(stateDir)).toBe(false);
+    expect(decoyRuns()).toEqual([]);
+  });
+
+  it("preserves and reports an extracted entry that was replaced after extraction", { timeout: 300_000 }, () => {
+    const root = fixtureRoot("replace-root");
+    const stateDir = join(base, "replace-state");
+    const replaceLog = join(base, "replace.log");
+
+    const writerPid = join(base, "replace.writer.pid");
+    let result: ReturnType<typeof runShell>;
+    try {
+      result = runShell(root, ["runtime", "install", "--json"], shellEnv(stateDir, {
+        MSTAR_E2E_ARCHIVE: archivePath,
+        MSTAR_E2E_REPLACE_EXTRACTED: "1",
+        MSTAR_E2E_MUTATE_LOG: replaceLog,
+        MSTAR_E2E_WRITER_PID: writerPid,
+        TMPDIR: base,
+      }), 300_000);
+    } finally {
+      stopWriter(writerPid);
+    }
+
+    expect(existsSync(replaceLog)).toBe(true);
+    expect(result.code).toBe(0);
+    expect((JSON.parse(result.stdout) as InstallOutput).status).toBe("satisfied");
+    // The replacement is not the entry this run extracted: it survives, with the directories that
+    // still hold it, and the extraction root is reported as recovery.
+    const residue = readdirSync(base).filter((name) => name.startsWith("mstar-hub-extract."));
+    expect(residue).toHaveLength(1);
+    const extract = join(base, residue[0] ?? "");
+    expect(readFileSync(join(extract, `node-v${PIN}-${TARGET}`, "LICENSE"), "utf8")).toBe("fixture replacement\n");
+    expect(result.stderr).toContain(`hub: recovery: ${extract}`);
+    // Everything else this run made is settled.
+    expect(
+      readdirSync(base).filter((name) => name.startsWith("mstar-hub-node.") || name.startsWith("mstar-hub-spool.")),
+    ).toEqual([]);
+    rmSync(extract, { recursive: true, force: true });
+    expect(decoyRuns()).toEqual([]);
+  });
+
   it("reaps the shell child when readiness never arrives", { timeout: 60_000 }, async () => {
     const root = fixtureRoot("hang-root");
     const stateDir = join(base, "hang-state");
@@ -1124,12 +1301,19 @@ describe("owned Node runtime", () => {
     const payload = join(base, "late-mutation.tar.gz");
     writeFileSync(payload, tarGzip(nodeFixtureEntries(interpreterScript(PIN, candidateMarker))));
 
-    const result = runShell(root, ["runtime", "install", "--json"], shellEnv(stateDir, {
-      MSTAR_E2E_ARCHIVE: archivePath,
-      MSTAR_E2E_MUTATE_LATE: payload,
-      MSTAR_E2E_MUTATE_LOG: mutationLog,
-      TMPDIR: base,
-    }), 300_000);
+    const writerPid = join(base, "late-mutation.writer.pid");
+    let result: ReturnType<typeof runShell>;
+    try {
+      result = runShell(root, ["runtime", "install", "--json"], shellEnv(stateDir, {
+        MSTAR_E2E_ARCHIVE: archivePath,
+        MSTAR_E2E_MUTATE_LATE: payload,
+        MSTAR_E2E_MUTATE_LOG: mutationLog,
+        MSTAR_E2E_WRITER_PID: writerPid,
+        TMPDIR: base,
+      }), 300_000);
+    } finally {
+      stopWriter(writerPid);
+    }
 
     // The writer reached the mutable download after the sealed copy and the trusted hash, and the
     // run still installed from the sealed bytes: the executed interpreter is the authenticated one.

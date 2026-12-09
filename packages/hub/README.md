@@ -22,32 +22,36 @@ hub serve                       # install/verify, then run the full startup
   names both the owned runtime (`<state>/runtime`) and the Hub's own state. There is no default and
   no cwd-relative guess.
 - The launcher reads the same committed release manifest as the TypeScript installer,
-  `src/node-runtime-release.txt` (one `version` line and one `<target> <sha256>` line per target),
-  so the launcher and `NODE_RUNTIME_PIN` cannot pin different builds.
+  `src/node-runtime-release.txt` (one `version` line, one `<target> <sha256>` archive line and one
+  `<target>.node <sha256>` interpreter line per target), so the launcher and `NODE_RUNTIME_PIN`
+  cannot pin different builds.
 - With no verified selection, the launcher downloads `https://nodejs.org/dist/v24.23.0/...` with
   `curl` (10 s connect / 300 s total) into a work directory the downloader knows, then copies that
   file once into a private spool directory created only after `curl` exits and seals the copy
   read-only. The download is never what runs: the launcher opens the **sealed copy** once and works
   from that single descriptor — hashes it, compares the digest, rewinds, lists the archive, rewinds
   again and extracts with the system `tar`. Verification therefore comes **first**; nothing is
-  listed, extracted or executed before the digest matches, and neither the sealed bytes nor its
-  pathname can be changed by whatever wrote the download. Extraction happens in a third, empty
-  `mktemp -d` root created after the download, so an entry that already exists in the download
-  directory — even one shaped like an archive path — is never overwritten by extraction and is
-  reported as `recovery:` instead. Only then does the launcher check the temporary interpreter's
-  `--version` and run the install through `src/runtime/bootstrap-install.ts`, which re-verifies and
-  streams that same sealed copy, before execing the published `<state>/runtime/node/bin/node` on
-  `src/cli.ts`. `curl` is resolved from `PATH`; `node`, `shasum`/`sha256sum`, `tar`, `perl` and `id`
-  never are.
-- The launcher never deletes recursively. Each of its three directories — the download work
-  directory, the sealed spool and the extraction root — is settled only while it is still the
-  directory that run created (inode and parent re-checked, and the extraction root must still be
-  the empty directory it was before tar). The extraction root is settled by removing exactly the
-  entries the verified archive listed — files and links first, then the listed directories and the
-  ancestors those entries imply, deepest first — with `rm -f`/`rmdir`; the spool gives up its
-  read-only copy and its exclusively created bookkeeping files by name; the work directory gives up
-  only the download. An entry this run did not create stays where it is and is reported as
-  `recovery:` for the operator, and no state, release or recovery entry is ever touched.
+  listed, extracted or executed before the archive digest matches. The sealed copy is a snapshot,
+  not an immutable boundary against a same-user process that finds it, so the launcher does not rely
+  on it alone: after extraction it hashes the temporary `bin/node` and requires the committed
+  `<target>.node` digest before `--version` or `bootstrap-install.ts` runs, so no interpreter
+  executes unless its bytes are the official build. Extraction happens in a third, empty `mktemp -d`
+  root created after the download, so an entry that already exists in the download directory — even
+  one shaped like an archive path — is never overwritten by extraction and is reported as
+  `recovery:` instead. Only then does the launcher run the install through
+  `src/runtime/bootstrap-install.ts`, which re-verifies and streams that same sealed copy, before
+  execing the published `<state>/runtime/node/bin/node` on `src/cli.ts`. `curl` is resolved from
+  `PATH`; `node`, `shasum`/`sha256sum`, `tar`, `perl` and `id` never are.
+- The launcher never deletes recursively, and it settles by identity, not by name. Each of its
+  three directories — the download work directory, the sealed spool and the extraction root — is
+  settled only while it is still the directory that run created (inode and parent re-checked, and
+  the extraction root must still have been empty before tar); the download, the sealed copy and the
+  bookkeeping files are recorded with their inode when created. Immediately after extraction the
+  launcher records the inode of every extracted entry; at settlement an entry is removed
+  (`rm -f`/`rmdir`, files and links first, directories deepest first) only while its current inode
+  and path are still the recorded ones. A replaced, added or otherwise unproven entry stays where
+  it is and is reported as `recovery:` for the operator, and no state, release or recovery entry is
+  ever touched.
 - Layout under `MSTAR_HUB_STATE_DIR`: `runtime/releases/<version>-<archive sha256>/` holds one
   complete extracted archive, `runtime/node` is the owned symlink switched in one rename, and the
   marker `.mstar-node-runtime.json` records the version, target, archive digest and interpreter
@@ -63,9 +67,9 @@ hub serve                       # install/verify, then run the full startup
   be real directories of this user, `runtime/node` must name exactly
   `releases/<version>-<archive sha256>` or one `-g<digits>` generation of it, nothing from the
   releases directory to `bin/node` or the bundled npm CLI may be a symbolic link, the marker must be
-  the installer's own record for that pin, target and archive digest, the interpreter must be a
-  regular executable of this user whose SHA-256 matches the marker, and `bin/node --version` must
-  print the pin. A selection that fails any check is repaired from the verified archive instead of
+  the installer's own record for that pin, target and archive digest, its interpreter digest must be
+  the committed `<target>.node` one, the interpreter must be a regular executable of this user whose
+  SHA-256 matches the marker, and `bin/node --version` must print the pin. A selection that fails any check is repaired from the verified archive instead of
   being executed to find out what it is, and a repaired `-gN` generation is itself reused on the
   next start.
 - The install lease is one fixed loopback port for the whole **network namespace**, not per OS user
@@ -100,8 +104,10 @@ must print `v24.23.0` and npm must be bundled. The test runs `bin/hub --help`, t
 refusal, an archive the fixture curl changed after its download, a writer that changes the mutable
 download after the sealed copy and the trusted hash, and readiness/teardown failures from the
 shipped package, and `runtime install`, a tampered selection, a symlinked selection, a non-private
-state, the reuse of the repaired `-gN` generation, the settlement of download-directory entries the
-run never created, and a guarded `serve` from a fixture package root that is byte-for-byte this
+state, the reuse of the repaired `-gN` generation, an extracted interpreter that is not the
+committed executable, a sealed copy changed after its hash, a replaced extracted entry, the
+settlement of download-directory entries the run never created, and a guarded `serve` from a
+fixture package root that is byte-for-byte this
 launcher and CLI with only the release manifest's digest line replaced for the local archive.
 `PATH` holds runnable decoy `node`/`dsh` executables first and the test asserts they never ran;
 nothing is downloaded from a network. The SDK turn is a **separate** real-subprocess proof through

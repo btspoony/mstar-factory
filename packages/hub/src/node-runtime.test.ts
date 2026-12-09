@@ -135,6 +135,14 @@ describe("exact Node release manifest", () => {
       "linux-arm64": "bf65da170e4379961830989f2ae8e56cc537797ff836568da955ea66a267a7fd",
       "linux-x64": "87245483164e626bcc267117435d5642609c53df37a26cc51d9545cc9956b49a",
     });
+    // The official `bin/node` digest inside each archive, so the launcher can refuse to execute an
+    // extracted interpreter that is not the committed build.
+    expect(NODE_RUNTIME_PIN.executables).toEqual({
+      "darwin-arm64": "894ae01870116658d6b7e55b0af48100b27f2929cd42a9da3b75be23efa7197e",
+      "darwin-x64": "7281c6e841c1528b6cb17b0af38f7dde3ebf28ea2f561c11237fb843ac6d7331",
+      "linux-arm64": "ebaf02f4cae1bc12b64920702fb2eb6691d96345438f4732505d6c0105c52580",
+      "linux-x64": "20cde0b1c49e2e26eb1807a4db216f18b015dd4c94e7a04fcab6b1bbaed35ec7",
+    });
     expect(NODE_RUNTIME_TARGETS).toEqual(["darwin-arm64", "darwin-x64", "linux-arm64", "linux-x64"]);
     expect(nodeArchiveUrl("darwin-arm64")).toBe(
       "https://nodejs.org/dist/v24.23.0/node-v24.23.0-darwin-arm64.tar.gz",
@@ -152,6 +160,12 @@ describe("exact Node release manifest", () => {
       "not 64 lowercase hex characters",
     );
     expect(() => parseReleaseManifest(valid.replace(/^darwin-x64 .*\n/m, ""), "manifest")).toThrow("no line for darwin-x64");
+    expect(() => parseReleaseManifest(valid.replace(/^linux-arm64\.node .*\n/m, ""), "manifest")).toThrow(
+      "no line for linux-arm64.node",
+    );
+    expect(() =>
+      parseReleaseManifest(`${valid}plan9-x64.node ${"0".repeat(64)}\n`, "manifest"),
+    ).toThrow('"plan9-x64" is not a committed target');
     expect(() => parseReleaseManifest(valid.replace("version 24.23.0", "version 24.23"), "manifest")).toThrow("not an x.y.z version");
   });
 

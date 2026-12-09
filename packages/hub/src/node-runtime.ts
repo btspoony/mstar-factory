@@ -40,17 +40,22 @@ export const NODE_RUNTIME_TARGETS: readonly NodeRuntimeTarget[] = NODE_RUNTIME_T
 export interface NodeRuntimeManifest {
   readonly version: string;
   readonly archives: Readonly<Record<NodeRuntimeTarget, string>>;
+  /** The official `bin/node` digest inside each target's archive. */
+  readonly executables: Readonly<Record<NodeRuntimeTarget, string>>;
 }
 
 /**
- * Parses the one exact Node release: a `version <x.y.z>` line and one `<target> <sha256>` line per
- * committed target. An unknown or repeated target, a digest that is not 64 lowercase hex characters
- * and a missing line are defects that stop the module, so a half-read pin can never stand in for
- * the committed release. Exported because the launcher and the installer must read this one file.
+ * Parses the one exact Node release: a `version <x.y.z>` line, one `<target> <archive sha256>` line
+ * and one `<target>.node <executable sha256>` line per committed target. An unknown or repeated
+ * name, a digest that is not 64 lowercase hex characters and a missing line are defects that stop
+ * the module, so a half-read pin can never stand in for the committed release. Exported because the
+ * launcher and the installer must read this one file.
  */
 export function parseReleaseManifest(text: string, source = "node-runtime-release.txt"): NodeRuntimeManifest {
   let version: string | undefined;
   const archives = new Map<NodeRuntimeTarget, string>();
+  const executables = new Map<NodeRuntimeTarget, string>();
+  const executableSuffix = ".node";
   for (const [index, raw] of text.split("\n").entries()) {
     const line = raw.trim();
     if (line === "" || line.startsWith("#")) continue;
@@ -65,19 +70,27 @@ export function parseReleaseManifest(text: string, source = "node-runtime-releas
       version = value;
       continue;
     }
-    if (!(NODE_RUNTIME_TARGET_NAMES as readonly string[]).includes(name)) {
-      throw new Error(`${where}: ${JSON.stringify(name)} is not a committed target`);
+    const executable = name.endsWith(executableSuffix);
+    const targetName = executable ? name.slice(0, -executableSuffix.length) : name;
+    if (!(NODE_RUNTIME_TARGET_NAMES as readonly string[]).includes(targetName)) {
+      throw new Error(`${where}: ${JSON.stringify(targetName)} is not a committed target`);
     }
-    const target = name as NodeRuntimeTarget;
-    if (archives.has(target)) throw new Error(`${where}: a second line for ${target}`);
+    const target = targetName as NodeRuntimeTarget;
+    const digests = executable ? executables : archives;
+    if (digests.has(target)) throw new Error(`${where}: a second line for ${name}`);
     if (!/^[0-9a-f]{64}$/.test(value)) throw new Error(`${where}: ${target} digest is not 64 lowercase hex characters`);
-    archives.set(target, value);
+    digests.set(target, value);
   }
   if (version === undefined) throw new Error(`${source}: no version line`);
   for (const target of NODE_RUNTIME_TARGET_NAMES) {
     if (!archives.has(target)) throw new Error(`${source}: no line for ${target}`);
+    if (!executables.has(target)) throw new Error(`${source}: no line for ${target}${executableSuffix}`);
   }
-  return { version, archives: Object.fromEntries(archives) as Record<NodeRuntimeTarget, string> };
+  return {
+    version,
+    archives: Object.fromEntries(archives) as Record<NodeRuntimeTarget, string>,
+    executables: Object.fromEntries(executables) as Record<NodeRuntimeTarget, string>,
+  };
 }
 
 /** The one exact Node release the Hub installs and runs, parsed from the shared manifest. */
