@@ -21,9 +21,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import {
-  canonicalRuntimeParent,
   installNodeRuntime,
   NODE_MARKER,
+  NODE_RUNTIME_LEASE_PORT,
   NODE_RELEASES_DIR,
   NODE_RUNTIME_PIN,
   NODE_STAGING_MARKER,
@@ -32,7 +32,6 @@ import {
   NODE_RUNTIME_TARGETS,
   nodeArchiveUrl,
   nodeRuntimeExecutable,
-  nodeRuntimeLeasePort,
   nodeRuntimeRoot,
   resolveNodeTarget,
   type ArchiveFetch,
@@ -567,25 +566,64 @@ describe("installNodeRuntime", () => {
     expect(readdirSync(releasesDir(dir))).toHaveLength(1);
   });
 
-  it("derives one lease for case aliases of a not-yet-created state directory", async () => {
+  it("refuses a concurrent install for a different state directory", async () => {
     const root = tempDir();
-    const upper = join(root, "State");
-    const lower = join(root, "state");
-    // macOS compares names case-insensitively, so the whole key folds there; a case-sensitive host
-    // keeps exact case and only the derivation seam can be exercised.
-    expect(canonicalRuntimeParent(upper) === canonicalRuntimeParent(lower)).toBe(process.platform === "darwin");
-    expect(canonicalRuntimeParent(upper, true)).toBe(canonicalRuntimeParent(lower, true));
-    expect(canonicalRuntimeParent(upper, false)).not.toBe(canonicalRuntimeParent(lower, false));
-    if (process.platform !== "darwin") return;
-
+    const first = join(root, "one");
+    const other = join(root, "two");
     const archive = tarGzip(nodeFixtureEntries(interpreterScript()));
-    // Two callers, neither of which has created the directory yet: one installs, the alias is BUSY.
-    const [first, second] = await Promise.all([install(upper, archive), install(lower, archive)]);
-    expect(first.ok).toBe(true);
-    refusal(second, "NODE_RUNTIME_BUSY");
-    // One state tree and one transaction: the alias never prepared a second state directory.
-    expect(readdirSync(root)).toEqual(["State"]);
-    expect(readdirSync(releasesDir(upper))).toHaveLength(1);
+    const otherFetch = archiveSource(archive);
+    let refused: NodeRuntimeResult | undefined;
+    const result = await install(first, archive, {
+      rename: async (from, to) => {
+        if (refused === undefined) {
+          refused = await install(other, archive, { fetchArchive: otherFetch.fetchArchive });
+        }
+        renameSync(from, to);
+      },
+    });
+
+    expect(result.ok).toBe(true);
+    if (refused === undefined) throw new Error("the overlap hook did not run");
+    // One lease serves the whole user: an unrelated state directory is refused, not installed beside it.
+    refusal(refused, "NODE_RUNTIME_BUSY");
+    expect(existsSync(other)).toBe(false);
+    expect(otherFetch.calls()).toBe(0);
+  });
+
+  it("holds one lease through ASCII, Unicode and symlink aliases of the state path", async () => {
+    const archive = tarGzip(nodeFixtureEntries(interpreterScript()));
+    // Each case names one state path and an alias that the filesystem treats as the same entry, or
+    // that the ASCII/Unicode casing rules equate; none may reach a second lease.
+    const cases: readonly ((root: string) => { held: string; alias: string })[] = [
+      (root) => ({ held: join(root, "State"), alias: join(root, "state") }),
+      (root) => ({ held: join(root, "Straße"), alias: join(root, "STRASSE") }),
+      (root) => {
+        const held = join(root, "real");
+        mkdirSync(held, { mode: 0o700 });
+        symlinkSync(held, join(root, "link"), "dir");
+        return { held, alias: join(root, "link") };
+      },
+    ];
+    for (const make of cases) {
+      const root = tempDir();
+      const { held, alias } = make(root);
+      const aliasFetch = archiveSource(archive);
+      let refused: NodeRuntimeResult | undefined;
+      const result = await install(held, archive, {
+        rename: async (from, to) => {
+          if (refused === undefined) {
+            refused = await install(alias, archive, { fetchArchive: aliasFetch.fetchArchive });
+          }
+          renameSync(from, to);
+        },
+      });
+
+      expect(result.ok).toBe(true);
+      if (refused === undefined) throw new Error("the overlap hook did not run");
+      refusal(refused, "NODE_RUNTIME_BUSY");
+      // The alias never began a download, so it cannot have started a second install.
+      expect(aliasFetch.calls()).toBe(0);
+    }
   });
 
   it("releases the lease on success, on a refusal and on a thrown install path", async () => {
@@ -624,7 +662,7 @@ describe("installNodeRuntime", () => {
         // A local process connects to the lease port and never sends or closes. Extraction and the
         // probe below give the listener event-loop turns, so it accepts this connection before the
         // install ends: the listener only reserves the port and must drop it on arrival.
-        const socket = connect({ port: nodeRuntimeLeasePort(dir), host: "127.0.0.1" });
+        const socket = connect({ port: NODE_RUNTIME_LEASE_PORT, host: "127.0.0.1" });
         client = socket;
         socket.on("error", () => {});
         socket.once("connect", () => {
@@ -1084,7 +1122,7 @@ describe("installNodeRuntime", () => {
     const fetch = archiveSource(archive);
     const foreign = createServer();
     await new Promise<void>((resolve) => {
-      foreign.listen({ port: nodeRuntimeLeasePort(dir), host: "127.0.0.1", exclusive: true }, resolve);
+      foreign.listen({ port: NODE_RUNTIME_LEASE_PORT, host: "127.0.0.1", exclusive: true }, resolve);
     });
     try {
       const result = await install(dir, archive, { fetchArchive: fetch.fetchArchive });

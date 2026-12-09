@@ -12,7 +12,6 @@ import {
   readSync,
   readdirSync,
   readlinkSync,
-  realpathSync,
   renameSync,
   rmSync,
   symlinkSync,
@@ -22,7 +21,7 @@ import {
 } from "node:fs";
 import { createServer, type Server } from "node:net";
 import { createGunzip } from "node:zlib";
-import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { isAbsolute, join, relative, sep } from "node:path";
 import { collectTree, isAborted, launchTree, OUTPUT_LIMIT_BYTES, type TreeChild } from "./dsh/process.ts";
 import { redact } from "./dsh/redact.ts";
 
@@ -541,65 +540,26 @@ async function probeNode(
 /**
  * The install lease is an OS-owned loopback TCP listener, not a file: nothing is created, read or
  * removed, there is no stale entry to interpret, and a killed installer hands the port back to the
- * kernel with its process. The port is derived from the canonical `<state>/runtime` path — SHA-256 of
- * that path, its first 32 bits modulo 12000, offset by 20000 — so every process agrees without a
- * shared file; it is never a privileged port and never in the ephemeral range an outbound connection
- * or a host service is drawn from. Two different runtime paths can hash to the same port: that
- * collision excludes them from installing concurrently and is reported as BUSY, never resolved by
- * inspecting another process or touching its files.
+ * kernel with its process. One fixed unprivileged port serves every install by this user — never a
+ * privileged port and never in the ephemeral range an outbound connection is drawn from — so the
+ * lease has no key to derive: no path, hash or case fold, and no way for an alias of one state
+ * directory to reach a second lease. The same fixed port therefore also excludes installs for
+ * unrelated state directories, which is a deliberate conservative single-user constraint, not a
+ * distributed lock. A foreign listener on the port is reported as BUSY; its owner is never
+ * inspected, signalled or cleaned up.
  */
 const LEASE_HOST = "127.0.0.1";
-const LEASE_PORT_MIN = 20_000;
-const LEASE_PORT_SPAN = 12_000;
 
-/** The loopback port one runtime parent's lease binds; exported so tests bind the same derivation. */
-export function nodeRuntimeLeasePort(stateDir: string): number {
-  const digest = createHash("sha256").update(canonicalRuntimeParent(stateDir)).digest();
-  return LEASE_PORT_MIN + (digest.readUInt32BE(0) % LEASE_PORT_SPAN);
-}
-
-/** `<state>/runtime` as the OS spells it, resolving whichever leading directories already exist. */
-function resolvedRuntimeParent(stateDir: string): string {
-  const absolute = resolve(stateDir);
-  let probe = absolute;
-  const missing = [NODE_RUNTIME_DIR];
-  for (;;) {
-    try {
-      return join(realpathSync(probe), ...missing);
-    } catch {
-      const parent = dirname(probe);
-      if (parent === probe) return join(probe, ...missing);
-      missing.unshift(basename(probe));
-      probe = parent;
-    }
-  }
-}
-
-/**
- * The lease key for one runtime parent. macOS volumes compare names case-insensitively and
- * normalization-insensitively, so the whole key folds there: `/parent/State` and `/parent/state`
- * derive one lease whether both directories are still missing or one has just been created, which is
- * what stops a first install and its alias from writing one tree at once. A case-sensitive
- * filesystem keeps exact case. The fold can only over-exclude two genuinely distinct directories,
- * which fails closed as BUSY, and never lets an alias through. Exported as the derivation seam
- * because only macOS can exhibit the two-caller case.
- */
-export function canonicalRuntimeParent(
-  stateDir: string,
-  foldCase: boolean = process.platform === "darwin",
-): string {
-  const parent = resolvedRuntimeParent(stateDir);
-  return foldCase ? parent.normalize("NFD").toLowerCase() : parent;
-}
+/** The unprivileged loopback port every Node install by this user leases. */
+export const NODE_RUNTIME_LEASE_PORT = 24_357;
 
 /**
  * Binds the lease before the install touches anything. A held port is another installer — in this
- * process or another — and is never a stale entry to clear; a failed listen is a named refusal.
- * The listener only reserves the port: accepted sockets are data nobody asked for, and `close` waits
- * for open sockets, so every connection is destroyed on arrival rather than served or held open.
+ * process or another, for any state directory — and is never a stale entry to clear; a failed listen
+ * is a named refusal. The listener only reserves the port: accepted sockets are data nobody asked
+ * for, and `close` waits for open sockets, so every connection is destroyed on arrival.
  */
-async function acquireLease(stateDir: string): Promise<Server | NodeRuntimeRefusal> {
-  const port = nodeRuntimeLeasePort(stateDir);
+async function acquireLease(): Promise<Server | NodeRuntimeRefusal> {
   const server = createServer((socket) => socket.destroy());
   const refused = await new Promise<NodeRuntimeRefusal | undefined>((settle) => {
     server.once("error", (error) => {
@@ -607,13 +567,16 @@ async function acquireLease(stateDir: string): Promise<Server | NodeRuntimeRefus
         codeOf(error) === "EADDRINUSE"
           ? refuse(
               "NODE_RUNTIME_BUSY",
-              `${LEASE_HOST}:${port} is already bound: an install for ${stateDir} is in flight, or a foreign process holds this derived port; its owner is never inspected or cleaned up`,
+              `${LEASE_HOST}:${NODE_RUNTIME_LEASE_PORT} is already bound: another Node install by this user is in flight, or a foreign process holds the lease port; its owner is never inspected or cleaned up`,
             )
-          : refuse("NODE_RUNTIME_FAILED", `binding the install lease ${LEASE_HOST}:${port} failed: ${causeOf(error)}`),
+          : refuse(
+              "NODE_RUNTIME_FAILED",
+              `binding the install lease ${LEASE_HOST}:${NODE_RUNTIME_LEASE_PORT} failed: ${causeOf(error)}`,
+            ),
       );
     });
     // A failed listen destroys its own handle, so only a bound port returns a live server.
-    server.listen({ port, host: LEASE_HOST, exclusive: true }, () => settle(undefined));
+    server.listen({ port: NODE_RUNTIME_LEASE_PORT, host: LEASE_HOST, exclusive: true }, () => settle(undefined));
   });
   return refused ?? server;
 }
@@ -1131,10 +1094,10 @@ export async function installNodeRuntime(options: NodeRuntimeOptions): Promise<N
   }
   if (isAborted(options.signal)) return refuse("NODE_RUNTIME_CANCELLED", "the install was cancelled before it started");
 
-  // The lease is bound before anything below creates, renames or removes an entry under the state
+  // The lease is bound before anything below creates, renames or removes an entry under any state
   // directory; the finally is the only release path, so even a throw from settlement, an anchor check
   // or report construction leaves the port free for the next install.
-  const lease = await acquireLease(options.stateDir);
+  const lease = await acquireLease();
   if ("ok" in lease) return lease;
   try {
     return await installUnderLease(options, target);
