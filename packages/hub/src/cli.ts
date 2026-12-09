@@ -7,6 +7,7 @@ import { fileURLToPath } from "node:url";
 // `./x.ts`. The package tsconfig allows it (it is already `noEmit`).
 import { dshAssertCommand, dshHomeCommand } from "./dsh/cli.ts";
 import { probeEnvironment, type ProbeReport } from "./env-probe.ts";
+import { runtimeInstallCommand } from "./runtime/install-cli.ts";
 import { serveMain, type ServeOptions } from "./serve.ts";
 import { resolveStateDir } from "./state-dir.ts";
 import { readToken } from "./token.ts";
@@ -21,6 +22,7 @@ const USAGE = [
   "       hub env probe [--json]",
   "       hub dsh assert --executable <path> --dsh-home <path> [--node <path>] [--profile <id>] [--json]",
   "       hub dsh home [--state-dir <dir>] [--json]",
+  "       hub runtime install [--json]",
   "       hub --help",
 ].join("\n");
 
@@ -251,6 +253,7 @@ export async function cli(
   // so neither the shared parser nor `COMMAND_FLAGS` sees them.
   if (argv[0] === "dsh" && argv[1] === "assert") return dshAssertCommand(argv.slice(2), out);
   if (argv[0] === "dsh" && argv[1] === "home") return dshHomeCommand(argv.slice(2), out);
+  if (argv[0] === "runtime" && argv[1] === "install") return runtimeInstallCommand(argv.slice(2), out);
 
   const parsed = parse(argv);
   if (parsed === undefined) return usage(out);
