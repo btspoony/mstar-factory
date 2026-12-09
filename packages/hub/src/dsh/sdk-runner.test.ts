@@ -152,6 +152,7 @@ async function open(
   return openSdkSession(
     {
       home,
+      node: process.execPath,
       executable,
       patch: join(home.identity.path, "sdk.yml"),
       ...(context === undefined ? {} : { context }),
@@ -367,7 +368,7 @@ setInterval(() => undefined, 1_000);
     const executable = writeFake("launch", `record("ran", true);`);
 
     const outside = await openSdkSession(
-      { home, executable: process.execPath, patch: join(home.identity.path, "sdk.yml") },
+      { home, executable: process.execPath, node: process.execPath, patch: join(home.identity.path, "sdk.yml") },
       { initializeTimeoutMs: 1_000, promptTimeoutMs: 1_000, processLifetimeMs: 60_000 },
     );
     expect(outside).toEqual({ ok: false, code: "HOME_CHANGED", reclaim: { pgid: null, treeState: null } });
@@ -1328,6 +1329,7 @@ on("session/prompt", (frame) => {
       const pending = openSdkSession(
         {
           home,
+          node: process.execPath,
           executable,
           patch: join(home.identity.path, "sdk.yml"),
           context: factoryContext(),
@@ -1365,6 +1367,7 @@ on("session/prompt", (frame) => {
       const pending = openSdkSession(
         {
           home,
+          node: process.execPath,
           executable,
           patch: join(home.identity.path, "sdk.yml"),
           context: factoryContext(),
@@ -1630,7 +1633,14 @@ on("initialize", (frame) => {
 
   it("refuses a session whose receipt never arrives and kills the tree", async () => {
     const opened = await openSdkSession(
-      { home, executable: writeFake("carrier-absent"), patch: join(home.identity.path, "sdk.yml"), context: factoryContext(), carrier: launch() },
+      {
+        home,
+        node: process.execPath,
+        executable: writeFake("carrier-absent"),
+        patch: join(home.identity.path, "sdk.yml"),
+        context: factoryContext(),
+        carrier: launch(),
+      },
       { initializeTimeoutMs: 2_000, promptTimeoutMs: 2_000, processLifetimeMs: 10_000, admissionTimeoutMs: 2_000 },
     );
 
@@ -1758,6 +1768,7 @@ on("initialize", (frame) => {
     const opened = await openSdkSession(
       {
         home,
+        node: process.execPath,
         executable: writeFake(
           "carrier-init-error",
           `on("initialize", (frame) => send({ jsonrpc: "2.0", id: frame.id, error: { code: -1 } }));`,
@@ -1779,6 +1790,7 @@ on("initialize", (frame) => {
     const opened = await openSdkSession(
       {
         home,
+        node: process.execPath,
         executable: writeFake("carrier-init-timeout", `on("initialize", () => {});`),
         patch: join(home.identity.path, "sdk.yml"),
         context: factoryContext(),

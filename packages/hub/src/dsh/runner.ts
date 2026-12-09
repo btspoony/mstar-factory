@@ -20,8 +20,8 @@ import { containedDestinations } from "./snapshot.ts";
 export interface RunnerTarget {
   readonly home: ManagedHome;
   readonly executable: string;
-  /** Defaults to `process.execPath`. */
-  readonly node?: string;
+  /** The owned Node interpreter the dsh entrypoint runs under. */
+  readonly node: string;
 }
 
 export interface RunRequest {
@@ -124,7 +124,7 @@ function invalidLimit(request: RunRequest): string | undefined {
 }
 
 export function createRunner(target: RunnerTarget): DshRunner {
-  const node = target.node ?? process.execPath;
+  const node = target.node;
   return {
     run: async (request, cancel) => {
       const { home } = target;

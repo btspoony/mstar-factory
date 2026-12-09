@@ -405,7 +405,7 @@ describe(`pinned C6/C7 over dsh ${PINNED.version}`, () => {
     try {
       // Wait for the real server proof before withholding: the server writes it, the client's list
       // answer never arrives, and the child's own stdin reader records whatever it receives.
-      const runner = createRunner({ home, executable });
+      const runner = createRunner({ home, executable, node: process.execPath });
       const outcome = await runner.run({
         args: ["--profile", "headless", "--patch", fx.overlay, "--json", "-"],
         stdin: "TASK-INPUT",
@@ -447,7 +447,7 @@ describe(`pinned C6/C7 over dsh ${PINNED.version}`, () => {
     const fx = fixture({ attemptId: "cell:admitted", port: provider.port, profile: "headless" });
     const { home, executable } = pinnedHome(fx);
     try {
-      const runner = createRunner({ home, executable });
+      const runner = createRunner({ home, executable, node: process.execPath });
       const outcome = await runner.run({
         args: ["--profile", "headless", "--patch", fx.overlay, "--json", "-"],
         stdin: "TASK-INPUT",
@@ -503,6 +503,7 @@ describe(`pinned C6/C7 over dsh ${PINNED.version}`, () => {
         openSdkSession(
           {
             home,
+            node: process.execPath,
             executable,
             patch: fx.overlay,
             context,
@@ -632,6 +633,7 @@ ${overlayText}`,
       opened = await openSdkSession(
         {
           home,
+          node: process.execPath,
           executable,
           patch: fx.overlay,
           context,
@@ -703,6 +705,7 @@ ${overlayText}`,
       opened = await openSdkSession(
         {
           home,
+          node: process.execPath,
           executable,
           patch: fx.overlay,
           context,
@@ -760,6 +763,7 @@ ${overlayText}`,
         openSdkSession(
           {
             home,
+            node: process.execPath,
             executable,
             patch: fx.overlay,
             context,

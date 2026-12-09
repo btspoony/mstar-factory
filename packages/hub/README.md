@@ -22,14 +22,14 @@ detached spawn) leaves the group and is not reaped (see [Isolation](#isolation))
 ### Usage
 
 ```sh
-hub dsh assert --executable <path> --dsh-home <path> [--node <path>] [--profile <id>] [--json]
+hub dsh assert --executable <path> --dsh-home <path> --node <path> [--profile <id>] [--json]
 ```
 
 | Flag | Required | Meaning |
 |------|----------|---------|
 | `--executable <path>` | yes | Absolute path to `<prefix>/node_modules/@deepseek-ai/dsh/lib/bin.js`. A relative path is a usage error. |
 | `--dsh-home <path>` | yes | Absolute path to an isolated, already created `DSH_HOME`. A relative path is a usage error. |
-| `--node <path>` | no | Absolute path to the Node interpreter. Defaults to the interpreter running the command. |
+| `--node <path>` | yes | Absolute path to the owned Node interpreter; the ambient process is never used. |
 | `--profile <id>` | no | One of `headless`, `sdk`, `console`. Omitted runs all three. |
 | `--json` | no | Print the `GuardReport` as one JSON object instead of the human table. |
 

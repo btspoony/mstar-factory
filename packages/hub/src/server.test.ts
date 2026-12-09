@@ -1801,7 +1801,7 @@ describe("hub sign-in routes", () => {
     const executable = join(path, "runtime", "bin.js");
     writeFileSync(executable, "");
     const stats = statSync(path);
-    return { executable, dshHome: { path, dev: stats.dev, ino: stats.ino } };
+    return { executable, node: process.execPath, dshHome: { path, dev: stats.dev, ino: stats.ino } };
   }
 
   interface SigninChild {
@@ -2628,7 +2628,7 @@ ${body}
     writeFileSync(executable, FAKE_SDK(body));
     return (signal, onLaunched) =>
       openSdkSession(
-        { home, executable, patch: join(home.identity.path, "sdk.yml") },
+        { home, executable, node: process.execPath, patch: join(home.identity.path, "sdk.yml") },
         { initializeTimeoutMs: 5_000, promptTimeoutMs: 5_000, processLifetimeMs: 60_000, signal, onLaunched },
       );
   }

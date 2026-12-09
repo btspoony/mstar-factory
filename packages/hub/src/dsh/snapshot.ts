@@ -468,6 +468,7 @@ function removeOwnedArtifacts(homePath: string, owner: string, close?: (fd: numb
  */
 export async function materializeConsoleProfile(
   home: HomeHandle,
+  node: string,
   signal?: AbortSignal,
   seams: MaterializeSeams = {},
 ): Promise<void> {
@@ -483,7 +484,7 @@ export async function materializeConsoleProfile(
   ];
   let child: TreeChild;
   try {
-    child = launchTree(process.execPath, args, {
+    child = launchTree(node, args, {
       cwd: home.identity.path,
       env: {
         DSH_HOME: home.identity.path,

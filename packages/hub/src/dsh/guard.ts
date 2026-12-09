@@ -71,7 +71,7 @@ export interface GuardOptions {
   /** Opens the approved directory; the seam a test uses to observe the handle lifetime. */
   readonly open?: (approved: HomeIdentity) => HomeHandle;
   /** Runs the console materialization; the seam a test uses to interleave a path change or a cancel. */
-  readonly materialize?: (home: HomeHandle, signal?: AbortSignal) => Promise<void>;
+  readonly materialize?: (home: HomeHandle, node: string, signal?: AbortSignal) => Promise<void>;
 }
 
 export interface RunTimeouts {
@@ -147,7 +147,7 @@ export function productionRun(
   timeouts: RunTimeouts = RUN_TIMEOUT_MS,
   signal?: AbortSignal,
 ): RunDsh {
-  const node = target.node ?? process.execPath;
+  const node = target.node;
   return async (stage, args) => {
     if (isAborted(signal)) throw new DshRunError("CANCELLED", `CANCELLED: the ${stage} stage was cancelled before it started`);
     let child: TreeChild;
@@ -305,7 +305,7 @@ async function assertApproved(
     let descendants: "alive" | "unverified" | undefined;
     if (id === "console") {
       try {
-        await (options.materialize ?? materializeConsoleProfile)(home, options.signal);
+        await (options.materialize ?? materializeConsoleProfile)(home, canonical.node, options.signal);
         // A seam can interleave a path change after the child bound the directory; the run refuses
         // a name that no longer resolves to the approved inode instead of accepting the copy, and the
         // refusal carries the retention veto so no enclosing owner deletes the rejected name.
@@ -458,7 +458,7 @@ export function checkTarget(
   home: AccountHome = accountHome,
   profiles: readonly ProfileId[] = PROFILE_IDS,
 ): TargetCheck {
-  const node = target.node ?? process.execPath;
+  const node = target.node;
   const refuse = (problem: string): TargetCheck => ({
     ok: false,
     violation: { kind: "launch", stage: "version", code: "TARGET_INVALID", message: `TARGET_INVALID: ${problem}` },
@@ -518,7 +518,7 @@ export function checkTarget(
   }
   return {
     ok: true,
-    target: { executable, dshHome, ...(target.node === undefined ? {} : { node: target.node }) },
+    target: { executable, node, dshHome },
     approvedHome: { path: dshHome, dev: homeStats.dev, ino: homeStats.ino },
   };
 }

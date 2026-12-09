@@ -62,7 +62,7 @@ function target(overrides: Partial<DshTarget> = {}, home = directory("dsh-guard-
   const executable = join(home, "lib", "bin.js");
   mkdirSync(join(home, "lib"), { recursive: true });
   writeFileSync(executable, "");
-  return { executable, dshHome: home, ...overrides };
+  return { executable, node: process.execPath, dshHome: home, ...overrides };
 }
 
 function committedTree(profile: ProfileId): NormalizedTree {
@@ -516,7 +516,7 @@ describe("assertDsh", () => {
       // The child binds the approved directory, copies and exits; the name is replaced after that
       // bind and before the guard's post-check. Everything the child wrote stayed on the held inode.
       materialize: async (handle) => {
-        await snapshot.materializeConsoleProfile(handle);
+        await snapshot.materializeConsoleProfile(handle, process.execPath);
         copied = existsSync(join(home, "profiles", "factory-console", "package.json"));
         rmSync(home, { recursive: true, force: true });
         mkdirSync(home);
@@ -1010,7 +1010,7 @@ describe("negative-control matrix", () => {
     const executable = join(home, "lib", "bin.js");
     const calls: Call[] = [];
 
-    const report = await assertDsh({ executable, dshHome: home }, { profiles: ["headless"], run: fakeRun(calls) });
+    const report = await assertDsh({ executable, node: process.execPath, dshHome: home }, { profiles: ["headless"], run: fakeRun(calls) });
 
     expect(report.violations).toEqual([
       { kind: "launch", stage: "version", code: "TARGET_INVALID", message: `TARGET_INVALID: executable ${executable} does not exist` },

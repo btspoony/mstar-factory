@@ -975,7 +975,7 @@ describe("startup", () => {
     try {
       const nonce = randomUUID();
       writeFakeRuntime(home.identity.path, { dumpExit: 0, nonce, hang: true });
-      const runner = createRunner({ home, executable: runtimeExecutable(home) });
+      const runner = createRunner({ home, executable: runtimeExecutable(home), node: process.execPath });
 
       // The fake publishes both pids only after its same-group child exists, so the timeout starts
       // against a live leader+child pair and a leader-only kill is detected by the child probe.
@@ -1026,7 +1026,7 @@ describe("startup", () => {
     try {
       const nonce = randomUUID();
       writeFakeRuntime(home.identity.path, { dumpExit: 0, nonce, hang: true });
-      const runner = createRunner({ home, executable: runtimeExecutable(home) });
+      const runner = createRunner({ home, executable: runtimeExecutable(home), node: process.execPath });
       // A directory at the pid path makes the fake's publication fail permanently; the fake keeps
       // both processes alive, so only the helper's abort-and-join can settle the run.
       const brokenPids = join(home.identity.path, "fake-pids-broken");

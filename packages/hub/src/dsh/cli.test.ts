@@ -40,7 +40,9 @@ async function run(argv: readonly string[], report: GuardReport = passing()): Pr
   return { code, text: chunks.join(""), calls };
 }
 
-const REQUIRED = ["--executable", EXECUTABLE, "--dsh-home", DSH_HOME];
+const NODE = "/opt/node/bin/node";
+const BASE = ["--executable", EXECUTABLE, "--dsh-home", DSH_HOME];
+const REQUIRED = [...BASE, "--node", NODE];
 
 describe("dshAssertCommand pass", () => {
   it("prints the report as one JSON object and exits 0", async () => {
@@ -50,7 +52,7 @@ describe("dshAssertCommand pass", () => {
 
     expect(code).toBe(0);
     expect(JSON.parse(text)).toEqual(report);
-    expect(calls).toEqual([{ target: { executable: EXECUTABLE, dshHome: DSH_HOME }, options: {} }]);
+    expect(calls).toEqual([{ target: { executable: EXECUTABLE, node: NODE, dshHome: DSH_HOME }, options: {} }]);
   });
 
   it("prints one aligned line per profile without --json", async () => {
@@ -64,7 +66,7 @@ describe("dshAssertCommand pass", () => {
   });
 
   it("forwards --node and a single --profile to the guard", async () => {
-    const { code, calls } = await run([...REQUIRED, "--node", "/opt/node", "--profile", "sdk"]);
+    const { code, calls } = await run([...BASE, "--node", "/opt/node", "--profile", "sdk"]);
 
     expect(code).toBe(0);
     expect(calls).toEqual([
@@ -173,22 +175,23 @@ describe("dshAssertCommand usage", () => {
     ["missing --dsh-home", ["--executable", EXECUTABLE]],
     ["relative --executable", ["--executable", "lib/bin.js", "--dsh-home", DSH_HOME]],
     ["relative --dsh-home", ["--executable", EXECUTABLE, "--dsh-home", "dsh-home"]],
-    ["relative --node", [...REQUIRED, "--node", "node"]],
+    ["missing --node", BASE],
+    ["relative --node", [...BASE, "--node", "node"]],
     ["empty --executable", ["--executable", "", "--dsh-home", DSH_HOME]],
     ["empty --dsh-home", ["--executable", EXECUTABLE, "--dsh-home", ""]],
-    ["empty --node", [...REQUIRED, "--node", ""]],
+    ["empty --node", [...BASE, "--node", ""]],
     ["empty --profile", [...REQUIRED, "--profile", ""]],
     ["unknown profile", [...REQUIRED, "--profile", "consolex"]],
     ["foreign flag", [...REQUIRED, "--token", "x"]],
     ["positional argument", [...REQUIRED, "extra"]],
     ["duplicate --executable", [...REQUIRED, "--executable", EXECUTABLE]],
     ["duplicate --dsh-home", [...REQUIRED, "--dsh-home", DSH_HOME]],
-    ["duplicate --node", [...REQUIRED, "--node", "/opt/node", "--node", "/opt/node"]],
+    ["duplicate --node", [...REQUIRED, "--node", "/opt/node"]],
     ["duplicate --profile", [...REQUIRED, "--profile", "sdk", "--profile", "sdk"]],
     ["duplicate --json", [...REQUIRED, "--json", "--json"]],
     ["empty then valid --profile", [...REQUIRED, "--profile", "", "--profile", "sdk"]],
     ["valid then empty --profile", [...REQUIRED, "--profile", "sdk", "--profile", ""]],
-    ["empty then valid --node", [...REQUIRED, "--node", "", "--node", "/opt/node"]],
+    ["empty then valid --node", [...BASE, "--node", "", "--node", "/opt/node"]],
     ["valid then empty --dsh-home", ["--executable", EXECUTABLE, "--dsh-home", DSH_HOME, "--dsh-home", ""]],
   ];
 
@@ -222,7 +225,7 @@ describe("dshAssertCommand usage", () => {
     const { code, text, calls } = await run(["--help"]);
 
     expect(code).toBe(0);
-    expect(text).toContain("usage: hub dsh assert --executable <path> --dsh-home <path>");
+    expect(text).toContain("usage: hub dsh assert --executable <path> --dsh-home <path> --node <path>");
     expect(calls).toEqual([]);
   });
 });

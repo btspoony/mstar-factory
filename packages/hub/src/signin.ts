@@ -101,6 +101,8 @@ export interface SigninAttempt {
 /** The managed runtime `serveMain` hands over: the executable and the home it is confined to. */
 export interface SigninRuntime {
   readonly executable: string;
+  /** The owned Node interpreter both the guard and the dsh child run under. */
+  readonly node: string;
   readonly dshHome: HomeIdentity;
 }
 
@@ -257,6 +259,7 @@ export function collectSignin(child: TreeChild, observe: (text: string) => void)
 export function createSigninService(deps: SigninDeps): SigninService {
   const {
     executable,
+    node,
     dshHome,
     assert = assertDsh,
     launch = launchTree,
@@ -533,7 +536,7 @@ export function createSigninService(deps: SigninDeps): SigninService {
       let report: GuardReport;
       try {
         report = await assert(
-          { executable, node: process.execPath, dshHome: dshHome.path } satisfies DshTarget,
+          { executable, node, dshHome: dshHome.path } satisfies DshTarget,
           { profiles: ["console"], signal: a.signal.signal },
         );
       } catch {
@@ -557,7 +560,7 @@ export function createSigninService(deps: SigninDeps): SigninService {
 
       let child: TreeChild;
       try {
-        child = launch(process.execPath, [executable, "--profile", "factory-console"], {
+        child = launch(node, [executable, "--profile", "factory-console"], {
           env: guardedEnv(dshHome.path),
           stdin: true,
           deadlineMs: SIGNIN_DEADLINE_MS,

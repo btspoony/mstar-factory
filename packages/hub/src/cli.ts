@@ -20,7 +20,7 @@ const USAGE = [
   "       hub status [--port <n>]",
   "       hub serve",
   "       hub env probe [--json]",
-  "       hub dsh assert --executable <path> --dsh-home <path> [--node <path>] [--profile <id>] [--json]",
+  "       hub dsh assert --executable <path> --dsh-home <path> --node <path> [--profile <id>] [--json]",
   "       hub dsh home [--state-dir <dir>] [--json]",
   "       hub runtime install [--json]",
   "       hub --help",

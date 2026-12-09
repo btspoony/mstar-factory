@@ -105,8 +105,8 @@ export interface SdkRunnerTarget {
   readonly executable: string;
   /** The foreman `sdk` overlay path; never `null`. */
   readonly patch: string;
-  /** Defaults to `process.execPath`. */
-  readonly node?: string;
+  /** The owned Node interpreter the dsh entrypoint runs under. */
+  readonly node: string;
   /** The trusted factory tenancy the child receives; absent only for a non-factory launch. */
   readonly context?: FactoryRuntimeContext;
   /** The attempt whose exact receipt must be accepted before the session is promptable. */
@@ -579,7 +579,7 @@ export async function openSdkSession(target: SdkRunnerTarget, options: SdkOpenOp
 
   let child: TreeChild;
   try {
-    child = launchTree(target.node ?? process.execPath, [target.executable, "--profile", "sdk", "--patch", target.patch], {
+    child = launchTree(target.node, [target.executable, "--profile", "sdk", "--patch", target.patch], {
       env: guardedEnv(home.identity.path, target.context, target.carrier),
       deadlineMs: options.processLifetimeMs,
       stdin: true,

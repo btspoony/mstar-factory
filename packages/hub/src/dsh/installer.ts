@@ -33,6 +33,8 @@ export type InstallCode =
 
 export interface InstalledRuntime {
   readonly executable: string;
+  /** The owned interpreter every downstream launch of this runtime must use. */
+  readonly node: string;
   readonly version: string;
 }
 
@@ -88,6 +90,8 @@ export type InstallRun = (
 ) => Promise<InstallOutcome>;
 
 export interface InstallOptions {
+  /** The owned Node interpreter: npm CLI, npm child and version probe all run under it. */
+  readonly node: string;
   /** Tests only: an isolated local registry; production leaves it undefined. */
   readonly registry?: string;
   /** Default 10 minutes. */
@@ -144,7 +148,7 @@ export function runtimeExecutable(home: ManagedHome): string {
  * npm; tests inject an identity or mapping seam for synthetic platform paths.
  */
 export function npmCliPath(
-  node: string = process.execPath,
+  node: string,
   platform: NodeJS.Platform = process.platform,
   canonicalize: (path: string) => string = realpathSync,
 ): string {
@@ -198,19 +202,24 @@ export function npmInstallArgs(npmCli: string, staging: string, registry?: strin
   return args;
 }
 
-/** Restrict inherited secrets; on win32 preserve system DLL and per-user npmrc/cache paths. */
+/** Restrict inherited secrets; the npm child's PATH is the owned Node bin plus system defaults. */
 export function npmInstallEnv(
   staging: string,
   cacheDir: string,
   env: NodeJS.ProcessEnv,
+  node: string,
   platform: NodeJS.Platform = process.platform,
 ): NodeJS.ProcessEnv {
   const child: NodeJS.ProcessEnv = {
     HOME: staging,
     npm_config_cache: cacheDir,
     npm_config_update_notifier: "false",
+    // Never the inherited user PATH: only the owned interpreter's bin and system defaults resolve.
+    PATH:
+      platform === "win32"
+        ? `${win32.dirname(node)};${win32.join(env["SystemRoot"] ?? "C:\\Windows", "System32")}`
+        : `${dirname(node)}:/usr/bin:/bin`,
   };
-  if (env.PATH !== undefined) child.PATH = env.PATH;
   if (env.TMPDIR !== undefined) child.TMPDIR = env.TMPDIR;
   if (platform === "win32") {
     for (const key of ["SystemRoot", "APPDATA", "LOCALAPPDATA", "USERPROFILE", "ComSpec", "PATHEXT"]) {
@@ -225,26 +234,29 @@ export function stagingEntries(staging: string): string[] {
   return readdirSync(staging);
 }
 
-const defaultInstallRun: InstallRun = async (argv, env, deadlineMs, signal) => {
-  const child = launchTree(process.execPath, argv, { env, deadlineMs, ...(signal === undefined ? {} : { signal }) });
-  const collected = await collectTree(child, {
-    stdoutBytes: OUTPUT_LIMIT_BYTES,
-    stderrBytes: STDERR_LIMIT_BYTES,
-    stderrMode: "tail",
-    stdoutMode: "count",
-  });
-  if (child.spawnError !== undefined) throw child.spawnError;
-  return {
-    exit: collected.exit,
-    stderr: collected.stderr,
-    descendants: collected.descendantsBeforeReclaim,
-    descendantsAfterReclaim: collected.descendants,
-    timedOut: child.deadline.expired,
-    forced: collected.forced,
-    stdoutOversized: collected.stdoutOversized,
-    aborted: collected.aborted,
+/** The production npm child runs under the owned interpreter, never the ambient process. */
+function installRun(node: string): InstallRun {
+  return async (argv, env, deadlineMs, signal) => {
+    const child = launchTree(node, argv, { env, deadlineMs, ...(signal === undefined ? {} : { signal }) });
+    const collected = await collectTree(child, {
+      stdoutBytes: OUTPUT_LIMIT_BYTES,
+      stderrBytes: STDERR_LIMIT_BYTES,
+      stderrMode: "tail",
+      stdoutMode: "count",
+    });
+    if (child.spawnError !== undefined) throw child.spawnError;
+    return {
+      exit: collected.exit,
+      stderr: collected.stderr,
+      descendants: collected.descendantsBeforeReclaim,
+      descendantsAfterReclaim: collected.descendants,
+      timedOut: child.deadline.expired,
+      forced: collected.forced,
+      stdoutOversized: collected.stdoutOversized,
+      aborted: collected.aborted,
+    };
   };
-};
+}
 
 function refuse(code: InstallCode, detail: string): InstallRefusal {
   return { ok: false, code, message: `${code}: ${detail}` };
@@ -457,7 +469,7 @@ function releaseLock(
  */
 export async function stageRuntime(
   home: ManagedHome,
-  options: InstallOptions = {},
+  options: InstallOptions,
 ): Promise<{ readonly ok: true; readonly staging: string } | InstallRefusal> {
   // No staging directory is created and no npm process starts for an already-cancelled caller.
   if (isAborted(options.signal)) return refuse("DSH_INSTALL_CANCELLED", "the npm install was cancelled before it started");
@@ -545,18 +557,18 @@ export async function stageRuntime(
     const createdDir = lstatSync(staging);
     stagingIdentity = { dev: createdDir.dev, ino: createdDir.ino };
 
-    const npmCli = npmCliPath();
+    const npmCli = npmCliPath(options.node);
     // The injected seam replaces npm entirely, so only the production child needs the file.
     if (options.run === undefined && !existsSync(npmCli)) return failed("DSH_INSTALL_NPM_MISSING", npmCli);
     writeFileSync(join(staging, "package.json"), RUNTIME_PACKAGE_JSON);
 
     const deadlineMs = options.installDeadlineMs ?? INSTALL_DEADLINE_MS;
-    const run = options.run ?? defaultInstallRun;
+    const run = options.run ?? installRun(options.node);
     let outcome: InstallOutcome;
     try {
       outcome = await run(
         npmInstallArgs(npmCli, staging, options.registry),
-        npmInstallEnv(staging, join(home.identity.path, NPM_CACHE_DIR), process.env),
+        npmInstallEnv(staging, join(home.identity.path, NPM_CACHE_DIR), process.env, options.node),
         deadlineMs,
         options.signal,
       );
@@ -616,7 +628,7 @@ export async function stageRuntime(
     // The probe executes the candidate's own code and shares the staging root as HOME, so the notice
     // copies are written only after it settles and the entrypoint is revalidated.
     const probe = options.probe ?? probeVersion;
-    const probed = await probe(home, staging, executable, collectTree, options.installDeadlineMs, options.signal);
+    const probed = await probe(home, staging, executable, options.node, collectTree, options.installDeadlineMs, options.signal);
     const swappedAfterProbe = verify();
     if (swappedAfterProbe !== undefined) return swappedAfterProbe;
     const replacedAfterProbe = stagingRefusal();
@@ -706,6 +718,7 @@ export async function probeVersion(
   home: ManagedHome,
   probeHome: string,
   executable: string,
+  node: string,
   collect: (child: TreeChild, limits: CollectLimits) => Promise<Collected> = collectTree,
   deadlineMs: number = VERSION_PROBE_TIMEOUT_MS,
   signal?: AbortSignal,
@@ -715,7 +728,7 @@ export async function probeVersion(
   if (isAborted(signal)) return refuse("DSH_INSTALL_CANCELLED", "the probe was cancelled before it started");
   let child: TreeChild;
   try {
-    child = launchTree(process.execPath, [executable, "--version"], {
+    child = launchTree(node, [executable, "--version"], {
       env: guardedEnv(probeHome),
       deadlineMs,
       ...(signal === undefined ? {} : { signal }),
@@ -775,7 +788,7 @@ export async function probeVersion(
  */
 export async function ensureInstalled(
   home: ManagedHome,
-  options: InstallOptions & InstallSeams = {},
+  options: InstallOptions & InstallSeams,
 ): Promise<InstallResult> {
   // Cancellation is refused before the first mutation, residue scan or lease: nothing to undo.
   if (isAborted(options.signal)) return refuse("DSH_INSTALL_CANCELLED", "the install was cancelled before it started");
@@ -890,7 +903,7 @@ export async function ensureInstalled(
         const ready = entrypointCheck(runtimeDir, executable);
         if (!ready.ok) return finish(ready);
         const identity = ready.identity;
-        const probed = await probe(home, runtimeDir, executable, collectTree, options.installDeadlineMs, options.signal);
+        const probed = await probe(home, runtimeDir, executable, options.node, collectTree, options.installDeadlineMs, options.signal);
         // After any completed probe, a replaced home must not continue into staging or report satisfied.
         const changedDuringProbe = verify();
         if (changedDuringProbe !== undefined) return finish(changedDuringProbe);
@@ -922,7 +935,7 @@ export async function ensureInstalled(
           return finish({
             ok: true,
             status: "satisfied",
-            runtime: { executable, version: probed.version },
+            runtime: { executable, node: options.node, version: probed.version },
             ...(leftoverResidue.length === 0 ? {} : { cleanup: leftoverResidue }),
           });
         }
@@ -1014,7 +1027,7 @@ export async function ensureInstalled(
       return finish({
         ok: true,
         status: "installed",
-        runtime: { executable, version: DSH_PIN.version },
+        runtime: { executable, node: options.node, version: DSH_PIN.version },
         ...(cleanupAfterPublish.length === 0 ? {} : { cleanup: cleanupAfterPublish }),
       });
     } catch (error) {
