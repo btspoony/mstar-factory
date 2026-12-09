@@ -48,8 +48,9 @@ things. The Node/dsh/`hc` name and content scan is local evidence in
 `docs/research/native-shell-host.md`, not a CI step; that document also records the measured
 host, tray, residency and quit evidence.
 
-The readiness hull is the current console. The remaining runtime services, updater, pet,
-sign-in and the in-app installation/onboarding entry for the owned Node are both owned by
-I-000301; this host does not claim or bridge them. The
-CLI Hub already installs and launches its own Node runtime, and no application code resolves
-Node or dsh from PATH.
+The readiness hull is the current console. Every runtime slice still owed is owned by the issue
+the console lists beside it: I-000301 owns sign-in and the in-app installation/onboarding entry for
+the owned Node, while updater (I-000295), pet (I-000296), in-process-bus (I-000297),
+terminal-adapter (I-000298), panic-isolation (I-000299) and mindcore (I-000300) keep their own.
+This host does not claim or bridge them. The CLI Hub already installs and launches its own Node
+runtime, and no application code resolves Node or dsh from PATH.
