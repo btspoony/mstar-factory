@@ -1368,9 +1368,10 @@ describe("owned Node runtime", () => {
             .filter((name) => name !== "")
         : [];
       expect(audited.length).toBeGreaterThan(0);
-      // Only the launcher's own interpreter may be audited: no `env`, no extraction or settlement
-      // tool, no owned Node, and no bootstrap installer.
-      expect(audited.filter((name) => !/^(?:sh|dash|bash|ash|busybox)$/.test(name))).toEqual([]);
+      // Only the launcher's own interpreter may be audited. Linux reports the `comm` of a script's
+      // process as the interpreter's name or as the script's basename (`hub`), so both are allowed —
+      // but never `env`, an extraction or settlement tool, the owned Node or the bootstrap installer.
+      expect(audited.filter((name) => !/^(?:sh|dash|bash|ash|busybox|hub)$/.test(name))).toEqual([]);
     },
   );
 
