@@ -32,6 +32,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { createServer, type Server } from "node:http";
+import { connect } from "node:net";
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -116,6 +117,58 @@ let fixture: Loopback | undefined;
 let guardLog: string;
 /** Shell children from the moment they spawn, so a readiness failure can never leak one. */
 const shellChildren = new Set<ChildProcess>();
+/** Every harness wait is bounded, so a stalled child or server can never hang teardown. */
+const CLOSE_BOUND_MS = 5_000;
+
+function delay(ms: number): Promise<void> {
+  return new Promise<void>((settle) => {
+    setTimeout(settle, ms);
+  });
+}
+
+/** Whether the child reported `close` before the bound. */
+async function closedWithin(child: ChildProcess, boundMs: number): Promise<boolean> {
+  if (child.exitCode !== null || child.signalCode !== null) return true;
+  const closed = new Promise<boolean>((settle) => {
+    child.once("close", () => settle(true));
+  });
+  const expiry = new Promise<boolean>((settle) => {
+    setTimeout(() => settle(false), boundMs);
+  });
+  return Promise.race([closed, expiry]);
+}
+
+/** Kills and joins every registered shell child under a bound, reporting any that cannot settle. */
+async function reapShellChildren(): Promise<void> {
+  for (const child of [...shellChildren]) {
+    if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+    if (!(await closedWithin(child, CLOSE_BOUND_MS))) {
+      console.error(
+        `fixture: the shell child ${String(child.pid)} did not close within ${CLOSE_BOUND_MS} ms; it stays registered as residue`,
+      );
+      continue;
+    }
+    shellChildren.delete(child);
+  }
+}
+
+/**
+ * Closes a server under a bound: an open connection would otherwise keep `close()` pending and
+ * block teardown, so the bound destroys the remaining connections and reports the forced close.
+ */
+async function closeBounded(server: Server, label: string, boundMs = CLOSE_BOUND_MS): Promise<boolean> {
+  const closed = new Promise<boolean>((settle) => {
+    server.close(() => settle(true));
+  });
+  const expiry = new Promise<boolean>((settle) => {
+    setTimeout(() => settle(false), boundMs);
+  });
+  if (await Promise.race([closed, expiry])) return true;
+  server.closeAllConnections();
+  const settled = await Promise.race([closed, delay(1_000).then(() => false)]);
+  console.error(`fixture: ${label} did not close within ${boundMs} ms; its open connections were destroyed`);
+  return settled;
+}
 
 function installedArchive(): { readonly bytes: Buffer; readonly sha256: string } {
   if (archive === undefined) throw new Error("the local Node archive was not built");
@@ -215,15 +268,13 @@ if [ -z "$output" ] || [ -z "\${MSTAR_E2E_ARCHIVE:-}" ]; then
   exit 1
 fi
 cp "$MSTAR_E2E_ARCHIVE" "$output"
+# A rewrite of the archive this curl just wrote: the launcher must verify before it extracts.
 if [ -n "\${MSTAR_E2E_MUTATE:-}" ]; then
-  (
-    i=0
-    while [ "$i" -lt 5 ]; do
-      dd if="$MSTAR_E2E_MUTATE" of="$output" bs=1024 count=64 conv=notrunc 2>/dev/null
-      i=$((i + 1))
-      sleep 0.01
-    done
-  ) >/dev/null 2>&1 &
+  dd if="$MSTAR_E2E_MUTATE" of="$output" bs=1024 count=64 conv=notrunc 2>/dev/null
+fi
+# An entry the archive never listed: settlement must preserve and report it, never delete it.
+if [ -n "\${MSTAR_E2E_FOREIGN:-}" ]; then
+  printf 'fixture foreign entry\n' >"\${output%/*}/foreign-entry"
 fi
 `;
 }
@@ -443,7 +494,7 @@ async function startLoopback(): Promise<Loopback> {
     setTarball: (bytes) => {
       tarball = bytes;
     },
-    close: () => new Promise<void>((resolve) => server.close(() => resolve())),
+    close: () => closeBounded(server, "loopback").then(() => undefined),
   };
 }
 
@@ -646,7 +697,13 @@ async function stopShell(child: ChildProcess): Promise<StopReceipt> {
     });
     child.kill("SIGTERM");
     const forced = await Promise.race([closed.then(() => false), expiry]);
-    if (forced) child.kill("SIGKILL");
+    if (forced) {
+      child.kill("SIGKILL");
+      if (!(await closedWithin(child, 2_000))) {
+        console.error(`fixture: the shell entry ${String(child.pid)} did not close after SIGKILL; it stays registered as residue`);
+        return { code: null, signal: "SIGKILL", forced: true };
+      }
+    }
     const exit = await closed;
     return { ...exit, forced };
   } finally {
@@ -691,13 +748,16 @@ beforeAll(async () => {
 
 afterAll(async () => {
   try {
-    // A child the harness could not stop is killed here; globals are restored whatever happens.
-    for (const child of shellChildren) child.kill("SIGKILL");
-    await fixture?.close();
+    try {
+      await reapShellChildren();
+    } finally {
+      // Globals first: a cleanup that cannot settle below can no longer keep PATH or the root.
+      if (originalPath === undefined) delete process.env["PATH"];
+      else process.env["PATH"] = originalPath;
+      if (base !== undefined) rmSync(base, { recursive: true, force: true });
+    }
   } finally {
-    if (originalPath === undefined) delete process.env["PATH"];
-    else process.env["PATH"] = originalPath;
-    if (base !== undefined) rmSync(base, { recursive: true, force: true });
+    await fixture?.close();
   }
 });
 
@@ -819,6 +879,22 @@ describe("owned Node runtime", () => {
     expect(existsSync(tampered)).toBe(true);
     expect(installed.recovery).toContain(join(stateDir, "runtime", selected));
     expect(decoyRuns()).toEqual([]);
+
+    // The repaired generation is a legitimate selection: a repeat runs it directly, with no
+    // second download and no further repair.
+    const repairedLink = readlinkSync(nodeRuntimeRoot(stateDir));
+    expect(repairedLink).not.toBe(selected);
+    expect(repairedLink).toMatch(/^releases\/.*-g[0-9]+$/);
+    const curlAfterRepair = curlRequests().length;
+    const repeat = runShell(root, ["runtime", "install", "--json"], shellEnv(stateDir, {
+      MSTAR_E2E_ARCHIVE: archivePath,
+      TMPDIR: base,
+    }), 300_000);
+    expect(repeat.code).toBe(0);
+    expect((JSON.parse(repeat.stdout) as InstallOutput).status).toBe("satisfied");
+    expect(curlRequests()).toHaveLength(curlAfterRepair);
+    expect(readlinkSync(nodeRuntimeRoot(stateDir))).toBe(repairedLink);
+    expect(existsSync(tamperMarker)).toBe(false);
   });
 
   it("refuses a symlinked selected interpreter and repairs it from the verified archive", { timeout: 300_000 }, async () => {
@@ -852,7 +928,34 @@ describe("owned Node runtime", () => {
     expect(decoyRuns()).toEqual([]);
   });
 
-  it("refuses an archive that changes while it is verified, without running a candidate byte", () => {
+  it("refuses a selection whose state directories are not private", { timeout: 300_000 }, async () => {
+    const root = fixtureRoot("mode-root");
+    const stateDir = join(base, "mode-state");
+    await installOwnedNode(stateDir);
+    const releases = join(stateDir, "runtime", "releases");
+    const before = readdirSync(releases);
+    // A widened release parent is not the installer's boundary any more: the fast path must refuse
+    // it even though the release itself still looks healthy.
+    chmodSync(releases, 0o755);
+    const curlBefore = curlRequests().length;
+
+    const result = runShell(root, ["runtime", "install", "--json"], shellEnv(stateDir, {
+      MSTAR_E2E_ARCHIVE: archivePath,
+      TMPDIR: base,
+    }), 300_000);
+
+    expect(result.code).toBe(0);
+    const installed = JSON.parse(result.stdout) as InstallOutput;
+    // The bootstrap ran because the mode check refused the selection, and the installer tightened
+    // the directory again and reused the verified release.
+    expect(installed.status).toBe("satisfied");
+    expect(curlRequests()).toHaveLength(curlBefore + 1);
+    expect(statSync(releases).mode & 0o777).toBe(0o700);
+    expect(readdirSync(releases)).toEqual(before);
+    expect(decoyRuns()).toEqual([]);
+  });
+
+  it("refuses an archive changed after the download, without extracting it or running a candidate", () => {
     const stateDir = join(base, "mutation-state");
     const candidateMarker = join(base, "mutation-candidate-ran");
     // The replacement payload is a valid archive whose interpreter writes the marker if it runs.
@@ -862,19 +965,50 @@ describe("owned Node runtime", () => {
     const result = runShell(HUB_PACKAGE, ["runtime", "install", "--json"], shellEnv(stateDir, {
       MSTAR_E2E_ARCHIVE: archivePath,
       MSTAR_E2E_MUTATE: payload,
+      MSTAR_E2E_FOREIGN: "1",
       TMPDIR: base,
     }));
 
     expect(result.code).toBe(1);
-    // One stream hash+tar: bytes that changed after the download never extract as a candidate and
-    // never satisfy the committed digest.
-    expect(`${result.stdout}${result.stderr}`).toMatch(
-      /NODE_RUNTIME_(CHECKSUM_MISMATCH|ARCHIVE_UNSAFE|DOWNLOAD_FAILED)/,
-    );
+    // Verification precedes extraction: the changed bytes fail the committed digest by name, and the
+    // interpreter inside them never runs.
+    expect(result.stderr).toContain("NODE_RUNTIME_CHECKSUM_MISMATCH");
     expect(existsSync(candidateMarker)).toBe(false);
     expect(existsSync(stateDir)).toBe(false);
-    expect(readdirSync(base).filter((name) => name.startsWith("mstar-hub-node."))).toEqual([]);
     expect(decoyRuns()).toEqual([]);
+    // The work directory is settled by ownership: the unlisted entry survives and is reported, and
+    // its contents prove no archive entry was ever extracted into it.
+    const residue = readdirSync(base).filter((name) => name.startsWith("mstar-hub-node."));
+    expect(residue).toHaveLength(1);
+    const work = join(base, residue[0] ?? "");
+    expect(readdirSync(work)).toEqual(["foreign-entry"]);
+    expect(result.stderr).toContain(`hub: recovery: ${work}`);
+    rmSync(work, { recursive: true, force: true });
+  });
+
+  it("settles only the entries it created and reports the rest as recovery", { timeout: 300_000 }, () => {
+    const root = fixtureRoot("settle-root");
+    const stateDir = join(base, "settle-state");
+    const curlBefore = curlRequests().length;
+
+    const result = runShell(root, ["runtime", "install", "--json"], shellEnv(stateDir, {
+      MSTAR_E2E_ARCHIVE: archivePath,
+      MSTAR_E2E_FOREIGN: "1",
+      TMPDIR: base,
+    }), 300_000);
+
+    expect(result.code).toBe(0);
+    expect((JSON.parse(result.stdout) as InstallOutput).status).toBe("satisfied");
+    expect(curlRequests()).toHaveLength(curlBefore + 1);
+    // Every entry the archive listed was removed non-recursively, this run's own archive is gone,
+    // and the unlisted entry is preserved with a recovery report instead of being deleted.
+    const residue = readdirSync(base).filter((name) => name.startsWith("mstar-hub-node."));
+    expect(residue).toHaveLength(1);
+    const work = join(base, residue[0] ?? "");
+    expect(readdirSync(work)).toEqual(["foreign-entry"]);
+    expect(result.stderr).toContain(`hub: recovery: ${work}`);
+    expect(decoyRuns()).toEqual([]);
+    rmSync(work, { recursive: true, force: true });
   });
 
   it("reaps the shell child when readiness never arrives", { timeout: 60_000 }, async () => {
@@ -894,6 +1028,50 @@ describe("owned Node runtime", () => {
     const pid = Number(/\(pid (\d+)\)/.exec(failure?.message ?? "")?.[1]);
     expect(Number.isInteger(pid)).toBe(true);
     expect(() => process.kill(pid, 0)).toThrow();
+  });
+
+  it("reaps a registered child and bounds a close held by an open connection", { timeout: 60_000 }, async () => {
+    const root = fixtureRoot("reap-root");
+    const stateDir = join(base, "reap-state");
+    await installOwnedNode(stateDir);
+    // The launcher's verified fast path execs this file: a CLI that never exits is a child the
+    // fallback sweep must reap.
+    writeFileSync(join(root, "src", "cli.ts"), "setInterval(() => undefined, 1000);\n");
+
+    const child = spawn(join(root, "bin", "hub"), ["serve"], {
+      env: shellEnv(stateDir, { TMPDIR: base }),
+      stdio: "ignore",
+    });
+    shellChildren.add(child);
+    const pid = child.pid;
+    if (pid === undefined) throw new Error("the shell entry did not spawn");
+    expect(() => process.kill(pid, 0)).not.toThrow();
+
+    await reapShellChildren();
+
+    expect(shellChildren.size).toBe(0);
+    expect(() => process.kill(pid, 0)).toThrow();
+
+    // A close that would wait on an open connection is bounded and reports the forced settlement.
+    const server = createServer(() => undefined);
+    await new Promise<void>((settle) => {
+      server.listen(0, "127.0.0.1", () => settle());
+    });
+    const address = server.address();
+    const port = typeof address === "object" && address !== null ? address.port : 0;
+    // The bound only means something once the server holds the connection, so wait for its own
+    // `connection` event, not the client's local connect.
+    const accepted = new Promise<void>((settle) => {
+      server.once("connection", () => settle());
+    });
+    const socket = connect(port, "127.0.0.1");
+    socket.on("error", () => undefined);
+    await accepted;
+
+    const started = Date.now();
+    expect(await closeBounded(server, "probe", 300)).toBe(true);
+    expect(Date.now() - started).toBeGreaterThanOrEqual(280);
+    socket.destroy();
   });
 
   it("onboards a prepared state and home through the shipped shell entry, then keeps the credentials on repeat", async () => {
