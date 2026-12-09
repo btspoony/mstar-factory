@@ -4,20 +4,9 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "dev": "node -e \"if (!process.env.CARGO_TARGET_DIR) { console.error('CARGO_TARGET_DIR is not set. Run direnv allow at the repository root, or export it as the README.md shows.'); process.exit(1); }\" && tauri dev",
-    "dev:frontend": "vite",
-    "build": "vite build",
-    "typecheck": "tsc --noEmit",
-    "test": "vitest run",
-    "design:write": "node design/fixture.ts --write",
-    "design:check": "node design/fixture.ts --check && node design/parity.ts --check"
-  },
-  "dependencies": {
-    "@mstar-factory/hub": "workspace:*",
-    "@tauri-apps/api": "^2",
-    "vite": "^7.3.8"
-  },
-  "devDependencies": {
-    "@tauri-apps/cli": "^2"
+    "dev": "nsh dev",
+    "typecheck": "nsh check",
+    "test": "nsh test",
+    "design:check": "node --test src/design-contract.test.mjs"
   }
 }

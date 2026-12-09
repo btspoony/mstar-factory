@@ -16,7 +16,9 @@ Two ADRs stay `proposed`; this page describes the named subset of them that is i
 - `ForemanPort` is a port declaration with no production adapter; the headless episode service is the production Foreman path.
 - The factory owns Archive, Identity and factory-registry state in the Hub's lease database, runs at most one dsh child at a time through one child lease, and serves one read-only timeline route.
 - A bounded resident `sdk` episode carries human turns: `foreman-resident.ts` holds the baseline, the admitted history, the bounds and restart accounting; `foreman-episode.ts` exposes the `turn` and `conversationState` entries beside the headless `wake`.
-- The desktop console renders Hub status, sign-in state and the selected factory's Foreman timeline.
+- The desktop console is the NSH readiness hull (I-000293): it renders host readiness, the real
+  shortcut state and the unmigrated runtime slices. It renders no Hub status, sign-in state or
+  Foreman timeline; those return with the runtime migration tracked by I-000294–I-000301.
 
 ### Factory registry
 
@@ -149,9 +151,17 @@ A refusal appends the `refused` transition and the outcome row `episode refused 
 
 **Headless profile and snapshots.** `packages/hub/src/dsh/profiles/foreman-headless.yml` disables the `session-title-llm` row, and the headless contract in `packages/hub/src/dsh/contract.ts` requires that row to exist and be disabled. The request-count evidence is the Phase 0 `COUNT headless-1 1` and `COUNT headless-2 1` lines of `layout-result.txt`. Because the profile dump changes, the snapshot generation in `packages/hub/src/dsh/snapshots/` is regenerated and published by the Phase 0 procedure's `--publish` mode, the only writer of the current generation; the JSON files are never edited by hand.
 
-### Timeline presentation contract
+### Timeline presentation contract (historical; returns with I-000294–I-000301)
 
-The status window contains one section headed `Foreman timeline — {factory_display_name}` for the selected factory. It renders records in ascending Archive `sequence` order, the order the factory admitted them. There is no cross-factory aggregation, pagination, composer, retry control, tool output renderer or second window.
+> **Superseded desktop implementation (I-000293).** The DOM console, `apps/desktop/src/status.ts`,
+> `apps/desktop/src/timeline.ts` and the Tauri `read_foreman_timeline` IPC were removed with the
+> native-shell cutover. The historical paragraphs below describe only the removed desktop view,
+> its view states and its accessibility behavior; they are preserved for their return with the
+> runtime migration tracked by I-000294–I-000301 (sign-in: I-000301; in-process bus: I-000297). The Hub
+> route, projection and the record fields and summary forms restated under **Timeline read contract**
+> below remain current.
+
+**Historical desktop view (removed by I-000293).** The status window contained one section headed `Foreman timeline — {factory_display_name}` for the selected factory. It rendered records in ascending Archive `sequence` order, the order the factory admitted them. There was no cross-factory aggregation, pagination, composer, retry control, tool output renderer or second window.
 
 #### Record fields and row copy
 
@@ -215,9 +225,9 @@ A record missing a required field, carrying a genuinely extra or unknown field, 
 | A stored row breaks the Archive `text` rules | 503 `TIMELINE_UNAVAILABLE` with `details.sequence`; the row text is never echoed |
 | Otherwise | 200 `{ factoryName, records }` with `factoryName` = `redact(factory.name)`; `records` is `[]` for a factory without rows |
 
-**Selected factory.** The route takes no factory id: it projects the first entry of the Hub's factory list, the durable registry hydrated at startup, so the projected factory is the earliest-registered one and the same after a restart. The factory name is redacted before it crosses the wire, so a credential-shaped name never reaches the webview; a readable factory still answers 200, and a name that redacts to nothing fails the read as `HUB_BAD_RESPONSE` on the desktop side.
+**Selected factory.** The route takes no factory id: it projects the first entry of the Hub's factory list, the durable registry hydrated at startup, so the projected factory is the earliest-registered one and the same after a restart. The factory name is redacted before it crosses the wire, so a credential-shaped name never reaches a client; a readable factory still answers 200, and a name that redacted to nothing was judged `HUB_BAD_RESPONSE` by the removed desktop shell (I-000293).
 
-**Projection.** `projectTimeline` in `packages/hub/src/foreman-timeline.ts` maps `listArchiveEntries` of that factory, in ascending `sequence`, to records with the four required fields `sequence`, `occurred_at`, `kind` and `summary`, plus the optional `carrierOutcome` on the one outcome row that records the closed carrier result. It never rewrites a row; the first row that breaks a rule fails the whole read. `projectTimeline`, `redact`, `TimelineRecord` and `TimelineSnapshot` are exported from `@mstar-factory/hub`, so a desktop fixture test can run the production functions.
+**Projection.** `projectTimeline` in `packages/hub/src/foreman-timeline.ts` maps `listArchiveEntries` of that factory, in ascending `sequence`, to records with the four required fields `sequence`, `occurred_at`, `kind` and `summary`, plus the optional `carrierOutcome` on the one outcome row that records the closed carrier result. It never rewrites a row; the first row that breaks a rule fails the whole read. `projectTimeline`, `redact`, `TimelineRecord` and `TimelineSnapshot` are exported from `@mstar-factory/hub`, so Hub tests can run the production functions.
 
 | `kind` | `summary` | Refused when |
 |---|---|---|
@@ -226,11 +236,11 @@ A record missing a required field, carrying a genuinely extra or unknown field, 
 | `human` | `you wrote: "` + `text` + `"` | `redact(text)` differs from `text` |
 | `outcome` | the row `text` | `text` is not one of the controlled outcome copies: the three wake copies, `human turn ended without a reply`, or the seven rotation copies |
 
-A row whose `occurred_at` is not an ISO 8601 timestamp with an explicit offset is refused the same way, whatever its `kind`. So is a value that matches that shape without naming a real instant: an out-of-range month, hour, minute or second, or a calendar day that does not exist (30 February, 31 April, 29 February outside a leap year). The Hub is the first value-validation boundary; the desktop shell repeats the check before IPC.
+A row whose `occurred_at` is not an ISO 8601 timestamp with an explicit offset is refused the same way, whatever its `kind`. So is a value that matches that shape without naming a real instant: an out-of-range month, hour, minute or second, or a calendar day that does not exist (30 February, 31 April, 29 February outside a leap year). The Hub is the first value-validation boundary; the removed desktop shell repeated the check before IPC (I-000293).
 
-**Desktop command.** `read_foreman_timeline` takes no argument from the webview. The Rust shell sends one loopback GET with the bearer `read_hub_token` cached; the bearer, the raw body and the row text of a refusal never cross IPC. The shell judges the answer the way `probe_result` judges `/env`: every non-2xx answer is `TIMELINE_UNAVAILABLE` with one fixed message, `foreman timeline unavailable: TIMELINE_UNAVAILABLE` — the refusal body is neither parsed nor interpolated — and a 2xx answer is `HUB_BAD_RESPONSE` when it is not a snapshot whose records carry the four required fields plus the optional `carrierOutcome` field (a missing required field, a genuinely extra or unknown field, an unknown `kind`, an empty factory name or a non-ascending `sequence`) or when a record's `occurred_at` passes the Hub's offset shape but does not parse as a real RFC 3339 instant. Each `occurred_at` is checked twice on the shell side: the offset shape, then `chrono` `DateTime::parse_from_rfc3339` — `chrono` is a direct dependency of the desktop crate at the locked `0.4.45` with `default-features = false`. The Hub is the first boundary, the shell the second. The webview receives `{ factoryName, records }` and nothing else, and TypeScript performs no second shape check. The shell validates `carrierOutcome` only as an optional field of the shape above; which row may carry it, and which summary form belongs to which kind, is the Hub projection's rule, not a second desktop check.
+**Desktop command (historical; removed by I-000293).** `read_foreman_timeline` took no argument from the webview. The Rust shell sent one loopback GET with the bearer `read_hub_token` cached; the bearer, the raw body and the row text of a refusal never crossed IPC. The shell judged the answer the way `probe_result` judged `/env`: every non-2xx answer was `TIMELINE_UNAVAILABLE` with one fixed message, `foreman timeline unavailable: TIMELINE_UNAVAILABLE` — the refusal body was neither parsed nor interpolated — and a 2xx answer was `HUB_BAD_RESPONSE` when it was not a snapshot whose records carry the four required fields plus the optional `carrierOutcome` field (a missing required field, a genuinely extra or unknown field, an unknown `kind`, an empty factory name or a non-ascending `sequence`) or when a record's `occurred_at` passed the Hub's offset shape but did not parse as a real RFC 3339 instant. Each `occurred_at` was checked twice on the shell side: the offset shape, then `chrono` `DateTime::parse_from_rfc3339` — `chrono` was a direct dependency of the desktop crate at the locked `0.4.45` with `default-features = false`. The Hub was the first boundary, the shell the second. The webview received `{ factoryName, records }` and nothing else, and TypeScript performed no second shape check. The shell validated `carrierOutcome` only as an optional field of the shape above; which row may carry it, and which summary form belonged to which kind, was the Hub projection's rule, not a second desktop check.
 
-**Refresh and state mapping.** The console refresh reads the timeline once, between the sign-in reconciliation and the environment probe: on the initial load, the refresh button and a refresh after `hub.disconnected`. There is no timeline event, bus type or subscription. A read that fails, is refused or is malformed is one failed read: with rows from a last successful read on screen it is `stale-read` and every row stays; otherwise it is `unavailable` and no row is shown. A failed refresh after a successful empty read is `unavailable`. While a read is pending the section is `aria-busy` and rows already on screen stay instead of a loading-only view. The heading reads `Foreman timeline` until a successful read names the factory. Each read takes the next number of a monotonically increasing read generation, and only the latest read may publish its pending or settled outcome: an older response never clears `aria-busy` and never overwrites newer records. Once a successful read has named the factory, every later view keeps that name — a failed empty read shows `unavailable` under the same heading — and the next successful read announces the rows the view did not have. The order is the same for every read outcome — timeline read, state publish, environment probe: an invalid timestamp is rejected at IPC and published as a normal failed read, never thrown during rendering.
+**Refresh and state mapping (historical; removed by I-000293).** The console refresh read the timeline once, between the sign-in reconciliation and the environment probe: on the initial load, the refresh button and a refresh after `hub.disconnected`. There was no timeline event, bus type or subscription. A read that failed, was refused or was malformed was one failed read: with rows from a last successful read on screen it was `stale-read` and every row stayed; otherwise it was `unavailable` and no row was shown. A failed refresh after a successful empty read was `unavailable`. While a read was pending the section was `aria-busy` and rows already on screen stayed instead of a loading-only view. The heading read `Foreman timeline` until a successful read named the factory. Each read took the next number of a monotonically increasing read generation, and only the latest read could publish its pending or settled outcome: an older response never cleared `aria-busy` and never overwrote newer records. Once a successful read had named the factory, every later view kept that name — a failed empty read showed `unavailable` under the same heading — and the next successful read announced the rows the view did not have. The order was the same for every read outcome — timeline read, state publish, environment probe: an invalid timestamp was rejected at IPC and published as a normal failed read, never thrown during rendering.
 
 ### Event and episode lifecycle
 
@@ -268,9 +278,9 @@ A row whose `occurred_at` is not an ISO 8601 timestamp with an explicit offset i
 - Factory identity and display metadata survive a restart: the rehydrated registry answers with the same `id`, `name`, `charterPath` and `runState`, and that factory's Archive rows read back through the timeline route.
 - The read-only timeline survives window reload without changing Archive, Identity or episode state and exposes no credential, token or raw tool secret.
 - The timeline read writes nothing and never rewrites or partially renders a stored row; a row outside the Archive `text` rules fails the whole read.
-- Only the latest timeline read may change the view: an older response never clears `aria-busy` and never overwrites newer records.
-- A view keeps the factory name once a successful read has named it, and the next successful read announces the rows it did not have.
-- The desktop shell accepts a timeline answer only when every `occurred_at` is a real RFC 3339 instant; a malformed 200 is `HUB_BAD_RESPONSE`, is published like any other failed read, and the refresh still continues to the environment probe.
+- Historical (removed by I-000293): only the latest timeline read could change the view; an older response never cleared `aria-busy` and never overwrote newer records.
+- Historical (removed by I-000293): a view kept the factory name once a successful read had named it, and the next successful read announced the rows it did not have.
+- Historical (removed by I-000293): the desktop shell accepted a timeline answer only when every `occurred_at` was a real RFC 3339 instant; a malformed 200 was `HUB_BAD_RESPONSE`, was published like any other failed read, and the refresh still continued to the environment probe.
 
 ## Where it lives
 
@@ -285,21 +295,25 @@ A row whose `occurred_at` is not an ISO 8601 timestamp with an explicit offset i
 | Reply redaction | `packages/hub/src/dsh/redact.ts` |
 | Hub routes, including `GET /foreman/timeline` | `packages/hub/src/server.ts` |
 | Timeline projection | `packages/hub/src/foreman-timeline.ts` |
-| Loopback HTTP and WebSocket client | `apps/desktop/src-tauri/src/hub.rs` |
-| IPC commands and answer judging | `apps/desktop/src-tauri/src/commands.rs` |
-| RFC 3339 validation of `occurred_at` on the shell side | `chrono` (`apps/desktop/src-tauri/Cargo.toml`, `default-features = false`), used in `apps/desktop/src-tauri/src/commands.rs` |
-| Timeline view state and row model | `apps/desktop/src/timeline.ts` |
-| Console refresh flow | `apps/desktop/src/status.ts` |
-| Console document and DOM wiring | `apps/desktop/index.html`, `apps/desktop/src/main.ts` |
+| Loopback HTTP and WebSocket client | removed by I-000293; in-process replacement stays with I-000297 |
+| IPC commands and answer judging | removed by I-000293; sign-in re-homing stays with I-000301 |
+| RFC 3339 validation of `occurred_at` on the shell side | removed by I-000293 |
+| Timeline view state and row model | removed by I-000293; returns with I-000294–I-000301 |
+| Console refresh flow | removed by I-000293 |
+| Console document and DOM wiring | `apps/desktop/App.tsx`, `apps/desktop/src/components/ReadinessHull.tsx` (readiness hull; no timeline rendering) |
 
 ## Change obligations
 
+The desktop timeline view, DOM console and Tauri IPC obligations below were removed by I-000293;
+the Hub route, projection and record contract obligations remain current.
+
 - A change to the Archive `text` rules, the controlled outcome copies or the event copy updates the projection's refusal rules and the presentation contract's row copy in the same change.
-- A new Archive `kind`, record field or timestamp format updates `foreman-timeline.ts`, the Rust snapshot types and `timeline.ts` together; a field reaches the webview only by being named in all three.
-- A change to `authorize`, to the console refresh sequence or to `TokenCell` custody re-checks the timeline route gate and the `read_foreman_timeline` command.
+- A new Archive `kind`, record field or timestamp format updates `foreman-timeline.ts`; the removed desktop Rust/TS projection returns with I-000294–I-000301.
+- A change to `authorize` or the Hub timeline route gate updates this specification and its route tests.
 - A change to the `replayProjection` cutoff, or to where the `opened` transition and the `event` row are written, updates `foreman-archive.test.ts`, `foreman-episode.test.ts` and the Working Set serialization together.
+- A change to the removed desktop timeline view or IPC waits for I-000294–I-000301; this page does not describe a current desktop timeline implementation.
 - A change to the `factories` table shape, `putFactory`'s write-before-publish order or the startup hydration in `createStore` updates `factory-registry.test.ts`, the restart case in `serve.test.ts` and the first-factory sentence in the timeline read contract together.
-- A change to a view state, its entry condition or its copy updates the presentation contract and the fixture tests that assert it.
+- A change to a view state, its entry condition or its copy updates the presentation contract; the DOM fixture was removed by I-000293.
 - A factory picker or a timeline change notification is a design change: it reopens this read contract before any code lands.
 
 ## Non-goals

@@ -17,11 +17,86 @@ jobs:
         with:
           node-version: 24.22.3
           cache: pnpm
+      - uses: ./.github/actions/install-nsh
       - run: pnpm install --frozen-lockfile
-      - run: pnpm --filter @mstar-factory/desktop design:check
+      - name: Generate NSH declarations and typecheck the host
+        run: pnpm --filter @mstar-factory/desktop typecheck
+      - name: Design contract (runtime theme, hull tokens, DESIGN)
+        run: pnpm --filter @mstar-factory/desktop design:check
+      - name: Desktop readiness tests
+        run: cd apps/desktop && nsh test src/readiness.test.ts
+      - name: Desktop headless tests
+        run: |
+          cd apps/desktop
+          nsh test App.lifecycle.test.ts
+          nsh test src/shortcut.test.ts
+          nsh test src/login.test.ts
       - run: pnpm typecheck
-      - run: pnpm test
+      # The desktop package is skipped here: its headless files ran above, and `nsh test` also
+      # covers App.test.tsx, which the `macos` job runs on the macOS development host with the real
+      # system shortcut and login.
+      - run: pnpm -r --filter '!@mstar-factory/desktop' test
       - run: pnpm lint
+
+  macos:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 12.21.0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24.22.3
+          cache: pnpm
+      - uses: ./.github/actions/install-nsh
+      - run: pnpm install --frozen-lockfile
+      - name: Desktop app tests on the macOS development host
+        run: cd apps/desktop && nsh test App.test.tsx --target macos
+
+  package:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/install-nsh
+      - name: Package the local macOS app
+        run: cd apps/desktop && nsh package --target macos
+      - name: Inspect the packaged host
+        run: |
+          set -euo pipefail
+          APP="apps/desktop/.nsh/out/Morning Star Factory.app"
+          PLIST="$APP/Contents/Info.plist"
+          test "$(plutil -extract LSUIElement raw "$PLIST")" = "true"
+          test "$(plutil -extract LSMinimumSystemVersion raw "$PLIST")" = "14.0"
+          test "$(plutil -extract CFBundleIdentifier raw "$PLIST")" = "com.mstar-factory.desktop"
+          # One Mach-O, the app itself: no Node, dsh or hc binary rides along.
+          test "$(find "$APP" -type f -exec file {} \; | grep -c 'Mach-O')" -eq 1
+          python3 - "$APP/Contents/Resources/nsh/capabilities.json" <<'PY'
+          import json, sys
+          caps = json.load(open(sys.argv[1]))
+          assert caps["application"] is True, caps
+          assert caps["windows"]["kinds"] == ["normal", "overlay"], caps["windows"]
+          assert caps["windows"]["overlay"] is True, caps["windows"]
+          assert caps["process"] == {"execute": [], "exit": False, "env": []}, caps["process"]
+          assert caps["fs"] == {"read": [], "write": []}, caps["fs"]
+          assert caps["network"] == {"hosts": [], "http": []}, caps["network"]
+          PY
+      - name: Archive and verify the local ad-hoc signed app
+        run: |
+          set -euo pipefail
+          APP="apps/desktop/.nsh/out/Morning Star Factory.app"
+          ARCHIVE="apps/desktop/.nsh/out/mstar-desktop-macos.zip"
+          EXECUTABLE="$(plutil -extract CFBundleExecutable raw "$APP/Contents/Info.plist")"
+          test -x "$APP/Contents/MacOS/$EXECUTABLE"
+          ditto -c -k --sequesterRsrc --keepParent "$APP" "$ARCHIVE"
+          mkdir -p "$RUNNER_TEMP/mstar-desktop-extracted"
+          ditto -x -k "$ARCHIVE" "$RUNNER_TEMP/mstar-desktop-extracted"
+          test -x "$RUNNER_TEMP/mstar-desktop-extracted/$(basename "$APP")/Contents/MacOS/$EXECUTABLE"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mstar-desktop-macos
+          path: apps/desktop/.nsh/out/mstar-desktop-macos.zip
+          if-no-files-found: error
 
   e2e:
     runs-on: ubuntu-latest
