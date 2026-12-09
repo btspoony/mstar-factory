@@ -48,6 +48,7 @@ import {
   type ForemanEpisodeService,
 } from "./foreman-episode.js";
 import { startServer, type ServerHandle } from "./server.js";
+import { installNodeRuntime } from "./node-runtime.js";
 import { createSigninService, type SigninRuntime, type SigninService } from "./signin.js";
 import {
   factoryAlarms,
@@ -1140,6 +1141,37 @@ process.exit(9);
     expect(exits).toEqual([1]);
     expect(calls).toEqual([]);
     expect(error).toHaveBeenCalledWith(expect.stringContaining("HUB_STATE_DIR_INVALID"));
+  });
+
+  it("refuses a linked state directory in production without touching its referent", async () => {
+    const calls: string[] = [];
+    const exits: number[] = [];
+    const error = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    const cleanup = ownSignals();
+    const referent = stateDir();
+    chmodSync(referent, 0o755);
+    const linked = join(stateDir(), "state");
+    symlinkSync(referent, linked);
+
+    try {
+      const code = await serveMain({
+        assertRuntime: true,
+        env: { MSTAR_HUB_STATE_DIR: linked, MSTAR_DSH_HOME: "/managed" },
+        exit: (value) => exits.push(value),
+        ...runtimeSeams(calls, { installNode: (options) => installNodeRuntime(options) }),
+      });
+
+      expect(code).toBe(1);
+      expect(exits).toEqual([1]);
+      // The owned installer, not `ensureStateDir`, owns production state preparation.
+      expect(error).toHaveBeenCalledWith(expect.stringContaining("NODE_RUNTIME_PATH_UNSAFE"));
+      expect(statSync(referent).mode & 0o777).toBe(0o755);
+      expect(readdirSync(referent)).toEqual([]);
+      // The refusal precedes every later dsh step.
+      expect(calls).toEqual(["resolveHome"]);
+    } finally {
+      cleanup();
+    }
   });
 
   it("exits 1 before opening anything when MSTAR_DSH_HOME is missing", async () => {

@@ -1,9 +1,9 @@
-import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { cli } from "./cli.ts";
-import { NODE_RUNTIME_PIN, nodeRuntimeExecutable } from "./node-runtime.ts";
+import { NODE_RELEASES_DIR, NODE_RUNTIME_PIN } from "./node-runtime.ts";
 import { archiveSource, digestOf, interpreterScript, nodeFixtureEntries, tarGzip } from "./node-runtime-fixtures.ts";
 import { runtimeInstallCommand, type RuntimeInstallSeams } from "./runtime/install-cli.ts";
 
@@ -73,6 +73,11 @@ describe("runtimeInstallCommand", () => {
     const second = await run([], env, seams);
 
     expect(first.code).toBe(0);
+    // The report is the verified release, not the retargetable `runtime/node` selector.
+    const release = realpathSync(
+      join(dir, "runtime", NODE_RELEASES_DIR, `${NODE_RUNTIME_PIN.version}-${digestOf(archive)}`),
+    );
+    const executable = join(release, "bin", "node");
     expect(JSON.parse(first.text)).toEqual({
       status: "installed",
       runtime: {
@@ -80,14 +85,14 @@ describe("runtimeInstallCommand", () => {
         target: "darwin-arm64",
         platform: "darwin",
         arch: "arm64",
-        root: join(dir, "runtime", "node"),
-        executable: nodeRuntimeExecutable(dir),
+        root: release,
+        executable,
         archiveSha256: digestOf(archive),
       },
     });
     expect(second.code).toBe(0);
     expect(second.text).toContain(`node runtime satisfied: v${NODE_RUNTIME_PIN.version} darwin-arm64`);
-    expect(second.text).toContain(`executable ${nodeRuntimeExecutable(dir)}`);
+    expect(second.text).toContain(`executable ${executable}`);
     expect(second.text).toContain(`archive sha256 ${digestOf(archive)}`);
     expect(calls()).toBe(1);
   });

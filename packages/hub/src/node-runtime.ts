@@ -12,9 +12,10 @@ import {
   readSync,
   readdirSync,
   readlinkSync,
+  realpathSync,
   renameSync,
-  rmSync,
   symlinkSync,
+  unlinkSync,
   writeFileSync,
   writeSync,
   type Stats,
@@ -54,12 +55,12 @@ export const NODE_RELEASES_DIR = "releases";
 /** Stored by the installer and re-read on every install; a marker alone never reports satisfied. */
 export const NODE_MARKER = ".mstar-node-runtime.json";
 export const NODE_STAGING_PREFIX = ".node-staging-";
-/** Written into a staging tree first, so a later install can prove a leftover is this Hub's. */
-export const NODE_STAGING_MARKER = ".mstar-node-staging.json";
 export const NODE_SWITCH_PREFIX = ".node-current-";
 /** Legacy recovery directories: preserved and reported, never removed by filename. */
 export const NODE_OLD_PREFIX = "node.old-";
 export const NODE_EXECUTABLE = "bin/node";
+/** The bundled npm dsh onboarding runs from the release; a release without it cannot onboard. */
+const NPM_CLI = "lib/node_modules/npm/bin/npm-cli.js";
 
 export function nodeRuntimeRoot(stateDir: string): string {
   return join(stateDir, NODE_RUNTIME_DIR, NODE_INSTALL_DIR);
@@ -93,20 +94,17 @@ function releaseName(archiveSha256: string): string {
   return `${NODE_RUNTIME_PIN.version}-${archiveSha256}`;
 }
 
-/** Releases of this exact build, canonical first, that may be probed and selected. */
-function reusableReleaseNames(releasesParent: string, archiveSha256: string): readonly string[] {
-  const canonical = releaseName(archiveSha256);
-  return readdirSync(releasesParent)
-    .filter((name) => {
-      const published = publishedName(name);
-      return published?.version === NODE_RUNTIME_PIN.version && published.archiveSha256 === archiveSha256;
-    })
-    .sort((left, right) => {
-      if (left === right) return 0;
-      if (left === canonical) return -1;
-      if (right === canonical) return 1;
-      return left.localeCompare(right, "en", { numeric: true });
-    });
+/**
+ * The release the public link selects, and the only one an install may reuse. A target outside
+ * `releases/<name>`, or a name outside the exact pin, selects nothing: the caller rebuilds.
+ */
+function selectedReleaseName(current: CurrentEntry, archiveSha256: string): string | undefined {
+  if (current.kind !== "link") return undefined;
+  const name = releaseNameOf(current.target);
+  const published = name === undefined ? undefined : publishedName(name);
+  return published?.version === NODE_RUNTIME_PIN.version && published.archiveSha256 === archiveSha256
+    ? name
+    : undefined;
 }
 
 /**
@@ -192,7 +190,7 @@ export interface NodeRuntimeOptions {
    * committed manifest, which remains the single source of truth for the release.
    */
   readonly expectedSha256?: string;
-  /** Deterministic cleanup-failure seam; production is `rmSync`. */
+  /** Deterministic cleanup-failure seam; production is a plain file `unlinkSync`. */
   readonly remove?: (path: string) => void;
   /** Atomic-publication seam; production is `renameSync` (may be awaited so a test can force overlap). */
   readonly rename?: (from: string, to: string) => void | Promise<void>;
@@ -202,9 +200,13 @@ export interface NodeRuntimeOptions {
    */
   readonly afterVerified?: (archivePath: string) => void;
   readonly probeDeadlineMs?: number;
+  /** Tests only: one total archive deadline instead of the production constant. */
+  readonly downloadDeadlineMs?: number;
 }
 
 const PROBE_DEADLINE_MS = 5_000;
+/** One total deadline for the archive response and body, so a slow transfer cannot hold the lease. */
+const DOWNLOAD_DEADLINE_MS = 120_000;
 const STDERR_LIMIT_BYTES = 4_096;
 const TAR_BLOCK = 512;
 const MAX_ENTRIES = 100_000;
@@ -224,7 +226,7 @@ function codeOf(error: unknown): string | undefined {
     : undefined;
 }
 
-const defaultRemove = (path: string): void => rmSync(path, { recursive: true, force: true });
+const defaultRemove = (path: string): void => unlinkSync(path);
 
 const defaultFetch: ArchiveFetch = async (url, signal) => {
   const response = await fetch(url, signal === undefined ? {} : { signal });
@@ -380,29 +382,11 @@ function legacyRecovery(runtimeParent: string): readonly string[] {
     .map((name) => join(runtimeParent, name));
 }
 
-/** Inert provenance for an operator; a marker travels with any copy, so it never authorizes deletion. */
-interface StagingMarker {
-  readonly version: string;
-  readonly target: NodeRuntimeTarget;
-  readonly archiveSha256: string;
-  readonly transaction: string;
-  readonly pid: number;
-}
-
-function writeStagingMarker(
-  staging: string,
-  target: NodeRuntimeTarget,
-  archiveSha256: string,
-  transaction: string,
-): void {
-  const marker: StagingMarker = {
-    version: NODE_RUNTIME_PIN.version,
-    target,
-    archiveSha256,
-    transaction,
-    pid: process.pid,
-  };
-  writeFileSync(join(staging, NODE_STAGING_MARKER), `${JSON.stringify(marker)}\n`, { flag: "wx", mode: 0o600 });
+/** Previous switch links: preserved because only their name claims they are this installer's. */
+function switchRecovery(runtimeParent: string): readonly string[] {
+  return readdirSync(runtimeParent)
+    .filter((name) => name.startsWith(NODE_SWITCH_PREFIX))
+    .map((name) => join(runtimeParent, name));
 }
 
 /**
@@ -608,36 +592,75 @@ interface Downloaded {
   readonly ino: number;
 }
 
+/** Distinguishes the deadline from a chunk while the body is being awaited. */
+const EXPIRED = Symbol("download-deadline");
+
+function downloadExpired(url: string, deadlineMs: number): NodeRuntimeRefusal {
+  return refuse("NODE_RUNTIME_DOWNLOAD_FAILED", `${url} did not finish within the ${deadlineMs} ms download deadline`);
+}
+
+interface DownloadDeadline {
+  /** The caller's cancellation and the deadline, composed into the one signal the fetch sees. */
+  readonly composed: AbortSignal;
+  readonly timeout: AbortSignal;
+  readonly expired: Promise<typeof EXPIRED>;
+  readonly ms: number;
+}
+
+/**
+ * One finite total deadline covers the response and its whole body; the caller's signal is composed
+ * with it and still reports as a cancellation, never as an expiry.
+ */
+function startDownloadDeadline(signal: AbortSignal | undefined, deadlineMs: number): DownloadDeadline {
+  const timeout = AbortSignal.timeout(deadlineMs);
+  const expired = new Promise<typeof EXPIRED>((resolve) => {
+    timeout.addEventListener("abort", () => resolve(EXPIRED), { once: true });
+  });
+  return {
+    composed: signal === undefined ? timeout : AbortSignal.any([signal, timeout]),
+    timeout,
+    expired,
+    ms: deadlineMs,
+  };
+}
+
 /**
  * Fetches and classifies the initial response itself: a DNS/TLS/HTTP/body failure or an abort while
- * waiting for the first byte is the same named refusal as a failure mid-stream.
+ * waiting for the first byte is the same named refusal as a failure mid-stream, and a response that
+ * never arrives is the deadline refusal.
  */
 async function downloadArchive(
   fetchArchive: ArchiveFetch,
   url: string,
   destination: string,
   signal: AbortSignal | undefined,
+  deadlineMs: number,
   onCreate: (owned: OwnedFile) => void,
 ): Promise<Downloaded | NodeRuntimeRefusal> {
-  let source: AsyncIterable<Uint8Array>;
+  const deadline = startDownloadDeadline(signal, deadlineMs);
+  let source: AsyncIterable<Uint8Array> | typeof EXPIRED;
   try {
-    source = await fetchArchive(url, signal);
+    source = await Promise.race([fetchArchive(url, deadline.composed), deadline.expired]);
   } catch (error) {
     if (isAborted(signal)) return refuse("NODE_RUNTIME_CANCELLED", "the download was cancelled before the response arrived");
+    if (deadline.timeout.aborted) return downloadExpired(url, deadline.ms);
     return refuse("NODE_RUNTIME_DOWNLOAD_FAILED", `${url}: ${causeOf(error)}`);
   }
-  return streamArchive(source, destination, url, signal, onCreate);
+  if (source === EXPIRED) return downloadExpired(url, deadline.ms);
+  return streamArchive(source, destination, url, signal, deadline, onCreate);
 }
 
 /**
  * Streams the archive into a private file, then digests that same open descriptor. The exact inode
  * is handed back before the first byte is written, so a later cleanup can prove what it removes.
+ * Every read races the deadline, so a body that keeps trickling or stalls still ends in a refusal.
  */
 async function streamArchive(
   source: AsyncIterable<Uint8Array>,
   destination: string,
   url: string,
   signal: AbortSignal | undefined,
+  deadline: DownloadDeadline,
   onCreate: (owned: OwnedFile) => void,
 ): Promise<Downloaded | NodeRuntimeRefusal> {
   let fd: number;
@@ -655,18 +678,33 @@ async function streamArchive(
   }
   onCreate({ path: destination, dev: created.dev, ino: created.ino });
   let size = 0;
+  const iterator = source[Symbol.asyncIterator]();
+  // Closing is best effort: a body stuck in a pending read cannot be joined here, and it never
+  // writes again because this loop is the only writer.
+  const stop = (result: NodeRuntimeRefusal): NodeRuntimeRefusal => {
+    void iterator.return?.();
+    closeSync(fd);
+    return result;
+  };
   try {
-    for await (const chunk of source) {
-      if (isAborted(signal)) {
-        closeSync(fd);
-        return refuse("NODE_RUNTIME_CANCELLED", "the download was cancelled");
+    for (;;) {
+      const step = await Promise.race([iterator.next(), deadline.expired]);
+      if (typeof step === "symbol") return stop(downloadExpired(url, deadline.ms));
+      if (step.done) break;
+      if (isAborted(deadline.composed)) {
+        return stop(
+          deadline.timeout.aborted
+            ? downloadExpired(url, deadline.ms)
+            : refuse("NODE_RUNTIME_CANCELLED", "the download was cancelled"),
+        );
       }
-      const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      const bytes = Buffer.isBuffer(step.value) ? step.value : Buffer.from(step.value);
       if (bytes.length === 0) continue;
       writeSync(fd, bytes);
       size += bytes.length;
     }
   } catch (error) {
+    void iterator.return?.();
     closeSync(fd);
     if (isAborted(signal)) return refuse("NODE_RUNTIME_CANCELLED", "the download was cancelled");
     return refuse("NODE_RUNTIME_DOWNLOAD_FAILED", `${url}: ${causeOf(error)}`);
@@ -1027,8 +1065,20 @@ function stagedExecutable(staging: string): Staged | NodeRuntimeRefusal {
   return { ok: true, digest: fileDigest(executable) };
 }
 
-function identityOf(root: string, target: NodeRuntimeTarget, archiveSha256: string): NodeRuntimeIdentity {
+/** The bundled npm onboarding runs must be a contained regular file of this release. */
+function npmCliRefusal(root: string): NodeRuntimeRefusal | undefined {
+  const npmCli = join(root, ...NPM_CLI.split("/"));
+  if (!linkFree(root, npmCli)) return refuse("NODE_RUNTIME_INCOMPLETE", `${npmCli} is reached through a symbolic link`);
+  const stats = statsOf(npmCli);
+  if (stats === undefined) return refuse("NODE_RUNTIME_INCOMPLETE", `${npmCli} is missing`);
+  if (!stats.isFile()) return refuse("NODE_RUNTIME_INCOMPLETE", `${npmCli} is not a regular file`);
+  return undefined;
+}
+
+/** The immutable identity of one verified release: a canonical release path, never the selector. */
+function identityOf(release: string, target: NodeRuntimeTarget, archiveSha256: string): NodeRuntimeIdentity {
   const [platform, arch] = target.split("-") as [string, string];
+  const root = realpathSync(release);
   return {
     version: NODE_RUNTIME_PIN.version,
     target,
@@ -1068,6 +1118,8 @@ async function publishedState(
   const stats = statsOf(executable);
   if (stats === undefined || !stats.isFile() || !executableMode(stats.mode)) return "incomplete";
   if (fileDigest(executable) !== marker.executableSha256) return "incomplete";
+  // A healthy interpreter alone does not onboard: dsh runs the bundled npm next.
+  if (npmCliRefusal(root) !== undefined) return "incomplete";
   const probed = await probeNode(executable, deadlineMs, signal);
   if (!probed.ok) return probed.code === "NODE_RUNTIME_CANCELLED" ? probed : "incomplete";
   return "satisfied";
@@ -1131,6 +1183,7 @@ async function installUnderLease(
   const remove = options.remove ?? defaultRemove;
   const rename = options.rename ?? renameSync;
   const deadlineMs = options.probeDeadlineMs ?? PROBE_DEADLINE_MS;
+  const downloadDeadlineMs = options.downloadDeadlineMs ?? DOWNLOAD_DEADLINE_MS;
   const expectedSha256 = options.expectedSha256 ?? NODE_RUNTIME_PIN.archives[target];
   const runtimeParent = parents.runtime.path;
   const releasesParent = parents.releases.path;
@@ -1141,7 +1194,6 @@ async function installUnderLease(
   const staging = join(releasesParent, `${NODE_STAGING_PREFIX}${process.pid}-${transaction}`);
   const archivePath = `${staging}.tar.gz`;
   const temporary = join(runtimeParent, `${NODE_SWITCH_PREFIX}${process.pid}-${transaction}`);
-  const runtimeIdentity = identityOf(currentPath, target, expectedSha256);
 
   let stagingAnchor: Anchor | undefined;
   let ownArchive: OwnedFile | undefined;
@@ -1214,44 +1266,31 @@ async function installUnderLease(
     // this installer's residue, and a copied recovery tree carries an authentic marker. Entries this
     // run relies on are filtered from the report; everything else is preserved for an operator.
     const legacy = legacyRecovery(runtimeParent);
-    preserved.push(...readdirSync(releasesParent).map((name) => join(releasesParent, name)), ...legacy);
+    preserved.push(
+      ...readdirSync(releasesParent).map((name) => join(releasesParent, name)),
+      ...legacy,
+      ...switchRecovery(runtimeParent),
+    );
     if (isAborted(options.signal)) return cancel("the install was cancelled before validation");
-    const previousPath = current.kind === "link" ? releaseNameOf(current.target) : undefined;
-    if (previousPath !== undefined) inUse.add(join(releasesParent, previousPath));
 
-    // Idempotence and crash recovery both read a release's content, never the link or a marker alone,
-    // and every probe is followed by an anchor check before its result is reported or selected.
-    let reusable: string | undefined;
-    for (const name of reusableReleaseNames(releasesParent, expectedSha256)) {
-      const candidate = join(releasesParent, name);
-      const published = await publishedState(candidate, target, expectedSha256, deadlineMs, options.signal);
+    // Idempotence reads only the release the public link names. An unselected generation is never
+    // probed, hashed or executed, however healthy its marker claims to be: the selected release's
+    // content is the whole reuse decision, and an incomplete one is rebuilt, never replaced.
+    const selected = selectedReleaseName(current, expectedSha256);
+    if (selected !== undefined) {
+      const selectedPath = join(releasesParent, selected);
+      const published = await publishedState(selectedPath, target, expectedSha256, deadlineMs, options.signal);
       const drift = verify();
-      if (drift !== undefined) return finish({ ...drift, recovery: [candidate] });
+      if (drift !== undefined) return finish({ ...drift, recovery: [selectedPath] });
       if (typeof published !== "string") return finish(published);
       if (published === "satisfied") {
-        reusable = name;
-        break;
+        inUse.add(selectedPath);
+        return finish({
+          ok: true,
+          status: "satisfied",
+          runtime: identityOf(selectedPath, target, expectedSha256),
+        });
       }
-    }
-
-    if (reusable !== undefined) {
-      const reusablePath = join(releasesParent, reusable);
-      const reusableRelative = join(NODE_RELEASES_DIR, reusable);
-      if (current.kind === "link" && current.target === reusableRelative) {
-        const drift = verify();
-        if (drift !== undefined) return finish({ ...drift, recovery: [currentPath, reusablePath] });
-        return finish({ ok: true, status: "satisfied", runtime: runtimeIdentity });
-      }
-      if (isAborted(options.signal)) return cancel("the install was cancelled after validation");
-      const switched = await switchCurrent(parents, temporary, currentPath, reusableRelative, rename);
-      if (switched !== undefined) return failed(switched);
-      // The switch is the last await: a moved parent now means the public link may point into a tree
-      // this install never built, so the run refuses instead of reporting success.
-      const drift = verify();
-      if (drift !== undefined) return finish({ ...drift, recovery: [currentPath, reusablePath] });
-      inUse.add(reusablePath);
-      if (previousPath !== undefined) inUse.delete(join(releasesParent, previousPath));
-      return finish({ ok: true, status: "installed", runtime: runtimeIdentity });
     }
 
     // A recovery tree with no usable release is the only surviving runtime: never pathname residue.
@@ -1285,17 +1324,13 @@ async function installUnderLease(
     const anchored = anchorDirectory(staging, "staging directory");
     if ("ok" in anchored) return failed(anchored);
     stagingAnchor = anchored;
-    try {
-      writeStagingMarker(staging, target, expectedSha256, transaction);
-    } catch (error) {
-      return failed(refuse("NODE_RUNTIME_FAILED", `writing the staging marker failed: ${causeOf(error)}`));
-    }
 
     const downloaded = await downloadArchive(
       options.fetchArchive ?? defaultFetch,
       nodeArchiveUrl(target),
       archivePath,
       options.signal,
+      downloadDeadlineMs,
       (owned) => {
         ownArchive = owned;
       },
@@ -1323,6 +1358,8 @@ async function installUnderLease(
 
       const executable = stagedExecutable(staging);
       if (!executable.ok) return failed(executable);
+      const npm = npmCliRefusal(staging);
+      if (npm !== undefined) return failed(npm);
 
       // Candidate bytes run only now, after the archive matched its committed digest.
       const probed = await probeNode(join(staging, ...NODE_EXECUTABLE.split("/")), deadlineMs, options.signal);
@@ -1379,14 +1416,13 @@ async function installUnderLease(
           ],
         });
       }
-      // The release the switch replaced stays complete on disk but is no longer selected; it is
-      // operator cleanup now, so it is reported like every other pre-existing entry.
-      if (previousPath !== undefined) inUse.delete(join(releasesParent, previousPath));
+      // The release the switch replaced stays complete on disk but is no longer selected; every
+      // pre-existing entry is operator cleanup now, so it is reported like the rest.
       const residue = settle();
       return finish({
         ok: true,
         status: "installed",
-        runtime: runtimeIdentity,
+        runtime: identityOf(publicationPath, target, expectedSha256),
         ...(residue.cleanup.length === 0 ? {} : { cleanup: residue.cleanup }),
         ...(residue.recovery.length === 0 ? {} : { recovery: residue.recovery }),
       });

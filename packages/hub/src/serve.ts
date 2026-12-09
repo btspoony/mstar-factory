@@ -937,10 +937,15 @@ export async function serveMain(options: ServeOptions): Promise<number> {
   // 1–2: the one shared state directory; nothing else is created when it is invalid.
   const state = resolveStateDir(env.MSTAR_HUB_STATE_DIR);
   if (!state.ok) return fail(`hub: ${state.code}: ${state.message}`);
-  try {
-    ensureStateDir(state.dir);
-  } catch (cause) {
-    return fail(`hub: HUB_STATE_DIR_UNWRITABLE: ${reason(cause)}`);
+  // Production lets the owned installer create and tighten the state directory under its lease: it
+  // refuses a linked or foreign path without following it, where `ensureStateDir` would chmod the
+  // referent. `pnpm dev` skips the installer, so it still provisions the directory it needs itself.
+  if (!options.assertRuntime) {
+    try {
+      ensureStateDir(state.dir);
+    } catch (cause) {
+      return fail(`hub: HUB_STATE_DIR_UNWRITABLE: ${reason(cause)}`);
+    }
   }
 
   let port: number;

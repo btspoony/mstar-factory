@@ -93,6 +93,11 @@ export function nodeFixtureEntries(script: string): readonly TarFixtureEntry[] {
     { name: `${FIXTURE_ROOT}/bin/node`, mode: 0o755, data: script },
     { name: `${FIXTURE_ROOT}/LICENSE`, mode: 0o644, data: "fixture license\n" },
     {
+      name: `${FIXTURE_ROOT}/lib/node_modules/npm/bin/npm-cli.js`,
+      mode: 0o644,
+      data: "// fixture npm\n",
+    },
+    {
       name: `${FIXTURE_ROOT}/lib/node_modules/example/lib/deeply/nested/path/that/exceeds/one/hundred/characters/module.js`,
       mode: 0o644,
       data: "export {};\n",
