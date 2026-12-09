@@ -3,7 +3,6 @@ import {
   chmodSync,
   closeSync,
   createReadStream,
-  existsSync,
   fchmodSync,
   lstatSync,
   mkdirSync,
@@ -11,6 +10,7 @@ import {
   readFileSync,
   readSync,
   readdirSync,
+  readlinkSync,
   renameSync,
   rmSync,
   symlinkSync,
@@ -19,7 +19,7 @@ import {
   type Stats,
 } from "node:fs";
 import { createGunzip } from "node:zlib";
-import { dirname, isAbsolute, join, normalize, relative, sep } from "node:path";
+import { isAbsolute, join, relative, sep } from "node:path";
 import { collectTree, isAborted, launchTree, OUTPUT_LIMIT_BYTES, type TreeChild } from "./dsh/process.ts";
 import { redact } from "./dsh/redact.ts";
 
@@ -46,11 +46,15 @@ const NODE_DIST_BASE = `https://nodejs.org/dist/v${NODE_RUNTIME_PIN.version}`;
 
 /** The install unit inside `<state dir>/runtime`, beside the dsh runtime. */
 export const NODE_RUNTIME_DIR = "runtime";
+/** The public path: an owned link into one complete `releases/<version>-<digest>` directory. */
 export const NODE_INSTALL_DIR = "node";
+export const NODE_RELEASES_DIR = "releases";
 /** Stored by the installer and re-read on every install; a marker alone never reports satisfied. */
 export const NODE_MARKER = ".mstar-node-runtime.json";
 export const NODE_LOCK = ".node-install.lock";
 export const NODE_STAGING_PREFIX = ".node-staging-";
+export const NODE_SWITCH_PREFIX = ".node-current-";
+/** Legacy recovery directories: preserved and reported, never removed by filename. */
 export const NODE_OLD_PREFIX = "node.old-";
 export const NODE_EXECUTABLE = "bin/node";
 
@@ -120,6 +124,8 @@ export type NodeRuntimeResult =
       readonly status: "installed" | "satisfied";
       readonly runtime: NodeRuntimeIdentity;
       readonly cleanup?: readonly string[];
+      /** Unconfirmed paths kept on purpose: legacy recovery trees and foreign release entries. */
+      readonly recovery?: readonly string[];
     }
   | NodeRuntimeRefusal;
 
@@ -140,8 +146,13 @@ export interface NodeRuntimeOptions {
   readonly expectedSha256?: string;
   /** Deterministic cleanup-failure seam; production is `rmSync`. */
   readonly remove?: (path: string) => void;
-  /** Atomic-publication seam; production is `renameSync`. */
-  readonly rename?: (from: string, to: string) => void;
+  /** Atomic-publication seam; production is `renameSync` (may be awaited so a test can force overlap). */
+  readonly rename?: (from: string, to: string) => void | Promise<void>;
+  /**
+   * Tests only: runs after the archive digest matched and before extraction, to prove extraction
+   * consumes the already-open descriptor rather than the pathname.
+   */
+  readonly afterVerified?: (archivePath: string) => void;
   readonly probeDeadlineMs?: number;
 }
 
@@ -188,8 +199,18 @@ function fileDigest(path: string): string {
   return hash.digest("hex");
 }
 
-function readable(error: unknown, path: string): string {
-  return `${path}: ${causeOf(error)}`;
+/** Streaming SHA-256 of the archive through the descriptor extraction will read. */
+function digestOfFd(fd: number, size: number): string {
+  const hash = createHash("sha256");
+  const chunk = Buffer.allocUnsafe(64 * 1024);
+  let offset = 0;
+  while (offset < size) {
+    const read = readSync(fd, chunk, 0, Math.min(chunk.length, size - offset), offset);
+    if (read <= 0) break;
+    hash.update(chunk.subarray(0, read));
+    offset += read;
+  }
+  return hash.digest("hex");
 }
 
 function statsOf(path: string): Stats | undefined {
@@ -199,6 +220,179 @@ function statsOf(path: string): Stats | undefined {
     if (codeOf(error) === "ENOENT") return undefined;
     throw error;
   }
+}
+
+/** One private directory this installer owns, pinned by device and inode. */
+interface Anchor {
+  readonly path: string;
+  readonly dev: number;
+  readonly ino: number;
+}
+
+/**
+ * Creates a private directory or refuses: a link, a foreign owner or a non-directory at an owned
+ * path is never followed, and an existing directory is tightened to 0o700.
+ */
+function anchorDirectory(path: string, label: string): Anchor | NodeRuntimeRefusal {
+  let stats = statsOf(path);
+  if (stats === undefined) {
+    try {
+      mkdirSync(path, { mode: 0o700 });
+    } catch (error) {
+      return refuse("NODE_RUNTIME_FAILED", `creating ${label} ${path} failed: ${causeOf(error)}`);
+    }
+    stats = statsOf(path);
+    if (stats === undefined) return refuse("NODE_RUNTIME_FAILED", `creating ${label} ${path} left nothing behind`);
+  }
+  if (stats.isSymbolicLink()) return refuse("NODE_RUNTIME_PATH_UNSAFE", `${label} ${path} is a symbolic link`);
+  if (!stats.isDirectory()) return refuse("NODE_RUNTIME_PATH_UNSAFE", `${label} ${path} is not a directory`);
+  const uid = process.getuid?.();
+  if (uid !== undefined && stats.uid !== uid) {
+    return refuse("NODE_RUNTIME_PATH_UNSAFE", `${label} ${path} belongs to uid ${stats.uid}, not ${uid}`);
+  }
+  if ((stats.mode & 0o777) !== 0o700) {
+    try {
+      chmodSync(path, 0o700);
+    } catch (error) {
+      return refuse("NODE_RUNTIME_PATH_UNSAFE", `tightening ${label} ${path} to 0700 failed: ${causeOf(error)}`);
+    }
+  }
+  return { path, dev: stats.dev, ino: stats.ino };
+}
+
+/** The anchor still names the directory it captured; a replacement by another path is refused. */
+function anchorMismatch(anchor: Anchor, label: string): NodeRuntimeRefusal | undefined {
+  const stats = statsOf(anchor.path);
+  if (stats === undefined) return refuse("NODE_RUNTIME_PATH_UNSAFE", `${label} ${anchor.path} disappeared`);
+  if (stats.isSymbolicLink() || !stats.isDirectory()) return refuse("NODE_RUNTIME_PATH_UNSAFE", `${label} ${anchor.path} was replaced`);
+  if (stats.dev !== anchor.dev || stats.ino !== anchor.ino) {
+    return refuse("NODE_RUNTIME_PATH_UNSAFE", `${label} ${anchor.path} was replaced`);
+  }
+  return undefined;
+}
+
+interface Parents {
+  readonly state: Anchor;
+  readonly runtime: Anchor;
+  readonly releases: Anchor;
+}
+
+/** `<state dir>`, `<state dir>/runtime` and `<state dir>/runtime/releases`, all anchored and private. */
+function prepareParents(stateDir: string): Parents | NodeRuntimeRefusal {
+  try {
+    mkdirSync(stateDir, { recursive: true, mode: 0o700 });
+  } catch (error) {
+    return refuse("NODE_RUNTIME_FAILED", `creating the state directory ${stateDir} failed: ${causeOf(error)}`);
+  }
+  const state = anchorDirectory(stateDir, "state directory");
+  if ("ok" in state) return state;
+  const runtimePath = join(state.path, NODE_RUNTIME_DIR);
+  const runtime = anchorDirectory(runtimePath, "runtime parent");
+  if ("ok" in runtime) return runtime;
+  const releases = anchorDirectory(join(runtime.path, NODE_RELEASES_DIR), "releases parent");
+  if ("ok" in releases) return releases;
+  return { state, runtime, releases };
+}
+
+function verifyParents(parents: Parents): NodeRuntimeRefusal | undefined {
+  return (
+    anchorMismatch(parents.state, "state directory") ??
+    anchorMismatch(parents.runtime, "runtime parent") ??
+    anchorMismatch(parents.releases, "releases parent")
+  );
+}
+
+type CurrentEntry =
+  | { readonly kind: "none" }
+  | { readonly kind: "link"; readonly target: string }
+  | { readonly kind: "other"; readonly path: string };
+
+/** The public path is read as a link: never followed, and never trusted for another shape. */
+function currentEntry(path: string): CurrentEntry | NodeRuntimeRefusal {
+  const stats = statsOf(path);
+  if (stats === undefined) return { kind: "none" };
+  if (!stats.isSymbolicLink()) return { kind: "other", path };
+  try {
+    return { kind: "link", target: readlinkSync(path) };
+  } catch (error) {
+    return refuse("NODE_RUNTIME_PATH_UNSAFE", `reading the current runtime link ${path} failed: ${causeOf(error)}`);
+  }
+}
+
+/** A previous current-target contributes one release name; anything else is not ours to keep. */
+function releaseNameOf(target: string): string | undefined {
+  const match = /^releases\/([^/]+)$/.exec(target);
+  return match?.[1];
+}
+
+/** Legacy `node.old-*` paths: preserved because only their filename claims they are disposable. */
+function legacyRecovery(runtimeParent: string): readonly string[] {
+  return readdirSync(runtimeParent)
+    .filter((name) => name.startsWith(NODE_OLD_PREFIX))
+    .map((name) => join(runtimeParent, name));
+}
+
+/**
+ * Removes releases this installer proves owned: our marker for this version and target. The current
+ * and previous releases are kept; anything unconfirmed is preserved and reported.
+ */
+function pruneReleases(
+  releasesParent: string,
+  target: NodeRuntimeTarget,
+  keep: ReadonlySet<string>,
+  remove: (path: string) => void,
+): { readonly cleanup: readonly string[]; readonly recovery: readonly string[] } {
+  const disposable: string[] = [];
+  const recovery: string[] = [];
+  for (const name of readdirSync(releasesParent)) {
+    if (keep.has(name) || name.startsWith(NODE_STAGING_PREFIX)) continue;
+    const path = join(releasesParent, name);
+    const stats = statsOf(path);
+    if (stats === undefined) continue;
+    const marker = stats.isDirectory() ? readMarker(path) : undefined;
+    if (marker !== undefined && marker.version === NODE_RUNTIME_PIN.version && marker.target === target) {
+      disposable.push(path);
+    } else {
+      recovery.push(path);
+    }
+  }
+  return { cleanup: removeOwned(disposable, remove), recovery };
+}
+
+/**
+ * Replaces the public link in one rename. The previous release stays complete and reachable, so a
+ * consumer never observes a missing executable and a crash leaves the prior release selected.
+ */
+async function switchCurrent(
+  runtimeParent: string,
+  currentPath: string,
+  target: string,
+  rename: (from: string, to: string) => void | Promise<void>,
+): Promise<NodeRuntimeRefusal | undefined> {
+  const temporary = join(runtimeParent, `${NODE_SWITCH_PREFIX}${process.pid}`);
+  if (statsOf(temporary) !== undefined) {
+    try {
+      rmSync(temporary, { force: true });
+    } catch (error) {
+      return refuse("NODE_RUNTIME_PUBLISH_FAILED", `removing ${temporary} failed: ${causeOf(error)}`);
+    }
+  }
+  try {
+    symlinkSync(target, temporary);
+  } catch (error) {
+    return refuse("NODE_RUNTIME_PUBLISH_FAILED", `creating ${temporary} failed: ${causeOf(error)}`);
+  }
+  try {
+    await rename(temporary, currentPath);
+  } catch (error) {
+    try {
+      rmSync(temporary, { force: true });
+    } catch {
+      // The temporary link is our own residue; the switch refusal is the primary outcome.
+    }
+    return refuse("NODE_RUNTIME_PUBLISH_FAILED", `switching ${currentPath} failed: ${causeOf(error)}`);
+  }
+  return undefined;
 }
 
 /**
@@ -375,36 +569,71 @@ function removeOwned(
 interface Downloaded {
   readonly ok: true;
   readonly sha256: string;
+  /** Kept open so hashing and extraction consume the same bytes, not a replaceable pathname. */
+  readonly fd: number;
+  readonly size: number;
 }
 
-/** Streams the archive to a private staging file while hashing; nothing is extracted before it matches. */
-async function streamArchive(
-  source: AsyncIterable<Uint8Array>,
+/**
+ * Fetches and classifies the initial response itself: a DNS/TLS/HTTP/body failure or an abort while
+ * waiting for the first byte is the same named refusal as a failure mid-stream.
+ */
+async function downloadArchive(
+  fetchArchive: ArchiveFetch,
+  url: string,
   destination: string,
   signal: AbortSignal | undefined,
 ): Promise<Downloaded | NodeRuntimeRefusal> {
-  const hash = createHash("sha256");
+  let source: AsyncIterable<Uint8Array>;
+  try {
+    source = await fetchArchive(url, signal);
+  } catch (error) {
+    if (isAborted(signal)) return refuse("NODE_RUNTIME_CANCELLED", "the download was cancelled before the response arrived");
+    return refuse("NODE_RUNTIME_DOWNLOAD_FAILED", `${url}: ${causeOf(error)}`);
+  }
+  return streamArchive(source, destination, url, signal);
+}
+
+/** Streams the archive into a private file, then digests that same open descriptor. */
+async function streamArchive(
+  source: AsyncIterable<Uint8Array>,
+  destination: string,
+  url: string,
+  signal: AbortSignal | undefined,
+): Promise<Downloaded | NodeRuntimeRefusal> {
   let fd: number;
   try {
-    fd = openSync(destination, "wx", 0o600);
+    fd = openSync(destination, "wx+", 0o600);
   } catch (error) {
     return refuse("NODE_RUNTIME_FAILED", `creating ${destination} failed: ${causeOf(error)}`);
   }
+  let size = 0;
   try {
     for await (const chunk of source) {
-      if (isAborted(signal)) return refuse("NODE_RUNTIME_CANCELLED", "the download was cancelled");
+      if (isAborted(signal)) {
+        closeSync(fd);
+        return refuse("NODE_RUNTIME_CANCELLED", "the download was cancelled");
+      }
       const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-      hash.update(bytes);
+      if (bytes.length === 0) continue;
       writeSync(fd, bytes);
+      size += bytes.length;
     }
   } catch (error) {
-    if (isAborted(signal)) return refuse("NODE_RUNTIME_CANCELLED", "the download was cancelled");
-    return refuse("NODE_RUNTIME_DOWNLOAD_FAILED", causeOf(error));
-  } finally {
     closeSync(fd);
+    if (isAborted(signal)) return refuse("NODE_RUNTIME_CANCELLED", "the download was cancelled");
+    return refuse("NODE_RUNTIME_DOWNLOAD_FAILED", `${url}: ${causeOf(error)}`);
   }
-  if (isAborted(signal)) return refuse("NODE_RUNTIME_CANCELLED", "the download was cancelled");
-  return { ok: true, sha256: hash.digest("hex") };
+  if (isAborted(signal)) {
+    closeSync(fd);
+    return refuse("NODE_RUNTIME_CANCELLED", "the download was cancelled");
+  }
+  try {
+    return { ok: true, sha256: digestOfFd(fd, size), fd, size };
+  } catch (error) {
+    closeSync(fd);
+    return refuse("NODE_RUNTIME_DOWNLOAD_FAILED", `${url}: ${causeOf(error)}`);
+  }
 }
 
 type TarKind = "file" | "directory" | "symlink";
@@ -477,13 +706,21 @@ function tarHeader(block: Buffer, expectedRoot: string): TarHeader | NodeRuntime
   return refuse("NODE_RUNTIME_ARCHIVE_UNSAFE", `refusing archive entry ${JSON.stringify(full)} of unsupported type ${JSON.stringify(type)}`);
 }
 
-/** Creates missing parents one segment at a time, refusing any existing ancestor that is not a directory. */
-function makeParents(root: string, rel: string): NodeRuntimeRefusal | undefined {
+/**
+ * Creates missing parents one segment at a time, refusing any existing ancestor that is not a
+ * directory and any ancestor the archive declared as a link it has not created yet.
+ */
+function makeParents(root: string, rel: string, linkRels: ReadonlySet<string>): NodeRuntimeRefusal | undefined {
   const parts = rel.split("/");
   parts.pop();
+  const prefix: string[] = [];
   let current = root;
   for (const part of parts) {
+    prefix.push(part);
     current = join(current, part);
+    if (linkRels.has(prefix.join("/"))) {
+      return refuse("NODE_RUNTIME_ARCHIVE_UNSAFE", `${current} is a symbolic link; the archive may not write through it`);
+    }
     const stats = statsOf(current);
     if (stats === undefined) {
       mkdirSync(current, { mode: 0o755 });
@@ -497,27 +734,62 @@ function makeParents(root: string, rel: string): NodeRuntimeRefusal | undefined 
   return undefined;
 }
 
-/** A link may only name a target that stays inside the extracted root. */
-function linkTarget(rel: string, link: string): string | undefined {
+/** Rejects a link whose text cannot be a contained relative path; the graph walk follows. */
+function linkText(link: string): string | undefined {
   if (link === "" || link.includes("\0") || link.includes("\\") || isAbsolute(link) || /^[A-Za-z]:/.test(link)) {
     return undefined;
   }
-  const resolved = normalize(join(dirname(rel), link));
-  if (resolved === ".." || resolved.startsWith("../") || resolved.includes("/../")) return undefined;
-  return resolved;
+  return link;
+}
+
+/**
+ * The complete resolution of one archive link: every linked component is followed, so a link whose
+ * text is lexically inside the root cannot escape by traversing another link. `undefined` means the
+ * walk left the root or revisited a link.
+ */
+function resolveArchiveLink(rel: string, links: ReadonlyMap<string, string>): readonly string[] | undefined {
+  const visiting = new Set<string>([rel]);
+  const walk = (start: readonly string[], text: string): string[] | undefined => {
+    const parts = [...start];
+    for (const part of text.split("/")) {
+      if (part === "" || part === ".") continue;
+      if (part === "..") {
+        if (parts.length === 0) return undefined;
+        parts.pop();
+        continue;
+      }
+      parts.push(part);
+      const candidate = parts.join("/");
+      const nested = links.get(candidate);
+      if (nested === undefined) continue;
+      if (visiting.has(candidate)) return undefined;
+      visiting.add(candidate);
+      const resolved = walk(parts.slice(0, -1), nested);
+      visiting.delete(candidate);
+      if (resolved === undefined) return undefined;
+      parts.length = 0;
+      parts.push(...resolved);
+    }
+    return parts;
+  };
+  const text = links.get(rel);
+  if (text === undefined) return undefined;
+  return walk(rel.split("/").slice(0, -1), text);
 }
 
 /**
  * Extracts the verified archive into an empty staging root, accepting only the expected root
- * directory with regular files, directories and relative links. A streamed gunzip keeps memory flat
- * even for the ~120 MB interpreter; entry bytes are written as they arrive.
+ * directory with regular files, directories and relative links. Extraction reads the descriptor the
+ * digest was computed from, so a pathname swap cannot change the consumed bytes. Links are collected
+ * and materialised only after the whole graph is proved contained.
  */
 async function extractNodeArchive(
   archivePath: string,
+  archiveFd: number,
+  archiveSize: number,
   staging: string,
   expectedRoot: string,
 ): Promise<{ readonly ok: true } | NodeRuntimeRefusal> {
-  mkdirSync(staging, { mode: 0o700 });
   let entries = 0;
   let extracted = 0;
   let buffer: Buffer<ArrayBufferLike> = Buffer.alloc(0);
@@ -529,6 +801,8 @@ async function extractNodeArchive(
   let padding = 0;
   let currentPath = "";
   let size = 0;
+  const links = new Map<string, string>();
+  const linkRels = new Set<string>();
 
   const closeOpen = (): void => {
     if (fd === undefined) return;
@@ -541,7 +815,12 @@ async function extractNodeArchive(
   };
 
   try {
-    const stream = createReadStream(archivePath).pipe(createGunzip());
+    const stream = createReadStream(archivePath, {
+      fd: archiveFd,
+      start: 0,
+      end: Math.max(0, archiveSize - 1),
+      autoClose: false,
+    }).pipe(createGunzip());
     for await (const chunk of stream) {
       if (ended) break;
       buffer = buffer.length === 0 ? (chunk as Buffer<ArrayBufferLike>) : Buffer.concat([buffer, chunk as Buffer<ArrayBufferLike>]);
@@ -598,10 +877,13 @@ async function extractNodeArchive(
           );
         }
         if (header.rel !== "") {
-          const parents = makeParents(staging, header.rel);
+          const parents = makeParents(staging, header.rel, linkRels);
           if (parents !== undefined) return parents;
           const destination = join(staging, ...header.rel.split("/"));
           if (header.kind === "directory") {
+            if (linkRels.has(header.rel)) {
+              return refuse("NODE_RUNTIME_ARCHIVE_UNSAFE", `the archive repeats ${header.rel}`);
+            }
             const stats = statsOf(destination);
             if (stats === undefined) {
               mkdirSync(destination, { mode: header.mode });
@@ -610,16 +892,19 @@ async function extractNodeArchive(
               return refuse("NODE_RUNTIME_ARCHIVE_UNSAFE", `${destination} is not a directory`);
             } else chmodSync(destination, header.mode);
           } else if (header.kind === "symlink") {
-            const target = linkTarget(header.rel, header.link);
-            if (target === undefined) {
-              return refuse("NODE_RUNTIME_ARCHIVE_UNSAFE", `${header.rel} links outside the archive root`);
+            const text = linkText(header.link);
+            if (text === undefined) {
+              return refuse("NODE_RUNTIME_ARCHIVE_UNSAFE", `${header.rel} names an absolute or unreadable link target`);
             }
-            try {
-              symlinkSync(header.link, destination);
-            } catch (error) {
-              return refuse("NODE_RUNTIME_ARCHIVE_UNSAFE", `creating the link ${destination} failed: ${causeOf(error)}`);
+            if (linkRels.has(header.rel) || statsOf(destination) !== undefined) {
+              return refuse("NODE_RUNTIME_ARCHIVE_UNSAFE", `the archive repeats ${header.rel}`);
             }
+            links.set(header.rel, text);
+            linkRels.add(header.rel);
           } else {
+            if (linkRels.has(header.rel)) {
+              return refuse("NODE_RUNTIME_ARCHIVE_UNSAFE", `the archive repeats ${header.rel}`);
+            }
             extracted += header.size;
             if (extracted > MAX_EXTRACT_BYTES) {
               return refuse("NODE_RUNTIME_ARCHIVE_UNSAFE", `the archive expands beyond ${MAX_EXTRACT_BYTES} bytes`);
@@ -653,6 +938,21 @@ async function extractNodeArchive(
   // A truncated archive ends mid-entry; the entry count alone cannot prove the tree is complete.
   if (state === "data" || state === "pad") {
     return refuse("NODE_RUNTIME_ARCHIVE_UNSAFE", "the archive ended inside an entry");
+  }
+  // One link may be contained lexically while its target traverses another link; only the resolved
+  // graph proves containment, so nothing is created until every link resolves inside the root.
+  for (const rel of links.keys()) {
+    if (resolveArchiveLink(rel, links) === undefined) {
+      return refuse("NODE_RUNTIME_ARCHIVE_UNSAFE", `${rel} links outside the archive root or loops`);
+    }
+  }
+  for (const [rel, text] of links) {
+    const destination = join(staging, ...rel.split("/"));
+    try {
+      symlinkSync(text, destination);
+    } catch (error) {
+      return refuse("NODE_RUNTIME_ARCHIVE_UNSAFE", `creating the link ${destination} failed: ${causeOf(error)}`);
+    }
   }
   return { ok: true };
 }
@@ -705,6 +1005,8 @@ async function publishedState(
   deadlineMs: number,
   signal: AbortSignal | undefined,
 ): Promise<"satisfied" | "incomplete" | NodeRuntimeRefusal> {
+  const rootStats = statsOf(root);
+  if (rootStats === undefined || rootStats.isSymbolicLink() || !rootStats.isDirectory()) return "incomplete";
   const marker = readMarker(root);
   if (
     marker === undefined ||
@@ -725,10 +1027,11 @@ async function publishedState(
 }
 
 /**
- * Installs and publishes the one exact Node build under `<stateDir>/runtime/node`. An already valid
- * runtime is reported satisfied without a download; a changed, corrupt or missing one is rebuilt from
- * the same verified archive. The lease, staging and publication are one unit, and no candidate byte
- * is ever executed before its SHA-256 matches the committed value.
+ * Installs the one exact Node build as `<stateDir>/runtime/releases/<version>-<digest>` and selects it
+ * by atomically renaming the owned `<stateDir>/runtime/node` symlink. An already valid selection is
+ * reported satisfied without a download; a changed, corrupt or missing one is rebuilt from the same
+ * verified archive. A crash before the switch leaves the previous release selected, and no candidate
+ * byte is ever executed before its archive SHA-256 matches the committed value.
  */
 export async function installNodeRuntime(options: NodeRuntimeOptions): Promise<NodeRuntimeResult> {
   const platform = options.platform ?? process.platform;
@@ -746,48 +1049,61 @@ export async function installNodeRuntime(options: NodeRuntimeOptions): Promise<N
   const remove = options.remove ?? defaultRemove;
   const rename = options.rename ?? renameSync;
   const deadlineMs = options.probeDeadlineMs ?? PROBE_DEADLINE_MS;
-  const runtimeParent = join(options.stateDir, NODE_RUNTIME_DIR);
-  const root = join(runtimeParent, NODE_INSTALL_DIR);
-  const staging = join(runtimeParent, `${NODE_STAGING_PREFIX}${process.pid}`);
+  const expectedSha256 = options.expectedSha256 ?? NODE_RUNTIME_PIN.archives[target];
+  const parents = prepareParents(options.stateDir);
+  if ("ok" in parents) return parents;
+  const runtimeParent = parents.runtime.path;
+  const releasesParent = parents.releases.path;
+  const currentPath = nodeRuntimeRoot(options.stateDir);
+  const releaseName = `${NODE_RUNTIME_PIN.version}-${expectedSha256}`;
+  const releaseRelative = join(NODE_RELEASES_DIR, releaseName);
+  const releasePath = join(releasesParent, releaseName);
+  const staging = join(releasesParent, `${NODE_STAGING_PREFIX}${process.pid}`);
   const archivePath = `${staging}.tar.gz`;
   const own = (): readonly string[] => [staging, archivePath];
-
-  try {
-    mkdirSync(runtimeParent, { recursive: true, mode: 0o700 });
-  } catch (error) {
-    return refuse("NODE_RUNTIME_FAILED", `creating ${runtimeParent} failed: ${causeOf(error)}`);
-  }
+  const runtimeIdentity = identityOf(currentPath, target, expectedSha256);
 
   const lock = acquireLock(runtimeParent, remove);
   if ("ok" in lock) return lock;
-  const expectedSha256 = options.expectedSha256 ?? NODE_RUNTIME_PIN.archives[target];
-  const runtimeIdentity = identityOf(root, target, expectedSha256);
   const finish = (result: NodeRuntimeResult): NodeRuntimeResult =>
     withLeaseResidue(result, releaseLock(runtimeParent, lock.token, remove));
   const cancel = (detail: string): NodeRuntimeResult => {
     const cleanup = removeOwned(own(), remove);
     return finish({ ...refuse("NODE_RUNTIME_CANCELLED", detail), ...(cleanup.length === 0 ? {} : { cleanup }) });
   };
+  let stagingAnchor: Anchor | undefined;
+  const verify = (): NodeRuntimeRefusal | undefined =>
+    verifyParents(parents) ?? (stagingAnchor === undefined ? undefined : anchorMismatch(stagingAnchor, "staging directory"));
+  const failed = (result: NodeRuntimeRefusal): NodeRuntimeResult => {
+    const cleanup = [...new Set([...(result.cleanup ?? []), ...removeOwned(own(), remove)])];
+    return finish({ ...result, ...(cleanup.length === 0 ? {} : { cleanup }) });
+  };
 
   try {
-    // A published root that is a link or not a directory is never followed or replaced silently.
-    const rootStats = statsOf(root);
-    if (rootStats !== undefined) {
-      if (rootStats.isSymbolicLink()) {
-        return finish(refuse("NODE_RUNTIME_PATH_UNSAFE", `${root} is a symbolic link`));
-      }
-      if (!rootStats.isDirectory()) {
-        return finish(refuse("NODE_RUNTIME_PATH_UNSAFE", `${root} is not a directory`));
-      }
+    const current = currentEntry(currentPath);
+    if (!("kind" in current)) return finish(current);
+    if (current.kind === "other") {
+      return finish({
+        ...refuse("NODE_RUNTIME_PATH_UNSAFE", `${current.path} is not the owned current link; it is preserved for review`),
+        recovery: [current.path],
+      });
     }
 
-    // Any staging entry from a crashed installer is this Hub's own; only this call may remove it.
-    const leftovers = readdirSync(runtimeParent).filter((name) => name.startsWith(NODE_STAGING_PREFIX));
+    // Staging residue from a crashed installer is this Hub's own; a foreign entry is kept and named.
+    const leftovers = readdirSync(releasesParent)
+      .filter((name) => name.startsWith(NODE_STAGING_PREFIX))
+      .map((name) => join(releasesParent, name));
     if (leftovers.length > 0) {
-      const kept = removeOwned(
-        leftovers.map((name) => join(runtimeParent, name)),
-        remove,
-      );
+      const uid = process.getuid?.();
+      const ours: string[] = [];
+      const foreign: string[] = [];
+      for (const path of leftovers) {
+        const stats = statsOf(path);
+        if (stats === undefined) continue;
+        if (uid === undefined || stats.uid === uid) ours.push(path);
+        else foreign.push(path);
+      }
+      const kept = [...foreign, ...removeOwned(ours, remove)];
       if (kept.length > 0) {
         return finish({
           ...refuse("NODE_RUNTIME_CLEANUP_FAILED", `staging residue could not be removed: ${kept.join(", ")}`),
@@ -797,144 +1113,143 @@ export async function installNodeRuntime(options: NodeRuntimeOptions): Promise<N
     }
     if (isAborted(options.signal)) return cancel("the install was cancelled before validation");
 
-    // Idempotence is proved by content, never by the marker or the directory alone.
-    if (rootStats !== undefined) {
-      const published = await publishedState(root, target, expectedSha256, deadlineMs, options.signal);
+    const recovery = legacyRecovery(runtimeParent);
+    const previousName = current.kind === "link" ? releaseNameOf(current.target) : undefined;
+
+    // Idempotence is proved by the selected release's content, never by the link or marker alone.
+    if (current.kind === "link" && current.target === releaseRelative) {
+      const published = await publishedState(releasePath, target, expectedSha256, deadlineMs, options.signal);
       if (typeof published !== "string") return finish(published);
       if (published === "satisfied") {
-        const aged = readdirSync(runtimeParent)
-          .filter((name) => name.startsWith(NODE_OLD_PREFIX))
-          .map((name) => join(runtimeParent, name));
-        const cleanup = removeOwned(aged, remove);
         return finish({
           ok: true,
           status: "satisfied",
           runtime: runtimeIdentity,
-          ...(cleanup.length === 0 ? {} : { cleanup }),
+          ...(recovery.length === 0 ? {} : { recovery }),
         });
       }
       if (isAborted(options.signal)) return cancel("the install was cancelled after validation");
     }
 
-    // An old copy with no published root is the only surviving runtime: never automatic residue.
-    const awaitingRecovery =
-      rootStats === undefined
-        ? readdirSync(runtimeParent)
-            .filter((name) => name.startsWith(NODE_OLD_PREFIX))
-            .map((name) => join(runtimeParent, name))
-        : [];
-    if (awaitingRecovery.length > 0) {
-      return finish({
-        ...refuse(
-          "NODE_RUNTIME_PUBLISH_FAILED",
-          `a previous runtime is awaiting recovery: ${awaitingRecovery.join(", ")}`,
-        ),
-        recovery: awaitingRecovery,
-      });
-    }
-
-    const source = (options.fetchArchive ?? defaultFetch)(nodeArchiveUrl(target), options.signal);
-    const downloaded = await streamArchive(await source, archivePath, options.signal);
-    if (!downloaded.ok) {
-      return finish({ ...downloaded, ...(removeOwned(own(), remove).length === 0 ? {} : { cleanup: removeOwned(own(), remove) }) });
-    }
-    if (downloaded.sha256 !== expectedSha256) {
-      const cleanup = removeOwned(own(), remove);
-      return finish({
-        ...refuse(
-          "NODE_RUNTIME_CHECKSUM_MISMATCH",
-          `expected ${expectedSha256}, downloaded ${downloaded.sha256}`,
-        ),
-        ...(cleanup.length === 0 ? {} : { cleanup }),
-      });
-    }
-    if (isAborted(options.signal)) return cancel("the install was cancelled before extraction");
-
-    const archiveRoot = `node-v${NODE_RUNTIME_PIN.version}-${target}`;
-    const extracted = await extractNodeArchive(archivePath, staging, archiveRoot);
-    if (!extracted.ok) {
-      const cleanup = removeOwned(own(), remove);
-      return finish({ ...extracted, ...(cleanup.length === 0 ? {} : { cleanup }) });
-    }
-    const executable = stagedExecutable(staging);
-    if (!executable.ok) {
-      const cleanup = removeOwned(own(), remove);
-      return finish({ ...executable, ...(cleanup.length === 0 ? {} : { cleanup }) });
-    }
-
-    // Candidate bytes run only now, after the archive matched its committed digest.
-    const probed = await probeNode(join(staging, ...NODE_EXECUTABLE.split("/")), deadlineMs, options.signal);
-    if (!probed.ok) {
-      const cleanup = removeOwned(own(), remove);
-      return finish({ ...probed, ...(cleanup.length === 0 ? {} : { cleanup }) });
-    }
-    if (isAborted(options.signal)) return cancel("the install was cancelled before publication");
-
-    const marker: NodeMarker = {
-      version: NODE_RUNTIME_PIN.version,
-      target,
-      archiveSha256: expectedSha256,
-      executableSha256: executable.digest,
-    };
-    try {
-      writeFileSync(join(staging, NODE_MARKER), `${JSON.stringify(marker)}\n`, { flag: "wx", mode: 0o600 });
-    } catch (error) {
-      const cleanup = removeOwned(own(), remove);
-      return finish({
-        ...refuse("NODE_RUNTIME_FAILED", `writing the install marker failed: ${causeOf(error)}`),
-        ...(cleanup.length === 0 ? {} : { cleanup }),
-      });
-    }
-
-    // Publish atomically: the previous root is movable and disposable, the staged tree becomes the root.
-    const oldDir = join(runtimeParent, `${NODE_OLD_PREFIX}${process.pid}`);
-    let previous = false;
-    if (existsSync(root)) {
-      try {
-        rename(root, oldDir);
-        previous = true;
-      } catch (error) {
-        const cleanup = removeOwned(own(), remove);
+    // A complete release from a crash before the switch is selected without downloading again.
+    if (statsOf(releasePath) !== undefined) {
+      const published = await publishedState(releasePath, target, expectedSha256, deadlineMs, options.signal);
+      if (typeof published !== "string") return finish(published);
+      if (published === "satisfied") {
+        const switched = await switchCurrent(runtimeParent, currentPath, releaseRelative, rename);
+        if (switched !== undefined) return finish({ ...switched, ...(recovery.length === 0 ? {} : { recovery }) });
         return finish({
-          ...refuse("NODE_RUNTIME_PUBLISH_FAILED", `moving the previous runtime failed: ${causeOf(error)}`),
-          ...(cleanup.length === 0 ? {} : { cleanup }),
+          ok: true,
+          status: "installed",
+          runtime: runtimeIdentity,
+          ...(recovery.length === 0 ? {} : { recovery }),
         });
       }
     }
-    try {
-      rename(staging, root);
-    } catch (error) {
-      let detail = causeOf(error);
-      let recovery: readonly string[] = [];
-      if (previous) {
-        try {
-          rename(oldDir, root);
-        } catch (rollback) {
-          recovery = [oldDir];
-          detail += `; the previous runtime is preserved at ${oldDir}: ${causeOf(rollback)}`;
-        }
-      }
-      const cleanup = removeOwned(own(), remove);
+
+    // A recovery tree with no usable release is the only surviving runtime: never pathname residue.
+    if (current.kind === "none" && recovery.length > 0) {
       return finish({
-        ...refuse("NODE_RUNTIME_PUBLISH_FAILED", `publishing the staged runtime failed: ${detail}`),
-        ...(cleanup.length === 0 ? {} : { cleanup }),
-        ...(recovery.length === 0 ? {} : { recovery }),
+        ...refuse("NODE_RUNTIME_PUBLISH_FAILED", `a previous runtime is awaiting recovery: ${recovery.join(", ")}`),
+        recovery,
       });
     }
 
-    // The publication is atomic and complete; an abort can no longer undo a usable runtime.
-    const residue = [...removeOwned([archivePath], remove), ...(previous ? removeOwned([oldDir], remove) : [])];
-    return finish({
-      ok: true,
-      status: "installed",
-      runtime: runtimeIdentity,
-      ...(residue.length === 0 ? {} : { cleanup: residue }),
-    });
+    const anchored = anchorDirectory(staging, "staging directory");
+    if ("ok" in anchored) return failed(anchored);
+    stagingAnchor = anchored;
+
+    const downloaded = await downloadArchive(
+      options.fetchArchive ?? defaultFetch,
+      nodeArchiveUrl(target),
+      archivePath,
+      options.signal,
+    );
+    if (!downloaded.ok) return failed(downloaded);
+    try {
+      if (downloaded.sha256 !== expectedSha256) {
+        return failed(
+          refuse("NODE_RUNTIME_CHECKSUM_MISMATCH", `expected ${expectedSha256}, downloaded ${downloaded.sha256}`),
+        );
+      }
+      if (isAborted(options.signal)) return cancel("the install was cancelled before extraction");
+
+      const beforeExtract = verify();
+      if (beforeExtract !== undefined) return failed(beforeExtract);
+      options.afterVerified?.(archivePath);
+      const afterVerified = verify();
+      if (afterVerified !== undefined) return failed(afterVerified);
+
+      const archiveRoot = `node-v${NODE_RUNTIME_PIN.version}-${target}`;
+      const extracted = await extractNodeArchive(archivePath, downloaded.fd, downloaded.size, staging, archiveRoot);
+      if (!extracted.ok) return failed(extracted);
+      const afterExtract = verify();
+      if (afterExtract !== undefined) return failed(afterExtract);
+
+      const executable = stagedExecutable(staging);
+      if (!executable.ok) return failed(executable);
+
+      // Candidate bytes run only now, after the archive matched its committed digest.
+      const probed = await probeNode(join(staging, ...NODE_EXECUTABLE.split("/")), deadlineMs, options.signal);
+      if (!probed.ok) return failed(probed);
+      if (isAborted(options.signal)) return cancel("the install was cancelled before publication");
+      const beforePublish = verify();
+      if (beforePublish !== undefined) return failed(beforePublish);
+
+      const marker: NodeMarker = {
+        version: NODE_RUNTIME_PIN.version,
+        target,
+        archiveSha256: expectedSha256,
+        executableSha256: executable.digest,
+      };
+      try {
+        writeFileSync(join(staging, NODE_MARKER), `${JSON.stringify(marker)}\n`, { flag: "wx", mode: 0o600 });
+      } catch (error) {
+        return failed(refuse("NODE_RUNTIME_FAILED", `writing the install marker failed: ${causeOf(error)}`));
+      }
+
+      // The version-and-digest name is this publication transaction's own identity, so a stale or
+      // corrupt entry at it is this installer's to replace. Other releases are judged after the switch.
+      if (statsOf(releasePath) !== undefined) {
+        const kept = removeOwned([releasePath], remove);
+        if (kept.length > 0) {
+          return failed(refuse("NODE_RUNTIME_CLEANUP_FAILED", `the previous release could not be replaced: ${kept.join(", ")}`));
+        }
+      }
+
+      try {
+        await rename(staging, releasePath);
+      } catch (error) {
+        return failed(refuse("NODE_RUNTIME_PUBLISH_FAILED", `publishing the verified release failed: ${causeOf(error)}`));
+      }
+      stagingAnchor = undefined;
+
+      // Revalidate once more after the last await: the rename target must still be the anchored parent.
+      const beforeSwitch = verify();
+      if (beforeSwitch !== undefined) return failed({ ...beforeSwitch, recovery: [...recovery, releasePath] });
+
+      const switched = await switchCurrent(runtimeParent, currentPath, releaseRelative, rename);
+      if (switched !== undefined) return failed({ ...switched, recovery: [...recovery, releasePath] });
+
+      const keep = new Set([releaseName, ...(previousName === undefined ? [] : [previousName])]);
+      const pruned = pruneReleases(releasesParent, target, keep, remove);
+      const cleanup = [...new Set([...removeOwned([archivePath], remove), ...pruned.cleanup])];
+      const preserved = [...new Set([...recovery, ...pruned.recovery])];
+      return finish({
+        ok: true,
+        status: "installed",
+        runtime: runtimeIdentity,
+        ...(cleanup.length === 0 ? {} : { cleanup }),
+        ...(preserved.length === 0 ? {} : { recovery: preserved }),
+      });
+    } finally {
+      try {
+        closeSync(downloaded.fd);
+      } catch {
+        // Extraction never owns the descriptor; a double close is the only failure mode.
+      }
+    }
   } catch (error) {
-    const cleanup = removeOwned(own(), remove);
-    return finish({
-      ...refuse("NODE_RUNTIME_FAILED", causeOf(error)),
-      ...(cleanup.length === 0 ? {} : { cleanup }),
-    });
+    return failed(refuse("NODE_RUNTIME_FAILED", causeOf(error)));
   }
 }

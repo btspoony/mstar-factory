@@ -101,6 +101,7 @@ export async function runtimeInstallCommand(
         status: result.status,
         runtime,
         ...(result.cleanup === undefined ? {} : { cleanup: result.cleanup }),
+        ...(result.recovery === undefined ? {} : { recovery: result.recovery }),
       })}\n`,
     );
     return 0;
@@ -110,6 +111,7 @@ export async function runtimeInstallCommand(
     `executable ${runtime.executable}`,
     `archive sha256 ${runtime.archiveSha256}`,
     ...(result.cleanup ?? []).map((path) => `cleanup: ${path}`),
+    ...(result.recovery ?? []).map((path) => `recovery: ${path}`),
   ];
   out(`${redact(lines.join("\n"))}\n`);
   return 0;

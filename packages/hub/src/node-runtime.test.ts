@@ -1,4 +1,20 @@
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync, chmodSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import {
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  readlinkSync,
+  realpathSync,
+  renameSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  writeFileSync,
+  chmodSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -6,6 +22,7 @@ import {
   installNodeRuntime,
   NODE_LOCK,
   NODE_MARKER,
+  NODE_RELEASES_DIR,
   NODE_RUNTIME_PIN,
   NODE_RUNTIME_TARGETS,
   nodeArchiveUrl,
@@ -64,6 +81,15 @@ function published(dir: string): boolean {
   return existsSync(nodeRuntimeRoot(dir));
 }
 
+function releasesDir(dir: string): string {
+  return join(dir, "runtime", NODE_RELEASES_DIR);
+}
+
+/** A further build for the same target: same interpreter, one extra file, so its digest differs. */
+function variantArchive(name: string): Buffer {
+  return tarGzip([...nodeFixtureEntries(interpreterScript()), { name: `${FIXTURE_ROOT}/${name}`, mode: 0o644, data: `${name}\n` }]);
+}
+
 describe("exact Node release manifest", () => {
   it("commits the four official 24.23.0 checksums", () => {
     expect(NODE_RUNTIME_PIN.version).toBe("24.23.0");
@@ -88,7 +114,7 @@ describe("exact Node release manifest", () => {
 });
 
 describe("installNodeRuntime", () => {
-  it("installs a verified archive and preserves the executable mode", async () => {
+  it("installs a verified release and selects it through the owned current link", async () => {
     const dir = tempDir();
     const archive = tarGzip(nodeFixtureEntries(interpreterScript()));
 
@@ -97,6 +123,8 @@ describe("installNodeRuntime", () => {
     expect(result.ok).toBe(true);
     if (!result.ok) return;
     expect(result.status).toBe("installed");
+    expect(result.recovery).toBeUndefined();
+    expect(result.cleanup).toBeUndefined();
     expect(result.runtime).toEqual({
       version: "24.23.0",
       target: "darwin-arm64",
@@ -106,10 +134,13 @@ describe("installNodeRuntime", () => {
       executable: nodeRuntimeExecutable(dir),
       archiveSha256: digestOf(archive),
     });
+    const current = lstatSync(nodeRuntimeRoot(dir));
+    expect(current.isSymbolicLink()).toBe(true);
+    expect(readlinkSync(nodeRuntimeRoot(dir))).toBe(join(NODE_RELEASES_DIR, `24.23.0-${digestOf(archive)}`));
+
     const executable = statSync(nodeRuntimeExecutable(dir));
     expect(executable.isFile()).toBe(true);
     expect(executable.mode & 0o111).not.toBe(0);
-    expect(lstatSync(nodeRuntimeRoot(dir)).isDirectory()).toBe(true);
     // A ustar name longer than 100 bytes is split across the prefix field and must still extract.
     expect(
       existsSync(
@@ -119,7 +150,11 @@ describe("installNodeRuntime", () => {
         ),
       ),
     ).toBe(true);
-    expect(readdirSync(join(dir, "runtime"))).toEqual(["node"]);
+    expect(readdirSync(join(dir, "runtime"))).toEqual(["node", "releases"]);
+    expect(readdirSync(releasesDir(dir))).toEqual([`24.23.0-${digestOf(archive)}`]);
+    expect(execFileSync(nodeRuntimeExecutable(dir), ["--version"], { encoding: "utf8" }).trim()).toBe(
+      `v${NODE_RUNTIME_PIN.version}`,
+    );
   });
 
   it("reports satisfied on a repeat install without downloading again", async () => {
@@ -160,7 +195,7 @@ describe("installNodeRuntime", () => {
     expect(result.message).toContain(NODE_RUNTIME_PIN.archives["darwin-arm64"]);
     expect(existsSync(marker)).toBe(false);
     expect(published(dir)).toBe(false);
-    expect(readdirSync(join(dir, "runtime"))).toEqual([]);
+    expect(readdirSync(releasesDir(dir))).toEqual([]);
   });
 
   it("refuses an archive whose root is not the exact build", async () => {
@@ -201,6 +236,50 @@ describe("installNodeRuntime", () => {
       refusal(await install(dir, tarGzip(entries)), "NODE_RUNTIME_ARCHIVE_UNSAFE");
       expect(published(dir)).toBe(false);
     }
+  });
+
+  it("refuses a composed link chain that resolves outside the root", async () => {
+    const dir = tempDir();
+    // Each link is lexically contained; together they resolve `escape` to the root's parent.
+    const entries: TarFixtureEntry[] = [
+      ...nodeFixtureEntries(interpreterScript()),
+      { name: `${FIXTURE_ROOT}/a`, type: "2", link: "." },
+      { name: `${FIXTURE_ROOT}/escape`, type: "2", link: "a/../outside" },
+    ];
+
+    refusal(await install(dir, tarGzip(entries)), "NODE_RUNTIME_ARCHIVE_UNSAFE");
+    expect(published(dir)).toBe(false);
+    expect(existsSync(join(dir, "runtime", "outside"))).toBe(false);
+    expect(existsSync(join(dir, "outside"))).toBe(false);
+  });
+
+  it("refuses a link cycle", async () => {
+    const dir = tempDir();
+    const entries: TarFixtureEntry[] = [
+      ...nodeFixtureEntries(interpreterScript()),
+      { name: `${FIXTURE_ROOT}/x`, type: "2", link: "y" },
+      { name: `${FIXTURE_ROOT}/y`, type: "2", link: "x" },
+    ];
+
+    refusal(await install(dir, tarGzip(entries)), "NODE_RUNTIME_ARCHIVE_UNSAFE");
+    expect(published(dir)).toBe(false);
+  });
+
+  it("publishes a forward link whose resolved target stays inside the root", async () => {
+    const dir = tempDir();
+    const entries: TarFixtureEntry[] = [
+      // The link appears before the file it names: the graph, not archive order, decides.
+      { name: `${FIXTURE_ROOT}/bin/version-link`, type: "2", link: "../LICENSE" },
+      ...nodeFixtureEntries(interpreterScript()),
+    ];
+
+    const result = await install(dir, tarGzip(entries));
+
+    expect(result.ok).toBe(true);
+    const link = join(nodeRuntimeRoot(dir), "bin", "version-link");
+    expect(lstatSync(link).isSymbolicLink()).toBe(true);
+    expect(realpathSync(link).startsWith(realpathSync(nodeRuntimeRoot(dir)))).toBe(true);
+    expect(readFileSync(link, "utf8")).toBe("fixture license\n");
   });
 
   it("refuses hardlinks and headers that are not files, directories or links", async () => {
@@ -260,10 +339,13 @@ describe("installNodeRuntime", () => {
     const second = await installNodeRuntime(options);
     expect(second.ok && second.status).toBe("installed");
 
+    // A rewritten interpreter is rebuilt, and the rebuilt one reports the exact version.
     writeFileSync(nodeRuntimeExecutable(dir), interpreterScript("v9.9.9"));
     const third = await installNodeRuntime(options);
     expect(third.ok && third.status).toBe("installed");
-    expect(readFileSync(nodeRuntimeExecutable(dir), "utf8")).toBe(interpreterScript());
+    expect(execFileSync(nodeRuntimeExecutable(dir), ["--version"], { encoding: "utf8" }).trim()).toBe(
+      `v${NODE_RUNTIME_PIN.version}`,
+    );
     expect(fetch.calls()).toBe(3);
 
     const fourth = await installNodeRuntime(options);
@@ -292,12 +374,219 @@ describe("installNodeRuntime", () => {
     expect(lstatSync(nodeRuntimeExecutable(dir)).isFile()).toBe(true);
   });
 
-  it("refuses a published runtime root that is a symbolic link", async () => {
+  it("replaces a foreign current link without following it", async () => {
+    const dir = tempDir();
+    mkdirSync(join(dir, "runtime"), { recursive: true, mode: 0o700 });
+    mkdirSync(join(dir, "elsewhere"));
+    symlinkSync(join(dir, "elsewhere"), nodeRuntimeRoot(dir));
+    const archive = tarGzip(nodeFixtureEntries(interpreterScript()));
+
+    const result = await install(dir, archive);
+
+    expect(result.ok && result.status).toBe("installed");
+    expect(readlinkSync(nodeRuntimeRoot(dir))).toBe(join(NODE_RELEASES_DIR, `24.23.0-${digestOf(archive)}`));
+    expect(readdirSync(join(dir, "elsewhere"))).toEqual([]);
+  });
+
+  it("refuses and preserves a non-link at the public path", async () => {
+    const dir = tempDir();
+    mkdirSync(nodeRuntimeRoot(dir), { recursive: true });
+    writeFileSync(join(nodeRuntimeRoot(dir), "keep.txt"), "keep\n");
+    const archive = tarGzip(nodeFixtureEntries(interpreterScript()));
+
+    const result = await install(dir, archive);
+
+    refusal(result, "NODE_RUNTIME_PATH_UNSAFE");
+    if (!result.ok) expect(result.recovery).toEqual([nodeRuntimeRoot(dir)]);
+    expect(readFileSync(join(nodeRuntimeRoot(dir), "keep.txt"), "utf8")).toBe("keep\n");
+  });
+
+  it("refuses a symlinked runtime or releases parent", async () => {
+    const symlinkedRuntime = tempDir();
+    mkdirSync(join(symlinkedRuntime, "elsewhere"));
+    symlinkSync(join(symlinkedRuntime, "elsewhere"), join(symlinkedRuntime, "runtime"));
+    refusal(await install(symlinkedRuntime, tarGzip(nodeFixtureEntries(interpreterScript()))), "NODE_RUNTIME_PATH_UNSAFE");
+
+    const symlinkedReleases = tempDir();
+    mkdirSync(join(symlinkedReleases, "runtime"), { recursive: true, mode: 0o700 });
+    mkdirSync(join(symlinkedReleases, "elsewhere"));
+    symlinkSync(join(symlinkedReleases, "elsewhere"), releasesDir(symlinkedReleases));
+    refusal(await install(symlinkedReleases, tarGzip(nodeFixtureEntries(interpreterScript()))), "NODE_RUNTIME_PATH_UNSAFE");
+  });
+
+  it("tightens the owned parents to 0700", async () => {
     const dir = tempDir();
     mkdirSync(join(dir, "runtime"), { recursive: true });
-    symlinkSync(join(dir, "elsewhere"), nodeRuntimeRoot(dir));
+    chmodSync(join(dir, "runtime"), 0o777);
 
-    refusal(await install(dir, tarGzip(nodeFixtureEntries(interpreterScript()))), "NODE_RUNTIME_PATH_UNSAFE");
+    const result = await install(dir, tarGzip(nodeFixtureEntries(interpreterScript())));
+
+    expect(result.ok).toBe(true);
+    expect(statSync(join(dir, "runtime")).mode & 0o777).toBe(0o700);
+    expect(statSync(releasesDir(dir)).mode & 0o777).toBe(0o700);
+  });
+
+  it("extracts the verified descriptor even when the archive pathname is replaced", async () => {
+    const dir = tempDir();
+    const archive = tarGzip(nodeFixtureEntries(interpreterScript()));
+
+    const result = await install(dir, archive, {
+      afterVerified: (archivePath) => {
+        // A different inode under the verified path must not change the bytes extraction consumes.
+        const decoy = join(dir, "decoy.tar.gz");
+        writeFileSync(decoy, tarGzip(nodeFixtureEntries(interpreterScript("v9.9.9"))));
+        renameSync(decoy, archivePath);
+      },
+    });
+
+    expect(result.ok && result.status).toBe("installed");
+    expect(execFileSync(nodeRuntimeExecutable(dir), ["--version"], { encoding: "utf8" }).trim()).toBe(
+      `v${NODE_RUNTIME_PIN.version}`,
+    );
+  });
+
+  it("refuses a releases parent replaced while the install is in flight", async () => {
+    const dir = tempDir();
+    const decoy = join(dir, "decoy-releases");
+    mkdirSync(decoy);
+
+    const result = await install(dir, tarGzip(nodeFixtureEntries(interpreterScript())), {
+      afterVerified: () => {
+        renameSync(releasesDir(dir), join(dir, "releases-original"));
+        symlinkSync(decoy, releasesDir(dir));
+      },
+    });
+
+    refusal(result, "NODE_RUNTIME_PATH_UNSAFE");
+    expect(published(dir)).toBe(false);
+    expect(readdirSync(decoy)).toEqual([]);
+  });
+
+  it("keeps the public executable resolvable while the release is replaced", async () => {
+    const dir = tempDir();
+    expect((await install(dir, tarGzip(nodeFixtureEntries(interpreterScript())))).ok).toBe(true);
+    const previous = readlinkSync(nodeRuntimeRoot(dir));
+
+    let done = false;
+    let missed = 0;
+    const poll = (async () => {
+      while (!done) {
+        try {
+          readFileSync(nodeRuntimeExecutable(dir));
+        } catch {
+          missed += 1;
+        }
+        await new Promise<void>(setImmediate);
+      }
+    })();
+
+    const result = await install(dir, variantArchive("EXTRA"), {
+      rename: async (from, to) => {
+        if (from.includes(".node-staging-") && to.startsWith(releasesDir(dir))) {
+          // The staged tree is renamed while the previous release must still be selected.
+          expect(readlinkSync(nodeRuntimeRoot(dir))).toBe(previous);
+          expect(existsSync(nodeRuntimeExecutable(dir))).toBe(true);
+          for (let turn = 0; turn < 5; turn += 1) await new Promise<void>(setImmediate);
+        }
+        if (to === nodeRuntimeRoot(dir)) for (let turn = 0; turn < 5; turn += 1) await new Promise<void>(setImmediate);
+        renameSync(from, to);
+      },
+    });
+    done = true;
+    await poll;
+
+    expect(result.ok && result.status).toBe("installed");
+    expect(missed).toBe(0);
+    // The previous known-good release is kept for rollback.
+    expect(readdirSync(releasesDir(dir))).toHaveLength(2);
+  });
+
+  it("preserves the prior release when publication stops before the switch", async () => {
+    const dir = tempDir();
+    const first = tarGzip(nodeFixtureEntries(interpreterScript()));
+    const fetch = archiveSource(first);
+    const options: NodeRuntimeOptions = {
+      stateDir: dir,
+      platform: "darwin",
+      arch: "arm64",
+      expectedSha256: digestOf(first),
+      fetchArchive: fetch.fetchArchive,
+    };
+    expect((await installNodeRuntime(options)).ok).toBe(true);
+    const selected = readlinkSync(nodeRuntimeRoot(dir));
+
+    const crashed = await installNodeRuntime({
+      ...options,
+      expectedSha256: digestOf(variantArchive("EXTRA")),
+      fetchArchive: archiveSource(variantArchive("EXTRA")).fetchArchive,
+      rename: async (from, to) => {
+        if (to === nodeRuntimeRoot(dir)) throw new Error("crash before the switch");
+        renameSync(from, to);
+      },
+    });
+
+    refusal(crashed, "NODE_RUNTIME_PUBLISH_FAILED");
+    if (!crashed.ok) expect(crashed.recovery).toHaveLength(1);
+    expect(readlinkSync(nodeRuntimeRoot(dir))).toBe(selected);
+    expect(execFileSync(nodeRuntimeExecutable(dir), ["--version"], { encoding: "utf8" }).trim()).toBe(
+      `v${NODE_RUNTIME_PIN.version}`,
+    );
+
+    // The complete release survives the crash and is selected without another download.
+    const repaired = await installNodeRuntime({
+      ...options,
+      expectedSha256: digestOf(variantArchive("EXTRA")),
+      fetchArchive: archiveSource(variantArchive("EXTRA")).fetchArchive,
+    });
+    expect(repaired.ok && repaired.status).toBe("installed");
+  });
+
+  it("keeps the previous release and prunes only proven-owned older ones", async () => {
+    const dir = tempDir();
+    expect((await install(dir, tarGzip(nodeFixtureEntries(interpreterScript())))).ok).toBe(true);
+    expect((await install(dir, variantArchive("EXTRA"))).ok).toBe(true);
+
+    const junk = join(releasesDir(dir), "junk");
+    mkdirSync(junk);
+    writeFileSync(join(junk, "keep.txt"), "keep\n");
+    const third = await install(dir, variantArchive("THIRD"));
+
+    expect(third.ok && third.status).toBe("installed");
+    if (!third.ok) return;
+    expect(third.recovery).toContain(junk);
+    expect(readFileSync(join(junk, "keep.txt"), "utf8")).toBe("keep\n");
+    // The current and previous releases remain; the oldest proven release is gone.
+    expect(readdirSync(releasesDir(dir))).toHaveLength(3);
+  });
+
+  it("preserves and reports legacy recovery directories beside a valid runtime", async () => {
+    const dir = tempDir();
+    const archive = tarGzip(nodeFixtureEntries(interpreterScript()));
+    expect((await install(dir, archive)).ok).toBe(true);
+
+    const recovery = join(dir, "runtime", "node.old-999999");
+    mkdirSync(recovery);
+    writeFileSync(join(recovery, "user-data.txt"), "keep\n");
+
+    const second = await install(dir, archive);
+
+    expect(second.ok && second.status).toBe("satisfied");
+    if (!second.ok) return;
+    expect(second.recovery).toEqual([recovery]);
+    expect(readFileSync(join(recovery, "user-data.txt"), "utf8")).toBe("keep\n");
+  });
+
+  it("refuses to replace a recovery tree that is the only runtime left", async () => {
+    const dir = tempDir();
+    const recovery = join(dir, "runtime", "node.old-424242");
+    mkdirSync(recovery, { recursive: true });
+    writeFileSync(join(recovery, "user-data.txt"), "keep\n");
+
+    const result = await install(dir, tarGzip(nodeFixtureEntries(interpreterScript())));
+
+    refusal(result, "NODE_RUNTIME_PUBLISH_FAILED");
+    if (!result.ok) expect(result.recovery).toEqual([recovery]);
+    expect(existsSync(join(recovery, "user-data.txt"))).toBe(true);
   });
 
   it("names the supported builds instead of selecting another one", async () => {
@@ -351,7 +640,43 @@ describe("installNodeRuntime", () => {
 
     refusal(result, "NODE_RUNTIME_CANCELLED");
     expect(published(dir)).toBe(false);
-    expect(readdirSync(join(dir, "runtime"))).toEqual([]);
+    expect(readdirSync(releasesDir(dir))).toEqual([]);
+  });
+
+  it("names an initial connection failure as a download refusal", async () => {
+    const dir = tempDir();
+    const result = await installNodeRuntime({
+      stateDir: dir,
+      platform: "darwin",
+      arch: "arm64",
+      expectedSha256: digestOf(Buffer.from("archive")),
+      fetchArchive: async () => {
+        throw new Error("getaddrinfo ENOTFOUND nodejs.org");
+      },
+    });
+
+    refusal(result, "NODE_RUNTIME_DOWNLOAD_FAILED");
+    if (!result.ok) expect(result.message).toContain("ENOTFOUND");
+    expect(readdirSync(releasesDir(dir))).toEqual([]);
+  });
+
+  it("names an abort while awaiting the initial response as cancelled", async () => {
+    const dir = tempDir();
+    const controller = new AbortController();
+    const result = await installNodeRuntime({
+      stateDir: dir,
+      platform: "darwin",
+      arch: "arm64",
+      expectedSha256: digestOf(Buffer.from("archive")),
+      signal: controller.signal,
+      fetchArchive: async () => {
+        controller.abort();
+        throw new Error("The operation was aborted");
+      },
+    });
+
+    refusal(result, "NODE_RUNTIME_CANCELLED");
+    expect(readdirSync(releasesDir(dir))).toEqual([]);
   });
 
   it("reports the paths a failed cleanup could not remove", async () => {
@@ -381,6 +706,6 @@ describe("installNodeRuntime", () => {
 
     refusal(result, "NODE_RUNTIME_PUBLISH_FAILED");
     expect(published(dir)).toBe(false);
-    expect(readdirSync(join(dir, "runtime"))).toEqual([]);
+    expect(readdirSync(releasesDir(dir))).toEqual([]);
   });
 });

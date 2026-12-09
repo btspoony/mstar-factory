@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -86,12 +86,45 @@ describe("runtimeInstallCommand", () => {
       },
     });
     expect(second.code).toBe(0);
-    expect(second.text.trimEnd().split("\n")).toEqual([
-      `node runtime satisfied: v${NODE_RUNTIME_PIN.version} darwin-arm64`,
-      `executable ${nodeRuntimeExecutable(dir)}`,
-      `archive sha256 ${digestOf(archive)}`,
-    ]);
+    expect(second.text).toContain(`node runtime satisfied: v${NODE_RUNTIME_PIN.version} darwin-arm64`);
+    expect(second.text).toContain(`executable ${nodeRuntimeExecutable(dir)}`);
+    expect(second.text).toContain(`archive sha256 ${digestOf(archive)}`);
     expect(calls()).toBe(1);
+  });
+
+  it("reports preserved recovery paths on success", async () => {
+    const dir = tempDir();
+    const { seams } = fixture();
+    const env = { MSTAR_HUB_STATE_DIR: dir };
+    expect((await run(["--json"], env, seams)).code).toBe(0);
+
+    const recovery = join(dir, "runtime", "node.old-7");
+    mkdirSync(recovery);
+
+    const second = await run(["--json"], env, seams);
+    expect(second.code).toBe(0);
+    expect(JSON.parse(second.text).recovery).toEqual([recovery]);
+  });
+
+  it("prints an initial download failure as a named refusal", async () => {
+    const dir = tempDir();
+    const seams = {
+      platform: "darwin" as const,
+      arch: "arm64",
+      fetchArchive: async (): Promise<AsyncIterable<Uint8Array>> => {
+        throw new Error("getaddrinfo ENOTFOUND nodejs.org");
+      },
+    };
+
+    const json = await run(["--json"], { MSTAR_HUB_STATE_DIR: dir }, seams);
+    expect(json.code).toBe(1);
+    const body = JSON.parse(json.text) as { error: { code: string; message: string } };
+    expect(body.error.code).toBe("NODE_RUNTIME_DOWNLOAD_FAILED");
+    expect(body.error.message).toContain("ENOTFOUND");
+
+    const human = await run([], { MSTAR_HUB_STATE_DIR: dir }, seams);
+    expect(human.code).toBe(1);
+    expect(human.text).toContain("NODE_RUNTIME_DOWNLOAD_FAILED:");
   });
 
   it("prints a named checksum refusal as JSON or human text", async () => {
