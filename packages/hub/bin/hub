@@ -183,110 +183,144 @@ if [ -n "$name" ] && [ "$linked" = "releases/$name" ]; then
   fi
 fi
 
-# Bootstrap: download the exact pinned archive into a private directory, verify it through one open
-# descriptor, then extract that same descriptor. Nothing is extracted or executed before the digest
-# matches, and the archive pathname is never reopened.
-tmp=$(mktemp -d "${TMPDIR:-/tmp}/mstar-hub-node.XXXXXX")
-tmp_inode=$(ls -di "$tmp")
-tmp_inode=${tmp_inode%% *}
-tmp_parent=$(cd "$(dirname "$tmp")" && pwd -P)
-archive=$tmp/node-v$pinned-$target.tar.gz
-entries_file=$tmp/entries.txt
-reversed=$tmp/settle.txt
-dirs_file=$tmp/dirs.txt
+# Bootstrap. The download lands in a work directory the downloader knows, so it is never the
+# archive that runs: after curl exits the launcher copies it once into a private spool directory
+# created only then, seals that copy read-only, and authenticates and extracts that one copy through
+# a single descriptor. Extraction happens in a third, empty directory the downloader also cannot
+# know. Settlement removes only this run's own files and exactly the entries the verified archive
+# listed, non-recursively, and reports anything else.
+work=$(mktemp -d "${TMPDIR:-/tmp}/mstar-hub-node.XXXXXX")
+work_inode=$(ls -di "$work")
+work_inode=${work_inode%% *}
+work_parent=$(cd "$(dirname "$work")" && pwd -P)
+download=$work/node-v$pinned-$target.tar.gz
+spool=
+spool_inode=
+spool_parent=
+sealed=
+entries_file=
+reversed=
+dirs_file=
+extract=
+extract_inode=
+extract_parent=
 
-# Settlement is by ownership, not by recursion. The work directory is settled only while it is still
-# the directory this run created; then exactly the entries the verified archive listed are removed,
-# files and links first and directories after, followed by this run's own files. Anything this run
-# did not create stays and is reported, and no state, release or recovery entry is ever touched.
-settle() {
-  [ -n "${tmp:-}" ] || return 0
-  if [ -L "$tmp" ]; then
-    printf '%s\n' "hub: recovery: $tmp (replaced by a symbolic link; preserved for review)" >&2
+# <dir> is still the directory this run created: a real directory with the same inode under the
+# same parent. A replacement is never deleted from.
+still_anchored() {
+  [ -n "${1:-}" ] && [ -n "${2:-}" ] || return 1
+  [ -d "$1" ] && [ ! -L "$1" ] || return 1
+  current=$(ls -di "$1" 2>/dev/null || true)
+  [ "${current%% *}" = "$2" ] || return 1
+  [ "$(cd "$(dirname "$1")" 2>/dev/null && pwd -P || true)" = "$3" ]
+}
+
+# Exactly the entries the verified archive listed under one root: files and links first, then the
+# listed directories and the ancestors those entries imply, deepest first. Nothing else is touched.
+settle_listed_entries() {
+  settle_root=$1
+  if [ ! -f "$entries_file" ]; then
     return 0
   fi
-  if [ ! -e "$tmp" ]; then
+  if ! (set -C && sed -n '1!G;h;$p' "$entries_file" >"$reversed") 2>/dev/null; then
     return 0
   fi
-  current=$(ls -di "$tmp" 2>/dev/null || true)
-  current=${current%% *}
-  parent=$(cd "$(dirname "$tmp")" 2>/dev/null && pwd -P || true)
-  if [ "$current" != "$tmp_inode" ] || [ "$parent" != "$tmp_parent" ]; then
-    printf '%s\n' "hub: recovery: $tmp (not the directory this install created; preserved for review)" >&2
-    return 0
-  fi
-  if [ -f "$entries_file" ]; then
-    if sed -n '1!G;h;$p' "$entries_file" >"$reversed" 2>/dev/null; then
-      # Files and links first, in reverse listing order and bounded batches; every path is named.
+  set --
+  while IFS= read -r entry; do
+    case $entry in
+      "" | /* | *..* | */) continue ;;
+    esac
+    set -- "$@" "$settle_root/$entry"
+    if [ "$#" -ge 100 ]; then
+      rm -f -- "$@" 2>/dev/null || :
       set --
-      while IFS= read -r entry; do
-        case $entry in
-          "" | /* | *..* | */) continue ;;
-        esac
-        set -- "$@" "$tmp/$entry"
+    fi
+  done <"$reversed"
+  if [ "$#" -gt 0 ]; then
+    rm -f -- "$@" 2>/dev/null || :
+  fi
+  {
+    while IFS= read -r entry; do
+      case $entry in
+        "" | /* | *..*) continue ;;
+      esac
+      case $entry in
+        */) printf '%s\n' "${entry%/}" ;;
+      esac
+    done <"$reversed"
+    while IFS= read -r entry; do
+      case $entry in
+        "" | /* | *..*) continue ;;
+      esac
+      directory=${entry%/}
+      while : ; do
+        parent=${directory%/*}
+        if [ "$parent" = "$directory" ]; then
+          break
+        fi
+        printf '%s\n' "$parent"
+        directory=$parent
+      done
+    done <"$reversed"
+  } | /usr/bin/sort -ru >"$dirs_file" 2>/dev/null || :
+  if [ -f "$dirs_file" ]; then
+    set --
+    while IFS= read -r directory; do
+      path=$settle_root/$directory
+      if [ -d "$path" ] && [ ! -L "$path" ]; then
+        set -- "$@" "$path"
         if [ "$#" -ge 100 ]; then
-          rm -f -- "$@" 2>/dev/null || :
+          rmdir -- "$@" 2>/dev/null || :
           set --
         fi
-      done <"$reversed"
-      if [ "$#" -gt 0 ]; then
-        rm -f -- "$@" 2>/dev/null || :
       fi
-      # Then the directories the archive listed plus every ancestor a listed entry implies, deepest
-      # first, so a parent is empty before it is asked to go. Nothing outside that set is touched.
-      {
-        while IFS= read -r entry; do
-          case $entry in
-            "" | /* | *..*) continue ;;
-          esac
-          case $entry in
-            */) printf '%s\n' "${entry%/}" ;;
-          esac
-        done <"$reversed"
-        while IFS= read -r entry; do
-          case $entry in
-            "" | /* | *..*) continue ;;
-          esac
-          directory=${entry%/}
-          while : ; do
-            parent=${directory%/*}
-            if [ "$parent" = "$directory" ]; then
-              break
-            fi
-            printf '%s\n' "$parent"
-            directory=$parent
-          done
-        done <"$reversed"
-      } | /usr/bin/sort -ru >"$dirs_file" 2>/dev/null || :
-      if [ -f "$dirs_file" ]; then
-        set --
-        while IFS= read -r directory; do
-          path=$tmp/$directory
-          if [ -d "$path" ] && [ ! -L "$path" ]; then
-            set -- "$@" "$path"
-            if [ "$#" -ge 100 ]; then
-              rmdir -- "$@" 2>/dev/null || :
-              set --
-            fi
-          fi
-        done <"$dirs_file"
-        if [ "$#" -gt 0 ]; then
-          rmdir -- "$@" 2>/dev/null || :
+    done <"$dirs_file"
+    if [ "$#" -gt 0 ]; then
+      rmdir -- "$@" 2>/dev/null || :
+    fi
+  fi
+  rm -f -- "$reversed" 2>/dev/null || :
+}
+
+settle() {
+  # 1. The extraction root: only while it is still the empty directory this run created.
+  if [ -n "${extract:-}" ]; then
+    if still_anchored "$extract" "$extract_inode" "$extract_parent"; then
+      settle_listed_entries "$extract"
+      if ! rmdir -- "$extract" 2>/dev/null; then
+        printf '%s\n' "hub: recovery: $extract (entries this install did not create were preserved; remove them after review)" >&2
+      fi
+    else
+      printf '%s\n' "hub: recovery: $extract (not the extraction root this install created; preserved for review)" >&2
+    fi
+  fi
+  # 2. The spool: this run's own authenticated copy and bookkeeping, each by name.
+  if [ -n "${spool:-}" ]; then
+    if still_anchored "$spool" "$spool_inode" "$spool_parent"; then
+      for path in "$sealed" "$entries_file" "$reversed" "$dirs_file"; do
+        if [ -e "$path" ] || [ -L "$path" ]; then
+          rm -f -- "$path" 2>/dev/null || :
         fi
+      done
+      if ! rmdir -- "$spool" 2>/dev/null; then
+        printf '%s\n' "hub: recovery: $spool (entries this install did not create were preserved; remove them after review)" >&2
       fi
-      rm -f -- "$reversed" 2>/dev/null || :
+    else
+      printf '%s\n' "hub: recovery: $spool (not the spool this install created; preserved for review)" >&2
     fi
   fi
-  for path in "$archive" "$entries_file" "$reversed" "$dirs_file"; do
-    if [ -e "$path" ] || [ -L "$path" ]; then
-      rm -f -- "$path" 2>/dev/null || :
+  # 3. The work directory: the download this run wrote, nothing else.
+  if [ -n "${work:-}" ]; then
+    if still_anchored "$work" "$work_inode" "$work_parent"; then
+      if [ -e "$download" ] || [ -L "$download" ]; then
+        rm -f -- "$download" 2>/dev/null || :
+      fi
+      if ! rmdir -- "$work" 2>/dev/null; then
+        printf '%s\n' "hub: recovery: $work (entries this install did not create were preserved; remove them after review)" >&2
+      fi
+    else
+      printf '%s\n' "hub: recovery: $work (not the directory this install created; preserved for review)" >&2
     fi
-  done
-  if rmdir -- "$tmp" 2>/dev/null; then
-    return 0
-  fi
-  if [ -e "$tmp" ]; then
-    printf '%s\n' "hub: recovery: $tmp (entries this install did not create were preserved; remove them after review)" >&2
   fi
 }
 trap settle EXIT
@@ -298,33 +332,54 @@ if [ -z "$curl_bin" ]; then
   exit 1
 fi
 url=https://nodejs.org/dist/v$pinned/node-v$pinned-$target.tar.gz
-if ! "$curl_bin" --fail --silent --show-error --location --connect-timeout 10 --max-time 300 --output "$archive" "$url"; then
+if ! "$curl_bin" --fail --silent --show-error --location --connect-timeout 10 --max-time 300 --output "$download" "$url"; then
   printf '%s\n' "hub: NODE_RUNTIME_DOWNLOAD_FAILED: $url could not be downloaded" >&2
   exit 1
 fi
-if ! owned_file "$archive"; then
-  printf '%s\n' "hub: NODE_RUNTIME_DOWNLOAD_FAILED: $archive is not a regular file this user owns" >&2
+if ! owned_file "$download"; then
+  printf '%s\n' "hub: NODE_RUNTIME_DOWNLOAD_FAILED: $download is not a regular file this user owns" >&2
   exit 1
 fi
 
-# One descriptor is hashed and then extracted from; the pathname is never reopened, and the file's
-# inode, mode, size and time are compared around each read so a replacement or an in-place change
-# cannot pass as the verified archive.
-archive_signature() {
-  ls -lind "$archive" 2>/dev/null || true
-}
-if [ ! -r "$archive" ]; then
-  printf '%s\n' "hub: NODE_RUNTIME_DOWNLOAD_FAILED: $archive is not readable" >&2
+# The authenticated copy: a private directory created only now, so the downloader never learns it,
+# and a read-only copy created exclusively. Whatever can still write the download, the bytes hashed
+# below are the bytes extracted below and the bytes the installer re-verifies.
+spool=$(mktemp -d "${TMPDIR:-/tmp}/mstar-hub-spool.XXXXXX")
+spool_inode=$(ls -di "$spool")
+spool_inode=${spool_inode%% *}
+spool_parent=$(cd "$(dirname "$spool")" && pwd -P)
+sealed=$spool/node-v$pinned-$target.tar.gz
+entries_file=$spool/entries.txt
+reversed=$spool/settle.txt
+dirs_file=$spool/dirs.txt
+if ! (set -C && cat "$download" >"$sealed") 2>/dev/null; then
+  printf '%s\n' "hub: NODE_RUNTIME_DOWNLOAD_FAILED: $download could not be spooled" >&2
   exit 1
 fi
-exec 3<"$archive"
-signature=$(archive_signature)
-if [ -z "$signature" ]; then
-  printf '%s\n' "hub: NODE_RUNTIME_DOWNLOAD_FAILED: $archive disappeared before verification" >&2
+if ! chmod 400 "$sealed" || ! owned_file "$sealed"; then
+  printf '%s\n' "hub: NODE_RUNTIME_DOWNLOAD_FAILED: $sealed could not be sealed" >&2
   exit 1
 fi
+
+# The extraction root: empty, private, and created after the download finished.
+extract=$(mktemp -d "${TMPDIR:-/tmp}/mstar-hub-extract.XXXXXX")
+extract_inode=$(ls -di "$extract")
+extract_inode=${extract_inode%% *}
+extract_parent=$(cd "$(dirname "$extract")" && pwd -P)
+if [ -n "$(ls -A "$extract")" ]; then
+  printf '%s\n' "hub: NODE_RUNTIME_PATH_UNSAFE: $extract is not empty" >&2
+  exit 1
+fi
+if [ ! -r "$sealed" ]; then
+  printf '%s\n' "hub: NODE_RUNTIME_DOWNLOAD_FAILED: $sealed is not readable" >&2
+  exit 1
+fi
+
+# One descriptor on the sealed copy: hash it, compare, then rewind and extract from the same
+# descriptor. Verification precedes listing and extraction, and nothing runs before it matches.
+exec 3<"$sealed"
 if ! computed=$($sha_command $sha_options <&3 2>/dev/null); then
-  printf '%s\n' "hub: NODE_RUNTIME_FAILED: $archive could not be hashed" >&2
+  printf '%s\n' "hub: NODE_RUNTIME_FAILED: $sealed could not be hashed" >&2
   exit 1
 fi
 computed=${computed%% *}
@@ -332,38 +387,28 @@ if [ "$computed" != "$digest" ]; then
   printf '%s\n' "hub: NODE_RUNTIME_CHECKSUM_MISMATCH: expected $digest, downloaded $computed" >&2
   exit 1
 fi
-if [ "$(archive_signature)" != "$signature" ]; then
-  printf '%s\n' "hub: NODE_RUNTIME_DOWNLOAD_FAILED: $archive changed while it was verified" >&2
-  exit 1
-fi
-
-# The digest matched, so the archive may now be listed and extracted, both from the same descriptor.
 if ! /usr/bin/perl -e 'seek(STDIN, 0, 0) or exit 1' <&3; then
-  printf '%s\n' "hub: NODE_RUNTIME_FAILED: $archive could not be rewound" >&2
+  printf '%s\n' "hub: NODE_RUNTIME_FAILED: $sealed could not be rewound" >&2
   exit 1
 fi
-if ! /usr/bin/tar -tzf /dev/fd/3 >"$entries_file"; then
+if ! (set -C && /usr/bin/tar -tzf /dev/fd/3 >"$entries_file") 2>/dev/null; then
   printf '%s\n' "hub: NODE_RUNTIME_ARCHIVE_UNSAFE: $url is not a readable Node archive" >&2
   exit 1
 fi
-if [ "$(archive_signature)" != "$signature" ]; then
-  printf '%s\n' "hub: NODE_RUNTIME_DOWNLOAD_FAILED: $archive changed while it was verified" >&2
+if ! still_anchored "$extract" "$extract_inode" "$extract_parent"; then
+  printf '%s\n' "hub: NODE_RUNTIME_PATH_UNSAFE: $extract was replaced before extraction" >&2
   exit 1
 fi
 if ! /usr/bin/perl -e 'seek(STDIN, 0, 0) or exit 1' <&3; then
-  printf '%s\n' "hub: NODE_RUNTIME_FAILED: $archive could not be rewound" >&2
+  printf '%s\n' "hub: NODE_RUNTIME_FAILED: $sealed could not be rewound" >&2
   exit 1
 fi
-if ! /usr/bin/tar -xzf /dev/fd/3 -C "$tmp"; then
+if ! /usr/bin/tar -xzf /dev/fd/3 -C "$extract"; then
   printf '%s\n' "hub: NODE_RUNTIME_ARCHIVE_UNSAFE: $url could not be extracted" >&2
   exit 1
 fi
-if [ "$(archive_signature)" != "$signature" ]; then
-  printf '%s\n' "hub: NODE_RUNTIME_DOWNLOAD_FAILED: $archive changed while it was extracted" >&2
-  exit 1
-fi
 
-temporary_node=$tmp/node-v$pinned-$target/bin/node
+temporary_node=$extract/node-v$pinned-$target/bin/node
 if [ ! -x "$temporary_node" ]; then
   printf '%s\n' "hub: NODE_RUNTIME_INCOMPLETE: the verified archive has no bin/node" >&2
   exit 1
@@ -374,10 +419,10 @@ if [ "$found" != "v$pinned" ]; then
   exit 1
 fi
 
-# The install runs under the temporary interpreter and streams the archive this launcher already
-# verified, so the fixed-port lease, safe extraction and atomic publication are the owned code. The
-# installer hashes its own descriptor and refuses a changed archive before it executes anything.
-if ! "$temporary_node" "$root/src/runtime/bootstrap-install.ts" "$state" "$archive" "$digest" "$platform" "$arch"; then
+# The install runs under the temporary interpreter and streams the sealed copy this launcher already
+# authenticated, so the fixed-port lease, safe extraction and atomic publication are the owned code.
+# The installer hashes its own descriptor and refuses a changed archive before it executes anything.
+if ! "$temporary_node" "$root/src/runtime/bootstrap-install.ts" "$state" "$sealed" "$digest" "$platform" "$arch"; then
   exit 1
 fi
 
@@ -386,7 +431,7 @@ if [ ! -x "$owned" ]; then
   printf '%s\n' "hub: NODE_RUNTIME_INCOMPLETE: $owned is not executable after the install" >&2
   exit 1
 fi
-# The extracted tree and this run's own files are settled; the descriptor is no longer needed.
+# The extracted tree, the sealed copy and this run's own files are settled; the descriptor is free.
 exec 3<&-
 settle
 trap - EXIT HUP INT TERM

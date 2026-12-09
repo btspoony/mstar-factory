@@ -117,6 +117,8 @@ let fixture: Loopback | undefined;
 let guardLog: string;
 /** Shell children from the moment they spawn, so a readiness failure can never leak one. */
 const shellChildren = new Set<ChildProcess>();
+/** Children whose `close` fired: a drained child, never merely an exited or signalled one. */
+const drainedChildren = new WeakSet<ChildProcess>();
 /** Every harness wait is bounded, so a stalled child or server can never hang teardown. */
 const CLOSE_BOUND_MS = 5_000;
 
@@ -126,9 +128,24 @@ function delay(ms: number): Promise<void> {
   });
 }
 
-/** Whether the child reported `close` before the bound. */
+/** Registers a child and records the only event that means its pipes are drained. */
+function trackShellChild(child: ChildProcess): void {
+  shellChildren.add(child);
+  child.once("close", () => {
+    drainedChildren.add(child);
+  });
+}
+
+/** Removes a child from the registry only once it is drained. */
+function releaseShellChild(child: ChildProcess): boolean {
+  if (!drainedChildren.has(child)) return false;
+  shellChildren.delete(child);
+  return true;
+}
+
+/** Whether the child reported `close` (pipes drained) before the bound; exit is not close. */
 async function closedWithin(child: ChildProcess, boundMs: number): Promise<boolean> {
-  if (child.exitCode !== null || child.signalCode !== null) return true;
+  if (drainedChildren.has(child)) return true;
   const closed = new Promise<boolean>((settle) => {
     child.once("close", () => settle(true));
   });
@@ -138,17 +155,16 @@ async function closedWithin(child: ChildProcess, boundMs: number): Promise<boole
   return Promise.race([closed, expiry]);
 }
 
-/** Kills and joins every registered shell child under a bound, reporting any that cannot settle. */
+/** Kills and joins every registered shell child under a bound; unresolved ones stay registered. */
 async function reapShellChildren(): Promise<void> {
+  const unresolved: string[] = [];
   for (const child of [...shellChildren]) {
-    if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
-    if (!(await closedWithin(child, CLOSE_BOUND_MS))) {
-      console.error(
-        `fixture: the shell child ${String(child.pid)} did not close within ${CLOSE_BOUND_MS} ms; it stays registered as residue`,
-      );
-      continue;
-    }
-    shellChildren.delete(child);
+    if (!drainedChildren.has(child)) child.kill("SIGKILL");
+    if (await closedWithin(child, CLOSE_BOUND_MS)) releaseShellChild(child);
+    else unresolved.push(`pid ${String(child.pid)}`);
+  }
+  if (unresolved.length > 0) {
+    throw new Error(`fixture: shell children did not drain within ${CLOSE_BOUND_MS} ms: ${unresolved.join(", ")}`);
   }
 }
 
@@ -272,9 +288,29 @@ cp "$MSTAR_E2E_ARCHIVE" "$output"
 if [ -n "\${MSTAR_E2E_MUTATE:-}" ]; then
   dd if="$MSTAR_E2E_MUTATE" of="$output" bs=1024 count=64 conv=notrunc 2>/dev/null
 fi
-# An entry the archive never listed: settlement must preserve and report it, never delete it.
+# Entries this run never created: settlement must preserve and report them, never delete them.
 if [ -n "\${MSTAR_E2E_FOREIGN:-}" ]; then
   printf 'fixture foreign entry\n' >"\${output%/*}/foreign-entry"
+  mkdir -p "\${output%/*}/node-v${PIN}-${TARGET}/bin"
+  printf 'fixture pre-created entry\n' >"\${output%/*}/node-v${PIN}-${TARGET}/bin/node"
+fi
+# A writer for the mutable download that fires only after the authenticated copy and the trusted
+# hash: the bytes that must still be extracted are the sealed ones.
+if [ -n "\${MSTAR_E2E_MUTATE_LATE:-}" ]; then
+  (
+    i=0
+    while [ "$i" -lt 400 ]; do
+      for marker in "\${TMPDIR:-/tmp}"/mstar-hub-*/entries.txt; do
+        if [ -f "$marker" ]; then
+          dd if="$MSTAR_E2E_MUTATE_LATE" of="$output" bs=1024 count=64 conv=notrunc 2>/dev/null
+          printf 'late-mutation\n' >>"\${MSTAR_E2E_MUTATE_LOG:-/dev/null}"
+          exit 0
+        fi
+      done
+      i=$((i + 1))
+      sleep 0.01
+    done
+  ) >/dev/null 2>&1 &
 fi
 `;
 }
@@ -637,7 +673,7 @@ async function prepareHome(homeDir: string, stateDir: string, owned: string): Pr
 async function startShellHub(root: string, env: NodeJS.ProcessEnv, readinessMs = 120_000): Promise<ShellHub> {
   const child = spawn(join(root, "bin", "hub"), ["serve"], { env, stdio: ["ignore", "pipe", "pipe"] });
   // Registered before readiness can fail: a child that never listens is still owned from spawn.
-  shellChildren.add(child);
+  trackShellChild(child);
   let text = "";
   const ready = new Promise<number>((settle, fail) => {
     const deadline = setTimeout(
@@ -686,7 +722,7 @@ async function startShellHub(root: string, env: NodeJS.ProcessEnv, readinessMs =
 /** SIGTERM first, SIGKILL only after the bound: the receipt says which one ended the Hub. */
 async function stopShell(child: ChildProcess): Promise<StopReceipt> {
   try {
-    if (child.exitCode !== null || child.signalCode !== null) {
+    if (drainedChildren.has(child)) {
       return { code: child.exitCode, signal: child.signalCode, forced: false };
     }
     const closed = new Promise<{ readonly code: number | null; readonly signal: NodeJS.Signals | null }>((settle) => {
@@ -696,18 +732,19 @@ async function stopShell(child: ChildProcess): Promise<StopReceipt> {
       setTimeout(() => settle(true), 10_000);
     });
     child.kill("SIGTERM");
-    const forced = await Promise.race([closed.then(() => false), expiry]);
-    if (forced) {
+    let forced = false;
+    if (await Promise.race([closed.then(() => false), expiry])) {
+      forced = true;
       child.kill("SIGKILL");
       if (!(await closedWithin(child, 2_000))) {
-        console.error(`fixture: the shell entry ${String(child.pid)} did not close after SIGKILL; it stays registered as residue`);
-        return { code: null, signal: "SIGKILL", forced: true };
+        // Unresolved: it stays registered, so the afterAll sweep reports it instead of assuming success.
+        return { code: null, signal: "SIGKILL", forced };
       }
     }
     const exit = await closed;
     return { ...exit, forced };
   } finally {
-    shellChildren.delete(child);
+    releaseShellChild(child);
   }
 }
 
@@ -981,7 +1018,8 @@ describe("owned Node runtime", () => {
     const residue = readdirSync(base).filter((name) => name.startsWith("mstar-hub-node."));
     expect(residue).toHaveLength(1);
     const work = join(base, residue[0] ?? "");
-    expect(readdirSync(work)).toEqual(["foreign-entry"]);
+    expect(readdirSync(work).sort()).toEqual(["foreign-entry", `node-v${PIN}-${TARGET}`]);
+    expect(readFileSync(join(work, `node-v${PIN}-${TARGET}`, "bin", "node"), "utf8")).toBe("fixture pre-created entry\n");
     expect(result.stderr).toContain(`hub: recovery: ${work}`);
     rmSync(work, { recursive: true, force: true });
   });
@@ -1005,7 +1043,11 @@ describe("owned Node runtime", () => {
     const residue = readdirSync(base).filter((name) => name.startsWith("mstar-hub-node."));
     expect(residue).toHaveLength(1);
     const work = join(base, residue[0] ?? "");
-    expect(readdirSync(work)).toEqual(["foreign-entry"]);
+    // The unlisted file and the pre-created archive-shaped entry are untouched: extraction happened
+    // in its own empty root, so nothing the downloader made was overwritten or removed.
+    expect(readdirSync(work).sort()).toEqual(["foreign-entry", `node-v${PIN}-${TARGET}`]);
+    expect(readFileSync(join(work, "foreign-entry"), "utf8")).toBe("fixture foreign entry\n");
+    expect(readFileSync(join(work, `node-v${PIN}-${TARGET}`, "bin", "node"), "utf8")).toBe("fixture pre-created entry\n");
     expect(result.stderr).toContain(`hub: recovery: ${work}`);
     expect(decoyRuns()).toEqual([]);
     rmSync(work, { recursive: true, force: true });
@@ -1042,7 +1084,7 @@ describe("owned Node runtime", () => {
       env: shellEnv(stateDir, { TMPDIR: base }),
       stdio: "ignore",
     });
-    shellChildren.add(child);
+    trackShellChild(child);
     const pid = child.pid;
     if (pid === undefined) throw new Error("the shell entry did not spawn");
     expect(() => process.kill(pid, 0)).not.toThrow();
@@ -1072,6 +1114,72 @@ describe("owned Node runtime", () => {
     expect(await closeBounded(server, "probe", 300)).toBe(true);
     expect(Date.now() - started).toBeGreaterThanOrEqual(280);
     socket.destroy();
+  });
+
+  it("authenticates the sealed copy when the original download changes after it", { timeout: 300_000 }, () => {
+    const root = fixtureRoot("spool-root");
+    const stateDir = join(base, "spool-state");
+    const mutationLog = join(base, "late-mutation.log");
+    const candidateMarker = join(base, "late-candidate-ran");
+    const payload = join(base, "late-mutation.tar.gz");
+    writeFileSync(payload, tarGzip(nodeFixtureEntries(interpreterScript(PIN, candidateMarker))));
+
+    const result = runShell(root, ["runtime", "install", "--json"], shellEnv(stateDir, {
+      MSTAR_E2E_ARCHIVE: archivePath,
+      MSTAR_E2E_MUTATE_LATE: payload,
+      MSTAR_E2E_MUTATE_LOG: mutationLog,
+      TMPDIR: base,
+    }), 300_000);
+
+    // The writer reached the mutable download after the sealed copy and the trusted hash, and the
+    // run still installed from the sealed bytes: the executed interpreter is the authenticated one.
+    expect(existsSync(mutationLog)).toBe(true);
+    expect(result.code).toBe(0);
+    const installed = JSON.parse(result.stdout) as InstallOutput;
+    expect(installed.status).toBe("satisfied");
+    expect(execFileSync(installed.runtime.executable, ["--version"], { env: { PATH: "/usr/bin:/bin" }, encoding: "utf8" }).trim()).toBe(
+      `v${PIN}`,
+    );
+    expect(existsSync(candidateMarker)).toBe(false);
+    // Every directory this run made is settled, and no decoy was executed.
+    expect(readdirSync(base).filter((name) => name.startsWith("mstar-hub-"))).toEqual([]);
+    expect(decoyRuns()).toEqual([]);
+  });
+
+  it("distinguishes an exited child from a drained close", { timeout: 60_000 }, async () => {
+    const marker = join(base, "holder-grandchild.pid");
+    // The child exits at once while a grandchild keeps its stdout pipe open, so `exit` fires long
+    // before `close`; a registry that treated exit as close would call this clean.
+    const holder = spawn(
+      process.execPath,
+      [
+        "-e",
+        [
+          'const { spawn } = require("node:child_process");',
+          'const { writeFileSync } = require("node:fs");',
+          'const grandchild = spawn(process.execPath, ["-e", "setInterval(() => undefined, 1000)"], { stdio: ["ignore", "inherit", "ignore"] });',
+          `writeFileSync(${JSON.stringify(marker)}, String(grandchild.pid));`,
+          "setTimeout(() => process.exit(0), 50);",
+        ].join("\n"),
+      ],
+      { stdio: ["ignore", "pipe", "ignore"] },
+    );
+    trackShellChild(holder);
+    await new Promise<void>((settle) => {
+      holder.once("exit", () => settle());
+    });
+    expect(holder.exitCode).toBe(0);
+
+    // Exited, not drained: the bound expires while the grandchild still holds the pipe.
+    expect(await closedWithin(holder, 300)).toBe(false);
+    expect(shellChildren.has(holder)).toBe(true);
+    expect(releaseShellChild(holder)).toBe(false);
+
+    // Releasing the pipe drains the close, and only then does the child leave the registry.
+    process.kill(Number(readFileSync(marker, "utf8")), "SIGKILL");
+    expect(await closedWithin(holder, 5_000)).toBe(true);
+    expect(releaseShellChild(holder)).toBe(true);
+    expect(shellChildren.has(holder)).toBe(false);
   });
 
   it("onboards a prepared state and home through the shipped shell entry, then keeps the credentials on repeat", async () => {
