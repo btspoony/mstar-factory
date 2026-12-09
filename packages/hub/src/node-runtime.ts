@@ -267,7 +267,9 @@ function statsOf(path: string): Stats | undefined {
   try {
     return lstatSync(path);
   } catch (error) {
-    if (codeOf(error) === "ENOENT") return undefined;
+    // A component that is not a directory cannot hold this entry: it is absent, not a failure.
+    const code = codeOf(error);
+    if (code === "ENOENT" || code === "ENOTDIR") return undefined;
     throw error;
   }
 }
@@ -592,8 +594,9 @@ interface Downloaded {
   readonly ino: number;
 }
 
-/** Distinguishes the deadline from a chunk while the body is being awaited. */
+/** Distinguishes the deadline and a caller cancellation from a chunk while the body is awaited. */
 const EXPIRED = Symbol("download-deadline");
+const INTERRUPTED = Symbol("download-cancelled");
 
 function downloadExpired(url: string, deadlineMs: number): NodeRuntimeRefusal {
   return refuse("NODE_RUNTIME_DOWNLOAD_FAILED", `${url} did not finish within the ${deadlineMs} ms download deadline`);
@@ -604,6 +607,8 @@ interface DownloadDeadline {
   readonly composed: AbortSignal;
   readonly timeout: AbortSignal;
   readonly expired: Promise<typeof EXPIRED>;
+  /** Settles on the caller's cancellation alone, so a source that ignores the signal cannot block it. */
+  readonly cancelled: Promise<typeof INTERRUPTED>;
   readonly ms: number;
 }
 
@@ -616,18 +621,27 @@ function startDownloadDeadline(signal: AbortSignal | undefined, deadlineMs: numb
   const expired = new Promise<typeof EXPIRED>((resolve) => {
     timeout.addEventListener("abort", () => resolve(EXPIRED), { once: true });
   });
+  const cancelled = new Promise<typeof INTERRUPTED>((resolve) => {
+    if (signal === undefined) return;
+    if (isAborted(signal)) {
+      resolve(INTERRUPTED);
+      return;
+    }
+    signal.addEventListener("abort", () => resolve(INTERRUPTED), { once: true });
+  });
   return {
     composed: signal === undefined ? timeout : AbortSignal.any([signal, timeout]),
     timeout,
     expired,
+    cancelled,
     ms: deadlineMs,
   };
 }
 
 /**
  * Fetches and classifies the initial response itself: a DNS/TLS/HTTP/body failure or an abort while
- * waiting for the first byte is the same named refusal as a failure mid-stream, and a response that
- * never arrives is the deadline refusal.
+ * waiting for the first byte is the same named refusal as a failure mid-stream, a response that
+ * never arrives is the deadline refusal, and a cancelled caller is reported as cancelled.
  */
 async function downloadArchive(
   fetchArchive: ArchiveFetch,
@@ -638,13 +652,16 @@ async function downloadArchive(
   onCreate: (owned: OwnedFile) => void,
 ): Promise<Downloaded | NodeRuntimeRefusal> {
   const deadline = startDownloadDeadline(signal, deadlineMs);
-  let source: AsyncIterable<Uint8Array> | typeof EXPIRED;
+  let source: AsyncIterable<Uint8Array> | typeof EXPIRED | typeof INTERRUPTED;
   try {
-    source = await Promise.race([fetchArchive(url, deadline.composed), deadline.expired]);
+    source = await Promise.race([fetchArchive(url, deadline.composed), deadline.expired, deadline.cancelled]);
   } catch (error) {
     if (isAborted(signal)) return refuse("NODE_RUNTIME_CANCELLED", "the download was cancelled before the response arrived");
     if (deadline.timeout.aborted) return downloadExpired(url, deadline.ms);
     return refuse("NODE_RUNTIME_DOWNLOAD_FAILED", `${url}: ${causeOf(error)}`);
+  }
+  if (source === INTERRUPTED) {
+    return refuse("NODE_RUNTIME_CANCELLED", "the download was cancelled before the response arrived");
   }
   if (source === EXPIRED) return downloadExpired(url, deadline.ms);
   return streamArchive(source, destination, url, signal, deadline, onCreate);
@@ -653,7 +670,8 @@ async function downloadArchive(
 /**
  * Streams the archive into a private file, then digests that same open descriptor. The exact inode
  * is handed back before the first byte is written, so a later cleanup can prove what it removes.
- * Every read races the deadline, so a body that keeps trickling or stalls still ends in a refusal.
+ * Every read races the deadline and the caller's own cancellation, so a body that keeps trickling,
+ * stalls or ignores the composed signal still ends in a named refusal.
  */
 async function streamArchive(
   source: AsyncIterable<Uint8Array>,
@@ -688,14 +706,15 @@ async function streamArchive(
   };
   try {
     for (;;) {
-      const step = await Promise.race([iterator.next(), deadline.expired]);
+      const step = await Promise.race([iterator.next(), deadline.expired, deadline.cancelled]);
+      if (step === INTERRUPTED) return stop(refuse("NODE_RUNTIME_CANCELLED", "the download was cancelled"));
       if (typeof step === "symbol") return stop(downloadExpired(url, deadline.ms));
       if (step.done) break;
       if (isAborted(deadline.composed)) {
         return stop(
-          deadline.timeout.aborted
-            ? downloadExpired(url, deadline.ms)
-            : refuse("NODE_RUNTIME_CANCELLED", "the download was cancelled"),
+          isAborted(signal)
+            ? refuse("NODE_RUNTIME_CANCELLED", "the download was cancelled")
+            : downloadExpired(url, deadline.ms),
         );
       }
       const bytes = Buffer.isBuffer(step.value) ? step.value : Buffer.from(step.value);
@@ -1253,6 +1272,17 @@ async function installUnderLease(
   };
 
   try {
+    // Nothing that existed before this run is removed: neither a marker nor a name proves a tree is
+    // this installer's residue, and a copied recovery tree carries an authentic marker. The inventory
+    // is taken before any early refusal, so every outcome reports the same complete recovery set;
+    // entries this run relies on are filtered from the report.
+    const legacy = legacyRecovery(runtimeParent);
+    preserved.push(
+      ...readdirSync(releasesParent).map((name) => join(releasesParent, name)),
+      ...legacy,
+      ...switchRecovery(runtimeParent),
+    );
+
     const current = currentEntry(currentPath);
     if (!("kind" in current)) return finish(current);
     if (current.kind === "other") {
@@ -1261,16 +1291,6 @@ async function installUnderLease(
         recovery: [current.path],
       });
     }
-
-    // Nothing that existed before this run is removed: neither a marker nor a name proves a tree is
-    // this installer's residue, and a copied recovery tree carries an authentic marker. Entries this
-    // run relies on are filtered from the report; everything else is preserved for an operator.
-    const legacy = legacyRecovery(runtimeParent);
-    preserved.push(
-      ...readdirSync(releasesParent).map((name) => join(releasesParent, name)),
-      ...legacy,
-      ...switchRecovery(runtimeParent),
-    );
     if (isAborted(options.signal)) return cancel("the install was cancelled before validation");
 
     // Idempotence reads only the release the public link names. An unselected generation is never
@@ -1291,14 +1311,6 @@ async function installUnderLease(
           runtime: identityOf(selectedPath, target, expectedSha256),
         });
       }
-    }
-
-    // A recovery tree with no usable release is the only surviving runtime: never pathname residue.
-    if (current.kind === "none" && legacy.length > 0) {
-      return finish({
-        ...refuse("NODE_RUNTIME_PUBLISH_FAILED", `a previous runtime is awaiting recovery: ${legacy.join(", ")}`),
-        recovery: legacy,
-      });
     }
 
     // An occupied release name — the selected one included — is preserved: only a distinct, verified

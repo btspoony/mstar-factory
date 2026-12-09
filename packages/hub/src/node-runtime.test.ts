@@ -457,6 +457,45 @@ describe("installNodeRuntime", () => {
     expect(result.recovery).toContain(selected);
   });
 
+  it("rebuilds a selection whose npm or executable parent is not a directory", async () => {
+    const damage: readonly ((release: string) => void)[] = [
+      (release) => {
+        const npm = join(release, "lib", "node_modules", "npm");
+        rmSync(npm, { recursive: true });
+        writeFileSync(npm, "keep\n");
+      },
+      (release) => {
+        const bin = join(release, "bin");
+        rmSync(bin, { recursive: true });
+        writeFileSync(bin, "keep\n");
+      },
+    ];
+    for (const breakIt of damage) {
+      const dir = tempDir();
+      const archive = tarGzip(nodeFixtureEntries(interpreterScript()));
+      expect((await install(dir, archive)).ok).toBe(true);
+      const selected = releasePath(dir, archive);
+      breakIt(selected);
+
+      const fetch = archiveSource(archive);
+      const result = await installNodeRuntime({
+        stateDir: dir,
+        platform: "darwin",
+        arch: "arm64",
+        expectedSha256: digestOf(archive),
+        fetchArchive: fetch.fetchArchive,
+      });
+
+      // A non-directory component means the entry is unusable, not that the install failed.
+      expect(result.ok && result.status).toBe("installed");
+      expect(fetch.calls()).toBe(1);
+      const name = `${NODE_RUNTIME_PIN.version}-${digestOf(archive)}`;
+      expect(readlinkSync(nodeRuntimeRoot(dir))).toBe(join(NODE_RELEASES_DIR, `${name}-g1`));
+      if (!result.ok) return;
+      expect(result.recovery).toContain(selected);
+    }
+  });
+
   it("refuses a candidate that reports another version", async () => {
     const dir = tempDir();
     const archive = tarGzip(nodeFixtureEntries(interpreterScript("v9.9.9")));
@@ -543,6 +582,23 @@ describe("installNodeRuntime", () => {
     refusal(result, "NODE_RUNTIME_PATH_UNSAFE");
     if (!result.ok) expect(result.recovery).toEqual([nodeRuntimeRoot(dir)]);
     expect(readFileSync(join(nodeRuntimeRoot(dir), "keep.txt"), "utf8")).toBe("keep\n");
+  });
+
+  it("reports preserved switch residue beside an unsafe current entry", async () => {
+    const dir = tempDir();
+    const runtimeParent = join(dir, "runtime");
+    mkdirSync(nodeRuntimeRoot(dir), { recursive: true });
+    writeFileSync(join(nodeRuntimeRoot(dir), "keep.txt"), "keep\n");
+    const residue = join(runtimeParent, `${NODE_SWITCH_PREFIX}999999-crashed`);
+    writeFileSync(residue, "keep\n");
+
+    const result = await install(dir, tarGzip(nodeFixtureEntries(interpreterScript())));
+
+    refusal(result, "NODE_RUNTIME_PATH_UNSAFE");
+    if (result.ok) return;
+    // The early refusal still carries the complete recovery inventory, and nothing is removed.
+    expect(result.recovery).toEqual(expect.arrayContaining([nodeRuntimeRoot(dir), residue]));
+    expect(readFileSync(residue, "utf8")).toBe("keep\n");
   });
 
   it("refuses a symlinked runtime or releases parent", async () => {
@@ -832,25 +888,23 @@ describe("installNodeRuntime", () => {
     expect(result.ok).toBe(true);
   });
 
-  it("releases the lease when settlement throws after the lease is bound", async () => {
+  it("refuses a throwing install under an unreachable state directory and releases the lease", async () => {
     const root = tempDir();
     const dir = join(root, "nested", "state");
     const archive = tarGzip(nodeFixtureEntries(interpreterScript()));
-    const rejection = await install(dir, archive, {
+    const result = await install(dir, archive, {
       afterVerified: () => {
-        // A non-directory above the state directory makes every later anchor check throw ENOTDIR,
-        // so settlement throws instead of returning a refusal.
+        // A non-directory above the state directory makes every later anchor check unreachable;
+        // the install reports the thrown refusal instead of escaping with a rejection.
         renameSync(join(root, "nested"), join(root, "nested-original"));
         writeFileSync(join(root, "nested"), "keep\n");
         throw new Error("verification hook denied");
       },
-    }).then(
-      () => undefined,
-      (error: unknown) => error,
-    );
+    });
 
-    expect(rejection).toBeInstanceOf(Error);
-    // The rejected install freed the port: the restored directory installs instead of answering BUSY.
+    refusal(result, "NODE_RUNTIME_FAILED");
+    if (!result.ok) expect(result.message).toContain("verification hook denied");
+    // The bounded refusal freed the port: the restored directory installs instead of answering BUSY.
     rmSync(join(root, "nested"), { force: true });
     renameSync(join(root, "nested-original"), join(root, "nested"));
     const later = await install(dir, archive);
@@ -1231,17 +1285,35 @@ describe("installNodeRuntime", () => {
     expect(readFileSync(join(recovery, "user-data.txt"), "utf8")).toBe("keep\n");
   });
 
-  it("refuses to replace a recovery tree that is the only runtime left", async () => {
+  it("rebuilds beside a legacy recovery tree when nothing is selected", async () => {
     const dir = tempDir();
+    const archive = tarGzip(nodeFixtureEntries(interpreterScript()));
     const recovery = join(dir, "runtime", "node.old-424242");
-    mkdirSync(recovery, { recursive: true });
+    mkdirSync(join(recovery, "bin"), { recursive: true });
     writeFileSync(join(recovery, "user-data.txt"), "keep\n");
 
-    const result = await install(dir, tarGzip(nodeFixtureEntries(interpreterScript())));
+    const fetch = archiveSource(archive);
+    const result = await installNodeRuntime({
+      stateDir: dir,
+      platform: "darwin",
+      arch: "arm64",
+      expectedSha256: digestOf(archive),
+      fetchArchive: fetch.fetchArchive,
+    });
 
-    refusal(result, "NODE_RUNTIME_PUBLISH_FAILED");
-    if (!result.ok) expect(result.recovery).toEqual([recovery]);
+    // A missing selector never blocks a verified rebuild: the recovery tree is reported, not touched.
+    expect(result.ok && result.status).toBe("installed");
+    expect(fetch.calls()).toBe(1);
     expect(existsSync(join(recovery, "user-data.txt"))).toBe(true);
+    expect(readFileSync(join(recovery, "user-data.txt"), "utf8")).toBe("keep\n");
+    if (!result.ok) return;
+    expect(result.recovery).toEqual([recovery]);
+    expect(readlinkSync(nodeRuntimeRoot(dir))).toBe(
+      join(NODE_RELEASES_DIR, `${NODE_RUNTIME_PIN.version}-${digestOf(archive)}`),
+    );
+    expect(execFileSync(nodeRuntimeExecutable(dir), ["--version"], { encoding: "utf8" }).trim()).toBe(
+      `v${NODE_RUNTIME_PIN.version}`,
+    );
   });
 
   it("names the supported builds instead of selecting another one", async () => {
@@ -1347,6 +1419,47 @@ describe("installNodeRuntime", () => {
 
     // The deadline refusal released the fixed-port lease: the next install completes.
     const later = await install(dir, archive);
+    expect(later.ok).toBe(true);
+  });
+
+  it("cancels a stalled response or body without waiting for the deadline", async () => {
+    const archive = tarGzip(nodeFixtureEntries(interpreterScript()));
+    // A finite deadline only bounds the failure mode: a cancelling source must return immediately.
+    const stalled = (
+      signal: AbortSignal,
+      source: () => Promise<AsyncIterable<Uint8Array>> | AsyncIterable<Uint8Array>,
+    ) =>
+      installNodeRuntime({
+        stateDir: tempDir(),
+        platform: "darwin",
+        arch: "arm64",
+        expectedSha256: digestOf(archive),
+        downloadDeadlineMs: 1_000,
+        signal,
+        fetchArchive: async () => source(),
+      });
+
+    // The response never arrives and the source ignores the composed signal.
+    const response = new AbortController();
+    const stalledResponse = stalled(response.signal, () => {
+      response.abort();
+      return new Promise<never>(() => {});
+    });
+    refusal(await stalledResponse, "NODE_RUNTIME_CANCELLED");
+
+    // The body stalls in a pending read after its first chunk.
+    const body = new AbortController();
+    const stalledBody = stalled(body.signal, () =>
+      (async function* () {
+        yield archive.subarray(0, 16);
+        body.abort();
+        await new Promise<void>(() => {});
+      })(),
+    );
+    refusal(await stalledBody, "NODE_RUNTIME_CANCELLED");
+
+    // Both cancellations released the fixed-port lease.
+    const later = await install(tempDir(), archive);
     expect(later.ok).toBe(true);
   });
 
