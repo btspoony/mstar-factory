@@ -371,6 +371,20 @@ function decoyRuns(): readonly string[] {
   return existsSync(decoyMarker) ? readFileSync(decoyMarker, "utf8").split("\n").filter((line) => line !== "") : [];
 }
 
+/**
+ * The image a launcher exec'd, as this platform's kernel sees it: the exec path on macOS
+ * (`ps -o comm=`), and on Linux both `/proc/<pid>/exe` (the executed file) and the first `argv`
+ * word (the path `execve` was given, which is what distinguishes a canonical exec from an alias).
+ */
+function processImages(pid: number): readonly string[] {
+  if (process.platform === "darwin") {
+    return [execFileSync("/bin/ps", ["-p", String(pid), "-o", "comm="], { encoding: "utf8" }).trim()];
+  }
+  const exe = readlinkSync(`/proc/${pid}/exe`);
+  const argv0 = (readFileSync(`/proc/${pid}/cmdline`, "utf8").split("\u0000")[0] ?? "").trim();
+  return [exe, argv0];
+}
+
 /** Every archive request the launcher's own download step made. */
 function downloads(): readonly string[] {
   return [...loopback().archiveRequests];
@@ -1264,13 +1278,13 @@ describe("owned Node runtime", () => {
       stdio: "ignore",
     });
     trackShellChild(child);
-    let comm = "";
+    let images: readonly string[] = [];
     try {
       await accepted;
       const pid = child.pid;
       if (pid === undefined) throw new Error("the shipped launcher did not spawn");
       // The launcher execs the owned Node in place, so this pid is the image that ran.
-      comm = execFileSync("/bin/ps", ["-p", String(pid), "-o", "comm="], { encoding: "utf8" }).trim();
+      images = processImages(pid);
     } finally {
       await stopShell(child);
       await closeBounded(hang, "status hang");
@@ -1285,8 +1299,8 @@ describe("owned Node runtime", () => {
       "node",
     );
     // The admitted spelling went through the symlinked alias; the executed image did not.
-    expect(comm).toBe(canonical);
-    expect(comm).not.toContain("/canonical-alias/");
+    expect(images).toContain(canonical);
+    for (const image of images) expect(image).not.toContain("/canonical-alias/");
     expect(downloads()).toHaveLength(downloadBefore);
     expect(decoyRuns()).toEqual([]);
   });
