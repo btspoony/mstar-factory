@@ -25,11 +25,16 @@ hub serve                       # install/verify, then run the full startup
   `src/node-runtime-release.txt` (one `version` line and one `<target> <sha256>` line per target),
   so the launcher and `NODE_RUNTIME_PIN` cannot pin different builds.
 - With no verified selection, the launcher downloads `https://nodejs.org/dist/v24.23.0/...` with
-  `curl` (10 s connect / 300 s total), verifies the SHA-256 with the system `shasum`/`sha256sum`
-  before anything executes, extracts with the system `tar`, checks the temporary interpreter's
-  `--version`, and runs the install through `src/runtime/bootstrap-install.ts` under that temporary
-  interpreter. Then it execs the published `<state>/runtime/node/bin/node` on `src/cli.ts`.
-  `curl` is resolved from `PATH`; `node`, `shasum`/`sha256sum` and `tar` never are.
+  `curl` (10 s connect / 300 s total), then feeds **one stream** of that archive to both the SHA-256
+  tool and the system `tar`, so the bytes that are verified are the bytes that are extracted and the
+  archive pathname is never reopened. Only a matching digest lets it check the temporary
+  interpreter's `--version` and run the install through `src/runtime/bootstrap-install.ts` under
+  that temporary interpreter. Then it execs the published `<state>/runtime/node/bin/node` on
+  `src/cli.ts`. `curl` is resolved from `PATH`; `node`, `shasum`/`sha256sum`, `tar` and `mkfifo`
+  never are.
+- The launcher's temporary directory is settled only while it is still the directory that run
+  created (inode and parent re-checked): a replaced pathname is reported as `recovery:` residue for
+  the operator instead of being deleted, and no state or recovery entry is ever touched.
 - Layout under `MSTAR_HUB_STATE_DIR`: `runtime/releases/<version>-<archive sha256>/` holds one
   complete extracted archive, `runtime/node` is the owned symlink switched in one rename, and the
   marker `.mstar-node-runtime.json` records the version, target, archive digest and interpreter
@@ -40,16 +45,28 @@ hub serve                       # install/verify, then run the full startup
   unselected release is rebuilt from the same archive under a free name, and an already published
   tree is never removed or reused as someone else's. Only the release the public link selects is
   ever probed or hashed.
+- The launcher repeats those checks before it executes a selection at all: `runtime/node` must name
+  exactly `releases/<version>-<archive sha256>`, no component from the state directory to `bin/node`
+  or the bundled npm CLI may be a symbolic link, the marker must be the installer's own record for
+  that pin, target and archive digest, the interpreter must be a regular executable whose SHA-256
+  matches the marker, and `bin/node --version` must print the pin. A selection that fails any check
+  is repaired from the verified archive instead of being executed to find out what it is.
 - The install lease is one fixed loopback port for the whole **network namespace**, not per OS user
   (`NODE_RUNTIME_LEASE_PORT`): a concurrent install, a different user's install, or any other
   listener on that port refuses with `NODE_RUNTIME_BUSY` instead of racing. Different state
   directories are deliberately not independent, so wait for the other install, or, when an
   unrelated process owns the port, identify it yourself — the refusal never guesses or terminates a
   holder. e2e files therefore run serially.
-- A checksum mismatch (`NODE_RUNTIME_CHECKSUM_MISMATCH`) happens before extraction: no candidate
-  byte executes, the staged tree is retained as recovery evidence, and the archive is removed.
-  Unsupported platform/arch, unsafe archive entries, an incomplete tree, a wrong `--version` and a
-  failed publication are each a named `NODE_RUNTIME_*` refusal.
+- A checksum mismatch is refused by name and no candidate byte executes, but the two entry paths
+  settle differently. The **shell bootstrap** compares the streamed digest before it extracts or
+  runs anything and, on a mismatch, exits before any state directory exists: its private staging
+  directory is settled (or reported as `recovery:` residue when it is no longer the one it created)
+  and nothing is written under `MSTAR_HUB_STATE_DIR`. The **internal installer** (the CLI's own
+  `runtime install`, or the bootstrap's install step) reaches the same refusal after it has created
+  its anchored staging tree, so it retains that staged tree and reports it as `recovery:` for the
+  operator while removing only the archive file it created. Unsupported platform/arch, unsafe
+  archive entries, an incomplete tree, a wrong `--version` and a failed publication are each a
+  named `NODE_RUNTIME_*` refusal.
 - Nothing the installer did not create in this run is ever removed. Pre-existing releases, staging
   trees, archives, `node.old-*` directories and `.node-current-*` switch links are preserved and
   listed as `recovery:` residue for the operator to delete after inspection; a failed install
@@ -62,13 +79,14 @@ hub serve                       # install/verify, then run the full startup
 `PATH` copies an archive built from an exact `24.23.0` distribution already on the host
 (`MSTAR_E2E_NODE_DIST`, else `~/.nvm/versions/node/v24.23.0`,
 `/usr/local/n/versions/node/v24.23.0`, or the running interpreter's prefix): `bin/node --version`
-must print `v24.23.0` and npm must be bundled. The test runs `bin/hub --help` and the checksum
-refusal from the shipped package, and `runtime install` plus a guarded `serve` from a fixture
-package root that is byte-for-byte this launcher and CLI with only the release manifest's digest
-line replaced for the local archive. `PATH` holds runnable decoy `node`/`dsh` executables first and
-the test asserts neither ever ran; nothing is downloaded from a network. The SDK turn is a
-**separate** real-subprocess proof through `openSdkSession` — the test admits it directly, not
-through a Hub-owned episode. The CI `e2e` job runs on that exact build and exports
+must print `v24.23.0` and npm must be bundled. The test runs `bin/hub --help`, the checksum
+refusal, an archive that changes while it is verified, and a readiness failure from the shipped
+package, and `runtime install`, a tampered selection, a symlinked selection and a guarded `serve`
+from a fixture package root that is byte-for-byte this launcher and CLI with only the release
+manifest's digest line replaced for the local archive. `PATH` holds runnable decoy `node`/`dsh`
+executables first and the test asserts they never ran; nothing is downloaded from a network. The
+SDK turn is a **separate** real-subprocess proof through `openSdkSession` — the test admits it
+directly, not through a Hub-owned episode. The CI `e2e` job runs on that exact build and exports
 `MSTAR_E2E_NODE_DIST`.
 
 ## `hub dsh assert`

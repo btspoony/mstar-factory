@@ -1,8 +1,8 @@
 #!/bin/sh
-# The Hub entry. It runs the application-owned Node: an already verified selection from
-# `<MSTAR_HUB_STATE_DIR>/runtime/node`, or the exact committed build bootstrapped first through the
-# same installer `hub runtime install` uses. Node is never resolved from PATH; `curl` is looked up
-# there (an operator's own copy), while the digest tool and `tar` are absolute system tools.
+# The Hub entry. It runs the application-owned Node: a selected release only after the same
+# containment, marker and content checks the installer makes, otherwise the exact committed build
+# bootstrapped through that installer. Node is never resolved from PATH; `curl` is looked up there
+# (an operator's own copy), while the digest tool, `tar` and `mkfifo` are absolute system tools.
 set -eu
 
 # The package root, through any symlink in the invoked bin path.
@@ -74,34 +74,98 @@ if [ -z "$digest" ]; then
   exit 1
 fi
 
-# A selected release is the whole reuse decision: `runtime/node` must be this installer's link into
-# `releases/` (never a path that leaves the runtime directory), and the owned interpreter it names
-# must report exactly the pinned version. Nothing else about a selection is trusted here.
-selected=
-if [ -L "$state/runtime/node" ]; then
-  linked=$(readlink "$state/runtime/node")
-  case $linked in
-    releases/*) selected=$linked ;;
-  esac
-  case /$selected/ in
-    */../*) selected= ;;
-  esac
+# The one digest tool both the selected-release check and the bootstrap hash with.
+if [ -x /usr/bin/shasum ]; then
+  sha_command=/usr/bin/shasum
+  sha_options="-a 256"
+elif [ -x /usr/bin/sha256sum ]; then
+  sha_command=/usr/bin/sha256sum
+  sha_options=
+else
+  printf '%s\n' "hub: NODE_RUNTIME_FAILED: no /usr/bin/shasum or /usr/bin/sha256sum verifies a release" >&2
+  exit 1
 fi
-if [ -n "$selected" ] && [ -x "$state/runtime/node/bin/node" ]; then
-  found=$("$state/runtime/node/bin/node" --version 2>/dev/null || true)
-  if [ "$found" = "v$pinned" ]; then
-    exec "$state/runtime/node/bin/node" "$root/src/cli.ts" "$@"
+
+# The streaming SHA-256 of one file, or a failure status.
+sha256_of() {
+  if ! line=$($sha_command $sha_options "$1" 2>/dev/null); then return 1; fi
+  printf '%s' "${line%% *}"
+}
+
+plain_dir() {
+  [ -d "$1" ] && [ ! -L "$1" ]
+}
+
+plain_file() {
+  [ -f "$1" ] && [ ! -L "$1" ]
+}
+
+# A selected release runs only after the checks the installer makes before it executes anything:
+# no component from the state directory to the interpreter or the bundled npm CLI may be a link,
+# the public switch must name exactly this pin and archive digest, the marker must be the
+# installer's own record for that release, and `bin/node` must be the regular executable whose
+# digest the marker records. A selection that fails any check is repaired from the verified
+# archive, never executed to find out.
+name=$pinned-$digest
+release=$state/runtime/releases/$name
+node=$release/bin/node
+marker=$release/.mstar-node-runtime.json
+npm_cli=$release/lib/node_modules/npm/bin/npm-cli.js
+if [ -L "$state/runtime/node" ] && [ "$(readlink "$state/runtime/node")" = "releases/$name" ]; then
+  if plain_dir "$state" && plain_dir "$state/runtime" && plain_dir "$state/runtime/releases" &&
+    plain_dir "$release" && plain_dir "$release/bin" && plain_dir "$release/lib" &&
+    plain_dir "$release/lib/node_modules" && plain_dir "$release/lib/node_modules/npm" &&
+    plain_dir "$release/lib/node_modules/npm/bin" &&
+    plain_file "$node" && [ -x "$node" ] && plain_file "$marker" && plain_file "$npm_cli"; then
+    marker_text=$(cat "$marker" 2>/dev/null || true)
+    executable_sha256=$(printf '%s' "$marker_text" | sed -n 's/.*"executableSha256":"\([0-9a-f]\{64\}\)".*/\1/p' || true)
+    # The installer writes this exact one-line record; a reordered, repeated or partial marker is
+    # not a selection this launcher trusts, and falling back to the archive is always safe.
+    expected_marker=$(printf '{"version":"%s","target":"%s","archiveSha256":"%s","executableSha256":"%s"}' \
+      "$pinned" "$target" "$digest" "$executable_sha256")
+    if [ "$marker_text" = "$expected_marker" ]; then
+      if computed=$(sha256_of "$node") && [ "$computed" = "$executable_sha256" ]; then
+        found=$("$node" --version 2>/dev/null || true)
+        if [ "$found" = "v$pinned" ]; then
+          exec "$node" "$root/src/cli.ts" "$@"
+        fi
+      fi
+    fi
   fi
 fi
 
-# Bootstrap: download the exact pinned archive into a private directory, verify its SHA-256 before
-# anything executes, extract it with the system tar and only then run its interpreter for the
+# Bootstrap: download the exact pinned archive into a private directory, hash and extract one stream
+# so the extracted bytes are the hashed bytes, and only then run the temporary interpreter for the
 # version check and for the install itself.
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/mstar-hub-node.XXXXXX")
-cleanup() {
-  rm -rf -- "$tmp"
+tmp_inode=$(ls -di "$tmp")
+tmp_inode=${tmp_inode%% *}
+tmp_parent=$(cd "$(dirname "$tmp")" && pwd -P)
+
+# The temporary tree is settled only while it is still the directory this run created. A replaced
+# pathname or a different directory is reported for the operator instead of being deleted, and no
+# state or recovery entry is ever touched.
+settle() {
+  [ -n "${tmp:-}" ] || return 0
+  if [ -L "$tmp" ]; then
+    printf '%s\n' "hub: recovery: $tmp (replaced by a symbolic link; preserved for review)" >&2
+    return 0
+  fi
+  if [ ! -e "$tmp" ]; then
+    return 0
+  fi
+  current=$(ls -di "$tmp" 2>/dev/null || true)
+  current=${current%% *}
+  parent=$(cd "$(dirname "$tmp")" 2>/dev/null && pwd -P || true)
+  if [ "$current" != "$tmp_inode" ] || [ "$parent" != "$tmp_parent" ]; then
+    printf '%s\n' "hub: recovery: $tmp (not the directory this install created; preserved for review)" >&2
+    return 0
+  fi
+  if ! rm -rf -- "$tmp"; then
+    printf '%s\n' "hub: cleanup: $tmp (could not be removed)" >&2
+  fi
 }
-trap cleanup EXIT
+trap settle EXIT
 trap 'exit 1' HUP INT TERM
 
 curl_bin=$(command -v curl || true)
@@ -116,21 +180,44 @@ if ! "$curl_bin" --fail --silent --show-error --location --connect-timeout 10 --
   exit 1
 fi
 
-if [ -x /usr/bin/shasum ]; then
-  computed=$(/usr/bin/shasum -a 256 "$archive")
-else
-  computed=$(/usr/bin/sha256sum "$archive")
+# One stream feeds the digest tool and tar, so the bytes that are verified are the bytes that are
+# extracted; the archive pathname is never reopened after this read.
+pipe_hash=$tmp/digest.pipe
+pipe_tar=$tmp/tar.pipe
+if ! /usr/bin/mkfifo "$pipe_hash" "$pipe_tar"; then
+  printf '%s\n' "hub: NODE_RUNTIME_FAILED: the verification pipes could not be created" >&2
+  exit 1
 fi
+$sha_command $sha_options <"$pipe_hash" >"$tmp/digest" &
+hash_pid=$!
+/usr/bin/tar -xzf - -C "$tmp" <"$pipe_tar" &
+tar_pid=$!
+tee_status=0
+tee "$pipe_hash" <"$archive" >"$pipe_tar" || tee_status=$?
+# Both consumers are joined before any refusal, so no background job outlives the settled tree.
+tar_status=0
+wait "$tar_pid" || tar_status=$?
+hash_status=0
+wait "$hash_pid" || hash_status=$?
+if [ "$tee_status" -ne 0 ]; then
+  printf '%s\n' "hub: NODE_RUNTIME_DOWNLOAD_FAILED: $url could not be streamed for verification" >&2
+  exit 1
+fi
+if [ "$tar_status" -ne 0 ]; then
+  printf '%s\n' "hub: NODE_RUNTIME_ARCHIVE_UNSAFE: $url is not a readable Node archive" >&2
+  exit 1
+fi
+if [ "$hash_status" -ne 0 ]; then
+  printf '%s\n' "hub: NODE_RUNTIME_FAILED: $url could not be hashed" >&2
+  exit 1
+fi
+computed=$(cat "$tmp/digest")
 computed=${computed%% *}
 if [ "$computed" != "$digest" ]; then
   printf '%s\n' "hub: NODE_RUNTIME_CHECKSUM_MISMATCH: expected $digest, downloaded $computed" >&2
   exit 1
 fi
 
-if ! /usr/bin/tar -xzf "$archive" -C "$tmp"; then
-  printf '%s\n' "hub: NODE_RUNTIME_ARCHIVE_UNSAFE: $url is not a readable Node archive" >&2
-  exit 1
-fi
 temporary_node=$tmp/node-v$pinned-$target/bin/node
 if [ ! -x "$temporary_node" ]; then
   printf '%s\n' "hub: NODE_RUNTIME_INCOMPLETE: the verified archive has no bin/node" >&2
@@ -143,7 +230,8 @@ if [ "$found" != "v$pinned" ]; then
 fi
 
 # The install runs under the temporary interpreter and streams the archive this launcher already
-# verified, so the fixed-port lease, safe extraction and atomic publication are the owned code.
+# verified, so the fixed-port lease, safe extraction and atomic publication are the owned code. The
+# installer hashes its own descriptor and refuses a changed archive before it executes anything.
 if ! "$temporary_node" "$root/src/runtime/bootstrap-install.ts" "$state" "$archive" "$digest" "$platform" "$arch"; then
   exit 1
 fi
@@ -153,6 +241,6 @@ if [ ! -x "$owned" ]; then
   printf '%s\n' "hub: NODE_RUNTIME_INCOMPLETE: $owned is not executable after the install" >&2
   exit 1
 fi
-cleanup
+settle
 trap - EXIT HUP INT TERM
 exec "$owned" "$root/src/cli.ts" "$@"

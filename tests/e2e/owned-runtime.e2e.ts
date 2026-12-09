@@ -98,10 +98,9 @@ interface StopReceipt {
   readonly forced: boolean;
 }
 
-/** A running `bin/hub serve`: its listener port, its whole output and a graceful stop. */
+/** A running `bin/hub serve`: its listener port and a graceful stop. */
 interface ShellHub {
   readonly port: number;
-  readonly output: () => string;
   readonly stop: () => Promise<StopReceipt>;
 }
 
@@ -115,6 +114,8 @@ let archive: { readonly bytes: Buffer; readonly sha256: string };
 let fixture: Loopback | undefined;
 /** Every launch of the fake dsh, so the test can show the real guard drove all three profiles. */
 let guardLog: string;
+/** Shell children from the moment they spawn, so a readiness failure can never leak one. */
+const shellChildren = new Set<ChildProcess>();
 
 function installedArchive(): { readonly bytes: Buffer; readonly sha256: string } {
   if (archive === undefined) throw new Error("the local Node archive was not built");
@@ -214,6 +215,16 @@ if [ -z "$output" ] || [ -z "\${MSTAR_E2E_ARCHIVE:-}" ]; then
   exit 1
 fi
 cp "$MSTAR_E2E_ARCHIVE" "$output"
+if [ -n "\${MSTAR_E2E_MUTATE:-}" ]; then
+  (
+    i=0
+    while [ "$i" -lt 5 ]; do
+      dd if="$MSTAR_E2E_MUTATE" of="$output" bs=1024 count=64 conv=notrunc 2>/dev/null
+      i=$((i + 1))
+      sleep 0.01
+    done
+  ) >/dev/null 2>&1 &
+fi
 `;
 }
 
@@ -572,13 +583,20 @@ async function prepareHome(homeDir: string, stateDir: string, owned: string): Pr
  * and reports its listener on stdout. The returned stop receipt is what teardown checks, so a Hub
  * that ignores SIGTERM is reported instead of silently leaked.
  */
-async function startShellHub(root: string, env: NodeJS.ProcessEnv): Promise<ShellHub> {
+async function startShellHub(root: string, env: NodeJS.ProcessEnv, readinessMs = 120_000): Promise<ShellHub> {
   const child = spawn(join(root, "bin", "hub"), ["serve"], { env, stdio: ["ignore", "pipe", "pipe"] });
+  // Registered before readiness can fail: a child that never listens is still owned from spawn.
+  shellChildren.add(child);
   let text = "";
   const ready = new Promise<number>((settle, fail) => {
     const deadline = setTimeout(
-      () => fail(new Error(`the shell entry never reported a listener:\n${text.slice(-2_000)}`)),
-      120_000,
+      () =>
+        fail(
+          new Error(
+            `the shell entry (pid ${String(child.pid)}) never reported a listener within ${readinessMs} ms:\n${text.slice(-2_000)}`,
+          ),
+        ),
+      readinessMs,
     );
     const listen = (chunk: Buffer): void => {
       text += chunk.toString("utf8");
@@ -600,64 +618,87 @@ async function startShellHub(root: string, env: NodeJS.ProcessEnv): Promise<Shel
       fail(new Error(`the shell entry exited before listening (${String(code)}/${String(signal)}):\n${text.slice(-2_000)}`));
     });
   });
-  const port = await ready;
+  let port: number;
+  try {
+    port = await ready;
+  } catch (cause) {
+    // A readiness failure stops the child it registered instead of leaving it to the test's finally.
+    await stopShell(child);
+    throw cause;
+  }
   return {
     port,
-    output: () => text,
     stop: () => stopShell(child),
   };
 }
 
 /** SIGTERM first, SIGKILL only after the bound: the receipt says which one ended the Hub. */
 async function stopShell(child: ChildProcess): Promise<StopReceipt> {
-  if (child.exitCode !== null || child.signalCode !== null) {
-    return { code: child.exitCode, signal: child.signalCode, forced: false };
+  try {
+    if (child.exitCode !== null || child.signalCode !== null) {
+      return { code: child.exitCode, signal: child.signalCode, forced: false };
+    }
+    const closed = new Promise<{ readonly code: number | null; readonly signal: NodeJS.Signals | null }>((settle) => {
+      child.once("close", (code, signal) => settle({ code, signal }));
+    });
+    const expiry = new Promise<true>((settle) => {
+      setTimeout(() => settle(true), 10_000);
+    });
+    child.kill("SIGTERM");
+    const forced = await Promise.race([closed.then(() => false), expiry]);
+    if (forced) child.kill("SIGKILL");
+    const exit = await closed;
+    return { ...exit, forced };
+  } finally {
+    shellChildren.delete(child);
   }
-  const closed = new Promise<{ readonly code: number | null; readonly signal: NodeJS.Signals | null }>((settle) => {
-    child.once("close", (code, signal) => settle({ code, signal }));
-  });
-  const expiry = new Promise<true>((settle) => {
-    setTimeout(() => settle(true), 10_000);
-  });
-  child.kill("SIGTERM");
-  const forced = await Promise.race([closed.then(() => false), expiry]);
-  if (forced) child.kill("SIGKILL");
-  const exit = await closed;
-  return { ...exit, forced };
 }
 
 beforeAll(async () => {
-  base = mkdtempSync(join(tmpdir(), "mstar-owned-runtime-"));
-  decoyDir = join(base, "ambient-bin");
-  decoyMarker = join(base, "decoy-runs.log");
-  curlLog = join(base, "curl-requests.log");
-  mkdirSync(decoyDir);
-  const nodeDecoy = join(decoyDir, "node");
-  const dshDecoy = join(decoyDir, "dsh");
-  const curlDecoy = join(decoyDir, "curl");
-  writeFileSync(nodeDecoy, decoyProgram(`v${PIN}`));
-  writeFileSync(dshDecoy, decoyProgram(DSH_PIN.version));
-  writeFileSync(curlDecoy, fakeCurlProgram());
-  for (const path of [nodeDecoy, dshDecoy, curlDecoy]) chmodSync(path, 0o755);
+  // Captured before anything else, so a setup failure can never delete a PATH that existed.
   originalPath = process.env["PATH"];
-  process.env["PATH"] = decoyDir;
+  base = mkdtempSync(join(tmpdir(), "mstar-owned-runtime-"));
+  try {
+    decoyDir = join(base, "ambient-bin");
+    decoyMarker = join(base, "decoy-runs.log");
+    curlLog = join(base, "curl-requests.log");
+    mkdirSync(decoyDir);
+    const nodeDecoy = join(decoyDir, "node");
+    const dshDecoy = join(decoyDir, "dsh");
+    const curlDecoy = join(decoyDir, "curl");
+    writeFileSync(nodeDecoy, decoyProgram(`v${PIN}`));
+    writeFileSync(dshDecoy, decoyProgram(DSH_PIN.version));
+    writeFileSync(curlDecoy, fakeCurlProgram());
+    for (const path of [nodeDecoy, dshDecoy, curlDecoy]) chmodSync(path, 0o755);
 
-  if (TARGET === undefined) throw new Error(`no committed Node ${PIN} archive for ${process.platform}-${process.arch}`);
-  const bytes = distributionArchive(TARGET);
-  archive = { bytes, sha256: digestOf(bytes) };
-  archivePath = join(base, "node-fixture.tar.gz");
-  writeFileSync(archivePath, bytes);
+    if (TARGET === undefined) throw new Error(`no committed Node ${PIN} archive for ${process.platform}-${process.arch}`);
+    const bytes = distributionArchive(TARGET);
+    archive = { bytes, sha256: digestOf(bytes) };
+    archivePath = join(base, "node-fixture.tar.gz");
+    writeFileSync(archivePath, bytes);
 
-  guardLog = join(base, "guard-invocations.log");
-  fixture = await startLoopback();
-  fixture.setTarball(fakeDshTarball(fixture.url, guardLog));
+    guardLog = join(base, "guard-invocations.log");
+    fixture = await startLoopback();
+    fixture.setTarball(fakeDshTarball(fixture.url, guardLog));
+    process.env["PATH"] = decoyDir;
+  } catch (error) {
+    if (originalPath === undefined) delete process.env["PATH"];
+    else process.env["PATH"] = originalPath;
+    rmSync(base, { recursive: true, force: true });
+    throw error;
+  }
 }, 180_000);
 
 afterAll(async () => {
-  await fixture?.close();
-  if (originalPath === undefined) delete process.env["PATH"];
-  else process.env["PATH"] = originalPath;
-  rmSync(base, { recursive: true, force: true });
+  try {
+    // A child the harness could not stop is killed here; globals are restored whatever happens.
+    for (const child of shellChildren) child.kill("SIGKILL");
+    await fixture?.close();
+  } finally {
+    if (originalPath === undefined) delete process.env["PATH"];
+    else process.env["PATH"] = originalPath;
+    if (base !== undefined) rmSync(base, { recursive: true, force: true });
+  }
 });
 
 describe("owned Node runtime", () => {
@@ -744,6 +785,115 @@ describe("owned Node runtime", () => {
     expect(existsSync(stateDir)).toBe(false);
     expect(readdirSync(base).filter((name) => name.startsWith("mstar-hub-node."))).toEqual([]);
     expect(decoyRuns()).toEqual([]);
+  });
+
+  it("refuses a tampered selected interpreter and repairs it from the verified archive", { timeout: 300_000 }, async () => {
+    const root = fixtureRoot("tamper-root");
+    const stateDir = join(base, "tamper-state");
+    const tamperMarker = join(base, "tamper-executed");
+    await installOwnedNode(stateDir);
+    const selected = readlinkSync(nodeRuntimeRoot(stateDir));
+    const damaged = realpathSync(join(stateDir, "runtime", selected));
+    // A runnable stand-in that even reports the pin: an unverified fast path would run it and never
+    // reach the installer's marker, digest and bundled-npm checks.
+    const tampered = join(damaged, "bin", "node");
+    rmSync(tampered);
+    writeFileSync(tampered, `#!/bin/sh\necho "$0" >> ${JSON.stringify(tamperMarker)}\necho v${PIN}\n`, { mode: 0o755 });
+    const curlBefore = curlRequests().length;
+
+    const result = runShell(root, ["runtime", "install", "--json"], shellEnv(stateDir, {
+      MSTAR_E2E_ARCHIVE: archivePath,
+      TMPDIR: base,
+    }), 300_000);
+
+    expect(result.code).toBe(0);
+    const installed = JSON.parse(result.stdout) as InstallOutput;
+    // The candidate never ran; the verified archive repaired the selection into a new generation.
+    expect(existsSync(tamperMarker)).toBe(false);
+    expect(curlRequests()).toHaveLength(curlBefore + 1);
+    expect(realpathSync(installed.runtime.root)).not.toBe(damaged);
+    expect(execFileSync(installed.runtime.executable, ["--version"], { env: { PATH: "/usr/bin:/bin" }, encoding: "utf8" }).trim()).toBe(
+      `v${PIN}`,
+    );
+    // The damaged release is preserved and reported, never removed by the repair.
+    expect(existsSync(tampered)).toBe(true);
+    expect(installed.recovery).toContain(join(stateDir, "runtime", selected));
+    expect(decoyRuns()).toEqual([]);
+  });
+
+  it("refuses a symlinked selected interpreter and repairs it from the verified archive", { timeout: 300_000 }, async () => {
+    const root = fixtureRoot("symlink-root");
+    const stateDir = join(base, "symlink-state");
+    const redirectMarker = join(base, "symlink-executed");
+    await installOwnedNode(stateDir);
+    const selected = readlinkSync(nodeRuntimeRoot(stateDir));
+    const damaged = realpathSync(join(stateDir, "runtime", selected));
+    // The interpreter is a link to a runnable stand-in outside the release: a link would survive a
+    // version probe as a different binary than the one the marker records.
+    const outside = join(base, "outside-node");
+    writeFileSync(outside, `#!/bin/sh\necho "$0" >> ${JSON.stringify(redirectMarker)}\necho v${PIN}\n`, { mode: 0o755 });
+    const tampered = join(damaged, "bin", "node");
+    rmSync(tampered);
+    symlinkSync(outside, tampered);
+    const curlBefore = curlRequests().length;
+
+    const result = runShell(root, ["runtime", "install", "--json"], shellEnv(stateDir, {
+      MSTAR_E2E_ARCHIVE: archivePath,
+      TMPDIR: base,
+    }), 300_000);
+
+    expect(result.code).toBe(0);
+    const installed = JSON.parse(result.stdout) as InstallOutput;
+    expect(existsSync(redirectMarker)).toBe(false);
+    expect(curlRequests()).toHaveLength(curlBefore + 1);
+    expect(realpathSync(installed.runtime.root)).not.toBe(damaged);
+    expect(readlinkSync(tampered)).toBe(outside);
+    expect(installed.recovery).toContain(join(stateDir, "runtime", selected));
+    expect(decoyRuns()).toEqual([]);
+  });
+
+  it("refuses an archive that changes while it is verified, without running a candidate byte", () => {
+    const stateDir = join(base, "mutation-state");
+    const candidateMarker = join(base, "mutation-candidate-ran");
+    // The replacement payload is a valid archive whose interpreter writes the marker if it runs.
+    const payload = join(base, "mutation-payload.tar.gz");
+    writeFileSync(payload, tarGzip(nodeFixtureEntries(interpreterScript(PIN, candidateMarker))));
+
+    const result = runShell(HUB_PACKAGE, ["runtime", "install", "--json"], shellEnv(stateDir, {
+      MSTAR_E2E_ARCHIVE: archivePath,
+      MSTAR_E2E_MUTATE: payload,
+      TMPDIR: base,
+    }));
+
+    expect(result.code).toBe(1);
+    // One stream hash+tar: bytes that changed after the download never extract as a candidate and
+    // never satisfy the committed digest.
+    expect(`${result.stdout}${result.stderr}`).toMatch(
+      /NODE_RUNTIME_(CHECKSUM_MISMATCH|ARCHIVE_UNSAFE|DOWNLOAD_FAILED)/,
+    );
+    expect(existsSync(candidateMarker)).toBe(false);
+    expect(existsSync(stateDir)).toBe(false);
+    expect(readdirSync(base).filter((name) => name.startsWith("mstar-hub-node."))).toEqual([]);
+    expect(decoyRuns()).toEqual([]);
+  });
+
+  it("reaps the shell child when readiness never arrives", { timeout: 60_000 }, async () => {
+    const root = fixtureRoot("hang-root");
+    const stateDir = join(base, "hang-state");
+    await installOwnedNode(stateDir);
+    // The launcher's verified fast path execs this file: a CLI that never prints is the readiness
+    // failure this case owns, and the child must still be reaped.
+    writeFileSync(join(root, "src", "cli.ts"), "setInterval(() => undefined, 1000);\n");
+
+    const failure = await startShellHub(root, shellEnv(stateDir, { TMPDIR: base }), 800).then(
+      () => undefined,
+      (cause: unknown) => cause as Error,
+    );
+
+    expect(failure?.message).toContain("never reported a listener within 800 ms");
+    const pid = Number(/\(pid (\d+)\)/.exec(failure?.message ?? "")?.[1]);
+    expect(Number.isInteger(pid)).toBe(true);
+    expect(() => process.kill(pid, 0)).toThrow();
   });
 
   it("onboards a prepared state and home through the shipped shell entry, then keeps the credentials on repeat", async () => {
