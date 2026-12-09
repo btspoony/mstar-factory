@@ -12,6 +12,7 @@ import {
   readSync,
   readdirSync,
   readlinkSync,
+  realpathSync,
   renameSync,
   rmSync,
   symlinkSync,
@@ -19,8 +20,9 @@ import {
   writeSync,
   type Stats,
 } from "node:fs";
+import { createServer, type Server } from "node:net";
 import { createGunzip } from "node:zlib";
-import { isAbsolute, join, relative, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { collectTree, isAborted, launchTree, OUTPUT_LIMIT_BYTES, type TreeChild } from "./dsh/process.ts";
 import { redact } from "./dsh/redact.ts";
 
@@ -52,7 +54,6 @@ export const NODE_INSTALL_DIR = "node";
 export const NODE_RELEASES_DIR = "releases";
 /** Stored by the installer and re-read on every install; a marker alone never reports satisfied. */
 export const NODE_MARKER = ".mstar-node-runtime.json";
-export const NODE_LOCK = ".node-install.lock";
 export const NODE_STAGING_PREFIX = ".node-staging-";
 /** Written into a staging tree first, so a later install can prove a leftover is this Hub's. */
 export const NODE_STAGING_MARKER = ".mstar-node-staging.json";
@@ -537,88 +538,72 @@ async function probeNode(
   return { ok: true };
 }
 
-interface Lock {
-  readonly token: string;
-  readonly dev: number;
-  readonly ino: number;
+/**
+ * The install lease is an OS-owned loopback TCP listener, not a file: nothing is created, read or
+ * removed, there is no stale entry to interpret, and a killed installer hands the port back to the
+ * kernel with its process. The port is derived from the canonical `<state>/runtime` path — SHA-256 of
+ * that path, its first 32 bits modulo 12000, offset by 20000 — so every process agrees without a
+ * shared file; it is never a privileged port and never in the ephemeral range an outbound connection
+ * or a host service is drawn from. Two different runtime paths can hash to the same port: that
+ * collision excludes them from installing concurrently and is reported as BUSY, never resolved by
+ * inspecting another process or touching its files.
+ */
+const LEASE_HOST = "127.0.0.1";
+const LEASE_PORT_MIN = 20_000;
+const LEASE_PORT_SPAN = 12_000;
+
+/** The loopback port one runtime parent's lease binds; exported so tests bind the same derivation. */
+export function nodeRuntimeLeasePort(stateDir: string): number {
+  const digest = createHash("sha256").update(canonicalRuntimeParent(stateDir)).digest();
+  return LEASE_PORT_MIN + (digest.readUInt32BE(0) % LEASE_PORT_SPAN);
 }
 
-/** The runtime parent holds one exclusive install lease; `EEXIST` means another installer owns it. */
-function acquireLock(runtimeParent: string): Lock | NodeRuntimeRefusal {
-  const path = join(runtimeParent, NODE_LOCK);
-  const token = randomUUID();
-  let fd: number;
-  try {
-    fd = openSync(path, "wx", 0o600);
-  } catch (error) {
-    if (codeOf(error) === "EEXIST") {
-      return refuse(
-        "NODE_RUNTIME_BUSY",
-        `${path} is held by another installer; verify that no installer is running before removing a confirmed stale lock`,
-      );
+/** `<state>/runtime` as the OS spells it, resolving whichever leading directories already exist. */
+function canonicalRuntimeParent(stateDir: string): string {
+  const absolute = resolve(stateDir);
+  let probe = absolute;
+  const missing = [NODE_RUNTIME_DIR];
+  for (;;) {
+    try {
+      return join(realpathSync(probe), ...missing);
+    } catch {
+      const parent = dirname(probe);
+      if (parent === probe) return join(probe, ...missing);
+      missing.unshift(basename(probe));
+      probe = parent;
     }
-    return refuse("NODE_RUNTIME_FAILED", `creating ${path} failed: ${causeOf(error)}`);
-  }
-  try {
-    const created = fstatSync(fd);
-    writeFileSync(fd, token);
-    return { token, dev: created.dev, ino: created.ino };
-  } catch (error) {
-    // The pathname may already name another entry; the lease is reported, never removed.
-    return {
-      ...refuse("NODE_RUNTIME_FAILED", `initializing ${path} failed: ${causeOf(error)}`),
-      recovery: [path],
-    };
-  } finally {
-    closeSync(fd);
   }
 }
 
 /**
- * Removes only the lease this call created, and only while the runtime parent still names the
- * directory this install prepared. A moved parent makes every pathname below it untrusted, so the
- * lease path is reported without being read or removed; a changed type, device, inode or token is
- * likewise reported as residue rather than deleted.
+ * Binds the lease before the install touches anything. A held port is another installer — in this
+ * process or another — and is never a stale entry to clear; a failed listen is a named refusal.
  */
-function releaseLock(runtime: Anchor, lock: Lock, remove: (path: string) => void): string | undefined {
-  const path = join(runtime.path, NODE_LOCK);
-  if (anchorMismatch(runtime, "runtime parent") !== undefined) return path;
-  let entry: Stats;
-  try {
-    entry = lstatSync(path);
-  } catch (error) {
-    return codeOf(error) === "ENOENT" ? undefined : path;
-  }
-  if (entry.isSymbolicLink()) return path;
-  let fd: number;
-  try {
-    fd = openSync(path, "r");
-  } catch (error) {
-    return codeOf(error) === "ENOENT" ? undefined : path;
-  }
-  try {
-    const opened = fstatSync(fd);
-    if (!opened.isFile() || opened.dev !== lock.dev || opened.ino !== lock.ino) return path;
-    if (readFileSync(fd, "utf8") !== lock.token) return path;
-  } catch {
-    return path;
-  } finally {
-    closeSync(fd);
-  }
-  try {
-    remove(path);
-    return undefined;
-  } catch {
-    return path;
-  }
+async function acquireLease(stateDir: string): Promise<Server | NodeRuntimeRefusal> {
+  const port = nodeRuntimeLeasePort(stateDir);
+  const server = createServer();
+  const refused = await new Promise<NodeRuntimeRefusal | undefined>((settle) => {
+    server.once("error", (error) => {
+      settle(
+        codeOf(error) === "EADDRINUSE"
+          ? refuse(
+              "NODE_RUNTIME_BUSY",
+              `${LEASE_HOST}:${port} is already bound: an install for ${stateDir} is in flight, or a foreign process holds this derived port; its owner is never inspected or cleaned up`,
+            )
+          : refuse("NODE_RUNTIME_FAILED", `binding the install lease ${LEASE_HOST}:${port} failed: ${causeOf(error)}`),
+      );
+    });
+    // A failed listen destroys its own handle, so only a bound port returns a live server.
+    server.listen({ port, host: LEASE_HOST, exclusive: true }, () => settle(undefined));
+  });
+  return refused ?? server;
 }
 
-function withLeaseResidue(result: NodeRuntimeResult, path: string | undefined): NodeRuntimeResult {
-  if (path === undefined) return result;
-  const cleanup = result.cleanup ?? [];
-  const merged = cleanup.includes(path) ? cleanup : [...cleanup, path];
-  if (result.ok) return { ...result, cleanup: merged };
-  return { ...result, message: `${result.message}; releasing the owner lease failed`, cleanup: merged };
+/** Closing the owned handle is the whole release; a crashed process releases it in the kernel. */
+function releaseLease(server: Server): Promise<void> {
+  return new Promise((closed) => {
+    server.close(() => closed());
+  });
 }
 
 /**
@@ -1127,12 +1112,32 @@ export async function installNodeRuntime(options: NodeRuntimeOptions): Promise<N
   }
   if (isAborted(options.signal)) return refuse("NODE_RUNTIME_CANCELLED", "the install was cancelled before it started");
 
+  // The lease is bound before anything below creates, renames or removes an entry under the state
+  // directory; its release is the last thing every exit waits for.
+  const lease = await acquireLease(options.stateDir);
+  if ("ok" in lease) return lease;
+  const preserved: string[] = [];
+  /** Entries this run relies on; they are not operator cleanup and are not reported. */
+  const inUse = new Set<string>();
+  const finish = async (result: NodeRuntimeResult): Promise<NodeRuntimeResult> => {
+    await releaseLease(lease);
+    const recovery = [...new Set([...(result.recovery ?? []), ...preserved.filter((path) => !inUse.has(path))])];
+    return recovery.length === 0 ? result : { ...result, recovery };
+  };
+
+  let parents: Parents;
+  try {
+    const prepared = prepareParents(options.stateDir);
+    if ("ok" in prepared) return finish(prepared);
+    parents = prepared;
+  } catch (error) {
+    // A parent check that throws is still an exit: the lease is released like every other one.
+    return finish(refuse("NODE_RUNTIME_FAILED", `preparing the runtime parent failed: ${causeOf(error)}`));
+  }
   const remove = options.remove ?? defaultRemove;
   const rename = options.rename ?? renameSync;
   const deadlineMs = options.probeDeadlineMs ?? PROBE_DEADLINE_MS;
   const expectedSha256 = options.expectedSha256 ?? NODE_RUNTIME_PIN.archives[target];
-  const parents = prepareParents(options.stateDir);
-  if ("ok" in parents) return parents;
   const runtimeParent = parents.runtime.path;
   const releasesParent = parents.releases.path;
   const currentPath = nodeRuntimeRoot(options.stateDir);
@@ -1144,16 +1149,6 @@ export async function installNodeRuntime(options: NodeRuntimeOptions): Promise<N
   const temporary = join(runtimeParent, `${NODE_SWITCH_PREFIX}${process.pid}-${transaction}`);
   const runtimeIdentity = identityOf(currentPath, target, expectedSha256);
 
-  const lock = acquireLock(runtimeParent);
-  if ("ok" in lock) return lock;
-  const preserved: string[] = [];
-  /** Entries this run relies on; they are not operator cleanup and are not reported. */
-  const inUse = new Set<string>();
-  const finish = (result: NodeRuntimeResult): NodeRuntimeResult => {
-    const settled = withLeaseResidue(result, releaseLock(parents.runtime, lock, remove));
-    const recovery = [...new Set([...(settled.recovery ?? []), ...preserved.filter((path) => !inUse.has(path))])];
-    return recovery.length === 0 ? settled : { ...settled, recovery };
-  };
   let stagingAnchor: Anchor | undefined;
   let ownArchive: OwnedFile | undefined;
   const verify = (): NodeRuntimeRefusal | undefined =>
@@ -1192,7 +1187,7 @@ export async function installNodeRuntime(options: NodeRuntimeOptions): Promise<N
     }
     return { cleanup, recovery };
   };
-  const cancel = (detail: string): NodeRuntimeResult => {
+  const cancel = async (detail: string): Promise<NodeRuntimeResult> => {
     const residue = settle();
     return finish({
       ...refuse("NODE_RUNTIME_CANCELLED", detail),
@@ -1200,7 +1195,7 @@ export async function installNodeRuntime(options: NodeRuntimeOptions): Promise<N
       ...(residue.recovery.length === 0 ? {} : { recovery: residue.recovery }),
     });
   };
-  const failed = (result: NodeRuntimeRefusal): NodeRuntimeResult => {
+  const failed = async (result: NodeRuntimeRefusal): Promise<NodeRuntimeResult> => {
     const residue = settle();
     const cleanup = [...new Set([...(result.cleanup ?? []), ...residue.cleanup])];
     const recovery = [...new Set([...(result.recovery ?? []), ...residue.recovery])];

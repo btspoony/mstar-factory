@@ -15,12 +15,12 @@ import {
   writeFileSync,
   chmodSync,
 } from "node:fs";
+import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   installNodeRuntime,
-  NODE_LOCK,
   NODE_MARKER,
   NODE_RELEASES_DIR,
   NODE_RUNTIME_PIN,
@@ -30,6 +30,7 @@ import {
   NODE_RUNTIME_TARGETS,
   nodeArchiveUrl,
   nodeRuntimeExecutable,
+  nodeRuntimeLeasePort,
   nodeRuntimeRoot,
   resolveNodeTarget,
   type ArchiveFetch,
@@ -535,33 +536,55 @@ describe("installNodeRuntime", () => {
     expect(published(dir)).toBe(false);
   });
 
-  it("reports a copied lease instead of reading or removing it after the runtime parent moved", async () => {
+  it("refuses a second installer in this process while the lease is held", async () => {
     const dir = tempDir();
-    const runtimeParent = join(dir, "runtime");
-    let copied: string | undefined;
-    let token: string | undefined;
-    const result = await install(dir, tarGzip(nodeFixtureEntries(interpreterScript())), {
+    const archive = tarGzip(nodeFixtureEntries(interpreterScript()));
+    let overlapping: Promise<NodeRuntimeResult> | undefined;
+    let held: string[] = [];
+    let afterRefusal: string[] = [];
+    const result = await install(dir, archive, {
       rename: async (from, to) => {
-        if (to !== nodeRuntimeRoot(dir)) {
-          renameSync(from, to);
-          return;
+        if (overlapping === undefined) {
+          // The first install is mid-transaction here: its lease is bound and its staging tree exists.
+          held = readdirSync(join(dir, "runtime"));
+          overlapping = install(dir, archive);
+          await overlapping;
+          afterRefusal = readdirSync(join(dir, "runtime"));
         }
-        token = readFileSync(join(runtimeParent, NODE_LOCK), "utf8");
-        renameSync(runtimeParent, join(dir, "runtime-original"));
-        mkdirSync(runtimeParent, { mode: 0o700 });
-        copied = join(runtimeParent, NODE_LOCK);
-        writeFileSync(copied, token);
-        throw new Error("switch denied after the parent moved");
+        renameSync(from, to);
       },
     });
 
-    refusal(result, "NODE_RUNTIME_PATH_UNSAFE");
-    if (result.ok) return;
-    if (copied === undefined || token === undefined) throw new Error("the replacement hook did not run");
-    // A matching copied token never authorizes a removal through the replacement parent.
-    expect(readFileSync(copied, "utf8")).toBe(token);
-    expect(readFileSync(join(dir, "runtime-original", NODE_LOCK), "utf8")).toBe(token);
-    expect(result.cleanup).toContain(copied);
+    expect(result.ok).toBe(true);
+    if (overlapping === undefined) throw new Error("the overlap hook did not run");
+    refusal(await overlapping, "NODE_RUNTIME_BUSY");
+    // The lease is a live socket, so the runtime parent holds no lock entry, and the refused
+    // installer changed nothing the first one had made.
+    expect(held).not.toContain(".node-install.lock");
+    expect(afterRefusal).toEqual(held);
+    expect(readdirSync(releasesDir(dir))).toHaveLength(1);
+  });
+
+  it("releases the lease on success, on a refusal and on a thrown install path", async () => {
+    const dir = tempDir();
+    const archive = tarGzip(nodeFixtureEntries(interpreterScript()));
+
+    const thrown = await install(dir, archive, {
+      afterVerified: () => {
+        throw new Error("verification hook denied");
+      },
+    });
+    refusal(thrown, "NODE_RUNTIME_FAILED");
+
+    const first = await install(dir, archive);
+    expect(first.ok).toBe(true);
+
+    // A lease left behind by either earlier run would answer BUSY here.
+    const second = await install(dir, archive);
+    expect(second.ok).toBe(true);
+    if (!second.ok) return;
+    expect(second.status).toBe("satisfied");
+    expect(existsSync(join(dir, "runtime", ".node-install.lock"))).toBe(false);
   });
 
   it("refuses success when the runtime parent moved after the switch", async () => {
@@ -966,15 +989,26 @@ describe("installNodeRuntime", () => {
     expect(readdirSync(dir)).toEqual([]);
   });
 
-  it("refuses to start while another installer holds the lease", async () => {
+  it("refuses a foreign loopback listener without touching the state directory", async () => {
     const dir = tempDir();
-    const lock = join(dir, "runtime", NODE_LOCK);
-    mkdirSync(join(dir, "runtime"), { recursive: true });
-    writeFileSync(lock, "foreign-owner");
+    const archive = tarGzip(nodeFixtureEntries(interpreterScript()));
+    const fetch = archiveSource(archive);
+    const foreign = createServer();
+    await new Promise<void>((resolve) => {
+      foreign.listen({ port: nodeRuntimeLeasePort(dir), host: "127.0.0.1", exclusive: true }, resolve);
+    });
+    try {
+      const result = await install(dir, archive, { fetchArchive: fetch.fetchArchive });
 
-    refusal(await install(dir, tarGzip(nodeFixtureEntries(interpreterScript()))), "NODE_RUNTIME_BUSY");
-    expect(readFileSync(lock, "utf8")).toBe("foreign-owner");
-    expect(published(dir)).toBe(false);
+      refusal(result, "NODE_RUNTIME_BUSY");
+      // The lease binds before the first mutation, so not even the state directory was created.
+      expect(readdirSync(dir)).toEqual([]);
+      expect(fetch.calls()).toBe(0);
+      // The foreign process is never inspected, signalled or cleaned up by the installer.
+      expect(foreign.listening).toBe(true);
+    } finally {
+      await new Promise<void>((closed) => foreign.close(() => closed()));
+    }
   });
 
   it("cancels mid-download and keeps the staged tree it cannot prove", async () => {
@@ -1052,7 +1086,7 @@ describe("installNodeRuntime", () => {
     const dir = tempDir();
     const archive = tarGzip(nodeFixtureEntries(interpreterScript()));
     const denied = (path: string): void => {
-      if (path.includes(".node-staging-") || path.endsWith(NODE_LOCK)) throw new Error("denied");
+      if (path.includes(".node-staging-")) throw new Error("denied");
       rmSync(path, { recursive: true, force: true });
     };
 
