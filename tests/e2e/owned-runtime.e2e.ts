@@ -686,6 +686,61 @@ function fixtureRoot(
   return root;
 }
 
+/** An installer-shaped selected state built from the exact local Node distribution. */
+interface SelectedState {
+  readonly stateDir: string;
+  readonly releases: string;
+  readonly release: string;
+  readonly node: string;
+  readonly marker: string;
+  readonly executableSha256: string;
+}
+
+/**
+ * A state the installer could have published: the real local `bin/node` (whose digest must be the
+ * committed official one), a contained npm CLI, the installer's exact one-line marker with the
+ * official archive digest and the real executable digest, the public switch, and private 0700
+ * directories. The shipped launcher is meant to select it without downloading anything.
+ */
+function selectedState(name: string, options: { readonly generation?: number } = {}): SelectedState {
+  if (TARGET === undefined) throw new Error("no committed Node target");
+  const stateDir = join(base, name);
+  const runtime = join(stateDir, "runtime");
+  const releases = join(runtime, "releases");
+  const archiveSha256 = NODE_RUNTIME_PIN.archives[TARGET];
+  const releaseName =
+    options.generation === undefined ? `${PIN}-${archiveSha256}` : `${PIN}-${archiveSha256}-g${options.generation}`;
+  const release = join(releases, releaseName);
+  const node = join(release, "bin", "node");
+  const npmCli = join(release, "lib", "node_modules", "npm", "bin", "npm-cli.js");
+  mkdirSync(join(release, "bin"), { recursive: true });
+  mkdirSync(dirname(npmCli), { recursive: true });
+  copyFileSync(join(distributionRoot(), "bin", "node"), node);
+  chmodSync(node, 0o755);
+  writeFileSync(npmCli, "fixture npm cli\n");
+  const executableSha256 = digestOf(readFileSync(node));
+  // The exact local distribution is the official build: the committed executable digest must match.
+  expect(executableSha256).toBe(NODE_RUNTIME_PIN.executables[TARGET]);
+  const marker = join(release, ".mstar-node-runtime.json");
+  writeFileSync(
+    marker,
+    `{"version":"${PIN}","target":"${TARGET}","archiveSha256":"${archiveSha256}","executableSha256":"${executableSha256}"}\n`,
+    { mode: 0o600 },
+  );
+  symlinkSync(join("releases", releaseName), join(runtime, "node"));
+  for (const directory of [stateDir, runtime, releases]) chmodSync(directory, 0o700);
+  return { stateDir, releases, release, node, marker, executableSha256 };
+}
+
+/** The shipped launcher against a selected state: any bootstrap would fail at once, offline. */
+function shippedEnv(stateDir: string): NodeJS.ProcessEnv {
+  return shellEnv(stateDir, {
+    TMPDIR: base,
+    https_proxy: "http://127.0.0.1:1",
+    HTTPS_PROXY: "http://127.0.0.1:1",
+  });
+}
+
 function stagingResidue(directory: string): string[] {
   return readdirSync(directory).filter((name) => name.startsWith(".staging-") || name.startsWith(".node-staging-"));
 }
@@ -994,107 +1049,80 @@ describe("owned Node runtime", () => {
     expect(decoyRuns()).toEqual([]);
   });
 
-  it("refuses a tampered selected interpreter and repairs it from the verified archive", { timeout: 300_000 }, async () => {
-    const root = fixtureRoot("tamper-root");
-    const stateDir = join(base, "tamper-state");
-    const tamperMarker = join(base, "tamper-executed");
-    await installOwnedNode(stateDir);
-    const selected = readlinkSync(nodeRuntimeRoot(stateDir));
-    const damaged = realpathSync(join(stateDir, "runtime", selected));
-    // A runnable stand-in that even reports the pin: an unverified fast path would run it and never
-    // reach the installer's marker, digest and bundled-npm checks.
-    const tampered = join(damaged, "bin", "node");
-    rmSync(tampered);
-    writeFileSync(tampered, `#!/bin/sh\necho "$0" >> ${JSON.stringify(tamperMarker)}\necho v${PIN}\n`, { mode: 0o755 });
+  it("runs the shipped launcher on a selected state without any download", { timeout: 60_000 }, async () => {
+    const state = selectedState("selected-state");
     const downloadBefore = downloads().length;
+    // The CLI's own fetch to a dead port proves which interpreter ran; no download may happen.
+    const result = await runShell(HUB_PACKAGE, ["status", "--port", "1"], shippedEnv(state.stateDir));
 
-    const result = await runShell(root, ["runtime", "install", "--json"], shellEnv(stateDir, {
-      TMPDIR: base,
-    }), 300_000);
-
-    expect(result.code).toBe(0);
-    const installed = JSON.parse(result.stdout) as InstallOutput;
-    // The candidate never ran; the verified archive repaired the selection into a new generation.
-    expect(existsSync(tamperMarker)).toBe(false);
-    expect(downloads()).toHaveLength(downloadBefore + 1);
-    expect(realpathSync(installed.runtime.root)).not.toBe(damaged);
-    expect(execFileSync(installed.runtime.executable, ["--version"], { env: { PATH: "/usr/bin:/bin" }, encoding: "utf8" }).trim()).toBe(
-      `v${PIN}`,
-    );
-    // The damaged release is preserved and reported, never removed by the repair.
-    expect(existsSync(tampered)).toBe(true);
-    expect(installed.recovery).toContain(join(stateDir, "runtime", selected));
+    expect(result.code).toBe(1);
+    expect(result.stdout).toContain("HUB_UNREACHABLE");
+    expect(downloads()).toHaveLength(downloadBefore);
     expect(decoyRuns()).toEqual([]);
-
-    // The repaired generation is a legitimate selection: a repeat runs it directly, with no
-    // second download and no further repair.
-    const repairedLink = readlinkSync(nodeRuntimeRoot(stateDir));
-    expect(repairedLink).not.toBe(selected);
-    expect(repairedLink).toMatch(/^releases\/.*-g[0-9]+$/);
-    const downloadAfterRepair = downloads().length;
-    const repeat = await runShell(root, ["runtime", "install", "--json"], shellEnv(stateDir, {
-      TMPDIR: base,
-    }), 300_000);
-    expect(repeat.code).toBe(0);
-    expect((JSON.parse(repeat.stdout) as InstallOutput).status).toBe("satisfied");
-    expect(downloads()).toHaveLength(downloadAfterRepair);
-    expect(readlinkSync(nodeRuntimeRoot(stateDir))).toBe(repairedLink);
-    expect(existsSync(tamperMarker)).toBe(false);
+    expect(readdirSync(base).filter((name) => name.startsWith("mstar-hub-"))).toEqual([]);
   });
 
-  it("refuses a symlinked selected interpreter and repairs it from the verified archive", { timeout: 300_000 }, async () => {
-    const root = fixtureRoot("symlink-root");
-    const stateDir = join(base, "symlink-state");
-    const redirectMarker = join(base, "symlink-executed");
-    await installOwnedNode(stateDir);
-    const selected = readlinkSync(nodeRuntimeRoot(stateDir));
-    const damaged = realpathSync(join(stateDir, "runtime", selected));
-    // The interpreter is a link to a runnable stand-in outside the release: a link would survive a
-    // version probe as a different binary than the one the marker records.
+  it("reuses a verified -gN generation from the shipped launcher", { timeout: 60_000 }, async () => {
+    const state = selectedState("generation-state", { generation: 1 });
+    const downloadBefore = downloads().length;
+    const result = await runShell(HUB_PACKAGE, ["status", "--port", "1"], shippedEnv(state.stateDir));
+
+    expect(result.stdout).toContain("HUB_UNREACHABLE");
+    expect(downloads()).toHaveLength(downloadBefore);
+    expect(decoyRuns()).toEqual([]);
+  });
+
+  it("refuses a tampered selected interpreter in the shipped launcher", { timeout: 60_000 }, async () => {
+    const state = selectedState("tamper-state");
+    const marker = join(base, "tamper-executed");
+    // A runnable stand-in that even reports the pin: an unverified fast path would run it.
+    rmSync(state.node);
+    writeFileSync(state.node, `#!/bin/sh\necho "$0" >> ${JSON.stringify(marker)}\necho v${PIN}\n`, { mode: 0o755 });
+
+    const downloadBefore = downloads().length;
+    const result = await runShell(HUB_PACKAGE, ["runtime", "install", "--json"], shippedEnv(state.stateDir));
+
+    // The candidate never ran, and the shipped launcher's own bootstrap failed at the dead proxy
+    // without touching the network.
+    expect(existsSync(marker)).toBe(false);
+    expect(result.code).toBe(1);
+    expect(result.stderr).toContain("NODE_RUNTIME_DOWNLOAD_FAILED");
+    expect(downloads()).toHaveLength(downloadBefore);
+    expect(decoyRuns()).toEqual([]);
+    expect(readdirSync(base).filter((name) => name.startsWith("mstar-hub-node."))).toEqual([]);
+  });
+
+  it("refuses a symlinked selected interpreter in the shipped launcher", { timeout: 60_000 }, async () => {
+    const state = selectedState("symlink-state");
+    const marker = join(base, "symlink-executed");
     const outside = join(base, "outside-node");
-    writeFileSync(outside, `#!/bin/sh\necho "$0" >> ${JSON.stringify(redirectMarker)}\necho v${PIN}\n`, { mode: 0o755 });
-    const tampered = join(damaged, "bin", "node");
-    rmSync(tampered);
-    symlinkSync(outside, tampered);
+    writeFileSync(outside, `#!/bin/sh\necho "$0" >> ${JSON.stringify(marker)}\necho v${PIN}\n`, { mode: 0o755 });
+    rmSync(state.node);
+    symlinkSync(outside, state.node);
+
     const downloadBefore = downloads().length;
+    const result = await runShell(HUB_PACKAGE, ["runtime", "install", "--json"], shippedEnv(state.stateDir));
 
-    const result = await runShell(root, ["runtime", "install", "--json"], shellEnv(stateDir, {
-      TMPDIR: base,
-    }), 300_000);
-
-    expect(result.code).toBe(0);
-    const installed = JSON.parse(result.stdout) as InstallOutput;
-    expect(existsSync(redirectMarker)).toBe(false);
-    expect(downloads()).toHaveLength(downloadBefore + 1);
-    expect(realpathSync(installed.runtime.root)).not.toBe(damaged);
-    expect(readlinkSync(tampered)).toBe(outside);
-    expect(installed.recovery).toContain(join(stateDir, "runtime", selected));
+    expect(existsSync(marker)).toBe(false);
+    expect(result.code).toBe(1);
+    expect(result.stderr).toContain("NODE_RUNTIME_DOWNLOAD_FAILED");
+    expect(readlinkSync(state.node)).toBe(outside);
+    expect(downloads()).toHaveLength(downloadBefore);
     expect(decoyRuns()).toEqual([]);
   });
 
-  it("refuses a selection whose state directories are not private", { timeout: 300_000 }, async () => {
-    const root = fixtureRoot("mode-root");
-    const stateDir = join(base, "mode-state");
-    await installOwnedNode(stateDir);
-    const releases = join(stateDir, "runtime", "releases");
-    const before = readdirSync(releases);
-    // A widened release parent is not the installer's boundary any more: the fast path must refuse
-    // it even though the release itself still looks healthy.
-    chmodSync(releases, 0o755);
-    const downloadBefore = downloads().length;
+  it("refuses a non-private selected state in the shipped launcher", { timeout: 60_000 }, async () => {
+    const state = selectedState("mode-state");
+    chmodSync(state.releases, 0o755);
 
-    const result = await runShell(root, ["runtime", "install", "--json"], shellEnv(stateDir, {
-      TMPDIR: base,
-    }), 300_000);
+    const result = await runShell(HUB_PACKAGE, ["runtime", "install", "--json"], shippedEnv(state.stateDir));
 
-    expect(result.code).toBe(0);
-    const installed = JSON.parse(result.stdout) as InstallOutput;
-    // The bootstrap ran because the mode check refused the selection, and the installer tightened
-    // the directory again and reused the verified release.
-    expect(installed.status).toBe("satisfied");
-    expect(downloads()).toHaveLength(downloadBefore + 1);
-    expect(statSync(releases).mode & 0o777).toBe(0o700);
-    expect(readdirSync(releases)).toEqual(before);
+    // The widened release parent is not the installer's boundary: the selection is refused and the
+    // state is left exactly as the test made it.
+    expect(result.code).toBe(1);
+    expect(result.stderr).toContain("NODE_RUNTIME_DOWNLOAD_FAILED");
+    expect(statSync(state.releases).mode & 0o777).toBe(0o755);
+    expect(digestOf(readFileSync(state.node))).toBe(state.executableSha256);
     expect(decoyRuns()).toEqual([]);
   });
 

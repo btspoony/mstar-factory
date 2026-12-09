@@ -106,25 +106,33 @@ hub serve                       # install/verify, then run the full startup
   `PATH`, and a guarded dsh child gets only `PATH=/usr/bin:/bin`, `HOME`, `DSH_HOME`, `TMPDIR` and
   `DSH_TELEMETRY_DISABLED=1`. Provider keys and Hub state paths are never inherited.
 
-`tests/e2e/owned-runtime.e2e.ts` proves the entry and the launch chain, and
+`tests/e2e/owned-runtime.e2e.ts` proves the entry and the launch chain in two layers, and
 `src/launcher.test.ts` asserts statically that the shipped script pins `PATH=/usr/bin:/bin`, has no
-`command -v`, runs only the absolute `/usr/bin/curl`, and reads no test archive/URL variable. The
-fixture package root changes exactly two things: the launcher's official download **base** points
-at a loopback HTTP server, and `src/node-runtime-release.txt` names the digests of an archive built
-from an exact `24.23.0` distribution already on the host (`MSTAR_E2E_NODE_DIST`, else
-`~/.nvm/versions/node/v24.23.0`, `/usr/local/n/versions/node/v24.23.0`, or the running
-interpreter's prefix; `bin/node --version` must print `v24.23.0` and npm must be bundled). The
-launcher's `/usr/bin/curl` download step is unmodified and the loopback answers it, so the
-successful install and the checksum-mismatch cases exercise the real download path end to end.
-`bin/hub --help`, the static assertions and the selection cases run the shipped package, and the
-fixture copy also covers `runtime install`, a tampered selection, a symlinked selection, a
-non-private state, the reuse of the repaired `-gN` generation, an extracted interpreter that is not
-the committed executable, a sealed copy changed after its hash, a replaced extracted entry, the
-settlement of download-directory entries the run never created, and a guarded `serve`. `PATH` holds
-runnable decoy `node`/`dsh` executables first and the test asserts they never ran; the only network
-is the loopback. The SDK turn is a **separate** real-subprocess proof through `openSdkSession` — the
-test admits it directly, not through a Hub-owned episode. The CI `e2e` job runs on that exact build
-and exports `MSTAR_E2E_NODE_DIST`.
+`command -v`, runs only the absolute `/usr/bin/curl`, and reads no test archive/URL variable.
+
+- **Shipped package (`packages/hub/bin/hub` directly):** `--help`, the selection admission and the
+  refusals. The test builds an installer-shaped state from the exact local Node distribution — the
+  real `bin/node` (asserted to hash to the committed `<target>.node` digest), a contained npm CLI,
+  the installer's exact marker with the official archive digest, the public switch, and `0700`
+  state/runtime/releases — and runs the shipped launcher on it. A valid selection (canonical and a
+  `-gN` generation) reaches the owned interpreter (`hub status` against a dead port reports
+  `HUB_UNREACHABLE`) with no archive request. A tampered interpreter, a symlinked interpreter and a
+  widened release parent are refused before the stand-in executes, and the launcher's own bootstrap
+  is pointed at a dead proxy (`https_proxy`) so it fails as `NODE_RUNTIME_DOWNLOAD_FAILED` without
+  any network. Repair from a local archive is **fixture-copy** coverage, below.
+- **Fixture package root:** the shipped launcher with exactly two changes — the official download
+  **base** points at a loopback HTTP server, and `src/node-runtime-release.txt` names the digests of
+  an archive built from an exact `24.23.0` distribution already on the host (`MSTAR_E2E_NODE_DIST`,
+  else `~/.nvm/versions/node/v24.23.0`, `/usr/local/n/versions/node/v24.23.0`, or the running
+  interpreter's prefix; `bin/node --version` must print `v24.23.0` and npm must be bundled). The
+  `/usr/bin/curl` download step is unmodified and the loopback answers it, so the successful install
+  and the checksum-mismatch cases exercise the real download path end to end; the same copy covers
+  an extracted interpreter that is not the committed executable, a sealed copy changed after its
+  hash, a replaced extracted entry, the settlement of download-directory entries the run never
+  created, and a guarded `serve`. `PATH` holds runnable decoy `node`/`dsh` executables first and the
+  test asserts they never ran; the only network is the loopback. The SDK turn is a **separate**
+  real-subprocess proof through `openSdkSession` — the test admits it directly, not through a
+  Hub-owned episode. The CI `e2e` job runs on that exact build and exports `MSTAR_E2E_NODE_DIST`.
 
 ## `hub dsh assert`
 
