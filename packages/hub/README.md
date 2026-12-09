@@ -32,9 +32,16 @@ hub serve                       # install/verify, then run the full startup
   `PWD`, `MSTAR_HUB_STATE_DIR`, the optional `MSTAR_DSH_HOME`/`MSTAR_HUB_PORT`/`MSTAR_LOCK_DIR`, the
   proxy variables (`http_proxy`, `https_proxy`, `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`,
   `all_proxy`, `NO_PROXY`, `no_proxy`) and the CA variables (`SSL_CERT_FILE`, `CURL_CA_BUNDLE`,
-  `NODE_EXTRA_CA_CERTS`). That clears present and future loader/tool controls — `LD_PROFILE`,
-  `LD_AUDIT`, `LD_PRELOAD`, `TAR_OPTIONS`, interpreter hooks — before `/usr/bin/env` or curl starts,
-  including controls this script has never heard of; the explicit list
+  `NODE_EXTRA_CA_CERTS`). The parser reads every listing form — `export NAME=…`,
+  `readonly NAME=…`, and Bash's `declare -<flags> NAME=…` including `-rx` and `-ar` — and only a
+  plain identifier is ever unset. That clears present and future loader/tool controls —
+  `LD_PROFILE`, `LD_AUDIT`, `LD_PRELOAD`, `TAR_OPTIONS`, interpreter hooks — before `/usr/bin/env`
+  or curl starts, including controls this script has never heard of. It **fails closed**: a name
+  outside the allowlist that the shell holds read-only (Bash marks an inherited `SHELLOPTS` or any
+  `readonly` export `declare -rx`) is refused by name with `HUB_ENV_UNSET_FAILED: <name>` and the
+  launcher exits before starting any child — the `readonly -p` listing is checked first because
+  some shells abort the whole script on an attempted `unset` of a read-only name — and a name the
+  `unset` itself rejects is refused the same way. The explicit list
   (`LD_PROFILE`, `LD_AUDIT`, `LD_PRELOAD`, `LD_LIBRARY_PATH`, `NODE_OPTIONS`, `NODE_PATH`,
   `PERL5OPT`, `PERL5LIB`, `DYLD_INSERT_LIBRARIES`, `DYLD_LIBRARY_PATH`, `BASH_ENV`, `ENV`,
   `CDPATH`) is the readable statement of the same boundary and names `LD_PROFILE`/`LD_AUDIT` because

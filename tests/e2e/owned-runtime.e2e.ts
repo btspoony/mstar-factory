@@ -660,8 +660,13 @@ async function runShell(
   args: readonly string[],
   env: NodeJS.ProcessEnv,
   timeoutMs = 120_000,
+  shell?: string,
 ): Promise<{ readonly code: number | null; readonly stdout: string; readonly stderr: string }> {
-  const child = spawn(join(root, "bin", "hub"), args, { env, stdio: ["ignore", "pipe", "pipe"] });
+  const script = join(root, "bin", "hub");
+  const child = spawn(shell ?? script, shell === undefined ? args : [script, ...args], {
+    env,
+    stdio: ["ignore", "pipe", "pipe"],
+  });
   let stdout = "";
   let stderr = "";
   child.stdout?.setEncoding("utf8");
@@ -1190,6 +1195,48 @@ describe("owned Node runtime", () => {
     expect(settings.env.MSTAR_DSH_HOME).toBe(join(base, "child-env-dsh"));
     expect(settings.env.MSTAR_HUB_PORT).toBe("0");
     expect(settings.env.MSTAR_LOCK_DIR).toBe(lockDir);
+  });
+
+  // The boundary refuses rather than start a child carrying an exported name it cannot clear. Bash
+  // holds a variable read-only through `readonly` (and imports shell-managed ones that way); such an
+  // export appears as `declare -rx NAME=...`, which the loop parses and refuses by name.
+  it("refuses an exported read-only name before starting any child", { timeout: 60_000 }, async () => {
+    const root = fixtureRoot("readonly-root");
+    const stateDir = join(base, "readonly-state");
+    const envFile = join(base, "readonly-env.sh");
+    const downloadBefore = downloads().length;
+    // A non-interactive bash sources this before the launcher's first line.
+    writeFileSync(envFile, "readonly MSTAR_E2E_READONLY=1\nexport MSTAR_E2E_READONLY\n");
+
+    const refused = await runShell(
+      root,
+      ["runtime", "install", "--json"],
+      shellEnv(stateDir, { TMPDIR: base, BASH_ENV: envFile }),
+      60_000,
+      "/bin/bash",
+    );
+
+    expect(refused.code).toBe(1);
+    expect(refused.stderr).toContain("HUB_ENV_UNSET_FAILED: MSTAR_E2E_READONLY");
+    expect(refused.stdout).toBe("");
+    // The refusal precedes every child: no transport request, no decoy, no state directory.
+    expect(downloads()).toHaveLength(downloadBefore);
+    expect(decoyRuns()).toEqual([]);
+    expect(existsSync(stateDir)).toBe(false);
+
+    // Control: the same mechanism with an ordinary exported name clears it and the launcher starts.
+    writeFileSync(envFile, "MSTAR_E2E_ORDINARY=1\nexport MSTAR_E2E_ORDINARY\n");
+    const control = await runShell(
+      root,
+      ["--help"],
+      shellEnv(stateDir, { TMPDIR: base, BASH_ENV: envFile }),
+      60_000,
+      "/bin/bash",
+    );
+    expect(control.code).toBe(0);
+    expect(control.stderr).toBe("");
+    expect(control.stdout).toContain("usage: hub");
+    expect(existsSync(stateDir)).toBe(false);
   });
 
   it("does not read a caller curl config for the transport", { timeout: 300_000 }, async () => {

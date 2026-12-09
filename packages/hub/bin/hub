@@ -22,11 +22,49 @@ export PATH HOME TMPDIR LC_ALL
 # heard of. `export -p` is read back through a here-document, not a pipeline, so the `unset` runs in
 # this shell. Only the fixed values, `PWD`, the state directory and its optional Hub settings, the
 # proxy variables and the CA variables survive.
+#
+# A name this shell holds read-only (Bash marks an inherited `SHELLOPTS` `declare -rx`, for one)
+# cannot be cleared: attempting the `unset` would abort some shells without a message. Such a name
+# is refused by name before any child starts, and so is a name the `unset` itself rejects — the
+# launcher never runs a child carrying an exported name outside the allowlist.
 exported=$(export -p)
-while IFS= read -r line; do
-  name=${line#export }
-  name=${name#declare -x }
+readonly_listing=$(readonly -p 2>/dev/null || :)
+
+# The name in one `export -p`/`readonly -p` line: `export NAME=...`, `readonly NAME=...`,
+# `readonly -<flags> NAME=...`, `declare -<flags> NAME=...` and `typeset -<flags> NAME=...` all
+# reduce to NAME. Anything else leaves `name` empty and is skipped by the identifier check.
+listing_name() {
+  name=$1
+  case $name in
+    "export "* | "readonly "* | "typeset "*) name=${name#* } ;;
+    "declare -"* | "typeset -"*) name=${name#* }; name=${name#* } ;;
+    *) name= ;;
+  esac
+  case $name in
+    -*) name=${name#* }; name=${name#* } ;;
+  esac
   name=${name%%=*}
+}
+
+readonly_names=
+while IFS= read -r line; do
+  case $line in
+    "") continue ;;
+  esac
+  listing_name "$line"
+  case $name in
+    "" | *[!A-Za-z0-9_]* | [0-9]*) continue ;;
+  esac
+  readonly_names="$readonly_names $name"
+done <<EOF
+$readonly_listing
+EOF
+
+while IFS= read -r line; do
+  case $line in
+    "") continue ;;
+  esac
+  listing_name "$line"
   case $name in
     "" | *[!A-Za-z0-9_]* | [0-9]*) continue ;;
   esac
@@ -45,7 +83,16 @@ while IFS= read -r line; do
   case $name in
     SSL_CERT_FILE | CURL_CA_BUNDLE | NODE_EXTRA_CA_CERTS) continue ;;
   esac
-  unset "$name" 2>/dev/null || :
+  case " $readonly_names " in
+    *" $name "*)
+      printf '%s\n' "hub: HUB_ENV_UNSET_FAILED: $name is exported outside the launcher's environment allowlist and this shell holds it read-only" >&2
+      exit 1
+      ;;
+  esac
+  if ! unset "$name" 2>/dev/null; then
+    printf '%s\n' "hub: HUB_ENV_UNSET_FAILED: $name is exported outside the launcher's environment allowlist and could not be unset" >&2
+    exit 1
+  fi
 done <<EOF
 $exported
 EOF

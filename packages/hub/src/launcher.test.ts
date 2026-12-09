@@ -101,14 +101,13 @@ describe("shipped launcher", () => {
     expect(LAUNCHER).toContain("exported=$(export -p)");
     expect(LAUNCHER).toContain("while IFS= read -r line; do");
     expect(LAUNCHER).toMatch(/done <<EOF\n\$exported\nEOF\n/);
-    expect(LAUNCHER).toContain('unset "$name" 2>/dev/null || :');
     // A pipeline would run the loop in a subshell and unset nothing in this one.
     expect(LAUNCHER).not.toMatch(/export -p\s*\|/);
     // The clear runs before any tool can start and long before the download.
     expect(LAUNCHER.indexOf("exported=$(export -p)")).toBeLessThan(LAUNCHER.indexOf("tool() {"));
     expect(LAUNCHER.indexOf("exported=$(export -p)")).toBeLessThan(LAUNCHER.indexOf("/usr/bin/curl -q"));
 
-    const block = /exported=\$\(export -p\)[\s\S]*?done <<EOF/.exec(LAUNCHER)?.[0] ?? "";
+    const block = /exported=\$\(export -p\)[\s\S]*?done <<EOF\n\$exported\nEOF/.exec(LAUNCHER)?.[0] ?? "";
     expect(block).not.toBe("");
     // Only these survive: the fixed values, the path variables the shell owns, the state directory
     // and its optional Hub settings, the proxy variables and the CA variables.
@@ -138,6 +137,24 @@ describe("shipped launcher", () => {
     }
     // An exported name that is not one of them is unset, never passed through.
     expect(block).toContain('unset "$name"');
+  });
+
+  it("refuses an exported name it cannot clear, before any child starts", () => {
+    // Bash prints readonly exports as `declare -rx NAME=...` (and readonly arrays as `-ar`), while
+    // export/readonly listings print `export NAME=...` / `readonly NAME=...`: one parser reads all
+    // of them, and a name that is not a plain identifier is skipped instead of being unset.
+    expect(LAUNCHER).toContain("readonly_listing=$(readonly -p 2>/dev/null || :)");
+    expect(LAUNCHER).toContain('"declare -"*');
+    expect(LAUNCHER).toContain('name=${name%%=*}');
+    expect(LAUNCHER).toContain('case " $readonly_names " in');
+    // A name outside the allowlist that cannot be cleared is a refusal by name, never ignored: the
+    // read-only case is decided before the `unset`, because some shells abort the whole script when
+    // a read-only name is unset.
+    expect(LAUNCHER).toContain("HUB_ENV_UNSET_FAILED");
+    expect(LAUNCHER).toContain('if ! unset "$name" 2>/dev/null; then');
+    expect(LAUNCHER).not.toContain('unset "$name" 2>/dev/null || :');
+    expect(LAUNCHER.indexOf("HUB_ENV_UNSET_FAILED")).toBeLessThan(LAUNCHER.indexOf("tool() {"));
+    expect(LAUNCHER.indexOf("HUB_ENV_UNSET_FAILED")).toBeLessThan(LAUNCHER.indexOf("/usr/bin/curl -q"));
   });
 
   it("starts every external tool in one minimal environment", () => {
