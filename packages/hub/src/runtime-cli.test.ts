@@ -139,11 +139,15 @@ describe("runtimeInstallCommand", () => {
     const body = JSON.parse(json.text) as { error: { code: string; message: string; details: unknown } };
     expect(body.error.code).toBe("NODE_RUNTIME_CHECKSUM_MISMATCH");
     expect(body.error.message).toContain(NODE_RUNTIME_PIN.archives["darwin-arm64"]);
-    expect(body.error.details).toEqual({});
+    // The staged tree is preserved and reported; only the archive this run created is gone.
+    expect(body.error.details).toEqual({
+      recovery: [expect.stringContaining(".node-staging-")],
+    });
 
     const human = await run([], { MSTAR_HUB_STATE_DIR: dir }, seams);
     expect(human.code).toBe(1);
-    expect(human.text).toMatch(/^NODE_RUNTIME_CHECKSUM_MISMATCH: expected [0-9a-f]{64}, downloaded [0-9a-f]{64}\n$/);
+    expect(human.text).toMatch(/^NODE_RUNTIME_CHECKSUM_MISMATCH: expected [0-9a-f]{64}, downloaded [0-9a-f]{64}\n/);
+    expect(human.text).toContain("recovery: ");
   });
 });
 
