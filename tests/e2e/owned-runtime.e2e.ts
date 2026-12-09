@@ -4,14 +4,15 @@
  * Every launch here is a real process. The exact Node archive is built from a distribution already
  * on this host, the pinned dsh is a fake npm package served by a loopback registry, and `PATH` holds
  * only decoy `node`/`dsh` executables that record their own execution: any resolution through `PATH`
- * leaves a marker and fails the test.
+ * leaves a marker and fails the test. The fake answers `--version` and dumps the committed snapshot
+ * trees, so onboarding runs the real `assertDsh` over all three profiles before the listener.
  */
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createServer, type Server } from "node:http";
 import { homedir, tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { DSH_PACKAGE, ensureInstalled } from "../../packages/hub/src/dsh/installer.js";
 import { DSH_PIN } from "../../packages/hub/src/dsh/pin.js";
@@ -71,6 +72,8 @@ let decoyMarker: string;
 let originalPath: string | undefined;
 let archive: { readonly bytes: Buffer; readonly sha256: string };
 let fixture: Loopback | undefined;
+/** Every launch of the fake dsh, so the test can show the real guard drove all three profiles. */
+let guardLog: string;
 
 function installedArchive(): { readonly bytes: Buffer; readonly sha256: string } {
   if (archive === undefined) throw new Error("the local Node archive was not built");
@@ -82,7 +85,7 @@ function loopback(): Loopback {
   return fixture;
 }
 
-/** Every local Node 24.23.0 distribution that can supply one exact archive, in preference order. */
+/** The one local Node 24.23.0 distribution that can supply the exact archive: structure and version. */
 function distributionRoot(): string {
   const candidates = [
     process.env["MSTAR_E2E_NODE_DIST"],
@@ -90,12 +93,24 @@ function distributionRoot(): string {
     join("/usr/local/n/versions/node", `v${PIN}`),
     dirname(dirname(process.execPath)),
   ].filter((candidate): candidate is string => typeof candidate === "string" && candidate !== "");
+  const rejected: string[] = [];
   for (const root of candidates) {
-    if (existsSync(join(root, "bin", "node")) && existsSync(join(root, "lib", "node_modules", "npm", "bin", "npm-cli.js"))) {
-      return root;
+    const node = join(root, "bin", "node");
+    if (!existsSync(node) || !existsSync(join(root, "lib", "node_modules", "npm", "bin", "npm-cli.js"))) {
+      rejected.push(`${root}: no interpreter or bundled npm`);
+      continue;
     }
+    let reported: string;
+    try {
+      reported = execFileSync(node, ["--version"], { env: { PATH: "/usr/bin:/bin" }, encoding: "utf8" }).trim();
+    } catch (error) {
+      rejected.push(`${root}: --version failed: ${error instanceof Error ? error.message : String(error)}`);
+      continue;
+    }
+    if (reported === `v${PIN}`) return root;
+    rejected.push(`${root}: --version reported ${reported}`);
   }
-  throw new Error(`no local Node ${PIN} distribution with npm found; set MSTAR_E2E_NODE_DIST to one`);
+  throw new Error(`no local Node v${PIN} distribution with npm found; set MSTAR_E2E_NODE_DIST to one (${rejected.join("; ")})`);
 }
 
 function walkFiles(root: string, prefix = ""): string[] {
@@ -158,17 +173,45 @@ function packument(url: string, tarball: Buffer): Record<string, unknown> {
   };
 }
 
+/** The committed snapshot trees, keyed by the dsh profile name the guard dumps. */
+function snapshotTrees(): Record<string, unknown> {
+  const read = (name: string): unknown => {
+    const file = new URL(`../../packages/hub/src/dsh/snapshots/${name}.json`, import.meta.url);
+    const document = JSON.parse(readFileSync(file, "utf8")) as { config: unknown };
+    return document.config;
+  };
+  return { headless: read("headless"), sdk: read("sdk"), "factory-console": read("console") };
+}
+
 /**
- * The fake pinned dsh: `--version` answers the pin the install probe expects, `--dump-config`
- * refuses, and the SDK profile speaks the recorded one-frame-per-line protocol over stdio. A turn
- * calls the loopback provider and MCP fixture and reports the interpreter it runs under.
+ * The fake pinned dsh. `--version` answers the pin, `--dump-config` answers the committed snapshot
+ * tree for the requested profile (so the real guard compares a real dump), and the SDK profile
+ * speaks the recorded one-frame-per-line protocol over stdio. A turn calls the loopback provider and
+ * MCP fixture and reports the interpreter it runs under.
  */
-function fakeDshProgram(url: string): string {
+function fakeDshProgram(url: string, guardLogPath: string): string {
   return `"use strict";
+const { appendFileSync } = require("node:fs");
 const { request } = require("node:http");
 const { createInterface } = require("node:readline");
 const BASE = ${JSON.stringify(url)};
 const PIN = ${JSON.stringify(DSH_PIN.version)};
+const DUMPS = ${JSON.stringify(snapshotTrees())};
+const GUARD_LOG = ${JSON.stringify(guardLogPath)};
+
+/** One launch, recorded for the test: stage, profile, interpreter, argv and the guard's own env. */
+function record(stage, profile) {
+  appendFileSync(GUARD_LOG, JSON.stringify({
+    stage,
+    profile,
+    execPath: process.execPath,
+    node: process.versions.node,
+    argv: process.argv.slice(1),
+    dshHome: process.env.DSH_HOME,
+    home: process.env.HOME,
+    path: process.env.PATH,
+  }) + "\\n");
+}
 
 function post(pathname, payload) {
   return new Promise((resolve, reject) => {
@@ -194,15 +237,6 @@ const reply = (id, result) => send({ jsonrpc: "2.0", id, result });
 const event = (type, data) => send({ jsonrpc: "2.0", method: "session.event", params: { sessionId: "resident", event: { type, data } } });
 const facts = () => ({ execPath: process.execPath, node: process.versions.node, argv: process.argv, env: process.env, pid: process.pid });
 
-const args = process.argv.slice(2);
-if (args.includes("--version")) {
-  process.stdout.write(PIN + "\\n");
-  process.exit(0);
-}
-if (args.includes("--dump-config")) {
-  process.exit(1);
-}
-
 async function turn(frame) {
   const prompt = frame.params.contentBlocks[0].text;
   const provider = await post("/provider", Object.assign(facts(), { prompt }));
@@ -215,24 +249,43 @@ async function turn(frame) {
   event("turn/end", { reason: { kind: "completed" } });
 }
 
-const lines = createInterface({ input: process.stdin });
-lines.on("line", (line) => {
-  const frame = JSON.parse(line);
-  if (frame.method === "initialize") {
-    reply(frame.id, { serverInfo: { name: "fake-dsh", version: PIN } });
-    return;
+const args = process.argv.slice(2);
+if (args.includes("--version")) {
+  record("version", null);
+  process.stdout.write(PIN + "\\n");
+} else if (args.includes("--dump-config")) {
+  const profile = args[args.indexOf("--profile") + 1];
+  record("dump", profile);
+  const tree = DUMPS[profile];
+  if (tree === undefined) {
+    process.stderr.write("fixture: no committed snapshot for " + profile + "\\n");
+    process.exitCode = 2;
+  } else {
+    // The committed tree spells this home $DSH_HOME: emitting the real path proves the guard's own
+    // normalization maps it back before the comparison.
+    const home = process.env.DSH_HOME ?? "";
+    process.stdout.write(JSON.stringify(tree).split("$DSH_HOME").join(home) + "\\n");
   }
-  if (frame.method === "session/prompt") {
-    turn(frame).catch((error) => { process.stderr.write(String(error) + "\\n"); process.exit(1); });
-    return;
-  }
-  reply(frame.id, {});
-});
-lines.on("close", () => process.exit(0));
+} else {
+  const lines = createInterface({ input: process.stdin });
+  lines.on("line", (line) => {
+    const frame = JSON.parse(line);
+    if (frame.method === "initialize") {
+      reply(frame.id, { serverInfo: { name: "fake-dsh", version: PIN } });
+      return;
+    }
+    if (frame.method === "session/prompt") {
+      turn(frame).catch((error) => { process.stderr.write(String(error) + "\\n"); process.exit(1); });
+      return;
+    }
+    reply(frame.id, {});
+  });
+  lines.on("close", () => process.exit(0));
+}
 `;
 }
 
-function fakeDshTarball(url: string): Buffer {
+function fakeDshTarball(url: string, guardLogPath: string): Buffer {
   const manifest = {
     name: DSH_PACKAGE,
     version: DSH_PIN.version,
@@ -241,7 +294,7 @@ function fakeDshTarball(url: string): Buffer {
   };
   return tarGzip([
     { name: "package/package.json", data: `${JSON.stringify(manifest, null, 2)}\n` },
-    { name: "package/lib/bin.js", data: fakeDshProgram(url) },
+    { name: "package/lib/bin.js", data: fakeDshProgram(url, guardLogPath) },
     { name: "package/LICENSE", data: "fixture license\n" },
     { name: "package/THIRD_PARTY_NOTICES.md", data: "fixture third-party notices\n" },
   ]);
@@ -331,6 +384,59 @@ function stagingResidue(directory: string): string[] {
   return readdirSync(directory).filter((name) => name.startsWith(".staging-") || name.startsWith(".node-staging-"));
 }
 
+interface GuardInvocation {
+  readonly stage: "version" | "dump";
+  readonly profile: string | null;
+  readonly execPath: string;
+  readonly node: string;
+  readonly argv: readonly [string, ...string[]];
+  readonly dshHome: string;
+  readonly home: string;
+  readonly path: string;
+}
+
+/**
+ * The launches the real guard made. The installer's own `--version` probe runs in the managed home's
+ * probe directory; a guard stage always runs inside a fresh `mstar-dsh-assert-*` validation home.
+ */
+function guardInvocations(): readonly GuardInvocation[] {
+  if (!existsSync(guardLog)) throw new Error("the fixture dsh was never launched");
+  return readFileSync(guardLog, "utf8")
+    .split("\n")
+    .filter((line) => line !== "")
+    .map((line) => JSON.parse(line) as GuardInvocation)
+    .filter((invocation) => basename(invocation.dshHome ?? "").startsWith("mstar-dsh-assert-"));
+}
+
+/**
+ * The real guard's own launch trail: one version probe and one dump per profile, all through the
+ * owned interpreter, each inside a fresh validation home the startup disposed of itself.
+ */
+function expectGuardRun(invocations: readonly GuardInvocation[], owned: string, executable: string): void {
+  expect(invocations.map((invocation) => `${invocation.stage}:${invocation.profile ?? ""}`)).toEqual([
+    "version:",
+    "dump:headless",
+    "dump:sdk",
+    "dump:factory-console",
+  ]);
+  for (const invocation of invocations) {
+    expect(realpathSync(invocation.execPath)).toBe(realpathSync(owned));
+    expect(invocation.node).toBe(PIN);
+    expect(realpathSync(invocation.argv[0])).toBe(realpathSync(executable));
+    expect(invocation.path).toBe("/usr/bin:/bin");
+    expect(invocation.home).toBe(invocation.dshHome);
+    expect(basename(invocation.dshHome).startsWith("mstar-dsh-assert-")).toBe(true);
+  }
+  expect(invocations.slice(1).map((invocation) => invocation.argv.slice(1, 3))).toEqual([
+    ["--profile", "headless"],
+    ["--profile", "sdk"],
+    ["--profile", "factory-console"],
+  ]);
+  expect(invocations.slice(1).every((invocation) => invocation.argv[invocation.argv.length - 1] === "--dump-config")).toBe(true);
+  expect(new Set(invocations.map((invocation) => invocation.dshHome)).size).toBe(1);
+  expect(existsSync(invocations[0]!.dshHome)).toBe(false);
+}
+
 beforeAll(async () => {
   base = mkdtempSync(join(tmpdir(), "mstar-owned-runtime-"));
   decoyDir = join(base, "ambient-bin");
@@ -349,8 +455,9 @@ beforeAll(async () => {
   const bytes = distributionArchive(TARGET);
   archive = { bytes, sha256: digestOf(bytes) };
 
+  guardLog = join(base, "guard-invocations.log");
   fixture = await startLoopback();
-  fixture.setTarball(fakeDshTarball(fixture.url));
+  fixture.setTarball(fakeDshTarball(fixture.url, guardLog));
 }, 180_000);
 
 afterAll(async () => {
@@ -448,7 +555,6 @@ describe("owned Node runtime", () => {
     const hubs: RunningHub[] = [];
     try {
       let captured: RunningHub | undefined;
-      const targets: { readonly executable: string; readonly node: string; readonly dshHome: string }[] = [];
       const code = await serveMain({
         assertRuntime: true,
         env,
@@ -460,12 +566,6 @@ describe("owned Node runtime", () => {
             expectedSha256: installedArchive().sha256,
           }),
         install: (home, options) => ensureInstalled(home, { ...options, registry: loopback().url }),
-        // The guard's own composition checks are Task 1–3 surface; this records the exact target the
-        // real preflight hands it and lets onboarding continue to the listener.
-        assert: async (target) => {
-          targets.push(target);
-          return { ok: true, version: DSH_PIN.version, profiles: [], violations: [] };
-        },
         start: async (state, port, seams) => {
           const hub = await startListener(state, port, seams);
           captured = hub;
@@ -475,20 +575,22 @@ describe("owned Node runtime", () => {
       });
 
       expect(code).toBe(0);
-      const target = targets[0];
-      if (target === undefined) throw new Error("onboarding never reached the runtime guard");
-      expect(realpathSync(target.node)).toBe(realpathSync(nodeRuntimeExecutable(stateDir)));
+
+      const resolved = resolveManagedHome(env["MSTAR_DSH_HOME"], stateDir);
+      if (!resolved.ok) throw new Error(resolved.message);
+      const homePath = resolved.path;
+      const executable = join(homePath, DSH_EXECUTABLE);
+      const owned = nodeRuntimeExecutable(stateDir);
+
+      // The real guard ran its version probe and every profile dump before the bind, in one fresh
+      // validation home it disposed of itself.
+      expectGuardRun(guardInvocations(), owned, executable);
 
       if (captured === undefined) throw new Error("onboarding returned without a listener");
       const health = await fetch(`http://127.0.0.1:${captured.port}/health`);
       expect(health.status).toBe(200);
       expect(await health.json()).toEqual({ ok: true });
 
-      const resolved = resolveManagedHome(env["MSTAR_DSH_HOME"], stateDir);
-      if (!resolved.ok) throw new Error(resolved.message);
-      const homePath = resolved.path;
-      const executable = join(homePath, DSH_EXECUTABLE);
-      expect(target.executable).toBe(executable);
       expect(existsSync(join(homePath, "runtime", "LICENSE"))).toBe(true);
       expect(existsSync(join(homePath, "runtime", "THIRD_PARTY_NOTICES.md"))).toBe(true);
       expect(stagingResidue(homePath)).toEqual([]);
@@ -498,7 +600,7 @@ describe("owned Node runtime", () => {
       const home = openManagedHome(resolved);
       try {
         const opened = await openSdkSession(
-          { home, node: target.node, executable, patch: join(homePath, "sdk.yml") },
+          { home, node: owned, executable, patch: join(homePath, "sdk.yml") },
           { initializeTimeoutMs: 10_000, promptTimeoutMs: 10_000, processLifetimeMs: 30_000 },
         );
         if (!opened.ok) throw new Error(`the SDK session refused: ${opened.code}`);
@@ -523,7 +625,7 @@ describe("owned Node runtime", () => {
           if (provider === undefined || mcp === undefined) return;
 
           // The observed child is the owned interpreter, launched from the managed home.
-          expect(provider.body["execPath"]).toBe(realpathSync(target.node));
+          expect(provider.body["execPath"]).toBe(realpathSync(owned));
           expect(provider.body["node"]).toBe(PIN);
           const argv = provider.body["argv"] as string[];
           expect(argv.slice(1)).toEqual([executable, "--profile", "sdk", "--patch", join(homePath, "sdk.yml")]);
@@ -569,6 +671,7 @@ describe("owned Node runtime", () => {
       expect(parseInstall(repeat).status).toBe("satisfied");
       expect(source.calls()).toBe(fetchCalls);
 
+      const invocationsBeforeSecondStart = guardInvocations().length;
       const second = await serveMain({
         assertRuntime: true,
         env,
@@ -580,7 +683,6 @@ describe("owned Node runtime", () => {
             expectedSha256: installedArchive().sha256,
           }),
         install: (home, options) => ensureInstalled(home, { ...options, registry: loopback().url }),
-        assert: async () => ({ ok: true, version: DSH_PIN.version, profiles: [], violations: [] }),
         start: async (state, port, seams) => {
           const hub = await startListener(state, port, seams);
           hubs.push(hub);
@@ -588,6 +690,8 @@ describe("owned Node runtime", () => {
         },
       });
       expect(second).toBe(0);
+      // The second start ran the same real guard over all three profiles in a new validation home.
+      expectGuardRun(guardInvocations().slice(invocationsBeforeSecondStart), owned, executable);
       // A published runtime is verified, never reinstalled: no package request reaches the registry.
       expect(loopback().npmRequests.length).toBe(npmCalls);
       expect(readdirSync(join(stateDir, "runtime", "releases"))).toEqual(releases);

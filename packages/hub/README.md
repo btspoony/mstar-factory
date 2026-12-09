@@ -36,7 +36,13 @@ hub runtime install [--json]
 
 `tests/e2e/owned-runtime.e2e.ts` proves the contract end to end with a clean state and home, decoy
 `node`/`dsh` executables on `PATH`, a fake pinned dsh served by a loopback registry, and one SDK
-turn whose observed interpreter is the owned binary.
+turn whose observed interpreter is the owned binary. The fake answers `--version` and dumps the
+committed snapshot trees, so onboarding runs the real guard over all three profiles before the
+listener binds, and the test asserts that launch trail. It builds its local archive from an exact
+`24.23.0` distribution already on the host (`MSTAR_E2E_NODE_DIST`, else
+`~/.nvm/versions/node/v24.23.0`, `/usr/local/n/versions/node/v24.23.0`, or the running interpreter's
+prefix): `bin/node --version` must print `v24.23.0` and npm must be bundled. The CI `e2e` job runs
+on that exact build and exports `MSTAR_E2E_NODE_DIST`; nothing is downloaded inside the test.
 
 ## `hub dsh assert`
 

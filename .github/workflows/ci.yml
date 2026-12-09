@@ -100,20 +100,24 @@ jobs:
 
   e2e:
     runs-on: ubuntu-latest
-    # The two carrier files declare ten cells totalling 1020 s (780 s pinned, 240 s plugin); files
-    # run in parallel, so the longest file is 780 s before install, the pinned runtime install and
-    # teardown. A cap below that turns a slow-but-passing run into a job timeout with no
-    # failing-test diagnostic.
+    # Files run serially (one Node install lease per user), so the cap covers the sum of the files,
+    # not the longest: the two carrier files declare 1020 s between them, before install, the pinned
+    # runtime install and teardown. A cap below that turns a slow-but-passing run into a job timeout
+    # with no failing-test diagnostic.
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - uses: pnpm/action-setup@v4
         with:
           version: 12.21.0
+      # The owned-runtime e2e builds its local archive from this exact build, so it must be the pin
+      # and not merely a compatible 24.x.
       - uses: actions/setup-node@v4
         with:
-          node-version: 24.22.3
+          node-version: 24.23.0
           cache: pnpm
+      - name: Export the exact Node distribution for the owned-runtime fixture
+        run: echo "MSTAR_E2E_NODE_DIST=$(dirname "$(dirname "$(command -v node)")")" >> "$GITHUB_ENV"
       - run: pnpm install --frozen-lockfile
       - name: Install the pinned dsh runtime
         run: |
