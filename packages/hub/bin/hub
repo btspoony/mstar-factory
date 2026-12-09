@@ -184,6 +184,15 @@ case $state in
     exit 1
     ;;
 esac
+# The state directory itself is never a link. A link would bootstrap into whatever it points at on
+# every invocation, and it can be retargeted between the checks and the exec; refusing it here is
+# the earliest decision this launcher can make, before any selection or download. The normalization
+# above is what makes this check see the link: `link/` is reduced to `link` first. An ancestor may
+# be a link (the canonical run binds to `pwd -P`), only the state entry itself may not.
+if [ -L "$state" ]; then
+  printf '%s\n' "hub: NODE_RUNTIME_PATH_UNSAFE: MSTAR_HUB_STATE_DIR is a symbolic link: ${state}" >&2
+  exit 1
+fi
 
 platform=
 case $(tool uname -s) in

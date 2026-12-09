@@ -24,7 +24,7 @@ test("the host is ready and every pending slice carries its issue", () => {
     "mindcore",
     "sign-in",
   ]);
-  // The CLI runtime is delivered; only its in-app entry is still owed.
+  // I-000301 owns the in-app entry (and sign-in); the CLI runtime it installs is delivered.
   const node = report.slices.find((slice) => slice.id === "node-runtime");
   expect(node?.state).toBe("host-pending");
   if (node?.state !== "host-pending") throw new Error("node-runtime must be host-pending");

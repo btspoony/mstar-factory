@@ -100,11 +100,18 @@ jobs:
 
   e2e:
     runs-on: ubuntu-latest
-    # Files run serially (one Node install lease per user), so the cap covers the sum of the files,
-    # not the longest: the two carrier files declare 1020 s between them, before install, the pinned
-    # runtime install and teardown. A cap below that turns a slow-but-passing run into a job timeout
-    # with no failing-test diagnostic.
-    timeout-minutes: 30
+    # Files run serially (one Node install lease per user), so the cap covers the sum of every file's
+    # declared per-test ceilings, not the longest file. Files, tests and ceilings (a test that
+    # declares no `timeout` gets the config's 30 s `testTimeout`):
+    #   owned-runtime 30 / 4 800 s, startup 42 / 1 260 s, cli-auth 23 / 690 s,
+    #   carrier-pinned 8 / 240 s, fixtures 7 / 210 s, carrier-plugin 5 / 150 s,
+    #   land-lease 4 / 120 s, shutdown 3 / 90 s, git-env 1 / 30 s, http 1 / 30 s,
+    #   recovery 1 / 30 s — 125 tests, 7 650 s ≈ 128 min, plus checkout, dependency install and the
+    # pinned dsh install. A cap below that sum turns a slow-but-passing run into a job timeout with
+    # no failing-test diagnostic; the actual run stays far below these ceilings. One job rather than
+    # a shard matrix: the dominant file's own ceiling already sets the floor at 80 min, and a matrix
+    # would repeat the whole setup per shard.
+    timeout-minutes: 135
     steps:
       - uses: actions/checkout@v4
       - uses: pnpm/action-setup@v4

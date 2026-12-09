@@ -104,8 +104,12 @@ hub serve                       # install/verify, then run the full startup
   ever probed or hashed.
 - The state path is normalized before any filesystem check: `MSTAR_HUB_STATE_DIR` must be absolute,
   trailing separators are stripped, and the filesystem root or any `/./` or `/../` segment is
-  refused rather than resolved through a link. The TypeScript installer remains the authoritative
-  anchored check; the shell normalization only decides what the shell reads.
+  refused rather than resolved through a link. A state directory that is itself a symbolic link is
+  then refused with `NODE_RUNTIME_PATH_UNSAFE` — before any selection is read or an archive is
+  requested — instead of silently bootstrapping into whatever the link points at on every
+  invocation; an ancestor may still be a link, and the run binds to `pwd -P`. The TypeScript
+  installer remains the authoritative anchored check; the shell normalization only decides what the
+  shell reads.
 - The launcher repeats those checks before it executes a selection at all: `<state>`, `runtime` and
   `releases` must be this user's own `0700` directories, the release and its `bin`/`lib` chain must
   be real directories of this user, `runtime/node` must name exactly

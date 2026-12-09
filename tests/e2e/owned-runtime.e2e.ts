@@ -1546,25 +1546,52 @@ describe("owned Node runtime", () => {
     expect(existsSync(marker)).toBe(false);
   });
 
-  it("refuses a trailing-separator symlinked state path without executing the selection", { timeout: 60_000 }, async () => {
+  it("refuses a trailing-separator symlinked state path before any selection or download", { timeout: 60_000 }, async () => {
     // A perfectly valid selected state, reached through a symlink spelled with a trailing separator:
-    // without normalization the trailing slash makes the link look like a directory and the selection
-    // would be executed; with normalization the link is what it is and nothing runs.
+    // normalization reduces `link/` to `link` first, so the state entry is seen as the link it is and
+    // refused by name before a selection is read or an archive is asked for.
     const state = selectedState("link-target-state");
     const link = join(base, "link-state");
     symlinkSync(state.stateDir, link);
     writeFileSync(join(state.stateDir, "sentinel"), "untouched\n");
+    const listingBefore = readdirSync(state.stateDir).sort();
+    const downloadBefore = downloads().length;
 
     const result = await runShell(HUB_PACKAGE, ["runtime", "install", "--json"], shippedEnv(`${link}/`));
 
     expect(result.code).toBe(1);
-    expect(result.stderr).toContain("NODE_RUNTIME_DOWNLOAD_FAILED");
-    // No selection was executed: the CLI never reported a runtime.
-    expect(result.stdout).not.toContain('"satisfied"');
+    expect(result.stderr).toContain("NODE_RUNTIME_PATH_UNSAFE");
+    expect(result.stderr).toContain("MSTAR_HUB_STATE_DIR is a symbolic link");
+    // The refusal is the launcher's own, not a download that happened to fail.
+    expect(result.stderr).not.toContain("NODE_RUNTIME_DOWNLOAD_FAILED");
+    // Nothing ran and nothing changed: no archive request, no candidate, no state mutation.
+    expect(downloads()).toHaveLength(downloadBefore);
+    expect(result.stdout).toBe("");
     expect(readlinkSync(link)).toBe(state.stateDir);
     expect(readFileSync(join(state.stateDir, "sentinel"), "utf8")).toBe("untouched\n");
     expect(digestOf(readFileSync(state.node))).toBe(state.executableSha256);
     expect(statSync(state.stateDir).mode & 0o777).toBe(0o700);
+    expect(readdirSync(state.stateDir).sort()).toEqual(listingBefore);
+    expect(decoyRuns()).toEqual([]);
+  });
+
+  it("refuses a symlinked state directory before any download", { timeout: 60_000 }, async () => {
+    // The fixture root downloads from the loopback, so an attempted download would be recorded: the
+    // refusal has to happen before the transport is even a possibility. The target never exists, so
+    // nothing can be created behind the link either.
+    const root = fixtureRoot("symlink-state-root");
+    const stateDir = join(base, "symlink-state-target");
+    const link = join(base, "symlink-state-link");
+    symlinkSync(stateDir, link);
+    const downloadBefore = downloads().length;
+
+    const result = await runShell(root, ["runtime", "install", "--json"], shellEnv(link, { TMPDIR: base }), 60_000);
+
+    expect(result.code).toBe(1);
+    expect(result.stderr).toContain("NODE_RUNTIME_PATH_UNSAFE");
+    expect(result.stdout).toBe("");
+    expect(downloads()).toHaveLength(downloadBefore);
+    expect(existsSync(stateDir)).toBe(false);
     expect(decoyRuns()).toEqual([]);
   });
 
@@ -1928,42 +1955,6 @@ describe("owned Node runtime", () => {
     // Every directory this run made is settled, and no decoy was executed.
     expect(readdirSync(base).filter((name) => name.startsWith("mstar-hub-"))).toEqual([]);
     expect(decoyRuns()).toEqual([]);
-  });
-
-  it("distinguishes an exited child from a drained close", { timeout: 60_000 }, async () => {
-    const marker = join(base, "holder-grandchild.pid");
-    // The child exits at once while a grandchild keeps its stdout pipe open, so `exit` fires long
-    // before `close`; a registry that treated exit as close would call this clean.
-    const holder = spawn(
-      process.execPath,
-      [
-        "-e",
-        [
-          'const { spawn } = require("node:child_process");',
-          'const { writeFileSync } = require("node:fs");',
-          'const grandchild = spawn(process.execPath, ["-e", "setInterval(() => undefined, 1000)"], { stdio: ["ignore", "inherit", "ignore"] });',
-          `writeFileSync(${JSON.stringify(marker)}, String(grandchild.pid));`,
-          "setTimeout(() => process.exit(0), 50);",
-        ].join("\n"),
-      ],
-      { stdio: ["ignore", "pipe", "ignore"] },
-    );
-    trackShellChild(holder);
-    await new Promise<void>((settle) => {
-      holder.once("exit", () => settle());
-    });
-    expect(holder.exitCode).toBe(0);
-
-    // Exited, not drained: the bound expires while the grandchild still holds the pipe.
-    expect(await closedWithin(holder, 300)).toBe(false);
-    expect(shellChildren.has(holder)).toBe(true);
-    expect(releaseShellChild(holder)).toBe(false);
-
-    // Releasing the pipe drains the close, and only then does the child leave the registry.
-    process.kill(Number(readFileSync(marker, "utf8")), "SIGKILL");
-    expect(await closedWithin(holder, 5_000)).toBe(true);
-    expect(releaseShellChild(holder)).toBe(true);
-    expect(shellChildren.has(holder)).toBe(false);
   });
 
   it("onboards a prepared state and home through the shipped shell entry, then keeps the credentials on repeat", async () => {

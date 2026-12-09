@@ -139,6 +139,19 @@ describe("shipped launcher", () => {
     expect(block).toContain('unset "$name"');
   });
 
+  it("refuses a symlinked state directory before any selection or download", () => {
+    // The link has to be seen after normalization (so `link/` is `link`) and refused before the
+    // selection fast path, the download and every child.
+    expect(LAUNCHER).toContain('if [ -L "$state" ]; then');
+    expect(LAUNCHER).toContain("NODE_RUNTIME_PATH_UNSAFE: MSTAR_HUB_STATE_DIR is a symbolic link");
+    expect(LAUNCHER.indexOf('if [ -L "$state" ]; then')).toBeLessThan(
+      LAUNCHER.indexOf("readlink \"$state/runtime/node\""),
+    );
+    expect(LAUNCHER.indexOf('if [ -L "$state" ]; then')).toBeLessThan(LAUNCHER.indexOf("/usr/bin/curl -q"));
+    // Normalization still runs first, so the trailing-separator spelling sees the link.
+    expect(LAUNCHER.indexOf("trimmed=${state%/}")).toBeLessThan(LAUNCHER.indexOf('if [ -L "$state" ]; then'));
+  });
+
   it("refuses an exported name it cannot clear, before any child starts", () => {
     // Bash prints readonly exports as `declare -rx NAME=...` (and readonly arrays as `-ar`), while
     // export/readonly listings print `export NAME=...` / `readonly NAME=...`: one parser reads all

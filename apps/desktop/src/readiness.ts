@@ -29,7 +29,8 @@ export interface HostReadiness {
 }
 
 const SLICES: readonly RuntimeSlice[] = [
-  // I-000294 delivered the CLI runtime; the host entry that installs it is I-000301's.
+  // I-000301 owns the NSH in-app owned Node runtime onboarding (and sign-in); the CLI runtime it
+  // installs is the one I-000294 delivered.
   {
     id: "node-runtime",
     issue: "I-000301",
