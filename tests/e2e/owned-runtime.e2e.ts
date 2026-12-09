@@ -62,8 +62,9 @@ const PIN = NODE_RUNTIME_PIN.version;
 const TARGET = resolveNodeTarget(process.platform, process.arch);
 const DSH_EXECUTABLE = join("runtime", "node_modules", "@deepseek-ai", "dsh", "lib", "bin.js");
 const HUB_PACKAGE = fileURLToPath(new URL("../../packages/hub/", import.meta.url));
-const ARCHIVE_URL =
-  TARGET === undefined ? "" : `https://nodejs.org/dist/v${PIN}/node-v${PIN}-${TARGET}.tar.gz`;
+/** The shipped launcher's one download command, which the fixture copy replaces with a local copy. */
+const DOWNLOAD_LINE =
+  '  /usr/bin/curl --fail --silent --show-error --location --connect-timeout 10 --max-time 300 --output "$1" "$release_url"';
 
 interface LoopbackRecord {
   readonly path: string;
@@ -108,7 +109,7 @@ interface ShellHub {
 let base: string;
 let decoyDir: string;
 let decoyMarker: string;
-let curlLog: string;
+let downloadLog: string;
 let archivePath: string;
 let originalPath: string | undefined;
 let archive: { readonly bytes: Buffer; readonly sha256: string };
@@ -269,38 +270,24 @@ function decoyProgram(output: string): string {
 }
 
 /**
- * The test's `curl`: records the requested URL, then copies the archive the test selected. It is
- * the only export knob a shell case uses; the launcher still names the official URL and verifies the
- * digest it copied.
+ * The fixture downloader's extra behaviour, appended inside the fixture copy's `download_archive`
+ * after the local archive has been copied into the run's work directory. The shipped launcher has
+ * none of it: the byte copy differs only in that one download command.
  */
-function fakeCurlProgram(): string {
-  return `#!/bin/sh
-output=
-url=
-next_is_output=0
-for arg in "$@"; do
-  if [ "$next_is_output" = 1 ]; then output=$arg; next_is_output=0; continue; fi
-  case $arg in
-    --output | -o) next_is_output=1 ;;
-    -*) ;;
-    *) url=$arg ;;
-  esac
-done
-printf '%s\\n' "$url" >> ${JSON.stringify(curlLog)}
-if [ -z "$output" ] || [ -z "\${MSTAR_E2E_ARCHIVE:-}" ]; then
-  echo "fixture curl: missing --output or MSTAR_E2E_ARCHIVE" >&2
-  exit 1
-fi
-cp "$MSTAR_E2E_ARCHIVE" "$output"
-# A rewrite of the archive this curl just wrote: the launcher must verify before it extracts.
+function fixtureWriters(): string {
+  return `printf 'download\\n' >>"\${MSTAR_E2E_DOWNLOAD_LOG:-/dev/null}"
+# A rewrite of the archive this downloader just wrote: the launcher must verify before extracting.
 if [ -n "\${MSTAR_E2E_MUTATE:-}" ]; then
-  dd if="$MSTAR_E2E_MUTATE" of="$output" bs=1024 count=64 conv=notrunc 2>/dev/null
+  dd if="$MSTAR_E2E_MUTATE" of="$1" bs=1024 count=64 conv=notrunc 2>/dev/null
 fi
-# Entries this run never created: settlement must preserve and report them, never delete them.
+# Entries this run never created, including would-be bookkeeping names in the directory the
+# downloader knows; the launcher's own bookkeeping lives in its post-download spool.
 if [ -n "\${MSTAR_E2E_FOREIGN:-}" ]; then
-  printf 'fixture foreign entry\n' >"\${output%/*}/foreign-entry"
-  mkdir -p "\${output%/*}/node-v${PIN}-${TARGET}/bin"
-  printf 'fixture pre-created entry\n' >"\${output%/*}/node-v${PIN}-${TARGET}/bin/node"
+  printf 'fixture foreign entry\\n' >"\${1%/*}/foreign-entry"
+  mkdir -p "\${1%/*}/node-v${PIN}-${TARGET}/bin"
+  printf 'fixture pre-created entry\\n' >"\${1%/*}/node-v${PIN}-${TARGET}/bin/node"
+  printf 'fixture pre-created bookkeeping\\n' >"\${1%/*}/entries.txt"
+  printf 'fixture pre-created bookkeeping\\n' >"\${1%/*}/paths.txt"
 fi
 # A writer for the mutable download that fires only after the authenticated copy and the trusted
 # hash: the bytes that must still be extracted are the sealed ones.
@@ -310,8 +297,8 @@ if [ -n "\${MSTAR_E2E_MUTATE_LATE:-}" ]; then
     while [ "$i" -lt 400 ]; do
       for marker in "\${TMPDIR:-/tmp}"/mstar-hub-*/entries.txt; do
         if [ -f "$marker" ]; then
-          dd if="$MSTAR_E2E_MUTATE_LATE" of="$output" bs=1024 count=64 conv=notrunc 2>/dev/null
-          printf 'late-mutation\n' >>"\${MSTAR_E2E_MUTATE_LOG:-/dev/null}"
+          dd if="$MSTAR_E2E_MUTATE_LATE" of="$1" bs=1024 count=64 conv=notrunc 2>/dev/null
+          printf 'late-mutation\\n' >>"\${MSTAR_E2E_MUTATE_LOG:-/dev/null}"
           exit 0
         fi
       done
@@ -319,7 +306,7 @@ if [ -n "\${MSTAR_E2E_MUTATE_LATE:-}" ]; then
       sleep 0.01
     done
   ) >/dev/null 2>&1 &
-  printf '%s\n' $! >"\${MSTAR_E2E_WRITER_PID:-/dev/null}"
+  printf '%s\\n' $! >"\${MSTAR_E2E_WRITER_PID:-/dev/null}"
 fi
 # Replaces the sealed archive after its hash: whatever extraction reads then is not what was hashed.
 if [ -n "\${MSTAR_E2E_MUTATE_SPOOL:-}" ]; then
@@ -330,10 +317,11 @@ if [ -n "\${MSTAR_E2E_MUTATE_SPOOL:-}" ]; then
         if [ -f "$spool/entries.txt" ]; then
           for sealed in "$spool"/node-v*.tar.gz; do
             if [ -f "$sealed" ]; then
-              chmod u+w "$sealed" 2>/dev/null
+              /usr/bin/chflags nouchg "$sealed" 2>/dev/null || :
+              chmod u+w "$sealed" 2>/dev/null || :
               : >"$sealed" 2>/dev/null
               cat "$MSTAR_E2E_MUTATE_SPOOL" >"$sealed" 2>/dev/null
-              printf 'spool-mutation\n' >>"\${MSTAR_E2E_MUTATE_LOG:-/dev/null}"
+              printf 'spool-mutation\\n' >>"\${MSTAR_E2E_MUTATE_LOG:-/dev/null}"
               exit 0
             fi
           done
@@ -343,7 +331,7 @@ if [ -n "\${MSTAR_E2E_MUTATE_SPOOL:-}" ]; then
       sleep 0.001
     done
   ) >/dev/null 2>&1 &
-  printf '%s\n' $! >"\${MSTAR_E2E_WRITER_PID:-/dev/null}"
+  printf '%s\\n' $! >"\${MSTAR_E2E_WRITER_PID:-/dev/null}"
 fi
 # Replaces one archive-listed entry after extraction: settlement must keep it and report it.
 if [ -n "\${MSTAR_E2E_REPLACE_EXTRACTED:-}" ]; then
@@ -355,9 +343,9 @@ if [ -n "\${MSTAR_E2E_REPLACE_EXTRACTED:-}" ]; then
       if [ -d "\${MSTAR_HUB_STATE_DIR:-/nonexistent}" ]; then
         for candidate in "\${TMPDIR:-/tmp}"/mstar-hub-extract.*/node-v${PIN}-${TARGET}/LICENSE; do
           if [ -f "$candidate" ]; then
-            printf 'fixture replacement\n' >"$candidate.new"
+            printf 'fixture replacement\\n' >"$candidate.new"
             mv -f "$candidate.new" "$candidate"
-            printf 'replacement\n' >>"\${MSTAR_E2E_MUTATE_LOG:-/dev/null}"
+            printf 'replacement\\n' >>"\${MSTAR_E2E_MUTATE_LOG:-/dev/null}"
             exit 0
           fi
         done
@@ -366,9 +354,18 @@ if [ -n "\${MSTAR_E2E_REPLACE_EXTRACTED:-}" ]; then
       sleep 0.01
     done
   ) >/dev/null 2>&1 &
-  printf '%s\n' $! >"\${MSTAR_E2E_WRITER_PID:-/dev/null}"
+  printf '%s\\n' $! >"\${MSTAR_E2E_WRITER_PID:-/dev/null}"
 fi
+return 0
 `;
+}
+
+/** The one-line download command and the fixture replacement for it. */
+function fixtureLauncherPatch(): { readonly downloadLine: string; readonly replacement: string } {
+  return {
+    downloadLine: DOWNLOAD_LINE,
+    replacement: `  cp -- "$MSTAR_E2E_ARCHIVE" "$1"\n${fixtureWriters()}`,
+  };
 }
 
 /** Stops a fixture writer the curl left polling, so it cannot touch a later case's artifacts. */
@@ -385,8 +382,9 @@ function decoyRuns(): readonly string[] {
   return existsSync(decoyMarker) ? readFileSync(decoyMarker, "utf8").split("\n").filter((line) => line !== "") : [];
 }
 
-function curlRequests(): readonly string[] {
-  return existsSync(curlLog) ? readFileSync(curlLog, "utf8").split("\n").filter((line) => line !== "") : [];
+/** Every run of the fixture download command. */
+function downloads(): readonly string[] {
+  return existsSync(downloadLog) ? readFileSync(downloadLog, "utf8").split("\n").filter((line) => line !== "") : [];
 }
 
 function packument(url: string, tarball: Buffer): Record<string, unknown> {
@@ -609,6 +607,8 @@ function shellEnv(stateDir: string | undefined, extra: NodeJS.ProcessEnv = {}): 
   return {
     PATH: `${decoyDir}:/usr/bin:/bin`,
     ...(stateDir === undefined ? {} : { MSTAR_HUB_STATE_DIR: stateDir }),
+    // The fixture copy's downloader records each run; the shipped launcher never reads this.
+    MSTAR_E2E_DOWNLOAD_LOG: downloadLog,
     ...extra,
   };
 }
@@ -640,7 +640,10 @@ function fixtureRoot(
   mkdirSync(join(root, "bin"), { recursive: true });
   cpSync(join(HUB_PACKAGE, "src"), join(root, "src"), { recursive: true });
   copyFileSync(join(HUB_PACKAGE, "package.json"), join(root, "package.json"));
-  copyFileSync(join(HUB_PACKAGE, "bin", "hub"), join(root, "bin", "hub"));
+  const patch = fixtureLauncherPatch();
+  const launcher = readFileSync(join(HUB_PACKAGE, "bin", "hub"), "utf8");
+  if (!launcher.includes(patch.downloadLine)) throw new Error("the shipped launcher no longer exposes its download step");
+  writeFileSync(join(root, "bin", "hub"), launcher.replace(patch.downloadLine, patch.replacement));
   chmodSync(join(root, "bin", "hub"), 0o755);
   symlinkSync(join(HUB_PACKAGE, "node_modules"), join(root, "node_modules"));
   // Both committed digests for this target come from the fixture: the locally built archive and the
@@ -834,15 +837,13 @@ beforeAll(async () => {
   try {
     decoyDir = join(base, "ambient-bin");
     decoyMarker = join(base, "decoy-runs.log");
-    curlLog = join(base, "curl-requests.log");
+    downloadLog = join(base, "downloads.log");
     mkdirSync(decoyDir);
     const nodeDecoy = join(decoyDir, "node");
     const dshDecoy = join(decoyDir, "dsh");
-    const curlDecoy = join(decoyDir, "curl");
     writeFileSync(nodeDecoy, decoyProgram(`v${PIN}`));
     writeFileSync(dshDecoy, decoyProgram(DSH_PIN.version));
-    writeFileSync(curlDecoy, fakeCurlProgram());
-    for (const path of [nodeDecoy, dshDecoy, curlDecoy]) chmodSync(path, 0o755);
+    for (const path of [nodeDecoy, dshDecoy]) chmodSync(path, 0o755);
 
     if (TARGET === undefined) throw new Error(`no committed Node ${PIN} archive for ${process.platform}-${process.arch}`);
     const bytes = distributionArchive(TARGET);
@@ -902,8 +903,11 @@ describe("owned Node runtime", () => {
 
   it("installs the exact build through the shipped shell entry and reuses it on repeat", { timeout: 300_000 }, () => {
     const root = fixtureRoot("install-root");
-    // The fixture root is the shipped launcher byte for byte; only the release manifest differs.
-    expect(readFileSync(join(root, "bin", "hub"), "utf8")).toBe(readFileSync(join(HUB_PACKAGE, "bin", "hub"), "utf8"));
+    // The fixture copy is the shipped launcher byte for byte except for the one download command.
+    const patch = fixtureLauncherPatch();
+    expect(readFileSync(join(root, "bin", "hub"), "utf8").replace(patch.replacement, patch.downloadLine)).toBe(
+      readFileSync(join(HUB_PACKAGE, "bin", "hub"), "utf8"),
+    );
 
     const stateDir = join(base, "shell-install-state");
     const env = shellEnv(stateDir, { MSTAR_E2E_ARCHIVE: archivePath, TMPDIR: base });
@@ -927,8 +931,8 @@ describe("owned Node runtime", () => {
     expect(execFileSync(installed.runtime.executable, ["--version"], { env: { PATH: "/usr/bin:/bin" }, encoding: "utf8" }).trim()).toBe(
       `v${PIN}`,
     );
-    // One download from the committed URL, and neither decoy was ever executed.
-    expect(curlRequests()).toEqual([ARCHIVE_URL]);
+    // One download through the fixture seam, and neither decoy was ever executed.
+    expect(downloads()).toHaveLength(1);
     expect(decoyRuns()).toEqual([]);
     expect(stagingResidue(join(stateDir, "runtime", "releases"))).toEqual([]);
     // The launcher's private staging directory is gone too.
@@ -938,18 +942,19 @@ describe("owned Node runtime", () => {
     const repeat = runShell(root, ["runtime", "install", "--json"], env, 300_000);
     expect(repeat.code).toBe(0);
     expect((JSON.parse(repeat.stdout) as InstallOutput).status).toBe("satisfied");
-    expect(curlRequests()).toEqual([ARCHIVE_URL]);
+    expect(downloads()).toHaveLength(1);
     expect(decoyRuns()).toEqual([]);
     expect(readdirSync(join(stateDir, "runtime", "releases"))).toEqual([releaseName]);
   });
 
   it("refuses a checksum mismatch before any candidate byte executes", () => {
+    const root = fixtureRoot("mismatch-root");
     const stateDir = join(base, "shell-mismatch-state");
     const candidateMarker = join(base, "mismatch-candidate-ran");
     const bogus = join(base, "mismatch-archive.tar.gz");
     writeFileSync(bogus, tarGzip(nodeFixtureEntries(interpreterScript(PIN, candidateMarker))));
 
-    const result = runShell(HUB_PACKAGE, ["runtime", "install", "--json"], shellEnv(stateDir, {
+    const result = runShell(root, ["runtime", "install", "--json"], shellEnv(stateDir, {
       MSTAR_E2E_ARCHIVE: bogus,
       TMPDIR: base,
     }));
@@ -975,7 +980,7 @@ describe("owned Node runtime", () => {
     const tampered = join(damaged, "bin", "node");
     rmSync(tampered);
     writeFileSync(tampered, `#!/bin/sh\necho "$0" >> ${JSON.stringify(tamperMarker)}\necho v${PIN}\n`, { mode: 0o755 });
-    const curlBefore = curlRequests().length;
+    const downloadBefore = downloads().length;
 
     const result = runShell(root, ["runtime", "install", "--json"], shellEnv(stateDir, {
       MSTAR_E2E_ARCHIVE: archivePath,
@@ -986,7 +991,7 @@ describe("owned Node runtime", () => {
     const installed = JSON.parse(result.stdout) as InstallOutput;
     // The candidate never ran; the verified archive repaired the selection into a new generation.
     expect(existsSync(tamperMarker)).toBe(false);
-    expect(curlRequests()).toHaveLength(curlBefore + 1);
+    expect(downloads()).toHaveLength(downloadBefore + 1);
     expect(realpathSync(installed.runtime.root)).not.toBe(damaged);
     expect(execFileSync(installed.runtime.executable, ["--version"], { env: { PATH: "/usr/bin:/bin" }, encoding: "utf8" }).trim()).toBe(
       `v${PIN}`,
@@ -1001,14 +1006,14 @@ describe("owned Node runtime", () => {
     const repairedLink = readlinkSync(nodeRuntimeRoot(stateDir));
     expect(repairedLink).not.toBe(selected);
     expect(repairedLink).toMatch(/^releases\/.*-g[0-9]+$/);
-    const curlAfterRepair = curlRequests().length;
+    const downloadAfterRepair = downloads().length;
     const repeat = runShell(root, ["runtime", "install", "--json"], shellEnv(stateDir, {
       MSTAR_E2E_ARCHIVE: archivePath,
       TMPDIR: base,
     }), 300_000);
     expect(repeat.code).toBe(0);
     expect((JSON.parse(repeat.stdout) as InstallOutput).status).toBe("satisfied");
-    expect(curlRequests()).toHaveLength(curlAfterRepair);
+    expect(downloads()).toHaveLength(downloadAfterRepair);
     expect(readlinkSync(nodeRuntimeRoot(stateDir))).toBe(repairedLink);
     expect(existsSync(tamperMarker)).toBe(false);
   });
@@ -1027,7 +1032,7 @@ describe("owned Node runtime", () => {
     const tampered = join(damaged, "bin", "node");
     rmSync(tampered);
     symlinkSync(outside, tampered);
-    const curlBefore = curlRequests().length;
+    const downloadBefore = downloads().length;
 
     const result = runShell(root, ["runtime", "install", "--json"], shellEnv(stateDir, {
       MSTAR_E2E_ARCHIVE: archivePath,
@@ -1037,7 +1042,7 @@ describe("owned Node runtime", () => {
     expect(result.code).toBe(0);
     const installed = JSON.parse(result.stdout) as InstallOutput;
     expect(existsSync(redirectMarker)).toBe(false);
-    expect(curlRequests()).toHaveLength(curlBefore + 1);
+    expect(downloads()).toHaveLength(downloadBefore + 1);
     expect(realpathSync(installed.runtime.root)).not.toBe(damaged);
     expect(readlinkSync(tampered)).toBe(outside);
     expect(installed.recovery).toContain(join(stateDir, "runtime", selected));
@@ -1053,7 +1058,7 @@ describe("owned Node runtime", () => {
     // A widened release parent is not the installer's boundary any more: the fast path must refuse
     // it even though the release itself still looks healthy.
     chmodSync(releases, 0o755);
-    const curlBefore = curlRequests().length;
+    const downloadBefore = downloads().length;
 
     const result = runShell(root, ["runtime", "install", "--json"], shellEnv(stateDir, {
       MSTAR_E2E_ARCHIVE: archivePath,
@@ -1065,20 +1070,21 @@ describe("owned Node runtime", () => {
     // The bootstrap ran because the mode check refused the selection, and the installer tightened
     // the directory again and reused the verified release.
     expect(installed.status).toBe("satisfied");
-    expect(curlRequests()).toHaveLength(curlBefore + 1);
+    expect(downloads()).toHaveLength(downloadBefore + 1);
     expect(statSync(releases).mode & 0o777).toBe(0o700);
     expect(readdirSync(releases)).toEqual(before);
     expect(decoyRuns()).toEqual([]);
   });
 
   it("refuses an archive changed after the download, without extracting it or running a candidate", () => {
+    const root = fixtureRoot("mutation-root");
     const stateDir = join(base, "mutation-state");
     const candidateMarker = join(base, "mutation-candidate-ran");
     // The replacement payload is a valid archive whose interpreter writes the marker if it runs.
     const payload = join(base, "mutation-payload.tar.gz");
     writeFileSync(payload, tarGzip(nodeFixtureEntries(interpreterScript(PIN, candidateMarker))));
 
-    const result = runShell(HUB_PACKAGE, ["runtime", "install", "--json"], shellEnv(stateDir, {
+    const result = runShell(root, ["runtime", "install", "--json"], shellEnv(stateDir, {
       MSTAR_E2E_ARCHIVE: archivePath,
       MSTAR_E2E_MUTATE: payload,
       MSTAR_E2E_FOREIGN: "1",
@@ -1097,7 +1103,12 @@ describe("owned Node runtime", () => {
     const residue = readdirSync(base).filter((name) => name.startsWith("mstar-hub-node."));
     expect(residue).toHaveLength(1);
     const work = join(base, residue[0] ?? "");
-    expect(readdirSync(work).sort()).toEqual(["foreign-entry", `node-v${PIN}-${TARGET}`]);
+    expect(readdirSync(work).sort()).toEqual([
+      "entries.txt",
+      "foreign-entry",
+      `node-v${PIN}-${TARGET}`,
+      "paths.txt",
+    ]);
     expect(readFileSync(join(work, `node-v${PIN}-${TARGET}`, "bin", "node"), "utf8")).toBe("fixture pre-created entry\n");
     expect(result.stderr).toContain(`hub: recovery: ${work}`);
     rmSync(work, { recursive: true, force: true });
@@ -1106,7 +1117,7 @@ describe("owned Node runtime", () => {
   it("settles only the entries it created and reports the rest as recovery", { timeout: 300_000 }, () => {
     const root = fixtureRoot("settle-root");
     const stateDir = join(base, "settle-state");
-    const curlBefore = curlRequests().length;
+    const downloadBefore = downloads().length;
 
     const result = runShell(root, ["runtime", "install", "--json"], shellEnv(stateDir, {
       MSTAR_E2E_ARCHIVE: archivePath,
@@ -1116,17 +1127,25 @@ describe("owned Node runtime", () => {
 
     expect(result.code).toBe(0);
     expect((JSON.parse(result.stdout) as InstallOutput).status).toBe("satisfied");
-    expect(curlRequests()).toHaveLength(curlBefore + 1);
+    expect(downloads()).toHaveLength(downloadBefore + 1);
     // Every entry the archive listed was removed non-recursively, this run's own archive is gone,
     // and the unlisted entry is preserved with a recovery report instead of being deleted.
     const residue = readdirSync(base).filter((name) => name.startsWith("mstar-hub-node."));
     expect(residue).toHaveLength(1);
     const work = join(base, residue[0] ?? "");
-    // The unlisted file and the pre-created archive-shaped entry are untouched: extraction happened
-    // in its own empty root, so nothing the downloader made was overwritten or removed.
-    expect(readdirSync(work).sort()).toEqual(["foreign-entry", `node-v${PIN}-${TARGET}`]);
+    // The unlisted file, the pre-created archive-shaped entry and the would-be bookkeeping names are
+    // untouched: extraction happened in its own empty root and the launcher's bookkeeping lives in
+    // its post-download spool, so nothing the downloader made was overwritten or removed.
+    expect(readdirSync(work).sort()).toEqual([
+      "entries.txt",
+      "foreign-entry",
+      `node-v${PIN}-${TARGET}`,
+      "paths.txt",
+    ]);
     expect(readFileSync(join(work, "foreign-entry"), "utf8")).toBe("fixture foreign entry\n");
     expect(readFileSync(join(work, `node-v${PIN}-${TARGET}`, "bin", "node"), "utf8")).toBe("fixture pre-created entry\n");
+    expect(readFileSync(join(work, "entries.txt"), "utf8")).toBe("fixture pre-created bookkeeping\n");
+    expect(readFileSync(join(work, "paths.txt"), "utf8")).toBe("fixture pre-created bookkeeping\n");
     expect(result.stderr).toContain(`hub: recovery: ${work}`);
     expect(decoyRuns()).toEqual([]);
     rmSync(work, { recursive: true, force: true });
@@ -1380,7 +1399,7 @@ describe("owned Node runtime", () => {
     const executable = await prepareHome(homeDir, stateDir, owned);
     const env = shellEnv(stateDir, { MSTAR_DSH_HOME: homeDir, MSTAR_HUB_PORT: "0", TMPDIR: assertTmp });
 
-    const curlBefore = curlRequests().length;
+    const downloadBefore = downloads().length;
     const npmBefore = loopback().npmRequests.length;
     const releases = readdirSync(join(stateDir, "runtime", "releases"));
 
@@ -1403,7 +1422,7 @@ describe("owned Node runtime", () => {
     }
     // A graceful stop, not a forced one: the Hub joined its own shutdown.
     expect(stop1).toEqual({ code: 0, signal: null, forced: false });
-    expect(curlRequests()).toHaveLength(curlBefore);
+    expect(downloads()).toHaveLength(downloadBefore);
     expect(readdirSync(assertTmp)).toEqual([]);
 
     // Repeat start: the credentials the product preserves are the sentinel, and nothing re-installs.
@@ -1422,7 +1441,7 @@ describe("owned Node runtime", () => {
     }
     expect(stop2).toEqual({ code: 0, signal: null, forced: false });
     // The same state and home stay selected: no download, no package request, no rebuilt release.
-    expect(curlRequests()).toHaveLength(curlBefore);
+    expect(downloads()).toHaveLength(downloadBefore);
     expect(loopback().npmRequests).toHaveLength(npmBefore);
     expect(readdirSync(join(stateDir, "runtime", "releases"))).toEqual(releases);
     // The guard still ran, in its own fresh validation home, through the same interpreter.

@@ -26,11 +26,16 @@ hub serve                       # install/verify, then run the full startup
   `<target>.node <sha256>` interpreter line per target), so the launcher and `NODE_RUNTIME_PIN`
   cannot pin different builds.
 - With no verified selection, the launcher downloads `https://nodejs.org/dist/v24.23.0/...` with
-  `curl` (10 s connect / 300 s total) into a work directory the downloader knows, then copies that
-  file once into a private spool directory created only after `curl` exits and seals the copy
-  read-only. The download is never what runs: the launcher opens the **sealed copy** once and works
-  from that single descriptor — hashes it, compares the digest, rewinds, lists the archive, rewinds
-  again and extracts with the system `tar`. Verification therefore comes **first**; nothing is
+  the **absolute** `/usr/bin/curl` (10 s connect / 300 s total) into a work directory the downloader
+  knows, then copies that file once into a private spool directory created only after the download
+  and seals the copy read-only. Nothing is resolved from `PATH`: the downloader, the digest tool,
+  `tar`, `perl`, `id` and `chflags` are absolute system binaries. On macOS the sealed copy also gets
+  the user-immutable flag (`chflags uchg`) and the run fails closed when it cannot be set; on Linux
+  the boundary is the trusted absolute downloader plus the executable digest below — the private
+  `0700` spool and the `0400` copy are hygiene, not same-user immutability. The download is never
+  what runs: the launcher opens the **sealed copy** once and works from that single descriptor —
+  hashes it, compares the digest, rewinds, lists the archive, rewinds again and extracts with the
+  system `tar`. Verification therefore comes **first**; nothing is
   listed, extracted or executed before the archive digest matches. The sealed copy is a snapshot,
   not an immutable boundary against a same-user process that finds it, so the launcher does not rely
   on it alone: after extraction it hashes the temporary `bin/node` and requires the committed
@@ -40,18 +45,20 @@ hub serve                       # install/verify, then run the full startup
   one shaped like an archive path — is never overwritten by extraction and is reported as
   `recovery:` instead. Only then does the launcher run the install through
   `src/runtime/bootstrap-install.ts`, which re-verifies and streams that same sealed copy, before
-  execing the published `<state>/runtime/node/bin/node` on `src/cli.ts`. `curl` is resolved from
-  `PATH`; `node`, `shasum`/`sha256sum`, `tar`, `perl` and `id` never are.
+  execing the published `<state>/runtime/node/bin/node` on `src/cli.ts`. Nothing here — not the
+  downloader, not an interpreter — is resolved from `PATH`.
 - The launcher never deletes recursively, and it settles by identity, not by name. Each of its
   three directories — the download work directory, the sealed spool and the extraction root — is
   settled only while it is still the directory that run created (inode and parent re-checked, and
-  the extraction root must still have been empty before tar); the download, the sealed copy and the
-  bookkeeping files are recorded with their inode when created. Immediately after extraction the
-  launcher records the inode of every extracted entry; at settlement an entry is removed
-  (`rm -f`/`rmdir`, files and links first, directories deepest first) only while its current inode
-  and path are still the recorded ones. A replaced, added or otherwise unproven entry stays where
-  it is and is reported as `recovery:` for the operator, and no state, release or recovery entry is
-  ever touched.
+  the extraction root must still have been empty before tar). The download, the sealed copy and
+  every bookkeeping file are created exclusively (noclobber) and recorded with their inode when
+  created; no bookkeeping name is ever truncated or unlinked without that identity, and the
+  bookkeeping lives in the post-download spool, never in the directory the downloader knows.
+  Immediately after extraction the launcher records the inode of every extracted entry; at
+  settlement an entry is removed (`rm -f`/`rmdir`, files and links first, directories deepest first)
+  only while its current inode and path are still the recorded ones. A replaced, added or otherwise
+  unproven entry stays where it is and is reported as `recovery:` for the operator, and no state,
+  release or recovery entry is ever touched.
 - Layout under `MSTAR_HUB_STATE_DIR`: `runtime/releases/<version>-<archive sha256>/` holds one
   complete extracted archive, `runtime/node` is the owned symlink switched in one rename, and the
   marker `.mstar-node-runtime.json` records the version, target, archive digest and interpreter
@@ -85,7 +92,8 @@ hub serve                       # install/verify, then run the full startup
   not create), so nothing is extracted and nothing is written under `MSTAR_HUB_STATE_DIR`. The
   **internal installer** (the CLI's own `runtime install`, or the bootstrap's install step) reaches
   the same refusal after it has created its anchored staging tree, so it retains that staged tree
-  and reports it as `recovery:` for the operator while removing only the archive file it created. Unsupported platform/arch, unsafe
+  and reports it as `recovery:` for the operator while removing only the archive file it created.
+  Unsupported platform/arch, an extracted interpreter that is not the committed executable, unsafe
   archive entries, an incomplete tree, a wrong `--version` and a failed publication are each a
   named `NODE_RUNTIME_*` refusal.
 - Nothing the installer did not create in this run is ever removed. Pre-existing releases, staging
@@ -96,8 +104,11 @@ hub serve                       # install/verify, then run the full startup
   `PATH`, and a guarded dsh child gets only `PATH=/usr/bin:/bin`, `HOME`, `DSH_HOME`, `TMPDIR` and
   `DSH_TELEMETRY_DISABLED=1`. Provider keys and Hub state paths are never inherited.
 
-`tests/e2e/owned-runtime.e2e.ts` proves the entry and the launch chain. A fixture `curl` first on
-`PATH` copies an archive built from an exact `24.23.0` distribution already on the host
+`tests/e2e/owned-runtime.e2e.ts` proves the entry and the launch chain, and
+`src/launcher.test.ts` asserts statically that the shipped script has no `PATH` lookup and no
+test archive/URL variable. A fixture package root — the shipped launcher with only its one
+`/usr/bin/curl` download command replaced by a local copy of an archive built from an exact
+`24.23.0` distribution already on the host
 (`MSTAR_E2E_NODE_DIST`, else `~/.nvm/versions/node/v24.23.0`,
 `/usr/local/n/versions/node/v24.23.0`, or the running interpreter's prefix): `bin/node --version`
 must print `v24.23.0` and npm must be bundled. The test runs `bin/hub --help`, the checksum

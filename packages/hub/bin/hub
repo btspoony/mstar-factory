@@ -1,8 +1,9 @@
 #!/bin/sh
 # The Hub entry. It runs the application-owned Node: a selected release only after the installer's
 # own ownership, containment, marker and content checks, otherwise the exact committed build
-# bootstrapped through that installer. Node is never resolved from PATH; `curl` is looked up there
-# (an operator's own copy), while the digest tool, `tar`, `perl` and `id` are absolute system tools.
+# bootstrapped through that installer. Nothing is resolved from PATH: the downloader, the digest
+# tool, `tar`, `perl`, `id` and `chflags` are absolute system tools, and Node is only ever the owned
+# or the freshly extracted build.
 set -eu
 
 # The package root, through any symlink in the invoked bin path.
@@ -213,8 +214,9 @@ entries_inode=
 identities_file=
 identities_inode=
 current_file=
-unchanged_file=
+current_inode=
 paths_file=
+paths_inode=
 extract=
 extract_inode=
 extract_parent=
@@ -280,8 +282,14 @@ settle_extraction() {
     printf '%s\n' "hub: recovery: $extract (its entries could not be re-read; preserved for review)" >&2
     return 0
   fi
+  current_inode=$(inode_of "$current_file") || current_inode=
+  if ! (set -C && : >"$paths_file") 2>/dev/null; then
+    printf '%s\n' "hub: recovery: $extract (its settlement list could not be created; preserved for review)" >&2
+    return 0
+  fi
+  paths_inode=$(inode_of "$paths_file") || paths_inode=
   if ! /usr/bin/sort "$identities_file" "$current_file" | /usr/bin/uniq -d |
-    /usr/bin/sed -n 's/^[0-9][0-9]* //p' | /usr/bin/sort -r >"$paths_file" 2>/dev/null; then
+    /usr/bin/sed -n 's/^[0-9][0-9]* //p' | /usr/bin/sort -r >>"$paths_file" 2>/dev/null; then
     printf '%s\n' "hub: recovery: $extract (its entry identities could not be compared; preserved for review)" >&2
     return 0
   fi
@@ -329,14 +337,14 @@ settle() {
   # 2. The spool: this run's own sealed copy and bookkeeping, each by identity.
   if [ -n "${spool:-}" ]; then
     if still_anchored "$spool" "$spool_inode" "$spool_parent"; then
+      if [ "$platform" = "darwin" ] && [ -e "$sealed" ]; then
+        /usr/bin/chflags nouchg "$sealed" 2>/dev/null || :
+      fi
       remove_owned_file "$sealed" "$sealed_inode"
       remove_owned_file "$entries_file" "$entries_inode"
       remove_owned_file "$identities_file" "$identities_inode"
-      for path in "$current_file" "$unchanged_file" "$paths_file"; do
-        if [ -e "$path" ] || [ -L "$path" ]; then
-          rm -f -- "$path" 2>/dev/null || :
-        fi
-      done
+      remove_owned_file "$current_file" "$current_inode"
+      remove_owned_file "$paths_file" "$paths_inode"
       if ! rmdir -- "$spool" 2>/dev/null; then
         printf '%s\n' "hub: recovery: $spool (entries this run did not create were preserved; remove them after review)" >&2
       fi
@@ -359,16 +367,20 @@ settle() {
 trap settle EXIT
 trap 'exit 1' HUP INT TERM
 
-curl_bin=$(command -v curl || true)
-if [ -z "$curl_bin" ]; then
-  printf '%s\n' "hub: NODE_RUNTIME_DOWNLOAD_FAILED: curl is required to download the Node v$pinned archive" >&2
+# The production downloader is the absolute system curl with finite timeouts, never a PATH-selected
+# process that could keep a writer behind.
+if [ ! -x /usr/bin/curl ]; then
+  printf '%s\n' "hub: NODE_RUNTIME_DOWNLOAD_FAILED: /usr/bin/curl is required to download the Node v$pinned archive" >&2
   exit 1
 fi
-url=https://nodejs.org/dist/v$pinned/node-v$pinned-$target.tar.gz
-if ! "$curl_bin" --fail --silent --show-error --location --connect-timeout 10 --max-time 300 --output "$download" "$url"; then
+release_url=https://nodejs.org/dist/v$pinned/node-v$pinned-$target.tar.gz
+download_archive() {
+  /usr/bin/curl --fail --silent --show-error --location --connect-timeout 10 --max-time 300 --output "$1" "$release_url"
+}
+if ! download_archive "$download"; then
   # Even a failed download may have left a partial file in this run's own work directory.
   download_inode=$(inode_of "$download") || download_inode=
-  printf '%s\n' "hub: NODE_RUNTIME_DOWNLOAD_FAILED: $url could not be downloaded" >&2
+  printf '%s\n' "hub: NODE_RUNTIME_DOWNLOAD_FAILED: $release_url could not be downloaded" >&2
   exit 1
 fi
 download_inode=$(inode_of "$download") || download_inode=
@@ -387,7 +399,6 @@ sealed=$spool/node-v$pinned-$target.tar.gz
 entries_file=$spool/entries.txt
 identities_file=$spool/identities.txt
 current_file=$spool/current.txt
-unchanged_file=$spool/unchanged.txt
 paths_file=$spool/paths.txt
 if ! (set -C && cat "$download" >"$sealed") 2>/dev/null; then
   printf '%s\n' "hub: NODE_RUNTIME_DOWNLOAD_FAILED: $download could not be spooled" >&2
@@ -396,6 +407,14 @@ fi
 if ! chmod 400 "$sealed" || ! owned_file "$sealed"; then
   printf '%s\n' "hub: NODE_RUNTIME_DOWNLOAD_FAILED: $sealed could not be sealed" >&2
   exit 1
+fi
+if [ "$platform" = "darwin" ]; then
+  # The user-immutable flag stops an accidental in-place write; it is a speed bump, not a
+  # same-user boundary, so it must be set or the run refuses.
+  if ! /usr/bin/chflags uchg "$sealed" 2>/dev/null; then
+    printf '%s\n' "hub: NODE_RUNTIME_FAILED: $sealed could not be made immutable" >&2
+    exit 1
+  fi
 fi
 sealed_inode=$(inode_of "$sealed") || sealed_inode=
 
@@ -435,7 +454,7 @@ if ! (set -C && : >"$entries_file") 2>/dev/null; then
 fi
 entries_inode=$(inode_of "$entries_file") || entries_inode=
 if ! /usr/bin/tar -tzf /dev/fd/3 >>"$entries_file" 2>/dev/null; then
-  printf '%s\n' "hub: NODE_RUNTIME_ARCHIVE_UNSAFE: $url is not a readable Node archive" >&2
+  printf '%s\n' "hub: NODE_RUNTIME_ARCHIVE_UNSAFE: $release_url is not a readable Node archive" >&2
   exit 1
 fi
 if ! still_anchored "$extract" "$extract_inode" "$extract_parent"; then
@@ -447,7 +466,7 @@ if ! /usr/bin/perl -e 'seek(STDIN, 0, 0) or exit 1' <&3; then
   exit 1
 fi
 if ! /usr/bin/tar -xzf /dev/fd/3 -C "$extract"; then
-  printf '%s\n' "hub: NODE_RUNTIME_ARCHIVE_UNSAFE: $url could not be extracted" >&2
+  printf '%s\n' "hub: NODE_RUNTIME_ARCHIVE_UNSAFE: $release_url could not be extracted" >&2
   exit 1
 fi
 
