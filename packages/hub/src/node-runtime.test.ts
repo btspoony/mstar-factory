@@ -15,11 +15,13 @@ import {
   writeFileSync,
   chmodSync,
 } from "node:fs";
-import { createServer } from "node:net";
+import { connect, createServer } from "node:net";
+import type { Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import {
+  canonicalRuntimeParent,
   installNodeRuntime,
   NODE_MARKER,
   NODE_RELEASES_DIR,
@@ -565,6 +567,27 @@ describe("installNodeRuntime", () => {
     expect(readdirSync(releasesDir(dir))).toHaveLength(1);
   });
 
+  it("derives one lease for case aliases of a not-yet-created state directory", async () => {
+    const root = tempDir();
+    const upper = join(root, "State");
+    const lower = join(root, "state");
+    // macOS compares names case-insensitively, so the whole key folds there; a case-sensitive host
+    // keeps exact case and only the derivation seam can be exercised.
+    expect(canonicalRuntimeParent(upper) === canonicalRuntimeParent(lower)).toBe(process.platform === "darwin");
+    expect(canonicalRuntimeParent(upper, true)).toBe(canonicalRuntimeParent(lower, true));
+    expect(canonicalRuntimeParent(upper, false)).not.toBe(canonicalRuntimeParent(lower, false));
+    if (process.platform !== "darwin") return;
+
+    const archive = tarGzip(nodeFixtureEntries(interpreterScript()));
+    // Two callers, neither of which has created the directory yet: one installs, the alias is BUSY.
+    const [first, second] = await Promise.all([install(upper, archive), install(lower, archive)]);
+    expect(first.ok).toBe(true);
+    refusal(second, "NODE_RUNTIME_BUSY");
+    // One state tree and one transaction: the alias never prepared a second state directory.
+    expect(readdirSync(root)).toEqual(["State"]);
+    expect(readdirSync(releasesDir(upper))).toHaveLength(1);
+  });
+
   it("releases the lease on success, on a refusal and on a thrown install path", async () => {
     const dir = tempDir();
     const archive = tarGzip(nodeFixtureEntries(interpreterScript()));
@@ -585,6 +608,72 @@ describe("installNodeRuntime", () => {
     if (!second.ok) return;
     expect(second.status).toBe("satisfied");
     expect(existsSync(join(dir, "runtime", ".node-install.lock"))).toBe(false);
+  });
+
+  it("finishes an install while a client holds the lease socket open", async () => {
+    const dir = tempDir();
+    const archive = tarGzip(nodeFixtureEntries(interpreterScript()));
+    let client: Socket | undefined;
+    let connected = false;
+    let markClosed: (() => void) | undefined;
+    const closed = new Promise<void>((resolve) => {
+      markClosed = resolve;
+    });
+    const installPromise = install(dir, archive, {
+      afterVerified: () => {
+        // A local process connects to the lease port and never sends or closes. Extraction and the
+        // probe below give the listener event-loop turns, so it accepts this connection before the
+        // install ends: the listener only reserves the port and must drop it on arrival.
+        const socket = connect({ port: nodeRuntimeLeasePort(dir), host: "127.0.0.1" });
+        client = socket;
+        socket.on("error", () => {});
+        socket.once("connect", () => {
+          connected = true;
+        });
+        socket.once("close", () => markClosed?.());
+      },
+    });
+
+    // Real time is the point: the defect is a kernel close waiting on a held socket, which fake
+    // timers cannot advance, so the bound is a genuine wall-clock hang detector.
+    let timer: NodeJS.Timeout | undefined;
+    const bound = new Promise<boolean>((resolve) => {
+      timer = setTimeout(() => resolve(false), 1000);
+    });
+    const bounded = await Promise.race([installPromise.then(() => true), bound]);
+    clearTimeout(timer);
+    if (!bounded) client?.destroy();
+    const result = await installPromise;
+    client?.destroy();
+    await closed;
+    expect(bounded).toBe(true);
+    expect(connected).toBe(true);
+    expect(result.ok).toBe(true);
+  });
+
+  it("releases the lease when settlement throws after the lease is bound", async () => {
+    const root = tempDir();
+    const dir = join(root, "nested", "state");
+    const archive = tarGzip(nodeFixtureEntries(interpreterScript()));
+    const rejection = await install(dir, archive, {
+      afterVerified: () => {
+        // A non-directory above the state directory makes every later anchor check throw ENOTDIR,
+        // so settlement throws instead of returning a refusal.
+        renameSync(join(root, "nested"), join(root, "nested-original"));
+        writeFileSync(join(root, "nested"), "keep\n");
+        throw new Error("verification hook denied");
+      },
+    }).then(
+      () => undefined,
+      (error: unknown) => error,
+    );
+
+    expect(rejection).toBeInstanceOf(Error);
+    // The rejected install freed the port: the restored directory installs instead of answering BUSY.
+    rmSync(join(root, "nested"), { force: true });
+    renameSync(join(root, "nested-original"), join(root, "nested"));
+    const later = await install(dir, archive);
+    expect(later.ok).toBe(true);
   });
 
   it("refuses success when the runtime parent moved after the switch", async () => {

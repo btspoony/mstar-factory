@@ -559,7 +559,7 @@ export function nodeRuntimeLeasePort(stateDir: string): number {
 }
 
 /** `<state>/runtime` as the OS spells it, resolving whichever leading directories already exist. */
-function canonicalRuntimeParent(stateDir: string): string {
+function resolvedRuntimeParent(stateDir: string): string {
   const absolute = resolve(stateDir);
   let probe = absolute;
   const missing = [NODE_RUNTIME_DIR];
@@ -576,12 +576,31 @@ function canonicalRuntimeParent(stateDir: string): string {
 }
 
 /**
+ * The lease key for one runtime parent. macOS volumes compare names case-insensitively and
+ * normalization-insensitively, so the whole key folds there: `/parent/State` and `/parent/state`
+ * derive one lease whether both directories are still missing or one has just been created, which is
+ * what stops a first install and its alias from writing one tree at once. A case-sensitive
+ * filesystem keeps exact case. The fold can only over-exclude two genuinely distinct directories,
+ * which fails closed as BUSY, and never lets an alias through. Exported as the derivation seam
+ * because only macOS can exhibit the two-caller case.
+ */
+export function canonicalRuntimeParent(
+  stateDir: string,
+  foldCase: boolean = process.platform === "darwin",
+): string {
+  const parent = resolvedRuntimeParent(stateDir);
+  return foldCase ? parent.normalize("NFD").toLowerCase() : parent;
+}
+
+/**
  * Binds the lease before the install touches anything. A held port is another installer — in this
  * process or another — and is never a stale entry to clear; a failed listen is a named refusal.
+ * The listener only reserves the port: accepted sockets are data nobody asked for, and `close` waits
+ * for open sockets, so every connection is destroyed on arrival rather than served or held open.
  */
 async function acquireLease(stateDir: string): Promise<Server | NodeRuntimeRefusal> {
   const port = nodeRuntimeLeasePort(stateDir);
-  const server = createServer();
+  const server = createServer((socket) => socket.destroy());
   const refused = await new Promise<NodeRuntimeRefusal | undefined>((settle) => {
     server.once("error", (error) => {
       settle(
@@ -1113,14 +1132,26 @@ export async function installNodeRuntime(options: NodeRuntimeOptions): Promise<N
   if (isAborted(options.signal)) return refuse("NODE_RUNTIME_CANCELLED", "the install was cancelled before it started");
 
   // The lease is bound before anything below creates, renames or removes an entry under the state
-  // directory; its release is the last thing every exit waits for.
+  // directory; the finally is the only release path, so even a throw from settlement, an anchor check
+  // or report construction leaves the port free for the next install.
   const lease = await acquireLease(options.stateDir);
   if ("ok" in lease) return lease;
+  try {
+    return await installUnderLease(options, target);
+  } finally {
+    await releaseLease(lease);
+  }
+}
+
+/** The install itself, run only while this process holds the lease for its state directory. */
+async function installUnderLease(
+  options: NodeRuntimeOptions,
+  target: NodeRuntimeTarget,
+): Promise<NodeRuntimeResult> {
   const preserved: string[] = [];
   /** Entries this run relies on; they are not operator cleanup and are not reported. */
   const inUse = new Set<string>();
-  const finish = async (result: NodeRuntimeResult): Promise<NodeRuntimeResult> => {
-    await releaseLease(lease);
+  const finish = (result: NodeRuntimeResult): NodeRuntimeResult => {
     const recovery = [...new Set([...(result.recovery ?? []), ...preserved.filter((path) => !inUse.has(path))])];
     return recovery.length === 0 ? result : { ...result, recovery };
   };
