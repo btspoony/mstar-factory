@@ -70,6 +70,13 @@ const URL_BASE = "https://nodejs.org/dist";
 const ARCHIVE_PATH = `/dist/v${PIN}/node-v${PIN}-${TARGET}.tar.gz`;
 
 /**
+ * The process environment as it was when the compiler was found. A driver finds its own assembler
+ * and linker through `PATH`, and later cases change `PATH` for their children, so the compile below
+ * runs with this snapshot rather than with whatever the current environment holds.
+ */
+const COMPILER_ENV: NodeJS.ProcessEnv = { ...process.env };
+
+/**
  * The absolute path of a C compiler for the Linux loader-boundary case, or `null` when this host has
  * none. The loader variables are a Linux (glibc) mechanism, so the probe runs there only. The path is
  * resolved once, here, because later cases change `PATH` for their own children and a bare name
@@ -1337,15 +1344,11 @@ describe("owned Node runtime", () => {
           "",
         ].join("\n"),
       );
-      execFileSync(C_COMPILER, [
-        "-shared",
-        "-fPIC",
-        "-O1",
-        "-o",
-        library,
-        source,
-        `-DMARKER=${JSON.stringify(marker)}`,
-      ]);
+      execFileSync(
+        C_COMPILER,
+        ["-shared", "-fPIC", "-O1", "-o", library, source, `-DMARKER=${JSON.stringify(marker)}`],
+        { stdio: "ignore", env: COMPILER_ENV },
+      );
 
       const result = await runShell(
         root,
