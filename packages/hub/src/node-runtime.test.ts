@@ -24,6 +24,7 @@ import {
   NODE_MARKER,
   NODE_RELEASES_DIR,
   NODE_RUNTIME_PIN,
+  NODE_STAGING_MARKER,
   NODE_RUNTIME_TARGETS,
   nodeArchiveUrl,
   nodeRuntimeExecutable,
@@ -449,9 +450,16 @@ describe("installNodeRuntime", () => {
     const dir = tempDir();
     const decoy = join(dir, "decoy-releases");
     mkdirSync(decoy);
+    let decoyStaging: string | undefined;
 
     const result = await install(dir, tarGzip(nodeFixtureEntries(interpreterScript())), {
-      afterVerified: () => {
+      afterVerified: (archivePath) => {
+        // User data at the exact names a pathname-based cleanup would reach through the new parent.
+        const stagingName = archivePath.slice(releasesDir(dir).length + 1, -".tar.gz".length);
+        decoyStaging = join(decoy, stagingName);
+        mkdirSync(decoyStaging, { mode: 0o700 });
+        writeFileSync(join(decoyStaging, "recovery.txt"), "keep\n");
+        writeFileSync(join(decoy, `${stagingName}.tar.gz`), "keep\n");
         renameSync(releasesDir(dir), join(dir, "releases-original"));
         symlinkSync(decoy, releasesDir(dir));
       },
@@ -459,7 +467,13 @@ describe("installNodeRuntime", () => {
 
     refusal(result, "NODE_RUNTIME_PATH_UNSAFE");
     expect(published(dir)).toBe(false);
-    expect(readdirSync(decoy)).toEqual([]);
+    if (decoyStaging === undefined) throw new Error("the replacement hook did not run");
+    const replacementStaging = decoyStaging;
+    expect(readFileSync(join(replacementStaging, "recovery.txt"), "utf8")).toBe("keep\n");
+    expect(readFileSync(`${replacementStaging}.tar.gz`, "utf8")).toBe("keep\n");
+    // The untrusted pathname is reported for recovery instead of being removed.
+    const stagingName = replacementStaging.split("/").at(-1)!;
+    if (!result.ok) expect(result.recovery?.some((path) => path.endsWith(stagingName))).toBe(true);
   });
 
   it("keeps the public executable resolvable while the release is replaced", async () => {
@@ -539,6 +553,124 @@ describe("installNodeRuntime", () => {
       fetchArchive: archiveSource(variantArchive("EXTRA")).fetchArchive,
     });
     expect(repaired.ok && repaired.status).toBe("installed");
+  });
+
+  it("repairs a corrupt selected release without removing the tree consumers read", async () => {
+    const dir = tempDir();
+    const archive = tarGzip(nodeFixtureEntries(interpreterScript()));
+    expect((await install(dir, archive)).ok).toBe(true);
+    const selectedName = `${NODE_RUNTIME_PIN.version}-${digestOf(archive)}`;
+    const selectedPath = join(releasesDir(dir), selectedName);
+    // An unreadable marker makes the selected release incomplete while its interpreter still runs.
+    writeFileSync(join(selectedPath, NODE_MARKER), "{}\n");
+
+    let done = false;
+    let missed = 0;
+    const poll = (async () => {
+      while (!done) {
+        try {
+          readFileSync(nodeRuntimeExecutable(dir));
+        } catch {
+          missed += 1;
+        }
+        await new Promise<void>(setImmediate);
+      }
+    })();
+
+    const crashed = await install(dir, archive, {
+      rename: async (from, to) => {
+        if (to === nodeRuntimeRoot(dir)) {
+          // The replacement is a distinct verified release; the selected tree is still in place.
+          expect(readlinkSync(nodeRuntimeRoot(dir))).toBe(join(NODE_RELEASES_DIR, selectedName));
+          for (let turn = 0; turn < 5; turn += 1) await new Promise<void>(setImmediate);
+          throw new Error("crash before the switch");
+        }
+        renameSync(from, to);
+      },
+    });
+    done = true;
+    await poll;
+
+    refusal(crashed, "NODE_RUNTIME_PUBLISH_FAILED");
+    expect(missed).toBe(0);
+    expect(readFileSync(nodeRuntimeExecutable(dir), "utf8")).toBe(interpreterScript());
+    expect(readFileSync(join(selectedPath, "bin", "node"), "utf8")).toBe(interpreterScript());
+    const generations = readdirSync(releasesDir(dir)).filter((name) => name !== selectedName);
+    expect(generations).toEqual([`${selectedName}-g1`]);
+    if (!crashed.ok) expect(crashed.recovery).toContain(join(releasesDir(dir), generations[0]!));
+
+    // The complete generation survives the crash and is selected without another download.
+    const fetch = archiveSource(archive);
+    const repaired = await installNodeRuntime({
+      stateDir: dir,
+      platform: "darwin",
+      arch: "arm64",
+      expectedSha256: digestOf(archive),
+      fetchArchive: fetch.fetchArchive,
+    });
+
+    expect(repaired.ok && repaired.status).toBe("installed");
+    expect(fetch.calls()).toBe(0);
+    expect(readlinkSync(nodeRuntimeRoot(dir))).toBe(join(NODE_RELEASES_DIR, generations[0]!));
+    expect(execFileSync(nodeRuntimeExecutable(dir), ["--version"], { encoding: "utf8" }).trim()).toBe(
+      `v${NODE_RUNTIME_PIN.version}`,
+    );
+  });
+
+  it("preserves unproven staging entries and an occupied release name", async () => {
+    const dir = tempDir();
+    const archive = tarGzip(nodeFixtureEntries(interpreterScript()));
+    const releases = releasesDir(dir);
+    mkdirSync(releases, { recursive: true, mode: 0o700 });
+    const userStaging = join(releases, ".node-staging-777777");
+    mkdirSync(userStaging, { mode: 0o700 });
+    writeFileSync(join(userStaging, "recovery.txt"), "keep\n");
+    const userArchive = `${userStaging}.tar.gz`;
+    writeFileSync(userArchive, "keep\n");
+    const occupied = join(releases, `${NODE_RUNTIME_PIN.version}-${digestOf(archive)}`);
+    mkdirSync(occupied, { mode: 0o700 });
+    writeFileSync(join(occupied, "recovery.txt"), "keep\n");
+
+    const result = await install(dir, archive);
+
+    expect(result.ok && result.status).toBe("installed");
+    if (!result.ok) return;
+    expect(readFileSync(join(userStaging, "recovery.txt"), "utf8")).toBe("keep\n");
+    expect(readFileSync(userArchive, "utf8")).toBe("keep\n");
+    expect(readFileSync(join(occupied, "recovery.txt"), "utf8")).toBe("keep\n");
+    expect(result.recovery).toHaveLength(3);
+    expect(result.recovery).toEqual(expect.arrayContaining([userStaging, userArchive, occupied]));
+    // Nothing was replaced in place: the verified publication took a distinct generation.
+    expect(readlinkSync(nodeRuntimeRoot(dir))).toBe(
+      join(NODE_RELEASES_DIR, `${NODE_RUNTIME_PIN.version}-${digestOf(archive)}-g1`),
+    );
+  });
+
+  it("reclaims only a staging tree its own transaction marker proves", async () => {
+    const dir = tempDir();
+    const archive = tarGzip(nodeFixtureEntries(interpreterScript()));
+    const releases = releasesDir(dir);
+    mkdirSync(releases, { recursive: true, mode: 0o700 });
+    const stale = join(releases, ".node-staging-999999-crashed");
+    mkdirSync(stale, { mode: 0o700 });
+    writeFileSync(
+      join(stale, NODE_STAGING_MARKER),
+      `${JSON.stringify({
+        version: NODE_RUNTIME_PIN.version,
+        target: "darwin-arm64",
+        archiveSha256: digestOf(archive),
+        transaction: "crashed",
+        pid: 999999,
+      })}\n`,
+    );
+    writeFileSync(join(stale, "partial.txt"), "partial\n");
+    writeFileSync(`${stale}.tar.gz`, "partial\n");
+
+    const result = await install(dir, archive);
+
+    expect(result.ok).toBe(true);
+    expect(existsSync(stale)).toBe(false);
+    expect(existsSync(`${stale}.tar.gz`)).toBe(false);
   });
 
   it("keeps the previous release and prunes only proven-owned older ones", async () => {

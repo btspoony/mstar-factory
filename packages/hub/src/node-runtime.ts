@@ -53,6 +53,8 @@ export const NODE_RELEASES_DIR = "releases";
 export const NODE_MARKER = ".mstar-node-runtime.json";
 export const NODE_LOCK = ".node-install.lock";
 export const NODE_STAGING_PREFIX = ".node-staging-";
+/** Written into a staging tree first, so a later install can prove a leftover is this Hub's. */
+export const NODE_STAGING_MARKER = ".mstar-node-staging.json";
 export const NODE_SWITCH_PREFIX = ".node-current-";
 /** Legacy recovery directories: preserved and reported, never removed by filename. */
 export const NODE_OLD_PREFIX = "node.old-";
@@ -72,6 +74,52 @@ export function nodeArchiveName(target: NodeRuntimeTarget): string {
 
 export function nodeArchiveUrl(target: NodeRuntimeTarget): string {
   return `${NODE_DIST_BASE}/${nodeArchiveName(target)}`;
+}
+
+/**
+ * The release name a publication claims on its own: the exact version and the archive digest it was
+ * built from. A name outside this shape is never selected, probed or removed.
+ */
+function publishedName(name: string): { readonly version: string; readonly archiveSha256: string } | undefined {
+  const match = /^(\d+\.\d+\.\d+)-([0-9a-f]{64})(?:-g\d+)?$/.exec(name);
+  if (match === null) return undefined;
+  const [, version, archiveSha256] = match;
+  return version === undefined || archiveSha256 === undefined ? undefined : { version, archiveSha256 };
+}
+
+/** The canonical release name of one exact build. */
+function releaseName(archiveSha256: string): string {
+  return `${NODE_RUNTIME_PIN.version}-${archiveSha256}`;
+}
+
+/** Releases of this exact build, canonical first, that may be probed and selected. */
+function reusableReleaseNames(releasesParent: string, archiveSha256: string): readonly string[] {
+  const canonical = releaseName(archiveSha256);
+  return readdirSync(releasesParent)
+    .filter((name) => {
+      const published = publishedName(name);
+      return published?.version === NODE_RUNTIME_PIN.version && published.archiveSha256 === archiveSha256;
+    })
+    .sort((left, right) => {
+      if (left === right) return 0;
+      if (left === canonical) return -1;
+      if (right === canonical) return 1;
+      return left.localeCompare(right, "en", { numeric: true });
+    });
+}
+
+/**
+ * The name this publication takes: the canonical one when it is free, otherwise the next free
+ * generation. An occupied name is never cleared, because only its content proves ownership, and a
+ * distinct verified tree is what keeps a consumer of the occupied one working.
+ */
+function publicationName(releasesParent: string, archiveSha256: string): string | undefined {
+  if (statsOf(join(releasesParent, releaseName(archiveSha256))) === undefined) return releaseName(archiveSha256);
+  for (let generation = 1; generation <= 99; generation += 1) {
+    const candidate = `${releaseName(archiveSha256)}-g${generation}`;
+    if (statsOf(join(releasesParent, candidate)) === undefined) return candidate;
+  }
+  return undefined;
 }
 
 /** The exact build for one OS/arch pair, or `undefined` when no official archive is committed. */
@@ -332,9 +380,99 @@ function legacyRecovery(runtimeParent: string): readonly string[] {
     .map((name) => join(runtimeParent, name));
 }
 
+interface StagingMarker {
+  readonly version: string;
+  readonly target: NodeRuntimeTarget;
+  readonly archiveSha256: string;
+  readonly transaction: string;
+  readonly pid: number;
+}
+
+/** The record a staging tree carries from its first byte; an absent or malformed one proves nothing. */
+function readStagingMarker(root: string): StagingMarker | undefined {
+  const path = join(root, NODE_STAGING_MARKER);
+  const stats = statsOf(path);
+  if (stats === undefined || stats.isSymbolicLink() || !stats.isFile()) return undefined;
+  try {
+    const parsed = JSON.parse(readFileSync(path, "utf8")) as Partial<StagingMarker>;
+    if (
+      typeof parsed.version !== "string" ||
+      typeof parsed.target !== "string" ||
+      typeof parsed.archiveSha256 !== "string" ||
+      typeof parsed.transaction !== "string" ||
+      typeof parsed.pid !== "number"
+    ) {
+      return undefined;
+    }
+    return parsed as StagingMarker;
+  } catch {
+    return undefined;
+  }
+}
+
+function writeStagingMarker(
+  staging: string,
+  target: NodeRuntimeTarget,
+  archiveSha256: string,
+  transaction: string,
+): void {
+  const marker: StagingMarker = {
+    version: NODE_RUNTIME_PIN.version,
+    target,
+    archiveSha256,
+    transaction,
+    pid: process.pid,
+  };
+  writeFileSync(join(staging, NODE_STAGING_MARKER), `${JSON.stringify(marker)}\n`, { flag: "wx", mode: 0o600 });
+}
+
 /**
- * Removes releases this installer proves owned: our marker for this version and target. The current
- * and previous releases are kept; anything unconfirmed is preserved and reported.
+ * A leftover staging entry is disposable only when its own marker names this exact build and the
+ * transaction that wrote it. A filename, an owner or a directory shape proves nothing, so every other
+ * entry — a user's recovery copy included — is preserved and reported.
+ */
+function reclaimStaging(
+  releasesParent: string,
+  target: NodeRuntimeTarget,
+  archiveSha256: string,
+  remove: (path: string) => void,
+): { readonly cleanup: readonly string[]; readonly recovery: readonly string[] } {
+  const uid = process.getuid?.();
+  const disposable: string[] = [];
+  const recovery: string[] = [];
+  for (const name of readdirSync(releasesParent)) {
+    if (!name.startsWith(NODE_STAGING_PREFIX)) continue;
+    const path = join(releasesParent, name);
+    const stats = statsOf(path);
+    if (stats === undefined) continue;
+    const marker =
+      stats.isDirectory() && !stats.isSymbolicLink() && (uid === undefined || stats.uid === uid)
+        ? readStagingMarker(path)
+        : undefined;
+    if (
+      marker === undefined ||
+      marker.version !== NODE_RUNTIME_PIN.version ||
+      marker.target !== target ||
+      marker.archiveSha256 !== archiveSha256 ||
+      marker.transaction.length === 0
+    ) {
+      recovery.push(path);
+      continue;
+    }
+    disposable.push(path);
+    const archive = `${path}.tar.gz`;
+    const archiveStats = statsOf(archive);
+    if (archiveStats === undefined) continue;
+    if (archiveStats.isFile() && !archiveStats.isSymbolicLink()) disposable.push(archive);
+    else recovery.push(archive);
+  }
+  return { cleanup: removeOwned(disposable, remove), recovery };
+}
+
+/**
+ * Removes releases this installer proves owned: the name states the version and archive digest, and
+ * the marker inside repeats both. The current and previous releases are kept; anything unconfirmed is
+ * preserved and reported.
  */
 function pruneReleases(
   releasesParent: string,
@@ -350,7 +488,15 @@ function pruneReleases(
     const stats = statsOf(path);
     if (stats === undefined) continue;
     const marker = stats.isDirectory() ? readMarker(path) : undefined;
-    if (marker !== undefined && marker.version === NODE_RUNTIME_PIN.version && marker.target === target) {
+    const published = publishedName(name);
+    if (
+      published !== undefined &&
+      published.version === NODE_RUNTIME_PIN.version &&
+      marker !== undefined &&
+      marker.version === published.version &&
+      marker.target === target &&
+      marker.archiveSha256 === published.archiveSha256
+    ) {
       disposable.push(path);
     } else {
       recovery.push(path);
@@ -1030,8 +1176,9 @@ async function publishedState(
  * Installs the one exact Node build as `<stateDir>/runtime/releases/<version>-<digest>` and selects it
  * by atomically renaming the owned `<stateDir>/runtime/node` symlink. An already valid selection is
  * reported satisfied without a download; a changed, corrupt or missing one is rebuilt from the same
- * verified archive. A crash before the switch leaves the previous release selected, and no candidate
- * byte is ever executed before its archive SHA-256 matches the committed value.
+ * verified archive into a distinct name, so the selected tree is never removed. A crash before the
+ * switch leaves the previous release selected, and no candidate byte is ever executed before its
+ * archive SHA-256 matches the committed value.
  */
 export async function installNodeRuntime(options: NodeRuntimeOptions): Promise<NodeRuntimeResult> {
   const platform = options.platform ?? process.platform;
@@ -1055,28 +1202,40 @@ export async function installNodeRuntime(options: NodeRuntimeOptions): Promise<N
   const runtimeParent = parents.runtime.path;
   const releasesParent = parents.releases.path;
   const currentPath = nodeRuntimeRoot(options.stateDir);
-  const releaseName = `${NODE_RUNTIME_PIN.version}-${expectedSha256}`;
-  const releaseRelative = join(NODE_RELEASES_DIR, releaseName);
-  const releasePath = join(releasesParent, releaseName);
-  const staging = join(releasesParent, `${NODE_STAGING_PREFIX}${process.pid}`);
+  // The transaction identity keeps this publication's staging names its own: an entry that cannot
+  // repeat it is never treated as this installer's residue.
+  const transaction = randomUUID();
+  const staging = join(releasesParent, `${NODE_STAGING_PREFIX}${process.pid}-${transaction}`);
   const archivePath = `${staging}.tar.gz`;
   const own = (): readonly string[] => [staging, archivePath];
   const runtimeIdentity = identityOf(currentPath, target, expectedSha256);
 
   const lock = acquireLock(runtimeParent, remove);
   if ("ok" in lock) return lock;
-  const finish = (result: NodeRuntimeResult): NodeRuntimeResult =>
-    withLeaseResidue(result, releaseLock(runtimeParent, lock.token, remove));
-  const cancel = (detail: string): NodeRuntimeResult => {
-    const cleanup = removeOwned(own(), remove);
-    return finish({ ...refuse("NODE_RUNTIME_CANCELLED", detail), ...(cleanup.length === 0 ? {} : { cleanup }) });
+  const preserved: string[] = [];
+  const finish = (result: NodeRuntimeResult): NodeRuntimeResult => {
+    const settled = withLeaseResidue(result, releaseLock(runtimeParent, lock.token, remove));
+    const recovery = [...new Set([...(settled.recovery ?? []), ...preserved])];
+    return recovery.length === 0 ? settled : { ...settled, recovery };
   };
   let stagingAnchor: Anchor | undefined;
   const verify = (): NodeRuntimeRefusal | undefined =>
     verifyParents(parents) ?? (stagingAnchor === undefined ? undefined : anchorMismatch(stagingAnchor, "staging directory"));
+  // Nothing below an anchor is removed once that anchor no longer names the directory it captured:
+  // the pathname now resolves into a tree this installer never created.
+  const cancel = (detail: string): NodeRuntimeResult => {
+    const cleanup = verify() === undefined ? removeOwned(own(), remove) : [];
+    return finish({ ...refuse("NODE_RUNTIME_CANCELLED", detail), ...(cleanup.length === 0 ? {} : { cleanup }) });
+  };
   const failed = (result: NodeRuntimeRefusal): NodeRuntimeResult => {
-    const cleanup = [...new Set([...(result.cleanup ?? []), ...removeOwned(own(), remove)])];
-    return finish({ ...result, ...(cleanup.length === 0 ? {} : { cleanup }) });
+    const trusted = verify() === undefined;
+    const cleanup = [...new Set([...(result.cleanup ?? []), ...(trusted ? removeOwned(own(), remove) : [])])];
+    const recovery = trusted ? result.recovery : [...new Set([...(result.recovery ?? []), ...own()])];
+    return finish({
+      ...result,
+      ...(cleanup.length === 0 ? {} : { cleanup }),
+      ...(recovery === undefined || recovery.length === 0 ? {} : { recovery }),
+    });
   };
 
   try {
@@ -1089,75 +1248,80 @@ export async function installNodeRuntime(options: NodeRuntimeOptions): Promise<N
       });
     }
 
-    // Staging residue from a crashed installer is this Hub's own; a foreign entry is kept and named.
-    const leftovers = readdirSync(releasesParent)
-      .filter((name) => name.startsWith(NODE_STAGING_PREFIX))
-      .map((name) => join(releasesParent, name));
-    if (leftovers.length > 0) {
-      const uid = process.getuid?.();
-      const ours: string[] = [];
-      const foreign: string[] = [];
-      for (const path of leftovers) {
-        const stats = statsOf(path);
-        if (stats === undefined) continue;
-        if (uid === undefined || stats.uid === uid) ours.push(path);
-        else foreign.push(path);
-      }
-      const kept = [...foreign, ...removeOwned(ours, remove)];
-      if (kept.length > 0) {
-        return finish({
-          ...refuse("NODE_RUNTIME_CLEANUP_FAILED", `staging residue could not be removed: ${kept.join(", ")}`),
-          cleanup: kept,
-        });
-      }
+    // A crashed transaction's staging tree is removed only when its own marker proves it; every other
+    // prefixed entry is user data until proven otherwise, so it is kept and reported.
+    const reclaimed = reclaimStaging(releasesParent, target, expectedSha256, remove);
+    if (reclaimed.cleanup.length > 0) {
+      return finish({
+        ...refuse("NODE_RUNTIME_CLEANUP_FAILED", `staging residue could not be removed: ${reclaimed.cleanup.join(", ")}`),
+        cleanup: reclaimed.cleanup,
+        ...(reclaimed.recovery.length === 0 ? {} : { recovery: reclaimed.recovery }),
+      });
     }
     if (isAborted(options.signal)) return cancel("the install was cancelled before validation");
 
-    const recovery = legacyRecovery(runtimeParent);
+    const legacy = legacyRecovery(runtimeParent);
+    preserved.push(...legacy, ...reclaimed.recovery);
     const previousName = current.kind === "link" ? releaseNameOf(current.target) : undefined;
 
-    // Idempotence is proved by the selected release's content, never by the link or marker alone.
-    if (current.kind === "link" && current.target === releaseRelative) {
-      const published = await publishedState(releasePath, target, expectedSha256, deadlineMs, options.signal);
+    // Idempotence and crash recovery both read a release's content, never the link or a marker alone,
+    // and each probe is followed by an anchor check before its result is reported or selected.
+    let reusable: string | undefined;
+    for (const name of reusableReleaseNames(releasesParent, expectedSha256)) {
+      const published = await publishedState(
+        join(releasesParent, name),
+        target,
+        expectedSha256,
+        deadlineMs,
+        options.signal,
+      );
       if (typeof published !== "string") return finish(published);
+      const drift = verify();
+      if (drift !== undefined) return finish(drift);
       if (published === "satisfied") {
-        return finish({
-          ok: true,
-          status: "satisfied",
-          runtime: runtimeIdentity,
-          ...(recovery.length === 0 ? {} : { recovery }),
-        });
+        reusable = name;
+        break;
       }
-      if (isAborted(options.signal)) return cancel("the install was cancelled after validation");
     }
 
-    // A complete release from a crash before the switch is selected without downloading again.
-    if (statsOf(releasePath) !== undefined) {
-      const published = await publishedState(releasePath, target, expectedSha256, deadlineMs, options.signal);
-      if (typeof published !== "string") return finish(published);
-      if (published === "satisfied") {
-        const switched = await switchCurrent(runtimeParent, currentPath, releaseRelative, rename);
-        if (switched !== undefined) return finish({ ...switched, ...(recovery.length === 0 ? {} : { recovery }) });
-        return finish({
-          ok: true,
-          status: "installed",
-          runtime: runtimeIdentity,
-          ...(recovery.length === 0 ? {} : { recovery }),
-        });
+    if (reusable !== undefined) {
+      const reusableRelative = join(NODE_RELEASES_DIR, reusable);
+      if (current.kind === "link" && current.target === reusableRelative) {
+        return finish({ ok: true, status: "satisfied", runtime: runtimeIdentity });
       }
+      if (isAborted(options.signal)) return cancel("the install was cancelled after validation");
+      const switched = await switchCurrent(runtimeParent, currentPath, reusableRelative, rename);
+      if (switched !== undefined) return finish(switched);
+      return finish({ ok: true, status: "installed", runtime: runtimeIdentity });
     }
 
     // A recovery tree with no usable release is the only surviving runtime: never pathname residue.
-    if (current.kind === "none" && recovery.length > 0) {
+    if (current.kind === "none" && legacy.length > 0) {
       return finish({
-        ...refuse("NODE_RUNTIME_PUBLISH_FAILED", `a previous runtime is awaiting recovery: ${recovery.join(", ")}`),
-        recovery,
+        ...refuse("NODE_RUNTIME_PUBLISH_FAILED", `a previous runtime is awaiting recovery: ${legacy.join(", ")}`),
+        recovery: legacy,
       });
     }
+
+    // An occupied release name — the selected one included — is preserved: only a distinct, verified
+    // tree is switched in, so a consumer never loses the directory it is reading.
+    const publication = publicationName(releasesParent, expectedSha256);
+    if (publication === undefined) {
+      return finish(
+        refuse("NODE_RUNTIME_PUBLISH_FAILED", `every release name for ${expectedSha256} is already occupied`),
+      );
+    }
+    const publicationPath = join(releasesParent, publication);
+    const publicationRelative = join(NODE_RELEASES_DIR, publication);
 
     const anchored = anchorDirectory(staging, "staging directory");
     if ("ok" in anchored) return failed(anchored);
     stagingAnchor = anchored;
+    try {
+      writeStagingMarker(staging, target, expectedSha256, transaction);
+    } catch (error) {
+      return failed(refuse("NODE_RUNTIME_FAILED", `writing the staging marker failed: ${causeOf(error)}`));
+    }
 
     const downloaded = await downloadArchive(
       options.fetchArchive ?? defaultFetch,
@@ -1208,17 +1372,13 @@ export async function installNodeRuntime(options: NodeRuntimeOptions): Promise<N
         return failed(refuse("NODE_RUNTIME_FAILED", `writing the install marker failed: ${causeOf(error)}`));
       }
 
-      // The version-and-digest name is this publication transaction's own identity, so a stale or
-      // corrupt entry at it is this installer's to replace. Other releases are judged after the switch.
-      if (statsOf(releasePath) !== undefined) {
-        const kept = removeOwned([releasePath], remove);
-        if (kept.length > 0) {
-          return failed(refuse("NODE_RUNTIME_CLEANUP_FAILED", `the previous release could not be replaced: ${kept.join(", ")}`));
-        }
+      // The publication takes a name that was free when it was chosen; an occupied target is another
+      // writer's tree and this call refuses instead of replacing it.
+      if (statsOf(publicationPath) !== undefined) {
+        return failed(refuse("NODE_RUNTIME_PUBLISH_FAILED", `${publicationPath} was taken by another writer`));
       }
-
       try {
-        await rename(staging, releasePath);
+        await rename(staging, publicationPath);
       } catch (error) {
         return failed(refuse("NODE_RUNTIME_PUBLISH_FAILED", `publishing the verified release failed: ${causeOf(error)}`));
       }
@@ -1226,21 +1386,26 @@ export async function installNodeRuntime(options: NodeRuntimeOptions): Promise<N
 
       // Revalidate once more after the last await: the rename target must still be the anchored parent.
       const beforeSwitch = verify();
-      if (beforeSwitch !== undefined) return failed({ ...beforeSwitch, recovery: [...recovery, releasePath] });
+      if (beforeSwitch !== undefined) return failed({ ...beforeSwitch, recovery: [publicationPath] });
 
-      const switched = await switchCurrent(runtimeParent, currentPath, releaseRelative, rename);
-      if (switched !== undefined) return failed({ ...switched, recovery: [...recovery, releasePath] });
+      const switched = await switchCurrent(runtimeParent, currentPath, publicationRelative, rename);
+      if (switched !== undefined) return failed({ ...switched, recovery: [publicationPath] });
 
-      const keep = new Set([releaseName, ...(previousName === undefined ? [] : [previousName])]);
-      const pruned = pruneReleases(releasesParent, target, keep, remove);
-      const cleanup = [...new Set([...removeOwned([archivePath], remove), ...pruned.cleanup])];
-      const preserved = [...new Set([...recovery, ...pruned.recovery])];
+      // Everything below walks the releases parent by pathname, so it happens only while that anchor
+      // still names the directory this install prepared.
+      const afterSwitch = verify();
+      const kept = new Set([publication, ...(previousName === undefined ? [] : [previousName])]);
+      const pruned =
+        afterSwitch === undefined ? pruneReleases(releasesParent, target, kept, remove) : { cleanup: [], recovery: [] };
+      const residue = afterSwitch === undefined ? removeOwned([archivePath], remove) : [];
+      const cleanup = [...new Set([...residue, ...pruned.cleanup])];
+      const recovery = [...new Set([...(afterSwitch === undefined ? [] : [archivePath]), ...pruned.recovery])];
       return finish({
         ok: true,
         status: "installed",
         runtime: runtimeIdentity,
         ...(cleanup.length === 0 ? {} : { cleanup }),
-        ...(preserved.length === 0 ? {} : { recovery: preserved }),
+        ...(recovery.length === 0 ? {} : { recovery }),
       });
     } finally {
       try {
