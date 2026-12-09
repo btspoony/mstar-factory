@@ -126,10 +126,13 @@ hub serve                       # install/verify, then run the full startup
   else `~/.nvm/versions/node/v24.23.0`, `/usr/local/n/versions/node/v24.23.0`, or the running
   interpreter's prefix; `bin/node --version` must print `v24.23.0` and npm must be bundled). The
   `/usr/bin/curl` download step is unmodified and the loopback answers it, so the successful install
-  and the checksum-mismatch cases exercise the real download path end to end; the same copy covers
-  an extracted interpreter that is not the committed executable, a sealed copy changed after its
-  hash, a replaced extracted entry, the settlement of download-directory entries the run never
-  created, and a guarded `serve`. `PATH` holds runnable decoy `node`/`dsh` executables first and the
+  and the checksum-mismatch cases exercise the real download path end to end. The same copy covers
+  repair: a damaged selection (tampered or symlinked interpreter) is refused and rebuilt from the
+  local archive into a new verified generation, the damaged release is preserved and reported as
+  `recovery:`, and a repeat run reuses the generation without another download. It also covers an
+  extracted interpreter that is not the committed executable, a sealed copy changed after its hash,
+  a replaced extracted entry, the settlement of download-directory entries the run never created,
+  and a guarded `serve`. `PATH` holds runnable decoy `node`/`dsh` executables first and the
   test asserts they never ran; the only network is the loopback. The SDK turn is a **separate**
   real-subprocess proof through `openSdkSession` — the test admits it directly, not through a
   Hub-owned episode. The CI `e2e` job runs on that exact build and exports `MSTAR_E2E_NODE_DIST`.

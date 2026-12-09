@@ -1126,6 +1126,87 @@ describe("owned Node runtime", () => {
     expect(decoyRuns()).toEqual([]);
   });
 
+  it("repairs a tampered selected interpreter into a new verified generation", { timeout: 300_000 }, async () => {
+    const root = fixtureRoot("repair-tamper-root");
+    const stateDir = join(base, "repair-tamper-state");
+    const tamperMarker = join(base, "repair-tamper-executed");
+    await installOwnedNode(stateDir);
+    const selected = readlinkSync(nodeRuntimeRoot(stateDir));
+    const damaged = realpathSync(join(stateDir, "runtime", selected));
+    // A runnable stand-in that even reports the pin: an unverified fast path would run it.
+    const tampered = join(damaged, "bin", "node");
+    rmSync(tampered);
+    writeFileSync(tampered, `#!/bin/sh\necho "$0" >> ${JSON.stringify(tamperMarker)}\necho v${PIN}\n`, { mode: 0o755 });
+    const downloadBefore = downloads().length;
+
+    const result = await runShell(root, ["runtime", "install", "--json"], shellEnv(stateDir, { TMPDIR: base }), 300_000);
+
+    expect(result.code).toBe(0);
+    const installed = JSON.parse(result.stdout) as InstallOutput;
+    // The candidate never ran; the loopback archive repaired the selection into a new generation.
+    expect(existsSync(tamperMarker)).toBe(false);
+    expect(downloads()).toHaveLength(downloadBefore + 1);
+    expect(realpathSync(installed.runtime.root)).not.toBe(damaged);
+    expect(
+      execFileSync(installed.runtime.executable, ["--version"], { env: { PATH: "/usr/bin:/bin" }, encoding: "utf8" }).trim(),
+    ).toBe(`v${PIN}`);
+    // The damaged release is preserved and reported, never removed by the repair.
+    expect(existsSync(tampered)).toBe(true);
+    expect(installed.recovery).toContain(join(stateDir, "runtime", selected));
+    expect(decoyRuns()).toEqual([]);
+
+    // The repaired generation is a legitimate selection: a repeat runs it directly, with no
+    // second download.
+    const repairedLink = readlinkSync(nodeRuntimeRoot(stateDir));
+    expect(repairedLink).not.toBe(selected);
+    expect(repairedLink).toMatch(/^releases\/.*-g[0-9]+$/);
+    const downloadAfterRepair = downloads().length;
+    const repeat = await runShell(root, ["runtime", "install", "--json"], shellEnv(stateDir, { TMPDIR: base }), 300_000);
+    expect(repeat.code).toBe(0);
+    expect((JSON.parse(repeat.stdout) as InstallOutput).status).toBe("satisfied");
+    expect(downloads()).toHaveLength(downloadAfterRepair);
+    expect(readlinkSync(nodeRuntimeRoot(stateDir))).toBe(repairedLink);
+    expect(existsSync(tamperMarker)).toBe(false);
+  });
+
+  it("repairs a symlinked selected interpreter into a new verified generation", { timeout: 300_000 }, async () => {
+    const root = fixtureRoot("repair-symlink-root");
+    const stateDir = join(base, "repair-symlink-state");
+    const redirectMarker = join(base, "repair-symlink-executed");
+    await installOwnedNode(stateDir);
+    const selected = readlinkSync(nodeRuntimeRoot(stateDir));
+    const damaged = realpathSync(join(stateDir, "runtime", selected));
+    // The interpreter is a link to a runnable stand-in outside the release: a link would survive a
+    // version probe as a different binary than the one the marker records.
+    const outside = join(base, "repair-outside-node");
+    writeFileSync(outside, `#!/bin/sh\necho "$0" >> ${JSON.stringify(redirectMarker)}\necho v${PIN}\n`, { mode: 0o755 });
+    const tampered = join(damaged, "bin", "node");
+    rmSync(tampered);
+    symlinkSync(outside, tampered);
+    const downloadBefore = downloads().length;
+
+    const result = await runShell(root, ["runtime", "install", "--json"], shellEnv(stateDir, { TMPDIR: base }), 300_000);
+
+    expect(result.code).toBe(0);
+    const installed = JSON.parse(result.stdout) as InstallOutput;
+    expect(existsSync(redirectMarker)).toBe(false);
+    expect(downloads()).toHaveLength(downloadBefore + 1);
+    expect(realpathSync(installed.runtime.root)).not.toBe(damaged);
+    expect(readlinkSync(tampered)).toBe(outside);
+    expect(installed.recovery).toContain(join(stateDir, "runtime", selected));
+    expect(decoyRuns()).toEqual([]);
+
+    // The repaired generation is reused on the next run without another download.
+    const repairedLink = readlinkSync(nodeRuntimeRoot(stateDir));
+    const downloadAfterRepair = downloads().length;
+    const repeat = await runShell(root, ["runtime", "install", "--json"], shellEnv(stateDir, { TMPDIR: base }), 300_000);
+    expect(repeat.code).toBe(0);
+    expect((JSON.parse(repeat.stdout) as InstallOutput).status).toBe("satisfied");
+    expect(downloads()).toHaveLength(downloadAfterRepair);
+    expect(readlinkSync(nodeRuntimeRoot(stateDir))).toBe(repairedLink);
+    expect(existsSync(redirectMarker)).toBe(false);
+  });
+
   it("settles only the entries it created and reports the rest as recovery", { timeout: 300_000 }, async () => {
     const root = fixtureRoot("settle-root");
     const stateDir = join(base, "settle-state");
