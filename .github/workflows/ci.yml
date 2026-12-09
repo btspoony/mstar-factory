@@ -100,32 +100,22 @@ jobs:
 
   e2e:
     runs-on: ubuntu-latest
-    # The bound is the sum of the real per-test declarations: each test's own `timeout`, or the
-    # config's 30 s `testTimeout` when it declares none. Files run serially inside a shard (one Node
-    # install lease per user). One file dominates the total, so the job is split in two; each cap is
-    # its shard's ceiling plus ~8 min for checkout, dependency install, the pinned dsh install and
-    # teardown:
-    #   runtime — owned-runtime 30 tests (28 explicit, 5 160 s) → 5 220 s ≈ 87 min → 95
-    #   suite   — startup 44 (default) 1 320 s, cli-auth 23 (default) 690 s,
-    #             carrier-pinned 8 (6 explicit, 780 s) 840 s, fixtures 7 (default) 210 s,
-    #             carrier-plugin 5 (4 explicit, 240 s) 270 s, land-lease 4 (default) 120 s,
-    #             shutdown 3 (default) 90 s, git-env 1 (default) 30 s, http 1 (default) 30 s,
-    #             recovery 1 (default) 30 s — 97 tests → 3 630 s ≈ 61 min → 70
-    # 127 tests, 8 850 s ≈ 148 min in one job. A cap below its shard's sum turns a slow-but-passing
-    # run into a job timeout with no failing-test diagnostic; a real run stays far below it. The
-    # suite shard excludes the one runtime file, so a new e2e file runs without touching this list.
+    # This is an operational budget, not a sum of test or hook ceilings. The serialized suite runs in
+    # about 4 minutes on CI; 45 minutes is roughly ten times that, so a slow-but-passing run has room
+    # while a hung one still fails well before GitHub's own limit. The job is split into two shards so
+    # one file cannot own the whole budget; files stay serial inside a shard (one Node install lease
+    # per user), and the suite shard excludes the runtime file, so a new e2e file runs without a list
+    # update.
     strategy:
       fail-fast: false
       matrix:
         include:
           - shard: runtime
             args: tests/e2e/owned-runtime.e2e.ts
-            cap: 95
           - shard: suite
             args: --exclude tests/e2e/owned-runtime.e2e.ts
-            cap: 70
     name: e2e (${{ matrix.shard }})
-    timeout-minutes: ${{ matrix.cap }}
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
       - uses: pnpm/action-setup@v4
