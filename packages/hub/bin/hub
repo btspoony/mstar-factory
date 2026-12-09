@@ -12,8 +12,10 @@ PATH=/usr/bin:/bin
 export PATH
 
 # The shell is already running, so it cannot sanitize its own loader; every verification tool and
-# every Node child it starts is started without these interpreter/loader injection controls.
-for injected in NODE_OPTIONS NODE_PATH PERL5OPT PERL5LIB LD_PRELOAD LD_LIBRARY_PATH \
+# every Node child it starts is started without these interpreter/loader injection controls. The
+# loader variables go first because the dynamic loader acts on the tool process itself — the
+# `/usr/bin/env` in `tool` included — before `env -i` can empty anything it is given.
+for injected in LD_AUDIT LD_PRELOAD LD_LIBRARY_PATH NODE_OPTIONS NODE_PATH PERL5OPT PERL5LIB \
   DYLD_INSERT_LIBRARIES DYLD_LIBRARY_PATH BASH_ENV ENV CDPATH; do
   unset "$injected"
 done

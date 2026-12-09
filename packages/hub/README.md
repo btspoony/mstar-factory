@@ -35,8 +35,9 @@ hub serve                       # install/verify, then run the full startup
   owned Node child starts the same way: `run_cli` empties the environment and passes only `PATH`,
   `HOME`, `TMPDIR`, `MSTAR_HUB_STATE_DIR` and — when the caller set them — `MSTAR_DSH_HOME`,
   `MSTAR_HUB_PORT` and `MSTAR_LOCK_DIR`, then execs `src/cli.ts` with the caller's argv. The
-  interpreter/loader controls (`NODE_OPTIONS`, `NODE_PATH`, `PERL5OPT`, `PERL5LIB`, `LD_PRELOAD`,
-  `LD_LIBRARY_PATH`, `DYLD_INSERT_LIBRARIES`, `DYLD_LIBRARY_PATH`, `BASH_ENV`, `ENV`) and the
+  interpreter/loader controls (`LD_AUDIT`, `LD_PRELOAD`, `LD_LIBRARY_PATH`, `NODE_OPTIONS`,
+  `NODE_PATH`, `PERL5OPT`, `PERL5LIB`, `DYLD_INSERT_LIBRARIES`, `DYLD_LIBRARY_PATH`, `BASH_ENV`,
+  `ENV`) and the
   shell's own `CDPATH` are also unset outright, so neither a started child nor a `cd` this launcher
   runs can be redirected by the caller; the guarantee is about the children the launcher starts, not
   about sanitizing the loader of the shell that already runs. It downloads

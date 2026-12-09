@@ -67,6 +67,23 @@ const URL_BASE = "https://nodejs.org/dist";
 /** The archive's path on the loopback server, with the shipped URL's own version and target. */
 const ARCHIVE_PATH = `/dist/v${PIN}/node-v${PIN}-${TARGET}.tar.gz`;
 
+/**
+ * A C compiler for the Linux loader-boundary case, or `null` when this host has none. The loader
+ * variables are a Linux (glibc) mechanism, so the probe runs there only.
+ */
+const C_COMPILER = (() => {
+  if (process.platform !== "linux") return null;
+  for (const candidate of ["cc", "gcc", "clang"]) {
+    try {
+      execFileSync(candidate, ["--version"], { stdio: "ignore" });
+      return candidate;
+    } catch {
+      // Try the next candidate; a host without any of them skips the case.
+    }
+  }
+  return null;
+})();
+
 interface LoopbackRecord {
   readonly path: string;
   readonly body: Record<string, unknown>;
@@ -1178,6 +1195,81 @@ describe("owned Node runtime", () => {
     // The action never ran: the archive was listed and extracted without the caller's tar options.
     expect(existsSync(marker)).toBe(false);
   });
+
+  // The dynamic loader acts on the tool process itself — `/usr/bin/env` included — from the
+  // environment it inherits, before `env -i` can empty anything. The launcher must unset the loader
+  // variables before any child. The launcher's own interpreter is started by the test and cannot be
+  // sanitized by the script it then runs (the same residual the loader controls already carry), so
+  // the audit library records the name of every process it is loaded into and the assertion is that
+  // no tool and no Node child is among them.
+  it.runIf(C_COMPILER !== null)(
+    "does not load a caller audit library into any tool or Node child",
+    { timeout: 300_000 },
+    async () => {
+      const root = fixtureRoot("audit-root");
+      const stateDir = join(base, "audit-state");
+      const marker = join(base, "audit-ran");
+      const source = join(base, "audit.c");
+      const library = join(base, "libaudit.so");
+      writeFileSync(
+        source,
+        [
+          "#include <stdio.h>",
+          "#include <string.h>",
+          "",
+          "static void probe(void) __attribute__((constructor));",
+          "static void probe(void) {",
+          "  char comm[64] = {0};",
+          '  FILE *self = fopen("/proc/self/comm", "r");',
+          "  if (self != NULL) {",
+          "    if (fgets(comm, sizeof comm, self) == NULL) comm[0] = '\\0';",
+          "    fclose(self);",
+          "  }",
+          '  comm[strcspn(comm, "\\n")] = \'\\0\';',
+          '  FILE *file = fopen(MARKER, "a");',
+          "  if (file != NULL) {",
+          '    fprintf(file, "%s\\n", comm);',
+          "    fclose(file);",
+          "  }",
+          "}",
+          "",
+          "unsigned int la_version(unsigned int version) { return version; }",
+          "",
+        ].join("\n"),
+      );
+      execFileSync(C_COMPILER ?? "cc", [
+        "-shared",
+        "-fPIC",
+        "-O1",
+        "-o",
+        library,
+        source,
+        `-DMARKER=${JSON.stringify(marker)}`,
+      ]);
+
+      const result = await runShell(
+        root,
+        ["runtime", "install", "--json"],
+        shellEnv(stateDir, { TMPDIR: base, LD_AUDIT: library }),
+        300_000,
+      );
+
+      expect(result.stderr).toBe("");
+      expect(result.code).toBe(0);
+      expect((JSON.parse(result.stdout) as InstallOutput).status).toBe("satisfied");
+      // The library did load — into the launcher's own interpreter, which is the only exception —
+      // and into nothing else: no `env`, no extraction or settlement tool, no owned Node.
+      const audited = existsSync(marker)
+        ? readFileSync(marker, "utf8")
+            .split("\n")
+            .filter((name) => name !== "")
+        : [];
+      expect(audited.length).toBeGreaterThan(0);
+      // Only the launcher's own interpreter may be audited: no `env`, no extraction or settlement
+      // tool, no owned Node, and no bootstrap installer.
+      expect(audited.filter((name) => !/^(?:sh|dash|bash|ash|busybox)$/.test(name))).toEqual([]);
+    },
+  );
 
   it("refuses a checksum mismatch before any candidate byte executes", async () => {
     const root = fixtureRoot("mismatch-root");

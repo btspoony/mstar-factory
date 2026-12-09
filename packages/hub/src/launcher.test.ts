@@ -135,6 +135,7 @@ describe("shipped launcher", () => {
     expect(block).not.toBeNull();
     const listed = block?.[1] ?? "";
     for (const control of [
+      "LD_AUDIT",
       "NODE_OPTIONS",
       "NODE_PATH",
       "PERL5OPT",
