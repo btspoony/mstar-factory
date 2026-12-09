@@ -10,7 +10,8 @@ export interface TarFixtureEntry {
   readonly name: string;
   readonly type?: "0" | "5" | "2" | "1" | "x";
   readonly mode?: number;
-  readonly data?: string;
+  /** A string, or the bytes of a real distribution file an e2e archive is built from. */
+  readonly data?: string | Buffer;
   readonly link?: string;
 }
 
@@ -64,7 +65,7 @@ function tarHeader(entry: TarFixtureEntry, size: number): Buffer {
 }
 
 /** One gzip-compressed ustar archive in the shape a Node release archive has. */
-export function tarGzip(entries: readonly TarFixtureEntry[]): Buffer {
+export function tarGzip(entries: readonly TarFixtureEntry[], level?: number): Buffer {
   const blocks: Buffer[] = [];
   for (const entry of entries) {
     const data = Buffer.from(entry.data ?? "");
@@ -76,7 +77,7 @@ export function tarGzip(entries: readonly TarFixtureEntry[]): Buffer {
     }
   }
   blocks.push(Buffer.alloc(1024));
-  return gzipSync(Buffer.concat(blocks));
+  return gzipSync(Buffer.concat(blocks), level === undefined ? {} : { level });
 }
 
 /** A shell script standing in for the interpreter: it reports the pinned version and may leave a mark. */

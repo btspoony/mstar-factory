@@ -3,6 +3,41 @@
 The local Hub process. This package also carries the pinned dsh composition guard and its operator
 command.
 
+## Owned Node runtime
+
+The Hub runs on one exact Node build it installs itself: `24.23.0` (`NODE_RUNTIME_PIN` in
+`src/node-runtime.ts`), one official archive per committed `platform-arch` with its SHA-256. No
+ambient or `PATH`-resolved `node` is ever a candidate; `serveMain` installs or verifies this build
+before any dsh work, and every npm CLI, install probe, guard, headless runner, SDK resident and
+console materializer receives its absolute path.
+
+```sh
+hub runtime install [--json]
+```
+
+- Layout under `MSTAR_HUB_STATE_DIR`: `runtime/releases/<version>-<archive sha256>/` holds one
+  complete extracted archive, `runtime/node` is the owned symlink switched in one rename, and the
+  marker `.mstar-node-runtime.json` records the version, target, archive digest and interpreter
+  digest.
+- Verification is by content, not by name: the marker must match the pin, the interpreter must be
+  the regular file whose digest the marker recorded, and `--version` must print exactly `v24.23.0`.
+  A verified selection reports `satisfied` without downloading again; a changed, corrupt or
+  unselected release is rebuilt from the same archive under a free name, and an already published
+  tree is never removed or reused as someone else's.
+- The install lease is one fixed loopback port per user (`NODE_RUNTIME_LEASE_PORT`): a concurrent
+  install refuses with `NODE_RUNTIME_BUSY` instead of racing, and e2e files therefore run serially.
+- A checksum mismatch (`NODE_RUNTIME_CHECKSUM_MISMATCH`) happens before extraction: no candidate
+  byte executes, the staged tree is retained as recovery evidence, and the archive is removed.
+  Unsupported platform/arch, unsafe archive entries, an incomplete tree, a wrong `--version` and a
+  failed publication are each a named `NODE_RUNTIME_*` refusal.
+- Child environments stay restricted: the npm child gets the owned `bin` plus system defaults on
+  `PATH`, and a guarded dsh child gets only `PATH=/usr/bin:/bin`, `HOME`, `DSH_HOME`, `TMPDIR` and
+  `DSH_TELEMETRY_DISABLED=1`. Provider keys and Hub state paths are never inherited.
+
+`tests/e2e/owned-runtime.e2e.ts` proves the contract end to end with a clean state and home, decoy
+`node`/`dsh` executables on `PATH`, a fake pinned dsh served by a loopback registry, and one SDK
+turn whose observed interpreter is the owned binary.
+
 ## `hub dsh assert`
 
 Proves that one explicit dsh executable matches the factory's pinned composition

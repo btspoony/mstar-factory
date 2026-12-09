@@ -14,7 +14,8 @@ export default defineConfig({
     // Above fixtures/process.ts `STOP_GRACE_MS` (8 s) once per stopped Hub: hubs are reaped
     // sequentially, so two draining ones must still fit.
     teardownTimeout: 20_000,
-    // Files share no port and no state dir, so they stay parallel.
-    fileParallelism: true,
+    // Files share no port and no state dir, but the Node runtime install lease is one fixed
+    // loopback port for the whole user: two files installing at once would refuse each other.
+    fileParallelism: false,
   },
 });
