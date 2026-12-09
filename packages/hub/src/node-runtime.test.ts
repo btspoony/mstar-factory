@@ -509,6 +509,61 @@ describe("installNodeRuntime", () => {
     expect(result.recovery).toContain(userData);
   });
 
+  it("preserves a temporary switch entry replaced while the rename fails", async () => {
+    const dir = tempDir();
+    let replacement: string | undefined;
+    const result = await install(dir, tarGzip(nodeFixtureEntries(interpreterScript())), {
+      rename: async (from, to) => {
+        if (to !== nodeRuntimeRoot(dir)) {
+          renameSync(from, to);
+          return;
+        }
+        // The parent stays anchored; only the temporary entry changes owner while the rename pends.
+        rmSync(from, { force: true });
+        writeFileSync(from, "keep\n");
+        replacement = from;
+        throw new Error("switch denied");
+      },
+    });
+
+    refusal(result, "NODE_RUNTIME_PUBLISH_FAILED");
+    if (result.ok) return;
+    if (replacement === undefined) throw new Error("the replacement hook did not run");
+    expect(readFileSync(replacement, "utf8")).toBe("keep\n");
+    // Unproven data at the temporary name is reported, never unlinked.
+    expect(result.recovery).toContain(replacement);
+    expect(published(dir)).toBe(false);
+  });
+
+  it("reports a copied lease instead of reading or removing it after the runtime parent moved", async () => {
+    const dir = tempDir();
+    const runtimeParent = join(dir, "runtime");
+    let copied: string | undefined;
+    let token: string | undefined;
+    const result = await install(dir, tarGzip(nodeFixtureEntries(interpreterScript())), {
+      rename: async (from, to) => {
+        if (to !== nodeRuntimeRoot(dir)) {
+          renameSync(from, to);
+          return;
+        }
+        token = readFileSync(join(runtimeParent, NODE_LOCK), "utf8");
+        renameSync(runtimeParent, join(dir, "runtime-original"));
+        mkdirSync(runtimeParent, { mode: 0o700 });
+        copied = join(runtimeParent, NODE_LOCK);
+        writeFileSync(copied, token);
+        throw new Error("switch denied after the parent moved");
+      },
+    });
+
+    refusal(result, "NODE_RUNTIME_PATH_UNSAFE");
+    if (result.ok) return;
+    if (copied === undefined || token === undefined) throw new Error("the replacement hook did not run");
+    // A matching copied token never authorizes a removal through the replacement parent.
+    expect(readFileSync(copied, "utf8")).toBe(token);
+    expect(readFileSync(join(dir, "runtime-original", NODE_LOCK), "utf8")).toBe(token);
+    expect(result.cleanup).toContain(copied);
+  });
+
   it("refuses success when the runtime parent moved after the switch", async () => {
     const dir = tempDir();
     const releases = join(dir, "runtime", NODE_RELEASES_DIR);

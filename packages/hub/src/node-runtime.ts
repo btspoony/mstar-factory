@@ -408,9 +408,8 @@ function writeStagingMarker(
 /**
  * Replaces the public link in one rename. The previous release stays complete and reachable, so a
  * consumer never observes a missing executable and a crash leaves the prior release selected.
- * Every removal here happens only while the anchored runtime parent still names the directory this
- * install prepared: once it moved, the pathname resolves into a tree this call never created, so the
- * temporary pathname is reported instead of unlinked.
+ * A failed rename never unlinks the temporary pathname: another writer may have replaced that entry
+ * while the rename was pending, so the pathname is reported for an operator to inspect.
  */
 async function switchCurrent(
   parents: Parents,
@@ -437,12 +436,12 @@ async function switchCurrent(
   } catch (error) {
     const after = verifyParents(parents);
     if (after !== undefined) return { ...after, recovery: [temporary] };
-    try {
-      rmSync(temporary, { force: true });
-    } catch {
-      // The temporary link is this call's own residue; the switch refusal is the primary outcome.
-    }
-    return refuse("NODE_RUNTIME_PUBLISH_FAILED", `switching ${currentPath} failed: ${causeOf(error)}`);
+    // The pathname is no longer proven to hold this call's link; whatever is there is preserved.
+    const residue = statsOf(temporary) === undefined ? [] : [temporary];
+    return {
+      ...refuse("NODE_RUNTIME_PUBLISH_FAILED", `switching ${currentPath} failed: ${causeOf(error)}`),
+      ...(residue.length === 0 ? {} : { recovery: residue }),
+    };
   }
   return undefined;
 }
@@ -540,13 +539,12 @@ async function probeNode(
 
 interface Lock {
   readonly token: string;
+  readonly dev: number;
+  readonly ino: number;
 }
 
 /** The runtime parent holds one exclusive install lease; `EEXIST` means another installer owns it. */
-function acquireLock(
-  runtimeParent: string,
-  remove: (path: string) => void,
-): Lock | NodeRuntimeRefusal {
+function acquireLock(runtimeParent: string): Lock | NodeRuntimeRefusal {
   const path = join(runtimeParent, NODE_LOCK);
   const token = randomUUID();
   let fd: number;
@@ -562,30 +560,51 @@ function acquireLock(
     return refuse("NODE_RUNTIME_FAILED", `creating ${path} failed: ${causeOf(error)}`);
   }
   try {
+    const created = fstatSync(fd);
     writeFileSync(fd, token);
+    return { token, dev: created.dev, ino: created.ino };
   } catch (error) {
+    // The pathname may already name another entry; the lease is reported, never removed.
+    return {
+      ...refuse("NODE_RUNTIME_FAILED", `initializing ${path} failed: ${causeOf(error)}`),
+      recovery: [path],
+    };
+  } finally {
     closeSync(fd);
-    try {
-      remove(path);
-    } catch {
-      // The lease remains as the caller's residue; the primary refusal is the write failure.
-    }
-    return refuse("NODE_RUNTIME_FAILED", `initializing ${path} failed: ${causeOf(error)}`);
   }
-  closeSync(fd);
-  return { token };
 }
 
-/** Removes only the lease this call proves it owns; a foreign lock is left untouched. */
-function releaseLock(runtimeParent: string, token: string, remove: (path: string) => void): string | undefined {
-  const path = join(runtimeParent, NODE_LOCK);
-  let current: string;
+/**
+ * Removes only the lease this call created, and only while the runtime parent still names the
+ * directory this install prepared. A moved parent makes every pathname below it untrusted, so the
+ * lease path is reported without being read or removed; a changed type, device, inode or token is
+ * likewise reported as residue rather than deleted.
+ */
+function releaseLock(runtime: Anchor, lock: Lock, remove: (path: string) => void): string | undefined {
+  const path = join(runtime.path, NODE_LOCK);
+  if (anchorMismatch(runtime, "runtime parent") !== undefined) return path;
+  let entry: Stats;
   try {
-    current = readFileSync(path, "utf8");
+    entry = lstatSync(path);
   } catch (error) {
     return codeOf(error) === "ENOENT" ? undefined : path;
   }
-  if (current !== token) return undefined;
+  if (entry.isSymbolicLink()) return path;
+  let fd: number;
+  try {
+    fd = openSync(path, "r");
+  } catch (error) {
+    return codeOf(error) === "ENOENT" ? undefined : path;
+  }
+  try {
+    const opened = fstatSync(fd);
+    if (!opened.isFile() || opened.dev !== lock.dev || opened.ino !== lock.ino) return path;
+    if (readFileSync(fd, "utf8") !== lock.token) return path;
+  } catch {
+    return path;
+  } finally {
+    closeSync(fd);
+  }
   try {
     remove(path);
     return undefined;
@@ -1125,13 +1144,13 @@ export async function installNodeRuntime(options: NodeRuntimeOptions): Promise<N
   const temporary = join(runtimeParent, `${NODE_SWITCH_PREFIX}${process.pid}-${transaction}`);
   const runtimeIdentity = identityOf(currentPath, target, expectedSha256);
 
-  const lock = acquireLock(runtimeParent, remove);
+  const lock = acquireLock(runtimeParent);
   if ("ok" in lock) return lock;
   const preserved: string[] = [];
   /** Entries this run relies on; they are not operator cleanup and are not reported. */
   const inUse = new Set<string>();
   const finish = (result: NodeRuntimeResult): NodeRuntimeResult => {
-    const settled = withLeaseResidue(result, releaseLock(runtimeParent, lock.token, remove));
+    const settled = withLeaseResidue(result, releaseLock(parents.runtime, lock, remove));
     const recovery = [...new Set([...(settled.recovery ?? []), ...preserved.filter((path) => !inUse.has(path))])];
     return recovery.length === 0 ? settled : { ...settled, recovery };
   };
