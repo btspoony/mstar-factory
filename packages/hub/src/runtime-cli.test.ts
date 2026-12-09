@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { cli } from "./cli.ts";
-import { NODE_RELEASES_DIR, NODE_RUNTIME_PIN } from "./node-runtime.ts";
+import { installNodeRuntime, NODE_RELEASES_DIR, NODE_RUNTIME_PIN } from "./node-runtime.ts";
 import { archiveSource, digestOf, interpreterScript, nodeFixtureEntries, tarGzip } from "./node-runtime-fixtures.ts";
 import { runtimeInstallCommand, type RuntimeInstallSeams } from "./runtime/install-cli.ts";
 
@@ -30,11 +30,21 @@ async function run(
 }
 
 function fixture(): { archive: Buffer; seams: Omit<RuntimeInstallSeams, "env">; calls: () => number } {
-  const archive = tarGzip(nodeFixtureEntries(interpreterScript()));
+  const script = interpreterScript();
+  const archive = tarGzip(nodeFixtureEntries(script));
   const source = archiveSource(archive);
   return {
     archive,
-    seams: { fetchArchive: source.fetchArchive, expectedSha256: digestOf(archive), platform: "darwin", arch: "arm64" },
+    seams: {
+      // The fixture interpreter is a shell script, so its synthetic digest stands in for the committed
+      // `<target>.node` value the installer now enforces; the real production default is unchanged.
+      install: (options) =>
+        installNodeRuntime({ ...options, expectedExecutableSha256: digestOf(Buffer.from(script)) }),
+      fetchArchive: source.fetchArchive,
+      expectedSha256: digestOf(archive),
+      platform: "darwin",
+      arch: "arm64",
+    },
     calls: source.calls,
   };
 }

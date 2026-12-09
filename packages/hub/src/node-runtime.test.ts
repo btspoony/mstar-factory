@@ -62,6 +62,12 @@ afterEach(() => {
   for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
 });
 
+/**
+ * The fixture interpreter's synthetic digest: it stands in for the committed `<target>.node` value,
+ * which the installer enforces for every staged and reused `bin/node`.
+ */
+const FIXTURE_EXECUTABLE = digestOf(Buffer.from(interpreterScript()));
+
 /** A fixture install: explicit target so the test is host-independent. */
 function install(
   dir: string,
@@ -73,6 +79,7 @@ function install(
     platform: "darwin",
     arch: "arm64",
     expectedSha256: digestOf(archive),
+    expectedExecutableSha256: FIXTURE_EXECUTABLE,
     fetchArchive: archiveSource(archive).fetchArchive,
     ...extra,
   });
@@ -232,12 +239,14 @@ describe("installNodeRuntime", () => {
       platform: "darwin",
       arch: "arm64",
       expectedSha256: digestOf(archive),
+      expectedExecutableSha256: FIXTURE_EXECUTABLE,
       fetchArchive: fetch.fetchArchive,
     };
 
     const first = await installNodeRuntime(options);
     const second = await installNodeRuntime(options);
 
+    // The fixture interpreter digest is the explicit override; the same selection is still satisfied.
     expect(first.ok && first.status).toBe("installed");
     expect(second.ok && second.status).toBe("satisfied");
     expect(fetch.calls()).toBe(1);
@@ -255,6 +264,7 @@ describe("installNodeRuntime", () => {
       platform: "darwin",
       arch: "arm64",
       expectedSha256: digestOf(archive),
+      expectedExecutableSha256: FIXTURE_EXECUTABLE,
       fetchArchive: fetch.fetchArchive,
     };
     expect((await installNodeRuntime(options)).ok).toBe(true);
@@ -290,6 +300,7 @@ describe("installNodeRuntime", () => {
       platform: "darwin",
       arch: "arm64",
       expectedSha256: digestOf(archive),
+      expectedExecutableSha256: FIXTURE_EXECUTABLE,
       fetchArchive: fetch.fetchArchive,
     });
 
@@ -304,14 +315,55 @@ describe("installNodeRuntime", () => {
     expect(result.recovery).toEqual(expect.arrayContaining([selected, decoy]));
   });
 
+  it("rebuilds a selection whose recorded interpreter is not the committed one", async () => {
+    const dir = tempDir();
+    const archive = tarGzip(nodeFixtureEntries(interpreterScript()));
+    expect((await install(dir, archive)).ok).toBe(true);
+    const selected = releasePath(dir, archive);
+    const executed = join(dir, "selection-executed");
+    const forged = interpreterScript(NODE_RUNTIME_PIN.version, executed);
+    writeFileSync(join(selected, "bin", "node"), forged);
+    chmodSync(join(selected, "bin", "node"), 0o755);
+    // The marker and the file agree with each other, but not with the committed interpreter.
+    writeFileSync(
+      join(selected, NODE_MARKER),
+      `${JSON.stringify({
+        version: NODE_RUNTIME_PIN.version,
+        target: "darwin-arm64",
+        archiveSha256: digestOf(archive),
+        executableSha256: digestOf(Buffer.from(forged)),
+      })}\n`,
+    );
+
+    const fetch = archiveSource(archive);
+    const result = await installNodeRuntime({
+      stateDir: dir,
+      platform: "darwin",
+      arch: "arm64",
+      expectedSha256: digestOf(archive),
+      expectedExecutableSha256: FIXTURE_EXECUTABLE,
+      fetchArchive: fetch.fetchArchive,
+    });
+
+    // Never satisfied: the recorded digest is not the committed one, so the archive rebuilds the
+    // selection and the forged interpreter is never probed.
+    expect(result.ok && result.status).toBe("installed");
+    expect(fetch.calls()).toBe(1);
+    expect(existsSync(executed)).toBe(false);
+    const name = `${NODE_RUNTIME_PIN.version}-${digestOf(archive)}`;
+    expect(readlinkSync(nodeRuntimeRoot(dir))).toBe(join(NODE_RELEASES_DIR, `${name}-g1`));
+    if (!result.ok) return;
+    expect(result.recovery).toContain(selected);
+  });
+
   it("rebuilds without probing the selected release when reuse is disabled", async () => {
     const dir = tempDir();
     const archive = tarGzip(nodeFixtureEntries(interpreterScript()));
     expect((await install(dir, archive)).ok).toBe(true);
     const selected = releasePath(dir, archive);
     const executed = join(dir, "selection-executed");
-    // A self-consistent selection whose interpreter prints the pin and marks its own execution:
-    // without the option, the reuse path would accept and run it.
+    // A self-consistent selection whose interpreter prints the pin and marks its own execution: the
+    // forced path must not read or probe it, and the committed digest still governs the staged build.
     const script = interpreterScript(NODE_RUNTIME_PIN.version, executed);
     writeFileSync(join(selected, "bin", "node"), script);
     chmodSync(join(selected, "bin", "node"), 0o755);
@@ -331,6 +383,7 @@ describe("installNodeRuntime", () => {
       platform: "darwin",
       arch: "arm64",
       expectedSha256: digestOf(archive),
+      expectedExecutableSha256: FIXTURE_EXECUTABLE,
       fetchArchive: fetch.fetchArchive,
       reuse: false,
     });
@@ -367,6 +420,39 @@ describe("installNodeRuntime", () => {
     const [staged] = readdirSync(releasesDir(dir));
     expect(staged?.startsWith(NODE_STAGING_PREFIX)).toBe(true);
     expect(result.recovery).toEqual([join(releasesDir(dir), staged!)]);
+  });
+
+  it("refuses a staged interpreter that is not the committed executable", async () => {
+    const dir = tempDir();
+    const executed = join(dir, "staged-executed");
+    const script = interpreterScript(NODE_RUNTIME_PIN.version, executed);
+    const archive = tarGzip(nodeFixtureEntries(script));
+    const fetch = archiveSource(archive);
+
+    // The archive digest is accepted; only the interpreter commitment differs from the committed one.
+    const result = await installNodeRuntime({
+      stateDir: dir,
+      platform: "darwin",
+      arch: "arm64",
+      expectedSha256: digestOf(archive),
+      expectedExecutableSha256: FIXTURE_EXECUTABLE,
+      fetchArchive: fetch.fetchArchive,
+    });
+
+    refusal(result, "NODE_RUNTIME_EXECUTABLE_MISMATCH");
+    if (!result.ok) {
+      expect(result.message).toContain(FIXTURE_EXECUTABLE);
+      expect(result.message).toContain(digestOf(Buffer.from(script)));
+    }
+    // The candidate never ran, nothing was published, and the staged tree is preserved and named.
+    expect(existsSync(executed)).toBe(false);
+    expect(published(dir)).toBe(false);
+    const [staged] = readdirSync(releasesDir(dir));
+    expect(staged?.startsWith(NODE_STAGING_PREFIX)).toBe(true);
+    expect(result.recovery).toEqual([join(releasesDir(dir), staged!)]);
+    // The refusal released the fixed-port lease.
+    const later = await install(tempDir(), tarGzip(nodeFixtureEntries(interpreterScript())));
+    expect(later.ok).toBe(true);
   });
 
   it("refuses an archive whose root is not the exact build", async () => {
@@ -514,6 +600,7 @@ describe("installNodeRuntime", () => {
       platform: "darwin",
       arch: "arm64",
       expectedSha256: digestOf(archive),
+      expectedExecutableSha256: FIXTURE_EXECUTABLE,
       fetchArchive: fetch.fetchArchive,
     });
 
@@ -553,6 +640,7 @@ describe("installNodeRuntime", () => {
         platform: "darwin",
         arch: "arm64",
         expectedSha256: digestOf(archive),
+        expectedExecutableSha256: FIXTURE_EXECUTABLE,
         fetchArchive: fetch.fetchArchive,
       });
 
@@ -570,7 +658,12 @@ describe("installNodeRuntime", () => {
     const dir = tempDir();
     const archive = tarGzip(nodeFixtureEntries(interpreterScript("v9.9.9")));
 
-    refusal(await install(dir, archive), "NODE_RUNTIME_VERSION_MISMATCH");
+    refusal(
+      await install(dir, archive, {
+        expectedExecutableSha256: digestOf(Buffer.from(interpreterScript("v9.9.9"))),
+      }),
+      "NODE_RUNTIME_VERSION_MISMATCH",
+    );
     expect(published(dir)).toBe(false);
   });
 
@@ -583,6 +676,7 @@ describe("installNodeRuntime", () => {
       platform: "darwin",
       arch: "arm64",
       expectedSha256: digestOf(archive),
+      expectedExecutableSha256: FIXTURE_EXECUTABLE,
       fetchArchive: fetch.fetchArchive,
     };
     const first = await installNodeRuntime(options);
@@ -694,6 +788,7 @@ describe("installNodeRuntime", () => {
       platform: "darwin",
       arch: "arm64",
       expectedSha256: digestOf(archive),
+      expectedExecutableSha256: FIXTURE_EXECUTABLE,
       fetchArchive: archiveSource(archive).fetchArchive,
     });
 
@@ -716,6 +811,7 @@ describe("installNodeRuntime", () => {
       platform: "darwin",
       arch: "arm64",
       expectedSha256: digestOf(archive),
+      expectedExecutableSha256: FIXTURE_EXECUTABLE,
       fetchArchive: fetch.fetchArchive,
     });
 
@@ -1081,6 +1177,7 @@ describe("installNodeRuntime", () => {
       platform: "darwin",
       arch: "arm64",
       expectedSha256: digestOf(archive),
+      expectedExecutableSha256: FIXTURE_EXECUTABLE,
       fetchArchive,
       signal: controller.signal,
     });
@@ -1176,6 +1273,7 @@ describe("installNodeRuntime", () => {
       platform: "darwin",
       arch: "arm64",
       expectedSha256: digestOf(first),
+      expectedExecutableSha256: FIXTURE_EXECUTABLE,
       fetchArchive: fetch.fetchArchive,
     };
     expect((await installNodeRuntime(options)).ok).toBe(true);
@@ -1184,6 +1282,7 @@ describe("installNodeRuntime", () => {
     const crashed = await installNodeRuntime({
       ...options,
       expectedSha256: digestOf(variantArchive("EXTRA")),
+      expectedExecutableSha256: FIXTURE_EXECUTABLE,
       fetchArchive: archiveSource(variantArchive("EXTRA")).fetchArchive,
       rename: async (from, to) => {
         if (to === nodeRuntimeRoot(dir)) throw new Error("crash before the switch");
@@ -1205,6 +1304,7 @@ describe("installNodeRuntime", () => {
     const repaired = await installNodeRuntime({
       ...options,
       expectedSha256: digestOf(variantArchive("EXTRA")),
+      expectedExecutableSha256: FIXTURE_EXECUTABLE,
       fetchArchive: retryFetch.fetchArchive,
     });
     expect(repaired.ok && repaired.status).toBe("installed");
@@ -1269,6 +1369,7 @@ describe("installNodeRuntime", () => {
       platform: "darwin",
       arch: "arm64",
       expectedSha256: digestOf(archive),
+      expectedExecutableSha256: FIXTURE_EXECUTABLE,
       fetchArchive: fetch.fetchArchive,
     });
 
@@ -1411,6 +1512,7 @@ describe("installNodeRuntime", () => {
       platform: "darwin",
       arch: "arm64",
       expectedSha256: digestOf(archive),
+      expectedExecutableSha256: FIXTURE_EXECUTABLE,
       fetchArchive: fetch.fetchArchive,
     });
 
@@ -1485,6 +1587,7 @@ describe("installNodeRuntime", () => {
       platform: "darwin",
       arch: "arm64",
       expectedSha256: digestOf(archive),
+      expectedExecutableSha256: FIXTURE_EXECUTABLE,
       fetchArchive,
       signal: controller.signal,
     });
@@ -1507,6 +1610,7 @@ describe("installNodeRuntime", () => {
       platform: "darwin",
       arch: "arm64",
       expectedSha256: digestOf(archive),
+      expectedExecutableSha256: FIXTURE_EXECUTABLE,
       // Real time is the point: the deadline is `AbortSignal.timeout`, which fake timers do not
       // control, so the bound is genuine wall-clock behavior measured in tens of milliseconds.
       downloadDeadlineMs: 25,
@@ -1547,6 +1651,7 @@ describe("installNodeRuntime", () => {
         platform: "darwin",
         arch: "arm64",
         expectedSha256: digestOf(archive),
+        expectedExecutableSha256: FIXTURE_EXECUTABLE,
         downloadDeadlineMs: 1_000,
         signal,
         fetchArchive: async () => source(),
@@ -1583,6 +1688,7 @@ describe("installNodeRuntime", () => {
       platform: "darwin",
       arch: "arm64",
       expectedSha256: digestOf(Buffer.from("archive")),
+      expectedExecutableSha256: FIXTURE_EXECUTABLE,
       fetchArchive: async () => {
         throw new Error("getaddrinfo ENOTFOUND nodejs.org");
       },
@@ -1604,6 +1710,7 @@ describe("installNodeRuntime", () => {
       platform: "darwin",
       arch: "arm64",
       expectedSha256: digestOf(Buffer.from("archive")),
+      expectedExecutableSha256: FIXTURE_EXECUTABLE,
       signal: controller.signal,
       fetchArchive: async () => {
         controller.abort();

@@ -93,9 +93,12 @@ hub serve                       # install/verify, then run the full startup
   complete extracted archive, `runtime/node` is the owned symlink switched in one rename, and the
   marker `.mstar-node-runtime.json` records the version, target, archive digest and interpreter
   digest.
-- Verification is by content, not by name: the marker must match the pin, the interpreter must be
-  the regular file whose digest the marker recorded, and `--version` must print exactly `v24.23.0`.
-  A verified selection reports `satisfied` without downloading again; a changed, corrupt or
+- Verification is by content, not by name: the marker must match the pin and record the committed
+  `<target>.node` interpreter digest, the interpreter must be the regular file whose digest the
+  marker recorded, and `--version` must print exactly `v24.23.0`. A freshly staged `bin/node` whose
+  digest is not the committed one is refused as `NODE_RUNTIME_EXECUTABLE_MISMATCH` before it is
+  executed, so an accepted archive cannot supply another interpreter. A verified selection reports
+  `satisfied` without downloading again; a changed, corrupt or
   unselected release is rebuilt from the same archive under a free name, and an already published
   tree is never removed or reused as someone else's. Only the release the public link selects is
   ever probed or hashed.

@@ -188,6 +188,7 @@ export type NodeRuntimeCode =
   | "NODE_RUNTIME_BUSY"
   | "NODE_RUNTIME_DOWNLOAD_FAILED"
   | "NODE_RUNTIME_CHECKSUM_MISMATCH"
+  | "NODE_RUNTIME_EXECUTABLE_MISMATCH"
   | "NODE_RUNTIME_ARCHIVE_UNSAFE"
   | "NODE_RUNTIME_INCOMPLETE"
   | "NODE_RUNTIME_VERSION_MISMATCH"
@@ -243,6 +244,11 @@ export interface NodeRuntimeOptions {
    * committed manifest, which remains the single source of truth for the release.
    */
   readonly expectedSha256?: string;
+  /**
+   * Internal fixture/bootstrap override: the committed `bin/node` digest is the production default,
+   * and only a caller that supplies a synthetic build names another one.
+   */
+  readonly expectedExecutableSha256?: string;
   /** Deterministic cleanup-failure seam; production is a plain file `unlinkSync`. */
   readonly remove?: (path: string) => void;
   /** Atomic-publication seam; production is `renameSync` (may be awaited so a test can force overlap). */
@@ -1174,14 +1180,16 @@ function identityOf(release: string, target: NodeRuntimeTarget, archiveSha256: s
 }
 
 /**
- * Validates an already published runtime by content: the marker must match the pin, the executable
- * must be the same regular file whose digest the marker recorded, and it must report the exact
- * version. Any disagreement is `incomplete`, so the caller rebuilds from the same exact build.
+ * Validates an already published runtime by content: the marker must match the pin and record the
+ * committed interpreter digest, the executable must be the same regular file whose digest the marker
+ * recorded, and it must report the exact version. Any disagreement is `incomplete`, so the caller
+ * rebuilds from the same exact build; a forged self-consistent tree is never satisfied.
  */
 async function publishedState(
   root: string,
   target: NodeRuntimeTarget,
   archiveSha256: string,
+  expectedExecutableSha256: string,
   deadlineMs: number,
   signal: AbortSignal | undefined,
 ): Promise<"satisfied" | "incomplete" | NodeRuntimeRefusal> {
@@ -1192,7 +1200,8 @@ async function publishedState(
     marker === undefined ||
     marker.version !== NODE_RUNTIME_PIN.version ||
     marker.target !== target ||
-    marker.archiveSha256 !== archiveSha256
+    marker.archiveSha256 !== archiveSha256 ||
+    marker.executableSha256 !== expectedExecutableSha256
   ) {
     return "incomplete";
   }
@@ -1268,6 +1277,7 @@ async function installUnderLease(
   const deadlineMs = options.probeDeadlineMs ?? PROBE_DEADLINE_MS;
   const downloadDeadlineMs = options.downloadDeadlineMs ?? DOWNLOAD_DEADLINE_MS;
   const expectedSha256 = options.expectedSha256 ?? NODE_RUNTIME_PIN.archives[target];
+  const expectedExecutableSha256 = options.expectedExecutableSha256 ?? NODE_RUNTIME_PIN.executables[target];
   const runtimeParent = parents.runtime.path;
   const releasesParent = parents.releases.path;
   const currentPath = nodeRuntimeRoot(parents.state.path);
@@ -1364,7 +1374,14 @@ async function installUnderLease(
     const selected = options.reuse === false ? undefined : selectedReleaseName(current, expectedSha256);
     if (selected !== undefined) {
       const selectedPath = join(releasesParent, selected);
-      const published = await publishedState(selectedPath, target, expectedSha256, deadlineMs, options.signal);
+      const published = await publishedState(
+        selectedPath,
+        target,
+        expectedSha256,
+        expectedExecutableSha256,
+        deadlineMs,
+        options.signal,
+      );
       const drift = verify();
       if (drift !== undefined) return finish({ ...drift, recovery: [selectedPath] });
       if (typeof published !== "string") return finish(published);
@@ -1435,6 +1452,16 @@ async function installUnderLease(
 
       const executable = stagedExecutable(staging);
       if (!executable.ok) return failed(executable);
+      // The archive digest and the interpreter digest are separate commitments: a correctly fetched
+      // archive still cannot execute an interpreter another build supplied.
+      if (executable.digest !== expectedExecutableSha256) {
+        return failed(
+          refuse(
+            "NODE_RUNTIME_EXECUTABLE_MISMATCH",
+            `expected the committed interpreter ${expectedExecutableSha256}, staged ${executable.digest}`,
+          ),
+        );
+      }
       const npm = npmCliRefusal(staging);
       if (npm !== undefined) return failed(npm);
 
