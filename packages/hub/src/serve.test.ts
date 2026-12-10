@@ -1815,6 +1815,7 @@ describe("hub episode wiring", () => {
   function stubEpisodes(order: string[]): ForemanEpisodeService {
     return {
       wake: () => Promise.resolve({ status: "duplicate" }),
+      inFlight: () => 0,
       stop: () => {
         order.push("episodes.stop");
         return Promise.resolve();
@@ -1826,6 +1827,7 @@ describe("hub episode wiring", () => {
   function stuckEpisodes(): ForemanEpisodeService {
     return {
       wake: () => Promise.resolve({ status: "duplicate" }),
+      inFlight: () => 0,
       stop: () => Promise.reject(new Error("CHILD_STUCK")),
     };
   }

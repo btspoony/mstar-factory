@@ -2189,6 +2189,30 @@ describe("resident facade", () => {
     });
   }
 
+  it("counts a wake in flight until its episode settles", async () => {
+    const db = open(await newDir());
+    let release!: (outcome: RunOutcome) => void;
+    const held = new Promise<RunOutcome>((settle) => {
+      release = settle;
+    });
+    const { runner } = recorder(() => held);
+    const episodes = createForemanEpisodeService({
+      db,
+      runner,
+      headlessArgs: HEADLESS_ARGS,
+      now: () => NOW,
+    });
+
+    expect(episodes.inFlight()).toBe(0);
+    const wake = episodes.wake(input());
+    expect(episodes.inFlight()).toBeGreaterThan(0);
+
+    release(completed("the answer"));
+    await wake;
+
+    expect(episodes.inFlight()).toBe(0);
+  });
+
   it("turn forwards to the resident episode of that factory", async () => {
     const db = open(await newDir());
     const log: string[] = [];

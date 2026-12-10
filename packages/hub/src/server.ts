@@ -470,6 +470,9 @@ async function handle(
       active: {
         cells: deps.store.listCells().filter((cell) => ACTIVE_CELL_STATES.has(cell.state)).length,
         pending: pending.size,
+        // The episode service's own count: queued, running and deferred wakes, human admissions
+        // and open resident episodes. A landed `READY` cell is finished work and never counts.
+        episodes: deps.episodes?.inFlight() ?? 0,
       },
     });
     return;

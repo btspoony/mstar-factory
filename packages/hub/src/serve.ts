@@ -639,6 +639,7 @@ function productionEpisodes(
   return {
     service: {
       wake: (input) => service.wake(input),
+      inFlight: () => service.inFlight(),
       turn: (input) => service.turn!(input),
       conversationState: (factoryId) => service.conversationState!(factoryId),
       stop: async () => {

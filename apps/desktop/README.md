@@ -67,15 +67,19 @@ socket and disk work off the NSH engine thread (`tokio::task::spawn_blocking`).
 | Function | Answers |
 |----------|---------|
 | `releaseLock()` | `{ appVersion, node, dsh }`, the lock this build carries |
-| `hubStatus()` | `{ reachable, port, pid, activeCells, pendingLandings, code, reason }`; `code` is `HUB_CONTROL_UNVERIFIED` when `hub.pid` is not the process holding `hub.port`, or the Hub cannot be proven gone |
+| `hubStatus()` | `{ reachable, port, pid, activeCells, pendingLandings, activeEpisodes, code, reason }`; `code` is `HUB_CONTROL_UNVERIFIED` when `hub.pid` is not the process holding `hub.port`, or the Hub cannot be proven gone |
 | `prepareUpdate(target, build?)` | `{ status: "prepared" \| "deferred" \| "unavailable", code, reason }`; the target version is required |
+| `beginInstall()` | `{ status: "begun" \| "idle" \| "unavailable", code, reason }`; called immediately before `installAndRestart` |
 | `completeUpdate()` | `{ status: "cleared" \| "idle" \| "waiting" \| "unavailable", code, reason }` |
 | `cancelUpdate()` | `{ status: "cancelled" \| "idle" \| "unavailable", code, reason }` |
 | `updateStatus()` | `{ status: "idle" \| "pending" \| "rolled-back", target, previousVersion, previousBuild, backup, healthVersion, helperRunning, cancelled, failedCopy, restored }` |
 
 `prepareUpdate` answers `deferred` (`HUB_ACTIVE_WORK`) while the Hub reports work in flight — its
-own `active.cells` (queued or landing cells; a landed `READY` cell is finished and never defers)
-and `active.pending` — and touches nothing when it does. A Hub is only treated as absent when its
+own `active.cells` (queued or landing cells; a landed `READY` cell is finished and never defers),
+`active.pending` (landings awaiting recovery) and `active.episodes` (the episode service's count of
+queued, running and deferred wakes, human admissions and open resident episodes) — and touches
+nothing when it does. The episode count is the Hub's own, so an episode still running for a cell
+that is already `READY` defers the update too. A Hub is only treated as absent when its
 recorded pid is dead and its port is closed; a timeout, a malformed `/status` or a live pid that
 says nothing refuses `HUB_CONTROL_UNVERIFIED`, so an unresponsive Hub is never installed over. An
 idle, verified Hub is signalled once with SIGINT (the recorded pid must be the process `lsof`
@@ -85,9 +89,16 @@ with the target and the version it replaces, and starts `updates/rollback.sh` wi
 process group of its own. One attempt runs at a time: a second `prepareUpdate` while a helper is
 live refuses `UPDATE_IN_PROGRESS` and leaves the marker alone.
 
+`beginInstall` is the install phase's switch: the rollback helper waits ten minutes for the
+install to start, and `beginInstall` writes `updates/install-started.json` as the console calls it
+immediately before `installAndRestart`. If the helper's wait runs out first it records
+`updates/expired.json` and stops, and `beginInstall` then refuses `UPDATE_EXPIRED` instead of
+installing without a rollback path (`ROLLBACK_UNAVAILABLE` when nothing supervises the attempt).
+
 `updates/rollback.sh` supervises two phases. It waits for the install to replace the bundle — the
-previous version stays in place until it does, for up to ten minutes — and only then starts the
-60-second health window, so a slow or delayed install cannot outlive its own rollback. When the
+previous version stays in place until it does; the ten-minute deadline applies only until
+`beginInstall`, and after it the helper waits for the replacement with no deadline — and only then
+starts the 60-second health window, so a slow or delayed install cannot outlive its own rollback. When the
 window runs out it copies the backup beside the app, checks that copy, moves the failed bundle
 aside as `<App>.app.failed-<stamp>`, switches the checked copy in with one rename, relaunches it
 with `open`, and records both paths in `updates/rollback.json`; the attempt's marker is removed,
@@ -96,20 +107,29 @@ and records `restored: false`.
 
 `completeUpdate` writes `updates/health.json` only when the running bundle is exactly the version
 the attempt installed (`PENDING_TARGET_MISMATCH` and `PENDING_APP_MISMATCH` otherwise), waits for
-the helper to exit, then moves the backup into `updates/settled/` and clears the attempt.
-`cancelUpdate` is the withdrawal for an install that never happened — `installAndRestart` refused,
-or the user changed their mind: it writes `updates/cancel.json`, the helper stops, and the attempt
-is settled the same way. No copy of an app is ever deleted recursively.
+the helper to exit, then removes the attempt's private backup under `updates/backups/` and clears
+the marker. `cancelUpdate` is the withdrawal for an install that never happened —
+`installAndRestart` refused, or the user changed their mind: it writes `updates/cancel.json`, the
+helper stops, and the attempt is settled the same way. The backup removal is the one recursive
+delete the coordinator performs, and only for a path proven to be its own: a child of
+`updates/backups`, this module's name, a real directory rather than a link, still resolving inside
+`updates/backups`, and the same inode that was inspected. The failed installed app and any path
+outside that anchor are never deleted recursively. A new attempt moves the previous
+`updates/rollback.json` into `updates/history/` before writing its marker, so `updateStatus()`
+reports the current attempt's outcome and never a superseded one.
 
 Everything lives under `~/Library/Application Support/com.mstar-factory.desktop/`: `hub-state/`
-(the Hub's `MSTAR_HUB_STATE_DIR`, read for `hub.pid` and `hub.port`) and `updates/`. `settled/`
-keeps one copy of the app per settled attempt and is the operator's to prune; after a rollback the
-failed copy beside the app and `updates/rollback.json` are too, once diagnosed.
+(the Hub's `MSTAR_HUB_STATE_DIR`, read for `hub.pid` and `hub.port`) and `updates/`, which holds
+the attempt's marker and health file, `backups/` while an attempt is open, `history/` of earlier
+rollback records, and `rollback.json` for the last restore. After a rollback the failed copy beside
+the app, `updates/rollback.json` and `updates/history/` are the operator's to remove once
+diagnosed.
 
-`cargo test` in `ext/updater-native` covers the deferral, the drain of a real signalled process,
-an unresponsive and a malformed Hub, a live-attempt retry, the backup and marker identity, a healthy
-settlement, a delayed install, a failed-start restore, an unverifiable restore and the off-thread
-boundary against throwaway bundles.
+`cargo test` in `ext/updater-native` covers the deferral (cells, landings and episodes), the drain
+of a real signalled process, an unresponsive and a malformed Hub, a live-attempt retry, the install
+phase with its expiry, the backup and marker identity, repeated healthy and cancelled settlements,
+a delayed install, a failed-start restore, an unverifiable restore, the archived rollback records
+and both off-thread paths against throwaway bundles.
 
 The readiness hull is the current console. Every runtime slice still owed is owned by the issue
 the console lists beside it: I-000301 owns sign-in and the in-app installation/onboarding entry for

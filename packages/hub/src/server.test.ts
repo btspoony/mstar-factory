@@ -210,11 +210,16 @@ function recordingEpisodes(
   wakes: WakeInput[],
   run: () => Promise<WakeResult> = () => Promise.resolve({ status: "duplicate" }),
 ): ForemanEpisodeService {
+  let inFlight = 0;
   return {
     wake: (input) => {
       wakes.push(input);
-      return run();
+      inFlight += 1;
+      return run().finally(() => {
+        inFlight -= 1;
+      });
     },
+    inFlight: () => inFlight,
     stop: () => Promise.resolve(),
   };
 }
@@ -481,7 +486,7 @@ describe("hub server", () => {
       factories: [factory],
       cells: [],
       pending: [],
-      active: { cells: 0, pending: 0 },
+      active: { cells: 0, pending: 0, episodes: 0 },
     });
   });
 
@@ -500,7 +505,7 @@ describe("hub server", () => {
       factories: [{ ...factory, name: "factory [redacted]" }],
       cells: [],
       pending: [],
-      active: { cells: 0, pending: 0 },
+      active: { cells: 0, pending: 0, episodes: 0 },
     });
     expect(JSON.stringify(status.body)).not.toContain(sentinel);
   });
@@ -535,7 +540,7 @@ describe("hub server", () => {
       factories: [factory],
       cells: [cell],
       pending: [],
-      active: { cells: 0, pending: 0 },
+      active: { cells: 0, pending: 0, episodes: 0 },
     });
   });
 
@@ -558,7 +563,7 @@ describe("hub server", () => {
     const status = await send(base, "GET", "/status");
 
     expect(record(status.body)["cells"]).toHaveLength(3);
-    expect(record(status.body)["active"]).toEqual({ cells: 1, pending: 0 });
+    expect(record(status.body)["active"]).toEqual({ cells: 1, pending: 0, episodes: 0 });
   });
 
   it("wakes one cell.ready episode after a landing succeeds and leaves the 201 body unchanged", async () => {
@@ -575,6 +580,11 @@ describe("hub server", () => {
     const cell = aCellBody(created.body);
     expect(cell.state).toBe("READY");
     expect(wakes).toEqual([{ factoryId: factory.id, cellId: cell.id, event: "cell.ready" }]);
+
+    // The cell is READY, yet the episode it woke is still running: only the episode service can
+    // report that, so /status must carry its count and defer an update on it.
+    const status = await send(base, "GET", "/status");
+    expect(record(status.body)["active"]).toEqual({ cells: 0, pending: 0, episodes: 1 });
   });
 
   it("does not wake when the landing fails", async () => {
@@ -614,6 +624,7 @@ describe("hub server", () => {
           attempted = true;
           throw new Error("WAKE_THREW");
         },
+        inFlight: () => 0,
         stop: () => Promise.resolve(),
       },
     });
@@ -637,6 +648,7 @@ describe("hub server", () => {
       const { base } = await startHub(0, undefined, {
         episodes: {
           wake: () => Promise.reject(new Error("WAKE_REJECTED")),
+          inFlight: () => 0,
           stop: () => Promise.resolve(),
         },
       });
@@ -816,7 +828,7 @@ describe("hub server", () => {
     const status = await send(base, "GET", "/status");
     const pending = record(status.body)["pending"];
     expect(pending).toEqual([{ factoryId: factory.id, cellId: cell.id, residue: expect.stringContaining("release") }]);
-    expect(record(status.body)["active"]).toEqual({ cells: 0, pending: 1 });
+    expect(record(status.body)["active"]).toEqual({ cells: 0, pending: 1, episodes: 0 });
 
     const retried = await send(base, "POST", `/factories/${factory.id}/cells/${cell.id}/retry`);
     expect(retried.status).toBe(200);
@@ -825,7 +837,7 @@ describe("hub server", () => {
     expect(listLeases(deps.db, cell.id)).toEqual([]);
     const settled = await send(base, "GET", "/status");
     expect(record(settled.body)["pending"]).toEqual([]);
-    expect(record(settled.body)["active"]).toEqual({ cells: 0, pending: 0 });
+    expect(record(settled.body)["active"]).toEqual({ cells: 0, pending: 0, episodes: 0 });
   });
 
   it("keeps the pending entry when a retry still cannot finish, and the retry answers truthfully", async () => {
@@ -2360,6 +2372,7 @@ describe("hub foreman conversation route", () => {
       turns,
       service: {
         wake: () => Promise.resolve<WakeResult>({ status: "duplicate" }),
+        inFlight: () => 0,
         turn: (input) => {
           turns.push(input);
           return Promise.resolve(admit(input));

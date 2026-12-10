@@ -21,8 +21,12 @@ target=$8
 install=$9
 window=${10}
 relaunch=${11}
-# The coordinator writes `cancel.json` beside the marker when the install was withdrawn.
+# The coordinator writes `cancel.json` beside the marker when the install was withdrawn,
+# `install-started.json` when the install began, and the helper writes `expired.json` when its
+# pre-install wait ran out.
 cancel="${marker%/*}/cancel.json"
+begun="${marker%/*}/install-started.json"
+expired="${marker%/*}/expired.json"
 
 version_of() {
   printf '%s %s' \
@@ -40,13 +44,20 @@ record() {
 }
 
 # Phase one: wait for the install to replace the app. Nothing is restored while the bundle is
-# still the one the attempt started from.
+# still the one the attempt started from. The deadline only applies until the coordinator begins
+# the install: after that the replacement is awaited without one, however slow it is.
 elapsed=0
 while :; do
   [ -e "$marker" ] || exit 0
   [ -e "$cancel" ] && exit 0
   [ "$(version_of "$app")" != "$previous" ] && break
-  if [ "$elapsed" -ge "$install" ]; then
+  if [ ! -e "$begun" ] && [ "$elapsed" -ge "$install" ]; then
+    printf '{"at":%s}\n' "$(date +%s)" > "$expired"
+    # A begin that landed while this expiry was written wins: the install is under way.
+    if [ -e "$begun" ]; then
+      /bin/rm -f "$expired"
+      continue
+    fi
     exit 0
   fi
   sleep 1

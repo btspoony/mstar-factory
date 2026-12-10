@@ -54,6 +54,15 @@ impl Updater {
         .await
     }
 
+    /// Begins the install phase of the prepared attempt, immediately before `installAndRestart`:
+    /// the rollback helper stops counting its pre-install deadline and waits for the bundle to be
+    /// replaced. Refuses `UPDATE_EXPIRED` when the helper already gave up, and
+    /// `ROLLBACK_UNAVAILABLE` when nothing supervises the attempt. Answers `{ status: "begun" |
+    /// "idle" | "unavailable", code, reason }`.
+    pub async fn begin_install() -> String {
+        off_locator(|locator| coordinator::begin_install(&locator)).await
+    }
+
     /// Settles a started update from the app that started: writes the health file that keeps the
     /// helper from restoring, then moves the backup into `updates/settled` and clears the attempt.
     /// Answers `{ status: "cleared" | "idle" | "waiting" | "unavailable", code, reason }`.

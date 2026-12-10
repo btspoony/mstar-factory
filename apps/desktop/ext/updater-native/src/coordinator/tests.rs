@@ -132,7 +132,7 @@ fn a_pid_that_is_gone() -> u32 {
 }
 
 /// The `/status` body a Hub answers with: the work in flight, and the cells it lists.
-fn hub_body(cells: &[&str], pending: u64, active_cells: u64) -> String {
+fn hub_body(cells: &[&str], pending: u64, active_cells: u64, episodes: u64) -> String {
     let cells: Vec<Value> = cells
         .iter()
         .enumerate()
@@ -145,7 +145,7 @@ fn hub_body(cells: &[&str], pending: u64, active_cells: u64) -> String {
         "factories": [],
         "cells": cells,
         "pending": pending,
-        "active": { "cells": active_cells, "pending": pending.len() },
+        "active": { "cells": active_cells, "pending": pending.len(), "episodes": episodes },
     })
     .to_string()
 }
@@ -313,8 +313,8 @@ fn write_marker(locator: &Locator, app: &Path, target: &str, build: Option<u64>)
     .unwrap();
 }
 
-fn settled_copies(locator: &Locator) -> Vec<PathBuf> {
-    match fs::read_dir(locator.settled()) {
+fn history_records(locator: &Locator) -> Vec<PathBuf> {
+    match fs::read_dir(locator.history()) {
         Ok(entries) => entries.filter_map(|entry| entry.ok()).map(|entry| entry.path()).collect(),
         Err(_) => Vec::new(),
     }
@@ -353,7 +353,7 @@ fn active_cell_defers_before_any_side_effect() {
     let root = temp("active-cell");
     let app = app_at(&root, "0.0.9", 1);
     let locator = root.locator(&app);
-    let _hub = fake_hub(&locator, hub_body(&["QUEUED"], 0, 1));
+    let _hub = fake_hub(&locator, hub_body(&["QUEUED"], 0, 1, 0));
 
     let answer = prepare(&locator, &limits(), "0.1.0", None);
 
@@ -367,14 +367,14 @@ fn pending_landing_defers() {
     let root = temp("pending-landing");
     let app = app_at(&root, "0.0.9", 1);
     let locator = root.locator(&app);
-    let _hub = fake_hub(&locator, hub_body(&[], 1, 0));
+    let _hub = fake_hub(&locator, hub_body(&[], 1, 0, 0));
 
     let answer = prepare(&locator, &limits(), "0.1.0", None);
 
     assert_eq!(answer["status"], "deferred");
     assert_eq!(
         answer["reason"],
-        "the Hub has 0 active cell(s) and 1 pending landing(s)"
+        "the Hub has 0 active cell(s), 1 pending landing(s) and 0 episode(s) in flight"
     );
     assert!(!locator.updates().exists());
 }
@@ -384,11 +384,32 @@ fn landed_cells_do_not_defer() {
     let root = temp("landed-cells");
     let app = app_at(&root, "0.0.9", 1);
     let locator = root.locator(&app);
-    let _hub = HubChild::start(&locator, &hub_body(&["READY", "SHIPPED"], 0, 0));
+    let _hub = HubChild::start(&locator, &hub_body(&["READY", "SHIPPED"], 0, 0, 0));
 
     let answer = prepare(&locator, &limits(), "0.1.0", None);
 
     assert_eq!(answer["status"], "prepared", "{answer}");
+}
+
+#[test]
+fn an_episode_in_flight_defers_the_update() {
+    let root = temp("episodes");
+    let app = app_at(&root, "0.0.9", 1);
+    let locator = root.locator(&app);
+    // The cell is READY, but the episode it woke is still running: only the Hub's own count knows.
+    let _hub = fake_hub(&locator, hub_body(&["READY"], 0, 0, 1));
+
+    let status = hub_status(&locator, &limits());
+    let answer = prepare(&locator, &limits(), "0.1.0", None);
+
+    assert_eq!(status["activeEpisodes"], 1, "{status}");
+    assert_eq!(answer["status"], "deferred");
+    assert_eq!(answer["code"], "HUB_ACTIVE_WORK");
+    assert_eq!(
+        answer["reason"],
+        "the Hub has 0 active cell(s), 0 pending landing(s) and 1 episode(s) in flight"
+    );
+    assert!(!locator.updates().exists(), "a running episode never installs an update");
 }
 
 // --- The drain and the refusals -----------------------------------------------------
@@ -398,7 +419,7 @@ fn idle_hub_is_signalled_and_the_update_prepares() {
     let root = temp("drain");
     let app = app_at(&root, "0.0.9", 1);
     let locator = root.locator(&app);
-    let mut hub = HubChild::start(&locator, &hub_body(&[], 0, 0));
+    let mut hub = HubChild::start(&locator, &hub_body(&[], 0, 0, 0));
     assert!(!port_closed(hub.port), "the fake Hub holds its port");
 
     let answer = prepare(&locator, &limits(), "0.1.0", None);
@@ -425,7 +446,7 @@ fn a_hub_whose_pid_is_not_the_listener_is_refused() {
     let root = temp("unverified-hub");
     let app = app_at(&root, "0.0.9", 1);
     let locator = root.locator(&app);
-    let mut hub = HubChild::start(&locator, &hub_body(&[], 0, 0));
+    let mut hub = HubChild::start(&locator, &hub_body(&[], 0, 0, 0));
     // A pid that holds nothing: the port belongs to the child, the file to this test.
     fs::write(
         locator.hub_state.join("hub.pid"),
@@ -515,7 +536,7 @@ fn a_demonstrably_dead_hub_lets_the_update_through() {
 // --- Backup, settlement and rollback -------------------------------------------------
 
 #[test]
-fn a_healthy_update_settles_the_backup_without_deleting_it() {
+fn a_healthy_update_removes_its_backup() {
     let root = temp("healthy");
     let app = app_at(&root, "0.0.9", 1);
     let locator = root.locator(&app);
@@ -534,10 +555,7 @@ fn a_healthy_update_settles_the_backup_without_deleting_it() {
     assert_eq!(settled["status"], "cleared", "{settled}");
     assert!(!locator.marker().exists());
     assert!(!locator.health().exists());
-    assert!(backups(&locator).is_empty(), "the backup left the pending set");
-    let kept = settled_copies(&locator);
-    assert_eq!(kept.len(), 1, "the copy is kept, not deleted: {kept:?}");
-    assert_eq!(bundle_version(&kept[0]).unwrap(), ("0.0.9".to_owned(), 1));
+    assert!(backups(&locator).is_empty(), "the settled backup is removed");
     assert!(!alive(helper), "the helper exited on the health file");
     assert_eq!(update_status(&locator)["status"], "idle");
 }
@@ -617,8 +635,7 @@ fn cancelling_settles_an_attempt_that_never_installed() {
     assert!(!alive(helper), "the helper stopped supervising");
     assert!(!locator.marker().exists());
     assert!(!locator.cancel().exists(), "the cancellation left no request behind");
-    assert_eq!(settled_copies(&locator).len(), 1);
-    assert!(backups(&locator).is_empty());
+    assert!(backups(&locator).is_empty(), "the cancelled backup is removed");
     assert_eq!(update_status(&locator)["status"], "idle");
     assert_eq!(bundle_version(&app).unwrap(), ("0.0.9".to_owned(), 1));
 
@@ -667,7 +684,6 @@ fn an_abandoned_attempt_is_settled_by_the_next_one() {
 
     assert_eq!(second["status"], "prepared", "{second}");
     assert_eq!(backups(&locator).len(), 1, "one copy per attempt");
-    assert_eq!(settled_copies(&locator).len(), 1, "the abandoned copy is kept");
     let marker = read_json(&locator.marker()).unwrap().unwrap();
     assert_eq!(marker["backup"], second["backup"]);
 }
@@ -729,10 +745,149 @@ fn settling_a_foreign_path_is_refused() {
     let outside = root.path().join("1-1-precious.app");
     fs::create_dir_all(&outside).unwrap();
 
-    let refused = settle_backup(&locator, &outside);
+    let refused = remove_backup(&locator, &outside);
 
     assert_eq!(refused.unwrap_err().code, "BACKUP_ANCHOR_UNSAFE");
     assert!(outside.is_dir(), "a path outside the anchor is untouched");
+}
+
+// --- The install phase ---------------------------------------------------------------
+
+#[test]
+fn an_expired_helper_refuses_begin_install() {
+    let root = temp("expired");
+    let app = app_at(&root, "0.0.9", 1);
+    let locator = root.locator(&app);
+    let mut impatient = limits();
+    impatient.install = 0;
+    let answer = prepare(&locator, &impatient, "0.1.0", None);
+    assert_eq!(answer["status"], "prepared", "{answer}");
+    // No install ever came: the helper records the expiry and stops supervising.
+    wait_for("the helper's expiry", || locator.expired().exists());
+
+    let begun = begin_install(&locator);
+
+    assert_eq!(begun["status"], "unavailable", "{begun}");
+    assert_eq!(begun["code"], "UPDATE_EXPIRED");
+    assert!(!locator.install_started().exists(), "a refused begin writes nothing");
+}
+
+#[test]
+fn begin_install_keeps_a_delayed_replacement_supervised() {
+    let root = temp("begun");
+    let app = app_at(&root, "0.0.9", 1);
+    let locator = root.locator(&app);
+    let mut prompt = limits();
+    prompt.install = 1;
+    prompt.health = 1;
+    let answer = prepare(&locator, &prompt, "0.1.0", None);
+    assert_eq!(answer["status"], "prepared", "{answer}");
+    let helper = read_json(&locator.marker()).unwrap().unwrap()["helper"]
+        .as_u64()
+        .unwrap() as u32;
+
+    let begun = begin_install(&locator);
+    assert_eq!(begun["status"], "begun", "{begun}");
+
+    // Past the pre-install deadline the helper must still be supervising.
+    std::thread::sleep(Duration::from_secs(2));
+    assert!(alive(helper), "a begun install has no pre-install deadline");
+    assert!(!locator.expired().exists());
+    assert!(!locator.rollback().exists());
+
+    // The install lands late and the new app never starts healthy.
+    write_version(&app, "0.1.0", 2);
+    wait_for("the late rollback", || locator.rollback().exists());
+    assert_eq!(read_json(&locator.rollback()).unwrap().unwrap()["restored"], true);
+    assert_eq!(bundle_version(&app).unwrap(), ("0.0.9".to_owned(), 1));
+    assert_eq!(update_status(&locator)["status"], "rolled-back");
+}
+
+#[test]
+fn begin_install_refuses_without_a_supervised_attempt() {
+    let root = temp("no-attempt");
+    let app = app_at(&root, "0.0.9", 1);
+    let locator = root.locator(&app);
+
+    let idle = begin_install(&locator);
+    assert_eq!(idle["status"], "idle", "{idle}");
+
+    // A marker whose helper is gone: nothing would restore a failed start.
+    write_marker(&locator, &app, "0.1.0", None);
+    let unsupervised = begin_install(&locator);
+    assert_eq!(unsupervised["status"], "unavailable");
+    assert_eq!(unsupervised["code"], "ROLLBACK_UNAVAILABLE");
+}
+
+// --- Outcomes that replace each other ------------------------------------------------
+
+/// Drives a real rollback: prepare, replace the app without health, wait for the restore.
+fn roll_back(locator: &Locator, app: &Path) {
+    let answer = prepare(locator, &limits(), "0.1.0", None);
+    assert_eq!(answer["status"], "prepared", "{answer}");
+    write_version(app, "0.1.0", 2);
+    wait_for("the rollback record", || locator.rollback().exists());
+    assert_eq!(update_status(locator)["status"], "rolled-back");
+}
+
+#[test]
+fn a_rollback_record_is_archived_by_the_next_update() {
+    let root = temp("after-rollback");
+    let app = app_at(&root, "0.0.9", 1);
+    let locator = root.locator(&app);
+    roll_back(&locator, &app);
+
+    let answer = prepare(&locator, &limits(), "0.1.1", None);
+
+    assert_eq!(answer["status"], "prepared", "{answer}");
+    assert!(!locator.rollback().exists(), "the old outcome left the live slot");
+    assert_eq!(history_records(&locator).len(), 1, "it is kept in history");
+    write_version(&app, "0.1.1", 3);
+    assert_eq!(complete(&locator, &limits())["status"], "cleared");
+    assert_eq!(update_status(&locator)["status"], "idle", "not the superseded rollback");
+}
+
+#[test]
+fn a_rollback_record_is_archived_by_a_cancel() {
+    let root = temp("rollback-cancel");
+    let app = app_at(&root, "0.0.9", 1);
+    let locator = root.locator(&app);
+    roll_back(&locator, &app);
+
+    let answer = prepare(&locator, &limits(), "0.1.1", None);
+    assert_eq!(answer["status"], "prepared", "{answer}");
+    let cancelled = cancel(&locator, &limits());
+
+    assert_eq!(cancelled["status"], "cancelled", "{cancelled}");
+    let status = update_status(&locator);
+    assert_eq!(status["status"], "idle", "{status}");
+    assert_eq!(status["failedCopy"], Value::Null, "no old rollback is reported");
+    assert_eq!(history_records(&locator).len(), 1);
+}
+
+#[test]
+fn repeated_healthy_updates_leave_no_backups() {
+    let root = temp("repeated-healthy");
+    let app = app_at(&root, "0.0.9", 1);
+    let locator = root.locator(&app);
+    for (version, build) in [("0.1.0", 2), ("0.1.1", 3)] {
+        assert_eq!(prepare(&locator, &limits(), version, None)["status"], "prepared");
+        write_version(&app, version, build);
+        assert_eq!(complete(&locator, &limits())["status"], "cleared");
+        assert!(backups(&locator).is_empty(), "settled backups do not accumulate");
+    }
+}
+
+#[test]
+fn repeated_cancels_leave_no_backups() {
+    let root = temp("repeated-cancel");
+    let app = app_at(&root, "0.0.9", 1);
+    let locator = root.locator(&app);
+    for _ in 0..2 {
+        assert_eq!(prepare(&locator, &limits(), "0.1.0", None)["status"], "prepared");
+        assert_eq!(cancel(&locator, &limits())["status"], "cancelled");
+        assert!(backups(&locator).is_empty(), "cancelled backups do not accumulate");
+    }
 }
 
 // --- A restore that cannot finish ---------------------------------------------------
@@ -825,6 +980,32 @@ fn a_failed_switch_keeps_the_installed_app() {
     assert_eq!(staging_dirs(&app).len(), 1, "the checked copy is kept beside it");
     assert!(locator.marker().exists());
     assert!(backup.is_dir(), "the backup is never consumed by a failed restore");
+}
+
+#[test]
+fn the_fallback_future_is_pending_until_its_work_returns() {
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let mut future = Box::pin(fallback(move || {
+        let _ = released.recv();
+        7
+    }));
+    let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+
+    assert!(
+        future.as_mut().poll(&mut context).is_pending(),
+        "the caller yields while its work is blocked"
+    );
+
+    release.send(()).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let value = loop {
+        if let std::task::Poll::Ready(value) = future.as_mut().poll(&mut context) {
+            break value;
+        }
+        assert!(Instant::now() < deadline, "the work never completed");
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    assert_eq!(value, Some(7));
 }
 
 // --- The thread boundary ------------------------------------------------------------
