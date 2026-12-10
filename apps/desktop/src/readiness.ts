@@ -38,7 +38,6 @@ const SLICES: readonly RuntimeSlice[] = [
     detail:
       "CLI 运行期已就绪;应用内安装/引导待接入 / CLI runtime ready; in-app install/onboarding pending",
   },
-  { id: "updater", issue: "I-000295", state: "not-migrated" },
   { id: "pet", issue: "I-000296", state: "not-migrated" },
   { id: "in-process-bus", issue: "I-000297", state: "not-migrated" },
   { id: "terminal-adapter", issue: "I-000298", state: "not-migrated" },

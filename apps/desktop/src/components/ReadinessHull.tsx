@@ -2,6 +2,7 @@ import { Text, View, type Accessor } from "nsh";
 import type { LoginState } from "../login";
 import { hostReadiness, type HostState, type RuntimeSlice } from "../readiness";
 import { shortcutState, type ShortcutState } from "../shortcut";
+import type { UpdaterState, UpdaterStatus } from "../updater";
 
 const TITLE = "Morning Star Factory";
 
@@ -28,9 +29,63 @@ const SLICE_STATE: Record<RuntimeSlice["state"], string> = {
   "host-pending": "待宿主接入 / Host pending",
 };
 
+/** What the update line says, per state; every refusal names its code. */
+function updateText(updater: UpdaterState): string {
+  switch (updater.status) {
+    case "idle":
+      return updater.updateVersion
+        ? `更新:已就绪,可立即重启安装 / Ready: restart to install ${updater.updateVersion}`
+        : "更新:尚未检查 / Updates: not checked yet";
+    case "checking":
+      return "更新:正在检查 / Updates: checking…";
+    case "available":
+      return `更新:发现新版本 ${updater.updateVersion} / Update available: ${updater.updateVersion}`;
+    case "downloading": {
+      const total = updater.total ? ` / ${updater.total}` : "";
+      return `更新:正在下载 ${updater.received ?? 0}${total} 字节 / Downloading: ${updater.received ?? 0}${total} bytes`;
+    }
+    case "ready":
+      return "更新:已下载并校验,重启后完成安装 / Downloaded and verified: restart to install";
+    case "deferred":
+      return `更新:已就绪,但 Hub 有活动工作,完成后可安装 / Ready, but active work defers it (${updater.code ?? "HUB_ACTIVE_WORK"})`;
+    case "installing":
+      return "更新:正在安装,即将重启 / Installing: the app will restart now";
+    case "verifying":
+      return "更新:已提交安装,正在校验回滚点 / Install committed, verifying the rollback point";
+    case "error":
+      return `更新:失败 ${updater.code ?? "UPDATE_FAILED"} — ${updater.reason ?? "未知原因 / Unknown reason"}`;
+  }
+}
+
+/** The one action a state offers; busy and resting states offer none. */
+function updateAction(
+  status: UpdaterStatus,
+): { label: string; hint: string; run: (updater: ShellUpdaterProps) => void } | null {
+  switch (status) {
+    case "idle":
+    case "error":
+      return { label: "检查更新", hint: "检查更新", run: (shell) => void shell.onCheckUpdate() };
+    case "available":
+      return { label: "下载更新", hint: "下载更新", run: (shell) => void shell.onDownloadUpdate() };
+    case "ready":
+    case "deferred":
+      return { label: "立即重启安装", hint: "立即重启安装更新", run: (shell) => void shell.onRestartToUpdate() };
+    default:
+      return null;
+  }
+}
+
+export interface ShellUpdaterProps {
+  readonly updater: Accessor<UpdaterState>;
+  readonly onCheckUpdate: () => void;
+  readonly onDownloadUpdate: () => void;
+  readonly onRestartToUpdate: () => void;
+}
+
 export interface ReadinessHullProps {
   readonly login: Accessor<LoginState>;
   readonly shortcut: string;
+  readonly updater: ShellUpdaterProps;
   readonly onToggleLogin: () => void;
   readonly onHide: () => void;
   readonly onQuit: () => void;
@@ -77,7 +132,7 @@ export function ReadinessHull(props: ReadinessHullProps) {
         <Text testID="migration" class="text-(length:--text-label) font-semibold text-ink">
           宿主接入未完成 (Host integration incomplete)
         </Text>
-        <Text class="text-(length:--text-copy) text-ink-dim">运行期未迁移或待宿主接入(接入完成后消失):</Text>
+        <Text class="text-(length:--text-copy) text-ink-dim">运行期未迁移或待宿主接入(接入完成后消失;更新已接入):</Text>
       </View>
       <View class="gap-1">
         {readiness.slices.map((slice) => (
@@ -87,6 +142,39 @@ export function ReadinessHull(props: ReadinessHullProps) {
             }`}
           </Text>
         ))}
+      </View>
+      <View class="rounded-(--radius-lg) border border-edge bg-surface-raised p-3">
+        <Text testID="updates" class="text-(length:--text-label) font-semibold text-ink">
+          更新 (Updates)
+        </Text>
+        <Text testID="update-current" class="text-(length:--text-copy) text-ink-dim">
+          {`当前 / Current: ${props.updater.updater().lock?.appVersion ?? "未知 / Unknown"}`}
+        </Text>
+        <Text testID="update-lock" class="text-(length:--text-copy) text-ink-dim">
+          {`锁定 / Lock: Node ${props.updater.updater().lock?.node ?? "?"}, dsh ${props.updater.updater().lock?.dsh ?? "?"}`}
+        </Text>
+        <Text
+          testID="update-state"
+          class={`text-(length:--text-copy) ${props.updater.updater().status === "error" ? "text-danger" : "text-ink-dim"}`}
+        >
+          {updateText(props.updater.updater())}
+        </Text>
+        <View class="mt-2 flex-row gap-3">
+          {(() => {
+            const action = updateAction(props.updater.updater().status);
+            return action ? (
+              <View
+                testID="update-action"
+                role="button"
+                accessibilityLabel={action.hint}
+                onPress={() => action.run(props.updater)}
+                class="self-start rounded-(--radius-sm) border border-edge-strong px-3 py-2 focus-visible:ring-2 focus-visible:ring-accent"
+              >
+                <Text class="text-(length:--text-copy) text-ink">{action.label}</Text>
+              </View>
+            ) : null;
+          })()}
+        </View>
       </View>
       <View class="flex-row gap-4 pt-2">
         <View

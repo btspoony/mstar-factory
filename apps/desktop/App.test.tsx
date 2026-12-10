@@ -16,9 +16,18 @@ test("the hull reports a ready host and names every pending runtime slice", asyn
   expect(texts).toContain("宿主接入未完成 (Host integration incomplete)");
   expect(texts).toContain("node-runtime I-000301" + HOST_PENDING + NODE_RUNTIME_DETAIL);
   expect(texts).toContain("sign-in I-000301" + NOT_MIGRATED);
-  expect(texts.filter((text) => text.endsWith(NOT_MIGRATED))).toHaveLength(7);
+  expect(texts.filter((text) => text.endsWith(NOT_MIGRATED))).toHaveLength(6);
   expect(texts.filter((text) => text.includes(HOST_PENDING))).toHaveLength(1);
   expect(texts.join("\n")).not.toMatch(/hub|connect|online/i);
+});
+
+test("the console shows the update panel with its check action and version lines", async () => {
+  const app = await open("./App.tsx", DESKTOP);
+  const texts = app.texts();
+  expect(texts).toContain("更新 (Updates)");
+  expect(texts.some((text) => text.startsWith("当前 / Current:"))).toBe(true);
+  expect(texts.some((text) => text.startsWith("锁定 / Lock:"))).toBe(true);
+  await app.waitUntil(() => app.texts().some((text) => text.startsWith("更新:")), { timeout: 15000 });
 });
 
 test("the shortcut shows what the system answered, never a bare claim", async () => {

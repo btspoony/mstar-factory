@@ -18,7 +18,8 @@ agree; `src/design-contract.test.mjs` runs it with nonzero coverage.
 `src/components/ReadinessHull.tsx` renders the console: `Host ready`, the real shortcut
 registration state, the start-at-login state and every runtime slice whose host integration is
 still owed — never calling the shipped CLI runtime unmigrated — each with its issue and a visible
-marker. Seven slices with no host implementation say `Not migrated`; `node-runtime` says
+marker. Six slices with no host implementation say `Not migrated`; the updater has migrated into
+the console's update panel below; `node-runtime` says
 `Host pending` because its CLI runtime is ready while the in-app installation/onboarding entry
 belongs to I-000301, the issue that also owns sign-in.
 `src/readiness.ts` is the deterministic readiness report; `src/shortcut.ts` holds the
@@ -61,7 +62,9 @@ secret and never lives in this tree.
 whole-app update. TSX keeps its empty filesystem, process and network grants: the module owns the
 loopback Hub reads, the update state and the rollback helper. Its one unit module `Updater` answers
 `Promise<string>` carrying JSON, which `src/updater.ts` parses — the resolved boundary for this
-module, so no caller needs a typed class bridge over the engine — and every call runs the process,
+module, so no caller needs a typed class bridge over the engine; the controller, its states and
+its tests live in `src/updater.ts` and `src/updater.test.ts` (see "The update flow" below) — and
+every call runs the process,
 socket and disk work off the NSH engine thread (`tokio::task::spawn_blocking`).
 
 | Function | Answers |
@@ -137,7 +140,30 @@ and both off-thread paths against throwaway bundles.
 
 The readiness hull is the current console. Every runtime slice still owed is owned by the issue
 the console lists beside it: I-000301 owns sign-in and the in-app installation/onboarding entry for
-the owned Node, while updater (I-000295), pet (I-000296), in-process-bus (I-000297),
-terminal-adapter (I-000298), panic-isolation (I-000299) and mindcore (I-000300) keep their own.
-This host does not claim or bridge them. The CLI Hub already installs and launches its own Node
-runtime, and no application code resolves Node or dsh from PATH.
+the owned Node, while pet (I-000296), in-process-bus (I-000297), terminal-adapter (I-000298),
+panic-isolation (I-000299) and mindcore (I-000300) keep their own — six slices, now that the
+updater has migrated into the console below. This host does not claim or bridge them. The CLI Hub
+already installs and launches its own Node runtime, and no application code resolves Node or dsh
+from PATH.
+
+## The update flow
+
+`src/updater.ts` is the typed controller the console and tray use. The tray's `检查更新` and the
+console panel's action drive the same `check → download → restart` flow over NSH's `nsh/updater`
+(`checkForUpdate`, `downloadUpdate`, `installAndRestart`; `installOnQuit` is deliberately not
+used — the user restarts explicitly from the ready state), and the panel always shows the
+current app version, the locked Node and dsh of this build's release lock, and the update state
+(`idle`, `checking`, `available`, `downloading`, `ready`, `deferred`, `installing`, `verifying`,
+`error`) with download progress and every refusal's named code.
+
+Restarting is guarded by the native coordinator: the controller calls
+`prepareUpdate(AppUpdate.version)` — the version is the update identity, NSH's `AppUpdate` names
+no build — and `beginInstall()` immediately before `installAndRestart`. A `deferred` answer keeps
+the downloaded update and tells the user active Hub work must finish; a `deferred`, expired or
+refused preparation never installs, and an `installAndRestart` failure calls `cancelUpdate()` and
+surfaces the named failure. After the app mounts, the shell calls `completeUpdate()`: the health
+file that keeps the rollback helper from restoring the backup is written only by the version the
+attempt installed, and the panel surfaces a pending rollback or trial from `updateStatus()`
+instead of hiding it. Every native answer is parsed at the controller boundary; a malformed one is
+a named error, never an unhandled throw. The controller carries focused tests with fake
+`nsh/updater` and `updater-native` modules (`src/updater.test.ts`).
