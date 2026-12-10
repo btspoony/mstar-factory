@@ -51,8 +51,10 @@ pub(crate) struct Limits {
     pub drain: Duration,
     /// How long the rollback helper may take to exit once it sees the health file.
     pub settle: Duration,
-    /// The helper's patience, in seconds, before it restores the backup.
-    pub restore: u32,
+    /// How long the helper waits for the install to replace the app, in seconds.
+    pub install: u32,
+    /// The helper's patience for a starting app's health file, in seconds.
+    pub health: u32,
     /// Whether the helper relaunches the restored app (the tests restore a throwaway bundle).
     pub relaunch: bool,
 }
@@ -63,7 +65,8 @@ impl Default for Limits {
             http: Duration::from_secs(1),
             drain: Duration::from_secs(5),
             settle: Duration::from_secs(5),
-            restore: 60,
+            install: 600,
+            health: 60,
             relaunch: true,
         }
     }
@@ -81,9 +84,8 @@ pub(crate) struct Locator {
 impl Locator {
     /// This app's directories and bundle, or the named refusal when it runs outside them.
     pub(crate) fn detect() -> Result<Self, Refusal> {
-        let support = nsh_core::data_dir().ok_or_else(|| {
-            Refusal::new("UPDATE_UNAVAILABLE", "this build has no data directory")
-        })?;
+        let support = nsh_core::data_dir()
+            .ok_or_else(|| Refusal::new("UPDATE_UNAVAILABLE", "this build has no data directory"))?;
         let app = std::env::current_exe()
             .ok()
             .and_then(|exe| bundle_of(&exe))
@@ -108,6 +110,10 @@ impl Locator {
         self.updates().join("backups")
     }
 
+    fn settled(&self) -> PathBuf {
+        self.updates().join("settled")
+    }
+
     fn marker(&self) -> PathBuf {
         self.updates().join("pending.json")
     }
@@ -118,6 +124,10 @@ impl Locator {
 
     fn rollback(&self) -> PathBuf {
         self.updates().join("rollback.json")
+    }
+
+    fn cancel(&self) -> PathBuf {
+        self.updates().join("cancel.json")
     }
 
     fn helper(&self) -> PathBuf {
@@ -146,6 +156,12 @@ impl Refusal {
             code,
             reason: reason.into(),
         }
+    }
+
+    /// The Hub is reachable enough that installing under it would be unsafe, or not reachable
+    /// enough to prove it is gone: either way nothing may be prepared.
+    fn unverified(reason: impl Into<String>) -> Self {
+        Self::new("HUB_CONTROL_UNVERIFIED", reason)
     }
 }
 
@@ -181,8 +197,8 @@ struct Hub {
     port: Option<u16>,
     pid: Option<u32>,
     reachable: bool,
-    active_cells: usize,
-    pending_landings: usize,
+    active_cells: u64,
+    pending_landings: u64,
     /// The pids `lsof` reports for the port: the recorded pid is trusted only when it is the one.
     listeners: Vec<u32>,
 }
@@ -199,47 +215,60 @@ impl Hub {
     }
 }
 
-/// `GET /health` and `GET /status` of the Hub the port file names.
+/// `GET /health` and `GET /status` of the Hub the control files name.
 ///
-/// A pair whose port answers nothing is stale and reported as no Hub, never as the pid the file
-/// still names: an unreachable Hub is exactly the case an update may proceed in.
+/// `Ok` with `reachable: false` is a Hub that is demonstrably gone: its pid is dead and its port
+/// is closed. Anything else that does not verify — a timeout, a malformed body, a live pid whose
+/// port says nothing — is a refusal, never an invitation to install over a Hub that may be busy.
 fn probe_hub(locator: &Locator, limits: &Limits) -> Result<Hub, Refusal> {
-    let Some(port) = locator.hub_port() else {
+    let port = locator.hub_port();
+    let pid = locator.hub_pid();
+    if port.is_none() && pid.is_none() {
         return Ok(Hub::default());
-    };
-    if get_json(port, "/health", limits).is_err() {
-        return Ok(Hub {
-            port: Some(port),
-            ..Hub::default()
-        });
     }
-    let status = get_json(port, "/status", limits).map_err(|e| {
-        Refusal::new(
-            "HUB_STATUS_UNREADABLE",
-            format!("the Hub answered /health but not /status: {e}"),
-        )
-    })?;
-    Ok(Hub {
-        port: Some(port),
-        pid: locator.hub_pid(),
-        listeners: listener_pids(port).unwrap_or_default(),
-        reachable: true,
-        active_cells: status
-            .get("cells")
-            .and_then(Value::as_array)
-            .map(|cells| {
-                cells
-                    .iter()
-                    .filter(|cell| cell.get("state").and_then(Value::as_str) != Some("SHIPPED"))
-                    .count()
+    if let Some(port) = port {
+        if let Ok(health) = get_json(port, "/health", limits)
+            && health.get("ok").and_then(Value::as_bool) == Some(true)
+        {
+            let status = get_json(port, "/status", limits)
+                .map_err(|e| Refusal::unverified(format!("the Hub answered /health but not /status: {e}")))?;
+            let (active_cells, pending_landings) = active_work(&status)?;
+            return Ok(Hub {
+                port: Some(port),
+                pid,
+                listeners: listener_pids(port).unwrap_or_default(),
+                reachable: true,
+                active_cells,
+                pending_landings,
+            });
+        }
+    }
+    let dead = pid.is_none_or(|pid| !alive(pid));
+    let listening = port
+        .and_then(|port| listener_pids(port).ok())
+        .is_some_and(|pids| !pids.is_empty());
+    let open = port.is_some_and(|port| !port_closed(port));
+    if dead && !listening && !open {
+        return Ok(Hub::default());
+    }
+    Err(Refusal::unverified(format!(
+        "the Hub at port {port:?} (pid {pid:?}) does not answer: live={}, listening={listening}",
+        !dead,
+    )))
+}
+
+/// The Hub's own count of work in flight; a status without it is not the Hub this app coordinates.
+fn active_work(status: &Value) -> Result<(u64, u64), Refusal> {
+    let number = |key: &str| {
+        status
+            .get("active")
+            .and_then(|active| active.get(key))
+            .and_then(Value::as_u64)
+            .ok_or_else(|| {
+                Refusal::unverified(format!("the Hub's /status names no active.{key} count"))
             })
-            .unwrap_or(0),
-        pending_landings: status
-            .get("pending")
-            .and_then(Value::as_array)
-            .map(Vec::len)
-            .unwrap_or(0),
-    })
+    };
+    Ok((number("cells")?, number("pending")?))
 }
 
 /// The Hub as TSX reads it: `{ status, reachable, port, pid, activeCells, pendingLandings, code,
@@ -295,25 +324,19 @@ fn listener_pids(port: u16) -> Result<Vec<u32>, String> {
         .collect())
 }
 
-/// Sends one SIGINT to the Hub the port file names, and waits for it to exit and release the port.
+/// Sends one SIGINT to the Hub the control files name, and waits for it to exit and release the
+/// port.
 ///
 /// The recorded pid is only trusted when it is the process holding the port: a stale or reused
 /// pid would kill an unrelated process, so a pair that does not agree is refused instead.
 fn drain_hub(hub: &Hub, limits: &Limits) -> Result<(), Refusal> {
-    let port = hub
-        .port
-        .ok_or_else(|| Refusal::new("HUB_CONTROL_UNVERIFIED", "the Hub published no port"))?;
-    let pid = hub
-        .pid
-        .ok_or_else(|| Refusal::new("HUB_CONTROL_UNVERIFIED", "the Hub published no pid"))?;
+    let port = hub.port.ok_or_else(|| Refusal::unverified("the Hub published no port"))?;
+    let pid = hub.pid.ok_or_else(|| Refusal::unverified("the Hub published no pid"))?;
     if !hub.verified() {
-        return Err(Refusal::new(
-            "HUB_CONTROL_UNVERIFIED",
-            format!(
-                "hub.pid names {pid}, but port {port} is held by {:?}",
-                hub.listeners
-            ),
-        ));
+        return Err(Refusal::unverified(format!(
+            "hub.pid names {pid}, but port {port} is held by {:?}",
+            hub.listeners
+        )));
     }
     let signalled = Command::new(KILL)
         .arg("-INT")
@@ -324,10 +347,9 @@ fn drain_hub(hub: &Hub, limits: &Limits) -> Result<(), Refusal> {
         .map(|status| status.success())
         .unwrap_or(false);
     if !signalled {
-        return Err(Refusal::new(
-            "HUB_CONTROL_UNVERIFIED",
-            format!("could not send SIGINT to the Hub ({pid})"),
-        ));
+        return Err(Refusal::unverified(format!(
+            "could not send SIGINT to the Hub ({pid})"
+        )));
     }
     let deadline = Instant::now() + limits.drain;
     while Instant::now() < deadline {
@@ -347,26 +369,30 @@ fn drain_hub(hub: &Hub, limits: &Limits) -> Result<(), Refusal> {
 
 // --- The update ---------------------------------------------------------------------
 
-/// Prepares one install: defers while the Hub works, drains it when it is idle, then keeps the
-/// rollback path the new app settles or the helper restores.
+/// Prepares one install of `target`: refuses while another attempt or the Hub is live, then keeps
+/// the rollback path the new app settles or the helper restores.
 ///
 /// Nothing is copied, marked or started when the answer is `deferred` or `unavailable`.
-pub(crate) fn prepare(
-    locator: &Locator,
-    limits: &Limits,
-    target: Option<String>,
-) -> Value {
-    match prepare_inner(locator, limits, target) {
+pub(crate) fn prepare(locator: &Locator, limits: &Limits, target: &str, build: Option<u64>) -> Value {
+    match prepare_inner(locator, limits, target, build) {
         Ok(value) => value,
-        Err(refusal) => json!({
-            "status": "unavailable",
-            "code": refusal.code,
-            "reason": refusal.reason,
-        }),
+        Err(refusal) => unavailable(&refusal),
     }
 }
 
-fn prepare_inner(locator: &Locator, limits: &Limits, target: Option<String>) -> Result<Value, Refusal> {
+fn prepare_inner(
+    locator: &Locator,
+    limits: &Limits,
+    target: &str,
+    build: Option<u64>,
+) -> Result<Value, Refusal> {
+    let target = target.trim();
+    if target.is_empty() {
+        return Err(Refusal::new(
+            "TARGET_REQUIRED",
+            "an update names the version it installs",
+        ));
+    }
     if !locator.app.is_dir() || locator.app.extension() != Some("app".as_ref()) {
         return Err(Refusal::new(
             "UPDATE_UNAVAILABLE",
@@ -384,27 +410,43 @@ fn prepare_inner(locator: &Locator, limits: &Limits, target: Option<String>) -> 
             ),
         }));
     }
+    // One attempt at a time: a live helper owns the marker, the health file and the backup it
+    // restores, and a second attempt would share all three with it.
+    if let Some(marker) = read_json(&locator.marker())? {
+        let helper = marker.get("helper").and_then(Value::as_u64).map(|pid| pid as u32);
+        if helper.is_some_and(alive) {
+            return Err(Refusal::new(
+                "UPDATE_IN_PROGRESS",
+                format!("a rollback helper ({}) still supervises an update", helper.unwrap_or(0)),
+            ));
+        }
+        if locator.health().exists() {
+            return Err(Refusal::new(
+                "UPDATE_IN_PROGRESS",
+                "an installed update has not been settled",
+            ));
+        }
+        abandon(locator, &marker)?;
+    }
     if hub.reachable {
         drain_hub(&hub, limits)?;
     }
     let running = bundle_version(&locator.app)?;
-    let updates = locator.updates();
-    let backups = locator.backups();
-    private_dir(&updates)?;
-    abandon_stale(locator)?;
-    private_dir(&backups)?;
+    private_dir(&locator.updates())?;
+    private_dir(&locator.backups())?;
     let stamp = unique_stamp();
     let name = locator
         .app
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_else(|| "app.app".to_owned());
-    let backup = backups.join(format!("{stamp}-{name}"));
+    let backup = locator.backups().join(format!("{stamp}-{name}"));
     copy_tree(&locator.app, &backup)?;
     let marker = locator.marker();
-    let previous = format!("{} {}", running.0, running.1);
+    let previous = version_key(&running.0, running.1);
     let pending = json!({
         "target": target,
+        "targetBuild": build,
         "previousVersion": running.0,
         "previousBuild": running.1,
         "app": locator.app.to_string_lossy(),
@@ -426,7 +468,9 @@ fn prepare_inner(locator: &Locator, limits: &Limits, target: Option<String>) -> 
         .arg(&failed)
         .arg(&previous)
         .arg(&marker)
-        .arg(limits.restore.to_string())
+        .arg(target)
+        .arg(limits.install.to_string())
+        .arg(limits.health.to_string())
         .arg(if limits.relaunch { "yes" } else { "no" })
         // Its own process group: the app's quit, and the install that follows, must not end it.
         .process_group(0)
@@ -438,7 +482,10 @@ fn prepare_inner(locator: &Locator, limits: &Limits, target: Option<String>) -> 
     let mut pending = pending;
     pending["helper"] = json!(helper.id());
     write_json(&marker, &pending).map_err(|e| {
-        let _ = Command::new(KILL).arg("-TERM").arg(helper.id().to_string()).status();
+        let _ = Command::new(KILL)
+            .arg("-TERM")
+            .arg(helper.id().to_string())
+            .status();
         e
     })?;
     Ok(json!({
@@ -458,11 +505,7 @@ fn prepare_inner(locator: &Locator, limits: &Limits, target: Option<String>) -> 
 pub(crate) fn complete(locator: &Locator, limits: &Limits) -> Value {
     match complete_inner(locator, limits) {
         Ok(value) => value,
-        Err(refusal) => json!({
-            "status": "unavailable",
-            "code": refusal.code,
-            "reason": refusal.reason,
-        }),
+        Err(refusal) => unavailable(&refusal),
     }
 }
 
@@ -474,30 +517,14 @@ fn complete_inner(locator: &Locator, limits: &Limits) -> Result<Value, Refusal> 
     if !same_path(pending_app, &locator.app) {
         return Err(Refusal::new(
             "PENDING_APP_MISMATCH",
-            format!("the pending update belongs to {pending_app}, not {}", locator.app.display()),
-        ));
-    }
-    let running = bundle_version(&locator.app)?;
-    let target = marker.get("target").and_then(Value::as_str);
-    let previous = (
-        marker.get("previousVersion").and_then(Value::as_str).unwrap_or_default(),
-        marker.get("previousBuild").and_then(Value::as_u64).unwrap_or_default(),
-    );
-    let started = match target {
-        Some(target) => running.0 == target,
-        None => (running.0.as_str(), running.1) != (previous.0, previous.1),
-    };
-    if !started {
-        return Err(Refusal::new(
-            "PENDING_TARGET_MISMATCH",
             format!(
-                "the pending update is {}, but {} {} runs",
-                target.unwrap_or("another version"),
-                running.0,
-                running.1
+                "the pending update belongs to {pending_app}, not {}",
+                locator.app.display()
             ),
         ));
     }
+    let running = bundle_version(&locator.app)?;
+    installed(&marker, &running)?;
     write_json(
         &locator.health(),
         &json!({
@@ -520,23 +547,80 @@ fn complete_inner(locator: &Locator, limits: &Limits) -> Result<Value, Refusal> 
             }));
         }
     }
-    if let Some(backup) = marker.get("backup").and_then(Value::as_str) {
-        remove_backup(&locator.backups(), Path::new(backup))?;
-    }
-    remove_file(&locator.health())?;
-    remove_file(&locator.rollback())?;
-    remove_file(&locator.marker())?;
+    settle(locator, &marker)?;
     Ok(json!({ "status": "cleared", "code": Value::Null }))
 }
 
+/// Whether `running` is the app the marker's attempt installs.
+fn installed(marker: &Value, running: &(String, u64)) -> Result<(), Refusal> {
+    let target = marker.get("target").and_then(Value::as_str).ok_or_else(|| {
+        Refusal::new(
+            "PENDING_TARGET_MISMATCH",
+            "the pending update names no target version",
+        )
+    })?;
+    let build = marker.get("targetBuild").and_then(Value::as_u64);
+    if running.0 == target && build.is_none_or(|build| build == running.1) {
+        return Ok(());
+    }
+    Err(Refusal::new(
+        "PENDING_TARGET_MISMATCH",
+        format!(
+            "the pending update is {target} build {build:?}, but {} build {} runs",
+            running.0, running.1
+        ),
+    ))
+}
+
+/// Cancels an attempt whose install never happened: the helper stops supervising, and the marker
+/// and its copy are settled instead of waiting for the next attempt.
+pub(crate) fn cancel(locator: &Locator, limits: &Limits) -> Value {
+    match cancel_inner(locator, limits) {
+        Ok(value) => value,
+        Err(refusal) => unavailable(&refusal),
+    }
+}
+
+fn cancel_inner(locator: &Locator, limits: &Limits) -> Result<Value, Refusal> {
+    let Some(marker) = read_json(&locator.marker())? else {
+        return Ok(json!({ "status": "idle", "code": "NO_PENDING_UPDATE" }));
+    };
+    let running = bundle_version(&locator.app).ok();
+    if let Some(running) = &running
+        && installed(&marker, running).is_ok()
+    {
+        return Err(Refusal::new(
+            "PENDING_TARGET_ALREADY_RUNNING",
+            "this app is the pending update: settling it is completeUpdate's",
+        ));
+    }
+    private_dir(&locator.updates())?;
+    write_json(&locator.cancel(), &json!({ "at": unix_seconds() }))?;
+    if let Some(pid) = marker.get("helper").and_then(Value::as_u64).map(|pid| pid as u32) {
+        let deadline = Instant::now() + limits.settle;
+        while alive(pid) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        if alive(pid) {
+            return Ok(json!({
+                "status": "unavailable",
+                "code": "ROLLBACK_PENDING",
+                "reason": format!("the rollback helper ({pid}) has not stopped"),
+            }));
+        }
+    }
+    settle(locator, &marker)?;
+    Ok(json!({ "status": "cancelled", "code": Value::Null }))
+}
+
 /// The rollback state TSX reads: `{ status, target, previousVersion, previousBuild, backup,
-/// healthVersion, helperRunning, failedCopy, restored }`.
+/// healthVersion, helperRunning, cancelled, failedCopy, restored }`.
 pub(crate) fn update_status(locator: &Locator) -> Value {
     let marker = read_json(&locator.marker()).ok().flatten();
     let rollback = read_json(&locator.rollback()).ok().flatten();
-    let health = read_json(&locator.health()).ok().flatten();
     let pending = marker.is_some();
     let rolled_back = !pending && rollback.is_some();
+    let health = read_json(&locator.health()).ok().flatten();
     let helper = marker
         .as_ref()
         .and_then(|marker| marker.get("helper"))
@@ -560,12 +644,78 @@ pub(crate) fn update_status(locator: &Locator) -> Value {
             Value::Null
         },
         "helperRunning": helper.is_some_and(alive),
+        "cancelled": pending && locator.cancel().exists(),
         "failedCopy": rollback.as_ref().and_then(|r| r.get("failedCopy").cloned()).unwrap_or(Value::Null),
         "restored": rollback.as_ref().and_then(|r| r.get("restored").cloned()).unwrap_or(Value::Null),
     })
 }
 
-// --- Bundles, state and the small system calls --------------------------------------
+// --- State, bundles and the small system calls --------------------------------------
+
+/// Drops the attempt a marker describes: its copy is kept under `settled/`, its marker and the
+/// cancel request are removed. Never recursive, and never the backup of a live helper.
+fn settle(locator: &Locator, marker: &Value) -> Result<(), Refusal> {
+    if let Some(backup) = marker.get("backup").and_then(Value::as_str) {
+        settle_backup(locator, Path::new(backup))?;
+    }
+    remove_file(&locator.health())?;
+    remove_file(&locator.cancel())?;
+    remove_file(&locator.marker())
+}
+
+/// An attempt that never installed leaves a marker and a copy behind: a new attempt settles them
+/// first, so a cancelled or failed install cannot leave one copy of the app per try.
+fn abandon(locator: &Locator, marker: &Value) -> Result<(), Refusal> {
+    settle(locator, marker)
+}
+
+/// Keeps the backup of a settled attempt under `settled/`, by one rename: a copy of the app is
+/// never deleted here, and never by a recursive walk.
+fn settle_backup(locator: &Locator, backup: &Path) -> Result<(), Refusal> {
+    let name = backup
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let ours = name.ends_with(".app") && name.starts_with(|c: char| c.is_ascii_digit());
+    if !ours || backup.parent().is_none_or(|parent| !same_path_dir(parent, &locator.backups())) {
+        return Err(Refusal::new(
+            "BACKUP_ANCHOR_UNSAFE",
+            format!(
+                "{} is not a backup under {}",
+                backup.display(),
+                locator.backups().display()
+            ),
+        ));
+    }
+    let entry = match fs::symlink_metadata(backup) {
+        Ok(entry) => entry,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => {
+            return Err(Refusal::new(
+                "UPDATE_STATE_UNREMOVABLE",
+                format!("{}: {error}", backup.display()),
+            ));
+        }
+    };
+    if !entry.is_dir() || entry.file_type().is_symlink() {
+        return Err(Refusal::new(
+            "BACKUP_ANCHOR_UNSAFE",
+            format!("{} is not a real directory", backup.display()),
+        ));
+    }
+    let settled = locator.settled();
+    private_dir(&settled)?;
+    let mut kept = settled.join(&name);
+    if kept.exists() {
+        kept = settled.join(format!("{}-{}", unique_stamp(), name));
+    }
+    fs::rename(backup, &kept).map_err(|e| {
+        Refusal::new(
+            "UPDATE_STATE_UNREMOVABLE",
+            format!("{} → {}: {e}", backup.display(), kept.display()),
+        )
+    })
+}
 
 /// `.../Name.app/Contents/MacOS/Name` → `.../Name.app`.
 fn bundle_of(exe: &Path) -> Option<PathBuf> {
@@ -599,24 +749,8 @@ fn plist_value(app: &Path, key: &str) -> Option<String> {
     out.status.success().then_some(text)
 }
 
-/// Drops an attempt that never installed, so a cancelled or failed install cannot leave one copy
-/// of the app per try. A live helper still owns its attempt, and a health file means the started
-/// app owns it: both are left alone.
-fn abandon_stale(locator: &Locator) -> Result<(), Refusal> {
-    let Some(marker) = read_json(&locator.marker())? else {
-        return Ok(());
-    };
-    let helper = marker
-        .get("helper")
-        .and_then(Value::as_u64)
-        .map(|pid| pid as u32);
-    if helper.is_some_and(alive) || locator.health().exists() {
-        return Ok(());
-    }
-    if let Some(backup) = marker.get("backup").and_then(Value::as_str) {
-        remove_backup(&locator.backups(), Path::new(backup))?;
-    }
-    remove_file(&locator.marker())
+fn version_key(version: &str, build: u64) -> String {
+    format!("{version} {build}")
 }
 
 /// The app the install replaces, moved aside by the helper when the new one never starts.
@@ -692,9 +826,8 @@ fn read_json(path: &Path) -> Result<Option<Value>, Refusal> {
 /// One rename: a reader sees the whole file or the previous one, never a half-written state.
 fn write_json(path: &Path, value: &Value) -> Result<(), Refusal> {
     let staged = path.with_extension("json.tmp");
-    let bytes = serde_json::to_vec_pretty(value).map_err(|e| {
-        Refusal::new("UPDATE_STATE_UNWRITABLE", format!("{}: {e}", path.display()))
-    })?;
+    let bytes = serde_json::to_vec_pretty(value)
+        .map_err(|e| Refusal::new("UPDATE_STATE_UNWRITABLE", format!("{}: {e}", path.display())))?;
     let written = (|| -> std::io::Result<()> {
         let mut file = fs::File::create(&staged)?;
         file.write_all(&bytes)?;
@@ -723,48 +856,12 @@ fn remove_file(path: &Path) -> Result<(), Refusal> {
     }
 }
 
-/// Removes the backup a settled update no longer needs, and only a directory this module made:
-/// the anchored parent, a name of ours, no link on the way in.
-fn remove_backup(backups: &Path, backup: &Path) -> Result<(), Refusal> {
-    let name = backup.file_name().map(|name| name.to_string_lossy().into_owned());
-    let ours = name
-        .as_deref()
-        .is_some_and(|name| name.ends_with(".app") && name.starts_with(|c: char| c.is_ascii_digit()));
-    if !ours || backup.parent().is_none_or(|parent| !same_path_dir(parent, backups)) {
-        return Err(Refusal::new(
-            "BACKUP_ANCHOR_UNSAFE",
-            format!("{} is not a backup under {}", backup.display(), backups.display()),
-        ));
-    }
-    let entry = match fs::symlink_metadata(backup) {
-        Ok(entry) => entry,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => {
-            return Err(Refusal::new(
-                "UPDATE_STATE_UNREMOVABLE",
-                format!("{}: {error}", backup.display()),
-            ));
-        }
-    };
-    if !entry.is_dir() || entry.file_type().is_symlink() {
-        return Err(Refusal::new(
-            "BACKUP_ANCHOR_UNSAFE",
-            format!("{} is not a real directory", backup.display()),
-        ));
-    }
-    fs::remove_dir_all(backup).map_err(|e| {
-        Refusal::new("UPDATE_STATE_UNREMOVABLE", format!("{}: {e}", backup.display()))
-    })
-}
-
 /// Creates the directory private to this user, or tightens the one that exists.
 fn private_dir(dir: &Path) -> Result<(), Refusal> {
-    fs::create_dir_all(dir).map_err(|e| {
-        Refusal::new("UPDATE_STATE_UNWRITABLE", format!("{}: {e}", dir.display()))
-    })?;
-    fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).map_err(|e| {
-        Refusal::new("UPDATE_STATE_UNWRITABLE", format!("{}: {e}", dir.display()))
-    })
+    fs::create_dir_all(dir)
+        .map_err(|e| Refusal::new("UPDATE_STATE_UNWRITABLE", format!("{}: {e}", dir.display())))?;
+    fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
+        .map_err(|e| Refusal::new("UPDATE_STATE_UNWRITABLE", format!("{}: {e}", dir.display())))
 }
 
 /// `/usr/bin/ditto`, which keeps the bundle's signature, metadata and extended attributes.
@@ -827,6 +924,33 @@ fn normalize(path: &Path) -> PathBuf {
         }
     }
     out
+}
+
+fn unavailable(refusal: &Refusal) -> Value {
+    json!({
+        "status": "unavailable",
+        "code": refusal.code,
+        "reason": refusal.reason,
+    })
+}
+
+/// Runs `work` off the engine thread. A module's future is polled on the engine's own thread, so
+/// every process, socket and disk call goes through here: the console keeps painting while an
+/// install is prepared.
+pub(crate) async fn off_thread<T: Send + 'static>(
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Option<T> {
+    if tokio::runtime::Handle::try_current().is_ok() {
+        return tokio::task::spawn_blocking(work).await.ok();
+    }
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::Builder::new()
+        .name("updater-native".into())
+        .spawn(move || {
+            let _ = sender.send(work());
+        })
+        .ok()?;
+    receiver.recv().ok()
 }
 
 #[cfg(test)]

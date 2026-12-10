@@ -158,6 +158,9 @@ function residueOf(error: DomainError): string {
   return String(error.details["failure"] ?? error.details["rollback"] ?? "cleanup incomplete");
 }
 
+/** The cell states that still hold work in flight: a landed `READY` cell is done, not active. */
+const ACTIVE_CELL_STATES: ReadonlySet<Cell["state"]> = new Set(["QUEUED", "LANDING"]);
+
 function pendingKey(factoryIdValue: string, cellIdValue: string): string {
   return `${factoryIdValue}/${cellIdValue}`;
 }
@@ -462,6 +465,12 @@ async function handle(
         cellId: entry.cellId,
         residue: entry.residue,
       })),
+      // What still needs the Hub, for a client that must not interrupt it: a landed `READY` cell
+      // and a terminal one are finished work, so they never count here.
+      active: {
+        cells: deps.store.listCells().filter((cell) => ACTIVE_CELL_STATES.has(cell.state)).length,
+        pending: pending.size,
+      },
     });
     return;
   }

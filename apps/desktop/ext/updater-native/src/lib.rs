@@ -4,7 +4,9 @@
 //! It is the whole-app update coordinator's native half — the release lock, the Hub drain, the
 //! backup and the rollback helper — because TSX keeps no filesystem, process or network grants.
 //! Each function answers with JSON text that `src/updater.ts` parses: a refusal is a named `code`
-//! beside a `reason` a person can read, never a thrown surprise.
+//! beside a `reason` a person can read, never a thrown surprise. The work itself runs off the
+//! engine thread ([`coordinator::off_thread`]), so the console keeps painting through a drain or a
+//! backup.
 
 use nsh_core::prelude::*;
 use serde_json::json;
@@ -28,51 +30,61 @@ impl Updater {
     /// The release lock this build carries: `{ appVersion, node, dsh }`, the versions the app, the
     /// Hub and the runtimes it installs are one release of.
     pub async fn release_lock() -> Result<String, String> {
-        encode(coordinator::release_lock())
+        match coordinator::release_lock() {
+            Ok(lock) => Ok(lock.to_string()),
+            Err(refusal) => Err(format!("{}: {}", refusal.code, refusal.reason)),
+        }
     }
 
     /// What the Hub this machine runs is doing: `{ status, reachable, port, pid, activeCells,
-    /// pendingLandings, code, reason }`. Active work is why an update defers.
+    /// pendingLandings, code, reason }`. Active work is why an update defers; a Hub that cannot be
+    /// proven gone refuses with `HUB_CONTROL_UNVERIFIED` instead of being treated as absent.
     pub async fn hub_status() -> String {
-        with_locator(|locator| coordinator::hub_status(locator, &Limits::default()))
+        off_locator(|locator| coordinator::hub_status(&locator, &Limits::default())).await
     }
 
-    /// Prepares one install: drains an idle Hub, copies the app aside and starts the rollback
+    /// Prepares one install of `target` (and `build` when the update names one): refuses while
+    /// another attempt or the Hub is live, then copies the app aside and starts the rollback
     /// helper. Answers `{ status: "prepared" | "deferred" | "unavailable", code, reason }`; a
     /// deferred or unavailable answer leaves the app, the state directory and the Hub untouched.
-    ///
-    /// `target` is the version being installed, as `checkForUpdate` reported it: the started app
-    /// settles the update only when it runs that version.
-    pub async fn prepare_update(target: Option<String>) -> String {
-        with_locator(|locator| coordinator::prepare(locator, &Limits::default(), target))
+    pub async fn prepare_update(target: String, build: Option<u64>) -> String {
+        off_locator(move |locator| {
+            coordinator::prepare(&locator, &Limits::default(), &target, build)
+        })
+        .await
     }
 
     /// Settles a started update from the app that started: writes the health file that keeps the
-    /// helper from restoring, then removes the marker and the backup. Answers `{ status:
-    /// "cleared" | "idle" | "waiting" | "unavailable", code, reason }`.
+    /// helper from restoring, then moves the backup into `updates/settled` and clears the attempt.
+    /// Answers `{ status: "cleared" | "idle" | "waiting" | "unavailable", code, reason }`.
     pub async fn complete_update() -> String {
-        with_locator(|locator| coordinator::complete(locator, &Limits::default()))
+        off_locator(|locator| coordinator::complete(&locator, &Limits::default())).await
+    }
+
+    /// Withdraws an attempt whose install never happened — `installAndRestart` refused, or the
+    /// user changed their mind: the helper stops supervising and the state is settled. Answers
+    /// `{ status: "cancelled" | "idle" | "unavailable", code, reason }`.
+    pub async fn cancel_update() -> String {
+        off_locator(|locator| coordinator::cancel(&locator, &Limits::default())).await
     }
 
     /// The rollback state: `{ status: "idle" | "pending" | "rolled-back", target,
-    /// previousVersion, previousBuild, backup, healthVersion, helperRunning, failedCopy,
-    /// restored }`.
+    /// previousVersion, previousBuild, backup, healthVersion, helperRunning, cancelled,
+    /// failedCopy, restored }`.
     pub async fn update_status() -> String {
-        with_locator(coordinator::update_status)
+        off_locator(|locator| coordinator::update_status(&locator)).await
     }
 }
 
-fn with_locator(answer: impl FnOnce(&Locator) -> serde_json::Value) -> String {
-    match Locator::detect() {
-        Ok(locator) => answer(&locator).to_string(),
-        Err(refusal) => unavailable(&refusal),
-    }
-}
-
-fn encode(answer: Result<serde_json::Value, Refusal>) -> Result<String, String> {
-    match answer {
-        Ok(value) => Ok(value.to_string()),
-        Err(refusal) => Err(format!("{}: {}", refusal.code, refusal.reason)),
+/// Runs one coordinator call with this app's directories, off the engine thread.
+async fn off_locator(work: impl FnOnce(Locator) -> serde_json::Value + Send + 'static) -> String {
+    let locator = match Locator::detect() {
+        Ok(locator) => locator,
+        Err(refusal) => return unavailable(&refusal),
+    };
+    match coordinator::off_thread(move || work(locator)).await {
+        Some(value) => value.to_string(),
+        None => failed("the coordinator task did not finish"),
     }
 }
 
@@ -81,6 +93,15 @@ fn unavailable(refusal: &Refusal) -> String {
         "status": "unavailable",
         "code": refusal.code,
         "reason": refusal.reason,
+    })
+    .to_string()
+}
+
+fn failed(reason: &str) -> String {
+    json!({
+        "status": "unavailable",
+        "code": "COORDINATOR_FAILED",
+        "reason": reason,
     })
     .to_string()
 }
