@@ -53,6 +53,8 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - name: Desktop app tests on the macOS development host
         run: cd apps/desktop && nsh test App.test.tsx --target macos
+      - name: Native updater coordinator tests
+        run: cargo test --manifest-path apps/desktop/ext/updater-native/Cargo.toml
 
   package:
     runs-on: macos-15

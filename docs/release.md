@@ -1,0 +1,88 @@
+# Release
+
+The desktop app ships as a signed whole application. `.github/workflows/release.yml` runs only
+for `v<semver>` tag pushes; pull requests keep the ad hoc packaging in `.github/workflows/ci.yml`
+and never sign, notarize or publish.
+
+Each release uploads four assets to GitHub Releases:
+
+| Asset | Purpose |
+|-------|---------|
+| `<Name>-<version>-macos-<arch>.tar.gz` | the whole app after stapling, unpacked over the installed one |
+| `<Name>-<version>-macos-<arch>.from-<previous>.patch` | zstd differential patch from the previous release |
+| `latest.json` | the signed update manifest: version, notes, archive and delta URLs with SHA-256 and size |
+| `latest.json.sig` | the manifest's detached Ed25519 signature |
+
+The app reads `btspoony/mstar-factory` (`nsh.json` `updater.github`) and verifies `latest.json`
+against `apps/desktop/keys/update.pub`. The manifest's `version` is the updater's identity: NSH's
+`AppUpdate` exposes no build number, so a release that does not raise the semver version is not an
+update.
+
+## Secrets
+
+Every secret below is required except the notarization pair, where one route must be configured.
+The workflow fails before packaging when one is missing.
+
+| Secret | Value |
+|--------|-------|
+| `MSTAR_UPDATE_SECRET` | the contents of `.mstar/secrets/update.secret`, the base64 Ed25519 secret key matching `apps/desktop/keys/update.pub` |
+| `APPLE_CERTIFICATE_BASE64` | a base64 Developer ID Application certificate (`.p12`) |
+| `APPLE_CERTIFICATE_PASSWORD` | the `.p12` password |
+| `APPLE_SIGNING_IDENTITY` | the identity name, e.g. `Developer ID Application: Example (TEAMID)` |
+| `APPLE_NOTARY_KEYCHAIN_PROFILE` | a notarytool keychain profile already provisioned on the runner (self-hosted only) |
+| `APPLE_ID`, `APPLE_APP_SPECIFIC_PASSWORD`, `APPLE_TEAM_ID` | the alternative route: the workflow stores a temporary profile in the release keychain |
+
+The update key pair is created with `nsh keygen` (NSH 0.9.0). Commit only the `.pub`; keep the
+`.secret` offline and paste it into `MSTAR_UPDATE_SECRET`. Never print or copy the real secret:
+`tests/release/update-manifest.test.ts` generates its own throwaway key.
+
+## Tag flow
+
+1. Raise `version` in `apps/desktop/nsh.json`; it must equal the tag's version or the workflow
+   stops before building.
+2. Commit, then push the tag: `git tag v0.2.0 && git push origin v0.2.0`.
+3. The workflow checks the tag is semver and higher than the previous release; a tag at or below
+   the previous version fails closed.
+4. The job imports the certificate into a temporary keychain, packages the app, re-signs it with
+   hardened runtime and a timestamp, notarizes it with `notarytool`, staples and validates the
+   ticket, and requires `spctl` to accept it.
+5. The stapled bundle is archived, the previous release's macOS archive of the same architecture
+   is downloaded, and `nsh update-manifest` writes the patch and signs `latest.json`.
+6. The release is created (or reused when retrying) and every asset in `release-assets/` is
+   uploaded.
+
+`nsh update-manifest` takes the current archives positionally and old ones through
+`--previous`; `--notes` is a file path. `--base-url` pins the asset URLs to
+`releases/download/<tag>` so a newer release cannot move them. The patch fallback is NSH's: an
+app whose installed tree matches a delta's `base` downloads the patch; any mismatch or failure
+falls back to the whole archive.
+
+## Local check
+
+The manifest and patch steps are proven without a network, a release or the real key:
+
+```sh
+pnpm exec vitest run tests/release
+pnpm exec tsc --noEmit -p tests/release
+```
+
+The test needs `nsh 0.9.0` on `PATH` (PR CI installs the latest stable; the release workflow pins
+`v0.9.0` through `.github/actions/install-nsh`). It builds two tiny app archives, generates a
+test key, runs `nsh update-manifest` with `--previous`, and checks the manifest's id, version,
+notes, archive URL/SHA-256/size, the delta's URL/SHA-256/size and the signature over the
+`nsh-updater-manifest\0`-framed bytes.
+
+## Operator steps and limits
+
+- A live GitHub Release, real notarization and a Developer ID identity are operator actions. This
+  repository's development acceptance covers the workflow statically and the manifest/patch
+  generation locally; it does not prove Apple's notarization verdict or a live download/install.
+- A GitHub-hosted runner has no pre-provisioned notary profile, so set `APPLE_ID`,
+  `APPLE_APP_SPECIFIC_PASSWORD` and `APPLE_TEAM_ID`. Set `APPLE_NOTARY_KEYCHAIN_PROFILE` only on a
+  runner where `xcrun notarytool store-credentials` has already run.
+- The first release has no previous asset: no patch is produced and the manifest carries no
+  delta.
+- A failed run leaves no temporary keychain, certificate or key file behind; the final step
+  removes them even after a failure.
+- The workflow builds the runner's architecture (`macos-arm64` or `macos-x86_64`) and patches
+  against the previous release's archive of that same platform.

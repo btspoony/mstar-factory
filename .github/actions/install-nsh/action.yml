@@ -1,13 +1,31 @@
 name: Install NSH
-description: Install the latest stable NSH release after verifying its published checksum.
+description: "Install the latest stable NSH release, or a pinned one, after verifying its published checksum."
+
+inputs:
+  version:
+    description: "NSH release to install, such as v0.9.0 (default: latest stable)"
+    required: false
+    default: ""
 
 runs:
   using: composite
   steps:
-    - name: Resolve the latest stable release
+    - name: Resolve the release
       shell: bash
+      env:
+        NSH_VERSION: ${{ inputs.version }}
       run: |
         set -euo pipefail
+        if [ -n "$NSH_VERSION" ]; then
+          TAG="$NSH_VERSION"
+          case "$TAG" in
+            v[0-9]*) ;;
+            *) TAG="v$TAG" ;;
+          esac
+          echo "NSH_TAG=$TAG" >> "$GITHUB_ENV"
+          echo "Pinned NSH release is $TAG"
+          exit 0
+        fi
         URL="https://github.com/longbridge/nsh/releases/latest"
         TAG="$(curl -fsSI -o /dev/null -w '%{redirect_url}' "$URL")"
         TAG="${TAG##*/}"
