@@ -191,21 +191,39 @@ The release runner is the NSH macOS host built around this app's bytecode and ns
 archive is produced by the same command; the release workflow signs, notarizes and staples the
 app and then builds a different archive from that stapled bundle (§3, `docs/release.md`).
 
+### Measured by hand, once
+
+These rows are this host's one-off command log on the local `0.1.0` build. No test repeats them.
+
 | Check | Command | Result |
 | --- | --- | --- |
-| Bundle size and file count | `du -sh`, `find -type f` | 23 MB, 7 regular files |
-| One Mach-O | `find . -type f -exec file -b {} \;` | `1` Mach-O: `Mach-O 64-bit executable arm64`; the rest are 3 JSON, 2 XML (`Info.plist`, `_CodeSignature/CodeResources`) and the `bundle.nshc` bytecode |
-| No Node/dsh/hc payload | `find . -type f \| grep -Ei '(^\|/)(node\|dsh\|hc)([-._/]\|$)'` | no match |
+| Bundle size | `du -sh` | 23 MB |
 | Signature | `codesign -dv --verbose=2` | ad-hoc (`flags=0x2(adhoc)`, `TeamIdentifier=not set`), app bundle with a thin arm64 Mach-O |
-| Identity | `Contents/Resources/nsh/app.json`, `Info.plist` | id `com.mstar-factory.desktop`, version `0.1.0`, build `2` |
-| Updater config | `Contents/Resources/nsh/assets/nsh-updater.json` | `{id, version 0.1.0, name, github btspoony/mstar-factory, publicKey …, build 2}`; the key equals `keys/update.pub` |
-| Capabilities | `Contents/Resources/nsh/capabilities.json` | `application` true with normal/overlay windows (`max` 2); `network`, `process`, `fs` empty; `clipboard`, `picker`, `statusBar`, `openUrl` false |
-| Local archive | `tar -tzf …tar.gz` | 14 entries, `Morning Star Factory.app/` at the archive root. This is the local ad-hoc archive, not the release upload: `.github/workflows/release.yml` rebuilds its own from the signed, notarized and stapled app, named with `uname -m` (`arm64`, not `aarch64`) |
+| Bundle identity and minimum OS | `plutil -p Contents/Info.plist` | `com.mstar-factory.desktop`, `CFBundleShortVersionString` `0.1.0`, `CFBundleVersion` `2`, `LSMinimumSystemVersion` `14.0`, `LSUIElement` true |
+| Archive contents | `tar -tzf …tar.gz` | 14 entries, `Morning Star Factory.app/` at the archive root. This is the local ad-hoc archive, not the release upload: `.github/workflows/release.yml` rebuilds its own from the signed, notarized and stapled app, named with `uname -m` (`arm64`, not `aarch64`) |
 
-`tests/e2e/signed-updater.e2e.ts` packages the app on macOS and asserts exactly those rows, so
-the inspection is repeatable rather than a one-off command log. `.github/workflows/ci.yml`'s
-`package` job keeps its own narrower assertions for CI (plist keys, one Mach-O, capabilities)
-and does not run this file.
+### Asserted by `tests/e2e/signed-updater.e2e.ts`
+
+The e2e packages the app on macOS and asserts only these. It does not check the bundle's size, its
+code signature, the `Info.plist` identity or minimum OS, or the archive's entries.
+
+- The bundle holds exactly the seven expected paths — the executable, `Info.plist`,
+  `_CodeSignature/CodeResources`, `app.json`, `capabilities.json`, `assets/nsh-updater.json` and
+  `bundle.nshc` — so an added, renamed or removed file fails.
+- Exactly one Mach-O, at `Contents/MacOS/MorningStarFactory`, content-checked with `file`.
+- The three JSON configs parse, both plists pass `plutil -lint`, and `bundle.nshc` is non-empty;
+  no file outside the binary carries an execute bit, and no path segment is named `node`, `dsh`
+  or `hc`.
+- `app.json`'s version and the release lock's `appVersion` equal `nsh.json`'s version; the packaged
+  `assets/nsh-updater.json` equals `nsh.json`'s update source plus `id`, `name` and `build`; the
+  committed `keys/update.pub` equals `updater.publicKey`.
+- `capabilities.json` equals the unchanged grant set: `application` true with normal/overlay
+  windows (`max` 2), empty `network`/`process`/`fs`, and `clipboard`, `picker`, `statusBar`,
+  `openUrl` false.
+- The local archive `Morning-Star-Factory-<version>-macos-aarch64.tar.gz` exists — its name only.
+
+`.github/workflows/ci.yml`'s `package` job keeps its own narrower assertions for CI (plist keys,
+one Mach-O, capabilities) and does not run this file.
 
 ## 8. Verification
 
@@ -215,7 +233,7 @@ and does not run this file.
 | Deferral by cells, landings and episodes; unresponsive and malformed Hubs; drain; delayed install; settlement and cancellation; failed and unverifiable restores; archived rollback records; off-thread paths | `ext/updater-native/src/coordinator/tests.rs` |
 | The producer side of the manifest, patch and signature contract: `nsh update-manifest` output and a `node:crypto` check of the framed signature, not NSH's client verifier | `tests/release/update-manifest.test.ts` |
 | The release workflow's gates, key verification, draft→publish and cleanup | `tests/release/release-workflow.test.ts` |
-| The packaged app's identity, file set, updater config, capabilities and its local archive | `tests/e2e/signed-updater.e2e.ts` |
+| The packaged app's file set, version, updater config, capabilities and local archive name | `tests/e2e/signed-updater.e2e.ts` |
 | The console's states, refusals and recovery over fake `nsh/updater` and `updater-native` modules | `apps/desktop/src/updater.test.ts` |
 
 ## 9. Not verified
