@@ -1,4 +1,4 @@
-import { Text, View, type Accessor } from "nsh";
+import { Scroll, Text, View, type Accessor } from "nsh";
 import type { LoginState } from "../login";
 import { hostReadiness, type HostState, type RuntimeSlice } from "../readiness";
 import { shortcutState, type ShortcutState } from "../shortcut";
@@ -152,8 +152,9 @@ export interface ReadinessHullProps {
 export function ReadinessHull(props: ReadinessHullProps) {
   const readiness = hostReadiness();
   return (
-    <View class="flex-1 gap-3 p-6 bg-surface font-sans text-(length:--text-copy) text-ink">
-      <Text class="text-(length:--text-heading) font-semibold text-ink">{TITLE}</Text>
+    <View class="flex-1 bg-surface font-sans text-(length:--text-copy) text-ink">
+      <Scroll class="flex-1" contentClass="gap-3 p-6">
+        <Text class="text-(length:--text-heading) font-semibold text-ink">{TITLE}</Text>
       <View class="flex-row items-center gap-2">
         <View class="rounded-(--radius-full) bg-bubble px-2 py-1">
           <Text testID="host-state" class="text-(length:--text-label) font-semibold text-ink">
@@ -239,7 +240,10 @@ export function ReadinessHull(props: ReadinessHullProps) {
           })()}
         </View>
       </View>
-      <View class="flex-row gap-4 pt-2">
+      </Scroll>
+      {/* Hide and quit stay put: the console is accessory-sized and the
+          content above scrolls. */}
+      <View class="flex-row gap-4 border-t border-edge px-6 py-3">
         <View
           testID="hide"
           role="button"

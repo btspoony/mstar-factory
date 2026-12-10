@@ -25,11 +25,21 @@ const ACTIONS = ["检查更新", "重试完成更新", "重试撤回", "下载�
 
 test("the update panel offers exactly one action and accepts its press", async () => {
   const app = await open("./App.tsx", DESKTOP);
-  const texts = app.texts();
-  expect(texts).toContain("更新 (Updates)");
-  expect(texts.some((text) => text.startsWith("当前 / Current:"))).toBe(true);
-  expect(texts.some((text) => text.startsWith("锁定 / Lock:"))).toBe(true);
-  await app.waitUntil(() => app.texts().some((text) => text.startsWith("更新:")), { timeout: 15000 });
+  // The hull scrolls on the native viewport: bring the update panel into
+  // view, as a user would, before asserting and pressing it.
+  await app.scroll("id:updates", 800);
+  await app.waitUntil(
+    () => {
+      const texts = app.texts();
+      return (
+        texts.includes("更新 (Updates)") &&
+        texts.some((text) => text.startsWith("当前 / Current:")) &&
+        texts.some((text) => text.startsWith("锁定 / Lock:")) &&
+        texts.some((text) => text.startsWith("更新:"))
+      );
+    },
+    { timeout: 15000 },
+  );
   // The environment decides the resting state (in the headless runner the
   // app has no data directory, so mount settlement waits for 重试完成更新);
   // exactly one action is offered either way.
@@ -43,6 +53,7 @@ test("the update panel offers exactly one action and accepts its press", async (
 
 test("the panel action drives a real controller through check, download and restart", async () => {
   const app = await open("./probes/update-action/App.tsx", DESKTOP);
+  await app.scroll("id:updates", 800);
   await app.waitUntil(() => app.texts().some((text) => text.startsWith("更新:尚未检查")), { timeout: 15000 });
   await app.press("id:update-action");
   await app.waitUntil(() => app.texts().some((text) => text.startsWith("更新:发现新版本 0.2.0")), {
