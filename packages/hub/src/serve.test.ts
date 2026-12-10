@@ -586,6 +586,35 @@ describe("hub serveMain", () => {
     }
   });
 
+  it("refuses a stale snapshot generation before any runtime seam runs", async () => {
+    const calls: string[] = [];
+    const exits: number[] = [];
+    const errors: string[] = [];
+    vi.spyOn(console, "error").mockImplementation((line: string) => void errors.push(line));
+    const cleanup = ownSignals();
+    try {
+      const code = await serveMain({
+        assertRuntime: true,
+        env: { MSTAR_HUB_STATE_DIR: stateDir(), MSTAR_DSH_HOME: "/managed" },
+        exit: (value) => exits.push(value),
+        snapshotPins: [
+          { file: "headless.json", pin: APP_RELEASE_LOCK.dsh },
+          { file: "sdk.json", pin: "0.0.1-stale" },
+        ],
+        ...runtimeSeams(calls),
+      });
+
+      expect(code).toBe(1);
+      expect(exits).toEqual([1]);
+      expect(calls).toEqual([]);
+      expect(errors).toEqual([
+        `hub: VERSION_LOCK_MISMATCH: sdk.json: lock dsh ${APP_RELEASE_LOCK.dsh} != snapshot pin 0.0.1-stale`,
+      ]);
+    } finally {
+      cleanup();
+    }
+  });
+
   it("hands the owned Node executable to the dsh install and the guard", async () => {
     const calls: string[] = [];
     const seen: { install?: string; assert?: string } = {};

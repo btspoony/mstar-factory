@@ -49,7 +49,7 @@ import { createForemanEpisodeService, type ForemanEpisodeService } from "./forem
 import { EPISODE_BOUNDS, createResidentEpisode, type ResidentEpisode } from "./foreman-resident.ts";
 import { startServer, type AlarmAccess, type ServerHandle } from "./server.ts";
 import { installNodeRuntime, NODE_RUNTIME_PIN, type NodeRuntimeResult } from "./node-runtime.ts";
-import { APP_RELEASE_LOCK, releaseLockMismatch, type ReleasePins } from "./release-lock.ts";
+import { APP_RELEASE_LOCK, readSnapshotPins, releaseLockMismatch, type ReleasePins, type SnapshotPin } from "./release-lock.ts";
 import { createSigninService, platformOpenUrl, type SigninRuntime, type SigninService } from "./signin.ts";
 import { assertStateDirPath, ensureStateDir, resolveStateDir } from "./state-dir.ts";
 import { createStore } from "./store.ts";
@@ -867,6 +867,8 @@ export interface ServeOptions {
   readonly start?: typeof startListener;
   /** Defaults to the compiled pins; a test supplies a disagreeing pair to prove the refusal. */
   readonly lockPins?: ReleasePins;
+  /** Defaults to the four committed snapshot pins; a test supplies a stale generation. */
+  readonly snapshotPins?: readonly SnapshotPin[];
 }
 
 /** Residue a failed owner cleanup left behind: one redacted `hub: <label>: <path>` line per entry. */
@@ -992,12 +994,13 @@ export async function serveMain(options: ServeOptions): Promise<number> {
   // 1–2: the one shared state directory; nothing else is created when it is invalid.
   const state = resolveStateDir(env.MSTAR_HUB_STATE_DIR);
   if (!state.ok) return fail(`hub: ${state.code}: ${state.message}`);
-  // A lock that disagrees with either detailed pin is a build defect: refuse before the Node or dsh
-  // install, the managed home or the listener, so no runtime can run under a version the lock does
-  // not name.
+  // A lock that disagrees with either detailed pin, or with an independent snapshot pin, is a build
+  // defect: refuse before the Node or dsh install, the managed home or the listener, so no runtime
+  // can run under a version the lock does not name and no stale generation is installed first.
   const lockDrift = releaseLockMismatch(
     APP_RELEASE_LOCK,
     options.lockPins ?? { node: NODE_RUNTIME_PIN.version, dsh: DSH_PIN.version },
+    options.snapshotPins ?? readSnapshotPins(),
   );
   if (lockDrift !== undefined) return fail(`hub: VERSION_LOCK_MISMATCH: ${lockDrift}`);
   // Production lets the owned installer create and tighten the state directory under its lease: it

@@ -23,9 +23,14 @@ command.
   `VERSION_LOCK_MISMATCH`. Both `hub serve` and `hub runtime install` therefore refuse before a Node
   candidate runs or an archive is fetched. `serveMain` repeats the check against the compiled pins
   (`NODE_RUNTIME_PIN.version` and `DSH_PIN.version`) before the Node/dsh install, the managed home
-  and the listener, so a build compiled with disagreeing pins also refuses. `src/release-lock.test.ts`
-  asserts the lock agrees with the Node manifest, and `src/launcher.test.ts` proves that a mismatched,
-  malformed or incomplete lock executes no candidate and starts no download.
+  and the listener, so a build compiled with disagreeing pins also refuses. Both boundaries also read
+  the four independent snapshot pins (`$snapshot.pin` in `headless.json`, `sdk.json`, `console.json`
+  and the top-level `pin` in `sdk-closure.json`) and refuse a generation that does not equal the
+  lock's `dsh`, so a stale snapshot is rejected before the installer replaces a working dsh;
+  `SnapshotPin` input is injectable through `ServeOptions`. `src/release-lock.test.ts`
+  asserts the lock agrees with the Node manifest and the snapshot pins, and `src/launcher.test.ts`
+  proves that a mismatched, malformed, incomplete or stale lock executes no candidate and starts no
+  download.
 - One live Hub owns a state directory's control metadata through `hub.control.lock`, created
   exclusively with the serving pid and a random owner token (`0600`). A second live Hub refuses with
   `HUB_METADATA_BUSY`; a lock whose pid is gone is reclaimed only while the opened inode still

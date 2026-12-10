@@ -267,6 +267,7 @@ afterEach(() => {
 interface Fixture {
   readonly launcher: string;
   readonly lock: string;
+  readonly snapshots: string;
   readonly state: string;
   readonly tmp: string;
   readonly witness: string;
@@ -295,6 +296,12 @@ function buildFixture(target: string, lockNode: string, compact = false): Fixtur
   const digest = createHash("sha256").update(script).digest("hex");
   const archive = "a".repeat(64);
   const lock = join(pkg, "src", "release-lock.json");
+  const snapshots = join(pkg, "src", "dsh", "snapshots");
+  mkdirSync(snapshots, { recursive: true });
+  const shippedSnapshots = fileURLToPath(new URL("../src/dsh/snapshots/", import.meta.url));
+  for (const name of ["headless.json", "sdk.json", "console.json", "sdk-closure.json"]) {
+    copyFileSync(join(shippedSnapshots, name), join(snapshots, name));
+  }
   writeFileSync(join(pkg, "src", "node-runtime-release.txt"), `version 24.23.0\n${target} ${archive}\n${target}.node ${digest}\n`);
   const lockText = JSON.stringify(
     { appVersion: "0.1.0", node: lockNode, dsh: "0.2.3-alpha.3" },
@@ -331,7 +338,7 @@ function buildFixture(target: string, lockNode: string, compact = false): Fixtur
   symlinkSync(join("releases", `24.23.0-${archive}`), join(state, "runtime", "node"));
   const tmp = join(base, "tmp");
   mkdirSync(tmp, { mode: 0o700 });
-  return { launcher: join(pkg, "bin", "hub"), lock, state, tmp, witness };
+  return { launcher: join(pkg, "bin", "hub"), lock, snapshots, state, tmp, witness };
 }
 
 function execute(fixture: Fixture, argv: readonly string[]) {
@@ -377,6 +384,24 @@ if (hostTargetName !== undefined) {
       expect(run.status).toBe(1);
       expect(run.stderr).toContain("hub: RELEASE_LOCK_INVALID:");
       expect(existsSync(fixture.witness)).toBe(false);
+      expect(readdirSync(fixture.tmp)).toEqual([]);
+    });
+
+    it("refuses a stale snapshot pin before any Node candidate runs", () => {
+      const fixture = buildFixture(hostTargetName, "24.23.0");
+      const headless = join(fixture.snapshots, "headless.json");
+      const document = JSON.parse(readFileSync(headless, "utf8")) as { $snapshot: { pin: string } };
+      document.$snapshot.pin = "0.0.1-stale";
+      writeFileSync(headless, JSON.stringify(document));
+      const { dsh } = JSON.parse(readFileSync(fixture.lock, "utf8")) as { dsh: string };
+
+      const run = execute(fixture, ["runtime", "install"]);
+
+      expect(existsSync(fixture.witness)).toBe(false);
+      expect(run.status).toBe(1);
+      expect(run.stderr).toContain(`hub: VERSION_LOCK_MISMATCH: release lock dsh ${dsh} != snapshot`);
+      expect(run.stderr).toContain("headless.json");
+      expect(readdirSync(fixture.state).sort()).toEqual(["runtime"]);
       expect(readdirSync(fixture.tmp)).toEqual([]);
     });
 

@@ -72,15 +72,59 @@ export interface ReleasePins {
   readonly dsh: string;
 }
 
+/** One snapshot file's independent `dsh` pin; `undefined` when the file or the pin is absent. */
+export interface SnapshotPin {
+  readonly file: string;
+  readonly pin: string | undefined;
+}
+
+const SNAPSHOT_FILES = ["headless.json", "sdk.json", "console.json", "sdk-closure.json"] as const;
+
 /**
- * The consistency verdict over a lock and the pins compiled beside it: `undefined` when they agree,
- * otherwise every named disagreement, so a refusal reports the whole drift at once.
+ * Reads the four independent snapshot pins beside the lock (`$snapshot.pin` for the profiles, a
+ * top-level `pin` for the closure). A missing or unreadable file yields no pin, so it is reported as
+ * a mismatch instead of being skipped.
  */
-export function releaseLockMismatch(lock: AppReleaseLock, pins: ReleasePins): string | undefined {
-  const differences = [
-    { name: "node", locked: lock.node, pinned: pins.node },
-    { name: "dsh", locked: lock.dsh, pinned: pins.dsh },
-  ].filter((entry) => entry.locked !== entry.pinned);
-  if (differences.length === 0) return undefined;
-  return differences.map((entry) => `${entry.name}: lock ${entry.locked} != pin ${entry.pinned}`).join(", ");
+export function readSnapshotPins(
+  root: URL = new URL("./dsh/snapshots/", import.meta.url),
+): SnapshotPin[] {
+  return SNAPSHOT_FILES.map((file) => {
+    let pin: string | undefined;
+    try {
+      const document = JSON.parse(readFileSync(new URL(file, root), "utf8")) as Record<string, unknown>;
+      const snapshot = document["$snapshot"];
+      const value =
+        file === "sdk-closure.json"
+          ? document.pin
+          : typeof snapshot === "object" && snapshot !== null
+            ? (snapshot as Record<string, unknown>).pin
+            : undefined;
+      pin = typeof value === "string" ? value : undefined;
+    } catch {
+      pin = undefined;
+    }
+    return { file, pin };
+  });
+}
+
+/**
+ * The consistency verdict over a lock, the compiled pins beside it and the independent snapshot
+ * pins: `undefined` when they agree, otherwise every named disagreement, so a refusal reports the
+ * whole drift at once — including the snapshot file whose generation is stale.
+ */
+export function releaseLockMismatch(
+  lock: AppReleaseLock,
+  pins: ReleasePins,
+  snapshots: readonly SnapshotPin[] = [],
+): string | undefined {
+  const differences: string[] = [];
+  if (lock.node !== pins.node) differences.push(`node: lock ${lock.node} != pin ${pins.node}`);
+  if (lock.dsh !== pins.dsh) differences.push(`dsh: lock ${lock.dsh} != pin ${pins.dsh}`);
+  for (const snapshot of snapshots) {
+    if (snapshot.pin === lock.dsh) continue;
+    differences.push(
+      `${snapshot.file}: lock dsh ${lock.dsh} != snapshot pin ${snapshot.pin ?? "missing"}`,
+    );
+  }
+  return differences.length === 0 ? undefined : differences.join(", ");
 }

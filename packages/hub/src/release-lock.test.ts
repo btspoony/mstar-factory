@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { NODE_RUNTIME_PIN } from "./node-runtime.js";
-import { APP_RELEASE_LOCK, loadReleaseLock, parseReleaseLock, releaseLockMismatch } from "./release-lock.js";
+import { APP_RELEASE_LOCK, loadReleaseLock, parseReleaseLock, readSnapshotPins, releaseLockMismatch } from "./release-lock.js";
 
 describe("release lock", () => {
   it("pins the exact app, Node and dsh release", () => {
@@ -35,6 +35,40 @@ describe("release lock", () => {
     ).toBeUndefined();
     expect(releaseLockMismatch(APP_RELEASE_LOCK, { node: "24.23.1", dsh: "0.2.3-alpha.2" })).toBe(
       "node: lock 24.23.0 != pin 24.23.1, dsh: lock 0.2.3-alpha.3 != pin 0.2.3-alpha.2",
+    );
+  });
+
+  it("reads the four independent snapshot pins at the lock's dsh", () => {
+    const pins = readSnapshotPins();
+
+    expect(pins.map((entry) => entry.file)).toEqual([
+      "headless.json",
+      "sdk.json",
+      "console.json",
+      "sdk-closure.json",
+    ]);
+    expect(pins.map((entry) => entry.pin)).toEqual([
+      APP_RELEASE_LOCK.dsh,
+      APP_RELEASE_LOCK.dsh,
+      APP_RELEASE_LOCK.dsh,
+      APP_RELEASE_LOCK.dsh,
+    ]);
+  });
+
+  it("names the snapshot file whose generation is stale", () => {
+    expect(
+      releaseLockMismatch(
+        APP_RELEASE_LOCK,
+        { node: APP_RELEASE_LOCK.node, dsh: APP_RELEASE_LOCK.dsh },
+        [
+          { file: "headless.json", pin: APP_RELEASE_LOCK.dsh },
+          { file: "sdk.json", pin: "0.0.1-stale" },
+          { file: "console.json", pin: undefined },
+        ],
+      ),
+    ).toBe(
+      `sdk.json: lock dsh ${APP_RELEASE_LOCK.dsh} != snapshot pin 0.0.1-stale, ` +
+        `console.json: lock dsh ${APP_RELEASE_LOCK.dsh} != snapshot pin missing`,
     );
   });
 });
