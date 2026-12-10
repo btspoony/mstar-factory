@@ -23,7 +23,7 @@ Without a decision the first Rust commit decides it by default, and moving a car
 
 ## Alternatives considered
 
-- **A separate repository for the application.** Clean isolation by construction: no worktree of the main repository ever carries Rust. Lost because the application, the Hub and the nodes are now one Rust workspace sharing types, and a second repository turns every contract change into a cross-repository release. The sub-package gives the same build isolation without the repository boundary.
+- **A separate repository for the application.** Clean isolation by construction: no worktree of the main repository ever carries Rust. Lost because the application's TSX interface and linked Rust nshm crates share one versioned release contract, and a second repository turns every contract change into a cross-repository release. The sub-package gives the same build isolation without the repository boundary; the future in-process Hub and factory nodes remain `I-000297`, not an existing shared Rust workspace.
 - **Leave it as advice, record nothing.** The cheapest. Lost because the default is the problem: a Rust project created at the repository root becomes the cargo workspace, and the next contributor who builds it in a worktree recreates a multi-GB `target/` with no record saying why not to.
 - **A `target/` per worktree.** No shared lock, no cross-worktree cache invalidation, and every worktree can hold a different toolchain without interference. Lost on the disk and time it costs: each worktree compiles the whole dependency graph from cold and keeps its own copy of the output, which is the cost this record exists to remove.
 - **Electron, to avoid a Rust build altogether.** Already rejected in `proposed/architecture/2026-12-08-nsh-shell-and-runtime-ownership.md` for engine size and multi-process memory; the build-output cost is borne here instead.
@@ -35,14 +35,14 @@ Without a decision the first Rust commit decides it by default, and moving a car
 ## Acceptance criteria
 
 - A newly created worktree on which only adapter, documentation or harness work is done contains no `target/` directory and has not started cargo (no cargo process, no `.rustc_info.json` anywhere under the worktree).
-- Two worktrees running `cargo build --manifest-path apps/desktop/Cargo.toml` at the same time both write to the same `CARGO_TARGET_DIR`, and the second waits for cargo's lock rather than building into a private directory.
+- Two worktrees running `nsh package --target macos` from `apps/desktop` at the same time both write their Rust nshm build output to the same `CARGO_TARGET_DIR`, and the second waits for cargo's lock rather than building into a private directory.
 - After `git worktree remove <path>`, no file under the removed path survives and nothing was written inside the main checkout by the application build; `du` of the removed path fails because the path is gone.
 - CI produces, from one job, the pre-built application per target platform and the updater artifact with its signature; no developer machine holds the release signing key.
 
 ## Risks
 
 - **Lock contention on the shared target.** Two application builds serialize; the second waits. Borne by cargo's own lock, and by the fact that most worktrees are not building Rust at all.
-- **Different toolchains across worktrees.** A worktree pinned to a different Rust toolchain than its neighbour invalidates the shared artifacts and forces a rebuild for both. Mitigated by one `rust-toolchain.toml` in `apps/desktop` that every worktree carries; a toolchain bump is one deliberate change.
+- **Different toolchains across worktrees.** A worktree pinned to a different Rust toolchain than its neighbour invalidates the shared artifacts and forces a rebuild for both. No shared `rust-toolchain.toml` exists yet; establishing one is part of the pending shared-target proof, and a toolchain bump is one deliberate change.
 - **IDEs may ignore `CARGO_TARGET_DIR`.** An IDE that does not inherit the exported variable writes its own `target/` inside the worktree. Mitigated by the repository's editor settings naming the same directory, and by the acceptance criterion that catches a stray `target/`.
 - **Artifacts from removed worktrees accumulate in the shared directory.** Crates are keyed by source path, so a worktree's artifacts outlive it. Borne by an occasional `cargo clean` of `<repo>.target/`; the cost is one cold build, paid once per machine rather than once per worktree.
 - **The shared directory is now on the hot path.** With the Hub and the nodes in Rust, more worktrees build than before, so the lock is contended more often. Borne by the same lock; a second build waits rather than duplicating several GB.
