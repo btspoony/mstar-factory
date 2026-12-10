@@ -21,16 +21,16 @@ Without a decision the first Rust commit decides it by default, and moving a car
 - **JavaScript dependencies share one store.** The repository's package manager is pnpm, whose store is global and content-addressable — "If you depend on different versions of the dependency, only the files that differ are added to the store" (https://pnpm.io/motivation) — and worktrees link into it; no per-worktree store is configured.
 - **Worktree roots follow the harness convention and leave nothing behind.** Worktrees live under `../<repo>.worktrees/` (A-24). `git worktree remove` deletes the checkout and leaves no build product: the only product an application change produces is the shared `<repo>.target/`, which is not inside the worktree and is not deleted with it.
 
-## Consequences
-
-- Build output sharing still needs the proof of two parallel worktree builds against one target directory; CI packaging exists, but no live release has run on it.
-
 ## Alternatives considered
 
 - **A separate repository for the application.** Clean isolation by construction: no worktree of the main repository ever carries Rust. Lost because the application, the Hub and the nodes are now one Rust workspace sharing types, and a second repository turns every contract change into a cross-repository release. The sub-package gives the same build isolation without the repository boundary.
 - **Leave it as advice, record nothing.** The cheapest. Lost because the default is the problem: a Rust project created at the repository root becomes the cargo workspace, and the next contributor who builds it in a worktree recreates a multi-GB `target/` with no record saying why not to.
 - **A `target/` per worktree.** No shared lock, no cross-worktree cache invalidation, and every worktree can hold a different toolchain without interference. Lost on the disk and time it costs: each worktree compiles the whole dependency graph from cold and keeps its own copy of the output, which is the cost this record exists to remove.
 - **Electron, to avoid a Rust build altogether.** Already rejected in `proposed/architecture/2026-12-08-nsh-shell-and-runtime-ownership.md` for engine size and multi-process memory; the build-output cost is borne here instead.
+
+## Consequences
+
+- Build output sharing still needs the proof of two parallel worktree builds against one target directory; CI packaging exists, but no live release has run on it.
 
 ## Acceptance criteria
 
