@@ -75,8 +75,11 @@ carries the id and version, and `Contents/Resources/nsh/assets/nsh-updater.json`
 | `APPLE_NOTARY_KEYCHAIN_PROFILE`, or `APPLE_ID` + `APPLE_APP_SPECIFIC_PASSWORD` + `APPLE_TEAM_ID` | one notarization route |
 
 The workflow fails before packaging when a required secret is absent, imports the certificate
-into a temporary keychain, and removes the keychain and the key file on every exit. The local
-tests never read the real secret: they generate a throwaway key with `nsh keygen`.
+into a temporary keychain, and removes the keychain and the key file on every exit. Each secret
+is scoped to the steps that use it, and dependencies are installed and the local release tests run
+before the certificate import, so no install script or test executes beside an unlocked signing
+key or keychain. The local tests never read the real secret: they generate a throwaway key with
+`nsh keygen`.
 
 ### Key rotation is not supported
 
@@ -107,7 +110,9 @@ attempted.
 5. Publication is serialized across tags (one `release` concurrency group, `cancel-in-progress:
    false`), and immediately before `latest` moves the publish step lists the published releases
    again and refuses when any of them is not older than this tag. Two tags that pass the version
-   gate together therefore cannot move the moving update URL backward.
+   gate together therefore cannot move the moving update URL backward. Both that lookup and the
+   patch-base predecessor lookup use `--exclude-drafts`: an unpublished draft is not a release,
+   so it is neither a patch base nor a blocker for `latest`.
 
 The first release of a version chain legitimately has no patch: with no previous asset there is
 no delta, and the manifest installs the whole archive.
@@ -117,7 +122,8 @@ no delta, and the manifest installs the whole archive.
 The Hub publishes `hub.pid` and `hub.port` under `MSTAR_HUB_STATE_DIR` after its listener binds
 (mode `0600`, staged and renamed, the port first). The coordinator reads that pair from the
 absolute `MSTAR_HUB_STATE_DIR` the app process was started with, or from `<data dir>/hub-state`
-when it has none — the managed default is the only location allowed to be absent — and nothing
+when the variable is unset; an empty or relative value is `HUB_STATE_DIR_INVALID`. Whichever path
+is selected must exist and be readable before missing control files can mean "no Hub", and nothing
 else decides whether an update may restart the Hub:
 
 | Observation | Answer |
@@ -126,7 +132,8 @@ else decides whether an update may restart the Hub:
 | any of those counts above zero | `deferred`, code `HUB_ACTIVE_WORK`, and nothing is created — no backup, marker, helper or state directory |
 | recorded pid dead, port closed, nothing listening | the Hub is demonstrably gone; the install proceeds without a signal |
 | a timeout, a malformed `/status`, a live pid that answers nothing, or a pid that `lsof` does not report on the port | `HUB_CONTROL_UNVERIFIED` — an unverified Hub is never installed over |
-| no control pair, and the configured `MSTAR_HUB_STATE_DIR` is missing, is not a directory or is unreadable | `HUB_STATE_UNVERIFIED` — the Hub's location cannot be inspected, so it is never read as gone; a relative value is `HUB_STATE_DIR_INVALID` |
+| no control pair, and the selected state directory (managed default or configured) is missing, is not a directory or is unreadable | `HUB_STATE_UNVERIFIED` — the Hub's location cannot be inspected, so it is never read as gone; nothing is prepared. The managed default is created by the Hub's first start (I-000301 onboarding) |
+| no control pair, and the selected state directory exists and is readable | no Hub is running there; the install proceeds |
 | idle, and the recorded pid is the one `lsof` reports on the port | one SIGINT, then wait up to 5 s for the process to exit and the port to close; otherwise `HUB_DRAIN_TIMEOUT` |
 
 An update never force-stops active work: it reports the deferral, keeps the downloaded update,
@@ -166,12 +173,17 @@ The app that starts the installed version settles the attempt instead: `complete
 removes the attempt's private backup and clear the marker, health, install, cancel and expiry
 files. `cancelUpdate()` is the withdrawal for an install that never happened — `installAndRestart`
 refused, or the user changed their mind: it writes `updates/cancel.json`, the helper stops, and the
-attempt is settled the same way. It is also the recovery for an interrupted install — the app was
+attempt is settled the same way. Only this app's own marker is withdrawable: a marker whose `app`
+is another bundle answers `PENDING_APP_MISMATCH` before any cancel request, backup or health state
+is written. It is also the recovery for an interrupted install — the app was
 quit after `beginInstall()` and before the bundle was replaced, so the previous version starts
-again: `completeUpdate()` answers `PENDING_TARGET_MISMATCH` (or `PENDING_APP_MISMATCH`), the
-console offers 重试撤回 instead of a settlement that can never succeed, the withdrawal stops the
-helper that was waiting with no deadline, and a new preparation starts from a settled attempt.
-That path is proven by `a_relaunched_app_withdraws_an_interrupted_install_and_prepares_again`.
+again: `completeUpdate()` answers `PENDING_TARGET_MISMATCH`, the console offers 重试撤回 instead of
+a settlement that can never succeed, the withdrawal stops the helper that was waiting with no
+deadline, refreshes the report and clears the settled pending snapshot. A `PENDING_APP_MISMATCH`
+(the attempt belongs to another bundle) is reported with the settlement recovery and never offers
+a withdrawal. That same-bundle path is proven by
+`a_relaunched_app_withdraws_an_interrupted_install_and_prepares_again` and the foreign refusal by
+`cancellation_refuses_another_app_s_pending_update`.
 
 `updateStatus()` answers `idle`, `pending` or `rolled-back`. After a rollback the marker is gone,
 so `target` and `previousVersion` are null and `failedCopy`/`restored` come from
@@ -251,9 +263,9 @@ one Mach-O, capabilities) and does not run this file.
 | Proof | File |
 | --- | --- |
 | One app's whole update life — an active cell defers, the same Hub drains for a healthy install, and the next install that never starts is restored — against a real Hub child process, real throwaway bundles and the real helper | `ext/updater-native/src/coordinator/tests.rs` (`the_update_lifecycle_defers_drains_settles_and_rolls_back`) |
-| Deferral by cells, landings and episodes; the configured versus managed Hub state directory and its refusals; unresponsive and malformed Hubs; drain; delayed install; interrupted-install withdrawal; settlement and cancellation; failed copies; failed and unverifiable restores; archived rollback records; off-thread paths | `ext/updater-native/src/coordinator/tests.rs` |
+| Deferral by cells, landings and episodes; the fail-closed Hub association (managed and configured paths); unresponsive and malformed Hubs; drain; delayed install; interrupted-install withdrawal; foreign-marker withdrawal refusal; settlement and cancellation; failed copies; failed and unverifiable restores; archived rollback records; off-thread paths | `ext/updater-native/src/coordinator/tests.rs` |
 | The producer side of the manifest, patch and signature contract: `nsh update-manifest` output and a `node:crypto` check of the framed signature, not NSH's client verifier | `tests/release/update-manifest.test.ts` |
-| The release workflow's gates: version and lock parity, key verification, draft→publish, publication order across tags, secret scoping and cleanup | `tests/release/release-workflow.test.ts` |
+| The release workflow's gates: version and lock parity, key verification, draft-aware predecessor selection, draft→publish, publication order across tags, fail-closed secret check, and cleanup | `tests/release/release-workflow.test.ts` |
 | The packaged app's file set, version, updater config, capabilities and local archive name | `tests/e2e/signed-updater.e2e.ts` |
 | The console's states, refusals and recovery over fake `nsh/updater` and `updater-native` modules | `apps/desktop/src/updater.test.ts` |
 
@@ -275,6 +287,9 @@ one Mach-O, capabilities) and does not run this file.
 - No test launches `hub serve` and the app together: the native fixtures inject the Hub's state
   directory (the managed default or an absolute `MSTAR_HUB_STATE_DIR`), so "the app and the Hub
   resolve one directory" is proven at the path contract, not by two live processes sharing it.
+  Until a Hub has started there once, the fail-closed association refuses every update as
+  `HUB_STATE_UNVERIFIED`; establishing the managed directory is the I-000301 onboarding's job,
+  and no local fixture runs that flow.
 - Only an arm64 local package exists here. `x86_64` packages and cross-architecture patches are
   the runner's architecture in CI and were not built.
 - The packaged app is ad-hoc signed, so NSH's `codesign` acceptance of a staged update was not

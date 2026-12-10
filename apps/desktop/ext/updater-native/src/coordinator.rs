@@ -212,13 +212,14 @@ pub(crate) fn release_lock() -> Result<Value, Refusal> {
 /// The Hub's state directory: the absolute `MSTAR_HUB_STATE_DIR` the Hub itself was started with
 /// when this process has one, otherwise the managed `<data dir>/hub-state` beside this app's
 /// state. An empty or relative value is a named refusal, never a silent fallback: the Hub refuses
-/// the same values, so guessing would point the updater at a directory nothing writes.
+/// the same values, so guessing would point the updater at a directory nothing writes. Only an
+/// unset variable selects the managed default.
 fn hub_state_dir(support: &Path, configured: Option<String>) -> Result<(PathBuf, bool), Refusal> {
-    let Some(value) = configured.filter(|value| !value.trim().is_empty()) else {
+    let Some(value) = configured else {
         return Ok((support.join("hub-state"), false));
     };
     let path = PathBuf::from(value.trim());
-    if !path.is_absolute() || path.parent().is_none() {
+    if value.trim().is_empty() || !path.is_absolute() || path.parent().is_none() {
         return Err(Refusal::new(
             "HUB_STATE_DIR_INVALID",
             format!("MSTAR_HUB_STATE_DIR must be an absolute directory path, got {value:?}"),
@@ -227,29 +228,36 @@ fn hub_state_dir(support: &Path, configured: Option<String>) -> Result<(PathBuf,
     Ok((path, true))
 }
 
-/// The operator's Hub state directory must exist and be a readable directory: a configured path
-/// this app cannot inspect is not evidence that the Hub is gone, so it is never installed over.
-fn verify_hub_state_dir(dir: &Path) -> Result<(), Refusal> {
+/// The selected Hub state directory must exist and be a readable directory before its missing
+/// control files may mean "no Hub": an association this app cannot inspect — the managed default
+/// before the Hub has ever run there, or an operator path that is gone — is unverified, never a
+/// dead Hub, so nothing is installed over it.
+fn verify_hub_state_dir(dir: &Path, configured: bool) -> Result<(), Refusal> {
+    let name = if configured {
+        "MSTAR_HUB_STATE_DIR"
+    } else {
+        "the managed Hub state directory"
+    };
     let unverified = |reason: String| Refusal::new("HUB_STATE_UNVERIFIED", reason);
     let entry = match fs::metadata(dir) {
         Ok(entry) => entry,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             return Err(unverified(format!(
-                "MSTAR_HUB_STATE_DIR is {} but that directory does not exist",
+                "{name} {} does not exist: no Hub has published its control files there",
                 dir.display()
             )));
         }
-        Err(error) => return Err(unverified(format!("{}: {error}", dir.display()))),
+        Err(error) => return Err(unverified(format!("{name} {}: {error}", dir.display()))),
     };
     if !entry.is_dir() {
         return Err(unverified(format!(
-            "MSTAR_HUB_STATE_DIR {} is not a directory",
+            "{name} {} is not a directory",
             dir.display()
         )));
     }
     fs::read_dir(dir)
         .map(|_| ())
-        .map_err(|error| unverified(format!("{}: {error}", dir.display())))
+        .map_err(|error| unverified(format!("{name} {}: {error}", dir.display())))
 }
 
 /// What the Hub this machine runs is doing, and whether an update may restart it.
@@ -286,12 +294,10 @@ fn probe_hub(locator: &Locator, limits: &Limits) -> Result<Hub, Refusal> {
     let port = locator.hub_port();
     let pid = locator.hub_pid();
     if port.is_none() && pid.is_none() {
-        // Only the managed default may be absent as "no Hub": a state directory the operator
-        // configured is the Hub's authoritative location, so a path this app cannot inspect
-        // refuses instead of reading as a dead Hub.
-        if locator.hub_state_configured {
-            verify_hub_state_dir(&locator.hub_state)?;
-        }
+        // Missing control files only mean "no Hub" when the selected state directory itself is
+        // present and readable: an absent association is unverified, whichever path it is, so no
+        // update is prepared over a Hub this app cannot locate.
+        verify_hub_state_dir(&locator.hub_state, locator.hub_state_configured)?;
         return Ok(Hub::default());
     }
     if let Some(port) = port {
@@ -667,7 +673,8 @@ fn installed(marker: &Value, running: &(String, u64)) -> Result<(), Refusal> {
 }
 
 /// Cancels an attempt whose install never happened: the helper stops supervising, and the marker
-/// and its copy are settled instead of waiting for the next attempt.
+/// and its copy are settled instead of waiting for the next attempt. Only this app's own marker
+/// is withdrawable; another bundle's attempt refuses `PENDING_APP_MISMATCH` untouched.
 pub(crate) fn cancel(locator: &Locator, limits: &Limits) -> Value {
     match cancel_inner(locator, limits) {
         Ok(value) => value,
@@ -679,6 +686,18 @@ fn cancel_inner(locator: &Locator, limits: &Limits) -> Result<Value, Refusal> {
     let Some(marker) = read_json(&locator.marker())? else {
         return Ok(json!({ "status": "idle", "code": "NO_PENDING_UPDATE" }));
     };
+    // Another bundle's attempt is not this app's to withdraw: refuse before any cancel request,
+    // backup or health state is written for an app this process does not own.
+    let pending_app = marker.get("app").and_then(Value::as_str).unwrap_or_default();
+    if !same_path(pending_app, &locator.app) {
+        return Err(Refusal::new(
+            "PENDING_APP_MISMATCH",
+            format!(
+                "the pending update belongs to {pending_app}, not {}",
+                locator.app.display()
+            ),
+        ));
+    }
     let running = bundle_version(&locator.app).ok();
     if let Some(running) = &running
         && installed(&marker, running).is_ok()

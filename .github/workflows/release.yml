@@ -72,8 +72,9 @@ jobs:
           VERSION="${TAG#v}"
           # A failed lookup is not an empty release list: only a successful list may mean this is
           # the first release. A retried tag also skips itself, so its patch base stays the last
-          # other release.
-          if ! RELEASES="$(gh release list --limit 20 --json tagName --jq '.[].tagName' 2>"$RUNNER_TEMP/release-list.err")"; then
+          # other release. Drafts are excluded: an unpublished draft is not a release and cannot
+          # be a patch base.
+          if ! RELEASES="$(gh release list --exclude-drafts --limit 20 --json tagName --jq '.[].tagName' 2>"$RUNNER_TEMP/release-list.err")"; then
             echo "::error::Could not list releases: $(cat "$RUNNER_TEMP/release-list.err")"
             exit 1
           fi
@@ -153,6 +154,15 @@ jobs:
           echo "VERSION=$VERSION" >> "$GITHUB_ENV"
           if [ -n "$PREV_TAG" ]; then echo "PREV_TAG=$PREV_TAG" >> "$GITHUB_ENV"; fi
 
+      # Dependencies and the local release tests run before any signing material is unlocked: a
+      # dependency install script or a test can never read the imported key or the keychain.
+      - run: pnpm install --frozen-lockfile
+
+      - name: Check and run the local signed manifest and patch test
+        run: |
+          pnpm exec tsc --noEmit -p tests/release
+          pnpm exec vitest run tests/release
+
       - name: Import the Developer ID certificate
         env:
           APPLE_CERTIFICATE_BASE64: ${{ secrets.APPLE_CERTIFICATE_BASE64 }}
@@ -209,13 +219,6 @@ jobs:
           xcrun notarytool store-credentials "$PROFILE" \
             --apple-id "$APPLE_ID" --password "$APPLE_APP_SPECIFIC_PASSWORD" --team-id "$APPLE_TEAM_ID"
           echo "APPLE_NOTARY_PROFILE=$PROFILE" >> "$GITHUB_ENV"
-
-      - run: pnpm install --frozen-lockfile
-
-      - name: Check and run the local signed manifest and patch test
-        run: |
-          pnpm exec tsc --noEmit -p tests/release
-          pnpm exec vitest run tests/release
 
       - name: Package, sign, notarize, staple and assess the app
         env:
@@ -354,8 +357,9 @@ jobs:
           done
           # Publication is serialized across tags by the job's concurrency group, so the published
           # set can only have changed by another tag landing first. Re-check it here, immediately
-          # before `latest` moves: an older run must never supersede a newer published release.
-          if ! PUBLISHED="$(gh release list --limit 20 --json tagName --jq '.[].tagName' 2>"$RUNNER_TEMP/publish-list.err")"; then
+          # before `latest` moves: an older run must never supersede a newer published release. A
+          # draft is not published and cannot block this tag.
+          if ! PUBLISHED="$(gh release list --exclude-drafts --limit 20 --json tagName --jq '.[].tagName' 2>"$RUNNER_TEMP/publish-list.err")"; then
             echo "::error::Could not list published releases: $(cat "$RUNNER_TEMP/publish-list.err")"
             exit 1
           fi

@@ -24,7 +24,9 @@ Every secret below is required except the notarization pair, where one route mus
 The workflow fails before packaging when one is missing, and each secret is scoped to the steps
 that consume it: the certificate to the import, the notarization pair to the profile setup, the
 update key to manifest signing. Checkout, setup and `pnpm install` never inherit signing
-material, so no dependency install script can read it.
+material, so no dependency install script can read it. Dependencies are installed and the local
+release tests run before the certificate is imported, so no install script or test runs beside an
+unlocked signing key or keychain.
 
 | Secret | Value |
 |--------|-------|
@@ -64,7 +66,8 @@ The update key pair is created with `nsh keygen` (NSH 0.9.0). Commit only the `.
    immediately before `latest` moves the workflow lists the published releases again and refuses
    when any of them is not older than this tag. Two version tags pushed together therefore cannot
    move the moving update URL backward: the older run stops with a named error and leaves its
-   draft for the operator.
+   draft for the operator. Drafts are excluded from both that list and the patch-base lookup: an
+   unpublished draft is not a release, cannot be a patch base and cannot own or block `latest`.
 
 `nsh update-manifest` takes the current archives positionally and old ones through
 `--previous`; `--notes` is a file path. `--base-url` pins the asset URLs to
@@ -90,10 +93,12 @@ notes, archive URL/SHA-256/size, the delta's URL/SHA-256/size and the signature 
 `tests/release/release-workflow.test.ts` executes the workflow's own gate scripts under bash with
 stubbed `gh` and `security`: a failed release lookup fails the job instead of looking like a first
 release, strict semver rejects empty and leading-zero prerelease identifiers, a stale release lock
-stops the version gate, a manifest signed by another key fails verification, publication creates a
-draft before uploading and refuses an already-published tag, an older run cannot move `latest`
-backward once a newer release published, signing secrets are scoped to their steps, and cleanup
-removes the certificate and keychain even when import never finished.
+stops the version gate, a higher draft is never the patch base, a manifest signed by another key
+fails verification, publication creates a draft before uploading and refuses an already-published
+tag, an older run cannot move `latest` backward once a newer release published while a higher
+draft never blocks it, the fail-closed secret check refuses a missing secret, the signing secrets
+stay out of the job environment, and cleanup removes the certificate and keychain even when import
+never finished.
 
 ## Operator steps and limits
 

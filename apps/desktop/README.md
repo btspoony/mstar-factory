@@ -72,7 +72,7 @@ socket and disk work off the NSH engine thread (`tokio::task::spawn_blocking`).
 | Function | Answers |
 |----------|---------|
 | `releaseLock()` | `{ appVersion, node, dsh }`, the lock this build carries |
-| `hubStatus()` | `{ reachable, port, pid, activeCells, pendingLandings, activeEpisodes, code, reason }`; `code` is `HUB_CONTROL_UNVERIFIED` when `hub.pid` is not the process holding `hub.port`, or the Hub cannot be proven gone, `HUB_STATE_UNVERIFIED` when the configured state directory cannot be inspected, and `HUB_STATE_DIR_INVALID` when `MSTAR_HUB_STATE_DIR` is not absolute |
+| `hubStatus()` | `{ reachable, port, pid, activeCells, pendingLandings, activeEpisodes, code, reason }`; `code` is `HUB_CONTROL_UNVERIFIED` when `hub.pid` is not the process holding `hub.port`, or the Hub cannot be proven gone, `HUB_STATE_UNVERIFIED` when the selected state directory (managed default or configured) is missing or unreadable, and `HUB_STATE_DIR_INVALID` when `MSTAR_HUB_STATE_DIR` is set to an empty or relative value |
 | `prepareUpdate(target, build?)` | `{ status: "prepared" \| "deferred" \| "unavailable", code, reason }`; the target version is required |
 | `beginInstall()` | `{ status: "begun" \| "idle" \| "unavailable", code, reason }`; called immediately before `installAndRestart` |
 | `completeUpdate()` | `{ status: "cleared" \| "idle" \| "waiting" \| "unavailable", code, reason }` |
@@ -85,11 +85,14 @@ own `active.cells` (queued or landing cells; a landed `READY` cell is finished a
 queued, running and deferred wakes, human admissions and open resident episodes) — and touches
 nothing when it does. The episode count is the Hub's own, so an episode still running for a cell
 that is already `READY` defers the update too. The control pair is read from the absolute
-`MSTAR_HUB_STATE_DIR` this app process was started with, or from `<data dir>/hub-state` when it
-has none: the Hub, the CLI and this app must resolve the same directory. An explicitly configured
-directory that is missing, is not a directory or is unreadable refuses `HUB_STATE_UNVERIFIED`
-instead of reading as a dead Hub, and a relative value refuses `HUB_STATE_DIR_INVALID`; only the
-managed default may be absent and mean "no Hub". A Hub is otherwise only treated as absent when
+`MSTAR_HUB_STATE_DIR` this app process was started with, or from `<data dir>/hub-state` when the
+variable is unset: the Hub, the CLI and this app must resolve the same directory. Whichever path
+is selected must exist and be a readable directory before its missing control files may mean "no
+Hub": an absent, non-directory or unreadable association refuses `HUB_STATE_UNVERIFIED` and
+prepares nothing, so this app never installs over a Hub it cannot locate — the managed default is
+created by the Hub's first start (the in-app onboarding in I-000301 establishes it). An empty or
+relative `MSTAR_HUB_STATE_DIR` refuses `HUB_STATE_DIR_INVALID`. A Hub with a verifiable state
+directory is otherwise only treated as absent when
 its recorded pid is dead and its port is closed; a timeout, a malformed `/status` or a live pid
 that says nothing refuses `HUB_CONTROL_UNVERIFIED`, so an unresponsive Hub is never installed
 over. An
@@ -127,12 +130,16 @@ the attempt installed (`PENDING_TARGET_MISMATCH` and `PENDING_APP_MISMATCH` othe
 the helper to exit, then removes the attempt's private backup under `updates/backups/` and clears
 the marker. `cancelUpdate` is the withdrawal for an install that never happened —
 `installAndRestart` refused, or the user changed their mind: it writes `updates/cancel.json`, the
-helper stops, and the attempt is settled the same way. It is also the recovery for an interrupted
+helper stops, and the attempt is settled the same way. Only this app's own marker is withdrawable:
+a marker whose `app` is another bundle refuses `PENDING_APP_MISMATCH` before any cancel request,
+backup or health state is written. It is also the recovery for an interrupted
 install: when the app starts again after `beginInstall` but before the bundle was replaced,
-settlement refuses `PENDING_TARGET_MISMATCH` (`PENDING_APP_MISMATCH` for another bundle) and the
-console offers 重试撤回, because retrying a settlement that the running version can never satisfy
-would leave the helper waiting with no deadline. The withdrawal stops that helper and settles the
-attempt, and a new preparation — a new download included — can start. The backup removal is the one recursive
+settlement refuses `PENDING_TARGET_MISMATCH` and the console offers 重试撤回, because retrying a
+settlement that the running version can never satisfy would leave the helper waiting with no
+deadline. A `PENDING_APP_MISMATCH` (another bundle's pending update) is reported but offers no
+withdrawal; it keeps the settlement recovery. The withdrawal stops that helper and settles the
+attempt, refreshes `updateStatus()` and clears a pending report that is now idle, and a new
+preparation — a new download included — can start. The backup removal is the one recursive
 delete the coordinator performs, and only for a path proven to be its own: a child of
 `updates/backups`, this module's name, a real directory rather than a link, still resolving inside
 `updates/backups`, and the same inode that was inspected. The failed installed app and any path
@@ -142,9 +149,9 @@ rollback helper started — so a preparation that fails earlier (a drain timeout
 an unreadable bundle) leaves the last outcome visible as `rolled-back` instead of hiding it.
 
 Everything lives under `~/Library/Application Support/com.mstar-factory.desktop/`: `hub-state/`
-used only when the app has no `MSTAR_HUB_STATE_DIR` of its own (the Hub's supported state
-directory is the absolute value it was started with, read for `hub.pid` and `hub.port`) and
-`updates/`, which holds
+used when the app has no `MSTAR_HUB_STATE_DIR` of its own (the Hub's supported state directory is
+the absolute value it was started with, read for `hub.pid` and `hub.port`; either directory must
+already exist and be readable) and `updates/`, which holds
 the attempt's marker and health file, `backups/` while an attempt is open, `history/` of earlier
 rollback records, and `rollback.json` for the last restore. After a rollback the restored attempt keeps its
 own backup, and the failed copy beside the app, `updates/rollback.json` and `updates/history/`
@@ -191,9 +198,13 @@ After the app mounts, the shell settles the attempt with `completeUpdate()` (the
 keeps the rollback helper from restoring the backup is written only by the version the attempt
 installed), retryable from the panel as 重试完成更新 when it refuses or an ancillary read fails —
 settlement is attempted even then and runs on its own lifecycle, so an overlapping check can never
-suppress its error. A settlement that refuses the running bundle (`PENDING_TARGET_MISMATCH`,
-`PENDING_APP_MISMATCH`) is an interrupted install instead: the panel offers 重试撤回, and the
-successful withdrawal returns to idle so a fresh check can start. Both recovery operations are
+suppress its error. A settlement that refuses the running version (`PENDING_TARGET_MISMATCH`) is an
+interrupted install instead: the panel offers 重试撤回, and the successful withdrawal refreshes the
+report, clears the idle pending snapshot and returns to idle so a fresh check can start. Another
+bundle's pending update (`PENDING_APP_MISMATCH`) is reported but never offers a withdrawal — that
+attempt is not this app's to cancel. The initial interrupted state carries no withdrawal-failure
+detail (`recoveryCode`/`recoveryReason` stay null); only an actual cancellation refusal or
+rejection fills them. Both recovery operations are
 single-flight before their first await, so a second press of 重试完成更新 or 重试撤回 while one runs
 is ignored instead of running the same native mutation twice. The panel keeps the rollback/trial
 report visible after the settle that

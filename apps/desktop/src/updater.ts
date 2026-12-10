@@ -54,9 +54,10 @@ export interface RollbackStatus {
 
 /** What a failed step needs before the flow can be trusted again:
  * `settle` — the health write that commits a mounted update never
- * confirmed; `cancel` — an install failed or never landed and the native
- * attempt must be withdrawn (an interrupted install refuses settlement,
- * so retrying it can never succeed). `null` means no recovery pending. */
+ * confirmed, or a pending attempt that belongs to another bundle and is not
+ * this app's to withdraw; `cancel` — the install was interrupted before the
+ * bundle was replaced, so only a withdrawal can clear this app's attempt.
+ * `null` means no recovery pending. */
 export type RecoveryAction = "settle" | "cancel";
 
 /** The native coordinator's parsed and validated JSON answers; every
@@ -537,17 +538,18 @@ export function createUpdater(options: UpdaterOptions = {}): UpdaterControl {
     } catch (error) {
       if (mine !== mountGeneration) return;
       const refusal = namedError(error);
-      // An interrupted install refuses settlement by design: only the
-      // withdrawal that stops the waiting helper can clear the attempt.
-      const interrupted =
-        refusal.code === "PENDING_TARGET_MISMATCH" || refusal.code === "PENDING_APP_MISMATCH";
+      // An interrupted install refuses settlement by design: only the withdrawal that stops the
+      // waiting helper can clear this app's attempt. Another bundle's attempt is not this app's
+      // to withdraw, so it keeps the settlement recovery and never offers one.
+      const interrupted = refusal.code === "PENDING_TARGET_MISMATCH";
       set({
         status: "error",
         code: refusal.code,
         reason: `安装结果未能确认 / The install outcome is unconfirmed: ${refusal.reason}`,
         recovery: interrupted ? "cancel" : "settle",
-        recoveryCode: refusal.code,
-        recoveryReason: refusal.reason,
+        // No withdrawal has been attempted yet: only an actual refusal may claim one failed.
+        recoveryCode: interrupted ? null : refusal.code,
+        recoveryReason: interrupted ? null : refusal.reason,
       });
       return;
     }
@@ -584,13 +586,15 @@ export function createUpdater(options: UpdaterOptions = {}): UpdaterControl {
       return;
     }
     const code = settleAnswer.code ?? "UPDATE_SETTLE_FAILED";
+    const interrupted = code === "PENDING_TARGET_MISMATCH";
     set({
       status: "error",
       code,
       reason: settleAnswer.reason ?? null,
-      recovery: code === "PENDING_TARGET_MISMATCH" || code === "PENDING_APP_MISMATCH" ? "cancel" : "settle",
-      recoveryCode: settleAnswer.code ?? null,
-      recoveryReason: settleAnswer.reason ?? null,
+      recovery: interrupted ? "cancel" : "settle",
+      // Send no withdrawal-failure detail for a withdrawal that has not been attempted.
+      recoveryCode: interrupted ? null : (settleAnswer.code ?? null),
+      recoveryReason: interrupted ? null : (settleAnswer.reason ?? null),
     });
   }
 
@@ -628,11 +632,21 @@ export function createUpdater(options: UpdaterOptions = {}): UpdaterControl {
       });
       return;
     }
-    // A withdrawal after a failed restart returns to the retained download;
-    // after an interrupted install on a fresh launch there is none to retry,
-    // so the panel returns to idle where a new check can start.
+    // A withdrawal after a failed restart returns to the retained download; after an interrupted
+    // install on a fresh launch there is none to retry, so the panel returns to idle where a new
+    // check can start. The settled attempt must stop claiming pending: refresh the report, and
+    // clear it when the refresh fails — the successful withdrawal is the authority.
+    let fresh: RollbackStatus | null = null;
+    try {
+      const report = await fetchNative("updateStatus", "updateStatus", validateRollback);
+      fresh = report.status === "idle" ? null : report;
+    } catch {
+      // The attempt is gone even when its report cannot be read.
+    }
+    if (mine !== generation) return;
     set({
       status: state().updateVersion ? "ready" : "idle",
+      rollback: fresh,
       recovery: null,
       recoveryCode: null,
       recoveryReason: null,

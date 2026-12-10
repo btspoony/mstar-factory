@@ -39,8 +39,12 @@ impl Temp {
 
     fn locator(&self, app: &Path) -> Locator {
         let support = self.path.join("support");
+        let hub_state = support.join("hub-state");
+        // A Hub that has run leaves its state directory behind; a test that needs the association
+        // absent removes this directory first.
+        fs::create_dir_all(&hub_state).unwrap();
         Locator {
-            hub_state: support.join("hub-state"),
+            hub_state,
             hub_state_configured: false,
             support,
             app: app.to_path_buf(),
@@ -421,11 +425,16 @@ fn the_operator_hub_state_dir_wins_over_the_managed_default() {
     assert_eq!(custom, (PathBuf::from("/operator/hub"), true));
     let managed = hub_state_dir(Path::new("/managed"), None).unwrap();
     assert_eq!(managed, (PathBuf::from("/managed/hub-state"), false));
-    // An empty or whitespace-only value is not a configured directory, as the Hub itself reads it.
-    assert_eq!(
-        hub_state_dir(Path::new("/managed"), Some("  ".to_owned())).unwrap(),
-        (PathBuf::from("/managed/hub-state"), false)
-    );
+    // An empty or whitespace-only value is the Hub's own startup error, not "use the default".
+    for value in [String::new(), "  ".to_owned()] {
+        assert_eq!(
+            hub_state_dir(Path::new("/managed"), Some(value.clone()))
+                .unwrap_err()
+                .code,
+            "HUB_STATE_DIR_INVALID",
+            "{value:?}"
+        );
+    }
     // A relative value is the Hub's own startup error, never a silent fallback.
     assert_eq!(
         hub_state_dir(Path::new("/managed"), Some("hub-state".to_owned()))
@@ -487,15 +496,36 @@ fn a_configured_hub_state_dir_that_is_not_a_directory_refuses() {
 }
 
 #[test]
-fn an_absent_managed_hub_state_dir_is_a_supported_no_hub_case() {
+fn an_absent_managed_hub_state_dir_refuses_instead_of_absent() {
     let root = temp("managed-absent");
     let app = app_at(&root, "0.0.9", 1);
     let locator = root.locator(&app);
-    assert!(!locator.hub_state.exists());
+    // The Hub has never published a control directory here: the association is unverified, so
+    // this app cannot prove no Hub is running.
+    fs::remove_dir_all(&locator.hub_state).unwrap();
+
+    let answer = prepare(&locator, &limits(), "0.1.0", None);
+    let status = hub_status(&locator, &limits());
+
+    assert_eq!(answer["status"], "unavailable");
+    assert_eq!(answer["code"], "HUB_STATE_UNVERIFIED");
+    assert!(!locator.updates().exists(), "nothing is created");
+    assert_eq!(status["status"], "refused");
+    assert_eq!(status["code"], "HUB_STATE_UNVERIFIED");
+}
+
+#[test]
+fn a_managed_hub_state_dir_without_control_files_is_no_hub() {
+    let root = temp("managed-empty");
+    let app = app_at(&root, "0.0.9", 1);
+    let locator = root.locator(&app);
+    assert!(locator.hub_state.is_dir());
+    assert!(!locator.hub_state.join("hub.pid").exists());
 
     let answer = prepare(&locator, &limits(), "0.1.0", None);
 
     assert_eq!(answer["status"], "prepared", "{answer}");
+    assert_eq!(cancel(&locator, &limits())["status"], "cancelled");
 }
 
 // --- The drain and the refusals -----------------------------------------------------
@@ -808,6 +838,21 @@ fn settlement_refuses_another_app_s_pending_update() {
     assert_eq!(refused["status"], "unavailable");
     assert_eq!(refused["code"], "PENDING_APP_MISMATCH");
     assert!(locator.marker().exists());
+}
+
+#[test]
+fn cancellation_refuses_another_app_s_pending_update() {
+    let root = temp("cancel-other-app");
+    let app = app_at(&root, "0.0.9", 1);
+    let locator = root.locator(&app);
+    write_marker(&locator, &root.path().join("Other.app"), "0.1.0", None);
+
+    let refused = cancel(&locator, &limits());
+
+    assert_eq!(refused["status"], "unavailable", "{refused}");
+    assert_eq!(refused["code"], "PENDING_APP_MISMATCH");
+    assert!(locator.marker().exists(), "another bundle's marker is untouched");
+    assert!(!locator.cancel().exists(), "no cancellation request was written");
 }
 
 #[test]

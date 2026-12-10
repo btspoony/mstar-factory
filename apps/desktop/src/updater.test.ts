@@ -510,31 +510,34 @@ test("a restored rollback stays visible after the settle that reports it", async
 });
 
 test("an interrupted install on relaunch offers the withdrawal, not an endless settle retry", async () => {
-  for (const code of ["PENDING_TARGET_MISMATCH", "PENDING_APP_MISMATCH"]) {
-    const { native } = fakeNative({
-      updateStatus: () => Promise.resolve(json(REAL_PENDING_ROLLBACK)),
-      completeUpdate: () =>
-        Promise.resolve(json({ status: "unavailable", code, reason: "the previous bundle runs again" })),
-    });
-    const control = createUpdater({ updater: fakeUpdater(), native });
-    await control.onAppMount();
-    expect(control.state().status, code).toBe("error");
-    expect(control.state().code, code).toBe(code);
-    // Settlement can never confirm this attempt: the offered action is the withdrawal.
-    expect(control.state().recovery, code).toBe("cancel");
-    await control.withdraw();
-    expect(control.state().recovery, code).toBeNull();
-    // A fresh launch holds no downloaded update to restart into.
-    expect(control.state().status, code).toBe("idle");
-    // With the attempt withdrawn, the check is no longer blocked by the failed settle.
-    await control.check();
-    expect(control.state().status, code).toBe("idle");
-  }
+  const { native } = fakeNative({
+    updateStatus: () => Promise.resolve(json(REAL_PENDING_ROLLBACK)),
+    completeUpdate: () =>
+      Promise.resolve(
+        json({ status: "unavailable", code: "PENDING_TARGET_MISMATCH", reason: "the previous bundle runs again" }),
+      ),
+  });
+  const control = createUpdater({ updater: fakeUpdater(), native });
+  await control.onAppMount();
+  expect(control.state().status).toBe("error");
+  expect(control.state().code).toBe("PENDING_TARGET_MISMATCH");
+  // Settlement can never confirm this attempt: the offered action is the withdrawal.
+  expect(control.state().recovery).toBe("cancel");
+  // The refusal is the install's; no withdrawal has been attempted, so none is reported failed.
+  expect(control.state().recoveryCode).toBeNull();
+  expect(control.state().recoveryReason).toBeNull();
+  await control.withdraw();
+  expect(control.state().recovery).toBeNull();
+  // A fresh launch holds no downloaded update to restart into.
+  expect(control.state().status).toBe("idle");
+  // With the attempt withdrawn, the check is no longer blocked by the failed settle.
+  await control.check();
+  expect(control.state().status).toBe("idle");
 
   // The retained download of a failed restart is still offered as 立即重启安装.
   const found = fakeUpdater({ checkForUpdate: () => Promise.resolve(UPDATE) });
   let cancelMode: "refuse" | "ok" = "refuse";
-  const { native } = fakeNative({
+  const retained = fakeNative({
     cancelUpdate: () =>
       Promise.resolve(
         json(
@@ -544,15 +547,71 @@ test("an interrupted install on relaunch offers the withdrawal, not an endless s
         ),
       ),
   });
-  const control = createUpdater({ updater: found, native });
-  await reachReady(control);
+  const ready = createUpdater({ updater: found, native: retained.native });
+  await reachReady(ready);
   found.failInstall({ code: "ERR_REPLACE_FAILED", message: "replace failed" });
-  await control.restart();
-  expect(control.state().recovery).toBe("cancel");
+  await ready.restart();
+  // A refused withdrawal is the only case that reports one: both refusals are preserved.
+  expect(ready.state().recovery).toBe("cancel");
+  expect(ready.state().recoveryCode).toBe("WITHDRAW_REFUSED");
   cancelMode = "ok";
+  await ready.withdraw();
+  expect(ready.state().status).toBe("ready");
+  expect(ready.state().updateVersion).toBe("0.2.0");
+});
+
+test("another bundle's pending update offers no withdrawal", async () => {
+  const { native, calls } = fakeNative({
+    updateStatus: () => Promise.resolve(json(REAL_PENDING_ROLLBACK)),
+    completeUpdate: () =>
+      Promise.resolve(json({ status: "unavailable", code: "PENDING_APP_MISMATCH", reason: "another bundle" })),
+  });
+  const control = createUpdater({ updater: fakeUpdater(), native });
+  await control.onAppMount();
+  expect(control.state().code).toBe("PENDING_APP_MISMATCH");
+  // Only this app's own marker is withdrawable: the foreign attempt keeps the settle recovery.
+  expect(control.state().recovery).toBe("settle");
   await control.withdraw();
-  expect(control.state().status).toBe("ready");
-  expect(control.state().updateVersion).toBe("0.2.0");
+  expect(calls.filter((call) => call.method === "cancelUpdate")).toHaveLength(0);
+});
+
+test("a same-bundle withdrawal clears the settled pending report", async () => {
+  let cancelled = false;
+  const settled = fakeNative({
+    updateStatus: () => Promise.resolve(json(cancelled ? REAL_IDLE_ROLLBACK : REAL_PENDING_ROLLBACK)),
+    completeUpdate: () =>
+      Promise.resolve(json({ status: "unavailable", code: "PENDING_TARGET_MISMATCH", reason: "old bundle" })),
+    cancelUpdate: () => {
+      cancelled = true;
+      return Promise.resolve(json({ status: "cancelled" }));
+    },
+  });
+  const control = createUpdater({ updater: fakeUpdater(), native: settled.native });
+  await control.onAppMount();
+  expect(control.state().rollback?.status).toBe("pending");
+  await control.withdraw();
+  expect(control.state().rollback).toBeNull();
+  expect(settled.calls.filter((call) => call.method === "updateStatus")).toHaveLength(2);
+
+  // An unreadable report after a successful withdrawal is cleared, not kept: the withdrawal is
+  // the authority that the attempt is gone.
+  let reads = 0;
+  const unreadable = fakeNative({
+    updateStatus: () => {
+      reads += 1;
+      return reads === 1
+        ? Promise.resolve(json(REAL_PENDING_ROLLBACK))
+        : Promise.reject({ code: "STATE_UNREADABLE", message: "state directory locked" });
+    },
+    completeUpdate: () =>
+      Promise.resolve(json({ status: "unavailable", code: "PENDING_TARGET_MISMATCH", reason: "old bundle" })),
+  });
+  const control2 = createUpdater({ updater: fakeUpdater(), native: unreadable.native });
+  await control2.onAppMount();
+  expect(control2.state().rollback?.status).toBe("pending");
+  await control2.withdraw();
+  expect(control2.state().rollback).toBeNull();
+  expect(control2.state().recovery).toBeNull();
 });
 
 test("a repeated settle activation runs one native settlement", async () => {
