@@ -1,0 +1,833 @@
+//! The native side of the signed whole-app updater: the release lock, the Hub drain, the backup
+//! every install keeps and the rollback helper that restores it when the new app never starts.
+//!
+//! TSX keeps no filesystem, process or network grants: this module owns the loopback Hub reads,
+//! the state under the app's data directory, and the helper process. It answers with JSON text
+//! (`src/updater.ts` parses it) and refuses with a named code rather than a bare message, so the
+//! console can say what happened and the update stays a decision the user can take again.
+
+use std::{
+    fs,
+    io::Write,
+    net::{Ipv4Addr, SocketAddr, TcpStream},
+    os::unix::{
+        fs::PermissionsExt,
+        process::CommandExt,
+    },
+    path::{Component, Path, PathBuf},
+    process::{Command, Stdio},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+
+use serde_json::{json, Value};
+
+/// The rollback helper, written into the update state directory before each install.
+const ROLLBACK_SH: &str = include_str!("rollback.sh");
+
+/// The one app release lock (`packages/hub/src/release-lock.json`): read at build time, so the
+/// app, the Hub and the runtimes it installs cannot drift apart without a compile.
+const RELEASE_LOCK: &str = include_str!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../../../packages/hub/src/release-lock.json"
+));
+
+/// The system tools the coordinator runs, by absolute path: a PATH the app did not choose must
+/// never decide which `ditto` or `kill` runs.
+const CURL: &str = "/usr/bin/curl";
+const DITTO: &str = "/usr/bin/ditto";
+const PLUTIL: &str = "/usr/bin/plutil";
+const LSOF: &str = "/usr/sbin/lsof";
+const KILL: &str = "/bin/kill";
+const PS: &str = "/bin/ps";
+const SH: &str = "/bin/sh";
+
+/// The rights and bounds of one attempt. Production uses [`Limits::default`]; the tests shorten
+/// the waits and turn the relaunch off.
+#[derive(Debug, Clone)]
+pub(crate) struct Limits {
+    /// One loopback request to the Hub.
+    pub http: Duration,
+    /// How long the Hub may take to exit after its SIGINT and release the port.
+    pub drain: Duration,
+    /// How long the rollback helper may take to exit once it sees the health file.
+    pub settle: Duration,
+    /// The helper's patience, in seconds, before it restores the backup.
+    pub restore: u32,
+    /// Whether the helper relaunches the restored app (the tests restore a throwaway bundle).
+    pub relaunch: bool,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            http: Duration::from_secs(1),
+            drain: Duration::from_secs(5),
+            settle: Duration::from_secs(5),
+            restore: 60,
+            relaunch: true,
+        }
+    }
+}
+
+/// Where this app keeps its state: the data directory itself, the Hub's state beside it, and the
+/// app bundle an update replaces.
+#[derive(Debug, Clone)]
+pub(crate) struct Locator {
+    pub support: PathBuf,
+    pub hub_state: PathBuf,
+    pub app: PathBuf,
+}
+
+impl Locator {
+    /// This app's directories and bundle, or the named refusal when it runs outside them.
+    pub(crate) fn detect() -> Result<Self, Refusal> {
+        let support = nsh_core::data_dir().ok_or_else(|| {
+            Refusal::new("UPDATE_UNAVAILABLE", "this build has no data directory")
+        })?;
+        let app = std::env::current_exe()
+            .ok()
+            .and_then(|exe| bundle_of(&exe))
+            .ok_or_else(|| {
+                Refusal::new(
+                    "UPDATE_UNAVAILABLE",
+                    "this build runs outside an installed app bundle",
+                )
+            })?;
+        Ok(Self {
+            hub_state: support.join("hub-state"),
+            support,
+            app,
+        })
+    }
+
+    fn updates(&self) -> PathBuf {
+        self.support.join("updates")
+    }
+
+    fn backups(&self) -> PathBuf {
+        self.updates().join("backups")
+    }
+
+    fn marker(&self) -> PathBuf {
+        self.updates().join("pending.json")
+    }
+
+    fn health(&self) -> PathBuf {
+        self.updates().join("health.json")
+    }
+
+    fn rollback(&self) -> PathBuf {
+        self.updates().join("rollback.json")
+    }
+
+    fn helper(&self) -> PathBuf {
+        self.updates().join("rollback.sh")
+    }
+
+    fn hub_port(&self) -> Option<u16> {
+        read_trimmed(&self.hub_state.join("hub.port"))?.parse().ok()
+    }
+
+    fn hub_pid(&self) -> Option<u32> {
+        read_trimmed(&self.hub_state.join("hub.pid"))?.parse().ok()
+    }
+}
+
+/// A refusal: the code TSX switches on, and what a person is told.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Refusal {
+    pub code: &'static str,
+    pub reason: String,
+}
+
+impl Refusal {
+    fn new(code: &'static str, reason: impl Into<String>) -> Self {
+        Self {
+            code,
+            reason: reason.into(),
+        }
+    }
+}
+
+// --- The release lock ---------------------------------------------------------------
+
+/// The release lock as TSX reads it: `{ appVersion, node, dsh }`.
+pub(crate) fn release_lock() -> Result<Value, Refusal> {
+    let lock: Value = serde_json::from_str(RELEASE_LOCK)
+        .map_err(|e| Refusal::new("RELEASE_LOCK_INVALID", format!("release lock: {e}")))?;
+    let field = |key: &str| {
+        lock.get(key)
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .ok_or_else(|| {
+                Refusal::new(
+                    "RELEASE_LOCK_INVALID",
+                    format!("release lock: {key} is not a string"),
+                )
+            })
+    };
+    Ok(json!({
+        "appVersion": field("appVersion")?,
+        "node": field("node")?,
+        "dsh": field("dsh")?,
+    }))
+}
+
+// --- The Hub ------------------------------------------------------------------------
+
+/// What the Hub this machine runs is doing, and whether an update may restart it.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Hub {
+    port: Option<u16>,
+    pid: Option<u32>,
+    reachable: bool,
+    active_cells: usize,
+    pending_landings: usize,
+    /// The pids `lsof` reports for the port: the recorded pid is trusted only when it is the one.
+    listeners: Vec<u32>,
+}
+
+impl Hub {
+    fn busy(&self) -> bool {
+        self.active_cells > 0 || self.pending_landings > 0
+    }
+
+    /// Whether the recorded pid is the process holding the port: a stale or reused pid would
+    /// signal an unrelated process, so anything else is refused instead.
+    fn verified(&self) -> bool {
+        self.pid.is_some_and(|pid| self.listeners == [pid])
+    }
+}
+
+/// `GET /health` and `GET /status` of the Hub the port file names.
+///
+/// A pair whose port answers nothing is stale and reported as no Hub, never as the pid the file
+/// still names: an unreachable Hub is exactly the case an update may proceed in.
+fn probe_hub(locator: &Locator, limits: &Limits) -> Result<Hub, Refusal> {
+    let Some(port) = locator.hub_port() else {
+        return Ok(Hub::default());
+    };
+    if get_json(port, "/health", limits).is_err() {
+        return Ok(Hub {
+            port: Some(port),
+            ..Hub::default()
+        });
+    }
+    let status = get_json(port, "/status", limits).map_err(|e| {
+        Refusal::new(
+            "HUB_STATUS_UNREADABLE",
+            format!("the Hub answered /health but not /status: {e}"),
+        )
+    })?;
+    Ok(Hub {
+        port: Some(port),
+        pid: locator.hub_pid(),
+        listeners: listener_pids(port).unwrap_or_default(),
+        reachable: true,
+        active_cells: status
+            .get("cells")
+            .and_then(Value::as_array)
+            .map(|cells| {
+                cells
+                    .iter()
+                    .filter(|cell| cell.get("state").and_then(Value::as_str) != Some("SHIPPED"))
+                    .count()
+            })
+            .unwrap_or(0),
+        pending_landings: status
+            .get("pending")
+            .and_then(Value::as_array)
+            .map(Vec::len)
+            .unwrap_or(0),
+    })
+}
+
+/// The Hub as TSX reads it: `{ status, reachable, port, pid, activeCells, pendingLandings, code,
+/// reason }`.
+pub(crate) fn hub_status(locator: &Locator, limits: &Limits) -> Value {
+    match probe_hub(locator, limits) {
+        Ok(hub) => {
+            let unverified = hub.reachable && !hub.verified();
+            json!({
+                "status": "ok",
+                "reachable": hub.reachable,
+                "port": hub.port,
+                "pid": if unverified { Value::Null } else { json!(hub.pid) },
+                "activeCells": hub.active_cells,
+                "pendingLandings": hub.pending_landings,
+                "code": if unverified { json!("HUB_CONTROL_UNVERIFIED") } else { Value::Null },
+                "reason": if unverified {
+                    json!(format!(
+                        "hub.pid does not name the process listening on port {:?} ({:?})",
+                        hub.port, hub.listeners
+                    ))
+                } else {
+                    Value::Null
+                },
+            })
+        }
+        Err(refusal) => json!({
+            "status": "refused",
+            "reachable": false,
+            "port": locator.hub_port(),
+            "pid": Value::Null,
+            "activeCells": 0,
+            "pendingLandings": 0,
+            "code": refusal.code,
+            "reason": refusal.reason,
+        }),
+    }
+}
+
+/// The pid that holds the listening socket of `port`, as `lsof` reports it.
+fn listener_pids(port: u16) -> Result<Vec<u32>, String> {
+    let out = Command::new(LSOF)
+        .arg("-nP")
+        .arg(format!("-iTCP:{port}"))
+        .arg("-sTCP:LISTEN")
+        .arg("-t")
+        .output()
+        .map_err(|e| format!("lsof: {e}"))?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    Ok(text
+        .lines()
+        .filter_map(|line| line.trim().parse().ok())
+        .collect())
+}
+
+/// Sends one SIGINT to the Hub the port file names, and waits for it to exit and release the port.
+///
+/// The recorded pid is only trusted when it is the process holding the port: a stale or reused
+/// pid would kill an unrelated process, so a pair that does not agree is refused instead.
+fn drain_hub(hub: &Hub, limits: &Limits) -> Result<(), Refusal> {
+    let port = hub
+        .port
+        .ok_or_else(|| Refusal::new("HUB_CONTROL_UNVERIFIED", "the Hub published no port"))?;
+    let pid = hub
+        .pid
+        .ok_or_else(|| Refusal::new("HUB_CONTROL_UNVERIFIED", "the Hub published no pid"))?;
+    if !hub.verified() {
+        return Err(Refusal::new(
+            "HUB_CONTROL_UNVERIFIED",
+            format!(
+                "hub.pid names {pid}, but port {port} is held by {:?}",
+                hub.listeners
+            ),
+        ));
+    }
+    let signalled = Command::new(KILL)
+        .arg("-INT")
+        .arg(pid.to_string())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|status| status.success())
+        .unwrap_or(false);
+    if !signalled {
+        return Err(Refusal::new(
+            "HUB_CONTROL_UNVERIFIED",
+            format!("could not send SIGINT to the Hub ({pid})"),
+        ));
+    }
+    let deadline = Instant::now() + limits.drain;
+    while Instant::now() < deadline {
+        if !alive(pid) && port_closed(port) {
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    Err(Refusal::new(
+        "HUB_DRAIN_TIMEOUT",
+        format!(
+            "the Hub ({pid}) did not exit within {}s of its SIGINT",
+            limits.drain.as_secs()
+        ),
+    ))
+}
+
+// --- The update ---------------------------------------------------------------------
+
+/// Prepares one install: defers while the Hub works, drains it when it is idle, then keeps the
+/// rollback path the new app settles or the helper restores.
+///
+/// Nothing is copied, marked or started when the answer is `deferred` or `unavailable`.
+pub(crate) fn prepare(
+    locator: &Locator,
+    limits: &Limits,
+    target: Option<String>,
+) -> Value {
+    match prepare_inner(locator, limits, target) {
+        Ok(value) => value,
+        Err(refusal) => json!({
+            "status": "unavailable",
+            "code": refusal.code,
+            "reason": refusal.reason,
+        }),
+    }
+}
+
+fn prepare_inner(locator: &Locator, limits: &Limits, target: Option<String>) -> Result<Value, Refusal> {
+    if !locator.app.is_dir() || locator.app.extension() != Some("app".as_ref()) {
+        return Err(Refusal::new(
+            "UPDATE_UNAVAILABLE",
+            format!("{} is not an app bundle", locator.app.display()),
+        ));
+    }
+    let hub = probe_hub(locator, limits)?;
+    if hub.busy() {
+        return Ok(json!({
+            "status": "deferred",
+            "code": "HUB_ACTIVE_WORK",
+            "reason": format!(
+                "the Hub has {} active cell(s) and {} pending landing(s)",
+                hub.active_cells, hub.pending_landings
+            ),
+        }));
+    }
+    if hub.reachable {
+        drain_hub(&hub, limits)?;
+    }
+    let running = bundle_version(&locator.app)?;
+    let updates = locator.updates();
+    let backups = locator.backups();
+    private_dir(&updates)?;
+    abandon_stale(locator)?;
+    private_dir(&backups)?;
+    let stamp = unique_stamp();
+    let name = locator
+        .app
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "app.app".to_owned());
+    let backup = backups.join(format!("{stamp}-{name}"));
+    copy_tree(&locator.app, &backup)?;
+    let marker = locator.marker();
+    let previous = format!("{} {}", running.0, running.1);
+    let pending = json!({
+        "target": target,
+        "previousVersion": running.0,
+        "previousBuild": running.1,
+        "app": locator.app.to_string_lossy(),
+        "backup": backup.to_string_lossy(),
+        "health": locator.health().to_string_lossy(),
+        "helper": Value::Null,
+    });
+    write_json(&marker, &pending)?;
+    // The script and the marker exist before the helper starts: the helper reads both.
+    fs::write(locator.helper(), ROLLBACK_SH)
+        .map_err(|e| Refusal::new("HELPER_UNWRITABLE", format!("rollback helper: {e}")))?;
+    let failed = failed_copy(&locator.app, &stamp);
+    let helper = Command::new(SH)
+        .arg(locator.helper())
+        .arg(&locator.app)
+        .arg(&backup)
+        .arg(locator.health())
+        .arg(locator.rollback())
+        .arg(&failed)
+        .arg(&previous)
+        .arg(&marker)
+        .arg(limits.restore.to_string())
+        .arg(if limits.relaunch { "yes" } else { "no" })
+        // Its own process group: the app's quit, and the install that follows, must not end it.
+        .process_group(0)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| Refusal::new("HELPER_UNSPAWNABLE", format!("rollback helper: {e}")))?;
+    let mut pending = pending;
+    pending["helper"] = json!(helper.id());
+    write_json(&marker, &pending).map_err(|e| {
+        let _ = Command::new(KILL).arg("-TERM").arg(helper.id().to_string()).status();
+        e
+    })?;
+    Ok(json!({
+        "status": "prepared",
+        "code": Value::Null,
+        "reason": Value::Null,
+        "target": target,
+        "backup": backup.to_string_lossy(),
+    }))
+}
+
+/// Settles a started update: the health file that keeps the helper from restoring, then the
+/// marker and the backup it guarded.
+///
+/// The health file is written only for the app this update installed: an old app that still runs,
+/// or a bundle whose version is not the update's, leaves the rollback state alone.
+pub(crate) fn complete(locator: &Locator, limits: &Limits) -> Value {
+    match complete_inner(locator, limits) {
+        Ok(value) => value,
+        Err(refusal) => json!({
+            "status": "unavailable",
+            "code": refusal.code,
+            "reason": refusal.reason,
+        }),
+    }
+}
+
+fn complete_inner(locator: &Locator, limits: &Limits) -> Result<Value, Refusal> {
+    let Some(marker) = read_json(&locator.marker())? else {
+        return Ok(json!({ "status": "idle", "code": "NO_PENDING_UPDATE" }));
+    };
+    let pending_app = marker.get("app").and_then(Value::as_str).unwrap_or_default();
+    if !same_path(pending_app, &locator.app) {
+        return Err(Refusal::new(
+            "PENDING_APP_MISMATCH",
+            format!("the pending update belongs to {pending_app}, not {}", locator.app.display()),
+        ));
+    }
+    let running = bundle_version(&locator.app)?;
+    let target = marker.get("target").and_then(Value::as_str);
+    let previous = (
+        marker.get("previousVersion").and_then(Value::as_str).unwrap_or_default(),
+        marker.get("previousBuild").and_then(Value::as_u64).unwrap_or_default(),
+    );
+    let started = match target {
+        Some(target) => running.0 == target,
+        None => (running.0.as_str(), running.1) != (previous.0, previous.1),
+    };
+    if !started {
+        return Err(Refusal::new(
+            "PENDING_TARGET_MISMATCH",
+            format!(
+                "the pending update is {}, but {} {} runs",
+                target.unwrap_or("another version"),
+                running.0,
+                running.1
+            ),
+        ));
+    }
+    write_json(
+        &locator.health(),
+        &json!({
+            "version": running.0,
+            "build": running.1,
+            "pid": std::process::id(),
+            "at": unix_seconds(),
+        }),
+    )?;
+    if let Some(pid) = marker.get("helper").and_then(Value::as_u64).map(|pid| pid as u32) {
+        let deadline = Instant::now() + limits.settle;
+        while alive(pid) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        if alive(pid) {
+            return Ok(json!({
+                "status": "waiting",
+                "code": "HELPER_STILL_RUNNING",
+                "reason": format!("the rollback helper ({pid}) has not exited"),
+            }));
+        }
+    }
+    if let Some(backup) = marker.get("backup").and_then(Value::as_str) {
+        remove_backup(&locator.backups(), Path::new(backup))?;
+    }
+    remove_file(&locator.health())?;
+    remove_file(&locator.rollback())?;
+    remove_file(&locator.marker())?;
+    Ok(json!({ "status": "cleared", "code": Value::Null }))
+}
+
+/// The rollback state TSX reads: `{ status, target, previousVersion, previousBuild, backup,
+/// healthVersion, helperRunning, failedCopy, restored }`.
+pub(crate) fn update_status(locator: &Locator) -> Value {
+    let marker = read_json(&locator.marker()).ok().flatten();
+    let rollback = read_json(&locator.rollback()).ok().flatten();
+    let health = read_json(&locator.health()).ok().flatten();
+    let pending = marker.is_some();
+    let rolled_back = !pending && rollback.is_some();
+    let helper = marker
+        .as_ref()
+        .and_then(|marker| marker.get("helper"))
+        .and_then(Value::as_u64)
+        .map(|pid| pid as u32);
+    json!({
+        "status": if pending {
+            "pending"
+        } else if rolled_back {
+            "rolled-back"
+        } else {
+            "idle"
+        },
+        "target": marker.as_ref().and_then(|m| m.get("target").cloned()).unwrap_or(Value::Null),
+        "previousVersion": marker.as_ref().and_then(|m| m.get("previousVersion").cloned()).unwrap_or(Value::Null),
+        "previousBuild": marker.as_ref().and_then(|m| m.get("previousBuild").cloned()).unwrap_or(Value::Null),
+        "backup": marker.as_ref().and_then(|m| m.get("backup").cloned()).unwrap_or(Value::Null),
+        "healthVersion": if pending {
+            health.as_ref().and_then(|h| h.get("version").cloned()).unwrap_or(Value::Null)
+        } else {
+            Value::Null
+        },
+        "helperRunning": helper.is_some_and(alive),
+        "failedCopy": rollback.as_ref().and_then(|r| r.get("failedCopy").cloned()).unwrap_or(Value::Null),
+        "restored": rollback.as_ref().and_then(|r| r.get("restored").cloned()).unwrap_or(Value::Null),
+    })
+}
+
+// --- Bundles, state and the small system calls --------------------------------------
+
+/// `.../Name.app/Contents/MacOS/Name` → `.../Name.app`.
+fn bundle_of(exe: &Path) -> Option<PathBuf> {
+    let app = exe.parent()?.parent()?.parent()?;
+    (app.extension()? == "app").then(|| app.to_path_buf())
+}
+
+/// The bundle's `CFBundleShortVersionString` and `CFBundleVersion`.
+fn bundle_version(app: &Path) -> Result<(String, u64), Refusal> {
+    let version = plist_value(app, "CFBundleShortVersionString").ok_or_else(|| {
+        Refusal::new(
+            "UPDATE_UNAVAILABLE",
+            format!("{} carries no CFBundleShortVersionString", app.display()),
+        )
+    })?;
+    let build = plist_value(app, "CFBundleVersion")
+        .and_then(|build| build.parse().ok())
+        .unwrap_or(0);
+    Ok((version, build))
+}
+
+fn plist_value(app: &Path, key: &str) -> Option<String> {
+    let out = Command::new(PLUTIL)
+        .arg("-extract")
+        .arg(key)
+        .arg("raw")
+        .arg(app.join("Contents/Info.plist"))
+        .output()
+        .ok()?;
+    let text = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    out.status.success().then_some(text)
+}
+
+/// Drops an attempt that never installed, so a cancelled or failed install cannot leave one copy
+/// of the app per try. A live helper still owns its attempt, and a health file means the started
+/// app owns it: both are left alone.
+fn abandon_stale(locator: &Locator) -> Result<(), Refusal> {
+    let Some(marker) = read_json(&locator.marker())? else {
+        return Ok(());
+    };
+    let helper = marker
+        .get("helper")
+        .and_then(Value::as_u64)
+        .map(|pid| pid as u32);
+    if helper.is_some_and(alive) || locator.health().exists() {
+        return Ok(());
+    }
+    if let Some(backup) = marker.get("backup").and_then(Value::as_str) {
+        remove_backup(&locator.backups(), Path::new(backup))?;
+    }
+    remove_file(&locator.marker())
+}
+
+/// The app the install replaces, moved aside by the helper when the new one never starts.
+fn failed_copy(app: &Path, stamp: &str) -> PathBuf {
+    let name = app
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "app".to_owned());
+    let parent = app.parent().unwrap_or(Path::new("/"));
+    parent.join(format!("{name}.failed-{stamp}"))
+}
+
+fn get_json(port: u16, path: &str, limits: &Limits) -> Result<Value, String> {
+    let out = Command::new(CURL)
+        .args(["--silent", "--show-error", "--noproxy", "*"])
+        .arg("--max-time")
+        .arg(format!("{:.1}", limits.http.as_secs_f64()))
+        .arg(format!("http://127.0.0.1:{port}{path}"))
+        .output()
+        .map_err(|e| format!("curl: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "curl: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    serde_json::from_slice(&out.stdout).map_err(|e| format!("{path}: {e}"))
+}
+
+fn port_closed(port: u16) -> bool {
+    let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+    TcpStream::connect_timeout(&addr, Duration::from_millis(200)).is_err()
+}
+
+/// Whether `pid` still runs. A zombie has exited and waits only for its parent to reap it, which
+/// is exactly what the helper and the signalled Hub are until this process quits.
+fn alive(pid: u32) -> bool {
+    let out = Command::new(PS)
+        .arg("-o")
+        .arg("stat=")
+        .arg("-p")
+        .arg(pid.to_string())
+        .output();
+    match out {
+        Ok(out) if out.status.success() => {
+            let stat = String::from_utf8_lossy(&out.stdout);
+            let stat = stat.trim();
+            !stat.is_empty() && !stat.starts_with('Z')
+        }
+        _ => false,
+    }
+}
+
+fn read_trimmed(path: &Path) -> Option<String> {
+    let text = fs::read_to_string(path).ok()?;
+    let text = text.trim();
+    (!text.is_empty()).then(|| text.to_owned())
+}
+
+fn read_json(path: &Path) -> Result<Option<Value>, Refusal> {
+    match fs::read(path) {
+        Ok(bytes) => serde_json::from_slice(&bytes)
+            .map(Some)
+            .map_err(|e| Refusal::new("UPDATE_STATE_INVALID", format!("{}: {e}", path.display()))),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(Refusal::new(
+            "UPDATE_STATE_UNREADABLE",
+            format!("{}: {error}", path.display()),
+        )),
+    }
+}
+
+/// One rename: a reader sees the whole file or the previous one, never a half-written state.
+fn write_json(path: &Path, value: &Value) -> Result<(), Refusal> {
+    let staged = path.with_extension("json.tmp");
+    let bytes = serde_json::to_vec_pretty(value).map_err(|e| {
+        Refusal::new("UPDATE_STATE_UNWRITABLE", format!("{}: {e}", path.display()))
+    })?;
+    let written = (|| -> std::io::Result<()> {
+        let mut file = fs::File::create(&staged)?;
+        file.write_all(&bytes)?;
+        file.sync_all()?;
+        fs::rename(&staged, path)
+    })();
+    written.map_err(|e| {
+        Refusal::new(
+            "UPDATE_STATE_UNWRITABLE",
+            format!("{}: {e}", path.display()),
+        )
+    })?;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600)).ok();
+    Ok(())
+}
+
+/// Nonrecursive: one file, and only its absence is not a failure.
+fn remove_file(path: &Path) -> Result<(), Refusal> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(Refusal::new(
+            "UPDATE_STATE_UNREMOVABLE",
+            format!("{}: {error}", path.display()),
+        )),
+    }
+}
+
+/// Removes the backup a settled update no longer needs, and only a directory this module made:
+/// the anchored parent, a name of ours, no link on the way in.
+fn remove_backup(backups: &Path, backup: &Path) -> Result<(), Refusal> {
+    let name = backup.file_name().map(|name| name.to_string_lossy().into_owned());
+    let ours = name
+        .as_deref()
+        .is_some_and(|name| name.ends_with(".app") && name.starts_with(|c: char| c.is_ascii_digit()));
+    if !ours || backup.parent().is_none_or(|parent| !same_path_dir(parent, backups)) {
+        return Err(Refusal::new(
+            "BACKUP_ANCHOR_UNSAFE",
+            format!("{} is not a backup under {}", backup.display(), backups.display()),
+        ));
+    }
+    let entry = match fs::symlink_metadata(backup) {
+        Ok(entry) => entry,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => {
+            return Err(Refusal::new(
+                "UPDATE_STATE_UNREMOVABLE",
+                format!("{}: {error}", backup.display()),
+            ));
+        }
+    };
+    if !entry.is_dir() || entry.file_type().is_symlink() {
+        return Err(Refusal::new(
+            "BACKUP_ANCHOR_UNSAFE",
+            format!("{} is not a real directory", backup.display()),
+        ));
+    }
+    fs::remove_dir_all(backup).map_err(|e| {
+        Refusal::new("UPDATE_STATE_UNREMOVABLE", format!("{}: {e}", backup.display()))
+    })
+}
+
+/// Creates the directory private to this user, or tightens the one that exists.
+fn private_dir(dir: &Path) -> Result<(), Refusal> {
+    fs::create_dir_all(dir).map_err(|e| {
+        Refusal::new("UPDATE_STATE_UNWRITABLE", format!("{}: {e}", dir.display()))
+    })?;
+    fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).map_err(|e| {
+        Refusal::new("UPDATE_STATE_UNWRITABLE", format!("{}: {e}", dir.display()))
+    })
+}
+
+/// `/usr/bin/ditto`, which keeps the bundle's signature, metadata and extended attributes.
+fn copy_tree(from: &Path, to: &Path) -> Result<(), Refusal> {
+    let out = Command::new(DITTO)
+        .arg(from)
+        .arg(to)
+        .output()
+        .map_err(|e| Refusal::new("BACKUP_FAILED", format!("ditto: {e}")))?;
+    if out.status.success() {
+        return Ok(());
+    }
+    Err(Refusal::new(
+        "BACKUP_FAILED",
+        format!(
+            "ditto {}: {}",
+            from.display(),
+            String::from_utf8_lossy(&out.stderr).trim()
+        ),
+    ))
+}
+
+/// Seconds and nanoseconds since the epoch; unique for every attempt of this process.
+fn unique_stamp() -> String {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    format!("{}-{}", now.as_secs(), now.subsec_nanos())
+}
+
+fn unix_seconds() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|now| now.as_secs())
+        .unwrap_or_default()
+}
+
+fn same_path(left: &str, right: &Path) -> bool {
+    same_path_dir(Path::new(left), right)
+}
+
+/// Two spellings of one directory: the canonical form when both resolve, the lexical one when a
+/// side does not exist yet.
+fn same_path_dir(left: &Path, right: &Path) -> bool {
+    match (left.canonicalize(), right.canonicalize()) {
+        (Ok(left), Ok(right)) => left == right,
+        _ => normalize(left) == normalize(right),
+    }
+}
+
+fn normalize(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests;

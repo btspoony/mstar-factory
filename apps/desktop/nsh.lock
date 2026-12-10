@@ -1,0 +1,11 @@
+{
+  "version": 2,
+  "packages": [
+    {
+      "name": "updater-native",
+      "version": "0.1.0",
+      "path": "ext/updater-native",
+      "module": "updater-native"
+    }
+  ]
+}

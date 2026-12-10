@@ -36,6 +36,7 @@ Run from this directory; install the latest stable NSH first
 | `pnpm typecheck` | `nsh check`; also generates the ignored `.nsh/` declarations |
 | `pnpm test` | `nsh test`: the whole desktop suite headless (`App.test.tsx`, `App.lifecycle.test.ts`, readiness, shortcut and login state) |
 | `pnpm design:check` | checks `theme.json`, the hull's token classes and `DESIGN.md`/`DESIGN.dark.md` |
+| `cd ext/updater-native && cargo test` | the native updater coordinator: deferral, Hub drain, backup, settlement and rollback |
 | `nsh test App.test.tsx --target macos` | the app suite on the macOS development host, with the real system shortcut and login |
 | `nsh package --target macos` | builds `.nsh/out/Morning Star Factory.app`; CI inspects it before uploading |
 
@@ -47,6 +48,52 @@ grants stay empty. The `package` job in `.github/workflows/ci.yml` asserts exact
 things. The Node/dsh/`hc` name and content scan is local evidence in
 `docs/research/native-shell-host.md`, not a CI step; that document also records the measured
 host, tray, residency and quit evidence.
+
+## Signed updates
+
+`nsh.json` names the update source — GitHub Releases `btspoony/mstar-factory` — and the Ed25519
+key manifests are verified with: `updater.publicKey` is `keys/update.pub`. The app is `0.1.0`
+build `2`, and `packages/hub/src/release-lock.json` names the exact Node and dsh of that release,
+which the Hub checks against its own pins before it starts. The private update key is a release
+secret and never lives in this tree.
+
+`ext/updater-native` is the app's Rust crate (`nsh.json` `"dependencies"`), the native half of a
+whole-app update. TSX keeps its empty filesystem, process and network grants: the module owns the
+loopback Hub reads, the update state and the rollback helper, and answers with JSON text that
+`src/updater.ts` parses.
+
+| Function | Answers |
+|----------|---------|
+| `releaseLock()` | `{ appVersion, node, dsh }`, the lock this build carries |
+| `hubStatus()` | `{ reachable, port, pid, activeCells, pendingLandings, code, reason }`; `code` is `HUB_CONTROL_UNVERIFIED` when `hub.pid` is not the process holding `hub.port` |
+| `prepareUpdate(target?)` | `{ status: "prepared" \| "deferred" \| "unavailable", code, reason }` |
+| `completeUpdate()` | `{ status: "cleared" \| "idle" \| "waiting" \| "unavailable", code, reason }` |
+| `updateStatus()` | `{ status: "idle" \| "pending" \| "rolled-back", target, previousVersion, previousBuild, backup, healthVersion, helperRunning, failedCopy, restored }` |
+
+`prepareUpdate` answers `deferred` (`HUB_ACTIVE_WORK`) while the Hub lists a cell that is not
+shipped or a pending landing, and touches nothing when it does. An idle Hub is signalled once with
+SIGINT — only after `lsof` shows the recorded pid holds the port, else the answer is
+`HUB_CONTROL_UNVERIFIED` — and the drain waits for the port to close (`HUB_DRAIN_TIMEOUT`
+otherwise). It then copies the current `.app` with `ditto` into `updates/backups/`, writes
+`updates/pending.json` and starts `updates/rollback.sh` with `/bin/sh` in a process group of its
+own.
+
+`completeUpdate` writes `updates/health.json` only when the running bundle is the app the attempt
+installed (`PENDING_TARGET_MISMATCH` and `PENDING_APP_MISMATCH` otherwise), waits for the helper to
+exit, then removes the marker, the backup and the previous rollback record. The helper waits 60
+seconds for that health file; on timeout it moves the failed bundle aside as
+`<App>.app.failed-<stamp>`, restores the backup with `ditto`, relaunches it with `open`, and
+records both in `updates/rollback.json`. It never deletes a bundle recursively.
+
+Everything lives under `~/Library/Application Support/com.mstar-factory.desktop/`: `hub-state/`
+(the Hub's `MSTAR_HUB_STATE_DIR`, read for `hub.pid` and `hub.port`) and `updates/`. After a
+rollback the failed copy beside the app and `updates/rollback.json` are the operator's to remove
+once diagnosed. An attempt that never installed — the user cancelled, the install was refused — is
+reported by `updateStatus()` as pending and is replaced, with its copy, by the next attempt.
+
+`cargo test` in `ext/updater-native` covers the deferral, the drain of a real signalled process,
+the backup and marker identity, a healthy settlement and a failed-start restore against throwaway
+bundles.
 
 The readiness hull is the current console. Every runtime slice still owed is owned by the issue
 the console lists beside it: I-000301 owns sign-in and the in-app installation/onboarding entry for
