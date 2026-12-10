@@ -173,17 +173,22 @@ The app that starts the installed version settles the attempt instead: `complete
 removes the attempt's private backup and clear the marker, health, install, cancel and expiry
 files. `cancelUpdate()` is the withdrawal for an install that never happened — `installAndRestart`
 refused, or the user changed their mind: it writes `updates/cancel.json`, the helper stops, and the
-attempt is settled the same way. Only this app's own marker is withdrawable: a marker whose `app`
-is another bundle answers `PENDING_APP_MISMATCH` before any cancel request, backup or health state
-is written. It is also the recovery for an interrupted install — the app was
+attempt is settled the same way. The running bundle is classified against the marker before any
+cancel request, backup or health state is written: the installed target refuses
+`PENDING_TARGET_ALREADY_RUNNING`, another app path refuses `PENDING_APP_MISMATCH`, and a same-path
+bundle that is neither the target nor the recorded `previousVersion`/`previousBuild` refuses
+`PENDING_BUNDLE_MISMATCH`. Only the recorded previous bundle is withdrawable. It is also the
+recovery for an interrupted install — the app was
 quit after `beginInstall()` and before the bundle was replaced, so the previous version starts
 again: `completeUpdate()` answers `PENDING_TARGET_MISMATCH`, the console offers 重试撤回 instead of
 a settlement that can never succeed, the withdrawal stops the helper that was waiting with no
 deadline, refreshes the report and clears the settled pending snapshot. A `PENDING_APP_MISMATCH`
-(the attempt belongs to another bundle) is reported with the settlement recovery and never offers
-a withdrawal. That same-bundle path is proven by
-`a_relaunched_app_withdraws_an_interrupted_install_and_prepares_again` and the foreign refusal by
-`cancellation_refuses_another_app_s_pending_update`.
+(the attempt belongs to another bundle) or a `PENDING_BUNDLE_MISMATCH` (a same-path bundle the
+attempt does not describe) is reported with the settlement recovery and never offers a
+withdrawal. That same-bundle path is proven by
+`a_relaunched_app_withdraws_an_interrupted_install_and_prepares_again`; the foreign and third-
+bundle refusals by `cancellation_refuses_another_app_s_pending_update` and
+`cancellation_refuses_a_bundle_neither_the_target_nor_the_previous`.
 
 `updateStatus()` answers `idle`, `pending` or `rolled-back`. After a rollback the marker is gone,
 so `target` and `previousVersion` are null and `failedCopy`/`restored` come from
@@ -263,7 +268,7 @@ one Mach-O, capabilities) and does not run this file.
 | Proof | File |
 | --- | --- |
 | One app's whole update life — an active cell defers, the same Hub drains for a healthy install, and the next install that never starts is restored — against a real Hub child process, real throwaway bundles and the real helper | `ext/updater-native/src/coordinator/tests.rs` (`the_update_lifecycle_defers_drains_settles_and_rolls_back`) |
-| Deferral by cells, landings and episodes; the fail-closed Hub association (managed and configured paths); unresponsive and malformed Hubs; drain; delayed install; interrupted-install withdrawal; foreign-marker withdrawal refusal; settlement and cancellation; failed copies; failed and unverifiable restores; archived rollback records; off-thread paths | `ext/updater-native/src/coordinator/tests.rs` |
+| Deferral by cells, landings and episodes; the fail-closed Hub association (managed and configured paths); unresponsive and malformed Hubs; drain; delayed install; interrupted-install withdrawal; the three-way bundle identity (target / previous / third) for settlement and withdrawal; foreign-marker refusal; settlement and cancellation; failed copies; failed and unverifiable restores; archived rollback records; off-thread paths | `ext/updater-native/src/coordinator/tests.rs` |
 | The producer side of the manifest, patch and signature contract: `nsh update-manifest` output and a `node:crypto` check of the framed signature, not NSH's client verifier | `tests/release/update-manifest.test.ts` |
 | The release workflow's gates: version and lock parity, key verification, draft-aware predecessor selection, draft→publish, publication order across tags, fail-closed secret check, and cleanup | `tests/release/release-workflow.test.ts` |
 | The packaged app's file set, version, updater config, capabilities and local archive name | `tests/e2e/signed-updater.e2e.ts` |

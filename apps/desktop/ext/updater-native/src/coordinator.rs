@@ -600,8 +600,10 @@ fn prepare_inner(
 /// Settles a started update: the health file that keeps the helper from restoring, then the
 /// marker and the backup it guarded.
 ///
-/// The health file is written only for the app this update installed: an old app that still runs,
-/// or a bundle whose version is not the update's, leaves the rollback state alone.
+/// The health file is written only for the app this update installed. The bundle the attempt
+/// started from answers `PENDING_TARGET_MISMATCH` — the interrupted install the console may
+/// withdraw — and a third bundle at this path answers `PENDING_BUNDLE_MISMATCH`; both leave the
+/// rollback state alone.
 pub(crate) fn complete(locator: &Locator, limits: &Limits) -> Value {
     match complete_inner(locator, limits) {
         Ok(value) => value,
@@ -624,7 +626,15 @@ fn complete_inner(locator: &Locator, limits: &Limits) -> Result<Value, Refusal> 
         ));
     }
     let running = bundle_version(&locator.app)?;
-    installed(&marker, &running)?;
+    match running_against(&marker, &running) {
+        Running::Target => {}
+        // The bundle the attempt started from: the install never happened. Settlement cannot
+        // confirm it, so the answer names the mismatch the console's withdrawal acts on.
+        Running::Previous => return Err(target_mismatch(&marker, &running)),
+        // A third bundle at this path: the attempt describes neither it nor its own target, so
+        // neither settlement nor withdrawal owns it.
+        Running::Other => return Err(other_bundle(&marker, &running)),
+    }
     write_json(
         &locator.health(),
         &json!({
@@ -651,30 +661,80 @@ fn complete_inner(locator: &Locator, limits: &Limits) -> Result<Value, Refusal> 
     Ok(json!({ "status": "cleared", "code": Value::Null }))
 }
 
-/// Whether `running` is the app the marker's attempt installs.
-fn installed(marker: &Value, running: &(String, u64)) -> Result<(), Refusal> {
-    let target = marker.get("target").and_then(Value::as_str).ok_or_else(|| {
-        Refusal::new(
-            "PENDING_TARGET_MISMATCH",
-            "the pending update names no target version",
-        )
-    })?;
-    let build = marker.get("targetBuild").and_then(Value::as_u64);
-    if running.0 == target && build.is_none_or(|build| build == running.1) {
-        return Ok(());
+/// How the running bundle stands against one attempt's marker: exactly the update it installs,
+/// exactly the bundle it started from, or a third bundle at the same path that the attempt does
+/// not describe. Only the second may be withdrawn; the first is settled; the third belongs to
+/// neither operation.
+#[derive(Debug, PartialEq, Eq)]
+enum Running {
+    Target,
+    Previous,
+    Other,
+}
+
+fn running_against(marker: &Value, running: &(String, u64)) -> Running {
+    let names = |version: Option<&str>, build: Option<u64>| {
+        version.is_some_and(|version| version == running.0)
+            && build.is_none_or(|build| build == running.1)
+    };
+    if names(
+        marker.get("target").and_then(Value::as_str),
+        marker.get("targetBuild").and_then(Value::as_u64),
+    ) {
+        return Running::Target;
     }
-    Err(Refusal::new(
+    if names(
+        marker.get("previousVersion").and_then(Value::as_str),
+        marker.get("previousBuild").and_then(Value::as_u64),
+    ) {
+        return Running::Previous;
+    }
+    Running::Other
+}
+
+/// The refusal settlement answers for the bundle the attempt started from: the install never
+/// happened, and the console's withdrawal recovery acts on that answer.
+fn target_mismatch(marker: &Value, running: &(String, u64)) -> Refusal {
+    let target = marker
+        .get("target")
+        .and_then(Value::as_str)
+        .unwrap_or("unknown");
+    let build = marker.get("targetBuild").and_then(Value::as_u64);
+    Refusal::new(
         "PENDING_TARGET_MISMATCH",
         format!(
             "the pending update is {target} build {build:?}, but {} build {} runs",
             running.0, running.1
         ),
-    ))
+    )
+}
+
+/// The refusal for a same-path bundle the attempt does not describe — neither the update nor the
+/// bundle it started from. Neither settlement nor withdrawal owns it.
+fn other_bundle(marker: &Value, running: &(String, u64)) -> Refusal {
+    let target = marker
+        .get("target")
+        .and_then(Value::as_str)
+        .unwrap_or("unknown");
+    let previous = marker
+        .get("previousVersion")
+        .and_then(Value::as_str)
+        .unwrap_or("unknown");
+    Refusal::new(
+        "PENDING_BUNDLE_MISMATCH",
+        format!(
+            "the running bundle {} build {} is neither the pending update {target} nor the bundle it started from {previous}",
+            running.0, running.1
+        ),
+    )
 }
 
 /// Cancels an attempt whose install never happened: the helper stops supervising, and the marker
-/// and its copy are settled instead of waiting for the next attempt. Only this app's own marker
-/// is withdrawable; another bundle's attempt refuses `PENDING_APP_MISMATCH` untouched.
+/// and its copy are settled instead of waiting for the next attempt.
+///
+/// Only the bundle the attempt started from is withdrawable. Another bundle's attempt refuses
+/// `PENDING_APP_MISMATCH`, the installed update refuses `PENDING_TARGET_ALREADY_RUNNING`, and a
+/// third bundle at this path refuses `PENDING_BUNDLE_MISMATCH` — all before any state is written.
 pub(crate) fn cancel(locator: &Locator, limits: &Limits) -> Value {
     match cancel_inner(locator, limits) {
         Ok(value) => value,
@@ -698,14 +758,19 @@ fn cancel_inner(locator: &Locator, limits: &Limits) -> Result<Value, Refusal> {
             ),
         ));
     }
-    let running = bundle_version(&locator.app).ok();
-    if let Some(running) = &running
-        && installed(&marker, running).is_ok()
-    {
-        return Err(Refusal::new(
-            "PENDING_TARGET_ALREADY_RUNNING",
-            "this app is the pending update: settling it is completeUpdate's",
-        ));
+    // Only the bundle the attempt started from is withdrawable: the installed update is settled
+    // by completeUpdate, and a third bundle at this path is not described by the attempt. The
+    // check runs before any cancel request, backup or health state is written.
+    let running = bundle_version(&locator.app)?;
+    match running_against(&marker, &running) {
+        Running::Target => {
+            return Err(Refusal::new(
+                "PENDING_TARGET_ALREADY_RUNNING",
+                "this app is the pending update: settling it is completeUpdate's",
+            ));
+        }
+        Running::Previous => {}
+        Running::Other => return Err(other_bundle(&marker, &running)),
     }
     private_dir(&locator.updates())?;
     write_json(&locator.cancel(), &json!({ "at": unix_seconds() }))?;
@@ -795,7 +860,7 @@ fn begin_install_inner(locator: &Locator) -> Result<Value, Refusal> {
         ));
     }
     if let Ok(running) = bundle_version(&locator.app)
-        && installed(&marker, &running).is_ok()
+        && running_against(&marker, &running) == Running::Target
     {
         return Err(Refusal::new(
             "PENDING_TARGET_ALREADY_RUNNING",

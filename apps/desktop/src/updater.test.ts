@@ -560,19 +560,24 @@ test("an interrupted install on relaunch offers the withdrawal, not an endless s
   expect(ready.state().updateVersion).toBe("0.2.0");
 });
 
-test("another bundle's pending update offers no withdrawal", async () => {
-  const { native, calls } = fakeNative({
-    updateStatus: () => Promise.resolve(json(REAL_PENDING_ROLLBACK)),
-    completeUpdate: () =>
-      Promise.resolve(json({ status: "unavailable", code: "PENDING_APP_MISMATCH", reason: "another bundle" })),
-  });
-  const control = createUpdater({ updater: fakeUpdater(), native });
-  await control.onAppMount();
-  expect(control.state().code).toBe("PENDING_APP_MISMATCH");
-  // Only this app's own marker is withdrawable: the foreign attempt keeps the settle recovery.
-  expect(control.state().recovery).toBe("settle");
-  await control.withdraw();
-  expect(calls.filter((call) => call.method === "cancelUpdate")).toHaveLength(0);
+test("a pending attempt outside this bundle's identity offers no withdrawal", async () => {
+  // A foreign app path, and a same-path third bundle that is neither the target nor the attempt's
+  // recorded previous bundle: neither is this app's to withdraw.
+  for (const code of ["PENDING_APP_MISMATCH", "PENDING_BUNDLE_MISMATCH"]) {
+    const { native, calls } = fakeNative({
+      updateStatus: () => Promise.resolve(json(REAL_PENDING_ROLLBACK)),
+      completeUpdate: () =>
+        Promise.resolve(json({ status: "unavailable", code, reason: "not this app's attempt" })),
+    });
+    const control = createUpdater({ updater: fakeUpdater(), native });
+    await control.onAppMount();
+    expect(control.state().status, code).toBe("error");
+    expect(control.state().code, code).toBe(code);
+    // Only the recorded previous bundle of this path may be withdrawn.
+    expect(control.state().recovery, code).toBe("settle");
+    await control.withdraw();
+    expect(calls.filter((call) => call.method === "cancelUpdate"), code).toHaveLength(0);
+  }
 });
 
 test("a same-bundle withdrawal clears the settled pending report", async () => {

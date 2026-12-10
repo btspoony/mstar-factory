@@ -54,10 +54,10 @@ export interface RollbackStatus {
 
 /** What a failed step needs before the flow can be trusted again:
  * `settle` — the health write that commits a mounted update never
- * confirmed, or a pending attempt that belongs to another bundle and is not
- * this app's to withdraw; `cancel` — the install was interrupted before the
- * bundle was replaced, so only a withdrawal can clear this app's attempt.
- * `null` means no recovery pending. */
+ * confirmed, or a pending attempt that is not this app's to withdraw (another
+ * bundle's, or a bundle the attempt does not describe); `cancel` — the install
+ * was interrupted before the bundle was replaced, so only a withdrawal can
+ * clear this app's attempt. `null` means no recovery pending. */
 export type RecoveryAction = "settle" | "cancel";
 
 /** The native coordinator's parsed and validated JSON answers; every

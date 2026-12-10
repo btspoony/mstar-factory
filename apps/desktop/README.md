@@ -130,14 +130,19 @@ the attempt installed (`PENDING_TARGET_MISMATCH` and `PENDING_APP_MISMATCH` othe
 the helper to exit, then removes the attempt's private backup under `updates/backups/` and clears
 the marker. `cancelUpdate` is the withdrawal for an install that never happened —
 `installAndRestart` refused, or the user changed their mind: it writes `updates/cancel.json`, the
-helper stops, and the attempt is settled the same way. Only this app's own marker is withdrawable:
-a marker whose `app` is another bundle refuses `PENDING_APP_MISMATCH` before any cancel request,
-backup or health state is written. It is also the recovery for an interrupted
+helper stops, and the attempt is settled the same way. Withdrawal is eligible only for the exact
+bundle the attempt started from (`previousVersion`/`previousBuild`). The installed update itself
+refuses `PENDING_TARGET_ALREADY_RUNNING`, another app path refuses `PENDING_APP_MISMATCH`, and a
+same-path bundle that is neither the target nor the recorded previous one refuses
+`PENDING_BUNDLE_MISMATCH` — all before any cancel request, backup or health state is written.
+Settlement classifies the same way: the target clears, the recorded previous bundle answers
+`PENDING_TARGET_MISMATCH` (the interrupted install), and a third bundle answers
+`PENDING_BUNDLE_MISMATCH`. It is also the recovery for an interrupted
 install: when the app starts again after `beginInstall` but before the bundle was replaced,
 settlement refuses `PENDING_TARGET_MISMATCH` and the console offers 重试撤回, because retrying a
 settlement that the running version can never satisfy would leave the helper waiting with no
-deadline. A `PENDING_APP_MISMATCH` (another bundle's pending update) is reported but offers no
-withdrawal; it keeps the settlement recovery. The withdrawal stops that helper and settles the
+deadline. Neither `PENDING_APP_MISMATCH` nor `PENDING_BUNDLE_MISMATCH` offers a withdrawal; both
+keep the settlement recovery. The withdrawal stops that helper and settles the
 attempt, refreshes `updateStatus()` and clears a pending report that is now idle, and a new
 preparation — a new download included — can start. The backup removal is the one recursive
 delete the coordinator performs, and only for a path proven to be its own: a child of
@@ -200,8 +205,9 @@ installed), retryable from the panel as 重试完成更新 when it refuses or an
 settlement is attempted even then and runs on its own lifecycle, so an overlapping check can never
 suppress its error. A settlement that refuses the running version (`PENDING_TARGET_MISMATCH`) is an
 interrupted install instead: the panel offers 重试撤回, and the successful withdrawal refreshes the
-report, clears the idle pending snapshot and returns to idle so a fresh check can start. Another
-bundle's pending update (`PENDING_APP_MISMATCH`) is reported but never offers a withdrawal — that
+report, clears the idle pending snapshot and returns to idle so a fresh check can start. An
+attempt outside this bundle's identity (`PENDING_APP_MISMATCH`) or a same-path bundle the attempt
+does not describe (`PENDING_BUNDLE_MISMATCH`) is reported but never offers a withdrawal — that
 attempt is not this app's to cancel. The initial interrupted state carries no withdrawal-failure
 detail (`recoveryCode`/`recoveryReason` stay null); only an actual cancellation refusal or
 rejection fills them. Both recovery operations are

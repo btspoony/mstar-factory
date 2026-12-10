@@ -811,19 +811,42 @@ fn settlement_requires_the_exact_target() {
     let locator = root.locator(&app);
     write_marker(&locator, &app, "0.1.0", Some(3));
 
+    // The bundle the attempt started from: an interrupted install, not a third bundle.
     let old = complete(&locator, &limits());
     assert_eq!(old["code"], "PENDING_TARGET_MISMATCH");
     assert!(locator.marker().exists(), "the rollback path survives a mismatch");
 
-    // Another version, and the same version with another build, are not the update either.
+    // Another version, and the same version with another build, are neither the update nor the
+    // bundle it replaces: the attempt does not describe them.
     write_version(&app, "0.1.1", 3);
-    assert_eq!(complete(&locator, &limits())["code"], "PENDING_TARGET_MISMATCH");
+    assert_eq!(complete(&locator, &limits())["code"], "PENDING_BUNDLE_MISMATCH");
     write_version(&app, "0.1.0", 2);
-    assert_eq!(complete(&locator, &limits())["code"], "PENDING_TARGET_MISMATCH");
+    assert_eq!(complete(&locator, &limits())["code"], "PENDING_BUNDLE_MISMATCH");
     assert!(locator.marker().exists());
+    assert!(!locator.health().exists(), "no health file for an undescribed bundle");
 
     write_version(&app, "0.1.0", 3);
     assert_eq!(complete(&locator, &limits())["status"], "cleared");
+}
+
+#[test]
+fn cancellation_refuses_a_bundle_neither_the_target_nor_the_previous() {
+    let root = temp("cancel-bundle-mismatch");
+    let app = app_at(&root, "0.0.9", 1);
+    let locator = root.locator(&app);
+    write_marker(&locator, &app, "0.1.0", Some(3));
+    // A different build at the same path: not the pending target, not the recorded previous.
+    write_version(&app, "0.0.9", 2);
+    let backup = locator.backups().join("1-1-Morning Star Factory.app");
+    fs::create_dir_all(&backup).unwrap();
+
+    let refused = cancel(&locator, &limits());
+
+    assert_eq!(refused["status"], "unavailable", "{refused}");
+    assert_eq!(refused["code"], "PENDING_BUNDLE_MISMATCH");
+    assert!(locator.marker().exists(), "the attempt keeps its marker");
+    assert!(backup.is_dir(), "the attempt keeps its backup");
+    assert!(!locator.cancel().exists(), "no cancellation request was written");
 }
 
 #[test]
