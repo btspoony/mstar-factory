@@ -48,8 +48,9 @@ The update key pair is created with `nsh keygen` (NSH 0.9.0). Commit only the `.
    ticket, and requires `spctl` to accept it.
 5. The stapled bundle is archived, the previous release's macOS archive of the same architecture
    is downloaded, and `nsh update-manifest` writes the patch and signs `latest.json`.
-6. The generated manifest is verified against `apps/desktop/keys/update.pub`, so a wrong but
-   valid update secret fails before anything is published.
+6. The generated manifest is verified against `apps/desktop/nsh.json` `updater.publicKey`, the key
+   clients trust; if `apps/desktop/keys/update.pub` disagrees, the job fails before anything is
+   published.
 7. The release is staged as a draft, every asset in `release-assets/` is uploaded and checked
    against the draft's asset list, and only then is the draft published as latest. A tag whose
    release is already published is refused: clients may hold its signed manifest and old hashes,

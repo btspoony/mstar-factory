@@ -256,8 +256,15 @@ jobs:
           import { createPublicKey, verify } from "node:crypto";
           import { readFileSync } from "node:fs";
 
-          // The committed key is the raw 32-byte key; this is Ed25519's SubjectPublicKeyInfo prefix.
-          const publicKey = readFileSync("apps/desktop/keys/update.pub", "utf8").trim();
+          // Clients trust nsh.json's updater.publicKey; the committed .pub must be the same key or
+          // one of the two would verify a manifest the other rejects.
+          const configured = JSON.parse(readFileSync("apps/desktop/nsh.json", "utf8")).updater?.publicKey;
+          const committed = readFileSync("apps/desktop/keys/update.pub", "utf8").trim();
+          if (typeof configured !== "string" || configured.trim() !== committed) {
+            console.error("::error::apps/desktop/keys/update.pub and apps/desktop/nsh.json updater.publicKey differ");
+            process.exit(1);
+          }
+          const publicKey = configured.trim();
           const manifest = readFileSync("release-assets/latest.json");
           const signature = Buffer.from(readFileSync("release-assets/latest.json.sig", "utf8").trim(), "base64");
           const key = createPublicKey({
@@ -269,7 +276,7 @@ jobs:
           // replayed as another signed object of the same key.
           const framed = Buffer.concat([Buffer.from("nsh-updater-manifest\0", "utf8"), manifest]);
           if (signature.length !== 64 || !verify(null, framed, key, signature)) {
-            console.error("::error::latest.json does not verify with apps/desktop/keys/update.pub");
+            console.error("::error::latest.json does not verify with apps/desktop/nsh.json updater.publicKey");
             process.exit(1);
           }
           console.log("latest.json verifies with the configured update public key");

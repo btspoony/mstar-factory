@@ -174,11 +174,12 @@ it("fails closed on a failed release lookup and enforces strict semver", () => {
   expect(readFileSync(WORKFLOW, "utf8")).toContain('if ! RELEASES="$(gh release list');
 }, 60_000);
 
-/** Writes `apps/desktop/keys/update.pub` and a manifest/signature pair into a fixture tree. */
-function signedManifest(root: string, publicKey: Buffer, manifest: Buffer): void {
+/** Writes the committed `.pub`, the client-trusted `nsh.json` key and a manifest into a fixture tree. */
+function signedManifest(root: string, publicKey: Buffer, manifest: Buffer, configured: Buffer = publicKey): void {
   mkdirSync(join(root, "apps/desktop/keys"), { recursive: true });
   mkdirSync(join(root, "release-assets"), { recursive: true });
   writeFileSync(join(root, "apps/desktop/keys/update.pub"), `${publicKey.toString("base64")}\n`);
+  writeFileSync(join(root, "apps/desktop/nsh.json"), JSON.stringify({ updater: { publicKey: configured.toString("base64") } }));
   writeFileSync(join(root, "release-assets/latest.json"), manifest);
 }
 
@@ -212,6 +213,14 @@ it("verifies the manifest with the app's configured public key", () => {
     // The signature must cover these exact manifest bytes.
     signedManifest(f.root, pair.publicKey, Buffer.concat([manifest, Buffer.from("\n")]));
     expect(f.run(script).status).toBe(1);
+
+    // Clients trust nsh.json, so a committed .pub that disagrees must fail closed. The signature
+    // is valid for the .pub here; only the divergence can reject it.
+    const divergent = rawPublicKey();
+    signedManifest(f.root, pair.publicKey, manifest, divergent.publicKey);
+    const disagreement = f.run(script);
+    expect(disagreement.status).toBe(1);
+    expect(disagreement.stderr).toContain("differ");
   } finally {
     rmSync(f.root, { recursive: true, force: true });
   }
