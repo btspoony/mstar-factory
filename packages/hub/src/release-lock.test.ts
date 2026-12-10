@@ -1,14 +1,25 @@
+import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { NODE_RUNTIME_PIN } from "./node-runtime.js";
 import { APP_RELEASE_LOCK, loadReleaseLock, parseReleaseLock, readSnapshotPins, releaseLockMismatch } from "./release-lock.js";
 
+/** `x.y.z` with an optional prerelease: the only spelling a lock may carry. */
+const EXACT_VERSION = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/;
+
 describe("release lock", () => {
-  it("pins the exact app, Node and dsh release", () => {
-    expect(APP_RELEASE_LOCK).toEqual({ appVersion: "0.1.0", node: "24.23.0", dsh: "0.2.3-alpha.3" });
+  it("carries an exact app, Node and dsh version", () => {
     expect(Object.isFrozen(APP_RELEASE_LOCK)).toBe(true);
+    for (const version of [APP_RELEASE_LOCK.appVersion, APP_RELEASE_LOCK.node, APP_RELEASE_LOCK.dsh]) {
+      expect(version).toMatch(EXACT_VERSION);
+    }
   });
 
-  it("agrees with the detailed Node manifest", () => {
+  it("agrees with the desktop manifest and the detailed Node manifest", () => {
+    const manifest = JSON.parse(
+      readFileSync(new URL("../../../apps/desktop/nsh.json", import.meta.url), "utf8"),
+    ) as { version: string };
+
+    expect(APP_RELEASE_LOCK.appVersion).toBe(manifest.version);
     expect(APP_RELEASE_LOCK.node).toBe(NODE_RUNTIME_PIN.version);
   });
 
@@ -30,11 +41,9 @@ describe("release lock", () => {
   });
 
   it("names every pin that disagrees with the lock", () => {
-    expect(
-      releaseLockMismatch(APP_RELEASE_LOCK, { node: APP_RELEASE_LOCK.node, dsh: APP_RELEASE_LOCK.dsh }),
-    ).toBeUndefined();
-    expect(releaseLockMismatch(APP_RELEASE_LOCK, { node: "24.23.1", dsh: "0.2.3-alpha.2" })).toBe(
-      "node: lock 24.23.0 != pin 24.23.1, dsh: lock 0.2.3-alpha.3 != pin 0.2.3-alpha.2",
+    expect(releaseLockMismatch(APP_RELEASE_LOCK, { node: APP_RELEASE_LOCK.node })).toBeUndefined();
+    expect(releaseLockMismatch(APP_RELEASE_LOCK, { node: "0.0.1" })).toBe(
+      `node: lock ${APP_RELEASE_LOCK.node} != pin 0.0.1`,
     );
   });
 
@@ -59,7 +68,7 @@ describe("release lock", () => {
     expect(
       releaseLockMismatch(
         APP_RELEASE_LOCK,
-        { node: APP_RELEASE_LOCK.node, dsh: APP_RELEASE_LOCK.dsh },
+        { node: APP_RELEASE_LOCK.node },
         [
           { file: "headless.json", pin: APP_RELEASE_LOCK.dsh },
           { file: "sdk.json", pin: "0.0.1-stale" },

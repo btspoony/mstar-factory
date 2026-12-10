@@ -165,7 +165,10 @@ The helper supervises two phases (`ext/updater-native/src/rollback.sh`):
    `Info.plist` and version, moves the failed bundle aside as `<App>.app.failed-<stamp>`, switches
    the checked copy in with one rename, removes the marker and writes
    `updates/rollback.json` (`failedCopy`, `restored`, `staging`). A copy or switch that fails
-   records `restored: false` and leaves both originals in place.
+   records `restored: false` and leaves both originals in place. The record escapes one backslash
+   per JSON metacharacter (`"` → `\"`, `\` → `\\`), so a path carrying either stays valid JSON for
+   `updateStatus()`; `the_rollback_record_escapes_a_quote_and_a_backslash` parses a real record with
+   both characters through the same reader.
 
 The app that starts the installed version settles the attempt instead: `completeUpdate()` writes
 `updates/health.json` only when the running bundle is exactly the attempt's target
@@ -177,7 +180,10 @@ attempt is settled the same way. The running bundle is classified against the ma
 cancel request, backup or health state is written: the installed target refuses
 `PENDING_TARGET_ALREADY_RUNNING`, another app path refuses `PENDING_APP_MISMATCH`, and a same-path
 bundle that is neither the target nor the recorded `previousVersion`/`previousBuild` refuses
-`PENDING_BUNDLE_MISMATCH`. Only the recorded previous bundle is withdrawable. It is also the
+`PENDING_BUNDLE_MISMATCH`. Only the recorded previous bundle is withdrawable. The same ownership
+gate precedes `beginInstall` and the stale-attempt cleanup a new preparation performs: a marker
+naming another bundle answers `PENDING_APP_MISMATCH` before the install switch is written or that
+attempt's backup is removed. It is also the
 recovery for an interrupted install — the app was
 quit after `beginInstall()` and before the bundle was replaced, so the previous version starts
 again: `completeUpdate()` answers `PENDING_TARGET_MISMATCH`, the console offers 重试撤回 instead of

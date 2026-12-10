@@ -36,6 +36,16 @@ jobs:
       # covers App.test.tsx, which the `macos` job runs on the macOS development host with the real
       # system shortcut and login.
       - run: pnpm -r --filter '!@mstar-factory/desktop' test
+      # The release workflow's gates are otherwise executed only by a tag push. Pin the NSH the
+      # manifest and patch format is written against, so this job proves the same suite the release
+      # workflow runs.
+      - uses: ./.github/actions/install-nsh
+        with:
+          version: v0.9.0
+      - name: Release workflow gates
+        run: |
+          pnpm exec tsc --noEmit -p tests/release
+          pnpm exec vitest run tests/release
       - run: pnpm lint
 
   macos:

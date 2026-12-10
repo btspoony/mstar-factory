@@ -84,11 +84,15 @@ pnpm exec vitest run tests/release
 pnpm exec tsc --noEmit -p tests/release
 ```
 
-The test needs `nsh 0.9.0` on `PATH` (PR CI installs the latest stable; the release workflow pins
-`v0.9.0` through `.github/actions/install-nsh`). It builds two tiny app archives, generates a
+The test needs `nsh 0.9.0` on `PATH` (PR CI's `verify` job pins `v0.9.0` for its release-gates
+step, as the release workflow does through `.github/actions/install-nsh`). It builds two tiny app
+archives, generates a
 test key, runs `nsh update-manifest` with `--previous`, and checks the manifest's id, version,
 notes, archive URL/SHA-256/size, the delta's URL/SHA-256/size and the signature over the
 `nsh-updater-manifest\0`-framed bytes.
+
+PR CI's `verify` job runs both commands above, so a gate regression in `release.yml` fails the pull
+request instead of the next tag push.
 
 `tests/release/release-workflow.test.ts` executes the workflow's own gate scripts under bash with
 stubbed `gh` and `security`: a failed release lookup fails the job instead of looking like a first

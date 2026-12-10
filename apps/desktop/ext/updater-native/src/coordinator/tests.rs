@@ -88,10 +88,12 @@ fn write_version(app: &Path, version: &str, build: u64) {
     fs::write(app.join("Contents/Info.plist"), plist).unwrap();
 }
 
-/// Production bounds, shortened: the health window is two seconds, so the suite stays quick.
+/// Production bounds, shortened: the health window is two seconds, so the suite stays quick. The
+/// loopback bound is deliberately above production's one second: a loaded CI runner can take longer
+/// than that to answer a fresh listener, and the bound only limits how long a failure waits.
 fn limits() -> Limits {
     Limits {
-        http: Duration::from_secs(1),
+        http: Duration::from_secs(5),
         drain: Duration::from_secs(10),
         settle: Duration::from_secs(10),
         install: 60,
@@ -214,10 +216,17 @@ impl Drop for FakeHub {
 
 /// A Hub in this process, its port where the coordinator reads it. No pid: every test that uses
 /// it stops at the deferral, which is decided before a pid is trusted.
+///
+/// The port is published only after the listener answers `/health`: the OS accepts a connection on
+/// a bound socket before the accept loop runs, so a caller that probes immediately can see
+/// `listening=true` with no answer and refuse `HUB_CONTROL_UNVERIFIED` on a loaded machine.
 fn fake_hub(locator: &Locator, status: String) -> FakeHub {
     let hub = FakeHub::start(status);
     fs::create_dir_all(&locator.hub_state).unwrap();
     fs::write(locator.hub_state.join("hub.port"), format!("{}\n", hub.port)).unwrap();
+    wait_for("the fake Hub's health answer", || {
+        get_json(hub.port, "/health", &limits()).is_ok()
+    });
     hub
 }
 
@@ -761,6 +770,29 @@ fn cancelling_settles_an_attempt_that_never_installed() {
 }
 
 #[test]
+fn a_preparation_does_not_abandon_another_app_s_attempt() {
+    let root = temp("abandon-other-app");
+    let app = app_at(&root, "0.0.9", 1);
+    let locator = root.locator(&app);
+    write_marker(&locator, &root.path().join("Other.app"), "0.1.0", None);
+    // The foreign attempt's backup is a real tree this app must not remove.
+    let backup = locator.backups().join("1-1-Morning Star Factory.app");
+    fs::create_dir_all(&backup).unwrap();
+    let marker = read_json(&locator.marker()).unwrap().unwrap();
+
+    let refused = prepare(&locator, &limits(), "0.1.0", None);
+
+    assert_eq!(refused["status"], "unavailable", "{refused}");
+    assert_eq!(refused["code"], "PENDING_APP_MISMATCH");
+    assert_eq!(
+        read_json(&locator.marker()).unwrap().unwrap(),
+        marker,
+        "the other bundle's marker is untouched"
+    );
+    assert!(backup.is_dir(), "the other bundle's backup is untouched");
+}
+
+#[test]
 fn a_live_attempt_refuses_a_retry() {
     let root = temp("retry");
     let app = app_at(&root, "0.0.9", 1);
@@ -1007,6 +1039,21 @@ fn begin_install_refuses_without_a_supervised_attempt() {
     assert_eq!(unsupervised["code"], "ROLLBACK_UNAVAILABLE");
 }
 
+#[test]
+fn begin_install_refuses_another_app_s_pending_update() {
+    let root = temp("begin-other-app");
+    let app = app_at(&root, "0.0.9", 1);
+    let locator = root.locator(&app);
+    write_marker(&locator, &root.path().join("Other.app"), "0.1.0", None);
+
+    let refused = begin_install(&locator);
+
+    assert_eq!(refused["status"], "unavailable", "{refused}");
+    assert_eq!(refused["code"], "PENDING_APP_MISMATCH");
+    assert!(locator.marker().exists(), "the other bundle's marker is untouched");
+    assert!(!locator.install_started().exists(), "no install switch was written");
+}
+
 // --- Outcomes that replace each other ------------------------------------------------
 
 /// Drives a real rollback: prepare, replace the app without health, wait for the restore.
@@ -1247,6 +1294,29 @@ fn an_unverifiable_backup_never_reaches_the_app() {
     assert!(!failed.exists(), "nothing was moved aside for a copy that failed its check");
     assert_eq!(staging_dirs(&app).len(), 1, "the rejected copy stays for diagnosis");
     assert!(locator.marker().exists(), "an unresolved restore keeps the attempt");
+}
+
+#[test]
+fn the_rollback_record_escapes_a_quote_and_a_backslash() {
+    let root = temp("escape");
+    let app = app_at(&root, "0.1.0", 2);
+    let locator = root.locator(&app);
+    write_marker(&locator, &app, "0.1.0", None);
+    // A backup whose version is not the marker's: the restore records its refusal, which is the
+    // record path this test parses. Both characters are legal in a macOS path and both are JSON
+    // metacharacters, so a second escape level would make the record unreadable.
+    let backup = a_backup(&locator, "0.0.8", 7);
+    let failed = app.with_file_name("quote\"and\\backslash.app.failed-1");
+
+    let out = run_helper(&root, &locator, &app, &backup, &failed);
+
+    assert!(!out.status.success());
+    // The same reader the coordinator uses: a malformed record is an error, not a silent null.
+    let record = read_json(&locator.rollback())
+        .expect("the record is valid JSON")
+        .expect("the helper wrote a record");
+    assert_eq!(record["failedCopy"], failed.to_string_lossy().as_ref());
+    assert_eq!(record["restored"], false);
 }
 
 #[test]

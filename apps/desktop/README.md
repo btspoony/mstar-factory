@@ -137,7 +137,10 @@ same-path bundle that is neither the target nor the recorded previous one refuse
 `PENDING_BUNDLE_MISMATCH` — all before any cancel request, backup or health state is written.
 Settlement classifies the same way: the target clears, the recorded previous bundle answers
 `PENDING_TARGET_MISMATCH` (the interrupted install), and a third bundle answers
-`PENDING_BUNDLE_MISMATCH`. It is also the recovery for an interrupted
+`PENDING_BUNDLE_MISMATCH`. The same ownership gate precedes `beginInstall` and the stale-attempt
+cleanup a new preparation performs: a marker naming another bundle answers `PENDING_APP_MISMATCH`
+before the install switch is written or that attempt's backup is removed. It is also the recovery
+for an interrupted
 install: when the app starts again after `beginInstall` but before the bundle was replaced,
 settlement refuses `PENDING_TARGET_MISMATCH` and the console offers 重试撤回, because retrying a
 settlement that the running version can never satisfy would leave the helper waiting with no

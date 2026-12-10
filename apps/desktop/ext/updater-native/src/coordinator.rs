@@ -81,9 +81,10 @@ impl Default for Limits {
 pub(crate) struct Locator {
     pub support: PathBuf,
     pub hub_state: PathBuf,
-    /// Whether `hub_state` is the operator's `MSTAR_HUB_STATE_DIR` rather than the managed
-    /// default: an explicit path must be inspected, while an absent default is a supported no-Hub
-    /// case.
+    /// Whether `hub_state` came from the operator's `MSTAR_HUB_STATE_DIR` rather than this app's
+    /// managed default. Both paths are inspected before missing control files may mean "no Hub": a
+    /// missing directory is `HUB_STATE_UNVERIFIED`, never a no-Hub case. The flag only selects the
+    /// diagnostic name.
     pub hub_state_configured: bool,
     pub app: PathBuf,
 }
@@ -490,6 +491,19 @@ fn prepare_inner(
     // One attempt at a time: a live helper owns the marker, the health file and the backup it
     // restores, and a second attempt would share all three with it.
     if let Some(marker) = read_json(&locator.marker())? {
+        // Another bundle's marker is not this app's to abandon: its backup and helper belong to a
+        // copy of this bundle id that owns them, so refuse before any read is turned into a
+        // mutation of that attempt.
+        let pending_app = marker.get("app").and_then(Value::as_str).unwrap_or_default();
+        if !same_path(pending_app, &locator.app) {
+            return Err(Refusal::new(
+                "PENDING_APP_MISMATCH",
+                format!(
+                    "the pending update belongs to {pending_app}, not {}",
+                    locator.app.display()
+                ),
+            ));
+        }
         let helper = marker.get("helper").and_then(Value::as_u64).map(|pid| pid as u32);
         if helper.is_some_and(alive) {
             return Err(Refusal::new(
@@ -841,6 +855,19 @@ fn begin_install_inner(locator: &Locator) -> Result<Value, Refusal> {
     let Some(marker) = read_json(&locator.marker())? else {
         return Ok(json!({ "status": "idle", "code": "NO_PENDING_UPDATE" }));
     };
+    // Another bundle's attempt is not this app's to begin: writing its install switch would remove
+    // the owning helper's pre-install deadline for a replacement that never comes. Refuse before
+    // the state directory, the expiry file or the install switch is touched.
+    let pending_app = marker.get("app").and_then(Value::as_str).unwrap_or_default();
+    if !same_path(pending_app, &locator.app) {
+        return Err(Refusal::new(
+            "PENDING_APP_MISMATCH",
+            format!(
+                "the pending update belongs to {pending_app}, not {}",
+                locator.app.display()
+            ),
+        ));
+    }
     private_dir(&locator.updates())?;
     if locator.expired().exists() {
         remove_file(&locator.install_started())?;

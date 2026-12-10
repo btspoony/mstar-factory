@@ -47,7 +47,7 @@ implicit.
 3. **Classify bundle identity before recovery.** A pending marker owns one app path and records the
    previous and target version/build. Only the target may settle. Only the exact recorded previous
    bundle may withdraw an interrupted install. A third bundle at the same path and a foreign path
-   are operator states; neither may cancel or delete the owner's rollback protection.
+   are operator states; neither may begin, cancel or delete the owner's rollback protection.
 4. **Keep recovery single-flight.** Guard settlement and withdrawal before the first await. Stale
    presentation guards do not prevent two native mutations from sharing staged files or removing
    the same backup.

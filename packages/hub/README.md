@@ -21,14 +21,16 @@ command.
   one object whose only keys are `appVersion`, `node` and `dsh`, each an exact version; anything
   else exits `RELEASE_LOCK_INVALID`, and a `node` value the manifest does not pin exits
   `VERSION_LOCK_MISMATCH`. Both `hub serve` and `hub runtime install` therefore refuse before a Node
-  candidate runs or an archive is fetched. `serveMain` repeats the check against the compiled pins
-  (`NODE_RUNTIME_PIN.version` and `DSH_PIN.version`) before the Node/dsh install, the managed home
-  and the listener, so a build compiled with disagreeing pins also refuses. Both boundaries also read
-  the four independent snapshot pins (`$snapshot.pin` in `headless.json`, `sdk.json`, `console.json`
-  and the top-level `pin` in `sdk-closure.json`) and refuse a generation that does not equal the
-  lock's `dsh`, so a stale snapshot is rejected before the installer replaces a working dsh;
-  `SnapshotPin` input is injectable through `ServeOptions`. `src/release-lock.test.ts`
-  asserts the lock agrees with the Node manifest and the snapshot pins, and `src/launcher.test.ts`
+  candidate runs or an archive is fetched. `serveMain` repeats the Node check against the compiled
+  `NODE_RUNTIME_PIN.version` before the Node/dsh install, the managed home and the listener, so a
+  build compiled with a disagreeing Node pin also refuses. dsh has no compiled pin of its own —
+  `DSH_PIN.version` is read from this same lock, so comparing the two would be a self-comparison —
+  and its generation is checked only against the four independent snapshot pins (`$snapshot.pin` in
+  `headless.json`, `sdk.json`, `console.json` and the top-level `pin` in `sdk-closure.json`): a
+  generation that does not equal the lock's `dsh` is refused before the installer replaces a working
+  dsh; `SnapshotPin` input is injectable through `ServeOptions`. `src/release-lock.test.ts`
+  asserts the lock agrees with the desktop manifest, the Node manifest and the snapshot pins, and
+  `src/launcher.test.ts`
   proves that a mismatched, malformed, incomplete or stale lock executes no candidate and starts no
   download.
 - One live Hub owns a state directory's control metadata through `hub.control.lock`, created

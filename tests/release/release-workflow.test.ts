@@ -204,8 +204,6 @@ it("fails closed on a failed release lookup and enforces strict semver", () => {
       rmSync(f.root, { recursive: true, force: true });
     }
   }
-  // The old behaviour: a failed lookup left PREV_TAG empty and looked like a first release.
-  expect(readFileSync(WORKFLOW, "utf8")).toContain('if ! RELEASES="$(gh release list');
 }, 60_000);
 
 /** Writes the committed `.pub`, the client-trusted `nsh.json` key and a manifest into a fixture tree. */

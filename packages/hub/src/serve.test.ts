@@ -571,7 +571,7 @@ describe("hub serveMain", () => {
         assertRuntime: true,
         env: { MSTAR_HUB_STATE_DIR: stateDir(), MSTAR_DSH_HOME: "/managed" },
         exit: (value) => exits.push(value),
-        lockPins: { node: APP_RELEASE_LOCK.node, dsh: "0.0.0-wrong" },
+        lockPins: { node: "0.0.0-wrong" },
         ...runtimeSeams(calls),
       });
 
@@ -579,7 +579,7 @@ describe("hub serveMain", () => {
       expect(exits).toEqual([1]);
       expect(calls).toEqual([]);
       expect(errors).toEqual([
-        `hub: VERSION_LOCK_MISMATCH: dsh: lock ${APP_RELEASE_LOCK.dsh} != pin 0.0.0-wrong`,
+        `hub: VERSION_LOCK_MISMATCH: node: lock ${APP_RELEASE_LOCK.node} != pin 0.0.0-wrong`,
       ]);
     } finally {
       cleanup();

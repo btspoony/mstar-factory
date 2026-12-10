@@ -34,8 +34,10 @@ version_of() {
     "$(/usr/bin/plutil -extract CFBundleVersion raw "$1/Contents/Info.plist" 2>/dev/null)"
 }
 
+# One backslash per JSON metacharacter: in sed's replacement `\\&` is a literal backslash followed
+# by the match, so `"` becomes `\"` and `\` becomes `\\` — exactly one escape level for the record.
 escape() {
-  printf '%s' "$1" | sed 's/[\\"]/\\\\&/g'
+  printf '%s' "$1" | sed 's/[\\"]/\\&/g'
 }
 
 # One rename, so a reader never sees a half-written record.

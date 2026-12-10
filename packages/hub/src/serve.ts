@@ -36,7 +36,6 @@ import { ensureInstalled, type InstallResult } from "./dsh/installer.ts";
 import { createResidentLaunch, validateOverlay, type LaunchComposition } from "./dsh/launch-overlay.ts";
 import { ManagedHomeError, openManagedHome, resolveManagedHome, type ManagedHome } from "./dsh/managed-home.ts";
 import { resolveMcpClientEntry } from "./dsh/mcp-client-entry.ts";
-import { DSH_PIN } from "./dsh/pin.ts";
 import { redact } from "./dsh/redact.ts";
 import { createRunner } from "./dsh/runner.ts";
 import { openSdkSession } from "./dsh/sdk-runner.ts";
@@ -866,7 +865,7 @@ export interface ServeOptions {
   readonly installNode?: typeof installNodeRuntime;
   readonly assert?: typeof assertDsh;
   readonly start?: typeof startListener;
-  /** Defaults to the compiled pins; a test supplies a disagreeing pair to prove the refusal. */
+  /** Defaults to the compiled Node pin; a test supplies a disagreeing one to prove the refusal. */
   readonly lockPins?: ReleasePins;
   /** Defaults to the four committed snapshot pins; a test supplies a stale generation. */
   readonly snapshotPins?: readonly SnapshotPin[];
@@ -995,12 +994,13 @@ export async function serveMain(options: ServeOptions): Promise<number> {
   // 1–2: the one shared state directory; nothing else is created when it is invalid.
   const state = resolveStateDir(env.MSTAR_HUB_STATE_DIR);
   if (!state.ok) return fail(`hub: ${state.code}: ${state.message}`);
-  // A lock that disagrees with either detailed pin, or with an independent snapshot pin, is a build
-  // defect: refuse before the Node or dsh install, the managed home or the listener, so no runtime
-  // can run under a version the lock does not name and no stale generation is installed first.
+  // A lock whose Node disagrees with the compiled pin, or whose dsh disagrees with an independent
+  // snapshot pin, is a build defect: refuse before the Node or dsh install, the managed home or the
+  // listener, so no runtime can run under a version the lock does not name and no stale generation
+  // is installed first. dsh has no compiled pin of its own — the snapshots are its only gate.
   const lockDrift = releaseLockMismatch(
     APP_RELEASE_LOCK,
-    options.lockPins ?? { node: NODE_RUNTIME_PIN.version, dsh: DSH_PIN.version },
+    options.lockPins ?? { node: NODE_RUNTIME_PIN.version },
     options.snapshotPins ?? readSnapshotPins(),
   );
   if (lockDrift !== undefined) return fail(`hub: VERSION_LOCK_MISMATCH: ${lockDrift}`);

@@ -51,7 +51,7 @@ describe("http", () => {
     expect(await request(base, "GET", "/health")).toEqual({ status: 200, body: { ok: true } });
     expect(await request(base, "GET", "/status")).toEqual({
       status: 200,
-      body: { factories: [], cells: [], pending: [] },
+      body: { factories: [], cells: [], pending: [], active: { cells: 0, pending: 0, episodes: 0 } },
     });
 
     const created = await authedRequest(base, "POST", "/factories", token, { name: "e2e" });
