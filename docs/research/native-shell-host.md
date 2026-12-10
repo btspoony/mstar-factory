@@ -132,10 +132,11 @@ Packaged `Contents/Resources/nsh/capabilities.json`:
 Later boundary (I-000295, 2026-12-10): that capture is the 2026-12-09 build and stays as
 measured. The current package declares `0.1.0` build `2`, carries
 `Contents/Resources/nsh/assets/nsh-updater.json` (`github` `btspoony/mstar-factory` and the
-committed `updater.publicKey`), and `nsh package` also writes
-`Morning-Star-Factory-0.1.0-macos-aarch64.tar.gz` beside it — the archive a release uploads.
-The current bundle, its payload scan and the updater's runtime boundary are
-`docs/research/native-shell-updater.md`.
+committed `updater.publicKey`), and `nsh package` also writes the local ad-hoc archive
+`Morning-Star-Factory-0.1.0-macos-aarch64.tar.gz` beside it. That archive is not the release
+upload: `.github/workflows/release.yml` signs, notarizes and staples the app and then builds its
+own archive from the stapled bundle (`uname -m`, so `arm64`). The current bundle, its file set
+and the updater's runtime boundary are `docs/research/native-shell-updater.md`.
 
 ## 4. Residency and Quit
 

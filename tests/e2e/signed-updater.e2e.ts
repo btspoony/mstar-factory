@@ -1,17 +1,18 @@
 import { execFile, execFileSync } from "node:child_process";
-import { existsSync, readFileSync, readdirSync } from "node:fs";
+import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
 import { join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { beforeAll, describe, expect, it } from "vitest";
 
 /**
- * The packaged desktop app as the release ships it: one Mach-O and no Node/dsh/hc payload, the
- * updater config and public key a release is verified with, and the TSX capabilities unchanged.
+ * The app `nsh package --target macos` builds locally: its exact file set (one executable, two
+ * plists, three JSON configs and the app's bytecode), the updater config and public key a
+ * release is verified with, and the unchanged TSX capabilities.
  *
- * Only `nsh package --target macos` builds it, so the file has nothing to assert elsewhere. The
- * release artifacts themselves — the signed manifest, its patch and signature — stay in
- * `tests/release/update-manifest.test.ts`; this checks the app the manifest installs.
+ * The release workflow re-signs, notarizes and staples this bundle and builds its own archive
+ * from the stapled copy, so this is not the published artifact. The signed manifest, its patch
+ * and signature stay in `tests/release/update-manifest.test.ts`.
  */
 const DESKTOP = fileURLToPath(new URL("../../apps/desktop/", import.meta.url));
 const OUT = join(DESKTOP, ".nsh/out");
@@ -46,20 +47,53 @@ function files(dir: string): string[] {
   });
 }
 
+/**
+ * The files a packaged app may hold: the one executable, the two plists, the three JSON configs
+ * and the app's own bytecode. An extra path is a payload — a renamed runtime, a bundled JS tool,
+ * a script or an archive — and fails the comparison.
+ */
+const EXPECTED_FILES = [
+  "Contents/Info.plist",
+  "Contents/MacOS/MorningStarFactory",
+  "Contents/Resources/nsh/app.json",
+  "Contents/Resources/nsh/assets/nsh-updater.json",
+  "Contents/Resources/nsh/bundle.nshc",
+  "Contents/Resources/nsh/capabilities.json",
+  "Contents/_CodeSignature/CodeResources",
+];
+
 describe.skipIf(process.platform !== "darwin")("the signed updater's packaged app", () => {
   beforeAll(async () => {
     await execFileAsync("nsh", ["package", "--target", "macos"], { cwd: DESKTOP });
   }, PACKAGE_TIMEOUT_MS);
 
-  it("is one Mach-O with no Node, dsh or hc payload", () => {
-    const all = files(APP);
-    const macho = all
-      .filter((file) => execFileSync("/usr/bin/file", ["-b", file], { encoding: "utf8" }).includes("Mach-O"))
-      .map((file) => relative(APP, file));
+  it("holds one executable and only its plists, JSON configs and bytecode", () => {
+    const all = files(APP).map((file) => relative(APP, file)).sort();
+    expect(all).toEqual([...EXPECTED_FILES].sort());
+
+    // Content, not names: a renamed binary is still a Mach-O, and only the app's own may exist.
+    const macho = all.filter((name) =>
+      execFileSync("/usr/bin/file", ["-b", join(APP, name)], { encoding: "utf8" }).includes("Mach-O"),
+    );
     expect(macho).toEqual(["Contents/MacOS/MorningStarFactory"]);
 
-    // A payload is a staged runtime or tool, never a word inside a resource: no file is named as one.
-    expect(all.map((file) => relative(APP, file)).filter((name) => /(?:^|\/)(?:node|dsh|hc)(?:$|[-._/])/.test(name))).toEqual([]);
+    for (const name of [
+      "Contents/Resources/nsh/app.json",
+      "Contents/Resources/nsh/capabilities.json",
+      "Contents/Resources/nsh/assets/nsh-updater.json",
+    ]) {
+      expect(() => JSON.parse(readFileSync(join(APP, name), "utf8"))).not.toThrow();
+    }
+    for (const name of ["Contents/Info.plist", "Contents/_CodeSignature/CodeResources"]) {
+      execFileSync("/usr/bin/plutil", ["-lint", join(APP, name)]);
+    }
+    expect(statSync(join(APP, "Contents/Resources/nsh/bundle.nshc")).size).toBeGreaterThan(0);
+
+    // No script or second executable rides along, and no runtime name appears in any path.
+    for (const name of all.filter((name) => name !== "Contents/MacOS/MorningStarFactory")) {
+      expect(statSync(join(APP, name)).mode & 0o111, name).toBe(0);
+    }
+    expect(all.filter((name) => /(?:^|\/)(?:node|dsh|hc)(?:$|[-._/])/.test(name))).toEqual([]);
   });
 
   it("carries the updater config and public key a release is verified with", () => {
@@ -81,7 +115,8 @@ describe.skipIf(process.platform !== "darwin")("the signed updater's packaged ap
     expect(app.version).toBe(manifest.version);
     expect(lock.appVersion).toBe(manifest.version);
 
-    // The archive a release uploads carries this identity in its name.
+    // The local archive `nsh package` writes carries the same identity in its name (the release
+    // workflow rebuilds its own from the stapled app; nothing here proves that artifact).
     const arch = ({ arm64: "aarch64", x64: "x86_64" } as Record<string, string | undefined>)[process.arch] ?? process.arch;
     expect(existsSync(join(OUT, `Morning-Star-Factory-${manifest.version}-macos-${arch}.tar.gz`))).toBe(true);
   });

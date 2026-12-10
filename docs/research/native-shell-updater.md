@@ -53,12 +53,15 @@ carries the id and version, and `Contents/Resources/nsh/assets/nsh-updater.json`
   (NSH's framed context), so a signature cannot be replayed as another signed object of the
   same key. `tests/release/update-manifest.test.ts` also asserts that the unframed bytes do not
   verify.
-- Before an install, NSH verifies the manifest, the version, HTTPS, the archive's size and
-  SHA-256, and — once unpacked — that the new bundle holds one runnable app which `codesign`
-  accepts on macOS (`nsh-updater-0.9.0` `install.rs`). A failed check leaves the installed app
-  untouched.
+- NSH's client path reads `https://github.com/<repo>/releases/latest/download/latest.json` with
+  its `.sig`, checks the manifest's signature against `nsh.json` `updater.publicKey`
+  (`nsh_updater::verify`), requires the update to be newer than the running version, verifies
+  each download's size and SHA-256 (`nsh_updater::Download`), and — once unpacked — checks that
+  the new bundle holds one runnable app which `codesign` accepts on macOS
+  (`nsh-updater-0.9.0` `install.rs`). These are read from the NSH 0.9.0 sources; no test here
+  invokes that client path (§9).
 
-### Secret setup and rotation
+### Secret setup
 
 | Secret | Source |
 | --- | --- |
@@ -70,9 +73,16 @@ The workflow fails before packaging when a required secret is absent, imports th
 into a temporary keychain, and removes the keychain and the key file on every exit. The local
 tests never read the real secret: they generate a throwaway key with `nsh keygen`.
 
-Rotation is a release, not a configuration change: clients trust the key compiled into their
-package, so a new key must be published by a release signed with the old one before the old
-secret is discarded. No rotation has been performed.
+### Key rotation is not supported
+
+The manifest gate and the packaged app use one key. `.github/workflows/release.yml` verifies the
+generated manifest against the release's own `nsh.json` `updater.publicKey`, and the package
+carries that same key (`assets/nsh-updater.json`). Once the embedded key changes, a manifest
+signed with the old key fails the release gate, while a manifest signed with the new key is one
+installed clients cannot verify — they trust the key compiled into the build they run. Rotating
+the key therefore needs a coordinated migration, designed and proven before the embedded key
+changes; this single-key workflow has no path for it. No rotation has been performed or
+attempted.
 
 ## 3. Patch flow
 
@@ -177,8 +187,9 @@ and the update state lives outside the bundle under
 ```
 
 The release runner is the NSH macOS host built around this app's bytecode and nshm: a cold
-`nsh package` builds it (3m 28s above, LTO fat) and a later run reuses it in seconds. The archive
-is produced by the same command.
+`nsh package` builds it (3m 28s above, LTO fat) and a later run reuses it in seconds. The local
+archive is produced by the same command; the release workflow signs, notarizes and staples the
+app and then builds a different archive from that stapled bundle (§3, `docs/release.md`).
 
 | Check | Command | Result |
 | --- | --- | --- |
@@ -189,7 +200,7 @@ is produced by the same command.
 | Identity | `Contents/Resources/nsh/app.json`, `Info.plist` | id `com.mstar-factory.desktop`, version `0.1.0`, build `2` |
 | Updater config | `Contents/Resources/nsh/assets/nsh-updater.json` | `{id, version 0.1.0, name, github btspoony/mstar-factory, publicKey …, build 2}`; the key equals `keys/update.pub` |
 | Capabilities | `Contents/Resources/nsh/capabilities.json` | `application` true with normal/overlay windows (`max` 2); `network`, `process`, `fs` empty; `clipboard`, `picker`, `statusBar`, `openUrl` false |
-| Archive | `tar -tzf …tar.gz` | 14 entries, `Morning Star Factory.app/` at the archive root — the layout the updater installs |
+| Local archive | `tar -tzf …tar.gz` | 14 entries, `Morning Star Factory.app/` at the archive root. This is the local ad-hoc archive, not the release upload: `.github/workflows/release.yml` rebuilds its own from the signed, notarized and stapled app, named with `uname -m` (`arm64`, not `aarch64`) |
 
 `tests/e2e/signed-updater.e2e.ts` packages the app on macOS and asserts exactly those rows, so
 the inspection is repeatable rather than a one-off command log. `.github/workflows/ci.yml`'s
@@ -202,9 +213,9 @@ and does not run this file.
 | --- | --- |
 | One app's whole update life — an active cell defers, the same Hub drains for a healthy install, and the next install that never starts is restored — against a real Hub child process, real throwaway bundles and the real helper | `ext/updater-native/src/coordinator/tests.rs` (`the_update_lifecycle_defers_drains_settles_and_rolls_back`) |
 | Deferral by cells, landings and episodes; unresponsive and malformed Hubs; drain; delayed install; settlement and cancellation; failed and unverifiable restores; archived rollback records; off-thread paths | `ext/updater-native/src/coordinator/tests.rs` |
-| The signed manifest, patch and signature contract | `tests/release/update-manifest.test.ts` |
+| The producer side of the manifest, patch and signature contract: `nsh update-manifest` output and a `node:crypto` check of the framed signature, not NSH's client verifier | `tests/release/update-manifest.test.ts` |
 | The release workflow's gates, key verification, draft→publish and cleanup | `tests/release/release-workflow.test.ts` |
-| The packaged app's identity, payload, updater config and capabilities | `tests/e2e/signed-updater.e2e.ts` |
+| The packaged app's identity, file set, updater config, capabilities and its local archive | `tests/e2e/signed-updater.e2e.ts` |
 | The console's states, refusals and recovery over fake `nsh/updater` and `updater-native` modules | `apps/desktop/src/updater.test.ts` |
 
 ## 9. Not verified
@@ -212,9 +223,9 @@ and does not run this file.
 - No live GitHub Release, no Developer ID signing, no notarization, staple or `spctl`
   assessment. The workflow is statically validated and its gates run under stubs; Apple's verdict
   and a host's Gatekeeper behaviour are operator-only.
-- No real HTTPS download of a published `latest.json`, archive or patch: the client's signature
-  and digest verification is proven against a locally generated manifest, not against a
-  published release.
+- No real HTTPS download of a published `latest.json`, archive or patch, and NSH's client
+  verifier was not invoked. Task 4's fixture checks the manifest signature producer-side with
+  `node:crypto`; client-side signature, version, size and digest enforcement are unverified here.
 - No real install-and-restart of a signed update. The swap is NSH's (`staged` scratch beside the
   app, `codesign` check, renames); this repository never installed its own package.
 - The 600 s install window and the 60 s health window are the production constants, but every
