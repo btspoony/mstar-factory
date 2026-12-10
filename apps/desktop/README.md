@@ -172,6 +172,7 @@ keeps the rollback helper from restoring the backup is written only by the versi
 installed), retryable from the panel as 重试完成更新 when it refuses or an ancillary read fails —
 settlement is attempted even then and runs on its own lifecycle, so an overlapping check can never
 suppress its error. The panel keeps the rollback/trial report visible after the settle that
-reported it: `updateStatus()`'s rolled-back result, with the target and previous versions and the
-failed-copy/restored facts. The controller carries focused tests with fake `nsh/updater` and
-`updater-native` modules (`src/updater.test.ts`).
+reported it: `updateStatus()`'s rolled-back result, with the failed copy's path (`failedCopy`) and
+the restore outcome (`restored`, null until a rollback records it); after marker removal the
+report carries no version details and the line says so instead of claiming them. The controller
+carries focused tests with fake `nsh/updater` and `updater-native` modules (`src/updater.test.ts`).

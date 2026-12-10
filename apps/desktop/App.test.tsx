@@ -56,12 +56,25 @@ test("the panel action drives a real controller through check, download and rest
   expect(app.texts().some((text) => (ACTIONS as readonly string[]).includes(text))).toBe(false);
 });
 
-test("a restored rollback stays visible in the update panel", async () => {
+test("a restored rollback stays visible in the update panel, honestly reported", async () => {
   const app = await open("./probes/update-panel/App.tsx", DESKTOP);
   const texts = app.texts();
-  expect(texts.some((text) => text.startsWith("回滚:已回退到 0.1.0"))).toBe(true);
-  expect(texts.some((text) => text.includes("试用 0.2.0 失败"))).toBe(true);
-  expect(texts.some((text) => text.includes("恢复未完成"))).toBe(false);
+  // The real rolled-back payload carries no version details after marker
+  // removal: the line names the failed trial and the kept copy instead.
+  expect(texts.some((text) => text.startsWith("回滚:试用更新失败") && text.includes("已回退"))).toBe(true);
+  expect(texts.some((text) => text.includes("已恢复 / restored"))).toBe(true);
+  expect(texts.some((text) => text.includes("失败副本 /tmp/mstar/updates/App.app.failed-1"))).toBe(true);
+});
+
+test("an install failure shows the withdrawal refusal beside it, with its retry", async () => {
+  const app = await open("./probes/update-error/App.tsx", DESKTOP);
+  const texts = app.texts();
+  const line = texts.find((text) => text.startsWith("更新:失败")) ?? "";
+  expect(line.includes("ERR_REPLACE_FAILED")).toBe(true);
+  expect(line.includes("the bundle could not be replaced")).toBe(true);
+  expect(line.includes("WITHDRAW_REFUSED")).toBe(true);
+  expect(line.includes("the helper is wedged")).toBe(true);
+  expect(texts).toContain("重试撤回");
 });
 
 test("the shortcut shows what the system answered, never a bare claim", async () => {

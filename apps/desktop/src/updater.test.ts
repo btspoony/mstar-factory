@@ -14,15 +14,38 @@ function json(value: unknown): string {
   return JSON.stringify(value);
 }
 
-const IDLE_ROLLBACK = {
+// Real `updateStatus()` payloads, per the native contract: idle/pending
+// carry failedCopy/restored as null; rolled-back carries the failed copy's
+// path string with restored, and null versions after marker removal.
+const REAL_IDLE_ROLLBACK = {
   status: "idle",
   target: null,
   previousVersion: null,
   previousBuild: null,
+  backup: null,
+  healthVersion: null,
   helperRunning: false,
   cancelled: false,
-  failedCopy: false,
-  restored: false,
+  failedCopy: null,
+  restored: null,
+};
+
+const REAL_PENDING_ROLLBACK = {
+  ...REAL_IDLE_ROLLBACK,
+  status: "pending",
+  target: "0.2.0",
+  previousVersion: "0.1.0",
+  previousBuild: 2,
+  backup: "/tmp/mstar/updates/backups/app-1",
+  healthVersion: null,
+  helperRunning: true,
+};
+
+const REAL_ROLLED_BACK = {
+  ...REAL_IDLE_ROLLBACK,
+  status: "rolled-back",
+  failedCopy: "/tmp/mstar/updates/App.app.failed-1",
+  restored: true,
 };
 
 /** A fake NSH updater whose every step a test drives, and which records
@@ -67,7 +90,7 @@ function fakeNative(overrides: Partial<Record<string, () => Promise<string>>> = 
     beginInstall: () => Promise.resolve(json({ status: "begun" })),
     completeUpdate: () => Promise.resolve(json({ status: "cleared" })),
     cancelUpdate: () => Promise.resolve(json({ status: "cancelled" })),
-    updateStatus: () => Promise.resolve(json(IDLE_ROLLBACK)),
+    updateStatus: () => Promise.resolve(json(REAL_IDLE_ROLLBACK)),
     ...overrides,
   };
   const native: NativeUpdaterModule = new Proxy({} as NativeUpdaterModule, {
@@ -139,15 +162,79 @@ test("a deferred preparation keeps the update; retrying the same controller afte
   expect(control.state().status).toBe("deferred");
   expect(control.state().updateVersion).toBe("0.2.0");
   expect(control.state().code).toBe("HUB_ACTIVE_WORK");
+  // Deferred never began or ran an install.
+  const methods = calls.map((call) => call.method);
+  expect(methods).not.toContain("beginInstall");
+  expect(updater.calls).not.toContain("installAndRestart");
 
-  // The Hub drains: the same controller, the same downloaded update.
+  // The Hub drains: the same controller retries the same downloaded update.
   drained = true;
   await control.restart();
   expect(control.state().status).toBe("verifying");
   expect(updater.calls.filter((name) => name === "downloadUpdate")).toHaveLength(1);
-  const methods = calls.map((call) => call.method);
-  expect(methods.filter((name) => name === "prepareUpdate")).toHaveLength(2);
-  expect(methods).not.toContain("cancelUpdate");
+  const after = calls.map((call) => call.method);
+  expect(after.filter((name) => name === "prepareUpdate")).toHaveLength(2);
+  expect(after).toContain("beginInstall");
+  expect(updater.calls).toContain("installAndRestart");
+});
+
+test("check during the native withdrawal is a no-op and cannot discard its result", async () => {
+  const cancelGate = Promise.withResolvers<string>();
+  const cancelStarted = Promise.withResolvers<void>();
+  const { native } = fakeNative({
+    cancelUpdate: () => {
+      cancelStarted.resolve();
+      return cancelGate.promise;
+    },
+  });
+  const updater = fakeUpdater({ checkForUpdate: () => Promise.resolve(UPDATE) });
+  updater.failInstall({ code: "ERR_REPLACE_FAILED", message: "the bundle could not be replaced" });
+  const control = createUpdater({ updater, native });
+  await reachReady(control);
+  const restarting = control.restart();
+  await cancelStarted.promise;
+  // The install failed and the withdrawal is still running: the operation
+  // keeps owning the state as `installing`, and a tray/panel check is a
+  // no-op that cannot bump the generation or discard the withdrawal.
+  expect(control.state().status).toBe("installing");
+  await control.check();
+  expect(control.state().status).toBe("installing");
+  cancelGate.resolve(json({ status: "cancelled" }));
+  await restarting;
+  expect(control.state().status).toBe("error");
+  expect(control.state().code).toBe("ERR_REPLACE_FAILED");
+  expect(control.state().recovery).toBeNull();
+});
+
+test("check is a no-op while a recovery is unresolved", async () => {
+  // settle recovery: the health write is refused.
+  const refusedSettle = fakeNative({
+    completeUpdate: () => Promise.resolve(json({ status: "waiting", code: "HEALTH_UNWRITTEN", reason: "no health file" })),
+  });
+  const control = createUpdater({ updater: fakeUpdater(), native: refusedSettle.native });
+  await control.onAppMount();
+  expect(control.state().recovery).toBe("settle");
+  const settleCode = control.state().code;
+  await control.check();
+  expect(control.state().status).toBe("error");
+  expect(control.state().code).toBe(settleCode);
+  expect(control.state().recovery).toBe("settle");
+
+  // cancel recovery: the withdrawal is refused beside the install error.
+  const updater = fakeUpdater({ checkForUpdate: () => Promise.resolve(UPDATE) });
+  updater.failInstall({ code: "ERR_REPLACE_FAILED", message: "the bundle could not be replaced" });
+  const refusedCancel = fakeNative({
+    cancelUpdate: () => Promise.resolve(json({ status: "unavailable", code: "WITHDRAW_REFUSED", reason: "wedged" })),
+  });
+  const control2 = createUpdater({ updater, native: refusedCancel.native });
+  await reachReady(control2);
+  await control2.restart();
+  expect(control2.state().recovery).toBe("cancel");
+  await control2.check();
+  expect(control2.state().status).toBe("error");
+  expect(control2.state().code).toBe("ERR_REPLACE_FAILED");
+  expect(control2.state().recovery).toBe("cancel");
+  expect(control2.state().recoveryCode).toBe("WITHDRAW_REFUSED");
 });
 
 test("a refused preparation surfaces the named code and never installs", async () => {
@@ -252,8 +339,13 @@ test("a refused or rejected withdrawal is surfaced with a cancel-recovery retry"
   await reachReady(control);
   await control.restart();
   expect(control.state().status).toBe("error");
+  // Both refusals are preserved: the install error as the main line, the
+  // withdrawal refusal as the recovery detail.
   expect(control.state().code).toBe("ERR_REPLACE_FAILED");
+  expect(control.state().reason).toBe("the bundle could not be replaced");
   expect(control.state().recovery).toBe("cancel");
+  expect(control.state().recoveryCode).toBe("WITHDRAW_REFUSED");
+  expect(control.state().recoveryReason).toBe("the helper is wedged");
 
   // The retry withdraws the attempt and returns to the retained update.
   cancelMode = "ok";
@@ -274,6 +366,8 @@ test("a refused or rejected withdrawal is surfaced with a cancel-recovery retry"
   await control2.restart();
   expect(control2.state().code).toBe("ERR_REPLACE_FAILED");
   expect(control2.state().recovery).toBe("cancel");
+  expect(control2.state().recoveryCode).toBe("CANCEL_REJECTED");
+  expect(control2.state().recoveryReason).toBe("state directory locked");
   await control2.withdraw();
   expect(control2.state().status).toBe("error");
   expect(control2.state().code).toBe("CANCEL_REJECTED");
@@ -313,10 +407,7 @@ test("mount settles a healthy start and reports the version lock", async () => {
 
 test("mount settles a pending attempt left by an ungraceful quit; a refusal to settle is surfaced", async () => {
   const pending = fakeNative({
-    updateStatus: () =>
-      Promise.resolve(
-        json({ ...IDLE_ROLLBACK, status: "pending", target: "0.2.0", previousVersion: "0.1.0", previousBuild: 2, helperRunning: true }),
-      ),
+    updateStatus: () => Promise.resolve(json(REAL_PENDING_ROLLBACK)),
   });
   const control = createUpdater({ updater: fakeUpdater(), native: pending.native });
   await control.onAppMount();
@@ -386,28 +477,24 @@ test("a settlement error is not suppressed by an overlapping update check", asyn
 
 test("a restored rollback stays visible after the settle that reports it", async () => {
   const rolledBack = fakeNative({
-    updateStatus: () =>
-      Promise.resolve(
-        json({
-          ...IDLE_ROLLBACK,
-          status: "rolled-back",
-          target: "0.2.0",
-          previousVersion: "0.1.0",
-          previousBuild: 2,
-          failedCopy: true,
-          restored: true,
-        }),
-      ),
+    updateStatus: () => Promise.resolve(json(REAL_ROLLED_BACK)),
     completeUpdate: () => Promise.resolve(json({ status: "idle" })),
   });
   const control = createUpdater({ updater: fakeUpdater(), native: rolledBack.native });
   await control.onAppMount();
   expect(control.state().status).toBe("idle");
-  expect(control.state().rollback).toMatchObject({
+  // The real payload keeps the failed copy's path; the versions are null
+  // after marker removal and the state reports them as null, not invented.
+  expect(control.state().rollback).toEqual({
     status: "rolled-back",
-    target: "0.2.0",
-    previousVersion: "0.1.0",
-    failedCopy: true,
+    target: null,
+    previousVersion: null,
+    previousBuild: null,
+    backup: null,
+    healthVersion: null,
+    helperRunning: false,
+    cancelled: false,
+    failedCopy: "/tmp/mstar/updates/App.app.failed-1",
     restored: true,
   });
 });
@@ -436,6 +523,22 @@ test("valid JSON with the wrong shape is a named payload error, never a property
   expect(control3.state().code).toBe("INVALID_NATIVE_PAYLOAD");
   expect(control3.state().lock).toBeNull();
   expect(control3.state().recovery).toBe("settle");
+
+  // Wrong non-null field types are refusals, never silently normalized.
+  const badTypes = fakeNative({
+    updateStatus: () => Promise.resolve(json({ ...REAL_IDLE_ROLLBACK, target: 42 })),
+  });
+  const control4 = createUpdater({ updater: fakeUpdater(), native: badTypes.native });
+  await control4.onAppMount();
+  expect(control4.state().code).toBe("INVALID_NATIVE_PAYLOAD");
+  expect(control4.state().recovery).toBe("settle");
+
+  const badRestored = fakeNative({
+    updateStatus: () => Promise.resolve(json({ ...REAL_ROLLED_BACK, restored: "yes" })),
+  });
+  const control5 = createUpdater({ updater: fakeUpdater(), native: badRestored.native });
+  await control5.onAppMount();
+  expect(control5.state().code).toBe("INVALID_NATIVE_PAYLOAD");
 });
 
 test("a missing native module is reported, not thrown, and dismiss returns to idle", async () => {

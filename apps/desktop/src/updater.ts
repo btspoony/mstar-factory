@@ -30,18 +30,26 @@ export interface ReleaseLock {
   readonly dsh: string;
 }
 
-/** The rollback state as the native helper reports it, preserved in the
- * console independently of the transient check/download/install status, so
- * a restored trial stays visible after the settle that reports it. */
+/** The rollback state as the native helper reports it (the
+ * `updateStatus()` contract: idle/pending carry `failedCopy`/`restored` as
+ * null; rolled-back carries the failed copy's path string and normally
+ * `restored: true`, with `target`/`previousVersion` null after the marker
+ * is removed), preserved in the console independently of the transient
+ * check/download/install status, so a restored trial stays visible after
+ * the settle that reported it. */
 export interface RollbackStatus {
   readonly status: "idle" | "pending" | "rolled-back";
   readonly target: string | null;
   readonly previousVersion: string | null;
   readonly previousBuild: number | null;
+  readonly backup: string | null;
+  readonly healthVersion: string | null;
   readonly helperRunning: boolean;
   readonly cancelled: boolean;
-  readonly failedCopy: boolean;
-  readonly restored: boolean;
+  /** The path of the failed copy the helper kept, once a rollback ran. */
+  readonly failedCopy: string | null;
+  /** Whether the restore completed; null until a rollback records it. */
+  readonly restored: boolean | null;
 }
 
 /** What a failed step needs before the flow can be trusted again:
@@ -107,7 +115,10 @@ export interface UpdaterOptions {
 
 /** The console's one update state: the version lock, the found update's
  * version, download progress, the preserved rollback/trial report and the
- * last named refusal with its recovery path. */
+ * last named refusal. When `recovery` is set, `recoveryCode` and
+ * `recoveryReason` carry the refusal that needs retrying (the withdrawal
+ * failure beside a preserved install error, or the settle refusal), so the
+ * console can show both. */
 export interface UpdaterState {
   readonly status: UpdaterStatus;
   readonly lock: ReleaseLock | null;
@@ -118,6 +129,8 @@ export interface UpdaterState {
   readonly reason: string | null;
   readonly rollback: RollbackStatus | null;
   readonly recovery: RecoveryAction | null;
+  readonly recoveryCode: string | null;
+  readonly recoveryReason: string | null;
 }
 
 export interface UpdaterControl {
@@ -166,12 +179,24 @@ export function namedError(error: unknown): Refusal {
   return { code, reason };
 }
 
-function readNullableString(value: unknown): string | null {
-  return typeof value === "string" ? value : null;
+/** A nullable field of a native payload: null is legitimate; a wrong
+ * non-null type is a payload refusal, never silently normalized. */
+function nullableString(value: unknown, what: string): string | null {
+  if (value === null || value === undefined) return null;
+  if (typeof value !== "string") throw invalidPayload(what);
+  return value;
 }
 
-function readNullableBoolean(value: unknown): boolean | null {
-  return typeof value === "boolean" ? value : null;
+function nullableNumber(value: unknown, what: string): number | null {
+  if (value === null || value === undefined) return null;
+  if (typeof value !== "number" || !Number.isFinite(value)) throw invalidPayload(what);
+  return value;
+}
+
+function nullableBoolean(value: unknown, what: string): boolean | null {
+  if (value === null || value === undefined) return null;
+  if (typeof value !== "boolean") throw invalidPayload(what);
+  return value;
 }
 
 function invalidPayload(what: string): Refusal {
@@ -204,9 +229,7 @@ function validateAnswer(value: unknown, what: string, statuses: readonly string[
 }
 
 function nullableRefusalFields(value: Record<string, unknown>): { code: string | null; reason: string | null } {
-  if (value.code != null && typeof value.code !== "string") throw invalidPayload("refusal fields");
-  if (value.reason != null && typeof value.reason !== "string") throw invalidPayload("refusal fields");
-  return { code: readNullableString(value.code), reason: readNullableString(value.reason) };
+  return { code: nullableString(value.code, "refusal fields"), reason: nullableString(value.reason, "refusal fields") };
 }
 
 export function validateLock(value: unknown): ReleaseLock {
@@ -239,24 +262,21 @@ export function validateCancel(value: unknown): CancelAnswer {
 
 export function validateRollback(value: unknown): RollbackStatus {
   const report = asFields(value, "updateStatus");
-  const helperRunning = readNullableBoolean(report.helperRunning);
-  const cancelled = readNullableBoolean(report.cancelled);
-  const failedCopy = readNullableBoolean(report.failedCopy);
-  const restored = readNullableBoolean(report.restored);
   if (!["idle", "pending", "rolled-back"].includes(report.status as string)) throw invalidPayload("updateStatus");
-  if (helperRunning === null || cancelled === null || failedCopy === null || restored === null) {
+  if (typeof report.helperRunning !== "boolean" || typeof report.cancelled !== "boolean") {
     throw invalidPayload("updateStatus");
   }
-  const previousBuild = typeof report.previousBuild === "number" ? report.previousBuild : null;
   return {
     status: report.status as RollbackStatus["status"],
-    target: readNullableString(report.target),
-    previousVersion: readNullableString(report.previousVersion),
-    previousBuild,
-    helperRunning,
-    cancelled,
-    failedCopy,
-    restored,
+    target: nullableString(report.target, "updateStatus target"),
+    previousVersion: nullableString(report.previousVersion, "updateStatus previousVersion"),
+    previousBuild: nullableNumber(report.previousBuild, "updateStatus previousBuild"),
+    backup: nullableString(report.backup, "updateStatus backup"),
+    healthVersion: nullableString(report.healthVersion, "updateStatus healthVersion"),
+    helperRunning: report.helperRunning,
+    cancelled: report.cancelled,
+    failedCopy: nullableString(report.failedCopy, "updateStatus failedCopy"),
+    restored: nullableBoolean(report.restored, "updateStatus restored"),
   };
 }
 
@@ -270,6 +290,8 @@ const IDLE: UpdaterState = {
   reason: null,
   rollback: null,
   recovery: null,
+  recoveryCode: null,
+  recoveryReason: null,
 };
 
 const busy = (status: UpdaterStatus) =>
@@ -352,24 +374,35 @@ export function createUpdater(options: UpdaterOptions = {}): UpdaterControl {
   }
 
   /** Preserves the install failure and, when the withdrawal fails too,
-   * keeps it visible with a `recovery: "cancel"` retry action. */
+   * keeps the operation busy until the withdrawal settles, then shows both
+   * refusals: the install error as the main code/reason, the withdrawal
+   * refusal as the recovery detail a 重试撤回 retry acts on. */
   async function failInstall(mine: number, error: unknown) {
     const refusal = namedError(error);
-    set({ status: "error", code: refusal.code, reason: refusal.reason, recovery: null });
     const withdrawal = await cancelNative();
     if (mine !== generation) return;
     if (withdrawal) {
-      set({ status: "error", code: refusal.code, reason: refusal.reason, recovery: "cancel" });
+      set({
+        status: "error",
+        code: refusal.code,
+        reason: refusal.reason,
+        recovery: "cancel",
+        recoveryCode: withdrawal.code,
+        recoveryReason: withdrawal.reason,
+      });
+    } else {
+      set({ status: "error", code: refusal.code, reason: refusal.reason, recovery: null, recoveryCode: null, recoveryReason: null });
     }
   }
 
   async function check() {
-    // Busy re-entry is a no-op: no state mutation, no generation bump, so
-    // the in-flight operation keeps owning the state and its native
-    // attempt, and no second action is unlocked.
-    if (busy(state().status)) return;
+    // Busy re-entry and unresolved recovery are no-ops: no state change, no
+    // generation bump, so an in-flight operation (including its native
+    // withdrawal) keeps owning the state, and a tray or panel check can
+    // neither clear an unresolved recovery nor start another update.
+    if (busy(state().status) || state().recovery !== null) return;
     const mine = ++generation;
-    set({ status: "checking", code: null, reason: null, recovery: null });
+    set({ status: "checking", code: null, reason: null, recovery: null, recoveryCode: null, recoveryReason: null });
     try {
       const update = await updater.checkForUpdate();
       if (mine !== generation) return;
@@ -381,14 +414,14 @@ export function createUpdater(options: UpdaterOptions = {}): UpdaterControl {
     } catch (error) {
       if (mine !== generation) return;
       const refusal = namedError(error);
-      set({ status: "error", code: refusal.code, reason: refusal.reason, recovery: null });
+      set({ status: "error", code: refusal.code, reason: refusal.reason, recovery: null, recoveryCode: null, recoveryReason: null });
     }
   }
 
   async function download() {
     if (state().status !== "available") return;
     const mine = ++generation;
-    set({ status: "downloading", received: 0, total: null, code: null, reason: null, recovery: null });
+    set({ status: "downloading", received: 0, total: null, code: null, reason: null, recovery: null, recoveryCode: null, recoveryReason: null });
     try {
       await updater.downloadUpdate((progress) => {
         if (mine !== generation) return;
@@ -399,7 +432,7 @@ export function createUpdater(options: UpdaterOptions = {}): UpdaterControl {
     } catch (error) {
       if (mine !== generation) return;
       const refusal = namedError(error);
-      set({ status: "error", code: refusal.code, reason: refusal.reason, recovery: null });
+      set({ status: "error", code: refusal.code, reason: refusal.reason, recovery: null, recoveryCode: null, recoveryReason: null });
     }
   }
 
@@ -409,14 +442,14 @@ export function createUpdater(options: UpdaterOptions = {}): UpdaterControl {
     if (!current.updateVersion) return;
     const version = current.updateVersion;
     const mine = ++generation;
-    set({ status: "installing", code: null, reason: null, recovery: null });
+    set({ status: "installing", code: null, reason: null, recovery: null, recoveryCode: null, recoveryReason: null });
     let prepare: PrepareAnswer;
     try {
       prepare = await fetchNative("prepareUpdate", "prepareUpdate", validatePrepare, version);
     } catch (error) {
       if (mine !== generation) return;
       const refusal = namedError(error);
-      set({ status: "error", code: refusal.code, reason: refusal.reason, recovery: null });
+      set({ status: "error", code: refusal.code, reason: refusal.reason, recovery: null, recoveryCode: null, recoveryReason: null });
       return;
     }
     if (mine !== generation) return;
@@ -424,7 +457,7 @@ export function createUpdater(options: UpdaterOptions = {}): UpdaterControl {
       if (prepare.status === "deferred") {
         set({ status: "deferred", code: prepare.code, reason: prepare.reason });
       } else {
-        set({ status: "error", code: prepare.code ?? "UPDATE_UNAVAILABLE", reason: prepare.reason, recovery: null });
+        set({ status: "error", code: prepare.code ?? "UPDATE_UNAVAILABLE", reason: prepare.reason, recovery: null, recoveryCode: null, recoveryReason: null });
       }
       return;
     }
@@ -462,7 +495,7 @@ export function createUpdater(options: UpdaterOptions = {}): UpdaterControl {
     const mine = ++mountGeneration;
     const native = safeNative();
     if (!native) {
-      set({ status: "error", code: NATIVE_UNAVAILABLE, reason: "更新协调器不可用 / Update coordinator unavailable", recovery: null });
+      set({ status: "error", code: NATIVE_UNAVAILABLE, reason: "更新协调器不可用 / Update coordinator unavailable", recovery: null, recoveryCode: null, recoveryReason: null });
       return;
     }
     let readFailure: Refusal | null = null;
@@ -490,19 +523,28 @@ export function createUpdater(options: UpdaterOptions = {}): UpdaterControl {
       set({
         status: "error",
         code: refusal.code,
-        reason: `安装结果未能确认: ${refusal.reason} / The install outcome is unconfirmed: ${refusal.reason}`,
+        reason: `安装结果未能确认 / The install outcome is unconfirmed: ${refusal.reason}`,
         recovery: "settle",
+        recoveryCode: refusal.code,
+        recoveryReason: refusal.reason,
       });
       return;
     }
     if (mine !== mountGeneration) return;
     if (settleAnswer.status === "cleared" || settleAnswer.status === "idle") {
       if (readFailure) {
-        set({ status: "error", code: readFailure.code, reason: readFailure.reason, recovery: "settle" });
+        set({
+          status: "error",
+          code: readFailure.code,
+          reason: readFailure.reason,
+          recovery: "settle",
+          recoveryCode: readFailure.code,
+          recoveryReason: readFailure.reason,
+        });
       } else if (state().recovery === "settle" || sawPending || state().status === "verifying") {
         // The attempt is settled; its rollback report, when there is one,
         // stays visible through state.rollback.
-        set({ status: "idle", code: null, reason: null, recovery: null });
+        set({ status: "idle", code: null, reason: null, recovery: null, recoveryCode: null, recoveryReason: null });
       }
       return;
     }
@@ -511,6 +553,8 @@ export function createUpdater(options: UpdaterOptions = {}): UpdaterControl {
       code: settleAnswer.code ?? "UPDATE_SETTLE_FAILED",
       reason: settleAnswer.reason ?? null,
       recovery: "settle",
+      recoveryCode: settleAnswer.code ?? null,
+      recoveryReason: settleAnswer.reason ?? null,
     });
   }
 
@@ -526,15 +570,22 @@ export function createUpdater(options: UpdaterOptions = {}): UpdaterControl {
     const withdrawal = await cancelNative();
     if (mine !== generation) return;
     if (withdrawal) {
-      set({ status: "error", code: withdrawal.code, reason: withdrawal.reason, recovery: "cancel" });
+      set({
+        status: "error",
+        code: withdrawal.code,
+        reason: withdrawal.reason,
+        recovery: "cancel",
+        recoveryCode: withdrawal.code,
+        recoveryReason: withdrawal.reason,
+      });
       return;
     }
-    set({ status: "ready", recovery: null });
+    set({ status: "ready", recovery: null, recoveryCode: null, recoveryReason: null });
   }
 
   function dismiss() {
     ++generation;
-    set({ status: "idle", code: null, reason: null, recovery: null });
+    set({ status: "idle", code: null, reason: null, recovery: null, recoveryCode: null, recoveryReason: null });
   }
 
   return { state, check, download, restart, settle, withdraw, onAppMount, dismiss };

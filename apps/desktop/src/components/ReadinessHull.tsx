@@ -52,8 +52,13 @@ function updateText(updater: UpdaterState): string {
       return "更新:正在安装,即将重启 / Installing: the app will restart now";
     case "verifying":
       return "更新:已提交安装,正在校验回滚点 / Install committed, verifying the rollback point";
-    case "error":
-      return `更新:失败 ${updater.code ?? "UPDATE_FAILED"} — ${updater.reason ?? "未知原因 / Unknown reason"}`;
+    case "error": {
+      const withdrawal =
+        updater.recovery === "cancel" && updater.recoveryCode != null
+          ? `;撤回失败 ${updater.recoveryCode}${updater.recoveryReason ? ` — ${updater.recoveryReason}` : ""} / withdrawal failed: ${updater.recoveryCode}`
+          : "";
+      return `更新:失败 ${updater.code ?? "UPDATE_FAILED"} — ${updater.reason ?? "未知原因 / Unknown reason"}${withdrawal}`;
+    }
   }
 }
 
@@ -86,20 +91,37 @@ function updateAction(
 }
 
 /** The persistent rollback/trial line: what the helper did with the last
- * attempt, with the versions and the failed-copy/restored facts, kept
- * visible after the settle that reported it. */
+ * attempt, with the versions and the failed-copy/restored facts when the
+ * native report carries them — after marker removal a rolled-back report
+ * has no version details, and the line says so instead of claiming them. */
 function rollbackText(rollback: RollbackStatus): string {
-  const target = rollback.target ?? "?";
-  const previous = rollback.previousVersion ?? "?";
+  const restored =
+    rollback.restored === null
+      ? "结果未知 / outcome unknown"
+      : rollback.restored
+        ? "已恢复 / restored"
+        : "恢复未完成 / restore incomplete";
+  const failedCopy =
+    rollback.failedCopy != null
+      ? `,失败副本 ${rollback.failedCopy} / failed copy: ${rollback.failedCopy}`
+      : "";
   if (rollback.status === "rolled-back") {
-    const restored = rollback.restored ? "已恢复 / restored" : "恢复未完成 / restore incomplete";
-    const failedCopy = rollback.failedCopy ? ",复制失败 / failed copy" : "";
-    return `回滚:已回退到 ${previous}(试用 ${target} 失败,${restored}${failedCopy}) / Rolled back to ${previous} (trial of ${target} failed, ${restored}${failedCopy})`;
+    const from =
+      rollback.previousVersion != null
+        ? `到 ${rollback.previousVersion} / to ${rollback.previousVersion}`
+        : "";
+    const trial =
+      rollback.target != null
+        ? `试用 ${rollback.target} 失败 / trial of ${rollback.target} failed`
+        : "试用更新失败 / the trial update failed";
+    return `回滚:${trial},已回退${from} — ${restored}${failedCopy} / Rollback: ${trial}, rolled back${from} — ${restored}${failedCopy}`;
   }
+  const target = rollback.target ?? "未知 / unknown";
+  const previous = rollback.previousVersion ?? "未知 / unknown";
   const facts = [
     rollback.helperRunning ? "helper 运行中 / helper running" : null,
     rollback.cancelled ? "已取消 / cancelled" : null,
-    rollback.failedCopy ? "复制失败 / failed copy" : null,
+    rollback.restored === false ? "恢复未完成 / restore incomplete" : null,
   ]
     .filter(Boolean)
     .join(", ");

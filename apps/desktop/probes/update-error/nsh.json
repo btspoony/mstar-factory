@@ -1,0 +1,13 @@
+{
+  "name": "update-error",
+  "id": "com.mstar-factory.desktop.updateerror",
+  "version": "0.0.0",
+  "build": 1,
+  "capabilities": {
+    "windows": {
+      "kinds": ["normal"],
+      "levels": ["normal"],
+      "max": 1
+    }
+  }
+}

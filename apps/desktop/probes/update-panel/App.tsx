@@ -15,22 +15,29 @@ const state = signal<UpdaterState>({
   code: null,
   reason: null,
   rollback: {
+    // The real updateStatus() contract after the helper restores: the
+    // marker is gone, so the versions are null; failedCopy is the path
+    // string the rollback record kept, restored is normally true.
     status: "rolled-back",
-    target: "0.2.0",
-    previousVersion: "0.1.0",
-    previousBuild: 2,
+    target: null,
+    previousVersion: null,
+    previousBuild: null,
+    backup: null,
+    healthVersion: null,
     helperRunning: false,
     cancelled: false,
-    failedCopy: true,
+    failedCopy: "/tmp/mstar/updates/App.app.failed-1",
     restored: true,
   },
   recovery: null,
+  recoveryCode: null,
+  recoveryReason: null,
 });
 
 const noop = () => {};
 
 mount(() => (
-  <Window id="console" defaultSize={{ width: 720, height: 560 }} activate={false}>
+  <Window id="console" defaultSize={{ width: 720, height: 860 }} activate={false}>
     <ReadinessHull
       login={() => "off"}
       shortcut="mod+alt+m"
