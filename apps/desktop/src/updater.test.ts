@@ -406,13 +406,23 @@ test("mount settles a healthy start and reports the version lock", async () => {
 });
 
 test("mount settles a pending attempt left by an ungraceful quit; a refusal to settle is surfaced", async () => {
+  // The first read sees the attempt pending; after `completeUpdate`
+  // answers cleared, the report reads idle — the settled snapshot must
+  // not keep claiming pending.
+  let settled = false;
   const pending = fakeNative({
-    updateStatus: () => Promise.resolve(json(REAL_PENDING_ROLLBACK)),
+    updateStatus: () => {
+      const snapshot = settled ? REAL_IDLE_ROLLBACK : REAL_PENDING_ROLLBACK;
+      settled = true;
+      return Promise.resolve(json(snapshot));
+    },
   });
   const control = createUpdater({ updater: fakeUpdater(), native: pending.native });
   await control.onAppMount();
   expect(control.state().status).toBe("idle");
+  expect(control.state().rollback).toBeNull();
   expect(pending.calls.map((call) => call.method)).toContain("completeUpdate");
+  expect(pending.calls.filter((call) => call.method === "updateStatus").length).toBeGreaterThanOrEqual(2);
 
   const refused = fakeNative({
     completeUpdate: () =>

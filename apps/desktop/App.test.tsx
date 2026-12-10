@@ -66,6 +66,14 @@ test("a restored rollback stays visible in the update panel, honestly reported",
   expect(texts.some((text) => text.includes("失败副本 /tmp/mstar/updates/App.app.failed-1"))).toBe(true);
 });
 
+test("a pending snapshot stops claiming pending once the settle clears it", async () => {
+  const app = await open("./probes/update-settle/App.tsx", DESKTOP);
+  await app.waitUntil(() => app.texts().some((text) => text.startsWith("更新:尚未检查")), { timeout: 15000 });
+  const texts = app.texts();
+  expect(texts.some((text) => text.startsWith("回滚:pending"))).toBe(false);
+  expect(texts.some((text) => text.includes("helper 运行中"))).toBe(false);
+});
+
 test("an install failure shows the withdrawal refusal beside it, with its retry", async () => {
   const app = await open("./probes/update-error/App.tsx", DESKTOP);
   const texts = app.texts();

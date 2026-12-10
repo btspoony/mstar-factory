@@ -542,9 +542,23 @@ export function createUpdater(options: UpdaterOptions = {}): UpdaterControl {
           recoveryReason: readFailure.reason,
         });
       } else if (state().recovery === "settle" || sawPending || state().status === "verifying") {
-        // The attempt is settled; its rollback report, when there is one,
-        // stays visible through state.rollback.
+        // The attempt is settled; a genuine rolled-back record, when there
+        // is one, stays visible through state.rollback.
         set({ status: "idle", code: null, reason: null, recovery: null, recoveryCode: null, recoveryReason: null });
+      }
+      // The pending snapshot this round settled must not keep claiming
+      // pending: refresh the report (a rolled-back record is retained), or
+      // clear it when the refresh itself fails — the successful settle is
+      // the authority that the attempt is done.
+      if (sawPending) {
+        try {
+          const fresh = await fetchNative("updateStatus", "updateStatus", validateRollback);
+          if (mine !== mountGeneration) return;
+          set({ rollback: fresh.status === "idle" ? null : fresh });
+        } catch {
+          if (mine !== mountGeneration) return;
+          set({ rollback: null });
+        }
       }
       return;
     }
