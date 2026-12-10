@@ -96,7 +96,7 @@ describe("recovery", () => {
     // while cells and pending stay in memory.
     expect(await request(baseB, "GET", "/status")).toEqual({
       status: 200,
-      body: { factories: [factory], cells: [], pending: [] },
+      body: { factories: [factory], cells: [], pending: [], active: { cells: 0, pending: 0, episodes: 0 } },
     });
 
     // Recovery lands in that same factory; the surviving Hub publishes no second one.

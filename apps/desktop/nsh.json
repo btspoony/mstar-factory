@@ -1,8 +1,17 @@
 {
   "name": "Morning Star Factory",
   "id": "com.mstar-factory.desktop",
-  "version": "0.0.0",
-  "build": 1,
+  "version": "0.1.0",
+  "build": 2,
+  "dependencies": {
+    "updater-native": {
+      "path": "ext/updater-native"
+    }
+  },
+  "updater": {
+    "github": "btspoony/mstar-factory",
+    "publicKey": "cw13PFxDUdTxW2qpJrru/uiBHZ7IpG31eIviI6lIT3A="
+  },
   "theme": "theme.json",
   "appearance": "system",
   "macos": {

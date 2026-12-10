@@ -23,6 +23,7 @@ import {
   type SettlementMode,
 } from "@mstar-factory/node";
 import { createBus, type Bus } from "./bus.ts";
+import { acquireControlLease, publishControlFiles, removeOwnedMetadata, type ControlLease } from "./control-lease.ts";
 import { oneLine, violationLine } from "./dsh/cli.ts";
 import {
   checkContract,
@@ -46,9 +47,10 @@ import { createChildLease } from "./foreman-child-lease.ts";
 import { createForemanEpisodeService, type ForemanEpisodeService } from "./foreman-episode.ts";
 import { EPISODE_BOUNDS, createResidentEpisode, type ResidentEpisode } from "./foreman-resident.ts";
 import { startServer, type AlarmAccess, type ServerHandle } from "./server.ts";
-import { installNodeRuntime, type NodeRuntimeResult } from "./node-runtime.ts";
+import { installNodeRuntime, NODE_RUNTIME_PIN, type NodeRuntimeResult } from "./node-runtime.ts";
+import { APP_RELEASE_LOCK, readSnapshotPins, releaseLockMismatch, type ReleasePins, type SnapshotPin } from "./release-lock.ts";
 import { createSigninService, platformOpenUrl, type SigninRuntime, type SigninService } from "./signin.ts";
-import { ensureStateDir, resolveStateDir } from "./state-dir.ts";
+import { assertStateDirPath, ensureStateDir, resolveStateDir } from "./state-dir.ts";
 import { createStore } from "./store.ts";
 import { generateToken, publishToken } from "./token.ts";
 
@@ -121,12 +123,26 @@ const shutdowns = new WeakMap<object, Promise<boolean>>();
  */
 const episodeOwners = new WeakMap<object, ForemanEpisodeService>();
 
+/** The control files each started server published: `stop()` removes them with the listener. */
+const controlOwners = new WeakMap<object, () => void>();
+
 /** A failed stop is residual, never the error the caller reports or a reason to skip the lease close. */
 async function stopEpisodes(service: ForemanEpisodeService | undefined): Promise<void> {
   try {
     await service?.stop();
   } catch (cause) {
     console.error(`hub: episode stop failed: ${reason(cause)}`);
+  }
+}
+
+/** Removes the control files this server published: a failed removal is residual, not a failed stop. */
+function removeControl(server: object): void {
+  const remove = controlOwners.get(server);
+  if (remove === undefined) return;
+  try {
+    remove();
+  } catch (cause) {
+    console.error(`hub: control file cleanup failed: ${reason(cause)}`);
   }
 }
 
@@ -146,8 +162,9 @@ async function runShutdown(
   // The listener is closed, so no landing can queue another wake: the episode service refuses what
   // it still holds and waits for its child before the lease handle closes.
   await stopEpisodes(episodeOwners.get(server));
-  // Stopping deletes no on-disk cell: the listener and the lease handle close, nothing else.
   db.close();
+  // The control files name a serving Hub; the listener is closed, so they go with it.
+  removeControl(server);
   return true;
 }
 
@@ -621,6 +638,7 @@ function productionEpisodes(
   return {
     service: {
       wake: (input) => service.wake(input),
+      inFlight: () => service.inFlight(),
       turn: (input) => service.turn!(input),
       conversationState: (factoryId) => service.conversationState!(factoryId),
       stop: async () => {
@@ -650,6 +668,8 @@ export async function startListener(
   const cancel = (): Error => new Error(STARTUP_CANCELLED);
   // A cancelled start opens nothing; the caller reports the same named cancellation either way.
   if (aborted(signal)) throw cancel();
+  // An unsafe state directory is refused before the lease, the bind or any file this start writes.
+  assertStateDirPath(state.dir);
   const db = (seams?.openDb ?? openLeaseDb)(state.dir);
 
   // A fresh bearer every start; revocation is a restart (A-21 § Risks). It stays in memory until
@@ -772,9 +792,22 @@ export async function startListener(
     throw cancel();
   }
 
+  // The control lease makes this metadata single-writer before the token lands: a second live Hub on
+  // another port of this directory is refused instead of erasing the first one's pid and port.
+  let lease: ControlLease;
+  try {
+    lease = acquireControlLease(state.dir, process.pid);
+  } catch (cause) {
+    await closeQuietly(server);
+    await stopEpisodes(episodes);
+    db.close();
+    throw cause;
+  }
+
   try {
     (seams?.publishToken ?? publishToken)(state.dir, token);
   } catch (cause) {
+    lease.release();
     // The forced close also stops the acquired service before the lease closes.
     // A listening Hub whose token nobody can read is unreachable but alive; it stops instead.
     await closeQuietly(server);
@@ -782,6 +815,26 @@ export async function startListener(
     db.close();
     throw new Error(`HUB_TOKEN_UNWRITABLE: ${reason(cause)}`);
   }
+
+  // Both control files land only after the bind and the token: a pid or port that exists names a Hub
+  // a client can already reach. A failed publication stops the start instead of serving unannounced.
+  try {
+    publishControlFiles(state.dir, process.pid, server.port);
+  } catch (cause) {
+    lease.release();
+    await closeQuietly(server);
+    await stopEpisodes(episodes);
+    db.close();
+    throw new Error(`HUB_METADATA_UNWRITABLE: ${reason(cause)}`);
+  }
+  // Shutdown removes only this server's metadata, then only this lease's lock.
+  controlOwners.set(server, () => {
+    try {
+      removeOwnedMetadata(state.dir, process.pid, server.port);
+    } finally {
+      lease.release();
+    }
+  });
 
   // Registered before the ready line: every later shutdown stops it before the lease handle closes.
   if (episodes !== undefined) episodeOwners.set(server, episodes);
@@ -812,6 +865,10 @@ export interface ServeOptions {
   readonly installNode?: typeof installNodeRuntime;
   readonly assert?: typeof assertDsh;
   readonly start?: typeof startListener;
+  /** Defaults to the compiled Node pin; a test supplies a disagreeing one to prove the refusal. */
+  readonly lockPins?: ReleasePins;
+  /** Defaults to the four committed snapshot pins; a test supplies a stale generation. */
+  readonly snapshotPins?: readonly SnapshotPin[];
 }
 
 /** Residue a failed owner cleanup left behind: one redacted `hub: <label>: <path>` line per entry. */
@@ -937,10 +994,26 @@ export async function serveMain(options: ServeOptions): Promise<number> {
   // 1–2: the one shared state directory; nothing else is created when it is invalid.
   const state = resolveStateDir(env.MSTAR_HUB_STATE_DIR);
   if (!state.ok) return fail(`hub: ${state.code}: ${state.message}`);
+  // A lock whose Node disagrees with the compiled pin, or whose dsh disagrees with an independent
+  // snapshot pin, is a build defect: refuse before the Node or dsh install, the managed home or the
+  // listener, so no runtime can run under a version the lock does not name and no stale generation
+  // is installed first. dsh has no compiled pin of its own — the snapshots are its only gate.
+  const lockDrift = releaseLockMismatch(
+    APP_RELEASE_LOCK,
+    options.lockPins ?? { node: NODE_RUNTIME_PIN.version },
+    options.snapshotPins ?? readSnapshotPins(),
+  );
+  if (lockDrift !== undefined) return fail(`hub: VERSION_LOCK_MISMATCH: ${lockDrift}`);
   // Production lets the owned installer create and tighten the state directory under its lease: it
   // refuses a linked or foreign path without following it, where `ensureStateDir` would chmod the
   // referent. `pnpm dev` skips the installer, so it still provisions the directory it needs itself.
   if (!options.assertRuntime) {
+    // A linked or foreign state path is refused before `mkdir`/`chmod` can reach through it.
+    try {
+      assertStateDirPath(state.dir);
+    } catch (cause) {
+      return fail(`hub: ${reason(cause)}`);
+    }
     try {
       ensureStateDir(state.dir);
     } catch (cause) {

@@ -1,6 +1,10 @@
-import { readFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it } from "vitest";
 
 /** The shipped entry script, as it is installed. */
 const LAUNCHER = readFileSync(fileURLToPath(new URL("../bin/hub", import.meta.url)), "utf8");
@@ -246,3 +250,195 @@ describe("shipped launcher", () => {
     expect(LAUNCHER).toContain('run_cli "$published" "$@"');
   });
 });
+
+/** The Node target this host runs, in the launcher's own `uname` spelling. */
+function hostTarget(): string | undefined {
+  const platform = process.platform === "darwin" || process.platform === "linux" ? process.platform : undefined;
+  const arch = process.arch === "arm64" || process.arch === "x64" ? process.arch : undefined;
+  return platform === undefined || arch === undefined ? undefined : `${platform}-${arch}`;
+}
+
+const fixtureDirs: string[] = [];
+
+afterEach(() => {
+  for (const dir of fixtureDirs.splice(0)) rmSync(dir, { recursive: true, force: true });
+});
+
+interface Fixture {
+  readonly launcher: string;
+  readonly lock: string;
+  readonly snapshots: string;
+  readonly state: string;
+  readonly tmp: string;
+  readonly witness: string;
+}
+
+/**
+ * A package copy whose Node pin is backed by a script this test owns. The shipped launcher runs that
+ * script only after its own admission, so the witness file it appends to proves whether any Node
+ * candidate executed; the empty temporary directory proves whether a download started.
+ */
+function buildFixture(target: string, lockNode: string, compact = false): Fixture {
+  const base = mkdtempSync(join(tmpdir(), "mstar-launcher-"));
+  fixtureDirs.push(base);
+  const pkg = join(base, "pkg");
+  mkdirSync(join(pkg, "bin"), { recursive: true });
+  mkdirSync(join(pkg, "src"), { recursive: true });
+  copyFileSync(fileURLToPath(new URL("../bin/hub", import.meta.url)), join(pkg, "bin", "hub"));
+  chmodSync(join(pkg, "bin", "hub"), 0o755);
+  writeFileSync(join(pkg, "src", "cli-usage.txt"), "usage\n");
+  writeFileSync(join(pkg, "src", "cli.ts"), "");
+
+  const witness = join(base, "witness.txt");
+  const script =
+    `#!/bin/sh\nprintf 'ran\\n' >> ${JSON.stringify(witness)}\n` +
+    `case \${1:-} in --version) printf 'v24.23.0' ;; esac\nexit 0\n`;
+  const digest = createHash("sha256").update(script).digest("hex");
+  const archive = "a".repeat(64);
+  const lock = join(pkg, "src", "release-lock.json");
+  const snapshots = join(pkg, "src", "dsh", "snapshots");
+  mkdirSync(snapshots, { recursive: true });
+  const shippedSnapshots = fileURLToPath(new URL("../src/dsh/snapshots/", import.meta.url));
+  for (const name of ["headless.json", "sdk.json", "console.json", "sdk-closure.json"]) {
+    copyFileSync(join(shippedSnapshots, name), join(snapshots, name));
+  }
+  writeFileSync(join(pkg, "src", "node-runtime-release.txt"), `version 24.23.0\n${target} ${archive}\n${target}.node ${digest}\n`);
+  const lockText = JSON.stringify(
+    { appVersion: "0.1.0", node: lockNode, dsh: "0.2.3-alpha.3" },
+    null,
+    compact ? undefined : 2,
+  );
+  writeFileSync(lock, `${lockText}\n`);
+
+  const state = join(base, "state");
+  const releases = join(state, "runtime", "releases");
+  const release = join(releases, `24.23.0-${archive}`);
+  mkdirSync(join(release, "bin"), { recursive: true });
+  mkdirSync(join(release, "lib", "node_modules", "npm", "bin"), { recursive: true });
+  writeFileSync(join(release, "bin", "node"), script);
+  chmodSync(join(release, "bin", "node"), 0o755);
+  writeFileSync(join(release, "lib", "node_modules", "npm", "bin", "npm-cli.js"), "");
+  writeFileSync(
+    join(release, ".mstar-node-runtime.json"),
+    `{"version":"24.23.0","target":"${target}","archiveSha256":"${archive}","executableSha256":"${digest}"}`,
+  );
+  for (const dir of [
+    state,
+    join(state, "runtime"),
+    releases,
+    release,
+    join(release, "bin"),
+    join(release, "lib"),
+    join(release, "lib", "node_modules"),
+    join(release, "lib", "node_modules", "npm"),
+    join(release, "lib", "node_modules", "npm", "bin"),
+  ]) {
+    chmodSync(dir, 0o700);
+  }
+  symlinkSync(join("releases", `24.23.0-${archive}`), join(state, "runtime", "node"));
+  const tmp = join(base, "tmp");
+  mkdirSync(tmp, { mode: 0o700 });
+  return { launcher: join(pkg, "bin", "hub"), lock, snapshots, state, tmp, witness };
+}
+
+function execute(fixture: Fixture, argv: readonly string[]) {
+  return spawnSync("/bin/sh", [fixture.launcher, ...argv], {
+    encoding: "utf8",
+    env: {
+      PATH: "/usr/bin:/bin",
+      HOME: process.env.HOME ?? "/",
+      TMPDIR: fixture.tmp,
+      MSTAR_HUB_STATE_DIR: fixture.state,
+    },
+  });
+}
+
+const hostTargetName = hostTarget();
+
+if (hostTargetName !== undefined) {
+  describe("release lock preflight", () => {
+    it.each([
+      { label: "runtime install", argv: ["runtime", "install"] },
+      { label: "serve", argv: ["serve"] },
+    ])("refuses a mismatched lock before any Node candidate runs for $label", ({ argv }) => {
+      const fixture = buildFixture(hostTargetName, "24.23.1");
+
+      const run = execute(fixture, argv);
+
+      expect(existsSync(fixture.witness)).toBe(false);
+      expect(run.status).toBe(1);
+      expect(run.stderr).toContain(
+        "hub: VERSION_LOCK_MISMATCH: release lock node 24.23.1 != manifest 24.23.0",
+      );
+      // No publication and no download work directory: nothing ran after the refusal.
+      expect(readdirSync(fixture.state).sort()).toEqual(["runtime"]);
+      expect(readdirSync(fixture.tmp)).toEqual([]);
+    });
+
+    it("refuses a missing lock before any Node candidate runs", () => {
+      const fixture = buildFixture(hostTargetName, "24.23.0");
+      rmSync(fixture.lock);
+
+      const run = execute(fixture, ["runtime", "install"]);
+
+      expect(run.status).toBe(1);
+      expect(run.stderr).toContain("hub: RELEASE_LOCK_INVALID:");
+      expect(existsSync(fixture.witness)).toBe(false);
+      expect(readdirSync(fixture.tmp)).toEqual([]);
+    });
+
+    it("refuses a stale snapshot pin before any Node candidate runs", () => {
+      const fixture = buildFixture(hostTargetName, "24.23.0");
+      const headless = join(fixture.snapshots, "headless.json");
+      const document = JSON.parse(readFileSync(headless, "utf8")) as { $snapshot: { pin: string } };
+      document.$snapshot.pin = "0.0.1-stale";
+      writeFileSync(headless, JSON.stringify(document));
+      const { dsh } = JSON.parse(readFileSync(fixture.lock, "utf8")) as { dsh: string };
+
+      const run = execute(fixture, ["runtime", "install"]);
+
+      expect(existsSync(fixture.witness)).toBe(false);
+      expect(run.status).toBe(1);
+      expect(run.stderr).toContain(`hub: VERSION_LOCK_MISMATCH: release lock dsh ${dsh} != snapshot`);
+      expect(run.stderr).toContain("headless.json");
+      expect(readdirSync(fixture.state).sort()).toEqual(["runtime"]);
+      expect(readdirSync(fixture.tmp)).toEqual([]);
+    });
+
+    it("accepts a valid single-line lock and runs the admitted candidate", () => {
+      const fixture = buildFixture(hostTargetName, "24.23.0", true);
+
+      const run = execute(fixture, ["runtime", "install"]);
+
+      // The same object in either layout passes the schema check and the Node pin comparison.
+      expect(run.stderr).not.toContain("RELEASE_LOCK_INVALID");
+      expect(run.stderr).not.toContain("VERSION_LOCK_MISMATCH");
+      expect(existsSync(fixture.witness)).toBe(true);
+    });
+
+    it.each([
+      {
+        label: "malformed JSON with a matching node line",
+        lock: '{"appVersion":"0.1.0","node":"24.23.0","dsh":"0.2.3-alpha.3",}\n',
+      },
+      { label: "a missing appVersion", lock: '{"node":"24.23.0","dsh":"0.2.3-alpha.3"}\n' },
+      { label: "a missing dsh", lock: '{"appVersion":"0.1.0","node":"24.23.0"}\n' },
+      {
+        label: "an unknown key",
+        lock: '{"appVersion":"0.1.0","node":"24.23.0","dsh":"0.2.3-alpha.3","extra":"x"}\n',
+      },
+      { label: "a non-exact dsh version", lock: '{"appVersion":"0.1.0","node":"24.23.0","dsh":"0.2"}\n' },
+    ])("refuses $label before any Node candidate runs", ({ lock }) => {
+      const fixture = buildFixture(hostTargetName, "24.23.0", true);
+      writeFileSync(fixture.lock, lock);
+
+      const run = execute(fixture, ["runtime", "install"]);
+
+      expect(existsSync(fixture.witness)).toBe(false);
+      expect(run.status).toBe(1);
+      expect(run.stderr).toContain("hub: RELEASE_LOCK_INVALID:");
+      expect(readdirSync(fixture.state).sort()).toEqual(["runtime"]);
+      expect(readdirSync(fixture.tmp)).toEqual([]);
+    });
+  });
+}

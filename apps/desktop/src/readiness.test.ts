@@ -6,7 +6,6 @@ test("the host is ready and every pending slice carries its issue", () => {
   expect(report.host).toBe("ready");
   expect(report.slices.map((slice) => slice.issue)).toEqual([
     "I-000301",
-    "I-000295",
     "I-000296",
     "I-000297",
     "I-000298",
@@ -16,7 +15,6 @@ test("the host is ready and every pending slice carries its issue", () => {
   ]);
   expect(report.slices.map((slice) => slice.id)).toEqual([
     "node-runtime",
-    "updater",
     "pet",
     "in-process-bus",
     "terminal-adapter",
@@ -33,7 +31,6 @@ test("the host is ready and every pending slice carries its issue", () => {
   expect(node.detail.includes("in-app install/onboarding pending")).toBe(true);
   const unmigrated = report.slices.filter((slice) => slice.state === "not-migrated");
   expect(unmigrated.map((slice) => slice.id)).toEqual([
-    "updater",
     "pet",
     "in-process-bus",
     "terminal-adapter",

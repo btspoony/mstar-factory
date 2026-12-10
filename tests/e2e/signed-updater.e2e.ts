@@ -1,0 +1,137 @@
+import { execFile, execFileSync } from "node:child_process";
+import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
+import { join, relative } from "node:path";
+import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
+import { beforeAll, describe, expect, it } from "vitest";
+
+/**
+ * The app `nsh package --target macos` builds locally: its exact file set (one executable, two
+ * plists, three JSON configs and the app's bytecode), the updater config and public key a
+ * release is verified with, and the unchanged TSX capabilities.
+ *
+ * The release workflow re-signs, notarizes and staples this bundle and builds its own archive
+ * from the stapled copy, so this is not the published artifact. The signed manifest, its patch
+ * and signature stay in `tests/release/update-manifest.test.ts`.
+ */
+const DESKTOP = fileURLToPath(new URL("../../apps/desktop/", import.meta.url));
+const OUT = join(DESKTOP, ".nsh/out");
+const APP = join(OUT, "Morning Star Factory.app");
+const RESOURCES = join(APP, "Contents/Resources/nsh");
+/** The first run builds the release host around this app (minutes); a later one reuses it. */
+const PACKAGE_TIMEOUT_MS = 600_000;
+/** It runs asynchronously: a synchronous child blocks the worker until Vitest gives up on it. */
+const execFileAsync = promisify(execFile);
+
+interface PackagedUpdater {
+  readonly id: string;
+  readonly name: string;
+  readonly version: string;
+  readonly build: number;
+  readonly github: string;
+  readonly publicKey: string;
+}
+
+interface DesktopManifest {
+  readonly name: string;
+  readonly id: string;
+  readonly version: string;
+  readonly build: number;
+  readonly updater: { readonly github: string; readonly publicKey: string };
+}
+
+function files(dir: string): string[] {
+  return readdirSync(dir, { withFileTypes: true }).flatMap((entry) => {
+    const path = join(dir, entry.name);
+    return entry.isDirectory() ? files(path) : [path];
+  });
+}
+
+/**
+ * The files a packaged app may hold: the one executable, the two plists, the three JSON configs
+ * and the app's own bytecode. An extra path is a payload — a renamed runtime, a bundled JS tool,
+ * a script or an archive — and fails the comparison.
+ */
+const EXPECTED_FILES = [
+  "Contents/Info.plist",
+  "Contents/MacOS/MorningStarFactory",
+  "Contents/Resources/nsh/app.json",
+  "Contents/Resources/nsh/assets/nsh-updater.json",
+  "Contents/Resources/nsh/bundle.nshc",
+  "Contents/Resources/nsh/capabilities.json",
+  "Contents/_CodeSignature/CodeResources",
+];
+
+describe.skipIf(process.platform !== "darwin")("the signed updater's packaged app", () => {
+  beforeAll(async () => {
+    await execFileAsync("nsh", ["package", "--target", "macos"], { cwd: DESKTOP });
+  }, PACKAGE_TIMEOUT_MS);
+
+  it("holds one executable and only its plists, JSON configs and bytecode", () => {
+    const all = files(APP).map((file) => relative(APP, file)).sort();
+    expect(all).toEqual([...EXPECTED_FILES].sort());
+
+    // Content, not names: a renamed binary is still a Mach-O, and only the app's own may exist.
+    const macho = all.filter((name) =>
+      execFileSync("/usr/bin/file", ["-b", join(APP, name)], { encoding: "utf8" }).includes("Mach-O"),
+    );
+    expect(macho).toEqual(["Contents/MacOS/MorningStarFactory"]);
+
+    for (const name of [
+      "Contents/Resources/nsh/app.json",
+      "Contents/Resources/nsh/capabilities.json",
+      "Contents/Resources/nsh/assets/nsh-updater.json",
+    ]) {
+      expect(() => JSON.parse(readFileSync(join(APP, name), "utf8"))).not.toThrow();
+    }
+    for (const name of ["Contents/Info.plist", "Contents/_CodeSignature/CodeResources"]) {
+      execFileSync("/usr/bin/plutil", ["-lint", join(APP, name)]);
+    }
+    expect(statSync(join(APP, "Contents/Resources/nsh/bundle.nshc")).size).toBeGreaterThan(0);
+
+    // No script or second executable rides along, and no runtime name appears in any path.
+    for (const name of all.filter((name) => name !== "Contents/MacOS/MorningStarFactory")) {
+      expect(statSync(join(APP, name)).mode & 0o111, name).toBe(0);
+    }
+    expect(all.filter((name) => /(?:^|\/)(?:node|dsh|hc)(?:$|[-._/])/.test(name))).toEqual([]);
+  });
+
+  it("carries the updater config and public key a release is verified with", () => {
+    const manifest = JSON.parse(readFileSync(join(DESKTOP, "nsh.json"), "utf8")) as DesktopManifest;
+    const updater = JSON.parse(readFileSync(join(RESOURCES, "assets/nsh-updater.json"), "utf8")) as PackagedUpdater;
+    const app = JSON.parse(readFileSync(join(RESOURCES, "app.json"), "utf8")) as { readonly version: string };
+    const lock = JSON.parse(readFileSync(join(DESKTOP, "../../packages/hub/src/release-lock.json"), "utf8")) as { readonly appVersion: string };
+
+    expect(updater).toEqual({
+      id: manifest.id,
+      name: manifest.name,
+      version: manifest.version,
+      build: manifest.build,
+      github: manifest.updater.github,
+      publicKey: manifest.updater.publicKey,
+    });
+    // The key clients trust is the one committed, and the lock names the same app release.
+    expect(readFileSync(join(DESKTOP, "keys/update.pub"), "utf8").trim()).toBe(manifest.updater.publicKey);
+    expect(app.version).toBe(manifest.version);
+    expect(lock.appVersion).toBe(manifest.version);
+
+    // The local archive `nsh package` writes carries the same identity in its name (the release
+    // workflow rebuilds its own from the stapled app; nothing here proves that artifact).
+    const arch = ({ arm64: "aarch64", x64: "x86_64" } as Record<string, string | undefined>)[process.arch] ?? process.arch;
+    expect(existsSync(join(OUT, `Morning-Star-Factory-${manifest.version}-macos-${arch}.tar.gz`))).toBe(true);
+  });
+
+  it("keeps the TSX capabilities", () => {
+    expect(JSON.parse(readFileSync(join(RESOURCES, "capabilities.json"), "utf8"))).toEqual({
+      network: { hosts: [], http: [] },
+      process: { execute: [], exit: false, env: [] },
+      fs: { read: [], write: [] },
+      statusBar: false,
+      clipboard: false,
+      picker: false,
+      application: true,
+      openUrl: false,
+      windows: { kinds: ["normal", "overlay"], levels: ["normal", "aboveDock"], max: 2, overlay: true },
+    });
+  });
+});

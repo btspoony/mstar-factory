@@ -234,6 +234,77 @@ if [ -z "$executable_digest" ]; then
   exit 1
 fi
 
+# The release lock is the app-level version source; the manifest above carries the detailed archive
+# and interpreter digests. The lock is decoded as JSON by the system Perl in the locked-down tool
+# environment, so compact and pretty spellings validate the same way: it must be one object whose
+# only keys are `appVersion`, `node` and `dsh`, each an exact version. The validator prints the one
+# `node` version it accepted; every other lock takes the named refusal below. Nothing is selected,
+# downloaded, installed or executed before both decisions are made.
+release_lock=$root/src/release-lock.json
+if [ ! -f "$release_lock" ] || [ ! -r "$release_lock" ]; then
+  printf '%s\n' "hub: RELEASE_LOCK_INVALID: $release_lock is missing or unreadable" >&2
+  exit 1
+fi
+lock_versions=$(tool /usr/bin/perl -MJSON::PP -e '
+  my $raw = do { local $/; <STDIN> };
+  my $lock = eval { JSON::PP->new->decode($raw) };
+  die "not a JSON object\n" unless defined $lock && ref($lock) eq "HASH";
+  my @unknown = grep { $_ ne "appVersion" && $_ ne "node" && $_ ne "dsh" } keys %$lock;
+  die "unexpected keys\n" if @unknown;
+  my $exact = qr/^[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?$/;
+  for my $key (qw(appVersion node dsh)) {
+    die "$key is not an exact version\n"
+      unless defined $lock->{$key} && !ref($lock->{$key}) && $lock->{$key} =~ $exact;
+  }
+  print $lock->{node}, "\n", $lock->{dsh};
+' <"$release_lock" 2>/dev/null) || {
+  printf '%s\n' "hub: RELEASE_LOCK_INVALID: $release_lock must be a JSON object whose only keys appVersion, node and dsh are exact versions" >&2
+  exit 1
+}
+locked_node=
+locked_dsh=
+{
+  read -r locked_node
+  read -r locked_dsh
+} <<EOF
+$lock_versions
+EOF
+if [ "$locked_node" != "$pinned" ]; then
+  printf '%s\n' "hub: VERSION_LOCK_MISMATCH: release lock node $locked_node != manifest $pinned" >&2
+  exit 1
+fi
+
+# The four snapshot pins are independent of the lock, so a stale generation cannot hide behind
+# `DSH_PIN.version`. They are read here, before any selection or bootstrap: a dsh the snapshots do
+# not describe is refused instead of being installed and only then rejected by the guard.
+snapshots=$root/src/dsh/snapshots
+stale_snapshots=$(tool /usr/bin/perl -MJSON::PP -e '
+  my $want = shift;
+  my @stale;
+  for my $path (@ARGV) {
+    my $raw;
+    if (open my $fh, "<", $path) { local $/; $raw = <$fh>; close $fh; }
+    else { push @stale, "$path (unreadable)"; next; }
+    my $doc = eval { JSON::PP->new->decode($raw) };
+    my $pin;
+    if (defined $doc && ref($doc) eq "HASH") {
+      my $value;
+      if ($path =~ m{/sdk-closure\.json$}) { $value = $doc->{pin}; }
+      elsif (defined $doc->{"\$snapshot"} && ref($doc->{"\$snapshot"}) eq "HASH") {
+        $value = $doc->{"\$snapshot"}->{pin};
+      }
+      $pin = $value if defined $value && !ref($value);
+    }
+    push @stale, "$path (pin " . (defined $pin ? $pin : "missing") . ")"
+      unless defined $pin && $pin eq $want;
+  }
+  print join(", ", @stale);
+  exit(@stale ? 1 : 0);
+' "$locked_dsh" "$snapshots/headless.json" "$snapshots/sdk.json" "$snapshots/console.json" "$snapshots/sdk-closure.json" 2>/dev/null) || {
+  printf '%s\n' "hub: VERSION_LOCK_MISMATCH: release lock dsh $locked_dsh != snapshot $stale_snapshots" >&2
+  exit 1
+}
+
 # The one digest tool both the selected-release check and the bootstrap hash with.
 if [ -x /usr/bin/shasum ]; then
   sha_command=/usr/bin/shasum

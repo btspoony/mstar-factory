@@ -1,0 +1,383 @@
+name: Release
+
+# A pushed `v<semver>` tag is the release: it signs and notarizes the whole app, archives the
+# stapled bundle, patches it from the previous release's archive, signs `latest.json` and uploads
+# every asset. Pull requests never enter this workflow; PR CI stays ad hoc.
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+# One publication at a time across every tag: two version tags pushed together must not race
+# `gh release edit --latest`, and a queued run re-checks the published set under this boundary
+# before it moves `latest`.
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  macos:
+    runs-on: macos-15
+    timeout-minutes: 90
+    env:
+      # Only the job token stays job-wide; the signing and notarization secrets are scoped to the
+      # steps that consume them, so checkout, setup and `pnpm install` never inherit them.
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # Previous tags are the patch base and the release notes range.
+          fetch-depth: 0
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 12.21.0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24.23.0
+          cache: pnpm
+      # The manifest and patch format this workflow relies on is NSH 0.9.0's; PR CI keeps
+      # installing the latest stable release.
+      - uses: ./.github/actions/install-nsh
+        with:
+          version: v0.9.0
+
+      - name: Fail closed on missing secrets
+        env:
+          MSTAR_UPDATE_SECRET: ${{ secrets.MSTAR_UPDATE_SECRET }}
+          APPLE_CERTIFICATE_BASE64: ${{ secrets.APPLE_CERTIFICATE_BASE64 }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+        run: |
+          set -euo pipefail
+          missing=0
+          for name in MSTAR_UPDATE_SECRET APPLE_CERTIFICATE_BASE64 APPLE_CERTIFICATE_PASSWORD APPLE_SIGNING_IDENTITY; do
+            if [ -z "${!name:-}" ]; then
+              echo "::error::Release needs the $name secret"
+              missing=1
+            fi
+          done
+          if [ "$missing" -ne 0 ]; then exit 1; fi
+
+      - name: Read and check the release version
+        run: |
+          set -euo pipefail
+          TAG="$GITHUB_REF_NAME"
+          case "$TAG" in
+            v[0-9]*) ;;
+            *) echo "::error::A release tag must be v<semver>, not $TAG"; exit 1 ;;
+          esac
+          VERSION="${TAG#v}"
+          # A failed lookup is not an empty release list: only a successful list may mean this is
+          # the first release. A retried tag also skips itself, so its patch base stays the last
+          # other release. Drafts are excluded: an unpublished draft is not a release and cannot
+          # be a patch base.
+          if ! RELEASES="$(gh release list --exclude-drafts --limit 20 --json tagName --jq '.[].tagName' 2>"$RUNNER_TEMP/release-list.err")"; then
+            echo "::error::Could not list releases: $(cat "$RUNNER_TEMP/release-list.err")"
+            exit 1
+          fi
+          PREV_TAG=""
+          while IFS= read -r candidate; do
+            if [ -n "$candidate" ] && [ "$candidate" != "$TAG" ]; then PREV_TAG="$candidate"; break; fi
+          done <<< "$RELEASES"
+          cat > "$RUNNER_TEMP/semver.mjs" <<'JS'
+          const args = process.argv.slice(2);
+          const invalid = (text) => new Error(`${text} is not a semver version`);
+          const parse = (text) => {
+            const match = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([0-9A-Za-z.-]+))?$/.exec(text);
+            if (!match) throw invalid(text);
+            const pre = match[4] ?? null;
+            if (pre !== null) {
+              for (const id of pre.split(".")) {
+                if (!/^[0-9A-Za-z-]+$/.test(id)) throw invalid(text);
+                if (/^\d+$/.test(id) && id.length > 1 && id.startsWith("0")) throw invalid(text);
+              }
+            }
+            return { core: match.slice(1, 4).map(Number), pre };
+          };
+          const identifiers = (pre) => pre.split(".").map((id) => (/^\d+$/.test(id) ? Number(id) : id));
+          const compare = (a, b) => {
+            for (let i = 0; i < 3; i += 1) if (a.core[i] !== b.core[i]) return a.core[i] - b.core[i];
+            if (a.pre === b.pre) return 0;
+            if (a.pre === null) return 1;
+            if (b.pre === null) return -1;
+            const left = identifiers(a.pre);
+            const right = identifiers(b.pre);
+            for (let i = 0; i < Math.max(left.length, right.length); i += 1) {
+              const x = left[i];
+              const y = right[i];
+              if (x === undefined) return -1;
+              if (y === undefined) return 1;
+              if (x === y) continue;
+              if (typeof x === "number" && typeof y === "number") return x - y;
+              if (typeof x === "number") return -1;
+              if (typeof y === "number") return 1;
+              return x < y ? -1 : 1;
+            }
+            return 0;
+          };
+          // `--newest <version> <published-tag>...`: refuse when any published release is not
+          // older than this version, so `latest` can never move backward.
+          if (args[0] === "--newest") {
+            const version = parse(args[1]);
+            for (const tag of args.slice(2)) {
+              if (compare(parse(tag.replace(/^v/, "")), version) >= 0) {
+                console.log(`::error::${args[1]} is not newer than the published ${tag}`);
+                process.exit(1);
+              }
+            }
+            process.exit(0);
+          }
+          const [prev, next] = args;
+          const version = parse(next);
+          if (prev) {
+            const order = compare(parse(prev.replace(/^v/, "")), version);
+            if (order >= 0) throw new Error(`${next} is not newer than the latest release ${prev}`);
+          }
+          JS
+          node "$RUNNER_TEMP/semver.mjs" "$PREV_TAG" "$VERSION"
+          # One release identity: the tag, the desktop manifest and the embedded lock move
+          # together, or a signed app would publish a version it does not display.
+          APP_VERSION="$(node -p "require('./apps/desktop/nsh.json').version")"
+          if [ "$APP_VERSION" != "$VERSION" ]; then
+            echo "::error::apps/desktop/nsh.json is $APP_VERSION but the tag is $VERSION"
+            exit 1
+          fi
+          LOCK_VERSION="$(node -p "require('./packages/hub/src/release-lock.json').appVersion")"
+          if [ "$LOCK_VERSION" != "$VERSION" ]; then
+            echo "::error::packages/hub/src/release-lock.json appVersion is $LOCK_VERSION but the tag is $VERSION"
+            exit 1
+          fi
+          echo "TAG=$TAG" >> "$GITHUB_ENV"
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+          if [ -n "$PREV_TAG" ]; then echo "PREV_TAG=$PREV_TAG" >> "$GITHUB_ENV"; fi
+
+      # Dependencies and the local release tests run before any signing material is unlocked: a
+      # dependency install script or a test can never read the imported key or the keychain.
+      - run: pnpm install --frozen-lockfile
+
+      - name: Check and run the local signed manifest and patch test
+        run: |
+          pnpm exec tsc --noEmit -p tests/release
+          pnpm exec vitest run tests/release
+
+      - name: Import the Developer ID certificate
+        env:
+          APPLE_CERTIFICATE_BASE64: ${{ secrets.APPLE_CERTIFICATE_BASE64 }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+        run: |
+          set -euo pipefail
+          KEYCHAIN="$RUNNER_TEMP/mstar-release.keychain-db"
+          CERT="$RUNNER_TEMP/developer-id.p12"
+          # Both paths are exported before the first fallible command, so the always() cleanup
+          # knows them even when the import or the identity check fails.
+          echo "MSTAR_KEYCHAIN=$KEYCHAIN" >> "$GITHUB_ENV"
+          echo "MSTAR_CERT=$CERT" >> "$GITHUB_ENV"
+          PASSWORD="$(uuidgen)"
+          umask 077
+          printf '%s' "$APPLE_CERTIFICATE_BASE64" | base64 -D > "$CERT"
+          security create-keychain -p "$PASSWORD" "$KEYCHAIN"
+          security set-keychain-settings -lut 3600 "$KEYCHAIN"
+          security unlock-keychain -p "$PASSWORD" "$KEYCHAIN"
+          security import "$CERT" -k "$KEYCHAIN" -P "$APPLE_CERTIFICATE_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$PASSWORD" "$KEYCHAIN" > /dev/null
+          EXISTING_KEYCHAINS=()
+          while IFS= read -r existing; do EXISTING_KEYCHAINS+=("$existing"); done <<< "$(security list-keychains -d user | tr -d '"')"
+          security list-keychains -d user -s "$KEYCHAIN" ${EXISTING_KEYCHAINS[@]+"${EXISTING_KEYCHAINS[@]}"}
+          security default-keychain -s "$KEYCHAIN"
+          rm -f "$CERT"
+          if ! security find-identity -v -p codesigning "$KEYCHAIN" | grep -qF "$APPLE_SIGNING_IDENTITY"; then
+            echo "::error::The imported certificate is not $APPLE_SIGNING_IDENTITY"
+            security find-identity -v -p codesigning "$KEYCHAIN"
+            exit 1
+          fi
+
+      - name: Prepare notarization credentials
+        env:
+          APPLE_NOTARY_KEYCHAIN_PROFILE: ${{ secrets.APPLE_NOTARY_KEYCHAIN_PROFILE }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          set -euo pipefail
+          if [ -n "${APPLE_NOTARY_KEYCHAIN_PROFILE:-}" ]; then
+            echo "APPLE_NOTARY_PROFILE=$APPLE_NOTARY_KEYCHAIN_PROFILE" >> "$GITHUB_ENV"
+            exit 0
+          fi
+          missing=0
+          for name in APPLE_ID APPLE_APP_SPECIFIC_PASSWORD APPLE_TEAM_ID; do
+            if [ -z "${!name:-}" ]; then
+              echo "::error::Set APPLE_NOTARY_KEYCHAIN_PROFILE or the $name secret"
+              missing=1
+            fi
+          done
+          if [ "$missing" -ne 0 ]; then exit 1; fi
+          PROFILE="mstar-notary-$GITHUB_RUN_ID"
+          xcrun notarytool store-credentials "$PROFILE" \
+            --apple-id "$APPLE_ID" --password "$APPLE_APP_SPECIFIC_PASSWORD" --team-id "$APPLE_TEAM_ID"
+          echo "APPLE_NOTARY_PROFILE=$PROFILE" >> "$GITHUB_ENV"
+
+      - name: Package, sign, notarize, staple and assess the app
+        env:
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+        run: |
+          set -euo pipefail
+          (cd apps/desktop && nsh package --target macos --app-version "$VERSION" --sign "$APPLE_SIGNING_IDENTITY")
+          APP="apps/desktop/.nsh/out/Morning Star Factory.app"
+          test -d "$APP"
+          test "$(plutil -extract CFBundleShortVersionString raw "$APP/Contents/Info.plist")" = "$VERSION"
+          codesign --force --deep --options runtime --timestamp --sign "$APPLE_SIGNING_IDENTITY" "$APP"
+          codesign --verify --deep --strict --verbose=2 "$APP"
+          codesign -d --verbose=4 "$APP" 2>&1 | grep -q '(runtime)'
+          ZIP="$RUNNER_TEMP/mstar-notarize.zip"
+          RESULT="$RUNNER_TEMP/notarize.json"
+          ditto -c -k --keepParent "$APP" "$ZIP"
+          xcrun notarytool submit "$ZIP" --keychain-profile "$APPLE_NOTARY_PROFILE" --wait --output-format json > "$RESULT"
+          rm -f "$ZIP"
+          if [ "$(jq -r .status "$RESULT")" != "Accepted" ]; then
+            echo "::error::Notarization was not accepted"
+            cat "$RESULT"
+            exit 1
+          fi
+          rm -f "$RESULT"
+          xcrun stapler staple "$APP"
+          xcrun stapler validate "$APP"
+          spctl -a -vvv -t exec "$APP"
+
+      - name: Archive the stapled app
+        run: |
+          set -euo pipefail
+          APP="apps/desktop/.nsh/out/Morning Star Factory.app"
+          NAME="$(node -p "require('./apps/desktop/nsh.json').name.replace(/[^A-Za-z0-9]+/g, '-').replace(/^-+|-+$/g, '')")"
+          ARCHIVE="$NAME-$VERSION-macos-$(uname -m).tar.gz"
+          mkdir -p release-assets
+          COPYFILE_DISABLE=1 tar -czf "release-assets/$ARCHIVE" -C "$(dirname "$APP")" "$(basename "$APP")"
+          test -s "release-assets/$ARCHIVE"
+          echo "ARCHIVE=$ARCHIVE" >> "$GITHUB_ENV"
+
+      - name: Generate the signed manifest and the differential patch
+        env:
+          MSTAR_UPDATE_SECRET: ${{ secrets.MSTAR_UPDATE_SECRET }}
+        run: |
+          set -euo pipefail
+          PREVIOUS=()
+          if [ -n "${PREV_TAG:-}" ]; then
+            mkdir -p previous
+            gh release download "$PREV_TAG" --pattern "*-macos-$(uname -m).tar.gz" --dir previous
+            for old in previous/*.tar.gz; do PREVIOUS+=(--previous "$old"); done
+          fi
+          NOTES=release-notes.md
+          if [ -n "${PREV_TAG:-}" ]; then
+            git log --pretty='- %s' "$PREV_TAG..$TAG" > "$NOTES"
+          else
+            git log --pretty='- %s' -20 "$TAG" > "$NOTES"
+          fi
+          if [ ! -s "$NOTES" ]; then echo "- $TAG" > "$NOTES"; fi
+          KEY="$RUNNER_TEMP/update.secret"
+          umask 077
+          printf '%s' "$MSTAR_UPDATE_SECRET" > "$KEY"
+          nsh update-manifest "release-assets/$ARCHIVE" ${PREVIOUS[@]+"${PREVIOUS[@]}"} \
+            --key "$KEY" --notes "$NOTES" --entry apps/desktop \
+            --base-url "https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG" \
+            -o release-assets
+          rm -f "$KEY"
+          test -s release-assets/latest.json
+          test -s release-assets/latest.json.sig
+
+      - name: Verify the signed manifest with the release public key
+        run: |
+          set -euo pipefail
+          cat > "$RUNNER_TEMP/verify-manifest.mjs" <<'JS'
+          import { createPublicKey, verify } from "node:crypto";
+          import { readFileSync } from "node:fs";
+
+          // Clients trust nsh.json's updater.publicKey; the committed .pub must be the same key or
+          // one of the two would verify a manifest the other rejects.
+          const configured = JSON.parse(readFileSync("apps/desktop/nsh.json", "utf8")).updater?.publicKey;
+          const committed = readFileSync("apps/desktop/keys/update.pub", "utf8").trim();
+          if (typeof configured !== "string" || configured.trim() !== committed) {
+            console.error("::error::apps/desktop/keys/update.pub and apps/desktop/nsh.json updater.publicKey differ");
+            process.exit(1);
+          }
+          const publicKey = configured.trim();
+          const manifest = readFileSync("release-assets/latest.json");
+          const signature = Buffer.from(readFileSync("release-assets/latest.json.sig", "utf8").trim(), "base64");
+          const key = createPublicKey({
+            key: Buffer.concat([Buffer.from("302a300506032b6570032100", "hex"), Buffer.from(publicKey, "base64")]),
+            format: "der",
+            type: "spki",
+          });
+          // nsh-updater signs this context plus the manifest bytes, so the signature cannot be
+          // replayed as another signed object of the same key.
+          const framed = Buffer.concat([Buffer.from("nsh-updater-manifest\0", "utf8"), manifest]);
+          if (signature.length !== 64 || !verify(null, framed, key, signature)) {
+            console.error("::error::latest.json does not verify with apps/desktop/nsh.json updater.publicKey");
+            process.exit(1);
+          }
+          console.log("latest.json verifies with the configured update public key");
+          JS
+          node "$RUNNER_TEMP/verify-manifest.mjs"
+
+      - name: Publish the release assets
+        run: |
+          set -euo pipefail
+          for name in "$ARCHIVE" latest.json latest.json.sig; do
+            if [ ! -s "release-assets/$name" ]; then
+              echo "::error::release-assets/$name is missing"
+              exit 1
+            fi
+          done
+          # A published release's assets are immutable for clients that already hold its signed
+          # manifest; only a draft may be filled or replaced on a retry.
+          EXISTING=""
+          if VIEW="$(gh release view "$TAG" --json isDraft --jq '.isDraft' 2>/dev/null)"; then
+            EXISTING="$VIEW"
+          fi
+          case "$EXISTING" in
+            "")
+              gh release create "$TAG" --draft --title "$TAG" --notes-file release-notes.md
+              ;;
+            true) ;;
+            *)
+              echo "::error::$TAG is already published; refusing to replace its assets"
+              exit 1
+              ;;
+          esac
+          gh release upload "$TAG" release-assets/* --clobber
+          gh release view "$TAG" --json assets --jq '.assets[].name' > "$RUNNER_TEMP/uploaded-assets.txt"
+          for path in release-assets/*; do
+            name="$(basename "$path")"
+            if ! grep -qxF "$name" "$RUNNER_TEMP/uploaded-assets.txt"; then
+              echo "::error::$name did not reach the $TAG release"
+              exit 1
+            fi
+          done
+          # Publication is serialized across tags by the job's concurrency group, so the published
+          # set can only have changed by another tag landing first. Re-check it here, immediately
+          # before `latest` moves: an older run must never supersede a newer published release. A
+          # draft is not published and cannot block this tag.
+          if ! PUBLISHED="$(gh release list --exclude-drafts --limit 20 --json tagName --jq '.[].tagName' 2>"$RUNNER_TEMP/publish-list.err")"; then
+            echo "::error::Could not list published releases: $(cat "$RUNNER_TEMP/publish-list.err")"
+            exit 1
+          fi
+          OTHERS=()
+          while IFS= read -r candidate; do
+            if [ -n "$candidate" ] && [ "$candidate" != "$TAG" ]; then OTHERS+=("$candidate"); fi
+          done <<< "$PUBLISHED"
+          node "$RUNNER_TEMP/semver.mjs" --newest "$VERSION" ${OTHERS[@]+"${OTHERS[@]}"}
+          # Only now is the release discoverable, with every asset in place.
+          gh release edit "$TAG" --draft=false --latest
+          echo "Published $TAG"
+
+      - name: Remove the temporary credentials and keychain
+        if: always()
+        run: |
+          if [ -n "${MSTAR_CERT:-}" ]; then rm -f "$MSTAR_CERT"; fi
+          rm -f "$RUNNER_TEMP/update.secret" "$RUNNER_TEMP/semver.mjs" \
+            "$RUNNER_TEMP/verify-manifest.mjs" "$RUNNER_TEMP/notarize.json" "$RUNNER_TEMP/uploaded-assets.txt"
+          if [ -n "${MSTAR_KEYCHAIN:-}" ]; then
+            security delete-keychain "$MSTAR_KEYCHAIN" 2>/dev/null || true
+          fi

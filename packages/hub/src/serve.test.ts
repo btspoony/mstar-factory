@@ -49,6 +49,8 @@ import {
 } from "./foreman-episode.js";
 import { startServer, type ServerHandle } from "./server.js";
 import { installNodeRuntime } from "./node-runtime.js";
+import { CONTROL_LOCK, HUB_PID_FILE, HUB_PORT_FILE } from "./control-lease.js";
+import { APP_RELEASE_LOCK } from "./release-lock.js";
 import { createSigninService, type SigninRuntime, type SigninService } from "./signin.js";
 import {
   factoryAlarms,
@@ -141,6 +143,77 @@ describe("hub startListener", () => {
       expect(health.status).toBe(200);
     } finally {
       await stop(hub.server, hub.db);
+    }
+  });
+
+  it("publishes hub.pid and hub.port after the bind with mode 0600 and removes them on shutdown", async () => {
+    const dir = stateDir();
+    vi.spyOn(console, "log").mockImplementation(() => undefined);
+
+    const hub = await startListener({ dir }, 0);
+
+    expect(readFileSync(join(dir, HUB_PID_FILE), "utf8")).toBe(`${process.pid}\n`);
+    expect(readFileSync(join(dir, HUB_PORT_FILE), "utf8")).toBe(`${hub.port}\n`);
+    for (const name of [HUB_PID_FILE, HUB_PORT_FILE, CONTROL_LOCK]) {
+      expect(statSync(join(dir, name)).mode & 0o777).toBe(0o600);
+    }
+
+    expect(await stop(hub.server, hub.db)).toBe(true);
+    for (const name of [HUB_PID_FILE, HUB_PORT_FILE, CONTROL_LOCK]) {
+      expect(existsSync(join(dir, name))).toBe(false);
+    }
+  });
+
+  it("refuses a second live Hub on another port and keeps the first metadata until its own shutdown", async () => {
+    const dir = stateDir();
+    vi.spyOn(console, "log").mockImplementation(() => undefined);
+    const first = await startListener({ dir }, 0);
+    try {
+      await expect(startListener({ dir }, 0, trackingSeams())).rejects.toThrow("HUB_METADATA_BUSY");
+
+      expect(readFileSync(join(dir, HUB_PID_FILE), "utf8")).toBe(`${process.pid}\n`);
+      expect(readFileSync(join(dir, HUB_PORT_FILE), "utf8")).toBe(`${first.port}\n`);
+      expect(JSON.parse(readFileSync(join(dir, CONTROL_LOCK), "utf8"))).toMatchObject({ pid: process.pid });
+    } finally {
+      expect(await stop(first.server, first.db)).toBe(true);
+    }
+    for (const name of [HUB_PID_FILE, HUB_PORT_FILE, CONTROL_LOCK]) {
+      expect(existsSync(join(dir, name))).toBe(false);
+    }
+  });
+
+  it("refuses a state directory reached through a link before publishing control files", async () => {
+    const target = stateDir();
+    const link = join(stateDir(), "state-link");
+    symlinkSync(target, link);
+
+    await expect(startListener({ dir: link }, 0)).rejects.toThrow("HUB_STATE_DIR_UNSAFE");
+
+    expect(readdirSync(target)).toEqual([]);
+  });
+
+  it("refuses a linked state directory in development before changing its target", async () => {
+    const target = stateDir();
+    chmodSync(target, 0o755);
+    writeFileSync(join(target, "keep.txt"), "keep\n");
+    const link = join(stateDir(), "state-link");
+    symlinkSync(target, link);
+    const errors: string[] = [];
+    vi.spyOn(console, "error").mockImplementation((line: string) => void errors.push(line));
+    const cleanup = ownSignals();
+    try {
+      const code = await serveMain({
+        assertRuntime: false,
+        env: { MSTAR_HUB_STATE_DIR: link },
+        exit: () => undefined,
+      });
+
+      expect(code).toBe(1);
+      expect(errors).toEqual([`hub: HUB_STATE_DIR_UNSAFE: ${link} is not a real directory`]);
+      expect(statSync(target).mode & 0o777).toBe(0o755);
+      expect(readFileSync(join(target, "keep.txt"), "utf8")).toBe("keep\n");
+    } finally {
+      cleanup();
     }
   });
 
@@ -482,6 +555,61 @@ describe("hub serveMain", () => {
       expect(code).toBe(0);
       expect(exits).toEqual([]);
       expect(calls).toEqual(["resolveHome", "installNode", "openHome", "install", "assert", "start"]);
+    } finally {
+      cleanup();
+    }
+  });
+
+  it("refuses VERSION_LOCK_MISMATCH before any runtime work when the lock and pins disagree", async () => {
+    const calls: string[] = [];
+    const exits: number[] = [];
+    const errors: string[] = [];
+    vi.spyOn(console, "error").mockImplementation((line: string) => void errors.push(line));
+    const cleanup = ownSignals();
+    try {
+      const code = await serveMain({
+        assertRuntime: true,
+        env: { MSTAR_HUB_STATE_DIR: stateDir(), MSTAR_DSH_HOME: "/managed" },
+        exit: (value) => exits.push(value),
+        lockPins: { node: "0.0.0-wrong" },
+        ...runtimeSeams(calls),
+      });
+
+      expect(code).toBe(1);
+      expect(exits).toEqual([1]);
+      expect(calls).toEqual([]);
+      expect(errors).toEqual([
+        `hub: VERSION_LOCK_MISMATCH: node: lock ${APP_RELEASE_LOCK.node} != pin 0.0.0-wrong`,
+      ]);
+    } finally {
+      cleanup();
+    }
+  });
+
+  it("refuses a stale snapshot generation before any runtime seam runs", async () => {
+    const calls: string[] = [];
+    const exits: number[] = [];
+    const errors: string[] = [];
+    vi.spyOn(console, "error").mockImplementation((line: string) => void errors.push(line));
+    const cleanup = ownSignals();
+    try {
+      const code = await serveMain({
+        assertRuntime: true,
+        env: { MSTAR_HUB_STATE_DIR: stateDir(), MSTAR_DSH_HOME: "/managed" },
+        exit: (value) => exits.push(value),
+        snapshotPins: [
+          { file: "headless.json", pin: APP_RELEASE_LOCK.dsh },
+          { file: "sdk.json", pin: "0.0.1-stale" },
+        ],
+        ...runtimeSeams(calls),
+      });
+
+      expect(code).toBe(1);
+      expect(exits).toEqual([1]);
+      expect(calls).toEqual([]);
+      expect(errors).toEqual([
+        `hub: VERSION_LOCK_MISMATCH: sdk.json: lock dsh ${APP_RELEASE_LOCK.dsh} != snapshot pin 0.0.1-stale`,
+      ]);
     } finally {
       cleanup();
     }
@@ -1687,6 +1815,7 @@ describe("hub episode wiring", () => {
   function stubEpisodes(order: string[]): ForemanEpisodeService {
     return {
       wake: () => Promise.resolve({ status: "duplicate" }),
+      inFlight: () => 0,
       stop: () => {
         order.push("episodes.stop");
         return Promise.resolve();
@@ -1698,6 +1827,7 @@ describe("hub episode wiring", () => {
   function stuckEpisodes(): ForemanEpisodeService {
     return {
       wake: () => Promise.resolve({ status: "duplicate" }),
+      inFlight: () => 0,
       stop: () => Promise.reject(new Error("CHILD_STUCK")),
     };
   }

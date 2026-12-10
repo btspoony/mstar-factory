@@ -2150,7 +2150,13 @@ describe("ensureInstalled", () => {
     expect(oldResidue()).toEqual([]);
   });
 
-  it("replaces a runtime that prints another version", async () => {
+  it("replaces a runtime that prints another dsh pin and preserves the credentials file", async () => {
+    const dir = managedHome().identity.path;
+    const credentials = join(dir, ".credentials.yaml");
+    const bytes = Buffer.from("token: keep-me\n");
+    writeFileSync(credentials, bytes, { mode: 0o600 });
+    const before = identityOf(credentials);
+    // The published runtime was installed from an earlier dsh lock.
     writeStagedPackage(runtimePath(), "0.0.1-wrong");
 
     const result = await ensureInstalled(managedHome(), { node: OWNED_NODE, run: stagedRun() });
@@ -2159,6 +2165,9 @@ describe("ensureInstalled", () => {
     if (!result.ok) return;
     expect(result.status).toBe("installed");
     expect(readFileSync(join(runtimePath(), "node_modules", DSH_PACKAGE, "lib", "bin.js"), "utf8")).toBe(`process.stdout.write(${JSON.stringify(DSH_PIN.version)});\n`);
+    expect(readFileSync(credentials).equals(bytes)).toBe(true);
+    expect(identityOf(credentials)).toEqual(before);
+    expect(statSync(credentials).mode & 0o777).toBe(0o600);
     expect(stagingResidue()).toEqual([]);
     expect(oldResidue()).toEqual([]);
   });

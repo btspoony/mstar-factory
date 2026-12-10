@@ -1,7 +1,8 @@
-import { Text, View, type Accessor } from "nsh";
+import { Scroll, Text, View, type Accessor } from "nsh";
 import type { LoginState } from "../login";
 import { hostReadiness, type HostState, type RuntimeSlice } from "../readiness";
 import { shortcutState, type ShortcutState } from "../shortcut";
+import type { RollbackStatus, UpdaterState } from "../updater";
 
 const TITLE = "Morning Star Factory";
 
@@ -28,9 +29,118 @@ const SLICE_STATE: Record<RuntimeSlice["state"], string> = {
   "host-pending": "待宿主接入 / Host pending",
 };
 
+/** What the update line says, per state; every refusal names its code. */
+function updateText(updater: UpdaterState): string {
+  switch (updater.status) {
+    case "idle":
+      return updater.updateVersion
+        ? `更新:已就绪,可立即重启安装 / Ready: restart to install ${updater.updateVersion}`
+        : "更新:尚未检查 / Updates: not checked yet";
+    case "checking":
+      return "更新:正在检查 / Updates: checking…";
+    case "available":
+      return `更新:发现新版本 ${updater.updateVersion} / Update available: ${updater.updateVersion}`;
+    case "downloading": {
+      const total = updater.total ? ` / ${updater.total}` : "";
+      return `更新:正在下载 ${updater.received ?? 0}${total} 字节 / Downloading: ${updater.received ?? 0}${total} bytes`;
+    }
+    case "ready":
+      return "更新:已下载并校验,重启后完成安装 / Downloaded and verified: restart to install";
+    case "deferred":
+      return `更新:已就绪,但 Hub 有活动工作,完成后可安装 / Ready, but active work defers it (${updater.code ?? "HUB_ACTIVE_WORK"})`;
+    case "installing":
+      return "更新:正在安装,即将重启 / Installing: the app will restart now";
+    case "verifying":
+      return "更新:已提交安装,正在校验回滚点 / Install committed, verifying the rollback point";
+    case "error": {
+      const withdrawal =
+        updater.recovery === "cancel" && updater.recoveryCode != null
+          ? `;撤回失败 ${updater.recoveryCode}${updater.recoveryReason ? ` — ${updater.recoveryReason}` : ""} / withdrawal failed: ${updater.recoveryCode}`
+          : "";
+      return `更新:失败 ${updater.code ?? "UPDATE_FAILED"} — ${updater.reason ?? "未知原因 / Unknown reason"}${withdrawal}`;
+    }
+  }
+}
+
+/** The one action a state offers; busy states offer none. Error states
+ * offer the recovery their failure needs — retrying the health settle or
+ * the withdrawal — before falling back to a fresh check. */
+function updateAction(
+  updater: UpdaterState,
+): { label: string; hint: string; run: (updater: ShellUpdaterProps) => void } | null {
+  if (updater.status === "error") {
+    if (updater.recovery === "settle") {
+      return { label: "重试完成更新", hint: "重试完成更新", run: (shell) => void shell.onSettleUpdate() };
+    }
+    if (updater.recovery === "cancel") {
+      return { label: "重试撤回", hint: "重试撤回安装", run: (shell) => void shell.onWithdrawUpdate() };
+    }
+    return { label: "检查更新", hint: "检查更新", run: (shell) => void shell.onCheckUpdate() };
+  }
+  switch (updater.status) {
+    case "idle":
+      return { label: "检查更新", hint: "检查更新", run: (shell) => void shell.onCheckUpdate() };
+    case "available":
+      return { label: "下载更新", hint: "下载更新", run: (shell) => void shell.onDownloadUpdate() };
+    case "ready":
+    case "deferred":
+      return { label: "立即重启安装", hint: "立即重启安装更新", run: (shell) => void shell.onRestartToUpdate() };
+    default:
+      return null;
+  }
+}
+
+/** The persistent rollback/trial line: what the helper did with the last
+ * attempt, with the versions and the failed-copy/restored facts when the
+ * native report carries them — after marker removal a rolled-back report
+ * has no version details, and the line says so instead of claiming them. */
+function rollbackText(rollback: RollbackStatus): string {
+  const restored =
+    rollback.restored === null
+      ? "结果未知 / outcome unknown"
+      : rollback.restored
+        ? "已恢复 / restored"
+        : "恢复未完成 / restore incomplete";
+  const failedCopy =
+    rollback.failedCopy != null
+      ? `,失败副本 ${rollback.failedCopy} / failed copy: ${rollback.failedCopy}`
+      : "";
+  if (rollback.status === "rolled-back") {
+    const from =
+      rollback.previousVersion != null
+        ? `到 ${rollback.previousVersion} / to ${rollback.previousVersion}`
+        : "";
+    const trial =
+      rollback.target != null
+        ? `试用 ${rollback.target} 失败 / trial of ${rollback.target} failed`
+        : "试用更新失败 / the trial update failed";
+    return `回滚:${trial},已回退${from} — ${restored}${failedCopy} / Rollback: ${trial}, rolled back${from} — ${restored}${failedCopy}`;
+  }
+  const target = rollback.target ?? "未知 / unknown";
+  const previous = rollback.previousVersion ?? "未知 / unknown";
+  const facts = [
+    rollback.helperRunning ? "helper 运行中 / helper running" : null,
+    rollback.cancelled ? "已取消 / cancelled" : null,
+    rollback.restored === false ? "恢复未完成 / restore incomplete" : null,
+  ]
+    .filter(Boolean)
+    .join(", ");
+  return `回滚:${rollback.status} ${target} → ${previous}${facts ? `(${facts})` : ""} / Rollback: ${rollback.status} ${target} → ${previous}`;
+}
+
+export interface ShellUpdaterProps {
+  readonly updater: Accessor<UpdaterState>;
+  readonly onCheckUpdate: () => void;
+  readonly onDownloadUpdate: () => void;
+  readonly onRestartToUpdate: () => void;
+  readonly onSettleUpdate: () => void;
+  readonly onWithdrawUpdate: () => void;
+}
+
 export interface ReadinessHullProps {
   readonly login: Accessor<LoginState>;
   readonly shortcut: string;
+  readonly updater: ShellUpdaterProps;
   readonly onToggleLogin: () => void;
   readonly onHide: () => void;
   readonly onQuit: () => void;
@@ -42,8 +152,9 @@ export interface ReadinessHullProps {
 export function ReadinessHull(props: ReadinessHullProps) {
   const readiness = hostReadiness();
   return (
-    <View class="flex-1 gap-3 p-6 bg-surface font-sans text-(length:--text-copy) text-ink">
-      <Text class="text-(length:--text-heading) font-semibold text-ink">{TITLE}</Text>
+    <View class="flex-1 bg-surface font-sans text-(length:--text-copy) text-ink">
+      <Scroll class="flex-1" contentClass="gap-3 p-6">
+        <Text class="text-(length:--text-heading) font-semibold text-ink">{TITLE}</Text>
       <View class="flex-row items-center gap-2">
         <View class="rounded-(--radius-full) bg-bubble px-2 py-1">
           <Text testID="host-state" class="text-(length:--text-label) font-semibold text-ink">
@@ -77,7 +188,7 @@ export function ReadinessHull(props: ReadinessHullProps) {
         <Text testID="migration" class="text-(length:--text-label) font-semibold text-ink">
           宿主接入未完成 (Host integration incomplete)
         </Text>
-        <Text class="text-(length:--text-copy) text-ink-dim">运行期未迁移或待宿主接入(接入完成后消失):</Text>
+        <Text class="text-(length:--text-copy) text-ink-dim">运行期未迁移或待宿主接入(接入完成后消失;更新已接入):</Text>
       </View>
       <View class="gap-1">
         {readiness.slices.map((slice) => (
@@ -88,7 +199,51 @@ export function ReadinessHull(props: ReadinessHullProps) {
           </Text>
         ))}
       </View>
-      <View class="flex-row gap-4 pt-2">
+      <View class="rounded-(--radius-lg) border border-edge bg-surface-raised p-3">
+        <Text testID="updates" class="text-(length:--text-label) font-semibold text-ink">
+          更新 (Updates)
+        </Text>
+        <Text testID="update-current" class="text-(length:--text-copy) text-ink-dim">
+          {`当前 / Current: ${props.updater.updater().lock?.appVersion ?? "未知 / Unknown"}`}
+        </Text>
+        <Text testID="update-lock" class="text-(length:--text-copy) text-ink-dim">
+          {`锁定 / Lock: Node ${props.updater.updater().lock?.node ?? "?"}, dsh ${props.updater.updater().lock?.dsh ?? "?"}`}
+        </Text>
+        <Text
+          testID="update-state"
+          class={`text-(length:--text-copy) ${props.updater.updater().status === "error" ? "text-danger" : "text-ink-dim"}`}
+        >
+          {updateText(props.updater.updater())}
+        </Text>
+        {(() => {
+          const rollback = props.updater.updater().rollback;
+          return rollback ? (
+            <Text testID="rollback-state" class="text-(length:--text-copy) text-warn">
+              {rollbackText(rollback)}
+            </Text>
+          ) : null;
+        })()}
+        <View class="mt-2 flex-row gap-3">
+          {(() => {
+            const action = updateAction(props.updater.updater());
+            return action ? (
+              <View
+                testID="update-action"
+                role="button"
+                accessibilityLabel={action.hint}
+                onPress={() => action.run(props.updater)}
+                class="self-start rounded-(--radius-sm) border border-edge-strong px-3 py-2 focus-visible:ring-2 focus-visible:ring-accent"
+              >
+                <Text class="text-(length:--text-copy) text-ink">{action.label}</Text>
+              </View>
+            ) : null;
+          })()}
+        </View>
+      </View>
+      </Scroll>
+      {/* Hide and quit stay put: the console is accessory-sized and the
+          content above scrolls. */}
+      <View class="flex-row gap-4 border-t border-edge px-6 py-3">
         <View
           testID="hide"
           role="button"

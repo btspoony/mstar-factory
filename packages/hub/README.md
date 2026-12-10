@@ -3,6 +3,56 @@
 The local Hub process. This package also carries the pinned dsh composition guard and its operator
 command.
 
+## Release lock and Hub control metadata
+
+`src/release-lock.json` is the single app-level version lock:
+
+```json
+{ "appVersion": "0.1.0", "node": "24.23.0", "dsh": "0.2.3-alpha.3" }
+```
+
+- `src/release-lock.ts` parses it once and exports the frozen `APP_RELEASE_LOCK`. A missing,
+  malformed, non-exact or unknown key fails closed as `RELEASE_LOCK_INVALID`.
+- `DSH_PIN.version` (`src/dsh/pin.ts`) is read from this lock; `DSH_PIN.nodeRange` stays the dsh
+  compatibility range. The detailed manifests keep their own evidence: `src/node-runtime-release.txt`
+  holds the Node archives and digests, and `src/dsh/snapshots/` holds the pinned composition.
+- The shipped launcher (`bin/hub`) makes the same check before it selects or downloads anything:
+  `src/release-lock.json` is decoded as JSON by the system Perl in the tool environment and must be
+  one object whose only keys are `appVersion`, `node` and `dsh`, each an exact version; anything
+  else exits `RELEASE_LOCK_INVALID`, and a `node` value the manifest does not pin exits
+  `VERSION_LOCK_MISMATCH`. Both `hub serve` and `hub runtime install` therefore refuse before a Node
+  candidate runs or an archive is fetched. `serveMain` repeats the Node check against the compiled
+  `NODE_RUNTIME_PIN.version` before the Node/dsh install, the managed home and the listener, so a
+  build compiled with a disagreeing Node pin also refuses. dsh has no compiled pin of its own —
+  `DSH_PIN.version` is read from this same lock, so comparing the two would be a self-comparison —
+  and its generation is checked only against the four independent snapshot pins (`$snapshot.pin` in
+  `headless.json`, `sdk.json`, `console.json` and the top-level `pin` in `sdk-closure.json`): a
+  generation that does not equal the lock's `dsh` is refused before the installer replaces a working
+  dsh; `SnapshotPin` input is injectable through `ServeOptions`. `src/release-lock.test.ts`
+  asserts the lock agrees with the desktop manifest, the Node manifest and the snapshot pins, and
+  `src/launcher.test.ts`
+  proves that a mismatched, malformed, incomplete or stale lock executes no candidate and starts no
+  download.
+- One live Hub owns a state directory's control metadata through `hub.control.lock`, created
+  exclusively with the serving pid and a random owner token (`0600`). A second live Hub refuses with
+  `HUB_METADATA_BUSY`; a lock whose pid is gone is reclaimed only while the opened inode still
+  matches, so a replacement is never deleted. After the listener binds and the token is published,
+  the Hub writes `hub.pid` and `hub.port` under `MSTAR_HUB_STATE_DIR` (staged and renamed, mode
+  `0600`, the port first, so a reader sees the previous file or the new one and a pid never names a
+  Hub whose port is unreadable). A failed publication stops the start (`HUB_METADATA_UNWRITABLE`)
+  instead of serving unannounced. `stop()` removes both files only while they still name this server,
+  then removes the lock only while its token matches. A state directory that is a symbolic link or
+  not a real directory is refused with `HUB_STATE_DIR_UNSAFE` in both development and production,
+  before `mkdir`/`chmod`, the lease, the bind or any control-file write. The desktop app's native
+  coordinator reads that pair to decide whether an update may restart the Hub: an active cell, a
+  pending landing or episode-service work defers it, and it is signalled only while the recorded pid
+  is the process holding the port (`docs/research/native-shell-updater.md`).
+- Re-pinning means editing `src/release-lock.json` and the detailed manifests it must agree with. An
+  unchanged lock leaves the installed runtimes untouched — the dsh installer probes the published
+  `runtime/` and reports `satisfied`. A new dsh version reinstalls through the application-owned
+  installer, which publishes `runtime/` alone and so preserves `.credentials.yaml` and `profiles/`
+  byte for byte.
+
 ## Owned Node runtime
 
 The Hub runs on one exact Node build it installs itself: `24.23.0`, one official archive per
@@ -198,7 +248,8 @@ every external command through the one `tool` wrapper and both interpreter hando
 ## `hub dsh assert`
 
 Proves that one explicit dsh executable matches the factory's pinned composition
-(`0.2.3-alpha.3`, `src/dsh/pin.ts`) for the `headless`, `sdk` and `console` profiles. For each
+(`0.2.3-alpha.3` from `src/release-lock.json`, read as `DSH_PIN.version` in `src/dsh/pin.ts`) for
+the `headless`, `sdk` and `console` profiles. For each
 requested profile the guard runs `--dump-config` once, normalizes the tree, compares it against
 `src/dsh/snapshots/` and applies the boundary rules in `src/dsh/contract.ts`. The two foreman
 profiles must also show dsh's four condensation rows closed and a literal
@@ -301,9 +352,9 @@ There is no other exit code. The command contacts no Hub.
 
 ### Re-pinning the composition (one script, one transaction)
 
-`DSH_PIN.version`, and `DSH_PIN.nodeRange` when the Node floor moves, are the only inputs. The
-copied console fixture's `engines.dsh` and the Node range check are derived from the pin at run
-time; no second copy of either exists.
+`src/release-lock.json` (`dsh`, and `node` when the owned Node moves) and `DSH_PIN.nodeRange` in
+`src/dsh/pin.ts` are the only inputs. The copied console fixture's `engines.dsh` and the Node range
+check are derived from the pin at run time; no second copy of either exists.
 
 Prerequisites: `dsh` on `PATH` resolving to the same install as `DSH_PHASE0_EXECUTABLE` (the pre-
 and post-run fingerprint compares `readlink -f "$(command -v dsh)"` and `dsh --version`; a changed
@@ -316,7 +367,8 @@ materialized, any profile is dumped or any turn starts.
 
 The pin and the snapshots move together. Re-pin in one change:
 
-1. Edit `src/dsh/pin.ts` (`DSH_PIN.version`; `DSH_PIN.nodeRange` when the floor moves).
+1. Edit `src/release-lock.json` (`dsh`), and `DSH_PIN.nodeRange` in `src/dsh/pin.ts` when the floor
+   moves.
 2. Regenerate and validate. Validate mode runs the Phase 0 must-tests and writes a candidate
    generation — `headless.json`, `sdk.json`, `console.json` and `sdk-closure.json` — plus
    `phase0-report.json` under `DSH_PHASE0_OUT`; it never writes `snapshots/`.

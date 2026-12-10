@@ -137,6 +137,12 @@ export interface ForemanEpisodeDeps {
 
 export interface ForemanEpisodeService {
   wake(input: WakeInput): Promise<WakeResult>;
+  /**
+   * What still needs the Hub, by count: wakes queued, running or deferred, human admissions in
+   * progress, and resident episodes still open. A client that must not interrupt the Hub (the
+   * desktop updater) reads one number instead of reconstructing it from cell state.
+   */
+  inFlight(): number;
   /** The human turn entry; absent when no resident target is wired. */
   turn?(input: { readonly factoryId: FactoryId; readonly turnId: string; readonly text: string }): Promise<TurnAdmission>;
   /** The resident conversation's turn; absent when no resident target is wired. */
@@ -269,6 +275,8 @@ export function createForemanEpisodeService(deps: ForemanEpisodeDeps): ForemanEp
 
   const queue: QueuedWake[] = [];
   let draining: Promise<void> | undefined;
+  /** Wakes in a launch right now: a drain with an emptied queue still has one playing. */
+  let playing = 0;
   let active: AbortController | undefined;
   let stopped = false;
   /** Wakes claimed while their factory's resident episode was open, in claim order. */
@@ -510,12 +518,15 @@ export function createForemanEpisodeService(deps: ForemanEpisodeDeps): ForemanEp
       for (;;) {
         const item = queue.shift();
         if (item === undefined) return;
+        playing += 1;
         try {
           item.settle(
             stopped ? refuse(item, "hub-stopping") : lease.latched ? refuse(item, "child-unreclaimed") : await play(item),
           );
         } catch (cause) {
           item.reject(cause);
+        } finally {
+          playing -= 1;
         }
       }
     })();
@@ -682,6 +693,13 @@ export function createForemanEpisodeService(deps: ForemanEpisodeDeps): ForemanEp
         queue.push(item);
         drain();
       });
+    },
+    inFlight(): number {
+      let deferredCount = 0;
+      for (const items of deferred.values()) deferredCount += items.length;
+      let openResidents = 0;
+      for (const episode of residents.values()) if (episode.isOpen()) openResidents += 1;
+      return queue.length + playing + deferredCount + admissions.size + openResidents;
     },
     async stop(): Promise<void> {
       stopped = true;

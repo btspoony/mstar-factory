@@ -1,0 +1,13 @@
+{
+  "name": "update-panel",
+  "id": "com.mstar-factory.desktop.updatepanel",
+  "version": "0.0.0",
+  "build": 1,
+  "capabilities": {
+    "windows": {
+      "kinds": ["normal"],
+      "levels": ["normal"],
+      "max": 1
+    }
+  }
+}

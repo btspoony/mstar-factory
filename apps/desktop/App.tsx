@@ -3,6 +3,7 @@ import { Application, Tray, Window, type WindowRef } from "nsh/desktop";
 import { ReadinessHull } from "./src/components/ReadinessHull";
 import { createLoginControl } from "./src/login";
 import { registerShortcut } from "./src/shortcut";
+import { appUpdater } from "./src/updater";
 
 const TITLE = "Morning Star Factory";
 const CONSOLE = "console";
@@ -20,13 +21,13 @@ function openConsole() {
   consoleWindow?.focus();
 }
 
-
 function Shell() {
   effect(() => {
     Tray.set({
       tooltip: TITLE,
       menu: [
         { label: "打开控制台", onSelect: openConsole },
+        { label: "检查更新", onSelect: () => void appUpdater().check() },
         { type: "separator" },
         { label: "退出", onSelect: () => Application.quit() },
       ],
@@ -34,6 +35,9 @@ function Shell() {
     Application.on("reopen", openConsole);
     registerShortcut(CONSOLE_SHORTCUT, openConsole);
     void login.refresh();
+    // The app has mounted once the shell renders: settle a pending update
+    // attempt (the health file) and read the rollback state for the panel.
+    void appUpdater().onAppMount();
   });
   return null;
 }
@@ -55,6 +59,14 @@ mount(() => (
       <ReadinessHull
         login={login.state}
         shortcut={CONSOLE_SHORTCUT}
+        updater={{
+          updater: appUpdater().state,
+          onCheckUpdate: () => void appUpdater().check(),
+          onDownloadUpdate: () => void appUpdater().download(),
+          onRestartToUpdate: () => void appUpdater().restart(),
+          onSettleUpdate: () => void appUpdater().settle(),
+          onWithdrawUpdate: () => void appUpdater().withdraw(),
+        }}
         onToggleLogin={login.toggle}
         onHide={() => consoleWindow?.hide()}
         onQuit={() => Application.quit()}
