@@ -49,9 +49,12 @@ import {
 } from "./foreman-episode.js";
 import { startServer, type ServerHandle } from "./server.js";
 import { installNodeRuntime } from "./node-runtime.js";
+import { APP_RELEASE_LOCK } from "./release-lock.js";
 import { createSigninService, type SigninRuntime, type SigninService } from "./signin.js";
 import {
   factoryAlarms,
+  HUB_PID_FILE,
+  HUB_PORT_FILE,
   residentAlarm,
   serveMain,
   startListener,
@@ -142,6 +145,34 @@ describe("hub startListener", () => {
     } finally {
       await stop(hub.server, hub.db);
     }
+  });
+
+  it("publishes hub.pid and hub.port after the bind with mode 0600 and removes them on shutdown", async () => {
+    const dir = stateDir();
+    vi.spyOn(console, "log").mockImplementation(() => undefined);
+
+    const hub = await startListener({ dir }, 0);
+
+    expect(readFileSync(join(dir, HUB_PID_FILE), "utf8")).toBe(`${process.pid}\n`);
+    expect(readFileSync(join(dir, HUB_PORT_FILE), "utf8")).toBe(`${hub.port}\n`);
+    for (const name of [HUB_PID_FILE, HUB_PORT_FILE]) {
+      expect(statSync(join(dir, name)).mode & 0o777).toBe(0o600);
+    }
+
+    expect(await stop(hub.server, hub.db)).toBe(true);
+    for (const name of [HUB_PID_FILE, HUB_PORT_FILE]) {
+      expect(existsSync(join(dir, name))).toBe(false);
+    }
+  });
+
+  it("refuses a state directory reached through a link before publishing control files", async () => {
+    const target = stateDir();
+    const link = join(stateDir(), "state-link");
+    symlinkSync(target, link);
+
+    await expect(startListener({ dir: link }, 0)).rejects.toThrow("HUB_STATE_DIR_UNSAFE");
+
+    expect(readdirSync(target)).toEqual([]);
   });
 
   it("keeps the factory and its timeline rows across a restart of the same state directory", async () => {
@@ -482,6 +513,32 @@ describe("hub serveMain", () => {
       expect(code).toBe(0);
       expect(exits).toEqual([]);
       expect(calls).toEqual(["resolveHome", "installNode", "openHome", "install", "assert", "start"]);
+    } finally {
+      cleanup();
+    }
+  });
+
+  it("refuses VERSION_LOCK_MISMATCH before any runtime work when the lock and pins disagree", async () => {
+    const calls: string[] = [];
+    const exits: number[] = [];
+    const errors: string[] = [];
+    vi.spyOn(console, "error").mockImplementation((line: string) => void errors.push(line));
+    const cleanup = ownSignals();
+    try {
+      const code = await serveMain({
+        assertRuntime: true,
+        env: { MSTAR_HUB_STATE_DIR: stateDir(), MSTAR_DSH_HOME: "/managed" },
+        exit: (value) => exits.push(value),
+        lockPins: { node: APP_RELEASE_LOCK.node, dsh: "0.0.0-wrong" },
+        ...runtimeSeams(calls),
+      });
+
+      expect(code).toBe(1);
+      expect(exits).toEqual([1]);
+      expect(calls).toEqual([]);
+      expect(errors).toEqual([
+        `hub: VERSION_LOCK_MISMATCH: dsh: lock ${APP_RELEASE_LOCK.dsh} != pin 0.0.0-wrong`,
+      ]);
     } finally {
       cleanup();
     }

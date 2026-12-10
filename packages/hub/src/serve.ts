@@ -1,4 +1,4 @@
-import { accessSync, constants, mkdtempSync, readFileSync, realpathSync, rmSync, statSync } from "node:fs";
+import { accessSync, constants, lstatSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync, type Stats } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, sep } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -35,6 +35,7 @@ import { ensureInstalled, type InstallResult } from "./dsh/installer.ts";
 import { createResidentLaunch, validateOverlay, type LaunchComposition } from "./dsh/launch-overlay.ts";
 import { ManagedHomeError, openManagedHome, resolveManagedHome, type ManagedHome } from "./dsh/managed-home.ts";
 import { resolveMcpClientEntry } from "./dsh/mcp-client-entry.ts";
+import { DSH_PIN } from "./dsh/pin.ts";
 import { redact } from "./dsh/redact.ts";
 import { createRunner } from "./dsh/runner.ts";
 import { openSdkSession } from "./dsh/sdk-runner.ts";
@@ -46,7 +47,8 @@ import { createChildLease } from "./foreman-child-lease.ts";
 import { createForemanEpisodeService, type ForemanEpisodeService } from "./foreman-episode.ts";
 import { EPISODE_BOUNDS, createResidentEpisode, type ResidentEpisode } from "./foreman-resident.ts";
 import { startServer, type AlarmAccess, type ServerHandle } from "./server.ts";
-import { installNodeRuntime, type NodeRuntimeResult } from "./node-runtime.ts";
+import { installNodeRuntime, NODE_RUNTIME_PIN, type NodeRuntimeResult } from "./node-runtime.ts";
+import { APP_RELEASE_LOCK, releaseLockMismatch, type ReleasePins } from "./release-lock.ts";
 import { createSigninService, platformOpenUrl, type SigninRuntime, type SigninService } from "./signin.ts";
 import { ensureStateDir, resolveStateDir } from "./state-dir.ts";
 import { createStore } from "./store.ts";
@@ -71,6 +73,69 @@ function managedMcpClientEntry(executable: string, home: string): string | null 
     return statSync(entry).isFile() ? entry : null;
   } catch {
     return null;
+  }
+}
+
+/** The control files a native coordinator reads beside the token: the serving pid and its port. */
+export const HUB_PID_FILE = "hub.pid";
+export const HUB_PORT_FILE = "hub.port";
+
+/**
+ * The state directory must be the real directory the token lands in. A link or any other
+ * non-directory is refused before the lease, the bind or a control-file write, so metadata can never
+ * be written through it; an absent path is not unsafe, because nothing can be written through it.
+ */
+function anchorStateDir(dir: string): void {
+  let entry: Stats;
+  try {
+    entry = lstatSync(dir);
+  } catch (cause) {
+    if ((cause as NodeJS.ErrnoException).code === "ENOENT") return;
+    throw new Error(`HUB_STATE_DIR_UNSAFE: ${dir}: ${reason(cause)}`);
+  }
+  if (!entry.isDirectory()) throw new Error(`HUB_STATE_DIR_UNSAFE: ${dir} is not a real directory`);
+}
+
+/**
+ * One control file through a staged rename: `0600` is set on the staging file before a byte lands, so
+ * a reader sees the previous file or the new one, and a mid-write failure removes the staging path.
+ */
+function writeControlFile(dir: string, name: string, text: string): void {
+  const staging = join(dir, `${name}.new-${process.pid}`);
+  // This pid's own residue from an interrupted start; no other writer's file is touched.
+  rmSync(staging, { force: true });
+  try {
+    writeFileSync(staging, text, { mode: 0o600, flag: "wx" });
+    renameSync(staging, join(dir, name));
+  } catch (cause) {
+    try {
+      rmSync(staging, { force: true });
+    } catch {
+      // The write failure is the one the caller reports.
+    }
+    throw cause;
+  }
+}
+
+/** Removes both control files; a missing one is already the target state. */
+function removeControlFiles(dir: string): void {
+  for (const name of [HUB_PID_FILE, HUB_PORT_FILE]) {
+    try {
+      unlinkSync(join(dir, name));
+    } catch (cause) {
+      if ((cause as NodeJS.ErrnoException).code !== "ENOENT") throw cause;
+    }
+  }
+}
+
+/** Publishes both control files: the port first, so a pid never names a Hub whose port is unreadable. */
+function publishControl(dir: string, pid: number, port: number): void {
+  writeControlFile(dir, HUB_PORT_FILE, `${port}\n`);
+  try {
+    writeControlFile(dir, HUB_PID_FILE, `${pid}\n`);
+  } catch (cause) {
+    removeControlFiles(dir);
+    throw cause;
   }
 }
 
@@ -121,12 +186,26 @@ const shutdowns = new WeakMap<object, Promise<boolean>>();
  */
 const episodeOwners = new WeakMap<object, ForemanEpisodeService>();
 
+/** The control files each started server published: `stop()` removes them with the listener. */
+const controlOwners = new WeakMap<object, () => void>();
+
 /** A failed stop is residual, never the error the caller reports or a reason to skip the lease close. */
 async function stopEpisodes(service: ForemanEpisodeService | undefined): Promise<void> {
   try {
     await service?.stop();
   } catch (cause) {
     console.error(`hub: episode stop failed: ${reason(cause)}`);
+  }
+}
+
+/** Removes the control files this server published: a failed removal is residual, not a failed stop. */
+function removeControl(server: object): void {
+  const remove = controlOwners.get(server);
+  if (remove === undefined) return;
+  try {
+    remove();
+  } catch (cause) {
+    console.error(`hub: control file cleanup failed: ${reason(cause)}`);
   }
 }
 
@@ -146,8 +225,9 @@ async function runShutdown(
   // The listener is closed, so no landing can queue another wake: the episode service refuses what
   // it still holds and waits for its child before the lease handle closes.
   await stopEpisodes(episodeOwners.get(server));
-  // Stopping deletes no on-disk cell: the listener and the lease handle close, nothing else.
   db.close();
+  // The control files name a serving Hub; the listener is closed, so they go with it.
+  removeControl(server);
   return true;
 }
 
@@ -650,6 +730,8 @@ export async function startListener(
   const cancel = (): Error => new Error(STARTUP_CANCELLED);
   // A cancelled start opens nothing; the caller reports the same named cancellation either way.
   if (aborted(signal)) throw cancel();
+  // An unsafe state directory is refused before the lease, the bind or any file this start writes.
+  anchorStateDir(state.dir);
   const db = (seams?.openDb ?? openLeaseDb)(state.dir);
 
   // A fresh bearer every start; revocation is a restart (A-21 § Risks). It stays in memory until
@@ -783,6 +865,18 @@ export async function startListener(
     throw new Error(`HUB_TOKEN_UNWRITABLE: ${reason(cause)}`);
   }
 
+  // Both control files land only after the bind and the token: a pid or port that exists names a Hub
+  // a client can already reach. A failed publication stops the start instead of serving unannounced.
+  try {
+    publishControl(state.dir, process.pid, server.port);
+  } catch (cause) {
+    await closeQuietly(server);
+    await stopEpisodes(episodes);
+    db.close();
+    throw new Error(`HUB_METADATA_UNWRITABLE: ${reason(cause)}`);
+  }
+  controlOwners.set(server, () => removeControlFiles(state.dir));
+
   // Registered before the ready line: every later shutdown stops it before the lease handle closes.
   if (episodes !== undefined) episodeOwners.set(server, episodes);
   // The state directory is what an operator needs to find; the token is read from the file.
@@ -812,6 +906,8 @@ export interface ServeOptions {
   readonly installNode?: typeof installNodeRuntime;
   readonly assert?: typeof assertDsh;
   readonly start?: typeof startListener;
+  /** Defaults to the compiled pins; a test supplies a disagreeing pair to prove the refusal. */
+  readonly lockPins?: ReleasePins;
 }
 
 /** Residue a failed owner cleanup left behind: one redacted `hub: <label>: <path>` line per entry. */
@@ -937,6 +1033,14 @@ export async function serveMain(options: ServeOptions): Promise<number> {
   // 1–2: the one shared state directory; nothing else is created when it is invalid.
   const state = resolveStateDir(env.MSTAR_HUB_STATE_DIR);
   if (!state.ok) return fail(`hub: ${state.code}: ${state.message}`);
+  // A lock that disagrees with either detailed pin is a build defect: refuse before the Node or dsh
+  // install, the managed home or the listener, so no runtime can run under a version the lock does
+  // not name.
+  const lockDrift = releaseLockMismatch(
+    APP_RELEASE_LOCK,
+    options.lockPins ?? { node: NODE_RUNTIME_PIN.version, dsh: DSH_PIN.version },
+  );
+  if (lockDrift !== undefined) return fail(`hub: VERSION_LOCK_MISMATCH: ${lockDrift}`);
   // Production lets the owned installer create and tighten the state directory under its lease: it
   // refuses a linked or foreign path without following it, where `ensureStateDir` would chmod the
   // referent. `pnpm dev` skips the installer, so it still provisions the directory it needs itself.
