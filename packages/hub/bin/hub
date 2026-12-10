@@ -235,19 +235,32 @@ if [ -z "$executable_digest" ]; then
 fi
 
 # The release lock is the app-level version source; the manifest above carries the detailed archive
-# and interpreter digests. A missing, unreadable or ambiguous lock is refused, and a Node version the
-# manifest does not pin is the one refusal every command shares: nothing is selected, downloaded,
-# installed or executed before this decision.
+# and interpreter digests. The lock is decoded as JSON by the system Perl in the locked-down tool
+# environment, so compact and pretty spellings validate the same way: it must be one object whose
+# only keys are `appVersion`, `node` and `dsh`, each an exact version. The validator prints the one
+# `node` version it accepted; every other lock takes the named refusal below. Nothing is selected,
+# downloaded, installed or executed before both decisions are made.
 release_lock=$root/src/release-lock.json
 if [ ! -f "$release_lock" ] || [ ! -r "$release_lock" ]; then
   printf '%s\n' "hub: RELEASE_LOCK_INVALID: $release_lock is missing or unreadable" >&2
   exit 1
 fi
-locked_node=$(tool sed -n 's/^[[:space:]]*"node"[[:space:]]*:[[:space:]]*"\([^"]*\)".*$/\1/p' "$release_lock")
-if [ -z "$locked_node" ] || [ -n "$(printf '%s\n' "$locked_node" | tool sed -n '2p')" ]; then
-  printf '%s\n' "hub: RELEASE_LOCK_INVALID: $release_lock must name exactly one \"node\" version" >&2
+locked_node=$(tool /usr/bin/perl -MJSON::PP -e '
+  my $raw = do { local $/; <STDIN> };
+  my $lock = eval { JSON::PP->new->decode($raw) };
+  die "not a JSON object\n" unless defined $lock && ref($lock) eq "HASH";
+  my @unknown = grep { $_ ne "appVersion" && $_ ne "node" && $_ ne "dsh" } keys %$lock;
+  die "unexpected keys\n" if @unknown;
+  my $exact = qr/^[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?$/;
+  for my $key (qw(appVersion node dsh)) {
+    die "$key is not an exact version\n"
+      unless defined $lock->{$key} && !ref($lock->{$key}) && $lock->{$key} =~ $exact;
+  }
+  print $lock->{node};
+' <"$release_lock" 2>/dev/null) || {
+  printf '%s\n' "hub: RELEASE_LOCK_INVALID: $release_lock must be a JSON object whose only keys appVersion, node and dsh are exact versions" >&2
   exit 1
-fi
+}
 if [ "$locked_node" != "$pinned" ]; then
   printf '%s\n' "hub: VERSION_LOCK_MISMATCH: release lock node $locked_node != manifest $pinned" >&2
   exit 1

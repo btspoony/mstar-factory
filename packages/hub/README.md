@@ -17,14 +17,15 @@ command.
   compatibility range. The detailed manifests keep their own evidence: `src/node-runtime-release.txt`
   holds the Node archives and digests, and `src/dsh/snapshots/` holds the pinned composition.
 - The shipped launcher (`bin/hub`) makes the same check before it selects or downloads anything:
-  `src/release-lock.json` must name exactly one `node` version or the command exits
-  `RELEASE_LOCK_INVALID`, and a version the manifest does not pin exits `VERSION_LOCK_MISMATCH`.
-  Both `hub serve` and `hub runtime install` therefore refuse before a Node candidate runs or an
-  archive is fetched. `serveMain` repeats the check against the compiled pins
+  `src/release-lock.json` is decoded as JSON by the system Perl in the tool environment and must be
+  one object whose only keys are `appVersion`, `node` and `dsh`, each an exact version; anything
+  else exits `RELEASE_LOCK_INVALID`, and a `node` value the manifest does not pin exits
+  `VERSION_LOCK_MISMATCH`. Both `hub serve` and `hub runtime install` therefore refuse before a Node
+  candidate runs or an archive is fetched. `serveMain` repeats the check against the compiled pins
   (`NODE_RUNTIME_PIN.version` and `DSH_PIN.version`) before the Node/dsh install, the managed home
   and the listener, so a build compiled with disagreeing pins also refuses. `src/release-lock.test.ts`
-  asserts the lock agrees with the Node manifest, and `src/launcher.test.ts` proves that a mismatched
-  or missing lock executes no candidate and starts no download.
+  asserts the lock agrees with the Node manifest, and `src/launcher.test.ts` proves that a mismatched,
+  malformed or incomplete lock executes no candidate and starts no download.
 - One live Hub owns a state directory's control metadata through `hub.control.lock`, created
   exclusively with the serving pid and a random owner token (`0600`). A second live Hub refuses with
   `HUB_METADATA_BUSY`; a lock whose pid is gone is reclaimed only while the opened inode still
