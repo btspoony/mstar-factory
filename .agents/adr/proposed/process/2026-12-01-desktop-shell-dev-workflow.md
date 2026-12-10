@@ -1,6 +1,6 @@
 # ADR: The desktop shell is an isolated sub-package whose Rust build output lives outside the repository and whose release build runs only in CI
 
-Status: proposed — decided; amended 2026-12-08 for the Native Shell application, whose Rust crates now include the Hub and the factory nodes, so Rust work is no longer confined to shell changes; promotion waits on the first two parallel worktree builds that share one target directory and on the first CI release build
+Status: proposed — decided; amended 2026-12-08 for the Native Shell application and rewritten 2026-12-10 to the delivered shape: merged PR #50 put a Native Shell application in `apps/desktop` (`nsh.json`, `nsh.lock`) whose only Rust crate today is the nshm `ext/updater-native`, so there is no `apps/desktop/Cargo.toml` and the Hub's services and the factory node's domain are not in the application yet (`I-000297`); merged PR #52 added the tag-only `.github/workflows/release.yml`, which signs, notarizes, archives and patches the whole application in CI. Promotion still waits on three things: the shared target directory, because the repository ships no `.envrc` and exports no `CARGO_TARGET_DIR`; two parallel worktree builds sharing one target directory, never measured; and the first actual CI release build — CI run `48496214314` is PR #52's `pull_request` CI run, and a pull request never enters the release workflow, so no live release has been performed
 Date: 2026-12-01
 Depends on: `proposed/architecture/2026-12-08-nsh-shell-and-runtime-ownership.md`, `proposed/architecture/2026-12-08-single-process-factory-runtime.md`
 
@@ -14,12 +14,16 @@ Without a decision the first Rust commit decides it by default, and moving a car
 
 ## Proposal
 
-- **The application lives in one sub-package.** `apps/desktop` holds it: its own `Cargo.toml` as a self-contained cargo workspace, the front-end, and the Rust crates the application links — the shell's window and overlay code, the Hub's services and the factory node's domain. The repository root is not a cargo workspace, so nothing at the root discovers or builds Rust.
+- **The application lives in one sub-package.** `apps/desktop` holds it: the Native Shell TSX application (`App.tsx`, `nsh.json`) and the Rust it links as nshm crates such as `ext/updater-native`, each with its own `Cargo.toml`. The repository root is not a cargo workspace, so nothing at the root discovers or builds Rust.
 - **Build output goes outside the repository and is shared.** `CARGO_TARGET_DIR` is exported by the development environment the repository ships (an `.envrc` for direnv, or the shell setup the README names) to one fixed path outside every checkout — a sibling of the worktree root, `<parent of the worktree root>/<repo>.target/`, on the same level as `<repo>.worktrees/` — so that the main checkout and every worktree under `<repo>.worktrees/` resolve the same directory. It is not written as a relative path inside `apps/desktop/.cargo/config.toml`: a relative path there resolves against the configuration file's directory and lands somewhere different in each linked worktree. Every worktree that builds the application writes to that one directory. Cargo serialises access itself: a second cargo that needs the lock blocks until the first releases it (`acquire_package_cache_lock` "May block if another process holds a lock", rust-lang/cargo `src/util/cache_lock.rs:13-16`), so two worktrees never write the same artifact at once. The shell's own toolchain keeps a separate shared cache for the modules it builds, outside the repository as well.
 - **Release builds run only in CI.** The packaging command — and the updater artifacts and signatures it produces under the release signing key — is a CI job. No developer machine produces an installer; developers receive the pre-built application and update artifacts from CI.
 - **Worktrees that do not touch Rust carry no Rust build.** Adapter, documentation and harness work needs no Rust toolchain: those worktrees contain `apps/desktop` as source files and never run cargo, so they produce no `target/` anywhere. A change to the application — shell, Hub or node — runs cargo, and it runs against the shared directory.
 - **JavaScript dependencies share one store.** The repository's package manager is pnpm, whose store is global and content-addressable — "If you depend on different versions of the dependency, only the files that differ are added to the store" (https://pnpm.io/motivation) — and worktrees link into it; no per-worktree store is configured.
 - **Worktree roots follow the harness convention and leave nothing behind.** Worktrees live under `../<repo>.worktrees/` (A-24). `git worktree remove` deletes the checkout and leaves no build product: the only product an application change produces is the shared `<repo>.target/`, which is not inside the worktree and is not deleted with it.
+
+## Consequences
+
+- Build output sharing still needs the proof of two parallel worktree builds against one target directory; CI packaging exists, but no live release has run on it.
 
 ## Alternatives considered
 
