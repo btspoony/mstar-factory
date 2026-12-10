@@ -38,9 +38,11 @@ escape() {
   printf '%s' "$1" | sed 's/[\\"]/\\\\&/g'
 }
 
+# One rename, so a reader never sees a half-written record.
 record() {
   printf '{"failedCopy":"%s","restored":%s,"staging":"%s"}\n' \
-    "$(escape "$failed")" "$1" "$(escape "$staging")" > "$rollback"
+    "$(escape "$failed")" "$1" "$(escape "$staging")" > "$rollback.tmp" &&
+    /bin/mv "$rollback.tmp" "$rollback"
 }
 
 # Phase one: wait for the install to replace the app. Nothing is restored while the bundle is

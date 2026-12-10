@@ -87,7 +87,10 @@ reports on the port) and the drain waits for the port to close (`HUB_DRAIN_TIMEO
 then copies the current `.app` with `ditto` into `updates/backups/`, writes `updates/pending.json`
 with the target and the version it replaces, and starts `updates/rollback.sh` with `/bin/sh` in a
 process group of its own. One attempt runs at a time: a second `prepareUpdate` while a helper is
-live refuses `UPDATE_IN_PROGRESS` and leaves the marker alone.
+live refuses `UPDATE_IN_PROGRESS` and leaves the marker alone. A preparation that cannot write its
+script, start the helper or commit the marker's helper pid withdraws what it wrote — the backup,
+the marker, any health or cancel file — so a failed attempt never leaves a false pending update
+behind.
 
 `beginInstall` is the install phase's switch: the rollback helper waits ten minutes for the
 install to start, and `beginInstall` writes `updates/install-started.json` as the console calls it
@@ -122,9 +125,9 @@ an unreadable bundle) leaves the last outcome visible as `rolled-back` instead o
 Everything lives under `~/Library/Application Support/com.mstar-factory.desktop/`: `hub-state/`
 (the Hub's `MSTAR_HUB_STATE_DIR`, read for `hub.pid` and `hub.port`) and `updates/`, which holds
 the attempt's marker and health file, `backups/` while an attempt is open, `history/` of earlier
-rollback records, and `rollback.json` for the last restore. After a rollback the failed copy beside
-the app, `updates/rollback.json` and `updates/history/` are the operator's to remove once
-diagnosed.
+rollback records, and `rollback.json` for the last restore. After a rollback the restored attempt keeps its
+own backup, and the failed copy beside the app, `updates/rollback.json` and `updates/history/`
+are the operator's to remove once diagnosed.
 
 `cargo test` in `ext/updater-native` covers the deferral (cells, landings and episodes), the drain
 of a real signalled process, an unresponsive and a malformed Hub, a live-attempt retry, the install

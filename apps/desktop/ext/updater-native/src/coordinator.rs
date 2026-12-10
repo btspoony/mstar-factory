@@ -466,47 +466,54 @@ fn prepare_inner(
         "health": locator.health().to_string_lossy(),
         "helper": Value::Null,
     });
-    write_json(&marker, &pending)?;
-    // The script and the marker exist before the helper starts: the helper reads both.
-    fs::write(locator.helper(), ROLLBACK_SH)
-        .map_err(|e| Refusal::new("HELPER_UNWRITABLE", format!("rollback helper: {e}")))?;
+    // Nothing between the first marker write and the commit point may leave that marker — or the
+    // copy beside it — behind: a preparation that never started a helper must read as if it never
+    // ran, and the previous rollback record must stay the live outcome.
     let failed = failed_copy(&locator.app, &stamp);
-    let helper = Command::new(SH)
-        .arg(locator.helper())
-        .arg(&locator.app)
-        .arg(&backup)
-        .arg(locator.health())
-        .arg(locator.rollback())
-        .arg(&failed)
-        .arg(&previous)
-        .arg(&marker)
-        .arg(target)
-        .arg(limits.install.to_string())
-        .arg(limits.health.to_string())
-        .arg(if limits.relaunch { "yes" } else { "no" })
-        // Its own process group: the app's quit, and the install that follows, must not end it.
-        .process_group(0)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|e| Refusal::new("HELPER_UNSPAWNABLE", format!("rollback helper: {e}")))?;
-    let mut pending = pending;
-    pending["helper"] = json!(helper.id());
-    write_json(&marker, &pending).map_err(|e| {
-        let _ = Command::new(KILL)
-            .arg("-TERM")
-            .arg(helper.id().to_string())
-            .status();
-        e
-    })?;
+    let mut helper: Option<u32> = None;
+    let setup = (|| -> Result<(), Refusal> {
+        write_json(&marker, &pending)?;
+        // The script and the marker exist before the helper starts: the helper reads both.
+        fs::write(locator.helper(), ROLLBACK_SH)
+            .map_err(|e| Refusal::new("HELPER_UNWRITABLE", format!("rollback helper: {e}")))?;
+        let child = Command::new(SH)
+            .arg(locator.helper())
+            .arg(&locator.app)
+            .arg(&backup)
+            .arg(locator.health())
+            .arg(locator.rollback())
+            .arg(&failed)
+            .arg(&previous)
+            .arg(&marker)
+            .arg(target)
+            .arg(limits.install.to_string())
+            .arg(limits.health.to_string())
+            .arg(if limits.relaunch { "yes" } else { "no" })
+            // Its own process group: the app's quit, and the install that follows, must not end it.
+            .process_group(0)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| Refusal::new("HELPER_UNSPAWNABLE", format!("rollback helper: {e}")))?;
+        helper = Some(child.id());
+        let mut committed = pending.clone();
+        committed["helper"] = json!(child.id());
+        write_json(&marker, &committed)
+    })();
+    if let Err(refusal) = setup {
+        if let Some(pid) = helper {
+            terminate(pid, limits.settle);
+        }
+        let _ = settle(locator, &pending);
+        return Err(refusal);
+    }
     // The attempt is committed: only now does the previous outcome leave the live slot, so a
     // preparation that failed at any earlier step still reports the rollback it came from.
     if let Err(refusal) = archive_rollback(locator) {
-        let _ = Command::new(KILL)
-            .arg("-TERM")
-            .arg(helper.id().to_string())
-            .status();
+        if let Some(pid) = helper {
+            terminate(pid, limits.settle);
+        }
         let _ = settle(locator, &pending);
         return Err(refusal);
     }
@@ -741,6 +748,7 @@ fn settle(locator: &Locator, marker: &Value) -> Result<(), Refusal> {
     remove_file(&locator.install_started())?;
     remove_file(&locator.expired())?;
     remove_file(&locator.cancel())?;
+    remove_file(&locator.marker().with_extension("json.tmp"))?;
     remove_file(&locator.marker())
 }
 
@@ -907,6 +915,21 @@ fn get_json(port: u16, path: &str, limits: &Limits) -> Result<Value, String> {
 fn port_closed(port: u16) -> bool {
     let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
     TcpStream::connect_timeout(&addr, Duration::from_millis(200)).is_err()
+}
+
+/// Stops a helper this attempt started and waits, bounded, for it to be gone.
+fn terminate(pid: u32, bound: Duration) {
+    if !alive(pid) {
+        return;
+    }
+    let _ = Command::new(KILL)
+        .arg("-TERM")
+        .arg(pid.to_string())
+        .status();
+    let deadline = Instant::now() + bound;
+    while alive(pid) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(25));
+    }
 }
 
 /// Whether `pid` still runs. A zombie has exited and waits only for its parent to reap it, which

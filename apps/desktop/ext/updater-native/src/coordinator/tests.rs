@@ -827,6 +827,8 @@ fn roll_back(locator: &Locator, app: &Path) {
     assert_eq!(answer["status"], "prepared", "{answer}");
     write_version(app, "0.1.0", 2);
     wait_for("the rollback record", || locator.rollback().exists());
+    // The helper removes the marker once the record is in place: only then is the rollback settled.
+    wait_for("the settled rollback", || !locator.marker().exists());
     assert_eq!(update_status(locator)["status"], "rolled-back");
 }
 
@@ -877,6 +879,45 @@ fn a_failed_preparation_keeps_the_previous_rollback_visible() {
     assert_eq!(history_records(&locator).len(), 1);
     assert_eq!(update_status(&locator)["status"], "pending");
     assert_eq!(cancel(&locator, &limits())["status"], "cancelled");
+}
+
+#[test]
+fn a_failed_helper_setup_withdraws_the_uncommitted_attempt() {
+    let root = temp("failed-setup");
+    let app = app_at(&root, "0.0.9", 1);
+    let locator = root.locator(&app);
+    roll_back(&locator, &app);
+    let restored = read_json(&locator.rollback()).unwrap().unwrap();
+    // The restored attempt keeps its copy for the operator; a failed preparation adds none.
+    let kept: Vec<PathBuf> = backups(&locator);
+    assert_eq!(kept.len(), 1, "the rollback kept its backup");
+    // The helper's script cannot be written where a directory already sits.
+    let obstacle = locator.helper();
+    fs::remove_file(&obstacle).unwrap();
+    fs::create_dir(&obstacle).unwrap();
+
+    let failed = prepare(&locator, &limits(), "0.1.1", None);
+
+    assert_eq!(failed["status"], "unavailable", "{failed}");
+    assert_eq!(failed["code"], "HELPER_UNWRITABLE");
+    assert!(!locator.marker().exists(), "no false pending marker");
+    assert_eq!(backups(&locator), kept, "no copy for an attempt that never started");
+    assert!(locator.rollback().exists(), "the last outcome stays visible");
+    assert!(history_records(&locator).is_empty(), "a failed attempt archives nothing");
+    let status = update_status(&locator);
+    assert_eq!(status["status"], "rolled-back", "{status}");
+    assert_eq!(status["failedCopy"], restored["failedCopy"]);
+
+    // The obstacle gone, the same preparation commits and archives the record.
+    fs::remove_dir(&obstacle).unwrap();
+    let prepared = prepare(&locator, &limits(), "0.1.1", None);
+
+    assert_eq!(prepared["status"], "prepared", "{prepared}");
+    assert!(!locator.rollback().exists());
+    assert_eq!(history_records(&locator).len(), 1);
+    assert_eq!(update_status(&locator)["status"], "pending");
+    assert_eq!(cancel(&locator, &limits())["status"], "cancelled");
+    assert_eq!(backups(&locator), kept, "the cancelled attempt added no copy either");
 }
 
 #[test]
