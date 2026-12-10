@@ -764,23 +764,6 @@ function serveEnv(
 }
 
 /**
- * `hub serve` as the production sequence runs it — state and home resolution, dsh install, guard,
- * listener — with the Node install injected from the child interpreter (`serve-driver.ts`), so the
- * case needs no archive and leaves no `state/runtime`.
- */
-export async function startServe(
-  stateDir: string,
-  options: { readonly dshHome: string; readonly port?: number },
-): Promise<SpawnedHub> {
-  const child = spawn(process.execPath, [SERVE_DRIVER, "serve"], {
-    cwd: HUB_DIR,
-    env: serveEnv(stateDir, options),
-    stdio: ["ignore", "pipe", "pipe"],
-  });
-  return startSpawned(child, stateDir);
-}
-
-/**
  * The same run awaited to its exit: the code, the signal and the redacted output a failed startup
  * prints. `leaksBearer` reads the raw stream, so a redaction regression cannot hide a credential.
  */

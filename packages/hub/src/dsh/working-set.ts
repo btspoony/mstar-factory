@@ -1,6 +1,6 @@
 import type { ArchiveKind } from "@mstar-factory/node";
 import { markerCollisions } from "./framing.ts";
-import { BASELINE_END, STANDING_END, composeFirstInput } from "./layout.ts";
+import { STANDING_END, composeFirstInput } from "./layout.ts";
 
 /** The frozen standing text: the only content of an Identity snapshot (compass D14, the Working Set decision). */
 export const FOREMAN_STANDING = [
