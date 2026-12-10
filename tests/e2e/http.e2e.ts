@@ -1,7 +1,4 @@
-import { mkdirSync } from "node:fs";
-import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import type { ProbeReport } from "../../packages/hub/src/env-probe.js";
 import { authedRequest, request } from "./fixtures/http.js";
 import { cleanupHubs, startHub, type SpawnedHub } from "./fixtures/process.js";
 import { makeRepo, type TempRepo } from "./fixtures/repo.js";
@@ -96,51 +93,6 @@ describe("http", () => {
     expect((missing.body as ErrorBody).error).toMatchObject({
       code: "NOT_FOUND",
       message: "no route matched",
-    });
-  });
-
-  it("reports the four probes with a verdict that follows them", async () => {
-    const { hub } = await spawn();
-    const report = await request(`http://127.0.0.1:${hub.port}`, "GET", "/env");
-    expect(report.status).toBe(200);
-
-    const body = report.body as ProbeReport;
-    expect(body.probes.map((probe) => probe.id)).toEqual(["node", "pnpm", "hc", "dsh"]);
-    // CI pins both; the local toolchain the Hub runs on satisfies the same floors.
-    expect(body.probes.find((probe) => probe.id === "node")?.status).toBe("pass");
-    expect(body.probes.find((probe) => probe.id === "pnpm")?.status).toBe("pass");
-    // `dsh` has no verdict yet, so `ok` follows the judged entries alone.
-    expect(body.ok).toBe(
-      body.probes
-        .filter((probe) => probe.required !== null)
-        .every((probe) => probe.status === "pass"),
-    );
-  });
-
-  it("reports every judged probe as not found when PATH is empty", async () => {
-    const repo = makeRepo();
-    temp = repo;
-    const emptyBin = join(repo.root, "empty-bin");
-    mkdirSync(emptyBin);
-    const started = await startHub(repo.stateDir, { path: emptyBin });
-    hub = started;
-
-    const report = await request(`http://127.0.0.1:${started.port}`, "GET", "/env");
-    expect(report.status).toBe(200);
-
-    const body = report.body as ProbeReport;
-    expect(body.probes).toHaveLength(4);
-    expect(body.ok).toBe(false);
-    for (const id of ["node", "pnpm", "hc"] as const) {
-      expect(body.probes.find((probe) => probe.id === id)).toMatchObject({
-        status: "fail",
-        found: false,
-        reason: { code: "NOT_FOUND" },
-      });
-    }
-    expect(body.probes.find((probe) => probe.id === "dsh")).toMatchObject({
-      status: "reported",
-      found: false,
     });
   });
 });

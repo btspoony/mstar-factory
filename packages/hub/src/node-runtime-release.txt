@@ -1,0 +1,13 @@
+# The one exact Node release the Hub installs and runs. Values were read from nodejs.org's official
+# `SHASUMS256.txt` for v24.23.0 on 2026-12-09 and from each official `node-v24.23.0-<target>` archive
+# for the `bin/node` digest inside it. `bin/hub` and `node-runtime.ts` both read this file, so the
+# launcher and the installer cannot pin different builds; a different build is an edit here.
+version 24.23.0
+darwin-arm64 fceeebf57c1f4f18aa6aa92114e60e3a55fa8a31210fffac52a2886b24a957c6
+darwin-x64 fea7684ed898b204119a840a8283e7062eb61c5a185c1965996d2ebfc36ef666
+linux-arm64 bf65da170e4379961830989f2ae8e56cc537797ff836568da955ea66a267a7fd
+linux-x64 87245483164e626bcc267117435d5642609c53df37a26cc51d9545cc9956b49a
+darwin-arm64.node 894ae01870116658d6b7e55b0af48100b27f2929cd42a9da3b75be23efa7197e
+darwin-x64.node 7281c6e841c1528b6cb17b0af38f7dde3ebf28ea2f561c11237fb843ac6d7331
+linux-arm64.node ebaf02f4cae1bc12b64920702fb2eb6691d96345438f4732505d6c0105c52580
+linux-x64.node 20cde0b1c49e2e26eb1807a4db216f18b015dd4c94e7a04fcab6b1bbaed35ec7

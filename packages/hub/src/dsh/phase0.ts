@@ -1107,7 +1107,7 @@ async function main(): Promise<void> {
 
   // --- Test 2 and the inputs of 3/4/6: materialize the normative inputs, dump each profile twice --
   try {
-    await materializeConsoleProfile(handle);
+    await materializeConsoleProfile(handle, nodeBin);
     // The name must still resolve to the directory the copy went into; a detected replacement is
     // refused with the retention veto this caller hands to the root release.
     verifyRetainedHomePath(handle.identity);

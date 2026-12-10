@@ -1,28 +1,19 @@
-#!/usr/bin/env node
-import { realpathSync } from "node:fs";
+import { readFileSync, realpathSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { isAbsolute, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 // A `.ts` specifier keeps `node cli.ts` runnable: Node's type stripping does not map `./x.js` to
 // `./x.ts`. The package tsconfig allows it (it is already `noEmit`).
 import { dshAssertCommand, dshHomeCommand } from "./dsh/cli.ts";
-import { probeEnvironment, type ProbeReport } from "./env-probe.ts";
+import { runtimeInstallCommand } from "./runtime/install-cli.ts";
 import { serveMain, type ServeOptions } from "./serve.ts";
 import { resolveStateDir } from "./state-dir.ts";
 import { readToken } from "./token.ts";
 
 const DEFAULT_PORT = 4270;
 
-const USAGE = [
-  "usage: hub factory create <name> [--charter <file>] [--state-dir <dir>] [--port <n>]",
-  "       hub cell create <factoryId> --repo <path> --charter <file> [--base-port <n> --port-count <n>] [--state-dir <dir>] [--port <n>]",
-  "       hub status [--port <n>]",
-  "       hub serve",
-  "       hub env probe [--json]",
-  "       hub dsh assert --executable <path> --dsh-home <path> [--node <path>] [--profile <id>] [--json]",
-  "       hub dsh home [--state-dir <dir>] [--json]",
-  "       hub --help",
-].join("\n");
+/** `bin/hub` answers `--help` from this same file, so the launcher and the CLI cannot drift. */
+const USAGE = readFileSync(new URL("./cli-usage.txt", import.meta.url), "utf8").trimEnd();
 
 /** The flags each subcommand accepts; a known flag on the wrong command is a usage error. */
 const COMMAND_FLAGS: Readonly<Record<string, readonly string[]>> = {
@@ -30,7 +21,6 @@ const COMMAND_FLAGS: Readonly<Record<string, readonly string[]>> = {
   "cell create": ["--repo", "--charter", "--base-port", "--port-count", "--state-dir", "--port"],
   status: ["--port"],
   serve: [],
-  "env probe": ["--json"],
 };
 
 export type Output = (text: string) => void;
@@ -40,10 +30,7 @@ interface Parsed {
   readonly flags: ReadonlyMap<string, string>;
 }
 
-/** Flags that carry no value; recorded as `"true"` without consuming the next token. */
-const VALUELESS: Readonly<Record<string, true>> = { "--json": true };
-
-/** Every other `--name value` pair is taken as a flag; a repeat is usage, not a silent override. */
+/** Every `--name value` pair is taken as a flag; a repeat is usage, not a silent override. */
 function parse(argv: readonly string[]): Parsed | undefined {
   const positionals: string[] = [];
   const flags = new Map<string, string>();
@@ -55,10 +42,6 @@ function parse(argv: readonly string[]): Parsed | undefined {
       continue;
     }
     if (flags.has(arg)) return undefined;
-    if (VALUELESS[arg] === true) {
-      flags.set(arg, "true");
-      continue;
-    }
     const value = argv[index + 1];
     if (value === undefined || value.startsWith("--")) return undefined;
     flags.set(arg, value);
@@ -208,30 +191,6 @@ function sliceOf(parsed: Parsed): { basePort: number; portCount: number } | "inv
   return { basePort, portCount };
 }
 
-/** One aligned line per probe: id, version (or `-`), status, then the reason or the minimum. */
-function probeLines(report: ProbeReport): string {
-  const rows = report.probes.map((probe) => ({
-    id: probe.id,
-    version: probe.version ?? "-",
-    status: probe.status,
-    detail:
-      probe.reason === undefined
-        ? probe.required === null
-          ? ""
-          : `>= ${probe.required}`
-        : `${probe.reason.code}: ${probe.reason.message}`,
-  }));
-  const idWidth = Math.max(...rows.map((row) => row.id.length));
-  const versionWidth = Math.max(...rows.map((row) => row.version.length));
-  const statusWidth = Math.max(...rows.map((row) => row.status.length));
-  const lines = rows.map((row) =>
-    [row.id.padEnd(idWidth), row.version.padEnd(versionWidth), row.status.padEnd(statusWidth), row.detail]
-      .join("  ")
-      .trimEnd(),
-  );
-  return `${lines.join("\n")}\n`;
-}
-
 /**
  * `hub` — one JSON object per command: exit 0 on success, 1 when the body carries `error`,
  * 2 for a usage error (nothing is sent).
@@ -239,7 +198,6 @@ function probeLines(report: ProbeReport): string {
 export async function cli(
   argv: readonly string[],
   out: Output = (text) => void process.stdout.write(text),
-  probe: () => ProbeReport = probeEnvironment,
   serve: (options: ServeOptions) => Promise<number> = serveMain,
 ): Promise<number> {
   if (argv.length === 1 && argv[0] === "--help") {
@@ -251,6 +209,7 @@ export async function cli(
   // so neither the shared parser nor `COMMAND_FLAGS` sees them.
   if (argv[0] === "dsh" && argv[1] === "assert") return dshAssertCommand(argv.slice(2), out);
   if (argv[0] === "dsh" && argv[1] === "home") return dshHomeCommand(argv.slice(2), out);
+  if (argv[0] === "runtime" && argv[1] === "install") return runtimeInstallCommand(argv.slice(2), out);
 
   const parsed = parse(argv);
   if (parsed === undefined) return usage(out);
@@ -267,17 +226,6 @@ export async function cli(
   if (name === "serve" && target === undefined) return serve({ assertRuntime: true });
 
   if (name === "status" && target === undefined) return request(out, port, "GET", "/status");
-
-  if (name === "env probe" && target === undefined) {
-    const report = probe();
-    const code = report.ok ? 0 : 1;
-    if (parsed.flags.get("--json") === "true") {
-      out(`${JSON.stringify(report)}\n`);
-      return code;
-    }
-    out(probeLines(report));
-    return code;
-  }
 
   if (name === "factory create" && target !== undefined) {
     // Syntax before any file I/O: a relative --state-dir is usage 2, not a charter read.

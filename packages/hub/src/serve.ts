@@ -46,6 +46,7 @@ import { createChildLease } from "./foreman-child-lease.ts";
 import { createForemanEpisodeService, type ForemanEpisodeService } from "./foreman-episode.ts";
 import { EPISODE_BOUNDS, createResidentEpisode, type ResidentEpisode } from "./foreman-resident.ts";
 import { startServer, type AlarmAccess, type ServerHandle } from "./server.ts";
+import { installNodeRuntime, type NodeRuntimeResult } from "./node-runtime.ts";
 import { createSigninService, platformOpenUrl, type SigninRuntime, type SigninService } from "./signin.ts";
 import { ensureStateDir, resolveStateDir } from "./state-dir.ts";
 import { createStore } from "./store.ts";
@@ -563,6 +564,7 @@ function productionEpisodes(
           {
             home,
             executable: runtime.executable,
+            node: runtime.node,
             patch: launchInput.patch,
             context: context.value,
             model: launchInput.model,
@@ -595,7 +597,7 @@ function productionEpisodes(
   };
   const service = createForemanEpisodeService({
     db,
-    runner: createRunner({ home, executable: runtime.executable }),
+    runner: createRunner({ home, executable: runtime.executable, node: runtime.node }),
     headlessArgs,
     lease,
     resident,
@@ -806,6 +808,8 @@ export interface ServeOptions {
   readonly resolveHome?: typeof resolveManagedHome;
   readonly openHome?: typeof openManagedHome;
   readonly install?: typeof ensureInstalled;
+  /** Defaults to the same exact-build installer `hub runtime install` runs. */
+  readonly installNode?: typeof installNodeRuntime;
   readonly assert?: typeof assertDsh;
   readonly start?: typeof startListener;
 }
@@ -856,6 +860,7 @@ function launchFailure(message: string): GuardViolation {
 async function assertOnFreshHome(
   assert: typeof assertDsh,
   executable: string,
+  node: string,
   signal: AbortSignal,
 ): Promise<GuardReport> {
   let dshHome: string;
@@ -870,7 +875,7 @@ async function assertOnFreshHome(
     });
   }
 
-  const report = await assertOrFailure(assert, { executable, node: process.execPath, dshHome }, signal);
+  const report = await assertOrFailure(assert, { executable, node, dshHome }, signal);
   // Only a guard that retained nothing may dispose of the home this start created. Retained
   // ownership or identity evidence is the operator's; the home joins the recovery paths and the
   // verdict is unchanged.
@@ -932,10 +937,15 @@ export async function serveMain(options: ServeOptions): Promise<number> {
   // 1–2: the one shared state directory; nothing else is created when it is invalid.
   const state = resolveStateDir(env.MSTAR_HUB_STATE_DIR);
   if (!state.ok) return fail(`hub: ${state.code}: ${state.message}`);
-  try {
-    ensureStateDir(state.dir);
-  } catch (cause) {
-    return fail(`hub: HUB_STATE_DIR_UNWRITABLE: ${reason(cause)}`);
+  // Production lets the owned installer create and tighten the state directory under its lease: it
+  // refuses a linked or foreign path without following it, where `ensureStateDir` would chmod the
+  // referent. `pnpm dev` skips the installer, so it still provisions the directory it needs itself.
+  if (!options.assertRuntime) {
+    try {
+      ensureStateDir(state.dir);
+    } catch (cause) {
+      return fail(`hub: HUB_STATE_DIR_UNWRITABLE: ${reason(cause)}`);
+    }
   }
 
   let port: number;
@@ -953,6 +963,24 @@ export async function serveMain(options: ServeOptions): Promise<number> {
     const resolved = (options.resolveHome ?? resolveManagedHome)(env.MSTAR_DSH_HOME, state.dir);
     if (!resolved.ok) return fail(`hub: ${resolved.message}`);
 
+    // 4a: the owned Node interpreter is installed or verified before any dsh work; every later
+    // launch, guard and install step runs under this exact absolute path.
+    let nodeRuntime: NodeRuntimeResult;
+    try {
+      nodeRuntime = await (options.installNode ?? installNodeRuntime)({ stateDir: state.dir, signal: startup.signal });
+    } catch (cause) {
+      return fail(`hub: NODE_RUNTIME_FAILED: ${reason(cause)}`);
+    }
+    if (cancelled() || (!nodeRuntime.ok && nodeRuntime.code === "NODE_RUNTIME_CANCELLED")) {
+      return nodeRuntime.ok ? cancel(nodeRuntime.cleanup) : cancel(nodeRuntime.cleanup, nodeRuntime.recovery);
+    }
+    if (!nodeRuntime.ok) {
+      return refuse(`hub: ${nodeRuntime.message}`, nodeRuntime.cleanup, nodeRuntime.recovery);
+    }
+    reportResidue("cleanup", nodeRuntime.cleanup);
+    reportResidue("recovery", nodeRuntime.recovery);
+    const node = nodeRuntime.runtime.executable;
+
     let home: ManagedHome;
     try {
       home = (options.openHome ?? openManagedHome)(resolved);
@@ -962,11 +990,12 @@ export async function serveMain(options: ServeOptions): Promise<number> {
     // Marker residue from opening the home exists whichever way the rest of preflight goes.
     reportResidue("cleanup", home.cleanup);
 
-    // 4: a published runtime may already exist; the install is idempotent. Nothing after this step
-    // needs the descriptor, so it is released before the result is reported or the listener starts.
+    // 4b: a published runtime may already exist; the install is idempotent and runs under the
+    // owned interpreter. Nothing after this step needs the descriptor, so it is released before the
+    // result is reported or the listener starts.
     let installed: InstallResult;
     try {
-      installed = await (options.install ?? ensureInstalled)(home, { signal: startup.signal });
+      installed = await (options.install ?? ensureInstalled)(home, { node, signal: startup.signal });
     } finally {
       closeHome(home);
     }
@@ -981,11 +1010,11 @@ export async function serveMain(options: ServeOptions): Promise<number> {
     // A usable runtime keeps its result; what its owners could not remove is still reported.
     reportResidue("cleanup", installed.cleanup);
     // A snapshot, not the released descriptor: the listener builds sign-in from this identity.
-    runtime = { executable: installed.runtime.executable, dshHome: home.identity };
+    runtime = { executable: installed.runtime.executable, node: installed.runtime.node, dshHome: home.identity };
 
     // 5: a fresh isolated home per start, never the managed one. Cleanup finishes before any exit,
     // because production's `process.exit` would not come back through a `finally`.
-    const report = await assertOnFreshHome(options.assert ?? assertDsh, installed.runtime.executable, startup.signal);
+    const report = await assertOnFreshHome(options.assert ?? assertDsh, installed.runtime.executable, node, startup.signal);
     if (cancelled() || report.violations.some((violation) => violation.kind === "launch" && violation.code === "CANCELLED")) {
       // The cancellation is primary; whatever the guard retained or could not remove is rendered
       // beside it, including a validation home this start could not delete.

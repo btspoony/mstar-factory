@@ -59,8 +59,8 @@ export type ProfileId = (typeof PROFILE_IDS)[number];
 export interface DshTarget {
   /** Absolute path to `<prefix>/node_modules/@deepseek-ai/dsh/lib/bin.js`. */
   readonly executable: string;
-  /** Absolute path to the Node interpreter; defaults to `process.execPath`. */
-  readonly node?: string;
+  /** Absolute path to the owned Node interpreter; never the ambient process. */
+  readonly node: string;
   /** Absolute path to an isolated, already created `DSH_HOME`. Never `~/.dsh`. */
   readonly dshHome: string;
 }

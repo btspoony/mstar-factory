@@ -32,6 +32,9 @@ import { DSH_PIN } from "./pin.ts";
 import { collectTree } from "./process.ts";
 import { containedDestinations } from "./snapshot.ts";
 
+/** The interpreter the fixture launches run under; production passes the owned runtime's path. */
+const OWNED_NODE = process.execPath;
+
 let base: string;
 let home: ManagedHome | undefined;
 
@@ -79,13 +82,13 @@ describe("npmCliPath", () => {
     );
   });
 
-  it("defaults to the running Node distribution", () => {
+  it("derives from the supplied interpreter distribution", () => {
     const node = realpathSync(process.execPath);
     const expected =
       process.platform === "win32"
         ? win32.join(win32.dirname(node), "node_modules", "npm", "bin", "npm-cli.js")
         : join(dirname(dirname(node)), "lib", "node_modules", "npm", "bin", "npm-cli.js");
-    expect(npmCliPath()).toBe(expected);
+    expect(npmCliPath(process.execPath)).toBe(expected);
   });
 
   // The real-filesystem fixture assumes the POSIX npm layout; Windows creation also needs privileges.
@@ -291,19 +294,24 @@ describe("npmInstallArgs", () => {
 });
 
 describe("npmInstallEnv", () => {
-  it("keeps exactly the allowlist and drops NODE_OPTIONS, npm_config_registry and provider keys", () => {
-    const env = npmInstallEnv("/home/.staging-7", "/home/.npm-cache", {
-      PATH: "/usr/bin:/bin",
-      TMPDIR: "/var/tmp",
-      HOME: "/home/real",
-      NODE_OPTIONS: "--require ./evil.js",
-      npm_config_registry: "https://registry.invalid",
-      npm_config_update_notifier: "true",
-      DEEPSEEK_API_KEY: "sk-000000000000000000000000",
-      OPENAI_API_KEY: "sk-111111111111111111111111",
-    });
+  it("keeps exactly the allowlist, drops secrets and never inherits the user PATH", () => {
+    const env = npmInstallEnv(
+      "/home/.staging-7",
+      "/home/.npm-cache",
+      {
+        PATH: "/opt/decoy/bin:/usr/bin:/bin",
+        TMPDIR: "/var/tmp",
+        HOME: "/home/real",
+        NODE_OPTIONS: "--require ./evil.js",
+        npm_config_registry: "https://registry.invalid",
+        npm_config_update_notifier: "true",
+        DEEPSEEK_API_KEY: "sk-000000000000000000000000",
+        OPENAI_API_KEY: "sk-111111111111111111111111",
+      },
+      "/owned/node/bin/node",
+    );
     expect(env).toEqual({
-      PATH: "/usr/bin:/bin",
+      PATH: "/owned/node/bin:/usr/bin:/bin",
       HOME: "/home/.staging-7",
       TMPDIR: "/var/tmp",
       npm_config_cache: "/home/.npm-cache",
@@ -311,9 +319,9 @@ describe("npmInstallEnv", () => {
     });
   });
 
-  it("omits TMPDIR when the parent environment has none", () => {
-    expect(npmInstallEnv("/staging", "/cache", { PATH: "/usr/bin:/bin" })).toEqual({
-      PATH: "/usr/bin:/bin",
+  it("restricts PATH to the owned interpreter even when the parent has none", () => {
+    expect(npmInstallEnv("/staging", "/cache", {}, "/owned/node/bin/node")).toEqual({
+      PATH: "/owned/node/bin:/usr/bin:/bin",
       HOME: "/staging",
       npm_config_cache: "/cache",
       npm_config_update_notifier: "false",
@@ -333,7 +341,8 @@ describe("npmInstallEnv", () => {
       DEEPSEEK_API_KEY: "secret",
       HUB_BEARER_TOKEN: "secret",
     };
-    expect(npmInstallEnv("/staging", "/cache", env, "win32")).toEqual({
+    expect(npmInstallEnv("/staging", "/cache", env, "C:\\node\\node.exe", "win32")).toEqual({
+      PATH: "C:\\node;C:\\Windows\\System32",
       HOME: "/staging",
       npm_config_cache: "/cache",
       npm_config_update_notifier: "false",
@@ -344,13 +353,15 @@ describe("npmInstallEnv", () => {
       ComSpec: env.ComSpec,
       PATHEXT: env.PATHEXT,
     });
-    expect(npmInstallEnv("/staging", "/cache", { SystemRoot: env.SystemRoot }, "win32")).toEqual({
+    expect(npmInstallEnv("/staging", "/cache", { SystemRoot: env.SystemRoot }, "C:\\node\\node.exe", "win32")).toEqual({
+      PATH: "C:\\node;C:\\Windows\\System32",
       HOME: "/staging",
       npm_config_cache: "/cache",
       npm_config_update_notifier: "false",
       SystemRoot: env.SystemRoot,
     });
-    expect(npmInstallEnv("/staging", "/cache", env, "linux")).toEqual({
+    expect(npmInstallEnv("/staging", "/cache", env, "/owned/node/bin/node", "linux")).toEqual({
+      PATH: "/owned/node/bin:/usr/bin:/bin",
       HOME: "/staging",
       npm_config_cache: "/cache",
       npm_config_update_notifier: "false",
@@ -367,15 +378,20 @@ describe("stageRuntime", () => {
       return runResult();
     };
 
-    const result = await stageRuntime(managedHome(), { run });
+    const result = await stageRuntime(managedHome(), { node: OWNED_NODE, run });
 
     expect(result.ok).toBe(true);
     if (!result.ok) return;
     expect(result.staging).toBe(join(managedHome().identity.path, `${STAGING_PREFIX}${process.pid}`));
     expect(captured?.deadlineMs).toBe(600_000);
+    // The npm CLI is the one inside the supplied interpreter's distribution, never a PATH lookup.
+    expect(captured?.argv[0]).toBe(npmCliPath(OWNED_NODE));
     expect(captured?.argv).toContain(`@deepseek-ai/dsh@${DSH_PIN.version}`);
     expect(captured?.env).toEqual({
-      PATH: process.env.PATH,
+      PATH:
+        process.platform === "win32"
+          ? `${win32.dirname(OWNED_NODE)};${win32.join(process.env["SystemRoot"] ?? "C:\\Windows", "System32")}`
+          : `${dirname(OWNED_NODE)}:/usr/bin:/bin`,
       HOME: result.staging,
       ...(process.env.TMPDIR === undefined ? {} : { TMPDIR: process.env.TMPDIR }),
       ...(process.platform === "win32"
@@ -393,8 +409,22 @@ describe("stageRuntime", () => {
     expect(readFileSync(join(result.staging, "THIRD_PARTY_NOTICES.md"), "utf8")).toBe("notices\n");
   });
 
+  it("derives the npm CLI from the supplied interpreter, with no ambient fallback", async () => {
+    // A supplied distribution with no npm: the ambient process's npm CLI must not be selected.
+    mkdirSync(join(base, "fake-node", "bin"), { recursive: true });
+    const node = join(base, "fake-node", "bin", "node");
+    writeFileSync(node, "");
+    const result = await stageRuntime(managedHome(), { node });
+
+    expect(result.ok).toBe(false);
+    if (result.ok) return;
+    expect(result.code).toBe("DSH_INSTALL_NPM_MISSING");
+    expect(result.message).toContain(join(base, "fake-node", "lib", "node_modules", "npm", "bin", "npm-cli.js"));
+    expect(stagingResidue()).toEqual([]);
+  });
+
   it("classifies a cancelled npm child as DSH_INSTALL_CANCELLED and cleans the staging root", async () => {
-    const result = await stageRuntime(managedHome(), { run: async () => runResult({ aborted: true }) });
+    const result = await stageRuntime(managedHome(), { node: OWNED_NODE, run: async () => runResult({ aborted: true }) });
 
     expect(result.ok).toBe(false);
     if (result.ok) return;
@@ -405,7 +435,7 @@ describe("stageRuntime", () => {
 
   it("refuses an already-cancelled install before creating staging or starting npm", async () => {
     let ran = false;
-    const result = await stageRuntime(managedHome(), {
+    const result = await stageRuntime(managedHome(), { node: OWNED_NODE,
       signal: AbortSignal.abort(),
       run: async () => {
         ran = true;
@@ -421,7 +451,7 @@ describe("stageRuntime", () => {
   });
 
   it("quarantines the staging root when a cancelled npm tree is not confirmed gone", async () => {
-    const result = await stageRuntime(managedHome(), {
+    const result = await stageRuntime(managedHome(), { node: OWNED_NODE,
       run: async () => runResult({ aborted: true, descendants: "alive", descendantsAfterReclaim: "unverified" }),
     });
     const staging = join(managedHome().identity.path, `${STAGING_PREFIX}${process.pid}`);
@@ -437,7 +467,7 @@ describe("stageRuntime", () => {
   });
 
   it("quarantines a failed npm candidate whose tree is not confirmed gone", async () => {
-    const result = await stageRuntime(managedHome(), {
+    const result = await stageRuntime(managedHome(), { node: OWNED_NODE,
       run: async () => runResult({ descendants: "alive", descendantsAfterReclaim: "unverified" }),
     });
     const staging = join(managedHome().identity.path, `${STAGING_PREFIX}${process.pid}`);
@@ -464,7 +494,7 @@ describe("stageRuntime", () => {
     });
     const staging = join(managedHome().identity.path, `${STAGING_PREFIX}${process.pid}`);
 
-    const result = await stageRuntime(managedHome(), { run, probe });
+    const result = await stageRuntime(managedHome(), { node: OWNED_NODE, run, probe });
 
     expect(result.ok).toBe(false);
     if (result.ok) return;
@@ -491,7 +521,7 @@ describe("stageRuntime", () => {
     };
     const staging = join(managedHome().identity.path, `${STAGING_PREFIX}${process.pid}`);
 
-    const result = await stageRuntime(managedHome(), { run, probe, signal: controller.signal });
+    const result = await stageRuntime(managedHome(), { node: OWNED_NODE, run, probe, signal: controller.signal });
 
     expect(result.ok).toBe(false);
     if (result.ok) return;
@@ -512,7 +542,7 @@ describe("stageRuntime", () => {
     };
     const staging = join(managedHome().identity.path, `${STAGING_PREFIX}${process.pid}`);
 
-    const result = await stageRuntime(managedHome(), { run, probe, signal: controller.signal });
+    const result = await stageRuntime(managedHome(), { node: OWNED_NODE, run, probe, signal: controller.signal });
 
     expect(result.ok).toBe(false);
     if (result.ok) return;
@@ -532,7 +562,7 @@ describe("stageRuntime", () => {
     // No real probe child runs: this case asserts only the npm deadline propagation.
     const probe: typeof probeVersion = async () => ({ ok: true, version: DSH_PIN.version });
 
-    const result = await stageRuntime(managedHome(), { run, probe, installDeadlineMs: 50 });
+    const result = await stageRuntime(managedHome(), { node: OWNED_NODE, run, probe, installDeadlineMs: 50 });
 
     expect(result.ok).toBe(true);
     expect(deadline).toBe(50);
@@ -550,7 +580,7 @@ describe("stageRuntime", () => {
       return runResult();
     };
 
-    const result = await stageRuntime(managedHome(), { run, installDeadlineMs: 75 });
+    const result = await stageRuntime(managedHome(), { node: OWNED_NODE, run, installDeadlineMs: 75 });
 
     expect(result.ok).toBe(false);
     if (result.ok) return;
@@ -563,7 +593,7 @@ describe("stageRuntime", () => {
       throw new Error("spawn npm ENOENT");
     };
 
-    const result = await stageRuntime(managedHome(), { run });
+    const result = await stageRuntime(managedHome(), { node: OWNED_NODE, run });
 
     expect(result.ok).toBe(false);
     if (result.ok) return;
@@ -577,7 +607,7 @@ describe("stageRuntime", () => {
     const run: InstallRun = async () =>
       runResult({ code: 1, stderr: `${"x".repeat(9_000)} IDENTIFYING-ERROR ${secret}\n` });
 
-    const result = await stageRuntime(managedHome(), { run });
+    const result = await stageRuntime(managedHome(), { node: OWNED_NODE, run });
 
     expect(result.ok).toBe(false);
     if (result.ok) return;
@@ -592,7 +622,7 @@ describe("stageRuntime", () => {
   it("maps a signal death before the deadline to DSH_INSTALL_FAILED, not a timeout", async () => {
     const run: InstallRun = async () => runResult({ signal: "SIGTERM" });
 
-    const result = await stageRuntime(managedHome(), { run });
+    const result = await stageRuntime(managedHome(), { node: OWNED_NODE, run });
 
     expect(result.ok).toBe(false);
     if (result.ok) return;
@@ -604,7 +634,7 @@ describe("stageRuntime", () => {
   it("maps only the expired deadline flag to DSH_INSTALL_TIMEOUT", async () => {
     const run: InstallRun = async () => runResult({ signal: "SIGKILL", timedOut: true });
 
-    const result = await stageRuntime(managedHome(), { run });
+    const result = await stageRuntime(managedHome(), { node: OWNED_NODE, run });
 
     expect(result.ok).toBe(false);
     if (result.ok) return;
@@ -615,7 +645,7 @@ describe("stageRuntime", () => {
   it("keeps DSH_INSTALL_TIMEOUT when the reclaim confirmed a leader-exit survivor gone", async () => {
     const run: InstallRun = async () => runResult({ signal: "SIGKILL", timedOut: true, descendants: "alive", descendantsAfterReclaim: "gone" });
 
-    const result = await stageRuntime(managedHome(), { run });
+    const result = await stageRuntime(managedHome(), { node: OWNED_NODE, run });
 
     expect(result.ok).toBe(false);
     if (result.ok) return;
@@ -626,7 +656,7 @@ describe("stageRuntime", () => {
   it("lets an unconfirmed post-reclaim tree override the timeout", async () => {
     const run: InstallRun = async () => runResult({ timedOut: true, descendants: "gone", descendantsAfterReclaim: "unverified" });
 
-    const result = await stageRuntime(managedHome(), { run });
+    const result = await stageRuntime(managedHome(), { node: OWNED_NODE, run });
 
     expect(result.ok).toBe(false);
     if (result.ok) return;
@@ -639,7 +669,7 @@ describe("stageRuntime", () => {
   it("refuses a clean run whose leader-exit survivor was reclaimed", async () => {
     const run: InstallRun = async () => runResult({ descendants: "alive", descendantsAfterReclaim: "gone" });
 
-    const result = await stageRuntime(managedHome(), { run });
+    const result = await stageRuntime(managedHome(), { node: OWNED_NODE, run });
 
     expect(result.ok).toBe(false);
     if (result.ok) return;
@@ -651,7 +681,7 @@ describe("stageRuntime", () => {
   it.each(["alive", "unverified"] as const)("refuses and quarantines an npm tree that is %s", async (descendants) => {
     const run: InstallRun = async () => runResult({ descendants });
 
-    const result = await stageRuntime(managedHome(), { run });
+    const result = await stageRuntime(managedHome(), { node: OWNED_NODE, run });
 
     expect(result.ok).toBe(false);
     if (result.ok) return;
@@ -672,7 +702,7 @@ describe("stageRuntime", () => {
       return runResult();
     };
 
-    const result = await stageRuntime(managedHome(), { run });
+    const result = await stageRuntime(managedHome(), { node: OWNED_NODE, run });
 
     expect(result.ok).toBe(false);
     if (result.ok) return;
@@ -691,7 +721,7 @@ describe("stageRuntime", () => {
       return runResult();
     };
 
-    const result = await stageRuntime(managedHome(), { run });
+    const result = await stageRuntime(managedHome(), { node: OWNED_NODE, run });
 
     expect(result.ok).toBe(false);
     if (result.ok) return;
@@ -705,7 +735,7 @@ describe("stageRuntime", () => {
       return runResult();
     };
 
-    const result = await stageRuntime(managedHome(), { run });
+    const result = await stageRuntime(managedHome(), { node: OWNED_NODE, run });
 
     expect(result.ok).toBe(false);
     if (result.ok) return;
@@ -721,7 +751,7 @@ describe("stageRuntime", () => {
       return runResult();
     };
 
-    const result = await stageRuntime(managedHome(), { run });
+    const result = await stageRuntime(managedHome(), { node: OWNED_NODE, run });
 
     expect(result.ok).toBe(false);
     if (result.ok) return;
@@ -737,7 +767,7 @@ describe("stageRuntime", () => {
       throw new Error("must not run");
     };
 
-    const result = await stageRuntime(managedHome(), { run });
+    const result = await stageRuntime(managedHome(), { node: OWNED_NODE, run });
 
     expect(result.ok).toBe(false);
     if (result.ok) return;
@@ -756,7 +786,7 @@ describe("stageRuntime", () => {
     };
     const staging = join(managedHome().identity.path, `${STAGING_PREFIX}${process.pid}`);
 
-    const result = await stageRuntime(managedHome(), {
+    const result = await stageRuntime(managedHome(), { node: OWNED_NODE,
       run,
       remove: () => {
         throw new Error("EBUSY: still mounted");
@@ -776,7 +806,7 @@ describe("stageRuntime", () => {
       return runResult({ forced: true });
     };
 
-    const result = await stageRuntime(managedHome(), { run });
+    const result = await stageRuntime(managedHome(), { node: OWNED_NODE, run });
 
     expect(result.ok).toBe(false);
     if (result.ok) return;
@@ -791,7 +821,7 @@ describe("stageRuntime", () => {
       return runResult({ stdoutOversized: true });
     };
 
-    const result = await stageRuntime(managedHome(), { run });
+    const result = await stageRuntime(managedHome(), { node: OWNED_NODE, run });
 
     expect(result.ok).toBe(false);
     if (result.ok) return;
@@ -812,7 +842,7 @@ describe("stageRuntime", () => {
       throw new Error("npm failed");
     };
 
-    const result = await stageRuntime(managedHome(), { run });
+    const result = await stageRuntime(managedHome(), { node: OWNED_NODE, run });
 
     expect(result.ok).toBe(false);
     if (result.ok) return;
@@ -842,7 +872,7 @@ describe("stageRuntime", () => {
       return runResult();
     };
 
-    const result = await stageRuntime(managedHome(), { run });
+    const result = await stageRuntime(managedHome(), { node: OWNED_NODE, run });
 
     expect(result.ok).toBe(false);
     if (result.ok) return;
@@ -866,7 +896,7 @@ describe("stageRuntime", () => {
       return runResult();
     };
 
-    const result = await stageRuntime(managedHome(), { run });
+    const result = await stageRuntime(managedHome(), { node: OWNED_NODE, run });
 
     expect(result.ok).toBe(false);
     if (result.ok) return;
@@ -887,7 +917,7 @@ describe("stageRuntime", () => {
       return runResult();
     };
 
-    const result = await stageRuntime(managedHome(), { run });
+    const result = await stageRuntime(managedHome(), { node: OWNED_NODE, run });
 
     expect(result.ok).toBe(false);
     if (result.ok) return;
@@ -905,7 +935,7 @@ describe("stageRuntime", () => {
       return runResult();
     };
 
-    const result = await stageRuntime(managedHome(), { run });
+    const result = await stageRuntime(managedHome(), { node: OWNED_NODE, run });
 
     expect(result.ok).toBe(false);
     if (result.ok) return;
@@ -924,7 +954,7 @@ describe("stageRuntime", () => {
       return runResult();
     };
 
-    const result = await stageRuntime(managedHome(), { run });
+    const result = await stageRuntime(managedHome(), { node: OWNED_NODE, run });
 
     expect(result.ok).toBe(false);
     if (result.ok) return;
@@ -951,7 +981,7 @@ describe("stageRuntime", () => {
       return runResult();
     };
 
-    const result = await stageRuntime(managedHome(), { run });
+    const result = await stageRuntime(managedHome(), { node: OWNED_NODE, run });
 
     expect(result.ok).toBe(false);
     if (result.ok) return;
@@ -974,7 +1004,7 @@ describe("stageRuntime", () => {
       return runResult();
     };
 
-    const result = await stageRuntime(managedHome(), { run });
+    const result = await stageRuntime(managedHome(), { node: OWNED_NODE, run });
 
     expect(result.ok).toBe(false);
     if (result.ok) return;
@@ -996,7 +1026,7 @@ describe("stageRuntime", () => {
 
     const packed = join(base, "packed");
     mkdirSync(packed);
-    execFileSync(process.execPath, [npmCliPath(), "pack", "--pack-destination", packed], {
+    execFileSync(process.execPath, [npmCliPath(process.execPath), "pack", "--pack-destination", packed], {
       cwd: source,
       env: { ...process.env, npm_config_cache: join(base, "pack-cache") },
       stdio: "pipe",
@@ -1037,7 +1067,7 @@ describe("stageRuntime", () => {
       if (address === null || typeof address === "string") throw new Error("the local registry did not bind a port");
       origin = `http://127.0.0.1:${address.port}`;
 
-      const result = await stageRuntime(managedHome(), { registry: origin });
+      const result = await stageRuntime(managedHome(), { node: OWNED_NODE, registry: origin });
 
       expect(result.ok).toBe(true);
       if (!result.ok) return;
@@ -1061,7 +1091,7 @@ describe("probeVersion", () => {
         `process.stdout.write(${JSON.stringify(DSH_PIN.version)});\n`,
     );
 
-    const result = await probeVersion(managedHome(), probeHome, script);
+    const result = await probeVersion(managedHome(), probeHome, script, OWNED_NODE);
 
     expect(result).toEqual({ ok: true, version: DSH_PIN.version });
     const seen = JSON.parse(readFileSync(join(probeHome, "probe-env.json"), "utf8")) as NodeJS.ProcessEnv;
@@ -1077,7 +1107,7 @@ describe("probeVersion", () => {
     const script = join(probeHome, "bin.js");
     writeFileSync(script, `process.stdout.write("dsh ${DSH_PIN.version}");\n`);
 
-    const result = await probeVersion(managedHome(), probeHome, script);
+    const result = await probeVersion(managedHome(), probeHome, script, OWNED_NODE);
 
     expect(result.ok).toBe(false);
     if (result.ok) return;
@@ -1091,7 +1121,7 @@ describe("probeVersion", () => {
     const script = join(probeHome, "bin.js");
     writeFileSync(script, `process.stdout.write(${JSON.stringify(`${secret}${"x".repeat(2_000)}`)});\n`);
 
-    const result = await probeVersion(managedHome(), probeHome, script);
+    const result = await probeVersion(managedHome(), probeHome, script, OWNED_NODE);
 
     expect(result.ok).toBe(false);
     if (result.ok) return;
@@ -1107,7 +1137,7 @@ describe("probeVersion", () => {
     const script = join(probeHome, "bin.js");
     writeFileSync(script, "setInterval(() => {}, 1000);\n");
     const controller = new AbortController();
-    const pending = probeVersion(managedHome(), probeHome, script, collectTree, 60_000, controller.signal);
+    const pending = probeVersion(managedHome(), probeHome, script, OWNED_NODE, collectTree, 60_000, controller.signal);
     controller.abort();
 
     const result = await pending;
@@ -1124,7 +1154,7 @@ describe("probeVersion", () => {
     const script = join(probeHome, "bin.js");
     writeFileSync(script, `require("node:fs").writeFileSync(${JSON.stringify(marker)}, "1");`);
 
-    const result = await probeVersion(managedHome(), probeHome, script, collectTree, 1_000, AbortSignal.abort());
+    const result = await probeVersion(managedHome(), probeHome, script, OWNED_NODE, collectTree, 1_000, AbortSignal.abort());
 
     expect(result.ok).toBe(false);
     if (result.ok) return;
@@ -1142,6 +1172,7 @@ describe("probeVersion", () => {
       managedHome(),
       probeHome,
       script,
+      OWNED_NODE,
       async (child, limits) => ({
         ...(await collectTree(child, limits)),
         aborted: true,
@@ -1165,7 +1196,7 @@ describe("probeVersion", () => {
     const script = join(probeHome, "bin.js");
     writeFileSync(script, `process.stdout.write(${JSON.stringify(DSH_PIN.version)});\n`);
 
-    const result = await probeVersion(managedHome(), probeHome, script, async (child, limits) => ({
+    const result = await probeVersion(managedHome(), probeHome, script, OWNED_NODE, async (child, limits) => ({
       ...(await collectTree(child, limits)),
       descendants: "alive" as const,
     }));
@@ -1192,7 +1223,7 @@ process.stdout.write(${JSON.stringify(DSH_PIN.version)});
 `,
     );
 
-    const result = await probeVersion(managedHome(), probeHome, script);
+    const result = await probeVersion(managedHome(), probeHome, script, OWNED_NODE);
     const sleeperPid = Number(readFileSync(pidFile, "utf8"));
 
     expect(result.ok).toBe(false);
@@ -1219,7 +1250,7 @@ setInterval(() => {}, 1000);
 `,
     );
 
-    const result = await probeVersion(managedHome(), probeHome, script, collectTree, 1_000);
+    const result = await probeVersion(managedHome(), probeHome, script, OWNED_NODE, collectTree, 1_000);
     const memberPid = await readPid(pidFile);
 
     expect(result.ok).toBe(false);
@@ -1238,6 +1269,7 @@ setInterval(() => {}, 1000);
       managedHome(),
       probeHome,
       script,
+      OWNED_NODE,
       async (child, limits) => {
         const collected = await collectTree(child, limits);
         return { ...collected, descendants: "gone" as const, descendantsBeforeReclaim: "alive" as const };
@@ -1256,7 +1288,7 @@ setInterval(() => {}, 1000);
     const script = join(probeHome, "bin.js");
     writeFileSync(script, `process.stdout.write(${JSON.stringify(DSH_PIN.version)});\n`);
 
-    const result = await probeVersion(managedHome(), probeHome, script, async (child, limits) => ({
+    const result = await probeVersion(managedHome(), probeHome, script, OWNED_NODE, async (child, limits) => ({
       ...(await collectTree(child, limits)),
       forced: flag === "forced",
       stdoutOversized: flag === "stdoutOversized",
@@ -1272,20 +1304,13 @@ setInterval(() => {}, 1000);
     mkdirSync(probeHome);
     const script = join(probeHome, "bin.js");
     writeFileSync(script, `process.stdout.write(${JSON.stringify(DSH_PIN.version)});\n`);
-    const execPath = process.execPath;
-    process.execPath = join(base, "missing-node");
+    const result = await probeVersion(managedHome(), probeHome, script, join(base, "missing-node"));
 
-    try {
-      const result = await probeVersion(managedHome(), probeHome, script);
-
-      expect(result.ok).toBe(false);
-      if (result.ok) return;
-      expect(result.code).toBe("DSH_INSTALL_FAILED");
-      expect(result.message).toContain("could not start");
-      expect(result.message).toContain("ENOENT");
-    } finally {
-      process.execPath = execPath;
-    }
+    expect(result.ok).toBe(false);
+    if (result.ok) return;
+    expect(result.code).toBe("DSH_INSTALL_FAILED");
+    expect(result.message).toContain("could not start");
+    expect(result.message).toContain("ENOENT");
   });
 
   it("bounds a hanging probe with the supplied deadline", async () => {
@@ -1295,7 +1320,7 @@ setInterval(() => {}, 1000);
     // The child blocks without ever emitting output; only the real probe deadline can end it.
     writeFileSync(script, "Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0);\n");
 
-    const result = await probeVersion(managedHome(), probeHome, script, collectTree, 75);
+    const result = await probeVersion(managedHome(), probeHome, script, OWNED_NODE, collectTree, 75);
 
     expect(result.ok).toBe(false);
     if (result.ok) return;
@@ -1316,6 +1341,7 @@ setInterval(() => {}, 1000);
         managedHome(),
         probeHome,
         script,
+        OWNED_NODE,
         async (child, limits) => ({
           ...(await collectTree(child, limits)),
           forced: flag === "forced",
@@ -1337,7 +1363,7 @@ setInterval(() => {}, 1000);
     const script = join(probeHome, "bin.js");
     writeFileSync(script, `process.kill(process.pid, "SIGTERM");\n`);
 
-    const result = await probeVersion(managedHome(), probeHome, script);
+    const result = await probeVersion(managedHome(), probeHome, script, OWNED_NODE);
 
     expect(result.ok).toBe(false);
     if (result.ok) return;
@@ -1351,7 +1377,7 @@ setInterval(() => {}, 1000);
     const script = join(probeHome, "bin.js");
     writeFileSync(script, "process.exit(3);\n");
 
-    const result = await probeVersion(managedHome(), probeHome, script);
+    const result = await probeVersion(managedHome(), probeHome, script, OWNED_NODE);
 
     expect(result.ok).toBe(false);
     if (result.ok) return;
@@ -1380,7 +1406,7 @@ describe("ensureInstalled", () => {
     const residue = join(managedHome().identity.path, `${STAGING_PREFIX}999999`);
     mkdirSync(residue);
 
-    const result = await ensureInstalled(managedHome(), {
+    const result = await ensureInstalled(managedHome(), { node: OWNED_NODE,
       signal: AbortSignal.abort(),
       run: async () => {
         throw new Error("npm must not run");
@@ -1404,13 +1430,13 @@ describe("ensureInstalled", () => {
     { kind: "failed", overrides: { descendants: "alive", descendantsAfterReclaim: "unverified" } },
   ] as const)("refuses a retry while a prior $kind tree is quarantined", async ({ overrides }) => {
     const staging = join(managedHome().identity.path, `${STAGING_PREFIX}${process.pid}`);
-    const first = await ensureInstalled(managedHome(), { run: async () => runResult(overrides) });
+    const first = await ensureInstalled(managedHome(), { node: OWNED_NODE, run: async () => runResult(overrides) });
     expect(first.ok).toBe(false);
     if (first.ok) return;
     expect(first.recovery).toEqual([staging]);
 
     let ran = false;
-    const second = await ensureInstalled(managedHome(), {
+    const second = await ensureInstalled(managedHome(), { node: OWNED_NODE,
       run: async () => {
         ran = true;
         return runResult();
@@ -1434,7 +1460,7 @@ describe("ensureInstalled", () => {
     };
 
     try {
-      const first = await ensureInstalled(managedHome(), { run });
+      const first = await ensureInstalled(managedHome(), { node: OWNED_NODE, run });
 
       expect(first.ok).toBe(false);
       if (first.ok) return;
@@ -1446,7 +1472,7 @@ describe("ensureInstalled", () => {
       expect(existsSync(staging)).toBe(true);
 
       let ran = false;
-      const retry = await ensureInstalled(managedHome(), {
+      const retry = await ensureInstalled(managedHome(), { node: OWNED_NODE,
         run: async () => {
           ran = true;
           return runResult();
@@ -1472,7 +1498,7 @@ describe("ensureInstalled", () => {
       return runResult({ aborted: true, descendants: "alive", descendantsAfterReclaim: "unverified" });
     };
 
-    const first = await ensureInstalled(managedHome(), { run });
+    const first = await ensureInstalled(managedHome(), { node: OWNED_NODE, run });
 
     expect(first.ok).toBe(false);
     if (first.ok) return;
@@ -1485,7 +1511,7 @@ describe("ensureInstalled", () => {
     expect(existsSync(lease)).toBe(true);
 
     let ran = false;
-    const retry = await ensureInstalled(managedHome(), {
+    const retry = await ensureInstalled(managedHome(), { node: OWNED_NODE,
       run: async () => {
         ran = true;
         return runResult();
@@ -1512,7 +1538,7 @@ describe("ensureInstalled", () => {
       return runResult({ aborted: true, descendants: "alive", descendantsAfterReclaim: "unverified" });
     };
 
-    const first = await ensureInstalled(managedHome(), { run });
+    const first = await ensureInstalled(managedHome(), { node: OWNED_NODE, run });
 
     expect(first.ok).toBe(false);
     if (first.ok) return;
@@ -1525,7 +1551,7 @@ describe("ensureInstalled", () => {
     expect(existsSync(lease)).toBe(true);
 
     let ran = false;
-    const retry = await ensureInstalled(managedHome(), {
+    const retry = await ensureInstalled(managedHome(), { node: OWNED_NODE,
       run: async () => {
         ran = true;
         return runResult();
@@ -1540,7 +1566,7 @@ describe("ensureInstalled", () => {
   });
 
   it("does not report satisfied when the signal aborts after the runtime probe", async () => {
-    const published = await ensureInstalled(managedHome(), { run: stagedRun() });
+    const published = await ensureInstalled(managedHome(), { node: OWNED_NODE, run: stagedRun() });
     expect(published.ok).toBe(true);
 
     const controller = new AbortController();
@@ -1549,7 +1575,7 @@ describe("ensureInstalled", () => {
       return { ok: true, version: DSH_PIN.version };
     };
 
-    const result = await ensureInstalled(managedHome(), {
+    const result = await ensureInstalled(managedHome(), { node: OWNED_NODE,
       signal: controller.signal,
       probe,
       run: async () => {
@@ -1563,7 +1589,7 @@ describe("ensureInstalled", () => {
   });
 
   it("reports an unconfirmed cancelled runtime probe as recovery, never cleanup", async () => {
-    const published = await ensureInstalled(managedHome(), { run: stagedRun() });
+    const published = await ensureInstalled(managedHome(), { node: OWNED_NODE, run: stagedRun() });
     expect(published.ok).toBe(true);
     const runtimeDir = join(managedHome().identity.path, RUNTIME_DIR);
     const probe: typeof probeVersion = async (_home, probeHome) => ({
@@ -1573,7 +1599,7 @@ describe("ensureInstalled", () => {
       recovery: [probeHome],
     });
 
-    const result = await ensureInstalled(managedHome(), {
+    const result = await ensureInstalled(managedHome(), { node: OWNED_NODE,
       probe,
       run: async () => {
         throw new Error("npm must not run");
@@ -1589,7 +1615,7 @@ describe("ensureInstalled", () => {
   });
 
   it("classifies a live abort at an unconfirmed runtime-probe handoff as cancelled", async () => {
-    const published = await ensureInstalled(managedHome(), { run: stagedRun() });
+    const published = await ensureInstalled(managedHome(), { node: OWNED_NODE, run: stagedRun() });
     expect(published.ok).toBe(true);
     const runtimeDir = join(managedHome().identity.path, RUNTIME_DIR);
     const controller = new AbortController();
@@ -1603,7 +1629,7 @@ describe("ensureInstalled", () => {
       };
     };
 
-    const result = await ensureInstalled(managedHome(), {
+    const result = await ensureInstalled(managedHome(), { node: OWNED_NODE,
       signal: controller.signal,
       probe,
       run: async () => {
@@ -1620,12 +1646,12 @@ describe("ensureInstalled", () => {
   });
 
   it("publishes a verified staging tree as runtime/ and leaves no staging or old directory", async () => {
-    const result = await ensureInstalled(managedHome(), { run: stagedRun() });
+    const result = await ensureInstalled(managedHome(), { node: OWNED_NODE, run: stagedRun() });
 
     expect(result).toEqual({
       ok: true,
       status: "installed",
-      runtime: { executable: runtimeExecutable(managedHome()), version: DSH_PIN.version },
+      runtime: { executable: runtimeExecutable(managedHome()), node: OWNED_NODE, version: DSH_PIN.version },
     });
     expect(readFileSync(join(runtimePath(), "node_modules", DSH_PACKAGE, "lib", "bin.js"), "utf8")).toBe(`process.stdout.write(${JSON.stringify(DSH_PIN.version)});\n`);
     expect(stagingResidue()).toEqual([]);
@@ -1636,7 +1662,7 @@ describe("ensureInstalled", () => {
   it("cleans the lease it created when the token cannot be written", async () => {
     const lease = join(managedHome().identity.path, INSTALL_LOCK);
 
-    const result = await ensureInstalled(managedHome(), {
+    const result = await ensureInstalled(managedHome(), { node: OWNED_NODE,
       run: async () => {
         throw new Error("npm must not run");
       },
@@ -1656,7 +1682,7 @@ describe("ensureInstalled", () => {
   it("reports the lease entry when its initialization and cleanup both fail", async () => {
     const lease = join(managedHome().identity.path, INSTALL_LOCK);
 
-    const result = await ensureInstalled(managedHome(), {
+    const result = await ensureInstalled(managedHome(), { node: OWNED_NODE,
       run: async () => {
         throw new Error("npm must not run");
       },
@@ -1685,7 +1711,7 @@ describe("ensureInstalled", () => {
     writeStagedPackage(candidate);
     let runs = 0;
 
-    const result = await ensureInstalled(managedHome(), {
+    const result = await ensureInstalled(managedHome(), { node: OWNED_NODE,
       run: async () => {
         runs += 1;
         throw new Error("npm must not run");
@@ -1711,7 +1737,7 @@ describe("ensureInstalled", () => {
       rmSync(path, { recursive: true, force: true });
     };
 
-    const result = await ensureInstalled(managedHome(), { run: stagedRun(), remove });
+    const result = await ensureInstalled(managedHome(), { node: OWNED_NODE, run: stagedRun(), remove });
 
     expect(result.ok).toBe(true);
     if (!result.ok) return;
@@ -1719,14 +1745,14 @@ describe("ensureInstalled", () => {
     expect(result.cleanup).toEqual([lease]);
     expect(existsSync(lease)).toBe(true);
 
-    const busy = await ensureInstalled(managedHome(), { run: stagedRun() });
+    const busy = await ensureInstalled(managedHome(), { node: OWNED_NODE, run: stagedRun() });
 
     expect(busy.ok).toBe(false);
     if (busy.ok) return;
     expect(busy.code).toBe("DSH_INSTALL_BUSY");
 
     rmSync(lease);
-    const retry = await ensureInstalled(managedHome(), { run: stagedRun() });
+    const retry = await ensureInstalled(managedHome(), { node: OWNED_NODE, run: stagedRun() });
 
     expect(retry.ok).toBe(true);
     if (!retry.ok) return;
@@ -1744,7 +1770,7 @@ describe("ensureInstalled", () => {
       rmSync(path, { recursive: true, force: true });
     };
 
-    const result = await ensureInstalled(managedHome(), {
+    const result = await ensureInstalled(managedHome(), { node: OWNED_NODE,
       run: async () => {
         throw new Error("npm must not run");
       },
@@ -1762,7 +1788,7 @@ describe("ensureInstalled", () => {
   it("reports an unreadable owner lease through the lock-read seam", async () => {
     const lease = join(managedHome().identity.path, INSTALL_LOCK);
 
-    const result = await ensureInstalled(managedHome(), {
+    const result = await ensureInstalled(managedHome(), { node: OWNED_NODE,
       run: stagedRun(),
       readLock: () => {
         throw new Error("EIO: i/o error, read");
@@ -1775,14 +1801,14 @@ describe("ensureInstalled", () => {
     expect(result.cleanup).toEqual([lease]);
     expect(existsSync(lease)).toBe(true);
 
-    const busy = await ensureInstalled(managedHome(), { run: stagedRun() });
+    const busy = await ensureInstalled(managedHome(), { node: OWNED_NODE, run: stagedRun() });
 
     expect(busy.ok).toBe(false);
     if (busy.ok) return;
     expect(busy.code).toBe("DSH_INSTALL_BUSY");
 
     rmSync(lease);
-    const retry = await ensureInstalled(managedHome(), { run: stagedRun() });
+    const retry = await ensureInstalled(managedHome(), { node: OWNED_NODE, run: stagedRun() });
 
     expect(retry.ok).toBe(true);
     if (!retry.ok) return;
@@ -1792,7 +1818,7 @@ describe("ensureInstalled", () => {
   it("reports a leased-body failure with the stranded lease", async () => {
     const lease = join(managedHome().identity.path, INSTALL_LOCK);
 
-    const result = await ensureInstalled(managedHome(), {
+    const result = await ensureInstalled(managedHome(), { node: OWNED_NODE,
       run: async () => {
         throw new Error("npm must not run");
       },
@@ -1824,7 +1850,7 @@ describe("ensureInstalled", () => {
       return runResult();
     };
 
-    const running = ensureInstalled(managedHome(), { run });
+    const running = ensureInstalled(managedHome(), { node: OWNED_NODE, run });
     // Readiness must be the npm seam, not an early completion of the first install.
     const ready = await Promise.race([
       entered.promise.then(() => "entered" as const),
@@ -1837,7 +1863,7 @@ describe("ensureInstalled", () => {
       const candidate = readdirSync(staging).sort();
       expect(existsSync(join(dir, INSTALL_LOCK))).toBe(true);
 
-      const busy = await ensureInstalled(managedHome(), {
+      const busy = await ensureInstalled(managedHome(), { node: OWNED_NODE,
         run: async () => {
           throw new Error("npm must not run");
         },
@@ -1862,12 +1888,12 @@ describe("ensureInstalled", () => {
       throw new Error("npm must not run");
     };
 
-    const result = await ensureInstalled(managedHome(), { run });
+    const result = await ensureInstalled(managedHome(), { node: OWNED_NODE, run });
 
     expect(result).toEqual({
       ok: true,
       status: "satisfied",
-      runtime: { executable: runtimeExecutable(managedHome()), version: DSH_PIN.version },
+      runtime: { executable: runtimeExecutable(managedHome()), node: OWNED_NODE, version: DSH_PIN.version },
     });
     expect(stagingResidue()).toEqual([]);
   });
@@ -1878,7 +1904,7 @@ describe("ensureInstalled", () => {
     mkdirSync(oldDir);
     let runs = 0;
 
-    const result = await ensureInstalled(managedHome(), {
+    const result = await ensureInstalled(managedHome(), { node: OWNED_NODE,
       run: async () => {
         runs += 1;
         throw new Error("npm must not run");
@@ -1888,7 +1914,7 @@ describe("ensureInstalled", () => {
     expect(result).toEqual({
       ok: true,
       status: "satisfied",
-      runtime: { executable: runtimeExecutable(managedHome()), version: DSH_PIN.version },
+      runtime: { executable: runtimeExecutable(managedHome()), node: OWNED_NODE, version: DSH_PIN.version },
     });
     expect(existsSync(oldDir)).toBe(false);
     expect(runs).toBe(0);
@@ -1899,7 +1925,7 @@ describe("ensureInstalled", () => {
     const oldDir = join(managedHome().identity.path, `${OLD_PREFIX}${process.pid}`);
     mkdirSync(oldDir);
 
-    const result = await ensureInstalled(managedHome(), {
+    const result = await ensureInstalled(managedHome(), { node: OWNED_NODE,
       run: async () => {
         throw new Error("npm must not run");
       },
@@ -1925,7 +1951,7 @@ describe("ensureInstalled", () => {
         `process.stdout.write(${JSON.stringify(DSH_PIN.version)});\n`,
     );
 
-    const result = await ensureInstalled(managedHome(), {
+    const result = await ensureInstalled(managedHome(), { node: OWNED_NODE,
       run: async () => {
         throw new Error("npm must not run");
       },
@@ -1946,7 +1972,7 @@ describe("ensureInstalled", () => {
       `require("node:fs").rmSync(__filename);\n` + `process.stdout.write(${JSON.stringify(DSH_PIN.version)});\n`,
     );
 
-    const result = await ensureInstalled(managedHome(), {
+    const result = await ensureInstalled(managedHome(), { node: OWNED_NODE,
       run: async () => {
         throw new Error("npm must not run");
       },
@@ -1972,7 +1998,7 @@ describe("ensureInstalled", () => {
         `process.stdout.write(${JSON.stringify(DSH_PIN.version)});\n`,
     );
 
-    const result = await ensureInstalled(managedHome(), {
+    const result = await ensureInstalled(managedHome(), { node: OWNED_NODE,
       run: async () => {
         throw new Error("npm must not run");
       },
@@ -1996,7 +2022,7 @@ describe("ensureInstalled", () => {
       return runResult();
     };
 
-    const result = await ensureInstalled(managedHome(), { run });
+    const result = await ensureInstalled(managedHome(), { node: OWNED_NODE, run });
 
     expect(result.ok).toBe(false);
     if (result.ok) return;
@@ -2013,7 +2039,7 @@ describe("ensureInstalled", () => {
     mkdirSync(oldDir);
     writeFileSync(join(runtimePath(), "node_modules", DSH_PACKAGE, "lib", "bin.js"), selfRewritingProbe());
 
-    const result = await ensureInstalled(managedHome(), {
+    const result = await ensureInstalled(managedHome(), { node: OWNED_NODE,
       run: async () => {
         throw new Error("npm must not run");
       },
@@ -2040,7 +2066,7 @@ describe("ensureInstalled", () => {
         `process.stdout.write(${JSON.stringify(DSH_PIN.version)});\n`,
     );
 
-    const result = await ensureInstalled(managedHome(), {
+    const result = await ensureInstalled(managedHome(), { node: OWNED_NODE,
       run: async () => {
         throw new Error("npm must not run");
       },
@@ -2066,7 +2092,7 @@ describe("ensureInstalled", () => {
       return runResult();
     };
 
-    const result = await ensureInstalled(managedHome(), { run });
+    const result = await ensureInstalled(managedHome(), { node: OWNED_NODE, run });
 
     expect(result.ok).toBe(true);
     if (!result.ok) return;
@@ -2090,7 +2116,7 @@ describe("ensureInstalled", () => {
       return runResult();
     };
 
-    const result = await ensureInstalled(managedHome(), { run });
+    const result = await ensureInstalled(managedHome(), { node: OWNED_NODE, run });
 
     expect(result.ok).toBe(true);
     if (!result.ok) return;
@@ -2114,7 +2140,7 @@ describe("ensureInstalled", () => {
       return runResult();
     };
 
-    const result = await ensureInstalled(managedHome(), { run });
+    const result = await ensureInstalled(managedHome(), { node: OWNED_NODE, run });
 
     expect(result.ok).toBe(false);
     if (result.ok) return;
@@ -2127,7 +2153,7 @@ describe("ensureInstalled", () => {
   it("replaces a runtime that prints another version", async () => {
     writeStagedPackage(runtimePath(), "0.0.1-wrong");
 
-    const result = await ensureInstalled(managedHome(), { run: stagedRun() });
+    const result = await ensureInstalled(managedHome(), { node: OWNED_NODE, run: stagedRun() });
 
     expect(result.ok).toBe(true);
     if (!result.ok) return;
@@ -2144,7 +2170,7 @@ describe("ensureInstalled", () => {
     writeFileSync(bin, blocked);
     let runs = 0;
 
-    const result = await ensureInstalled(managedHome(), {
+    const result = await ensureInstalled(managedHome(), { node: OWNED_NODE,
       run: async () => {
         runs += 1;
         throw new Error("npm must not run");
@@ -2168,7 +2194,7 @@ describe("ensureInstalled", () => {
     writeFileSync(bin, dying);
     let runs = 0;
 
-    const result = await ensureInstalled(managedHome(), {
+    const result = await ensureInstalled(managedHome(), { node: OWNED_NODE,
       run: async () => {
         runs += 1;
         throw new Error("npm must not run");
@@ -2198,7 +2224,7 @@ describe("ensureInstalled", () => {
       return runResult();
     };
 
-    const result = await ensureInstalled(managedHome(), { run });
+    const result = await ensureInstalled(managedHome(), { node: OWNED_NODE, run });
 
     expect(result.ok).toBe(false);
     if (result.ok) return;
@@ -2221,7 +2247,7 @@ describe("ensureInstalled", () => {
       return runResult();
     };
 
-    const result = await ensureInstalled(managedHome(), { run });
+    const result = await ensureInstalled(managedHome(), { node: OWNED_NODE, run });
 
     expect(result.ok).toBe(false);
     if (result.ok) return;
@@ -2250,7 +2276,7 @@ describe("ensureInstalled", () => {
       return runResult();
     };
 
-    const result = await ensureInstalled(managedHome(), { run });
+    const result = await ensureInstalled(managedHome(), { node: OWNED_NODE, run });
 
     expect(result.ok).toBe(false);
     if (result.ok) return;
@@ -2268,7 +2294,7 @@ describe("ensureInstalled", () => {
       renameSync(from, to);
     };
 
-    const result = await ensureInstalled(managedHome(), { run: stagedRun(), rename });
+    const result = await ensureInstalled(managedHome(), { node: OWNED_NODE, run: stagedRun(), rename });
 
     expect(result.ok).toBe(false);
     if (result.ok) return;
@@ -2292,7 +2318,7 @@ describe("ensureInstalled", () => {
       renameSync(from, to);
     };
 
-    const first = await ensureInstalled(managedHome(), {
+    const first = await ensureInstalled(managedHome(), { node: OWNED_NODE,
       run: stagedRun(),
       rename,
       remove: (path) => {
@@ -2310,7 +2336,7 @@ describe("ensureInstalled", () => {
     expect(existsSync(join(oldDir, "node_modules", DSH_PACKAGE, "lib", "bin.js"))).toBe(true);
     expect(existsSync(runtimePath())).toBe(false);
 
-    const retry = await ensureInstalled(managedHome(), {
+    const retry = await ensureInstalled(managedHome(), { node: OWNED_NODE,
       run: async () => {
         throw new Error("npm must not run");
       },
@@ -2328,7 +2354,7 @@ describe("ensureInstalled", () => {
     writeStagedPackage(runtimePath(), "0.0.1-wrong");
     const oldDir = join(managedHome().identity.path, `${OLD_PREFIX}${process.pid}`);
 
-    const result = await ensureInstalled(managedHome(), {
+    const result = await ensureInstalled(managedHome(), { node: OWNED_NODE,
       run: stagedRun(),
       remove: (path) => {
         if (path === oldDir) throw new Error("EBUSY: still mounted");
@@ -2355,7 +2381,7 @@ describe("ensureInstalled", () => {
     });
 
     try {
-      const result = await ensureInstalled(managedHome(), {
+      const result = await ensureInstalled(managedHome(), { node: OWNED_NODE,
         run: async () => {
           throw new Error("npm must not run");
         },
@@ -2389,16 +2415,17 @@ describe("ensureInstalled", () => {
     };
     // A killed group can transiently report `unverified`; pin the post-reclaim proof to `gone` so
     // this regression tests the classification order, not the OS teardown race.
-    const probe: typeof probeVersion = (home, probeHome, executable, _collect, deadlineMs) =>
+    const probe: typeof probeVersion = (home, probeHome, executable, node, _collect, deadlineMs) =>
       probeVersion(
         home,
         probeHome,
         executable,
+        node,
         async (child, limits) => ({ ...(await collectTree(child, limits)), descendants: "gone" as const }),
         deadlineMs,
       );
 
-    const result = await ensureInstalled(managedHome(), { probe, run });
+    const result = await ensureInstalled(managedHome(), { node: OWNED_NODE, probe, run });
     const memberPid = Number(readFileSync(pidFile, "utf8"));
 
     expect(result.ok).toBe(false);
@@ -2428,7 +2455,7 @@ describe("ensureInstalled", () => {
     };
 
     try {
-      const result = await ensureInstalled(managedHome(), { run });
+      const result = await ensureInstalled(managedHome(), { node: OWNED_NODE, run });
 
       expect(result.ok).toBe(false);
       if (result.ok) return;
@@ -2451,7 +2478,7 @@ describe("ensureInstalled", () => {
       throw new Error("npm must not run");
     };
 
-    const result = await ensureInstalled(managedHome(), { run });
+    const result = await ensureInstalled(managedHome(), { node: OWNED_NODE, run });
 
     expect(result.ok).toBe(false);
     if (result.ok) return;
@@ -2470,7 +2497,7 @@ describe("ensureInstalled", () => {
       throw new Error("npm must not run");
     };
 
-    const result = await ensureInstalled(managedHome(), { run });
+    const result = await ensureInstalled(managedHome(), { node: OWNED_NODE, run });
 
     expect(result.ok).toBe(false);
     if (result.ok) return;
@@ -2497,7 +2524,7 @@ describe("ensureInstalled", () => {
       throw new Error("npm must not run");
     };
 
-    const result = await ensureInstalled(managedHome(), { run });
+    const result = await ensureInstalled(managedHome(), { node: OWNED_NODE, run });
 
     expect(result.ok).toBe(false);
     if (result.ok) return;
@@ -2516,7 +2543,7 @@ describe("ensureInstalled", () => {
       throw new Error("npm must not run");
     };
 
-    const result = await ensureInstalled(managedHome(), { run });
+    const result = await ensureInstalled(managedHome(), { node: OWNED_NODE, run });
 
     expect(result.ok).toBe(false);
     if (result.ok) return;
@@ -2535,7 +2562,7 @@ describe("ensureInstalled", () => {
       throw new Error("npm must not run");
     };
 
-    const result = await ensureInstalled(managedHome(), { run });
+    const result = await ensureInstalled(managedHome(), { node: OWNED_NODE, run });
 
     expect(result.ok).toBe(false);
     if (result.ok) return;
@@ -2551,7 +2578,7 @@ describe("ensureInstalled", () => {
     mkdirSync(dir);
     mkdirSync(foreign);
 
-    const result = await ensureInstalled(managedHome(), {
+    const result = await ensureInstalled(managedHome(), { node: OWNED_NODE,
       run: async () => {
         throw new Error("npm must not run");
       },
@@ -2575,7 +2602,7 @@ describe("ensureInstalled", () => {
         `process.stdout.write(${JSON.stringify(DSH_PIN.version)});\n`,
     );
 
-    const result = await ensureInstalled(managedHome(), {
+    const result = await ensureInstalled(managedHome(), { node: OWNED_NODE,
       run: async () => {
         throw new Error("npm must not run");
       },
@@ -2589,25 +2616,19 @@ describe("ensureInstalled", () => {
 
   it("propagates a probe setup failure with its cause and starts no npm child", async () => {
     writeStagedPackage(runtimePath());
-    const execPath = process.execPath;
-    process.execPath = join(base, "missing-node");
+    const result = await ensureInstalled(managedHome(), {
+      node: join(base, "missing-node"),
+      run: async () => {
+        throw new Error("npm must not run");
+      },
+    });
 
-    try {
-      const result = await ensureInstalled(managedHome(), {
-        run: async () => {
-          throw new Error("npm must not run");
-        },
-      });
-
-      expect(result.ok).toBe(false);
-      if (result.ok) return;
-      expect(result.code).toBe("DSH_INSTALL_FAILED");
-      expect(result.message).toContain("could not start");
-      expect(result.message).toContain("ENOENT");
-      expect(stagingResidue()).toEqual([]);
-    } finally {
-      process.execPath = execPath;
-    }
+    expect(result.ok).toBe(false);
+    if (result.ok) return;
+    expect(result.code).toBe("DSH_INSTALL_FAILED");
+    expect(result.message).toContain("could not start");
+    expect(result.message).toContain("ENOENT");
+    expect(stagingResidue()).toEqual([]);
   });
 
   it("refuses DSH_INSTALL_HOME_CHANGED when a mismatch probe replaces the home", async () => {
@@ -2622,7 +2643,7 @@ describe("ensureInstalled", () => {
         `process.stdout.write(${JSON.stringify("0.0.1-wrong")});\n`,
     );
 
-    const result = await ensureInstalled(managedHome(), {
+    const result = await ensureInstalled(managedHome(), { node: OWNED_NODE,
       run: async () => {
         throw new Error("npm must not run");
       },
@@ -2650,7 +2671,7 @@ describe("ensureInstalled", () => {
         `process.stdout.write(${JSON.stringify(DSH_PIN.version)});\n`,
     );
 
-    const first = await ensureInstalled(managedHome(), { run });
+    const first = await ensureInstalled(managedHome(), { node: OWNED_NODE, run });
 
     expect(first.ok).toBe(false);
     if (first.ok) return;
@@ -2666,7 +2687,7 @@ describe("ensureInstalled", () => {
       `process.stdout.write(${JSON.stringify(DSH_PIN.version)});\n`,
     );
 
-    const busy = await ensureInstalled(managedHome(), { run });
+    const busy = await ensureInstalled(managedHome(), { node: OWNED_NODE, run });
 
     expect(busy.ok).toBe(false);
     if (busy.ok) return;
@@ -2675,7 +2696,7 @@ describe("ensureInstalled", () => {
 
     // The operator removes the stranded lease; a retry now succeeds.
     rmSync(lease);
-    const retry = await ensureInstalled(managedHome(), { run });
+    const retry = await ensureInstalled(managedHome(), { node: OWNED_NODE, run });
 
     expect(retry.ok).toBe(true);
     if (!retry.ok) return;
@@ -2692,7 +2713,7 @@ describe("ensureInstalled", () => {
     const before = identityOf(credentials);
     const profiles = readdirSync(join(dir, "profiles"));
 
-    const result = await ensureInstalled(managedHome(), { run: stagedRun() });
+    const result = await ensureInstalled(managedHome(), { node: OWNED_NODE, run: stagedRun() });
 
     expect(result.ok).toBe(true);
     expect(readFileSync(credentials).equals(bytes)).toBe(true);
@@ -2710,7 +2731,7 @@ describe("ensureInstalled", () => {
       throw new Error("must not run");
     };
 
-    const result = await ensureInstalled(managedHome(), {
+    const result = await ensureInstalled(managedHome(), { node: OWNED_NODE,
       run,
       remove: () => {
         throw new Error("EACCES: permission denied, rm");
@@ -2739,7 +2760,7 @@ describe("ensureInstalled", () => {
       return runResult();
     };
 
-    const result = await ensureInstalled(managedHome(), { run });
+    const result = await ensureInstalled(managedHome(), { node: OWNED_NODE, run });
 
     expect(result.ok).toBe(false);
     if (result.ok) return;
@@ -2762,7 +2783,7 @@ describe("ensureInstalled", () => {
     };
 
     try {
-      const result = await ensureInstalled(managedHome(), { run: stagedRun() });
+      const result = await ensureInstalled(managedHome(), { node: OWNED_NODE, run: stagedRun() });
 
       expect(result.ok).toBe(false);
       if (result.ok) return;
@@ -2794,7 +2815,7 @@ describe("ensureInstalled", () => {
     };
 
     try {
-      const result = await ensureInstalled(managedHome(), { run: stagedRun() });
+      const result = await ensureInstalled(managedHome(), { node: OWNED_NODE, run: stagedRun() });
 
       expect(result.ok).toBe(false);
       if (result.ok) return;

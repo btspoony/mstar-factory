@@ -34,7 +34,6 @@ import { createBus, type Bus, type BusEvent } from "./bus.js";
 import type { TreeChild, TreeExit, TreeOptions } from "./dsh/process.js";
 import type { RunRequest } from "./dsh/runner.js";
 import { CREDENTIAL_SHAPES } from "./dsh/redact.js";
-import type { ProbeReport } from "./env-probe.js";
 import {
   createForemanEpisodeService,
   EVENT_TEXT,
@@ -978,251 +977,6 @@ describe("hub server", () => {
     expect(health.body).toEqual({ ok: true });
   });
 
-  it("answers /env with the injected probe report", async () => {
-    // Injected, so the report is fixed and no test touches the shared `process.env.PATH`.
-    const report: ProbeReport = {
-      ok: false,
-      probes: [
-        { id: "node", status: "pass", version: "24.22.3", found: true, required: "24.22.3" },
-        {
-          id: "pnpm",
-          status: "fail",
-          version: null,
-          found: false,
-          required: "12.21.0",
-          reason: { code: "NOT_FOUND", message: "pnpm not found on PATH; >= 12.21.0 required" },
-        },
-        { id: "hc", status: "pass", version: "0.1.22", found: true, required: "0.1.22" },
-        { id: "dsh", status: "reported", version: "0.2.2-rc.5", found: true, required: null },
-      ],
-    };
-    const { base } = await startHub(0, undefined, { probeEnv: async () => report });
-
-    const env = await send(base, "GET", "/env");
-
-    expect(env.status).toBe(200);
-    expect(env.body).toEqual(report);
-  });
-
-  it("answers /env with a synchronous probe report injected through the seam", async () => {
-    // The brief's seam shape: `typeof probeEnvironment`, no promise. The route must still serve it.
-    const report: ProbeReport = {
-      ok: true,
-      probes: [
-        { id: "node", status: "pass", version: "24.22.3", found: true, required: "24.22.3" },
-        { id: "pnpm", status: "pass", version: "12.21.0", found: true, required: "12.21.0" },
-        { id: "hc", status: "pass", version: "0.1.22", found: true, required: "0.1.22" },
-        { id: "dsh", status: "reported", version: "0.2.2", found: true, required: null },
-      ],
-    };
-    const { base } = await startHub(0, undefined, { probeEnv: () => report });
-
-    const env = await send(base, "GET", "/env");
-
-    expect(env.status).toBe(200);
-    expect(env.body).toEqual(report);
-  });
-
-  it("answers /health while a slow probe is still running", async () => {
-    const report: ProbeReport = {
-      ok: true,
-      probes: [
-        { id: "node", status: "pass", version: "24.22.3", found: true, required: "24.22.3" },
-        { id: "pnpm", status: "pass", version: "12.21.0", found: true, required: "12.21.0" },
-        { id: "hc", status: "pass", version: "0.1.22", found: true, required: "0.1.22" },
-        { id: "dsh", status: "reported", version: "0.2.2", found: true, required: null },
-      ],
-    };
-    // A probe that only settles when the test says so: the route must not hold the loop for it.
-    let release!: () => void;
-    const stalled = new Promise<void>((resolve) => {
-      release = resolve;
-    });
-    barriers.push(release);
-    let entered!: () => void;
-    const started = new Promise<void>((resolve) => {
-      entered = resolve;
-    });
-    const { base } = await startHub(0, undefined, {
-      probeEnv: async () => {
-        entered();
-        await stalled;
-        return report;
-      },
-    });
-    // Launched before the health step so `finally` can always join it: teardown force-closes
-    // sockets, and an abandoned `fetch` would reject unhandled.
-    const env = send(base, "GET", "/env");
-    // Observed from launch and before any wait: a `/env` that settles before the probe is entered
-    // (a route error, a reset socket, a teardown) fails here instead of parking the entry wait
-    // until the test's own timeout. A settled request is never a successful entry.
-    const entryFailure = env.then(() => {
-      throw new Error("GET /env settled before the probe was entered");
-    });
-    try {
-      // Wait for the probe to actually start: ordering the two requests proves nothing on its own.
-      await Promise.race([started, entryFailure]);
-      expect((await send(base, "GET", "/health")).status).toBe(200);
-    } finally {
-      release();
-      // Joined here too; the rejection this carries in the passing case is already reported above.
-      await entryFailure.catch(() => undefined);
-    }
-    expect((await env).body).toEqual(report);
-  });
-
-  it("shares one probe batch between concurrent /env requests", async () => {
-    const report: ProbeReport = {
-      ok: true,
-      probes: [
-        { id: "node", status: "pass", version: "24.22.3", found: true, required: "24.22.3" },
-        { id: "pnpm", status: "pass", version: "12.21.0", found: true, required: "12.21.0" },
-        { id: "hc", status: "pass", version: "0.1.22", found: true, required: "0.1.22" },
-        { id: "dsh", status: "reported", version: "0.2.2", found: true, required: null },
-      ],
-    };
-    let calls = 0;
-    // The batch cannot settle until every request is provably admitted, so no wall-clock wait
-    // and no earlier response decides whether the requests overlapped.
-    let releaseBatch!: () => void;
-    const held = new Promise<void>((resolve) => {
-      releaseBatch = resolve;
-    });
-    barriers.push(releaseBatch);
-    const { base, server } = await startHub(0, undefined, {
-      probeEnv: async () => {
-        calls += 1;
-        await held;
-        return report;
-      },
-    });
-
-    /**
-     * One connection carrying one `/env`. `expect: 100-continue` is the per-request admission
-     * signal: Node writes that interim response in the same step that emits `request`, so
-     * receiving it proves this request's handler already ran and joined the batch. A final
-     * response cannot stand in for that — one connection serialises its responses, so a second
-     * request's reply only appears after the first has settled.
-     */
-    const sockets: Socket[] = [];
-    const open = async (): Promise<{
-      admitted: Promise<void>;
-      response: Promise<{ status: number; body: unknown }>;
-    }> => {
-      const socket = new Socket();
-      sockets.push(socket);
-      const chunks: Buffer[] = [];
-      let ended = false;
-      let connected = false;
-      // A reset emits `error` on the socket itself; with no listener it fails the worker instead
-      // of this case. Registered from creation and never removed: `destroy()` does not cancel an
-      // already-queued error, so the listener must outlive it for the socket's whole life.
-      let failure: Error | undefined;
-      // Two readers share a socket here (admission, then the body), so every waiter must be
-      // woken: a single slot would let the later wait strand the earlier one until the timeout.
-      const waiters = new Set<() => void>();
-      const signal = (): void => {
-        for (const wake of waiters) wake();
-        waiters.clear();
-      };
-      const onError = (cause: Error): void => {
-        failure ??= cause;
-        signal();
-      };
-      socket.on("error", onError);
-      socket.on("connect", () => {
-        connected = true;
-        signal();
-      });
-      socket.on("data", (chunk: Buffer) => {
-        chunks.push(chunk);
-        signal();
-      });
-      socket.on("end", () => {
-        ended = true;
-        signal();
-      });
-      socket.on("close", () => {
-        ended = true;
-        signal();
-      });
-      const text = (): string => Buffer.concat(chunks).toString();
-      const until = async (check: (received: string) => boolean, what: string): Promise<void> => {
-        while (!check(text())) {
-          if (failure) throw new Error(`the connection failed before ${what}`, { cause: failure });
-          // A peer that closed first would otherwise park this wait for the whole test timeout.
-          if (ended) throw new Error(`the connection ended before ${what}`);
-          await new Promise<void>((resolve) => {
-            waiters.add(resolve);
-          });
-        }
-      };
-      socket.connect(server.port, "127.0.0.1");
-      // A refused or reset connect would otherwise park this wait for the whole test timeout.
-      await until(() => connected, "the connection");
-      // `connection: close` frames the body with EOF, so the reader owns every byte it parses.
-      socket.write(
-        "GET /env HTTP/1.1\r\nhost: 127.0.0.1\r\nconnection: close\r\nexpect: 100-continue\r\n\r\n",
-      );
-      const response = (async () => {
-        await until(() => ended, "the /env response");
-        const raw = text();
-        // The interim `100 Continue` is not the answer; the last status line before the body is.
-        const head = raw.slice(raw.lastIndexOf("HTTP/1.1 ") + 9, raw.lastIndexOf("\r\n\r\n"));
-        return { status: Number(head.slice(0, 3)), body: JSON.parse(raw.slice(raw.lastIndexOf("\r\n\r\n") + 4)) };
-      })();
-      // Awaited below on the passing path; handled here so an earlier failure cannot leave it
-      // unhandled.
-      void response.catch(() => undefined);
-      const admitted = until((received) => received.includes("HTTP/1.1 100 Continue\r\n\r\n"), "/env admission");
-      // Same reason as `response`: a reset can reject this before the test starts opening the rest.
-      void admitted.catch(() => undefined);
-      return { admitted, response };
-    };
-
-    try {
-      const requests = await Promise.all(Array.from({ length: 5 }, open));
-      // Every request admitted, each with its own proof: any one of them could have started a
-      // second batch, so the shared count is only read once all five are in.
-      await Promise.all(requests.map((request) => request.admitted));
-      expect(calls).toBe(1);
-
-      releaseBatch();
-      // Each request's own body, parsed from its own connection: no body is left unread.
-      for (const request of requests) {
-        expect(await request.response).toEqual({ status: 200, body: report });
-      }
-    } finally {
-      // Teardown also releases the batch; releasing here keeps this test's own sockets free.
-      releaseBatch();
-      // The sockets keep their `error` listeners: `destroy()` leaves an already-queued error to be
-      // emitted on a later tick, and detaching here would let it escape the case.
-      for (const socket of sockets) socket.destroy();
-    }
-
-    expect(calls).toBe(1);
-
-    // A settled batch is cleared: the next request probes again rather than reusing it.
-    expect((await send(base, "GET", "/env")).body).toEqual(report);
-    expect(calls).toBe(2);
-  });
-
-  it("answers /env with the real probe when no seam is injected", async () => {
-    const { base } = await startHub();
-
-    const env = await send(base, "GET", "/env");
-
-    expect(env.status).toBe(200);
-    const body = record(env.body);
-    expect(typeof body["ok"]).toBe("boolean");
-    expect((body["probes"] as { id: string }[]).map((entry) => entry.id)).toEqual([
-      "node",
-      "pnpm",
-      "hc",
-      "dsh",
-    ]);
-  });
-
   it("binds 127.0.0.1 only", async () => {
     const { server } = await startHub();
 
@@ -1597,9 +1351,18 @@ describe("hub http auth", () => {
   it("leaves the read routes open", async () => {
     const { base } = await startHub();
 
-    for (const path of ["/health", "/status", "/env"]) {
+    for (const path of ["/health", "/status"]) {
       expect((await send(base, "GET", path, undefined, { token: null })).status).toBe(200);
     }
+  });
+
+  it("has no /env route and never reports the host's environment", async () => {
+    const { base } = await startHub();
+
+    const response = await send(base, "GET", "/env", undefined, { token: null });
+
+    expect(response.status).toBe(404);
+    expect(anErrorBody(response.body).code).toBe("NOT_FOUND");
   });
 
   it("refuses an unauthenticated POST before it reads the body or touches the store", async () => {
@@ -1801,7 +1564,7 @@ describe("hub sign-in routes", () => {
     const executable = join(path, "runtime", "bin.js");
     writeFileSync(executable, "");
     const stats = statSync(path);
-    return { executable, dshHome: { path, dev: stats.dev, ino: stats.ino } };
+    return { executable, node: process.execPath, dshHome: { path, dev: stats.dev, ino: stats.ino } };
   }
 
   interface SigninChild {
@@ -2628,7 +2391,7 @@ ${body}
     writeFileSync(executable, FAKE_SDK(body));
     return (signal, onLaunched) =>
       openSdkSession(
-        { home, executable, patch: join(home.identity.path, "sdk.yml") },
+        { home, executable, node: process.execPath, patch: join(home.identity.path, "sdk.yml") },
         { initializeTimeoutMs: 5_000, promptTimeoutMs: 5_000, processLifetimeMs: 60_000, signal, onLaunched },
       );
   }

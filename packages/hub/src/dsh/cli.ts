@@ -15,12 +15,12 @@ import { redact } from "./redact.ts";
 export type Output = (text: string) => void;
 
 const USAGE = [
-  "usage: hub dsh assert --executable <path> --dsh-home <path> [--node <path>] [--profile <id>] [--json]",
+  "usage: hub dsh assert --executable <path> --dsh-home <path> --node <path> [--profile <id>] [--json]",
   "       hub dsh assert --help",
   "",
   "  --executable <path>  absolute path to <prefix>/node_modules/@deepseek-ai/dsh/lib/bin.js",
   "  --dsh-home <path>    absolute path to an isolated, already created DSH_HOME",
-  "  --node <path>        absolute path to the Node interpreter; defaults to this process",
+  "  --node <path>        absolute path to the owned Node interpreter",
   `  --profile <id>       one of ${PROFILE_IDS.join(" | ")}; omitted runs all three`,
   "  --json               print the GuardReport as one JSON object",
 ].join("\n");
@@ -179,7 +179,8 @@ export async function dshAssertCommand(
   if (dshHome === undefined) return usage(out, "error: --dsh-home is required");
   if (!isAbsolute(dshHome)) return usage(out, "error: --dsh-home must be an absolute path");
   const node = parsed.flags.get("--node");
-  if (node !== undefined && !isAbsolute(node)) return usage(out, "error: --node must be an absolute path");
+  if (node === undefined) return usage(out, "error: --node is required");
+  if (!isAbsolute(node)) return usage(out, "error: --node must be an absolute path");
 
   let profiles: readonly ProfileId[] | undefined;
   const profile = parsed.flags.get("--profile");
@@ -189,7 +190,7 @@ export async function dshAssertCommand(
     profiles = [id];
   }
 
-  const target: DshTarget = node === undefined ? { executable, dshHome } : { executable, dshHome, node };
+  const target: DshTarget = { executable, node, dshHome };
   let report: GuardReport;
   try {
     report = await assert(target, profiles === undefined ? {} : { profiles });

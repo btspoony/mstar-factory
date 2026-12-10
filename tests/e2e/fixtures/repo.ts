@@ -15,8 +15,7 @@ export interface TempRepo {
 /**
  * Repository overrides a launcher may carry (`GIT_DIR=… git status` prefixes, a parent worktree's
  * env). Clearing them here covers the whole e2e worker: the fixture's own `git`, the in-process
- * Hub's `git`, and the spawned Hub, which inherits this process's environment. `PATH` is untouched
- * — the no-toolchain `GET /env` case depends on it.
+ * Hub's `git`, and the spawned Hub, which inherits this process's environment. `PATH` is untouched.
  *
  * The call is at module scope because every e2e file imports this fixture before it runs Git.
  *

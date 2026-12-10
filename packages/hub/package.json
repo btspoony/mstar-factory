@@ -5,7 +5,8 @@
   "type": "module",
   "main": "src/index.ts",
   "bin": {
-    "hub": "src/cli.ts"
+    "hub": "bin/hub",
+    "mstar-hub": "bin/hub"
   },
   "dependencies": {
     "@modelcontextprotocol/server": "2.2.0",

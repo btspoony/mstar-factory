@@ -1,5 +1,5 @@
 import { chmodSync, mkdirSync } from "node:fs";
-import { isAbsolute } from "node:path";
+import { isAbsolute, parse, resolve } from "node:path";
 
 export type StateDirResult =
   | { readonly ok: true; readonly dir: string }
@@ -11,17 +11,29 @@ export const TOKEN_FILE = "hub.token";
 /**
  * `MSTAR_HUB_STATE_DIR` as given, or the one startup error: there is no default. A cwd-relative or
  * home-relative guess would let the Hub, the CLI and the shell resolve different directories, so
- * the value is the whole contract — absolute, one shared path for every process.
+ * the value is the whole contract — absolute, one shared path for every process. Every accepted
+ * value is normalized, so equivalent spellings name one directory, and the filesystem root is
+ * refused because it is nobody's private state directory.
  */
 export function resolveStateDir(value: string | undefined): StateDirResult {
-  if (value !== undefined && value !== "" && isAbsolute(value)) return { ok: true, dir: value };
-  return {
-    ok: false,
-    code: "HUB_STATE_DIR_INVALID",
-    message: `MSTAR_HUB_STATE_DIR must be an absolute path, got ${
-      value === undefined ? "undefined" : JSON.stringify(value)
-    }`,
-  };
+  if (value === undefined || value === "" || !isAbsolute(value)) {
+    return {
+      ok: false,
+      code: "HUB_STATE_DIR_INVALID",
+      message: `MSTAR_HUB_STATE_DIR must be an absolute path, got ${
+        value === undefined ? "undefined" : JSON.stringify(value)
+      }`,
+    };
+  }
+  const dir = resolve(value);
+  if (dir === parse(dir).root) {
+    return {
+      ok: false,
+      code: "HUB_STATE_DIR_INVALID",
+      message: `MSTAR_HUB_STATE_DIR must name a directory below the filesystem root, got ${JSON.stringify(value)}`,
+    };
+  }
+  return { ok: true, dir };
 }
 
 /**

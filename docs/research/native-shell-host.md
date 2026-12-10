@@ -59,8 +59,14 @@ No desktop, wallpaper, other windows, credentials or personal data are in frame.
 - **Tool:** `computer.win.screenshot()` (window-scoped).
 - **Viewport / theme:** 720×560 content at 2×; the 1440×1184 image includes the title bar/chrome; light.
 - **Expected:** `Host ready` / `主机:NSH 已就绪`, `快捷键 mod+alt+m`, registered shortcut, `开机启动:已关闭`, and every unmigrated runtime slice with its issue and a `Not migrated` marker.
-- **Actual:** all of that is rendered; the list is `node-runtime I-000294`, `updater I-000295`, `pet I-000296`, `in-process-bus I-000297`, `terminal-adapter I-000298`, `panic-isolation I-000299`, `mindcore I-000300`, `sign-in I-000301`.
+- **Actual:** all of that is rendered; the list is `node-runtime I-000294`, `updater I-000295`, `pet I-000296`, `in-process-bus I-000297`, `terminal-adapter I-000298`, `panic-isolation I-000299`, `mindcore I-000300`, `sign-in I-000301` — the issue list as captured; the in-app owned Node onboarding that `node-runtime` names is owned by I-000301 (see the note below).
 - **Outcome:** PASS; artifact 1.
+
+> **Later runtime boundary (plan 35, Task 3).** The capture above predates the owned Node
+> runtime. `apps/desktop/src/readiness.ts` now renders `node-runtime` as `Host pending`
+> instead of `Not migrated`: the CLI Hub installs and launches its own Node, while the
+> in-app installation/onboarding entry — with sign-in — is owned by I-000301. The other seven slices stay
+> `Not migrated`, so the console shows seven of those markers plus the one host-pending line.
 
 ### 2.2 Console readiness, dark
 

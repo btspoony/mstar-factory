@@ -1703,7 +1703,7 @@ describe("materializeConsoleProfile", () => {
   const materialize = async (home: string): Promise<void> => {
     const handle = openHome(homeIdentity(home));
     try {
-      await materializeConsoleProfile(handle);
+      await materializeConsoleProfile(handle, process.execPath);
     } finally {
       handle.close();
     }
@@ -1786,7 +1786,7 @@ describe("materializeConsoleProfile", () => {
     try {
       renameSync(home, moved);
       symlinkSync(moved, home);
-      await expect(materializeConsoleProfile(handle)).rejects.toThrow(/HOME_CHANGED/);
+      await expect(materializeConsoleProfile(handle, process.execPath)).rejects.toThrow(/HOME_CHANGED/);
     } finally {
       handle.close();
     }
@@ -1814,7 +1814,7 @@ describe("materializeConsoleProfile", () => {
     try {
       rmSync(home, { recursive: true, force: true });
       symlinkSync(outside, home);
-      await expect(materializeConsoleProfile(handle)).rejects.toThrow(/HOME_CHANGED/);
+      await expect(materializeConsoleProfile(handle, process.execPath)).rejects.toThrow(/HOME_CHANGED/);
     } finally {
       handle.close();
     }
@@ -1829,11 +1829,23 @@ describe("materializeConsoleProfile", () => {
     try {
       rmSync(home, { recursive: true, force: true });
       mkdirSync(home);
-      await expect(materializeConsoleProfile(handle)).rejects.toThrow(/HOME_CHANGED/);
+      await expect(materializeConsoleProfile(handle, process.execPath)).rejects.toThrow(/HOME_CHANGED/);
     } finally {
       handle.close();
     }
 
+    expect(existsSync(join(home, "profiles"))).toBe(false);
+  });
+
+  it("refuses a missing interpreter without falling back to the ambient process", async () => {
+    const home = join(base, "home");
+    mkdirSync(home);
+    const handle = openHome(homeIdentity(home));
+    try {
+      await expect(materializeConsoleProfile(handle, join(base, "missing-node"))).rejects.toThrow(/MATERIALIZE_FAILED/);
+    } finally {
+      handle.close();
+    }
     expect(existsSync(join(home, "profiles"))).toBe(false);
   });
 
@@ -1857,7 +1869,7 @@ describe("materializeConsoleProfile", () => {
     writeFileSync(lock, "other-run");
     let failure: TargetInvalidError | undefined;
     try {
-      failure = await materializeConsoleProfile(handle).then(
+      failure = await materializeConsoleProfile(handle, process.execPath).then(
         () => undefined,
         (cause: unknown) => cause as TargetInvalidError,
       );
@@ -1891,7 +1903,7 @@ describe("materializeConsoleProfile", () => {
     const lockEntryPath = join(handle.identity.path, ".guard-materialize.lock");
     let failure: TargetInvalidError | undefined;
     try {
-      failure = await materializeConsoleProfile(handle, undefined, {
+      failure = await materializeConsoleProfile(handle, process.execPath, undefined, {
         // The child's bound-directory close refuses, and so does the parent's owner-record close.
         env: { NODE_ENV: "test", MSTAR_MATERIALIZE_SEAM: "close-cwd" },
         // The real descriptor is released, then the modeled refusal is reported: a failed production
@@ -2148,7 +2160,7 @@ describe("materializeConsoleProfile", () => {
     mkdirSync(home);
     const handle = openHome(homeIdentity(home));
     try {
-      await expect(materializeConsoleProfile(handle, AbortSignal.abort())).rejects.toThrow(/CANCELLED/);
+      await expect(materializeConsoleProfile(handle, process.execPath, AbortSignal.abort())).rejects.toThrow(/CANCELLED/);
       expect(readdirSync(home)).toEqual([]);
     } finally {
       handle.close();
@@ -2166,7 +2178,7 @@ describe("materializeConsoleProfile", () => {
     let settled: Promise<Observed<void>> | undefined;
     try {
       // Handlers attach at launch: a rejection before the marker appears can never go unhandled.
-      settled = materializeConsoleProfile(handle, controller.signal, {
+      settled = materializeConsoleProfile(handle, process.execPath, controller.signal, {
         timeoutMs: 20_000,
         env: { NODE_ENV: "test", MSTAR_MATERIALIZE_HOOK: hook },
       }).then(
@@ -2214,7 +2226,7 @@ describe("materializeConsoleProfile", () => {
       // An 8 s bound (below the hook's own 10 s refusal) keeps a loaded host's cold start out of a
       // launch race: the marker below is reached long before this deadline, and the test verifies
       // that ordering instead of assuming it.
-      settled = materializeConsoleProfile(handle, undefined, {
+      settled = materializeConsoleProfile(handle, process.execPath, undefined, {
         timeoutMs: 8_000,
         env: { NODE_ENV: "test", MSTAR_MATERIALIZE_HOOK: hook },
       }).then(
@@ -2295,7 +2307,7 @@ describe("materializeConsoleProfile", () => {
     const approved = handle.identity.path;
     let escaped: unknown;
     try {
-      await materializeConsoleProfile(handle, undefined, {
+      await materializeConsoleProfile(handle, process.execPath, undefined, {
         timeoutMs: 20_000,
         env: { NODE_ENV: "test", MSTAR_MATERIALIZE_HOOK: hook },
         // A forced stdio settlement: the writer is stopped and reaped, but the report carries no
@@ -2368,7 +2380,7 @@ describe("materializeConsoleProfile", () => {
       // it: there is no writer whose quiescence could be in question.
       rmSync(home, { recursive: true, force: true });
 
-      const failure = await materializeConsoleProfile(handle).then(
+      const failure = await materializeConsoleProfile(handle, process.execPath).then(
         () => undefined,
         (cause: unknown) => cause as TargetInvalidError,
       );
@@ -2394,7 +2406,7 @@ describe("materializeConsoleProfile", () => {
     const controller = new AbortController();
     let settled: Promise<Observed<void>> | undefined;
     try {
-      settled = materializeConsoleProfile(handle, controller.signal, {
+      settled = materializeConsoleProfile(handle, process.execPath, controller.signal, {
         timeoutMs: 20_000,
         env: { NODE_ENV: "test", MSTAR_MATERIALIZE_HOOK: hook },
       }).then(
@@ -2438,7 +2450,7 @@ describe("materializeConsoleProfile", () => {
     let settled: Promise<Observed<void>> | undefined;
     let witness: { readonly dev: number; readonly ino: number } | undefined;
     try {
-      settled = materializeConsoleProfile(handle, controller.signal, {
+      settled = materializeConsoleProfile(handle, process.execPath, controller.signal, {
         timeoutMs: 20_000,
         env: { NODE_ENV: "test", MSTAR_MATERIALIZE_HOOK: hook },
         // The real descriptor is always released; only the matched witness reports a close refusal,
@@ -2500,7 +2512,7 @@ describe("materializeConsoleProfile", () => {
     let settled: Promise<Observed<void>> | undefined;
     let witness: { readonly dev: number; readonly ino: number } | undefined;
     try {
-      settled = materializeConsoleProfile(handle, controller.signal, {
+      settled = materializeConsoleProfile(handle, process.execPath, controller.signal, {
         timeoutMs: 20_000,
         env: { NODE_ENV: "test", MSTAR_MATERIALIZE_HOOK: hook },
         // The real descriptor is always released; only the witness reports a close refusal.
@@ -2556,7 +2568,7 @@ describe("materializeConsoleProfile", () => {
     const controller = new AbortController();
     let settled: Promise<Observed<void>> | undefined;
     try {
-      settled = materializeConsoleProfile(handle, controller.signal, {
+      settled = materializeConsoleProfile(handle, process.execPath, controller.signal, {
         timeoutMs: 20_000,
         env: { NODE_ENV: "test", MSTAR_MATERIALIZE_HOOK: hook },
       }).then(
@@ -2598,7 +2610,7 @@ describe("materializeConsoleProfile", () => {
     const approved = handle.identity.path;
     let tempPath: string | undefined;
     try {
-      const failure = await materializeConsoleProfile(handle, undefined, {
+      const failure = await materializeConsoleProfile(handle, process.execPath, undefined, {
         timeoutMs: 20_000,
         env: { NODE_ENV: "test", MSTAR_MATERIALIZE_HOOK: hook },
         // The real child is paused between acquiring its temp directory and copying into it. Removing

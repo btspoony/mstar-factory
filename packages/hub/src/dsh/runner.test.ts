@@ -59,7 +59,7 @@ beforeEach(() => {
   if (!resolved.ok) throw new Error(resolved.message);
   home = openManagedHome(resolved);
   executable = join(home.identity.path, RUNTIME_PATH);
-  runner = createRunner({ home, executable });
+  runner = createRunner({ home, executable, node: process.execPath });
 });
 
 afterEach(() => {
@@ -305,7 +305,7 @@ process.stdout.write("leader-done");
     const outside = join(base, "outside", "bin.js");
     mkdirSync(dirname(outside), { recursive: true });
     writeFileSync(outside, `require("node:fs").writeFileSync(${JSON.stringify(marker)}, "1");`);
-    runner = createRunner({ home, executable: outside });
+    runner = createRunner({ home, executable: outside, node: process.execPath });
 
     const outcome = await runner.run({ args: [], deadlineMs: 1_000 });
 

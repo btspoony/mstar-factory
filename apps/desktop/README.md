@@ -16,8 +16,11 @@ runtime token names, because Tailwind's palette would win over a same-named them
 agree; `src/design-contract.test.mjs` runs it with nonzero coverage.
 
 `src/components/ReadinessHull.tsx` renders the console: `Host ready`, the real shortcut
-registration state, the start-at-login state and every runtime slice the native-shell
-migration has not carried over, each with its issue and a visible `Not migrated` marker.
+registration state, the start-at-login state and every runtime slice whose host integration is
+still owed — never calling the shipped CLI runtime unmigrated — each with its issue and a visible
+marker. Seven slices with no host implementation say `Not migrated`; `node-runtime` says
+`Host pending` because its CLI runtime is ready while the in-app installation/onboarding entry
+belongs to I-000301, the issue that also owns sign-in.
 `src/readiness.ts` is the deterministic readiness report; `src/shortcut.ts` holds the
 shortcut's real registration state (`pending`, `registered`, `unavailable`). Neither
 reports Hub connectivity or a service that does not exist.
@@ -45,6 +48,9 @@ things. The Node/dsh/`hc` name and content scan is local evidence in
 `docs/research/native-shell-host.md`, not a CI step; that document also records the measured
 host, tray, residency and quit evidence.
 
-The readiness hull is the current console. The remaining runtime services, updater, pet,
-sign-in and Node/dsh/hc installation are owned by their listed issues; this host does not
-claim or bridge them.
+The readiness hull is the current console. Every runtime slice still owed is owned by the issue
+the console lists beside it: I-000301 owns sign-in and the in-app installation/onboarding entry for
+the owned Node, while updater (I-000295), pet (I-000296), in-process-bus (I-000297),
+terminal-adapter (I-000298), panic-isolation (I-000299) and mindcore (I-000300) keep their own.
+This host does not claim or bridge them. The CLI Hub already installs and launches its own Node
+runtime, and no application code resolves Node or dsh from PATH.

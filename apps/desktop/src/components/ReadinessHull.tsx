@@ -1,6 +1,6 @@
 import { Text, View, type Accessor } from "nsh";
 import type { LoginState } from "../login";
-import { hostReadiness, type HostState } from "../readiness";
+import { hostReadiness, type HostState, type RuntimeSlice } from "../readiness";
 import { shortcutState, type ShortcutState } from "../shortcut";
 
 const TITLE = "Morning Star Factory";
@@ -21,6 +21,11 @@ const LOGIN_TEXT: Record<LoginState, string> = {
   on: "开机启动:已开启",
   off: "开机启动:已关闭",
   unavailable: "开机启动:不可用",
+};
+
+const SLICE_STATE: Record<RuntimeSlice["state"], string> = {
+  "not-migrated": "未迁移 / Not migrated",
+  "host-pending": "待宿主接入 / Host pending",
 };
 
 export interface ReadinessHullProps {
@@ -70,14 +75,16 @@ export function ReadinessHull(props: ReadinessHullProps) {
       </View>
       <View class="rounded-(--radius-lg) border border-warn bg-bubble p-3">
         <Text testID="migration" class="text-(length:--text-label) font-semibold text-ink">
-          运行期迁移未完成 (Runtime migration incomplete)
+          宿主接入未完成 (Host integration incomplete)
         </Text>
-        <Text class="text-(length:--text-copy) text-ink-dim">运行期未迁移(迁移完成后消失):</Text>
+        <Text class="text-(length:--text-copy) text-ink-dim">运行期未迁移或待宿主接入(接入完成后消失):</Text>
       </View>
       <View class="gap-1">
         {readiness.slices.map((slice) => (
           <Text class="text-(length:--text-copy) text-ink-dim">
-            {`${slice.id} ${slice.issue} 未迁移 / Not migrated`}
+            {`${slice.id} ${slice.issue} ${SLICE_STATE[slice.state]}${
+              slice.state === "host-pending" ? `:${slice.detail}` : ""
+            }`}
           </Text>
         ))}
       </View>

@@ -130,14 +130,14 @@ async function terminal(f: Fixture): Promise<SigninAttempt> {
 }
 
 /** A home whose executable really canonicalizes inside it: `containedDestinations` runs for real. */
-function managedHome(): { dshHome: HomeIdentity; executable: string } {
+function managedHome(): { dshHome: HomeIdentity; executable: string; node: string } {
   const path = realpathSync(mkdtempSync(join(tmpdir(), "mstar-signin-")));
   dirs.push(path);
   mkdirSync(join(path, "runtime"));
   const executable = join(path, "runtime", "bin.js");
   writeFileSync(executable, "");
   const stats = statSync(path);
-  return { dshHome: { path, dev: stats.dev, ino: stats.ino }, executable };
+  return { dshHome: { path, dev: stats.dev, ino: stats.ino }, executable, node: process.execPath };
 }
 
 function update(phase: string, extra: Record<string, unknown> = {}, id = DSH_ID): string {
@@ -307,7 +307,7 @@ interface Fixture {
   readonly asserts: { target: DshTarget; options: GuardOptions }[];
   readonly opens: string[];
   readonly order: string[];
-  readonly home: { dshHome: HomeIdentity; executable: string };
+  readonly home: { dshHome: HomeIdentity; executable: string; node: string };
   readonly watch: Watch;
 }
 

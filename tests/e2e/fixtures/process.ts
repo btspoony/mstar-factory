@@ -8,6 +8,11 @@ import type { TestContext } from "vitest";
 
 const HUB_DIR = fileURLToPath(new URL("../../../packages/hub/", import.meta.url));
 /**
+ * The `serve` entry the startup tests spawn: the real startup with the Node install injected from
+ * the child interpreter, so a spawned case neither downloads Node nor creates `state/runtime`.
+ */
+export const SERVE_DRIVER = fileURLToPath(new URL("./serve-driver.ts", import.meta.url));
+/**
  * The ready line: the port digits must be followed by a non-digit, so a chunk boundary inside the
  * number cannot settle a truncated port.
  */
@@ -495,13 +500,15 @@ export async function runCli(
   options: {
     readonly timeoutMs?: number;
     readonly interpreter?: string;
+    /** The entry script; default `src/cli.ts`, and the startup serve cases use `SERVE_DRIVER`. */
+    readonly entry?: string;
     /** Runs once the child is tracked; the seam a case uses to wait for a marker and signal it. */
     readonly onSpawn?: (child: ChildProcess) => Promise<void>;
     /** Reads this run's supervised leader/child from its marker, for failure and completed-path teardown. */
     readonly supervisedTree?: () => SupervisedTree | undefined;
   } = {},
 ): Promise<CliResult> {
-  const child = spawn(options.interpreter ?? process.execPath, [join(HUB_DIR, "src", "cli.ts"), ...args], {
+  const child = spawn(options.interpreter ?? process.execPath, [options.entry ?? join(HUB_DIR, "src", "cli.ts"), ...args], {
     cwd: HUB_DIR,
     env,
     stdio: ["ignore", "pipe", "pipe"],
@@ -653,12 +660,10 @@ function viteNodeBin(): string {
 /**
  * The spawned driver: the same `vite-node --script src/dev.ts` that `pnpm dev` runs, so the real
  * entry (`openLeaseDb` → `startServer` → `installShutdown`) is what the test kills and restarts.
- *
- * `options.path` replaces `PATH`, which is how the `GET /env` case runs without a toolchain.
  */
 export async function startHub(
   stateDir: string,
-  options: { readonly path?: string; readonly port?: number } = {},
+  options: { readonly port?: number } = {},
 ): Promise<SpawnedHub> {
   const child = spawn(process.execPath, [viteNodeBin(), "--script", "src/dev.ts"], {
     cwd: HUB_DIR,
@@ -666,7 +671,6 @@ export async function startHub(
       ...process.env,
       MSTAR_HUB_STATE_DIR: stateDir,
       MSTAR_HUB_PORT: String(options.port ?? 0),
-      ...(options.path === undefined ? {} : { PATH: options.path }),
     },
     stdio: ["ignore", "pipe", "pipe"],
   });
@@ -760,14 +764,15 @@ function serveEnv(
 }
 
 /**
- * `hub serve` as `node <hub>/src/cli.ts serve` runs it: the full eight-step startup, so a test that
- * needs a guarded, listening Hub gets the production sequence rather than `pnpm dev`'s shortcut.
+ * `hub serve` as the production sequence runs it — state and home resolution, dsh install, guard,
+ * listener — with the Node install injected from the child interpreter (`serve-driver.ts`), so the
+ * case needs no archive and leaves no `state/runtime`.
  */
 export async function startServe(
   stateDir: string,
   options: { readonly dshHome: string; readonly port?: number },
 ): Promise<SpawnedHub> {
-  const child = spawn(process.execPath, [join(HUB_DIR, "src", "cli.ts"), "serve"], {
+  const child = spawn(process.execPath, [SERVE_DRIVER, "serve"], {
     cwd: HUB_DIR,
     env: serveEnv(stateDir, options),
     stdio: ["ignore", "pipe", "pipe"],
@@ -804,6 +809,7 @@ export async function runServeToExit(
     { ...serveEnv(stateDir, options), ...options.env },
     {
       timeoutMs: 10_000,
+      entry: SERVE_DRIVER,
       ...(options.onSpawn === undefined ? {} : { onSpawn: options.onSpawn }),
       ...(options.supervisedTree === undefined ? {} : { supervisedTree: options.supervisedTree }),
       ...(options.interpreter === undefined ? {} : { interpreter: options.interpreter }),

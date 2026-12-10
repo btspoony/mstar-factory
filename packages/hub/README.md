@@ -3,6 +3,198 @@
 The local Hub process. This package also carries the pinned dsh composition guard and its operator
 command.
 
+## Owned Node runtime
+
+The Hub runs on one exact Node build it installs itself: `24.23.0`, one official archive per
+committed `platform-arch` with its SHA-256. No ambient or `PATH`-resolved `node` is ever a
+candidate; `serveMain` installs or verifies this build before any dsh work, and every npm CLI,
+install probe, guard, headless runner, SDK resident and console materializer receives its absolute
+path. The package bins (`hub` and `mstar-hub`) both point at the POSIX launcher `bin/hub`, which
+selects or bootstraps that build before any JavaScript of this package runs.
+
+```sh
+hub --help                      # the usage text, printed without Node and without a state dir
+hub runtime install [--json]    # install or verify the exact build
+hub serve                       # install/verify, then run the full startup
+```
+
+- Every command except `--help` needs an absolute `MSTAR_HUB_STATE_DIR` before anything else: it
+  names both the owned runtime (`<state>/runtime`) and the Hub's own state. There is no default and
+  no cwd-relative guess.
+- The launcher reads the same committed release manifest as the TypeScript installer,
+  `src/node-runtime-release.txt` (one `version` line, one `<target> <sha256>` archive line and one
+  `<target>.node <sha256>` interpreter line per target), so the launcher and `NODE_RUNTIME_PIN`
+  cannot pin different builds.
+- The launcher's environment boundary is an **allowlist**, not a blacklist. Before the first
+  external command it fixes `PATH=/usr/bin:/bin`, `HOME`, `TMPDIR` and `LC_ALL=C`, switches
+  allexport off (`set +a`), reads `export -p` back through a here-document — no pipeline, so the
+  `unset` runs in the launcher shell — and unsets every exported name outside: the four fixed values,
+  `PWD`, `MSTAR_HUB_STATE_DIR`, the optional `MSTAR_DSH_HOME`/`MSTAR_HUB_PORT`/`MSTAR_LOCK_DIR`, the
+  proxy variables (`http_proxy`, `https_proxy`, `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`,
+  `all_proxy`, `NO_PROXY`, `no_proxy`) and the CA variables (`SSL_CERT_FILE`, `CURL_CA_BUNDLE`,
+  `NODE_EXTRA_CA_CERTS`). The parser reads every listing form — `export NAME=…`,
+  `readonly NAME=…`, and Bash's `declare -<flags> NAME=…` including `-rx` and `-ar` — and only a
+  plain identifier is ever unset. That clears present and future loader/tool controls —
+  `LD_PROFILE`, `LD_AUDIT`, `LD_PRELOAD`, `TAR_OPTIONS`, interpreter hooks — before `/usr/bin/env`
+  or curl starts, including controls this script has never heard of. It **fails closed**: a name
+  outside the allowlist that the shell holds read-only (Bash marks an inherited `SHELLOPTS` or any
+  `readonly` export `declare -rx`) is refused by name with `HUB_ENV_UNSET_FAILED: <name>` and the
+  launcher exits before starting any child — the `readonly -p` listing is checked first because
+  some shells abort the whole script on an attempted `unset` of a read-only name — and a name the
+  `unset` itself rejects is refused the same way. The explicit list
+  (`LD_PROFILE`, `LD_AUDIT`, `LD_PRELOAD`, `LD_LIBRARY_PATH`, `NODE_OPTIONS`, `NODE_PATH`,
+  `PERL5OPT`, `PERL5LIB`, `DYLD_INSERT_LIBRARIES`, `DYLD_LIBRARY_PATH`, `BASH_ENV`, `ENV`,
+  `CDPATH`) is the readable statement of the same boundary and names `LD_PROFILE`/`LD_AUDIT` because
+  the loader acts on the tool process itself. Behind it, defense in depth: every tool starts through
+  `tool` — `/usr/bin/env -i` carrying only `PATH`, `HOME` and `TMPDIR` — and the owned Node starts
+  through `run_cli`, which passes only `PATH`, `HOME`, `TMPDIR`, `MSTAR_HUB_STATE_DIR` and the
+  optional Hub settings, then execs `src/cli.ts` with the caller's argv. `/usr/bin/curl` is the one
+  transport command, started with `-q` so a caller's `~/.curlrc` cannot affect it, and it keeps the
+  caller's proxy and CA variables. The guarantee is about the children the launcher starts, not about
+  sanitizing the loader of the shell that already runs. The download goes to
+  `https://nodejs.org/dist/v24.23.0/...` into a work directory the downloader knows; the launcher
+  copies that file once into a private spool directory created only after the download, and seals
+  the copy read-only (`0400`, plus `chflags uchg` on macOS, where a failure to set the flag refuses
+  the run).
+- The download is never what runs: the launcher opens the **sealed copy** once and works from that
+  single descriptor — hashes it, compares the digest, rewinds, lists the archive, rewinds again and
+  extracts with the system `tar`. Verification comes **first**; nothing is listed, extracted or
+  executed before the archive digest matches, and after extraction the temporary `bin/node` must
+  hash to the committed `<target>.node` digest before `--version` or `bootstrap-install.ts` runs.
+  Extraction happens in a third, empty `mktemp -d` root created after the download, so an entry that
+  already exists in the download directory — even one shaped like an archive path — is never
+  overwritten by extraction and is reported as `recovery:` instead. The install then runs through
+  `src/runtime/bootstrap-install.ts` with `reuse: false` — a selection the launcher already rejected
+  is never probed or reused — which re-verifies and streams that same sealed copy and reports the
+  one canonical executable path. The launcher validates that path as absolute under the anchored
+  `<state>/runtime/releases/`, requires a regular executable, and execs **that** path on
+  `src/cli.ts`; the public `runtime/node` link is only the selection source and is never executed
+  after a bootstrap.
+- What this bootstrap holds: fixed system tools, the official archive digest before extraction, the
+  committed interpreter digest before any execution, and the installer's own re-verification before
+  it publishes. An arbitrary same-UID process that can already write this checkout or the state
+  directory is **outside** that boundary — it can change the launcher, the manifest or the state it
+  owns. The `0700` spool, the `0400` copy and the macOS user-immutable flag reduce accidental
+  damage; they are not a security boundary against the same user, and this README does not claim
+  otherwise.
+- The launcher never deletes recursively, and it settles by identity, not by name. Each of its
+  three directories — the download work directory, the sealed spool and the extraction root — is
+  settled only while it is still the directory that run created (inode and parent re-checked, and
+  the extraction root must still have been empty before tar). The download, the sealed copy and
+  every bookkeeping file are created exclusively (noclobber) and recorded with their inode when
+  created; no bookkeeping name is ever truncated or unlinked without that identity, and the
+  bookkeeping lives in the post-download spool, never in the directory the downloader knows.
+  Immediately after extraction the launcher records the inode of every extracted entry; at
+  settlement an entry is removed (`rm -f`/`rmdir`, files and links first, directories deepest first)
+  only while its current inode and path are still the recorded ones. A replaced, added or otherwise
+  unproven entry stays where it is and is reported as `recovery:` for the operator, and no state,
+  release or recovery entry is ever touched.
+- Layout under `MSTAR_HUB_STATE_DIR`: `runtime/releases/<version>-<archive sha256>/` holds one
+  complete extracted archive, `runtime/node` is the owned symlink switched in one rename, and the
+  marker `.mstar-node-runtime.json` records the version, target, archive digest and interpreter
+  digest.
+- Verification is by content, not by name: the marker must match the pin and record the committed
+  `<target>.node` interpreter digest, the interpreter must be the regular file whose digest the
+  marker recorded, and `--version` must print exactly `v24.23.0`. A freshly staged `bin/node` whose
+  digest is not the committed one is refused as `NODE_RUNTIME_EXECUTABLE_MISMATCH` before it is
+  executed, so an accepted archive cannot supply another interpreter. A verified selection reports
+  `satisfied` without downloading again; a changed, corrupt or
+  unselected release is rebuilt from the same archive under a free name, and an already published
+  tree is never removed or reused as someone else's. Only the release the public link selects is
+  ever probed or hashed.
+- The state path is normalized before any filesystem check: `MSTAR_HUB_STATE_DIR` must be absolute,
+  trailing separators are stripped, and the filesystem root or any `/./` or `/../` segment is
+  refused rather than resolved through a link. A state directory that is itself a symbolic link is
+  then refused with `NODE_RUNTIME_PATH_UNSAFE` — before any selection is read or an archive is
+  requested — instead of silently bootstrapping into whatever the link points at on every
+  invocation; an ancestor may still be a link, and the run binds to `pwd -P`. The TypeScript
+  installer remains the authoritative anchored check; the shell normalization only decides what the
+  shell reads.
+- The launcher repeats those checks before it executes a selection at all: `<state>`, `runtime` and
+  `releases` must be this user's own `0700` directories, the release and its `bin`/`lib` chain must
+  be real directories of this user, `runtime/node` must name exactly
+  `releases/<version>-<archive sha256>` or one `-g<digits>` generation of it, nothing from the
+  releases directory to `bin/node` or the bundled npm CLI may be a symbolic link, the marker must be
+  the installer's own record for that pin, target and archive digest, its interpreter digest must be
+  the committed `<target>.node` one, the interpreter must be a regular executable of this user whose
+  SHA-256 matches the marker, and `bin/node --version` must print the pin. A selection that fails any check is repaired from the verified archive instead of
+  being executed to find out what it is, and a repaired `-gN` generation is itself reused on the
+  next start.
+- The install lease is one fixed loopback port for the whole **network namespace**, not per OS user
+  (`NODE_RUNTIME_LEASE_PORT`): a concurrent install, a different user's install, or any other
+  listener on that port refuses with `NODE_RUNTIME_BUSY` instead of racing. Different state
+  directories are deliberately not independent, so wait for the other install, or, when an
+  unrelated process owns the port, identify it yourself — the refusal never guesses or terminates a
+  holder. e2e files therefore run serially.
+- A checksum mismatch is refused by name and no candidate byte executes, but the two entry paths
+  settle differently. The **shell bootstrap** compares the streamed digest before it extracts or
+  runs anything and, on a mismatch, exits before any state directory exists: it removes only the
+  archive it downloaded and its own work files (reporting `recovery:` residue for anything it did
+  not create), so nothing is extracted and nothing is written under `MSTAR_HUB_STATE_DIR`. The
+  **internal installer** (the CLI's own `runtime install`, or the bootstrap's install step) reaches
+  the same refusal after it has created its anchored staging tree, so it retains that staged tree
+  and reports it as `recovery:` for the operator while removing only the archive file it created.
+  Unsupported platform/arch, an extracted interpreter that is not the committed executable, unsafe
+  archive entries, an incomplete tree, a wrong `--version` and a failed publication are each a
+  named `NODE_RUNTIME_*` refusal.
+- Nothing the installer did not create in this run is ever removed. Pre-existing releases, staging
+  trees, archives, `node.old-*` directories and `.node-current-*` switch links are preserved and
+  listed as `recovery:` residue for the operator to delete after inspection; a failed install
+  removes only the regular-file archive it created while its anchors and inode still match.
+- Child environments stay restricted: the npm child gets the owned `bin` plus system defaults on
+  `PATH`, and a guarded dsh child gets only `PATH=/usr/bin:/bin`, `HOME`, `DSH_HOME`, `TMPDIR` and
+  `DSH_TELEMETRY_DISABLED=1`. Provider keys and Hub state paths are never inherited.
+
+`tests/e2e/owned-runtime.e2e.ts` proves the entry and the launch chain in two layers, and
+`src/launcher.test.ts` asserts statically that the shipped script pins `PATH=/usr/bin:/bin`, has no
+`command -v`, runs only the absolute `/usr/bin/curl`, reads no test archive/URL variable, starts
+every external command through the one `tool` wrapper and both interpreter handoffs through
+`run_cli`.
+
+- **Shipped package (`packages/hub/bin/hub` directly):** `--help`, the selection admission, the
+  startup-control sanitization and the refusals. The test builds an installer-shaped state from the exact local Node distribution — the
+  real `bin/node` (asserted to hash to the committed `<target>.node` digest), a contained npm CLI,
+  the installer's exact marker with the official archive digest, the public switch, and `0700`
+  state/runtime/releases — and runs the shipped launcher on it. A valid selection (canonical and a
+  `-gN` generation) reaches the owned interpreter (`hub status` against a dead port reports
+  `HUB_UNREACHABLE`) with no archive request. A tampered interpreter, a symlinked interpreter and a
+  widened release parent are refused before the stand-in executes, and the launcher's own bootstrap
+  is pointed at a dead proxy (`https_proxy`) so it fails as `NODE_RUNTIME_DOWNLOAD_FAILED` without
+  any network. The shipped cases also prove that `NODE_OPTIONS=--require <marker>` never loads into
+  the owned interpreter, that a trailing-separator spelling of a symlinked state path is normalized
+  and refused without executing the selection or touching its referent, and — with a state reached
+  through a symlinked ancestor and a status server that accepts but never answers — that the
+  process image (`ps -o comm=`) is the canonical release executable, not the admitted spelling.
+  Repair from a local archive is **fixture-copy** coverage, below.
+- **Fixture package root:** the shipped launcher with exactly two changes — the official download
+  **base** points at a loopback HTTP server, and `src/node-runtime-release.txt` names the digests of
+  an archive built from an exact `24.23.0` distribution already on the host (`MSTAR_E2E_NODE_DIST`,
+  else `~/.nvm/versions/node/v24.23.0`, `/usr/local/n/versions/node/v24.23.0`, or the running
+  interpreter's prefix; `bin/node --version` must print `v24.23.0` and npm must be bundled). The
+  `/usr/bin/curl` download step is unmodified and the loopback answers it, so the successful install
+  and the checksum-mismatch cases exercise the real download path end to end. The same copy covers
+  repair: a damaged selection (tampered or symlinked interpreter) is refused and rebuilt from the
+  local archive into a new verified generation, the damaged release is preserved and reported as
+  `recovery:`, and a repeat run reuses the generation without another download. `PERL5OPT`/
+  `PERL5LIB` pointing at a marker module prove the bootstrap's perl runs sanitized, a fixture
+  `src/cli.ts` records the handoff's child environment (with `LD_PRELOAD`/`LD_AUDIT`/`LD_PROFILE`
+  naming absent paths, `TAR_OPTIONS`, `NODE_OPTIONS`, `PERL5OPT`, `BASH_ENV` and an unrelated value
+  exported, the CLI sees only `HOME`, `MSTAR_HUB_STATE_DIR`, `PATH`, `TMPDIR` and the optional Hub
+  settings, none of the injected names, with its argv untouched; the loader diagnostic the
+  already-started shell prints for an absent preload library is outside the guarantee). On Linux an
+  install run with a `--checkpoint-action=exec` in `TAR_OPTIONS` proves the extraction tools never
+  see it (bsdtar ignores the variable, so that case is Linux-only); a compiled
+  `LD_AUDIT` library that records the name of every audited process proves only the launcher's own
+  interpreter is audited, never `env`, a tool or the owned Node; and a
+  self-consistent forged selection (marker digest matching its own malicious executable) is
+  rejected and rebuilt through `reuse: false` without ever running the stand-in. It also covers an
+  extracted interpreter that is not the committed executable, a sealed copy changed after its hash,
+  a replaced extracted entry, the settlement of download-directory entries the run never created,
+  and a guarded `serve`. `PATH` holds runnable decoy `node`/`dsh` executables first and the
+  test asserts they never ran; the only network is the loopback. The SDK turn is a **separate**
+  real-subprocess proof through `openSdkSession` — the test admits it directly, not through a
+  Hub-owned episode. The CI `e2e` job runs on that exact build and exports `MSTAR_E2E_NODE_DIST`.
+
 ## `hub dsh assert`
 
 Proves that one explicit dsh executable matches the factory's pinned composition
@@ -22,14 +214,14 @@ detached spawn) leaves the group and is not reaped (see [Isolation](#isolation))
 ### Usage
 
 ```sh
-hub dsh assert --executable <path> --dsh-home <path> [--node <path>] [--profile <id>] [--json]
+hub dsh assert --executable <path> --dsh-home <path> --node <path> [--profile <id>] [--json]
 ```
 
 | Flag | Required | Meaning |
 |------|----------|---------|
 | `--executable <path>` | yes | Absolute path to `<prefix>/node_modules/@deepseek-ai/dsh/lib/bin.js`. A relative path is a usage error. |
 | `--dsh-home <path>` | yes | Absolute path to an isolated, already created `DSH_HOME`. A relative path is a usage error. |
-| `--node <path>` | no | Absolute path to the Node interpreter. Defaults to the interpreter running the command. |
+| `--node <path>` | yes | Absolute path to the owned Node interpreter; the ambient process is never used. |
 | `--profile <id>` | no | One of `headless`, `sdk`, `console`. Omitted runs all three. |
 | `--json` | no | Print the `GuardReport` as one JSON object instead of the human table. |
 
