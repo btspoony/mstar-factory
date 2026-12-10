@@ -440,9 +440,6 @@ fn prepare_inner(
         }
         abandon(locator, &marker)?;
     }
-    // A new attempt supersedes the previous outcome: its record moves to `history/` so
-    // `updateStatus` never reports a rollback that the following attempt already replaced.
-    archive_rollback(locator)?;
     if hub.reachable {
         drain_hub(&hub, limits)?;
     }
@@ -503,6 +500,16 @@ fn prepare_inner(
             .status();
         e
     })?;
+    // The attempt is committed: only now does the previous outcome leave the live slot, so a
+    // preparation that failed at any earlier step still reports the rollback it came from.
+    if let Err(refusal) = archive_rollback(locator) {
+        let _ = Command::new(KILL)
+            .arg("-TERM")
+            .arg(helper.id().to_string())
+            .status();
+        let _ = settle(locator, &pending);
+        return Err(refusal);
+    }
     Ok(json!({
         "status": "prepared",
         "code": Value::Null,

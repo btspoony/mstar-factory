@@ -115,8 +115,9 @@ delete the coordinator performs, and only for a path proven to be its own: a chi
 `updates/backups`, this module's name, a real directory rather than a link, still resolving inside
 `updates/backups`, and the same inode that was inspected. The failed installed app and any path
 outside that anchor are never deleted recursively. A new attempt moves the previous
-`updates/rollback.json` into `updates/history/` before writing its marker, so `updateStatus()`
-reports the current attempt's outcome and never a superseded one.
+`updates/rollback.json` into `updates/history/` once it is committed — its marker written and the
+rollback helper started — so a preparation that fails earlier (a drain timeout, a refused backup,
+an unreadable bundle) leaves the last outcome visible as `rolled-back` instead of hiding it.
 
 Everything lives under `~/Library/Application Support/com.mstar-factory.desktop/`: `hub-state/`
 (the Hub's `MSTAR_HUB_STATE_DIR`, read for `hub.pid` and `hub.port`) and `updates/`, which holds

@@ -848,6 +848,38 @@ fn a_rollback_record_is_archived_by_the_next_update() {
 }
 
 #[test]
+fn a_failed_preparation_keeps_the_previous_rollback_visible() {
+    let root = temp("failed-prepare");
+    let app = app_at(&root, "0.0.9", 1);
+    let locator = root.locator(&app);
+    roll_back(&locator, &app);
+    let restored = read_json(&locator.rollback()).unwrap().unwrap();
+
+    // A preparation that cannot read the app bundle fails before it commits anything.
+    fs::remove_file(app.join("Contents/Info.plist")).unwrap();
+    let failed = prepare(&locator, &limits(), "0.1.1", None);
+
+    assert_eq!(failed["status"], "unavailable", "{failed}");
+    assert_eq!(failed["code"], "UPDATE_UNAVAILABLE");
+    assert!(locator.rollback().exists(), "the last outcome stays visible");
+    assert!(history_records(&locator).is_empty(), "a failed attempt archives nothing");
+    let status = update_status(&locator);
+    assert_eq!(status["status"], "rolled-back", "{status}");
+    assert_eq!(status["failedCopy"], restored["failedCopy"]);
+    assert_eq!(status["restored"], true);
+
+    // Once a preparation succeeds, the record moves to history and the live slot is the attempt.
+    write_version(&app, "0.0.9", 1);
+    let prepared = prepare(&locator, &limits(), "0.1.1", None);
+
+    assert_eq!(prepared["status"], "prepared", "{prepared}");
+    assert!(!locator.rollback().exists());
+    assert_eq!(history_records(&locator).len(), 1);
+    assert_eq!(update_status(&locator)["status"], "pending");
+    assert_eq!(cancel(&locator, &limits())["status"], "cancelled");
+}
+
+#[test]
 fn a_rollback_record_is_archived_by_a_cancel() {
     let root = temp("rollback-cancel");
     let app = app_at(&root, "0.0.9", 1);
