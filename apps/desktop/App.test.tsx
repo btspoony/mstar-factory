@@ -68,7 +68,16 @@ test("a restored rollback stays visible in the update panel, honestly reported",
 
 test("a pending snapshot stops claiming pending once the settle clears it", async () => {
   const app = await open("./probes/update-settle/App.tsx", DESKTOP);
-  await app.waitUntil(() => app.texts().some((text) => text.startsWith("更新:尚未检查")), { timeout: 15000 });
+  // The probe seeds the panel with the pending snapshot the controller
+  // exposes while settlement runs: the line must be there before anything
+  // settles, so the test cannot pass early against a stale snapshot.
+  await app.waitUntil(
+    () => app.texts().some((text) => text.startsWith("回滚:pending") && text.includes("helper 运行中")),
+    { timeout: 15000 },
+  );
+  await app.press("id:settle-now");
+  // completeUpdate() and the post-settle updateStatus() refresh have run.
+  await app.waitUntil(() => app.texts().includes("settle-complete"), { timeout: 15000 });
   const texts = app.texts();
   expect(texts.some((text) => text.startsWith("回滚:pending"))).toBe(false);
   expect(texts.some((text) => text.includes("helper 运行中"))).toBe(false);
