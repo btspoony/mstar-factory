@@ -49,10 +49,22 @@ export function parseReleaseLock(text: string, source = "release-lock.json"): Ap
   });
 }
 
+/**
+ * Reads the shipped lock. A missing or unreadable file takes the same named refusal as a malformed
+ * one, so module initialization never leaks a raw filesystem error.
+ */
+export function loadReleaseLock(source: string = fileURLToPath(RELEASE_LOCK)): AppReleaseLock {
+  let text: string;
+  try {
+    text = readFileSync(source, "utf8");
+  } catch (error) {
+    throw invalid(source, `unreadable: ${error instanceof Error ? error.message : String(error)}`);
+  }
+  return parseReleaseLock(text, source);
+}
+
 /** The one lock this build ships, read beside the compiled module. */
-export const APP_RELEASE_LOCK: AppReleaseLock = parseReleaseLock(
-  readFileSync(fileURLToPath(RELEASE_LOCK), "utf8"),
-);
+export const APP_RELEASE_LOCK: AppReleaseLock = loadReleaseLock();
 
 /** The pins a lock must agree with before any runtime work starts. */
 export interface ReleasePins {

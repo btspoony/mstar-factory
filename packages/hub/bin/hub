@@ -234,6 +234,25 @@ if [ -z "$executable_digest" ]; then
   exit 1
 fi
 
+# The release lock is the app-level version source; the manifest above carries the detailed archive
+# and interpreter digests. A missing, unreadable or ambiguous lock is refused, and a Node version the
+# manifest does not pin is the one refusal every command shares: nothing is selected, downloaded,
+# installed or executed before this decision.
+release_lock=$root/src/release-lock.json
+if [ ! -f "$release_lock" ] || [ ! -r "$release_lock" ]; then
+  printf '%s\n' "hub: RELEASE_LOCK_INVALID: $release_lock is missing or unreadable" >&2
+  exit 1
+fi
+locked_node=$(tool sed -n 's/^[[:space:]]*"node"[[:space:]]*:[[:space:]]*"\([^"]*\)".*$/\1/p' "$release_lock")
+if [ -z "$locked_node" ] || [ -n "$(printf '%s\n' "$locked_node" | tool sed -n '2p')" ]; then
+  printf '%s\n' "hub: RELEASE_LOCK_INVALID: $release_lock must name exactly one \"node\" version" >&2
+  exit 1
+fi
+if [ "$locked_node" != "$pinned" ]; then
+  printf '%s\n' "hub: VERSION_LOCK_MISMATCH: release lock node $locked_node != manifest $pinned" >&2
+  exit 1
+fi
+
 # The one digest tool both the selected-release check and the bootstrap hash with.
 if [ -x /usr/bin/shasum ]; then
   sha_command=/usr/bin/shasum

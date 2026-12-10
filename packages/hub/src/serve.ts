@@ -1,4 +1,4 @@
-import { accessSync, constants, lstatSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync, type Stats } from "node:fs";
+import { accessSync, constants, mkdtempSync, readFileSync, realpathSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, sep } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -23,6 +23,7 @@ import {
   type SettlementMode,
 } from "@mstar-factory/node";
 import { createBus, type Bus } from "./bus.ts";
+import { acquireControlLease, publishControlFiles, removeOwnedMetadata, type ControlLease } from "./control-lease.ts";
 import { oneLine, violationLine } from "./dsh/cli.ts";
 import {
   checkContract,
@@ -50,7 +51,7 @@ import { startServer, type AlarmAccess, type ServerHandle } from "./server.ts";
 import { installNodeRuntime, NODE_RUNTIME_PIN, type NodeRuntimeResult } from "./node-runtime.ts";
 import { APP_RELEASE_LOCK, releaseLockMismatch, type ReleasePins } from "./release-lock.ts";
 import { createSigninService, platformOpenUrl, type SigninRuntime, type SigninService } from "./signin.ts";
-import { ensureStateDir, resolveStateDir } from "./state-dir.ts";
+import { assertStateDirPath, ensureStateDir, resolveStateDir } from "./state-dir.ts";
 import { createStore } from "./store.ts";
 import { generateToken, publishToken } from "./token.ts";
 
@@ -73,69 +74,6 @@ function managedMcpClientEntry(executable: string, home: string): string | null 
     return statSync(entry).isFile() ? entry : null;
   } catch {
     return null;
-  }
-}
-
-/** The control files a native coordinator reads beside the token: the serving pid and its port. */
-export const HUB_PID_FILE = "hub.pid";
-export const HUB_PORT_FILE = "hub.port";
-
-/**
- * The state directory must be the real directory the token lands in. A link or any other
- * non-directory is refused before the lease, the bind or a control-file write, so metadata can never
- * be written through it; an absent path is not unsafe, because nothing can be written through it.
- */
-function anchorStateDir(dir: string): void {
-  let entry: Stats;
-  try {
-    entry = lstatSync(dir);
-  } catch (cause) {
-    if ((cause as NodeJS.ErrnoException).code === "ENOENT") return;
-    throw new Error(`HUB_STATE_DIR_UNSAFE: ${dir}: ${reason(cause)}`);
-  }
-  if (!entry.isDirectory()) throw new Error(`HUB_STATE_DIR_UNSAFE: ${dir} is not a real directory`);
-}
-
-/**
- * One control file through a staged rename: `0600` is set on the staging file before a byte lands, so
- * a reader sees the previous file or the new one, and a mid-write failure removes the staging path.
- */
-function writeControlFile(dir: string, name: string, text: string): void {
-  const staging = join(dir, `${name}.new-${process.pid}`);
-  // This pid's own residue from an interrupted start; no other writer's file is touched.
-  rmSync(staging, { force: true });
-  try {
-    writeFileSync(staging, text, { mode: 0o600, flag: "wx" });
-    renameSync(staging, join(dir, name));
-  } catch (cause) {
-    try {
-      rmSync(staging, { force: true });
-    } catch {
-      // The write failure is the one the caller reports.
-    }
-    throw cause;
-  }
-}
-
-/** Removes both control files; a missing one is already the target state. */
-function removeControlFiles(dir: string): void {
-  for (const name of [HUB_PID_FILE, HUB_PORT_FILE]) {
-    try {
-      unlinkSync(join(dir, name));
-    } catch (cause) {
-      if ((cause as NodeJS.ErrnoException).code !== "ENOENT") throw cause;
-    }
-  }
-}
-
-/** Publishes both control files: the port first, so a pid never names a Hub whose port is unreadable. */
-function publishControl(dir: string, pid: number, port: number): void {
-  writeControlFile(dir, HUB_PORT_FILE, `${port}\n`);
-  try {
-    writeControlFile(dir, HUB_PID_FILE, `${pid}\n`);
-  } catch (cause) {
-    removeControlFiles(dir);
-    throw cause;
   }
 }
 
@@ -731,7 +669,7 @@ export async function startListener(
   // A cancelled start opens nothing; the caller reports the same named cancellation either way.
   if (aborted(signal)) throw cancel();
   // An unsafe state directory is refused before the lease, the bind or any file this start writes.
-  anchorStateDir(state.dir);
+  assertStateDirPath(state.dir);
   const db = (seams?.openDb ?? openLeaseDb)(state.dir);
 
   // A fresh bearer every start; revocation is a restart (A-21 § Risks). It stays in memory until
@@ -854,9 +792,22 @@ export async function startListener(
     throw cancel();
   }
 
+  // The control lease makes this metadata single-writer before the token lands: a second live Hub on
+  // another port of this directory is refused instead of erasing the first one's pid and port.
+  let lease: ControlLease;
+  try {
+    lease = acquireControlLease(state.dir, process.pid);
+  } catch (cause) {
+    await closeQuietly(server);
+    await stopEpisodes(episodes);
+    db.close();
+    throw cause;
+  }
+
   try {
     (seams?.publishToken ?? publishToken)(state.dir, token);
   } catch (cause) {
+    lease.release();
     // The forced close also stops the acquired service before the lease closes.
     // A listening Hub whose token nobody can read is unreachable but alive; it stops instead.
     await closeQuietly(server);
@@ -868,14 +819,22 @@ export async function startListener(
   // Both control files land only after the bind and the token: a pid or port that exists names a Hub
   // a client can already reach. A failed publication stops the start instead of serving unannounced.
   try {
-    publishControl(state.dir, process.pid, server.port);
+    publishControlFiles(state.dir, process.pid, server.port);
   } catch (cause) {
+    lease.release();
     await closeQuietly(server);
     await stopEpisodes(episodes);
     db.close();
     throw new Error(`HUB_METADATA_UNWRITABLE: ${reason(cause)}`);
   }
-  controlOwners.set(server, () => removeControlFiles(state.dir));
+  // Shutdown removes only this server's metadata, then only this lease's lock.
+  controlOwners.set(server, () => {
+    try {
+      removeOwnedMetadata(state.dir, process.pid, server.port);
+    } finally {
+      lease.release();
+    }
+  });
 
   // Registered before the ready line: every later shutdown stops it before the lease handle closes.
   if (episodes !== undefined) episodeOwners.set(server, episodes);
@@ -1045,6 +1004,12 @@ export async function serveMain(options: ServeOptions): Promise<number> {
   // refuses a linked or foreign path without following it, where `ensureStateDir` would chmod the
   // referent. `pnpm dev` skips the installer, so it still provisions the directory it needs itself.
   if (!options.assertRuntime) {
+    // A linked or foreign state path is refused before `mkdir`/`chmod` can reach through it.
+    try {
+      assertStateDirPath(state.dir);
+    } catch (cause) {
+      return fail(`hub: ${reason(cause)}`);
+    }
     try {
       ensureStateDir(state.dir);
     } catch (cause) {

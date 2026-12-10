@@ -49,12 +49,11 @@ import {
 } from "./foreman-episode.js";
 import { startServer, type ServerHandle } from "./server.js";
 import { installNodeRuntime } from "./node-runtime.js";
+import { CONTROL_LOCK, HUB_PID_FILE, HUB_PORT_FILE } from "./control-lease.js";
 import { APP_RELEASE_LOCK } from "./release-lock.js";
 import { createSigninService, type SigninRuntime, type SigninService } from "./signin.js";
 import {
   factoryAlarms,
-  HUB_PID_FILE,
-  HUB_PORT_FILE,
   residentAlarm,
   serveMain,
   startListener,
@@ -155,12 +154,30 @@ describe("hub startListener", () => {
 
     expect(readFileSync(join(dir, HUB_PID_FILE), "utf8")).toBe(`${process.pid}\n`);
     expect(readFileSync(join(dir, HUB_PORT_FILE), "utf8")).toBe(`${hub.port}\n`);
-    for (const name of [HUB_PID_FILE, HUB_PORT_FILE]) {
+    for (const name of [HUB_PID_FILE, HUB_PORT_FILE, CONTROL_LOCK]) {
       expect(statSync(join(dir, name)).mode & 0o777).toBe(0o600);
     }
 
     expect(await stop(hub.server, hub.db)).toBe(true);
-    for (const name of [HUB_PID_FILE, HUB_PORT_FILE]) {
+    for (const name of [HUB_PID_FILE, HUB_PORT_FILE, CONTROL_LOCK]) {
+      expect(existsSync(join(dir, name))).toBe(false);
+    }
+  });
+
+  it("refuses a second live Hub on another port and keeps the first metadata until its own shutdown", async () => {
+    const dir = stateDir();
+    vi.spyOn(console, "log").mockImplementation(() => undefined);
+    const first = await startListener({ dir }, 0);
+    try {
+      await expect(startListener({ dir }, 0, trackingSeams())).rejects.toThrow("HUB_METADATA_BUSY");
+
+      expect(readFileSync(join(dir, HUB_PID_FILE), "utf8")).toBe(`${process.pid}\n`);
+      expect(readFileSync(join(dir, HUB_PORT_FILE), "utf8")).toBe(`${first.port}\n`);
+      expect(JSON.parse(readFileSync(join(dir, CONTROL_LOCK), "utf8"))).toMatchObject({ pid: process.pid });
+    } finally {
+      expect(await stop(first.server, first.db)).toBe(true);
+    }
+    for (const name of [HUB_PID_FILE, HUB_PORT_FILE, CONTROL_LOCK]) {
       expect(existsSync(join(dir, name))).toBe(false);
     }
   });
@@ -173,6 +190,31 @@ describe("hub startListener", () => {
     await expect(startListener({ dir: link }, 0)).rejects.toThrow("HUB_STATE_DIR_UNSAFE");
 
     expect(readdirSync(target)).toEqual([]);
+  });
+
+  it("refuses a linked state directory in development before changing its target", async () => {
+    const target = stateDir();
+    chmodSync(target, 0o755);
+    writeFileSync(join(target, "keep.txt"), "keep\n");
+    const link = join(stateDir(), "state-link");
+    symlinkSync(target, link);
+    const errors: string[] = [];
+    vi.spyOn(console, "error").mockImplementation((line: string) => void errors.push(line));
+    const cleanup = ownSignals();
+    try {
+      const code = await serveMain({
+        assertRuntime: false,
+        env: { MSTAR_HUB_STATE_DIR: link },
+        exit: () => undefined,
+      });
+
+      expect(code).toBe(1);
+      expect(errors).toEqual([`hub: HUB_STATE_DIR_UNSAFE: ${link} is not a real directory`]);
+      expect(statSync(target).mode & 0o777).toBe(0o755);
+      expect(readFileSync(join(target, "keep.txt"), "utf8")).toBe("keep\n");
+    } finally {
+      cleanup();
+    }
   });
 
   it("keeps the factory and its timeline rows across a restart of the same state directory", async () => {

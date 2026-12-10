@@ -1,7 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { DSH_PIN } from "./dsh/pin.js";
 import { NODE_RUNTIME_PIN } from "./node-runtime.js";
-import { APP_RELEASE_LOCK, parseReleaseLock, releaseLockMismatch } from "./release-lock.js";
+import { APP_RELEASE_LOCK, loadReleaseLock, parseReleaseLock, releaseLockMismatch } from "./release-lock.js";
 
 describe("release lock", () => {
   it("pins the exact app, Node and dsh release", () => {
@@ -9,9 +8,8 @@ describe("release lock", () => {
     expect(Object.isFrozen(APP_RELEASE_LOCK)).toBe(true);
   });
 
-  it("agrees with the detailed Node and dsh manifests", () => {
+  it("agrees with the detailed Node manifest", () => {
     expect(APP_RELEASE_LOCK.node).toBe(NODE_RUNTIME_PIN.version);
-    expect(APP_RELEASE_LOCK.dsh).toBe(DSH_PIN.version);
   });
 
   it.each([
@@ -23,6 +21,12 @@ describe("release lock", () => {
     ["malformed JSON", "appVersion: 0.1.0"],
   ])("refuses %s", (_label, text) => {
     expect(() => parseReleaseLock(text)).toThrow(/^RELEASE_LOCK_INVALID: /);
+  });
+
+  it("names a missing or unreadable lock instead of leaking a filesystem error", () => {
+    expect(() => loadReleaseLock("/nonexistent/mstar/release-lock.json")).toThrow(
+      /^RELEASE_LOCK_INVALID: .*release-lock\.json: unreadable: /,
+    );
   });
 
   it("names every pin that disagrees with the lock", () => {

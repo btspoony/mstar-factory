@@ -16,17 +16,26 @@ command.
 - `DSH_PIN.version` (`src/dsh/pin.ts`) is read from this lock; `DSH_PIN.nodeRange` stays the dsh
   compatibility range. The detailed manifests keep their own evidence: `src/node-runtime-release.txt`
   holds the Node archives and digests, and `src/dsh/snapshots/` holds the pinned composition.
-- `serveMain` compares the compiled pins (`NODE_RUNTIME_PIN.version` and `DSH_PIN.version`) with the
-  lock before the Node/dsh install, the managed home and the listener. Any disagreement refuses with
-  `VERSION_LOCK_MISMATCH` and exits `1`, so a build cannot run a runtime the lock does not name.
-  `src/release-lock.test.ts` asserts the lock agrees with both manifests.
-- After the listener binds and the token is published, the Hub writes `hub.pid` and `hub.port` under
-  `MSTAR_HUB_STATE_DIR`. Each file is staged and renamed with mode `0600`, the port first, so a
-  reader sees the previous file or the new one and a pid never names a Hub whose port is unreadable.
-  A failed publication stops the start (`HUB_METADATA_UNWRITABLE`) instead of serving unannounced,
-  and `stop()` removes both files after the listener closes. A state directory that is a symbolic
-  link or not a real directory is refused with `HUB_STATE_DIR_UNSAFE` before the lease, the bind or
-  any control-file write.
+- The shipped launcher (`bin/hub`) makes the same check before it selects or downloads anything:
+  `src/release-lock.json` must name exactly one `node` version or the command exits
+  `RELEASE_LOCK_INVALID`, and a version the manifest does not pin exits `VERSION_LOCK_MISMATCH`.
+  Both `hub serve` and `hub runtime install` therefore refuse before a Node candidate runs or an
+  archive is fetched. `serveMain` repeats the check against the compiled pins
+  (`NODE_RUNTIME_PIN.version` and `DSH_PIN.version`) before the Node/dsh install, the managed home
+  and the listener, so a build compiled with disagreeing pins also refuses. `src/release-lock.test.ts`
+  asserts the lock agrees with the Node manifest, and `src/launcher.test.ts` proves that a mismatched
+  or missing lock executes no candidate and starts no download.
+- One live Hub owns a state directory's control metadata through `hub.control.lock`, created
+  exclusively with the serving pid and a random owner token (`0600`). A second live Hub refuses with
+  `HUB_METADATA_BUSY`; a lock whose pid is gone is reclaimed only while the opened inode still
+  matches, so a replacement is never deleted. After the listener binds and the token is published,
+  the Hub writes `hub.pid` and `hub.port` under `MSTAR_HUB_STATE_DIR` (staged and renamed, mode
+  `0600`, the port first, so a reader sees the previous file or the new one and a pid never names a
+  Hub whose port is unreadable). A failed publication stops the start (`HUB_METADATA_UNWRITABLE`)
+  instead of serving unannounced. `stop()` removes both files only while they still name this server,
+  then removes the lock only while its token matches. A state directory that is a symbolic link or
+  not a real directory is refused with `HUB_STATE_DIR_UNSAFE` in both development and production,
+  before `mkdir`/`chmod`, the lease, the bind or any control-file write.
 - Re-pinning means editing `src/release-lock.json` and the detailed manifests it must agree with. An
   unchanged lock leaves the installed runtimes untouched — the dsh installer probes the published
   `runtime/` and reports `satisfied`. A new dsh version reinstalls through the application-owned

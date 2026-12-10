@@ -1,4 +1,4 @@
-import { chmodSync, mkdirSync } from "node:fs";
+import { chmodSync, lstatSync, mkdirSync, type Stats } from "node:fs";
 import { isAbsolute, parse, resolve } from "node:path";
 
 export type StateDirResult =
@@ -37,11 +37,30 @@ export function resolveStateDir(value: string | undefined): StateDirResult {
 }
 
 /**
+ * The state directory must be the real directory the lease, token and control files land in. A link
+ * or any other non-directory is refused before `mkdir`/`chmod` can reach through it; an absent path
+ * is allowed because nothing can be written through it yet.
+ */
+export function assertStateDirPath(dir: string): void {
+  let entry: Stats;
+  try {
+    entry = lstatSync(dir);
+  } catch (cause) {
+    if ((cause as NodeJS.ErrnoException).code === "ENOENT") return;
+    throw new Error(
+      `HUB_STATE_DIR_UNSAFE: ${dir}: ${cause instanceof Error ? cause.message : String(cause)}`,
+    );
+  }
+  if (!entry.isDirectory()) throw new Error(`HUB_STATE_DIR_UNSAFE: ${dir} is not a real directory`);
+}
+
+/**
  * Creates the state directory 0o700, or tightens an existing one: `mkdir`'s mode never applies to a
  * directory that already exists, and the lease DB and token must never land in a directory this
- * process did not make private. Throws when the path exists and is not a directory.
+ * process did not make private. A linked or non-directory path is refused before either call.
  */
 export function ensureStateDir(dir: string): void {
+  assertStateDirPath(dir);
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   chmodSync(dir, 0o700);
 }

@@ -1,4 +1,4 @@
-import { chmod, mkdtemp, rm, stat, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -80,5 +80,20 @@ describe("hub state directory creation", () => {
     await writeFile(file, "");
 
     expect(() => ensureStateDir(file)).toThrow();
+  });
+
+  it("refuses a linked directory before creating or tightening its target", async () => {
+    const parent = await tempDir();
+    const target = join(parent, "target");
+    await mkdir(target, { recursive: true });
+    await chmod(target, 0o755);
+    await writeFile(join(target, "keep.txt"), "keep\n");
+    const link = join(parent, "state");
+    await symlink(target, link);
+
+    expect(() => ensureStateDir(link)).toThrow("HUB_STATE_DIR_UNSAFE");
+
+    expect(await modeOf(target)).toBe(0o755);
+    expect(await readFile(join(target, "keep.txt"), "utf8")).toBe("keep\n");
   });
 });
