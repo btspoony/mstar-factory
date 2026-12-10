@@ -30,46 +30,50 @@ export interface ReleaseLock {
   readonly dsh: string;
 }
 
-/** The console's one update state: the version lock, the found update's
- * version, download progress and the last named refusal. */
-export interface UpdaterState {
-  readonly status: UpdaterStatus;
-  readonly lock: ReleaseLock | null;
-  readonly updateVersion: string | null;
-  readonly received: number | null;
-  readonly total: number | null;
-  readonly code: string | null;
-  readonly reason: string | null;
-}
-
-/** The native coordinator's parsed JSON answers; every refusal keeps its
- * named `code` so the console can name what refused. */
-export interface PrepareAnswer {
-  readonly status: "prepared" | "deferred" | "unavailable";
-  readonly code?: string | null;
-  readonly reason?: string | null;
-}
-
-export interface BeginAnswer {
-  readonly status: "begun" | "idle" | "unavailable";
-  readonly code?: string | null;
-  readonly reason?: string | null;
-}
-
-export interface SettleAnswer {
-  readonly status: "cleared" | "idle" | "waiting" | "unavailable";
-  readonly code?: string | null;
-  readonly reason?: string | null;
-}
-
-/** The rollback state as the native helper reports it: what a pending or
- * rolled-back attempt was, so the console can surface it instead of hiding
- * it. */
+/** The rollback state as the native helper reports it, preserved in the
+ * console independently of the transient check/download/install status, so
+ * a restored trial stays visible after the settle that reports it. */
 export interface RollbackStatus {
   readonly status: "idle" | "pending" | "rolled-back";
   readonly target: string | null;
   readonly previousVersion: string | null;
+  readonly previousBuild: number | null;
   readonly helperRunning: boolean;
+  readonly cancelled: boolean;
+  readonly failedCopy: boolean;
+  readonly restored: boolean;
+}
+
+/** What a failed step needs before the flow can be trusted again:
+ * `settle` — the health write that commits a mounted update never
+ * confirmed; `cancel` — an install failed and the native attempt could not
+ * be withdrawn. `null` means no recovery pending. */
+export type RecoveryAction = "settle" | "cancel";
+
+/** The native coordinator's parsed and validated JSON answers; every
+ * refusal keeps its named `code` so the console can name what refused. */
+export interface PrepareAnswer {
+  readonly status: "prepared" | "deferred" | "unavailable";
+  readonly code: string | null;
+  readonly reason: string | null;
+}
+
+export interface BeginAnswer {
+  readonly status: "begun" | "idle" | "unavailable";
+  readonly code: string | null;
+  readonly reason: string | null;
+}
+
+export interface SettleAnswer {
+  readonly status: "cleared" | "idle" | "waiting" | "unavailable";
+  readonly code: string | null;
+  readonly reason: string | null;
+}
+
+export interface CancelAnswer {
+  readonly status: "cancelled" | "idle" | "unavailable";
+  readonly code: string | null;
+  readonly reason: string | null;
 }
 
 /** The `Promise<string>` JSON methods of the `updater-native` nshm. TSX
@@ -101,18 +105,42 @@ export interface UpdaterOptions {
   native?: NativeUpdaterModule | null;
 }
 
+/** The console's one update state: the version lock, the found update's
+ * version, download progress, the preserved rollback/trial report and the
+ * last named refusal with its recovery path. */
+export interface UpdaterState {
+  readonly status: UpdaterStatus;
+  readonly lock: ReleaseLock | null;
+  readonly updateVersion: string | null;
+  readonly received: number | null;
+  readonly total: number | null;
+  readonly code: string | null;
+  readonly reason: string | null;
+  readonly rollback: RollbackStatus | null;
+  readonly recovery: RecoveryAction | null;
+}
+
 export interface UpdaterControl {
   readonly state: Accessor<UpdaterState>;
+  /** A no-op while any step is busy: no state change, no generation bump,
+   * so an in-flight operation keeps owning the state and its native
+   * attempt. */
   check(): Promise<void>;
   download(): Promise<void>;
   /** Prepares the found update natively (`prepareUpdate(update.version)`),
    * then `beginInstall()` immediately before `installAndRestart`; a
    * deferred or refused preparation never installs, and a failed install
-   * withdraws the attempt with `cancelUpdate()`. */
+   * withdraws the attempt with `cancelUpdate()` — a failed withdrawal is
+   * surfaced with a `recovery: "cancel"` retry. */
   restart(): Promise<void>;
-  /** After the app mounts: settles a started update with the native
-   * `completeUpdate()` and reads the rollback state back, so a pending
-   * rollback or trial is visible in the console. */
+  /** After the app mounts, and retryable from the UI: settles a started
+   * update with the native `completeUpdate()` and refreshes the preserved
+   * rollback report, independent of the user-operation generation. */
+  settle(): Promise<void>;
+  /** Retries withdrawing a failed install's native attempt
+   * (`cancelUpdate`) after `recovery: "cancel"`. */
+  withdraw(): Promise<void>;
+  /** The mount entry point; one settle round, retryable through `settle`. */
   onAppMount(): Promise<void>;
   dismiss(): void;
 }
@@ -127,18 +155,109 @@ export interface Refusal {
 }
 
 export function namedError(error: unknown): Refusal {
-  const value = error as { code?: unknown; message?: unknown } | null | undefined;
+  const value = error as { code?: unknown; message?: unknown; reason?: unknown } | null | undefined;
   const code = typeof value?.code === "string" && value.code ? value.code : "UPDATE_FAILED";
-  const reason = typeof value?.message === "string" && value.message ? value.message : "未知错误 / Unknown error";
+  const reason =
+    typeof value?.message === "string" && value.message
+      ? value.message
+      : typeof value?.reason === "string" && value.reason
+        ? value.reason
+        : "未知错误 / Unknown error";
   return { code, reason };
 }
 
-export function parseJson<T>(raw: string, what: string): T {
+function readNullableString(value: unknown): string | null {
+  return typeof value === "string" ? value : null;
+}
+
+function readNullableBoolean(value: unknown): boolean | null {
+  return typeof value === "boolean" ? value : null;
+}
+
+function invalidPayload(what: string): Refusal {
+  return { code: "INVALID_NATIVE_PAYLOAD", reason: `${what} answered valid JSON with an invalid shape` };
+}
+
+/** Asserts only object-ness at the boundary; every field a validator uses
+ * is then checked with `typeof` against the named payload type. */
+function asFields(value: unknown, what: string): Record<string, unknown> {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) throw invalidPayload(what);
+  return value as Record<string, unknown>;
+}
+
+/** Validates the parsed JSON of one native call: object shape, status
+ * discriminant and the nullable field types, before any use. */
+export function parseNative<T>(raw: string, what: string, validate: (value: unknown) => T): T {
+  let value: unknown;
   try {
-    return JSON.parse(raw) as T;
+    value = JSON.parse(raw);
   } catch {
     throw { code: "INVALID_NATIVE_JSON", message: `${what} answered invalid JSON` };
   }
+  return validate(value);
+}
+
+function validateAnswer(value: unknown, what: string, statuses: readonly string[]): Record<string, unknown> {
+  const answer = asFields(value, what);
+  if (!statuses.includes(answer.status as string)) throw invalidPayload(what);
+  return answer;
+}
+
+function nullableRefusalFields(value: Record<string, unknown>): { code: string | null; reason: string | null } {
+  if (value.code != null && typeof value.code !== "string") throw invalidPayload("refusal fields");
+  if (value.reason != null && typeof value.reason !== "string") throw invalidPayload("refusal fields");
+  return { code: readNullableString(value.code), reason: readNullableString(value.reason) };
+}
+
+export function validateLock(value: unknown): ReleaseLock {
+  const lock = asFields(value, "releaseLock");
+  if (typeof lock.appVersion !== "string" || typeof lock.node !== "string" || typeof lock.dsh !== "string") {
+    throw invalidPayload("releaseLock");
+  }
+  return { appVersion: lock.appVersion, node: lock.node, dsh: lock.dsh };
+}
+
+export function validatePrepare(value: unknown): PrepareAnswer {
+  const answer = validateAnswer(value, "prepareUpdate", ["prepared", "deferred", "unavailable"]);
+  return { status: answer.status as PrepareAnswer["status"], ...nullableRefusalFields(answer) };
+}
+
+export function validateBegin(value: unknown): BeginAnswer {
+  const answer = validateAnswer(value, "beginInstall", ["begun", "idle", "unavailable"]);
+  return { status: answer.status as BeginAnswer["status"], ...nullableRefusalFields(answer) };
+}
+
+export function validateSettle(value: unknown): SettleAnswer {
+  const answer = validateAnswer(value, "completeUpdate", ["cleared", "idle", "waiting", "unavailable"]);
+  return { status: answer.status as SettleAnswer["status"], ...nullableRefusalFields(answer) };
+}
+
+export function validateCancel(value: unknown): CancelAnswer {
+  const answer = validateAnswer(value, "cancelUpdate", ["cancelled", "idle", "unavailable"]);
+  return { status: answer.status as CancelAnswer["status"], ...nullableRefusalFields(answer) };
+}
+
+export function validateRollback(value: unknown): RollbackStatus {
+  const report = asFields(value, "updateStatus");
+  const helperRunning = readNullableBoolean(report.helperRunning);
+  const cancelled = readNullableBoolean(report.cancelled);
+  const failedCopy = readNullableBoolean(report.failedCopy);
+  const restored = readNullableBoolean(report.restored);
+  if (!["idle", "pending", "rolled-back"].includes(report.status as string)) throw invalidPayload("updateStatus");
+  if (helperRunning === null || cancelled === null || failedCopy === null || restored === null) {
+    throw invalidPayload("updateStatus");
+  }
+  const previousBuild = typeof report.previousBuild === "number" ? report.previousBuild : null;
+  return {
+    status: report.status as RollbackStatus["status"],
+    target: readNullableString(report.target),
+    previousVersion: readNullableString(report.previousVersion),
+    previousBuild,
+    helperRunning,
+    cancelled,
+    failedCopy,
+    restored,
+  };
 }
 
 const IDLE: UpdaterState = {
@@ -149,10 +268,18 @@ const IDLE: UpdaterState = {
   total: null,
   code: null,
   reason: null,
+  rollback: null,
+  recovery: null,
 };
 
 const busy = (status: UpdaterStatus) =>
   status === "checking" || status === "downloading" || status === "installing" || status === "verifying";
+
+/** What the `updater-native` nshm exports: the module namespace carries
+ * the `Updater` unit (`.nsh/types/updater-native.d.ts`). */
+interface NativeUpdaterBinding {
+  readonly Updater?: NativeUpdaterModule;
+}
 
 export function createUpdater(options: UpdaterOptions = {}): UpdaterControl {
   const updater = options.updater ?? {
@@ -163,6 +290,9 @@ export function createUpdater(options: UpdaterOptions = {}): UpdaterControl {
   let bound: NativeUpdaterModule | null | undefined = options.native;
   const state = signal<UpdaterState>(IDLE);
   let generation = 0;
+  // The mount lifecycle owns its generation: a user check overlapping a
+  // settle must never suppress a settlement error.
+  let mountGeneration = 0;
 
   function set(patch: Partial<UpdaterState>) {
     state.set({ ...state(), ...patch });
@@ -171,48 +301,75 @@ export function createUpdater(options: UpdaterOptions = {}): UpdaterControl {
   function safeNative(): NativeUpdaterModule | null {
     if (bound === undefined) {
       try {
-        bound = nativeModule<NativeUpdaterModule>("updater-native");
+        const binding = nativeModule<NativeUpdaterBinding>("updater-native");
+        bound = binding.Updater ?? (binding as unknown as NativeUpdaterModule);
       } catch {
         bound = null;
       }
     }
-    if (bound) return bound;
-    return null;
+    return bound;
+  }
+
+  async function fetchNative<T>(
+    method: keyof NativeUpdaterModule,
+    what: string,
+    validate: (value: unknown) => T,
+    ...args: unknown[]
+  ): Promise<T> {
+    const native = safeNative();
+    if (!native) {
+      throw { code: NATIVE_UNAVAILABLE, message: "更新协调器不可用 / Update coordinator unavailable" };
+    }
+    const raw: string = await (native[method] as (...a: unknown[]) => Promise<string>)(...args);
+    return parseNative(raw, what, validate);
   }
 
   async function readLock(): Promise<ReleaseLock | null> {
-    const native = safeNative();
-    if (!native) {
-      set({ status: "error", code: NATIVE_UNAVAILABLE, reason: "更新协调器不可用 / Update coordinator unavailable" });
-      return null;
-    }
-    const lock = parseJson<ReleaseLock>(await native.releaseLock(), "releaseLock");
+    const lock = await fetchNative("releaseLock", "releaseLock", validateLock);
     set({ lock });
     return lock;
   }
 
-  async function cancelNative(): Promise<void> {
+  /** Withdraws the native attempt of a failed install. Resolves with null
+   * when the attempt is withdrawn (or none was live); resolves with the
+   * named refusal when the native module rejects or refuses, so the caller
+   * can surface a `recovery: "cancel"` retry. */
+  async function cancelNative(): Promise<Refusal | null> {
     const native = safeNative();
-    if (!native) return;
+    if (!native) {
+      return { code: NATIVE_UNAVAILABLE, reason: "更新协调器不可用,无法撤回 / Update coordinator unavailable, cannot withdraw" };
+    }
     try {
-      await native.cancelUpdate();
-    } catch {
-      // Withdrawal is best-effort; the install failure is already surfaced.
+      const answer = parseNative(await native.cancelUpdate(), "cancelUpdate", validateCancel);
+      if (answer.status === "unavailable") {
+        return { code: answer.code ?? "WITHDRAW_UNAVAILABLE", reason: answer.reason ?? "未知原因 / Unknown reason" };
+      }
+      return null;
+    } catch (error) {
+      const refusal = namedError(error);
+      return { code: refusal.code, reason: refusal.reason };
+    }
+  }
+
+  /** Preserves the install failure and, when the withdrawal fails too,
+   * keeps it visible with a `recovery: "cancel"` retry action. */
+  async function failInstall(mine: number, error: unknown) {
+    const refusal = namedError(error);
+    set({ status: "error", code: refusal.code, reason: refusal.reason, recovery: null });
+    const withdrawal = await cancelNative();
+    if (mine !== generation) return;
+    if (withdrawal) {
+      set({ status: "error", code: refusal.code, reason: refusal.reason, recovery: "cancel" });
     }
   }
 
   async function check() {
-    const current = state();
-    if (busy(current.status)) {
-      set({
-        status: "error",
-        code: "UPDATE_BUSY",
-        reason: "一次更新正在进行,请等待其完成 / An update step is already running",
-      });
-      return;
-    }
+    // Busy re-entry is a no-op: no state mutation, no generation bump, so
+    // the in-flight operation keeps owning the state and its native
+    // attempt, and no second action is unlocked.
+    if (busy(state().status)) return;
     const mine = ++generation;
-    set({ status: "checking", code: null, reason: null });
+    set({ status: "checking", code: null, reason: null, recovery: null });
     try {
       const update = await updater.checkForUpdate();
       if (mine !== generation) return;
@@ -224,14 +381,14 @@ export function createUpdater(options: UpdaterOptions = {}): UpdaterControl {
     } catch (error) {
       if (mine !== generation) return;
       const refusal = namedError(error);
-      set({ status: "error", code: refusal.code, reason: refusal.reason });
+      set({ status: "error", code: refusal.code, reason: refusal.reason, recovery: null });
     }
   }
 
   async function download() {
     if (state().status !== "available") return;
     const mine = ++generation;
-    set({ status: "downloading", received: 0, total: null, code: null, reason: null });
+    set({ status: "downloading", received: 0, total: null, code: null, reason: null, recovery: null });
     try {
       await updater.downloadUpdate((progress) => {
         if (mine !== generation) return;
@@ -242,7 +399,7 @@ export function createUpdater(options: UpdaterOptions = {}): UpdaterControl {
     } catch (error) {
       if (mine !== generation) return;
       const refusal = namedError(error);
-      set({ status: "error", code: refusal.code, reason: refusal.reason });
+      set({ status: "error", code: refusal.code, reason: refusal.reason, recovery: null });
     }
   }
 
@@ -252,48 +409,39 @@ export function createUpdater(options: UpdaterOptions = {}): UpdaterControl {
     if (!current.updateVersion) return;
     const version = current.updateVersion;
     const mine = ++generation;
-    set({ status: "installing", code: null, reason: null });
-    const native = safeNative();
-    if (!native) {
-      set({
-        status: "error",
-        code: NATIVE_UNAVAILABLE,
-        reason: "更新协调器不可用,未安装 / Update coordinator unavailable, nothing was installed",
-      });
-      return;
-    }
+    set({ status: "installing", code: null, reason: null, recovery: null });
     let prepare: PrepareAnswer;
     try {
-      prepare = parseJson<PrepareAnswer>(await native.prepareUpdate(version), "prepareUpdate");
+      prepare = await fetchNative("prepareUpdate", "prepareUpdate", validatePrepare, version);
     } catch (error) {
       if (mine !== generation) return;
       const refusal = namedError(error);
-      set({ status: "error", code: refusal.code, reason: refusal.reason });
+      set({ status: "error", code: refusal.code, reason: refusal.reason, recovery: null });
       return;
     }
     if (mine !== generation) return;
     if (prepare.status !== "prepared") {
       if (prepare.status === "deferred") {
-        set({ status: "deferred", code: prepare.code ?? null, reason: prepare.reason ?? null });
+        set({ status: "deferred", code: prepare.code, reason: prepare.reason });
       } else {
-        set({ status: "error", code: prepare.code ?? "UPDATE_UNAVAILABLE", reason: prepare.reason ?? null });
+        set({ status: "error", code: prepare.code ?? "UPDATE_UNAVAILABLE", reason: prepare.reason, recovery: null });
       }
       return;
     }
     let begin: BeginAnswer;
     try {
-      begin = parseJson<BeginAnswer>(await native.beginInstall(), "beginInstall");
+      begin = await fetchNative("beginInstall", "beginInstall", validateBegin);
     } catch (error) {
       if (mine !== generation) return;
-      const refusal = namedError(error);
-      set({ status: "error", code: refusal.code, reason: refusal.reason });
-      await cancelNative();
+      await failInstall(mine, error);
       return;
     }
     if (mine !== generation) return;
     if (begin.status !== "begun") {
-      set({ status: "error", code: begin.code ?? "UPDATE_EXPIRED", reason: begin.reason ?? null });
-      await cancelNative();
+      await failInstall(mine, {
+        code: begin.code ?? "UPDATE_EXPIRED",
+        message: begin.reason ?? "the helper refused the install",
+      });
       return;
     }
     try {
@@ -302,65 +450,94 @@ export function createUpdater(options: UpdaterOptions = {}): UpdaterControl {
       set({ status: "verifying" });
     } catch (error) {
       if (mine !== generation) return;
-      const refusal = namedError(error);
-      set({ status: "error", code: refusal.code, reason: refusal.reason });
-      await cancelNative();
+      await failInstall(mine, error);
     }
   }
 
-  async function onAppMount() {
-    const mine = ++generation;
-    let lock: ReleaseLock | null;
-    try {
-      lock = await readLock();
-    } catch (error) {
-      if (mine === generation) {
-        const refusal = namedError(error);
-        set({ status: "error", code: refusal.code, reason: refusal.reason });
-      }
-      return;
-    }
-    if (!lock) return;
+  /** One settle round, retryable from the UI: refresh the preserved
+   * rollback report, then commit the health file with `completeUpdate()`.
+   * Independent of the user-operation generation, and attempted even when
+   * an ancillary read (release lock, rollback report) failed. */
+  async function settle() {
+    const mine = ++mountGeneration;
     const native = safeNative();
-    if (!native) return;
-    let rollback: RollbackStatus;
+    if (!native) {
+      set({ status: "error", code: NATIVE_UNAVAILABLE, reason: "更新协调器不可用 / Update coordinator unavailable", recovery: null });
+      return;
+    }
+    let readFailure: Refusal | null = null;
+    let sawPending = false;
     try {
-      rollback = parseJson<RollbackStatus>(await native.updateStatus(), "updateStatus");
+      await readLock();
     } catch (error) {
-      if (mine === generation) {
-        const refusal = namedError(error);
-        set({ status: "error", code: refusal.code, reason: refusal.reason });
+      readFailure = namedError(error);
+    }
+    try {
+      const rollback = await fetchNative("updateStatus", "updateStatus", validateRollback);
+      if (mine !== mountGeneration) return;
+      sawPending = rollback.status === "pending";
+      if (rollback.status !== "idle") set({ rollback });
+    } catch (error) {
+      if (mine !== mountGeneration) return;
+      readFailure ??= namedError(error);
+    }
+    let settleAnswer: SettleAnswer;
+    try {
+      settleAnswer = await fetchNative("completeUpdate", "completeUpdate", validateSettle);
+    } catch (error) {
+      if (mine !== mountGeneration) return;
+      const refusal = namedError(error);
+      set({
+        status: "error",
+        code: refusal.code,
+        reason: `安装结果未能确认: ${refusal.reason} / The install outcome is unconfirmed: ${refusal.reason}`,
+        recovery: "settle",
+      });
+      return;
+    }
+    if (mine !== mountGeneration) return;
+    if (settleAnswer.status === "cleared" || settleAnswer.status === "idle") {
+      if (readFailure) {
+        set({ status: "error", code: readFailure.code, reason: readFailure.reason, recovery: "settle" });
+      } else if (state().recovery === "settle" || sawPending || state().status === "verifying") {
+        // The attempt is settled; its rollback report, when there is one,
+        // stays visible through state.rollback.
+        set({ status: "idle", code: null, reason: null, recovery: null });
       }
       return;
     }
-    if (rollback.status === "pending") {
-      // A previous attempt never settled: report truthfully, then settle it.
-      set({ status: "verifying" });
-    }
-    let settle: SettleAnswer;
-    try {
-      settle = parseJson<SettleAnswer>(await native.completeUpdate(), "completeUpdate");
-    } catch (error) {
-      if (mine === generation) {
-        const refusal = namedError(error);
-        set({ status: "error", code: refusal.code, reason: refusal.reason });
-      }
-      return;
-    }
+    set({
+      status: "error",
+      code: settleAnswer.code ?? "UPDATE_SETTLE_FAILED",
+      reason: settleAnswer.reason ?? null,
+      recovery: "settle",
+    });
+  }
+
+  async function onAppMount() {
+    // Ancillary read failures must not prevent the health settlement: the
+    // settle round below retries them and is itself retryable from the UI.
+    await settle();
+  }
+
+  async function withdraw() {
+    if (state().recovery !== "cancel") return;
+    const mine = ++generation;
+    const withdrawal = await cancelNative();
     if (mine !== generation) return;
-    if (settle.status === "cleared" || settle.status === "idle") {
-      if (rollback.status === "pending") set({ status: "idle", code: null, reason: null });
+    if (withdrawal) {
+      set({ status: "error", code: withdrawal.code, reason: withdrawal.reason, recovery: "cancel" });
       return;
     }
-    set({ status: "error", code: settle.code ?? "UPDATE_SETTLE_FAILED", reason: settle.reason ?? null });
+    set({ status: "ready", recovery: null });
   }
 
   function dismiss() {
     ++generation;
-    set({ status: "idle", code: null, reason: null });
+    set({ status: "idle", code: null, reason: null, recovery: null });
   }
 
-  return { state, check, download, restart, onAppMount, dismiss };
+  return { state, check, download, restart, settle, withdraw, onAppMount, dismiss };
 }
 
 export type { AppUpdate };
@@ -371,8 +548,8 @@ export interface ShellUpdater {
   check(): Promise<void>;
   download(): Promise<void>;
   restart(): Promise<void>;
-  onAppMount(): Promise<void>;
-  dismiss(): void;
+  settle(): Promise<void>;
+  withdraw(): Promise<void>;
 }
 
 let singleton: UpdaterControl | null = null;

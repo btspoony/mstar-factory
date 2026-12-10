@@ -21,13 +21,47 @@ test("the hull reports a ready host and names every pending runtime slice", asyn
   expect(texts.join("\n")).not.toMatch(/hub|connect|online/i);
 });
 
-test("the console shows the update panel with its check action and version lines", async () => {
+const ACTIONS = ["检查更新", "重试完成更新", "重试撤回", "下载更新", "立即重启安装"] as const;
+
+test("the update panel offers exactly one action and accepts its press", async () => {
   const app = await open("./App.tsx", DESKTOP);
   const texts = app.texts();
   expect(texts).toContain("更新 (Updates)");
   expect(texts.some((text) => text.startsWith("当前 / Current:"))).toBe(true);
   expect(texts.some((text) => text.startsWith("锁定 / Lock:"))).toBe(true);
   await app.waitUntil(() => app.texts().some((text) => text.startsWith("更新:")), { timeout: 15000 });
+  // The environment decides the resting state (in the headless runner the
+  // app has no data directory, so mount settlement waits for 重试完成更新);
+  // exactly one action is offered either way.
+  const actions = () => app.texts().filter((text) => (ACTIONS as readonly string[]).includes(text));
+  expect(actions()).toHaveLength(1);
+  await app.press("id:update-action");
+  await app.waitUntil(() => app.texts().some((text) => text.startsWith("更新:")) && actions().length === 1, {
+    timeout: 15000,
+  });
+});
+
+test("the panel action drives a real controller through check, download and restart", async () => {
+  const app = await open("./probes/update-action/App.tsx", DESKTOP);
+  await app.waitUntil(() => app.texts().some((text) => text.startsWith("更新:尚未检查")), { timeout: 15000 });
+  await app.press("id:update-action");
+  await app.waitUntil(() => app.texts().some((text) => text.startsWith("更新:发现新版本 0.2.0")), {
+    timeout: 15000,
+  });
+  await app.press("id:update-action");
+  await app.waitUntil(() => app.texts().some((text) => text.startsWith("更新:已下载并校验")), { timeout: 15000 });
+  await app.press("id:update-action");
+  await app.waitUntil(() => app.texts().some((text) => text.startsWith("更新:已提交安装")), { timeout: 15000 });
+  // The restart committed: the panel is verifying and offers no action.
+  expect(app.texts().some((text) => (ACTIONS as readonly string[]).includes(text))).toBe(false);
+});
+
+test("a restored rollback stays visible in the update panel", async () => {
+  const app = await open("./probes/update-panel/App.tsx", DESKTOP);
+  const texts = app.texts();
+  expect(texts.some((text) => text.startsWith("回滚:已回退到 0.1.0"))).toBe(true);
+  expect(texts.some((text) => text.includes("试用 0.2.0 失败"))).toBe(true);
+  expect(texts.some((text) => text.includes("恢复未完成"))).toBe(false);
 });
 
 test("the shortcut shows what the system answered, never a bare claim", async () => {

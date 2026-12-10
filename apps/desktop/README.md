@@ -160,10 +160,18 @@ Restarting is guarded by the native coordinator: the controller calls
 `prepareUpdate(AppUpdate.version)` — the version is the update identity, NSH's `AppUpdate` names
 no build — and `beginInstall()` immediately before `installAndRestart`. A `deferred` answer keeps
 the downloaded update and tells the user active Hub work must finish; a `deferred`, expired or
-refused preparation never installs, and an `installAndRestart` failure calls `cancelUpdate()` and
-surfaces the named failure. After the app mounts, the shell calls `completeUpdate()`: the health
-file that keeps the rollback helper from restoring the backup is written only by the version the
-attempt installed, and the panel surfaces a pending rollback or trial from `updateStatus()`
-instead of hiding it. Every native answer is parsed at the controller boundary; a malformed one is
-a named error, never an unhandled throw. The controller carries focused tests with fake
-`nsh/updater` and `updater-native` modules (`src/updater.test.ts`).
+refused preparation never installs. A tray or panel check while a step runs does nothing, so an
+in-flight operation keeps owning the state and its native attempt. An `installAndRestart` failure
+preserves the install error and calls `cancelUpdate()`; a refused or rejected withdrawal stays
+visible with a 重试撤回 action that returns to the retained update. Every native answer is parsed
+and validated at the controller boundary; malformed JSON or a wrong shape is a named error, never
+an unhandled throw.
+
+After the app mounts, the shell settles the attempt with `completeUpdate()` (the health file that
+keeps the rollback helper from restoring the backup is written only by the version the attempt
+installed), retryable from the panel as 重试完成更新 when it refuses or an ancillary read fails —
+settlement is attempted even then and runs on its own lifecycle, so an overlapping check can never
+suppress its error. The panel keeps the rollback/trial report visible after the settle that
+reported it: `updateStatus()`'s rolled-back result, with the target and previous versions and the
+failed-copy/restored facts. The controller carries focused tests with fake `nsh/updater` and
+`updater-native` modules (`src/updater.test.ts`).

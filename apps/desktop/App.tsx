@@ -64,6 +64,8 @@ mount(() => (
           onCheckUpdate: () => void appUpdater().check(),
           onDownloadUpdate: () => void appUpdater().download(),
           onRestartToUpdate: () => void appUpdater().restart(),
+          onSettleUpdate: () => void appUpdater().settle(),
+          onWithdrawUpdate: () => void appUpdater().withdraw(),
         }}
         onToggleLogin={login.toggle}
         onHide={() => consoleWindow?.hide()}
