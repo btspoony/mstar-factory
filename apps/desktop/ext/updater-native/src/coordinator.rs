@@ -41,6 +41,9 @@ const KILL: &str = "/bin/kill";
 const PS: &str = "/bin/ps";
 const SH: &str = "/bin/sh";
 
+/// The Hub's own state-directory input: the absolute path the Hub, the CLI and this app share.
+const HUB_STATE_ENV: &str = "MSTAR_HUB_STATE_DIR";
+
 /// The rights and bounds of one attempt. Production uses [`Limits::default`]; the tests shorten
 /// the waits and turn the relaunch off.
 #[derive(Debug, Clone)]
@@ -78,6 +81,10 @@ impl Default for Limits {
 pub(crate) struct Locator {
     pub support: PathBuf,
     pub hub_state: PathBuf,
+    /// Whether `hub_state` is the operator's `MSTAR_HUB_STATE_DIR` rather than the managed
+    /// default: an explicit path must be inspected, while an absent default is a supported no-Hub
+    /// case.
+    pub hub_state_configured: bool,
     pub app: PathBuf,
 }
 
@@ -95,8 +102,11 @@ impl Locator {
                     "this build runs outside an installed app bundle",
                 )
             })?;
+        let (hub_state, hub_state_configured) =
+            hub_state_dir(&support, std::env::var(HUB_STATE_ENV).ok())?;
         Ok(Self {
-            hub_state: support.join("hub-state"),
+            hub_state,
+            hub_state_configured,
             support,
             app,
         })
@@ -199,6 +209,49 @@ pub(crate) fn release_lock() -> Result<Value, Refusal> {
 
 // --- The Hub ------------------------------------------------------------------------
 
+/// The Hub's state directory: the absolute `MSTAR_HUB_STATE_DIR` the Hub itself was started with
+/// when this process has one, otherwise the managed `<data dir>/hub-state` beside this app's
+/// state. An empty or relative value is a named refusal, never a silent fallback: the Hub refuses
+/// the same values, so guessing would point the updater at a directory nothing writes.
+fn hub_state_dir(support: &Path, configured: Option<String>) -> Result<(PathBuf, bool), Refusal> {
+    let Some(value) = configured.filter(|value| !value.trim().is_empty()) else {
+        return Ok((support.join("hub-state"), false));
+    };
+    let path = PathBuf::from(value.trim());
+    if !path.is_absolute() || path.parent().is_none() {
+        return Err(Refusal::new(
+            "HUB_STATE_DIR_INVALID",
+            format!("MSTAR_HUB_STATE_DIR must be an absolute directory path, got {value:?}"),
+        ));
+    }
+    Ok((path, true))
+}
+
+/// The operator's Hub state directory must exist and be a readable directory: a configured path
+/// this app cannot inspect is not evidence that the Hub is gone, so it is never installed over.
+fn verify_hub_state_dir(dir: &Path) -> Result<(), Refusal> {
+    let unverified = |reason: String| Refusal::new("HUB_STATE_UNVERIFIED", reason);
+    let entry = match fs::metadata(dir) {
+        Ok(entry) => entry,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Err(unverified(format!(
+                "MSTAR_HUB_STATE_DIR is {} but that directory does not exist",
+                dir.display()
+            )));
+        }
+        Err(error) => return Err(unverified(format!("{}: {error}", dir.display()))),
+    };
+    if !entry.is_dir() {
+        return Err(unverified(format!(
+            "MSTAR_HUB_STATE_DIR {} is not a directory",
+            dir.display()
+        )));
+    }
+    fs::read_dir(dir)
+        .map(|_| ())
+        .map_err(|error| unverified(format!("{}: {error}", dir.display())))
+}
+
 /// What the Hub this machine runs is doing, and whether an update may restart it.
 #[derive(Debug, Default, PartialEq, Eq)]
 struct Hub {
@@ -233,6 +286,12 @@ fn probe_hub(locator: &Locator, limits: &Limits) -> Result<Hub, Refusal> {
     let port = locator.hub_port();
     let pid = locator.hub_pid();
     if port.is_none() && pid.is_none() {
+        // Only the managed default may be absent as "no Hub": a state directory the operator
+        // configured is the Hub's authoritative location, so a path this app cannot inspect
+        // refuses instead of reading as a dead Hub.
+        if locator.hub_state_configured {
+            verify_hub_state_dir(&locator.hub_state)?;
+        }
         return Ok(Hub::default());
     }
     if let Some(port) = port {
@@ -453,7 +512,13 @@ fn prepare_inner(
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_else(|| "app.app".to_owned());
     let backup = locator.backups().join(format!("{stamp}-{name}"));
-    copy_tree(&locator.app, &backup)?;
+    if let Err(refusal) = copy_tree(&locator.app, &backup) {
+        // A failed copy can leave a partial tree behind — free space the retry needs. Remove
+        // exactly the destination this attempt created, through the settlement's anchor, and
+        // keep the original refusal with the previous rollback record untouched.
+        let _ = remove_backup(locator, &backup);
+        return Err(refusal);
+    }
     let marker = locator.marker();
     let previous = version_key(&running.0, running.1);
     let pending = json!({

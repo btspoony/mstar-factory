@@ -11,8 +11,11 @@ on:
 permissions:
   contents: write
 
+# One publication at a time across every tag: two version tags pushed together must not race
+# `gh release edit --latest`, and a queued run re-checks the published set under this boundary
+# before it moves `latest`.
 concurrency:
-  group: release-${{ github.ref }}
+  group: release
   cancel-in-progress: false
 
 jobs:
@@ -20,14 +23,8 @@ jobs:
     runs-on: macos-15
     timeout-minutes: 90
     env:
-      MSTAR_UPDATE_SECRET: ${{ secrets.MSTAR_UPDATE_SECRET }}
-      APPLE_CERTIFICATE_BASE64: ${{ secrets.APPLE_CERTIFICATE_BASE64 }}
-      APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
-      APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
-      APPLE_NOTARY_KEYCHAIN_PROFILE: ${{ secrets.APPLE_NOTARY_KEYCHAIN_PROFILE }}
-      APPLE_ID: ${{ secrets.APPLE_ID }}
-      APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
-      APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+      # Only the job token stays job-wide; the signing and notarization secrets are scoped to the
+      # steps that consume them, so checkout, setup and `pnpm install` never inherit them.
       GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@v4
@@ -48,6 +45,11 @@ jobs:
           version: v0.9.0
 
       - name: Fail closed on missing secrets
+        env:
+          MSTAR_UPDATE_SECRET: ${{ secrets.MSTAR_UPDATE_SECRET }}
+          APPLE_CERTIFICATE_BASE64: ${{ secrets.APPLE_CERTIFICATE_BASE64 }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
         run: |
           set -euo pipefail
           missing=0
@@ -80,7 +82,7 @@ jobs:
             if [ -n "$candidate" ] && [ "$candidate" != "$TAG" ]; then PREV_TAG="$candidate"; break; fi
           done <<< "$RELEASES"
           cat > "$RUNNER_TEMP/semver.mjs" <<'JS'
-          const [prev, next] = process.argv.slice(2);
+          const args = process.argv.slice(2);
           const invalid = (text) => new Error(`${text} is not a semver version`);
           const parse = (text) => {
             const match = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([0-9A-Za-z.-]+))?$/.exec(text);
@@ -115,6 +117,19 @@ jobs:
             }
             return 0;
           };
+          // `--newest <version> <published-tag>...`: refuse when any published release is not
+          // older than this version, so `latest` can never move backward.
+          if (args[0] === "--newest") {
+            const version = parse(args[1]);
+            for (const tag of args.slice(2)) {
+              if (compare(parse(tag.replace(/^v/, "")), version) >= 0) {
+                console.log(`::error::${args[1]} is not newer than the published ${tag}`);
+                process.exit(1);
+              }
+            }
+            process.exit(0);
+          }
+          const [prev, next] = args;
           const version = parse(next);
           if (prev) {
             const order = compare(parse(prev.replace(/^v/, "")), version);
@@ -122,9 +137,16 @@ jobs:
           }
           JS
           node "$RUNNER_TEMP/semver.mjs" "$PREV_TAG" "$VERSION"
+          # One release identity: the tag, the desktop manifest and the embedded lock move
+          # together, or a signed app would publish a version it does not display.
           APP_VERSION="$(node -p "require('./apps/desktop/nsh.json').version")"
           if [ "$APP_VERSION" != "$VERSION" ]; then
             echo "::error::apps/desktop/nsh.json is $APP_VERSION but the tag is $VERSION"
+            exit 1
+          fi
+          LOCK_VERSION="$(node -p "require('./packages/hub/src/release-lock.json').appVersion")"
+          if [ "$LOCK_VERSION" != "$VERSION" ]; then
+            echo "::error::packages/hub/src/release-lock.json appVersion is $LOCK_VERSION but the tag is $VERSION"
             exit 1
           fi
           echo "TAG=$TAG" >> "$GITHUB_ENV"
@@ -132,6 +154,10 @@ jobs:
           if [ -n "$PREV_TAG" ]; then echo "PREV_TAG=$PREV_TAG" >> "$GITHUB_ENV"; fi
 
       - name: Import the Developer ID certificate
+        env:
+          APPLE_CERTIFICATE_BASE64: ${{ secrets.APPLE_CERTIFICATE_BASE64 }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
         run: |
           set -euo pipefail
           KEYCHAIN="$RUNNER_TEMP/mstar-release.keychain-db"
@@ -160,6 +186,11 @@ jobs:
           fi
 
       - name: Prepare notarization credentials
+        env:
+          APPLE_NOTARY_KEYCHAIN_PROFILE: ${{ secrets.APPLE_NOTARY_KEYCHAIN_PROFILE }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         run: |
           set -euo pipefail
           if [ -n "${APPLE_NOTARY_KEYCHAIN_PROFILE:-}" ]; then
@@ -187,6 +218,8 @@ jobs:
           pnpm exec vitest run tests/release
 
       - name: Package, sign, notarize, staple and assess the app
+        env:
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
         run: |
           set -euo pipefail
           (cd apps/desktop && nsh package --target macos --app-version "$VERSION" --sign "$APPLE_SIGNING_IDENTITY")
@@ -223,6 +256,8 @@ jobs:
           echo "ARCHIVE=$ARCHIVE" >> "$GITHUB_ENV"
 
       - name: Generate the signed manifest and the differential patch
+        env:
+          MSTAR_UPDATE_SECRET: ${{ secrets.MSTAR_UPDATE_SECRET }}
         run: |
           set -euo pipefail
           PREVIOUS=()
@@ -317,6 +352,18 @@ jobs:
               exit 1
             fi
           done
+          # Publication is serialized across tags by the job's concurrency group, so the published
+          # set can only have changed by another tag landing first. Re-check it here, immediately
+          # before `latest` moves: an older run must never supersede a newer published release.
+          if ! PUBLISHED="$(gh release list --limit 20 --json tagName --jq '.[].tagName' 2>"$RUNNER_TEMP/publish-list.err")"; then
+            echo "::error::Could not list published releases: $(cat "$RUNNER_TEMP/publish-list.err")"
+            exit 1
+          fi
+          OTHERS=()
+          while IFS= read -r candidate; do
+            if [ -n "$candidate" ] && [ "$candidate" != "$TAG" ]; then OTHERS+=("$candidate"); fi
+          done <<< "$PUBLISHED"
+          node "$RUNNER_TEMP/semver.mjs" --newest "$VERSION" ${OTHERS[@]+"${OTHERS[@]}"}
           # Only now is the release discoverable, with every asset in place.
           gh release edit "$TAG" --draft=false --latest
           echo "Published $TAG"

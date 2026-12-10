@@ -509,6 +509,100 @@ test("a restored rollback stays visible after the settle that reports it", async
   });
 });
 
+test("an interrupted install on relaunch offers the withdrawal, not an endless settle retry", async () => {
+  for (const code of ["PENDING_TARGET_MISMATCH", "PENDING_APP_MISMATCH"]) {
+    const { native } = fakeNative({
+      updateStatus: () => Promise.resolve(json(REAL_PENDING_ROLLBACK)),
+      completeUpdate: () =>
+        Promise.resolve(json({ status: "unavailable", code, reason: "the previous bundle runs again" })),
+    });
+    const control = createUpdater({ updater: fakeUpdater(), native });
+    await control.onAppMount();
+    expect(control.state().status, code).toBe("error");
+    expect(control.state().code, code).toBe(code);
+    // Settlement can never confirm this attempt: the offered action is the withdrawal.
+    expect(control.state().recovery, code).toBe("cancel");
+    await control.withdraw();
+    expect(control.state().recovery, code).toBeNull();
+    // A fresh launch holds no downloaded update to restart into.
+    expect(control.state().status, code).toBe("idle");
+    // With the attempt withdrawn, the check is no longer blocked by the failed settle.
+    await control.check();
+    expect(control.state().status, code).toBe("idle");
+  }
+
+  // The retained download of a failed restart is still offered as 立即重启安装.
+  const found = fakeUpdater({ checkForUpdate: () => Promise.resolve(UPDATE) });
+  let cancelMode: "refuse" | "ok" = "refuse";
+  const { native } = fakeNative({
+    cancelUpdate: () =>
+      Promise.resolve(
+        json(
+          cancelMode === "refuse"
+            ? { status: "unavailable", code: "WITHDRAW_REFUSED", reason: "the helper is wedged" }
+            : { status: "cancelled" },
+        ),
+      ),
+  });
+  const control = createUpdater({ updater: found, native });
+  await reachReady(control);
+  found.failInstall({ code: "ERR_REPLACE_FAILED", message: "replace failed" });
+  await control.restart();
+  expect(control.state().recovery).toBe("cancel");
+  cancelMode = "ok";
+  await control.withdraw();
+  expect(control.state().status).toBe("ready");
+  expect(control.state().updateVersion).toBe("0.2.0");
+});
+
+test("a repeated settle activation runs one native settlement", async () => {
+  const called = Promise.withResolvers<undefined>();
+  const gate = Promise.withResolvers<string>();
+  const { native, calls } = fakeNative({
+    completeUpdate: () => {
+      called.resolve(undefined);
+      return gate.promise;
+    },
+  });
+  const control = createUpdater({ updater: fakeUpdater(), native });
+
+  const first = control.settle();
+  const second = control.settle();
+  await second;
+  await called.promise;
+  expect(calls.filter((call) => call.method === "completeUpdate")).toHaveLength(1);
+
+  gate.resolve(json({ status: "cleared" }));
+  await first;
+  expect(control.state().status).toBe("idle");
+  expect(control.state().recovery).toBeNull();
+  expect(calls.filter((call) => call.method === "completeUpdate")).toHaveLength(1);
+});
+
+test("a repeated withdraw activation runs one native withdrawal", async () => {
+  const gate = Promise.withResolvers<string>();
+  const { native, calls } = fakeNative({
+    updateStatus: () => Promise.resolve(json(REAL_PENDING_ROLLBACK)),
+    completeUpdate: () =>
+      Promise.resolve(json({ status: "unavailable", code: "PENDING_TARGET_MISMATCH", reason: "old bundle" })),
+    cancelUpdate: () => gate.promise,
+  });
+  const control = createUpdater({ updater: fakeUpdater(), native });
+  await control.onAppMount();
+  expect(control.state().recovery).toBe("cancel");
+
+  const first = control.withdraw();
+  const second = control.withdraw();
+  await second;
+  expect(calls.filter((call) => call.method === "cancelUpdate")).toHaveLength(1);
+
+  gate.resolve(json({ status: "cancelled" }));
+  await first;
+  expect(calls.filter((call) => call.method === "cancelUpdate")).toHaveLength(1);
+  expect(control.state().recovery).toBeNull();
+  expect(control.state().status).toBe("idle");
+});
+
 test("valid JSON with the wrong shape is a named payload error, never a property-access throw", async () => {
   const badPrepare = fakeNative({ prepareUpdate: () => Promise.resolve("null") });
   const updater = fakeUpdater({ checkForUpdate: () => Promise.resolve(UPDATE) });

@@ -82,10 +82,16 @@ function fixture(): Fixture {
   };
 }
 
-function writeApp(root: string, version: string): void {
+function writeApp(root: string, version: string, lock: string = version): void {
   const dir = join(root, "apps/desktop");
   mkdirSync(dir, { recursive: true });
   writeFileSync(join(dir, "nsh.json"), JSON.stringify({ version }));
+  const hub = join(root, "packages/hub/src");
+  mkdirSync(hub, { recursive: true });
+  writeFileSync(
+    join(hub, "release-lock.json"),
+    JSON.stringify({ appVersion: lock, node: "24.23.0", dsh: "0.2.3-alpha.3" }),
+  );
 }
 
 function envFile(root: string): string {
@@ -107,6 +113,7 @@ interface GateCase {
   tag: string;
   version: string;
   tags: string;
+  lock?: string;
   lookupStatus?: number;
   exit: number;
   prev?: string;
@@ -126,6 +133,16 @@ it("fails closed on a failed release lookup and enforces strict semver", () => {
     { name: "lookup failure is not a first release", tag: "v0.2.1", version: "0.2.1", tags: "", lookupStatus: 1, exit: 1 },
     { name: "retries the current tag", tag: "v0.2.0", version: "0.2.0", tags: "v0.2.0", exit: 0 },
     { name: "older than the previous release", tag: "v0.1.5", version: "0.1.5", tags: "v0.2.0", exit: 1 },
+    // The embedded release lock names the version the signed app displays: a tag and manifest
+    // that agree with each other but not the lock must stop before packaging.
+    {
+      name: "a stale release lock",
+      tag: "v0.2.1",
+      version: "0.2.1",
+      lock: "0.2.0",
+      tags: "v0.2.0",
+      exit: 1,
+    },
     { name: "older than a newer published release on retry", tag: "v0.2.0", version: "0.2.0", tags: "v0.3.0\nv0.2.0", exit: 1 },
     { name: "non-semver tag", tag: "v1.2", version: "1.2", tags: "v0.2.0", exit: 1 },
     { name: "leading zero in the core version", tag: "v01.2.0", version: "01.2.0", tags: "v0.2.0", exit: 1 },
@@ -145,7 +162,7 @@ it("fails closed on a failed release lookup and enforces strict semver", () => {
   for (const testCase of cases) {
     const f = fixture();
     try {
-      writeApp(f.root, testCase.version);
+      writeApp(f.root, testCase.version, testCase.lock);
       f.stub("gh", GH_LIST_STUB);
       const result = f.run(runOf("Read and check the release version"), {
         GITHUB_REF_NAME: testCase.tag,
@@ -226,9 +243,13 @@ it("verifies the manifest with the app's configured public key", () => {
   }
 }, 60_000);
 
-/** `gh` for publication: `isDraft` and `assets` answers come from the environment. */
+/** `gh` for publication: `isDraft`, `assets` and the published tag list come from the environment. */
 const GH_PUBLISH_STUB = `#!/bin/sh
 printf '%s\\n' "$*" >> "$GH_LOG"
+if [ "$1 $2" = "release list" ]; then
+  printf '%s\\n' "$GH_TAGS"
+  exit "\${GH_LIST_STATUS:-0}"
+fi
 if [ "$1 $2" = "release view" ]; then
   case "$*" in
     *isDraft*)
@@ -248,6 +269,8 @@ interface PublishCase {
   state: "absent" | "draft" | "published";
   draft?: string;
   assets?: string;
+  tags?: string;
+  listStatus?: number;
   exit: number;
 }
 
@@ -258,6 +281,22 @@ it("publishes only a stubbed, complete, draft release and refuses a published on
     { name: "retries a draft in place", state: "draft", draft: "true", exit: 0 },
     { name: "refuses an already published release", state: "published", draft: "false", exit: 1 },
     { name: "refuses to publish a release missing an asset", state: "absent", assets: "latest.json\nlatest.json.sig", exit: 1 },
+    // Two tags landed together under the run-wide concurrency group: the newer one published
+    // first, so the older run must not move `latest` back to itself.
+    {
+      name: "refuses to move latest backward after a newer release published",
+      state: "draft",
+      draft: "true",
+      tags: "v0.3.0\nv0.2.1",
+      exit: 1,
+    },
+    {
+      name: "fails closed when the published set cannot be listed",
+      state: "draft",
+      draft: "true",
+      listStatus: 1,
+      exit: 1,
+    },
   ];
   for (const testCase of cases) {
     const f = fixture();
@@ -269,14 +308,26 @@ it("publishes only a stubbed, complete, draft release and refuses a published on
       }
       writeFileSync(join(f.root, "release-notes.md"), "- notes\n");
       f.stub("gh", GH_PUBLISH_STUB);
+      writeApp(f.root, "0.2.1");
+      // The publish step re-uses the version gate's semver script; produce it as the job does.
+      const gate = f.run(runOf("Read and check the release version"), {
+        GITHUB_REF_NAME: "v0.2.1",
+        GH_LOG: join(f.root, "gate-gh.log"),
+        GH_TAGS: "",
+        GH_STATUS: "0",
+      });
+      expect(gate.status, `${testCase.name}: ${gate.stderr}`).toBe(0);
       const log = join(f.root, "gh.log");
       const result = f.run(runOf("Publish the release assets"), {
         TAG: "v0.2.1",
+        VERSION: "0.2.1",
         ARCHIVE: "app-0.2.1-macos-arm64.tar.gz",
         GH_LOG: log,
         GH_STATE: testCase.state,
         GH_DRAFT: testCase.draft ?? "",
         GH_ASSETS: testCase.assets ?? assets,
+        GH_TAGS: testCase.tags ?? "",
+        GH_LIST_STATUS: String(testCase.listStatus ?? 0),
       });
       expect(result.status, `${testCase.name}: ${result.stderr}`).toBe(testCase.exit);
       const calls = existsSync(log) ? readFileSync(log, "utf8").split("\n") : [];
@@ -290,7 +341,7 @@ it("publishes only a stubbed, complete, draft release and refuses a published on
         expect(calls[publish]).toContain("--draft=false");
         expect(upload).toBeLessThan(publish);
       }
-      if (testCase.state === "draft") {
+      if (testCase.state === "draft" && testCase.exit === 0) {
         expect(create).toBe(-1);
         expect(upload).toBeLessThan(publish);
       }
@@ -298,9 +349,16 @@ it("publishes only a stubbed, complete, draft release and refuses a published on
         expect(upload).toBe(-1);
         expect(result.stdout).toContain("already published");
       }
+      if (testCase.exit === 1) expect(publish).toBe(-1);
       if (testCase.exit === 1 && testCase.state === "absent") {
-        expect(publish).toBe(-1);
         expect(result.stdout).toContain("did not reach");
+      }
+      if (testCase.exit === 1 && testCase.state === "draft") {
+        // The draft's assets reached it; only the publication gate refused.
+        expect(upload).toBeGreaterThanOrEqual(0);
+        expect(result.stdout).toContain(
+          testCase.listStatus ? "Could not list published releases" : "is not newer than the published v0.3.0",
+        );
       }
     } finally {
       rmSync(f.root, { recursive: true, force: true });
@@ -344,11 +402,44 @@ it("removes the certificate and keychain even when import never finished", () =>
   }
 }, 60_000);
 
+it("scopes the signing and notarization secrets to the steps that use them", () => {
+  const envStart = LINES.indexOf("    env:");
+  const stepsStart = LINES.indexOf("    steps:");
+  expect(envStart).toBeGreaterThan(-1);
+  expect(envStart).toBeLessThan(stepsStart);
+  const jobEnv = LINES.slice(envStart, stepsStart).join("\n");
+  // The job environment is inherited by checkout, setup and `pnpm install`: a signing secret
+  // there is readable by every dependency's install script.
+  for (const name of [
+    "MSTAR_UPDATE_SECRET",
+    "APPLE_CERTIFICATE_BASE64",
+    "APPLE_CERTIFICATE_PASSWORD",
+    "APPLE_SIGNING_IDENTITY",
+    "APPLE_NOTARY_KEYCHAIN_PROFILE",
+    "APPLE_ID",
+    "APPLE_APP_SPECIFIC_PASSWORD",
+    "APPLE_TEAM_ID",
+  ]) {
+    expect(jobEnv, `${name} must not be job-wide`).not.toContain(name);
+  }
+  const stepEnv = (name: string) => stepBlock(name).join("\n");
+  expect(stepEnv("Fail closed on missing secrets")).toContain("MSTAR_UPDATE_SECRET: ${{ secrets.MSTAR_UPDATE_SECRET }}");
+  expect(stepEnv("Fail closed on missing secrets")).toContain("APPLE_CERTIFICATE_BASE64: ${{ secrets.APPLE_CERTIFICATE_BASE64 }}");
+  expect(stepEnv("Import the Developer ID certificate")).toContain("APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}");
+  expect(stepEnv("Import the Developer ID certificate")).not.toContain("MSTAR_UPDATE_SECRET");
+  expect(stepEnv("Prepare notarization credentials")).toContain("APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}");
+  expect(stepEnv("Package, sign, notarize, staple and assess the app")).toContain("APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}");
+  expect(stepEnv("Generate the signed manifest and the differential patch")).toContain("MSTAR_UPDATE_SECRET: ${{ secrets.MSTAR_UPDATE_SECRET }}");
+  expect(stepEnv("Generate the signed manifest and the differential patch")).not.toContain("APPLE_CERTIFICATE_PASSWORD");
+});
+
 it("keeps the signing stages in order and pins Node and NSH", () => {
   const text = readFileSync(WORKFLOW, "utf8");
   expect(text).toContain('tags: ["v*"]');
   expect(text).toContain("node-version: 24.23.0");
   expect(text).toContain("version: v0.9.0");
+  // One publication at a time across tags, so two pushed versions cannot race `latest`.
+  expect(text).toContain("concurrency:\n  group: release\n  cancel-in-progress: false");
   const order = [
     "Import the Developer ID certificate",
     "Package, sign, notarize, staple and assess the app",

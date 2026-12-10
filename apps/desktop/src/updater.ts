@@ -54,8 +54,9 @@ export interface RollbackStatus {
 
 /** What a failed step needs before the flow can be trusted again:
  * `settle` — the health write that commits a mounted update never
- * confirmed; `cancel` — an install failed and the native attempt could not
- * be withdrawn. `null` means no recovery pending. */
+ * confirmed; `cancel` — an install failed or never landed and the native
+ * attempt must be withdrawn (an interrupted install refuses settlement,
+ * so retrying it can never succeed). `null` means no recovery pending. */
 export type RecoveryAction = "settle" | "cancel";
 
 /** The native coordinator's parsed and validated JSON answers; every
@@ -315,6 +316,11 @@ export function createUpdater(options: UpdaterOptions = {}): UpdaterControl {
   // The mount lifecycle owns its generation: a user check overlapping a
   // settle must never suppress a settlement error.
   let mountGeneration = 0;
+  // Single-flight before the first await: the panel offers both recovery
+  // actions while their promise runs, and two native mutations would share
+  // one temporary file and one attempt.
+  let settling = false;
+  let withdrawing = false;
 
   function set(patch: Partial<UpdaterState>) {
     state.set({ ...state(), ...patch });
@@ -490,8 +496,19 @@ export function createUpdater(options: UpdaterOptions = {}): UpdaterControl {
   /** One settle round, retryable from the UI: refresh the preserved
    * rollback report, then commit the health file with `completeUpdate()`.
    * Independent of the user-operation generation, and attempted even when
-   * an ancillary read (release lock, rollback report) failed. */
+   * an ancillary read (release lock, rollback report) failed. A repeated
+   * activation while it runs is ignored, never a second native mutation. */
   async function settle() {
+    if (settling) return;
+    settling = true;
+    try {
+      await settleOnce();
+    } finally {
+      settling = false;
+    }
+  }
+
+  async function settleOnce() {
     const mine = ++mountGeneration;
     const native = safeNative();
     if (!native) {
@@ -520,11 +537,15 @@ export function createUpdater(options: UpdaterOptions = {}): UpdaterControl {
     } catch (error) {
       if (mine !== mountGeneration) return;
       const refusal = namedError(error);
+      // An interrupted install refuses settlement by design: only the
+      // withdrawal that stops the waiting helper can clear the attempt.
+      const interrupted =
+        refusal.code === "PENDING_TARGET_MISMATCH" || refusal.code === "PENDING_APP_MISMATCH";
       set({
         status: "error",
         code: refusal.code,
         reason: `安装结果未能确认 / The install outcome is unconfirmed: ${refusal.reason}`,
-        recovery: "settle",
+        recovery: interrupted ? "cancel" : "settle",
         recoveryCode: refusal.code,
         recoveryReason: refusal.reason,
       });
@@ -562,11 +583,12 @@ export function createUpdater(options: UpdaterOptions = {}): UpdaterControl {
       }
       return;
     }
+    const code = settleAnswer.code ?? "UPDATE_SETTLE_FAILED";
     set({
       status: "error",
-      code: settleAnswer.code ?? "UPDATE_SETTLE_FAILED",
+      code,
       reason: settleAnswer.reason ?? null,
-      recovery: "settle",
+      recovery: code === "PENDING_TARGET_MISMATCH" || code === "PENDING_APP_MISMATCH" ? "cancel" : "settle",
       recoveryCode: settleAnswer.code ?? null,
       recoveryReason: settleAnswer.reason ?? null,
     });
@@ -578,8 +600,20 @@ export function createUpdater(options: UpdaterOptions = {}): UpdaterControl {
     await settle();
   }
 
+  /** Withdraws the attempt a failed or interrupted install left behind. A
+   * repeated activation while it runs is ignored: the first withdrawal owns
+   * the attempt and the result the user sees. */
   async function withdraw() {
-    if (state().recovery !== "cancel") return;
+    if (withdrawing || state().recovery !== "cancel") return;
+    withdrawing = true;
+    try {
+      await withdrawOnce();
+    } finally {
+      withdrawing = false;
+    }
+  }
+
+  async function withdrawOnce() {
     const mine = ++generation;
     const withdrawal = await cancelNative();
     if (mine !== generation) return;
@@ -594,7 +628,15 @@ export function createUpdater(options: UpdaterOptions = {}): UpdaterControl {
       });
       return;
     }
-    set({ status: "ready", recovery: null, recoveryCode: null, recoveryReason: null });
+    // A withdrawal after a failed restart returns to the retained download;
+    // after an interrupted install on a fresh launch there is none to retry,
+    // so the panel returns to idle where a new check can start.
+    set({
+      status: state().updateVersion ? "ready" : "idle",
+      recovery: null,
+      recoveryCode: null,
+      recoveryReason: null,
+    });
   }
 
   function dismiss() {

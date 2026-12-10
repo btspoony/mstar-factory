@@ -41,6 +41,7 @@ impl Temp {
         let support = self.path.join("support");
         Locator {
             hub_state: support.join("hub-state"),
+            hub_state_configured: false,
             support,
             app: app.to_path_buf(),
         }
@@ -410,6 +411,91 @@ fn an_episode_in_flight_defers_the_update() {
         "the Hub has 0 active cell(s), 0 pending landing(s) and 1 episode(s) in flight"
     );
     assert!(!locator.updates().exists(), "a running episode never installs an update");
+}
+
+// --- The Hub's state directory ------------------------------------------------------
+
+#[test]
+fn the_operator_hub_state_dir_wins_over_the_managed_default() {
+    let custom = hub_state_dir(Path::new("/managed"), Some("/operator/hub".to_owned())).unwrap();
+    assert_eq!(custom, (PathBuf::from("/operator/hub"), true));
+    let managed = hub_state_dir(Path::new("/managed"), None).unwrap();
+    assert_eq!(managed, (PathBuf::from("/managed/hub-state"), false));
+    // An empty or whitespace-only value is not a configured directory, as the Hub itself reads it.
+    assert_eq!(
+        hub_state_dir(Path::new("/managed"), Some("  ".to_owned())).unwrap(),
+        (PathBuf::from("/managed/hub-state"), false)
+    );
+    // A relative value is the Hub's own startup error, never a silent fallback.
+    assert_eq!(
+        hub_state_dir(Path::new("/managed"), Some("hub-state".to_owned()))
+            .unwrap_err()
+            .code,
+        "HUB_STATE_DIR_INVALID"
+    );
+}
+
+#[test]
+fn a_hub_serving_from_the_configured_state_dir_defers_the_update() {
+    let root = temp("configured-hub");
+    let app = app_at(&root, "0.0.9", 1);
+    let mut locator = root.locator(&app);
+    // The Hub was started with the operator's absolute state directory, not the managed one.
+    locator.hub_state = root.path().join("operator/hub");
+    locator.hub_state_configured = true;
+    let _hub = fake_hub(&locator, hub_body(&["QUEUED"], 0, 1, 0));
+
+    let answer = prepare(&locator, &limits(), "0.1.0", None);
+
+    assert_eq!(answer["status"], "deferred", "{answer}");
+    assert_eq!(answer["code"], "HUB_ACTIVE_WORK");
+    assert!(!locator.updates().exists());
+}
+
+#[test]
+fn a_configured_but_missing_hub_state_dir_refuses_instead_of_absent() {
+    let root = temp("configured-missing");
+    let app = app_at(&root, "0.0.9", 1);
+    let mut locator = root.locator(&app);
+    locator.hub_state = root.path().join("operator/hub");
+    locator.hub_state_configured = true;
+
+    let answer = prepare(&locator, &limits(), "0.1.0", None);
+    let status = hub_status(&locator, &limits());
+
+    assert_eq!(answer["status"], "unavailable");
+    assert_eq!(answer["code"], "HUB_STATE_UNVERIFIED");
+    assert!(!locator.updates().exists(), "nothing is created");
+    assert_eq!(status["status"], "refused");
+    assert_eq!(status["code"], "HUB_STATE_UNVERIFIED");
+}
+
+#[test]
+fn a_configured_hub_state_dir_that_is_not_a_directory_refuses() {
+    let root = temp("configured-file");
+    let app = app_at(&root, "0.0.9", 1);
+    let mut locator = root.locator(&app);
+    locator.hub_state = root.path().join("operator/hub");
+    locator.hub_state_configured = true;
+    fs::create_dir_all(locator.hub_state.parent().unwrap()).unwrap();
+    fs::write(&locator.hub_state, "not a directory").unwrap();
+
+    let answer = prepare(&locator, &limits(), "0.1.0", None);
+
+    assert_eq!(answer["code"], "HUB_STATE_UNVERIFIED");
+    assert!(!locator.updates().exists());
+}
+
+#[test]
+fn an_absent_managed_hub_state_dir_is_a_supported_no_hub_case() {
+    let root = temp("managed-absent");
+    let app = app_at(&root, "0.0.9", 1);
+    let locator = root.locator(&app);
+    assert!(!locator.hub_state.exists());
+
+    let answer = prepare(&locator, &limits(), "0.1.0", None);
+
+    assert_eq!(answer["status"], "prepared", "{answer}");
 }
 
 // --- The drain and the refusals -----------------------------------------------------
@@ -804,6 +890,40 @@ fn begin_install_keeps_a_delayed_replacement_supervised() {
 }
 
 #[test]
+fn a_relaunched_app_withdraws_an_interrupted_install_and_prepares_again() {
+    let root = temp("interrupted");
+    let app = app_at(&root, "0.0.9", 1);
+    let locator = root.locator(&app);
+    let prepared = prepare(&locator, &limits(), "0.1.0", None);
+    assert_eq!(prepared["status"], "prepared", "{prepared}");
+    let helper = read_json(&locator.marker()).unwrap().unwrap()["helper"]
+        .as_u64()
+        .unwrap() as u32;
+    assert_eq!(begin_install(&locator)["status"], "begun");
+
+    // The app quit between beginInstall and the replacement: the previous bundle runs again and
+    // the helper waits with no deadline. Settlement refuses and leaves the attempt live.
+    let refused = complete(&locator, &limits());
+    assert_eq!(refused["code"], "PENDING_TARGET_MISMATCH", "{refused}");
+    assert!(locator.marker().exists());
+    assert!(alive(helper), "the begun helper still supervises the attempt");
+
+    // The interrupted attempt is withdrawn: the helper stops and the attempt is settled.
+    let withdrawn = cancel(&locator, &limits());
+    assert_eq!(withdrawn["status"], "cancelled", "{withdrawn}");
+    assert!(!alive(helper));
+    assert!(!locator.marker().exists());
+    assert!(backups(&locator).is_empty(), "the withdrawn copy is removed");
+    assert_eq!(bundle_version(&app).unwrap(), ("0.0.9".to_owned(), 1));
+
+    // Nothing of the interrupted attempt blocks the next one.
+    let again = prepare(&locator, &limits(), "0.1.0", None);
+    assert_eq!(again["status"], "prepared", "{again}");
+    assert_eq!(backups(&locator).len(), 1, "one attempt, one copy");
+    assert_eq!(cancel(&locator, &limits())["status"], "cancelled");
+}
+
+#[test]
 fn begin_install_refuses_without_a_supervised_attempt() {
     let root = temp("no-attempt");
     let app = app_at(&root, "0.0.9", 1);
@@ -918,6 +1038,35 @@ fn a_failed_helper_setup_withdraws_the_uncommitted_attempt() {
     assert_eq!(update_status(&locator)["status"], "pending");
     assert_eq!(cancel(&locator, &limits())["status"], "cancelled");
     assert_eq!(backups(&locator), kept, "the cancelled attempt added no copy either");
+}
+
+#[test]
+fn a_failed_backup_copy_removes_its_partial_tree_and_keeps_the_previous_record() {
+    let root = temp("failed-copy");
+    let app = app_at(&root, "0.0.9", 1);
+    // A directory the copy cannot read part-way through: ditto creates the destination, copies
+    // what it reaches and then fails, which is exactly the partial tree this test is about.
+    let unreadable = app.join("Contents/Resources/private");
+    fs::create_dir_all(&unreadable).unwrap();
+    fs::write(unreadable.join("secret"), "x").unwrap();
+    fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o000)).unwrap();
+    let locator = root.locator(&app);
+    private_dir(&locator.updates()).unwrap();
+    let kept = json!({ "failedCopy": "/kept/app.app.failed-1", "restored": true });
+    write_json(&locator.rollback(), &kept).unwrap();
+
+    let answer = prepare(&locator, &limits(), "0.1.0", None);
+
+    assert_eq!(answer["status"], "unavailable", "{answer}");
+    assert_eq!(answer["code"], "BACKUP_FAILED");
+    assert!(!locator.marker().exists(), "no marker for a copy that never finished");
+    assert!(backups(&locator).is_empty(), "the partial copy is removed");
+    assert_eq!(
+        read_json(&locator.rollback()).unwrap().unwrap(),
+        kept,
+        "the previous rollback record stays the live outcome"
+    );
+    fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o700)).unwrap();
 }
 
 #[test]

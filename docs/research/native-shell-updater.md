@@ -36,6 +36,11 @@ build of that version (`installed()` compares the version, and the build only wh
 names one). A release that does not raise the semver version is not an update, which is why the
 release workflow refuses a tag at or below the previous release.
 
+One value, three files: the tagged workflow also requires `nsh.json` `version` and
+`release-lock.json` `appVersion` to equal the tag before it packages anything, so a signed app
+cannot publish a release its embedded lock and console do not display.
+`tests/release/release-workflow.test.ts` runs that gate on a matching tree and on a stale lock.
+
 `nsh package` writes the same identity into the bundle: `Contents/Resources/nsh/app.json`
 carries the id and version, and `Contents/Resources/nsh/assets/nsh-updater.json` carries
 `{ id, version, build, name, github, publicKey }`.
@@ -99,6 +104,10 @@ attempted.
 4. The generated manifest is verified against `nsh.json` `updater.publicKey` before the release
    is staged, and the release is only published after every asset is uploaded and checked
    against the draft.
+5. Publication is serialized across tags (one `release` concurrency group, `cancel-in-progress:
+   false`), and immediately before `latest` moves the publish step lists the published releases
+   again and refuses when any of them is not older than this tag. Two tags that pass the version
+   gate together therefore cannot move the moving update URL backward.
 
 The first release of a version chain legitimately has no patch: with no previous asset there is
 no delta, and the manifest installs the whole archive.
@@ -106,7 +115,9 @@ no delta, and the manifest installs the whole archive.
 ## 4. Drain and deferral
 
 The Hub publishes `hub.pid` and `hub.port` under `MSTAR_HUB_STATE_DIR` after its listener binds
-(mode `0600`, staged and renamed, the port first). The coordinator reads that pair and nothing
+(mode `0600`, staged and renamed, the port first). The coordinator reads that pair from the
+absolute `MSTAR_HUB_STATE_DIR` the app process was started with, or from `<data dir>/hub-state`
+when it has none — the managed default is the only location allowed to be absent — and nothing
 else decides whether an update may restart the Hub:
 
 | Observation | Answer |
@@ -115,6 +126,7 @@ else decides whether an update may restart the Hub:
 | any of those counts above zero | `deferred`, code `HUB_ACTIVE_WORK`, and nothing is created — no backup, marker, helper or state directory |
 | recorded pid dead, port closed, nothing listening | the Hub is demonstrably gone; the install proceeds without a signal |
 | a timeout, a malformed `/status`, a live pid that answers nothing, or a pid that `lsof` does not report on the port | `HUB_CONTROL_UNVERIFIED` — an unverified Hub is never installed over |
+| no control pair, and the configured `MSTAR_HUB_STATE_DIR` is missing, is not a directory or is unreadable | `HUB_STATE_UNVERIFIED` — the Hub's location cannot be inspected, so it is never read as gone; a relative value is `HUB_STATE_DIR_INVALID` |
 | idle, and the recorded pid is the one `lsof` reports on the port | one SIGINT, then wait up to 5 s for the process to exit and the port to close; otherwise `HUB_DRAIN_TIMEOUT` |
 
 An update never force-stops active work: it reports the deferral, keeps the downloaded update,
@@ -124,11 +136,14 @@ agree before a signal is sent, so a stale or reused pid never kills an unrelated
 ## 5. Rollback helper and settlement
 
 `prepareUpdate` copies the running `.app` with `ditto` into
-`supdates/backups/<stamp>-<name>.app`, writes `updates/pending.json` (target, target build,
+`updates/backups/<stamp>-<name>.app`, writes `updates/pending.json` (target, target build,
 previous version/build, app path, backup, health path), writes `updates/rollback.sh` and starts
 it with `/bin/sh` in a process group of its own, then commits the helper's pid into the marker.
 A failure before that commit withdraws everything it wrote, so a failed preparation cannot leave
-a false pending update or a stray backup. `updates/` and `updates/backups/` are created `0700`.
+a false pending update or a stray backup. A `ditto` failure removes the partial destination it
+created through the same anchored ownership check settlement uses, reports `BACKUP_FAILED`, and
+leaves the previous `updates/rollback.json` as the live outcome. `updates/` and
+`updates/backups/` are created `0700`.
 
 The helper supervises two phases (`ext/updater-native/src/rollback.sh`):
 
@@ -151,7 +166,12 @@ The app that starts the installed version settles the attempt instead: `complete
 removes the attempt's private backup and clear the marker, health, install, cancel and expiry
 files. `cancelUpdate()` is the withdrawal for an install that never happened — `installAndRestart`
 refused, or the user changed their mind: it writes `updates/cancel.json`, the helper stops, and the
-attempt is settled the same way.
+attempt is settled the same way. It is also the recovery for an interrupted install — the app was
+quit after `beginInstall()` and before the bundle was replaced, so the previous version starts
+again: `completeUpdate()` answers `PENDING_TARGET_MISMATCH` (or `PENDING_APP_MISMATCH`), the
+console offers 重试撤回 instead of a settlement that can never succeed, the withdrawal stops the
+helper that was waiting with no deadline, and a new preparation starts from a settled attempt.
+That path is proven by `a_relaunched_app_withdraws_an_interrupted_install_and_prepares_again`.
 
 `updateStatus()` answers `idle`, `pending` or `rolled-back`. After a rollback the marker is gone,
 so `target` and `previousVersion` are null and `failedCopy`/`restored` come from
@@ -168,6 +188,7 @@ visible.
 | `<App>.app.restoring-*` after a failed restore | the operator; a failed restore records `restored: false` and keeps both originals |
 | `updates/rollback.json`, `updates/history/*` | the operator, once the trial is diagnosed |
 | `updates/backups/*` of a settled or cancelled attempt | the coordinator, and only a path proven to be its own: a child of `updates/backups`, this module's name, a real directory rather than a link, still resolving inside `updates/backups`, and the same inode it inspected |
+| a partially copied `updates/backups/<stamp>-<name>.app` from a failed `ditto` | the coordinator, immediately, through that same anchored check; the failure is still reported as `BACKUP_FAILED` |
 | `.nsh-updater-staged-<pid>.<seq>-*`, `.nsh-updater-old-*` from an install that was killed | NSH's next launch (`remove_leftovers`), which removes only stages whose owning process has exited |
 
 Nothing else is deleted recursively. The app bundle's place is the only path the install swaps,
@@ -230,9 +251,9 @@ one Mach-O, capabilities) and does not run this file.
 | Proof | File |
 | --- | --- |
 | One app's whole update life — an active cell defers, the same Hub drains for a healthy install, and the next install that never starts is restored — against a real Hub child process, real throwaway bundles and the real helper | `ext/updater-native/src/coordinator/tests.rs` (`the_update_lifecycle_defers_drains_settles_and_rolls_back`) |
-| Deferral by cells, landings and episodes; unresponsive and malformed Hubs; drain; delayed install; settlement and cancellation; failed and unverifiable restores; archived rollback records; off-thread paths | `ext/updater-native/src/coordinator/tests.rs` |
+| Deferral by cells, landings and episodes; the configured versus managed Hub state directory and its refusals; unresponsive and malformed Hubs; drain; delayed install; interrupted-install withdrawal; settlement and cancellation; failed copies; failed and unverifiable restores; archived rollback records; off-thread paths | `ext/updater-native/src/coordinator/tests.rs` |
 | The producer side of the manifest, patch and signature contract: `nsh update-manifest` output and a `node:crypto` check of the framed signature, not NSH's client verifier | `tests/release/update-manifest.test.ts` |
-| The release workflow's gates, key verification, draft→publish and cleanup | `tests/release/release-workflow.test.ts` |
+| The release workflow's gates: version and lock parity, key verification, draft→publish, publication order across tags, secret scoping and cleanup | `tests/release/release-workflow.test.ts` |
 | The packaged app's file set, version, updater config, capabilities and local archive name | `tests/e2e/signed-updater.e2e.ts` |
 | The console's states, refusals and recovery over fake `nsh/updater` and `updater-native` modules | `apps/desktop/src/updater.test.ts` |
 
@@ -251,6 +272,9 @@ one Mach-O, capabilities) and does not run this file.
 - The lifecycle test uses throwaway bundles with an `Info.plist` version, not signed apps; the
   helper's restore is proven on those bundles. A rollback of a genuinely signed installed app
   was not performed.
+- No test launches `hub serve` and the app together: the native fixtures inject the Hub's state
+  directory (the managed default or an absolute `MSTAR_HUB_STATE_DIR`), so "the app and the Hub
+  resolve one directory" is proven at the path contract, not by two live processes sharing it.
 - Only an arm64 local package exists here. `x86_64` packages and cross-architecture patches are
   the runner's architecture in CI and were not built.
 - The packaged app is ad-hoc signed, so NSH's `codesign` acceptance of a staged update was not
