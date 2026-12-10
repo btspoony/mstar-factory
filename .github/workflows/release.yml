@@ -68,18 +68,31 @@ jobs:
             *) echo "::error::A release tag must be v<semver>, not $TAG"; exit 1 ;;
           esac
           VERSION="${TAG#v}"
-          # A retried tag may already have a release: the patch base and the version floor are
-          # the previous release that is not this tag.
+          # A failed lookup is not an empty release list: only a successful list may mean this is
+          # the first release. A retried tag also skips itself, so its patch base stays the last
+          # other release.
+          if ! RELEASES="$(gh release list --limit 20 --json tagName --jq '.[].tagName' 2>"$RUNNER_TEMP/release-list.err")"; then
+            echo "::error::Could not list releases: $(cat "$RUNNER_TEMP/release-list.err")"
+            exit 1
+          fi
           PREV_TAG=""
           while IFS= read -r candidate; do
             if [ -n "$candidate" ] && [ "$candidate" != "$TAG" ]; then PREV_TAG="$candidate"; break; fi
-          done <<< "$(gh release list --limit 20 --json tagName --jq '.[].tagName')"
+          done <<< "$RELEASES"
           cat > "$RUNNER_TEMP/semver.mjs" <<'JS'
           const [prev, next] = process.argv.slice(2);
+          const invalid = (text) => new Error(`${text} is not a semver version`);
           const parse = (text) => {
             const match = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([0-9A-Za-z.-]+))?$/.exec(text);
-            if (!match) throw new Error(`${text} is not a semver version`);
-            return { core: match.slice(1, 4).map(Number), pre: match[4] ?? null };
+            if (!match) throw invalid(text);
+            const pre = match[4] ?? null;
+            if (pre !== null) {
+              for (const id of pre.split(".")) {
+                if (!/^[0-9A-Za-z-]+$/.test(id)) throw invalid(text);
+                if (/^\d+$/.test(id) && id.length > 1 && id.startsWith("0")) throw invalid(text);
+              }
+            }
+            return { core: match.slice(1, 4).map(Number), pre };
           };
           const identifiers = (pre) => pre.split(".").map((id) => (/^\d+$/.test(id) ? Number(id) : id));
           const compare = (a, b) => {
@@ -122,8 +135,12 @@ jobs:
         run: |
           set -euo pipefail
           KEYCHAIN="$RUNNER_TEMP/mstar-release.keychain-db"
-          PASSWORD="$(uuidgen)"
           CERT="$RUNNER_TEMP/developer-id.p12"
+          # Both paths are exported before the first fallible command, so the always() cleanup
+          # knows them even when the import or the identity check fails.
+          echo "MSTAR_KEYCHAIN=$KEYCHAIN" >> "$GITHUB_ENV"
+          echo "MSTAR_CERT=$CERT" >> "$GITHUB_ENV"
+          PASSWORD="$(uuidgen)"
           umask 077
           printf '%s' "$APPLE_CERTIFICATE_BASE64" | base64 -D > "$CERT"
           security create-keychain -p "$PASSWORD" "$KEYCHAIN"
@@ -141,7 +158,6 @@ jobs:
             security find-identity -v -p codesigning "$KEYCHAIN"
             exit 1
           fi
-          echo "MSTAR_KEYCHAIN=$KEYCHAIN" >> "$GITHUB_ENV"
 
       - name: Prepare notarization credentials
         run: |
@@ -233,18 +249,77 @@ jobs:
           test -s release-assets/latest.json
           test -s release-assets/latest.json.sig
 
+      - name: Verify the signed manifest with the release public key
+        run: |
+          set -euo pipefail
+          cat > "$RUNNER_TEMP/verify-manifest.mjs" <<'JS'
+          import { createPublicKey, verify } from "node:crypto";
+          import { readFileSync } from "node:fs";
+
+          // The committed key is the raw 32-byte key; this is Ed25519's SubjectPublicKeyInfo prefix.
+          const publicKey = readFileSync("apps/desktop/keys/update.pub", "utf8").trim();
+          const manifest = readFileSync("release-assets/latest.json");
+          const signature = Buffer.from(readFileSync("release-assets/latest.json.sig", "utf8").trim(), "base64");
+          const key = createPublicKey({
+            key: Buffer.concat([Buffer.from("302a300506032b6570032100", "hex"), Buffer.from(publicKey, "base64")]),
+            format: "der",
+            type: "spki",
+          });
+          // nsh-updater signs this context plus the manifest bytes, so the signature cannot be
+          // replayed as another signed object of the same key.
+          const framed = Buffer.concat([Buffer.from("nsh-updater-manifest\0", "utf8"), manifest]);
+          if (signature.length !== 64 || !verify(null, framed, key, signature)) {
+            console.error("::error::latest.json does not verify with apps/desktop/keys/update.pub");
+            process.exit(1);
+          }
+          console.log("latest.json verifies with the configured update public key");
+          JS
+          node "$RUNNER_TEMP/verify-manifest.mjs"
+
       - name: Publish the release assets
         run: |
           set -euo pipefail
-          if ! gh release view "$TAG" > /dev/null 2>&1; then
-            gh release create "$TAG" --title "$TAG" --notes-file release-notes.md
+          for name in "$ARCHIVE" latest.json latest.json.sig; do
+            if [ ! -s "release-assets/$name" ]; then
+              echo "::error::release-assets/$name is missing"
+              exit 1
+            fi
+          done
+          # A published release's assets are immutable for clients that already hold its signed
+          # manifest; only a draft may be filled or replaced on a retry.
+          EXISTING=""
+          if VIEW="$(gh release view "$TAG" --json isDraft --jq '.isDraft' 2>/dev/null)"; then
+            EXISTING="$VIEW"
           fi
+          case "$EXISTING" in
+            "")
+              gh release create "$TAG" --draft --title "$TAG" --notes-file release-notes.md
+              ;;
+            true) ;;
+            *)
+              echo "::error::$TAG is already published; refusing to replace its assets"
+              exit 1
+              ;;
+          esac
           gh release upload "$TAG" release-assets/* --clobber
+          gh release view "$TAG" --json assets --jq '.assets[].name' > "$RUNNER_TEMP/uploaded-assets.txt"
+          for path in release-assets/*; do
+            name="$(basename "$path")"
+            if ! grep -qxF "$name" "$RUNNER_TEMP/uploaded-assets.txt"; then
+              echo "::error::$name did not reach the $TAG release"
+              exit 1
+            fi
+          done
+          # Only now is the release discoverable, with every asset in place.
+          gh release edit "$TAG" --draft=false --latest
+          echo "Published $TAG"
 
-      - name: Remove the temporary keychain and key
+      - name: Remove the temporary credentials and keychain
         if: always()
         run: |
-          rm -f "$RUNNER_TEMP/update.secret"
+          if [ -n "${MSTAR_CERT:-}" ]; then rm -f "$MSTAR_CERT"; fi
+          rm -f "$RUNNER_TEMP/update.secret" "$RUNNER_TEMP/semver.mjs" \
+            "$RUNNER_TEMP/verify-manifest.mjs" "$RUNNER_TEMP/notarize.json" "$RUNNER_TEMP/uploaded-assets.txt"
           if [ -n "${MSTAR_KEYCHAIN:-}" ]; then
             security delete-keychain "$MSTAR_KEYCHAIN" 2>/dev/null || true
           fi

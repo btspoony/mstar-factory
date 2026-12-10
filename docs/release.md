@@ -48,8 +48,12 @@ The update key pair is created with `nsh keygen` (NSH 0.9.0). Commit only the `.
    ticket, and requires `spctl` to accept it.
 5. The stapled bundle is archived, the previous release's macOS archive of the same architecture
    is downloaded, and `nsh update-manifest` writes the patch and signs `latest.json`.
-6. The release is created (or reused when retrying) and every asset in `release-assets/` is
-   uploaded.
+6. The generated manifest is verified against `apps/desktop/keys/update.pub`, so a wrong but
+   valid update secret fails before anything is published.
+7. The release is staged as a draft, every asset in `release-assets/` is uploaded and checked
+   against the draft's asset list, and only then is the draft published as latest. A tag whose
+   release is already published is refused: clients may hold its signed manifest and old hashes,
+   so its assets are never replaced. A failed run leaves a draft that a retry completes.
 
 `nsh update-manifest` takes the current archives positionally and old ones through
 `--previous`; `--notes` is a file path. `--base-url` pins the asset URLs to
@@ -72,6 +76,13 @@ test key, runs `nsh update-manifest` with `--previous`, and checks the manifest'
 notes, archive URL/SHA-256/size, the delta's URL/SHA-256/size and the signature over the
 `nsh-updater-manifest\0`-framed bytes.
 
+`tests/release/release-workflow.test.ts` executes the workflow's own gate scripts under bash with
+stubbed `gh` and `security`: a failed release lookup fails the job instead of looking like a first
+release, strict semver rejects empty and leading-zero prerelease identifiers, a manifest signed by
+another key fails verification, publication creates a draft before uploading and refuses an
+already-published tag, and cleanup removes the certificate and keychain even when import never
+finished.
+
 ## Operator steps and limits
 
 - A live GitHub Release, real notarization and a Developer ID identity are operator actions. This
@@ -82,7 +93,8 @@ notes, archive URL/SHA-256/size, the delta's URL/SHA-256/size and the signature 
   runner where `xcrun notarytool store-credentials` has already run.
 - The first release has no previous asset: no patch is produced and the manifest carries no
   delta.
-- A failed run leaves no temporary keychain, certificate or key file behind; the final step
-  removes them even after a failure.
+- A failed run leaves no temporary keychain, certificate or key file behind; the certificate and
+  keychain paths are exported before import starts, and the final `always()` step removes them
+  even when the import or the identity check fails.
 - The workflow builds the runner's architecture (`macos-arm64` or `macos-x86_64`) and patches
   against the previous release's archive of that same platform.
