@@ -40,15 +40,17 @@ Run from this directory; install the latest stable NSH first
 | `cd ext/updater-native && cargo test` | the native updater coordinator: deferral, Hub drain, backup, settlement and rollback |
 | `nsh test App.test.tsx --target macos` | the app suite on the macOS development host, with the real system shortcut and login |
 | `nsh package --target macos` | builds `.nsh/out/Morning Star Factory.app`; CI inspects it before uploading |
+| `pnpm e2e tests/e2e/signed-updater.e2e.ts` (repo root) | packages the app (macOS; the first run builds the release host) and asserts its identity, one Mach-O with no Node/dsh/`hc` payload, the updater config and public key, and unchanged capabilities |
 
 The local package is the acceptance artifact: `Contents/Info.plist` must keep
 `LSMinimumSystemVersion` 14.0, `LSUIElement` and bundle id `com.mstar-factory.desktop`; the
 bundle must hold exactly one Mach-O; and the packaged `capabilities.json` must keep the
 `application` grant with normal/overlay windows while the filesystem, process and network
 grants stay empty. The `package` job in `.github/workflows/ci.yml` asserts exactly those
-things. The Node/dsh/`hc` name and content scan is local evidence in
-`docs/research/native-shell-host.md`, not a CI step; that document also records the measured
-host, tray, residency and quit evidence.
+things. `tests/e2e/signed-updater.e2e.ts` adds the parts CI does not check — the payload
+scan and the packaged updater config — on a fresh local package, and
+`docs/research/native-shell-updater.md` records the measured bundle, its archive and the
+updater's runtime boundary.
 
 ## Signed updates
 
@@ -135,8 +137,10 @@ are the operator's to remove once diagnosed.
 `cargo test` in `ext/updater-native` covers the deferral (cells, landings and episodes), the drain
 of a real signalled process, an unresponsive and a malformed Hub, a live-attempt retry, the install
 phase with its expiry, the backup and marker identity, repeated healthy and cancelled settlements,
-a delayed install, a failed-start restore, an unverifiable restore, the archived rollback records
-and both off-thread paths against throwaway bundles.
+a delayed install, a failed-start restore, an unverifiable restore, the archived rollback records,
+both off-thread paths against throwaway bundles, and one app's whole life in sequence — an active
+cell defers, the same Hub drains for a healthy install, and the next install that never starts is
+restored.
 
 The readiness hull is the current console. Every runtime slice still owed is owned by the issue
 the console lists beside it: I-000301 owns sign-in and the in-app installation/onboarding entry for

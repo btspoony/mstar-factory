@@ -1055,6 +1055,72 @@ fn a_failed_switch_keeps_the_installed_app() {
     assert!(backup.is_dir(), "the backup is never consumed by a failed restore");
 }
 
+// --- The installed app's whole update life ------------------------------------------
+
+/// One app's updates in sequence, as the console drives them: an active cell defers, the same
+/// Hub then drains for a healthy install, and an install whose app never starts is restored.
+///
+/// The release side is not repeated here: the signed manifest, its patch and the signature are
+/// proven by `tests/release/update-manifest.test.ts`. This test starts from the version the
+/// release lock and `nsh.json` publish, so the versions it installs are the ones a release names.
+#[test]
+fn the_update_lifecycle_defers_drains_settles_and_rolls_back() {
+    let manifest: Value = serde_json::from_str(
+        &fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../nsh.json")).unwrap(),
+    )
+    .unwrap();
+    let version = manifest["version"].as_str().unwrap();
+    let build = manifest["build"].as_u64().unwrap();
+    let root = temp("lifecycle");
+    let app = app_at(&root, version, build);
+    let locator = root.locator(&app);
+
+    // An active cell defers the update before anything is copied, marked or signalled.
+    let mut hub = HubChild::start(&locator, &hub_body(&["QUEUED"], 0, 1, 0));
+    let deferred = prepare(&locator, &limits(), "0.2.0", Some(3));
+    assert_eq!(deferred["status"], "deferred", "{deferred}");
+    assert_eq!(deferred["code"], "HUB_ACTIVE_WORK");
+    assert!(!hub.exited(), "a deferring Hub is never signalled");
+    assert!(!locator.updates().exists(), "a deferred update touches no state");
+
+    // The work finished: the same Hub drains and the install is prepared.
+    fs::write(locator.hub_state.join("status.json"), hub_body(&[], 0, 0, 0)).unwrap();
+    let prepared = prepare(&locator, &limits(), "0.2.0", Some(3));
+    assert_eq!(prepared["status"], "prepared", "{prepared}");
+    wait_for("the drained Hub to exit", || hub.exited());
+    let pending = update_status(&locator);
+    assert_eq!(pending["status"], "pending", "{pending}");
+    assert_eq!(pending["previousVersion"], version);
+    assert_eq!(pending["helperRunning"], true);
+
+    // The install lands 0.2.0, whose app starts and settles the attempt.
+    assert_eq!(begin_install(&locator)["status"], "begun");
+    write_version(&app, "0.2.0", 3);
+    let settled = complete(&locator, &limits());
+    assert_eq!(settled["status"], "cleared", "{settled}");
+    assert!(backups(&locator).is_empty(), "the settled backup is removed");
+    assert_eq!(update_status(&locator)["status"], "idle");
+
+    // 0.3.0 installs but never reports health: the helper restores 0.2.0 and keeps the failed app.
+    let prepared = prepare(&locator, &limits(), "0.3.0", Some(4));
+    assert_eq!(prepared["status"], "prepared", "{prepared}");
+    assert_eq!(begin_install(&locator)["status"], "begun");
+    write_version(&app, "0.3.0", 4);
+    wait_for("the rollback record", || locator.rollback().exists());
+
+    let rollback = read_json(&locator.rollback()).unwrap().unwrap();
+    assert_eq!(rollback["restored"], true, "{rollback}");
+    assert_eq!(bundle_version(&app).unwrap(), ("0.2.0".to_owned(), 3));
+    assert_eq!(
+        bundle_version(Path::new(rollback["failedCopy"].as_str().unwrap())).unwrap(),
+        ("0.3.0".to_owned(), 4)
+    );
+    let rolled_back = update_status(&locator);
+    assert_eq!(rolled_back["status"], "rolled-back", "{rolled_back}");
+    assert_eq!(rolled_back["failedCopy"], rollback["failedCopy"]);
+    assert_eq!(rolled_back["restored"], true);
+}
+
 #[test]
 fn the_fallback_future_is_pending_until_its_work_returns() {
     let (release, released) = std::sync::mpsc::channel::<()>();

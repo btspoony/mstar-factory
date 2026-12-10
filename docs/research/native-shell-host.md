@@ -129,6 +129,14 @@ Packaged `Contents/Resources/nsh/capabilities.json`:
 - Resources are `nsh/app.json`, `nsh/capabilities.json` and `nsh/bundle.nshc`.
 - One Mach-O in the bundle: `Contents/MacOS/MorningStarFactory`. `find` for `*node*`, `*dsh*` or `hc` finds nothing, and grep over `Contents/Resources` for `dsh`, `/hc` or `node_modules` finds nothing — no Node runtime, dsh or `hc` payload.
 
+Later boundary (I-000295, 2026-12-10): that capture is the 2026-12-09 build and stays as
+measured. The current package declares `0.1.0` build `2`, carries
+`Contents/Resources/nsh/assets/nsh-updater.json` (`github` `btspoony/mstar-factory` and the
+committed `updater.publicKey`), and `nsh package` also writes
+`Morning-Star-Factory-0.1.0-macos-aarch64.tar.gz` beside it — the archive a release uploads.
+The current bundle, its payload scan and the updater's runtime boundary are
+`docs/research/native-shell-updater.md`.
+
 ## 4. Residency and Quit
 
 | Observation | Command / evidence | Result |

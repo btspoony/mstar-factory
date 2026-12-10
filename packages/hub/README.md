@@ -41,7 +41,10 @@ command.
   instead of serving unannounced. `stop()` removes both files only while they still name this server,
   then removes the lock only while its token matches. A state directory that is a symbolic link or
   not a real directory is refused with `HUB_STATE_DIR_UNSAFE` in both development and production,
-  before `mkdir`/`chmod`, the lease, the bind or any control-file write.
+  before `mkdir`/`chmod`, the lease, the bind or any control-file write. The desktop app's native
+  coordinator reads that pair to decide whether an update may restart the Hub: an active cell, a
+  pending landing or episode-service work defers it, and it is signalled only while the recorded pid
+  is the process holding the port (`docs/research/native-shell-updater.md`).
 - Re-pinning means editing `src/release-lock.json` and the detailed manifests it must agree with. An
   unchanged lock leaves the installed runtimes untouched — the dsh installer probes the published
   `runtime/` and reports `satisfied`. A new dsh version reinstalls through the application-owned
