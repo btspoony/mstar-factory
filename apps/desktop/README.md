@@ -43,7 +43,7 @@ Run from this directory; install the latest stable NSH first
 | `pnpm e2e tests/e2e/signed-updater.e2e.ts` (repo root) | packages the app (macOS; the first run builds the release host) and asserts its identity, one Mach-O with no Node/dsh/`hc` payload, the updater config and public key, and unchanged capabilities |
 
 The local package is the acceptance artifact: `Contents/Info.plist` must keep
-`LSMinimumSystemVersion` 14.0, `LSUIElement` and bundle id `com.mstar-factory.desktop`; the
+`LSMinimumSystemVersion` 14.0, `LSUIElement` and bundle id `dev.42ch.mstar-factory`; the
 bundle must hold exactly one Mach-O; and the packaged `capabilities.json` must keep the
 `application` grant with normal/overlay windows while the filesystem, process and network
 grants stay empty. The `package` job in `.github/workflows/ci.yml` asserts exactly those
@@ -156,7 +156,7 @@ outside that anchor are never deleted recursively. A new attempt moves the previ
 rollback helper started — so a preparation that fails earlier (a drain timeout, a refused backup,
 an unreadable bundle) leaves the last outcome visible as `rolled-back` instead of hiding it.
 
-Everything lives under `~/Library/Application Support/com.mstar-factory.desktop/`: `hub-state/`
+Everything lives under `~/Library/Application Support/dev.42ch.mstar-factory/`: `hub-state/`
 used when the app has no `MSTAR_HUB_STATE_DIR` of its own (the Hub's supported state directory is
 the absolute value it was started with, read for `hub.pid` and `hub.port`; either directory must
 already exist and be readable) and `updates/`, which holds

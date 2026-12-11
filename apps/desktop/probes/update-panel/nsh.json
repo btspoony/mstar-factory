@@ -1,6 +1,6 @@
 {
   "name": "update-panel",
-  "id": "com.mstar-factory.desktop.updatepanel",
+  "id": "dev.42ch.mstar-factory.updatepanel",
   "version": "0.0.0",
   "build": 1,
   "capabilities": {
