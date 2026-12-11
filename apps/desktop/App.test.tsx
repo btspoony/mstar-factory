@@ -125,12 +125,21 @@ test("the login state is read from the system", async () => {
   expect(["开机启动:已开启", "开机启动:已关闭", "开机启动:不可用"]).toContain(line);
 });
 
+test("mounts one production pet overlay that never takes focus", async () => {
+  const app = await open("./App.tsx", DESKTOP);
+  expect(app.windowIds()).toEqual(["console", "pet"]);
+  const pet = app.window("pet").state();
+  expect(pet).toMatchObject({ visible: true, focused: false });
+  expect(app.texts()).toContain("Morning Star");
+  expect(app.texts()).toContain("Console ready");
+});
+
 test("closing the console hides it without ending the app", async () => {
   const app = await open("./App.tsx", DESKTOP);
   await app.window("console").pressClose();
   await app.wait(200);
   expect(app.window("console").state()).toMatchObject({ visible: false });
-  expect(app.windowIds()).toEqual(["console"]);
+  expect(app.windowIds()).toEqual(["console", "pet"]);
 });
 
 test("without the application capability the shortcut, login and quit are refused", async () => {
