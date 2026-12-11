@@ -171,13 +171,13 @@ async function open(
   );
 }
 
-beforeEach(() => {
+beforeEach(async () => {
   base = mkdtempSync(join(tmpdir(), "dsh-sdk-runner-"));
   const stateDir = join(base, "state");
   mkdirSync(stateDir);
   const resolved = resolveManagedHome(join(base, "home"), stateDir);
   if (!resolved.ok) throw new Error(resolved.message);
-  home = openManagedHome(resolved);
+  home = await openManagedHome(resolved);
   session = null;
 });
 

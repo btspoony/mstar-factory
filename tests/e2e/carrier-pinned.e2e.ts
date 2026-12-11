@@ -21,7 +21,7 @@ import { pinnedRuntime } from "../../packages/hub/src/dsh/profiles/pinned-runtim
 import { defaultModelOf, launchComposition, overlayRows } from "../../packages/hub/src/dsh/contract.ts";
 import { loadGeneration } from "../../packages/hub/src/dsh/snapshot.ts";
 import { loadOverlay } from "../../packages/hub/src/dsh/yaml.ts";
-import { openManagedHome, resolveManagedHome } from "../../packages/hub/src/dsh/managed-home.ts";
+import { openManagedHome, resolveManagedHome, type ManagedHome } from "../../packages/hub/src/dsh/managed-home.ts";
 import { createRunner } from "../../packages/hub/src/dsh/runner.ts";
 import { openSdkSession } from "../../packages/hub/src/dsh/sdk-runner.ts";
 import { createResidentEpisode } from "../../packages/hub/src/foreman-resident.ts";
@@ -264,10 +264,10 @@ const factoryContext = (fx: Fixture) => {
 };
 
 /** The default model the Hub's production composition resolves for this fixture's overlay. */
-function defaultModel(fx: Fixture): { readonly provider: string; readonly model: string } {
+async function defaultModel(fx: Fixture): Promise<{ readonly provider: string; readonly model: string }> {
   const rows = overlayRows(loadOverlay(readFileSync(fx.overlay, "utf8")));
   if (rows === null) throw new Error("the fixture overlay is not a row list");
-  const effective = defaultModelOf(launchComposition(loadGeneration().snapshots.sdk, rows));
+  const effective = defaultModelOf(launchComposition((await loadGeneration()).snapshots.sdk, rows));
   if (effective === null) throw new Error("the fixture overlay carries no default model");
   return effective;
 }
@@ -299,10 +299,10 @@ async function waitForFile(path: string, timeoutMs: number): Promise<boolean> {
   return true;
 }
 
-function managedHome(fx: Fixture) {
+async function managedHome(fx: Fixture): Promise<ManagedHome> {
   const resolved = resolveManagedHome(fx.home, join(fx.dir, "state"));
   if (!resolved.ok) throw new Error(resolved.message);
-  return openManagedHome(resolved);
+  return await openManagedHome(resolved);
 }
 
 /**
@@ -334,8 +334,8 @@ function linkInstalledDependencies(installed: string, nodeModules: string): void
  * The managed home the pinned executable is mirrored into: the runner containment-checks the
  * executable against the home it launches from, so the real installation is linked in.
  */
-function pinnedHome(fx: Fixture) {
-  const home = managedHome(fx);
+async function pinnedHome(fx: Fixture) {
+  const home = await managedHome(fx);
   const installed = dirname(dirname(PINNED.executable));
   const target = join(home.identity.path, "node_modules", "@deepseek-ai", "dsh");
   // The executable itself must be a real file inside the home (the runner containment-checks it),
@@ -401,7 +401,7 @@ describe(`pinned C6/C7 over dsh ${PINNED.version}`, () => {
       withholdList: true,
       profile: "headless",
     });
-    const { home, executable } = pinnedHome(fx);
+    const { home, executable } = await pinnedHome(fx);
     try {
       // Wait for the real server proof before withholding: the server writes it, the client's list
       // answer never arrives, and the child's own stdin reader records whatever it receives.
@@ -445,7 +445,7 @@ describe(`pinned C6/C7 over dsh ${PINNED.version}`, () => {
   it("headless: admits one task input only after both proofs, with the deadline anchored at launch", async () => {
     const provider = await startProvider();
     const fx = fixture({ attemptId: "cell:admitted", port: provider.port, profile: "headless" });
-    const { home, executable } = pinnedHome(fx);
+    const { home, executable } = await pinnedHome(fx);
     try {
       const runner = createRunner({ home, executable, node: process.execPath });
       const outcome = await runner.run({
@@ -482,10 +482,10 @@ describe(`pinned C6/C7 over dsh ${PINNED.version}`, () => {
   it("resident: a real disconnect is refused before the next claim", async () => {
     const provider = await startProvider();
     const fx = fixture({ attemptId: "resident:episode:1", port: provider.port });
-    const { home, executable } = pinnedHome(fx);
+    const { home, executable } = await pinnedHome(fx);
     const state = join(fx.dir, "state");
     mkdirSync(state, { recursive: true, mode: 0o700 });
-    const db = openLeaseDb(state);
+    const db = await openLeaseDb(state);
     const context = factoryContext(fx);
     const owner = openFactoryNotepad(context);
     const durable = createFactoryCarrier({
@@ -499,7 +499,7 @@ describe(`pinned C6/C7 over dsh ${PINNED.version}`, () => {
       db,
       factoryId: context.factoryId,
       lease: createChildLease(),
-      open: (signal, onLaunched, launch) =>
+      open: async (signal, onLaunched, launch) =>
         openSdkSession(
           {
             home,
@@ -508,7 +508,7 @@ describe(`pinned C6/C7 over dsh ${PINNED.version}`, () => {
             patch: fx.overlay,
             context,
             // The production authority: the effective agent-default-model row of this composition.
-            model: defaultModel(fx),
+            model: await defaultModel(fx),
             ...(launch === undefined ? {} : { carrier: launch }),
           },
           {
@@ -573,10 +573,10 @@ describe(`pinned C6/C7 over dsh ${PINNED.version}`, () => {
     // A provider that would answer immediately: only the pre-step gate can keep it from a request.
     const provider = await startProvider();
     const fx = fixture({ attemptId: "resident:episode:4", port: provider.port });
-    const { home, executable } = pinnedHome(fx);
+    const { home, executable } = await pinnedHome(fx);
     const state = join(fx.dir, "state");
     mkdirSync(state, { recursive: true, mode: 0o700 });
-    const db = openLeaseDb(state);
+    const db = await openLeaseDb(state);
     const context = factoryContext(fx);
     const owner = openFactoryNotepad(context);
     // The overlay is extended with a barrier row that mounts ahead of the carrier plugin and kills
@@ -637,7 +637,7 @@ ${overlayText}`,
           executable,
           patch: fx.overlay,
           context,
-          model: defaultModel(fx),
+          model: await defaultModel(fx),
           carrier: carrier(fx),
         },
         {
@@ -692,10 +692,10 @@ ${overlayText}`,
   it("resident: a disconnect before step one makes zero provider requests", async () => {
     const provider = await startProvider({ stall: true });
     const fx = fixture({ attemptId: "resident:episode:2", port: provider.port });
-    const { home, executable } = pinnedHome(fx);
+    const { home, executable } = await pinnedHome(fx);
     const state = join(fx.dir, "state");
     mkdirSync(state, { recursive: true, mode: 0o700 });
-    const db = openLeaseDb(state);
+    const db = await openLeaseDb(state);
     const context = factoryContext(fx);
     const owner = openFactoryNotepad(context);
     let opened: Awaited<ReturnType<typeof openSdkSession>> | undefined;
@@ -742,10 +742,10 @@ ${overlayText}`,
     // A provider that streams one assistant delta and then stalls: the turn is genuinely in flight.
     const provider = await startProvider({ stall: true, partial: true });
     const fx = fixture({ attemptId: "resident:episode:3", port: provider.port });
-    const { home, executable } = pinnedHome(fx);
+    const { home, executable } = await pinnedHome(fx);
     const state = join(fx.dir, "state");
     mkdirSync(state, { recursive: true, mode: 0o700 });
-    const db = openLeaseDb(state);
+    const db = await openLeaseDb(state);
     const context = factoryContext(fx);
     const owner = openFactoryNotepad(context);
     const durable = createFactoryCarrier({
@@ -759,7 +759,7 @@ ${overlayText}`,
       db,
       factoryId: context.factoryId,
       lease: createChildLease(),
-      open: (signal, onLaunched, launch) =>
+      open: async (signal, onLaunched, launch) =>
         openSdkSession(
           {
             home,
@@ -768,7 +768,7 @@ ${overlayText}`,
             patch: fx.overlay,
             context,
             // The production authority: the effective agent-default-model row of this composition.
-            model: defaultModel(fx),
+            model: await defaultModel(fx),
             ...(launch === undefined ? {} : { carrier: launch }),
           },
           {

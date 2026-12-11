@@ -1,7 +1,7 @@
-import { execFileSync, spawnSync } from "node:child_process";
+import { spawnSync } from "node:child_process";
 import { chmodSync, closeSync, constants, cpSync, existsSync, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readSync, readdirSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import * as os from "node:os";
-import { basename, dirname, join, parse, resolve } from "node:path";
+import { basename, dirname, join, parse } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { baselineViolations } from "./guard.ts";
@@ -23,7 +23,7 @@ import {
   GENERATION_FILES,
   loadGeneration,
   lockPath,
-  lockRoot,
+  configureLockRoot,
   openHome,
   publishCandidate,
   publishSnapshots,
@@ -40,7 +40,6 @@ import {
 
 let base: string;
 let lockRootDir: string;
-let previousLockDir: string | undefined;
 const createdLockRoots: string[] = [];
 
 /** Mode restrictions do not deny a root process; cases that rely on one are skipped, never passed. */
@@ -56,16 +55,13 @@ function lockDir(): string {
 beforeEach(() => {
   base = mkdtempSync(join(os.tmpdir(), "dsh-snapshot-"));
   lockRootDir = mkdtempSync(join(os.tmpdir(), "mstar-locks-"));
-  previousLockDir = process.env["MSTAR_LOCK_DIR"];
-  process.env["MSTAR_LOCK_DIR"] = lockRootDir;
+  configureLockRoot(lockRootDir);
 });
 
 afterEach(() => {
   // Owner-safe: only this test's isolated lock roots are removed, never the production ~/.cache/mstar.
   for (const dir of createdLockRoots.splice(0)) rmSync(dir, { recursive: true, force: true });
   rmSync(lockRootDir, { recursive: true, force: true });
-  if (previousLockDir === undefined) delete process.env["MSTAR_LOCK_DIR"];
-  else process.env["MSTAR_LOCK_DIR"] = previousLockDir;
   rmSync(base, { recursive: true, force: true });
 });
 
@@ -155,7 +151,7 @@ const ioFailing = (reject: (from: string, to: string, index: number) => boolean)
 const fourNames = [...GENERATION_FILES].sort();
 
 describe("writeAtomic", () => {
-  it("refuses a pre-existing leaf temporary symlink and leaves the target untouched", () => {
+  it("refuses a pre-existing leaf temporary symlink and leaves the target untouched", async () => {
     const dir = join(base, "out");
     const outside = join(base, "outside.txt");
     mkdirSync(dir);
@@ -168,7 +164,7 @@ describe("writeAtomic", () => {
     expect(existsSync(join(dir, "x.json"))).toBe(false);
   });
 
-  it("leaves no temporary file when the rename fails", () => {
+  it("leaves no temporary file when the rename fails", async () => {
     const dir = join(base, "out");
     mkdirSync(dir);
     mkdirSync(join(dir, "x.json")); // a directory cannot be replaced by a file rename
@@ -209,8 +205,8 @@ describe("writeAtomic", () => {
 });
 
 describe("publishSnapshots", () => {
-  it("publishes a fresh generation as exactly the four files", () => {
-    expect(publishSnapshots(generation("a"), { base })).toEqual({ ok: true });
+  it("publishes a fresh generation as exactly the four files", async () => {
+    expect(await publishSnapshots(generation("a"), { base })).toEqual({ ok: true });
 
     expect(readdirSync(join(base, "snapshots")).sort()).toEqual(fourNames);
     expect(existsSync(join(base, "snapshots.staging"))).toBe(false);
@@ -218,33 +214,33 @@ describe("publishSnapshots", () => {
     expect(current("sdk.json")).toBe("sdk.json:a\n");
   });
 
-  it("replaces an existing generation whole", () => {
-    publishSnapshots(generation("a"), { base });
-    publishSnapshots(generation("b"), { base });
+  it("replaces an existing generation whole", async () => {
+    await publishSnapshots(generation("a"), { base });
+    await publishSnapshots(generation("b"), { base });
 
     expect(current("headless.json")).toBe("headless.json:b\n");
     expect(current("sdk-closure.json")).toBe("sdk-closure.json:b\n");
     expect(existsSync(join(base, "snapshots.backup"))).toBe(false);
   });
 
-  it("refuses an incomplete staging and leaves the current generation untouched", () => {
-    publishSnapshots(generation("old"), { base });
+  it("refuses an incomplete staging and leaves the current generation untouched", async () => {
+    await publishSnapshots(generation("old"), { base });
     const io = {
       writeFile: (dir: string, name: string, content: string): void => {
         if (name !== "console.json") writeAtomic(dir, name, content);
       },
     };
 
-    expect(() => publishSnapshots(generation("new"), { base, io })).toThrow(/INCOMPLETE_GENERATION/);
+    await expect(publishSnapshots(generation("new"), { base, io })).rejects.toThrow(/INCOMPLETE_GENERATION/);
 
     expect(current("headless.json")).toBe("headless.json:old\n");
     expect(current("console.json")).toBe("console.json:old\n");
   });
 
-  it("keeps the new generation and reports a failed backup cleanup", () => {
-    publishSnapshots(generation("old"), { base });
+  it("keeps the new generation and reports a failed backup cleanup", async () => {
+    await publishSnapshots(generation("old"), { base });
 
-    const result = publishSnapshots(generation("new"), {
+    const result = await publishSnapshots(generation("new"), {
       base,
       io: {
         rm: (path: string): void => {
@@ -262,10 +258,10 @@ describe("publishSnapshots", () => {
 });
 
 describe("publishSnapshots rename repair", () => {
-  it("restores the old current when the second rename fails", () => {
-    publishSnapshots(generation("old"), { base });
+  it("restores the old current when the second rename fails", async () => {
+    await publishSnapshots(generation("old"), { base });
 
-    const result = publishSnapshots(generation("new"), {
+    const result = await publishSnapshots(generation("new"), {
       base,
       io: ioFailing((from, to) => from === "snapshots.staging" && to === "snapshots"),
     });
@@ -277,11 +273,11 @@ describe("publishSnapshots rename repair", () => {
     expect(existsSync(join(base, "snapshots.backup"))).toBe(false);
   });
 
-  it("promotes staging and succeeds with a warning when the restore also fails", () => {
-    publishSnapshots(generation("old"), { base });
+  it("promotes staging and succeeds with a warning when the restore also fails", async () => {
+    await publishSnapshots(generation("old"), { base });
     let stagingAttempts = 0;
 
-    const result = publishSnapshots(generation("new"), {
+    const result = await publishSnapshots(generation("new"), {
       base,
       io: ioFailing((from, to) => {
         if (from === "snapshots.backup" && to === "snapshots") return true;
@@ -298,10 +294,10 @@ describe("publishSnapshots rename repair", () => {
     expect(current("headless.json")).toBe("headless.json:new\n");
   });
 
-  it("reports CURRENT_ABSENT and lets recovery restore a complete generation", () => {
-    publishSnapshots(generation("old"), { base });
+  it("reports CURRENT_ABSENT and lets recovery restore a complete generation", async () => {
+    await publishSnapshots(generation("old"), { base });
 
-    const result = publishSnapshots(generation("new"), {
+    const result = await publishSnapshots(generation("new"), {
       base,
       io: ioFailing(
         (from, to) => (from === "snapshots.staging" && to === "snapshots") || (from === "snapshots.backup" && to === "snapshots"),
@@ -313,7 +309,7 @@ describe("publishSnapshots rename repair", () => {
     expect(existsSync(join(base, "snapshots.backup"))).toBe(true);
     expect(existsSync(join(base, "snapshots.staging"))).toBe(true);
 
-    recoverSnapshots({ base });
+    await recoverSnapshots({ base });
 
     expect(current("headless.json")).toBe("headless.json:old\n");
     expect(existsSync(join(base, "snapshots.backup"))).toBe(false);
@@ -322,11 +318,11 @@ describe("publishSnapshots rename repair", () => {
 });
 
 describe("publishSnapshots restore versus cleanup", () => {
-  it("reports RENAME_FAILED with the old current when only the staging cleanup fails", () => {
-    publishSnapshots(generation("old"), { base });
+  it("reports RENAME_FAILED with the old current when only the staging cleanup fails", async () => {
+    await publishSnapshots(generation("old"), { base });
     let stagingRemovals = 0;
 
-    const result = publishSnapshots(generation("new"), {
+    const result = await publishSnapshots(generation("new"), {
       base,
       io: {
         rename: (from: string, to: string): void => {
@@ -351,54 +347,54 @@ describe("publishSnapshots restore versus cleanup", () => {
 });
 
 describe("recoverSnapshots", () => {
-  it("removes staging and keeps the current generation", () => {
-    publishSnapshots(generation("old"), { base });
+  it("removes staging and keeps the current generation", async () => {
+    await publishSnapshots(generation("old"), { base });
     mkdirSync(join(base, "snapshots.staging"));
     writeFileSync(join(base, "snapshots.staging", "half.json"), "half\n");
 
-    recoverSnapshots({ base });
+    await recoverSnapshots({ base });
 
     expect(existsSync(join(base, "snapshots.staging"))).toBe(false);
     expect(current("headless.json")).toBe("headless.json:old\n");
   });
 
-  it("restores a backup when the publication stopped between its renames", () => {
-    publishSnapshots(generation("old"), { base });
+  it("restores a backup when the publication stopped between its renames", async () => {
+    await publishSnapshots(generation("old"), { base });
     renameSync(join(base, "snapshots"), join(base, "snapshots.backup"));
 
-    recoverSnapshots({ base });
+    await recoverSnapshots({ base });
 
     expect(current("headless.json")).toBe("headless.json:old\n");
     expect(existsSync(join(base, "snapshots.backup"))).toBe(false);
   });
 
-  it("keeps the current generation and drops a leftover backup", () => {
-    publishSnapshots(generation("new"), { base });
+  it("keeps the current generation and drops a leftover backup", async () => {
+    await publishSnapshots(generation("new"), { base });
     cpSync(join(base, "snapshots"), join(base, "snapshots.backup"), { recursive: true });
 
-    recoverSnapshots({ base });
+    await recoverSnapshots({ base });
 
     expect(current("headless.json")).toBe("headless.json:new\n");
     expect(existsSync(join(base, "snapshots.backup"))).toBe(false);
   });
 
-  it("promotes a verified staging left by an interrupted first publication", () => {
+  it("promotes a verified staging left by an interrupted first publication", async () => {
     mkdirSync(join(base, "snapshots.staging"));
     for (const name of GENERATION_FILES) writeFileSync(join(base, "snapshots.staging", name), pinned(name));
 
-    recoverSnapshots({ base });
+    await recoverSnapshots({ base });
 
     expect(readdirSync(join(base, "snapshots")).sort()).toEqual(fourNames);
     expect(existsSync(join(base, "snapshots.staging"))).toBe(false);
   });
 
-  it("discards an unverified staging and creates no current", () => {
+  it("discards an unverified staging and creates no current", async () => {
     mkdirSync(join(base, "snapshots.staging"));
     for (const name of ["headless.json", "sdk.json", "console.json"]) {
       writeFileSync(join(base, "snapshots.staging", name), pinned(name));
     }
 
-    recoverSnapshots({ base });
+    await recoverSnapshots({ base });
 
     expect(existsSync(join(base, "snapshots"))).toBe(false);
     expect(existsSync(join(base, "snapshots.staging"))).toBe(false);
@@ -406,11 +402,11 @@ describe("recoverSnapshots", () => {
 });
 
 describe("publishCandidate", () => {
-  it("refuses while .publish-block exists, even beside a go: true report", () => {
+  it("refuses while .publish-block exists, even beside a go: true report", async () => {
     const dir = evidence(validReport);
     writeFileSync(join(dir, ".publish-block"), "in progress\n");
 
-    const result = publishCandidate(dir, { base });
+    const result = await publishCandidate(dir, { base });
 
     expect(result.ok).toBe(false);
     expect(result.ok === false && result.reason).toBe("PUBLISH_REFUSED: VALIDATION_IN_PROGRESS");
@@ -418,7 +414,7 @@ describe("publishCandidate", () => {
     expect(readFileSync(join(dir, "phase0-report.json"), "utf8")).toContain('"go":true');
   });
 
-  it("refuses a missing, unparsable, non-go or incomplete-candidate evidence directory", () => {
+  it("refuses a missing, unparsable, non-go or incomplete-candidate evidence directory", async () => {
     const cases: readonly { report?: unknown; files?: readonly string[]; pin?: (name: string) => string; expected: RegExp }[] = [
       { report: undefined, expected: /^PUBLISH_REFUSED: REPORT_MISSING$/ },
       { report: { go: false, candidate: { complete: true } }, expected: /not go: true/ },
@@ -436,7 +432,7 @@ describe("publishCandidate", () => {
         dir = evidence(item.report, item.files ?? GENERATION_FILES, item.pin ?? pinned);
       }
 
-      const result = publishCandidate(dir, { base, validateCandidate: () => [] });
+      const result = await publishCandidate(dir, { base, validateCandidate: () => [] });
 
       expect(result.ok).toBe(false);
       expect(result.ok === false && result.reason).toMatch(item.expected);
@@ -444,22 +440,22 @@ describe("publishCandidate", () => {
     }
   });
 
-  it("refuses an unparsable report", () => {
+  it("refuses an unparsable report", async () => {
     const dir = join(base, "evidence");
     mkdirSync(dir);
     writeFileSync(join(dir, "phase0-report.json"), "{not json");
     mkdirSync(join(dir, "candidate"));
 
-    const result = publishCandidate(dir, { base });
+    const result = await publishCandidate(dir, { base });
 
     expect(result.ok).toBe(false);
     expect(result.ok === false && result.reason).toMatch(/PUBLISH_REFUSED: unreadable validation report/);
   });
 
-  it("publishes, consumes the pair, and refuses a replay", () => {
+  it("publishes, consumes the pair, and refuses a replay", async () => {
     const dir = evidence(validReport);
 
-    const first = publishCandidate(dir, { base, validateCandidate: () => [] });
+    const first = await publishCandidate(dir, { base, validateCandidate: () => [] });
 
     expect(first).toEqual({ ok: true });
     expect(readdirSync(join(base, "snapshots")).sort()).toEqual(fourNames);
@@ -468,7 +464,7 @@ describe("publishCandidate", () => {
     expect(existsSync(join(dir, "candidate"))).toBe(false);
     expect(existsSync(join(dir, "candidate.published"))).toBe(true);
 
-    const replay = publishCandidate(dir, { base, validateCandidate: () => [] });
+    const replay = await publishCandidate(dir, { base, validateCandidate: () => [] });
 
     expect(replay.ok).toBe(false);
     expect(replay.ok === false && replay.reason).toBe("PUBLISH_REFUSED: REPORT_CONSUMED");
@@ -477,7 +473,7 @@ describe("publishCandidate", () => {
 });
 
 describe("removeRoot", () => {
-  it("retries and reports the attempts that were needed", () => {
+  it("retries and reports the attempts that were needed", async () => {
     let attempts = 0;
     const result = removeRoot(base, {
       attempts: 3,
@@ -490,7 +486,7 @@ describe("removeRoot", () => {
     expect(result).toEqual({ ok: true, attempts: 3 });
   });
 
-  it("reports failure when every attempt fails", () => {
+  it("reports failure when every attempt fails", async () => {
     const result = removeRoot(base, {
       attempts: 3,
       rm: () => {
@@ -505,12 +501,12 @@ describe("removeRoot", () => {
 });
 
 describe("shared lock", () => {
-  it("refuses a missing or relative evidence directory", () => {
+  it("refuses a missing or relative evidence directory", async () => {
     expect(acquireLock(undefined, "validate")).toEqual({ ok: false, reason: "VALIDATION_REFUSED: INPUT_INVALID" });
     expect(acquireLock("relative/dir", "publish")).toEqual({ ok: false, reason: "VALIDATION_REFUSED: INPUT_INVALID" });
   });
 
-  it("allows exactly one holder per evidence directory, for both kinds", () => {
+  it("allows exactly one holder per evidence directory, for both kinds", async () => {
     const first = acquireLock(base, "validate");
     expect(first.ok).toBe(true);
 
@@ -524,7 +520,7 @@ describe("shared lock", () => {
     if (first.ok) expect(releaseLock(first.owner)).toEqual({ released: true });
   });
 
-  it("refuses an existing lock without inspecting or replacing it", () => {
+  it("refuses an existing lock without inspecting or replacing it", async () => {
     writeFileSync(lockPath(base), "stale content from another run");
 
     expect(acquireLock(base, "validate")).toEqual({ ok: false, reason: "VALIDATION_REFUSED: LOCK_HELD" });
@@ -532,7 +528,7 @@ describe("shared lock", () => {
     rmSync(lockPath(base), { force: true });
   });
 
-  it("refuses when the exclusive creation fails for another reason", () => {
+  it("refuses when the exclusive creation fails for another reason", async () => {
     const denied = () => {
       const error = new Error("EPERM");
       Object.assign(error, { code: "EPERM" });
@@ -545,7 +541,7 @@ describe("shared lock", () => {
     });
   });
 
-  it("keeps the created lock when its metadata write fails", () => {
+  it("keeps the created lock when its metadata write fails", async () => {
     const removed: string[] = [];
     const result = acquireLock(base, "validate", {
       write: () => {
@@ -563,7 +559,7 @@ describe("shared lock", () => {
     expect(acquireLock(base, "publish")).toEqual({ ok: false, reason: "PUBLISH_REFUSED: VALIDATION_LOCKED" });
   });
 
-  it("releases only for its owner", () => {
+  it("releases only for its owner", async () => {
     const lock = acquireLock(base, "validate");
     expect(lock.ok).toBe(true);
     if (!lock.ok) return;
@@ -574,7 +570,7 @@ describe("shared lock", () => {
     expect(existsSync(lockPath(base))).toBe(false);
   });
 
-  it("reports a failed removal instead of throwing", () => {
+  it("reports a failed removal instead of throwing", async () => {
     const lock = acquireLock(base, "validate");
     expect(lock.ok).toBe(true);
     if (!lock.ok) return;
@@ -590,7 +586,7 @@ describe("shared lock", () => {
     expect(existsSync(`${lockPath(base)}.releasing.${lock.owner}`)).toBe(true);
   });
 
-  it("reports an externally removed lock as already gone", () => {
+  it("reports an externally removed lock as already gone", async () => {
     const lock = acquireLock(base, "validate");
     expect(lock.ok).toBe(true);
     if (!lock.ok) return;
@@ -599,21 +595,21 @@ describe("shared lock", () => {
     expect(releaseLock(lock.owner)).toEqual({ released: true, alreadyGone: true });
   });
 
-  it("blocks publication while a validator holds the lock", () => {
+  it("blocks publication while a validator holds the lock", async () => {
     const dir = evidence(validReport);
     const lock = acquireLock(dir, "validate");
     expect(lock.ok).toBe(true);
 
-    expect(publishCandidate(dir, { base })).toEqual({ ok: false, reason: "PUBLISH_REFUSED: VALIDATION_LOCKED" });
+    expect(await publishCandidate(dir, { base })).toEqual({ ok: false, reason: "PUBLISH_REFUSED: VALIDATION_LOCKED" });
     expect(existsSync(join(base, "snapshots"))).toBe(false);
     if (lock.ok) releaseLock(lock.owner);
   });
 
-  it("holds the lock through consume and publication", () => {
+  it("holds the lock through consume and publication", async () => {
     const dir = evidence(validReport);
     let observed: string | undefined;
 
-    const result = publishCandidate(dir, {
+    const result = await publishCandidate(dir, {
       base,
       validateCandidate: () => [],
       io: {
@@ -632,10 +628,10 @@ describe("shared lock", () => {
     expect(existsSync(lockPath(dir))).toBe(false);
   });
 
-  it("keeps a successful publish result and appends a lock warning when release fails", () => {
+  it("keeps a successful publish result and appends a lock warning when release fails", async () => {
     const dir = evidence(validReport);
 
-    const result = publishCandidate(dir, {
+    const result = await publishCandidate(dir, {
       base,
       validateCandidate: () => [],
       lock: {
@@ -655,11 +651,11 @@ describe("shared lock", () => {
     expect(tombstones[0]).toMatch(/\.releasing\.[0-9a-f]{32}$/);
   });
 
-  it("keeps a refused publish reason and appends the lock warning last", () => {
+  it("keeps a refused publish reason and appends the lock warning last", async () => {
     const dir = join(base, "evidence");
     mkdirSync(dir, { recursive: true });
 
-    const result = publishCandidate(dir, {
+    const result = await publishCandidate(dir, {
       base,
       lock: {
         rm: () => {
@@ -676,11 +672,11 @@ describe("shared lock", () => {
     expect(formatPublishResult(result)).toEqual(["PUBLISH_REFUSED: REPORT_MISSING", "WARN: LOCK_RELEASE_FAILED: RELEASE_FAILED: EACCES"]);
   });
 
-  it("releases its lock after a refused publication", () => {
+  it("releases its lock after a refused publication", async () => {
     const dir = join(base, "evidence");
     mkdirSync(dir, { recursive: true });
 
-    expect(publishCandidate(dir, { base }).ok).toBe(false);
+    expect((await publishCandidate(dir, { base })).ok).toBe(false);
 
     const after = acquireLock(dir, "validate");
     expect(after.ok).toBe(true);
@@ -689,11 +685,11 @@ describe("shared lock", () => {
 });
 
 describe("publishCandidate consumption", () => {
-  it("publishes nothing when the consume move fails and leaves the pair canonical", () => {
+  it("publishes nothing when the consume move fails and leaves the pair canonical", async () => {
     const dir = evidence(validReport);
     const reportBefore = readFileSync(join(dir, "phase0-report.json"), "utf8");
 
-    const result = publishCandidate(dir, {
+    const result = await publishCandidate(dir, {
       base,
       validateCandidate: () => [],
       io: {
@@ -711,12 +707,12 @@ describe("publishCandidate consumption", () => {
     expect(existsSync(join(dir, "candidate"))).toBe(true);
   });
 
-  it("restores the canonical pair when publication fails after consumption", () => {
-    publishSnapshots(generation("old"), { base });
+  it("restores the canonical pair when publication fails after consumption", async () => {
+    await publishSnapshots(generation("old"), { base });
     const dir = evidence(validReport);
     const reportBefore = readFileSync(join(dir, "phase0-report.json"), "utf8");
 
-    const result = publishCandidate(dir, {
+    const result = await publishCandidate(dir, {
       base,
       validateCandidate: () => [],
       io: ioFailing((from, to) => from === "snapshots.staging" && to === "snapshots"),
@@ -729,10 +725,10 @@ describe("publishCandidate consumption", () => {
     expect(current("headless.json")).toBe("headless.json:old\n");
   });
 
-  it("reports a failed final rename as a warning and still refuses a replay", () => {
+  it("reports a failed final rename as a warning and still refuses a replay", async () => {
     const dir = evidence(validReport);
 
-    const result = publishCandidate(dir, {
+    const result = await publishCandidate(dir, {
       base,
       validateCandidate: () => [],
       io: {
@@ -748,12 +744,12 @@ describe("publishCandidate consumption", () => {
     expect(existsSync(join(dir, "phase0-report.json"))).toBe(false);
     expect(existsSync(join(dir, "phase0-report.json.publishing"))).toBe(true);
 
-    expect(publishCandidate(dir, { base, validateCandidate: () => [] })).toEqual({ ok: false, reason: "PUBLISH_REFUSED: REPORT_CONSUMED" });
+    expect(await publishCandidate(dir, { base, validateCandidate: () => [] })).toEqual({ ok: false, reason: "PUBLISH_REFUSED: REPORT_CONSUMED" });
   });
 });
 
 describe("formatPublishResult", () => {
-  it("prints both the reason and the warning of a failed publish", () => {
+  it("prints both the reason and the warning of a failed publish", async () => {
     expect(formatPublishResult({ ok: false, reason: "RENAME_FAILED: EIO", warning: "STAGING_CLEANUP_FAILED: EBUSY" })).toEqual([
       "RENAME_FAILED: EIO",
       "WARN: STAGING_CLEANUP_FAILED: EBUSY",
@@ -763,7 +759,7 @@ describe("formatPublishResult", () => {
     expect(formatPublishResult({ ok: true })).toEqual([]);
   });
 
-  it("prints the lock warning after the transaction diagnostics", () => {
+  it("prints the lock warning after the transaction diagnostics", async () => {
     expect(
       formatPublishResult({
         ok: false,
@@ -821,9 +817,9 @@ function loadable(options: LoadOptions = {}): string {
   return dir;
 }
 
-function loadFailure(): SnapshotGenerationError {
+async function loadFailure(): Promise<SnapshotGenerationError> {
   try {
-    loadGeneration({ base });
+    await loadGeneration({ base });
   } catch (error) {
     if (error instanceof SnapshotGenerationError) return error;
     throw error;
@@ -832,75 +828,75 @@ function loadFailure(): SnapshotGenerationError {
 }
 
 describe("loadGeneration", () => {
-  it("fails closed when a file is missing", () => {
+  it("fails closed when a file is missing", async () => {
     loadable();
     rmSync(join(base, "snapshots", "sdk.json"));
 
-    expect(loadFailure()).toMatchObject({ code: "SNAPSHOTS_INCOMPLETE", message: "SNAPSHOTS_INCOMPLETE: sdk.json" });
+    expect(await loadFailure()).toMatchObject({ code: "SNAPSHOTS_INCOMPLETE", message: "SNAPSHOTS_INCOMPLETE: sdk.json" });
   });
 
-  it("ignores the staging and backup scratch directories", () => {
+  it("ignores the staging and backup scratch directories", async () => {
     loadable();
     mkdirSync(join(base, "snapshots.staging"));
     mkdirSync(join(base, "snapshots.backup"));
     writeFileSync(join(base, "snapshots.staging", "headless.json"), JSON.stringify({ $snapshot: { pin: "9.9.9" }, config: [] }));
     writeFileSync(join(base, "snapshots.backup", "headless.json"), JSON.stringify({ $snapshot: { pin: "9.9.9" }, config: [] }));
 
-    expect(loadGeneration({ base }).snapshots.headless).toEqual(LOAD_HEADLESS.map((id) => ({ id })));
+    expect((await loadGeneration({ base })).snapshots.headless).toEqual(LOAD_HEADLESS.map((id) => ({ id })));
   });
 
-  it("reports a drifted snapshot pin instead of comparing", () => {
+  it("reports a drifted snapshot pin instead of comparing", async () => {
     loadable({ pin: "0.2.2-rc.5" });
 
-    expect(loadFailure()).toMatchObject({ code: "SNAPSHOT_PIN_MISMATCH", found: "0.2.2-rc.5" });
+    expect(await loadFailure()).toMatchObject({ code: "SNAPSHOT_PIN_MISMATCH", found: "0.2.2-rc.5" });
   });
 
-  it("rejects an empty profile array", () => {
+  it("rejects an empty profile array", async () => {
     loadable({ configs: { headless: [] } });
 
-    expect(loadFailure()).toMatchObject({ code: "SNAPSHOTS_INVALID", message: "SNAPSHOTS_INVALID: headless.json carries no rows" });
+    expect(await loadFailure()).toMatchObject({ code: "SNAPSHOTS_INVALID", message: "SNAPSHOTS_INVALID: headless.json carries no rows" });
   });
 
-  it("rejects a row without an id", () => {
+  it("rejects a row without an id", async () => {
     loadable({ configs: { headless: [...LOAD_HEADLESS.map((id) => ({ id })), {}] } });
 
-    expect(loadFailure()).toMatchObject({ code: "SNAPSHOTS_INVALID", message: "SNAPSHOTS_INVALID: headless.json carries a row without an id" });
+    expect(await loadFailure()).toMatchObject({ code: "SNAPSHOTS_INVALID", message: "SNAPSHOTS_INVALID: headless.json carries a row without an id" });
   });
 
-  it("rejects a duplicate row id", () => {
+  it("rejects a duplicate row id", async () => {
     loadable({ configs: { headless: [...LOAD_HEADLESS.map((id) => ({ id })), { id: "credentials" }] } });
 
-    expect(loadFailure()).toMatchObject({ code: "SNAPSHOTS_INVALID", message: "SNAPSHOTS_INVALID: headless.json repeats row credentials" });
+    expect(await loadFailure()).toMatchObject({ code: "SNAPSHOTS_INVALID", message: "SNAPSHOTS_INVALID: headless.json repeats row credentials" });
   });
 
-  it("rejects a profile missing a required row", () => {
+  it("rejects a profile missing a required row", async () => {
     loadable({ configs: { headless: LOAD_HEADLESS.filter((id) => id !== "tool-bash").map((id) => ({ id })) } });
 
-    expect(loadFailure()).toMatchObject({ code: "SNAPSHOTS_INVALID", message: "SNAPSHOTS_INVALID: headless.json does not carry tool-bash" });
+    expect(await loadFailure()).toMatchObject({ code: "SNAPSHOTS_INVALID", message: "SNAPSHOTS_INVALID: headless.json does not carry tool-bash" });
   });
 
-  it("rejects a console profile outside the five rows", () => {
+  it("rejects a console profile outside the five rows", async () => {
     loadable({ configs: { console: [...LOAD_CONSOLE.map((id) => ({ id })), { id: "timer" }] } });
 
-    expect(loadFailure()).toMatchObject({
+    expect(await loadFailure()).toMatchObject({
       code: "SNAPSHOTS_INVALID",
       message: "SNAPSHOTS_INVALID: console.json carries timer outside the console composition",
     });
   });
 
-  it("rejects a snapshot whose profile header names another profile", () => {
+  it("rejects a snapshot whose profile header names another profile", async () => {
     loadable({ profiles: { headless: "sdk" } });
 
-    expect(loadFailure()).toMatchObject({ code: "SNAPSHOTS_INVALID", message: "SNAPSHOTS_INVALID: headless.json carries profile sdk, expected headless" });
+    expect(await loadFailure()).toMatchObject({ code: "SNAPSHOTS_INVALID", message: "SNAPSHOTS_INVALID: headless.json carries profile sdk, expected headless" });
   });
 
-  it("rejects an empty closure table", () => {
+  it("rejects an empty closure table", async () => {
     loadable({ closure: { pin: DSH_PIN.version, rows: [] } });
 
-    expect(loadFailure()).toMatchObject({ code: "SNAPSHOTS_INVALID", message: "SNAPSHOTS_INVALID: sdk-closure.json carries no rows" });
+    expect(await loadFailure()).toMatchObject({ code: "SNAPSHOTS_INVALID", message: "SNAPSHOTS_INVALID: sdk-closure.json carries no rows" });
   });
 
-  it("rejects a duplicate closure id", () => {
+  it("rejects a duplicate closure id", async () => {
     loadable({
       closure: {
         pin: DSH_PIN.version,
@@ -911,18 +907,18 @@ describe("loadGeneration", () => {
       },
     });
 
-    expect(loadFailure()).toMatchObject({ code: "SNAPSHOTS_INVALID", message: "SNAPSHOTS_INVALID: sdk-closure.json classifies sdk-app-startup twice" });
+    expect(await loadFailure()).toMatchObject({ code: "SNAPSHOTS_INVALID", message: "SNAPSHOTS_INVALID: sdk-closure.json classifies sdk-app-startup twice" });
   });
 
-  it("rejects a closure table that is not exactly the sdk-only row set", () => {
+  it("rejects a closure table that is not exactly the sdk-only row set", async () => {
     loadable({ closure: { pin: DSH_PIN.version, rows: [{ id: "other", disposition: "closed", source: "A-11" }] } });
 
-    expect(loadFailure()).toMatchObject({ code: "SNAPSHOTS_INVALID", message: expect.stringContaining("missing: sdk-app-startup; extra: other") });
+    expect(await loadFailure()).toMatchObject({ code: "SNAPSHOTS_INVALID", message: expect.stringContaining("missing: sdk-app-startup; extra: other") });
   });
 });
 
 describe("snapshots lock", () => {
-  it("keys one lock per absolute lexical snapshots slot across absent, real and symlinked states", () => {
+  it("keys one lock per absolute lexical snapshots slot across absent, real and symlinked states", async () => {
     const root = lockDir();
     const dir = join(base, "snapshots");
 
@@ -940,7 +936,7 @@ describe("snapshots lock", () => {
     expect(snapshotsLockPath(join(base, "other", "snapshots"), root)).not.toBe(absent);
   });
 
-  it("shares one slot across parent-directory aliases", () => {
+  it("keys the slot by the host-supplied canonical spelling, not an alias", async () => {
     const root = lockDir();
     const real = join(base, "real");
     mkdirSync(real);
@@ -949,27 +945,24 @@ describe("snapshots lock", () => {
 
     const viaReal = snapshotsLockPath(join(real, "snapshots"), root);
     const viaAlias = snapshotsLockPath(join(alias, "snapshots"), root);
-    expect(viaAlias).toBe(viaReal);
-
-    const inner = withSnapshotsLock(
-      join(alias, "snapshots"),
-      "load",
-      () => withSnapshotsLock(join(real, "snapshots"), "publish", () => "won", { lockRoot: root }),
-      { lockRoot: root },
-    );
-    expect(inner).toMatchObject({ ok: true, value: { ok: false, reason: "SNAPSHOTS_LOCKED", path: viaReal } });
+    // The app-data resolver supplies one canonical path; two spellings are a host-boundary error
+    // rather than silently sharing one slot.
+    expect(viaAlias).not.toBe(viaReal);
+    expect(snapshotsLockPath(join(real, "snapshots", ""), root)).toBe(viaReal);
   });
 
-  it("fails closed when the snapshots parent cannot be resolved", () => {
+  it("derives a stable lock path for a not-yet-existing snapshots parent", async () => {
     const root = lockDir();
     const dir = join(base, "missing", "snapshots");
+    const path = snapshotsLockPath(dir, root);
 
-    expect(() => snapshotsLockPath(dir, root)).toThrow(/SNAPSHOTS_LOCK_PATH_UNRESOLVED/);
-    expect(() => withSnapshotsLock(dir, "load", () => "won", { lockRoot: root })).toThrow(/SNAPSHOTS_LOCK_PATH_UNRESOLVED/);
+    const outcome = await withSnapshotsLock(dir, "load", () => "won", { lockRoot: root });
+    expect(outcome).toMatchObject({ ok: true, value: "won" });
+    expect(existsSync(path)).toBe(false);
     expect(readdirSync(root)).toEqual([]);
   });
 
-  it("ignores TMPDIR when deriving the lock path", () => {
+  it("ignores TMPDIR when deriving the lock path", async () => {
     const root = lockDir();
     const dir = join(base, "snapshots");
     const previous = process.env["TMPDIR"];
@@ -989,129 +982,26 @@ describe("snapshots lock", () => {
     expect(first).toBe(second);
   });
 
-  it("derives the same default lock path in processes with different TMPDIR", () => {
+  it("binds the explicit lock root and refuses an unset or relative one", async () => {
     const dir = join(base, "snapshots");
-    const script = `import { snapshotsLockPath } from ${JSON.stringify(new URL("./snapshot.ts", import.meta.url).href)}; process.stdout.write(snapshotsLockPath(${JSON.stringify(dir)}));`;
-    const previous = process.env["MSTAR_LOCK_DIR"];
-    delete process.env["MSTAR_LOCK_DIR"];
-    let expected: string;
-    try {
-      expected = snapshotsLockPath(dir);
-    } finally {
-      if (previous !== undefined) process.env["MSTAR_LOCK_DIR"] = previous;
-    }
-    const childEnv = (tmp: string): NodeJS.ProcessEnv => {
-      const env: NodeJS.ProcessEnv = { ...process.env, TMPDIR: tmp };
-      delete env["MSTAR_LOCK_DIR"];
-      return env;
-    };
-
-    const first = execFileSync(process.execPath, ["--input-type=module", "-e", script], { env: childEnv(lockDir()), encoding: "utf8" });
-    const second = execFileSync(process.execPath, ["--input-type=module", "-e", script], { env: childEnv(lockDir()), encoding: "utf8" });
-
-    expect(first).toBe(expected);
-    expect(second).toBe(expected);
+    expect(dirname(snapshotsLockPath(dir))).toBe(lockRootDir);
+    configureLockRoot(join(base, "other-locks"));
+    expect(dirname(snapshotsLockPath(dir))).toBe(join(base, "other-locks"));
+    expect(() => configureLockRoot("relative/locks")).toThrow(/absolute/);
   });
 
-  it("derives the same default lock root in processes with different HOME", () => {
-    const dir = join(base, "snapshots");
-    const script = `import { lockRoot, snapshotsLockPath } from ${JSON.stringify(new URL("./snapshot.ts", import.meta.url).href)}; process.stdout.write(JSON.stringify({ root: lockRoot(), path: snapshotsLockPath(${JSON.stringify(dir)}) }));`;
-    const previous = process.env["MSTAR_LOCK_DIR"];
-    delete process.env["MSTAR_LOCK_DIR"];
-    let expected: { root: string; path: string };
-    try {
-      expected = { root: lockRoot(), path: snapshotsLockPath(dir) };
-    } finally {
-      if (previous !== undefined) process.env["MSTAR_LOCK_DIR"] = previous;
-    }
-    const childEnv = (home: string): NodeJS.ProcessEnv => {
-      const env: NodeJS.ProcessEnv = { ...process.env, HOME: home };
-      delete env["MSTAR_LOCK_DIR"];
-      return env;
-    };
-    const child = (home: string): { root: string; path: string } =>
-      JSON.parse(execFileSync(process.execPath, ["--input-type=module", "-e", script], { env: childEnv(home), encoding: "utf8" })) as {
-        root: string;
-        path: string;
-      };
-
-    expect(child(lockDir())).toEqual(expected);
-    expect(child(lockDir())).toEqual(expected);
-  });
-
-  it("fails closed when the user info cannot be resolved", async () => {
-    const previous = process.env["MSTAR_LOCK_DIR"];
-    delete process.env["MSTAR_LOCK_DIR"];
-    vi.resetModules();
-    vi.doMock("node:os", async (importOriginal) => ({
-      ...(await importOriginal<typeof os>()),
-      userInfo: () => {
-        throw new Error("no user");
-      },
-    }));
-    try {
-      const fresh = await import("./snapshot.ts");
-      expect(() => fresh.lockRoot()).toThrow(/SNAPSHOTS_LOCK_ROOT_UNRESOLVED/);
-      expect(() => fresh.snapshotsLockPath(join(base, "snapshots"))).toThrow(/SNAPSHOTS_LOCK_ROOT_UNRESOLVED/);
-    } finally {
-      vi.doUnmock("node:os");
-      vi.resetModules();
-      if (previous !== undefined) process.env["MSTAR_LOCK_DIR"] = previous;
-    }
-  });
-
-  it("fails closed when the user home is not absolute", async () => {
-    const previous = process.env["MSTAR_LOCK_DIR"];
-    delete process.env["MSTAR_LOCK_DIR"];
-    const relativeUserInfo = (() => ({ homedir: "relative/home" })) as unknown as typeof os.userInfo;
-    vi.resetModules();
-    vi.doMock("node:os", async (importOriginal) => ({
-      ...(await importOriginal<typeof os>()),
-      userInfo: relativeUserInfo,
-    }));
-    try {
-      const fresh = await import("./snapshot.ts");
-      const dir = join(base, "snapshots");
-
-      expect(() => fresh.lockRoot()).toThrow(/SNAPSHOTS_LOCK_ROOT_UNRESOLVED/);
-      expect(() => fresh.snapshotsLockPath(dir)).toThrow(/SNAPSHOTS_LOCK_ROOT_UNRESOLVED/);
-      expect(() => fresh.withSnapshotsLock(dir, "load", () => "won")).toThrow(/SNAPSHOTS_LOCK_ROOT_UNRESOLVED/);
-      expect(existsSync(resolve("relative"))).toBe(false);
-    } finally {
-      vi.doUnmock("node:os");
-      vi.resetModules();
-      if (previous !== undefined) process.env["MSTAR_LOCK_DIR"] = previous;
-    }
-  });
-
-  it("honors an absolute MSTAR_LOCK_DIR and refuses a relative one", () => {
-    const root = lockDir();
-    const dir = join(base, "snapshots");
-    const previous = process.env["MSTAR_LOCK_DIR"];
-    process.env["MSTAR_LOCK_DIR"] = root;
-    try {
-      expect(dirname(snapshotsLockPath(dir))).toBe(root);
-      process.env["MSTAR_LOCK_DIR"] = "relative/locks";
-      expect(() => snapshotsLockPath(dir)).toThrow(/absolute/);
-      expect(() => withSnapshotsLock(dir, "load", () => "won")).toThrow(/absolute/);
-    } finally {
-      if (previous === undefined) delete process.env["MSTAR_LOCK_DIR"];
-      else process.env["MSTAR_LOCK_DIR"] = previous;
-    }
-  });
-
-  it("holds the lock across the four reads and releases it after them", () => {
+  it("holds the lock across the four reads and releases it after them", async () => {
     const dir = loadable();
     const root = lockDir();
     const events: string[] = [];
 
-    const loaded = loadGeneration(
+    const loaded = await loadGeneration(
       { base },
       {
         lock: { lockRoot: root },
-        readFile: (path) => {
+        readFile: async (path) => {
           events.push(path.replace(/^.*\//, ""));
-          events.push(withSnapshotsLock(dir, "publish", () => "won", { lockRoot: root }).ok ? "second-acquired" : "second-refused");
+          events.push((await withSnapshotsLock(dir, "publish", () => "won", { lockRoot: root })).ok ? "second-acquired" : "second-refused");
           return readFileSync(path, "utf8");
         },
       },
@@ -1120,21 +1010,21 @@ describe("snapshots lock", () => {
     expect(events.filter((event) => event.endsWith(".json"))).toEqual([...GENERATION_FILES]);
     expect(events.filter((event) => event === "second-refused")).toHaveLength(GENERATION_FILES.length);
     expect(loaded.snapshots.headless).toHaveLength(LOAD_HEADLESS.length);
-    expect(withSnapshotsLock(dir, "publish", () => "won", { lockRoot: root })).toMatchObject({ ok: true });
+    expect(await withSnapshotsLock(dir, "publish", () => "won", { lockRoot: root })).toMatchObject({ ok: true });
   });
 
-  it("refuses publish, recover and load while the lock is held, touching nothing", () => {
+  it("refuses publish, recover and load while the lock is held, touching nothing", async () => {
     const dir = loadable();
     const root = lockDir();
     const path = snapshotsLockPath(dir, root);
 
-    const outcome = withSnapshotsLock(
+    const outcome = await withSnapshotsLock(
       dir,
       "load",
-      () => {
-        expect(publishSnapshots(generation("x"), { base, snapshotsLock: { lockRoot: root } })).toEqual({ ok: false, reason: `SNAPSHOTS_LOCKED: ${path}` });
-        expect(recoverSnapshots({ base }, { lockRoot: root })).toEqual({ ok: false, reason: `SNAPSHOTS_LOCKED: ${path}` });
-        expect(() => loadGeneration({ base }, { lock: { lockRoot: root } })).toThrow(`SNAPSHOTS_LOCKED: ${path}`);
+      async () => {
+        expect(await publishSnapshots(generation("x"), { base, snapshotsLock: { lockRoot: root } })).toEqual({ ok: false, reason: `SNAPSHOTS_LOCKED: ${path}` });
+        expect(await recoverSnapshots({ base }, { lockRoot: root })).toEqual({ ok: false, reason: `SNAPSHOTS_LOCKED: ${path}` });
+        await expect(loadGeneration({ base }, { lock: { lockRoot: root } })).rejects.toThrow(`SNAPSHOTS_LOCKED: ${path}`);
         return readdirSync(dir).sort();
       },
       { lockRoot: root },
@@ -1145,49 +1035,51 @@ describe("snapshots lock", () => {
     expect(existsSync(join(base, "snapshots.backup"))).toBe(false);
   });
 
-  it("acquires the snapshots lock exactly once when publish recovers first", () => {
+  it("acquires the snapshots lock exactly once when publish recovers first", async () => {
     const root = lockDir();
-    let opens = 0;
+    let acquires = 0;
 
-    const result = publishSnapshots(generation("a"), {
+    const result = await publishSnapshots(generation("a"), {
       base,
       snapshotsLock: {
         lockRoot: root,
-        open: (path) => {
-          opens++;
-          return openSync(path, "wx");
+        mkdir: (path, options) => {
+          if (path !== root) acquires++;
+          mkdirSync(path, options);
         },
       },
     });
 
     expect(result).toEqual({ ok: true });
-    expect(opens).toBe(1);
+    expect(acquires).toBe(1);
   });
 
-  it("never replaces or removes a lock whose recorded pid is dead", () => {
+  it("never replaces or removes a lock whose recorded pid is dead", async () => {
     const dir = join(base, "snapshots");
     const root = lockDir();
     const path = snapshotsLockPath(dir, root);
-    writeFileSync(path, `${JSON.stringify({ purpose: "publish", pid: 999_999, owner: "dead" })}\n`, { flag: "wx" });
-    const before = readFileSync(path, "utf8");
+    mkdirSync(path);
+    const ownerFile = join(path, "owner.json");
+    writeFileSync(ownerFile, `${JSON.stringify({ purpose: "publish", pid: 999_999, owner: "dead" })}\n`, { flag: "wx" });
+    const before = readFileSync(ownerFile, "utf8");
 
-    expect(publishSnapshots(generation("a"), { base, snapshotsLock: { lockRoot: root } })).toEqual({ ok: false, reason: `SNAPSHOTS_LOCKED: ${path}` });
-    expect(recoverSnapshots({ base }, { lockRoot: root })).toEqual({ ok: false, reason: `SNAPSHOTS_LOCKED: ${path}` });
-    expect(() => loadGeneration({ base }, { lock: { lockRoot: root } })).toThrow(`SNAPSHOTS_LOCKED: ${path}`);
-    expect(readFileSync(path, "utf8")).toBe(before);
+    expect(await publishSnapshots(generation("a"), { base, snapshotsLock: { lockRoot: root } })).toEqual({ ok: false, reason: `SNAPSHOTS_LOCKED: ${path}` });
+    expect(await recoverSnapshots({ base }, { lockRoot: root })).toEqual({ ok: false, reason: `SNAPSHOTS_LOCKED: ${path}` });
+    await expect(loadGeneration({ base }, { lock: { lockRoot: root } })).rejects.toThrow(`SNAPSHOTS_LOCKED: ${path}`);
+    expect(readFileSync(ownerFile, "utf8")).toBe(before);
     expect(existsSync(join(base, "snapshots"))).toBe(false);
   });
 
-  it("releases only its own lock", () => {
+  it("releases only its own lock", async () => {
     const dir = join(base, "snapshots");
     const root = lockDir();
     const path = snapshotsLockPath(dir, root);
 
-    const outcome = withSnapshotsLock(
+    const outcome = await withSnapshotsLock(
       dir,
       "load",
       () => {
-        writeFileSync(path, JSON.stringify({ purpose: "publish", pid: process.pid, owner: "someone-else" }));
+        writeFileSync(join(path, "owner.json"), JSON.stringify({ purpose: "publish", pid: process.pid, owner: "someone-else" }));
         return "value";
       },
       { lockRoot: root },
@@ -1199,57 +1091,32 @@ describe("snapshots lock", () => {
     expect(existsSync(path)).toBe(true);
   });
 
-  it("fails closed when the load lock cannot be released", () => {
+  it("leaves a foreign lock intact and removes only its own lock root", async () => {
+    const dir = join(base, "snapshots");
+    const root = lockDir();
+    const path = snapshotsLockPath(dir, root);
+    mkdirSync(path);
+    writeFileSync(join(path, "owner.json"), `${JSON.stringify({ purpose: "publish", pid: process.pid, owner: "foreign" })}\n`, { flag: "wx" });
+
+    expect(await publishSnapshots(generation("a"), { base, snapshotsLock: { lockRoot: root } })).toEqual({ ok: false, reason: `SNAPSHOTS_LOCKED: ${path}` });
+    expect(readFileSync(join(path, "owner.json"), "utf8")).toContain("foreign");
+
+    rmSync(root, { recursive: true, force: true });
+    expect(existsSync(path)).toBe(false);
+  });
+
+  it("fails closed when the load lock cannot be released", async () => {
     loadable();
     const root = lockDir();
 
-    expect(() =>
-      loadGeneration({ base }, { lock: { lockRoot: root, readLock: () => JSON.stringify({ purpose: "load", pid: process.pid, owner: "other" }) } }),
-    ).toThrow(/SNAPSHOTS_LOCK_RELEASE_FAILED/);
-  });
-
-  it("does not overwrite a snapshots lock acquired during release", () => {
-    const dir = join(base, "snapshots");
-    mkdirSync(dir);
-    const root = lockDir();
-    const path = snapshotsLockPath(dir, root);
-    const holder = JSON.stringify({ purpose: "publish", pid: process.pid, owner: "new-holder" });
-
-    const outcome = withSnapshotsLock(dir, "load", () => "value", {
-      lockRoot: root,
-      readLock: (file) => {
-        if (file.includes(".releasing.")) {
-          // The canonical path is free after the rename; a new holder acquires it before the restore.
-          writeFileSync(path, holder, { flag: "wx" });
-          return JSON.stringify({ purpose: "load", pid: process.pid, owner: "foreign" });
-        }
-        return readFileSync(file, "utf8");
-      },
-    });
-
-    expect(outcome.ok).toBe(true);
-    if (!outcome.ok) return;
-    expect(outcome.release).toMatchObject({ released: false, reason: expect.stringContaining("NOT_OWNER") });
-    expect(readFileSync(path, "utf8")).toBe(holder);
-  });
-
-  it("leaves a foreign lock intact and removes only its own lock root", () => {
-    const dir = join(base, "snapshots");
-    const root = lockDir();
-    const path = snapshotsLockPath(dir, root);
-    writeFileSync(path, `${JSON.stringify({ purpose: "publish", pid: process.pid, owner: "foreign" })}\n`, { flag: "wx" });
-
-    expect(publishSnapshots(generation("a"), { base, snapshotsLock: { lockRoot: root } })).toEqual({ ok: false, reason: `SNAPSHOTS_LOCKED: ${path}` });
-    expect(readFileSync(path, "utf8")).toContain("foreign");
-
-    // The isolated root is removed only after the foreign lock was asserted intact.
-    rmSync(root, { recursive: true, force: true });
-    expect(existsSync(path)).toBe(false);
+    await expect(
+      loadGeneration({ base }, { lock: { lockRoot: root, readFile: () => JSON.stringify({ purpose: "load", pid: process.pid, owner: "other" }) } }),
+    ).rejects.toThrow(/SNAPSHOTS_LOCK_RELEASE_FAILED/);
   });
 });
 
 describe("evidence lock identity", () => {
-  it("keys one slot across parent aliases, a trailing slash and before creation, and refuses a final symlink", () => {
+  it("keys one slot across parent aliases, a trailing slash and before creation, and refuses a final symlink", async () => {
     const root = lockDir();
     const dir = join(base, "evidence");
     const before = evidenceLockPath(dir, root);
@@ -1271,7 +1138,7 @@ describe("evidence lock identity", () => {
     expect(evidenceLockPath(join(base, "other"), root)).not.toBe(before);
   });
 
-  it("resolves through the nearest existing ancestor and keeps the key after creation", () => {
+  it("resolves through the nearest existing ancestor and keeps the key after creation", async () => {
     const root = lockDir();
     const deep = join(base, "a", "b", "c");
 
@@ -1281,53 +1148,22 @@ describe("evidence lock identity", () => {
     expect(evidenceLockPath(deep, root)).toBe(before);
   });
 
-  it("prints one path in processes with different TMPDIR and HOME", () => {
-    const dir = join(base, "evidence");
-    mkdirSync(dir);
-    const script = `import { evidenceLockPath } from ${JSON.stringify(new URL("./snapshot.ts", import.meta.url).href)}; process.stdout.write(evidenceLockPath(${JSON.stringify(dir)}));`;
-    const env = (tmp: string, home: string): NodeJS.ProcessEnv => ({
-      ...process.env,
-      MSTAR_LOCK_DIR: lockRootDir,
-      TMPDIR: tmp,
-      HOME: home,
-    });
-
-    const first = execFileSync(process.execPath, ["--input-type=module", "-e", script], { env: env(lockDir(), lockDir()), encoding: "utf8" });
-    const second = execFileSync(process.execPath, ["--input-type=module", "-e", script], { env: env(lockDir(), lockDir()), encoding: "utf8" });
-
-    expect(first).toBe(second);
-    expect(first.startsWith(lockRootDir)).toBe(true);
-  });
-
-  it("refuses an unresolvable lock root with no directory created", async () => {
-    const previous = process.env["MSTAR_LOCK_DIR"];
-    delete process.env["MSTAR_LOCK_DIR"];
+  it("refuses an unconfigured lock root with no directory created", async () => {
     vi.resetModules();
-    vi.doMock("node:os", async (importOriginal) => ({
-      ...(await importOriginal<typeof os>()),
-      userInfo: () => {
-        throw new Error("no user");
-      },
-    }));
-    try {
-      const fresh = await import("./snapshot.ts");
-      const dir = join(base, "evidence");
+    const fresh = await import("./snapshot.ts");
+    const dir = join(base, "evidence");
 
-      expect(fresh.acquireLock(dir, "validate")).toEqual({
-        ok: false,
-        reason: expect.stringMatching(/^VALIDATION_REFUSED: LOCK_ROOT_UNRESOLVED: /),
-      });
-      expect(existsSync(dir)).toBe(false);
-    } finally {
-      vi.doUnmock("node:os");
-      vi.resetModules();
-      if (previous !== undefined) process.env["MSTAR_LOCK_DIR"] = previous;
-    }
+    expect(fresh.acquireLock(dir, "validate")).toEqual({
+      ok: false,
+      reason: expect.stringMatching(/^VALIDATION_REFUSED: LOCK_ROOT_UNRESOLVED: /),
+    });
+    expect(existsSync(dir)).toBe(false);
+    vi.resetModules();
   });
 });
 
 describe("rename-to-releasing", () => {
-  it("leaves no .releasing file after a successful release", () => {
+  it("leaves no .releasing file after a successful release", async () => {
     const lock = acquireLock(base, "validate");
     expect(lock.ok).toBe(true);
     if (!lock.ok) return;
@@ -1337,7 +1173,7 @@ describe("rename-to-releasing", () => {
     expect(existsSync(`${lockPath(base)}.releasing`)).toBe(false);
   });
 
-  it("moves a foreign owner back to the lock path and reports NOT_OWNER", () => {
+  it("moves a foreign owner back to the lock path and reports NOT_OWNER", async () => {
     const lock = acquireLock(base, "validate");
     expect(lock.ok).toBe(true);
     if (!lock.ok) return;
@@ -1358,7 +1194,7 @@ describe("rename-to-releasing", () => {
     expect(existsSync(`${path}.releasing.${lock.owner}`)).toBe(false);
   });
 
-  it("does not overwrite a lock acquired during release", () => {
+  it("does not overwrite a lock acquired during release", async () => {
     const lock = acquireLock(base, "validate");
     expect(lock.ok).toBe(true);
     if (!lock.ok) return;
@@ -1385,7 +1221,7 @@ describe("rename-to-releasing", () => {
     expect(existsSync(`${path}.releasing.${lock.owner}`)).toBe(true);
   });
 
-  it("never lets a pre-existing foreign .releasing file block acquisition", () => {
+  it("never lets a pre-existing foreign .releasing file block acquisition", async () => {
     writeFileSync(`${lockPath(base)}.releasing.deadbeef`, "foreign");
 
     const lock = acquireLock(base, "validate");
@@ -1396,7 +1232,7 @@ describe("rename-to-releasing", () => {
 });
 
 describe("evidence root resolution", () => {
-  it("refuses a final symlink even with a trailing separator", () => {
+  it("refuses a final symlink even with a trailing separator", async () => {
     const target = join(base, "target");
     const link = join(base, "link");
     mkdirSync(target);
@@ -1407,7 +1243,7 @@ describe("evidence root resolution", () => {
     expect(checkEvidenceDir(`${link}/`)).toEqual(refusal);
   });
 
-  it("detects parent components with every platform separator", () => {
+  it("detects parent components with every platform separator", async () => {
     expect(hasParentSegment("C:/a/../b", "win32")).toBe(true);
     expect(hasParentSegment("C:\\a\\..\\b", "win32")).toBe(true);
     expect(hasParentSegment("/a/../b", "linux")).toBe(true);
@@ -1415,7 +1251,7 @@ describe("evidence root resolution", () => {
     expect(hasParentSegment("C:\\a\\b..c", "win32")).toBe(false);
   });
 
-  it("refuses an ambiguous parent spelling", () => {
+  it("refuses an ambiguous parent spelling", async () => {
     const dir = join(base, "evidence");
     mkdirSync(dir);
 
@@ -1425,7 +1261,7 @@ describe("evidence root resolution", () => {
     });
   });
 
-  it("refuses an existing dangling entry instead of treating it as absent", () => {
+  it("refuses an existing dangling entry instead of treating it as absent", async () => {
     const dangling = join(base, "dangling");
     symlinkSync(join(base, "missing-target"), dangling);
 
@@ -1433,13 +1269,13 @@ describe("evidence root resolution", () => {
     expect(checkEvidenceDir(dangling)).toEqual({ ok: false, cause: expect.stringContaining("symbolic link") });
   });
 
-  it("treats the filesystem root as an ancestor of every path beneath it", () => {
+  it("treats the filesystem root as an ancestor of every path beneath it", async () => {
     const root = parse(base).root;
 
     expect(containedDestinations(root, base, join(base, "home", "profiles"))).toEqual({ ok: true });
   });
 
-  it("refuses a console destination that exists but cannot resolve", () => {
+  it("refuses a console destination that exists but cannot resolve", async () => {
     const home = join(base, "home");
     const profiles = join(home, "profiles");
     mkdirSync(home);
@@ -1451,7 +1287,7 @@ describe("evidence root resolution", () => {
     expect(check.ok === false && check.canonical).toContain("UNRESOLVED");
   });
 
-  it("resolves a parent alias to one canonical evidence path", () => {
+  it("resolves a parent alias to one canonical evidence path", async () => {
     const real = join(base, "real");
     const alias = join(base, "alias");
     mkdirSync(real);
@@ -1465,7 +1301,7 @@ describe("evidence root resolution", () => {
 });
 
 describe("evidence ownership", () => {
-  it("removes exactly the owned names and preserves unrelated entries", () => {
+  it("removes exactly the owned names and preserves unrelated entries", async () => {
     const dir = join(base, "evidence");
     mkdirSync(dir);
     writeFileSync(join(dir, "operator-notes.txt"), "notes");
@@ -1485,7 +1321,7 @@ describe("evidence ownership", () => {
     }
   });
 
-  it("refuses an owned name of the wrong type without touching a byte", () => {
+  it("refuses an owned name of the wrong type without touching a byte", async () => {
     const dir = join(base, "evidence");
     mkdirSync(dir);
     writeFileSync(join(dir, "phase0-report.json"), '{"go":true}');
@@ -1496,7 +1332,7 @@ describe("evidence ownership", () => {
     expect(readdirSync(dir).sort()).toEqual(["candidate", "phase0-report.json"]);
   });
 
-  it("refuses a regular file at the evidence path", () => {
+  it("refuses a regular file at the evidence path", async () => {
     const file = join(base, "evidence-file");
     writeFileSync(file, "keep");
 
@@ -1504,7 +1340,7 @@ describe("evidence ownership", () => {
     expect(readFileSync(file, "utf8")).toBe("keep");
   });
 
-  it("accepts an absent path and a compatible directory", () => {
+  it("accepts an absent path and a compatible directory", async () => {
     expect(checkEvidenceDir(join(base, "absent"))).toEqual({ ok: true });
     const dir = join(base, "evidence");
     mkdirSync(dir);
@@ -1516,22 +1352,22 @@ describe("evidence ownership", () => {
 });
 
 describe("publishCandidate candidate validation", () => {
-  it("refuses a symlinked evidence root", () => {
+  it("refuses a symlinked evidence root", async () => {
     const target = join(base, "target");
     const link = join(base, "link");
     mkdirSync(target);
     symlinkSync(target, link);
 
-    expect(publishCandidate(link, { base, validateCandidate: () => [] })).toEqual({
+    expect(await publishCandidate(link, { base, validateCandidate: () => [] })).toEqual({
       ok: false,
       reason: expect.stringMatching(/^PUBLISH_REFUSED: EVIDENCE_DIR_INCOMPATIBLE: /),
     });
   });
 
-  it("refuses without a validator and touches nothing", () => {
+  it("refuses without a validator and touches nothing", async () => {
     const dir = evidence(validReport);
 
-    const result = publishCandidate(dir, { base });
+    const result = await publishCandidate(dir, { base });
 
     expect(result).toEqual({ ok: false, reason: "PUBLISH_REFUSED: CANDIDATE_VALIDATOR_MISSING" });
     expect(existsSync(join(base, "snapshots"))).toBe(false);
@@ -1539,7 +1375,7 @@ describe("publishCandidate candidate validation", () => {
     expect(existsSync(join(dir, "phase0-report.json"))).toBe(true);
   });
 
-  it("refuses a baseline the guard would reject and leaves the pair intact", () => {
+  it("refuses a baseline the guard would reject and leaves the pair intact", async () => {
     const consoleWithPort = `${JSON.stringify(
       {
         $snapshot: { pin: DSH_PIN.version, profile: "console" },
@@ -1550,7 +1386,7 @@ describe("publishCandidate candidate validation", () => {
     )}\n`;
     const dir = evidence(validReport, GENERATION_FILES, (name) => (name === "console.json" ? consoleWithPort : pinned(name)));
 
-    const result = publishCandidate(dir, {
+    const result = await publishCandidate(dir, {
       base,
       validateCandidate: (generation) =>
         baselineViolations(generation, ["console"]).map((violation) =>
@@ -1566,20 +1402,20 @@ describe("publishCandidate candidate validation", () => {
     expect(existsSync(join(base, "snapshots"))).toBe(false);
   });
 
-  it("refuses a malformed candidate as CANDIDATE_INVALID", () => {
+  it("refuses a malformed candidate as CANDIDATE_INVALID", async () => {
     const dir = evidence(validReport, GENERATION_FILES, (name) => (name === "sdk-closure.json" ? "{not json" : pinned(name)));
 
-    const result = publishCandidate(dir, { base, validateCandidate: () => [] });
+    const result = await publishCandidate(dir, { base, validateCandidate: () => [] });
 
     expect(result.ok).toBe(false);
     expect(result.ok === false && result.reason).toMatch(/^PUBLISH_REFUSED: CANDIDATE_INVALID: SNAPSHOTS_INVALID: /);
   });
 
-  it("reads each candidate name exactly once", () => {
+  it("reads each candidate name exactly once", async () => {
     const dir = evidence(validReport);
     const reads: string[] = [];
 
-    const result = publishCandidate(dir, {
+    const result = await publishCandidate(dir, {
       base,
       validateCandidate: () => [],
       io: {
@@ -1618,7 +1454,7 @@ describe("openHome", () => {
     }
   });
 
-  it("keeps the cause when the approved binding is unchanged", () => {
+  it("keeps the cause when the approved binding is unchanged", async () => {
     const dir = mkdtempSync(join(os.tmpdir(), "dsh-open-"));
     try {
       const approved = homeIdentity(dir);
@@ -1639,7 +1475,7 @@ describe("openHome", () => {
     }
   });
 
-  it("reports a binding that disappears during acquisition as changed", () => {
+  it("reports a binding that disappears during acquisition as changed", async () => {
     const dir = mkdtempSync(join(os.tmpdir(), "dsh-open-"));
     const moved = join(dirname(dir), `${basename(dir)}-moved`);
     try {
@@ -1663,7 +1499,7 @@ describe("openHome", () => {
       rmSync(moved, { recursive: true, force: true });
     }
   });
-  it("keeps an I/O close failure retryable", () => {
+  it("keeps an I/O close failure retryable", async () => {
     const dir = mkdtempSync(join(os.tmpdir(), "dsh-open-"));
     try {
       let attempts = 0;
@@ -1684,7 +1520,7 @@ describe("openHome", () => {
     }
   });
 
-  it("treats a descriptor the OS already closed as closed", () => {
+  it("treats a descriptor the OS already closed as closed", async () => {
     const dir = mkdtempSync(join(os.tmpdir(), "dsh-open-"));
     try {
       const handle = openHome(homeIdentity(dir));
@@ -1794,7 +1630,7 @@ describe("materializeConsoleProfile", () => {
     expect(existsSync(join(moved, "profiles"))).toBe(false);
   });
 
-  it("refuses to pin a home whose approved path no longer names it", () => {
+  it("refuses to pin a home whose approved path no longer names it", async () => {
     const home = join(base, "home");
     const moved = join(base, "moved-home");
     mkdirSync(home);
@@ -2054,7 +1890,7 @@ describe("materializeConsoleProfile", () => {
     expect(readFileSync(unrelated, "utf8")).toBe("keep\n");
   });
 
-  it("upgrades a home pinned by an earlier release without re-rendering it with today's pin", () => {
+  it("upgrades a home pinned by an earlier release without re-rendering it with today's pin", async () => {
     const home = join(base, "home");
     const signin = join(home, "profiles", "factory-console", "signin");
     mkdirSync(signin, { recursive: true });
@@ -2071,7 +1907,7 @@ describe("materializeConsoleProfile", () => {
     );
   });
 
-  it("upgrades a home from this release after a re-pin", () => {
+  it("upgrades a home from this release after a re-pin", async () => {
     const home = join(base, "home");
     const signin = join(home, "profiles", "factory-console", "signin");
     mkdirSync(signin, { recursive: true });
@@ -2263,7 +2099,7 @@ describe("materializeConsoleProfile", () => {
     }
   }, 30_000);
 
-  it("leaves a foreign staging entry untouched when its exclusive create is refused", () => {
+  it("leaves a foreign staging entry untouched when its exclusive create is refused", async () => {
     const home = join(base, "home");
     mkdirSync(home);
     const owner = "collision-staged-run";
@@ -2280,7 +2116,7 @@ describe("materializeConsoleProfile", () => {
     expect(existsSync(join(home, ".guard-materialize.lock"))).toBe(false);
   });
 
-  it("leaves a foreign temp directory untouched when its create is refused", () => {
+  it("leaves a foreign temp directory untouched when its create is refused", async () => {
     const home = join(base, "home");
     mkdirSync(home);
     const owner = "collision-temp-run";

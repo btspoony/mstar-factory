@@ -75,7 +75,7 @@ async function newRepo(options: { ignore?: string; files?: Record<string, string
 async function newDb(): Promise<LeaseDb> {
   const dir = await mkdtemp(join(tmpdir(), "mstar-land-state-"));
   stateDirs.push(dir);
-  const db = openLeaseDb(dir);
+  const db = await openLeaseDb(dir);
   dbs.push(db);
   return db;
 }
@@ -868,8 +868,8 @@ describe("mount registry", () => {
     const repo = await newRepo();
     const stateDir = await mkdtemp(join(tmpdir(), "mstar-land-state-"));
     stateDirs.push(stateDir);
-    const first = openLeaseDb(stateDir);
-    const second = openLeaseDb(stateDir);
+    const first = await openLeaseDb(stateDir);
+    const second = await openLeaseDb(stateDir);
     dbs.push(first, second);
     const cell = { factoryId: factoryId("factory-1"), repoPath: repo, cellId: cellId("cell-1") };
 
@@ -997,8 +997,8 @@ describe("mount registry", () => {
     const repo = await newRepo();
     const stateDir = await mkdtemp(join(tmpdir(), "mstar-land-state-"));
     stateDirs.push(stateDir);
-    const first = openLeaseDb(stateDir);
-    const second = openLeaseDb(stateDir);
+    const first = await openLeaseDb(stateDir);
+    const second = await openLeaseDb(stateDir);
     dbs.push(first, second);
     const factory = factoryId("factory-1");
 
@@ -1308,7 +1308,7 @@ describe("QC fix round", () => {
     const repo = await newRepo();
     const stateDir = await mkdtemp(join(tmpdir(), "mstar-race-"));
     stateDirs.push(stateDir);
-    const db = openLeaseDb(stateDir);
+    const db = await openLeaseDb(stateDir);
     const rival = new DatabaseSync(db.path);
     dbs.push(db);
     dbs.push({ path: db.path, close: () => rival.close(), connection: rival as never });

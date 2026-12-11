@@ -60,7 +60,7 @@ describe("hub state directory creation", () => {
   it("creates a missing directory 0700", async () => {
     const dir = join(await tempDir(), "state");
 
-    ensureStateDir(dir);
+    await ensureStateDir(dir);
 
     expect(await modeOf(dir)).toBe(0o700);
   });
@@ -69,7 +69,7 @@ describe("hub state directory creation", () => {
     const dir = await tempDir();
     await chmod(dir, 0o777);
 
-    ensureStateDir(dir);
+    await ensureStateDir(dir);
 
     expect(await modeOf(dir)).toBe(0o700);
   });
@@ -79,7 +79,7 @@ describe("hub state directory creation", () => {
     const file = join(dir, "state");
     await writeFile(file, "");
 
-    expect(() => ensureStateDir(file)).toThrow();
+    await expect(ensureStateDir(file)).rejects.toThrow();
   });
 
   it("refuses a linked directory before creating or tightening its target", async () => {
@@ -91,7 +91,7 @@ describe("hub state directory creation", () => {
     const link = join(parent, "state");
     await symlink(target, link);
 
-    expect(() => ensureStateDir(link)).toThrow("HUB_STATE_DIR_UNSAFE");
+    await expect(ensureStateDir(link)).rejects.toThrow("HUB_STATE_DIR_UNSAFE");
 
     expect(await modeOf(target)).toBe(0o755);
     expect(await readFile(join(target, "keep.txt"), "utf8")).toBe("keep\n");

@@ -39,9 +39,8 @@ impl Updater {
     /// What the Hub this machine runs is doing: `{ status, reachable, port, pid, activeCells,
     /// pendingLandings, code, reason }`. Active work is why an update defers; a Hub that cannot be
     /// proven gone refuses with `HUB_CONTROL_UNVERIFIED` instead of being treated as absent, and a
-    /// Hub state directory this process cannot inspect — the managed default included — refuses
-    /// `HUB_STATE_UNVERIFIED`. A relative or empty `MSTAR_HUB_STATE_DIR` refuses
-    /// `HUB_STATE_DIR_INVALID`.
+    /// Hub state directory this process cannot inspect refuses `HUB_STATE_UNVERIFIED`. The state
+    /// directory is always `<data dir>/hub-state`; no environment variable selects another one.
     pub async fn hub_status() -> String {
         off_locator(|locator| coordinator::hub_status(&locator, &Limits::default())).await
     }

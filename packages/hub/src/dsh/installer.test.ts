@@ -48,13 +48,13 @@ function identityOf(path: string): { readonly dev: number; readonly ino: number;
   return { dev: stats.dev, ino: stats.ino, mode: stats.mode };
 }
 
-beforeEach(() => {
+beforeEach(async () => {
   base = mkdtempSync(join(os.tmpdir(), "dsh-installer-"));
   const stateDir = join(base, "state");
   mkdirSync(stateDir);
   const resolved = resolveManagedHome(join(base, "home"), stateDir);
   if (!resolved.ok) throw new Error(resolved.message);
-  home = openManagedHome(resolved);
+  home = await openManagedHome(resolved);
 });
 
 afterEach(() => {

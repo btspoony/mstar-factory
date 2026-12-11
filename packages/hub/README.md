@@ -37,7 +37,7 @@ command.
   exclusively with the serving pid and a random owner token (`0600`). A second live Hub refuses with
   `HUB_METADATA_BUSY`; a lock whose pid is gone is reclaimed only while the opened inode still
   matches, so a replacement is never deleted. After the listener binds and the token is published,
-  the Hub writes `hub.pid` and `hub.port` under `MSTAR_HUB_STATE_DIR` (staged and renamed, mode
+  the Hub writes `hub.pid` and `hub.port` under the host-supplied state directory (staged and renamed, mode
   `0600`, the port first, so a reader sees the previous file or the new one and a pid never names a
   Hub whose port is unreadable). A failed publication stops the start (`HUB_METADATA_UNWRITABLE`)
   instead of serving unannounced. `stop()` removes both files only while they still name this server,
@@ -71,6 +71,20 @@ hub serve                       # install/verify, then run the full startup
 - Every command except `--help` needs an absolute `MSTAR_HUB_STATE_DIR` before anything else: it
   names both the owned runtime (`<state>/runtime`) and the Hub's own state. There is no default and
   no cwd-relative guess.
+- `serveMain` reads no directory from the environment. The standalone `hub serve` boundary resolves
+  `MSTAR_HUB_STATE_DIR`, `MSTAR_DSH_HOME` and `MSTAR_LOCK_DIR` once and passes explicit
+  `stateDir`, `dshHome` and `lockDir` values; a production start requires all three. A host such as
+  the desktop app passes the subpaths of the NSH app-data resolver instead (`hub-state/`,
+  `runtime/dsh/`, `locks/`). The shared lock root is bound explicitly before the first snapshot
+  lock; there is no `~/.cache/mstar` or account-home fallback.
+- The managed dsh home is prepared by the owned-Node boundary
+  (`src/runtime/managed-home-node.ts`): the descriptor-bound ownership proof runs in a child of this
+  process and the caller receives JSON facts (`path`, `dev`, `ino`, `ownership`, `cleanup`). The
+  caller never re-opens the descriptor; `ManagedHome.verify()` re-checks the canonical path, and the
+  dsh supervisor that launches the child owns the home for the session.
+- The snapshot generation lock is a directory (`dsh-snapshots-<key>.lock.d`) created with `mkdir`
+  and carrying an `owner.json`; release reads the owner record and removes the directory. It needs no
+  descriptor and never inspects, deletes or replaces a lock it does not own.
 - The launcher reads the same committed release manifest as the TypeScript installer,
   `src/node-runtime-release.txt` (one `version` line, one `<target> <sha256>` archive line and one
   `<target>.node <sha256>` interpreter line per target), so the launcher and `NODE_RUNTIME_PIN`

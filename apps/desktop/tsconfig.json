@@ -4,6 +4,8 @@
     "App.tsx",
     "App.test.tsx",
     "App.lifecycle.test.ts",
+    "src/app-data.ts",
+    "src/app-data.test.ts",
     "src/login.ts",
     "src/login.test.ts",
     "src/readiness.ts",

@@ -41,9 +41,6 @@ const KILL: &str = "/bin/kill";
 const PS: &str = "/bin/ps";
 const SH: &str = "/bin/sh";
 
-/// The Hub's own state-directory input: the absolute path the Hub, the CLI and this app share.
-const HUB_STATE_ENV: &str = "MSTAR_HUB_STATE_DIR";
-
 /// The rights and bounds of one attempt. Production uses [`Limits::default`]; the tests shorten
 /// the waits and turn the relaunch off.
 #[derive(Debug, Clone)]
@@ -81,11 +78,6 @@ impl Default for Limits {
 pub(crate) struct Locator {
     pub support: PathBuf,
     pub hub_state: PathBuf,
-    /// Whether `hub_state` came from the operator's `MSTAR_HUB_STATE_DIR` rather than this app's
-    /// managed default. Both paths are inspected before missing control files may mean "no Hub": a
-    /// missing directory is `HUB_STATE_UNVERIFIED`, never a no-Hub case. The flag only selects the
-    /// diagnostic name.
-    pub hub_state_configured: bool,
     pub app: PathBuf,
 }
 
@@ -103,11 +95,8 @@ impl Locator {
                     "this build runs outside an installed app bundle",
                 )
             })?;
-        let (hub_state, hub_state_configured) =
-            hub_state_dir(&support, std::env::var(HUB_STATE_ENV).ok())?;
         Ok(Self {
-            hub_state,
-            hub_state_configured,
+            hub_state: support.join("hub-state"),
             support,
             app,
         })
@@ -210,35 +199,11 @@ pub(crate) fn release_lock() -> Result<Value, Refusal> {
 
 // --- The Hub ------------------------------------------------------------------------
 
-/// The Hub's state directory: the absolute `MSTAR_HUB_STATE_DIR` the Hub itself was started with
-/// when this process has one, otherwise the managed `<data dir>/hub-state` beside this app's
-/// state. An empty or relative value is a named refusal, never a silent fallback: the Hub refuses
-/// the same values, so guessing would point the updater at a directory nothing writes. Only an
-/// unset variable selects the managed default.
-fn hub_state_dir(support: &Path, configured: Option<String>) -> Result<(PathBuf, bool), Refusal> {
-    let Some(value) = configured else {
-        return Ok((support.join("hub-state"), false));
-    };
-    let path = PathBuf::from(value.trim());
-    if value.trim().is_empty() || !path.is_absolute() || path.parent().is_none() {
-        return Err(Refusal::new(
-            "HUB_STATE_DIR_INVALID",
-            format!("MSTAR_HUB_STATE_DIR must be an absolute directory path, got {value:?}"),
-        ));
-    }
-    Ok((path, true))
-}
-
-/// The selected Hub state directory must exist and be a readable directory before its missing
-/// control files may mean "no Hub": an association this app cannot inspect — the managed default
-/// before the Hub has ever run there, or an operator path that is gone — is unverified, never a
-/// dead Hub, so nothing is installed over it.
-fn verify_hub_state_dir(dir: &Path, configured: bool) -> Result<(), Refusal> {
-    let name = if configured {
-        "MSTAR_HUB_STATE_DIR"
-    } else {
-        "the managed Hub state directory"
-    };
+/// The managed Hub state directory must exist and be a readable directory before its missing
+/// control files may mean "no Hub": an association this app cannot inspect — before the Hub has
+/// ever run there — is unverified, never a dead Hub, so nothing is installed over it.
+fn verify_hub_state_dir(dir: &Path) -> Result<(), Refusal> {
+    let name = "the managed Hub state directory";
     let unverified = |reason: String| Refusal::new("HUB_STATE_UNVERIFIED", reason);
     let entry = match fs::metadata(dir) {
         Ok(entry) => entry,
@@ -298,7 +263,7 @@ fn probe_hub(locator: &Locator, limits: &Limits) -> Result<Hub, Refusal> {
         // Missing control files only mean "no Hub" when the selected state directory itself is
         // present and readable: an absent association is unverified, whichever path it is, so no
         // update is prepared over a Hub this app cannot locate.
-        verify_hub_state_dir(&locator.hub_state, locator.hub_state_configured)?;
+        verify_hub_state_dir(&locator.hub_state)?;
         return Ok(Hub::default());
     }
     if let Some(port) = port {

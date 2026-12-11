@@ -6,7 +6,6 @@ import {
   createFactory,
   err,
   factoryId,
-  landCell,
   listArchiveEntries,
   ok,
   type AlarmPage,
@@ -16,12 +15,10 @@ import {
   type DomainErrorCode,
   type Factory,
   type FactoryId,
-  type FailedLanding,
-  type LandInput,
-  type LandResult,
   type LeaseDb,
   type Result,
 } from "@mstar-factory/node";
+import type { FailedLanding, LandInput, LandResult } from "@mstar-factory/node/src/workspace/land.ts";
 import { handleAlarmRoute } from "./alarms-routes.ts";
 import { authorize } from "./auth.ts";
 import type { Bus } from "./bus.ts";
@@ -348,6 +345,9 @@ function toLanding(result: LandResult): Landing {
  * rollback — is the cell's answer: another slice would strand the first one's reservations.
  */
 async function landOnFreeSlice(input: LandInput, pool: HubDeps["portPool"]): Promise<Landing> {
+  // The landing code owns user-repository work: it leaves the startup graph and loads only when a
+  // landing request arrives, until P44 removes this gateway route.
+  const { landCell } = await import("@mstar-factory/node/src/workspace/land.ts");
   if (input.basePort !== undefined || pool === undefined) return toLanding(await landCell(input));
   for (let start = pool.base; start + pool.sliceSize - 1 <= MAX_PORT; start += pool.sliceSize) {
     const landed = toLanding(await landCell({ ...input, basePort: start, portCount: pool.sliceSize }));

@@ -62,6 +62,7 @@ import {
   openHome,
   parseGenerationFiles,
   PROFILE_PATCHES,
+  configureLockRoot,
   publishCandidate,
   releaseLock,
   resolveEvidenceDir,
@@ -289,7 +290,7 @@ if (process.argv.includes("--publish")) {
     console.error("PUBLISH_REFUSED: INPUT_INVALID");
     process.exit(1);
   }
-  const result = publishCandidate(rawOutDir, { validateCandidate: candidateBaseline });
+  const result = await publishCandidate(rawOutDir, { validateCandidate: candidateBaseline });
   if (!result.ok) {
     for (const line of formatPublishResult(result)) console.error(line);
     process.exit(1);
@@ -318,6 +319,10 @@ if (!resolvedOutDir.ok) {
   process.exit(1);
 }
 const outDir = resolvedOutDir.path;
+
+// This procedure's own boundary: its shared lock root is explicit, and an unset value is a refusal.
+const lockOverride = process.env["MSTAR_LOCK_DIR"];
+if (lockOverride !== undefined && lockOverride !== "") configureLockRoot(lockOverride);
 
 // The external lock is the first operation that can contend: no other validation may race this evidence.
 const lock = acquireLock(outDir, "validate");

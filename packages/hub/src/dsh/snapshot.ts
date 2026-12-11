@@ -17,6 +17,7 @@ import {
   statSync,
   writeFileSync,
 } from "node:fs";
+import { lstat as lstatAsync, mkdir as mkdirAsync, readFile as readFileAsync, rmdir as rmdirAsync, unlink as unlinkAsync, writeFile as writeFileAsync } from "node:fs/promises";
 import { userInfo } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -640,20 +641,19 @@ export class SnapshotGenerationError extends Error {
 
 /** The read and lock seams a concurrency regression replaces; production reads `snapshots/` directly. */
 export interface GenerationIo {
-  readonly readFile: (path: string) => string;
+  readonly readFile: (path: string) => string | Promise<string>;
   readonly lock?: SnapshotsLockSeams;
 }
 
 export interface SnapshotsLockSeams {
   readonly lockRoot?: string;
-  /** Exclusive creation; must throw `EEXIST` when the lock already exists. */
-  readonly open?: (path: string) => number;
-  readonly writeLock?: (fd: number, text: string) => void;
-  readonly close?: (fd: number) => void;
-  readonly readLock?: (path: string) => string;
-  readonly rm?: (path: string) => void;
-  readonly rename?: (from: string, to: string) => void;
-  readonly link?: (from: string, to: string) => void;
+  /** Creates the lock root or the lock directory; `EEXIST` is the held-lock signal. */
+  readonly mkdir?: (path: string, options?: { recursive?: boolean; mode?: number }) => Promise<void> | void;
+  readonly writeFile?: (path: string, text: string, options?: { mode?: number; flag?: string }) => Promise<void> | void;
+  readonly readFile?: (path: string) => Promise<string> | string;
+  readonly unlink?: (path: string) => Promise<void> | void;
+  readonly rmdir?: (path: string) => Promise<void> | void;
+  readonly lstat?: (path: string) => Promise<unknown> | unknown;
 }
 
 export type SnapshotsLockPurpose = "load" | "publish" | "recover";
@@ -664,120 +664,110 @@ export type SnapshotsLockOutcome<T> =
   | { readonly ok: true; readonly value: T; readonly release: SnapshotsLockRelease }
   | { readonly ok: false; readonly reason: "SNAPSHOTS_LOCKED"; readonly path: string };
 
-/**
- * The shared lock root: an absolute `MSTAR_LOCK_DIR`, else the passwd home's cache directory.
- * `os.userInfo()` reads the user database, not the process-local `HOME`, so two processes of one
- * user meet on one root; a relative override or an unresolvable user fails closed.
- */
-export function lockRoot(): string {
-  const override = process.env["MSTAR_LOCK_DIR"];
-  if (override !== undefined && override !== "") {
-    if (!isAbsolute(override)) throw new Error(`MSTAR_LOCK_DIR must be an absolute path: ${override}`);
-    return override;
-  }
-  try {
-    return join(accountHome(), ".cache", "mstar");
-  } catch (error) {
-    throw new Error(`SNAPSHOTS_LOCK_ROOT_UNRESOLVED: ${causeOf(error)}`);
-  }
-}
+/** The process's one shared lock root, set once by the host before any lock is taken. */
+let configuredLockRoot: string | undefined;
 
 /**
- * The lock of one transaction slot: the canonical parent directory plus the literal `snapshots`
- * segment, so parent-directory aliases share one slot and every state of `snapshots/` (absent, real,
- * symlink) maps to the same lock. A parent that cannot be resolved fails closed.
+ * Binds this process to the host-provided lock root. The application host passes the resolver's
+ * `locks/` subpath; a standalone CLI resolves its own flag or environment at its boundary. A
+ * relative path is refused, and no account-home or cwd fallback exists.
+ */
+export function configureLockRoot(root: string): void {
+  if (!isAbsolute(root)) throw new Error(`SNAPSHOTS_LOCK_ROOT_UNRESOLVED: the lock root must be absolute: ${root}`);
+  configuredLockRoot = root;
+}
+
+/** The shared lock root every transaction slot uses; unset is a named refusal, never a guess. */
+export function lockRoot(): string {
+  if (configuredLockRoot === undefined) {
+    throw new Error("SNAPSHOTS_LOCK_ROOT_UNRESOLVED: the host configured no lock directory");
+  }
+  return configuredLockRoot;
+}
+
+const SNAPSHOTS_LOCK_OWNER = "owner.json";
+
+/**
+ * The lock of one transaction slot: the resolved parent directory plus the literal `snapshots`
+ * segment. Callers pass canonical app-data paths; a symlinked component is refused by the host
+ * boundary rather than collapsed, so two spellings cannot silently share or split one slot.
  */
 export function snapshotsLockPath(snapshotsDir: string, root: string = lockRoot()): string {
-  let canonicalParent: string;
-  try {
-    canonicalParent = realpathSync(dirname(resolve(snapshotsDir)));
-  } catch (error) {
-    throw new Error(`SNAPSHOTS_LOCK_PATH_UNRESOLVED: ${causeOf(error)}`);
-  }
+  const canonicalParent = resolve(dirname(resolve(snapshotsDir)));
   const key = createHash("sha256").update(join(canonicalParent, SNAPSHOTS)).digest("hex");
-  return join(root, `dsh-snapshots-${key}.lock`);
+  return join(root, `dsh-snapshots-${key}.lock.d`);
 }
 
 /**
- * Runs `body` under the shared snapshots lock. An existing lock always refuses — it is never inspected,
- * deleted or replaced in-process, so a dead holder still blocks until an operator removes it by hand.
- * The lock is released owner-only on every exit path.
+ * Runs `body` under the shared snapshots lock. The lock is an exclusively created directory with an
+ * owner record, so it needs no descriptor: an existing directory is the held-lock signal and is
+ * never inspected, deleted or replaced in-process. It is released owner-only on every exit path.
  */
-export function withSnapshotsLock<T>(
+export async function withSnapshotsLock<T>(
   snapshotsDir: string,
   purpose: SnapshotsLockPurpose,
-  body: () => T,
+  body: () => T | Promise<T>,
   seams: SnapshotsLockSeams = {},
-): SnapshotsLockOutcome<T> {
+): Promise<SnapshotsLockOutcome<T>> {
   const root = seams.lockRoot ?? lockRoot();
   const path = snapshotsLockPath(snapshotsDir, root);
   const owner = randomBytes(16).toString("hex");
-  const open = seams.open ?? ((file: string) => openSync(file, "wx"));
-  const writeLock = seams.writeLock ?? ((fd: number, text: string) => writeFileSync(fd, text));
-  const close = seams.close ?? ((fd: number) => closeSync(fd));
-  mkdirSync(root, { recursive: true, mode: 0o700 });
-  let fd: number;
+  const mk = seams.mkdir ?? ((dir: string, options?: { recursive?: boolean; mode?: number }) => mkdirAsync(dir, options));
+  const write = seams.writeFile ?? ((file: string, text: string, options?: { mode?: number; flag?: string }) => writeFileAsync(file, text, options));
+  await mk(root, { recursive: true, mode: 0o700 });
   try {
-    fd = open(path);
+    await mk(path, { mode: 0o700 });
   } catch (error) {
     if (errorCode(error) === "EEXIST") return { ok: false, reason: "SNAPSHOTS_LOCKED", path };
     throw error;
   }
   try {
-    writeLock(fd, `${JSON.stringify({ purpose, pid: process.pid, owner })}\n`);
+    await write(join(path, SNAPSHOTS_LOCK_OWNER), `${JSON.stringify({ purpose, pid: process.pid, owner })}\n`, {
+      mode: 0o600,
+      flag: "wx",
+    });
   } catch {
-    close(fd);
     // The created lock stays: removing it would let a second writer win after the failed operation.
     return { ok: false, reason: "SNAPSHOTS_LOCKED", path };
   }
-  close(fd);
   let value: T;
   try {
-    value = body();
+    value = await body();
   } catch (error) {
-    releaseSnapshotsLock(path, owner, seams);
+    await releaseSnapshotsLock(path, owner, seams);
     throw error;
   }
-  return { ok: true, value, release: releaseSnapshotsLock(path, owner, seams) };
+  return { ok: true, value, release: await releaseSnapshotsLock(path, owner, seams) };
 }
 
-function releaseSnapshotsLock(path: string, owner: string, seams: SnapshotsLockSeams): SnapshotsLockRelease {
-  const readLock = seams.readLock ?? ((file: string) => readFileSync(file, "utf8"));
-  const rm = seams.rm ?? ((file: string) => rmSync(file, { force: true }));
-  const rename = seams.rename ?? ((from: string, to: string) => renameSync(from, to));
-  const link = seams.link ?? ((from: string, to: string) => linkSync(from, to));
+async function releaseSnapshotsLock(path: string, owner: string, seams: SnapshotsLockSeams): Promise<SnapshotsLockRelease> {
+  const read = seams.readFile ?? ((file: string) => readFileAsync(file, "utf8"));
+  const unlink = seams.unlink ?? ((file: string) => unlinkAsync(file));
+  const rmdir = seams.rmdir ?? ((dir: string) => rmdirAsync(dir));
+  const lstat = seams.lstat ?? ((file: string) => lstatAsync(file));
   const refuse = (detail: string): SnapshotsLockRelease => ({ released: false, reason: `SNAPSHOTS_LOCK_RELEASE_FAILED: ${detail}` });
-  const ownerAt = (file: string): string | undefined => {
-    try {
-      const recorded = JSON.parse(readLock(file));
-      return isPlainObject(recorded) && typeof recorded["owner"] === "string" ? recorded["owner"] : undefined;
-    } catch {
-      return undefined;
-    }
-  };
-
-  if (!existsSync(path)) return { released: true, alreadyGone: true };
-  if (ownerAt(path) !== owner) return refuse("NOT_OWNER");
-
-  // The owner token makes the tombstone unique: overlapping releases can never replace each other.
-  const tombstone = `${path}.releasing.${owner}`;
+  const ownerFile = join(path, SNAPSHOTS_LOCK_OWNER);
+  let recorded: unknown;
   try {
-    rename(path, tombstone);
+    recorded = JSON.parse(await read(ownerFile));
   } catch (error) {
-    return existsSync(path) ? refuse(causeOf(error)) : { released: true, alreadyGone: true };
-  }
-  if (ownerAt(tombstone) !== owner) {
-    // Restore with a no-overwrite link: a lock acquired meanwhile must keep the canonical path.
-    try {
-      link(tombstone, path);
-      rm(tombstone);
-    } catch {
-      // EEXIST: a new holder owns the canonical path; any other failure leaves the tombstone for the operator.
+    if (errorCode(error) === "ENOENT") {
+      // A missing owner record with the directory still present is a foreign or damaged lock: it is
+      // never removed on a guess. A missing directory is the operation's own successful cleanup.
+      try {
+        await lstat(path);
+        return refuse("NOT_OWNER");
+      } catch (probe) {
+        if (errorCode(probe) === "ENOENT") return { released: true, alreadyGone: true };
+        return refuse(causeOf(probe));
+      }
     }
-    return refuse("NOT_OWNER");
+    return refuse(causeOf(error));
   }
+  if (!isPlainObject(recorded) || recorded["owner"] !== owner) return refuse("NOT_OWNER");
   try {
-    rm(tombstone);
+    await unlink(ownerFile);
+    await rmdir(path);
     return { released: true };
   } catch (error) {
     return refuse(causeOf(error));
@@ -789,14 +779,14 @@ function releaseSnapshotsLock(path: string, owner: string, seams: SnapshotsLockS
  * The caller must hold the snapshots lock. A missing file, an unreadable one, an invalid composition or
  * a pin other than `DSH_PIN.version` fails closed.
  */
-export function readGenerationUnlocked({ base = HERE }: TransactionPaths = {}, io: Partial<GenerationIo> = {}): SnapshotGeneration {
+export async function readGenerationUnlocked({ base = HERE }: TransactionPaths = {}, io: Partial<GenerationIo> = {}): Promise<SnapshotGeneration> {
   const readFile = io.readFile ?? ((path: string) => readFileSync(path, "utf8"));
   const dir = join(base, SNAPSHOTS);
   const texts = new Map<GenerationFile, string>();
   const missing: GenerationFile[] = [];
   for (const name of GENERATION_FILES) {
     try {
-      texts.set(name, readFile(join(dir, name)));
+      texts.set(name, await readFile(join(dir, name)));
     } catch (error) {
       if (errorCode(error) === "ENOENT") missing.push(name);
       else throw new SnapshotGenerationError("SNAPSHOTS_INVALID", `SNAPSHOTS_INVALID: cannot read ${name}: ${causeOf(error)}`);
@@ -834,9 +824,9 @@ export function parseGenerationFiles(files: Generation): SnapshotGeneration {
  * ABA and in-place-rewrite windows are removed by exclusion, not detection. A held lock and a failed
  * release fail closed.
  */
-export function loadGeneration(paths: TransactionPaths = {}, io: Partial<GenerationIo> = {}): SnapshotGeneration {
+export async function loadGeneration(paths: TransactionPaths = {}, io: Partial<GenerationIo> = {}): Promise<SnapshotGeneration> {
   const snapshotsDir = join(paths.base ?? HERE, SNAPSHOTS);
-  const locked = withSnapshotsLock(snapshotsDir, "load", () => readGenerationUnlocked(paths, io), io.lock);
+  const locked = await withSnapshotsLock(snapshotsDir, "load", () => readGenerationUnlocked(paths, io), io.lock);
   if (!locked.ok) throw new SnapshotGenerationError("SNAPSHOTS_LOCKED", `SNAPSHOTS_LOCKED: ${locked.path}`);
   if (!locked.release.released) {
     throw new SnapshotGenerationError("SNAPSHOTS_LOCK_RELEASE_FAILED", locked.release.reason ?? "SNAPSHOTS_LOCK_RELEASE_FAILED");
@@ -1293,9 +1283,9 @@ export type RecoverResult = { readonly ok: true } | { readonly ok: false; readon
  * a verified staging and discards an unverified one; staging is never consumed as current otherwise.
  * Runs under the shared lock; a held lock refuses without touching anything.
  */
-export function recoverSnapshots(paths: TransactionPaths = {}, seams: SnapshotsLockSeams = {}): RecoverResult {
+export async function recoverSnapshots(paths: TransactionPaths = {}, seams: SnapshotsLockSeams = {}): Promise<RecoverResult> {
   const base = paths.base ?? HERE;
-  const locked = withSnapshotsLock(join(base, SNAPSHOTS), "recover", () => recoverSnapshotsLocked(paths), seams);
+  const locked = await withSnapshotsLock(join(base, SNAPSHOTS), "recover", () => recoverSnapshotsLocked(paths), seams);
   if (!locked.ok) return { ok: false, reason: `SNAPSHOTS_LOCKED: ${locked.path}` };
   if (!locked.release.released) return { ok: false, reason: locked.release.reason ?? "SNAPSHOTS_LOCK_RELEASE_FAILED" };
   return { ok: true };
@@ -1323,9 +1313,9 @@ export function recoverSnapshotsLocked({ base = HERE }: TransactionPaths = {}): 
  * four files, verify the staged generation, then rename it into place. A failed second rename is
  * repaired so the caller always sees either the old or the new complete current generation.
  */
-export function publishSnapshots(files: Generation, options: TransactionOptions = {}): PublishResult {
+export async function publishSnapshots(files: Generation, options: TransactionOptions = {}): Promise<PublishResult> {
   const base = options.base ?? HERE;
-  const locked = withSnapshotsLock(join(base, SNAPSHOTS), "publish", () => publishSnapshotsLocked(files, options), options.snapshotsLock);
+  const locked = await withSnapshotsLock(join(base, SNAPSHOTS), "publish", () => publishSnapshotsLocked(files, options), options.snapshotsLock);
   if (!locked.ok) return { ok: false, reason: `SNAPSHOTS_LOCKED: ${locked.path}` };
   const result = locked.value;
   if (locked.release.released) return result;
@@ -1414,7 +1404,7 @@ function publishSnapshotsLocked(files: Generation, options: TransactionOptions):
  * The `--publish` gate: a validated, unconsumed evidence pair may be published, and nothing else may.
  * Consumption happens before `snapshots/` is touched, and a failed publication restores the pair.
  */
-export function publishCandidate(evidenceDir: string, options: TransactionOptions = {}): PublishResult {
+export async function publishCandidate(evidenceDir: string, options: TransactionOptions = {}): Promise<PublishResult> {
   const resolved = resolveEvidenceDir(evidenceDir);
   if (!resolved.ok) return { ok: false, reason: `PUBLISH_REFUSED: EVIDENCE_DIR_INCOMPATIBLE: ${resolved.cause}` };
   const dir = resolved.path;
@@ -1423,7 +1413,7 @@ export function publishCandidate(evidenceDir: string, options: TransactionOption
   if (!lock.ok) return { ok: false, reason: lock.reason };
   let result: PublishResult;
   try {
-    result = publishUnderLock(dir, options, io);
+    result = await publishUnderLock(dir, options, io);
   } catch (error) {
     result = { ok: false, reason: `PUBLISH_FAILED: ${causeOf(error)}` };
   }
@@ -1435,7 +1425,7 @@ export function publishCandidate(evidenceDir: string, options: TransactionOption
   return result.ok ? { ok: true, ...diagnostics } : { ok: false, reason: result.reason, ...diagnostics };
 }
 
-function publishUnderLock(evidenceDir: string, options: TransactionOptions, io: TransactionIo): PublishResult {
+async function publishUnderLock(evidenceDir: string, options: TransactionOptions, io: TransactionIo): Promise<PublishResult> {
   if (existsSync(join(evidenceDir, PUBLISH_BLOCK))) return { ok: false, reason: "PUBLISH_REFUSED: VALIDATION_IN_PROGRESS" };
 
   const reportFile = join(evidenceDir, "phase0-report.json");
@@ -1512,7 +1502,7 @@ function publishUnderLock(evidenceDir: string, options: TransactionOptions, io: 
 
   let published: PublishResult;
   try {
-    published = publishSnapshots(files, options);
+    published = await publishSnapshots(files, options);
   } catch (error) {
     published = { ok: false, reason: `PUBLISH_FAILED: ${causeOf(error)}` };
   }

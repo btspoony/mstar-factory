@@ -65,8 +65,8 @@ async function newDir(): Promise<string> {
   return dir;
 }
 
-function open(dir: string): LeaseDb {
-  const db = openLeaseDb(dir);
+async function open(dir: string): Promise<LeaseDb> {
+  const db = await openLeaseDb(dir);
   dbs.push(db);
   return db;
 }
@@ -260,7 +260,7 @@ describe("sealDecision", () => {
 
 describe("resident episode", () => {
   it("the first turn sends the baseline ahead of the human text", async () => {
-    const db = open(await newDir());
+    const db = await open(await newDir());
     const session = fakeSession();
     const { episode } = resident(db, { session });
 
@@ -274,7 +274,7 @@ describe("resident episode", () => {
   });
 
   it("claims a turnId once and answers duplicate with the first sequence", async () => {
-    const db = open(await newDir());
+    const db = await open(await newDir());
     const session = fakeSession();
     const { episode } = resident(db, { session });
 
@@ -293,7 +293,7 @@ describe("resident episode", () => {
   });
 
   it("busy refuses a second in-flight turn with no claim", async () => {
-    const db = open(await newDir());
+    const db = await open(await newDir());
     const held = deferred<PromptOutcome>();
     const session = fakeSession(() => held.promise);
     const { episode } = resident(db, { session });
@@ -308,7 +308,7 @@ describe("resident episode", () => {
   });
 
   it("answers duplicate for a claimed turnId while that turn is still in flight", async () => {
-    const db = open(await newDir());
+    const db = await open(await newDir());
     const held = deferred<PromptOutcome>();
     const session = fakeSession(() => held.promise);
     const { episode } = resident(db, { session });
@@ -329,7 +329,7 @@ describe("resident episode", () => {
   });
 
   it("an over-bound candidate is refused before claim with no row", async () => {
-    const db = open(await newDir());
+    const db = await open(await newDir());
     const { episode, openCalls } = resident(db);
 
     const result = await episode.submit({ turnId: "turn-1", text: "x".repeat(EPISODE_WORKING_SET_LIMIT_BYTES) });
@@ -341,7 +341,7 @@ describe("resident episode", () => {
   });
 
   it("an unmeasurable candidate is refused before claim", async () => {
-    const db = open(await newDir());
+    const db = await open(await newDir());
     const { episode, openCalls } = resident(db);
 
     const result = await episode.submit({ turnId: "turn-1", text: "say [standing end]" });
@@ -352,7 +352,7 @@ describe("resident episode", () => {
   });
 
   it("records the pgid before initialize is written", async () => {
-    const db = open(await newDir());
+    const db = await open(await newDir());
     const session = fakeSession();
     const persisted: number[] = [];
     const { episode } = resident(db, {
@@ -374,7 +374,7 @@ describe("resident episode", () => {
   });
 
   it("a failure after the claim writes one aborted row and seals", async () => {
-    const db = open(await newDir());
+    const db = await open(await newDir());
     const session = fakeSession(() => Promise.resolve({ ok: false, code: "CHILD_EXITED", partial: null }));
     const { episode } = resident(db, { session });
 
@@ -391,7 +391,7 @@ describe("resident episode", () => {
   });
 
   it("an unprovable reclaim latches the lease and raises one alarm", async () => {
-    const db = open(await newDir());
+    const db = await open(await newDir());
     const session = fakeSession(undefined, { close: "alive" });
     const { episode, lease, alarms } = resident(db, { session });
 
@@ -408,7 +408,7 @@ describe("resident episode", () => {
   });
 
   it("an open whose reclaim is not gone latches the lease and raises one alarm", async () => {
-    const db = open(await newDir());
+    const db = await open(await newDir());
     const { episode, lease, alarms } = resident(db, {
       open: () =>
         Promise.resolve({ ok: false, code: "INIT_TIMEOUT", reclaim: { pgid: 4242, treeState: "unverified" } }),
@@ -428,7 +428,7 @@ describe("resident episode", () => {
   });
 
   it("an open that started no process releases the lease without latching", async () => {
-    const db = open(await newDir());
+    const db = await open(await newDir());
     let attempts = 0;
     const session = fakeSession();
     const { episode, lease } = resident(db, {
@@ -453,7 +453,7 @@ describe("resident episode", () => {
   });
 
   it("no child remains after a reclaim", async () => {
-    const db = open(await newDir());
+    const db = await open(await newDir());
     const session = fakeSession();
     const { episode } = resident(db, { session });
 
@@ -469,7 +469,7 @@ describe("resident episode", () => {
   });
 
   it("records usage as reported and leaves an absent count null", async () => {
-    const db = open(await newDir());
+    const db = await open(await newDir());
     const usage: SdkUsage = { inputTokens: 12, cacheReadTokens: null, cacheWriteTokens: 3, outputTokens: 4 };
     const session = fakeSession((text) => Promise.resolve(turned(`reply to ${text}`, [usage])));
     const { episode } = resident(db, { session });
@@ -488,7 +488,7 @@ describe("resident episode", () => {
   });
 
   it("a refused prompt fails the turn promptly and records the usage folded so far", async () => {
-    const db = open(await newDir());
+    const db = await open(await newDir());
     const usage: SdkUsage = { inputTokens: 7, cacheReadTokens: 1, cacheWriteTokens: null, outputTokens: 2 };
     const session = fakeSession(() =>
       Promise.resolve({
@@ -516,7 +516,7 @@ describe("resident episode", () => {
   });
 
   it("a deferred turn throw alarms its redacted cause and still settles the turn", async () => {
-    const db = open(await newDir());
+    const db = await open(await newDir());
     const sentinel = `sk-${"c".repeat(32)}`;
     const { episode, alarms } = resident(db, {
       open: () => Promise.reject(new Error(`launch failed under /managed/home/${sentinel}/hub.db`)),
@@ -539,7 +539,7 @@ describe("resident episode", () => {
   });
 
   it("a refused session is reclaimed and the next turn reaches a live session", async () => {
-    const db = open(await newDir());
+    const db = await open(await newDir());
     const refused = fakeSession(() =>
       Promise.resolve({ ok: false, code: "PROMPT_REFUSED", partial: null }),
     );
@@ -569,7 +569,7 @@ describe("resident episode", () => {
   });
 
   it("a refused session whose tree is alive keeps its proof and latches", async () => {
-    const db = open(await newDir());
+    const db = await open(await newDir());
     const session = fakeSession(
       () => Promise.resolve({ ok: false, code: "PROMPT_REFUSED", partial: null }),
       { kill: "alive" },
@@ -589,7 +589,7 @@ describe("resident episode", () => {
   });
 
   it("a reclaim that completed synchronously does not mask the next seal", async () => {
-    const db = open(await newDir());
+    const db = await open(await newDir());
     const session = fakeSession();
     let attempts = 0;
     const { episode, lease } = resident(db, {
@@ -626,7 +626,7 @@ describe("resident episode", () => {
   });
 
   it("a second submission during the lease wait answers busy with no extra episode or claim", async () => {
-    const db = open(await newDir());
+    const db = await open(await newDir());
     const lease = createChildLease();
     const blocker = await lease.acquire();
     if (blocker === null) throw new Error("expected a hold");
@@ -647,7 +647,7 @@ describe("resident episode", () => {
   });
 
   it("joins a same turnId replay while its admission waits for the lease", async () => {
-    const db = open(await newDir());
+    const db = await open(await newDir());
     const lease = createChildLease();
     const blocker = await lease.acquire();
     if (blocker === null) throw new Error("expected a hold");
@@ -681,7 +681,7 @@ describe("resident episode", () => {
   });
 
   it("a lease wait that ends latched reports an unproven outcome, never a reclaim", async () => {
-    const db = open(await newDir());
+    const db = await open(await newDir());
     const lease = createChildLease();
     const blocker = await lease.acquire();
     if (blocker === null) throw new Error("expected a hold");
@@ -702,7 +702,7 @@ describe("resident episode", () => {
   });
 
   it("answers admitted while the first open is still pending, with the claim durable", async () => {
-    const db = open(await newDir());
+    const db = await open(await newDir());
     const opened = deferred<SdkOpenOutcome>();
     const { episode } = resident(db, { open: () => opened.promise });
 
@@ -730,7 +730,7 @@ describe("resident episode", () => {
   });
 
   it("an open that failed after the claim settles the turn and its drain", async () => {
-    const db = open(await newDir());
+    const db = await open(await newDir());
     const { episode, lease } = resident(db, {
       open: () =>
         Promise.resolve({ ok: false, code: "LAUNCH_FAILED", reclaim: { pgid: 4242, treeState: "gone" } }),
@@ -755,7 +755,7 @@ describe("resident episode", () => {
   });
 
   it("a hold granted just before drain is released unused with no claim or launch", async () => {
-    const db = open(await newDir());
+    const db = await open(await newDir());
     const lease = createChildLease();
     const blocker = await lease.acquire();
     if (blocker === null) throw new Error("expected a hold");
@@ -783,7 +783,7 @@ describe("resident episode", () => {
   });
 
   it("a second submission during a delayed rotation close answers busy", async () => {
-    const db = open(await newDir());
+    const db = await open(await newDir());
     const session = fakeSession((text) => Promise.resolve(turned(`ok-${text.length}`)));
     const closing = deferred<TreeState>();
     session.close = () => {
@@ -814,7 +814,7 @@ describe("resident episode", () => {
 
 describe("resident follower turns and bounds", () => {
   it("N turns in one episode open one session", async () => {
-    const db = open(await newDir());
+    const db = await open(await newDir());
     const session = fakeSession();
     const { episode, openCalls } = resident(db, { session });
 
@@ -832,7 +832,7 @@ describe("resident follower turns and bounds", () => {
   });
 
   it("a follow-up sends only its own text", async () => {
-    const db = open(await newDir());
+    const db = await open(await newDir());
     const session = fakeSession();
     const { episode } = resident(db, { session });
 
@@ -846,7 +846,7 @@ describe("resident follower turns and bounds", () => {
   });
 
   it("every turn of one episode shares the prefix bytes", async () => {
-    const db = open(await newDir());
+    const db = await open(await newDir());
     const session = fakeSession();
     const { episode } = resident(db, { session });
 
@@ -861,7 +861,7 @@ describe("resident follower turns and bounds", () => {
   });
 
   it("a turn that would cross the growth bound seals first and refreezes the baseline", async () => {
-    const db = open(await newDir());
+    const db = await open(await newDir());
     const session = fakeSession((text) => Promise.resolve(turned(`ok-${text.length}`)));
     const { episode } = resident(db, { session });
 
@@ -888,7 +888,7 @@ describe("resident follower turns and bounds", () => {
   });
 
   it("a candidate past the old projection's ceiling but within a fresh baseline rotates and is admitted", async () => {
-    const db = open(await newDir());
+    const db = await open(await newDir());
     const session = fakeSession((text) => Promise.resolve(turned(`ok-${text.length}`)));
     const { episode, openCalls } = resident(db, { session });
 
@@ -908,7 +908,7 @@ describe("resident follower turns and bounds", () => {
   });
 
   it("the idle bound seals at the next turn boundary", async () => {
-    const db = open(await newDir());
+    const db = await open(await newDir());
     let clock = CLOCK;
     const session = fakeSession();
     const { episode } = resident(db, { session, now: () => clock });
@@ -927,7 +927,7 @@ describe("resident follower turns and bounds", () => {
   });
 
   it("the idle bound seals and reclaims without another submit", async () => {
-    const db = open(await newDir());
+    const db = await open(await newDir());
     const session = fakeSession();
     let episode!: ResidentEpisode;
     vi.useFakeTimers();
@@ -957,7 +957,7 @@ describe("resident follower turns and bounds", () => {
   });
 
   it("a follow-up turn cancels and re-arms the idle timer", async () => {
-    const db = open(await newDir());
+    const db = await open(await newDir());
     const session = fakeSession();
     let episode!: ResidentEpisode;
     vi.useFakeTimers();
@@ -985,7 +985,7 @@ describe("resident follower turns and bounds", () => {
   });
 
   it("a turn past the deadline kills the tree, writes the aborted row and seals", async () => {
-    const db = open(await newDir());
+    const db = await open(await newDir());
     const session = fakeSession(
       (_text, signal) =>
         new Promise((resolve) => {
@@ -1037,7 +1037,7 @@ describe("resident restart accounting", () => {
   }
 
   it("restart closes an orphaned episode, writes an aborted row for each unsettled turn and adopts nothing", async () => {
-    const db = open(await newDir());
+    const db = await open(await newDir());
     const episodeId = seed(db, { pgid: 2_000_000 });
     claimHumanTurn(db, { factoryId: FACTORY, turnId: "turn-1", episodeId, occurredAt: AT, text: "unsettled" });
     claimHumanTurn(db, { factoryId: FACTORY, turnId: "turn-2", episodeId, occurredAt: AT, text: "settled" });
@@ -1061,7 +1061,7 @@ describe("resident restart accounting", () => {
   });
 
   it("settles each open episode from its own rows", async () => {
-    const db = open(await newDir());
+    const db = await open(await newDir());
     for (const episodeId of ["resident:0:1", "resident:0:2"]) {
       openEpisode(db, {
         factoryId: FACTORY,
@@ -1097,7 +1097,7 @@ describe("resident restart accounting", () => {
   });
 
   it("a restart with no recorded pgid closes the episode without latching", async () => {
-    const db = open(await newDir());
+    const db = await open(await newDir());
     seed(db);
     const { lease, alarms } = resident(db);
 
@@ -1107,7 +1107,7 @@ describe("resident restart accounting", () => {
   });
 
   it("a tree still alive at restart latches the lease and raises one alarm", async () => {
-    const db = open(await newDir());
+    const db = await open(await newDir());
     const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], {
       detached: true,
       stdio: "ignore",
@@ -1126,7 +1126,7 @@ describe("resident restart accounting", () => {
   });
 
   it("restart does not write a second aborted row for a turn that already has one", async () => {
-    const db = open(await newDir());
+    const db = await open(await newDir());
     const episodeId = seed(db);
     claimHumanTurn(db, { factoryId: FACTORY, turnId: "turn-1", episodeId, occurredAt: AT, text: "refused" });
     appendArchiveEntry(db, {
@@ -1147,7 +1147,7 @@ describe("resident restart accounting", () => {
   });
 
   it("repeated settlement writes nothing twice and latches an unproven tree regardless", async () => {
-    const db = open(await newDir());
+    const db = await open(await newDir());
     const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], {
       detached: true,
       stdio: "ignore",
@@ -1170,7 +1170,7 @@ describe("resident restart accounting", () => {
   });
 
   it("restart latches an alive orphan while another holder occupies the lease", async () => {
-    const db = open(await newDir());
+    const db = await open(await newDir());
     const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], {
       detached: true,
       stdio: "ignore",
@@ -1215,7 +1215,7 @@ describe("resident restart accounting", () => {
   });
 
   it("restart settles an episode left open by an unproven reclaim without rewriting its rows", async () => {
-    const db = open(await newDir());
+    const db = await open(await newDir());
     const session = fakeSession(undefined, { close: "alive" }, 2_000_123);
     const first = resident(db, { session });
 
@@ -1236,7 +1236,7 @@ describe("resident restart accounting", () => {
 
 describe("resident working set measurement", () => {
   it("measures a synthetic archive of 40 rows and eight follow-up turns", async () => {
-    const db = open(await newDir());
+    const db = await open(await newDir());
     const text = "x".repeat(1024);
     for (let index = 0; index < 40; index += 1) {
       appendArchiveEntry(db, {
@@ -1329,7 +1329,7 @@ describe("carrier readiness", () => {
   }
 
   it("refuses a static profile failure before the claim with carrier-unavailable", async () => {
-    const db = open(await newDir());
+    const db = await open(await newDir());
     const rig = resident(db, { assert: () => false });
 
     const result = await rig.episode.submit({ turnId: "turn-1", text: "hello" });
@@ -1340,7 +1340,7 @@ describe("carrier readiness", () => {
   });
 
   it("writes one carrier outcome after an unproven open and never prompts", async () => {
-    const db = open(await newDir());
+    const db = await open(await newDir());
     const recorded: string[] = [];
     const session = fakeSession();
     const rig = resident(db, {
@@ -1365,7 +1365,7 @@ describe("carrier readiness", () => {
 
   for (const code of ["INIT_TIMEOUT", "BAD_FRAME", "CHILD_EXITED", "OUTPUT_BOUND"] as const) {
     it(`writes one carrier outcome and one alarm when the launch fails with ${code}`, async () => {
-      const db = open(await newDir());
+      const db = await open(await newDir());
       const recorded: string[] = [];
       const session = fakeSession();
       let launches = 0;
@@ -1395,7 +1395,7 @@ describe("carrier readiness", () => {
   }
 
   it("keeps the abort copy when a failed initialize leaves an unproven tree", async () => {
-    const db = open(await newDir());
+    const db = await open(await newDir());
     const recorded: string[] = [];
     const rig = resident(db, {
       carrier: fakeCarrier(recorded),
@@ -1422,7 +1422,7 @@ describe("carrier readiness", () => {
   });
 
   it("re-runs carrier prerequisites after a rotation seals the open episode", async () => {
-    const db = open(await newDir());
+    const db = await open(await newDir());
     const entry = join(await newDir(), "factory-mcp-server.ts");
     writeFileSync(entry, "");
     const recorded: string[] = [];
@@ -1453,7 +1453,7 @@ describe("carrier readiness", () => {
   });
 
   it("writes a non-empty partial reply and its aborted outcome in one atomic pair", async () => {
-    const db = open(await newDir());
+    const db = await open(await newDir());
     const recorded: string[] = [];
     const session = fakeSession((text) =>
       Promise.resolve({
@@ -1490,7 +1490,7 @@ describe("carrier readiness", () => {
   });
 
   it("records the shared outcome and durable alarm for a first prompt refused before its frame", async () => {
-    const db = open(await newDir());
+    const db = await open(await newDir());
     const resolved = resolveFactoryRuntimeContext({ stateDir: await newDir(), factoryId: "factory-1" });
     if (!resolved.ok) throw new Error(resolved.error.message);
     const notepad = openFactoryNotepad(resolved.value);
@@ -1530,7 +1530,7 @@ describe("carrier readiness", () => {
   });
 
   it("keeps the aborted copy and one alarm when a reused session refuses before its frame", async () => {
-    const db = open(await newDir());
+    const db = await open(await newDir());
     const resolved = resolveFactoryRuntimeContext({ stateDir: await newDir(), factoryId: "factory-1" });
     if (!resolved.ok) throw new Error(resolved.error.message);
     const notepad = openFactoryNotepad(resolved.value);
@@ -1582,7 +1582,7 @@ describe("carrier readiness", () => {
   });
 
   it("keeps a cancelled prompt out of the carrier outcome while the carrier is dead", async () => {
-    const db = open(await newDir());
+    const db = await open(await newDir());
     const recorded: string[] = [];
     let healthy = true;
     const session = carrierSession(
@@ -1609,7 +1609,7 @@ describe("carrier readiness", () => {
   });
 
   it("refuses the next turn before the claim when the carrier died between turns", async () => {
-    const db = open(await newDir());
+    const db = await open(await newDir());
     const recorded: string[] = [];
     let healthy = true;
     const session = carrierSession(() => healthy, "resident:1:1");
@@ -1640,7 +1640,7 @@ describe("carrier readiness", () => {
   });
 
   it("refuses a dead generation before a growth rotation spends a replacement claim", async () => {
-    const db = open(await newDir());
+    const db = await open(await newDir());
     const recorded: string[] = [];
     let healthy = true;
     const session = carrierSession(() => healthy, "resident:1:1");
@@ -1667,7 +1667,7 @@ describe("carrier readiness", () => {
 
   it("refuses a dead generation instead of idle-sealing and reopening it", async () => {
     let clock = CLOCK;
-    const db = open(await newDir());
+    const db = await open(await newDir());
     const recorded: string[] = [];
     let healthy = true;
     const session = carrierSession(() => healthy, "resident:1:1");
@@ -1689,7 +1689,7 @@ describe("carrier readiness", () => {
   });
 
   it("recovers an orphaned episode with an unanswered turn as an aborted outcome", async () => {
-    const db = open(await newDir());
+    const db = await open(await newDir());
     // A previous Hub left this episode open with one unanswered human row and no outcome.
     openEpisode(db, { factoryId: FACTORY, episodeId: "resident:old:1", snapshot: JSON.stringify({ standing: "x" }) });
     appendArchiveEntry(db, {
@@ -1712,7 +1712,7 @@ describe("carrier readiness", () => {
   });
 
   it("records the loss and reclaims instead of idle-sealing when the carrier died", async () => {
-    const db = open(await newDir());
+    const db = await open(await newDir());
     const recorded: string[] = [];
     let healthy = true;
     const session = carrierSession(() => healthy, "resident:1:1");
@@ -1745,7 +1745,7 @@ describe("carrier readiness", () => {
   });
 
   it("stops watching the carrier when the turn succeeds", async () => {
-    const db = open(await newDir());
+    const db = await open(await newDir());
     let healthy = true;
     const session = carrierSession(() => healthy);
     const rig = resident(db, { carrier: fakeCarrier([]), session });
@@ -1769,7 +1769,7 @@ describe("carrier readiness", () => {
   });
 
   it("aborts the turn when the carrier is lost in flight, and never replays it", async () => {
-    const db = open(await newDir());
+    const db = await open(await newDir());
     const recorded: string[] = [];
     let healthy = true;
     // The turn stays open until its own abort settles the promise, as a stalled provider would.
@@ -1815,7 +1815,7 @@ describe("carrier readiness", () => {
   });
 
   it("records the alarm without opening when the attempt directory fails", async () => {
-    const db = open(await newDir());
+    const db = await open(await newDir());
     const recorded: string[] = [];
     let opened = 0;
     const rig = resident(db, {
@@ -1837,7 +1837,7 @@ describe("carrier readiness", () => {
   it.each(["HOME_CHANGED", "LAUNCH_FAILED"] as const)(
     "routes a post-claim %s open refusal through the carrier outcome",
     async (code) => {
-      const db = open(await newDir());
+      const db = await open(await newDir());
       const recorded: string[] = [];
       const rig = resident(db, {
         carrier: fakeCarrier(recorded),
@@ -1856,7 +1856,7 @@ describe("carrier readiness", () => {
   );
 
   it("keeps a cancelled open out of the carrier outcome", async () => {
-    const db = open(await newDir());
+    const db = await open(await newDir());
     const recorded: string[] = [];
     const rig = resident(db, {
       carrier: fakeCarrier(recorded),
@@ -1874,7 +1874,7 @@ describe("carrier readiness", () => {
   it("reports a gone child-exit on a carrier launch as the pre-provider carrier failure", async () => {
     // #39 keeps `CHILD_EXITED` on the runner; a tree proven gone before any prompt is still the
     // carrier failure, so the operator gets the one deduplicated alarm and the carrier copy.
-    const db = open(await newDir());
+    const db = await open(await newDir());
     const recorded: string[] = [];
     const rig = resident(db, {
       carrier: fakeCarrier(recorded),
@@ -1894,7 +1894,7 @@ describe("carrier readiness", () => {
   it.each(["alive", "unverified"] as const)(
     "keeps a %s child-exit tree out of the carrier outcome",
     async (treeState) => {
-      const db = open(await newDir());
+      const db = await open(await newDir());
       const recorded: string[] = [];
       const rig = resident(db, {
         carrier: fakeCarrier(recorded),
@@ -1917,7 +1917,7 @@ describe("carrier readiness", () => {
     async (treeState) => {
       // A recorder failure after spawn returns LAUNCH_FAILED with a real reclaim proof; a tree the
       // reclaim could not prove gone is a survivor, never a clean pre-provider carrier failure.
-      const db = open(await newDir());
+      const db = await open(await newDir());
       const recorded: string[] = [];
       const rig = resident(db, {
         carrier: fakeCarrier(recorded),
@@ -1966,7 +1966,7 @@ describe("resident launch handoff", () => {
   }
 
   it("launches the composition captured before the lease wait, with its model", async () => {
-    const db = open(await newDir());
+    const db = await open(await newDir());
     const dir = await newDir();
     const tracked = PROFILE_PATCHES.sdk;
     if (tracked === null) throw new Error("the tracked sdk profile is missing");
@@ -1979,7 +1979,7 @@ describe("resident launch handoff", () => {
     const overlay = join(dir, "foreman-sdk.yml");
     writeFileSync(overlay, captured);
 
-    const generation = isolatedGeneration(dir);
+    const generation = await isolatedGeneration(dir);
     const contracts = contractsFor(generation);
     const normative = parseOverlayRows(loadOverlay(base));
     const plugin = fileURLToPath(new URL("./dsh/profiles/factory-carrier-plugin.ts", import.meta.url));

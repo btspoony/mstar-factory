@@ -35,7 +35,7 @@ const dbs: LeaseDb[] = [];
 async function newDb(): Promise<LeaseDb> {
   const dir = await mkdtemp(join(tmpdir(), "mstar-hub-timeline-"));
   dirs.push(dir);
-  const db = openLeaseDb(dir);
+  const db = await openLeaseDb(dir);
   dbs.push(db);
   return db;
 }

@@ -10,6 +10,7 @@ import {
   type ManagedHomeResolution,
 } from "./managed-home.ts";
 import { PROFILE_IDS, type DshTarget, type ProfileId } from "./pin.ts";
+import { configureLockRoot } from "./snapshot.ts";
 import { redact } from "./redact.ts";
 
 export type Output = (text: string) => void;
@@ -190,6 +191,10 @@ export async function dshAssertCommand(
     profiles = [id];
   }
 
+  // This command is its own CLI boundary: the shared lock root is explicit, never a home fallback.
+  const lockDir = process.env["MSTAR_LOCK_DIR"];
+  if (lockDir !== undefined && lockDir !== "") configureLockRoot(lockDir);
+
   const target: DshTarget = { executable, node, dshHome };
   let report: GuardReport;
   try {
@@ -280,7 +285,7 @@ export async function dshHomeCommand(
 
   let home: ManagedHome;
   try {
-    home = (seams.open ?? openManagedHome)(resolution);
+    home = await (seams.open ?? openManagedHome)(resolution);
   } catch (error) {
     if (!(error instanceof ManagedHomeError)) throw error;
     return homeFailure(out, json, error.code, error.message, error.cleanup);

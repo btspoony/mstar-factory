@@ -177,7 +177,7 @@ export function resolveManagedHome(
   if (value === undefined || value.length === 0 || !isAbsolute(value) || hasParentSegment(value)) {
     return refuse(
       "DSH_HOME_INVALID",
-      `MSTAR_DSH_HOME must be an absolute path without "..", got ${value === undefined ? "undefined" : JSON.stringify(value)}`,
+      `the managed dsh home must be an absolute path without "..", got ${value === undefined ? "undefined" : JSON.stringify(value)}`,
     );
   }
 
@@ -293,7 +293,8 @@ export class ManagedHomeError extends Error {
 /** The created, marked home and the descriptor that pins it. */
 export interface ManagedHome {
   readonly identity: HomeIdentity;
-  readonly handle: HomeHandle;
+  /** Present only for an in-process open; a facts-based home has already released its descriptor. */
+  readonly handle?: HomeHandle;
   /** Residue this open left behind (e.g. an unremoved temporary marker); the home still opened. */
   readonly cleanup?: readonly string[];
   /** `verifyHomePath(identity)`; a path that no longer names the bound directory throws DSH_HOME_CHANGED. */
@@ -501,7 +502,7 @@ const openedResolutions = new WeakMap<ManagedHomeResolution, HomeIdentity>();
 // shortcut: portable Node has no openat, so the marker pathname write is re-verified after it lands;
 // a non-cooperative writer that replaces the path after this open is outside the guarantee, while
 // cooperative app-owned writers use the same identity contract.
-export function openManagedHome(resolved: ManagedHomeResolution, seams: ManagedHomeSeams = {}): ManagedHome {
+export async function openManagedHome(resolved: ManagedHomeResolution, seams: ManagedHomeSeams = {}): Promise<ManagedHome> {
   const path = resolved.path;
   const reopened = openedResolutions.has(resolved);
   const recorded = resolved.identity ?? openedResolutions.get(resolved);

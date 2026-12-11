@@ -51,13 +51,13 @@ async function awaitDead(pid: number): Promise<boolean> {
   }
 }
 
-beforeEach(() => {
+beforeEach(async () => {
   base = mkdtempSync(join(tmpdir(), "dsh-runner-"));
   const stateDir = join(base, "state");
   mkdirSync(stateDir);
   const resolved = resolveManagedHome(join(base, "home"), stateDir);
   if (!resolved.ok) throw new Error(resolved.message);
-  home = openManagedHome(resolved);
+  home = await openManagedHome(resolved);
   executable = join(home.identity.path, RUNTIME_PATH);
   runner = createRunner({ home, executable, node: process.execPath });
 });

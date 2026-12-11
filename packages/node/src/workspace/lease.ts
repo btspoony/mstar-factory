@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { mkdirSync } from "node:fs";
+import { mkdir } from "node:fs/promises";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { err, ok, type CellId, type FactoryId, type Result } from "../domain/index.ts";
@@ -135,8 +135,8 @@ function isBusy(cause: unknown): boolean {
 }
 
 /** Creates `<stateDir>/hub-state.sqlite` (and every module's tables) when absent. */
-export function openLeaseDb(stateDir: string): LeaseDb {
-  mkdirSync(stateDir, { recursive: true });
+export async function openLeaseDb(stateDir: string): Promise<LeaseDb> {
+  await mkdir(stateDir, { recursive: true });
   const path = join(stateDir, "hub-state.sqlite");
   const connection = new DatabaseSync(path);
   connection.exec("PRAGMA journal_mode = WAL");

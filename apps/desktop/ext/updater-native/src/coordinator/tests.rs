@@ -45,7 +45,6 @@ impl Temp {
         fs::create_dir_all(&hub_state).unwrap();
         Locator {
             hub_state,
-            hub_state_configured: false,
             support,
             app: app.to_path_buf(),
         }
@@ -429,38 +428,10 @@ fn an_episode_in_flight_defers_the_update() {
 // --- The Hub's state directory ------------------------------------------------------
 
 #[test]
-fn the_operator_hub_state_dir_wins_over_the_managed_default() {
-    let custom = hub_state_dir(Path::new("/managed"), Some("/operator/hub".to_owned())).unwrap();
-    assert_eq!(custom, (PathBuf::from("/operator/hub"), true));
-    let managed = hub_state_dir(Path::new("/managed"), None).unwrap();
-    assert_eq!(managed, (PathBuf::from("/managed/hub-state"), false));
-    // An empty or whitespace-only value is the Hub's own startup error, not "use the default".
-    for value in [String::new(), "  ".to_owned()] {
-        assert_eq!(
-            hub_state_dir(Path::new("/managed"), Some(value.clone()))
-                .unwrap_err()
-                .code,
-            "HUB_STATE_DIR_INVALID",
-            "{value:?}"
-        );
-    }
-    // A relative value is the Hub's own startup error, never a silent fallback.
-    assert_eq!(
-        hub_state_dir(Path::new("/managed"), Some("hub-state".to_owned()))
-            .unwrap_err()
-            .code,
-        "HUB_STATE_DIR_INVALID"
-    );
-}
-
-#[test]
-fn a_hub_serving_from_the_configured_state_dir_defers_the_update() {
-    let root = temp("configured-hub");
+fn a_hub_serving_from_the_app_data_state_dir_defers_the_update() {
+    let root = temp("app-data-hub");
     let app = app_at(&root, "0.0.9", 1);
-    let mut locator = root.locator(&app);
-    // The Hub was started with the operator's absolute state directory, not the managed one.
-    locator.hub_state = root.path().join("operator/hub");
-    locator.hub_state_configured = true;
+    let locator = root.locator(&app);
     let _hub = fake_hub(&locator, hub_body(&["QUEUED"], 0, 1, 0));
 
     let answer = prepare(&locator, &limits(), "0.1.0", None);
@@ -475,8 +446,7 @@ fn a_configured_but_missing_hub_state_dir_refuses_instead_of_absent() {
     let root = temp("configured-missing");
     let app = app_at(&root, "0.0.9", 1);
     let mut locator = root.locator(&app);
-    locator.hub_state = root.path().join("operator/hub");
-    locator.hub_state_configured = true;
+    locator.hub_state = root.path().join("app-data/hub-state");
 
     let answer = prepare(&locator, &limits(), "0.1.0", None);
     let status = hub_status(&locator, &limits());
@@ -493,8 +463,7 @@ fn a_configured_hub_state_dir_that_is_not_a_directory_refuses() {
     let root = temp("configured-file");
     let app = app_at(&root, "0.0.9", 1);
     let mut locator = root.locator(&app);
-    locator.hub_state = root.path().join("operator/hub");
-    locator.hub_state_configured = true;
+    locator.hub_state = root.path().join("app-data/hub-state");
     fs::create_dir_all(locator.hub_state.parent().unwrap()).unwrap();
     fs::write(&locator.hub_state, "not a directory").unwrap();
 

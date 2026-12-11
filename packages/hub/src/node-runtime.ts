@@ -233,7 +233,7 @@ export type NodeRuntimeResult =
 export type ArchiveFetch = (url: string, signal: AbortSignal | undefined) => Promise<AsyncIterable<Uint8Array>>;
 
 export interface NodeRuntimeOptions {
-  /** `<MSTAR_HUB_STATE_DIR>`; the runtime root is always `<stateDir>/runtime/node`. */
+  /** The host-supplied state directory; the runtime root is always `<stateDir>/runtime/node`. */
   readonly stateDir: string;
   readonly signal?: AbortSignal;
   readonly platform?: NodeJS.Platform;

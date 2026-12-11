@@ -96,7 +96,7 @@ async function newRepo(ignore = ".mstar/\n"): Promise<string> {
 async function newDb(): Promise<LeaseDb> {
   const stateDir = await mkdtemp(join(tmpdir(), "mstar-hub-state-"));
   stateDirs.push(stateDir);
-  const db = openLeaseDb(stateDir);
+  const db = await openLeaseDb(stateDir);
   openedDbs.add(db);
   dbs.push(db);
   return db;
@@ -2427,14 +2427,14 @@ ${body}
 `;
 
   /** A managed home with one fake executable: the real driver launches it and speaks the wire to it. */
-  function wireSdk(
+  async function wireSdk(
     body: string,
-  ): (signal: AbortSignal, onLaunched: (pgid: number) => void) => Promise<SdkOpenOutcome> {
+  ): Promise<(signal: AbortSignal, onLaunched: (pgid: number) => void) => Promise<SdkOpenOutcome>> {
     const root = mkdtempSync(join(tmpdir(), "mstar-hub-sdk-"));
     mkdirSync(join(root, "state"));
     const resolved = resolveManagedHome(join(root, "home"), join(root, "state"));
     if (!resolved.ok) throw new Error(resolved.message);
-    const home = openManagedHome(resolved);
+    const home = await openManagedHome(resolved);
     sdkHomes.push({ home, root });
     const executable = join(home.identity.path, "bin", "wire.mjs");
     mkdirSync(dirname(executable), { recursive: true });
@@ -2813,7 +2813,7 @@ ${body}
     const db = await newDb();
     // Turn one's assistant/message event body, then turn two's provider answer as a JSON-RPC error;
     // the driver parses and folds both, so only its own boundary stands between them and the answers.
-    const open = wireSdk(`
+    const open = await wireSdk(`
 let prompts = 0;
 on("session/prompt", (frame) => {
   prompts += 1;

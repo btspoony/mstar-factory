@@ -61,8 +61,8 @@ function newDir(): Promise<string> {
   });
 }
 
-function open(dir: string): LeaseDb {
-  const db = openLeaseDb(dir);
+async function open(dir: string): Promise<LeaseDb> {
+  const db = await openLeaseDb(dir);
   dbs.push(db);
   return db;
 }
@@ -318,7 +318,7 @@ function identityRow(snapshot: string): unknown {
 
 describe("foreman episode service", () => {
   it("derives the wake id and claims once", async () => {
-    const db = open(await newDir());
+    const db = await open(await newDir());
     const { runner } = recorder();
     const result = await service(db, runner).wake(input());
 
@@ -328,7 +328,7 @@ describe("foreman episode service", () => {
   });
 
   it("answers duplicate on a redelivered wake with no second transition or spawn", async () => {
-    const db = open(await newDir());
+    const db = await open(await newDir());
     const { runner, calls } = recorder();
     const episodes = service(db, runner);
 
@@ -344,13 +344,13 @@ describe("foreman episode service", () => {
 
   it("answers duplicate after a restart against the same lease db", async () => {
     const dir = await newDir();
-    const first = open(dir);
+    const first = await open(dir);
     const original = recorder();
     await service(first, original.runner).wake(input());
     first.close();
     dbs.splice(dbs.indexOf(first), 1);
 
-    const reopened = open(dir);
+    const reopened = await open(dir);
     const restarted = recorder();
     const result = await service(reopened, restarted.runner).wake(input());
 
@@ -360,7 +360,7 @@ describe("foreman episode service", () => {
   });
 
   it("composes the first input and admits before calling run", async () => {
-    const db = open(await newDir());
+    const db = await open(await newDir());
     let admittedAtRun: string[] = [];
     const { runner, calls } = recorder(() => {
       const steps = db.connection
@@ -384,7 +384,7 @@ describe("foreman episode service", () => {
 
   it("refuses unmeasurable before run is called", async () => {
     const dir = await newDir();
-    const db = open(dir);
+    const db = await open(dir);
     const tampered = withIdentityRow(db, undefined);
     const events: ForemanEpisodeEvent[] = [];
     const { runner, calls } = recorder();
@@ -413,7 +413,7 @@ describe("foreman episode service", () => {
   });
 
   it("refuses over-bound before run is called", async () => {
-    const db = open(await newDir());
+    const db = await open(await newDir());
     const tampered = withIdentityRow(db, identityRow(JSON.stringify({ standing: "x".repeat(140 * 1024) })));
     const { runner, calls } = recorder();
     const result = await service(tampered, runner).wake(input());
@@ -425,7 +425,7 @@ describe("foreman episode service", () => {
   });
 
   it("never passes env to the runner", async () => {
-    const db = open(await newDir());
+    const db = await open(await newDir());
     const { runner, calls } = recorder();
     await service(db, runner).wake(input());
 
@@ -434,7 +434,7 @@ describe("foreman episode service", () => {
   });
 
   it("seals on a completed final frame and records reply then outcome in that order", async () => {
-    const db = open(await newDir());
+    const db = await open(await newDir());
     const events: ForemanEpisodeEvent[] = [];
     const { runner } = recorder(() => Promise.resolve(completed("hello foreman")));
     const result = await service(db, runner, events).wake(input());
@@ -450,7 +450,7 @@ describe("foreman episode service", () => {
   });
 
   it("reports no-final when the stdout carries no final frame", async () => {
-    const db = open(await newDir());
+    const db = await open(await newDir());
     const { runner } = recorder(() =>
       Promise.resolve({ ok: true, stdout: `${JSON.stringify({ type: "status", text: "busy" })}\n`, stderr: "" }),
     );
@@ -462,7 +462,7 @@ describe("foreman episode service", () => {
   });
 
   it("reports incomplete when the final reason is not completed", async () => {
-    const db = open(await newDir());
+    const db = await open(await newDir());
     const { runner } = recorder(() =>
       Promise.resolve({ ok: true, stdout: `${JSON.stringify({ type: "final", reason: { kind: "error" }, text: "partial" })}\n`, stderr: "" }),
     );
@@ -473,7 +473,7 @@ describe("foreman episode service", () => {
   });
 
   it("reports runner-failed on a failed outcome without storing its message", async () => {
-    const db = open(await newDir());
+    const db = await open(await newDir());
     const events: ForemanEpisodeEvent[] = [];
     const { runner } = recorder(() => Promise.resolve(failed("EXIT_NONZERO: secret detail", undefined)));
     const result = await service(db, runner, events).wake(input());
@@ -486,7 +486,7 @@ describe("foreman episode service", () => {
 
   it("appends reclaimed only when the tree is gone", async () => {
     for (const descendants of ["alive", "unverified"] as const) {
-      const db = open(await newDir());
+      const db = await open(await newDir());
       const { runner } = recorder(() => Promise.resolve(failed("EXIT_NONZERO: survivor", descendants)));
       const result = await service(db, runner).wake(input());
 
@@ -497,7 +497,7 @@ describe("foreman episode service", () => {
   });
 
   it("redacts a token-shaped reply before it is stored", async () => {
-    const db = open(await newDir());
+    const db = await open(await newDir());
     const events: ForemanEpisodeEvent[] = [];
     const token = `sk-${"a".repeat(32)}`;
     expect(CREDENTIAL_SHAPES.some((shape) => new RegExp(shape.source, shape.flags).test(token))).toBe(true);
@@ -529,7 +529,7 @@ describe("foreman episode service", () => {
   });
 
   it("queues a second wake while a child is owned and runs it after", async () => {
-    const db = open(await newDir());
+    const db = await open(await newDir());
     const { promise: first, resolve: settleFirst } = deferred<RunOutcome>();
     const { runner, calls } = recorder((_request, _signal, index) =>
       index === 0 ? first : Promise.resolve(completed("second")),
@@ -557,7 +557,7 @@ describe("foreman episode service", () => {
   });
 
   it("a later archive append does not change the replay at the recorded cutoff", async () => {
-    const db = open(await newDir());
+    const db = await open(await newDir());
     const held = deferred<RunOutcome>();
     const { runner, calls } = recorder((_request, _signal, index) =>
       index === 0 ? held.promise : Promise.resolve(completed("second")),
@@ -591,7 +591,7 @@ describe("foreman episode service", () => {
   });
 
   it("a queued wake refused by stop still has its opened transition and event row", async () => {
-    const db = open(await newDir());
+    const db = await open(await newDir());
     const { runner, calls } = recorder((_request, signal) => {
       const { promise, resolve } = deferred<RunOutcome>();
       signal?.addEventListener("abort", () => resolve(failed("CANCELLED: requested", undefined)), { once: true });
@@ -618,7 +618,7 @@ describe("foreman episode service", () => {
   });
 
   it("stop aborts the owned child and waits for its result", async () => {
-    const db = open(await newDir());
+    const db = await open(await newDir());
     let aborted = false;
     const { promise: outcome, resolve: release } = deferred<RunOutcome>();
     const { runner } = recorder(() => outcome);
@@ -647,7 +647,7 @@ describe("foreman episode service", () => {
   });
 
   it("restarts the drain for a wake queued from the settling episode's continuation", async () => {
-    const db = open(await newDir());
+    const db = await open(await newDir());
     const held = deferred<RunOutcome>();
     const { runner, calls } = recorder((_request, _signal, index) =>
       index === 0 ? held.promise : Promise.resolve(completed(`reply-${index}`)),
@@ -678,7 +678,7 @@ describe("foreman episode service", () => {
   });
 
   it("a queued wake refused by the unreclaimed latch still has its opened transition and event row", async () => {
-    const db = open(await newDir());
+    const db = await open(await newDir());
     const held = deferred<RunOutcome>();
     const { runner, calls } = recorder((_request, _signal, index) =>
       index === 0 ? held.promise : Promise.resolve(completed("queued")),
@@ -701,7 +701,7 @@ describe("foreman episode service", () => {
   });
 
   it("refuses every later wake after an unreclaimed outcome", async () => {
-    const db = open(await newDir());
+    const db = await open(await newDir());
     const { runner, calls } = recorder(() => Promise.resolve(failed("EXIT_NONZERO: survivor", "unverified")));
     const episodes = service(db, runner);
 
@@ -717,7 +717,7 @@ describe("foreman episode service", () => {
   });
 
   it("resolves hub-stopping without a claim or a row when already stopped", async () => {
-    const db = open(await newDir());
+    const db = await open(await newDir());
     const events: ForemanEpisodeEvent[] = [];
     const { runner, calls } = recorder();
     const episodes = service(db, runner, events);
@@ -737,7 +737,7 @@ describe("foreman episode service", () => {
   });
 
   it("keeps token-shaped fixtures out of the archive, the bus and logs", async () => {
-    const db = open(await newDir());
+    const db = await open(await newDir());
     const events: ForemanEpisodeEvent[] = [];
     const token = `sk-${"b".repeat(32)}`;
     expect(CREDENTIAL_SHAPES.some((shape) => new RegExp(shape.source, shape.flags).test(token))).toBe(true);
@@ -772,7 +772,7 @@ describe("foreman episode service", () => {
   });
 
   it("redacts a subscriber failure's detail before it reaches the log", async () => {
-    const db = open(await newDir());
+    const db = await open(await newDir());
     const sentinel = `sk-${"c".repeat(32)}`;
     const calls: unknown[][] = [];
     const capture = (...args: unknown[]): void => {
@@ -802,7 +802,7 @@ describe("foreman episode service", () => {
   });
 
   it("the headless path holds the lease only while its child lives", async () => {
-    const db = open(await newDir());
+    const db = await open(await newDir());
     const lease = createChildLease();
     const { promise: outcome, resolve } = deferred<RunOutcome>();
     const { runner } = recorder(() => outcome);
@@ -823,7 +823,7 @@ describe("foreman episode service", () => {
   });
 
   it("a survivor reported by the runner latches the lease", async () => {
-    const db = open(await newDir());
+    const db = await open(await newDir());
     const lease = createChildLease();
     const { runner } = recorder(() => Promise.resolve(failed("EXIT_NONZERO: survivor", "alive")));
     const episodes = service(db, runner, [], lease);
@@ -835,7 +835,7 @@ describe("foreman episode service", () => {
   });
 
   it("refuses a hold handed off after stop and never starts its child", async () => {
-    const db = open(await newDir());
+    const db = await open(await newDir());
     const lease = createChildLease();
     // The service's own hold is watched so its release state is observed after the lease stops.
     const released: string[] = [];
@@ -881,7 +881,7 @@ describe("foreman episode service", () => {
   });
 
   it("records a pending acquire refused by stop as opened then refused", async () => {
-    const db = open(await newDir());
+    const db = await open(await newDir());
     const lease = createChildLease();
     const { runner, calls } = recorder();
     const episodes = service(db, runner, [], lease);
@@ -901,7 +901,7 @@ describe("foreman episode service", () => {
   });
 
   it("records a pending acquire refused by the latch as opened then refused", async () => {
-    const db = open(await newDir());
+    const db = await open(await newDir());
     const lease = createChildLease();
     const { runner, calls } = recorder();
     const episodes = service(db, runner, [], lease);
@@ -919,7 +919,7 @@ describe("foreman episode service", () => {
   });
 
   it("settles and latches an orphaned resident tree before a wake can launch", async () => {
-    const db = open(await newDir());
+    const db = await open(await newDir());
     const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], {
       detached: true,
       stdio: "ignore",
@@ -962,7 +962,7 @@ describe("foreman episode service", () => {
   });
 
   it("does not settle the resident episode the service holds before a wake", async () => {
-    const db = open(await newDir());
+    const db = await open(await newDir());
     const lease = createChildLease();
     const session: SdkSession = {
       pgid: 2_000_321,
@@ -1023,7 +1023,7 @@ describe("foreman episode service", () => {
   });
 
   it("a surviving orphan in another factory latches the shared lease before this wake launches", async () => {
-    const db = open(await newDir());
+    const db = await open(await newDir());
     const other = factoryId("factory-2");
     const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], {
       detached: true,
@@ -1064,7 +1064,7 @@ describe("foreman episode service", () => {
   });
 
   it("a surviving orphan in another factory raises the restart alarm before this wake launches", async () => {
-    const db = open(await newDir());
+    const db = await open(await newDir());
     const other = factoryId("factory-2");
     const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], {
       detached: true,
@@ -1099,7 +1099,7 @@ describe("foreman episode service", () => {
   });
 
   it("a surviving orphan in another factory blocks this factory's first resident turn", async () => {
-    const db = open(await newDir());
+    const db = await open(await newDir());
     const other = factoryId("factory-2");
     const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], {
       detached: true,
@@ -1159,7 +1159,7 @@ describe("foreman episode service", () => {
   });
 
   it("a later factory's resident construction does not settle this process's live episode", async () => {
-    const db = open(await newDir());
+    const db = await open(await newDir());
     const lease = createChildLease();
     const session: SdkSession = {
       pgid: 2_000_412,
@@ -1208,7 +1208,7 @@ describe("foreman episode service", () => {
 
 describe("C1 wake deferral", () => {
   it("a wake claimed while a resident episode is open starts no child", async () => {
-    const db = open(await newDir());
+    const db = await open(await newDir());
     const timers = timerHarness();
     const { episodes, calls } = residentService(db, session(() => Promise.resolve(answer())), { timers });
 
@@ -1231,7 +1231,7 @@ describe("C1 wake deferral", () => {
   });
 
   it("a deferred wake preempts an idle episode when its bound expires", async () => {
-    const db = open(await newDir());
+    const db = await open(await newDir());
     const timers = timerHarness();
     const { episodes, calls } = residentService(db, session(() => Promise.resolve(answer())), { timers });
 
@@ -1257,7 +1257,7 @@ describe("C1 wake deferral", () => {
   });
 
   it("a deferred wake waits for a turn in flight, then preempts", async () => {
-    const db = open(await newDir());
+    const db = await open(await newDir());
     const timers = timerHarness();
     const held = deferred<PromptOutcome>();
     const { episodes, calls } = residentService(db, session(() => held.promise), { timers });
@@ -1294,7 +1294,7 @@ describe("C1 wake deferral", () => {
   });
 
   it("a resident sealed by another cause releases its deferred wakes at the reclaim", async () => {
-    const db = open(await newDir());
+    const db = await open(await newDir());
     const timers = timerHarness();
     const { episodes, calls, target } = residentService(db, session(() => Promise.resolve(answer())), { timers });
 
@@ -1326,7 +1326,7 @@ describe("C1 wake deferral", () => {
   });
 
   it("a waiting human turn goes first after a reclaim when the wake's bound has not expired", async () => {
-    const db = open(await newDir());
+    const db = await open(await newDir());
     const timers = timerHarness();
     let prompts = 0;
     const sdk = session(() => {
@@ -1366,7 +1366,7 @@ describe("C1 wake deferral", () => {
   });
 
   it("a later same-factory wake stays behind the deferred queue while a human admission waits for the lease", async () => {
-    const db = open(await newDir());
+    const db = await open(await newDir());
     const timers = timerHarness();
     const lease = createChildLease();
     const { runner, calls } = recorder(() => Promise.resolve(completed("headless")));
@@ -1448,7 +1448,7 @@ describe("C1 wake deferral", () => {
   });
 
   it("stop voids every deferred wake with one controlled outcome row each", async () => {
-    const db = open(await newDir());
+    const db = await open(await newDir());
     const timers = timerHarness();
     const { episodes, calls } = residentService(db, session(() => Promise.resolve(answer())), { timers });
 
@@ -1477,7 +1477,7 @@ describe("C1 wake deferral", () => {
   });
 
   it("an expired wake takes the next slot ahead of a growth rotation's human replacement", async () => {
-    const db = open(await newDir());
+    const db = await open(await newDir());
     const timers = timerHarness();
     const lease = createChildLease();
     let openAtRun: boolean | undefined;
@@ -1560,7 +1560,7 @@ describe("C1 wake deferral", () => {
   });
 
   it("an expired wake is not stranded by a replacement when another factory owns the drain", async () => {
-    const db = open(await newDir());
+    const db = await open(await newDir());
     const timers = timerHarness();
     const lease = createChildLease();
     const B = factoryId("factory-b");
@@ -1681,7 +1681,7 @@ describe("C1 wake deferral", () => {
   });
 
   it("an expiry in a lease wait keeps its preemption to the replacement's first boundary", async () => {
-    const db = open(await newDir());
+    const db = await open(await newDir());
     const timers = timerHarness();
     const lease = createChildLease();
     let openAtRun: boolean | undefined;
@@ -1767,7 +1767,7 @@ describe("C1 wake deferral", () => {
   });
 
   it("an older same-factory wake does not clear a younger overdue wake's preemption", async () => {
-    const db = open(await newDir());
+    const db = await open(await newDir());
     const timers = timerHarness();
     const lease = createChildLease();
     const B = factoryId("factory-b");
@@ -1929,7 +1929,7 @@ describe("C1 wake deferral", () => {
   });
 
   it("stop during a delayed growth rotation refuses the waiting turn and starts no child", async () => {
-    const db = open(await newDir());
+    const db = await open(await newDir());
     const timers = timerHarness();
     const closing = deferred<TreeState>();
     let closes = 0;
@@ -1975,7 +1975,7 @@ describe("C1 wake deferral", () => {
   });
 
   it("stop closes lease admission before draining so a waiting resident cannot claim or launch", async () => {
-    const db = open(await newDir());
+    const db = await open(await newDir());
     const lease = createChildLease();
     const A = factoryId("factory-a");
     const B = factoryId("factory-b");
@@ -2027,7 +2027,7 @@ describe("C1 wake deferral", () => {
   });
 
   it("the deferral timer never starts a second child", async () => {
-    const db = open(await newDir());
+    const db = await open(await newDir());
     const timers = timerHarness();
     const held = deferred<RunOutcome>();
     let openAtRun: boolean | undefined;
@@ -2062,7 +2062,7 @@ describe("C1 wake deferral", () => {
   });
 
   it("one factory's expiry leaves another factory's resident and deadline intact", async () => {
-    const db = open(await newDir());
+    const db = await open(await newDir());
     const timers = timerHarness();
     const { runner, calls } = recorder(() => Promise.resolve(completed("headless")));
     const OTHER = factoryId("factory-2");
@@ -2127,7 +2127,7 @@ describe("C1 wake deferral", () => {
 
   it("a deferred wake redelivered after a restart answers duplicate", async () => {
     const dir = await newDir();
-    const first = open(dir);
+    const first = await open(dir);
     const timers = timerHarness();
     const before = residentService(first, session(() => Promise.resolve(answer())), { timers });
 
@@ -2143,7 +2143,7 @@ describe("C1 wake deferral", () => {
     first.close();
     dbs.splice(dbs.indexOf(first), 1);
 
-    const reopened = open(dir);
+    const reopened = await open(dir);
     const restarted = residentService(reopened, session(() => Promise.resolve(answer())), {
       timers: timerHarness(),
     });
@@ -2190,7 +2190,7 @@ describe("resident facade", () => {
   }
 
   it("counts a wake in flight until its episode settles", async () => {
-    const db = open(await newDir());
+    const db = await open(await newDir());
     let release!: (outcome: RunOutcome) => void;
     const held = new Promise<RunOutcome>((settle) => {
       release = settle;
@@ -2214,7 +2214,7 @@ describe("resident facade", () => {
   });
 
   it("turn forwards to the resident episode of that factory", async () => {
-    const db = open(await newDir());
+    const db = await open(await newDir());
     const log: string[] = [];
     const episodes = facade(db, log);
 
@@ -2227,7 +2227,7 @@ describe("resident facade", () => {
   });
 
   it("conversationState reads the resident turn and the resident is built once", async () => {
-    const db = open(await newDir());
+    const db = await open(await newDir());
     const log: string[] = [];
     const episodes = facade(db, log);
 
@@ -2238,7 +2238,7 @@ describe("resident facade", () => {
   });
 
   it("a turn after stop is refused hub-stopping without reaching the resident", async () => {
-    const db = open(await newDir());
+    const db = await open(await newDir());
     const log: string[] = [];
     const episodes = facade(db, log);
 
@@ -2252,7 +2252,7 @@ describe("resident facade", () => {
   });
 
   it("stop drains every resident episode", async () => {
-    const db = open(await newDir());
+    const db = await open(await newDir());
     const log: string[] = [];
     const episodes = facade(db, log);
 
@@ -2263,7 +2263,7 @@ describe("resident facade", () => {
   });
 
   it("without a resident target the turn surface is absent", async () => {
-    const db = open(await newDir());
+    const db = await open(await newDir());
     const { runner } = recorder();
     const episodes = createForemanEpisodeService({ db, runner, headlessArgs: HEADLESS_ARGS, now: () => NOW });
 
@@ -2274,7 +2274,7 @@ describe("resident facade", () => {
 
 describe("resident composition retry", () => {
   it("retries a failed composition on a later admission instead of caching the refusal", async () => {
-    const db = open(await newDir());
+    const db = await open(await newDir());
     const lease = createChildLease();
     const { runner } = recorder();
     let calls = 0;
@@ -2321,7 +2321,7 @@ describe("resident composition retry", () => {
 
 describe("trusted factory context", () => {
   it("refuses an unresolvable context before the claim, the child, or a prompt", async () => {
-    const db = open(await newDir());
+    const db = await open(await newDir());
     const { runner, calls } = recorder();
     const events: ForemanEpisodeEvent[] = [];
     const episodes = createForemanEpisodeService({
@@ -2390,7 +2390,7 @@ describe("carrier readiness after claim", () => {
   }
 
   it("writes one aborted outcome after an unproven carrier and never a reply", async () => {
-    const db = open(await newDir());
+    const db = await open(await newDir());
     const { runner, calls } = recorder(() =>
       Promise.resolve({
         ok: false as const,
@@ -2431,7 +2431,7 @@ describe("carrier readiness after claim", () => {
   });
 
   it("records the alarm without launching when the attempt directory cannot be created", async () => {
-    const db = open(await newDir());
+    const db = await open(await newDir());
     const { runner, calls } = recorder();
     const recorded: string[] = [];
     const episodes = createForemanEpisodeService({
@@ -2453,7 +2453,7 @@ describe("carrier readiness after claim", () => {
   it.each(["HOME_CHANGED", "LAUNCH_FAILED"] as const)(
     "routes a post-claim %s launch refusal through the carrier outcome",
     async (code) => {
-      const db = open(await newDir());
+      const db = await open(await newDir());
       const { runner } = recorder(() =>
         Promise.resolve({
           ok: false as const,
@@ -2490,7 +2490,7 @@ describe("carrier readiness after claim", () => {
   );
 
   it("keeps a missing interpreter out of the carrier outcome", async () => {
-    const db = open(await newDir());
+    const db = await open(await newDir());
     const { runner } = recorder(() =>
       Promise.resolve({
         ok: false as const,
@@ -2523,7 +2523,7 @@ describe("carrier readiness after claim", () => {
       ["CANCELLED", undefined],
       ["DESCENDANTS_ALIVE", "alive"],
     ] as const) {
-      const db = open(await newDir());
+      const db = await open(await newDir());
       const { runner } = recorder(() =>
         Promise.resolve({
           ok: false as const,
@@ -2554,7 +2554,7 @@ describe("carrier readiness after claim", () => {
 
 describe("validated launch composition", () => {
   it("launches the overlay admission read, not the replacement written while the lease is held", async () => {
-    const db = open(await newDir());
+    const db = await open(await newDir());
     const dir = await newDir();
     const tracked = PROFILE_PATCHES.headless;
     if (tracked === null) throw new Error("the tracked headless profile is missing");
@@ -2562,7 +2562,7 @@ describe("validated launch composition", () => {
     const overlay = join(dir, "foreman-headless.yml");
     writeFileSync(overlay, validated);
 
-    const generation = isolatedGeneration(dir);
+    const generation = await isolatedGeneration(dir);
     const contracts = contractsFor(generation);
     const normative = parseOverlayRows(loadOverlay(validated));
     const plugin = fileURLToPath(new URL("./dsh/profiles/factory-carrier-plugin.ts", import.meta.url));
@@ -2635,14 +2635,14 @@ describe("validated launch composition", () => {
   });
 
   it("routes a materialization failure through the post-claim carrier outcome without a child", async () => {
-    const db = open(await newDir());
+    const db = await open(await newDir());
     const dir = await newDir();
     const tracked = PROFILE_PATCHES.headless;
     if (tracked === null) throw new Error("the tracked headless profile is missing");
     const validated = readFileSync(tracked, "utf8");
     const overlay = join(dir, "foreman-headless.yml");
     writeFileSync(overlay, validated);
-    const generation = isolatedGeneration(dir);
+    const generation = await isolatedGeneration(dir);
     const contracts = contractsFor(generation);
     const normative = parseOverlayRows(loadOverlay(validated));
     const plugin = fileURLToPath(new URL("./dsh/profiles/factory-carrier-plugin.ts", import.meta.url));

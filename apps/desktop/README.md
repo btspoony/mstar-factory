@@ -45,8 +45,8 @@ Run from this directory; install the latest stable NSH first
 The local package is the acceptance artifact: `Contents/Info.plist` must keep
 `LSMinimumSystemVersion` 14.0, `LSUIElement` and bundle id `dev.42ch.mstar-factory`; the
 bundle must hold exactly one Mach-O; and the packaged `capabilities.json` must keep the
-`application` grant with normal/overlay windows while the filesystem, process and network
-grants stay empty. The `package` job in `.github/workflows/ci.yml` asserts exactly those
+`application` grant with normal/overlay windows, the filesystem grant at the host app-data
+root (`${dataDir}` for read and write), and empty process and network grants. The `package` job in `.github/workflows/ci.yml` asserts exactly those
 things. `tests/e2e/signed-updater.e2e.ts` adds the parts CI does not check — the payload
 scan and the packaged updater config — on a fresh local package, and
 `.agents/research/2026-12-10/native-shell-updater.md` records the measured bundle, its archive and the
@@ -84,15 +84,14 @@ own `active.cells` (queued or landing cells; a landed `READY` cell is finished a
 `active.pending` (landings awaiting recovery) and `active.episodes` (the episode service's count of
 queued, running and deferred wakes, human admissions and open resident episodes) — and touches
 nothing when it does. The episode count is the Hub's own, so an episode still running for a cell
-that is already `READY` defers the update too. The control pair is read from the absolute
-`MSTAR_HUB_STATE_DIR` this app process was started with, or from `<data dir>/hub-state` when the
-variable is unset: the Hub, the CLI and this app must resolve the same directory. Whichever path
-is selected must exist and be a readable directory before its missing control files may mean "no
-Hub": an absent, non-directory or unreadable association refuses `HUB_STATE_UNVERIFIED` and
-prepares nothing, so this app never installs over a Hub it cannot locate — the managed default is
-created by the Hub's first start (the in-app onboarding in I-000301 establishes it). An empty or
-relative `MSTAR_HUB_STATE_DIR` refuses `HUB_STATE_DIR_INVALID`. A Hub with a verifiable state
-directory is otherwise only treated as absent when
+that is already `READY` defers the update too. The control pair is read from `<data dir>/hub-state`,
+which the host resolves through `nsh_core::data_dir()`: the Hub, the CLI and this app must resolve
+the same directory, and no environment variable selects another one. That directory must exist and
+be a readable directory before its missing control files may mean "no Hub": an absent,
+non-directory or unreadable association refuses `HUB_STATE_UNVERIFIED` and prepares nothing, so
+this app never installs over a Hub it cannot locate — it is created by the Hub's first start (the
+in-app onboarding in I-000301 establishes it). A Hub with a verifiable state directory is
+otherwise only treated as absent when
 its recorded pid is dead and its port is closed; a timeout, a malformed `/status` or a live pid
 that says nothing refuses `HUB_CONTROL_UNVERIFIED`, so an unresponsive Hub is never installed
 over. An
@@ -156,10 +155,13 @@ outside that anchor are never deleted recursively. A new attempt moves the previ
 rollback helper started — so a preparation that fails earlier (a drain timeout, a refused backup,
 an unreadable bundle) leaves the last outcome visible as `rolled-back` instead of hiding it.
 
-Everything lives under `~/Library/Application Support/dev.42ch.mstar-factory/`: `hub-state/`
-used when the app has no `MSTAR_HUB_STATE_DIR` of its own (the Hub's supported state directory is
-the absolute value it was started with, read for `hub.pid` and `hub.port`; either directory must
-already exist and be readable) and `updates/`, which holds
+Everything lives under the host app-data directory (`~/Library/Application Support/dev.42ch.mstar-factory/`
+on the macOS development host): `hub-state/` (read for `hub.pid` and `hub.port`; it must already
+exist and be readable), `runtime/dsh/` for the managed dsh home, `locks/`, `logs/`, `artifacts/`
+and `updates/`. `src/app-data.ts` is the one resolver for those subpaths; it reads
+`process.dataDir` and has no environment, account-home or cwd fallback. The Hub prepares
+`runtime/dsh/` through its owned-Node helper and takes the snapshot lock as a directory under
+`locks/`, so neither path needs a descriptor in the application process. `updates/` holds
 the attempt's marker and health file, `backups/` while an attempt is open, `history/` of earlier
 rollback records, and `rollback.json` for the last restore. After a rollback the restored attempt keeps its
 own backup, and the failed copy beside the app, `updates/rollback.json` and `updates/history/`

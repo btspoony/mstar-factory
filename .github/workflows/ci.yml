@@ -23,8 +23,11 @@ jobs:
         run: pnpm --filter @mstar-factory/desktop typecheck
       - name: Design contract (runtime theme, hull tokens, DESIGN)
         run: pnpm --filter @mstar-factory/desktop design:check
-      - name: Desktop readiness tests
-        run: cd apps/desktop && nsh test src/readiness.test.ts
+      - name: Desktop readiness and app-data tests
+        run: |
+          cd apps/desktop
+          nsh test src/readiness.test.ts
+          nsh test src/app-data.test.ts
       - name: Desktop headless tests
         run: |
           cd apps/desktop
@@ -90,7 +93,7 @@ jobs:
           assert caps["windows"]["kinds"] == ["normal", "overlay"], caps["windows"]
           assert caps["windows"]["overlay"] is True, caps["windows"]
           assert caps["process"] == {"execute": [], "exit": False, "env": []}, caps["process"]
-          assert caps["fs"] == {"read": [], "write": []}, caps["fs"]
+          assert caps["fs"] == {"read": ["${dataDir}"], "write": ["${dataDir}"]}, caps["fs"]
           assert caps["network"] == {"hosts": [], "http": []}, caps["network"]
           PY
       - name: Archive and verify the local ad-hoc signed app

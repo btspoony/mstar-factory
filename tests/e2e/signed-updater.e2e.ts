@@ -125,7 +125,7 @@ describe.skipIf(process.platform !== "darwin")("the signed updater's packaged ap
     expect(JSON.parse(readFileSync(join(RESOURCES, "capabilities.json"), "utf8"))).toEqual({
       network: { hosts: [], http: [] },
       process: { execute: [], exit: false, env: [] },
-      fs: { read: [], write: [] },
+      fs: { read: ["${dataDir}"], write: ["${dataDir}"] },
       statusBar: false,
       clipboard: false,
       picker: false,

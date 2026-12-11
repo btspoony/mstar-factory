@@ -9,7 +9,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { assertDsh, guardedEnv, type DshTarget, type GuardOptions, type GuardReport } from "./dsh/guard.ts";
 import { DSH_PIN, type RunDsh } from "./dsh/pin.ts";
 import type { TreeChild, TreeExit, TreeOptions, TreeState } from "./dsh/process.ts";
-import { HomeOpenError, openHome, type HomeIdentity } from "./dsh/snapshot.ts";
+import { configureLockRoot, HomeOpenError, openHome, type HomeIdentity } from "./dsh/snapshot.ts";
 import {
   collectSignin,
   createSigninService,
@@ -1632,8 +1632,7 @@ describe("hub sign-in audit surfaces", () => {
     };
 
     const lock = mkdtempSync(join(tmpdir(), "mstar-signin-locks-"));
-    const previous = process.env["MSTAR_LOCK_DIR"];
-    process.env["MSTAR_LOCK_DIR"] = lock;
+    configureLockRoot(lock);
     try {
       const passed = prepare(DSH_PIN.version);
       await passed.f.watch.until(() => passed.f.scripts.length === 1);
@@ -1655,8 +1654,6 @@ describe("hub sign-in audit surfaces", () => {
       for (const run of [passed, refusedRun]) expect(accesses).toContain(run.f.home.dshHome.path);
       expect(accesses.filter((path) => basename(path) === CREDENTIAL)).toEqual([]);
     } finally {
-      if (previous === undefined) delete process.env["MSTAR_LOCK_DIR"];
-      else process.env["MSTAR_LOCK_DIR"] = previous;
       rmSync(lock, { recursive: true, force: true });
     }
   });

@@ -77,7 +77,7 @@ describe("recovery", () => {
     }
 
     // A lease is judged by its TTL, never by a pid: the dead hub's rows are still live.
-    const leasesDb = openLeaseDb(repo.stateDir);
+    const leasesDb = await openLeaseDb(repo.stateDir);
     db = leasesDb;
     const leases = cells.flatMap((cell) => listLeases(leasesDb, cell.id as CellId));
     expect(leases).toHaveLength(4);
