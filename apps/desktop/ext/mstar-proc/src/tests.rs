@@ -6,11 +6,11 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
-use crate::channel::{CHANNEL_FRAME_BYTES, channel_read, channel_write};
+use crate::channel::{CHANNEL_FRAME_BYTES, channel_read, channel_registered, channel_write};
 use crate::supervision::{
     HEADLESS_STDERR_BYTES, OUTPUT_LIMIT_BYTES, TreeState, await_exit, await_tree_gone, collect,
-    cwd, end_stdin, exec, exited, group_state_with, launch, now_ns, pid, read, tail_from_codepoint,
-    terminate, terminate_and_reclaim, tree_state, write_stdin,
+    cwd, end_stdin, exec, exited, group_state_with, handle_registered, launch, now_ns, pid, read,
+    tail_from_codepoint, terminate, terminate_and_reclaim, tree_state, write_stdin,
 };
 
 fn fixture(name: &str) -> String {
@@ -428,4 +428,108 @@ fn a_longer_channel_line_closes_the_channel() {
     assert_eq!(answer["closed"], true, "{answer}");
     assert_eq!(answer["reason"], "FRAME_TOO_LARGE", "{answer}");
     terminate(&handle, None);
+}
+
+#[test]
+fn a_collected_handle_is_retired_but_keeps_the_reader_gate() {
+    let (handle, _) = launched(json!({"command": fixture("exit-3.sh"), "deadlineMs": 5_000}));
+    assert_eq!(collected(&handle)["exit"]["code"], 3);
+    assert!(
+        !handle_registered(&handle),
+        "a collected handle releases its captures"
+    );
+    let again = json(&read(&handle, None));
+    assert_eq!(again["status"], "refused", "{again}");
+    assert_eq!(again["code"], "READER_EXISTS", "{again}");
+}
+
+#[test]
+fn a_terminated_handle_is_retired_and_keeps_its_exit() {
+    let (handle, _) = launched(json!({"command": fixture("sleep-30.sh"), "deadlineMs": 10_000}));
+    assert_eq!(json(&terminate(&handle, Some("SIGKILL"))), json!({}));
+    let exit = json(&exited(&handle));
+    assert_eq!(exit["signal"], "SIGKILL", "{exit}");
+    assert!(
+        !handle_registered(&handle),
+        "an observed terminated handle is retired"
+    );
+    assert_eq!(
+        json(&exited(&handle))["signal"],
+        "SIGKILL",
+        "the tombstone keeps the exit answerable"
+    );
+
+    let (handle, _) = launched(json!({"command": fixture("sleep-30.sh"), "deadlineMs": 10_000}));
+    let reclaimed = json(&terminate_and_reclaim(&handle));
+    assert_eq!(reclaimed["state"], "gone", "{reclaimed}");
+    assert!(!handle_registered(&handle), "a reclaimed handle is retired");
+}
+
+#[test]
+fn a_terminate_only_caller_does_not_leak_the_handle() {
+    let (handle, _) = launched(json!({"command": fixture("sleep-30.sh"), "deadlineMs": 10_000}));
+    terminate(&handle, None);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while handle_registered(&handle) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        !handle_registered(&handle),
+        "the reaper retires a terminated handle nobody collects"
+    );
+}
+
+#[test]
+fn channel_read_with_zero_timeout_drains_a_waiting_frame() {
+    let (handle, _, channel) = launched_channel(json!({
+        "command": fixture("channel-greet.sh"),
+        "channel": true,
+        "deadlineMs": 15_000,
+    }));
+    let channel = channel.expect("a channel handle");
+    let first = json(&channel_read(&channel, Some(5_000)));
+    assert_eq!(first, json!({"text": "one"}), "{first}");
+    let second = json(&channel_read(&channel, Some(0)));
+    assert_eq!(
+        second,
+        json!({"text": "two"}),
+        "a zero timeout drains the socket: {second}"
+    );
+    let third = json(&channel_read(&channel, Some(0)));
+    assert_eq!(third, json!({"timeout": true}), "{third}");
+    assert_eq!(json(&terminate(&handle, None)), json!({}));
+    assert!(
+        !channel_registered(&channel),
+        "terminate releases the channel"
+    );
+    let closed = json(&channel_read(&channel, Some(0)));
+    assert_eq!(closed, json!({"closed": true}), "{closed}");
+}
+
+#[test]
+fn a_settled_exit_releases_a_blocked_channel_reader() {
+    // The leader exits at once and its descendant holds descriptor 3, so only
+    // the settled-exit release can end the blocked read.
+    let (handle, _, channel) = launched_channel(json!({
+        "command": fixture("descendant.sh"),
+        "channel": true,
+        "deadlineMs": 20_000,
+    }));
+    let channel = channel.expect("a channel handle");
+    let started = Instant::now();
+    let answer = json(&channel_read(&channel, Some(8_000)));
+    assert_eq!(
+        answer,
+        json!({"closed": true}),
+        "released after the settle grace: {answer}"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(7),
+        "the release is bounded"
+    );
+    assert!(
+        !channel_registered(&channel),
+        "the released channel is deregistered"
+    );
+    let _ = terminate_and_reclaim(&handle);
 }

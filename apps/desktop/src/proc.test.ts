@@ -171,3 +171,17 @@ test("P2: collect stays pending while writeStdin and terminate answer", async ()
   );
   expect(collected.exit.signal).toBe("SIGKILL");
 });
+
+test("channelRead with a zero timeout drains a waiting frame", async () => {
+  const launched = await launch({
+    command: await fixture("channel-greet.sh"),
+    channel: true,
+    deadlineMs: 15_000,
+  });
+  const channel = launched.channel;
+  if (channel === undefined) throw new Error("launch answered no channel handle");
+  expect(parse<{ text: string }>(await proc.channelRead(channel, 5_000))).toEqual({ text: "one" });
+  expect(parse<{ text: string }>(await proc.channelRead(channel, 0))).toEqual({ text: "two" });
+  expect(parse(await proc.channelRead(channel, 0))).toEqual({ timeout: true });
+  await proc.terminate(launched.handle, "SIGKILL");
+});
