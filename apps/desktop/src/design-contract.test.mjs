@@ -17,6 +17,7 @@ const read = (path) => readFileSync(join(app, path), "utf8");
 const sources = () => [
   { path: "App.tsx", text: read("App.tsx") },
   { path: "src/components/ReadinessHull.tsx", text: read("src/components/ReadinessHull.tsx") },
+  { path: "src/components/PetDock.tsx", text: read("src/components/PetDock.tsx") },
 ];
 const manifest = () => JSON.parse(read("nsh.json"));
 const loadTheme = (path) => JSON.parse(readFileSync(resolve(app, path), "utf8"));

@@ -1,5 +1,5 @@
 import { expect, test } from "nsh/test";
-import { registerShortcut, shortcutState } from "./shortcut";
+import { createShortcutRegistration, registerShortcut, shortcutState } from "./shortcut";
 
 const noop = () => {};
 
@@ -53,4 +53,26 @@ test("reports a timeout, then adopts a late answer and clears its timer", async 
   await Promise.resolve();
   expect(shortcutState()).toBe("registered");
   expect(cancelled).toBe(true);
+});
+
+test("keeps two registrations' states independent", async () => {
+  const consoleReg = createShortcutRegistration();
+  const petReg = createShortcutRegistration();
+  const settled = () => () => {};
+
+  consoleReg.register("mod+alt+m", noop, {
+    register: () => Promise.resolve(true),
+    schedule: settled,
+  });
+  await Promise.resolve();
+  expect(consoleReg.state()).toBe("registered");
+  expect(petReg.state()).toBe("pending");
+
+  petReg.register("mod+alt+p", noop, {
+    register: () => Promise.resolve(false),
+    schedule: settled,
+  });
+  await Promise.resolve();
+  expect(petReg.state()).toBe("unavailable");
+  expect(consoleReg.state()).toBe("registered");
 });

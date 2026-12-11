@@ -1,12 +1,12 @@
 import { signal, type Accessor } from "nsh";
 import { GlobalShortcut } from "nsh/desktop";
 
-/** What the system made of the console shortcut. `unavailable` is provisional
+/** What the system made of a global shortcut. `unavailable` is provisional
  * when nothing answered in time, and final when the system refused it. */
 export type ShortcutState = "pending" | "registered" | "unavailable";
 
-/** How long the hull waits for the system's answer before reporting that it
- * has not answered; a late answer still replaces that provisional report. */
+/** How long a registration waits for the system's answer before reporting
+ * that it has not answered; a late answer still replaces that report. */
 export const REGISTER_SETTLE_MS = 3000;
 
 type Register = (shortcut: string, onPress: () => void) => Promise<boolean>;
@@ -24,32 +24,47 @@ const schedule: Schedule = (fire, ms) => {
   return () => clearTimeout(timer);
 };
 
-const state = signal<ShortcutState>("pending");
+/** One global-shortcut registration with its own reactive state. */
+export function createShortcutRegistration() {
+  const state = signal<ShortcutState>("pending");
+  return {
+    state: state as Accessor<ShortcutState>,
+    /** Asks the system for `keystroke` and records the answer: `registered`
+     * when it took it, `unavailable` when it refused it or did not answer in
+     * time. A system that answers after the timeout still replaces that
+     * provisional report with its real answer. */
+    register(keystroke: string, onPress: () => void, options: ShortcutOptions = {}): void {
+      const {
+        register = GlobalShortcut.register,
+        settleMs = REGISTER_SETTLE_MS,
+        schedule: settle = schedule,
+      } = options;
+      state.set("pending");
+      const cancel = settle(() => state.set("unavailable"), settleMs);
+      register(keystroke, onPress)
+        .then((taken) => {
+          // Also runs after the timeout fired: the answer is still the truth.
+          cancel();
+          state.set(taken ? "registered" : "unavailable");
+        })
+        .catch(() => {
+          cancel();
+          state.set("unavailable");
+        });
+    },
+  };
+}
+
+const consoleShortcut = createShortcutRegistration();
 
 /** What the system made of the console shortcut (reactive). */
-export const shortcutState: Accessor<ShortcutState> = state;
+export const shortcutState: Accessor<ShortcutState> = consoleShortcut.state;
 
-/** Asks the system for `keystroke` and records the answer: `registered` when
- * it took it, `unavailable` when it refused it or did not answer in time. A
- * system that answers after the timeout replaces the provisional
- * `unavailable` with its real answer. */
+/** Registers a shortcut on the console's own registration. */
 export function registerShortcut(
   keystroke: string,
   onPress: () => void,
   options: ShortcutOptions = {},
 ): void {
-  const { register = GlobalShortcut.register, settleMs = REGISTER_SETTLE_MS, schedule: settle = schedule } =
-    options;
-  state.set("pending");
-  const cancel = settle(() => state.set("unavailable"), settleMs);
-  register(keystroke, onPress)
-    .then((taken) => {
-      // Also runs after the timeout fired: the answer is still the truth.
-      cancel();
-      state.set(taken ? "registered" : "unavailable");
-    })
-    .catch(() => {
-      cancel();
-      state.set("unavailable");
-    });
+  consoleShortcut.register(keystroke, onPress, options);
 }

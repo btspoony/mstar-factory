@@ -1,0 +1,23 @@
+{
+  "name": "pet-overlay-probe",
+  "id": "com.mstar-factory.desktop.probe.petoverlay",
+  "version": "0.0.0",
+  "build": 1,
+  "theme": "../../theme.json",
+  "appearance": "system",
+  "macos": {
+    "activationPolicy": "accessory"
+  },
+  "application": {
+    "quitMode": "explicit"
+  },
+  "capabilities": {
+    "application": true,
+    "windows": {
+      "kinds": ["normal", "overlay"],
+      "levels": ["normal", "aboveDock"],
+      "overlay": true,
+      "max": 1
+    }
+  }
+}
