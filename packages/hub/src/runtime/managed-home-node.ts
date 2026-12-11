@@ -92,7 +92,14 @@ interface HelperAnswer {
 export async function runManagedHomeHelper(request: ManagedHomeRequest): Promise<ManagedHomePrepared> {
   const helper = fileURLToPath(new URL("./managed-home-node.ts", import.meta.url));
   return await new Promise<ManagedHomePrepared>((settle) => {
-    const child = spawn(process.execPath, [helper], { stdio: ["pipe", "pipe", "pipe"] });
+    // The helper is not an application child: it gets no loader/interpreter hooks from this process,
+    // so an observer installed for dsh cannot run twice or alter the ownership proof.
+    const env = { ...process.env };
+    delete env["NODE_OPTIONS"];
+    delete env["NODE_PATH"];
+    delete env["LD_PRELOAD"];
+    delete env["DYLD_INSERT_LIBRARIES"];
+    const child = spawn(process.execPath, [helper], { env, stdio: ["pipe", "pipe", "pipe"] });
     let stdout = "";
     let stderr = "";
     child.stdout.setEncoding("utf8").on("data", (chunk: string) => {

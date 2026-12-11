@@ -606,7 +606,8 @@ export async function runCli(
         const teardown = await cancel();
         const detail = teardown.notes.length === 0 ? "" : `; teardown: ${teardown.notes.join("; ")}`;
         const message = cause instanceof Error ? cause.message : String(cause);
-        throw new Error(`${message}${detail}`, { cause });
+        const captured = redact(Buffer.concat([...stdout, ...stderr]).toString("utf8")).slice(-4_000);
+        throw new Error(`${message}${detail}${captured === "" ? "" : `; output: ${captured}`}`, { cause });
       }
       if (ready === "timeout") {
         const teardown = await cancel();
@@ -759,6 +760,7 @@ function serveEnv(
     ...process.env,
     MSTAR_HUB_STATE_DIR: stateDir,
     MSTAR_DSH_HOME: options.dshHome,
+    MSTAR_LOCK_DIR: join(dirname(stateDir), "locks"),
     MSTAR_HUB_PORT: String(options.port ?? 0),
   };
 }

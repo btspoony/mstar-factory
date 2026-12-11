@@ -5,7 +5,7 @@
  * or creating `state/runtime`; the owned installer itself is proven by `owned-runtime.e2e.ts`.
  */
 import { mkdirSync } from "node:fs";
-import { dirname } from "node:path";
+import { dirname, isAbsolute, join, resolve } from "node:path";
 import {
   NODE_RUNTIME_PIN,
   resolveNodeTarget,
@@ -35,7 +35,22 @@ function injectedRuntime(options: NodeRuntimeOptions): NodeRuntimeResult {
 }
 
 if (process.argv[2] === "serve") {
-  process.exitCode = await serveMain({ assertRuntime: true, installNode: async (options) => injectedRuntime(options) });
+  // This driver is the test's CLI boundary: it resolves the environment once and passes explicit
+  // paths, exactly as `hub serve` does.
+  const stateDir = process.env.MSTAR_HUB_STATE_DIR;
+  const dshHome = process.env.MSTAR_DSH_HOME;
+  const lockDir =
+    process.env.MSTAR_LOCK_DIR ??
+    (stateDir === undefined || !isAbsolute(stateDir) ? undefined : join(dirname(resolve(stateDir)), "locks"));
+  const validationHomeRoot = process.env.MSTAR_TEST_VALIDATION_HOME_ROOT;
+  process.exitCode = await serveMain({
+    assertRuntime: true,
+    installNode: async (options) => injectedRuntime(options),
+    ...(stateDir === undefined ? {} : { stateDir }),
+    ...(dshHome === undefined ? {} : { dshHome }),
+    ...(lockDir === undefined ? {} : { lockDir }),
+    ...(validationHomeRoot === undefined ? {} : { validationHomeRoot }),
+  });
 } else {
   process.stderr.write("usage: serve-driver.ts serve\n");
   process.exitCode = 2;

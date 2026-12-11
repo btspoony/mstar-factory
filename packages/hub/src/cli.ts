@@ -1,6 +1,6 @@
 import { readFileSync, realpathSync } from "node:fs";
 import { readFile } from "node:fs/promises";
-import { isAbsolute, resolve } from "node:path";
+import { dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 // A `.ts` specifier keeps `node cli.ts` runnable: Node's type stripping does not map `./x.js` to
 // `./x.ts`. The package tsconfig allows it (it is already `noEmit`).
@@ -228,7 +228,11 @@ export async function cli(
   if (name === "serve" && target === undefined) {
     const stateDir = process.env.MSTAR_HUB_STATE_DIR;
     const dshHome = process.env.MSTAR_DSH_HOME;
-    const lockDir = process.env.MSTAR_LOCK_DIR;
+    // The app-data layout puts locks beside the state directory. The explicit override wins; a
+    // state directory that is absent or not absolute keeps no derived lock, so startup refuses it.
+    const lockDir =
+      process.env.MSTAR_LOCK_DIR ??
+      (stateDir === undefined || !isAbsolute(stateDir) ? undefined : join(dirname(resolve(stateDir)), "locks"));
     return serve({
       assertRuntime: true,
       ...(stateDir === undefined ? {} : { stateDir }),
