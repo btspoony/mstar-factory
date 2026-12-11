@@ -34,7 +34,7 @@ The factory is one production line with one head. Its layers are fixed as follow
 
 **The superseded designs are closed.** P42 `mstar-proc`, the P42 fd-3 private channel, the P43 app-to-MCP escalation callback over that channel, and P43's custom process supervision are not the target and must not be reintroduced. The cleanup change removes the merged `mstar-proc` module and its channel: no new caller, no new capability. P43's in-process hosting decision is unaffected and remains governed by the single-process record; only its supervision and channel halves are dropped. A tool process that DSH starts reaches the Factory through the Hub API and its own admission rule, never through a factory-private descriptor.
 
-**Configuration and persistence.** Declarative factory definition and runtime state are separate, adopting the Open Factory split recorded in `proposed/architecture/2026-12-11-advisory-scorers-and-benchmarks.md`: `.mstar/factory.yaml` (the repository provisioning protocol), the per-work-order charter, and the roles, skills and evaluation definitions are tracked and reviewable; claims, leases, plans, iterations, reviews, scores and runs are runtime-owned. The YAML is a definition, never a runtime authority, and there is no second configuration source of truth. App-level preferences are not factory configuration. The current Node Hub is the legacy counter-example: factory identity in `<app-data>/hub-state/hub-state.sqlite` (`factories`: `factory_id`, `name`, `charterPath`, `runState`) and per-factory business state in `<factoryDir>/notepad.sqlite` both run on Node's built-in `node:sqlite`, which NSH does not expose, so that code cannot run in the NSH application runtime and is to be removed. Runtime paths come from the app-data root plus explicit `stateDir`, `dshHome` and `lockDir` host inputs; only the standalone CLI resolves flags or environment variables. If the target needs a transactional SQLite store, it requires an approved native NSH adapter; the carrier decision is open, SQLite through Node is not assumed, and a transactional store would hold business state and the ledger, not Mindcore or user configuration.
+**Configuration and persistence.** Declarative factory definition and runtime state are separate, adopting the Open Factory split recorded in `proposed/architecture/2026-12-11-advisory-scorers-and-benchmarks.md`: `.mstar/factory.yaml` (the repository provisioning protocol), the per-work-order charter, and the roles, skills and evaluation definitions are tracked and reviewable; claims, leases, plans, iterations, reviews, scores and runs are runtime-owned. The YAML is a definition, never a runtime authority, and there is no second configuration source of truth. App-level preferences are not factory configuration. The current Node Hub is the legacy counter-example: factory identity in `<app-data>/hub-state/hub-state.sqlite` (`factories`: `factory_id`, `name`, `charterPath`, `runState`) and per-factory business state in `<factoryDir>/notepad.sqlite` both run on Node's built-in `node:sqlite`, which NSH does not expose, so that code cannot run in the NSH application runtime and is to be removed. Runtime paths come from the app-data root plus explicit `stateDir`, `dshHome` and `lockDir` host inputs; only the standalone CLI resolves flags or environment variables. SQLite is the decided store: one file owned by the application, with one writer; NSH runtime access is via the Rust native binding (`mstar-store`), and the Node `node:sqlite` code is legacy and must be removed. A transactional store holds business state and the ledger, not Mindcore or user configuration.
 
 ## Alternatives considered
 
@@ -56,9 +56,11 @@ Positive:
 - The Hub and the pet stay thin surfaces; a new interaction surface is an adapter, not a new backend.
 - Mindcore can evolve on its own schedule without blocking the line.
 - Declarative factory definitions are tracked and reviewable; runtime state stays runtime-owned, with no second configuration authority.
+- One SQLite file remains the durable store with one writer; NSH reaches it through the thin Rust binding (`mstar-store`).
 
 Migration obligations:
 
+- The Node `node:sqlite` callers move to `mstar-store`; no second writer and no second database.
 - The cleanup change removes `mstar-proc` and its fd-3 channel; no caller is cut over to it.
 - No new frame codec, descriptor protocol or escalation callback is added.
 - Any code that spawns, watches or kills a worker must go through the external HC program (`hc`); the Factory owns no adapter.
@@ -71,7 +73,7 @@ Migration obligations:
 - **The Foreman's tool-host route is undecided.** Until the Hub adapter is chosen, a dsh-started tool process has no sanctioned route to the Factory; the fallback is a reduced tool surface, not a new private channel.
 - **Residue invites regression.** Until the cleanup change merges, `mstar-proc` and its channel remain in the tree and may attract callers; the cleanup removes them, and the acceptance criteria guard the interval.
 - **Mindcore's read path is unowned.** A Foreman turn that reads memory creates a runtime dependency; the boundary says memory may degrade independently, but the exact read path is still open.
-- **The transactional store carrier is unowned.** NSH exposes no `node:sqlite`, and the legacy Node SQLite modules cannot run in the application runtime. If the target needs SQLite, an approved native NSH adapter is a prerequisite; a Node path is not a fallback.
+- **The legacy Node SQLite path is still live until the Rust binding is wired.** NSH cannot run `node:sqlite`, so the migration is a prerequisite, not an option; the store must not grow a second writer during it.
 - **The declarative/runtime seam can drift.** Treating `.mstar/factory.yaml` or the charter as runtime state, or adding a second config file, would create the authority this record forbids; tracked definitions stay read-only to the runtime.
 
 ## Acceptance criteria
@@ -85,7 +87,7 @@ Migration obligations:
 - A dsh-started tool process reaches the Factory through the Hub API; no factory-private descriptor path exists, and an unreachable API reduces the tool surface rather than opening a channel.
 - Mindcore is not imported by the Factory business store, and a Mindcore failure leaves order, gate and approval operations working.
 - A restart of the application leaves worker terminals alive in the owner's HC core; the Factory re-attaches by `cell_id` and creates no duplicate terminal.
-- The application graph resolves runtime paths from app data and explicit host inputs, reads no path environment variable, and has no production `node:sqlite` import under NSH.
+- The application graph resolves runtime paths from app data and explicit host inputs, reads no path environment variable, and has no production `node:sqlite` import under NSH; SQLite access goes through the Rust native binding (`mstar-store`).
 - A tracked definition (`.mstar/factory.yaml` or a charter) is read-only to the runtime; no runtime state is written back, and no second configuration file is introduced.
 - The spec `.agents/specs/architecture/foreman-dsh-hc-boundary.md` and this record agree on every role and boundary; a change to one updates the other.
 
