@@ -2,7 +2,7 @@
 
 Status: proposed — awaiting owner approval of evaluation scope and the tracked definition location; no implementation is authorized.
 Date: 2026-12-11
-Related: `.mstar/projects/_default/research/2026-12-11-open-factory-spec-evaluation.md` (control checkout; gitignored)
+Related: `docs/research/open-factory-spec-evaluation.md`
 
 ## Problem
 
