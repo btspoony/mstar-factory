@@ -466,16 +466,28 @@ fn a_terminated_handle_is_retired_and_keeps_its_exit() {
 }
 
 #[test]
-fn a_terminate_only_caller_does_not_leak_the_handle() {
-    let (handle, _) = launched(json!({"command": fixture("sleep-30.sh"), "deadlineMs": 10_000}));
-    terminate(&handle, None);
-    let deadline = Instant::now() + Duration::from_secs(3);
-    while handle_registered(&handle) && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(20));
+fn a_terminated_handle_still_collects_its_output() {
+    let (handle, _) = launched(json!({
+        "command": fixture("stdout-then-sleep.sh"),
+        "deadlineMs": 15_000,
+    }));
+    // Wait for the fixture's own output instead of a guessed delay: the
+    // sequential terminate then collect must keep what was already captured.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !crate::supervision::stdout_waiting(&handle) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
     }
     assert!(
+        crate::supervision::stdout_waiting(&handle),
+        "the fixture wrote before termination"
+    );
+    assert_eq!(json(&terminate(&handle, Some("SIGKILL"))), json!({}));
+    let collected = collected(&handle);
+    assert_eq!(collected["stdout"], "ready\n", "{collected}");
+    assert_eq!(collected["exit"]["signal"], "SIGKILL", "{collected}");
+    assert!(
         !handle_registered(&handle),
-        "the reaper retires a terminated handle nobody collects"
+        "the collect retires the handle"
     );
 }
 
