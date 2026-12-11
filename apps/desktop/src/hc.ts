@@ -202,9 +202,12 @@ function refusalOrOk(value: unknown): HcRefusal | "ok" | null {
   if (typeof answer.reason !== "string") return null;
   const detail = answer.detail;
   if (detail !== undefined && typeof detail !== "string") return null;
+  // The core's own text never reaches a person: only the fixed copy for the
+  // validated code is forwarded.
+  const reason = HC_REFUSAL_REASONS[answer.code];
   return detail === undefined
-    ? { status: "unavailable", code: answer.code, reason: answer.reason }
-    : { status: "unavailable", code: answer.code, reason: answer.reason, detail };
+    ? { status: "unavailable", code: answer.code, reason }
+    : { status: "unavailable", code: answer.code, reason, detail };
 }
 
 function isRefusalCode(code: string): code is HcRefusalCode {
@@ -214,12 +217,14 @@ function isRefusalCode(code: string): code is HcRefusalCode {
 function stringLabels(value: unknown): Record<string, string> | null {
   const object = fieldsOf(value);
   if (!object) return null;
-  const kept: Record<string, string> = {};
+  const entries: [string, string][] = [];
   for (const [key, label] of Object.entries(object)) {
     if (typeof label !== "string") return null;
-    kept[key] = label;
+    entries.push([key, label]);
   }
-  return kept;
+  // `Object.fromEntries` defines own data properties, so a `__proto__` label
+  // stays a label instead of reaching the inherited setter.
+  return Object.fromEntries(entries);
 }
 
 function malformed(): HcRefusal {

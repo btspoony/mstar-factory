@@ -28,8 +28,30 @@ case "$mode" in
     echo '{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"unsupported_generation","data":{"kind":"unsupported_generation"}}}'
     exit 0
     ;;
+  null-error)
+    echo '{"jsonrpc":"2.0","id":1,"error":null}'
+    exit 0
+    ;;
+  bad-error)
+    echo '{"jsonrpc":"2.0","id":1,"error":{"code":"-32000","message":"unsupported_generation"}}'
+    exit 0
+    ;;
   old)
     hello '{"generation":1,"version":"0.1.21","core":{"id":"fake","name":"fake"},"framed":false,"methods":["hello","terminal.list"],"features":[]}'
+    ;;
+  prerelease)
+    hello '{"generation":1,"version":"0.1.22-rc.1","core":{"id":"fake","name":"fake"},"framed":false,"methods":["hello","terminal.list"],"features":[]}'
+    ;;
+  garbage)
+    hello '{"generation":1,"version":"0.1.22garbage","core":{"id":"fake","name":"fake"},"framed":false,"methods":["hello","terminal.list"],"features":[]}'
+    ;;
+  floor)
+    hello '{"generation":1,"version":"0.1.22","core":{"id":"fake","name":"fake"},"framed":false,"methods":["hello","terminal.list"],"features":[]}'
+    ;;
+  noread)
+    # Answers `hello`, then never reads stdin again.
+    hello '{"generation":1,"version":"0.1.23","core":{"id":"fake","name":"fake"},"framed":false,"methods":["hello","terminal.list"],"features":[]}'
+    while :; do :; done
     ;;
   *)
     hello '{"generation":1,"version":"0.1.23","core":{"id":"fake","name":"fake"},"framed":false,"methods":["hello","terminal.list"],"features":[]}'
@@ -45,6 +67,16 @@ esac
 case "$mode" in
   malformed)
     printf 'this is not a JSON-RPC message\n'
+    ;;
+  flood)
+    i=0
+    while [ "$i" -lt 5000 ]; do
+      echo '{"jsonrpc":"2.0","id":99,"result":{}}'
+      i=$((i+1))
+    done
+    ;;
+  null-list-error)
+    echo '{"jsonrpc":"2.0","id":2,"error":null}'
     ;;
   refuse)
     refuse '{"code":-32000,"message":"refused","data":{"kind":"invalid_labels"}}'

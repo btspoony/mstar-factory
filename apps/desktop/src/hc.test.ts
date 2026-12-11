@@ -70,26 +70,49 @@ test("a list refusal keeps the core's kind as detail", () => {
   expect(parsed.detail).toBe("invalid_labels");
 });
 
-test("every frozen refusal code is accepted", () => {
+test("every frozen refusal code carries its fixed copy", () => {
   const codes = [
     "HC_BINARY_NOT_FOUND",
     "HC_CORE_UNREACHABLE",
     "HC_CORE_UNSUPPORTED",
     "HC_RESPONSE_MALFORMED",
     "HC_LIST_REFUSED",
-  ];
+  ] as const;
   for (const code of codes) {
     const parsed = refusal(
       parseVersion(
-        JSON.stringify({
-          status: "unavailable",
-          code,
-          reason: HC_REFUSAL_REASONS[code as keyof typeof HC_REFUSAL_REASONS],
-        }),
+        JSON.stringify({ status: "unavailable", code, reason: "arbitrary text" }),
       ),
     );
     expect(parsed.code).toBe(code);
+    expect(parsed.reason).toBe(HC_REFUSAL_REASONS[code]);
   }
+});
+
+test("the native seam cannot smuggle arbitrary refusal copy", async () => {
+  const fake: NativeHcModule = {
+    version: async () => "",
+    list: async () =>
+      JSON.stringify({
+        status: "unavailable",
+        code: "HC_LIST_REFUSED",
+        reason: "arbitrary text",
+      }),
+  };
+  const parsed = refusal(await list("/opt/hc", {}, fake));
+  expect(parsed.code).toBe("HC_LIST_REFUSED");
+  expect(parsed.reason).toBe(HC_REFUSAL_REASONS.HC_LIST_REFUSED);
+});
+
+test("a __proto__ label survives the list round trip", () => {
+  const answer = parseList(
+    '{"status":"ok","terminals":[{"address":"t7","labels":{"__proto__":"owner","factory_id":"f1"},"state":"live"}]}',
+  );
+  if (answer.status !== "ok") throw new Error("expected a list");
+  const labels = answer.terminals[0]?.labels ?? {};
+  expect(Object.prototype.hasOwnProperty.call(labels, "__proto__")).toBe(true);
+  expect(labels["__proto__"]).toBe("owner");
+  expect(labels.factory_id).toBe("f1");
 });
 
 test("malformed JSON fails closed", () => {

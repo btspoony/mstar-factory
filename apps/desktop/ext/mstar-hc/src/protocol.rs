@@ -5,14 +5,15 @@
 //! an explicit environment: only the path variables the core's own socket and
 //! config resolution reads (`HOME`, `TMPDIR`, `XDG_*`) are passed, so the app's
 //! environment — including `HC_SESSION` and `HC_SOCKET` — is not inherited.
-//! Reads are bounded per reply line and per answer, and the child is killed as
-//! soon as the answer is read.
+//! Reads are bounded per reply line and per queued reply, each request is
+//! written on its own thread so one deadline covers delivery and the answer,
+//! and the child is killed as soon as the answer is read.
 
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::Path;
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::time::Duration;
 
@@ -24,6 +25,8 @@ const MIN_VERSION: (u64, u64, u64) = (0, 1, 22);
 const ANSWER_BOUND: Duration = Duration::from_secs(3);
 /// The longest reply line this port reads.
 const MAX_LINE: usize = 1024 * 1024;
+/// The most replies a session can need: one per request it sends.
+const MAX_QUEUED: usize = 2;
 
 pub const HC_BINARY_NOT_FOUND: &str = "HC_BINARY_NOT_FOUND";
 pub const HC_CORE_UNREACHABLE: &str = "HC_CORE_UNREACHABLE";
@@ -146,21 +149,35 @@ fn listed(session: &mut Session, labels: &BTreeMap<String, String>) -> Result<Ve
         .collect()
 }
 
-/// `major.minor.patch`, ignoring a leading `v` and any suffix on `patch`.
+/// `major.minor.patch`, with an optional leading `v`: exactly three numeric
+/// parts and nothing else, as the supported release format has no suffix.
 fn parse_version(text: &str) -> Option<(u64, u64, u64)> {
-    let mut parts = text.trim_start_matches('v').split('.');
-    let major = numeric_prefix(parts.next()?)?;
-    let minor = numeric_prefix(parts.next()?)?;
-    let patch = numeric_prefix(parts.next()?)?;
+    let text = text.strip_prefix('v').unwrap_or(text);
+    let mut parts = text.split('.');
+    let major = number(parts.next()?)?;
+    let minor = number(parts.next()?)?;
+    let patch = number(parts.next()?)?;
+    if parts.next().is_some() {
+        return None;
+    }
     Some((major, minor, patch))
 }
 
-fn numeric_prefix(part: &str) -> Option<u64> {
-    let end = part.bytes().take_while(u8::is_ascii_digit).count();
-    if end == 0 {
+fn number(part: &str) -> Option<u64> {
+    if part.is_empty() || !part.bytes().all(|byte| byte.is_ascii_digit()) {
         return None;
     }
-    part[..end].parse().ok()
+    part.parse().ok()
+}
+
+/// Whether `error` is a JSON-RPC 2.0 error object: an integer `code` and a
+/// string `message`.
+fn error_object(error: &Value) -> bool {
+    let Some(object) = error.as_object() else {
+        return false;
+    };
+    object.get("code").is_some_and(Value::is_i64)
+        && object.get("message").is_some_and(Value::is_string)
 }
 
 fn kind_of(error: &Value) -> Option<String> {
@@ -226,17 +243,19 @@ enum Line {
     Closed,
 }
 
-/// One `hc connect` child: its stdin, the reader thread's bounded lines, and
-/// the kill on drop.
+/// One `hc connect` child: its request queue, the reader thread's bounded
+/// lines, and the kill on drop.
 struct Session {
     child: Child,
-    stdin: Option<ChildStdin>,
+    requests: mpsc::Sender<String>,
     lines: Receiver<Line>,
 }
 
 impl Session {
     fn open(hc_path: &str) -> Result<Self, Refusal> {
-        if !is_executable(hc_path) {
+        // Only the checked absolute path may launch: a relative or bare name
+        // can resolve to a different file at spawn time.
+        if !Path::new(hc_path).is_absolute() || !is_executable(hc_path) {
             return Err(Refusal::new(HC_BINARY_NOT_FOUND, BINARY_NOT_FOUND));
         }
         let mut command = Command::new(hc_path);
@@ -274,13 +293,35 @@ impl Session {
                 },
             )
         })?;
-        let stdin = child.stdin.take();
-        let stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| Refusal::new(HC_CORE_UNREACHABLE, CORE_UNREACHABLE))?;
-        let (sender, lines) = mpsc::channel();
-        std::thread::Builder::new()
+        let stdin = match child.stdin.take() {
+            Some(stdin) => stdin,
+            None => return Err(ended(child)),
+        };
+        let stdout = match child.stdout.take() {
+            Some(stdout) => stdout,
+            None => return Err(ended(child)),
+        };
+        // Requests are written on their own thread: a core that stops reading
+        // its stdin then cannot block the caller past its reply deadline.
+        let (requests, pending) = mpsc::channel::<String>();
+        let writer = std::thread::Builder::new()
+            .name("mstar-hc-writer".into())
+            .spawn(move || {
+                let mut stdin = stdin;
+                for request in pending {
+                    if writeln!(stdin, "{request}")
+                        .and_then(|_| stdin.flush())
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            });
+        if writer.is_err() {
+            return Err(ended(child));
+        }
+        let (sender, lines) = mpsc::sync_channel(MAX_QUEUED);
+        let reader = std::thread::Builder::new()
             .name("mstar-hc-reader".into())
             .spawn(move || {
                 let mut reader = BufReader::new(stdout);
@@ -299,32 +340,37 @@ impl Session {
                         },
                         Err(_) => Line::Closed,
                     };
-                    let closed = matches!(next, Line::Closed);
-                    if sender.send(next).is_err() || closed {
+                    // Any line that is not a reply ends the exchange: queue it
+                    // once for the caller's refusal and read no further.
+                    let last = !matches!(next, Line::Text(_));
+                    if sender.send(next).is_err() || last {
                         break;
                     }
                 }
-            })
-            .map_err(|_| Refusal::new(HC_CORE_UNREACHABLE, CORE_UNREACHABLE))?;
+            });
+        if reader.is_err() {
+            return Err(ended(child));
+        }
         Ok(Self {
             child,
-            stdin,
+            requests,
             lines,
         })
     }
 
-    /// Writes one request and reads the one reply that answers it.
+    /// Queues one request and reads the one reply that answers it.
     fn call(&mut self, id: u64, method: &str, params: Value) -> Result<Reply, Refusal> {
         let request = json!({
             "jsonrpc": "2.0",
             "id": id,
             "method": method,
             "params": params,
-        });
-        let stdin = self.stdin.as_mut().ok_or_else(unreachable)?;
-        writeln!(stdin, "{request}")
-            .and_then(|_| stdin.flush())
-            .map_err(|_| unreachable())?;
+        })
+        .to_string();
+        // The deadline below covers delivery too, since the writer thread runs
+        // beside it. One session sends at most two requests, so this queue
+        // cannot grow past them.
+        self.requests.send(request).map_err(|_| unreachable())?;
         let line = match self.lines.recv_timeout(ANSWER_BOUND) {
             Ok(Line::Text(line)) => line,
             Ok(Line::TooLong | Line::Invalid) => return Err(malformed()),
@@ -341,7 +387,7 @@ impl Session {
         }
         match (object.get("result"), object.get("error")) {
             (Some(result), None) => Ok(Reply::Result(result.clone())),
-            (None, Some(error)) => Ok(Reply::Error(error.clone())),
+            (None, Some(error)) if error_object(error) => Ok(Reply::Error(error.clone())),
             _ => Err(malformed()),
         }
     }
@@ -355,6 +401,13 @@ impl Drop for Session {
 }
 
 fn unreachable() -> Refusal {
+    Refusal::new(HC_CORE_UNREACHABLE, CORE_UNREACHABLE)
+}
+
+/// Ends a child that cannot be handed to a session.
+fn ended(mut child: Child) -> Refusal {
+    let _ = child.kill();
+    let _ = child.wait();
     Refusal::new(HC_CORE_UNREACHABLE, CORE_UNREACHABLE)
 }
 
@@ -373,5 +426,29 @@ fn is_executable(path: &str) -> bool {
     #[cfg(not(unix))]
     {
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_version;
+
+    #[test]
+    fn versions_are_parsed_strictly() {
+        for (text, expected) in [
+            ("0.1.22", Some((0, 1, 22))),
+            ("v0.1.23", Some((0, 1, 23))),
+            ("1.4.0", Some((1, 4, 0))),
+            ("0.1.22-rc.1", None),
+            ("0.1.22garbage", None),
+            ("0.1.21.1", None),
+            ("0.1", None),
+            ("0.1.x", None),
+            (" 0.1.22", None),
+            ("0..22", None),
+            ("", None),
+        ] {
+            assert_eq!(parse_version(text), expected, "{text:?}");
+        }
     }
 }

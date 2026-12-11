@@ -58,6 +58,24 @@ fn a_missing_binary_is_named() {
 }
 
 #[test]
+fn a_relative_or_bare_binary_is_not_found() {
+    let relative = "./tests/fake-core/ok.sh";
+    assert!(Path::new(relative).is_file(), "the fixture is present");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(relative)
+            .expect("fixture")
+            .permissions()
+            .mode();
+        assert!(mode & 0o111 != 0, "the fixture is executable");
+    }
+    refused(&version(relative), "HC_BINARY_NOT_FOUND");
+    refused(&list(relative, &labels(&[])), "HC_BINARY_NOT_FOUND");
+    refused(&version("hc"), "HC_BINARY_NOT_FOUND");
+}
+
+#[test]
 fn a_core_that_exits_is_unreachable() {
     refused(&version(&fixture("exit.sh")), "HC_CORE_UNREACHABLE");
     refused(
@@ -75,6 +93,23 @@ fn a_core_that_stays_silent_is_unreachable() {
 fn an_old_core_is_unsupported() {
     let value = refused(&version(&fixture("old.sh")), "HC_CORE_UNSUPPORTED");
     assert!(value.get("detail").is_none(), "{value}");
+}
+
+#[test]
+fn a_prerelease_below_the_floor_is_unsupported() {
+    refused(&version(&fixture("prerelease.sh")), "HC_CORE_UNSUPPORTED");
+}
+
+#[test]
+fn a_version_with_a_trailing_suffix_is_unsupported() {
+    refused(&version(&fixture("garbage.sh")), "HC_CORE_UNSUPPORTED");
+}
+
+#[test]
+fn the_floor_version_is_answered() {
+    let value = json(&version(&fixture("floor.sh")));
+    assert_eq!(value["status"], "ok", "{value}");
+    assert_eq!(value["version"], "0.1.22", "{value}");
 }
 
 #[test]
@@ -100,6 +135,42 @@ fn a_malformed_line_is_refused() {
     refused(
         &list(&fixture("malformed.sh"), &labels(&[])),
         "HC_RESPONSE_MALFORMED",
+    );
+}
+
+#[test]
+fn a_null_error_is_malformed() {
+    refused(&version(&fixture("null-error.sh")), "HC_RESPONSE_MALFORMED");
+    refused(
+        &list(&fixture("null-list-error.sh"), &labels(&[])),
+        "HC_RESPONSE_MALFORMED",
+    );
+}
+
+#[test]
+fn an_error_without_an_integer_code_is_malformed() {
+    refused(&version(&fixture("bad-error.sh")), "HC_RESPONSE_MALFORMED");
+}
+
+#[test]
+fn excess_output_is_refused() {
+    refused(
+        &list(&fixture("flood.sh"), &labels(&[])),
+        "HC_RESPONSE_MALFORMED",
+    );
+}
+
+#[test]
+fn a_blocked_request_still_answers_within_the_bound() {
+    let huge = "x".repeat(1024 * 1024);
+    let started = std::time::Instant::now();
+    refused(
+        &list(&fixture("noread.sh"), &labels(&[("factory_id", &huge)])),
+        "HC_CORE_UNREACHABLE",
+    );
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(10),
+        "the reply deadline covers request delivery"
     );
 }
 
