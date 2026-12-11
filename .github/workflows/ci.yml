@@ -80,7 +80,7 @@ jobs:
           PLIST="$APP/Contents/Info.plist"
           test "$(plutil -extract LSUIElement raw "$PLIST")" = "true"
           test "$(plutil -extract LSMinimumSystemVersion raw "$PLIST")" = "14.0"
-          test "$(plutil -extract CFBundleIdentifier raw "$PLIST")" = "com.mstar-factory.desktop"
+          test "$(plutil -extract CFBundleIdentifier raw "$PLIST")" = "dev.42ch.mstar-factory"
           # One Mach-O, the app itself: no Node, dsh or hc binary rides along.
           test "$(find "$APP" -type f -exec file {} \; | grep -c 'Mach-O')" -eq 1
           python3 - "$APP/Contents/Resources/nsh/capabilities.json" <<'PY'
