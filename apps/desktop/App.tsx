@@ -90,7 +90,7 @@ mount(() => (
       id={PET}
       kind="overlay"
       defaultSize={{ width: 300, height: 160 }}
-      pointerEvents="box-none"
+      pointerEvents="none"
       ref={(node) => {
         petWindow = node;
       }}
