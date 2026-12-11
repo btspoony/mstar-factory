@@ -2,18 +2,6 @@
   "version": 2,
   "packages": [
     {
-      "name": "mstar-hc",
-      "version": "0.1.0",
-      "path": "ext/mstar-hc",
-      "module": "mstar-hc"
-    },
-    {
-      "name": "mstar-proc",
-      "version": "0.1.0",
-      "path": "ext/mstar-proc",
-      "module": "mstar-proc"
-    },
-    {
       "name": "mstar-store",
       "version": "0.1.0",
       "path": "ext/mstar-store",
