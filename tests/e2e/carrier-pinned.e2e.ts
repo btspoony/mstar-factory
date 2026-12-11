@@ -19,7 +19,7 @@ import { fileURLToPath } from "node:url";
 import { afterAll, describe, expect, it } from "vitest";
 import { pinnedRuntime } from "../../packages/hub/src/dsh/profiles/pinned-runtime.ts";
 import { defaultModelOf, launchComposition, overlayRows } from "../../packages/hub/src/dsh/contract.ts";
-import { loadGeneration } from "../../packages/hub/src/dsh/snapshot.ts";
+import { configureLockRoot, loadGeneration } from "../../packages/hub/src/dsh/snapshot.ts";
 import { loadOverlay } from "../../packages/hub/src/dsh/yaml.ts";
 import { openManagedHome, resolveManagedHome, type ManagedHome } from "../../packages/hub/src/dsh/managed-home.ts";
 import { createRunner } from "../../packages/hub/src/dsh/runner.ts";
@@ -32,6 +32,9 @@ import { createFactoryCarrier } from "../../packages/hub/src/factory-carrier.ts"
 import { resolveFactoryRuntimeContext } from "../../packages/node/src/index.ts";
 
 const PINNED = pinnedRuntime();
+/** This process reads the shipped generation, so it owns one explicit lock root for the suite. */
+const LOCK_ROOT = mkdtempSync(join(tmpdir(), "mstar-c67-locks-"));
+configureLockRoot(LOCK_ROOT);
 
 /** The Hub-owned plugin the profile row names; an absolute path, because the fixture overlay is elsewhere. */
 const PLUGIN = fileURLToPath(
@@ -40,6 +43,7 @@ const PLUGIN = fileURLToPath(
 const dirs: string[] = [];
 afterAll(() => {
   for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
+  rmSync(LOCK_ROOT, { recursive: true, force: true });
 });
 
 interface Provider {
