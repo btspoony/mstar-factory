@@ -25,7 +25,7 @@ async function newStateDir(): Promise<string> {
 }
 
 async function newDb(): Promise<LeaseDb> {
-  const db = openLeaseDb(await newStateDir());
+  const db = await openLeaseDb(await newStateDir());
   openDbs.push(db);
   return db;
 }
@@ -95,7 +95,7 @@ const granted = (result: { ok: true; value: LeaseRecord } | { ok: false }): Leas
 describe("openLeaseDb", () => {
   it("creates hub-state.sqlite with the leases and mounts tables", async () => {
     const dir = await newStateDir();
-    const db = openLeaseDb(dir);
+    const db = await openLeaseDb(dir);
     openDbs.push(db);
 
     const raw = new DatabaseSync(join(dir, "hub-state.sqlite"));
@@ -128,7 +128,7 @@ describe("openLeaseDb", () => {
     `);
     raw.close();
 
-    const db = openLeaseDb(dir);
+    const db = await openLeaseDb(dir);
     openDbs.push(db);
 
     expect(
@@ -256,7 +256,7 @@ describe("acquireLease validation", () => {
 describe("acquireLease contention", () => {
   it("returns LEASE_REFUSED instead of throwing when another connection holds the write lock", async () => {
     const dir = await newStateDir();
-    const db = openLeaseDb(dir);
+    const db = await openLeaseDb(dir);
     openDbs.push(db);
 
     const rival = new DatabaseSync(join(dir, "hub-state.sqlite"));
@@ -277,7 +277,7 @@ describe("acquireLease contention", () => {
 
   it("never grants a lease whose deadline already passed while waiting for the lock", async () => {
     const dir = await newStateDir();
-    const db = openLeaseDb(dir);
+    const db = await openLeaseDb(dir);
     openDbs.push(db);
     const lock = await holdWriteLock(join(dir, "hub-state.sqlite"), 250);
 

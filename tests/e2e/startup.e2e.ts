@@ -67,12 +67,12 @@ function modeOf(path: string): number {
 }
 
 /** A marked managed home: the marker is what makes the directory adoptable by `serve`. */
-function managedHome(root: string, stateDir: string): ManagedHome {
+async function managedHome(root: string, stateDir: string): Promise<ManagedHome> {
   const path = join(root, "dsh-home");
   mkdirSync(path);
   const resolved = resolveManagedHome(path, stateDir);
   if (!resolved.ok) throw new Error(resolved.message);
-  return openManagedHome(resolved);
+  return await openManagedHome(resolved);
 }
 
 /**
@@ -910,7 +910,7 @@ describe("startup", () => {
     const stale = "stale-token-from-an-earlier-run";
     writeFileSync(join(repo.stateDir, "hub.token"), `${stale}\n`);
     // The home must be marked before it is populated; the fake runtime is a published install then.
-    const home = managedHome(repo.root, repo.stateDir);
+    const home = await managedHome(repo.root, repo.stateDir);
     const dshHome = home.identity.path;
     home.close();
     writeFakeRuntime(dshHome, { dumpExit: 2, nonce: randomUUID() });
@@ -971,7 +971,7 @@ describe("startup", () => {
   it("times out and cancels a supervised run, leaving no process group", async () => {
     const repo = makeRepo();
     temp = repo;
-    const home = managedHome(repo.root, repo.stateDir);
+    const home = await managedHome(repo.root, repo.stateDir);
     try {
       const nonce = randomUUID();
       writeFakeRuntime(home.identity.path, { dumpExit: 0, nonce, hang: true });
@@ -1022,7 +1022,7 @@ describe("startup", () => {
   it("settles the run when the fake's readiness never arrives", async () => {
     const repo = makeRepo();
     temp = repo;
-    const home = managedHome(repo.root, repo.stateDir);
+    const home = await managedHome(repo.root, repo.stateDir);
     try {
       const nonce = randomUUID();
       writeFakeRuntime(home.identity.path, { dumpExit: 0, nonce, hang: true });
@@ -1096,7 +1096,7 @@ describe("startup", () => {
   it("cancels a hanging install probe through HUB_STARTUP_CANCELLED with no residue", async () => {
     const repo = makeRepo();
     temp = repo;
-    const home = managedHome(repo.root, repo.stateDir);
+    const home = await managedHome(repo.root, repo.stateDir);
     const dshHome = home.identity.path;
     home.close();
     const nonce = randomUUID();
@@ -1155,7 +1155,7 @@ describe("startup", () => {
   it("cancels a hanging guard through HUB_STARTUP_CANCELLED and removes the validation home", async () => {
     const repo = makeRepo();
     temp = repo;
-    const home = managedHome(repo.root, repo.stateDir);
+    const home = await managedHome(repo.root, repo.stateDir);
     const dshHome = home.identity.path;
     home.close();
     const nonce = randomUUID();
@@ -1199,7 +1199,7 @@ describe("startup", () => {
   it("cancels a first install's npm tree through HUB_STARTUP_CANCELLED", async () => {
     const repo = makeRepo();
     temp = repo;
-    const home = managedHome(repo.root, repo.stateDir);
+    const home = await managedHome(repo.root, repo.stateDir);
     const dshHome = home.identity.path;
     home.close();
     // No published runtime: this exercises the staging npm path, not an existing-runtime probe.
@@ -1264,7 +1264,7 @@ describe("startup", () => {
   it("signals and joins the supervised tree when the readiness marker fails to publish", async () => {
     const repo = makeRepo();
     temp = repo;
-    const home = managedHome(repo.root, repo.stateDir);
+    const home = await managedHome(repo.root, repo.stateDir);
     const dshHome = home.identity.path;
     home.close();
     const nonce = randomUUID();
@@ -1312,7 +1312,7 @@ describe("startup", () => {
   it("kills and joins a detached tree when the Hub is force-killed before readiness", async () => {
     const repo = makeRepo();
     temp = repo;
-    const home = managedHome(repo.root, repo.stateDir);
+    const home = await managedHome(repo.root, repo.stateDir);
     const dshHome = home.identity.path;
     home.close();
     const nonce = randomUUID();
@@ -1353,7 +1353,7 @@ describe("startup", () => {
   it("kills and joins a detached install-probe tree when the Hub is force-killed", async () => {
     const repo = makeRepo();
     temp = repo;
-    const home = managedHome(repo.root, repo.stateDir);
+    const home = await managedHome(repo.root, repo.stateDir);
     const dshHome = home.identity.path;
     home.close();
     const nonce = randomUUID();
@@ -1389,7 +1389,7 @@ describe("startup", () => {
   it("kills and joins a detached npm tree when the Hub is force-killed", async () => {
     const repo = makeRepo();
     temp = repo;
-    const home = managedHome(repo.root, repo.stateDir);
+    const home = await managedHome(repo.root, repo.stateDir);
     const dshHome = home.identity.path;
     home.close();
     const nonce = randomUUID();
@@ -1426,7 +1426,7 @@ describe("startup", () => {
   it("preserves the readiness error when the pid marker is unreadable", async () => {
     const repo = makeRepo();
     temp = repo;
-    const home = managedHome(repo.root, repo.stateDir);
+    const home = await managedHome(repo.root, repo.stateDir);
     const dshHome = home.identity.path;
     home.close();
     const nonce = randomUUID();
@@ -1533,7 +1533,7 @@ describe("startup", () => {
     for (const shape of ["truncated", "foreign-nonce"] as const) {
       const repo = makeRepo();
       temp = repo;
-      const home = managedHome(repo.root, repo.stateDir);
+      const home = await managedHome(repo.root, repo.stateDir);
       const dshHome = home.identity.path;
       home.close();
       const nonce = randomUUID();
@@ -1627,7 +1627,7 @@ describe("startup", () => {
   it("reclaims the supervised tree when the Hub exits without joining it", async () => {
     const repo = makeRepo();
     temp = repo;
-    const home = managedHome(repo.root, repo.stateDir);
+    const home = await managedHome(repo.root, repo.stateDir);
     const dshHome = home.identity.path;
     home.close();
     const nonce = randomUUID();
@@ -3086,7 +3086,7 @@ describe("startup", () => {
   it("reports the joined tree on the CLI timeout path, not `none`", async () => {
     const repo = makeRepo();
     temp = repo;
-    const home = managedHome(repo.root, repo.stateDir);
+    const home = await managedHome(repo.root, repo.stateDir);
     const dshHome = home.identity.path;
     home.close();
     const nonce = randomUUID();
@@ -3131,7 +3131,7 @@ describe("startup", () => {
   it("fails an unusable TMPDIR through DSH_ASSERT_FAILED with no lease DB, token or listener", async () => {
     const repo = makeRepo();
     temp = repo;
-    const home = managedHome(repo.root, repo.stateDir);
+    const home = await managedHome(repo.root, repo.stateDir);
     const dshHome = home.identity.path;
     home.close();
     writeFakeRuntime(dshHome, { dumpExit: 0, nonce: randomUUID() });

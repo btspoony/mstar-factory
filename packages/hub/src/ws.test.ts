@@ -68,7 +68,7 @@ interface Hub {
 async function startHub(extra: Partial<HubDeps> = {}): Promise<Hub> {
   const stateDir = await mkdtemp(join(tmpdir(), "mstar-ws-state-"));
   stateDirs.push(stateDir);
-  const db = openLeaseDb(stateDir);
+  const db = await openLeaseDb(stateDir);
   dbs.push(db);
   const deps: HubDeps = {
     store: createStore(),

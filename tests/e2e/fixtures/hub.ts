@@ -26,7 +26,7 @@ export async function startHub(
   stateDir: string,
   deps: { readonly slotCap?: number; readonly ttlMs?: number } = {},
 ): Promise<InProcessHub> {
-  const db = openLeaseDb(stateDir);
+  const db = await openLeaseDb(stateDir);
   try {
     const server = await startServer({
       port: 0,

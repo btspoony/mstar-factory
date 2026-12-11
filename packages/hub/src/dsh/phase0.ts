@@ -62,6 +62,7 @@ import {
   openHome,
   parseGenerationFiles,
   PROFILE_PATCHES,
+  configureLockRoot,
   publishCandidate,
   releaseLock,
   resolveEvidenceDir,
@@ -318,6 +319,10 @@ if (!resolvedOutDir.ok) {
   process.exit(1);
 }
 const outDir = resolvedOutDir.path;
+
+// This procedure's own boundary: its shared lock root is explicit, and an unset value is a refusal.
+const lockOverride = process.env["MSTAR_LOCK_DIR"];
+if (lockOverride !== undefined && lockOverride !== "") configureLockRoot(lockOverride);
 
 // The external lock is the first operation that can contend: no other validation may race this evidence.
 const lock = acquireLock(outDir, "validate");

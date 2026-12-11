@@ -53,7 +53,7 @@ function ensurePrivateDirectory(dir: string): DomainError | null {
 
 /**
  * The only factory-root authority: `<canonicalStateDir>/factories/<factoryId>`. `stateDir` must be
- * the already validated absolute `MSTAR_HUB_STATE_DIR`, and no caller-supplied directory or cwd is
+ * the already validated absolute app-data state directory, and no caller-supplied directory or cwd is
  * consulted — extra properties on the input are ignored. The id is trusted from the registry on the
  * caller's word: this resolver derives a root from it and reads no registry.
  *

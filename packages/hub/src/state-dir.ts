@@ -1,4 +1,4 @@
-import { chmodSync, lstatSync, mkdirSync, type Stats } from "node:fs";
+import { chmod, lstat, mkdir } from "node:fs/promises";
 import { isAbsolute, parse, resolve } from "node:path";
 
 export type StateDirResult =
@@ -9,18 +9,20 @@ export type StateDirResult =
 export const TOKEN_FILE = "hub.token";
 
 /**
- * `MSTAR_HUB_STATE_DIR` as given, or the one startup error: there is no default. A cwd-relative or
- * home-relative guess would let the Hub, the CLI and the shell resolve different directories, so
- * the value is the whole contract — absolute, one shared path for every process. Every accepted
- * value is normalized, so equivalent spellings name one directory, and the filesystem root is
- * refused because it is nobody's private state directory.
+ * The state directory as the host supplied it, or the one startup error: there is no default. A
+ * cwd-relative or home-relative guess would let the Hub, the CLI and the shell resolve different
+ * directories, so the value is the whole contract — absolute, one shared path for every process.
+ * The standalone CLI may resolve its flag or environment into this value; the application host
+ * passes the path its app-data resolver returned. Every accepted value is normalized, so equivalent
+ * spellings name one directory, and the filesystem root is refused because it is nobody's private
+ * state directory.
  */
 export function resolveStateDir(value: string | undefined): StateDirResult {
   if (value === undefined || value === "" || !isAbsolute(value)) {
     return {
       ok: false,
       code: "HUB_STATE_DIR_INVALID",
-      message: `MSTAR_HUB_STATE_DIR must be an absolute path, got ${
+      message: `the Hub state directory must be an absolute path, got ${
         value === undefined ? "undefined" : JSON.stringify(value)
       }`,
     };
@@ -30,7 +32,7 @@ export function resolveStateDir(value: string | undefined): StateDirResult {
     return {
       ok: false,
       code: "HUB_STATE_DIR_INVALID",
-      message: `MSTAR_HUB_STATE_DIR must name a directory below the filesystem root, got ${JSON.stringify(value)}`,
+      message: `the Hub state directory must name a directory below the filesystem root, got ${JSON.stringify(value)}`,
     };
   }
   return { ok: true, dir };
@@ -41,17 +43,17 @@ export function resolveStateDir(value: string | undefined): StateDirResult {
  * or any other non-directory is refused before `mkdir`/`chmod` can reach through it; an absent path
  * is allowed because nothing can be written through it yet.
  */
-export function assertStateDirPath(dir: string): void {
-  let entry: Stats;
+export async function assertStateDirPath(dir: string): Promise<void> {
   try {
-    entry = lstatSync(dir);
+    const entry = await lstat(dir);
+    if (!entry.isDirectory()) throw new Error(`HUB_STATE_DIR_UNSAFE: ${dir} is not a real directory`);
   } catch (cause) {
     if ((cause as NodeJS.ErrnoException).code === "ENOENT") return;
+    if (cause instanceof Error && cause.message.startsWith("HUB_STATE_DIR_UNSAFE")) throw cause;
     throw new Error(
       `HUB_STATE_DIR_UNSAFE: ${dir}: ${cause instanceof Error ? cause.message : String(cause)}`,
     );
   }
-  if (!entry.isDirectory()) throw new Error(`HUB_STATE_DIR_UNSAFE: ${dir} is not a real directory`);
 }
 
 /**
@@ -59,8 +61,8 @@ export function assertStateDirPath(dir: string): void {
  * directory that already exists, and the lease DB and token must never land in a directory this
  * process did not make private. A linked or non-directory path is refused before either call.
  */
-export function ensureStateDir(dir: string): void {
-  assertStateDirPath(dir);
-  mkdirSync(dir, { recursive: true, mode: 0o700 });
-  chmodSync(dir, 0o700);
+export async function ensureStateDir(dir: string): Promise<void> {
+  await assertStateDirPath(dir);
+  await mkdir(dir, { recursive: true, mode: 0o700 });
+  await chmod(dir, 0o700);
 }

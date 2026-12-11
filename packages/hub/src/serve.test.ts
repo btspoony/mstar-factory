@@ -16,7 +16,7 @@ import { createServer, type Server } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join, sep } from "node:path";
 import { fileURLToPath } from "node:url";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import {
   ALARM_MESSAGES,
   appendArchiveEntry,
@@ -39,7 +39,7 @@ import {
 import type { GuardReport } from "./dsh/guard.js";
 import { openManagedHome, resolveManagedHome, type ManagedHome } from "./dsh/managed-home.js";
 import { createRunner } from "./dsh/runner.js";
-import { openHome, PROFILE_PATCHES } from "./dsh/snapshot.js";
+import { configureLockRoot, openHome, PROFILE_PATCHES } from "./dsh/snapshot.js";
 import {
   createForemanEpisodeService,
   EVENT_TEXT,
@@ -66,6 +66,21 @@ import {
 } from "./serve.js";
 import { readToken } from "./token.js";
 
+/** The suite's one explicit lock root: the host passes this in production, never the environment. */
+let suiteLockRoot: string;
+let suiteValidationRoot: string;
+
+beforeAll(() => {
+  suiteLockRoot = mkdtempSync(join(tmpdir(), "mstar-serve-locks-"));
+  suiteValidationRoot = mkdtempSync(join(tmpdir(), "mstar-serve-validation-"));
+  configureLockRoot(suiteLockRoot);
+});
+
+afterAll(() => {
+  rmSync(suiteLockRoot, { recursive: true, force: true });
+  rmSync(suiteValidationRoot, { recursive: true, force: true });
+});
+
 /** Every lease handle the listener opened, so a failed start can be checked for closing it. */
 const opened: LeaseDb[] = [];
 
@@ -91,8 +106,8 @@ function stateDir(): string {
 function trackingSeams(overrides: ListenerSeams = {}): ListenerSeams {
   return {
     ...overrides,
-    openDb: (dir) => {
-      const db = (overrides.openDb ?? openLeaseDb)(dir);
+    openDb: async (dir) => {
+      const db = await (overrides.openDb ?? openLeaseDb)(dir);
       opened.push(db);
       return db;
     },
@@ -204,7 +219,7 @@ describe("hub startListener", () => {
     try {
       const code = await serveMain({
         assertRuntime: false,
-        env: { MSTAR_HUB_STATE_DIR: link },
+        stateDir: link,
         exit: () => undefined,
       });
 
@@ -505,8 +520,10 @@ const fakeHome = {
 function runtimeSeams(
   calls: string[],
   overrides: Partial<Pick<ServeOptions, "resolveHome" | "openHome" | "installNode" | "install" | "assert" | "start">> = {},
-): Pick<ServeOptions, "resolveHome" | "openHome" | "installNode" | "install" | "assert" | "start"> {
+): Pick<ServeOptions, "resolveHome" | "openHome" | "installNode" | "install" | "assert" | "start" | "validationHomeRoot" | "lockDir"> {
   return {
+    lockDir: suiteLockRoot,
+    validationHomeRoot: suiteValidationRoot,
     resolveHome: () => {
       calls.push("resolveHome");
       return { ok: true, path: "/managed", ownership: "absent" };
@@ -515,7 +532,7 @@ function runtimeSeams(
       calls.push("installNode");
       return { ok: true, status: "installed", runtime: nodeRuntime() };
     },
-    openHome: () => {
+    openHome: async () => {
       calls.push("openHome");
       return fakeHome;
     },
@@ -548,7 +565,7 @@ describe("hub serveMain", () => {
     try {
       const code = await serveMain({
         assertRuntime: true,
-        env: { MSTAR_HUB_STATE_DIR: stateDir(), MSTAR_DSH_HOME: "/managed" },
+        stateDir: stateDir(), dshHome: "/managed",
         exit: (value) => exits.push(value),
         ...runtimeSeams(calls),
       });
@@ -569,7 +586,7 @@ describe("hub serveMain", () => {
     try {
       const code = await serveMain({
         assertRuntime: true,
-        env: { MSTAR_HUB_STATE_DIR: stateDir(), MSTAR_DSH_HOME: "/managed" },
+        stateDir: stateDir(), dshHome: "/managed",
         exit: (value) => exits.push(value),
         lockPins: { node: "0.0.0-wrong" },
         ...runtimeSeams(calls),
@@ -595,7 +612,7 @@ describe("hub serveMain", () => {
     try {
       const code = await serveMain({
         assertRuntime: true,
-        env: { MSTAR_HUB_STATE_DIR: stateDir(), MSTAR_DSH_HOME: "/managed" },
+        stateDir: stateDir(), dshHome: "/managed",
         exit: (value) => exits.push(value),
         snapshotPins: [
           { file: "headless.json", pin: APP_RELEASE_LOCK.dsh },
@@ -623,7 +640,7 @@ describe("hub serveMain", () => {
     try {
       const code = await serveMain({
         assertRuntime: true,
-        env: { MSTAR_HUB_STATE_DIR: stateDir(), MSTAR_DSH_HOME: "/managed" },
+        stateDir: stateDir(), dshHome: "/managed",
         exit: () => undefined,
         ...runtimeSeams(calls, {
           install: async (_home, installOptions) => {
@@ -656,7 +673,7 @@ describe("hub serveMain", () => {
 
     const code = await serveMain({
       assertRuntime: true,
-      env: { MSTAR_HUB_STATE_DIR: stateDir(), MSTAR_DSH_HOME: "/managed" },
+      stateDir: stateDir(), dshHome: "/managed",
       exit: (value) => exits.push(value),
       ...runtimeSeams(calls, {
         installNode: async () => ({
@@ -685,7 +702,7 @@ describe("hub serveMain", () => {
 
     const code = await serveMain({
       assertRuntime: true,
-      env: { MSTAR_HUB_STATE_DIR: stateDir(), MSTAR_DSH_HOME: "/managed" },
+      stateDir: stateDir(), dshHome: "/managed",
       exit: (value) => exits.push(value),
       ...runtimeSeams(calls, {
         install: async () => ({ ok: false, code: "DSH_INSTALL_FAILED", message: "DSH_INSTALL_FAILED: boom" }),
@@ -705,7 +722,7 @@ describe("hub serveMain", () => {
 
     const code = await serveMain({
       assertRuntime: true,
-      env: { MSTAR_HUB_STATE_DIR: stateDir(), MSTAR_DSH_HOME: "/managed" },
+      stateDir: stateDir(), dshHome: "/managed",
       exit: (value) => exits.push(value),
       ...runtimeSeams(calls, {
         install: async () => ({
@@ -738,10 +755,10 @@ describe("hub serveMain", () => {
     try {
       const code = await serveMain({
         assertRuntime: true,
-        env: { MSTAR_HUB_STATE_DIR: stateDir(), MSTAR_DSH_HOME: "/managed" },
+        stateDir: stateDir(), dshHome: "/managed",
         exit: (value) => exits.push(value),
         ...runtimeSeams(calls, {
-          openHome: () => {
+          openHome: async () => {
             calls.push("openHome");
             return home;
           },
@@ -776,10 +793,10 @@ describe("hub serveMain", () => {
     try {
       const code = await serveMain({
         assertRuntime: true,
-        env: { MSTAR_HUB_STATE_DIR: stateDir(), MSTAR_DSH_HOME: "/managed" },
+        stateDir: stateDir(), dshHome: "/managed",
         exit: () => undefined,
         ...runtimeSeams(calls, {
-          openHome: () => {
+          openHome: async () => {
             calls.push("openHome");
             return home;
           },
@@ -801,13 +818,13 @@ describe("hub serveMain", () => {
 
     const code = await serveMain({
       assertRuntime: true,
-      env: { MSTAR_HUB_STATE_DIR: stateDir(), MSTAR_DSH_HOME: "/managed" },
+      stateDir: stateDir(), dshHome: "/managed",
       exit: (value) => {
         calls.push(`exit:${value}`);
         exits.push(value);
       },
       ...runtimeSeams(calls, {
-        openHome: () => {
+        openHome: async () => {
           calls.push("openHome");
           return home;
         },
@@ -846,7 +863,7 @@ describe("hub serveMain", () => {
 
     const code = await serveMain({
       assertRuntime: true,
-      env: { MSTAR_HUB_STATE_DIR: stateDir(), MSTAR_DSH_HOME: "/managed" },
+      stateDir: stateDir(), dshHome: "/managed",
       exit: (value) => exits.push(value),
       ...runtimeSeams(calls, {
         assert: async () => {
@@ -897,12 +914,12 @@ const home = {
 
 await serveMain({
   assertRuntime: true,
-  env: {
-    MSTAR_HUB_STATE_DIR: process.env.MSTAR_HUB_STATE_DIR,
-    MSTAR_DSH_HOME: "/managed",
-  },
+  stateDir: process.env.MSTAR_HUB_STATE_DIR,
+  dshHome: "/managed",
+  lockDir: process.env.MSTAR_TEST_LOCK_ROOT,
+  validationHomeRoot: process.env.MSTAR_TEST_VALIDATION_ROOT,
   resolveHome: () => ({ ok: true, path: "/managed", ownership: "absent" }),
-  openHome: () => home,
+  openHome: async () => home,
   installNode: async () => ({ ok: true, status: "installed", runtime: { version: "24.23.0", target: "darwin-arm64", platform: "darwin", arch: "arm64", root: "/managed/node", executable: "/managed/node/bin/node", archiveSha256: "0000000000000000000000000000000000000000000000000000000000000000" } }),
   install: async () => ({
     ok: true,
@@ -930,6 +947,8 @@ process.exit(9);
         ...process.env,
         TMPDIR: missing,
         MSTAR_HUB_STATE_DIR: join(work, "state"),
+        MSTAR_TEST_LOCK_ROOT: suiteLockRoot,
+        MSTAR_TEST_VALIDATION_ROOT: missing,
         MSTAR_TEST_STARTED: marker,
       },
     });
@@ -948,7 +967,7 @@ process.exit(9);
     try {
       const code = await serveMain({
         assertRuntime: true,
-        env: { MSTAR_HUB_STATE_DIR: stateDir(), MSTAR_DSH_HOME: "/managed" },
+        stateDir: stateDir(), dshHome: "/managed",
         exit: (value) => exits.push(value),
         ...runtimeSeams(calls, {
           assert: async (target) => {
@@ -991,7 +1010,7 @@ process.exit(9);
     try {
       const code = await serveMain({
         assertRuntime: true,
-        env: { MSTAR_HUB_STATE_DIR: stateDir(), MSTAR_DSH_HOME: "/managed" },
+        stateDir: stateDir(), dshHome: "/managed",
         exit: (value) => exits.push(value),
         ...runtimeSeams(calls, {
           assert: async (target) => {
@@ -1044,7 +1063,7 @@ process.exit(9);
     try {
       const code = await serveMain({
         assertRuntime: true,
-        env: { MSTAR_HUB_STATE_DIR: stateDir(), MSTAR_DSH_HOME: "/managed" },
+        stateDir: stateDir(), dshHome: "/managed",
         exit: (value) => exits.push(value),
         ...runtimeSeams(calls, {
           assert: async (target) => {
@@ -1095,7 +1114,7 @@ process.exit(9);
     try {
       const code = await serveMain({
         assertRuntime: true,
-        env: { MSTAR_HUB_STATE_DIR: stateDir(), MSTAR_DSH_HOME: "/managed" },
+        stateDir: stateDir(), dshHome: "/managed",
         exit: (value) => exits.push(value),
         ...runtimeSeams(calls, {
           assert: async (target) => {
@@ -1161,12 +1180,12 @@ const home = {
 
 await serveMain({
   assertRuntime: true,
-  env: {
-    MSTAR_HUB_STATE_DIR: process.env.MSTAR_HUB_STATE_DIR,
-    MSTAR_DSH_HOME: "/managed",
-  },
+  stateDir: process.env.MSTAR_HUB_STATE_DIR,
+  dshHome: "/managed",
+  lockDir: process.env.MSTAR_TEST_LOCK_ROOT,
+  validationHomeRoot: process.env.MSTAR_TEST_VALIDATION_ROOT,
   resolveHome: () => ({ ok: true, path: "/managed", ownership: "absent" }),
-  openHome: () => home,
+  openHome: async () => home,
   installNode: async () => ({ ok: true, status: "installed", runtime: { version: "24.23.0", target: "darwin-arm64", platform: "darwin", arch: "arm64", root: "/managed/node", executable: "/managed/node/bin/node", archiveSha256: "0000000000000000000000000000000000000000000000000000000000000000" } }),
   install: async () => ({
     ok: true,
@@ -1192,6 +1211,8 @@ process.exit(9);
         ...process.env,
         TMPDIR: childTmp,
         MSTAR_HUB_STATE_DIR: join(work, "state"),
+        MSTAR_TEST_LOCK_ROOT: suiteLockRoot,
+        MSTAR_TEST_VALIDATION_ROOT: childTmp,
         MSTAR_TEST_HOME_MARKER: marker,
       },
     });
@@ -1219,7 +1240,7 @@ process.exit(9);
     try {
       const code = await serveMain({
         assertRuntime: true,
-        env: { MSTAR_HUB_STATE_DIR: dir, MSTAR_DSH_HOME: "/managed", MSTAR_HUB_PORT: "0" },
+        stateDir: dir, dshHome: "/managed", env: { MSTAR_HUB_PORT: "0" },
         exit: (value) => exits.push(value),
         ...runtimeSeams(calls, { start }),
       });
@@ -1241,7 +1262,7 @@ process.exit(9);
     try {
       const code = await serveMain({
         assertRuntime: false,
-        env: { MSTAR_HUB_STATE_DIR: stateDir() },
+        stateDir: stateDir(),
         exit: (value) => exits.push(value),
         ...runtimeSeams(calls),
       });
@@ -1287,7 +1308,7 @@ process.exit(9);
         calls.length = 0;
         const code = await serveMain({
           assertRuntime: true,
-          env: { MSTAR_HUB_STATE_DIR: spelling, MSTAR_DSH_HOME: "/managed" },
+          stateDir: spelling, dshHome: "/managed",
           exit: (value) => exits.push(value),
           ...runtimeSeams(calls, { installNode: (options) => installNodeRuntime(options) }),
         });
@@ -1313,7 +1334,7 @@ process.exit(9);
 
     const code = await serveMain({
       assertRuntime: true,
-      env: { MSTAR_HUB_STATE_DIR: "/tmp/..", MSTAR_DSH_HOME: "/managed" },
+      stateDir: "/tmp/..", dshHome: "/managed",
       exit: (value) => exits.push(value),
       ...runtimeSeams(calls),
     });
@@ -1331,7 +1352,7 @@ process.exit(9);
 
     const code = await serveMain({
       assertRuntime: true,
-      env: { MSTAR_HUB_STATE_DIR: stateDir() },
+      stateDir: stateDir(),
       exit: (value) => exits.push(value),
       ...runtimeSeams(calls, { resolveHome: resolveManagedHome }),
     });
@@ -1352,13 +1373,13 @@ process.exit(9);
     try {
       const code = await serveMain({
         assertRuntime: true,
-        env: { MSTAR_HUB_STATE_DIR: stateDir(), MSTAR_DSH_HOME: "/managed" },
+        stateDir: stateDir(), dshHome: "/managed",
         exit: (value) => {
           calls.push(`exit:${value}`);
           exits.push(value);
         },
         ...runtimeSeams(calls, {
-          openHome: () => {
+          openHome: async () => {
             calls.push("openHome");
             return home;
           },
@@ -1403,7 +1424,7 @@ process.exit(9);
     try {
       const code = await serveMain({
         assertRuntime: true,
-        env: { MSTAR_HUB_STATE_DIR: stateDir(), MSTAR_DSH_HOME: "/managed" },
+        stateDir: stateDir(), dshHome: "/managed",
         exit: (value) => {
           calls.push(`exit:${value}`);
           exits.push(value);
@@ -1449,7 +1470,7 @@ process.exit(9);
     try {
       const code = await serveMain({
         assertRuntime: true,
-        env: { MSTAR_HUB_STATE_DIR: stateDir(), MSTAR_DSH_HOME: "/managed" },
+        stateDir: stateDir(), dshHome: "/managed",
         exit: (value) => {
           calls.push(`exit:${value}`);
           exits.push(value);
@@ -1485,7 +1506,7 @@ process.exit(9);
     try {
       const code = await serveMain({
         assertRuntime: true,
-        env: { MSTAR_HUB_STATE_DIR: stateDir(), MSTAR_DSH_HOME: "/managed" },
+        stateDir: stateDir(), dshHome: "/managed",
         exit: (value) => {
           calls.push(`exit:${value}`);
           exits.push(value);
@@ -1537,7 +1558,7 @@ process.exit(9);
     try {
       const code = await serveMain({
         assertRuntime: true,
-        env: { MSTAR_HUB_STATE_DIR: stateDir(), MSTAR_DSH_HOME: "/managed" },
+        stateDir: stateDir(), dshHome: "/managed",
         exit: (value) => exits.push(value),
         ...runtimeSeams(calls, {
           assert: async () => {
@@ -1571,7 +1592,7 @@ process.exit(9);
     try {
       const code = await serveMain({
         assertRuntime: true,
-        env: { MSTAR_HUB_STATE_DIR: stateDir(), MSTAR_DSH_HOME: "/managed" },
+        stateDir: stateDir(), dshHome: "/managed",
         exit: (value) => exits.push(value),
         ...runtimeSeams([], {
           start: async () => {
@@ -1755,11 +1776,9 @@ describe("hub sign-in hand-off", () => {
     try {
       const code = await serveMain({
         assertRuntime: true,
-        env: {
-          MSTAR_HUB_STATE_DIR: stateDir(),
-          MSTAR_DSH_HOME: "/managed",
-          MSTAR_OPERATOR_ID: "operator-a",
-        },
+        stateDir: stateDir(),
+        dshHome: "/managed",
+        env: { MSTAR_OPERATOR_ID: "operator-a" },
         exit: (value) => exits.push(value),
         ...runtimeSeams(calls, {
           start: async (_state, _port, seams) => {
@@ -1834,8 +1853,8 @@ describe("hub episode wiring", () => {
 
   /** A lease handle whose close is observable: the episode service must stop before it. */
   function orderedDb(order: string[]): NonNullable<ListenerSeams["openDb"]> {
-    return (dir) => {
-      const db = openLeaseDb(dir);
+    return async (dir) => {
+      const db = await openLeaseDb(dir);
       return {
         path: db.path,
         connection: db.connection,
@@ -1854,7 +1873,7 @@ describe("hub episode wiring", () => {
     const path = join(root, "dsh");
     const resolved = resolveManagedHome(path, join(root, "state"));
     if (!resolved.ok) throw new Error(resolved.message);
-    const home = openManagedHome(resolved);
+    const home = await openManagedHome(resolved);
     try {
       return { executable: join(path, "bin.js"), node: process.execPath, dshHome: home.identity };
     } finally {
@@ -3062,8 +3081,8 @@ describe("hub episode wiring", () => {
           runtime: handedOver,
           createSignin: () => stubSignin(),
           operatorId: "operator-a",
-          openDb: (dir) => {
-            const db = openLeaseDb(dir);
+          openDb: async (dir) => {
+            const db = await openLeaseDb(dir);
             // A registry read that throws, rather than returning an empty list, must still refuse.
             db.connection.exec("DROP TABLE factories; CREATE TABLE factories (junk TEXT)");
             return db;
@@ -3276,7 +3295,7 @@ describe("factory teardown order", () => {
     mkdirSync(state);
     const resolved = resolveManagedHome(join(root, "home"), state);
     if (!resolved.ok) throw new Error(resolved.message);
-    const home = openManagedHome(resolved);
+    const home = await openManagedHome(resolved);
     const pidFile = join(root, "child.pid");
     const executable = join(home.identity.path, "bin", "slow.mjs");
     mkdirSync(dirname(executable), { recursive: true });
@@ -3285,7 +3304,7 @@ describe("factory teardown order", () => {
       `import { writeFileSync } from "node:fs";\nwriteFileSync(process.argv[3], String(process.pid));\nsetInterval(() => {}, 1_000);`,
     );
 
-    const db = openLeaseDb(state);
+    const db = await openLeaseDb(state);
     opened.push(db);
     const factory = factoryId("factory-1");
     const context = resolveFactoryRuntimeContext({ stateDir: state, factoryId: factory });
@@ -3362,7 +3381,7 @@ describe("operability diagnostics", () => {
         error.mockClear();
         const code = await serveMain({
           assertRuntime: false,
-          env: { MSTAR_HUB_STATE_DIR: stateDir(), MSTAR_OPERATOR_ID: operatorId },
+          stateDir: stateDir(), env: { MSTAR_OPERATOR_ID: operatorId },
           exit: () => undefined,
           ...runtimeSeams([]),
         });
@@ -3374,7 +3393,7 @@ describe("operability diagnostics", () => {
       error.mockClear();
       await serveMain({
         assertRuntime: false,
-        env: { MSTAR_HUB_STATE_DIR: stateDir() },
+        stateDir: stateDir(),
         exit: () => undefined,
         ...runtimeSeams([]),
       });

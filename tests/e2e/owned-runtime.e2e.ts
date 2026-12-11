@@ -894,7 +894,7 @@ async function installOwnedNode(stateDir: string): Promise<string> {
 async function prepareHome(homeDir: string, stateDir: string, owned: string): Promise<string> {
   const resolved = resolveManagedHome(homeDir, stateDir);
   if (!resolved.ok) throw new Error(resolved.message);
-  const home = openManagedHome(resolved);
+  const home = await openManagedHome(resolved);
   try {
     const installed = await ensureInstalled(home, { node: owned, registry: loopback().url });
     if (!installed.ok) throw new Error(`the dsh fixture install refused: ${installed.message}`);
@@ -2029,7 +2029,7 @@ describe("owned Node runtime", () => {
     const executable = await prepareHome(homeDir, stateDir, owned);
     const resolved = resolveManagedHome(homeDir, stateDir);
     if (!resolved.ok) throw new Error(resolved.message);
-    const home = openManagedHome(resolved);
+    const home = await openManagedHome(resolved);
     try {
       const opened = await openSdkSession(
         { home, node: owned, executable, patch: join(home.identity.path, "sdk.yml") },

@@ -16,8 +16,8 @@ async function newStateDir(): Promise<string> {
   return dir;
 }
 
-function open(dir: string): LeaseDb {
-  const db = openLeaseDb(dir);
+async function open(dir: string): Promise<LeaseDb> {
+  const db = await openLeaseDb(dir);
   openDbs.push(db);
   return db;
 }
@@ -61,12 +61,12 @@ const factory = (overrides: Partial<Factory> = {}): Factory => ({
 describe("factory registry", () => {
   it("hydrates a new handle over the same state directory", async () => {
     const dir = await newStateDir();
-    const first = open(dir);
+    const first = await open(dir);
     expect(readFactories(first)).toEqual([]);
     writeFactory(first, factory({ charterPath: "/charters/cell-one.md" }));
     first.close();
 
-    const restarted = open(dir);
+    const restarted = await open(dir);
 
     expect(readFactories(restarted)).toEqual([
       { id: "factory-1", name: "Cell One", charterPath: "/charters/cell-one.md", runState: "running" },
@@ -81,7 +81,7 @@ describe("factory registry", () => {
       ["factory-a", "Cell Alpha", "/charters/alpha.md", "running"],
     ]);
 
-    const upgraded = open(dir);
+    const upgraded = await open(dir);
     expect(readFactories(upgraded)).toEqual([
       { id: "factory-z", name: "Cell Zulu", charterPath: null, runState: "sleeping" },
       { id: "factory-a", name: "Cell Alpha", charterPath: "/charters/alpha.md", runState: "running" },
@@ -96,7 +96,7 @@ describe("factory registry", () => {
     upgraded.close();
 
     // A second open finds the current shape and changes nothing.
-    expect(readFactories(open(dir)).map((entry) => entry.id)).toEqual([
+    expect(readFactories(await open(dir)).map((entry) => entry.id)).toEqual([
       "factory-z",
       "factory-a",
       "factory-0",
@@ -104,7 +104,7 @@ describe("factory registry", () => {
   });
 
   it("replaces one factory's row and keeps creation order", async () => {
-    const db = open(await newStateDir());
+    const db = await open(await newStateDir());
     writeFactory(db, factory({ name: "Cell One" }));
     writeFactory(db, factory({ id: factoryId("factory-2"), name: "Cell Two" }));
     writeFactory(db, factory({ name: "Cell One renamed", runState: "sleeping" }));
@@ -131,7 +131,7 @@ describe("factory registry", () => {
 
     let failure: Error | undefined;
     try {
-      openLeaseDb(dir);
+      await openLeaseDb(dir);
     } catch (cause) {
       failure = cause as Error;
     }
@@ -154,7 +154,7 @@ describe("factory registry", () => {
   });
 
   it("keeps creation order when a rebuild renumbers the physical rows", async () => {
-    const db = open(await newStateDir());
+    const db = await open(await newStateDir());
     writeFactory(db, factory({ name: "Cell One" }));
     writeFactory(db, factory({ id: factoryId("factory-2"), name: "Cell Two" }));
     writeFactory(db, factory({ id: factoryId("factory-3"), name: "Cell Three" }));
@@ -192,7 +192,7 @@ describe("registry membership", () => {
     unshaped.exec("CREATE TABLE other (x TEXT)");
     unshaped.close();
 
-    const db = open(dir);
+    const db = await open(dir);
     expect(isRegisteredFactory(dir, "factory-1")).toEqual({ ok: true, value: false });
     writeFactory(db, factory());
     db.close();

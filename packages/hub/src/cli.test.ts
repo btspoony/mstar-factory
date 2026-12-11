@@ -53,7 +53,7 @@ async function newFile(name: string, content: string): Promise<string> {
 async function startHub(): Promise<{ readonly port: number; readonly stateDir: string }> {
   const stateDir = await mkdtemp(join(tmpdir(), "mstar-cli-state-"));
   stateDirs.push(stateDir);
-  const db = openLeaseDb(stateDir);
+  const db = await openLeaseDb(stateDir);
   dbs.push(db);
   const token = generateToken();
   publishToken(stateDir, token);

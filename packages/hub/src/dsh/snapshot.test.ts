@@ -1,7 +1,7 @@
-import { execFileSync, spawnSync } from "node:child_process";
+import { spawnSync } from "node:child_process";
 import { chmodSync, closeSync, constants, cpSync, existsSync, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readSync, readdirSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import * as os from "node:os";
-import { basename, dirname, join, parse, resolve } from "node:path";
+import { basename, dirname, join, parse } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { baselineViolations } from "./guard.ts";
@@ -23,7 +23,7 @@ import {
   GENERATION_FILES,
   loadGeneration,
   lockPath,
-  lockRoot,
+  configureLockRoot,
   openHome,
   publishCandidate,
   publishSnapshots,
@@ -40,7 +40,6 @@ import {
 
 let base: string;
 let lockRootDir: string;
-let previousLockDir: string | undefined;
 const createdLockRoots: string[] = [];
 
 /** Mode restrictions do not deny a root process; cases that rely on one are skipped, never passed. */
@@ -56,16 +55,13 @@ function lockDir(): string {
 beforeEach(() => {
   base = mkdtempSync(join(os.tmpdir(), "dsh-snapshot-"));
   lockRootDir = mkdtempSync(join(os.tmpdir(), "mstar-locks-"));
-  previousLockDir = process.env["MSTAR_LOCK_DIR"];
-  process.env["MSTAR_LOCK_DIR"] = lockRootDir;
+  configureLockRoot(lockRootDir);
 });
 
 afterEach(() => {
   // Owner-safe: only this test's isolated lock roots are removed, never the production ~/.cache/mstar.
   for (const dir of createdLockRoots.splice(0)) rmSync(dir, { recursive: true, force: true });
   rmSync(lockRootDir, { recursive: true, force: true });
-  if (previousLockDir === undefined) delete process.env["MSTAR_LOCK_DIR"];
-  else process.env["MSTAR_LOCK_DIR"] = previousLockDir;
   rmSync(base, { recursive: true, force: true });
 });
 
@@ -989,115 +985,12 @@ describe("snapshots lock", () => {
     expect(first).toBe(second);
   });
 
-  it("derives the same default lock path in processes with different TMPDIR", () => {
+  it("binds the explicit lock root and refuses an unset or relative one", () => {
     const dir = join(base, "snapshots");
-    const script = `import { snapshotsLockPath } from ${JSON.stringify(new URL("./snapshot.ts", import.meta.url).href)}; process.stdout.write(snapshotsLockPath(${JSON.stringify(dir)}));`;
-    const previous = process.env["MSTAR_LOCK_DIR"];
-    delete process.env["MSTAR_LOCK_DIR"];
-    let expected: string;
-    try {
-      expected = snapshotsLockPath(dir);
-    } finally {
-      if (previous !== undefined) process.env["MSTAR_LOCK_DIR"] = previous;
-    }
-    const childEnv = (tmp: string): NodeJS.ProcessEnv => {
-      const env: NodeJS.ProcessEnv = { ...process.env, TMPDIR: tmp };
-      delete env["MSTAR_LOCK_DIR"];
-      return env;
-    };
-
-    const first = execFileSync(process.execPath, ["--input-type=module", "-e", script], { env: childEnv(lockDir()), encoding: "utf8" });
-    const second = execFileSync(process.execPath, ["--input-type=module", "-e", script], { env: childEnv(lockDir()), encoding: "utf8" });
-
-    expect(first).toBe(expected);
-    expect(second).toBe(expected);
-  });
-
-  it("derives the same default lock root in processes with different HOME", () => {
-    const dir = join(base, "snapshots");
-    const script = `import { lockRoot, snapshotsLockPath } from ${JSON.stringify(new URL("./snapshot.ts", import.meta.url).href)}; process.stdout.write(JSON.stringify({ root: lockRoot(), path: snapshotsLockPath(${JSON.stringify(dir)}) }));`;
-    const previous = process.env["MSTAR_LOCK_DIR"];
-    delete process.env["MSTAR_LOCK_DIR"];
-    let expected: { root: string; path: string };
-    try {
-      expected = { root: lockRoot(), path: snapshotsLockPath(dir) };
-    } finally {
-      if (previous !== undefined) process.env["MSTAR_LOCK_DIR"] = previous;
-    }
-    const childEnv = (home: string): NodeJS.ProcessEnv => {
-      const env: NodeJS.ProcessEnv = { ...process.env, HOME: home };
-      delete env["MSTAR_LOCK_DIR"];
-      return env;
-    };
-    const child = (home: string): { root: string; path: string } =>
-      JSON.parse(execFileSync(process.execPath, ["--input-type=module", "-e", script], { env: childEnv(home), encoding: "utf8" })) as {
-        root: string;
-        path: string;
-      };
-
-    expect(child(lockDir())).toEqual(expected);
-    expect(child(lockDir())).toEqual(expected);
-  });
-
-  it("fails closed when the user info cannot be resolved", async () => {
-    const previous = process.env["MSTAR_LOCK_DIR"];
-    delete process.env["MSTAR_LOCK_DIR"];
-    vi.resetModules();
-    vi.doMock("node:os", async (importOriginal) => ({
-      ...(await importOriginal<typeof os>()),
-      userInfo: () => {
-        throw new Error("no user");
-      },
-    }));
-    try {
-      const fresh = await import("./snapshot.ts");
-      expect(() => fresh.lockRoot()).toThrow(/SNAPSHOTS_LOCK_ROOT_UNRESOLVED/);
-      expect(() => fresh.snapshotsLockPath(join(base, "snapshots"))).toThrow(/SNAPSHOTS_LOCK_ROOT_UNRESOLVED/);
-    } finally {
-      vi.doUnmock("node:os");
-      vi.resetModules();
-      if (previous !== undefined) process.env["MSTAR_LOCK_DIR"] = previous;
-    }
-  });
-
-  it("fails closed when the user home is not absolute", async () => {
-    const previous = process.env["MSTAR_LOCK_DIR"];
-    delete process.env["MSTAR_LOCK_DIR"];
-    const relativeUserInfo = (() => ({ homedir: "relative/home" })) as unknown as typeof os.userInfo;
-    vi.resetModules();
-    vi.doMock("node:os", async (importOriginal) => ({
-      ...(await importOriginal<typeof os>()),
-      userInfo: relativeUserInfo,
-    }));
-    try {
-      const fresh = await import("./snapshot.ts");
-      const dir = join(base, "snapshots");
-
-      expect(() => fresh.lockRoot()).toThrow(/SNAPSHOTS_LOCK_ROOT_UNRESOLVED/);
-      expect(() => fresh.snapshotsLockPath(dir)).toThrow(/SNAPSHOTS_LOCK_ROOT_UNRESOLVED/);
-      expect(() => fresh.withSnapshotsLock(dir, "load", () => "won")).toThrow(/SNAPSHOTS_LOCK_ROOT_UNRESOLVED/);
-      expect(existsSync(resolve("relative"))).toBe(false);
-    } finally {
-      vi.doUnmock("node:os");
-      vi.resetModules();
-      if (previous !== undefined) process.env["MSTAR_LOCK_DIR"] = previous;
-    }
-  });
-
-  it("honors an absolute MSTAR_LOCK_DIR and refuses a relative one", () => {
-    const root = lockDir();
-    const dir = join(base, "snapshots");
-    const previous = process.env["MSTAR_LOCK_DIR"];
-    process.env["MSTAR_LOCK_DIR"] = root;
-    try {
-      expect(dirname(snapshotsLockPath(dir))).toBe(root);
-      process.env["MSTAR_LOCK_DIR"] = "relative/locks";
-      expect(() => snapshotsLockPath(dir)).toThrow(/absolute/);
-      expect(() => withSnapshotsLock(dir, "load", () => "won")).toThrow(/absolute/);
-    } finally {
-      if (previous === undefined) delete process.env["MSTAR_LOCK_DIR"];
-      else process.env["MSTAR_LOCK_DIR"] = previous;
-    }
+    expect(dirname(snapshotsLockPath(dir))).toBe(lockRootDir);
+    configureLockRoot(join(base, "other-locks"));
+    expect(dirname(snapshotsLockPath(dir))).toBe(join(base, "other-locks"));
+    expect(() => configureLockRoot("relative/locks")).toThrow(/absolute/);
   });
 
   it("holds the lock across the four reads and releases it after them", () => {
@@ -1281,48 +1174,17 @@ describe("evidence lock identity", () => {
     expect(evidenceLockPath(deep, root)).toBe(before);
   });
 
-  it("prints one path in processes with different TMPDIR and HOME", () => {
-    const dir = join(base, "evidence");
-    mkdirSync(dir);
-    const script = `import { evidenceLockPath } from ${JSON.stringify(new URL("./snapshot.ts", import.meta.url).href)}; process.stdout.write(evidenceLockPath(${JSON.stringify(dir)}));`;
-    const env = (tmp: string, home: string): NodeJS.ProcessEnv => ({
-      ...process.env,
-      MSTAR_LOCK_DIR: lockRootDir,
-      TMPDIR: tmp,
-      HOME: home,
-    });
-
-    const first = execFileSync(process.execPath, ["--input-type=module", "-e", script], { env: env(lockDir(), lockDir()), encoding: "utf8" });
-    const second = execFileSync(process.execPath, ["--input-type=module", "-e", script], { env: env(lockDir(), lockDir()), encoding: "utf8" });
-
-    expect(first).toBe(second);
-    expect(first.startsWith(lockRootDir)).toBe(true);
-  });
-
-  it("refuses an unresolvable lock root with no directory created", async () => {
-    const previous = process.env["MSTAR_LOCK_DIR"];
-    delete process.env["MSTAR_LOCK_DIR"];
+  it("refuses an unconfigured lock root with no directory created", async () => {
     vi.resetModules();
-    vi.doMock("node:os", async (importOriginal) => ({
-      ...(await importOriginal<typeof os>()),
-      userInfo: () => {
-        throw new Error("no user");
-      },
-    }));
-    try {
-      const fresh = await import("./snapshot.ts");
-      const dir = join(base, "evidence");
+    const fresh = await import("./snapshot.ts");
+    const dir = join(base, "evidence");
 
-      expect(fresh.acquireLock(dir, "validate")).toEqual({
-        ok: false,
-        reason: expect.stringMatching(/^VALIDATION_REFUSED: LOCK_ROOT_UNRESOLVED: /),
-      });
-      expect(existsSync(dir)).toBe(false);
-    } finally {
-      vi.doUnmock("node:os");
-      vi.resetModules();
-      if (previous !== undefined) process.env["MSTAR_LOCK_DIR"] = previous;
-    }
+    expect(fresh.acquireLock(dir, "validate")).toEqual({
+      ok: false,
+      reason: expect.stringMatching(/^VALIDATION_REFUSED: LOCK_ROOT_UNRESOLVED: /),
+    });
+    expect(existsSync(dir)).toBe(false);
+    vi.resetModules();
   });
 });
 

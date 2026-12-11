@@ -8,14 +8,17 @@
 import { copyFileSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { GENERATION_FILES, loadGeneration, type SnapshotGeneration } from "./snapshot.ts";
+import { configureLockRoot, GENERATION_FILES, loadGeneration, type SnapshotGeneration } from "./snapshot.ts";
 
 const SHIPPED = fileURLToPath(new URL("./snapshots/", import.meta.url));
 
 /** Copies the shipped generation into `<dir>/snapshots` and loads it from there. */
 export function isolatedGeneration(dir: string): SnapshotGeneration {
   const snapshots = join(dir, "snapshots");
+  const locks = join(dir, "locks");
   mkdirSync(snapshots, { recursive: true });
+  mkdirSync(locks, { recursive: true });
+  configureLockRoot(locks);
   for (const name of GENERATION_FILES) copyFileSync(join(SHIPPED, name), join(snapshots, name));
   return loadGeneration({ base: dir });
 }

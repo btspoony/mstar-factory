@@ -58,7 +58,7 @@ function fakeDb(): Pick<LeaseDb, "close"> & { closed: () => boolean } {
 async function openDb(): Promise<LeaseDb> {
   const state = await mkdtemp(join(tmpdir(), "mstar-dev-state-"));
   dirs.push(state);
-  const db = openLeaseDb(state);
+  const db = await openLeaseDb(state);
   dbs.push(db);
   return db;
 }

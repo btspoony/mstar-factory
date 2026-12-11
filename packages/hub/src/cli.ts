@@ -223,7 +223,19 @@ export async function cli(
   const foreign = foreignFlag(parsed, name);
   if (foreign !== undefined) return usage(out, `${foreign} is not a flag of \`hub ${name}\``);
 
-  if (name === "serve" && target === undefined) return serve({ assertRuntime: true });
+  // The standalone CLI is its own host boundary: it resolves the operator's environment once and
+  // passes explicit paths, so the application startup reads no directory from the environment.
+  if (name === "serve" && target === undefined) {
+    const stateDir = process.env.MSTAR_HUB_STATE_DIR;
+    const dshHome = process.env.MSTAR_DSH_HOME;
+    const lockDir = process.env.MSTAR_LOCK_DIR;
+    return serve({
+      assertRuntime: true,
+      ...(stateDir === undefined ? {} : { stateDir }),
+      ...(dshHome === undefined ? {} : { dshHome }),
+      ...(lockDir === undefined ? {} : { lockDir }),
+    });
+  }
 
   if (name === "status" && target === undefined) return request(out, port, "GET", "/status");
 

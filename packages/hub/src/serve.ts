@@ -1,6 +1,6 @@
-import { accessSync, constants, mkdtempSync, readFileSync, realpathSync, rmSync, statSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join, sep } from "node:path";
+import { accessSync, constants, readFileSync, realpathSync, statSync } from "node:fs";
+import { mkdtemp, rm } from "node:fs/promises";
+import { dirname, join, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   acknowledgeAlarm,
@@ -39,7 +39,7 @@ import { resolveMcpClientEntry } from "./dsh/mcp-client-entry.ts";
 import { redact } from "./dsh/redact.ts";
 import { createRunner } from "./dsh/runner.ts";
 import { openSdkSession } from "./dsh/sdk-runner.ts";
-import { PROFILE_PATCHES, loadGeneration } from "./dsh/snapshot.ts";
+import { PROFILE_PATCHES, configureLockRoot, loadGeneration } from "./dsh/snapshot.ts";
 import { loadOverlay, type NormalizedValue } from "./dsh/yaml.ts";
 import { createFactoryCarrier, type FactoryCarrier } from "./factory-carrier.ts";
 import { READINESS_WAIT_MS } from "./factory-mcp/readiness.ts";
@@ -124,7 +124,7 @@ const shutdowns = new WeakMap<object, Promise<boolean>>();
 const episodeOwners = new WeakMap<object, ForemanEpisodeService>();
 
 /** The control files each started server published: `stop()` removes them with the listener. */
-const controlOwners = new WeakMap<object, () => void>();
+const controlOwners = new WeakMap<object, () => Promise<void>>();
 
 /** A failed stop is residual, never the error the caller reports or a reason to skip the lease close. */
 async function stopEpisodes(service: ForemanEpisodeService | undefined): Promise<void> {
@@ -136,11 +136,11 @@ async function stopEpisodes(service: ForemanEpisodeService | undefined): Promise
 }
 
 /** Removes the control files this server published: a failed removal is residual, not a failed stop. */
-function removeControl(server: object): void {
+async function removeControl(server: object): Promise<void> {
   const remove = controlOwners.get(server);
   if (remove === undefined) return;
   try {
-    remove();
+    await remove();
   } catch (cause) {
     console.error(`hub: control file cleanup failed: ${reason(cause)}`);
   }
@@ -164,7 +164,7 @@ async function runShutdown(
   await stopEpisodes(episodeOwners.get(server));
   db.close();
   // The control files name a serving Hub; the listener is closed, so they go with it.
-  removeControl(server);
+  await removeControl(server);
   return true;
 }
 
@@ -403,7 +403,7 @@ function readOverlayRows(path: string | null): OverlayRow[] | null {
   return parseOverlayRows(overlay);
 }
 
-function productionEpisodes(
+async function productionEpisodes(
   runtime: SigninRuntime,
   db: LeaseDb,
   stateDir: string,
@@ -411,18 +411,18 @@ function productionEpisodes(
   profiles?: ListenerSeams["profiles"],
   pluginEntryPath?: string,
   mcpClientEntryPath?: string,
-): {
+): Promise<{
   readonly service: ForemanEpisodeService;
   readonly alarms: AlarmAccess;
   readonly prepare: () => Result<void>;
-} | undefined {
+} | undefined> {
   // `undefined` names the tracked default; an explicit `null` names no overlay at all.
   const headlessPatch = profiles === undefined ? PROFILE_PATCHES.headless : profiles.headless;
   // A null patch names no overlay: the start behaves as when no runtime is handed over, and `null`
   // never reaches argv.
   if (headlessPatch === null) return undefined;
   const headlessArgs: readonly string[] = ["--profile", "headless", "--patch", headlessPatch, "--json", "-"];
-  const home = openManagedHome({
+  const home = await openManagedHome({
     ok: true,
     path: runtime.dshHome.path,
     identity: runtime.dshHome,
@@ -669,8 +669,8 @@ export async function startListener(
   // A cancelled start opens nothing; the caller reports the same named cancellation either way.
   if (aborted(signal)) throw cancel();
   // An unsafe state directory is refused before the lease, the bind or any file this start writes.
-  assertStateDirPath(state.dir);
-  const db = (seams?.openDb ?? openLeaseDb)(state.dir);
+  await assertStateDirPath(state.dir);
+  const db = await (seams?.openDb ?? openLeaseDb)(state.dir);
 
   // A fresh bearer every start; revocation is a restart (A-21 § Risks). It stays in memory until
   // the listener has bound, so a start that fails leaves a running Hub's hub.token untouched.
@@ -704,7 +704,7 @@ export async function startListener(
       if (seams.createEpisodes !== undefined) {
         episodes = seams.createEpisodes(runtime, db, state.dir);
       } else {
-        const composed = productionEpisodes(
+        const composed = await productionEpisodes(
           runtime,
           db,
           state.dir,
@@ -796,7 +796,7 @@ export async function startListener(
   // another port of this directory is refused instead of erasing the first one's pid and port.
   let lease: ControlLease;
   try {
-    lease = acquireControlLease(state.dir, process.pid);
+    lease = await acquireControlLease(state.dir, process.pid);
   } catch (cause) {
     await closeQuietly(server);
     await stopEpisodes(episodes);
@@ -807,7 +807,7 @@ export async function startListener(
   try {
     (seams?.publishToken ?? publishToken)(state.dir, token);
   } catch (cause) {
-    lease.release();
+    await lease.release();
     // The forced close also stops the acquired service before the lease closes.
     // A listening Hub whose token nobody can read is unreachable but alive; it stops instead.
     await closeQuietly(server);
@@ -819,20 +819,20 @@ export async function startListener(
   // Both control files land only after the bind and the token: a pid or port that exists names a Hub
   // a client can already reach. A failed publication stops the start instead of serving unannounced.
   try {
-    publishControlFiles(state.dir, process.pid, server.port);
+    await publishControlFiles(state.dir, process.pid, server.port);
   } catch (cause) {
-    lease.release();
+    await lease.release();
     await closeQuietly(server);
     await stopEpisodes(episodes);
     db.close();
     throw new Error(`HUB_METADATA_UNWRITABLE: ${reason(cause)}`);
   }
   // Shutdown removes only this server's metadata, then only this lease's lock.
-  controlOwners.set(server, () => {
+  controlOwners.set(server, async () => {
     try {
-      removeOwnedMetadata(state.dir, process.pid, server.port);
+      await removeOwnedMetadata(state.dir, process.pid, server.port);
     } finally {
-      lease.release();
+      await lease.release();
     }
   });
 
@@ -854,7 +854,15 @@ export async function startListener(
 export interface ServeOptions {
   /** `hub serve` runs steps 3–5; `pnpm dev` skips them. */
   readonly assertRuntime: boolean;
-  /** Defaults to `process.env`. */
+  /** The absolute Hub state directory; the application host passes the resolver's `hub-state/`. */
+  readonly stateDir?: string;
+  /** The absolute managed dsh home; required when `assertRuntime`, passed explicitly by the host. */
+  readonly dshHome?: string;
+  /** The absolute shared lock root; the application host passes the resolver's `locks/`. */
+  readonly lockDir?: string;
+  /** Where a throwaway validation home is created; defaults to the managed home's parent. */
+  readonly validationHomeRoot?: string;
+  /** Defaults to `process.env`; only non-path settings (port, operator id) are read from it. */
   readonly env?: NodeJS.ProcessEnv;
   /** Defaults to `process.exit`; production never returns from it. */
   readonly exit?: (code: number) => void;
@@ -919,10 +927,11 @@ async function assertOnFreshHome(
   executable: string,
   node: string,
   signal: AbortSignal,
+  root: string,
 ): Promise<GuardReport> {
   let dshHome: string;
   try {
-    dshHome = mkdtempSync(join(tmpdir(), "mstar-dsh-assert-"));
+    dshHome = await mkdtemp(join(root, "dsh-assert-"));
   } catch (cause) {
     return redactReport({
       ok: false,
@@ -941,7 +950,7 @@ async function assertOnFreshHome(
     return redactReport(recovery.includes(dshHome) ? report : { ...report, recovery: [...recovery, dshHome] });
   }
   try {
-    rmSync(dshHome, { recursive: true, force: true });
+    await rm(dshHome, { recursive: true, force: true });
   } catch (cause) {
     // The removal failure is cleanup evidence beside the guard's own report, and the named route stays.
     return redactReport({
@@ -991,9 +1000,17 @@ export async function serveMain(options: ServeOptions): Promise<number> {
   const cancel = (cleanup?: readonly string[], recovery?: readonly string[]): number =>
     refuse(`hub: ${STARTUP_CANCELLED}`, cleanup, recovery);
 
-  // 1–2: the one shared state directory; nothing else is created when it is invalid.
-  const state = resolveStateDir(env.MSTAR_HUB_STATE_DIR);
+  // 1–2: the one shared state directory; nothing else is created when it is invalid. The host
+  // passes it explicitly; the standalone CLI resolves its own flag or environment at its boundary.
+  const state = resolveStateDir(options.stateDir);
   if (!state.ok) return fail(`hub: ${state.code}: ${state.message}`);
+  if (options.lockDir !== undefined) {
+    try {
+      configureLockRoot(options.lockDir);
+    } catch (cause) {
+      return fail(`hub: ${reason(cause)}`);
+    }
+  }
   // A lock whose Node disagrees with the compiled pin, or whose dsh disagrees with an independent
   // snapshot pin, is a build defect: refuse before the Node or dsh install, the managed home or the
   // listener, so no runtime can run under a version the lock does not name and no stale generation
@@ -1010,12 +1027,12 @@ export async function serveMain(options: ServeOptions): Promise<number> {
   if (!options.assertRuntime) {
     // A linked or foreign state path is refused before `mkdir`/`chmod` can reach through it.
     try {
-      assertStateDirPath(state.dir);
+      await assertStateDirPath(state.dir);
     } catch (cause) {
       return fail(`hub: ${reason(cause)}`);
     }
     try {
-      ensureStateDir(state.dir);
+      await ensureStateDir(state.dir);
     } catch (cause) {
       return fail(`hub: HUB_STATE_DIR_UNWRITABLE: ${reason(cause)}`);
     }
@@ -1031,9 +1048,12 @@ export async function serveMain(options: ServeOptions): Promise<number> {
   // Absent under `pnpm dev`: the listener then builds no sign-in service.
   let runtime: SigninRuntime | undefined;
 
-  // 3–5: production only; `pnpm dev` skips them and needs no MSTAR_DSH_HOME.
+  // 3–5: production only; `pnpm dev` skips them and needs no managed home.
   if (options.assertRuntime) {
-    const resolved = (options.resolveHome ?? resolveManagedHome)(env.MSTAR_DSH_HOME, state.dir);
+    if (options.lockDir === undefined) {
+      return fail("hub: SNAPSHOTS_LOCK_ROOT_UNRESOLVED: the host configured no lock directory");
+    }
+    const resolved = (options.resolveHome ?? resolveManagedHome)(options.dshHome, state.dir);
     if (!resolved.ok) return fail(`hub: ${resolved.message}`);
 
     // 4a: the owned Node interpreter is installed or verified before any dsh work; every later
@@ -1056,7 +1076,7 @@ export async function serveMain(options: ServeOptions): Promise<number> {
 
     let home: ManagedHome;
     try {
-      home = (options.openHome ?? openManagedHome)(resolved);
+      home = await (options.openHome ?? openManagedHome)(resolved);
     } catch (cause) {
       return refuse(`hub: ${reason(cause)}`, cause instanceof ManagedHomeError ? cause.cleanup : undefined);
     }
@@ -1087,7 +1107,13 @@ export async function serveMain(options: ServeOptions): Promise<number> {
 
     // 5: a fresh isolated home per start, never the managed one. Cleanup finishes before any exit,
     // because production's `process.exit` would not come back through a `finally`.
-    const report = await assertOnFreshHome(options.assert ?? assertDsh, installed.runtime.executable, node, startup.signal);
+    const report = await assertOnFreshHome(
+      options.assert ?? assertDsh,
+      installed.runtime.executable,
+      node,
+      startup.signal,
+      options.validationHomeRoot ?? dirname(resolved.path),
+    );
     if (cancelled() || report.violations.some((violation) => violation.kind === "launch" && violation.code === "CANCELLED")) {
       // The cancellation is primary; whatever the guard retained or could not remove is rendered
       // beside it, including a validation home this start could not delete.

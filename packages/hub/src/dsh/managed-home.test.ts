@@ -75,20 +75,20 @@ afterEach(() => {
 });
 
 describe("resolveManagedHome refusals", () => {
-  it("refuses an undefined, empty, relative or parent-spelled value", () => {
+  it("refuses an undefined, empty, relative or parent-spelled value", async () => {
     expectRefused(undefined, "DSH_HOME_INVALID");
     expectRefused("", "DSH_HOME_INVALID");
     expectRefused("relative/dsh", "DSH_HOME_INVALID");
     expectRefused("../dsh", "DSH_HOME_INVALID");
   });
 
-  it("refuses the account home and canonical ~/.dsh", () => {
+  it("refuses the account home and canonical ~/.dsh", async () => {
     expectRefused(accountHome(), "DSH_HOME_FORBIDDEN");
     expectRefused(join(accountHome(), ".dsh"), "DSH_HOME_FORBIDDEN");
     expectRefused(join(accountHome(), ".dsh", "profiles"), "DSH_HOME_FORBIDDEN");
   });
 
-  it("refuses ancestors of the account home", () => {
+  it("refuses ancestors of the account home", async () => {
     expectRefused(dirname(accountHome()), "DSH_HOME_FORBIDDEN");
     expectRefused(join(accountHome(), ".."), "DSH_HOME_FORBIDDEN");
     expectRefused(parse(accountHome()).root, "DSH_HOME_FORBIDDEN");
@@ -103,14 +103,14 @@ describe("resolveManagedHome refusals", () => {
     expectRefused(join(variant, ".DSH", "profiles"), "DSH_HOME_FORBIDDEN");
   });
 
-  it("still allows a new child of the account home", () => {
+  it("still allows a new child of the account home", async () => {
     expect(resolveManagedHome(join(accountHome(), "mstar-managed-home-probe"), stateDir)).toMatchObject({
       ok: true,
       ownership: "absent",
     });
   });
 
-  it("refuses an oversized marker without holding it to the marker text", () => {
+  it("refuses an oversized marker without holding it to the marker text", async () => {
     const oversized = join(base, "oversized");
     mkdirSync(oversized);
     writeFileSync(join(oversized, MANAGED_HOME_MARKER), "x".repeat(64 * 1024));
@@ -118,7 +118,7 @@ describe("resolveManagedHome refusals", () => {
     expectRefused(oversized, "DSH_HOME_NOT_MANAGED");
   });
 
-  it("refuses the state directory, its children and its ancestors", () => {
+  it("refuses the state directory, its children and its ancestors", async () => {
     expectRefused(stateDir, "DSH_HOME_ALIASES_STATE_DIR");
     expectRefused(join(stateDir, "managed"), "DSH_HOME_ALIASES_STATE_DIR");
     expectRefused(base, "DSH_HOME_ALIASES_STATE_DIR");
@@ -142,7 +142,7 @@ describe("resolveManagedHome refusals", () => {
     expectRefused(join(variant, "managed"), "DSH_HOME_ALIASES_STATE_DIR");
   });
 
-  it("refuses a symbolic link in the final position", () => {
+  it("refuses a symbolic link in the final position", async () => {
     const target = join(base, "target");
     const alias = join(base, "alias");
     mkdirSync(target);
@@ -151,14 +151,14 @@ describe("resolveManagedHome refusals", () => {
     expectRefused(alias, "DSH_HOME_SYMLINK");
   });
 
-  it("refuses a final entry that is not a directory", () => {
+  it("refuses a final entry that is not a directory", async () => {
     const file = join(base, "file");
     writeFileSync(file, "not a home");
 
     expectRefused(file, "DSH_HOME_NOT_DIRECTORY");
   });
 
-  it("refuses a non-empty directory without the ownership marker", () => {
+  it("refuses a non-empty directory without the ownership marker", async () => {
     const foreign = join(base, "foreign");
     mkdirSync(foreign);
     writeFileSync(join(foreign, "x"), "x");
@@ -166,7 +166,7 @@ describe("resolveManagedHome refusals", () => {
     expectRefused(foreign, "DSH_HOME_NOT_MANAGED");
   });
 
-  it("reports an unreadable existing home as unwritable, not invalid or unowned", () => {
+  it("reports an unreadable existing home as unwritable, not invalid or unowned", async () => {
     const foreign = join(base, "foreign");
     mkdirSync(foreign);
     writeFileSync(join(foreign, "x"), "x");
@@ -180,7 +180,7 @@ describe("resolveManagedHome refusals", () => {
     }
   });
 
-  it("keeps ENOENT and ENOTDIR from the populated-directory read as ownership outcomes", () => {
+  it("keeps ENOENT and ENOTDIR from the populated-directory read as ownership outcomes", async () => {
     const foreign = join(base, "foreign");
     mkdirSync(foreign);
     writeFileSync(join(foreign, "x"), "x");
@@ -194,7 +194,7 @@ describe("resolveManagedHome refusals", () => {
     }
   });
 
-  it("reports an unreadable marker as unwritable, not unowned", () => {
+  it("reports an unreadable marker as unwritable, not unowned", async () => {
     const owned = join(base, "owned");
     mkdirSync(owned);
     writeFileSync(join(owned, MANAGED_HOME_MARKER), MANAGED_HOME_MARKER_TEXT);
@@ -216,7 +216,7 @@ describe("resolveManagedHome refusals", () => {
     });
   });
 
-  it("keeps a missing or non-directory marker an ownership conflict", () => {
+  it("keeps a missing or non-directory marker an ownership conflict", async () => {
     const populated = join(base, "populated");
     mkdirSync(populated);
     writeFileSync(join(populated, "x"), "x");
@@ -232,7 +232,7 @@ describe("resolveManagedHome refusals", () => {
 });
 
 describe("resolveManagedHome acceptance", () => {
-  it("accepts a directory carrying the ownership marker", () => {
+  it("accepts a directory carrying the ownership marker", async () => {
     const owned = join(base, "owned");
     mkdirSync(owned);
     writeFileSync(join(owned, MANAGED_HOME_MARKER), MANAGED_HOME_MARKER_TEXT);
@@ -245,7 +245,7 @@ describe("resolveManagedHome acceptance", () => {
     });
   });
 
-  it("records an existing empty directory as empty ownership", () => {
+  it("records an existing empty directory as empty ownership", async () => {
     const empty = join(base, "empty");
     mkdirSync(empty);
 
@@ -256,7 +256,7 @@ describe("resolveManagedHome acceptance", () => {
     });
   });
 
-  it("accepts an absent path and returns its canonical spelling", () => {
+  it("accepts an absent path and returns its canonical spelling", async () => {
     expect(resolveManagedHome(join(base, "managed"), stateDir)).toEqual({
       ok: true,
       path: join(realpathSync(base), "managed"),
@@ -266,9 +266,9 @@ describe("resolveManagedHome acceptance", () => {
 });
 
 /** Both the error class and its code are the contract callers branch on. */
-function expectCode(run: () => unknown, code: ManagedHomeCode): ManagedHomeError {
+async function expectCode(run: () => unknown | Promise<unknown>, code: ManagedHomeCode): Promise<ManagedHomeError> {
   try {
-    run();
+    await run();
   } catch (error) {
     expect(error).toBeInstanceOf(ManagedHomeError);
     expect((error as ManagedHomeError).code).toBe(code);
@@ -284,8 +284,8 @@ function resolved(name: string): ManagedHomeResolution {
 }
 
 describe("openManagedHome", () => {
-  it("creates an absent home 0700 with a 0600 marker", () => {
-    const home = openManagedHome(resolved("home"));
+  it("creates an absent home 0700 with a 0600 marker", async () => {
+    const home = await openManagedHome(resolved("home"));
     try {
       expect(statSync(home.identity.path).mode & 0o777).toBe(0o700);
       const marker = join(home.identity.path, MANAGED_HOME_MARKER);
@@ -296,12 +296,12 @@ describe("openManagedHome", () => {
     }
   });
 
-  it("tightens an existing 0777 directory and writes the marker", () => {
+  it("tightens an existing 0777 directory and writes the marker", async () => {
     const dir = join(base, "open");
     mkdirSync(dir);
     chmodSync(dir, 0o777);
 
-    const home = openManagedHome(resolved("open"));
+    const home = await openManagedHome(resolved("open"));
     try {
       expect(statSync(dir).mode & 0o777).toBe(0o700);
       expect(readFileSync(join(dir, MANAGED_HOME_MARKER), "utf8")).toBe(MANAGED_HOME_MARKER_TEXT);
@@ -310,7 +310,7 @@ describe("openManagedHome", () => {
     }
   });
 
-  it("preserves the marker bytes and mtime of an already managed home", () => {
+  it("preserves the marker bytes and mtime of an already managed home", async () => {
     const dir = join(base, "owned");
     mkdirSync(dir);
     const marker = join(dir, MANAGED_HOME_MARKER);
@@ -319,7 +319,7 @@ describe("openManagedHome", () => {
     utimesSync(marker, old, old);
     const before = statSync(marker).mtimeMs;
 
-    const home = openManagedHome(resolved("owned"));
+    const home = await openManagedHome(resolved("owned"));
     try {
       expect(readFileSync(marker, "utf8")).toBe(MANAGED_HOME_MARKER_TEXT);
       expect(statSync(marker).mtimeMs).toBe(before);
@@ -328,10 +328,10 @@ describe("openManagedHome", () => {
     }
   });
 
-  it("binds the same identity for a second open of the same resolution", () => {
+  it("binds the same identity for a second open of the same resolution", async () => {
     const resolution = resolved("home");
-    const first = openManagedHome(resolution);
-    const second = openManagedHome(resolution);
+    const first = await openManagedHome(resolution);
+    const second = await openManagedHome(resolution);
     try {
       expect(second.identity).toEqual(first.identity);
     } finally {
@@ -340,7 +340,7 @@ describe("openManagedHome", () => {
     }
   });
 
-  it("refuses a held descriptor that names a different inode", () => {
+  it("refuses a held descriptor that names a different inode", async () => {
     const dir = join(base, "owned");
     mkdirSync(dir);
     writeFileSync(join(dir, MANAGED_HOME_MARKER), MANAGED_HOME_MARKER_TEXT);
@@ -350,7 +350,7 @@ describe("openManagedHome", () => {
     const fd = openSync(other, "r");
     let closed = false;
 
-    expectCode(
+    await expectCode(
       () =>
         openManagedHome(resolution, {
           open: (approved): HomeHandle => ({
@@ -367,7 +367,7 @@ describe("openManagedHome", () => {
     expect(closed).toBe(true);
   });
 
-  it("keeps the classification when the mismatched descriptor fails to close", () => {
+  it("keeps the classification when the mismatched descriptor fails to close", async () => {
     const dir = join(base, "owned");
     mkdirSync(dir);
     writeFileSync(join(dir, MANAGED_HOME_MARKER), MANAGED_HOME_MARKER_TEXT);
@@ -377,7 +377,7 @@ describe("openManagedHome", () => {
     const fd = openSync(other, "r");
     let closes = 0;
 
-    const failure = expectCode(
+    const failure = await expectCode(
       () =>
         openManagedHome(resolution, {
           open: (approved): HomeHandle => ({
@@ -397,7 +397,7 @@ describe("openManagedHome", () => {
     expect(failure.cleanup).toEqual([`${resolution.path} (held descriptor): close refused`]);
   });
 
-  it("refuses a marked directory whose marker was removed after resolution", () => {
+  it("refuses a marked directory whose marker was removed after resolution", async () => {
     const dir = join(base, "owned");
     mkdirSync(dir);
     chmodSync(dir, 0o777);
@@ -406,32 +406,32 @@ describe("openManagedHome", () => {
     const resolution = resolved("owned");
     rmSync(marker);
 
-    expectCode(() => openManagedHome(resolution), "DSH_HOME_NOT_MANAGED");
+    expectCode(async () => openManagedHome(resolution), "DSH_HOME_NOT_MANAGED");
     expect(existsSync(marker)).toBe(false);
     expect(statSync(dir).mode & 0o777).toBe(0o777);
   });
 
-  it("refuses a directory marked after resolution observed it empty", () => {
+  it("refuses a directory marked after resolution observed it empty", async () => {
     const dir = join(base, "open");
     mkdirSync(dir);
     const resolution = resolved("open");
     writeFileSync(join(dir, MANAGED_HOME_MARKER), MANAGED_HOME_MARKER_TEXT);
 
-    expectCode(() => openManagedHome(resolution), "DSH_HOME_NOT_MANAGED");
+    expectCode(async () => openManagedHome(resolution), "DSH_HOME_NOT_MANAGED");
   });
 
-  it("refuses a resolved directory that was renamed before it was opened", () => {
+  it("refuses a resolved directory that was renamed before it was opened", async () => {
     const dir = join(base, "home");
     mkdirSync(dir);
     writeFileSync(join(dir, MANAGED_HOME_MARKER), MANAGED_HOME_MARKER_TEXT);
     const resolution = resolved("home");
     renameSync(dir, join(base, "moved"));
 
-    expectCode(() => openManagedHome(resolution), "DSH_HOME_CHANGED");
+    expectCode(async () => openManagedHome(resolution), "DSH_HOME_CHANGED");
     expect(existsSync(dir)).toBe(false);
   });
 
-  it("refuses a symlink replacement without mutating through it", () => {
+  it("refuses a symlink replacement without mutating through it", async () => {
     const dir = join(base, "home");
     mkdirSync(dir);
     chmodSync(dir, 0o777);
@@ -440,24 +440,24 @@ describe("openManagedHome", () => {
     renameSync(dir, moved);
     symlinkSync(moved, dir);
 
-    expectCode(() => openManagedHome(resolution), "DSH_HOME_CHANGED");
+    expectCode(async () => openManagedHome(resolution), "DSH_HOME_CHANGED");
     expect(statSync(moved).mode & 0o777).toBe(0o777);
     expect(existsSync(join(moved, MANAGED_HOME_MARKER))).toBe(false);
   });
 
-  it("refuses a resolved empty directory that gained foreign content without chmodding it", () => {
+  it("refuses a resolved empty directory that gained foreign content without chmodding it", async () => {
     const dir = join(base, "open");
     mkdirSync(dir);
     chmodSync(dir, 0o777);
     const resolution = resolved("open");
     writeFileSync(join(dir, "foreign"), "x");
 
-    expectCode(() => openManagedHome(resolution), "DSH_HOME_NOT_MANAGED");
+    expectCode(async () => openManagedHome(resolution), "DSH_HOME_NOT_MANAGED");
     expect(existsSync(join(dir, MANAGED_HOME_MARKER))).toBe(false);
     expect(statSync(dir).mode & 0o777).toBe(0o777);
   });
 
-  it("refuses a marker replaced with other bytes after resolution without chmodding it", () => {
+  it("refuses a marker replaced with other bytes after resolution without chmodding it", async () => {
     const dir = join(base, "owned");
     mkdirSync(dir);
     chmodSync(dir, 0o777);
@@ -466,25 +466,25 @@ describe("openManagedHome", () => {
     const resolution = resolved("owned");
     writeFileSync(marker, "not ours\n");
 
-    expectCode(() => openManagedHome(resolution), "DSH_HOME_NOT_MANAGED");
+    expectCode(async () => openManagedHome(resolution), "DSH_HOME_NOT_MANAGED");
     expect(readFileSync(marker, "utf8")).toBe("not ours\n");
     expect(statSync(dir).mode & 0o777).toBe(0o777);
   });
 
-  it("refuses a foreign directory that appeared at an absent resolved path", () => {
+  it("refuses a foreign directory that appeared at an absent resolved path", async () => {
     const resolution = resolved("home");
     const dir = join(base, "home");
     mkdirSync(dir);
 
-    expectCode(() => openManagedHome(resolution), "DSH_HOME_CHANGED");
+    expectCode(async () => openManagedHome(resolution), "DSH_HOME_CHANGED");
     expect(existsSync(join(dir, MANAGED_HOME_MARKER))).toBe(false);
   });
 
-  it("refuses a path replaced immediately after the staging rename", () => {
+  it("refuses a path replaced immediately after the staging rename", async () => {
     const resolution = resolved("home");
     const moved = join(base, "moved");
 
-    expectCode(
+    await expectCode(
       () =>
         openManagedHome(resolution, {
           rename: (from, to) => {
@@ -498,11 +498,11 @@ describe("openManagedHome", () => {
     expect(existsSync(join(moved, MANAGED_HOME_MARKER))).toBe(false);
   });
 
-  it("refuses a final path that disappeared after the staging rename", () => {
+  it("refuses a final path that disappeared after the staging rename", async () => {
     const resolution = resolved("home");
     const dir = join(base, "home");
 
-    expectCode(
+    await expectCode(
       () =>
         openManagedHome(resolution, {
           rename: (from, to) => {
@@ -515,10 +515,10 @@ describe("openManagedHome", () => {
     expect(existsSync(dir)).toBe(false);
   });
 
-  it("reports a rename that loses to a foreign entry as changed", () => {
+  it("reports a rename that loses to a foreign entry as changed", async () => {
     const resolution = resolved("home");
 
-    expectCode(
+    await expectCode(
       () =>
         openManagedHome(resolution, {
           rename: () => {
@@ -530,9 +530,9 @@ describe("openManagedHome", () => {
     expect(existsSync(resolution.path)).toBe(false);
   });
 
-  it("reports an ordinary rename failure as unwritable", () => {
+  it("reports an ordinary rename failure as unwritable", async () => {
     const resolution = resolved("home");
-    const failure = expectCode(
+    const failure = await expectCode(
       () =>
         openManagedHome(resolution, {
           rename: () => {
@@ -544,11 +544,11 @@ describe("openManagedHome", () => {
     expect(failure.cleanup).toBeUndefined();
   });
 
-  it("reports a staging directory removed before its open as changed and keeps the residue", () => {
+  it("reports a staging directory removed before its open as changed and keeps the residue", async () => {
     const resolution = resolved("home");
     let staging = "";
 
-    const failure = expectCode(
+    const failure = await expectCode(
       () =>
         openManagedHome(resolution, {
           open: (approved) => {
@@ -567,13 +567,13 @@ describe("openManagedHome", () => {
     expect(failure.cleanup).toEqual([`${staging}: cleanup refused`]);
   });
 
-  it("reports a descriptor-open failure on a stable home as unwritable", () => {
+  it("reports a descriptor-open failure on a stable home as unwritable", async () => {
     const dir = join(base, "owned");
     mkdirSync(dir);
     writeFileSync(join(dir, MANAGED_HOME_MARKER), MANAGED_HOME_MARKER_TEXT);
     const resolution = resolved("owned");
 
-    const failure = expectCode(
+    const failure = await expectCode(
       () =>
         openManagedHome(resolution, {
           open: (approved) => {
@@ -585,27 +585,27 @@ describe("openManagedHome", () => {
     expect(failure.message).toContain("EMFILE");
   });
 
-  it.skipIf(isRoot)("reports an unreadable stable home as unwritable, not changed", () => {
+  it.skipIf(isRoot)("reports an unreadable stable home as unwritable, not changed", async () => {
     const dir = join(base, "owned");
     mkdirSync(dir);
     writeFileSync(join(dir, MANAGED_HOME_MARKER), MANAGED_HOME_MARKER_TEXT);
     const resolution = resolved("owned");
     chmodSync(dir, 0o000);
     try {
-      const failure = expectCode(() => openManagedHome(resolution), "DSH_HOME_UNWRITABLE");
+      const failure = await expectCode(async () => openManagedHome(resolution), "DSH_HOME_UNWRITABLE");
       expect(failure.message).toContain("EACCES");
     } finally {
       chmodSync(dir, 0o700);
     }
   });
 
-  it("reports an unreadable marker during revalidation as unwritable, not not-managed", () => {
+  it("reports an unreadable marker during revalidation as unwritable, not not-managed", async () => {
     const dir = join(base, "owned");
     mkdirSync(dir);
     writeFileSync(join(dir, MANAGED_HOME_MARKER), MANAGED_HOME_MARKER_TEXT);
     const resolution = resolved("owned");
 
-    const failure = expectCode(
+    const failure = await expectCode(
       () =>
         openManagedHome(resolution, {
           lstatMarker: () => {
@@ -618,12 +618,12 @@ describe("openManagedHome", () => {
     expect(readFileSync(join(dir, MANAGED_HOME_MARKER), "utf8")).toBe(MANAGED_HOME_MARKER_TEXT);
   });
 
-  it("reports an unreadable empty home during revalidation as unwritable", () => {
+  it("reports an unreadable empty home during revalidation as unwritable", async () => {
     const dir = join(base, "open");
     mkdirSync(dir);
     const resolution = resolved("open");
 
-    expectCode(
+    await expectCode(
       () =>
         openManagedHome(resolution, {
           openDir: () => {
@@ -634,12 +634,12 @@ describe("openManagedHome", () => {
     );
   });
 
-  it("keeps a vanished empty home an ownership conflict during revalidation", () => {
+  it("keeps a vanished empty home an ownership conflict during revalidation", async () => {
     const dir = join(base, "open");
     mkdirSync(dir);
     const resolution = resolved("open");
 
-    expectCode(
+    await expectCode(
       () =>
         openManagedHome(resolution, {
           openDir: () => {
@@ -650,14 +650,14 @@ describe("openManagedHome", () => {
     );
   });
 
-  it("reports a binding that changes during acquisition as changed", () => {
+  it("reports a binding that changes during acquisition as changed", async () => {
     const dir = join(base, "owned");
     mkdirSync(dir);
     writeFileSync(join(dir, MANAGED_HOME_MARKER), MANAGED_HOME_MARKER_TEXT);
     const resolution = resolved("owned");
     const moved = join(base, "moved");
 
-    const failure = expectCode(
+    const failure = await expectCode(
       () =>
         openManagedHome(resolution, {
           open: (approved) =>
@@ -673,10 +673,10 @@ describe("openManagedHome", () => {
     expect(failure.message).toContain("HOME_CHANGED");
   });
 
-  it("leaves no final marker when publication fails and a fresh retry succeeds", () => {
+  it("leaves no final marker when publication fails and a fresh retry succeeds", async () => {
     const resolution = resolved("home");
 
-    expectCode(
+    await expectCode(
       () =>
         openManagedHome(resolution, {
           link: () => {
@@ -688,7 +688,7 @@ describe("openManagedHome", () => {
     expect(existsSync(join(resolution.path, MANAGED_HOME_MARKER))).toBe(false);
     expect(readdirSync(resolution.path)).toEqual([]);
 
-    const home = openManagedHome(resolved("home"));
+    const home = await openManagedHome(resolved("home"));
     try {
       expect(readFileSync(join(resolution.path, MANAGED_HOME_MARKER), "utf8")).toBe(MANAGED_HOME_MARKER_TEXT);
     } finally {
@@ -696,9 +696,9 @@ describe("openManagedHome", () => {
     }
   });
 
-  it("discloses temporary-marker residue when cleanup fails", () => {
+  it("discloses temporary-marker residue when cleanup fails", async () => {
     const resolution = resolved("home");
-    const failure = expectCode(
+    const failure = await expectCode(
       () =>
         openManagedHome(resolution, {
           link: () => {
@@ -714,9 +714,9 @@ describe("openManagedHome", () => {
     expect(readdirSync(resolution.path).some((name) => name.endsWith(".tmp"))).toBe(true);
   });
 
-  it("keeps a published home open with its temporary-marker residue", () => {
+  it("keeps a published home open with its temporary-marker residue", async () => {
     const resolution = resolved("home");
-    const home = openManagedHome(resolution, {
+    const home = await openManagedHome(resolution, {
       remove: () => {
         throw Object.assign(new Error("cleanup refused"), { code: "EACCES" });
       },
@@ -729,24 +729,24 @@ describe("openManagedHome", () => {
       home.close();
     }
 
-    openManagedHome(resolved("home")).close();
-    openManagedHome(resolution).close();
+    (await openManagedHome(resolved("home"))).close();
+    (await openManagedHome(resolution)).close();
   });
 
-  it("verify() refuses a path that no longer names the bound directory", () => {
-    const home = openManagedHome(resolved("home"));
+  it("verify() refuses a path that no longer names the bound directory", async () => {
+    const home = await openManagedHome(resolved("home"));
     try {
       renameSync(join(base, "home"), join(base, "moved"));
-      expectCode(() => home.verify(), "DSH_HOME_CHANGED");
+      await expectCode(() => home.verify(), "DSH_HOME_CHANGED");
     } finally {
       home.close();
     }
   });
 
-  it("close() is idempotent and releases the descriptor once", () => {
+  it("close() is idempotent and releases the descriptor once", async () => {
     mkdirSync(join(base, "open"));
     let closes = 0;
-    const home = openManagedHome(resolved("open"), {
+    const home = await openManagedHome(resolved("open"), {
       open: (approved) => {
         const handle = openHome(approved);
         return {
@@ -764,10 +764,10 @@ describe("openManagedHome", () => {
     expect(closes).toBe(1);
   });
 
-  it("keeps a failed close retryable until the descriptor is released", () => {
+  it("keeps a failed close retryable until the descriptor is released", async () => {
     mkdirSync(join(base, "open"));
     let closes = 0;
-    const home = openManagedHome(resolved("open"), {
+    const home = await openManagedHome(resolved("open"), {
       open: (approved) => {
         const handle = openHome(approved);
         return {
@@ -787,7 +787,7 @@ describe("openManagedHome", () => {
     expect(closes).toBe(2);
   });
 
-  it("labels a cleanup close failure as a held descriptor", () => {
+  it("labels a cleanup close failure as a held descriptor", async () => {
     const dir = join(base, "open");
     mkdirSync(dir);
     const resolution = resolved("open");
@@ -795,7 +795,7 @@ describe("openManagedHome", () => {
     const fd = openSync(dir, "r");
     let closes = 0;
 
-    const failure = expectCode(
+    const failure = await expectCode(
       () =>
         openManagedHome(resolution, {
           open: (approved) => ({
@@ -815,7 +815,7 @@ describe("openManagedHome", () => {
     expect(failure.cleanup).toEqual([`${resolution.path} (held descriptor): close refused`]);
   });
 
-  it("refuses a directory whose marker holds other bytes, leaving its mode alone", () => {
+  it("refuses a directory whose marker holds other bytes, leaving its mode alone", async () => {
     const foreign = join(base, "foreign");
     mkdirSync(foreign);
     chmodSync(foreign, 0o777);

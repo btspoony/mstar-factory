@@ -34,14 +34,14 @@ async function newDir(): Promise<string> {
   return dir;
 }
 
-function openDbAt(dir: string): LeaseDb {
-  const db = openLeaseDb(dir);
+async function openDbAt(dir: string): Promise<LeaseDb> {
+  const db = await openLeaseDb(dir);
   openDbs.push(db);
   return db;
 }
 
 async function newDb(): Promise<LeaseDb> {
-  return openDbAt(await newDir());
+  return await openDbAt(await newDir());
 }
 
 /** Closes a handle before `afterEach` would close it again. */
@@ -573,7 +573,7 @@ describe("foreman archive append-only", () => {
 describe("foreman archive durability", () => {
   it("reopen keeps every row and turns the same wake into duplicate", async () => {
     const dir = await newDir();
-    let db = openDbAt(dir);
+    let db = await openDbAt(dir);
     appendArchiveEntry(db, entryFor("factory-a", 1));
     const first = claimWake(db, claimFor("factory-a", "wake-1", "snap-1"));
     const episode = (attempt: number, transition: EpisodeTransition, n: number) =>
@@ -600,7 +600,7 @@ describe("foreman archive durability", () => {
     expect(rows).toEqual([1, 1, 3, 2, 0, 0, 0]);
     closeDb(db);
 
-    db = openDbAt(dir);
+    db = await openDbAt(dir);
     expect(listArchiveEntries(db, factoryId("factory-a"))).toEqual(entries);
     expect(episodeRows(db)).toEqual(episodes);
     const again = claimWake(db, claimFor("factory-a", "wake-1"));
@@ -610,7 +610,7 @@ describe("foreman archive durability", () => {
 
   it("replayProjection is identical before and after reopen", async () => {
     const dir = await newDir();
-    let db = openDbAt(dir);
+    let db = await openDbAt(dir);
     appendArchiveEntry(db, entryFor("factory-a", 1));
     const claim = claimWake(db, claimFor("factory-a", "wake-1", "snap-1"));
     appendArchiveEntry(db, entryFor("factory-a", 2));
@@ -623,7 +623,7 @@ describe("foreman archive durability", () => {
     const before = replayProjection(db, input);
     closeDb(db);
 
-    db = openDbAt(dir);
+    db = await openDbAt(dir);
     expect(replayProjection(db, input)).toEqual(before);
     if (!before.ok) throw new Error(before.error.code);
     expect(before.value.entries.map((entry) => entry.text)).toEqual(["entry 2"]);
@@ -631,8 +631,8 @@ describe("foreman archive durability", () => {
 
   it("two connections on one state dir never share a sequence", async () => {
     const dir = await newDir();
-    const first = openDbAt(dir);
-    const second = openDbAt(dir);
+    const first = await openDbAt(dir);
+    const second = await openDbAt(dir);
 
     const sequences = [1, 2, 3, 4, 5, 6].map(
       (n) => appendArchiveEntry(n % 2 === 0 ? second : first, entryFor("factory-a", n)).sequence,
@@ -670,12 +670,12 @@ describe("foreman archive durability", () => {
     const snapshot = '{"charter":"v1","note":"line 1\\nline 2","quote":"\\"x\\"","check":"✓"}';
     const text = 'BEGIN\n  "quoted" — ✓\nEND';
     const dir = await newDir();
-    let db = openDbAt(dir);
+    let db = await openDbAt(dir);
     claimWake(db, claimFor("factory-a", "wake-1", snapshot));
     appendArchiveEntry(db, { ...entryFor("factory-a", 1), text });
     closeDb(db);
 
-    db = openDbAt(dir);
+    db = await openDbAt(dir);
     const projection = replayProjection(db, {
       factoryId: factoryId("factory-a"),
       identityVersion: 1,
@@ -1063,7 +1063,7 @@ describe("foreman archive migration", () => {
     migrateForemanArchive(db);
     closeDb(db);
 
-    const reopened = openDbAt(dir);
+    const reopened = await openDbAt(dir);
 
     expect(() => reopened.connection.exec("UPDATE foreman_archive SET text = text")).toThrow(
       /append-only/u,

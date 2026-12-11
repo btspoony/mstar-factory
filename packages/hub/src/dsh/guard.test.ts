@@ -15,19 +15,15 @@ import type { NormalizedTree } from "./yaml.ts";
 const MODULE_DIR = dirname(fileURLToPath(import.meta.url));
 const created: string[] = [];
 let testLockRoot = "";
-let previousLockDir: string | undefined;
 
 beforeAll(() => {
   testLockRoot = mkdtempSync(join(tmpdir(), "dsh-guard-locks-"));
-  previousLockDir = process.env["MSTAR_LOCK_DIR"];
-  process.env["MSTAR_LOCK_DIR"] = testLockRoot;
+  snapshot.configureLockRoot(testLockRoot);
 });
 
 afterAll(() => {
   // Owner-safe: only this suite's isolated lock root is removed, never the production ~/.cache/mstar.
   rmSync(testLockRoot, { recursive: true, force: true });
-  if (previousLockDir === undefined) delete process.env["MSTAR_LOCK_DIR"];
-  else process.env["MSTAR_LOCK_DIR"] = previousLockDir;
 });
 
 function directory(prefix: string): string {
@@ -606,6 +602,8 @@ describe("assertDsh", () => {
       return { ...actual, statSync: stat };
     });
     try {
+      const freshSnapshot = await import("./snapshot.ts");
+      freshSnapshot.configureLockRoot(testLockRoot);
       const guard = await import("./guard.ts");
       const report = await guard.assertDsh(target({}, home), { profiles: ["console"], run });
 

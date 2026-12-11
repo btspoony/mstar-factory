@@ -1,5 +1,5 @@
 import { randomBytes } from "node:crypto";
-import { closeSync, fstatSync, lstatSync, openSync, readFileSync, readSync, renameSync, rmSync, unlinkSync, writeFileSync, type Stats } from "node:fs";
+import { lstat, open, readFile, rename, rm, unlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 
 /** The one lease that makes a state directory's control metadata single-writer. */
@@ -12,7 +12,7 @@ export const HUB_PORT_FILE = "hub.port";
 export interface ControlLease {
   readonly pid: number;
   readonly token: string;
-  release(): void;
+  release(): Promise<void>;
 }
 
 interface RecordedOwner {
@@ -38,21 +38,21 @@ function busy(path: string, detail: string): Error {
  * The recorded owner and the inode it was read from; `undefined` when the file is gone. An unreadable
  * or malformed record is not proof of a dead owner, so it refuses instead of guessing.
  */
-function readOwner(path: string): RecordedOwner | undefined {
-  let fd: number;
+async function readOwner(path: string): Promise<RecordedOwner | undefined> {
+  let handle;
   try {
-    fd = openSync(path, "r");
+    handle = await open(path, "r");
   } catch (error) {
     if (codeOf(error) === "ENOENT") return undefined;
     throw busy(path, causeOf(error));
   }
   try {
-    const entry = fstatSync(fd);
+    const entry = await handle.stat();
     const buffer = Buffer.alloc(entry.size);
-    const read = readSync(fd, buffer, 0, buffer.length, 0);
+    const { bytesRead } = await handle.read(buffer, 0, buffer.length, 0);
     let parsed: unknown;
     try {
-      parsed = JSON.parse(buffer.subarray(0, read).toString("utf8"));
+      parsed = JSON.parse(buffer.subarray(0, bytesRead).toString("utf8"));
     } catch {
       throw busy(path, "cannot be read; confirm no Hub is running before removing it");
     }
@@ -64,7 +64,7 @@ function readOwner(path: string): RecordedOwner | undefined {
     }
     return { pid, token, dev: entry.dev, ino: entry.ino };
   } finally {
-    closeSync(fd);
+    await handle.close();
   }
 }
 
@@ -78,10 +78,10 @@ function alive(pid: number): boolean {
   }
 }
 
-function releaseControlLease(path: string, token: string): void {
+async function releaseControlLease(path: string, token: string): Promise<void> {
   let raw: string;
   try {
-    raw = readFileSync(path, "utf8");
+    raw = await readFile(path, "utf8");
   } catch (error) {
     if (codeOf(error) === "ENOENT") return;
     throw error;
@@ -94,7 +94,7 @@ function releaseControlLease(path: string, token: string): void {
     return;
   }
   if ((recorded as { readonly token?: unknown } | null)?.token !== token) return;
-  unlinkSync(path);
+  await unlink(path);
 }
 
 /**
@@ -102,25 +102,25 @@ function releaseControlLease(path: string, token: string): void {
  * stale one is reclaimed only after its pid is proven dead and the file is still the inode that was
  * read, so a replacement between the check and the removal is never deleted.
  */
-export function acquireControlLease(dir: string, pid: number): ControlLease {
+export async function acquireControlLease(dir: string, pid: number): Promise<ControlLease> {
   const path = join(dir, CONTROL_LOCK);
   const token = randomBytes(16).toString("hex");
   // Two rounds: one recovery attempt when the stale file vanished under the check.
   for (let round = 0; round < 2; round += 1) {
     try {
-      writeFileSync(path, `${JSON.stringify({ pid, token })}\n`, { mode: 0o600, flag: "wx" });
+      await writeFile(path, `${JSON.stringify({ pid, token })}\n`, { mode: 0o600, flag: "wx" });
       return { pid, token, release: () => releaseControlLease(path, token) };
     } catch (error) {
       if (codeOf(error) !== "EEXIST") {
         throw new Error(`HUB_METADATA_UNWRITABLE: ${path}: ${causeOf(error)}`);
       }
     }
-    const owner = readOwner(path);
+    const owner = await readOwner(path);
     if (owner === undefined) continue;
     if (alive(owner.pid)) throw busy(path, `held by live pid ${owner.pid}`);
-    let entry: Stats;
+    let entry;
     try {
-      entry = lstatSync(path);
+      entry = await lstat(path);
     } catch (error) {
       if (codeOf(error) === "ENOENT") continue;
       throw busy(path, causeOf(error));
@@ -128,7 +128,7 @@ export function acquireControlLease(dir: string, pid: number): ControlLease {
     if (entry.dev !== owner.dev || entry.ino !== owner.ino) {
       throw busy(path, "changed while its stale owner was checked");
     }
-    unlinkSync(path);
+    await unlink(path);
   }
   throw busy(path, "is held by another Hub");
 }
@@ -137,16 +137,16 @@ export function acquireControlLease(dir: string, pid: number): ControlLease {
  * One control file through a staged rename: `0600` is set on the staging file before a byte lands, so
  * a reader sees the previous file or the new one, and a mid-write failure removes the staging path.
  */
-function writeControlFile(dir: string, name: string, text: string): void {
+async function writeControlFile(dir: string, name: string, text: string): Promise<void> {
   const staging = join(dir, `${name}.new-${process.pid}`);
   // This pid's own residue from an interrupted start; no other writer's file is touched.
-  rmSync(staging, { force: true });
+  await rm(staging, { force: true });
   try {
-    writeFileSync(staging, text, { mode: 0o600, flag: "wx" });
-    renameSync(staging, join(dir, name));
+    await writeFile(staging, text, { mode: 0o600, flag: "wx" });
+    await rename(staging, join(dir, name));
   } catch (cause) {
     try {
-      rmSync(staging, { force: true });
+      await rm(staging, { force: true });
     } catch {
       // The write failure is the one the caller reports.
     }
@@ -155,30 +155,30 @@ function writeControlFile(dir: string, name: string, text: string): void {
 }
 
 /** Publishes both control files: the port first, so a pid never names a Hub whose port is unreadable. */
-export function publishControlFiles(dir: string, pid: number, port: number): void {
-  writeControlFile(dir, HUB_PORT_FILE, `${port}\n`);
+export async function publishControlFiles(dir: string, pid: number, port: number): Promise<void> {
+  await writeControlFile(dir, HUB_PORT_FILE, `${port}\n`);
   try {
-    writeControlFile(dir, HUB_PID_FILE, `${pid}\n`);
+    await writeControlFile(dir, HUB_PID_FILE, `${pid}\n`);
   } catch (cause) {
-    removeOwnedMetadata(dir, pid, port);
+    await removeOwnedMetadata(dir, pid, port);
     throw cause;
   }
 }
 
 /** Removes one published file only while it still holds `expected`. */
-function removeIfMatches(path: string, expected: string): void {
+async function removeIfMatches(path: string, expected: string): Promise<void> {
   let raw: string;
   try {
-    raw = readFileSync(path, "utf8");
+    raw = await readFile(path, "utf8");
   } catch (error) {
     if (codeOf(error) === "ENOENT") return;
     throw error;
   }
-  if (raw.trim() === expected) unlinkSync(path);
+  if (raw.trim() === expected) await unlink(path);
 }
 
 /** Removes `hub.pid`/`hub.port` only while they still describe this server, never a newer one's pair. */
-export function removeOwnedMetadata(dir: string, pid: number, port: number): void {
-  removeIfMatches(join(dir, HUB_PID_FILE), String(pid));
-  removeIfMatches(join(dir, HUB_PORT_FILE), String(port));
+export async function removeOwnedMetadata(dir: string, pid: number, port: number): Promise<void> {
+  await removeIfMatches(join(dir, HUB_PID_FILE), String(pid));
+  await removeIfMatches(join(dir, HUB_PORT_FILE), String(port));
 }

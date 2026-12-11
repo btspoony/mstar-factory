@@ -664,22 +664,25 @@ export type SnapshotsLockOutcome<T> =
   | { readonly ok: true; readonly value: T; readonly release: SnapshotsLockRelease }
   | { readonly ok: false; readonly reason: "SNAPSHOTS_LOCKED"; readonly path: string };
 
+/** The process's one shared lock root, set once by the host before any lock is taken. */
+let configuredLockRoot: string | undefined;
+
 /**
- * The shared lock root: an absolute `MSTAR_LOCK_DIR`, else the passwd home's cache directory.
- * `os.userInfo()` reads the user database, not the process-local `HOME`, so two processes of one
- * user meet on one root; a relative override or an unresolvable user fails closed.
+ * Binds this process to the host-provided lock root. The application host passes the resolver's
+ * `locks/` subpath; a standalone CLI resolves its own flag or environment at its boundary. A
+ * relative path is refused, and no account-home or cwd fallback exists.
  */
+export function configureLockRoot(root: string): void {
+  if (!isAbsolute(root)) throw new Error(`SNAPSHOTS_LOCK_ROOT_UNRESOLVED: the lock root must be absolute: ${root}`);
+  configuredLockRoot = root;
+}
+
+/** The shared lock root every transaction slot uses; unset is a named refusal, never a guess. */
 export function lockRoot(): string {
-  const override = process.env["MSTAR_LOCK_DIR"];
-  if (override !== undefined && override !== "") {
-    if (!isAbsolute(override)) throw new Error(`MSTAR_LOCK_DIR must be an absolute path: ${override}`);
-    return override;
+  if (configuredLockRoot === undefined) {
+    throw new Error("SNAPSHOTS_LOCK_ROOT_UNRESOLVED: the host configured no lock directory");
   }
-  try {
-    return join(accountHome(), ".cache", "mstar");
-  } catch (error) {
-    throw new Error(`SNAPSHOTS_LOCK_ROOT_UNRESOLVED: ${causeOf(error)}`);
-  }
+  return configuredLockRoot;
 }
 
 /**

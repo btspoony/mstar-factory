@@ -38,8 +38,8 @@ function newStateDir(): string {
 }
 
 /** A factory the CLI admits: the registry entry it reads and the root on disk it requires. */
-function seedFactory(stateDir: string, factoryId = "factory-1"): void {
-  registerFactory(stateDir, factoryId);
+async function seedFactory(stateDir: string, factoryId = "factory-1"): Promise<void> {
+  await registerFactory(stateDir, factoryId);
   const resolved = resolveFactoryRuntimeContext({ stateDir, factoryId });
   if (!resolved.ok) throw new Error(resolved.error.message);
 }
@@ -53,8 +53,8 @@ function openOwner(stateDir: string, factoryId = "factory-1"): FactoryNotepadOwn
 }
 
 /** The Hub's durable registry entry; the CLI only reads this file. */
-function registerFactory(stateDir: string, id = "factory-1"): void {
-  const db = openLeaseDb(stateDir);
+async function registerFactory(stateDir: string, id = "factory-1"): Promise<void> {
+  const db = await openLeaseDb(stateDir);
   try {
     writeFactory(db, { id: factoryId(id), name: "Cell One", charterPath: null, runState: "running" });
   } finally {
@@ -153,7 +153,7 @@ afterEach(() => {
 });
 
 describe("factory-tools cli", () => {
-  it("accepts exactly the four operator flags and nothing else", () => {
+  it("accepts exactly the four operator flags and nothing else", async () => {
     const stateDir = newStateDir();
     const base = argvFor(stateDir, "req-usage", "ACTION_REQUIRED");
     const usageCases: readonly (readonly string[])[] = [
@@ -178,7 +178,7 @@ describe("factory-tools cli", () => {
     expect(existsSync(join(stateDir, "factories"))).toBe(false);
   });
 
-  it("refuses invalid operation input with the shared receipt before creating any factory state", () => {
+  it("refuses invalid operation input with the shared receipt before creating any factory state", async () => {
     const stateDir = newStateDir();
     const cases: readonly (readonly [string, string])[] = [
       ["req-fresh", "CARRIER_UNAVAILABLE"],
@@ -205,9 +205,9 @@ describe("factory-tools cli", () => {
     expect(existsSync(join(stateDir, "factories"))).toBe(false);
   });
 
-  it("accepts a request id that starts with -- because the core owns the value boundary", () => {
+  it("accepts a request id that starts with -- because the core owns the value boundary", async () => {
     const stateDir = newStateDir();
-    seedFactory(stateDir);
+    await seedFactory(stateDir);
     const { code, body } = run(argvFor(stateDir, "--req-1", "ACTION_REQUIRED"));
     expect(code).toBe(0);
     expect(body.status).toBe("escalated");
@@ -215,9 +215,9 @@ describe("factory-tools cli", () => {
     expect(count(openOwner(stateDir), "factory_alarm_log")).toBe(1);
   });
 
-  it("accepts a request id equal to a flag literal and still refuses a truly missing value", () => {
+  it("accepts a request id equal to a flag literal and still refuses a truly missing value", async () => {
     const stateDir = newStateDir();
-    seedFactory(stateDir);
+    await seedFactory(stateDir);
     // `--reason-code` is a core-valid opaque request id; only an absent value is a missing value.
     const { code, body } = run(argvFor(stateDir, "--reason-code", "ACTION_REQUIRED"));
     expect(code).toBe(0);
@@ -228,7 +228,7 @@ describe("factory-tools cli", () => {
     expect(run(["--state-dir", stateDir, "--factory-id", "factory-1", "--request-id"]).code).toBe(2);
   });
 
-  it("prints the usage for --help and writes nothing", () => {
+  it("prints the usage for --help and writes nothing", async () => {
     const { code, raw } = run(["--help"]);
     expect(code).toBe(0);
     expect(raw.trim()).toBe(
@@ -236,9 +236,9 @@ describe("factory-tools cli", () => {
     );
   });
 
-  it("escalates once, reports the duplicate, and refuses a changed reason code", () => {
+  it("escalates once, reports the duplicate, and refuses a changed reason code", async () => {
     const stateDir = newStateDir();
-    seedFactory(stateDir);
+    await seedFactory(stateDir);
     const first = run(argvFor(stateDir, "req-cli", "ACTION_REQUIRED"));
     expect(first.code).toBe(0);
     expect(first.body.status).toBe("escalated");
@@ -272,9 +272,9 @@ describe("factory-tools cli", () => {
     expect(alarms(owner)[0]?.alarmId).toBe(alarm.alarmId);
   });
 
-  it("refuses an unregistered factory id before creating any state", () => {
+  it("refuses an unregistered factory id before creating any state", async () => {
     const stateDir = newStateDir();
-    registerFactory(stateDir, "factory-1");
+    await registerFactory(stateDir, "factory-1");
     const argv = argvFor(stateDir, "req-unknown", "ACTION_REQUIRED");
     argv[3] = "factory-2";
 
@@ -292,7 +292,7 @@ describe("factory-tools cli", () => {
     });
     // The CLI read the registry; it did not create the factory or write the Hub database.
     expect(existsSync(join(stateDir, "factories"))).toBe(false);
-    const db = openLeaseDb(stateDir);
+    const db = await openLeaseDb(stateDir);
     try {
       expect(readFactories(db).map((factory) => factory.id)).toEqual(["factory-1"]);
     } finally {
@@ -300,9 +300,9 @@ describe("factory-tools cli", () => {
     }
   });
 
-  it("refuses a registered factory id with no existing root without creating one", () => {
+  it("refuses a registered factory id with no existing root without creating one", async () => {
     const stateDir = newStateDir();
-    registerFactory(stateDir);
+    await registerFactory(stateDir);
     const { code, body } = run(argvFor(stateDir, "req-unknown", "ACTION_REQUIRED"));
     expect(code).toBe(1);
     // The root check runs after the registry read and refuses before either component exists.
@@ -310,9 +310,9 @@ describe("factory-tools cli", () => {
     expect(existsSync(join(stateDir, "factories"))).toBe(false);
   });
 
-  it("reconciles a crashed escalation before recording a new one", () => {
+  it("reconciles a crashed escalation before recording a new one", async () => {
     const stateDir = newStateDir();
-    registerFactory(stateDir);
+    await registerFactory(stateDir);
     const owner = openOwner(stateDir);
     // The reachable crash window: a pending escalate_to_human intent with its durable alarm, uncommitted.
     owner.db.connection.exec(
@@ -337,9 +337,9 @@ describe("factory-tools cli", () => {
     expect(intentStates(reopened)).toEqual(["committed", "pending"]);
   });
 
-  it("refuses and closes the owner when restart reconciliation fails", () => {
+  it("refuses and closes the owner when restart reconciliation fails", async () => {
     const stateDir = newStateDir();
-    registerFactory(stateDir);
+    await registerFactory(stateDir);
     const owner = openOwner(stateDir);
     owner.db.connection.exec(
       "CREATE TRIGGER block_commit BEFORE UPDATE ON factory_intent_log BEGIN SELECT RAISE(ABORT, 'commit blocked'); END",
@@ -366,7 +366,7 @@ describe("factory-tools cli", () => {
     expect(count(reopened, "factory_alarm_log")).toBe(1);
   });
 
-  it("reports an unreadable registry as unavailable instead of unregistered", () => {
+  it("reports an unreadable registry as unavailable instead of unregistered", async () => {
     const stateDir = newStateDir();
     const db = new DatabaseSync(join(stateDir, "hub-state.sqlite"));
     db.exec("CREATE TABLE factories (junk TEXT)");
@@ -392,7 +392,7 @@ describe("factory-tools cli", () => {
     expect(absent.body).toMatchObject({ status: "refused", code: "FACTORY_NOT_REGISTERED" });
   });
 
-  it("reports an inaccessible registry path as unavailable without a raw diagnostic", () => {
+  it("reports an inaccessible registry path as unavailable without a raw diagnostic", async () => {
     const stateFile = join(newStateDir(), "state-file");
     writeFileSync(stateFile, "");
 
@@ -413,7 +413,7 @@ describe("factory-tools cli", () => {
     expect(raw).not.toContain("ENOTDIR");
   });
 
-  it("refuses an unresolvable state dir and an unsafe registered factory root", () => {
+  it("refuses an unresolvable state dir and an unsafe registered factory root", async () => {
     const relative = run(argvFor("relative/state", "req-rel", "ACTION_REQUIRED"));
     expect(relative.code).toBe(1);
     expect(relative.body).toMatchObject({ status: "refused", code: "FACTORY_ROOT_UNSAFE" });
@@ -421,7 +421,7 @@ describe("factory-tools cli", () => {
     expect(relative.body).not.toHaveProperty("details");
 
     const stateDir = newStateDir();
-    registerFactory(stateDir);
+    await registerFactory(stateDir);
     mkdirSync(join(stateDir, "elsewhere"), { recursive: true });
     mkdirSync(join(stateDir, "factories"), { recursive: true });
     symlinkSync(join(stateDir, "elsewhere"), join(stateDir, "factories", "factory-1"));
@@ -432,9 +432,9 @@ describe("factory-tools cli", () => {
     expect(existsSync(join(stateDir, "factories", "factory-1", "notepad.sqlite"))).toBe(false);
   });
 
-  it("reports a notepad that cannot be opened as a controlled failure", () => {
+  it("reports a notepad that cannot be opened as a controlled failure", async () => {
     const stateDir = newStateDir();
-    registerFactory(stateDir);
+    await registerFactory(stateDir);
     const resolved = resolveFactoryRuntimeContext({ stateDir, factoryId: "factory-1" });
     if (!resolved.ok) throw new Error(resolved.error.message);
     mkdirSync(join(resolved.value.factoryDir, "notepad.sqlite"));
@@ -448,9 +448,9 @@ describe("factory-tools cli", () => {
     expect(body.message).toContain("notepad.sqlite");
   });
 
-  it("refuses a path-shaped factory selection without echoing it", () => {
+  it("refuses a path-shaped factory selection without echoing it", async () => {
     const stateDir = newStateDir();
-    registerFactory(stateDir);
+    await registerFactory(stateDir);
     const selection = join(stateDir, "factories", "factory-1");
     const argv = argvFor(stateDir, "req-path", "ACTION_REQUIRED");
     argv[3] = selection;
@@ -473,10 +473,10 @@ describe("factory-tools cli", () => {
 });
 
 describe("cli and core parity", () => {
-  it("produces identical logical receipts and state transitions", () => {
+  it("produces identical logical receipts and state transitions", async () => {
     const coreStateDir = newStateDir();
     const cliStateDir = newStateDir();
-    seedFactory(cliStateDir);
+    await seedFactory(cliStateDir);
     const coreOwner = openOwner(coreStateDir);
 
     const coreFirst = escalateToHuman(coreOwner, {
@@ -510,9 +510,9 @@ describe("cli and core parity", () => {
     );
   });
 
-  it("represents an opaque request id through both flag forms", () => {
+  it("represents an opaque request id through both flag forms", async () => {
     const stateDir = newStateDir();
-    seedFactory(stateDir);
+    await seedFactory(stateDir);
 
     const equalForm = run([
       `--state-dir=${stateDir}`,
@@ -555,7 +555,7 @@ describe("cli and core parity", () => {
     symlinkSync(executable, command);
 
     const stateDir = newStateDir();
-    seedFactory(stateDir);
+    await seedFactory(stateDir);
     const invoked = (args: readonly string[]) => execFileAsync(command, args, { encoding: "utf8" });
 
     const first = JSON.parse(
@@ -574,7 +574,7 @@ describe("cli and core parity", () => {
 
   it("runs the real binary over the same core", async () => {
     const stateDir = newStateDir();
-    seedFactory(stateDir);
+    await seedFactory(stateDir);
     const argv = argvFor(stateDir, "req-smoke", "REVIEW_REQUIRED");
 
     const first = await execFileAsync(process.execPath, [CLI_PATH, ...argv], { encoding: "utf8" });
