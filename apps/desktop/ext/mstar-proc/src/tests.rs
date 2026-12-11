@@ -1,0 +1,332 @@
+//! Rust evidence for the supervision contract, against the fixture
+//! executables in `tests/fixtures/`.
+
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use serde_json::{Value, json};
+
+use crate::supervision::{
+    HEADLESS_STDERR_BYTES, OUTPUT_LIMIT_BYTES, TreeState, await_exit, await_tree_gone, collect,
+    cwd, end_stdin, exec, exited, group_state_with, launch, now_ns, pid, read, tail_from_codepoint,
+    terminate, terminate_and_reclaim, tree_state, write_stdin,
+};
+
+fn fixture(name: &str) -> String {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("fixtures")
+        .join(name)
+        .to_str()
+        .expect("fixture path")
+        .to_owned()
+}
+
+fn json(raw: &str) -> Value {
+    serde_json::from_str(raw).unwrap_or_else(|error| panic!("JSON text: {error}: {raw}"))
+}
+
+fn launched(request: Value) -> (String, i32) {
+    let answer = json(&launch(&request.to_string()));
+    assert_eq!(answer["status"], "launched", "{answer}");
+    let handle = answer["handle"].as_str().expect("handle").to_owned();
+    let pid = answer["pid"].as_i64().expect("pid") as i32;
+    (handle, pid)
+}
+
+fn collected(handle: &str) -> Value {
+    json(&collect(handle))
+}
+
+fn temp_dir(label: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("mstar-proc-{label}-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    dir
+}
+
+#[test]
+fn a_child_gets_exactly_the_environment_it_was_given() {
+    let dir = temp_dir("env");
+    let expected = std::fs::canonicalize(&dir).expect("canonical temp dir");
+    let (handle, _) = launched(json!({
+        "command": fixture("env-echo.sh"),
+        "env": {"A": "1", "B": "2"},
+        "cwd": dir.to_str().expect("temp dir path"),
+        "deadlineMs": 5_000,
+    }));
+    let answer = collected(&handle);
+    let stdout = answer["stdout"].as_str().expect("stdout");
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(lines.len(), 4, "only the printed lines: {stdout}");
+    assert_eq!(lines[0], "A=1", "{stdout}");
+    assert_eq!(lines[1], "B=2", "{stdout}");
+    assert_eq!(
+        lines[2], "HOME=<unset>",
+        "the application's environment leaked: {stdout}"
+    );
+    let reported = lines[3].strip_prefix("cwd=").expect("cwd line");
+    assert_eq!(
+        Path::new(reported),
+        expected.as_path(),
+        "the child's cwd is the requested one: {stdout}"
+    );
+    assert_eq!(answer["exit"]["code"], 0, "{answer}");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn a_deadline_terminates_the_tree() {
+    let (handle, _) = launched(json!({
+        "command": fixture("sleep-30.sh"),
+        "deadlineMs": 100,
+    }));
+    let started = Instant::now();
+    let answer = collected(&handle);
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "the deadline released the tree"
+    );
+    assert_eq!(answer["exit"]["signal"], "SIGKILL", "{answer}");
+    assert_eq!(answer["exitedObserved"], true, "{answer}");
+    assert_eq!(answer["aborted"], false, "{answer}");
+}
+
+#[test]
+fn a_mid_flight_termination_kills_the_group() {
+    let (handle, _) = launched(json!({
+        "command": fixture("sleep-30.sh"),
+        "deadlineMs": 10_000,
+    }));
+    std::thread::sleep(Duration::from_millis(150));
+    assert_eq!(json(&terminate(&handle, Some("SIGKILL"))), json!({}));
+    let exit = json(&exited(&handle));
+    assert_eq!(exit["code"], Value::Null, "{exit}");
+    assert_eq!(exit["signal"], "SIGKILL", "{exit}");
+}
+
+#[test]
+fn tree_state_is_alive_for_a_live_group_and_gone_after_it_finishes() {
+    let (handle, pgid) = launched(json!({
+        "command": fixture("sleep-30.sh"),
+        "deadlineMs": 10_000,
+    }));
+    assert_eq!(json(&tree_state(pgid))["state"], "alive");
+    assert_eq!(json(&await_tree_gone(pgid, None))["state"], "alive");
+    let reclaimed = json(&terminate_and_reclaim(&handle));
+    assert_eq!(reclaimed["state"], "gone", "{reclaimed}");
+
+    let (faded, pgid) = launched(json!({"command": fixture("exit-3.sh"), "deadlineMs": 5_000}));
+    assert_eq!(collected(&faded)["exit"]["code"], 3);
+    assert_eq!(json(&tree_state(pgid))["state"], "gone");
+}
+
+#[test]
+fn a_descendant_that_outlives_its_leader_is_reported_and_reclaimed_once() {
+    let (handle, _) = launched(json!({
+        "command": fixture("descendant.sh"),
+        "deadlineMs": 10_000,
+    }));
+    let answer = collected(&handle);
+    assert_eq!(answer["descendantsBeforeReclaim"], "alive", "{answer}");
+    assert_eq!(answer["descendants"], "gone", "{answer}");
+    assert_eq!(answer["exitedObserved"], true, "{answer}");
+    assert_eq!(
+        answer["forced"], true,
+        "the escaped descendant held the pipes: {answer}"
+    );
+}
+
+#[test]
+fn the_stdout_bound_terminates_the_tree_while_reading() {
+    let (handle, _) = launched(json!({
+        "command": fixture("flood.sh"),
+        "limits": {"stdoutBytes": 65536, "stderrBytes": 65536, "stderrMode": "tail"},
+        "deadlineMs": 20_000,
+    }));
+    let answer = collected(&handle);
+    assert_eq!(answer["stdoutOversized"], true, "the bound crossed");
+    let stdout = answer["stdout"].as_str().expect("stdout");
+    assert_eq!(stdout.len(), 65536, "the head is kept up to the bound");
+    assert_eq!(answer["exit"]["signal"], "SIGKILL", "{answer}");
+}
+
+#[test]
+fn the_stderr_tail_starts_at_a_code_point_boundary() {
+    let (handle, _) = launched(json!({
+        "command": fixture("stderr-tail.sh"),
+        "limits": {"stdoutBytes": 65536, "stderrBytes": 65536, "stderrMode": "tail"},
+        "deadlineMs": 20_000,
+    }));
+    let answer = collected(&handle);
+    let stderr = answer["stderr"].as_str().expect("stderr");
+    assert!(!stderr.is_empty(), "the tail window is filled");
+    assert!(stderr.len() <= 65536, "{} bytes", stderr.len());
+    assert!(
+        !stderr.contains('\u{FFFD}'),
+        "no split code point is decoded"
+    );
+    assert!(
+        stderr.chars().all(|character| character == '中'),
+        "the window starts on a boundary"
+    );
+    assert_eq!(answer["exit"]["code"], 0, "{answer}");
+}
+
+#[test]
+fn the_constants_are_the_frozen_bounds() {
+    assert_eq!(OUTPUT_LIMIT_BYTES, 64 * 1024 * 1024);
+    assert_eq!(HEADLESS_STDERR_BYTES, 64 * 1024);
+    let tail = "中".as_bytes();
+    assert_eq!(tail_from_codepoint(tail), tail);
+    assert_eq!(tail_from_codepoint(&[0x80, 0x80, b'a']), &[b'a']);
+}
+
+#[test]
+fn stdin_writes_ends_and_reports_a_closed_pipe() {
+    let (handle, _) = launched(json!({
+        "command": fixture("stdin-echo.sh"),
+        "stdin": true,
+        "deadlineMs": 10_000,
+    }));
+    let written = json(&write_stdin(&handle, "hello\n"));
+    assert_eq!(written["written"].as_u64(), Some(6), "{written}");
+    let answer = json(&read(&handle, Some("{\"timeoutMs\":3000}")));
+    assert_eq!(answer["stdout"], "hello\n", "{answer}");
+    assert_eq!(json(&end_stdin(&handle)), json!({}));
+    let exit = json(&exited(&handle));
+    assert_eq!(exit["code"], 0, "{exit}");
+    let closed = json(&write_stdin(&handle, "x"));
+    assert_eq!(closed["code"], "STDIN_CLOSED", "{closed}");
+
+    let (handle, _) = launched(json!({
+        "command": fixture("sleep-30.sh"),
+        "stdin": false,
+        "deadlineMs": 10_000,
+    }));
+    let closed = json(&write_stdin(&handle, "x"));
+    assert_eq!(closed["code"], "STDIN_CLOSED", "{closed}");
+    terminate(&handle, None);
+}
+
+#[test]
+fn read_decodes_a_split_code_point_on_the_next_call() {
+    let (handle, _) = launched(json!({
+        "command": fixture("split-codepoint.sh"),
+        "deadlineMs": 10_000,
+    }));
+    let mut text = String::new();
+    let first = json(&read(&handle, Some("{\"timeoutMs\":300}")));
+    text.push_str(first["stdout"].as_str().expect("stdout"));
+    assert!(
+        !text.contains('\u{FFFD}'),
+        "an incomplete sequence is held, not replaced: {first}"
+    );
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while text != "中" && Instant::now() < deadline {
+        let next = json(&read(&handle, Some("{\"timeoutMs\":1000}")));
+        text.push_str(next["stdout"].as_str().expect("stdout"));
+        if next["eof"] == true {
+            break;
+        }
+    }
+    assert_eq!(text, "中", "the split character is decoded whole");
+}
+
+#[test]
+fn one_handle_has_one_reader() {
+    let (handle, _) = launched(json!({"command": fixture("exit-3.sh"), "deadlineMs": 5_000}));
+    let _ = json(&read(&handle, None));
+    let refused = json(&collect(&handle));
+    assert_eq!(refused["status"], "refused", "{refused}");
+    assert_eq!(refused["code"], "READER_EXISTS", "{refused}");
+
+    let (handle, _) = launched(json!({"command": fixture("exit-3.sh"), "deadlineMs": 5_000}));
+    let _ = collected(&handle);
+    let refused = json(&read(&handle, None));
+    assert_eq!(refused["code"], "READER_EXISTS", "{refused}");
+}
+
+#[test]
+fn exec_runs_one_command_to_completion() {
+    let answer = json(&exec(
+        &json!({
+            "command": "/bin/sh",
+            "args": ["-c", "printf out; printf err >&2; exit 3"],
+            "deadlineMs": 5_000,
+        })
+        .to_string(),
+    ));
+    assert_eq!(answer["exit"]["code"], 3, "{answer}");
+    assert_eq!(answer["stdout"], "out", "{answer}");
+    assert_eq!(answer["stderr"], "err", "{answer}");
+}
+
+#[test]
+fn await_exit_escalates_after_the_exit_bound() {
+    let (handle, _) = launched(json!({"command": fixture("sleep-30.sh"), "deadlineMs": 10_000}));
+    let answer = json(&await_exit(
+        &handle,
+        &json!({"exitMs": 100, "killMs": 2_000}).to_string(),
+    ));
+    assert_eq!(answer["escalated"], true, "{answer}");
+    assert_eq!(answer["signal"], "SIGKILL", "{answer}");
+}
+
+#[test]
+fn identity_answers_are_this_process() {
+    let answer = json(&pid());
+    assert_eq!(answer["pid"].as_u64(), Some(std::process::id() as u64));
+
+    let first = json(&now_ns());
+    let second = json(&now_ns());
+    let first = first["nowNs"]
+        .as_str()
+        .expect("nowNs")
+        .parse::<u128>()
+        .expect("decimal");
+    let second = second["nowNs"]
+        .as_str()
+        .expect("nowNs")
+        .parse::<u128>()
+        .expect("decimal");
+    assert!(second >= first, "the clock does not run backwards");
+
+    let answer = json(&cwd());
+    let expected = std::env::current_dir().expect("cwd");
+    assert_eq!(
+        answer["cwd"].as_str(),
+        Some(expected.to_string_lossy().as_ref())
+    );
+}
+
+#[test]
+fn a_missing_command_refuses_with_the_os_code() {
+    let answer = json(&launch(
+        &json!({"command": "/nonexistent/mstar-proc-fixture", "deadlineMs": 0}).to_string(),
+    ));
+    assert_eq!(answer["status"], "refused", "{answer}");
+    assert_eq!(answer["code"], "LAUNCH_REFUSED", "{answer}");
+    assert_eq!(answer["osCode"], "ENOENT", "{answer}");
+    assert!(
+        answer["reason"]
+            .as_str()
+            .is_some_and(|reason| !reason.is_empty()),
+        "{answer}"
+    );
+}
+
+#[test]
+fn a_refused_probe_is_unverified_not_gone() {
+    let refused = group_state_with(4242, |_| {
+        Err(std::io::Error::from_raw_os_error(libc::EPERM))
+    });
+    assert_eq!(refused, TreeState::Unverified);
+    assert_eq!(
+        group_state_with(4242, |_| Err(std::io::Error::from_raw_os_error(
+            libc::ESRCH
+        ))),
+        TreeState::Gone
+    );
+    assert_eq!(group_state_with(4242, |_| Ok(())), TreeState::Alive);
+    assert_eq!(group_state_with(0, |_| Ok(())), TreeState::Gone);
+}
