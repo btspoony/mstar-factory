@@ -11,6 +11,8 @@
 
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
+use std::os::unix::io::AsRawFd;
+use std::os::unix::net::UnixStream;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -18,6 +20,8 @@ use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
+
+use crate::channel::{self, ChannelState};
 
 /// The bound on bytes retained from one supervised child.
 pub const OUTPUT_LIMIT_BYTES: usize = 64 * 1024 * 1024;
@@ -108,7 +112,7 @@ pub struct TreeExit {
     pub signal: Option<i32>,
 }
 
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|error| error.into_inner())
 }
 
@@ -347,10 +351,24 @@ struct Core {
     signal: Arc<Signal>,
     stdin: Mutex<Option<ChildStdin>>,
     exit: Mutex<ExitState>,
+    /// The application's end of the private channel, closed with the tree.
+    channel: Mutex<Option<Arc<ChannelState>>>,
     deadline_expired: AtomicBool,
 }
 
 impl Core {
+    fn settle_channel(&self) {
+        if let Some(channel) = lock(&self.channel).take() {
+            channel.mark_closed();
+        }
+    }
+
+    fn abort_channel(&self) {
+        if let Some(channel) = lock(&self.channel).take() {
+            channel.close();
+        }
+    }
+
     fn is_settled(&self) -> bool {
         lock(&self.exit).settled
     }
@@ -415,6 +433,7 @@ impl Core {
         state.exited_observed = state.exited_observed || exited_observed;
         state.forced = forced;
         drop(state);
+        self.settle_channel();
         self.signal.bump();
     }
 }
@@ -537,6 +556,8 @@ fn exit_json(exit: TreeExit) -> Value {
 /// gone, any other refusal falling back to the leader. A bounded release
 /// follows, so an escaped descendant holding the pipes cannot keep the exit open.
 fn terminate_core(core: &Arc<Core>, signal: i32) {
+    // The channel closes with the tree, even when the group is already gone.
+    core.abort_channel();
     if core.pid <= 0 {
         return;
     }
@@ -756,7 +777,7 @@ fn string_array(value: Option<&Value>) -> Result<Vec<String>, Refusal> {
         .collect()
 }
 
-fn spawn(value: &Value) -> Result<(String, Arc<Handle>), Refusal> {
+fn spawn(value: &Value) -> Result<(String, Arc<Handle>, Option<String>), Refusal> {
     let command = value
         .get("command")
         .and_then(Value::as_str)
@@ -797,6 +818,35 @@ fn spawn(value: &Value) -> Result<(String, Arc<Handle>), Refusal> {
     let deadline_ms = value.get("deadlineMs").and_then(Value::as_u64).unwrap_or(0);
     let limits = parse_limits(value.get("limits"))?;
 
+    let channel_requested = value
+        .get("channel")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let mut channel_ends = None;
+    if channel_requested {
+        let (parent, child_end) = UnixStream::pair()
+            .map_err(|error| Refusal::with_os(LAUNCH_REFUSED, LAUNCH_REFUSED_COPY, &error))?;
+        let child_fd = child_end.as_raw_fd();
+        // The child gets the channel end as descriptor 3. This runs after the
+        // standard descriptors are installed and before exec; no allocation here.
+        unsafe {
+            command_line.pre_exec(move || {
+                if child_fd != 3 && libc::dup2(child_fd, 3) < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                let flags = libc::fcntl(3, libc::F_GETFD);
+                if flags < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                if libc::fcntl(3, libc::F_SETFD, flags & !libc::FD_CLOEXEC) < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        channel_ends = Some((parent, child_end));
+    }
+
     let mut child = command_line
         .spawn()
         .map_err(|error| Refusal::with_os(LAUNCH_REFUSED, LAUNCH_REFUSED_COPY, &error))?;
@@ -807,6 +857,7 @@ fn spawn(value: &Value) -> Result<(String, Arc<Handle>), Refusal> {
         signal: signal.clone(),
         stdin: Mutex::new(child.stdin.take()),
         exit: Mutex::new(ExitState::default()),
+        channel: Mutex::new(None),
         deadline_expired: AtomicBool::new(false),
     });
     let stdout = Arc::new(Capture::new(
@@ -830,11 +881,20 @@ fn spawn(value: &Value) -> Result<(String, Arc<Handle>), Refusal> {
     spawn_reader(child.stderr.take(), stderr.clone(), core.clone(), false);
     spawn_waiter(child, core.clone(), stdout, stderr);
     if deadline_ms > 0 {
-        spawn_deadline(core, deadline_ms);
+        spawn_deadline(core.clone(), deadline_ms);
+    }
+
+    let mut channel_id = None;
+    if let Some((parent, child_end)) = channel_ends {
+        // The parent must not hold the child's end, or its read side never sees EOF.
+        drop(child_end);
+        let channel_state = Arc::new(ChannelState::new(parent));
+        *lock(&core.channel) = Some(channel_state.clone());
+        channel_id = Some(channel::register(channel_state));
     }
 
     let id = register(handle.clone());
-    Ok((id, handle))
+    Ok((id, handle, channel_id))
 }
 
 pub fn launch(request: &str) -> String {
@@ -842,8 +902,12 @@ pub fn launch(request: &str) -> String {
         return refusal_json(LAUNCH_REFUSED, "the request is not JSON text.");
     };
     match spawn(&value) {
-        Ok((handle, state)) => {
-            json!({"status": "launched", "handle": handle, "pid": state.core.pid}).to_string()
+        Ok((handle, state, channel)) => {
+            let mut answer = json!({"status": "launched", "handle": handle, "pid": state.core.pid});
+            if let Some(channel) = channel {
+                answer["channel"] = json!(channel);
+            }
+            answer.to_string()
         }
         Err(refusal) => refusal.json(),
     }
@@ -1015,6 +1079,8 @@ pub fn terminate_and_reclaim(handle: &str) -> String {
     let Some(state) = lookup(handle) else {
         return refusal_json(HANDLE_UNKNOWN, HANDLE_UNKNOWN_COPY);
     };
+    // terminateAndReclaim closes the channel even when the group is already gone.
+    state.core.abort_channel();
     // The initial observation is final: a group already released may be reused,
     // so a gone group is awaited, never re-probed or signalled.
     if group_state(state.core.pid) == TreeState::Gone {
@@ -1081,7 +1147,7 @@ pub fn exec(request: &str) -> String {
     let Ok(value) = serde_json::from_str::<Value>(request) else {
         return refusal_json(LAUNCH_REFUSED, "the request is not JSON text.");
     };
-    let (_, state) = match spawn(&value) {
+    let (_, state, _) = match spawn(&value) {
         Ok(spawned) => spawned,
         Err(refusal) => return refusal.json(),
     };

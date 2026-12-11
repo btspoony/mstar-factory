@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
+use crate::channel::{CHANNEL_FRAME_BYTES, channel_read, channel_write};
 use crate::supervision::{
     HEADLESS_STDERR_BYTES, OUTPUT_LIMIT_BYTES, TreeState, await_exit, await_tree_gone, collect,
     cwd, end_stdin, exec, exited, group_state_with, launch, now_ns, pid, read, tail_from_codepoint,
@@ -27,11 +28,17 @@ fn json(raw: &str) -> Value {
 }
 
 fn launched(request: Value) -> (String, i32) {
+    let (handle, pid, _) = launched_channel(request);
+    (handle, pid)
+}
+
+fn launched_channel(request: Value) -> (String, i32, Option<String>) {
     let answer = json(&launch(&request.to_string()));
     assert_eq!(answer["status"], "launched", "{answer}");
     let handle = answer["handle"].as_str().expect("handle").to_owned();
     let pid = answer["pid"].as_i64().expect("pid") as i32;
-    (handle, pid)
+    let channel = answer["channel"].as_str().map(str::to_owned);
+    (handle, pid, channel)
 }
 
 fn collected(handle: &str) -> Value {
@@ -329,4 +336,96 @@ fn a_refused_probe_is_unverified_not_gone() {
     );
     assert_eq!(group_state_with(4242, |_| Ok(())), TreeState::Alive);
     assert_eq!(group_state_with(0, |_| Ok(())), TreeState::Gone);
+}
+
+#[test]
+fn a_channel_frame_crosses_both_ways() {
+    let (handle, _, channel) = launched_channel(json!({
+        "command": fixture("channel-echo.sh"),
+        "channel": true,
+        "deadlineMs": 10_000,
+    }));
+    let channel = channel.expect("a channel handle");
+    assert_eq!(json(&channel_write(&channel, "ping")), json!({}));
+    let answer = json(&channel_read(&channel, Some(5_000)));
+    assert_eq!(answer, json!({"text": "ping"}), "{answer}");
+    let exit = json(&exited(&handle));
+    assert_eq!(exit["code"], 0, "{exit}");
+}
+
+#[test]
+fn a_channel_frame_is_bounded_in_each_direction() {
+    // Exactly the frame bound crosses each way; one byte more is refused.
+    let line = "a".repeat(CHANNEL_FRAME_BYTES);
+    let (handle, _, channel) = launched_channel(json!({
+        "command": fixture("channel-echo.sh"),
+        "channel": true,
+        "deadlineMs": 20_000,
+    }));
+    let channel = channel.expect("a channel handle");
+    assert_eq!(json(&channel_write(&channel, &line)), json!({}));
+    let answer = json(&channel_read(&channel, Some(20_000)));
+    assert_eq!(
+        answer["text"].as_str().map(str::len),
+        Some(CHANNEL_FRAME_BYTES),
+        "{answer}"
+    );
+    let _ = exited(&handle);
+
+    let (handle, _, channel) = launched_channel(json!({
+        "command": fixture("sleep-30.sh"),
+        "channel": true,
+        "deadlineMs": 10_000,
+    }));
+    let channel = channel.expect("a channel handle");
+    let over = "a".repeat(CHANNEL_FRAME_BYTES + 1);
+    let refused = json(&channel_write(&channel, &over));
+    assert_eq!(refused["closed"], true, "{refused}");
+    assert_eq!(refused["reason"], "FRAME_TOO_LARGE", "{refused}");
+    terminate(&handle, None);
+}
+
+#[test]
+fn a_channel_frame_times_out_and_closes_with_the_tree() {
+    let (handle, _, channel) = launched_channel(json!({
+        "command": fixture("sleep-30.sh"),
+        "channel": true,
+        "deadlineMs": 10_000,
+    }));
+    let channel = channel.expect("a channel handle");
+    let answer = json(&channel_read(&channel, Some(100)));
+    assert_eq!(answer, json!({"timeout": true}), "{answer}");
+    assert_eq!(json(&terminate(&handle, None)), json!({}));
+    let closed = json(&channel_read(&channel, Some(1_000)));
+    assert_eq!(closed["closed"], true, "{closed}");
+    assert_eq!(json(&channel_write(&channel, "x"))["closed"], true);
+}
+
+#[test]
+fn a_settled_exit_closes_the_channel() {
+    let (handle, _, channel) = launched_channel(json!({
+        "command": fixture("exit-3.sh"),
+        "channel": true,
+        "deadlineMs": 5_000,
+    }));
+    let channel = channel.expect("a channel handle");
+    let exit = json(&exited(&handle));
+    assert_eq!(exit["code"], 3, "{exit}");
+    let closed = json(&channel_read(&channel, Some(1_000)));
+    assert_eq!(closed, json!({"closed": true}), "{closed}");
+    assert_eq!(json(&channel_write(&channel, "x"))["closed"], true);
+}
+
+#[test]
+fn a_longer_channel_line_closes_the_channel() {
+    let (handle, _, channel) = launched_channel(json!({
+        "command": fixture("channel-flood.sh"),
+        "channel": true,
+        "deadlineMs": 20_000,
+    }));
+    let channel = channel.expect("a channel handle");
+    let answer = json(&channel_read(&channel, Some(20_000)));
+    assert_eq!(answer["closed"], true, "{answer}");
+    assert_eq!(answer["reason"], "FRAME_TOO_LARGE", "{answer}");
+    terminate(&handle, None);
 }

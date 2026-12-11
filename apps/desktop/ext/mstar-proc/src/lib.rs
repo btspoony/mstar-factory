@@ -11,6 +11,7 @@
 
 use nsh_core::prelude::*;
 
+pub mod channel;
 pub mod supervision;
 
 /// What the nshm exports to TSX, imported from `mstar-proc`.
@@ -120,6 +121,23 @@ impl Proc {
     /// is the same JSON text `launch` takes.
     pub async fn exec(request: String) -> String {
         off_thread(move || supervision::exec(&request))
+            .await
+            .unwrap_or_else(supervision::failed)
+    }
+
+    /// Reads one frame from the private channel: `{ text }`, `{ timeout }` when
+    /// no full line arrived within `timeout_ms` (the default waits), or
+    /// `{ closed }`. A line longer than the frame bound closes the channel and
+    /// answers `{ closed, reason: "FRAME_TOO_LARGE" }`.
+    pub async fn channel_read(handle: String, timeout_ms: Option<u64>) -> String {
+        off_thread(move || channel::channel_read(&handle, timeout_ms))
+            .await
+            .unwrap_or_else(supervision::failed)
+    }
+
+    /// Writes one frame to the private channel: `{}` or `{ closed }`.
+    pub async fn channel_write(handle: String, text: String) -> String {
+        off_thread(move || channel::channel_write(&handle, &text))
             .await
             .unwrap_or_else(supervision::failed)
     }
