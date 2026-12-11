@@ -663,16 +663,6 @@ export function createUpdater(options: UpdaterOptions = {}): UpdaterControl {
 
 export type { AppUpdate };
 
-/** The shell's seam: everything the console needs of the updater. */
-export interface ShellUpdater {
-  readonly state: Accessor<UpdaterState>;
-  check(): Promise<void>;
-  download(): Promise<void>;
-  restart(): Promise<void>;
-  settle(): Promise<void>;
-  withdraw(): Promise<void>;
-}
-
 let singleton: UpdaterControl | null = null;
 
 /** The app's updater: built lazily so the module loads even where the

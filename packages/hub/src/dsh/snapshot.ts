@@ -21,9 +21,9 @@ import { userInfo } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { rowsOf } from "./compare.ts";
-import { DSH_PIN, PROFILE_IDS, type DshTarget, type ProfileId, type RunDsh } from "./pin.ts";
+import { DSH_PIN, PROFILE_IDS, type ProfileId } from "./pin.ts";
 import { collectTree, isAborted, launchTree, type TreeChild } from "./process.ts";
-import { normalizeDump, serializeTree, type NormalizedTree } from "./yaml.ts";
+import { serializeTree, type NormalizedTree } from "./yaml.ts";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 
@@ -46,12 +46,6 @@ export function dumpArgs(profile: ProfileId): string[] {
   return patch === null
     ? ["--profile", DSH_PROFILES[profile], "--dump-config"]
     : ["--profile", DSH_PROFILES[profile], "--patch", patch, "--dump-config"];
-}
-
-/** Dumps one profile through the `run` seam and returns its normalized tree as JSON text. */
-export async function dumpConfig(target: DshTarget, profile: ProfileId, run: RunDsh): Promise<string> {
-  const result = await run("dump", dumpArgs(profile));
-  return serializeTree(normalizeDump(typeof result === "string" ? result : result.stdout, target.dshHome));
 }
 
 /** A guard-owned destination that canonicalizes outside the isolated home. */
