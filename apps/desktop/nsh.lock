@@ -2,6 +2,12 @@
   "version": 2,
   "packages": [
     {
+      "name": "mstar-hc",
+      "version": "0.1.0",
+      "path": "ext/mstar-hc",
+      "module": "mstar-hc"
+    },
+    {
       "name": "updater-native",
       "version": "0.1.0",
       "path": "ext/updater-native",
