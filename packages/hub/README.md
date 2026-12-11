@@ -46,7 +46,7 @@ command.
   before `mkdir`/`chmod`, the lease, the bind or any control-file write. The desktop app's native
   coordinator reads that pair to decide whether an update may restart the Hub: an active cell, a
   pending landing or episode-service work defers it, and it is signalled only while the recorded pid
-  is the process holding the port (`docs/research/native-shell-updater.md`).
+  is the process holding the port (`.agents/research/2026-12-10/native-shell-updater.md`).
 - Re-pinning means editing `src/release-lock.json` and the detailed manifests it must agree with. An
   unchanged lock leaves the installed runtimes untouched — the dsh installer probes the published
   `runtime/` and reports `satisfied`. A new dsh version reinstalls through the application-owned

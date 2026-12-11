@@ -9,5 +9,7 @@
   {PROJECT_DIR} = .mstar/projects/ (SSOT: skills/mstar-conventions; .mstarc declares the layout).
 - Process vs results: process artifacts (plans/, iterations/, sdd/, status.json, workflows/,
   projects/) stay under {HARNESS_DIR} and are gitignored; results (this file, {KNOWLEDGE_DIR},
-  {SPECS_DIR}, {ADR_DIR}) are tracked and shared across clones.
+  {SPECS_DIR}, {ADR_DIR}, `.agents/research/`) are tracked and shared across clones.
+- Research records live under `.agents/research/<YYYY-MM-DD>/`; `docs/` is user-facing and
+  carries no process or research records.
 - Done: only @project-manager may set Done; implementers set InReview.

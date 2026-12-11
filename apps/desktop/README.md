@@ -49,7 +49,7 @@ bundle must hold exactly one Mach-O; and the packaged `capabilities.json` must k
 grants stay empty. The `package` job in `.github/workflows/ci.yml` asserts exactly those
 things. `tests/e2e/signed-updater.e2e.ts` adds the parts CI does not check — the payload
 scan and the packaged updater config — on a fresh local package, and
-`docs/research/native-shell-updater.md` records the measured bundle, its archive and the
+`.agents/research/2026-12-10/native-shell-updater.md` records the measured bundle, its archive and the
 updater's runtime boundary.
 
 ## Signed updates

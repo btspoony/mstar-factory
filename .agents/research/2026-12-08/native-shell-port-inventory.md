@@ -635,11 +635,11 @@ Dependencies: `rg`, `awk`. Output on success: `OK 994 classified rows, 135 symbo
 
 ```bash
 cd "$(git rev-parse --show-toplevel)"
-REPORT=docs/research/native-shell-port-inventory.md
+REPORT=.agents/research/2026-12-08/native-shell-port-inventory.md
 WORK=$(mktemp -d)
 
 cat > "$WORK/check.awk" <<'AWK'
-# Derives and validates the classified inventory of docs/research/native-shell-port-inventory.md.
+# Derives and validates the classified inventory of .agents/research/2026-12-08/native-shell-port-inventory.md.
 #   mode=emit      : print "<site>\t<context>\t<family>\t<symbol>\t<kind>"
 #   mode=validate  : parse the report and fail on any disagreement with the sources
 # argv: <report.md> <lines.txt>   (lines.txt = `rg -n ''` over the production trees)
@@ -995,7 +995,7 @@ rg -n -o -H '\.(prepare|exec|close|run|get|all|iterate)\(' "$FILE" \
   | sed -E 's|^.*:([0-9]+):\.([a-z]+)\($|\1:\2|' | sort -n > /tmp/indep.txt
 awk -F'|' '$2 ~ /factory-registry\.ts:/ && $6 ~ /stmt/ {
     gsub(/[ `]/, "", $2); gsub(/[ `]/, "", $5); split($2, p, ":"); print p[2] ":" $5
-  }' docs/research/native-shell-port-inventory.md | sort -n > /tmp/report-sites.txt
+  }' .agents/research/2026-12-08/native-shell-port-inventory.md | sort -n > /tmp/report-sites.txt
 diff /tmp/indep.txt /tmp/report-sites.txt && echo "OK $(wc -l < /tmp/indep.txt | tr -d ' ') sites"
 ```
 
