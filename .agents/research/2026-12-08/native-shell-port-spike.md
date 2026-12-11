@@ -4,7 +4,7 @@
 - **Base:** `7220183d5c1dfe6163d9c76491185c3068b17b4a`; branch `feature/native-shell-i292-i293`
 - **Date:** 2026-12-08
 - **Spike (disposable, not in Git):** `/tmp/mstar-nsh-spike`; logs in `/tmp/mstar-nsh-spike/evidence/`
-- **Companion inventory (committed):** `docs/research/native-shell-port-inventory.md`
+- **Companion inventory (committed):** `.agents/research/2026-12-08/native-shell-port-inventory.md`
 - **Verdict:** **GO for I-000293.** The four mandatory contracts hold on the real latest-stable runtime — SQLite on a copy of the real schema, an explicit-environment child with a terminated process tree, the TSX/Rust boundary, and a local macOS package. Window capabilities behave as documented. Unmeasured items are listed in §7 and none is a mandatory contract.
 
 ## 1. Toolchain: latest stable, recorded, not pinned
@@ -22,7 +22,7 @@ No nightly channel is installed and no version is pinned: `nsh.json` carries no 
 
 ## 2. Inventory (reused unchanged)
 
-`docs/research/native-shell-port-inventory.md` (commits `4f0d71a`…`bdc73b7`, reviewed Approved): **994 classified rows over 135 symbol keys in 46 files** — `R` 836 need a Rust nshm, `A` 43 are bounded TSX edits, `D` 38 `Buffer` uses need nothing, `N` 47 name an API without using one, `H` 20 run inside dsh's Node, `X` 10 vanish with the deleted gateway. The Rust half is three crates: `mstar-fs`, `mstar-store`, `mstar-proc`.
+`.agents/research/2026-12-08/native-shell-port-inventory.md` (commits `4f0d71a`…`bdc73b7`, reviewed Approved): **994 classified rows over 135 symbol keys in 46 files** — `R` 836 need a Rust nshm, `A` 43 are bounded TSX edits, `D` 38 `Buffer` uses need nothing, `N` 47 name an API without using one, `H` 20 run inside dsh's Node, `X` 10 vanish with the deleted gateway. The Rust half is three crates: `mstar-fs`, `mstar-store`, `mstar-proc`.
 
 The inventory's evidence is reused as-is because **the production source set has not changed**: from the base to the spike's HEAD, `git diff --stat 7220183..HEAD -- packages/hub/src packages/node/src` is empty (145 files), and Tasks 2–4 added no production code. The report's own checker (inventory §13.2) re-derives `OK 994 rows, 0 differences`.
 
@@ -178,7 +178,7 @@ The recurring `Tokens(Tokens is not supported on this platform and is ignored)` 
 
 | Acceptance item | Evidence | Verdict |
 | --- | --- | --- |
-| Reviewed inventory of `node:sqlite`, `node:child_process`, `process`, `fs`, `Buffer`, `ws` in `packages/hub` + `packages/node` | `docs/research/native-shell-port-inventory.md`, 994 rows / 46 files, checker `OK 994 rows, 0 differences`, reviewed Approved (`task-1-review.md`) | MET |
+| Reviewed inventory of `node:sqlite`, `node:child_process`, `process`, `fs`, `Buffer`, `ws` in `packages/hub` + `packages/node` | `.agents/research/2026-12-08/native-shell-port-inventory.md`, 994 rows / 46 files, checker `OK 994 rows, 0 differences`, reviewed Approved (`task-1-review.md`) | MET |
 | Map each to an in-process NSH API or a Rust module | inventory §3–§5 (`mstar-fs`, `mstar-store`, `mstar-proc`, 836 `R` rows) | MET |
 | Record the latest stable NSH version used | §1: v0.8.1, `nsh 0.8.1 (98b97b1)`, unpinned | MET |
 | Disposable macOS compatibility spike: TS runtime, SQLite, overlay windows, module loading | SQLite: §3.2 PASS on a real-schema copy; TS runtime/modules: §3.1 (`node:sqlite` unresolved, dynamic import works); overlay windows: §3.1 PASS with z-order/Space disclosed | MET |
@@ -205,6 +205,6 @@ The recurring `Tokens(Tokens is not supported on this platform and is ignored)` 
 | `/tmp/mstar-nsh-spike/evidence/{task3-cargo-test,task3-nsh-check,task3-nsh-test-macos}.log` | Task 3 Rust and integration evidence |
 | `/tmp/mstar-nsh-spike/evidence/{probe-no-overlay,probe-declared-overlay,probe-no-application,node-sqlite-probe}.log` | Exact denial and resolution errors |
 | `.nsh/out/mstar-nsh-spike.app` (under `/tmp/mstar-nsh-spike`) | The packaged spike bundle (`nsh package`) |
-| `docs/research/native-shell-port-inventory.md` | Task 1 inventory (committed) |
+| `.agents/research/2026-12-08/native-shell-port-inventory.md` | Task 1 inventory (committed) |
 
 Only this report is committed. The spike, its logs and the bundle stay in `/tmp` and are reproducible from the commands above.
