@@ -34,6 +34,8 @@ The factory is one production line with one head. Its layers are fixed as follow
 
 **The superseded designs are closed.** P42 `mstar-proc`, the P42 fd-3 private channel, the P43 app-to-MCP escalation callback over that channel, and P43's custom process supervision are not the target and must not be reintroduced. The cleanup change removes the merged `mstar-proc` module and its channel: no new caller, no new capability. P43's in-process hosting decision is unaffected and remains governed by the single-process record; only its supervision and channel halves are dropped. A tool process that DSH starts reaches the Factory through the Hub API and its own admission rule, never through a factory-private descriptor.
 
+**Configuration and persistence.** Factory identity — `factory_id`, `name`, `charterPath` and `runState` — lives in `<app-data>/hub-state/hub-state.sqlite`, table `factories`; `charterPath` names a charter file parsed into `pipeline`, `requirePrototype`, `verifyProfile` and `mindcoreReview`. Per-factory business state — intent log, alarms, Foreman archive and the other factory-owned tables — lives in `<factoryDir>/notepad.sqlite`. Runtime paths are the app-data root plus explicit `stateDir`, `dshHome` and `lockDir` inputs from the host; only the standalone CLI resolves flags or environment variables, and the application graph reads no path environment variable. SQLite stays the store for transactional business state and the ledger, through Node's built-in `node:sqlite` `DatabaseSync` in `packages/node/src/workspace/{lease,intent-log,factory-registry,foreman-archive}.ts` and, through the node package, in `packages/hub/src/store.ts`; removing `mstar-store` removed an unused native wrapper, not SQLite. SQLite is state, not user configuration, and it is not Mindcore. A user-editable Factory config file is an open decision, not a shipped format: a versioned `factory.toml` or JSON in app-data for model/profile, budgets and defaults, validated at startup, with secrets in DSH's credential storage. If NSH does not expose `node:sqlite`, a minimal approved store adapter is required; `mstar-store` is not reintroduced preemptively.
+
 ## Alternatives considered
 
 - **Keep the P42/P43 model: Factory supervises processes and owns a private channel.** It gives the Factory exact control of capture, deadlines and child settlement. Lost because HC already owns those facts, the owner already runs it, and two supervisors produce two answers to "is this terminal alive?" — the factory would either duplicate HC's OS-specific work or fight it. The channel adds a second protocol to maintain for a path the Hub API can serve.
@@ -53,6 +55,7 @@ Positive:
 - The Foreman's brain can be replaced, pinned or degraded (resident SDK, headless, deterministic fallback) without changing the worker plane.
 - The Hub and the pet stay thin surfaces; a new interaction surface is an adapter, not a new backend.
 - Mindcore can evolve on its own schedule without blocking the line.
+- Configuration and state have named homes: the factory registry in `hub-state.sqlite`, per-factory business state in `notepad.sqlite`, and runtime paths from the app-data root plus explicit host inputs.
 
 Migration obligations:
 
@@ -68,6 +71,8 @@ Migration obligations:
 - **The Foreman's tool-host route is undecided.** Until the Hub adapter is chosen, a dsh-started tool process has no sanctioned route to the Factory; the fallback is a reduced tool surface, not a new private channel.
 - **Residue invites regression.** Until the cleanup change merges, `mstar-proc` and its channel remain in the tree and may attract callers; the cleanup removes them, and the acceptance criteria guard the interval.
 - **Mindcore's read path is unowned.** A Foreman turn that reads memory creates a runtime dependency; the boundary says memory may degrade independently, but the exact read path is still open.
+- **`node:sqlite` availability under NSH is unproven.** If the application runtime does not expose it, a minimal approved store adapter becomes a prerequisite; `mstar-store` is not the fallback.
+- **No user-editable Factory config ships.** Model/profile, budget and default settings have no sanctioned user file yet; a versioned config file is an open decision, and secrets stay in DSH's credential storage either way.
 
 ## Acceptance criteria
 
@@ -80,6 +85,7 @@ Migration obligations:
 - A dsh-started tool process reaches the Factory through the Hub API; no factory-private descriptor path exists, and an unreachable API reduces the tool surface rather than opening a channel.
 - Mindcore is not imported by the Factory business store, and a Mindcore failure leaves order, gate and approval operations working.
 - A restart of the application leaves worker terminals alive in the owner's HC core; the Factory re-attaches by `cell_id` and creates no duplicate terminal.
+- Runtime paths come from the app-data root and explicit host inputs; the application graph reads no path environment variable, and SQLite usage stays in the named modules.
 - The spec `.agents/specs/architecture/foreman-dsh-hc-boundary.md` and this record agree on every role and boundary; a change to one updates the other.
 
 ## References
