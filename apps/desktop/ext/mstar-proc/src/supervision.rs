@@ -1164,10 +1164,20 @@ pub fn pid() -> String {
     json!({"pid": std::process::id()}).to_string()
 }
 
-static CLOCK: LazyLock<Instant> = LazyLock::new(Instant::now);
-
 pub fn now_ns() -> String {
-    json!({"nowNs": CLOCK.elapsed().as_nanos().to_string()}).to_string()
+    // The system's monotonic clock: the same base as a Node child's
+    // `process.hrtime.bigint()`, so P43 can compare landing times across processes.
+    let mut reading = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    let result = unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut reading) };
+    let nanos: u128 = if result == 0 {
+        (reading.tv_sec as u128) * 1_000_000_000 + (reading.tv_nsec as u128)
+    } else {
+        0
+    };
+    json!({"nowNs": nanos.to_string()}).to_string()
 }
 
 pub fn cwd() -> String {

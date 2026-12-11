@@ -10,6 +10,9 @@
     "mstar-hc": {
       "path": "ext/mstar-hc"
     },
+    "mstar-proc": {
+      "path": "ext/mstar-proc"
+    },
     "mstar-store": {
       "path": "ext/mstar-store"
     }
