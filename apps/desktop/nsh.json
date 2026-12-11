@@ -6,6 +6,9 @@
   "dependencies": {
     "updater-native": {
       "path": "ext/updater-native"
+    },
+    "mstar-hc": {
+      "path": "ext/mstar-hc"
     }
   },
   "updater": {

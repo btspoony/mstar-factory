@@ -10,6 +10,8 @@
     "src/readiness.test.ts",
     "src/shortcut.ts",
     "src/shortcut.test.ts",
+    "src/hc.ts",
+    "src/hc.test.ts",
     "src/design-contract.ts",
     "src/components/ReadinessHull.tsx",
     "probes/**/*.tsx"
