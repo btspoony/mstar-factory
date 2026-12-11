@@ -175,6 +175,17 @@ fn a_blocked_request_still_answers_within_the_bound() {
 }
 
 #[test]
+fn a_reply_before_delivery_is_not_success() {
+    let huge = "x".repeat(1024 * 1024);
+    // The core answers `terminal.list` before reading it, so the request is
+    // still in the pipe when the matching reply arrives.
+    refused(
+        &list(&fixture("early.sh"), &labels(&[("factory_id", &huge)])),
+        "HC_CORE_UNREACHABLE",
+    );
+}
+
+#[test]
 fn an_empty_list_stays_an_empty_list() {
     let value = json(&list(&fixture("empty.sh"), &labels(&[])));
     assert_eq!(value["status"], "ok", "{value}");

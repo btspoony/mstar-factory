@@ -53,6 +53,13 @@ case "$mode" in
     hello '{"generation":1,"version":"0.1.23","core":{"id":"fake","name":"fake"},"framed":false,"methods":["hello","terminal.list"],"features":[]}'
     while :; do :; done
     ;;
+  early)
+    # Answers `hello`, then answers `terminal.list` with the matching id
+    # without ever reading that request and never reads stdin again.
+    hello '{"generation":1,"version":"0.1.23","core":{"id":"fake","name":"fake"},"framed":false,"methods":["hello","terminal.list"],"features":[]}'
+    echo '{"jsonrpc":"2.0","id":2,"result":{"terminals":[],"hidden_finished":0,"machines":[]}}'
+    while :; do :; done
+    ;;
   *)
     hello '{"generation":1,"version":"0.1.23","core":{"id":"fake","name":"fake"},"framed":false,"methods":["hello","terminal.list"],"features":[]}'
     ;;

@@ -7,7 +7,8 @@
 //! environment — including `HC_SESSION` and `HC_SOCKET` — is not inherited.
 //! Reads are bounded per reply line and per queued reply, each request is
 //! written on its own thread so one deadline covers delivery and the answer,
-//! and the child is killed as soon as the answer is read.
+//! a reply counts only once its request was written in full, and the child is
+//! killed as soon as the answer is read.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -15,7 +16,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::{Map, Value, json};
 
@@ -247,7 +248,8 @@ enum Line {
 /// lines, and the kill on drop.
 struct Session {
     child: Child,
-    requests: mpsc::Sender<String>,
+    /// Each request travels with the sender its delivery is acknowledged on.
+    requests: mpsc::Sender<(String, mpsc::Sender<()>)>,
     lines: Receiver<Line>,
 }
 
@@ -303,18 +305,22 @@ impl Session {
         };
         // Requests are written on their own thread: a core that stops reading
         // its stdin then cannot block the caller past its reply deadline.
-        let (requests, pending) = mpsc::channel::<String>();
+        let (requests, pending) = mpsc::channel::<(String, mpsc::Sender<()>)>();
         let writer = std::thread::Builder::new()
             .name("mstar-hc-writer".into())
             .spawn(move || {
                 let mut stdin = stdin;
-                for request in pending {
+                for (request, delivered) in pending {
                     if writeln!(stdin, "{request}")
                         .and_then(|_| stdin.flush())
                         .is_err()
                     {
                         break;
                     }
+                    // Only a completed write and flush is a delivery: a core
+                    // that never reads leaves this blocked, and the dropped
+                    // sender turns that into a named failure.
+                    let _ = delivered.send(());
                 }
             });
         if writer.is_err() {
@@ -370,8 +376,19 @@ impl Session {
         // The deadline below covers delivery too, since the writer thread runs
         // beside it. One session sends at most two requests, so this queue
         // cannot grow past them.
-        self.requests.send(request).map_err(|_| unreachable())?;
-        let line = match self.lines.recv_timeout(ANSWER_BOUND) {
+        let (delivered, delivery) = mpsc::channel();
+        self.requests
+            .send((request, delivered))
+            .map_err(|_| unreachable())?;
+        // A reply is only an answer to a request the core received: the
+        // writer's acknowledgment comes after the whole request was written
+        // and flushed, so a core that answers without reading fails here.
+        let deadline = Instant::now() + ANSWER_BOUND;
+        if delivery.recv_timeout(ANSWER_BOUND).is_err() {
+            return Err(unreachable());
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        let line = match self.lines.recv_timeout(left) {
             Ok(Line::Text(line)) => line,
             Ok(Line::TooLong | Line::Invalid) => return Err(malformed()),
             Ok(Line::Closed) | Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => {
