@@ -2,7 +2,6 @@ import { createHash, randomUUID } from "node:crypto";
 import {
   chmodSync,
   closeSync,
-  createReadStream,
   fchmodSync,
   fstatSync,
   lstatSync,
@@ -21,7 +20,6 @@ import {
   type Stats,
 } from "node:fs";
 import { createServer, type Server } from "node:net";
-import { createGunzip } from "node:zlib";
 import { isAbsolute, join, parse, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { collectTree, isAborted, launchTree, OUTPUT_LIMIT_BYTES, type TreeChild } from "./dsh/process.ts";
@@ -232,6 +230,13 @@ export type NodeRuntimeResult =
 /** The archive source seam; production streams the official URL, tests stream a local archive. */
 export type ArchiveFetch = (url: string, signal: AbortSignal | undefined) => Promise<AsyncIterable<Uint8Array>>;
 
+/**
+ * The extraction seam: the caller's gunzip stream over the downloaded archive's own descriptor. The
+ * application never supplies it — the download and extraction live in `runtime/node-archive.ts`, a
+ * module the application does not import (N1) — so a caller without it refuses below.
+ */
+export type ArchiveOpen = (archivePath: string, fd: number, size: number) => AsyncIterable<Uint8Array>;
+
 export interface NodeRuntimeOptions {
   /** The host-supplied state directory; the runtime root is always `<stateDir>/runtime/node`. */
   readonly stateDir: string;
@@ -239,6 +244,7 @@ export interface NodeRuntimeOptions {
   readonly platform?: NodeJS.Platform;
   readonly arch?: string;
   readonly fetchArchive?: ArchiveFetch;
+  readonly openArchive?: ArchiveOpen;
   /**
    * Tests only: the digest of a local fixture archive. Production always compares against the
    * committed manifest, which remains the single source of truth for the release.
@@ -291,13 +297,6 @@ function codeOf(error: unknown): string | undefined {
 }
 
 const defaultRemove = (path: string): void => unlinkSync(path);
-
-const defaultFetch: ArchiveFetch = async (url, signal) => {
-  const response = await fetch(url, signal === undefined ? {} : { signal });
-  if (!response.ok) throw new Error(`${url} answered HTTP ${response.status}`);
-  if (response.body === null) throw new Error(`${url} answered without a body`);
-  return response.body as unknown as AsyncIterable<Uint8Array>;
-};
 
 /** Streaming SHA-256 of one file; the bytes are never held as a single buffer. */
 function fileDigest(path: string): string {
@@ -963,6 +962,7 @@ async function extractNodeArchive(
   archiveSize: number,
   staging: string,
   expectedRoot: string,
+  openArchive: ArchiveOpen,
 ): Promise<{ readonly ok: true } | NodeRuntimeRefusal> {
   let entries = 0;
   let extracted = 0;
@@ -989,12 +989,7 @@ async function extractNodeArchive(
   };
 
   try {
-    const stream = createReadStream(archivePath, {
-      fd: archiveFd,
-      start: 0,
-      end: Math.max(0, archiveSize - 1),
-      autoClose: false,
-    }).pipe(createGunzip());
+    const stream = openArchive(archivePath, archiveFd, archiveSize);
     for await (const chunk of stream) {
       if (ended) break;
       buffer = buffer.length === 0 ? (chunk as Buffer<ArrayBufferLike>) : Buffer.concat([buffer, chunk as Buffer<ArrayBufferLike>]);
@@ -1395,6 +1390,19 @@ async function installUnderLease(
       }
     }
 
+    // Only a caller that brings the archive source may build a tree; the application keeps the
+    // installed-runtime path and refuses here by name (N1, §7.4).
+    const fetchArchive = options.fetchArchive;
+    const openArchive = options.openArchive;
+    if (fetchArchive === undefined || openArchive === undefined) {
+      return finish(
+        refuse(
+          "NODE_RUNTIME_DOWNLOAD_FAILED",
+          "no archive source is available to this caller; the owned Node download runs only in the install entry points",
+        ),
+      );
+    }
+
     // An occupied release name — the selected one included — is preserved: only a distinct, verified
     // tree is switched in, so a consumer never loses the directory it is reading.
     const publication = publicationName(releasesParent, expectedSha256);
@@ -1420,7 +1428,7 @@ async function installUnderLease(
     stagingAnchor = anchored;
 
     const downloaded = await downloadArchive(
-      options.fetchArchive ?? defaultFetch,
+      fetchArchive,
       nodeArchiveUrl(target),
       archivePath,
       options.signal,
@@ -1445,7 +1453,14 @@ async function installUnderLease(
       if (afterVerified !== undefined) return failed(afterVerified);
 
       const archiveRoot = `node-v${NODE_RUNTIME_PIN.version}-${target}`;
-      const extracted = await extractNodeArchive(archivePath, downloaded.fd, downloaded.size, staging, archiveRoot);
+      const extracted = await extractNodeArchive(
+        archivePath,
+        downloaded.fd,
+        downloaded.size,
+        staging,
+        archiveRoot,
+        openArchive,
+      );
       if (!extracted.ok) return failed(extracted);
       const afterExtract = verify();
       if (afterExtract !== undefined) return failed(afterExtract);

@@ -27,12 +27,8 @@ import {
   type EscalationResult,
   type FactoryNotepadOwner,
 } from "@mstar-factory/node";
-import {
-  FACTORY_READY_DIR_ENV,
-  MCP_SERVER_NAME,
-  MCP_TOOL_NAME,
-  writeServerReadyReceipt,
-} from "./readiness.ts";
+import { FACTORY_READY_DIR_ENV, MCP_SERVER_NAME, MCP_TOOL_NAME } from "./receipt-codec.ts";
+import { writeServerReadyReceipt } from "./receipts.ts";
 
 /** The profile row's `toolCallTimeoutMs`: how long EOF waits for an in-flight call before abort. */
 const MCP_TOOL_TIMEOUT_MS = 60_000;

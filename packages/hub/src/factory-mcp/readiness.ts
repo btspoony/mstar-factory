@@ -1,29 +1,153 @@
 /**
- * The Hub's view of the attempt receipts: the codec re-exported, plus the launch-relative wait both
- * channels use. `mcp-ready.json` alone is server health; admission needs the client's registration
- * proof too, and a closed receipt outranks both. The codec lives in `receipts.ts` so the DSH-side
- * plugin can load it without importing this package.
+ * The application's receipt I/O and the shared admission wait. It owns every read of the attempt
+ * directory the Hub created and the four receipt files the owned-Node processes write, and it
+ * re-exports `receipt-codec.ts` so a caller that only needs the names, types and exact-match gates
+ * imports one specifier. The owned-Node half of the same files is `receipts.ts`; that module imports
+ * `node:fs`, and the application graph must not load it (Rule 3, `specs/native-foundations.md` §0.1).
+ *
+ * `mcp-ready.json` alone is server health; admission needs the client's registration proof too, and a
+ * closed receipt outranks both.
  */
+import { createHash } from "node:crypto";
+import { mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { setTimeout as delay } from "node:timers/promises";
 import {
   READINESS_WAIT_MS,
-  acceptCarrierReady,
   acceptClosedReceipt,
+  acceptLandingProof,
+  acceptReadyReceipt,
+  attemptPath,
   clientLandingPath,
-  monotonicNs,
-  readAttemptAnchorNs,
-  readClosedReceipt,
-  readLandingNs,
+  clientReadyReceiptPath,
+  closedReceiptPath,
+  isNsText,
   serverLandingPath,
+  serverReadyReceiptPath,
   type ReceiptExpectation,
   type ReceiptRefusal,
   type ReceiptVerdict,
-} from "./receipts.ts";
+} from "./receipt-codec.ts";
 
-export * from "./receipts.ts";
+export * from "./receipt-codec.ts";
 
 /** The receipt first observed after this long (launch-relative) is not admission authority. */
 export { READINESS_WAIT_MS };
+
+/**
+ * `<factoryDir>/runtime/<sha256(attemptId)>`: the one directory an attempt owns. The hashed name keeps
+ * the path a fixed length, and the claimed id travels in `attempt.json` beside it.
+ */
+export function attemptReadyDir(factoryDir: string, attemptId: string): string {
+  return `${factoryDir}/runtime/${createHash("sha256").update(attemptId).digest("hex")}`;
+}
+
+/**
+ * `process.hrtime.bigint()` reads the host's monotonic clock, which every process on the same host
+ * shares. The Hub records the launch anchor and each writer records its own landing time in the same
+ * units, so "written within the deadline" is comparable across processes without a wall clock. The
+ * application reads the same clock through `mstar-proc` `nowNs()`; both domains keep their own call.
+ */
+export function monotonicNs(): bigint {
+  return process.hrtime.bigint();
+}
+
+function readJson(path: string): unknown {
+  try {
+    return JSON.parse(readFileSync(path, "utf8")) as unknown;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The Hub writes the claimed attempt id here because the hashed directory does not reveal it. Every
+ * receipt file is reset: a crashed attempt's evidence is never reused by the next launch.
+ */
+export function createAttemptReadyDir(factoryDir: string, attemptId: string): string {
+  const readyDir = attemptReadyDir(factoryDir, attemptId);
+  mkdirSync(readyDir, { recursive: true, mode: 0o700 });
+  for (const target of [
+    serverReadyReceiptPath(readyDir),
+    serverLandingPath(readyDir),
+    clientReadyReceiptPath(readyDir),
+    clientLandingPath(readyDir),
+    closedReceiptPath(readyDir),
+  ]) {
+    try {
+      unlinkSync(target);
+    } catch {
+      // No receipt is the normal case.
+    }
+  }
+  // The anchor is the launch-relative start every landing proof is measured against.
+  writeFileSync(
+    attemptPath(readyDir),
+    JSON.stringify({ attemptId, anchorNs: monotonicNs().toString() }),
+    { mode: 0o600 },
+  );
+  return readyDir;
+}
+
+/** The attempt id the Hub wrote before launch; anything unreadable means no receipt may be written. */
+export function readAttemptId(readyDir: string): string | null {
+  const value = readJson(attemptPath(readyDir));
+  if (typeof value !== "object" || value === null || !("attemptId" in value)) return null;
+  const attemptId = value.attemptId;
+  return typeof attemptId === "string" && attemptId.length > 0 ? attemptId : null;
+}
+
+/**
+ * The launch anchor the Hub wrote before starting the channel. A missing or malformed anchor means
+ * the Hub cannot prove when a receipt was published, so a bound-time observation cannot be accepted.
+ */
+export function readAttemptAnchorNs(readyDir: string): bigint | null {
+  const value = readJson(attemptPath(readyDir));
+  if (typeof value !== "object" || value === null || !("anchorNs" in value)) return null;
+  const anchorNs = value.anchorNs;
+  return isNsText(anchorNs) ? BigInt(anchorNs) : null;
+}
+
+/** The raw stored client receipt, or `null` when it is absent or not JSON. */
+export function readClientReadyReceipt(readyDir: string): unknown {
+  return readJson(clientReadyReceiptPath(readyDir));
+}
+
+/** The raw stored closed receipt, or `null` when it is absent or not JSON. */
+export function readClosedReceipt(readyDir: string): unknown {
+  return readJson(closedReceiptPath(readyDir));
+}
+
+/**
+ * The raw closed receipt with a probe between the read and its evaluation: `during` runs after
+ * `readJson` returns, never inside the filesystem read, and before any caller interprets the value.
+ */
+export function readClosedReceiptFile(readyDir: string, during?: () => void): unknown {
+  const raw = readJson(closedReceiptPath(readyDir));
+  during?.();
+  return raw;
+}
+
+/**
+ * The receipt's landing time in the host's monotonic units, or `null` when the proof is absent,
+ * partial, or belongs to another attempt. Every doubt is a refusal: the Hub may then only deny.
+ */
+export function readLandingNs(landedPath: string, expected: ReceiptExpectation): bigint | null {
+  const proof = acceptLandingProof(readJson(landedPath), expected);
+  return proof === null ? null : BigInt(proof.landedNs);
+}
+
+/**
+ * Dual-proof admission: a matching closed receipt refuses first, then the server's health proof,
+ * then the client's registration proof. Either proof alone is insufficient.
+ */
+export function acceptCarrierReady(readyDir: string, expected: ReceiptExpectation): ReceiptVerdict {
+  if (acceptClosedReceipt(readClosedReceipt(readyDir), expected).ok) {
+    return { ok: false, reason: "closed" };
+  }
+  const server = acceptReadyReceipt(readJson(serverReadyReceiptPath(readyDir)), expected);
+  if (!server.ok) return server;
+  return acceptReadyReceipt(readClientReadyReceipt(readyDir), expected);
+}
 
 /**
  * Waits for both ready proofs and no closed receipt. A stale attempt directory was reset by the Hub

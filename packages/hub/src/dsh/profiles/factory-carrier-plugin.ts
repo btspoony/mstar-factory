@@ -16,11 +16,13 @@ import {
   MCP_SERVER_NAME,
   MCP_TOOL_NAME,
   acceptReadyReceipt,
+  type ClosedReason,
+} from "../../factory-mcp/receipt-codec.ts";
+import {
   readAttemptId as attemptIdOf,
   readServerReadyReceipt,
   writeClientReadyReceipt,
   writeClosedReceipt,
-  type ClosedReason,
 } from "../../factory-mcp/receipts.ts";
 
 /** The pinned MCP client root entrypoint the Hub resolved from the managed executable. */

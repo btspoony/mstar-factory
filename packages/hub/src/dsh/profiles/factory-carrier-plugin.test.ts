@@ -8,7 +8,8 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { createAttemptReadyDir, MCP_PROTOCOL_VERSION, MCP_SERVER_NAME, MCP_TOOL_NAME } from "../../factory-mcp/receipts.ts";
+import { MCP_PROTOCOL_VERSION, MCP_SERVER_NAME, MCP_TOOL_NAME } from "../../factory-mcp/receipt-codec.ts";
+import { createAttemptReadyDir } from "../../factory-mcp/readiness.ts";
 import { apply, type FactoryCarrierPluginContext } from "./factory-carrier-plugin.ts";
 
 const TOOL = `mcp__${MCP_SERVER_NAME}__${MCP_TOOL_NAME}`;

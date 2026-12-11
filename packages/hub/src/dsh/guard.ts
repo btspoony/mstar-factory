@@ -2,7 +2,7 @@ import { existsSync, realpathSync, statSync, type Stats } from "node:fs";
 import { isAbsolute, join, parse, sep } from "node:path";
 import { factoryContextEnv, type FactoryRuntimeContext } from "@mstar-factory/node";
 import type { FactoryCarrierEnv } from "../factory-carrier.ts";
-import { FACTORY_READY_DIR_ENV } from "../factory-mcp/readiness.ts";
+import { FACTORY_READY_DIR_ENV } from "../factory-mcp/receipt-codec.ts";
 import { compareSnapshot } from "./compare.ts";
 import { checkContract, contractsFor } from "./contract.ts";
 import { DSH_PIN, PROFILE_IDS, type DshTarget, type ProfileId, type RunDsh } from "./pin.ts";

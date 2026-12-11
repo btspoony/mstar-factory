@@ -1,6 +1,7 @@
 import { redact } from "../dsh/redact.ts";
 import { installNodeRuntime, type ArchiveFetch, type NodeRuntimeResult } from "../node-runtime.ts";
 import { resolveStateDir } from "../state-dir.ts";
+import { defaultFetch, openArchiveStream } from "./node-archive.ts";
 
 export type Output = (text: string) => void;
 
@@ -84,7 +85,8 @@ export async function runtimeInstallCommand(
   try {
     result = await (seams.install ?? installNodeRuntime)({
       stateDir: stateDir.dir,
-      ...(seams.fetchArchive === undefined ? {} : { fetchArchive: seams.fetchArchive }),
+      fetchArchive: seams.fetchArchive ?? defaultFetch,
+      openArchive: openArchiveStream,
       ...(seams.expectedSha256 === undefined ? {} : { expectedSha256: seams.expectedSha256 }),
       ...(seams.platform === undefined ? {} : { platform: seams.platform }),
       ...(seams.arch === undefined ? {} : { arch: seams.arch }),

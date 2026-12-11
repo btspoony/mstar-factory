@@ -47,12 +47,14 @@ import {
   readLandingNs,
   serverLandingPath,
   serverReadyReceiptPath,
-  writeClientReadyReceipt,
-  writeClosedReceipt,
-  writeServerReadyReceipt,
   type ClosedReason,
   type ReadyReceipt,
 } from "./factory-mcp/readiness.ts";
+import {
+  writeClientReadyReceipt,
+  writeClosedReceipt,
+  writeServerReadyReceipt,
+} from "./factory-mcp/receipts.ts";
 
 let base: string;
 let context: FactoryRuntimeContext;

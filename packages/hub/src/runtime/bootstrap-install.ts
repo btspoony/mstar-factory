@@ -9,6 +9,7 @@
 import { createReadStream } from "node:fs";
 import { redact } from "../dsh/redact.ts";
 import { installNodeRuntime } from "../node-runtime.ts";
+import { openArchiveStream } from "./node-archive.ts";
 
 const USAGE = "usage: bootstrap-install.ts <state dir> <archive> <sha256> <platform> <arch>";
 
@@ -36,6 +37,7 @@ if (
     // from the archive rather than probe or reuse it.
     reuse: false,
     fetchArchive: async () => createReadStream(archive),
+    openArchive: openArchiveStream,
   });
   if (result.ok) {
     for (const path of result.cleanup ?? []) line(`cleanup: ${path}`);

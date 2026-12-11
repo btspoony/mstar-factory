@@ -12,9 +12,10 @@ import {
   admissionExpired,
   monotonicNs,
   readAttemptAnchorNs,
+  readClosedReceiptFile,
   READINESS_WAIT_MS,
 } from "../factory-mcp/readiness.ts";
-import { acceptClosedReceipt, readClosedReceiptFile } from "../factory-mcp/receipts.ts";
+import { acceptClosedReceipt } from "../factory-mcp/receipt-codec.ts";
 import { guardedEnv } from "./guard.ts";
 import type { ManagedHome } from "./managed-home.ts";
 import {

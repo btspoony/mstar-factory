@@ -49,6 +49,7 @@ import {
   tarGzip,
   type TarFixtureEntry,
 } from "./node-runtime-fixtures.ts";
+import { openArchiveStream } from "./runtime/node-archive.ts";
 
 const dirs: string[] = [];
 
@@ -80,6 +81,7 @@ function install(
     arch: "arm64",
     expectedSha256: digestOf(archive),
     expectedExecutableSha256: FIXTURE_EXECUTABLE,
+    openArchive: openArchiveStream,
     fetchArchive: archiveSource(archive).fetchArchive,
     ...extra,
   });
@@ -240,6 +242,7 @@ describe("installNodeRuntime", () => {
       arch: "arm64",
       expectedSha256: digestOf(archive),
       expectedExecutableSha256: FIXTURE_EXECUTABLE,
+      openArchive: openArchiveStream,
       fetchArchive: fetch.fetchArchive,
     };
 
@@ -265,6 +268,7 @@ describe("installNodeRuntime", () => {
       arch: "arm64",
       expectedSha256: digestOf(archive),
       expectedExecutableSha256: FIXTURE_EXECUTABLE,
+      openArchive: openArchiveStream,
       fetchArchive: fetch.fetchArchive,
     };
     expect((await installNodeRuntime(options)).ok).toBe(true);
@@ -301,6 +305,7 @@ describe("installNodeRuntime", () => {
       arch: "arm64",
       expectedSha256: digestOf(archive),
       expectedExecutableSha256: FIXTURE_EXECUTABLE,
+      openArchive: openArchiveStream,
       fetchArchive: fetch.fetchArchive,
     });
 
@@ -342,6 +347,7 @@ describe("installNodeRuntime", () => {
       arch: "arm64",
       expectedSha256: digestOf(archive),
       expectedExecutableSha256: FIXTURE_EXECUTABLE,
+      openArchive: openArchiveStream,
       fetchArchive: fetch.fetchArchive,
     });
 
@@ -384,6 +390,7 @@ describe("installNodeRuntime", () => {
       arch: "arm64",
       expectedSha256: digestOf(archive),
       expectedExecutableSha256: FIXTURE_EXECUTABLE,
+      openArchive: openArchiveStream,
       fetchArchive: fetch.fetchArchive,
       reuse: false,
     });
@@ -408,6 +415,7 @@ describe("installNodeRuntime", () => {
       stateDir: dir,
       platform: "darwin",
       arch: "arm64",
+      openArchive: openArchiveStream,
       fetchArchive: archiveSource(archive).fetchArchive,
     });
 
@@ -436,6 +444,7 @@ describe("installNodeRuntime", () => {
       arch: "arm64",
       expectedSha256: digestOf(archive),
       expectedExecutableSha256: FIXTURE_EXECUTABLE,
+      openArchive: openArchiveStream,
       fetchArchive: fetch.fetchArchive,
     });
 
@@ -601,6 +610,7 @@ describe("installNodeRuntime", () => {
       arch: "arm64",
       expectedSha256: digestOf(archive),
       expectedExecutableSha256: FIXTURE_EXECUTABLE,
+      openArchive: openArchiveStream,
       fetchArchive: fetch.fetchArchive,
     });
 
@@ -641,6 +651,7 @@ describe("installNodeRuntime", () => {
         arch: "arm64",
         expectedSha256: digestOf(archive),
         expectedExecutableSha256: FIXTURE_EXECUTABLE,
+        openArchive: openArchiveStream,
         fetchArchive: fetch.fetchArchive,
       });
 
@@ -677,6 +688,7 @@ describe("installNodeRuntime", () => {
       arch: "arm64",
       expectedSha256: digestOf(archive),
       expectedExecutableSha256: FIXTURE_EXECUTABLE,
+      openArchive: openArchiveStream,
       fetchArchive: fetch.fetchArchive,
     };
     const first = await installNodeRuntime(options);
@@ -789,6 +801,7 @@ describe("installNodeRuntime", () => {
       arch: "arm64",
       expectedSha256: digestOf(archive),
       expectedExecutableSha256: FIXTURE_EXECUTABLE,
+      openArchive: openArchiveStream,
       fetchArchive: archiveSource(archive).fetchArchive,
     });
 
@@ -812,6 +825,7 @@ describe("installNodeRuntime", () => {
       arch: "arm64",
       expectedSha256: digestOf(archive),
       expectedExecutableSha256: FIXTURE_EXECUTABLE,
+      openArchive: openArchiveStream,
       fetchArchive: fetch.fetchArchive,
     });
 
@@ -984,7 +998,7 @@ describe("installNodeRuntime", () => {
     const result = await install(first, archive, {
       rename: async (from, to) => {
         if (refused === undefined) {
-          refused = await install(other, archive, { fetchArchive: otherFetch.fetchArchive });
+          refused = await install(other, archive, { fetchArchive: otherFetch.fetchArchive, openArchive: openArchiveStream });
         }
         renameSync(from, to);
       },
@@ -1020,7 +1034,7 @@ describe("installNodeRuntime", () => {
       const result = await install(held, archive, {
         rename: async (from, to) => {
           if (refused === undefined) {
-            refused = await install(alias, archive, { fetchArchive: aliasFetch.fetchArchive });
+            refused = await install(alias, archive, { fetchArchive: aliasFetch.fetchArchive, openArchive: openArchiveStream });
           }
           renameSync(from, to);
         },
@@ -1179,6 +1193,7 @@ describe("installNodeRuntime", () => {
       expectedSha256: digestOf(archive),
       expectedExecutableSha256: FIXTURE_EXECUTABLE,
       fetchArchive,
+      openArchive: openArchiveStream,
       signal: controller.signal,
     });
 
@@ -1274,6 +1289,7 @@ describe("installNodeRuntime", () => {
       arch: "arm64",
       expectedSha256: digestOf(first),
       expectedExecutableSha256: FIXTURE_EXECUTABLE,
+      openArchive: openArchiveStream,
       fetchArchive: fetch.fetchArchive,
     };
     expect((await installNodeRuntime(options)).ok).toBe(true);
@@ -1283,6 +1299,7 @@ describe("installNodeRuntime", () => {
       ...options,
       expectedSha256: digestOf(variantArchive("EXTRA")),
       expectedExecutableSha256: FIXTURE_EXECUTABLE,
+      openArchive: openArchiveStream,
       fetchArchive: archiveSource(variantArchive("EXTRA")).fetchArchive,
       rename: async (from, to) => {
         if (to === nodeRuntimeRoot(dir)) throw new Error("crash before the switch");
@@ -1305,6 +1322,7 @@ describe("installNodeRuntime", () => {
       ...options,
       expectedSha256: digestOf(variantArchive("EXTRA")),
       expectedExecutableSha256: FIXTURE_EXECUTABLE,
+      openArchive: openArchiveStream,
       fetchArchive: retryFetch.fetchArchive,
     });
     expect(repaired.ok && repaired.status).toBe("installed");
@@ -1370,6 +1388,7 @@ describe("installNodeRuntime", () => {
       arch: "arm64",
       expectedSha256: digestOf(archive),
       expectedExecutableSha256: FIXTURE_EXECUTABLE,
+      openArchive: openArchiveStream,
       fetchArchive: fetch.fetchArchive,
     });
 
@@ -1513,6 +1532,7 @@ describe("installNodeRuntime", () => {
       arch: "arm64",
       expectedSha256: digestOf(archive),
       expectedExecutableSha256: FIXTURE_EXECUTABLE,
+      openArchive: openArchiveStream,
       fetchArchive: fetch.fetchArchive,
     });
 
@@ -1540,6 +1560,7 @@ describe("installNodeRuntime", () => {
       stateDir: dir,
       platform: "win32",
       arch: "x64",
+      openArchive: openArchiveStream,
       fetchArchive: fetch.fetchArchive,
     });
 
@@ -1558,7 +1579,7 @@ describe("installNodeRuntime", () => {
       foreign.listen({ port: NODE_RUNTIME_LEASE_PORT, host: "127.0.0.1", exclusive: true }, resolve);
     });
     try {
-      const result = await install(dir, archive, { fetchArchive: fetch.fetchArchive });
+      const result = await install(dir, archive, { fetchArchive: fetch.fetchArchive, openArchive: openArchiveStream });
 
       refusal(result, "NODE_RUNTIME_BUSY");
       // The lease binds before the first mutation, so not even the state directory was created.
@@ -1589,6 +1610,7 @@ describe("installNodeRuntime", () => {
       expectedSha256: digestOf(archive),
       expectedExecutableSha256: FIXTURE_EXECUTABLE,
       fetchArchive,
+      openArchive: openArchiveStream,
       signal: controller.signal,
     });
 
@@ -1615,6 +1637,7 @@ describe("installNodeRuntime", () => {
       // control, so the bound is genuine wall-clock behavior measured in tens of milliseconds.
       downloadDeadlineMs: 25,
       // A body that keeps making progress but never ends: no real network is involved.
+      openArchive: openArchiveStream,
       fetchArchive: async () =>
         (async function* () {
           for (;;) {
@@ -1654,6 +1677,7 @@ describe("installNodeRuntime", () => {
         expectedExecutableSha256: FIXTURE_EXECUTABLE,
         downloadDeadlineMs: 1_000,
         signal,
+        openArchive: openArchiveStream,
         fetchArchive: async () => source(),
       });
 
@@ -1689,6 +1713,7 @@ describe("installNodeRuntime", () => {
       arch: "arm64",
       expectedSha256: digestOf(Buffer.from("archive")),
       expectedExecutableSha256: FIXTURE_EXECUTABLE,
+      openArchive: openArchiveStream,
       fetchArchive: async () => {
         throw new Error("getaddrinfo ENOTFOUND nodejs.org");
       },
@@ -1712,6 +1737,7 @@ describe("installNodeRuntime", () => {
       expectedSha256: digestOf(Buffer.from("archive")),
       expectedExecutableSha256: FIXTURE_EXECUTABLE,
       signal: controller.signal,
+      openArchive: openArchiveStream,
       fetchArchive: async () => {
         controller.abort();
         throw new Error("The operation was aborted");
