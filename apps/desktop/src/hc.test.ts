@@ -4,6 +4,7 @@ import {
   list,
   parseList,
   parseVersion,
+  reconcile,
   version,
   type HcListResult,
   type HcVersionResult,
@@ -173,4 +174,68 @@ test("a version answer validates its methods", async () => {
   };
   const parsed = refusal(await version("/opt/hc", fake));
   expect(parsed.code).toBe("HC_RESPONSE_MALFORMED");
+});
+
+function sorted(answer: ReturnType<typeof reconcile>) {
+  return {
+    matched: [...answer.matched],
+    labelledOnly: [...answer.labelledOnly],
+    recordedOnly: [...answer.recordedOnly],
+  };
+}
+
+test("reconcile of two empty arrays is empty", () => {
+  expect(sorted(reconcile([], []))).toEqual({
+    matched: [],
+    labelledOnly: [],
+    recordedOnly: [],
+  });
+});
+
+test("reconcile of the same addresses is exact ownership, sorted", () => {
+  expect(sorted(reconcile(["t2", "t1"], ["t1", "t2"]))).toEqual({
+    matched: ["t1", "t2"],
+    labelledOnly: [],
+    recordedOnly: [],
+  });
+});
+
+test("reconcile reports a labelled-only address", () => {
+  expect(sorted(reconcile(["t7", "t8"], ["t7"]))).toEqual({
+    matched: ["t7"],
+    labelledOnly: ["t8"],
+    recordedOnly: [],
+  });
+});
+
+test("reconcile reports a recorded-only address", () => {
+  expect(sorted(reconcile(["t7"], ["t7", "t9"]))).toEqual({
+    matched: ["t7"],
+    labelledOnly: [],
+    recordedOnly: ["t9"],
+  });
+});
+
+test("reconcile reports both directions at once", () => {
+  expect(sorted(reconcile(["t1", "t2"], ["t2", "t3"]))).toEqual({
+    matched: ["t2"],
+    labelledOnly: ["t1"],
+    recordedOnly: ["t3"],
+  });
+});
+
+test("reconcile collapses duplicate observations on both sides", () => {
+  expect(sorted(reconcile(["t1", "t1", "t2"], ["t1", "t1"]))).toEqual({
+    matched: ["t1"],
+    labelledOnly: ["t2"],
+    recordedOnly: [],
+  });
+});
+
+test("reconcile leaves its inputs unchanged", () => {
+  const labelled = ["t2", "t1", "t2"];
+  const recorded = ["t1"];
+  reconcile(labelled, recorded);
+  expect(labelled).toEqual(["t2", "t1", "t2"]);
+  expect(recorded).toEqual(["t1"]);
 });

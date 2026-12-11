@@ -48,6 +48,13 @@ export interface HcList {
 export type HcVersionResult = HcVersion | HcRefusal;
 export type HcListResult = HcList | HcRefusal;
 
+/** The exact difference between the live and the recorded addresses. */
+export interface HcReconciliation {
+  readonly matched: readonly string[];
+  readonly labelledOnly: readonly string[];
+  readonly recordedOnly: readonly string[];
+}
+
 /** What the `mstar-hc` module exports: each call answers JSON text. */
 export interface NativeHcModule {
   version(hcPath: string): Promise<string>;
@@ -103,6 +110,31 @@ export async function list(
     return unreachable();
   }
   return parseList(raw);
+}
+
+/** The exact set reconciliation of the live and the recorded addresses, sorted,
+ * duplicates collapsed. It reports and never acts: no terminal method exists
+ * on this path, and the result is data for the caller's ownership alarm. */
+export function reconcile(
+  labelled: readonly string[],
+  recorded: readonly string[],
+): HcReconciliation {
+  const live = new Set(labelled);
+  const kept = new Set(recorded);
+  const matched: string[] = [];
+  const labelledOnly: string[] = [];
+  const recordedOnly: string[] = [];
+  for (const address of live) {
+    (kept.has(address) ? matched : labelledOnly).push(address);
+  }
+  for (const address of kept) {
+    if (!live.has(address)) recordedOnly.push(address);
+  }
+  return {
+    matched: matched.sort(),
+    labelledOnly: labelledOnly.sort(),
+    recordedOnly: recordedOnly.sort(),
+  };
 }
 
 export function parseVersion(raw: string): HcVersionResult {
