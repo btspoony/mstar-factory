@@ -481,23 +481,66 @@ fn lookup(handle: &str) -> Option<Arc<Handle>> {
     lock(&HANDLES).get(handle).cloned()
 }
 
-#[derive(Clone, Copy)]
 struct Retired {
     reader: Option<ReaderKind>,
     exit: Option<TreeExit>,
+    /// The tree's collected answer, kept only when no reader claimed the pipes,
+    /// so a late collect still sees the output an eviction retired.
+    answer: Option<Value>,
 }
 
 /// Retired handle ids with the facts a late call can still answer; bounded so a
 /// long-lived host does not accumulate one per launch.
 const RETIRED_HANDLES: usize = 256;
+/// Total stdout/stderr bytes retained across retired answers.
+const RETIRED_ANSWER_BYTES: usize = 64 * 1024 * 1024;
 
 static RETIRED: LazyLock<Mutex<VecDeque<(String, Retired)>>> =
     LazyLock::new(|| Mutex::new(VecDeque::new()));
 
-fn retire(id: &str, handle: &Arc<Handle>) {
+fn answer_bytes(answer: &Value) -> usize {
+    let stdout = answer
+        .get("stdout")
+        .and_then(Value::as_str)
+        .map_or(0, str::len);
+    let stderr = answer
+        .get("stderr")
+        .and_then(Value::as_str)
+        .map_or(0, str::len);
+    stdout + stderr
+}
+
+/// The `Collected` shape without the reclaim `collect` performs; used when a
+/// handle is retired outside `collect`.
+fn collected_snapshot(handle: &Handle, snapshot: ExitSnapshot) -> Value {
+    json!({
+        "exit": exit_json(snapshot.exit),
+        "stdout": handle.stdout.take_text(),
+        "stderr": handle.stderr.take_text(),
+        "stdoutOversized": handle.stdout.oversized(),
+        "forced": snapshot.forced,
+        "exitedObserved": snapshot.exited_observed,
+        "aborted": false,
+        "descendants": group_state(handle.core.pid).as_str(),
+        "descendantsBeforeReclaim": snapshot.descendants_at_leader_exit.as_str(),
+    })
+}
+
+/// Retires a handle with the facts a late call can still answer. An unclaimed
+/// handle keeps its collected answer (a bounded total), so evicting or
+/// observing it never loses output; a claimed one has been read already.
+fn retire(id: &str, handle: &Arc<Handle>, answer: Option<Value>) {
+    let reader = *lock(&handle.reader);
+    let snapshot = handle.core.snapshot();
+    let answer = if reader.is_none() {
+        answer.or_else(|| snapshot.map(|snapshot| collected_snapshot(handle, snapshot)))
+    } else {
+        None
+    };
     let entry = Retired {
-        reader: *lock(&handle.reader),
-        exit: handle.core.snapshot().map(|snapshot| snapshot.exit),
+        reader,
+        exit: snapshot.map(|snapshot| snapshot.exit),
+        answer,
     };
     lock(&HANDLES).remove(id);
     lock(&LIVE_ORDER).retain(|key| key != id);
@@ -508,6 +551,18 @@ fn retire(id: &str, handle: &Arc<Handle>) {
     retired.push_back((id.to_owned(), entry));
     while retired.len() > RETIRED_HANDLES {
         retired.pop_front();
+    }
+    let mut total: usize = retired
+        .iter()
+        .map(|(_, entry)| entry.answer.as_ref().map_or(0, answer_bytes))
+        .sum();
+    while total > RETIRED_ANSWER_BYTES {
+        let Some((_, entry)) = retired.iter_mut().find(|(_, entry)| entry.answer.is_some()) else {
+            break;
+        };
+        if let Some(answer) = entry.answer.take() {
+            total = total.saturating_sub(answer_bytes(&answer));
+        }
     }
 }
 
@@ -523,25 +578,36 @@ fn prune_live() {
             continue;
         };
         if handle.core.terminated.load(Ordering::SeqCst) && handle.core.is_settled() {
-            retire(&id, &handle);
+            retire(&id, &handle, None);
         }
     }
 }
 
-fn retired(id: &str) -> Option<Retired> {
+fn retired_reader(id: &str) -> Option<Option<ReaderKind>> {
     lock(&RETIRED)
         .iter()
         .find(|(key, _)| key == id)
-        .map(|(_, entry)| *entry)
+        .map(|(_, entry)| entry.reader)
 }
 
-/// A call on a retired id: a reader answered `READER_EXISTS`, an abandoned tree
-/// answers `HANDLE_UNKNOWN`.
-fn retired_refusal(id: &str) -> Option<String> {
-    retired(id).map(|entry| match entry.reader {
-        Some(_) => refusal_json(READER_EXISTS, READER_EXISTS_COPY),
-        None => refusal_json(HANDLE_UNKNOWN, HANDLE_UNKNOWN_COPY),
-    })
+fn has_retired(id: &str) -> bool {
+    retired_reader(id).is_some()
+}
+
+fn retired_exit(id: &str) -> Option<TreeExit> {
+    lock(&RETIRED)
+        .iter()
+        .find(|(key, _)| key == id)
+        .and_then(|(_, entry)| entry.exit)
+}
+
+fn take_retired_answer(id: &str) -> Option<Value> {
+    let mut retired = lock(&RETIRED);
+    let entry = retired.iter_mut().find(|(key, _)| key == id)?;
+    if entry.1.reader.is_some() {
+        return None;
+    }
+    entry.1.answer.take()
 }
 
 /// Whether an id is still live; tests use it to prove a consumed handle is released.
@@ -1007,17 +1073,24 @@ pub fn launch(request: &str) -> String {
 
 pub fn collect(handle: &str) -> String {
     let Some(state) = lookup(handle) else {
-        if let Some(answer) = retired_refusal(handle) {
-            return answer;
+        let Some(reader) = retired_reader(handle) else {
+            return refusal_json(HANDLE_UNKNOWN, HANDLE_UNKNOWN_COPY);
+        };
+        if reader.is_some() {
+            return refusal_json(READER_EXISTS, READER_EXISTS_COPY);
         }
-        return refusal_json(HANDLE_UNKNOWN, HANDLE_UNKNOWN_COPY);
+        return match take_retired_answer(handle) {
+            Some(answer) => answer.to_string(),
+            None => refusal_json(HANDLE_UNKNOWN, HANDLE_UNKNOWN_COPY),
+        };
     };
     if !claim(&state, ReaderKind::Collect) {
         return refusal_json(READER_EXISTS, READER_EXISTS_COPY);
     }
-    let answer = collect_value(&state).to_string();
-    retire(handle, &state);
-    answer
+    let answer = collect_value(&state);
+    let text = answer.to_string();
+    retire(handle, &state, Some(answer));
+    text
 }
 
 fn collect_value(state: &Arc<Handle>) -> Value {
@@ -1050,10 +1123,22 @@ fn collect_value(state: &Arc<Handle>) -> Value {
 
 pub fn read(handle: &str, options: Option<&str>) -> String {
     let Some(state) = lookup(handle) else {
-        if let Some(answer) = retired_refusal(handle) {
-            return answer;
+        let Some(reader) = retired_reader(handle) else {
+            return refusal_json(HANDLE_UNKNOWN, HANDLE_UNKNOWN_COPY);
+        };
+        if reader.is_some() {
+            return refusal_json(READER_EXISTS, READER_EXISTS_COPY);
         }
-        return refusal_json(HANDLE_UNKNOWN, HANDLE_UNKNOWN_COPY);
+        return match take_retired_answer(handle) {
+            Some(answer) => json!({
+                "stdout": answer.get("stdout").cloned().unwrap_or_else(|| json!("")),
+                "stderr": answer.get("stderr").cloned().unwrap_or_else(|| json!("")),
+                "eof": true,
+                "stdoutOversized": answer.get("stdoutOversized").cloned().unwrap_or_else(|| json!(false)),
+            })
+            .to_string(),
+            None => refusal_json(HANDLE_UNKNOWN, HANDLE_UNKNOWN_COPY),
+        };
     };
     if !claim(&state, ReaderKind::Read) {
         return refusal_json(READER_EXISTS, READER_EXISTS_COPY);
@@ -1119,7 +1204,7 @@ pub fn end_stdin(handle: &str) -> String {
 
 pub fn exited(handle: &str) -> String {
     let Some(state) = lookup(handle) else {
-        if let Some(exit) = retired(handle).and_then(|entry| entry.exit) {
+        if let Some(exit) = retired_exit(handle) {
             return exit_json(exit).to_string();
         }
         return refusal_json(HANDLE_UNKNOWN, HANDLE_UNKNOWN_COPY);
@@ -1132,14 +1217,14 @@ pub fn exited(handle: &str) -> String {
     // A terminated tree is finished once its exit is observed; only its exit
     // stays answerable.
     if snapshot.is_some() && state.core.terminated.load(Ordering::SeqCst) {
-        retire(handle, &state);
+        retire(handle, &state, None);
     }
     exit_json(exit).to_string()
 }
 
 pub fn terminate(handle: &str, signal: Option<&str>) -> String {
     let Some(state) = lookup(handle) else {
-        if retired(handle).is_some() {
+        if has_retired(handle) {
             return json!({}).to_string();
         }
         return refusal_json(HANDLE_UNKNOWN, HANDLE_UNKNOWN_COPY);
@@ -1198,7 +1283,7 @@ pub fn terminate_and_reclaim(handle: &str) -> String {
     // so a gone group is awaited, never re-probed or signalled.
     if group_state(state.core.pid) == TreeState::Gone {
         let _ = state.core.wait_settled(None);
-        retire(handle, &state);
+        retire(handle, &state, None);
         return json!({"state": TreeState::Gone.as_str()}).to_string();
     }
     terminate_core(&state.core, libc::SIGKILL);
@@ -1210,7 +1295,7 @@ pub fn terminate_and_reclaim(handle: &str) -> String {
     }
     // A survivor stays addressable so the caller can retry the reclaim.
     if group == TreeState::Gone {
-        retire(handle, &state);
+        retire(handle, &state, None);
     }
     json!({"state": group.as_str()}).to_string()
 }
@@ -1234,7 +1319,7 @@ pub fn await_exit(handle: &str, wait: &str) -> String {
         .wait_settled(Some(Duration::from_millis(exit_ms)))
     {
         let answer = exit_result(snapshot, false);
-        retire(handle, &state);
+        retire(handle, &state, None);
         return answer;
     }
     terminate_core(&state.core, libc::SIGKILL);
@@ -1243,7 +1328,7 @@ pub fn await_exit(handle: &str, wait: &str) -> String {
         .wait_settled(Some(Duration::from_millis(kill_ms)))
     {
         let answer = exit_result(snapshot, true);
-        retire(handle, &state);
+        retire(handle, &state, None);
         return answer;
     }
     json!({
@@ -1280,7 +1365,7 @@ pub fn exec(request: &str) -> String {
         "stderr": collected["stderr"],
     })
     .to_string();
-    retire(&id, &state);
+    retire(&id, &state, Some(collected));
     answer
 }
 
