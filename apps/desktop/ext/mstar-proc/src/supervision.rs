@@ -455,6 +455,14 @@ struct Handle {
 static HANDLES: LazyLock<Mutex<HashMap<String, Arc<Handle>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
+/// A live handle beyond this many is kept only while its tree may still be
+/// observed: the oldest terminated, settled handle is retired first, so a host
+/// that repeatedly cancels runs cannot accumulate captures without bound.
+pub(crate) const MAX_LIVE_HANDLES: usize = 64;
+
+static LIVE_ORDER: LazyLock<Mutex<VecDeque<String>>> =
+    LazyLock::new(|| Mutex::new(VecDeque::new()));
+
 static NEXT_HANDLE: AtomicU64 = AtomicU64::new(1);
 
 fn register(handle: Arc<Handle>) -> String {
@@ -464,6 +472,8 @@ fn register(handle: Arc<Handle>) -> String {
         NEXT_HANDLE.fetch_add(1, Ordering::SeqCst)
     );
     lock(&HANDLES).insert(id.clone(), handle);
+    lock(&LIVE_ORDER).push_back(id.clone());
+    prune_live();
     id
 }
 
@@ -490,6 +500,7 @@ fn retire(id: &str, handle: &Arc<Handle>) {
         exit: handle.core.snapshot().map(|snapshot| snapshot.exit),
     };
     lock(&HANDLES).remove(id);
+    lock(&LIVE_ORDER).retain(|key| key != id);
     let mut retired = lock(&RETIRED);
     if retired.iter().any(|(key, _)| key == id) {
         return;
@@ -497,6 +508,23 @@ fn retire(id: &str, handle: &Arc<Handle>) {
     retired.push_back((id.to_owned(), entry));
     while retired.len() > RETIRED_HANDLES {
         retired.pop_front();
+    }
+}
+
+/// Retires the oldest terminated, settled handles until the live map is within
+/// its capacity. A live process is never evicted.
+fn prune_live() {
+    let candidates: Vec<String> = lock(&LIVE_ORDER).iter().cloned().collect();
+    for id in candidates {
+        if lock(&HANDLES).len() <= MAX_LIVE_HANDLES {
+            return;
+        }
+        let Some(handle) = lookup(&id) else {
+            continue;
+        };
+        if handle.core.terminated.load(Ordering::SeqCst) && handle.core.is_settled() {
+            retire(&id, &handle);
+        }
     }
 }
 
@@ -527,6 +555,12 @@ pub(crate) fn handle_registered(id: &str) -> bool {
 #[cfg(test)]
 pub(crate) fn stdout_waiting(id: &str) -> bool {
     lookup(id).is_some_and(|state| state.stdout.has_bytes())
+}
+
+/// Whether the tree has settled; tests wait on it before exercising eviction.
+#[cfg(test)]
+pub(crate) fn handle_settled(id: &str) -> bool {
+    lookup(id).is_some_and(|state| state.core.is_settled())
 }
 
 fn claim(handle: &Handle, kind: ReaderKind) -> bool {
@@ -1111,9 +1145,10 @@ pub fn terminate(handle: &str, signal: Option<&str>) -> String {
         return refusal_json(HANDLE_UNKNOWN, HANDLE_UNKNOWN_COPY);
     };
     state.core.terminated.store(true, Ordering::SeqCst);
-    // Retirement waits for an observable event (collect, exited,
-    // terminateAndReclaim): a sequential terminate then collect keeps its
-    // captured output instead of racing a timer.
+    // Retirement waits for an observable event (collect, exited, awaitExit,
+    // terminateAndReclaim) or the bounded live-handle eviction of an abandoned
+    // terminated run: a sequential terminate then collect keeps its captured
+    // output instead of racing a timer.
     terminate_core(&state.core, signal_number(signal));
     json!({}).to_string()
 }
@@ -1198,14 +1233,18 @@ pub fn await_exit(handle: &str, wait: &str) -> String {
         .core
         .wait_settled(Some(Duration::from_millis(exit_ms)))
     {
-        return exit_result(snapshot, false);
+        let answer = exit_result(snapshot, false);
+        retire(handle, &state);
+        return answer;
     }
     terminate_core(&state.core, libc::SIGKILL);
     if let Some(snapshot) = state
         .core
         .wait_settled(Some(Duration::from_millis(kill_ms)))
     {
-        return exit_result(snapshot, true);
+        let answer = exit_result(snapshot, true);
+        retire(handle, &state);
+        return answer;
     }
     json!({
         "code": null,
