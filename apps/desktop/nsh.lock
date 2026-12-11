@@ -8,6 +8,12 @@
       "module": "mstar-hc"
     },
     {
+      "name": "mstar-store",
+      "version": "0.1.0",
+      "path": "ext/mstar-store",
+      "module": "mstar-store"
+    },
+    {
       "name": "updater-native",
       "version": "0.1.0",
       "path": "ext/updater-native",

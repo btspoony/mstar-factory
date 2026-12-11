@@ -9,6 +9,9 @@
     },
     "mstar-hc": {
       "path": "ext/mstar-hc"
+    },
+    "mstar-store": {
+      "path": "ext/mstar-store"
     }
   },
   "updater": {
