@@ -88,17 +88,18 @@ The external bot identity is a transport concern: one Foreman, one timeline, one
 
 **Current state.**
 
-- Factory identity lives in `<app-data>/hub-state/hub-state.sqlite`, table `factories` (`factory_id`, `name`, `charter_path`, `run_state`). `charterPath` names a charter file parsed into `pipeline`, `requirePrototype`, `verifyProfile` and `mindcoreReview`.
+- Factory identity lives in `<app-data>/hub-state/hub-state.sqlite`, table `factories` (`factory_id`, `name`, `charter_path`, `run_state`). `charterPath` records where the per-work-order charter lives; the charter itself is runtime input, not configuration.
 - Per-factory business state lives in `<factoryDir>/notepad.sqlite`: the intent log, alarms, the Foreman archive and the other factory-owned tables. `<factoryDir>` is `<stateDir>/factories/<factoryId>`.
 - Runtime and bootstrap values come from the app-data root plus explicit `stateDir`, `dshHome` and `lockDir` inputs passed by the host. Only the standalone CLI resolves flags or environment variables into those values; the application graph does not scatter path environment variables.
 - The current Hub store code uses Node's built-in `node:sqlite` `DatabaseSync` in `packages/node/src/workspace/{lease,intent-log,factory-registry,foreman-archive}.ts` and, through the node package, in `packages/hub/src/store.ts`. NSH does not expose `node:sqlite`, so this code cannot run in the NSH application runtime; it is legacy and must be removed. SQLite is the decided store, and NSH runtime access is via the Rust native binding (`mstar-store`, `apps/desktop/ext/mstar-store/`).
 
 **Target rules.**
 
-- Declarative factory definition and runtime state are separate, following the Open Factory principle. Reusable definitions are tracked and reviewable: the `.mstar/factory.yaml` repository provisioning protocol, the per-work-order charter, and the roles, skills and evaluation definitions. Runtime state — claims, leases, plans, iterations, reviews, scores and runs — is runtime-owned. There is no second configuration source of truth.
-- A tracked definition is a definition, not state: reading it never mutates a claim, lease, plan or gate, and the runtime never writes it back.
-- App-level preferences are not factory configuration. They must not become a second config authority beside `.mstar/factory.yaml` and the charter.
-- SQLite is the decided store: one file owned by the application, with one writer. NSH runtime access is via the Rust native binding (`mstar-store`); the Node `node:sqlite` code is legacy and must be removed. SQLite holds business state and the ledger, not Mindcore and not user configuration.
+- Factory configuration has one authority only: `.mstar/factory.yaml`, the tracked repository-level provisioning protocol. Factory-level overrides are runtime records, never a second tracked configuration file.
+- The per-work-order charter (`.mstar/runtime/charter.md`) is work-order input, not Factory configuration. It is gitignored runtime input, read by the cell, and never a configuration source.
+- Roles, skills and evaluation definitions are tracked declarative definitions, read-only to the runtime. They are not Factory configuration.
+- Runtime state is one application-owned SQLite file with one writer, reached through the Rust binding (`mstar-store`); the Node `node:sqlite` code is legacy and must be removed. It holds business state and the ledger, not Mindcore and not user configuration.
+- App-level preferences are app-local, not Factory configuration.
 
 ### Superseded assumptions
 
@@ -124,7 +125,8 @@ The following designs are superseded by this model. They must not be reintroduce
 - The Foreman's tool surface is the controlled factory tool set; it includes no shell and no subagent tool.
 - Mindcore and the Hub business store remain separate stores with separate boundaries.
 - Runtime paths come from the app-data root and explicit host inputs; the application graph reads no path environment variable.
-- Declarative definitions are tracked and reviewable; runtime state is runtime-owned, and neither reads the other as an authority.
+- Factory configuration has one tracked authority; the charter and app-level preferences are runtime inputs, not configuration.
+- Tracked roles, skills and evaluation definitions are read-only to the runtime; runtime state is never written back into a definition.
 - The application graph does not reach SQLite through Node; NSH access goes through the Rust native binding (`mstar-store`).
 
 ## Non-goals
@@ -145,7 +147,8 @@ The following designs are superseded by this model. They must not be reintroduce
 - **HC write surface.** The read-only port exists; the version-gated `terminal.run`/`send`/`kill` surface, its label assertion and its failure modes are not implemented.
 - **Manager layer.** What the layer above the Foreman owns, and whether it is a role or only an interface, is undefined.
 - **Bot adapters.** Which external transports ship, and how one owner identity maps across them, is undecided.
-- **Definition ownership.** `.mstar/factory.yaml` and the charter ADR split repository provisioning from the per-work-order charter; which fields belong to each, and where roles/skills/evaluation definitions are tracked, remains to be reconciled without creating a second authority.
+- **Factory-level overrides.** Which `.mstar/factory.yaml` keys a factory may override at runtime, and where that override is recorded as a runtime record without becoming a second configuration source?
+- **Declarative definition locations.** Where roles, skills and evaluation definitions are tracked, reconciled with the role registry and `.mstar/factory.yaml`, without creating a second configuration authority.
 
 ## Where it lives
 
@@ -160,8 +163,10 @@ The following designs are superseded by this model. They must not be reintroduce
 | Mindcore port | `packages/node/src/ports/mindcore.ts` |
 | Factory registry and hub state | `<app-data>/hub-state/hub-state.sqlite`, `packages/node/src/workspace/factory-registry.ts`, `packages/hub/src/store.ts` (legacy Node implementation; to remove) |
 | Per-factory business state | `<factoryDir>/notepad.sqlite`, `packages/node/src/workspace/{lease,intent-log,alarm-log,foreman-archive}.ts` (legacy Node implementation; to remove) |
-| Declarative factory definition | `.mstar/factory.yaml`; `proposed/feature/2026-12-01-charter-location-and-ignore-mechanism.md` |
-| SQLite native binding | `apps/desktop/ext/mstar-store/` (thin Rust binding used by NSH) |
+| Factory configuration | `.mstar/factory.yaml`; `proposed/feature/2026-12-01-charter-location-and-ignore-mechanism.md` |
+| Work-order charter | `.mstar/runtime/charter.md` (gitignored runtime input) |
+| Roles, skills, evaluation definitions | tracked declarative definitions; read-only to the runtime |
+| SQLite runtime state | one application-owned file, one writer; `apps/desktop/ext/mstar-store/` is the NSH binding |
 | Runtime paths | `apps/desktop/src/app-data.ts`, `packages/hub/src/state-dir.ts`, `packages/node/src/workspace/factory-runtime-context.ts` |
 | Interaction surfaces | `packages/hub/src/server.ts`, `apps/desktop/App.tsx`, pet components under `apps/desktop/src/components/` |
 
