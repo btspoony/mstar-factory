@@ -6,3 +6,4 @@
 - [Architecture: Natural Foreman conversation](architecture/foreman-conversation.md)
 - [Architecture: Factory alarm and escalation result](architecture/factory-alarm-and-escalation-result.md)
 - [Architecture: Foreman MCP carrier readiness](architecture/foreman-mcp-carrier-readiness.md)
+- [Architecture: Foreman, DSH, Hub, HC and Mindcore boundaries](architecture/foreman-dsh-hc-boundary.md)
