@@ -277,6 +277,33 @@ fn await_exit_escalates_after_the_exit_bound() {
     ));
     assert_eq!(answer["escalated"], true, "{answer}");
     assert_eq!(answer["signal"], "SIGKILL", "{answer}");
+    assert!(
+        !handle_registered(&handle),
+        "awaitExit retires a handle it has answered for"
+    );
+    let collected = collected(&handle);
+    assert_eq!(
+        collected["exit"]["signal"], "SIGKILL",
+        "the retired answer keeps the exit: {collected}"
+    );
+}
+
+#[test]
+fn await_exit_keeps_a_natural_exits_output_collectable() {
+    let (handle, _) = launched(json!({"command": fixture("exit-3.sh"), "deadlineMs": 5_000}));
+    let answer = json(&await_exit(
+        &handle,
+        &json!({"exitMs": 5_000, "killMs": 2_000}).to_string(),
+    ));
+    assert_eq!(answer["escalated"], false, "{answer}");
+    assert_eq!(answer["code"], 3, "{answer}");
+    assert!(!handle_registered(&handle), "awaitExit retires the handle");
+    let collected = collected(&handle);
+    assert_eq!(
+        collected["stdout"], "out",
+        "a retired natural exit keeps its captured output: {collected}"
+    );
+    assert_eq!(collected["exit"]["code"], 3, "{collected}");
 }
 
 #[test]
@@ -489,6 +516,44 @@ fn a_terminated_handle_still_collects_its_output() {
         !handle_registered(&handle),
         "the collect retires the handle"
     );
+}
+
+#[test]
+fn abandoned_terminated_handles_are_evicted_beyond_the_capacity() {
+    let (first, _) = launched(json!({
+        "command": fixture("stdout-then-sleep.sh"),
+        "deadlineMs": 15_000,
+    }));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !crate::supervision::stdout_waiting(&first) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    terminate(&first, None);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !crate::supervision::handle_settled(&first) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        crate::supervision::handle_settled(&first),
+        "the first tree settled"
+    );
+    // The oldest settled terminated handle is evicted once the live map is over
+    // capacity, so repeated cancellations cannot retain captures forever.
+    for _ in 0..(crate::supervision::MAX_LIVE_HANDLES + 2) {
+        let (handle, _) =
+            launched(json!({"command": fixture("sleep-30.sh"), "deadlineMs": 10_000}));
+        terminate(&handle, None);
+    }
+    assert!(
+        !handle_registered(&first),
+        "the oldest abandoned terminated handle is evicted"
+    );
+    let collected = collected(&first);
+    assert_eq!(
+        collected["stdout"], "ready\n",
+        "eviction keeps the captured output collectable: {collected}"
+    );
+    assert_eq!(collected["exit"]["signal"], "SIGKILL", "{collected}");
 }
 
 #[test]
