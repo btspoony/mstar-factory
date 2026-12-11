@@ -1,6 +1,6 @@
 {
   "name": "no-application",
-  "id": "com.mstar-factory.desktop.noapplication",
+  "id": "dev.42ch.mstar-factory.noapplication",
   "version": "0.0.0",
   "build": 1,
   "capabilities": {

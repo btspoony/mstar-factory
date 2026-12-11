@@ -1,6 +1,6 @@
 {
   "name": "update-action",
-  "id": "com.mstar-factory.desktop.updateaction",
+  "id": "dev.42ch.mstar-factory.updateaction",
   "version": "0.0.0",
   "build": 1,
   "capabilities": {

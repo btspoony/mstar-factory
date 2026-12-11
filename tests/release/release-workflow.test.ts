@@ -225,7 +225,7 @@ it("verifies the manifest with the app's configured public key", () => {
   const f = fixture();
   try {
     const pair = rawPublicKey();
-    const manifest = Buffer.from(JSON.stringify({ id: "com.mstar-factory.desktop", version: "0.2.1" }, null, 2));
+    const manifest = Buffer.from(JSON.stringify({ id: "dev.42ch.mstar-factory", version: "0.2.1" }, null, 2));
     signedManifest(f.root, pair.publicKey, manifest);
     const framed = Buffer.concat([Buffer.from("nsh-updater-manifest\0", "utf8"), manifest]);
     writeFileSync(join(f.root, "release-assets/latest.json.sig"), `${sign(null, framed, pair.privateKey).toString("base64")}\n`);

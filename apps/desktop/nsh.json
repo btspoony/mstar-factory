@@ -1,6 +1,6 @@
 {
   "name": "Morning Star Factory",
-  "id": "com.mstar-factory.desktop",
+  "id": "dev.42ch.mstar-factory",
   "version": "0.1.0",
   "build": 2,
   "dependencies": {

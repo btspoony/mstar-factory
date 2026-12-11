@@ -76,7 +76,7 @@ it("signs latest.json and writes a patch from the previous archive locally", () 
       JSON.stringify(
         {
           name: "Morning Star Factory",
-          id: "com.mstar-factory.desktop",
+          id: "dev.42ch.mstar-factory",
           version: "0.2.0",
           updater: { github: "btspoony/mstar-factory", publicKey },
         },
@@ -113,7 +113,7 @@ it("signs latest.json and writes a patch from the previous archive locally", () 
 
     const manifestPath = join(out, "latest.json");
     const manifest = JSON.parse(readFileSync(manifestPath, "utf8")) as Manifest;
-    expect(manifest.id).toBe("com.mstar-factory.desktop");
+    expect(manifest.id).toBe("dev.42ch.mstar-factory");
     expect(manifest.version).toBe("0.2.0");
     expect(manifest.notes).toBe("What changed in 0.2.0.\n");
 
