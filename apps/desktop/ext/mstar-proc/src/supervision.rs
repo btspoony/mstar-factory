@@ -529,11 +529,11 @@ fn collected_snapshot(handle: &Handle, snapshot: ExitSnapshot) -> Value {
 /// Retires a handle with the facts a late call can still answer. An unclaimed
 /// handle keeps its collected answer (a bounded total), so evicting or
 /// observing it never loses output; a claimed one has been read already.
-fn retire(id: &str, handle: &Arc<Handle>, answer: Option<Value>) {
+fn retire(id: &str, handle: &Arc<Handle>) {
     let reader = *lock(&handle.reader);
     let snapshot = handle.core.snapshot();
     let answer = if reader.is_none() {
-        answer.or_else(|| snapshot.map(|snapshot| collected_snapshot(handle, snapshot)))
+        snapshot.map(|snapshot| collected_snapshot(handle, snapshot))
     } else {
         None
     };
@@ -566,6 +566,13 @@ fn retire(id: &str, handle: &Arc<Handle>, answer: Option<Value>) {
     }
 }
 
+/// Removes a handle no caller can address again (the one-shot `exec`), without
+/// a tombstone or a retained answer.
+fn forget(id: &str) {
+    lock(&HANDLES).remove(id);
+    lock(&LIVE_ORDER).retain(|key| key != id);
+}
+
 /// Retires the oldest terminated, settled handles until the live map is within
 /// its capacity. A live process is never evicted.
 fn prune_live() {
@@ -578,7 +585,7 @@ fn prune_live() {
             continue;
         };
         if handle.core.terminated.load(Ordering::SeqCst) && handle.core.is_settled() {
-            retire(&id, &handle, None);
+            retire(&id, &handle);
         }
     }
 }
@@ -1089,7 +1096,7 @@ pub fn collect(handle: &str) -> String {
     }
     let answer = collect_value(&state);
     let text = answer.to_string();
-    retire(handle, &state, Some(answer));
+    retire(handle, &state);
     text
 }
 
@@ -1214,10 +1221,10 @@ pub fn exited(handle: &str) -> String {
         code: None,
         signal: None,
     });
-    // A terminated tree is finished once its exit is observed; only its exit
-    // stays answerable.
+    // A terminated tree is finished once its exit is observed: the exit stays
+    // answerable and, until a reader claims it, so does the captured output.
     if snapshot.is_some() && state.core.terminated.load(Ordering::SeqCst) {
-        retire(handle, &state, None);
+        retire(handle, &state);
     }
     exit_json(exit).to_string()
 }
@@ -1283,7 +1290,7 @@ pub fn terminate_and_reclaim(handle: &str) -> String {
     // so a gone group is awaited, never re-probed or signalled.
     if group_state(state.core.pid) == TreeState::Gone {
         let _ = state.core.wait_settled(None);
-        retire(handle, &state, None);
+        retire(handle, &state);
         return json!({"state": TreeState::Gone.as_str()}).to_string();
     }
     terminate_core(&state.core, libc::SIGKILL);
@@ -1295,7 +1302,7 @@ pub fn terminate_and_reclaim(handle: &str) -> String {
     }
     // A survivor stays addressable so the caller can retry the reclaim.
     if group == TreeState::Gone {
-        retire(handle, &state, None);
+        retire(handle, &state);
     }
     json!({"state": group.as_str()}).to_string()
 }
@@ -1319,7 +1326,7 @@ pub fn await_exit(handle: &str, wait: &str) -> String {
         .wait_settled(Some(Duration::from_millis(exit_ms)))
     {
         let answer = exit_result(snapshot, false);
-        retire(handle, &state, None);
+        retire(handle, &state);
         return answer;
     }
     terminate_core(&state.core, libc::SIGKILL);
@@ -1328,7 +1335,7 @@ pub fn await_exit(handle: &str, wait: &str) -> String {
         .wait_settled(Some(Duration::from_millis(kill_ms)))
     {
         let answer = exit_result(snapshot, true);
-        retire(handle, &state, None);
+        retire(handle, &state);
         return answer;
     }
     json!({
@@ -1365,7 +1372,7 @@ pub fn exec(request: &str) -> String {
         "stderr": collected["stderr"],
     })
     .to_string();
-    retire(&id, &state, Some(collected));
+    forget(&id);
     answer
 }
 
