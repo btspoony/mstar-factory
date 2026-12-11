@@ -8,6 +8,7 @@
 //! maximum in the seven store files at `40961e8`.
 
 use nsh_core::JsonValue;
+use nsh_core::element::{JsHost, JsIn, JsKind, JsOwned, JsValue, PropError, TsTypes};
 
 /// One positional argument: absent, or a JSON value (null included).
 #[derive(Clone, Debug, Default)]
