@@ -1,9 +1,9 @@
 /**
  * The owned-Node boundary for the managed dsh home: the descriptor-bound preparation and ownership
  * proof run here, and the caller receives JSON-safe facts. The application process never imports
- * this module; P43 reaches it through `mstar-proc`, while today's Hub process is already the
- * application-owned Node. A facts-based `ManagedHome` verifies by canonical path, not by a
- * descriptor, so the caller cannot re-prove the inode after this call returns.
+ * this module; today's Hub process is already the application-owned Node. A facts-based
+ * `ManagedHome` verifies by canonical path, not by a descriptor, so the caller cannot re-prove
+ * the inode after this call returns.
  */
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
