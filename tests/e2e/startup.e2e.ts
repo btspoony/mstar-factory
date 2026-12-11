@@ -3128,20 +3128,20 @@ describe("startup", () => {
     expect(readdirSync(assertTmp)).toEqual([]);
   });
 
-  it("fails an unusable TMPDIR through DSH_ASSERT_FAILED with no lease DB, token or listener", async () => {
+  it("fails a validation home that cannot be created through DSH_ASSERT_FAILED with no lease DB, token or listener", async () => {
     const repo = makeRepo();
     temp = repo;
     const home = await managedHome(repo.root, repo.stateDir);
     const dshHome = home.identity.path;
     home.close();
     writeFakeRuntime(dshHome, { dumpExit: 0, nonce: randomUUID() });
-    // Never created: `mkdtempSync` cannot use this TMPDIR.
-    const missing = join(repo.root, "missing-tmp");
+    // Never created: `mkdtemp` cannot use this validation root.
+    const missing = join(repo.root, "missing-validation-root");
 
     const result = await runServeToExit(repo.stateDir, {
       dshHome,
       port: 0,
-      env: { TMPDIR: missing },
+      env: { MSTAR_TEST_VALIDATION_HOME_ROOT: missing },
     });
 
     expect(result.code).toBe(1);

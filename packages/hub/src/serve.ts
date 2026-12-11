@@ -933,7 +933,7 @@ async function assertOnFreshHome(
 ): Promise<GuardReport> {
   let dshHome: string;
   try {
-    dshHome = await mkdtemp(join(root, "dsh-assert-"));
+    dshHome = await mkdtemp(join(root, "mstar-dsh-assert-"));
   } catch (cause) {
     return redactReport({
       ok: false,
